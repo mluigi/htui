@@ -12,8 +12,8 @@
 //! [`WriteStore`] method of the same name by path (UFCS): this module defines the new traits, so
 //! both families are in scope here and a method-call body would be ambiguous.
 //!
-//! `WorkerStore` is 79 methods: 16 [`ReadStore`] reads (MOD-163 D12 adds `memory_entries`,
-//! MOD-139 M1 `run_plans`), 9 [`WriteStore`] reads, 31 writes (MOD-139 M1 adds `insert_run_plan`,
+//! `WorkerStore` is 85 methods: 16 [`ReadStore`] reads (MOD-163 D12 adds `memory_entries`,
+//! MOD-139 M1 `run_plans`), 11 [`WriteStore`] reads, 35 writes (MOD-139 M1 adds `insert_run_plan`,
 //! MOD-139 M2 `admit_plan` and `abandon_plans`),
 //! `write_document`, MOD-42's three command methods, MOD-11's
 //! four agent writes and
@@ -23,7 +23,9 @@
 //! `block_if_idle`; MOD-125 M3 the read `pending_resumes` and the writes `resume_run`,
 //! `cancel_stopped_run` and `record_opening`; MOD-133 the read `integrations` and the writes
 //! `take_integrations` and `settle_integration`, MOD-133 M2 the write `retry_landing`; MOD-130 M2
-//! the reads `scope_project` and `target_binding`; [`RelayStore`] is nine (MOD-42 plan D2, MOD-70
+//! the reads `scope_project` and `target_binding`; MOD-132 M2 the reads `run_collects` and
+//! `pending_collects` and the writes `record_prepared`, `await_collect`, `request_collect` and
+//! `settle_collect`; [`RelayStore`] is nine (MOD-42 plan D2, MOD-70
 //! plan D4).
 //! `WorkerHost` is `writer` plus 20 reads (blueprint F-5); MOD-41 T7 adds the 22nd,
 //! `queued_runs_on_box`; MOD-12 M1 adds seven (plan D3, D5, D6), the 29th `close_drained_batch`;
@@ -55,6 +57,7 @@ use crate::model::{
     StepGraphPhase, StepId, StepOpening, StepOutcome, StepPermission, StepStatus, UpstreamEntry,
     UserId, WorkspaceId, WorkspaceStop, WorkspaceSummary,
 };
+use crate::model::{CollectConsent, CollectSettle, NewRunCollect, RequestCollect, RunCollect};
 use crate::model::{Integration, LandOutcome, TargetBinding, TargetId};
 use crate::store::error::{Result, StoreError};
 use crate::store::mem::MemStore;
@@ -301,6 +304,8 @@ pub trait WorkerStore: RecorderStore + RelayStore {
     fn stop_run(&self, run: RunId, owner: Uuid) -> impl Future<Output = Result<bool>> + Send;
     /// [`WriteStore::pending_resumes`].
     fn pending_resumes(&self, box_id: BoxId) -> impl Future<Output = Result<Vec<RunId>>> + Send;
+    /// [`WriteStore::pending_collects`] (MOD-132 M2 P10): the poll's collect arm.
+    fn pending_collects(&self, box_id: BoxId) -> impl Future<Output = Result<Vec<RunId>>> + Send;
     /// [`WriteStore::resume_run`].
     fn resume_run(
         &self,
@@ -465,6 +470,37 @@ pub trait WorkerStore: RecorderStore + RelayStore {
     ) -> impl Future<Output = Result<bool>> + Send;
     /// [`WriteStore::retry_landing`] (MOD-133 M2 E5): Unblock's retry of a refused landing.
     fn retry_landing(&self, run: RunId) -> impl Future<Output = Result<usize>> + Send;
+    /// [`WriteStore::record_prepared`] (MOD-132 M2 P5): the prepare stage's row per repo.
+    fn record_prepared(
+        &self,
+        fence: StepFence,
+        row: &NewRunCollect,
+    ) -> impl Future<Output = Result<bool>> + Send;
+    /// [`WriteStore::run_collects`] (MOD-132 M2 P5).
+    fn run_collects(&self, run: RunId) -> impl Future<Output = Result<Vec<RunCollect>>> + Send;
+    /// [`WriteStore::await_collect`] (MOD-132 M2 P8): the run parks at its collect stage.
+    fn await_collect(
+        &self,
+        fence: StepFence,
+        run: RunId,
+    ) -> impl Future<Output = Result<usize>> + Send;
+    /// [`WriteStore::request_collect`] (MOD-132 M2 P10): the collect verb's request.
+    fn request_collect(
+        &self,
+        run: RunId,
+        consents: &[(RepoId, CollectConsent)],
+        user: UserId,
+        at: DateTime<Utc>,
+    ) -> impl Future<Output = Result<RequestCollect>> + Send;
+    /// [`WriteStore::settle_collect`] (MOD-132 M2 P9): one repo's collect answered.
+    fn settle_collect(
+        &self,
+        fence: StepFence,
+        run: RunId,
+        repo: RepoId,
+        outcome: &CollectSettle,
+        at: DateTime<Utc>,
+    ) -> impl Future<Output = Result<bool>> + Send;
     /// [`WriteStore::close_out`].
     fn close_out(
         &self,
@@ -975,6 +1011,9 @@ impl WorkerStore for MemStore {
     async fn pending_resumes(&self, box_id: BoxId) -> Result<Vec<RunId>> {
         WriteStore::pending_resumes(self, box_id).await
     }
+    async fn pending_collects(&self, box_id: BoxId) -> Result<Vec<RunId>> {
+        WriteStore::pending_collects(self, box_id).await
+    }
     async fn resume_run(
         &self,
         run: RunId,
@@ -1127,6 +1166,34 @@ impl WorkerStore for MemStore {
     }
     async fn retry_landing(&self, run: RunId) -> Result<usize> {
         WriteStore::retry_landing(self, run).await
+    }
+    async fn record_prepared(&self, fence: StepFence, row: &NewRunCollect) -> Result<bool> {
+        WriteStore::record_prepared(self, fence, row).await
+    }
+    async fn run_collects(&self, run: RunId) -> Result<Vec<RunCollect>> {
+        WriteStore::run_collects(self, run).await
+    }
+    async fn await_collect(&self, fence: StepFence, run: RunId) -> Result<usize> {
+        WriteStore::await_collect(self, fence, run).await
+    }
+    async fn request_collect(
+        &self,
+        run: RunId,
+        consents: &[(RepoId, CollectConsent)],
+        user: UserId,
+        at: DateTime<Utc>,
+    ) -> Result<RequestCollect> {
+        WriteStore::request_collect(self, run, consents, user, at).await
+    }
+    async fn settle_collect(
+        &self,
+        fence: StepFence,
+        run: RunId,
+        repo: RepoId,
+        outcome: &CollectSettle,
+        at: DateTime<Utc>,
+    ) -> Result<bool> {
+        WriteStore::settle_collect(self, fence, run, repo, outcome, at).await
     }
     async fn close_out(
         &self,

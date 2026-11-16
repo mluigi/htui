@@ -59,6 +59,11 @@ use crate::model::{
     TargetKind, TargetSource, TargetStatus,
 };
 use crate::model::{CAPTURE_KEY, CAPTURE_POSITION, NewOwnerDocument, Project, StepRole};
+use crate::model::{
+    COLLECT_KEY, COLLECT_POSITION, CollectConsent, CollectSettle, CollectState, NewRunCollect,
+    PREPARE_KEY, PREPARE_POSITION, RequestCollect, RunCollect, collect_column_is_blank,
+    collect_hash_refused,
+};
 use crate::model::{COMMAND_LOG_STORE_MAX, CommandLog};
 use crate::model::{
     EnvValue, McpServer, McpServerId, McpServerPatch, McpTransport, NewMcpServer,
@@ -553,6 +558,17 @@ pub const CASES: &[&str] = &[
     "claim_run_keys_on_the_driving_box",
     "claim_run_checks_tags_on_the_box_the_work_runs_on",
     "claim_run_counts_a_child_box_run_on_the_driver",
+    // MOD-132 M2 T1: a driven run's `run_collect` rows (P1, P5, P6, P8-P10)
+    "record_prepared_is_once_per_run_and_repo",
+    "await_collect_moves_only_prepared",
+    "request_collect_refuses_a_run_that_is_not_waiting",
+    "request_collect_moves_only_requestable_rows_with_their_consent",
+    "pending_collects_keys_on_the_executing_box_and_a_requested_row",
+    "settle_collect_writes_each_outcome_and_clears_consent",
+    "settle_collect_is_fenced",
+    "settle_collect_refuses_a_refusal_without_a_reason",
+    "driven_stage_rows_sit_at_minus_two_and_minus_one",
+    "run_collect_rows_go_with_their_run",
 ];
 
 /// Runs one case by name against an already-loaded store.
@@ -1761,6 +1777,44 @@ async fn run_case_inline<S: WriteStore>(name: &str, store: &S) {
         }
         "claim_run_counts_a_child_box_run_on_the_driver" => {
             boxed(claim_run_counts_a_child_box_run_on_the_driver, store).await;
+        }
+        "record_prepared_is_once_per_run_and_repo" => {
+            boxed(record_prepared_is_once_per_run_and_repo, store).await;
+        }
+        "await_collect_moves_only_prepared" => {
+            boxed(await_collect_moves_only_prepared, store).await;
+        }
+        "request_collect_refuses_a_run_that_is_not_waiting" => {
+            boxed(request_collect_refuses_a_run_that_is_not_waiting, store).await;
+        }
+        "request_collect_moves_only_requestable_rows_with_their_consent" => {
+            boxed(
+                request_collect_moves_only_requestable_rows_with_their_consent,
+                store,
+            )
+            .await;
+        }
+        "pending_collects_keys_on_the_executing_box_and_a_requested_row" => {
+            boxed(
+                pending_collects_keys_on_the_executing_box_and_a_requested_row,
+                store,
+            )
+            .await;
+        }
+        "settle_collect_writes_each_outcome_and_clears_consent" => {
+            boxed(settle_collect_writes_each_outcome_and_clears_consent, store).await;
+        }
+        "settle_collect_is_fenced" => {
+            boxed(settle_collect_is_fenced, store).await;
+        }
+        "settle_collect_refuses_a_refusal_without_a_reason" => {
+            boxed(settle_collect_refuses_a_refusal_without_a_reason, store).await;
+        }
+        "driven_stage_rows_sit_at_minus_two_and_minus_one" => {
+            boxed(driven_stage_rows_sit_at_minus_two_and_minus_one, store).await;
+        }
+        "run_collect_rows_go_with_their_run" => {
+            boxed(run_collect_rows_go_with_their_run, store).await;
         }
         other => panic!("unknown conformance case `{other}`; CASES and run_case disagree"),
     }
@@ -44797,6 +44851,1075 @@ async fn claim_run_counts_a_child_box_run_on_the_driver<S: WriteStore>(store: &S
         run_row(CASE, store, rival).await.status,
         RunStatus::Queued,
         "{CASE}: and the refused local run stays queued"
+    );
+}
+
+// ---- MOD-132 M2 T1: a driven run's `run_collect` rows (P1, P5, P6, P8-P10) --------------------
+//
+// A driven run's prepare writes one `prepared` row per repo (`record_prepared`, once per pair); its
+// collect stage moves them to `waiting` (`await_collect`); a person's request moves `waiting`,
+// `needs_consent` and `refused` rows to `requested` while the run is parked
+// (`request_collect`); the driving box finds the run (`pending_collects`) and settles each row
+// (`settle_collect`). The fenced writes name the run's stage row when refused.
+
+/// The seed base every case records (40 lowercase hex).
+const COLLECT_BASE: &str = "1111111111111111111111111111111111111111";
+/// A collected tip.
+const COLLECT_TIP: &str = "2222222222222222222222222222222222222222";
+/// A local tip a rewrite would drop.
+const COLLECT_FROM: &str = "3333333333333333333333333333333333333333";
+
+/// A driven run (P1) of a fresh item over `repos` fresh repos (in `repo_id` order): its work on a
+/// docker target's child box, driven and claimed by the fixture box under the answered owner.
+async fn driven_run<S: WriteStore>(
+    case: &str,
+    store: &S,
+    name: &str,
+    repos: usize,
+) -> (RunId, Vec<RepoId>, Uuid) {
+    let mut scope = Vec::new();
+    for index in 0..repos {
+        scope.push(
+            store
+                .create_repo(new_repo(
+                    ids::PROJECT_HTUI,
+                    &format!("{name}-{index}"),
+                    false,
+                ))
+                .await
+                .expect(case)
+                .id,
+        );
+    }
+    scope.sort_unstable();
+    let child = driven_child_box(case, store, name).await;
+    let item = mint_tagged(case, store, name, &[]).await;
+    let run = run_on_box(case, store, item, scope.clone(), child, Some(ids::BOX)).await;
+    let owner = Uuid::now_v7();
+    assert_eq!(
+        store
+            .claim_run(run, ids::BOX, owner, seam_clock(), LEASE)
+            .await
+            .expect(case),
+        Claim::Admitted,
+        "{case}: the driving box claims the driven run"
+    );
+    assert!(
+        run_row(case, store, run).await.is_driven(),
+        "{case}: the run is driven (P1)"
+    );
+    (run, scope, owner)
+}
+
+/// The `prepared` row prepare records for `repo` of `run` (P4's names).
+fn prepared_row(run: RunId, repo: RepoId) -> NewRunCollect {
+    NewRunCollect {
+        run_id: run,
+        repo_id: repo,
+        target_dir: format!("htui-runs/{run}/{repo}"),
+        run_branch: format!("htui/run/{run}"),
+        base: COLLECT_BASE.to_owned(),
+        local_branch: format!("htui/run/{run}"),
+    }
+}
+
+/// A `running` stage row of `run` at `position` keyed `key`, with no agent, as the engine writes
+/// it (P6, P8).
+async fn running_stage<S: WriteStore>(
+    case: &str,
+    store: &S,
+    run: RunId,
+    position: i32,
+    key: &str,
+) -> StepId {
+    let step = store
+        .create_step(NewRunStep {
+            id: StepId::new(),
+            run_id: run,
+            position,
+            attempt: 1,
+            fanout_index: 0,
+            phase_name: key.to_owned(),
+            agent_id: None,
+            model: None,
+            role: StepRole::Stage,
+            parent_step_id: None,
+            node_key: Some(key.to_owned()),
+        })
+        .await
+        .unwrap_or_else(|error| panic!("{case}: the `{key}` stage row is created: {error}"))
+        .id;
+    assert!(
+        store
+            .transition_step(step, StepStatus::Pending, StepStatus::Running, seam_clock())
+            .await
+            .expect(case),
+        "{case}: the `{key}` row runs"
+    );
+    step
+}
+
+/// A driven run walked to its collect stage: prepare recorded every repo and passed, the collect
+/// row parked the run, every row `waiting`. Answers the run, its repos, the owner and the
+/// collect row.
+async fn parked_driven_run<S: WriteStore>(
+    case: &str,
+    store: &S,
+    name: &str,
+    repos: usize,
+) -> (RunId, Vec<RepoId>, Uuid, StepId) {
+    let (run, scope, owner) = driven_run(case, store, name, repos).await;
+    let fence = StepFence::Lease(owner);
+    let prepare = running_stage(case, store, run, PREPARE_POSITION, PREPARE_KEY).await;
+    for &repo in &scope {
+        assert!(
+            store
+                .record_prepared(fence, &prepared_row(run, repo))
+                .await
+                .expect(case),
+            "{case}: prepare records {repo}"
+        );
+    }
+    assert!(
+        store
+            .pass_step(fence, prepare, None, seam_clock())
+            .await
+            .expect(case),
+        "{case}: prepare passes"
+    );
+    let collect = running_stage(case, store, run, COLLECT_POSITION, COLLECT_KEY).await;
+    assert_eq!(
+        store.await_collect(fence, run).await.expect(case),
+        repos,
+        "{case}: every row waits"
+    );
+    assert_eq!(
+        store.park_step(fence, collect).await.expect(case),
+        ParkOutcome::Parked,
+        "{case}: the collect row parks the run"
+    );
+    (run, scope, owner, collect)
+}
+
+/// `(repo_id, state)` of `run`'s rows, in the store's order.
+async fn collect_states<S: WriteStore>(
+    case: &str,
+    store: &S,
+    run: RunId,
+) -> Vec<(RepoId, CollectState)> {
+    store
+        .run_collects(run)
+        .await
+        .expect(case)
+        .into_iter()
+        .map(|row| (row.repo_id, row.state))
+        .collect()
+}
+
+/// `run`'s row of `repo`.
+async fn collect_row<S: WriteStore>(case: &str, store: &S, run: RunId, repo: RepoId) -> RunCollect {
+    store
+        .run_collects(run)
+        .await
+        .expect(case)
+        .into_iter()
+        .find(|row| row.repo_id == repo)
+        .unwrap_or_else(|| panic!("{case}: {run} has a row of {repo}"))
+}
+
+/// A consent to `tip`, naming `paths`.
+fn consent_to(tip: &str, paths: &[&str]) -> CollectConsent {
+    CollectConsent {
+        tip: tip.to_owned(),
+        from: Some(COLLECT_FROM.to_owned()),
+        force: true,
+        config_paths: paths.iter().map(|path| (*path).to_owned()).collect(),
+    }
+}
+
+/// MOD-132 M2 P5: `record_prepared` writes one `prepared` row per (run, repo) and answers `false`,
+/// writing nothing, for a second; its refusals (the shape, an unknown run, another owner's lease
+/// naming the prepare row, an unknown repo) write nothing.
+async fn record_prepared_is_once_per_run_and_repo<S: WriteStore>(store: &S) {
+    const CASE: &str = "record_prepared_is_once_per_run_and_repo";
+    let (run, repos, owner) = driven_run(CASE, store, "prepared once", 2).await;
+    let fence = StepFence::Lease(owner);
+    let prepare = running_stage(CASE, store, run, PREPARE_POSITION, PREPARE_KEY).await;
+
+    let bad = NewRunCollect {
+        base: "main".to_owned(),
+        ..prepared_row(run, repos[0])
+    };
+    assert_eq!(
+        store.record_prepared(fence, &bad).await,
+        Err(StoreError::Constraint(
+            bad.refusal().expect("a base that is no hash is refused")
+        )),
+        "{CASE}: a base that is no hash is Constraint"
+    );
+    let blank = NewRunCollect {
+        target_dir: String::new(),
+        ..prepared_row(run, repos[0])
+    };
+    assert_eq!(
+        store.record_prepared(fence, &blank).await,
+        Err(StoreError::Constraint(collect_column_is_blank(
+            "target_dir"
+        ))),
+        "{CASE}: a blank target dir is Constraint"
+    );
+    let unknown = RunId::new();
+    assert!(
+        matches!(
+            store
+                .record_prepared(fence, &prepared_row(unknown, repos[0]))
+                .await,
+            Err(StoreError::NotFound { entity: "run", .. })
+        ),
+        "{CASE}: an unknown run is NotFound"
+    );
+    assert_eq!(
+        store
+            .record_prepared(
+                StepFence::Lease(Uuid::now_v7()),
+                &prepared_row(run, repos[0])
+            )
+            .await,
+        Err(StoreError::Fenced { step: prepare }),
+        "{CASE}: another owner's write is Fenced, naming the prepare row"
+    );
+    assert_eq!(
+        store
+            .record_prepared(StepFence::Unleased, &prepared_row(run, repos[0]))
+            .await,
+        Err(StoreError::Fenced { step: prepare }),
+        "{CASE}: an unleased write on a leased run is Fenced"
+    );
+    let stray = RepoId::new();
+    assert_eq!(
+        store
+            .record_prepared(fence, &prepared_row(run, stray))
+            .await,
+        Err(StoreError::Constraint(references_no_row(
+            "run_collect.repo_id",
+            stray,
+            "repo"
+        ))),
+        "{CASE}: an unknown repo is Constraint"
+    );
+    assert!(
+        store.run_collects(run).await.expect(CASE).is_empty(),
+        "{CASE}: the refusals wrote nothing"
+    );
+
+    assert!(
+        store
+            .record_prepared(fence, &prepared_row(run, repos[1]))
+            .await
+            .expect(CASE),
+        "{CASE}: the first write of a pair is true"
+    );
+    let again = NewRunCollect {
+        target_dir: "htui-runs/elsewhere".to_owned(),
+        base: COLLECT_TIP.to_owned(),
+        ..prepared_row(run, repos[1])
+    };
+    assert!(
+        !store.record_prepared(fence, &again).await.expect(CASE),
+        "{CASE}: a second write of the pair is false"
+    );
+    assert!(
+        store
+            .record_prepared(fence, &prepared_row(run, repos[0]))
+            .await
+            .expect(CASE),
+        "{CASE}: the other repo's first write is true"
+    );
+
+    let rows = store.run_collects(run).await.expect(CASE);
+    assert_eq!(
+        rows.iter().map(|row| row.repo_id).collect::<Vec<_>>(),
+        repos,
+        "{CASE}: one row per repo, in repo_id order"
+    );
+    for (row, repo) in rows.iter().zip(&repos) {
+        let want = prepared_row(run, *repo);
+        assert_eq!(
+            (
+                row.run_id,
+                row.target_dir.as_str(),
+                row.run_branch.as_str(),
+                row.base.as_str(),
+                row.local_branch.as_str(),
+                row.state,
+            ),
+            (
+                run,
+                want.target_dir.as_str(),
+                want.run_branch.as_str(),
+                COLLECT_BASE,
+                want.local_branch.as_str(),
+                CollectState::Prepared,
+            ),
+            "{CASE}: the row holds the first write's facts, prepared"
+        );
+        assert_eq!(
+            (
+                &row.tip,
+                &row.rewritten_from,
+                &row.config_paths,
+                &row.refusal,
+                &row.consent,
+                row.requested_by,
+                row.requested_at,
+            ),
+            (&None, &None, &Vec::new(), &None, &None, None, None),
+            "{CASE}: no outcome and no request yet"
+        );
+    }
+    assert!(
+        store.run_collects(unknown).await.expect(CASE).is_empty(),
+        "{CASE}: an unknown run has no rows"
+    );
+}
+
+/// MOD-132 M2 P8: `await_collect` moves `prepared` rows to `waiting` and nothing else; it is
+/// fenced, naming the collect row.
+async fn await_collect_moves_only_prepared<S: WriteStore>(store: &S) {
+    const CASE: &str = "await_collect_moves_only_prepared";
+    let (run, repos, owner, collect) = parked_driven_run(CASE, store, "awaited", 3).await;
+    let fence = StepFence::Lease(owner);
+    assert_eq!(
+        store.await_collect(fence, run).await.expect(CASE),
+        0,
+        "{CASE}: waiting rows do not move again"
+    );
+    assert_eq!(
+        store
+            .request_collect(run, &[], ids::USER, seam_clock())
+            .await
+            .expect(CASE),
+        RequestCollect::Requested(3),
+        "{CASE}: the request moves the three"
+    );
+    assert!(
+        store
+            .settle_collect(
+                fence,
+                run,
+                repos[0],
+                &CollectSettle::Refused {
+                    reason: "the target is gone".to_owned()
+                },
+                seam_clock(),
+            )
+            .await
+            .expect(CASE),
+        "{CASE}: one row is refused"
+    );
+    assert!(
+        store
+            .settle_collect(fence, run, repos[1], &CollectSettle::Nothing, seam_clock())
+            .await
+            .expect(CASE),
+        "{CASE}: one row has nothing"
+    );
+    let late = store
+        .create_repo(new_repo(ids::PROJECT_HTUI, "awaited-late", false))
+        .await
+        .expect(CASE)
+        .id;
+    assert!(
+        store
+            .record_prepared(fence, &prepared_row(run, late))
+            .await
+            .expect(CASE),
+        "{CASE}: a late row is prepared"
+    );
+    let before = collect_states(CASE, store, run).await;
+
+    assert_eq!(
+        store
+            .await_collect(StepFence::Lease(Uuid::now_v7()), run)
+            .await,
+        Err(StoreError::Fenced { step: collect }),
+        "{CASE}: another owner's await is Fenced, naming the collect row"
+    );
+    assert!(
+        matches!(
+            store.await_collect(fence, RunId::new()).await,
+            Err(StoreError::NotFound { entity: "run", .. })
+        ),
+        "{CASE}: an unknown run is NotFound"
+    );
+    assert_eq!(
+        collect_states(CASE, store, run).await,
+        before,
+        "{CASE}: the refusals moved nothing"
+    );
+
+    assert_eq!(
+        store.await_collect(fence, run).await.expect(CASE),
+        1,
+        "{CASE}: only the prepared row moves"
+    );
+    let mut want = before;
+    for (repo, state) in &mut want {
+        if *repo == late {
+            *state = CollectState::Waiting;
+        }
+    }
+    assert_eq!(
+        collect_states(CASE, store, run).await,
+        want,
+        "{CASE}: refused, nothing and requested rows are left alone"
+    );
+}
+
+/// MOD-132 M2 P5, P10: `request_collect` moves nothing of a run that is not `awaiting_approval`,
+/// and is NotFound for an unknown run.
+async fn request_collect_refuses_a_run_that_is_not_waiting<S: WriteStore>(store: &S) {
+    const CASE: &str = "request_collect_refuses_a_run_that_is_not_waiting";
+    let (run, repos, owner) = driven_run(CASE, store, "not waiting", 2).await;
+    let fence = StepFence::Lease(owner);
+    for &repo in &repos {
+        store
+            .record_prepared(fence, &prepared_row(run, repo))
+            .await
+            .expect(CASE);
+    }
+    running_stage(CASE, store, run, COLLECT_POSITION, COLLECT_KEY).await;
+    assert_eq!(store.await_collect(fence, run).await.expect(CASE), 2);
+    let before = store.run_collects(run).await.expect(CASE);
+
+    assert_eq!(
+        run_row(CASE, store, run).await.status,
+        RunStatus::Running,
+        "{CASE}: the run is not parked"
+    );
+    assert_eq!(
+        store
+            .request_collect(
+                run,
+                &[(repos[0], consent_to(COLLECT_TIP, &[]))],
+                ids::USER,
+                seam_clock()
+            )
+            .await
+            .expect(CASE),
+        RequestCollect::RunNotWaiting,
+        "{CASE}: a running run is not waiting"
+    );
+    assert_eq!(
+        store.run_collects(run).await.expect(CASE),
+        before,
+        "{CASE}: nothing moved"
+    );
+    assert!(
+        matches!(
+            store
+                .request_collect(RunId::new(), &[], ids::USER, seam_clock())
+                .await,
+            Err(StoreError::NotFound { entity: "run", .. })
+        ),
+        "{CASE}: an unknown run is NotFound"
+    );
+
+    assert!(
+        store
+            .transition_run(run, RunStatus::Running, RunStatus::Stopped, seam_clock())
+            .await
+            .expect(CASE),
+        "{CASE}: the run stops"
+    );
+    assert_eq!(
+        store
+            .request_collect(run, &[], ids::USER, seam_clock())
+            .await
+            .expect(CASE),
+        RequestCollect::RunNotWaiting,
+        "{CASE}: a stopped run is not waiting"
+    );
+    assert_eq!(
+        store.run_collects(run).await.expect(CASE),
+        before,
+        "{CASE}: nothing moved"
+    );
+}
+
+/// MOD-132 M2 P5, P10: on a parked run, `request_collect` moves `waiting`, `needs_consent` and
+/// `refused` rows to `requested` with their repo's consent (or none), the user and the instant,
+/// and leaves `prepared`, `requested`, `collected` and `nothing` rows alone; with no row to move
+/// it is `NothingToCollect`.
+async fn request_collect_moves_only_requestable_rows_with_their_consent<S: WriteStore>(store: &S) {
+    const CASE: &str = "request_collect_moves_only_requestable_rows_with_their_consent";
+    let (run, repos, owner, _) = parked_driven_run(CASE, store, "requested", 5).await;
+    let fence = StepFence::Lease(owner);
+    let first_at = seam_clock();
+    assert_eq!(
+        store
+            .request_collect(run, &[], ids::USER, first_at)
+            .await
+            .expect(CASE),
+        RequestCollect::Requested(5),
+        "{CASE}: every waiting row moves"
+    );
+    for row in store.run_collects(run).await.expect(CASE) {
+        assert_eq!(
+            (row.state, &row.consent, row.requested_by, row.requested_at),
+            (
+                CollectState::Requested,
+                &None,
+                Some(ids::USER),
+                Some(first_at)
+            ),
+            "{CASE}: requested, no consent, by the user at the instant"
+        );
+    }
+    let settle = async |repo: RepoId, outcome: CollectSettle| {
+        assert!(
+            store
+                .settle_collect(fence, run, repo, &outcome, seam_clock())
+                .await
+                .expect(CASE),
+            "{CASE}: {repo} settles {outcome:?}"
+        );
+    };
+    settle(
+        repos[0],
+        CollectSettle::NeedsConsent {
+            tip: COLLECT_TIP.to_owned(),
+            rewritten_from: Some(COLLECT_FROM.to_owned()),
+            config_paths: vec![".envrc".to_owned()],
+        },
+    )
+    .await;
+    settle(
+        repos[1],
+        CollectSettle::Refused {
+            reason: "the target is gone".to_owned(),
+        },
+    )
+    .await;
+    settle(
+        repos[2],
+        CollectSettle::Collected {
+            tip: COLLECT_TIP.to_owned(),
+        },
+    )
+    .await;
+    settle(repos[3], CollectSettle::Nothing).await;
+    let late = store
+        .create_repo(new_repo(ids::PROJECT_HTUI, "requested-late", false))
+        .await
+        .expect(CASE)
+        .id;
+    store
+        .record_prepared(fence, &prepared_row(run, late))
+        .await
+        .expect(CASE);
+    let before = store.run_collects(run).await.expect(CASE);
+
+    let consent = consent_to(COLLECT_TIP, &[".envrc"]);
+    let second_at = first_at + TimeDelta::seconds(1);
+    assert_eq!(
+        store
+            .request_collect(
+                run,
+                &[
+                    (repos[0], consent.clone()),
+                    (repos[2], consent_to(COLLECT_FROM, &[])),
+                    (RepoId::new(), consent_to(COLLECT_FROM, &[])),
+                ],
+                ids::USER,
+                second_at,
+            )
+            .await
+            .expect(CASE),
+        RequestCollect::Requested(2),
+        "{CASE}: the needs_consent and the refused row move"
+    );
+    let after = store.run_collects(run).await.expect(CASE);
+    for (old, new) in before.iter().zip(&after) {
+        if new.repo_id == repos[0] || new.repo_id == repos[1] {
+            let want_consent = (new.repo_id == repos[0]).then(|| consent.clone());
+            assert_eq!(
+                (new.state, &new.consent, new.requested_by, new.requested_at),
+                (
+                    CollectState::Requested,
+                    &want_consent,
+                    Some(ids::USER),
+                    Some(second_at)
+                ),
+                "{CASE}: {} is requested again, with its own consent or none",
+                new.repo_id
+            );
+            assert_eq!(
+                (&new.tip, &new.refusal),
+                (&old.tip, &old.refusal),
+                "{CASE}: the last outcome's facts stay until the collect settles"
+            );
+        } else {
+            assert_eq!(
+                new, old,
+                "{CASE}: {} ({}) is left alone, a consent naming it ignored",
+                new.repo_id, old.state
+            );
+        }
+    }
+
+    settle(repos[0], CollectSettle::Nothing).await;
+    settle(repos[1], CollectSettle::Nothing).await;
+    settle(repos[4], CollectSettle::Nothing).await;
+    let settled = store.run_collects(run).await.expect(CASE);
+    assert_eq!(
+        store
+            .request_collect(run, &[], ids::USER, seam_clock())
+            .await
+            .expect(CASE),
+        RequestCollect::NothingToCollect,
+        "{CASE}: nothing waiting, nothing refused, nothing needing consent"
+    );
+    assert_eq!(
+        store.run_collects(run).await.expect(CASE),
+        settled,
+        "{CASE}: and nothing moved"
+    );
+}
+
+/// MOD-132 M2 P10: `pending_collects` lists the runs a box drives that are parked with a
+/// `requested` row, and no other.
+async fn pending_collects_keys_on_the_executing_box_and_a_requested_row<S: WriteStore>(store: &S) {
+    const CASE: &str = "pending_collects_keys_on_the_executing_box_and_a_requested_row";
+    let (run, repos, owner, _) = parked_driven_run(CASE, store, "pending", 2).await;
+    let child = run_row(CASE, store, run).await.target_box_id;
+    assert_eq!(
+        store.pending_collects(ids::BOX).await.expect(CASE),
+        Vec::<RunId>::new(),
+        "{CASE}: waiting rows are no request"
+    );
+    store
+        .request_collect(run, &[], ids::USER, seam_clock())
+        .await
+        .expect(CASE);
+    assert_eq!(
+        store.pending_collects(ids::BOX).await.expect(CASE),
+        vec![run],
+        "{CASE}: the driving box owes the collect"
+    );
+    assert_eq!(
+        store.pending_collects(child).await.expect(CASE),
+        Vec::<RunId>::new(),
+        "{CASE}: the target box does not"
+    );
+    assert_eq!(
+        store.pending_collects(BoxId::new()).await.expect(CASE),
+        Vec::<RunId>::new(),
+        "{CASE}: an unknown box owes nothing"
+    );
+
+    let (other, _, _, _) = parked_driven_run(CASE, store, "pending later", 1).await;
+    store
+        .request_collect(other, &[], ids::USER, seam_clock())
+        .await
+        .expect(CASE);
+    assert_eq!(
+        store.pending_collects(ids::BOX).await.expect(CASE),
+        vec![run, other],
+        "{CASE}: both, in queued order"
+    );
+
+    let fence = StepFence::Lease(owner);
+    store
+        .settle_collect(fence, run, repos[0], &CollectSettle::Nothing, seam_clock())
+        .await
+        .expect(CASE);
+    assert_eq!(
+        store.pending_collects(ids::BOX).await.expect(CASE),
+        vec![run, other],
+        "{CASE}: one requested row is enough"
+    );
+    store
+        .settle_collect(
+            fence,
+            run,
+            repos[1],
+            &CollectSettle::Refused {
+                reason: "the target is gone".to_owned(),
+            },
+            seam_clock(),
+        )
+        .await
+        .expect(CASE);
+    assert_eq!(
+        store.pending_collects(ids::BOX).await.expect(CASE),
+        vec![other],
+        "{CASE}: a run with no requested row is not owed"
+    );
+    assert!(
+        store
+            .transition_run(
+                other,
+                RunStatus::AwaitingApproval,
+                RunStatus::Running,
+                seam_clock()
+            )
+            .await
+            .expect(CASE),
+        "{CASE}: the other run unparks"
+    );
+    assert_eq!(
+        store.pending_collects(ids::BOX).await.expect(CASE),
+        Vec::<RunId>::new(),
+        "{CASE}: a running run is not owed, whatever its rows"
+    );
+}
+
+/// MOD-132 M2 P9: `settle_collect` writes each outcome's state and facts over a `requested` row,
+/// overwriting the last outcome's and clearing the consent; a row that is not `requested` (or
+/// not there) answers `false` and is left alone.
+async fn settle_collect_writes_each_outcome_and_clears_consent<S: WriteStore>(store: &S) {
+    const CASE: &str = "settle_collect_writes_each_outcome_and_clears_consent";
+    let (run, repos, owner, _) = parked_driven_run(CASE, store, "settled", 4).await;
+    let fence = StepFence::Lease(owner);
+    let consents: Vec<(RepoId, CollectConsent)> = repos
+        .iter()
+        .map(|repo| (*repo, consent_to(COLLECT_TIP, &[".envrc"])))
+        .collect();
+    store
+        .request_collect(run, &consents, ids::USER, seam_clock())
+        .await
+        .expect(CASE);
+    let at = seam_clock() + TimeDelta::seconds(5);
+    let outcomes = [
+        CollectSettle::Collected {
+            tip: COLLECT_TIP.to_owned(),
+        },
+        CollectSettle::Nothing,
+        CollectSettle::NeedsConsent {
+            tip: COLLECT_TIP.to_owned(),
+            rewritten_from: Some(COLLECT_FROM.to_owned()),
+            config_paths: vec![".envrc".to_owned(), "tools/run.sh".to_owned()],
+        },
+        CollectSettle::Refused {
+            reason: "the target refused the bundle".to_owned(),
+        },
+    ];
+    for (repo, outcome) in repos.iter().zip(&outcomes) {
+        assert!(
+            store
+                .settle_collect(fence, run, *repo, outcome, at)
+                .await
+                .expect(CASE),
+            "{CASE}: {outcome:?} settles a requested row"
+        );
+    }
+    let facts = |row: &RunCollect| {
+        (
+            row.state,
+            row.tip.clone(),
+            row.rewritten_from.clone(),
+            row.config_paths.clone(),
+            row.refusal.clone(),
+            row.consent.clone(),
+            row.updated_at,
+        )
+    };
+    let rows = store.run_collects(run).await.expect(CASE);
+    assert_eq!(
+        rows.iter().map(facts).collect::<Vec<_>>(),
+        vec![
+            (
+                CollectState::Collected,
+                Some(COLLECT_TIP.to_owned()),
+                None,
+                Vec::new(),
+                None,
+                None,
+                at
+            ),
+            (
+                CollectState::Nothing,
+                None,
+                None,
+                Vec::new(),
+                None,
+                None,
+                at
+            ),
+            (
+                CollectState::NeedsConsent,
+                Some(COLLECT_TIP.to_owned()),
+                Some(COLLECT_FROM.to_owned()),
+                vec![".envrc".to_owned(), "tools/run.sh".to_owned()],
+                None,
+                None,
+                at
+            ),
+            (
+                CollectState::Refused,
+                None,
+                None,
+                Vec::new(),
+                Some("the target refused the bundle".to_owned()),
+                None,
+                at
+            ),
+        ],
+        "{CASE}: each outcome's facts, the consent cleared, updated at the instant"
+    );
+
+    for (repo, outcome) in repos.iter().zip(&outcomes) {
+        assert!(
+            !store
+                .settle_collect(fence, run, *repo, &CollectSettle::Nothing, seam_clock())
+                .await
+                .expect(CASE),
+            "{CASE}: a {:?} row is not requested: false",
+            outcome.state()
+        );
+    }
+    let late = store
+        .create_repo(new_repo(ids::PROJECT_HTUI, "settled-late", false))
+        .await
+        .expect(CASE)
+        .id;
+    store
+        .record_prepared(fence, &prepared_row(run, late))
+        .await
+        .expect(CASE);
+    assert!(
+        !store
+            .settle_collect(fence, run, late, &CollectSettle::Nothing, seam_clock())
+            .await
+            .expect(CASE),
+        "{CASE}: a prepared row is not requested: false"
+    );
+    assert!(
+        !store
+            .settle_collect(
+                fence,
+                run,
+                RepoId::new(),
+                &CollectSettle::Nothing,
+                seam_clock()
+            )
+            .await
+            .expect(CASE),
+        "{CASE}: no row: false"
+    );
+    let mut want = rows;
+    want.push(collect_row(CASE, store, run, late).await);
+    assert_eq!(
+        store.run_collects(run).await.expect(CASE),
+        want,
+        "{CASE}: the falses wrote nothing"
+    );
+
+    assert_eq!(
+        store
+            .request_collect(run, &[], ids::USER, seam_clock())
+            .await
+            .expect(CASE),
+        RequestCollect::Requested(2),
+        "{CASE}: the needs_consent and the refused row are asked for again"
+    );
+    for repo in [repos[2], repos[3]] {
+        assert!(
+            store
+                .settle_collect(
+                    fence,
+                    run,
+                    repo,
+                    &CollectSettle::Collected {
+                        tip: COLLECT_FROM.to_owned()
+                    },
+                    at,
+                )
+                .await
+                .expect(CASE),
+            "{CASE}: {repo} is collected"
+        );
+        assert_eq!(
+            facts(&collect_row(CASE, store, run, repo).await),
+            (
+                CollectState::Collected,
+                Some(COLLECT_FROM.to_owned()),
+                None,
+                Vec::new(),
+                None,
+                None,
+                at
+            ),
+            "{CASE}: the last outcome's rewrite, paths and refusal are overwritten"
+        );
+    }
+}
+
+/// MOD-132 M2 P9: `settle_collect` is fenced: another owner's or an unleased settle is `Fenced`,
+/// naming the collect row, and writes nothing; an unknown run is NotFound.
+async fn settle_collect_is_fenced<S: WriteStore>(store: &S) {
+    const CASE: &str = "settle_collect_is_fenced";
+    let (run, repos, _, collect) = parked_driven_run(CASE, store, "fenced", 1).await;
+    store
+        .request_collect(
+            run,
+            &[(repos[0], consent_to(COLLECT_TIP, &[]))],
+            ids::USER,
+            seam_clock(),
+        )
+        .await
+        .expect(CASE);
+    let before = store.run_collects(run).await.expect(CASE);
+    for fence in [StepFence::Lease(Uuid::now_v7()), StepFence::Unleased] {
+        assert_eq!(
+            store
+                .settle_collect(fence, run, repos[0], &CollectSettle::Nothing, seam_clock())
+                .await,
+            Err(StoreError::Fenced { step: collect }),
+            "{CASE}: {fence:?} is Fenced, naming the collect row"
+        );
+    }
+    assert!(
+        matches!(
+            store
+                .settle_collect(
+                    StepFence::Unleased,
+                    RunId::new(),
+                    repos[0],
+                    &CollectSettle::Nothing,
+                    seam_clock()
+                )
+                .await,
+            Err(StoreError::NotFound { entity: "run", .. })
+        ),
+        "{CASE}: an unknown run is NotFound"
+    );
+    assert_eq!(
+        store.run_collects(run).await.expect(CASE),
+        before,
+        "{CASE}: the row is still requested, with its consent"
+    );
+}
+
+/// MOD-132 M2 P5: a `refused` row needs its reason, and a tip is a commit hash: both stores refuse
+/// the outcome before writing (`chk_run_collect_refusal` is the backstop).
+async fn settle_collect_refuses_a_refusal_without_a_reason<S: WriteStore>(store: &S) {
+    const CASE: &str = "settle_collect_refuses_a_refusal_without_a_reason";
+    let (run, repos, owner, _) = parked_driven_run(CASE, store, "no reason", 1).await;
+    let fence = StepFence::Lease(owner);
+    store
+        .request_collect(run, &[], ids::USER, seam_clock())
+        .await
+        .expect(CASE);
+    let before = store.run_collects(run).await.expect(CASE);
+    for reason in ["", "  "] {
+        assert_eq!(
+            store
+                .settle_collect(
+                    fence,
+                    run,
+                    repos[0],
+                    &CollectSettle::Refused {
+                        reason: reason.to_owned()
+                    },
+                    seam_clock(),
+                )
+                .await,
+            Err(StoreError::Constraint(collect_column_is_blank("refusal"))),
+            "{CASE}: a refusal of {reason:?} is Constraint"
+        );
+    }
+    assert_eq!(
+        store
+            .settle_collect(
+                fence,
+                run,
+                repos[0],
+                &CollectSettle::Collected {
+                    tip: "HEAD".to_owned()
+                },
+                seam_clock(),
+            )
+            .await,
+        Err(StoreError::Constraint(collect_hash_refused("tip", "HEAD"))),
+        "{CASE}: a tip that is no hash is Constraint"
+    );
+    assert_eq!(
+        store.run_collects(run).await.expect(CASE),
+        before,
+        "{CASE}: nothing was written"
+    );
+}
+
+/// MOD-132 M2 P6, P8: a driven run's `prepare` stage row at -2 and `collect` row at -1, with no
+/// agent, are accepted by `create_step`; prepare passes, and the collect row parks the run.
+async fn driven_stage_rows_sit_at_minus_two_and_minus_one<S: WriteStore>(store: &S) {
+    const CASE: &str = "driven_stage_rows_sit_at_minus_two_and_minus_one";
+    let (run, _, _, collect) = parked_driven_run(CASE, store, "staged", 1).await;
+    let rows: Vec<(i32, StepRole, Option<String>, StepStatus, Option<AgentId>)> = store
+        .run_steps(run)
+        .await
+        .expect(CASE)
+        .into_iter()
+        .map(|row| {
+            (
+                row.position,
+                row.role,
+                row.node_key,
+                row.status,
+                row.agent_id,
+            )
+        })
+        .collect();
+    assert_eq!(
+        rows,
+        vec![
+            (
+                PREPARE_POSITION,
+                StepRole::Stage,
+                Some(PREPARE_KEY.to_owned()),
+                StepStatus::Done,
+                None
+            ),
+            (
+                COLLECT_POSITION,
+                StepRole::Stage,
+                Some(COLLECT_KEY.to_owned()),
+                StepStatus::AwaitingApproval,
+                None
+            ),
+        ],
+        "{CASE}: prepare done at -2, collect parked at -1"
+    );
+    assert_eq!(
+        run_row(CASE, store, run).await.status,
+        RunStatus::AwaitingApproval,
+        "{CASE}: the collect row {collect} parked the run"
+    );
+}
+
+/// MOD-132 M2 P5: `run_collect` rows go with their run (`ON DELETE CASCADE`), here through their
+/// project's delete.
+async fn run_collect_rows_go_with_their_run<S: WriteStore>(store: &S) {
+    const CASE: &str = "run_collect_rows_go_with_their_run";
+    let (run, repos, _, _) = parked_driven_run(CASE, store, "cascaded", 2).await;
+    assert_eq!(
+        collect_states(CASE, store, run).await,
+        repos
+            .iter()
+            .map(|repo| (*repo, CollectState::Waiting))
+            .collect::<Vec<_>>(),
+        "{CASE}: two waiting rows"
+    );
+    store.delete_project(ids::PROJECT_HTUI).await.expect(CASE);
+    assert!(
+        matches!(store.run(run).await, Ok(None)),
+        "{CASE}: the run is gone"
+    );
+    assert!(
+        store.run_collects(run).await.expect(CASE).is_empty(),
+        "{CASE}: and its rows with it"
     );
 }
 

@@ -74,6 +74,10 @@ use crate::model::{
     CAPTURE_KEY, MEMORY_RUN_WRITE_CAP, MemorySource, MemoryUsage, NewRunMemory, RunMemoryWrite,
     RunProvenance,
 };
+use crate::model::{
+    COLLECT_KEY, CollectConsent, CollectSettle, CollectState, NewRunCollect, PREPARE_KEY,
+    RequestCollect, RunCollect,
+};
 use crate::model::{COMMAND_LOG_STORE_MAX, CommandLog, StoredCommandLog};
 use crate::model::{DEFAULT_TARGET_KEY, DefaultTarget};
 use crate::model::{EdgeId, GraphBody, GraphScope, NodeBody, PhasePart, StepGraphEdge};
@@ -395,6 +399,9 @@ struct State {
     /// `integration` (MOD-133 D4, D5), keyed as its primary key is, so a run's records come out in
     /// `repo_id` order. Written by [`State::finish_run`] only; no fixture loads one.
     integrations: BTreeMap<(RunId, RepoId), IntegrationRow>,
+    /// `run_collect` (MOD-132 M2 P5), keyed as its primary key is, so a run's rows come out in
+    /// `repo_id` order. Goes with its run (`ON DELETE CASCADE`).
+    run_collects: BTreeMap<(RunId, RepoId), RunCollect>,
     /// `command_run` (`0001_init.sql:537`), keyed by its own id so a duplicate write is a lookup
     /// rather than a scan, and read back sorted by `(queued_at, id)`.
     ///
@@ -645,6 +652,7 @@ impl MemStore {
             activity_last_id: 0,
             indexer_leases: HashMap::new(),
             integrations: BTreeMap::new(),
+            run_collects: BTreeMap::new(),
         };
         Self {
             state: Arc::new(RwLock::new(state)),
@@ -6599,6 +6607,9 @@ impl State {
         // MOD-133 D5: a record goes with its run and with its project (`ON DELETE CASCADE`).
         self.integrations
             .retain(|(run, _), record| !gone.runs.contains(run) && record.row.project_id != id);
+        // MOD-132 M2 P5: a `run_collect` row goes with its run (`ON DELETE CASCADE`).
+        self.run_collects
+            .retain(|(run, _), _| !gone.runs.contains(run));
         self.lease_owners.retain(|id, _| !gone.runs.contains(id));
         // MOD-42 plan D1: both relay tables go with their run (`ON DELETE CASCADE`, F-18).
         self.permissions
@@ -9188,6 +9199,223 @@ impl State {
         record.lease_expires_at = None;
         record.row.updated_at = now;
         true
+    }
+
+    /// MOD-132 M2 P5: the run's `prepare` or `collect` stage row (`key`), the step a fenced
+    /// `run_collect` write names when it is refused; the nil step when the run has none.
+    fn stage_step_or_nil(&self, run: RunId, key: &str) -> StepId {
+        self.steps
+            .values()
+            .find(|step| {
+                step.run_id == run
+                    && step.role == StepRole::Stage
+                    && step.node_key.as_deref() == Some(key)
+            })
+            .map_or(StepId(Uuid::nil()), |step| step.id)
+    }
+
+    /// MOD-132 M2 P5: the fence of a `run_collect` write: the run exists and carries `fence`'s
+    /// lease, else `Fenced` naming its `key` stage row.
+    fn collect_fence(&self, fence: StepFence, run: RunId, key: &str) -> Result<()> {
+        if !self.runs.contains_key(&run) {
+            return Err(StoreError::NotFound {
+                entity: "run",
+                id: run.to_string(),
+            });
+        }
+        if self.lease_owners.get(&run).copied() == fence.owner() {
+            Ok(())
+        } else {
+            Err(StoreError::Fenced {
+                step: self.stage_step_or_nil(run, key),
+            })
+        }
+    }
+
+    /// MOD-132 M2 P5: [`WriteStore::record_prepared`] in Postgres's order: the shape, the run,
+    /// the fence, the repo, then the insert-or-nothing.
+    fn record_prepared(
+        &mut self,
+        fence: StepFence,
+        row: &NewRunCollect,
+        now: DateTime<Utc>,
+    ) -> Result<bool> {
+        if let Some(refusal) = row.refusal() {
+            return Err(StoreError::Constraint(refusal));
+        }
+        self.collect_fence(fence, row.run_id, PREPARE_KEY)?;
+        if !self.repos.contains_key(&row.repo_id) {
+            return Err(StoreError::Constraint(references_no_row(
+                "run_collect.repo_id",
+                row.repo_id,
+                "repo",
+            )));
+        }
+        let key = (row.run_id, row.repo_id);
+        if self.run_collects.contains_key(&key) {
+            return Ok(false);
+        }
+        self.run_collects.insert(
+            key,
+            RunCollect {
+                run_id: row.run_id,
+                repo_id: row.repo_id,
+                target_dir: row.target_dir.clone(),
+                run_branch: row.run_branch.clone(),
+                base: row.base.clone(),
+                local_branch: row.local_branch.clone(),
+                state: CollectState::Prepared,
+                tip: None,
+                rewritten_from: None,
+                config_paths: Vec::new(),
+                refusal: None,
+                consent: None,
+                requested_by: None,
+                requested_at: None,
+                updated_at: now,
+            },
+        );
+        Ok(true)
+    }
+
+    /// MOD-132 M2 P5: `run`'s `run_collect` rows, by `repo_id`.
+    fn run_collect_rows(&self, run: RunId) -> Vec<RunCollect> {
+        self.run_collects
+            .range((run, RepoId(Uuid::nil()))..=(run, RepoId(Uuid::max())))
+            .map(|(_, row)| row.clone())
+            .collect()
+    }
+
+    /// MOD-132 M2 P8: [`WriteStore::await_collect`]: `prepared -> waiting`, fenced.
+    fn await_collect(&mut self, fence: StepFence, run: RunId, now: DateTime<Utc>) -> Result<usize> {
+        self.collect_fence(fence, run, COLLECT_KEY)?;
+        let mut moved = 0;
+        for (_, row) in self
+            .run_collects
+            .range_mut((run, RepoId(Uuid::nil()))..=(run, RepoId(Uuid::max())))
+            .filter(|(_, row)| row.state == CollectState::Prepared)
+        {
+            row.state = CollectState::Waiting;
+            row.updated_at = now;
+            moved += 1;
+        }
+        Ok(moved)
+    }
+
+    /// MOD-132 M2 P10: [`WriteStore::request_collect`]: the run, its status, the user, then the
+    /// moves.
+    fn request_collect(
+        &mut self,
+        run: RunId,
+        consents: &[(RepoId, CollectConsent)],
+        user: UserId,
+        at: DateTime<Utc>,
+    ) -> Result<RequestCollect> {
+        let status = self
+            .runs
+            .get(&run)
+            .ok_or_else(|| StoreError::NotFound {
+                entity: "run",
+                id: run.to_string(),
+            })?
+            .status;
+        if status != RunStatus::AwaitingApproval {
+            return Ok(RequestCollect::RunNotWaiting);
+        }
+        if !self.users.contains_key(&user) {
+            return Err(StoreError::Constraint(references_no_row(
+                "run_collect.requested_by",
+                user,
+                "app_user",
+            )));
+        }
+        let mut moved = 0;
+        for (&(_, repo), row) in self
+            .run_collects
+            .range_mut((run, RepoId(Uuid::nil()))..=(run, RepoId(Uuid::max())))
+            .filter(|(_, row)| row.state.is_requestable())
+        {
+            row.state = CollectState::Requested;
+            row.consent = consents
+                .iter()
+                .find(|(named, _)| *named == repo)
+                .map(|(_, consent)| consent.clone());
+            row.requested_by = Some(user);
+            row.requested_at = Some(at);
+            row.updated_at = at;
+            moved += 1;
+        }
+        Ok(if moved == 0 {
+            RequestCollect::NothingToCollect
+        } else {
+            RequestCollect::Requested(moved)
+        })
+    }
+
+    /// MOD-132 M2 P10: [`WriteStore::pending_collects`]: the box's parked runs with a `requested`
+    /// row, by `(queued_at, id)`.
+    fn pending_collects(&self, box_id: BoxId) -> Vec<RunId> {
+        let mut rows: Vec<(DateTime<Utc>, RunId)> = self
+            .runs
+            .values()
+            .filter(|row| {
+                row.status == RunStatus::AwaitingApproval
+                    && row.executing_box_id == Some(box_id)
+                    && self
+                        .run_collects
+                        .range((row.id, RepoId(Uuid::nil()))..=(row.id, RepoId(Uuid::max())))
+                        .any(|(_, collect)| collect.state == CollectState::Requested)
+            })
+            .map(|row| (row.queued_at, row.id))
+            .collect();
+        rows.sort_unstable();
+        rows.into_iter().map(|(_, run)| run).collect()
+    }
+
+    /// MOD-132 M2 P9: [`WriteStore::settle_collect`]: the shape, the run, the fence, then the
+    /// `requested` row's move.
+    fn settle_collect(
+        &mut self,
+        fence: StepFence,
+        run: RunId,
+        repo: RepoId,
+        outcome: &CollectSettle,
+        at: DateTime<Utc>,
+    ) -> Result<bool> {
+        if let Some(refusal) = outcome.refusal() {
+            return Err(StoreError::Constraint(refusal));
+        }
+        self.collect_fence(fence, run, COLLECT_KEY)?;
+        let Some(row) = self
+            .run_collects
+            .get_mut(&(run, repo))
+            .filter(|row| row.state == CollectState::Requested)
+        else {
+            return Ok(false);
+        };
+        row.state = outcome.state();
+        let (tip, rewritten_from, config_paths, refusal) = match outcome {
+            CollectSettle::Collected { tip } => (Some(tip.clone()), None, Vec::new(), None),
+            CollectSettle::Nothing => (None, None, Vec::new(), None),
+            CollectSettle::NeedsConsent {
+                tip,
+                rewritten_from,
+                config_paths,
+            } => (
+                Some(tip.clone()),
+                rewritten_from.clone(),
+                config_paths.clone(),
+                None,
+            ),
+            CollectSettle::Refused { reason } => (None, None, Vec::new(), Some(reason.clone())),
+        };
+        row.tip = tip;
+        row.rewritten_from = rewritten_from;
+        row.config_paths = config_paths;
+        row.refusal = refusal;
+        row.consent = None;
+        row.updated_at = at;
+        Ok(true)
     }
 
     /// MOD-133 M2 E5: every `refused` record of `run` back to `pending`, refusal and lease
@@ -13216,6 +13444,45 @@ impl WriteStore for MemStore {
     async fn retry_landing(&self, run: RunId) -> Result<usize> {
         let now = self.now();
         Ok(self.write(|state| state.retry_landing(run, now)))
+    }
+
+    async fn record_prepared(&self, fence: StepFence, row: &NewRunCollect) -> Result<bool> {
+        let now = self.now();
+        self.write(|state| state.record_prepared(fence, row, now))
+    }
+
+    async fn run_collects(&self, run: RunId) -> Result<Vec<RunCollect>> {
+        Ok(self.read(|state| state.run_collect_rows(run)))
+    }
+
+    async fn await_collect(&self, fence: StepFence, run: RunId) -> Result<usize> {
+        let now = self.now();
+        self.write(|state| state.await_collect(fence, run, now))
+    }
+
+    async fn request_collect(
+        &self,
+        run: RunId,
+        consents: &[(RepoId, CollectConsent)],
+        user: UserId,
+        at: DateTime<Utc>,
+    ) -> Result<RequestCollect> {
+        self.write(|state| state.request_collect(run, consents, user, at))
+    }
+
+    async fn pending_collects(&self, box_id: BoxId) -> Result<Vec<RunId>> {
+        Ok(self.read(|state| state.pending_collects(box_id)))
+    }
+
+    async fn settle_collect(
+        &self,
+        fence: StepFence,
+        run: RunId,
+        repo: RepoId,
+        outcome: &CollectSettle,
+        at: DateTime<Utc>,
+    ) -> Result<bool> {
+        self.write(|state| state.settle_collect(fence, run, repo, outcome, at))
     }
 
     async fn close_out(

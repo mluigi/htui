@@ -92,6 +92,7 @@ use crate::model::{
     UpstreamEntry, UserId, WaitingCandidate, WaitingPermission, Workspace, WorkspaceBoxPath,
     WorkspaceId, WorkspacePatch, WorkspaceProject, WorkspaceRunCounts, WorkspaceStop,
 };
+use crate::model::{CollectConsent, CollectSettle, NewRunCollect, RequestCollect, RunCollect};
 use crate::model::{EdgeId, EdgeKind, GraphBody, GraphScope, PhasePart, Split, StepGraphEdge};
 use crate::model::{Integration, LandOutcome};
 use crate::model::{PLAN_SUFFIX, STAGE_KEYS, StepRole};
@@ -2329,6 +2330,85 @@ pub trait WriteStore: ReadStore {
     /// # Errors
     /// The backend's own failures only.
     async fn retry_landing(&self, run: RunId) -> Result<usize>;
+
+    // ---- MOD-132 M2 (P5): a driven run's `run_collect` rows ------------------------------------
+
+    /// MOD-132 M2 P5: the `prepare` stage's write. Inserts `row` as a `prepared` row of its run and
+    /// repo, under `fence`; `Ok(false)`, writing nothing, when the pair already has a row (`ON
+    /// CONFLICT DO NOTHING`), so a resumed prepare never seeds a repo twice.
+    ///
+    /// # Errors
+    /// [`StoreError::Constraint`](crate::store::StoreError::Constraint) with
+    /// [`NewRunCollect::refusal`]'s sentence, before anything is read;
+    /// [`StoreError::NotFound`](crate::store::StoreError::NotFound) `{ entity: "run" }`;
+    /// [`StoreError::Fenced`](crate::store::StoreError::Fenced) when the run's `lease_owner` is
+    /// not `fence`'s, naming the run's `prepare` stage row (the nil step when it has none);
+    /// [`StoreError::Constraint`](crate::store::StoreError::Constraint) for an unknown repo.
+    async fn record_prepared(&self, fence: StepFence, row: &NewRunCollect) -> Result<bool>;
+
+    /// MOD-132 M2 P5: the `run_collect` rows of `run`, ordered by `repo_id` bytes; empty for an
+    /// unknown run and for a run that is not driven.
+    ///
+    /// # Errors
+    /// The backend's own failures only.
+    async fn run_collects(&self, run: RunId) -> Result<Vec<RunCollect>>;
+
+    /// MOD-132 M2 P8: the run reached its `collect` stage. Every `prepared` row of `run` becomes
+    /// `waiting`, under `fence`; answers how many moved. Rows in any other state are left alone,
+    /// so a re-park after a stop moves nothing.
+    ///
+    /// # Errors
+    /// [`StoreError::NotFound`](crate::store::StoreError::NotFound) `{ entity: "run" }`;
+    /// [`StoreError::Fenced`](crate::store::StoreError::Fenced) when the run's `lease_owner` is
+    /// not `fence`'s, naming the run's `collect` stage row (the nil step when it has none).
+    async fn await_collect(&self, fence: StepFence, run: RunId) -> Result<usize>;
+
+    /// MOD-132 M2 P5, P10: a person's collect request, one compare-and-set, unfenced (a parked run
+    /// holds no lease). Only while `run` is `awaiting_approval`: every row of it in `waiting`,
+    /// `needs_consent` or `refused` becomes `requested`, with its repo's consent out of `consents`
+    /// (the first one naming the repo) or `NULL`, `requested_by = user`, and `requested_at` and
+    /// `updated_at` at `at`. A consent naming a repo with no moving row is ignored. Rows in any
+    /// other state are left alone.
+    ///
+    /// # Errors
+    /// [`StoreError::NotFound`](crate::store::StoreError::NotFound) `{ entity: "run" }`; the
+    /// backend's own failures, an unknown `user` among them.
+    async fn request_collect(
+        &self,
+        run: RunId,
+        consents: &[(RepoId, CollectConsent)],
+        user: UserId,
+        at: DateTime<Utc>,
+    ) -> Result<RequestCollect>;
+
+    /// MOD-132 M2 P10: the runs `box_id` owes a collect: `executing_box_id = box_id`, status
+    /// `awaiting_approval`, and at least one `requested` row, in `(queued_at, id)` order. The
+    /// request is the row's state, so a box that was offline collects when it comes back.
+    ///
+    /// # Errors
+    /// The backend's own failures only.
+    async fn pending_collects(&self, box_id: BoxId) -> Result<Vec<RunId>>;
+
+    /// MOD-132 M2 P9: one repo's collect answered. A `requested` row of `run` and `repo` moves to
+    /// `outcome`'s state, under `fence`: every outcome fact (`tip`, `rewritten_from`,
+    /// `config_paths`, `refusal`) is overwritten with `outcome`'s, `consent` is cleared, and
+    /// `updated_at` is `at`. `Ok(false)`, writing nothing, when the row is not `requested` or does
+    /// not exist.
+    ///
+    /// # Errors
+    /// [`StoreError::Constraint`](crate::store::StoreError::Constraint) with
+    /// [`CollectSettle::refusal`]'s sentence, before anything is read;
+    /// [`StoreError::NotFound`](crate::store::StoreError::NotFound) `{ entity: "run" }`;
+    /// [`StoreError::Fenced`](crate::store::StoreError::Fenced) when the run's `lease_owner` is
+    /// not `fence`'s, naming the run's `collect` stage row (the nil step when it has none).
+    async fn settle_collect(
+        &self,
+        fence: StepFence,
+        run: RunId,
+        repo: RepoId,
+        outcome: &CollectSettle,
+        at: DateTime<Utc>,
+    ) -> Result<bool>;
 
     /// `R-TUI-9`'s three effects, one transaction (plan D6): the summary document at its next
     /// version, the commits upserted, and the item set to `closed` with `resolution` and
