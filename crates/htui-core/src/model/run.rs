@@ -348,6 +348,18 @@ impl Run {
             None => self.target_box_id,
         }
     }
+
+    /// Whether the run is **driven** (MOD-132 M2 P1): another box drives its work on a target,
+    /// so `executing_box_id` is set and differs from `target_box_id`, and the run names a target.
+    /// A local run's `executing_box_id` is its target box after its claim; a chat run names no
+    /// target. Only a driven run writes `prepare` and `collect` stage rows and `run_collect` rows.
+    #[must_use]
+    pub fn is_driven(&self) -> bool {
+        self.target_id.is_some()
+            && self
+                .executing_box_id
+                .is_some_and(|driver| driver != self.target_box_id)
+    }
 }
 
 /// A row of `run_step` (§5.8).
@@ -1303,6 +1315,18 @@ pub const CAPTURE_KEY: &str = "capture";
 
 /// The capture stage row's reserved position (MOD-164 D3), the first of [`STAGE_KEYS`]'s.
 pub const CAPTURE_POSITION: i32 = -4;
+
+/// The prepare stage's `node_key` (MOD-132 M2 P6): a driven run seeds its target's clones there.
+pub const PREPARE_KEY: &str = "prepare";
+
+/// The prepare stage row's reserved position (MOD-132 M2 P6), the third of [`STAGE_KEYS`]'s.
+pub const PREPARE_POSITION: i32 = -2;
+
+/// The collect stage's `node_key` (MOD-132 M2 P8): a driven run waits there to be collected.
+pub const COLLECT_KEY: &str = "collect";
+
+/// The collect stage row's reserved position (MOD-132 M2 P8), the last of [`STAGE_KEYS`]'s.
+pub const COLLECT_POSITION: i32 = -1;
 
 /// The suffix of an expanded `divide` node's planner key, `<name>:plan` (MOD-138 D11). A phase may
 /// not be named with it (MOD-139 D6, [`phase_name_refusal`](crate::store::phase_name_refusal)), so a
@@ -3493,5 +3517,91 @@ mod tests {
         assert_eq!(super::CAPTURE_KEY, "capture");
         assert_eq!(super::CAPTURE_POSITION, -4);
         assert!(super::STAGE_KEYS.contains(&super::CAPTURE_KEY));
+    }
+
+    /// MOD-132 M2 P6, P8: `prepare` at -2 and `collect` at -1 are stage keys, in
+    /// reserved-position order.
+    #[test]
+    fn prepare_and_collect_are_stage_keys_at_minus_two_and_minus_one() {
+        assert_eq!(super::PREPARE_KEY, "prepare");
+        assert_eq!(super::PREPARE_POSITION, -2);
+        assert_eq!(super::COLLECT_KEY, "collect");
+        assert_eq!(super::COLLECT_POSITION, -1);
+        assert_eq!(super::STAGE_KEYS[2], super::PREPARE_KEY);
+        assert_eq!(super::STAGE_KEYS[3], super::COLLECT_KEY);
+    }
+
+    /// MOD-132 M2 P1: a run is driven when another box drives it on a target it names.
+    #[test]
+    fn is_driven_needs_a_target_and_another_driving_box() {
+        use super::{Run, RunId, RunKind, RunMode};
+        use crate::model::ids::{BoxId, ProjectId, TargetId, UserId};
+        use chrono::{TimeZone as _, Utc};
+
+        let at = Utc.with_ymd_and_hms(2026, 11, 16, 9, 0, 0).unwrap();
+        let here = BoxId::from_uuid(Uuid::from_u128(1));
+        let there = BoxId::from_uuid(Uuid::from_u128(2));
+        let target = TargetId::from_uuid(Uuid::from_u128(3));
+        let run = |target_box_id, executing_box_id, target_id| Run {
+            id: RunId::from_uuid(Uuid::from_u128(1)),
+            project_id: ProjectId::from_uuid(Uuid::from_u128(1)),
+            item_id: None,
+            workspace_id: None,
+            kind: RunKind::Graph,
+            mode: RunMode::Manual,
+            status: RunStatus::Running,
+            target_box_id,
+            executing_box_id,
+            graph_snapshot: None,
+            started_by: UserId::from_uuid(Uuid::from_u128(1)),
+            queued_at: at,
+            started_at: None,
+            finished_at: None,
+            failure: None,
+            repo_scope: Vec::new(),
+            lease_box_id: None,
+            lease_expires_at: None,
+            updated_at: at,
+            target_id,
+            target_source: None,
+        };
+        for (target_box, driver, target_id, driven, why) in [
+            (
+                there,
+                Some(here),
+                Some(target),
+                true,
+                "another box drives a target's work",
+            ),
+            (
+                here,
+                Some(here),
+                Some(target),
+                false,
+                "a local run, claimed",
+            ),
+            (here, None, Some(target), false, "a local run, queued"),
+            (
+                there,
+                None,
+                Some(target),
+                false,
+                "another box's own run, queued",
+            ),
+            (
+                there,
+                Some(here),
+                None,
+                false,
+                "no target: a chat or pre-M2 run",
+            ),
+            (here, Some(here), None, false, "a chat run"),
+        ] {
+            assert_eq!(
+                run(target_box, driver, target_id).is_driven(),
+                driven,
+                "{why}"
+            );
+        }
     }
 }

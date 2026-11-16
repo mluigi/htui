@@ -80,6 +80,7 @@ macro_rules! str_enum {
 pub mod activity;
 pub mod agent;
 pub mod box_;
+pub mod collect;
 pub mod document;
 pub mod event;
 pub mod frontmatter;
@@ -127,6 +128,11 @@ pub use box_::{
     BOX_PROBE_SPEC_KEY, BoxEdit, BoxInfo, BoxKind, BoxProbe, BoxProfile, BoxRecord, BoxRow,
     BoxSettings, BoxTool, DECLARED_TAG_MAX, DEFAULT_MAX_CONCURRENT_ITEMS, Executor, OsFamily,
     ProbedTool, canonical_declared_tags, declared_tags_from_text, is_declared_tag,
+};
+pub use collect::{
+    COLLECT_CONFIRM_PATHS, CollectConsent, CollectSettle, CollectState, NewRunCollect,
+    RequestCollect, RunCollect, collect_column_is_blank, collect_confirm_paths,
+    collect_hash_refused,
 };
 pub use document::{
     Document, DocumentHead, NewDocument, NewOwnerDocument, OwnerDocument, ResolvedInput,
@@ -219,11 +225,12 @@ pub use requirement::{
     RequirementPatch, RequirementRevision, RequirementSpec, RequirementState, RequirementUpdate,
 };
 pub use run::{
-    CAPTURE_KEY, CAPTURE_POSITION, COMMAND_LOG_CAP, COMMAND_LOG_STORE_MAX, ChatRunSpec, CommandLog,
-    CommandRun, CommandRunStatus, GateOutcome, GraphSnapshot, IntegrateSnapshot, McpPick,
-    NewCommandRun, NewRun, NewRunPlan, NewRunStep, NodeRole, PLAN_SUFFIX, PartMerge, PartPremerge,
-    PlanAdmission, PlanStatus, PlanToAdmit, PremergeReport, RepoPremerge, Run, RunFacts, RunKind,
-    RunMode, RunPlan, RunStatus, RunStep, RunStepCommit, RunStepSummary, RunStepTree, RunSummary,
+    CAPTURE_KEY, CAPTURE_POSITION, COLLECT_KEY, COLLECT_POSITION, COMMAND_LOG_CAP,
+    COMMAND_LOG_STORE_MAX, ChatRunSpec, CommandLog, CommandRun, CommandRunStatus, GateOutcome,
+    GraphSnapshot, IntegrateSnapshot, McpPick, NewCommandRun, NewRun, NewRunPlan, NewRunStep,
+    NodeRole, PLAN_SUFFIX, PREPARE_KEY, PREPARE_POSITION, PartMerge, PartPremerge, PlanAdmission,
+    PlanStatus, PlanToAdmit, PremergeReport, RepoPremerge, Run, RunFacts, RunKind, RunMode,
+    RunPlan, RunStatus, RunStep, RunStepCommit, RunStepSummary, RunStepTree, RunSummary,
     RuntimeChanges, STAGE_KEYS, SnapshotCandidate, SnapshotCapture, SnapshotCaptureModel,
     SnapshotDivide, SnapshotEdge, SnapshotGraph, SnapshotJudge, SnapshotMcpServer, SnapshotPart,
     SnapshotPhase, SnapshotSeat, SnapshotSettings, SnapshotSource, SnapshotTemplate,
