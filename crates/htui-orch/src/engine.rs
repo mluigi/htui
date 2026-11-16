@@ -908,6 +908,10 @@ impl WalkScopes {
 /// MOD-164 D11: the run-end capture step, [`Engine::capture`].
 mod capture;
 
+// MOD-132 M2: a driven run's `prepare` and `collect` stages and its collect verb (the module's
+// own docs, so its links resolve there).
+pub mod target;
+
 #[cfg(test)]
 mod walk_scopes {
     use htui_agent::record::{Control, RELAY_GRACE, Signal, control_channel};
@@ -4791,6 +4795,11 @@ where
     /// Every [`EngineError`].
     pub async fn run_to_rest(&self, run: RunId) -> Result<Rest, EngineError> {
         let _scope = self.walks.open(run);
+        // MOD-132 M2 P6: a driven run's prepare stage, before its first node and on every walk
+        // after (claim, resume, recovery, a gate answer); a no-op once its row is `done`.
+        if let Some(rest) = Box::pin(self.prepare_stage(run)).await? {
+            return Ok(rest);
+        }
         // The run's own control, watched for a cancel to forward into the walk (F18). One for the
         // walk: a fresh lookup per wake would read a cancel already seen as a change again.
         let mut watched = (self.parts.control)(run);
@@ -4823,6 +4832,11 @@ where
                     // a future's error: cut, await, raise.
                     match Box::pin(self.pass(run, &flights, &mut end)).await {
                         Ok(Pass::Finished) => {
+                            // MOD-132 M2 P8: a driven run waits at its collect stage instead.
+                            let row = self.run(run).await?;
+                            if row.is_driven() {
+                                return Box::pin(self.arrive_at_collect(&row)).await;
+                            }
                             let now = self.now();
                             self.end_run(run, RunStatus::Done, None, now).await?;
                             self.cleanup_walk(run).await?;
@@ -5150,9 +5164,17 @@ where
         let mut failed: Option<EngineError> = None;
         for step in self.parts.store.run_steps(run.id).await? {
             // MOD-139 M2 (P-19): htui's own stage rows are not the walk's to cut. MOD-164 D11:
-            // but a `capture` row left `pending` or `running` is cancelled with its siblings.
+            // but a `capture` row left `pending` or `running` is cancelled with its siblings, and
+            // so (MOD-132 M2 P9) are a driven run's `prepare` and `collect` rows.
             if (step.role == StepRole::Stage
-                && step.node_key.as_deref() != Some(htui_core::model::CAPTURE_KEY))
+                && !matches!(
+                    step.node_key.as_deref(),
+                    Some(
+                        htui_core::model::CAPTURE_KEY
+                            | htui_core::model::PREPARE_KEY
+                            | htui_core::model::COLLECT_KEY
+                    )
+                ))
                 || !matches!(
                     step.status,
                     StepStatus::Pending | StepStatus::Running | StepStatus::AwaitingApproval
@@ -12183,6 +12205,39 @@ pub async fn resume_stopped_fake(
     let scrubber = RunSecrets::new(orch.secret_source());
     let engine = Engine::new(fake_parts(orch, &graphs, &driver, &scrubber).await?);
     engine.resume_stopped(run).await
+}
+
+/// [`Engine::collect_run`] over the same parts (MOD-132 M2 P9).
+///
+/// # Errors
+/// As [`Engine::collect_run`].
+#[cfg(feature = "test-support")]
+pub async fn collect_run_fake(
+    orch: &crate::fake::FakeOrchestrator,
+    run: RunId,
+) -> Result<target::CollectReport, EngineError> {
+    let graphs = orch.graphs();
+    let driver = |_candidate: &SnapshotCandidate, key: &SessionKey<'_>| orch.driver_for_key(key);
+    let scrubber = RunSecrets::new(orch.secret_source());
+    let engine = Engine::new(fake_parts(orch, &graphs, &driver, &scrubber).await?);
+    Box::pin(engine.collect_run(run)).await
+}
+
+/// [`Engine::request_collect`] over the same parts, as the harness's user (MOD-132 M2 P10).
+///
+/// # Errors
+/// As [`Engine::request_collect`].
+#[cfg(feature = "test-support")]
+pub async fn request_collect_fake(
+    orch: &crate::fake::FakeOrchestrator,
+    run: RunId,
+    consents: &[(RepoId, htui_core::model::CollectConsent)],
+) -> Result<usize, EngineError> {
+    let graphs = orch.graphs();
+    let driver = |_candidate: &SnapshotCandidate, key: &SessionKey<'_>| orch.driver_for_key(key);
+    let scrubber = RunSecrets::new(orch.secret_source());
+    let engine = Engine::new(fake_parts(orch, &graphs, &driver, &scrubber).await?);
+    engine.request_collect(run, consents, orch.user()).await
 }
 
 /// [`Engine::land`] over the same parts (MOD-133 D9).

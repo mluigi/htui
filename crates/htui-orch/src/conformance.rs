@@ -52,14 +52,20 @@ use uuid::Uuid;
 use crate::command::{
     Command, CommandOutcome, EngineError, GateAnswer, OpeningPath, Rest, UnblockCase,
 };
+use crate::engine::target::CollectReport;
 use crate::engine::{Adopted, Next, Resume, SessionKey, Tails};
 use crate::fake::{
-    FakeIsolator, FakeOrchestrator, FakeVerifier, IsolatorCall, RESTART_GAP, ScriptedStep,
-    SessionHold, TestClock, rewrite_as_v1,
+    FakeIsolator, FakeOrchestrator, FakeTargets, FakeVerifier, IsolatorCall, RESTART_GAP,
+    ScriptedStep, SessionHold, TargetCall, TestClock, rewrite_as_v1,
 };
 use crate::isolate::{ChangedPaths, Clock as _};
 use crate::promote;
 use crate::status::RunFailure;
+use crate::target::collect::CollectOutcome;
+use htui_core::model::{
+    COLLECT_KEY, COLLECT_POSITION, CollectConsent, CollectState, IntegrateMode, PREPARE_KEY,
+    PREPARE_POSITION, RepoPatch, RunCollect,
+};
 
 /// What a case needs to be handed, and nothing more (plan D18).
 ///
@@ -290,6 +296,35 @@ pub trait Orchestrate {
     /// MOD-125 M3 F1 (review L4): the next session of `(phase, attempt)` (or of one session's
     /// `slot`) reports `id` in its banner, where the fake derives `fake-<step>`.
     fn rename_banner(&self, phase: &str, attempt: i32, slot: Option<(i32, u32)>, id: &str);
+
+    /// MOD-132 M2 P3: the scripted targets a driven run is prepared on and collected from.
+    fn targets(&self) -> &FakeTargets;
+
+    /// MOD-132 M2 P2: the child box and the `docker` target a driven run runs on, seeded once.
+    async fn driven(&self) -> (htui_core::model::BoxId, htui_core::model::TargetId);
+
+    /// MOD-132 M2 P2: enqueues `item` on the [`driven`](Orchestrate::driven) target; claim it
+    /// with [`claim`](Orchestrate::claim).
+    ///
+    /// # Errors
+    /// [`Engine::enqueue`](crate::engine::Engine::enqueue)'s.
+    async fn enqueue_driven(&self, item: ItemId) -> Result<RunId, EngineError>;
+
+    /// MOD-132 M2 P10: `Engine::request_collect` as the harness's user.
+    ///
+    /// # Errors
+    /// As `Engine::request_collect`.
+    async fn request_collect(
+        &self,
+        run: RunId,
+        consents: &[(RepoId, CollectConsent)],
+    ) -> Result<usize, EngineError>;
+
+    /// MOD-132 M2 P9: `Engine::collect_run`.
+    ///
+    /// # Errors
+    /// As `Engine::collect_run`.
+    async fn collect_run(&self, run: RunId) -> Result<CollectReport, EngineError>;
 }
 
 impl Orchestrate for FakeOrchestrator {
@@ -448,6 +483,30 @@ impl Orchestrate for FakeOrchestrator {
 
     fn rename_banner(&self, phase: &str, attempt: i32, slot: Option<(i32, u32)>, id: &str) {
         Self::rename_banner(self, phase, attempt, slot, id);
+    }
+
+    fn targets(&self) -> &FakeTargets {
+        &self.targets
+    }
+
+    async fn driven(&self) -> (htui_core::model::BoxId, htui_core::model::TargetId) {
+        Self::driven(self).await
+    }
+
+    async fn enqueue_driven(&self, item: ItemId) -> Result<RunId, EngineError> {
+        Box::pin(Self::enqueue_driven(self, item)).await
+    }
+
+    async fn request_collect(
+        &self,
+        run: RunId,
+        consents: &[(RepoId, CollectConsent)],
+    ) -> Result<usize, EngineError> {
+        Box::pin(crate::engine::request_collect_fake(self, run, consents)).await
+    }
+
+    async fn collect_run(&self, run: RunId) -> Result<CollectReport, EngineError> {
+        Box::pin(crate::engine::collect_run_fake(self, run)).await
     }
 }
 
@@ -1123,6 +1182,27 @@ pub const CASES: &[&str] = &[
     "a_capture_after_a_walk_cut_still_finishes_the_run",
     "a_sibling_ending_during_a_live_capture_leaves_it_be",
     "a_live_capture_admits_nothing_new",
+    // MOD-132 M2 T3: a driven run's prepare and collect stages (plan P6, P8, P9): no stage row on
+    // a local run, prepare before the first node, the park at collect, collect's outcomes (every
+    // repo, consent asked and given, a refusal retried, one refused repo of two), a refused
+    // prepare, a stop and a crash during prepare, a stopped collect re-parked, a cancel, the
+    // collect verb's refusals, the refused gate answer, and capture after collect.
+    "a_local_run_writes_no_prepare_or_collect_row",
+    "a_driven_run_prepares_each_repo_before_its_first_step",
+    "a_driven_run_parks_at_collect_and_is_not_done",
+    "collecting_every_repo_ends_the_driven_run_done",
+    "a_collect_needing_consent_leaves_the_run_parked",
+    "a_second_collect_with_consent_ends_the_run",
+    "a_refused_collect_leaves_the_run_parked_and_a_retry_collects",
+    "one_refused_repo_of_two_keeps_the_run_parked",
+    "a_refused_prepare_fails_the_driven_run",
+    "a_stop_during_prepare_resumes_without_seeding_twice",
+    "a_crashed_prepare_is_rerun_on_recovery",
+    "a_stopped_run_at_collect_re_parks_on_resume",
+    "cancelling_a_parked_driven_run_cancels_its_collect_row",
+    "collect_run_refuses_a_local_run_and_a_run_not_parked",
+    "approving_the_collect_row_is_refused",
+    "capture_runs_after_collect_not_at_the_park",
 ];
 
 /// Run one case by name.
@@ -1146,6 +1226,7 @@ pub async fn run_case<H: CaseHarness>(name: &str, harness: &H) {
 /// On a name [`CASES`] holds and this `match` does not.
 fn case<'a, H: CaseHarness>(name: &str, harness: &'a H) -> Pin<Box<dyn Future<Output = ()> + 'a>> {
     hand_back_case(name, harness)
+        .or_else(|| driven_case(name, harness))
         .or_else(|| persona_case(name, harness))
         .or_else(|| memory_case(name, harness))
         .or_else(|| capture_case(name, harness))
@@ -19158,6 +19239,1024 @@ async fn a_stopped_judge_reruns_fresh_and_reads_the_reruns_verdict<H: CaseHarnes
     );
 }
 
+// -- MOD-132 M2 T3: a driven run's prepare and collect stages (plan P6, P8, P9) --------------------
+
+/// MOD-132 M2's cases, in a frame of their own (each arm boxed, the stack rule of [`case`]).
+fn driven_case<'a, H: CaseHarness>(
+    name: &str,
+    harness: &'a H,
+) -> Option<Pin<Box<dyn Future<Output = ()> + 'a>>> {
+    Some(match name {
+        "a_local_run_writes_no_prepare_or_collect_row" => {
+            Box::pin(a_local_run_writes_no_prepare_or_collect_row(harness))
+        }
+        "a_driven_run_prepares_each_repo_before_its_first_step" => Box::pin(
+            a_driven_run_prepares_each_repo_before_its_first_step(harness),
+        ),
+        "a_driven_run_parks_at_collect_and_is_not_done" => {
+            Box::pin(a_driven_run_parks_at_collect_and_is_not_done(harness))
+        }
+        "collecting_every_repo_ends_the_driven_run_done" => {
+            Box::pin(collecting_every_repo_ends_the_driven_run_done(harness))
+        }
+        "a_collect_needing_consent_leaves_the_run_parked" => {
+            Box::pin(a_collect_needing_consent_leaves_the_run_parked(harness))
+        }
+        "a_second_collect_with_consent_ends_the_run" => {
+            Box::pin(a_second_collect_with_consent_ends_the_run(harness))
+        }
+        "a_refused_collect_leaves_the_run_parked_and_a_retry_collects" => {
+            Box::pin(a_refused_collect_leaves_the_run_parked_and_a_retry_collects(harness))
+        }
+        "one_refused_repo_of_two_keeps_the_run_parked" => {
+            Box::pin(one_refused_repo_of_two_keeps_the_run_parked(harness))
+        }
+        "a_refused_prepare_fails_the_driven_run" => {
+            Box::pin(a_refused_prepare_fails_the_driven_run(harness))
+        }
+        "a_stop_during_prepare_resumes_without_seeding_twice" => {
+            Box::pin(a_stop_during_prepare_resumes_without_seeding_twice(harness))
+        }
+        "a_crashed_prepare_is_rerun_on_recovery" => {
+            Box::pin(a_crashed_prepare_is_rerun_on_recovery(harness))
+        }
+        "a_stopped_run_at_collect_re_parks_on_resume" => {
+            Box::pin(a_stopped_run_at_collect_re_parks_on_resume(harness))
+        }
+        "cancelling_a_parked_driven_run_cancels_its_collect_row" => Box::pin(
+            cancelling_a_parked_driven_run_cancels_its_collect_row(harness),
+        ),
+        "collect_run_refuses_a_local_run_and_a_run_not_parked" => Box::pin(
+            collect_run_refuses_a_local_run_and_a_run_not_parked(harness),
+        ),
+        "approving_the_collect_row_is_refused" => {
+            Box::pin(approving_the_collect_row_is_refused(harness))
+        }
+        "capture_runs_after_collect_not_at_the_park" => {
+            Box::pin(capture_runs_after_collect_not_at_the_park(harness))
+        }
+        _ => return None,
+    })
+}
+
+/// The scripted reason a refused target answers with in these cases.
+const UNREACHABLE: &str = "target `driven docker` did not answer: connection timed out";
+
+/// Two repos in the demo project, both in `FEAT-3`'s scope: `htui`, primary and integrated by
+/// `push`, and `docs`, left `local`. Answers `(push, local)`.
+async fn driven_repos<O: Orchestrate>(orch: &O) -> (RepoId, RepoId) {
+    let push = RepoId::new();
+    let row = orch
+        .store()
+        .create_repo(NewRepo {
+            id: push,
+            project_id: ids::PROJECT_HTUI,
+            name: "htui".to_owned(),
+            remote_url: Some("https://forge.example/o/htui.git".to_owned()),
+            default_branch: "main".to_owned(),
+            is_primary: true,
+        })
+        .await
+        .expect("the demo project has no repo yet");
+    let moved = orch
+        .store()
+        .update_repo(
+            push,
+            row.updated_at,
+            RepoPatch {
+                integrate: Some(Some(IntegrateMode::Push)),
+                ..RepoPatch::default()
+            },
+        )
+        .await
+        .expect("the repo is there");
+    assert!(matches!(moved, CasOutcome::Applied(_)), "{moved:?}");
+    let local = RepoId::new();
+    orch.store()
+        .create_repo(NewRepo {
+            id: local,
+            project_id: ids::PROJECT_HTUI,
+            name: "docs".to_owned(),
+            remote_url: None,
+            default_branch: "main".to_owned(),
+            is_primary: false,
+        })
+        .await
+        .expect("a second repo of another name");
+    // Both repos in `FEAT-3`'s scope: undeclared, an item holds its primary repo only.
+    touch(orch, ids::HTUI_FEAT_3, &["htui:src/**", "docs:guide/**"]).await;
+    (push, local)
+}
+
+/// `FEAT-3` ungated over [`driven_repos`], enqueued on the driven target and not yet claimed.
+/// Answers `(run, push, local)`.
+async fn driven_feat_3<O: Orchestrate>(orch: &O) -> (RunId, RepoId, RepoId) {
+    feat_3_gated(orch, Gate::Never, |_| {}).await;
+    let (push, local) = driven_repos(orch).await;
+    let run = orch
+        .enqueue_driven(ids::HTUI_FEAT_3)
+        .await
+        .expect("the driven target is runnable in tests");
+    (run, push, local)
+}
+
+/// [`driven_feat_3`] claimed and walked to its park at `collect`.
+async fn parked_driven<O: Orchestrate>(orch: &O) -> (RunId, RepoId, RepoId) {
+    let (run, push, local) = driven_feat_3(orch).await;
+    let rest = claimed_rest(orch, run).await;
+    assert_eq!(rest.run, RunStatus::AwaitingApproval, "{rest:?}");
+    (run, push, local)
+}
+
+/// `claim` of `run`, unwrapped to its rest.
+async fn claimed_rest<O: Orchestrate>(orch: &O, run: RunId) -> Rest {
+    match orch.claim(run).await.expect("the driven run is claimed") {
+        CommandOutcome::Started { rest, .. } => rest,
+        other => panic!("`claim` answers `Started`, not {other:?}"),
+    }
+}
+
+/// The run's `run_collect` rows, by repo.
+async fn collects_of<O: Orchestrate>(orch: &O, run: RunId) -> Vec<RunCollect> {
+    orch.store()
+        .run_collects(run)
+        .await
+        .expect("MemStore never fails a read")
+}
+
+/// The run's `run_collect` row of `repo`.
+async fn collect_of<O: Orchestrate>(orch: &O, run: RunId, repo: RepoId) -> RunCollect {
+    collects_of(orch, run)
+        .await
+        .into_iter()
+        .find(|row| row.repo_id == repo)
+        .unwrap_or_else(|| panic!("repo {repo} has a run_collect row"))
+}
+
+/// The run's stage rows keyed `key`.
+fn stage_rows<'s>(steps: &'s [RunStep], key: &str) -> Vec<&'s RunStep> {
+    steps
+        .iter()
+        .filter(|step| step.role == StepRole::Stage && step.node_key.as_deref() == Some(key))
+        .collect()
+}
+
+/// The run's one stage row keyed `key`.
+fn stage_row(steps: &[RunStep], key: &str) -> RunStep {
+    let rows = stage_rows(steps, key);
+    let [row] = rows.as_slice() else {
+        panic!("one `{key}` row: {steps:?}");
+    };
+    (*row).clone()
+}
+
+/// The repos `prepare` was asked to seed, in call order.
+fn prepared_repos<O: Orchestrate>(orch: &O) -> Vec<RepoId> {
+    orch.targets()
+        .calls()
+        .into_iter()
+        .filter_map(|call| match call {
+            TargetCall::Prepare { req, .. } => Some(req.repo),
+            TargetCall::Collect { .. } => None,
+        })
+        .collect()
+}
+
+/// The collect requests made so far, in call order.
+fn collect_requests<O: Orchestrate>(orch: &O) -> Vec<crate::target::ops::CollectRepo> {
+    orch.targets()
+        .calls()
+        .into_iter()
+        .filter_map(|call| match call {
+            TargetCall::Collect { req, .. } => Some(req),
+            TargetCall::Prepare { .. } => None,
+        })
+        .collect()
+}
+
+/// A request for every waiting repo, then the collect.
+async fn request_and_collect<O: Orchestrate>(
+    orch: &O,
+    run: RunId,
+    consents: &[(RepoId, CollectConsent)],
+) -> CollectReport {
+    orch.request_collect(run, consents)
+        .await
+        .expect("the run waits at collect");
+    orch.collect_run(run)
+        .await
+        .expect("the driving box collects")
+}
+
+/// `htui/item/<key>` of `FEAT-3`.
+async fn feat_3_branch<O: Orchestrate>(orch: &O) -> String {
+    format!("htui/item/{}", item_of(orch, ids::HTUI_FEAT_3).await.key)
+}
+
+/// A run claimed by hand, a `prepare` row live at -2, and `push` already seeded and recorded:
+/// the rows a walk leaves when it dies (or stops) between its two repos.
+async fn half_prepared<O: Orchestrate>(orch: &O) -> (RunId, RepoId, RepoId, StepId) {
+    let (run, push, local) = driven_feat_3(orch).await;
+    let claim = orch
+        .store()
+        .claim_run(
+            run,
+            ids::BOX,
+            orch.owner(),
+            orch.clock().now(),
+            TimeDelta::seconds(60),
+        )
+        .await
+        .expect("the driven run is claimable here");
+    assert_eq!(claim, Claim::Admitted);
+    let prepare = forge_stage(orch, run, PREPARE_POSITION, PREPARE_KEY).await;
+    assert!(
+        orch.store()
+            .record_prepared(
+                StepFence::Lease(orch.owner()),
+                &htui_core::model::NewRunCollect {
+                    run_id: run,
+                    repo_id: push,
+                    target_dir: crate::target::ops::target_dir(run, push),
+                    run_branch: crate::target::ops::run_branch(run),
+                    base: FakeTargets::base_of(push),
+                    local_branch: feat_3_branch(orch).await,
+                },
+            )
+            .await
+            .expect("the claim's lease is this owner's"),
+        "the first repo is recorded"
+    );
+    (run, push, local, prepare)
+}
+
+/// A `stage` row `key` at `position`, created and moved `running` by hand.
+async fn forge_stage<O: Orchestrate>(orch: &O, run: RunId, position: i32, key: &str) -> StepId {
+    let step = orch
+        .store()
+        .create_step(htui_core::model::NewRunStep {
+            id: StepId::new(),
+            run_id: run,
+            position,
+            attempt: 1,
+            fanout_index: 0,
+            phase_name: key.to_owned(),
+            agent_id: None,
+            model: None,
+            role: StepRole::Stage,
+            parent_step_id: None,
+            node_key: Some(key.to_owned()),
+        })
+        .await
+        .expect("a stage row of the run");
+    assert!(
+        orch.store()
+            .transition_step(
+                step.id,
+                StepStatus::Pending,
+                StepStatus::Running,
+                orch.clock().now()
+            )
+            .await
+            .expect("the row is there")
+    );
+    step.id
+}
+
+/// MOD-132 M2 P1: a local run writes no `prepare` or `collect` row and no `run_collect` row, and
+/// asks no target anything.
+async fn a_local_run_writes_no_prepare_or_collect_row<H: CaseHarness>(harness: &H) {
+    let orch = harness.fresh();
+    feat_3_gated(&orch, Gate::Never, |_| {}).await;
+    driven_repos(&orch).await;
+    let (run, rest) = start(&orch, ids::HTUI_FEAT_3).await;
+    assert_eq!(rest.run, RunStatus::Done);
+    assert!(!run_of(&orch, run).await.is_driven());
+    let steps = steps_of(&orch, run).await;
+    assert!(
+        stage_rows(&steps, PREPARE_KEY).is_empty() && stage_rows(&steps, COLLECT_KEY).is_empty(),
+        "{steps:?}"
+    );
+    assert!(collects_of(&orch, run).await.is_empty());
+    assert!(orch.targets().calls().is_empty());
+}
+
+/// MOD-132 M2 P6: a driven run's `prepare` row is `done` at -2 before position 0's first step;
+/// each repo of its scope is seeded once at its own directory and branch, recorded in its
+/// `run_collect` row, and registered as the target box's checkout (D3).
+async fn a_driven_run_prepares_each_repo_before_its_first_step<H: CaseHarness>(harness: &H) {
+    let orch = harness.fresh();
+    let (run, push, local) = parked_driven(&orch).await;
+    let (child, target) = orch.driven().await;
+    let mut scope = run_of(&orch, run).await.repo_scope;
+    scope.sort_unstable();
+    let mut both = vec![push, local];
+    both.sort_unstable();
+    assert_eq!(scope, both, "the item's default scope is both repos");
+
+    let steps = steps_of(&orch, run).await;
+    let prepare = stage_row(&steps, PREPARE_KEY);
+    assert_eq!(
+        (
+            prepare.position,
+            prepare.attempt,
+            prepare.phase_name.as_str(),
+            prepare.status
+        ),
+        (PREPARE_POSITION, 1, PREPARE_KEY, StepStatus::Done)
+    );
+    let first = at(&steps, 0, 1);
+    assert!(
+        prepare.finished_at.is_some() && prepare.finished_at <= first.started_at,
+        "prepare ended before the first step started: {prepare:?} {first:?}"
+    );
+
+    let mut seeded = prepared_repos(&orch);
+    seeded.sort_unstable();
+    assert_eq!(seeded, both, "each repo seeded once");
+    let branch = feat_3_branch(&orch).await;
+    for (repo, remote) in [
+        (push, Some("https://forge.example/o/htui.git")),
+        (local, None),
+    ] {
+        let request = orch
+            .targets()
+            .calls()
+            .into_iter()
+            .find_map(|call| match call {
+                TargetCall::Prepare { target: on, req } if req.repo == repo => Some((on, req)),
+                _ => None,
+            })
+            .expect("the repo was prepared");
+        assert_eq!(
+            request,
+            (
+                target,
+                crate::target::ops::PrepareRepo {
+                    repo,
+                    base_branch: "main".to_owned(),
+                    remote_url: remote.map(str::to_owned),
+                    target_dir: format!("htui-runs/{run}/{repo}"),
+                    run_branch: format!("htui/run/{run}"),
+                }
+            )
+        );
+        let row = collect_of(&orch, run, repo).await;
+        assert_eq!(
+            (
+                row.target_dir.as_str(),
+                row.run_branch.as_str(),
+                row.base.as_str(),
+                row.local_branch.as_str(),
+            ),
+            (
+                format!("htui-runs/{run}/{repo}").as_str(),
+                format!("htui/run/{run}").as_str(),
+                FakeTargets::base_of(repo).as_str(),
+                branch.as_str(),
+            )
+        );
+        let paths = orch
+            .store()
+            .repo_box_paths(repo)
+            .await
+            .expect("MemStore never fails a read");
+        assert!(
+            paths.iter().any(|path| path.box_id == child
+                && path.local_path == format!("/fake/targets/{target}/htui-runs/{run}/{repo}")),
+            "the clone is the target box's checkout: {paths:?}"
+        );
+    }
+}
+
+/// MOD-132 M2 P8: after its last node a driven run parks at its `collect` row (-1), its repos
+/// waiting and the item noted; it is not `done`, and no integration is written yet.
+async fn a_driven_run_parks_at_collect_and_is_not_done<H: CaseHarness>(harness: &H) {
+    let orch = harness.fresh();
+    let (run, _, _) = parked_driven(&orch).await;
+    let row = run_of(&orch, run).await;
+    assert_eq!(
+        (row.status, row.finished_at, row.failure),
+        (RunStatus::AwaitingApproval, None, None)
+    );
+    let steps = steps_of(&orch, run).await;
+    let collect = stage_row(&steps, COLLECT_KEY);
+    assert_eq!(
+        (collect.position, collect.attempt, collect.status),
+        (COLLECT_POSITION, 1, StepStatus::AwaitingApproval)
+    );
+    assert!(
+        steps
+            .iter()
+            .filter(|step| step.position >= 0)
+            .all(|step| step.status == StepStatus::Done),
+        "every node walked: {steps:?}"
+    );
+    assert!(
+        collects_of(&orch, run)
+            .await
+            .iter()
+            .all(|row| row.state == CollectState::Waiting)
+    );
+    let notes = notes_of(&orch, ids::HTUI_FEAT_3).await;
+    assert!(
+        notes
+            .iter()
+            .any(|note| note.starts_with("waiting to collect")
+                && note.contains("`htui`")
+                && note.contains("`docs`")
+                && note.contains("`driven docker`")),
+        "{notes:?}"
+    );
+    assert!(
+        orch.store()
+            .integrations(run)
+            .await
+            .expect("MemStore never fails a read")
+            .is_empty(),
+        "nothing lands before the collect"
+    );
+}
+
+/// MOD-132 M2 P9: a collect of every repo ends the run `done`, the collect row `done` and
+/// carrying each collected tip; integration is written from those commits (a record for the
+/// `push` repo, none for the `local` one), and the `local` repo's note says to merge it.
+async fn collecting_every_repo_ends_the_driven_run_done<H: CaseHarness>(harness: &H) {
+    let orch = harness.fresh();
+    let (run, push, local) = parked_driven(&orch).await;
+    assert_eq!(
+        orch.request_collect(run, &[])
+            .await
+            .expect("the run waits at collect"),
+        2
+    );
+    let report = orch
+        .collect_run(run)
+        .await
+        .expect("the driving box collects");
+    assert_eq!(report.rest.run, RunStatus::Done);
+    assert!(
+        report
+            .repos
+            .iter()
+            .all(|row| row.state == CollectState::Collected)
+    );
+    assert_eq!(run_of(&orch, run).await.status, RunStatus::Done);
+
+    let branch = feat_3_branch(&orch).await;
+    let requests = collect_requests(&orch);
+    assert_eq!(requests.len(), 2, "{requests:?}");
+    for request in &requests {
+        assert_eq!(
+            (
+                request.base.as_str(),
+                request.local_branch.as_str(),
+                request.consent.as_ref(),
+                request.extra_confirm_paths.len()
+            ),
+            (
+                FakeTargets::base_of(request.repo).as_str(),
+                branch.as_str(),
+                None,
+                0
+            )
+        );
+    }
+
+    let collect = stage_row(&steps_of(&orch, run).await, COLLECT_KEY);
+    assert_eq!(collect.status, StepStatus::Done);
+    let mut commits = orch
+        .store()
+        .step_commits(collect.id)
+        .await
+        .expect("MemStore never fails a read")
+        .into_iter()
+        .map(|commit| (commit.repo_id, commit.before_hash, commit.after_hash))
+        .collect::<Vec<_>>();
+    commits.sort_unstable();
+    let mut expected = [push, local]
+        .map(|repo| {
+            (
+                repo,
+                FakeTargets::base_of(repo),
+                Some(FakeTargets::tip_of(repo)),
+            )
+        })
+        .to_vec();
+    expected.sort_unstable();
+    assert_eq!(commits, expected);
+
+    let records = orch
+        .store()
+        .integrations(run)
+        .await
+        .expect("MemStore never fails a read");
+    assert_eq!(
+        records
+            .iter()
+            .map(|record| (record.repo_id, record.mode))
+            .collect::<Vec<_>>(),
+        [(push, IntegrateMode::Push)],
+        "a record for the push repo, none for the local one"
+    );
+    let notes = notes_of(&orch, ids::HTUI_FEAT_3).await;
+    assert!(
+        notes.contains(&format!(
+            "collected `docs` onto {branch}; merge it when you are ready"
+        )),
+        "{notes:?}"
+    );
+    assert!(
+        notes
+            .iter()
+            .any(|note| note.starts_with("collected `htui` from target `driven docker`")),
+        "{notes:?}"
+    );
+}
+
+/// A rewrite the person must consent to, with one host-executing path.
+fn needs_consent() -> CollectOutcome {
+    CollectOutcome::NeedsConsent {
+        tip: "ab".repeat(20),
+        rewritten_from: Some("cd".repeat(20)),
+        config_paths: vec![".claude/settings.json".to_owned()],
+    }
+}
+
+/// MOD-132 M2 P9: a collect that needs consent leaves the run parked, its row `needs_consent`
+/// with the tip, the rewritten-from and the paths; the other repo is collected.
+async fn a_collect_needing_consent_leaves_the_run_parked<H: CaseHarness>(harness: &H) {
+    let orch = harness.fresh();
+    let (run, push, local) = parked_driven(&orch).await;
+    orch.targets().script_collect(push, needs_consent());
+    let report = request_and_collect(&orch, run, &[]).await;
+    assert_eq!(report.rest.run, RunStatus::AwaitingApproval);
+    assert_eq!(run_of(&orch, run).await.status, RunStatus::AwaitingApproval);
+    assert_eq!(
+        stage_row(&steps_of(&orch, run).await, COLLECT_KEY).status,
+        StepStatus::AwaitingApproval
+    );
+    let row = collect_of(&orch, run, push).await;
+    assert_eq!(
+        (
+            row.state,
+            row.tip,
+            row.rewritten_from,
+            row.config_paths,
+            row.consent
+        ),
+        (
+            CollectState::NeedsConsent,
+            Some("ab".repeat(20)),
+            Some("cd".repeat(20)),
+            vec![".claude/settings.json".to_owned()],
+            None
+        )
+    );
+    assert_eq!(
+        collect_of(&orch, run, local).await.state,
+        CollectState::Collected
+    );
+    let notes = notes_of(&orch, ids::HTUI_FEAT_3).await;
+    assert!(
+        notes.iter().any(|note| note.starts_with(
+            "collecting `htui` from target `driven docker` needs your consent to tip abababa"
+        ) && note.contains(".claude/settings.json")),
+        "{notes:?}"
+    );
+}
+
+/// MOD-132 M2 P9: the second collect carries the person's consent to the target and, its repo
+/// moved, the run ends `done` with the forced tip among the collect row's commits.
+async fn a_second_collect_with_consent_ends_the_run<H: CaseHarness>(harness: &H) {
+    let orch = harness.fresh();
+    let (run, push, _) = parked_driven(&orch).await;
+    orch.targets().script_collect(push, needs_consent());
+    request_and_collect(&orch, run, &[]).await;
+
+    let consent = CollectConsent {
+        tip: "ab".repeat(20),
+        from: Some("cd".repeat(20)),
+        force: true,
+        config_paths: vec![".claude/settings.json".to_owned()],
+    };
+    orch.targets().script_collect(
+        push,
+        CollectOutcome::Forced {
+            from: "cd".repeat(20),
+            tip: "ab".repeat(20),
+        },
+    );
+    assert_eq!(
+        orch.request_collect(run, &[(push, consent)])
+            .await
+            .expect("the run still waits"),
+        1,
+        "only the repo that needs consent is asked again"
+    );
+    let report = orch
+        .collect_run(run)
+        .await
+        .expect("the driving box collects");
+    assert_eq!(report.rest.run, RunStatus::Done);
+    assert_eq!(run_of(&orch, run).await.status, RunStatus::Done);
+    let last = collect_requests(&orch)
+        .into_iter()
+        .rev()
+        .find(|request| request.repo == push)
+        .expect("push was collected");
+    assert_eq!(
+        last.consent,
+        Some(crate::target::collect::Consent {
+            tip: "ab".repeat(20),
+            from: Some("cd".repeat(20)),
+            force: true,
+            config_paths: vec![".claude/settings.json".to_owned()],
+        })
+    );
+    let collect = stage_row(&steps_of(&orch, run).await, COLLECT_KEY);
+    let commits = orch
+        .store()
+        .step_commits(collect.id)
+        .await
+        .expect("MemStore never fails a read");
+    assert!(
+        commits
+            .iter()
+            .any(|commit| commit.repo_id == push && commit.after_hash == Some("ab".repeat(20))),
+        "{commits:?}"
+    );
+}
+
+/// MOD-132 M2 P9 (D5): an unreachable target refuses the collect: the run stays parked, each row
+/// `refused` with the channel's sentence; a retry collects and ends the run `done`.
+async fn a_refused_collect_leaves_the_run_parked_and_a_retry_collects<H: CaseHarness>(harness: &H) {
+    let orch = harness.fresh();
+    let (run, push, local) = parked_driven(&orch).await;
+    orch.targets().refuse_collect(push, UNREACHABLE);
+    orch.targets().refuse_collect(local, UNREACHABLE);
+    let report = request_and_collect(&orch, run, &[]).await;
+    assert_eq!(report.rest.run, RunStatus::AwaitingApproval);
+    for repo in [push, local] {
+        let row = collect_of(&orch, run, repo).await;
+        assert_eq!(
+            (row.state, row.refusal.as_deref()),
+            (CollectState::Refused, Some(UNREACHABLE))
+        );
+    }
+    let notes = notes_of(&orch, ids::HTUI_FEAT_3).await;
+    assert!(
+        notes.contains(&format!(
+            "collecting `htui` from target `driven docker` was refused: {UNREACHABLE}"
+        )),
+        "{notes:?}"
+    );
+
+    let report = request_and_collect(&orch, run, &[]).await;
+    assert_eq!(report.rest.run, RunStatus::Done);
+    assert_eq!(run_of(&orch, run).await.status, RunStatus::Done);
+}
+
+/// MOD-132 M2 P9: one repo of two refused keeps the run parked; the refusal names that repo
+/// alone, and the other repo is home.
+async fn one_refused_repo_of_two_keeps_the_run_parked<H: CaseHarness>(harness: &H) {
+    let orch = harness.fresh();
+    let (run, push, local) = parked_driven(&orch).await;
+    orch.targets().refuse_collect(local, UNREACHABLE);
+    let report = request_and_collect(&orch, run, &[]).await;
+    assert_eq!(report.rest.run, RunStatus::AwaitingApproval);
+    assert_eq!(run_of(&orch, run).await.status, RunStatus::AwaitingApproval);
+    let states: Vec<(RepoId, CollectState)> = report
+        .repos
+        .iter()
+        .map(|row| (row.repo_id, row.state))
+        .collect();
+    assert!(
+        states.contains(&(push, CollectState::Collected)),
+        "{states:?}"
+    );
+    assert!(
+        states.contains(&(local, CollectState::Refused)),
+        "{states:?}"
+    );
+    let refused: Vec<String> = notes_of(&orch, ids::HTUI_FEAT_3)
+        .await
+        .into_iter()
+        .filter(|note| note.contains("was refused"))
+        .collect();
+    assert_eq!(
+        refused,
+        [format!(
+            "collecting `docs` from target `driven docker` was refused: {UNREACHABLE}"
+        )]
+    );
+    assert!(
+        orch.store()
+            .integrations(run)
+            .await
+            .expect("MemStore never fails a read")
+            .is_empty(),
+        "nothing lands while a repo is away"
+    );
+}
+
+/// MOD-132 M2 P6 step 4: a refused seed fails the prepare row and the run, naming the repo, the
+/// target and the reason; no node runs.
+async fn a_refused_prepare_fails_the_driven_run<H: CaseHarness>(harness: &H) {
+    let orch = harness.fresh();
+    let (run, _, local) = driven_feat_3(&orch).await;
+    orch.targets()
+        .refuse_prepare(local, "no space left on the target");
+    let rest = claimed_rest(&orch, run).await;
+    assert_eq!(rest.run, RunStatus::Failed);
+    let row = run_of(&orch, run).await;
+    let failure = row.failure.expect("a failed run says why");
+    assert_eq!(row.status, RunStatus::Failed);
+    assert_eq!(
+        failure,
+        crate::engine::target::prepare_failed(
+            "docs",
+            "driven docker",
+            "no space left on the target"
+        )
+    );
+    let steps = steps_of(&orch, run).await;
+    let prepare = stage_row(&steps, PREPARE_KEY);
+    assert_eq!(
+        (prepare.status, prepare.gate_note.as_deref()),
+        (StepStatus::Failed, Some(failure.as_str()))
+    );
+    assert!(
+        steps.iter().all(|step| step.position < 0),
+        "no node ran: {steps:?}"
+    );
+    assert!(
+        collects_of(&orch, run)
+            .await
+            .iter()
+            .all(|row| row.repo_id != local),
+        "the refused repo has no row"
+    );
+}
+
+/// MOD-132 M2 P6: a stop between two repos leaves the prepare row `stopped`; the resume moves
+/// it back to `running` on the same row and seeds only the repo that has no row yet.
+async fn a_stop_during_prepare_resumes_without_seeding_twice<H: CaseHarness>(harness: &H) {
+    let orch = harness.fresh();
+    let (run, push, local, prepare) = half_prepared(&orch).await;
+    assert!(
+        orch.store()
+            .stop_run(run, orch.owner())
+            .await
+            .expect("the run is this owner's"),
+        "stopped"
+    );
+    assert_eq!(
+        stage_row(&steps_of(&orch, run).await, PREPARE_KEY).status,
+        StepStatus::Stopped
+    );
+
+    let rest = orch
+        .resume_stopped(run)
+        .await
+        .expect("the resume walks")
+        .expect("the stopped run resumes");
+    assert_eq!(rest.run, RunStatus::AwaitingApproval);
+    let row = stage_row(&steps_of(&orch, run).await, PREPARE_KEY);
+    assert_eq!((row.id, row.status), (prepare, StepStatus::Done));
+    assert_eq!(prepared_repos(&orch), [local], "push is not seeded twice");
+    assert_eq!(collects_of(&orch, run).await.len(), 2);
+    assert_eq!(
+        collect_of(&orch, run, push).await.base,
+        FakeTargets::base_of(push)
+    );
+}
+
+/// MOD-132 M2 P6: a crash during prepare leaves its row `running`; the adopter's walk carries it
+/// on, on the same row, seeding only the repo without a row.
+async fn a_crashed_prepare_is_rerun_on_recovery<H: CaseHarness>(harness: &H) {
+    let orch = harness.fresh();
+    let (run, _, local, prepare) = half_prepared(&orch).await;
+
+    let other = orch.restarted();
+    let adopted = other.sweep().await.expect("the sweep adopts");
+    assert_eq!(
+        adopted
+            .iter()
+            .map(|adopted| adopted.run)
+            .collect::<Vec<_>>(),
+        [run],
+        "{adopted:?}"
+    );
+    let resumed = other.resume(run).await.expect("the adopter walks it");
+    assert!(
+        matches!(
+            resumed,
+            Resume::Walked(Rest {
+                run: RunStatus::AwaitingApproval,
+                ..
+            })
+        ),
+        "{resumed:?}"
+    );
+    let row = stage_row(&steps_of(&other, run).await, PREPARE_KEY);
+    assert_eq!((row.id, row.status), (prepare, StepStatus::Done));
+    assert_eq!(prepared_repos(&other), [local]);
+    assert_eq!(collects_of(&other, run).await.len(), 2);
+}
+
+/// MOD-132 M2 P8: a stopped run whose `collect` row a stop left `running` re-parks on that row
+/// when it is resumed.
+async fn a_stopped_run_at_collect_re_parks_on_resume<H: CaseHarness>(harness: &H) {
+    let orch = harness.fresh();
+    let (run, _, _) = driven_feat_3(&orch).await;
+    let claim = orch
+        .store()
+        .claim_run(
+            run,
+            ids::BOX,
+            orch.owner(),
+            orch.clock().now(),
+            TimeDelta::seconds(60),
+        )
+        .await
+        .expect("the driven run is claimable here");
+    assert_eq!(claim, Claim::Admitted);
+    let collect = forge_stage(&orch, run, COLLECT_POSITION, COLLECT_KEY).await;
+    assert!(
+        orch.store()
+            .transition_run(
+                run,
+                RunStatus::Running,
+                RunStatus::Stopped,
+                orch.clock().now()
+            )
+            .await
+            .expect("the run is running")
+    );
+
+    let rest = orch
+        .resume_stopped(run)
+        .await
+        .expect("the resume walks")
+        .expect("the stopped run resumes");
+    assert_eq!(rest.run, RunStatus::AwaitingApproval);
+    let steps = steps_of(&orch, run).await;
+    let row = stage_row(&steps, COLLECT_KEY);
+    assert_eq!(
+        (row.id, row.status),
+        (collect, StepStatus::AwaitingApproval),
+        "the same row, re-parked"
+    );
+    assert!(
+        collects_of(&orch, run)
+            .await
+            .iter()
+            .all(|row| row.state == CollectState::Waiting)
+    );
+}
+
+/// MOD-132 M2 P9: a cancel of a parked driven run cancels its `collect` row; its `run_collect`
+/// rows stay as they were.
+async fn cancelling_a_parked_driven_run_cancels_its_collect_row<H: CaseHarness>(harness: &H) {
+    let orch = harness.fresh();
+    let (run, _, _) = parked_driven(&orch).await;
+    let outcome = orch
+        .dispatch(Command::CancelRun { run })
+        .await
+        .expect("a parked run is cancellable");
+    assert!(
+        matches!(outcome, CommandOutcome::Cancelled { .. }),
+        "{outcome:?}"
+    );
+    assert_eq!(run_of(&orch, run).await.status, RunStatus::Cancelled);
+    assert_eq!(
+        stage_row(&steps_of(&orch, run).await, COLLECT_KEY).status,
+        StepStatus::Cancelled
+    );
+    assert!(
+        collects_of(&orch, run)
+            .await
+            .iter()
+            .all(|row| row.state == CollectState::Waiting)
+    );
+}
+
+/// MOD-132 M2 P9 step 1, P10: the collect verb refuses a local run, a driven run not yet waiting
+/// at collect, and a driven run already collected; a request on a run not waiting is refused too.
+async fn collect_run_refuses_a_local_run_and_a_run_not_parked<H: CaseHarness>(harness: &H) {
+    let orch = harness.fresh();
+    let (driven, _, _) = driven_feat_3(&orch).await;
+    let queued = orch
+        .collect_run(driven)
+        .await
+        .expect_err("a queued run is not waiting");
+    assert!(
+        matches!(&queued, EngineError::NotCollecting { run, why } if *run == driven
+            && *why == crate::command::not_waiting_to_collect(RunStatus::Queued)),
+        "{queued}"
+    );
+    let request = orch
+        .request_collect(driven, &[])
+        .await
+        .expect_err("a queued run takes no request");
+    assert!(
+        matches!(&request, EngineError::NotCollecting { run, why } if *run == driven
+            && *why == crate::command::not_waiting_to_collect(RunStatus::Queued)),
+        "{request}"
+    );
+    assert_eq!(
+        claimed_rest(&orch, driven).await.run,
+        RunStatus::AwaitingApproval
+    );
+    request_and_collect(&orch, driven, &[]).await;
+    let done = orch
+        .collect_run(driven)
+        .await
+        .expect_err("a done run is not waiting");
+    assert!(
+        matches!(&done, EngineError::NotCollecting { why, .. }
+            if *why == crate::command::not_waiting_to_collect(RunStatus::Done)),
+        "{done}"
+    );
+
+    let other = harness.fresh();
+    feat_3_gated(&other, Gate::Always, |_| {}).await;
+    driven_repos(&other).await;
+    let (local, rest) = start(&other, ids::HTUI_FEAT_3).await;
+    assert_eq!(rest.run, RunStatus::AwaitingApproval, "parked at a gate");
+    let refused = other
+        .collect_run(local)
+        .await
+        .expect_err("a local run has nothing to collect");
+    assert!(
+        matches!(&refused, EngineError::NotCollecting { run, why } if *run == local
+            && *why == crate::command::not_driven()),
+        "{refused}"
+    );
+    let nothing = other
+        .request_collect(local, &[])
+        .await
+        .expect_err("a local run has no row to request");
+    assert!(
+        matches!(&nothing, EngineError::NotCollecting { why, .. }
+            if *why == crate::command::nothing_to_collect()),
+        "{nothing}"
+    );
+}
+
+/// MOD-132 M2 P10: a parked `collect` row is a stage row, so a gate answer naming it is refused
+/// (`RoleRow`) and nothing moves.
+async fn approving_the_collect_row_is_refused<H: CaseHarness>(harness: &H) {
+    let orch = harness.fresh();
+    let (run, _, _) = parked_driven(&orch).await;
+    let collect = stage_row(&steps_of(&orch, run).await, COLLECT_KEY);
+    let refused = orch
+        .dispatch(Command::AnswerGate {
+            run,
+            step: collect.id,
+            answer: GateAnswer::Approved,
+        })
+        .await
+        .expect_err("a stage row takes no gate answer");
+    assert!(
+        matches!(&refused, EngineError::RoleRow { step, role: StepRole::Stage } if *step == collect.id),
+        "{refused}"
+    );
+    assert_eq!(
+        stage_row(&steps_of(&orch, run).await, COLLECT_KEY).status,
+        StepStatus::AwaitingApproval
+    );
+    assert_eq!(run_of(&orch, run).await.status, RunStatus::AwaitingApproval);
+}
+
+/// MOD-132 M2 P9 step 5: the run-end capture runs when the collect ends the run, not at the
+/// park: a run that owes one has no capture row while it waits.
+async fn capture_runs_after_collect_not_at_the_park<H: CaseHarness>(harness: &H) {
+    let orch = harness.fresh();
+    feat_3_retried(&orch, 1, |_| {}).await;
+    driven_repos(&orch).await;
+    let run = orch
+        .enqueue_driven(ids::HTUI_FEAT_3)
+        .await
+        .expect("the driven target is runnable in tests");
+    assert_eq!(
+        claimed_rest(&orch, run).await.run,
+        RunStatus::AwaitingApproval
+    );
+    assert!(
+        capture_rows(&steps_of(&orch, run).await).is_empty(),
+        "no capture at the park"
+    );
+    let report = request_and_collect(&orch, run, &[]).await;
+    assert_eq!(report.rest.run, RunStatus::Done);
+    let capture = capture_row(&steps_of(&orch, run).await);
+    assert_eq!(
+        (capture.status, capture.gate_note.as_deref()),
+        (StepStatus::Done, Some("skipped: no light model configured"))
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::{CASES, CaseHarness, FakeOrchestrator, run_all};
@@ -19182,7 +20281,7 @@ mod tests {
         assert_eq!(sorted.len(), CASES.len(), "case names are the suite's API");
         assert_eq!(
             CASES.len(),
-            265,
+            281,
             "18 + 5 + 13 + 6 + 10 + 18 + 2 + 1 + 1 + 1 + 11 + 1 + 5 + 1 + 1 + 6 + 3 + 5 + 1 + 6 + 3 + 9 + 13 + 17 + 2 + 1 + 10 + 1 + 2 + 1 + 5 + 1 + 6 + 13 + 9 + 6 + 14 + 2 + 4 + 10 + 3 + 2 + 12 + 3 + 1: eighteen before milestone 4 (six ANA-2 §12 criteria, four §4.2 \
              contract lines, the `finish_run` seam, the three gate-table cells only an edited \
              gate reaches, plan D5's intermediate position, milestone 3's two verify outcomes \
@@ -19287,7 +20386,12 @@ mod tests {
              pre-MOD-164 snapshot), and MOD-164 F1's three (a capture after a walk cut still \
              finishing the run, a sibling ending during a live capture leaving it be, and a live \
              capture admitting nothing new) 264, and MOD-150 M2's named canonical recorded at \
-             close-out (D7) 265"
+             close-out (D7) 265, and MOD-132 M2 T3's sixteen driven-run cases (plan P6, P8, \
+             P9: no stage row on a local run, prepare before the first node, the park at \
+             collect, every repo collected, consent asked and given, a refusal retried, one \
+             refused repo of two, a refused prepare, a stop and a crash during prepare, a \
+             stopped collect re-parked, a cancel, the collect verb's refusals, the refused gate \
+             answer, and capture after collect) 281"
         );
     }
 

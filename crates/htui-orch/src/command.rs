@@ -759,6 +759,16 @@ pub enum EngineError {
         /// Its status.
         status: RunStatus,
     },
+    /// MOD-132 M2 P9, P10: a collect asked of a run that is not waiting at its `collect` stage,
+    /// or with nothing to collect. `NotBlocked` is not reused: it names an item and its state.
+    #[error("run {run} cannot be collected: {why}")]
+    NotCollecting {
+        /// The run named.
+        run: RunId,
+        /// Why, in a sentence ([`not_driven`], [`not_waiting_to_collect`],
+        /// [`nothing_to_collect`]).
+        why: String,
+    },
 }
 
 /// [`EngineError::RoleRow`]'s two sentences (MOD-139 M2 D1).
@@ -782,6 +792,27 @@ fn chat_is_live(step: &Option<StepId>) -> String {
 /// [`EngineError::AcceptVerifyFailed`]'s exit code, or `none` for a command that had none.
 fn exit_code_text(code: &Option<i32>) -> String {
     code.map_or_else(|| "none".to_owned(), |code| code.to_string())
+}
+
+/// [`EngineError::NotCollecting`]'s `why` for a run whose target is this box: it has nothing
+/// to collect (MOD-132 M2 P1).
+#[must_use]
+pub fn not_driven() -> String {
+    "it runs on this box, so its work is here already".to_owned()
+}
+
+/// [`EngineError::NotCollecting`]'s `why` for a driven run that is not waiting at its `collect`
+/// stage: it is still walking, or it ended (MOD-132 M2 P9).
+#[must_use]
+pub fn not_waiting_to_collect(status: RunStatus) -> String {
+    format!("it is `{status}`, not waiting at its collect stage")
+}
+
+/// [`EngineError::NotCollecting`]'s `why` when every repo of the run is collected already, or
+/// none was asked for (MOD-132 M2 P10).
+#[must_use]
+pub fn nothing_to_collect() -> String {
+    "no repo of it is waiting to be collected".to_owned()
 }
 
 /// [`EngineError::NotBlocked`]'s `why` when the item is not held by anything `Unblock` clears.
