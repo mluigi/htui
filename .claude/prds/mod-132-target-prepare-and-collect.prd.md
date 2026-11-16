@@ -107,6 +107,11 @@ Facts read from the tree on 2026-11-15 (`hr/MOD-132`); each is re-checked by the
   `done`; integration (`local`, `push`, `pull_request`) then runs from the collected branch. A refused
   collect stays waiting with its reason and can be retried.
 
+- **D6 (maintainer, 2026-11-16, M2) — the target-side work is the transport's.** A driven run's agent steps do
+  not run in the stand-in's clone in M2: the isolator resolves checkouts by repo on this box only. The stand-in
+  tests commit into the clone where a transport's step would; step worktrees in a clone move to MOD-44/131 with
+  D3. This narrows the hypothesis's "works in the stand-in's clone".
+
 ## Hypothesis
 
 We believe **a target channel with a `prepare · <target>` stage that seeds a push-disabled clone by
@@ -173,7 +178,7 @@ Also in scope:
 | # | Milestone | Outcome | Status | Plan |
 |---|---|---|---|---|
 | 1 | Channel and bundle mechanics | The target channel and stand-in exist; prepare seeds a push-disabled clone by bundle; collect brings a branch home under every refusal, proved against hostile clones and crafted bundles. No engine change. | complete | `.claude/plans/mod-132-m1-channel-and-bundles.plan.md` |
-| 2 | Target runs prepare and wait to be collected | A run on the stand-in writes `prepare` (-2) and `collect` (-1); it waits at collect, is collected by a store-backed verb with the config-path confirmation, then finishes `done` and integrates from the collected branch; stop/resume and refusals hold on both stores. | pending | — |
+| 2 | Target runs prepare and wait to be collected | A run on the stand-in writes `prepare` (-2) and `collect` (-1); it waits at collect, is collected by a store-backed verb with the config-path confirmation, then finishes `done` and integrates from the collected branch; stop/resume and refusals hold on both stores. | in-progress | `.claude/plans/mod-132-m2-target-runs-prepare-and-collect.plan.md` |
 | 3 | Collect is visible and keyed | The run graph names the stages; Waiting shows the collect row with its reason, keys and confirmation; HANDOFF notes on MOD-44, MOD-131, MOD-117. | pending | — |
 
 ## Open Questions
