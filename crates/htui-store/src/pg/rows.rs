@@ -31,12 +31,12 @@
 use chrono::{DateTime, Utc};
 use htui_core::model::{
     Activation, AgentId, Binding, BindingKey, BindingKind, BindingLevel, BindingRef, BoxId,
-    EnvValue, GateOutcome, ItemId, ItemKindId, LinkNode, McpServer, McpServerId, McpTransport,
-    MemoryEntry, MemoryEntryId, MemoryEvidence, MemoryKind, MemorySource, MemoryState, MemoryUsage,
-    ParseEnumError, Persona, PersonaId, PersonaPermission, PersonaTools, PhaseId, ProjectId, RunId,
-    RunKind, RunLanding, RunMode, RunProvenance, RunStatus, RunStepSummary, RunSummary,
-    SkillBindingId, SkillId, Status, StepId, StepOpening, StepStatus, TargetId, TargetSource,
-    UpstreamEntry, UserId, VerifyOutcome, WorkspaceId,
+    CommandId, EnvValue, GateOutcome, ItemId, ItemKindId, LinkNode, McpServer, McpServerId,
+    McpTransport, MemoryEntry, MemoryEntryId, MemoryEvidence, MemoryKind, MemorySource,
+    MemoryState, MemoryUsage, ParseEnumError, Persona, PersonaId, PersonaPermission, PersonaTools,
+    PhaseId, ProjectId, RunId, RunKind, RunLanding, RunMode, RunProvenance, RunStatus,
+    RunStepSummary, RunSummary, SkillBindingId, SkillId, Status, StepId, StepOpening, StepStatus,
+    TargetId, TargetSource, UpstreamEntry, UserId, VerifyOutcome, WorkspaceId,
 };
 use serde_json::Value;
 use sqlx::types::Json;
@@ -336,7 +336,7 @@ impl KeyedBindingRow {
 }
 
 /// A listed `toolbox_binding` row of any kind: [`KeyedBindingRow`]'s columns with `kind`, which a
-/// read over one home needs because it returns both kinds (MOD-127 M3 D1).
+/// read over one home needs because it returns every kind (MOD-127 M3 D1).
 #[derive(Debug, Clone)]
 pub(crate) struct ListedBindingRow {
     /// `toolbox_binding.id`.
@@ -572,6 +572,39 @@ impl McpBindingRow {
     pub(crate) fn level(&self) -> BindingLevel {
         BindingKey {
             target: BindingRef::McpServer(self.server_id),
+            workspace: self.workspace_id,
+            project: self.project_id,
+            item_kind: self.item_kind_id,
+            phase: self.phase_id,
+        }
+        .level()
+    }
+}
+
+/// One `kind = 'command'` `toolbox_binding` row, reduced to what
+/// [`PgStore::bound_commands`](crate::PgStore::bound_commands) resolves on: [`McpBindingRow`]'s
+/// shape with the command in place of the server (MOD-127 M3 D6).
+#[derive(Debug, Clone)]
+pub(crate) struct CommandBindingRow {
+    /// `toolbox_binding.ref_id`: the command.
+    pub(crate) command_id: CommandId,
+    /// `toolbox_binding.workspace_id`.
+    pub(crate) workspace_id: Option<WorkspaceId>,
+    /// `toolbox_binding.project_id`.
+    pub(crate) project_id: Option<ProjectId>,
+    /// `toolbox_binding.item_kind_id`.
+    pub(crate) item_kind_id: Option<ItemKindId>,
+    /// `toolbox_binding.phase_id`.
+    pub(crate) phase_id: Option<PhaseId>,
+    /// `toolbox_binding.activation`.
+    pub(crate) activation: Activation,
+}
+
+impl CommandBindingRow {
+    /// The level this attachment sits at, by the model's one rule for the four keys.
+    pub(crate) fn level(&self) -> BindingLevel {
+        BindingKey {
+            target: BindingRef::Command(self.command_id),
             workspace: self.workspace_id,
             project: self.project_id,
             item_kind: self.item_kind_id,

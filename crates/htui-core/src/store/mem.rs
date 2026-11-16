@@ -67,8 +67,9 @@ use crate::model::{
     locator_refusal, target_name_refusal,
 };
 use crate::model::{
-    BoundCommand, BoundEnvPreset, Command, CommandId, CommandPatch, EnvPreset, EnvPresetId,
-    EnvPresetPatch, NewCommand, NewEnvPreset,
+    BoundCommand, BoundEnvPreset, Command, CommandCandidate, CommandId, CommandPatch, EnvPreset,
+    EnvPresetId, EnvPresetPatch, NewCommand, NewEnvPreset, command_patch_refusal,
+    new_command_refusal, resolve_commands,
 };
 use crate::model::{
     BoundMcp, McpCandidate, McpServer, McpServerId, McpServerPatch, NewMcpServer,
@@ -342,6 +343,10 @@ struct State {
     /// attachments are rows of `skill_bindings` whose `target` is [`BindingRef::McpServer`]
     /// (`kind = 'mcp_server'` in Postgres).
     mcp_servers: HashMap<McpServerId, McpServer>,
+    /// `command` (MOD-127 M3 D3): `mcp_servers`' shape. Its attachments are rows of
+    /// `skill_bindings` whose `target` is [`BindingRef::Command`] (`kind = 'command'` in
+    /// Postgres).
+    commands: HashMap<CommandId, Command>,
     /// `box_tool`, projected by the inherent [`MemStore::box_profile`].
     box_tools: Vec<BoxTool>,
     /// `box.probe_spec_digest`, which `BoxRow` does not carry (D14). Written by
@@ -583,6 +588,7 @@ impl MemStore {
             skill_versions: data.skill_versions,
             skill_bindings: data.skill_bindings,
             mcp_servers: HashMap::new(),
+            commands: HashMap::new(),
             box_tools: data.box_tools,
             box_probe_digests: HashMap::new(),
             app_settings: BTreeMap::new(),
@@ -836,14 +842,36 @@ impl MemStore {
         }))
     }
 
-    /// A step's commands (MOD-127 M3 D6), `bound_mcp_servers`' rule over `command` attachments.
-    /// This store holds no command yet, so none is bound.
+    /// A step's commands (MOD-127 M3 D6): the `command` attachments that apply in `scope`
+    /// (`binding_applies`, as for [`bound_mcp_servers`](Self::bound_mcp_servers)), resolved
+    /// most-specific-wins by [`resolve_commands`] and ordered by command name bytes. An `off`
+    /// winner is included, inactive.
     ///
     /// # Errors
     ///
     /// Never; the signature matches `PgStore`'s so `Backend` can dispatch over both.
-    pub async fn bound_commands(&self, _scope: ResolveScope) -> Result<Vec<BoundCommand>> {
-        Ok(Vec::new())
+    pub async fn bound_commands(&self, scope: ResolveScope) -> Result<Vec<BoundCommand>> {
+        Ok(self.read(|state| {
+            let candidates: Vec<CommandCandidate> = state
+                .skill_bindings
+                .iter()
+                .filter(|binding| binding_applies(binding, scope))
+                .filter_map(|binding| {
+                    let BindingRef::Command(command) = binding.target else {
+                        return None;
+                    };
+                    state
+                        .commands
+                        .get(&command)
+                        .map(|command| CommandCandidate {
+                            command: command.clone(),
+                            level: binding.level(),
+                            activation: binding.activation,
+                        })
+                })
+                .collect();
+            resolve_commands(&candidates)
+        }))
     }
 
     /// A step's env presets (MOD-127 M3 D6), `bound_mcp_servers`' rule per preset. This store
@@ -5160,6 +5188,97 @@ impl State {
         Ok(u64::try_from(before - self.skill_bindings.len()).unwrap_or(u64::MAX))
     }
 
+    /// Every command, by `name` bytes (`COLLATE "C"`).
+    fn command_rows(&self) -> Vec<Command> {
+        let mut rows: Vec<Command> = self.commands.values().cloned().collect();
+        rows.sort_by(|left, right| left.name.as_bytes().cmp(right.name.as_bytes()));
+        rows
+    }
+
+    /// Order: [`new_command_refusal`]; `require_user(created_by, "command.created_by")`; a taken
+    /// id → `already_exists("command", id)`; a taken name → `already_exists("command", name)`.
+    /// Both stamps are `now`. An id another kind holds is no refusal: the binding key carries the
+    /// kind (MOD-127 M3 D1).
+    fn create_command(&mut self, new: NewCommand, now: DateTime<Utc>) -> Result<Command> {
+        if let Some(refusal) = new_command_refusal(&new) {
+            return Err(StoreError::Constraint(refusal));
+        }
+        self.require_user(new.created_by, "command.created_by")?;
+        if self.commands.contains_key(&new.id) {
+            return Err(StoreError::Constraint(already_exists("command", new.id)));
+        }
+        if self.commands.values().any(|row| row.name == new.name) {
+            return Err(StoreError::Constraint(already_exists("command", &new.name)));
+        }
+        let command = Command {
+            id: new.id,
+            name: new.name,
+            description: new.description,
+            body: new.body,
+            created_by: new.created_by,
+            created_at: now,
+            updated_at: now,
+        };
+        self.commands.insert(command.id, command.clone());
+        Ok(command)
+    }
+
+    /// `update_mcp_server`'s shape: `NotFound("command")` → `Stale(current)` →
+    /// [`command_patch_refusal`] → a name another row holds → apply and stamp `now` (an all-`None`
+    /// patch still stamps, as the Postgres trigger does).
+    fn update_command(
+        &mut self,
+        id: CommandId,
+        expected: DateTime<Utc>,
+        patch: CommandPatch,
+        now: DateTime<Utc>,
+    ) -> Result<CasOutcome<Command>> {
+        let current = self
+            .commands
+            .get(&id)
+            .cloned()
+            .ok_or_else(|| StoreError::NotFound {
+                entity: "command",
+                id: id.to_string(),
+            })?;
+        if current.updated_at != expected {
+            return Ok(CasOutcome::Stale(current));
+        }
+        if let Some(refusal) = command_patch_refusal(&current, &patch) {
+            return Err(StoreError::Constraint(refusal));
+        }
+        if let Some(name) = &patch.name
+            && self
+                .commands
+                .values()
+                .any(|row| row.id != id && row.name == *name)
+        {
+            return Err(StoreError::Constraint(already_exists("command", name)));
+        }
+        let row = self
+            .commands
+            .get_mut(&id)
+            .expect("the row was read a statement ago under the same lock");
+        patch.apply(row);
+        row.updated_at = now;
+        Ok(CasOutcome::Applied(row.clone()))
+    }
+
+    /// Removes the command and every attachment that names it (`toolbox_binding.ref_id` has no
+    /// foreign key, M1 D3), returning how many attachments went.
+    fn delete_command(&mut self, id: CommandId) -> Result<u64> {
+        if self.commands.remove(&id).is_none() {
+            return Err(StoreError::NotFound {
+                entity: "command",
+                id: id.to_string(),
+            });
+        }
+        let before = self.skill_bindings.len();
+        self.skill_bindings
+            .retain(|row| row.target != BindingRef::Command(id));
+        Ok(u64::try_from(before - self.skill_bindings.len()).unwrap_or(u64::MAX))
+    }
+
     /// Order: `new_skill_refusal`; `require_user(created_by, "skill.created_by")`; a taken id →
     /// `already_exists("skill", id)`; an id an MCP server holds → `already_exists("mcp_server",
     /// id)`; a taken name → `already_exists("skill", name)`. Writes the
@@ -5485,8 +5604,17 @@ impl State {
                 }
                 String::new()
             }
-            // This store holds no command or env preset row yet, so every reference is unknown.
-            BindingRef::Command(_) | BindingRef::EnvPreset(_) => {
+            BindingRef::Command(command) => {
+                if !self.commands.contains_key(&command) {
+                    return Err(StoreError::NotFound {
+                        entity: "command",
+                        id: command.to_string(),
+                    });
+                }
+                String::new()
+            }
+            // This store holds no env preset row yet, so every reference is unknown.
+            BindingRef::EnvPreset(_) => {
                 return Err(StoreError::NotFound {
                     entity: key.target.kind().as_str(),
                     id: key.target.as_uuid().to_string(),
@@ -12781,37 +12909,33 @@ impl WriteStore for MemStore {
         self.write(|state| state.delete_mcp_server(id))
     }
 
-    // MOD-127 M3 D3, D4: the command and env-preset registries are not stored here yet; until
-    // they are, the lists are empty, a create is refused and every id is unknown.
+    // command (MOD-127 M3 D3)
 
     async fn commands(&self) -> Result<Vec<Command>> {
-        Ok(Vec::new())
+        Ok(self.read(State::command_rows))
     }
 
-    async fn create_command(&self, _new: NewCommand) -> Result<Command> {
-        Err(StoreError::Backend(
-            "the in-memory store does not hold commands yet".to_owned(),
-        ))
+    async fn create_command(&self, new: NewCommand) -> Result<Command> {
+        let now = self.now();
+        self.write(|state| state.create_command(new, now))
     }
 
     async fn update_command(
         &self,
         id: CommandId,
-        _expected: DateTime<Utc>,
-        _patch: CommandPatch,
+        expected: DateTime<Utc>,
+        patch: CommandPatch,
     ) -> Result<CasOutcome<Command>> {
-        Err(StoreError::NotFound {
-            entity: "command",
-            id: id.to_string(),
-        })
+        let now = self.now();
+        self.write(|state| state.update_command(id, expected, patch, now))
     }
 
     async fn delete_command(&self, id: CommandId) -> Result<u64> {
-        Err(StoreError::NotFound {
-            entity: "command",
-            id: id.to_string(),
-        })
+        self.write(|state| state.delete_command(id))
     }
+
+    // MOD-127 M3 D4: the env-preset registry is not stored here yet; until it is, the list is
+    // empty, a create is refused and every id is unknown.
 
     async fn env_presets(&self) -> Result<Vec<EnvPreset>> {
         Ok(Vec::new())

@@ -55,6 +55,10 @@ use crate::model::{
     PlanScope, PredicateError, Split, StepGraphEdge,
 };
 use crate::model::{
+    BindingKind, COMMAND_BODY_MAX, Command, CommandId, CommandPatch, NewCommand,
+    command_patch_refusal, new_command_refusal,
+};
+use crate::model::{
     BoxKind, NewChildBox, NewTarget, ResolvedTarget, StepGraph, Target, TargetEdit, TargetId,
     TargetKind, TargetSource, TargetStatus,
 };
@@ -117,6 +121,9 @@ use crate::store::traits::{
     back_asks_you_beside_another_asks_you, branch_is_not_an_object_of_booleans,
     forward_edges_form_a_cycle, graph_not_usable, if_predicate_outside_the_closed_set,
     loop_edge_runs_forward, workspace_graph_is_held,
+};
+use crate::store::traits::{
+    binding_has_no_globs, binding_has_no_versions, binding_never_globs, negative_position,
 };
 use crate::store::traits::{close_out_names_no_link, close_out_needs_a_link};
 use crate::store::traits::{deadline_below_one, judge_model_without_agent};
@@ -241,6 +248,11 @@ pub const CASES: &[&str] = &[
     "deleting_a_server_takes_its_bindings",
     "a_skill_and_a_server_of_one_name_do_not_collide",
     "a_binding_reads_back_its_target_kind",
+    "command_create_edit_delete_with_cas",
+    "command_refuses_by_rule",
+    "command_binding_attach_change_detach_at_each_level",
+    "a_command_binding_refuses_pin_and_glob",
+    "deleting_a_command_takes_its_bindings",
     "a_stale_owner_writes_nothing_to_the_step",
     "the_new_owner_writes_the_step",
     "an_unleased_fence_writes_a_chat_step",
@@ -805,6 +817,19 @@ async fn run_case_inline<S: WriteStore>(name: &str, store: &S) {
         }
         "a_binding_reads_back_its_target_kind" => {
             boxed(a_binding_reads_back_its_target_kind, store).await
+        }
+        "command_create_edit_delete_with_cas" => {
+            boxed(command_create_edit_delete_with_cas, store).await
+        }
+        "command_refuses_by_rule" => boxed(command_refuses_by_rule, store).await,
+        "command_binding_attach_change_detach_at_each_level" => {
+            boxed(command_binding_attach_change_detach_at_each_level, store).await
+        }
+        "a_command_binding_refuses_pin_and_glob" => {
+            boxed(a_command_binding_refuses_pin_and_glob, store).await
+        }
+        "deleting_a_command_takes_its_bindings" => {
+            boxed(deleting_a_command_takes_its_bindings, store).await
         }
         "skill_binding_workspace_and_item_kind_levels_attach_change_detach" => {
             boxed(
@@ -17930,6 +17955,830 @@ async fn a_binding_reads_back_its_target_kind<S: WriteStore>(store: &S) {
             .collect();
         assert_eq!(listed, [target], "{CASE}: {home:?} lists it with its kind");
     }
+}
+
+// ------------------------------------------------------------------------------------------------
+// MOD-127 M3 T3: the command registry and its attachments (plan D3, D5)
+// ------------------------------------------------------------------------------------------------
+
+/// A command request with a fresh id, no description and a one-line body.
+fn new_command(name: &str) -> NewCommand {
+    NewCommand {
+        id: CommandId::new(),
+        name: name.to_owned(),
+        description: String::new(),
+        body: format!("Do the {name} step."),
+        created_by: ids::USER,
+    }
+}
+
+/// The key of an entry's attachment at any of the five levels.
+fn entry_key(
+    target: BindingRef,
+    workspace: Option<WorkspaceId>,
+    project: Option<ProjectId>,
+    item_kind: Option<ItemKindId>,
+    phase: Option<PhaseId>,
+) -> BindingKey {
+    BindingKey {
+        target,
+        workspace,
+        project,
+        item_kind,
+        phase,
+    }
+}
+
+/// The five levels' keys of one entry, in specificity order, each with the home that lists it.
+fn entry_levels(target: BindingRef) -> [(BindingKey, BindingHome); 5] {
+    let project = Some(ids::PROJECT_HTUI);
+    let home = BindingHome::Project(ids::PROJECT_HTUI);
+    [
+        (
+            entry_key(target, None, None, None, None),
+            BindingHome::Global,
+        ),
+        (
+            entry_key(target, Some(ids::WORKSPACE_PLATFORM), None, None, None),
+            BindingHome::Workspace(ids::WORKSPACE_PLATFORM),
+        ),
+        (entry_key(target, None, project, None, None), home),
+        (
+            entry_key(target, None, project, Some(ids::KIND_HTUI_FEAT), None),
+            home,
+        ),
+        (
+            entry_key(target, None, project, None, Some(ids::PHASE_HTUI_IMPLEMENT)),
+            home,
+        ),
+    ]
+}
+
+/// The rows of `home` that attach `target`.
+async fn entry_rows_at<S: WriteStore>(
+    case: &str,
+    store: &S,
+    home: BindingHome,
+    target: BindingRef,
+) -> Vec<Binding> {
+    store
+        .skill_bindings(home)
+        .await
+        .expect(case)
+        .into_iter()
+        .filter(|row| row.target == target)
+        .collect()
+}
+
+/// A command created through the store, or a panic naming the case.
+async fn made_command<S: WriteStore>(case: &str, store: &S, name: &str) -> Command {
+    store
+        .create_command(new_command(name))
+        .await
+        .unwrap_or_else(|error| panic!("{case}: create `{name}`: {error:?}"))
+}
+
+/// The commands' names, as listed.
+async fn command_names<S: WriteStore>(case: &str, store: &S) -> Vec<String> {
+    store
+        .commands()
+        .await
+        .expect(case)
+        .into_iter()
+        .map(|row| row.name)
+        .collect()
+}
+
+/// MOD-127 M3 D3: a command is created once, listed in name byte order, edited under
+/// compare-and-set on `updated_at` (`NotFound`, then `Stale`, then `Constraint`) and deleted once.
+async fn command_create_edit_delete_with_cas<S: WriteStore>(store: &S) {
+    const CASE: &str = "command_create_edit_delete_with_cas";
+    assert!(
+        store.commands().await.expect(CASE).is_empty(),
+        "{CASE}: the demo fixture has no command"
+    );
+
+    let mut review = new_command("review");
+    review.description = "Reviews the diff.".to_owned();
+    review.body = "Review the diff.\nName every finding.".to_owned();
+    let created = store.create_command(review.clone()).await.expect(CASE);
+    assert_eq!(
+        (
+            created.id,
+            created.name.as_str(),
+            created.description.as_str(),
+            created.body.as_str(),
+            created.created_by,
+        ),
+        (
+            review.id,
+            "review",
+            "Reviews the diff.",
+            "Review the diff.\nName every finding.",
+            ids::USER,
+        ),
+        "{CASE}: the row is what was asked for"
+    );
+    assert_eq!(
+        created.created_at, created.updated_at,
+        "{CASE}: both stamps are the store's clock"
+    );
+
+    let dash = made_command(CASE, store, "a-b").await;
+    let plain = made_command(CASE, store, "ab").await;
+    assert_eq!(
+        command_names(CASE, store).await,
+        ["a-b", "ab", "review"],
+        "{CASE}: name byte order (`-` before `b`), as `COLLATE \"C\"`"
+    );
+    assert_eq!(
+        store
+            .commands()
+            .await
+            .expect(CASE)
+            .into_iter()
+            .find(|row| row.id == created.id),
+        Some(created.clone()),
+        "{CASE}: a row reads back whole"
+    );
+
+    constraint_exactly(
+        CASE,
+        store
+            .create_command(NewCommand {
+                name: "other".to_owned(),
+                ..review.clone()
+            })
+            .await,
+        &already_exists("command", review.id),
+        "a taken id",
+    );
+    constraint_exactly(
+        CASE,
+        store.create_command(new_command("review")).await,
+        &already_exists("command", "review"),
+        "a taken name",
+    );
+    let mut stranger = new_command("stranger");
+    stranger.created_by = UserId::new();
+    constraint_exactly(
+        CASE,
+        store.create_command(stranger.clone()).await,
+        &references_no_row("command.created_by", stranger.created_by, "app_user"),
+        "a created_by that names no app_user",
+    );
+    // The creator is judged before the id and the name.
+    let mut everything_wrong = new_command("review");
+    everything_wrong.id = review.id;
+    everything_wrong.created_by = stranger.created_by;
+    constraint_exactly(
+        CASE,
+        store.create_command(everything_wrong).await,
+        &references_no_row("command.created_by", stranger.created_by, "app_user"),
+        "an unknown creator beside a taken id and a taken name",
+    );
+    assert_eq!(
+        store.commands().await.expect(CASE).len(),
+        3,
+        "{CASE}: the refusals wrote nothing"
+    );
+
+    let edited = applied(
+        CASE,
+        store
+            .update_command(
+                created.id,
+                created.updated_at,
+                CommandPatch {
+                    description: Some("Reviews more.".to_owned()),
+                    body: Some("Review the diff twice.".to_owned()),
+                    ..CommandPatch::default()
+                },
+            )
+            .await
+            .expect(CASE),
+    );
+    assert_eq!(
+        (
+            edited.id,
+            edited.name.as_str(),
+            edited.description.as_str(),
+            edited.body.as_str(),
+            edited.created_at,
+        ),
+        (
+            created.id,
+            "review",
+            "Reviews more.",
+            "Review the diff twice.",
+            created.created_at
+        ),
+        "{CASE}: the patched columns moved and the others stayed"
+    );
+    assert!(
+        edited.updated_at > created.updated_at,
+        "{CASE}: the edit moved the token"
+    );
+
+    let spent = stale(
+        CASE,
+        store
+            .update_command(
+                created.id,
+                created.updated_at,
+                CommandPatch {
+                    description: Some("late".to_owned()),
+                    ..CommandPatch::default()
+                },
+            )
+            .await
+            .expect(CASE),
+    );
+    assert_eq!(
+        spent, edited,
+        "{CASE}: a spent token finds the row as it is"
+    );
+    let spent_and_bad = stale(
+        CASE,
+        store
+            .update_command(
+                created.id,
+                created.updated_at,
+                CommandPatch {
+                    name: Some("Not A Name".to_owned()),
+                    ..CommandPatch::default()
+                },
+            )
+            .await
+            .expect(CASE),
+    );
+    assert_eq!(
+        spent_and_bad, edited,
+        "{CASE}: a spent token is Stale even over bad input"
+    );
+    not_found_on(
+        CASE,
+        store
+            .update_command(
+                CommandId::new(),
+                created.updated_at,
+                CommandPatch::default(),
+            )
+            .await,
+        "command",
+        "an unknown id",
+    );
+
+    let patch = CommandPatch {
+        body: Some("  \n ".to_owned()),
+        ..CommandPatch::default()
+    };
+    let refusal = command_patch_refusal(&edited, &patch)
+        .unwrap_or_else(|| panic!("{CASE}: a blank body is refused"));
+    constraint_exactly(
+        CASE,
+        store
+            .update_command(edited.id, edited.updated_at, patch)
+            .await,
+        &refusal,
+        "a patch that blanks the body",
+    );
+    constraint_exactly(
+        CASE,
+        store
+            .update_command(
+                edited.id,
+                edited.updated_at,
+                CommandPatch {
+                    name: Some("ab".to_owned()),
+                    ..CommandPatch::default()
+                },
+            )
+            .await,
+        &already_exists("command", "ab"),
+        "a rename into a taken name",
+    );
+    let renamed = applied(
+        CASE,
+        store
+            .update_command(
+                edited.id,
+                edited.updated_at,
+                CommandPatch {
+                    name: Some("check".to_owned()),
+                    ..CommandPatch::default()
+                },
+            )
+            .await
+            .expect(CASE),
+    );
+    assert_eq!(
+        (renamed.name.as_str(), renamed.body.as_str()),
+        ("check", "Review the diff twice."),
+        "{CASE}: a rename into a free name keeps the body"
+    );
+    let touched = applied(
+        CASE,
+        store
+            .update_command(renamed.id, renamed.updated_at, CommandPatch::default())
+            .await
+            .expect(CASE),
+    );
+    assert!(
+        touched.updated_at > renamed.updated_at,
+        "{CASE}: an all-`None` patch still stamps `updated_at`"
+    );
+
+    assert_eq!(
+        store.delete_command(dash.id).await.expect(CASE),
+        0,
+        "{CASE}: a command nothing attaches takes no binding"
+    );
+    not_found_on(
+        CASE,
+        store.delete_command(dash.id).await,
+        "command",
+        "a second delete",
+    );
+    not_found_on(
+        CASE,
+        store.delete_command(CommandId::new()).await,
+        "command",
+        "an unknown id",
+    );
+    assert_eq!(
+        store
+            .commands()
+            .await
+            .expect(CASE)
+            .into_iter()
+            .map(|row| row.id)
+            .collect::<Vec<_>>(),
+        [plain.id, touched.id],
+        "{CASE}: the other two stand, in name byte order (ab, check)"
+    );
+}
+
+/// MOD-127 M3 D3: every rule of the record refuses with the one sentence `model::command` words
+/// it in and writes nothing, on create and on edit; a body of exactly
+/// [`COMMAND_BODY_MAX`] bytes is taken.
+async fn command_refuses_by_rule<S: WriteStore>(store: &S) {
+    const CASE: &str = "command_refuses_by_rule";
+    let with_body = |body: String| NewCommand {
+        body,
+        ..new_command("review")
+    };
+    let cases: Vec<(&str, NewCommand)> = vec![
+        ("an upper-case name", new_command("Review")),
+        ("an empty name", new_command("")),
+        ("a leading hyphen", new_command("-review")),
+        ("a trailing hyphen", new_command("review-")),
+        ("a doubled hyphen", new_command("re--view")),
+        ("an underscore", new_command("re_view")),
+        ("a slash", new_command("/review")),
+        ("a name over 64 bytes", new_command(&"a".repeat(65))),
+        ("an empty body", with_body(String::new())),
+        ("a body of whitespace", with_body(" \n\t ".to_owned())),
+        ("a NUL in the body", with_body("a\0b".to_owned())),
+        (
+            "a body over the cap",
+            with_body("a".repeat(COMMAND_BODY_MAX + 1)),
+        ),
+        (
+            "a NUL in the description",
+            NewCommand {
+                description: "a\0b".to_owned(),
+                ..new_command("review")
+            },
+        ),
+    ];
+    for (what, new) in cases {
+        let sentence = new_command_refusal(&new)
+            .unwrap_or_else(|| panic!("{CASE}: the pure rule refuses {what}"));
+        constraint_exactly(CASE, store.create_command(new).await, &sentence, what);
+    }
+    assert!(
+        store.commands().await.expect(CASE).is_empty(),
+        "{CASE}: no refusal wrote a row"
+    );
+
+    let longest = store
+        .create_command(NewCommand {
+            body: "a".repeat(COMMAND_BODY_MAX),
+            ..new_command(&"a".repeat(64))
+        })
+        .await
+        .expect(CASE);
+    assert_eq!(
+        (longest.name.len(), longest.body.len()),
+        (64, COMMAND_BODY_MAX),
+        "{CASE}: the longest name and body are taken"
+    );
+
+    let kept = made_command(CASE, store, "review").await;
+    for (what, patch) in [
+        (
+            "a rename that is not a name",
+            CommandPatch {
+                name: Some("Review".to_owned()),
+                ..CommandPatch::default()
+            },
+        ),
+        (
+            "an empty body",
+            CommandPatch {
+                body: Some(String::new()),
+                ..CommandPatch::default()
+            },
+        ),
+        (
+            "a body over the cap",
+            CommandPatch {
+                body: Some("a".repeat(COMMAND_BODY_MAX + 1)),
+                ..CommandPatch::default()
+            },
+        ),
+        (
+            "a NUL in the description",
+            CommandPatch {
+                description: Some("a\0b".to_owned()),
+                ..CommandPatch::default()
+            },
+        ),
+    ] {
+        let sentence = command_patch_refusal(&kept, &patch)
+            .unwrap_or_else(|| panic!("{CASE}: the pure rule refuses {what}"));
+        constraint_exactly(
+            CASE,
+            store.update_command(kept.id, kept.updated_at, patch).await,
+            &sentence,
+            what,
+        );
+    }
+    assert_eq!(
+        store.commands().await.expect(CASE),
+        [longest, kept],
+        "{CASE}: no refused edit wrote anything"
+    );
+}
+
+/// MOD-127 M3 D5: a command attaches, changes and detaches at each of the five levels under
+/// compare-and-set (`None` means "I expect no row"), each row lists at its own home with its kind,
+/// and an unknown command is `NotFound`.
+async fn command_binding_attach_change_detach_at_each_level<S: WriteStore>(store: &S) {
+    const CASE: &str = "command_binding_attach_change_detach_at_each_level";
+    let command = made_command(CASE, store, "review").await;
+    let target = BindingRef::Command(command.id);
+    let global_before = store.skill_bindings(BindingHome::Global).await.expect(CASE);
+
+    not_found_on(
+        CASE,
+        store
+            .set_skill_binding(
+                BindingKey::global(BindingRef::Command(CommandId::new())),
+                None,
+                BindingChange::Attach(attachment(Activation::Always, 0)),
+            )
+            .await,
+        "command",
+        "an unknown command",
+    );
+
+    for (level, (key, home)) in entry_levels(target).into_iter().enumerate() {
+        let what = format!("level {level}");
+        let row = applied(
+            CASE,
+            store
+                .set_skill_binding(
+                    key,
+                    None,
+                    BindingChange::Attach(attachment(Activation::Always, 0)),
+                )
+                .await
+                .expect(CASE),
+        )
+        .unwrap_or_else(|| panic!("{CASE}: {what}: an attach carries its row"));
+        assert_eq!(
+            (
+                row.target,
+                row.workspace_id,
+                row.project_id,
+                row.item_kind_id,
+                row.phase_id,
+                row.pinned_version,
+                row.activation,
+                row.level(),
+            ),
+            (
+                target,
+                key.workspace,
+                key.project,
+                key.item_kind,
+                key.phase,
+                None,
+                Activation::Always,
+                key.level(),
+            ),
+            "{CASE}: {what}: the row sits at its key"
+        );
+        assert_eq!(
+            entry_rows_at(CASE, store, home, target).await,
+            std::slice::from_ref(&row),
+            "{CASE}: {what}: the home lists it"
+        );
+        let again = stale(
+            CASE,
+            store
+                .set_skill_binding(
+                    key,
+                    None,
+                    BindingChange::Attach(attachment(Activation::Off, 0)),
+                )
+                .await
+                .expect(CASE),
+        );
+        assert_eq!(
+            again.as_ref(),
+            Some(&row),
+            "{CASE}: {what}: `None` finds the row"
+        );
+        let off = applied(
+            CASE,
+            store
+                .set_skill_binding(
+                    key,
+                    Some(row.updated_at),
+                    BindingChange::Attach(attachment(Activation::Off, 0)),
+                )
+                .await
+                .expect(CASE),
+        )
+        .unwrap_or_else(|| panic!("{CASE}: {what}: a change carries its row"));
+        assert_eq!(
+            (off.id, off.activation),
+            (row.id, Activation::Off),
+            "{CASE}: {what}: a change keeps the id and lands"
+        );
+        assert!(
+            off.updated_at > row.updated_at,
+            "{CASE}: {what}: the change moved the token"
+        );
+        let spent = stale(
+            CASE,
+            store
+                .set_skill_binding(key, Some(row.updated_at), BindingChange::Detach)
+                .await
+                .expect(CASE),
+        );
+        assert_eq!(
+            spent.as_ref(),
+            Some(&off),
+            "{CASE}: {what}: a spent token finds the changed row"
+        );
+        assert_eq!(
+            applied(
+                CASE,
+                store
+                    .set_skill_binding(key, Some(off.updated_at), BindingChange::Detach)
+                    .await
+                    .expect(CASE),
+            ),
+            None,
+            "{CASE}: {what}: a detach carries no row"
+        );
+        assert!(
+            entry_rows_at(CASE, store, home, target).await.is_empty(),
+            "{CASE}: {what}: the row is gone"
+        );
+    }
+    assert_eq!(
+        store.skill_bindings(BindingHome::Global).await.expect(CASE),
+        global_before,
+        "{CASE}: no other row moved"
+    );
+}
+
+/// MOD-127 M3 D5: a command attachment has `mcp_server`'s shape: no versions, no `glob`
+/// activation, no globs or languages, a non-negative position, each refusal in the kind's own
+/// words and writing nothing; a spent token is `Stale` before the input is judged.
+async fn a_command_binding_refuses_pin_and_glob<S: WriteStore>(store: &S) {
+    const CASE: &str = "a_command_binding_refuses_pin_and_glob";
+    let command = made_command(CASE, store, "review").await;
+    let target = BindingRef::Command(command.id);
+    let key = BindingKey::project(target, ids::PROJECT_HTUI);
+    let home = BindingHome::Project(ids::PROJECT_HTUI);
+    let kind = BindingKind::Command;
+    assert_eq!(
+        binding_has_no_versions(kind),
+        "a command attachment has no versions, so it cannot be pinned",
+        "{CASE}: the kind's own sentence"
+    );
+    for (what, attachment, sentence) in [
+        (
+            "a pin",
+            Attachment {
+                pinned_version: Some(1),
+                ..attachment(Activation::Always, 0)
+            },
+            binding_has_no_versions(kind),
+        ),
+        (
+            "glob activation",
+            Attachment {
+                globs: vec!["**/*.rs".to_owned()],
+                ..attachment(Activation::Glob, 0)
+            },
+            binding_never_globs(kind),
+        ),
+        (
+            "globs under always",
+            Attachment {
+                globs: vec!["**/*.rs".to_owned()],
+                ..attachment(Activation::Always, 0)
+            },
+            binding_has_no_globs(kind),
+        ),
+        (
+            "languages under off",
+            Attachment {
+                languages: vec!["rust".to_owned()],
+                ..attachment(Activation::Off, 0)
+            },
+            binding_has_no_globs(kind),
+        ),
+        (
+            "a negative position",
+            attachment(Activation::Always, -1),
+            negative_position(-1),
+        ),
+    ] {
+        constraint_exactly(
+            CASE,
+            store
+                .set_skill_binding(key, None, BindingChange::Attach(attachment))
+                .await,
+            &sentence,
+            what,
+        );
+    }
+    assert!(
+        entry_rows_at(CASE, store, home, target).await.is_empty(),
+        "{CASE}: no refusal wrote a row"
+    );
+
+    let row = applied(
+        CASE,
+        store
+            .set_skill_binding(
+                key,
+                None,
+                BindingChange::Attach(attachment(Activation::Always, 0)),
+            )
+            .await
+            .expect(CASE),
+    )
+    .expect("an attach carries its row");
+    let pinned = || {
+        BindingChange::Attach(Attachment {
+            pinned_version: Some(1),
+            ..attachment(Activation::Always, 0)
+        })
+    };
+    let spent = stale(
+        CASE,
+        store
+            .set_skill_binding(key, None, pinned())
+            .await
+            .expect(CASE),
+    );
+    assert_eq!(
+        spent.as_ref(),
+        Some(&row),
+        "{CASE}: a spent token is Stale before the input is judged"
+    );
+    constraint_exactly(
+        CASE,
+        store
+            .set_skill_binding(key, Some(row.updated_at), pinned())
+            .await,
+        &binding_has_no_versions(kind),
+        "a pin on a change",
+    );
+    assert_eq!(
+        entry_rows_at(CASE, store, home, target).await,
+        [row],
+        "{CASE}: the refused change left the row"
+    );
+}
+
+/// MOD-127 M3 D3: `toolbox_binding.ref_id` has no foreign key, so deleting a command takes its
+/// own attachments at every level, reports how many, and leaves the other command's, a server's
+/// that holds the same id (the binding key carries the kind, D1) and the skills'.
+async fn deleting_a_command_takes_its_bindings<S: WriteStore>(store: &S) {
+    const CASE: &str = "deleting_a_command_takes_its_bindings";
+    let doomed = made_command(CASE, store, "doomed").await;
+    let other = made_command(CASE, store, "other").await;
+    // One id, two kinds: only `skill` and `mcp_server` ids are kept disjoint (M2 R1).
+    let twin = store
+        .create_mcp_server(NewMcpServer {
+            id: McpServerId::from_uuid(doomed.id.as_uuid()),
+            ..new_mcp("twin")
+        })
+        .await
+        .expect(CASE);
+    let global_before = store.skill_bindings(BindingHome::Global).await.expect(CASE);
+    let project_before = store
+        .skill_bindings(BindingHome::Project(ids::PROJECT_HTUI))
+        .await
+        .expect(CASE);
+    let attach_all = |target: BindingRef| async move {
+        for (key, _) in entry_levels(target) {
+            applied(
+                CASE,
+                store
+                    .set_skill_binding(
+                        key,
+                        None,
+                        BindingChange::Attach(attachment(Activation::Always, 0)),
+                    )
+                    .await
+                    .expect(CASE),
+            );
+        }
+    };
+    let doomed_target = BindingRef::Command(doomed.id);
+    let other_target = BindingRef::Command(other.id);
+    let twin_target = BindingRef::McpServer(twin.id);
+    for target in [doomed_target, other_target, twin_target] {
+        attach_all(target).await;
+    }
+    assert_eq!(
+        store.delete_command(doomed.id).await.expect(CASE),
+        5,
+        "{CASE}: the five attachments went with the command"
+    );
+    for (_, home) in entry_levels(doomed_target) {
+        assert!(
+            entry_rows_at(CASE, store, home, doomed_target)
+                .await
+                .is_empty(),
+            "{CASE}: nothing names the deleted command at {home:?}"
+        );
+    }
+    for target in [other_target, twin_target] {
+        for (_, home) in entry_levels(target) {
+            assert_eq!(
+                entry_rows_at(CASE, store, home, target).await.len(),
+                entry_levels(target)
+                    .iter()
+                    .filter(|(_, level_home)| *level_home == home)
+                    .count(),
+                "{CASE}: {target:?} keeps its rows at {home:?}"
+            );
+        }
+    }
+    let mut left_global = store.skill_bindings(BindingHome::Global).await.expect(CASE);
+    left_global.retain(|row| row.target != other_target && row.target != twin_target);
+    assert_eq!(left_global, global_before, "{CASE}: the skill rows stand");
+    let mut left_project = store
+        .skill_bindings(BindingHome::Project(ids::PROJECT_HTUI))
+        .await
+        .expect(CASE);
+    left_project.retain(|row| row.target != other_target && row.target != twin_target);
+    assert_eq!(
+        left_project, project_before,
+        "{CASE}: a project's skill rows stand"
+    );
+    assert_eq!(
+        store
+            .mcp_servers()
+            .await
+            .expect(CASE)
+            .into_iter()
+            .map(|row| row.id)
+            .collect::<Vec<_>>(),
+        [twin.id],
+        "{CASE}: the server of the same id stands"
+    );
+
+    let revived = store
+        .create_command(NewCommand {
+            id: doomed.id,
+            ..new_command("doomed")
+        })
+        .await
+        .expect(CASE);
+    applied(
+        CASE,
+        store
+            .set_skill_binding(
+                BindingKey::global(BindingRef::Command(revived.id)),
+                None,
+                BindingChange::Attach(attachment(Activation::Always, 0)),
+            )
+            .await
+            .expect(CASE),
+    );
 }
 
 /// A [`BoxEdit`] that writes `declared_tags` and leaves `quirks` alone.

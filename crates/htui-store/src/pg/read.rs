@@ -39,6 +39,7 @@ use htui_core::model::{
     BoundCommand, BoundEnvPreset, BoundMcp, EnvValue, McpCandidate, McpServer, McpServerId,
     McpTransport, resolve_mcp,
 };
+use htui_core::model::{Command, CommandCandidate, CommandId, resolve_commands};
 use htui_core::model::{
     EdgeId, EdgeKind, EdgePredicate, GraphBody, GraphScope, NodeBody, PhasePart, PlanScope,
     StepGraphEdge,
@@ -58,8 +59,8 @@ use crate::backend::ScopeKeys;
 use crate::error::map_sqlx;
 use crate::pg::PgStore;
 use crate::pg::rows::{
-    KeyedBindingRow, LinkNodeRow, ListedBindingRow, McpBindingRow, McpServerRow, MemoryEntryRow,
-    PersonaRow, RunRow, SkillBindingRow, StepRow, UpstreamRow,
+    CommandBindingRow, KeyedBindingRow, LinkNodeRow, ListedBindingRow, McpBindingRow, McpServerRow,
+    MemoryEntryRow, PersonaRow, RunRow, SkillBindingRow, StepRow, UpstreamRow,
 };
 use crate::{MAX_UPSTREAM_HOPS, order_documents};
 use htui_core::model::{MemoryEvidence, MemorySource};
@@ -2206,14 +2207,71 @@ impl PgStore {
         ))
     }
 
-    /// A step's commands (MOD-127 M3 D6). This store holds no `command` row yet, so none is
-    /// bound.
+    /// A step's commands (MOD-127 M3 D6): the `kind = 'command'` attachments that apply in
+    /// `scope` (the `WHERE` of [`bound_mcp_servers`](Self::bound_mcp_servers)), then the records
+    /// they name, resolved by [`resolve_commands`], the one rule `MemStore` calls too. An `off`
+    /// winner is included, inactive. An attachment whose command is gone (a read between a
+    /// delete's two statements) is dropped.
     ///
     /// # Errors
     ///
-    /// Never yet; the signature is the one `Backend` dispatches over.
-    pub async fn bound_commands(&self, _scope: ResolveScope) -> Result<Vec<BoundCommand>> {
-        Ok(Vec::new())
+    /// Whatever the driver reports, through [`map_sqlx`].
+    pub async fn bound_commands(&self, scope: ResolveScope) -> Result<Vec<BoundCommand>> {
+        let workspace = scope.workspace.map(WorkspaceId::as_uuid);
+        let item_kind = scope.item_kind.map(ItemKindId::as_uuid);
+        let phase = scope.phase.map(PhaseId::as_uuid);
+        let bindings = sqlx::query_as!(
+            CommandBindingRow,
+            r#"
+            SELECT b.ref_id       AS "command_id: CommandId",
+                   b.workspace_id AS "workspace_id?: WorkspaceId",
+                   b.project_id   AS "project_id?: ProjectId",
+                   b.item_kind_id AS "item_kind_id?: ItemKindId",
+                   b.phase_id     AS "phase_id?: PhaseId",
+                   b.activation   AS "activation: Activation"
+              FROM toolbox_binding b
+             WHERE b.kind = 'command'
+               AND (   (b.workspace_id IS NULL AND b.project_id IS NULL
+                        AND b.item_kind_id IS NULL AND b.phase_id IS NULL)
+                    OR b.workspace_id = $1
+                    OR (b.project_id = $2 AND b.item_kind_id IS NULL AND b.phase_id IS NULL)
+                    OR (b.project_id = $2 AND b.item_kind_id = $3)
+                    OR (b.project_id = $2 AND b.phase_id = $4))
+            "#,
+            workspace,
+            scope.project.as_uuid(),
+            item_kind,
+            phase,
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_sqlx)?;
+        if bindings.is_empty() {
+            return Ok(Vec::new());
+        }
+        let wanted: Vec<Uuid> = bindings
+            .iter()
+            .map(|row| row.command_id.as_uuid())
+            .collect();
+        let commands: HashMap<CommandId, Command> = self
+            .command_rows_of(&wanted)
+            .await?
+            .into_iter()
+            .map(|command| (command.id, command))
+            .collect();
+        let candidates: Vec<CommandCandidate> = bindings
+            .iter()
+            .filter_map(|row| {
+                commands
+                    .get(&row.command_id)
+                    .map(|command| CommandCandidate {
+                        command: command.clone(),
+                        level: row.level(),
+                        activation: row.activation,
+                    })
+            })
+            .collect();
+        Ok(resolve_commands(&candidates))
     }
 
     /// A step's env presets (MOD-127 M3 D6). This store holds no `env_preset` row yet, so none
@@ -3948,7 +4006,84 @@ impl PgStore {
         Ok(row.map(McpServer::from))
     }
 
-    /// The attachments at one [`BindingHome`], of both kinds: the global rows, a workspace's, or a
+    /// Every command, ordered by `name` bytes (MOD-127 M3 D3).
+    ///
+    /// # Errors
+    ///
+    /// Whatever the driver reports, through [`map_sqlx`].
+    pub(crate) async fn command_rows(&self) -> Result<Vec<Command>> {
+        sqlx::query_as!(
+            Command,
+            r#"
+            SELECT id          AS "id: CommandId",
+                   name,
+                   description,
+                   body,
+                   created_by  AS "created_by: UserId",
+                   created_at,
+                   updated_at
+              FROM command
+             ORDER BY name COLLATE "C"
+            "#,
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_sqlx)
+    }
+
+    /// The commands whose ids are in `ids`, in no particular order.
+    ///
+    /// # Errors
+    ///
+    /// Whatever the driver reports, through [`map_sqlx`].
+    async fn command_rows_of(&self, ids: &[Uuid]) -> Result<Vec<Command>> {
+        sqlx::query_as!(
+            Command,
+            r#"
+            SELECT id          AS "id: CommandId",
+                   name,
+                   description,
+                   body,
+                   created_by  AS "created_by: UserId",
+                   created_at,
+                   updated_at
+              FROM command
+             WHERE id = ANY($1)
+            "#,
+            ids,
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_sqlx)
+    }
+
+    /// One command by id, `None` when there is no such row.
+    ///
+    /// # Errors
+    ///
+    /// Whatever the driver reports, through [`map_sqlx`].
+    pub(crate) async fn command_row(&self, id: CommandId) -> Result<Option<Command>> {
+        sqlx::query_as!(
+            Command,
+            r#"
+            SELECT id          AS "id: CommandId",
+                   name,
+                   description,
+                   body,
+                   created_by  AS "created_by: UserId",
+                   created_at,
+                   updated_at
+              FROM command
+             WHERE id = $1
+            "#,
+            id.as_uuid(),
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_sqlx)
+    }
+
+    /// The attachments at one [`BindingHome`], of every kind: the global rows, a workspace's, or a
     /// project's project, item-kind and phase rows. Ordered by `(ref_id, item_kind_id NULLS
     /// FIRST, phase_id NULLS FIRST)` (D91, MOD-127 D6). Each row's `kind` and `ref_id` become its
     /// [`Binding::target`] (MOD-127 M3 D1).

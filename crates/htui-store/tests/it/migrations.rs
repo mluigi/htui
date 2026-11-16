@@ -38,7 +38,7 @@ const HEADLESS_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 /// `0039_integration.sql` (MOD-133 M1 plan D5), then the one of
 /// `0040_execution_targets.sql` (MOD-130 M1). `0041_toolbox_binding.sql` (MOD-127 M1) renames
 /// `skill_binding` to `toolbox_binding` and adds none; `0042_mcp_server.sql` (MOD-127 M2) adds
-/// `mcp_server`.
+/// `mcp_server`; `0043_command_env_preset.sql` (MOD-127 M3) adds `command` and `env_preset`.
 const TABLES: &[&str] = &[
     "app_user",
     "capability_tag",
@@ -121,6 +121,9 @@ const TABLES: &[&str] = &[
     "target",
     // 0042_mcp_server.sql (MOD-127 M2)
     "mcp_server",
+    // 0043_command_env_preset.sql (MOD-127 M3)
+    "command",
+    "env_preset",
 ];
 
 #[tokio::test]
@@ -143,7 +146,7 @@ async fn migrations_apply_on_a_clean_database() {
         applied,
         vec![
             1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24,
-            25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42
+            25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43
         ],
         "0001_init.sql, MOD-2 milestone 5's 0002_agent_probe.sql, MOD-4 milestone 1's \
          0003_orchestration.sql, MOD-4 milestone 4's 0004_max_agents_per_run_default.sql, \
@@ -163,7 +166,8 @@ async fn migrations_apply_on_a_clean_database() {
          MOD-149's 0035_requirement_keys.sql, MOD-122 M3's 0036_activity_event.sql, MOD-125 M4's \
          0037_stopped_run_index.sql, MOD-159 M1's 0038_indexer_lease.sql, MOD-133 M1's \
          0039_integration.sql, MOD-130 M1's 0040_execution_targets.sql, MOD-127 M1's \
-         0041_toolbox_binding.sql and MOD-127 M2's 0042_mcp_server.sql, in ordinal order"
+         0041_toolbox_binding.sql, MOD-127 M2's 0042_mcp_server.sql and MOD-127 M3's \
+         0043_command_env_preset.sql, in ordinal order"
     );
 
     let present: BTreeSet<String> = sqlx::query_scalar(
@@ -181,7 +185,7 @@ async fn migrations_apply_on_a_clean_database() {
     }
     assert_eq!(
         TABLES.len(),
-        61,
+        63,
         "blueprint B.1 lists 32 tables (ANA-9 §3's prose count of 30 is wrong, H.1), \
          0003_orchestration.sql adds run_step_tree, 0006_requirements.sql adds ANA-11 §5's six, \
          MOD-42's 0011_permission_relay.sql adds step_permission and run_command, MOD-26's \
@@ -196,13 +200,14 @@ async fn migrations_apply_on_a_clean_database() {
          requirement_child_counter and MOD-122 M3's 0036_activity_event.sql adds activity_event \
          and MOD-159 M1's 0038_indexer_lease.sql adds indexer_lease and MOD-133 M1's \
          0039_integration.sql adds integration and MOD-130 M1's \
-         0040_execution_targets.sql adds target and MOD-127 M2's 0042_mcp_server.sql adds mcp_server"
+         0040_execution_targets.sql adds target and MOD-127 M2's 0042_mcp_server.sql adds mcp_server \
+         and MOD-127 M3's 0043_command_env_preset.sql adds command and env_preset"
     );
     // `_sqlx_migrations` is the only extra table sqlx adds.
     assert_eq!(
         present.len(),
         TABLES.len() + 1,
-        "the migrations create the 61 tables of B.1 as amended by ANA-2 §9, ANA-11 §5, \
+        "the migrations create the 63 tables of B.1 as amended by ANA-2 §9, ANA-11 §5, \
          MOD-42's 0011_permission_relay.sql, MOD-26's 0012_persona.sql and MOD-12's 0016_auto_queue.sql (queue_batch, queue_entry) and MOD-70's \
          0017_follow_up.sql and MOD-125's 0019_stop_runs.sql and MOD-137's 0020_step_graph_v2.sql \
          and MOD-146's 0021_project_type.sql (project_type) and MOD-163's 0022_memory.sql \
@@ -214,7 +219,7 @@ async fn migrations_apply_on_a_clean_database() {
          (activity_event) and MOD-159 M1's 0038_indexer_lease.sql \
          (indexer_lease) and MOD-133 M1's 0039_integration.sql (integration) and MOD-130 M1's \
          0040_execution_targets.sql (target) and MOD-127 M2's 0042_mcp_server.sql (mcp_server) \
-         and nothing else, \
+         and MOD-127 M3's 0043_command_env_preset.sql (command, env_preset) and nothing else, \
          got {present:?}"
     );
 
@@ -279,8 +284,9 @@ async fn agent_box_gains_a_jsonb_probe_column() {
 /// `docs/ANA-5.md:2153-2181`; the last nineteen are ANA-2 §9 (`docs/ANA-2.md:1862-1999`).
 /// `run_step.prompt_digest` is restated by `0010_prompt_digest_undigested.sql` (MOD-33 D273) and
 /// pinned in [`MOD33_COLUMN_COMMENTS`]; `run_step.trim_record`, restated by 0010 and again by
-/// `0027_trim_record_v5.sql` (MOD-163 M2 plan D17) and again by `0042_mcp_server.sql` (MOD-127 M2
-/// D10), is pinned in [`MOD127_M2_COLUMN_COMMENTS`].
+/// `0027_trim_record_v5.sql` (MOD-163 M2 plan D17), by `0042_mcp_server.sql` (MOD-127 M2 D10)
+/// and by `0043_command_env_preset.sql` (MOD-127 M3 D10), is pinned in
+/// [`MOD127_M3_COLUMN_COMMENTS`].
 /// They live here as literals on purpose: this test is the guard against a
 /// paraphrase drifting into a forward-only migration that cannot be edited afterwards.
 const ANA_COLUMN_COMMENTS: &[(&str, &str, &str)] = &[
@@ -482,7 +488,8 @@ const MOD9_COLUMN_COMMENTS: &[(&str, &str, &str)] = &[
 /// The `COMMENT ON COLUMN` texts of `0041_toolbox_binding.sql` (MOD-127 M1 D3), verbatim, for
 /// [`ANA_COLUMN_COMMENTS`]'s reason. `toolbox_binding.languages` keeps its `0007` text, in
 /// [`MOD9_COLUMN_COMMENTS`], and the rename carried it over; `toolbox_binding.kind` is restated by
-/// `0042_mcp_server.sql` and pinned in [`MOD127_M2_COLUMN_COMMENTS`].
+/// `0042_mcp_server.sql` and again by `0043_command_env_preset.sql`, pinned in
+/// [`MOD127_M3_COLUMN_COMMENTS`].
 const MOD127_COLUMN_COMMENTS: &[(&str, &str, &str)] = &[
     (
         "toolbox_binding",
@@ -542,7 +549,8 @@ const MOD23_COLUMN_COMMENTS: &[(&str, &str, &str)] = &[(
 
 /// The `prompt_digest` text of `0010_prompt_digest_undigested.sql` (MOD-33 D273), verbatim, for
 /// [`ANA_COLUMN_COMMENTS`]'s reason. Its `trim_record` text was restated by
-/// `0027_trim_record_v5.sql` and is pinned in [`MOD127_M2_COLUMN_COMMENTS`].
+/// `0027_trim_record_v5.sql` and is pinned, as `0043` last restated it, in
+/// [`MOD127_M3_COLUMN_COMMENTS`].
 const MOD33_COLUMN_COMMENTS: &[(&str, &str, &str)] = &[(
     "run_step",
     "prompt_digest",
@@ -895,9 +903,9 @@ const MOD163_COLUMN_COMMENTS: &[(&str, &str, &str)] = &[
 ];
 
 /// The `COMMENT ON COLUMN` texts of `0042_mcp_server.sql` (MOD-127 M2 D2, D4, D10), verbatim, for
-/// [`ANA_COLUMN_COMMENTS`]'s reason. It restates `toolbox_binding.kind` (the M1 text left
-/// [`MOD127_COLUMN_COMMENTS`]) and `run_step.trim_record` (record v 6; the v 5 text of
-/// `0027_trim_record_v5.sql` left the list with it, blueprint P-12).
+/// [`ANA_COLUMN_COMMENTS`]'s reason. Its restatements of `toolbox_binding.kind` and
+/// `run_step.trim_record` (record v 6) were restated again by `0043_command_env_preset.sql` and
+/// left the list for [`MOD127_M3_COLUMN_COMMENTS`] (blueprint P-12).
 const MOD127_M2_COLUMN_COMMENTS: &[(&str, &str, &str)] = &[
     (
         "mcp_server",
@@ -954,40 +962,6 @@ const MOD127_M2_COLUMN_COMMENTS: &[(&str, &str, &str)] = &[
         "updated_at",
         "the compare-and-set token of an edit",
     ),
-    (
-        "toolbox_binding",
-        "kind",
-        "the entry kind: skill or mcp_server; an mcp_server row has no pin, no globs and is \
-         always or off",
-    ),
-    (
-        "run_step",
-        "trim_record",
-        "ANA-5 5.1 as amended by MOD-9 D42 and D118, MOD-33, MOD-163 and MOD-127: {v, \
-         template, budget, budget_source, reserve, target, estimator, estimated_before, \
-         estimated_after, sections[], skill_choices[], undigested[], excerpts, notes}, plus \
-         memory when a phase step's run froze project memory (v 5) and mcp_choices[] when \
-         the step's frozen toolbox bound an MCP server, v 6. memory is {shown[], total}: \
-         shown[] is each memory entry that reached the prompt after trimming, as {id, \
-         version} in render order, empty when the cap or the trim left none, and total is \
-         how many active entries the project had when the run started. mcp_choices[] is \
-         every server the frozen toolbox bound, ordered by server name bytes, each {server, \
-         name, level, activation, active, outcome} with outcome rendered, or {skipped: off | \
-         agent_unsupported | transport_unsupported | reserved_name | {secret_missing: <name \
-         of the project secret>}}; names only, never a value. undigested[] names every span \
-         rendered into the prompt but excluded from prompt_digest: box.hostname, or empty. \
-         skill_choices[] is every candidate skill, ordered by position then name, each \
-         {skill, name, version, level, activation, active, reason} with reason always, \
-         matched, no_match, off, no_path, missing_version or not_placed (ANA-22 6 item 8); a \
-         matched choice adds path, <repo>:<path>, the first matching file in repo then path \
-         byte order. A v 5 record, written before 0042, has no mcp_choices; a v 4 record, \
-         written before 0026, has no memory and its prompt carried none; a v 3 record, \
-         written before 0010, has no undigested and digested the hostname; a v 2 record, \
-         written before 0008, has no matched or no_match; a v 1 record, written before 0007, \
-         has no skill_choices. Canonical; the prompt payload sections[] array is its \
-         abridged projection. Written at stage 3 by set_step_prompt, before the session \
-         starts.",
-    ),
 ];
 
 /// The one `COMMENT ON TABLE` of `0042_mcp_server.sql` (MOD-127 M2 D2), verbatim.
@@ -996,6 +970,114 @@ const MOD127_M2_TABLE_COMMENT: (&str, &str) = (
     "MOD-127 M2 D2: an MCP server a step may be given beyond htui's own, attached by \
      toolbox_binding rows of kind mcp_server. One row, no versions. Not mirrored.",
 );
+
+/// The `COMMENT ON COLUMN` texts of `0043_command_env_preset.sql` (MOD-127 M3 D3, D4, D5, D10),
+/// verbatim, for [`ANA_COLUMN_COMMENTS`]'s reason. It restates `toolbox_binding.kind` and
+/// `run_step.trim_record` (record v 7); the `0042_mcp_server.sql` texts of both left
+/// [`MOD127_M2_COLUMN_COMMENTS`] with it.
+const MOD127_M3_COLUMN_COMMENTS: &[(&str, &str, &str)] = &[
+    (
+        "command",
+        "name",
+        "1-64 of a-z, 0-9 and single inner hyphens (the skill rule); the prompt names it \
+         /<name>; checked on write",
+    ),
+    (
+        "command",
+        "description",
+        "the picker's one-liner; may be empty",
+    ),
+    (
+        "command",
+        "body",
+        "the instruction, inlined whole into the prompt and never trimmed; not blank, at most 32 \
+         KiB, checked on write",
+    ),
+    (
+        "command",
+        "updated_at",
+        "the compare-and-set token of an edit",
+    ),
+    (
+        "env_preset",
+        "name",
+        "a-z start, then a-z, 0-9, _ or -, at most 32 bytes; checked on write",
+    ),
+    (
+        "env_preset",
+        "description",
+        "the picker's one-liner; may be empty",
+    ),
+    (
+        "env_preset",
+        "entries",
+        "ordered [[name, {\"literal\": text} | {\"secret\": project-secret name}], ..], at least \
+         one; a literal under a name that looks secret is refused on write, and the value of a \
+         secret is substituted only when a launch spec is built, never stored",
+    ),
+    (
+        "env_preset",
+        "updated_at",
+        "the compare-and-set token of an edit",
+    ),
+    (
+        "toolbox_binding",
+        "kind",
+        "the entry kind: skill, mcp_server, command or env_preset; a row of any kind but skill \
+         has no pin, no globs and is always or off",
+    ),
+    (
+        "run_step",
+        "trim_record",
+        "ANA-5 5.1 as amended by MOD-9 D42 and D118, MOD-33, MOD-163 and MOD-127: {v, template, \
+         budget, budget_source, reserve, target, estimator, estimated_before, estimated_after, \
+         sections[], skill_choices[], undigested[], excerpts, notes}, plus memory when a phase \
+         step's run froze project memory (v 5), mcp_choices[] when the step's frozen toolbox \
+         bound an MCP server (v 6), and command_choices[] and env_choices[] when it bound a \
+         command or an env preset, v 7. memory is {shown[], total}: shown[] is each memory entry \
+         that reached the prompt after trimming, as {id, version} in render order, empty when \
+         the cap or the trim left none, and total is how many active entries the project had \
+         when the run started. mcp_choices[] is every server the frozen toolbox bound, ordered \
+         by server name bytes, each {server, name, level, activation, active, outcome} with \
+         outcome rendered, or {skipped: off | agent_unsupported | transport_unsupported | \
+         reserved_name | {secret_missing: <name of the project secret>}}; names only, never a \
+         value. command_choices[] is every command the frozen toolbox bound, ordered by command \
+         name bytes, each {command, name, level, activation, active, outcome} with outcome \
+         rendered, or {skipped: off | not_placed}. env_choices[] is every env preset the frozen \
+         toolbox bound, in the order applied (level ascending, then name bytes), each {preset, \
+         name, level, activation, active, outcome, keys[]} with outcome applied, or {skipped: \
+         off | {secret_missing: <name of the project secret>}}, and keys[] each {key, from, \
+         replaced_by}: from is literal or {secret: <name>}, replaced_by the name of the later \
+         preset that set the key, or null; names only, never a value. undigested[] names every \
+         span rendered into the prompt but excluded from prompt_digest: box.hostname, or empty. \
+         skill_choices[] is every candidate skill, ordered by position then name, each {skill, \
+         name, version, level, activation, active, reason} with reason always, matched, \
+         no_match, off, no_path, missing_version or not_placed (ANA-22 6 item 8); a matched \
+         choice adds path, <repo>:<path>, the first matching file in repo then path byte order. \
+         A v 6 record, written before 0043, has no command_choices or env_choices; a v 5 record, \
+         written before 0042, has no mcp_choices; a v 4 record, written before 0026, has no \
+         memory and its prompt carried none; a v 3 record, written before 0010, has no \
+         undigested and digested the hostname; a v 2 record, written before 0008, has no matched \
+         or no_match; a v 1 record, written before 0007, has no skill_choices. Canonical; the \
+         prompt payload sections[] array is its abridged projection. Written at stage 3 by \
+         set_step_prompt, before the session starts.",
+    ),
+];
+
+/// The two `COMMENT ON TABLE` texts of `0043_command_env_preset.sql` (MOD-127 M3 D3, D4), verbatim.
+const MOD127_M3_TABLE_COMMENTS: &[(&str, &str)] = &[
+    (
+        "command",
+        "MOD-127 M3 D3: a named instruction a step's prompt inlines, attached by toolbox_binding \
+         rows of kind command. One row, no versions. Not mirrored.",
+    ),
+    (
+        "env_preset",
+        "MOD-127 M3 D4: a named set of environment entries a step's agent is started with, \
+         attached by toolbox_binding rows of kind env_preset. One row, no versions. Not \
+         mirrored.",
+    ),
+];
 
 /// The two `COMMENT ON TABLE` texts of `0022_memory.sql` (MOD-163 plan D1), verbatim.
 /// `0033_memory_capture.sql` restates `memory_entry`'s (MOD-164 D1), so that entry carries 0033's.
@@ -1507,6 +1589,7 @@ async fn the_ana_column_comments_are_present_and_verbatim() {
         .chain(MOD146_COLUMN_COMMENTS)
         .chain(MOD163_COLUMN_COMMENTS)
         .chain(MOD127_M2_COLUMN_COMMENTS)
+        .chain(MOD127_M3_COLUMN_COMMENTS)
         .chain(MOD139_COLUMN_COMMENTS)
         .chain(MOD164_COLUMN_COMMENTS)
         .chain(MOD130_COLUMN_COMMENTS)
@@ -1529,7 +1612,7 @@ async fn the_ana_column_comments_are_present_and_verbatim() {
             Some(*expected),
             "{table}.{column}'s comment is the ANA (or MOD-7, MOD-9, MOD-23, MOD-33, MOD-26, \
              MOD-11, MOD-12, MOD-125, MOD-137, MOD-146, MOD-163, MOD-163 M2, MOD-139, MOD-164, \
-             MOD-130, MOD-127 or MOD-127 M2) text byte for byte"
+             MOD-130, MOD-127, MOD-127 M2 or MOD-127 M3) text byte for byte"
         );
     }
 
@@ -1547,6 +1630,7 @@ async fn the_ana_column_comments_are_present_and_verbatim() {
     .into_iter()
     .chain(MOD137_TABLE_COMMENTS.iter().copied())
     .chain(MOD163_TABLE_COMMENTS)
+    .chain(MOD127_M3_TABLE_COMMENTS.iter().copied())
     {
         let actual: Option<String> = sqlx::query_scalar(
             "SELECT pg_catalog.obj_description(c.oid, 'pg_class') FROM pg_class c \
@@ -1591,6 +1675,7 @@ async fn the_ana_column_comments_are_present_and_verbatim() {
             .chain(MOD146_COLUMN_COMMENTS)
             .chain(MOD163_COLUMN_COMMENTS)
             .chain(MOD127_M2_COLUMN_COMMENTS)
+            .chain(MOD127_M3_COLUMN_COMMENTS)
             .chain(MOD139_COLUMN_COMMENTS)
             .chain(MOD164_COLUMN_COMMENTS)
             .chain(MOD130_COLUMN_COMMENTS)
@@ -1618,6 +1703,7 @@ async fn the_ana_column_comments_are_present_and_verbatim() {
         .chain(MOD146_COLUMN_COMMENTS)
         .chain(MOD163_COLUMN_COMMENTS)
         .chain(MOD127_M2_COLUMN_COMMENTS)
+        .chain(MOD127_M3_COLUMN_COMMENTS)
         .chain(MOD139_COLUMN_COMMENTS)
         .chain(MOD164_COLUMN_COMMENTS)
         .chain(MOD130_COLUMN_COMMENTS)
@@ -4526,8 +4612,8 @@ async fn connect_reports_pending_on_a_bare_database() {
 
     assert_eq!(
         db.migrations_at_connect,
-        MigrationState::Pending(42),
-        "forty-two embedded migrations, none applied (through MOD-127 M2's 0042_mcp_server.sql)"
+        MigrationState::Pending(43),
+        "forty-three embedded migrations, none applied (through MOD-127 M3's 0043_command_env_preset.sql)"
     );
 
     db.drop_db().await;
@@ -4627,8 +4713,8 @@ async fn a_headless_connect_never_migrates() {
     };
     assert_eq!(
         db.migrations_at_connect,
-        MigrationState::Pending(42),
-        "forty-two embedded migrations, through MOD-127 M2's 0042_mcp_server.sql"
+        MigrationState::Pending(43),
+        "forty-three embedded migrations, through MOD-127 M3's 0043_command_env_preset.sql"
     );
 
     let refused = PgStore::connect_headless(&db.url, &db.identity, HEADLESS_WAIT, PoolSize::TUI)
@@ -4636,8 +4722,8 @@ async fn a_headless_connect_never_migrates() {
         .expect_err("a pending schema is refused");
     assert_eq!(
         refused,
-        HeadlessError::MigrationsPending(42),
-        "every one of the forty-two, through MOD-127 M2's 0042_mcp_server.sql, is pending"
+        HeadlessError::MigrationsPending(43),
+        "every one of the forty-three, through MOD-127 M3's 0043_command_env_preset.sql, is pending"
     );
     assert_eq!(
         common::count(&db.pool, "_sqlx_migrations").await,
@@ -4659,8 +4745,8 @@ async fn a_headless_connect_never_migrates() {
         .expect_err("no migrations table is every migration pending");
     assert_eq!(
         refused,
-        HeadlessError::MigrationsPending(42),
-        "every one of the forty-two, through MOD-127 M2's 0042_mcp_server.sql, is pending"
+        HeadlessError::MigrationsPending(43),
+        "every one of the forty-three, through MOD-127 M3's 0043_command_env_preset.sql, is pending"
     );
     let absent: bool = sqlx::query_scalar("SELECT to_regclass('_sqlx_migrations') IS NULL")
         .fetch_one(&db.pool)
@@ -4811,8 +4897,8 @@ async fn applying_migrations_raises_the_target_and_never_lowers_it() {
 
     assert_eq!(
         common::count(&db.pool, "_sqlx_migrations").await,
-        42,
-        "the later applies migrate nothing: the forty-two embedded migrations (through MOD-127 M2's 0042_mcp_server.sql) are applied once"
+        43,
+        "the later applies migrate nothing: the forty-three embedded migrations (through MOD-127 M3's 0043_command_env_preset.sql) are applied once"
     );
 
     db.drop_db().await;
@@ -10073,6 +10159,219 @@ async fn migration_0042_adds_mcp_server_and_the_second_kind() {
     assert!(
         comment.contains("v 6") && comment.contains("mcp_choices[]"),
         "0042 restates run_step.trim_record for record v 6"
+    );
+
+    db.drop_db().await;
+}
+
+/// MOD-127 M3 (D3, D4, D5, D10): `0043_command_env_preset.sql` over a populated v42 schema. A
+/// skill's and a server's attachments stand as they were; `command` and `env_preset` exist and move
+/// `updated_at` on update; a blank body and an empty entry list are refused under their CHECKs'
+/// names; the `kind` CHECK admits the two new kinds (and still refuses a fifth); the entry shape
+/// CHECK refuses a pinned, glob or globbed attachment of either; and `run_step.trim_record` is
+/// restated for record v 7.
+#[tokio::test]
+async fn migration_0043_adds_command_and_env_preset_and_two_kinds() {
+    let Some(db) = common::bare_db().await else {
+        return;
+    };
+    MIGRATOR
+        .run_to(42, &db.pool)
+        .await
+        .expect("apply 0001 through 0042");
+    let pool = &db.pool;
+    let user = insert_user(pool, "mod127m3").await;
+    let skill = uuid::Uuid::now_v7();
+    sqlx::query("INSERT INTO skill (id, name, created_by) VALUES ($1, 'house', $2)")
+        .bind(skill)
+        .bind(user)
+        .execute(pool)
+        .await
+        .expect("insert a skill");
+    sqlx::query(
+        "INSERT INTO toolbox_binding (kind, ref_id, pinned_version, activation, globs) \
+         VALUES ('skill', $1, 3, 'glob', ARRAY['**/*.rs'])",
+    )
+    .bind(skill)
+    .execute(pool)
+    .await
+    .expect("insert a pinned glob skill row");
+    let server = uuid::Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO toolbox_binding (kind, ref_id, activation) VALUES ('mcp_server', $1, 'off')",
+    )
+    .bind(server)
+    .execute(pool)
+    .await
+    .expect("insert a server row");
+    let before: Vec<SkillRowShape> = sqlx::query_as(
+        "SELECT kind, ref_id, pinned_version, activation, globs FROM toolbox_binding ORDER BY kind",
+    )
+    .fetch_all(pool)
+    .await
+    .expect("read the rows");
+
+    MIGRATOR.run_to(43, pool).await.expect("apply 0043");
+
+    let after: Vec<SkillRowShape> = sqlx::query_as(
+        "SELECT kind, ref_id, pinned_version, activation, globs FROM toolbox_binding ORDER BY kind",
+    )
+    .fetch_all(pool)
+    .await
+    .expect("read the rows");
+    assert_eq!(
+        after, before,
+        "0043 leaves the existing attachments as they were"
+    );
+
+    let command = uuid::Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO command (id, name, body, created_by, updated_at) \
+         VALUES ($1, 'review', 'Review the diff.', $2, '2000-01-01T00:00:00Z')",
+    )
+    .bind(command)
+    .bind(user)
+    .execute(pool)
+    .await
+    .expect("insert a command");
+    let preset = uuid::Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO env_preset (id, name, entries, created_by, updated_at) \
+         VALUES ($1, 'fast', '[[\"MODE\", {\"literal\": \"fast\"}]]', $2, \
+                 '2000-01-01T00:00:00Z')",
+    )
+    .bind(preset)
+    .bind(user)
+    .execute(pool)
+    .await
+    .expect("insert an env preset");
+    for (table, id, update, read) in [
+        (
+            "command",
+            command,
+            "UPDATE command SET description = 'x' WHERE id = $1",
+            "SELECT updated_at > '2000-01-01T00:00:00Z'::timestamptz FROM command WHERE id = $1",
+        ),
+        (
+            "env_preset",
+            preset,
+            "UPDATE env_preset SET description = 'x' WHERE id = $1",
+            "SELECT updated_at > '2000-01-01T00:00:00Z'::timestamptz FROM env_preset WHERE id = $1",
+        ),
+    ] {
+        sqlx::query(update)
+            .bind(id)
+            .execute(pool)
+            .await
+            .unwrap_or_else(|err| panic!("update the {table} row: {err}"));
+        let moved: bool = sqlx::query_scalar(read)
+            .bind(id)
+            .fetch_one(pool)
+            .await
+            .unwrap_or_else(|err| panic!("read {table}.updated_at: {err}"));
+        assert!(moved, "trg_{table}_updated_at moves updated_at on UPDATE");
+    }
+    for (what, statement, constraint) in [
+        (
+            "a blank body",
+            "INSERT INTO command (id, name, body, created_by) VALUES ($1, 'blank', ' \n ', $2)",
+            "command_body_check",
+        ),
+        (
+            "a second command of one name",
+            "INSERT INTO command (id, name, body, created_by) VALUES ($1, 'review', 'x', $2)",
+            "command_name_key",
+        ),
+        (
+            "an empty entry list",
+            "INSERT INTO env_preset (id, name, entries, created_by) VALUES ($1, 'none', '[]', $2)",
+            "env_preset_entries_check",
+        ),
+        (
+            "a second preset of one name",
+            "INSERT INTO env_preset (id, name, entries, created_by) \
+             VALUES ($1, 'fast', '[[\"A\", {\"literal\": \"1\"}]]', $2)",
+            "env_preset_name_key",
+        ),
+    ] {
+        let err = sqlx::query(statement)
+            .bind(uuid::Uuid::now_v7())
+            .bind(user)
+            .execute(pool)
+            .await
+            .expect_err("refused");
+        assert_refused_by(err, constraint, what);
+    }
+
+    for (kind, id) in [("command", command), ("env_preset", preset)] {
+        try_toolbox_row(pool, kind, id, [None, None, None, None])
+            .await
+            .unwrap_or_else(|err| panic!("the kind CHECK admits {kind}: {err}"));
+        for (what, pin, activation, globs) in [
+            ("a pin", Some(1), "always", Vec::<String>::new()),
+            ("glob activation", None, "glob", vec!["**/*.rs".to_owned()]),
+            (
+                "globs under always",
+                None,
+                "always",
+                vec!["**/*.rs".to_owned()],
+            ),
+        ] {
+            let err = sqlx::query(
+                "INSERT INTO toolbox_binding (kind, ref_id, pinned_version, activation, globs) \
+                 VALUES ($1, $2, $3, $4, $5)",
+            )
+            .bind(kind)
+            .bind(uuid::Uuid::now_v7())
+            .bind(pin)
+            .bind(activation)
+            .bind(globs)
+            .execute(pool)
+            .await
+            .expect_err("refused");
+            assert_refused_by(
+                err,
+                "toolbox_binding_entry_shape",
+                &format!("{kind}: {what}"),
+            );
+        }
+        let err = sqlx::query(
+            "INSERT INTO toolbox_binding (kind, ref_id, activation, languages) \
+             VALUES ($1, $2, 'off', ARRAY['rust'])",
+        )
+        .bind(kind)
+        .bind(uuid::Uuid::now_v7())
+        .execute(pool)
+        .await
+        .expect_err("refused");
+        assert_refused_by(
+            err,
+            "toolbox_binding_entry_shape",
+            &format!("{kind}: languages under off"),
+        );
+    }
+    assert_refused_by(
+        try_toolbox_row(pool, "persona", command, [None, None, None, None])
+            .await
+            .expect_err("refused"),
+        "toolbox_binding_kind_check",
+        "a fifth kind",
+    );
+
+    let comment: Option<String> = sqlx::query_scalar(
+        "SELECT col_description('run_step'::regclass, \
+                (SELECT attnum FROM pg_attribute \
+                  WHERE attrelid = 'run_step'::regclass AND attname = 'trim_record'))",
+    )
+    .fetch_one(pool)
+    .await
+    .expect("read the trim_record comment");
+    let comment = comment.expect("trim_record carries a comment");
+    assert!(
+        comment.contains("v 7")
+            && comment.contains("command_choices[]")
+            && comment.contains("env_choices[]"),
+        "0043 restates run_step.trim_record for record v 7"
     );
 
     db.drop_db().await;

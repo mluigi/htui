@@ -1,6 +1,7 @@
 mod activity_pg;
 mod box_identity;
 mod cache;
+mod commands;
 mod connect;
 mod dsn;
 mod mcp_servers;
