@@ -82,6 +82,9 @@ use crate::model::{
 use crate::model::{COMMAND_LOG_STORE_MAX, CommandLog, StoredCommandLog};
 use crate::model::{DEFAULT_TARGET_KEY, DefaultTarget};
 use crate::model::{EdgeId, GraphBody, GraphScope, NodeBody, PhasePart, StepGraphEdge};
+use crate::model::{
+    EnvPresetCandidate, env_preset_patch_refusal, new_env_preset_refusal, resolve_env_presets,
+};
 use crate::model::{IndexChanges, IndexedCollection, IndexerLease, LeaseTake};
 use crate::model::{IntegrateMode, IntegrateSnapshot, Integration, IntegrationState, LandOutcome};
 use crate::model::{ItemState, latest_graph_run, latest_live_graph_run};
@@ -347,6 +350,10 @@ struct State {
     /// `skill_bindings` whose `target` is [`BindingRef::Command`] (`kind = 'command'` in
     /// Postgres).
     commands: HashMap<CommandId, Command>,
+    /// `env_preset` (MOD-127 M3 D4): `commands`' shape. Its attachments are rows of
+    /// `skill_bindings` whose `target` is [`BindingRef::EnvPreset`] (`kind = 'env_preset'` in
+    /// Postgres).
+    env_presets: HashMap<EnvPresetId, EnvPreset>,
     /// `box_tool`, projected by the inherent [`MemStore::box_profile`].
     box_tools: Vec<BoxTool>,
     /// `box.probe_spec_digest`, which `BoxRow` does not carry (D14). Written by
@@ -589,6 +596,7 @@ impl MemStore {
             skill_bindings: data.skill_bindings,
             mcp_servers: HashMap::new(),
             commands: HashMap::new(),
+            env_presets: HashMap::new(),
             box_tools: data.box_tools,
             box_probe_digests: HashMap::new(),
             app_settings: BTreeMap::new(),
@@ -874,14 +882,36 @@ impl MemStore {
         }))
     }
 
-    /// A step's env presets (MOD-127 M3 D6), `bound_mcp_servers`' rule per preset. This store
-    /// holds no preset yet, so none is bound.
+    /// A step's env presets (MOD-127 M3 D6): the `env_preset` attachments that apply in `scope`
+    /// (`binding_applies`, as for [`bound_mcp_servers`](Self::bound_mcp_servers)), resolved per
+    /// preset most-specific-wins by [`resolve_env_presets`] and ordered by preset name bytes. An
+    /// `off` winner is included, inactive.
     ///
     /// # Errors
     ///
     /// Never; the signature matches `PgStore`'s so `Backend` can dispatch over both.
-    pub async fn bound_env_presets(&self, _scope: ResolveScope) -> Result<Vec<BoundEnvPreset>> {
-        Ok(Vec::new())
+    pub async fn bound_env_presets(&self, scope: ResolveScope) -> Result<Vec<BoundEnvPreset>> {
+        Ok(self.read(|state| {
+            let candidates: Vec<EnvPresetCandidate> = state
+                .skill_bindings
+                .iter()
+                .filter(|binding| binding_applies(binding, scope))
+                .filter_map(|binding| {
+                    let BindingRef::EnvPreset(preset) = binding.target else {
+                        return None;
+                    };
+                    state
+                        .env_presets
+                        .get(&preset)
+                        .map(|preset| EnvPresetCandidate {
+                            preset: preset.clone(),
+                            level: binding.level(),
+                            activation: binding.activation,
+                        })
+                })
+                .collect();
+            resolve_env_presets(&candidates)
+        }))
     }
 
     /// One box projected for the prompt's `box` section, or `None` when no row has that id.
@@ -5279,6 +5309,100 @@ impl State {
         Ok(u64::try_from(before - self.skill_bindings.len()).unwrap_or(u64::MAX))
     }
 
+    /// Every env preset, by `name` bytes (`COLLATE "C"`).
+    fn env_preset_rows(&self) -> Vec<EnvPreset> {
+        let mut rows: Vec<EnvPreset> = self.env_presets.values().cloned().collect();
+        rows.sort_by(|left, right| left.name.as_bytes().cmp(right.name.as_bytes()));
+        rows
+    }
+
+    /// `create_command`'s order: [`new_env_preset_refusal`];
+    /// `require_user(created_by, "env_preset.created_by")`; a taken id →
+    /// `already_exists("env_preset", id)`; a taken name → `already_exists("env_preset", name)`.
+    /// Both stamps are `now`. The entries are kept in the order given.
+    fn create_env_preset(&mut self, new: NewEnvPreset, now: DateTime<Utc>) -> Result<EnvPreset> {
+        if let Some(refusal) = new_env_preset_refusal(&new) {
+            return Err(StoreError::Constraint(refusal));
+        }
+        self.require_user(new.created_by, "env_preset.created_by")?;
+        if self.env_presets.contains_key(&new.id) {
+            return Err(StoreError::Constraint(already_exists("env_preset", new.id)));
+        }
+        if self.env_presets.values().any(|row| row.name == new.name) {
+            return Err(StoreError::Constraint(already_exists(
+                "env_preset",
+                &new.name,
+            )));
+        }
+        let preset = EnvPreset {
+            id: new.id,
+            name: new.name,
+            description: new.description,
+            entries: new.entries,
+            created_by: new.created_by,
+            created_at: now,
+            updated_at: now,
+        };
+        self.env_presets.insert(preset.id, preset.clone());
+        Ok(preset)
+    }
+
+    /// `update_command`'s shape: `NotFound("env_preset")` → `Stale(current)` →
+    /// [`env_preset_patch_refusal`] → a name another row holds → apply and stamp `now` (an
+    /// all-`None` patch still stamps, as the Postgres trigger does).
+    fn update_env_preset(
+        &mut self,
+        id: EnvPresetId,
+        expected: DateTime<Utc>,
+        patch: EnvPresetPatch,
+        now: DateTime<Utc>,
+    ) -> Result<CasOutcome<EnvPreset>> {
+        let current = self
+            .env_presets
+            .get(&id)
+            .cloned()
+            .ok_or_else(|| StoreError::NotFound {
+                entity: "env_preset",
+                id: id.to_string(),
+            })?;
+        if current.updated_at != expected {
+            return Ok(CasOutcome::Stale(current));
+        }
+        if let Some(refusal) = env_preset_patch_refusal(&current, &patch) {
+            return Err(StoreError::Constraint(refusal));
+        }
+        if let Some(name) = &patch.name
+            && self
+                .env_presets
+                .values()
+                .any(|row| row.id != id && row.name == *name)
+        {
+            return Err(StoreError::Constraint(already_exists("env_preset", name)));
+        }
+        let row = self
+            .env_presets
+            .get_mut(&id)
+            .expect("the row was read a statement ago under the same lock");
+        patch.apply(row);
+        row.updated_at = now;
+        Ok(CasOutcome::Applied(row.clone()))
+    }
+
+    /// Removes the env preset and every attachment that names it (`toolbox_binding.ref_id` has no
+    /// foreign key, M1 D3), returning how many attachments went.
+    fn delete_env_preset(&mut self, id: EnvPresetId) -> Result<u64> {
+        if self.env_presets.remove(&id).is_none() {
+            return Err(StoreError::NotFound {
+                entity: "env_preset",
+                id: id.to_string(),
+            });
+        }
+        let before = self.skill_bindings.len();
+        self.skill_bindings
+            .retain(|row| row.target != BindingRef::EnvPreset(id));
+        Ok(u64::try_from(before - self.skill_bindings.len()).unwrap_or(u64::MAX))
+    }
+
     /// Order: `new_skill_refusal`; `require_user(created_by, "skill.created_by")`; a taken id →
     /// `already_exists("skill", id)`; an id an MCP server holds → `already_exists("mcp_server",
     /// id)`; a taken name → `already_exists("skill", name)`. Writes the
@@ -5613,12 +5737,14 @@ impl State {
                 }
                 String::new()
             }
-            // This store holds no env preset row yet, so every reference is unknown.
-            BindingRef::EnvPreset(_) => {
-                return Err(StoreError::NotFound {
-                    entity: key.target.kind().as_str(),
-                    id: key.target.as_uuid().to_string(),
-                });
+            BindingRef::EnvPreset(preset) => {
+                if !self.env_presets.contains_key(&preset) {
+                    return Err(StoreError::NotFound {
+                        entity: "env_preset",
+                        id: preset.to_string(),
+                    });
+                }
+                String::new()
             }
         };
         let project_slug = match key.project {
@@ -12934,36 +13060,29 @@ impl WriteStore for MemStore {
         self.write(|state| state.delete_command(id))
     }
 
-    // MOD-127 M3 D4: the env-preset registry is not stored here yet; until it is, the list is
-    // empty, a create is refused and every id is unknown.
+    // env_preset (MOD-127 M3 D4)
 
     async fn env_presets(&self) -> Result<Vec<EnvPreset>> {
-        Ok(Vec::new())
+        Ok(self.read(State::env_preset_rows))
     }
 
-    async fn create_env_preset(&self, _new: NewEnvPreset) -> Result<EnvPreset> {
-        Err(StoreError::Backend(
-            "the in-memory store does not hold env presets yet".to_owned(),
-        ))
+    async fn create_env_preset(&self, new: NewEnvPreset) -> Result<EnvPreset> {
+        let now = self.now();
+        self.write(|state| state.create_env_preset(new, now))
     }
 
     async fn update_env_preset(
         &self,
         id: EnvPresetId,
-        _expected: DateTime<Utc>,
-        _patch: EnvPresetPatch,
+        expected: DateTime<Utc>,
+        patch: EnvPresetPatch,
     ) -> Result<CasOutcome<EnvPreset>> {
-        Err(StoreError::NotFound {
-            entity: "env_preset",
-            id: id.to_string(),
-        })
+        let now = self.now();
+        self.write(|state| state.update_env_preset(id, expected, patch, now))
     }
 
     async fn delete_env_preset(&self, id: EnvPresetId) -> Result<u64> {
-        Err(StoreError::NotFound {
-            entity: "env_preset",
-            id: id.to_string(),
-        })
+        self.write(|state| state.delete_env_preset(id))
     }
 
     async fn personas(&self) -> Result<Vec<Persona>> {
