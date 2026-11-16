@@ -572,6 +572,10 @@ where
     pub tails: Tails,
     /// MOD-11 D4: htui's MCP host; `None` keeps `mcp: Vec::new()` exactly.
     pub tools: Option<Arc<dyn crate::tools::ToolHost>>,
+    /// MOD-132 M2 P3: how a driven run's target is prepared and collected. `None` in every
+    /// production engine, since no kind is runnable in M2 (D1): a driven run is then refused at
+    /// prepare with [`no_target_ops`](crate::target::ops::no_target_ops).
+    pub targets: Option<&'a dyn crate::target::ops::TargetOps>,
 }
 
 /// `Debug` is hand written for one field: a driver factory is a `dyn Fn` and `dyn Fn` is not
@@ -600,6 +604,7 @@ where
             .field("user", &self.user)
             .field("tails", &self.tails)
             .field("tools", &self.tools)
+            .field("targets", &self.targets)
             .finish_non_exhaustive()
     }
 }
@@ -1305,9 +1310,12 @@ where
     }
 
     /// MOD-130 M3 P7: this engine with `kinds` as its runnable set, so an engine test can start a
-    /// run on a child-box target, which no production build runs before MOD-44 (D1).
-    #[cfg(test)]
-    pub(crate) const fn with_runnable_kinds(
+    /// run on a child-box target, which no production build runs before MOD-44 (D1). MOD-132 M2
+    /// P2: `test-support` too, so `FakeOrchestrator::enqueue_driven` starts a driven run.
+    /// `runnable` is read at enqueue only.
+    #[cfg(any(test, feature = "test-support"))]
+    #[must_use]
+    pub const fn with_runnable_kinds(
         mut self,
         kinds: &'static [htui_core::model::TargetKind],
     ) -> Self {
@@ -12288,6 +12296,7 @@ pub(crate) async fn fake_parts_with<'a, A: AgentSelector + ?Sized>(
         user: orch.user(),
         tails: orch.tails(),
         tools: orch.tool_host(),
+        targets: orch.target_ops(),
     })
 }
 
@@ -12670,6 +12679,7 @@ mod tests {
             user: orch.user(),
             tails: super::Tails::Walk,
             tools: None,
+            targets: None,
         });
 
         let CommandOutcome::Started { run, .. } = engine
@@ -12764,6 +12774,7 @@ mod tests {
             user: orch.user(),
             tails: super::Tails::Walk,
             tools: None,
+            targets: None,
         });
 
         let CommandOutcome::Started { run, rest } = engine
@@ -15636,6 +15647,7 @@ mod tests {
             user: parts.user,
             tails: super::Tails::Walk,
             tools: None,
+            targets: None,
         });
 
         let refused = engine
@@ -15740,6 +15752,7 @@ mod tests {
             user: parts.user,
             tails: super::Tails::Walk,
             tools: None,
+            targets: None,
         });
 
         engine
@@ -19156,6 +19169,7 @@ mod tests {
             user: parts.user,
             tails: super::Tails::Walk,
             tools: None,
+            targets: None,
         });
 
         let refused = engine
@@ -21916,6 +21930,7 @@ mod tests {
             user: parts.user,
             tails: super::Tails::Walk,
             tools: None,
+            targets: None,
         });
 
         assert_send(&engine.dispatch(Command::CancelRun { run: ids::RUN_2 }));

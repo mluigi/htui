@@ -81,6 +81,7 @@ macro_rules! with_engine {
             user: fix.orch.user(),
             tails: htui_orch::Tails::Walk,
             tools: None,
+            targets: None,
         });
         $body
     }};

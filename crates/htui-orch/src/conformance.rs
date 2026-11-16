@@ -20137,6 +20137,7 @@ mod fanout_paths {
             user: parts.user,
             tails: crate::engine::Tails::Walk,
             tools: None,
+            targets: None,
         });
 
         let err = engine

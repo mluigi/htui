@@ -38,7 +38,7 @@ use htui_core::model::{
     GraphSnapshot, Isolation, Item, ItemId, ItemState, LandOutcome, NewDocument, PartMerge,
     PartPremerge, PhaseAgent, PhaseId, PremergeReport, ProjectId, PromptTemplate, RepoId,
     RepoPremerge, ResolveScope, ResolvedGraph, Run, RunId, RunStep, RunStepCommit, RunStepTree,
-    SnapshotPhase, StepId, UserId, VerifyOutcome, latest_graph_run,
+    SnapshotPhase, StepId, TargetBinding, TargetId, UserId, VerifyOutcome, latest_graph_run,
 };
 use htui_core::prompt::DiffBlock;
 use htui_core::secret::SecretSource;
@@ -70,6 +70,9 @@ use crate::isolate::{
     ChangedPaths, Clock, EnvFiles, FanoutSlot, IsolateError, Isolator, IsolatorFuture, LandRequest,
     PartTip, Prepared, PreparedTree, ResetReport, RunBranches,
 };
+use crate::target::collect::{CollectOutcome, CollectRefusal};
+use crate::target::ops::{CollectRepo, OpsFuture, PrepareRepo, TargetOps};
+use crate::target::seed::{PrepareRefusal, Seeded};
 use crate::tools::{ToolHost, ToolHostError, ToolLease, ToolScope};
 use crate::verify::{Verifier, VerifierFuture, VerifyReport, VerifyRequest};
 
@@ -2350,6 +2353,212 @@ impl core::fmt::Debug for Relays {
     }
 }
 
+/// The root [`FakeTargets::clone_path`] hangs a target's run root from. Nothing ever creates it.
+const FAKE_TARGET_ROOT: &str = "/fake/targets";
+
+/// One [`FakeTargets`] call, as [`FakeTargets::calls`] records it (MOD-132 M2 P3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TargetCall {
+    /// `prepare` on the target, with its request.
+    Prepare {
+        /// `binding.target.id`.
+        target: TargetId,
+        /// The request.
+        req: PrepareRepo,
+    },
+    /// `collect` from the target, with its request.
+    Collect {
+        /// `binding.target.id`.
+        target: TargetId,
+        /// The request.
+        req: CollectRepo,
+    },
+}
+
+/// One repo's script in [`FakeTargets`].
+#[derive(Debug, Clone, Default)]
+struct TargetScript {
+    /// What every `prepare` of the repo answers; `None` is [`FakeTargets::base_of`].
+    prepare: Option<std::result::Result<Seeded, String>>,
+    /// What the next `collect`s answer, FIFO; empty is `Created` at [`FakeTargets::tip_of`].
+    collects: VecDeque<std::result::Result<CollectOutcome, String>>,
+}
+
+/// A [`TargetOps`] that touches no target (MOD-132 M2 P3): it answers from a script per repo and
+/// logs every call.
+///
+/// Unscripted, `prepare` seeds at [`base_of`](Self::base_of) and `collect` creates the local
+/// branch at [`tip_of`](Self::tip_of): a driven run's happy path. A scripted refusal is
+/// [`ChannelError::Unreachable`](htui_agent::target_channel::ChannelError::Unreachable) of the
+/// reason, so its sentence is the reason exactly.
+#[derive(Debug, Default)]
+pub struct FakeTargets {
+    scripts: Mutex<BTreeMap<RepoId, TargetScript>>,
+    calls: Mutex<Vec<TargetCall>>,
+}
+
+impl FakeTargets {
+    /// A fresh fake: nothing scripted, nothing called.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The base an unscripted `prepare` of `repo` seeds at: 40 hex, fixed per repo.
+    #[must_use]
+    pub fn base_of(repo: RepoId) -> String {
+        format!("{}ba5eba5e", repo.as_uuid().simple())
+    }
+
+    /// The tip an unscripted `collect` of `repo` creates: 40 hex, fixed per repo.
+    #[must_use]
+    pub fn tip_of(repo: RepoId) -> String {
+        format!("{}c011ec7d", repo.as_uuid().simple())
+    }
+
+    fn script(&self, repo: RepoId, edit: impl FnOnce(&mut TargetScript)) {
+        edit(
+            self.scripts
+                .lock()
+                .expect("no panic holds the fake targets' lock")
+                .entry(repo)
+                .or_default(),
+        );
+    }
+
+    /// Every `prepare` of `repo` from now on answers `seeded`.
+    ///
+    /// # Panics
+    /// When a lock is poisoned, which no case does.
+    pub fn script_prepare(&self, repo: RepoId, seeded: Seeded) {
+        self.script(repo, |script| script.prepare = Some(Ok(seeded)));
+    }
+
+    /// Every `prepare` of `repo` from now on is refused with `reason` as its sentence.
+    ///
+    /// # Panics
+    /// When a lock is poisoned, which no case does.
+    pub fn refuse_prepare(&self, repo: RepoId, reason: &str) {
+        self.script(repo, |script| script.prepare = Some(Err(reason.to_owned())));
+    }
+
+    /// Queues the outcome the next unanswered `collect` of `repo` answers.
+    ///
+    /// # Panics
+    /// When a lock is poisoned, which no case does.
+    pub fn script_collect(&self, repo: RepoId, outcome: CollectOutcome) {
+        self.script(repo, |script| script.collects.push_back(Ok(outcome)));
+    }
+
+    /// Queues a refusal, with `reason` as its sentence, for the next unanswered `collect` of
+    /// `repo`.
+    ///
+    /// # Panics
+    /// When a lock is poisoned, which no case does.
+    pub fn refuse_collect(&self, repo: RepoId, reason: &str) {
+        self.script(repo, |script| {
+            script.collects.push_back(Err(reason.to_owned()))
+        });
+    }
+
+    /// Every call so far, in order.
+    ///
+    /// # Panics
+    /// When a lock is poisoned, which no case does.
+    #[must_use]
+    pub fn calls(&self) -> Vec<TargetCall> {
+        self.calls
+            .lock()
+            .expect("no panic holds the fake targets' lock")
+            .clone()
+    }
+
+    fn log(&self, call: TargetCall) {
+        self.calls
+            .lock()
+            .expect("no panic holds the fake targets' lock")
+            .push(call);
+    }
+
+    fn answer_prepare(
+        &self,
+        binding: &TargetBinding,
+        req: &PrepareRepo,
+    ) -> std::result::Result<Seeded, PrepareRefusal> {
+        self.log(TargetCall::Prepare {
+            target: binding.target.id,
+            req: req.clone(),
+        });
+        let scripted = self
+            .scripts
+            .lock()
+            .expect("no panic holds the fake targets' lock")
+            .get(&req.repo)
+            .and_then(|script| script.prepare.clone());
+        match scripted {
+            Some(Ok(seeded)) => Ok(seeded),
+            Some(Err(reason)) => Err(PrepareRefusal::Channel(
+                htui_agent::target_channel::ChannelError::Unreachable(reason),
+            )),
+            None => Ok(Seeded {
+                base: Self::base_of(req.repo),
+                reused: false,
+            }),
+        }
+    }
+
+    fn answer_collect(
+        &self,
+        binding: &TargetBinding,
+        req: &CollectRepo,
+    ) -> std::result::Result<CollectOutcome, CollectRefusal> {
+        self.log(TargetCall::Collect {
+            target: binding.target.id,
+            req: req.clone(),
+        });
+        let scripted = self
+            .scripts
+            .lock()
+            .expect("no panic holds the fake targets' lock")
+            .get_mut(&req.repo)
+            .and_then(|script| script.collects.pop_front());
+        match scripted {
+            Some(Ok(outcome)) => Ok(outcome),
+            Some(Err(reason)) => Err(CollectRefusal::Channel(
+                htui_agent::target_channel::ChannelError::Unreachable(reason),
+            )),
+            None => Ok(CollectOutcome::Created {
+                tip: Self::tip_of(req.repo),
+            }),
+        }
+    }
+}
+
+impl TargetOps for FakeTargets {
+    /// `/fake/targets/<target>/<dir>`: nothing ever creates it.
+    fn clone_path(&self, binding: &TargetBinding, dir: &str) -> PathBuf {
+        Path::new(FAKE_TARGET_ROOT)
+            .join(binding.target.id.to_string())
+            .join(dir)
+    }
+
+    fn prepare<'a>(
+        &'a self,
+        binding: &'a TargetBinding,
+        req: &'a PrepareRepo,
+    ) -> OpsFuture<'a, std::result::Result<Seeded, PrepareRefusal>> {
+        Box::pin(std::future::ready(self.answer_prepare(binding, req)))
+    }
+
+    fn collect<'a>(
+        &'a self,
+        binding: &'a TargetBinding,
+        req: &'a CollectRepo,
+    ) -> OpsFuture<'a, std::result::Result<CollectOutcome, CollectRefusal>> {
+        Box::pin(std::future::ready(self.answer_collect(binding, req)))
+    }
+}
+
 /// `MemStore` + `FakeDriver` + [`FakeIsolator`] + [`TestClock`] + [`FakeGraphSource`], which is
 /// ANA-2's own description of the fake orchestrator (`docs/ANA-2.md:1764-1766`).
 ///
@@ -2430,6 +2639,14 @@ pub struct FakeOrchestrator {
     /// MOD-138 M3 T3 (F14): every session's gauge, the holds and the interleaving switch. A
     /// [`restarted`](Self::restarted) process starts with a fresh one.
     sessions: Arc<Sessions>,
+    /// MOD-132 M2 P3: the targets a driven run is prepared on and collected from. Shared with a
+    /// [`restarted`](Self::restarted) process: a target's clones outlive the process that drove
+    /// them.
+    pub targets: Arc<FakeTargets>,
+    /// MOD-132 M2 P2: the child box and the `docker` target [`driven`](Self::driven) seeded, and
+    /// with them whether `fake_parts` lends [`targets`](Self::targets). Carried by
+    /// [`restarted`](Self::restarted): the rows are the store's.
+    driven: Mutex<Option<(BoxId, TargetId)>>,
 }
 
 /// MOD-138 M3 T3 (F14): what [`FakeOrchestrator`] counts of its sessions. Counting adds no
@@ -2673,6 +2890,8 @@ impl FakeOrchestrator {
             tool_writes: Arc::new(Mutex::new(Vec::new())),
             secret_source: Mutex::new(None),
             sessions: Arc::new(Sessions::default()),
+            targets: Arc::new(FakeTargets::new()),
+            driven: Mutex::new(None),
         }
     }
 
@@ -2744,6 +2963,8 @@ impl FakeOrchestrator {
             tool_writes: Arc::new(Mutex::new(Vec::new())),
             secret_source: Mutex::new(self.secret_source()),
             sessions: Arc::new(Sessions::default()),
+            targets: Arc::clone(&self.targets),
+            driven: Mutex::new(self.driven_pair()),
         }
     }
 
@@ -2837,6 +3058,153 @@ impl FakeOrchestrator {
         self.tools
             .as_ref()
             .map(|tools| Arc::clone(tools) as Arc<dyn ToolHost>)
+    }
+
+    /// MOD-132 M2 P3: the target operations `fake_parts` lends the engine: [`targets`](Self::targets)
+    /// once [`driven`](Self::driven) seeded a target, else `None`, the production value, under
+    /// which a driven run is refused at prepare.
+    ///
+    /// # Panics
+    /// When a lock is poisoned, which no case does.
+    #[must_use]
+    pub fn target_ops(&self) -> Option<&dyn TargetOps> {
+        self.driven_pair().map(|_| &*self.targets as &dyn TargetOps)
+    }
+
+    /// The child box and target [`driven`](Self::driven) seeded, if it ran.
+    fn driven_pair(&self) -> Option<(BoxId, TargetId)> {
+        *self
+            .driven
+            .lock()
+            .expect("no panic holds the fake orchestrator's lock")
+    }
+
+    /// MOD-132 M2 P2: a `docker` target named `driven docker`, bound to a new child container
+    /// box of this harness's box, probed, and from now on answered by
+    /// [`targets`](Self::targets). Answers the child box and the target; a second call answers
+    /// the same pair and writes nothing.
+    ///
+    /// The shape of the engine tests' `child_box_target`: this box declares `docker` beside its
+    /// own tags, and the child declares every tag this box has (probed or declared), so an item
+    /// startable here passes `R-ORCH-10` on the child too.
+    ///
+    /// # Panics
+    /// When a store write is refused, which the demo fixture never does, or a lock is poisoned.
+    pub async fn driven(&self) -> (BoxId, TargetId) {
+        if let Some(pair) = self.driven_pair() {
+            return pair;
+        }
+        let docker = self
+            .store
+            .create_target(htui_core::model::NewTarget {
+                id: TargetId::new(),
+                name: "driven docker".to_owned(),
+                kind: htui_core::model::TargetKind::Docker,
+                locator: serde_json::json!({}),
+            })
+            .await
+            .expect("the driven target is created");
+        let child = BoxId::new();
+        self.store
+            .attach_child_box(htui_core::model::NewChildBox {
+                id: child,
+                parent: self.box_id,
+                hostname: "driven-box".to_owned(),
+                target: docker.id,
+            })
+            .await
+            .expect("this box takes a child");
+        assert!(
+            self.store.set_target_probed(docker.id, self.clock.now()),
+            "the driven target exists"
+        );
+        let here = self
+            .store
+            .boxes()
+            .await
+            .expect("MemStore never fails a read")
+            .into_iter()
+            .find(|record| record.row.id == self.box_id)
+            .expect("this box is the user's")
+            .row;
+        let mut declared: BTreeSet<String> = here.declared_tags.iter().cloned().collect();
+        declared.insert("docker".to_owned());
+        let mut child_tags = declared.clone();
+        child_tags.extend(here.probed_tags.iter().cloned());
+        for (id, version, tags) in [
+            (self.box_id, here.edit_version, declared),
+            (child, 0, child_tags),
+        ] {
+            let outcome = self
+                .store
+                .edit_box(
+                    id,
+                    version,
+                    htui_core::model::BoxEdit {
+                        declared_tags: Some(tags.into_iter().collect()),
+                        quirks: None,
+                        executor: None,
+                    },
+                )
+                .await
+                .expect("the box accepts the edit");
+            assert!(
+                matches!(outcome, htui_core::store::CasOutcome::Applied(_)),
+                "{outcome:?}"
+            );
+        }
+        *self
+            .driven
+            .lock()
+            .expect("no panic holds the fake orchestrator's lock") = Some((child, docker.id));
+        (child, docker.id)
+    }
+
+    /// MOD-132 M2 P2: enqueues `item` on the [`driven`](Self::driven) target (seeded first when
+    /// it is not yet), through one engine whose runnable set is every kind. The target is set at
+    /// the item's project level, as `child_box_target` sets it, so a later `enqueue` in that
+    /// project resolves it too. Claiming, walking and collecting go through the ordinary
+    /// `*_fake` helpers: the runnable set is read at enqueue only.
+    ///
+    /// # Errors
+    /// [`Engine::enqueue`](crate::engine::Engine::enqueue)'s.
+    ///
+    /// # Panics
+    /// When the item or its project is not there, or a store write is refused.
+    pub async fn enqueue_driven(&self, item: ItemId) -> std::result::Result<RunId, EngineError> {
+        let (_, target) = self.driven().await;
+        let project = self
+            .store
+            .item(item)
+            .await?
+            .ok_or_else(|| StoreError::NotFound {
+                entity: "item",
+                id: item.to_string(),
+            })?
+            .project_id;
+        let row = self
+            .store
+            .project(project)
+            .await?
+            .expect("the item's project is there");
+        let set = self
+            .store
+            .set_project_target(project, row.updated_at, Some(target))
+            .await?;
+        assert!(
+            matches!(set, htui_core::store::CasOutcome::Applied(_)),
+            "{set:?}"
+        );
+        let graphs = self.graphs();
+        let driver = |_candidate: &htui_core::model::SnapshotCandidate, key: &SessionKey<'_>| {
+            self.driver_for_key(key)
+        };
+        let scrubber = crate::secrets::RunSecrets::new(self.secret_source());
+        let engine = crate::engine::Engine::new(
+            crate::engine::fake_parts(self, &graphs, &driver, &scrubber).await?,
+        )
+        .with_runnable_kinds(htui_core::model::TargetKind::ALL);
+        Box::pin(engine.enqueue(item, htui_core::model::RunMode::Manual, None, None)).await
     }
 
     /// MOD-11 D9: the spec the session at `key` was started with, or `None` before it started.
@@ -5258,5 +5626,277 @@ mod tests {
                 },
             ]
         );
+    }
+
+    /// A binding for `target`, as `target_binding` would read it, with no box.
+    fn binding_for(target: htui_core::model::TargetId) -> htui_core::model::TargetBinding {
+        htui_core::model::TargetBinding {
+            target: htui_core::model::Target {
+                id: target,
+                name: "fake".to_owned(),
+                kind: htui_core::model::TargetKind::Docker,
+                locator: serde_json::json!({}),
+                box_id: None,
+                probed_at: None,
+                probe_error: None,
+                retired_at: None,
+                created_at: epoch(),
+                updated_at: epoch(),
+            },
+            bound: None,
+            host: None,
+        }
+    }
+
+    fn prepare_req(repo: RepoId) -> crate::target::ops::PrepareRepo {
+        crate::target::ops::PrepareRepo {
+            repo,
+            base_branch: "main".to_owned(),
+            remote_url: None,
+            target_dir: format!("htui-runs/run/{repo}"),
+            run_branch: "htui/run/run".to_owned(),
+        }
+    }
+
+    fn collect_req(repo: RepoId) -> crate::target::ops::CollectRepo {
+        crate::target::ops::CollectRepo {
+            repo,
+            target_dir: format!("htui-runs/run/{repo}"),
+            run_branch: "htui/run/run".to_owned(),
+            base: super::FakeTargets::base_of(repo),
+            local_branch: "htui/item/one".to_owned(),
+            extra_confirm_paths: Vec::new(),
+            consent: None,
+        }
+    }
+
+    /// MOD-132 M2 P3: unscripted, a prepare seeds at the repo's fixed base and a collect creates
+    /// the local branch at its fixed tip; every call is logged with its target and request.
+    #[tokio::test]
+    async fn fake_targets_unscripted_answer_the_happy_path_and_log_every_call() {
+        use crate::target::collect::CollectOutcome;
+        use crate::target::ops::TargetOps as _;
+        use crate::target::seed::Seeded;
+
+        let targets = super::FakeTargets::new();
+        let target = htui_core::model::TargetId::new();
+        let binding = binding_for(target);
+        let repo = RepoId::new();
+        let base = super::FakeTargets::base_of(repo);
+        let tip = super::FakeTargets::tip_of(repo);
+        for hash in [&base, &tip] {
+            assert_eq!(hash.len(), 40, "{hash}");
+            assert!(hash.bytes().all(|b| b.is_ascii_hexdigit()), "{hash}");
+        }
+        assert_ne!(base, tip);
+        assert_ne!(base, super::FakeTargets::base_of(RepoId::new()));
+
+        assert_eq!(
+            targets
+                .prepare(&binding, &prepare_req(repo))
+                .await
+                .expect("an unscripted prepare seeds"),
+            Seeded {
+                base: base.clone(),
+                reused: false,
+            }
+        );
+        assert_eq!(
+            targets
+                .collect(&binding, &collect_req(repo))
+                .await
+                .expect("an unscripted collect creates"),
+            CollectOutcome::Created { tip: tip.clone() }
+        );
+        assert_eq!(
+            targets.calls(),
+            [
+                super::TargetCall::Prepare {
+                    target,
+                    req: prepare_req(repo),
+                },
+                super::TargetCall::Collect {
+                    target,
+                    req: collect_req(repo),
+                },
+            ]
+        );
+        assert_eq!(
+            targets.clone_path(&binding, "htui-runs/a/b"),
+            std::path::PathBuf::from(format!("/fake/targets/{target}/htui-runs/a/b"))
+        );
+    }
+
+    /// MOD-132 M2 P3: a prepare script holds for every call of its repo and no other; collects
+    /// answer their queue in order, then the default; a refusal's sentence is the reason.
+    #[tokio::test]
+    async fn fake_targets_answer_each_repo_from_its_script() {
+        use crate::target::collect::CollectOutcome;
+        use crate::target::ops::TargetOps as _;
+        use crate::target::seed::Seeded;
+
+        let targets = super::FakeTargets::new();
+        let binding = binding_for(htui_core::model::TargetId::new());
+        let (refused, reused, plain) = (RepoId::new(), RepoId::new(), RepoId::new());
+        targets.refuse_prepare(refused, "the target is gone");
+        let seeded = Seeded {
+            base: "a".repeat(40),
+            reused: true,
+        };
+        targets.script_prepare(reused, seeded.clone());
+
+        for _ in 0..2 {
+            let refusal = targets
+                .prepare(&binding, &prepare_req(refused))
+                .await
+                .expect_err("scripted to refuse");
+            assert_eq!(refusal.to_string(), "the target is gone");
+            assert_eq!(
+                targets
+                    .prepare(&binding, &prepare_req(reused))
+                    .await
+                    .expect("scripted"),
+                seeded
+            );
+        }
+        assert_eq!(
+            targets
+                .prepare(&binding, &prepare_req(plain))
+                .await
+                .expect("unscripted")
+                .base,
+            super::FakeTargets::base_of(plain)
+        );
+
+        let needs = CollectOutcome::NeedsConsent {
+            tip: "b".repeat(40),
+            rewritten_from: None,
+            config_paths: vec![".claude/settings.json".to_owned()],
+        };
+        targets.script_collect(plain, needs.clone());
+        targets.refuse_collect(plain, "unreachable now");
+        targets.script_collect(plain, CollectOutcome::Nothing);
+        assert_eq!(
+            targets
+                .collect(&binding, &collect_req(plain))
+                .await
+                .expect("first"),
+            needs
+        );
+        assert_eq!(
+            targets
+                .collect(&binding, &collect_req(plain))
+                .await
+                .expect_err("second")
+                .to_string(),
+            "unreachable now"
+        );
+        assert_eq!(
+            targets
+                .collect(&binding, &collect_req(plain))
+                .await
+                .expect("third"),
+            CollectOutcome::Nothing
+        );
+        assert_eq!(
+            targets
+                .collect(&binding, &collect_req(plain))
+                .await
+                .expect("the queue is spent"),
+            CollectOutcome::Created {
+                tip: super::FakeTargets::tip_of(plain)
+            }
+        );
+        assert_eq!(
+            targets
+                .collect(&binding, &collect_req(reused))
+                .await
+                .expect("no queue for this repo"),
+            CollectOutcome::Created {
+                tip: super::FakeTargets::tip_of(reused)
+            }
+        );
+        assert_eq!(targets.calls().len(), 10);
+    }
+
+    /// MOD-132 M2 P2: `fake_parts` lends no target operations until `driven` seeds a target; the
+    /// pair is seeded once, and a restarted process keeps it and the same targets.
+    #[tokio::test]
+    async fn fake_driven_seeds_a_child_box_target_once_and_lends_the_fake_targets() {
+        let orch = FakeOrchestrator::demo();
+        assert!(orch.target_ops().is_none(), "production's value");
+
+        let (child, target) = orch.driven().await;
+        assert!(orch.target_ops().is_some());
+        assert_eq!(orch.driven().await, (child, target), "seeded once");
+
+        let binding = htui_core::store::WorkerStore::target_binding(&orch.store, target)
+            .await
+            .expect("MemStore never fails a read")
+            .expect("the target is there");
+        assert_eq!(binding.target.kind, htui_core::model::TargetKind::Docker);
+        assert_eq!(binding.target.box_id, Some(child));
+        assert_eq!(
+            binding.host.as_ref().map(|host| host.id),
+            Some(ids::BOX),
+            "the child runs on this box"
+        );
+        assert_eq!(
+            htui_core::model::run_start_refusal(
+                &binding,
+                ids::BOX,
+                htui_core::model::TargetKind::ALL
+            ),
+            None,
+            "the target is ready to drive from here"
+        );
+        assert!(
+            htui_core::model::run_start_refusal(
+                &binding,
+                ids::BOX,
+                htui_core::model::RUNNABLE_KINDS
+            )
+            .is_some(),
+            "D1: no production build runs it"
+        );
+
+        let restarted = orch.restarted();
+        assert!(restarted.target_ops().is_some());
+        assert_eq!(restarted.driven().await, (child, target));
+        assert!(std::sync::Arc::ptr_eq(&orch.targets, &restarted.targets));
+    }
+
+    /// MOD-132 M2 P2: `enqueue_driven` starts a run this box drives on the child box.
+    #[tokio::test]
+    async fn fake_enqueue_driven_starts_a_run_this_box_drives() {
+        use htui_core::store::WriteStore as _;
+
+        let orch = FakeOrchestrator::demo();
+        // FEAT-3 is seeded with a live queued run; cancelling it frees the item.
+        orch.store
+            .finish_run(
+                ids::RUN_2,
+                htui_core::model::RunStatus::Cancelled,
+                None,
+                orch.clock.now(),
+            )
+            .await
+            .expect("the seeded run is queued and cancellable");
+
+        let run = orch
+            .enqueue_driven(ids::HTUI_FEAT_3)
+            .await
+            .expect("the driven target is runnable in tests");
+        let (child, target) = orch.driven().await;
+        let row = orch
+            .store
+            .run(run)
+            .await
+            .expect("MemStore never fails a read")
+            .expect("enqueue wrote the run");
+        assert_eq!(row.target_box_id, child, "the work runs on the child");
+        assert_eq!(row.executing_box_id, Some(ids::BOX), "this box drives it");
+        assert_eq!(row.target_id, Some(target));
+        assert!(row.is_driven(), "{row:?}");
     }
 }

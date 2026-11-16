@@ -1,13 +1,13 @@
 //! MOD-132 M2 P3: the seam the engine prepares and collects a driven run through.
 //!
-//! [`TargetOps`] is dyn-compatible, its futures boxed as [`IsolatorFuture`](crate::isolate::IsolatorFuture)'s
-//! are, so `EngineParts.targets` can hold one as `Option<&dyn TargetOps>`. Production passes
-//! `None` (no kind is runnable in M2, D1); tests pass [`ChannelTargets`] over the stand-in, or
-//! the scripted `FakeTargets` of `crate::fake`.
+//! [`TargetOps`] is dyn-compatible, its futures boxed as
+//! [`IsolatorFuture`](crate::isolate::IsolatorFuture)'s are, so `EngineParts.targets` can hold
+//! one as `Option<&dyn TargetOps>`. Production passes `None` (no kind is runnable in M2, D1);
+//! tests pass [`ChannelTargets`] over the stand-in, or the scripted `FakeTargets` of
+//! `crate::fake`.
 //!
-//! [`ChannelTargets`] maps each request to M1's [`seed`](super::seed::seed) or
-//! [`collect`](super::collect::collect) through a channel its factory makes from the target's
-//! binding. Names on the target are P4's: [`target_dir`] relative to the target's run root, and
+//! [`ChannelTargets`] maps each request to M1's [`seed`] or [`collect`] through a channel its
+//! factory makes from the target's binding. Names on the target are P4's: [`target_dir`] relative to the target's run root, and
 //! [`run_branch`] for the clone's branch.
 
 use std::collections::BTreeMap;

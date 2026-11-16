@@ -1292,6 +1292,7 @@ impl<H: htui_core::store::WorkerHost> Kit<H> {
             user: self.user,
             tails: self.tails,
             tools: self.tools.clone(),
+            targets: None,
         })
     }
 }
