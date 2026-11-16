@@ -470,6 +470,9 @@ pub trait WorkerStore: RecorderStore + RelayStore {
     ) -> impl Future<Output = Result<bool>> + Send;
     /// [`WriteStore::retry_landing`] (MOD-133 M2 E5): Unblock's retry of a refused landing.
     fn retry_landing(&self, run: RunId) -> impl Future<Output = Result<usize>> + Send;
+    /// [`WriteStore::upsert_repo_box_path`] (MOD-132 M2 D3): prepare registers a driven run's
+    /// clone as the target box's checkout of its repo.
+    fn upsert_repo_box_path(&self, path: &RepoBoxPath) -> impl Future<Output = Result<()>> + Send;
     /// [`WriteStore::record_prepared`] (MOD-132 M2 P5): the prepare stage's row per repo.
     fn record_prepared(
         &self,
@@ -1166,6 +1169,9 @@ impl WorkerStore for MemStore {
     }
     async fn retry_landing(&self, run: RunId) -> Result<usize> {
         WriteStore::retry_landing(self, run).await
+    }
+    async fn upsert_repo_box_path(&self, path: &RepoBoxPath) -> Result<()> {
+        WriteStore::upsert_repo_box_path(self, path).await
     }
     async fn record_prepared(&self, fence: StepFence, row: &NewRunCollect) -> Result<bool> {
         WriteStore::record_prepared(self, fence, row).await

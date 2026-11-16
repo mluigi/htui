@@ -422,6 +422,9 @@ impl htui_core::store::WorkerStore for PgStore {
     async fn retry_landing(&self, run: RunId) -> Result<usize> {
         WriteStore::retry_landing(self, run).await
     }
+    async fn upsert_repo_box_path(&self, path: &RepoBoxPath) -> Result<()> {
+        WriteStore::upsert_repo_box_path(self, path).await
+    }
     async fn record_prepared(&self, fence: StepFence, row: &NewRunCollect) -> Result<bool> {
         WriteStore::record_prepared(self, fence, row).await
     }
@@ -1075,6 +1078,9 @@ impl htui_core::store::WorkerStore for Writer {
     }
     async fn retry_landing(&self, run: RunId) -> Result<usize> {
         WriteStore::retry_landing(self, run).await
+    }
+    async fn upsert_repo_box_path(&self, path: &RepoBoxPath) -> Result<()> {
+        WriteStore::upsert_repo_box_path(self, path).await
     }
     async fn record_prepared(&self, fence: StepFence, row: &NewRunCollect) -> Result<bool> {
         WriteStore::record_prepared(self, fence, row).await
