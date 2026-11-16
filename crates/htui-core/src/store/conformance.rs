@@ -45861,7 +45861,7 @@ async fn settle_collect_refuses_a_refusal_without_a_reason<S: WriteStore>(store:
 async fn driven_stage_rows_sit_at_minus_two_and_minus_one<S: WriteStore>(store: &S) {
     const CASE: &str = "driven_stage_rows_sit_at_minus_two_and_minus_one";
     let (run, _, _, collect) = parked_driven_run(CASE, store, "staged", 1).await;
-    let rows: Vec<(i32, StepRole, Option<String>, StepStatus, Option<AgentId>)> = store
+    let rows = store
         .run_steps(run)
         .await
         .expect(CASE)
@@ -45875,7 +45875,7 @@ async fn driven_stage_rows_sit_at_minus_two_and_minus_one<S: WriteStore>(store: 
                 row.agent_id,
             )
         })
-        .collect();
+        .collect::<Vec<_>>();
     assert_eq!(
         rows,
         vec![
