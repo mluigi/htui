@@ -80,7 +80,9 @@ macro_rules! str_enum {
 pub mod activity;
 pub mod agent;
 pub mod box_;
+pub mod command;
 pub mod document;
+pub mod env_preset;
 pub mod event;
 pub mod frontmatter;
 pub mod hand_written;
@@ -128,8 +130,18 @@ pub use box_::{
     BoxSettings, BoxTool, DECLARED_TAG_MAX, DEFAULT_MAX_CONCURRENT_ITEMS, Executor, OsFamily,
     ProbedTool, canonical_declared_tags, declared_tags_from_text, is_declared_tag,
 };
+pub use command::{
+    BLANK_COMMAND_BODY, BoundCommand, COMMAND_BODY_MAX, Command, CommandCandidate, CommandPatch,
+    NewCommand, command_body_refusal, command_patch_refusal, invalid_command_name,
+    new_command_refusal, resolve_commands, validate_command_name,
+};
 pub use document::{
     Document, DocumentHead, NewDocument, NewOwnerDocument, OwnerDocument, ResolvedInput,
+};
+pub use env_preset::{
+    BoundEnvPreset, ENV_PRESET_NAME_MAX, ENV_PRESET_NEEDS_AN_ENTRY, EnvPreset, EnvPresetCandidate,
+    EnvPresetPatch, NewEnvPreset, env_preset_patch_refusal, invalid_env_preset_name,
+    new_env_preset_refusal, resolve_env_presets, validate_env_preset_name,
 };
 pub use event::{EventKind, EventRole, SessionEvent};
 pub use hand_written::HandWrittenError;
@@ -139,10 +151,11 @@ pub use hierarchy::{
     WorkspacePatch, WorkspaceProject, WorkspaceSummary, project_folder, slug_of, workspace_folder,
 };
 pub use ids::{
-    AgentId, ArtifactLinkId, BatchId, BoxId, CommandRunId, DocumentId, EdgeId, ItemId, ItemKindId,
-    McpServerId, MemoryEntryId, NoteId, PermissionId, PersonaId, PhaseId, ProjectId,
-    PromptTemplateId, RelaySessionId, RepoId, RequirementAreaId, RequirementId, RunCommandId,
-    RunId, RunPlanId, SkillBindingId, SkillId, StepGraphId, StepId, TargetId, UserId, WorkspaceId,
+    AgentId, ArtifactLinkId, BatchId, BoxId, CommandId, CommandRunId, DocumentId, EdgeId,
+    EnvPresetId, ItemId, ItemKindId, McpServerId, MemoryEntryId, NoteId, PermissionId, PersonaId,
+    PhaseId, ProjectId, PromptTemplateId, RelaySessionId, RepoId, RequirementAreaId, RequirementId,
+    RunCommandId, RunId, RunPlanId, SkillBindingId, SkillId, StepGraphId, StepId, TargetId, UserId,
+    WorkspaceId,
 };
 pub use indexer::{
     IndexChanges, IndexCursor, IndexedCollection, IndexerLease, LeaseTake, LeaseTurn,
@@ -234,8 +247,8 @@ pub use run::{
 pub use scope::{PromptScope, Scope};
 pub use skill::{
     Activation, Attachment, Binding, BindingChange, BindingKey, BindingKind, BindingLevel,
-    BindingRef, BoundSkill, ChoiceReason, NewSkill, NewSkillVersion, ResolveScope, Skill,
-    SkillChoice, SkillPatch, SkillVersion, StepFiles, needs_files,
+    BindingRef, BoundSkill, ChoiceReason, MostSpecific, NewSkill, NewSkillVersion, ResolveScope,
+    Skill, SkillChoice, SkillPatch, SkillVersion, StepFiles, needs_files, resolve_most_specific,
 };
 pub use skill_glob::{GlobError, SkillGlob, SkillGlobs};
 pub use skill_language::UnknownLanguage;

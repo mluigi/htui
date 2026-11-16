@@ -67,6 +67,10 @@ use crate::model::{
     locator_refusal, target_name_refusal,
 };
 use crate::model::{
+    BoundCommand, BoundEnvPreset, Command, CommandId, CommandPatch, EnvPreset, EnvPresetId,
+    EnvPresetPatch, NewCommand, NewEnvPreset,
+};
+use crate::model::{
     BoundMcp, McpCandidate, McpServer, McpServerId, McpServerPatch, NewMcpServer,
     mcp_server_patch_refusal, new_mcp_server_refusal, resolve_mcp,
 };
@@ -830,6 +834,26 @@ impl MemStore {
                 .collect();
             resolve_mcp(&candidates)
         }))
+    }
+
+    /// A step's commands (MOD-127 M3 D6), `bound_mcp_servers`' rule over `command` attachments.
+    /// This store holds no command yet, so none is bound.
+    ///
+    /// # Errors
+    ///
+    /// Never; the signature matches `PgStore`'s so `Backend` can dispatch over both.
+    pub async fn bound_commands(&self, _scope: ResolveScope) -> Result<Vec<BoundCommand>> {
+        Ok(Vec::new())
+    }
+
+    /// A step's env presets (MOD-127 M3 D6), `bound_mcp_servers`' rule per preset. This store
+    /// holds no preset yet, so none is bound.
+    ///
+    /// # Errors
+    ///
+    /// Never; the signature matches `PgStore`'s so `Backend` can dispatch over both.
+    pub async fn bound_env_presets(&self, _scope: ResolveScope) -> Result<Vec<BoundEnvPreset>> {
+        Ok(Vec::new())
     }
 
     /// One box projected for the prompt's `box` section, or `None` when no row has that id.
@@ -5461,6 +5485,13 @@ impl State {
                 }
                 String::new()
             }
+            // This store holds no command or env preset row yet, so every reference is unknown.
+            BindingRef::Command(_) | BindingRef::EnvPreset(_) => {
+                return Err(StoreError::NotFound {
+                    entity: key.target.kind().as_str(),
+                    id: key.target.as_uuid().to_string(),
+                });
+            }
         };
         let project_slug = match key.project {
             Some(id) => self
@@ -5525,7 +5556,9 @@ impl State {
                 .iter()
                 .map(|row| row.version)
                 .collect(),
-            BindingRef::McpServer(_) => Vec::new(),
+            BindingRef::McpServer(_) | BindingRef::Command(_) | BindingRef::EnvPreset(_) => {
+                Vec::new()
+            }
         };
         let repos: Vec<String> = key
             .project
@@ -12746,6 +12779,67 @@ impl WriteStore for MemStore {
 
     async fn delete_mcp_server(&self, id: McpServerId) -> Result<u64> {
         self.write(|state| state.delete_mcp_server(id))
+    }
+
+    // MOD-127 M3 D3, D4: the command and env-preset registries are not stored here yet; until
+    // they are, the lists are empty, a create is refused and every id is unknown.
+
+    async fn commands(&self) -> Result<Vec<Command>> {
+        Ok(Vec::new())
+    }
+
+    async fn create_command(&self, _new: NewCommand) -> Result<Command> {
+        Err(StoreError::Backend(
+            "the in-memory store does not hold commands yet".to_owned(),
+        ))
+    }
+
+    async fn update_command(
+        &self,
+        id: CommandId,
+        _expected: DateTime<Utc>,
+        _patch: CommandPatch,
+    ) -> Result<CasOutcome<Command>> {
+        Err(StoreError::NotFound {
+            entity: "command",
+            id: id.to_string(),
+        })
+    }
+
+    async fn delete_command(&self, id: CommandId) -> Result<u64> {
+        Err(StoreError::NotFound {
+            entity: "command",
+            id: id.to_string(),
+        })
+    }
+
+    async fn env_presets(&self) -> Result<Vec<EnvPreset>> {
+        Ok(Vec::new())
+    }
+
+    async fn create_env_preset(&self, _new: NewEnvPreset) -> Result<EnvPreset> {
+        Err(StoreError::Backend(
+            "the in-memory store does not hold env presets yet".to_owned(),
+        ))
+    }
+
+    async fn update_env_preset(
+        &self,
+        id: EnvPresetId,
+        _expected: DateTime<Utc>,
+        _patch: EnvPresetPatch,
+    ) -> Result<CasOutcome<EnvPreset>> {
+        Err(StoreError::NotFound {
+            entity: "env_preset",
+            id: id.to_string(),
+        })
+    }
+
+    async fn delete_env_preset(&self, id: EnvPresetId) -> Result<u64> {
+        Err(StoreError::NotFound {
+            entity: "env_preset",
+            id: id.to_string(),
+        })
     }
 
     async fn personas(&self) -> Result<Vec<Persona>> {

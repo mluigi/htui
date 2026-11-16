@@ -10,7 +10,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::model::ids::{McpServerId, UserId};
-use crate::model::skill::{Activation, BindingLevel};
+use crate::model::skill::{Activation, BindingLevel, resolve_most_specific};
 use crate::secret::RESERVED_PREFIX;
 use crate::store::traits::has_nul;
 
@@ -207,8 +207,9 @@ pub fn invalid_mcp_name(name: &str) -> String {
     )
 }
 
-/// Words in a key that say its value is a secret (MOD-127 M2 D3), compared in lower case.
-const SECRET_WORDS: [&str; 9] = [
+/// Words in a key that say its value is a secret (MOD-127 M2 D3), compared in lower case. Env
+/// presets share it (M3 D4).
+pub(crate) const SECRET_WORDS: [&str; 9] = [
     "token",
     "secret",
     "password",
@@ -222,7 +223,7 @@ const SECRET_WORDS: [&str; 9] = [
 
 /// Whether `key` looks like it carries a secret (case-insensitive contains one of
 /// [`SECRET_WORDS`]).
-fn looks_secret(key: &str) -> bool {
+pub(crate) fn looks_secret(key: &str) -> bool {
     let lower = key.to_ascii_lowercase();
     SECRET_WORDS.iter().any(|word| lower.contains(word))
 }
@@ -258,7 +259,7 @@ fn url_credential_refusal(url: &str) -> Option<String> {
 }
 
 /// Whether `key` is a valid environment variable name: `[A-Za-z_][A-Za-z0-9_]*`.
-fn is_env_name(key: &str) -> bool {
+pub(crate) fn is_env_name(key: &str) -> bool {
     let mut bytes = key.bytes();
     bytes
         .next()
@@ -271,8 +272,11 @@ fn is_header_name(key: &str) -> bool {
     !key.is_empty() && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
 
-/// The refusal of one `(key, value)` list. `what` is `env` or `header`; `valid` judges the key.
-fn pairs_refusal(
+/// The refusal of one `(key, value)` list of a `table` row (`mcp_server` or `env_preset`, which
+/// the sentences name). `what` is `env` or `header` (only `env` keys refuse the reserved prefix);
+/// `valid` judges the key.
+pub(crate) fn pairs_refusal(
+    table: &str,
     what: &str,
     pairs: &[(String, EnvValue)],
     valid: fn(&str) -> bool,
@@ -281,7 +285,7 @@ fn pairs_refusal(
     for (index, (key, value)) in pairs.iter().enumerate() {
         if !valid(key) {
             return Some(format!(
-                "an mcp_server {what} name `{}` is not a valid name",
+                "an {table} {what} name `{}` is not a valid name",
                 key.escape_debug()
             ));
         }
@@ -291,7 +295,7 @@ fn pairs_refusal(
                 .is_some_and(|prefix| prefix.eq_ignore_ascii_case(RESERVED_PREFIX))
         {
             return Some(format!(
-                "an mcp_server env name `{key}` starts with the reserved prefix `{RESERVED_PREFIX}`"
+                "an {table} env name `{key}` starts with the reserved prefix `{RESERVED_PREFIX}`"
             ));
         }
         let same = |other: &str| {
@@ -302,16 +306,16 @@ fn pairs_refusal(
             }
         };
         if pairs[..index].iter().any(|(earlier, _)| same(earlier)) {
-            return Some(format!("an mcp_server {what} name `{key}` is listed twice"));
+            return Some(format!("an {table} {what} name `{key}` is listed twice"));
         }
         match value {
             EnvValue::Literal(text) => {
                 if text.contains('\0') {
-                    return Some(has_nul(&format!("mcp_server {what} `{key}`")));
+                    return Some(has_nul(&format!("{table} {what} `{key}`")));
                 }
                 if what == "header" && text.chars().any(|c| c.is_ascii_control()) {
                     return Some(format!(
-                        "the header `{key}` of an mcp_server holds a control character"
+                        "the header `{key}` of an {table} holds a control character"
                     ));
                 }
                 if looks_secret(key) {
@@ -405,8 +409,8 @@ fn refusal(fields: &Fields<'_>) -> Option<String> {
             }
         }
     }
-    pairs_refusal("env", fields.env, is_env_name, false)
-        .or_else(|| pairs_refusal("header", fields.headers, is_header_name, true))
+    pairs_refusal("mcp_server", "env", fields.env, is_env_name, false)
+        .or_else(|| pairs_refusal("mcp_server", "header", fields.headers, is_header_name, true))
         .or_else(|| tools_refusal("allow", fields.allow))
         .or_else(|| tools_refusal("deny", fields.deny))
 }
@@ -485,27 +489,21 @@ pub struct BoundMcp {
 /// order wins.
 #[must_use]
 pub fn resolve_mcp(candidates: &[McpCandidate]) -> Vec<BoundMcp> {
-    let mut ordered: Vec<&McpCandidate> = candidates.iter().collect();
-    // Most specific first; `sort_by_key` is stable, so equal levels keep their input order.
-    ordered.sort_by_key(|candidate| core::cmp::Reverse(candidate.level));
-    let mut resolved: Vec<BoundMcp> = Vec::with_capacity(ordered.len());
-    for candidate in ordered {
-        if resolved
+    resolve_most_specific(
+        candidates
             .iter()
-            .any(|kept| kept.server.id == candidate.server.id)
-        {
-            continue;
-        }
-        resolved.push(BoundMcp {
-            server: candidate.server.clone(),
-            level: candidate.level,
-            activation: candidate.activation,
-            active: candidate.activation != Activation::Off,
-        });
-    }
-    // `str`'s own `Ord` is byte order; Postgres would order these by collation.
-    resolved.sort_by(|a, b| a.server.name.as_bytes().cmp(b.server.name.as_bytes()));
-    resolved
+            .map(|candidate| (&candidate.server, candidate.level, candidate.activation)),
+        |server| server.id,
+        |server| server.name.as_str(),
+    )
+    .into_iter()
+    .map(|resolved| BoundMcp {
+        server: resolved.record.clone(),
+        level: resolved.level,
+        activation: resolved.activation,
+        active: resolved.active,
+    })
+    .collect()
 }
 
 #[cfg(test)]

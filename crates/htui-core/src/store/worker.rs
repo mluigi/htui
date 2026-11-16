@@ -42,18 +42,18 @@ use crate::model::link::{
     WithdrawLink,
 };
 use crate::model::{
-    AgentBox, AgentId, AgentSummary, BatchId, BoundMcp, BoundSkill, BoxId, BoxInfo, BoxProfile,
-    BoxRow, CancelRequest, Claim, CommandLog, CommandRun, CommandRunId, CommandRunStatus, Document,
-    DocumentHead, DocumentId, FollowUpSettle, GateOutcome, Item, ItemId, ItemKind, ItemSummary,
-    MemoryEntry, MemoryState, NewCommandRun, NewDocument, NewNote, NewRun, NewRunMemory,
-    NewRunPlan, NewRunStep, Note, OpenPermission, PendingStop, PermissionChoice, PermissionId,
-    PermissionStatus, PhaseAgent, PhaseId, PlanAdmission, Project, ProjectId, PromptScope,
-    PromptTemplate, QueueBatch, QueueEntry, QueuedFollowUp, RelaySessionId, Repo, RepoBoxPath,
-    RepoId, Resolution, ResolveScope, ResolvedGraph, ResolvedInput, Run, RunCommand, RunCommandId,
-    RunCommandStatus, RunId, RunMemoryWrite, RunPlan, RunStatus, RunStep, RunStepCommit,
-    RunStepTree, RunSummary, Scope, SessionEvent, SettleOutcome, Status, StepGraphId,
-    StepGraphPhase, StepId, StepOpening, StepOutcome, StepPermission, StepStatus, UpstreamEntry,
-    UserId, WorkspaceId, WorkspaceStop, WorkspaceSummary,
+    AgentBox, AgentId, AgentSummary, BatchId, BoundCommand, BoundEnvPreset, BoundMcp, BoundSkill,
+    BoxId, BoxInfo, BoxProfile, BoxRow, CancelRequest, Claim, CommandLog, CommandRun, CommandRunId,
+    CommandRunStatus, Document, DocumentHead, DocumentId, FollowUpSettle, GateOutcome, Item,
+    ItemId, ItemKind, ItemSummary, MemoryEntry, MemoryState, NewCommandRun, NewDocument, NewNote,
+    NewRun, NewRunMemory, NewRunPlan, NewRunStep, Note, OpenPermission, PendingStop,
+    PermissionChoice, PermissionId, PermissionStatus, PhaseAgent, PhaseId, PlanAdmission, Project,
+    ProjectId, PromptScope, PromptTemplate, QueueBatch, QueueEntry, QueuedFollowUp, RelaySessionId,
+    Repo, RepoBoxPath, RepoId, Resolution, ResolveScope, ResolvedGraph, ResolvedInput, Run,
+    RunCommand, RunCommandId, RunCommandStatus, RunId, RunMemoryWrite, RunPlan, RunStatus, RunStep,
+    RunStepCommit, RunStepTree, RunSummary, Scope, SessionEvent, SettleOutcome, Status,
+    StepGraphId, StepGraphPhase, StepId, StepOpening, StepOutcome, StepPermission, StepStatus,
+    UpstreamEntry, UserId, WorkspaceId, WorkspaceStop, WorkspaceSummary,
 };
 use crate::model::{Integration, LandOutcome, TargetBinding, TargetId};
 use crate::store::error::{Result, StoreError};
@@ -694,6 +694,16 @@ pub trait WorkerHost: Clone + Send + Sync + 'static {
         &self,
         scope: ResolveScope,
     ) -> impl Future<Output = Result<Vec<BoundMcp>>> + Send;
+    /// `Backend::bound_commands` (MOD-127 M3 D6).
+    fn bound_commands(
+        &self,
+        scope: ResolveScope,
+    ) -> impl Future<Output = Result<Vec<BoundCommand>>> + Send;
+    /// `Backend::bound_env_presets` (MOD-127 M3 D6).
+    fn bound_env_presets(
+        &self,
+        scope: ResolveScope,
+    ) -> impl Future<Output = Result<Vec<BoundEnvPreset>>> + Send;
     /// `Backend::missing_tags`.
     fn missing_tags(
         &self,

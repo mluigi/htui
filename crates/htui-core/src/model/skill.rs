@@ -12,7 +12,8 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::model::ids::{
-    ItemKindId, McpServerId, PhaseId, ProjectId, SkillBindingId, SkillId, UserId, WorkspaceId,
+    CommandId, EnvPresetId, ItemKindId, McpServerId, PhaseId, ProjectId, SkillBindingId, SkillId,
+    UserId, WorkspaceId,
 };
 use crate::model::skill_glob::SkillGlobs;
 
@@ -41,15 +42,21 @@ pub enum BindingKind {
     Skill,
     /// `kind = 'mcp_server'`: `ref_id` is an `mcp_server.id` (MOD-127 M2).
     McpServer,
+    /// `kind = 'command'`: `ref_id` is a `command.id` (MOD-127 M3).
+    Command,
+    /// `kind = 'env_preset'`: `ref_id` is an `env_preset.id` (MOD-127 M3).
+    EnvPreset,
 }
 
 impl BindingKind {
-    /// `skill` or `mcp_server`: the column's spelling.
+    /// `skill`, `mcp_server`, `command` or `env_preset`: the column's spelling.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Skill => "skill",
             Self::McpServer => "mcp_server",
+            Self::Command => "command",
+            Self::EnvPreset => "env_preset",
         }
     }
 }
@@ -62,6 +69,8 @@ impl core::str::FromStr for BindingKind {
         match value {
             "skill" => Ok(Self::Skill),
             "mcp_server" => Ok(Self::McpServer),
+            "command" => Ok(Self::Command),
+            "env_preset" => Ok(Self::EnvPreset),
             _ => Err(crate::model::ParseEnumError {
                 enum_name: "BindingKind",
                 value: value.to_owned(),
@@ -81,6 +90,10 @@ pub enum BindingRef {
     Skill(SkillId),
     /// An `mcp_server` row (MOD-127 M2).
     McpServer(McpServerId),
+    /// A `command` row (MOD-127 M3).
+    Command(CommandId),
+    /// An `env_preset` row (MOD-127 M3).
+    EnvPreset(EnvPresetId),
 }
 
 impl BindingRef {
@@ -90,6 +103,8 @@ impl BindingRef {
         match self {
             Self::Skill(_) => BindingKind::Skill,
             Self::McpServer(_) => BindingKind::McpServer,
+            Self::Command(_) => BindingKind::Command,
+            Self::EnvPreset(_) => BindingKind::EnvPreset,
         }
     }
 
@@ -99,6 +114,8 @@ impl BindingRef {
         match kind {
             BindingKind::Skill => Self::Skill(SkillId::from_uuid(ref_id)),
             BindingKind::McpServer => Self::McpServer(McpServerId::from_uuid(ref_id)),
+            BindingKind::Command => Self::Command(CommandId::from_uuid(ref_id)),
+            BindingKind::EnvPreset => Self::EnvPreset(EnvPresetId::from_uuid(ref_id)),
         }
     }
 
@@ -108,6 +125,8 @@ impl BindingRef {
         match self {
             Self::Skill(id) => id.as_uuid(),
             Self::McpServer(id) => id.as_uuid(),
+            Self::Command(id) => id.as_uuid(),
+            Self::EnvPreset(id) => id.as_uuid(),
         }
     }
 }
@@ -121,6 +140,18 @@ impl From<SkillId> for BindingRef {
 impl From<McpServerId> for BindingRef {
     fn from(server: McpServerId) -> Self {
         Self::McpServer(server)
+    }
+}
+
+impl From<CommandId> for BindingRef {
+    fn from(command: CommandId) -> Self {
+        Self::Command(command)
+    }
+}
+
+impl From<EnvPresetId> for BindingRef {
+    fn from(preset: EnvPresetId) -> Self {
+        Self::EnvPreset(preset)
     }
 }
 
@@ -590,6 +621,64 @@ pub fn resolve(rows: Vec<(Binding, String)>, versions: &[SkillVersion]) -> Vec<B
         })
         .collect();
     BoundSkill::collapse(candidates)
+}
+
+/// One record a toolbox kind without pins or positions resolved to (MOD-127 M3 D6): the winning
+/// attachment's record, level and activation, borrowed from the candidates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MostSpecific<'a, T> {
+    /// The record the winning attachment names.
+    pub record: &'a T,
+    /// The level of the attachment that won.
+    pub level: BindingLevel,
+    /// The winning attachment's activation.
+    pub activation: Activation,
+    /// Whether the record applies: `activation` is not `off`.
+    pub active: bool,
+}
+
+/// The resolution rule of every toolbox kind without pins or positions (MCP servers, commands, env
+/// presets: MOD-127 M2 D5, M3 D6): per record (`id_of`), the candidate at the **most specific**
+/// level wins whole, with its own activation; an `off` winner hides the record and is returned
+/// inactive; the result is ordered by `name_of` bytes.
+///
+/// A candidate is `(record, level, activation)`. Two candidates of one record at one level cannot
+/// come from a store (the binding key is unique), but a caller's list is re-collapsed, so the tie
+/// is defined: the first in input order wins. `BoundSkill::collapse` is the skill's own rule.
+#[must_use]
+pub fn resolve_most_specific<'a, T, I: PartialEq>(
+    candidates: impl IntoIterator<Item = (&'a T, BindingLevel, Activation)>,
+    id_of: impl Fn(&'a T) -> I,
+    name_of: impl Fn(&'a T) -> &'a str,
+) -> Vec<MostSpecific<'a, T>> {
+    let mut ordered: Vec<(&'a T, BindingLevel, Activation)> = candidates.into_iter().collect();
+    // Most specific first; `sort_by_key` is stable, so equal levels keep their input order.
+    ordered.sort_by_key(|&(_, level, _)| core::cmp::Reverse(level));
+    let mut resolved: Vec<(I, MostSpecific<'a, T>)> = Vec::with_capacity(ordered.len());
+    for (record, level, activation) in ordered {
+        let id = id_of(record);
+        if resolved.iter().any(|(kept, _)| *kept == id) {
+            continue;
+        }
+        resolved.push((
+            id,
+            MostSpecific {
+                record,
+                level,
+                activation,
+                active: activation != Activation::Off,
+            },
+        ));
+    }
+    let mut resolved: Vec<MostSpecific<'a, T>> =
+        resolved.into_iter().map(|(_, winner)| winner).collect();
+    // `str`'s own `Ord` is byte order; Postgres would order these by collation.
+    resolved.sort_by(|a, b| {
+        name_of(a.record)
+            .as_bytes()
+            .cmp(name_of(b.record).as_bytes())
+    });
+    resolved
 }
 
 /// Why a candidate did or did not render (plan D40, ANA-22 §6 item 8). Serialised snake_case into
@@ -1825,6 +1914,8 @@ mod tests {
         for (kind, word) in [
             (BindingKind::Skill, "skill"),
             (BindingKind::McpServer, "mcp_server"),
+            (BindingKind::Command, "command"),
+            (BindingKind::EnvPreset, "env_preset"),
         ] {
             assert_eq!(kind.as_str(), word);
             assert_eq!(
@@ -1843,7 +1934,12 @@ mod tests {
     fn a_binding_ref_is_rebuilt_from_its_kind_and_ref_id_columns() {
         let skill = SkillId::new();
         let server = McpServerId::new();
-        for target in [BindingRef::Skill(skill), BindingRef::McpServer(server)] {
+        for target in [
+            BindingRef::Skill(skill),
+            BindingRef::McpServer(server),
+            BindingRef::from(CommandId::new()),
+            BindingRef::from(EnvPresetId::new()),
+        ] {
             let kind: BindingKind = target.kind().as_str().parse().expect("parses");
             assert_eq!(BindingRef::from_parts(kind, target.as_uuid()), target);
         }
@@ -1864,5 +1960,15 @@ mod tests {
         assert_eq!(json, serde_json::json!({ "skill": skill }));
         let back: BindingRef = serde_json::from_value(json).expect("parses");
         assert_eq!(back, BindingRef::Skill(skill));
+        let command = CommandId::new();
+        let preset = EnvPresetId::new();
+        assert_eq!(
+            serde_json::to_value(BindingRef::Command(command)).expect("serialises"),
+            serde_json::json!({ "command": command })
+        );
+        assert_eq!(
+            serde_json::to_value(BindingRef::EnvPreset(preset)).expect("serialises"),
+            serde_json::json!({ "env_preset": preset })
+        );
     }
 }

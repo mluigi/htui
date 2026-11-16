@@ -59,6 +59,9 @@ use uuid::Uuid;
 
 use crate::model::ItemState;
 use crate::model::StoredCommandLog;
+use crate::model::command::{Command, CommandPatch, NewCommand};
+use crate::model::env_preset::{EnvPreset, EnvPresetPatch, NewEnvPreset};
+use crate::model::ids::{CommandId, EnvPresetId};
 use crate::model::link::{
     ArtifactLinkKind, DocumentLink, DocumentRef, ItemLink, LinkKind, ProposeDocumentLink,
     ProposeLink, WithdrawDocumentLink, WithdrawLink,
@@ -69,7 +72,7 @@ use crate::model::skill_glob::{SkillGlob, canonical_globs};
 use crate::model::skill_language;
 use crate::model::{
     Activation, Agent, AgentBox, AgentId, AnswerOutcome, Attachment, Binding, BindingChange,
-    BindingKey, BindingLevel, BindingRef, BoxEdit, BoxId, BoxProbe, BoxRecord, BoxRow,
+    BindingKey, BindingKind, BindingLevel, BindingRef, BoxEdit, BoxId, BoxProbe, BoxRecord, BoxRow,
     CancelRequest, ChatRunSpec, CitationKind, Claim, CommandLog, CommandRun, CommandRunId,
     CommandRunStatus, CoverageRow, CoverageState, Document, DocumentHead, DocumentId,
     FollowUpRequest, FollowUpSettle, GateOutcome, Item, ItemCitation, ItemFilter, ItemId, ItemKind,
@@ -1377,6 +1380,92 @@ pub trait WriteStore: ReadStore {
     /// # Errors
     /// `NotFound { entity: "mcp_server" }` for an unknown id.
     async fn delete_mcp_server(&self, id: McpServerId) -> Result<u64>;
+
+    // command (MOD-127 M3 D3)
+    //
+    // `mcp_server`'s shape: a global registry without versions, one row edited under CAS on
+    // `updated_at`, attached by `set_skill_binding` with a `BindingRef::Command` key. The refusal
+    // sentences are `model::command`'s pure helpers.
+
+    /// Every command, ordered by `name` bytes (`COLLATE "C"`).
+    ///
+    /// # Errors
+    /// The backend's own failures only.
+    async fn commands(&self) -> Result<Vec<Command>>;
+
+    /// Inserts one command; both stamps are the store's clock. Order:
+    /// [`new_command_refusal`](crate::model::new_command_refusal)'s sentences, then a `created_by`
+    /// that names no user, then a taken id (`already_exists("command", id)`), then a taken name
+    /// (`already_exists("command", name)`).
+    ///
+    /// # Errors
+    /// [`StoreError::Constraint`](crate::store::StoreError::Constraint) as above. Nothing is
+    /// written.
+    async fn create_command(&self, new: NewCommand) -> Result<Command>;
+
+    /// Edits a command under CAS on `command.updated_at`, `update_mcp_server`'s order:
+    /// `NotFound { entity: "command" }` for an unknown id, then `Stale(current)` for a spent token
+    /// (even with bad input), then `Constraint` for
+    /// [`command_patch_refusal`](crate::model::command_patch_refusal)'s sentences or a taken name
+    /// (`already_exists("command", name)`). A started run never sees the edit: it reads its
+    /// snapshot.
+    ///
+    /// # Errors
+    /// As above.
+    async fn update_command(
+        &self,
+        id: CommandId,
+        expected: DateTime<Utc>,
+        patch: CommandPatch,
+    ) -> Result<CasOutcome<Command>>;
+
+    /// Deletes a command and every `toolbox_binding` row that names it (`ref_id` has no foreign
+    /// key, M1 D3), returning how many bindings went with it.
+    ///
+    /// # Errors
+    /// `NotFound { entity: "command" }` for an unknown id.
+    async fn delete_command(&self, id: CommandId) -> Result<u64>;
+
+    // env_preset (MOD-127 M3 D4)
+    //
+    // `command`'s shape, attached with a `BindingRef::EnvPreset` key. The refusal sentences are
+    // `model::env_preset`'s pure helpers.
+
+    /// Every env preset, ordered by `name` bytes (`COLLATE "C"`), entries in their stored order.
+    ///
+    /// # Errors
+    /// The backend's own failures only.
+    async fn env_presets(&self) -> Result<Vec<EnvPreset>>;
+
+    /// Inserts one env preset; both stamps are the store's clock. Order:
+    /// [`new_env_preset_refusal`](crate::model::new_env_preset_refusal)'s sentences, then a
+    /// `created_by` that names no user, then a taken id (`already_exists("env_preset", id)`), then
+    /// a taken name (`already_exists("env_preset", name)`).
+    ///
+    /// # Errors
+    /// [`StoreError::Constraint`](crate::store::StoreError::Constraint) as above. Nothing is
+    /// written.
+    async fn create_env_preset(&self, new: NewEnvPreset) -> Result<EnvPreset>;
+
+    /// Edits an env preset under CAS on `env_preset.updated_at`, `update_command`'s order with
+    /// `entity: "env_preset"` and
+    /// [`env_preset_patch_refusal`](crate::model::env_preset_patch_refusal)'s sentences.
+    ///
+    /// # Errors
+    /// As above.
+    async fn update_env_preset(
+        &self,
+        id: EnvPresetId,
+        expected: DateTime<Utc>,
+        patch: EnvPresetPatch,
+    ) -> Result<CasOutcome<EnvPreset>>;
+
+    /// Deletes an env preset and every `toolbox_binding` row that names it, returning how many
+    /// bindings went with it.
+    ///
+    /// # Errors
+    /// `NotFound { entity: "env_preset" }` for an unknown id.
+    async fn delete_env_preset(&self, id: EnvPresetId) -> Result<u64>;
 
     // persona (MOD-26 milestone 1, plan D4; milestone 2, D14)
     //
@@ -3865,6 +3954,47 @@ pub const MCP_BINDING_NEVER_GLOBS: &str =
 /// MOD-127 M2 D4: an `mcp_server` attachment carries no globs or languages.
 pub const MCP_BINDING_HAS_NO_GLOBS: &str = "an mcp_server attachment takes no globs or languages";
 
+/// `a` or `an` before a kind's column spelling, as English reads it aloud.
+const fn kind_article(kind: BindingKind) -> &'static str {
+    match kind {
+        BindingKind::Skill | BindingKind::Command => "a",
+        BindingKind::McpServer | BindingKind::EnvPreset => "an",
+    }
+}
+
+/// MOD-127 M3 D5: an attachment of a kind without versions (every kind but `skill`) has nothing
+/// to pin. For `mcp_server` it is [`MCP_BINDING_HAS_NO_VERSIONS`].
+#[must_use]
+pub fn binding_has_no_versions(kind: BindingKind) -> String {
+    format!(
+        "{} {} attachment has no versions, so it cannot be pinned",
+        kind_article(kind),
+        kind.as_str()
+    )
+}
+
+/// MOD-127 M3 D5: an attachment of a kind without paths is `always` or `off`. For `mcp_server` it
+/// is [`MCP_BINDING_NEVER_GLOBS`].
+#[must_use]
+pub fn binding_never_globs(kind: BindingKind) -> String {
+    format!(
+        "{} {} attachment is `always` or `off`: there is no path to match a glob against",
+        kind_article(kind),
+        kind.as_str()
+    )
+}
+
+/// MOD-127 M3 D5: an attachment of a kind without paths carries no globs or languages. For
+/// `mcp_server` it is [`MCP_BINDING_HAS_NO_GLOBS`].
+#[must_use]
+pub fn binding_has_no_globs(kind: BindingKind) -> String {
+    format!(
+        "{} {} attachment takes no globs or languages",
+        kind_article(kind),
+        kind.as_str()
+    )
+}
+
 /// What a store looked up before [`check_attachment`] (D88): the facts the rule needs, so the
 /// rule itself is pure and has one definition.
 #[derive(Debug, Clone, Copy)]
@@ -3948,11 +4078,11 @@ fn check_key_shape(facts: &BindingFacts<'_>) -> core::result::Result<(), String>
 ///    → [`workspace_glob_names_a_repo`]; repo not in `repos` → [`glob_names_unknown_repo`];
 /// 7. `Glob` with no canonical glob → [`GLOB_NEEDS_GLOBS`].
 ///
-/// An `mcp_server` target (MOD-127 M2 D4) takes rules 0 to 2, then its own chain in place of 3 to
-/// 7: a target that does not exist → [`references_no_row`]; a pin →
-/// [`MCP_BINDING_HAS_NO_VERSIONS`]; `Glob` activation → [`MCP_BINDING_NEVER_GLOBS`]; globs or
-/// languages → [`MCP_BINDING_HAS_NO_GLOBS`]; `position < 0` → [`negative_position`]. Nothing is
-/// stored beside the attachment.
+/// Every target but a skill (`mcp_server`, MOD-127 M2 D4; `command` and `env_preset`, M3 D5) takes
+/// rules 0 to 2, then its own chain in place of 3 to 7: a target that does not exist →
+/// [`references_no_row`] naming the kind's table; a pin → [`binding_has_no_versions`]; `Glob`
+/// activation → [`binding_never_globs`]; globs or languages → [`binding_has_no_globs`];
+/// `position < 0` → [`negative_position`]. Nothing is stored beside the attachment.
 ///
 /// # Errors
 /// The sentence.
@@ -3976,8 +4106,8 @@ pub fn check_attachment(
             return Err(phase_not_in_project(phase, project));
         }
     }
-    if let BindingRef::McpServer(server) = key.target {
-        return check_mcp_attachment(facts, server, attachment);
+    if key.target.kind() != BindingKind::Skill {
+        return check_entry_attachment(facts, key.target, attachment);
     }
     if let Some(pin) = attachment.pinned_version
         && !facts.versions.contains(&pin)
@@ -4014,27 +4144,29 @@ pub fn check_attachment(
     })
 }
 
-/// [`check_attachment`]'s rules for an `mcp_server` target (MOD-127 M2 D4), after the key shape.
-fn check_mcp_attachment(
+/// [`check_attachment`]'s rules for every target but a skill (MOD-127 M2 D4, M3 D5), after the
+/// key shape.
+fn check_entry_attachment(
     facts: &BindingFacts<'_>,
-    server: McpServerId,
+    target: BindingRef,
     attachment: &Attachment,
 ) -> core::result::Result<StoredAttachment, String> {
+    let kind = target.kind();
     if !facts.target_exists {
         return Err(references_no_row(
             "toolbox_binding.ref_id",
-            server,
-            "mcp_server",
+            target.as_uuid(),
+            kind.as_str(),
         ));
     }
     if attachment.pinned_version.is_some() {
-        return Err(MCP_BINDING_HAS_NO_VERSIONS.to_owned());
+        return Err(binding_has_no_versions(kind));
     }
     if attachment.activation == Activation::Glob {
-        return Err(MCP_BINDING_NEVER_GLOBS.to_owned());
+        return Err(binding_never_globs(kind));
     }
     if !attachment.globs.is_empty() || !attachment.languages.is_empty() {
-        return Err(MCP_BINDING_HAS_NO_GLOBS.to_owned());
+        return Err(binding_has_no_globs(kind));
     }
     if attachment.position < 0 {
         return Err(negative_position(attachment.position));
