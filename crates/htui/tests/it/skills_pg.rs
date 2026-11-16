@@ -18,7 +18,7 @@
 use htui::app::register_all;
 use htui::testkit::Harness;
 use htui_core::fixtures::ids;
-use htui_core::model::Activation;
+use htui_core::model::{Activation, BindingRef};
 use htui_core::store::{BindingHome, WriteStore as _};
 use htui_store::{Backend, CacheStore, PgStore, secret, testkit};
 
@@ -152,7 +152,7 @@ async fn a_skill_created_edited_and_attached_in_the_tui_lands_on_postgres() {
         .await
         .expect("the server's attachments")
         .into_iter()
-        .filter(|row| row.skill_id == skill.id)
+        .filter(|row| row.target == BindingRef::Skill(skill.id))
         .collect();
     let [row] = rows.as_slice() else {
         panic!("one attachment of {NAME} on vulkan-tutorials: {rows:?}");

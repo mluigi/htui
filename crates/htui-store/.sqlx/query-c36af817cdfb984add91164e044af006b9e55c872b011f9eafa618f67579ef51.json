@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n            SELECT id             AS \"id: SkillBindingId\",\n                   ref_id         AS \"skill_id: SkillId\",\n                   workspace_id   AS \"workspace_id?: WorkspaceId\",\n                   project_id     AS \"project_id?: ProjectId\",\n                   item_kind_id   AS \"item_kind_id?: ItemKindId\",\n                   phase_id       AS \"phase_id?: PhaseId\",\n                   pinned_version,\n                   position,\n                   activation     AS \"activation: Activation\",\n                   globs,\n                   languages,\n                   updated_at\n              FROM toolbox_binding\n             WHERE (   ($1::uuid IS NOT NULL AND workspace_id = $1)\n                    OR ($2::uuid IS NOT NULL AND project_id = $2)\n                    OR ($1::uuid IS NULL AND $2::uuid IS NULL\n                        AND workspace_id IS NULL AND project_id IS NULL))\n             ORDER BY ref_id, item_kind_id NULLS FIRST, phase_id NULLS FIRST\n            ",
+  "query": "\n            SELECT id             AS \"id: SkillBindingId\",\n                   kind,\n                   ref_id,\n                   workspace_id   AS \"workspace_id?: WorkspaceId\",\n                   project_id     AS \"project_id?: ProjectId\",\n                   item_kind_id   AS \"item_kind_id?: ItemKindId\",\n                   phase_id       AS \"phase_id?: PhaseId\",\n                   pinned_version,\n                   position,\n                   activation     AS \"activation: Activation\",\n                   globs,\n                   languages,\n                   updated_at\n              FROM toolbox_binding\n             WHERE (   ($1::uuid IS NOT NULL AND workspace_id = $1)\n                    OR ($2::uuid IS NOT NULL AND project_id = $2)\n                    OR ($1::uuid IS NULL AND $2::uuid IS NULL\n                        AND workspace_id IS NULL AND project_id IS NULL))\n             ORDER BY ref_id, item_kind_id NULLS FIRST, phase_id NULLS FIRST\n            ",
   "describe": {
     "columns": [
       {
@@ -16,7 +16,18 @@
       },
       {
         "ordinal": 1,
-        "name": "skill_id: SkillId",
+        "name": "kind",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "toolbox_binding",
+            "name": "kind"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "ref_id",
         "type_info": "Uuid",
         "origin": {
           "Table": {
@@ -26,7 +37,7 @@
         }
       },
       {
-        "ordinal": 2,
+        "ordinal": 3,
         "name": "workspace_id?: WorkspaceId",
         "type_info": "Uuid",
         "origin": {
@@ -37,7 +48,7 @@
         }
       },
       {
-        "ordinal": 3,
+        "ordinal": 4,
         "name": "project_id?: ProjectId",
         "type_info": "Uuid",
         "origin": {
@@ -48,7 +59,7 @@
         }
       },
       {
-        "ordinal": 4,
+        "ordinal": 5,
         "name": "item_kind_id?: ItemKindId",
         "type_info": "Uuid",
         "origin": {
@@ -59,7 +70,7 @@
         }
       },
       {
-        "ordinal": 5,
+        "ordinal": 6,
         "name": "phase_id?: PhaseId",
         "type_info": "Uuid",
         "origin": {
@@ -70,7 +81,7 @@
         }
       },
       {
-        "ordinal": 6,
+        "ordinal": 7,
         "name": "pinned_version",
         "type_info": "Int4",
         "origin": {
@@ -81,7 +92,7 @@
         }
       },
       {
-        "ordinal": 7,
+        "ordinal": 8,
         "name": "position",
         "type_info": "Int4",
         "origin": {
@@ -92,7 +103,7 @@
         }
       },
       {
-        "ordinal": 8,
+        "ordinal": 9,
         "name": "activation: Activation",
         "type_info": "Text",
         "origin": {
@@ -103,7 +114,7 @@
         }
       },
       {
-        "ordinal": 9,
+        "ordinal": 10,
         "name": "globs",
         "type_info": "TextArray",
         "origin": {
@@ -114,7 +125,7 @@
         }
       },
       {
-        "ordinal": 10,
+        "ordinal": 11,
         "name": "languages",
         "type_info": "TextArray",
         "origin": {
@@ -125,7 +136,7 @@
         }
       },
       {
-        "ordinal": 11,
+        "ordinal": 12,
         "name": "updated_at",
         "type_info": "Timestamptz",
         "origin": {
@@ -145,6 +156,7 @@
     "nullable": [
       false,
       false,
+      false,
       true,
       true,
       true,
@@ -157,5 +169,5 @@
       false
     ]
   },
-  "hash": "df3cf630129fc714f93b88d0130ff6d721251cee4bf5608ec74a7b9517ffc629"
+  "hash": "c36af817cdfb984add91164e044af006b9e55c872b011f9eafa618f67579ef51"
 }

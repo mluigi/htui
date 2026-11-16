@@ -57,8 +57,8 @@ use crate::backend::ScopeKeys;
 use crate::error::map_sqlx;
 use crate::pg::PgStore;
 use crate::pg::rows::{
-    LinkNodeRow, McpBindingRow, McpServerRow, MemoryEntryRow, PersonaRow, RunRow, SkillBindingRow,
-    StepRow, UpstreamRow,
+    KeyedBindingRow, LinkNodeRow, ListedBindingRow, McpBindingRow, McpServerRow, MemoryEntryRow,
+    PersonaRow, RunRow, SkillBindingRow, StepRow, UpstreamRow,
 };
 use crate::{MAX_UPSTREAM_HOPS, order_documents};
 use htui_core::model::{MemoryEvidence, MemorySource};
@@ -3929,23 +3929,25 @@ impl PgStore {
 
     /// The attachments at one [`BindingHome`], of both kinds: the global rows, a workspace's, or a
     /// project's project, item-kind and phase rows. Ordered by `(ref_id, item_kind_id NULLS
-    /// FIRST, phase_id NULLS FIRST)` (D91, MOD-127 D6). A row's `skill_id` holds its `ref_id`
-    /// whatever its `kind` (the model's `Binding` has no kind); a server's id is never a skill's.
+    /// FIRST, phase_id NULLS FIRST)` (D91, MOD-127 D6). Each row's `kind` and `ref_id` become its
+    /// [`Binding::target`] (MOD-127 M3 D1).
     ///
     /// # Errors
     ///
-    /// Whatever the driver reports, through [`map_sqlx`].
+    /// Whatever the driver reports, through [`map_sqlx`]; [`StoreError::ParseEnum`] for a `kind`
+    /// this build does not know.
     pub(crate) async fn skill_binding_rows(&self, home: BindingHome) -> Result<Vec<Binding>> {
         let (workspace, project) = match home {
             BindingHome::Global => (None, None),
             BindingHome::Workspace(id) => (Some(id.as_uuid()), None),
             BindingHome::Project(id) => (None, Some(id.as_uuid())),
         };
-        sqlx::query_as!(
-            Binding,
+        let rows = sqlx::query_as!(
+            ListedBindingRow,
             r#"
             SELECT id             AS "id: SkillBindingId",
-                   ref_id         AS "skill_id: SkillId",
+                   kind,
+                   ref_id,
                    workspace_id   AS "workspace_id?: WorkspaceId",
                    project_id     AS "project_id?: ProjectId",
                    item_kind_id   AS "item_kind_id?: ItemKindId",
@@ -3968,7 +3970,10 @@ impl PgStore {
         )
         .fetch_all(&self.pool)
         .await
-        .map_err(map_sqlx)
+        .map_err(map_sqlx)?;
+        rows.into_iter()
+            .map(|row| Binding::try_from(row).map_err(StoreError::from))
+            .collect()
     }
 
     /// The row at one natural key (`UNIQUE NULLS NOT DISTINCT (kind, ref_id, workspace_id,
@@ -3982,8 +3987,8 @@ impl PgStore {
             BindingRef::Skill(skill) => skill.as_uuid(),
             BindingRef::McpServer(server) => server.as_uuid(),
         };
-        sqlx::query_as!(
-            Binding,
+        let row = sqlx::query_as!(
+            KeyedBindingRow,
             r#"
             SELECT id             AS "id: SkillBindingId",
                    ref_id         AS "skill_id: SkillId",
@@ -4014,7 +4019,8 @@ impl PgStore {
         )
         .fetch_optional(&self.pool)
         .await
-        .map_err(map_sqlx)
+        .map_err(map_sqlx)?;
+        Ok(row.map(|row| row.with_kind(key.target.kind())))
     }
 
     /// One setting on one rung with the rung row's CAS token, or `None` when that row is absent

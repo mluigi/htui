@@ -30,16 +30,17 @@
 
 use chrono::{DateTime, Utc};
 use htui_core::model::{
-    Activation, AgentId, Binding, BindingKey, BindingLevel, BindingRef, BoxId, EnvValue,
-    GateOutcome, ItemId, ItemKindId, LinkNode, McpServer, McpServerId, McpTransport, MemoryEntry,
-    MemoryEntryId, MemoryEvidence, MemoryKind, MemorySource, MemoryState, MemoryUsage, Persona,
-    PersonaId, PersonaPermission, PersonaTools, PhaseId, ProjectId, RunId, RunKind, RunLanding,
-    RunMode, RunProvenance, RunStatus, RunStepSummary, RunSummary, SkillBindingId, SkillId, Status,
-    StepId, StepOpening, StepStatus, TargetId, TargetSource, UpstreamEntry, UserId, VerifyOutcome,
-    WorkspaceId,
+    Activation, AgentId, Binding, BindingKey, BindingKind, BindingLevel, BindingRef, BoxId,
+    EnvValue, GateOutcome, ItemId, ItemKindId, LinkNode, McpServer, McpServerId, McpTransport,
+    MemoryEntry, MemoryEntryId, MemoryEvidence, MemoryKind, MemorySource, MemoryState, MemoryUsage,
+    ParseEnumError, Persona, PersonaId, PersonaPermission, PersonaTools, PhaseId, ProjectId, RunId,
+    RunKind, RunLanding, RunMode, RunProvenance, RunStatus, RunStepSummary, RunSummary,
+    SkillBindingId, SkillId, Status, StepId, StepOpening, StepStatus, TargetId, TargetSource,
+    UpstreamEntry, UserId, VerifyOutcome, WorkspaceId,
 };
 use serde_json::Value;
 use sqlx::types::Json;
+use uuid::Uuid;
 
 /// One `run` row with the joined `box.hostname`: every [`RunSummary`] field except `steps`.
 #[derive(Debug, Clone)]
@@ -282,6 +283,112 @@ impl UpstreamRow {
     }
 }
 
+/// The `toolbox_binding` columns every [`Binding`] read selects, `kind` excepted: the row a
+/// query keyed on one [`BindingKey`] returns, so its kind is the key's (MOD-127 M3 D1).
+/// `query_as!` cannot map a column into the [`BindingRef`] enum, so the reads decode here and
+/// [`with_kind`](Self::with_kind) builds the target.
+#[derive(Debug, Clone)]
+pub(crate) struct KeyedBindingRow {
+    /// `toolbox_binding.id`.
+    pub(crate) id: SkillBindingId,
+    /// `toolbox_binding.ref_id`, typed as a [`SkillId`] by the query's alias whatever the kind.
+    pub(crate) skill_id: SkillId,
+    /// `toolbox_binding.workspace_id`.
+    pub(crate) workspace_id: Option<WorkspaceId>,
+    /// `toolbox_binding.project_id`.
+    pub(crate) project_id: Option<ProjectId>,
+    /// `toolbox_binding.item_kind_id`.
+    pub(crate) item_kind_id: Option<ItemKindId>,
+    /// `toolbox_binding.phase_id`.
+    pub(crate) phase_id: Option<PhaseId>,
+    /// `toolbox_binding.pinned_version`.
+    pub(crate) pinned_version: Option<i32>,
+    /// `toolbox_binding.position`.
+    pub(crate) position: i32,
+    /// `toolbox_binding.activation`.
+    pub(crate) activation: Activation,
+    /// `toolbox_binding.globs`.
+    pub(crate) globs: Vec<String>,
+    /// `toolbox_binding.languages`.
+    pub(crate) languages: Vec<String>,
+    /// `toolbox_binding.updated_at`.
+    pub(crate) updated_at: DateTime<Utc>,
+}
+
+impl KeyedBindingRow {
+    /// The row as the model's [`Binding`], its `ref_id` read as a `kind` reference.
+    pub(crate) fn with_kind(self, kind: BindingKind) -> Binding {
+        Binding {
+            id: self.id,
+            target: BindingRef::from_parts(kind, self.skill_id.as_uuid()),
+            workspace_id: self.workspace_id,
+            project_id: self.project_id,
+            item_kind_id: self.item_kind_id,
+            phase_id: self.phase_id,
+            pinned_version: self.pinned_version,
+            position: self.position,
+            activation: self.activation,
+            globs: self.globs,
+            languages: self.languages,
+            updated_at: self.updated_at,
+        }
+    }
+}
+
+/// A listed `toolbox_binding` row of any kind: [`KeyedBindingRow`]'s columns with `kind`, which a
+/// read over one home needs because it returns both kinds (MOD-127 M3 D1).
+#[derive(Debug, Clone)]
+pub(crate) struct ListedBindingRow {
+    /// `toolbox_binding.id`.
+    pub(crate) id: SkillBindingId,
+    /// `toolbox_binding.kind`.
+    pub(crate) kind: String,
+    /// `toolbox_binding.ref_id`.
+    pub(crate) ref_id: Uuid,
+    /// `toolbox_binding.workspace_id`.
+    pub(crate) workspace_id: Option<WorkspaceId>,
+    /// `toolbox_binding.project_id`.
+    pub(crate) project_id: Option<ProjectId>,
+    /// `toolbox_binding.item_kind_id`.
+    pub(crate) item_kind_id: Option<ItemKindId>,
+    /// `toolbox_binding.phase_id`.
+    pub(crate) phase_id: Option<PhaseId>,
+    /// `toolbox_binding.pinned_version`.
+    pub(crate) pinned_version: Option<i32>,
+    /// `toolbox_binding.position`.
+    pub(crate) position: i32,
+    /// `toolbox_binding.activation`.
+    pub(crate) activation: Activation,
+    /// `toolbox_binding.globs`.
+    pub(crate) globs: Vec<String>,
+    /// `toolbox_binding.languages`.
+    pub(crate) languages: Vec<String>,
+    /// `toolbox_binding.updated_at`.
+    pub(crate) updated_at: DateTime<Utc>,
+}
+
+impl TryFrom<ListedBindingRow> for Binding {
+    type Error = ParseEnumError;
+
+    /// Refuses a `kind` this build does not know (the column's `CHECK` admits only known ones).
+    fn try_from(row: ListedBindingRow) -> Result<Self, Self::Error> {
+        Ok(Self {
+            id: row.id,
+            target: BindingRef::from_parts(row.kind.parse()?, row.ref_id),
+            workspace_id: row.workspace_id,
+            project_id: row.project_id,
+            item_kind_id: row.item_kind_id,
+            phase_id: row.phase_id,
+            pinned_version: row.pinned_version,
+            position: row.position,
+            activation: row.activation,
+            globs: row.globs,
+            languages: row.languages,
+            updated_at: row.updated_at,
+        })
+    }
+}
+
 /// One skill `toolbox_binding` row with `skill.name` joined: one attachment
 /// [`PgStore::bound_skills`](crate::PgStore::bound_skills) hands to
 /// `htui_core::model::skill::resolve`.
@@ -326,7 +433,7 @@ impl SkillBindingRow {
         (
             Binding {
                 id: self.id,
-                skill_id: self.skill_id,
+                target: BindingRef::Skill(self.skill_id),
                 workspace_id: self.workspace_id,
                 project_id: self.project_id,
                 item_kind_id: self.item_kind_id,

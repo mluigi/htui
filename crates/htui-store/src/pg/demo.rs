@@ -12,9 +12,9 @@
 
 use htui_core::fixtures::DemoData;
 use htui_core::model::{
-    AgentId, BoxId, CommandQueue, DocumentId, Gate, GateOutcome, Isolation, ItemId, ItemKindId,
-    NoteId, PersonaId, PhaseId, PlanScope, ProjectId, RequirementAreaId, RequirementId, Resolution,
-    RunId, SkillBindingId, SkillId, Split, StepGraphId, StepId, UserId, WorkspaceId,
+    AgentId, BindingRef, BoxId, CommandQueue, DocumentId, Gate, GateOutcome, Isolation, ItemId,
+    ItemKindId, NoteId, PersonaId, PhaseId, PlanScope, ProjectId, RequirementAreaId, RequirementId,
+    Resolution, RunId, SkillBindingId, SkillId, Split, StepGraphId, StepId, UserId, WorkspaceId,
 };
 use htui_core::store::{Result, StoreError};
 
@@ -391,12 +391,19 @@ impl PgStore {
         }
 
         for row in &data.skill_bindings {
+            // The fixture attaches skills only, so the statement spells `kind` itself.
+            let BindingRef::Skill(skill_id) = row.target else {
+                return Err(StoreError::Backend(format!(
+                    "the demo fixture binds skills only, not {:?}",
+                    row.target
+                )));
+            };
             sqlx::query!(
                 "INSERT INTO toolbox_binding (id, kind, ref_id, workspace_id, project_id, \
                  item_kind_id, phase_id, pinned_version, position, updated_at) \
                  VALUES ($1, 'skill', $2, $3, $4, $5, $6, $7, $8, $9)",
                 SkillBindingId::as_uuid(row.id),
-                SkillId::as_uuid(row.skill_id),
+                SkillId::as_uuid(skill_id),
                 row.workspace_id.map(WorkspaceId::as_uuid),
                 row.project_id.map(ProjectId::as_uuid),
                 row.item_kind_id.map(ItemKindId::as_uuid),

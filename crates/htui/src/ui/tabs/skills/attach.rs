@@ -1008,11 +1008,8 @@ impl AttachPane {
         let Some(subject) = subject else {
             return Vec::new();
         };
-        let target = match self.target {
-            BindingRef::Skill(skill) => skill.as_uuid(),
-            BindingRef::McpServer(server) => server.as_uuid(),
-        };
-        let mine = |row: &&Binding| row.skill_id.as_uuid() == target;
+        let target = self.target;
+        let mine = |row: &&Binding| row.target == target;
         let workspaces: Vec<Option<&WorkspaceSkills>> = if snapshot.workspaces.is_empty() {
             vec![None]
         } else {

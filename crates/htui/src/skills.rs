@@ -78,7 +78,7 @@ pub struct SkillEntry {
 pub struct ProjectSkills {
     /// Which project.
     pub project: ProjectId,
-    /// Its project, item-kind and phase attachments, `(skill_id, item_kind_id, phase_id)` byte
+    /// Its project, item-kind and phase attachments, `(ref_id, item_kind_id, phase_id)` byte
     /// order with the project row first (D91, MOD-127 D6).
     pub bindings: Vec<Binding>,
     /// Its item kinds, by `position` (the store's order): the rows an item-kind attachment sits
@@ -152,22 +152,14 @@ impl SkillsSnapshot {
         self.mcp_servers.iter().find(|server| server.name == name)
     }
 
-    /// The server a stored attachment row attaches; `None` for a skill's row. A row carries the
-    /// target's id only (`Binding::skill_id`), and the two id spaces are disjoint UUIDv7s, so a
-    /// row is a server's exactly when its id is a server's here.
+    /// The server a stored attachment row attaches; `None` for another kind's row, and for a
+    /// server this snapshot does not hold.
     #[must_use]
     pub fn mcp_server_of(&self, row: &Binding) -> Option<&McpServer> {
-        self.mcp_server(McpServerId::from_uuid(row.skill_id.as_uuid()))
-    }
-
-    /// The key a stored row sits under, of either kind (`BindingKey::of` reads every row as a
-    /// skill's).
-    fn key_of(&self, row: &Binding) -> BindingKey {
-        let mut key = BindingKey::of(row);
-        if let Some(server) = self.mcp_server_of(row) {
-            key.target = BindingRef::McpServer(server.id);
+        match row.target {
+            BindingRef::McpServer(server) => self.mcp_server(server),
+            BindingRef::Skill(_) => None,
         }
-        key
     }
 
     /// The row at `key`: from that workspace's `bindings` when `key.workspace` is set, from
@@ -181,7 +173,7 @@ impl SkillsSnapshot {
             (None, None) => &self.global,
             (None, Some(project)) => &self.project(project)?.bindings,
         };
-        rows.iter().find(|row| self.key_of(row) == key)
+        rows.iter().find(|row| BindingKey::of(row) == key)
     }
 }
 

@@ -1623,32 +1623,31 @@ pub async fn override_graph<S: WriteStore, G: GraphSource>(
                 .is_some_and(|phase| sources.contains(&phase))
         })
         .collect();
-    // MOD-127 M2: `skill_bindings` lists both kinds and a row's `skill_id` holds its `ref_id`
-    // whichever it is, so each row is told apart by the table its id is found in (`Binding`
-    // carries no kind). A server attachment is copied like a skill's, under its own kind, so a
+    // MOD-127 M2: `skill_bindings` lists both kinds and each row carries its kind in `target`
+    // (M3 D1). A server attachment is copied like a skill's, under its own kind, so a
     // phase-level server attachment follows the phase into the clone (the plan had it left behind:
-    // a clone that dropped it would run its phase without a server the source's did); an id found
-    // in neither table is the `NotFound` the writer would answer.
+    // a clone that dropped it would run its phase without a server the source's did); a target
+    // found in neither table is the `NotFound` the writer would answer.
     let mut copies: Vec<(Binding, BindingRef)> = Vec::new();
     let mut skills = Vec::new();
     if !phase_rows.is_empty() {
         skills = store.skills().await?;
         let servers = store.mcp_servers().await?;
         for binding in phase_rows {
-            let target = if skills.iter().any(|skill| skill.id == binding.skill_id) {
-                BindingRef::Skill(binding.skill_id)
-            } else if let Some(server) = servers
-                .iter()
-                .find(|server| server.id.as_uuid() == binding.skill_id.as_uuid())
-            {
-                BindingRef::McpServer(server.id)
-            } else {
+            let target = binding.target;
+            let exists = match target {
+                BindingRef::Skill(skill_id) => skills.iter().any(|skill| skill.id == skill_id),
+                BindingRef::McpServer(server_id) => {
+                    servers.iter().any(|server| server.id == server_id)
+                }
+            };
+            if !exists {
                 return Err(StoreError::NotFound {
                     entity: "skill",
-                    id: binding.skill_id.to_string(),
+                    id: target.as_uuid().to_string(),
                 }
                 .into());
-            };
+            }
             copies.push((binding, target));
         }
     }
@@ -2416,12 +2415,13 @@ mod tests {
     use serde_json::json;
 
     use super::{
-        Agent, AgentBox, AgentId, BTreeMap, BoundMcp, BoundSkill, BoxId, CasOutcome, GraphSnapshot,
-        GraphSource, Isolation, Item, ItemId, NotRunnable, PhaseAgent, PhaseId, PhasePart,
-        ProjectId, PromptTemplate, ResolveError, Resolved, ResolvedGraph, Result, RunBounds,
-        RunMode, SnapshotTemplate, StepGraph, StepGraphId, StepGraphPhase, Value, WriteStore,
-        effective_gate, expand_divide, first_decode_failure, override_graph, project_settings,
-        read_graph, resolve, resolve_with, run_bounds, snapshot_walk_refusal, topology_v2,
+        Agent, AgentBox, AgentId, BTreeMap, BindingRef, BoundMcp, BoundSkill, BoxId, CasOutcome,
+        GraphSnapshot, GraphSource, Isolation, Item, ItemId, NotRunnable, PhaseAgent, PhaseId,
+        PhasePart, ProjectId, PromptTemplate, ResolveError, Resolved, ResolvedGraph, Result,
+        RunBounds, RunMode, SnapshotTemplate, StepGraph, StepGraphId, StepGraphPhase, Value,
+        WriteStore, effective_gate, expand_divide, first_decode_failure, override_graph,
+        project_settings, read_graph, resolve, resolve_with, run_bounds, snapshot_walk_refusal,
+        topology_v2,
     };
 
     /// CLEAN-11: a malformed document is first for its `(project, updated_at)` and not again; an
@@ -3825,7 +3825,7 @@ question and not a test fix. Decide the version bump first, then paste the new d
         assert!(
             copies
                 .iter()
-                .any(|row| row.skill_id.as_uuid() == server.id.as_uuid() && row.position == 3),
+                .any(|row| row.target == BindingRef::McpServer(server.id) && row.position == 3),
             "the server's copy keeps its position: {copies:?}"
         );
     }
@@ -3918,9 +3918,9 @@ question and not a test fix. Decide the version bump first, then paste the new d
         );
         let copy = copies[0];
         assert_eq!(
-            (copy.skill_id, copy.project_id, copy.phase_id),
+            (copy.target, copy.project_id, copy.phase_id),
             (
-                ids::SKILL_RUST_STYLE,
+                BindingRef::Skill(ids::SKILL_RUST_STYLE),
                 Some(ids::PROJECT_HTUI),
                 Some(implement.id)
             ),
@@ -4131,7 +4131,7 @@ question and not a test fix. Decide the version bump first, then paste the new d
                 .clone();
             data.skill_bindings.push(Binding {
                 id: SkillBindingId::new(),
-                skill_id: ids::SKILL_TESTS,
+                target: BindingRef::Skill(ids::SKILL_TESTS),
                 pinned_version: None,
                 activation: Activation::Glob,
                 globs: vec!["core:src/**".to_owned(), "gone:**/*.rs".to_owned()],
@@ -4768,14 +4768,14 @@ question and not a test fix. Decide the version bump first, then paste the new d
         assert_eq!(copy.phase_id, Some(implement.id));
         assert_eq!(
             (
-                copy.skill_id,
+                copy.target,
                 copy.pinned_version,
                 copy.position,
                 copy.activation,
                 copy.globs.as_slice()
             ),
             (
-                source_row.skill_id,
+                source_row.target,
                 source_row.pinned_version,
                 source_row.position,
                 source_row.activation,
@@ -4803,7 +4803,7 @@ question and not a test fix. Decide the version bump first, then paste the new d
                 .clone();
             data.skill_bindings.push(Binding {
                 id: SkillBindingId::new(),
-                skill_id: ids::SKILL_TESTS,
+                target: BindingRef::Skill(ids::SKILL_TESTS),
                 pinned_version: None,
                 activation: Activation::Glob,
                 globs: vec!["core:src/**".to_owned()],

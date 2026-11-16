@@ -240,6 +240,7 @@ pub const CASES: &[&str] = &[
     "an_mcp_binding_refuses_pin_and_glob",
     "deleting_a_server_takes_its_bindings",
     "a_skill_and_a_server_of_one_name_do_not_collide",
+    "a_binding_reads_back_its_target_kind",
     "a_stale_owner_writes_nothing_to_the_step",
     "the_new_owner_writes_the_step",
     "an_unleased_fence_writes_a_chat_step",
@@ -801,6 +802,9 @@ async fn run_case_inline<S: WriteStore>(name: &str, store: &S) {
         }
         "a_skill_and_a_server_of_one_name_do_not_collide" => {
             boxed(a_skill_and_a_server_of_one_name_do_not_collide, store).await
+        }
+        "a_binding_reads_back_its_target_kind" => {
+            boxed(a_binding_reads_back_its_target_kind, store).await
         }
         "skill_binding_workspace_and_item_kind_levels_attach_change_detach" => {
             boxed(
@@ -15794,8 +15798,8 @@ async fn skill_binding_attach_change_detach_are_compare_and_set<S: WriteStore>(s
     )
     .expect("an attach carries its row");
     assert_eq!(
-        (row.skill_id, row.project_id, row.phase_id),
-        (ids::SKILL_TESTS, None, None),
+        (row.target, row.project_id, row.phase_id),
+        (BindingRef::Skill(ids::SKILL_TESTS), None, None),
         "{CASE}: a global row"
     );
     assert_eq!(
@@ -16311,14 +16315,14 @@ async fn skill_binding_workspace_and_item_kind_levels_attach_change_detach<S: Wr
     .expect("an attach carries its row");
     assert_eq!(
         (
-            ws_row.skill_id,
+            ws_row.target,
             ws_row.workspace_id,
             ws_row.project_id,
             ws_row.item_kind_id,
             ws_row.phase_id
         ),
         (
-            ids::SKILL_TESTS,
+            BindingRef::Skill(ids::SKILL_TESTS),
             Some(ids::WORKSPACE_PLATFORM),
             None,
             None,
@@ -16474,7 +16478,7 @@ async fn skill_binding_workspace_and_item_kind_levels_attach_change_detach<S: Wr
             .await
             .expect(CASE)
             .into_iter()
-            .filter(|row| row.skill_id == ids::SKILL_TESTS)
+            .filter(|row| row.target == BindingRef::Skill(ids::SKILL_TESTS))
             .map(|row| row.id)
             .collect::<Vec<_>>(),
         [ids::BINDING_HTUI_TESTS, phase_row.id, kind_row.id],
@@ -16844,8 +16848,7 @@ fn mcp_levels(server: McpServerId) -> [(BindingKey, BindingHome); 5] {
     ]
 }
 
-/// The rows of `home` that attach `server` (a row's `skill_id` holds its `ref_id`, whatever the
-/// kind, and server ids are never skill ids).
+/// The rows of `home` that attach `server`.
 async fn mcp_rows_at<S: WriteStore>(
     case: &str,
     store: &S,
@@ -16857,7 +16860,7 @@ async fn mcp_rows_at<S: WriteStore>(
         .await
         .expect(case)
         .into_iter()
-        .filter(|row| row.skill_id.as_uuid() == server.as_uuid())
+        .filter(|row| row.target == BindingRef::McpServer(server))
         .collect()
 }
 
@@ -17435,7 +17438,7 @@ async fn mcp_binding_attach_change_detach_at_each_level<S: WriteStore>(store: &S
         .unwrap_or_else(|| panic!("{CASE}: {what}: an attach carries its row"));
         assert_eq!(
             (
-                row.skill_id.as_uuid(),
+                row.target,
                 row.workspace_id,
                 row.project_id,
                 row.item_kind_id,
@@ -17445,7 +17448,7 @@ async fn mcp_binding_attach_change_detach_at_each_level<S: WriteStore>(store: &S
                 row.level(),
             ),
             (
-                server.id.as_uuid(),
+                BindingRef::McpServer(server.id),
                 key.workspace,
                 key.project,
                 key.item_kind,
@@ -17704,7 +17707,7 @@ async fn deleting_a_server_takes_its_bindings<S: WriteStore>(store: &S) {
         );
     }
     let mut left_global = store.skill_bindings(BindingHome::Global).await.expect(CASE);
-    left_global.retain(|row| row.skill_id.as_uuid() != other.id.as_uuid());
+    left_global.retain(|row| row.target != BindingRef::McpServer(other.id));
     assert_eq!(
         left_global, skill_rows_before,
         "{CASE}: the skill rows stand"
@@ -17713,7 +17716,7 @@ async fn deleting_a_server_takes_its_bindings<S: WriteStore>(store: &S) {
         .skill_bindings(BindingHome::Project(ids::PROJECT_HTUI))
         .await
         .expect(CASE);
-    left_project.retain(|row| row.skill_id.as_uuid() != other.id.as_uuid());
+    left_project.retain(|row| row.target != BindingRef::McpServer(other.id));
     assert_eq!(
         left_project, project_rows_before,
         "{CASE}: a project's skill rows stand"
@@ -17880,6 +17883,53 @@ async fn a_skill_and_a_server_of_one_name_do_not_collide<S: WriteStore>(store: &
             .any(|row| row.id == skill.id),
         "{CASE}: the skill stands"
     );
+}
+
+/// MOD-127 M3 D1: a [`Binding`] carries its target, kind included, so a skill's row and a
+/// server's row listed from one home read back as [`BindingRef::Skill`] and
+/// [`BindingRef::McpServer`], and an attach returns the row with the target it was asked under.
+async fn a_binding_reads_back_its_target_kind<S: WriteStore>(store: &S) {
+    const CASE: &str = "a_binding_reads_back_its_target_kind";
+    let (skill, _) = store
+        .create_skill(new_skill("lint", "Run the linter."))
+        .await
+        .expect(CASE);
+    let server = made_mcp(CASE, store, "lint-docs").await;
+    let skill_target = BindingRef::Skill(skill.id);
+    let server_target = BindingRef::McpServer(server.id);
+    for (target, home) in [
+        (skill_target, BindingHome::Global),
+        (server_target, BindingHome::Global),
+        (skill_target, BindingHome::Project(ids::PROJECT_HTUI)),
+        (server_target, BindingHome::Project(ids::PROJECT_HTUI)),
+    ] {
+        let key = match home {
+            BindingHome::Project(project) => BindingKey::project(target, project),
+            _ => BindingKey::global(target),
+        };
+        let row = applied(
+            CASE,
+            store
+                .set_skill_binding(
+                    key,
+                    None,
+                    BindingChange::Attach(attachment(Activation::Always, 0)),
+                )
+                .await
+                .expect(CASE),
+        )
+        .expect("an attach carries its row");
+        assert_eq!(row.target, target, "{CASE}: the attach returns its target");
+        let listed: Vec<BindingRef> = store
+            .skill_bindings(home)
+            .await
+            .expect(CASE)
+            .into_iter()
+            .filter(|listed| listed.id == row.id)
+            .map(|listed| listed.target)
+            .collect();
+        assert_eq!(listed, [target], "{CASE}: {home:?} lists it with its kind");
+    }
 }
 
 /// A [`BoxEdit`] that writes `declared_tags` and leaves `quirks` alone.

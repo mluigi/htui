@@ -335,9 +335,8 @@ struct State {
     /// [`WriteStore::skill_bindings`] and written by [`WriteStore::set_skill_binding`].
     skill_bindings: Vec<Binding>,
     /// `mcp_server` (MOD-127 M2 D2): a global registry like `skills`, no versions, no fixture. Its
-    /// attachments are rows of `skill_bindings` whose `skill_id` holds the server's id (`kind =
-    /// 'mcp_server'` in Postgres): the two id spaces are disjoint UUIDv7s, so a row is a server's
-    /// exactly when its `skill_id` is a key here ([`State::binding_key`]).
+    /// attachments are rows of `skill_bindings` whose `target` is [`BindingRef::McpServer`]
+    /// (`kind = 'mcp_server'` in Postgres).
     mcp_servers: HashMap<McpServerId, McpServer>,
     /// `box_tool`, projected by the inherent [`MemStore::box_profile`].
     box_tools: Vec<BoxTool>,
@@ -792,9 +791,12 @@ impl MemStore {
                 .iter()
                 .filter(|binding| binding_applies(binding, scope))
                 .filter_map(|binding| {
+                    let BindingRef::Skill(skill) = binding.target else {
+                        return None;
+                    };
                     state
                         .skills
-                        .get(&binding.skill_id)
+                        .get(&skill)
                         .map(|skill| (binding.clone(), skill.name.clone()))
                 })
                 .collect();
@@ -816,14 +818,14 @@ impl MemStore {
                 .iter()
                 .filter(|binding| binding_applies(binding, scope))
                 .filter_map(|binding| {
-                    state
-                        .mcp_servers
-                        .get(&McpServerId::from_uuid(binding.skill_id.as_uuid()))
-                        .map(|server| McpCandidate {
-                            server: server.clone(),
-                            level: binding.level(),
-                            activation: binding.activation,
-                        })
+                    let BindingRef::McpServer(server) = binding.target else {
+                        return None;
+                    };
+                    state.mcp_servers.get(&server).map(|server| McpCandidate {
+                        server: server.clone(),
+                        level: binding.level(),
+                        activation: binding.activation,
+                    })
                 })
                 .collect();
             resolve_mcp(&candidates)
@@ -4999,7 +5001,7 @@ impl State {
         rows
     }
 
-    /// D91, MOD-127 D6: the rows `home` lists, sorted by `(skill_id, item_kind_id, phase_id)`
+    /// D91, MOD-127 D6: the rows `home` lists, sorted by `(ref_id, item_kind_id, phase_id)`
     /// (`None < Some`, as `NULLS FIRST`; `Uuid`'s `Ord` is byte order, as Postgres's `uuid`
     /// comparison).
     fn skill_binding_rows(&self, home: BindingHome) -> Vec<Binding> {
@@ -5011,7 +5013,7 @@ impl State {
             .collect();
         rows.sort_by_key(|row| {
             (
-                row.skill_id.as_uuid(),
+                row.target.as_uuid(),
                 row.item_kind_id.map(ItemKindId::as_uuid),
                 row.phase_id.map(PhaseId::as_uuid),
             )
@@ -5019,25 +5021,12 @@ impl State {
         rows
     }
 
-    /// The row at a natural key, `UNIQUE NULLS NOT DISTINCT (skill_id, project_id, phase_id)`.
+    /// The row at a natural key, `UNIQUE NULLS NOT DISTINCT (kind, ref_id, workspace_id,
+    /// project_id, item_kind_id, phase_id)`: the row carries its kind (MOD-127 M3 D1).
     fn skill_binding_at(&self, key: BindingKey) -> Option<&Binding> {
         self.skill_bindings
             .iter()
-            .find(|row| self.binding_key(row) == key)
-    }
-
-    /// The key a stored row sits under, kind included: a row whose `skill_id` is a registered
-    /// server's id is that server's attachment (MOD-127 M2 D1; [`State::mcp_servers`]).
-    fn binding_key(&self, row: &Binding) -> BindingKey {
-        let server = McpServerId::from_uuid(row.skill_id.as_uuid());
-        BindingKey {
-            target: if self.mcp_servers.contains_key(&server) {
-                BindingRef::McpServer(server)
-            } else {
-                BindingRef::Skill(row.skill_id)
-            },
-            ..BindingKey::of(row)
-        }
+            .find(|row| BindingKey::of(row) == key)
     }
 
     /// Every server, by `name` bytes (`COLLATE "C"`).
@@ -5143,7 +5132,7 @@ impl State {
         }
         let before = self.skill_bindings.len();
         self.skill_bindings
-            .retain(|row| row.skill_id.as_uuid() != id.as_uuid());
+            .retain(|row| row.target != BindingRef::McpServer(id));
         Ok(u64::try_from(before - self.skill_bindings.len()).unwrap_or(u64::MAX))
     }
 
@@ -5453,18 +5442,16 @@ impl State {
             return Ok(CasOutcome::Stale(current));
         }
         // The target's own facts; an `mcp_server` attachment has no name to quote and no versions
-        // (MOD-127 M2 D4), and its row keeps the server's id in `skill_id`.
-        let (skill, skill_name) = match key.target {
-            BindingRef::Skill(skill) => (
-                skill,
-                self.skills
-                    .get(&skill)
-                    .map(|row| row.name.clone())
-                    .ok_or_else(|| StoreError::NotFound {
-                        entity: "skill",
-                        id: skill.to_string(),
-                    })?,
-            ),
+        // (MOD-127 M2 D4).
+        let skill_name = match key.target {
+            BindingRef::Skill(skill) => self
+                .skills
+                .get(&skill)
+                .map(|row| row.name.clone())
+                .ok_or_else(|| StoreError::NotFound {
+                    entity: "skill",
+                    id: skill.to_string(),
+                })?,
             BindingRef::McpServer(server) => {
                 if !self.mcp_servers.contains_key(&server) {
                     return Err(StoreError::NotFound {
@@ -5472,7 +5459,7 @@ impl State {
                         id: server.to_string(),
                     });
                 }
-                (SkillId::from_uuid(server.as_uuid()), String::new())
+                String::new()
             }
         };
         let project_slug = match key.project {
@@ -5533,7 +5520,7 @@ impl State {
             BindingChange::Attach(attachment) => attachment,
         };
         let versions: Vec<i32> = match key.target {
-            BindingRef::Skill(_) => self
+            BindingRef::Skill(skill) => self
                 .skill_version_rows(skill)
                 .iter()
                 .map(|row| row.version)
@@ -5565,7 +5552,7 @@ impl State {
 
         let row = Binding {
             id: current.map_or_else(SkillBindingId::new, |row| row.id),
-            skill_id: skill,
+            target: key.target,
             workspace_id: key.workspace,
             project_id: key.project,
             item_kind_id: key.item_kind,
@@ -15191,7 +15178,7 @@ mod tests {
         });
         data.skill_bindings.push(crate::model::Binding {
             id: crate::model::SkillBindingId::new(),
-            skill_id: house,
+            target: crate::model::BindingRef::Skill(house),
             workspace_id: None,
             project_id: None,
             item_kind_id: None,

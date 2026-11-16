@@ -31,7 +31,7 @@ use htui_agent::fake::FakeAdapter;
 use htui_agent::registry::DriverFactory;
 use htui_core::fixtures::{edit_agent, ids};
 use htui_core::model::{
-    Activation, Attachment, Binding, BindingChange, BindingKey, EnvValue, McpServerId,
+    Activation, Attachment, Binding, BindingChange, BindingKey, BindingRef, EnvValue, McpServerId,
     McpTransport, NewMcpServer, NewRepo, NewSkillVersion, RepoBoxPath, RepoId, SkillVersion,
 };
 use htui_core::model::{Agent, AgentBox, AgentId, Billing, EventKind, Scope, Transport};
@@ -202,7 +202,7 @@ async fn htui_row(store: &MemStore, skill: htui_core::model::SkillId) -> Option<
         .await
         .expect("the attachments read")
         .into_iter()
-        .find(|row| row.skill_id == skill && row.phase_id.is_none())
+        .find(|row| row.target == BindingRef::Skill(skill) && row.phase_id.is_none())
 }
 
 /// An `Always`, unpinned, position-0 attachment with no globs.
@@ -1607,7 +1607,7 @@ async fn the_prefilled_fields_are_what_the_save_writes() {
         .await
         .expect("the global read")
         .into_iter()
-        .find(|row| row.skill_id == ids::SKILL_RUST_STYLE)
+        .find(|row| row.target == BindingRef::Skill(ids::SKILL_RUST_STYLE))
         .unwrap_or_else(|| panic!("the global row landed:\n{}", harness.render()));
     assert_eq!(row.activation, Activation::Glob);
     assert_eq!(row.languages, vec!["rust".to_owned()]);
@@ -2447,7 +2447,7 @@ async fn attach_a_server_at_workspace_and_item_kind_level() {
         .await
         .expect("the workspace rows");
     assert_eq!(rows.len(), 1, "one workspace row: {rows:?}");
-    assert_eq!(rows[0].skill_id.as_uuid(), server.as_uuid());
+    assert_eq!(rows[0].target, BindingRef::McpServer(server));
     assert_eq!(
         (rows[0].activation, rows[0].pinned_version, rows[0].position),
         (Activation::Always, None, 0)
@@ -2495,7 +2495,7 @@ async fn attach_a_server_at_workspace_and_item_kind_level() {
         .find(|row| row.item_kind_id == Some(ids::KIND_HTUI_ANA))
         .unwrap_or_else(|| panic!("the item-kind row: {rows:?}"));
     assert_eq!(row.activation, Activation::Off);
-    assert_eq!(row.skill_id.as_uuid(), server.as_uuid());
+    assert_eq!(row.target, BindingRef::McpServer(server));
     let frame = harness.render();
     assert!(
         line_with(&frame, "item kind ANA").contains("off"),
@@ -2546,11 +2546,8 @@ async fn deleting_a_server_names_its_bindings() {
         .await
         .expect("the global rows");
     assert_eq!(
-        global
-            .iter()
-            .map(|row| row.skill_id.as_uuid())
-            .collect::<Vec<_>>(),
-        [other.as_uuid()],
+        global.iter().map(|row| row.target).collect::<Vec<_>>(),
+        [BindingRef::McpServer(other)],
         "only the other server's row is left"
     );
     let frame = harness.render();

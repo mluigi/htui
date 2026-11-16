@@ -54,6 +54,22 @@ impl BindingKind {
     }
 }
 
+impl core::str::FromStr for BindingKind {
+    type Err = crate::model::ParseEnumError;
+
+    /// The column's spelling back to the kind: what a store reads `toolbox_binding.kind` with.
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "skill" => Ok(Self::Skill),
+            "mcp_server" => Ok(Self::McpServer),
+            _ => Err(crate::model::ParseEnumError {
+                enum_name: "BindingKind",
+                value: value.to_owned(),
+            }),
+        }
+    }
+}
+
 /// What a `toolbox_binding` row points at: `ref_id` read together with `kind` (MOD-127 D1). The
 /// row has no foreign key on `ref_id` (M1 D3), so the kind is what says which table it names.
 ///
@@ -74,6 +90,24 @@ impl BindingRef {
         match self {
             Self::Skill(_) => BindingKind::Skill,
             Self::McpServer(_) => BindingKind::McpServer,
+        }
+    }
+
+    /// The reference a row's `kind` and `ref_id` columns spell together.
+    #[must_use]
+    pub const fn from_parts(kind: BindingKind, ref_id: uuid::Uuid) -> Self {
+        match kind {
+            BindingKind::Skill => Self::Skill(SkillId::from_uuid(ref_id)),
+            BindingKind::McpServer => Self::McpServer(McpServerId::from_uuid(ref_id)),
+        }
+    }
+
+    /// The `ref_id` column: the referenced row's id, whatever its kind.
+    #[must_use]
+    pub fn as_uuid(self) -> uuid::Uuid {
+        match self {
+            Self::Skill(id) => id.as_uuid(),
+            Self::McpServer(id) => id.as_uuid(),
         }
     }
 }
@@ -172,12 +206,10 @@ pub struct SkillVersion {
 pub struct Binding {
     /// `toolbox_binding.id`.
     pub id: SkillBindingId,
-    /// `toolbox_binding.ref_id`. For a row of kind `mcp_server` this holds the **server's** id,
-    /// typed as a [`SkillId`]; the row does not say which kind it is, so a caller tells the kinds
-    /// apart by the [`BindingRef`] it asked under (a `target` key) or by looking the id up. The
-    /// stores keep the two id spaces disjoint (`create_skill` and `create_mcp_server` refuse an id
-    /// the other kind holds).
-    pub skill_id: SkillId,
+    /// `toolbox_binding.ref_id` read together with `toolbox_binding.kind` (MOD-127 M3 D1): which
+    /// entry the row attaches, and of which kind. The stores keep the skill and server id spaces
+    /// disjoint (`create_skill` and `create_mcp_server` refuse an id the other kind holds).
+    pub target: BindingRef,
     /// `toolbox_binding.workspace_id`; `Some` is a workspace attachment and excludes every other
     /// key.
     pub workspace_id: Option<WorkspaceId>,
@@ -211,12 +243,14 @@ impl Binding {
     ///
     /// `versions` may hold any skill's rows — rows of another skill are ignored — so a backend can
     /// pass one query's worth of `skill_version` and resolve every binding against it. `None` when
-    /// the skill has no version row at all, and when `pinned_version` names one that does not
-    /// exist: a pin that cannot be honoured renders nothing rather than quietly falling back to a
-    /// body the binding did not ask for.
+    /// the skill has no version row at all, when `pinned_version` names one that does not exist
+    /// (a pin that cannot be honoured renders nothing rather than quietly falling back to a body
+    /// the binding did not ask for), and for a binding of another kind, which has no versions.
     #[must_use]
     pub fn version_in_force<'a>(&self, versions: &'a [SkillVersion]) -> Option<&'a SkillVersion> {
-        let mut mine = versions.iter().filter(|v| v.skill_id == self.skill_id);
+        let mut mine = versions
+            .iter()
+            .filter(|v| self.target == BindingRef::Skill(v.skill_id));
         match self.pinned_version {
             Some(pinned) => mine.find(|v| v.version == pinned),
             None => mine.max_by_key(|v| v.version),
@@ -305,14 +339,11 @@ pub struct BindingKey {
 }
 
 impl BindingKey {
-    /// The key a stored **skill** row sits under: `target` is always [`BindingRef::Skill`]. A
-    /// [`Binding`] of kind `mcp_server` holds the server's id in `skill_id` and carries no kind, so
-    /// this would name a skill that is not there; a caller holding such a row builds its key from
-    /// the `target` it read the row under, not from here.
+    /// The key a stored row sits under, of whichever kind its `target` is.
     #[must_use]
     pub fn of(binding: &Binding) -> Self {
         Self {
-            target: BindingRef::Skill(binding.skill_id),
+            target: binding.target,
             workspace: binding.workspace_id,
             project: binding.project_id,
             item_kind: binding.item_kind_id,
@@ -533,15 +564,19 @@ impl BoundSkill {
 /// phase's — and `versions` may hold any skill's rows, as [`Binding::version_in_force`]
 /// allows. **The winner is picked by level before its version is looked at**: a winning pin that
 /// names no version yields `version: None` rather than the broader attachment's body (OQ-9). Both
-/// stores call this, so "which attachment wins" has one definition.
+/// stores call this, so "which attachment wins" has one definition. A row whose `target` is not a
+/// skill is not a skill candidate and is skipped.
 #[must_use]
 pub fn resolve(rows: Vec<(Binding, String)>, versions: &[SkillVersion]) -> Vec<BoundSkill> {
     let candidates = rows
         .into_iter()
-        .map(|(binding, name)| {
+        .filter_map(|(binding, name)| {
+            let BindingRef::Skill(skill_id) = binding.target else {
+                return None;
+            };
             let in_force = binding.version_in_force(versions);
-            BoundSkill {
-                skill_id: binding.skill_id,
+            Some(BoundSkill {
+                skill_id,
                 name,
                 version: in_force.map(|version| version.version),
                 position: binding.position,
@@ -551,7 +586,7 @@ pub fn resolve(rows: Vec<(Binding, String)>, versions: &[SkillVersion]) -> Vec<B
                 level: binding.level(),
                 activation: binding.activation,
                 globs: binding.globs,
-            }
+            })
         })
         .collect();
     BoundSkill::collapse(candidates)
@@ -801,7 +836,7 @@ mod tests {
     fn binding(skill_id: SkillId, pinned_version: Option<i32>) -> Binding {
         Binding {
             id: SkillBindingId::new(),
-            skill_id,
+            target: BindingRef::Skill(skill_id),
             workspace_id: None,
             project_id: Some(ProjectId::new()),
             item_kind_id: None,
@@ -833,7 +868,7 @@ mod tests {
         (
             Binding {
                 id: SkillBindingId::new(),
-                skill_id,
+                target: BindingRef::Skill(skill_id),
                 workspace_id: None,
                 project_id,
                 item_kind_id: None,
@@ -1476,7 +1511,7 @@ mod tests {
         assert_eq!(
             key,
             BindingKey {
-                target: BindingRef::Skill(row.skill_id),
+                target: row.target,
                 workspace: None,
                 project: Some(project),
                 item_kind: None,
@@ -1511,7 +1546,7 @@ mod tests {
         };
         assert_eq!(
             BindingKey::of(&row),
-            BindingKey::workspace(row.skill_id, workspace)
+            BindingKey::workspace(row.target, workspace)
         );
         assert_eq!(BindingKey::of(&row).level(), BindingLevel::Workspace);
         let row = Binding {
@@ -1521,7 +1556,7 @@ mod tests {
             ..row
         };
         let key = BindingKey::of(&row);
-        assert_eq!(key, BindingKey::item_kind(row.skill_id, project, kind));
+        assert_eq!(key, BindingKey::item_kind(row.target, project, kind));
         assert_eq!(key.item_kind, Some(kind));
         assert_eq!(key.level(), row.level(), "one rule for both");
         assert_eq!(key.level(), BindingLevel::ItemKind);
@@ -1802,6 +1837,24 @@ mod tests {
             );
         }
         assert!(serde_json::from_str::<BindingKind>("\"persona\"").is_err());
+    }
+
+    #[test]
+    fn a_binding_ref_is_rebuilt_from_its_kind_and_ref_id_columns() {
+        let skill = SkillId::new();
+        let server = McpServerId::new();
+        for target in [BindingRef::Skill(skill), BindingRef::McpServer(server)] {
+            let kind: BindingKind = target.kind().as_str().parse().expect("parses");
+            assert_eq!(BindingRef::from_parts(kind, target.as_uuid()), target);
+        }
+        assert_eq!(BindingRef::Skill(skill).as_uuid(), skill.as_uuid());
+        assert_eq!(
+            "persona".parse::<BindingKind>(),
+            Err(crate::model::ParseEnumError {
+                enum_name: "BindingKind",
+                value: "persona".to_owned(),
+            })
+        );
     }
 
     #[test]

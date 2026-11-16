@@ -130,7 +130,7 @@ use uuid::Uuid;
 use crate::error::map_sqlx;
 use crate::pg::PgStore;
 use crate::pg::read::{StepGraphRow, graph_body_on, graph_edges_on, phase_parts_on, phase_rows_on};
-use crate::pg::rows::{McpServerRow, MemoryEntryRow, PersonaRow};
+use crate::pg::rows::{KeyedBindingRow, McpServerRow, MemoryEntryRow, PersonaRow};
 use htui_core::model::{
     CAPTURE_KEY, MEMORY_RUN_WRITE_CAP, MemoryEvidence, MemorySource, NewRunMemory, RunMemoryWrite,
 };
@@ -6860,18 +6860,17 @@ impl WriteStore for PgStore {
             return Ok(CasOutcome::Stale(current));
         }
         // The target's own facts; an `mcp_server` attachment has no name to quote and no versions
-        // (MOD-127 M2 D4), and its row keeps the server's id in `skill_id`.
-        let (skill_id, skill_name) = match key.target {
-            BindingRef::Skill(skill_id) => (
-                skill_id,
+        // (MOD-127 M2 D4).
+        let skill_name = match key.target {
+            BindingRef::Skill(skill_id) => {
                 self.skill_row(skill_id)
                     .await?
                     .ok_or_else(|| StoreError::NotFound {
                         entity: "skill",
                         id: skill_id.to_string(),
                     })?
-                    .name,
-            ),
+                    .name
+            }
             BindingRef::McpServer(server) => {
                 if self.mcp_server_row(server).await?.is_none() {
                     return Err(StoreError::NotFound {
@@ -6879,7 +6878,7 @@ impl WriteStore for PgStore {
                         id: server.to_string(),
                     });
                 }
-                (SkillId::from_uuid(server.as_uuid()), String::new())
+                String::new()
             }
         };
         let project_slug = match key.project {
@@ -6961,7 +6960,7 @@ impl WriteStore for PgStore {
             BindingChange::Attach(attachment) => attachment,
         };
         let versions: Vec<i32> = match key.target {
-            BindingRef::Skill(_) => self
+            BindingRef::Skill(skill_id) => self
                 .skill_version_rows(skill_id)
                 .await?
                 .iter()
@@ -7018,7 +7017,7 @@ impl WriteStore for PgStore {
                     }
                 }
                 let inserted = sqlx::query_as!(
-                    Binding,
+                    KeyedBindingRow,
                     r#"
                 INSERT INTO toolbox_binding
                        (id, kind, ref_id, workspace_id, project_id, item_kind_id, phase_id,
@@ -7040,7 +7039,7 @@ impl WriteStore for PgStore {
                           updated_at
                 "#,
                     SkillBindingId::new().as_uuid(),
-                    skill_id.as_uuid(),
+                    key.target.as_uuid(),
                     key.workspace.map(WorkspaceId::as_uuid),
                     key.project.map(ProjectId::as_uuid),
                     key.item_kind.map(ItemKindId::as_uuid),
@@ -7059,7 +7058,7 @@ impl WriteStore for PgStore {
                 inserted
             }
             Some(row) => sqlx::query_as!(
-                Binding,
+                KeyedBindingRow,
                 r#"
                 UPDATE toolbox_binding SET
                     pinned_version = $3,
@@ -7094,7 +7093,7 @@ impl WriteStore for PgStore {
             .map_err(map_sqlx)?,
         };
         match written {
-            Some(row) => Ok(CasOutcome::Applied(Some(row))),
+            Some(row) => Ok(CasOutcome::Applied(Some(row.with_kind(key.target.kind())))),
             None => Ok(CasOutcome::Stale(self.skill_binding_row(key).await?)),
         }
     }
