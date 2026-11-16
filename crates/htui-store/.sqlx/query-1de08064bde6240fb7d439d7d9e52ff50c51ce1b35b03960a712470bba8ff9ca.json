@@ -1,0 +1,98 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            SELECT id          AS \"id: EnvPresetId\",\n                   name,\n                   description,\n                   entries     AS \"entries: Json<Vec<(String, EnvValue)>>\",\n                   created_by  AS \"created_by: UserId\",\n                   created_at,\n                   updated_at\n              FROM env_preset\n             ORDER BY name COLLATE \"C\"\n            ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id: EnvPresetId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "env_preset",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "name",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "env_preset",
+            "name": "name"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "description",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "env_preset",
+            "name": "description"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "entries: Json<Vec<(String, EnvValue)>>",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "env_preset",
+            "name": "entries"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "created_by: UserId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "env_preset",
+            "name": "created_by"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "created_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "env_preset",
+            "name": "created_at"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "updated_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "env_preset",
+            "name": "updated_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "1de08064bde6240fb7d439d7d9e52ff50c51ce1b35b03960a712470bba8ff9ca"
+}

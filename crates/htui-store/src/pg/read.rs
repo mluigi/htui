@@ -44,6 +44,7 @@ use htui_core::model::{
     EdgeId, EdgeKind, EdgePredicate, GraphBody, GraphScope, NodeBody, PhasePart, PlanScope,
     StepGraphEdge,
 };
+use htui_core::model::{EnvPreset, EnvPresetCandidate, EnvPresetId, resolve_env_presets};
 use htui_core::model::{PlanStatus, RunPlan, RunPlanId};
 use htui_core::model::{RefusedLanding, RunLanding};
 use htui_core::model::{TargetId, TargetSource};
@@ -59,8 +60,9 @@ use crate::backend::ScopeKeys;
 use crate::error::map_sqlx;
 use crate::pg::PgStore;
 use crate::pg::rows::{
-    CommandBindingRow, KeyedBindingRow, LinkNodeRow, ListedBindingRow, McpBindingRow, McpServerRow,
-    MemoryEntryRow, PersonaRow, RunRow, SkillBindingRow, StepRow, UpstreamRow,
+    CommandBindingRow, EnvPresetBindingRow, EnvPresetRow, KeyedBindingRow, LinkNodeRow,
+    ListedBindingRow, McpBindingRow, McpServerRow, MemoryEntryRow, PersonaRow, RunRow,
+    SkillBindingRow, StepRow, UpstreamRow,
 };
 use crate::{MAX_UPSTREAM_HOPS, order_documents};
 use htui_core::model::{MemoryEvidence, MemorySource};
@@ -2274,14 +2276,68 @@ impl PgStore {
         Ok(resolve_commands(&candidates))
     }
 
-    /// A step's env presets (MOD-127 M3 D6). This store holds no `env_preset` row yet, so none
-    /// is bound.
+    /// A step's env presets (MOD-127 M3 D6): the `kind = 'env_preset'` attachments that apply
+    /// in `scope` (the `WHERE` of [`bound_commands`](Self::bound_commands)), then the records they
+    /// name, resolved per preset by [`resolve_env_presets`], the one rule `MemStore` calls too. An
+    /// `off` winner is included, inactive. An attachment whose preset is gone (a read between a
+    /// delete's two statements) is dropped.
     ///
     /// # Errors
     ///
-    /// Never yet; the signature is the one `Backend` dispatches over.
-    pub async fn bound_env_presets(&self, _scope: ResolveScope) -> Result<Vec<BoundEnvPreset>> {
-        Ok(Vec::new())
+    /// Whatever the driver reports, through [`map_sqlx`].
+    pub async fn bound_env_presets(&self, scope: ResolveScope) -> Result<Vec<BoundEnvPreset>> {
+        let workspace = scope.workspace.map(WorkspaceId::as_uuid);
+        let item_kind = scope.item_kind.map(ItemKindId::as_uuid);
+        let phase = scope.phase.map(PhaseId::as_uuid);
+        let bindings = sqlx::query_as!(
+            EnvPresetBindingRow,
+            r#"
+            SELECT b.ref_id       AS "preset_id: EnvPresetId",
+                   b.workspace_id AS "workspace_id?: WorkspaceId",
+                   b.project_id   AS "project_id?: ProjectId",
+                   b.item_kind_id AS "item_kind_id?: ItemKindId",
+                   b.phase_id     AS "phase_id?: PhaseId",
+                   b.activation   AS "activation: Activation"
+              FROM toolbox_binding b
+             WHERE b.kind = 'env_preset'
+               AND (   (b.workspace_id IS NULL AND b.project_id IS NULL
+                        AND b.item_kind_id IS NULL AND b.phase_id IS NULL)
+                    OR b.workspace_id = $1
+                    OR (b.project_id = $2 AND b.item_kind_id IS NULL AND b.phase_id IS NULL)
+                    OR (b.project_id = $2 AND b.item_kind_id = $3)
+                    OR (b.project_id = $2 AND b.phase_id = $4))
+            "#,
+            workspace,
+            scope.project.as_uuid(),
+            item_kind,
+            phase,
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_sqlx)?;
+        if bindings.is_empty() {
+            return Ok(Vec::new());
+        }
+        let wanted: Vec<Uuid> = bindings.iter().map(|row| row.preset_id.as_uuid()).collect();
+        let presets: HashMap<EnvPresetId, EnvPreset> = self
+            .env_preset_rows_of(&wanted)
+            .await?
+            .into_iter()
+            .map(|preset| (preset.id, preset))
+            .collect();
+        let candidates: Vec<EnvPresetCandidate> = bindings
+            .iter()
+            .filter_map(|row| {
+                presets
+                    .get(&row.preset_id)
+                    .map(|preset| EnvPresetCandidate {
+                        preset: preset.clone(),
+                        level: row.level(),
+                        activation: row.activation,
+                    })
+            })
+            .collect();
+        Ok(resolve_env_presets(&candidates))
     }
 
     /// A step's MCP servers (MOD-127 M2 D5): the `kind = 'mcp_server'` attachments that apply in
@@ -4081,6 +4137,86 @@ impl PgStore {
         .fetch_optional(&self.pool)
         .await
         .map_err(map_sqlx)
+    }
+
+    /// Every env preset, ordered by `name` bytes (MOD-127 M3 D4).
+    ///
+    /// # Errors
+    ///
+    /// Whatever the driver reports, through [`map_sqlx`].
+    pub(crate) async fn env_preset_rows(&self) -> Result<Vec<EnvPreset>> {
+        let rows = sqlx::query_as!(
+            EnvPresetRow,
+            r#"
+            SELECT id          AS "id: EnvPresetId",
+                   name,
+                   description,
+                   entries     AS "entries: Json<Vec<(String, EnvValue)>>",
+                   created_by  AS "created_by: UserId",
+                   created_at,
+                   updated_at
+              FROM env_preset
+             ORDER BY name COLLATE "C"
+            "#,
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_sqlx)?;
+        Ok(rows.into_iter().map(EnvPreset::from).collect())
+    }
+
+    /// The env presets whose ids are in `ids`, in no particular order.
+    ///
+    /// # Errors
+    ///
+    /// Whatever the driver reports, through [`map_sqlx`].
+    async fn env_preset_rows_of(&self, ids: &[Uuid]) -> Result<Vec<EnvPreset>> {
+        let rows = sqlx::query_as!(
+            EnvPresetRow,
+            r#"
+            SELECT id          AS "id: EnvPresetId",
+                   name,
+                   description,
+                   entries     AS "entries: Json<Vec<(String, EnvValue)>>",
+                   created_by  AS "created_by: UserId",
+                   created_at,
+                   updated_at
+              FROM env_preset
+             WHERE id = ANY($1)
+            "#,
+            ids,
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_sqlx)?;
+        Ok(rows.into_iter().map(EnvPreset::from).collect())
+    }
+
+    /// One env preset by id, `None` when there is no such row.
+    ///
+    /// # Errors
+    ///
+    /// Whatever the driver reports, through [`map_sqlx`].
+    pub(crate) async fn env_preset_row(&self, id: EnvPresetId) -> Result<Option<EnvPreset>> {
+        let row = sqlx::query_as!(
+            EnvPresetRow,
+            r#"
+            SELECT id          AS "id: EnvPresetId",
+                   name,
+                   description,
+                   entries     AS "entries: Json<Vec<(String, EnvValue)>>",
+                   created_by  AS "created_by: UserId",
+                   created_at,
+                   updated_at
+              FROM env_preset
+             WHERE id = $1
+            "#,
+            id.as_uuid(),
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_sqlx)?;
+        Ok(row.map(EnvPreset::from))
     }
 
     /// The attachments at one [`BindingHome`], of every kind: the global rows, a workspace's, or a

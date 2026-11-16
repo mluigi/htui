@@ -4,6 +4,7 @@ mod cache;
 mod commands;
 mod connect;
 mod dsn;
+mod env_presets;
 mod mcp_servers;
 mod migrations;
 mod pg_conformance;

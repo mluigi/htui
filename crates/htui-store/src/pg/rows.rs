@@ -31,12 +31,12 @@
 use chrono::{DateTime, Utc};
 use htui_core::model::{
     Activation, AgentId, Binding, BindingKey, BindingKind, BindingLevel, BindingRef, BoxId,
-    CommandId, EnvValue, GateOutcome, ItemId, ItemKindId, LinkNode, McpServer, McpServerId,
-    McpTransport, MemoryEntry, MemoryEntryId, MemoryEvidence, MemoryKind, MemorySource,
-    MemoryState, MemoryUsage, ParseEnumError, Persona, PersonaId, PersonaPermission, PersonaTools,
-    PhaseId, ProjectId, RunId, RunKind, RunLanding, RunMode, RunProvenance, RunStatus,
-    RunStepSummary, RunSummary, SkillBindingId, SkillId, Status, StepId, StepOpening, StepStatus,
-    TargetId, TargetSource, UpstreamEntry, UserId, VerifyOutcome, WorkspaceId,
+    CommandId, EnvPreset, EnvPresetId, EnvValue, GateOutcome, ItemId, ItemKindId, LinkNode,
+    McpServer, McpServerId, McpTransport, MemoryEntry, MemoryEntryId, MemoryEvidence, MemoryKind,
+    MemorySource, MemoryState, MemoryUsage, ParseEnumError, Persona, PersonaId, PersonaPermission,
+    PersonaTools, PhaseId, ProjectId, RunId, RunKind, RunLanding, RunMode, RunProvenance,
+    RunStatus, RunStepSummary, RunSummary, SkillBindingId, SkillId, Status, StepId, StepOpening,
+    StepStatus, TargetId, TargetSource, UpstreamEntry, UserId, VerifyOutcome, WorkspaceId,
 };
 use serde_json::Value;
 use sqlx::types::Json;
@@ -605,6 +605,76 @@ impl CommandBindingRow {
     pub(crate) fn level(&self) -> BindingLevel {
         BindingKey {
             target: BindingRef::Command(self.command_id),
+            workspace: self.workspace_id,
+            project: self.project_id,
+            item_kind: self.item_kind_id,
+            phase: self.phase_id,
+        }
+        .level()
+    }
+}
+
+/// One `env_preset` row with its `entries` `JSONB` still wrapped (MOD-127 M3 D4): ordered
+/// `[name, {"literal": ..} | {"secret": ..}]` pairs, [`McpServerRow::env`]'s encoding.
+///
+/// A hand-written blob that does not decode is the driver's decode error, which
+/// [`map_sqlx`](crate::error::map_sqlx) answers as a backend failure.
+#[derive(Debug)]
+pub(crate) struct EnvPresetRow {
+    /// `env_preset.id`.
+    pub(crate) id: EnvPresetId,
+    /// `env_preset.name`.
+    pub(crate) name: String,
+    /// `env_preset.description`.
+    pub(crate) description: String,
+    /// `env_preset.entries`.
+    pub(crate) entries: Json<Vec<(String, EnvValue)>>,
+    /// `env_preset.created_by`.
+    pub(crate) created_by: UserId,
+    /// `env_preset.created_at`.
+    pub(crate) created_at: DateTime<Utc>,
+    /// `env_preset.updated_at`.
+    pub(crate) updated_at: DateTime<Utc>,
+}
+
+impl From<EnvPresetRow> for EnvPreset {
+    fn from(row: EnvPresetRow) -> Self {
+        Self {
+            id: row.id,
+            name: row.name,
+            description: row.description,
+            entries: row.entries.0,
+            created_by: row.created_by,
+            created_at: row.created_at,
+            updated_at: row.updated_at,
+        }
+    }
+}
+
+/// One `kind = 'env_preset'` `toolbox_binding` row, reduced to what
+/// [`PgStore::bound_env_presets`](crate::PgStore::bound_env_presets) resolves on:
+/// [`CommandBindingRow`]'s shape with the preset in place of the command (MOD-127 M3 D6).
+#[derive(Debug, Clone)]
+pub(crate) struct EnvPresetBindingRow {
+    /// `toolbox_binding.ref_id`: the preset.
+    pub(crate) preset_id: EnvPresetId,
+    /// `toolbox_binding.workspace_id`.
+    pub(crate) workspace_id: Option<WorkspaceId>,
+    /// `toolbox_binding.project_id`.
+    pub(crate) project_id: Option<ProjectId>,
+    /// `toolbox_binding.item_kind_id`.
+    pub(crate) item_kind_id: Option<ItemKindId>,
+    /// `toolbox_binding.phase_id`.
+    pub(crate) phase_id: Option<PhaseId>,
+    /// `toolbox_binding.activation`.
+    pub(crate) activation: Activation,
+}
+
+impl EnvPresetBindingRow {
+    /// The level this attachment sits at, by the model's one rule for the four keys.
+    pub(crate) fn level(&self) -> BindingLevel {
+        BindingKey {
+            target: BindingRef::EnvPreset(self.preset_id),
             workspace: self.workspace_id,
             project: self.project_id,
             item_kind: self.item_kind_id,
