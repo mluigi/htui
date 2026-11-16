@@ -45455,9 +45455,13 @@ async fn request_collect_moves_only_requestable_rows_with_their_consent<S: Write
                 new.repo_id
             );
             assert_eq!(
-                (&new.tip, &new.refusal),
-                (&old.tip, &old.refusal),
-                "{CASE}: the last outcome's facts stay until the collect settles"
+                (&new.tip, &new.rewritten_from, &new.config_paths),
+                (&old.tip, &old.rewritten_from, &old.config_paths),
+                "{CASE}: the consent prompt's facts stay until the collect settles"
+            );
+            assert_eq!(
+                new.refusal, None,
+                "{CASE}: a requested row holds no refusal (chk_run_collect_refusal)"
             );
         } else {
             assert_eq!(

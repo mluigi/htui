@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE run_collect SET state = 'waiting', updated_at = clock_timestamp() WHERE run_id = $1 AND state = 'prepared'",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "bf7f79d2333f552025c099c37947eaf8e987badf7e70c2c0fd463c0bcb8820ca"
+}

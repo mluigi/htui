@@ -47,6 +47,7 @@ use htui_core::model::{
     WaitingPermission, Workspace, WorkspaceBoxPath, WorkspaceId, WorkspacePatch, WorkspaceProject,
     WorkspaceRunCounts, WorkspaceStop,
 };
+use htui_core::model::{CollectConsent, CollectSettle, NewRunCollect, RequestCollect, RunCollect};
 use htui_core::model::{EdgeId, GraphBody, PhasePart, StepGraphEdge};
 use htui_core::model::{Integration, LandOutcome};
 use htui_core::prompt::settings::SettingKey;
@@ -1618,6 +1619,61 @@ impl WriteStore for Writer {
         match self {
             Self::Memory(store) => store.retry_landing(run).await,
             Self::Online(pg) => pg.retry_landing(run).await,
+        }
+    }
+
+    async fn record_prepared(&self, fence: StepFence, row: &NewRunCollect) -> Result<bool> {
+        match self {
+            Self::Memory(store) => store.record_prepared(fence, row).await,
+            Self::Online(pg) => pg.record_prepared(fence, row).await,
+        }
+    }
+
+    async fn run_collects(&self, run: RunId) -> Result<Vec<RunCollect>> {
+        match self {
+            Self::Memory(store) => store.run_collects(run).await,
+            Self::Online(pg) => pg.run_collects(run).await,
+        }
+    }
+
+    async fn await_collect(&self, fence: StepFence, run: RunId) -> Result<usize> {
+        match self {
+            Self::Memory(store) => store.await_collect(fence, run).await,
+            Self::Online(pg) => pg.await_collect(fence, run).await,
+        }
+    }
+
+    async fn request_collect(
+        &self,
+        run: RunId,
+        consents: &[(RepoId, CollectConsent)],
+        user: UserId,
+        at: DateTime<Utc>,
+    ) -> Result<RequestCollect> {
+        match self {
+            Self::Memory(store) => store.request_collect(run, consents, user, at).await,
+            Self::Online(pg) => pg.request_collect(run, consents, user, at).await,
+        }
+    }
+
+    async fn pending_collects(&self, box_id: BoxId) -> Result<Vec<RunId>> {
+        match self {
+            Self::Memory(store) => store.pending_collects(box_id).await,
+            Self::Online(pg) => pg.pending_collects(box_id).await,
+        }
+    }
+
+    async fn settle_collect(
+        &self,
+        fence: StepFence,
+        run: RunId,
+        repo: RepoId,
+        outcome: &CollectSettle,
+        at: DateTime<Utc>,
+    ) -> Result<bool> {
+        match self {
+            Self::Memory(store) => store.settle_collect(fence, run, repo, outcome, at).await,
+            Self::Online(pg) => pg.settle_collect(fence, run, repo, outcome, at).await,
         }
     }
 

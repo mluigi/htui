@@ -22,7 +22,7 @@ use sqlx::Row as _;
 /// The `connect_timeout` every headless connect here passes.
 const HEADLESS_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// The 59 tables, in creation order: blueprint B.1's 32, then the one `0003_orchestration.sql`
+/// The 62 tables, in creation order: blueprint B.1's 32, then the one `0003_orchestration.sql`
 /// adds (`run_step_tree`, ANA-2 §9), then the six of `0006_requirements.sql` (ANA-11 §5), then
 /// the two of `0011_permission_relay.sql` (MOD-42 plan D1), then the one of `0012_persona.sql`
 /// (MOD-26 plan D1), then the two of `0016_auto_queue.sql` (MOD-12 plan D1, D2), then the one of
@@ -38,7 +38,7 @@ const HEADLESS_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 /// `0039_integration.sql` (MOD-133 M1 plan D5), then the one of
 /// `0040_execution_targets.sql` (MOD-130 M1). `0041_toolbox_binding.sql` (MOD-127 M1) renames
 /// `skill_binding` to `toolbox_binding` and adds none; `0042_mcp_server.sql` (MOD-127 M2) adds
-/// `mcp_server`.
+/// `mcp_server`, and `0043_run_collect.sql` (MOD-132 M2) adds `run_collect`.
 const TABLES: &[&str] = &[
     "app_user",
     "capability_tag",
@@ -121,6 +121,8 @@ const TABLES: &[&str] = &[
     "target",
     // 0042_mcp_server.sql (MOD-127 M2)
     "mcp_server",
+    // 0043_run_collect.sql (MOD-132 M2)
+    "run_collect",
 ];
 
 #[tokio::test]
@@ -143,7 +145,7 @@ async fn migrations_apply_on_a_clean_database() {
         applied,
         vec![
             1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24,
-            25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42
+            25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43
         ],
         "0001_init.sql, MOD-2 milestone 5's 0002_agent_probe.sql, MOD-4 milestone 1's \
          0003_orchestration.sql, MOD-4 milestone 4's 0004_max_agents_per_run_default.sql, \
@@ -163,7 +165,8 @@ async fn migrations_apply_on_a_clean_database() {
          MOD-149's 0035_requirement_keys.sql, MOD-122 M3's 0036_activity_event.sql, MOD-125 M4's \
          0037_stopped_run_index.sql, MOD-159 M1's 0038_indexer_lease.sql, MOD-133 M1's \
          0039_integration.sql, MOD-130 M1's 0040_execution_targets.sql, MOD-127 M1's \
-         0041_toolbox_binding.sql and MOD-127 M2's 0042_mcp_server.sql, in ordinal order"
+         0041_toolbox_binding.sql, MOD-127 M2's 0042_mcp_server.sql and MOD-132 M2's \
+         0043_run_collect.sql, in ordinal order"
     );
 
     let present: BTreeSet<String> = sqlx::query_scalar(
@@ -181,7 +184,7 @@ async fn migrations_apply_on_a_clean_database() {
     }
     assert_eq!(
         TABLES.len(),
-        61,
+        62,
         "blueprint B.1 lists 32 tables (ANA-9 §3's prose count of 30 is wrong, H.1), \
          0003_orchestration.sql adds run_step_tree, 0006_requirements.sql adds ANA-11 §5's six, \
          MOD-42's 0011_permission_relay.sql adds step_permission and run_command, MOD-26's \
@@ -196,13 +199,14 @@ async fn migrations_apply_on_a_clean_database() {
          requirement_child_counter and MOD-122 M3's 0036_activity_event.sql adds activity_event \
          and MOD-159 M1's 0038_indexer_lease.sql adds indexer_lease and MOD-133 M1's \
          0039_integration.sql adds integration and MOD-130 M1's \
-         0040_execution_targets.sql adds target and MOD-127 M2's 0042_mcp_server.sql adds mcp_server"
+         0040_execution_targets.sql adds target and MOD-127 M2's 0042_mcp_server.sql adds mcp_server \
+         and MOD-132 M2's 0043_run_collect.sql adds run_collect"
     );
     // `_sqlx_migrations` is the only extra table sqlx adds.
     assert_eq!(
         present.len(),
         TABLES.len() + 1,
-        "the migrations create the 61 tables of B.1 as amended by ANA-2 §9, ANA-11 §5, \
+        "the migrations create the 62 tables of B.1 as amended by ANA-2 §9, ANA-11 §5, \
          MOD-42's 0011_permission_relay.sql, MOD-26's 0012_persona.sql and MOD-12's 0016_auto_queue.sql (queue_batch, queue_entry) and MOD-70's \
          0017_follow_up.sql and MOD-125's 0019_stop_runs.sql and MOD-137's 0020_step_graph_v2.sql \
          and MOD-146's 0021_project_type.sql (project_type) and MOD-163's 0022_memory.sql \
@@ -214,7 +218,7 @@ async fn migrations_apply_on_a_clean_database() {
          (activity_event) and MOD-159 M1's 0038_indexer_lease.sql \
          (indexer_lease) and MOD-133 M1's 0039_integration.sql (integration) and MOD-130 M1's \
          0040_execution_targets.sql (target) and MOD-127 M2's 0042_mcp_server.sql (mcp_server) \
-         and nothing else, \
+         and MOD-132 M2's 0043_run_collect.sql (run_collect) and nothing else, \
          got {present:?}"
     );
 
@@ -4526,8 +4530,8 @@ async fn connect_reports_pending_on_a_bare_database() {
 
     assert_eq!(
         db.migrations_at_connect,
-        MigrationState::Pending(42),
-        "forty-two embedded migrations, none applied (through MOD-127 M2's 0042_mcp_server.sql)"
+        MigrationState::Pending(43),
+        "forty-three embedded migrations, none applied (through MOD-132 M2's 0043_run_collect.sql)"
     );
 
     db.drop_db().await;
@@ -4627,8 +4631,8 @@ async fn a_headless_connect_never_migrates() {
     };
     assert_eq!(
         db.migrations_at_connect,
-        MigrationState::Pending(42),
-        "forty-two embedded migrations, through MOD-127 M2's 0042_mcp_server.sql"
+        MigrationState::Pending(43),
+        "forty-three embedded migrations, through MOD-132 M2's 0043_run_collect.sql"
     );
 
     let refused = PgStore::connect_headless(&db.url, &db.identity, HEADLESS_WAIT, PoolSize::TUI)
@@ -4636,8 +4640,8 @@ async fn a_headless_connect_never_migrates() {
         .expect_err("a pending schema is refused");
     assert_eq!(
         refused,
-        HeadlessError::MigrationsPending(42),
-        "every one of the forty-two, through MOD-127 M2's 0042_mcp_server.sql, is pending"
+        HeadlessError::MigrationsPending(43),
+        "every one of the forty-three, through MOD-132 M2's 0043_run_collect.sql, is pending"
     );
     assert_eq!(
         common::count(&db.pool, "_sqlx_migrations").await,
@@ -4659,8 +4663,8 @@ async fn a_headless_connect_never_migrates() {
         .expect_err("no migrations table is every migration pending");
     assert_eq!(
         refused,
-        HeadlessError::MigrationsPending(42),
-        "every one of the forty-two, through MOD-127 M2's 0042_mcp_server.sql, is pending"
+        HeadlessError::MigrationsPending(43),
+        "every one of the forty-three, through MOD-132 M2's 0043_run_collect.sql, is pending"
     );
     let absent: bool = sqlx::query_scalar("SELECT to_regclass('_sqlx_migrations') IS NULL")
         .fetch_one(&db.pool)
@@ -4811,8 +4815,8 @@ async fn applying_migrations_raises_the_target_and_never_lowers_it() {
 
     assert_eq!(
         common::count(&db.pool, "_sqlx_migrations").await,
-        42,
-        "the later applies migrate nothing: the forty-two embedded migrations (through MOD-127 M2's 0042_mcp_server.sql) are applied once"
+        43,
+        "the later applies migrate nothing: the forty-three embedded migrations (through MOD-132 M2's 0043_run_collect.sql) are applied once"
     );
 
     db.drop_db().await;
@@ -10073,6 +10077,191 @@ async fn migration_0042_adds_mcp_server_and_the_second_kind() {
     assert!(
         comment.contains("v 6") && comment.contains("mcp_choices[]"),
         "0042 restates run_step.trim_record for record v 6"
+    );
+
+    db.drop_db().await;
+}
+
+/// Inserts one `run_collect` row of `(run, repo)` in `state`, with `tip` and `refusal` as given and
+/// `base` as given (MOD-132 M2 P5); the CHECKs' cases read its error.
+async fn insert_run_collect(
+    pool: &sqlx::PgPool,
+    (run, repo): (uuid::Uuid, uuid::Uuid),
+    (state, base): (&str, &str),
+    tip: Option<&str>,
+    refusal: Option<&str>,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO run_collect (run_id, repo_id, target_dir, run_branch, base, local_branch, \
+                                  state, tip, refusal) \
+         VALUES ($1, $2, 'htui-runs/r/x', 'htui/run/r', $3, 'htui/item/MOD-1', $4, $5, $6)",
+    )
+    .bind(run)
+    .bind(repo)
+    .bind(base)
+    .bind(state)
+    .bind(tip)
+    .bind(refusal)
+    .execute(pool)
+    .await
+    .map(|_| ())
+}
+
+/// MOD-132 M2 (P5): `0043_run_collect.sql` over a populated v42 schema. The columns are as P5
+/// writes them; the CHECKs refuse an unknown state, a base that is no hash, a `refused` row
+/// without its reason, a reason off `refused`, and a `collected` or `needs_consent` row without a
+/// tip; a second row of one (run, repo) is refused; and a row goes with its run, and with its
+/// project's delete, whose deferred repo key does not refuse it, while a bare repo delete is.
+#[tokio::test]
+async fn migration_0043_creates_run_collect() {
+    let Some(db) = common::bare_db().await else {
+        return;
+    };
+    MIGRATOR
+        .run_to(42, &db.pool)
+        .await
+        .expect("apply 0001 through 0042");
+    let pool = &db.pool;
+    let user = insert_user(pool, "mod132").await;
+    let (project, _) = plant_project_kind(pool, user, "collected").await;
+    let box_id = insert_box(pool, user).await;
+    let repo: uuid::Uuid = sqlx::query_scalar(
+        "INSERT INTO repo (project_id, name, remote_url) \
+         VALUES ($1, 'core', 'git@example.invalid:core.git') RETURNING id",
+    )
+    .bind(project)
+    .fetch_one(pool)
+    .await
+    .expect("plant a v42 repo");
+    let run = insert_run(pool, project, "graph", "done", box_id, user).await;
+
+    MIGRATOR.run_to(43, pool).await.expect("apply 0043");
+
+    let columns: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT column_name::text, data_type::text, is_nullable::text \
+           FROM information_schema.columns \
+          WHERE table_schema = 'public' AND table_name = 'run_collect' \
+          ORDER BY ordinal_position",
+    )
+    .fetch_all(pool)
+    .await
+    .expect("read run_collect's columns");
+    let expected: Vec<(String, String, String)> = [
+        ("run_id", "uuid", "NO"),
+        ("repo_id", "uuid", "NO"),
+        ("target_dir", "text", "NO"),
+        ("run_branch", "text", "NO"),
+        ("base", "text", "NO"),
+        ("local_branch", "text", "NO"),
+        ("state", "text", "NO"),
+        ("tip", "text", "YES"),
+        ("rewritten_from", "text", "YES"),
+        ("config_paths", "ARRAY", "NO"),
+        ("refusal", "text", "YES"),
+        ("consent", "jsonb", "YES"),
+        ("requested_by", "uuid", "YES"),
+        ("requested_at", "timestamp with time zone", "YES"),
+        ("updated_at", "timestamp with time zone", "NO"),
+    ]
+    .into_iter()
+    .map(|(name, kind, nullable)| (name.to_owned(), kind.to_owned(), nullable.to_owned()))
+    .collect();
+    assert_eq!(columns, expected, "run_collect is as P5 writes it");
+    let index: String = sqlx::query_scalar(
+        "SELECT indexdef FROM pg_indexes \
+          WHERE schemaname = 'public' AND indexname = 'idx_run_collect_requested'",
+    )
+    .fetch_one(pool)
+    .await
+    .expect("read idx_run_collect_requested");
+    assert_eq!(
+        index,
+        "CREATE INDEX idx_run_collect_requested ON public.run_collect USING btree (run_id) \
+         WHERE (state = 'requested'::text)",
+        "pending_collects' index"
+    );
+
+    const BASE: &str = "1111111111111111111111111111111111111111";
+    const TIP: &str = "2222222222222222222222222222222222222222";
+    let key = (run, repo);
+    let err = insert_run_collect(pool, key, ("done", BASE), None, None)
+        .await
+        .expect_err("an unknown state is refused");
+    assert_refused_by(err, "chk_run_collect_state", "run_collect.state = 'done'");
+    for base in ["main", "1111", "ABCDEF0123456789ABCDEF0123456789ABCDEF01"] {
+        let err = insert_run_collect(pool, key, ("prepared", base), None, None)
+            .await
+            .expect_err("a base that is no hash is refused");
+        assert_refused_by(err, "chk_run_collect_base", "a base that is no hash");
+    }
+    let err = insert_run_collect(pool, key, ("refused", BASE), None, None)
+        .await
+        .expect_err("a refusal without its reason is refused");
+    assert_refused_by(err, "chk_run_collect_refusal", "refused with no refusal");
+    for state in ["prepared", "waiting", "requested", "nothing"] {
+        let err = insert_run_collect(pool, key, (state, BASE), None, Some("why"))
+            .await
+            .expect_err("a reason off `refused` is refused");
+        assert_refused_by(err, "chk_run_collect_refusal", "a reason off `refused`");
+    }
+    for state in ["collected", "needs_consent"] {
+        let err = insert_run_collect(pool, key, (state, BASE), None, None)
+            .await
+            .expect_err("a tip is needed");
+        assert_refused_by(err, "chk_run_collect_tip", "no tip on a collected row");
+    }
+    insert_run_collect(pool, key, ("refused", BASE), None, Some("unreachable"))
+        .await
+        .expect("a refused row with its reason");
+    let err = insert_run_collect(pool, key, ("collected", BASE), Some(TIP), None)
+        .await
+        .expect_err("a second row of the run and repo is refused");
+    assert_refused_by(err, "run_collect_pkey", "the same (run, repo) twice");
+    let (state, paths): (String, Vec<String>) =
+        sqlx::query_as("SELECT state, config_paths FROM run_collect WHERE run_id = $1")
+            .bind(run)
+            .fetch_one(pool)
+            .await
+            .expect("read the row");
+    assert_eq!(
+        (state.as_str(), paths),
+        ("refused", Vec::new()),
+        "config_paths defaults to empty"
+    );
+
+    sqlx::query("DELETE FROM run WHERE id = $1")
+        .bind(run)
+        .execute(pool)
+        .await
+        .expect("delete the run");
+    assert_eq!(
+        common::count(pool, "run_collect").await,
+        0,
+        "a run's delete takes its rows"
+    );
+    let other = insert_run(pool, project, "graph", "done", box_id, user).await;
+    insert_run_collect(pool, (other, repo), ("collected", BASE), Some(TIP), None)
+        .await
+        .expect("a row of another run");
+    let err = sqlx::query("DELETE FROM repo WHERE id = $1")
+        .bind(repo)
+        .execute(pool)
+        .await
+        .expect_err("a repo delete that leaves a row is refused");
+    assert_eq!(
+        refusal_of(&err),
+        ("23503".to_owned(), "run_collect_repo_id_fkey".to_owned()),
+        "the deferred repo key refuses it at commit"
+    );
+    sqlx::query("DELETE FROM project WHERE id = $1")
+        .bind(project)
+        .execute(pool)
+        .await
+        .expect("a project delete is not refused by the row's repo key");
+    assert_eq!(
+        common::count(pool, "run_collect").await,
+        0,
+        "a project's delete takes its rows"
     );
 
     db.drop_db().await;

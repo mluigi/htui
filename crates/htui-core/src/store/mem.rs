@@ -9336,6 +9336,7 @@ impl State {
             .filter(|(_, row)| row.state.is_requestable())
         {
             row.state = CollectState::Requested;
+            row.refusal = None;
             row.consent = consents
                 .iter()
                 .find(|(named, _)| *named == repo)

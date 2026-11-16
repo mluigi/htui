@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE run_collect SET state        = 'requested', refusal      = NULL, consent      = $2::jsonb -> repo_id::text, requested_by = $3, requested_at = $4, updated_at   = $4 WHERE run_id = $1 AND state IN ('waiting', 'needs_consent', 'refused')",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Jsonb",
+        "Uuid",
+        "Timestamptz"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "a3fab9f82a965a9ccd0f549b95df6efe288f0170b71f29a13d32c604fd549cc0"
+}

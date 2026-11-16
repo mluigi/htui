@@ -59,6 +59,10 @@ use htui_core::model::{
     AttachedBox, BoxKind, DEFAULT_TARGET_KEY, DefaultTarget, NewChildBox, NewTarget, Target,
     TargetEdit, TargetId, TargetKind, TargetSource, locator_refusal, target_name_refusal,
 };
+use htui_core::model::{
+    COLLECT_KEY, CollectConsent, CollectSettle, CollectState, NewRunCollect, PREPARE_KEY,
+    RequestCollect, RunCollect,
+};
 use htui_core::model::{COMMAND_LOG_STORE_MAX, CommandLog, StoredCommandLog};
 use htui_core::model::{EdgeId, GraphBody, GraphScope, PhasePart, PlanScope, Split, StepGraphEdge};
 use htui_core::model::{
@@ -334,6 +338,98 @@ async fn step_fence(
         Ok(())
     } else {
         Err(StoreError::Fenced { step })
+    }
+}
+
+/// MOD-132 M2 P5: the fence of a `run_collect` write, in one transaction with the write. The run
+/// is read `FOR SHARE` (`insert_run_plan`'s statement, so an adoption cannot commit between the
+/// check and the write); [`StoreError::NotFound`] for an unknown run, and on another owner's lease
+/// [`StoreError::Fenced`] naming the run's `key` stage row, or the nil step when it has none
+/// (MemStore's `stage_step_or_nil`).
+async fn collect_fence(
+    conn: &mut PgConnection,
+    fence: StepFence,
+    run: RunId,
+    key: &str,
+) -> Result<()> {
+    let owner = sqlx::query_scalar!(
+        r#"SELECT lease_owner AS "lease_owner?" FROM run WHERE id = $1 FOR SHARE"#,
+        run.as_uuid(),
+    )
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(map_sqlx)?
+    .ok_or_else(|| StoreError::NotFound {
+        entity: "run",
+        id: run.to_string(),
+    })?;
+    if owner == fence.owner() {
+        return Ok(());
+    }
+    let step = sqlx::query_scalar!(
+        r#"SELECT id AS "id: StepId" FROM run_step
+            WHERE run_id = $1 AND role = 'stage' AND node_key = $2
+            ORDER BY attempt DESC, id
+            LIMIT 1"#,
+        run.as_uuid(),
+        key,
+    )
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(map_sqlx)?
+    .unwrap_or_else(|| StepId::from_uuid(Uuid::nil()));
+    Err(StoreError::Fenced { step })
+}
+
+/// A `run_collect` row as Postgres answers it, `consent` still JSON.
+struct RunCollectRow {
+    run_id: RunId,
+    repo_id: RepoId,
+    target_dir: String,
+    run_branch: String,
+    base: String,
+    local_branch: String,
+    state: CollectState,
+    tip: Option<String>,
+    rewritten_from: Option<String>,
+    config_paths: Vec<String>,
+    refusal: Option<String>,
+    consent: Option<Value>,
+    requested_by: Option<UserId>,
+    requested_at: Option<DateTime<Utc>>,
+    updated_at: DateTime<Utc>,
+}
+
+impl RunCollectRow {
+    /// The model row, its consent decoded.
+    fn into_model(self) -> Result<RunCollect> {
+        let consent = self
+            .consent
+            .map(serde_json::from_value::<CollectConsent>)
+            .transpose()
+            .map_err(|error| {
+                StoreError::Backend(format!(
+                    "run_collect.consent of ({}, {}) does not decode: {error}",
+                    self.run_id, self.repo_id
+                ))
+            })?;
+        Ok(RunCollect {
+            run_id: self.run_id,
+            repo_id: self.repo_id,
+            target_dir: self.target_dir,
+            run_branch: self.run_branch,
+            base: self.base,
+            local_branch: self.local_branch,
+            state: self.state,
+            tip: self.tip,
+            rewritten_from: self.rewritten_from,
+            config_paths: self.config_paths,
+            refusal: self.refusal,
+            consent,
+            requested_by: self.requested_by,
+            requested_at: self.requested_at,
+            updated_at: self.updated_at,
+        })
     }
 }
 
@@ -11309,6 +11405,282 @@ impl WriteStore for PgStore {
         .map_err(map_sqlx)?
         .rows_affected();
         Ok(usize::try_from(moved).unwrap_or(usize::MAX))
+    }
+
+    /// MOD-132 M2 P5: one transaction: the run's fence (`collect_fence`, naming the prepare row),
+    /// the repo read `FOR KEY SHARE` (an unknown one is the shared sentence, not the driver's
+    /// `23503`), then the insert, `ON CONFLICT DO NOTHING`.
+    ///
+    /// # Errors
+    ///
+    /// The refusals [`WriteStore::record_prepared`] lists, and whatever the driver reports,
+    /// through [`map_sqlx`].
+    async fn record_prepared(&self, fence: StepFence, row: &NewRunCollect) -> Result<bool> {
+        if let Some(refusal) = row.refusal() {
+            return Err(StoreError::Constraint(refusal));
+        }
+        let mut tx = self.pool.begin().await.map_err(map_sqlx)?;
+        collect_fence(&mut tx, fence, row.run_id, PREPARE_KEY).await?;
+        let repo = sqlx::query_scalar!(
+            r#"SELECT id AS "id: RepoId" FROM repo WHERE id = $1 FOR KEY SHARE"#,
+            row.repo_id.as_uuid(),
+        )
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_sqlx)?;
+        if repo.is_none() {
+            return Err(StoreError::Constraint(references_no_row(
+                "run_collect.repo_id",
+                row.repo_id,
+                "repo",
+            )));
+        }
+        let inserted = sqlx::query!(
+            "INSERT INTO run_collect (run_id, repo_id, target_dir, run_branch, base, local_branch) \
+             VALUES ($1, $2, $3, $4, $5, $6) \
+             ON CONFLICT (run_id, repo_id) DO NOTHING",
+            row.run_id.as_uuid(),
+            row.repo_id.as_uuid(),
+            row.target_dir,
+            row.run_branch,
+            row.base,
+            row.local_branch,
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx)?
+        .rows_affected();
+        tx.commit().await.map_err(map_sqlx)?;
+        Ok(inserted == 1)
+    }
+
+    /// MOD-132 M2 P5: `run`'s rows ordered by `repo_id` (Postgres orders `uuid` by its bytes, as
+    /// `MemStore`'s `RepoId` key does). Read on the pool.
+    ///
+    /// # Errors
+    ///
+    /// Whatever the driver reports, through [`map_sqlx`]; [`StoreError::Backend`] for a stored
+    /// consent that does not decode.
+    async fn run_collects(&self, run: RunId) -> Result<Vec<RunCollect>> {
+        sqlx::query_as!(
+            RunCollectRow,
+            r#"
+            SELECT run_id         AS "run_id: RunId",
+                   repo_id        AS "repo_id: RepoId",
+                   target_dir,
+                   run_branch,
+                   base,
+                   local_branch,
+                   state          AS "state: CollectState",
+                   tip,
+                   rewritten_from,
+                   config_paths,
+                   refusal,
+                   consent,
+                   requested_by   AS "requested_by: UserId",
+                   requested_at,
+                   updated_at
+              FROM run_collect
+             WHERE run_id = $1
+             ORDER BY repo_id
+            "#,
+            run.as_uuid(),
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_sqlx)?
+        .into_iter()
+        .map(RunCollectRow::into_model)
+        .collect()
+    }
+
+    /// MOD-132 M2 P8: one transaction: the fence (naming the collect row), then `prepared ->
+    /// waiting`, stamped at the store's clock.
+    ///
+    /// # Errors
+    ///
+    /// The refusals [`WriteStore::await_collect`] lists, and whatever the driver reports, through
+    /// [`map_sqlx`].
+    async fn await_collect(&self, fence: StepFence, run: RunId) -> Result<usize> {
+        let mut tx = self.pool.begin().await.map_err(map_sqlx)?;
+        collect_fence(&mut tx, fence, run, COLLECT_KEY).await?;
+        let moved = sqlx::query!(
+            "UPDATE run_collect SET state = 'waiting', updated_at = clock_timestamp() \
+              WHERE run_id = $1 AND state = 'prepared'",
+            run.as_uuid(),
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx)?
+        .rows_affected();
+        tx.commit().await.map_err(map_sqlx)?;
+        Ok(usize::try_from(moved).unwrap_or(usize::MAX))
+    }
+
+    /// MOD-132 M2 P10: one transaction in MemStore's order: the run read `FOR SHARE` (a park or
+    /// an unpark racing the request waits for it), its status, the user, then the one `UPDATE`.
+    /// The consents travel as one JSON object keyed by repo id, the first consent naming a repo
+    /// winning; `->` answers `NULL` for a repo with none.
+    ///
+    /// # Errors
+    ///
+    /// The refusals [`WriteStore::request_collect`] lists, and whatever the driver reports,
+    /// through [`map_sqlx`].
+    async fn request_collect(
+        &self,
+        run: RunId,
+        consents: &[(RepoId, CollectConsent)],
+        user: UserId,
+        at: DateTime<Utc>,
+    ) -> Result<RequestCollect> {
+        let mut by_repo = serde_json::Map::new();
+        for (repo, consent) in consents {
+            let key = repo.as_uuid().to_string();
+            if !by_repo.contains_key(&key) {
+                let value = serde_json::to_value(consent).map_err(|error| {
+                    StoreError::Backend(format!("a collect consent does not encode: {error}"))
+                })?;
+                by_repo.insert(key, value);
+            }
+        }
+        let mut tx = self.pool.begin().await.map_err(map_sqlx)?;
+        let status = sqlx::query_scalar!(
+            r#"SELECT status AS "status: RunStatus" FROM run WHERE id = $1 FOR SHARE"#,
+            run.as_uuid(),
+        )
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_sqlx)?
+        .ok_or_else(|| StoreError::NotFound {
+            entity: "run",
+            id: run.to_string(),
+        })?;
+        if status != RunStatus::AwaitingApproval {
+            return Ok(RequestCollect::RunNotWaiting);
+        }
+        let known = sqlx::query_scalar!(
+            r#"SELECT EXISTS (SELECT 1 FROM app_user WHERE id = $1) AS "known!""#,
+            user.as_uuid(),
+        )
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(map_sqlx)?;
+        if !known {
+            return Err(StoreError::Constraint(references_no_row(
+                "run_collect.requested_by",
+                user,
+                "app_user",
+            )));
+        }
+        let moved = sqlx::query!(
+            "UPDATE run_collect \
+                SET state        = 'requested', \
+                    refusal      = NULL, \
+                    consent      = $2::jsonb -> repo_id::text, \
+                    requested_by = $3, \
+                    requested_at = $4, \
+                    updated_at   = $4 \
+              WHERE run_id = $1 AND state IN ('waiting', 'needs_consent', 'refused')",
+            run.as_uuid(),
+            Value::Object(by_repo),
+            user.as_uuid(),
+            at,
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx)?
+        .rows_affected();
+        tx.commit().await.map_err(map_sqlx)?;
+        Ok(if moved == 0 {
+            RequestCollect::NothingToCollect
+        } else {
+            RequestCollect::Requested(usize::try_from(moved).unwrap_or(usize::MAX))
+        })
+    }
+
+    /// MOD-132 M2 P10: the box's parked runs with a `requested` row, by `(queued_at, id)`; the
+    /// `EXISTS` is served by `idx_run_collect_requested`. Read on the pool.
+    ///
+    /// # Errors
+    ///
+    /// The backend's own failures only.
+    async fn pending_collects(&self, box_id: BoxId) -> Result<Vec<RunId>> {
+        sqlx::query_scalar!(
+            r#"
+            SELECT r.id AS "id: RunId"
+              FROM run r
+             WHERE r.status = 'awaiting_approval' AND r.executing_box_id = $1
+               AND EXISTS (SELECT 1 FROM run_collect c
+                            WHERE c.run_id = r.id AND c.state = 'requested')
+             ORDER BY r.queued_at, r.id
+            "#,
+            box_id.as_uuid(),
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_sqlx)
+    }
+
+    /// MOD-132 M2 P9: one transaction: the fence (naming the collect row), then the `requested`
+    /// row's move with every outcome fact overwritten and the consent cleared.
+    ///
+    /// # Errors
+    ///
+    /// The refusals [`WriteStore::settle_collect`] lists, and whatever the driver reports,
+    /// through [`map_sqlx`].
+    async fn settle_collect(
+        &self,
+        fence: StepFence,
+        run: RunId,
+        repo: RepoId,
+        outcome: &CollectSettle,
+        at: DateTime<Utc>,
+    ) -> Result<bool> {
+        if let Some(refusal) = outcome.refusal() {
+            return Err(StoreError::Constraint(refusal));
+        }
+        let (tip, rewritten_from, config_paths, refusal): (
+            Option<&str>,
+            Option<&str>,
+            &[String],
+            Option<&str>,
+        ) = match outcome {
+            CollectSettle::Collected { tip } => (Some(tip), None, &[], None),
+            CollectSettle::Nothing => (None, None, &[], None),
+            CollectSettle::NeedsConsent {
+                tip,
+                rewritten_from,
+                config_paths,
+            } => (Some(tip), rewritten_from.as_deref(), config_paths, None),
+            CollectSettle::Refused { reason } => (None, None, &[], Some(reason)),
+        };
+        let mut tx = self.pool.begin().await.map_err(map_sqlx)?;
+        collect_fence(&mut tx, fence, run, COLLECT_KEY).await?;
+        let moved = sqlx::query!(
+            "UPDATE run_collect \
+                SET state          = $3, \
+                    tip            = $4, \
+                    rewritten_from = $5, \
+                    config_paths   = $6, \
+                    refusal        = $7, \
+                    consent        = NULL, \
+                    updated_at     = $8 \
+              WHERE run_id = $1 AND repo_id = $2 AND state = 'requested'",
+            run.as_uuid(),
+            repo.as_uuid(),
+            outcome.state().as_str(),
+            tip,
+            rewritten_from,
+            config_paths,
+            refusal,
+            at,
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx)?
+        .rows_affected();
+        tx.commit().await.map_err(map_sqlx)?;
+        Ok(moved == 1)
     }
 
     /// `R-TUI-9`'s close-out: the summary, the commits and the item's move to `closed`, one

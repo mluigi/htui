@@ -27,6 +27,7 @@ use htui_core::model::{
     StepGraphPhase, StepId, StepOpening, StepOutcome, StepPermission, StepStatus, UpstreamEntry,
     UserId, WorkspaceId, WorkspaceStop, WorkspaceSummary,
 };
+use htui_core::model::{CollectConsent, CollectSettle, NewRunCollect, RequestCollect, RunCollect};
 use htui_core::model::{Integration, LandOutcome, TargetBinding, TargetId};
 use htui_core::store::{ParkOutcome, ReadStore, Result, StepFence, StoreError, WriteStore};
 use serde_json::Value;
@@ -257,6 +258,9 @@ impl htui_core::store::WorkerStore for PgStore {
     async fn pending_resumes(&self, box_id: BoxId) -> Result<Vec<RunId>> {
         WriteStore::pending_resumes(self, box_id).await
     }
+    async fn pending_collects(&self, box_id: BoxId) -> Result<Vec<RunId>> {
+        WriteStore::pending_collects(self, box_id).await
+    }
     async fn resume_run(
         &self,
         run: RunId,
@@ -417,6 +421,34 @@ impl htui_core::store::WorkerStore for PgStore {
     }
     async fn retry_landing(&self, run: RunId) -> Result<usize> {
         WriteStore::retry_landing(self, run).await
+    }
+    async fn record_prepared(&self, fence: StepFence, row: &NewRunCollect) -> Result<bool> {
+        WriteStore::record_prepared(self, fence, row).await
+    }
+    async fn run_collects(&self, run: RunId) -> Result<Vec<RunCollect>> {
+        WriteStore::run_collects(self, run).await
+    }
+    async fn await_collect(&self, fence: StepFence, run: RunId) -> Result<usize> {
+        WriteStore::await_collect(self, fence, run).await
+    }
+    async fn request_collect(
+        &self,
+        run: RunId,
+        consents: &[(RepoId, CollectConsent)],
+        user: UserId,
+        at: DateTime<Utc>,
+    ) -> Result<RequestCollect> {
+        WriteStore::request_collect(self, run, consents, user, at).await
+    }
+    async fn settle_collect(
+        &self,
+        fence: StepFence,
+        run: RunId,
+        repo: RepoId,
+        outcome: &CollectSettle,
+        at: DateTime<Utc>,
+    ) -> Result<bool> {
+        WriteStore::settle_collect(self, fence, run, repo, outcome, at).await
     }
     async fn close_out(
         &self,
@@ -880,6 +912,9 @@ impl htui_core::store::WorkerStore for Writer {
     async fn pending_resumes(&self, box_id: BoxId) -> Result<Vec<RunId>> {
         WriteStore::pending_resumes(self, box_id).await
     }
+    async fn pending_collects(&self, box_id: BoxId) -> Result<Vec<RunId>> {
+        WriteStore::pending_collects(self, box_id).await
+    }
     async fn resume_run(
         &self,
         run: RunId,
@@ -1040,6 +1075,34 @@ impl htui_core::store::WorkerStore for Writer {
     }
     async fn retry_landing(&self, run: RunId) -> Result<usize> {
         WriteStore::retry_landing(self, run).await
+    }
+    async fn record_prepared(&self, fence: StepFence, row: &NewRunCollect) -> Result<bool> {
+        WriteStore::record_prepared(self, fence, row).await
+    }
+    async fn run_collects(&self, run: RunId) -> Result<Vec<RunCollect>> {
+        WriteStore::run_collects(self, run).await
+    }
+    async fn await_collect(&self, fence: StepFence, run: RunId) -> Result<usize> {
+        WriteStore::await_collect(self, fence, run).await
+    }
+    async fn request_collect(
+        &self,
+        run: RunId,
+        consents: &[(RepoId, CollectConsent)],
+        user: UserId,
+        at: DateTime<Utc>,
+    ) -> Result<RequestCollect> {
+        WriteStore::request_collect(self, run, consents, user, at).await
+    }
+    async fn settle_collect(
+        &self,
+        fence: StepFence,
+        run: RunId,
+        repo: RepoId,
+        outcome: &CollectSettle,
+        at: DateTime<Utc>,
+    ) -> Result<bool> {
+        WriteStore::settle_collect(self, fence, run, repo, outcome, at).await
     }
     async fn close_out(
         &self,

@@ -2367,7 +2367,8 @@ pub trait WriteStore: ReadStore {
     /// holds no lease). Only while `run` is `awaiting_approval`: every row of it in `waiting`,
     /// `needs_consent` or `refused` becomes `requested`, with its repo's consent out of `consents`
     /// (the first one naming the repo) or `NULL`, `requested_by = user`, and `requested_at` and
-    /// `updated_at` at `at`. A consent naming a repo with no moving row is ignored. Rows in any
+    /// `updated_at` at `at`. The refusal is cleared (`chk_run_collect_refusal` holds it to
+    /// `refused`); a `needs_consent` row's tip, rewrite and paths stay until the collect settles. A consent naming a repo with no moving row is ignored. Rows in any
     /// other state are left alone.
     ///
     /// # Errors

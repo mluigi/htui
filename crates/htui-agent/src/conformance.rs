@@ -1550,6 +1550,43 @@ impl<S: WriteStore> WriteStore for UsageSpy<'_, S> {
     async fn retry_landing(&self, run: RunId) -> StoreResult<usize> {
         self.inner.retry_landing(run).await
     }
+    async fn record_prepared(
+        &self,
+        fence: StepFence,
+        row: &htui_core::model::NewRunCollect,
+    ) -> StoreResult<bool> {
+        self.inner.record_prepared(fence, row).await
+    }
+    async fn run_collects(&self, run: RunId) -> StoreResult<Vec<htui_core::model::RunCollect>> {
+        self.inner.run_collects(run).await
+    }
+    async fn await_collect(&self, fence: StepFence, run: RunId) -> StoreResult<usize> {
+        self.inner.await_collect(fence, run).await
+    }
+    async fn request_collect(
+        &self,
+        run: RunId,
+        consents: &[(RepoId, htui_core::model::CollectConsent)],
+        user: UserId,
+        at: DateTime<Utc>,
+    ) -> StoreResult<htui_core::model::RequestCollect> {
+        self.inner.request_collect(run, consents, user, at).await
+    }
+    async fn pending_collects(&self, box_id: BoxId) -> StoreResult<Vec<RunId>> {
+        self.inner.pending_collects(box_id).await
+    }
+    async fn settle_collect(
+        &self,
+        fence: StepFence,
+        run: RunId,
+        repo: RepoId,
+        outcome: &htui_core::model::CollectSettle,
+        at: DateTime<Utc>,
+    ) -> StoreResult<bool> {
+        self.inner
+            .settle_collect(fence, run, repo, outcome, at)
+            .await
+    }
     async fn close_out(
         &self,
         item: ItemId,

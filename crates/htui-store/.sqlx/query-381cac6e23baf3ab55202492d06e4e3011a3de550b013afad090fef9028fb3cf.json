@@ -1,0 +1,19 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO run_collect (run_id, repo_id, target_dir, run_branch, base, local_branch) VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (run_id, repo_id) DO NOTHING",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "381cac6e23baf3ab55202492d06e4e3011a3de550b013afad090fef9028fb3cf"
+}

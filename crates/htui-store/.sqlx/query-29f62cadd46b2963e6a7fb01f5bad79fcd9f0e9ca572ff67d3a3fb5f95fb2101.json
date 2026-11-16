@@ -1,0 +1,29 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT id AS \"id: StepId\" FROM run_step\n            WHERE run_id = $1 AND role = 'stage' AND node_key = $2\n            ORDER BY attempt DESC, id\n            LIMIT 1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id: StepId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "run_step",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "29f62cadd46b2963e6a7fb01f5bad79fcd9f0e9ca572ff67d3a3fb5f95fb2101"
+}
