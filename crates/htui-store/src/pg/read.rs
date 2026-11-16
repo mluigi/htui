@@ -19,9 +19,9 @@ use htui_core::model::OwnerDocument;
 use htui_core::model::StepRole;
 use htui_core::model::{
     Activation, Agent, AgentBox, AgentId, AgentSummary, BatchClose, BatchId, Binding, BindingKey,
-    BindingRef, BoundSkill, BoxId, BoxInfo, BoxProfile, BoxRow, BoxTool, CitationKind,
-    CommandQueue, CoverageRow, Document, DocumentHead, DocumentId, Gate, GateOutcome, Isolation,
-    Item, ItemCitation, ItemFilter, ItemId, ItemKind, ItemKindId, ItemSummary, LinkEdge, LinkGraph,
+    BoundSkill, BoxId, BoxInfo, BoxProfile, BoxRow, BoxTool, CitationKind, CommandQueue,
+    CoverageRow, Document, DocumentHead, DocumentId, Gate, GateOutcome, Isolation, Item,
+    ItemCitation, ItemFilter, ItemId, ItemKind, ItemKindId, ItemSummary, LinkEdge, LinkGraph,
     LinkKind, MemoryEntry, MemoryEntryId, MemoryKind, MemoryRevision, MemoryState, Note, Persona,
     PersonaId, PersonaPermission, PersonaTools, PhaseAgent, PhaseId, Priority, Project, ProjectId,
     ProjectRef, PromptScope, PromptTemplate, QueueBatch, QueueEntry, QueueRow, QueueRunFact, Repo,
@@ -36,7 +36,8 @@ use htui_core::model::{
 };
 use htui_core::model::{ArtifactLinkKind, LinkedDocument};
 use htui_core::model::{
-    BoundMcp, EnvValue, McpCandidate, McpServer, McpServerId, McpTransport, resolve_mcp,
+    BoundCommand, BoundEnvPreset, BoundMcp, EnvValue, McpCandidate, McpServer, McpServerId,
+    McpTransport, resolve_mcp,
 };
 use htui_core::model::{
     EdgeId, EdgeKind, EdgePredicate, GraphBody, GraphScope, NodeBody, PhasePart, PlanScope,
@@ -2205,6 +2206,26 @@ impl PgStore {
         ))
     }
 
+    /// A step's commands (MOD-127 M3 D6). This store holds no `command` row yet, so none is
+    /// bound.
+    ///
+    /// # Errors
+    ///
+    /// Never yet; the signature is the one `Backend` dispatches over.
+    pub async fn bound_commands(&self, _scope: ResolveScope) -> Result<Vec<BoundCommand>> {
+        Ok(Vec::new())
+    }
+
+    /// A step's env presets (MOD-127 M3 D6). This store holds no `env_preset` row yet, so none
+    /// is bound.
+    ///
+    /// # Errors
+    ///
+    /// Never yet; the signature is the one `Backend` dispatches over.
+    pub async fn bound_env_presets(&self, _scope: ResolveScope) -> Result<Vec<BoundEnvPreset>> {
+        Ok(Vec::new())
+    }
+
     /// A step's MCP servers (MOD-127 M2 D5): the `kind = 'mcp_server'` attachments that apply in
     /// `scope` (the `WHERE` of [`bound_skills`](Self::bound_skills), over the same five levels),
     /// then the records they name, resolved by [`resolve_mcp`],
@@ -3983,10 +4004,7 @@ impl PgStore {
     ///
     /// Whatever the driver reports, through [`map_sqlx`].
     pub(crate) async fn skill_binding_row(&self, key: BindingKey) -> Result<Option<Binding>> {
-        let ref_id = match key.target {
-            BindingRef::Skill(skill) => skill.as_uuid(),
-            BindingRef::McpServer(server) => server.as_uuid(),
-        };
+        let ref_id = key.target.as_uuid();
         let row = sqlx::query_as!(
             KeyedBindingRow,
             r#"

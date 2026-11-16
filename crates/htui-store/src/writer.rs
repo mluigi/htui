@@ -1075,6 +1075,78 @@ impl WriteStore for Writer {
         }
     }
 
+    async fn commands(&self) -> Result<Vec<htui_core::model::Command>> {
+        match self {
+            Self::Memory(store) => store.commands().await,
+            Self::Online(pg) => pg.commands().await,
+        }
+    }
+
+    async fn create_command(
+        &self,
+        new: htui_core::model::NewCommand,
+    ) -> Result<htui_core::model::Command> {
+        match self {
+            Self::Memory(store) => store.create_command(new).await,
+            Self::Online(pg) => pg.create_command(new).await,
+        }
+    }
+
+    async fn update_command(
+        &self,
+        id: htui_core::model::CommandId,
+        expected: DateTime<Utc>,
+        patch: htui_core::model::CommandPatch,
+    ) -> Result<CasOutcome<htui_core::model::Command>> {
+        match self {
+            Self::Memory(store) => store.update_command(id, expected, patch).await,
+            Self::Online(pg) => pg.update_command(id, expected, patch).await,
+        }
+    }
+
+    async fn delete_command(&self, id: htui_core::model::CommandId) -> Result<u64> {
+        match self {
+            Self::Memory(store) => store.delete_command(id).await,
+            Self::Online(pg) => pg.delete_command(id).await,
+        }
+    }
+
+    async fn env_presets(&self) -> Result<Vec<htui_core::model::EnvPreset>> {
+        match self {
+            Self::Memory(store) => store.env_presets().await,
+            Self::Online(pg) => pg.env_presets().await,
+        }
+    }
+
+    async fn create_env_preset(
+        &self,
+        new: htui_core::model::NewEnvPreset,
+    ) -> Result<htui_core::model::EnvPreset> {
+        match self {
+            Self::Memory(store) => store.create_env_preset(new).await,
+            Self::Online(pg) => pg.create_env_preset(new).await,
+        }
+    }
+
+    async fn update_env_preset(
+        &self,
+        id: htui_core::model::EnvPresetId,
+        expected: DateTime<Utc>,
+        patch: htui_core::model::EnvPresetPatch,
+    ) -> Result<CasOutcome<htui_core::model::EnvPreset>> {
+        match self {
+            Self::Memory(store) => store.update_env_preset(id, expected, patch).await,
+            Self::Online(pg) => pg.update_env_preset(id, expected, patch).await,
+        }
+    }
+
+    async fn delete_env_preset(&self, id: htui_core::model::EnvPresetId) -> Result<u64> {
+        match self {
+            Self::Memory(store) => store.delete_env_preset(id).await,
+            Self::Online(pg) => pg.delete_env_preset(id).await,
+        }
+    }
+
     async fn personas(&self) -> Result<Vec<Persona>> {
         match self {
             Self::Memory(store) => store.personas().await,

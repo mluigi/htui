@@ -4018,7 +4018,7 @@ pub struct BindingFacts<'a> {
     /// `key.project`'s slug (empty for a global key), for D79's sentence.
     pub project_slug: &'a str,
     /// Whether `key.target` names a stored row. Defence in depth, like `workspace_exists`: both
-    /// stores answer `NotFound` for an unknown skill or server before they build the facts, so a
+    /// stores answer `NotFound` for an unknown target of any kind before they build the facts, so a
     /// store never passes `false`; the refusal keeps the rule total on its own (`ref_id` has no
     /// foreign key, M1 D3).
     pub target_exists: bool,

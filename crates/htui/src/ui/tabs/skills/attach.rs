@@ -255,14 +255,15 @@ impl FormField {
         Self::Globs,
     ];
 
-    /// A server's: the activation alone (MOD-127 M2 D4: no pin, position or globs).
+    /// A server's, a command's and an env preset's: the activation alone (MOD-127 M2 D4, M3 D5:
+    /// no pin, position or globs).
     const SERVER: [Self; 1] = [Self::Activation];
 
     /// The fields of a form over `kind`, in tab order.
     const fn of(kind: BindingKind) -> &'static [Self] {
         match kind {
             BindingKind::Skill => &Self::ALL,
-            BindingKind::McpServer => &Self::SERVER,
+            BindingKind::McpServer | BindingKind::Command | BindingKind::EnvPreset => &Self::SERVER,
         }
     }
 
@@ -358,6 +359,8 @@ impl AttachPane {
         match self.target {
             BindingRef::Skill(skill) => snapshot.entry(skill).is_some(),
             BindingRef::McpServer(server) => snapshot.mcp_server(server).is_some(),
+            // The snapshot holds no command or env preset yet, so no pane stays open over one.
+            BindingRef::Command(_) | BindingRef::EnvPreset(_) => false,
         }
     }
 
@@ -566,7 +569,9 @@ impl AttachPane {
                     .head(skill)
                     .map(|head| prefill_from_source(&head.source))
                     .unwrap_or_default(),
-                BindingRef::McpServer(_) => Default::default(),
+                BindingRef::McpServer(_) | BindingRef::Command(_) | BindingRef::EnvPreset(_) => {
+                    Default::default()
+                }
             };
             let form = Form {
                 key,
@@ -1004,6 +1009,7 @@ impl AttachPane {
         let subject = match self.target {
             BindingRef::Skill(skill) => snapshot.entry(skill).map(Subject::Skill),
             BindingRef::McpServer(server) => snapshot.mcp_server(server).map(Subject::Server),
+            BindingRef::Command(_) | BindingRef::EnvPreset(_) => None,
         };
         let Some(subject) = subject else {
             return Vec::new();
@@ -1245,6 +1251,7 @@ fn target_name(snapshot: &SkillsSnapshot, target: BindingRef) -> String {
             .mcp_server(server)
             .map(|row| row.name.clone())
             .unwrap_or_else(|| server.to_string()),
+        BindingRef::Command(_) | BindingRef::EnvPreset(_) => target.as_uuid().to_string(),
     }
 }
 

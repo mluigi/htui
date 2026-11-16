@@ -158,7 +158,7 @@ impl SkillsSnapshot {
     pub fn mcp_server_of(&self, row: &Binding) -> Option<&McpServer> {
         match row.target {
             BindingRef::McpServer(server) => self.mcp_server(server),
-            BindingRef::Skill(_) => None,
+            BindingRef::Skill(_) | BindingRef::Command(_) | BindingRef::EnvPreset(_) => None,
         }
     }
 

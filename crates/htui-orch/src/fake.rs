@@ -34,11 +34,11 @@ use htui_agent::record::{Control, Signal};
 use htui_core::fixtures::ids;
 use htui_core::model::Transport;
 use htui_core::model::{
-    Agent, AgentBox, AgentId, BatchId, BoundMcp, BoundSkill, BoxId, Document, DocumentId,
-    GraphSnapshot, Isolation, Item, ItemId, ItemState, LandOutcome, NewDocument, PartMerge,
-    PartPremerge, PhaseAgent, PhaseId, PremergeReport, ProjectId, PromptTemplate, RepoId,
-    RepoPremerge, ResolveScope, ResolvedGraph, Run, RunId, RunStep, RunStepCommit, RunStepTree,
-    SnapshotPhase, StepId, UserId, VerifyOutcome, latest_graph_run,
+    Agent, AgentBox, AgentId, BatchId, BoundCommand, BoundEnvPreset, BoundMcp, BoundSkill, BoxId,
+    Document, DocumentId, GraphSnapshot, Isolation, Item, ItemId, ItemState, LandOutcome,
+    NewDocument, PartMerge, PartPremerge, PhaseAgent, PhaseId, PremergeReport, ProjectId,
+    PromptTemplate, RepoId, RepoPremerge, ResolveScope, ResolvedGraph, Run, RunId, RunStep,
+    RunStepCommit, RunStepTree, SnapshotPhase, StepId, UserId, VerifyOutcome, latest_graph_run,
 };
 use htui_core::prompt::DiffBlock;
 use htui_core::secret::SecretSource;
@@ -1676,6 +1676,14 @@ impl GraphSource for MemStore {
         self.bound_mcp_servers(scope).await
     }
 
+    async fn bound_commands(&self, scope: ResolveScope) -> Result<Vec<BoundCommand>> {
+        self.bound_commands(scope).await
+    }
+
+    async fn bound_env_presets(&self, scope: ResolveScope) -> Result<Vec<BoundEnvPreset>> {
+        self.bound_env_presets(scope).await
+    }
+
     async fn missing_tags(&self, item: ItemId, box_id: BoxId) -> Result<Vec<String>> {
         self.missing_tags(item, box_id).await
     }
@@ -1824,6 +1832,14 @@ impl GraphSource for FakeGraphSource<'_> {
 
     async fn bound_mcp_servers(&self, scope: ResolveScope) -> Result<Vec<BoundMcp>> {
         GraphSource::bound_mcp_servers(self.store, scope).await
+    }
+
+    async fn bound_commands(&self, scope: ResolveScope) -> Result<Vec<BoundCommand>> {
+        GraphSource::bound_commands(self.store, scope).await
+    }
+
+    async fn bound_env_presets(&self, scope: ResolveScope) -> Result<Vec<BoundEnvPreset>> {
+        GraphSource::bound_env_presets(self.store, scope).await
     }
 
     async fn missing_tags(&self, item: ItemId, box_id: BoxId) -> Result<Vec<String>> {

@@ -60,6 +60,10 @@ use htui_core::model::{
     TargetEdit, TargetId, TargetKind, TargetSource, locator_refusal, target_name_refusal,
 };
 use htui_core::model::{COMMAND_LOG_STORE_MAX, CommandLog, StoredCommandLog};
+use htui_core::model::{
+    Command, CommandId, CommandPatch, EnvPreset, EnvPresetId, EnvPresetPatch, NewCommand,
+    NewEnvPreset,
+};
 use htui_core::model::{EdgeId, GraphBody, GraphScope, PhasePart, PlanScope, Split, StepGraphEdge};
 use htui_core::model::{
     EnvValue, McpServer, McpServerId, McpServerPatch, McpTransport, NewMcpServer,
@@ -6880,6 +6884,13 @@ impl WriteStore for PgStore {
                 }
                 String::new()
             }
+            // This store holds no command or env preset row yet, so every reference is unknown.
+            BindingRef::Command(_) | BindingRef::EnvPreset(_) => {
+                return Err(StoreError::NotFound {
+                    entity: key.target.kind().as_str(),
+                    id: key.target.as_uuid().to_string(),
+                });
+            }
         };
         let project_slug = match key.project {
             Some(id) => {
@@ -6966,7 +6977,9 @@ impl WriteStore for PgStore {
                 .iter()
                 .map(|row| row.version)
                 .collect(),
-            BindingRef::McpServer(_) => Vec::new(),
+            BindingRef::McpServer(_) | BindingRef::Command(_) | BindingRef::EnvPreset(_) => {
+                Vec::new()
+            }
         };
         let repos: Vec<String> = match key.project {
             Some(id) => self
@@ -7333,6 +7346,67 @@ impl WriteStore for PgStore {
         .rows_affected();
         tx.commit().await.map_err(map_sqlx)?;
         Ok(attachments)
+    }
+
+    // MOD-127 M3 D3, D4: the `command` and `env_preset` tables are not read or written here yet;
+    // until they are, the lists are empty, a create is refused and every id is unknown.
+
+    async fn commands(&self) -> Result<Vec<Command>> {
+        Ok(Vec::new())
+    }
+
+    async fn create_command(&self, _new: NewCommand) -> Result<Command> {
+        Err(StoreError::Backend(
+            "the Postgres store does not hold commands yet".to_owned(),
+        ))
+    }
+
+    async fn update_command(
+        &self,
+        id: CommandId,
+        _expected: DateTime<Utc>,
+        _patch: CommandPatch,
+    ) -> Result<CasOutcome<Command>> {
+        Err(StoreError::NotFound {
+            entity: "command",
+            id: id.to_string(),
+        })
+    }
+
+    async fn delete_command(&self, id: CommandId) -> Result<u64> {
+        Err(StoreError::NotFound {
+            entity: "command",
+            id: id.to_string(),
+        })
+    }
+
+    async fn env_presets(&self) -> Result<Vec<EnvPreset>> {
+        Ok(Vec::new())
+    }
+
+    async fn create_env_preset(&self, _new: NewEnvPreset) -> Result<EnvPreset> {
+        Err(StoreError::Backend(
+            "the Postgres store does not hold env presets yet".to_owned(),
+        ))
+    }
+
+    async fn update_env_preset(
+        &self,
+        id: EnvPresetId,
+        _expected: DateTime<Utc>,
+        _patch: EnvPresetPatch,
+    ) -> Result<CasOutcome<EnvPreset>> {
+        Err(StoreError::NotFound {
+            entity: "env_preset",
+            id: id.to_string(),
+        })
+    }
+
+    async fn delete_env_preset(&self, id: EnvPresetId) -> Result<u64> {
+        Err(StoreError::NotFound {
+            entity: "env_preset",
+            id: id.to_string(),
+        })
     }
 
     /// `update_skill`'s shape: bad input pays one read for `NotFound` → `Stale` → `Constraint`;

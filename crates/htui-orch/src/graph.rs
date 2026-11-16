@@ -15,13 +15,14 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::{Mutex, OnceLock, PoisonError};
 
 use htui_core::model::{
-    Agent, AgentBox, AgentId, Attachment, Binding, BindingChange, BindingKey, BindingRef, BoundMcp,
-    BoundSkill, BoxId, CapError, EdgeId, Gate, GraphBody, GraphSnapshot, Isolation, Item, ItemId,
-    ItemPatch, McpPick, NewStepGraph, NodeBody, PhaseAgent, PhaseId, PhasePart, Project,
-    ProjectCaps, ProjectId, ProjectSettings, PromptTemplate, RepoId, ResolveScope, ResolvedGraph,
-    ResolvedPhase, RunMode, RuntimeChanges, SnapshotCandidate, SnapshotGraph, SnapshotJudge,
-    SnapshotMcpServer, SnapshotPersona, SnapshotPhase, SnapshotSettings, SnapshotTemplate,
-    SnapshotToolbox, StepGraph, StepGraphEdge, StepGraphId, StepGraphPhase,
+    Agent, AgentBox, AgentId, Attachment, Binding, BindingChange, BindingKey, BindingKind,
+    BindingRef, BoundCommand, BoundEnvPreset, BoundMcp, BoundSkill, BoxId, CapError, EdgeId, Gate,
+    GraphBody, GraphSnapshot, Isolation, Item, ItemId, ItemPatch, McpPick, NewStepGraph, NodeBody,
+    PhaseAgent, PhaseId, PhasePart, Project, ProjectCaps, ProjectId, ProjectSettings,
+    PromptTemplate, RepoId, ResolveScope, ResolvedGraph, ResolvedPhase, RunMode, RuntimeChanges,
+    SnapshotCandidate, SnapshotGraph, SnapshotJudge, SnapshotMcpServer, SnapshotPersona,
+    SnapshotPhase, SnapshotSettings, SnapshotTemplate, SnapshotToolbox, StepGraph, StepGraphEdge,
+    StepGraphId, StepGraphPhase,
 };
 use htui_core::model::{
     EdgeKind, GraphScope, ItemFilter, NodeRole, PLAN_SUFFIX, Scope, SnapshotDivide, SnapshotEdge,
@@ -144,6 +145,22 @@ pub trait GraphSource: Sync {
     /// # Errors
     /// The backend's own failures.
     async fn bound_mcp_servers(&self, scope: ResolveScope) -> Result<Vec<BoundMcp>>;
+
+    /// One step's commands (MOD-127 M3 D6): the attachments that apply in `scope`, resolved
+    /// most-specific-wins by `htui_core::model::resolve_commands` and ordered by name bytes. An
+    /// `off` winner is **included**, inactive: the step record shows it.
+    ///
+    /// # Errors
+    /// The backend's own failures.
+    async fn bound_commands(&self, scope: ResolveScope) -> Result<Vec<BoundCommand>>;
+
+    /// One step's env presets (MOD-127 M3 D6): the attachments that apply in `scope`, resolved
+    /// per preset by `htui_core::model::resolve_env_presets` and ordered by name bytes. An `off`
+    /// winner is **included**, inactive. The key-level merge is the launch's (D7).
+    ///
+    /// # Errors
+    /// The backend's own failures.
+    async fn bound_env_presets(&self, scope: ResolveScope) -> Result<Vec<BoundEnvPreset>>;
 
     /// `R-ORCH-10`'s read (MOD-7 milestone 3, D75): the entries of `item.required_tags` that
     /// `box_id` has neither probed nor declared (`box.probed_tags ∪ box.declared_tags`), compared
@@ -1627,18 +1644,40 @@ pub async fn override_graph<S: WriteStore, G: GraphSource>(
     // (M3 D1). A server attachment is copied like a skill's, under its own kind, so a
     // phase-level server attachment follows the phase into the clone (the plan had it left behind:
     // a clone that dropped it would run its phase without a server the source's did); a target
-    // found in neither table is the `NotFound` the writer would answer.
+    // found in neither table is the `NotFound` the writer would answer. Commands and env presets
+    // (M3 D5) are copied the same way; their tables are read only when a row names one.
     let mut copies: Vec<(Binding, BindingRef)> = Vec::new();
     let mut skills = Vec::new();
     if !phase_rows.is_empty() {
         skills = store.skills().await?;
         let servers = store.mcp_servers().await?;
+        let names_kind = |kind: BindingKind| {
+            phase_rows
+                .iter()
+                .any(|binding| binding.target.kind() == kind)
+        };
+        let commands = if names_kind(BindingKind::Command) {
+            store.commands().await?
+        } else {
+            Vec::new()
+        };
+        let presets = if names_kind(BindingKind::EnvPreset) {
+            store.env_presets().await?
+        } else {
+            Vec::new()
+        };
         for binding in phase_rows {
             let target = binding.target;
             let exists = match target {
                 BindingRef::Skill(skill_id) => skills.iter().any(|skill| skill.id == skill_id),
                 BindingRef::McpServer(server_id) => {
                     servers.iter().any(|server| server.id == server_id)
+                }
+                BindingRef::Command(command_id) => {
+                    commands.iter().any(|command| command.id == command_id)
+                }
+                BindingRef::EnvPreset(preset_id) => {
+                    presets.iter().any(|preset| preset.id == preset_id)
                 }
             };
             if !exists {
@@ -1663,8 +1702,8 @@ pub async fn override_graph<S: WriteStore, G: GraphSource>(
             .await?
             .map_or_else(|| item.project_id.to_string(), |project| project.slug);
         for (binding, target) in &copies {
-            // A server has no name to quote in a pin sentence and no versions: its chain
-            // refuses a pin whole, whatever this says.
+            // A server, command or env preset has no name to quote in a pin sentence and no
+            // versions: its chain refuses a pin whole, whatever this says.
             let (skill_name, versions): (&str, Vec<i32>) = match *target {
                 BindingRef::Skill(skill_id) => (
                     skills
@@ -1678,7 +1717,9 @@ pub async fn override_graph<S: WriteStore, G: GraphSource>(
                         .map(|version| version.version)
                         .collect(),
                 ),
-                BindingRef::McpServer(_) => ("", Vec::new()),
+                BindingRef::McpServer(_) | BindingRef::Command(_) | BindingRef::EnvPreset(_) => {
+                    ("", Vec::new())
+                }
             };
             // The copy's key names the cloned phase, which is minted only once the clone is
             // written. The key here names the source phase instead, and `phase_project` is the
@@ -2415,13 +2456,13 @@ mod tests {
     use serde_json::json;
 
     use super::{
-        Agent, AgentBox, AgentId, BTreeMap, BindingRef, BoundMcp, BoundSkill, BoxId, CasOutcome,
-        GraphSnapshot, GraphSource, Isolation, Item, ItemId, NotRunnable, PhaseAgent, PhaseId,
-        PhasePart, ProjectId, PromptTemplate, ResolveError, Resolved, ResolvedGraph, Result,
-        RunBounds, RunMode, SnapshotTemplate, StepGraph, StepGraphId, StepGraphPhase, Value,
-        WriteStore, effective_gate, expand_divide, first_decode_failure, override_graph,
-        project_settings, read_graph, resolve, resolve_with, run_bounds, snapshot_walk_refusal,
-        topology_v2,
+        Agent, AgentBox, AgentId, BTreeMap, BindingRef, BoundCommand, BoundEnvPreset, BoundMcp,
+        BoundSkill, BoxId, CasOutcome, GraphSnapshot, GraphSource, Isolation, Item, ItemId,
+        NotRunnable, PhaseAgent, PhaseId, PhasePart, ProjectId, PromptTemplate, ResolveError,
+        Resolved, ResolvedGraph, Result, RunBounds, RunMode, SnapshotTemplate, StepGraph,
+        StepGraphId, StepGraphPhase, Value, WriteStore, effective_gate, expand_divide,
+        first_decode_failure, override_graph, project_settings, read_graph, resolve, resolve_with,
+        run_bounds, snapshot_walk_refusal, topology_v2,
     };
 
     /// CLEAN-11: a malformed document is first for its `(project, updated_at)` and not again; an
@@ -2671,6 +2712,14 @@ question and not a test fix. Decide the version bump first, then paste the new d
                 ));
             }
             self.store.bound_mcp_servers(scope).await
+        }
+
+        async fn bound_commands(&self, scope: ResolveScope) -> Result<Vec<BoundCommand>> {
+            self.store.bound_commands(scope).await
+        }
+
+        async fn bound_env_presets(&self, scope: ResolveScope) -> Result<Vec<BoundEnvPreset>> {
+            self.store.bound_env_presets(scope).await
         }
 
         async fn missing_tags(&self, item: ItemId, box_id: BoxId) -> Result<Vec<String>> {
