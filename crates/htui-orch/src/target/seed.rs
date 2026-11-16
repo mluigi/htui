@@ -16,6 +16,7 @@
 //! [`PrepareRefusal::Occupied`]. The quarantine file, private to this user, is removed on every
 //! exit.
 //! Registering the clone in the store is M2's; making step worktrees in it is MOD-44's (D3).
+//! [`clear_unfinished`] removes what an interrupted seed left under [`RUNS_DIR`] (M2 P7).
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -35,6 +36,10 @@ pub const PUSH_REFUSED: &str = "no-push-from-htui-target";
 
 /// The target-side config key naming the base a clone was seeded from; written last.
 const SEEDED_BASE_KEY: &str = "htui.seededBase";
+
+/// The directory, relative to a target's run root, every M2 clone lies under
+/// (`htui-runs/<run>/<repo>`, MOD-132 M2 P4): the only place [`clear_unfinished`] removes from.
+pub const RUNS_DIR: &str = "htui-runs";
 
 /// What [`seed`] is asked to make.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -181,6 +186,29 @@ pub fn unexpected_seed_bundle(repo: &Path, base_ref: &str) -> String {
     )
 }
 
+/// [`clear_unfinished`] was asked to clear a directory that does not lie under [`RUNS_DIR`].
+#[must_use]
+pub fn not_under_runs(dir: &str) -> String {
+    format!(
+        "the target directory {dir:?} does not lie under {RUNS_DIR}/, so htui does not clear it"
+    )
+}
+
+/// [`clear_unfinished`] found the `htui.seededBase` marker: a finished clone is never cleared.
+#[must_use]
+pub fn seeded_not_cleared(dir: &str, base: &str) -> String {
+    format!("the target directory {dir} holds a clone htui seeded at {base}; it is not cleared")
+}
+
+/// `rm` of an unfinished seed failed on the target; `stderr` is the target's, so it is escaped.
+#[must_use]
+pub fn clear_failed(dir: &str, stderr: &str) -> String {
+    format!(
+        "the unfinished seed in {dir} on the target could not be removed: {}",
+        escape_controls(stderr)
+    )
+}
+
 /// The host of a `remote_url` that carries a credential, or `None` for one that carries none:
 /// a password in any scheme's userinfo (`scheme://user:pass@host`), or any userinfo in an
 /// http(s) URL (`https://token@host`). An ssh user without a password (`ssh://git@host/path`,
@@ -198,8 +226,8 @@ pub fn credential_host(url: &str) -> Option<String> {
 /// (plan P5).
 ///
 /// A directory a seed was interrupted in (no `htui.seededBase` marker yet) is
-/// [`PrepareRefusal::Occupied`] from then on, until the caller clears it (M2's cleanup): a seed
-/// never writes over a directory it cannot prove it made.
+/// [`PrepareRefusal::Occupied`] from then on, until the caller clears it with
+/// [`clear_unfinished`] (M2 P7): a seed never writes over a directory it cannot prove it made.
 ///
 /// # Errors
 /// [`PrepareRefusal::Git`] for a bad request or a failing verb on this box,
@@ -286,6 +314,63 @@ pub async fn seed(
         base,
         reused: false,
     })
+}
+
+/// Removes the directory an interrupted [`seed`] left behind (MOD-132 M2 P7): one with no
+/// `htui.seededBase` marker, which [`seed`] refuses as [`PrepareRefusal::Occupied`] from then on.
+///
+/// `dir` must lie under [`RUNS_DIR`] (`htui-runs/<name>…`, every component a plain name), the
+/// directory htui names its clones in, so nothing a person keeps on the target is reached. The
+/// marker is read as [`seed`] reads it; a directory that carries one is a finished clone and is
+/// never cleared. Then `rm -rf -- <dir>` runs through `channel`; an absent directory is nothing
+/// to clear and succeeds.
+///
+/// # Errors
+/// [`PrepareRefusal::Git`] with [`IsolateError::Refused`] for a `dir` outside [`RUNS_DIR`]
+/// ([`not_under_runs`]), a marked clone ([`seeded_not_cleared`]) or a failed `rm`
+/// ([`clear_failed`]); [`PrepareRefusal::Channel`] when the target cannot run a command.
+pub async fn clear_unfinished(
+    channel: &dyn TargetChannel,
+    dir: &str,
+) -> Result<(), PrepareRefusal> {
+    if !under_runs(dir) {
+        return Err(IsolateError::Refused(not_under_runs(dir)).into());
+    }
+    let target = Target { channel, dir };
+    let marker = target.marker().await?;
+    if marker.ok() {
+        return Err(IsolateError::Refused(seeded_not_cleared(dir, marker.stdout.trim())).into());
+    }
+    let removed = target
+        .exec(
+            "rm",
+            vec![
+                "rm".to_owned(),
+                "-rf".to_owned(),
+                "--".to_owned(),
+                dir.to_owned(),
+            ],
+            StdinFrom::Null,
+            VERB_TIMEOUT,
+        )
+        .await?;
+    if !removed.ok() {
+        return Err(IsolateError::Refused(clear_failed(dir, &last_stderr_line(&removed))).into());
+    }
+    Ok(())
+}
+
+/// Whether `dir` is `htui-runs/<name>[/<name>…]`, each `<name>` a plain component (not empty,
+/// `.` or `..`).
+fn under_runs(dir: &str) -> bool {
+    let mut parts = dir.split('/');
+    parts.next() == Some(RUNS_DIR) && {
+        let rest: Vec<&str> = parts.collect();
+        !rest.is_empty()
+            && rest
+                .iter()
+                .all(|part| !part.is_empty() && *part != "." && *part != "..")
+    }
 }
 
 /// Makes the seed bundle readable by this user only (`0600`) before the channel reads it.
@@ -378,21 +463,7 @@ impl Target<'_> {
     /// any listing is occupied (a plain file lists itself), and a non-zero exit is taken as
     /// absent, for `git init` to create, or to fail on with its own sentence.
     async fn probe(&self, base: &str, full_branch: &str) -> Result<Option<Seeded>, PrepareRefusal> {
-        let marker = self
-            .exec(
-                "config",
-                vec![
-                    "git".to_owned(),
-                    format!("--git-dir={}/.git", self.dir),
-                    "config".to_owned(),
-                    "--local".to_owned(),
-                    "--get".to_owned(),
-                    SEEDED_BASE_KEY.to_owned(),
-                ],
-                StdinFrom::Null,
-                VERB_TIMEOUT,
-            )
-            .await?;
+        let marker = self.marker().await?;
         match marker.code {
             Some(0) => {
                 let seeded = marker.stdout.trim();
@@ -444,6 +515,26 @@ impl Target<'_> {
             });
         }
         Ok(None)
+    }
+
+    /// `git --git-dir=<dir>/.git config --local --get htui.seededBase`: exit 0 with the base on
+    /// stdout for a marked clone, 1 for a repository without the marker, other codes for no
+    /// repository at all.
+    async fn marker(&self) -> Result<ExecOutput, ChannelError> {
+        self.exec(
+            "config",
+            vec![
+                "git".to_owned(),
+                format!("--git-dir={}/.git", self.dir),
+                "config".to_owned(),
+                "--local".to_owned(),
+                "--get".to_owned(),
+                SEEDED_BASE_KEY.to_owned(),
+            ],
+            StdinFrom::Null,
+            VERB_TIMEOUT,
+        )
+        .await
     }
 
     /// Whether the clone holds `full_ref`: `rev-parse --verify --quiet` exits 0. Exit 1 is no;

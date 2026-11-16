@@ -6,8 +6,12 @@
 //! it (P6). The verbs the seed and the collect are built from — `bundle create`, `bundle verify`,
 //! `index-pack`, the connectivity and object-kind checks and the object quarantine — are
 //! [`crate::isolate::git`]'s, beside the crate's other git verbs.
+//!
+//! M2 adds [`ops`], the seam the engine prepares and collects a driven run through:
+//! [`ops::TargetOps`], with [`ops::ChannelTargets`] as its real implementation.
 
 pub mod bundle;
 pub mod collect;
+pub mod ops;
 pub mod seed;
 mod util;
