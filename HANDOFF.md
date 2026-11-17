@@ -577,6 +577,35 @@ items it follows are done.
   demotion, still held back when suspect); a "why is this here" view. The re-validation turn can reuse MOD-164's
   capture step and write path (done, `docs/decisions/mod/mod-164.md`; usage counters `shown_*` on
   `memory_entry`). "Must" (`R-ENT-13`, 2026-10-20).
+  **Phase 1 landed (hr/MOD-166, 2026-11-18):** M1, freshness facts and sweep
+  (PRD `.claude/prds/mod-166-memory-freshness.prd.md`, plan `.claude/plans/mod-166-m1-freshness.plan.md`).
+  - **Schema:** migration `0046_memory_freshness` adds to `memory_entry`:
+    - the trusted and `person_touched` flags;
+    - the suspicion (reason `pin` / `requirement` / `usage`, and since when);
+    - a path pin (repo, commit, up to 5 paths, the writing box);
+    - requirement stamps;
+    - a demotion baseline, backfilled to the counters at deploy.
+    A sweep-written revision has no author.
+  - **Capture:** the turn may name paths and requirement keys. Code keeps the paths that exist at the run's
+    newest commit, pinning the repo that keeps the most of them, and the keys the item cites; stamps come
+    from rows.
+  - **Freshness:** a pure judge (`htui-core/src/freshness.rs`), and an hourly arm of the worker runtime's
+    `sweep_once` (`htui-orch/src/freshness.rs`). The arm flags stale pins (three-dot diff against the
+    local default branch; a missing commit counts only on the pin's box), moved requirements, and demoted
+    usage (at least 5 shown, at least 60% failed since the baseline).
+  - **Auto-retire:** unresolved run entries retire after `memory_suspect_retire_days` (default 14, app and
+    project rungs). Entries a person wrote, touched or trusted never do.
+  - **Fixed MOD-164 hazard:** the person-held test was `version > 1`; it now reads `person_touched`.
+  - **Store verbs:** `flag_memory_suspect`, `auto_retire_memory`, `reconfirm_memory_entry` (the person's
+    form; M2 needs a model variant that leaves `person_touched`) and `set_memory_trusted`.
+  - **Commits:** `0fce5705`..`18545d9d`. Reviewed by `rust-reviewer` (two areas, one High), then fix round
+    F1/F2.
+  - **Owed on the host:** the merged-tree Postgres gate, and
+    `cache::the_spawned_refresher_passes_and_follows_the_scope`, red in both sandbox gates (known load
+    flake, no `cache/` change).
+  - **Deferred low:** the tie half of `a_capture_pins_the_repo_that_keeps_the_most_paths` does not tell
+    primary-first from id order.
+  - **Next:** M2 (re-validation turn at run end), then M3 (Memory pane visibility).
 - [ ] **MOD-167 - Memory in Qdrant: point type and near-duplicate candidates** (from ANA-38,
   `docs/ANA-38.md` §7.2 P5; reconciled with ANA-37 on 2026-10-20). `R-STO-8`, `R-ENT-13`, `R-NF-2`. A
   memory point type (active entries; scope, kind and state in the payload; rebuilt when `version`

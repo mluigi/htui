@@ -7,6 +7,7 @@
 **Blueprint**: `.claude/plans/mod-166-m1-freshness.blueprint.md` (`code-architect`, D1-D9). The blueprint's
 D-sections are the design; this plan records the gate answers, the amendments and the task split.
 **Status**: fact-checked (68 claims, 10 SQL probes; amended A1-A6).
+**Outcome (2026-11-18)**: built (T1-T6, `0fce5705`..`1260e3a5`); `rust-reviewer` in two areas (1 High, 5 Medium, 20 Low), all applied in fix round F1/F2 (`badd181a`..`18545d9d`) except one deferred low (tie test in `a_capture_pins_the_repo_that_keeps_the_most_paths`). Gate: green except the known `cache::the_spawned_refresher_passes_and_follows_the_scope` load flake (owed on the host).
 
 ## Summary
 Memory entries gain requirement stamps, an optional path pin (repo, commit, up to 5 paths, the box that
