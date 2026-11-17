@@ -113,6 +113,16 @@ pub(super) fn pair(key: &str, value: &EnvValue) -> String {
     format!("{key}={}", quote_word(&value))
 }
 
+/// Entries one per line, as the env presets' form holds them (MOD-127 M3 D12): [`parse_pairs`]
+/// reads them back, a line break separating as a space does.
+pub(super) fn pair_lines(entries: &[(String, EnvValue)]) -> String {
+    entries
+        .iter()
+        .map(|(key, value)| pair(key, value))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// Entries as one line.
 pub(super) fn pairs(entries: &[(String, EnvValue)]) -> String {
     entries
@@ -165,10 +175,17 @@ mod tests {
             line,
             "LOG=info KEY=@DOCS_API_KEY MAIL=@@home NOTE=\"a b\" EMPTY=\"\""
         );
-        assert_eq!(parse_pairs(&line), Ok(entries));
+        assert_eq!(parse_pairs(&line), Ok(entries.clone()));
         assert!(parse_pairs("NOEQUALS").is_err());
         assert!(parse_pairs("=x").is_err());
         assert!(parse_pairs("K=@").is_err());
+        // MOD-127 M3 T11: one per line reads back the same.
+        let lines = pair_lines(&entries);
+        assert_eq!(
+            lines,
+            "LOG=info\nKEY=@DOCS_API_KEY\nMAIL=@@home\nNOTE=\"a b\"\nEMPTY=\"\""
+        );
+        assert_eq!(parse_pairs(&lines), Ok(entries));
     }
 
     /// MOD-127 M2 R3: a parse error names the entry's place and, at most, its key; the typed

@@ -3,7 +3,7 @@ source: crates/htui/tests/it/skills.rs
 expression: frame
 ---
 Graphics   ¹Workspaces  ²Backlog  ³Skills  ⁴Requirements  ⁵Settings  ⁶Chat      0 waiting ·  ?  keys
-╭──────‹ MCP servers  Commands ╮╭─ /build ─────────────────────────────────────────────────────────╮
+╭──────‹ Commands  Env presets ╮╭─ /build ─────────────────────────────────────────────────────────╮
 │▌  build                      ││the build routine                                                 │
 │   review                     ││                                                                  │
 │                              ││Run the build routine.                                            │

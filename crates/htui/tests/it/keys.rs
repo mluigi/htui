@@ -486,23 +486,31 @@ async fn ctrl_l_and_ctrl_h_do_not_switch_skills_views() {
 }
 
 /// MOD-127 M2 R3: the back half of the switch is `skills.prev_view` (`h`, `[`, `shift-left`),
-/// and it wraps over the views (four since MOD-127 M3 T10): from the Library it reaches the
-/// Commands, from there the MCP servers, Templates, then the Library again; the forward keys
-/// retrace it.
+/// and it wraps over the views (five since MOD-127 M3 T11): from the Library it reaches the
+/// Env presets, from there the Commands, the MCP servers, Templates, then the Library again; the
+/// forward keys retrace it.
 #[tokio::test]
-async fn prev_view_goes_back_and_wraps_over_four_views() {
+async fn prev_view_goes_back_and_wraps_over_five_views() {
     let mut harness = Harness::demo().with_tab(Box::new(SkillsTab::new()));
     harness.drive_to_end().await;
     let on_library = |frame: &str| frame.contains("I import");
     let on_servers = |frame: &str| frame.contains("no MCP servers");
     let on_commands = |frame: &str| frame.contains("no commands");
+    let on_presets = |frame: &str| frame.contains("no env presets");
     for (forward, back) in [("l", "h"), ("]", "["), ("shift-right", "shift-left")] {
         harness.key(back);
         harness.drive_to_end().await;
         let frame = harness.render();
         assert!(
+            on_presets(&frame),
+            "`{back}` wrapped to the env presets: {frame}"
+        );
+        harness.key(back);
+        harness.drive_to_end().await;
+        let frame = harness.render();
+        assert!(
             on_commands(&frame),
-            "`{back}` wrapped to the commands: {frame}"
+            "`{back}` went on to the commands: {frame}"
         );
         harness.key(back);
         harness.drive_to_end().await;

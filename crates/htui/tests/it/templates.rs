@@ -1101,7 +1101,7 @@ async fn a_templates_switch_view_rebind_is_templates_only() {
     }
     // MOD-127 M2 T8, R3: the switch is forward only (`skills.prev_view` is its own act), so
     // `F6` leaves Templates for the MCP servers view, where it is no switch; `l` goes on to the
-    // Commands view (M3 T10), then the Library.
+    // Commands view (M3 T10), the Env presets view (M3 T11), then the Library.
     harness.key("f6");
     harness.settle().await;
     let frame = harness.render();
@@ -1122,6 +1122,13 @@ async fn a_templates_switch_view_rebind_is_templates_only() {
     assert!(
         frame.contains("no commands"),
         "`l` goes on to the Commands: {frame}"
+    );
+    harness.key("l");
+    harness.settle().await;
+    let frame = harness.render();
+    assert!(
+        frame.contains("no env presets"),
+        "`l` goes on to the Env presets: {frame}"
     );
     harness.key("l");
     harness.settle().await;
