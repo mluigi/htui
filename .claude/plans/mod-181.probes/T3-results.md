@@ -9,6 +9,16 @@ tracked or untracked. The Q6 scratch daemons ran under their own `HOME` (own soc
 config) and the driver killed each one after checking that its `/proc/<pid>/environ` held the
 scratch `HOME`.
 
+Re-running, on the host in particular (fix round R1). `gortex mcp` starts a detached daemon when
+none answers, so `q6`, `q6x` and `q7` need the user's daemon already running: before every
+`gortex mcp` (and `gortex repos`) meant for it, the driver checks that the pid file names a live
+`gortex daemon` and that its socket accepts a connection, and otherwise stops with
+`RealDaemonMissing: …`. It never starts the daemon itself. It keeps the `GORTEX_DAEMON_*`
+variables that locate the daemon and strips every other `GORTEX_*` (`GORTEX_TOOLS` overrides
+`--tools`). Checked under a scratch `HOME` with no daemon: each group stops with
+`RealDaemonMissing` by name, and no process starts. `--agy` picks the agy binary (default: `agy` on
+`PATH`, else the mise 1.5.10 install).
+
 ## Q6: does Gortex's `ask` call an LLM (`R-ID-6`)?
 
 **Verdict: it calls an LLM only when one is configured.** On this machine no provider is
@@ -32,20 +42,30 @@ signed-in `claude` (on PATH here) and spend the user's subscription.
 |---|---|---|---|
 | q6_tools_default | `gortex mcp`, cwd = repo | 21 facade tools; `ask` **listed** | the facade `ask` is published even with no provider (the guide's "if `ask` isn't in tools/list, no provider could construct" applies to the legacy tool only) |
 | q6_tools_full | `--tools full` | 183 legacy tools, **no** `ask` | the legacy `ask` is registered only when a provider builds |
-| q6_ask_a_configured | `ask {question:"where is isolation_meta defined?"}` as configured, while sampling the TCP sockets of the `gortex mcp` pid and daemon pid 40 every 100 ms, and reading `/tmp/gortex/daemon.out` from before the call | `isError:true`, `{"error_code":"invalid_argument","message":"ask.research is unavailable in this server configuration","data":{"facade":"ask","legacy_tool":"ask","operation":"research"}}` in 3 ms. 0 non-loopback sockets in 5 samples. 0 provider/LLM lines in the daemon log | no LLM call; fails closed |
+| q6_ask_a_configured | `ask {question:"where is isolation_meta defined?"}` as configured, while sampling the TCP sockets of the `gortex mcp` pid and daemon pid 40 every 100 ms, and reading the daemon's log (`/tmp/gortex/daemon.out` in the sandbox) from before the call | `isError:true`, `{"error_code":"invalid_argument","message":"ask.research is unavailable in this server configuration","data":{"facade":"ask","legacy_tool":"ask","operation":"research"}}` in 3 ms. 0 non-loopback sockets in 5 samples. 0 provider/LLM lines in the daemon log | no LLM call; fails closed. The socket sampling is weak evidence here: 5 samples 100 ms apart, and the whole call lasted 3 ms, so a connection that short could fall between two samples. The verdict rests on the error text and the absent provider log lines |
 | q6_ask_b_poisoned | as (a), plus `HTTPS_PROXY`/`HTTP_PROXY`/`ALL_PROXY=http://127.0.0.1:9` and every `*_API_KEY` unset (`unshare -rn` is not permitted in the sandbox, as the brief said) | the same error, byte for byte, in 2 ms | same as (a): nothing degrades because nothing is called |
 | q6_ask_c_env_on_proxy | `GORTEX_LLM_PROVIDER=anthropic`, `GORTEX_LLM_MODEL=claude-haiku` and a fake `ANTHROPIC_API_KEY` on the `gortex mcp` process (proxy poisoned) | the same "unavailable" error | the stdio process only proxies (`[gortex mcp] proxying to daemon`). The **daemon's** config and environment decide the provider, not the spawn's environment |
 | q6_scratch_none | scratch-`HOME` daemon (auto-started by `gortex mcp`), config `repos:` only | the same "unavailable" error | the default provider (`local`) does not build here |
-| q6_scratch_ollama_stub | scratch daemon with `llm: {provider: ollama, ollama: {model: mod181-stub, host: http://127.0.0.1:18181}}`. A loopback stub logs every request | the stub received `POST /api/chat` with `{"model":"mod181-stub","stream":false,"format":…,"options":{"num_ctx":2048,"num_predict":512}}`, system prompt `You are a tool-using agent. On each turn, emit ONE JSON object: {"tool": …}` (tools `final_answer`, `get_callers`, `search_symbols`, …) and the user message `where is isolation_meta defined?`. The reply names `"model":"mod181-stub"` | **calls the LLM** when configured. (The stub's reply was not in the agent's grammar, so the step failed `missing "tool"`, as expected) |
+| q6_scratch_ollama_stub | scratch daemon with `llm: {provider: ollama, ollama: {model: mod181-stub, host: http://127.0.0.1:18181}}` (since R1 the stub takes a free port). A loopback stub logs every request | the stub received `POST /api/chat` with `{"model":"mod181-stub","stream":false,"format":…,"options":{"num_ctx":2048,"num_predict":512}}`, system prompt `You are a tool-using agent. On each turn, emit ONE JSON object: {"tool": …}` (tools `final_answer`, `get_callers`, `search_symbols`, …) and the user message `where is isolation_meta defined?`. The reply names `"model":"mod181-stub"` | **calls the LLM** when configured. (The stub's reply was not in the agent's grammar, so the step failed `missing "tool"`, as expected) |
 | q6_scratch_ollama_dead | as above, `host: http://127.0.0.1:9` | reply `{"answer":"","steps":0,"error":"step 0 generate: ollama: request failed: Post \"http://127.0.0.1:9/api/chat\": dial tcp 127.0.0.1:9: connect: connection refused","model":"mod181-stub",…}`, `isError` **absent** | fails closed in content (no answer) but returns a success-shaped result. htui cannot rely on `isError` |
 
 What would enable an LLM: `llm.provider` (plus that provider's model or key) in
 `~/.gortex/config.yaml` or the tracked repo's own `.gortex.yaml`, or `GORTEX_LLM_PROVIDER` in the
 **daemon's** environment. A repo can turn `ask` on through its committed `.gortex.yaml`, so htui
 should not count on "no provider" holding. `search_symbols` also has an `assist` mode (default
-`auto`), which uses the same provider to expand natural-language queries. With a provider
-configured, `search_symbols` can therefore call the LLM too, and `readonly` publishes it
-(`assist:"off"` is the per-call opt-out).
+`auto`), which uses the same provider to expand natural-language queries. **Documented, not
+probed:** the source is the `assist` property of `search_symbols`'s input schema in `tools/list`
+under `--tools readonly` (`q6_tools_readonly.json`): "LLM assist mode: "auto" (default — engages on
+natural-language queries, skips identifier lookups) … Requires an LLM provider configured via
+`llm.provider` … behaves as "off" when none is available". By that text, with a provider
+configured, `search_symbols` can call the LLM too, and `readonly` publishes it (`assist:"off"` is
+the per-call opt-out). No probe called it with a provider.
+
+The driver finds the daemon's log through the daemon's own open files (its stdout and stderr, and
+any open `*.log`/`*.out`), then `GORTEX_DAEMON_LOGFILE` and `~/.gortex/cache/daemon.log`. Each
+case JSON records `log_found` and `daemon_sampled`, and the summary line says
+`log_found:false` instead of "provider log lines 0" when no log is found, so a run where the log
+or the daemon's sockets cannot be read does not pass for no-LLM evidence.
 
 ## Q6 side result: the `--tools` presets (full name lists)
 
@@ -148,10 +168,17 @@ Side observations:
 - The daemon logs `checkout lifecycle: save config failed … writing global config to
   /home/mluigi/.gortex/config.yaml: rename …: device or resource busy` on checkout reconcile. The
   daemon **rewrites the user config** when checkouts come and go. In the sandbox that file is a
-  read-only bind mount, so the write fails harmlessly.
+  read-only bind mount, so the write fails harmlessly. **On the host the write succeeds: running
+  Q7 there rewrites `~/.gortex/config.yaml`**, and the probe worktree's checkout record may stay
+  in it after the worktree is removed. That is a side effect of Q7 on the host. The driver does
+  not edit that file.
 - `gortex mcp` **auto-starts a daemon** when none answers on `$HOME/.gortex/cache/daemon.sock`
   (`[gortex daemon] detached (pid …, log: …)`), even with `mcp.allow_embedded: true`. This
   settles ANA-39 7.4's "the sweep saw it may auto-start". `--index` is deprecated and ignored.
+  **`--proxy` does not prevent it either**, despite its help text ("require a running daemon …
+  error if unavailable"): under a scratch `HOME` with no daemon, `gortex mcp --proxy --tools
+  readonly` printed `[gortex daemon] detached (pid …)` and answered `initialize` (R1 check; that
+  scratch daemon was killed). A caller that must not start a daemon has to check for one itself.
 
 ## Q4: can a per-session `permissions.deny` reach an `agy acp` session?
 
@@ -190,10 +217,19 @@ Nothing was written to the real `~/.gemini`; every run used `HOME=/tmp/mod181/t3
 python3 -I .claude/plans/mod-181.probes/gortex_agy.py --out /tmp/mod181/host-q4 q4live
 ```
 
-It uses the real `HOME` and runs three ACP sessions with the same prompt: `read_file` on
+It uses the real `HOME`, because agy's login lives there (whether a scratch `HOME` keeps the login
+was not tried), and runs three ACP sessions with the same prompt: `read_file` on
 `/tmp/mod181/t3/denied/secret.txt`, then `grep -rn MOD181 /tmp/mod181/t3/denied` in the shell.
-The client answers every `session/request_permission` with an allow option, so a refusal can come
-only from a rule:
+The client answers every `session/request_permission` with the `allow_once` option (never
+`allow_always`, which would persist a rule into the user's agy settings; with no `allow_once` on
+offer it cancels), so a refusal can come only from a rule.
+
+What it writes under the real `~/.gemini`: the driver creates
+`~/.gemini/antigravity-cli/mod181-cli/settings.json` for case 3 and removes that directory after
+it. It refuses to start if that directory already exists. agy itself writes its own session state
+and logs (under `~/.gemini/tmp/` in the sandbox runs); the driver leaves those alone. Each case
+JSON lists every path that appeared under `~/.gemini` during the case (`gemini_new_paths`), and
+records `agy --version`.
 
 1. `q4live_baseline`: `agy acp`, no deny. Both tools must run (S6).
 2. `q4live_settings_deny`: `agy --settings '{"permissions":{"deny":["read_file(/tmp/mod181/t3/denied)","command(grep)"]}}' acp`.
@@ -210,6 +246,16 @@ whether a non-default `--cli_dir_name` keeps the login.
 
 - `git worktree list` shows only `/home/mluigi/projects/htui`, and
   `git branch --list 'htui/mod181-*'` is empty after every run.
+- Since R1, Q7 runs its idempotent cleanup **before** setup as well as after (a crashed run can
+  leave the locked worktree and the branch, and `worktree add -b` would then fail), and sets up
+  inside the `try`, so a failed setup is cleaned too. Q7 also checks first that `.gortex.yaml`'s
+  `index.exclude` lists `.claude/**` (`Q7PreconditionFailed` otherwise): the probe strings occur
+  literally in this driver and this file, and the primary control means something only while
+  they are not indexed. R1 check: with a leftover locked `htui/mod181-probe` worktree seeded at
+  `/tmp/mod181/t3/wt`, `q7 --test-bad-anchor` (a hidden flag that makes setup fail after
+  `worktree add`) removed the leftover first, failed in setup, and cleaned up again; every git
+  step returned 0, and the worktree list and branch list were clean afterwards. A normal `q7`
+  re-run then gave the same verdicts as above and left nothing behind.
 - No `gortex mcp` or `antigravity` child of the driver is left running; only the pre-existing
   daemon (pid 40) and this session's `gortex mcp` (pid 1521) remain.
 - Every scratch daemon was killed (`daemon_killed` in each `q6_scratch_*.json`).
