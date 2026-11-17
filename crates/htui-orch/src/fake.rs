@@ -215,6 +215,16 @@ pub struct FakeIsolator {
     /// MOD-166 D7: the paths [`paths_at`](Isolator::paths_at) answers missing, at any commit of
     /// any repo; every other path is held.
     missing_paths: Mutex<BTreeSet<String>>,
+    /// MOD-166 M1 F2: the paths [`paths_at`](Isolator::paths_at) answers missing in one repo
+    /// only, at any of its commits.
+    missing_paths_in: Mutex<BTreeMap<RepoId, BTreeSet<String>>>,
+    /// MOD-166 M1 F2: when set, every [`paths_at`](Isolator::paths_at) call answers
+    /// `Err(IsolateError::Git(reason))` (still recorded).
+    paths_at_error: Mutex<Option<String>>,
+    /// MOD-166 M1 F2: when set, every [`paths_at`](Isolator::paths_at) call answers these paths,
+    /// whatever it was asked (still recorded), so a case can hand the engine a pin the store
+    /// refuses.
+    paths_at_answer: Mutex<Option<Vec<String>>>,
     /// MOD-166 D7: every [`paths_at`](Isolator::paths_at) call's `(repo, commit, paths)`, in call
     /// order.
     paths_at_requests: Mutex<Vec<(RepoId, String, Vec<String>)>>,
@@ -863,6 +873,40 @@ impl FakeIsolator {
             .extend(paths.into_iter().map(Into::into));
     }
 
+    /// MOD-166 M1 F2: from now on [`paths_at`](Isolator::paths_at) answers each of `paths`
+    /// missing in `repo`, at every commit of it; other repos still hold them.
+    pub fn missing_paths_in<P: Into<String>>(
+        &self,
+        repo: RepoId,
+        paths: impl IntoIterator<Item = P>,
+    ) {
+        self.missing_paths_in
+            .lock()
+            .expect("no panic holds the fake isolator's lock")
+            .entry(repo)
+            .or_default()
+            .extend(paths.into_iter().map(Into::into));
+    }
+
+    /// MOD-166 M1 F2: from now on every [`paths_at`](Isolator::paths_at) call fails with
+    /// `IsolateError::Git(reason)`.
+    pub fn paths_at_error(&self, reason: &str) {
+        *self
+            .paths_at_error
+            .lock()
+            .expect("no panic holds the fake isolator's lock") = Some(reason.to_owned());
+    }
+
+    /// MOD-166 M1 F2: from now on every [`paths_at`](Isolator::paths_at) call answers `paths`,
+    /// whatever it was asked.
+    pub fn script_paths_at<P: Into<String>>(&self, paths: impl IntoIterator<Item = P>) {
+        *self
+            .paths_at_answer
+            .lock()
+            .expect("no panic holds the fake isolator's lock") =
+            Some(paths.into_iter().map(Into::into).collect());
+    }
+
     /// MOD-166 D7: every [`paths_at`](Isolator::paths_at) call so far, as `(repo, commit,
     /// paths)`, in call order.
     #[must_use]
@@ -1362,7 +1406,9 @@ impl Isolator for FakeIsolator {
     }
 
     /// MOD-166 D7: every path but the scripted [`missing_paths`](FakeIsolator::missing_paths),
-    /// whatever the repo and commit; the call is recorded.
+    /// whatever the repo and commit, and those [`missing_paths_in`](FakeIsolator::missing_paths_in)
+    /// names for `repo`; or the scripted [`paths_at_error`](FakeIsolator::paths_at_error) or
+    /// [`script_paths_at`](FakeIsolator::script_paths_at) answer. The call is recorded.
     fn paths_at<'a>(
         &'a self,
         repo: RepoId,
@@ -1374,13 +1420,36 @@ impl Isolator for FakeIsolator {
                 .lock()
                 .expect("no panic holds the fake isolator's lock")
                 .push((repo, commit.to_owned(), paths.to_vec()));
+            if let Some(reason) = self
+                .paths_at_error
+                .lock()
+                .expect("no panic holds the fake isolator's lock")
+                .clone()
+            {
+                return Err(IsolateError::Git(reason));
+            }
+            if let Some(answer) = self
+                .paths_at_answer
+                .lock()
+                .expect("no panic holds the fake isolator's lock")
+                .clone()
+            {
+                return Ok(answer);
+            }
             let missing = self
                 .missing_paths
                 .lock()
                 .expect("no panic holds the fake isolator's lock");
+            let missing_in = self
+                .missing_paths_in
+                .lock()
+                .expect("no panic holds the fake isolator's lock");
+            let in_repo = missing_in.get(&repo);
             Ok(paths
                 .iter()
-                .filter(|path| !missing.contains(*path))
+                .filter(|path| {
+                    !missing.contains(*path) && !in_repo.is_some_and(|set| set.contains(*path))
+                })
                 .cloned()
                 .collect())
         })
