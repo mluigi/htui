@@ -1952,6 +1952,71 @@ async fn a_refused_install_request_leaves_the_section_idle() {
     );
 }
 
+/// MOD-179 M2 R1a: `install_cancel` is shared with a Boxes code tool install, and the runtime
+/// refuses one with nothing to stop. Only a stream of this section's (`Planning`, `Running`)
+/// returns to idle on it: a refused Boxes `x` leaves an open consent and a manual pane alone.
+#[tokio::test]
+async fn a_refused_install_cancel_leaves_a_consent_or_manual_pane_open() {
+    let refused_cancel = || StoreReply::Failed {
+        request: "install_cancel",
+        message: "no install is running".to_owned(),
+    };
+
+    // Pending: the consent stays, and `y` still confirms it.
+    let bench = SectionBench::new().await;
+    let row = registry_row("declared", true);
+    let agent_id = row.agent.id;
+    let mut section = section_over(&bench, vec![row]);
+    let plan = demo_plan(agent_id, "declared", None);
+    bench.reply(
+        &mut section,
+        &StoreReply::Install(InstallFrame::Plan(Box::new(plan.clone()))),
+    );
+    let _ = bench.drained();
+    let before = render_section(&section, &bench.ctx());
+    bench.reply(&mut section, &refused_cancel());
+    assert_eq!(render_section(&section, &bench.ctx()), before);
+    assert_eq!(bench.key(&mut section, "y"), Handled::Consumed);
+    assert!(
+        matches!(
+            &bench.drained()[..],
+            [Action::Store(StoreRequest::InstallConfirm { .. })]
+        ),
+        "the consent survived the refusal"
+    );
+
+    // Manual: the steps stay on screen.
+    bench.reply(
+        &mut section,
+        &StoreReply::Install(InstallFrame::Failed {
+            message: "the registry could not be reached".to_owned(),
+            manual: Some(Box::new(plan.manual_steps("http://127.0.0.1:1"))),
+        }),
+    );
+    let before = render_section(&section, &bench.ctx());
+    assert!(
+        before.contains("the registry could not be reached"),
+        "{before}"
+    );
+    bench.reply(&mut section, &refused_cancel());
+    assert_eq!(render_section(&section, &bench.ctx()), before);
+
+    // Planning: this section's own pre-flight is what the refusal ends.
+    let bench = SectionBench::new().await;
+    let mut section = section_over(&bench, vec![registry_row("declared", true)]);
+    bench.key(&mut section, "i");
+    let _ = bench.drained();
+    bench.reply(&mut section, &refused_cancel());
+    bench.key(&mut section, "i");
+    assert!(
+        matches!(
+            &bench.drained()[..],
+            [Action::Store(StoreRequest::InstallPlan { .. })]
+        ),
+        "a refused cancel of a pre-flight leaves the section idle"
+    );
+}
+
 /// One manifest record, for an outcome a test hands the section.
 fn demo_record() -> InstallRecord {
     InstallRecord {

@@ -1011,13 +1011,22 @@ impl SettingsSection for AgentsSection {
             StoreReply::Failed { request, .. } if *request == "probe_agents" => {
                 self.probing = false;
             }
-            // The same, for the three install requests: a refusal is one sentence the shell owns,
-            // and all this section owes is a state a second `i` can start from.
+            // The same, for the install requests: a refusal is one sentence the shell owns, and
+            // all this section owes is a state a second `i` can start from.
             StoreReply::Failed { request, .. }
-                if matches!(
-                    *request,
-                    "install_plan" | "install_confirm" | "install_cancel"
-                ) =>
+                if matches!(*request, "install_plan" | "install_confirm") =>
+            {
+                self.install = InstallState::Idle;
+            }
+            // A cancel with nothing left to stop. Boxes' code tool install shares the name
+            // (MOD-179 M2 R1a), so only a stream of this section's ends on it: a refused Boxes
+            // cancel leaves an open consent or manual pane alone.
+            StoreReply::Failed { request, .. }
+                if *request == "install_cancel"
+                    && matches!(
+                        self.install,
+                        InstallState::Planning { .. } | InstallState::Running { .. }
+                    ) =>
             {
                 self.install = InstallState::Idle;
             }
