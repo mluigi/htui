@@ -985,7 +985,10 @@ impl McpView {
                 self.notice = Some(Notice::Error(sentence));
             }
             // A skill's write: this view holds none.
-            StaleWhat::Skill(_) | StaleWhat::Version(_) => {}
+            StaleWhat::Skill(_)
+            | StaleWhat::Version(_)
+            | StaleWhat::Command(_)
+            | StaleWhat::EnvPreset(_) => {}
         }
     }
 
@@ -1597,6 +1600,8 @@ mod tests {
         Box::new(SkillsSnapshot {
             skills: Vec::new(),
             mcp_servers: Vec::new(),
+            commands: Vec::new(),
+            env_presets: Vec::new(),
             global: Vec::new(),
             workspaces: Vec::new(),
             projects: Vec::new(),

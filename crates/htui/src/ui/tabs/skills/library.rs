@@ -1694,8 +1694,9 @@ impl LibraryView {
                 (Some(_), _) => {}
                 (None, _) => self.gone(),
             },
-            // The MCP servers view's write (MOD-127 M2 T8); no Skills editor holds one.
-            StaleWhat::McpServer(_) => {}
+            // The MCP servers, Commands and Env presets views' writes (MOD-127 M2 T8, M3); no
+            // Skills editor holds one.
+            StaleWhat::McpServer(_) | StaleWhat::Command(_) | StaleWhat::EnvPreset(_) => {}
             StaleWhat::Binding(_) => {
                 if let Some(pane) = &mut self.attach {
                     pane.on_stale(snapshot);
@@ -2346,6 +2347,8 @@ mod tests {
         Box::new(SkillsSnapshot {
             skills: Vec::new(),
             mcp_servers: Vec::new(),
+            commands: Vec::new(),
+            env_presets: Vec::new(),
             global: Vec::new(),
             workspaces: Vec::new(),
             projects: Vec::new(),
@@ -4110,6 +4113,8 @@ mod tests {
             snapshot: Some(SkillsSnapshot {
                 mcp_servers: Vec::new(),
                 skills: Vec::new(),
+                commands: Vec::new(),
+                env_presets: Vec::new(),
                 global: Vec::new(),
                 workspaces: Vec::new(),
                 projects: Vec::new(),
@@ -4291,6 +4296,8 @@ mod tests {
             snapshot: Some(SkillsSnapshot {
                 mcp_servers: Vec::new(),
                 skills: Vec::new(),
+                commands: Vec::new(),
+                env_presets: Vec::new(),
                 global: Vec::new(),
                 workspaces: Vec::new(),
                 projects: Vec::new(),

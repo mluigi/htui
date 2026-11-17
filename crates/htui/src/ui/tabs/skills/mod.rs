@@ -93,6 +93,8 @@ const fn stale_kind(what: StaleWhat) -> BindingKind {
         StaleWhat::Skill(_) | StaleWhat::Version(_) => BindingKind::Skill,
         StaleWhat::Binding(key) => key.target.kind(),
         StaleWhat::McpServer(_) => BindingKind::McpServer,
+        StaleWhat::Command(_) => BindingKind::Command,
+        StaleWhat::EnvPreset(_) => BindingKind::EnvPreset,
     }
 }
 

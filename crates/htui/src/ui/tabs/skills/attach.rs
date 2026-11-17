@@ -1659,6 +1659,8 @@ mod tests {
         SkillsSnapshot {
             mcp_servers: Vec::new(),
             skills: Vec::new(),
+            commands: Vec::new(),
+            env_presets: Vec::new(),
             global: Vec::new(),
             workspaces: Vec::new(),
             projects: Vec::new(),
