@@ -1208,6 +1208,13 @@ pub const CASES: &[&str] = &[
     "a_repo_that_collected_nothing_gets_no_integration_record",
     "a_collect_that_died_before_the_run_ended_ends_it_on_recovery",
     "a_running_run_over_a_parked_collect_row_re_parks_on_recovery",
+    // MOD-132 M2 R1: a collect that died before its unpark finished by a request (F2), a running
+    // run over a settled prepare row ended on recovery (F3), a driven `pull_request` run's walk
+    // making no run branch (F4), and a prepared repo's checkout path registered again (F5).
+    "a_collect_that_died_before_the_unpark_is_finished_by_a_request",
+    "a_running_run_over_a_settled_prepare_row_ends_on_recovery",
+    "a_driven_pull_request_run_makes_no_run_branches_call",
+    "a_prepared_repo_without_its_checkout_path_is_registered_again",
 ];
 
 /// Run one case by name.
@@ -19309,6 +19316,18 @@ fn driven_case<'a, H: CaseHarness>(
         "a_running_run_over_a_parked_collect_row_re_parks_on_recovery" => {
             Box::pin(a_running_run_over_a_parked_collect_row_re_parks_on_recovery(harness))
         }
+        "a_collect_that_died_before_the_unpark_is_finished_by_a_request" => {
+            Box::pin(a_collect_that_died_before_the_unpark_is_finished_by_a_request(harness))
+        }
+        "a_running_run_over_a_settled_prepare_row_ends_on_recovery" => Box::pin(
+            a_running_run_over_a_settled_prepare_row_ends_on_recovery(harness),
+        ),
+        "a_driven_pull_request_run_makes_no_run_branches_call" => Box::pin(
+            a_driven_pull_request_run_makes_no_run_branches_call(harness),
+        ),
+        "a_prepared_repo_without_its_checkout_path_is_registered_again" => {
+            Box::pin(a_prepared_repo_without_its_checkout_path_is_registered_again(harness))
+        }
         _ => return None,
     })
 }
@@ -20332,6 +20351,266 @@ async fn a_running_run_over_a_parked_collect_row_re_parks_on_recovery<H: CaseHar
     assert_eq!(report.rest.run, RunStatus::Done);
 }
 
+/// MOD-132 M2 R1 F2: a collect that settled every repo home and died before it unparked the
+/// run leaves it parked with no `requested` row. A person's request answers as one of no repo
+/// (`Requested(0)`), and the driving box's collect then finishes the run through its all-home
+/// end: the collect row's commits, `done`, and the integration record.
+async fn a_collect_that_died_before_the_unpark_is_finished_by_a_request<H: CaseHarness>(
+    harness: &H,
+) {
+    let orch = harness.fresh();
+    let (run, push, local) = parked_driven(&orch).await;
+    orch.request_collect(run, &[])
+        .await
+        .expect("the run waits at collect");
+    let now = orch.clock().now();
+    for (repo, settle) in [
+        (
+            push,
+            htui_core::model::CollectSettle::Collected {
+                tip: FakeTargets::tip_of(push),
+            },
+        ),
+        (local, htui_core::model::CollectSettle::Nothing),
+    ] {
+        assert!(
+            orch.store()
+                .settle_collect(StepFence::Unleased, run, repo, &settle, now)
+                .await
+                .expect("the parked run holds no lease"),
+            "the requested row settles"
+        );
+    }
+    assert_eq!(run_of(&orch, run).await.status, RunStatus::AwaitingApproval);
+
+    let outcome = orch
+        .dispatch(Command::Collect {
+            run,
+            consents: Vec::new(),
+        })
+        .await
+        .expect("a parked run whose every repo is home is still the collect's to finish");
+    assert!(
+        matches!(outcome, CommandOutcome::CollectRequested { run: requested } if requested == run),
+        "{outcome:?}"
+    );
+    let report = orch
+        .collect_run(run)
+        .await
+        .expect("the driving box finishes the run");
+    assert_eq!(report.rest.run, RunStatus::Done, "{report:?}");
+    assert_eq!(run_of(&orch, run).await.status, RunStatus::Done);
+    assert_eq!(
+        stage_row(&steps_of(&orch, run).await, COLLECT_KEY).status,
+        StepStatus::Done
+    );
+    assert!(
+        collect_requests(&orch).is_empty(),
+        "nothing is collected again: {:?}",
+        collect_requests(&orch)
+    );
+    assert_eq!(
+        orch.store()
+            .integrations(run)
+            .await
+            .expect("MemStore never fails a read")
+            .iter()
+            .map(|record| (record.repo_id, record.mode))
+            .collect::<Vec<_>>(),
+        [(push, IntegrateMode::Push)]
+    );
+}
+
+/// MOD-132 M2 R1 F3: prepare's refusal writes the row's failure, then the run's. A crash between
+/// the two leaves a `running` run over a `failed` prepare row, and recovery ends the run
+/// `failed` with the row's note. A `cancelled` prepare row under a `running` run is a cancel
+/// that died before the run's own write: recovery ends the run `cancelled`, as the cancel would
+/// have.
+async fn a_running_run_over_a_settled_prepare_row_ends_on_recovery<H: CaseHarness>(harness: &H) {
+    for cancelled in [false, true] {
+        let orch = harness.fresh();
+        let (run, _, _, prepare) = half_prepared(&orch).await;
+        let note = "prepare could not seed repo `docs` on target `driven docker`: the disk is full";
+        let now = orch.clock().now();
+        if cancelled {
+            assert!(
+                orch.store()
+                    .transition_step(prepare, StepStatus::Running, StepStatus::Cancelled, now)
+                    .await
+                    .expect("the row is there"),
+                "the cancel's row write"
+            );
+        } else {
+            assert!(
+                orch.store()
+                    .interrupt_step(prepare, note, now)
+                    .await
+                    .expect("the row is there"),
+                "the refusal's row write"
+            );
+        }
+        assert_eq!(run_of(&orch, run).await.status, RunStatus::Running);
+
+        let (other, resumed) = recovered(&orch, run).await;
+        let (status, failure) = if cancelled {
+            (RunStatus::Cancelled, None)
+        } else {
+            (RunStatus::Failed, Some(note.to_owned()))
+        };
+        assert!(
+            matches!(&resumed, Resume::Walked(Rest { run: ended, .. }) if *ended == status),
+            "cancelled {cancelled}: {resumed:?}"
+        );
+        let row = run_of(&other, run).await;
+        assert_eq!(
+            (row.status, row.failure),
+            (status, failure),
+            "cancelled {cancelled}"
+        );
+        assert!(
+            steps_of(&other, run)
+                .await
+                .iter()
+                .all(|step| step.position < 0),
+            "cancelled {cancelled}: no node ran"
+        );
+        assert!(
+            prepared_repos(&other).is_empty(),
+            "cancelled {cancelled}: nothing more was seeded"
+        );
+    }
+}
+
+/// MOD-132 M2 R1 F4: a driven `pull_request` run's walk makes no `run_branches` call and
+/// reconciles onto no run branch: `htui/item/<key>` on this box is the branch its collect moves
+/// (P4), so the walk works on this box's checkout as a `push` run's does (decision B). Its
+/// landing still pushes that branch.
+async fn a_driven_pull_request_run_makes_no_run_branches_call<H: CaseHarness>(harness: &H) {
+    let orch = harness.fresh();
+    feat_3_gated(&orch, Gate::Never, |_| {}).await;
+    let (pr, _) = driven_repos(&orch).await;
+    let row = orch
+        .store()
+        .repos(ids::PROJECT_HTUI)
+        .await
+        .expect("MemStore never fails a read")
+        .into_iter()
+        .find(|row| row.id == pr)
+        .expect("the repo is there");
+    let moved = orch
+        .store()
+        .update_repo(
+            pr,
+            row.updated_at,
+            RepoPatch {
+                integrate: Some(Some(IntegrateMode::PullRequest)),
+                ..RepoPatch::default()
+            },
+        )
+        .await
+        .expect("the repo is there");
+    assert!(matches!(moved, CasOutcome::Applied(_)), "{moved:?}");
+    let run = orch
+        .enqueue_driven(ids::HTUI_FEAT_3)
+        .await
+        .expect("the driven target is runnable in tests");
+    let rest = claimed_rest(&orch, run).await;
+    assert_eq!(rest.run, RunStatus::AwaitingApproval, "{rest:?}");
+
+    let log = call_log_of(&orch, run).await;
+    assert!(
+        log.iter().any(|call| call.starts_with("reconcile ")),
+        "the walk reconciled its steps: {log:?}"
+    );
+    assert!(
+        !log.iter().any(|call| call == "run_branches"),
+        "no run branch is made on this box: {log:?}"
+    );
+    assert!(
+        orch.isolator()
+            .reconcile_onto_log()
+            .iter()
+            .all(|landing| landing.onto.is_none()),
+        "the walk reconciles into the checkout"
+    );
+
+    let report = request_and_collect(&orch, run, &[]).await;
+    assert_eq!(report.rest.run, RunStatus::Done, "{report:?}");
+    assert!(
+        !call_log_of(&orch, run)
+            .await
+            .iter()
+            .any(|call| call == "run_branches")
+    );
+    let branch = feat_3_branch(&orch).await;
+    assert_eq!(
+        orch.isolator()
+            .land_requests()
+            .iter()
+            .map(|request| (
+                request.repo,
+                request.run_branch.clone(),
+                request.commits.clone()
+            ))
+            .collect::<Vec<_>>(),
+        [(pr, Some(branch), vec![FakeTargets::tip_of(pr)])],
+        "the landing pushes the branch collect moved"
+    );
+}
+
+/// MOD-132 M2 R1 F5: a crash between `record_prepared` and the checkout path's upsert leaves a
+/// prepared repo the target box has no checkout of. The next walk registers it again, without
+/// seeding it again.
+async fn a_prepared_repo_without_its_checkout_path_is_registered_again<H: CaseHarness>(
+    harness: &H,
+) {
+    let orch = harness.fresh();
+    let (run, push, local, _) = half_prepared(&orch).await;
+    let (child, target) = orch.driven().await;
+    let registered = |paths: Vec<htui_core::model::RepoBoxPath>, repo: RepoId| {
+        paths.iter().any(|path| {
+            path.box_id == child
+                && path.local_path == format!("/fake/targets/{target}/htui-runs/{run}/{repo}")
+        })
+    };
+    assert!(
+        !registered(
+            orch.store()
+                .repo_box_paths(push)
+                .await
+                .expect("MemStore never fails a read"),
+            push
+        ),
+        "the crash left no checkout path"
+    );
+
+    let (other, resumed) = recovered(&orch, run).await;
+    assert!(
+        matches!(
+            resumed,
+            Resume::Walked(Rest {
+                run: RunStatus::AwaitingApproval,
+                ..
+            })
+        ),
+        "{resumed:?}"
+    );
+    assert_eq!(prepared_repos(&other), [local], "push is not seeded again");
+    for repo in [push, local] {
+        assert!(
+            registered(
+                other
+                    .store()
+                    .repo_box_paths(repo)
+                    .await
+                    .expect("MemStore never fails a read"),
+                repo
+            ),
+            "repo {repo} is the target box's checkout"
+        );
+    }
+}
+
 /// MOD-132 M2 P9: a cancel of a parked driven run cancels its `collect` row; its `run_collect`
 /// rows stay as they were.
 async fn cancelling_a_parked_driven_run_cancels_its_collect_row<H: CaseHarness>(harness: &H) {
@@ -20497,8 +20776,8 @@ mod tests {
         assert_eq!(sorted.len(), CASES.len(), "case names are the suite's API");
         assert_eq!(
             CASES.len(),
-            284,
-            "18 + 5 + 13 + 6 + 10 + 18 + 2 + 1 + 1 + 1 + 11 + 1 + 5 + 1 + 1 + 6 + 3 + 5 + 1 + 6 + 3 + 9 + 13 + 17 + 2 + 1 + 10 + 1 + 2 + 1 + 5 + 1 + 6 + 13 + 9 + 6 + 14 + 2 + 4 + 10 + 3 + 2 + 12 + 3 + 1 + 16 + 3: eighteen before milestone 4 (six ANA-2 §12 criteria, four §4.2 \
+            288,
+            "18 + 5 + 13 + 6 + 10 + 18 + 2 + 1 + 1 + 1 + 11 + 1 + 5 + 1 + 1 + 6 + 3 + 5 + 1 + 6 + 3 + 9 + 13 + 17 + 2 + 1 + 10 + 1 + 2 + 1 + 5 + 1 + 6 + 13 + 9 + 6 + 14 + 2 + 4 + 10 + 3 + 2 + 12 + 3 + 1 + 16 + 3 + 4: eighteen before milestone 4 (six ANA-2 §12 criteria, four §4.2 \
              contract lines, the `finish_run` seam, the three gate-table cells only an edited \
              gate reaches, plan D5's intermediate position, milestone 3's two verify outcomes \
              and `CancelRun`), milestone 4's five stage-1 cases (the `allowed_warning` \
@@ -20609,7 +20888,10 @@ mod tests {
              stopped collect re-parked, a cancel, the collect verb's refusals, the refused gate \
              answer, and capture after collect) 281, and its repair's three (no record for a \
              repo collect brought nothing, a collect that died before the run ended finished by \
-             recovery, and a run left running over its parked collect row re-parked) 284"
+             recovery, and a run left running over its parked collect row re-parked) 284, and MOD-132 \
+             M2 R1's four (a collect that died before its unpark finished by a request, a running \
+             run over a settled prepare row ended on recovery, a driven `pull_request` run's walk \
+             making no run branch, and a prepared repo's checkout path registered again) 288"
         );
     }
 

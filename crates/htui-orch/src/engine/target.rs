@@ -62,6 +62,12 @@ pub fn prepare_refused(target: &str, reason: &str) -> String {
     format!("prepare could not reach target `{target}`: {reason}")
 }
 
+/// The run's failure over a `failed` prepare row that carries no note (R1 F3).
+#[must_use]
+pub fn prepare_failed_unnoted() -> String {
+    "prepare failed before the run ended".to_owned()
+}
+
 /// A driven run's target row is gone.
 #[must_use]
 pub fn target_gone() -> String {
@@ -197,6 +203,11 @@ where
     /// is the run's rest: prepare was refused and the run ended `failed`, or an earlier prepare
     /// failed or was cancelled.
     ///
+    /// R1 F3: the run is `running` here, so a `failed` prepare row is a refusal that died between
+    /// its row's write and the run's: the run ends `failed` with the row's note. A `cancelled`
+    /// row is a cancel that died before the run's write: the run ends `cancelled`, as the cancel
+    /// would have ended it.
+    ///
     /// Idempotent: a repo with a `run_collect` row is not seeded again, and a `stopped` or
     /// `running` row a stop or a crash left is carried on. Repos are seeded one after another;
     /// a graceful stop or a cancel halts prepare after the current repo.
@@ -218,10 +229,23 @@ where
                     stage.id
                 }
                 StepStatus::Running => stage.id,
-                StepStatus::Failed
-                | StepStatus::Cancelled
-                | StepStatus::AwaitingApproval
-                | StepStatus::Superseded => return Ok(Some(self.resting(&row).await?)),
+                StepStatus::Failed => {
+                    let failure = stage
+                        .gate_note
+                        .clone()
+                        .unwrap_or_else(prepare_failed_unnoted);
+                    self.end_run(run, RunStatus::Failed, Some(&failure), self.now())
+                        .await?;
+                    return Ok(Some(self.resting(&self.run(run).await?).await?));
+                }
+                StepStatus::Cancelled => {
+                    self.end_run(run, RunStatus::Cancelled, None, self.now())
+                        .await?;
+                    return Ok(Some(self.resting(&self.run(run).await?).await?));
+                }
+                StepStatus::AwaitingApproval | StepStatus::Superseded => {
+                    return Ok(Some(self.resting(&row).await?));
+                }
             },
             None => {
                 let stage = self.stage_row(run, PREPARE_POSITION, PREPARE_KEY).await?;
@@ -252,17 +276,22 @@ where
             return self.prepare_refusal(&row, stage, &failure).await.map(Some);
         };
         let repos = self.parts.store.repos(row.project_id).await?;
-        let prepared: Vec<RepoId> = self
-            .parts
-            .store
-            .run_collects(run)
-            .await?
-            .into_iter()
-            .map(|collect| collect.repo_id)
-            .collect();
+        let prepared = self.parts.store.run_collects(run).await?;
+        // R1 F5: a crash between `record_prepared` and the upsert left a prepared repo the
+        // target box has no checkout of. The upsert is idempotent, so every pass writes it again.
+        for collect in &prepared {
+            self.register_clone(
+                &row,
+                &binding,
+                targets,
+                collect.repo_id,
+                &collect.target_dir,
+            )
+            .await?;
+        }
         let local_branch = self.local_branch(&row).await?;
         for &repo in &row.repo_scope {
-            if prepared.contains(&repo) {
+            if prepared.iter().any(|collect| collect.repo_id == repo) {
                 continue;
             }
             if (self.parts.control)(run).signal().is_cancel() {
@@ -333,20 +362,34 @@ where
                 },
             )
             .await?;
+        self.register_clone(run, binding, targets, repo.id, &dir)
+            .await?;
+        Ok(Ok(()))
+    }
+
+    /// D3: the clone at `dir` registered as the target box's checkout of `repo`; idempotent.
+    async fn register_clone(
+        &self,
+        run: &Run,
+        binding: &TargetBinding,
+        targets: &dyn TargetOps,
+        repo: RepoId,
+        dir: &str,
+    ) -> Result<(), EngineError> {
         htui_core::store::WorkerStore::upsert_repo_box_path(
             self.parts.store,
             &RepoBoxPath {
-                repo_id: repo.id,
+                repo_id: repo,
                 box_id: run.target_box_id,
                 local_path: targets
-                    .clone_path(binding, &dir)
+                    .clone_path(binding, dir)
                     .to_string_lossy()
                     .into_owned(),
                 updated_at: self.now(),
             },
         )
         .await?;
-        Ok(Ok(()))
+        Ok(())
     }
 
     /// P6 step 4: the prepare row fails with `failure`, and so does the run. Nothing ran on the
@@ -508,6 +551,10 @@ where
     /// with its consent out of `consents`. Answers how many repos were requested; the driving
     /// box collects them ([`Self::collect_run`]).
     ///
+    /// R1 F2: a run parked at its `collect` row whose every repo is already home (a collect that
+    /// died before its unpark) answers `0`, not a refusal, so the driving box's collect finishes
+    /// it through its all-home end.
+    ///
     /// # Errors
     /// [`EngineError::NotCollecting`] when the run is not waiting
     /// ([`not_waiting_to_collect`]) or has no repo to collect ([`nothing_to_collect`]); the
@@ -529,11 +576,29 @@ where
                 run,
                 why: not_waiting_to_collect(self.run(run).await?.status),
             }),
+            RequestCollect::NothingToCollect if self.home_at_collect(run).await? => Ok(0),
             RequestCollect::NothingToCollect => Err(EngineError::NotCollecting {
                 run,
                 why: nothing_to_collect(),
             }),
         }
+    }
+
+    /// R1 F2: whether `run` is parked at its `collect` row with at least one `run_collect` row,
+    /// every one home: a collect that settled every repo and died before its unpark.
+    async fn home_at_collect(&self, run: RunId) -> Result<bool, EngineError> {
+        if self.run(run).await?.status != RunStatus::AwaitingApproval {
+            return Ok(false);
+        }
+        let parked =
+            self.parts.store.run_steps(run).await?.iter().any(|step| {
+                is_stage(step, COLLECT_KEY) && step.status == StepStatus::AwaitingApproval
+            });
+        if !parked {
+            return Ok(false);
+        }
+        let collects = self.parts.store.run_collects(run).await?;
+        Ok(!collects.is_empty() && collects.iter().all(|collect| collect.state.is_home()))
     }
 
     /// MOD-132 M2 P9: collects every `requested` repo of a driven run waiting at its `collect`
