@@ -2629,16 +2629,9 @@ mod tests {
 
         let view = one(&parked);
 
-        // The item's `u` row beside it is `unblock_case`'s (the walk's `Finished` cursor reads
-        // resumable), not this rule's: only the stage's own row is pinned here.
-        let own: Vec<WaitingRow> = view
-            .rows
-            .iter()
-            .filter(|row| row.reason != WaitingReason::Unblock)
-            .cloned()
-            .collect();
+        // MOD-132 M3 R1: no `u` row beside it; `run_resumable` refuses a run parked at collect.
         assert_eq!(
-            own,
+            view.rows,
             [row(
                 &parked,
                 Some(run.id),

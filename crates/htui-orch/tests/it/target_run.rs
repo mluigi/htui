@@ -27,7 +27,7 @@ use htui_core::model::{
 };
 use htui_core::scrub::MinimalScrubber;
 use htui_core::store::{MemStore, ReadStore as _, StepFence, WriteStore as _};
-use htui_orch::command::{Command, CommandOutcome, EngineError};
+use htui_orch::command::{Command, CommandOutcome, EngineError, run_waits_at_a_gate};
 use htui_orch::engine::target::{CollectReport, collected_local, waiting_to_collect};
 use htui_orch::engine::{DeadWalks, Engine, EngineParts, FirstCandidate, SessionKey};
 use htui_orch::fake::{FakeOrchestrator, ScriptedStep};
@@ -582,6 +582,12 @@ async fn target_run_a_push_run_is_prepared_collected_and_landed() {
     assert_eq!(
         fix.stage(run, COLLECT_KEY).await,
         Some((COLLECT_POSITION, StepStatus::AwaitingApproval))
+    );
+    // MOD-132 M3 R1: the park waits on a person's collect, never `u`'s resume.
+    let unblock = with_engine!(&fix, |engine| engine.unblock_case(ids::HTUI_FEAT_3).await);
+    assert!(
+        matches!(&unblock, Err(EngineError::NotBlocked { why, .. }) if *why == run_waits_at_a_gate(run)),
+        "{unblock:?}"
     );
     assert!(
         fix.notes().await.contains(&waiting_to_collect(

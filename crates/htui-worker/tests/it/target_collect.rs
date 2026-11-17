@@ -672,11 +672,10 @@ async fn collect_facts_fills_only_runs_parked_at_collect() {
         .map(|row| (row.step_label.as_str(), row.text.as_str()))
         .collect();
     assert_eq!(collect, [("collect branch", "`htui` ready to collect")]);
-    // The item's `u` row beside it is `unblock_case`'s: `run_resumable` reads the walk's
-    // `Finished` cursor as resumable, and a resume only re-parks the run at `collect`.
+    // MOD-132 M3 R1: no `u` row beside it; `run_resumable` refuses a run parked at `collect`.
     assert_eq!(
         view.rows.iter().map(|row| row.reason).collect::<Vec<_>>(),
-        [WaitingReason::Collect, WaitingReason::Unblock],
+        [WaitingReason::Collect],
         "the parked stage is a `collect` row, no gate: {view:?}"
     );
 }

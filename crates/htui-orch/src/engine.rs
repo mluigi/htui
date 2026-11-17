@@ -4259,11 +4259,17 @@ where
                 None => return Ok(Next::Walk),
             }
         }
+        // MOD-132 M3 R1: a `collect` stage row `awaiting_approval` under a `running` run is no
+        // gate's half-written park (`park_step` parks both rows at once) but a collect that died
+        // after its unpark. The walk finishes it (`arrive_at_collect`: every repo home ends the
+        // run, else it parks again); a park here would leave it waiting, since `run_resumable`
+        // refuses a run parked at collect.
         if row.status == RunStatus::Running
             && !steps.iter().any(|step| step.status == StepStatus::Running)
-            && steps
-                .iter()
-                .any(|step| step.status == StepStatus::AwaitingApproval)
+            && steps.iter().any(|step| {
+                step.status == StepStatus::AwaitingApproval
+                    && !step.is_stage(htui_core::model::COLLECT_KEY)
+            })
         {
             // D96: `gate::park`'s run write, the step's having landed before the crash.
             let now = self.now();
