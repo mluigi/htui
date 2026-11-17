@@ -564,6 +564,8 @@ pub const CASES: &[&str] = &[
     "request_collect_refuses_a_run_that_is_not_waiting",
     "request_collect_moves_only_requestable_rows_with_their_consent",
     "pending_collects_keys_on_the_executing_box_and_a_requested_row",
+    // MOD-132 M2 R1 F2: a parked run whose every row is home is owed its collect's end
+    "pending_collects_lists_a_parked_run_whose_every_row_is_home",
     "settle_collect_writes_each_outcome_and_clears_consent",
     "settle_collect_is_fenced",
     "settle_collect_refuses_a_refusal_without_a_reason",
@@ -1799,6 +1801,13 @@ async fn run_case_inline<S: WriteStore>(name: &str, store: &S) {
         "pending_collects_keys_on_the_executing_box_and_a_requested_row" => {
             boxed(
                 pending_collects_keys_on_the_executing_box_and_a_requested_row,
+                store,
+            )
+            .await;
+        }
+        "pending_collects_lists_a_parked_run_whose_every_row_is_home" => {
+            boxed(
+                pending_collects_lists_a_parked_run_whose_every_row_is_home,
                 store,
             )
             .await;
@@ -45580,6 +45589,113 @@ async fn pending_collects_keys_on_the_executing_box_and_a_requested_row<S: Write
             .await
             .expect(CASE),
         "{CASE}: the other run unparks"
+    );
+    assert_eq!(
+        store.pending_collects(ids::BOX).await.expect(CASE),
+        Vec::<RunId>::new(),
+        "{CASE}: a running run is not owed, whatever its rows"
+    );
+}
+
+/// MOD-132 M2 R1 F2: `pending_collects` also lists a parked run whose every `run_collect` row is
+/// home (`collected` or `nothing`) with none `requested`: a collect that settled every repo and
+/// died before its unpark, which the driving box's collect then ends. A run with no row, one
+/// with a row still to collect, one that is not parked and one another box drives are not
+/// listed.
+async fn pending_collects_lists_a_parked_run_whose_every_row_is_home<S: WriteStore>(store: &S) {
+    const CASE: &str = "pending_collects_lists_a_parked_run_whose_every_row_is_home";
+    let (run, repos, owner, _) = parked_driven_run(CASE, store, "home", 2).await;
+    let child = run_row(CASE, store, run).await.target_box_id;
+    let (empty, _, _, _) = parked_driven_run(CASE, store, "home empty", 0).await;
+    let fence = StepFence::Lease(owner);
+    store
+        .request_collect(run, &[], ids::USER, seam_clock())
+        .await
+        .expect(CASE);
+    store
+        .settle_collect(
+            fence,
+            run,
+            repos[0],
+            &CollectSettle::Collected {
+                tip: COLLECT_TIP.to_owned(),
+            },
+            seam_clock(),
+        )
+        .await
+        .expect(CASE);
+    store
+        .settle_collect(
+            fence,
+            run,
+            repos[1],
+            &CollectSettle::NeedsConsent {
+                tip: COLLECT_TIP.to_owned(),
+                rewritten_from: None,
+                config_paths: vec![".envrc".to_owned()],
+            },
+            seam_clock(),
+        )
+        .await
+        .expect(CASE);
+    assert_eq!(
+        store.pending_collects(ids::BOX).await.expect(CASE),
+        Vec::<RunId>::new(),
+        "{CASE}: a row still to collect is a person's to request"
+    );
+
+    store
+        .request_collect(run, &[], ids::USER, seam_clock())
+        .await
+        .expect(CASE);
+    store
+        .settle_collect(fence, run, repos[1], &CollectSettle::Nothing, seam_clock())
+        .await
+        .expect(CASE);
+    assert_eq!(
+        store
+            .run_collects(run)
+            .await
+            .expect(CASE)
+            .iter()
+            .map(|row| row.state)
+            .collect::<Vec<_>>(),
+        [CollectState::Collected, CollectState::Nothing],
+        "{CASE}: every row is home"
+    );
+    assert_eq!(
+        store.pending_collects(ids::BOX).await.expect(CASE),
+        vec![run],
+        "{CASE}: the driving box owes the run its end; a run with no row is not owed"
+    );
+    assert_eq!(
+        store.pending_collects(child).await.expect(CASE),
+        Vec::<RunId>::new(),
+        "{CASE}: the target box does not"
+    );
+    assert!(
+        store
+            .transition_run(
+                empty,
+                RunStatus::AwaitingApproval,
+                RunStatus::Running,
+                seam_clock()
+            )
+            .await
+            .expect(CASE),
+        "{CASE}: the empty run unparks"
+    );
+    assert!(
+        store
+            .transition_run(
+                run,
+                RunStatus::AwaitingApproval,
+                RunStatus::Running,
+                seam_clock()
+            )
+            .await
+            .expect(CASE),
+        "{CASE}: the run unparks"
     );
     assert_eq!(
         store.pending_collects(ids::BOX).await.expect(CASE),

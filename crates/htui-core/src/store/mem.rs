@@ -9360,7 +9360,7 @@ impl State {
     }
 
     /// MOD-132 M2 P10: [`WriteStore::pending_collects`]: the box's parked runs with a `requested`
-    /// row, by `(queued_at, id)`.
+    /// row, or (R1 F2) with rows that are every one home, by `(queued_at, id)`.
     fn pending_collects(&self, box_id: BoxId) -> Vec<RunId> {
         let mut rows: Vec<(DateTime<Utc>, RunId)> = self
             .runs
@@ -9368,10 +9368,15 @@ impl State {
             .filter(|row| {
                 row.status == RunStatus::AwaitingApproval
                     && row.executing_box_id == Some(box_id)
-                    && self
-                        .run_collects
-                        .range((row.id, RepoId(Uuid::nil()))..=(row.id, RepoId(Uuid::max())))
-                        .any(|(_, collect)| collect.state == CollectState::Requested)
+                    && {
+                        let states: Vec<CollectState> = self
+                            .run_collects
+                            .range((row.id, RepoId(Uuid::nil()))..=(row.id, RepoId(Uuid::max())))
+                            .map(|(_, collect)| collect.state)
+                            .collect();
+                        states.contains(&CollectState::Requested)
+                            || (!states.is_empty() && states.iter().all(|state| state.is_home()))
+                    }
             })
             .map(|row| (row.queued_at, row.id))
             .collect();

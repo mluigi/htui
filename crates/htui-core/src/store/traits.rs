@@ -2384,7 +2384,9 @@ pub trait WriteStore: ReadStore {
 
     /// MOD-132 M2 P10: the runs `box_id` owes a collect: `executing_box_id = box_id`, status
     /// `awaiting_approval`, and at least one `requested` row, in `(queued_at, id)` order. The
-    /// request is the row's state, so a box that was offline collects when it comes back.
+    /// request is the row's state, so a box that was offline collects when it comes back. R1 F2:
+    /// also a run with at least one row and every row home (`collected` or `nothing`), a collect
+    /// that died before its unpark, whose collect then ends the run.
     ///
     /// # Errors
     /// The backend's own failures only.
