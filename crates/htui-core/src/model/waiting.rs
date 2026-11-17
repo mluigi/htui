@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
+use crate::model::collect::RunCollect;
 use crate::model::ids::{ItemId, ProjectId, RepoId, RunId};
 use crate::model::integration::IntegrateMode;
 use crate::model::item::Item;
@@ -37,6 +38,21 @@ pub struct WaitingCandidate {
     /// not among `runs` (it is not active), so each record names it.
     #[serde(default)]
     pub refused: Vec<RefusedLanding>,
+    /// MOD-132 M3 P5: the `run_collect` rows of each active run parked at its `collect` stage,
+    /// by repo name. Every backend's read leaves it empty: `run_collect` is not mirrored, so
+    /// only an online caller fills it (`htui_worker::collect_facts`).
+    #[serde(default)]
+    pub collects: Vec<WaitingCollect>,
+}
+
+/// MOD-132 M3 P5: one `run_collect` row of a candidate's run parked at `collect`, with the name
+/// of its repo, which the `collect` waiting row words it by.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WaitingCollect {
+    /// `repo.name` of `row.repo_id`.
+    pub repo_name: String,
+    /// The row whole; `row.run_id` names its run.
+    pub row: RunCollect,
 }
 
 /// MOD-133 M2 E4: one `refused` integration record of a candidate's latest graph run, with what
@@ -98,6 +114,7 @@ impl WaitingCandidate {
                     item,
                     runs,
                     refused,
+                    collects: Vec::new(),
                 }
             })
             .collect();
@@ -296,11 +313,13 @@ mod tests {
                     item: a,
                     runs: vec![(a_new, new_steps), (a_old, vec![old_step])],
                     refused: vec![api, web],
+                    collects: vec![],
                 },
                 WaitingCandidate {
                     item: b,
                     runs: vec![],
                     refused: vec![],
+                    collects: vec![],
                 },
             ],
         );
@@ -332,6 +351,7 @@ mod tests {
             item,
             runs: vec![],
             refused: vec![],
+            collects: vec![],
         })
         .collect();
         if let Some(row) = rows.iter_mut().find(|row| row.item.title == "runs") {

@@ -17,12 +17,13 @@ use std::time::Duration;
 use htui_agent::registry::DriverFactory;
 use htui_core::fixtures::ids;
 use htui_core::model::{
-    BoxEdit, CollectState, Executor, Gate, ItemId, ItemPatch, NewItem, NewRepo, NewRun,
-    NewStepGraph, PhaseId, ResolvedTarget, RunId, RunMode, RunStatus, Split, StepGraphId,
-    StepGraphPhase, StopMode,
+    BoxEdit, COLLECT_KEY, CollectConsent, CollectSettle, CollectState, Executor, Gate, ItemId,
+    ItemPatch, KeyQualifier, NewItem, NewRepo, NewRun, NewStepGraph, PhaseId, ResolvedTarget,
+    RunCollect, RunId, RunMode, RunStatus, Scope, Split, StepGraphId, StepGraphPhase, StepStatus,
+    StopMode, WaitingCandidate, WaitingCollect,
 };
 use htui_core::store::{CasOutcome, MemStore, ReadStore as _, StepFence, WriteStore as _};
-use htui_orch::command::not_waiting_to_collect;
+use htui_orch::command::{not_waiting_to_collect, nothing_to_collect};
 use htui_orch::fake::{
     FakeIsolator, FakeOrchestrator, FakeTargets, FakeVerifier, ScriptedStep, TargetCall,
 };
@@ -31,7 +32,8 @@ use htui_orch::target::ops::TargetOps;
 use htui_orch::{Command, CommandOutcome, Isolator};
 use htui_store::Backend;
 use htui_worker::{
-    LiveChats, OrchReply, OrchRequest, ReplySink, Role, RunReply, RunRequest, RunRuntime,
+    CollectAsk, CollectQuestion, LiveChats, OrchReply, OrchRequest, ReplySink, Role, RunReply,
+    RunRequest, RunRuntime, WaitingReason, collect_facts,
 };
 
 /// How long a case waits for the runtime to settle.
@@ -215,6 +217,66 @@ impl Harness {
             .collect()
     }
 
+    /// `run`'s `run_collect` rows.
+    async fn rows(&self, run: RunId) -> Vec<RunCollect> {
+        self.orch
+            .store
+            .run_collects(run)
+            .await
+            .expect("MemStore never fails a read")
+    }
+
+    /// The waiting candidates of the demo project.
+    async fn candidates(&self) -> Vec<WaitingCandidate> {
+        self.orch
+            .store
+            .waiting_candidates(&project_scope())
+            .await
+            .expect("MemStore never fails a read")
+    }
+
+    /// The Runs pane's `collect` verdict of `run`, an item of `FEAT-3`'s, online.
+    async fn collect_verdict(&self, item: ItemId, run: RunId) -> Result<CollectAsk, String> {
+        htui_worker::actions(&self.host(), item, &LiveChats::default())
+            .await
+            .expect("the item's verdicts read")
+            .runs
+            .remove(&run)
+            .expect("the run has its verdicts")
+            .collect
+    }
+
+    /// `run`'s rows requested, then each settled as `settle` answers it, unleased.
+    async fn settle(&self, run: RunId, settle: impl Fn(&RunCollect) -> CollectSettle) {
+        assert!(
+            matches!(
+                self.orch
+                    .store
+                    .request_collect(run, &[], ids::USER, self.orch.clock.now())
+                    .await
+                    .expect("the run is parked"),
+                htui_core::model::RequestCollect::Requested(_)
+            ),
+            "the request moves the rows"
+        );
+        for row in self.rows(run).await {
+            assert!(
+                self.orch
+                    .store
+                    .settle_collect(
+                        StepFence::Unleased,
+                        run,
+                        row.repo_id,
+                        &settle(&row),
+                        self.orch.clock.now(),
+                    )
+                    .await
+                    .expect("the parked run holds no lease"),
+                "the row settles"
+            );
+        }
+    }
+
     /// How many `collect`s the targets were asked for.
     fn collects(&self) -> usize {
         self.orch
@@ -295,6 +357,14 @@ impl Harness {
             .await
             .expect("the edit answers");
         assert!(matches!(edited, CasOutcome::Applied(_)), "{edited:?}");
+    }
+}
+
+/// The demo `htui` project alone.
+fn project_scope() -> Scope {
+    Scope {
+        workspace_id: ids::WORKSPACE_PLATFORM,
+        project_ids: vec![ids::PROJECT_HTUI],
     }
 }
 
@@ -439,7 +509,7 @@ async fn the_poll_finishes_a_collect_that_died_before_its_unpark() {
                 StepFence::Unleased,
                 run,
                 repo,
-                &htui_core::model::CollectSettle::Collected {
+                &CollectSettle::Collected {
                     tip: FakeTargets::tip_of(repo),
                 },
                 h.orch.clock.now(),
@@ -532,4 +602,173 @@ async fn the_poll_skips_a_collect_of_a_stopped_workspace() {
     h.poll(&mut worker).await;
     assert_eq!(h.collects(), 1);
     assert_eq!(h.run(run).await.status, RunStatus::Done);
+}
+
+/// MOD-132 M3 P5: `collect_facts` reads the `run_collect` rows of a run parked at its `collect`
+/// stage, named by repo, and the waiting list words the `collect` row by them. A run the
+/// candidate does not hold parked at `collect` is not read, whatever rows the store holds.
+#[tokio::test]
+async fn collect_facts_fills_only_runs_parked_at_collect() {
+    let h = Harness::new().await;
+    let run = h.queued().await;
+    h.park(run).await;
+    let rows = h.rows(run).await;
+
+    let mut candidates = h.candidates().await;
+    let at = candidates
+        .iter()
+        .position(|candidate| candidate.runs.iter().any(|(row, _)| row.id == run))
+        .expect("the parked run's item is a candidate");
+    assert!(
+        candidates
+            .iter()
+            .all(|candidate| candidate.collects.is_empty()),
+        "the store's read leaves the facts empty"
+    );
+    let mut walking = candidates[at].clone();
+    walking.runs[0].0.status = RunStatus::Running;
+    let mut gate_parked = candidates[at].clone();
+    for step in &mut gate_parked.runs[0].1 {
+        if step.node_key.as_deref() == Some(COLLECT_KEY) {
+            step.status = StepStatus::Running;
+        }
+    }
+    candidates.push(walking);
+    candidates.push(gate_parked);
+
+    collect_facts(&h.orch.store, &mut candidates)
+        .await
+        .expect("MemStore never fails a read");
+
+    assert_eq!(
+        candidates[at].collects,
+        vec![WaitingCollect {
+            repo_name: "htui".to_owned(),
+            row: rows[0].clone(),
+        }]
+    );
+    let others: Vec<&WaitingCandidate> = candidates
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| *index != at)
+        .map(|(_, candidate)| candidate)
+        .collect();
+    assert!(
+        others.iter().all(|candidate| candidate.collects.is_empty()),
+        "only a run parked at `collect` is read"
+    );
+
+    let view = htui_worker::waiting(
+        &project_scope(),
+        1,
+        &candidates[at..=at],
+        Some(&[]),
+        &KeyQualifier::default(),
+    );
+    let collect: Vec<(&str, &str)> = view
+        .rows
+        .iter()
+        .filter(|row| row.reason == WaitingReason::Collect)
+        .map(|row| (row.step_label.as_str(), row.text.as_str()))
+        .collect();
+    assert_eq!(collect, [("collect branch", "`htui` ready to collect")]);
+    // MOD-132 M3 R1: no `u` row beside it; `run_resumable` refuses a run parked at `collect`.
+    assert_eq!(
+        view.rows.iter().map(|row| row.reason).collect::<Vec<_>>(),
+        [WaitingReason::Collect],
+        "the parked stage is a `collect` row, no gate: {view:?}"
+    );
+}
+
+/// MOD-132 M3 P6: a parked run asks nothing until a collect finds what needs the person's
+/// confirmation; then the verdict asks one question per `needs_consent` repo, its consent the
+/// row's own (`CollectConsent::asked`), and a yes sends exactly those consents.
+#[tokio::test]
+async fn actions_asks_for_each_needs_consent_repo() {
+    let h = Harness::new().await;
+    let run = h.queued().await;
+    h.park(run).await;
+    assert_eq!(
+        h.collect_verdict(ids::HTUI_FEAT_3, run).await,
+        Ok(CollectAsk::default()),
+        "a waiting repo is collected with no question"
+    );
+
+    let rewritten = "b".repeat(40);
+    h.settle(run, |row| CollectSettle::NeedsConsent {
+        tip: FakeTargets::tip_of(row.repo_id),
+        rewritten_from: Some(rewritten.clone()),
+        local_tip: Some(rewritten.clone()),
+        config_paths: vec![".envrc".to_owned()],
+    })
+    .await;
+    let [row] = &h.rows(run).await[..] else {
+        panic!("one repo");
+    };
+    assert_eq!(row.state, CollectState::NeedsConsent);
+    let consent = CollectConsent::asked(row).expect("a needs_consent row asks");
+    assert!(consent.force, "the rewrite is asked for");
+
+    let ask = h
+        .collect_verdict(ids::HTUI_FEAT_3, run)
+        .await
+        .expect("a needs_consent repo is requestable");
+
+    assert_eq!(
+        ask.questions,
+        vec![CollectQuestion {
+            repo: row.repo_id,
+            repo_name: "htui".to_owned(),
+            local_branch: row.local_branch.clone(),
+            consent: consent.clone(),
+        }]
+    );
+    assert_eq!(ask.consents(), vec![(row.repo_id, consent)]);
+}
+
+/// MOD-132 M3 P6: with every repo `requested` there is nothing left to request, and the verdict
+/// carries the engine's `nothing_to_collect` sentence; with every repo home it stays enabled,
+/// since the request finishes the run (M2 R1 F2).
+#[tokio::test]
+async fn actions_refuses_a_run_whose_rows_are_all_requested() {
+    let h = Harness::new().await;
+    let run = h.queued().await;
+    h.park(run).await;
+    h.orch
+        .store
+        .request_collect(run, &[], ids::USER, h.orch.clock.now())
+        .await
+        .expect("the run is parked");
+    assert_eq!(h.states(run).await, [CollectState::Requested]);
+
+    assert_eq!(
+        h.collect_verdict(ids::HTUI_FEAT_3, run).await,
+        Err(format!(
+            "run {run} cannot be collected: {}",
+            nothing_to_collect()
+        ))
+    );
+
+    let repo = h.rows(run).await[0].repo_id;
+    assert!(
+        h.orch
+            .store
+            .settle_collect(
+                StepFence::Unleased,
+                run,
+                repo,
+                &CollectSettle::Collected {
+                    tip: FakeTargets::tip_of(repo),
+                },
+                h.orch.clock.now(),
+            )
+            .await
+            .expect("the parked run holds no lease")
+    );
+    assert_eq!(h.run(run).await.status, RunStatus::AwaitingApproval);
+    assert_eq!(
+        h.collect_verdict(ids::HTUI_FEAT_3, run).await,
+        Ok(CollectAsk::default()),
+        "every repo home: the request finishes the run"
+    );
 }

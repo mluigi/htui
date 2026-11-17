@@ -315,6 +315,9 @@ pub enum CollectOutcome {
         tip: String,
         /// The local branch's tip the move would drop, when it is a rewrite.
         rewritten_from: Option<String>,
+        /// The local branch's tip as it is now, `None` when the branch does not exist: what a
+        /// consent's `from` must name (MOD-132 M3 P1).
+        local_tip: Option<String>,
         /// The changed host-executing paths, raw and sorted; empty when only the rewrite needs
         /// consent. A prompt shows each through [`display_path`].
         config_paths: Vec<String>,
@@ -806,6 +809,7 @@ impl Collect<'_> {
                 return Ok(CollectOutcome::NeedsConsent {
                     tip,
                     rewritten_from,
+                    local_tip: local.clone(),
                     config_paths,
                 });
             }

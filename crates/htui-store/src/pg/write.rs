@@ -397,6 +397,7 @@ struct RunCollectRow {
     state: CollectState,
     tip: Option<String>,
     rewritten_from: Option<String>,
+    local_tip: Option<String>,
     config_paths: Vec<String>,
     refusal: Option<String>,
     consent: Option<Value>,
@@ -428,6 +429,7 @@ impl RunCollectRow {
             state: self.state,
             tip: self.tip,
             rewritten_from: self.rewritten_from,
+            local_tip: self.local_tip,
             config_paths: self.config_paths,
             refusal: self.refusal,
             consent,
@@ -11869,6 +11871,7 @@ impl WriteStore for PgStore {
                    state          AS "state: CollectState",
                    tip,
                    rewritten_from,
+                   local_tip,
                    config_paths,
                    refusal,
                    consent,
@@ -12052,8 +12055,16 @@ impl WriteStore for PgStore {
                 tip,
                 rewritten_from,
                 config_paths,
+                ..
             } => (Some(tip), rewritten_from.as_deref(), config_paths, None),
             CollectSettle::Refused { reason } => (None, None, &[], Some(reason)),
+        };
+        // MOD-132 M3 P1: only `needs_consent` holds a local tip; every other settle clears it.
+        let local_tip = match outcome {
+            CollectSettle::NeedsConsent { local_tip, .. } => local_tip.as_deref(),
+            CollectSettle::Collected { .. }
+            | CollectSettle::Nothing
+            | CollectSettle::Refused { .. } => None,
         };
         let mut tx = self.pool.begin().await.map_err(map_sqlx)?;
         collect_fence(&mut tx, fence, run, COLLECT_KEY).await?;
@@ -12062,16 +12073,18 @@ impl WriteStore for PgStore {
                 SET state          = $3, \
                     tip            = $4, \
                     rewritten_from = $5, \
-                    config_paths   = $6, \
-                    refusal        = $7, \
+                    local_tip      = $6, \
+                    config_paths   = $7, \
+                    refusal        = $8, \
                     consent        = NULL, \
-                    updated_at     = $8 \
+                    updated_at     = $9 \
               WHERE run_id = $1 AND repo_id = $2 AND state = 'requested'",
             run.as_uuid(),
             repo.as_uuid(),
             outcome.state().as_str(),
             tip,
             rewritten_from,
+            local_tip,
             config_paths,
             refusal,
             at,

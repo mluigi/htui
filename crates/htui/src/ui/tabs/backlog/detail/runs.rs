@@ -66,15 +66,19 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use htui_agent::event::{PermissionOption, PermissionOptionKind};
 use htui_core::model::{
-    Document, DocumentId, FOLLOW_UP_CHAT_RUN, FOLLOW_UP_JUDGE, FOLLOW_UP_NOT_RUNNING,
-    FOLLOW_UP_QUEUED, FOLLOW_UP_REFUSED, FOLLOW_UP_SENT, FollowUpText, FollowUpView, ItemId,
-    PermissionId, RelayOption, RelayOptionKind, RelayView, Resolution, RunCommandStatus, RunId,
-    RunKind, RunMode, RunStatus, RunStepSummary, RunSummary, StepId, StepOpening, StepPermission,
-    StepStatus, TargetSource, ToolCallCount, UsageTotals,
+    CAPTURE_KEY, COLLECT_KEY, Document, DocumentId, FOLLOW_UP_CHAT_RUN, FOLLOW_UP_JUDGE,
+    FOLLOW_UP_NOT_RUNNING, FOLLOW_UP_QUEUED, FOLLOW_UP_REFUSED, FOLLOW_UP_SENT, FollowUpText,
+    FollowUpView, ItemId, PREPARE_KEY, PermissionId, RelayOption, RelayOptionKind, RelayView,
+    Resolution, RunCommandStatus, RunId, RunKind, RunMode, RunStatus, RunStepSummary, RunSummary,
+    STAGE_KEYS, StepId, StepOpening, StepPermission, StepStatus, TargetSource, ToolCallCount,
+    UsageTotals,
 };
 use htui_core::seed::LOCAL_TARGET_ID;
 use htui_orch::closeout::Preview;
+use htui_orch::land::short_hash;
+use htui_orch::target::collect::display_path;
 use htui_orch::{Command, CommandOutcome, GateAnswer};
+use htui_worker::{CollectAsk, CollectQuestion};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::Style;
@@ -167,9 +171,34 @@ fn no_runs_next(keys: &Keys) -> String {
         )
 }
 
+/// MOD-132 M3 P10: what the pane and the Waiting overlay say while `backlog.runs.collect` is
+/// bound to no key.
+pub const COLLECT_UNBOUND: &str = "bind backlog.runs.collect in keys.toml to collect it";
+
+/// MOD-132 M3 P10: the line under a parked collect step, `<key> collects the branch` through the
+/// browse stack, so a rebound key is the one named, or [`COLLECT_UNBOUND`].
+fn collect_next(keys: &Keys) -> String {
+    keys.label(views::RUNS_BROWSE, Act::RunsCollect)
+        .map_or_else(
+            || COLLECT_UNBOUND.to_owned(),
+            |key| format!("{key} collects the branch"),
+        )
+}
+
 /// What a relayed request with no summary asks for (MOD-42 blueprint B-14: the transport named no
 /// call, or the scrubber refused it).
 const NO_SUMMARY: &str = "a permission";
+
+/// MOD-132 M3 P9: the collect question's title, and its last line.
+const COLLECT_QUESTION_TITLE: &str = "Collect branch";
+/// See [`COLLECT_QUESTION_TITLE`].
+const COLLECT_QUESTION: &str = "collect it?";
+
+/// MOD-132 M3 P9: the collect question's hint, `y collect · n not now` under the defaults.
+const CONFIRM_COLLECT_HINT: HintSpec = &[
+    Hint::One(Act::ConfirmYes, "collect"),
+    Hint::One(Act::ConfirmNo, "not now"),
+];
 
 /// The close-out question's title (MOD-115 M4 C7), both stages.
 const CLOSE_OUT_TITLE: &str = "Close out";
@@ -335,7 +364,8 @@ pub struct RunsTab {
     /// First visible run.
     scroll: Scroll,
     /// Index into [`RunsTab::entries`]: runs in reply order, steps in each run's own order
-    /// (`RunSummary.steps` is already sorted by `(position, attempt, fanout_index)`).
+    /// (`RunSummary.steps` sorted by `(position, attempt, fanout_index)`, then stably by
+    /// [`stage_band`] in [`RunsTab::on_runs`]).
     ///
     /// `None` while there is no run, which is also every state before the first `Runs` reply.
     selected: Option<usize>,
@@ -447,6 +477,19 @@ enum Mode {
     ConfirmCancel {
         /// The run to cancel.
         run: RunId,
+    },
+    /// `b` over a repo that needs the person's consent (MOD-132 M3 P9): `y` sends `Collect` with
+    /// the asked consents, `n` or `Esc` sends nothing.
+    ///
+    /// The question is the one captured at `b` and is not re-read while the dialog is open (R1
+    /// F4). A `y` over facts that moved since fails closed: the collect re-checks the tip, the
+    /// local tip and the paths against each consent (M1), and a repo they no longer match goes
+    /// back to `needs_consent`, so the next `b` asks again.
+    ConfirmCollect {
+        /// The parked run.
+        run: RunId,
+        /// What the `collect` verdict asked at `b`, one question per repo.
+        ask: CollectAsk,
     },
     /// `C`: the two-stage close-out confirmation (MOD-4 plan D167).
     CloseOut(CloseOutStage),
@@ -668,6 +711,12 @@ impl RunsTab {
     fn on_runs(&mut self, runs: &[RunSummary], ctx: &Ctx<'_>) {
         let kept = self.entry().and_then(|entry| self.entry_key(entry));
         self.runs = runs.to_vec();
+        // MOD-132 M3 P7: the store orders by position, which puts every stage first; a stable
+        // sort by band draws them where the run does them, so the list, the cursor and the flow
+        // agree.
+        for run in &mut self.runs {
+            run.steps.sort_by_key(|step| stage_band(step.position));
+        }
         let entries = self.entries();
         self.selected = kept
             .and_then(|kept| {
@@ -791,7 +840,7 @@ impl RunsTab {
                 | CloseOutStage::Typed { .. }
                 | CloseOutStage::InFlight,
             ) => views::CAPTURE,
-            Mode::ConfirmCancel { .. } => views::RUNS_CANCEL,
+            Mode::ConfirmCancel { .. } | Mode::ConfirmCollect { .. } => views::RUNS_CANCEL,
             Mode::CloseOut(CloseOutStage::Warn(_)) => views::RUNS_CONFIRM,
             Mode::CloseOut(CloseOutStage::Counting) => views::RUNS_COUNTING,
             Mode::Artifact { .. } => views::RUNS_ARTIFACT,
@@ -816,6 +865,17 @@ impl RunsTab {
                 }
                 Some(Act::ConfirmNo) => (Mode::Browse, Handled::Consumed),
                 _ => (Mode::ConfirmCancel { run }, modal_rest(stack, chord)),
+            },
+            Mode::ConfirmCollect { run, ask } => match ctx.keys().actions(stack, chord).first() {
+                Some(Act::ConfirmYes) => {
+                    ctx.request(command(Command::Collect {
+                        run,
+                        consents: ask.consents(),
+                    }));
+                    (Mode::Browse, Handled::Consumed)
+                }
+                Some(Act::ConfirmNo) => (Mode::Browse, Handled::Consumed),
+                _ => (Mode::ConfirmCollect { run, ask }, modal_rest(stack, chord)),
             },
             Mode::CloseOut(stage) => match self.item {
                 Some(item) => close_out_key(item, stage, key, stack, ctx),
@@ -897,8 +957,9 @@ impl RunsTab {
 
     /// One action verb in [`Mode::Browse`] (MOD-4 plan D168, blueprint §9.3): `backlog.runs.*`'s
     /// `approve`, `reject`, `retry`, `promote`, `select`, `accept` and `open` on the step under
-    /// the cursor, `cancel_run` and `cleanup` on its run, `unblock`, `start_run` and `close_out` on
-    /// the item, and `follow_up` on a running step (MOD-67 M5: acts, not characters).
+    /// the cursor, `cancel_run`, `cleanup` and `collect` on its run, `unblock`, `start_run` and
+    /// `close_out` on the item, and `follow_up` on a running step (MOD-67 M5: acts, not
+    /// characters).
     ///
     /// Each verb reads its verdict first: none yet says so, a refusal puts the guard's sentence
     /// on the status line, and only an `Ok` sends. Every request goes through `ctx.request`, so it
@@ -936,6 +997,27 @@ impl RunsTab {
                 if allowed(&actions.close_out, ctx) {
                     ctx.request(StoreRequest::Orch(OrchRequest::CloseOutPreview { item }));
                     self.mode = Mode::CloseOut(CloseOutStage::Counting);
+                }
+            }
+            // MOD-132 M3 P9: the run's `collect` verdict; a repo that needs consent asks first.
+            Act::RunsCollect => {
+                let Some(run) = self.entry_run().map(|run| run.id) else {
+                    ctx.emit(Action::Error(NO_RUN.to_owned()));
+                    return Handled::Consumed;
+                };
+                let verdict = actions.runs.get(&run).map_or_else(
+                    || Err(NOT_LOADED.to_owned()),
+                    |verdicts| verdicts.collect.clone(),
+                );
+                match verdict {
+                    Err(sentence) => ctx.emit(Action::Error(sentence)),
+                    Ok(ask) if ask.questions.is_empty() => {
+                        ctx.request(command(Command::Collect {
+                            run,
+                            consents: Vec::new(),
+                        }));
+                    }
+                    Ok(ask) => self.mode = Mode::ConfirmCollect { run, ask },
                 }
             }
             Act::RunsCancelRun | Act::RunsCleanup => {
@@ -1655,7 +1737,48 @@ fn who(agent: Option<&str>, model: Option<&str>) -> String {
     format!("{agent}/{model}")
 }
 
-/// One step's two lines (D197, MOD-115 M4 E10): the phase (the step's name), its status mark, its
+/// MOD-132 M3 P7: the collect stage's title in the list and the flow.
+const COLLECT_TITLE: &str = "collect branch";
+
+/// MOD-132 M3 P7: the stage a step at `position` is, by [`STAGE_KEYS`]: -4..=-1 are capture, pick,
+/// prepare and collect, and no other position is a stage. `RunStepSummary` carries no role or
+/// key, so the position names it: the store holds a stage to exactly a negative position
+/// (`chk_run_step_stage`, `run_step_refusal`), and the engine writes each key at its own
+/// `*_POSITION`, which `htui-core`'s `run.rs` pins.
+fn stage_of(position: i32) -> Option<&'static str> {
+    let at = usize::try_from(position.checked_add(4)?).ok()?;
+    STAGE_KEYS.get(at).copied()
+}
+
+/// MOD-132 M3 P7: the band a step at `position` is drawn in, in the order the run does it: 0 for
+/// pick and prepare, 1 for the nodes, 2 for collect (after the last node), 3 for capture (after
+/// collect). The list, the cursor and the flow all order a run's steps by it first.
+fn stage_band(position: i32) -> u8 {
+    match stage_of(position) {
+        None => 1,
+        Some(COLLECT_KEY) => 2,
+        Some(CAPTURE_KEY) => 3,
+        Some(_) => 0,
+    }
+}
+
+/// MOD-132 M3 P7: what a step is called in the list and the flow: `prepare · <target>` (or
+/// `prepare` when the run's target has no name), `collect branch`, `capture` and `pick` for the
+/// stages, and every other step its phase.
+fn step_title(step: &RunStepSummary, target: Option<&str>) -> String {
+    match stage_of(step.position) {
+        None => step.phase_name.clone(),
+        Some(PREPARE_KEY) => target.map_or_else(
+            || PREPARE_KEY.to_owned(),
+            |name| format!("{PREPARE_KEY} \u{b7} {name}"),
+        ),
+        Some(COLLECT_KEY) => COLLECT_TITLE.to_owned(),
+        Some(key) => key.to_owned(),
+    }
+}
+
+/// One step's two lines (D197, MOD-115 M4 E10): the phase (the step's [`step_title`], `target` the
+/// run's target name, MOD-132 M3 P7), its status mark, its
 /// usage and duration; then its [`place`] in the run's place column, its gate and the tail, the
 /// tail left blank when it wraps to [`tail_line`]. `siblings` are the steps of its run, which the
 /// place is read against, and `places` their [`place_width`], computed once per run (RV2-L2).
@@ -1665,6 +1788,7 @@ fn who(agent: Option<&str>, model: Option<&str>) -> String {
 fn step_lines(
     step: &RunStepSummary,
     siblings: &[RunStepSummary],
+    target: Option<&str>,
     places: usize,
     on_cursor: bool,
     accent: Style,
@@ -1675,7 +1799,7 @@ fn step_lines(
     let first = Line::from(vec![
         Span::styled(mark, name),
         Span::raw(" "),
-        Span::styled(cells::fit(&step.phase_name, PHASE_WIDTH), name),
+        Span::styled(cells::fit(&step_title(step, target), PHASE_WIDTH), name),
         Span::raw(" "),
         Span::styled(
             cells::fit(&mark_text(label::step_status(step.status)), STATUS_WIDTH),
@@ -1749,6 +1873,57 @@ fn note_line(step: &RunStepSummary, theme: &Theme) -> Option<Line<'static>> {
         Span::raw(blank(INDENT)),
         Span::styled(cells::fit(note, PANE - INDENT), theme.warning),
     ]))
+}
+
+/// MOD-132 M3 P10: the line under a parked collect step ([`collect_next`]), at the indent and
+/// wrapped to the pane, so [`COLLECT_UNBOUND`] is whole on two; none for any other step.
+fn collect_key_lines(step: &RunStepSummary, keys: &Keys, theme: &Theme) -> Vec<Line<'static>> {
+    if step.status != StepStatus::AwaitingApproval || stage_of(step.position) != Some(COLLECT_KEY) {
+        return Vec::new();
+    }
+    cells::wrap(&collect_next(keys), PANE - INDENT)
+        .into_iter()
+        .map(|row| {
+            Line::from(vec![
+                Span::raw(blank(INDENT)),
+                Span::styled(cells::fit(&row, PANE - INDENT), theme.warning),
+            ])
+        })
+        .collect()
+}
+
+/// MOD-132 M3 P9: the collect question's lines: per repo, `` `web` changes <paths> `` when it
+/// runs host-executing paths and `` `web` replaces <branch> at <short> `` when it rewrites the
+/// branch, then [`COLLECT_QUESTION`]. Each path is escaped as the orchestrator shows it.
+fn collect_lines(ask: &CollectAsk) -> Vec<String> {
+    let mut lines: Vec<String> = ask.questions.iter().flat_map(question_lines).collect();
+    lines.push(COLLECT_QUESTION.to_owned());
+    lines
+}
+
+/// One repo's lines in [`collect_lines`].
+fn question_lines(question: &CollectQuestion) -> Vec<String> {
+    let name = &question.repo_name;
+    let consent = &question.consent;
+    let mut lines = Vec::new();
+    if !consent.config_paths.is_empty() {
+        let paths: Vec<String> = consent
+            .config_paths
+            .iter()
+            .map(|path| display_path(path))
+            .collect();
+        lines.push(format!("`{name}` changes {}", paths.join(", ")));
+    }
+    if consent.force
+        && let Some(from) = &consent.from
+    {
+        lines.push(format!(
+            "`{name}` replaces {} at {}",
+            question.local_branch,
+            short_hash(from)
+        ));
+    }
+    lines
 }
 
 /// MOD-37 M5 (ANA-27 T5): the two lines under a step whose promoted chat opened without its
@@ -2033,7 +2208,8 @@ impl DetailTab for RunsTab {
                 | Act::RunsAccept
                 | Act::RunsStartRun
                 | Act::RunsCloseOut
-                | Act::RunsCleanup => {
+                | Act::RunsCleanup
+                | Act::RunsCollect => {
                     let handled = self.action(act, ctx);
                     // MOD-71 D11, MOD-74 D4: a mode that captures input ends a live gesture
                     // (blueprint B-8).
@@ -2397,6 +2573,7 @@ impl RunsTab {
         }
         if let Some((_, step)) = self.entry_step() {
             lines.extend(note_line(step, theme));
+            lines.extend(collect_key_lines(step, keys, theme));
             lines.extend(opening_lines(step, theme));
             if let Some(pending) = self.pending_on(step.id) {
                 lines.extend(permission_lines(pending, keys, theme));
@@ -2449,10 +2626,18 @@ impl RunsTab {
             for step in &run.steps {
                 let on_cursor = step_cursor == Some(step.id);
                 lines.extend(step_lines(
-                    step, &run.steps, places, on_cursor, accent, theme,
+                    step,
+                    &run.steps,
+                    run.target_name.as_deref(),
+                    places,
+                    on_cursor,
+                    accent,
+                    theme,
                 ));
                 lines.extend(tail_line(step, places, theme));
                 lines.extend(note_line(step, theme));
+                // MOD-132 M3 P10: a parked collect names the key that answers it.
+                lines.extend(collect_key_lines(step, keys, theme));
                 // MOD-37 M5 (ANA-27 T5): how the step's chat opened, after R-3's reason.
                 lines.extend(opening_lines(step, theme));
                 // MOD-42 D14: the request's two lines belong to the step, so the cursor's end
@@ -2489,6 +2674,7 @@ impl RunsTab {
             Mode::Browse
             | Mode::Artifact { .. }
             | Mode::ConfirmCancel { .. }
+            | Mode::ConfirmCollect { .. }
             | Mode::CloseOut(_) => Vec::new(),
         }
     }
@@ -2499,6 +2685,7 @@ impl RunsTab {
     fn question(&self, keys: &Keys) -> Option<Question<'_>> {
         let (title, lines, input) = match &self.mode {
             Mode::ConfirmCancel { .. } => (CANCEL_TITLE, vec![CANCEL_QUESTION.to_owned()], None),
+            Mode::ConfirmCollect { ask, .. } => (COLLECT_QUESTION_TITLE, collect_lines(ask), None),
             Mode::CloseOut(CloseOutStage::Warn(preview)) => (
                 CLOSE_OUT_TITLE,
                 vec![close_out_summary(preview, None)],
@@ -2548,6 +2735,7 @@ impl RunsTab {
             Mode::RejectNote { .. } => REJECT_HINT,
             Mode::FollowUp { .. } => FOLLOW_UP_HINT,
             Mode::ConfirmCancel { .. } => CONFIRM_CANCEL_HINT,
+            Mode::ConfirmCollect { .. } => CONFIRM_COLLECT_HINT,
             Mode::CloseOut(CloseOutStage::Counting) => COUNTING_HINT,
             Mode::CloseOut(CloseOutStage::Warn(_)) => WARN_HINT,
             Mode::CloseOut(CloseOutStage::Naming { .. }) => NAMING_HINT,
@@ -2568,14 +2756,18 @@ mod tests {
     use crossterm::event::{KeyCode, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
     use htui_core::fixtures::{demo_at, ids};
     use htui_core::model::{
+        CAPTURE_POSITION, COLLECT_POSITION, PREPARE_POSITION, Status, TargetId,
+    };
+    use htui_core::model::{CollectConsent, RepoId};
+    use htui_core::model::{
         FOLLOW_UP_EMPTY, FOLLOW_UP_RUN_CANCELLED, FOLLOW_UP_SESSION_CANCELLED,
         FOLLOW_UP_SESSION_ENDED, GateOutcome, PermissionStatus, ProjectRef, RelaySessionId,
         RunCommandId, Scope, executor_scrub_refusal,
     };
-    use htui_core::model::{Status, TargetId};
     use htui_core::seed::LOCAL_TARGET_NAME;
     use htui_core::store::{MemStore, ReadStore};
     use htui_orch::Rest;
+    use htui_worker::CollectQuestion;
     use serde_json::json;
 
     /// Everything a `Ctx` borrows, kept alive for the length of a test.
@@ -2933,6 +3125,7 @@ mod tests {
         let [_, second] = step_lines(
             &step,
             std::slice::from_ref(&step),
+            None,
             place_width(std::slice::from_ref(&step)),
             false,
             theme.accent,
@@ -3280,6 +3473,7 @@ mod tests {
                 let [first, second] = step_lines(
                     step,
                     &steps,
+                    None,
                     place_width(&steps),
                     on_cursor,
                     theme.accent,
@@ -3333,6 +3527,7 @@ mod tests {
         let [_, gate] = step_lines(
             &steps[5],
             &steps,
+            None,
             place_width(&steps),
             false,
             theme.accent,
@@ -3359,6 +3554,7 @@ mod tests {
         let [_, second] = step_lines(
             &steps[4],
             steps,
+            None,
             place_width(steps),
             false,
             theme.accent,
@@ -3388,6 +3584,7 @@ mod tests {
                 let [_, second] = step_lines(
                     step,
                     &steps,
+                    None,
                     place_width(&steps),
                     false,
                     theme.accent,
@@ -3407,6 +3604,7 @@ mod tests {
         let [single, second] = step_lines(
             &base,
             std::slice::from_ref(&base),
+            None,
             place_width(std::slice::from_ref(&base)),
             false,
             theme.accent,
@@ -3671,6 +3869,222 @@ mod tests {
         );
     }
 
+    /// MOD-132 M3 P7: each reserved position names its stage, pinned against the engine's
+    /// constants; no other position names one.
+    #[test]
+    fn stage_of_maps_each_reserved_position_to_its_key() {
+        assert_eq!(stage_of(CAPTURE_POSITION), Some(CAPTURE_KEY));
+        assert_eq!(stage_of(PREPARE_POSITION), Some(PREPARE_KEY));
+        assert_eq!(stage_of(COLLECT_POSITION), Some(COLLECT_KEY));
+        for (at, key) in (-4..).zip(STAGE_KEYS) {
+            assert_eq!(stage_of(at), Some(key), "position {at}");
+        }
+        for position in [i32::MIN, -5, 0, 1, i32::MAX] {
+            assert_eq!(stage_of(position), None, "position {position}");
+        }
+    }
+
+    /// The name of the child-box target [`staged_run`] runs on; short enough that
+    /// `prepare · box-2` fills the phase column whole.
+    const STAGED_TARGET: &str = "box-2";
+
+    /// A stage row at the reserved `position`, its key as its phase, on `base`'s other fields; only
+    /// a done one keeps `base`'s times.
+    fn stage_step(base: &RunStepSummary, position: i32, status: StepStatus) -> RunStepSummary {
+        let settled = status == StepStatus::Done;
+        RunStepSummary {
+            started_at: base.started_at.filter(|_| settled),
+            finished_at: base.finished_at.filter(|_| settled),
+            id: StepId::new(),
+            position,
+            attempt: 1,
+            fanout_index: 0,
+            phase_name: stage_of(position).expect("a reserved position").to_owned(),
+            status,
+            agent_id: None,
+            model: None,
+            agent_name: None,
+            gate_outcome: None,
+            gate_note: None,
+            prompt_tokens: None,
+            trimmed: false,
+            usage: None,
+            selected: None,
+            promoted_at: None,
+            opening: None,
+            ..base.clone()
+        }
+    }
+
+    /// `FEAT-1`'s walk driven on [`STAGED_TARGET`], its steps in the store's order (by position):
+    /// capture, prepare and collect, then the four nodes. Prepare is done, the rest pending.
+    async fn staged_run() -> RunSummary {
+        let run = placed(
+            feat_1_runs().await.remove(0),
+            TargetId::new(),
+            STAGED_TARGET,
+            TargetSource::Item,
+        );
+        let base = run.steps[0].clone();
+        let mut steps = vec![
+            stage_step(&base, CAPTURE_POSITION, StepStatus::Pending),
+            stage_step(&base, PREPARE_POSITION, StepStatus::Done),
+            stage_step(&base, COLLECT_POSITION, StepStatus::Pending),
+        ];
+        steps.extend(run.steps.iter().cloned());
+        RunSummary { steps, ..run }
+    }
+
+    /// A Runs pane over `run`, what its reply asked for drained.
+    fn pane_over(shell: &Shell, run: RunSummary) -> RunsTab {
+        let mut pane = RunsTab::new();
+        pane.on_item_change(Some(ids::HTUI_FEAT_1));
+        pane.on_reply(&StoreReply::Runs(vec![run]), &mut shell.ctx());
+        let _ = shell.emit.take();
+        pane
+    }
+
+    /// The titles [`staged_run`]'s steps are drawn under, in drawn order: prepare first, the
+    /// nodes, collect after the last node, capture last.
+    async fn staged_titles() -> Vec<String> {
+        let nodes = feat_1_runs().await.remove(0).steps;
+        let mut titles = vec![format!("prepare \u{b7} {STAGED_TARGET}")];
+        titles.extend(nodes.into_iter().map(|step| step.phase_name));
+        titles.extend(["collect branch".to_owned(), "capture".to_owned()]);
+        titles
+    }
+
+    /// MOD-132 M3 P7: a driven run lists prepare first, collect after the last node and capture
+    /// last, whatever the store's order; snapshot.
+    #[tokio::test]
+    async fn a_driven_run_lists_prepare_first_and_collect_last() {
+        let shell = Shell::new();
+        let pane = pane_over(&shell, staged_run().await);
+        let titles: Vec<String> = pane.runs[0]
+            .steps
+            .iter()
+            .map(|step| step_title(step, Some(STAGED_TARGET)))
+            .collect();
+        assert_eq!(titles, staged_titles().await);
+        let drawn = drawn_at(&pane, &shell, PANE_WIDTH, 24);
+        let rows: Vec<&String> = drawn
+            .iter()
+            .filter(|row| {
+                ["prepare", "collect branch", "capture"]
+                    .iter()
+                    .any(|title| row.contains(title))
+            })
+            .collect();
+        assert_eq!(rows.len(), 3, "{drawn:#?}");
+        assert!(rows[0].contains("prepare \u{b7} box-2"), "{drawn:#?}");
+        assert!(rows[1].contains("collect branch"), "{drawn:#?}");
+        assert!(rows[2].contains("capture"), "{drawn:#?}");
+        insta::assert_snapshot!("the_list_names_the_stages", drawn.join("\n"));
+    }
+
+    /// MOD-132 M3 P7: the flow draws the stages in the list's order, under the same titles;
+    /// snapshot.
+    #[tokio::test]
+    async fn the_flow_names_the_stages() {
+        let shell = Shell::new();
+        let mut pane = pane_over(&shell, staged_run().await);
+        pane.on_key(key(KeyCode::Char('v')), &mut shell.ctx());
+        assert_eq!(pane.view, View::Flow);
+        let drawn = drawn_at(&pane, &shell, PANE_WIDTH, 72);
+        let at = |title: &str| {
+            drawn
+                .iter()
+                .position(|row| row.contains(title))
+                .unwrap_or_else(|| panic!("{title} is drawn: {drawn:#?}"))
+        };
+        let (prepare, collect, capture) = (
+            at("prepare \u{b7} box-2"),
+            at("collect branch"),
+            at("capture"),
+        );
+        let node = at(&staged_titles().await[1]);
+        assert!(
+            prepare < node && node < collect && collect < capture,
+            "{drawn:#?}"
+        );
+        insta::assert_snapshot!("the_flow_names_the_stages", drawn.join("\n"));
+    }
+
+    /// MOD-132 M3 P7: a prepare whose target has no name reads `prepare`; every stage reads its
+    /// title and a node its phase.
+    #[tokio::test]
+    async fn a_prepare_without_a_target_name_reads_prepare() {
+        let run = staged_run().await;
+        let at = |position: i32| {
+            run.steps
+                .iter()
+                .find(|step| step.position == position)
+                .expect("the stage is in the run")
+        };
+        assert_eq!(step_title(at(PREPARE_POSITION), None), "prepare");
+        assert_eq!(
+            step_title(at(PREPARE_POSITION), Some("box-2")),
+            "prepare \u{b7} box-2"
+        );
+        assert_eq!(step_title(at(COLLECT_POSITION), None), "collect branch");
+        assert_eq!(step_title(at(CAPTURE_POSITION), None), "capture");
+        let pick = RunStepSummary {
+            position: -3,
+            ..at(PREPARE_POSITION).clone()
+        };
+        assert_eq!(step_title(&pick, Some("box-2")), "pick");
+        let node = at(0);
+        assert_eq!(step_title(node, Some("box-2")), node.phase_name);
+
+        let shell = Shell::new();
+        let pane = pane_over(
+            &shell,
+            RunSummary {
+                target_name: None,
+                ..run.clone()
+            },
+        );
+        let drawn = drawn_at(&pane, &shell, PANE_WIDTH, 24);
+        let row = drawn
+            .iter()
+            .find(|row| row.contains("prepare"))
+            .unwrap_or_else(|| panic!("prepare is drawn: {drawn:#?}"));
+        assert!(!row.contains('\u{b7}'), "{row:?}");
+    }
+
+    /// MOD-132 M3 P7: `J` and `K` walk the steps in the order they are drawn, stages included.
+    #[tokio::test]
+    async fn the_cursor_walks_the_stages_in_drawn_order() {
+        let shell = Shell::new();
+        let mut pane = pane_over(&shell, staged_run().await);
+        let expected = staged_titles().await;
+        let title = |pane: &RunsTab| {
+            let (_, step) = pane.entry_step().expect("a step is under the cursor");
+            step_title(step, Some(STAGED_TARGET))
+        };
+        let mut down = vec![title(&pane)];
+        for _ in 1..expected.len() {
+            pane.on_key(key(KeyCode::Char('J')), &mut shell.ctx());
+            down.push(title(&pane));
+            let drawn = lines(&pane, &shell);
+            let fitted = cells::fit(&title(&pane), PHASE_WIDTH);
+            assert!(
+                drawn
+                    .iter()
+                    .any(|row| row.starts_with(CURSOR) && row.contains(fitted.trim_end())),
+                "the cursor row is the step's: {drawn:#?}"
+            );
+        }
+        assert_eq!(down, expected);
+        let mut up = vec![title(&pane)];
+        for _ in 1..expected.len() {
+            pane.on_key(key(KeyCode::Char('K')), &mut shell.ctx());
+            up.push(title(&pane));
+        }
+        up.reverse();
+        assert_eq!(up, expected);
+    }
+
     /// D170: no clock is read in `render`, so a step still running has no duration yet.
     #[tokio::test]
     async fn a_running_step_shows_no_duration() {
@@ -3684,6 +4098,7 @@ mod tests {
         let [first, _] = step_lines(
             &running,
             std::slice::from_ref(&running),
+            None,
             place_width(std::slice::from_ref(&running)),
             false,
             theme.accent,
@@ -3835,6 +4250,7 @@ mod tests {
         let [first, _] = step_lines(
             &step,
             std::slice::from_ref(&step),
+            None,
             place_width(std::slice::from_ref(&step)),
             false,
             theme.accent,
@@ -3926,6 +4342,11 @@ mod tests {
                         RunActions {
                             cancel: verdict("cancel"),
                             cleanup: verdict("cleanup"),
+                            collect: if allow {
+                                Ok(CollectAsk::default())
+                            } else {
+                                Err(refused("collect"))
+                            },
                         },
                     )
                 })
@@ -7746,8 +8167,16 @@ mod tests {
         let lines: Vec<[String; 2]> = slot
             .iter()
             .map(|step| {
-                step_lines(step, &slot, place_width(&slot), false, theme.accent, &theme)
-                    .map(|l| text(&l))
+                step_lines(
+                    step,
+                    &slot,
+                    None,
+                    place_width(&slot),
+                    false,
+                    theme.accent,
+                    &theme,
+                )
+                .map(|l| text(&l))
             })
             .collect();
         assert!(lines[0][0].starts_with("  prd "), "{:?}", lines[0][0]);
@@ -7771,6 +8200,7 @@ mod tests {
         let [_, second] = step_lines(
             &plain,
             std::slice::from_ref(&plain),
+            None,
             place_width(std::slice::from_ref(&plain)),
             false,
             theme.accent,
@@ -7798,7 +8228,15 @@ mod tests {
 
     /// A step's lines as the list draws them: [`step_lines`], then the wrapped tail if any.
     fn drawn(step: &RunStepSummary, slot: &[RunStepSummary], theme: &Theme) -> Vec<String> {
-        let [first, second] = step_lines(step, slot, place_width(slot), false, theme.accent, theme);
+        let [first, second] = step_lines(
+            step,
+            slot,
+            None,
+            place_width(slot),
+            false,
+            theme.accent,
+            theme,
+        );
         let mut lines = vec![first, second];
         lines.extend(tail_line(step, place_width(slot), theme));
         for line in &lines {
@@ -7890,6 +8328,7 @@ mod tests {
                 let lines = step_lines(
                     &step,
                     std::slice::from_ref(&step),
+                    None,
                     place_width(std::slice::from_ref(&step)),
                     on_cursor,
                     theme.accent,
@@ -8139,6 +8578,229 @@ mod tests {
         assert_eq!(question.hint, "Y cancel it \u{b7} n keep it");
     }
 
+    // -----------------------------------------------------------------------------------------
+    // MOD-132 M3 P9, P10: the collect key, its question, and the key named.
+    // -----------------------------------------------------------------------------------------
+
+    /// A 40-hex tip of one repeated digit.
+    fn tip(digit: char) -> String {
+        digit.to_string().repeat(40)
+    }
+
+    /// A collect question: `web` with host-executing paths over a branch it rewrites, or `api`
+    /// with paths alone over a branch that did not exist.
+    fn collect_question(rewrite: bool) -> CollectQuestion {
+        let (name, from) = if rewrite {
+            ("web", Some(tip('b')))
+        } else {
+            ("api", None)
+        };
+        CollectQuestion {
+            repo: RepoId::new(),
+            repo_name: name.to_owned(),
+            local_branch: "htui/item/FEAT-1".to_owned(),
+            consent: CollectConsent {
+                tip: tip('a'),
+                force: from.is_some(),
+                from,
+                config_paths: vec![".github/workflows/ci.yml".to_owned(), ".envrc".to_owned()],
+            },
+        }
+    }
+
+    /// A `FEAT-1` pane whose verdicts all allow, the cursor's run's `collect` verdict `collect`.
+    async fn collecting(shell: &Shell, collect: Result<CollectAsk, String>) -> RunsTab {
+        let mut pane = pane(shell).await;
+        let mut actions = verdicts(ids::HTUI_FEAT_1, &pane.runs, true, DocumentId::new());
+        let run = pane.runs[0].id;
+        actions
+            .runs
+            .get_mut(&run)
+            .expect("the run's verdicts")
+            .collect = collect;
+        pane.on_reply(&StoreReply::RunActions(Box::new(actions)), &mut shell.ctx());
+        let _ = shell.emit.take();
+        pane
+    }
+
+    /// P9: `b` on a run that runs on this box puts the guard's sentence on the status line and
+    /// sends nothing.
+    #[tokio::test]
+    async fn b_on_a_local_run_shows_the_not_driven_sentence() {
+        let shell = Shell::new();
+        let probe = pane(&shell).await;
+        let sentence = format!(
+            "run {} cannot be collected: it runs on this box, so its work is here already",
+            probe.runs[0].id
+        );
+        let mut pane = collecting(&shell, Err(sentence.clone())).await;
+        assert_eq!(
+            pane.on_key(key(KeyCode::Char('b')), &mut shell.ctx()),
+            Handled::Consumed
+        );
+        let emitted = shell.emit.take();
+        assert!(
+            matches!(emitted.as_slice(), [Action::Error(said)] if *said == sentence),
+            "{emitted:?}"
+        );
+        assert!(!pane.captures_input(), "a refused collect asks nothing");
+        assert_refused(key(KeyCode::Char('b')), "collect").await;
+    }
+
+    /// P9: `b` with no repo to confirm sends `Collect` at once, with no consent.
+    #[tokio::test]
+    async fn b_with_nothing_to_confirm_sends_collect_at_once() {
+        let (pane, action, _) = allowed_emit(key(KeyCode::Char('b')), 0).await;
+        assert_eq!(
+            sent_command(&action),
+            Some(&Command::Collect {
+                run: pane.runs[0].id,
+                consents: Vec::new(),
+            })
+        );
+        assert!(!pane.captures_input(), "nothing to confirm asks nothing");
+    }
+
+    /// P9: `b` over a repo that needs the person's consent asks first, naming its paths and the
+    /// rewrite; `y` sends exactly the asked consents, `n` sends nothing. Snapshot.
+    #[tokio::test]
+    async fn b_over_a_needs_consent_repo_asks_first() {
+        let ask = CollectAsk {
+            questions: vec![collect_question(false), collect_question(true)],
+        };
+        let shell = Shell::new();
+        let mut pane = collecting(&shell, Ok(ask.clone())).await;
+        let run = pane.runs[0].id;
+        assert_eq!(
+            pane.on_key(key(KeyCode::Char('b')), &mut shell.ctx()),
+            Handled::Consumed
+        );
+        assert!(shell.emit.take().is_empty(), "nothing is sent before `y`");
+        assert!(pane.captures_input(), "the question captures the keys");
+        let rows = drawn_at(&pane, &shell, PANE_WIDTH, 24);
+        let (inside, border) = asked(&rows, "Collect branch");
+        // The modal wraps each line; the lines themselves are pinned below.
+        assert!(inside.contains("`web` replaces"), "{rows:#?}");
+        assert!(inside.contains("bbbbbbb"), "{rows:#?}");
+        assert!(inside.contains("collect it?"), "{rows:#?}");
+        assert!(border.contains("y collect \u{b7} n not now"), "{border:?}");
+        assert!(pane.key_hint(Keys::compiled(), &shell.theme).is_none());
+        let question = pane
+            .question(Keys::compiled())
+            .expect("the collect question");
+        assert_eq!(
+            question.lines,
+            [
+                "`api` changes .github/workflows/ci.yml, .envrc",
+                "`web` changes .github/workflows/ci.yml, .envrc",
+                "`web` replaces htui/item/FEAT-1 at bbbbbbb",
+                "collect it?",
+            ]
+        );
+        insta::assert_snapshot!("the_collect_question", rows.join("\n"));
+
+        pane.on_key(key(KeyCode::Char('y')), &mut shell.ctx());
+        let emitted = shell.emit.take();
+        let sent: Vec<&Command> = emitted.iter().filter_map(sent_command).collect();
+        assert_eq!(
+            sent,
+            [&Command::Collect {
+                run,
+                consents: ask.consents(),
+            }]
+        );
+        assert!(!pane.captures_input(), "`y` goes back to browsing");
+
+        let mut pane = collecting(&shell, Ok(ask)).await;
+        pane.on_key(key(KeyCode::Char('b')), &mut shell.ctx());
+        pane.on_key(key(KeyCode::Char('n')), &mut shell.ctx());
+        assert!(shell.emit.take().is_empty(), "`n` sends nothing");
+        assert!(!pane.captures_input(), "`n` goes back to browsing");
+    }
+
+    /// [`staged_run`] parked at its `collect` stage.
+    async fn parked_at_collect() -> RunSummary {
+        let mut run = staged_run().await;
+        run.status = RunStatus::AwaitingApproval;
+        for step in &mut run.steps {
+            if stage_of(step.position) == Some(COLLECT_KEY) {
+                step.status = StepStatus::AwaitingApproval;
+            }
+        }
+        run
+    }
+
+    /// The list's rows as text.
+    fn list_texts(pane: &RunsTab, keys: &Keys, theme: &Theme) -> Vec<String> {
+        pane.list_lines(keys, theme)
+            .0
+            .iter()
+            .map(|line| {
+                line.spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect()
+    }
+
+    /// P10: a parked collect step names the collect key on the line after its own.
+    #[tokio::test]
+    async fn the_parked_collect_step_names_its_key() {
+        let shell = Shell::new();
+        let pane = pane_over(&shell, parked_at_collect().await);
+        let rows = list_texts(&pane, Keys::compiled(), &shell.theme);
+        let collect = rows
+            .iter()
+            .position(|row| row.contains(COLLECT_TITLE))
+            .unwrap_or_else(|| panic!("the collect step is listed: {rows:#?}"));
+        let named = rows
+            .iter()
+            .position(|row| row.trim() == "b collects the branch")
+            .unwrap_or_else(|| panic!("the key is named: {rows:#?}"));
+        assert!(named > collect + 1, "under the step's two lines: {rows:#?}");
+        assert_eq!(
+            rows.iter().filter(|row| row.contains("collects")).count(),
+            1,
+            "{rows:#?}"
+        );
+
+        // A collect step that is not parked names nothing.
+        let shell = Shell::new();
+        let pane = pane_over(&shell, staged_run().await);
+        let rows = list_texts(&pane, Keys::compiled(), &shell.theme);
+        assert!(
+            !rows.iter().any(|row| row.contains("collects")),
+            "{rows:#?}"
+        );
+    }
+
+    /// P10: a rebound collect key is the one the pane names; an unbound one says where to bind
+    /// it.
+    #[tokio::test]
+    async fn a_rebound_collect_key_is_the_one_named() {
+        let shell = Shell::new();
+        let pane = pane_over(&shell, parked_at_collect().await);
+        let rebound = crate::keys::load_str("version = 2\n[backlog.runs]\ncollect = \"ctrl-b\"\n")
+            .expect("loads");
+        let rows = list_texts(&pane, &rebound, &shell.theme);
+        assert!(
+            rows.iter()
+                .any(|row| row.trim() == "Ctrl+b collects the branch"),
+            "{rows:#?}"
+        );
+        let unbound =
+            crate::keys::load_str("version = 2\n[backlog.runs]\ncollect = []\n").expect("loads");
+        let rows = list_texts(&pane, &unbound, &shell.theme);
+        let joined: Vec<&str> = rows.iter().map(|row| row.trim()).collect();
+        assert!(
+            joined
+                .join(" ")
+                .contains("bind backlog.runs.collect in keys.toml to collect it"),
+            "whole, wrapped under the step: {rows:#?}"
+        );
+    }
+
     /// E9 (MOD-85): the run entry under the cursor (a run with no step) is the selection band
     /// on its kind cell, legible without colour; the other cells keep their roles.
     #[tokio::test]
@@ -8179,6 +8841,7 @@ mod tests {
         let [on, _] = step_lines(
             &step,
             std::slice::from_ref(&step),
+            None,
             place_width(std::slice::from_ref(&step)),
             true,
             accent,
@@ -8191,6 +8854,7 @@ mod tests {
         let [off, _] = step_lines(
             &step,
             std::slice::from_ref(&step),
+            None,
             place_width(std::slice::from_ref(&step)),
             false,
             accent,
@@ -8217,6 +8881,7 @@ mod tests {
         let [on, _] = step_lines(
             &step,
             std::slice::from_ref(&step),
+            None,
             place_width(std::slice::from_ref(&step)),
             true,
             accent,
@@ -8233,6 +8898,7 @@ mod tests {
         let [off, _] = step_lines(
             &step,
             std::slice::from_ref(&step),
+            None,
             place_width(std::slice::from_ref(&step)),
             false,
             accent,

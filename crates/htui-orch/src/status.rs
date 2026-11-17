@@ -8,7 +8,7 @@
 use core::fmt;
 
 use htui_core::model::{
-    EdgeKind, GateOutcome, GraphSnapshot, RunStep, StepId, StepRole, StepStatus,
+    COLLECT_KEY, EdgeKind, GateOutcome, GraphSnapshot, RunStep, StepId, StepRole, StepStatus,
     missing_tags_failure,
 };
 use htui_core::scrub::Unmasked;
@@ -607,6 +607,9 @@ pub(crate) fn cursor_by_position(snapshot: &GraphSnapshot, steps: &[RunStep]) ->
 /// either: a stopped step resumes only through `Engine::resume_stopped`, never a park's resume.
 /// `Engine::resume`'s own walk and `Unblock`'s third case (plan D161) both read this one
 /// predicate, so the two cannot drift.
+///
+/// The cursor alone cannot see a stage park: a run parked at its `collect` stage (MOD-132) reads
+/// `Finished` here, and [`run_resumable`] is the reader that refuses it.
 #[must_use]
 pub fn resumable_park(cursor: &Cursor) -> bool {
     matches!(
@@ -692,8 +695,19 @@ pub fn position_of(cursor: &Cursor, steps: &[RunStep]) -> Option<i32> {
 /// [`crashed_rejection`]). A sibling's owed `Decide` sorts first, so the first cursor alone could
 /// read resumable over a step still waiting on a human. On a linear graph `ready` holds one node
 /// cursor, so this is `resumable(&cursor(..), steps)`.
+///
+/// MOD-132 M3 R1: a run parked at its `collect` stage (the stage row
+/// [`RunStep::is_stage`]`(COLLECT_KEY)` is `awaiting_approval`) is not resumable either. Its walk
+/// is `Finished`, every node done, yet the park waits on a human to collect the work, not on a
+/// crashed command's unpark; only the collect key or a cancel moves it on.
 #[must_use]
 pub fn run_resumable(snapshot: &GraphSnapshot, steps: &[RunStep]) -> bool {
+    if steps
+        .iter()
+        .any(|step| step.is_stage(COLLECT_KEY) && step.status == StepStatus::AwaitingApproval)
+    {
+        return false;
+    }
     let ready = crate::walk::ready(snapshot, steps);
     !ready.is_empty() && ready.iter().all(|cursor| resumable(cursor, steps))
 }
@@ -931,6 +945,57 @@ mod tests {
         );
         let running = row(&snapshot, "c", 1, StepStatus::Running);
         assert!(!run_resumable(&snapshot, &[a, rejected, running]));
+    }
+
+    /// MOD-132 M3 R1 (F1): a driven run parked at its `collect` stage waits on a human even though
+    /// every node is done (`Cursor::Finished`), so it is not resumable; the same run with its
+    /// `collect` stage row anywhere but `awaiting_approval` still is.
+    #[test]
+    fn a_run_parked_at_collect_is_not_resumable() {
+        use htui_core::model::{
+            COLLECT_KEY, COLLECT_POSITION, PREPARE_KEY, PREPARE_POSITION, StepRole,
+        };
+
+        let snapshot = snapshot();
+        let mut steps = steps_of(ids::RUN_1);
+        for step in &mut steps {
+            step.status = StepStatus::Done;
+        }
+        assert_eq!(cursor(&snapshot, &steps), Cursor::Finished);
+        let stage = |key: &str, position: i32, status: StepStatus| {
+            let mut row = steps[0].clone();
+            row.id = StepId::new();
+            row.position = position;
+            row.role = StepRole::Stage;
+            row.node_key = Some(key.to_owned());
+            row.status = status;
+            row
+        };
+        let with = |collect: StepStatus| {
+            let mut rows = steps.clone();
+            rows.push(stage(PREPARE_KEY, PREPARE_POSITION, StepStatus::Done));
+            rows.push(stage(COLLECT_KEY, COLLECT_POSITION, collect));
+            rows
+        };
+        assert!(run_resumable(&snapshot, &steps), "no stage rows: as before");
+        assert!(
+            !run_resumable(&snapshot, &with(StepStatus::AwaitingApproval)),
+            "parked at collect waits on a human"
+        );
+        for status in [StepStatus::Pending, StepStatus::Done] {
+            assert!(
+                run_resumable(&snapshot, &with(status)),
+                "a {status} collect stage row parks nothing"
+            );
+        }
+        let mut node = stage(COLLECT_KEY, COLLECT_POSITION, StepStatus::AwaitingApproval);
+        node.role = StepRole::Step;
+        let mut rows = steps.clone();
+        rows.push(node);
+        assert!(
+            run_resumable(&snapshot, &rows),
+            "a node row keyed `collect` is no stage"
+        );
     }
 
     /// MOD-138 M2 D7: a `fails` or `asks_you` loop's escalation names the kind, both ends and the

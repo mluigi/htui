@@ -708,6 +708,8 @@ pub enum Act {
     RunsCleanup,
     /// `backlog.runs.unblock`: unblock the item.
     RunsUnblock,
+    /// `backlog.runs.collect`: collect the run's branch into this box (MOD-132 M3).
+    RunsCollect,
     /// `backlog.runs.start_run`: start a run.
     RunsStartRun,
     /// `backlog.runs.close_out`: close the item out.
@@ -2145,6 +2147,14 @@ pub static CATALOGUE: &[ActionSpec] = &[
     ),
     // runs.rs:828.
     row(Act::RunsUnblock, BacklogRuns, "unblock", &["u"], "unblock"),
+    // MOD-132 M3: `b` brings the branch home; runs.rs `collect`.
+    row(
+        Act::RunsCollect,
+        BacklogRuns,
+        "collect",
+        &["b"],
+        "collect branch",
+    ),
     // runs.rs:833.
     row(
         Act::RunsStartRun,
@@ -3153,6 +3163,7 @@ mod tests {
         Act::WorkspacesResume,
         Act::LeaveStop,
         Act::WorkspacesTarget,
+        Act::RunsCollect,
     ];
 
     /// `act`'s index in [`ALL`]. No wildcard arm: a new variant fails to compile here until it is
@@ -3416,6 +3427,7 @@ mod tests {
             Act::WorkspacesResume => 254,
             Act::LeaveStop => 255,
             Act::WorkspacesTarget => 256,
+            Act::RunsCollect => 257,
         }
     }
 
@@ -3458,7 +3470,8 @@ mod tests {
         // MOD-116 M3 D14: `workspaces.new`, 256; `workspaces.target`, 257.
         // MOD-116 M3 D14: `workspaces.new` took the retired `settings.hierarchy.new_workspace`'s
         // slot, 256.
-        assert_eq!(CATALOGUE.len(), 257);
+        // MOD-132 M3 P8: `backlog.runs.collect`, 258.
+        assert_eq!(CATALOGUE.len(), 258);
         let acts: HashSet<Act> = CATALOGUE.iter().map(|row| row.act).collect();
         assert_eq!(acts.len(), CATALOGUE.len(), "an act has two rows");
         for row in CATALOGUE {

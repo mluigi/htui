@@ -149,7 +149,7 @@ async fn migrations_apply_on_a_clean_database() {
         applied,
         vec![
             1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24,
-            25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44
+            25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45
         ],
         "0001_init.sql, MOD-2 milestone 5's 0002_agent_probe.sql, MOD-4 milestone 1's \
          0003_orchestration.sql, MOD-4 milestone 4's 0004_max_agents_per_run_default.sql, \
@@ -170,7 +170,8 @@ async fn migrations_apply_on_a_clean_database() {
          0037_stopped_run_index.sql, MOD-159 M1's 0038_indexer_lease.sql, MOD-133 M1's \
          0039_integration.sql, MOD-130 M1's 0040_execution_targets.sql, MOD-127 M1's \
          0041_toolbox_binding.sql, MOD-127 M2's 0042_mcp_server.sql, MOD-132 M2's \
-         0043_run_collect.sql and MOD-127 M3's 0044_command_env_preset.sql, in ordinal order"
+         0043_run_collect.sql, MOD-127 M3's 0044_command_env_preset.sql and MOD-132 M3's \
+         0045_run_collect_local_tip.sql, in ordinal order"
     );
 
     let present: BTreeSet<String> = sqlx::query_scalar(
@@ -4617,8 +4618,8 @@ async fn connect_reports_pending_on_a_bare_database() {
 
     assert_eq!(
         db.migrations_at_connect,
-        MigrationState::Pending(44),
-        "forty-four embedded migrations, none applied (through MOD-127 M3's 0044_command_env_preset.sql)"
+        MigrationState::Pending(45),
+        "forty-five embedded migrations, none applied (through MOD-132 M3's 0045_run_collect_local_tip.sql)"
     );
 
     db.drop_db().await;
@@ -4718,8 +4719,8 @@ async fn a_headless_connect_never_migrates() {
     };
     assert_eq!(
         db.migrations_at_connect,
-        MigrationState::Pending(44),
-        "forty-four embedded migrations, through MOD-127 M3's 0044_command_env_preset.sql"
+        MigrationState::Pending(45),
+        "forty-five embedded migrations, through MOD-132 M3's 0045_run_collect_local_tip.sql"
     );
 
     let refused = PgStore::connect_headless(&db.url, &db.identity, HEADLESS_WAIT, PoolSize::TUI)
@@ -4727,8 +4728,8 @@ async fn a_headless_connect_never_migrates() {
         .expect_err("a pending schema is refused");
     assert_eq!(
         refused,
-        HeadlessError::MigrationsPending(44),
-        "every one of the forty-four, through MOD-127 M3's 0044_command_env_preset.sql, is pending"
+        HeadlessError::MigrationsPending(45),
+        "every one of the forty-five, through MOD-132 M3's 0045_run_collect_local_tip.sql, is pending"
     );
     assert_eq!(
         common::count(&db.pool, "_sqlx_migrations").await,
@@ -4750,8 +4751,8 @@ async fn a_headless_connect_never_migrates() {
         .expect_err("no migrations table is every migration pending");
     assert_eq!(
         refused,
-        HeadlessError::MigrationsPending(44),
-        "every one of the forty-four, through MOD-127 M3's 0044_command_env_preset.sql, is pending"
+        HeadlessError::MigrationsPending(45),
+        "every one of the forty-five, through MOD-132 M3's 0045_run_collect_local_tip.sql, is pending"
     );
     let absent: bool = sqlx::query_scalar("SELECT to_regclass('_sqlx_migrations') IS NULL")
         .fetch_one(&db.pool)
@@ -4902,8 +4903,8 @@ async fn applying_migrations_raises_the_target_and_never_lowers_it() {
 
     assert_eq!(
         common::count(&db.pool, "_sqlx_migrations").await,
-        44,
-        "the later applies migrate nothing: the forty-four embedded migrations (through MOD-127 M3's 0044_command_env_preset.sql) are applied once"
+        45,
+        "the later applies migrate nothing: the forty-five embedded migrations (through MOD-132 M3's 0045_run_collect_local_tip.sql) are applied once"
     );
 
     db.drop_db().await;
@@ -10563,6 +10564,84 @@ async fn migration_0044_adds_command_and_env_preset_and_two_kinds() {
             && comment.contains("env_choices[]"),
         "0044 restates run_step.trim_record for record v 7"
     );
+
+    db.drop_db().await;
+}
+
+/// MOD-132 M3 (P1): `0045_run_collect_local_tip.sql` over a v44 schema holding a `needs_consent`
+/// row. `local_tip` is a nullable text column, the old row's is NULL, and
+/// `chk_run_collect_local_tip` refuses a value that is no hash while a hash passes.
+#[tokio::test]
+async fn migration_0045_adds_run_collect_local_tip() {
+    let Some(db) = common::bare_db().await else {
+        return;
+    };
+    MIGRATOR
+        .run_to(44, &db.pool)
+        .await
+        .expect("apply 0001 through 0044");
+    let pool = &db.pool;
+    let user = insert_user(pool, "mod132m3").await;
+    let (project, _) = plant_project_kind(pool, user, "consented").await;
+    let box_id = insert_box(pool, user).await;
+    let repo: uuid::Uuid = sqlx::query_scalar(
+        "INSERT INTO repo (project_id, name, remote_url) \
+         VALUES ($1, 'core', 'git@example.invalid:core.git') RETURNING id",
+    )
+    .bind(project)
+    .fetch_one(pool)
+    .await
+    .expect("plant a v44 repo");
+    let run = insert_run(pool, project, "graph", "done", box_id, user).await;
+    const BASE: &str = "1111111111111111111111111111111111111111";
+    const TIP: &str = "2222222222222222222222222222222222222222";
+    const LOCAL: &str = "3333333333333333333333333333333333333333";
+    insert_run_collect(pool, (run, repo), ("needs_consent", BASE), Some(TIP), None)
+        .await
+        .expect("a v44 needs_consent row");
+
+    MIGRATOR.run_to(45, pool).await.expect("apply 0045");
+
+    let column: (String, String) = sqlx::query_as(
+        "SELECT data_type::text, is_nullable::text \
+           FROM information_schema.columns \
+          WHERE table_schema = 'public' AND table_name = 'run_collect' \
+            AND column_name = 'local_tip'",
+    )
+    .fetch_one(pool)
+    .await
+    .expect("read run_collect.local_tip");
+    assert_eq!(
+        column,
+        ("text".to_owned(), "YES".to_owned()),
+        "local_tip is nullable text"
+    );
+    let local_tip = async || -> Option<String> {
+        sqlx::query_scalar("SELECT local_tip FROM run_collect WHERE run_id = $1")
+            .bind(run)
+            .fetch_one(pool)
+            .await
+            .expect("read the row's local tip")
+    };
+    assert_eq!(local_tip().await, None, "the v44 row's local tip is NULL");
+    let set = async |tip: &str| {
+        sqlx::query("UPDATE run_collect SET local_tip = $2 WHERE run_id = $1")
+            .bind(run)
+            .bind(tip)
+            .execute(pool)
+            .await
+            .map(|_| ())
+    };
+    for tip in ["main", "3333", "ABCDEF0123456789ABCDEF0123456789ABCDEF01"] {
+        let err = set(tip).await.expect_err("a local tip that is no hash");
+        assert_refused_by(
+            err,
+            "chk_run_collect_local_tip",
+            "a local tip that is no hash",
+        );
+    }
+    set(LOCAL).await.expect("a hash passes");
+    assert_eq!(local_tip().await.as_deref(), Some(LOCAL));
 
     db.drop_db().await;
 }

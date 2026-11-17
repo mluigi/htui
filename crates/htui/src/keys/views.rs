@@ -1067,6 +1067,7 @@ pub const RUNS_BROWSE: Stack<'static> = Stack::new(&[
             Act::RunsCancelRun,
             Act::RunsCleanup,
             Act::RunsUnblock,
+            Act::RunsCollect,
             Act::RunsStartRun,
             Act::RunsCloseOut,
             Act::RunsFollowUp,
@@ -2039,6 +2040,8 @@ mod tests {
         }
         assert_eq!(resolve(RUNS_BROWSE, "J"), [Act::RunsNextStep]);
         assert_eq!(resolve(RUNS_BROWSE, "x"), [Act::RunsReject]);
+        // MOD-132 M3 P8: `b` collects a parked run's branch.
+        assert_eq!(resolve(RUNS_BROWSE, "b"), [Act::RunsCollect]);
         assert_eq!(resolve(RUNS_BROWSE, "+"), [Act::RunsZoomIn]);
         assert_eq!(resolve(RUNS_BROWSE, "pgdn"), [Act::PanePageDown]);
         assert_eq!(

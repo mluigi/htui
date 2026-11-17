@@ -1,0 +1,22 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE run_collect SET state          = $3, tip            = $4, rewritten_from = $5, local_tip      = $6, config_paths   = $7, refusal        = $8, consent        = NULL, updated_at     = $9 WHERE run_id = $1 AND repo_id = $2 AND state = 'requested'",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "TextArray",
+        "Text",
+        "Timestamptz"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "9aa896e53d55fdbb176f2ced65b33e252adc0a38225c7a545c94d227b801addf"
+}

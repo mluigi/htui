@@ -257,6 +257,8 @@ async fn every_cli_read_answers_on_a_read_only_session() {
     store.repo_paths(ids::BOX).await.expect("repo_paths");
     let project = first.projects.first().expect("a project").project_id;
     store.repos(project).await.expect("repos");
+    // MOD-132 M3 P5: `htui waiting` reads a parked run's `run_collect` rows.
+    store.run_collects(ids::RUN_1).await.expect("run_collects");
 
     db.drop_db().await;
 }

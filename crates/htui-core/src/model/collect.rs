@@ -72,6 +72,26 @@ pub struct CollectConsent {
     pub config_paths: Vec<String>,
 }
 
+impl CollectConsent {
+    /// MOD-132 M3 P1: the consent that answers `row` as it asks, built from what the collect
+    /// found: its tip, from the local tip it was asked over, forcing exactly when it rewrites,
+    /// naming its host-executing paths. `None` unless `row` is `needs_consent` with a tip.
+    #[must_use]
+    pub fn asked(row: &RunCollect) -> Option<Self> {
+        if row.state != CollectState::NeedsConsent {
+            return None;
+        }
+        Some(Self {
+            tip: row.tip.clone()?,
+            // R1 F3: a row settled before 0045 has no `local_tip`; its rewrite's origin is the
+            // same tip (M2 writes `rewritten_from = local.filter(rewritten)`).
+            from: row.local_tip.clone().or_else(|| row.rewritten_from.clone()),
+            force: row.rewritten_from.is_some(),
+            config_paths: row.config_paths.clone(),
+        })
+    }
+}
+
 /// A row of `run_collect` (MOD-132 M2 P5): one driven run's collect of one repo.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunCollect {
@@ -95,6 +115,10 @@ pub struct RunCollect {
     pub tip: Option<String>,
     /// `run_collect.rewritten_from`: on `needs_consent`, the local tip a rewrite would drop.
     pub rewritten_from: Option<String>,
+    /// `run_collect.local_tip` (MOD-132 M3 P1): on `needs_consent`, the local branch's tip when
+    /// the consent was asked; `None` when the branch did not exist. A consent must name it
+    /// ([`CollectConsent::asked`]).
+    pub local_tip: Option<String>,
     /// `run_collect.config_paths`: on `needs_consent`, the host-executing paths to consent to.
     pub config_paths: Vec<String>,
     /// `run_collect.refusal`: the sentence, `Some` exactly when `state` is `refused`.
@@ -164,6 +188,8 @@ pub enum CollectSettle {
         tip: String,
         /// The local tip a rewrite would drop.
         rewritten_from: Option<String>,
+        /// The local branch's tip when asked; `None` when the branch did not exist.
+        local_tip: Option<String>,
         /// The changed host-executing paths.
         config_paths: Vec<String>,
     },
@@ -187,8 +213,8 @@ impl CollectSettle {
     }
 
     /// Why both stores refuse this outcome before writing it, or `None`: a blank reason
-    /// (`chk_run_collect_refusal` holds a `refused` row to one), or a tip or `rewritten_from`
-    /// that is not 40 lowercase hex.
+    /// (`chk_run_collect_refusal` holds a `refused` row to one), or a tip, `rewritten_from` or
+    /// `local_tip` that is not 40 lowercase hex (`chk_run_collect_local_tip`).
     #[must_use]
     pub fn refusal(&self) -> Option<String> {
         match self {
@@ -199,15 +225,19 @@ impl CollectSettle {
             Self::NeedsConsent {
                 tip,
                 rewritten_from,
+                local_tip,
                 ..
             } => {
                 if !is_commit_hash(tip) {
                     return Some(collect_hash_refused("tip", tip));
                 }
-                rewritten_from
-                    .as_deref()
-                    .filter(|from| !is_commit_hash(from))
-                    .map(|from| collect_hash_refused("rewritten_from", from))
+                [("rewritten_from", rewritten_from), ("local_tip", local_tip)]
+                    .into_iter()
+                    .find_map(|(column, hash)| {
+                        hash.as_deref()
+                            .filter(|hash| !is_commit_hash(hash))
+                            .map(|hash| collect_hash_refused(column, hash))
+                    })
             }
             Self::Refused { reason } => reason
                 .trim()
@@ -282,10 +312,100 @@ fn is_commit_hash(text: &str) -> bool {
 mod tests {
     use serde_json::json;
 
-    use super::{CollectSettle, CollectState, NewRunCollect, collect_confirm_paths};
+    use chrono::{DateTime, Utc};
+
+    use super::{
+        CollectConsent, CollectSettle, CollectState, NewRunCollect, RunCollect,
+        collect_confirm_paths,
+    };
     use crate::model::{RepoId, RunId};
 
     const HASH: &str = "0123456789abcdef0123456789abcdef01234567";
+    const LOCAL: &str = "89abcdef0123456789abcdef0123456789abcdef";
+
+    /// MOD-132 M3 P1: the consent that answers a `needs_consent` row is its tip, from its local
+    /// tip, forcing exactly when it rewrites, naming its paths; no other state asks one.
+    #[test]
+    fn asked_answers_only_a_needs_consent_row() {
+        let row = RunCollect {
+            run_id: RunId::new(),
+            repo_id: RepoId::new(),
+            target_dir: "htui-runs/r/x".to_owned(),
+            run_branch: "htui/run/r".to_owned(),
+            base: HASH.to_owned(),
+            local_branch: "htui/item/MOD-1".to_owned(),
+            state: CollectState::NeedsConsent,
+            tip: Some(HASH.to_owned()),
+            rewritten_from: None,
+            local_tip: Some(LOCAL.to_owned()),
+            config_paths: vec![".envrc".to_owned()],
+            refusal: None,
+            consent: None,
+            requested_by: None,
+            requested_at: None,
+            updated_at: DateTime::<Utc>::default(),
+        };
+        assert_eq!(
+            CollectConsent::asked(&row),
+            Some(CollectConsent {
+                tip: HASH.to_owned(),
+                from: Some(LOCAL.to_owned()),
+                force: false,
+                config_paths: vec![".envrc".to_owned()],
+            }),
+            "a path over an existing branch: from its local tip, no force"
+        );
+        let rewrite = RunCollect {
+            rewritten_from: Some(LOCAL.to_owned()),
+            config_paths: Vec::new(),
+            ..row.clone()
+        };
+        assert_eq!(
+            CollectConsent::asked(&rewrite),
+            Some(CollectConsent {
+                tip: HASH.to_owned(),
+                from: Some(LOCAL.to_owned()),
+                force: true,
+                config_paths: Vec::new(),
+            }),
+            "a rewrite forces"
+        );
+        let pre_0045 = RunCollect {
+            local_tip: None,
+            ..rewrite.clone()
+        };
+        assert_eq!(
+            CollectConsent::asked(&pre_0045),
+            Some(CollectConsent {
+                tip: HASH.to_owned(),
+                from: Some(LOCAL.to_owned()),
+                force: true,
+                config_paths: Vec::new(),
+            }),
+            "a row written before `local_tip` existed (0045) asks from its rewrite's origin"
+        );
+        let created = RunCollect {
+            local_tip: None,
+            ..row.clone()
+        };
+        assert_eq!(
+            CollectConsent::asked(&created).map(|consent| consent.from),
+            Some(None),
+            "no branch yet: from none"
+        );
+        for &state in CollectState::ALL {
+            if state != CollectState::NeedsConsent {
+                assert_eq!(
+                    CollectConsent::asked(&RunCollect {
+                        state,
+                        ..row.clone()
+                    }),
+                    None,
+                    "{state:?} asks no consent"
+                );
+            }
+        }
+    }
 
     /// P5: every state's text round-trips through `FromStr`, and the two home states are the only
     /// home ones; the three requestable states are the only requestable ones.
@@ -414,10 +534,32 @@ mod tests {
             CollectSettle::NeedsConsent {
                 tip: HASH.to_owned(),
                 rewritten_from: Some("x".to_owned()),
+                local_tip: Some(LOCAL.to_owned()),
                 config_paths: Vec::new(),
             }
             .refusal()
             .is_some()
+        );
+        assert!(
+            CollectSettle::NeedsConsent {
+                tip: HASH.to_owned(),
+                rewritten_from: None,
+                local_tip: Some("abc".to_owned()),
+                config_paths: Vec::new(),
+            }
+            .refusal()
+            .is_some_and(|refusal| refusal.contains("local_tip")),
+            "a local tip that is no hash"
+        );
+        assert_eq!(
+            CollectSettle::NeedsConsent {
+                tip: HASH.to_owned(),
+                rewritten_from: Some(LOCAL.to_owned()),
+                local_tip: Some(LOCAL.to_owned()),
+                config_paths: Vec::new(),
+            }
+            .refusal(),
+            None
         );
         assert!(
             CollectSettle::Refused {

@@ -2779,8 +2779,13 @@ pub(crate) async fn serve_waiting(
     // The TUI's scope is always a whole workspace (`set_scope`), so it always widens (V5).
     let (read, keys) = waiting_reads(backend, scope, true).await?;
     let active = backend.active_runs(&read).await?;
-    let candidates = backend.waiting_candidates(&read).await?;
+    let mut candidates = backend.waiting_candidates(&read).await?;
     let writer = backend.writer();
+    // MOD-132 M3 P5: `run_collect` is not mirrored, so the `collect` rows' facts are read online
+    // only; offline they keep the generic text.
+    if let Some(writer) = &writer {
+        htui_worker::collect_facts(writer, &mut candidates).await?;
+    }
     let permissions = match &writer {
         Some(writer) => permissions_or_unknown(read_permissions(writer, &read).await)?,
         None => None,

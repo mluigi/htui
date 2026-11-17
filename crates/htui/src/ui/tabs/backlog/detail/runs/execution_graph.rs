@@ -85,17 +85,27 @@ pub(super) struct Projection {
 }
 
 /// Plan D6: a run's steps grouped into layers, each id once (blueprint B-5, H-4).
+///
+/// MOD-132 M3 P7: the groups are keyed by `(band, position, attempt)`, the band the list's
+/// [`stage_band`](super::stage_band), so prepare is drawn first, collect after the last node and
+/// capture last, as the list orders them.
 pub(super) fn layers(steps: &[RunStepSummary]) -> Vec<Layer> {
     /// The candidates and the judges of one `(position, attempt)`.
     type Group<'a> = (Vec<&'a RunStepSummary>, Vec<&'a RunStepSummary>);
     let mut seen = BTreeSet::new();
-    let mut groups: BTreeMap<(i32, i32), Group<'_>> = BTreeMap::new();
+    let mut groups: BTreeMap<(u8, i32, i32), Group<'_>> = BTreeMap::new();
     for step in steps {
         // Blueprint B-5: a reply is data, so a repeated id keeps its first step only.
         if !seen.insert(step.id) {
             continue;
         }
-        let (candidates, judges) = groups.entry((step.position, step.attempt)).or_default();
+        let (candidates, judges) = groups
+            .entry((
+                super::stage_band(step.position),
+                step.position,
+                step.attempt,
+            ))
+            .or_default();
         // `-1` is the judge (`engine.rs`); `< 0` keeps the split total over `i32` (E2).
         if step.fanout_index < 0 {
             judges.push(step);
@@ -104,7 +114,7 @@ pub(super) fn layers(steps: &[RunStepSummary]) -> Vec<Layer> {
         }
     }
     let mut out = Vec::new();
-    for ((position, attempt), (candidates, judges)) in groups {
+    for ((_, position, attempt), (candidates, judges)) in groups {
         // The judge layer goes after its candidates, although `-1` sorts first (plan D6).
         for (judge, mut members) in [(false, candidates), (true, judges)] {
             if members.is_empty() {
@@ -207,11 +217,13 @@ pub(super) struct StepNode {
 
 impl StepNode {
     /// The node of `step`, one of `siblings` (its run's steps, for its place), and `calls`, its
-    /// rows of the last `ToolCalls` reply.
+    /// rows of the last `ToolCalls` reply. `target` is the run's target name, which the prepare
+    /// stage's title reads (MOD-132 M3 P7, [`step_title`](super::step_title)).
     pub(super) fn new(
         step: &RunStepSummary,
         siblings: &[RunStepSummary],
         calls: &[ToolCallCount],
+        target: Option<&str>,
         theme: &Theme,
     ) -> Self {
         // Blueprint B-8/E10: the marks in `gate()`'s order, `*` then `✓`.
@@ -230,7 +242,7 @@ impl StepNode {
         };
         Self {
             place: super::fanout_word(step, siblings).unwrap_or_default(),
-            phase: step.phase_name.clone(),
+            phase: super::step_title(step, target),
             attempt: super::try_word(step),
             head,
             calls: calls.to_vec(),
@@ -520,6 +532,7 @@ impl ExecutionGraph {
                             step,
                             &run.steps,
                             calls.get(id).map_or(&[][..], Vec::as_slice),
+                            run.target_name.as_deref(),
                             theme,
                         ),
                     )
@@ -780,7 +793,10 @@ mod tests {
 
     use crossterm::event::{KeyModifiers, MouseButton, MouseEventKind};
     use htui_core::fixtures::demo_at;
-    use htui_core::model::{BoxId, ProjectId, RunId, RunKind, RunMode, RunStatus, StepStatus};
+    use htui_core::model::{
+        BoxId, CAPTURE_POSITION, COLLECT_POSITION, PREPARE_POSITION, ProjectId, RunId, RunKind,
+        RunMode, RunStatus, StepStatus,
+    };
     use ratatui::style::{Color, Modifier};
     use uuid::Uuid;
 
@@ -1114,6 +1130,56 @@ mod tests {
         assert_eq!(at(&projection, id(4)), (21.0, 8.0));
         assert_eq!(at(&projection, id(5)), (10.0, 16.0));
         assert_eq!(at(&projection, id(6)), (31.0, 16.0));
+    }
+
+    /// MOD-132 M3 P7: pick and prepare before the first node, collect after the last, capture
+    /// last, whatever their reserved positions sort to.
+    #[test]
+    fn layers_draw_prepare_first_then_nodes_then_collect_then_capture() {
+        // -3 is pick's reserved position (`STAGE_KEYS[1]`), which has no constant of its own.
+        let steps = vec![
+            step(1, CAPTURE_POSITION, 1, 0),
+            step(2, -3, 1, 0),
+            step(3, PREPARE_POSITION, 1, 0),
+            step(4, COLLECT_POSITION, 1, 0),
+            step(5, 0, 1, 0),
+            step(6, 1, 1, 0),
+            step(7, 1, 2, 0),
+        ];
+        let order: Vec<(i32, i32)> = layers(&steps)
+            .iter()
+            .map(|layer| (layer.position, layer.attempt))
+            .collect();
+        assert_eq!(
+            order,
+            [
+                (-3, 1),
+                (PREPARE_POSITION, 1),
+                (0, 1),
+                (1, 1),
+                (1, 2),
+                (COLLECT_POSITION, 1),
+                (CAPTURE_POSITION, 1),
+            ]
+        );
+    }
+
+    /// MOD-132 M3 P7: a stage node reads the list's title, the target's name after `prepare`.
+    #[test]
+    fn a_stage_node_reads_its_title() {
+        let theme = Theme::default();
+        let phase = |step: &RunStepSummary, target: Option<&str>| {
+            StepNode::new(step, std::slice::from_ref(step), &[], target, &theme).phase
+        };
+        let prepare = step(1, PREPARE_POSITION, 1, 0);
+        assert_eq!(phase(&prepare, Some("box-2")), "prepare \u{b7} box-2");
+        assert_eq!(phase(&prepare, None), "prepare");
+        assert_eq!(
+            phase(&step(2, COLLECT_POSITION, 1, 0), Some("box-2")),
+            "collect branch"
+        );
+        assert_eq!(phase(&step(3, CAPTURE_POSITION, 1, 0), None), "capture");
+        assert_eq!(phase(&step(4, 0, 1, 0), Some("box-2")), "step 0.1");
     }
 
     // ---------------------------------------------------------------------------------------------
@@ -1740,6 +1806,7 @@ mod tests {
             &step,
             std::slice::from_ref(&step),
             &[kind("read", 1)],
+            None,
             &Theme::default(),
         );
         let area = Rect::new(0, 0, 20, height);

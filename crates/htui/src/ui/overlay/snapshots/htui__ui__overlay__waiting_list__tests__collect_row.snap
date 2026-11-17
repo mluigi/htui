@@ -1,0 +1,21 @@
+---
+source: crates/htui/src/ui/overlay/waiting_list.rs
+expression: rendered
+---
+
+
+
+
+
+
+
+
+
+
+
+
+
+     ╭ Waiting on you ─────────────────────────────────────────────────────────────────────────╮
+     │▌ ANA-2   prd 0.1         gate     gate                                                  │
+     │  FEAT-1  collect branch  collect  `web` needs your confirmation: .envrc - b collects it │
+     ╰ j/k move · Enter open · Esc close ──────────────────────────────────────────────────────╯

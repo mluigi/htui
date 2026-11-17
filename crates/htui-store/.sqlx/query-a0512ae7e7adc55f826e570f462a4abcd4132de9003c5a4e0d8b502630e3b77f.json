@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n            SELECT run_id         AS \"run_id: RunId\",\n                   repo_id        AS \"repo_id: RepoId\",\n                   target_dir,\n                   run_branch,\n                   base,\n                   local_branch,\n                   state          AS \"state: CollectState\",\n                   tip,\n                   rewritten_from,\n                   config_paths,\n                   refusal,\n                   consent,\n                   requested_by   AS \"requested_by: UserId\",\n                   requested_at,\n                   updated_at\n              FROM run_collect\n             WHERE run_id = $1\n             ORDER BY repo_id\n            ",
+  "query": "\n            SELECT run_id         AS \"run_id: RunId\",\n                   repo_id        AS \"repo_id: RepoId\",\n                   target_dir,\n                   run_branch,\n                   base,\n                   local_branch,\n                   state          AS \"state: CollectState\",\n                   tip,\n                   rewritten_from,\n                   local_tip,\n                   config_paths,\n                   refusal,\n                   consent,\n                   requested_by   AS \"requested_by: UserId\",\n                   requested_at,\n                   updated_at\n              FROM run_collect\n             WHERE run_id = $1\n             ORDER BY repo_id\n            ",
   "describe": {
     "columns": [
       {
@@ -104,6 +104,17 @@
       },
       {
         "ordinal": 9,
+        "name": "local_tip",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "run_collect",
+            "name": "local_tip"
+          }
+        }
+      },
+      {
+        "ordinal": 10,
         "name": "config_paths",
         "type_info": "TextArray",
         "origin": {
@@ -114,7 +125,7 @@
         }
       },
       {
-        "ordinal": 10,
+        "ordinal": 11,
         "name": "refusal",
         "type_info": "Text",
         "origin": {
@@ -125,7 +136,7 @@
         }
       },
       {
-        "ordinal": 11,
+        "ordinal": 12,
         "name": "consent",
         "type_info": "Jsonb",
         "origin": {
@@ -136,7 +147,7 @@
         }
       },
       {
-        "ordinal": 12,
+        "ordinal": 13,
         "name": "requested_by: UserId",
         "type_info": "Uuid",
         "origin": {
@@ -147,7 +158,7 @@
         }
       },
       {
-        "ordinal": 13,
+        "ordinal": 14,
         "name": "requested_at",
         "type_info": "Timestamptz",
         "origin": {
@@ -158,7 +169,7 @@
         }
       },
       {
-        "ordinal": 14,
+        "ordinal": 15,
         "name": "updated_at",
         "type_info": "Timestamptz",
         "origin": {
@@ -184,6 +195,7 @@
       false,
       true,
       true,
+      true,
       false,
       true,
       true,
@@ -192,5 +204,5 @@
       false
     ]
   },
-  "hash": "1ae3b033d76da2bf3472961d63d762b4233e6298a7d48a087ac597a26fabcc60"
+  "hash": "a0512ae7e7adc55f826e570f462a4abcd4132de9003c5a4e0d8b502630e3b77f"
 }

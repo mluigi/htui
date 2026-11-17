@@ -90,13 +90,16 @@ empty list is `[]`, and the count of waiting rows is the length of `rows`.
   - `unblock`: press `u` on a blocked item: reopen it, follow its parked run, or resume the run.
   - `landing`: press `u` to retry a finished run's refused landing; `text` names each refused
     repo as `` `repo` (mode to branch): reason ``.
+  - `collect`: collect the branch of a run that worked on another box's target; `text` names
+    each repo's state, such as `` `web` ready to collect `` or
+    `` `web` needs your confirmation: .envrc ``, joined with `; `.
   - `interrupted`: retry, promote or cancel a run parked by an interrupt.
   - `permission`: answer an agent's permission request.
 - `item_key`: the item's key, such as `MOD-4`.
 - `step`: the step as the Runs pane labels it after its phase, such as `prd 0.1`,
   `research 0.1/1` (a fan-out slot) or `research 0.1/j` (its judge); `null` when there is no step.
-- `text`: the reason's text: the gate note or judge note, the tool a permission asks for, or the
-  Unblock sentence.
+- `text`: the reason's text: the gate note or judge note, the tool a permission asks for, the
+  Unblock sentence, or a `collect` row's repo states.
 - `age_seconds`: whole seconds from `since` (when the row began waiting) to now, never below 0.
   It is measured with the clock of the machine that ran `htui waiting`, against `since` on the
   database's clock; when the two clocks disagree, the age is off by the difference.

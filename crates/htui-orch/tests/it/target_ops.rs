@@ -657,6 +657,7 @@ async fn target_ops_collect_passes_the_consent_and_the_extra_paths_through() {
     let needs = CollectOutcome::NeedsConsent {
         tip: tip.clone(),
         rewritten_from: None,
+        local_tip: None,
         config_paths: vec!["deploy/run.sh".to_owned()],
     };
     assert_eq!(

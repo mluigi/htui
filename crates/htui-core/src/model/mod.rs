@@ -272,7 +272,7 @@ pub use target::{
 };
 pub use usage::UsageTotals;
 pub use user::{AppUser, CapabilityTag};
-pub use waiting::{RefusedLanding, WaitingCandidate, WaitingPermission};
+pub use waiting::{RefusedLanding, WaitingCandidate, WaitingCollect, WaitingPermission};
 pub use worker_log::{
     LogShipLevel, NewWorkerLog, WORKER_LOG_TEXT_MAX, WorkerLogLevel, WorkerLogLine,
 };

@@ -203,7 +203,11 @@ async fn answer_online(
             .await
             .map_err(read)?;
     let active = pg.active_runs(&scope).await.map_err(read)?;
-    let candidates = pg.waiting_candidates(&scope).await.map_err(read)?;
+    let mut candidates = pg.waiting_candidates(&scope).await.map_err(read)?;
+    // MOD-132 M3 P5: the `collect` rows' facts, read on the same read-only session.
+    htui_worker::collect_facts(pg, &mut candidates)
+        .await
+        .map_err(read)?;
     let permissions =
         crate::store_worker::permissions_or_unknown(pg.open_permissions(&scope).await)
             .map_err(read)?;
@@ -827,6 +831,8 @@ pub enum ReasonDoc {
     Unblock,
     /// A finished run whose landing was refused; `u` retries it (MOD-133 M2 E4).
     Landing,
+    /// A driven run parked at its `collect` stage: collect its branch (MOD-132 M3).
+    Collect,
     /// A run parked by an interrupt.
     Interrupted,
     /// An open permission request.
@@ -842,6 +848,7 @@ impl From<WaitingReason> for ReasonDoc {
             WaitingReason::Selection => Self::Selection,
             WaitingReason::Unblock => Self::Unblock,
             WaitingReason::Landing => Self::Landing,
+            WaitingReason::Collect => Self::Collect,
             WaitingReason::Interrupted => Self::Interrupted,
             WaitingReason::Permission => Self::Permission,
         }
@@ -857,6 +864,7 @@ impl ReasonDoc {
             Self::Selection => WaitingReason::Selection.label(),
             Self::Unblock => WaitingReason::Unblock.label(),
             Self::Landing => WaitingReason::Landing.label(),
+            Self::Collect => WaitingReason::Collect.label(),
             Self::Interrupted => WaitingReason::Interrupted.label(),
             Self::Permission => WaitingReason::Permission.label(),
         }
@@ -1285,12 +1293,13 @@ mod tests {
         }
     }
 
-    const EVERY_REASON: [WaitingReason; 7] = [
+    const EVERY_REASON: [WaitingReason; 8] = [
         WaitingReason::Gate,
         WaitingReason::JudgeFailed,
         WaitingReason::Selection,
         WaitingReason::Unblock,
         WaitingReason::Landing,
+        WaitingReason::Collect,
         WaitingReason::Interrupted,
         WaitingReason::Permission,
     ];
@@ -1358,8 +1367,9 @@ mod tests {
         }
     }
 
-    /// One row per reason, a Reopen row among them.
-    fn seven_rows() -> Vec<WaitingRow> {
+    /// One row per reason, a Reopen row among them; the `collect` row third, so `status_answer`'s
+    /// first two rows stay the gate and the failed judge.
+    fn eight_rows() -> Vec<WaitingRow> {
         vec![
             row(
                 1,
@@ -1378,6 +1388,16 @@ mod tests {
                 "research 0.1/j",
                 "no candidate passes - pick a candidate",
                 demo_at(2, 7),
+            ),
+            row(
+                8,
+                "MOD-11",
+                WaitingReason::Collect,
+                true,
+                "collect branch",
+                "`htui` needs your confirmation, rewrites htui/item/MOD-11 at 0a1b2c3: .envrc; \
+                 `web` ready to collect",
+                demo_at(2, 3),
             ),
             row(
                 3,
@@ -1439,7 +1459,7 @@ mod tests {
     fn status_answer() -> Answer {
         let workspaces = [workspace()];
         let target = first_workspace(&workspaces);
-        let rows = seven_rows().into_iter().take(2).collect();
+        let rows = eight_rows().into_iter().take(2).collect();
         let this_box = BoxDoc {
             id: BoxId::from_uuid(Uuid::from_u128(0xb0)),
             hostname: "desk".into(),
@@ -1530,7 +1550,7 @@ mod tests {
         let target = first_workspace(&workspaces);
         let answer = Answer {
             kind: Kind::Waiting,
-            outcome: Outcome::Waiting(waiting_body(&target, &view(seven_rows()), now(), &keys())),
+            outcome: Outcome::Waiting(waiting_body(&target, &view(eight_rows()), now(), &keys())),
         };
         insta::assert_snapshot!("waiting_online", pretty(&answer));
     }
