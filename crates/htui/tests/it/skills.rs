@@ -3351,3 +3351,50 @@ async fn a_stale_delete_leaves_another_servers_form_open() {
         "{frame}"
     );
 }
+
+/// MOD-127 M3 R2 (L1): an entry is a line, so a value with a space saves whole; two entries on
+/// one line are refused naming the line, and nothing is written.
+#[tokio::test]
+async fn a_preset_value_keeps_its_spaces() {
+    let store = MemStore::demo();
+    let mut harness = open_over(store.clone()).await;
+    to_env_presets(&mut harness);
+    harness.key("n");
+    type_text(&mut harness, "greet");
+    harness.key("tab");
+    harness.key("tab");
+    type_text(&mut harness, "GREETING=hello world LOG=info");
+    harness.key("ctrl-s");
+    harness.settle().await;
+    assert!(env_presets(&store).await.is_empty(), "nothing was written");
+    let frame = harness.render();
+    assert!(
+        notice(&frame).contains("line 1 holds more than one entry"),
+        "{frame}"
+    );
+    for _ in 0.." LOG=info".len() {
+        harness.key("backspace");
+    }
+    harness.key("enter");
+    type_text(&mut harness, "\nLOG=info");
+    harness.key("ctrl-s");
+    harness.settle().await;
+    let rows = env_presets(&store).await;
+    assert_eq!(rows.len(), 1, "one preset: {rows:?}");
+    assert_eq!(
+        rows[0].entries,
+        vec![
+            (
+                "GREETING".to_owned(),
+                EnvValue::Literal("hello world".to_owned())
+            ),
+            ("LOG".to_owned(), EnvValue::Literal("info".to_owned())),
+        ],
+        "a blank line is skipped"
+    );
+    let frame = harness.render();
+    assert!(
+        frame.contains("GREETING=hello world"),
+        "the record shows the line as typed: {frame}"
+    );
+}

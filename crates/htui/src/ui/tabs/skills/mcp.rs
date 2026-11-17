@@ -31,7 +31,7 @@ use super::attach::{AttachOutcome, AttachPane};
 use super::library::{
     NOTICE_LINES, Notice, SAVING, SCROLL_HINT, Sent, in_flight, in_scope, landed_unread,
 };
-use super::pairs::{delete_question, pair, pairs, parse_pairs, quote_word, split_words};
+use super::pairs::{delete_question, pair, pairs, parse_pairs, quote_word, split_words, unshown};
 use super::{Detail, DetailPane, holder, render_detail, view_chips, view_chips_if_room};
 use crate::app::{Ctx, Handled};
 use crate::editor::NO_CHANGES;
@@ -296,9 +296,15 @@ impl ServerForm {
         }
     }
 
-    /// A form over `server`, its fields as the record says.
-    fn of(server: &McpServer) -> Self {
-        Self {
+    /// A form over `server`, its fields as the record says; or why it cannot open, an env or
+    /// header entry its words could not read back the same (MOD-127 M3 R2, L2), by its key.
+    fn of(server: &McpServer) -> Result<Self, String> {
+        if let Some(why) =
+            unshown("header", &server.headers, false).or_else(|| unshown("env", &server.env, false))
+        {
+            return Err(why);
+        }
+        Ok(Self {
             edit: Some((server.id, server.updated_at)),
             name: TextField::with_text(&server.name),
             description: TextField::with_text(&server.description),
@@ -311,7 +317,7 @@ impl ServerForm {
             allow: TextField::with_text(&server.allow.join(" ")),
             deny: TextField::with_text(&server.deny.join(" ")),
             focus: SField::Name,
-        }
+        })
     }
 
     /// The text field of `field`; `None` for the transport, which is no text.
@@ -944,7 +950,10 @@ impl McpView {
             return;
         };
         match act {
-            Act::Edit => self.mode = Mode::Form(Box::new(ServerForm::of(server))),
+            Act::Edit => match ServerForm::of(server) {
+                Ok(form) => self.mode = Mode::Form(Box::new(form)),
+                Err(why) => self.notice = Some(Notice::Error(why)),
+            },
             Act::Delete => {
                 let bindings = bindings_of(snapshot, server.id);
                 let yes = ctx.keys().label(views::MCP_CONFIRM, Act::ConfirmYes);
@@ -1635,6 +1644,52 @@ mod tests {
         assert_eq!(view.busy, None, "its own refusal frees it");
         assert!(view.sent.is_none());
         assert!(matches!(&view.notice, Some(Notice::Error(why)) if why == "refused"));
+    }
+
+    /// MOD-127 M3 R2 (L2): an old row's secret reference starting with `@` would show as `@@`,
+    /// a literal: the form refuses to open on it, by key; any other server opens and reads back.
+    #[test]
+    fn a_reference_starting_with_at_does_not_open_as_a_literal() {
+        let mut server = McpServer {
+            id: McpServerId::new(),
+            name: "docs".to_owned(),
+            description: "Docs".to_owned(),
+            transport: McpTransport::Stdio,
+            command: "mcp-docs".to_owned(),
+            args: Vec::new(),
+            url: None,
+            headers: Vec::new(),
+            env: vec![
+                (
+                    "MAIL".to_owned(),
+                    EnvValue::Literal("@DOCS_TOKEN".to_owned()),
+                ),
+                (
+                    "API_TOKEN".to_owned(),
+                    EnvValue::Secret("DOCS_TOKEN".to_owned()),
+                ),
+            ],
+            allow: Vec::new(),
+            deny: Vec::new(),
+            created_by: UserId::new(),
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+        let form = ServerForm::of(&server).expect("every entry shows");
+        assert_eq!(
+            parse_pairs(form.text(SField::Env)).as_deref(),
+            Ok(server.env.as_slice()),
+            "both read back the same"
+        );
+        server.env = vec![(
+            "API_TOKEN".to_owned(),
+            EnvValue::Secret("@DOCS_TOKEN".to_owned()),
+        )];
+        let why = ServerForm::of(&server).err().expect("refused");
+        assert!(
+            why.contains("env `API_TOKEN`") && !why.contains("DOCS_TOKEN"),
+            "{why}"
+        );
     }
 
     #[test]

@@ -33,7 +33,7 @@ use super::attach::{AttachOutcome, AttachPane};
 use super::library::{
     NOTICE_LINES, Notice, SAVING, SCROLL_HINT, Sent, in_flight, in_scope, landed_unread,
 };
-use super::pairs::{delete_question, pair, pair_lines, parse_pairs};
+use super::pairs::{delete_question, pair_line, pair_lines, parse_pair_lines, unshown};
 use super::{Detail, DetailPane, holder, render_detail, view_chips, view_chips_if_room};
 use crate::app::{Ctx, Handled};
 use crate::editor::NO_CHANGES;
@@ -232,15 +232,19 @@ impl PresetForm {
         }
     }
 
-    /// A form over `preset`, its fields as the record says.
-    fn of(preset: &EnvPreset) -> Self {
-        Self {
+    /// A form over `preset`, its fields as the record says; or why it cannot open, an entry the
+    /// lines could not read back the same (MOD-127 M3 R2, L2), by its key.
+    fn of(preset: &EnvPreset) -> Result<Self, String> {
+        if let Some(why) = unshown("env", &preset.entries, true) {
+            return Err(why);
+        }
+        Ok(Self {
             edit: Some((preset.id, preset.updated_at)),
             name: TextField::with_text(&preset.name),
             description: TextField::with_text(&preset.description),
             entries: TextArea::with_text(&pair_lines(&preset.entries)),
             focus: PField::Name,
-        }
+        })
     }
 
     /// The name or the description, trimmed.
@@ -274,7 +278,7 @@ impl PresetForm {
         Ok(EnvPresetDraft {
             name: Self::line(&self.name).to_owned(),
             description: Self::line(&self.description).to_owned(),
-            entries: parse_pairs(self.entries.text())?,
+            entries: parse_pair_lines(self.entries.text())?,
         })
     }
 
@@ -759,7 +763,10 @@ impl EnvPresetsView {
             return;
         };
         match act {
-            Act::Edit => self.mode = Mode::Form(Box::new(PresetForm::of(preset))),
+            Act::Edit => match PresetForm::of(preset) {
+                Ok(form) => self.mode = Mode::Form(Box::new(form)),
+                Err(why) => self.notice = Some(Notice::Error(why)),
+            },
             Act::Delete => {
                 let bindings = bindings_of(snapshot, preset.id);
                 let yes = ctx
@@ -1274,7 +1281,7 @@ impl EnvPresetsView {
             preset
                 .entries
                 .iter()
-                .map(|(key, value)| Line::styled(pair(key, value), theme.base)),
+                .map(|(key, value)| Line::styled(pair_line(key, value), theme.base)),
         );
         (preset.name.clone(), Detail::Lines(lines))
     }
@@ -1335,7 +1342,7 @@ mod tests {
         form.entries = TextArea::with_text(&format!("LOG=info\n{SENTINEL}"));
         let (field, sentence) = form.refusal(None).expect("an entry with no `=`");
         assert_eq!(field, PField::Entries);
-        assert!(sentence.contains("entry 2"), "{sentence}");
+        assert!(sentence.contains("line 2"), "{sentence}");
         assert!(!sentence.contains(SENTINEL), "{sentence}");
     }
 
@@ -1356,11 +1363,9 @@ mod tests {
             created_at: Utc::now(),
             updated_at: Utc::now(),
         };
-        let form = PresetForm::of(&preset);
-        assert_eq!(
-            form.entries.text(),
-            "LOG=\"a b\"\nKEY=@DOCS_KEY\nMAIL=@@home"
-        );
+        let form = PresetForm::of(&preset).expect("every entry shows");
+        // MOD-127 M3 R2 (L1): a value with a space is the rest of its line, unquoted.
+        assert_eq!(form.entries.text(), "LOG=a b\nKEY=@DOCS_KEY\nMAIL=@@home");
         let draft = form.draft().expect("the form reads");
         assert_eq!(patch_of(&preset, &draft), EnvPresetPatch::default());
         let mut changed = draft.clone();
@@ -1371,6 +1376,60 @@ mod tests {
                 entries: Some(changed.entries.clone()),
                 ..EnvPresetPatch::default()
             }
+        );
+    }
+
+    /// MOD-127 M3 R2 (L2): an old row's secret reference starting with `@` would show as `@@`,
+    /// a literal: the form refuses to open on it, by key, rather than save it changed; the
+    /// form's own `@@` reads back as the literal and `@` as the secret.
+    #[test]
+    fn a_reference_starting_with_at_does_not_open_as_a_literal() {
+        let mut preset = EnvPreset {
+            id: EnvPresetId::new(),
+            name: "docs".to_owned(),
+            description: "Docs".to_owned(),
+            entries: vec![(
+                "API_TOKEN".to_owned(),
+                EnvValue::Secret("@DOCS_TOKEN".to_owned()),
+            )],
+            created_by: UserId::new(),
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+        let why = PresetForm::of(&preset).err().expect("refused");
+        assert!(
+            why.contains("`API_TOKEN`") && !why.contains("DOCS_TOKEN"),
+            "{why}"
+        );
+        preset.entries = vec![
+            (
+                "MAIL".to_owned(),
+                EnvValue::Literal("@DOCS_TOKEN".to_owned()),
+            ),
+            (
+                "API_TOKEN".to_owned(),
+                EnvValue::Secret("DOCS_TOKEN".to_owned()),
+            ),
+        ];
+        let form = PresetForm::of(&preset).expect("every entry shows");
+        assert_eq!(
+            form.entries.text(),
+            "MAIL=@@DOCS_TOKEN\nAPI_TOKEN=@DOCS_TOKEN"
+        );
+        let draft = form.draft().expect("the form reads");
+        assert_eq!(draft.entries, preset.entries, "both read back the same");
+        // The core's own sentence, were a reference starting with `@` ever drafted.
+        let mut drafted = draft;
+        drafted.entries = vec![(
+            "API_TOKEN".to_owned(),
+            EnvValue::Secret("@DOCS_TOKEN".to_owned()),
+        )];
+        assert_eq!(
+            draft_refusal(&drafted).as_deref(),
+            Some(
+                "the secret reference of env `API_TOKEN` must name a project secret, not start \
+                 with `@`"
+            )
         );
     }
 }

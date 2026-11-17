@@ -1,5 +1,6 @@
 //! The text forms the Skills tab's toolbox views share (MOD-127 M3 D12): a shell-like word list,
-//! `NAME=value` entries with `NAME=@SECRET` a secret reference and `@@` a literal `@`, and the
+//! `NAME=value` entries (words, or one per line) with `NAME=@SECRET` a secret reference and `@@` a
+//! literal `@`, and the
 //! delete question that names a record's attachments. Moved from the MCP servers view (M2 T8)
 //! unchanged, so the env presets and the commands views word them the same way.
 
@@ -92,15 +93,82 @@ pub(super) fn parse_pairs(text: &str) -> Result<Vec<(String, EnvValue)>, String>
             if key.is_empty() {
                 return Err(format!("entry {place} has no name before the `=`"));
             }
-            let value = match value.strip_prefix('@') {
-                Some(literal) if literal.starts_with('@') => EnvValue::Literal(literal.to_owned()),
-                Some("") => return Err(format!("`{key}=@` names no secret after the `@`")),
-                Some(secret) => EnvValue::Secret(secret.to_owned()),
-                None => EnvValue::Literal(value.to_owned()),
-            };
-            Ok((key.to_owned(), value))
+            Ok((key.to_owned(), env_value(key, value)?))
         })
         .collect()
+}
+
+/// The value after `key=`: `@SECRET` the project secret `SECRET`, `@@text` the literal `@text`,
+/// anything else a literal. An error names the key, never the value.
+fn env_value(key: &str, value: &str) -> Result<EnvValue, String> {
+    Ok(match value.strip_prefix('@') {
+        Some(literal) if literal.starts_with('@') => EnvValue::Literal(literal.to_owned()),
+        Some("") => return Err(format!("`{key}=@` names no secret after the `@`")),
+        Some(secret) => EnvValue::Secret(secret.to_owned()),
+        None => EnvValue::Literal(value.to_owned()),
+    })
+}
+
+/// Entries one per line, as the env presets' form holds them (MOD-127 M3 R2, L1): each non-blank
+/// line is `NAME=value`, the value the rest of the line after the first `=`, spaces and quotes
+/// kept, with [`parse_pairs`]'s `@` rule. A later word of the value shaped `NAME=` is refused as a
+/// second entry on the line. An error names the line, never what was typed on it.
+pub(super) fn parse_pair_lines(text: &str) -> Result<Vec<(String, EnvValue)>, String> {
+    text.lines()
+        .enumerate()
+        .filter(|(_, line)| !line.trim().is_empty())
+        .map(|(index, line)| {
+            let place = index + 1;
+            let Some((key, value)) = line.split_once('=') else {
+                return Err(format!("line {place} needs the form NAME=value"));
+            };
+            let key = key.trim();
+            if key.is_empty() {
+                return Err(format!("line {place} has no name before the `=`"));
+            }
+            let second = value.split_whitespace().skip(1).any(|word| {
+                word.split_once('=')
+                    .is_some_and(|(name, _)| is_entry_name(name))
+            });
+            if second {
+                return Err(format!(
+                    "line {place} holds more than one entry: one NAME=value per line"
+                ));
+            }
+            Ok((key.to_owned(), env_value(key, value)?))
+        })
+        .collect()
+}
+
+/// Whether `name` is shaped as an environment variable name, `[A-Za-z_][A-Za-z0-9_]*`: what a
+/// second entry typed on one line starts with.
+fn is_entry_name(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    bytes
+        .next()
+        .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+/// The first entry of `entries` (`what`: `env` or `header`) its form cannot show so that it reads
+/// back the same, and why, by key alone (MOD-127 M3 R2, L2): a secret reference starting with `@`
+/// (`@@` makes it a literal), and, `per_line`, a literal holding a line break. `None` when every
+/// entry reads back.
+pub(super) fn unshown(
+    what: &str,
+    entries: &[(String, EnvValue)],
+    per_line: bool,
+) -> Option<String> {
+    entries.iter().find_map(|(key, value)| match value {
+        EnvValue::Secret(name) if name.starts_with('@') => Some(format!(
+            "the secret reference of {what} `{key}` starts with `@`, which this form cannot read \
+             back: it would save as a literal"
+        )),
+        EnvValue::Literal(text) if per_line && text.contains(['\n', '\r']) => Some(format!(
+            "the {what} `{key}` holds a line break, which this form cannot show"
+        )),
+        _ => None,
+    })
 }
 
 /// One entry as [`parse_pairs`] reads it back.
@@ -113,12 +181,21 @@ pub(super) fn pair(key: &str, value: &EnvValue) -> String {
     format!("{key}={}", quote_word(&value))
 }
 
-/// Entries one per line, as the env presets' form holds them (MOD-127 M3 D12): [`parse_pairs`]
-/// reads them back, a line break separating as a space does.
+/// One entry as [`parse_pair_lines`] reads it back: the value as it is, unquoted.
+pub(super) fn pair_line(key: &str, value: &EnvValue) -> String {
+    match value {
+        EnvValue::Literal(text) if text.starts_with('@') => format!("{key}=@{text}"),
+        EnvValue::Literal(text) => format!("{key}={text}"),
+        EnvValue::Secret(name) => format!("{key}=@{name}"),
+    }
+}
+
+/// Entries one per line, as the env presets' form holds them (MOD-127 M3 D12, R2):
+/// [`parse_pair_lines`] reads them back.
 pub(super) fn pair_lines(entries: &[(String, EnvValue)]) -> String {
     entries
         .iter()
-        .map(|(key, value)| pair(key, value))
+        .map(|(key, value)| pair_line(key, value))
         .collect::<Vec<_>>()
         .join("\n")
 }
@@ -179,13 +256,6 @@ mod tests {
         assert!(parse_pairs("NOEQUALS").is_err());
         assert!(parse_pairs("=x").is_err());
         assert!(parse_pairs("K=@").is_err());
-        // MOD-127 M3 T11: one per line reads back the same.
-        let lines = pair_lines(&entries);
-        assert_eq!(
-            lines,
-            "LOG=info\nKEY=@DOCS_API_KEY\nMAIL=@@home\nNOTE=\"a b\"\nEMPTY=\"\""
-        );
-        assert_eq!(parse_pairs(&lines), Ok(entries));
     }
 
     /// MOD-127 M2 R3: a parse error names the entry's place and, at most, its key; the typed
@@ -205,6 +275,101 @@ mod tests {
             parse_pairs("A=1 B=@").expect_err("no secret name"),
             "`B=@` names no secret after the `@`"
         );
+    }
+
+    /// MOD-127 M3 R2 (L1): the preset form's entries are lines: the value is the rest of its
+    /// line, spaces and quotes kept, and reads back the same.
+    #[test]
+    fn a_line_holds_one_entry_and_its_value_keeps_its_spaces() {
+        let entries = vec![
+            (
+                "GREETING".to_owned(),
+                EnvValue::Literal("hello world".to_owned()),
+            ),
+            (
+                "KEY".to_owned(),
+                EnvValue::Secret("DOCS_API_KEY".to_owned()),
+            ),
+            ("MAIL".to_owned(), EnvValue::Literal("@home".to_owned())),
+            (
+                "QUOTED".to_owned(),
+                EnvValue::Literal("say \"hi\" a\\b".to_owned()),
+            ),
+            ("EMPTY".to_owned(), EnvValue::Literal(String::new())),
+            ("EQ".to_owned(), EnvValue::Literal("a=b".to_owned())),
+        ];
+        let lines = pair_lines(&entries);
+        assert_eq!(
+            lines,
+            "GREETING=hello world\nKEY=@DOCS_API_KEY\nMAIL=@@home\nQUOTED=say \"hi\" a\\b\n\
+             EMPTY=\nEQ=a=b"
+        );
+        assert_eq!(parse_pair_lines(&lines), Ok(entries));
+        // A blank line is skipped; a line's place counts it.
+        assert_eq!(
+            parse_pair_lines("A=1\n\n   \nB=2\n"),
+            Ok(vec![
+                ("A".to_owned(), EnvValue::Literal("1".to_owned())),
+                ("B".to_owned(), EnvValue::Literal("2".to_owned())),
+            ])
+        );
+        assert_eq!(parse_pair_lines("  \n"), Ok(Vec::new()));
+        assert!(parse_pair_lines("K=@").is_err());
+    }
+
+    /// MOD-127 M3 R2 (L1): two entries on one line are refused by the line's place; an error never
+    /// echoes a typed value.
+    #[test]
+    fn a_line_error_names_the_line_and_never_the_value() {
+        const SENTINEL: &str = "sentinel-secret-0451";
+        let why = parse_pair_lines("A=1 B=2").expect_err("two entries");
+        assert!(why.contains("line 1"), "{why}");
+        let why = parse_pair_lines("A=1\n\nB=x SENTINEL_0451=2").expect_err("two entries");
+        assert!(why.contains("line 3") && !why.contains("SENTINEL"), "{why}");
+        // A later word that is no name is part of the value.
+        assert!(parse_pair_lines("A=x --flag=on").is_ok());
+        let text = format!("A=1\n{SENTINEL}");
+        let why = parse_pair_lines(&text).expect_err("no `=`");
+        assert!(why.contains("line 2") && !why.contains(SENTINEL), "{why}");
+        let text = format!("A=1\nB=2\n={SENTINEL}");
+        let why = parse_pair_lines(&text).expect_err("no name");
+        assert!(why.contains("line 3") && !why.contains(SENTINEL), "{why}");
+        assert_eq!(
+            parse_pair_lines("A=1\nB=@").expect_err("no secret name"),
+            "`B=@` names no secret after the `@`"
+        );
+    }
+
+    /// MOD-127 M3 R2 (L2): an entry the form syntax cannot read back the same, a secret reference
+    /// starting with `@` (it reads back as a literal) or, one per line, a literal holding a line
+    /// break, is named by its key alone; every other entry is shown.
+    #[test]
+    fn an_entry_the_form_cannot_read_back_is_named() {
+        let secret = vec![(
+            "API_TOKEN".to_owned(),
+            EnvValue::Secret("@DOCS_TOKEN".to_owned()),
+        )];
+        assert_eq!(
+            pair(&secret[0].0, &secret[0].1),
+            "API_TOKEN=@@DOCS_TOKEN",
+            "it would read back as a literal"
+        );
+        let why = unshown("env", &secret, false).expect("refused");
+        assert!(why.contains("env `API_TOKEN`"), "{why}");
+        assert!(!why.contains("DOCS_TOKEN"), "{why}");
+        let broken = vec![("NOTE".to_owned(), EnvValue::Literal("one\ntwo".to_owned()))];
+        assert_eq!(
+            unshown("env", &broken, false),
+            None,
+            "the word form quotes it"
+        );
+        let why = unshown("env", &broken, true).expect("refused one per line");
+        assert!(why.contains("env `NOTE`") && !why.contains("two"), "{why}");
+        let fine = vec![
+            ("A".to_owned(), EnvValue::Secret("B@C".to_owned())),
+            ("D".to_owned(), EnvValue::Literal("@e f".to_owned())),
+        ];
+        assert_eq!(unshown("env", &fine, true), None);
     }
 
     #[test]
