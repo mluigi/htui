@@ -1434,7 +1434,9 @@ where
         repo_scope: Option<Vec<RepoId>>,
         workspace: Option<WorkspaceId>,
     ) -> Result<RunId, EngineError> {
-        Box::pin(self.enqueue_on(item, mode, repo_scope, workspace, None)).await
+        Box::pin(self.enqueue_on(item, mode, repo_scope, workspace, None))
+            .await
+            .map(|run| run.id)
     }
 
     /// [`Self::enqueue`] with [`Command::StartRun`]'s `on` (MOD-43 M1, P6): `Some(b)` skips the
@@ -1443,8 +1445,15 @@ where
     /// [`Picked`](htui_core::model::TargetSource::Picked), and its refusals write nothing to the
     /// item (P8). `None` is [`Self::enqueue`].
     ///
+    /// Answers the run row `create_run` wrote (MOD-43 M1 R1b): its
+    /// [`driver`](htui_core::model::Run::driver) and `queued_at` decide what a start does next
+    /// without a read after the write, whose failure would read a run queued for another box as
+    /// this box's to claim.
+    ///
     /// # Errors
-    /// [`Self::enqueue`]'s, and `box_target`'s refusal of a box that is not this user's machine.
+    /// [`Self::enqueue`]'s, and `box_target`'s refusal of a box that is not this user's machine
+    /// (unknown or another user's: `NotFound`; a container: `Constraint`), before anything is
+    /// written.
     pub async fn enqueue_on(
         &self,
         item: ItemId,
@@ -1452,7 +1461,7 @@ where
         repo_scope: Option<Vec<RepoId>>,
         workspace: Option<WorkspaceId>,
         on: Option<BoxId>,
-    ) -> Result<RunId, EngineError> {
+    ) -> Result<Run, EngineError> {
         Box::pin(self.enqueue_with(item, mode, repo_scope, None, workspace, on)).await
     }
 
@@ -1476,6 +1485,7 @@ where
             None,
         ))
         .await
+        .map(|run| run.id)
     }
 
     /// MOD-133 F2 L5: the queue runner could not start a run of `item` for `reason` (an
@@ -1497,7 +1507,9 @@ where
 
     /// The body `enqueue` had, with `batch_id` threaded into `NewRun` (MOD-12 D7) and the
     /// picker's box `picked` (MOD-43 M1, P6): `Some` takes that machine's `local` target in place
-    /// of the cascade, and its refusals write nothing (P8).
+    /// of the cascade, and its refusals write nothing (P8): the target row is created
+    /// ([`box_target`](htui_core::store::WorkerStore::box_target)) only once every refusal has
+    /// passed, right before `create_run` (R1b). Answers the row `create_run` wrote.
     async fn enqueue_with(
         &self,
         item: ItemId,
@@ -1506,7 +1518,7 @@ where
         batch: Option<BatchId>,
         workspace: Option<WorkspaceId>,
         picked: Option<BoxId>,
-    ) -> Result<RunId, EngineError> {
+    ) -> Result<Run, EngineError> {
         let item = self.item(item).await?;
         // MOD-144 (PD1): `create_run`'s own law first (`startable`: `open` and no live graph run),
         // so neither the tag check nor rung 4 writes a note on, or blocks, an item some live run
@@ -1532,27 +1544,33 @@ where
         let graph = graph::read_graph(self.parts.graphs, &item).await?;
         // MOD-130 M2 P2, P11: before the tags and resolution (M3 P2), and before `create_run`,
         // which re-reads the chosen target under its own lock (P8). MOD-43 M1 (P6): a box from
-        // the picker names its machine's `local` target instead.
-        let chosen = match picked {
-            Some(machine) => htui_core::model::ResolvedTarget {
-                target: htui_core::store::WorkerStore::box_target(self.parts.store, machine)
-                    .await?
-                    .id,
-                source: htui_core::model::TargetSource::Picked,
-            },
+        // the picker names its machine's `local` target instead, read or built in memory here
+        // and written only once nothing refused the start (R1b).
+        let (mut chosen, binding) = match picked {
+            Some(machine) => {
+                let binding = self.picked_binding(machine).await?;
+                let chosen = htui_core::model::ResolvedTarget {
+                    target: binding.target.id,
+                    source: htui_core::model::TargetSource::Picked,
+                };
+                (chosen, binding)
+            }
             None => {
-                self.cascade_target(&item, &project, workspace, graph.graph.target_id)
-                    .await?
+                let chosen = self
+                    .cascade_target(&item, &project, workspace, graph.graph.target_id)
+                    .await?;
+                let binding =
+                    htui_core::store::WorkerStore::target_binding(self.parts.store, chosen.target)
+                        .await?
+                        .ok_or_else(|| StoreError::NotFound {
+                            entity: "target",
+                            id: chosen.target.to_string(),
+                        })?;
+                (chosen, binding)
             }
         };
-        let picked = picked.is_some();
-        let binding =
-            htui_core::store::WorkerStore::target_binding(self.parts.store, chosen.target)
-                .await?
-                .ok_or_else(|| StoreError::NotFound {
-                    entity: "target",
-                    id: chosen.target.to_string(),
-                })?;
+        let machine = picked;
+        let picked = machine.is_some();
         if let Some(refusal) =
             htui_core::model::run_start_refusal(&binding, self.parts.box_id, self.runnable)
         {
@@ -1601,11 +1619,21 @@ where
                 .await?);
         }
 
+        // MOD-43 M1 R1b (P8): every refusal passed, so the picked machine's `local` target is
+        // written now (or read, when it was bound already). `create_run` re-reads it under its
+        // own lock, as any chosen target.
+        if let Some(machine) = machine {
+            chosen.target = htui_core::store::WorkerStore::box_target(self.parts.store, machine)
+                .await?
+                .id;
+        }
+
         let now = self.now();
         let id = RunId::new();
         // `create_run` refuses an item that is not `open` or has a live graph run, under its lock
         // (MOD-144); the check above is its mirror.
-        self.parts
+        let run = self
+            .parts
             .store
             .create_run(NewRun {
                 workspace_id: workspace,
@@ -1623,7 +1651,61 @@ where
                 target: Some(chosen),
             })
             .await?;
-        Ok(id)
+        Ok(run)
+    }
+
+    /// MOD-43 M1 R1b (P6, P8): the binding of machine `machine`'s `local` target, for a picked
+    /// start's refusals, with nothing written: the bound row when there is one, else the row
+    /// [`box_target`](htui_core::store::WorkerStore::box_target) would create, in memory (a fresh
+    /// id, the first of [`box_target_names`](htui_core::model::box_target_names)). `bound` and
+    /// `host` are the machine's row.
+    ///
+    /// # Errors
+    /// `box_target`'s refusals: `NotFound` for a box that is not this user's, `Constraint` with
+    /// [`box_target_refused`](htui_core::store::traits::box_target_refused)'s sentence for a
+    /// container; the store's own.
+    async fn picked_binding(
+        &self,
+        machine: BoxId,
+    ) -> Result<htui_core::model::TargetBinding, EngineError> {
+        let store = self.parts.store;
+        let row = htui_core::store::WorkerStore::box_row(store, machine)
+            .await?
+            .filter(|row| row.user_id == self.parts.user)
+            .ok_or_else(|| StoreError::NotFound {
+                entity: "box",
+                id: machine.to_string(),
+            })?;
+        if row.kind == htui_core::model::BoxKind::Container {
+            return Err(
+                StoreError::Constraint(htui_core::store::traits::box_target_refused(&row.hostname))
+                    .into(),
+            );
+        }
+        let target = match htui_core::store::WorkerStore::local_target(store, machine).await? {
+            Some(target) => target,
+            None => {
+                let now = self.now();
+                let [name, _] = htui_core::model::box_target_names(&row.hostname, machine);
+                htui_core::model::Target {
+                    id: htui_core::model::TargetId::new(),
+                    name,
+                    kind: htui_core::model::TargetKind::Local,
+                    locator: Value::Object(serde_json::Map::new()),
+                    box_id: Some(machine),
+                    probed_at: None,
+                    probe_error: None,
+                    retired_at: None,
+                    created_at: now,
+                    updated_at: now,
+                }
+            }
+        };
+        Ok(htui_core::model::TargetBinding {
+            target,
+            bound: Some(row.clone()),
+            host: Some(row),
+        })
     }
 
     /// MOD-43 M1 (P7): [`TargetRefusal::NoCheckout`](htui_core::model::TargetRefusal::NoCheckout)
@@ -1637,14 +1719,13 @@ where
         project: ProjectId,
         scope: &[RepoId],
     ) -> Result<Option<htui_core::model::TargetRefusal>, EngineError> {
-        let mut missing = Vec::new();
-        for &repo in scope {
-            let paths =
-                htui_core::store::WorkerStore::repo_box_paths(self.parts.store, repo).await?;
-            if !paths.iter().any(|path| path.box_id == on) {
-                missing.push(repo);
-            }
-        }
+        // R1b: the box's checkouts in one read, not one read per repo of the scope.
+        let paths = htui_core::store::WorkerStore::repo_paths(self.parts.store, on).await?;
+        let missing: Vec<RepoId> = scope
+            .iter()
+            .copied()
+            .filter(|&repo| !paths.iter().any(|path| path.repo_id == repo))
+            .collect();
         if missing.is_empty() {
             return Ok(None);
         }
@@ -1669,7 +1750,8 @@ where
 
     /// §6.2's `run`/`queue`: [`Self::enqueue_on`], then [`Self::claim`] (MOD-4 plan D186). A run
     /// another box drives (a machine picked or cascaded to, MOD-43 M1, P9) is answered `queued`
-    /// and never claimed here: its machine claims it.
+    /// and never claimed here: its machine claims it. The driver is the enqueued row's, so no
+    /// read after the write decides it (R1b).
     async fn start_run(
         &self,
         item: ItemId,
@@ -1678,12 +1760,12 @@ where
         workspace: Option<WorkspaceId>,
         on: Option<BoxId>,
     ) -> Result<CommandOutcome, EngineError> {
-        let id = self
+        let run = self
             .enqueue_on(item, mode, repo_scope, workspace, on)
             .await?;
-        if self.run(id).await?.driver() != self.parts.box_id {
+        if run.driver() != self.parts.box_id {
             return Ok(CommandOutcome::Started {
-                run: id,
+                run: run.id,
                 rest: Rest {
                     run: RunStatus::Queued,
                     position: None,
@@ -1691,7 +1773,7 @@ where
                 },
             });
         }
-        self.claim(id).await
+        self.claim(run.id).await
     }
 
     /// Plan D84: `claim_run`, then the leased walk — `start_run`'s tail, factored out so a run a
@@ -20843,7 +20925,8 @@ mod tests {
         let run = engine
             .enqueue_on(ids::HTUI_FEAT_3, RunMode::Manual, None, None, Some(second))
             .await
-            .expect("SECOND runs FEAT-3");
+            .expect("SECOND runs FEAT-3")
+            .id;
         let row = harness
             .orch
             .store
@@ -20972,6 +21055,42 @@ mod tests {
         );
     }
 
+    /// MOD-43 M1 R1b (finding 3): `StartRun` decides "queued for another box" from what it
+    /// enqueued, not from a read of the run after it: with that read failing, the start still
+    /// answers `queued` and nothing claims the run.
+    #[tokio::test]
+    async fn start_run_on_another_box_answers_queued_without_a_run_read() {
+        let (harness, second) = harness_with_second_machine().await;
+        harness.orch.store.set_fault(MemFault::Run, true);
+
+        let outcome = harness
+            .dispatch(Command::StartRun {
+                item: ids::HTUI_FEAT_3,
+                mode: RunMode::Manual,
+                repo_scope: None,
+                workspace: None,
+                on: Some(second),
+            })
+            .await;
+        harness.orch.store.set_fault(MemFault::Run, false);
+        let outcome = outcome.expect("the start needs no run read");
+        let CommandOutcome::Started { run, rest } = outcome else {
+            panic!("a start answers `Started`: {outcome:?}");
+        };
+        assert_eq!(rest.run, RunStatus::Queued);
+        let row = harness
+            .orch
+            .store
+            .run(run)
+            .await
+            .expect("the fault is off")
+            .expect("enqueue wrote the run");
+        assert_eq!(
+            (row.status, row.lease_box_id, row.driver()),
+            (RunStatus::Queued, None, second)
+        );
+    }
+
     /// MOD-43 M1 (P7): a repo of the run's scope with no checkout on the machine a cascaded local
     /// target names is refused, onto the item as any cascade refusal is; no run is written.
     #[tokio::test]
@@ -21066,6 +21185,7 @@ mod tests {
             let (harness, second) = harness_with_second_machine().await;
             let _ = harness.add_primary_repo().await;
             let before = notes_and_status(&harness, ids::HTUI_FEAT_3).await;
+            let targets = target_count(&harness).await;
             harness_engine!(harness.orch, engine);
             let refused = engine
                 .enqueue_on(ids::HTUI_FEAT_3, RunMode::Manual, None, None, Some(second))
@@ -21090,12 +21210,14 @@ mod tests {
             );
             assert_eq!(before.1, Status::Open);
             assert_eq!(notes_and_status(&harness, ids::HTUI_FEAT_3).await, before);
+            assert_eq!(target_count(&harness).await, targets, "no target row (R1b)");
         }
         // Missing tags on SECOND.
         {
             let (harness, second) = harness_with_second_machine().await;
             require_tags(&harness, ids::HTUI_FEAT_3, &["cuda"]).await;
             let before = notes_and_status(&harness, ids::HTUI_FEAT_3).await;
+            let targets = target_count(&harness).await;
             harness_engine!(harness.orch, engine);
             let refused = engine
                 .enqueue_on(ids::HTUI_FEAT_3, RunMode::Manual, None, None, Some(second))
@@ -21107,6 +21229,7 @@ mod tests {
                 "{refused:?}"
             );
             assert_eq!(notes_and_status(&harness, ids::HTUI_FEAT_3).await, before);
+            assert_eq!(target_count(&harness).await, targets, "no target row (R1b)");
         }
         // An unknown executor on SECOND.
         {
@@ -21117,6 +21240,7 @@ mod tests {
                 serde_json::json!("container")
             ));
             let before = notes_and_status(&harness, ids::HTUI_FEAT_3).await;
+            let targets = target_count(&harness).await;
             harness_engine!(harness.orch, engine);
             let refused = engine
                 .enqueue_on(ids::HTUI_FEAT_3, RunMode::Manual, None, None, Some(second))
@@ -21134,7 +21258,50 @@ mod tests {
                 "{refused:?}"
             );
             assert_eq!(notes_and_status(&harness, ids::HTUI_FEAT_3).await, before);
+            assert_eq!(target_count(&harness).await, targets, "no target row (R1b)");
         }
+        // A box that is not this user's machine: `box_target`'s refusal, still nothing written.
+        {
+            let (harness, _) = harness_with_second_machine().await;
+            let targets = target_count(&harness).await;
+            harness_engine!(harness.orch, engine);
+            let unknown = htui_core::model::BoxId::new();
+            let refused = engine
+                .enqueue_on(ids::HTUI_FEAT_3, RunMode::Manual, None, None, Some(unknown))
+                .await
+                .expect_err("no such box");
+            assert!(
+                matches!(
+                    &refused,
+                    EngineError::Store(htui_core::store::StoreError::NotFound { entity: "box", id })
+                        if *id == unknown.to_string()
+                ),
+                "{refused:?}"
+            );
+            assert_eq!(target_count(&harness).await, targets);
+        }
+        // A start that is not refused creates SECOND's `local` target, once.
+        {
+            let (harness, second) = harness_with_second_machine().await;
+            let targets = target_count(&harness).await;
+            harness_engine!(harness.orch, engine);
+            engine
+                .enqueue_on(ids::HTUI_FEAT_3, RunMode::Manual, None, None, Some(second))
+                .await
+                .expect("SECOND runs FEAT-3");
+            assert_eq!(target_count(&harness).await, targets + 1);
+        }
+    }
+
+    /// MOD-43 M1 R1b: how many `target` rows the store holds.
+    async fn target_count(harness: &Harness) -> usize {
+        harness
+            .orch
+            .store
+            .targets()
+            .await
+            .expect("MemStore never fails a read")
+            .len()
     }
 
     /// MOD-43 M1 (P5): a cascaded local target on a machine whose executor this build does not

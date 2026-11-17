@@ -3058,13 +3058,14 @@ async fn start_run<H: htui_core::store::WorkerHost, P: ReplySink>(
     if ctx.shared.walks.closed() {
         return ctx.refuse(PREEMPTED.to_owned());
     }
-    let run = match engine
+    let row = match engine
         .enqueue_on(item, mode, repo_scope, workspace, on)
         .await
     {
-        Ok(run) => run,
+        Ok(row) => row,
         Err(err) => return ctx.refuse(err.to_string()),
     };
+    let run = row.id;
     // Blueprint B-9: the run is this task's before anything awaits, so a claim scan that read it
     // meanwhile skips it.
     let walk = ctx.shared.walks.child(run);
@@ -3081,14 +3082,10 @@ async fn start_run<H: htui_core::store::WorkerHost, P: ReplySink>(
             },
         });
     }
-    // M5 D84: read now, so a refused claim joins the queue with no await after the refusal.
-    let row = htui_core::store::WorkerStore::run(&kit.writer, run)
-        .await
-        .ok()
-        .flatten();
     // MOD-43 M1 (P9): a run another box drives (a machine picked or cascaded to) is queued for
     // it, as the hand-back above: that box claims it, and nothing here queues it for a retry.
-    if row.as_ref().is_some_and(|row| row.driver() != kit.box_id) {
+    // R1b: the driver is the enqueued row's, never a read after it that could fail.
+    if row.driver() != kit.box_id {
         return ctx.done(CommandOutcome::Started {
             run,
             rest: Rest {
@@ -3098,7 +3095,9 @@ async fn start_run<H: htui_core::store::WorkerHost, P: ReplySink>(
             },
         });
     }
-    let queued_at = row.map_or_else(|| ctx.shared.clock.now(), |row| row.queued_at);
+    // M5 D84: the enqueued row's, so a refused claim joins the queue with no await after the
+    // refusal.
+    let queued_at = row.queued_at;
 
     let Some(guard) = ctx.shared.lock_unless_cancelled(run, &walk).await else {
         return ctx.refuse(PREEMPTED.to_owned());
@@ -6897,6 +6896,22 @@ mod role_gate {
     /// start nor this runtime's next sweep claims or walks it: the run is that machine's.
     #[tokio::test]
     async fn a_start_run_on_another_box_only_queues_it() {
+        start_run_on_another_box(false).await;
+    }
+
+    /// MOD-43 M1 R1b (finding 3): the same start with every read of the run failing still answers
+    /// `queued` and puts nothing on this runtime's claim-retry queue: "queued for another box"
+    /// comes from what the start enqueued, not from a read after it.
+    #[tokio::test]
+    async fn a_start_run_on_another_box_needs_no_run_read() {
+        start_run_on_another_box(true).await;
+    }
+
+    /// `StartRun` picked for a second machine, with [`MemFault::Run`] on through the start when
+    /// `fail_run_read`.
+    ///
+    /// [`MemFault::Run`]: htui_core::store::mem::MemFault::Run
+    async fn start_run_on_another_box(fail_run_read: bool) {
         let mut data = demo_data();
         let second = htui_core::model::BoxId::new();
         let mut row = data
@@ -6960,6 +6975,7 @@ mod role_gate {
         let backend = Backend::memory(store.clone());
         let sink = Kept::default();
 
+        store.set_fault(htui_core::store::mem::MemFault::Run, fail_run_read);
         runtime
             .serve_request(
                 &backend,
@@ -6976,6 +6992,16 @@ mod role_gate {
             )
             .await;
         assert!(runtime.settle(PATIENCE).await.is_empty(), "no task stuck");
+        store.set_fault(htui_core::store::mem::MemFault::Run, false);
+        assert!(
+            runtime
+                .shared
+                .queued
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_empty(),
+            "nothing waits on this runtime's claim retry"
+        );
         let answers: Vec<_> = sink
             .0
             .lock()
