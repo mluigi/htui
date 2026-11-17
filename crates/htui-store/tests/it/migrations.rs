@@ -149,7 +149,8 @@ async fn migrations_apply_on_a_clean_database() {
         applied,
         vec![
             1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24,
-            25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46
+            25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46,
+            47
         ],
         "0001_init.sql, MOD-2 milestone 5's 0002_agent_probe.sql, MOD-4 milestone 1's \
          0003_orchestration.sql, MOD-4 milestone 4's 0004_max_agents_per_run_default.sql, \
@@ -171,7 +172,8 @@ async fn migrations_apply_on_a_clean_database() {
          0039_integration.sql, MOD-130 M1's 0040_execution_targets.sql, MOD-127 M1's \
          0041_toolbox_binding.sql, MOD-127 M2's 0042_mcp_server.sql, MOD-132 M2's \
          0043_run_collect.sql, MOD-127 M3's 0044_command_env_preset.sql, MOD-132 M3's \
-         0045_run_collect_local_tip.sql and MOD-43 M1's 0046_box_local_target.sql, in ordinal order"
+         0045_run_collect_local_tip.sql, MOD-43 M1's 0046_box_local_target.sql and MOD-43 M2's \
+         0047_run_hints.sql, in ordinal order"
     );
 
     let present: BTreeSet<String> = sqlx::query_scalar(
@@ -4620,8 +4622,8 @@ async fn connect_reports_pending_on_a_bare_database() {
 
     assert_eq!(
         db.migrations_at_connect,
-        MigrationState::Pending(46),
-        "forty-six embedded migrations, none applied (through MOD-43 M1's 0046_box_local_target.sql)"
+        MigrationState::Pending(47),
+        "forty-seven embedded migrations, none applied (through MOD-43 M2's 0047_run_hints.sql)"
     );
 
     db.drop_db().await;
@@ -4721,8 +4723,8 @@ async fn a_headless_connect_never_migrates() {
     };
     assert_eq!(
         db.migrations_at_connect,
-        MigrationState::Pending(46),
-        "forty-six embedded migrations, through MOD-43 M1's 0046_box_local_target.sql"
+        MigrationState::Pending(47),
+        "forty-seven embedded migrations, through MOD-43 M2's 0047_run_hints.sql"
     );
 
     let refused = PgStore::connect_headless(&db.url, &db.identity, HEADLESS_WAIT, PoolSize::TUI)
@@ -4730,8 +4732,8 @@ async fn a_headless_connect_never_migrates() {
         .expect_err("a pending schema is refused");
     assert_eq!(
         refused,
-        HeadlessError::MigrationsPending(46),
-        "every one of the forty-six, through MOD-43 M1's 0046_box_local_target.sql, is pending"
+        HeadlessError::MigrationsPending(47),
+        "every one of the forty-seven, through MOD-43 M2's 0047_run_hints.sql, is pending"
     );
     assert_eq!(
         common::count(&db.pool, "_sqlx_migrations").await,
@@ -4753,8 +4755,8 @@ async fn a_headless_connect_never_migrates() {
         .expect_err("no migrations table is every migration pending");
     assert_eq!(
         refused,
-        HeadlessError::MigrationsPending(46),
-        "every one of the forty-six, through MOD-43 M1's 0046_box_local_target.sql, is pending"
+        HeadlessError::MigrationsPending(47),
+        "every one of the forty-seven, through MOD-43 M2's 0047_run_hints.sql, is pending"
     );
     let absent: bool = sqlx::query_scalar("SELECT to_regclass('_sqlx_migrations') IS NULL")
         .fetch_one(&db.pool)
@@ -4905,8 +4907,8 @@ async fn applying_migrations_raises_the_target_and_never_lowers_it() {
 
     assert_eq!(
         common::count(&db.pool, "_sqlx_migrations").await,
-        46,
-        "the later applies migrate nothing: the forty-six embedded migrations (through MOD-43 M1's 0046_box_local_target.sql) are applied once"
+        47,
+        "the later applies migrate nothing: the forty-seven embedded migrations (through MOD-43 M2's 0047_run_hints.sql) are applied once"
     );
 
     db.drop_db().await;
@@ -10757,6 +10759,74 @@ async fn migration_0046_lets_each_box_hold_one_local_target() {
     assert_eq!(
         old, None,
         "uq_target_local_box replaces uq_target_one_local"
+    );
+
+    db.drop_db().await;
+}
+
+/// MOD-43 M2 (P1): `0047_run_hints.sql` over a v46 schema. Six triggers notify `htui_hint`:
+/// `trg_session_event_hint` once per statement over its `NEW TABLE` transition, and the five on
+/// the run's other rows once per inserted or updated row, after the write.
+#[tokio::test]
+async fn migration_0047_adds_the_hint_triggers() {
+    /// `pg_trigger.tgtype` bits (`catalog/pg_trigger.h`).
+    const ROW: i16 = 1;
+    const INSERT: i16 = 4;
+    const UPDATE: i16 = 16;
+
+    let Some(db) = common::bare_db().await else {
+        return;
+    };
+    MIGRATOR
+        .run_to(46, &db.pool)
+        .await
+        .expect("apply 0001 through 0046");
+    let pool = &db.pool;
+    let triggers = async || -> Vec<(String, String, i16, Option<String>, String)> {
+        sqlx::query_as(
+            "SELECT c.relname::text, t.tgname::text, t.tgtype, t.tgnewtable::text, \
+                    p.proname::text \
+               FROM pg_trigger t \
+               JOIN pg_class c ON c.oid = t.tgrelid \
+               JOIN pg_proc p ON p.oid = t.tgfoid \
+              WHERE NOT t.tgisinternal AND t.tgname LIKE '%\\_hint' \
+              ORDER BY t.tgname",
+        )
+        .fetch_all(pool)
+        .await
+        .expect("read pg_trigger")
+    };
+    assert_eq!(triggers().await, vec![], "no hint trigger before 0047");
+
+    MIGRATOR.run_to(47, pool).await.expect("apply 0047");
+
+    let row = |table: &str| {
+        (
+            table.to_owned(),
+            format!("trg_{table}_hint"),
+            ROW | INSERT | UPDATE,
+            None,
+            "htui_hint_row".to_owned(),
+        )
+    };
+    assert_eq!(
+        triggers().await,
+        vec![
+            row("follow_up_window"),
+            row("run_command"),
+            row("run"),
+            row("run_step"),
+            (
+                "session_event".to_owned(),
+                "trg_session_event_hint".to_owned(),
+                INSERT,
+                Some("new_rows".to_owned()),
+                "htui_hint_events".to_owned(),
+            ),
+            row("step_permission"),
+        ],
+        "session_event's is statement-level AFTER INSERT over a NEW TABLE; the other five are \
+         row-level AFTER INSERT OR UPDATE"
     );
 
     db.drop_db().await;
