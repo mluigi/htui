@@ -18,6 +18,32 @@ workspace, CLI argv and stream-json, stub logs): `/tmp/mod181/t1/runs/<label>/<c
 | Permission mode | Not pinned except where noted. 0.75.0 starts in `default`; **0.108.0 starts in `auto`** when the model offers it (`session-mode.js:48`). Approvals answered `allow_once` |
 | Token | scratch `CLAUDE_CONFIG_DIR` per run, `claudeAiOauth` minus `refreshToken`; > 6900 s left at every run |
 
+Re-probe with one command per install (fix round R1, after the run above). `setup` downloads Node
+22 into a fresh empty directory, checks the tarball against `SHASUMS256.txt` and npm-installs the
+adapter, version pinned (`--save-exact --ignore-scripts`; nothing in the tree has an install
+script), into a fresh `--prefix`:
+
+```
+python3 -I acp.py setup --node-dir <empty> --prefix <empty> --adapter-version 0.75.0
+python3 -I acp.py setup --node <node> --prefix <empty> --adapter-version latest
+python3 -I acp.py --node <node> --adapter <prefix> --label 075 --out <dir> --model haiku [--case A1 ...]
+```
+
+Before any case runs, the driver checks Node (`--node`, else `node` on `PATH`, else
+`/tmp/node22/bin/node`; at least the adapter's `engines.node`), the adapter's `package.json` and
+`dist/index.js`, the SDK's platform package holding the bundled CLI (`--version` must answer), and
+the token; it exits naming the first one missing, with no case record written. Every case JSON
+carries `versions` (Node, adapter, SDK, CLI, paths); a case whose `initialize`, `session/new` or
+`session/prompt` gets no result is marked `failed` and the driver exits non-zero naming it. An
+inherited `CLAUDE_CODE_EXECUTABLE` is now stripped in every mode (it was kept before, so `--no-wrap`
+ran htui's shape only while the parent set none; this sandbox sets none).
+
+R1 checks: `setup` into `/tmp/mod181/t1/setup-test/` fetched `node-v22.23.5-linux-x64.tar.xz`
+(SHA-256 `cdeb8670…40f8`, the same line as the run's download) and installed adapter 0.75.0, SDK
+0.3.257, CLI 2.1.257, as in `/tmp/acp-075`. A live 075 A1-haiku rerun (`/tmp/mod181/t1/r1-check/live/`)
+recorded those versions and reproduced the A1 verdict (Bash `is_error=True`, ACP `failed`, Read
+`is_error=False`).
+
 ## Source read
 
 | Fact | 0.75.0 (`dist/acp-agent.js`) | 0.108.0 (`dist/v1/acp-agent.js`; htui speaks v1, `serve.js` routes by `initialize`) |
