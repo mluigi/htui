@@ -8796,7 +8796,8 @@ where
     /// section is empty, and `phase` renders as the **judged** phase's name (blueprint F-G).
     /// Skills are the judged phase's candidates, resolved as the phase step resolves them (MOD-9
     /// D44, D48); a judge body without `{{skills}}` — the default one among them — records them
-    /// `not_placed`.
+    /// `not_placed`. Commands are the judged phase's frozen ones; a judge body cannot place
+    /// `{{commands}}`, so each is recorded `not_placed` (MOD-127 M3 D10).
     ///
     /// The inner `Err` is a [`JudgeFailure`] the caller lands on a judge row: a candidate with no
     /// recorded prompt or an assembly refusal is `judge_session_failed`, and no template at all is
@@ -8921,6 +8922,7 @@ where
                 &mut notes,
             )
             .await?;
+        let commands = crate::tools::frozen_commands(snapshot.toolbox.as_ref(), &phase.commands);
         let (caps, _scan, _deadline) = settings::resolve_excerpt_caps(&self.parts.app);
         let spec = |reverse: bool| PromptSpec {
             role: TemplateRole::of_name(&template.name),
@@ -8947,8 +8949,9 @@ where
             box_hostname: settings::resolve_box_hostname(Some(&project.settings)),
             // MOD-9 D44, D48: the judged phase's candidates, the same list for both orders.
             skills: skills.clone(),
-            // MOD-127 M3 D9: a judge cannot place `{{commands}}`.
-            commands: Vec::new(),
+            // MOD-127 M3 D9, D10: the judged phase's frozen commands. A judge cannot place
+            // `{{commands}}`, so the assembler records each `not_placed` and renders none.
+            commands: commands.clone(),
             // No pass for a judge (plan D109): its placeholder set cannot place `{{excerpts}}`
             // (`template.rs:188-215`), so a file read here could only reach the audit.
             // MOD-26 OQ-2: a judge runs under no persona, whatever the judged phase names.
@@ -27310,6 +27313,24 @@ mod tests {
             );
         }
 
+        /// MOD-127 M3 D13, R1: the lease an item step opens never sets `toolbox_writes`, the one
+        /// field `toolbox_add`'s `advertised` reads, so an item step is never offered the tool.
+        #[tokio::test(start_paused = true)]
+        async fn an_item_step_s_scope_is_not_offered_toolbox_add() {
+            let host = Arc::new(FakeToolHost::default());
+            let harness = hosted(&host);
+            harness.free_feat_3().await;
+            let (run, _) = started(&harness, ids::HTUI_FEAT_3).await;
+            let opened = host.opened();
+            assert!(!opened.is_empty(), "the prd step opened its lease");
+            for scope in opened {
+                assert_eq!(scope.run_id, run);
+                assert_eq!(scope.item_id, Some(ids::HTUI_FEAT_3));
+                assert!(matches!(scope.fence, StepFence::Lease(_)), "{scope:?}");
+                assert!(!scope.toolbox_writes, "{scope:?}");
+            }
+        }
+
         /// MOD-152 D11: the scope carries the isolator's `extra_dirs`, the same list the session
         /// itself is started with, so `command_run`'s `repo` argument names what the agent can read.
         #[tokio::test(start_paused = true)]
@@ -28883,6 +28904,57 @@ mod tests {
                 "why".to_owned(),
             );
             assert!(spec.commands.is_empty(), "{:?}", spec.commands);
+        }
+
+        /// MOD-127 M3 D10, R1: a judge's record names its judged phase's commands as it names
+        /// the phase's servers and presets. Its template cannot place `{{commands}}`, so each is
+        /// `not_placed` and the judge's prompt is, byte for byte, the one without them.
+        #[tokio::test(start_paused = true)]
+        async fn a_judge_records_the_phases_commands_not_placed() {
+            use htui_core::prompt::trim::{CommandOutcome, SkipReason};
+
+            let harness = harness();
+            harness.free_feat_3().await;
+            attach_command(&harness, "review", "Read the diff twice.").await;
+            start(&harness).await.expect("the walk parks at prd's gate");
+            let run = the_run(&harness).await;
+            let prd = step_at(&harness, run, 0).await;
+            let snapshot = snapshot_of(&harness, run).await;
+            let row = harness.orch.run(run).await;
+            let phase = &snapshot.phases[0];
+            assert_eq!(phase.commands.len(), 1, "prd froze the bound command");
+            let bare = htui_core::model::SnapshotPhase {
+                commands: Vec::new(),
+                ..phase.clone()
+            };
+            harness_engine!(harness.orch, engine);
+            let with = engine
+                .judge_prompts(&row, &snapshot, phase, 1, &[&prd])
+                .await
+                .expect("the judge's inputs are read")
+                .expect("the judge assembles");
+            let without = engine
+                .judge_prompts(&row, &snapshot, &bare, 1, &[&prd])
+                .await
+                .expect("the judge's inputs are read")
+                .expect("the judge assembles");
+            for (with, without) in [
+                (&with.forward, &without.forward),
+                (&with.reversed, &without.reversed),
+            ] {
+                assert_eq!(with.text, without.text, "the command changes no byte");
+                let choices: Vec<(&str, &CommandOutcome)> = with
+                    .trim
+                    .command_choices
+                    .iter()
+                    .map(|choice| (choice.name.as_str(), &choice.outcome))
+                    .collect();
+                assert_eq!(
+                    choices,
+                    [("review", &CommandOutcome::Skipped(SkipReason::NotPlaced))]
+                );
+                assert!(without.trim.command_choices.is_empty());
+            }
         }
 
         #[tokio::test(start_paused = true)]

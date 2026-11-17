@@ -9502,6 +9502,50 @@ pub(crate) mod tests {
             end(&mut runtime, &backend, &mut live).await;
         }
 
+        /// MOD-127 M3 D13, R1: neither chat open (a fresh chat, a promoted step's chat) sets its
+        /// scope's `toolbox_writes`, the one field `toolbox_add`'s `advertised` reads, so no chat
+        /// is offered the tool.
+        #[tokio::test]
+        async fn a_chat_scope_never_writes_the_toolbox() {
+            let (_store, backend, runtime, agent_id, _slot) =
+                fixture_with_spec_spy(one_turn(), None).await;
+            let tools = Arc::new(htui_orch::fake::FakeToolHost::default());
+            let mut runtime = runtime.with_tool_host(tools.clone());
+            let (tx, rx) = mpsc::unbounded_channel();
+            let Served::Start { step_id, task } = runtime
+                .serve(&backend, &tx, &envelope(7, start(agent_id, "hello")))
+                .await
+            else {
+                panic!("a chat start opens a session")
+            };
+            super::end_after_turn(&mut runtime, &backend, (tx, rx), step_id, task).await;
+
+            let (_store, backend, runtime, agent_id, _slot) =
+                fixture_with_spec_spy(one_turn(), None).await;
+            let mut runtime = runtime.with_tool_host(tools.clone());
+            super::attach_and_end(
+                &mut runtime,
+                &backend,
+                promoted(agent_id, handoff()),
+                async |_| {},
+            )
+            .await;
+
+            let opened = tools.opened();
+            assert_eq!(
+                opened
+                    .iter()
+                    .map(|scope| scope.item_id.is_some())
+                    .collect::<Vec<_>>(),
+                [false, true],
+                "a fresh chat's scope, then the promoted step's: {opened:?}"
+            );
+            assert!(
+                opened.iter().all(|scope| !scope.toolbox_writes),
+                "{opened:?}"
+            );
+        }
+
         /// MOD-55 T3-c2 (P3): a help on a runtime that hosts tools opens no lease: no server, no
         /// prompt port. A chat on the same runtime gets its server, which is the control.
         #[tokio::test]

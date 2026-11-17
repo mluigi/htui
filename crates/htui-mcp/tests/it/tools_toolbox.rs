@@ -2,7 +2,8 @@
 //!
 //! The tool creates one toolbox entry, unattached, of the kind its argument names, and answers
 //! the entry's kind, id and name only. It is offered only to a scope with `toolbox_writes`, which
-//! no scope M3 builds sets (D11, D13). Every Mem case hosts `McpHost<Backend>` over a
+//! no scope M3 builds sets (D11, D13): the builders are pinned where they live, in `htui-orch`'s
+//! engine tests (an item step's lease) and `htui`'s `agent_worker` tests (a chat's). Every Mem case hosts `McpHost<Backend>` over a
 //! `MemStore::demo()`; the Postgres case hosts `McpHost<PgStore>` over a throwaway database and is
 //! skipped when `HTUI_TEST_DATABASE_URL` is unset.
 
@@ -534,45 +535,6 @@ async fn toolbox_add_is_offered_only_with_toolbox_writes() {
     let (_lease, mut client) = open(&host, writes).await;
     let names = client.tool_names().await.expect("tools/list");
     assert!(names.iter().any(|name| name == "toolbox_add"), "{names:?}");
-}
-
-/// D13: the scopes M3 builds (an item step, a chat, a promoted step's chat; a help turn opens
-/// none) carry `toolbox_writes: false`, so none is offered `toolbox_add`.
-#[tokio::test]
-async fn no_scope_m3_builds_offers_it() {
-    let (_store, host) = demo();
-    let base = ToolScope {
-        toolbox_writes: false,
-        ..scope(ids::USER, ids::PROJECT_HTUI)
-    };
-    for (shape, on) in [
-        (
-            "item step",
-            ToolScope {
-                item_id: Some(ids::HTUI_ANA_2),
-                output_kind: Some("plan".to_owned()),
-                command_queue: true,
-                fence: StepFence::Lease(uuid::Uuid::new_v4()),
-                ..base.clone()
-            },
-        ),
-        ("chat", base.clone()),
-        (
-            "promoted chat",
-            ToolScope {
-                item_id: Some(ids::HTUI_ANA_2),
-                transport: Transport::Cli,
-                ..base.clone()
-            },
-        ),
-    ] {
-        let lease = host.open(on).expect("a lease");
-        assert!(
-            !lease.tools.iter().any(|tool| tool == "toolbox_add"),
-            "{shape}: {:?}",
-            lease.tools
-        );
-    }
 }
 
 /// D11, `R-SEC-2`: the reply names the entry (kind, id, name) and nothing else: not a secret
