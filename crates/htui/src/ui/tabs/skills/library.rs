@@ -776,14 +776,24 @@ impl LibraryView {
             StoreReply::Failed { request, message }
                 if REQUEST_NAMES.contains(request) && self.busy == Some(*request) =>
             {
-                // A refused write leaves the draft, the form or the question's row as it was:
-                // nothing was written.
-                self.busy = None;
-                self.sent = None;
-                self.notice = Some(Notice::Error(message.clone()));
+                self.refused(message);
             }
+            // Every toolbox kind's attach shares `set_skill_binding`'s name: only a skill's
+            // refusal frees what this view has in flight (MOD-127 M3 R2, L3).
+            StoreReply::BindingFailed {
+                kind: BindingKind::Skill,
+                message,
+            } if self.busy == Some(REQUEST_NAMES[4]) => self.refused(message),
             _ => {}
         }
+    }
+
+    /// A refused write leaves the draft, the form or the question's row as it was: nothing was
+    /// written.
+    fn refused(&mut self, message: &str) {
+        self.busy = None;
+        self.sent = None;
+        self.notice = Some(Notice::Error(message.to_owned()));
     }
 
     /// The `$EDITOR` handoff came back. No handoff pending (the scope changed meanwhile, or the
@@ -2394,6 +2404,19 @@ mod tests {
                 },
             },
             unread(SkillWrite::Detached { key: server }),
+            // MOD-127 M3 R2 (L3): a refused attach of every other kind.
+            StoreReply::BindingFailed {
+                kind: BindingKind::McpServer,
+                message: "refused".to_owned(),
+            },
+            StoreReply::BindingFailed {
+                kind: BindingKind::Command,
+                message: "refused".to_owned(),
+            },
+            StoreReply::BindingFailed {
+                kind: BindingKind::EnvPreset,
+                message: "refused".to_owned(),
+            },
         ];
         for reply in &foreign {
             view.on_reply(reply, &mut ctx);

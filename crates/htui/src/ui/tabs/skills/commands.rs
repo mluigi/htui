@@ -17,7 +17,7 @@ use core::cell::Cell;
 
 use chrono::{DateTime, Utc};
 use htui_core::model::{
-    BindingChange, BindingKind, Command, CommandId, CommandPatch, NewCommand, UserId,
+    BindingChange, BindingKind, BindingRef, Command, CommandId, CommandPatch, NewCommand, UserId,
     new_command_refusal,
 };
 use ratatui::Frame;
@@ -487,17 +487,47 @@ impl CommandsView {
                 self.unavailable = Some(message.clone());
             }
             StoreReply::Failed { request, message }
-                if (COMMAND_REQUEST_NAMES.contains(request) || *request == REQUEST_NAMES[4])
-                    && self.busy == Some(*request) =>
+                if COMMAND_REQUEST_NAMES.contains(request) && self.busy == Some(*request) =>
             {
-                // A refused write leaves the editor or the question's row as it was.
-                self.busy = None;
-                self.sent = None;
-                self.deleting = None;
-                self.notice = Some(Notice::Error(message.clone()));
+                self.refused(message);
             }
+            // An attach of another kind shares `set_skill_binding`'s name: only a refusal of this
+            // view's own kind frees what it has in flight (MOD-127 M3 R2, L3).
+            StoreReply::BindingFailed {
+                kind: BindingKind::Command,
+                message,
+            } if self.busy == Some(REQUEST_NAMES[4]) => self.refused(message),
             _ => {}
         }
+    }
+
+    /// Closes the editor, the delete question and the attachments pane when they are on `id`,
+    /// the record a delete removed or a stale answer found gone; any on another record stays
+    /// (MOD-127 M3 R2, M2).
+    fn close_on(&mut self, id: CommandId) {
+        let on_it = match &self.mode {
+            Mode::Form(form) => form.edit.is_some_and(|(edit, _)| edit == id),
+            Mode::Confirm { id: asked, .. } => *asked == id,
+            Mode::Browse => false,
+        };
+        if on_it {
+            self.mode = Mode::Browse;
+        }
+        if self
+            .attach
+            .as_ref()
+            .is_some_and(|pane| pane.target() == BindingRef::from(id))
+        {
+            self.attach = None;
+        }
+    }
+
+    /// A refused write leaves the editor or the question's row as it was: nothing was written.
+    fn refused(&mut self, message: &str) {
+        self.busy = None;
+        self.sent = None;
+        self.deleting = None;
+        self.notice = Some(Notice::Error(message.to_owned()));
     }
 
     /// Takes `snapshot` as the view's own when it answers the scope in force.
@@ -527,9 +557,10 @@ impl CommandsView {
                 self.mode = Mode::Browse;
                 format!("saved `{name}`")
             }
-            CommandWrite::Deleted { bindings, .. } => {
-                self.mode = Mode::Browse;
-                self.attach = None;
+            CommandWrite::Deleted { command, bindings } => {
+                // Only what is open on the deleted record closes: the editor or the pane may have
+                // been opened on another since (MOD-127 M3 R2, M2).
+                self.close_on(*command);
                 self.scroll.reset();
                 let name = self.deleting.take().unwrap_or_default();
                 if *bindings == 0 {
@@ -616,7 +647,15 @@ impl CommandsView {
         };
         match what {
             StaleWhat::Command(id) => match (snapshot.command(id), &mut self.mode) {
-                (Some(command), Mode::Form(form)) if form.edit.is_some() => {
+                // A stale delete: the name it held is no longer in flight (MOD-127 M3 R2, M2).
+                _ if self.deleting.take().is_some() => {
+                    self.close_on(id);
+                    self.notice = Some(Notice::Error(ALREADY_GONE.to_owned()));
+                }
+                // Only an editor on the record itself: one on another keeps its own token.
+                (Some(command), Mode::Form(form))
+                    if form.edit.is_some_and(|(edit, _)| edit == id) =>
+                {
                     form.edit = Some((id, command.updated_at));
                     let kept = "changed elsewhere since you opened it \u{2014} your text is kept";
                     self.notice = Some(Notice::Error(
@@ -627,12 +666,12 @@ impl CommandsView {
                     ));
                 }
                 (Some(_), _) => {}
-                (None, Mode::Form(_)) => {
-                    self.mode = Mode::Browse;
+                (None, Mode::Form(form)) if form.edit.is_some_and(|(edit, _)| edit == id) => {
+                    self.close_on(id);
                     self.notice = Some(Notice::Error(COMMAND_GONE.to_owned()));
                 }
                 (None, _) => {
-                    self.deleting = None;
+                    self.close_on(id);
                     self.notice = Some(Notice::Error(ALREADY_GONE.to_owned()));
                 }
             },

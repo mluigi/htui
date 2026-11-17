@@ -19,7 +19,8 @@ use core::cell::Cell;
 use chrono::{DateTime, Utc};
 use htui_core::model::mcp::{McpServerPatch, new_mcp_server_refusal};
 use htui_core::model::{
-    BindingChange, BindingKind, McpServer, McpServerId, McpTransport, NewMcpServer, UserId,
+    BindingChange, BindingKind, BindingRef, McpServer, McpServerId, McpTransport, NewMcpServer,
+    UserId,
 };
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
@@ -682,17 +683,47 @@ impl McpView {
                 self.unavailable = Some(message.clone());
             }
             StoreReply::Failed { request, message }
-                if (MCP_REQUEST_NAMES.contains(request) || *request == REQUEST_NAMES[4])
-                    && self.busy == Some(*request) =>
+                if MCP_REQUEST_NAMES.contains(request) && self.busy == Some(*request) =>
             {
-                // A refused write leaves the form or the question's row as it was.
-                self.busy = None;
-                self.sent = None;
-                self.deleting = None;
-                self.notice = Some(Notice::Error(message.clone()));
+                self.refused(message);
             }
+            // An attach of another kind shares `set_skill_binding`'s name: only a refusal of this
+            // view's own kind frees what it has in flight (MOD-127 M3 R2, L3).
+            StoreReply::BindingFailed {
+                kind: BindingKind::McpServer,
+                message,
+            } if self.busy == Some(REQUEST_NAMES[4]) => self.refused(message),
             _ => {}
         }
+    }
+
+    /// Closes the editor, the delete question and the attachments pane when they are on `id`,
+    /// the record a delete removed or a stale answer found gone; any on another record stays
+    /// (MOD-127 M3 R2, M2).
+    fn close_on(&mut self, id: McpServerId) {
+        let on_it = match &self.mode {
+            Mode::Form(form) => form.edit.is_some_and(|(edit, _)| edit == id),
+            Mode::Confirm { id: asked, .. } => *asked == id,
+            Mode::Browse => false,
+        };
+        if on_it {
+            self.mode = Mode::Browse;
+        }
+        if self
+            .attach
+            .as_ref()
+            .is_some_and(|pane| pane.target() == BindingRef::from(id))
+        {
+            self.attach = None;
+        }
+    }
+
+    /// A refused write leaves the form or the question's row as it was: nothing was written.
+    fn refused(&mut self, message: &str) {
+        self.busy = None;
+        self.sent = None;
+        self.deleting = None;
+        self.notice = Some(Notice::Error(message.to_owned()));
     }
 
     /// Takes `snapshot` as the view's own when it answers the scope in force.
@@ -722,9 +753,10 @@ impl McpView {
                 self.mode = Mode::Browse;
                 format!("saved `{name}`")
             }
-            McpServerWrite::Deleted { bindings, .. } => {
-                self.mode = Mode::Browse;
-                self.attach = None;
+            McpServerWrite::Deleted { server, bindings } => {
+                // Only what is open on the deleted record closes: the editor or the pane may have
+                // been opened on another since (MOD-127 M3 R2, M2).
+                self.close_on(*server);
                 self.scroll.reset();
                 let name = self.deleting.take().unwrap_or_default();
                 if *bindings == 0 {
@@ -811,7 +843,15 @@ impl McpView {
         };
         match what {
             StaleWhat::McpServer(id) => match (snapshot.mcp_server(id), &mut self.mode) {
-                (Some(server), Mode::Form(form)) if form.edit.is_some() => {
+                // A stale delete: the name it held is no longer in flight (MOD-127 M3 R2, M2).
+                _ if self.deleting.take().is_some() => {
+                    self.close_on(id);
+                    self.notice = Some(Notice::Error(ALREADY_GONE.to_owned()));
+                }
+                // Only an editor on the record itself: one on another keeps its own token.
+                (Some(server), Mode::Form(form))
+                    if form.edit.is_some_and(|(edit, _)| edit == id) =>
+                {
                     form.edit = Some((id, server.updated_at));
                     let kept = "changed elsewhere since you opened it \u{2014} your text is kept";
                     self.notice = Some(Notice::Error(
@@ -822,12 +862,12 @@ impl McpView {
                     ));
                 }
                 (Some(_), _) => {}
-                (None, Mode::Form(_)) => {
-                    self.mode = Mode::Browse;
+                (None, Mode::Form(form)) if form.edit.is_some_and(|(edit, _)| edit == id) => {
+                    self.close_on(id);
                     self.notice = Some(Notice::Error(SERVER_GONE.to_owned()));
                 }
                 (None, _) => {
-                    self.deleting = None;
+                    self.close_on(id);
                     self.notice = Some(Notice::Error(ALREADY_GONE.to_owned()));
                 }
             },
@@ -1544,6 +1584,57 @@ mod tests {
         );
         assert_eq!(view.busy, None, "its own stale reply frees it");
         assert!(view.sent.is_none());
+    }
+
+    /// MOD-127 M3 R2 (L3): a refused attach of another kind (a command's, in the Commands view)
+    /// leaves this view's attach in flight alone; a server's own refusal frees it.
+    #[test]
+    fn a_failed_command_attach_leaves_a_server_attach_alone() {
+        let scope = Scope {
+            workspace_id: ids::WORKSPACE_GRAPHICS,
+            project_ids: Vec::new(),
+        };
+        let (top_bar, theme, emit) = (TopBarState::default(), Theme::default(), Emit::default());
+        let mut ctx = Ctx::new(
+            &scope,
+            &[],
+            &top_bar,
+            Keys::compiled(),
+            &theme,
+            Origin::Tab(SkillsTab::ID),
+            &emit,
+        );
+        let mut view = McpView {
+            busy: Some(REQUEST_NAMES[4]),
+            sent: Some(Sent::Binding {
+                change: BindingChange::Detach,
+                target: "global".to_owned(),
+            }),
+            ..McpView::default()
+        };
+        for kind in [
+            BindingKind::Command,
+            BindingKind::EnvPreset,
+            BindingKind::Skill,
+        ] {
+            let reply = StoreReply::BindingFailed {
+                kind,
+                message: "refused".to_owned(),
+            };
+            view.on_reply(&reply, &mut ctx);
+            assert_eq!(view.busy, Some(REQUEST_NAMES[4]), "{reply:?}");
+            assert!(view.sent.is_some() && view.notice.is_none(), "{reply:?}");
+        }
+        view.on_reply(
+            &StoreReply::BindingFailed {
+                kind: BindingKind::McpServer,
+                message: "refused".to_owned(),
+            },
+            &mut ctx,
+        );
+        assert_eq!(view.busy, None, "its own refusal frees it");
+        assert!(view.sent.is_none());
+        assert!(matches!(&view.notice, Some(Notice::Error(why)) if why == "refused"));
     }
 
     #[test]

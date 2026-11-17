@@ -601,7 +601,8 @@ impl SkillWrite {
 /// the row it names is gone: `NotFound` of the skill for `EditSkill`; of the skill or
 /// `skill_version` for `SaveSkillVersion`; of the skill, workspace, project, `item_kind` or `step_graph_phase` for
 /// `SetSkillBinding`. Every other refusal stays an error, so [`crate::store_worker::serve`]
-/// answers `Failed` with the store's sentence.
+/// answers `Failed` with the store's sentence (`BindingFailed`, with the key's kind, for
+/// `SetSkillBinding`: MOD-127 M3 R2).
 ///
 /// # Errors
 /// Whatever the seam reports; offline, [`StoreError::Unreachable`] with `PROMPT_ON_SERVER_ONLY`
@@ -1048,9 +1049,9 @@ mod tests {
     use chrono::{DateTime, Duration, Utc};
     use htui_core::fixtures::{self, ids};
     use htui_core::model::{
-        Activation, Attachment, BindingChange, BindingKey, CommandId, CommandPatch, EnvPresetId,
-        EnvPresetPatch, EnvValue, McpServerId, McpServerPatch, McpTransport, NewRepo, PhaseId,
-        RepoBoxPath, RepoId, Scope, SkillId, SkillPatch, StepGraph, StepGraphId,
+        Activation, Attachment, BindingChange, BindingKey, BindingKind, CommandId, CommandPatch,
+        EnvPresetId, EnvPresetPatch, EnvValue, McpServerId, McpServerPatch, McpTransport, NewRepo,
+        PhaseId, RepoBoxPath, RepoId, Scope, SkillId, SkillPatch, StepGraph, StepGraphId,
     };
     use htui_core::store::{MemStore, StoreError, WriteStore as _};
     use htui_store::{Backend, CacheStore, DATABASE_UNREACHABLE, PROMPT_ON_SERVER_ONLY};
@@ -1721,12 +1722,41 @@ mod tests {
                 "{name}"
             );
             match store_worker::serve(&backend, write).await {
-                StoreReply::Failed { request, message } => {
+                StoreReply::Failed { request, message } if *name != REQUEST_NAMES[4] => {
                     assert_eq!(request, *name);
+                    assert!(message.contains(DATABASE_UNREACHABLE), "{message}");
+                }
+                // MOD-127 M3 R2 (L3): an attach is refused by its key's kind.
+                StoreReply::BindingFailed { kind, message } if *name == REQUEST_NAMES[4] => {
+                    assert_eq!(kind, BindingKind::Skill);
                     assert!(message.contains(DATABASE_UNREACHABLE), "{message}");
                 }
                 other => panic!("an offline {name} is refused, not {other:?}"),
             }
+        }
+    }
+
+    /// MOD-127 M3 R2 (L3): a refused attach names its key's kind, so the view of that kind alone
+    /// takes it, whichever toolbox kind the key attaches.
+    #[tokio::test]
+    async fn a_refused_attach_names_its_kind() {
+        let (_root, backend) = offline().await;
+        let scope = htui_scope();
+        let keys = [
+            BindingKey::global(McpServerId::new()),
+            BindingKey::global(CommandId::new()),
+            BindingKey::global(EnvPresetId::new()),
+            demo_phase_key(),
+        ];
+        for key in keys {
+            let reply =
+                store_worker::serve(&backend, &bind(&scope, key, None, BindingChange::Detach))
+                    .await;
+            let StoreReply::BindingFailed { kind, message } = reply else {
+                panic!("a refused attach answers `BindingFailed`, got {reply:?}")
+            };
+            assert_eq!(kind, key.target.kind());
+            assert!(message.contains(DATABASE_UNREACHABLE), "{message}");
         }
     }
 

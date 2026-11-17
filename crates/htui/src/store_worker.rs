@@ -23,16 +23,17 @@ use htui_agent::event::{DriverEnvelope, StopReason};
 use htui_agent::probe::ProbeStatus;
 use htui_core::model::{ACTIVITY_PAGE, ActivityPage};
 use htui_core::model::{
-    AgentId, AgentSummary, AnswerOutcome, BatchClose, BatchId, BindingChange, BindingKey, BoxEdit,
-    BoxId, BoxInfo, CitationKind, CommandId, CommandPatch, Document, DocumentHead, DocumentId,
-    EditReason, EnvPresetId, EnvPresetPatch, FollowUpRequest, FollowUpText, GraphBody, Item,
-    ItemFilter, ItemId, ItemKindId, ItemKindPatch, ItemSpec, ItemSummary, KeyQualifier, LinkGraph,
-    McpServerId, McpServerPatch, NewFollowUp, NewPersona, Note, PermissionId, Persona, PersonaId,
-    PersonaPatch, PhaseId, PhasePatch, Priority, ProjectId, ProjectPatch, ProjectRef, ProjectType,
-    RelayView, RepoId, RepoPatch, RequirementAreaId, RequirementId, RunCommandId, RunStatus,
-    RunSummary, Scope, SessionEvent, SkillId, SkillPatch, SpecChanges, StepGraphId, StepGraphPatch,
-    StepId, StopMode, TIMESTAMPTZ_DIGITS, ToolCallCount, WaitingPermission, WorkspaceId,
-    WorkspacePatch, WorkspaceRunCounts, WorkspaceStop, WorkspaceSummary,
+    AgentId, AgentSummary, AnswerOutcome, BatchClose, BatchId, BindingChange, BindingKey,
+    BindingKind, BoxEdit, BoxId, BoxInfo, CitationKind, CommandId, CommandPatch, Document,
+    DocumentHead, DocumentId, EditReason, EnvPresetId, EnvPresetPatch, FollowUpRequest,
+    FollowUpText, GraphBody, Item, ItemFilter, ItemId, ItemKindId, ItemKindPatch, ItemSpec,
+    ItemSummary, KeyQualifier, LinkGraph, McpServerId, McpServerPatch, NewFollowUp, NewPersona,
+    Note, PermissionId, Persona, PersonaId, PersonaPatch, PhaseId, PhasePatch, Priority, ProjectId,
+    ProjectPatch, ProjectRef, ProjectType, RelayView, RepoId, RepoPatch, RequirementAreaId,
+    RequirementId, RunCommandId, RunStatus, RunSummary, Scope, SessionEvent, SkillId, SkillPatch,
+    SpecChanges, StepGraphId, StepGraphPatch, StepId, StopMode, TIMESTAMPTZ_DIGITS, ToolCallCount,
+    WaitingPermission, WorkspaceId, WorkspacePatch, WorkspaceRunCounts, WorkspaceStop,
+    WorkspaceSummary,
 };
 use htui_core::model::{
     LogShipLevel, MemoryBody, MemoryEntry, MemoryEntryId, MemoryKind, MemorySubject, OwnerDocument,
@@ -2039,6 +2040,15 @@ pub enum StoreReply {
         /// Which write went stale.
         what: StaleWhat,
     },
+    /// A [`StoreRequest::SetSkillBinding`] the store refused (MOD-127 M3 R2, L3): `Failed`, with
+    /// the kind of row the key attaches. Every toolbox view's attach shares the request's name,
+    /// so only the view of `kind` takes it.
+    BindingFailed {
+        /// The kind of the key's target.
+        kind: BindingKind,
+        /// The `StoreError`, rendered through `Display`.
+        message: String,
+    },
     /// The answer to every skill write that applied (MOD-59 D1): the snapshot re-read after it,
     /// and what the write did. Self-naming: the Skills view lands a write on this variant alone,
     /// and a plain [`StoreReply::Skills`] never closes its editor, form or question.
@@ -2712,7 +2722,7 @@ pub struct ReplyEnvelope {
 pub async fn serve(backend: &Backend, request: &StoreRequest) -> StoreReply {
     match try_serve(backend, request).await {
         Ok(reply) => reply,
-        Err(err) => failed(request.name(), &err),
+        Err(err) => failed_for(request, &err),
     }
 }
 
@@ -3586,6 +3596,19 @@ fn failed(request: &'static str, err: &StoreError) -> StoreReply {
     }
 }
 
+/// [`failed`] for `request`: a refused [`StoreRequest::SetSkillBinding`] answers
+/// [`StoreReply::BindingFailed`] with its key's kind, so only the view of that kind takes it
+/// (MOD-127 M3 R2, L3).
+fn failed_for(request: &StoreRequest, err: &StoreError) -> StoreReply {
+    match request {
+        StoreRequest::SetSkillBinding { key, .. } => StoreReply::BindingFailed {
+            kind: key.target.kind(),
+            message: err.to_string(),
+        },
+        _ => failed(request.name(), err),
+    }
+}
+
 /// Spawns the worker. The `Backend` moves in and no other task can reach it afterwards (plan D4).
 ///
 /// The loop is a `select!` over three sources — the UI's requests, the connect task's
@@ -4251,7 +4274,7 @@ pub(crate) fn spawn_with_concepts(
                             }
                             match served {
                                 Ok(reply) => reply,
-                                Err(err) => failed(other.name(), &err),
+                                Err(err) => failed_for(other, &err),
                             }
                         }
                     };

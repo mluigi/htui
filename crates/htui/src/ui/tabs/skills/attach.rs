@@ -387,6 +387,11 @@ impl AttachPane {
         }
     }
 
+    /// Whose attachments the pane shows.
+    pub(super) const fn target(&self) -> BindingRef {
+        self.target
+    }
+
     /// Whether what the pane shows is still in `snapshot`: its skill in the library, its server
     /// among the servers.
     pub(super) fn exists(&self, snapshot: &SkillsSnapshot) -> bool {
