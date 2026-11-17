@@ -3957,12 +3957,25 @@ where
             let run_branch = reads.run_branches.get(&record.repo_id).cloned();
             let unbranched =
                 record.mode == htui_core::model::IntegrateMode::PullRequest && run_branch.is_none();
+            let mut commits = land::landed_commits(&reads.steps, &reads.commits, record.repo_id);
+            // MOD-132 M2 P9 step 6: a driven run lands what its collect brought home, so the
+            // collect row's tip joins the landed commits (last) and, for a `push` record, the
+            // local branch collect moved is where the tip is read from.
+            let collected = reads.collected.get(&record.repo_id);
+            if let Some(tip) = collected.and_then(|repo| repo.tip.as_ref()) {
+                commits.retain(|commit| commit != tip);
+                commits.push(tip.clone());
+            }
+            let source_branch = collected
+                .filter(|_| run_branch.is_none())
+                .map(|repo| repo.branch.clone());
             let request = LandRequest {
                 repo: record.repo_id,
                 remote: record.remote.clone(),
                 target_branch: record.target_branch.clone(),
-                commits: land::landed_commits(&reads.steps, &reads.commits, record.repo_id),
+                commits,
                 run_branch,
+                source_branch,
             };
             let outcome = if unbranched {
                 // MOD-133 M3 D5: never M1's push of the target branch for a pull request; the
@@ -4028,7 +4041,9 @@ where
     /// MOD-133 D9: what landing reads of one run: its item, its steps and their commit rows (as
     /// [`Self::close_out_reads`] reads them), and (M3 D5) its snapshot's run branches. A snapshot
     /// that does not decode is warned and read as naming none, which refuses the run's
-    /// `pull_request` records ([`Self::land_taken`]) rather than failing the pass.
+    /// `pull_request` records ([`Self::land_taken`]) rather than failing the pass. MOD-132 M2 P9:
+    /// a driven run also reads each repo's `run_collect` row (the local branch its collect moved)
+    /// and its `collect` stage row's tip; a local run reads neither.
     async fn land_reads(&self, run: RunId) -> Result<LandReads, EngineError> {
         let row = self.run(run).await?;
         let run_branches = match Self::snapshot_of(&row) {
@@ -4043,12 +4058,43 @@ where
         for step in &steps {
             commits.push((step.id, self.parts.store.step_commits(step.id).await?));
         }
+        let collected = if row.is_driven() {
+            let tips: BTreeMap<RepoId, String> = steps
+                .iter()
+                .filter(|step| {
+                    step.role == StepRole::Stage
+                        && step.node_key.as_deref() == Some(htui_core::model::COLLECT_KEY)
+                })
+                .filter_map(|step| commits.iter().find(|(id, _)| *id == step.id))
+                .flat_map(|(_, rows)| rows)
+                .filter_map(|commit| Some((commit.repo_id, commit.after_hash.clone()?)))
+                .collect();
+            self.parts
+                .store
+                .run_collects(run)
+                .await?
+                .into_iter()
+                .map(|collect| {
+                    let tip = tips.get(&collect.repo_id).cloned();
+                    (
+                        collect.repo_id,
+                        CollectedRepo {
+                            branch: collect.local_branch,
+                            tip,
+                        },
+                    )
+                })
+                .collect()
+        } else {
+            BTreeMap::new()
+        };
         Ok(LandReads {
             run,
             item: row.item_id,
             steps,
             commits,
             run_branches,
+            collected,
         })
     }
 
@@ -11393,6 +11439,17 @@ struct LandReads {
     commits: Vec<(StepId, Vec<RunStepCommit>)>,
     /// MOD-133 M3 D5: the run branch of each `pull_request` repo ([`land::run_branches`]).
     run_branches: BTreeMap<RepoId, String>,
+    /// MOD-132 M2 P9: a driven run's repos as its collect left them; empty for a local run.
+    collected: BTreeMap<RepoId, CollectedRepo>,
+}
+
+/// One repo of a driven run as landing reads it (MOD-132 M2 P9 step 6).
+#[derive(Debug)]
+struct CollectedRepo {
+    /// `run_collect.local_branch`: the branch on this box the collect moved.
+    branch: String,
+    /// The `collect` stage row's `after_hash` for the repo; `None` when it brought nothing.
+    tip: Option<String>,
 }
 
 /// Stage 3's two outcomes that are the run's own rather than an engine fault (blueprint D195).

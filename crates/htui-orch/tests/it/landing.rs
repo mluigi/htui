@@ -17,7 +17,7 @@ use htui_core::model::{
 };
 use htui_core::store::{CasOutcome, MemStore, ReadStore as _, StepFence, WriteStore as _};
 use htui_orch::command::{Command, CommandOutcome, EngineError, GateAnswer};
-use htui_orch::fake::{FakeOrchestrator, IsolatorCall, ScriptedStep};
+use htui_orch::fake::{FakeOrchestrator, FakeTargets, IsolatorCall, ScriptedStep};
 use htui_orch::graph::ResolveError;
 use htui_orch::isolate::real::no_run_branch;
 use htui_orch::isolate::{Clock as _, IsolateError};
@@ -1117,4 +1117,122 @@ async fn edit_graph(store: &MemStore, item: ItemId, edit: impl FnOnce(&mut Graph
         .await
         .expect("the store takes the edited graph");
     assert!(matches!(outcome, CasOutcome::Applied(_)), "{outcome:?}");
+}
+
+// -- MOD-132 M2 P9 step 6: a driven run lands from the branch its collect moved -------------------
+
+/// `FEAT-3` enqueued on the harness's driven target, claimed to its park at `collect`, then
+/// collected (every repo, no consent): the collect ends the run `done` and lands it.
+async fn collected_driven_run(orch: &FakeOrchestrator) -> RunId {
+    let run = orch
+        .enqueue_driven(ids::HTUI_FEAT_3)
+        .await
+        .expect("the driven target is runnable in tests");
+    match orch.claim(run).await.expect("the driven run is claimed") {
+        CommandOutcome::Started { rest, .. } => {
+            assert_eq!(rest.run, RunStatus::AwaitingApproval, "parked at collect");
+        }
+        other => panic!("`claim` answers `Started`, not {other:?}"),
+    }
+    htui_orch::engine::request_collect_fake(orch, run, &[])
+        .await
+        .expect("the run waits at collect");
+    let report = htui_orch::engine::collect_run_fake(orch, run)
+        .await
+        .expect("the driving box collects");
+    assert_eq!(report.rest.run, RunStatus::Done, "{report:?}");
+    run
+}
+
+/// P9 step 6: a driven `push` run's landing reads its tip from the local branch collect moved
+/// (`source_branch`), hands the collect's tip over as its last commit, and pushes no run branch.
+#[tokio::test]
+async fn a_driven_push_run_lands_from_its_collected_branch() {
+    let orch = harness(&[]).await;
+    let repo = repo(&orch, Some(REMOTE), Some(IntegrateMode::Push)).await;
+
+    let run = collected_driven_run(&orch).await;
+
+    let requests = orch.isolator.land_requests();
+    assert_eq!(requests.len(), 1, "one record, landed once: {requests:?}");
+    let request = &requests[0];
+    assert_eq!(
+        (
+            request.repo,
+            request.target_branch.as_str(),
+            request.run_branch.as_deref(),
+            request.source_branch.as_deref(),
+            request.commits.last().map(String::as_str),
+        ),
+        (
+            repo,
+            "main",
+            None,
+            Some(RUN_BRANCH),
+            Some(FakeTargets::tip_of(repo).as_str()),
+        )
+    );
+    let records = orch
+        .store
+        .integrations(run)
+        .await
+        .expect("MemStore never fails a read");
+    assert_eq!(
+        records
+            .iter()
+            .map(|record| (record.state, record.landed_hash.clone()))
+            .collect::<Vec<_>>(),
+        [(IntegrationState::Landed, Some(FakeTargets::tip_of(repo)))]
+    );
+}
+
+/// P9 step 6: a driven `pull_request` run pushes its run branch, which is the local branch
+/// collect moved, with the collect's tip among its commits.
+#[tokio::test]
+async fn a_driven_pull_request_run_lands_its_run_branch() {
+    let orch = harness(&[]).await;
+    let repo = repo(&orch, Some(REMOTE), Some(IntegrateMode::PullRequest)).await;
+
+    collected_driven_run(&orch).await;
+
+    let requests = orch.isolator.land_requests();
+    assert_eq!(requests.len(), 1, "one record, landed once: {requests:?}");
+    let request = &requests[0];
+    assert_eq!(
+        (request.repo, request.run_branch.as_deref()),
+        (repo, Some(RUN_BRANCH))
+    );
+    assert_eq!(
+        request.commits.last(),
+        Some(&FakeTargets::tip_of(repo)),
+        "{request:?}"
+    );
+}
+
+/// P9 step 6: a local run's landing names no source branch; it lands the target branch as M1
+/// did.
+#[tokio::test]
+async fn a_local_runs_landing_names_no_source_branch() {
+    let orch = harness(&[]).await;
+    let repo = repo(&orch, Some(REMOTE), Some(IntegrateMode::Push)).await;
+
+    let (run, rest) = started(&orch, repo).await;
+    assert_eq!(rest, RunStatus::Done);
+    assert!(!orch.run(run).await.is_driven());
+
+    let requests = orch.isolator.land_requests();
+    assert_eq!(
+        requests
+            .iter()
+            .map(|request| (
+                request.run_branch.as_deref(),
+                request.source_branch.as_deref()
+            ))
+            .collect::<Vec<_>>(),
+        [(None, None)]
+    );
+    assert!(
+        !requests[0].commits.contains(&FakeTargets::tip_of(repo)),
+        "no collect tip in a local run"
+    );
 }

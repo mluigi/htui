@@ -48,8 +48,8 @@ use htui_orch::isolate::git::testkit::{
 };
 use htui_orch::isolate::git::{Cli, IDENTITY_ENV, merge_conflict, premerge_message};
 use htui_orch::isolate::real::{
-    dirty_landing_tree, dirty_tree_not_reset, local_moved, run_branch_checked_out,
-    run_branch_in_place,
+    dirty_landing_tree, dirty_tree_not_reset, local_moved, no_collected_branch,
+    run_branch_checked_out, run_branch_in_place,
 };
 use htui_orch::isolate::{
     ChangedPaths, EnvFiles, FanoutSlot, GixIsolator, IsolateError, Isolator, IsolatorConfig,
@@ -4601,6 +4601,21 @@ impl Fixture {
             target_branch: target.to_owned(),
             commits,
             run_branch: None,
+            source_branch: None,
+        }
+    }
+
+    /// MOD-132 M2 P9: a request landing `core`'s collected `branch` on `remote`'s `target`.
+    fn collected_request(
+        &self,
+        remote: &Path,
+        target: &str,
+        branch: &str,
+        commits: Vec<String>,
+    ) -> LandRequest {
+        LandRequest {
+            source_branch: Some(branch.to_owned()),
+            ..self.core_request(remote, target, commits)
         }
     }
 }
@@ -5903,4 +5918,136 @@ async fn the_run_branch_push_argv_never_forces() {
             .any(|args| args.contains("--force") || args.contains(" +") || args.contains(" -f")),
         "{logged}"
     );
+}
+
+// -------------------------------------------------------------------------------------------------
+// MOD-132 M2 P9 step 6: a driven run lands from the local branch its collect moved.
+// -------------------------------------------------------------------------------------------------
+
+/// The local branch a collect moves (`htui/item/<key>`).
+const COLLECTED: &str = "htui/item/FEAT-3";
+
+/// `COLLECTED` made in `core` at its `HEAD`, with one commit of collected work on it; `core`
+/// stays on `main`. Answers the branch's tip.
+async fn collected_branch(git: &Cli, fix: &Fixture) -> String {
+    git_out(
+        git,
+        &fix.core.path,
+        &["checkout", "--quiet", "-b", COLLECTED],
+    )
+    .await;
+    let tip = commit_file(
+        &fix.core.path,
+        "collected.txt",
+        "collected\n",
+        "collected work",
+    );
+    git_out(git, &fix.core.path, &["checkout", "--quiet", "main"]).await;
+    tip
+}
+
+/// P9 step 6: a `source_branch` pushes its tip to `refs/heads/<target>` of the bare remote; the
+/// local `main` does not move, and landing again pushes nothing.
+#[tokio::test]
+async fn a_collected_branch_lands_on_the_remote_target() {
+    let Some(git) = skip_without_git!() else {
+        return;
+    };
+    let fix = Fixture::new(Isolation::Worktree, None).await;
+    let remote_dir = tempfile::tempdir().expect("a temporary directory");
+    let remote = bare_remote(&git, remote_dir.path(), "core", &fix.core.path).await;
+    let tip = collected_branch(&git, &fix).await;
+
+    let request = fix.collected_request(&remote, "main", COLLECTED, vec![tip.clone()]);
+    assert_eq!(
+        fix.isolator.land(&request).await.expect("the landing runs"),
+        LandOutcome::Landed { hash: tip.clone() }
+    );
+    assert_eq!(remote_main(&git, &remote).await, tip, "the remote has it");
+    assert_eq!(
+        branch_at(&git, &remote, COLLECTED).await,
+        None,
+        "the collected branch itself is not pushed"
+    );
+    assert_eq!(
+        git_out(&git, &fix.core.path, &["rev-parse", "refs/heads/main"]).await,
+        fix.core.head,
+        "the local target branch is not moved"
+    );
+    assert_eq!(
+        fix.isolator.land(&request).await.expect("the landing runs"),
+        LandOutcome::Landed { hash: tip.clone() },
+        "a remote that holds it lands it again with nothing pushed"
+    );
+    assert_eq!(remote_main(&git, &remote).await, tip);
+}
+
+/// P9 step 6: a commit that is not an ancestor of the collected branch is `not_on_target`
+/// naming the branch, and a collected branch this checkout lacks is `no_collected_branch`;
+/// neither reaches the remote.
+#[tokio::test]
+async fn a_commit_off_the_collected_branch_is_refused() {
+    let Some(git) = skip_without_git!() else {
+        return;
+    };
+    let fix = Fixture::new(Isolation::Worktree, None).await;
+    let remote_dir = tempfile::tempdir().expect("a temporary directory");
+    let remote = bare_remote(&git, remote_dir.path(), "core", &fix.core.path).await;
+    let tip = collected_branch(&git, &fix).await;
+    // Work on `main` that the collected branch does not hold.
+    let off = commit_file(&fix.core.path, "off.txt", "off\n", "not collected");
+
+    assert_eq!(
+        fix.isolator
+            .land(&fix.collected_request(&remote, "main", COLLECTED, vec![off.clone(), tip]))
+            .await
+            .expect("the landing runs"),
+        LandOutcome::Refused {
+            reason: format!("not_on_target: {} is not on {COLLECTED}", &off[..7])
+        }
+    );
+    assert_eq!(
+        fix.isolator
+            .land(&fix.collected_request(&remote, "main", "htui/item/GONE-1", Vec::new()))
+            .await
+            .expect("the landing runs"),
+        LandOutcome::Refused {
+            reason: no_collected_branch("htui/item/GONE-1")
+        }
+    );
+    assert_eq!(
+        remote_main(&git, &remote).await,
+        fix.core.head,
+        "nothing reached the remote"
+    );
+}
+
+/// P9 step 6: a remote whose target moved refuses the collected tip's fast-forward; nothing is
+/// forced and the remote keeps its own commit.
+#[tokio::test]
+async fn a_collected_branch_onto_a_moved_remote_is_refused_never_forced() {
+    let Some(git) = skip_without_git!() else {
+        return;
+    };
+    let fix = Fixture::new(Isolation::Worktree, None).await;
+    let elsewhere = tempfile::tempdir().expect("a temporary directory");
+    let other = elsewhere.path().join("other");
+    std::fs::create_dir_all(&other).expect("the directory is made");
+    // `repo_with_one_commit` is deterministic, so the moved remote carries one commit more.
+    repo_with_one_commit(&other);
+    let foreign = commit_file(&other, "elsewhere.txt", "moved\n", "the remote moved");
+    let remote = bare_remote(&git, elsewhere.path(), "core", &other).await;
+    let tip = collected_branch(&git, &fix).await;
+
+    assert_eq!(
+        fix.isolator
+            .land(&fix.collected_request(&remote, "main", COLLECTED, vec![tip]))
+            .await
+            .expect("the landing runs"),
+        LandOutcome::Refused {
+            reason: "non_fast_forward: main on the remote has moved; merge it locally, then retry"
+                .to_owned()
+        }
+    );
+    assert_eq!(remote_main(&git, &remote).await, foreign, "never forced");
 }

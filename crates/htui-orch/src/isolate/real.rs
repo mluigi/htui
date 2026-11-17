@@ -1937,6 +1937,13 @@ pub fn no_run_branch(branch: &str) -> String {
     format!("no_run_branch: `{branch}`")
 }
 
+/// MOD-132 M2 P9: the checkout has no `refs/heads/<branch>` a driven run's collect moved, so
+/// there is no collected tip to land.
+#[must_use]
+pub fn no_collected_branch(branch: &str) -> String {
+    format!("no_collected_branch: `{branch}` is not in this checkout; collect the run again")
+}
+
 /// MOD-133 M3 D3: the run's landing tree at `path` carries uncommitted work. Never
 /// [`dirty_primary_tree`], which would blame the person's own checkout.
 #[must_use]
@@ -2616,6 +2623,10 @@ impl GixIsolator {
     /// MOD-133 M3 D5: with a run branch, the tip is the run branch's (`no_run_branch` when it is
     /// missing), the commits must be its ancestors (`not_on_target` naming it), and a run branch
     /// the local target branch already holds is [`LandingTip::Held`].
+    ///
+    /// MOD-132 M2 P9: without a run branch, a `source_branch` stands in for the target branch as
+    /// the branch the tip is read from and the commits must be on (`no_collected_branch` when it
+    /// is missing, `not_on_target` naming it); the push still goes to the target branch.
     async fn landing_tip(
         &self,
         request: &LandRequest,
@@ -2626,14 +2637,19 @@ impl GixIsolator {
         let target = request.target_branch.clone();
         let commits = request.commits.clone();
         let run_branch = request.run_branch.clone();
+        let source_branch = request.source_branch.clone();
         blocking(move || {
             let Some(run_branch) = run_branch else {
-                let Some(tip) = git::branch_target(&path, &target)? else {
-                    return Ok(Err(land::no_target_branch(&target)));
+                let (from, missing) = match &source_branch {
+                    Some(source) => (source, no_collected_branch(source)),
+                    None => (&target, land::no_target_branch(&target)),
+                };
+                let Some(tip) = git::branch_target(&path, from)? else {
+                    return Ok(Err(missing));
                 };
                 for commit in &commits {
                     if !git::is_ancestor(&path, commit, &tip)? {
-                        return Ok(Err(land::not_on_target(commit, &target)));
+                        return Ok(Err(land::not_on_target(commit, from)));
                     }
                 }
                 return Ok(Ok(LandingTip::Push(tip)));

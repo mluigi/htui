@@ -181,6 +181,11 @@ pub struct LandRequest {
     /// `Some` pushes `refs/heads/<run branch>` instead of the target branch, whose commits must be
     /// its ancestors; `None` is M1's `push` landing.
     pub run_branch: Option<String>,
+    /// MOD-132 M2 P9: a driven run's `push` landing reads its tip from this local branch (the one
+    /// its collect moved, `run_collect.local_branch`) instead of the target branch: the commits
+    /// must be its ancestors, and the tip still goes to `refs/heads/<target>` on the remote,
+    /// never forced. Ignored when `run_branch` is `Some`; `None` for every local run.
+    pub source_branch: Option<String>,
 }
 
 /// ANA-2 §4.6's four verbs plus four reads (milestone 4's two, `changed_paths`, MOD-9 D119, and
