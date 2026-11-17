@@ -26,9 +26,9 @@ use std::path::PathBuf;
 
 use htui_agent::driver::AgentSessionRef;
 use htui_core::model::{
-    AgentId, Claim, DocumentId, GraphSnapshot, Item, ItemId, ItemState, RepoId, Resolution, Run,
-    RunFacts, RunId, RunMode, RunStatus, RunStep, SnapshotPhase, Status, StepId, StepRole,
-    StepStatus, WorkspaceId, latest_graph_run, latest_live_graph_run,
+    AgentId, Claim, CollectConsent, DocumentId, GraphSnapshot, Item, ItemId, ItemState, RepoId,
+    Resolution, Run, RunFacts, RunId, RunMode, RunStatus, RunStep, SnapshotPhase, Status, StepId,
+    StepRole, StepStatus, WorkspaceId, latest_graph_run, latest_live_graph_run,
 };
 use htui_core::prompt::AssembleError;
 use htui_core::store::StoreError;
@@ -145,6 +145,18 @@ pub enum Command {
         /// (`WorkerStore::close_out`'s `names`); `None` names no item.
         names: Option<String>,
     },
+    /// MOD-132 M2 P10: a person's collect of a driven run waiting at its `collect` stage. Every
+    /// repo of the run still to collect is requested, with its consent out of `consents`, and the
+    /// run's driving box collects them ([`Engine::collect_run`](crate::Engine::collect_run)): at
+    /// once when the process that serves the command drives it, else at that box's next command
+    /// poll.
+    Collect {
+        /// The parked run.
+        run: RunId,
+        /// A person's consent to a repo's collect that needs one, by repo; a repo not named here
+        /// is requested with none.
+        consents: Vec<(RepoId, CollectConsent)>,
+    },
 }
 
 /// A human's verdict on a parked gate (`docs/ANA-2.md:1559-1560`).
@@ -253,6 +265,11 @@ pub enum CommandOutcome {
         summary: DocumentId,
         /// `document.version` of the summary.
         version: i32,
+    },
+    /// [`Command::Collect`]: the run's repos are requested; its driving box collects them.
+    CollectRequested {
+        /// The run.
+        run: RunId,
     },
 }
 

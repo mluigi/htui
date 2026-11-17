@@ -1393,6 +1393,12 @@ where
                 resolution,
                 names,
             } => Box::pin(self.close_out(item, resolution, names.as_deref())).await,
+            // MOD-132 M2 P10: the request alone. The driving box collects, under the run's lease
+            // (`collect_run`): the worker at once when it drives the run, else at its poll.
+            Command::Collect { run, consents } => {
+                Box::pin(self.request_collect(run, &consents, self.parts.user)).await?;
+                Ok(CommandOutcome::CollectRequested { run })
+            }
         }
     }
 
@@ -22001,6 +22007,143 @@ mod tests {
             .await
             .expect("the resumed walk does not queue behind the dead walk's guard")
             .expect("the walk resumes");
+    }
+
+    /// MOD-132 M2 P10: `FEAT-3` freed of the fixture's queued `RUN_2` and enqueued on the driven
+    /// target.
+    async fn queued_driven(h: &Harness) -> htui_core::model::RunId {
+        h.orch
+            .store
+            .finish_run(ids::RUN_2, RunStatus::Cancelled, None, h.orch.clock.now())
+            .await
+            .expect("the seeded run is queued and cancellable");
+        h.orch
+            .enqueue_driven(ids::HTUI_FEAT_3)
+            .await
+            .expect("the driven target is runnable in tests")
+    }
+
+    /// [`queued_driven`], ungated over a primary repo, and walked to its park at `collect`.
+    async fn parked_driven(h: &Harness) -> htui_core::model::RunId {
+        h.repoint(ids::HTUI_FEAT_3, |phase| phase.gate = Gate::Never)
+            .await;
+        h.orch
+            .script("review", 1, ScriptedStep::review("approve", "fine"));
+        h.orch
+            .store
+            .create_repo(NewRepo {
+                id: RepoId::new(),
+                project_id: ids::PROJECT_HTUI,
+                name: "htui".to_owned(),
+                remote_url: None,
+                default_branch: "main".to_owned(),
+                is_primary: true,
+            })
+            .await
+            .expect("the demo project has no repo yet");
+        let run = queued_driven(h).await;
+        match h.orch.claim(run).await.expect("the driven run is claimed") {
+            CommandOutcome::Started { rest, .. } => {
+                assert_eq!(rest.run, RunStatus::AwaitingApproval, "parked at collect");
+            }
+            other => panic!("`claim` answers `Started`, not {other:?}"),
+        }
+        run
+    }
+
+    /// The states of `run`'s `run_collect` rows.
+    async fn collect_states(
+        h: &Harness,
+        run: htui_core::model::RunId,
+    ) -> Vec<htui_core::model::CollectState> {
+        h.orch
+            .store
+            .run_collects(run)
+            .await
+            .expect("MemStore never fails a read")
+            .into_iter()
+            .map(|row| row.state)
+            .collect()
+    }
+
+    /// MOD-132 M2 P10: `Collect` through `dispatch` is the request alone: every waiting repo is
+    /// `requested` and the answer is `CollectRequested`. The driving box collects
+    /// (`collect_run`), so no target is asked yet and the run stays parked; a second `Collect`
+    /// finds nothing left to request.
+    #[tokio::test]
+    async fn dispatch_collect_requests_and_leaves_the_collect_to_the_driver() {
+        use htui_core::model::CollectState;
+
+        let h = Harness::new().await;
+        let run = parked_driven(&h).await;
+        assert_eq!(collect_states(&h, run).await, [CollectState::Waiting]);
+
+        let outcome = h
+            .dispatch(Command::Collect {
+                run,
+                consents: Vec::new(),
+            })
+            .await
+            .expect("the run waits at collect");
+
+        assert_eq!(outcome, CommandOutcome::CollectRequested { run });
+        assert_eq!(collect_states(&h, run).await, [CollectState::Requested]);
+        assert!(
+            h.orch
+                .targets
+                .calls()
+                .iter()
+                .all(|call| matches!(call, crate::fake::TargetCall::Prepare { .. })),
+            "nothing is collected yet"
+        );
+        assert_eq!(
+            h.orch
+                .store
+                .run(run)
+                .await
+                .expect("MemStore never fails a read")
+                .expect("the run is there")
+                .status,
+            RunStatus::AwaitingApproval
+        );
+        let again = h
+            .dispatch(Command::Collect {
+                run,
+                consents: Vec::new(),
+            })
+            .await;
+        assert_eq!(
+            again.map_err(|err| err.to_string()),
+            Err(format!(
+                "run {run} cannot be collected: {}",
+                crate::command::nothing_to_collect()
+            ))
+        );
+    }
+
+    /// MOD-132 M2 P10: `Collect` of a run that is not parked at `collect` is `NotCollecting`, and
+    /// writes nothing.
+    #[tokio::test]
+    async fn dispatch_collect_of_a_queued_run_is_not_collecting() {
+        let h = Harness::new().await;
+        let run = queued_driven(&h).await;
+
+        let refused = h
+            .dispatch(Command::Collect {
+                run,
+                consents: Vec::new(),
+            })
+            .await;
+
+        assert!(
+            matches!(
+                &refused,
+                Err(EngineError::NotCollecting { run: id, why })
+                    if *id == run && *why == crate::command::not_waiting_to_collect(RunStatus::Queued)
+            ),
+            "{refused:?}"
+        );
+        assert!(collect_states(&h, run).await.is_empty());
     }
 
     /// Blueprint D204 (R-52, H-3): milestone 6 spawns engine futures onto tokio tasks, so the
