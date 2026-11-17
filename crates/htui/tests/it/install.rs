@@ -13,15 +13,19 @@
 //! name would be asserting the seeds rather than the plumbing.
 #![cfg(feature = "testkit")]
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use htui::agent_worker::AgentRuntime;
 use htui::testkit::Harness;
-use htui::ui::tabs::settings::{AgentsSection, SettingsTab};
+use htui::ui::tabs::settings::{AgentsSection, BoxesSection, SettingsTab};
+use htui_agent::box_probe::hardware::{FixedHardware, Hardware};
+use htui_agent::probe::ProbeEnv;
 use htui_agent::registry::DriverFactory;
-use htui_agent::{INSTALL_ROOT_VAR, InstallConfig, platform_key};
+use htui_agent::{INSTALL_ROOT_VAR, InstallConfig, ToolSeed, platform_key};
+use htui_core::fixtures::edit_agent;
 use htui_core::model::{Agent, AgentId, Billing, Transport};
 use htui_core::store::{MemStore, WriteStore};
 use serde_json::{Value, json};
@@ -253,13 +257,19 @@ fn install_row(id: AgentId) -> Agent {
     }
 }
 
-/// A one-entry `.zip` holding `body` at [`TOOL`], **stored** rather than deflated.
+/// A one-entry `.zip` holding `body` at [`TOOL`]: [`stored_zip_named`] under the agent cases'
+/// entry name.
+fn stored_zip(body: &[u8]) -> Vec<u8> {
+    stored_zip_named(TOOL, body)
+}
+
+/// A one-entry `.zip` holding `body` at `entry`, **stored** rather than deflated.
 ///
 /// Written by hand so this crate needs no archive dependency for one fixture: `stored` is method
 /// 0, which every zip reader supports, and the only arithmetic is the CRC the reader checks. The
 /// entry declares no unix mode, which is deliberate — it is the archive shape hazard H-5 is about,
 /// and the promoted file is executable only because the installer made it so.
-fn stored_zip(body: &[u8]) -> Vec<u8> {
+fn stored_zip_named(entry: &str, body: &[u8]) -> Vec<u8> {
     /// The CRC-32 (IEEE) of `bytes`, which is the one number a zip reader recomputes.
     fn crc32(bytes: &[u8]) -> u32 {
         let mut crc = 0xFFFF_FFFF_u32;
@@ -276,7 +286,7 @@ fn stored_zip(body: &[u8]) -> Vec<u8> {
         !crc
     }
 
-    let name = TOOL.as_bytes();
+    let name = entry.as_bytes();
     let crc = crc32(body);
     let size = u32::try_from(body.len()).expect("the fixture archive is tiny");
     let name_len = u16::try_from(name.len()).expect("the entry name is short");
@@ -649,5 +659,380 @@ async fn the_install_root_is_always_overridden() {
         rig.root.starts_with(rig.tmp.path()),
         "the rig installs under its own tempdir, not {:?}",
         rig.root
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
+// MOD-179 M2 T3: Boxes installs a seeded code tool
+// ---------------------------------------------------------------------------------------------
+
+/// The seed key, probe key and archive entry of the one code tool these cases install. Made up,
+/// like [`ENTRY_ID`]: nothing between `i` and the linked file learns what the tool is.
+const TOOL_KEY: &str = "faketool";
+
+/// The version the fixture release is tagged with (`v1.2.3`).
+const TOOL_VERSION: &str = "1.2.3";
+
+/// The release asset's name.
+const TOOL_ASSET: &str = "faketool.zip";
+
+/// Where the fixture serves the asset.
+const TOOL_ASSET_PATH: &str = "/dl/faketool.zip";
+
+/// The one latest read the seed's `github_release` source makes.
+const TOOL_RELEASE_GET: &str = "GET /repos/owner/faketool/releases/latest";
+
+/// The archive: one `faketool` entry, a shell text that is never executed.
+fn tool_archive() -> Vec<u8> {
+    stored_zip_named(TOOL_KEY, b"#!/bin/sh\necho faketool\n")
+}
+
+/// Lowercase hex SHA-256, the checksums file's spelling.
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::Digest as _;
+    sha2::Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// One `faketool` entry, from a GitHub-style release, through an archive for this platform.
+fn tool_seed() -> ToolSeed {
+    serde_json::from_value(json!({
+        "tools": {
+            TOOL_KEY: {
+                "probe": TOOL_KEY,
+                "license": "MIT",
+                "latest": { "kind": "github_release", "repo": "owner/faketool" },
+                "sources": [{
+                    "kind": "archive",
+                    "assets": {
+                        platform_key(): { "asset": TOOL_ASSET, "cmd": TOOL_KEY }
+                    },
+                    "checksums": "checksums.txt"
+                }]
+            }
+        }
+    }))
+    .expect("the test seed deserialises")
+}
+
+/// Scripts the release, its checksums file and the asset.
+fn tool_release(fixture: &Fixture, archive: &[u8]) {
+    fixture.route(
+        "/repos/owner/faketool/releases/latest",
+        Route {
+            status: 200,
+            body: serde_json::to_vec(&json!({
+                "tag_name": format!("v{TOOL_VERSION}"),
+                "assets": [
+                    { "name": TOOL_ASSET, "browser_download_url": fixture.url(TOOL_ASSET_PATH) },
+                    {
+                        "name": "checksums.txt",
+                        "browser_download_url": fixture.url("/dl/checksums.txt")
+                    },
+                ],
+            }))
+            .expect("a JSON value serialises"),
+            chunk_delay: Duration::ZERO,
+        },
+    );
+    fixture.route(
+        "/dl/checksums.txt",
+        Route {
+            status: 200,
+            body: format!("{}  {TOOL_ASSET}\n", sha256_hex(archive)).into_bytes(),
+            chunk_delay: Duration::ZERO,
+        },
+    );
+    fixture.route(
+        TOOL_ASSET_PATH,
+        Route {
+            status: 200,
+            body: archive.to_vec(),
+            chunk_delay: Duration::ZERO,
+        },
+    );
+}
+
+/// The demo world with `faketool` added to the stored probe spec as a presence-only tool, and
+/// every registry row rewritten to resolve nowhere (blueprint H-7, as `box_probe.rs` does).
+async fn tool_store() -> MemStore {
+    let store = MemStore::demo();
+    store.set_app_setting(
+        htui_agent::box_probe::spec::SETTING_KEY,
+        json!({ "tools": { TOOL_KEY: { "kind": "path", "names": [TOOL_KEY] } } }),
+    );
+    for summary in store.agents().await.expect("the memory store never fails") {
+        let mut agent = summary.agent;
+        agent.launch = json!({
+            "command": "${gone}",
+            "args": [],
+            "env": {},
+            "discovery": {
+                "tools": {
+                    "gone": { "kind": "path", "names": ["htui-no-such-binary-2f8e"] }
+                },
+                "handshake": true
+            }
+        });
+        edit_agent(&store, &agent).await.expect("the row updates");
+    }
+    store
+}
+
+/// A box made of directories under `tmp`: `tmp/bin` is the whole `PATH`, `home` is `None`.
+fn fake_env(tmp: &Path) -> ProbeEnv {
+    std::fs::create_dir_all(tmp.join("bin")).expect("the fixture bin");
+    let mut vars = BTreeMap::new();
+    vars.insert(
+        "PATH".to_owned(),
+        tmp.join("bin").to_string_lossy().into_owned(),
+    );
+    ProbeEnv {
+        cwd: tmp.to_path_buf(),
+        platform: platform_key(),
+        home: None,
+        vars,
+        versions: true,
+        version_timeout: Duration::from_secs(5),
+    }
+}
+
+/// The Boxes section alone over [`tool_store`], a runtime that reads releases from the fixture,
+/// installs under a temporary root, probes a fake box and offers only [`tool_seed`]'s tool.
+struct ToolRig {
+    /// Kept alive: dropping it removes the install root and the fake box mid-test.
+    _tmp: tempfile::TempDir,
+    /// The server, for the recorder.
+    fixture: Fixture,
+    /// The store the shell reads, shared with it: what the install's re-probe recorded.
+    store: MemStore,
+    /// The shell, with the first versions read answered.
+    harness: Harness,
+}
+
+impl ToolRig {
+    /// A rig serving [`tool_archive`], with the selection on this box (the demo's first row).
+    async fn new() -> Self {
+        let tmp = tempfile::tempdir().expect("a temporary box");
+        let fixture = Fixture::start().await;
+        tool_release(&fixture, &tool_archive());
+        let store = tool_store().await;
+
+        let runtime = AgentRuntime::new(DriverFactory::new())
+            .with_installer(InstallConfig {
+                github_api_base: fixture.base(),
+                pypi_base: fixture.base(),
+                disk_override: Some(u64::MAX / 2),
+                ..InstallConfig::new(fixture.base(), Some(tmp.path().join("root")))
+            })
+            .with_probe_env(
+                fake_env(tmp.path()),
+                Arc::new(FixedHardware(Hardware {
+                    os_version: "Test OS 1".to_owned(),
+                    cpu: "Test CPU".to_owned(),
+                    ram_mb: Some(2048),
+                    display_vendors: vec!["0x1002".to_owned()],
+                })),
+            )
+            .with_tool_seed(tool_seed());
+        // Wide enough for the consent's digest line: a 64-digit hash and the checksums URL.
+        let mut harness = Harness::over(store.clone())
+            .size(240, 40)
+            .with_tab(Box::new(SettingsTab::with_sections(vec![Box::new(
+                BoxesSection::new(),
+            )])))
+            .with_agent_runtime(runtime);
+        harness.drive_to_end().await;
+        Self {
+            _tmp: tmp,
+            fixture,
+            store,
+            harness,
+        }
+    }
+
+    /// Whether the archive's body was ever asked for.
+    fn fetched_the_archive(&self) -> bool {
+        self.fixture
+            .lines()
+            .iter()
+            .any(|line| *line == format!("GET {TOOL_ASSET_PATH}"))
+    }
+
+    /// This box's tool names, as the store has them.
+    async fn this_box_tools(&self) -> Vec<String> {
+        let this_box = self
+            .store
+            .boxes()
+            .await
+            .expect("the memory store never fails")
+            .into_iter()
+            .find(|record| record.row.hostname == "DESKTOP-HTUI")
+            .expect("this box is listed");
+        this_box.tools.into_iter().map(|tool| tool.name).collect()
+    }
+}
+
+/// The tools view's `faketool` row, behind the border and the list's gutter.
+fn tool_row(frame: &str) -> String {
+    frame
+        .lines()
+        .find_map(|line| {
+            let at = line.find(TOOL_KEY)?;
+            Some(
+                line[at..]
+                    .trim_end()
+                    .trim_end_matches('\u{2502}')
+                    .trim_end()
+                    .to_owned(),
+            )
+        })
+        .unwrap_or_else(|| panic!("the `{TOOL_KEY}` row is rendered:\n{frame}"))
+}
+
+/// How many latest reads the fixture has answered.
+fn release_gets(fixture: &Fixture) -> usize {
+    fixture
+        .lines()
+        .iter()
+        .filter(|line| *line == TOOL_RELEASE_GET)
+        .count()
+}
+
+/// MOD-179 M2-D1, D2: the first read lists the seed's one tool with the release's latest, and
+/// `c` opens the tools view on this box. The network sees release `GET`s and nothing else, and
+/// once the cache holds the answer neither Browse `r` nor `c` reads again.
+///
+/// The count after the rig settles is one per `ToolVersions` the shell sent with a cold cache:
+/// the harness activates the tab twice at start (`register_tab`, then the first workspace's scope
+/// change), and both asks reach the runtime before the first read lands, which does not coalesce
+/// a read in flight. Opening Settings in the app is one activation, so one `GET`.
+#[tokio::test]
+async fn boxes_lists_the_seeded_tool_with_its_latest_and_c_opens_it() {
+    let mut rig = ToolRig::new().await;
+    let reads = release_gets(&rig.fixture);
+    assert!(
+        (1..=2).contains(&reads),
+        "one read per cold ask at start: {:?}",
+        rig.fixture.lines()
+    );
+    assert!(
+        !rig.this_box_tools()
+            .await
+            .iter()
+            .any(|name| name == TOOL_KEY),
+        "the fake box has no faketool yet"
+    );
+
+    let browse = rig.harness.render();
+    assert!(
+        browse.contains("0 of 1 installed \u{b7} c lists them"),
+        "the code tools row sums the one seed key: {browse}"
+    );
+
+    // Browse `r` (M2-D2b) asks again without `refresh`: the cache answers it.
+    rig.harness.key("r");
+    rig.harness.drive_to_end().await;
+    rig.harness.key("c");
+    let frame = rig.harness.render();
+    assert!(
+        frame.contains("code tools on DESKTOP-HTUI (this box)"),
+        "{frame}"
+    );
+    let row = tool_row(&frame);
+    assert!(row.contains(TOOL_VERSION), "the release's latest: {row:?}");
+    assert!(row.ends_with("not installed"), "{row:?}");
+    assert_eq!(
+        rig.fixture.lines(),
+        vec![TOOL_RELEASE_GET.to_owned(); reads],
+        "latest reads only, and none once the cache holds the answer"
+    );
+}
+
+/// `R-AGT-10` for a code tool: `i` puts the plan's consent on screen (the archive URL and the
+/// digest), `n` declines it, and the archive itself was never fetched.
+#[tokio::test]
+async fn boxes_tool_consent_then_n_fetches_no_archive() {
+    let mut rig = ToolRig::new().await;
+
+    rig.harness.key("c");
+    rig.harness.key("i");
+    rig.harness.drive_to_end().await;
+
+    let frame = rig.harness.render();
+    assert!(
+        frame.contains(&format!(
+            "install {TOOL_KEY} {TOOL_VERSION} ({})",
+            platform_key()
+        )),
+        "the plan's headline: {frame}"
+    );
+    assert!(
+        frame.contains(&format!("from    {}", rig.fixture.url(TOOL_ASSET_PATH))),
+        "the archive URL: {frame}"
+    );
+    assert!(
+        frame.contains(&format!("digest  sha256 {}", sha256_hex(&tool_archive()))),
+        "the digest the checksums file publishes: {frame}"
+    );
+    assert!(!rig.fetched_the_archive(), "{:?}", rig.fixture.lines());
+
+    rig.harness.key("n");
+    rig.harness.drive_to_end().await;
+
+    let frame = rig.harness.render();
+    assert!(frame.contains("install declined"), "{frame}");
+    assert!(
+        !frame.contains(&format!("install {TOOL_KEY} {TOOL_VERSION} (")),
+        "the question is gone: {frame}"
+    );
+    assert!(
+        !rig.fetched_the_archive(),
+        "and the archive was never asked for: {:?}",
+        rig.fixture.lines()
+    );
+}
+
+/// `y` runs the install to its end; the notice says what landed, the row reads `installed` (a
+/// presence-only probe has no version), and the box's re-read lists the tool (`R-AGT-6`).
+#[cfg(unix)]
+#[tokio::test]
+async fn boxes_tool_install_y_streams_to_installed_and_the_probe_lists_it() {
+    let mut rig = ToolRig::new().await;
+
+    rig.harness.key("c");
+    rig.harness.key("i");
+    rig.harness.drive_to_end().await;
+    rig.harness.key("y");
+    tokio::time::timeout(PATIENCE, rig.harness.drive_to_end())
+        .await
+        .expect("the install finishes inside a minute");
+
+    assert!(rig.fetched_the_archive(), "{:?}", rig.fixture.lines());
+    let frame = rig.harness.render();
+    assert!(
+        frame.contains(&format!("installed {TOOL_KEY} {TOOL_VERSION}")),
+        "the notice says what landed: {frame}"
+    );
+    let row = tool_row(&frame);
+    assert!(
+        row.ends_with("installed") && !row.ends_with("not installed"),
+        "the probe finds it, with no version to compare: {row:?}"
+    );
+    assert!(
+        rig.this_box_tools()
+            .await
+            .iter()
+            .any(|name| name == TOOL_KEY),
+        "the re-probe recorded the tool"
+    );
+
+    rig.harness.key("esc");
+    let browse = rig.harness.render();
+    assert!(
+        browse.contains("1 of 1 installed"),
+        "the box re-read reached the section: {browse}"
     );
 }
