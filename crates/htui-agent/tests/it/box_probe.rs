@@ -218,9 +218,16 @@ fn the_setting_key_is_the_core_constant() {
 }
 
 #[test]
-fn the_seed_lists_thirty_nine_path_tools() {
+fn the_seed_lists_forty_seven_path_tools() {
     let spec = seed();
-    assert_eq!(spec.tools.len(), 39);
+    assert_eq!(spec.tools.len(), 47);
+    // MOD-179 D6: the tool installer's probe keys and the managers it detects (`uv` was already
+    // there), so every key `install/tool/tools.json` names is one this probe runs.
+    for name in [
+        "brew", "scoop", "mise", "pipx", "gortex", "graphify", "headroom", "serena",
+    ] {
+        assert!(spec.tools.contains_key(name), "`{name}` is listed");
+    }
     for (name, probe) in &spec.tools {
         let ToolProbe::Path { names, .. } = probe else {
             panic!("`{name}` is not a `kind: path` tool");
@@ -778,7 +785,7 @@ fn a_stored_tool_is_added() {
         spec.tools.get("terraform"),
         Some(&path_tool("terraform", &["version"], "^Terraform v(\\S+)$"))
     );
-    assert_eq!(spec.tools.len(), 40);
+    assert_eq!(spec.tools.len(), 48);
     for (name, probe) in &seed().tools {
         assert_eq!(spec.tools.get(name), Some(probe), "`{name}` is kept");
     }
@@ -798,7 +805,7 @@ fn a_stored_tool_replaces_the_seeded_one() {
         Some(&path_tool("zig", &["--version"], "^(\\S+)$"))
     );
     assert_ne!(spec.tools.get("zig"), seed().tools.get("zig"));
-    assert_eq!(spec.tools.len(), 39);
+    assert_eq!(spec.tools.len(), 47);
 }
 
 #[test]
