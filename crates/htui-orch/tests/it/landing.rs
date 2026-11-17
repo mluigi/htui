@@ -1145,7 +1145,9 @@ async fn collected_driven_run(orch: &FakeOrchestrator) -> RunId {
 }
 
 /// P9 step 6: a driven `push` run's landing reads its tip from the local branch collect moved
-/// (`source_branch`), hands the collect's tip over as its last commit, and pushes no run branch.
+/// (`source_branch`), hands the collect's tip over as its only commit, and pushes no run branch.
+/// MOD-132 M2 R1 F1: the walk's own commits (the fake's step commits) are never landed: they
+/// were made on this box's checkout (decision B), off the collected branch.
 #[tokio::test]
 async fn a_driven_push_run_lands_from_its_collected_branch() {
     let orch = harness(&[]).await;
@@ -1162,14 +1164,14 @@ async fn a_driven_push_run_lands_from_its_collected_branch() {
             request.target_branch.as_str(),
             request.run_branch.as_deref(),
             request.source_branch.as_deref(),
-            request.commits.last().map(String::as_str),
+            request.commits.clone(),
         ),
         (
             repo,
             "main",
             None,
             Some(RUN_BRANCH),
-            Some(FakeTargets::tip_of(repo).as_str()),
+            vec![FakeTargets::tip_of(repo)],
         )
     );
     let records = orch
@@ -1187,7 +1189,7 @@ async fn a_driven_push_run_lands_from_its_collected_branch() {
 }
 
 /// P9 step 6: a driven `pull_request` run pushes its run branch, which is the local branch
-/// collect moved, with the collect's tip among its commits.
+/// collect moved, with the collect's tip its only commit (R1 F1).
 #[tokio::test]
 async fn a_driven_pull_request_run_lands_its_run_branch() {
     let orch = harness(&[]).await;
@@ -1202,11 +1204,7 @@ async fn a_driven_pull_request_run_lands_its_run_branch() {
         (request.repo, request.run_branch.as_deref()),
         (repo, Some(RUN_BRANCH))
     );
-    assert_eq!(
-        request.commits.last(),
-        Some(&FakeTargets::tip_of(repo)),
-        "{request:?}"
-    );
+    assert_eq!(request.commits, [FakeTargets::tip_of(repo)], "{request:?}");
 }
 
 /// P9 step 6: a local run's landing names no source branch; it lands the target branch as M1

@@ -3963,15 +3963,20 @@ where
             let run_branch = reads.run_branches.get(&record.repo_id).cloned();
             let unbranched =
                 record.mode == htui_core::model::IntegrateMode::PullRequest && run_branch.is_none();
-            let mut commits = land::landed_commits(&reads.steps, &reads.commits, record.repo_id);
-            // MOD-132 M2 P9 step 6: a driven run lands what its collect brought home, so the
-            // collect row's tip joins the landed commits (last) and, for a `push` record, the
-            // local branch collect moved is where the tip is read from.
+            // MOD-132 M2 P9 step 6: a driven run lands what its collect brought home, the collect
+            // row's tip alone (R1 F1: its walk worked on this box's checkout under decision B,
+            // so the walk's commits are never on the collected branch); for a `push` record, the
+            // local branch collect moved is where the tip is read from. A local run lands its
+            // walk's commits.
             let collected = reads.collected.get(&record.repo_id);
-            if let Some(tip) = collected.and_then(|repo| repo.tip.as_ref()) {
-                commits.retain(|commit| commit != tip);
-                commits.push(tip.clone());
-            }
+            let commits = if reads.driven {
+                collected
+                    .and_then(|repo| repo.tip.clone())
+                    .into_iter()
+                    .collect()
+            } else {
+                land::landed_commits(&reads.steps, &reads.commits, record.repo_id)
+            };
             let source_branch = collected
                 .filter(|_| run_branch.is_none())
                 .map(|repo| repo.branch.clone());
@@ -4100,6 +4105,7 @@ where
             steps,
             commits,
             run_branches,
+            driven: row.is_driven(),
             collected,
         })
     }
@@ -7152,6 +7158,18 @@ where
         }
     }
 
+    /// The run branches a walk of `run` bases its steps on and reconciles onto: the snapshot's
+    /// ([`land::run_branches`]), and none for a driven run (MOD-132 M2 R1 F4). A driven run's
+    /// `htui/item/<key>` on this box is the branch its collect moves (P4), so the walk never
+    /// creates or moves it: the steps start from `HEAD` and reconcile into the checkout, as a
+    /// `push` run's do. Landing still reads the snapshot's branch, which collect made.
+    fn walk_run_branches(run: &Run, snapshot: &GraphSnapshot) -> BTreeMap<RepoId, String> {
+        if run.is_driven() {
+            return BTreeMap::new();
+        }
+        land::run_branches(snapshot)
+    }
+
     /// MOD-133 M3 D2: the base a step of a `pull_request` run starts from: the scope's `HEAD`s
     /// ([`Isolator::base`]) with each run branch's tip laid over its repo, the branches ensured
     /// first ([`Isolator::run_branches`]: cut at `HEAD`, fast-forwarded, or kept). `None` when the
@@ -7161,6 +7179,9 @@ where
     /// Called every time a base is computed rather than once at run start: all the state is in
     /// git, so a crash, a resume or an adoption simply ensures again.
     ///
+    /// MOD-132 M2 R1 F4: a driven run's walk names no run branch ([`Self::walk_run_branches`]),
+    /// so it starts from `HEAD` as a `push` run does.
+    ///
     /// # Errors
     /// Every isolator error, a refused ensure included (`real::run_branch_checked_out`).
     async fn run_branch_base(
@@ -7168,7 +7189,7 @@ where
         run: &Run,
         snapshot: &GraphSnapshot,
     ) -> Result<Option<BTreeMap<RepoId, String>>, EngineError> {
-        let branches = land::run_branches(snapshot);
+        let branches = Self::walk_run_branches(run, snapshot);
         if branches.is_empty() {
             return Ok(None);
         }
@@ -9465,7 +9486,7 @@ where
     ) -> Result<Option<Rest>, EngineError> {
         let trees = self.parts.store.step_trees(step.id).await?;
         let branches = match Self::snapshot_of(run) {
-            Ok(snapshot) => land::run_branches(&snapshot),
+            Ok(snapshot) => Self::walk_run_branches(run, &snapshot),
             Err(err) => return Ok(Some(self.park_run(run, step, &err.to_string()).await?)),
         };
         let onto = (!branches.is_empty()).then_some(RunBranches {
@@ -11445,6 +11466,8 @@ struct LandReads {
     commits: Vec<(StepId, Vec<RunStepCommit>)>,
     /// MOD-133 M3 D5: the run branch of each `pull_request` repo ([`land::run_branches`]).
     run_branches: BTreeMap<RepoId, String>,
+    /// MOD-132 M2 R1 F1: [`Run::is_driven`]: the run lands its collected tips alone.
+    driven: bool,
     /// MOD-132 M2 P9: a driven run's repos as its collect left them; empty for a local run.
     collected: BTreeMap<RepoId, CollectedRepo>,
 }
