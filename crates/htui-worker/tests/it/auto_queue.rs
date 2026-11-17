@@ -23,6 +23,10 @@
 //! its own is live, so a later `Q` waits for `P`. A sweep with no free slot and an enqueue
 //! refusal never close.
 //!
+//! MOD-43 M1 (D3, P10) admits an entry whose cascade names another machine's `local` target: the
+//! run is queued for that machine and holds no slot here, and its batch stays open until it ends
+//! there. The other machine's claim and finish go straight through the store.
+//!
 //! MOD-12 milestone 2 (blueprint §C.3) adds the runner's spend gate (plan D4): a costing harness
 //! whose every session reports a fixed USD cost, and cases over the batch's spend against each
 //! entry's project cap. The spend is always made by a run that is already parked when the cap is
@@ -35,7 +39,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
-use chrono::Utc;
+use chrono::{TimeDelta, Utc};
 use htui_agent::conformance::{Script, ScriptEvent};
 use htui_agent::driver::{
     AgentDriver, AgentSession, AgentSessionRef, DriverCaps, DriverFuture, PermissionAnswer,
@@ -48,10 +52,11 @@ use htui_agent::registry::{DriverFactory, TransportBuilder};
 use htui_core::fixtures::{demo_at, edit_agent, ids};
 use htui_core::model::QueueSetting;
 use htui_core::model::{
-    Agent, AgentBox, AgentId, AgentSummary, BatchClose, BatchId, Billing, BoxEdit, DocumentId,
-    Executor, ItemId, ItemKindId, MIN_BUDGET_FOR_NEW_ATTEMPT, NewDocument, NewItem, NewRepo,
-    NewStepGraph, PER_TOKEN_CAP_BATCH, PhaseId, ProjectId, Resolution, RunId, RunMode, RunStatus,
-    RunStep, RunSummary, SnapshotPhase, Status, StepGraphId, StepGraphPhase, StepStatus, Transport,
+    Agent, AgentBox, AgentId, AgentSummary, BatchClose, BatchId, Billing, BoxEdit, BoxId, Claim,
+    DocumentId, Executor, ItemId, ItemKindId, MIN_BUDGET_FOR_NEW_ATTEMPT, NewDocument, NewItem,
+    NewRepo, NewStepGraph, PER_TOKEN_CAP_BATCH, PhaseId, ProjectId, Resolution, RunId, RunMode,
+    RunStatus, RunStep, RunSummary, SnapshotPhase, Status, StepGraphId, StepGraphPhase, StepStatus,
+    Transport,
 };
 use htui_core::store::{CasOutcome, MemStore, QueueTarget, ReadStore, WriteStore};
 use htui_orch::fake::{FakeIsolator, FakeVerifier};
@@ -63,6 +68,7 @@ use htui_worker::{
 };
 use serde_json::json;
 use tokio::sync::Semaphore;
+use uuid::Uuid;
 
 /// How long a case waits for anything before it calls the runtime stuck.
 const PATIENCE: Duration = Duration::from_secs(20);
@@ -2057,6 +2063,209 @@ async fn an_enqueue_refusal_never_closes_the_batch() {
         open_batch(&h).await,
         Some(batch),
         "a refusal never closes the batch"
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
+// MOD-43 M1 (D3, P10): an entry whose target is another machine, over `Backend::Memory`
+// ---------------------------------------------------------------------------------------------
+
+/// The seeded demo with a second machine, `SECOND` (the demo box's row, copied), whose box
+/// settings are `settings` on both boxes, and the scripted agent ready on `SECOND` too.
+async fn with_second_machine(settings: Option<serde_json::Value>) -> (Harness, BoxId) {
+    let mut data = htui_core::fixtures::demo_data();
+    if let Some(settings) = settings {
+        for row in &mut data.boxes {
+            row.settings = settings.clone();
+        }
+    }
+    let second = BoxId::new();
+    let mut row = data
+        .boxes
+        .iter()
+        .find(|row| row.id == ids::BOX)
+        .expect("the demo box")
+        .clone();
+    row.id = second;
+    row.hostname = "SECOND".to_owned();
+    data.boxes.push(row);
+    let h = Harness::over(MemStore::from_demo(data), Repo::None).await;
+    let scripted = h
+        .store
+        .agents()
+        .await
+        .expect("the read answers")
+        .into_iter()
+        .find(|summary| summary.agent.name == "scripted")
+        .expect("the seeded scripted row")
+        .agent
+        .id;
+    h.store
+        .upsert_agent_box(&AgentBox {
+            box_id: second,
+            ..ready_on_box(scripted)
+        })
+        .await
+        .expect("the agent_box row lands on SECOND");
+    (h, second)
+}
+
+/// A fresh `ANA` item of the htui project whose own target is machine `on`'s `local` target, so
+/// the cascade sends its run there (MOD-43 M1, P5).
+async fn mint_for(h: &Harness, on: BoxId, title: &str, priority: i16) -> ItemId {
+    let target = h
+        .store
+        .box_target(on)
+        .await
+        .expect("the machine is this user's");
+    h.store
+        .mint_item(NewItem {
+            id: ItemId::new(),
+            project_id: ids::PROJECT_HTUI,
+            kind_id: ids::KIND_HTUI_ANA,
+            title: title.to_owned(),
+            body: String::new(),
+            required_tags: Vec::new(),
+            touched_paths: Vec::new(),
+            priority,
+            step_graph_id: None,
+            target_id: Some(target.id),
+            created_by: ids::USER,
+            box_id: Some(ids::BOX),
+        })
+        .await
+        .expect("the item mints")
+        .id
+}
+
+/// `run`'s row.
+async fn run_row(h: &Harness, run: RunId) -> htui_core::model::Run {
+    h.store
+        .run(run)
+        .await
+        .expect("the read answers")
+        .expect("the run exists")
+}
+
+/// D3: this box's runner admits an entry whose cascade names `SECOND`'s `local` target, as an
+/// `auto` run of the open batch queued for `SECOND`; this box's claim scan, sweep after sweep,
+/// leaves it `queued` and unleased.
+#[tokio::test]
+async fn an_entry_cascaded_to_another_box_is_admitted_here_and_queued_for_it() {
+    let (h, second) = with_second_machine(None).await;
+    h.parts.open();
+    let item = mint_for(&h, second, "remote", 0).await;
+    h.queue(item).await;
+    let batch = h.resume().await;
+    let mut runtime = h.runtime();
+    h.sweep(&mut runtime).await;
+
+    let run = h.only_run(item).await;
+    assert_eq!(run.mode, RunMode::Auto);
+    assert!(
+        h.admitted_under(item, batch).await,
+        "the run carries the batch"
+    );
+    h.sweep(&mut runtime).await;
+    let row = run_row(&h, run.id).await;
+    assert_eq!(
+        (
+            row.status,
+            row.target_box_id,
+            row.executing_box_id,
+            row.lease_box_id
+        ),
+        (RunStatus::Queued, second, None, None),
+        "queued for SECOND, and this box's claim scan left it there"
+    );
+    assert_eq!(row.driver(), second);
+}
+
+/// D3: a run queued for `SECOND` holds no slot here. With one slot, the first sweep admits only
+/// the remote entry (each admission counts against the sweep's free slots); the next sweep still
+/// finds the slot free and admits the local entry.
+#[tokio::test]
+async fn a_run_queued_for_another_box_holds_no_slot_here() {
+    let (h, second) = with_second_machine(Some(json!({ "max_concurrent_items": 1 }))).await;
+    h.parts.open();
+    let remote = mint_for(&h, second, "remote", 1).await;
+    let local = mint_ana(&h.store, "local", 0).await;
+    h.queue(remote).await;
+    h.queue(local).await;
+    h.resume().await;
+    let mut runtime = h.runtime();
+    h.sweep(&mut runtime).await;
+    assert_eq!(h.only_run(remote).await.status, RunStatus::Queued);
+    assert!(
+        h.runs(local).await.is_empty(),
+        "the remote admission took this sweep's one free slot"
+    );
+
+    h.sweep(&mut runtime).await;
+    assert_eq!(
+        h.only_run(remote).await.status,
+        RunStatus::Queued,
+        "still SECOND's to claim"
+    );
+    let ran = h.only_run(local).await;
+    assert_eq!(
+        (ran.mode, ran.status),
+        (RunMode::Auto, RunStatus::AwaitingApproval),
+        "the local entry was admitted and walked to verdict here"
+    );
+}
+
+/// D3: the batch stays open while its run on `SECOND` is live, queued or running there, and
+/// closes once `SECOND` finishes it. `SECOND`'s claim and finish go straight through
+/// [`WorkerStore`](htui_core::store::WorkerStore), standing in for its executor.
+#[tokio::test]
+async fn a_batch_stays_open_while_its_run_on_another_box_is_live() {
+    let (h, second) = with_second_machine(None).await;
+    h.parts.open();
+    let item = mint_for(&h, second, "remote", 0).await;
+    h.queue(item).await;
+    let batch = h.resume().await;
+    let mut runtime = h.runtime();
+    h.sweep(&mut runtime).await;
+    let run = h.only_run(item).await.id;
+    h.sweep(&mut runtime).await;
+    assert_eq!(
+        open_batch(&h).await,
+        Some(batch),
+        "nothing is admissible, but the batch's run is queued on SECOND"
+    );
+
+    let claimed = htui_core::store::WorkerStore::claim_run(
+        &h.store,
+        run,
+        second,
+        Uuid::now_v7(),
+        Utc::now(),
+        TimeDelta::minutes(5),
+    )
+    .await
+    .expect("the claim answers");
+    assert_eq!(claimed, Claim::Admitted, "SECOND claims its run");
+    h.sweep(&mut runtime).await;
+    assert_eq!(
+        (open_batch(&h).await, run_row(&h, run).await.status),
+        (Some(batch), RunStatus::Running),
+        "the batch's run is running on SECOND"
+    );
+
+    htui_core::store::WorkerStore::finish_run(&h.store, run, RunStatus::Done, None, Utc::now())
+        .await
+        .expect("SECOND finishes its run");
+    h.sweep(&mut runtime).await;
+    assert_eq!(
+        open_batch(&h).await,
+        None,
+        "the batch's last run ended on SECOND, so it drained"
+    );
+    assert_eq!(
+        h.store.batch_runs(batch).await.expect("the read answers"),
+        vec![(run, RunStatus::Done)],
+        "the batch kept its one run"
     );
 }
 
