@@ -290,6 +290,17 @@ pub trait Isolator: Send + Sync + fmt::Debug {
         extra_dirs: &'a [PathBuf],
     ) -> IsolatorFuture<'a, EnvFiles>;
 
+    /// MOD-166 D7: those of `paths` that `commit`'s tree in `repo` holds, as a file, a directory
+    /// or a link, in the order given: the paths a capture's pin may name. A repo this isolator has
+    /// no checkout of, or a commit its checkout lacks, answers none. A read: no guard, no `git`
+    /// child, no store. The engine reads an `Err` as "no pin", never as a failed capture.
+    fn paths_at<'a>(
+        &'a self,
+        repo: RepoId,
+        commit: &'a str,
+        paths: &'a [String],
+    ) -> IsolatorFuture<'a, Vec<String>>;
+
     /// §4.6 step 4: the winning candidate's branch merged into the primary tree, one commit row
     /// per repo.
     ///

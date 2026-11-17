@@ -212,6 +212,12 @@ pub struct FakeIsolator {
     /// branches (`None` for a plain `reconcile`), in call order; kept apart from
     /// [`reconciles`](Self::reconciles) and the call log so their shapes do not change.
     reconcile_onto_log: Mutex<Vec<ReconcileOnto>>,
+    /// MOD-166 D7: the paths [`paths_at`](Isolator::paths_at) answers missing, at any commit of
+    /// any repo; every other path is held.
+    missing_paths: Mutex<BTreeSet<String>>,
+    /// MOD-166 D7: every [`paths_at`](Isolator::paths_at) call's `(repo, commit, paths)`, in call
+    /// order.
+    paths_at_requests: Mutex<Vec<(RepoId, String, Vec<String>)>>,
 }
 
 /// One [`reconcile_onto`](Isolator::reconcile_onto) call as [`FakeIsolator`] saw it.
@@ -848,6 +854,25 @@ impl FakeIsolator {
             .clone()
     }
 
+    /// MOD-166 D7: from now on [`paths_at`](Isolator::paths_at) answers each of `paths` missing,
+    /// at every commit of every repo.
+    pub fn missing_paths<P: Into<String>>(&self, paths: impl IntoIterator<Item = P>) {
+        self.missing_paths
+            .lock()
+            .expect("no panic holds the fake isolator's lock")
+            .extend(paths.into_iter().map(Into::into));
+    }
+
+    /// MOD-166 D7: every [`paths_at`](Isolator::paths_at) call so far, as `(repo, commit,
+    /// paths)`, in call order.
+    #[must_use]
+    pub fn paths_at_requests(&self) -> Vec<(RepoId, String, Vec<String>)> {
+        self.paths_at_requests
+            .lock()
+            .expect("no panic holds the fake isolator's lock")
+            .clone()
+    }
+
     /// MOD-138 M3 T3: every call this isolator has seen, in order (see [`IsolatorCall`]).
     #[must_use]
     pub fn call_log(&self) -> Vec<IsolatorCall> {
@@ -1333,6 +1358,31 @@ impl Isolator for FakeIsolator {
                 .expect("no panic holds the fake isolator's lock")
                 .pop_front()
                 .unwrap_or_else(|| Ok(EnvFiles::default()))
+        })
+    }
+
+    /// MOD-166 D7: every path but the scripted [`missing_paths`](FakeIsolator::missing_paths),
+    /// whatever the repo and commit; the call is recorded.
+    fn paths_at<'a>(
+        &'a self,
+        repo: RepoId,
+        commit: &'a str,
+        paths: &'a [String],
+    ) -> IsolatorFuture<'a, Vec<String>> {
+        Box::pin(async move {
+            self.paths_at_requests
+                .lock()
+                .expect("no panic holds the fake isolator's lock")
+                .push((repo, commit.to_owned(), paths.to_vec()));
+            let missing = self
+                .missing_paths
+                .lock()
+                .expect("no panic holds the fake isolator's lock");
+            Ok(paths
+                .iter()
+                .filter(|path| !missing.contains(*path))
+                .cloned()
+                .collect())
         })
     }
 
