@@ -242,6 +242,24 @@ Every brief carries this section.
   - `Memory` (`--demo`, tests) and `Offline` keep their paths: no listener, no follower, the same poll.
   - Hints for this box's own writes are not filtered: a local walk's chips now move live too, at the throttled rate.
 
+- **P-FC — fact-check decisions (orchestrator, 2026-11-17; binding, they override task text where they differ).**
+  1. A step with no event rows yet: the follower starts from `seq` 0 and treats `StepEvents { events: None }` for a
+     **running** step as "nothing yet", not "not on this box"; P10 clears `missing` as soon as a tail brings rows.
+  2. The first wake after a follower starts (or after a listener (re)connect) always sends a `StepTail`, with no
+     "nothing changed" comparison: there is no prior state to compare against.
+  3. T5's harness sets `lease_expires_at` well in the future (e.g. `now() + 1 h`) beside `lease_owner`, so box A's
+     production sweep never adopts B's run and B's appends are not `Fenced`.
+  4. Tests find the listener's backend with `query LIKE 'LISTEN "htui_hint"%'` (after a reconnect the text ends in
+     `;`), or by the pid the listener records; never `query = 'LISTEN "htui_hint"'`.
+  5. `r` hints also fire on every `run_step` update (`set_step_usage` included), not only the lease refresh. Accepted:
+     the 250 ms throttle bounds the cost; the plan's estimate is corrected, no design change.
+  6. A follower ends when its replay closes **or** its step rests, whichever comes first; a closed replay leaves no
+     2 s re-read behind.
+  7. Starting the listener at the store worker's loop start on an Online backend (and on `go_online`; stopped on
+     `go_offline`) is deliberate, unlike the cache refresher; the brief and the code comment say so.
+  8. P3's `LEFT JOIN` makes the event columns nullable in `query!`: use `"seq?"`-style overrides and regenerate the
+     `.sqlx` entry against a migrated scratch database.
+
 ## Patterns to mirror
 
 | Category | Source | Pattern |
