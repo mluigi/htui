@@ -43,6 +43,7 @@ use htui_agent::error::DriverError;
 use htui_agent::event::{
     DriverEnvelope, DriverEvent, OtherEvent, StopReason, ToolCallEvent, ToolKind,
 };
+use htui_agent::install::tool::{ToolEntry, ToolPlanRequest};
 use htui_agent::install::{
     InstallConfig, InstallError, InstallJob, InstallOutcome, InstallPlan, InstallProgress,
     Installer, PlanError, install, plan as plan_install,
@@ -57,6 +58,7 @@ use htui_agent::record::{
     enforce_breach as enforce_cap_breach,
 };
 use htui_agent::registry::{DriverFactory, caps_for};
+use htui_agent::{ToolJob, ToolOutcome, ToolPlan, ToolSeed, install_tool, plan_tool_install};
 use htui_core::model::{
     Agent, AgentBox, AgentId, BoxId, ChatRunSpec, ItemId, PER_TOKEN_CAP_BATCH, Project,
     ProjectCaps, ProjectId, QuotaSource, RunStatus, Scope, SessionEvent, StepId, StepOpening,
@@ -274,8 +276,8 @@ enum LivePhase {
 /// does not stop the blocking thread an unpack runs on at all (blueprint P-3, hazard H-8).
 /// `AgentRuntime::shutdown` therefore cancels **before** it aborts.
 pub struct LiveInstall {
-    /// Which registry row this install is for.
-    agent_id: AgentId,
+    /// What this install is for: a registry row or a tool seed key (MOD-179 D11).
+    subject: InstallSubject,
     /// Planning or installing; both hold the claim.
     phase: LivePhase,
     /// Tripped by [`StoreRequest::InstallCancel`] and by shutdown.
@@ -287,10 +289,32 @@ pub struct LiveInstall {
 impl core::fmt::Debug for LiveInstall {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("LiveInstall")
-            .field("agent_id", &self.agent_id)
+            .field("subject", &self.subject)
             .field("phase", &self.phase)
             .field("finished", &self.task.is_finished())
             .finish()
+    }
+}
+
+/// What the one install claim is held for (MOD-179 D11).
+///
+/// One claim for both targets: an agent install's re-probe writes `agent_box` and a tool install's
+/// writes `box_tool`, and the box probe writes both, so each excludes the other and the probe
+/// exactly as two agent installs do. Displayed as the tail of every refusal that names the holder.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum InstallSubject {
+    /// An adapter install for this registry row.
+    Agent(AgentId),
+    /// A developer tool install for this tool seed key.
+    Tool(String),
+}
+
+impl core::fmt::Display for InstallSubject {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Agent(agent_id) => write!(f, "agent {agent_id}"),
+            Self::Tool(key) => write!(f, "tool `{key}`"),
+        }
     }
 }
 
@@ -484,7 +508,11 @@ pub struct AgentRuntime {
     /// (blueprint P-13), which is what keeps a client that cannot be built from panicking on the
     /// loop and keeps `production()` from opening a socket nobody asked for.
     installer: Option<InstallConfig>,
-    /// The install running right now, if any.
+    /// The tool seed a tool install reads (MOD-179): `None` is the compiled
+    /// [`seed`](htui_agent::install::tool::seed), and a test injects its own through
+    /// [`with_tool_seed`](Self::with_tool_seed).
+    tool_seed: Option<Arc<ToolSeed>>,
+    /// The install running right now, if any: an agent's or a tool's (MOD-179 D11).
     install: Option<LiveInstall>,
     /// The login running right now, if any (MOD-21 D18).
     ///
@@ -513,6 +541,15 @@ pub struct AgentRuntime {
     /// point opts in, through [`with_registration_probe`](Self::with_registration_probe): a test
     /// or harness that drives an `Online` swap never probes the maintainer's box by accident.
     registration_probe: bool,
+    /// A registration probe [`on_online`](Self::on_online) found the claim held for, waiting for
+    /// the claim to come free (MOD-179 M1 R1b).
+    ///
+    /// Skipping it outright was only safe while every holder left the box row unstamped: a tool
+    /// install records a whole box probe, so the next launch's decision reads "probed" and the
+    /// agent probe the registration ends with never runs. [`serve`](Self::serve) starts it after
+    /// the first request it answers with the claim free, and
+    /// [`finish_background`](Self::finish_background) once it has awaited every holder.
+    deferred_registration: Option<DeferredRegistration>,
     /// The env every box probe and `ProbeAgents` resolve through when a test injected one
     /// (blueprint D35); `None` is [`ProbeEnv::host`] over the working directory.
     probe_env: Option<ProbeEnv>,
@@ -537,8 +574,26 @@ impl core::fmt::Debug for AgentRuntime {
             .field("adapters", &self.factory.adapter_ids())
             .field("live", &self.live.len())
             .field("box_probe", &self.box_probe.is_some())
+            .field(
+                "deferred_registration",
+                &self.deferred_registration.is_some(),
+            )
             .finish()
     }
+}
+
+/// A registration probe waiting for the claim (MOD-179 M1 R1b), with what
+/// [`finish_background`](AgentRuntime::finish_background) starts it through; `serve` uses its own
+/// backend instead, which is the one the loop holds now.
+struct DeferredRegistration {
+    /// The backend of the `Online` swap that asked.
+    backend: Backend,
+    /// Where the probe's one report goes.
+    replies: mpsc::UnboundedSender<ReplyEnvelope>,
+    /// Whether the probe still decides by the box row's stamp. Cleared once a tool install is
+    /// seen holding the claim: it records a box probe of its own, so the stamp would read
+    /// "probed" and skip the agent probe the registration exists to run.
+    decide: bool,
 }
 
 /// One task this runtime owns in [`background`](AgentRuntime::background), and what it writes (MOD-31 D1).
@@ -659,12 +714,14 @@ impl AgentRuntime {
             reprobe_claims: ReprobeClaims::default(),
             previews: HashMap::new(),
             installer: None,
+            tool_seed: None,
             install: None,
             auth: None,
             opener: OpenerCommand::Platform,
             deliver_limits: DeliverLimits::default(),
             box_probe: None,
             registration_probe: false,
+            deferred_registration: None,
             probe_env: None,
             hardware: None,
             tools: None,
@@ -725,15 +782,45 @@ impl AgentRuntime {
     /// `go_online`, and `--demo` and the harness run on [`Backend::Memory`], which never reaches
     /// one. Opting in is the other half: only the binary turns
     /// [`with_registration_probe`](Self::with_registration_probe) on. A claim held elsewhere (a
-    /// box probe, a login, an install or a background probe) skips the probe until the next swap
-    /// (R-12); nothing was recorded, so the next launch retries.
+    /// box probe, a login, an install or a background probe) defers the probe, silently (R-12),
+    /// until the claim comes free: [`serve`](Self::serve) starts it after the first request it
+    /// answers with the claim free, and [`finish_background`](Self::finish_background) after it
+    /// has awaited every holder. A later swap replaces a deferred probe with its own, keeping a
+    /// deferred `decide: false`.
+    ///
+    /// Deferred rather than skipped (MOD-179 M1 R1b): a tool install records a whole box probe,
+    /// stamping the box with this `htui` and this spec, so a probe skipped beside one would be
+    /// skipped for good — the next launch's decision reads "probed" and the agent probe the
+    /// registration ends with never runs. A probe deferred past a tool install therefore runs
+    /// without that decision.
     pub fn on_online(&mut self, backend: &Backend, replies: &mpsc::UnboundedSender<ReplyEnvelope>) {
         if !self.registration_probe {
             return;
         }
         self.sweep_finished();
+        // A swap keeps a deferred probe's `decide: false`: the tool install that deferred it may
+        // already have stamped the box, and deciding now would skip the agent probe for good.
+        let decide = self
+            .deferred_registration
+            .take()
+            .is_none_or(|deferred| deferred.decide);
+        self.start_registration(backend, replies, decide);
+    }
+
+    /// Starts the registration probe, or defers it while the claim is held (MOD-179 M1 R1b).
+    fn start_registration(
+        &mut self,
+        backend: &Backend,
+        replies: &mpsc::UnboundedSender<ReplyEnvelope>,
+        decide: bool,
+    ) {
         if let Err(err) = self.claim_is_free() {
-            tracing::info!(reason = %err, "the registration probe waits for the next connect");
+            tracing::info!(reason = %err, "the registration probe waits for the claim");
+            self.deferred_registration = Some(DeferredRegistration {
+                backend: backend.clone(),
+                replies: replies.clone(),
+                decide: decide && !self.tool_install_holds_the_claim(),
+            });
             return;
         }
         let Some(writer) = backend.writer() else {
@@ -761,11 +848,40 @@ impl AgentRuntime {
                 writer,
                 env,
                 hardware,
-                decide: true,
+                decide,
                 frames,
             }),
             Some(answer),
         )));
+    }
+
+    /// Starts a deferred registration probe through `backend` once the claim is free, or keeps it
+    /// waiting (MOD-179 M1 R1b).
+    ///
+    /// `backend` and `replies` are the caller's, so a probe resumed from [`serve`](Self::serve)
+    /// reads and writes through the backend the loop holds now rather than the one it held at
+    /// the swap; an offline one has no writer, and the next `Online` swap asks again.
+    fn resume_registration(
+        &mut self,
+        backend: &Backend,
+        replies: &mpsc::UnboundedSender<ReplyEnvelope>,
+    ) {
+        let Some(deferred) = self.deferred_registration.take() else {
+            return;
+        };
+        self.sweep_finished();
+        self.start_registration(backend, replies, deferred.decide);
+    }
+
+    /// Whether the install claim is held by a tool install past its pre-flight (MOD-179 D11): the
+    /// install ends by recording a box probe, which stamps the box row the registration probe
+    /// decides by. Every install starts in [`serve`](Self::serve), and a deferred probe is
+    /// looked at again after every request, so none starts unseen.
+    fn tool_install_holds_the_claim(&self) -> bool {
+        self.install.as_ref().is_some_and(|live| {
+            matches!(live.subject, InstallSubject::Tool(_))
+                && matches!(live.phase, LivePhase::Installing)
+        })
     }
 
     /// The production runtime: every transport this build ships, which is whatever
@@ -788,6 +904,16 @@ impl AgentRuntime {
     #[must_use]
     pub fn with_installer(mut self, config: InstallConfig) -> Self {
         self.installer = Some(config);
+        self
+    }
+
+    /// A runtime whose tool installs read this seed rather than the compiled one (MOD-179).
+    ///
+    /// The seam a test needs to install a made-up tool from a fixture release: the worker never
+    /// learns which tools the compiled seed lists (`R-AGT-5`).
+    #[must_use]
+    pub fn with_tool_seed(mut self, seed: ToolSeed) -> Self {
+        self.tool_seed = Some(Arc::new(seed));
         self
     }
 
@@ -936,6 +1062,23 @@ impl AgentRuntime {
                 cancel.cancel();
                 abort.abort();
                 tracing::warn!(?limit, "a login did not finish and was aborted");
+            }
+        }
+        // MOD-179 M1 R1b: every holder is down, so a registration probe deferred by one starts
+        // now, through the backend of the swap that asked, and is awaited like any box probe.
+        if let Some(DeferredRegistration {
+            backend,
+            replies,
+            decide,
+        }) = self.deferred_registration.take()
+        {
+            self.start_registration(&backend, &replies, decide);
+            if let Some(task) = self.box_probe.take() {
+                let abort = task.abort_handle();
+                if tokio::time::timeout(limit, task).await.is_err() {
+                    abort.abort();
+                    tracing::warn!(?limit, "a box probe did not finish and was aborted");
+                }
             }
         }
     }
@@ -1234,7 +1377,23 @@ impl AgentRuntime {
     /// Never: a request this runtime does not own is answered with a `Failed` naming it rather
     /// than by panicking, because the worker's match is the only caller and a widened enum should
     /// not become a crash.
+    ///
+    /// A registration probe deferred by a held claim starts **after** the request is answered
+    /// (MOD-179 M1 R1b), so the request that would have taken the claim — a confirm the user
+    /// just pressed `y` for — is not refused by a probe that started a moment earlier.
     pub async fn serve(
+        &mut self,
+        backend: &Backend,
+        replies: &mpsc::UnboundedSender<ReplyEnvelope>,
+        envelope: &RequestEnvelope,
+    ) -> Served {
+        let served = self.serve_request(backend, replies, envelope).await;
+        self.resume_registration(backend, replies);
+        served
+    }
+
+    /// [`serve`](Self::serve)'s answer, before a deferred registration probe is looked at.
+    async fn serve_request(
         &mut self,
         backend: &Backend,
         replies: &mpsc::UnboundedSender<ReplyEnvelope>,
@@ -1367,6 +1526,24 @@ impl AgentRuntime {
                 }
             }
             StoreRequest::InstallCancel => self.install_cancel(),
+            StoreRequest::ToolInstallPlan { key } => {
+                match self
+                    .tool_install_plan(backend, replies, addr, key.clone())
+                    .await
+                {
+                    Ok(served) => served,
+                    Err(err) => Served::Reply(failed("tool_install_plan", &err)),
+                }
+            }
+            StoreRequest::ToolInstallConfirm { plan } => {
+                match self
+                    .tool_install_confirm(backend, replies, addr, plan.clone())
+                    .await
+                {
+                    Ok(served) => served,
+                    Err(err) => Served::Reply(failed("tool_install_confirm", &err)),
+                }
+            }
             StoreRequest::AuthStart { agent_id } => {
                 match self.auth_start(backend, replies, addr, *agent_id).await {
                     Ok(served) => served,
@@ -1480,7 +1657,7 @@ impl AgentRuntime {
             live.cancel.cancel();
             if tokio::time::timeout(grace * 2, live.task).await.is_err() {
                 tracing::warn!(
-                    agent = %live.agent_id,
+                    subject = %live.subject,
                     "an install did not end within the grace window; its staging entry waits for the next sweep"
                 );
             }
@@ -1535,8 +1712,8 @@ impl AgentRuntime {
         // together races on the same row, so each refuses while the other holds the box.
         if let Some(live) = &self.install {
             return Err(StoreError::Backend(format!(
-                "an install is running for agent {}; probe once it has finished",
-                live.agent_id
+                "an install is running for {}; probe once it has finished",
+                live.subject
             )));
         }
         // MOD-66 D8: a tool-paths write is probing and writing one row, and this probe writes
@@ -1954,7 +2131,7 @@ impl AgentRuntime {
             Some(answer),
         ));
         self.install = Some(LiveInstall {
-            agent_id,
+            subject: InstallSubject::Agent(agent_id),
             phase: LivePhase::Planning,
             cancel,
             task,
@@ -2005,7 +2182,7 @@ impl AgentRuntime {
             Some(answer),
         ));
         self.install = Some(LiveInstall {
-            agent_id,
+            subject: InstallSubject::Agent(agent_id),
             phase: LivePhase::Installing,
             cancel,
             task,
@@ -2027,6 +2204,108 @@ impl AgentRuntime {
         };
         live.cancel.cancel();
         Served::Reply(StoreReply::Install(InstallFrame::Cancelling))
+    }
+
+    /// The [`StoreRequest::ToolInstallPlan`] path (MOD-179 D7–D9, D11).
+    ///
+    /// [`install_plan`](Self::install_plan)'s refusals in its order, for its reasons: no
+    /// installer; no writer that could record the re-probe the install ends with; no box row; the
+    /// claim held (a tool install writes `box_tool`, so it excludes the box probe exactly as an
+    /// agent install does); then the key, read off the seed this runtime holds. Nothing is
+    /// spawned before the last of them.
+    ///
+    /// The effective probe spec is read **in the task**, as the box probe reads it: the arm awaits
+    /// only `box_info()` (`R-NF-3`).
+    async fn tool_install_plan(
+        &mut self,
+        backend: &Backend,
+        replies: &mpsc::UnboundedSender<ReplyEnvelope>,
+        addr: ReplyAddr,
+        key: String,
+    ) -> Result<Served, StoreError> {
+        let config = self.install_config()?;
+        // Taken and dropped, for `install_plan`'s reason: planning writes nothing, the install
+        // it authorises does.
+        drop(recording_writer(backend)?);
+        registered_box(backend).await?;
+        self.claim_is_free()?;
+        let entry = self.tool_entry(&key)?;
+        let (env, _hardware) = self.probe_env()?;
+
+        let cancel = CancellationToken::new();
+        let frames = Frames::new(replies.clone(), addr);
+        let answer = frames.answer(install_failed);
+        let task = tokio::spawn(answering(
+            "tool install plan",
+            run_tool_plan(
+                ToolPlanArgs {
+                    config,
+                    backend: backend.clone(),
+                    key: key.clone(),
+                    entry,
+                    env,
+                    frames,
+                },
+                cancel.clone(),
+            ),
+            Some(answer),
+        ));
+        self.install = Some(LiveInstall {
+            subject: InstallSubject::Tool(key),
+            phase: LivePhase::Planning,
+            cancel,
+            task,
+        });
+        Ok(Served::Deferred)
+    }
+
+    /// The [`StoreRequest::ToolInstallConfirm`] path (MOD-179 D10, D11).
+    ///
+    /// [`tool_install_plan`](Self::tool_install_plan)'s refusals, the [`Writer`] **taken** as
+    /// [`install_confirm`](Self::install_confirm) takes it: the task records the box probe the
+    /// install ends with. The seed entry is the one this runtime reads now, not the one the plan
+    /// was built from; the run re-checks the plan against it (hazard H-16).
+    async fn tool_install_confirm(
+        &mut self,
+        backend: &Backend,
+        replies: &mpsc::UnboundedSender<ReplyEnvelope>,
+        addr: ReplyAddr,
+        plan: Box<ToolPlan>,
+    ) -> Result<Served, StoreError> {
+        let config = self.install_config()?;
+        let writer = recording_writer(backend)?;
+        let box_id = registered_box(backend).await?;
+        self.claim_is_free()?;
+        let entry = self.tool_entry(&plan.key)?;
+        let (env, hardware) = self.probe_env()?;
+
+        let key = plan.key.clone();
+        let cancel = CancellationToken::new();
+        let frames = Frames::new(replies.clone(), addr);
+        let answer = frames.answer(install_failed);
+        let task = tokio::spawn(answering(
+            "tool install",
+            run_tool_install(ToolInstallArgs {
+                config,
+                backend: backend.clone(),
+                plan,
+                entry,
+                writer,
+                box_id,
+                env,
+                hardware,
+                cancel: cancel.clone(),
+                frames,
+            }),
+            Some(answer),
+        ));
+        self.install = Some(LiveInstall {
+            subject: InstallSubject::Tool(key),
+            phase: LivePhase::Installing,
+            cancel,
+            task,
+        });
+        Ok(Served::Deferred)
     }
 
     /// The [`StoreRequest::AuthStart`] path (MOD-21 D18, D19).
@@ -2179,6 +2458,22 @@ impl AgentRuntime {
             .ok_or_else(|| StoreError::Backend("this runtime has no installer".to_owned()))
     }
 
+    /// The seed entry for `key`, or the pre-flight's own refusal naming it (MOD-179).
+    fn tool_entry(&self, key: &str) -> Result<ToolEntry, StoreError> {
+        let seed = self
+            .tool_seed
+            .as_deref()
+            .unwrap_or_else(|| htui_agent::install::tool::seed());
+        seed.tools.get(key).cloned().ok_or_else(|| {
+            StoreError::Backend(
+                PlanError::UnknownTool {
+                    key: key.to_owned(),
+                }
+                .to_string(),
+            )
+        })
+    }
+
     /// `Ok` when no box probe, install, probe, login or tool-paths write holds the claim (hazard
     /// H-10, MOD-21 D19, MOD-7 D27, MOD-66 D8).
     fn claim_is_free(&self) -> Result<(), StoreError> {
@@ -2198,8 +2493,8 @@ impl AgentRuntime {
         }
         if let Some(live) = &self.install {
             return Err(StoreError::Backend(format!(
-                "an install is already running for agent {}",
-                live.agent_id
+                "an install is already running for {}",
+                live.subject
             )));
         }
         // A probe writes `agent_box` for every enabled row, and an install's re-probe writes one of
@@ -3759,6 +4054,239 @@ async fn run_install(args: InstallArgs) {
                     }),
                 },
                 None => StoreReply::Install(InstallFrame::Done(Box::new(outcome))),
+            }
+        }
+        Err(InstallError::Cancelled) => StoreReply::Install(InstallFrame::Cancelled),
+        Err(InstallError::Network { message, manual }) => {
+            StoreReply::Install(InstallFrame::Failed {
+                message,
+                manual: Some(manual),
+            })
+        }
+        Err(err) => StoreReply::Install(InstallFrame::Failed {
+            message: err.to_string(),
+            manual: None,
+        }),
+    };
+    frames.reply(&addr, reply);
+}
+
+/// Everything the tool pre-flight task owns (MOD-179 D11).
+///
+/// A [`Backend`] clone, for [`BoxProbeArgs`]'s reason: the effective spec is read from the stored
+/// `box_probe_spec` in the task, not on the loop.
+struct ToolPlanArgs {
+    config: InstallConfig,
+    backend: Backend,
+    key: String,
+    entry: ToolEntry,
+    env: ProbeEnv,
+    frames: Frames,
+}
+
+impl core::fmt::Debug for ToolPlanArgs {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ToolPlanArgs")
+            .field("key", &self.key)
+            .field("env", &self.env)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Everything the tool install task owns (MOD-179 D11).
+///
+/// The [`Writer`] taken at spawn records the re-probe; the [`Backend`] clone only reads the
+/// stored spec, as [`BoxProbeArgs`]'s does.
+struct ToolInstallArgs {
+    config: InstallConfig,
+    backend: Backend,
+    plan: Box<ToolPlan>,
+    entry: ToolEntry,
+    writer: Writer,
+    box_id: BoxId,
+    env: ProbeEnv,
+    hardware: Arc<dyn HardwareSource>,
+    cancel: CancellationToken,
+    frames: Frames,
+}
+
+impl core::fmt::Debug for ToolInstallArgs {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ToolInstallArgs")
+            .field("writer", &self.writer.label())
+            .field("key", &self.plan.key)
+            .field("latest", &self.plan.latest)
+            .field("env", &self.env)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The box's effective probe spec, as [`run_box_probe`] computes it (MOD-179 D4): the seed under
+/// the stored `box_probe_spec` overlay.
+async fn effective_spec(backend: &Backend) -> Result<box_probe::spec::EffectiveSpec, StoreError> {
+    let settings = backend.app_settings().await?;
+    Ok(box_probe::spec::effective(
+        box_probe::spec::seed(),
+        settings.get(box_probe::spec::SETTING_KEY),
+    ))
+}
+
+/// The tool pre-flight, in its own task (MOD-179 D7–D9): the latest read and, on an archive
+/// route, one checksums `GET` and one `HEAD`.
+///
+/// [`run_plan`]'s three shapes of answer: a plan is a consent pane, a network failure carries
+/// the by-hand steps, and every other refusal is an ordinary request failure.
+async fn run_tool_plan(args: ToolPlanArgs, cancel: CancellationToken) {
+    let ToolPlanArgs {
+        config,
+        backend,
+        key,
+        entry,
+        env,
+        frames,
+    } = args;
+    let addr = frames.addr();
+
+    let installer = match Installer::new(config.clone()) {
+        Ok(installer) => installer,
+        Err(err) => {
+            frames.reply(
+                &addr,
+                StoreReply::Install(InstallFrame::Failed {
+                    message: err.to_string(),
+                    manual: None,
+                }),
+            );
+            return;
+        }
+    };
+    let spec = match effective_spec(&backend).await {
+        Ok(spec) => spec,
+        Err(err) => {
+            frames.reply(
+                &addr,
+                StoreReply::Failed {
+                    request: "tool_install_plan",
+                    message: err.to_string(),
+                },
+            );
+            return;
+        }
+    };
+    let env = config.apply_to(env);
+    let request = ToolPlanRequest {
+        key: &key,
+        entry: &entry,
+        spec: &spec,
+        env: &env,
+        now: Utc::now(),
+    };
+
+    let planned = tokio::select! {
+        // As in `run_plan`: the pre-flight's requests are bounded by the short client, and `x`
+        // during them is served by dropping the future.
+        () = cancel.cancelled() => {
+            frames.reply(&addr, StoreReply::Install(InstallFrame::Cancelled));
+            return;
+        }
+        planned = plan_tool_install(&installer, request) => planned,
+    };
+
+    let reply = match planned {
+        Ok(plan) => StoreReply::Install(InstallFrame::ToolPlan(Box::new(plan))),
+        Err(PlanError::Network { message, manual }) => StoreReply::Install(InstallFrame::Failed {
+            message,
+            manual: Some(manual),
+        }),
+        Err(err) => StoreReply::Failed {
+            request: "tool_install_plan",
+            message: err.to_string(),
+        },
+    };
+    frames.reply(&addr, reply);
+}
+
+/// The confirmed tool install, in its own task (MOD-179 D2, D4, D10).
+///
+/// **The box probe is recorded before the terminal frame**, on both arms of the outcome:
+/// `record_box_probe` replaces this box's tool set, so a read issued on
+/// [`InstallFrame::ToolDone`] lists the box as the re-probe found it. A record that fails is a
+/// failure of the install, as in [`run_install`]. The verdict is the probe's (`R-AGT-6`); this
+/// task sets no status.
+async fn run_tool_install(args: ToolInstallArgs) {
+    let ToolInstallArgs {
+        config,
+        backend,
+        plan,
+        entry,
+        writer,
+        box_id,
+        env,
+        hardware,
+        cancel,
+        frames,
+    } = args;
+    let addr = frames.addr();
+
+    let installer = match Installer::new(config.clone()) {
+        Ok(installer) => installer,
+        Err(err) => {
+            frames.reply(
+                &addr,
+                StoreReply::Install(InstallFrame::Failed {
+                    message: err.to_string(),
+                    manual: None,
+                }),
+            );
+            return;
+        }
+    };
+    let spec = match effective_spec(&backend).await {
+        Ok(spec) => spec,
+        Err(err) => {
+            frames.reply(
+                &addr,
+                StoreReply::Install(InstallFrame::Failed {
+                    message: err.to_string(),
+                    manual: None,
+                }),
+            );
+            return;
+        }
+    };
+    let env = config.apply_to(env);
+    let job = ToolJob {
+        plan: &plan,
+        entry: &entry,
+        box_id,
+        env: &env,
+        spec: &spec,
+        hardware: hardware.as_ref(),
+        htui_version: htui_store::HTUI_VERSION,
+        now: Utc::now(),
+    };
+    let mut progress = |frame: InstallProgress| {
+        frames.reply(
+            &addr,
+            StoreReply::Install(InstallFrame::Progress {
+                phase: frame.phase,
+                done: frame.done,
+                total: frame.total,
+            }),
+        );
+    };
+
+    let reply = match install_tool(&installer, job, &mut progress, &cancel).await {
+        Ok(outcome) => {
+            let probe = match &outcome {
+                ToolOutcome::Installed { probe, .. } | ToolOutcome::Failed { probe, .. } => probe,
+            };
+            match writer.record_box_probe(probe).await {
+                Ok(()) => StoreReply::Install(InstallFrame::ToolDone(Box::new(outcome))),
+                Err(err) => StoreReply::Install(InstallFrame::Failed {
+                    message: err.to_string(),
+                    manual: None,
+                }),
             }
         }
         Err(InstallError::Cancelled) => StoreReply::Install(InstallFrame::Cancelled),
@@ -5770,6 +6298,12 @@ pub(crate) mod tests {
     /// hazard H-5 is about, and the promoted file is executable only because the installer made it
     /// so.
     fn stored_zip(body: &[u8]) -> Vec<u8> {
+        stored_zip_named(INSTALL_TOOL, body)
+    }
+
+    /// [`stored_zip`] with its one entry at `entry` (MOD-179: a tool's archive names its own
+    /// command).
+    fn stored_zip_named(entry: &str, body: &[u8]) -> Vec<u8> {
         /// The CRC-32 (IEEE) of `bytes`, which is the one number a zip reader recomputes.
         fn crc32(bytes: &[u8]) -> u32 {
             let mut crc = 0xFFFF_FFFF_u32;
@@ -5786,7 +6320,7 @@ pub(crate) mod tests {
             !crc
         }
 
-        let name = INSTALL_TOOL.as_bytes();
+        let name = entry.as_bytes();
         let crc = crc32(body);
         let size = u32::try_from(body.len()).expect("the fixture archive is tiny");
         let name_len = u16::try_from(name.len()).expect("the entry name is short");
@@ -11907,6 +12441,1036 @@ pub(crate) mod tests {
         );
     }
 
+    // -----------------------------------------------------------------------------------------
+    // MOD-179 M1 T5: the tool install requests
+    //
+    // One made-up tool, `faketool`, from a test seed injected through `with_tool_seed`: the
+    // worker never learns which tools the compiled seed lists. The box probe spec is the seed's
+    // plus a stored overlay that makes `faketool` a presence-only tool, so the re-probe finds the
+    // unpacked file without executing anything this process just wrote (ETXTBSY), and no script
+    // is written at all. Real time throughout: the fixture is a real socket.
+    // -----------------------------------------------------------------------------------------
+
+    /// The tool seed key, probe key and command these cases install.
+    const TOOL_KEY: &str = "faketool";
+
+    /// The release version they install.
+    const TOOL_VERSION: &str = "1.2.3";
+
+    /// The release asset's name; a `.zip`, which [`stored_zip_named`] builds without a dependency.
+    const TOOL_ASSET: &str = "faketool-1.2.3-test.zip";
+
+    /// One `faketool` entry, from a GitHub-style release, through an archive for this platform.
+    fn test_tool_seed() -> ToolSeed {
+        serde_json::from_value(json!({
+            "tools": {
+                TOOL_KEY: {
+                    "probe": TOOL_KEY,
+                    "license": "MIT",
+                    "latest": { "kind": "github_release", "repo": "owner/faketool" },
+                    "sources": [{
+                        "kind": "archive",
+                        "assets": {
+                            htui_agent::probe::platform_key(): {
+                                "asset": TOOL_ASSET,
+                                "cmd": TOOL_KEY
+                            }
+                        },
+                        "checksums": "checksums.txt"
+                    }]
+                }
+            }
+        }))
+        .expect("the test seed deserialises")
+    }
+
+    /// The stored `box_probe_spec` overlay that adds `faketool` as a presence-only tool.
+    fn tool_probe_overlay() -> Value {
+        json!({ "tools": { TOOL_KEY: { "kind": "path", "names": [TOOL_KEY] } } })
+    }
+
+    /// The archive every passing case serves: `faketool` at its root, never executed.
+    fn tool_archive() -> Vec<u8> {
+        stored_zip_named(TOOL_KEY, b"#!/bin/sh\necho faketool\n")
+    }
+
+    /// Lowercase hex SHA-256, the checksums file's spelling.
+    fn sha256_hex(bytes: &[u8]) -> String {
+        use sha2::Digest as _;
+        sha2::Sha256::digest(bytes)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
+    }
+
+    /// Scripts the release, its checksums file and the asset, served as `asset`.
+    fn tool_release(fixture: &Fixture, asset: Route) {
+        let path = format!("/dl/{TOOL_ASSET}");
+        fixture.route(
+            "/repos/owner/faketool/releases/latest",
+            Route {
+                status: 200,
+                body: serde_json::to_vec(&json!({
+                    "tag_name": format!("v{TOOL_VERSION}"),
+                    "assets": [
+                        { "name": TOOL_ASSET, "browser_download_url": fixture.url(&path) },
+                        {
+                            "name": "checksums.txt",
+                            "browser_download_url": fixture.url("/dl/checksums.txt")
+                        },
+                    ],
+                }))
+                .expect("a JSON value serialises"),
+                ..Route::default()
+            },
+        );
+        fixture.route(
+            "/dl/checksums.txt",
+            Route {
+                status: 200,
+                body: format!("{}  {TOOL_ASSET}\n", sha256_hex(&asset.body)).into_bytes(),
+                ..Route::default()
+            },
+        );
+        fixture.route(&path, asset);
+    }
+
+    /// The demo world with the overlay stored, so the box probe runs `faketool`.
+    fn tool_store() -> MemStore {
+        let store = MemStore::demo();
+        store.set_app_setting(box_probe::spec::SETTING_KEY, tool_probe_overlay());
+        store
+    }
+
+    /// The install root of a tool case: `<tmp>/root`.
+    fn tool_root(tmp: &std::path::Path) -> std::path::PathBuf {
+        tmp.join("root")
+    }
+
+    /// A runtime that reads releases from `fixture`, installs under `<tmp>/root`, probes the fake
+    /// box under `tmp` and offers only [`test_tool_seed`]'s tool.
+    fn tool_runtime(
+        fixture: &Fixture,
+        tmp: &std::path::Path,
+        hardware: Arc<dyn HardwareSource>,
+    ) -> AgentRuntime {
+        let root = tool_root(tmp);
+        AgentRuntime::new(DriverFactory::new())
+            .with_installer(InstallConfig {
+                github_api_base: fixture.base(),
+                pypi_base: fixture.base(),
+                disk_override: Some(u64::MAX / 2),
+                ..InstallConfig::new(fixture.base(), Some(root))
+            })
+            .with_probe_env(fake_env(tmp), hardware)
+            .with_tool_seed(test_tool_seed())
+    }
+
+    /// A hand-built archive plan for [`TOOL_KEY`] under `root`, fetched from `url`: what a
+    /// `ToolInstallConfirm` carries.
+    pub(crate) fn demo_tool_plan(root: std::path::PathBuf, url: String) -> ToolPlan {
+        let tools = root.join(htui_agent::install::tool::TOOLS_DIR);
+        ToolPlan {
+            key: TOOL_KEY.to_owned(),
+            probe: TOOL_KEY.to_owned(),
+            action: htui_agent::install::tool::ToolAction::Install,
+            installed: None,
+            latest: TOOL_VERSION.to_owned(),
+            platform: htui_agent::probe::platform_key(),
+            route: htui_agent::install::tool::ToolRoute::Archive {
+                version: TOOL_VERSION.to_owned(),
+                url,
+                format: htui_agent::ArchiveFormat::Zip,
+                content_length: None,
+                sha256: None,
+                checksums_url: "http://127.0.0.1:1/checksums.txt".to_owned(),
+                cmd: TOOL_KEY.to_owned(),
+                install_dir: tools.join(TOOL_KEY).join(TOOL_VERSION),
+                bin_dir: tools.join(htui_agent::install::tool::BIN_DIR),
+                root,
+                existing_versions: Vec::new(),
+                available_bytes: None,
+                need_bytes: None,
+                recorded: None,
+            },
+            license: None,
+            license_url: None,
+            consent: None,
+            planned_at: Utc::now(),
+        }
+    }
+
+    /// The next reply, inside `limit`.
+    async fn next_reply(
+        rx: &mut mpsc::UnboundedReceiver<ReplyEnvelope>,
+        limit: Duration,
+    ) -> ReplyEnvelope {
+        tokio::time::timeout(limit, rx.recv())
+            .await
+            .expect("the worker answers in time")
+            .expect("the reply channel is open")
+    }
+
+    /// Serves a `ToolInstallPlan` at `seq` and returns the plan its one frame carries.
+    async fn tool_plan_through(
+        runtime: &mut AgentRuntime,
+        backend: &Backend,
+        tx: &mpsc::UnboundedSender<ReplyEnvelope>,
+        rx: &mut mpsc::UnboundedReceiver<ReplyEnvelope>,
+        seq: Seq,
+    ) -> ToolPlan {
+        let served = runtime
+            .serve(
+                backend,
+                tx,
+                &envelope(
+                    seq,
+                    StoreRequest::ToolInstallPlan {
+                        key: TOOL_KEY.to_owned(),
+                    },
+                ),
+            )
+            .await;
+        assert!(
+            matches!(served, Served::Deferred),
+            "the pre-flight answers from its own task: {served:?}"
+        );
+        let reply = next_reply(rx, Duration::from_secs(30)).await;
+        assert_eq!(reply.seq, seq, "the plan answers its own request");
+        match reply.reply {
+            StoreReply::Install(InstallFrame::ToolPlan(plan)) => *plan,
+            other => panic!("a tool pre-flight answers with a tool plan: {other:?}"),
+        }
+    }
+
+    /// Waits for the pre-flight's task to end after its frame, so the confirm finds the claim
+    /// free rather than racing the task's last instructions.
+    async fn plan_task_ends(runtime: &AgentRuntime) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while runtime.install_running() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the pre-flight task ends after its frame");
+    }
+
+    /// Hardware that answers only once the test opens the gate: a box probe that provably holds
+    /// its claim for as long as a case needs, with no script and no sleep.
+    #[derive(Debug)]
+    struct GatedHardware {
+        gate: Arc<tokio::sync::Notify>,
+    }
+
+    impl HardwareSource for GatedHardware {
+        fn read<'a>(&'a self, _env: &'a ProbeEnv) -> box_probe::hardware::HardwareFuture<'a> {
+            Box::pin(async move {
+                self.gate.notified().await;
+                box_probe::hardware::Hardware {
+                    os_version: "Test OS 1".to_owned(),
+                    cpu: "Test CPU".to_owned(),
+                    ram_mb: Some(2048),
+                    display_vendors: Vec::new(),
+                }
+            })
+        }
+    }
+
+    /// MOD-179 D11: a tool pre-flight is one request answered once, with the plan, at its own
+    /// address, under the install claim.
+    #[tokio::test]
+    async fn a_tool_plan_answers_one_tool_plan_frame() {
+        let fixture = Fixture::start().await;
+        let archive = tool_archive();
+        tool_release(
+            &fixture,
+            Route {
+                status: 200,
+                body: archive.clone(),
+                ..Route::default()
+            },
+        );
+        let tmp = tempfile::tempdir().expect("a temporary box");
+        let backend = Backend::memory(tool_store());
+        let mut runtime = tool_runtime(&fixture, tmp.path(), fake_hardware());
+        let (tx, mut rx) = mpsc::unbounded_channel();
+
+        let plan = tool_plan_through(&mut runtime, &backend, &tx, &mut rx, 1).await;
+
+        assert_eq!(plan.key, TOOL_KEY);
+        assert_eq!(plan.probe, TOOL_KEY);
+        assert_eq!(plan.latest, TOOL_VERSION);
+        assert_eq!(plan.installed, None, "the box has no faketool yet");
+        let htui_agent::install::tool::ToolRoute::Archive {
+            version,
+            sha256,
+            root,
+            ..
+        } = &plan.route
+        else {
+            panic!(
+                "the test seed's only source is an archive: {:?}",
+                plan.route
+            );
+        };
+        assert_eq!(version, TOOL_VERSION);
+        assert_eq!(sha256.as_deref(), Some(sha256_hex(&archive).as_str()));
+        assert_eq!(root, &tool_root(tmp.path()));
+        assert_eq!(
+            fixture.lines(),
+            vec![
+                "GET /repos/owner/faketool/releases/latest".to_owned(),
+                "GET /dl/checksums.txt".to_owned(),
+                format!("HEAD /dl/{TOOL_ASSET}"),
+            ],
+            "one release read, one checksums read, one HEAD and no asset byte"
+        );
+
+        runtime.finish_background(Duration::from_secs(5)).await;
+        assert!(rx.try_recv().is_err(), "a pre-flight answers exactly once");
+        assert!(!runtime.install_running(), "the claim ends with the task");
+    }
+
+    /// MOD-179: a key the seed does not list is refused with the pre-flight's own sentence, naming
+    /// the key, before anything is spawned or requested.
+    #[tokio::test]
+    async fn an_unknown_tool_key_is_refused_by_name() {
+        let fixture = Fixture::start().await;
+        let tmp = tempfile::tempdir().expect("a temporary box");
+        let backend = Backend::memory(tool_store());
+        let mut runtime = tool_runtime(&fixture, tmp.path(), fake_hardware());
+        let (tx, _rx) = mpsc::unbounded_channel();
+
+        for request in [
+            StoreRequest::ToolInstallPlan {
+                key: "no-such-tool".to_owned(),
+            },
+            StoreRequest::ToolInstallConfirm {
+                plan: Box::new(ToolPlan {
+                    key: "no-such-tool".to_owned(),
+                    ..demo_tool_plan(tool_root(tmp.path()), fixture.url("/dl/x.zip"))
+                }),
+            },
+        ] {
+            let name = request.name();
+            let served = runtime.serve(&backend, &tx, &envelope(1, request)).await;
+            match served {
+                Served::Reply(StoreReply::Failed { request, message }) => {
+                    assert_eq!(request, name);
+                    assert!(
+                        message.contains("no tool `no-such-tool`"),
+                        "the refusal names the key: {message}"
+                    );
+                }
+                other => panic!("an unknown key is refused, not planned: {other:?}"),
+            }
+        }
+        assert!(!runtime.install_running());
+        assert_eq!(runtime.background_len(), 0);
+        assert!(
+            fixture.lines().is_empty(),
+            "and nothing was asked of the network: {:?}",
+            fixture.lines()
+        );
+    }
+
+    /// MOD-179 D4, D11: one confirm, many frames at its own `seq`, and the whole re-probe
+    /// recorded **before** `ToolDone`, so the box lists the tool the moment the frame arrives.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_tool_confirm_streams_progress_then_done_and_the_box_lists_the_tool() {
+        let fixture = Fixture::start().await;
+        tool_release(
+            &fixture,
+            Route {
+                status: 200,
+                body: tool_archive(),
+                ..Route::default()
+            },
+        );
+        let tmp = tempfile::tempdir().expect("a temporary box");
+        let store = tool_store();
+        let backend = Backend::memory(store.clone());
+        let mut runtime = tool_runtime(&fixture, tmp.path(), fake_hardware());
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let before = this_box_record(&store).await;
+        assert!(before.tools.iter().all(|tool| tool.name != TOOL_KEY));
+
+        let plan = tool_plan_through(&mut runtime, &backend, &tx, &mut rx, 1).await;
+        plan_task_ends(&runtime).await;
+        let served = runtime
+            .serve(
+                &backend,
+                &tx,
+                &envelope(
+                    2,
+                    StoreRequest::ToolInstallConfirm {
+                        plan: Box::new(plan),
+                    },
+                ),
+            )
+            .await;
+        assert!(
+            matches!(served, Served::Deferred),
+            "the install answers from its own task: {served:?}"
+        );
+        assert!(runtime.install_running(), "installing holds the claim");
+
+        let mut frames = Vec::new();
+        let outcome = loop {
+            let reply = next_reply(&mut rx, Duration::from_secs(60)).await;
+            assert_eq!(
+                reply.seq, 2,
+                "every frame carries the confirm's seq: {:?}",
+                reply.reply
+            );
+            match reply.reply {
+                StoreReply::Install(InstallFrame::ToolDone(outcome)) => break outcome,
+                StoreReply::Install(frame @ InstallFrame::Progress { .. }) => frames.push(frame),
+                other => panic!("a tool install answers with progress then done: {other:?}"),
+            }
+        };
+        assert!(!frames.is_empty(), "the stream says where it got to");
+
+        // Read before the task is joined: what a box read issued on `ToolDone` sees.
+        let after = this_box_record(&store).await;
+        assert!(
+            after.tools.iter().any(|tool| tool.name == TOOL_KEY),
+            "the re-probe was recorded before the terminal frame: {:?}",
+            after.tools
+        );
+        match *outcome {
+            ToolOutcome::Installed { key, probe, .. } => {
+                assert_eq!(key, TOOL_KEY);
+                assert!(probe.tools.iter().any(|tool| tool.name == TOOL_KEY));
+            }
+            other @ ToolOutcome::Failed { .. } => {
+                panic!("the box probe finds the linked tool: {other:?}")
+            }
+        }
+        assert!(
+            htui_agent::install::tool::bin_dir(&tool_root(tmp.path()))
+                .join(TOOL_KEY)
+                .exists(),
+            "the tool is linked from <root>/tools/bin"
+        );
+
+        runtime.finish_background(Duration::from_secs(5)).await;
+        assert!(!runtime.install_running(), "the claim ends with the task");
+    }
+
+    /// MOD-179 D11: a tool install and a box probe both write `box_tool`, so each refuses while
+    /// the other holds the claim, in both directions.
+    #[tokio::test]
+    async fn a_tool_install_and_a_box_probe_exclude_each_other() {
+        // A tool pre-flight holds the claim: the release read never answers inside this case.
+        let fixture = Fixture::start().await;
+        fixture.route(
+            "/repos/owner/faketool/releases/latest",
+            Route {
+                status: 200,
+                delay: Duration::from_secs(30),
+                ..Route::default()
+            },
+        );
+        let tmp = tempfile::tempdir().expect("a temporary box");
+        let backend = Backend::memory(tool_store());
+        let mut runtime = tool_runtime(&fixture, tmp.path(), fake_hardware());
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let served = runtime
+            .serve(
+                &backend,
+                &tx,
+                &envelope(
+                    1,
+                    StoreRequest::ToolInstallPlan {
+                        key: TOOL_KEY.to_owned(),
+                    },
+                ),
+            )
+            .await;
+        assert!(matches!(served, Served::Deferred), "{served:?}");
+        assert!(runtime.install_running());
+        let refused = runtime
+            .serve(&backend, &tx, &envelope(2, StoreRequest::ProbeBox))
+            .await;
+        match refused {
+            Served::Reply(StoreReply::Failed { request, message }) => {
+                assert_eq!(request, StoreRequest::ProbeBox.name());
+                assert!(
+                    message.ends_with(&format!(
+                        "an install is already running for tool `{TOOL_KEY}`"
+                    )),
+                    "the refusal names the tool holding the claim: {message}"
+                );
+            }
+            other => panic!("a box probe is refused while a tool install runs: {other:?}"),
+        }
+        assert!(!runtime.box_probe_running());
+        runtime.shutdown(Duration::ZERO).await;
+
+        // A box probe holds the claim: its hardware read waits on the gate.
+        let fixture = Fixture::start().await;
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let tmp = tempfile::tempdir().expect("a temporary box");
+        let mut runtime = tool_runtime(
+            &fixture,
+            tmp.path(),
+            Arc::new(GatedHardware {
+                gate: Arc::clone(&gate),
+            }),
+        );
+        let served = runtime
+            .serve(&backend, &tx, &envelope(3, StoreRequest::ProbeBox))
+            .await;
+        assert!(matches!(served, Served::Deferred), "{served:?}");
+        assert!(runtime.box_probe_running());
+        let refused = runtime
+            .serve(
+                &backend,
+                &tx,
+                &envelope(
+                    4,
+                    StoreRequest::ToolInstallPlan {
+                        key: TOOL_KEY.to_owned(),
+                    },
+                ),
+            )
+            .await;
+        match refused {
+            Served::Reply(StoreReply::Failed { request, message }) => {
+                assert_eq!(request, "tool_install_plan");
+                assert!(message.ends_with(BOX_PROBE_RUNNING), "{message}");
+            }
+            other => panic!("a tool install is refused while a box probe runs: {other:?}"),
+        }
+        assert!(!runtime.install_running());
+        assert!(
+            fixture.lines().is_empty(),
+            "the refusal came before the network: {:?}",
+            fixture.lines()
+        );
+        gate.notify_one();
+        runtime.finish_background(Duration::from_secs(10)).await;
+    }
+
+    /// MOD-179 D11: `InstallCancel` stops a tool install through the shared claim: answered
+    /// `Cancelling` at once, and the install's own stream ends `Cancelled` with nothing promoted
+    /// and nothing recorded.
+    ///
+    /// The cancel is served only once a `Downloading` frame says bytes have arrived (R1b): served
+    /// any earlier it would trip the token before the task was first polled, and the case would
+    /// prove a cancel of an install that never started rather than one mid-stream.
+    #[tokio::test]
+    async fn install_cancel_stops_a_tool_install() {
+        let fixture = Fixture::start().await;
+        // Half the body, then a pause: the download is mid-stream when the token trips.
+        tool_release(
+            &fixture,
+            Route {
+                status: 200,
+                body: tool_archive(),
+                chunk_delay: Duration::from_secs(30),
+                ..Route::default()
+            },
+        );
+        let tmp = tempfile::tempdir().expect("a temporary box");
+        let store = tool_store();
+        let backend = Backend::memory(store.clone());
+        let mut runtime = tool_runtime(&fixture, tmp.path(), fake_hardware());
+        // Every chunk is a frame: the half that has arrived is said at once, not 250 ms later.
+        runtime
+            .installer
+            .as_mut()
+            .expect("the tool runtime installs")
+            .progress_every = Duration::ZERO;
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let before = this_box_record(&store).await;
+
+        let plan = tool_plan_through(&mut runtime, &backend, &tx, &mut rx, 1).await;
+        plan_task_ends(&runtime).await;
+        let served = runtime
+            .serve(
+                &backend,
+                &tx,
+                &envelope(
+                    2,
+                    StoreRequest::ToolInstallConfirm {
+                        plan: Box::new(plan),
+                    },
+                ),
+            )
+            .await;
+        assert!(matches!(served, Served::Deferred), "{served:?}");
+
+        // Mid-stream: the first half of the body has arrived and the second is 30 s away.
+        loop {
+            let reply = next_reply(&mut rx, Duration::from_secs(20)).await;
+            assert_eq!(reply.seq, 2, "the stream keeps its own address: {reply:?}");
+            match reply.reply {
+                StoreReply::Install(InstallFrame::Progress {
+                    phase: htui_agent::InstallPhase::Downloading,
+                    done,
+                    ..
+                }) if done > 0 => break,
+                StoreReply::Install(InstallFrame::Progress { .. }) => {}
+                other => panic!("the download is under way before the cancel: {other:?}"),
+            }
+        }
+        let cancelled = runtime
+            .serve(&backend, &tx, &envelope(3, StoreRequest::InstallCancel))
+            .await;
+        assert!(
+            matches!(
+                cancelled,
+                Served::Reply(StoreReply::Install(InstallFrame::Cancelling))
+            ),
+            "the shared cancel is answered at once: {cancelled:?}"
+        );
+
+        let last = loop {
+            let reply = next_reply(&mut rx, Duration::from_secs(30)).await;
+            assert_eq!(reply.seq, 2, "the stream keeps its own address: {reply:?}");
+            if !matches!(
+                reply.reply,
+                StoreReply::Install(InstallFrame::Progress { .. })
+            ) {
+                break reply.reply;
+            }
+        };
+        assert!(
+            matches!(last, StoreReply::Install(InstallFrame::Cancelled)),
+            "the task ends its own stream: {last:?}"
+        );
+        assert!(
+            !htui_agent::install::tool::layout(&tool_root(tmp.path()))
+                .version_dir(TOOL_KEY, TOOL_VERSION)
+                .exists(),
+            "a cancelled install promotes nothing"
+        );
+        let after = this_box_record(&store).await;
+        assert_eq!(
+            after.tools, before.tools,
+            "and records no probe: there is nothing new to describe"
+        );
+
+        runtime.finish_background(Duration::from_secs(5)).await;
+        assert!(!runtime.install_running());
+    }
+
+    /// Serves a `ToolInstallConfirm` for `plan` at `seq` and collects its stream to `ToolDone`,
+    /// reading this box's record the moment that frame lands, before the task is joined.
+    async fn tool_confirm_to_done(
+        runtime: &mut AgentRuntime,
+        backend: &Backend,
+        tx: &mpsc::UnboundedSender<ReplyEnvelope>,
+        rx: &mut mpsc::UnboundedReceiver<ReplyEnvelope>,
+        store: &MemStore,
+        (seq, plan): (Seq, ToolPlan),
+    ) -> (ToolOutcome, htui_core::model::BoxRecord) {
+        let served = runtime
+            .serve(
+                backend,
+                tx,
+                &envelope(
+                    seq,
+                    StoreRequest::ToolInstallConfirm {
+                        plan: Box::new(plan),
+                    },
+                ),
+            )
+            .await;
+        assert!(matches!(served, Served::Deferred), "{served:?}");
+        loop {
+            let reply = next_reply(rx, Duration::from_secs(60)).await;
+            assert_eq!(
+                reply.seq, seq,
+                "only the install answers: {:?}",
+                reply.reply
+            );
+            match reply.reply {
+                StoreReply::Install(InstallFrame::ToolDone(outcome)) => {
+                    return (*outcome, this_box_record(store).await);
+                }
+                StoreReply::Install(InstallFrame::Progress { .. }) => {}
+                other => panic!("a tool install answers with progress then done: {other:?}"),
+            }
+        }
+    }
+
+    /// `(name, version, path)` of every tool, by name: what a recorded probe and a box record
+    /// share.
+    fn tool_rows<'a>(
+        rows: impl Iterator<Item = (&'a str, &'a str, &'a str)>,
+    ) -> Vec<(&'a str, &'a str, &'a str)> {
+        let mut rows: Vec<_> = rows.collect();
+        rows.sort_unstable();
+        rows
+    }
+
+    /// MOD-179 D4 (R1b coverage): a route that ran but whose box probe cannot see the tool — the
+    /// stored overlay no longer lists its probe key when the install runs — ends
+    /// `ToolOutcome::Failed`, and the whole
+    /// re-probe is still recorded **before** `ToolDone`: the box's tool set is the probe's, not
+    /// the one it had.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_tool_the_probe_cannot_see_fails_and_still_replaces_the_box_tools() {
+        let fixture = Fixture::start().await;
+        tool_release(
+            &fixture,
+            Route {
+                status: 200,
+                body: tool_archive(),
+                ..Route::default()
+            },
+        );
+        let tmp = tempfile::tempdir().expect("a temporary box");
+        let store = tool_store();
+        let backend = Backend::memory(store.clone());
+        let mut runtime = tool_runtime(&fixture, tmp.path(), fake_hardware());
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let before = this_box_record(&store).await;
+        assert!(
+            !before.tools.is_empty(),
+            "the demo box lists tools the fake env does not have"
+        );
+
+        let plan = tool_plan_through(&mut runtime, &backend, &tx, &mut rx, 1).await;
+        plan_task_ends(&runtime).await;
+        // The overlay goes between the plan and the confirm: the pre-flight refuses a key the
+        // spec does not run, and the install reads the spec it probes with afresh.
+        store.set_app_setting(box_probe::spec::SETTING_KEY, json!({}));
+        let (outcome, after) =
+            tool_confirm_to_done(&mut runtime, &backend, &tx, &mut rx, &store, (2, plan)).await;
+
+        let ToolOutcome::Failed { key, probe, .. } = outcome else {
+            panic!("a probe without the key cannot find the tool: {outcome:?}");
+        };
+        assert_eq!(key, TOOL_KEY);
+        assert!(probe.tools.iter().all(|tool| tool.name != TOOL_KEY));
+        assert_eq!(
+            tool_rows(after.tools.iter().map(|tool| (
+                tool.name.as_str(),
+                tool.version.as_str(),
+                tool.path.as_str()
+            ))),
+            tool_rows(probe.tools.iter().map(|tool| (
+                tool.name.as_str(),
+                tool.version.as_str(),
+                tool.path.as_str()
+            ))),
+            "the box's tools are the re-probe's, replaced before the terminal frame"
+        );
+        assert_ne!(after.tools, before.tools, "and not the ones it had");
+
+        runtime.finish_background(Duration::from_secs(5)).await;
+        assert!(!runtime.install_running());
+    }
+
+    /// MOD-179 D4 (R1b coverage): a re-probe the writer refuses to record is the install's
+    /// failure, with no manual steps — there is nothing to do by hand about a row that did not
+    /// land — and never a `ToolDone` the box does not agree with. The task is driven directly,
+    /// with a writer over a store that has no box row, which is the one way to make
+    /// `record_box_probe` refuse after every pre-spawn check has passed.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_re_probe_the_writer_refuses_fails_the_tool_install() {
+        let fixture = Fixture::start().await;
+        tool_release(
+            &fixture,
+            Route {
+                status: 200,
+                body: tool_archive(),
+                ..Route::default()
+            },
+        );
+        let tmp = tempfile::tempdir().expect("a temporary box");
+        let store = tool_store();
+        let backend = Backend::memory(store.clone());
+        let mut runtime = tool_runtime(&fixture, tmp.path(), fake_hardware());
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let before = this_box_record(&store).await;
+        let plan = tool_plan_through(&mut runtime, &backend, &tx, &mut rx, 1).await;
+        plan_task_ends(&runtime).await;
+
+        run_tool_install(ToolInstallArgs {
+            config: runtime.install_config().expect("the tool runtime installs"),
+            backend: backend.clone(),
+            entry: runtime
+                .tool_entry(&plan.key)
+                .expect("the seed lists the key"),
+            plan: Box::new(plan),
+            writer: Writer::Memory(MemStore::new()),
+            box_id: ids::BOX,
+            env: fake_env(tmp.path()),
+            hardware: fake_hardware(),
+            cancel: CancellationToken::new(),
+            frames: Frames::new(
+                tx.clone(),
+                ReplyAddr {
+                    seq: 2,
+                    origin: Origin::App,
+                },
+            ),
+        })
+        .await;
+
+        let last = sent(&mut rx)
+            .into_iter()
+            .map(|reply| {
+                assert_eq!(reply.seq, 2, "{reply:?}");
+                reply.reply
+            })
+            .rfind(|reply| !matches!(reply, StoreReply::Install(InstallFrame::Progress { .. })))
+            .expect("the install ends its stream");
+        match last {
+            StoreReply::Install(InstallFrame::Failed {
+                message,
+                manual: None,
+            }) => assert!(
+                message.contains("box"),
+                "the refusal names the row: {message}"
+            ),
+            other => panic!("an unrecorded re-probe fails the install: {other:?}"),
+        }
+        assert_eq!(this_box_record(&store).await.tools, before.tools);
+    }
+
+    /// MOD-179 D11 (R1b coverage): while a tool pre-flight holds the claim, an agent's
+    /// `InstallPlan` is refused with the whole sentence naming the tool that holds it.
+    #[tokio::test]
+    async fn an_agent_install_plan_is_refused_while_a_tool_pre_flight_holds_the_claim() {
+        // The release read never answers inside this case.
+        let fixture = Fixture::start().await;
+        fixture.route(
+            "/repos/owner/faketool/releases/latest",
+            Route {
+                status: 200,
+                delay: Duration::from_secs(30),
+                ..Route::default()
+            },
+        );
+        let tmp = tempfile::tempdir().expect("a temporary box");
+        let backend = Backend::memory(tool_store());
+        let mut runtime = tool_runtime(&fixture, tmp.path(), fake_hardware());
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let served = runtime
+            .serve(
+                &backend,
+                &tx,
+                &envelope(
+                    1,
+                    StoreRequest::ToolInstallPlan {
+                        key: TOOL_KEY.to_owned(),
+                    },
+                ),
+            )
+            .await;
+        assert!(matches!(served, Served::Deferred), "{served:?}");
+
+        let refused = runtime
+            .serve(
+                &backend,
+                &tx,
+                &envelope(
+                    2,
+                    StoreRequest::InstallPlan {
+                        agent_id: AgentId::new(),
+                    },
+                ),
+            )
+            .await;
+        match refused {
+            Served::Reply(StoreReply::Failed { request, message }) => {
+                assert_eq!(request, "install_plan");
+                assert!(
+                    message.ends_with(&format!(
+                        "an install is already running for tool `{TOOL_KEY}`"
+                    )),
+                    "the refusal names the tool holding the claim: {message}"
+                );
+            }
+            other => panic!("an agent pre-flight is refused while a tool's runs: {other:?}"),
+        }
+        runtime.shutdown(Duration::ZERO).await;
+    }
+
+    /// MOD-179 M1 R1b: a registration that finds a tool install holding the claim is deferred,
+    /// not skipped, and runs — agent probe included — once the install has ended. The install
+    /// stamps the box with its own probe, so a deferred probe that still decided by the stamp
+    /// would send nothing; this one reports.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_registration_a_tool_install_defers_runs_after_the_install() {
+        let fixture = Fixture::start().await;
+        tool_release(
+            &fixture,
+            Route {
+                status: 200,
+                body: tool_archive(),
+                ..Route::default()
+            },
+        );
+        let tmp = tempfile::tempdir().expect("a temporary box");
+        let store = tool_store();
+        let backend = Backend::memory(store.clone());
+        let mut runtime =
+            tool_runtime(&fixture, tmp.path(), fake_hardware()).with_registration_probe();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let plan = tool_plan_through(&mut runtime, &backend, &tx, &mut rx, 1).await;
+        plan_task_ends(&runtime).await;
+        let served = runtime
+            .serve(
+                &backend,
+                &tx,
+                &envelope(
+                    2,
+                    StoreRequest::ToolInstallConfirm {
+                        plan: Box::new(plan),
+                    },
+                ),
+            )
+            .await;
+        assert!(matches!(served, Served::Deferred), "{served:?}");
+
+        runtime.on_online(&backend, &tx);
+        assert!(
+            !runtime.box_probe_running(),
+            "the tool install holds the claim"
+        );
+        loop {
+            let reply = next_reply(&mut rx, Duration::from_secs(60)).await;
+            assert_eq!(reply.seq, 2, "nothing else answers yet: {:?}", reply.reply);
+            match reply.reply {
+                StoreReply::Install(InstallFrame::ToolDone(_)) => break,
+                StoreReply::Install(InstallFrame::Progress { .. }) => {}
+                other => panic!("a tool install answers with progress then done: {other:?}"),
+            }
+        }
+        plan_task_ends(&runtime).await;
+        assert!(
+            this_box_record(&store).await.row.last_probed_at.is_some(),
+            "the install stamped the box"
+        );
+
+        // The next request the runtime answers finds the claim free and starts the probe.
+        let _ = runtime
+            .serve(&backend, &tx, &envelope(3, StoreRequest::InstallCancel))
+            .await;
+        assert!(
+            runtime.box_probe.is_some(),
+            "the deferred registration probe starts once the claim is free"
+        );
+        runtime.finish_background(Duration::from_secs(10)).await;
+        let report = the_report(&sent(&mut rx));
+        assert_eq!(report.box_failed, None, "{report:?}");
+        assert_eq!(
+            report.agents_failed, None,
+            "the agent probe ran: {report:?}"
+        );
+    }
+
+    /// MOD-179 M1 R1b (review low): an `Online` swap after the tool install ended, before any
+    /// request, keeps the deferred probe's `decide: false`, so the agent probe still runs.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_swap_after_a_tool_install_keeps_the_deferred_registration_undecided() {
+        let fixture = Fixture::start().await;
+        tool_release(
+            &fixture,
+            Route {
+                status: 200,
+                body: tool_archive(),
+                ..Route::default()
+            },
+        );
+        let tmp = tempfile::tempdir().expect("a temporary box");
+        let store = tool_store();
+        let backend = Backend::memory(store.clone());
+        let mut runtime =
+            tool_runtime(&fixture, tmp.path(), fake_hardware()).with_registration_probe();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let plan = tool_plan_through(&mut runtime, &backend, &tx, &mut rx, 1).await;
+        plan_task_ends(&runtime).await;
+        let served = runtime
+            .serve(
+                &backend,
+                &tx,
+                &envelope(
+                    2,
+                    StoreRequest::ToolInstallConfirm {
+                        plan: Box::new(plan),
+                    },
+                ),
+            )
+            .await;
+        assert!(matches!(served, Served::Deferred), "{served:?}");
+
+        runtime.on_online(&backend, &tx);
+        assert!(
+            !runtime.box_probe_running(),
+            "the tool install holds the claim"
+        );
+        loop {
+            let reply = next_reply(&mut rx, Duration::from_secs(60)).await;
+            assert_eq!(reply.seq, 2, "nothing else answers yet: {:?}", reply.reply);
+            match reply.reply {
+                StoreReply::Install(InstallFrame::ToolDone(_)) => break,
+                StoreReply::Install(InstallFrame::Progress { .. }) => {}
+                other => panic!("a tool install answers with progress then done: {other:?}"),
+            }
+        }
+        plan_task_ends(&runtime).await;
+        assert!(
+            this_box_record(&store).await.row.last_probed_at.is_some(),
+            "the install stamped the box"
+        );
+
+        // A swap lands before any request: it must not decide over the box the install stamped.
+        runtime.on_online(&backend, &tx);
+        assert!(
+            runtime.box_probe.is_some(),
+            "the swap starts the registration probe once the claim is free"
+        );
+        runtime.finish_background(Duration::from_secs(10)).await;
+        let report = the_report(&sent(&mut rx));
+        assert_eq!(report.box_failed, None, "{report:?}");
+        assert_eq!(
+            report.agents_failed, None,
+            "the agent probe ran: {report:?}"
+        );
+    }
+
+    /// MOD-179 M1 R1b: a registration deferred by a held claim starts when
+    /// [`finish_background`](AgentRuntime::finish_background) has awaited the holder, and is
+    /// awaited with it. Not a tool install here, so it still decides by the box's stamp — and
+    /// the box was never probed.
+    #[tokio::test]
+    async fn a_deferred_registration_runs_when_finish_background_frees_the_claim() {
+        let tmp = tempfile::tempdir().expect("temp box");
+        let store = never_probed().await;
+        let backend = Backend::memory(store.clone());
+        let mut runtime = box_runtime(tmp.path());
+        let (tx, mut rx) = mpsc::unbounded_channel();
+
+        // Not polled yet, so not finished: it holds the claim through `on_online`'s sweep.
+        runtime
+            .background
+            .push(Background::writing(tokio::spawn(async {})));
+        runtime.on_online(&backend, &tx);
+        assert!(
+            !runtime.box_probe_running(),
+            "the writing task holds the claim"
+        );
+        assert!(sent(&mut rx).is_empty(), "a deferred probe says nothing");
+
+        runtime.finish_background(Duration::from_secs(10)).await;
+        assert!(this_box_record(&store).await.row.last_probed_at.is_some());
+        let report = the_report(&sent(&mut rx));
+        assert_eq!(report.box_failed, None, "{report:?}");
+    }
+
     /// A policy rule answers stages 1–2 of ANA-4 §4.3 without ever reaching the user.
     #[tokio::test]
     async fn a_policy_rule_answers_a_permission_request_and_records_it() {
@@ -14833,8 +16397,8 @@ done
         assert!(this_box_record(&store).await.row.last_probed_at.is_some());
     }
 
-    /// R-12: a claim held elsewhere skips the registration probe until the next swap, and says
-    /// nothing: no box probe starts and no reply is sent.
+    /// R-12: a claim held elsewhere defers the registration probe until the claim is free, and
+    /// says nothing: no box probe starts and no reply is sent (MOD-179 M1 R1b).
     #[tokio::test]
     async fn a_held_claim_skips_the_registration_probe_without_a_reply() {
         let tmp = tempfile::tempdir().expect("temp box");

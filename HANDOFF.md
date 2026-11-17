@@ -800,7 +800,9 @@ items it follows are done.
   in-app setup: generate an SSH key and show its public half, or store an HTTPS token in the OS
   keyring for git to use (a credential helper), never in a file. MOD-134 (from ANA-34) reuses the
   helper for push and forge credentials. Not blocked. **ANA-39 input (2026-11-17, `docs/ANA-39.md` §7.4):** add
-  `uv` and `pipx` to (1)'s managers; MOD-179 installs the code-context tools through them.
+  `uv` and `pipx` to (1)'s managers; MOD-179 installs the code-context tools through them. **MOD-179 M1
+  (2026-11-17):** the box-probe seed now has `brew`, `scoop`, `mise` and `pipx` (`uv` was there), so (1)'s
+  managers are done; runtimes, disk and reachability remain.
 - [ ] **MOD-109 - Settings and configuration surfaces** (from the 2026-10-15 requirements review).
   `R-TUI-10`, `R-TUI-8`, `R-STO-1`, `R-STO-3`, `R-STO-5`, `R-SEC-2`, `R-AGT-5`, `R-ID-5`, `R-MCP-3`.
   Five settled changes, landable as separate milestones:
@@ -1047,6 +1049,10 @@ items it follows are done.
   `search_symbols`, …, 145 tools; list in `.claude/plans/mod-181.probes/T3-results.md`), not `read`/`search`, so
   the row's expected names follow the preset. A configured LLM provider (daemon env or config, or a repo's
   `.gortex.yaml`) turns on `ask` and `search_symbols`' assist mode: surface it in the probe status.
+  **MOD-179 M1 (2026-11-17):** a bundle part names its install entry by key in
+  `crates/htui-agent/src/install/tool/tools.json` (`gortex`, `serena`, `graphify`, `headroom`); the four probe
+  seed entries exist (presence only for `serena` and `headroom`); a tool htui installed from an archive is on the
+  box probe's `PATH` only, so a binding uses `box_tool.path`.
 - [ ] **MOD-129 - Hooks, sub-agents and mods as run resources; plugin import into parts** (from ANA-40, §8 P5, P6).
   `R-SKL-4`, `R-TUI-7`, `R-ID-5`, `R-ID-4`. Capability flags on the agent registry row, per-run materialisation
   in an htui-owned location or by launch arguments (never into a managed repository), skip-and-record on mismatch;
@@ -1108,6 +1114,18 @@ items it follows are done.
   re-probe with the box probe; digest, licence line (Serena: GPL-3.0-or-later) and consent manifest reused. Never
   runs a vendor's own setup command (`gortex install`/`init`, `serena setup`, `graphify ... install`, `headroom
   wrap`). Lands before MOD-105, which reuses its routes. Not blocked.
+  **Phase 1 landed (hr/MOD-179, 2026-11-17):** M1, the library and worker
+  (`.claude/prds/mod-179-toolbox-tool-installer.prd.md`, plan `.claude/plans/mod-179-m1-tool-installer.plan.md`):
+  tool seed `crates/htui-agent/src/install/tool/tools.json` keyed by name (maintainer D-A: a seed file, MOD-128's
+  parts point at its keys); `ToolPlan`/`ToolJob`/`ToolOutcome` beside the agent types; sources brew cask, scoop
+  bucket, mise `github:`/`pipx:`, `uv tool` and the release archive checked against `checksums.txt`, the box's own
+  managers first; update as a plan action through the recorded route; latest read from GitHub releases or PyPI
+  JSON; re-probe through the box probe, recorded with `record_box_probe`; archive tools under
+  `<root>/tools/`, linked from `<root>/tools/bin`, which the box probe appends to `PATH` (reached by absolute
+  path, D15); worker requests `ToolInstallPlan`/`ToolInstallConfirm` on the shared install claim. Box-probe seed
+  47 tools. Remaining: M2, Settings > Boxes lists the tools with installed vs latest and install/update keys
+  (maintainer D-B; the Agents pane already ignores streams it does not own). Owed on the host: a Windows build
+  (manager `JobObject` kill, archive hard-link/copy), and scoop's `bucket add` on an existing bucket.
 - [ ] **MOD-180 - Command-backed excerpt provider** (from ANA-39, `docs/ANA-39.md` §6.6, §7.6). `R-PRM-1`,
   `R-PRM-3`, `R-ID-6`. A generic `ExcerptProvider` that runs a catalogue entry's declared excerpt command
   (placeholders, JSON mapped to candidates, confidence pointer, repo-prefix strip, one call per root, body on

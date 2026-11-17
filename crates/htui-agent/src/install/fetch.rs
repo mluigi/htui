@@ -54,7 +54,43 @@ pub async fn download(
     progress: &mut (dyn FnMut(InstallProgress) + Send),
     cancel: &CancellationToken,
 ) -> Result<Downloaded, InstallError> {
-    let config = installer.config();
+    let registry_base = &installer.config().registry_base;
+    download_url(
+        installer,
+        &plan.archive_url,
+        plan.content_length,
+        into,
+        throttle,
+        progress,
+        cancel,
+        &|message| network(plan, registry_base, message),
+    )
+    .await
+}
+
+/// [`download`] without the plan: streams `url` into `into`, `content_length` being the size the
+/// pre-flight showed the user, and `network` turning a transport failure into the route's own
+/// error — an agent's carries plan D20's manual steps, a tool's (plan MOD-179 D2) does not.
+///
+/// # Errors
+///
+/// As [`download`], with `network` deciding what a transport failure is.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the seven arguments of `download` with the plan split into the two values it \
+              supplied, plus the route's own transport error; a struct would name them twice for \
+              two call sites"
+)]
+pub(crate) async fn download_url(
+    installer: &Installer,
+    url: &str,
+    content_length: Option<u64>,
+    into: &Path,
+    throttle: &mut Throttle,
+    progress: &mut (dyn FnMut(InstallProgress) + Send),
+    cancel: &CancellationToken,
+    network: &(dyn Fn(String) -> InstallError + Sync),
+) -> Result<Downloaded, InstallError> {
     if let Some(parent) = into.parent() {
         tokio::fs::create_dir_all(parent)
             .await
@@ -62,13 +98,13 @@ pub async fn download(
     }
     let (info, mut body) = installer
         .http()
-        .stream(&plan.archive_url)
+        .stream(url)
         .await
-        .map_err(|error| network(plan, &config.registry_base, error.message))?;
+        .map_err(|error| network(error.message))?;
 
     // The pre-flight's number first: it is what the user consented to. The body's own header is
     // the fallback for the case where the `HEAD` was refused and the `GET` was not.
-    let total = plan.content_length.or(info.content_length);
+    let total = content_length.or(info.content_length);
     let frame = |done: u64| InstallProgress {
         phase: InstallPhase::Downloading,
         done,
@@ -102,7 +138,7 @@ pub async fn download(
         let chunk = match next {
             Ok(Some(chunk)) => chunk,
             Ok(None) => break None,
-            Err(error) => break Some(network(plan, &config.registry_base, error.message)),
+            Err(error) => break Some(network(error.message)),
         };
         hasher.update(&chunk);
         if let Err(error) = file.write_all(&chunk).await {
@@ -166,14 +202,14 @@ pub fn verify_digest(published: Option<&str>, computed: &str) -> Result<bool, In
 
 /// Removes the partial file and answers the error that made it partial.
 ///
-/// Every caller drops its write handle first — see the loop in [`download`].
+/// Every caller drops its write handle first — see the loop in [`download_url`].
 async fn abandon<T>(path: &Path, error: InstallError) -> Result<T, InstallError> {
     let _ = tokio::fs::remove_file(path).await;
     Err(error)
 }
 
 /// A transport failure, with plan D20's steps for doing it by hand attached.
-fn network(plan: &InstallPlan, registry_base: &str, message: String) -> InstallError {
+pub(crate) fn network(plan: &InstallPlan, registry_base: &str, message: String) -> InstallError {
     InstallError::Network {
         message,
         manual: Box::new(plan.manual_steps(registry_base)),

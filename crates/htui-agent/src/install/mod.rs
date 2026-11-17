@@ -12,6 +12,11 @@
 //! no fourth: the row's `discovery.install` block, the registry document, and
 //! [`crate::probe::install_root`]. That is what makes "a third agent installs with no code
 //! change" a property of the design rather than a hope.
+//!
+//! [`mod@tool`] is MOD-179's second target beside the agents: developer tools the box probe looks
+//! for, installed through the box's own package managers or from a release archive. Its tools are
+//! data too, in `tool/tools.json`, and the same rule holds there: no tool's name is spelled in
+//! this module's code.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -32,6 +37,7 @@ pub mod manifest;
 pub mod plan;
 pub mod registry;
 pub mod run;
+pub mod tool;
 
 pub use archive::ArchiveFormat;
 pub use layout::{Layout, SweepReport};
@@ -64,6 +70,18 @@ pub const STAGING_MAX_AGE: Duration = Duration::from_secs(60 * 60);
 
 /// What a cached registry document is assumed current for when the CDN sends no `max-age`.
 pub const REGISTRY_DEFAULT_MAX_AGE: Duration = Duration::from_secs(300);
+
+/// GitHub's REST API: `<base>/repos/<owner>/<repo>/releases/latest` is a tool's latest release
+/// (plan MOD-179 D8). A protocol host like [`REGISTRY_BASE`]; which repo is read is seed data.
+pub const GITHUB_API_BASE: &str = "https://api.github.com";
+
+/// The Python Package Index's JSON API: `<base>/pypi/<package>/json` (plan MOD-179 D8).
+pub const PYPI_BASE: &str = "https://pypi.org";
+
+/// Plan MOD-179: one package-manager command may take this long before it is killed. A manager
+/// that builds a Python environment or downloads a 60 MB release is minutes, not seconds; half an
+/// hour is a hang.
+pub const COMMAND_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
 /// The registry `GET` and the archive `HEAD` are small; fifteen seconds is a stall, not a fetch.
 const REGISTRY_TIMEOUT: Duration = Duration::from_secs(15);
@@ -103,6 +121,12 @@ pub struct InstallConfig {
     pub staging_max_age: Duration,
     /// [`DISK_HEADROOM_FACTOR`].
     pub headroom_factor: u64,
+    /// [`GITHUB_API_BASE`], or `http://127.0.0.1:<port>` under test (plan MOD-179 D8).
+    pub github_api_base: String,
+    /// [`PYPI_BASE`], or `http://127.0.0.1:<port>` under test (plan MOD-179 D8).
+    pub pypi_base: String,
+    /// [`COMMAND_TIMEOUT`]: the bound on one package-manager command.
+    pub command_timeout: Duration,
 }
 
 impl Default for InstallConfig {
@@ -117,6 +141,9 @@ impl Default for InstallConfig {
             progress_every: PROGRESS_EVERY,
             staging_max_age: STAGING_MAX_AGE,
             headroom_factor: DISK_HEADROOM_FACTOR,
+            github_api_base: GITHUB_API_BASE.to_owned(),
+            pypi_base: PYPI_BASE.to_owned(),
+            command_timeout: COMMAND_TIMEOUT,
         }
     }
 }
@@ -197,6 +224,8 @@ wire_enum!(
         Unpacking => "unpacking",
         /// Asking the probe what the box can now run.
         Probing => "probing",
+        /// A package manager's command is running (plan MOD-179): `done` steps of `total`.
+        Running => "running",
     }
 );
 
@@ -438,6 +467,86 @@ pub enum PlanError {
         /// otherwise pay for it.
         manual: Box<ManualSteps>,
     },
+    /// The tool seed lists no such key (plan MOD-179).
+    #[error("the tool seed lists no tool `{key}`")]
+    UnknownTool {
+        /// The key that was asked for.
+        key: String,
+    },
+    /// The tool's probe key is not a path tool of the box's effective probe spec, so nothing could
+    /// say afterwards whether the install worked (plan MOD-179 D4, D6).
+    #[error("`{key}` is probed as `{probe}`, which this box's probe spec does not run")]
+    NoProbe {
+        /// The tool key.
+        key: String,
+        /// The probe key the seed names.
+        probe: String,
+    },
+    /// No manager the tool lists is on this box, and no archive serves this platform.
+    #[error("nothing on this box installs `{key}` for {platform}; it would take one of: {}", .wants.join(", "))]
+    NoRoute {
+        /// The tool key.
+        key: String,
+        /// This box's platform key.
+        platform: String,
+        /// What would serve: the managers that serve this platform, by name.
+        wants: Vec<String>,
+    },
+    /// The installed version is the latest (plan MOD-179 D7).
+    #[error("`{key}` {version} is already the latest")]
+    Current {
+        /// The tool key.
+        key: String,
+        /// The version on this box.
+        version: String,
+    },
+    /// The tool is on this box and htui has no record of installing it, so the way to update it
+    /// is not htui's to know (plan MOD-179 D7).
+    #[error("`{key}` at {} was not installed by htui; update it the way it was installed", .path.display())]
+    NotOurs {
+        /// The tool key.
+        key: String,
+        /// Where the box probe found it.
+        path: PathBuf,
+    },
+    /// The latest-version read failed (plan MOD-179 D8).
+    #[error("the latest `{key}` cannot be read: {message}")]
+    LatestUnknown {
+        /// The tool key.
+        key: String,
+        /// What the read said.
+        message: String,
+    },
+    /// The release publishes no asset the seed names for this platform.
+    #[error("`{key}` {version} publishes no asset for {platform}")]
+    NoAsset {
+        /// The tool key.
+        key: String,
+        /// The release version.
+        version: String,
+        /// This box's platform key.
+        platform: String,
+    },
+    /// The release's checksums file lists no digest for the asset (plan MOD-179 D9): refused,
+    /// because an unverifiable download is not installed.
+    #[error("`{checksums}` lists no sha256 for `{asset}`; not installing an unverified download")]
+    NoDigest {
+        /// The asset's file name.
+        asset: String,
+        /// The checksums file's name or URL.
+        checksums: String,
+    },
+    /// The release's checksums file could not be downloaded (plan MOD-179 D9): refused, because
+    /// without it the download cannot be verified.
+    #[error(
+        "the checksums file {url} cannot be read: {message}; not installing an unverified download"
+    )]
+    ChecksumsUnread {
+        /// Where the checksums file is.
+        url: String,
+        /// What the transport said.
+        message: String,
+    },
 }
 
 /// Why the pipeline stopped short of the probe.
@@ -497,6 +606,39 @@ pub enum InstallError {
     /// The re-probe's own machinery failed.
     #[error(transparent)]
     Driver(#[from] DriverError),
+    /// A package manager's command failed (plan MOD-179).
+    #[error("`{}` {}", .argv.join(" "), exit_words(*.status, *.timed_out))]
+    Command {
+        /// The command line, exactly as it was run.
+        argv: Vec<String>,
+        /// The exit code; `None` when a signal ended it, or htui did on a timeout.
+        status: Option<i32>,
+        /// The last lines of its stderr.
+        stderr_tail: Vec<String>,
+        /// It outlived the command timeout and htui killed it.
+        timed_out: bool,
+    },
+    /// The transport failed on a route that has no manual steps to offer (plan MOD-179).
+    #[error("{message}")]
+    Transport {
+        /// What the transport said.
+        message: String,
+    },
+    /// What `y` accepted no longer matches what would run (plan MOD-179 D10, hazard H-16).
+    #[error("the plan no longer matches this box: {what}; plan again")]
+    PlanChanged {
+        /// What moved.
+        what: String,
+    },
+}
+
+/// The tail of [`InstallError::Command`]'s sentence.
+fn exit_words(status: Option<i32>, timed_out: bool) -> String {
+    match status {
+        _ if timed_out => "timed out and was killed".to_owned(),
+        Some(code) => format!("exited with status {code}"),
+        None => "was ended by a signal".to_owned(),
+    }
 }
 
 /// What the pipeline ended with, once the probe has spoken (plan D16).

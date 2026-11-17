@@ -341,6 +341,9 @@ impl Harness {
                         | StoreRequest::InstallPlan { .. }
                         | StoreRequest::InstallConfirm { .. }
                         | StoreRequest::InstallCancel
+                        // MOD-179 D11: a tool install shares the install's claim and cancel.
+                        | StoreRequest::ToolInstallPlan { .. }
+                        | StoreRequest::ToolInstallConfirm { .. }
                         | StoreRequest::AuthStart { .. }
                         | StoreRequest::AuthChoose { .. }
                         | StoreRequest::AuthOpen { .. }

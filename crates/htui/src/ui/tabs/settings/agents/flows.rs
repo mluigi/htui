@@ -893,8 +893,27 @@ impl AgentsSection {
     }
 
     /// One frame of an install stream (MOD-20 D18).
+    ///
+    /// Every install frame reaches every Settings section (`SettingsTab::on_reply` fans each reply
+    /// out), and an agent install and a tool install (MOD-179) send the same `Progress`,
+    /// `Cancelling`, `Cancelled` and `Failed` frames. So those four act here only while this
+    /// section owns a stream, `Planning` or `Running`: the runtime's one install claim means no
+    /// other install can be streaming then. In any other state the frame is another section's,
+    /// and a tool's failure must not close a consent this section has open or open its
+    /// manual-steps pane (MOD-179 M1 R1b).
     pub(super) fn on_install_frame(&mut self, frame: &InstallFrame, ctx: &mut Ctx<'_>) {
+        let owns_a_stream = matches!(
+            self.install,
+            InstallState::Planning { .. } | InstallState::Running { .. }
+        );
         match frame {
+            // Not this section's stream: Settings > Boxes' tool install, or one that ended here
+            // already.
+            InstallFrame::Progress { .. }
+            | InstallFrame::Cancelling
+            | InstallFrame::Cancelled
+            | InstallFrame::Failed { .. }
+                if !owns_a_stream => {}
             InstallFrame::Plan(plan) => {
                 self.install = InstallState::Pending { plan: plan.clone() };
                 self.notice = None;
@@ -943,6 +962,9 @@ impl AgentsSection {
                 self.install = InstallState::Idle;
                 self.notice = Some(message.clone());
             }
+            // MOD-179: a tool install's own frames. They reach this section because every reply
+            // reaches every section; Settings > Boxes asked for them and renders them (M2).
+            InstallFrame::ToolPlan(_) | InstallFrame::ToolDone(_) => {}
         }
     }
 
@@ -1201,5 +1223,96 @@ mod tests {
             " \u{b7} the next chat re-probes; r probes now"
         );
         assert_eq!(reprobes(None), " \u{b7} the next chat re-probes");
+    }
+
+    /// A plan the section can hold in `Pending`; nothing in it is ever fetched.
+    fn pending_plan(agent_id: AgentId) -> InstallPlan {
+        InstallPlan {
+            agent_id,
+            agent_name: "declared".to_owned(),
+            tool: "demo_server".to_owned(),
+            registry_id: "demo-acp".to_owned(),
+            registry_name: "Demo".to_owned(),
+            version: "1.2.3".to_owned(),
+            platform: "linux-x86_64".to_owned(),
+            archive_url: "http://127.0.0.1:1/archive.zip".to_owned(),
+            format: htui_agent::ArchiveFormat::Zip,
+            content_length: None,
+            sha256: None,
+            cmd: "./demo_server".to_owned(),
+            args: Vec::new(),
+            env: std::collections::BTreeMap::new(),
+            license: None,
+            license_url: None,
+            root: std::path::PathBuf::from("/tmp/htui-agents"),
+            install_dir: std::path::PathBuf::from("/tmp/htui-agents/demo-acp/1.2.3"),
+            existing_versions: Vec::new(),
+            available_bytes: None,
+            need_bytes: None,
+            args_differ: false,
+            consent: None,
+            recorded: None,
+            registry_cached_age_secs: None,
+            planned_at: htui_core::fixtures::demo_at(0, 0),
+        }
+    }
+
+    /// MOD-179 M1 R1b: every install frame reaches every Settings section, and a tool install's
+    /// stream (Settings > Boxes, M2) is not this section's. With a consent pane open, a tool's
+    /// failure, cancel, cancelling and progress frames leave it open and say nothing.
+    #[tokio::test]
+    async fn a_stream_this_section_does_not_own_leaves_a_consent_open() {
+        let bench = crate::testkit::SectionBench::new().await;
+        let agent_id = AgentId::new();
+        let plan = pending_plan(agent_id);
+        let mut section = AgentsSection::new();
+        section.install = InstallState::Pending {
+            plan: Box::new(plan.clone()),
+        };
+        let frames = [
+            InstallFrame::Failed {
+                message: "the tool download failed".to_owned(),
+                manual: Some(Box::new(plan.manual_steps("http://127.0.0.1:1"))),
+            },
+            InstallFrame::Failed {
+                message: "the tool download failed".to_owned(),
+                manual: None,
+            },
+            InstallFrame::Cancelled,
+            InstallFrame::Cancelling,
+            InstallFrame::Progress {
+                phase: InstallPhase::Downloading,
+                done: 1,
+                total: Some(2),
+            },
+        ];
+        for frame in &frames {
+            let mut ctx = bench.ctx();
+            section.on_install_frame(frame, &mut ctx);
+            assert!(
+                matches!(&section.install, InstallState::Pending { plan } if plan.agent_id == agent_id),
+                "{frame:?} leaves the consent open: {:?}",
+                section.install
+            );
+            assert_eq!(section.notice, None, "{frame:?} says nothing here");
+        }
+        assert!(bench.drained().is_empty(), "and nothing was emitted");
+
+        // The same frames leave a manual-steps pane the user has not dismissed alone.
+        let steps = plan.manual_steps("http://127.0.0.1:1");
+        section.install = InstallState::Manual {
+            steps: Box::new(steps),
+            message: "the registry could not be reached".to_owned(),
+        };
+        for frame in &frames {
+            let mut ctx = bench.ctx();
+            section.on_install_frame(frame, &mut ctx);
+            assert!(
+                matches!(&section.install, InstallState::Manual { message, .. }
+                    if message == "the registry could not be reached"),
+                "{frame:?} leaves the steps open: {:?}",
+                section.install
+            );
+        }
     }
 }

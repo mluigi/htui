@@ -628,7 +628,30 @@ pub enum StoreRequest {
     /// install's own stream then ends [`InstallFrame::Cancelled`] at *its* `seq`. Cooperative,
     /// through a token, so the task can sweep its staging entry and send that last frame — an
     /// `abort()` could do neither, and stays the shutdown path.
+    ///
+    /// The same request stops a tool install (MOD-179 D11): there is one install claim.
     InstallCancel,
+    /// Pre-flight a developer tool install for one tool seed key (MOD-179 D7–D9, D11).
+    ///
+    /// The latest-version read and, on an archive route, one `GET` of the checksums file and one
+    /// `HEAD`: no archive byte and no manager command. Served by the agent runtime's own task under
+    /// the install claim and answered exactly once, with
+    /// [`StoreReply::Install`]`(`[`InstallFrame::ToolPlan`]`)` or with a failure.
+    ToolInstallPlan {
+        /// The tool seed key.
+        key: String,
+    },
+    /// The user said `y` to exactly this tool plan (MOD-179 D10: the plan is the consent
+    /// evidence, re-checked at run time).
+    ///
+    /// The [`InstallConfirm`](Self::InstallConfirm) stream: [`InstallFrame::Progress`], then one
+    /// of [`InstallFrame::ToolDone`], [`InstallFrame::Cancelled`] or [`InstallFrame::Failed`], all
+    /// at this request's own `seq`. The box probe the install ends with is recorded before
+    /// `ToolDone` is sent.
+    ToolInstallConfirm {
+        /// The plan the consent pane rendered, unchanged. Boxed for `InstallConfirm`'s reason.
+        plan: Box<htui_agent::ToolPlan>,
+    },
     /// Start a login for one registry row (MOD-21 D18, `R-AGT-9`).
     ///
     /// Served by the agent runtime's own task, never inside the loop: a flow spawns the adapter
@@ -1665,6 +1688,8 @@ impl StoreRequest {
             Self::InstallPlan { .. } => "install_plan",
             Self::InstallConfirm { .. } => "install_confirm",
             Self::InstallCancel => "install_cancel",
+            Self::ToolInstallPlan { .. } => "tool_install_plan",
+            Self::ToolInstallConfirm { .. } => "tool_install_confirm",
             Self::AuthStart { .. } => "auth_start",
             Self::AuthChoose { .. } => "auth_choose",
             Self::AuthOpen { .. } => "auth_open",
@@ -2609,6 +2634,12 @@ pub enum InstallFrame {
         /// The by-hand steps, derived from the row and the registry helper.
         manual: Option<Box<htui_agent::ManualSteps>>,
     },
+    /// A tool pre-flight's answer (MOD-179 D11): what this box would run or fetch for one tool.
+    /// Boxed for [`Plan`](Self::Plan)'s reason.
+    ToolPlan(Box<htui_agent::ToolPlan>),
+    /// A tool install finished and the box probe has spoken. **The probe was already recorded**
+    /// when this arrives (MOD-179 D4), so a box read issued on it lists the box as it is now.
+    ToolDone(Box<htui_agent::ToolOutcome>),
 }
 
 /// One frame of a login (MOD-21 D18).
@@ -2931,12 +2962,12 @@ async fn try_serve(backend: &Backend, request: &StoreRequest) -> StoreResult<Sto
             events: backend.step_events(*step).await?,
         },
         // The six chat requests (MOD-55's help among them) need the worker loop's own state (the
-        // live sessions), and the two probes, the preview, the three install requests, MOD-21's
-        // four login ones, MOD-22's delivery, MOD-66's tool-paths write and MOD-10 M4's provider
-        // and scope checks need the runtime that owns their tasks, so all twenty are served ahead
-        // of this function, exactly as `ApplyMigrations` is. One of them that reaches here at all
-        // belongs to a caller with no runtime — the test harness without one — and saying so is
-        // more use than a panic.
+        // live sessions), and the two probes, the preview, the three install requests, MOD-179's
+        // two tool install ones, MOD-21's four login ones, MOD-22's delivery, MOD-66's tool-paths
+        // write and MOD-10 M4's provider and scope checks need the runtime that owns their tasks,
+        // so all twenty-two are served ahead of this function, exactly as `ApplyMigrations` is.
+        // One of them that reaches here at all belongs to a caller with no runtime — the test
+        // harness without one — and saying so is more use than a panic.
         StoreRequest::PromptPreview { .. }
         | StoreRequest::ChatStart { .. }
         | StoreRequest::ChatSend { .. }
@@ -2949,6 +2980,8 @@ async fn try_serve(backend: &Backend, request: &StoreRequest) -> StoreResult<Sto
         | StoreRequest::InstallPlan { .. }
         | StoreRequest::InstallConfirm { .. }
         | StoreRequest::InstallCancel
+        | StoreRequest::ToolInstallPlan { .. }
+        | StoreRequest::ToolInstallConfirm { .. }
         | StoreRequest::AuthStart { .. }
         | StoreRequest::AuthChoose { .. }
         | StoreRequest::AuthOpen { .. }
@@ -4176,6 +4209,8 @@ pub(crate) fn spawn_with_concepts(
                         | StoreRequest::InstallPlan { .. }
                         | StoreRequest::InstallConfirm { .. }
                         | StoreRequest::InstallCancel
+                        | StoreRequest::ToolInstallPlan { .. }
+                        | StoreRequest::ToolInstallConfirm { .. }
                         | StoreRequest::AuthStart { .. }
                         | StoreRequest::AuthChoose { .. }
                         | StoreRequest::AuthOpen { .. }
@@ -7096,14 +7131,18 @@ mod tests {
         db.drop_db().await;
     }
 
-    /// The three install requests are named like every other, and a build with no runtime says so
-    /// rather than dropping the reply (MOD-20 D18).
+    /// The three install requests and the two tool install ones (MOD-179 D11) are named like every
+    /// other, and a build with no runtime says so rather than dropping the reply (MOD-20 D18).
     #[tokio::test]
     async fn the_install_requests_are_named_and_refused_without_a_runtime() {
         let plan = crate::agent_worker::tests::demo_plan(
             AgentId::new(),
             std::path::PathBuf::from("/nowhere"),
             "http://127.0.0.1:1/archive.zip".to_owned(),
+        );
+        let tool_plan = crate::agent_worker::tests::demo_tool_plan(
+            std::path::PathBuf::from("/nowhere"),
+            "http://127.0.0.1:1/faketool.zip".to_owned(),
         );
         for (request, name) in [
             (
@@ -7119,6 +7158,18 @@ mod tests {
                 "install_confirm",
             ),
             (StoreRequest::InstallCancel, "install_cancel"),
+            (
+                StoreRequest::ToolInstallPlan {
+                    key: "faketool".to_owned(),
+                },
+                "tool_install_plan",
+            ),
+            (
+                StoreRequest::ToolInstallConfirm {
+                    plan: Box::new(tool_plan),
+                },
+                "tool_install_confirm",
+            ),
         ] {
             assert_eq!(request.name(), name);
             match serve(&demo(), &request).await {

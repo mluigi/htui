@@ -1,0 +1,52 @@
+{
+  "tools": {
+    "gortex": {
+      "probe": "gortex",
+      "license": "Apache-2.0",
+      "latest": {"kind": "github_release", "repo": "zzet/gortex"},
+      "sources": [
+        {"kind": "brew_cask", "cask": "zzet/tap/gortex"},
+        {"kind": "scoop_bucket", "bucket": "gortex", "url": "https://github.com/gortexhq/scoop-bucket", "app": "gortex"},
+        {"kind": "mise_github", "repo": "zzet/gortex"},
+        {
+          "kind": "archive",
+          "assets": {
+            "darwin-aarch64": {"asset": "gortex_darwin_arm64.tar.gz", "cmd": "gortex"},
+            "darwin-x86_64":  {"asset": "gortex_darwin_amd64.tar.gz", "cmd": "gortex"},
+            "linux-aarch64":  {"asset": "gortex_linux_arm64.tar.gz",  "cmd": "gortex"},
+            "linux-x86_64":   {"asset": "gortex_linux_amd64.tar.gz",  "cmd": "gortex"},
+            "windows-x86_64": {"asset": "gortex_windows_amd64.zip",   "cmd": "gortex.exe"}
+          },
+          "checksums": "checksums.txt",
+          "disk_factor": 7
+        }
+      ]
+    },
+    "graphify": {
+      "probe": "graphify",
+      "license": "Apache-2.0",
+      "latest": {"kind": "pypi", "package": "graphifyy"},
+      "sources": [
+        {"kind": "uv_tool", "package": "graphifyy"},
+        {"kind": "mise_pipx", "package": "graphifyy"}
+      ]
+    },
+    "headroom": {
+      "probe": "headroom",
+      "license": "Apache-2.0",
+      "latest": {"kind": "pypi", "package": "headroom-ai"},
+      "sources": [
+        {"kind": "uv_tool", "package": "headroom-ai", "python": "3.13", "extras": ["mcp"]}
+      ]
+    },
+    "serena": {
+      "probe": "serena",
+      "license": "GPL-3.0-or-later",
+      "latest": {"kind": "pypi", "package": "serena-agent"},
+      "sources": [
+        {"kind": "uv_tool", "package": "serena-agent", "python": "3.13"},
+        {"kind": "mise_pipx", "package": "serena-agent"}
+      ]
+    }
+  }
+}

@@ -14,7 +14,7 @@
 use std::sync::Once;
 use std::time::Duration;
 
-use reqwest::header::{CACHE_CONTROL, CONTENT_LENGTH, ETAG, HeaderMap, IF_NONE_MATCH};
+use reqwest::header::{ACCEPT, CACHE_CONTROL, CONTENT_LENGTH, ETAG, HeaderMap, IF_NONE_MATCH};
 
 use super::{InstallConfig, InstallError};
 
@@ -122,21 +122,40 @@ impl HttpClient {
         }
         let etag = header_text(response.headers(), &ETAG);
         let max_age = max_age_header(response.headers());
-        if content_length_header(response.headers()).is_some_and(|size| size > REGISTRY_MAX_BYTES) {
-            return Err(HttpError::too_big(url));
-        }
-        let mut bytes: Vec<u8> = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(HttpError::from_reqwest)? {
-            if bytes.len() as u64 + chunk.len() as u64 > REGISTRY_MAX_BYTES {
-                return Err(HttpError::too_big(url));
-            }
-            bytes.extend_from_slice(&chunk);
-        }
+        let bytes = read_bounded(&mut response, url).await?;
         Ok(RegistryFetch::Body {
             bytes,
             etag,
             max_age,
         })
+    }
+
+    /// `GET url` on the short client for a small document: a release, a package index page, a
+    /// checksums file (plan MOD-179 D8, D9).
+    ///
+    /// Bounded by [`REGISTRY_MAX_BYTES`] twice, as [`get_registry`](Self::get_registry) is: the
+    /// declared `content-length`, then the count as the chunks arrive. `accept`, when given, is
+    /// sent as the `Accept` header, which GitHub's API asks for.
+    ///
+    /// # Errors
+    ///
+    /// [`HttpError`] for a refused connection, a timeout, a non-2xx status, or a body larger than
+    /// this client will hold.
+    pub(crate) async fn get_small(
+        &self,
+        url: &str,
+        accept: Option<&str>,
+    ) -> Result<Vec<u8>, HttpError> {
+        let mut request = self.short.get(url);
+        if let Some(accept) = accept {
+            request = request.header(ACCEPT, accept);
+        }
+        let mut response = request.send().await.map_err(HttpError::from_reqwest)?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(HttpError::status(url, status.as_u16()));
+        }
+        read_bounded(&mut response, url).await
     }
 
     /// `HEAD url` on the short client, redirects followed by the default policy.
@@ -283,6 +302,23 @@ pub(crate) fn max_age_header(headers: &HeaderMap) -> Option<Duration> {
     None
 }
 
+/// A whole 2xx body, refused past [`REGISTRY_MAX_BYTES`] by its declared `content-length` before a
+/// byte is read, and again by the count as the chunks arrive: a response that declares nothing can
+/// still send everything.
+async fn read_bounded(response: &mut reqwest::Response, url: &str) -> Result<Vec<u8>, HttpError> {
+    if content_length_header(response.headers()).is_some_and(|size| size > REGISTRY_MAX_BYTES) {
+        return Err(HttpError::too_big(url));
+    }
+    let mut bytes: Vec<u8> = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(HttpError::from_reqwest)? {
+        if bytes.len() as u64 + chunk.len() as u64 > REGISTRY_MAX_BYTES {
+            return Err(HttpError::too_big(url));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
+}
+
 /// One header as an owned `String`, when it is present and ASCII.
 fn header_text(headers: &HeaderMap, name: &reqwest::header::HeaderName) -> Option<String> {
     headers.get(name)?.to_str().ok().map(str::to_owned)
@@ -318,8 +354,8 @@ impl HttpError {
     fn too_big(url: &str) -> Self {
         Self {
             message: format!(
-                "{url} answered more than {REGISTRY_MAX_BYTES} bytes; that is not the registry \
-                 document"
+                "{url} answered more than {REGISTRY_MAX_BYTES} bytes; that is not a document \
+                 this client reads"
             ),
         }
     }
