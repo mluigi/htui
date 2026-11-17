@@ -3,7 +3,9 @@
 **Source PRD**: `.claude/prds/mod-132-target-prepare-and-collect.prd.md`
 **Selected Milestone**: 3 — Collect is visible and keyed
 **Complexity**: Medium
-**Status**: in progress (2026-11-17); open questions answered.
+**Status**: complete (`64abe5d5`..`85607210`, 2026-11-17): lane T1-T4 `446d4ab5`..`067a05e6`, review fix round R1
+(F1-F5) `5307f2d5`, `85607210`. Deviation: R1 also changed `recover_run`'s D96 branch so a parked collect row is left
+to `arrive_at_collect` (needed once `run_resumable` refuses a run parked at collect).
 **Routing**: plan path off the existing PRD; ultracode not recommended at routing — decide lane vs light shape by task
 count. Four code tasks, each building on the one before and three of them sharing `htui`'s `runs.rs`: one serial lane
 through `scripts/task-lane.js` (T1 → T2 → T3 → T4), verifiers on the two foundations (T1, T2). T5 is the
