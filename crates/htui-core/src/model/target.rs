@@ -481,7 +481,7 @@ pub fn target_name_refusal(name: &str) -> Option<String> {
 }
 
 /// The two names [`box_target`](crate::store::WriteStore::box_target) gives a machine's `local`
-/// row (MOD-43 M1, P2), first choice first: the hostname cut to [`TARGET_NAME_MAX`] chars, then,
+/// row (MOD-43 M1, P2), first choice first: the hostname cut to 64 chars, then,
 /// when another target holds that, the hostname cut to 53 chars followed by
 /// ` (<the first 8 hex of the box id>)`, 64 chars at most. Both stores call this, so the names
 /// cannot drift.
