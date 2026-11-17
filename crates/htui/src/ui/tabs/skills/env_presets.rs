@@ -1396,7 +1396,9 @@ mod tests {
             created_at: Utc::now(),
             updated_at: Utc::now(),
         };
-        let why = PresetForm::of(&preset).err().expect("refused");
+        let Err(why) = PresetForm::of(&preset) else {
+            panic!("refused")
+        };
         assert!(
             why.contains("`API_TOKEN`") && !why.contains("DOCS_TOKEN"),
             "{why}"

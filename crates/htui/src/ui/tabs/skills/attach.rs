@@ -19,7 +19,6 @@
 //! still the only source of what a save writes.
 
 use chrono::{DateTime, Utc};
-use htui_core::model::mcp::{McpCandidate, resolve_mcp};
 use htui_core::model::skill::resolve;
 use htui_core::model::skill_glob::{SkillGlobs, canonical_globs, split_list};
 use htui_core::model::skill_import::prefill_from_source;
@@ -28,10 +27,7 @@ use htui_core::model::{
     Activation, Attachment, Binding, BindingChange, BindingKey, BindingKind, BindingLevel,
     BindingRef, ItemKindId, PhaseId, ProjectId, SkillGlob, WorkspaceId,
 };
-use htui_core::model::{
-    Command, CommandCandidate, EnvPreset, EnvPresetCandidate, McpServer, resolve_commands,
-    resolve_env_presets,
-};
+use htui_core::model::{Command, EnvPreset, McpServer, resolve_most_specific};
 use htui_core::store::{
     glob_names_unknown_repo, global_glob_names_a_repo, workspace_glob_names_a_repo,
 };
@@ -1086,7 +1082,7 @@ impl AttachPane {
                 for at in phases {
                     let phase = at.map(|(_, _, id)| id);
                     for kind in &kinds {
-                        let applies: Vec<Binding> = snapshot
+                        let applies: Vec<&Binding> = snapshot
                             .global
                             .iter()
                             .filter(mine)
@@ -1100,9 +1096,8 @@ impl AttachPane {
                                 (row.phase_id.is_none() || row.phase_id == phase)
                                     && (row.item_kind_id.is_none() || row.item_kind_id == *kind)
                             }))
-                            .cloned()
                             .collect();
-                        let Some(level) = subject.winning_level(applies) else {
+                        let Some(level) = subject.winning_level(&applies) else {
                             continue;
                         };
                         let row = match (level, at, kind, workspace) {
@@ -1143,61 +1138,41 @@ enum Subject<'a> {
 
 impl Subject<'_> {
     /// The level whose attachment wins among `applies`, the rows that apply at one place: the
-    /// skill's [`resolve`], the server's [`resolve_mcp`] (D104, MOD-127 M2 D5), the command's
-    /// [`resolve_commands`] or the preset's [`resolve_env_presets`] (M3 D6).
-    fn winning_level(&self, applies: Vec<Binding>) -> Option<BindingLevel> {
+    /// skill's [`resolve`] (D104); for a server, a command or a preset (MOD-127 M2 D5, M3 D6)
+    /// [`resolve_most_specific`], their resolvers' rule, over the borrowed record, so a draw
+    /// copies no record (M3 R2, M1).
+    fn winning_level(&self, applies: &[&Binding]) -> Option<BindingLevel> {
         match self {
             Self::Skill(entry) => resolve(
                 applies
-                    .into_iter()
-                    .map(|row| (row, entry.skill.name.clone()))
+                    .iter()
+                    .map(|row| ((*row).clone(), entry.skill.name.clone()))
                     .collect(),
                 &entry.versions,
             )
             .into_iter()
             .next()
             .map(|winner| winner.level),
-            Self::Server(server) => resolve_mcp(
-                &applies
-                    .iter()
-                    .map(|row| McpCandidate {
-                        server: (*server).clone(),
-                        level: row.level(),
-                        activation: row.activation,
-                    })
-                    .collect::<Vec<_>>(),
-            )
-            .into_iter()
-            .next()
-            .map(|winner| winner.level),
-            Self::Command(command) => resolve_commands(
-                &applies
-                    .iter()
-                    .map(|row| CommandCandidate {
-                        command: (*command).clone(),
-                        level: row.level(),
-                        activation: row.activation,
-                    })
-                    .collect::<Vec<_>>(),
-            )
-            .into_iter()
-            .next()
-            .map(|winner| winner.level),
-            Self::EnvPreset(preset) => resolve_env_presets(
-                &applies
-                    .iter()
-                    .map(|row| EnvPresetCandidate {
-                        preset: (*preset).clone(),
-                        level: row.level(),
-                        activation: row.activation,
-                    })
-                    .collect::<Vec<_>>(),
-            )
-            .into_iter()
-            .next()
-            .map(|winner| winner.level),
+            Self::Server(server) => most_specific_level(*server, applies),
+            Self::Command(command) => most_specific_level(*command, applies),
+            Self::EnvPreset(preset) => most_specific_level(*preset, applies),
         }
     }
+}
+
+/// The level of the attachment of `record` that wins among `applies`, every one of them about
+/// `record`: [`resolve_most_specific`] over the borrowed record.
+fn most_specific_level<T>(record: &T, applies: &[&Binding]) -> Option<BindingLevel> {
+    resolve_most_specific(
+        applies
+            .iter()
+            .map(|row| (record, row.level(), row.activation)),
+        |_| (),
+        |_| "",
+    )
+    .into_iter()
+    .next()
+    .map(|winner| winner.level)
 }
 
 /// The pane's rows (D83, MOD-127 D1): `global`; the scope's workspace; then per scope project its
@@ -1577,7 +1552,67 @@ fn detach_question(name: &str, target: &str, yes: Option<&str>) -> String {
 mod tests {
     use super::*;
     use crate::ui::cells::cell_width;
-    use htui_core::model::SkillId;
+    use htui_core::model::resolve_commands;
+    use htui_core::model::{CommandCandidate, CommandId, SkillBindingId, SkillId, UserId};
+
+    /// MOD-127 M3 R2 (M1): a command's winning level, read over the borrowed rows, is the one
+    /// `resolve_commands` (which clones each record) names: the most specific row's, `off` too.
+    #[test]
+    fn a_commands_winning_level_is_the_resolvers() {
+        let command = Command {
+            id: CommandId::new(),
+            name: "review".to_owned(),
+            description: String::new(),
+            body: "x".repeat(32 * 1024),
+            created_by: UserId::new(),
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+        let row = |project: bool, phase: bool, activation: Activation| Binding {
+            id: SkillBindingId::new(),
+            target: BindingRef::Command(command.id),
+            workspace_id: None,
+            project_id: project.then(ProjectId::new),
+            item_kind_id: None,
+            phase_id: phase.then(PhaseId::new),
+            pinned_version: None,
+            position: 0,
+            activation,
+            globs: Vec::new(),
+            languages: Vec::new(),
+            updated_at: Utc::now(),
+        };
+        let rows = [
+            row(false, false, Activation::Always),
+            row(true, false, Activation::Off),
+            row(true, true, Activation::Always),
+        ];
+        for mask in 0u8..8 {
+            let applies: Vec<&Binding> = rows
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| mask & (1 << i) != 0)
+                .map(|(_, row)| row)
+                .collect();
+            let expected = resolve_commands(
+                &applies
+                    .iter()
+                    .map(|row| CommandCandidate {
+                        command: command.clone(),
+                        level: row.level(),
+                        activation: row.activation,
+                    })
+                    .collect::<Vec<_>>(),
+            )
+            .first()
+            .map(|winner| winner.level);
+            assert_eq!(
+                Subject::Command(&command).winning_level(&applies),
+                expected,
+                "rows {mask:03b}"
+            );
+        }
+    }
 
     /// MOD-67 M6 D4: the detach question names the answer in force through `ATTACH_CONFIRM`, and
     /// asks alone when none is bound.

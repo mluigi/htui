@@ -1685,7 +1685,9 @@ mod tests {
             "API_TOKEN".to_owned(),
             EnvValue::Secret("@DOCS_TOKEN".to_owned()),
         )];
-        let why = ServerForm::of(&server).err().expect("refused");
+        let Err(why) = ServerForm::of(&server) else {
+            panic!("refused")
+        };
         assert!(
             why.contains("env `API_TOKEN`") && !why.contains("DOCS_TOKEN"),
             "{why}"
