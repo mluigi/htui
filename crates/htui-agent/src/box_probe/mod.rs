@@ -12,6 +12,7 @@ pub mod hardware;
 pub mod spec;
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
@@ -22,8 +23,9 @@ use tokio::task::JoinSet;
 use tracing::{debug, warn};
 
 use crate::error::Result;
+use crate::install::tool::bin_dir;
 use crate::launch::{ResolvedLaunch, ToolProbe};
-use crate::probe::{ProbeEnv, ToolResolution, resolve_tool, run_bounded};
+use crate::probe::{ProbeEnv, ToolResolution, install_root, resolve_tool, run_bounded};
 
 use self::hardware::HardwareSource;
 use self::spec::{EffectiveSpec, Fact, GpuVendor, TagRule};
@@ -33,6 +35,10 @@ pub const MAX_CONCURRENT_TOOLS: usize = 8;
 
 /// One box probe (plan D8): hardware through `hardware`, tools and tags through `spec`, on this
 /// copy of `env` with `versions` forced on (OQ-11). Never fails; an unreadable fact is empty.
+///
+/// When `env` names an install root, `<root>/tools/bin` is **appended** to that copy's `PATH`
+/// (plan MOD-179 D5): the archive-installed tools are linked there, and appending rather than
+/// prepending means a copy the user installed earlier on `PATH` still wins.
 ///
 /// Tools resolve concurrently on a [`JoinSet`] behind a [`MAX_CONCURRENT_TOOLS`]-permit
 /// [`Semaphore`], and the `ask` children of the tag rules (the MinGW `gcc` case) share the same
@@ -47,10 +53,14 @@ pub async fn probe_box(
     htui_version: &str,
     now: DateTime<Utc>,
 ) -> BoxProbe {
-    let env = Arc::new(ProbeEnv {
+    let mut env = ProbeEnv {
         versions: true,
         ..env.clone()
-    });
+    };
+    if let Some(root) = install_root(&env) {
+        append_to_path(&mut env, bin_dir(&root));
+    }
+    let env = Arc::new(env);
     let hw = hardware.read(&env).await;
     let gpu = pick_gpu_vendor(&hw.display_vendors, &spec.spec.gpu_vendors);
     let permits = Arc::new(Semaphore::new(MAX_CONCURRENT_TOOLS));
@@ -72,6 +82,37 @@ pub async fn probe_box(
         htui_version: htui_version.to_owned(),
         spec_digest: spec.digest.clone(),
         probed_at: now,
+    }
+}
+
+/// Appends `dir` to `env`'s `PATH` through [`std::env::join_paths`], so the separator is the
+/// platform's (`;` on Windows). The variable keeps the spelling it already has (`Path` on Windows
+/// is the same variable); a `PATH` that does not join is left as it was.
+fn append_to_path(env: &mut ProbeEnv, dir: PathBuf) {
+    let name = env
+        .vars
+        .keys()
+        .find(|name| {
+            if cfg!(windows) {
+                name.eq_ignore_ascii_case("PATH")
+            } else {
+                name.as_str() == "PATH"
+            }
+        })
+        .cloned()
+        .unwrap_or_else(|| "PATH".to_owned());
+    let mut dirs: Vec<PathBuf> = env
+        .vars
+        .get(&name)
+        .filter(|value| !value.is_empty())
+        .map(|value| std::env::split_paths(value).collect())
+        .unwrap_or_default();
+    dirs.push(dir);
+    match std::env::join_paths(dirs) {
+        Ok(joined) => {
+            env.vars.insert(name, joined.to_string_lossy().into_owned());
+        }
+        Err(error) => warn!(%error, "the tools bin could not be appended to PATH"),
     }
 }
 
