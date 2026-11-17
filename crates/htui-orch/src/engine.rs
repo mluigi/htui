@@ -1590,15 +1590,15 @@ where
         };
         // MOD-43 M1 (P7): a `local` target on another machine runs in that machine's checkout of
         // every repo of the scope. A local run on this box is not checked: its isolator refuses.
-        if binding.target.kind == htui_core::model::TargetKind::Local && on != self.parts.box_id {
-            if let Some(refusal) = self
+        if binding.target.kind == htui_core::model::TargetKind::Local
+            && on != self.parts.box_id
+            && let Some(refusal) = self
                 .no_checkout(&binding, on, item.project_id, &resolved.repo_scope)
                 .await?
-            {
-                return Err(self
-                    .refuse_target(&item, refusal, chosen.source, picked)
-                    .await?);
-            }
+        {
+            return Err(self
+                .refuse_target(&item, refusal, chosen.source, picked)
+                .await?);
         }
 
         let now = self.now();
