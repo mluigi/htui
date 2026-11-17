@@ -4220,9 +4220,10 @@ impl PgStore {
     }
 
     /// The attachments at one [`BindingHome`], of every kind: the global rows, a workspace's, or a
-    /// project's project, item-kind and phase rows. Ordered by `(ref_id, item_kind_id NULLS
-    /// FIRST, phase_id NULLS FIRST)` (D91, MOD-127 D6). Each row's `kind` and `ref_id` become its
-    /// [`Binding::target`] (MOD-127 M3 D1).
+    /// project's project, item-kind and phase rows. Ordered by `(ref_id, kind COLLATE "C",
+    /// item_kind_id NULLS FIRST, phase_id NULLS FIRST)` (D91, MOD-127 D6): the kind breaks the tie
+    /// of a command or env preset holding another kind's id (MOD-127 M3 R1). Each row's `kind`
+    /// and `ref_id` become its [`Binding::target`] (MOD-127 M3 D1).
     ///
     /// # Errors
     ///
@@ -4255,7 +4256,7 @@ impl PgStore {
                     OR ($2::uuid IS NOT NULL AND project_id = $2)
                     OR ($1::uuid IS NULL AND $2::uuid IS NULL
                         AND workspace_id IS NULL AND project_id IS NULL))
-             ORDER BY ref_id, item_kind_id NULLS FIRST, phase_id NULLS FIRST
+             ORDER BY ref_id, kind COLLATE "C", item_kind_id NULLS FIRST, phase_id NULLS FIRST
             "#,
             workspace,
             project,

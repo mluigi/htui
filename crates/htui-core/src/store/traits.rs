@@ -1275,8 +1275,9 @@ pub trait WriteStore: ReadStore {
     async fn skill_versions(&self, skill: SkillId) -> Result<Vec<SkillVersion>>;
 
     /// The attachments at one [`BindingHome`] (MOD-127 D6): the global rows, one workspace's, or
-    /// one project's project, item-kind and phase rows. Ordered by `(skill_id, item_kind_id,
-    /// phase_id)` bytes, `NULL` first (D91, extended).
+    /// one project's project, item-kind and phase rows. Ordered by `(ref_id, kind, item_kind_id,
+    /// phase_id)` bytes, `NULL` first (D91, extended): the kind breaks the tie of a command or env
+    /// preset holding another kind's id (MOD-127 M3 R1).
     ///
     /// # Errors
     /// The backend's own failures only.

@@ -263,6 +263,7 @@ pub const CASES: &[&str] = &[
     "env_preset_binding_attach_change_detach_at_each_level",
     "an_env_preset_binding_refuses_pin_and_glob",
     "deleting_an_env_preset_takes_its_bindings",
+    "bindings_of_one_id_list_in_kind_order",
     "a_stale_owner_writes_nothing_to_the_step",
     "the_new_owner_writes_the_step",
     "an_unleased_fence_writes_a_chat_step",
@@ -860,6 +861,9 @@ async fn run_case_inline<S: WriteStore>(name: &str, store: &S) {
         }
         "deleting_an_env_preset_takes_its_bindings" => {
             boxed(deleting_an_env_preset_takes_its_bindings, store).await
+        }
+        "bindings_of_one_id_list_in_kind_order" => {
+            boxed(bindings_of_one_id_list_in_kind_order, store).await
         }
         "skill_binding_workspace_and_item_kind_levels_attach_change_detach" => {
             boxed(
@@ -19695,6 +19699,62 @@ async fn deleting_an_env_preset_takes_its_bindings<S: WriteStore>(store: &S) {
             )
             .await
             .expect(CASE),
+    );
+}
+
+/// MOD-127 M3 R1: a command or env preset may hold another kind's id (only `skill` and
+/// `mcp_server` ids are kept disjoint), so `(ref_id, item_kind_id, phase_id)` ties across kinds;
+/// the kind, in byte order, breaks the tie. Attached skill first, the rows still list `command`,
+/// `env_preset`, `skill`.
+async fn bindings_of_one_id_list_in_kind_order<S: WriteStore>(store: &S) {
+    const CASE: &str = "bindings_of_one_id_list_in_kind_order";
+    let (skill, _) = store
+        .create_skill(new_skill("shared", "Share an id."))
+        .await
+        .expect(CASE);
+    let shared = skill.id.as_uuid();
+    let preset = store
+        .create_env_preset(NewEnvPreset {
+            id: EnvPresetId::from_uuid(shared),
+            ..new_env_preset("shared")
+        })
+        .await
+        .expect(CASE);
+    let command = store
+        .create_command(NewCommand {
+            id: CommandId::from_uuid(shared),
+            ..new_command("shared")
+        })
+        .await
+        .expect(CASE);
+    let skill_target = BindingRef::Skill(skill.id);
+    let preset_target = BindingRef::EnvPreset(preset.id);
+    let command_target = BindingRef::Command(command.id);
+    for target in [skill_target, preset_target, command_target] {
+        applied(
+            CASE,
+            store
+                .set_skill_binding(
+                    BindingKey::project(target, ids::PROJECT_HTUI),
+                    None,
+                    BindingChange::Attach(attachment(Activation::Always, 0)),
+                )
+                .await
+                .expect(CASE),
+        );
+    }
+    let listed: Vec<BindingRef> = store
+        .skill_bindings(BindingHome::Project(ids::PROJECT_HTUI))
+        .await
+        .expect(CASE)
+        .into_iter()
+        .filter(|row| row.target.as_uuid() == shared)
+        .map(|row| row.target)
+        .collect();
+    assert_eq!(
+        listed,
+        [command_target, preset_target, skill_target],
+        "{CASE}: one id at one home and level lists in kind byte order"
     );
 }
 

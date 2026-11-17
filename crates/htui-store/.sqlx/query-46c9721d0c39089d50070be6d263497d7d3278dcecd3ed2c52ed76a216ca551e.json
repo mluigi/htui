@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n            SELECT id             AS \"id: SkillBindingId\",\n                   kind,\n                   ref_id,\n                   workspace_id   AS \"workspace_id?: WorkspaceId\",\n                   project_id     AS \"project_id?: ProjectId\",\n                   item_kind_id   AS \"item_kind_id?: ItemKindId\",\n                   phase_id       AS \"phase_id?: PhaseId\",\n                   pinned_version,\n                   position,\n                   activation     AS \"activation: Activation\",\n                   globs,\n                   languages,\n                   updated_at\n              FROM toolbox_binding\n             WHERE (   ($1::uuid IS NOT NULL AND workspace_id = $1)\n                    OR ($2::uuid IS NOT NULL AND project_id = $2)\n                    OR ($1::uuid IS NULL AND $2::uuid IS NULL\n                        AND workspace_id IS NULL AND project_id IS NULL))\n             ORDER BY ref_id, item_kind_id NULLS FIRST, phase_id NULLS FIRST\n            ",
+  "query": "\n            SELECT id             AS \"id: SkillBindingId\",\n                   kind,\n                   ref_id,\n                   workspace_id   AS \"workspace_id?: WorkspaceId\",\n                   project_id     AS \"project_id?: ProjectId\",\n                   item_kind_id   AS \"item_kind_id?: ItemKindId\",\n                   phase_id       AS \"phase_id?: PhaseId\",\n                   pinned_version,\n                   position,\n                   activation     AS \"activation: Activation\",\n                   globs,\n                   languages,\n                   updated_at\n              FROM toolbox_binding\n             WHERE (   ($1::uuid IS NOT NULL AND workspace_id = $1)\n                    OR ($2::uuid IS NOT NULL AND project_id = $2)\n                    OR ($1::uuid IS NULL AND $2::uuid IS NULL\n                        AND workspace_id IS NULL AND project_id IS NULL))\n             ORDER BY ref_id, kind COLLATE \"C\", item_kind_id NULLS FIRST, phase_id NULLS FIRST\n            ",
   "describe": {
     "columns": [
       {
@@ -169,5 +169,5 @@
       false
     ]
   },
-  "hash": "c36af817cdfb984add91164e044af006b9e55c872b011f9eafa618f67579ef51"
+  "hash": "46c9721d0c39089d50070be6d263497d7d3278dcecd3ed2c52ed76a216ca551e"
 }

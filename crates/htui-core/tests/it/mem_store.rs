@@ -62,7 +62,7 @@ async fn demo_store_loads_the_fixture() {
     );
     assert_eq!(
         conformance::CASES.len(),
-        382,
+        383,
         "B.9's fifteen cases, MOD-2's five store-seam cases (plan D3), milestone 7's two quota \
          cases (plans D67 and D74), milestone 9's `set_step_prompt`, MOD-15 milestone 1's \
          twelve, one per entity group (plan D12), milestone 2's seed case (plan D7), MOD-4 \
@@ -137,7 +137,8 @@ async fn demo_store_loads_the_fixture() {
          MCP server registry and its attachments (D2-D4), and MOD-116 M1's `workspace_run_counts` \
          case (plan D3), and MOD-127 M3 T1's one for a binding's target kind (D1), and MOD-127 M3 \
          T3's five for the command registry and its attachments (D3, D5), and MOD-127 M3 T4's six \
-         for the env-preset registry and its attachments (D4, D5)"
+         for the env-preset registry and its attachments (D4, D5), and MOD-127 M3 R1's one for \
+         the kind order of bindings sharing an id"
     );
     assert_eq!(
         conformance::READ_CASES.len(),

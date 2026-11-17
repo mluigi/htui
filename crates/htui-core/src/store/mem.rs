@@ -5083,9 +5083,10 @@ impl State {
         rows
     }
 
-    /// D91, MOD-127 D6: the rows `home` lists, sorted by `(ref_id, item_kind_id, phase_id)`
-    /// (`None < Some`, as `NULLS FIRST`; `Uuid`'s `Ord` is byte order, as Postgres's `uuid`
-    /// comparison).
+    /// D91, MOD-127 D6: the rows `home` lists, sorted by `(ref_id, kind, item_kind_id,
+    /// phase_id)` (`None < Some`, as `NULLS FIRST`; `Uuid`'s `Ord` is byte order, as Postgres's
+    /// `uuid` comparison; the kind by its column spelling's bytes, as `COLLATE "C"`). The kind
+    /// breaks the tie of a command or env preset holding another kind's id (MOD-127 M3 R1).
     fn skill_binding_rows(&self, home: BindingHome) -> Vec<Binding> {
         let mut rows: Vec<Binding> = self
             .skill_bindings
@@ -5096,6 +5097,7 @@ impl State {
         rows.sort_by_key(|row| {
             (
                 row.target.as_uuid(),
+                row.target.kind().as_str(),
                 row.item_kind_id.map(ItemKindId::as_uuid),
                 row.phase_id.map(PhaseId::as_uuid),
             )

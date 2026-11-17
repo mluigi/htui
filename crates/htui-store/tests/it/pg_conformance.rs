@@ -85,15 +85,16 @@ use htui_store::testkit as common;
 /// and MOD-116 M1's `workspace_run_counts` case (plan D3) makes it 370,
 /// and MOD-127 M3 T1's binding target-kind case (D1) makes it 371,
 /// and MOD-127 M3 T3's five command and attachment cases (D3, D5) make it 376,
-/// and MOD-127 M3 T4's six env-preset and attachment cases (D4, D5) make it 382.
-const EXPECTED_CASES: usize = 382;
+/// and MOD-127 M3 T4's six env-preset and attachment cases (D4, D5) make it 382,
+/// and MOD-127 M3 R1's kind-order case for bindings sharing an id makes it 383.
+const EXPECTED_CASES: usize = 383;
 
 #[test]
 fn case_list_matches_mem_store() {
     assert_eq!(
         htui_core::store::conformance::CASES.len(),
         EXPECTED_CASES,
-        "every conformance case must run against PgStore too (382 since MOD-78's `lease_holds` \
+        "every conformance case must run against PgStore too (383 since MOD-78's `lease_holds` \
          case, MOD-10 M4's secret-column case, MOD-12 M2's five queue-setting cases and \
          MOD-125 M1's run-workspace and four stop-verb and four claim-gate cases and its \
          settlement and deleted-workspace cases, MOD-137's eighteen graph v2 cases and its \
@@ -121,7 +122,7 @@ fn case_list_matches_mem_store() {
              M2 T3's six MCP server and attachment cases, and MOD-116 M1's \
              `workspace_run_counts` case, and MOD-127 M3 T1's binding target-kind case, and MOD-127 M3 \
              T3's five command and attachment cases, and MOD-127 M3 T4's six env-preset and \
-             attachment cases)"
+             attachment cases, and MOD-127 M3 R1's kind-order case)"
     );
 }
 
