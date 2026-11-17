@@ -762,11 +762,11 @@ pub struct WaitingRow {
     /// The reason's text: a gate or judge note, the tool, or the Unblock case's sentence.
     pub text: String,
     /// When the row began waiting, as the store last stamped it (MOD-92 D5): the parked step's
-    /// `updated_at` for a gate or a collect, the judge's for a failed judge, the run's for a selection, an
-    /// interrupted run and an Unblock row over a run, the item's for a Reopen row, the newest
-    /// refused record's for a landing row, and the request's
-    /// `created_at` for a permission. The store's clock (`set_updated_at()`'s `clock_timestamp()`); a
-    /// later edit of that row moves it. The overlay does not show it; `htui waiting --json` does.
+    /// `updated_at` for a gate or a collect, the judge's for a failed judge, the run's for a
+    /// selection, an interrupted run and an Unblock row over a run, the item's for a Reopen row,
+    /// the newest refused record's for a landing row, and the request's `created_at` for a
+    /// permission. The store's clock (`set_updated_at()`'s `clock_timestamp()`); a later edit of
+    /// that row moves it. The overlay does not show it; `htui waiting --json` does.
     pub since: DateTime<Utc>,
 }
 

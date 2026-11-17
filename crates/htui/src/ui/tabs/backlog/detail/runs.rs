@@ -480,10 +480,15 @@ enum Mode {
     },
     /// `b` over a repo that needs the person's consent (MOD-132 M3 P9): `y` sends `Collect` with
     /// the asked consents, `n` or `Esc` sends nothing.
+    ///
+    /// The question is the one captured at `b` and is not re-read while the dialog is open (R1
+    /// F4). A `y` over facts that moved since fails closed: the collect re-checks the tip, the
+    /// local tip and the paths against each consent (M1), and a repo they no longer match goes
+    /// back to `needs_consent`, so the next `b` asks again.
     ConfirmCollect {
         /// The parked run.
         run: RunId,
-        /// What the `collect` verdict asks, one question per repo.
+        /// What the `collect` verdict asked at `b`, one question per repo.
         ask: CollectAsk,
     },
     /// `C`: the two-stage close-out confirmation (MOD-4 plan D167).
@@ -952,8 +957,9 @@ impl RunsTab {
 
     /// One action verb in [`Mode::Browse`] (MOD-4 plan D168, blueprint §9.3): `backlog.runs.*`'s
     /// `approve`, `reject`, `retry`, `promote`, `select`, `accept` and `open` on the step under
-    /// the cursor, `cancel_run`, `cleanup` and `collect` on its run, `unblock`, `start_run` and `close_out` on
-    /// the item, and `follow_up` on a running step (MOD-67 M5: acts, not characters).
+    /// the cursor, `cancel_run`, `cleanup` and `collect` on its run, `unblock`, `start_run` and
+    /// `close_out` on the item, and `follow_up` on a running step (MOD-67 M5: acts, not
+    /// characters).
     ///
     /// Each verb reads its verdict first: none yet says so, a refusal puts the guard's sentence
     /// on the status line, and only an `Ok` sends. Every request goes through `ctx.request`, so it

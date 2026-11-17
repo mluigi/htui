@@ -83,7 +83,9 @@ impl CollectConsent {
         }
         Some(Self {
             tip: row.tip.clone()?,
-            from: row.local_tip.clone(),
+            // R1 F3: a row settled before 0044 has no `local_tip`; its rewrite's origin is the
+            // same tip (M2 writes `rewritten_from = local.filter(rewritten)`).
+            from: row.local_tip.clone().or_else(|| row.rewritten_from.clone()),
             force: row.rewritten_from.is_some(),
             config_paths: row.config_paths.clone(),
         })
@@ -367,6 +369,20 @@ mod tests {
                 config_paths: Vec::new(),
             }),
             "a rewrite forces"
+        );
+        let pre_0044 = RunCollect {
+            local_tip: None,
+            ..rewrite.clone()
+        };
+        assert_eq!(
+            CollectConsent::asked(&pre_0044),
+            Some(CollectConsent {
+                tip: HASH.to_owned(),
+                from: Some(LOCAL.to_owned()),
+                force: true,
+                config_paths: Vec::new(),
+            }),
+            "a row written before `local_tip` existed (0044) asks from its rewrite's origin"
         );
         let created = RunCollect {
             local_tip: None,

@@ -2368,8 +2368,9 @@ pub trait WriteStore: ReadStore {
     /// `needs_consent` or `refused` becomes `requested`, with its repo's consent out of `consents`
     /// (the first one naming the repo) or `NULL`, `requested_by = user`, and `requested_at` and
     /// `updated_at` at `at`. The refusal is cleared (`chk_run_collect_refusal` holds it to
-    /// `refused`); a `needs_consent` row's tip, rewrite and paths stay until the collect settles. A consent naming a repo with no moving row is ignored. Rows in any
-    /// other state are left alone.
+    /// `refused`); a `needs_consent` row's tip, local tip, rewrite and paths stay until the collect
+    /// settles. A consent naming a repo with no moving row is ignored. Rows in any other state are
+    /// left alone.
     ///
     /// # Errors
     /// [`StoreError::NotFound`](crate::store::StoreError::NotFound) `{ entity: "run" }`; the
@@ -2393,7 +2394,7 @@ pub trait WriteStore: ReadStore {
     async fn pending_collects(&self, box_id: BoxId) -> Result<Vec<RunId>>;
 
     /// MOD-132 M2 P9: one repo's collect answered. A `requested` row of `run` and `repo` moves to
-    /// `outcome`'s state, under `fence`: every outcome fact (`tip`, `rewritten_from`,
+    /// `outcome`'s state, under `fence`: every outcome fact (`tip`, `rewritten_from`, `local_tip`,
     /// `config_paths`, `refusal`) is overwritten with `outcome`'s, `consent` is cleared, and
     /// `updated_at` is `at`. `Ok(false)`, writing nothing, when the row is not `requested` or does
     /// not exist.
