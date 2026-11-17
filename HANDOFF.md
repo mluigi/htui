@@ -15,7 +15,17 @@
   Also refresh "Parallel runs" below: drop the closed ID and promote what it unblocked.
 - Every item cites the requirement IDs it addresses (`R-NF-4`).
 
-**Current status (2026-11-16):** **MOD-116 is done** (`docs/decisions/mod/mod-116.md`; merged on main): Workspaces is tab 1 with every workspace's derived state (open, background, stopping, stopped; no column),
+**Current status (2026-11-17):** **MOD-127 is done** (`docs/decisions/mod/mod-127.md`; M1 and M2 merged on main, M3 on
+`hr/MOD-127`, to collect): skills, MCP servers, **commands** and **env presets** attach at five levels (global,
+workspace, project, item kind, phase; most specific wins) through `toolbox_binding`; a run freezes its servers,
+commands and presets at start; a phase prompt inlines commands through `{{commands}}` (in the default bodies as
+`{{skills}}{{commands}}`; slash commands stay disabled in runs), presets merge into the agent's environment over the
+project secrets, and the step record (trim record v 7) names each entry's level or skip reason. Secrets are names
+only. The htui MCP tool `toolbox_add` adds entries unasked (`R-AGT-11`) but is offered to no session until MOD-121.
+M3's migration is `0043_command_env_preset` (renumbers at collect if a sibling lands first); conformance `CASES` 383,
+tables 63. Owed on the host: `scripts/hr collect MOD-127`, the merged-tree Postgres gate and one real Claude CLI run
+with a bound server, command and preset. MOD-129 now waits on MOD-128 only.
+**MOD-116 is done** (`docs/decisions/mod/mod-116.md`; merged on main): Workspaces is tab 1 with every workspace's derived state (open, background, stopping, stopped; no column),
 overviews, `o` to open without stopping another, `s`/`s`/`r` to stop, force and resume (the words `htui stop` prints),
 `N` to create a workspace or a project (existing git folder, git URL clone, new repo), `e`/`d`/`T` to edit, delete
 and set the default target; the leave dialog lists every live workspace and `S` stops them first; the `w` switcher
@@ -30,15 +40,6 @@ on this box. The Runs tab says `runs on <target> · from <level>` (hidden for a 
 the driving box, and Settings › Boxes lists a container under its machine. M3 and M4 add no migration. Owed on the host:
 the merged-tree Postgres gate (`CASES` 359) and the Windows build. MOD-132 no longer
 waits; MOD-131 waits on MOD-44 only.
-**MOD-159 is done** (`docs/decisions/mod/mod-159.md`; M1 and M2 merged on main, M3
-on `hr/MOD-159`, to collect): each Qdrant collection has one indexer, the holder of its `indexer_lease` row (worker or
-TUI); one collection per workspace (`htui_ws_<uuid>`) plus `htui_global` replace `htui_concepts_v2`; a 60 s
-incremental cycle runs between full reconciles; `Ctrl+R` and `--index-items` take a free lease, or ask the live holder
-for a pass (`...; asked it to reindex`), which its index job serves as a full reconcile at its next beat; quitting
-lets the leases go. M3 adds no migration. MOD-112 (4), MOD-161 and MOD-167 plug into this indexer and no longer wait
-on it. Owed on the host: `scripts/hr collect MOD-159`, the merged-tree Postgres gate, the live-Qdrant suites, and
-`cache::the_spawned_refresher_passes_and_follows_the_scope` (fails in the sandbox and on main alike; M3 touches no
-`cache/` code).
 Gate notes (TOOL-17, `docs/decisions/tool/tool-17.md`): `cargo-nextest` 0.9.151 is required (host:
 `~/.cargo/bin`; sandboxes: `scripts/hr build`, owed); a sandbox run on the old test layout that adds a
 `tests/<name>.rs` moves it under `tests/it/` at collect (TOOL-15); many Postgres cases failing `57P03` means the dev
@@ -49,14 +50,15 @@ MOD-152 (`docs/decisions/mod/mod-152.md`) is on `hr/MOD-152`, to collect.
 MOD-141 (`docs/decisions/mod/mod-141.md`): M3 is on `hr/MOD-141`, to collect. MOD-139
 (`docs/decisions/mod/mod-139.md`) still owes the host Qdrant suites and Postgres gate; its migration is
 `0029_divided_fanout` (MOD-97 took `0028`).
-Earlier completions, MOD-125, MOD-149, MOD-122, TOOL-17, MOD-164, MOD-152, TOOL-16, TOOL-15, MOD-141, MOD-170, MOD-139, MOD-97 and MOD-163 back to the 2026-10-14
+Earlier completions, MOD-159, MOD-125, MOD-149, MOD-122, TOOL-17, MOD-164, MOD-152, TOOL-16, TOOL-15, MOD-141, MOD-170, MOD-139, MOD-97 and MOD-163 back to the 2026-10-14
 requirements audit, are in `DECISIONS.md`; the 2026-10-15 reviews are in
 `docs/requirements-review-2026-10-15.md` and `docs/ui-redesign-findings-2026-10-15.md`.
 Requirement edits still waiting for the maintainer: ANA-34's (`docs/ANA-34.md` §10, `R-TUI-9` final
 text and others; `R-ENT-8`'s, §10.11 and, with MOD-133, §10.2 `R-ORCH-14` and §10.9 `R-ORCH-11` already applied) and ANA-40's (`R-TUI-7` and others). Open
 from ANA-29: **MOD-94** behind a maintainer decision. **MOD-99** (hard-coded Sentry DSN in a public
 repo) owes key rotation and a history rewrite, after the live `hr` branches merge. Owed on the host: the
-Postgres gates on the merged tree (TOOL-8's included); MOD-125's MCP relay reinstall and `htui claude emit --force` on
+Postgres gates on the merged tree (TOOL-8's included); MOD-159's `scripts/hr collect`, merged-tree Postgres gate and
+live-Qdrant suites; MOD-125's MCP relay reinstall and `htui claude emit --force` on
 each box, with its live probes (`cli_live` 12-13, `isolation_live` `reopen`); the Windows runs (TOOL-17's `gate.ps1` test step and `-SelfTest`, TOOL-14's `gate.ps1
 -SelfTest`, TOOL-8's `claude -p "/gate fmt"` and `.ps1` commands, TOOL-9's `.ps1` gate files);
 TOOL-8's `dev-health` docker path against the real `htui-postgres` (`docs/htui-dev.md`); MOD-93's live
@@ -97,7 +99,7 @@ nullable `item_id`, `workspace_box_path.folder_path`; no new table; mirrored by 
 (MOD-163 M1: `memory_entry`, `memory_entry_revision`; not mirrored), before it `0021_project_type` (MOD-146:
 `project_type`, `project.type`), `0020_step_graph_v2` (MOD-137: `step_graph_edge`, `phase_part`, owner scope,
 `revision`) and `0019_stop_runs` (MOD-125 M1: `stopped` status, `run.workspace_id`, `queue_entry.workspace_id`,
-`workspace_stop`), so **the next migration is `0041`** (the concepts payload schema is 3 since MOD-147 M4; a payload change bumps it) (cache: through `0014_execution_targets`, next `0015`;
+`workspace_stop`), so **the next migration is `0044`** (`0041`-`0043` are MOD-127's `toolbox_binding`, `mcp_server`, `command_env_preset`) (the concepts payload schema is 3 since MOD-147 M4; a payload change bumps it) (cache: through `0014_execution_targets`, next `0015`;
 `0006_run_workspace` mirrors `run.workspace_id`). Cache `schema_version` is `PgStore::schema_version()`, the highest
 migration number, so any new migration forces one mirror rebuild per box. Numbers collide when branches run in parallel:
 MOD-146's and MOD-163's both landed as `0020` and were renumbered `0021` and `0022` at their merges, and MOD-144's `0023` became `0024` behind MOD-138's (as MOD-11's and
@@ -105,13 +107,13 @@ MOD-70's were before), so a branch adding a migration renumbers at merge time an
 `htui-store/tests/migrations.rs`. MOD-163's `0026_trim_record_v5` became `0027` behind MOD-147's `0026_workspace_scope` at this merge. `0027`'s column
 comment keeps its own bytes ("written before 0026") and `MOD163_M2_COLUMN_COMMENTS` pins them (`8d69db61`); an applied
 migration's SQL is never edited to follow a rename. Items that still owe one include MOD-143
-and MOD-171. Pins: store conformance `CASES` 370 (`htui-core/tests/mem_store.rs`, `htui-store/tests/pg_conformance.rs`), `READ_CASES` 15,
+and MOD-171. Pins: store conformance `CASES` 383 (`htui-core/tests/mem_store.rs`, `htui-store/tests/pg_conformance.rs`), `READ_CASES` 15,
 `ACTIVITY_CASES` 12 (`htui-core/src/store/conformance.rs`, MOD-122 M3), `INDEXER_LEASE_CASES` 15 (MOD-159; 10 on main until M3 is collected), `INDEX_CHANGES_CASES` 7 (MOD-159 M2), `htui-orch` `CASES` 265
-(`htui-orch/tests/fake_conformance.rs`); Postgres tables 60
+(`htui-orch/tests/fake_conformance.rs`); Postgres tables 63
 (`htui-store/tests/migrations.rs` `TABLES`).
 ---
 
-## Parallel runs (2026-11-15)
+## Parallel runs (2026-11-17)
 
 The next ten items by `next-item.sh` ranking, then what each wave unlocks, by dependencies only (file and
 migration overlap is not checked; trigger-gated and "wanted later" items are left out). One item per line:
@@ -122,7 +124,6 @@ items it follows are done.
 **Wave 1 (together)**
 
 - MOD-132: opus
-- MOD-127: sonnet
 - ANA-39: none (analysis)
 - MOD-43: opus
 - MOD-166: opus
@@ -865,7 +866,7 @@ items it follows are done.
   tab** (amended by the UI redesign review, 2026-10-17: not a Templates tab of its own; the Toolbox
   is MOD-124). (2) Skill attachments gain **workspace** and
   **item-kind** levels (phase > kind > project > workspace > global), extending MOD-9's resolution
-  (ANA-22). **Delivered by MOD-127 M1** (`hr/MOD-127`: levels, resolver and Skills-tab rows). (3) Skills carry **resources** (scripts, references, files), and the prompt and session
+  (ANA-22). **Delivered by MOD-127 M1** (`docs/decisions/mod/mod-127.md`: levels, resolver and Skills-tab rows). (3) Skills carry **resources** (scripts, references, files), and the prompt and session
   learn to deliver them. (4) **Import** whole skill folders and Claude Code plugins, resources
   included. Not blocked.
   ANA-36 §7.2 adds design input: part (3) delivers resources through a read tool over the bound skills
@@ -983,7 +984,7 @@ items it follows are done.
   (`crates/htui/src/ui/graph_editor/host.rs`), tested on all three scopes. Owed here from its M3 review (L1): a
   `StoreReply::GraphBody` carries no id, so a late `GraphBody(None)` or `Failed{"graph_body"}` from a replaced open
   can refuse a newer one; carry the requested id before opening by id twice. MOD-115 is done
-  (`docs/decisions/mod/mod-115.md`); the generic binding is MOD-127, bundles are MOD-128.
+  (`docs/decisions/mod/mod-115.md`); the generic binding is MOD-127 (done, `docs/decisions/mod/mod-127.md`), bundles are MOD-128.
 - [ ] **MOD-126 - Light model setting and run-start workflow pick** (from ANA-40, `docs/ANA-40.md` §5.4, §8 P1).
   **Amended by MOD-164 (2026-11-13, `docs/decisions/mod/mod-164.md`):** the light-model key is built: app key
   `light_model` `{agent_id, model}` (`SettingKey::LightModel`, `resolve_light_model`) and its Settings > Prompt
@@ -999,51 +1000,19 @@ items it follows are done.
   its record a `workflow_pick` document; the pick runs before `create_run` and is re-run after a crash. MOD-139 is
   done (`docs/decisions/mod/mod-139.md`): the `stage` role and position -3 (`node_key = 'pick'`) are reserved in
   `0029`; writing the row is this item's.
-- [ ] **MOD-127 - Generic Toolbox binding; MCP server, command and env-preset kinds** (from ANA-40, §8 P2, P3).
-  `R-SKL-2`, `R-TUI-7`, `R-ID-3`, `R-ID-5`, `R-AGT-11`. Generalise `skill_binding` to a typed binding (kind, ref,
-  level, pin, activation) with one resolver shared by the Postgres and in-memory stores and a step-level reason
-  record; add the workspace and item-kind levels (already required by `R-SKL-2`, MOD-113 (2)). Then the MCP server,
-  command and env-preset kinds: tables, neutral records, Claude CLI and ACP renderers (other agents marked
-  unsupported), secrets by reference, Toolbox forms. A run receives an exact frozen set; a kind the agent cannot
-  use is skipped and the skip recorded. MOD-115 (and its snapshot rewrite) is done (`docs/decisions/mod/mod-115.md`).
-  PRD `.claude/prds/mod-127-toolbox-binding.prd.md` (three milestones: 1 typed binding and resolver, 2 MCP server kind,
-  3 command and env-preset kinds). **Phase M1 landed (`b5568a7d`..`ce895975`, 2026-11-15, on `hr/MOD-127`):** plan
-  `.claude/plans/mod-127-toolbox-binding-m1.plan.md` (fact-checked). Migration `0041_toolbox_binding` renames
-  `skill_binding` to `toolbox_binding` (`kind`, `ref_id`, `workspace_id`, `item_kind_id`; one forward migration, rows
-  keep their meaning, no dual read); `SkillLevel` is `Global < Workspace < Project < ItemKind < Phase`; one resolver
-  (`bound_skills(ResolveScope)`) on both stores with the run's workspace (`Run.workspace_id`, none for a chat run) and
-  the item's kind; the Skills tab attaches at the two new levels. Deliberately left for M2: the Rust `BindingKind` type
-  (the schema has `kind`, only `skill` exists) and the run's frozen tool set (skills stay live-resolved at each step).
-  The migration number renumbers at `scripts/hr collect` if a sibling lands first, which moves the count pins.
-  **Phase M2 landed (`319696ae`..`a1a1d5c1`, 2026-11-16, on `hr/MOD-127`):** plan
-  `.claude/plans/mod-127-toolbox-binding-m2.plan.md` (fact-checked; briefs and the three-area review fix round beside
-  it). Migration `0042_mcp_server` adds `mcp_server` and widens `toolbox_binding.kind`; `BindingLevel`, `Binding`,
-  `BindingKey`, `BindingRef` and `BindingKind` replace the skill-named types (the `set_skill_binding` seam names
-  stay); one `resolve_mcp` serves both stores. A run's MCP set is frozen at run start in `GraphSnapshot.toolbox` and
-  `SnapshotPhase.mcp` (built in `resolve_with`; resume never re-freezes; a pre-M2 snapshot launches htui's own server
-  only). Each step plans its launch with `plan_mcp` by `DriverCaps.{mcp_stdio, mcp_http}` (Claude CLI stdio and http,
-  ACP stdio) and records every server in `mcp_choices` of the trim record (v 6); secrets are project secret names
-  resolved only into the agent environment; the Skills tab gains an MCP servers view and a configurable
-  `skills.prev_view` act. Known gaps, not silent: chat sessions get no bound servers (plan D11); `Binding` still
-  carries no kind field (a server row holds its id in `skill_id`, ids are kept disjoint, consumers tell kinds by
-  lookup: a tidy for M3 or its own item); the MCP view shares the Library's key context; the prompt preview shows no
-  mcp rows; delete-reach counts include server rows; a failed binding write is taken by whichever view is busy. Owed
-  on the host: the merged-tree Postgres gate (the migration renumbers at collect if a sibling lands first, which moves
-  the count pins) and one real Claude CLI run with a stdio server. The gate here was green except
-  `cache::the_spawned_refresher_passes_and_follows_the_scope`, the known load flake (passes alone). Open: M3 (command
-  and env-preset kinds, the htui agent adding entries unasked).
 - [ ] **MOD-128 - Toolbox bundle entries with linked parts and probe status** (from ANA-40, §8 P4). `R-LATER-7`,
   `R-AGT-10`, `R-BOX-2`, `R-TUI-7`. A bundle record (Gortex, Headroom, Serena, Graphify) is one `tools` entry with
   linked parts, each toggleable alone, default-on for coding projects and switchable off per project; the box
   probe reports install, daemon and proxy status per part, which may need `box_probe_spec` beyond `kind:path`
   (unverified). "Coding projects" are those whose type has `project_type.coding` (shipped by MOD-146,
-  `docs/decisions/mod/mod-146.md`). Blocked on ANA-39 and MOD-127.
+  `docs/decisions/mod/mod-146.md`). Blocked on ANA-39 (MOD-127 is done, `docs/decisions/mod/mod-127.md`: the
+  generic binding and its `BindingKind`/`BindingRef` are the seam a bundle part attaches through).
 - [ ] **MOD-129 - Hooks, sub-agents and mods as run resources; plugin import into parts** (from ANA-40, §8 P5, P6).
   `R-SKL-4`, `R-TUI-7`, `R-ID-5`, `R-ID-4`. Capability flags on the agent registry row, per-run materialisation
   in an htui-owned location or by launch arguments (never into a managed repository), skip-and-record on mismatch;
   starts with a spike on loading mods per run under isolation, which is unverified. Then extend `R-SKL-4` import so
   a Claude Code plugin yields one bundle with skill, command, sub-agent, hook, MCP and mod parts. Blocked on
-  MOD-127 and MOD-128.
+  MOD-128 (MOD-127 is done, `docs/decisions/mod/mod-127.md`).
 - [ ] **MOD-140 - The planner's MCP tools and run-time changes** (from ANA-33, `docs/ANA-33.md` §7.6, §10). `R-MCP-2`,
   `R-MCP-1`, `R-ID-6`, `R-ORCH-1`. `plan_bounds`, `plan_submit` and `plan_status` in `htui-mcp`, with a fenced
   `run_plan` proposal writer in the `write_step_document` style; the `ToolScope` role and plan scope set in
@@ -1201,6 +1170,6 @@ items it follows are done.
 | Area    | Open                                                                                     |
 |---------|-------------------------------------------------------------------------------------------|
 | ANA-N   | 5 (ANA-25 learned weights, ANA-31 agy isolation, ANA-32 warm-start measurement, ANA-39 mandatory context tools, ANA-41 project workflows) |
-| MOD-N   | 71 (MOD-16 Windows verification, MOD-27 consult-mode spawn_subagent, MOD-75 agent question tool, MOD-43 remote dispatch, MOD-44 container env, MOD-131 driven targets, MOD-132 target preparation and bundle collect, MOD-134 forge adapter and credentials, MOD-135 close-out checklist, MOD-136 coordinator turns, MOD-145 folder repos and repo-less runs, MOD-148 per-type seeds, MOD-151 tool guidance, MOD-153 test results and presets, MOD-154 status requests, MOD-155 pending links and citations, MOD-156 document_patch, MOD-157 attachment tools, MOD-161 related items at draft time, MOD-162 retrieval benchmark, MOD-165 lesson detector, MOD-166 memory freshness, MOD-167 memory in Qdrant, MOD-168 global memory scope, MOD-169 memory measurement, MOD-46 NOTIFY streaming, MOD-47 control plane, MOD-48 config manager, MOD-88 item-graph flow mode, MOD-94 permission answers outside the TUI, MOD-98 summary phase, MOD-99 error-reporting endpoint, MOD-100 retention sweep, MOD-101 step exit code, MOD-102 workspace prompt scope, MOD-103 chat per session, MOD-104 identity bootstrap, MOD-105 claude login and install, MOD-106 primary repo, MOD-107 priority and labels, MOD-108 boxes and repos, MOD-109 settings surfaces, MOD-110 agents and quota, MOD-111 run control, MOD-112 agent context over MCP, MOD-113 prompt library, MOD-114 TUI notifications/coverage/attachments/editor, MOD-117 workspace components, MOD-118 requirements in Workspaces, MOD-119 Backlog redesign, MOD-120 graphs redesign, MOD-121 Chat groups and htui agent, MOD-123 Settings redesign, MOD-124 Toolbox and workflow editor, MOD-126 light model, MOD-127 generic binding and kinds, MOD-128 bundles, MOD-129 hooks/sub-agents/mods run resources, MOD-140 planner tools and run-time changes, MOD-142 runs pane for divided runs, MOD-143 subgraph nodes, MOD-171 per-graph run bounds, MOD-172 part keys with / or @, MOD-173 new key defaults give way, MOD-174 graph editor polish, MOD-175 Qdrant admin deadline, MOD-176 worktree resume without reflogs, MOD-8 import; deferred MOD-36 weighted assignment, MOD-3 diff, MOD-5 tracker) |
+| MOD-N   | 70 (MOD-16 Windows verification, MOD-27 consult-mode spawn_subagent, MOD-75 agent question tool, MOD-43 remote dispatch, MOD-44 container env, MOD-131 driven targets, MOD-132 target preparation and bundle collect, MOD-134 forge adapter and credentials, MOD-135 close-out checklist, MOD-136 coordinator turns, MOD-145 folder repos and repo-less runs, MOD-148 per-type seeds, MOD-151 tool guidance, MOD-153 test results and presets, MOD-154 status requests, MOD-155 pending links and citations, MOD-156 document_patch, MOD-157 attachment tools, MOD-161 related items at draft time, MOD-162 retrieval benchmark, MOD-165 lesson detector, MOD-166 memory freshness, MOD-167 memory in Qdrant, MOD-168 global memory scope, MOD-169 memory measurement, MOD-46 NOTIFY streaming, MOD-47 control plane, MOD-48 config manager, MOD-88 item-graph flow mode, MOD-94 permission answers outside the TUI, MOD-98 summary phase, MOD-99 error-reporting endpoint, MOD-100 retention sweep, MOD-101 step exit code, MOD-102 workspace prompt scope, MOD-103 chat per session, MOD-104 identity bootstrap, MOD-105 claude login and install, MOD-106 primary repo, MOD-107 priority and labels, MOD-108 boxes and repos, MOD-109 settings surfaces, MOD-110 agents and quota, MOD-111 run control, MOD-112 agent context over MCP, MOD-113 prompt library, MOD-114 TUI notifications/coverage/attachments/editor, MOD-117 workspace components, MOD-118 requirements in Workspaces, MOD-119 Backlog redesign, MOD-120 graphs redesign, MOD-121 Chat groups and htui agent, MOD-123 Settings redesign, MOD-124 Toolbox and workflow editor, MOD-126 light model, MOD-128 bundles, MOD-129 hooks/sub-agents/mods run resources, MOD-140 planner tools and run-time changes, MOD-142 runs pane for divided runs, MOD-143 subgraph nodes, MOD-171 per-graph run bounds, MOD-172 part keys with / or @, MOD-173 new key defaults give way, MOD-174 graph editor polish, MOD-175 Qdrant admin deadline, MOD-176 worktree resume without reflogs, MOD-8 import; deferred MOD-36 weighted assignment, MOD-3 diff, MOD-5 tracker) |
 | CLEAN-N | 0 |
 | TOOL-N  | 3 (TOOL-12 sandbox settings hardening, TOOL-13 requirement-citation check, TOOL-18 dev Postgres crash) |
