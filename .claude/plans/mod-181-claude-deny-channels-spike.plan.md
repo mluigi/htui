@@ -1,6 +1,6 @@
 # Plan: MOD-181 — Spike: Claude deny channels and read-before-edit
 
-**Status: IN PROGRESS 2026-11-17 — routed `plan` by `/handoff-run` (C3 only), confirm waived.**
+**Status: DONE 2026-11-17 — routed `plan` by `/handoff-run` (C3 only), confirm waived; T1–T3 probed, T4 synthesis below.**
 
 **Source**: `HANDOFF.md` MOD-181 (from ANA-39, `docs/ANA-39.md` §6.2, §7.1, §7.2, §7.5, §9, §10 P5).
 **Requirements**: `R-LATER-7`, `R-AGT-5`, `R-ID-5`, `R-ID-6`.
@@ -252,11 +252,14 @@ git worktree list; git branch --list 'htui/mod181-*'   # no residue
 
 ## Acceptance
 
-- [ ] Q1–Q7 each have a verdict with raw evidence; inconclusive or owed cases are named as such
-- [ ] Both adapter versions covered for Q1
-- [ ] Q3 covered on Opus and Sonnet
-- [ ] Findings folded into MOD-178, MOD-129, MOD-177 and MOD-128 HANDOFF lines
-- [ ] No residue (worktrees, branches, `~/.claude` writes)
+- [x] Q1–Q7 each have a verdict with raw evidence; inconclusive or owed cases are named as such (Q4 live half owed on the host)
+- [x] Both adapter versions covered for Q1
+- [x] Q3 covered on Opus and Sonnet
+- [x] Findings folded into MOD-178, MOD-129, MOD-177 and MOD-128 HANDOFF lines
+- [x] No residue (worktrees, branches, `~/.claude` writes)
+
+Review: rust-reviewer R1 (2 High, 7 Medium, lows; harness re-run safety, no verdict overturned) fixed in
+`97893e7c`, `89860cb0`, `abebb120`; fix diff re-checked by one verifier (2 Medium, 3 Low; Mediums and two Lows repaired in `00b8556e`).
 
 ## Verified claims
 
@@ -277,4 +280,24 @@ git worktree list; git branch --list 'htui/mod181-*'   # no residue
 
 ## Probe results
 
-(filled by T4)
+Run 2026-11-17 in the hr sandbox. The tools were `claude` 2.1.326 (models `claude-opus-5-5`,
+`claude-sonnet-5-5`, `claude-haiku-5-5`), `claude-agent-acp` 0.75.0 (bundled CLI 2.1.257) and
+0.108.0 (latest; bundled CLI 2.1.326), Gortex 0.64.11 and agy 1.5.10. Evidence lives in
+`mod-181.probes/T1-results.md` (ACP), `T2-results.md` (CLI) and `T3-results.md` (Gortex and agy);
+each case's raw JSON was under `/tmp/mod181/<task>/` during the run. Re-run any family with its
+driver (`acp.py`, `cli.py`, `gortex_agy.py`, each with `--help`).
+
+| Q | Verdict | Consequence |
+|---|---|---|
+| Q1 | **Works on both adapters.** The client's `_meta.claudeCode.options` is spread over the adapter's defaults (0.75.0 `acp-agent.js:5935`, 0.108.0 `v1/acp-agent.js:7576`). `disallowedTools` is the client's list plus the adapter's own `AskUserQuestion`, so neither drops the other. Live, `Bash(grep -rn:*)` and `Bash(grep -rn *)` refuse with `Permission to use Bash with command … has been denied.` (`tool_call_update` `failed`). `strictMcpConfig` and `allowedTools` pass through too. Built-in `Read`/`Edit`/`Write` are used: no `mcp__acp__*` tools in either adapter. | MOD-178's ACP half is unblocked. The deny goes in `isolation_meta`'s options beside `settings`. |
+| Q1/Q2 rule form | **A command rule is a literal prefix of the command's words, and colon and space forms behave the same.** `grep -rn`, `grep -r -n`, `/usr/bin/grep -rn` (the path is stripped), `rg`, `git grep` and `… \| xargs grep` (pipeline split) are denied. **`Bash(grep -r:*)` does not catch `grep -rn`**, and `grep -nr`, `grep -inr` and `grep -e N -r` run through every rule tried. `bash -c '…'` is not matched by any rule: it is *asked* (refused in `-p` default mode, run under bypass). | `search_commands` must list each flag spelling. The "rule-backed, partial" level is confirmed. |
+| — | **No `Grep` or `Glob` tool exists** in Claude Code 2.1.257 or 2.1.326 on Linux (`init.tools`). | The `Search → Glob, Grep` inversion is a no-op here. The deny set is Bash rules. |
+| Q2 | **`Agent(Explore)` refuses the call but leaves Explore listed** in `init.agents` (CLI E1, ACP A3, both versions). The refusal is absent from `result.permission_denials`. **The parent's deny rules apply inside a general-purpose subagent** (CLI G1/G2, ACP A4): the subagent's `grep -rn` call, tagged with `parent_tool_use_id`, is refused. | `extra_deny: [Agent(Explore)]` works. No extra subagent plumbing is needed. |
+| Q3 | **Edit's read check is on only when Read is not in the tool list.** Read available: Edit succeeds after Read (V0), with no read at all (V1, X1), after a hook-denied Read (V4) and after a Bash `cat` (V5). Read denied or removed (V2, X2, X6): Edit fails `File has not been read yet` unless the file was read with Bash `cat` (X4). An MCP read never counts (V2, X3). A path-scoped `Read(./src/**)` deny refuses Edit **and** Write under that path (V3). Opus and Sonnet behaved the same. | Keeping Read (ANA-39 7.2) is required for Edit. A Read **redirect** by a hook (MOD-129) is safe for Edit. Read **removal** with an MCP reader breaks Edit. |
+| Q4 | **Partly settled; the live deny is owed on the host.** `agy acp` 1.5.10 has no `--settings`, but `agy --settings '<json>' acp` is accepted and its JSON is validated up front (unknown key or wrong type: exit 1). `agy acp --settings` is rejected. Deny **rule strings are not validated**. A per-session settings file is read from `~/.gemini/<app-data-dir>/[<cli_dir_name>/]settings.json`, unvalidated, and `--app-data-dir` must be relative. Every `session/new` answered `Authentication required` (no login in the sandbox), so whether either channel reaches the session is unproven. | MOD-178's agy row waits on the host run `python3 -I .claude/plans/mod-181.probes/gortex_agy.py --out /tmp/mod181/host-q4 q4live`. Input to ANA-31. |
+| Q5 | **The user's own MCP servers do not load under isolation** (CLI `ISOLATION_ARGS`: `--setting-sources ""` alone drops them; ACP `isolation_meta`: `settingSources: []`). Without isolation, htui's same-named `gortex` wins and the user's is never started: no duplicate. **The claude.ai account connectors (`mcp__claude_ai_*`) still load under isolation.** `--strict-mcp-config` / `strictMcpConfig: true` drops them and keeps htui's server (CLI M2, ACP A5strict). | A row that opts out of isolation (`user_extensions`) loads the user's servers, but htui's `gortex` still wins by name. Account connectors are a gap in MOD-91's isolation, recorded for MOD-178 (strict MCP config in coding sessions). |
+| Q6 | **`ask` calls an LLM only when a provider is configured.** Here, with none set, it fails in about 3 ms (`ask.research is unavailable in this server configuration`) with no outbound connections. A throwaway daemon pointed at a fake Ollama endpoint sent it the question as a chat request. The provider is read from the **daemon's** env or config, including a repo's own `.gortex.yaml`; `gortex mcp`'s env does not set it. An unreachable provider answers empty with an `error` field and **without `isError`**. `search_symbols` can also call the LLM (`assist`) when a provider is set. | `ask` stays removed (`R-ID-6`): htui cannot control a box's or repo's provider config. htui cannot set `assist` on an agent's own calls, so on a box or repo with a provider configured `search_symbols` may reach an LLM. That is recorded as a risk for MOD-128's readiness probe to surface ("provider configured"), not a blocker. |
+| Q7 | **`gortex mcp` started in an htui-shaped locked worktree serves the worktree's own content** (`exact:true`, `actual_view: worktree:<id>`). An explicit worktree view per call from the primary works too. The first call took about 10 s while the overlay graph was pending; later calls took under 0.6 s. In 1 of 7 creations, sessions opened about 4 s after `worktree add` got `repo_not_tracked` (not reproduced in 5 retries). An **untracked repo is refused**, not auto-tracked. `gortex mcp` starts a daemon itself when none answers. `readonly` publishes the legacy names (`read_file`, `search_symbols`, … 145 tools), not `read`/`search`, never includes `ask` or the edit/memory-write tools, but keeps memory reads (`query_memories`, `query_notes`, `distill_session`), `review`, `overlay_*`, `proxy_*`, `set_planning_mode` and `workflow`. **`GORTEX_TOOLS` env overrides `--tools`.** | MOD-177: setting the server's cwd to the step tree is enough to pin the view. Treat `repo_not_tracked` on a fresh tree as "warming". MOD-128: the readiness probe's expected names follow the preset's legacy names. MOD-178: strip `GORTEX_TOOLS` and deny the readonly preset's memory and session-mutator tools. |
+
+Owed: Q4's live half (host, agy logged in). The ACP Edit/Write route to disk is a source fact only (no
+ACP case wrote a file).

@@ -15,6 +15,16 @@
   Also refresh "Parallel runs" below: drop the closed ID and promote what it unblocked.
 - Every item cites the requirement IDs it addresses (`R-NF-4`).
 
+**Current status (2026-11-17):** **MOD-181 is done** (`docs/decisions/mod/mod-181.md`; spike, no product code):
+- Claude's deny channels hold on the CLI and on the ACP adapter, both the pin and latest. Command rules are literal
+  prefixes, so the search deny lists every flag spelling.
+- Linux Claude has no Grep or Glob tool.
+- Subagents inherit the deny.
+- Edit needs no prior read while Read is in the tool list, so Read is kept and may be redirected by a hook.
+- Isolation drops the user's MCP servers but not the claude.ai connectors (`--strict-mcp-config` does).
+- Gortex serves an htui worktree from its cwd, and its `ask` uses an LLM only when a provider is configured.
+- The agy deny channel is owed on the host. MOD-178 is no longer blocked on it.
+
 **Current status (2026-11-17):** **ANA-39 is concluded** (`docs/decisions/ana/ana-39.md`, `docs/ANA-39.md`; merged on
 main): Gortex is the one mandatory code reader in coding sessions and the default; Serena and
 Graphify are optional and off by default; Headroom is a compressor, MCP route only. Search is removed and recursive
@@ -130,7 +140,6 @@ items it follows are done.
 **Wave 1 (together)**
 
 - MOD-132: opus
-- MOD-181: opus
 - MOD-179: opus
 - MOD-43: opus
 - MOD-166: opus
@@ -193,6 +202,10 @@ items it follows are done.
   guard or an `R-ID-5` amendment. **Requirements review note (2026-10-15):** `R-ID-5` now allows a
   row to opt out of isolation, provided Settings shows it (MOD-109 builds that part). What is left
   here is how `agy` is isolated.
+  **MOD-181 input (2026-11-17, `docs/decisions/mod/mod-181.md`):** agy 1.5.10's ACP server takes per-session
+  settings through the global flag (`agy --settings '<json>' acp`; JSON validated up front, rule strings not) or a
+  settings file at `~/.gemini/<app-data-dir>/[<cli_dir_name>/]settings.json` (unvalidated; `--app-data-dir` must be
+  relative). Whether either reaches a session is unproven: agy was not logged in in the sandbox.
 - [ ] **ANA-32 - Measure warm start against the one-second budget** (from the 2026-10-14
   requirements audit). `R-STO-6`, `R-NF-3`. `R-STO-6` sets "under one second with a warm cache and a
   reachable Postgres on the reference workstation"; MOD-6 (`docs/decisions/mod/mod-6.md:127`) said to
@@ -1039,7 +1052,11 @@ items it follows are done.
   Per-entry catalogue data: pinned version range and preset, the tool names it expects, an `edit_tools` list, an
   `excerpt` command (MOD-180), per-tool hygiene env (7.4). Probe seed entries for the four tools; a **readiness
   probe** kind (not installed, not running, warming, wrong surface, ready) that never auto-starts a daemon; an
-  installed-vs-latest column in the probe status. MOD-177 and MOD-180 build on it.
+  installed-vs-latest column in the probe status. MOD-177 and MOD-180 build on it. **MOD-181 input (2026-11-17,
+  `docs/decisions/mod/mod-181.md`):** Gortex's `readonly` preset publishes the legacy names (`read_file`,
+  `search_symbols`, …, 145 tools; list in `.claude/plans/mod-181.probes/T3-results.md`), not `read`/`search`, so
+  the row's expected names follow the preset. A configured LLM provider (daemon env or config, or a repo's
+  `.gortex.yaml`) turns on `ask` and `search_symbols`' assist mode: surface it in the probe status.
 - [ ] **MOD-129 - Hooks, sub-agents and mods as run resources; plugin import into parts** (from ANA-40, §8 P5, P6).
   `R-SKL-4`, `R-TUI-7`, `R-ID-5`, `R-ID-4`. Capability flags on the agent registry row, per-run materialisation
   in an htui-owned location or by launch arguments (never into a managed repository), skip-and-record on mismatch;
@@ -1047,7 +1064,10 @@ items it follows are done.
   a Claude Code plugin yields one bundle with skill, command, sub-agent, hook, MCP and mod parts. Blocked on
   MOD-128 (MOD-127 is done, `docs/decisions/mod/mod-127.md`). **ANA-39 input (2026-11-17, `docs/ANA-39.md` §7.2, §10):** an htui-owned PreToolUse
   hook (`gortex hook --agent <x>` speaks Claude, Codex, Gemini and Antigravity) is the route for a per-denial
-  reason and for Read redirection in coding sessions, only after MOD-181 shows it safe.
+  reason and for Read redirection in coding sessions. MOD-181 (`docs/decisions/mod/mod-181.md`) showed it safe
+  for Edit while Read stays in the tool list: Edit's read check is off then. Removing Read in favour of an MCP
+  reader makes Edit fail ("File has not been read yet"), and a path-scoped `Read(...)` deny also refuses Edit and
+  Write.
 - [ ] **MOD-177 - Coding sessions: frozen coding-ness and reader admission** (from ANA-39, `docs/ANA-39.md`
   §7.3, §7.5, §7.7, §8 Q5, Q6, Q8, Q11). `R-LATER-7`, `R-NF-2`. Resolve at run start, into the run snapshot beside
   `GraphSnapshot.toolbox`, whether the session is a coding session: the project's type has `coding`, the reader
@@ -1057,7 +1077,12 @@ items it follows are done.
   the daemon, run without, switch off for this project) after a ready deadline setting (default 120 s). Pin the
   reader's cwd or view to the step tree (`McpServer` has no `cwd` today); `gortex track` is a permission card once
   per repo and box. Record "run without", "not served: copy mode" and "reader lost" on the step. Ships before
-  MOD-148 with "switch off" on the card. Blocked on MOD-128.
+  MOD-148 with "switch off" on the card. Blocked on MOD-128. **MOD-181 input (2026-11-17,
+  `docs/decisions/mod/mod-181.md`):** `gortex mcp` started with its cwd in an htui locked worktree serves that tree
+  (`exact:true`, `worktree:<id>` view), so a `cwd` on the binding pins the view. The first call waits about 10 s
+  for the overlay. A session opened right after `worktree add` may answer `repo_not_tracked` (1 in 7): treat that
+  as "warming" and retry. An untracked repo is refused, not auto-tracked. `gortex mcp` starts a daemon when none
+  answers, and the daemon rewrites `~/.gortex/config.yaml` as worktrees come and go.
 - [ ] **MOD-178 - Agent-row tool dialect and context deny set** (from ANA-39, `docs/ANA-39.md` §7.1, §7.2,
   §8 Q4, Q12). `R-AGT-5`, `R-MCP-4`, `R-LATER-7`, `R-ENT-13`. Move `claude::tool_names` into agent-row data
   (`tool_names`, `search_commands`, `extra_deny`), seeded for `claude-cli`, `claude` and `agy`. In a coding
@@ -1066,8 +1091,25 @@ items it follows are done.
   ACP's session options and as relay rules, behind a per-project "search deny" switch (default on) and only
   where the reader indexes the repo's languages; Read is kept. Bind Gortex read-only (`--tools readonly,-ask`):
   the entry's `edit_tools` join `McpServer.deny` when the step denies edits, memory and forge tools always.
-  Settings shows each row's enforcement level (removed, rule-backed partial, steered only). Blocked on MOD-128;
-  the ACP half also on MOD-181.
+  Settings shows each row's enforcement level (removed, rule-backed partial, steered only). Blocked on MOD-128.
+  **MOD-181 input (2026-11-17, `docs/decisions/mod/mod-181.md`):**
+  - **ACP:** `disallowedTools` in `isolation_meta`'s options works on adapter 0.75.0 and 0.108.0. The adapter
+    appends its own `AskUserQuestion`.
+  - **Command rules:** a rule is a literal word prefix, and colon and space forms behave the same, so
+    `search_commands` must list each flag spelling. `grep -r` does not catch `grep -rn`; `grep -nr`, `grep -inr`
+    and `grep -e x -r` slip through; `bash -c` matches no rule.
+  - **No `Grep`/`Glob` tools** exist on Linux, so the `Search` inversion denies nothing there.
+  - **Explore and subagents:** `Agent(Explore)` refuses the call but leaves Explore listed. Subagents inherit the
+    deny.
+  - **Account connectors:** the claude.ai connectors (`mcp__claude_ai_*`) survive isolation. Add
+    `--strict-mcp-config` / `strictMcpConfig: true`, which keeps htui's server.
+  - **Gortex:** `readonly` still carries memory reads (`query_memories`, `query_notes`, `distill_session`),
+    `review`, `overlay_*`, `proxy_*`, `set_planning_mode` and `workflow`; deny them. Strip `GORTEX_TOOLS`, which
+    overrides `--tools`. `ask` stays removed: it calls an LLM whenever the daemon or a repo's `.gortex.yaml`
+    configures a provider.
+  - **agy:** use `agy --settings '<json>' acp` (`agy acp` has no `--settings`). Deny strings are unvalidated.
+    Whether the deny reaches the session is owed on the host:
+    `python3 -I .claude/plans/mod-181.probes/gortex_agy.py --out /tmp/mod181/host-q4 q4live`.
 - [ ] **MOD-179 - Installer for Toolbox tools through box tool managers** (from ANA-39, `docs/ANA-39.md` §7.4,
   §8 Q10). `R-AGT-10`, `R-AGT-11`. Lift `install::plan`/`run` off `&Agent` so a job names a catalogue part;
   new `InstallSource` values for brew (cask), scoop (bucket), mise (`github:`, `pipx:`), `uv tool` and a signed
@@ -1083,13 +1125,6 @@ items it follows are done.
   `TIER1_TOUCHED` today); `excerpt_pass` takes providers from the run's frozen toolbox, the Backlog preview from
   the resolved one; local box only, skipped and recorded in `ExcerptAudit.provider_set` on a remote target.
   Gortex `context -f json` seeded. Blocked on MOD-128 (and MOD-127's command kind).
-- [ ] **MOD-181 - Spike: Claude deny channels and read-before-edit** (from ANA-39, `docs/ANA-39.md` §9, §10).
-  `R-LATER-7`, `R-AGT-5`, `R-ID-5`, `R-ID-6`. Probe on the pinned (0.75.0) and latest Claude ACP adapter:
-  `disallowedTools` in `_meta.claudeCode.options`; `Agent(Explore)` and subagent inheritance; Edit after a denied
-  or redirected Read on Opus and Sonnet; agy `--settings` `permissions.deny` under `agy acp`; whether a user's own
-  MCP servers load under isolation (a duplicate `gortex` server); whether Gortex's `ask` calls an LLM; the Gortex
-  overlay served for an htui `worktree add --lock` tree when `gortex mcp` starts there. Scratch
-  `CLAUDE_CONFIG_DIR` only. Not blocked.
 - [ ] **MOD-140 - The planner's MCP tools and run-time changes** (from ANA-33, `docs/ANA-33.md` §7.6, §10). `R-MCP-2`,
   `R-MCP-1`, `R-ID-6`, `R-ORCH-1`. `plan_bounds`, `plan_submit` and `plan_status` in `htui-mcp`, with a fenced
   `run_plan` proposal writer in the `write_step_document` style; the `ToolScope` role and plan scope set in
@@ -1247,6 +1282,6 @@ items it follows are done.
 | Area    | Open                                                                                     |
 |---------|-------------------------------------------------------------------------------------------|
 | ANA-N   | 4 (ANA-25 learned weights, ANA-31 agy isolation, ANA-32 warm-start measurement, ANA-41 project workflows) |
-| MOD-N   | 75 (MOD-16 Windows verification, MOD-27 consult-mode spawn_subagent, MOD-75 agent question tool, MOD-43 remote dispatch, MOD-44 container env, MOD-131 driven targets, MOD-132 target preparation and bundle collect, MOD-134 forge adapter and credentials, MOD-135 close-out checklist, MOD-136 coordinator turns, MOD-145 folder repos and repo-less runs, MOD-148 per-type seeds, MOD-151 tool guidance, MOD-153 test results and presets, MOD-154 status requests, MOD-155 pending links and citations, MOD-156 document_patch, MOD-157 attachment tools, MOD-161 related items at draft time, MOD-162 retrieval benchmark, MOD-165 lesson detector, MOD-166 memory freshness, MOD-167 memory in Qdrant, MOD-168 global memory scope, MOD-169 memory measurement, MOD-46 NOTIFY streaming, MOD-47 control plane, MOD-48 config manager, MOD-88 item-graph flow mode, MOD-94 permission answers outside the TUI, MOD-98 summary phase, MOD-99 error-reporting endpoint, MOD-100 retention sweep, MOD-101 step exit code, MOD-102 workspace prompt scope, MOD-103 chat per session, MOD-104 identity bootstrap, MOD-105 claude login and install, MOD-106 primary repo, MOD-107 priority and labels, MOD-108 boxes and repos, MOD-109 settings surfaces, MOD-110 agents and quota, MOD-111 run control, MOD-112 agent context over MCP, MOD-113 prompt library, MOD-114 TUI notifications/coverage/attachments/editor, MOD-117 workspace components, MOD-118 requirements in Workspaces, MOD-119 Backlog redesign, MOD-120 graphs redesign, MOD-121 Chat groups and htui agent, MOD-123 Settings redesign, MOD-124 Toolbox and workflow editor, MOD-126 light model, MOD-128 bundles, MOD-129 hooks/sub-agents/mods run resources, MOD-140 planner tools and run-time changes, MOD-142 runs pane for divided runs, MOD-143 subgraph nodes, MOD-171 per-graph run bounds, MOD-172 part keys with / or @, MOD-173 new key defaults give way, MOD-174 graph editor polish, MOD-175 Qdrant admin deadline, MOD-176 worktree resume without reflogs, MOD-177 coding-session admission, MOD-178 agent-row deny set, MOD-179 Toolbox tool installer, MOD-180 command-backed excerpt provider, MOD-181 Claude deny-channel spike, MOD-8 import; deferred MOD-36 weighted assignment, MOD-3 diff, MOD-5 tracker) |
+| MOD-N   | 74 (MOD-16 Windows verification, MOD-27 consult-mode spawn_subagent, MOD-75 agent question tool, MOD-43 remote dispatch, MOD-44 container env, MOD-131 driven targets, MOD-132 target preparation and bundle collect, MOD-134 forge adapter and credentials, MOD-135 close-out checklist, MOD-136 coordinator turns, MOD-145 folder repos and repo-less runs, MOD-148 per-type seeds, MOD-151 tool guidance, MOD-153 test results and presets, MOD-154 status requests, MOD-155 pending links and citations, MOD-156 document_patch, MOD-157 attachment tools, MOD-161 related items at draft time, MOD-162 retrieval benchmark, MOD-165 lesson detector, MOD-166 memory freshness, MOD-167 memory in Qdrant, MOD-168 global memory scope, MOD-169 memory measurement, MOD-46 NOTIFY streaming, MOD-47 control plane, MOD-48 config manager, MOD-88 item-graph flow mode, MOD-94 permission answers outside the TUI, MOD-98 summary phase, MOD-99 error-reporting endpoint, MOD-100 retention sweep, MOD-101 step exit code, MOD-102 workspace prompt scope, MOD-103 chat per session, MOD-104 identity bootstrap, MOD-105 claude login and install, MOD-106 primary repo, MOD-107 priority and labels, MOD-108 boxes and repos, MOD-109 settings surfaces, MOD-110 agents and quota, MOD-111 run control, MOD-112 agent context over MCP, MOD-113 prompt library, MOD-114 TUI notifications/coverage/attachments/editor, MOD-117 workspace components, MOD-118 requirements in Workspaces, MOD-119 Backlog redesign, MOD-120 graphs redesign, MOD-121 Chat groups and htui agent, MOD-123 Settings redesign, MOD-124 Toolbox and workflow editor, MOD-126 light model, MOD-128 bundles, MOD-129 hooks/sub-agents/mods run resources, MOD-140 planner tools and run-time changes, MOD-142 runs pane for divided runs, MOD-143 subgraph nodes, MOD-171 per-graph run bounds, MOD-172 part keys with / or @, MOD-173 new key defaults give way, MOD-174 graph editor polish, MOD-175 Qdrant admin deadline, MOD-176 worktree resume without reflogs, MOD-177 coding-session admission, MOD-178 agent-row deny set, MOD-179 Toolbox tool installer, MOD-180 command-backed excerpt provider, MOD-8 import; deferred MOD-36 weighted assignment, MOD-3 diff, MOD-5 tracker) |
 | CLEAN-N | 0 |
 | TOOL-N  | 3 (TOOL-12 sandbox settings hardening, TOOL-13 requirement-citation check, TOOL-18 dev Postgres crash) |
