@@ -1203,6 +1203,11 @@ pub const CASES: &[&str] = &[
     "collect_run_refuses_a_local_run_and_a_run_not_parked",
     "approving_the_collect_row_is_refused",
     "capture_runs_after_collect_not_at_the_park",
+    // MOD-132 M2 T3 repair: a repo collect brought nothing gets no record, and a collect that
+    // died between its unpark and the run's end is finished or re-parked by recovery.
+    "a_repo_that_collected_nothing_gets_no_integration_record",
+    "a_collect_that_died_before_the_run_ended_ends_it_on_recovery",
+    "a_running_run_over_a_parked_collect_row_re_parks_on_recovery",
 ];
 
 /// Run one case by name.
@@ -19295,6 +19300,15 @@ fn driven_case<'a, H: CaseHarness>(
         "capture_runs_after_collect_not_at_the_park" => {
             Box::pin(capture_runs_after_collect_not_at_the_park(harness))
         }
+        "a_repo_that_collected_nothing_gets_no_integration_record" => Box::pin(
+            a_repo_that_collected_nothing_gets_no_integration_record(harness),
+        ),
+        "a_collect_that_died_before_the_run_ended_ends_it_on_recovery" => {
+            Box::pin(a_collect_that_died_before_the_run_ended_ends_it_on_recovery(harness))
+        }
+        "a_running_run_over_a_parked_collect_row_re_parks_on_recovery" => {
+            Box::pin(a_running_run_over_a_parked_collect_row_re_parks_on_recovery(harness))
+        }
         _ => return None,
     })
 }
@@ -20116,6 +20130,208 @@ async fn a_stopped_run_at_collect_re_parks_on_resume<H: CaseHarness>(harness: &H
     );
 }
 
+/// MOD-132 M2 P9: the collect row's commits are the integration records' source. A `push` repo
+/// whose collect brought nothing gets no record, though the walk committed to it.
+async fn a_repo_that_collected_nothing_gets_no_integration_record<H: CaseHarness>(harness: &H) {
+    let orch = harness.fresh();
+    let (run, push, local) = parked_driven(&orch).await;
+    orch.targets().script_collect(push, CollectOutcome::Nothing);
+    let report = request_and_collect(&orch, run, &[]).await;
+    assert_eq!(report.rest.run, RunStatus::Done);
+    assert_eq!(
+        collect_of(&orch, run, push).await.state,
+        CollectState::Nothing
+    );
+
+    let collect = stage_row(&steps_of(&orch, run).await, COLLECT_KEY);
+    let commits = orch
+        .store()
+        .step_commits(collect.id)
+        .await
+        .expect("MemStore never fails a read")
+        .into_iter()
+        .map(|commit| commit.repo_id)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        commits,
+        [local],
+        "the collect row commits the collected repo only"
+    );
+    assert_eq!(
+        orch.store()
+            .integrations(run)
+            .await
+            .expect("MemStore never fails a read"),
+        Vec::new(),
+        "the walk's commits to `htui` are not what lands: collect brought nothing home"
+    );
+}
+
+/// A parked driven run whose every repo `collect_run` settled `collected`, with the collect
+/// row's commits recorded and the run unparked: the rows a collect leaves when it dies before
+/// the run ends. With `row_done`, it died after the collect row was `done` too. Answers
+/// `(run, push)`.
+async fn collected_then_died<O: Orchestrate>(orch: &O, row_done: bool) -> (RunId, RepoId) {
+    let (run, push, local) = parked_driven(orch).await;
+    orch.request_collect(run, &[])
+        .await
+        .expect("the run waits at collect");
+    let collect = stage_row(&steps_of(orch, run).await, COLLECT_KEY);
+    let now = orch.clock().now();
+    for repo in [push, local] {
+        assert!(
+            orch.store()
+                .settle_collect(
+                    StepFence::Unleased,
+                    run,
+                    repo,
+                    &htui_core::model::CollectSettle::Collected {
+                        tip: FakeTargets::tip_of(repo),
+                    },
+                    now,
+                )
+                .await
+                .expect("the parked run holds no lease"),
+            "the requested row settles"
+        );
+    }
+    let commits = [push, local].map(|repo| htui_core::model::RunStepCommit {
+        run_step_id: collect.id,
+        repo_id: repo,
+        before_hash: FakeTargets::base_of(repo),
+        after_hash: Some(FakeTargets::tip_of(repo)),
+    });
+    orch.store()
+        .record_commits(StepFence::Unleased, collect.id, &commits)
+        .await
+        .expect("the parked run holds no lease");
+    assert!(
+        orch.store()
+            .transition_run(run, RunStatus::AwaitingApproval, RunStatus::Running, now)
+            .await
+            .expect("the run is parked"),
+        "the collect's unpark"
+    );
+    if row_done {
+        assert!(
+            orch.store()
+                .transition_step(
+                    collect.id,
+                    StepStatus::AwaitingApproval,
+                    StepStatus::Done,
+                    now
+                )
+                .await
+                .expect("the collect row is parked"),
+            "the collect row's done"
+        );
+    }
+    (run, push)
+}
+
+/// The sweep of a restarted process adopts `run`, and its walk answers.
+async fn recovered<O: Orchestrate>(orch: &O, run: RunId) -> (O, Resume) {
+    let other = orch.restarted();
+    let adopted = other.sweep().await.expect("the sweep adopts");
+    assert_eq!(
+        adopted
+            .iter()
+            .map(|adopted| adopted.run)
+            .collect::<Vec<_>>(),
+        [run],
+        "{adopted:?}"
+    );
+    let resumed = other.resume(run).await.expect("the adopter walks it");
+    (other, resumed)
+}
+
+/// MOD-132 M2 P9: a collect that died after it unparked the run, before the run ended, is
+/// finished by recovery: every repo is home, so the collect row is `done`, the run ends `done`
+/// and the collected repo gets its record. So is one that died after the row was `done`.
+async fn a_collect_that_died_before_the_run_ended_ends_it_on_recovery<H: CaseHarness>(harness: &H) {
+    for row_done in [false, true] {
+        let orch = harness.fresh();
+        let (run, push) = collected_then_died(&orch, row_done).await;
+        let (other, resumed) = recovered(&orch, run).await;
+        assert!(
+            matches!(
+                resumed,
+                Resume::Walked(Rest {
+                    run: RunStatus::Done,
+                    ..
+                })
+            ),
+            "row_done {row_done}: {resumed:?}"
+        );
+        assert_eq!(run_of(&other, run).await.status, RunStatus::Done);
+        let collect = stage_row(&steps_of(&other, run).await, COLLECT_KEY);
+        assert_eq!(collect.status, StepStatus::Done, "row_done {row_done}");
+        assert_eq!(
+            other
+                .store()
+                .integrations(run)
+                .await
+                .expect("MemStore never fails a read")
+                .iter()
+                .map(|record| (record.repo_id, record.mode))
+                .collect::<Vec<_>>(),
+            [(push, IntegrateMode::Push)],
+            "row_done {row_done}"
+        );
+    }
+}
+
+/// MOD-132 M2 P8: a run left `running` over its parked `collect` row with repos still to
+/// collect (a collect that died after it unparked the run) is parked again by recovery, and
+/// its requested repos are collected after.
+async fn a_running_run_over_a_parked_collect_row_re_parks_on_recovery<H: CaseHarness>(harness: &H) {
+    let orch = harness.fresh();
+    let (run, _, _) = parked_driven(&orch).await;
+    orch.request_collect(run, &[])
+        .await
+        .expect("the run waits at collect");
+    assert!(
+        orch.store()
+            .transition_run(
+                run,
+                RunStatus::AwaitingApproval,
+                RunStatus::Running,
+                orch.clock().now()
+            )
+            .await
+            .expect("the run is parked"),
+        "the collect's unpark"
+    );
+    let parked = stage_row(&steps_of(&orch, run).await, COLLECT_KEY);
+
+    let (other, resumed) = recovered(&orch, run).await;
+    assert!(
+        matches!(
+            resumed,
+            Resume::Walked(Rest {
+                run: RunStatus::AwaitingApproval,
+                ..
+            })
+        ),
+        "{resumed:?}"
+    );
+    let row = stage_row(&steps_of(&other, run).await, COLLECT_KEY);
+    assert_eq!(
+        (row.id, row.status),
+        (parked.id, StepStatus::AwaitingApproval),
+        "the same row, still parked"
+    );
+    assert_eq!(
+        run_of(&other, run).await.status,
+        RunStatus::AwaitingApproval
+    );
+    let report = other
+        .collect_run(run)
+        .await
+        .expect("the requested repos are still to collect");
+    assert_eq!(report.rest.run, RunStatus::Done);
+}
+
 /// MOD-132 M2 P9: a cancel of a parked driven run cancels its `collect` row; its `run_collect`
 /// rows stay as they were.
 async fn cancelling_a_parked_driven_run_cancels_its_collect_row<H: CaseHarness>(harness: &H) {
@@ -20281,8 +20497,8 @@ mod tests {
         assert_eq!(sorted.len(), CASES.len(), "case names are the suite's API");
         assert_eq!(
             CASES.len(),
-            281,
-            "18 + 5 + 13 + 6 + 10 + 18 + 2 + 1 + 1 + 1 + 11 + 1 + 5 + 1 + 1 + 6 + 3 + 5 + 1 + 6 + 3 + 9 + 13 + 17 + 2 + 1 + 10 + 1 + 2 + 1 + 5 + 1 + 6 + 13 + 9 + 6 + 14 + 2 + 4 + 10 + 3 + 2 + 12 + 3 + 1: eighteen before milestone 4 (six ANA-2 §12 criteria, four §4.2 \
+            284,
+            "18 + 5 + 13 + 6 + 10 + 18 + 2 + 1 + 1 + 1 + 11 + 1 + 5 + 1 + 1 + 6 + 3 + 5 + 1 + 6 + 3 + 9 + 13 + 17 + 2 + 1 + 10 + 1 + 2 + 1 + 5 + 1 + 6 + 13 + 9 + 6 + 14 + 2 + 4 + 10 + 3 + 2 + 12 + 3 + 1 + 16 + 3: eighteen before milestone 4 (six ANA-2 §12 criteria, four §4.2 \
              contract lines, the `finish_run` seam, the three gate-table cells only an edited \
              gate reaches, plan D5's intermediate position, milestone 3's two verify outcomes \
              and `CancelRun`), milestone 4's five stage-1 cases (the `allowed_warning` \
@@ -20391,7 +20607,9 @@ mod tests {
              collect, every repo collected, consent asked and given, a refusal retried, one \
              refused repo of two, a refused prepare, a stop and a crash during prepare, a \
              stopped collect re-parked, a cancel, the collect verb's refusals, the refused gate \
-             answer, and capture after collect) 281"
+             answer, and capture after collect) 281, and its repair's three (no record for a \
+             repo collect brought nothing, a collect that died before the run ended finished by \
+             recovery, and a run left running over its parked collect row re-parked) 284"
         );
     }
 

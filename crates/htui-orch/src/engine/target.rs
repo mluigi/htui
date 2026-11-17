@@ -405,6 +405,10 @@ where
     /// ending `done`. A leftover row (a stop or a crash) is re-parked; its `run_collect` rows
     /// become `waiting`, and the item is noted. The walk's trees stay until the run ends.
     ///
+    /// A `running` run over a parked or `done` row is a [`Self::collect_run`] that died between
+    /// its unpark and the run's end: with every repo home the run ends `done` here, else it is
+    /// parked again.
+    ///
     /// # Errors
     /// The store's own; [`EngineError::StaleWrite`] when another writer moved the row or the run.
     pub(super) async fn arrive_at_collect(&self, row: &Run) -> Result<Rest, EngineError> {
@@ -418,6 +422,21 @@ where
                     stage.id
                 }
                 StepStatus::Running => stage.id,
+                // A collect that died between its unpark and the run's end: every repo home
+                // (its commits recorded before the unpark), the run is ended here; repos still
+                // to collect park the run again over its row.
+                StepStatus::AwaitingApproval if row.status == RunStatus::Running => {
+                    let collects = self.parts.store.run_collects(run).await?;
+                    if collects.iter().all(|collect| collect.state.is_home()) {
+                        return self.end_collected(run, Some(stage.id)).await;
+                    }
+                    self.park_the_run(run, self.now()).await?;
+                    return self.resting(&self.run(run).await?).await;
+                }
+                // The same collect, dead after its row was `done`.
+                StepStatus::Done if row.status == RunStatus::Running => {
+                    return self.end_collected(run, None).await;
+                }
                 _ => return self.resting(&self.run(run).await?).await,
             },
             None => {
@@ -679,35 +698,46 @@ where
                 .record_commits(fence, stage.id, &commits)
                 .await?;
         }
-        let now = self.now();
-        if !self.unpark(row, now).await? {
+        if !self.unpark(row, self.now()).await? {
             return Err(stale_run(
                 run,
                 RunStatus::AwaitingApproval,
                 RunStatus::Running,
             ));
         }
-        self.move_step(
+        let rest = self.end_collected(run, Some(stage.id)).await?;
+        Ok(CollectReport {
             run,
-            stage.id,
-            StepStatus::AwaitingApproval,
-            StepStatus::Done,
-            now,
-        )
-        .await?;
+            repos: collects,
+            rest,
+        })
+    }
+
+    /// The end of a collect that brought every repo home, the run already unparked: its
+    /// `collect` row (`stage`, when still parked) `done`, the run `done` (its capture, then its
+    /// integration records from the row's commits), its trees cleaned up and its integrations
+    /// landed. [`Self::arrive_at_collect`] finishes the same way a collect that died part-way.
+    async fn end_collected(&self, run: RunId, stage: Option<StepId>) -> Result<Rest, EngineError> {
+        let now = self.now();
+        if let Some(stage) = stage {
+            self.move_step(
+                run,
+                stage,
+                StepStatus::AwaitingApproval,
+                StepStatus::Done,
+                now,
+            )
+            .await?;
+        }
         self.end_run(run, RunStatus::Done, None, now).await?;
         self.cleanup_walk(run).await?;
         if let Err(err) = Box::pin(self.land(Some(run))).await {
             tracing::warn!(%run, %err, "landing the collected run failed; the sweep retries it");
         }
-        Ok(CollectReport {
-            run,
-            repos: collects,
-            rest: Rest {
-                run: RunStatus::Done,
-                position: None,
-                failure: None,
-            },
+        Ok(Rest {
+            run: RunStatus::Done,
+            position: None,
+            failure: None,
         })
     }
 }
