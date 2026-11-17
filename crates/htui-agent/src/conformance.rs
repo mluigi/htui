@@ -1929,6 +1929,64 @@ impl<S: WriteStore> WriteStore for UsageSpy<'_, S> {
         self.inner.write_run_memory(fence, step, new).await
     }
 
+    // MOD-166 M1: forwarded, never logged.
+    async fn requirement_versions(
+        &self,
+        ids: &[RequirementId],
+    ) -> StoreResult<BTreeMap<RequirementId, i32>> {
+        self.inner.requirement_versions(ids).await
+    }
+
+    async fn flag_memory_suspect(
+        &self,
+        id: MemoryEntryId,
+        expected_version: i32,
+        reason: htui_core::model::SuspectReason,
+        box_id: Option<BoxId>,
+        at: DateTime<Utc>,
+    ) -> StoreResult<MemoryUpdate> {
+        self.inner
+            .flag_memory_suspect(id, expected_version, reason, box_id, at)
+            .await
+    }
+
+    async fn auto_retire_memory(
+        &self,
+        id: MemoryEntryId,
+        expected_version: i32,
+        period: TimeDelta,
+        box_id: Option<BoxId>,
+        at: DateTime<Utc>,
+    ) -> StoreResult<MemoryUpdate> {
+        self.inner
+            .auto_retire_memory(id, expected_version, period, box_id, at)
+            .await
+    }
+
+    async fn reconfirm_memory_entry(
+        &self,
+        id: MemoryEntryId,
+        expected_version: i32,
+        reconfirm: htui_core::model::MemoryReconfirm,
+    ) -> StoreResult<MemoryUpdate> {
+        self.inner
+            .reconfirm_memory_entry(id, expected_version, reconfirm)
+            .await
+    }
+
+    async fn set_memory_trusted(
+        &self,
+        id: MemoryEntryId,
+        expected_version: i32,
+        trusted: bool,
+        author_id: UserId,
+        box_id: Option<BoxId>,
+    ) -> StoreResult<MemoryUpdate> {
+        self.inner
+            .set_memory_trusted(id, expected_version, trusted, author_id, box_id)
+            .await
+    }
+
     // MOD-70: forwarded, never logged (as MOD-42's relay methods).
     async fn request_follow_up(&self, new: NewFollowUp) -> StoreResult<FollowUpRequest> {
         self.inner.request_follow_up(new).await

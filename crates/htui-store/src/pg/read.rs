@@ -47,6 +47,7 @@ use htui_core::model::{
 use htui_core::model::{EnvPreset, EnvPresetCandidate, EnvPresetId, resolve_env_presets};
 use htui_core::model::{PlanStatus, RunPlan, RunPlanId};
 use htui_core::model::{RefusedLanding, RunLanding};
+use htui_core::model::{RequirementStamp, SuspectReason};
 use htui_core::model::{TargetId, TargetSource};
 use htui_core::prompt::settings::SettingKey;
 use htui_core::qdrant::{QDRANT_URL_KEY, StoredQdrantUrl};
@@ -1249,7 +1250,18 @@ impl ReadStore for PgStore {
                    evidence      AS "evidence: Json<MemoryEvidence>",
                    shown_steps,
                    shown_done,
-                   shown_failed
+                   shown_failed,
+                   trusted,
+                   person_touched,
+                   suspect_reason AS "suspect_reason: SuspectReason",
+                   suspect_since,
+                   pin_repo_id   AS "pin_repo_id: RepoId",
+                   pin_commit,
+                   pin_paths,
+                   pin_box_id    AS "pin_box_id: BoxId",
+                   requirement_stamps AS "requirement_stamps: Json<Vec<RequirementStamp>>",
+                   baseline_shown,
+                   baseline_failed
               FROM memory_entry
              WHERE project_id = $1
                AND ($2::text[] IS NULL OR state = ANY($2))

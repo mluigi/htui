@@ -2067,6 +2067,15 @@ impl Isolator for StallAfterReconcile<'_> {
         self.inner.env_files(cwd, extra_dirs)
     }
 
+    fn paths_at<'a>(
+        &'a self,
+        repo: RepoId,
+        commit: &'a str,
+        paths: &'a [String],
+    ) -> IsolatorFuture<'a, Vec<String>> {
+        self.inner.paths_at(repo, commit, paths)
+    }
+
     fn run_branches<'a>(
         &'a self,
         branches: &'a BTreeMap<RepoId, String>,
@@ -6050,4 +6059,69 @@ async fn a_collected_branch_onto_a_moved_remote_is_refused_never_forced() {
         }
     );
     assert_eq!(remote_main(&git, &remote).await, foreign, "never forced");
+}
+
+/// MOD-166 D7: `paths_at` answers those paths the commit's tree holds (a file, a nested file, a
+/// directory), in the order asked; a path the commit lacks, one below a file and one the next
+/// commit removed are dropped. A commit the checkout lacks, and a repo with no checkout here,
+/// answer none.
+#[tokio::test]
+async fn paths_at_answers_the_paths_the_commit_holds() {
+    let Some(git) = skip_without_git!() else {
+        return;
+    };
+    let fix = Fixture::new(Isolation::Worktree, None).await;
+    let core = &fix.core.path;
+    std::fs::create_dir_all(core.join("src/engine")).expect("the directories are made");
+    std::fs::write(core.join("src/engine/capture.rs"), "fn capture() {}\n")
+        .expect("the file is written");
+    std::fs::write(core.join("gone.rs"), "gone\n").expect("the file is written");
+    git_ok(&git, core, &["add", "src/engine/capture.rs", "gone.rs"]).await;
+    git_ok(&git, core, &["commit", "-q", "-m", "nested"]).await;
+    let pinned = head_of(&git, core).await;
+    git_ok(&git, core, &["rm", "-q", "gone.rs"]).await;
+    git_ok(&git, core, &["commit", "-q", "-m", "removed"]).await;
+    let later = head_of(&git, core).await;
+
+    let asked: Vec<String> = [
+        "src/engine/capture.rs",
+        "missing.rs",
+        "f",
+        "f/below_a_file.rs",
+        "src/engine",
+        "gone.rs",
+    ]
+    .map(str::to_owned)
+    .to_vec();
+    assert_eq!(
+        fix.isolator
+            .paths_at(fix.core.id, &pinned, &asked)
+            .await
+            .expect("the read runs"),
+        ["src/engine/capture.rs", "f", "src/engine", "gone.rs"]
+    );
+    assert_eq!(
+        fix.isolator
+            .paths_at(fix.core.id, &later, &asked)
+            .await
+            .expect("the read runs"),
+        ["src/engine/capture.rs", "f", "src/engine"],
+        "the later commit removed `gone.rs`"
+    );
+    assert_eq!(
+        fix.isolator
+            .paths_at(fix.docs.id, &pinned, &asked)
+            .await
+            .expect("the read runs"),
+        Vec::<String>::new(),
+        "`docs` does not hold `core`'s commit"
+    );
+    assert_eq!(
+        fix.isolator
+            .paths_at(RepoId::new(), &pinned, &asked)
+            .await
+            .expect("no checkout is not an error"),
+        Vec::<String>::new(),
+        "a repo with no checkout here"
+    );
 }

@@ -30,6 +30,7 @@ use htui_core::model::{
 };
 use htui_core::model::{CollectConsent, CollectSettle, NewRunCollect, RequestCollect, RunCollect};
 use htui_core::model::{Integration, LandOutcome, TargetBinding, TargetId};
+use htui_core::model::{ItemCitation, MemoryEntryId, MemoryUpdate, RequirementId, SuspectReason};
 use htui_core::store::{ParkOutcome, ReadStore, Result, StepFence, StoreError, WriteStore};
 use serde_json::Value;
 use uuid::Uuid;
@@ -186,6 +187,9 @@ impl htui_core::store::WorkerStore for PgStore {
     async fn links(&self, id: ItemId, hops: u8) -> Result<LinkGraph> {
         ReadStore::links(self, id, hops).await
     }
+    async fn item_requirements(&self, item: ItemId) -> Result<Vec<ItemCitation>> {
+        ReadStore::item_requirements(self, item).await
+    }
     async fn repos(&self, project: ProjectId) -> Result<Vec<Repo>> {
         WriteStore::repos(self, project).await
     }
@@ -206,6 +210,12 @@ impl htui_core::store::WorkerStore for PgStore {
     }
     async fn workspace_stop(&self, workspace: WorkspaceId) -> Result<Option<WorkspaceStop>> {
         WriteStore::workspace_stop(self, workspace).await
+    }
+    async fn requirement_versions(
+        &self,
+        ids: &[RequirementId],
+    ) -> Result<BTreeMap<RequirementId, i32>> {
+        WriteStore::requirement_versions(self, ids).await
     }
     async fn transition(&self, id: ItemId, from: Status, to: Status) -> Result<bool> {
         WriteStore::transition(self, id, from, to).await
@@ -505,6 +515,26 @@ impl htui_core::store::WorkerStore for PgStore {
         new: NewRunMemory,
     ) -> Result<RunMemoryWrite> {
         WriteStore::write_run_memory(self, fence, step, new).await
+    }
+    async fn flag_memory_suspect(
+        &self,
+        id: MemoryEntryId,
+        expected_version: i32,
+        reason: SuspectReason,
+        box_id: Option<BoxId>,
+        at: DateTime<Utc>,
+    ) -> Result<MemoryUpdate> {
+        WriteStore::flag_memory_suspect(self, id, expected_version, reason, box_id, at).await
+    }
+    async fn auto_retire_memory(
+        &self,
+        id: MemoryEntryId,
+        expected_version: i32,
+        period: TimeDelta,
+        box_id: Option<BoxId>,
+        at: DateTime<Utc>,
+    ) -> Result<MemoryUpdate> {
+        WriteStore::auto_retire_memory(self, id, expected_version, period, box_id, at).await
     }
     async fn propose_link(&self, fence: StepFence, link: ProposeLink) -> Result<ItemLink> {
         WriteStore::propose_link(self, fence, link).await
@@ -867,6 +897,9 @@ impl htui_core::store::WorkerStore for Writer {
     async fn links(&self, id: ItemId, hops: u8) -> Result<LinkGraph> {
         ReadStore::links(self, id, hops).await
     }
+    async fn item_requirements(&self, item: ItemId) -> Result<Vec<ItemCitation>> {
+        ReadStore::item_requirements(self, item).await
+    }
     async fn repos(&self, project: ProjectId) -> Result<Vec<Repo>> {
         WriteStore::repos(self, project).await
     }
@@ -887,6 +920,12 @@ impl htui_core::store::WorkerStore for Writer {
     }
     async fn workspace_stop(&self, workspace: WorkspaceId) -> Result<Option<WorkspaceStop>> {
         WriteStore::workspace_stop(self, workspace).await
+    }
+    async fn requirement_versions(
+        &self,
+        ids: &[RequirementId],
+    ) -> Result<BTreeMap<RequirementId, i32>> {
+        WriteStore::requirement_versions(self, ids).await
     }
     async fn transition(&self, id: ItemId, from: Status, to: Status) -> Result<bool> {
         WriteStore::transition(self, id, from, to).await
@@ -1186,6 +1225,26 @@ impl htui_core::store::WorkerStore for Writer {
         new: NewRunMemory,
     ) -> Result<RunMemoryWrite> {
         WriteStore::write_run_memory(self, fence, step, new).await
+    }
+    async fn flag_memory_suspect(
+        &self,
+        id: MemoryEntryId,
+        expected_version: i32,
+        reason: SuspectReason,
+        box_id: Option<BoxId>,
+        at: DateTime<Utc>,
+    ) -> Result<MemoryUpdate> {
+        WriteStore::flag_memory_suspect(self, id, expected_version, reason, box_id, at).await
+    }
+    async fn auto_retire_memory(
+        &self,
+        id: MemoryEntryId,
+        expected_version: i32,
+        period: TimeDelta,
+        box_id: Option<BoxId>,
+        at: DateTime<Utc>,
+    ) -> Result<MemoryUpdate> {
+        WriteStore::auto_retire_memory(self, id, expected_version, period, box_id, at).await
     }
     async fn propose_link(&self, fence: StepFence, link: ProposeLink) -> Result<ItemLink> {
         WriteStore::propose_link(self, fence, link).await

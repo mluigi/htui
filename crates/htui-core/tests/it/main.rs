@@ -1,4 +1,5 @@
 mod capture;
+mod freshness;
 mod mem_store;
 mod prompt_digest;
 mod prompt_golden;

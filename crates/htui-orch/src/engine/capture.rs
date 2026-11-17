@@ -9,17 +9,19 @@
 //! checked against the pack and written through `write_run_memory`. Whatever the turn meets settles
 //! the capture row; the run's own status never moves.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use htui_core::capture::{
-    CAPTURE_TEMPLATE, CaptureOutput, EvidencePack, capture_prompt, capture_trigger, parse_capture,
+    CAPTURE_TEMPLATE, CaptureOutput, CitedKey, EvidencePack, capture_prompt, capture_trigger,
+    parse_capture,
 };
 use htui_core::model::{
     CAPTURE_KEY, CAPTURE_POSITION, CommandQueue, Gate, Isolation, ItemId, MemoryEntryId,
-    NewRunStep, NodeRole, Run, RunId, RunMemoryWrite, RunStep, SnapshotCandidate, SnapshotCapture,
-    SnapshotCaptureModel, SnapshotPhase, SnapshotTemplate, StepId, StepRole, StepStatus,
+    NewMemoryPin, NewRunMemory, NewRunStep, NodeRole, RepoId, Run, RunId, RunMemoryWrite, RunStep,
+    SnapshotCandidate, SnapshotCapture, SnapshotCaptureModel, SnapshotPhase, SnapshotTemplate,
+    StepId, StepRole, StepStatus,
 };
-use htui_core::store::StepFence;
+use htui_core::store::{MEMORY_PIN_OUTSIDE_THE_PROJECT, MEMORY_PIN_REFUSED, StepFence, StoreError};
 
 use super::{
     AgentSelector, Engine, EngineError, GraphSource, Isolator, RecorderStart, SessionKey,
@@ -46,6 +48,17 @@ pub(super) const CAPTURE_CUT: &str = "cut by the walk";
 
 /// The capture turn's output kind: what `open_tools` offers `document_write` for.
 pub(super) const CAPTURE_KIND: &str = "memory_capture";
+
+/// MOD-166 D4, D7: the run's commits a capture writes with.
+#[derive(Debug, Default)]
+struct RunCommits {
+    /// D4's provenance `commit`: the newest `after_hash` of the run's step commits, the last
+    /// finished step's first.
+    provenance: Option<String>,
+    /// Each repo the run committed to with its newest `after_hash`: the primary first, then in
+    /// id order (F2, review M1).
+    repos: Vec<(RepoId, String)>,
+}
 
 /// What a successful capture did, for its item note.
 #[derive(Debug, Default)]
@@ -326,7 +339,8 @@ where
             .await?;
         let phase = capture_phase(model);
         let pack = EvidencePack::build(steps, &self.evidence_outputs(steps).await?);
-        let prompt = capture_prompt(&pack);
+        let cited = self.cited_keys(item).await?;
+        let prompt = capture_prompt(&pack, &cited);
         let trim = prompt
             .trim
             .to_value(self.parts.scrubber)
@@ -383,12 +397,13 @@ where
         let Some(document) = self.output_of(item, &phase, row.id).await? else {
             return Ok(Err(gate::StepFailure::MissingOutput.to_string()));
         };
-        let output = match parse_capture(&document.body, &pack, self.parts.scrubber) {
+        let keys: BTreeSet<String> = cited.into_iter().map(|cited| cited.key).collect();
+        let output = match parse_capture(&document.body, &pack, &keys, self.parts.scrubber) {
             Ok(output) => output,
             Err(refusal) => return Ok(Err(refusal.to_string())),
         };
-        let commit = self.newest_commit(steps).await?;
-        Ok(Ok(self.write_entries(row, output, commit).await?))
+        let commits = self.run_commits(run, steps).await?;
+        Ok(Ok(self.write_entries(row, output, &commits).await?))
     }
 
     /// The latest `command_run.output` of every step the trigger reads (D9's rows), for the
@@ -417,51 +432,120 @@ where
         Ok(outputs)
     }
 
+    /// MOD-166 D6: the keys `item` cites, each once, in key order, with the requirement's body as
+    /// its excerpt: the keys the prompt lists and the only ones a capture may stamp.
+    async fn cited_keys(&self, item: ItemId) -> Result<Vec<CitedKey>, EngineError> {
+        let mut keys = BTreeMap::new();
+        for citation in self.parts.store.item_requirements(item).await? {
+            keys.entry(citation.requirement.key)
+                .or_insert(citation.requirement.body);
+        }
+        Ok(keys
+            .into_iter()
+            .map(|(key, excerpt)| CitedKey { key, excerpt })
+            .collect())
+    }
+
     /// D4's `commit`, which the engine fills and never the model: the newest `after_hash` of
-    /// the run's step commits, the last finished step's first, or `None`.
-    async fn newest_commit(&self, steps: &[RunStep]) -> Result<Option<String>, EngineError> {
+    /// the run's step commits, the last finished step's first, or `None`. MOD-166 D7 (F2,
+    /// review M1): with the newest `after_hash` of each repo the run committed to, the repos a
+    /// pin may name, the primary first and then in id order.
+    async fn run_commits(&self, run: &Run, steps: &[RunStep]) -> Result<RunCommits, EngineError> {
         let mut ordered: Vec<&RunStep> = steps
             .iter()
             .filter(|step| step.role != StepRole::Stage)
             .collect();
         ordered.sort_by_key(|step| (step.finished_at, step.position, step.attempt));
+        let mut provenance = None;
+        let mut newest: BTreeMap<RepoId, String> = BTreeMap::new();
         for step in ordered.into_iter().rev() {
-            let newest = self
-                .parts
-                .store
-                .step_commits(step.id)
-                .await?
-                .into_iter()
-                .find_map(|commit| commit.after_hash);
-            if newest.is_some() {
-                return Ok(newest);
+            for commit in self.parts.store.step_commits(step.id).await? {
+                let Some(hash) = commit.after_hash else {
+                    continue;
+                };
+                provenance.get_or_insert_with(|| hash.clone());
+                newest.entry(commit.repo_id).or_insert(hash);
             }
         }
-        Ok(None)
+        let primary = if newest.len() > 1 {
+            self.parts
+                .store
+                .repos(run.project_id)
+                .await?
+                .into_iter()
+                .find(|repo| repo.is_primary)
+                .map(|repo| repo.id)
+        } else {
+            None
+        };
+        let mut repos: Vec<(RepoId, String)> = newest.into_iter().collect();
+        // Stable: id order stays among the rest.
+        repos.sort_by_key(|(repo, _)| Some(*repo) != primary);
+        Ok(RunCommits { provenance, repos })
+    }
+
+    /// MOD-166 D7: the pin of an entry naming `paths`: those of them the isolator finds at each
+    /// committed repo's newest commit, in the repo that keeps the most (a tie: the earlier of
+    /// [`RunCommits::repos`]). No commit, no path, none surviving, or an isolator `Err` (warned)
+    /// is no pin; a pin never fails the capture. Answers the pin and how many paths it lost.
+    async fn pin_of(
+        &self,
+        row: &RunStep,
+        commits: &RunCommits,
+        paths: &[String],
+    ) -> (Option<NewMemoryPin>, usize) {
+        if paths.is_empty() || commits.repos.is_empty() {
+            return (None, 0);
+        }
+        let mut best: Option<(RepoId, &String, Vec<String>)> = None;
+        for (repo, commit) in &commits.repos {
+            let held = match self.parts.isolator.paths_at(*repo, commit, paths).await {
+                Ok(held) => held,
+                Err(err) => {
+                    tracing::warn!(step = %row.id, %repo, %err, "the capture's pin paths were not read");
+                    continue;
+                }
+            };
+            if !held.is_empty()
+                && best
+                    .as_ref()
+                    .is_none_or(|(_, _, kept)| held.len() > kept.len())
+            {
+                best = Some((*repo, commit, held));
+            }
+        }
+        match best {
+            Some((repo_id, commit, held)) => {
+                let lost = paths.len().saturating_sub(held.len());
+                let pin = NewMemoryPin {
+                    repo_id,
+                    commit: commit.clone(),
+                    paths: held,
+                };
+                (Some(pin), lost)
+            }
+            None => (None, paths.len()),
+        }
     }
 
     /// D11 step 5: each kept entry through `write_run_memory`, one by one (the Postgres write cap
-    /// relies on a single sequential writer per step).
+    /// relies on a single sequential writer per step), with its pin (MOD-166 D7).
     async fn write_entries(
         &self,
         row: &RunStep,
         output: CaptureOutput,
-        commit: Option<String>,
+        commits: &RunCommits,
     ) -> Result<Written, EngineError> {
         let mut written = Written {
             dropped: output.dropped.iter().map(|(_, why)| why.as_str()).collect(),
             ..Written::default()
         };
+        let mut paths_dropped = 0;
         for entry in output.kept {
-            let answer = self
-                .parts
-                .store
-                .write_run_memory(
-                    StepFence::Lease(self.parts.owner),
-                    row.id,
-                    entry.into_new(MemoryEntryId::new(), commit.clone()),
-                )
-                .await?;
+            let (pin, lost) = self.pin_of(row, commits, &entry.paths).await;
+            paths_dropped += lost;
+            let new = entry.into_new(MemoryEntryId::new(), commits.provenance.clone(), pin);
+            let answer = self.write_one(row, new).await?;
             match answer {
                 RunMemoryWrite::Created(_) => written.wrote += 1,
                 RunMemoryWrite::Superseded { .. } => {
@@ -472,7 +556,44 @@ where
                 RunMemoryWrite::CapReached { .. } => written.dropped.push("over_cap"),
             }
         }
+        tracing::debug!(
+            step = %row.id,
+            refs_dropped = output.refs_dropped,
+            paths_dropped,
+            "the capture's refs the parse and the pin dropped"
+        );
         Ok(written)
+    }
+
+    /// One `write_run_memory`; D7 (F2, review store M1): a pin the store refuses
+    /// ([`MEMORY_PIN_REFUSED`], [`MEMORY_PIN_OUTSIDE_THE_PROJECT`]) is warned and the entry
+    /// written once more without it, so a pin never fails the capture.
+    async fn write_one(
+        &self,
+        row: &RunStep,
+        new: NewRunMemory,
+    ) -> Result<RunMemoryWrite, EngineError> {
+        let fence = StepFence::Lease(self.parts.owner);
+        let retry = new.pin.is_some().then(|| NewRunMemory {
+            pin: None,
+            ..new.clone()
+        });
+        match (
+            self.parts.store.write_run_memory(fence, row.id, new).await,
+            retry,
+        ) {
+            (Err(StoreError::Constraint(code)), Some(unpinned))
+                if code == MEMORY_PIN_REFUSED || code == MEMORY_PIN_OUTSIDE_THE_PROJECT =>
+            {
+                tracing::warn!(step = %row.id, %code, "the capture's pin was refused; written unpinned");
+                Ok(self
+                    .parts
+                    .store
+                    .write_run_memory(fence, row.id, unpinned)
+                    .await?)
+            }
+            (answer, _) => Ok(answer?),
+        }
     }
 }
 

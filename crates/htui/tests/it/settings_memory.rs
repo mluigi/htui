@@ -57,6 +57,7 @@ fn entry(
         provenance: None,
         evidence: None,
         usage: htui_core::model::MemoryUsage::default(),
+        freshness: htui_core::model::MemoryFreshness::default(),
     }
 }
 

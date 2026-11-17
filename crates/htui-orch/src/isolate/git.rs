@@ -1230,6 +1230,70 @@ impl Cli {
         let (bytes, overflowed) = captured.stdout.into_bytes();
         Ok(parse_name_only(&bytes, overflowed))
     }
+
+    /// MOD-166 D7: `git diff --no-color --name-only -z --no-renames --no-ext-diff --no-textconv
+    /// <pinned>...<head> -- <paths>` in `repo` under `GIT_LITERAL_PATHSPECS=1`: those of `paths`
+    /// the default branch changed since its merge-base with `pinned`, as
+    /// [`name_only`](Cli::name_only) reads them.
+    ///
+    /// Three-dot, so a pin on a run branch that is not merged yet is not flagged by the run's own
+    /// work, and a `--no-ff` merge (which makes the pin an ancestor of `head`) compares exactly.
+    /// The paths are literal: a `*` or a `:` in one is a name, never a pattern or a magic
+    /// pathspec. No path asks nothing, and answers none without spawning git. Not retried: a read.
+    ///
+    /// # Errors
+    /// [`IsolateError::Refused`] when `pinned` or `head` starts with `-` (never an option);
+    /// [`IsolateError::Git`] as [`name_only`](Cli::name_only)'s, a revision the repository does
+    /// not hold among them.
+    pub async fn changed_since(
+        &self,
+        repo: &Path,
+        pinned: &str,
+        head: &str,
+        paths: &[String],
+    ) -> Result<NameOnly, IsolateError> {
+        if paths.is_empty() {
+            return Ok(NameOnly::default());
+        }
+        if pinned.starts_with('-') || head.starts_with('-') {
+            return Err(IsolateError::Refused(format!(
+                "git diff: `{pinned}...{head}` is not a range"
+            )));
+        }
+        let range = format!("{pinned}...{head}");
+        let mut args = vec![
+            OsStr::new("diff"),
+            OsStr::new("--no-color"),
+            OsStr::new("--name-only"),
+            OsStr::new("-z"),
+            OsStr::new("--no-renames"),
+            OsStr::new("--no-ext-diff"),
+            OsStr::new("--no-textconv"),
+            OsStr::new(&range),
+            OsStr::new("--"),
+        ];
+        args.extend(paths.iter().map(OsStr::new));
+        let captured = self
+            .run_captured(
+                "diff",
+                repo,
+                &args,
+                &[("GIT_LITERAL_PATHSPECS", "1")],
+                Capture::HeadBytes,
+                Input::Null,
+            )
+            .await?;
+        if captured.code != Some(0) {
+            return Err(Exited {
+                code: captured.code,
+                stdout: String::new(),
+                stderr: captured.stderr,
+            }
+            .failure("diff"));
+        }
+        let (bytes, overflowed) = captured.stdout.into_bytes();
+        Ok(parse_name_only(&bytes, overflowed))
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -2661,6 +2725,51 @@ fn has_commit_in(repo: &gix::Repository, hex: &str) -> Result<bool, IsolateError
         .try_find_object(id)
         .map_err(|err| IsolateError::Git(format!("cannot look up {hex}: {err}")))?;
     Ok(object.is_some_and(|object| object.kind == gix::object::Kind::Commit))
+}
+
+/// MOD-166 D7: those of `paths` that `commit`'s tree holds, as a file, a directory or a link, in
+/// the order given. Each path is repo-relative with `/` separators (`normalise_pin_path`'s); one
+/// that runs on below a file is not held. A commit this repository does not hold answers none.
+///
+/// A `gix` read beside [`has_commit`]: no `git` child, no lock.
+///
+/// # Errors
+/// [`IsolateError::Git`] when the repository cannot be opened, `commit` is not a hash, or a
+/// lookup fails.
+pub fn paths_at(path: &Path, commit: &str, paths: &[String]) -> Result<Vec<String>, IsolateError> {
+    let repo = open(path)?;
+    if !has_commit_in(&repo, commit)? {
+        return Ok(Vec::new());
+    }
+    let fail = |err: &dyn std::fmt::Display| {
+        IsolateError::Git(format!("cannot read the tree of {commit}: {err}"))
+    };
+    let tree = repo
+        .find_commit(parse_oid(commit)?)
+        .map_err(|err| fail(&err))?
+        .tree()
+        .map_err(|err| fail(&err))?;
+    let mut held = Vec::new();
+    'paths: for wanted in paths {
+        let parts: Vec<&[u8]> = wanted.as_bytes().split(|byte| *byte == b'/').collect();
+        if parts.iter().any(|part| part.is_empty()) {
+            continue;
+        }
+        // Each leading component must be a directory: a lookup never descends through a file.
+        for depth in 1..=parts.len() {
+            let Some(entry) = tree
+                .lookup_entry(parts[..depth].iter().copied())
+                .map_err(|err| fail(&err))?
+            else {
+                continue 'paths;
+            };
+            if depth < parts.len() && !entry.mode().is_tree() {
+                continue 'paths;
+            }
+        }
+        held.push(wanted.clone());
+    }
+    Ok(held)
 }
 
 /// `HEAD`'s parents as hex, in order (`gix-0.87.1/src/object/commit.rs:154`).

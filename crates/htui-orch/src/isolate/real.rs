@@ -2201,6 +2201,27 @@ impl Isolator for GixIsolator {
         })
     }
 
+    /// MOD-166 D7: [`git::paths_at`] in the repo's checkout on this box, on the blocking pool. A
+    /// repo with no checkout here, or a commit the checkout lacks, answers none.
+    fn paths_at<'a>(
+        &'a self,
+        repo: RepoId,
+        commit: &'a str,
+        paths: &'a [String],
+    ) -> IsolatorFuture<'a, Vec<String>> {
+        Box::pin(async move {
+            let Some(checkout) = self.config.repos.get(&repo) else {
+                return Ok(Vec::new());
+            };
+            let (local, commit, paths) = (
+                checkout.local_path.clone(),
+                commit.to_owned(),
+                paths.to_vec(),
+            );
+            blocking(move || git::paths_at(&local, &commit, &paths)).await
+        })
+    }
+
     /// MOD-133 M3 D3: an in-place tree of a repo with a run branch refuses before any tree is
     /// read or merged; then per tree, a `worktree`/`copy` tree with a run branch lands onto it
     /// (`GixIsolator::reconcile_onto_branch`) and every other tree as before.

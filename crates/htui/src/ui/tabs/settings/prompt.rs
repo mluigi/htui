@@ -44,7 +44,7 @@ use htui_core::model::{AgentSummary, IntegrateMode, Scope};
 use htui_core::prompt::settings::{
     resolve_allow_env_files, resolve_box_hostname, resolve_budget, resolve_compete_fan_out,
     resolve_excerpt_caps, resolve_hops, resolve_light_model, resolve_max_skill_tokens,
-    resolve_memory_capture,
+    resolve_memory_capture, resolve_memory_suspect_retire_days,
 };
 use htui_core::prompt::{Budget, BudgetSource, LightModel, SettingKey, SettingKind};
 use htui_core::store::SettingRung;
@@ -1189,7 +1189,7 @@ impl SettingsSection for PromptSection {
                 theme,
             ),
             // There is no empty case below this one: the `App` group is always the registry's
-            // fourteen.
+            // fifteen.
             (None, Some(snapshot)) => {
                 let width = rows.width;
                 let (entries, focus) = self.entries(snapshot, width);
@@ -1322,6 +1322,30 @@ fn effective(
             };
             let number = i64::try_from(days).unwrap_or(i64::MAX);
             (days.to_string(), Some(number), source)
+        }
+        // MOD-166 M1 D9: the sweep's own reader. The source is the first rung whose value it
+        // reads — a project value inside the range, then an App one — else the default, so a
+        // stored value it ignores never names its rung.
+        SettingKey::MemorySuspectRetireDays => {
+            let days = resolve_memory_suspect_retire_days(project, app);
+            let spec = key.spec();
+            let read = |value: Option<&Value>| {
+                value
+                    .and_then(Value::as_i64)
+                    .is_some_and(|n| (spec.min..=spec.max).contains(&n))
+            };
+            let source = if read(project_value) {
+                BudgetSource::Project
+            } else if read(app.get(key.key())) {
+                BudgetSource::AppSetting
+            } else {
+                BudgetSource::AppSettingDefault
+            };
+            (
+                days.to_string(),
+                Some(i64::from(days)),
+                label::setting_source(source),
+            )
         }
         // MOD-164 D7: the agent by name and the model, or `not set`; a stored value the resolver
         // does not read is named under the row rather than shown as a choice.

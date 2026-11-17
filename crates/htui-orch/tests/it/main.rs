@@ -4,6 +4,7 @@ mod git_setup;
 mod gix_isolator;
 mod infer;
 mod landing;
+mod memory_freshness;
 mod review_loop;
 mod run_branch;
 mod target_bundle;

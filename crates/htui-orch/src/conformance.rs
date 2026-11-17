@@ -1215,6 +1215,18 @@ pub const CASES: &[&str] = &[
     "a_running_run_over_a_settled_prepare_row_ends_on_recovery",
     "a_driven_pull_request_run_makes_no_run_branches_call",
     "a_prepared_repo_without_its_checkout_path_is_registered_again",
+    // MOD-166 M1 T5: a capture's pin and stamps (blueprint D6, D7): paths pinned at the run's
+    // newest commit, missing paths dropped and no pin when none survive, only the item's cited
+    // keys stamped, and no pin without a commit.
+    "a_capture_pins_paths_at_the_runs_newest_commit",
+    "a_capture_drops_missing_paths_and_pins_none_when_none_survive",
+    "a_capture_stamps_only_requirements_the_item_cites",
+    "a_capture_without_commits_writes_no_pin",
+    // MOD-166 M1 F2: a pin in the repo that keeps the most paths (review M1), an isolator error
+    // meaning no pin (L12), and a pin the store refuses retried unpinned (store M1, L7).
+    "a_capture_pins_the_repo_that_keeps_the_most_paths",
+    "a_capture_whose_paths_lookup_fails_writes_no_pin",
+    "a_capture_whose_pin_is_refused_writes_the_entry_unpinned",
 ];
 
 /// Run one case by name.
@@ -1631,6 +1643,27 @@ fn capture_case<'a, H: CaseHarness>(
             Box::pin(a_sibling_ending_during_a_live_capture_leaves_it_be(harness))
         }
         "a_live_capture_admits_nothing_new" => Box::pin(a_live_capture_admits_nothing_new(harness)),
+        "a_capture_pins_paths_at_the_runs_newest_commit" => {
+            Box::pin(a_capture_pins_paths_at_the_runs_newest_commit(harness))
+        }
+        "a_capture_drops_missing_paths_and_pins_none_when_none_survive" => {
+            Box::pin(a_capture_drops_missing_paths_and_pins_none_when_none_survive(harness))
+        }
+        "a_capture_stamps_only_requirements_the_item_cites" => {
+            Box::pin(a_capture_stamps_only_requirements_the_item_cites(harness))
+        }
+        "a_capture_without_commits_writes_no_pin" => {
+            Box::pin(a_capture_without_commits_writes_no_pin(harness))
+        }
+        "a_capture_pins_the_repo_that_keeps_the_most_paths" => {
+            Box::pin(a_capture_pins_the_repo_that_keeps_the_most_paths(harness))
+        }
+        "a_capture_whose_paths_lookup_fails_writes_no_pin" => {
+            Box::pin(a_capture_whose_paths_lookup_fails_writes_no_pin(harness))
+        }
+        "a_capture_whose_pin_is_refused_writes_the_entry_unpinned" => Box::pin(
+            a_capture_whose_pin_is_refused_writes_the_entry_unpinned(harness),
+        ),
         _ => return None,
     })
 }
@@ -9086,6 +9119,398 @@ async fn capture_notes<O: Orchestrate>(orch: &O, item: ItemId) -> Vec<String> {
         .into_iter()
         .filter(|note| note.starts_with("memory capture"))
         .collect()
+}
+
+/// MOD-166 D6: a capture answer of `gotcha` entries, each `(subject, paths, requirements)`,
+/// citing block `S1` with [`FAILING_OUTPUT`].
+fn capture_answer_with(entries: &[(&str, &[&str], &[&str])]) -> String {
+    let entries: Vec<serde_json::Value> = entries
+        .iter()
+        .map(|(subject, paths, requirements)| {
+            serde_json::json!({
+                "kind": "gotcha",
+                "subject": subject,
+                "body": "Run `cargo sqlx prepare` when the offline data goes stale.",
+                "evidence": [{ "block": "S1", "quote": FAILING_OUTPUT }],
+                "paths": paths,
+                "requirements": requirements,
+            })
+        })
+        .collect();
+    serde_json::json!({ "entries": entries }).to_string()
+}
+
+/// `HTUI`'s memory entry on `subject`.
+///
+/// # Panics
+/// When there is none, or more than one.
+async fn entry_on<O: Orchestrate>(orch: &O, subject: &str) -> MemoryEntry {
+    let entries = htui_memory(orch).await;
+    let found: Vec<&MemoryEntry> = entries
+        .iter()
+        .filter(|entry| entry.subject == subject)
+        .collect();
+    let [entry] = found.as_slice() else {
+        panic!("one entry on {subject:?}: {entries:?}");
+    };
+    (*entry).clone()
+}
+
+/// MOD-166 D7: with a repo in scope, a capture pins the paths it names at the run's newest
+/// commit (the provenance's `commit`), in the repo that commit is in, asking the isolator which
+/// paths that commit holds. The item note is the same as before.
+async fn a_capture_pins_paths_at_the_runs_newest_commit<H: CaseHarness>(harness: &H) {
+    let orch = harness.fresh();
+    let repo = primary_repo(&orch).await;
+    feat_3_retried(&orch, 1, |_| {}).await;
+    set_light_model(&orch);
+    script_capture(
+        &orch,
+        &capture_answer_with(&[(
+            "Stale offline data",
+            &["crates/htui-store/.sqlx", "./crates/htui-store/src/pg.rs"],
+            &[],
+        )]),
+    );
+    let (run, rest) = start(&orch, ids::HTUI_FEAT_3).await;
+    assert_eq!(rest.run, RunStatus::Done, "the retry passed");
+    assert_eq!(run_of(&orch, run).await.repo_scope, [repo]);
+
+    let entry = entry_on(&orch, "Stale offline data").await;
+    let commit = entry
+        .provenance
+        .as_ref()
+        .and_then(|provenance| provenance.commit.clone())
+        .expect("a run with a repo in scope has a newest commit");
+    let mut ordered: Vec<RunStep> = steps_of(&orch, run)
+        .await
+        .into_iter()
+        .filter(|step| step.role != StepRole::Stage)
+        .collect();
+    ordered.sort_by_key(|step| (step.finished_at, step.position, step.attempt));
+    let last = ordered.last().expect("the run walked steps");
+    let newest = orch
+        .store()
+        .step_commits(last.id)
+        .await
+        .expect("MemStore never fails a read")
+        .into_iter()
+        .find_map(|row| row.after_hash);
+    assert_eq!(Some(commit.clone()), newest, "D4: the last step's commit");
+    let paths = vec![
+        "crates/htui-store/.sqlx".to_owned(),
+        "crates/htui-store/src/pg.rs".to_owned(),
+    ];
+    assert_eq!(
+        orch.isolator().paths_at_requests(),
+        [(repo, commit.clone(), paths.clone())],
+        "D7: the parsed paths, asked at the pinned commit"
+    );
+    let pin = entry
+        .freshness
+        .pin
+        .expect("the paths survived, so the entry is pinned");
+    assert_eq!(
+        (pin.repo_id, pin.commit.as_str(), pin.paths),
+        (Some(repo), commit.as_str(), paths)
+    );
+    assert!(entry.freshness.stamps.is_empty(), "no key was named");
+    assert_eq!(
+        capture_notes(&orch, ids::HTUI_FEAT_3).await,
+        ["memory capture: wrote 1 (superseded 0), kept a person's entry 0, dropped 0"],
+        "D7: the item note is unchanged"
+    );
+}
+
+/// MOD-166 D7: a path the pinned commit lacks is dropped from the pin; an entry none of whose
+/// paths survive is written unpinned, never dropped.
+async fn a_capture_drops_missing_paths_and_pins_none_when_none_survive<H: CaseHarness>(
+    harness: &H,
+) {
+    let orch = harness.fresh();
+    let repo = primary_repo(&orch).await;
+    feat_3_retried(&orch, 1, |_| {}).await;
+    set_light_model(&orch);
+    orch.isolator()
+        .missing_paths(["src/gone.rs", "src/also_gone.rs"]);
+    script_capture(
+        &orch,
+        &capture_answer_with(&[
+            ("Stale offline data", &["src/gone.rs", "src/kept.rs"], &[]),
+            ("Prepare after a rename", &["src/also_gone.rs"], &[]),
+        ]),
+    );
+    let (run, rest) = start(&orch, ids::HTUI_FEAT_3).await;
+    assert_eq!(rest.run, RunStatus::Done);
+    assert_eq!(orch.isolator().paths_at_requests().len(), 2);
+
+    let kept = entry_on(&orch, "Stale offline data").await;
+    let pin = kept.freshness.pin.expect("one path survived");
+    assert_eq!(
+        (pin.repo_id, pin.paths),
+        (Some(repo), vec!["src/kept.rs".to_owned()])
+    );
+    let unpinned = entry_on(&orch, "Prepare after a rename").await;
+    assert_eq!(unpinned.freshness.pin, None, "no path survived: no pin");
+    assert!(
+        unpinned
+            .provenance
+            .as_ref()
+            .is_some_and(|provenance| provenance.commit.is_some()),
+        "the provenance still carries the commit"
+    );
+    assert_eq!(
+        capture_notes(&orch, ids::HTUI_FEAT_3).await,
+        ["memory capture: wrote 2 (superseded 0), kept a person's entry 0, dropped 0"],
+        "{run}"
+    );
+}
+
+/// MOD-166 D6, D7: the prompt lists the keys the run's item cites with an excerpt, and the
+/// entry is stamped with only those of its keys the item cites, at the requirement's version.
+async fn a_capture_stamps_only_requirements_the_item_cites<H: CaseHarness>(harness: &H) {
+    let orch = harness.fresh();
+    feat_3_retried(&orch, 1, |_| {}).await;
+    set_light_model(&orch);
+    orch.store()
+        .cite(
+            ids::HTUI_FEAT_3,
+            ids::REQ_ENT_1,
+            htui_core::model::CitationKind::Addresses,
+            None,
+        )
+        .await
+        .expect("both rows exist and the requirement is active");
+    script_capture(
+        &orch,
+        &capture_answer_with(&[("Stale offline data", &[], &["R-ENT-1", "R-STO-1"])]),
+    );
+    let (run, rest) = start(&orch, ids::HTUI_FEAT_3).await;
+    assert_eq!(rest.run, RunStatus::Done);
+
+    let prompt = prompt_text(&orch, capture_row(&steps_of(&orch, run).await).id).await;
+    assert!(
+        prompt.contains("R-ENT-1: Every item has a stable key"),
+        "the cited key and its excerpt:\n{prompt}"
+    );
+    assert!(
+        !prompt.contains("R-STO-1"),
+        "an uncited key is not listed:\n{prompt}"
+    );
+
+    let entry = entry_on(&orch, "Stale offline data").await;
+    assert_eq!(
+        entry.freshness.stamps,
+        [htui_core::model::RequirementStamp {
+            requirement_id: ids::REQ_ENT_1,
+            key: "R-ENT-1".to_owned(),
+            version: 2,
+        }],
+        "`R-STO-1` is not cited by the item"
+    );
+    assert_eq!(entry.freshness.pin, None, "no repo in scope");
+}
+
+/// MOD-166 D7: a run with no step commit (no repo in scope) has no commit to pin at, so the
+/// paths it names are never looked up and the entry is written unpinned.
+async fn a_capture_without_commits_writes_no_pin<H: CaseHarness>(harness: &H) {
+    let orch = harness.fresh();
+    feat_3_retried(&orch, 1, |_| {}).await;
+    set_light_model(&orch);
+    script_capture(
+        &orch,
+        &capture_answer_with(&[("Stale offline data", &["src/lib.rs"], &[])]),
+    );
+    let (run, rest) = start(&orch, ids::HTUI_FEAT_3).await;
+    assert_eq!(rest.run, RunStatus::Done);
+    assert!(run_of(&orch, run).await.repo_scope.is_empty());
+
+    let entry = entry_on(&orch, "Stale offline data").await;
+    assert_eq!(
+        entry
+            .provenance
+            .as_ref()
+            .and_then(|provenance| provenance.commit.clone()),
+        None
+    );
+    assert_eq!(entry.freshness.pin, None);
+    assert!(
+        orch.isolator().paths_at_requests().is_empty(),
+        "no commit: nothing to look up"
+    );
+}
+
+/// MOD-166 M1 F2 (review M1): a run that committed to two repos asks each of them for an
+/// entry's paths, at that repo's newest commit, and pins the repo that keeps the most; a tie
+/// goes to the primary. The provenance's `commit` keeps its meaning (D4).
+async fn a_capture_pins_the_repo_that_keeps_the_most_paths<H: CaseHarness>(harness: &H) {
+    let orch = harness.fresh();
+    let htui = primary_repo(&orch).await;
+    let docs = RepoId::new();
+    orch.store()
+        .create_repo(NewRepo {
+            id: docs,
+            project_id: ids::PROJECT_HTUI,
+            name: "docs".to_owned(),
+            remote_url: None,
+            default_branch: "main".to_owned(),
+            is_primary: false,
+        })
+        .await
+        .expect("a second repo of another name");
+    feat_3_retried(&orch, 1, |_| {}).await;
+    touch(&orch, ids::HTUI_FEAT_3, &["htui:src/**", "docs:guide/**"]).await;
+    set_light_model(&orch);
+    orch.isolator()
+        .missing_paths_in(htui, ["guide/a.md", "guide/b.md"]);
+    orch.isolator().missing_paths_in(docs, ["src/lib.rs"]);
+    script_capture(
+        &orch,
+        &capture_answer_with(&[
+            (
+                "Stale offline data",
+                &["src/lib.rs", "guide/a.md", "guide/b.md"],
+                &[],
+            ),
+            ("Prepare after a rename", &["README.md"], &[]),
+        ]),
+    );
+    let (run, rest) = start(&orch, ids::HTUI_FEAT_3).await;
+    assert_eq!(rest.run, RunStatus::Done, "the retry passed");
+    let mut scope = run_of(&orch, run).await.repo_scope;
+    scope.sort();
+    let mut both = vec![htui, docs];
+    both.sort();
+    assert_eq!(scope, both);
+
+    let mut ordered: Vec<RunStep> = steps_of(&orch, run)
+        .await
+        .into_iter()
+        .filter(|step| step.role != StepRole::Stage)
+        .collect();
+    ordered.sort_by_key(|step| (step.finished_at, step.position, step.attempt));
+    let mut newest: std::collections::BTreeMap<RepoId, String> = std::collections::BTreeMap::new();
+    let mut provenance = None;
+    for step in ordered.iter().rev() {
+        for row in orch
+            .store()
+            .step_commits(step.id)
+            .await
+            .expect("MemStore never fails a read")
+        {
+            if let Some(hash) = row.after_hash {
+                provenance.get_or_insert_with(|| hash.clone());
+                newest.entry(row.repo_id).or_insert(hash);
+            }
+        }
+    }
+    assert_eq!(
+        newest.len(),
+        2,
+        "the run committed to both repos: {newest:?}"
+    );
+
+    let entry = entry_on(&orch, "Stale offline data").await;
+    assert_eq!(
+        entry
+            .provenance
+            .as_ref()
+            .and_then(|provenance| provenance.commit.clone()),
+        provenance,
+        "D4: the provenance's commit is the newest step's first"
+    );
+    let pin = entry.freshness.pin.expect("docs keeps two of the paths");
+    assert_eq!(
+        (pin.repo_id, pin.commit.as_str(), pin.paths),
+        (
+            Some(docs),
+            newest[&docs].as_str(),
+            vec!["guide/a.md".to_owned(), "guide/b.md".to_owned()]
+        )
+    );
+    let tie = entry_on(&orch, "Prepare after a rename").await;
+    let pin = tie.freshness.pin.expect("both repos keep the path");
+    assert_eq!(
+        (pin.repo_id, pin.commit.as_str()),
+        (Some(htui), newest[&htui].as_str()),
+        "a tie goes to the primary repo"
+    );
+    let asked: std::collections::BTreeSet<(RepoId, String)> = orch
+        .isolator()
+        .paths_at_requests()
+        .into_iter()
+        .map(|(repo, commit, _)| (repo, commit))
+        .collect();
+    assert_eq!(
+        asked,
+        newest
+            .into_iter()
+            .collect::<std::collections::BTreeSet<_>>(),
+        "each repo asked at its own newest commit"
+    );
+}
+
+/// MOD-166 M1 F2 (review L12): an `Err` from the isolator's `paths_at` means no pin; the entry
+/// is written and the capture succeeds.
+async fn a_capture_whose_paths_lookup_fails_writes_no_pin<H: CaseHarness>(harness: &H) {
+    let orch = harness.fresh();
+    primary_repo(&orch).await;
+    feat_3_retried(&orch, 1, |_| {}).await;
+    set_light_model(&orch);
+    orch.isolator().paths_at_error("git cat-file failed");
+    script_capture(
+        &orch,
+        &capture_answer_with(&[("Stale offline data", &["src/lib.rs"], &[])]),
+    );
+    let (run, rest) = start(&orch, ids::HTUI_FEAT_3).await;
+    assert_eq!(rest.run, RunStatus::Done);
+    assert_eq!(orch.isolator().paths_at_requests().len(), 1);
+
+    let entry = entry_on(&orch, "Stale offline data").await;
+    assert_eq!(entry.freshness.pin, None, "an isolator error is no pin");
+    assert_eq!(
+        capture_row(&steps_of(&orch, run).await).status,
+        StepStatus::Done
+    );
+    assert_eq!(
+        capture_notes(&orch, ids::HTUI_FEAT_3).await,
+        ["memory capture: wrote 1 (superseded 0), kept a person's entry 0, dropped 0"]
+    );
+}
+
+/// MOD-166 M1 F2 (review store M1, L7; D7): a pin the store refuses never fails the capture:
+/// the entry is written again without one.
+async fn a_capture_whose_pin_is_refused_writes_the_entry_unpinned<H: CaseHarness>(harness: &H) {
+    let orch = harness.fresh();
+    primary_repo(&orch).await;
+    feat_3_retried(&orch, 1, |_| {}).await;
+    set_light_model(&orch);
+    // A path the store's pin check refuses (not normalised).
+    orch.isolator().script_paths_at(["../outside.rs"]);
+    script_capture(
+        &orch,
+        &capture_answer_with(&[("Stale offline data", &["src/lib.rs"], &[])]),
+    );
+    let (run, rest) = start(&orch, ids::HTUI_FEAT_3).await;
+    assert_eq!(rest.run, RunStatus::Done);
+
+    let entry = entry_on(&orch, "Stale offline data").await;
+    assert_eq!(entry.freshness.pin, None, "the refused pin is dropped");
+    assert!(
+        entry
+            .provenance
+            .as_ref()
+            .is_some_and(|provenance| provenance.commit.is_some()),
+        "the provenance still carries the commit"
+    );
+    assert_eq!(
+        capture_row(&steps_of(&orch, run).await).status,
+        StepStatus::Done
+    );
+    assert_eq!(
+        capture_notes(&orch, ids::HTUI_FEAT_3).await,
+        ["memory capture: wrote 1 (superseded 0), kept a person's entry 0, dropped 0"]
+    );
 }
 
 /// MOD-164 D9: a run with no failed step, no retry, no failed verify and no rejection owes no
@@ -20779,8 +21204,8 @@ mod tests {
         assert_eq!(sorted.len(), CASES.len(), "case names are the suite's API");
         assert_eq!(
             CASES.len(),
-            288,
-            "18 + 5 + 13 + 6 + 10 + 18 + 2 + 1 + 1 + 1 + 11 + 1 + 5 + 1 + 1 + 6 + 3 + 5 + 1 + 6 + 3 + 9 + 13 + 17 + 2 + 1 + 10 + 1 + 2 + 1 + 5 + 1 + 6 + 13 + 9 + 6 + 14 + 2 + 4 + 10 + 3 + 2 + 12 + 3 + 1 + 16 + 3 + 4: eighteen before milestone 4 (six ANA-2 §12 criteria, four §4.2 \
+            295,
+            "18 + 5 + 13 + 6 + 10 + 18 + 2 + 1 + 1 + 1 + 11 + 1 + 5 + 1 + 1 + 6 + 3 + 5 + 1 + 6 + 3 + 9 + 13 + 17 + 2 + 1 + 10 + 1 + 2 + 1 + 5 + 1 + 6 + 13 + 9 + 6 + 14 + 2 + 4 + 10 + 3 + 2 + 12 + 3 + 1 + 16 + 3 + 4 + 4: eighteen before milestone 4 (six ANA-2 §12 criteria, four §4.2 \
              contract lines, the `finish_run` seam, the three gate-table cells only an edited \
              gate reaches, plan D5's intermediate position, milestone 3's two verify outcomes \
              and `CancelRun`), milestone 4's five stage-1 cases (the `allowed_warning` \
@@ -20894,7 +21319,12 @@ mod tests {
              recovery, and a run left running over its parked collect row re-parked) 284, and MOD-132 \
              M2 R1's four (a collect that died before its unpark finished by a request, a running \
              run over a settled prepare row ended on recovery, a driven `pull_request` run's walk \
-             making no run branch, and a prepared repo's checkout path registered again) 288"
+             making no run branch, and a prepared repo's checkout path registered again) 288, \
+             and MOD-166 M1 T5's four capture pin and stamp cases (paths pinned at the run's \
+             newest commit, missing paths dropped and no pin when none survive, only the item's \
+             cited keys stamped, and no pin without a commit) 292, and MOD-166 M1 F2's three (a \
+             pin in the repo keeping the most paths, an isolator error as no pin, a refused pin \
+             written unpinned) 295"
         );
     }
 

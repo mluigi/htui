@@ -10,6 +10,7 @@
 
 pub mod capture;
 pub mod clock;
+pub mod freshness;
 pub mod model;
 pub mod prompt;
 pub mod qdrant;

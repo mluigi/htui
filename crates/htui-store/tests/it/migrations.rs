@@ -149,7 +149,7 @@ async fn migrations_apply_on_a_clean_database() {
         applied,
         vec![
             1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24,
-            25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45
+            25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46
         ],
         "0001_init.sql, MOD-2 milestone 5's 0002_agent_probe.sql, MOD-4 milestone 1's \
          0003_orchestration.sql, MOD-4 milestone 4's 0004_max_agents_per_run_default.sql, \
@@ -170,8 +170,9 @@ async fn migrations_apply_on_a_clean_database() {
          0037_stopped_run_index.sql, MOD-159 M1's 0038_indexer_lease.sql, MOD-133 M1's \
          0039_integration.sql, MOD-130 M1's 0040_execution_targets.sql, MOD-127 M1's \
          0041_toolbox_binding.sql, MOD-127 M2's 0042_mcp_server.sql, MOD-132 M2's \
-         0043_run_collect.sql, MOD-127 M3's 0044_command_env_preset.sql and MOD-132 M3's \
-         0045_run_collect_local_tip.sql, in ordinal order"
+         0043_run_collect.sql, MOD-127 M3's 0044_command_env_preset.sql, MOD-132 M3's \
+         0045_run_collect_local_tip.sql and MOD-166 M1's 0046_memory_freshness.sql, in ordinal \
+         order"
     );
 
     let present: BTreeSet<String> = sqlx::query_scalar(
@@ -876,12 +877,14 @@ const MOD146_TABLE_COMMENT: (&str, &str) = (
 
 /// The five `COMMENT ON COLUMN` texts of `0022_memory.sql` (MOD-163 plan D1, D3, D4, D6),
 /// verbatim and in migration order, for [`ANA_COLUMN_COMMENTS`]'s reason.
+/// `0046_memory_freshness.sql` restates `memory_entry.state`, `memory_entry.confirmed_at` and
+/// `memory_entry_revision.reason` (MOD-166 D1), so those three carry 0046's texts.
 const MOD163_COLUMN_COMMENTS: &[(&str, &str, &str)] = &[
     (
         "memory_entry",
         "state",
-        "MOD-163 D4: active and suspect are live, one per folded subject per project; superseded \
-         and retired are closed. Nothing in M1 sets suspect.",
+        "MOD-163 D4, MOD-166 D1: active and suspect are live, one per folded subject per \
+         project; superseded and retired are closed. The freshness sweep sets suspect.",
     ),
     (
         "memory_entry",
@@ -891,8 +894,8 @@ const MOD163_COLUMN_COMMENTS: &[(&str, &str, &str)] = &[
     (
         "memory_entry",
         "confirmed_at",
-        "MOD-163 D3: when the text was last written or confirmed; create and amend set it, retire \
-         and supersede leave it.",
+        "MOD-163 D3, MOD-166 D4: when the text was last written or confirmed; create, amend and \
+         reconfirm set it, retire and supersede leave it.",
     ),
     (
         "memory_entry",
@@ -903,8 +906,9 @@ const MOD163_COLUMN_COMMENTS: &[(&str, &str, &str)] = &[
     (
         "memory_entry_revision",
         "reason",
-        "MOD-163 D1: created, amended, retired or superseded (no CHECK, as \
-         requirement_revision.reason).",
+        "MOD-163 D1, MOD-166 D1: created, amended, retired, superseded, or a freshness reason, \
+         the sweep's suspect_pin, suspect_requirement, suspect_usage and auto_retired among them \
+         (no CHECK, as requirement_revision.reason).",
     ),
 ];
 
@@ -1165,6 +1169,82 @@ const MOD164_COLUMN_COMMENTS: &[(&str, &str, &str)] = &[
         "memory_entry",
         "shown_failed",
         "MOD-164 D5: how many of the steps counted in shown_steps ended failed.",
+    ),
+];
+
+/// The twelve `COMMENT ON COLUMN` texts `0046_memory_freshness.sql` adds (MOD-166 plan D1, D3,
+/// D7, Q1): `memory_entry_revision.author_id` and the eleven new `memory_entry` columns, verbatim
+/// and in migration order, for [`ANA_COLUMN_COMMENTS`]'s reason. Its three restatements are in
+/// [`MOD163_COLUMN_COMMENTS`].
+const MOD166_COLUMN_COMMENTS: &[(&str, &str, &str)] = &[
+    (
+        "memory_entry_revision",
+        "author_id",
+        "MOD-166 Q1: the person who wrote the revision; NULL only on a revision the freshness \
+         sweep wrote (suspect_pin, suspect_requirement, suspect_usage, auto_retired).",
+    ),
+    (
+        "memory_entry",
+        "trusted",
+        "MOD-166 D1: a person marked the entry trusted; usage never makes it suspect.",
+    ),
+    (
+        "memory_entry",
+        "person_touched",
+        "MOD-166 D3: a person amended a run's entry, or re-confirmed or trusted any entry, so a \
+         capture never supersedes it and the sweep never auto-retires it.",
+    ),
+    (
+        "memory_entry",
+        "suspect_reason",
+        "MOD-166 D1: why the entry was last doubted, pin, requirement or usage; set with \
+         suspect_since, and kept on a closed entry for audit.",
+    ),
+    (
+        "memory_entry",
+        "suspect_since",
+        "MOD-166 D1: when the entry was last doubted; set on a suspect entry, NULL on an active \
+         one.",
+    ),
+    (
+        "memory_entry",
+        "pin_repo_id",
+        "MOD-166 D1: the repo the pin's commit and paths are in; NULL again if that repo is \
+         deleted, which reads as a stale pin.",
+    ),
+    (
+        "memory_entry",
+        "pin_commit",
+        "MOD-166 D1: the commit the entry was true at; set with pin_paths, NULL when unpinned.",
+    ),
+    (
+        "memory_entry",
+        "pin_paths",
+        "MOD-166 D1: 1 to 5 repo-relative paths the entry rests on; set with pin_commit.",
+    ),
+    (
+        "memory_entry",
+        "pin_box_id",
+        "MOD-166 D7: the box that pinned the entry, the only box on which a pinned commit missing \
+         from the clone reads as stale; NULL again if that box is deleted.",
+    ),
+    (
+        "memory_entry",
+        "requirement_stamps",
+        "MOD-166 D1: at most 5 [{requirement_id, key, version}], the requirements the entry rests \
+         on as they stood when it was written or confirmed.",
+    ),
+    (
+        "memory_entry",
+        "baseline_shown",
+        "MOD-166 D1: shown_steps at the last amend or re-confirm, or at 0046's deploy; the usage \
+         trigger counts from it.",
+    ),
+    (
+        "memory_entry",
+        "baseline_failed",
+        "MOD-166 D1: shown_failed at the last amend or re-confirm, or at 0046's deploy; the \
+         usage trigger counts from it.",
     ),
 ];
 
@@ -1598,6 +1678,7 @@ async fn the_ana_column_comments_are_present_and_verbatim() {
         .chain(MOD127_M3_COLUMN_COMMENTS)
         .chain(MOD139_COLUMN_COMMENTS)
         .chain(MOD164_COLUMN_COMMENTS)
+        .chain(MOD166_COLUMN_COMMENTS)
         .chain(MOD130_COLUMN_COMMENTS)
         .chain(MOD127_COLUMN_COMMENTS)
     {
@@ -1618,7 +1699,7 @@ async fn the_ana_column_comments_are_present_and_verbatim() {
             Some(*expected),
             "{table}.{column}'s comment is the ANA (or MOD-7, MOD-9, MOD-23, MOD-33, MOD-26, \
              MOD-11, MOD-12, MOD-125, MOD-137, MOD-146, MOD-163, MOD-163 M2, MOD-139, MOD-164, \
-             MOD-130, MOD-127, MOD-127 M2 or MOD-127 M3) text byte for byte"
+             MOD-166, MOD-130, MOD-127, MOD-127 M2 or MOD-127 M3) text byte for byte"
         );
     }
 
@@ -1684,6 +1765,7 @@ async fn the_ana_column_comments_are_present_and_verbatim() {
             .chain(MOD127_M3_COLUMN_COMMENTS)
             .chain(MOD139_COLUMN_COMMENTS)
             .chain(MOD164_COLUMN_COMMENTS)
+            .chain(MOD166_COLUMN_COMMENTS)
             .chain(MOD130_COLUMN_COMMENTS)
             .chain(MOD127_COLUMN_COMMENTS)
             .map(|(table, _, _)| (*table).to_owned())
@@ -1712,6 +1794,7 @@ async fn the_ana_column_comments_are_present_and_verbatim() {
         .chain(MOD127_M3_COLUMN_COMMENTS)
         .chain(MOD139_COLUMN_COMMENTS)
         .chain(MOD164_COLUMN_COMMENTS)
+        .chain(MOD166_COLUMN_COMMENTS)
         .chain(MOD130_COLUMN_COMMENTS)
         .chain(MOD127_COLUMN_COMMENTS)
         .map(|(table, column, _)| ((*table).to_owned(), (*column).to_owned()))
@@ -4618,8 +4701,8 @@ async fn connect_reports_pending_on_a_bare_database() {
 
     assert_eq!(
         db.migrations_at_connect,
-        MigrationState::Pending(45),
-        "forty-five embedded migrations, none applied (through MOD-132 M3's 0045_run_collect_local_tip.sql)"
+        MigrationState::Pending(46),
+        "forty-six embedded migrations, none applied (through MOD-166 M1's 0046_memory_freshness.sql)"
     );
 
     db.drop_db().await;
@@ -4719,8 +4802,8 @@ async fn a_headless_connect_never_migrates() {
     };
     assert_eq!(
         db.migrations_at_connect,
-        MigrationState::Pending(45),
-        "forty-five embedded migrations, through MOD-132 M3's 0045_run_collect_local_tip.sql"
+        MigrationState::Pending(46),
+        "forty-six embedded migrations, through MOD-166 M1's 0046_memory_freshness.sql"
     );
 
     let refused = PgStore::connect_headless(&db.url, &db.identity, HEADLESS_WAIT, PoolSize::TUI)
@@ -4728,8 +4811,8 @@ async fn a_headless_connect_never_migrates() {
         .expect_err("a pending schema is refused");
     assert_eq!(
         refused,
-        HeadlessError::MigrationsPending(45),
-        "every one of the forty-five, through MOD-132 M3's 0045_run_collect_local_tip.sql, is pending"
+        HeadlessError::MigrationsPending(46),
+        "every one of the forty-six, through MOD-166 M1's 0046_memory_freshness.sql, is pending"
     );
     assert_eq!(
         common::count(&db.pool, "_sqlx_migrations").await,
@@ -4751,8 +4834,8 @@ async fn a_headless_connect_never_migrates() {
         .expect_err("no migrations table is every migration pending");
     assert_eq!(
         refused,
-        HeadlessError::MigrationsPending(45),
-        "every one of the forty-five, through MOD-132 M3's 0045_run_collect_local_tip.sql, is pending"
+        HeadlessError::MigrationsPending(46),
+        "every one of the forty-six, through MOD-166 M1's 0046_memory_freshness.sql, is pending"
     );
     let absent: bool = sqlx::query_scalar("SELECT to_regclass('_sqlx_migrations') IS NULL")
         .fetch_one(&db.pool)
@@ -4903,8 +4986,8 @@ async fn applying_migrations_raises_the_target_and_never_lowers_it() {
 
     assert_eq!(
         common::count(&db.pool, "_sqlx_migrations").await,
-        45,
-        "the later applies migrate nothing: the forty-five embedded migrations (through MOD-132 M3's 0045_run_collect_local_tip.sql) are applied once"
+        46,
+        "the later applies migrate nothing: the forty-six embedded migrations (through MOD-166 M1's 0046_memory_freshness.sql) are applied once"
     );
 
     db.drop_db().await;
@@ -10642,6 +10725,447 @@ async fn migration_0045_adds_run_collect_local_tip() {
     }
     set(LOCAL).await.expect("a hash passes");
     assert_eq!(local_tip().await.as_deref(), Some(LOCAL));
+
+    db.drop_db().await;
+}
+
+/// Inserts one `memory_entry_revision` of `entry` at `version` (`kind = 'fact'`), written by
+/// `author` (NULL when `None`) for `reason`; the result is the statement's, so a refusal can be
+/// asserted (MOD-166 plan D1, Q1).
+async fn insert_memory_revision(
+    pool: &sqlx::PgPool,
+    entry: uuid::Uuid,
+    version: i32,
+    author: Option<uuid::Uuid>,
+    reason: &str,
+) -> Result<sqlx::postgres::PgQueryResult, sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO memory_entry_revision \
+             (entry_id, version, kind, subject, body, state, author_id, reason) \
+         VALUES ($1, $2, 'fact', 'subject', 'body', 'active', $3, $4)",
+    )
+    .bind(entry)
+    .bind(version)
+    .bind(author)
+    .bind(reason)
+    .execute(pool)
+    .await
+}
+
+/// MOD-166 plan D1, Q1: `0046_memory_freshness.sql`'s rules. A new entry reads back unflagged,
+/// unpinned, with no stamps and zero baselines. `chk_memory_entry_suspect_reason` takes the three
+/// reasons only; `chk_memory_entry_suspect` sets the reason and its time together, requires them
+/// on a suspect entry, refuses them on an active one and keeps them on a closed one;
+/// `chk_memory_entry_pin` sets the commit and 1 to 5 non-NULL paths together and a repo or a box
+/// only beside them, and a deleted repo or box leaves the commit; `chk_memory_entry_stamps` takes
+/// an array of at most 5 objects, each with a string `requirement_id` and `key` and a number
+/// `version` (review L4); `chk_memory_entry_baseline` holds each baseline within its counter; and
+/// `chk_memory_entry_revision_author` takes a NULL author only for the sweep's four reasons. The
+/// two pin columns have partial indexes behind their `ON DELETE SET NULL`.
+#[tokio::test]
+async fn the_0046_memory_freshness_checks_refuse_what_they_name() {
+    let Some(db) = common::fresh_db().await else {
+        return;
+    };
+    let pool = &db.pool;
+    let user = db.store.this_user().as_uuid();
+    let (project, _) = plant_project_kind(pool, user, "mod166").await;
+    let box_id = insert_box(pool, user).await;
+    let repo = async || -> uuid::Uuid {
+        sqlx::query_scalar(
+            "INSERT INTO repo (project_id, name, remote_url) \
+             VALUES ($1, $2, 'git@example.invalid:core.git') RETURNING id",
+        )
+        .bind(project)
+        .bind(format!("core-{}", uuid::Uuid::now_v7().simple()))
+        .fetch_one(pool)
+        .await
+        .expect("plant a repo")
+    };
+    let mut conn = pool.acquire().await.expect("acquire");
+    let entry = insert_memory_entry(&mut conn, project, user, "Freshness")
+        .await
+        .expect("an entry lands");
+    drop(conn);
+
+    let defaults: (
+        bool,
+        bool,
+        Option<String>,
+        Option<String>,
+        serde_json::Value,
+        i32,
+        i32,
+    ) = sqlx::query_as(
+        "SELECT trusted, person_touched, suspect_reason, pin_commit, requirement_stamps, \
+                    baseline_shown, baseline_failed \
+               FROM memory_entry WHERE id = $1",
+    )
+    .bind(entry)
+    .fetch_one(pool)
+    .await
+    .expect("read the new entry");
+    assert_eq!(
+        defaults,
+        (false, false, None, None, json!([]), 0, 0),
+        "a new entry is untrusted, untouched, unflagged, unpinned and unstamped"
+    );
+
+    let update = async |set: &str| {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE memory_entry SET {set} WHERE id = $1"
+        )))
+        .bind(entry)
+        .execute(pool)
+        .await
+    };
+    for (set, constraint) in [
+        (
+            "state = 'suspect', suspect_reason = 'stale', suspect_since = now()",
+            "chk_memory_entry_suspect_reason",
+        ),
+        ("suspect_reason = 'pin'", "chk_memory_entry_suspect"),
+        ("suspect_since = now()", "chk_memory_entry_suspect"),
+        ("state = 'suspect'", "chk_memory_entry_suspect"),
+        (
+            "suspect_reason = 'usage', suspect_since = now()",
+            "chk_memory_entry_suspect",
+        ),
+        ("pin_commit = 'abc'", "chk_memory_entry_pin"),
+        ("pin_paths = ARRAY['src/lib.rs']", "chk_memory_entry_pin"),
+        (
+            "pin_commit = 'abc', pin_paths = ARRAY[]::text[]",
+            "chk_memory_entry_pin",
+        ),
+        (
+            "pin_commit = 'abc', pin_paths = ARRAY['a','b','c','d','e','f']",
+            "chk_memory_entry_pin",
+        ),
+        (
+            "requirement_stamps = '{}'::jsonb",
+            "chk_memory_entry_stamps",
+        ),
+        (
+            "requirement_stamps = '[1,2,3,4,5]'::jsonb",
+            "chk_memory_entry_stamps",
+        ),
+        (
+            "requirement_stamps = '[null]'::jsonb",
+            "chk_memory_entry_stamps",
+        ),
+        (
+            "requirement_stamps = '[{\"key\": \"R-A-1\", \"version\": 1}]'::jsonb",
+            "chk_memory_entry_stamps",
+        ),
+        (
+            "requirement_stamps = \
+             '[{\"requirement_id\": 7, \"key\": \"R-A-1\", \"version\": 1}]'::jsonb",
+            "chk_memory_entry_stamps",
+        ),
+        (
+            "requirement_stamps = \
+             '[{\"requirement_id\": \"x\", \"key\": [\"R-A-1\"], \"version\": 1}]'::jsonb",
+            "chk_memory_entry_stamps",
+        ),
+        (
+            "requirement_stamps = \
+             '[{\"requirement_id\": \"x\", \"key\": \"R-A-1\", \"version\": \"1\"}]'::jsonb",
+            "chk_memory_entry_stamps",
+        ),
+        (
+            "requirement_stamps = \
+             '[[{\"requirement_id\": \"x\", \"key\": \"R-A-1\", \"version\": 1}]]'::jsonb",
+            "chk_memory_entry_stamps",
+        ),
+        (
+            "pin_commit = 'abc', pin_paths = ARRAY['src/lib.rs', NULL]",
+            "chk_memory_entry_pin",
+        ),
+        (
+            "pin_commit = 'abc', pin_paths = ARRAY[NULL]::text[]",
+            "chk_memory_entry_pin",
+        ),
+        ("baseline_shown = 1", "chk_memory_entry_baseline"),
+        ("baseline_failed = -1", "chk_memory_entry_baseline"),
+    ] {
+        assert_refused(update(set).await, "23514", constraint, set);
+    }
+    let pin_repo = repo().await;
+    for (column, value) in [("pin_repo_id", pin_repo), ("pin_box_id", box_id)] {
+        let set = format!("{column} = '{value}'");
+        assert_refused(
+            update(&set).await,
+            "23514",
+            "chk_memory_entry_pin",
+            "a repo or a box with no pinned commit",
+        );
+    }
+
+    let stamps = |count: usize| {
+        let stamp = r#"{"requirement_id": "0190a000-0000-7000-8000-000000000001", "key": "R-A-1", "version": 2}"#;
+        format!(
+            "requirement_stamps = '[{}]'::jsonb",
+            vec![stamp; count].join(",")
+        )
+    };
+    assert_refused(
+        update(&stamps(6)).await,
+        "23514",
+        "chk_memory_entry_stamps",
+        "six well-formed stamps",
+    );
+    let five_stamps = stamps(5);
+    for set in [
+        "state = 'suspect', suspect_reason = 'pin', suspect_since = now()",
+        "state = 'retired'",
+        "pin_commit = 'abc', pin_paths = ARRAY['a','b','c','d','e']",
+        five_stamps.as_str(),
+        "shown_steps = 2, shown_failed = 1, baseline_shown = 2, baseline_failed = 1",
+    ] {
+        update(set)
+            .await
+            .unwrap_or_else(|err| panic!("`{set}` is admitted: {err}"));
+    }
+    let suspicion: (String, Option<String>) =
+        sqlx::query_as("SELECT state, suspect_reason FROM memory_entry WHERE id = $1")
+            .bind(entry)
+            .fetch_one(pool)
+            .await
+            .expect("read the retired entry");
+    assert_eq!(
+        suspicion,
+        ("retired".to_owned(), Some("pin".to_owned())),
+        "a closed entry keeps why it was doubted, for audit"
+    );
+
+    update(&format!(
+        "pin_repo_id = '{pin_repo}', pin_box_id = '{box_id}', pin_paths = ARRAY['src/lib.rs']"
+    ))
+    .await
+    .expect("a pin naming its repo and box");
+    sqlx::query("DELETE FROM repo WHERE id = $1")
+        .bind(pin_repo)
+        .execute(pool)
+        .await
+        .expect("delete the pin's repo");
+    sqlx::query("DELETE FROM box WHERE id = $1")
+        .bind(box_id)
+        .execute(pool)
+        .await
+        .expect("delete the pin's box");
+    let pin: (
+        Option<uuid::Uuid>,
+        Option<uuid::Uuid>,
+        Option<String>,
+        Option<Vec<String>>,
+    ) = sqlx::query_as(
+        "SELECT pin_repo_id, pin_box_id, pin_commit, pin_paths FROM memory_entry WHERE id = $1",
+    )
+    .bind(entry)
+    .fetch_one(pool)
+    .await
+    .expect("read the pin");
+    assert_eq!(
+        pin,
+        (
+            None,
+            None,
+            Some("abc".to_owned()),
+            Some(vec!["src/lib.rs".to_owned()])
+        ),
+        "a deleted repo or box clears its id and keeps the pinned commit and paths"
+    );
+
+    for (version, reason) in [(2, "created"), (3, "amended"), (4, "reconfirmed")] {
+        assert_refused(
+            insert_memory_revision(pool, entry, version, None, reason).await,
+            "23514",
+            "chk_memory_entry_revision_author",
+            reason,
+        );
+    }
+    for (version, reason) in [
+        (2, "suspect_pin"),
+        (3, "suspect_requirement"),
+        (4, "suspect_usage"),
+        (5, "auto_retired"),
+    ] {
+        insert_memory_revision(pool, entry, version, None, reason)
+            .await
+            .unwrap_or_else(|err| panic!("a sweep's `{reason}` revision has no author: {err}"));
+    }
+    insert_memory_revision(pool, entry, 6, Some(user), "reconfirmed")
+        .await
+        .expect("a person's revision names its author");
+
+    for (name, definition) in [
+        (
+            "idx_memory_entry_pin_repo",
+            "CREATE INDEX idx_memory_entry_pin_repo ON public.memory_entry USING btree \
+             (pin_repo_id) WHERE (pin_repo_id IS NOT NULL)",
+        ),
+        (
+            "idx_memory_entry_pin_box",
+            "CREATE INDEX idx_memory_entry_pin_box ON public.memory_entry USING btree \
+             (pin_box_id) WHERE (pin_box_id IS NOT NULL)",
+        ),
+    ] {
+        let actual: Option<String> = sqlx::query_scalar(
+            "SELECT indexdef FROM pg_indexes WHERE schemaname = 'public' AND indexname = $1",
+        )
+        .bind(name)
+        .fetch_optional(pool)
+        .await
+        .unwrap_or_else(|err| panic!("read `{name}`'s definition: {err}"));
+        assert_eq!(actual.as_deref(), Some(definition), "0046's `{name}`");
+    }
+
+    db.drop_db().await;
+}
+
+/// MOD-166 plan D3: `0046_memory_freshness.sql` over a v45 schema. Before 0046 only a person's
+/// amend moved a live run entry past version 1, so the backfill marks `person_touched` on exactly
+/// the run entries with an `amended` revision: not a run entry with only its `created` revision or
+/// a `superseded` one, and not a person's entry, amended or not. Every entry's usage baseline is
+/// set to its counters, so demotion judges usage from the deploy on (engine review M2).
+/// `author_id` turns nullable.
+#[tokio::test]
+async fn the_0046_backfill_marks_run_entries_a_person_amended() {
+    let Some(db) = common::bare_db().await else {
+        return;
+    };
+    MIGRATOR
+        .run_to(45, &db.pool)
+        .await
+        .expect("apply 0001 through 0045");
+    let pool = &db.pool;
+    let user = insert_user(pool, "mod166").await;
+    let (project, _) = plant_project_kind(pool, user, "backfill").await;
+    let box_id = insert_box(pool, user).await;
+    let run = insert_run(pool, project, "graph", "done", box_id, user).await;
+
+    let plant = async |subject: &str, source: &str, revisions: &[(&str, &str)]| -> uuid::Uuid {
+        let version = i32::try_from(revisions.len()).expect("a handful of revisions");
+        let (state, _) = revisions.last().copied().expect("at least revision 1");
+        let id = uuid::Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO memory_entry \
+                 (id, project_id, kind, subject, body, created_by, source, run_id, version, \
+                  state, shown_steps, shown_done, shown_failed) \
+             VALUES ($1, $2, 'fact', $3, 'body', $4, $5, \
+                     CASE WHEN $5 = 'run' THEN $6 END, $7, $8, $7 + 6, 2, $7 + 1)",
+        )
+        .bind(id)
+        .bind(project)
+        .bind(subject)
+        .bind(user)
+        .bind(source)
+        .bind(run)
+        .bind(version)
+        .bind(state)
+        .execute(pool)
+        .await
+        .unwrap_or_else(|err| panic!("plant a v45 {source} entry `{subject}`: {err}"));
+        for (n, (state, reason)) in (1..).zip(revisions) {
+            sqlx::query(
+                "INSERT INTO memory_entry_revision \
+                     (entry_id, version, kind, subject, body, state, author_id, reason) \
+                 VALUES ($1, $2, 'fact', $3, 'body', $4, $5, $6)",
+            )
+            .bind(id)
+            .bind(n)
+            .bind(subject)
+            .bind(*state)
+            .bind(user)
+            .bind(*reason)
+            .execute(pool)
+            .await
+            .unwrap_or_else(|err| panic!("plant `{subject}`'s revision {n}: {err}"));
+        }
+        id
+    };
+    let amended_run = plant(
+        "amended run",
+        "run",
+        &[("active", "created"), ("active", "amended")],
+    )
+    .await;
+    let amended_then_retired = plant(
+        "amended then retired run",
+        "run",
+        &[
+            ("active", "created"),
+            ("active", "amended"),
+            ("retired", "retired"),
+        ],
+    )
+    .await;
+    let created_run = plant("created run", "run", &[("active", "created")]).await;
+    let superseded_run = plant(
+        "superseded run",
+        "run",
+        &[("active", "created"), ("superseded", "superseded")],
+    )
+    .await;
+    let amended_person = plant(
+        "amended person",
+        "person",
+        &[("active", "created"), ("active", "amended")],
+    )
+    .await;
+    let created_person = plant("created person", "person", &[("active", "created")]).await;
+    let stamped = async || -> Vec<(uuid::Uuid, chrono::DateTime<chrono::Utc>)> {
+        sqlx::query_as("SELECT id, updated_at FROM memory_entry ORDER BY id")
+            .fetch_all(pool)
+            .await
+            .expect("read updated_at")
+    };
+    let before = stamped().await;
+
+    MIGRATOR.run_to(46, pool).await.expect("apply 0046");
+    assert_eq!(
+        stamped().await,
+        before,
+        "the backfills leave updated_at alone, so a deploy does not reorder the lists"
+    );
+
+    let touched: BTreeSet<uuid::Uuid> =
+        sqlx::query_scalar("SELECT id FROM memory_entry WHERE person_touched")
+            .fetch_all(pool)
+            .await
+            .expect("read the person-touched entries")
+            .into_iter()
+            .collect();
+    assert_eq!(
+        touched,
+        BTreeSet::from([amended_run, amended_then_retired]),
+        "only the run entries a person amended are person-touched; not {:?}",
+        [created_run, superseded_run, amended_person, created_person]
+    );
+
+    let off_baseline: Vec<String> = sqlx::query_scalar(
+        "SELECT subject FROM memory_entry \
+          WHERE (baseline_shown, baseline_failed) IS DISTINCT FROM (shown_steps, shown_failed) \
+             OR shown_steps < 7",
+    )
+    .fetch_all(pool)
+    .await
+    .expect("read the baselines");
+    assert!(
+        off_baseline.is_empty(),
+        "the backfill sets every entry's baseline to its counters, so usage counts from the \
+         deploy (engine review M2): {off_baseline:?}"
+    );
+
+    let author: String = sqlx::query_scalar(
+        "SELECT is_nullable::text FROM information_schema.columns \
+          WHERE table_schema = 'public' AND table_name = 'memory_entry_revision' \
+            AND column_name = 'author_id'",
+    )
+    .fetch_one(pool)
+    .await
+    .expect("read memory_entry_revision.author_id");
+    assert_eq!(author, "YES", "0046 drops author_id's NOT NULL");
 
     db.drop_db().await;
 }

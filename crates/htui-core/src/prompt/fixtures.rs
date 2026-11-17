@@ -834,6 +834,7 @@ pub fn memory_entry(
         provenance: None,
         evidence: None,
         usage: MemoryUsage::default(),
+        freshness: crate::model::MemoryFreshness::default(),
     }
 }
 

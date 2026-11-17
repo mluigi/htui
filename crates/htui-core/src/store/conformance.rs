@@ -27,28 +27,28 @@ use crate::model::{
     EventKind, EventRole, Executor, FOLLOW_UP_RUN_CANCELLED, FOLLOW_UP_SESSION_ENDED,
     FollowUpRefusal, FollowUpRequest, FollowUpSettle, FollowUpText, FollowUpView, Gate,
     GateOutcome, GraphSnapshot, Isolation, Item, ItemCitation, ItemFilter, ItemId, ItemKindId,
-    ItemKindPatch, ItemPatch, ItemSummary, LinkKind, MEMORY_RUN_WRITE_CAP, MemoryBody,
-    MemoryCitation, MemoryEntry, MemoryEntryId, MemoryEvidence, MemoryKind, MemoryPatch,
-    MemoryRevision, MemorySource, MemoryState, MemorySubject, MemorySupersede, MemoryUpdate,
-    MemoryUsage, NewCommandRun, NewDocument, NewFollowUp, NewItem, NewItemKind, NewMemoryEntry,
-    NewNote, NewPersona, NewProject, NewPromptTemplate, NewRepo, NewRequirement,
-    NewRequirementArea, NewRun, NewRunMemory, NewRunStep, NewSkill, NewSkillVersion, NewStepGraph,
-    NewWorkspace, Note, NoteId, OpenPermission, OverlapRule, PendingStop, PermissionChoice,
-    PermissionId, PermissionStatus, Persona, PersonaAnswer, PersonaId, PersonaMatch, PersonaPatch,
-    PersonaPermission, PersonaRule, PersonaTools, PhaseAgent, PhaseId, PhasePatch, Priority,
-    ProbedTool, ProjectId, ProjectPatch, PromptScope, PromptTemplate, PromptTemplateId,
-    QueueSetting, QueuedFollowUp, RelayOption, RelayOptionKind, RelaySessionId, RelayView,
-    RepoBoxPath, RepoId, RepoPatch, RepoScope, Requirement, RequirementAreaId, RequirementFilter,
-    RequirementId, RequirementPatch, RequirementRevision, RequirementState, RequirementUpdate,
-    Resolution, Run, RunCommandId, RunCommandKind, RunCommandStatus, RunId, RunKind,
-    RunMemoryWrite, RunMode, RunProvenance, RunScope, RunStatus, RunStep, RunStepCommit,
-    RunStepTree, Scope, SessionEvent, SettleOutcome, Skill, SkillId, SkillPatch, SkillVersion,
-    SnapshotGraph, SnapshotSettings, Status, StepGraphId, StepGraphPatch, StepGraphPhase, StepId,
-    StepOpening, StepOutcome, StepPermission, StepStatus, StopMode, TIMESTAMPTZ_DIGITS,
-    ToolCallCount, Transport, UpstreamEntry, UserId, VerifyOutcome, WaitingCandidate,
-    WaitingPermission, WorkspaceBoxPath, WorkspaceId, WorkspacePatch, WorkspaceProject,
-    WorkspaceRunCounts, WorkspaceStop, canonical_declared_tags, executor_scrub_refusal,
-    missing_tags_failure,
+    ItemKindPatch, ItemPatch, ItemSummary, LinkKind, MEMORY_RUN_WRITE_CAP, MemoryBaseline,
+    MemoryBody, MemoryCitation, MemoryEntry, MemoryEntryId, MemoryEvidence, MemoryFreshness,
+    MemoryKind, MemoryPatch, MemoryRevision, MemorySource, MemoryState, MemorySubject,
+    MemorySupersede, MemoryUpdate, MemoryUsage, NewCommandRun, NewDocument, NewFollowUp, NewItem,
+    NewItemKind, NewMemoryEntry, NewNote, NewPersona, NewProject, NewPromptTemplate, NewRepo,
+    NewRequirement, NewRequirementArea, NewRun, NewRunMemory, NewRunStep, NewSkill,
+    NewSkillVersion, NewStepGraph, NewWorkspace, Note, NoteId, OpenPermission, OverlapRule,
+    PendingStop, PermissionChoice, PermissionId, PermissionStatus, Persona, PersonaAnswer,
+    PersonaId, PersonaMatch, PersonaPatch, PersonaPermission, PersonaRule, PersonaTools,
+    PhaseAgent, PhaseId, PhasePatch, Priority, ProbedTool, ProjectId, ProjectPatch, PromptScope,
+    PromptTemplate, PromptTemplateId, QueueSetting, QueuedFollowUp, RelayOption, RelayOptionKind,
+    RelaySessionId, RelayView, RepoBoxPath, RepoId, RepoPatch, RepoScope, Requirement,
+    RequirementAreaId, RequirementFilter, RequirementId, RequirementPatch, RequirementRevision,
+    RequirementState, RequirementUpdate, Resolution, Run, RunCommandId, RunCommandKind,
+    RunCommandStatus, RunId, RunKind, RunMemoryWrite, RunMode, RunProvenance, RunScope, RunStatus,
+    RunStep, RunStepCommit, RunStepTree, Scope, SessionEvent, SettleOutcome, Skill, SkillId,
+    SkillPatch, SkillVersion, SnapshotGraph, SnapshotSettings, Status, StepGraphId, StepGraphPatch,
+    StepGraphPhase, StepId, StepOpening, StepOutcome, StepPermission, StepStatus, StopMode,
+    TIMESTAMPTZ_DIGITS, ToolCallCount, Transport, UpstreamEntry, UserId, VerifyOutcome,
+    WaitingCandidate, WaitingPermission, WorkspaceBoxPath, WorkspaceId, WorkspacePatch,
+    WorkspaceProject, WorkspaceRunCounts, WorkspaceStop, canonical_declared_tags,
+    executor_scrub_refusal, missing_tags_failure,
 };
 use crate::model::{
     Binding, EdgeId, EdgeKind, EdgePredicate, GraphBody, GraphScope, NodeBody, PhasePart,
@@ -86,6 +86,9 @@ use crate::model::{
 use crate::model::{ItemState, latest_graph_run};
 use crate::model::{
     LogShipLevel, NewWorkerLog, WORKER_LOG_TEXT_MAX, WorkerLogLevel, WorkerLogLine,
+};
+use crate::model::{
+    MemoryPin, MemoryReconfirm, MemorySuspicion, NewMemoryPin, RequirementStamp, SuspectReason,
 };
 use crate::model::{NewRunPlan, PlanStatus, RunPlan, RunPlanId};
 use crate::model::{PlanAdmission, PlanToAdmit};
@@ -125,6 +128,10 @@ use crate::store::traits::{
 };
 use crate::store::traits::{
     MCP_BINDING_HAS_NO_GLOBS, MCP_BINDING_HAS_NO_VERSIONS, MCP_BINDING_NEVER_GLOBS,
+};
+use crate::store::traits::{
+    MEMORY_ENTRY_HAS_NO_PIN, MEMORY_ENTRY_NOT_ACTIVE, MEMORY_ENTRY_TRUSTED,
+    MEMORY_NOT_AUTO_RETIRABLE, MEMORY_PIN_OUTSIDE_THE_PROJECT, MEMORY_PIN_REFUSED,
 };
 use crate::store::traits::{
     back_asks_you_beside_another_asks_you, branch_is_not_an_object_of_booleans,
@@ -442,6 +449,28 @@ pub const CASES: &[&str] = &[
     "run_memory_refuses_evidence_outside_the_run",
     "finish_run_counts_memory_usage_once",
     "finish_run_skips_deleted_or_unlisted_entries",
+    // MOD-166: memory freshness (blueprint D1-D3)
+    "memory_freshness_starts_empty",
+    // MOD-166 M1 T2: the freshness verbs, pins and stamps (blueprint D3, D4)
+    "run_memory_pins_paths_at_the_given_commit",
+    "run_memory_refuses_a_bad_pin",
+    "run_memory_stamps_only_requirements_the_item_cites",
+    "requirement_versions_answers_known_ids_only",
+    "memory_flag_suspect_is_cas_and_records_why_and_since",
+    "memory_flag_refuses_an_entry_that_is_not_active",
+    "memory_auto_retire_retires_an_overdue_run_entry",
+    "memory_auto_retire_refuses_person_trusted_fresh_or_early",
+    "memory_reconfirm_clears_suspect_restamps_and_rebaselines",
+    "memory_reconfirm_moves_the_pin_and_refuses_one_without_a_pin",
+    "memory_set_trusted_is_cas_with_a_revision",
+    "run_memory_supersedes_a_run_entry_the_sweep_flagged",
+    "run_memory_keeps_a_run_entry_a_person_reconfirmed_or_trusted",
+    "memory_amend_keeps_a_suspect_entry_suspect",
+    // MOD-166 M1 F1: the store review's fixes (D3-D5)
+    "memory_flag_keeps_microseconds_as_postgres_does",
+    "memory_pin_commit_is_trimmed_and_never_blank",
+    "memory_flag_usage_refuses_a_trusted_entry",
+    "memory_amend_rebaselines_and_touches_only_a_run_entry",
     // MOD-144: the item status reduction (ANA-35 §7.1, plan "The rules")
     "create_run_refuses_a_second_live_graph_run",
     "readiness_skips_cancelled_runs",
@@ -1503,6 +1532,77 @@ async fn run_case_inline<S: WriteStore>(name: &str, store: &S) {
         }
         "finish_run_skips_deleted_or_unlisted_entries" => {
             boxed(finish_run_skips_deleted_or_unlisted_entries, store).await
+        }
+        "memory_freshness_starts_empty" => boxed(memory_freshness_starts_empty, store).await,
+        "run_memory_pins_paths_at_the_given_commit" => {
+            boxed(run_memory_pins_paths_at_the_given_commit, store).await;
+        }
+        "run_memory_refuses_a_bad_pin" => {
+            boxed(run_memory_refuses_a_bad_pin, store).await;
+        }
+        "run_memory_stamps_only_requirements_the_item_cites" => {
+            boxed(run_memory_stamps_only_requirements_the_item_cites, store).await;
+        }
+        "requirement_versions_answers_known_ids_only" => {
+            boxed(requirement_versions_answers_known_ids_only, store).await;
+        }
+        "memory_flag_suspect_is_cas_and_records_why_and_since" => {
+            boxed(memory_flag_suspect_is_cas_and_records_why_and_since, store).await;
+        }
+        "memory_flag_refuses_an_entry_that_is_not_active" => {
+            boxed(memory_flag_refuses_an_entry_that_is_not_active, store).await;
+        }
+        "memory_auto_retire_retires_an_overdue_run_entry" => {
+            boxed(memory_auto_retire_retires_an_overdue_run_entry, store).await;
+        }
+        "memory_auto_retire_refuses_person_trusted_fresh_or_early" => {
+            boxed(
+                memory_auto_retire_refuses_person_trusted_fresh_or_early,
+                store,
+            )
+            .await;
+        }
+        "memory_reconfirm_clears_suspect_restamps_and_rebaselines" => {
+            boxed(
+                memory_reconfirm_clears_suspect_restamps_and_rebaselines,
+                store,
+            )
+            .await;
+        }
+        "memory_reconfirm_moves_the_pin_and_refuses_one_without_a_pin" => {
+            boxed(
+                memory_reconfirm_moves_the_pin_and_refuses_one_without_a_pin,
+                store,
+            )
+            .await;
+        }
+        "memory_set_trusted_is_cas_with_a_revision" => {
+            boxed(memory_set_trusted_is_cas_with_a_revision, store).await;
+        }
+        "run_memory_supersedes_a_run_entry_the_sweep_flagged" => {
+            boxed(run_memory_supersedes_a_run_entry_the_sweep_flagged, store).await;
+        }
+        "run_memory_keeps_a_run_entry_a_person_reconfirmed_or_trusted" => {
+            boxed(
+                run_memory_keeps_a_run_entry_a_person_reconfirmed_or_trusted,
+                store,
+            )
+            .await;
+        }
+        "memory_amend_keeps_a_suspect_entry_suspect" => {
+            boxed(memory_amend_keeps_a_suspect_entry_suspect, store).await;
+        }
+        "memory_flag_keeps_microseconds_as_postgres_does" => {
+            boxed(memory_flag_keeps_microseconds_as_postgres_does, store).await;
+        }
+        "memory_pin_commit_is_trimmed_and_never_blank" => {
+            boxed(memory_pin_commit_is_trimmed_and_never_blank, store).await;
+        }
+        "memory_flag_usage_refuses_a_trusted_entry" => {
+            boxed(memory_flag_usage_refuses_a_trusted_entry, store).await;
+        }
+        "memory_amend_rebaselines_and_touches_only_a_run_entry" => {
+            boxed(memory_amend_rebaselines_and_touches_only_a_run_entry, store).await;
         }
         "create_run_refuses_a_second_live_graph_run" => {
             boxed(create_run_refuses_a_second_live_graph_run, store).await
@@ -37791,7 +37891,7 @@ async fn memory_create_writes_the_row_and_revision_1<S: WriteStore>(store: &S) {
             subject: "Build cache".to_owned(),
             body: "Clear target/ when the disk fills.".to_owned(),
             state: MemoryState::Active,
-            author_id: ids::USER,
+            author_id: Some(ids::USER),
             box_id: Some(ids::BOX),
             reason: "created".to_owned(),
             created_at: row.created_at,
@@ -38101,7 +38201,7 @@ async fn memory_retire_closes_the_entry_once<S: WriteStore>(store: &S) {
     );
     assert_eq!(
         (history[1].author_id, history[1].box_id),
-        (ids::USER, Some(ids::BOX)),
+        (Some(ids::USER), Some(ids::BOX)),
         "{CASE}: the retire's revision names its author and box"
     );
 
@@ -38364,7 +38464,7 @@ async fn memory_supersede_replaces_in_one_step<S: WriteStore>(store: &S) {
     );
     assert_eq!(
         (old_history[1].author_id, old_history[1].box_id),
-        (ids::USER, None),
+        (Some(ids::USER), None),
         "{CASE}: the new entry's author and box write the old entry's revision"
     );
     assert_eq!(
@@ -38901,6 +39001,8 @@ fn run_memory_new(case: &str, step: StepId, subject: &str, body: &str) -> NewRun
             }],
         },
         commit: Some(CAPTURE_COMMIT.to_owned()),
+        pin: None,
+        requirements: Vec::new(),
     }
 }
 
@@ -38999,7 +39101,7 @@ async fn run_memory_creates_a_run_entry_with_stamped_provenance<S: WriteStore>(s
             subject: "Linker".to_owned(),
             body: "Install a C toolchain before building.".to_owned(),
             state: MemoryState::Active,
-            author_id: ids::USER,
+            author_id: Some(ids::USER),
             box_id: Some(ids::BOX),
             reason: "created".to_owned(),
             created_at: row.created_at,
@@ -39096,7 +39198,7 @@ async fn run_memory_supersedes_a_live_run_entry_on_the_folded_subject<S: WriteSt
     );
     assert_eq!(
         (history[1].author_id, history[1].box_id),
-        (ids::USER, Some(ids::BOX)),
+        (Some(ids::USER), Some(ids::BOX)),
         "{CASE}: the `superseded` revision is the run's starter's, on its lease box"
     );
     assert_eq!(
@@ -39153,10 +39255,9 @@ async fn run_memory_never_replaces_a_person_entry<S: WriteStore>(store: &S) {
     );
 }
 
-/// MOD-164 D4 (review M1): a run entry a person amended is the person's. Runs create entries at
-/// version 1 and only move them to `superseded`, so a live run entry past version 1 was edited by
-/// a person: a later capture write on its folded subject answers `PersonHolds` naming it, writes
-/// nothing, and the person's text stays.
+/// MOD-164 D4 (review M1), MOD-166 D3: a run entry a person amended is the person's. The amend
+/// marks it `person_touched`, so a later capture write on its folded subject answers `PersonHolds`
+/// naming it, writes nothing, and the person's text stays.
 async fn run_memory_keeps_a_run_entry_a_person_amended<S: WriteStore>(store: &S) {
     const CASE: &str = "run_memory_keeps_a_run_entry_a_person_amended";
     let a = Uuid::now_v7();
@@ -39189,6 +39290,10 @@ async fn run_memory_keeps_a_run_entry_a_person_amended<S: WriteStore>(store: &S)
         (MemorySource::Run, 2),
         "{CASE}: the amend keeps the run's source and moves the version"
     );
+    assert!(
+        !written.freshness.person_touched && amended.freshness.person_touched,
+        "{CASE}: the amend, a person's verb, marks the run's entry person-touched (D3)"
+    );
 
     let retry = store.create_step(capture_row(run, 2)).await.expect(CASE).id;
     assert_eq!(
@@ -39214,6 +39319,1617 @@ async fn run_memory_keeps_a_run_entry_a_person_amended<S: WriteStore>(store: &S)
         memory_history(CASE, store, written.id).await.len(),
         2,
         "{CASE}: the amended entry gained no revision"
+    );
+}
+
+/// MOD-166 D1-D3: a person's entry and a run's entry are written untrusted, untouched, unflagged,
+/// unpinned, unstamped and with a zero baseline, and read back so. A person's amend of a person's
+/// entry marks nothing (its baseline moves to the counters, still zero; review L5), and a retire
+/// and a supersede leave the freshness as it was. Every revision those writers wrote names its
+/// author.
+async fn memory_freshness_starts_empty<S: WriteStore>(store: &S) {
+    const CASE: &str = "memory_freshness_starts_empty";
+    let empty = MemoryFreshness::default();
+    let a = Uuid::now_v7();
+    let (_, _, step) = capture_step(CASE, store, a).await;
+
+    let person = memory_create(CASE, store, ids::PROJECT_HTUI, "Fresh person", "Kept.").await;
+    let run = run_memory_created(
+        CASE,
+        store
+            .write_run_memory(
+                StepFence::Lease(a),
+                step,
+                run_memory_new(CASE, step, "Fresh run", "Kept too."),
+            )
+            .await
+            .expect(CASE),
+    );
+    assert_eq!(
+        (&person.freshness, &run.freshness),
+        (&empty, &empty),
+        "{CASE}: both writers start an entry with an empty freshness"
+    );
+    let listed = memory_list(CASE, store, ids::PROJECT_HTUI, None).await;
+    assert!(
+        listed.iter().all(|row| row.freshness == empty),
+        "{CASE}: and the store reads it back empty: {listed:?}"
+    );
+
+    let amended = memory_updated(
+        CASE,
+        store
+            .amend_memory_entry(person.id, 1, memory_patch(CASE, None, Some("Amended.")))
+            .await
+            .expect(CASE),
+    );
+    let retired = memory_updated(
+        CASE,
+        store
+            .retire_memory_entry(run.id, 1, ids::USER, Some(ids::BOX))
+            .await
+            .expect(CASE),
+    );
+    let (old, new) = memory_superseded(
+        CASE,
+        store
+            .supersede_memory_entry(
+                amended.id,
+                2,
+                memory_new(CASE, MemoryKind::Fact, "Fresh person", "Replaced."),
+            )
+            .await
+            .expect(CASE),
+    );
+    assert_eq!(
+        [
+            &amended.freshness,
+            &retired.freshness,
+            &old.freshness,
+            &new.freshness
+        ],
+        [&empty, &empty, &empty, &empty],
+        "{CASE}: a person's amend of their own entry, a retire and a supersede move no freshness"
+    );
+    let mut listed = memory_list(CASE, store, ids::PROJECT_HTUI, None).await;
+    listed.sort_by_key(|row| row.id);
+    let mut expected = vec![retired, old, new];
+    expected.sort_by_key(|row| row.id);
+    assert_eq!(listed, expected, "{CASE}: the store reads the heads back");
+
+    for row in &expected {
+        let history = memory_history(CASE, store, row.id).await;
+        assert!(
+            history.iter().all(|rev| rev.author_id.is_some()),
+            "{CASE}: a person's or a run's revision names its author: {history:?}"
+        );
+    }
+}
+
+// ---- MOD-166 M1: memory freshness verbs, pins and stamps (blueprint D3, D4) -------------------
+
+/// The commit a capture pins its entry at.
+const PIN_COMMIT: &str = "89abcdef0123456789abcdef0123456789abcdef";
+
+/// The commit a re-confirm moves a pin to.
+const PIN_COMMIT_LATER: &str = "fedcba9876543210fedcba9876543210fedcba98";
+
+/// A repo named `name` in `project`, created through the trait (the fixture has none).
+async fn freshness_repo<S: WriteStore>(
+    case: &str,
+    store: &S,
+    project: ProjectId,
+    name: &str,
+) -> RepoId {
+    store
+        .create_repo(new_repo(project, name, true))
+        .await
+        .expect(case)
+        .id
+}
+
+/// [`run_memory_new`] pinned at [`PIN_COMMIT`] on `repo`'s `paths`.
+fn run_memory_pinned(
+    case: &str,
+    step: StepId,
+    subject: &str,
+    repo: RepoId,
+    paths: &[&str],
+) -> NewRunMemory {
+    NewRunMemory {
+        pin: Some(NewMemoryPin {
+            repo_id: repo,
+            commit: PIN_COMMIT.to_owned(),
+            paths: paths.iter().map(|path| (*path).to_owned()).collect(),
+        }),
+        ..run_memory_new(case, step, subject, "Pinned.")
+    }
+}
+
+/// A run's entry written on `step` under `owner`'s lease, or a panic naming the case.
+async fn run_entry_on<S: WriteStore>(
+    case: &str,
+    store: &S,
+    owner: Uuid,
+    step: StepId,
+    subject: &str,
+) -> MemoryEntry {
+    run_memory_created(
+        case,
+        store
+            .write_run_memory(
+                StepFence::Lease(owner),
+                step,
+                run_memory_new(case, step, subject, "Written by a run."),
+            )
+            .await
+            .expect(case),
+    )
+}
+
+/// The sweep's flag of `entry` at its version, on the fixture box, or a panic naming the case.
+async fn flag_entry<S: WriteStore>(
+    case: &str,
+    store: &S,
+    entry: &MemoryEntry,
+    reason: SuspectReason,
+    at: DateTime<Utc>,
+) -> MemoryEntry {
+    memory_updated(
+        case,
+        store
+            .flag_memory_suspect(entry.id, entry.version, reason, Some(ids::BOX), at)
+            .await
+            .expect(case),
+    )
+}
+
+/// A person's re-confirm by the fixture user on the fixture box.
+fn reconfirm_by_user(pin_commit: Option<&str>, box_id: Option<BoxId>) -> MemoryReconfirm {
+    MemoryReconfirm {
+        pin_commit: pin_commit.map(str::to_owned),
+        author_id: ids::USER,
+        box_id,
+    }
+}
+
+/// Whether `outcome` is the `Constraint` refusal `code`.
+fn refused_by_code<T: core::fmt::Debug>(outcome: &Result<T, StoreError>, code: &str) -> bool {
+    matches!(outcome, Err(StoreError::Constraint(found)) if found == code)
+}
+
+/// `(reason, author_id, box_id)` of an entry's newest revision.
+async fn newest_revision<S: ReadStore>(
+    case: &str,
+    store: &S,
+    id: MemoryEntryId,
+) -> (String, Option<UserId>, Option<BoxId>) {
+    let history = memory_history(case, store, id).await;
+    let newest = history
+        .last()
+        .unwrap_or_else(|| panic!("{case}: {id} has a revision"));
+    (newest.reason.clone(), newest.author_id, newest.box_id)
+}
+
+/// MOD-166 D4 step 3a: a capture write with a pin stores it as asked, its repo, commit and
+/// paths, and the run's lease box as the pin's box, taken from the rows. A write without one
+/// stays unpinned.
+async fn run_memory_pins_paths_at_the_given_commit<S: WriteStore>(store: &S) {
+    const CASE: &str = "run_memory_pins_paths_at_the_given_commit";
+    let repo = freshness_repo(CASE, store, ids::PROJECT_HTUI, "core").await;
+    let a = Uuid::now_v7();
+    let (_, _, step) = capture_step(CASE, store, a).await;
+
+    let pinned = run_memory_created(
+        CASE,
+        store
+            .write_run_memory(
+                StepFence::Lease(a),
+                step,
+                run_memory_pinned(CASE, step, "Pinned", repo, &["src/lib.rs", "docs/a b.md"]),
+            )
+            .await
+            .expect(CASE),
+    );
+    assert_eq!(
+        pinned.freshness.pin,
+        Some(MemoryPin {
+            repo_id: Some(repo),
+            commit: PIN_COMMIT.to_owned(),
+            paths: vec!["src/lib.rs".to_owned(), "docs/a b.md".to_owned()],
+            box_id: Some(ids::BOX),
+        }),
+        "{CASE}: the pin is stored as asked, its box the run's lease box"
+    );
+    assert_eq!(
+        (
+            pinned.state,
+            pinned.freshness.stamps.is_empty(),
+            pinned.freshness.suspect
+        ),
+        (MemoryState::Active, true, None),
+        "{CASE}: a pin alone stamps nothing and doubts nothing"
+    );
+
+    let unpinned = run_entry_on(CASE, store, a, step, "Unpinned").await;
+    assert_eq!(
+        unpinned.freshness.pin, None,
+        "{CASE}: a write without a pin stays unpinned"
+    );
+    let mut listed = memory_list(CASE, store, ids::PROJECT_HTUI, None).await;
+    listed.sort_by_key(|row| row.id);
+    let mut expected = vec![pinned, unpinned];
+    expected.sort_by_key(|row| row.id);
+    assert_eq!(listed, expected, "{CASE}: the store reads both back");
+}
+
+/// MOD-166 D4 step 3a: a pin with an empty commit, no path, too many paths, a repeated path, or
+/// a path `normalise_pin_path` refuses (a `.` segment among them) or changes is
+/// `MEMORY_PIN_REFUSED`; a repo outside the run's
+/// project (another project's, or none) is `MEMORY_PIN_OUTSIDE_THE_PROJECT`, judged after the
+/// shape. Both come after the evidence check and before the cap, and write nothing.
+async fn run_memory_refuses_a_bad_pin<S: WriteStore>(store: &S) {
+    const CASE: &str = "run_memory_refuses_a_bad_pin";
+    let repo = freshness_repo(CASE, store, ids::PROJECT_HTUI, "core").await;
+    let elsewhere = freshness_repo(CASE, store, ids::PROJECT_AGY, "elsewhere").await;
+    let a = Uuid::now_v7();
+    let (_, ordinary, step) = capture_step(CASE, store, a).await;
+
+    let six = ["a", "b", "c", "d", "e", "f"];
+    let bad_paths: [&[&str]; 12] = [
+        &[],
+        &six,
+        &["."],
+        &["src/./lib.rs"],
+        &["src/lib.rs", "docs/a.md", "src/lib.rs"],
+        &["a", "a"],
+        &["./src/lib.rs"],
+        &["/etc/passwd"],
+        &["src/../lib.rs"],
+        &["src\\lib.rs"],
+        &["src//lib.rs"],
+        &[" src/lib.rs"],
+    ];
+    for paths in bad_paths {
+        let refused = store
+            .write_run_memory(
+                StepFence::Lease(a),
+                step,
+                run_memory_pinned(CASE, step, "Bad pin", repo, paths),
+            )
+            .await;
+        assert!(
+            refused_by_code(&refused, MEMORY_PIN_REFUSED),
+            "{CASE}: the paths {paths:?} are refused, got {refused:?}"
+        );
+    }
+    let mut no_commit = run_memory_pinned(CASE, step, "Bad pin", repo, &["src/lib.rs"]);
+    if let Some(pin) = no_commit.pin.as_mut() {
+        pin.commit = "  ".to_owned();
+    }
+    let refused = store
+        .write_run_memory(StepFence::Lease(a), step, no_commit)
+        .await;
+    assert!(
+        refused_by_code(&refused, MEMORY_PIN_REFUSED),
+        "{CASE}: a blank commit is refused, got {refused:?}"
+    );
+
+    for outside in [elsewhere, RepoId::new()] {
+        let refused = store
+            .write_run_memory(
+                StepFence::Lease(a),
+                step,
+                run_memory_pinned(CASE, step, "Bad pin", outside, &["src/lib.rs"]),
+            )
+            .await;
+        assert!(
+            refused_by_code(&refused, MEMORY_PIN_OUTSIDE_THE_PROJECT),
+            "{CASE}: repo {outside} is not the run's project's, got {refused:?}"
+        );
+    }
+    let both = store
+        .write_run_memory(
+            StepFence::Lease(a),
+            step,
+            run_memory_pinned(CASE, step, "Bad pin", elsewhere, &[]),
+        )
+        .await;
+    assert!(
+        refused_by_code(&both, MEMORY_PIN_REFUSED),
+        "{CASE}: the pin's shape is judged before its repo, got {both:?}"
+    );
+
+    let mut foreign = run_memory_pinned(CASE, step, "Bad pin", elsewhere, &[]);
+    foreign.evidence.citations[0].step_id = StepId::new();
+    let evidence_first = store
+        .write_run_memory(StepFence::Lease(a), step, foreign)
+        .await;
+    assert!(
+        refused_by_code(&evidence_first, MEMORY_EVIDENCE_OUTSIDE_THE_RUN),
+        "{CASE}: the evidence is judged before the pin, got {evidence_first:?}"
+    );
+    let not_capture = store
+        .write_run_memory(
+            StepFence::Lease(a),
+            ordinary,
+            run_memory_pinned(CASE, ordinary, "Bad pin", elsewhere, &[]),
+        )
+        .await;
+    assert!(
+        refused_by_code(&not_capture, MEMORY_NEEDS_A_CAPTURE_STEP),
+        "{CASE}: the capture stage is judged before the pin, got {not_capture:?}"
+    );
+    assert!(
+        memory_list(CASE, store, ids::PROJECT_HTUI, None)
+            .await
+            .is_empty(),
+        "{CASE}: no refusal wrote an entry"
+    );
+
+    for subject in ["One", "Two", "Three"] {
+        run_entry_on(CASE, store, a, step, subject).await;
+    }
+    let past_cap = store
+        .write_run_memory(
+            StepFence::Lease(a),
+            step,
+            run_memory_pinned(CASE, step, "Four", elsewhere, &["src/lib.rs"]),
+        )
+        .await;
+    assert!(
+        refused_by_code(&past_cap, MEMORY_PIN_OUTSIDE_THE_PROJECT),
+        "{CASE}: the pin is judged before the cap, got {past_cap:?}"
+    );
+}
+
+/// MOD-166 D4 step 3b: a capture write stamps the requirement keys the run's item cites live,
+/// at each requirement's current version, in the order the write names them. An uncited key, a
+/// key whose citation is tombstoned, a key no requirement has and a repeated key are dropped
+/// silently; a requirement cited under two kinds is stamped once.
+async fn run_memory_stamps_only_requirements_the_item_cites<S: WriteStore>(store: &S) {
+    const CASE: &str = "run_memory_stamps_only_requirements_the_item_cites";
+    let ent_1 = requirement_row(CASE, store, ids::REQ_ENT_1).await;
+    let ent_2 = requirement_row(CASE, store, ids::REQ_ENT_2).await;
+    let sto_1 = requirement_row(CASE, store, ids::REQ_STO_1).await;
+    for (requirement, kind) in [
+        (ids::REQ_STO_1, CitationKind::Addresses),
+        (ids::REQ_STO_1, CitationKind::Amends),
+        (ids::REQ_ENT_1, CitationKind::Addresses),
+        (ids::REQ_ENT_2, CitationKind::Addresses),
+    ] {
+        store
+            .cite(ids::HTUI_ANA_2, requirement, kind, None)
+            .await
+            .expect(CASE);
+    }
+    store
+        .uncite(ids::HTUI_ANA_2, ids::REQ_ENT_2, CitationKind::Addresses)
+        .await
+        .expect(CASE);
+    let a = Uuid::now_v7();
+    let (_, _, step) = capture_step(CASE, store, a).await;
+
+    let written = run_memory_created(
+        CASE,
+        store
+            .write_run_memory(
+                StepFence::Lease(a),
+                step,
+                NewRunMemory {
+                    requirements: vec![
+                        sto_1.key.clone(),
+                        "R-NOPE-9".to_owned(),
+                        ent_2.key.clone(),
+                        ent_1.key.clone(),
+                        sto_1.key.clone(),
+                    ],
+                    ..run_memory_new(CASE, step, "Stamped", "Rests on two requirements.")
+                },
+            )
+            .await
+            .expect(CASE),
+    );
+    let stamp = |row: &Requirement| RequirementStamp {
+        requirement_id: row.id,
+        key: row.key.clone(),
+        version: row.version,
+    };
+    assert_eq!(
+        written.freshness.stamps,
+        vec![stamp(&sto_1), stamp(&ent_1)],
+        "{CASE}: the cited keys, once each, in the order named, at their current versions"
+    );
+    let unstamped = run_entry_on(CASE, store, a, step, "Unstamped").await;
+    assert!(
+        unstamped.freshness.stamps.is_empty(),
+        "{CASE}: a write naming no key stamps nothing"
+    );
+    let listed = memory_list(CASE, store, ids::PROJECT_HTUI, None)
+        .await
+        .into_iter()
+        .find(|row| row.id == written.id)
+        .unwrap_or_else(|| panic!("{CASE}: the stamped entry is listed"));
+    assert_eq!(listed, written, "{CASE}: the stamps read back");
+}
+
+/// MOD-166 D4: `requirement_versions` answers each known id's current version and leaves an
+/// unknown id out; an empty ask answers an empty map.
+async fn requirement_versions_answers_known_ids_only<S: WriteStore>(store: &S) {
+    const CASE: &str = "requirement_versions_answers_known_ids_only";
+    let ent_1 = requirement_row(CASE, store, ids::REQ_ENT_1).await;
+    let sto_1 = requirement_row(CASE, store, ids::REQ_STO_1).await;
+    assert_eq!(
+        store
+            .requirement_versions(&[ids::REQ_ENT_1, RequirementId::new(), ids::REQ_STO_1])
+            .await
+            .expect(CASE),
+        [
+            (ids::REQ_ENT_1, ent_1.version),
+            (ids::REQ_STO_1, sto_1.version)
+        ]
+        .into(),
+        "{CASE}: the known ids at their versions, the unknown one absent"
+    );
+    assert!(
+        store
+            .requirement_versions(&[])
+            .await
+            .expect(CASE)
+            .is_empty(),
+        "{CASE}: nothing asked, nothing answered"
+    );
+    let amended = requirement_updated(
+        CASE,
+        store
+            .amend_requirement(
+                ids::REQ_STO_1,
+                sto_1.version,
+                body_patch("Postgres is the only source of truth."),
+                ids::HTUI_FEAT_3,
+            )
+            .await
+            .expect(CASE),
+    );
+    assert_eq!(
+        store
+            .requirement_versions(&[ids::REQ_STO_1, ids::REQ_STO_1])
+            .await
+            .expect(CASE),
+        [(ids::REQ_STO_1, amended.version)].into(),
+        "{CASE}: an amend moves the answer, and a repeated id answers once"
+    );
+}
+
+/// MOD-166 D4: the sweep's flag is compare-and-set. `active → suspect`, `version + 1`, the
+/// reason and `at` recorded, the text and `confirmed_at` kept, and a revision `suspect_<reason>`
+/// with no author on the given box. A stale token diverges; an unknown entry is NotFound; a
+/// closed one is `memory_entry_closed`; a box that names no row is refused.
+async fn memory_flag_suspect_is_cas_and_records_why_and_since<S: WriteStore>(store: &S) {
+    const CASE: &str = "memory_flag_suspect_is_cas_and_records_why_and_since";
+    let at = seam_clock();
+    let person = memory_create(CASE, store, ids::PROJECT_HTUI, "Flagged", "Doubted.").await;
+    let flagged = flag_entry(CASE, store, &person, SuspectReason::Usage, at).await;
+    assert_eq!(
+        (
+            flagged.state,
+            flagged.version,
+            flagged.freshness.suspect,
+            flagged.confirmed_at,
+            flagged.body.as_str(),
+            flagged.freshness.person_touched,
+        ),
+        (
+            MemoryState::Suspect,
+            2,
+            Some(MemorySuspicion {
+                reason: SuspectReason::Usage,
+                since: at,
+            }),
+            person.confirmed_at,
+            person.body.as_str(),
+            false,
+        ),
+        "{CASE}: suspect at version 2, why and since recorded, the rest kept"
+    );
+    assert_eq!(
+        newest_revision(CASE, store, person.id).await,
+        ("suspect_usage".to_owned(), None, Some(ids::BOX)),
+        "{CASE}: the sweep's revision has no author"
+    );
+    assert_eq!(
+        memory_list(CASE, store, ids::PROJECT_HTUI, None).await,
+        vec![flagged.clone()],
+        "{CASE}: the head reads back as returned"
+    );
+
+    let history = memory_history(CASE, store, person.id).await;
+    assert_eq!(
+        store
+            .flag_memory_suspect(person.id, 1, SuspectReason::Pin, None, at)
+            .await
+            .expect(CASE),
+        MemoryUpdate::Diverged {
+            head: flagged.clone(),
+            ancestor: history[0].clone(),
+        },
+        "{CASE}: a stale token answers the head and the revision it read"
+    );
+
+    let a = Uuid::now_v7();
+    let (_, _, step) = capture_step(CASE, store, a).await;
+    for (subject, reason, revision) in [
+        ("By pin", SuspectReason::Pin, "suspect_pin"),
+        (
+            "By requirement",
+            SuspectReason::Requirement,
+            "suspect_requirement",
+        ),
+    ] {
+        let run = run_entry_on(CASE, store, a, step, subject).await;
+        let moved = memory_updated(
+            CASE,
+            store
+                .flag_memory_suspect(run.id, 1, reason, None, at)
+                .await
+                .expect(CASE),
+        );
+        assert_eq!(
+            (moved.state, moved.freshness.suspect.map(|why| why.reason)),
+            (MemoryState::Suspect, Some(reason)),
+            "{CASE}: a run's entry is flagged {reason}"
+        );
+        assert_eq!(
+            newest_revision(CASE, store, run.id).await,
+            (revision.to_owned(), None, None),
+            "{CASE}: the revision names the reason, with no author and no box"
+        );
+    }
+
+    let other = memory_create(CASE, store, ids::PROJECT_HTUI, "Other", "Kept.").await;
+    let ghost_box = store
+        .flag_memory_suspect(other.id, 1, SuspectReason::Usage, Some(BoxId::new()), at)
+        .await;
+    assert!(
+        matches!(ghost_box, Err(StoreError::Constraint(_))),
+        "{CASE}: a box that names no row is refused, got {ghost_box:?}"
+    );
+    let unknown = MemoryEntryId::new();
+    assert_eq!(
+        store
+            .flag_memory_suspect(unknown, 1, SuspectReason::Usage, None, at)
+            .await,
+        Err(StoreError::NotFound {
+            entity: "memory_entry",
+            id: unknown.to_string(),
+        }),
+        "{CASE}: an unknown entry is NotFound"
+    );
+    let retired = memory_updated(
+        CASE,
+        store
+            .retire_memory_entry(other.id, 1, ids::USER, None)
+            .await
+            .expect(CASE),
+    );
+    assert_eq!(
+        store
+            .flag_memory_suspect(other.id, 2, SuspectReason::Usage, None, at)
+            .await,
+        Err(StoreError::Constraint(memory_entry_closed(
+            other.id,
+            MemoryState::Retired
+        ))),
+        "{CASE}: a closed entry is refused"
+    );
+    assert_eq!(
+        memory_history(CASE, store, other.id).await.len(),
+        2,
+        "{CASE}: no refusal wrote a revision"
+    );
+    assert_eq!(retired.version, 2, "{CASE}: the retire landed");
+}
+
+/// MOD-166 D4: only an `active` entry is flagged. A `suspect` one is `MEMORY_ENTRY_NOT_ACTIVE`
+/// and keeps its first suspicion; a closed one is `memory_entry_closed`, judged first.
+async fn memory_flag_refuses_an_entry_that_is_not_active<S: WriteStore>(store: &S) {
+    const CASE: &str = "memory_flag_refuses_an_entry_that_is_not_active";
+    let at = seam_clock();
+    let entry = memory_create(CASE, store, ids::PROJECT_HTUI, "Once", "Flag me once.").await;
+    let flagged = flag_entry(CASE, store, &entry, SuspectReason::Pin, at).await;
+
+    let again = store
+        .flag_memory_suspect(
+            entry.id,
+            2,
+            SuspectReason::Usage,
+            Some(ids::BOX),
+            at + TimeDelta::hours(1),
+        )
+        .await;
+    assert!(
+        refused_by_code(&again, MEMORY_ENTRY_NOT_ACTIVE),
+        "{CASE}: a suspect entry is not flagged again, got {again:?}"
+    );
+    assert_eq!(
+        memory_list(CASE, store, ids::PROJECT_HTUI, None).await,
+        vec![flagged],
+        "{CASE}: the first suspicion stands"
+    );
+    assert_eq!(
+        memory_history(CASE, store, entry.id).await.len(),
+        2,
+        "{CASE}: the refusal wrote no revision"
+    );
+
+    memory_updated(
+        CASE,
+        store
+            .retire_memory_entry(entry.id, 2, ids::USER, None)
+            .await
+            .expect(CASE),
+    );
+    assert_eq!(
+        store
+            .flag_memory_suspect(entry.id, 3, SuspectReason::Usage, None, at)
+            .await,
+        Err(StoreError::Constraint(memory_entry_closed(
+            entry.id,
+            MemoryState::Retired
+        ))),
+        "{CASE}: a closed entry is refused as closed"
+    );
+}
+
+/// MOD-166 D4, D5: a run's entry suspect for the whole period retires: `retired`,
+/// `version + 1`, a revision `auto_retired` with no author, `confirmed_at` and the suspicion
+/// kept for audit. Its subject is free again for the next capture.
+async fn memory_auto_retire_retires_an_overdue_run_entry<S: WriteStore>(store: &S) {
+    const CASE: &str = "memory_auto_retire_retires_an_overdue_run_entry";
+    let since = seam_clock();
+    let period = TimeDelta::days(30);
+    let a = Uuid::now_v7();
+    let (_, _, step) = capture_step(CASE, store, a).await;
+    let entry = run_entry_on(CASE, store, a, step, "Overdue").await;
+    let flagged = flag_entry(CASE, store, &entry, SuspectReason::Usage, since).await;
+
+    let retired = memory_updated(
+        CASE,
+        store
+            .auto_retire_memory(entry.id, 2, period, Some(ids::BOX), since + period)
+            .await
+            .expect(CASE),
+    );
+    assert_eq!(
+        (
+            retired.state,
+            retired.version,
+            retired.confirmed_at,
+            retired.freshness.suspect,
+            retired.body.as_str(),
+        ),
+        (
+            MemoryState::Retired,
+            3,
+            entry.confirmed_at,
+            flagged.freshness.suspect,
+            entry.body.as_str(),
+        ),
+        "{CASE}: retired at the period's end, confirmed_at and the suspicion kept"
+    );
+    assert_eq!(
+        newest_revision(CASE, store, entry.id).await,
+        ("auto_retired".to_owned(), None, Some(ids::BOX)),
+        "{CASE}: the sweep's revision has no author"
+    );
+    assert_eq!(
+        memory_list(CASE, store, ids::PROJECT_HTUI, None).await,
+        vec![retired],
+        "{CASE}: the head reads back as returned"
+    );
+    let reused = run_entry_on(CASE, store, a, step, "OVERDUE").await;
+    assert_eq!(
+        reused.state,
+        MemoryState::Active,
+        "{CASE}: the retired subject is free for the next capture"
+    );
+}
+
+/// MOD-166 D4, D5, Q4: the sweep never retires a person's entry, an active run entry, a run
+/// entry a person trusted or touched, or one suspect for less than the period; each is
+/// `MEMORY_NOT_AUTO_RETIRABLE` and writes nothing. A stale token diverges first.
+async fn memory_auto_retire_refuses_person_trusted_fresh_or_early<S: WriteStore>(store: &S) {
+    const CASE: &str = "memory_auto_retire_refuses_person_trusted_fresh_or_early";
+    let since = seam_clock();
+    let period = TimeDelta::days(30);
+    let late = since + period + TimeDelta::days(1);
+    let a = Uuid::now_v7();
+    let (run, _, step) = capture_step(CASE, store, a).await;
+    let retry = store.create_step(capture_row(run, 2)).await.expect(CASE).id;
+
+    let person = memory_create(CASE, store, ids::PROJECT_HTUI, "Person", "Theirs.").await;
+    let person = flag_entry(CASE, store, &person, SuspectReason::Usage, since).await;
+    let fresh = run_entry_on(CASE, store, a, step, "Fresh").await;
+    let early = run_entry_on(CASE, store, a, step, "Early").await;
+    let early = flag_entry(CASE, store, &early, SuspectReason::Pin, since).await;
+    let trusted = run_entry_on(CASE, store, a, step, "Trusted").await;
+    let trusted = memory_updated(
+        CASE,
+        store
+            .set_memory_trusted(trusted.id, 1, true, ids::USER, None)
+            .await
+            .expect(CASE),
+    );
+    let trusted = flag_entry(CASE, store, &trusted, SuspectReason::Pin, since).await;
+    let touched = run_entry_on(CASE, store, a, retry, "Touched").await;
+    let touched = memory_updated(
+        CASE,
+        store
+            .amend_memory_entry(touched.id, 1, memory_patch(CASE, None, Some("Amended.")))
+            .await
+            .expect(CASE),
+    );
+    let touched = flag_entry(CASE, store, &touched, SuspectReason::Pin, since).await;
+
+    let before = memory_list(CASE, store, ids::PROJECT_HTUI, None).await;
+    for (label, entry, at) in [
+        ("a person's entry", &person, late),
+        ("an active entry", &fresh, late),
+        (
+            "an early one",
+            &early,
+            since + period - TimeDelta::seconds(1),
+        ),
+        ("a trusted one", &trusted, late),
+        ("a person-touched one", &touched, late),
+    ] {
+        let refused = store
+            .auto_retire_memory(entry.id, entry.version, period, None, at)
+            .await;
+        assert!(
+            refused_by_code(&refused, MEMORY_NOT_AUTO_RETIRABLE),
+            "{CASE}: {label} is not auto-retired, got {refused:?}"
+        );
+    }
+    assert_eq!(
+        memory_list(CASE, store, ids::PROJECT_HTUI, None).await,
+        before,
+        "{CASE}: no refusal wrote anything"
+    );
+    assert!(
+        matches!(
+            store
+                .auto_retire_memory(person.id, 1, period, None, late)
+                .await
+                .expect(CASE),
+            MemoryUpdate::Diverged { .. }
+        ),
+        "{CASE}: a stale token diverges before the rule is read"
+    );
+}
+
+/// MOD-166 D4: a person's re-confirm of a suspect entry makes it active with no suspicion,
+/// re-stamps every requirement at its current version, sets the usage baseline to the counters,
+/// re-stamps `confirmed_at`, marks the entry person-touched and writes a `reconfirmed` revision
+/// by its author. An active entry is re-confirmed too; a stale token diverges; a closed entry is
+/// refused.
+async fn memory_reconfirm_clears_suspect_restamps_and_rebaselines<S: WriteStore>(store: &S) {
+    const CASE: &str = "memory_reconfirm_clears_suspect_restamps_and_rebaselines";
+    let ent_1 = requirement_row(CASE, store, ids::REQ_ENT_1).await;
+    let sto_1 = requirement_row(CASE, store, ids::REQ_STO_1).await;
+    store
+        .cite(
+            ids::HTUI_ANA_2,
+            ids::REQ_STO_1,
+            CitationKind::Addresses,
+            None,
+        )
+        .await
+        .expect(CASE);
+    let a = Uuid::now_v7();
+    let (run, _, step) = capture_step(CASE, store, a).await;
+    let entry = run_memory_created(
+        CASE,
+        store
+            .write_run_memory(
+                StepFence::Lease(a),
+                step,
+                NewRunMemory {
+                    requirements: vec![ent_1.key.clone(), sto_1.key.clone()],
+                    ..run_memory_new(CASE, step, "Reconfirmed", "Rests on two requirements.")
+                },
+            )
+            .await
+            .expect(CASE),
+    );
+    let trim = trim_showing(&[shown_row(entry.id)]);
+    shown_step(CASE, store, a, run, 1, Some(&trim), Some(StepStatus::Done)).await;
+    shown_step(
+        CASE,
+        store,
+        a,
+        run,
+        2,
+        Some(&trim),
+        Some(StepStatus::Failed),
+    )
+    .await;
+    store
+        .finish_run(run, RunStatus::Done, None, seam_clock())
+        .await
+        .expect(CASE);
+    let ent_1 = requirement_updated(
+        CASE,
+        store
+            .amend_requirement(
+                ids::REQ_ENT_1,
+                ent_1.version,
+                body_patch("Every item has a stable key."),
+                ids::HTUI_FEAT_3,
+            )
+            .await
+            .expect(CASE),
+    );
+    let flagged = flag_entry(
+        CASE,
+        store,
+        &entry,
+        SuspectReason::Requirement,
+        seam_clock(),
+    )
+    .await;
+
+    let reconfirmed = memory_updated(
+        CASE,
+        store
+            .reconfirm_memory_entry(entry.id, 2, reconfirm_by_user(None, Some(ids::BOX)))
+            .await
+            .expect(CASE),
+    );
+    assert_eq!(
+        (
+            reconfirmed.state,
+            reconfirmed.version,
+            reconfirmed.freshness.suspect,
+            reconfirmed.freshness.person_touched,
+            reconfirmed.freshness.trusted,
+            reconfirmed.freshness.pin.clone(),
+        ),
+        (MemoryState::Active, 3, None, true, false, None),
+        "{CASE}: active again, the suspicion cleared, person-touched"
+    );
+    assert_eq!(
+        reconfirmed.freshness.stamps,
+        vec![
+            RequirementStamp {
+                requirement_id: ent_1.id,
+                key: ent_1.key.clone(),
+                version: ent_1.version,
+            },
+            RequirementStamp {
+                requirement_id: sto_1.id,
+                key: sto_1.key.clone(),
+                version: sto_1.version,
+            },
+        ],
+        "{CASE}: each stamp moved to its requirement's current version, in order"
+    );
+    assert_eq!(
+        (reconfirmed.usage, reconfirmed.freshness.baseline),
+        (
+            MemoryUsage {
+                shown: 2,
+                done: 1,
+                failed: 1,
+            },
+            MemoryBaseline {
+                shown: 2,
+                failed: 1,
+            }
+        ),
+        "{CASE}: the baseline is the counters now (done has no baseline)"
+    );
+    assert!(
+        reconfirmed.confirmed_at > flagged.confirmed_at,
+        "{CASE}: a re-confirm re-stamps confirmed_at"
+    );
+    assert_eq!(
+        newest_revision(CASE, store, entry.id).await,
+        ("reconfirmed".to_owned(), Some(ids::USER), Some(ids::BOX)),
+        "{CASE}: the revision names the person"
+    );
+    assert_eq!(
+        memory_list(CASE, store, ids::PROJECT_HTUI, None).await,
+        vec![reconfirmed.clone()],
+        "{CASE}: the head reads back as returned"
+    );
+
+    let history = memory_history(CASE, store, entry.id).await;
+    assert_eq!(
+        store
+            .reconfirm_memory_entry(entry.id, 2, reconfirm_by_user(None, None))
+            .await
+            .expect(CASE),
+        MemoryUpdate::Diverged {
+            head: reconfirmed.clone(),
+            ancestor: history[1].clone(),
+        },
+        "{CASE}: a stale token diverges"
+    );
+    let again = memory_updated(
+        CASE,
+        store
+            .reconfirm_memory_entry(entry.id, 3, reconfirm_by_user(None, None))
+            .await
+            .expect(CASE),
+    );
+    assert_eq!(
+        (again.state, again.version, again.freshness.stamps.len()),
+        (MemoryState::Active, 4, 2),
+        "{CASE}: an active entry is re-confirmed as well"
+    );
+    let ghost_author = store
+        .reconfirm_memory_entry(
+            entry.id,
+            4,
+            MemoryReconfirm {
+                author_id: UserId::new(),
+                ..reconfirm_by_user(None, None)
+            },
+        )
+        .await;
+    assert!(
+        matches!(ghost_author, Err(StoreError::Constraint(_))),
+        "{CASE}: an author that names no row is refused, got {ghost_author:?}"
+    );
+    memory_updated(
+        CASE,
+        store
+            .retire_memory_entry(entry.id, 4, ids::USER, None)
+            .await
+            .expect(CASE),
+    );
+    assert_eq!(
+        store
+            .reconfirm_memory_entry(entry.id, 5, reconfirm_by_user(None, None))
+            .await,
+        Err(StoreError::Constraint(memory_entry_closed(
+            entry.id,
+            MemoryState::Retired
+        ))),
+        "{CASE}: a closed entry is refused"
+    );
+}
+
+/// MOD-166 D4: a re-confirm with a commit moves a pinned entry's commit and sets the pin's box
+/// to the caller's, leaving the repo and paths; without one the pin stays whole. On an unpinned
+/// entry a commit is `MEMORY_ENTRY_HAS_NO_PIN` and writes nothing.
+async fn memory_reconfirm_moves_the_pin_and_refuses_one_without_a_pin<S: WriteStore>(store: &S) {
+    const CASE: &str = "memory_reconfirm_moves_the_pin_and_refuses_one_without_a_pin";
+    let repo = freshness_repo(CASE, store, ids::PROJECT_HTUI, "core").await;
+    let a = Uuid::now_v7();
+    let (_, _, step) = capture_step(CASE, store, a).await;
+    let pinned = run_memory_created(
+        CASE,
+        store
+            .write_run_memory(
+                StepFence::Lease(a),
+                step,
+                run_memory_pinned(CASE, step, "Pinned", repo, &["src/lib.rs"]),
+            )
+            .await
+            .expect(CASE),
+    );
+    let flagged = flag_entry(CASE, store, &pinned, SuspectReason::Pin, seam_clock()).await;
+
+    let moved = memory_updated(
+        CASE,
+        store
+            .reconfirm_memory_entry(
+                pinned.id,
+                flagged.version,
+                reconfirm_by_user(Some(PIN_COMMIT_LATER), None),
+            )
+            .await
+            .expect(CASE),
+    );
+    assert_eq!(
+        (moved.state, moved.freshness.pin.clone()),
+        (
+            MemoryState::Active,
+            Some(MemoryPin {
+                repo_id: Some(repo),
+                commit: PIN_COMMIT_LATER.to_owned(),
+                paths: vec!["src/lib.rs".to_owned()],
+                box_id: None,
+            })
+        ),
+        "{CASE}: the commit moved, the box is the caller's, repo and paths stay"
+    );
+    let back = memory_updated(
+        CASE,
+        store
+            .reconfirm_memory_entry(
+                pinned.id,
+                moved.version,
+                reconfirm_by_user(Some(PIN_COMMIT), Some(ids::BOX)),
+            )
+            .await
+            .expect(CASE),
+    );
+    assert_eq!(
+        back.freshness.pin, pinned.freshness.pin,
+        "{CASE}: moved back on the fixture box"
+    );
+    let kept = memory_updated(
+        CASE,
+        store
+            .reconfirm_memory_entry(pinned.id, back.version, reconfirm_by_user(None, None))
+            .await
+            .expect(CASE),
+    );
+    assert_eq!(
+        kept.freshness.pin, back.freshness.pin,
+        "{CASE}: no commit leaves the pin, its box included"
+    );
+
+    let bare = run_entry_on(CASE, store, a, step, "Bare").await;
+    let refused = store
+        .reconfirm_memory_entry(
+            bare.id,
+            1,
+            reconfirm_by_user(Some(PIN_COMMIT), Some(ids::BOX)),
+        )
+        .await;
+    assert!(
+        refused_by_code(&refused, MEMORY_ENTRY_HAS_NO_PIN),
+        "{CASE}: an unpinned entry has no pin to move, got {refused:?}"
+    );
+    assert_eq!(
+        memory_history(CASE, store, bare.id).await.len(),
+        1,
+        "{CASE}: the refusal wrote nothing"
+    );
+    let plain = memory_updated(
+        CASE,
+        store
+            .reconfirm_memory_entry(bare.id, 1, reconfirm_by_user(None, None))
+            .await
+            .expect(CASE),
+    );
+    assert_eq!(
+        (plain.version, plain.freshness.pin),
+        (2, None),
+        "{CASE}: without a commit an unpinned entry is re-confirmed"
+    );
+}
+
+/// MOD-166 D4: setting trust is compare-and-set and always writes: `trusted` as asked,
+/// person-touched, `version + 1` and a revision `trusted` or `untrusted` by its author, the
+/// state, text and `confirmed_at` kept. A stale token diverges, a closed entry and an author
+/// that names no row are refused.
+async fn memory_set_trusted_is_cas_with_a_revision<S: WriteStore>(store: &S) {
+    const CASE: &str = "memory_set_trusted_is_cas_with_a_revision";
+    let entry = memory_create(CASE, store, ids::PROJECT_HTUI, "Trust", "Rely on it.").await;
+    let flagged = flag_entry(CASE, store, &entry, SuspectReason::Usage, seam_clock()).await;
+
+    let trusted = memory_updated(
+        CASE,
+        store
+            .set_memory_trusted(entry.id, 2, true, ids::USER, Some(ids::BOX))
+            .await
+            .expect(CASE),
+    );
+    assert_eq!(
+        (
+            trusted.version,
+            trusted.state,
+            trusted.freshness.trusted,
+            trusted.freshness.person_touched,
+            trusted.freshness.suspect,
+            trusted.confirmed_at,
+        ),
+        (
+            3,
+            MemoryState::Suspect,
+            true,
+            true,
+            flagged.freshness.suspect,
+            entry.confirmed_at,
+        ),
+        "{CASE}: trusted and person-touched; the state, suspicion and confirmed_at kept"
+    );
+    assert_eq!(
+        newest_revision(CASE, store, entry.id).await,
+        ("trusted".to_owned(), Some(ids::USER), Some(ids::BOX)),
+        "{CASE}: a `trusted` revision by the person"
+    );
+    let same = memory_updated(
+        CASE,
+        store
+            .set_memory_trusted(entry.id, 3, true, ids::USER, None)
+            .await
+            .expect(CASE),
+    );
+    assert_eq!(
+        (same.version, same.freshness.trusted),
+        (4, true),
+        "{CASE}: an unchanged mark still writes"
+    );
+    let untrusted = memory_updated(
+        CASE,
+        store
+            .set_memory_trusted(entry.id, 4, false, ids::USER, None)
+            .await
+            .expect(CASE),
+    );
+    assert_eq!(
+        (
+            untrusted.version,
+            untrusted.freshness.trusted,
+            untrusted.freshness.person_touched
+        ),
+        (5, false, true),
+        "{CASE}: untrusted, and still person-touched"
+    );
+    assert_eq!(
+        newest_revision(CASE, store, entry.id).await,
+        ("untrusted".to_owned(), Some(ids::USER), None),
+        "{CASE}: an `untrusted` revision"
+    );
+    assert_eq!(
+        memory_list(CASE, store, ids::PROJECT_HTUI, None).await,
+        vec![untrusted.clone()],
+        "{CASE}: the head reads back as returned"
+    );
+
+    let history = memory_history(CASE, store, entry.id).await;
+    assert_eq!(
+        store
+            .set_memory_trusted(entry.id, 3, true, ids::USER, None)
+            .await
+            .expect(CASE),
+        MemoryUpdate::Diverged {
+            head: untrusted.clone(),
+            ancestor: history[2].clone(),
+        },
+        "{CASE}: a stale token diverges"
+    );
+    let ghost = store
+        .set_memory_trusted(entry.id, 5, true, UserId::new(), None)
+        .await;
+    assert!(
+        matches!(ghost, Err(StoreError::Constraint(_))),
+        "{CASE}: an author that names no row is refused, got {ghost:?}"
+    );
+    memory_updated(
+        CASE,
+        store
+            .retire_memory_entry(entry.id, 5, ids::USER, None)
+            .await
+            .expect(CASE),
+    );
+    assert_eq!(
+        store
+            .set_memory_trusted(entry.id, 6, true, ids::USER, None)
+            .await,
+        Err(StoreError::Constraint(memory_entry_closed(
+            entry.id,
+            MemoryState::Retired
+        ))),
+        "{CASE}: a closed entry is refused"
+    );
+}
+
+/// MOD-166 D3: the sweep's flag is not a person's touch. A run's entry the sweep flagged sits
+/// past version 1 untouched by any person, so the next capture on its folded subject supersedes
+/// it, its suspicion kept on the closed row.
+async fn run_memory_supersedes_a_run_entry_the_sweep_flagged<S: WriteStore>(store: &S) {
+    const CASE: &str = "run_memory_supersedes_a_run_entry_the_sweep_flagged";
+    let a = Uuid::now_v7();
+    let (_, _, step) = capture_step(CASE, store, a).await;
+    let entry = run_entry_on(CASE, store, a, step, "Flaky test").await;
+    let flagged = flag_entry(CASE, store, &entry, SuspectReason::Usage, seam_clock()).await;
+
+    let next = run_memory_new(CASE, step, "flaky TEST", "Retry it once.");
+    let new_id = next.id;
+    match store
+        .write_run_memory(StepFence::Lease(a), step, next)
+        .await
+        .expect(CASE)
+    {
+        RunMemoryWrite::Superseded { old, new } => {
+            assert_eq!(
+                (
+                    old.id,
+                    old.state,
+                    old.version,
+                    old.superseded_by,
+                    old.freshness.suspect
+                ),
+                (
+                    entry.id,
+                    MemoryState::Superseded,
+                    3,
+                    Some(new_id),
+                    flagged.freshness.suspect
+                ),
+                "{CASE}: the flagged entry is superseded, its suspicion kept"
+            );
+            assert_eq!(
+                (new.id, new.state, new.version),
+                (new_id, MemoryState::Active, 1),
+                "{CASE}: the new entry is live"
+            );
+        }
+        other => panic!("{CASE}: expected Superseded, got {other:?}"),
+    }
+}
+
+/// MOD-166 D3, Q4: a run's entry a person re-confirmed, trusted, or trusted and then untrusted
+/// is the person's: a capture on its folded subject answers `PersonHolds` and writes nothing.
+async fn run_memory_keeps_a_run_entry_a_person_reconfirmed_or_trusted<S: WriteStore>(store: &S) {
+    const CASE: &str = "run_memory_keeps_a_run_entry_a_person_reconfirmed_or_trusted";
+    let a = Uuid::now_v7();
+    let (run, _, step) = capture_step(CASE, store, a).await;
+    let retry = store.create_step(capture_row(run, 2)).await.expect(CASE).id;
+
+    let reconfirmed = run_entry_on(CASE, store, a, step, "Reconfirmed").await;
+    memory_updated(
+        CASE,
+        store
+            .reconfirm_memory_entry(reconfirmed.id, 1, reconfirm_by_user(None, None))
+            .await
+            .expect(CASE),
+    );
+    let trusted = run_entry_on(CASE, store, a, step, "Trusted").await;
+    memory_updated(
+        CASE,
+        store
+            .set_memory_trusted(trusted.id, 1, true, ids::USER, None)
+            .await
+            .expect(CASE),
+    );
+    let untrusted = run_entry_on(CASE, store, a, step, "Untrusted").await;
+    for (version, mark) in [(1, true), (2, false)] {
+        memory_updated(
+            CASE,
+            store
+                .set_memory_trusted(untrusted.id, version, mark, ids::USER, None)
+                .await
+                .expect(CASE),
+        );
+    }
+
+    let before = memory_list(CASE, store, ids::PROJECT_HTUI, None).await;
+    for (subject, holder) in [
+        ("RECONFIRMED", reconfirmed.id),
+        (" trusted", trusted.id),
+        ("untrusted ", untrusted.id),
+    ] {
+        assert_eq!(
+            store
+                .write_run_memory(
+                    StepFence::Lease(a),
+                    retry,
+                    run_memory_new(CASE, retry, subject, "A run's rewrite."),
+                )
+                .await
+                .expect(CASE),
+            RunMemoryWrite::PersonHolds { existing: holder },
+            "{CASE}: `{subject}` is held by the person"
+        );
+    }
+    assert_eq!(
+        memory_list(CASE, store, ids::PROJECT_HTUI, None).await,
+        before,
+        "{CASE}: nothing was written"
+    );
+}
+
+/// MOD-166 D4: an amend keeps the state, so a person's amend of a suspect entry leaves it
+/// suspect with its suspicion; the re-confirm is the explicit clear. A person's own entry is not
+/// marked `person_touched` (D3, review L5).
+async fn memory_amend_keeps_a_suspect_entry_suspect<S: WriteStore>(store: &S) {
+    const CASE: &str = "memory_amend_keeps_a_suspect_entry_suspect";
+    let entry = memory_create(CASE, store, ids::PROJECT_HTUI, "Amended", "Before.").await;
+    let flagged = flag_entry(CASE, store, &entry, SuspectReason::Pin, seam_clock()).await;
+    let amended = memory_updated(
+        CASE,
+        store
+            .amend_memory_entry(entry.id, 2, memory_patch(CASE, None, Some("After.")))
+            .await
+            .expect(CASE),
+    );
+    assert_eq!(
+        (
+            amended.state,
+            amended.version,
+            amended.body.as_str(),
+            amended.freshness.suspect,
+            amended.freshness.person_touched,
+        ),
+        (
+            MemoryState::Suspect,
+            3,
+            "After.",
+            flagged.freshness.suspect,
+            false,
+        ),
+        "{CASE}: the amend moved the text and kept the suspicion"
+    );
+}
+
+/// MOD-166 D4 (review M2): the sweep's `at` keeps what Postgres keeps, [`TIMESTAMPTZ_DIGITS`] of
+/// its fraction, in both stores. A flag at a nanosecond instant records `suspect_since`
+/// truncated to the microsecond, and the auto-retire judges its period on truncated instants: an
+/// `at` a few hundred nanoseconds past the due microsecond retires the entry in both.
+async fn memory_flag_keeps_microseconds_as_postgres_does<S: WriteStore>(store: &S) {
+    const CASE: &str = "memory_flag_keeps_microseconds_as_postgres_does";
+    let period = TimeDelta::days(30);
+    let since = seam_clock() + TimeDelta::nanoseconds(1_500);
+    let truncated = since.trunc_subsecs(TIMESTAMPTZ_DIGITS);
+    let a = Uuid::now_v7();
+    let (_, _, step) = capture_step(CASE, store, a).await;
+    let entry = run_entry_on(CASE, store, a, step, "Nanoseconds").await;
+
+    let flagged = flag_entry(CASE, store, &entry, SuspectReason::Usage, since).await;
+    assert_eq!(
+        flagged.freshness.suspect,
+        Some(MemorySuspicion {
+            reason: SuspectReason::Usage,
+            since: truncated,
+        }),
+        "{CASE}: suspect_since keeps microseconds, as Postgres does"
+    );
+    assert_eq!(
+        memory_list(CASE, store, ids::PROJECT_HTUI, None).await,
+        vec![flagged.clone()],
+        "{CASE}: the head reads back as returned"
+    );
+
+    let retired = memory_updated(
+        CASE,
+        store
+            .auto_retire_memory(
+                entry.id,
+                flagged.version,
+                period,
+                None,
+                truncated + period + TimeDelta::nanoseconds(300),
+            )
+            .await
+            .expect(CASE),
+    );
+    assert_eq!(
+        (retired.state, retired.freshness.suspect),
+        (MemoryState::Retired, flagged.freshness.suspect),
+        "{CASE}: due at the truncated instant, so a sub-microsecond `at` past it retires"
+    );
+}
+
+/// MOD-166 D4 (review M3): a pin's commit is stored trimmed on every write path, and a
+/// re-confirm's blank commit is `MEMORY_PIN_REFUSED`, judged before the entry is read, writing
+/// nothing.
+async fn memory_pin_commit_is_trimmed_and_never_blank<S: WriteStore>(store: &S) {
+    const CASE: &str = "memory_pin_commit_is_trimmed_and_never_blank";
+    let repo = freshness_repo(CASE, store, ids::PROJECT_HTUI, "core").await;
+    let a = Uuid::now_v7();
+    let (_, _, step) = capture_step(CASE, store, a).await;
+    let mut padded = run_memory_pinned(CASE, step, "Padded", repo, &["src/lib.rs"]);
+    if let Some(pin) = padded.pin.as_mut() {
+        pin.commit = format!("  {PIN_COMMIT}\n");
+    }
+    let written = run_memory_created(
+        CASE,
+        store
+            .write_run_memory(StepFence::Lease(a), step, padded)
+            .await
+            .expect(CASE),
+    );
+    assert_eq!(
+        written
+            .freshness
+            .pin
+            .as_ref()
+            .map(|pin| pin.commit.as_str()),
+        Some(PIN_COMMIT),
+        "{CASE}: a capture's commit is stored trimmed"
+    );
+
+    for blank in ["", "   ", "\t\n"] {
+        let refused = store
+            .reconfirm_memory_entry(
+                written.id,
+                1,
+                reconfirm_by_user(Some(blank), Some(ids::BOX)),
+            )
+            .await;
+        assert!(
+            refused_by_code(&refused, MEMORY_PIN_REFUSED),
+            "{CASE}: the blank commit {blank:?} is refused, got {refused:?}"
+        );
+    }
+    let unknown = store
+        .reconfirm_memory_entry(MemoryEntryId::new(), 1, reconfirm_by_user(Some(" "), None))
+        .await;
+    assert!(
+        refused_by_code(&unknown, MEMORY_PIN_REFUSED),
+        "{CASE}: a blank commit is judged before the entry is read, got {unknown:?}"
+    );
+    assert_eq!(
+        memory_history(CASE, store, written.id).await.len(),
+        1,
+        "{CASE}: no refusal wrote a revision"
+    );
+
+    let moved = memory_updated(
+        CASE,
+        store
+            .reconfirm_memory_entry(
+                written.id,
+                1,
+                reconfirm_by_user(Some(&format!(" {PIN_COMMIT_LATER}\t")), None),
+            )
+            .await
+            .expect(CASE),
+    );
+    assert_eq!(
+        moved.freshness.pin.as_ref().map(|pin| pin.commit.as_str()),
+        Some(PIN_COMMIT_LATER),
+        "{CASE}: a re-confirm's commit is stored trimmed"
+    );
+    assert_eq!(
+        memory_list(CASE, store, ids::PROJECT_HTUI, None).await,
+        vec![moved],
+        "{CASE}: the head reads back as returned"
+    );
+}
+
+/// MOD-166 D4, D5 (review L7): trust exempts an entry from demotion, so the store refuses the
+/// sweep's `usage` flag on a trusted entry (`MEMORY_ENTRY_TRUSTED`, after the divergence and the
+/// `active` check) and writes nothing. A pin or requirement flag still lands on it, and once
+/// untrusted the usage flag does too.
+async fn memory_flag_usage_refuses_a_trusted_entry<S: WriteStore>(store: &S) {
+    const CASE: &str = "memory_flag_usage_refuses_a_trusted_entry";
+    let at = seam_clock();
+    let entry = memory_create(CASE, store, ids::PROJECT_HTUI, "Trusted", "Relied on.").await;
+    let trusted = memory_updated(
+        CASE,
+        store
+            .set_memory_trusted(entry.id, 1, true, ids::USER, None)
+            .await
+            .expect(CASE),
+    );
+
+    let refused = store
+        .flag_memory_suspect(entry.id, trusted.version, SuspectReason::Usage, None, at)
+        .await;
+    assert!(
+        refused_by_code(&refused, MEMORY_ENTRY_TRUSTED),
+        "{CASE}: a trusted entry is not demoted, got {refused:?}"
+    );
+    assert_eq!(
+        memory_list(CASE, store, ids::PROJECT_HTUI, None).await,
+        vec![trusted.clone()],
+        "{CASE}: the refusal wrote nothing"
+    );
+    assert_eq!(
+        memory_history(CASE, store, entry.id).await.len(),
+        2,
+        "{CASE}: and no revision"
+    );
+    assert!(
+        matches!(
+            store
+                .flag_memory_suspect(entry.id, 1, SuspectReason::Usage, None, at)
+                .await
+                .expect(CASE),
+            MemoryUpdate::Diverged { .. }
+        ),
+        "{CASE}: a stale token diverges first"
+    );
+
+    let flagged = flag_entry(CASE, store, &trusted, SuspectReason::Requirement, at).await;
+    assert_eq!(
+        (flagged.state, flagged.freshness.trusted),
+        (MemoryState::Suspect, true),
+        "{CASE}: a requirement flag lands on a trusted entry"
+    );
+    let again = store
+        .flag_memory_suspect(entry.id, flagged.version, SuspectReason::Usage, None, at)
+        .await;
+    assert!(
+        refused_by_code(&again, MEMORY_ENTRY_NOT_ACTIVE),
+        "{CASE}: a suspect entry is refused as not active first, got {again:?}"
+    );
+
+    let other = memory_create(CASE, store, ids::PROJECT_HTUI, "Untrusted", "Doubted.").await;
+    for (version, mark) in [(1, true), (2, false)] {
+        memory_updated(
+            CASE,
+            store
+                .set_memory_trusted(other.id, version, mark, ids::USER, None)
+                .await
+                .expect(CASE),
+        );
+    }
+    let demoted = memory_updated(
+        CASE,
+        store
+            .flag_memory_suspect(other.id, 3, SuspectReason::Usage, None, at)
+            .await
+            .expect(CASE),
+    );
+    assert_eq!(
+        demoted.state,
+        MemoryState::Suspect,
+        "{CASE}: an untrusted entry is demoted"
+    );
+}
+
+/// MOD-166 D3, D5 (engine review M2, store review L5): an amend changes the text, so it sets the
+/// usage baseline to the counters as a re-confirm does, and keeps the stamps. Only a run's entry
+/// turns `person_touched`: a person's entry is the person's whatever the flag says, and the 0046
+/// backfill marks none, so the flag means the same on a person's entry amended before and after.
+async fn memory_amend_rebaselines_and_touches_only_a_run_entry<S: WriteStore>(store: &S) {
+    const CASE: &str = "memory_amend_rebaselines_and_touches_only_a_run_entry";
+    let a = Uuid::now_v7();
+    let (run, _, step) = capture_step(CASE, store, a).await;
+    let ran = run_entry_on(CASE, store, a, step, "Run entry").await;
+    let person = memory_create(CASE, store, ids::PROJECT_HTUI, "Person entry", "Theirs.").await;
+    let trim = trim_showing(&[shown_row(ran.id), shown_row(person.id)]);
+    shown_step(CASE, store, a, run, 1, Some(&trim), Some(StepStatus::Done)).await;
+    shown_step(
+        CASE,
+        store,
+        a,
+        run,
+        2,
+        Some(&trim),
+        Some(StepStatus::Failed),
+    )
+    .await;
+    store
+        .finish_run(run, RunStatus::Done, None, seam_clock())
+        .await
+        .expect(CASE);
+
+    for (entry, touched) in [(&ran, true), (&person, false)] {
+        let usage = usage_of(CASE, store, entry.id).await;
+        assert_eq!(
+            (usage.shown, usage.failed),
+            (2, 1),
+            "{CASE}: `{}` was shown twice, failed once",
+            entry.subject
+        );
+        let amended = memory_updated(
+            CASE,
+            store
+                .amend_memory_entry(entry.id, 1, memory_patch(CASE, None, Some("Amended.")))
+                .await
+                .expect(CASE),
+        );
+        assert_eq!(
+            (
+                amended.freshness.baseline.shown,
+                amended.freshness.baseline.failed,
+                amended.freshness.person_touched,
+                amended.freshness.stamps.clone(),
+            ),
+            (2, 1, touched, entry.freshness.stamps.clone()),
+            "{CASE}: `{}`'s amend sets the baseline to the counters, keeps the stamps, and \
+             touches it only if it is a run's",
+            entry.subject
+        );
+    }
+    let mut listed = memory_list(CASE, store, ids::PROJECT_HTUI, None).await;
+    listed.retain(|row| row.id == ran.id || row.id == person.id);
+    assert!(
+        listed
+            .iter()
+            .all(|row| (row.freshness.baseline.shown, row.freshness.baseline.failed) == (2, 1)),
+        "{CASE}: the baselines read back: {listed:?}"
     );
 }
 

@@ -605,6 +605,15 @@ impl<B: BeforeLand> Isolator for Watched<B> {
         self.inner.env_files(cwd, extra_dirs)
     }
 
+    fn paths_at<'a>(
+        &'a self,
+        repo: RepoId,
+        commit: &'a str,
+        paths: &'a [String],
+    ) -> IsolatorFuture<'a, Vec<String>> {
+        self.inner.paths_at(repo, commit, paths)
+    }
+
     fn run_branches<'a>(
         &'a self,
         branches: &'a BTreeMap<RepoId, String>,

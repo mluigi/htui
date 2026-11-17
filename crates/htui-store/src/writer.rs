@@ -20,6 +20,8 @@
 //! chat-tab snapshot run against it, and a seam only the production backend can exercise is a seam
 //! no test covers.
 
+use std::collections::BTreeMap;
+
 use chrono::{DateTime, TimeDelta, Utc};
 use htui_core::model::link::{
     DocumentLink, ItemLink, ProposeDocumentLink, ProposeLink, WithdrawDocumentLink, WithdrawLink,
@@ -50,6 +52,7 @@ use htui_core::model::{
 use htui_core::model::{CollectConsent, CollectSettle, NewRunCollect, RequestCollect, RunCollect};
 use htui_core::model::{EdgeId, GraphBody, PhasePart, StepGraphEdge};
 use htui_core::model::{Integration, LandOutcome};
+use htui_core::model::{MemoryReconfirm, SuspectReason};
 use htui_core::prompt::settings::SettingKey;
 use htui_core::store::{
     BindingHome, CasOutcome, DeleteReach, DeleteTarget, MemStore, ParkOutcome, QueueStored,
@@ -2206,6 +2209,100 @@ impl WriteStore for Writer {
         match self {
             Self::Memory(store) => store.write_run_memory(fence, step, new).await,
             Self::Online(pg) => pg.write_run_memory(fence, step, new).await,
+        }
+    }
+
+    // -- MOD-166 M1: memory freshness (blueprint D4)
+
+    async fn requirement_versions(
+        &self,
+        ids: &[RequirementId],
+    ) -> Result<BTreeMap<RequirementId, i32>> {
+        match self {
+            Self::Memory(store) => store.requirement_versions(ids).await,
+            Self::Online(pg) => pg.requirement_versions(ids).await,
+        }
+    }
+
+    async fn flag_memory_suspect(
+        &self,
+        id: MemoryEntryId,
+        expected_version: i32,
+        reason: SuspectReason,
+        box_id: Option<BoxId>,
+        at: DateTime<Utc>,
+    ) -> Result<MemoryUpdate> {
+        match self {
+            Self::Memory(store) => {
+                store
+                    .flag_memory_suspect(id, expected_version, reason, box_id, at)
+                    .await
+            }
+            Self::Online(pg) => {
+                pg.flag_memory_suspect(id, expected_version, reason, box_id, at)
+                    .await
+            }
+        }
+    }
+
+    async fn auto_retire_memory(
+        &self,
+        id: MemoryEntryId,
+        expected_version: i32,
+        period: TimeDelta,
+        box_id: Option<BoxId>,
+        at: DateTime<Utc>,
+    ) -> Result<MemoryUpdate> {
+        match self {
+            Self::Memory(store) => {
+                store
+                    .auto_retire_memory(id, expected_version, period, box_id, at)
+                    .await
+            }
+            Self::Online(pg) => {
+                pg.auto_retire_memory(id, expected_version, period, box_id, at)
+                    .await
+            }
+        }
+    }
+
+    async fn reconfirm_memory_entry(
+        &self,
+        id: MemoryEntryId,
+        expected_version: i32,
+        reconfirm: MemoryReconfirm,
+    ) -> Result<MemoryUpdate> {
+        match self {
+            Self::Memory(store) => {
+                store
+                    .reconfirm_memory_entry(id, expected_version, reconfirm)
+                    .await
+            }
+            Self::Online(pg) => {
+                pg.reconfirm_memory_entry(id, expected_version, reconfirm)
+                    .await
+            }
+        }
+    }
+
+    async fn set_memory_trusted(
+        &self,
+        id: MemoryEntryId,
+        expected_version: i32,
+        trusted: bool,
+        author_id: UserId,
+        box_id: Option<BoxId>,
+    ) -> Result<MemoryUpdate> {
+        match self {
+            Self::Memory(store) => {
+                store
+                    .set_memory_trusted(id, expected_version, trusted, author_id, box_id)
+                    .await
+            }
+            Self::Online(pg) => {
+                pg.set_memory_trusted(id, expected_version, trusted, author_id, box_id)
+                    .await
+            }
         }
     }
 

@@ -12,13 +12,17 @@
 //! [`WriteStore`] method of the same name by path (UFCS): this module defines the new traits, so
 //! both families are in scope here and a method-call body would be ambiguous.
 //!
-//! `WorkerStore` is 89 methods: 16 [`ReadStore`] reads (MOD-163 D12 adds `memory_entries`,
-//! MOD-139 M1 `run_plans`), 11 [`WriteStore`] reads, 39 writes (MOD-139 M1 adds `insert_run_plan`,
-//! MOD-139 M2 `admit_plan` and `abandon_plans`),
-//! `write_document`, MOD-42's three command methods, MOD-11's
-//! four agent writes and
-//! `item_by_key` (plan D13, B-4), its five command-queue methods (plan D14) and MOD-12 M2's
-//! `run_batch_spend`; MOD-125 M1 adds `workspace_stop` and `stop_run`, MOD-125 M2 the read
+//! `WorkerStore` is 102 methods, in the sections its declaration marks: 18 [`ReadStore`] reads
+//! (MOD-163 D12 adds `memory_entries`, MOD-139 M1 `run_plans`, MOD-150 M2 `links`, MOD-166 M1
+//! `item_requirements`); 8 [`WriteStore`] reads (MOD-166 M1 adds `requirement_versions`); 46
+//! run, step and lease methods, four of them reads (`pending_resumes`, `pending_collects`,
+//! `integrations`, `run_collects`; MOD-139 M1 adds `insert_run_plan`, MOD-139 M2 `admit_plan`
+//! and `abandon_plans`); `write_document`; MOD-42's 4 command methods (`pending_stops` among
+//! them); MOD-11's 11 agent writes and lookups (`item_by_key`, `lease_holds`; MOD-164 adds
+//! `write_run_memory`, MOD-166 M1 `flag_memory_suspect` and `auto_retire_memory`); 10 beside
+//! the command queue (plan D14: its 7 methods, MOD-12 M2's `run_batch_spend`, MOD-130 M2's
+//! `scope_project` and `target_binding`); and MOD-127 M3's 4 toolbox creates. History:
+//! MOD-125 M1 adds `workspace_stop` and `stop_run`, MOD-125 M2 the read
 //! `pending_stops`; MOD-144 R1 adds the write
 //! `block_if_idle`; MOD-125 M3 the read `pending_resumes` and the writes `resume_run`,
 //! `cancel_stopped_run` and `record_opening`; MOD-133 the read `integrations` and the writes
@@ -49,21 +53,23 @@ use crate::model::{
     AgentBox, AgentId, AgentSummary, BatchId, BoundCommand, BoundEnvPreset, BoundMcp, BoundSkill,
     BoxId, BoxInfo, BoxProfile, BoxRow, CancelRequest, Claim, CommandLog, CommandRun, CommandRunId,
     CommandRunStatus, Document, DocumentHead, DocumentId, FollowUpSettle, GateOutcome, Item,
-    ItemId, ItemKind, ItemSummary, MemoryEntry, MemoryState, NewCommandRun, NewDocument, NewNote,
-    NewRun, NewRunMemory, NewRunPlan, NewRunStep, Note, OpenPermission, PendingStop,
-    PermissionChoice, PermissionId, PermissionStatus, PhaseAgent, PhaseId, PlanAdmission, Project,
-    ProjectId, PromptScope, PromptTemplate, QueueBatch, QueueEntry, QueuedFollowUp, RelaySessionId,
-    Repo, RepoBoxPath, RepoId, Resolution, ResolveScope, ResolvedGraph, ResolvedInput, Run,
-    RunCommand, RunCommandId, RunCommandStatus, RunId, RunMemoryWrite, RunPlan, RunStatus, RunStep,
-    RunStepCommit, RunStepTree, RunSummary, Scope, SessionEvent, SettleOutcome, Status,
-    StepGraphId, StepGraphPhase, StepId, StepOpening, StepOutcome, StepPermission, StepStatus,
-    UpstreamEntry, UserId, WorkspaceId, WorkspaceStop, WorkspaceSummary,
+    ItemCitation, ItemId, ItemKind, ItemSummary, MemoryEntry, MemoryEntryId, MemoryState,
+    MemoryUpdate, NewCommandRun, NewDocument, NewNote, NewRun, NewRunMemory, NewRunPlan,
+    NewRunStep, Note, OpenPermission, PendingStop, PermissionChoice, PermissionId,
+    PermissionStatus, PhaseAgent, PhaseId, PlanAdmission, Project, ProjectId, PromptScope,
+    PromptTemplate, QueueBatch, QueueEntry, QueuedFollowUp, RelaySessionId, Repo, RepoBoxPath,
+    RepoId, Resolution, ResolveScope, ResolvedGraph, ResolvedInput, Run, RunCommand, RunCommandId,
+    RunCommandStatus, RunId, RunMemoryWrite, RunPlan, RunStatus, RunStep, RunStepCommit,
+    RunStepTree, RunSummary, Scope, SessionEvent, SettleOutcome, Status, StepGraphId,
+    StepGraphPhase, StepId, StepOpening, StepOutcome, StepPermission, StepStatus, UpstreamEntry,
+    UserId, WorkspaceId, WorkspaceStop, WorkspaceSummary,
 };
 use crate::model::{CollectConsent, CollectSettle, NewRunCollect, RequestCollect, RunCollect};
 use crate::model::{
     EnvPreset, McpServer, NewCommand, NewEnvPreset, NewMcpServer, NewSkill, Skill, SkillVersion,
 };
 use crate::model::{Integration, LandOutcome, TargetBinding, TargetId};
+use crate::model::{RequirementId, SuspectReason};
 use crate::store::error::{Result, StoreError};
 use crate::store::mem::MemStore;
 use crate::store::traits::{ParkOutcome, ReadStore, StepFence, WriteStore};
@@ -165,7 +171,7 @@ pub trait RelayStore: Send + Sync {
 /// `set_skill_binding`, `update_item`) are deliberately absent: it has no production caller and
 /// keeps its [`WriteStore`] bound.
 pub trait WorkerStore: RecorderStore + RelayStore {
-    // -- 17 ReadStore reads
+    // -- 18 ReadStore reads
     /// [`ReadStore::item`].
     fn item(&self, id: ItemId) -> impl Future<Output = Result<Option<Item>>> + Send;
     /// [`ReadStore::documents`].
@@ -224,8 +230,14 @@ pub trait WorkerStore: RecorderStore + RelayStore {
     fn run_plans(&self, run: RunId) -> impl Future<Output = Result<Vec<RunPlan>>> + Send;
     /// [`ReadStore::links`]: MOD-150 M2's close-out preview reads the item's live links.
     fn links(&self, id: ItemId, hops: u8) -> impl Future<Output = Result<LinkGraph>> + Send;
+    /// [`ReadStore::item_requirements`]: MOD-166 M1's capture prompt names the requirements the
+    /// item cites, the keys a capture may stamp (blueprint D4).
+    fn item_requirements(
+        &self,
+        item: ItemId,
+    ) -> impl Future<Output = Result<Vec<ItemCitation>>> + Send;
 
-    // -- 7 WriteStore reads
+    // -- 8 WriteStore reads
     /// [`WriteStore::repos`].
     fn repos(&self, project: ProjectId) -> impl Future<Output = Result<Vec<Repo>>> + Send;
     /// [`WriteStore::repo_box_paths`].
@@ -251,8 +263,15 @@ pub trait WorkerStore: RecorderStore + RelayStore {
         &self,
         workspace: WorkspaceId,
     ) -> impl Future<Output = Result<Option<WorkspaceStop>>> + Send;
+    /// [`WriteStore::requirement_versions`]: MOD-166's freshness sweep reads the current versions
+    /// of the requirements an entry is stamped with (blueprint D4).
+    fn requirement_versions(
+        &self,
+        ids: &[RequirementId],
+    ) -> impl Future<Output = Result<BTreeMap<RequirementId, i32>>> + Send;
 
-    // -- 29 writes (MOD-144 R1: `block_if_idle` besides)
+    // -- 46 run, step and lease methods: 42 writes and 4 reads (`pending_resumes`,
+    // `pending_collects`, `integrations`, `run_collects`)
     /// [`WriteStore::transition`].
     fn transition(
         &self,
@@ -569,6 +588,24 @@ pub trait WorkerStore: RecorderStore + RelayStore {
         step: StepId,
         new: NewRunMemory,
     ) -> impl Future<Output = Result<RunMemoryWrite>> + Send;
+    /// [`WriteStore::flag_memory_suspect`] (MOD-166 D4): the freshness sweep's flag.
+    fn flag_memory_suspect(
+        &self,
+        id: MemoryEntryId,
+        expected_version: i32,
+        reason: SuspectReason,
+        box_id: Option<BoxId>,
+        at: DateTime<Utc>,
+    ) -> impl Future<Output = Result<MemoryUpdate>> + Send;
+    /// [`WriteStore::auto_retire_memory`] (MOD-166 D4, D5): the freshness sweep's auto-retire.
+    fn auto_retire_memory(
+        &self,
+        id: MemoryEntryId,
+        expected_version: i32,
+        period: TimeDelta,
+        box_id: Option<BoxId>,
+        at: DateTime<Utc>,
+    ) -> impl Future<Output = Result<MemoryUpdate>> + Send;
     /// [`WriteStore::propose_link`].
     fn propose_link(
         &self,
@@ -979,6 +1016,9 @@ impl WorkerStore for MemStore {
     async fn links(&self, id: ItemId, hops: u8) -> Result<LinkGraph> {
         ReadStore::links(self, id, hops).await
     }
+    async fn item_requirements(&self, item: ItemId) -> Result<Vec<ItemCitation>> {
+        ReadStore::item_requirements(self, item).await
+    }
     async fn repos(&self, project: ProjectId) -> Result<Vec<Repo>> {
         WriteStore::repos(self, project).await
     }
@@ -999,6 +1039,12 @@ impl WorkerStore for MemStore {
     }
     async fn workspace_stop(&self, workspace: WorkspaceId) -> Result<Option<WorkspaceStop>> {
         WriteStore::workspace_stop(self, workspace).await
+    }
+    async fn requirement_versions(
+        &self,
+        ids: &[RequirementId],
+    ) -> Result<BTreeMap<RequirementId, i32>> {
+        WriteStore::requirement_versions(self, ids).await
     }
     async fn transition(&self, id: ItemId, from: Status, to: Status) -> Result<bool> {
         WriteStore::transition(self, id, from, to).await
@@ -1290,6 +1336,26 @@ impl WorkerStore for MemStore {
         new: NewRunMemory,
     ) -> Result<RunMemoryWrite> {
         WriteStore::write_run_memory(self, fence, step, new).await
+    }
+    async fn flag_memory_suspect(
+        &self,
+        id: MemoryEntryId,
+        expected_version: i32,
+        reason: SuspectReason,
+        box_id: Option<BoxId>,
+        at: DateTime<Utc>,
+    ) -> Result<MemoryUpdate> {
+        WriteStore::flag_memory_suspect(self, id, expected_version, reason, box_id, at).await
+    }
+    async fn auto_retire_memory(
+        &self,
+        id: MemoryEntryId,
+        expected_version: i32,
+        period: TimeDelta,
+        box_id: Option<BoxId>,
+        at: DateTime<Utc>,
+    ) -> Result<MemoryUpdate> {
+        WriteStore::auto_retire_memory(self, id, expected_version, period, box_id, at).await
     }
     async fn propose_link(&self, fence: StepFence, link: ProposeLink) -> Result<ItemLink> {
         WriteStore::propose_link(self, fence, link).await

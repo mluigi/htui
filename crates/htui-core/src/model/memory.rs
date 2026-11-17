@@ -6,7 +6,9 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::model::ids::{AgentId, BoxId, ItemId, MemoryEntryId, ProjectId, RunId, StepId, UserId};
+use crate::model::ids::{
+    AgentId, BoxId, ItemId, MemoryEntryId, ProjectId, RepoId, RequirementId, RunId, StepId, UserId,
+};
 use crate::scrub::{Scrubber, Unmasked};
 
 /// `memory_entry.subject`'s cap in characters (`char_length`), the CHECK's upper bound (plan D5).
@@ -17,6 +19,15 @@ pub const MEMORY_BODY_MAX: usize = 2000;
 
 /// MOD-164 D4: how many entries one capture step may write (`memory_entry.step_id`'s count).
 pub const MEMORY_RUN_WRITE_CAP: u32 = 3;
+
+/// MOD-166 D1: how many paths one pin holds (`chk_memory_entry_pin`'s upper bound).
+pub const MEMORY_PIN_PATHS_MAX: usize = 5;
+
+/// MOD-166 D1: how many requirement stamps one entry holds (`chk_memory_entry_stamps`).
+pub const MEMORY_STAMPS_MAX: usize = 5;
+
+/// MOD-166 D2: the longest pin path [`normalise_pin_path`] keeps, in bytes.
+pub const MEMORY_PIN_PATH_MAX_BYTES: usize = 512;
 
 str_enum!(
     /// `memory_entry.kind` (MOD-163 plan D1).
@@ -35,11 +46,11 @@ str_enum!(
 str_enum!(
     /// `memory_entry.state` (MOD-163 plan D1, D4). `active` and `suspect` are **live**: at most one
     /// live entry per folded subject per project. `superseded` and `retired` are closed: no amend,
-    /// retire or supersede. Nothing in M1 sets `suspect` (MOD-166 does).
+    /// retire or supersede. MOD-166's freshness sweep sets `suspect`.
     MemoryState {
         /// In force.
         Active => "active",
-        /// In force but doubted (MOD-166's freshness sweep); never written in M1.
+        /// In force but doubted (MOD-166's freshness sweep): [`MemoryFreshness::suspect`] says why.
         Suspect => "suspect",
         /// Replaced by `superseded_by` (plan D6).
         Superseded => "superseded",
@@ -79,6 +90,18 @@ impl MemorySource {
         }
     }
 }
+
+str_enum!(
+    /// Why an entry was last doubted: `memory_entry.suspect_reason` (MOD-166 D1).
+    SuspectReason {
+        /// A pinned path changed since the pinned commit.
+        Pin => "pin",
+        /// A stamped requirement moved past its stamped version, or was deleted.
+        Requirement => "requirement",
+        /// The prompts that showed the entry failed too often.
+        Usage => "usage",
+    }
+);
 
 /// One memory entry as a run froze it at `StartRun` (MOD-163 D11): a **copy of the text**, so a
 /// retry or a resume renders the same bytes after the entry is amended or retired (`R-PRM-1`).
@@ -151,6 +174,27 @@ pub fn memory_subject_key(subject: &str) -> String {
     subject.trim_matches(' ').to_lowercase()
 }
 
+/// MOD-166 D2: `raw` as a pin path, or `None` when it is not one. The text is trimmed and loses
+/// any leading `./`; what is left must be non-empty, relative (no leading `/`), free of `\` and
+/// NUL, made of non-empty segments none of which is `.` or `..`, and at most
+/// [`MEMORY_PIN_PATH_MAX_BYTES`] bytes. The capture parse, both stores and M3's person pins all
+/// go through it.
+#[must_use]
+pub fn normalise_pin_path(raw: &str) -> Option<String> {
+    let mut path = raw.trim();
+    while let Some(rest) = path.strip_prefix("./") {
+        path = rest;
+    }
+    let refused = path.is_empty()
+        || path.len() > MEMORY_PIN_PATH_MAX_BYTES
+        || path.starts_with('/')
+        || path.contains(['\\', '\0'])
+        || path
+            .split('/')
+            .any(|segment| matches!(segment, "" | "." | ".."));
+    (!refused).then(|| path.to_owned())
+}
+
 /// A row of `memory_entry` (plan D1).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MemoryEntry {
@@ -196,6 +240,10 @@ pub struct MemoryEntry {
     pub evidence: Option<MemoryEvidence>,
     /// `memory_entry.shown_*` (MOD-164 D5).
     pub usage: MemoryUsage,
+    /// MOD-166 D2: trust, suspicion, pin, requirement stamps and usage baseline. Defaults to
+    /// empty, so an entry serialised before MOD-166 still decodes.
+    #[serde(default)]
+    pub freshness: MemoryFreshness,
 }
 
 /// Where a run's entry came from (MOD-164 D2): `memory_entry.run_id`, `step_id`, `item_id`,
@@ -247,6 +295,94 @@ pub struct MemoryUsage {
     pub failed: i32,
 }
 
+/// MOD-166 D2: what the freshness sweep reads and writes on an entry (`memory_entry`'s 0046
+/// columns).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryFreshness {
+    /// `memory_entry.trusted`: a person marked the entry trusted.
+    pub trusted: bool,
+    /// `memory_entry.person_touched` (D3): a person amended, re-confirmed or trusted the entry,
+    /// so a capture never supersedes it and the sweep never auto-retires it.
+    pub person_touched: bool,
+    /// `memory_entry.suspect_reason` and `suspect_since`: `Some` on a suspect entry, `None` on an
+    /// active one, and kept on a closed one for audit.
+    pub suspect: Option<MemorySuspicion>,
+    /// `memory_entry.pin_*`: `None` when unpinned.
+    pub pin: Option<MemoryPin>,
+    /// `memory_entry.requirement_stamps`: at most [`MEMORY_STAMPS_MAX`].
+    pub stamps: Vec<RequirementStamp>,
+    /// `memory_entry.baseline_shown` and `baseline_failed`: the usage counters at the last amend
+    /// or re-confirm, or at 0046's deploy.
+    pub baseline: MemoryBaseline,
+}
+
+/// The usage counters the freshness sweep's demotion counts from (MOD-166 D2, D5):
+/// `memory_entry.baseline_shown` and `baseline_failed`. `done` plays no part in demotion and has
+/// no baseline.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryBaseline {
+    /// `memory_entry.baseline_shown`: `shown_steps` when the baseline was set.
+    pub shown: i32,
+    /// `memory_entry.baseline_failed`: `shown_failed` when the baseline was set.
+    pub failed: i32,
+}
+
+impl From<MemoryBaseline> for MemoryUsage {
+    /// The baseline as counters, `done` 0.
+    fn from(baseline: MemoryBaseline) -> Self {
+        Self {
+            shown: baseline.shown,
+            done: 0,
+            failed: baseline.failed,
+        }
+    }
+}
+
+/// Why and since when an entry is doubted (MOD-166 D2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemorySuspicion {
+    /// `memory_entry.suspect_reason`.
+    pub reason: SuspectReason,
+    /// `memory_entry.suspect_since`.
+    pub since: DateTime<Utc>,
+}
+
+/// The commit and paths an entry was true at (MOD-166 D2, D7).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryPin {
+    /// `memory_entry.pin_repo_id`: `None` once that repo is deleted, which reads as a stale pin.
+    pub repo_id: Option<RepoId>,
+    /// `memory_entry.pin_commit`.
+    pub commit: String,
+    /// `memory_entry.pin_paths`: 1..=[`MEMORY_PIN_PATHS_MAX`], each [`normalise_pin_path`]'s.
+    pub paths: Vec<String>,
+    /// `memory_entry.pin_box_id`: the box that pinned the entry (D7); `None` once it is deleted.
+    pub box_id: Option<BoxId>,
+}
+
+/// One element of `memory_entry.requirement_stamps` (MOD-166 D2): a requirement the entry rests
+/// on, as it stood when the entry was written or confirmed. Its serde shape is the JSONB's.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RequirementStamp {
+    /// The requirement's id.
+    pub requirement_id: RequirementId,
+    /// Its key (`R-<AREA>-<N>`) at the time.
+    pub key: String,
+    /// Its version at the time.
+    pub version: i32,
+}
+
+/// A pin a writer asks for (MOD-166 D2): the store stamps the box.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewMemoryPin {
+    /// The repo the commit and paths are in.
+    pub repo_id: RepoId,
+    /// The commit the entry was true at.
+    pub commit: String,
+    /// 1..=[`MEMORY_PIN_PATHS_MAX`] paths, each [`normalise_pin_path`]'s.
+    pub paths: Vec<String>,
+}
+
 /// A row of `memory_entry_revision`: the entry as it stood at `version`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MemoryRevision {
@@ -262,12 +398,13 @@ pub struct MemoryRevision {
     pub body: String,
     /// `memory_entry_revision.state`.
     pub state: MemoryState,
-    /// `memory_entry_revision.author_id`.
-    pub author_id: UserId,
+    /// `memory_entry_revision.author_id`: `None` only on a revision the freshness sweep wrote
+    /// (MOD-166 Q1, `chk_memory_entry_revision_author`).
+    pub author_id: Option<UserId>,
     /// `memory_entry_revision.box_id`.
     pub box_id: Option<BoxId>,
-    /// `memory_entry_revision.reason`: `created`, `amended`, `retired`, `superseded` (no CHECK,
-    /// like `requirement_revision.reason`).
+    /// `memory_entry_revision.reason`: `created`, `amended`, `retired`, `superseded`, or one of
+    /// MOD-166's (no CHECK, like `requirement_revision.reason`).
     pub reason: String,
     /// `memory_entry_revision.created_at`.
     pub created_at: DateTime<Utc>,
@@ -328,6 +465,12 @@ pub enum MemoryUpdate {
 
 /// Result of a supersede (plan D4 "replace", D6).
 #[derive(Debug, Clone, PartialEq)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "one is built per supersede and matched straight away; MOD-166's freshness made \
+              `MemoryEntry` larger than a revision, and boxing the pair would buy an allocation \
+              per write to shrink a value nothing keeps (as `RunMemoryWrite`)"
+)]
 pub enum MemorySupersede {
     /// One transaction: `old` is now `superseded` with `superseded_by = new.id`; `new` is live
     /// at version 1 in `old`'s project.
@@ -365,6 +508,25 @@ pub struct NewRunMemory {
     pub evidence: MemoryEvidence,
     /// `memory_entry.commit_hash`.
     pub commit: Option<String>,
+    /// The pin the capture asks for (MOD-166 D7), its paths already [`normalise_pin_path`]'s;
+    /// the store stamps the pin's box from the run's lease.
+    pub pin: Option<NewMemoryPin>,
+    /// The requirement keys the capture names (MOD-166 D4 step 3b). The store keeps those the
+    /// run's item cites and stamps them at their current version; the rest are dropped.
+    pub requirements: Vec<String>,
+}
+
+/// Arguments of
+/// [`WriteStore::reconfirm_memory_entry`](crate::store::WriteStore::reconfirm_memory_entry)
+/// (MOD-166 D4): a person's re-confirm.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MemoryReconfirm {
+    /// `Some` moves the pin to this commit (on the box `box_id`); `None` leaves the pin.
+    pub pin_commit: Option<String>,
+    /// The revision's `author_id`.
+    pub author_id: UserId,
+    /// The revision's `box_id`, and the pin's new box when `pin_commit` is `Some`.
+    pub box_id: Option<BoxId>,
 }
 
 /// Result of [`WriteStore::write_run_memory`](crate::store::WriteStore::write_run_memory)
@@ -789,6 +951,148 @@ mod tests {
         assert_eq!(
             serde_json::from_value::<SnapshotMemory>(json).expect("decode with unknown fields"),
             memory
+        );
+    }
+
+    /// MOD-166 D2: a pin path is trimmed and loses a leading `./`; what is left is a relative,
+    /// forward-slash path of non-empty segments, none of them `..`.
+    #[test]
+    fn normalise_pin_path_keeps_a_relative_path() {
+        for (raw, expected) in [
+            ("src/lib.rs", "src/lib.rs"),
+            ("  src/lib.rs \n", "src/lib.rs"),
+            ("./src/lib.rs", "src/lib.rs"),
+            (" ./Cargo.toml", "Cargo.toml"),
+            ("a..b/c..", "a..b/c.."),
+            (".github/workflows/ci.yml", ".github/workflows/ci.yml"),
+            ("dir/é.rs", "dir/é.rs"),
+        ] {
+            assert_eq!(
+                normalise_pin_path(raw).as_deref(),
+                Some(expected),
+                "{raw:?}"
+            );
+        }
+        let at_cap = "a".repeat(MEMORY_PIN_PATH_MAX_BYTES);
+        assert_eq!(normalise_pin_path(&at_cap), Some(at_cap.clone()));
+    }
+
+    /// MOD-166 D2: an empty or absolute path, a backslash, a `.`, `..` or empty segment, a NUL
+    /// and more than 512 bytes are refused.
+    #[test]
+    fn normalise_pin_path_refuses_what_is_not_a_repo_path() {
+        for raw in [
+            "",
+            "   ",
+            "./",
+            "/etc/passwd",
+            " /src/lib.rs",
+            "src\\lib.rs",
+            "..",
+            "../outside",
+            "src/../../outside",
+            "src/..",
+            "src//lib.rs",
+            "src/",
+            "a\0b",
+            ".",
+            "./.",
+            "src/./lib.rs",
+            "src/.",
+            "./src/./lib.rs",
+        ] {
+            assert_eq!(normalise_pin_path(raw), None, "{raw:?}");
+        }
+        assert_eq!(MEMORY_PIN_PATH_MAX_BYTES, 512);
+        assert_eq!(
+            normalise_pin_path(&"a".repeat(MEMORY_PIN_PATH_MAX_BYTES + 1)),
+            None
+        );
+        assert_eq!(
+            normalise_pin_path(&format!("./{}", "é".repeat(256))).map(|p| p.len()),
+            Some(512),
+            "the cap counts the normalised path's bytes"
+        );
+        assert_eq!(normalise_pin_path(&"é".repeat(257)), None);
+    }
+
+    /// MOD-166 D2: the caps, the reasons' text, and the stamp's JSONB shape.
+    #[test]
+    fn freshness_caps_reasons_and_stamp_shape() {
+        assert_eq!((MEMORY_PIN_PATHS_MAX, MEMORY_STAMPS_MAX), (5, 5));
+        assert_eq!(
+            SuspectReason::ALL
+                .iter()
+                .map(|r| r.as_str())
+                .collect::<Vec<_>>(),
+            ["pin", "requirement", "usage"]
+        );
+        let stamp = RequirementStamp {
+            requirement_id: RequirementId::from_uuid(uuid::Uuid::from_u128(4)),
+            key: "R-MEM-3".to_owned(),
+            version: 2,
+        };
+        let json = serde_json::to_value(&stamp).expect("serialise");
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "requirement_id": stamp.requirement_id.to_string(),
+                "key": "R-MEM-3",
+                "version": 2,
+            })
+        );
+        assert_eq!(
+            serde_json::from_value::<RequirementStamp>(json).expect("decode"),
+            stamp
+        );
+        assert_eq!(
+            MemoryFreshness::default(),
+            MemoryFreshness {
+                trusted: false,
+                person_touched: false,
+                suspect: None,
+                pin: None,
+                stamps: Vec::new(),
+                baseline: MemoryBaseline {
+                    shown: 0,
+                    failed: 0
+                },
+            }
+        );
+    }
+
+    /// MOD-166 D2: a `MemoryEntry` serialised before MOD-166 (no `freshness`) still decodes, with
+    /// an empty freshness.
+    #[test]
+    fn a_memory_entry_without_freshness_decodes_empty() {
+        let at = DateTime::from_timestamp(1_793_491_200, 0).expect("in range");
+        let entry = MemoryEntry {
+            id: MemoryEntryId::from_uuid(uuid::Uuid::from_u128(1)),
+            project_id: ProjectId::from_uuid(uuid::Uuid::from_u128(2)),
+            kind: MemoryKind::Fact,
+            subject: "Build cache".to_owned(),
+            body: "Clear target/.".to_owned(),
+            state: MemoryState::Active,
+            version: 1,
+            confirmed_at: at,
+            superseded_by: None,
+            created_by: UserId::from_uuid(uuid::Uuid::from_u128(3)),
+            created_at: at,
+            updated_at: at,
+            source: MemorySource::Person,
+            provenance: None,
+            evidence: None,
+            usage: MemoryUsage::default(),
+            freshness: MemoryFreshness::default(),
+        };
+        let mut json = serde_json::to_value(&entry).expect("serialise");
+        json.as_object_mut()
+            .expect("an object")
+            .remove("freshness")
+            .expect("freshness serialised");
+        assert_eq!(
+            serde_json::from_value::<MemoryEntry>(json).expect("decode"),
+            entry
         );
     }
 

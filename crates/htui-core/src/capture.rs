@@ -7,15 +7,17 @@
 //! `engine/capture.rs`) reads the steps and their command output, hands them in, and writes what
 //! [`parse_capture`] keeps through `WriteStore::write_run_memory`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::Deserialize;
 use serde_json::Value;
 
 use crate::model::memory::{
-    MEMORY_BODY_MAX, MEMORY_RUN_WRITE_CAP, MEMORY_SUBJECT_MAX, MemoryBody, MemoryCitation,
-    MemoryEvidence, MemoryKind, MemorySubject, MemoryTextError, NewRunMemory,
+    MEMORY_BODY_MAX, MEMORY_PIN_PATHS_MAX, MEMORY_RUN_WRITE_CAP, MEMORY_STAMPS_MAX,
+    MEMORY_SUBJECT_MAX, MemoryBody, MemoryCitation, MemoryEvidence, MemoryKind, MemorySubject,
+    MemoryTextError, NewMemoryPin, NewRunMemory, normalise_pin_path,
 };
+use crate::model::requirement::Requirement;
 use crate::model::run::{GateOutcome, RunStep, StepRole, StepStatus, VerifyOutcome};
 use crate::model::{MemoryEntryId, StepId};
 use crate::prompt::digest::{canonical, sha256_hex};
@@ -45,6 +47,13 @@ pub const CAPTURE_TEMPLATE: &str = "capture";
 /// `trim_record.v` as `assemble` writes it (`prompt/trim.rs` `RECORD_VERSION`, private there).
 /// `tests/capture.rs` pins the two equal.
 const TRIM_RECORD_VERSION: u8 = 7;
+
+/// MOD-166 D6: how many of the item's cited requirement keys [`capture_prompt`] lists.
+pub const CAPTURE_CITED_KEYS_MAX: usize = 20;
+
+/// MOD-166 D6: the longest requirement body excerpt, in characters, [`capture_prompt`] shows
+/// beside a cited key.
+pub const CAPTURE_EXCERPT_MAX: usize = 100;
 
 /// A tail longer than this many characters cannot fit the pack at any `chars-v2` rate, so the
 /// search starts here rather than at a megabyte of build log.
@@ -350,14 +359,42 @@ fn render_block(number: usize, notable: &Notable<'_>, limit: usize) -> EvidenceB
     }
 }
 
+/// MOD-166 D6: one requirement key the run's item cites, as [`capture_prompt`] lists it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CitedKey {
+    /// The key (`R-<AREA>-<N>`).
+    pub key: String,
+    /// The start of the requirement's body. The prompt folds its whitespace and keeps at most
+    /// [`CAPTURE_EXCERPT_MAX`] characters.
+    pub excerpt: String,
+}
+
 /// D10: the capture step's prompt, an internal fixed text around the pack.
+///
+/// MOD-166 D6: it also asks for optional repo-relative `paths` (at most
+/// [`MEMORY_PIN_PATHS_MAX`]) and, when `cited` is not empty, optional `requirements` keys taken
+/// only from the first [`CAPTURE_CITED_KEYS_MAX`] of `cited`, each listed with its excerpt. With
+/// no citations the requirements rule and field are left out.
 ///
 /// Built in `assemble`'s shape, because the engine's recorder takes an [`AssembledPrompt`]: the
 /// text is canonical, nothing is undigested (so `digest_text` is the text), the digest is its
 /// `sha256`, and the record carries one `template` section holding the whole estimate. The record
 /// names the template [`CAPTURE_TEMPLATE`] at version 1, and its budget is the two caps together.
 #[must_use]
-pub fn capture_prompt(pack: &EvidencePack) -> AssembledPrompt {
+pub fn capture_prompt(pack: &EvidencePack, cited: &[CitedKey]) -> AssembledPrompt {
+    let listed = &cited[..cited.len().min(CAPTURE_CITED_KEYS_MAX)];
+    let (requirements_rule, requirements_field) = if listed.is_empty() {
+        (String::new(), "")
+    } else {
+        let mut rule = format!(
+            "- Optionally, name in \"requirements\" at most {MEMORY_STAMPS_MAX} requirement keys \
+             the entry rests on, only keys from this list:\n"
+        );
+        for key in listed {
+            rule.push_str(&format!("  - {}: {}\n", key.key, excerpt(&key.excerpt)));
+        }
+        (rule, "\"requirements\":[\"R-AREA-1\"],")
+    };
     let text = canonical(&format!(
         "You are the capture step of a finished htui run. The run hit trouble: a failure, a \
          retry, a failed verify or a rejected gate. Below is the evidence from its notable steps, \
@@ -372,8 +409,12 @@ pub fn capture_prompt(pack: &EvidencePack) -> AssembledPrompt {
          characters copied from that block.\n\
          - Write lasting project knowledge, not a story of the run.\n\
          - Zero entries is a valid answer: write none when the run teaches nothing lasting.\n\
+         - Optionally, name in \"paths\" at most {paths} repo-relative file paths the entry is \
+         about, such as src/lib.rs.\n\
+         {requirements_rule}\
          - Call `document_write` once, with this JSON as the document body and nothing else:\n\
          {{\"entries\":[{{\"kind\":\"gotcha\",\"subject\":\"...\",\"body\":\"...\",\
+         \"paths\":[\"src/lib.rs\"],{requirements_field}\
          \"evidence\":[{{\"block\":\"S1\",\"quote\":\"...\"}}]}}]}}\n\n\
          <evidence>\n{pack}</evidence>\n",
         labels = match pack.blocks.len() {
@@ -385,6 +426,7 @@ pub fn capture_prompt(pack: &EvidencePack) -> AssembledPrompt {
         subject = MEMORY_SUBJECT_MAX,
         body = MEMORY_BODY_MAX,
         quote = CAPTURE_QUOTE_MIN,
+        paths = MEMORY_PIN_PATHS_MAX,
         pack = pack.text(),
     ));
     let estimator = TokenEstimator::DEFAULT;
@@ -446,7 +488,19 @@ pub fn capture_prompt(pack: &EvidencePack) -> AssembledPrompt {
     }
 }
 
-/// One entry [`parse_capture`] kept: everything of a [`NewRunMemory`] but its id and commit.
+/// A cited key's excerpt as the prompt shows it: whitespace folded to single spaces, then at most
+/// [`CAPTURE_EXCERPT_MAX`] characters, the last an ellipsis when it was cut.
+fn excerpt(raw: &str) -> String {
+    let folded = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if folded.chars().count() <= CAPTURE_EXCERPT_MAX {
+        return folded;
+    }
+    let mut cut: String = folded.chars().take(CAPTURE_EXCERPT_MAX - 1).collect();
+    cut.push('…');
+    cut
+}
+
+/// One entry [`parse_capture`] kept: everything of a [`NewRunMemory`] but its id, commit and pin.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CapturedEntry {
     /// The kind.
@@ -457,12 +511,24 @@ pub struct CapturedEntry {
     pub body: MemoryBody,
     /// The citations, labels mapped to steps and quotes scrubbed.
     pub evidence: MemoryEvidence,
+    /// MOD-166 D6: the paths the entry names, each [`normalise_pin_path`]'s and scrubbed, unique,
+    /// at most [`MEMORY_PIN_PATHS_MAX`]. The engine keeps those that exist at the pinned commit.
+    pub paths: Vec<String>,
+    /// MOD-166 D6: the requirement keys the entry names, each valid and cited by the run's item,
+    /// unique, at most [`MEMORY_STAMPS_MAX`].
+    pub requirements: Vec<String>,
 }
 
 impl CapturedEntry {
-    /// The write argument, with the caller's id and the engine's commit (never the model's).
+    /// The write argument, with the caller's id, the engine's commit (never the model's) and the
+    /// pin the engine built from [`paths`](Self::paths) (D7). The keys go through as they are.
     #[must_use]
-    pub fn into_new(self, id: MemoryEntryId, commit: Option<String>) -> NewRunMemory {
+    pub fn into_new(
+        self,
+        id: MemoryEntryId,
+        commit: Option<String>,
+        pin: Option<NewMemoryPin>,
+    ) -> NewRunMemory {
         NewRunMemory {
             id,
             kind: self.kind,
@@ -470,6 +536,8 @@ impl CapturedEntry {
             body: self.body,
             evidence: self.evidence,
             commit,
+            pin,
+            requirements: self.requirements,
         }
     }
 }
@@ -525,6 +593,9 @@ pub struct CaptureOutput {
     pub kept: Vec<CapturedEntry>,
     /// Each dropped entry's index in the answer, and why.
     pub dropped: Vec<(usize, DropReason)>,
+    /// MOD-166 D6: how many paths and requirement keys the kept entries lost: invalid, scrubbed,
+    /// uncited, duplicate or over the cap. A dropped entry's are not counted.
+    pub refs_dropped: usize,
 }
 
 /// Why [`parse_capture`] refused an answer whole. Never carries the answer's text.
@@ -565,6 +636,33 @@ struct RawEntry {
     body: String,
     #[serde(default)]
     evidence: Vec<RawCitation>,
+    #[serde(default, deserialize_with = "lenient_refs")]
+    paths: RawRefs,
+    #[serde(default, deserialize_with = "lenient_refs")]
+    requirements: RawRefs,
+}
+
+/// MOD-166 D6: `paths` or `requirements` as written, read leniently so refs never refuse the
+/// answer: null or missing is empty, a single string is one item, and every item that is not a
+/// string is counted in `not_strings` (and so in [`CaptureOutput::refs_dropped`]).
+#[derive(Default)]
+struct RawRefs {
+    items: Vec<String>,
+    not_strings: usize,
+}
+
+fn lenient_refs<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<RawRefs, D::Error> {
+    let mut refs = RawRefs::default();
+    let mut take = |value: Value| match value {
+        Value::String(item) => refs.items.push(item),
+        _ => refs.not_strings += 1,
+    };
+    match Value::deserialize(deserializer)? {
+        Value::Null => {}
+        Value::Array(values) => values.into_iter().for_each(&mut take),
+        value => take(value),
+    }
+    Ok(refs)
 }
 
 /// One citation as written.
@@ -587,11 +685,20 @@ struct RawCitation {
 /// [`CAPTURE_QUOTE_MIN`] characters found in one of that block's evidence
 /// [`spans`](EvidenceBlock::spans). Quotes are scrubbed and labels mapped to their [`StepId`].
 ///
+/// MOD-166 D6: an entry may also carry `paths` and `requirements`. A path that
+/// [`normalise_pin_path`] refuses or the scrubber refuses or masks, a key that is not
+/// [valid](Requirement::key_is_valid) or not in `cited`, a duplicate, and any past
+/// [`MEMORY_PIN_PATHS_MAX`] paths or [`MEMORY_STAMPS_MAX`] keys are dropped from the entry, never
+/// the entry itself, and counted in [`CaptureOutput::refs_dropped`]. Refs never refuse the answer:
+/// null or missing reads as none, a single string as one, and an item that is not a string is
+/// dropped and counted the same way.
+///
 /// # Errors
 /// [`CaptureRefusal`] when the answer is refused whole.
 pub fn parse_capture(
     body: &str,
     pack: &EvidencePack,
+    cited: &BTreeSet<String>,
     scrubber: &dyn Scrubber,
 ) -> Result<CaptureOutput, CaptureRefusal> {
     let tokens = TokenEstimator::DEFAULT.estimate(body);
@@ -610,27 +717,33 @@ pub fn parse_capture(
     let mut output = CaptureOutput {
         kept: Vec::new(),
         dropped: Vec::new(),
+        refs_dropped: 0,
     };
     for (index, entry) in answer.entries.into_iter().enumerate() {
         let checked = if output.kept.len() >= cap {
             Err(DropReason::OverCap)
         } else {
-            check_entry(entry, pack, scrubber)
+            check_entry(entry, pack, cited, scrubber)
         };
         match checked {
-            Ok(kept) => output.kept.push(kept),
+            Ok((kept, refs_dropped)) => {
+                output.kept.push(kept);
+                output.refs_dropped += refs_dropped;
+            }
             Err(reason) => output.dropped.push((index, reason)),
         }
     }
     Ok(output)
 }
 
-/// One entry's checks, in order: kind, subject, body, evidence.
+/// One entry's checks, in order: kind, subject, body, evidence; then its paths and keys, which
+/// drop only themselves. Answers the entry and how many paths and keys it lost.
 fn check_entry(
     entry: RawEntry,
     pack: &EvidencePack,
+    cited: &BTreeSet<String>,
     scrubber: &dyn Scrubber,
-) -> Result<CapturedEntry, DropReason> {
+) -> Result<(CapturedEntry, usize), DropReason> {
     let kind: MemoryKind = entry.kind.parse().map_err(|_| DropReason::BadKind)?;
     let subject = MemorySubject::new(&entry.subject, scrubber).map_err(DropReason::Subject)?;
     let body = MemoryBody::new(&entry.body, scrubber).map_err(DropReason::Body)?;
@@ -642,12 +755,54 @@ fn check_entry(
         .iter()
         .map(|citation| check_citation(citation, pack, scrubber))
         .collect::<Result<Vec<_>, _>>()?;
-    Ok(CapturedEntry {
+    let (paths, paths_dropped) = keep_refs(entry.paths.items, MEMORY_PIN_PATHS_MAX, |raw| {
+        normalise_pin_path(raw).filter(|path| scrubs_clean(path, scrubber))
+    });
+    let (requirements, keys_dropped) =
+        keep_refs(entry.requirements.items, MEMORY_STAMPS_MAX, |raw| {
+            let key = raw.trim();
+            (Requirement::key_is_valid(key) && cited.contains(key)).then(|| key.to_owned())
+        });
+    let paths_dropped = paths_dropped + entry.paths.not_strings;
+    let keys_dropped = keys_dropped + entry.requirements.not_strings;
+    let entry = CapturedEntry {
         kind,
         subject,
         body,
         evidence: MemoryEvidence { citations },
-    })
+        paths,
+        requirements,
+    };
+    Ok((entry, paths_dropped + keys_dropped))
+}
+
+/// D6: the refs `check` accepts, in answer order, without duplicates, at most `cap`; and how many
+/// were dropped. A refused or duplicate ref takes no slot.
+fn keep_refs(
+    raw: Vec<String>,
+    cap: usize,
+    check: impl Fn(&str) -> Option<String>,
+) -> (Vec<String>, usize) {
+    let total = raw.len();
+    let mut kept: Vec<String> = Vec::new();
+    for value in raw {
+        if kept.len() >= cap {
+            break;
+        }
+        if let Some(value) = check(&value)
+            && !kept.contains(&value)
+        {
+            kept.push(value);
+        }
+    }
+    let dropped = total - kept.len();
+    (kept, dropped)
+}
+
+/// Whether the scrubber leaves `text` as it is: a path it refuses or masks is not a path to pin.
+fn scrubs_clean(text: &str, scrubber: &dyn Scrubber) -> bool {
+    let mut value = Value::String(text.to_owned());
+    scrubber.scrub(&mut value).is_ok() && value.as_str() == Some(text)
 }
 
 /// One citation: a known block, a long enough quote found in one of its evidence spans (never in
