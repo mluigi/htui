@@ -3,16 +3,16 @@
 //! answer.
 #![cfg(feature = "test-support")]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{DateTime, Utc};
 use htui_core::capture::{
-    CAPTURE_INPUT_TOKEN_CAP, CAPTURE_OUTPUT_TOKEN_CAP, CaptureReason, CaptureRefusal, DropReason,
-    EvidencePack, capture_prompt, capture_trigger, parse_capture,
+    CAPTURE_INPUT_TOKEN_CAP, CAPTURE_OUTPUT_TOKEN_CAP, CaptureReason, CaptureRefusal, CitedKey,
+    DropReason, EvidencePack, capture_prompt, capture_trigger, parse_capture,
 };
-use htui_core::model::memory::{MEMORY_RUN_WRITE_CAP, MemoryKind};
+use htui_core::model::memory::{MEMORY_RUN_WRITE_CAP, MemoryKind, NewMemoryPin};
 use htui_core::model::run::{GateOutcome, RunStep, StepRole, StepStatus, VerifyOutcome};
-use htui_core::model::{MemoryEntryId, RunId, StepId};
+use htui_core::model::{MemoryEntryId, RepoId, RunId, StepId};
 use htui_core::prompt::digest::{canonical, sha256_hex};
 use htui_core::prompt::{SectionName, TokenEstimator, fixtures};
 use htui_core::scrub::MinimalScrubber;
@@ -72,6 +72,11 @@ fn failed(n: u128, position: i32, attempt: i32) -> RunStep {
 
 fn plain() -> MinimalScrubber {
     MinimalScrubber::new(Vec::<String>::new())
+}
+
+/// No requirement keys cited: every key an answer names is dropped.
+fn uncited() -> BTreeSet<String> {
+    BTreeSet::new()
 }
 
 // ---- Trigger (D9) ------------------------------------------------------------------------------
@@ -356,8 +361,8 @@ fn sample_pack() -> EvidencePack {
 #[test]
 fn the_prompt_digest_is_stable() {
     let pack = sample_pack();
-    let one = capture_prompt(&pack);
-    let two = capture_prompt(&sample_pack());
+    let one = capture_prompt(&pack, &[]);
+    let two = capture_prompt(&sample_pack(), &[]);
     assert_eq!(one, two);
     assert_eq!(one.text, canonical(&one.text), "the text is canonical");
     assert_eq!(one.digest_text, one.text, "nothing is undigested");
@@ -366,17 +371,17 @@ fn the_prompt_digest_is_stable() {
     // Pinned: a change to the fixed text is a change to every capture step's digest.
     assert_eq!(
         one.digest,
-        "afef8f3ab01c595a6787ffb9e0b11604af353d85c1fbeba99ea6908b4ee982b9"
+        "1f1e5f7391110f4ca00b54d95f32a4f7afe913999cd482e85392005f1965e22d"
     );
 
     // A different pack is a different prompt.
     let other = EvidencePack::build(&[failed(7, 0, 1)], &BTreeMap::new());
-    assert_ne!(capture_prompt(&other).digest, one.digest);
+    assert_ne!(capture_prompt(&other, &[]).digest, one.digest);
 }
 
 #[test]
 fn the_prompt_has_assembles_record_shape() {
-    let prompt = capture_prompt(&sample_pack());
+    let prompt = capture_prompt(&sample_pack(), &[]);
     assert_eq!(prompt.sections.len(), 1);
     assert_eq!(prompt.sections[0].name, SectionName::Template);
     assert_eq!(prompt.sections, prompt.trim.sections);
@@ -401,7 +406,7 @@ fn the_prompt_has_assembles_record_shape() {
 #[test]
 fn the_prompt_carries_the_pack_and_the_rules() {
     let pack = sample_pack();
-    let text = capture_prompt(&pack).text;
+    let text = capture_prompt(&pack, &[]).text;
     assert!(text.contains(pack.text().trim_end()), "{text}");
     for needle in [
         "at most 3 entries",
@@ -416,6 +421,70 @@ fn the_prompt_carries_the_pack_and_the_rules() {
     ] {
         assert!(text.contains(needle), "missing {needle:?} in {text}");
     }
+}
+
+fn cited(keys: &[&str]) -> Vec<CitedKey> {
+    keys.iter()
+        .map(|key| CitedKey {
+            key: (*key).to_owned(),
+            excerpt: format!("The body of {key}."),
+        })
+        .collect()
+}
+
+/// MOD-166 D6: the prompt lists the item's cited keys, each with an excerpt, and asks for paths
+/// and keys.
+#[test]
+fn the_prompt_lists_the_cited_keys() {
+    let pack = sample_pack();
+    let text = capture_prompt(&pack, &cited(&["R-MEM-1", "R-CAP-2.1"])).text;
+    for needle in [
+        "R-MEM-1: The body of R-MEM-1.",
+        "R-CAP-2.1: The body of R-CAP-2.1.",
+        "\"paths\"",
+        "repo-relative",
+        "at most 5",
+        "\"requirements\"",
+        "only keys from this list",
+        r#""paths":["#,
+        r#""requirements":["#,
+    ] {
+        assert!(text.contains(needle), "missing {needle:?} in {text}");
+    }
+    assert_ne!(
+        capture_prompt(&pack, &cited(&["R-MEM-1"])).digest,
+        capture_prompt(&pack, &[]).digest
+    );
+}
+
+#[test]
+fn without_citations_the_requirements_rule_is_left_out() {
+    let text = capture_prompt(&sample_pack(), &[]).text;
+    assert!(text.contains("\"paths\""), "{text}");
+    assert!(text.contains(r#""paths":["#), "{text}");
+    assert!(!text.contains("requirements"), "{text}");
+}
+
+#[test]
+fn the_prompt_lists_twenty_keys_with_short_excerpts() {
+    let mut keys: Vec<CitedKey> = (1..=25)
+        .map(|n| CitedKey {
+            key: format!("R-MEM-{n}"),
+            excerpt: format!("excerpt {n}"),
+        })
+        .collect();
+    keys[0].excerpt = format!("{}\n{}", "x".repeat(80), "y".repeat(80));
+    let text = capture_prompt(&sample_pack(), &keys).text;
+    assert!(text.contains("R-MEM-20: excerpt 20"), "{text}");
+    assert!(!text.contains("R-MEM-21"), "{text}");
+    let line = text
+        .lines()
+        .find(|line| line.contains("R-MEM-1: "))
+        .expect("the first key's line");
+    let excerpt = line.split_once("R-MEM-1: ").unwrap().1;
+    assert!(excerpt.chars().count() <= 100, "{excerpt:?}");
+    assert!(excerpt.starts_with(&"x".repeat(80)), "{excerpt:?}");
+    assert!(!excerpt.contains('\n'));
 }
 
 // ---- Parser (D10) ------------------------------------------------------------------------------
@@ -444,8 +513,13 @@ fn a_valid_entry_is_kept_with_its_labels_mapped() {
         {"block": "S2", "quote": "  test result: ok. 4 passed "},
         {"block": "S1", "quote": QUOTE},
     ]);
-    let out = parse_capture(&body(&[entry("Stale sqlx data"), two]), &pack, &plain())
-        .expect("a valid body");
+    let out = parse_capture(
+        &body(&[entry("Stale sqlx data"), two]),
+        &pack,
+        &uncited(),
+        &plain(),
+    )
+    .expect("a valid body");
     assert!(out.dropped.is_empty(), "{:?}", out.dropped);
     assert_eq!(out.kept.len(), 2);
 
@@ -478,7 +552,9 @@ fn a_valid_entry_is_kept_with_its_labels_mapped() {
     );
 
     let id = MemoryEntryId::new();
-    let new = out.kept[0].clone().into_new(id, Some("abc123".to_owned()));
+    let new = out.kept[0]
+        .clone()
+        .into_new(id, Some("abc123".to_owned()), None);
     assert_eq!(new.id, id);
     assert_eq!(new.kind, MemoryKind::Gotcha);
     assert_eq!(new.subject.as_str(), "Stale sqlx data");
@@ -488,7 +564,8 @@ fn a_valid_entry_is_kept_with_its_labels_mapped() {
 
 #[test]
 fn zero_entries_is_a_valid_answer() {
-    let out = parse_capture(r#"{"entries":[]}"#, &sample_pack(), &plain()).expect("valid");
+    let out =
+        parse_capture(r#"{"entries":[]}"#, &sample_pack(), &uncited(), &plain()).expect("valid");
     assert!(out.kept.is_empty() && out.dropped.is_empty());
 }
 
@@ -497,19 +574,19 @@ fn a_body_with_unknown_fields_is_refused_whole() {
     let pack = sample_pack();
     let top = json!({"entries": [entry("Stale sqlx data")], "note": "extra"}).to_string();
     assert!(matches!(
-        parse_capture(&top, &pack, &plain()),
+        parse_capture(&top, &pack, &uncited(), &plain()),
         Err(CaptureRefusal::Malformed { .. })
     ));
     let mut inner = entry("Stale sqlx data");
     inner["confidence"] = json!(0.9);
     assert!(matches!(
-        parse_capture(&body(&[inner]), &pack, &plain()),
+        parse_capture(&body(&[inner]), &pack, &uncited(), &plain()),
         Err(CaptureRefusal::Malformed { .. })
     ));
     let mut cite = entry("Stale sqlx data");
     cite["evidence"] = json!([{"block": "S1", "quote": QUOTE, "line": 3}]);
     assert!(matches!(
-        parse_capture(&body(&[cite]), &pack, &plain()),
+        parse_capture(&body(&[cite]), &pack, &uncited(), &plain()),
         Err(CaptureRefusal::Malformed { .. })
     ));
 }
@@ -520,7 +597,7 @@ fn a_body_that_is_not_json_is_refused_whole() {
     for text in ["", "entries: none", "[1, 2", r#"{"entries": "S1"}"#] {
         assert!(
             matches!(
-                parse_capture(text, &pack, &plain()),
+                parse_capture(text, &pack, &uncited(), &plain()),
                 Err(CaptureRefusal::Malformed { .. })
             ),
             "{text:?}"
@@ -536,7 +613,7 @@ fn a_body_over_the_cap_is_refused_whole() {
     let text = body(&[big]);
     assert!(TokenEstimator::DEFAULT.estimate(&text) > CAPTURE_OUTPUT_TOKEN_CAP);
     assert_eq!(
-        parse_capture(&text, &pack, &plain()),
+        parse_capture(&text, &pack, &uncited(), &plain()),
         Err(CaptureRefusal::TooLarge {
             tokens: TokenEstimator::DEFAULT.estimate(&text),
             cap: CAPTURE_OUTPUT_TOKEN_CAP,
@@ -545,7 +622,8 @@ fn a_body_over_the_cap_is_refused_whole() {
 }
 
 fn dropped(entry: Value) -> DropReason {
-    let out = parse_capture(&body(&[entry]), &sample_pack(), &plain()).expect("a valid body");
+    let out =
+        parse_capture(&body(&[entry]), &sample_pack(), &uncited(), &plain()).expect("a valid body");
     assert!(out.kept.is_empty(), "kept {:?}", out.kept);
     assert_eq!(out.dropped.len(), 1);
     assert_eq!(out.dropped[0].0, 0);
@@ -613,7 +691,7 @@ fn a_quote_is_scrubbed_with_the_known_secrets() {
     let scrubber = MinimalScrubber::new(["hunter2-password".to_owned()]);
     let mut e = entry("Database login");
     e["evidence"] = json!([{"block": "S1", "quote": "login failed with hunter2-password"}]);
-    let out = parse_capture(&body(&[e]), &pack, &scrubber).expect("valid");
+    let out = parse_capture(&body(&[e]), &pack, &uncited(), &scrubber).expect("valid");
     assert_eq!(out.kept.len(), 1, "{:?}", out.dropped);
     let quote = &out.kept[0].evidence.citations[0].quote;
     assert!(!quote.contains("hunter2"), "{quote}");
@@ -629,7 +707,7 @@ fn a_quote_the_scrubber_refuses_drops_the_entry() {
     let pack = EvidencePack::build(&[lost], &outputs);
     let mut e = entry("Push token");
     e["evidence"] = json!([{"block": "S1", "quote": format!("refused for token {token}")}]);
-    let out = parse_capture(&body(&[e]), &pack, &plain()).expect("valid");
+    let out = parse_capture(&body(&[e]), &pack, &uncited(), &plain()).expect("valid");
     assert!(out.kept.is_empty());
     assert!(
         matches!(out.dropped[0].1, DropReason::UnscrubbableQuote { .. }),
@@ -642,7 +720,7 @@ fn a_quote_the_scrubber_refuses_drops_the_entry() {
 #[test]
 fn the_fourth_entry_is_dropped_over_the_cap() {
     let entries: Vec<Value> = (0..5).map(|n| entry(&format!("Subject {n}"))).collect();
-    let out = parse_capture(&body(&entries), &sample_pack(), &plain()).expect("valid");
+    let out = parse_capture(&body(&entries), &sample_pack(), &uncited(), &plain()).expect("valid");
     assert_eq!(out.kept.len(), MEMORY_RUN_WRITE_CAP as usize);
     let subjects: Vec<&str> = out.kept.iter().map(|e| e.subject.as_str()).collect();
     assert_eq!(subjects, ["Subject 0", "Subject 1", "Subject 2"]);
@@ -660,7 +738,7 @@ fn an_invalid_entry_uses_up_no_slot() {
     bad["kind"] = json!("rumour");
     let mut entries = vec![bad];
     entries.extend((0..4).map(|n| entry(&format!("Subject {n}"))));
-    let out = parse_capture(&body(&entries), &sample_pack(), &plain()).expect("valid");
+    let out = parse_capture(&body(&entries), &sample_pack(), &uncited(), &plain()).expect("valid");
     let subjects: Vec<&str> = out.kept.iter().map(|e| e.subject.as_str()).collect();
     assert_eq!(subjects, ["Subject 0", "Subject 1", "Subject 2"]);
     assert_eq!(
@@ -694,7 +772,7 @@ fn a_quote_of_a_label_line_only_is_uncited() {
     ] {
         let mut e = entry("Label lines");
         e["evidence"] = json!([{ "block": block, "quote": quote }]);
-        let out = parse_capture(&body(&[e]), &pack, &plain()).expect("valid");
+        let out = parse_capture(&body(&[e]), &pack, &uncited(), &plain()).expect("valid");
         assert_eq!(
             out.dropped,
             [(0, DropReason::QuoteNotFound)],
@@ -709,7 +787,7 @@ fn a_quote_of_a_label_line_only_is_uncited() {
     ] {
         let mut e = entry("Evidence spans");
         e["evidence"] = json!([{ "block": block, "quote": quote }]);
-        let out = parse_capture(&body(&[e]), &pack, &plain()).expect("valid");
+        let out = parse_capture(&body(&[e]), &pack, &uncited(), &plain()).expect("valid");
         assert_eq!(out.kept.len(), 1, "{block} {quote:?}: {:?}", out.dropped);
     }
 }
@@ -722,4 +800,143 @@ fn every_drop_reason_has_a_stable_spelling() {
     assert_eq!(DropReason::ShortQuote.as_str(), "short_quote");
     assert_eq!(DropReason::QuoteNotFound.as_str(), "quote_not_found");
     assert_eq!(DropReason::OverCap.as_str(), "over_cap");
+}
+
+// ---- Paths and requirement keys (MOD-166 D6) ---------------------------------------------------
+
+fn keys(keys: &[&str]) -> BTreeSet<String> {
+    keys.iter().map(|key| (*key).to_owned()).collect()
+}
+
+fn with_refs(paths: Value, requirements: Value) -> Value {
+    let mut e = entry("Stale sqlx data");
+    e["paths"] = paths;
+    e["requirements"] = requirements;
+    e
+}
+
+#[test]
+fn absent_refs_read_as_empty() {
+    let out = parse_capture(
+        &body(&[entry("Stale sqlx data")]),
+        &sample_pack(),
+        &keys(&["R-MEM-1"]),
+        &plain(),
+    )
+    .expect("valid");
+    assert!(out.kept[0].paths.is_empty());
+    assert!(out.kept[0].requirements.is_empty());
+    assert_eq!(out.refs_dropped, 0);
+}
+
+#[test]
+fn cited_keys_and_normal_paths_are_kept() {
+    let e = with_refs(
+        json!([
+            "./crates/htui-store/src/pg/write.rs",
+            " docs/REQUIREMENTS.md "
+        ]),
+        json!(["R-MEM-1", " R-CAP-2.1 "]),
+    );
+    let out = parse_capture(
+        &body(&[e]),
+        &sample_pack(),
+        &keys(&["R-MEM-1", "R-CAP-2.1", "R-OTHER-3"]),
+        &plain(),
+    )
+    .expect("valid");
+    assert!(out.dropped.is_empty(), "{:?}", out.dropped);
+    let kept = &out.kept[0];
+    assert_eq!(
+        kept.paths,
+        ["crates/htui-store/src/pg/write.rs", "docs/REQUIREMENTS.md"]
+    );
+    assert_eq!(kept.requirements, ["R-MEM-1", "R-CAP-2.1"]);
+    assert_eq!(out.refs_dropped, 0);
+
+    let pin = NewMemoryPin {
+        repo_id: RepoId::from_uuid(Uuid::from_u128(0x5000)),
+        commit: "abc123".to_owned(),
+        paths: kept.paths.clone(),
+    };
+    let new = kept.clone().into_new(
+        MemoryEntryId::new(),
+        Some("abc123".to_owned()),
+        Some(pin.clone()),
+    );
+    assert_eq!(new.pin, Some(pin));
+    assert_eq!(new.requirements, ["R-MEM-1", "R-CAP-2.1"]);
+    let unpinned = kept.clone().into_new(MemoryEntryId::new(), None, None);
+    assert_eq!(unpinned.pin, None);
+}
+
+#[test]
+fn bad_refs_are_dropped_never_the_entry() {
+    let token = format!("ghp_{}", "c".repeat(36));
+    let e = with_refs(
+        json!([
+            "/etc/passwd",
+            "../outside.rs",
+            "src\\lib.rs",
+            "",
+            "src//lib.rs",
+            "src/lib.rs",
+            "./src/lib.rs",
+            format!("keys/{token}.pem"),
+            "secrets/hunter2-password.txt",
+            "a".repeat(513),
+        ]),
+        json!(["R-MEM-1", "R-MEM-2", "bogus", "R-MEM-1", "r-mem-1", ""]),
+    );
+    let scrubber = MinimalScrubber::new(["hunter2-password".to_owned()]);
+    let out = parse_capture(
+        &body(&[e]),
+        &sample_pack(),
+        &keys(&["R-MEM-1", "bogus", "r-mem-1", ""]),
+        &scrubber,
+    )
+    .expect("valid");
+    assert!(out.dropped.is_empty(), "{:?}", out.dropped);
+    assert_eq!(out.kept[0].paths, ["src/lib.rs"]);
+    assert_eq!(out.kept[0].requirements, ["R-MEM-1"]);
+    assert_eq!(out.refs_dropped, 9 + 5);
+}
+
+#[test]
+fn at_most_five_of_each_are_kept() {
+    let paths: Vec<String> = (1..=7).map(|n| format!("src/f{n}.rs")).collect();
+    let names: Vec<String> = (1..=7).map(|n| format!("R-MEM-{n}")).collect();
+    let cited: BTreeSet<String> = names.iter().cloned().collect();
+    // A duplicate takes no slot.
+    let mut written = vec!["src/f1.rs".to_owned()];
+    written.extend(paths.iter().cloned());
+    let e = with_refs(json!(written), json!(names));
+    let out = parse_capture(&body(&[e]), &sample_pack(), &cited, &plain()).expect("valid");
+    assert_eq!(out.kept[0].paths, paths[..5]);
+    assert_eq!(out.kept[0].requirements, names[..5]);
+    assert_eq!(out.refs_dropped, 3 + 2);
+}
+
+#[test]
+fn refs_of_a_dropped_entry_are_not_counted() {
+    let mut e = with_refs(json!(["/abs", "src/lib.rs"]), json!(["R-NOPE-1"]));
+    e["kind"] = json!("rumour");
+    let out = parse_capture(&body(&[e]), &sample_pack(), &uncited(), &plain()).expect("valid");
+    assert_eq!(out.dropped, [(0, DropReason::BadKind)]);
+    assert_eq!(out.refs_dropped, 0);
+}
+
+#[test]
+fn refs_that_are_not_strings_refuse_the_answer() {
+    for (paths, requirements) in [(json!([1]), json!([])), (json!([]), json!("R-MEM-1"))] {
+        assert!(matches!(
+            parse_capture(
+                &body(&[with_refs(paths, requirements)]),
+                &sample_pack(),
+                &keys(&["R-MEM-1"]),
+                &plain(),
+            ),
+            Err(CaptureRefusal::Malformed { .. })
+        ));
+    }
 }

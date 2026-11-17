@@ -9,7 +9,7 @@
 //! checked against the pack and written through `write_run_memory`. Whatever the turn meets settles
 //! the capture row; the run's own status never moves.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use htui_core::capture::{
     CAPTURE_TEMPLATE, CaptureOutput, EvidencePack, capture_prompt, capture_trigger, parse_capture,
@@ -326,7 +326,8 @@ where
             .await?;
         let phase = capture_phase(model);
         let pack = EvidencePack::build(steps, &self.evidence_outputs(steps).await?);
-        let prompt = capture_prompt(&pack);
+        // MOD-166 M1 T3 stub: T5 passes the item's cited keys.
+        let prompt = capture_prompt(&pack, &[]);
         let trim = prompt
             .trim
             .to_value(self.parts.scrubber)
@@ -383,10 +384,11 @@ where
         let Some(document) = self.output_of(item, &phase, row.id).await? else {
             return Ok(Err(gate::StepFailure::MissingOutput.to_string()));
         };
-        let output = match parse_capture(&document.body, &pack, self.parts.scrubber) {
-            Ok(output) => output,
-            Err(refusal) => return Ok(Err(refusal.to_string())),
-        };
+        let output =
+            match parse_capture(&document.body, &pack, &BTreeSet::new(), self.parts.scrubber) {
+                Ok(output) => output,
+                Err(refusal) => return Ok(Err(refusal.to_string())),
+            };
         let commit = self.newest_commit(steps).await?;
         Ok(Ok(self.write_entries(row, output, commit).await?))
     }
@@ -459,7 +461,7 @@ where
                 .write_run_memory(
                     StepFence::Lease(self.parts.owner),
                     row.id,
-                    entry.into_new(MemoryEntryId::new(), commit.clone()),
+                    entry.into_new(MemoryEntryId::new(), commit.clone(), None),
                 )
                 .await?;
             match answer {
