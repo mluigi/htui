@@ -932,7 +932,13 @@ fn refs_are_read_leniently_and_never_refuse_the_answer() {
     let cases = [
         (json!([1]), json!([]), vec![], vec![], 1),
         (json!(null), json!(null), vec![], vec![], 0),
-        (json!("src/lib.rs"), json!("R-MEM-1"), vec!["src/lib.rs"], vec!["R-MEM-1"], 0),
+        (
+            json!("src/lib.rs"),
+            json!("R-MEM-1"),
+            vec!["src/lib.rs"],
+            vec!["R-MEM-1"],
+            0,
+        ),
         (
             json!(["src/lib.rs", 7, null, {"p": "x"}, ["src/f.rs"]]),
             json!([true, "R-MEM-1", 2.5]),
