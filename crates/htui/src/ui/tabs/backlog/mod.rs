@@ -112,9 +112,11 @@ impl<'a> Chrome<'a> {
 /// `StoreRequest::Items`' name: what a refused list read is answered `Failed` under.
 const ITEMS_READ: &str = "items";
 
-/// Refreshes between two `Runs` polls: five of the shell's one-second refreshes, so 5 s (MOD-41
-/// plan D16, OQ-3).
-const REFRESHES_PER_RUNS_POLL: u32 = 5;
+/// Refreshes between two `Runs` polls: four of the shell's one-second refreshes, so 4 s (MOD-41
+/// plan D16, OQ-3; MOD-43 M2 P9, open question 1 (a)). The poll is the backstop: on Postgres the
+/// hint listener's `Hinted` frames carry the normal path, and the poll catches what a lost or
+/// late listener misses, and covers the backends with no listener.
+const REFRESHES_PER_RUNS_POLL: u32 = 4;
 
 /// MOD-12 D9: the toggle `Q` or `P` asked for, decided by the `QueueState` read it is waiting on.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -630,9 +632,11 @@ impl Tab for BacklogTab {
         }
     }
 
-    /// MOD-41 plan D16: every fifth refresh (5 s), the selected item's runs are read again while
-    /// the detail shows one of them active, so a run another process walks moves on screen. No
-    /// frame reaches this process for such a run; MOD-43's `LISTEN` keeps this as its backstop.
+    /// MOD-41 plan D16: every fourth refresh (4 s, MOD-43 M2 P9), the selected item's runs are
+    /// read again while the detail shows one of them active, so a run another process walks moves
+    /// on screen. MOD-43's hint listener carries the normal path, a `Hinted` frame for each change
+    /// another writer makes; this poll is its backstop, for a lost listener and for the backends
+    /// that have none.
     ///
     /// `Runs` only: `RunsTab::on_runs` asks for `RunActions` after every `Runs` reply, so asking
     /// for both would read the verdicts twice. The reply keeps the cursor (MOD-4 D198).
@@ -870,3 +874,129 @@ fn panes(area: Rect) -> [Rect; 2] {
 
 #[cfg(test)]
 mod tests;
+
+/// MOD-43 M2 P9: the `Runs` backstop's count, beside the rule it pins.
+#[cfg(test)]
+mod runs_poll {
+    use std::rc::Rc;
+
+    use crossterm::event::KeyEvent;
+    use htui_core::model::ItemFilter;
+    use htui_core::store::{MemStore, ReadStore as _};
+
+    use super::*;
+    use crate::app::{Emit, TopBarState};
+    use crate::store_worker::Origin;
+    use crate::ui::Theme;
+    use crate::ui::tabs::backlog::detail::DetailTab;
+
+    /// A sub-tab that shows an active run while its flag is set, and nothing else.
+    #[derive(Debug)]
+    struct ActiveProbe(Rc<Cell<bool>>);
+
+    impl DetailTab for ActiveProbe {
+        fn id(&self) -> DetailId {
+            DetailId("active")
+        }
+        fn title(&self) -> &str {
+            "Active"
+        }
+        fn on_item_change(&mut self, _item: Option<ItemId>) {}
+        fn on_key(&mut self, _key: KeyEvent, _ctx: &mut Ctx<'_>) -> Handled {
+            Handled::Pass
+        }
+        fn on_reply(&mut self, _reply: &StoreReply, _ctx: &mut Ctx<'_>) {}
+        fn render(&self, _frame: &mut Frame<'_>, _area: Rect, _ctx: &Ctx<'_>) {}
+        fn has_active_run(&self) -> bool {
+            self.0.get()
+        }
+    }
+
+    /// The `Runs` reads among `actions`, by item.
+    fn runs_reads(actions: &[Action]) -> Vec<ItemId> {
+        actions
+            .iter()
+            .filter_map(|action| match action {
+                Action::Store(StoreRequest::Runs(id)) => Some(*id),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// With an active run, every fourth refresh re-reads the selected item's runs and the three
+    /// before it send nothing; with none, no refresh sends anything.
+    #[tokio::test]
+    async fn an_active_run_is_re_read_every_fourth_refresh() {
+        let store = MemStore::demo();
+        let workspace = store
+            .workspaces()
+            .await
+            .expect("the memory store never fails")
+            .into_iter()
+            .find(|workspace| workspace.slug == "platform")
+            .expect("the demo holds `platform`");
+        let scope = Scope::from_workspace(&workspace);
+        let projects = store.projects(&scope).await.expect("the projects");
+        let items = store
+            .items(&scope, &ItemFilter::default())
+            .await
+            .expect("the items");
+        let first = list::rows(&items, &projects, &[])
+            .into_iter()
+            .find(|row| matches!(row, Selection::Item(_)))
+            .expect("the scope has an item");
+        let active = Rc::new(Cell::new(true));
+        let mut detail = DetailRegistry::new();
+        detail.register(Box::new(ActiveProbe(Rc::clone(&active))));
+        let mut tab = BacklogTab {
+            items,
+            selected: Some(first),
+            detail,
+            ..BacklogTab::new()
+        };
+        let item = tab.selected_item().expect("an item is selected");
+        let (top_bar, keys, theme, emit) = (
+            TopBarState::default(),
+            Keys::compiled().clone(),
+            Theme::default(),
+            Emit::default(),
+        );
+        let ctx = || {
+            Ctx::new(
+                &scope,
+                &projects,
+                &top_bar,
+                &keys,
+                &theme,
+                Origin::Tab(BacklogTab::ID),
+                &emit,
+            )
+        };
+
+        for round in 1..=2 {
+            for refresh in 1..=3 {
+                tab.on_refresh(&mut ctx());
+                assert_eq!(
+                    emit.take().len(),
+                    0,
+                    "refresh {refresh} of round {round} sends nothing"
+                );
+            }
+            tab.on_refresh(&mut ctx());
+            assert_eq!(
+                runs_reads(&emit.take()),
+                [item],
+                "the fourth refresh of round {round} re-reads the runs"
+            );
+        }
+
+        active.set(false);
+        for refresh in 1..=8 {
+            tab.on_refresh(&mut ctx());
+            assert!(
+                emit.take().is_empty(),
+                "refresh {refresh} with no active run sends nothing"
+            );
+        }
+    }
+}

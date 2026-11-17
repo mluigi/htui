@@ -1732,9 +1732,9 @@ async fn plus_and_minus_change_the_graph_depth() {
 /// Rows down to htui `FEAT-3`, the item whose run (`RUN_2`) is the fixture's only active one.
 const TO_FEAT_3: usize = 5;
 
-/// 250 ms ticks between two `Runs` polls: a refresh is every fourth tick and a poll every fifth
-/// refresh, so 5 s (D16).
-const TICKS_PER_POLL: usize = 20;
+/// 250 ms ticks between two `Runs` polls: a refresh is every fourth tick and a poll every fourth
+/// refresh, so 4 s (D16; MOD-43 M2 P9, the hint listener's backstop).
+const TICKS_PER_POLL: usize = 16;
 
 /// A settled Backlog tab over `store`, scoped to `Platform`, with no run runtime: nothing but the
 /// poll can tell the pane that a run moved, because no process here walks it and so no
@@ -1804,8 +1804,8 @@ async fn running_store() -> MemStore {
     store
 }
 
-/// D16: a run another process walks moves in the store; the pane re-reads it on the fifth
-/// refresh, and not before.
+/// D16: a run another process walks moves in the store; the pane re-reads it on the fourth
+/// refresh (MOD-43 M2 P9), and not before.
 #[tokio::test]
 async fn the_runs_pane_rereads_an_active_run_every_poll() {
     let store = running_store().await;
@@ -1837,7 +1837,7 @@ async fn the_runs_pane_rereads_an_active_run_every_poll() {
     assert_eq!(
         run_status(&frame).as_deref(),
         Some("running"),
-        "nineteen ticks are four refreshes: no poll yet:\n{frame}"
+        "fifteen ticks are three refreshes: no poll yet:\n{frame}"
     );
 
     tick(&mut harness, 1).await;
@@ -1845,7 +1845,7 @@ async fn the_runs_pane_rereads_an_active_run_every_poll() {
     assert_eq!(
         run_status(&frame).as_deref(),
         Some("needs you"),
-        "the twentieth tick is the fifth refresh, and the poll shows the park:\n{frame}"
+        "the sixteenth tick is the fourth refresh, and the poll shows the park:\n{frame}"
     );
     assert_eq!(harness.app().status, None, "and nothing failed");
 }
@@ -1887,7 +1887,7 @@ async fn the_runs_pane_does_not_poll_a_finished_item() {
     let frame = harness.render();
     assert!(
         !frame.contains("unpolled"),
-        "forty ticks sent no `Runs` for an item with no active run:\n{frame}"
+        "thirty-two ticks sent no `Runs` for an item with no active run:\n{frame}"
     );
 
     harness.key("k");

@@ -49,8 +49,8 @@
 //! `PageUp`/`PageDown` do nothing there.
 //!
 //! MOD-72: in the flow, a node's third line counts its step's tool calls by kind
-//! (`⚒ read×5 exec×3`). Every `Runs` reply in the flow, and `v` into it, asks for them
-//! (`ToolCalls`); the list never does.
+//! (`⚒ read×5 exec×3`). Every `Runs` reply in the flow, `v` into it, and an `Events` frame of the
+//! item while it is drawn (MOD-43 M2 P5) ask for them (`ToolCalls`); the list never does.
 //!
 //! MOD-71: in the flow, while browsing, the pane takes the mouse (D1): a click on a node moves the
 //! cursor there, a drag on empty canvas pans, and the wheel zooms at the pointer. Every other view
@@ -1162,17 +1162,19 @@ impl RunsTab {
 }
 
 /// Whether a frame of the pane's item means its rows changed: every kind but the subscription's
-/// acknowledgement (D172) and a command's wait (R-51). Written out, so a new kind has to be placed
-/// deliberately.
+/// acknowledgement (D172), a command's wait (R-51) and landed event rows (MOD-43 M2 P5, which
+/// `on_reply` answers with the chips alone). Another writer's hint (`Hinted`) does. Written out,
+/// so a new kind has to be placed deliberately.
 const fn invalidates(kind: &FrameKind) -> bool {
     match kind {
-        FrameKind::Subscribed | FrameKind::Waiting => false,
+        FrameKind::Subscribed | FrameKind::Waiting | FrameKind::Events { .. } => false,
         FrameKind::Started
         | FrameKind::SessionDone { .. }
         | FrameKind::Rested(_)
         | FrameKind::Changed
         | FrameKind::Adopted
-        | FrameKind::Error(_) => true,
+        | FrameKind::Error(_)
+        | FrameKind::Hinted => true,
     }
 }
 
@@ -2385,7 +2387,8 @@ impl DetailTab for RunsTab {
     ///
     /// Every `Orch` answer and every refusal of an orchestrator request re-reads the runs, so a
     /// compare-and-set miss renders the rows as they are (D171); so does every frame of the item's
-    /// stream but the acknowledgement (D172).
+    /// stream but the acknowledgement (D172), a wait (R-51) and landed event rows, which ask the
+    /// flow's chips alone (MOD-43 M2 P5).
     fn on_reply(&mut self, reply: &StoreReply, ctx: &mut Ctx<'_>) {
         match reply {
             StoreReply::Runs(runs) => self.on_runs(runs, ctx),
@@ -2396,6 +2399,16 @@ impl DetailTab for RunsTab {
                 if Some(frame.item) == self.item && matches!(frame.kind, FrameKind::Waiting) =>
             {
                 self.waiting.extend(frame.run);
+            }
+            // MOD-43 M2 P5: rows of a step landed, which moves only the flow's chips; the list
+            // draws none and asks nothing.
+            StoreReply::RunStream(frame)
+                if Some(frame.item) == self.item
+                    && matches!(frame.kind, FrameKind::Events { .. }) =>
+            {
+                if self.view == View::Flow {
+                    ctx.request(StoreRequest::ToolCalls { item: frame.item });
+                }
             }
             StoreReply::RunStream(frame)
                 if Some(frame.item) == self.item && invalidates(&frame.kind) =>
@@ -5799,6 +5812,113 @@ mod tests {
             shell.emit.is_empty(),
             "another item's frame is not this pane's"
         );
+    }
+
+    /// MOD-43 M2 P5: another writer changed the item's rows, so the pane re-reads them, whether
+    /// the hint names one run or none.
+    #[tokio::test]
+    async fn a_hinted_frame_re_reads_the_runs() {
+        let shell = Shell::new();
+        let (mut pane, _) = driven(&shell, true).await;
+        let _ = shell.emit.take();
+        for run in [None, Some(ids::RUN_1)] {
+            pane.on_reply(
+                &StoreReply::RunStream(RunFrame {
+                    item: ids::HTUI_FEAT_1,
+                    run,
+                    kind: FrameKind::Hinted,
+                }),
+                &mut shell.ctx(),
+            );
+            assert!(
+                is_one_re_read(&requests(shell.emit.take()), ids::HTUI_FEAT_1),
+                "a hint for {run:?} re-reads"
+            );
+        }
+    }
+
+    /// MOD-43 M2 P5, R-51: only `Rested`, `Error` and `Adopted` end a command's wait, so a hint,
+    /// of the waiting run or of none, keeps the line.
+    #[tokio::test]
+    async fn a_hinted_frame_keeps_the_waiting_line() {
+        let shell = Shell::new();
+        let (mut pane, _) = driven(&shell, true).await;
+        let frame = |run, kind| {
+            StoreReply::RunStream(RunFrame {
+                item: ids::HTUI_FEAT_1,
+                run,
+                kind,
+            })
+        };
+        let shown = |pane: &_| {
+            lines(pane, &shell)
+                .iter()
+                .any(|line| line.trim() == "waiting for the walk")
+        };
+        pane.on_reply(
+            &frame(Some(ids::RUN_1), FrameKind::Waiting),
+            &mut shell.ctx(),
+        );
+        assert!(shown(&pane));
+        for run in [Some(ids::RUN_1), None] {
+            pane.on_reply(&frame(run, FrameKind::Hinted), &mut shell.ctx());
+            let _ = shell.emit.take();
+            assert!(shown(&pane), "a hint for {run:?} keeps the line");
+        }
+    }
+
+    /// MOD-43 M2 P5: event rows landed, so the flow asks for its chips, exactly that; the list
+    /// draws no chips and asks nothing.
+    #[tokio::test]
+    async fn an_events_frame_reads_the_chips_in_flow_only() {
+        let shell = Shell::new();
+        let (mut pane, _) = driven(&shell, true).await;
+        let _ = shell.emit.take();
+        let events = frame(
+            ids::HTUI_FEAT_1,
+            FrameKind::Events {
+                step: ids::STEP_PLAN,
+            },
+        );
+        pane.on_reply(&events, &mut shell.ctx());
+        assert!(shell.emit.take().is_empty(), "the list asks nothing");
+
+        pane.on_key(key(KeyCode::Char('v')), &mut shell.ctx());
+        assert_eq!(pane.view, View::Flow);
+        let _ = shell.emit.take();
+        pane.on_reply(&events, &mut shell.ctx());
+        let emitted = shell.emit.take();
+        assert!(
+            matches!(emitted.as_slice(),
+                [Action::Store(StoreRequest::ToolCalls { item })] if *item == ids::HTUI_FEAT_1),
+            "the flow asks only for the chips: {emitted:?}"
+        );
+    }
+
+    /// MOD-43 M2 P5: a hint of another item is not the pane's, in either view.
+    #[tokio::test]
+    async fn a_frame_for_another_item_is_dropped() {
+        let shell = Shell::new();
+        let (mut pane, _) = driven(&shell, true).await;
+        let _ = shell.emit.take();
+        let kinds = [
+            FrameKind::Hinted,
+            FrameKind::Events {
+                step: ids::STEP_PLAN,
+            },
+        ];
+        for view in [View::List, View::Flow] {
+            if pane.view != view {
+                pane.on_key(key(KeyCode::Char('v')), &mut shell.ctx());
+                let _ = shell.emit.take();
+            }
+            assert_eq!(pane.view, view);
+            for kind in kinds.clone() {
+                let name = format!("{kind:?} in {view:?}");
+                pane.on_reply(&frame(ids::HTUI_ANA_2, kind), &mut shell.ctx());
+                assert!(shell.emit.take().is_empty(), "{name} is dropped");
+            }
+        }
     }
 
     /// R-41: the sentence of a dropped failure rides the stream's `Error` frame, which keeps the
