@@ -12,8 +12,8 @@ chooser, MOD-132 M3's key and question).
 
 ## Open questions
 
-These need a maintainer answer. This `/handoff-run` stage waives the wait, so the plan takes the recommended
-default for each one. The options stay here for the record.
+**Answered by the maintainer, 2026-11-17: 1 (a), 2 (a), 4 (a), 5 (a), each as recommended; 3 takes the
+recommended `O` (the key is configurable).** The options stay here for the record.
 
 1. **A worker box's checkouts** (T2, P7). The PRD's open question is settled from the code: a missing checkout is
    refused **at run start, here**. This box can read B's `repo_box_path` rows (`WorkerStore::repo_box_paths(repo)`
@@ -113,7 +113,9 @@ Every brief carries this section.
     machine runs a local target`. The sentence lives in `store/traits.rs` beside `target_name_refused`.
   - The name is the box's hostname, cut to 64 chars. When another target already holds that name, it is
     `<hostname cut to 53> (<first 8 hex of the box id>)`.
-  - Postgres does it in one transaction: it reads the box `FOR SHARE`, then
+  - Postgres does it in one transaction: it reads the box `FOR NO KEY UPDATE` (fact-check: `FOR SHARE` lets two
+    first asks both pass the arbiter pre-check and one fail `23505` on `uq_target_name`; this lock serialises them),
+    then
     `INSERT … ON CONFLICT (box_id) WHERE kind = 'local' DO NOTHING`, then reads the row. Two first asks race to one
     row. Memory does the same under its lock.
   - It answers the same row on every later ask, even after the hostname changes. The name is not rewritten.
@@ -184,6 +186,8 @@ Every brief carries this section.
     does (`:3068-3078`).
   - Nothing is queued for a retry here (`ctx.shared.queue`), and `claim_queued` never sees it: `queued_runs_on_box`
     keys on the driver (`pg/read.rs` `queued_runs_on_box`).
+  - The TUI's `walking_refusal` (`runtime.rs:3050-3052`) still runs first: a TUI whose **own** box executor is unknown
+    refuses every start, a run picked for another box included. Kept on purpose (fail closed, I-1); not exempted.
 - **P10 — auto mode (D3)** (T3). No runner change.
   - `admit` → `enqueue_in_batch` → `enqueue_with(on: None)` already queues a cascaded item for B once P5 lifts the
     refusal.
@@ -299,15 +303,19 @@ Every brief carries this section.
     - it is `kind = local`, `box_id = this box`, `name = hostname`;
     - a child container (`attach_child_box`) is refused with the P2 sentence, and an unknown box is `NotFound`;
     - `edit_target`, `retire_target` and `delete_target` refuse it;
-    - with a docker target already named like the hostname, a fresh store names the row `<hostname> (<8 hex>)`.
+  - The name-collision suffix (a docker target already named like the hostname gives `<hostname> (<8 hex>)`) is
+    **not** in the conformance case (fact-check: a case's store has only this box as a machine); it is pinned by
+    `pg_criteria::box_target_and_box_choices_see_another_machine` and the Memory unit test, over a second machine.
   - The conformance case `box_choices_list_machines_with_executor_age_and_missing_tags`:
     - the container is left out, and the executor is `tui` by default;
     - `missing` follows a `required_tags` edit and an `edit_box` declared tag;
     - `at >= last_seen_at`;
     - an unknown item is `NotFound`.
   - `pg_criteria::box_target_and_box_choices_see_another_machine`: a second registered box gets its own row, and is
-    listed with its executor after `edit_box`.
-  - A Memory unit test of the same, over `demo_with_foreign_and_second_box`: another user's box is `NotFound`.
+    listed with its executor after `edit_box`; with a docker target already named like its hostname, its row is
+    `<hostname> (<8 hex>)`.
+  - A Memory unit test of the same, over `demo_with_foreign_and_second_box`: another user's box is `NotFound`, and
+    the name-collision suffix as in `pg_criteria`.
 - **Check**:
   - `cargo test -p htui-core --all-features --lib -- model::target model::box_ store::mem`;
   - `cargo nextest run -p htui-core --all-features -E 'binary(it) and test(/^mem_store::/)'`;
@@ -385,9 +393,10 @@ Every brief carries this section.
   - `cargo test -p htui-core --all-features --lib -- model::target model::overlap`;
   - `cargo test -p htui-orch --all-features --lib engine::`;
   - `cargo nextest run -p htui-orch --all-features -E 'binary(it) and (test(/^fake_conformance::/) or
-    test(/^gix_isolator::/) or test(/^landing::/) or test(/^run_branch::/))'`;
+    test(/^gix_isolator::/) or test(/^landing::/) or test(/^run_branch::/) or test(/^target_/))'`;
   - `cargo test -p htui-worker --all-features --lib runtime::`;
-  - `cargo nextest run -p htui-worker --all-features -E 'binary(it) and test(/^auto_queue::/)'`;
+  - `cargo nextest run -p htui-worker --all-features -E 'binary(it) and (test(/^auto_queue::/) or
+    test(/^target_/))'`;
   - `cargo check -p htui --all-features --tests`;
   - `cargo test -p htui --all-features --lib -- run_worker:: ui::tabs::backlog::detail::runs`;
   - clippy (both forms) and rustfmt on `htui-core`, `htui-orch`, `htui-worker`, `htui`;
@@ -443,11 +452,15 @@ Every brief carries this section.
     `DECLARED.len()` 114 → 115 (`:508`) and a `DECLARED[114]` assertion for the new phrase;
   - `crates/htui/src/store_worker.rs`: `StoreRequest::RunOnChoices`, its `name()` (`"run_on_choices"`) and the
     `try_serve` routing; `StoreReply::RunOnChoices`;
-  - `crates/htui/src/box_settings.rs`: serves `RunOnChoices` beside `Boxes`;
+  - `crates/htui/src/box_settings.rs`: serves `RunOnChoices` beside `Boxes`. `"run_on_choices"` does **not** join
+    `box_settings::REQUEST_NAMES` (Settings › Boxes would claim its failures);
   - `crates/htui/src/ui/tabs/backlog/detail/runs.rs`:
     - `Mode::RunOn(RunOnStage)` and the `offer` field;
     - `action` (the act, with `on_key`'s list at `:2209-2212`), `on_reply` (`RunOnChoices`, and `Failed` for
-      `start_run`/`unblock`, `:2374`), `on_orch` (`Unblocked` → `StartRun`);
+      `start_run`/`unblock`/`run_on_choices`, `:2374`), `on_orch` (`Unblocked` → `StartRun`). A `Failed` for
+      `run_on_choices` (offline, or any store error) ends `RunOnStage::Loading`: the sentence goes to the status line
+      and the pane returns to browsing (fact-check: otherwise the picker is stuck in `Loading`); `Esc` also leaves
+      `Loading`;
     - `stack`, `modal_key`, `question`/render, `hint_spec` and `footer()`: each exhaustive `match &self.mode` gains
       the arm;
     - `target_line` (P13);
@@ -472,6 +485,8 @@ Every brief carries this section.
     `Unblocked` reply sends `StartRun { on }`;
   - `an_offer_with_no_fitting_box_says_so`;
   - `the_picker_is_unreachable_offline` (`box_settings`);
+  - `a_failed_choices_read_leaves_the_picker`: a `Failed { request: "run_on_choices" }` while `Loading` returns to
+    browsing with the sentence on the status line; `Esc` while `Loading` does too;
   - `seen_ago_rounds_down_to_its_unit`;
   - `a_picked_run_reads_picked_for_this_run` (insta beside `the_list_names_a_child_box_target`);
   - `a_rebound_run_on_key_is_the_one_used`;
