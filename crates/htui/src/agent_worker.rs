@@ -800,8 +800,11 @@ impl AgentRuntime {
         self.sweep_finished();
         // A swap keeps a deferred probe's `decide: false`: the tool install that deferred it may
         // already have stamped the box, and deciding now would skip the agent probe for good.
-        self.deferred_registration = None;
-        self.start_registration(backend, replies, true);
+        let decide = self
+            .deferred_registration
+            .take()
+            .is_none_or(|deferred| deferred.decide);
+        self.start_registration(backend, replies, decide);
     }
 
     /// Starts the registration probe, or defers it while the claim is held (MOD-179 M1 R1b).
