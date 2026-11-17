@@ -168,8 +168,8 @@ fn the_part_placeholder_is_internal() {
     assert!(!Placeholder::ALL.contains(&Placeholder::Part));
     assert_eq!(
         Placeholder::ALL.len(),
-        20,
-        "the internal placeholder is not listed"
+        21,
+        "the internal placeholder is not listed (twenty, plus MOD-127 M3 D9's `commands`)"
     );
     assert!(Placeholder::Part.is_section());
     for role in [

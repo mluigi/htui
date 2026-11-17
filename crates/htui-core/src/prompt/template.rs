@@ -71,7 +71,8 @@ impl TemplateRole {
 /// Every placeholder htui understands. Adding a variant is a contract change.
 ///
 /// Declaration order is ANA-5 §4.1 `:361-367`, which is the order §4.2 renders the phase sections
-/// in. The first six are scalars; the rest stand for sections.
+/// in, with MOD-127 M3 D9's `commands` after `skills`. The first six are scalars; the rest stand
+/// for sections.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Placeholder {
     /// `{{item_key}}` — `project.slug` + `:` + `item.key`.
@@ -96,6 +97,9 @@ pub enum Placeholder {
     Box,
     /// `{{skills}}` — the `R-SKL-2` resolution, ordered by `skill_binding.position`.
     Skills,
+    /// `{{commands}}` — MOD-127 M3 D9: the step's active toolbox commands, by name bytes. Phase
+    /// only; the default phase bodies place it on the skills line, `{{skills}}{{commands}}`.
+    Commands,
     /// `{{excerpts}}` — ANA-5 §4.5's repository excerpts.
     Excerpts,
     /// `{{verify_failure}}` — the previous attempt's exit code and verification output.
@@ -170,6 +174,7 @@ impl Placeholder {
         Self::Upstream,
         Self::Box,
         Self::Skills,
+        Self::Commands,
         Self::Excerpts,
         Self::VerifyFailure,
         Self::PreviousDiff,
@@ -196,6 +201,7 @@ impl Placeholder {
             Self::Upstream => "upstream",
             Self::Box => "box",
             Self::Skills => "skills",
+            Self::Commands => "commands",
             Self::Excerpts => "excerpts",
             Self::VerifyFailure => "verify_failure",
             Self::PreviousDiff => "previous_diff",
@@ -222,7 +228,8 @@ impl Placeholder {
     }
 
     /// Whether the role's closed set contains this placeholder (ANA-5 §4.1 `:319-341`, with
-    /// `skills` added to the judge by MOD-9 D48).
+    /// `skills` added to the judge by MOD-9 D48 and `commands` to the phase alone by MOD-127 M3
+    /// D9).
     #[must_use]
     pub const fn allowed_in(self, role: TemplateRole) -> bool {
         match role {
@@ -260,7 +267,7 @@ impl Placeholder {
     }
 
     /// Whether this placeholder stands for a wrapped section rather than a scalar substitution.
-    /// False for the six scalars of ANA-5 `:362`, true for the other fourteen and for the
+    /// False for the six scalars of ANA-5 `:362`, true for the other fifteen and for the
     /// internal [`Placeholder::Persona`] (MOD-26 D13), [`Placeholder::Memory`] (MOD-163 D14),
     /// [`Placeholder::Part`] (MOD-139 D10), [`Placeholder::Premerge`] and [`Placeholder::Parts`]
     /// (MOD-139 M3 D5) and [`Placeholder::Output`] (MOD-11 D19).
@@ -475,8 +482,8 @@ mod tests {
     fn every_placeholder_round_trips_its_token() {
         assert_eq!(
             Placeholder::ALL.len(),
-            20,
-            "ANA-5 §4.1 `:361-367` names exactly twenty placeholders"
+            21,
+            "ANA-5 §4.1 `:361-367` names twenty placeholders; MOD-127 M3 D9 adds `commands`"
         );
         let mut seen: Vec<&str> = Vec::new();
         for &p in Placeholder::ALL {
@@ -515,12 +522,13 @@ mod tests {
                 "upstream",
                 "box",
                 "skills",
+                "commands",
                 "excerpts",
                 "verify_failure",
                 "previous_diff",
                 "command_queue",
             ],
-            "ANA-5 §4.1 `:321-337`"
+            "ANA-5 §4.1 `:321-337`, plus commands (MOD-127 M3 D9)"
         );
         assert_eq!(
             tokens_for(TemplateRole::Judge),
@@ -541,7 +549,7 @@ mod tests {
             "ANA-5 §4.1 `:340-341`"
         );
 
-        // The six scalars are not sections; the other fourteen are.
+        // The six scalars are not sections; the other fifteen are.
         let scalars = [
             Placeholder::ItemKey,
             Placeholder::ItemTitle,
@@ -659,6 +667,38 @@ mod tests {
 
     /// MOD-9 D48: a judge weighs candidates against the skills they were written under, so its
     /// closed set admits `{{skills}}` (optional: `JUDGE_REQUIRED` is untouched).
+    /// MOD-127 M3 D9: `{{commands}}` is a phase section; a judge or handoff body that writes it is
+    /// refused as a wrong-role placeholder, never as an unknown one.
+    #[test]
+    fn commands_is_a_phase_only_placeholder() {
+        assert_eq!(
+            Placeholder::from_token("commands"),
+            Some(Placeholder::Commands)
+        );
+        assert!(Placeholder::Commands.is_section());
+        let parsed = parse(TemplateRole::Phase, "{{skills}}{{commands}}").expect("a phase section");
+        assert_eq!(
+            parsed.used,
+            vec![Placeholder::Skills, Placeholder::Commands]
+        );
+        assert_eq!(
+            parse(TemplateRole::Judge, "{{candidates}} {{commands}}"),
+            Err(TemplateError::WrongRole {
+                token: "commands".to_string(),
+                role: TemplateRole::Judge,
+                at: 15,
+            })
+        );
+        assert_eq!(
+            parse(TemplateRole::Handoff, "{{commands}}"),
+            Err(TemplateError::WrongRole {
+                token: "commands".to_string(),
+                role: TemplateRole::Handoff,
+                at: 0,
+            })
+        );
+    }
+
     #[test]
     fn skills_is_allowed_in_a_judge_body() {
         let parsed = parse(TemplateRole::Judge, "{{task}}\n{{skills}}\n{{candidates}}")

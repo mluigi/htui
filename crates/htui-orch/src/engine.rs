@@ -8945,6 +8945,8 @@ where
             box_hostname: settings::resolve_box_hostname(Some(&project.settings)),
             // MOD-9 D44, D48: the judged phase's candidates, the same list for both orders.
             skills: skills.clone(),
+            // MOD-127 M3 D9: a judge cannot place `{{commands}}`.
+            commands: Vec::new(),
             // No pass for a judge (plan D109): its placeholder set cannot place `{{excerpts}}`
             // (`template.rs:188-215`), so a file read here could only reach the audit.
             // MOD-26 OQ-2: a judge runs under no persona, whatever the judged phase names.
@@ -9989,6 +9991,9 @@ where
             // winning (`model::skill::resolve`); the assembler's `select` decides which render and
             // records every candidate in `trim_record.skill_choices`.
             skills,
+            // MOD-127 M3 D9: the run's frozen commands are not passed here yet; none renders as
+            // before.
+            commands: Vec::new(),
             // The pass runs in `assemble_prompt` (`Self::with_excerpts`, MOD-7 milestone 4 D125),
             // not here: this builder is also the promote/handoff path's, and a handoff never reads
             // a file. So the caps are recorded and nothing else, and `with_excerpts` replaces this
@@ -27995,7 +28000,7 @@ mod tests {
             // The record names the choice the launch made.
             let prd = step_named(&harness, run, 0).await;
             let record = prd.trim_record.expect("the prompt record");
-            assert_eq!(record["v"], serde_json::json!(6));
+            assert_eq!(record["v"], serde_json::json!(7));
             assert_eq!(record["mcp_choices"][0]["name"], serde_json::json!("docs"));
             assert_eq!(
                 record["mcp_choices"][0]["outcome"],

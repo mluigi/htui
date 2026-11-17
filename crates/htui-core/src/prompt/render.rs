@@ -32,13 +32,13 @@ use crate::model::memory::{SnapshotMemory, SnapshotMemoryEntry};
 use crate::model::run::{PartMerge, PartPremerge, PremergeReport};
 use crate::model::skill::BoundSkill;
 use crate::model::{EventKind, SessionEvent};
-use crate::prompt::defaults::COMMAND_QUEUE_TEXT;
+use crate::prompt::defaults::{COMMAND_QUEUE_TEXT, COMMANDS_LEAD};
 use crate::prompt::excerpt::{Excerpt, RepoRoot};
 use crate::prompt::memory::{MEMORY_PREAMBLE, left_out_line};
 use crate::prompt::template::ParsedTemplate;
 use crate::prompt::{
-    DiffBlock, InputDocument, IntegratePart, JudgeCandidate, PartBlock, PersonaBlock, PromptSpec,
-    SectionName, StepSummary, VerifyFailure,
+    DiffBlock, FrozenCommand, InputDocument, IntegratePart, JudgeCandidate, PartBlock,
+    PersonaBlock, PromptSpec, SectionName, StepSummary, VerifyFailure,
 };
 
 /// §4.2 rule 4's cap on a rendered `title` attribute, in bytes of the title itself.
@@ -508,6 +508,42 @@ pub fn skills(skills: &[BoundSkill]) -> Option<Rendered> {
         name: SectionName::Skills,
         attrs: Vec::new(),
         content: blocks.join("\n"),
+    })
+}
+
+/// MOD-127 M3 D9: the `commands` section: [`COMMANDS_LEAD`], a blank line, then one
+/// `<command name="…">` block per **active** command in name byte order (then id), joined by one
+/// LF as skills' blocks are. An `off` command renders nothing.
+///
+/// `None` when no command is active: an empty `commands` adds no byte to the prompt.
+#[must_use]
+pub fn commands(commands: &[FrozenCommand]) -> Option<Rendered> {
+    let mut active: Vec<&FrozenCommand> = commands.iter().filter(|c| c.active).collect();
+    if active.is_empty() {
+        return None;
+    }
+    active.sort_by(|a, b| {
+        a.name
+            .as_bytes()
+            .cmp(b.name.as_bytes())
+            .then_with(|| a.id.as_uuid().cmp(&b.id.as_uuid()))
+    });
+    let blocks: Vec<String> = active
+        .into_iter()
+        .map(|command| {
+            let open = format!("<command name=\"{}\">", attr(&command.name));
+            let body = content_of(&command.body);
+            if body.is_empty() {
+                format!("{open}\n</command>")
+            } else {
+                format!("{open}\n{body}\n</command>")
+            }
+        })
+        .collect();
+    Some(Rendered {
+        name: SectionName::Commands,
+        attrs: Vec::new(),
+        content: format!("{COMMANDS_LEAD}\n\n{}", blocks.join("\n")),
     })
 }
 
@@ -1752,6 +1788,39 @@ mod tests {
             skills(&[unversioned]).is_none(),
             "MOD-9 D53: a candidate with no version renders nothing, so a list of only such \
              candidates renders no section"
+        );
+    }
+
+    /// MOD-127 M3 D9: the lead sentence, a blank line, then one `<command>` block per **active**
+    /// command in name byte order, joined by one LF; no active command renders no section.
+    #[test]
+    fn commands_render_in_name_order_after_the_lead_sentence() {
+        let frozen = |n: u128, name: &str, body: &str, active: bool| FrozenCommand {
+            id: crate::model::ids::CommandId::from_uuid(Uuid::from_u128(n)),
+            name: name.to_owned(),
+            body: body.to_owned(),
+            level: BindingLevel::Project,
+            active,
+        };
+        let list = vec![
+            frozen(1, "ship", "Merge when green.\r\n", true),
+            frozen(2, "abort", "Never shown.", false),
+            frozen(3, "audit", "Read \"every\" diff.", true),
+        ];
+        let section = commands(&list).expect("two active commands");
+        assert_eq!(section.name, SectionName::Commands);
+        assert!(section.attrs.is_empty());
+        assert_eq!(
+            section.content,
+            format!(
+                "{COMMANDS_LEAD}\n\n<command name=\"audit\">\nRead \"every\" diff.\n</command>\n\
+                 <command name=\"ship\">\nMerge when green.\n</command>"
+            )
+        );
+        assert!(commands(&[]).is_none());
+        assert!(
+            commands(&list[1..2]).is_none(),
+            "only `off` commands render no section"
         );
     }
 

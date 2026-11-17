@@ -42,7 +42,7 @@ pub mod trim;
 #[cfg(feature = "test-support")]
 pub mod fixtures;
 
-pub use defaults::{COMMAND_QUEUE_TEXT, DEFAULT_TEMPLATES, body_of};
+pub use defaults::{COMMAND_QUEUE_TEXT, COMMANDS_LEAD, DEFAULT_TEMPLATES, body_of};
 pub use estimate::TokenEstimator;
 pub use excerpt::ExcerptSet;
 pub use memory::{MEMORY_PREAMBLE, MEMORY_TOKEN_CAP, select as select_memory};
@@ -52,7 +52,8 @@ pub use settings::{
 };
 pub use template::{ParsedTemplate, Placeholder, Span, TemplateError, TemplateRole, parse};
 pub use trim::{
-    McpChoice, McpOutcome, MemoryAudit, MemoryShown, Section, SectionEntry, SkipReason, TrimRecord,
+    CommandChoice, CommandOutcome, EnvChoice, EnvKeyChoice, EnvOutcome, EnvSource, McpChoice,
+    McpOutcome, MemoryAudit, MemoryShown, Section, SectionEntry, SkipReason, TrimRecord,
     TrimStrategy, UndigestedSpan,
 };
 
@@ -62,11 +63,12 @@ use serde::{Serialize, Serializer};
 use serde_json::Value;
 
 use crate::model::box_::BoxProfile;
+use crate::model::ids::CommandId;
 use crate::model::link::UpstreamEntry;
 use crate::model::memory::SnapshotMemory;
 use crate::model::persona::SnapshotPersona;
 use crate::model::run::{PartMerge, PremergeReport, SnapshotPart};
-use crate::model::skill::{BoundSkill, SkillChoice, StepFiles, select};
+use crate::model::skill::{Activation, BindingLevel, BoundSkill, SkillChoice, StepFiles, select};
 use crate::prompt::render::{HostnameLine, Rendered};
 use crate::prompt::trim::{Inputs, Trimmer};
 use crate::scrub::Scrubber;
@@ -117,6 +119,11 @@ pub struct PromptSpec {
     /// attachments, most specific winning, inactive ones included. The assembler collapses and
     /// selects (MOD-9 D43).
     pub skills: Vec<BoundSkill>,
+    /// MOD-127 M3 D9: the step's commands as the run froze them, `off` ones included. The active
+    /// ones render as the protected `commands` section where the body places `{{commands}}`, by
+    /// name bytes; every one is recorded in `trim_record.command_choices`. Empty renders exactly
+    /// as before.
+    pub commands: Vec<FrozenCommand>,
     /// MOD-26 D13: the phase's persona, rendered as the protected `persona` section ahead of
     /// the template body. `None` — every judge, handoff and preview spec and every persona-less
     /// phase — renders exactly as before (I-7).
@@ -167,6 +174,21 @@ pub struct PromptSpec {
     /// Caller notes that are not errors — a clamped `hops`, a stand-in the preview substituted.
     /// Copied into `trim_record.notes` first, before the assembler's own.
     pub notes: Vec<String>,
+}
+
+/// MOD-127 M3 D9: one command of a step, as its run froze it (`SnapshotCommand` and its pick).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FrozenCommand {
+    /// `command.id`.
+    pub id: CommandId,
+    /// `command.name`: the `/<name>` the agent is told to follow.
+    pub name: String,
+    /// `command.body`, inlined whole: protected, never trimmed, capped on write.
+    pub body: String,
+    /// The level of the attachment that won.
+    pub level: BindingLevel,
+    /// Whether it renders: the winning attachment is not `off`.
+    pub active: bool,
 }
 
 /// The pinned template row, recorded so a digest can be traced back to the bytes that produced it.
@@ -406,6 +428,8 @@ pub enum SectionName {
     Box,
     /// The `R-SKL-2` resolution.
     Skills,
+    /// MOD-127 M3 D9: the step's active toolbox commands; protected.
+    Commands,
     /// §4.5's file excerpts.
     Excerpts,
     /// The previous attempt's verification output.
@@ -445,6 +469,7 @@ impl SectionName {
             Self::Upstream => "upstream".to_owned(),
             Self::Box => "box".to_owned(),
             Self::Skills => "skills".to_owned(),
+            Self::Commands => "commands".to_owned(),
             Self::Excerpts => "excerpts".to_owned(),
             Self::VerifyFailure => "verify_failure".to_owned(),
             Self::PreviousDiff => "previous_diff".to_owned(),
@@ -471,6 +496,7 @@ impl SectionName {
             | Self::Premerge
             | Self::Box
             | Self::Skills
+            | Self::Commands
             | Self::CommandQueue
             | Self::Output => true,
             Self::FailureReason => matches!(role, TemplateRole::Handoff),
@@ -801,7 +827,7 @@ pub fn assemble(
             .collect(),
         total: memory.total,
     });
-    let record = trim::record(
+    let mut record = trim::record(
         spec,
         &spec.template,
         template_tokens,
@@ -812,6 +838,7 @@ pub fn assemble(
         memory,
         notes(spec),
     );
+    record.command_choices.clone_from(&masked.command_choices);
     Ok(AssembledPrompt {
         text,
         digest_text,
@@ -1011,6 +1038,7 @@ fn render_sections(
             },
         )],
         Placeholder::Skills => render::skills(skills).into_iter().collect(),
+        Placeholder::Commands => render::commands(&spec.commands).into_iter().collect(),
         Placeholder::Excerpts => render::excerpts(&spec.excerpts.files).into_iter().collect(),
         Placeholder::VerifyFailure => spec
             .verify_failure
@@ -1202,6 +1230,17 @@ fn scrubbed_inputs(
         mask(scrubber, &mut skill.body, &skills_name)?;
     }
 
+    // MOD-127 M3 D9: names and bodies, as skills' are, when the body places the section: a
+    // command the model never sees must not refuse a prompt (the hostname's rule, D269). The
+    // record's names are scrubbed again, whole, by `TrimRecord::to_value`.
+    if parsed.used.contains(&Placeholder::Commands) {
+        let commands_name = SectionName::Commands.render();
+        for command in &mut spec.commands {
+            mask(scrubber, &mut command.name, &commands_name)?;
+            mask(scrubber, &mut command.body, &commands_name)?;
+        }
+    }
+
     if let Some(persona) = &mut spec.persona {
         let persona_name = SectionName::Persona.render();
         mask(scrubber, &mut persona.name, &persona_name)?;
@@ -1349,15 +1388,54 @@ fn scrubbed_inputs(
             mask(scrubber, path, &skills_name)?;
         }
     }
+    let command_choices = command_choices(
+        &mut spec.commands,
+        parsed.used.contains(&Placeholder::Commands),
+    );
     let candidates = judge_candidates(&spec);
     Ok(ScrubbedInputs {
         spec,
         upstream,
         skills,
         skill_choices,
+        command_choices,
         candidates,
         literals,
     })
+}
+
+/// MOD-127 M3 D10: sorts `commands` into render order (name bytes, then id) and records each:
+/// `rendered` when the body places `{{commands}}` and the command is active, else `off`, else
+/// `not_placed`. A judge or handoff body never places it. Sorted in place, so the section renders
+/// in the order the record lists.
+fn command_choices(commands: &mut [FrozenCommand], placed: bool) -> Vec<CommandChoice> {
+    commands.sort_by(|a, b| {
+        a.name
+            .as_bytes()
+            .cmp(b.name.as_bytes())
+            .then_with(|| a.id.as_uuid().cmp(&b.id.as_uuid()))
+    });
+    commands
+        .iter()
+        .map(|command| CommandChoice {
+            command: command.id,
+            name: command.name.clone(),
+            level: command.level,
+            activation: if command.active {
+                Activation::Always
+            } else {
+                Activation::Off
+            },
+            active: command.active,
+            outcome: if !placed {
+                CommandOutcome::Skipped(SkipReason::NotPlaced)
+            } else if command.active {
+                CommandOutcome::Rendered
+            } else {
+                CommandOutcome::Skipped(SkipReason::Off)
+            },
+        })
+        .collect()
 }
 
 /// [`scrubbed_inputs`]'s output: a masked [`PromptSpec`] and the three orderings derived from it.
@@ -1371,6 +1449,8 @@ struct ScrubbedInputs {
     skills: Vec<BoundSkill>,
     /// Every candidate's choice, in collapse order, for `trim_record.skill_choices`.
     skill_choices: Vec<SkillChoice>,
+    /// MOD-127 M3 D10: every command's choice, by name bytes, for `trim_record.command_choices`.
+    command_choices: Vec<CommandChoice>,
     /// The judge's candidates in the order **this** call renders them (§4.7 rule 6).
     candidates: Vec<JudgeCandidate>,
     /// The frame's literal spans, LF-normalised and masked, in span order.
@@ -1723,6 +1803,7 @@ mod tests {
         assert_eq!(SectionName::Part.render(), "part");
         assert_eq!(SectionName::Premerge.render(), "premerge");
         assert_eq!(SectionName::Parts.render(), "parts");
+        assert_eq!(SectionName::Commands.render(), "commands");
         assert_eq!(
             serde_json::to_value(SectionName::VerifyFailure).expect("a string"),
             Value::String("verify_failure".to_owned()),
@@ -1744,6 +1825,7 @@ mod tests {
                 SectionName::Premerge,
                 SectionName::Box,
                 SectionName::Skills,
+                SectionName::Commands,
                 SectionName::CommandQueue,
                 SectionName::Output,
             ] {

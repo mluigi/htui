@@ -14,7 +14,7 @@ use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
 use crate::model::box_::BoxProfile;
-use crate::model::ids::{ItemId, MemoryEntryId, RepoId, SkillId, StepId};
+use crate::model::ids::{CommandId, ItemId, MemoryEntryId, RepoId, SkillId, StepId};
 use crate::model::item::Status;
 use crate::model::link::UpstreamEntry;
 use crate::model::memory::{
@@ -30,8 +30,9 @@ use crate::prompt::excerpt::{
 };
 use crate::prompt::settings::{Budget, BudgetSource};
 use crate::prompt::{
-    DiffBlock, HandoffInputs, InputDocument, IntegratePart, JudgeCandidate, JudgeInputs, PartBlock,
-    PromptSpec, StepSummary, TemplateRef, TemplateRole, TokenEstimator, VerifyFailure,
+    DiffBlock, FrozenCommand, HandoffInputs, InputDocument, IntegratePart, JudgeCandidate,
+    JudgeInputs, PartBlock, PromptSpec, StepSummary, TemplateRef, TemplateRole, TokenEstimator,
+    VerifyFailure,
 };
 
 /// The §5.3 default budget at the §5.3 default reserve, sourced from the project rung so the
@@ -97,6 +98,25 @@ fn demo_caps() -> ExcerptCaps {
         file_line_cap: 400,
         head_lines: 200,
         max_file_bytes: 524_288,
+    }
+}
+
+/// MOD-127 M3 D9: a frozen command whose id is the UUID of `n`, so a test never reaches for a
+/// random one.
+#[must_use]
+pub fn frozen_command(
+    n: u128,
+    name: &str,
+    body: &str,
+    level: BindingLevel,
+    active: bool,
+) -> FrozenCommand {
+    FrozenCommand {
+        id: CommandId::from_uuid(Uuid::from_u128(n)),
+        name: name.to_owned(),
+        body: body.to_owned(),
+        level,
+        active,
     }
 }
 
@@ -237,6 +257,7 @@ pub fn phase_implement_attempt2() -> PromptSpec {
             activation: Activation::Always,
             globs: Vec::new(),
         }],
+        commands: Vec::new(),
         persona: None,
         memory: None,
         part: None,
@@ -305,6 +326,7 @@ pub fn phase_all_empty() -> PromptSpec {
         },
         box_hostname: true,
         skills: Vec::new(),
+        commands: Vec::new(),
         persona: None,
         memory: None,
         part: None,
@@ -403,6 +425,7 @@ pub fn judge_three_candidates() -> PromptSpec {
         box_profile: demo_box(),
         box_hostname: true,
         skills: Vec::new(),
+        commands: Vec::new(),
         persona: None,
         memory: None,
         part: None,
@@ -553,6 +576,7 @@ pub fn handoff_basic() -> PromptSpec {
         box_profile: demo_box(),
         box_hostname: true,
         skills: Vec::new(),
+        commands: Vec::new(),
         persona: None,
         memory: None,
         part: None,

@@ -15,11 +15,11 @@ Graphics   ¹Workspaces  ²Backlog  ³Skills  ⁴Requirements  ⁵Settings  ⁶C
 │                                                            ││{{upstream}} section                │
 │                                                            ││{{box}} section                     │
 │                                                            ││{{skills}} section                  │
+│                                                            ││{{commands}} section                │
 │                                                            ││{{excerpts}} section                │
 │                                                            ││{{verify_failure}} section          │
 │                                                            ││{{previous_diff}} section           │
 │                                                            ││{{command_queue}} section           │
-│                                                            ││                                    │
 │                                                            ││                                    │
 │                                                            ││                                    │
 │                                                            ││                                    │

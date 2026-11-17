@@ -15,11 +15,11 @@ Graphics   ¹Workspaces  ²Backlog  ³Skills  ⁴Requirements  ⁵Settings  ⁶C
 │-{{verify_failure}}                                         ││{{upstream}} section                │
 │-{{previous_diff}}                                          ││{{box}} section                     │
 │-{{upstream}}                                               ││{{skills}} section                  │
-│-{{box}}                                                    ││{{excerpts}} section                │
-│-{{skills}}                                                 ││{{verify_failure}} section          │
-│-{{excerpts}}                                               ││{{previous_diff}} section           │
-│-{{command_queue}}                                          ││{{command_queue}} section           │
-│                                                            ││                                    │
+│-{{box}}                                                    ││{{commands}} section                │
+│-{{skills}}{{commands}}                                     ││{{excerpts}} section                │
+│-{{excerpts}}                                               ││{{verify_failure}} section          │
+│-{{command_queue}}                                          ││{{previous_diff}} section           │
+│                                                            ││{{command_queue}} section           │
 │-Make the change the plan describes, in this working tree.  ││                                    │
 │Keep the diff to what the plan asks for.                    ││                                    │
 │-When a prior attempt is shown above, read its diff and its ││                                    │

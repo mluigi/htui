@@ -13,7 +13,7 @@ Graphics   ¹Workspaces  ²Backlog  ³Skills  ⁴Requirements  ⁵Settings  ⁶C
 │   prd           v1   phase   ││{{previous_diff}}                                                 │
 │   reproduce     v1   phase   ││{{upstream}}                                                      │
 │   research      v1   phase   ││{{box}}                                                           │
-│   review        v1   phase   ││{{skills}}                                                        │
+│   review        v1   phase   ││{{skills}}{{commands}}                                            │
 │   verdict       v1   phase   ││{{excerpts}}                                                      │
 │                              ││{{command_queue}}                                                 │
 │                              ││                                                                  │

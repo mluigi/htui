@@ -14,7 +14,9 @@
 //!
 //! Every body follows §5.4's one frame: a line of role, the bulk placeholders in `R-PRM-1`'s order,
 //! then the instruction last. Blank lines around a placeholder that renders empty collapse at
-//! assembly (§4.7 step 5), so a body may place every section unconditionally.
+//! assembly (§4.7 step 5), so a body may place every section unconditionally. MOD-127 M3 D9 puts
+//! `{{commands}}` on each phase body's skills line, `{{skills}}{{commands}}`, rather than on a line
+//! of its own: an empty section then adds no byte, so a step with no command renders as before.
 
 use crate::prompt::template::TemplateRole;
 
@@ -25,6 +27,11 @@ use crate::prompt::template::TemplateRole;
 /// invalidates every golden prompt and every stored digest taken before it.
 pub const COMMAND_QUEUE_TEXT: &str = "Route builds, test suites and verification through the `command_run` tool rather than a shell: htui queues them per box under `R-MCP-4` and records their output on this step. Run everything else directly.";
 
+/// MOD-127 M3 D9: the `commands` section's lead sentence, ahead of the `<command>` blocks. Fixed
+/// here, once, for the reason [`COMMAND_QUEUE_TEXT`] is: every byte of a rendered section is a
+/// `prompt_digest` input.
+pub const COMMANDS_LEAD: &str = "These are the commands attached to this step. When the item or a document names one as `/<name>`, follow its body as the instruction.";
+
 /// ANA-5 §5.4's `prd` body (`:1611-1628`).
 const PRD: &str = r#"You are running the `prd` phase for {{item_key}} ({{item_kind}}).
 
@@ -32,7 +39,7 @@ const PRD: &str = r#"You are running the `prd` phase for {{item_key}} ({{item_ki
 {{documents}}
 {{upstream}}
 {{box}}
-{{skills}}
+{{skills}}{{commands}}
 {{excerpts}}
 {{command_queue}}
 
@@ -49,7 +56,7 @@ const PLAN: &str = r#"You are running the `plan` phase for {{item_key}} ({{item_
 {{documents}}
 {{upstream}}
 {{box}}
-{{skills}}
+{{skills}}{{commands}}
 {{excerpts}}
 {{command_queue}}
 
@@ -67,7 +74,7 @@ const IMPLEMENT: &str = r#"You are running the `implement` phase for {{item_key}
 {{previous_diff}}
 {{upstream}}
 {{box}}
-{{skills}}
+{{skills}}{{commands}}
 {{excerpts}}
 {{command_queue}}
 
@@ -87,7 +94,7 @@ const REVIEW: &str = r#"You are running the `review` phase for {{item_key}}.
 {{previous_diff}}
 {{upstream}}
 {{box}}
-{{skills}}
+{{skills}}{{commands}}
 {{excerpts}}
 
 Review the change against the plan, the item body and the requirement ids it cites.
@@ -112,7 +119,7 @@ const RESEARCH: &str = r#"You are running the `research` phase for {{item_key}} 
 {{documents}}
 {{upstream}}
 {{box}}
-{{skills}}
+{{skills}}{{commands}}
 {{excerpts}}
 {{command_queue}}
 
@@ -129,7 +136,7 @@ const VERDICT: &str = r#"You are running the `verdict` phase for {{item_key}}.
 {{documents}}
 {{upstream}}
 {{box}}
-{{skills}}
+{{skills}}{{commands}}
 
 Write a `verdict` document: for each question the research raised, the option adopted, the options
 rejected and the reason each lost. Name what only the maintainer can decide and pick a default for
@@ -143,7 +150,7 @@ const REPRODUCE: &str = r#"You are running the `reproduce` phase for {{item_key}
 {{documents}}
 {{upstream}}
 {{box}}
-{{skills}}
+{{skills}}{{commands}}
 {{excerpts}}
 {{command_queue}}
 
@@ -162,7 +169,7 @@ const FIX: &str = r#"You are running the `fix` phase for {{item_key}}, attempt {
 {{previous_diff}}
 {{upstream}}
 {{box}}
-{{skills}}
+{{skills}}{{commands}}
 {{excerpts}}
 {{command_queue}}
 
@@ -210,8 +217,8 @@ Read the diff before changing anything: the work already done is real and must n
 reverted. Continue from where it stopped, address the failure reason, and finish the phase.
 "#;
 
-/// ANA-5 §5.4's ten bodies verbatim, in §5.4's order: the eight seeded phase names followed by the
-/// two reserved ones.
+/// ANA-5 §5.4's ten bodies verbatim but for MOD-127 M3 D9's `{{commands}}` on each phase body's
+/// skills line, in §5.4's order: the eight seeded phase names followed by the two reserved ones.
 ///
 /// Each row is `(name, role, body)`, and the role is always [`TemplateRole::of_name`] of the name —
 /// the tuple carries it so a caller seeding a row does not have to re-derive it. `fixtures.rs`
@@ -420,6 +427,31 @@ mod tests {
         assert!(
             !body.contains("{{winner}}"),
             "the json example is literal and takes no substitution"
+        );
+    }
+
+    /// MOD-127 M3 D9: every phase body places `{{commands}}` straight after `{{skills}}`, on one
+    /// line, so an empty section adds no byte; the lead sentence is a pinned digest input.
+    #[test]
+    fn every_phase_body_places_commands_on_its_skills_line() {
+        for (name, role, body) in DEFAULT_TEMPLATES {
+            let places = body.contains("{{commands}}");
+            assert_eq!(
+                places,
+                role == TemplateRole::Phase,
+                "`{name}`: only a phase body places it"
+            );
+            if places {
+                assert_eq!(body.matches("{{commands}}").count(), 1, "`{name}`");
+                assert!(body.contains("\n{{skills}}{{commands}}\n"), "`{name}`");
+            }
+        }
+        assert!(!COMMANDS_LEAD.contains('\n'));
+        assert_eq!(
+            COMMANDS_LEAD,
+            "These are the commands attached to this step. When the item or a document names one \
+             as `/<name>`, follow its body as the instruction.",
+            "D9 fixed these bytes; they are a `prompt_digest` input"
         );
     }
 

@@ -12,14 +12,14 @@ Graphics   ¹Workspaces  ²Backlog  ³Skills  ⁴Requirements  ⁵Settings  ⁶C
 │{{previous_diff}}                                           ││{{attempt}} scalar                  │
 │{{upstream}}                                                ││{{item}} section                    │
 │{{box}}                                                     ││{{documents}} section               │
-│{{skills}}                                                  ││{{upstream}} section                │
+│{{skills}}{{commands}}                                      ││{{upstream}} section                │
 │{{excerpts}}                                                ││{{box}} section                     │
 │{{command_queue}}                                           ││{{skills}} section                  │
-│                                                            ││{{excerpts}} section                │
-│Make the change the plan describes, in this working tree. Ke││{{verify_failure}} section          │
-│When a prior attempt is shown above, read its diff and its v││{{previous_diff}} section           │
-│cause rather than the symptom. Write a `{{output_kind}}` doc││{{command_queue}} section           │
-│you verified it, one section per file group.                ││                                    │
+│                                                            ││{{commands}} section                │
+│Make the change the plan describes, in this working tree. Ke││{{excerpts}} section                │
+│When a prior attempt is shown above, read its diff and its v││{{verify_failure}} section          │
+│cause rather than the symptom. Write a `{{output_kind}}` doc││{{previous_diff}} section           │
+│you verified it, one section per file group.                ││{{command_queue}} section           │
 │                                                            ││                                    │
 │                                                            ││                                    │
 │                                                            ││                                    │

@@ -319,6 +319,8 @@ pub async fn build(
         box_profile,
         box_hostname,
         skills,
+        // MOD-127 M3 D9: the preview renders no command; a run renders its frozen ones.
+        commands: Vec::new(),
         // MOD-26 D13: the preview renders no persona frame.
         persona: None,
         // MOD-163 D18: the live stand-in for the run's frozen memory (`MEMORY_NOTE`).

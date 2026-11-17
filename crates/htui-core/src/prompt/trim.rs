@@ -32,7 +32,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::model::ids::{McpServerId, MemoryEntryId};
+use crate::model::ids::{CommandId, EnvPresetId, McpServerId, MemoryEntryId};
 use crate::model::link::UpstreamEntry;
 use crate::model::memory::SnapshotMemoryEntry;
 use crate::model::skill::{Activation, BindingLevel, SkillChoice};
@@ -58,11 +58,12 @@ const DOCUMENT_FLOOR_PERCENT: usize = 25;
 const VERIFY_FLOOR_LINES: usize = 200;
 /// §4.6c's floor for a handoff `step_summary`.
 const STEP_SUMMARY_FLOOR_LINES: usize = 20;
-/// `trim_record.v`: version 6 since MOD-127 M2 D10 added `mcp_choices`; 5 since MOD-163 D17 added
-/// `memory`; 4 since MOD-33 D270 added
-/// `undigested`; 3 since MOD-9 D118 added `matched`, `no_match` and `skill_choices[].path`; 2 since
-/// MOD-9 D42 added `skill_choices`; first, so a reader can branch (§5.1).
-const RECORD_VERSION: u8 = 6;
+/// `trim_record.v`: version 7 since MOD-127 M3 D10 added `command_choices` and `env_choices`; 6
+/// since MOD-127 M2 D10 added `mcp_choices`; 5 since MOD-163 D17 added `memory`; 4 since MOD-33
+/// D270 added `undigested`; 3 since MOD-9 D118 added `matched`, `no_match` and
+/// `skill_choices[].path`; 2 since MOD-9 D42 added `skill_choices`; first, so a reader can branch
+/// (§5.1).
+const RECORD_VERSION: u8 = 7;
 
 /// How a section lost content. Closed vocabulary (§5.1 `:1545`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -196,6 +197,9 @@ pub enum SkipReason {
     SecretMissing(String),
     /// The server's name is htui's own.
     ReservedName,
+    /// MOD-127 M3 D10: a command the template does not place, because the body has no
+    /// `{{commands}}` or its role (judge, handoff) never places one.
+    NotPlaced,
 }
 
 impl SkipReason {
@@ -208,8 +212,89 @@ impl SkipReason {
             Self::TransportUnsupported => "transport_unsupported".to_owned(),
             Self::SecretMissing(name) => format!("secret_missing {name}"),
             Self::ReservedName => "reserved_name".to_owned(),
+            Self::NotPlaced => "not_placed".to_owned(),
         }
     }
+}
+
+/// MOD-127 M3 D10: one command a step resolved, and whether its prompt carried it. The record's
+/// `name` is the command's, scrubbed with the prompt's inputs and again with the whole record.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommandChoice {
+    /// `command.id`.
+    pub command: CommandId,
+    /// `command.name`.
+    pub name: String,
+    /// The winning attachment's level.
+    pub level: BindingLevel,
+    /// The winning attachment's activation: `always` or `off`.
+    pub activation: Activation,
+    /// Whether the winning attachment is not `off`: the pick the run froze.
+    pub active: bool,
+    /// What the assembly did with it.
+    pub outcome: CommandOutcome,
+}
+
+/// MOD-127 M3 D10: what a step's prompt did with one resolved command.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CommandOutcome {
+    /// The command is in the prompt's `commands` section.
+    Rendered,
+    /// It is not: [`SkipReason::Off`] or [`SkipReason::NotPlaced`].
+    Skipped(SkipReason),
+}
+
+/// MOD-127 M3 D10: one env preset a step resolved, whether its launch applied it, and the keys
+/// it set. Names only: a key's value is in no row, a secret is named, never resolved.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnvChoice {
+    /// `env_preset.id`.
+    pub preset: EnvPresetId,
+    /// `env_preset.name`.
+    pub name: String,
+    /// The winning attachment's level.
+    pub level: BindingLevel,
+    /// The winning attachment's activation: `always` or `off`.
+    pub activation: Activation,
+    /// Whether the winning attachment is not `off`: the pick the run froze.
+    pub active: bool,
+    /// What the launch did with it.
+    pub outcome: EnvOutcome,
+    /// The keys it set, in its stored order; `[]` when it was skipped.
+    pub keys: Vec<EnvKeyChoice>,
+}
+
+/// MOD-127 M3 D10: what a step's launch did with one resolved env preset.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EnvOutcome {
+    /// Its keys are in the agent's environment, but for those a later preset replaced.
+    Applied,
+    /// It is not: [`SkipReason::Off`] or [`SkipReason::SecretMissing`].
+    Skipped(SkipReason),
+}
+
+/// MOD-127 M3 D10: one key an applied env preset set.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnvKeyChoice {
+    /// The variable's name.
+    pub key: String,
+    /// Where its value came from: a literal, or the **name** of a project secret.
+    pub from: EnvSource,
+    /// The name of the later preset that set the same key, whose value the agent got; `None` when
+    /// this preset's value stands.
+    pub replaced_by: Option<String>,
+}
+
+/// MOD-127 M3 D10: the source of one env key's value, by name only.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EnvSource {
+    /// A literal in the preset. The value is not recorded.
+    Literal,
+    /// A project secret: its **name**.
+    Secret(String),
 }
 
 /// One row of `trim_record.sections` (§5.1 `:1505-1517`).
@@ -288,8 +373,8 @@ pub struct TemplateRecord {
     pub role: TemplateRole,
 }
 
-/// `run_step.trim_record`, version 6 (ANA-5 §5.1 as amended by MOD-9 D42/D118, MOD-33 D270,
-/// MOD-163 D17 and MOD-127 M2 D10).
+/// `run_step.trim_record`, version 7 (ANA-5 §5.1 as amended by MOD-9 D42/D118, MOD-33 D270,
+/// MOD-163 D17 and MOD-127 M2 D10 and M3 D10).
 ///
 /// Byte-stable, but **not** by the route §5.1 assumed. §5.1 says "`serde_json::Map` is a `BTreeMap`
 /// in this workspace, so object keys serialise sorted"; that is false in a workspace build
@@ -328,6 +413,16 @@ pub struct TrimRecord {
     /// in `v`. Names only: a secret's value is in no row (D3).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub mcp_choices: Vec<McpChoice>,
+    /// MOD-127 M3 D10: every command the step resolved and whether its prompt carried it, by
+    /// command name bytes. Absent when the step bound none, so a command-less v 7 record differs
+    /// from v 6 only in `v`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub command_choices: Vec<CommandChoice>,
+    /// MOD-127 M3 D10: every env preset the step resolved and whether its launch applied it, in
+    /// the order applied (level ascending, then name bytes). Absent when the step bound none.
+    /// Names only: a key's value is in no row. Set at launch, not by the assembler.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub env_choices: Vec<EnvChoice>,
     /// Every span rendered into the prompt but excluded from `prompt_digest` (MOD-33 D270):
     /// `["box.hostname"]` when the box section named the hostname, else `[]`. Always present, and
     /// listed once however often the body places `{{box}}`. In v 4, a `box` entry in `sections`
@@ -669,6 +764,7 @@ impl<'a> Trimmer<'a> {
             | SectionName::Premerge
             | SectionName::Box
             | SectionName::Skills
+            | SectionName::Commands
             | SectionName::CommandQueue
             | SectionName::FailureReason
             | SectionName::Output => Source::Fixed,
@@ -1123,6 +1219,7 @@ impl<'a> Trimmer<'a> {
             | SectionName::Upstream
             | SectionName::Box
             | SectionName::Skills
+            | SectionName::Commands
             | SectionName::Excerpts
             | SectionName::VerifyFailure
             | SectionName::CommandQueue
@@ -1451,6 +1548,8 @@ pub(crate) fn record(
         sections: rows,
         skill_choices,
         mcp_choices: Vec::new(),
+        command_choices: Vec::new(),
+        env_choices: Vec::new(),
         undigested,
         memory,
         excerpts,
@@ -1673,5 +1772,93 @@ mod tests {
         }
         let back: McpChoice = serde_json::from_value(json[1].clone()).expect("decodes");
         assert_eq!(back, skipped);
+    }
+
+    /// MOD-127 M3 D10: a command or env choice serialises by names and snake_case words only; an
+    /// env key names where it came from (a literal, or the **name** of a project secret) and the
+    /// preset that replaced it, never a value.
+    #[test]
+    fn command_choices_and_env_choices_serialise_names_only() {
+        let command = CommandChoice {
+            command: CommandId::new(),
+            name: "audit".to_owned(),
+            level: BindingLevel::Phase,
+            activation: Activation::Always,
+            active: true,
+            outcome: CommandOutcome::Rendered,
+        };
+        let not_placed = CommandChoice {
+            outcome: CommandOutcome::Skipped(SkipReason::NotPlaced),
+            ..command.clone()
+        };
+        let json = serde_json::to_value([&command, &not_placed]).expect("encodes");
+        assert_eq!(json[0]["outcome"], serde_json::json!("rendered"));
+        assert_eq!(
+            json[1]["outcome"],
+            serde_json::json!({"skipped": "not_placed"})
+        );
+        assert_eq!(json[0]["level"], serde_json::json!("phase"));
+        assert_eq!(SkipReason::NotPlaced.describe(), "not_placed");
+        let back: CommandChoice = serde_json::from_value(json[1].clone()).expect("decodes");
+        assert_eq!(back, not_placed);
+
+        let env = EnvChoice {
+            preset: EnvPresetId::new(),
+            name: "ci".to_owned(),
+            level: BindingLevel::Project,
+            activation: Activation::Always,
+            active: true,
+            outcome: EnvOutcome::Applied,
+            keys: vec![
+                EnvKeyChoice {
+                    key: "RUST_LOG".to_owned(),
+                    from: EnvSource::Literal,
+                    replaced_by: None,
+                },
+                EnvKeyChoice {
+                    key: "CI_TOKEN".to_owned(),
+                    from: EnvSource::Secret("ci-token".to_owned()),
+                    replaced_by: Some("release".to_owned()),
+                },
+            ],
+        };
+        let skipped = EnvChoice {
+            outcome: EnvOutcome::Skipped(SkipReason::SecretMissing("ci-token".to_owned())),
+            keys: Vec::new(),
+            ..env.clone()
+        };
+        let json = serde_json::to_value([&env, &skipped]).expect("encodes");
+        assert_eq!(json[0]["outcome"], serde_json::json!("applied"));
+        assert_eq!(
+            json[0]["keys"],
+            serde_json::json!([
+                {"key": "RUST_LOG", "from": "literal", "replaced_by": null},
+                {"key": "CI_TOKEN", "from": {"secret": "ci-token"}, "replaced_by": "release"},
+            ])
+        );
+        assert_eq!(
+            json[1]["outcome"],
+            serde_json::json!({"skipped": {"secret_missing": "ci-token"}})
+        );
+        let keys: Vec<&str> = json[0]
+            .as_object()
+            .expect("an object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        for key in [
+            "preset",
+            "name",
+            "level",
+            "activation",
+            "active",
+            "outcome",
+            "keys",
+        ] {
+            assert!(keys.contains(&key), "{key} in {keys:?}");
+        }
+        assert_eq!(keys.len(), 7, "{keys:?}");
+        let back: EnvChoice = serde_json::from_value(json[0].clone()).expect("decodes");
+        assert_eq!(back, env);
     }
 }

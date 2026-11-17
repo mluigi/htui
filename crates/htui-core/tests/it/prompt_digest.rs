@@ -1018,8 +1018,8 @@ fn to_value_is_byte_stable_and_carries_the_documented_keys() {
     );
     assert_eq!(
         first["v"],
-        serde_json::json!(6),
-        "MOD-127 M2 D10 bumped the record to v 6"
+        serde_json::json!(7),
+        "MOD-127 M3 D10 bumped the record to v 7"
     );
     assert_eq!(
         first["undigested"],
@@ -1787,4 +1787,233 @@ fn the_mcp_choices_key_is_present_only_with_a_server_and_is_scrubbed() {
         !masked.to_string().contains("sentinel-docs-secret-value"),
         "{masked}"
     );
+}
+
+// ---------------------------------------------------------------------------------------------
+// MOD-127 M3 D9, D10: the `commands` section and its record
+// ---------------------------------------------------------------------------------------------
+
+/// A project-level command fixture.
+fn command(n: u128, name: &str, body: &str, active: bool) -> htui_core::prompt::FrozenCommand {
+    fixtures::frozen_command(
+        n,
+        name,
+        body,
+        htui_core::model::skill::BindingLevel::Project,
+        active,
+    )
+}
+
+/// D9: every default phase body places `{{commands}}` on its skills line, so a step that bound no
+/// command renders the very bytes it rendered before the edit, and so does one that bound only
+/// `off` commands.
+#[test]
+fn a_step_with_no_command_renders_byte_identical_prompts() {
+    use htui_core::prompt::{DEFAULT_TEMPLATES, TemplateRole};
+
+    let mut phases = 0;
+    for (name, role, body) in DEFAULT_TEMPLATES {
+        if role != TemplateRole::Phase {
+            assert!(!body.contains("{{commands}}"), "`{name}` cannot place it");
+            continue;
+        }
+        phases += 1;
+        assert!(
+            body.contains("{{skills}}{{commands}}"),
+            "`{name}` places `{{{{commands}}}}` on its skills line"
+        );
+        let mut now = fixtures::phase_implement_attempt2();
+        now.template.name = name.to_owned();
+        now.body = body.to_owned();
+        let mut before = now.clone();
+        before.body = body.replace("{{skills}}{{commands}}", "{{skills}}");
+        let (now_prompt, before_prompt) = (ok(&now), ok(&before));
+        assert_eq!(now_prompt.text, before_prompt.text, "`{name}`");
+        assert_eq!(now_prompt.digest, before_prompt.digest, "`{name}`");
+        assert_eq!(
+            now_prompt.trim.sections, before_prompt.trim.sections,
+            "`{name}`"
+        );
+        assert!(now_prompt.trim.command_choices.is_empty(), "`{name}`");
+
+        // An `off` command renders nothing either, and is recorded.
+        let mut off = now.clone();
+        off.commands = vec![command(1, "ship", "Ship it.", false)];
+        let off_prompt = ok(&off);
+        assert_eq!(off_prompt.text, before_prompt.text, "`{name}`");
+        assert_eq!(off_prompt.digest, before_prompt.digest, "`{name}`");
+        assert_eq!(off_prompt.trim.command_choices.len(), 1, "`{name}`");
+    }
+    assert_eq!(phases, 8, "the eight default phase bodies");
+}
+
+/// D9: active commands render in name byte order, after the lead sentence, in one protected
+/// section that is never trimmed; an `off` one is recorded and not rendered.
+#[test]
+fn commands_render_in_name_order_and_are_recorded() {
+    use htui_core::prompt::{COMMANDS_LEAD, CommandOutcome, SkipReason};
+
+    let mut spec = fixtures::phase_implement_attempt2();
+    spec.commands = vec![
+        command(3, "ship", "Merge when green.", true),
+        command(1, "abort", "Never shown.", false),
+        command(2, "audit", "Read every diff twice.", true),
+    ];
+    let prompt = ok(&spec);
+    let expected = format!(
+        "<section name=\"commands\">\n{COMMANDS_LEAD}\n\n<command name=\"audit\">\nRead every \
+         diff twice.\n</command>\n<command name=\"ship\">\nMerge when green.\n</command>\n\
+         </section>"
+    );
+    assert!(prompt.text.contains(&expected), "{}", prompt.text);
+    assert!(!prompt.text.contains("Never shown."));
+    assert!(
+        prompt
+            .text
+            .contains("</section><section name=\"commands\">"),
+        "on the skills line, straight after the skills section"
+    );
+    assert_eq!(
+        strategy_of(&prompt, &SectionName::Commands),
+        Some(TrimStrategy::None)
+    );
+
+    let names: Vec<(&str, bool, &CommandOutcome)> = prompt
+        .trim
+        .command_choices
+        .iter()
+        .map(|choice| (choice.name.as_str(), choice.active, &choice.outcome))
+        .collect();
+    assert_eq!(
+        names,
+        [
+            ("abort", false, &CommandOutcome::Skipped(SkipReason::Off)),
+            ("audit", true, &CommandOutcome::Rendered),
+            ("ship", true, &CommandOutcome::Rendered),
+        ],
+        "every bound command, by name bytes"
+    );
+}
+
+/// D9: protected like skills: under a budget the rest of the prompt cannot meet, the commands
+/// section keeps every byte, and a protected set over the target refuses.
+#[test]
+fn the_commands_section_is_protected() {
+    let mut spec = oversize_at(untrimmed_total() / 2);
+    spec.commands = vec![command(1, "audit", "Read every diff twice.", true)];
+    let prompt = ok(&spec);
+    let row = prompt
+        .trim
+        .sections
+        .iter()
+        .find(|row| row.name == SectionName::Commands)
+        .expect("a commands row");
+    assert!(!row.trimmed, "{row:?}");
+    assert_eq!(row.tokens_before, row.tokens_after);
+    assert!(
+        prompt.trim.sections.iter().any(|row| row.trimmed),
+        "trimmed elsewhere"
+    );
+
+    // The budget the fixture meets exactly: everything it renders fits, so only the command can
+    // push the protected set over.
+    let mut huge = fixtures::phase_implement_attempt2();
+    huge.budget = htui_core::prompt::Budget {
+        tokens: ok(&huge).trim.estimated_after,
+        source: htui_core::prompt::BudgetSource::Project,
+        reserve_bp: 0,
+    };
+    huge.commands = vec![command(
+        1,
+        "audit",
+        &"Read every diff twice.\n".repeat(4_000),
+        true,
+    )];
+    let error = assemble(&huge, &scrubber()).expect_err("the protected set is over target");
+    assert!(
+        matches!(error, AssembleError::BudgetTooSmall { .. }),
+        "{error:?}"
+    );
+}
+
+/// D10: a body without `{{commands}}` records every bound command `not_placed`, whatever its
+/// activation, and so does a judge or handoff, which can never place it.
+#[test]
+fn a_template_without_the_token_records_not_placed() {
+    use htui_core::prompt::{CommandOutcome, SkipReason};
+
+    let mut spec = fixtures::phase_implement_attempt2();
+    spec.body = spec.body.replace("{{commands}}", "");
+    spec.commands = vec![
+        command(1, "audit", "Read every diff twice.", true),
+        command(2, "ship", "Merge when green.", false),
+    ];
+    let prompt = ok(&spec);
+    assert!(!prompt.text.contains("Read every diff twice."));
+    assert!(
+        prompt
+            .trim
+            .sections
+            .iter()
+            .all(|row| row.name != SectionName::Commands)
+    );
+    let outcomes: Vec<(&str, &CommandOutcome)> = prompt
+        .trim
+        .command_choices
+        .iter()
+        .map(|choice| (choice.name.as_str(), &choice.outcome))
+        .collect();
+    assert_eq!(
+        outcomes,
+        [
+            ("audit", &CommandOutcome::Skipped(SkipReason::NotPlaced)),
+            ("ship", &CommandOutcome::Skipped(SkipReason::NotPlaced)),
+        ]
+    );
+
+    for mut other in [
+        fixtures::judge_three_candidates(),
+        fixtures::handoff_basic(),
+    ] {
+        other.commands = vec![command(1, "audit", "Read every diff twice.", true)];
+        let prompt = ok(&other);
+        assert!(!prompt.text.contains("Read every diff twice."));
+        assert_eq!(
+            prompt.trim.command_choices[0].outcome,
+            CommandOutcome::Skipped(SkipReason::NotPlaced),
+            "{:?}",
+            other.role
+        );
+    }
+}
+
+/// D9: a command's name and body are masked like a skill's, and residue in either refuses the
+/// prompt naming the `commands` section, never the text; the record's names are the masked ones.
+#[test]
+fn command_names_and_bodies_are_scrubbed() {
+    let mut spec = fixtures::phase_implement_attempt2();
+    spec.commands = vec![command(1, "audit-hunter2", "Use hunter2 to sign in.", true)];
+    let prompt = assemble(&spec, &MinimalScrubber::new(["hunter2".to_owned()]))
+        .expect("a maskable secret is masked");
+    assert!(!prompt.text.contains("hunter2"), "{}", prompt.text);
+    assert!(prompt.text.contains("Use [REDACTED] to sign in."));
+    assert!(
+        !prompt.trim.command_choices[0].name.contains("hunter2"),
+        "{:?}",
+        prompt.trim.command_choices
+    );
+
+    let mut leaky = fixtures::phase_implement_attempt2();
+    leaky.commands = vec![command(
+        1,
+        "audit",
+        "The key is sk-ant-api03-DEADBEEFDEADBEEFDEADBEEF.",
+        true,
+    )];
+    let error = assemble(&leaky, &scrubber()).expect_err("`R-SEC-3` fails closed");
+    let AssembleError::Unmasked { ref section, .. } = error else {
+        panic!("expected an unmasked refusal, got {error:?}");
+    };
+    assert_eq!(section, "commands");
+    assert!(!error.to_string().contains("DEADBEEF"));
 }
