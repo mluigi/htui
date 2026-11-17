@@ -3,7 +3,7 @@
 **Source PRD**: `.claude/prds/mod-43-remote-dispatch.prd.md`
 **Selected Milestone**: 1 — Send a run to another box
 **Complexity**: Large
-**Status**: planned (2026-11-17, `hr/MOD-43`).
+**Status**: complete (2026-11-17, `hr/MOD-43`, `353ef8d5`..`15d49fd1`; gate 9,868/9,869, the known `cache::` load flake).
 **Routing**: plan path off the existing PRD, ultracode accepted at routing. Four code tasks. T1 and T2 are
 foundations, serial. T3 and T4 depend on T2 only and share no file, so they may run in parallel; the default lane is
 serial (T1 → T2 → T3 → T4), since a worktree costs about 10 GB of `target/`. T5 is the orchestrator's close-out text.
