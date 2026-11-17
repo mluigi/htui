@@ -672,6 +672,18 @@ pub trait WorkerStore: RecorderStore + RelayStore {
         &self,
         id: TargetId,
     ) -> impl Future<Output = Result<Option<TargetBinding>>> + Send;
+    /// `Backend::box_row` (MOD-43 M1 R1b): a picked start reads its machine without creating
+    /// that machine's `local` target, so a refused start writes nothing (P8).
+    fn box_row(&self, id: BoxId) -> impl Future<Output = Result<Option<BoxRow>>> + Send;
+    /// The `local` target bound to box `box_id`, `None` when none is: the read half of
+    /// [`Self::box_target`], which creates nothing (MOD-43 M1 R1b, P8).
+    fn local_target(
+        &self,
+        box_id: BoxId,
+    ) -> impl Future<Output = Result<Option<crate::model::Target>>> + Send;
+    /// `Backend::repo_paths` (MOD-43 M1 R1b): one box's checkouts in one read, for the start's
+    /// no-checkout check (P7).
+    fn repo_paths(&self, box_id: BoxId) -> impl Future<Output = Result<Vec<RepoBoxPath>>> + Send;
 
     // -- MOD-127 M3 D11: the toolbox creates `toolbox_add` makes (`R-AGT-11`). No fence: an
     // entry is created unattached and belongs to no run.
@@ -1392,6 +1404,17 @@ impl WorkerStore for MemStore {
             bound,
             host,
         }))
+    }
+    async fn box_row(&self, id: BoxId) -> Result<Option<BoxRow>> {
+        MemStore::box_row(self, id).await
+    }
+    async fn local_target(&self, box_id: BoxId) -> Result<Option<crate::model::Target>> {
+        Ok(ReadStore::targets(self).await?.into_iter().find(|target| {
+            target.kind == crate::model::TargetKind::Local && target.box_id == Some(box_id)
+        }))
+    }
+    async fn repo_paths(&self, box_id: BoxId) -> Result<Vec<RepoBoxPath>> {
+        MemStore::repo_paths(self, box_id).await
     }
     async fn create_command(&self, new: NewCommand) -> Result<crate::model::Command> {
         WriteStore::create_command(self, new).await

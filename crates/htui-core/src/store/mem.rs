@@ -233,6 +233,9 @@ pub enum MemFault {
     /// [`WriteStore::repos`] (MOD-125 M3 F1): a read a stopped step's resume makes beside its
     /// trees, which must fail before any guard is retaken.
     Repos,
+    /// [`ReadStore::run`] (MOD-43 M1 R1b): a start that answers from what it enqueued makes no
+    /// such read, so a failing one cannot turn a run queued for another box into a refusal.
+    Run,
 }
 
 /// A `step_permission` row with its `owner`, which [`StepPermission`] deliberately omits
@@ -12831,6 +12834,8 @@ impl ReadStore for MemStore {
     // (plan D1). All five are total; only the writers refuse.
 
     async fn run(&self, id: RunId) -> Result<Option<Run>> {
+        #[cfg(feature = "test-support")]
+        self.check_fault(MemFault::Run)?;
         Ok(self.read(|state| state.runs.get(&id).cloned()))
     }
 
