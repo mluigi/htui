@@ -23075,6 +23075,8 @@ async fn a_finished_snapshot_defaults_a_verdict_to_concluded<S: WriteStore>(stor
         plan_scope: None,
         divide: None,
         mcp: Vec::new(),
+        commands: Vec::new(),
+        env: Vec::new(),
     };
     let mut snapshot = run_snapshot();
     snapshot.phases = vec![

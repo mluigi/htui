@@ -1581,6 +1581,8 @@ fn demo_graph_snapshot() -> Value {
                 plan_scope: None,
                 divide: None,
                 mcp: Vec::new(),
+                commands: Vec::new(),
+                env: Vec::new(),
             }
         })
         .collect();

@@ -1802,6 +1802,8 @@ mod tests {
                 allow: Vec::new(),
                 deny: Vec::new(),
             }],
+            commands: Vec::new(),
+            env_presets: Vec::new(),
         });
         stored.phases[0].mcp = vec![McpPick {
             server: 0,

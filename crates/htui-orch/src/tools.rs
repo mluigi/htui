@@ -812,7 +812,14 @@ mod tests {
                 active: true,
             })
             .collect();
-        (SnapshotToolbox { servers }, picks)
+        (
+            SnapshotToolbox {
+                servers,
+                commands: Vec::new(),
+                env_presets: Vec::new(),
+            },
+            picks,
+        )
     }
 
     fn caps(stdio: bool, http: bool) -> DriverCaps {

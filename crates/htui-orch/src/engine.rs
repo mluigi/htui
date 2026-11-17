@@ -12567,6 +12567,8 @@ mod tests {
             plan_scope: None,
             divide: None,
             mcp: Vec::new(),
+            commands: Vec::new(),
+            env: Vec::new(),
         };
         let candidates = vec![
             SnapshotCandidate {
@@ -13505,6 +13507,8 @@ mod tests {
             plan_scope: None,
             divide: None,
             mcp: Vec::new(),
+            commands: Vec::new(),
+            env: Vec::new(),
         }
     }
 
