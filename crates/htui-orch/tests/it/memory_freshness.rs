@@ -9,6 +9,7 @@
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
 use chrono::{DateTime, TimeDelta, TimeZone as _, Utc};
@@ -65,6 +66,8 @@ struct ScriptedProbe {
     checks: StdMutex<Vec<Checked>>,
     heads_read: StdMutex<usize>,
     barrier: Option<Arc<Barrier>>,
+    /// When set, every check raises it: a sweep closing down mid-walk.
+    close_on_check: Option<Arc<AtomicBool>>,
 }
 
 impl ScriptedProbe {
@@ -112,6 +115,9 @@ impl PinProbe for ScriptedProbe {
             .lock()
             .expect("the probe")
             .unwrap_or(PinCheck::Unknown);
+        if let Some(close) = &self.close_on_check {
+            close.store(true, Ordering::SeqCst);
+        }
         let barrier = self.barrier.clone();
         Box::pin(async move {
             if let Some(barrier) = barrier {
@@ -302,9 +308,11 @@ impl World {
         box_id: BoxId,
         now: DateTime<Utc>,
     ) -> SweepReport {
-        sweep_memory(&self.store, &projects(), probe, memo, box_id, now)
-            .await
-            .expect("MemStore never fails the sweep")
+        sweep_memory(&self.store, &projects(), probe, memo, box_id, now, &|| {
+            false
+        })
+        .await
+        .expect("MemStore never fails the sweep")
     }
 
     /// `entry` as the store holds it now.
@@ -778,6 +786,103 @@ async fn a_missing_commit_flags_only_on_the_pins_box() {
     assert_eq!(
         world.state(&entry).await,
         (MemoryState::Suspect, Some(SuspectReason::Pin))
+    );
+}
+
+/// D5 precedence (F2, review L1): an entry the database facts would flag for its usage is still
+/// checked against git, so a stale pin is recorded as `Pin`, which outranks `Usage`.
+#[tokio::test]
+async fn a_demoted_entry_with_a_stale_pin_is_flagged_for_its_pin() {
+    let mut world = World::new().await;
+    let entry = world.run_entry("Demoted", Some(&["src/a.rs"]), &[]).await;
+    world.demote_and_finish(&[&entry]).await;
+    assert_eq!(world.head(&entry).await.usage.failed, 5, "the run tallied");
+    let probe = ScriptedProbe::new(world.repo, HEAD_1, PinCheck::Changed);
+
+    let report = world
+        .sweep(&probe, &mut PinMemo::new(), ids::BOX, t0())
+        .await;
+    assert_eq!((report.flagged, report.checks), (1, 1));
+    assert_eq!(
+        world.state(&entry).await,
+        (MemoryState::Suspect, Some(SuspectReason::Pin))
+    );
+}
+
+/// F2 (review L6): a store error in one project does not end the sweep: the next project is
+/// still walked, and the first error is answered at the end. (`htui` is listed twice, and the
+/// sweep runs on a box the store does not hold, so each pass's write fails.)
+#[tokio::test]
+async fn a_store_error_in_one_project_still_sweeps_the_next() {
+    let world = World::new().await;
+    world.run_entry("Changed", Some(&["src/a.rs"]), &[]).await;
+    world.finish().await;
+    let probe = ScriptedProbe::new(world.repo, HEAD_1, PinCheck::Changed);
+    let twice = [projects(), projects()].concat();
+
+    let swept = sweep_memory(
+        &world.store,
+        &twice,
+        &probe,
+        &mut PinMemo::new(),
+        BoxId::new(),
+        t0(),
+        &|| false,
+    )
+    .await;
+    assert!(
+        matches!(&swept, Err(htui_core::store::StoreError::Constraint(_))),
+        "{swept:?}"
+    );
+    assert_eq!(probe.checks().len(), 2, "the second pass still ran");
+}
+
+/// F2 (review L5): a sweep whose walks are closed stops between projects and between entries:
+/// closed before it starts, it reads and writes nothing; closed during its first entry, it
+/// writes that one and stops.
+#[tokio::test]
+async fn a_closed_sweep_stops_early() {
+    let world = World::new().await;
+    let first = world.run_entry("First", Some(&["src/a.rs"]), &[]).await;
+    let second = world.run_entry("Second", Some(&["src/b.rs"]), &[]).await;
+    world.finish().await;
+    let probe = ScriptedProbe::new(world.repo, HEAD_1, PinCheck::Changed);
+
+    let report = sweep_memory(
+        &world.store,
+        &projects(),
+        &probe,
+        &mut PinMemo::new(),
+        ids::BOX,
+        t0(),
+        &|| true,
+    )
+    .await
+    .expect("MemStore never fails the sweep");
+    assert_eq!(report, SweepReport::default());
+    assert!(probe.checks().is_empty(), "nothing was read");
+
+    let close = Arc::new(AtomicBool::new(false));
+    let closing = ScriptedProbe {
+        close_on_check: Some(Arc::clone(&close)),
+        ..ScriptedProbe::new(world.repo, HEAD_1, PinCheck::Changed)
+    };
+    let report = sweep_memory(
+        &world.store,
+        &projects(),
+        &closing,
+        &mut PinMemo::new(),
+        ids::BOX,
+        t0(),
+        &|| close.load(Ordering::SeqCst),
+    )
+    .await
+    .expect("MemStore never fails the sweep");
+    assert_eq!((report.flagged, report.checks), (1, 1), "{report:?}");
+    let states = [world.state(&first).await.0, world.state(&second).await.0];
+    assert!(
+        states.contains(&MemoryState::Suspect) && states.contains(&MemoryState::Active),
+        "one written, one left: {states:?}"
     );
 }
 

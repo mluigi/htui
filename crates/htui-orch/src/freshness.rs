@@ -3,7 +3,7 @@
 //! [`sweep_memory`] reads each project's active and suspect entries and the current version of
 //! every requirement their stamps name, asks the pure judge ([`htui_core::freshness::judge`]) on
 //! those database facts first, and touches git only for an active, pinned entry the facts left
-//! alone: the pin's repo head comes from a [`PinProbe`], and a [`PinMemo`] skips the diff when the
+//! alone or doubted only for its usage (a stale pin outranks usage): the pin's repo head comes from a [`PinProbe`], and a [`PinMemo`] skips the diff when the
 //! head is the one an earlier sweep already found unchanged. Then it flags or retires, each write
 //! compare-and-set: a [`MemoryUpdate::Diverged`] or a refusal means another box or a person moved
 //! first, and is counted and skipped, so two boxes sweeping one project is harmless.
@@ -21,9 +21,11 @@ use chrono::{DateTime, TimeDelta, Utc};
 use htui_core::freshness::{PinVerdict, Verdict, judge};
 use htui_core::model::{
     BoxId, MemoryEntry, MemoryEntryId, MemoryPin, MemoryState, MemoryUpdate, ProjectId, RepoId,
-    RequirementId,
+    RequirementId, SuspectReason,
 };
-use htui_core::store::{MEMORY_ENTRY_NOT_ACTIVE, MEMORY_NOT_AUTO_RETIRABLE, StoreError};
+use htui_core::store::{
+    MEMORY_ENTRY_NOT_ACTIVE, MEMORY_ENTRY_TRUSTED, MEMORY_NOT_AUTO_RETIRABLE, StoreError,
+};
 
 use crate::isolate::git::{self, Cli};
 use crate::target::bundle::is_full_hash;
@@ -189,7 +191,7 @@ pub struct SweepReport {
     /// Writes that found another version: someone moved first.
     pub diverged: usize,
     /// Writes the store refused as no longer applicable (`memory_entry_not_active`,
-    /// `memory_not_auto_retirable`).
+    /// `memory_entry_trusted`, `memory_not_auto_retirable`, or an entry no longer found).
     pub refused: usize,
     /// Git diffs it ran ([`PinProbe::check`] calls).
     pub checks: usize,
@@ -199,13 +201,19 @@ pub struct SweepReport {
 ///
 /// Per project: the active and suspect entries, then one `requirement_versions` over every stamp.
 /// [`judge`] runs on those facts with the pin [`PinVerdict::Unknown`] first; only an active entry
-/// it keeps whose pin names a repo is checked against git, and only when `memo` has not already
-/// found it unchanged at the repo's current head. A pinned commit [`PinCheck::Missing`] is stale
-/// only on the pin's own box; elsewhere it is unknown (Q2). Each verdict is written
-/// compare-and-set under `box_id`; a divergence or one of the two refusals is counted and skipped.
+/// it keeps, or flags for its usage (a stale pin outranks usage, D5), whose pin names a repo is
+/// checked against git, and only when `memo` has not already found it unchanged at the repo's
+/// current head. A pinned commit [`PinCheck::Missing`] is stale only on the pin's own box;
+/// elsewhere it is unknown (Q2). Each verdict is written compare-and-set under `box_id`; a
+/// divergence, a refusal (`memory_entry_not_active`, `memory_entry_trusted`,
+/// `memory_not_auto_retirable`) or an entry no longer found is counted and skipped.
+///
+/// `closed` is asked before each project and each entry: once it answers `true` (the box is
+/// shutting down) the sweep stops and answers what it did so far.
 ///
 /// # Errors
-/// A store failure other than those two refusals; the sweep stops there.
+/// The first other store failure. It ends that project's walk only: the sweep goes on to the
+/// next project and answers the error at the end.
 pub async fn sweep_memory<S: htui_core::store::WorkerStore>(
     store: &S,
     projects: &[ProjectSweep],
@@ -213,11 +221,66 @@ pub async fn sweep_memory<S: htui_core::store::WorkerStore>(
     memo: &mut PinMemo,
     box_id: BoxId,
     now: DateTime<Utc>,
+    closed: &(dyn Fn() -> bool + Sync),
 ) -> Result<SweepReport, StoreError> {
-    let mut report = SweepReport::default();
-    let mut seen: BTreeSet<(MemoryEntryId, i32)> = BTreeSet::new();
-    let mut heads: BTreeMap<RepoId, Option<String>> = BTreeMap::new();
+    let mut walk = SweepWalk {
+        probe,
+        box_id,
+        now,
+        closed,
+        report: SweepReport::default(),
+        seen: BTreeSet::new(),
+        heads: BTreeMap::new(),
+    };
+    let mut first_error = None;
+    let mut whole = true;
     for sweep in projects {
+        if closed() {
+            whole = false;
+            break;
+        }
+        match walk.project(store, sweep, memo).await {
+            Ok(true) => {}
+            Ok(false) => {
+                whole = false;
+                break;
+            }
+            Err(err) => {
+                tracing::warn!(project = %sweep.project, %err, "the memory sweep skipped the rest of a project");
+                whole = false;
+                first_error.get_or_insert(err);
+            }
+        }
+    }
+    // Only a whole walk saw every entry, so only it may forget the ones it did not see.
+    if whole {
+        memo.0.retain(|key, _| walk.seen.contains(key));
+    }
+    match first_error {
+        Some(err) => Err(err),
+        None => Ok(walk.report),
+    }
+}
+
+/// One [`sweep_memory`]'s state across its projects.
+struct SweepWalk<'a> {
+    probe: &'a dyn PinProbe,
+    box_id: BoxId,
+    now: DateTime<Utc>,
+    closed: &'a (dyn Fn() -> bool + Sync),
+    report: SweepReport,
+    seen: BTreeSet<(MemoryEntryId, i32)>,
+    heads: BTreeMap<RepoId, Option<String>>,
+}
+
+impl SweepWalk<'_> {
+    /// One project's walk; `Ok(false)` when it stopped because the sweep was closed.
+    async fn project<S: htui_core::store::WorkerStore>(
+        &mut self,
+        store: &S,
+        sweep: &ProjectSweep,
+        memo: &mut PinMemo,
+    ) -> Result<bool, StoreError> {
         let Some(entries) = htui_core::store::WorkerStore::memory_entries(
             store,
             sweep.project,
@@ -225,7 +288,7 @@ pub async fn sweep_memory<S: htui_core::store::WorkerStore>(
         )
         .await?
         else {
-            continue;
+            return Ok(true);
         };
         let stamped: Vec<RequirementId> = entries
             .iter()
@@ -240,15 +303,18 @@ pub async fn sweep_memory<S: htui_core::store::WorkerStore>(
             htui_core::store::WorkerStore::requirement_versions(store, &stamped).await?
         };
         for entry in &entries {
-            seen.insert((entry.id, entry.version));
+            if (self.closed)() {
+                return Ok(false);
+            }
+            self.seen.insert((entry.id, entry.version));
             let mut verdict = judge(
                 entry,
                 &current,
                 PinVerdict::Unknown,
                 sweep.retire_after,
-                now,
+                self.now,
             );
-            if verdict == Verdict::Keep
+            if matches!(verdict, Verdict::Keep | Verdict::Flag(SuspectReason::Usage))
                 && entry.state == MemoryState::Active
                 && let Some(pin) = &entry.freshness.pin
                 && let Some(repo) = pin.repo_id
@@ -257,29 +323,28 @@ pub async fn sweep_memory<S: htui_core::store::WorkerStore>(
                     entry,
                     pin,
                     repo,
-                    probe,
+                    self.probe,
                     memo,
-                    &mut heads,
-                    box_id,
-                    &mut report,
+                    &mut self.heads,
+                    self.box_id,
+                    &mut self.report,
                 )
                 .await;
-                verdict = judge(entry, &current, pin_verdict, sweep.retire_after, now);
+                verdict = judge(entry, &current, pin_verdict, sweep.retire_after, self.now);
             }
             write(
                 store,
                 entry,
                 verdict,
                 sweep.retire_after,
-                box_id,
-                now,
-                &mut report,
+                self.box_id,
+                self.now,
+                &mut self.report,
             )
             .await?;
         }
+        Ok(true)
     }
-    memo.0.retain(|key, _| seen.contains(key));
-    Ok(report)
 }
 
 /// D7: what git says of `entry`'s `pin` on `repo`, through `memo` and the sweep's `heads`.
@@ -364,10 +429,13 @@ async fn write<S: htui_core::store::WorkerStore>(
         Ok(MemoryUpdate::Updated(_)) => report.flagged += 1,
         Ok(MemoryUpdate::Diverged { .. }) => report.diverged += 1,
         Err(StoreError::Constraint(code))
-            if code == MEMORY_ENTRY_NOT_ACTIVE || code == MEMORY_NOT_AUTO_RETIRABLE =>
+            if code == MEMORY_ENTRY_NOT_ACTIVE
+                || code == MEMORY_ENTRY_TRUSTED
+                || code == MEMORY_NOT_AUTO_RETIRABLE =>
         {
             report.refused += 1;
         }
+        Err(StoreError::NotFound { .. }) => report.refused += 1,
         Err(err) => return Err(err),
     }
     Ok(())
