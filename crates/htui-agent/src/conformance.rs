@@ -920,6 +920,12 @@ impl<S: WriteStore> WriteStore for UsageSpy<'_, S> {
     async fn delete_target(&self, id: htui_core::model::TargetId) -> StoreResult<()> {
         self.inner.delete_target(id).await
     }
+    async fn box_target(&self, box_id: BoxId) -> StoreResult<htui_core::model::Target> {
+        self.inner.box_target(box_id).await
+    }
+    async fn box_choices(&self, item: ItemId) -> StoreResult<htui_core::model::BoxChoices> {
+        self.inner.box_choices(item).await
+    }
     async fn set_agent_box_quota(
         &self,
         agent_id: AgentId,

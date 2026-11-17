@@ -235,6 +235,9 @@ impl htui_core::store::WorkerStore for PgStore {
     ) -> Result<Claim> {
         WriteStore::claim_run(self, run, box_id, owner, at, ttl).await
     }
+    async fn box_target(&self, box_id: BoxId) -> Result<htui_core::model::Target> {
+        WriteStore::box_target(self, box_id).await
+    }
     async fn refresh_lease(&self, run: RunId, owner: Uuid, ttl: TimeDelta) -> Result<bool> {
         WriteStore::refresh_lease(self, run, owner, ttl).await
     }
@@ -915,6 +918,9 @@ impl htui_core::store::WorkerStore for Writer {
         ttl: TimeDelta,
     ) -> Result<Claim> {
         WriteStore::claim_run(self, run, box_id, owner, at, ttl).await
+    }
+    async fn box_target(&self, box_id: BoxId) -> Result<htui_core::model::Target> {
+        WriteStore::box_target(self, box_id).await
     }
     async fn refresh_lease(&self, run: RunId, owner: Uuid, ttl: TimeDelta) -> Result<bool> {
         WriteStore::refresh_lease(self, run, owner, ttl).await

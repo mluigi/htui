@@ -56,8 +56,9 @@ use htui_core::model::{
 };
 use htui_core::model::{ArtifactLinkId, DocumentId};
 use htui_core::model::{
-    AttachedBox, BoxKind, DEFAULT_TARGET_KEY, DefaultTarget, NewChildBox, NewTarget, Target,
-    TargetEdit, TargetId, TargetKind, TargetSource, locator_refusal, target_name_refusal,
+    AttachedBox, BoxChoice, BoxChoices, BoxKind, DEFAULT_TARGET_KEY, DefaultTarget, NewChildBox,
+    NewTarget, Target, TargetEdit, TargetId, TargetKind, TargetSource, box_target_names,
+    locator_refusal, target_name_refusal,
 };
 use htui_core::model::{
     COLLECT_KEY, CollectConsent, CollectSettle, CollectState, NewRunCollect, PREPARE_KEY,
@@ -92,10 +93,10 @@ use htui_core::store::traits::{
 };
 use htui_core::store::traits::{
     DEFAULT_TARGET_CLEAR_NEEDS_A_TOKEN, TARGET_USER_DEFAULT, box_bound_to_other_target,
-    box_hostname_is_blank, box_not_a_child_of, child_box_needs_a_machine, has_nul,
-    target_bound_elsewhere, target_built_in, target_has_runs, target_in_use, target_name_taken,
-    target_retired, target_takes_no_container, target_user_graph, target_user_item,
-    target_user_project,
+    box_hostname_is_blank, box_not_a_child_of, box_target_refused, child_box_needs_a_machine,
+    has_nul, target_bound_elsewhere, target_built_in, target_has_runs, target_in_use,
+    target_name_taken, target_retired, target_takes_no_container, target_user_graph,
+    target_user_item, target_user_project,
 };
 use htui_core::store::traits::{
     document_already_pinned, document_outside_reach, document_ref_label,
@@ -2166,6 +2167,31 @@ async fn lock_target(conn: &mut PgConnection, id: TargetId) -> Result<Target> {
         entity: "target",
         id: id.to_string(),
     })
+}
+
+/// MOD-43 M1 (P2): the `local` target bound to `box_id`, if there is one.
+async fn bound_local_target(conn: &mut PgConnection, box_id: BoxId) -> Result<Option<Target>> {
+    sqlx::query_as!(
+        Target,
+        r#"
+            SELECT id          AS "id: TargetId",
+                   name,
+                   kind        AS "kind: TargetKind",
+                   locator,
+                   box_id      AS "box_id: BoxId",
+                   probed_at,
+                   probe_error,
+                   retired_at,
+                   created_at,
+                   updated_at
+              FROM target
+             WHERE kind = 'local' AND box_id = $1
+            "#,
+        box_id.as_uuid(),
+    )
+    .fetch_optional(conn)
+    .await
+    .map_err(map_sqlx)
 }
 
 /// MOD-130 M1 T2 (blueprint B7): a whole `box` row locked `FOR UPDATE` for the rest of `conn`'s
@@ -4597,6 +4623,120 @@ impl WriteStore for PgStore {
             .map_err(map_sqlx)?;
         tx.commit().await.map_err(map_sqlx)?;
         Ok(())
+    }
+
+    /// MOD-43 M1 (P2): one transaction. The box is read `FOR NO KEY UPDATE` (`FOR SHARE` would
+    /// let two first asks both pass the name read, and one fail on `uq_target_name`), so two first
+    /// asks are serialised; the row is inserted `ON CONFLICT (box_id) WHERE kind = 'local' DO
+    /// NOTHING` and read back.
+    async fn box_target(&self, box_id: BoxId) -> Result<Target> {
+        let mut tx = self.pool.begin().await.map_err(map_sqlx)?;
+        let machine = sqlx::query!(
+            r#"
+            SELECT hostname, kind AS "kind: BoxKind"
+              FROM box WHERE id = $1 AND user_id = $2
+               FOR NO KEY UPDATE
+            "#,
+            box_id.as_uuid(),
+            self.this_user().as_uuid(),
+        )
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_sqlx)?;
+        let Some(machine) = machine else {
+            return Err(StoreError::NotFound {
+                entity: "box",
+                id: box_id.to_string(),
+            });
+        };
+        if machine.kind == BoxKind::Container {
+            return Err(StoreError::Constraint(box_target_refused(
+                &machine.hostname,
+            )));
+        }
+        if let Some(bound) = bound_local_target(&mut tx, box_id).await? {
+            return Ok(bound);
+        }
+        let [plain, suffixed] = box_target_names(&machine.hostname, box_id);
+        let name = if target_name_held(&mut tx, &plain, None).await? {
+            suffixed
+        } else {
+            plain
+        };
+        let id = TargetId::new();
+        sqlx::query!(
+            r#"
+            INSERT INTO target (id, name, kind, box_id)
+            VALUES ($1, $2, 'local', $3)
+            ON CONFLICT (box_id) WHERE kind = 'local' DO NOTHING
+            "#,
+            id.as_uuid(),
+            name,
+            box_id.as_uuid(),
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(|err| target_write_refused(err, id, Some(&name)))?;
+        let bound = bound_local_target(&mut tx, box_id)
+            .await?
+            .ok_or_else(|| StoreError::Backend(format!("box {box_id}'s local target is gone")))?;
+        tx.commit().await.map_err(map_sqlx)?;
+        Ok(bound)
+    }
+
+    /// MOD-43 M1 (P4): one repeatable-read snapshot. The machines with their missing tags
+    /// (`missing_tags`' predicate and `COLLATE "C"` order, per box in an `ARRAY` subquery), then
+    /// `clock_timestamp()` and the item's existence: read after the rows, `at` is not before any
+    /// `last_seen_at` the snapshot shows.
+    async fn box_choices(&self, item: ItemId) -> Result<BoxChoices> {
+        let mut tx = begin_repeatable_read(&self.pool).await?;
+        let rows = sqlx::query!(
+            r#"
+            SELECT b.id AS "box_id: BoxId", b.hostname, b.settings, b.last_seen_at,
+                   ARRAY(SELECT DISTINCT t COLLATE "C"
+                           FROM UNNEST(i.required_tags) t
+                          WHERE t <> ALL (b.probed_tags || b.declared_tags)
+                          ORDER BY 1) AS "missing!"
+              FROM box b CROSS JOIN item i
+             WHERE i.id = $1 AND b.user_id = $2 AND b.kind = 'machine'
+             ORDER BY b.hostname COLLATE "C", b.id
+            "#,
+            item.as_uuid(),
+            self.this_user().as_uuid(),
+        )
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(map_sqlx)?;
+        let head = sqlx::query!(
+            r#"
+            SELECT clock_timestamp() AS "at!",
+                   EXISTS (SELECT 1 FROM item WHERE id = $1) AS "known!"
+            "#,
+            item.as_uuid(),
+        )
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(map_sqlx)?;
+        tx.commit().await.map_err(map_sqlx)?;
+        if !head.known {
+            return Err(StoreError::NotFound {
+                entity: "item",
+                id: item.to_string(),
+            });
+        }
+        Ok(BoxChoices {
+            at: head.at,
+            boxes: rows
+                .into_iter()
+                .map(|row| BoxChoice {
+                    box_id: row.box_id,
+                    hostname: row.hostname,
+                    executor: Executor::of(&row.settings),
+                    last_seen_at: row.last_seen_at,
+                    missing: row.missing,
+                })
+                .collect(),
+        })
     }
 
     /// MOD-130 M1 T2 (P4, P5, blueprint B7, B10): one transaction. The target row is locked

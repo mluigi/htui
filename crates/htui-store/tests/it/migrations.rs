@@ -149,7 +149,7 @@ async fn migrations_apply_on_a_clean_database() {
         applied,
         vec![
             1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24,
-            25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45
+            25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46
         ],
         "0001_init.sql, MOD-2 milestone 5's 0002_agent_probe.sql, MOD-4 milestone 1's \
          0003_orchestration.sql, MOD-4 milestone 4's 0004_max_agents_per_run_default.sql, \
@@ -170,8 +170,8 @@ async fn migrations_apply_on_a_clean_database() {
          0037_stopped_run_index.sql, MOD-159 M1's 0038_indexer_lease.sql, MOD-133 M1's \
          0039_integration.sql, MOD-130 M1's 0040_execution_targets.sql, MOD-127 M1's \
          0041_toolbox_binding.sql, MOD-127 M2's 0042_mcp_server.sql, MOD-132 M2's \
-         0043_run_collect.sql, MOD-127 M3's 0044_command_env_preset.sql and MOD-132 M3's \
-         0045_run_collect_local_tip.sql, in ordinal order"
+         0043_run_collect.sql, MOD-127 M3's 0044_command_env_preset.sql, MOD-132 M3's \
+         0045_run_collect_local_tip.sql and MOD-43 M1's 0046_box_local_target.sql, in ordinal order"
     );
 
     let present: BTreeSet<String> = sqlx::query_scalar(
@@ -4618,8 +4618,8 @@ async fn connect_reports_pending_on_a_bare_database() {
 
     assert_eq!(
         db.migrations_at_connect,
-        MigrationState::Pending(45),
-        "forty-five embedded migrations, none applied (through MOD-132 M3's 0045_run_collect_local_tip.sql)"
+        MigrationState::Pending(46),
+        "forty-six embedded migrations, none applied (through MOD-43 M1's 0046_box_local_target.sql)"
     );
 
     db.drop_db().await;
@@ -4719,8 +4719,8 @@ async fn a_headless_connect_never_migrates() {
     };
     assert_eq!(
         db.migrations_at_connect,
-        MigrationState::Pending(45),
-        "forty-five embedded migrations, through MOD-132 M3's 0045_run_collect_local_tip.sql"
+        MigrationState::Pending(46),
+        "forty-six embedded migrations, through MOD-43 M1's 0046_box_local_target.sql"
     );
 
     let refused = PgStore::connect_headless(&db.url, &db.identity, HEADLESS_WAIT, PoolSize::TUI)
@@ -4728,8 +4728,8 @@ async fn a_headless_connect_never_migrates() {
         .expect_err("a pending schema is refused");
     assert_eq!(
         refused,
-        HeadlessError::MigrationsPending(45),
-        "every one of the forty-five, through MOD-132 M3's 0045_run_collect_local_tip.sql, is pending"
+        HeadlessError::MigrationsPending(46),
+        "every one of the forty-six, through MOD-43 M1's 0046_box_local_target.sql, is pending"
     );
     assert_eq!(
         common::count(&db.pool, "_sqlx_migrations").await,
@@ -4751,8 +4751,8 @@ async fn a_headless_connect_never_migrates() {
         .expect_err("no migrations table is every migration pending");
     assert_eq!(
         refused,
-        HeadlessError::MigrationsPending(45),
-        "every one of the forty-five, through MOD-132 M3's 0045_run_collect_local_tip.sql, is pending"
+        HeadlessError::MigrationsPending(46),
+        "every one of the forty-six, through MOD-43 M1's 0046_box_local_target.sql, is pending"
     );
     let absent: bool = sqlx::query_scalar("SELECT to_regclass('_sqlx_migrations') IS NULL")
         .fetch_one(&db.pool)
@@ -4903,8 +4903,8 @@ async fn applying_migrations_raises_the_target_and_never_lowers_it() {
 
     assert_eq!(
         common::count(&db.pool, "_sqlx_migrations").await,
-        45,
-        "the later applies migrate nothing: the forty-five embedded migrations (through MOD-132 M3's 0045_run_collect_local_tip.sql) are applied once"
+        46,
+        "the later applies migrate nothing: the forty-six embedded migrations (through MOD-43 M1's 0046_box_local_target.sql) are applied once"
     );
 
     db.drop_db().await;
@@ -10642,6 +10642,120 @@ async fn migration_0045_adds_run_collect_local_tip() {
     }
     set(LOCAL).await.expect("a hash passes");
     assert_eq!(local_tip().await.as_deref(), Some(LOCAL));
+
+    db.drop_db().await;
+}
+
+/// MOD-43 M1 (P1, P3): `0046_box_local_target.sql` over a v45 schema holding the seeded `local`
+/// row. A `local` row may be bound to a machine, one per box and one unbound
+/// (`uq_target_local_box`); a bound one still carries no locator (`chk_target_local_shape`); and
+/// `run.target_source` takes `picked`.
+#[tokio::test]
+async fn migration_0046_lets_each_box_hold_one_local_target() {
+    let Some(db) = common::bare_db().await else {
+        return;
+    };
+    MIGRATOR
+        .run_to(45, &db.pool)
+        .await
+        .expect("apply 0001 through 0045");
+    let pool = &db.pool;
+    let user = insert_user(pool, "mod43m1").await;
+    let (project, _) = plant_project_kind(pool, user, "picked").await;
+    let box_id = insert_box(pool, user).await;
+    let run = insert_run(pool, project, "graph", "done", box_id, user).await;
+
+    MIGRATOR.run_to(46, pool).await.expect("apply 0046");
+
+    let seeded: (uuid::Uuid, Option<uuid::Uuid>) =
+        sqlx::query_as("SELECT id, box_id FROM target WHERE kind = 'local'")
+            .fetch_one(pool)
+            .await
+            .expect("the seeded local target survives");
+    assert_eq!(
+        seeded,
+        (htui_core::seed::LOCAL_TARGET_ID.0, None),
+        "the seeded row stays the one unbound local target"
+    );
+    let insert_local = async |name: &str, bound: Option<uuid::Uuid>, locator: serde_json::Value| {
+        sqlx::query("INSERT INTO target (name, kind, box_id, locator) VALUES ($1, 'local', $2, $3)")
+            .bind(name)
+            .bind(bound)
+            .bind(locator)
+            .execute(pool)
+            .await
+    };
+    let refused = |result: Result<sqlx::postgres::PgQueryResult, sqlx::Error>,
+                   state: &str,
+                   constraint: &str,
+                   what: &str| {
+        let err = result.expect_err(what);
+        assert_eq!(
+            refusal_of(&err),
+            (state.to_owned(), constraint.to_owned()),
+            "{what} is refused by {constraint} ({state})"
+        );
+    };
+
+    insert_local("bound", Some(box_id), json!({}))
+        .await
+        .expect("a local row bound to a machine inserts");
+    refused(
+        insert_local("bound again", Some(box_id), json!({})).await,
+        "23505",
+        "uq_target_local_box",
+        "a second local row for the same box",
+    );
+    refused(
+        insert_local("unbound again", None, json!({})).await,
+        "23505",
+        "uq_target_local_box",
+        "a second unbound local row",
+    );
+    let other_box = insert_box(pool, user).await;
+    refused(
+        insert_local("with a locator", Some(other_box), json!({"context": "c"})).await,
+        "23514",
+        "chk_target_local_shape",
+        "a bound local row with a locator",
+    );
+
+    let set_source = async |source: &str| {
+        sqlx::query("UPDATE run SET target_id = $2, target_source = $3 WHERE id = $1")
+            .bind(run)
+            .bind(htui_core::seed::LOCAL_TARGET_ID.0)
+            .bind(source)
+            .execute(pool)
+            .await
+    };
+    set_source("picked")
+        .await
+        .expect("run.target_source = 'picked' inserts");
+    refused(
+        set_source("bogus").await,
+        "23514",
+        "chk_run_target_source",
+        "an unknown target source",
+    );
+
+    let index: String =
+        sqlx::query_scalar("SELECT pg_get_indexdef('uq_target_local_box'::regclass)")
+            .fetch_one(pool)
+            .await
+            .expect("read uq_target_local_box");
+    assert_eq!(
+        index,
+        "CREATE UNIQUE INDEX uq_target_local_box ON public.target USING btree (box_id) \
+         NULLS NOT DISTINCT WHERE (kind = 'local'::text)"
+    );
+    let old: Option<String> = sqlx::query_scalar("SELECT to_regclass('uq_target_one_local')::text")
+        .fetch_one(pool)
+        .await
+        .expect("look for uq_target_one_local");
+    assert_eq!(
+        old, None,
+        "uq_target_local_box replaces uq_target_one_local"
+    );
 
     db.drop_db().await;
 }

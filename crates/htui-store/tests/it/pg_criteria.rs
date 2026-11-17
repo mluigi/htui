@@ -16088,3 +16088,112 @@ async fn worker_scope_project_answers_as_the_read_store() {
     );
     db.drop_db().await;
 }
+
+/// MOD-43 M1 (P2, P4): a second registered machine gets its own `local` row from `box_target`,
+/// under its hostname suffixed with the first 8 hex of its id when a docker target already
+/// holds the hostname, and the same row on a later ask; `box_choices` lists it with the executor
+/// `edit_box` set. The Memory half is `mem.rs`'s
+/// `box_target_and_box_choices_see_a_second_machine_in_memory`.
+#[tokio::test(flavor = "multi_thread")]
+async fn box_target_and_box_choices_see_another_machine() {
+    let Some(db) = common::demo_db().await else {
+        return;
+    };
+    let (b, _root) = second_box(&db).await;
+    let other = b.this_box();
+    let row = db
+        .store
+        .boxes()
+        .await
+        .expect("A lists the boxes")
+        .into_iter()
+        .find(|record| record.row.id == other)
+        .expect("B's box is one of this user's")
+        .row;
+    db.store
+        .create_target(NewTarget {
+            id: TargetId::new(),
+            name: row.hostname.chars().take(64).collect(),
+            kind: TargetKind::Docker,
+            locator: serde_json::json!({}),
+        })
+        .await
+        .expect("a docker target named like B's hostname");
+
+    let bound = db
+        .store
+        .box_target(other)
+        .await
+        .expect("A asks for B's local target");
+    let hex = other.as_uuid().simple().to_string();
+    let host: String = row.hostname.chars().take(53).collect();
+    assert_eq!(
+        (bound.kind, bound.box_id, bound.name.clone()),
+        (
+            TargetKind::Local,
+            Some(other),
+            format!("{host} ({})", &hex[..8])
+        ),
+        "B's own local row, its taken hostname suffixed with its id"
+    );
+    assert_eq!(
+        b.box_target(other).await.expect("B asks for it too"),
+        bound,
+        "the same row on a later ask, from either box"
+    );
+    let here = db
+        .store
+        .box_target(db.store.this_box())
+        .await
+        .expect("A's own local target");
+    assert_ne!(here.id, bound.id, "one row per machine");
+    let locals: i64 = sqlx::query_scalar("SELECT count(*) FROM target WHERE kind = 'local'")
+        .fetch_one(&db.pool)
+        .await
+        .expect("count the local targets");
+    assert_eq!(locals, 3, "the seeded row, A's and B's");
+
+    let edited = db
+        .store
+        .edit_box(
+            other,
+            row.edit_version,
+            htui_core::model::BoxEdit {
+                executor: Some(htui_core::model::Executor::Worker),
+                ..htui_core::model::BoxEdit::default()
+            },
+        )
+        .await
+        .expect("set B's executor");
+    assert!(matches!(edited, CasOutcome::Applied(_)), "{edited:?}");
+    let choices = db
+        .store
+        .box_choices(ids::HTUI_ANA_2)
+        .await
+        .expect("the box choices");
+    let listed: Vec<_> = choices
+        .boxes
+        .iter()
+        .map(|choice| (choice.box_id, choice.executor.clone()))
+        .collect();
+    assert!(
+        listed.contains(&(other, htui_core::model::Executor::Worker))
+            && listed.contains(&(db.store.this_box(), htui_core::model::Executor::Tui)),
+        "both machines, B with the executor edit_box set, got {listed:?}"
+    );
+    assert!(
+        choices
+            .boxes
+            .windows(2)
+            .all(|pair| pair[0].hostname.as_bytes() <= pair[1].hostname.as_bytes()),
+        "by hostname bytes"
+    );
+    assert!(
+        choices
+            .boxes
+            .iter()
+            .all(|choice| choices.at >= choice.last_seen_at),
+        "at is the database clock, not before any last_seen_at"
+    );
+    db.drop_db().await;
+}

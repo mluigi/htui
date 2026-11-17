@@ -642,6 +642,20 @@ impl WriteStore for Writer {
         }
     }
 
+    async fn box_target(&self, box_id: BoxId) -> Result<htui_core::model::Target> {
+        match self {
+            Self::Memory(store) => store.box_target(box_id).await,
+            Self::Online(pg) => pg.box_target(box_id).await,
+        }
+    }
+
+    async fn box_choices(&self, item: ItemId) -> Result<htui_core::model::BoxChoices> {
+        match self {
+            Self::Memory(store) => store.box_choices(item).await,
+            Self::Online(pg) => pg.box_choices(item).await,
+        }
+    }
+
     async fn start_chat_run(&self, chat: &ChatRunSpec) -> Result<()> {
         match self {
             Self::Memory(store) => store.start_chat_run(chat).await,

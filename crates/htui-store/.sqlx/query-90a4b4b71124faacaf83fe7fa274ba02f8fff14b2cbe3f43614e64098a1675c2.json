@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            INSERT INTO target (id, name, kind, box_id)\n            VALUES ($1, $2, 'local', $3)\n            ON CONFLICT (box_id) WHERE kind = 'local' DO NOTHING\n            ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "90a4b4b71124faacaf83fe7fa274ba02f8fff14b2cbe3f43614e64098a1675c2"
+}
