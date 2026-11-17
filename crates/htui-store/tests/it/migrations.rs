@@ -1265,8 +1265,10 @@ const MOD130_COLUMN_COMMENTS: &[(&str, &str, &str)] = &[
     (
         "target",
         "box_id",
-        "MOD-130 M1 (D2, P4): the box the target runs on once bound; NULL on the local \
-         target, which means the box that starts the run, and on a target not yet bound.",
+        "MOD-130 M1 (D2, P4), MOD-43 M1 (D1, P1): the box the target runs on once bound; \
+         NULL on a target not yet bound and on the seeded local target, which means the box \
+         that starts the run. A local row bound to a machine is that machine's worktree, driven \
+         by its own executor; one per machine (uq_target_local_box).",
     ),
     (
         "target",
@@ -1318,9 +1320,9 @@ const MOD130_COLUMN_COMMENTS: &[(&str, &str, &str)] = &[
     (
         "run",
         "target_source",
-        "MOD-130 M1 (D7): the level that named run.target_id: item, workflow, project, \
-         workspace, settings or default (no level and no Settings default: the local \
-         target).",
+        "MOD-130 M1 (D7), MOD-43 M1 (P3): the level that named run.target_id: item, \
+         workflow, project, workspace, settings or default (no level and no Settings default: \
+         the local target), or picked (the person chose the box for this run).",
     ),
 ];
 
