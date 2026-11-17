@@ -19,8 +19,6 @@
 //! still the only source of what a save writes.
 
 use chrono::{DateTime, Utc};
-use htui_core::model::McpServer;
-use htui_core::model::mcp::{McpCandidate, resolve_mcp};
 use htui_core::model::skill::resolve;
 use htui_core::model::skill_glob::{SkillGlobs, canonical_globs, split_list};
 use htui_core::model::skill_import::prefill_from_source;
@@ -29,6 +27,7 @@ use htui_core::model::{
     Activation, Attachment, Binding, BindingChange, BindingKey, BindingKind, BindingLevel,
     BindingRef, ItemKindId, PhaseId, ProjectId, SkillGlob, WorkspaceId,
 };
+use htui_core::model::{Command, EnvPreset, McpServer, resolve_most_specific};
 use htui_core::store::{
     glob_names_unknown_repo, global_glob_names_a_repo, workspace_glob_names_a_repo,
 };
@@ -86,12 +85,42 @@ const BAD_PIN: &str = "pin is `latest` or a version number";
 /// A position the form cannot read.
 const BAD_POSITION: &str = "position is a whole number, 0 or more";
 
-/// `Ctrl+R` on a server's form: a server is not matched against paths.
-const SERVER_HAS_NO_GLOBS: &str = "an MCP server has no globs: it is always on or off";
+/// `Ctrl+R` on a form over `kind`, a kind that has no globs (MOD-127 M2 D4, M3 D5): `an MCP
+/// server has no globs: it is always on or off`, and the same for a command or an env preset.
+fn has_no_globs(kind: BindingKind) -> String {
+    format!("{} has no globs: it is always on or off", a_kind(kind))
+}
 
-/// The server form's last line, in the place of the globs' help.
+/// The kind with its article, for a sentence: `a command`, `an env preset`.
+const fn a_kind(kind: BindingKind) -> &'static str {
+    match kind {
+        BindingKind::Skill => "a skill",
+        BindingKind::McpServer => "an MCP server",
+        BindingKind::Command => "a command",
+        BindingKind::EnvPreset => "an env preset",
+    }
+}
+
+/// The server form's last line, in the place of the globs' help; [`toggle_help`] words it for
+/// the other kinds that are only on or off.
 const SERVER_HELP: &str = "an attached server starts in every step it applies to; `off` hides \
                            one a broader level attached";
+
+/// The last line of a form over `kind`, a kind that is only on or off (MOD-127 M3 D5): what an
+/// attachment of it does, and what `off` does.
+const fn toggle_help(kind: BindingKind) -> &'static str {
+    match kind {
+        BindingKind::Skill | BindingKind::McpServer => SERVER_HELP,
+        BindingKind::Command => {
+            "an attached command is placed in every step prompt it applies to; `off` hides one a \
+             broader level attached"
+        }
+        BindingKind::EnvPreset => {
+            "an attached env preset is set in every step it applies to; `off` hides one a broader \
+             level attached"
+        }
+    }
+}
 
 /// `x` on a row with no attachment.
 const NOTHING_ATTACHED: &str = "nothing attached here";
@@ -255,14 +284,15 @@ impl FormField {
         Self::Globs,
     ];
 
-    /// A server's: the activation alone (MOD-127 M2 D4: no pin, position or globs).
+    /// A server's, a command's and an env preset's: the activation alone (MOD-127 M2 D4, M3 D5:
+    /// no pin, position or globs).
     const SERVER: [Self; 1] = [Self::Activation];
 
     /// The fields of a form over `kind`, in tab order.
     const fn of(kind: BindingKind) -> &'static [Self] {
         match kind {
             BindingKind::Skill => &Self::ALL,
-            BindingKind::McpServer => &Self::SERVER,
+            BindingKind::McpServer | BindingKind::Command | BindingKind::EnvPreset => &Self::SERVER,
         }
     }
 
@@ -325,8 +355,9 @@ fn activation_key(
     stack: Stack<'_>,
 ) -> FieldOutcome {
     if keys.actions(stack, pressed).contains(&Act::ChoiceToggle) {
-        // A server is never matched against paths: it cycles `always` and `off` only.
-        let server = form.key.target.kind() == BindingKind::McpServer;
+        // A server, a command or an env preset is never matched against paths: it cycles
+        // `always` and `off` only.
+        let server = form.key.target.kind() != BindingKind::Skill;
         form.activation = match form.activation {
             Activation::Always if server => Activation::Off,
             Activation::Always => Activation::Glob,
@@ -352,12 +383,19 @@ impl AttachPane {
         }
     }
 
+    /// Whose attachments the pane shows.
+    pub(super) const fn target(&self) -> BindingRef {
+        self.target
+    }
+
     /// Whether what the pane shows is still in `snapshot`: its skill in the library, its server
     /// among the servers.
     pub(super) fn exists(&self, snapshot: &SkillsSnapshot) -> bool {
         match self.target {
             BindingRef::Skill(skill) => snapshot.entry(skill).is_some(),
             BindingRef::McpServer(server) => snapshot.mcp_server(server).is_some(),
+            BindingRef::Command(command) => snapshot.command(command).is_some(),
+            BindingRef::EnvPreset(preset) => snapshot.env_preset(preset).is_some(),
         }
     }
 
@@ -566,7 +604,9 @@ impl AttachPane {
                     .head(skill)
                     .map(|head| prefill_from_source(&head.source))
                     .unwrap_or_default(),
-                BindingRef::McpServer(_) => Default::default(),
+                BindingRef::McpServer(_) | BindingRef::Command(_) | BindingRef::EnvPreset(_) => {
+                    Default::default()
+                }
             };
             let form = Form {
                 key,
@@ -664,8 +704,8 @@ impl AttachPane {
         ctx: &Ctx<'_>,
     ) -> AttachOutcome {
         let refusal = match form.key.project {
-            _ if form.key.target.kind() == BindingKind::McpServer => {
-                Some(SERVER_HAS_NO_GLOBS.to_owned())
+            _ if form.key.target.kind() != BindingKind::Skill => {
+                Some(has_no_globs(form.key.target.kind()))
             }
             None if form.key.workspace.is_some() => Some(WORKSPACE_HAS_NO_REPOS.to_owned()),
             None => Some(GLOBAL_HAS_NO_REPOS.to_owned()),
@@ -887,7 +927,7 @@ impl AttachPane {
     /// of the hints, drawn on the pane that holds the keyboard (MOD-115 M4 C4).
     pub(super) fn hint(&self, keys: &Keys) -> String {
         let spec = match &self.mode {
-            AttachMode::Form(form) if form.key.target.kind() == BindingKind::McpServer => {
+            AttachMode::Form(form) if form.key.target.kind() != BindingKind::Skill => {
                 SERVER_FORM_HINT
             }
             AttachMode::Form(_) => FORM_HINT,
@@ -952,8 +992,9 @@ impl AttachPane {
         let Some(stored) = snapshot.binding(self.key_of(row, snapshot)) else {
             return NO_ROW.to_owned();
         };
-        // A server has neither a pin, a position nor globs: its row says only on or off.
-        if self.target.kind() == BindingKind::McpServer {
+        // A server, a command or an env preset has neither a pin, a position nor globs: its row
+        // says only on or off.
+        if self.target.kind() != BindingKind::Skill {
             return label::activation(stored.activation).to_owned();
         }
         let mut parts = vec![
@@ -1004,15 +1045,14 @@ impl AttachPane {
         let subject = match self.target {
             BindingRef::Skill(skill) => snapshot.entry(skill).map(Subject::Skill),
             BindingRef::McpServer(server) => snapshot.mcp_server(server).map(Subject::Server),
+            BindingRef::Command(command) => snapshot.command(command).map(Subject::Command),
+            BindingRef::EnvPreset(preset) => snapshot.env_preset(preset).map(Subject::EnvPreset),
         };
         let Some(subject) = subject else {
             return Vec::new();
         };
-        let target = match self.target {
-            BindingRef::Skill(skill) => skill.as_uuid(),
-            BindingRef::McpServer(server) => server.as_uuid(),
-        };
-        let mine = |row: &&Binding| row.skill_id.as_uuid() == target;
+        let target = self.target;
+        let mine = |row: &&Binding| row.target == target;
         let workspaces: Vec<Option<&WorkspaceSkills>> = if snapshot.workspaces.is_empty() {
             vec![None]
         } else {
@@ -1042,7 +1082,7 @@ impl AttachPane {
                 for at in phases {
                     let phase = at.map(|(_, _, id)| id);
                     for kind in &kinds {
-                        let applies: Vec<Binding> = snapshot
+                        let applies: Vec<&Binding> = snapshot
                             .global
                             .iter()
                             .filter(mine)
@@ -1056,9 +1096,8 @@ impl AttachPane {
                                 (row.phase_id.is_none() || row.phase_id == phase)
                                     && (row.item_kind_id.is_none() || row.item_kind_id == *kind)
                             }))
-                            .cloned()
                             .collect();
-                        let Some(level) = subject.winning_level(applies) else {
+                        let Some(level) = subject.winning_level(&applies) else {
                             continue;
                         };
                         let row = match (level, at, kind, workspace) {
@@ -1091,38 +1130,49 @@ enum Subject<'a> {
     Skill(&'a SkillEntry),
     /// An MCP server.
     Server(&'a McpServer),
+    /// A command (MOD-127 M3).
+    Command(&'a Command),
+    /// An env preset (MOD-127 M3).
+    EnvPreset(&'a EnvPreset),
 }
 
 impl Subject<'_> {
     /// The level whose attachment wins among `applies`, the rows that apply at one place: the
-    /// skill's [`resolve`] or the server's [`resolve_mcp`] (D104, MOD-127 M2 D5).
-    fn winning_level(&self, applies: Vec<Binding>) -> Option<BindingLevel> {
+    /// skill's [`resolve`] (D104); for a server, a command or a preset (MOD-127 M2 D5, M3 D6)
+    /// [`resolve_most_specific`], their resolvers' rule, over the borrowed record, so a draw
+    /// copies no record (M3 R2, M1).
+    fn winning_level(&self, applies: &[&Binding]) -> Option<BindingLevel> {
         match self {
             Self::Skill(entry) => resolve(
                 applies
-                    .into_iter()
-                    .map(|row| (row, entry.skill.name.clone()))
+                    .iter()
+                    .map(|row| ((*row).clone(), entry.skill.name.clone()))
                     .collect(),
                 &entry.versions,
             )
             .into_iter()
             .next()
             .map(|winner| winner.level),
-            Self::Server(server) => resolve_mcp(
-                &applies
-                    .iter()
-                    .map(|row| McpCandidate {
-                        server: (*server).clone(),
-                        level: row.level(),
-                        activation: row.activation,
-                    })
-                    .collect::<Vec<_>>(),
-            )
-            .into_iter()
-            .next()
-            .map(|winner| winner.level),
+            Self::Server(server) => most_specific_level(*server, applies),
+            Self::Command(command) => most_specific_level(*command, applies),
+            Self::EnvPreset(preset) => most_specific_level(*preset, applies),
         }
     }
+}
+
+/// The level of the attachment of `record` that wins among `applies`, every one of them about
+/// `record`: [`resolve_most_specific`] over the borrowed record.
+fn most_specific_level<T>(record: &T, applies: &[&Binding]) -> Option<BindingLevel> {
+    resolve_most_specific(
+        applies
+            .iter()
+            .map(|row| (record, row.level(), row.activation)),
+        |_| (),
+        |_| "",
+    )
+    .into_iter()
+    .next()
+    .map(|winner| winner.level)
 }
 
 /// The pane's rows (D83, MOD-127 D1): `global`; the scope's workspace; then per scope project its
@@ -1248,6 +1298,14 @@ fn target_name(snapshot: &SkillsSnapshot, target: BindingRef) -> String {
             .mcp_server(server)
             .map(|row| row.name.clone())
             .unwrap_or_else(|| server.to_string()),
+        BindingRef::Command(command) => snapshot
+            .command(command)
+            .map(|row| row.name.clone())
+            .unwrap_or_else(|| command.to_string()),
+        BindingRef::EnvPreset(preset) => snapshot
+            .env_preset(preset)
+            .map(|row| row.name.clone())
+            .unwrap_or_else(|| preset.to_string()),
     }
 }
 
@@ -1287,8 +1345,9 @@ fn first_qualified(globs: &[String]) -> Option<(String, String)> {
 
 /// The form's attachment, or the first sentence refusing it.
 fn build(form: &Form) -> Result<Attachment, String> {
-    // A server has no pin, position or globs (MOD-127 M2 D4): the activation is all it holds.
-    if form.key.target.kind() == BindingKind::McpServer {
+    // A server, a command or an env preset has no pin, position or globs (MOD-127 M2 D4, M3
+    // D5): the activation is all it holds.
+    if form.key.target.kind() != BindingKind::Skill {
         return Ok(Attachment {
             pinned_version: None,
             position: 0,
@@ -1366,8 +1425,10 @@ fn render_form(
         Span::styled(" \u{203a}", theme.dim),
         Span::styled(activation_label(ctx.keys()), theme.dim),
     ])]);
-    // A server's form is its activation and a help line: no pin, position or globs (D4).
-    if form.key.target.kind() == BindingKind::McpServer {
+    // A server's, a command's or an env preset's form is its activation and a help line: no
+    // pin, position or globs (D4).
+    let kind = form.key.target.kind();
+    if kind != BindingKind::Skill {
         let rows = FormRows::new()
             .field(Field::new("activation", activation))
             .focus(0)
@@ -1377,7 +1438,7 @@ fn render_form(
         let mut lines = rows.lines(inner.width, ctx.accent(), theme);
         lines.push(Line::from(vec![
             Span::raw(" "),
-            Span::styled(SERVER_HELP, theme.dim),
+            Span::styled(toggle_help(kind), theme.dim),
         ]));
         frame.render_widget(Paragraph::new(lines), inner);
         pane.render(frame, area, theme);
@@ -1491,7 +1552,67 @@ fn detach_question(name: &str, target: &str, yes: Option<&str>) -> String {
 mod tests {
     use super::*;
     use crate::ui::cells::cell_width;
-    use htui_core::model::SkillId;
+    use htui_core::model::resolve_commands;
+    use htui_core::model::{CommandCandidate, CommandId, SkillBindingId, SkillId, UserId};
+
+    /// MOD-127 M3 R2 (M1): a command's winning level, read over the borrowed rows, is the one
+    /// `resolve_commands` (which clones each record) names: the most specific row's, `off` too.
+    #[test]
+    fn a_commands_winning_level_is_the_resolvers() {
+        let command = Command {
+            id: CommandId::new(),
+            name: "review".to_owned(),
+            description: String::new(),
+            body: "x".repeat(32 * 1024),
+            created_by: UserId::new(),
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+        let row = |project: bool, phase: bool, activation: Activation| Binding {
+            id: SkillBindingId::new(),
+            target: BindingRef::Command(command.id),
+            workspace_id: None,
+            project_id: project.then(ProjectId::new),
+            item_kind_id: None,
+            phase_id: phase.then(PhaseId::new),
+            pinned_version: None,
+            position: 0,
+            activation,
+            globs: Vec::new(),
+            languages: Vec::new(),
+            updated_at: Utc::now(),
+        };
+        let rows = [
+            row(false, false, Activation::Always),
+            row(true, false, Activation::Off),
+            row(true, true, Activation::Always),
+        ];
+        for mask in 0u8..8 {
+            let applies: Vec<&Binding> = rows
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| mask & (1 << i) != 0)
+                .map(|(_, row)| row)
+                .collect();
+            let expected = resolve_commands(
+                &applies
+                    .iter()
+                    .map(|row| CommandCandidate {
+                        command: command.clone(),
+                        level: row.level(),
+                        activation: row.activation,
+                    })
+                    .collect::<Vec<_>>(),
+            )
+            .first()
+            .map(|winner| winner.level);
+            assert_eq!(
+                Subject::Command(&command).winning_level(&applies),
+                expected,
+                "rows {mask:03b}"
+            );
+        }
+    }
 
     /// MOD-67 M6 D4: the detach question names the answer in force through `ATTACH_CONFIRM`, and
     /// asks alone when none is bound.
@@ -1655,6 +1776,8 @@ mod tests {
         SkillsSnapshot {
             mcp_servers: Vec::new(),
             skills: Vec::new(),
+            commands: Vec::new(),
+            env_presets: Vec::new(),
             global: Vec::new(),
             workspaces: Vec::new(),
             projects: Vec::new(),

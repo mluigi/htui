@@ -19,7 +19,7 @@ use core::cell::Cell;
 use chrono::{DateTime, Utc};
 use htui_core::model::mcp::{McpServerPatch, new_mcp_server_refusal};
 use htui_core::model::{
-    BindingChange, BindingKind, EnvValue, McpServer, McpServerId, McpTransport, NewMcpServer,
+    BindingChange, BindingKind, BindingRef, McpServer, McpServerId, McpTransport, NewMcpServer,
     UserId,
 };
 use ratatui::Frame;
@@ -31,6 +31,7 @@ use super::attach::{AttachOutcome, AttachPane};
 use super::library::{
     NOTICE_LINES, Notice, SAVING, SCROLL_HINT, Sent, in_flight, in_scope, landed_unread,
 };
+use super::pairs::{delete_question, pair, pairs, parse_pairs, quote_word, split_words, unshown};
 use super::{Detail, DetailPane, holder, render_detail, view_chips, view_chips_if_room};
 use crate::app::{Ctx, Handled};
 use crate::editor::NO_CHANGES;
@@ -295,9 +296,15 @@ impl ServerForm {
         }
     }
 
-    /// A form over `server`, its fields as the record says.
-    fn of(server: &McpServer) -> Self {
-        Self {
+    /// A form over `server`, its fields as the record says; or why it cannot open, an env or
+    /// header entry its words could not read back the same (MOD-127 M3 R2, L2), by its key.
+    fn of(server: &McpServer) -> Result<Self, String> {
+        if let Some(why) =
+            unshown("header", &server.headers, false).or_else(|| unshown("env", &server.env, false))
+        {
+            return Err(why);
+        }
+        Ok(Self {
             edit: Some((server.id, server.updated_at)),
             name: TextField::with_text(&server.name),
             description: TextField::with_text(&server.description),
@@ -310,7 +317,7 @@ impl ServerForm {
             allow: TextField::with_text(&server.allow.join(" ")),
             deny: TextField::with_text(&server.deny.join(" ")),
             focus: SField::Name,
-        }
+        })
     }
 
     /// The text field of `field`; `None` for the transport, which is no text.
@@ -486,125 +493,10 @@ fn patch_of(current: &McpServer, draft: &McpServerDraft) -> McpServerPatch {
 
 // --- the text forms of the lists ------------------------------------------------------------
 
-/// Splits `text` into words the way a shell does, enough for an argument list: whitespace
-/// separates, a `"..."` or `'...'` groups (an empty pair is an empty word), and a backslash
-/// escapes the next character outside single quotes, inside double quotes only before `"` or `\`
-/// (so a Windows path survives).
-fn split_words(text: &str) -> Result<Vec<String>, String> {
-    let mut out = Vec::new();
-    let mut word = String::new();
-    let mut started = false;
-    let mut quote: Option<char> = None;
-    let mut chars = text.chars().peekable();
-    while let Some(c) = chars.next() {
-        match (quote, c) {
-            (Some(open), c) if c == open => quote = None,
-            (Some('"'), '\\') => match chars.peek() {
-                Some(&next) if next == '"' || next == '\\' => {
-                    word.push(next);
-                    chars.next();
-                }
-                _ => word.push('\\'),
-            },
-            (Some(_), c) => word.push(c),
-            (None, '"' | '\'') => {
-                quote = Some(c);
-                started = true;
-            }
-            (None, '\\') => {
-                started = true;
-                match chars.peek() {
-                    Some(&next) if next.is_whitespace() || "\"'\\".contains(next) => {
-                        word.push(next);
-                        chars.next();
-                    }
-                    _ => word.push('\\'),
-                }
-            }
-            (None, c) if c.is_whitespace() => {
-                if started {
-                    out.push(core::mem::take(&mut word));
-                    started = false;
-                }
-            }
-            (None, c) => {
-                word.push(c);
-                started = true;
-            }
-        }
-    }
-    if quote.is_some() {
-        return Err("a quote is not closed".to_owned());
-    }
-    if started {
-        out.push(word);
-    }
-    Ok(out)
-}
-
-/// `word` as [`split_words`] reads it back: bare when it can be, else in double quotes.
-fn quote_word(word: &str) -> String {
-    let plain = !word.is_empty()
-        && !word
-            .chars()
-            .any(|c| c.is_whitespace() || matches!(c, '"' | '\'' | '\\'));
-    if plain {
-        word.to_owned()
-    } else {
-        format!("\"{}\"", word.replace('\\', "\\\\").replace('"', "\\\""))
-    }
-}
-
 /// `args` as one line of quoted words.
 fn words(args: &[String]) -> String {
     args.iter()
         .map(|arg| quote_word(arg))
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
-/// Env or header entries from `NAME=value` words: `NAME=@SECRET` is the project secret `SECRET`,
-/// `NAME=@@text` the literal `@text`, anything else a literal.
-fn parse_pairs(text: &str) -> Result<Vec<(String, EnvValue)>, String> {
-    // An error names the entry's place, never the word: a value typed without its `NAME=` may be
-    // a secret, and the notice would show it.
-    split_words(text)?
-        .into_iter()
-        .enumerate()
-        .map(|(index, word)| {
-            let place = index + 1;
-            let Some((key, value)) = word.split_once('=') else {
-                return Err(format!("entry {place} needs the form NAME=value"));
-            };
-            if key.is_empty() {
-                return Err(format!("entry {place} has no name before the `=`"));
-            }
-            let value = match value.strip_prefix('@') {
-                Some(literal) if literal.starts_with('@') => EnvValue::Literal(literal.to_owned()),
-                Some("") => return Err(format!("`{key}=@` names no secret after the `@`")),
-                Some(secret) => EnvValue::Secret(secret.to_owned()),
-                None => EnvValue::Literal(value.to_owned()),
-            };
-            Ok((key.to_owned(), value))
-        })
-        .collect()
-}
-
-/// One entry as [`parse_pairs`] reads it back.
-fn pair(key: &str, value: &EnvValue) -> String {
-    let value = match value {
-        EnvValue::Literal(text) if text.starts_with('@') => format!("@{text}"),
-        EnvValue::Literal(text) => text.clone(),
-        EnvValue::Secret(name) => format!("@{name}"),
-    };
-    format!("{key}={}", quote_word(&value))
-}
-
-/// Entries as one line.
-fn pairs(entries: &[(String, EnvValue)]) -> String {
-    entries
-        .iter()
-        .map(|(key, value)| pair(key, value))
         .collect::<Vec<_>>()
         .join(" ")
 }
@@ -615,27 +507,6 @@ fn tool_names(text: &str) -> Vec<String> {
         .filter(|name| !name.is_empty())
         .map(str::to_owned)
         .collect()
-}
-
-/// The delete question over `name`, its answer `yes` (`ConfirmYes`'s label through `MCP_CONFIRM`).
-/// `bindings` counts the attachments the snapshot shows, the scope's own: the delete takes every
-/// one the store holds, so the question says there may be more in other workspaces or projects,
-/// and the notice after it names the store's exact count.
-fn delete_question(name: &str, bindings: usize, yes: Option<&str>) -> String {
-    let goes = if bindings == 0 {
-        " and any attachments in other workspaces or projects".to_owned()
-    } else {
-        format!(
-            " and its {} here, and any in other workspaces or projects",
-            label::plural(bindings, "attachment", "attachments")
-        )
-    };
-    match yes {
-        Some(yes) => {
-            format!("delete `{name}`{goes}? {yes} deletes, any other key keeps it")
-        }
-        None => format!("delete `{name}`{goes}?"),
-    }
 }
 
 /// A transport key on the form's choice row: `choice.toggle` cycles it, `Enter` and `Esc` submit
@@ -818,17 +689,47 @@ impl McpView {
                 self.unavailable = Some(message.clone());
             }
             StoreReply::Failed { request, message }
-                if (MCP_REQUEST_NAMES.contains(request) || *request == REQUEST_NAMES[4])
-                    && self.busy == Some(*request) =>
+                if MCP_REQUEST_NAMES.contains(request) && self.busy == Some(*request) =>
             {
-                // A refused write leaves the form or the question's row as it was.
-                self.busy = None;
-                self.sent = None;
-                self.deleting = None;
-                self.notice = Some(Notice::Error(message.clone()));
+                self.refused(message);
             }
+            // An attach of another kind shares `set_skill_binding`'s name: only a refusal of this
+            // view's own kind frees what it has in flight (MOD-127 M3 R2, L3).
+            StoreReply::BindingFailed {
+                kind: BindingKind::McpServer,
+                message,
+            } if self.busy == Some(REQUEST_NAMES[4]) => self.refused(message),
             _ => {}
         }
+    }
+
+    /// Closes the editor, the delete question and the attachments pane when they are on `id`,
+    /// the record a delete removed or a stale answer found gone; any on another record stays
+    /// (MOD-127 M3 R2, M2).
+    fn close_on(&mut self, id: McpServerId) {
+        let on_it = match &self.mode {
+            Mode::Form(form) => form.edit.is_some_and(|(edit, _)| edit == id),
+            Mode::Confirm { id: asked, .. } => *asked == id,
+            Mode::Browse => false,
+        };
+        if on_it {
+            self.mode = Mode::Browse;
+        }
+        if self
+            .attach
+            .as_ref()
+            .is_some_and(|pane| pane.target() == BindingRef::from(id))
+        {
+            self.attach = None;
+        }
+    }
+
+    /// A refused write leaves the form or the question's row as it was: nothing was written.
+    fn refused(&mut self, message: &str) {
+        self.busy = None;
+        self.sent = None;
+        self.deleting = None;
+        self.notice = Some(Notice::Error(message.to_owned()));
     }
 
     /// Takes `snapshot` as the view's own when it answers the scope in force.
@@ -858,9 +759,10 @@ impl McpView {
                 self.mode = Mode::Browse;
                 format!("saved `{name}`")
             }
-            McpServerWrite::Deleted { bindings, .. } => {
-                self.mode = Mode::Browse;
-                self.attach = None;
+            McpServerWrite::Deleted { server, bindings } => {
+                // Only what is open on the deleted record closes: the editor or the pane may have
+                // been opened on another since (MOD-127 M3 R2, M2).
+                self.close_on(*server);
                 self.scroll.reset();
                 let name = self.deleting.take().unwrap_or_default();
                 if *bindings == 0 {
@@ -947,7 +849,15 @@ impl McpView {
         };
         match what {
             StaleWhat::McpServer(id) => match (snapshot.mcp_server(id), &mut self.mode) {
-                (Some(server), Mode::Form(form)) if form.edit.is_some() => {
+                // A stale delete: the name it held is no longer in flight (MOD-127 M3 R2, M2).
+                _ if self.deleting.take().is_some() => {
+                    self.close_on(id);
+                    self.notice = Some(Notice::Error(ALREADY_GONE.to_owned()));
+                }
+                // Only an editor on the record itself: one on another keeps its own token.
+                (Some(server), Mode::Form(form))
+                    if form.edit.is_some_and(|(edit, _)| edit == id) =>
+                {
                     form.edit = Some((id, server.updated_at));
                     let kept = "changed elsewhere since you opened it \u{2014} your text is kept";
                     self.notice = Some(Notice::Error(
@@ -958,12 +868,12 @@ impl McpView {
                     ));
                 }
                 (Some(_), _) => {}
-                (None, Mode::Form(_)) => {
-                    self.mode = Mode::Browse;
+                (None, Mode::Form(form)) if form.edit.is_some_and(|(edit, _)| edit == id) => {
+                    self.close_on(id);
                     self.notice = Some(Notice::Error(SERVER_GONE.to_owned()));
                 }
                 (None, _) => {
-                    self.deleting = None;
+                    self.close_on(id);
                     self.notice = Some(Notice::Error(ALREADY_GONE.to_owned()));
                 }
             },
@@ -985,7 +895,10 @@ impl McpView {
                 self.notice = Some(Notice::Error(sentence));
             }
             // A skill's write: this view holds none.
-            StaleWhat::Skill(_) | StaleWhat::Version(_) => {}
+            StaleWhat::Skill(_)
+            | StaleWhat::Version(_)
+            | StaleWhat::Command(_)
+            | StaleWhat::EnvPreset(_) => {}
         }
     }
 
@@ -1037,7 +950,10 @@ impl McpView {
             return;
         };
         match act {
-            Act::Edit => self.mode = Mode::Form(Box::new(ServerForm::of(server))),
+            Act::Edit => match ServerForm::of(server) {
+                Ok(form) => self.mode = Mode::Form(Box::new(form)),
+                Err(why) => self.notice = Some(Notice::Error(why)),
+            },
             Act::Delete => {
                 let bindings = bindings_of(snapshot, server.id);
                 let yes = ctx.keys().label(views::MCP_CONFIRM, Act::ConfirmYes);
@@ -1591,12 +1507,14 @@ mod tests {
     use crate::ui::tabs::SkillsTab;
     use chrono::Utc;
     use htui_core::fixtures::ids;
-    use htui_core::model::{BindingKey, BindingRef, Scope, SkillId};
+    use htui_core::model::{BindingKey, BindingRef, EnvValue, Scope, SkillId};
 
     fn empty_snapshot() -> Box<SkillsSnapshot> {
         Box::new(SkillsSnapshot {
             skills: Vec::new(),
             mcp_servers: Vec::new(),
+            commands: Vec::new(),
+            env_presets: Vec::new(),
             global: Vec::new(),
             workspaces: Vec::new(),
             projects: Vec::new(),
@@ -1677,6 +1595,105 @@ mod tests {
         assert!(view.sent.is_none());
     }
 
+    /// MOD-127 M3 R2 (L3): a refused attach of another kind (a command's, in the Commands view)
+    /// leaves this view's attach in flight alone; a server's own refusal frees it.
+    #[test]
+    fn a_failed_command_attach_leaves_a_server_attach_alone() {
+        let scope = Scope {
+            workspace_id: ids::WORKSPACE_GRAPHICS,
+            project_ids: Vec::new(),
+        };
+        let (top_bar, theme, emit) = (TopBarState::default(), Theme::default(), Emit::default());
+        let mut ctx = Ctx::new(
+            &scope,
+            &[],
+            &top_bar,
+            Keys::compiled(),
+            &theme,
+            Origin::Tab(SkillsTab::ID),
+            &emit,
+        );
+        let mut view = McpView {
+            busy: Some(REQUEST_NAMES[4]),
+            sent: Some(Sent::Binding {
+                change: BindingChange::Detach,
+                target: "global".to_owned(),
+            }),
+            ..McpView::default()
+        };
+        for kind in [
+            BindingKind::Command,
+            BindingKind::EnvPreset,
+            BindingKind::Skill,
+        ] {
+            let reply = StoreReply::BindingFailed {
+                kind,
+                message: "refused".to_owned(),
+            };
+            view.on_reply(&reply, &mut ctx);
+            assert_eq!(view.busy, Some(REQUEST_NAMES[4]), "{reply:?}");
+            assert!(view.sent.is_some() && view.notice.is_none(), "{reply:?}");
+        }
+        view.on_reply(
+            &StoreReply::BindingFailed {
+                kind: BindingKind::McpServer,
+                message: "refused".to_owned(),
+            },
+            &mut ctx,
+        );
+        assert_eq!(view.busy, None, "its own refusal frees it");
+        assert!(view.sent.is_none());
+        assert!(matches!(&view.notice, Some(Notice::Error(why)) if why == "refused"));
+    }
+
+    /// MOD-127 M3 R2 (L2): an old row's secret reference starting with `@` would show as `@@`,
+    /// a literal: the form refuses to open on it, by key; any other server opens and reads back.
+    #[test]
+    fn a_reference_starting_with_at_does_not_open_as_a_literal() {
+        let mut server = McpServer {
+            id: McpServerId::new(),
+            name: "docs".to_owned(),
+            description: "Docs".to_owned(),
+            transport: McpTransport::Stdio,
+            command: "mcp-docs".to_owned(),
+            args: Vec::new(),
+            url: None,
+            headers: Vec::new(),
+            env: vec![
+                (
+                    "MAIL".to_owned(),
+                    EnvValue::Literal("@DOCS_TOKEN".to_owned()),
+                ),
+                (
+                    "API_TOKEN".to_owned(),
+                    EnvValue::Secret("DOCS_TOKEN".to_owned()),
+                ),
+            ],
+            allow: Vec::new(),
+            deny: Vec::new(),
+            created_by: UserId::new(),
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+        let form = ServerForm::of(&server).expect("every entry shows");
+        assert_eq!(
+            parse_pairs(form.text(SField::Env)).as_deref(),
+            Ok(server.env.as_slice()),
+            "both read back the same"
+        );
+        server.env = vec![(
+            "API_TOKEN".to_owned(),
+            EnvValue::Secret("@DOCS_TOKEN".to_owned()),
+        )];
+        let Err(why) = ServerForm::of(&server) else {
+            panic!("refused")
+        };
+        assert!(
+            why.contains("env `API_TOKEN`") && !why.contains("DOCS_TOKEN"),
+            "{why}"
+        );
+    }
+
     #[test]
     fn words_split_like_a_shell_and_read_back() {
         let args = vec![
@@ -1696,29 +1713,6 @@ mod tests {
         );
         assert!(split_words("\"open").is_err());
         assert_eq!(split_words("   ").as_deref(), Ok([].as_slice()));
-    }
-
-    #[test]
-    fn entries_read_a_reference_a_literal_and_an_escaped_at() {
-        let entries = vec![
-            ("LOG".to_owned(), EnvValue::Literal("info".to_owned())),
-            (
-                "KEY".to_owned(),
-                EnvValue::Secret("DOCS_API_KEY".to_owned()),
-            ),
-            ("MAIL".to_owned(), EnvValue::Literal("@home".to_owned())),
-            ("NOTE".to_owned(), EnvValue::Literal("a b".to_owned())),
-            ("EMPTY".to_owned(), EnvValue::Literal(String::new())),
-        ];
-        let line = pairs(&entries);
-        assert_eq!(
-            line,
-            "LOG=info KEY=@DOCS_API_KEY MAIL=@@home NOTE=\"a b\" EMPTY=\"\""
-        );
-        assert_eq!(parse_pairs(&line), Ok(entries));
-        assert!(parse_pairs("NOEQUALS").is_err());
-        assert!(parse_pairs("=x").is_err());
-        assert!(parse_pairs("K=@").is_err());
     }
 
     #[test]
@@ -1812,42 +1806,6 @@ mod tests {
         http.url = Some("ftp://docs.example.test".to_owned());
         let sentence = draft_refusal(&http).expect("a wrong scheme");
         assert_eq!(blamed(&sentence, SField::Name), SField::Url, "{sentence}");
-    }
-
-    /// MOD-127 M2 R3: a parse error names the entry's place and, at most, its key; the typed
-    /// word, which may be a pasted secret, is never echoed.
-    #[test]
-    fn a_pair_error_never_echoes_a_typed_word() {
-        const SENTINEL: &str = "sentinel-secret-0451";
-        let text = format!("A=1 {SENTINEL}");
-        let why = parse_pairs(&text).expect_err("no `=`");
-        assert!(why.contains("entry 2"), "{why}");
-        assert!(!why.contains(SENTINEL), "{why}");
-        let text = format!("A=1 B=2 ={SENTINEL}");
-        let why = parse_pairs(&text).expect_err("no name");
-        assert!(why.contains("entry 3"), "{why}");
-        assert!(!why.contains(SENTINEL), "{why}");
-        assert_eq!(
-            parse_pairs("A=1 B=@").expect_err("no secret name"),
-            "`B=@` names no secret after the `@`"
-        );
-    }
-
-    #[test]
-    fn the_delete_question_names_the_count_seen_here() {
-        assert_eq!(
-            delete_question("docs", 2, Some("y")),
-            "delete `docs` and its 2 attachments here, and any in other workspaces or projects? \
-             y deletes, any other key keeps it"
-        );
-        assert_eq!(
-            delete_question("docs", 1, None),
-            "delete `docs` and its 1 attachment here, and any in other workspaces or projects?"
-        );
-        assert_eq!(
-            delete_question("docs", 0, None),
-            "delete `docs` and any attachments in other workspaces or projects?"
-        );
     }
 
     #[test]

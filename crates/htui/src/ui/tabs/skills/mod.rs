@@ -1,4 +1,5 @@
-//! The Skills tab (MOD-9 PRD D1): a `Skills | Templates` switch.
+//! The Skills tab (MOD-9 PRD D1): a `Skills | Templates | MCP servers | Commands | Env presets`
+//! switch.
 //!
 //! MOD-115 M4 E5: the tab draws its own kit panes. The switch is no line of its own any
 //! more: the pane that leads the shown view (the list while browsing, else what
@@ -17,8 +18,11 @@
 
 mod agent_help;
 mod attach;
+mod commands;
+mod env_presets;
 mod library;
 mod mcp;
+mod pairs;
 mod templates;
 
 use htui_core::model::{BindingKind, Scope};
@@ -45,14 +49,16 @@ use crate::ui::tabs::registry::{Tab, TabId};
 use crate::ui::{Theme, cells};
 use crossterm::event::KeyEvent;
 
+use commands::CommandsView;
+use env_presets::EnvPresetsView;
 use library::LibraryView;
 use mcp::McpView;
 use templates::TemplatesView;
 
-/// The Skills tab (MOD-9 PRD D1): `Skills | Templates`.
+/// The Skills tab (MOD-9 PRD D1): `Skills | Templates | MCP servers | Commands | Env presets`.
 #[derive(Debug, Default)]
 pub struct SkillsTab {
-    /// Which of the two views is shown.
+    /// Which of the views is shown.
     view: View,
     /// The Templates view, alive whichever view is shown: its replies land either way.
     templates: TemplatesView,
@@ -60,6 +66,10 @@ pub struct SkillsTab {
     library: LibraryView,
     /// The MCP servers view (MOD-127 M2 T8), alive whichever view is shown, for the same reason.
     mcp: McpView,
+    /// The Commands view (MOD-127 M3 T10), alive whichever view is shown, for the same reason.
+    commands: CommandsView,
+    /// The Env presets view (MOD-127 M3 T11), alive whichever view is shown, for the same reason.
+    env_presets: EnvPresetsView,
 }
 
 /// The views, the chips the leading pane carries (MOD-115 M4 E5).
@@ -72,6 +82,10 @@ enum View {
     Templates,
     /// The toolbox's MCP servers (MOD-127 M2 T8).
     McpServers,
+    /// The toolbox's commands (MOD-127 M3 T10).
+    Commands,
+    /// The toolbox's env presets (MOD-127 M3 T11).
+    EnvPresets,
 }
 
 /// The kind of toolbox row a skill-write reply is about: a skill's own writes are
@@ -93,28 +107,40 @@ const fn stale_kind(what: StaleWhat) -> BindingKind {
         StaleWhat::Skill(_) | StaleWhat::Version(_) => BindingKind::Skill,
         StaleWhat::Binding(key) => key.target.kind(),
         StaleWhat::McpServer(_) => BindingKind::McpServer,
+        StaleWhat::Command(_) => BindingKind::Command,
+        StaleWhat::EnvPreset(_) => BindingKind::EnvPreset,
     }
 }
 
 impl View {
     /// Every view, in chip order.
-    const ALL: [Self; 3] = [Self::Skills, Self::Templates, Self::McpServers];
+    const ALL: [Self; 5] = [
+        Self::Skills,
+        Self::Templates,
+        Self::McpServers,
+        Self::Commands,
+        Self::EnvPresets,
+    ];
 
     /// The view after this one, wrapping: what `skills.switch_view` shows next.
     const fn next(self) -> Self {
         match self {
             Self::Skills => Self::Templates,
             Self::Templates => Self::McpServers,
-            Self::McpServers => Self::Skills,
+            Self::McpServers => Self::Commands,
+            Self::Commands => Self::EnvPresets,
+            Self::EnvPresets => Self::Skills,
         }
     }
 
     /// The view before this one, wrapping: what `skills.prev_view` shows.
     const fn prev(self) -> Self {
         match self {
-            Self::Skills => Self::McpServers,
+            Self::Skills => Self::EnvPresets,
             Self::Templates => Self::Skills,
             Self::McpServers => Self::Templates,
+            Self::Commands => Self::McpServers,
+            Self::EnvPresets => Self::Commands,
         }
     }
 
@@ -124,6 +150,8 @@ impl View {
             Self::Skills => "library",
             Self::Templates => "templates",
             Self::McpServers => "mcp",
+            Self::Commands => "commands",
+            Self::EnvPresets => "env_presets",
         }
     }
 
@@ -138,12 +166,20 @@ impl View {
             Self::Skills => 0,
             Self::Templates => 1,
             Self::McpServers => 2,
+            Self::Commands => 3,
+            Self::EnvPresets => 4,
         }
     }
 }
 
 /// The views' chips, in switch order (MOD-115 M4 E5).
-pub(super) const VIEWS: &[&str] = &["Skills", "Templates", "MCP servers"];
+pub(super) const VIEWS: &[&str] = &[
+    "Skills",
+    "Templates",
+    "MCP servers",
+    "Commands",
+    "Env presets",
+];
 
 /// `pane` with the view chips on its top border, `view` (an index into [`VIEWS`]) the active one:
 /// the pane that leads the shown view carries them, its title kept first (M4 C5).
@@ -328,6 +364,8 @@ impl SkillsTab {
             View::Skills => self.library.key_stack(),
             View::Templates => self.templates.key_stack(),
             View::McpServers => self.mcp.key_stack(),
+            View::Commands => self.commands.key_stack(),
+            View::EnvPresets => self.env_presets.key_stack(),
         }
     }
 
@@ -337,6 +375,8 @@ impl SkillsTab {
             View::Skills => self.library.captures_input(),
             View::Templates => self.templates.captures_input(),
             View::McpServers => self.mcp.captures_input(),
+            View::Commands => self.commands.captures_input(),
+            View::EnvPresets => self.env_presets.captures_input(),
         })
     }
 
@@ -371,6 +411,8 @@ impl Tab for SkillsTab {
         self.templates.on_scope_change();
         self.library.on_scope_change();
         self.mcp.on_scope_change();
+        self.commands.on_scope_change();
+        self.env_presets.on_scope_change();
     }
 
     /// MOD-22 review M-1: a bracketed paste into the active view's open prompt, form or editor.
@@ -379,6 +421,8 @@ impl Tab for SkillsTab {
             View::Skills => self.library.on_paste(text),
             View::Templates => self.templates.on_paste(text),
             View::McpServers => self.mcp.on_paste(text),
+            View::Commands => self.commands.on_paste(text),
+            View::EnvPresets => self.env_presets.on_paste(text),
         };
         if taken {
             Handled::Consumed
@@ -401,6 +445,8 @@ impl Tab for SkillsTab {
             View::Skills => LibraryView::browse_stack(),
             View::Templates => TemplatesView::browse_stack(),
             View::McpServers => McpView::browse_stack(),
+            View::Commands => CommandsView::browse_stack(),
+            View::EnvPresets => EnvPresetsView::browse_stack(),
         }
     }
 
@@ -415,6 +461,8 @@ impl Tab for SkillsTab {
             View::Skills => self.library.captures_input(),
             View::Templates => self.templates.captures_input(),
             View::McpServers => self.mcp.captures_input(),
+            View::Commands => self.commands.captures_input(),
+            View::EnvPresets => self.env_presets.captures_input(),
         };
         if !captured {
             match ctx
@@ -437,6 +485,8 @@ impl Tab for SkillsTab {
             View::Skills => self.library.on_key(key, ctx),
             View::Templates => self.templates.on_key(key, ctx),
             View::McpServers => self.mcp.on_key(key, ctx),
+            View::Commands => self.commands.on_key(key, ctx),
+            View::EnvPresets => self.env_presets.on_key(key, ctx),
         }
     }
 
@@ -444,6 +494,8 @@ impl Tab for SkillsTab {
         self.templates.on_reply(reply, ctx);
         self.library.on_reply(reply, ctx);
         self.mcp.on_reply(reply, ctx);
+        self.commands.on_reply(reply, ctx);
+        self.env_presets.on_reply(reply, ctx);
     }
 
     /// Both views may have handed off to `$EDITOR`; each ignores an outcome it did not ask for
@@ -461,6 +513,8 @@ impl Tab for SkillsTab {
             View::Skills => self.library.key_hint(ctx.keys()),
             View::Templates => self.templates.key_hint(ctx.keys()),
             View::McpServers => self.mcp.key_hint(ctx.keys()),
+            View::Commands => self.commands.key_hint(ctx.keys()),
+            View::EnvPresets => self.env_presets.key_hint(ctx.keys()),
         };
         key_line(hint, ctx.theme)
     }
@@ -477,6 +531,8 @@ impl Tab for SkillsTab {
             View::Skills => self.library.location_cursor(),
             View::Templates => self.templates.location_cursor(),
             View::McpServers => self.mcp.location_cursor(),
+            View::Commands => self.commands.location_cursor(),
+            View::EnvPresets => self.env_presets.location_cursor(),
         };
         TabLoc {
             subtab: Some(self.view.id()),
@@ -503,6 +559,8 @@ impl Tab for SkillsTab {
             View::Skills => self.library.restore_cursor(cursor),
             View::Templates => self.templates.restore_cursor(cursor),
             View::McpServers => self.mcp.restore_cursor(cursor),
+            View::Commands => self.commands.restore_cursor(cursor),
+            View::EnvPresets => self.env_presets.restore_cursor(cursor),
         });
         target.is_some() || row
     }
@@ -514,6 +572,8 @@ impl Tab for SkillsTab {
             View::Skills => self.library.render(frame, area, ctx),
             View::Templates => self.templates.render(frame, area, ctx),
             View::McpServers => self.mcp.render(frame, area, ctx),
+            View::Commands => self.commands.render(frame, area, ctx),
+            View::EnvPresets => self.env_presets.render(frame, area, ctx),
         }
     }
 }

@@ -255,10 +255,10 @@ fn a_missing_version_records_missing_version() {
 #[test]
 fn a_template_without_the_placeholder_records_not_placed_and_renders_nothing() {
     let mut spec = base();
-    let body = spec.body.replace("{{skills}}\n", "");
+    let body = spec.body.replace("{{skills}}", "");
     assert_ne!(
         body, spec.body,
-        "the implement body places `{{{{skills}}}}` on its own line"
+        "the implement body places `{{{{skills}}}}` on its skills line"
     );
     spec.body = body;
     let prompt = ok(&spec);

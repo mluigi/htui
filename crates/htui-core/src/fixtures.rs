@@ -22,15 +22,16 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::model::{
-    Activation, Agent, AppUser, Binding, BoxKind, BoxRow, BoxTool, CitationKind, Document, EdgeId,
-    EventKind, EventRole, GateOutcome, GraphSnapshot, Isolation, Item, ItemKind, ItemKindId,
-    ItemLink, ItemRequirement, ItemRevision, LinkKind, NodeRole, Note, NoteId, OsFamily, Persona,
-    PhaseId, Priority, Project, ProjectId, PromptTemplate, PromptTemplateId, Requirement,
-    RequirementArea, RequirementAreaId, RequirementId, RequirementRevision, RequirementSpec,
-    RequirementState, Resolution, Run, RunKind, RunMode, RunStatus, RunStep, RuntimeChanges,
-    SessionEvent, Skill, SkillVersion, SnapshotCandidate, SnapshotGraph, SnapshotPhase,
-    SnapshotSettings, SnapshotTemplate, Status, StepGraph, StepGraphEdge, StepGraphId,
-    StepGraphPhase, StepId, StepRole, StepStatus, Workspace, WorkspaceId, WorkspaceProject,
+    Activation, Agent, AppUser, Binding, BindingRef, BoxKind, BoxRow, BoxTool, CitationKind,
+    Document, EdgeId, EventKind, EventRole, GateOutcome, GraphSnapshot, Isolation, Item, ItemKind,
+    ItemKindId, ItemLink, ItemRequirement, ItemRevision, LinkKind, NodeRole, Note, NoteId,
+    OsFamily, Persona, PhaseId, Priority, Project, ProjectId, PromptTemplate, PromptTemplateId,
+    Requirement, RequirementArea, RequirementAreaId, RequirementId, RequirementRevision,
+    RequirementSpec, RequirementState, Resolution, Run, RunKind, RunMode, RunStatus, RunStep,
+    RuntimeChanges, SessionEvent, Skill, SkillVersion, SnapshotCandidate, SnapshotGraph,
+    SnapshotPhase, SnapshotSettings, SnapshotTemplate, Status, StepGraph, StepGraphEdge,
+    StepGraphId, StepGraphPhase, StepId, StepRole, StepStatus, Workspace, WorkspaceId,
+    WorkspaceProject,
 };
 use crate::prompt::DEFAULT_TEMPLATES;
 use crate::seed;
@@ -665,7 +666,7 @@ fn skill_bindings() -> Vec<Binding> {
     .map(
         |(id, skill_id, phase_id, pinned_version, position)| Binding {
             id,
-            skill_id,
+            target: BindingRef::Skill(skill_id),
             workspace_id: None,
             project_id: Some(ids::PROJECT_HTUI),
             item_kind_id: None,
@@ -1580,6 +1581,8 @@ fn demo_graph_snapshot() -> Value {
                 plan_scope: None,
                 divide: None,
                 mcp: Vec::new(),
+                commands: Vec::new(),
+                env: Vec::new(),
             }
         })
         .collect();

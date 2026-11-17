@@ -200,8 +200,8 @@ fn the_premerge_and_parts_placeholders_are_internal() {
     }
     assert_eq!(
         Placeholder::ALL.len(),
-        20,
-        "the internal placeholders are not listed"
+        21,
+        "the internal placeholders are not listed (twenty, plus MOD-127 M3 D9's `commands`)"
     );
 }
 

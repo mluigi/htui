@@ -2654,7 +2654,10 @@ mod tests {
 
         // RV3 (review M1): each view's cursor moves off the row first, so a restore that put
         // back only the view would leave it there.
-        // (MOD-127 M2 T8: the switch cycles through the MCP servers view.)
+        // (MOD-127 M2 T8, M3 T10, T11: the switch cycles through the MCP servers, Commands and
+        // Env presets views.)
+        tab.on_key(key('l'), &mut bench.ctx());
+        tab.on_key(key('l'), &mut bench.ctx());
         tab.on_key(key('l'), &mut bench.ctx());
         tab.on_key(key('l'), &mut bench.ctx());
         tab.on_key(key('j'), &mut bench.ctx());

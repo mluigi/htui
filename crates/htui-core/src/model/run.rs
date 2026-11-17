@@ -6,9 +6,11 @@ use chrono::{DateTime, SubsecRound as _, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::model::command::Command;
+use crate::model::env_preset::EnvPreset;
 use crate::model::ids::{
-    AgentId, BatchId, BoxId, CommandRunId, ItemId, McpServerId, PersonaId, ProjectId, RepoId,
-    RunId, RunPlanId, StepGraphId, StepId, TargetId, UserId, WorkspaceId,
+    AgentId, BatchId, BoxId, CommandId, CommandRunId, EnvPresetId, ItemId, McpServerId, PersonaId,
+    ProjectId, RepoId, RunId, RunPlanId, StepGraphId, StepId, TargetId, UserId, WorkspaceId,
 };
 use crate::model::integration::IntegrateMode;
 use crate::model::kind::{
@@ -794,21 +796,85 @@ pub struct GraphSnapshot {
     pub integrate: BTreeMap<RepoId, IntegrateSnapshot>,
     /// MOD-127 M2 D6: the MCP servers the run's phases bind, frozen at `StartRun` by
     /// `graph::resolve_with`: each server once, with its secret **names** and never a value.
-    /// `None` when no phase resolved a server and on every snapshot written before M2, which
-    /// launches htui's own server only. **Not** hashed by `topology` and [`GraphSnapshot::V`] is
+    /// MOD-127 M3 D8 adds the commands and env presets beside them. `None` when no phase resolved
+    /// a server, a command or a preset, and on every snapshot written before M2, which launches
+    /// htui's own server only. **Not** hashed by `topology` and [`GraphSnapshot::V`] is
     /// not bumped; absent from the JSON when `None`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub toolbox: Option<SnapshotToolbox>,
 }
 
 /// MOD-127 M2 D6: [`GraphSnapshot::toolbox`], the servers a run's phases bind, as they were at
-/// `StartRun`. A later edit or delete of a server never reaches a started run.
+/// `StartRun`. A later edit or delete of a server never reaches a started run. MOD-127 M3 D8:
+/// the commands and env presets likewise; a snapshot written by M2 has neither key and decodes
+/// with both lists empty.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SnapshotToolbox {
     /// Every server any phase picked, deduplicated by content and ordered by name bytes then id.
     /// [`McpPick::server`] indexes it.
     #[serde(default)]
     pub servers: Vec<SnapshotMcpServer>,
+    /// MOD-127 M3 D8: every command any phase picked, deduplicated by content and ordered by name
+    /// bytes then id. [`SnapshotPhase::commands`] indexes it. Absent from the JSON when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub commands: Vec<SnapshotCommand>,
+    /// MOD-127 M3 D8: every env preset any phase picked, deduplicated by content and ordered by
+    /// name bytes then id. [`SnapshotPhase::env`] indexes it. Absent from the JSON when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub env_presets: Vec<SnapshotEnvPreset>,
+}
+
+/// MOD-127 M3 D8: one command of a [`SnapshotToolbox`], the content of the `command` row the
+/// prompt inlines, without its stamps and author.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnapshotCommand {
+    /// `command.id`.
+    pub id: CommandId,
+    /// `command.name`, the `/<name>` the agent is told to follow.
+    pub name: String,
+    /// `command.description`.
+    #[serde(default)]
+    pub description: String,
+    /// `command.body`, the instruction.
+    pub body: String,
+}
+
+impl From<&Command> for SnapshotCommand {
+    fn from(command: &Command) -> Self {
+        Self {
+            id: command.id,
+            name: command.name.clone(),
+            description: command.description.clone(),
+            body: command.body.clone(),
+        }
+    }
+}
+
+/// MOD-127 M3 D8: one env preset of a [`SnapshotToolbox`], the content of the `env_preset` row a
+/// launch merges into the agent's environment. [`EnvValue::Secret`] holds the **name** of a
+/// project secret, so the snapshot, its digest and the logs never carry a value.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnapshotEnvPreset {
+    /// `env_preset.id`.
+    pub id: EnvPresetId,
+    /// `env_preset.name`.
+    pub name: String,
+    /// `env_preset.description`.
+    #[serde(default)]
+    pub description: String,
+    /// The variables, in their stored order.
+    pub entries: Vec<(String, EnvValue)>,
+}
+
+impl From<&EnvPreset> for SnapshotEnvPreset {
+    fn from(preset: &EnvPreset) -> Self {
+        Self {
+            id: preset.id,
+            name: preset.name.clone(),
+            description: preset.description.clone(),
+            entries: preset.entries.clone(),
+        }
+    }
 }
 
 /// One server of a [`SnapshotToolbox`]: the neutral `mcp_server` record a launch builds its spec
@@ -876,6 +942,19 @@ pub struct McpPick {
     /// The level of the attachment that won.
     pub level: BindingLevel,
     /// Whether the server launches: the winning attachment is not `off`.
+    pub active: bool,
+}
+
+/// MOD-127 M3 D8: one command or env preset a [`SnapshotPhase`] resolved, by index into
+/// [`SnapshotToolbox::commands`] or [`SnapshotToolbox::env_presets`]. An `off` winner is kept,
+/// `active: false`, so the step record can show it. ([`McpPick`] keeps its own `server` key.)
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TogglePick {
+    /// Index into the toolbox list of the pick's kind.
+    pub index: usize,
+    /// The level of the attachment that won.
+    pub level: BindingLevel,
+    /// Whether it applies: the winning attachment is not `off`.
     pub active: bool,
 }
 
@@ -1144,6 +1223,16 @@ pub struct SnapshotPhase {
     /// never parks a run); absent from the JSON when empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mcp: Vec<McpPick>,
+    /// MOD-127 M3 D8: the commands this node resolved at `StartRun`, indexing
+    /// [`SnapshotToolbox::commands`], in the resolver's order (name bytes), `off` winners
+    /// included. Shared as [`Self::mcp`] is; **not** hashed by `graph::topology`; absent from the
+    /// JSON when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub commands: Vec<TogglePick>,
+    /// MOD-127 M3 D8: the env presets this node resolved at `StartRun`, indexing
+    /// [`SnapshotToolbox::env_presets`], as [`Self::commands`] is.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub env: Vec<TogglePick>,
 }
 
 impl SnapshotPhase {
@@ -2503,6 +2592,8 @@ mod tests {
             plan_scope: None,
             divide: None,
             mcp: Vec::new(),
+            commands: Vec::new(),
+            env: Vec::new(),
         }
     }
 
@@ -2662,6 +2753,8 @@ mod tests {
                 allow: Vec::new(),
                 deny: Vec::new(),
             }],
+            commands: Vec::new(),
+            env_presets: Vec::new(),
         }
     }
 
@@ -2734,6 +2827,140 @@ mod tests {
         assert_eq!(frozen.id, server.id);
         assert_eq!(frozen.headers, server.headers);
         assert_eq!((frozen.allow, frozen.deny), (server.allow, server.deny));
+    }
+
+    /// MOD-127 M3 D8: a snapshot written by M2 (a toolbox of servers, a phase with `mcp` picks and
+    /// no other toolbox key) decodes with no command and no preset, and writes its bytes back.
+    #[test]
+    fn an_m2_snapshot_decodes_with_no_command_or_preset() {
+        let mut phase = snapshot_phase(None);
+        phase.mcp = vec![super::McpPick {
+            server: 0,
+            level: crate::model::skill::BindingLevel::Project,
+            active: true,
+        }];
+        let mut snapshot = graph_snapshot(vec![phase], Vec::new());
+        snapshot.toolbox = Some(toolbox_with("docs"));
+        let m2 = serde_json::to_string(&snapshot).expect("encodes");
+        assert!(!m2.contains("\"commands\""), "{m2}");
+        assert!(!m2.contains("\"env_presets\""), "{m2}");
+        assert!(!m2.contains("\"env\":[{"), "no phase `env` picks: {m2}");
+
+        let back: super::GraphSnapshot = serde_json::from_str(&m2).expect("decodes");
+        let toolbox = back.toolbox.as_ref().expect("the servers survive");
+        assert!(toolbox.commands.is_empty() && toolbox.env_presets.is_empty());
+        assert!(back.phases[0].commands.is_empty() && back.phases[0].env.is_empty());
+        assert_eq!(serde_json::to_string(&back).expect("encodes"), m2);
+
+        // An M2 toolbox object read as JSON text, with no new key at all.
+        let raw: super::SnapshotToolbox =
+            serde_json::from_str(r#"{"servers":[]}"#).expect("decodes");
+        assert!(raw.commands.is_empty() && raw.env_presets.is_empty());
+    }
+
+    /// MOD-127 M3 D8: commands, presets and a phase's command and env picks round-trip; a pick is
+    /// `{index, level, active}` and a preset names its secret, never a value.
+    #[test]
+    fn a_frozen_command_and_preset_round_trip() {
+        let mut phase = snapshot_phase(None);
+        phase.commands = vec![super::TogglePick {
+            index: 0,
+            level: crate::model::skill::BindingLevel::Phase,
+            active: true,
+        }];
+        phase.env = vec![super::TogglePick {
+            index: 0,
+            level: crate::model::skill::BindingLevel::Global,
+            active: false,
+        }];
+        let mut snapshot = graph_snapshot(vec![phase], Vec::new());
+        snapshot.toolbox = Some(super::SnapshotToolbox {
+            servers: Vec::new(),
+            commands: vec![super::SnapshotCommand {
+                id: crate::model::ids::CommandId::new(),
+                name: "ship".to_owned(),
+                description: "release".to_owned(),
+                body: "Tag and push.".to_owned(),
+            }],
+            env_presets: vec![super::SnapshotEnvPreset {
+                id: crate::model::ids::EnvPresetId::new(),
+                name: "billing".to_owned(),
+                description: String::new(),
+                entries: vec![
+                    (
+                        "API_TOKEN".to_owned(),
+                        crate::model::mcp::EnvValue::Secret("BILLING_TOKEN".to_owned()),
+                    ),
+                    (
+                        "REGION".to_owned(),
+                        crate::model::mcp::EnvValue::Literal("eu-west".to_owned()),
+                    ),
+                ],
+            }],
+        });
+
+        let json = serde_json::to_value(&snapshot).expect("encodes");
+        assert_eq!(
+            json["phases"][0]["commands"],
+            serde_json::json!([{ "index": 0, "level": "phase", "active": true }])
+        );
+        assert_eq!(
+            json["phases"][0]["env"],
+            serde_json::json!([{ "index": 0, "level": "global", "active": false }])
+        );
+        assert_eq!(json["toolbox"]["commands"][0]["body"], "Tag and push.");
+        assert_eq!(
+            json["toolbox"]["env_presets"][0]["entries"],
+            serde_json::json!([
+                ["API_TOKEN", { "secret": "BILLING_TOKEN" }],
+                ["REGION", { "literal": "eu-west" }]
+            ])
+        );
+        let back: super::GraphSnapshot = serde_json::from_value(json).expect("decodes");
+        assert_eq!(back, snapshot);
+    }
+
+    /// MOD-127 M3 D8: [`super::SnapshotCommand::from`] and [`super::SnapshotEnvPreset::from`] copy
+    /// the record's content and leave out its stamps and author.
+    #[test]
+    fn a_frozen_command_and_preset_are_the_neutral_records() {
+        let now = chrono::Utc::now();
+        let command = crate::model::command::Command {
+            id: crate::model::ids::CommandId::new(),
+            name: "ship".to_owned(),
+            description: "release".to_owned(),
+            body: "Tag and push.".to_owned(),
+            created_by: crate::model::ids::UserId::new(),
+            created_at: now,
+            updated_at: now,
+        };
+        let frozen = super::SnapshotCommand::from(&command);
+        let json = serde_json::to_value(&frozen).expect("encodes");
+        assert!(json.get("created_by").is_none() && json.get("updated_at").is_none());
+        assert_eq!(
+            (frozen.id, frozen.name, frozen.description, frozen.body),
+            (command.id, command.name, command.description, command.body)
+        );
+
+        let preset = crate::model::env_preset::EnvPreset {
+            id: crate::model::ids::EnvPresetId::new(),
+            name: "billing".to_owned(),
+            description: "the billing sandbox".to_owned(),
+            entries: vec![(
+                "API_TOKEN".to_owned(),
+                crate::model::mcp::EnvValue::Secret("BILLING_TOKEN".to_owned()),
+            )],
+            created_by: crate::model::ids::UserId::new(),
+            created_at: now,
+            updated_at: now,
+        };
+        let frozen = super::SnapshotEnvPreset::from(&preset);
+        let json = serde_json::to_value(&frozen).expect("encodes");
+        assert!(json.get("created_by").is_none() && json.get("updated_at").is_none());
+        assert_eq!(
+            (frozen.id, frozen.name, frozen.description, frozen.entries),
+            (preset.id, preset.name, preset.description, preset.entries)
+        );
     }
 
     #[test]

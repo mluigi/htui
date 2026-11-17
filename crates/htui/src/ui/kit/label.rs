@@ -351,6 +351,8 @@ pub const fn binding_kind(kind: BindingKind) -> &'static str {
     match kind {
         BindingKind::Skill => "skill",
         BindingKind::McpServer => "MCP server",
+        BindingKind::Command => "command",
+        BindingKind::EnvPreset => "env preset",
     }
 }
 
@@ -435,13 +437,20 @@ mod tests {
 
     /// `BindingKind` is a plain enum without a generated `ALL`: by hand, checked against
     /// [`binding_kind_after`] as [`SKILL_LEVELS`] is.
-    const BINDING_KINDS: [BindingKind; 2] = [BindingKind::Skill, BindingKind::McpServer];
+    const BINDING_KINDS: [BindingKind; 4] = [
+        BindingKind::Skill,
+        BindingKind::McpServer,
+        BindingKind::Command,
+        BindingKind::EnvPreset,
+    ];
 
     /// The kind after `kind`; a new variant needs an arm here.
     const fn binding_kind_after(kind: BindingKind) -> Option<BindingKind> {
         match kind {
             BindingKind::Skill => Some(BindingKind::McpServer),
-            BindingKind::McpServer => None,
+            BindingKind::McpServer => Some(BindingKind::Command),
+            BindingKind::Command => Some(BindingKind::EnvPreset),
+            BindingKind::EnvPreset => None,
         }
     }
 
@@ -906,7 +915,7 @@ mod tests {
         );
         assert_eq!(
             labels(&words(&BINDING_KINDS, BindingKind::as_str, binding_kind)),
-            ["skill", "MCP server"]
+            ["skill", "MCP server", "command", "env preset"]
         );
         assert_eq!(
             words(McpTransport::ALL, McpTransport::as_str, mcp_transport),

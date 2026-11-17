@@ -15,17 +15,18 @@ use htui_core::model::link::{
     WithdrawLink,
 };
 use htui_core::model::{
-    AgentBox, AgentId, AgentSummary, BatchId, BoundMcp, BoundSkill, BoxId, BoxInfo, BoxProfile,
-    BoxRow, CancelRequest, Claim, CommandRun, Document, DocumentHead, DocumentId, FollowUpSettle,
-    GateOutcome, Item, ItemId, ItemKind, ItemSummary, MemoryEntry, MemoryState, NewCommandRun,
-    NewDocument, NewNote, NewRun, NewRunMemory, NewRunStep, Note, OpenPermission, PendingStop,
-    PermissionChoice, PermissionId, PermissionStatus, PhaseAgent, PhaseId, Project, ProjectId,
-    PromptScope, PromptTemplate, QueueBatch, QueueEntry, QueuedFollowUp, RelaySessionId, Repo,
-    RepoBoxPath, RepoId, Resolution, ResolveScope, ResolvedGraph, ResolvedInput, Run, RunCommand,
-    RunCommandId, RunCommandStatus, RunId, RunMemoryWrite, RunStatus, RunStep, RunStepCommit,
-    RunStepTree, RunSummary, Scope, SessionEvent, SettleOutcome, Status, StepGraphId,
-    StepGraphPhase, StepId, StepOpening, StepOutcome, StepPermission, StepStatus, UpstreamEntry,
-    UserId, WorkspaceId, WorkspaceStop, WorkspaceSummary,
+    AgentBox, AgentId, AgentSummary, BatchId, BoundCommand, BoundEnvPreset, BoundMcp, BoundSkill,
+    BoxId, BoxInfo, BoxProfile, BoxRow, CancelRequest, Claim, CommandRun, Document, DocumentHead,
+    DocumentId, FollowUpSettle, GateOutcome, Item, ItemId, ItemKind, ItemSummary, MemoryEntry,
+    MemoryState, NewCommandRun, NewDocument, NewNote, NewRun, NewRunMemory, NewRunStep, Note,
+    OpenPermission, PendingStop, PermissionChoice, PermissionId, PermissionStatus, PhaseAgent,
+    PhaseId, Project, ProjectId, PromptScope, PromptTemplate, QueueBatch, QueueEntry,
+    QueuedFollowUp, RelaySessionId, Repo, RepoBoxPath, RepoId, Resolution, ResolveScope,
+    ResolvedGraph, ResolvedInput, Run, RunCommand, RunCommandId, RunCommandStatus, RunId,
+    RunMemoryWrite, RunStatus, RunStep, RunStepCommit, RunStepTree, RunSummary, Scope,
+    SessionEvent, SettleOutcome, Status, StepGraphId, StepGraphPhase, StepId, StepOpening,
+    StepOutcome, StepPermission, StepStatus, UpstreamEntry, UserId, WorkspaceId, WorkspaceStop,
+    WorkspaceSummary,
 };
 use htui_core::model::{CollectConsent, CollectSettle, NewRunCollect, RequestCollect, RunCollect};
 use htui_core::model::{Integration, LandOutcome, TargetBinding, TargetId};
@@ -604,6 +605,30 @@ impl htui_core::store::WorkerStore for PgStore {
             bound,
             host,
         }))
+    }
+    async fn create_command(
+        &self,
+        new: htui_core::model::NewCommand,
+    ) -> Result<htui_core::model::Command> {
+        WriteStore::create_command(self, new).await
+    }
+    async fn create_env_preset(
+        &self,
+        new: htui_core::model::NewEnvPreset,
+    ) -> Result<htui_core::model::EnvPreset> {
+        WriteStore::create_env_preset(self, new).await
+    }
+    async fn create_mcp_server(
+        &self,
+        new: htui_core::model::NewMcpServer,
+    ) -> Result<htui_core::model::McpServer> {
+        WriteStore::create_mcp_server(self, new).await
+    }
+    async fn create_skill(
+        &self,
+        new: htui_core::model::NewSkill,
+    ) -> Result<(htui_core::model::Skill, htui_core::model::SkillVersion)> {
+        WriteStore::create_skill(self, new).await
     }
 }
 
@@ -1244,6 +1269,30 @@ impl htui_core::store::WorkerStore for Writer {
             Self::Online(pg) => htui_core::store::WorkerStore::target_binding(pg, id).await,
         }
     }
+    async fn create_command(
+        &self,
+        new: htui_core::model::NewCommand,
+    ) -> Result<htui_core::model::Command> {
+        WriteStore::create_command(self, new).await
+    }
+    async fn create_env_preset(
+        &self,
+        new: htui_core::model::NewEnvPreset,
+    ) -> Result<htui_core::model::EnvPreset> {
+        WriteStore::create_env_preset(self, new).await
+    }
+    async fn create_mcp_server(
+        &self,
+        new: htui_core::model::NewMcpServer,
+    ) -> Result<htui_core::model::McpServer> {
+        WriteStore::create_mcp_server(self, new).await
+    }
+    async fn create_skill(
+        &self,
+        new: htui_core::model::NewSkill,
+    ) -> Result<(htui_core::model::Skill, htui_core::model::SkillVersion)> {
+        WriteStore::create_skill(self, new).await
+    }
 }
 
 impl htui_core::store::WorkerHost for PgStore {
@@ -1316,6 +1365,12 @@ impl htui_core::store::WorkerHost for PgStore {
     }
     async fn bound_mcp_servers(&self, scope: ResolveScope) -> Result<Vec<BoundMcp>> {
         PgStore::bound_mcp_servers(self, scope).await
+    }
+    async fn bound_commands(&self, scope: ResolveScope) -> Result<Vec<BoundCommand>> {
+        PgStore::bound_commands(self, scope).await
+    }
+    async fn bound_env_presets(&self, scope: ResolveScope) -> Result<Vec<BoundEnvPreset>> {
+        PgStore::bound_env_presets(self, scope).await
     }
     async fn missing_tags(&self, item: ItemId, box_id: BoxId) -> Result<Vec<String>> {
         PgStore::missing_tags(self, item, box_id).await
@@ -1428,6 +1483,12 @@ impl htui_core::store::WorkerHost for Backend {
     }
     async fn bound_mcp_servers(&self, scope: ResolveScope) -> Result<Vec<BoundMcp>> {
         Backend::bound_mcp_servers(self, scope).await
+    }
+    async fn bound_commands(&self, scope: ResolveScope) -> Result<Vec<BoundCommand>> {
+        Backend::bound_commands(self, scope).await
+    }
+    async fn bound_env_presets(&self, scope: ResolveScope) -> Result<Vec<BoundEnvPreset>> {
+        Backend::bound_env_presets(self, scope).await
     }
     async fn missing_tags(&self, item: ItemId, box_id: BoxId) -> Result<Vec<String>> {
         Backend::missing_tags(self, item, box_id).await

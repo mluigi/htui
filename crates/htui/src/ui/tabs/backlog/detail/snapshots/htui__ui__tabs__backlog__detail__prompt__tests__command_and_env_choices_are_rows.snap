@@ -1,0 +1,7 @@
+---
+source: crates/htui/src/ui/tabs/backlog/detail/prompt.rs
+expression: text
+---
+command   review · phase · always → rendered
+env       build · project · always → applied BUILD_MODE (replaced by ci), REGISTRY_URL=@REGISTRY
+          team · phase · always → skipped secret_missing TEAM_SECRET

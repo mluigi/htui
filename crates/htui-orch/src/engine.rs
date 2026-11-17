@@ -7440,9 +7440,11 @@ where
             // -- stage 3: the group's one prompt (plan D58) ------------------------------------
             // MOD-127 M2 R2: the prompt is the group's, assembled for its first pending member, but
             // `mcp_choices` is what *this* candidate's own agent launches (`drive_once` plans each
-            // by its own caps), so the record is rewritten per candidate.
+            // by its own caps), so the record is rewritten per candidate; `env_choices` with it
+            // (MOD-127 M3 D10), from the same secrets fetch.
             let mut record = prompt.trim.clone();
-            record.mcp_choices = Box::pin(self.mcp_choices(run, snapshot, step, phase)).await?;
+            (record.mcp_choices, record.env_choices) =
+                Box::pin(self.toolbox_choices(run, snapshot, step, phase)).await?;
             let trim = record
                 .to_value(self.parts.scrubber)
                 .map_err(htui_agent::RecordError::from)?;
@@ -8897,7 +8899,8 @@ where
     /// section is empty, and `phase` renders as the **judged** phase's name (blueprint F-G).
     /// Skills are the judged phase's candidates, resolved as the phase step resolves them (MOD-9
     /// D44, D48); a judge body without `{{skills}}` — the default one among them — records them
-    /// `not_placed`.
+    /// `not_placed`. Commands are the judged phase's frozen ones; a judge body cannot place
+    /// `{{commands}}`, so each is recorded `not_placed` (MOD-127 M3 D10).
     ///
     /// The inner `Err` is a [`JudgeFailure`] the caller lands on a judge row: a candidate with no
     /// recorded prompt or an assembly refusal is `judge_session_failed`, and no template at all is
@@ -9022,6 +9025,7 @@ where
                 &mut notes,
             )
             .await?;
+        let commands = crate::tools::frozen_commands(snapshot.toolbox.as_ref(), &phase.commands);
         let (caps, _scan, _deadline) = settings::resolve_excerpt_caps(&self.parts.app);
         let spec = |reverse: bool| PromptSpec {
             role: TemplateRole::of_name(&template.name),
@@ -9048,6 +9052,9 @@ where
             box_hostname: settings::resolve_box_hostname(Some(&project.settings)),
             // MOD-9 D44, D48: the judged phase's candidates, the same list for both orders.
             skills: skills.clone(),
+            // MOD-127 M3 D9, D10: the judged phase's frozen commands. A judge cannot place
+            // `{{commands}}`, so the assembler records each `not_placed` and renders none.
+            commands: commands.clone(),
             // No pass for a judge (plan D109): its placeholder set cannot place `{{excerpts}}`
             // (`template.rs:188-215`), so a file read here could only reach the audit.
             // MOD-26 OQ-2: a judge runs under no persona, whatever the judged phase names.
@@ -9220,9 +9227,11 @@ where
             .prepare(run.id, judge.id, &[], Isolation::Local, None)
             .await?;
         let jp = judge_phase(phase, prompts.template.clone(), candidate);
-        // MOD-127 M2 D6, D10: a judge shares its phase's picks, launched by the judge's own agent.
+        // MOD-127 M2 D6, D10: a judge shares its phase's picks, launched by the judge's own agent;
+        // its env presets too (M3 D7). Its prompt places no command (M3 D9).
         let mut record = prompts.forward.trim.clone();
-        record.mcp_choices = Box::pin(self.mcp_choices(run, snapshot, judge, &jp)).await?;
+        (record.mcp_choices, record.env_choices) =
+            Box::pin(self.toolbox_choices(run, snapshot, judge, &jp)).await?;
         let trim = record
             .to_value(self.parts.scrubber)
             .map_err(htui_agent::RecordError::from)?;
@@ -9772,13 +9781,17 @@ where
         // MOD-7 milestone 4 (D125): here and not in `phase_spec`, which is also the handoff's
         // builder; a handoff reads no file.
         self.with_excerpts(run, step, item, &mut spec).await?;
+        // MOD-127 M3 D9: the phase's frozen commands, here for the same reason: a handoff places
+        // no `{{commands}}`. A run made before M3 froze none.
+        spec.commands = crate::tools::frozen_commands(snapshot.toolbox.as_ref(), &phase.commands);
         let mut assembled = match assemble(&spec, self.parts.scrubber) {
             Ok(assembled) => assembled,
             Err(refused) => return Ok(Err(StageThree::Refused(refused))),
         };
-        // MOD-127 M2 D10: the record names every server the step resolved and what the launch
-        // will do with it, from the same pass `drive_once` launches by.
-        assembled.trim.mcp_choices = Box::pin(self.mcp_choices(run, snapshot, step, phase)).await?;
+        // MOD-127 M2 D10, M3 D10: the record names every server and env preset the step resolved
+        // and what the launch will do with each, from the same passes `drive_once` launches by.
+        (assembled.trim.mcp_choices, assembled.trim.env_choices) =
+            Box::pin(self.toolbox_choices(run, snapshot, step, phase)).await?;
         Ok(Ok(assembled))
     }
 
@@ -9787,6 +9800,10 @@ where
     /// `drive_once` launches by. Empty when the phase froze no pick (every run made before M2)
     /// and when the step names no agent.
     ///
+    /// MOD-127 M3 D7, D10: and `trim_record.env_choices`, [`crate::tools::plan_env`] over the
+    /// phase's frozen env picks and the same **unmerged** secrets map, fetched once when either
+    /// pick list is non-empty. Empty when the phase froze no preset.
+    ///
     /// `snapshot` is the run's, decoded by the caller. The agent's caps come from a probe driver
     /// ([`Self::caps_of`]), so no scripted banner or resume refusal of the step's own session is
     /// spent on them.
@@ -9794,18 +9811,24 @@ where
     /// # Errors
     /// [`EngineError::Secrets`] when the project's secrets cannot be fetched, as `drive_once`'s
     /// own read would answer; a store read's failure.
-    async fn mcp_choices(
+    async fn toolbox_choices(
         &self,
         run: &Run,
         snapshot: &GraphSnapshot,
         step: &RunStep,
         phase: &SnapshotPhase,
-    ) -> Result<Vec<htui_core::prompt::McpChoice>, EngineError> {
-        if phase.mcp.is_empty() {
-            return Ok(Vec::new());
+    ) -> Result<
+        (
+            Vec<htui_core::prompt::McpChoice>,
+            Vec<htui_core::prompt::EnvChoice>,
+        ),
+        EngineError,
+    > {
+        if phase.mcp.is_empty() && phase.env.is_empty() {
+            return Ok((Vec::new(), Vec::new()));
         }
         let Ok(candidate) = Self::candidate_of(step, phase) else {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), Vec::new()));
         };
         let project = self.project(run.project_id).await?;
         let secrets = self
@@ -9814,13 +9837,19 @@ where
             .env_for(&project)
             .await
             .map_err(EngineError::Secrets)?;
-        Ok(crate::tools::plan_mcp(
-            snapshot.toolbox.as_ref(),
-            &phase.mcp,
-            self.caps_of(&candidate),
-            &secrets,
-        )
-        .choices)
+        let mcp = if phase.mcp.is_empty() {
+            Vec::new()
+        } else {
+            crate::tools::plan_mcp(
+                snapshot.toolbox.as_ref(),
+                &phase.mcp,
+                self.caps_of(&candidate),
+                &secrets,
+            )
+            .choices
+        };
+        let env = crate::tools::plan_env(snapshot.toolbox.as_ref(), &phase.env, &secrets).choices;
+        Ok((mcp, env))
     }
 
     /// What `candidate`'s agent can carry, read from a driver built for a key no script, banner,
@@ -10092,6 +10121,10 @@ where
             // winning (`model::skill::resolve`); the assembler's `select` decides which render and
             // records every candidate in `trim_record.skill_choices`.
             skills,
+            // MOD-127 M3 D9: empty here because this builder is also the handoff's, and a handoff
+            // places no `{{commands}}`; `assemble_prompt` fills the phase's frozen commands for a
+            // phase prompt.
+            commands: Vec::new(),
             // The pass runs in `assemble_prompt` (`Self::with_excerpts`, MOD-7 milestone 4 D125),
             // not here: this builder is also the promote/handoff path's, and a handoff never reads
             // a file. So the caps are recorded and nothing else, and `with_excerpts` replaces this
@@ -10626,7 +10659,7 @@ where
         }
         // MOD-10 D12: the walk's secrets, resolved by this live path's entry (blueprint A-1) and
         // read from the cell here; a provider-less project's env stays empty.
-        let env = self
+        let mut env = self
             .parts
             .secrets
             .env_for(&project)
@@ -10689,9 +10722,14 @@ where
         // MOD-127 M2 D7: the frozen servers this step's agent can carry, planned by the same pass
         // that wrote the prompt's `mcp_choices`; the driver is read for its caps first. A run made
         // before M2 froze no pick, so it is empty and nothing is decoded or resolved live.
+        // MOD-127 M3 D7: the frozen env presets likewise, over the same **unmerged** secrets, so a
+        // preset's key never satisfies a server's `Secret`; merged into `env` just before the spec.
         let driver = (self.parts.driver)(&candidate, key);
-        let mcp = if phase.mcp.is_empty() {
-            crate::tools::McpPlan::default()
+        let (mcp, env_plan) = if phase.mcp.is_empty() && phase.env.is_empty() {
+            (
+                crate::tools::McpPlan::default(),
+                crate::tools::EnvPlan::default(),
+            )
         } else {
             let decoded;
             let snapshot = match snapshot {
@@ -10701,7 +10739,11 @@ where
                     &decoded
                 }
             };
-            crate::tools::plan_mcp(snapshot.toolbox.as_ref(), &phase.mcp, driver.caps(), &env)
+            let toolbox = snapshot.toolbox.as_ref();
+            (
+                crate::tools::plan_mcp(toolbox, &phase.mcp, driver.caps(), &env),
+                crate::tools::plan_env(toolbox, &phase.env, &env),
+            )
         };
         // MOD-11 D10, B-17 (H-25): declared before `session`, so the session — and its agent
         // process — drops first and the token dies after it. Boxed (I-8).
@@ -10730,6 +10772,10 @@ where
         // MOD-127 M2 D9: each server's `deny` first among the rules and in `tools.deny`, then its
         // `allow` pre-approved; `tools.allow` is a real allow-list and is never fed.
         crate::tools::apply_mcp_tools(&mut policy, &mut tools.deny, &mcp);
+        // MOD-127 M3 D7: the presets over the project's secrets, after every plan that reads the
+        // unmerged map; the agent row's launch env sits beneath both, and the drivers' billing
+        // strip and session mark still run after.
+        env_plan.apply(&mut env);
 
         let spec = SessionSpec {
             agent_id: candidate.agent_id,
@@ -10979,6 +11025,8 @@ where
             // MOD-152 D11: the trees `command_run`'s `repo` argument names.
             extra_dirs: extra_dirs.to_vec(),
             transport,
+            // MOD-127 M3 D11, D13: `toolbox_add` is offered to no item step until MOD-121.
+            toolbox_writes: false,
         };
         let lease = host
             .open(scope)
@@ -12717,6 +12765,8 @@ mod tests {
             plan_scope: None,
             divide: None,
             mcp: Vec::new(),
+            commands: Vec::new(),
+            env: Vec::new(),
         };
         let candidates = vec![
             SnapshotCandidate {
@@ -13657,6 +13707,8 @@ mod tests {
             plan_scope: None,
             divide: None,
             mcp: Vec::new(),
+            commands: Vec::new(),
+            env: Vec::new(),
         }
     }
 
@@ -27549,8 +27601,27 @@ mod tests {
                     cwd: spec.cwd.clone(),
                     extra_dirs: Vec::new(),
                     transport: Transport::Acp,
+                    toolbox_writes: false,
                 }]
             );
+        }
+
+        /// MOD-127 M3 D13, R1: the lease an item step opens never sets `toolbox_writes`, the one
+        /// field `toolbox_add`'s `advertised` reads, so an item step is never offered the tool.
+        #[tokio::test(start_paused = true)]
+        async fn an_item_step_s_scope_is_not_offered_toolbox_add() {
+            let host = Arc::new(FakeToolHost::default());
+            let harness = hosted(&host);
+            harness.free_feat_3().await;
+            let (run, _) = started(&harness, ids::HTUI_FEAT_3).await;
+            let opened = host.opened();
+            assert!(!opened.is_empty(), "the prd step opened its lease");
+            for scope in opened {
+                assert_eq!(scope.run_id, run);
+                assert_eq!(scope.item_id, Some(ids::HTUI_FEAT_3));
+                assert!(matches!(scope.fence, StepFence::Lease(_)), "{scope:?}");
+                assert!(!scope.toolbox_writes, "{scope:?}");
+            }
         }
 
         /// MOD-152 D11: the scope carries the isolator's `extra_dirs`, the same list the session
@@ -28284,7 +28355,7 @@ mod tests {
             // The record names the choice the launch made.
             let prd = step_named(&harness, run, 0).await;
             let record = prd.trim_record.expect("the prompt record");
-            assert_eq!(record["v"], serde_json::json!(6));
+            assert_eq!(record["v"], serde_json::json!(7));
             assert_eq!(record["mcp_choices"][0]["name"], serde_json::json!("docs"));
             assert_eq!(
                 record["mcp_choices"][0]["outcome"],
@@ -28799,6 +28870,490 @@ mod tests {
                 workspace: None,
             }))
             .await
+        }
+    }
+
+    /// MOD-127 M3 T7 (D7, D9, D10): a run's frozen commands reach its phase prompts, its frozen
+    /// env presets its agents' environment, and the step record names each choice.
+    mod toolbox_launch {
+        use std::sync::Arc;
+
+        use htui_core::fixtures::ids;
+        use htui_core::model::{
+            Activation, Attachment, BindingChange, BindingKey, BindingRef, CommandId, EnvPresetId,
+            EnvValue, McpServerId, McpTransport, NewCommand, NewEnvPreset, NewMcpServer, RunId,
+            RunMode, RunStep, SnapshotCandidate,
+        };
+        use htui_core::store::{ReadStore as _, WriteStore as _};
+
+        use super::{Harness, snapshot_of};
+        use crate::command::{Command, CommandOutcome, EngineError, GateAnswer};
+        use crate::engine::SessionKey;
+        use crate::fake::{FakeOrchestrator, FakeToolHost};
+        use crate::graph::GraphSource as _;
+
+        fn key(phase: &str) -> SessionKey<'_> {
+            SessionKey {
+                phase,
+                attempt: 1,
+                fanout_index: 0,
+                call: 0,
+            }
+        }
+
+        fn harness() -> Harness {
+            Harness {
+                orch: FakeOrchestrator::demo().with_tool_host(Arc::new(FakeToolHost::default())),
+            }
+        }
+
+        async fn bind(harness: &Harness, target: impl Into<BindingRef>) {
+            harness
+                .orch
+                .store
+                .set_skill_binding(
+                    BindingKey::project(target, ids::PROJECT_HTUI),
+                    None,
+                    BindingChange::Attach(Attachment {
+                        pinned_version: None,
+                        position: 0,
+                        activation: Activation::Always,
+                        globs: Vec::new(),
+                        languages: Vec::new(),
+                    }),
+                )
+                .await
+                .expect("the attach is legal");
+        }
+
+        async fn attach_preset(harness: &Harness, name: &str, entries: Vec<(&str, EnvValue)>) {
+            let preset = harness
+                .orch
+                .store
+                .create_env_preset(NewEnvPreset {
+                    id: EnvPresetId::new(),
+                    name: name.to_owned(),
+                    description: String::new(),
+                    entries: entries
+                        .into_iter()
+                        .map(|(key, value)| (key.to_owned(), value))
+                        .collect(),
+                    created_by: ids::USER,
+                })
+                .await
+                .expect("the preset is legal");
+            bind(harness, preset.id).await;
+        }
+
+        async fn attach_command(harness: &Harness, name: &str, body: &str) {
+            let command = harness
+                .orch
+                .store
+                .create_command(NewCommand {
+                    id: CommandId::new(),
+                    name: name.to_owned(),
+                    description: String::new(),
+                    body: body.to_owned(),
+                    created_by: ids::USER,
+                })
+                .await
+                .expect("the command is legal");
+            bind(harness, command.id).await;
+        }
+
+        async fn attach_server(harness: &Harness, name: &str, env: Vec<(String, EnvValue)>) {
+            let server = harness
+                .orch
+                .store
+                .create_mcp_server(NewMcpServer {
+                    id: McpServerId::new(),
+                    name: name.to_owned(),
+                    description: String::new(),
+                    transport: McpTransport::Stdio,
+                    command: format!("mcp-{name}"),
+                    args: Vec::new(),
+                    url: None,
+                    headers: Vec::new(),
+                    env,
+                    allow: Vec::new(),
+                    deny: Vec::new(),
+                    created_by: ids::USER,
+                })
+                .await
+                .expect("the server is legal");
+            bind(harness, server.id).await;
+        }
+
+        fn literal(text: &str) -> EnvValue {
+            EnvValue::Literal(text.to_owned())
+        }
+
+        async fn start(harness: &Harness) -> Result<CommandOutcome, EngineError> {
+            Box::pin(harness.dispatch(Command::StartRun {
+                item: ids::HTUI_FEAT_3,
+                mode: RunMode::Manual,
+                repo_scope: None,
+                workspace: None,
+            }))
+            .await
+        }
+
+        async fn the_run(harness: &Harness) -> RunId {
+            harness
+                .orch
+                .store
+                .runs(ids::HTUI_FEAT_3)
+                .await
+                .expect("MemStore never fails a read")
+                .into_iter()
+                .find(|run| run.id != ids::RUN_2)
+                .expect("the walk created a run")
+                .id
+        }
+
+        async fn step_at(harness: &Harness, run: RunId, position: i32) -> RunStep {
+            harness
+                .orch
+                .steps(run)
+                .await
+                .into_iter()
+                .find(|step| step.position == position && step.fanout_index == 0)
+                .expect("the walk created the step")
+        }
+
+        async fn approve_prd(harness: &Harness, run: RunId) {
+            let prd = step_at(harness, run, 0).await;
+            Box::pin(harness.dispatch(Command::AnswerGate {
+                run,
+                step: prd.id,
+                answer: GateAnswer::Approved,
+            }))
+            .await
+            .expect("the gate answers");
+        }
+
+        fn env_of(harness: &Harness, phase: &str) -> std::collections::BTreeMap<String, String> {
+            harness
+                .orch
+                .spec_for(&key(phase))
+                .unwrap_or_else(|| panic!("{phase} started"))
+                .env
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_run_launches_with_the_frozen_presets_in_its_env() {
+            let harness = harness();
+            harness.free_feat_3().await;
+            attach_preset(
+                &harness,
+                "build",
+                vec![
+                    ("BUILD_MODE", literal("release")),
+                    ("BUILD_JOBS", literal("4")),
+                ],
+            )
+            .await;
+            start(&harness).await.expect("the walk parks at prd's gate");
+            let run = the_run(&harness).await;
+
+            let env = env_of(&harness, "prd");
+            assert_eq!(env.get("BUILD_MODE").map(String::as_str), Some("release"));
+            assert_eq!(env.get("BUILD_JOBS").map(String::as_str), Some("4"));
+
+            let record = step_at(&harness, run, 0)
+                .await
+                .trim_record
+                .expect("the prompt record");
+            let choice = &record["env_choices"][0];
+            assert_eq!(choice["name"], serde_json::json!("build"));
+            assert_eq!(choice["outcome"], serde_json::json!("applied"));
+            assert_eq!(choice["keys"][0]["key"], serde_json::json!("BUILD_MODE"));
+            assert_eq!(choice["keys"][0]["from"], serde_json::json!("literal"));
+            assert!(
+                !record.to_string().contains("release"),
+                "no value: {record}"
+            );
+
+            // A preset attached after the run started reaches no later step of it.
+            attach_preset(&harness, "late", vec![("LATE_FLAG", literal("on"))]).await;
+            approve_prd(&harness, run).await;
+            let plan = env_of(&harness, "plan");
+            assert_eq!(plan.get("BUILD_MODE").map(String::as_str), Some("release"));
+            assert!(!plan.contains_key("LATE_FLAG"), "{plan:?}");
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_run_renders_its_frozen_commands() {
+            let harness = harness();
+            harness.free_feat_3().await;
+            attach_command(&harness, "review", "Read the diff twice before you answer.").await;
+            start(&harness).await.expect("the walk parks at prd's gate");
+            let run = the_run(&harness).await;
+            let prd = step_at(&harness, run, 0).await;
+            let record = prd.trim_record.as_ref().expect("the prompt record");
+            assert_eq!(
+                record["command_choices"][0]["name"],
+                serde_json::json!("review")
+            );
+            assert_eq!(
+                record["command_choices"][0]["outcome"],
+                serde_json::json!("rendered"),
+                "{record}"
+            );
+
+            // The step's prompt, assembled again, carries the body as the record says.
+            let snapshot = snapshot_of(&harness, run).await;
+            let row = harness.orch.run(run).await;
+            harness_engine!(harness.orch, engine);
+            let prompt = engine
+                .assemble_prompt(
+                    &row,
+                    &snapshot,
+                    &prd,
+                    &snapshot.phases[0],
+                    ids::HTUI_FEAT_3,
+                    None,
+                    false,
+                    None,
+                )
+                .await
+                .expect("no store fault")
+                .expect("the `prd` prompt assembles");
+            assert!(
+                prompt.text.contains(
+                    "<command name=\"review\">\nRead the diff twice before you answer.\n</command>"
+                ),
+                "{}",
+                prompt.text
+            );
+
+            // A handoff of the same step opens with no command (D9: phase role only).
+            let handoff = engine
+                .handoff_opening(
+                    &row,
+                    &snapshot,
+                    &prd,
+                    &snapshot.phases[0],
+                    ids::HTUI_FEAT_3,
+                    &[],
+                    &[],
+                    &[],
+                    None,
+                )
+                .await
+                .expect("the handoff assembles")
+                .0;
+            assert!(!handoff.contains("<command"), "{handoff}");
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_handoff_prompt_carries_no_commands() {
+            let harness = harness();
+            harness.free_feat_3().await;
+            attach_command(&harness, "review", "Read the diff twice.").await;
+            start(&harness).await.expect("the walk parks at prd's gate");
+            let run = the_run(&harness).await;
+            let prd = step_at(&harness, run, 0).await;
+            let snapshot = snapshot_of(&harness, run).await;
+            let row = harness.orch.run(run).await;
+            harness_engine!(harness.orch, engine);
+            let spec = engine
+                .phase_spec(
+                    &row,
+                    &snapshot,
+                    &prd,
+                    &snapshot.phases[0],
+                    ids::HTUI_FEAT_3,
+                    false,
+                    false,
+                )
+                .await
+                .expect("the spec is built")
+                .expect("not strict");
+            assert!(
+                spec.commands.is_empty(),
+                "`phase_spec` is the handoff's builder too: {:?}",
+                spec.commands
+            );
+            let template = harness
+                .orch
+                .graphs()
+                .prompt_template(ids::PROJECT_HTUI, "handoff", None)
+                .await
+                .expect("the fake graph source never fails")
+                .expect("the demo project has a `handoff` template");
+            let spec = crate::promote::handoff_spec(
+                htui_core::prompt::PromptSpec {
+                    commands: crate::tools::frozen_commands(
+                        snapshot.toolbox.as_ref(),
+                        &snapshot.phases[0].commands,
+                    ),
+                    ..spec
+                },
+                &template,
+                &[],
+                &[],
+                None,
+                "why".to_owned(),
+            );
+            assert!(spec.commands.is_empty(), "{:?}", spec.commands);
+        }
+
+        /// MOD-127 M3 D10, R1: a judge's record names its judged phase's commands as it names
+        /// the phase's servers and presets. Its template cannot place `{{commands}}`, so each is
+        /// `not_placed` and the judge's prompt is, byte for byte, the one without them.
+        #[tokio::test(start_paused = true)]
+        async fn a_judge_records_the_phases_commands_not_placed() {
+            use htui_core::prompt::trim::{CommandOutcome, SkipReason};
+
+            let harness = harness();
+            harness.free_feat_3().await;
+            attach_command(&harness, "review", "Read the diff twice.").await;
+            start(&harness).await.expect("the walk parks at prd's gate");
+            let run = the_run(&harness).await;
+            let prd = step_at(&harness, run, 0).await;
+            let snapshot = snapshot_of(&harness, run).await;
+            let row = harness.orch.run(run).await;
+            let phase = &snapshot.phases[0];
+            assert_eq!(phase.commands.len(), 1, "prd froze the bound command");
+            let bare = htui_core::model::SnapshotPhase {
+                commands: Vec::new(),
+                ..phase.clone()
+            };
+            harness_engine!(harness.orch, engine);
+            let with = engine
+                .judge_prompts(&row, &snapshot, phase, 1, &[&prd])
+                .await
+                .expect("the judge's inputs are read")
+                .expect("the judge assembles");
+            let without = engine
+                .judge_prompts(&row, &snapshot, &bare, 1, &[&prd])
+                .await
+                .expect("the judge's inputs are read")
+                .expect("the judge assembles");
+            for (with, without) in [
+                (&with.forward, &without.forward),
+                (&with.reversed, &without.reversed),
+            ] {
+                assert_eq!(with.text, without.text, "the command changes no byte");
+                let choices: Vec<(&str, &CommandOutcome)> = with
+                    .trim
+                    .command_choices
+                    .iter()
+                    .map(|choice| (choice.name.as_str(), &choice.outcome))
+                    .collect();
+                assert_eq!(
+                    choices,
+                    [("review", &CommandOutcome::Skipped(SkipReason::NotPlaced))]
+                );
+                assert!(without.trim.command_choices.is_empty());
+            }
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn an_m2_snapshot_launches_with_no_preset() {
+            let harness = harness();
+            harness.free_feat_3().await;
+            // Only a server is bound at `StartRun`, so the toolbox is what M2 wrote: no
+            // `commands`, no `env_presets`. A preset bound afterwards is never resolved live.
+            attach_server(&harness, "docs", Vec::new()).await;
+            start(&harness).await.expect("the walk parks at prd's gate");
+            let run = the_run(&harness).await;
+            let frozen = harness
+                .orch
+                .run(run)
+                .await
+                .graph_snapshot
+                .expect("a snapshot");
+            assert!(frozen["toolbox"]["servers"].is_array(), "{frozen}");
+            assert!(frozen["toolbox"].get("env_presets").is_none(), "{frozen}");
+            assert!(frozen["toolbox"].get("commands").is_none(), "{frozen}");
+            attach_preset(&harness, "late", vec![("LATE_FLAG", literal("on"))]).await;
+            attach_command(&harness, "late-command", "Too late.").await;
+            approve_prd(&harness, run).await;
+
+            assert!(!env_of(&harness, "plan").contains_key("LATE_FLAG"));
+            let record = step_at(&harness, run, 1)
+                .await
+                .trim_record
+                .expect("the prompt record");
+            assert!(record.get("env_choices").is_none(), "{record}");
+            assert!(record.get("command_choices").is_none(), "{record}");
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_preset_key_never_satisfies_an_mcp_servers_secret() {
+            let harness = Harness {
+                orch: FakeOrchestrator::demo()
+                    .with_tool_host(Arc::new(FakeToolHost::default()))
+                    .with_caps(htui_agent::driver::DriverCaps {
+                        mcp_stdio: true,
+                        mcp_http: true,
+                        ..htui_agent::fake::FakeDriver::full_caps()
+                    }),
+            };
+            harness.free_feat_3().await;
+            attach_preset(
+                &harness,
+                "hosts",
+                vec![("DOCS_HOST", literal("docs.internal"))],
+            )
+            .await;
+            attach_server(
+                &harness,
+                "docs",
+                vec![("HOST".to_owned(), EnvValue::Secret("DOCS_HOST".to_owned()))],
+            )
+            .await;
+            start(&harness).await.expect("the walk parks at prd's gate");
+            let run = the_run(&harness).await;
+
+            let spec = harness.orch.spec_for(&key("prd")).expect("prd started");
+            let named: Vec<&str> = spec.mcp.iter().map(|server| server.name.as_str()).collect();
+            assert_eq!(named, ["htui"], "the preset's key is no project secret");
+            assert_eq!(
+                spec.env.get("DOCS_HOST").map(String::as_str),
+                Some("docs.internal"),
+                "the preset still reaches the agent"
+            );
+            let record = step_at(&harness, run, 0)
+                .await
+                .trim_record
+                .expect("the prompt record");
+            assert_eq!(
+                record["mcp_choices"][0]["outcome"],
+                serde_json::json!({"skipped": {"secret_missing": "DOCS_HOST"}})
+            );
+            assert_eq!(
+                record["env_choices"][0]["outcome"],
+                serde_json::json!("applied")
+            );
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_missing_secret_skips_the_preset_and_the_run_starts() {
+            let harness = harness();
+            harness.free_feat_3().await;
+            attach_preset(
+                &harness,
+                "team",
+                vec![
+                    ("TEAM_MODE", literal("on")),
+                    ("TEAM_KEY", EnvValue::Secret("NOT_THERE".to_owned())),
+                ],
+            )
+            .await;
+            start(&harness).await.expect("the walk parks at prd's gate");
+            let run = the_run(&harness).await;
+            assert!(!env_of(&harness, "prd").contains_key("TEAM_MODE"));
+            let record = step_at(&harness, run, 0)
+                .await
+                .trim_record
+                .expect("the prompt record");
+            assert_eq!(
+                record["env_choices"][0]["outcome"],
+                serde_json::json!({"skipped": {"secret_missing": "NOT_THERE"}})
+            );
         }
     }
 

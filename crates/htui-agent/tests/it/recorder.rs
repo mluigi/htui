@@ -935,6 +935,54 @@ impl WriteStore for SpyStore {
         self.inner.delete_mcp_server(id).await
     }
 
+    async fn commands(&self) -> StoreResult<Vec<htui_core::model::Command>> {
+        self.inner.commands().await
+    }
+
+    async fn create_command(
+        &self,
+        new: htui_core::model::NewCommand,
+    ) -> StoreResult<htui_core::model::Command> {
+        self.inner.create_command(new).await
+    }
+
+    async fn update_command(
+        &self,
+        id: htui_core::model::CommandId,
+        expected: DateTime<Utc>,
+        patch: htui_core::model::CommandPatch,
+    ) -> StoreResult<CasOutcome<htui_core::model::Command>> {
+        self.inner.update_command(id, expected, patch).await
+    }
+
+    async fn delete_command(&self, id: htui_core::model::CommandId) -> StoreResult<u64> {
+        self.inner.delete_command(id).await
+    }
+
+    async fn env_presets(&self) -> StoreResult<Vec<htui_core::model::EnvPreset>> {
+        self.inner.env_presets().await
+    }
+
+    async fn create_env_preset(
+        &self,
+        new: htui_core::model::NewEnvPreset,
+    ) -> StoreResult<htui_core::model::EnvPreset> {
+        self.inner.create_env_preset(new).await
+    }
+
+    async fn update_env_preset(
+        &self,
+        id: htui_core::model::EnvPresetId,
+        expected: DateTime<Utc>,
+        patch: htui_core::model::EnvPresetPatch,
+    ) -> StoreResult<CasOutcome<htui_core::model::EnvPreset>> {
+        self.inner.update_env_preset(id, expected, patch).await
+    }
+
+    async fn delete_env_preset(&self, id: htui_core::model::EnvPresetId) -> StoreResult<u64> {
+        self.inner.delete_env_preset(id).await
+    }
+
     async fn personas(&self) -> StoreResult<Vec<htui_core::model::Persona>> {
         self.inner.personas().await
     }

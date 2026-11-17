@@ -67,6 +67,11 @@ use crate::model::{
     locator_refusal, target_name_refusal,
 };
 use crate::model::{
+    BoundCommand, BoundEnvPreset, Command, CommandCandidate, CommandId, CommandPatch, EnvPreset,
+    EnvPresetId, EnvPresetPatch, NewCommand, NewEnvPreset, command_patch_refusal,
+    new_command_refusal, resolve_commands,
+};
+use crate::model::{
     BoundMcp, McpCandidate, McpServer, McpServerId, McpServerPatch, NewMcpServer,
     mcp_server_patch_refusal, new_mcp_server_refusal, resolve_mcp,
 };
@@ -81,6 +86,9 @@ use crate::model::{
 use crate::model::{COMMAND_LOG_STORE_MAX, CommandLog, StoredCommandLog};
 use crate::model::{DEFAULT_TARGET_KEY, DefaultTarget};
 use crate::model::{EdgeId, GraphBody, GraphScope, NodeBody, PhasePart, StepGraphEdge};
+use crate::model::{
+    EnvPresetCandidate, env_preset_patch_refusal, new_env_preset_refusal, resolve_env_presets,
+};
 use crate::model::{IndexChanges, IndexedCollection, IndexerLease, LeaseTake};
 use crate::model::{IntegrateMode, IntegrateSnapshot, Integration, IntegrationState, LandOutcome};
 use crate::model::{ItemState, latest_graph_run, latest_live_graph_run};
@@ -339,10 +347,17 @@ struct State {
     /// [`WriteStore::skill_bindings`] and written by [`WriteStore::set_skill_binding`].
     skill_bindings: Vec<Binding>,
     /// `mcp_server` (MOD-127 M2 D2): a global registry like `skills`, no versions, no fixture. Its
-    /// attachments are rows of `skill_bindings` whose `skill_id` holds the server's id (`kind =
-    /// 'mcp_server'` in Postgres): the two id spaces are disjoint UUIDv7s, so a row is a server's
-    /// exactly when its `skill_id` is a key here ([`State::binding_key`]).
+    /// attachments are rows of `skill_bindings` whose `target` is [`BindingRef::McpServer`]
+    /// (`kind = 'mcp_server'` in Postgres).
     mcp_servers: HashMap<McpServerId, McpServer>,
+    /// `command` (MOD-127 M3 D3): `mcp_servers`' shape. Its attachments are rows of
+    /// `skill_bindings` whose `target` is [`BindingRef::Command`] (`kind = 'command'` in
+    /// Postgres).
+    commands: HashMap<CommandId, Command>,
+    /// `env_preset` (MOD-127 M3 D4): `commands`' shape. Its attachments are rows of
+    /// `skill_bindings` whose `target` is [`BindingRef::EnvPreset`] (`kind = 'env_preset'` in
+    /// Postgres).
+    env_presets: HashMap<EnvPresetId, EnvPreset>,
     /// `box_tool`, projected by the inherent [`MemStore::box_profile`].
     box_tools: Vec<BoxTool>,
     /// `box.probe_spec_digest`, which `BoxRow` does not carry (D14). Written by
@@ -587,6 +602,8 @@ impl MemStore {
             skill_versions: data.skill_versions,
             skill_bindings: data.skill_bindings,
             mcp_servers: HashMap::new(),
+            commands: HashMap::new(),
+            env_presets: HashMap::new(),
             box_tools: data.box_tools,
             box_probe_digests: HashMap::new(),
             app_settings: BTreeMap::new(),
@@ -800,9 +817,12 @@ impl MemStore {
                 .iter()
                 .filter(|binding| binding_applies(binding, scope))
                 .filter_map(|binding| {
+                    let BindingRef::Skill(skill) = binding.target else {
+                        return None;
+                    };
                     state
                         .skills
-                        .get(&binding.skill_id)
+                        .get(&skill)
                         .map(|skill| (binding.clone(), skill.name.clone()))
                 })
                 .collect();
@@ -824,17 +844,81 @@ impl MemStore {
                 .iter()
                 .filter(|binding| binding_applies(binding, scope))
                 .filter_map(|binding| {
+                    let BindingRef::McpServer(server) = binding.target else {
+                        return None;
+                    };
+                    state.mcp_servers.get(&server).map(|server| McpCandidate {
+                        server: server.clone(),
+                        level: binding.level(),
+                        activation: binding.activation,
+                    })
+                })
+                .collect();
+            resolve_mcp(&candidates)
+        }))
+    }
+
+    /// A step's commands (MOD-127 M3 D6): the `command` attachments that apply in `scope`
+    /// (`binding_applies`, as for [`bound_mcp_servers`](Self::bound_mcp_servers)), resolved
+    /// most-specific-wins by [`resolve_commands`] and ordered by command name bytes. An `off`
+    /// winner is included, inactive.
+    ///
+    /// # Errors
+    ///
+    /// Never; the signature matches `PgStore`'s so `Backend` can dispatch over both.
+    pub async fn bound_commands(&self, scope: ResolveScope) -> Result<Vec<BoundCommand>> {
+        Ok(self.read(|state| {
+            let candidates: Vec<CommandCandidate> = state
+                .skill_bindings
+                .iter()
+                .filter(|binding| binding_applies(binding, scope))
+                .filter_map(|binding| {
+                    let BindingRef::Command(command) = binding.target else {
+                        return None;
+                    };
                     state
-                        .mcp_servers
-                        .get(&McpServerId::from_uuid(binding.skill_id.as_uuid()))
-                        .map(|server| McpCandidate {
-                            server: server.clone(),
+                        .commands
+                        .get(&command)
+                        .map(|command| CommandCandidate {
+                            command: command.clone(),
                             level: binding.level(),
                             activation: binding.activation,
                         })
                 })
                 .collect();
-            resolve_mcp(&candidates)
+            resolve_commands(&candidates)
+        }))
+    }
+
+    /// A step's env presets (MOD-127 M3 D6): the `env_preset` attachments that apply in `scope`
+    /// (`binding_applies`, as for [`bound_mcp_servers`](Self::bound_mcp_servers)), resolved per
+    /// preset most-specific-wins by [`resolve_env_presets`] and ordered by preset name bytes. An
+    /// `off` winner is included, inactive.
+    ///
+    /// # Errors
+    ///
+    /// Never; the signature matches `PgStore`'s so `Backend` can dispatch over both.
+    pub async fn bound_env_presets(&self, scope: ResolveScope) -> Result<Vec<BoundEnvPreset>> {
+        Ok(self.read(|state| {
+            let candidates: Vec<EnvPresetCandidate> = state
+                .skill_bindings
+                .iter()
+                .filter(|binding| binding_applies(binding, scope))
+                .filter_map(|binding| {
+                    let BindingRef::EnvPreset(preset) = binding.target else {
+                        return None;
+                    };
+                    state
+                        .env_presets
+                        .get(&preset)
+                        .map(|preset| EnvPresetCandidate {
+                            preset: preset.clone(),
+                            level: binding.level(),
+                            activation: binding.activation,
+                        })
+                })
+                .collect();
+            resolve_env_presets(&candidates)
         }))
     }
 
@@ -5007,9 +5091,10 @@ impl State {
         rows
     }
 
-    /// D91, MOD-127 D6: the rows `home` lists, sorted by `(skill_id, item_kind_id, phase_id)`
-    /// (`None < Some`, as `NULLS FIRST`; `Uuid`'s `Ord` is byte order, as Postgres's `uuid`
-    /// comparison).
+    /// D91, MOD-127 D6: the rows `home` lists, sorted by `(ref_id, kind, item_kind_id,
+    /// phase_id)` (`None < Some`, as `NULLS FIRST`; `Uuid`'s `Ord` is byte order, as Postgres's
+    /// `uuid` comparison; the kind by its column spelling's bytes, as `COLLATE "C"`). The kind
+    /// breaks the tie of a command or env preset holding another kind's id (MOD-127 M3 R1).
     fn skill_binding_rows(&self, home: BindingHome) -> Vec<Binding> {
         let mut rows: Vec<Binding> = self
             .skill_bindings
@@ -5019,7 +5104,8 @@ impl State {
             .collect();
         rows.sort_by_key(|row| {
             (
-                row.skill_id.as_uuid(),
+                row.target.as_uuid(),
+                row.target.kind().as_str(),
                 row.item_kind_id.map(ItemKindId::as_uuid),
                 row.phase_id.map(PhaseId::as_uuid),
             )
@@ -5027,25 +5113,12 @@ impl State {
         rows
     }
 
-    /// The row at a natural key, `UNIQUE NULLS NOT DISTINCT (skill_id, project_id, phase_id)`.
+    /// The row at a natural key, `UNIQUE NULLS NOT DISTINCT (kind, ref_id, workspace_id,
+    /// project_id, item_kind_id, phase_id)`: the row carries its kind (MOD-127 M3 D1).
     fn skill_binding_at(&self, key: BindingKey) -> Option<&Binding> {
         self.skill_bindings
             .iter()
-            .find(|row| self.binding_key(row) == key)
-    }
-
-    /// The key a stored row sits under, kind included: a row whose `skill_id` is a registered
-    /// server's id is that server's attachment (MOD-127 M2 D1; [`State::mcp_servers`]).
-    fn binding_key(&self, row: &Binding) -> BindingKey {
-        let server = McpServerId::from_uuid(row.skill_id.as_uuid());
-        BindingKey {
-            target: if self.mcp_servers.contains_key(&server) {
-                BindingRef::McpServer(server)
-            } else {
-                BindingRef::Skill(row.skill_id)
-            },
-            ..BindingKey::of(row)
-        }
+            .find(|row| BindingKey::of(row) == key)
     }
 
     /// Every server, by `name` bytes (`COLLATE "C"`).
@@ -5151,7 +5224,192 @@ impl State {
         }
         let before = self.skill_bindings.len();
         self.skill_bindings
-            .retain(|row| row.skill_id.as_uuid() != id.as_uuid());
+            .retain(|row| row.target != BindingRef::McpServer(id));
+        Ok(u64::try_from(before - self.skill_bindings.len()).unwrap_or(u64::MAX))
+    }
+
+    /// Every command, by `name` bytes (`COLLATE "C"`).
+    fn command_rows(&self) -> Vec<Command> {
+        let mut rows: Vec<Command> = self.commands.values().cloned().collect();
+        rows.sort_by(|left, right| left.name.as_bytes().cmp(right.name.as_bytes()));
+        rows
+    }
+
+    /// Order: [`new_command_refusal`]; `require_user(created_by, "command.created_by")`; a taken
+    /// id → `already_exists("command", id)`; a taken name → `already_exists("command", name)`.
+    /// Both stamps are `now`. An id another kind holds is no refusal: the binding key carries the
+    /// kind (MOD-127 M3 D1).
+    fn create_command(&mut self, new: NewCommand, now: DateTime<Utc>) -> Result<Command> {
+        if let Some(refusal) = new_command_refusal(&new) {
+            return Err(StoreError::Constraint(refusal));
+        }
+        self.require_user(new.created_by, "command.created_by")?;
+        if self.commands.contains_key(&new.id) {
+            return Err(StoreError::Constraint(already_exists("command", new.id)));
+        }
+        if self.commands.values().any(|row| row.name == new.name) {
+            return Err(StoreError::Constraint(already_exists("command", &new.name)));
+        }
+        let command = Command {
+            id: new.id,
+            name: new.name,
+            description: new.description,
+            body: new.body,
+            created_by: new.created_by,
+            created_at: now,
+            updated_at: now,
+        };
+        self.commands.insert(command.id, command.clone());
+        Ok(command)
+    }
+
+    /// `update_mcp_server`'s shape: `NotFound("command")` → `Stale(current)` →
+    /// [`command_patch_refusal`] → a name another row holds → apply and stamp `now` (an all-`None`
+    /// patch still stamps, as the Postgres trigger does).
+    fn update_command(
+        &mut self,
+        id: CommandId,
+        expected: DateTime<Utc>,
+        patch: CommandPatch,
+        now: DateTime<Utc>,
+    ) -> Result<CasOutcome<Command>> {
+        let current = self
+            .commands
+            .get(&id)
+            .cloned()
+            .ok_or_else(|| StoreError::NotFound {
+                entity: "command",
+                id: id.to_string(),
+            })?;
+        if current.updated_at != expected {
+            return Ok(CasOutcome::Stale(current));
+        }
+        if let Some(refusal) = command_patch_refusal(&current, &patch) {
+            return Err(StoreError::Constraint(refusal));
+        }
+        if let Some(name) = &patch.name
+            && self
+                .commands
+                .values()
+                .any(|row| row.id != id && row.name == *name)
+        {
+            return Err(StoreError::Constraint(already_exists("command", name)));
+        }
+        let row = self
+            .commands
+            .get_mut(&id)
+            .expect("the row was read a statement ago under the same lock");
+        patch.apply(row);
+        row.updated_at = now;
+        Ok(CasOutcome::Applied(row.clone()))
+    }
+
+    /// Removes the command and every attachment that names it (`toolbox_binding.ref_id` has no
+    /// foreign key, M1 D3), returning how many attachments went.
+    fn delete_command(&mut self, id: CommandId) -> Result<u64> {
+        if self.commands.remove(&id).is_none() {
+            return Err(StoreError::NotFound {
+                entity: "command",
+                id: id.to_string(),
+            });
+        }
+        let before = self.skill_bindings.len();
+        self.skill_bindings
+            .retain(|row| row.target != BindingRef::Command(id));
+        Ok(u64::try_from(before - self.skill_bindings.len()).unwrap_or(u64::MAX))
+    }
+
+    /// Every env preset, by `name` bytes (`COLLATE "C"`).
+    fn env_preset_rows(&self) -> Vec<EnvPreset> {
+        let mut rows: Vec<EnvPreset> = self.env_presets.values().cloned().collect();
+        rows.sort_by(|left, right| left.name.as_bytes().cmp(right.name.as_bytes()));
+        rows
+    }
+
+    /// `create_command`'s order: [`new_env_preset_refusal`];
+    /// `require_user(created_by, "env_preset.created_by")`; a taken id →
+    /// `already_exists("env_preset", id)`; a taken name → `already_exists("env_preset", name)`.
+    /// Both stamps are `now`. The entries are kept in the order given.
+    fn create_env_preset(&mut self, new: NewEnvPreset, now: DateTime<Utc>) -> Result<EnvPreset> {
+        if let Some(refusal) = new_env_preset_refusal(&new) {
+            return Err(StoreError::Constraint(refusal));
+        }
+        self.require_user(new.created_by, "env_preset.created_by")?;
+        if self.env_presets.contains_key(&new.id) {
+            return Err(StoreError::Constraint(already_exists("env_preset", new.id)));
+        }
+        if self.env_presets.values().any(|row| row.name == new.name) {
+            return Err(StoreError::Constraint(already_exists(
+                "env_preset",
+                &new.name,
+            )));
+        }
+        let preset = EnvPreset {
+            id: new.id,
+            name: new.name,
+            description: new.description,
+            entries: new.entries,
+            created_by: new.created_by,
+            created_at: now,
+            updated_at: now,
+        };
+        self.env_presets.insert(preset.id, preset.clone());
+        Ok(preset)
+    }
+
+    /// `update_command`'s shape: `NotFound("env_preset")` → `Stale(current)` →
+    /// [`env_preset_patch_refusal`] → a name another row holds → apply and stamp `now` (an
+    /// all-`None` patch still stamps, as the Postgres trigger does).
+    fn update_env_preset(
+        &mut self,
+        id: EnvPresetId,
+        expected: DateTime<Utc>,
+        patch: EnvPresetPatch,
+        now: DateTime<Utc>,
+    ) -> Result<CasOutcome<EnvPreset>> {
+        let current = self
+            .env_presets
+            .get(&id)
+            .cloned()
+            .ok_or_else(|| StoreError::NotFound {
+                entity: "env_preset",
+                id: id.to_string(),
+            })?;
+        if current.updated_at != expected {
+            return Ok(CasOutcome::Stale(current));
+        }
+        if let Some(refusal) = env_preset_patch_refusal(&current, &patch) {
+            return Err(StoreError::Constraint(refusal));
+        }
+        if let Some(name) = &patch.name
+            && self
+                .env_presets
+                .values()
+                .any(|row| row.id != id && row.name == *name)
+        {
+            return Err(StoreError::Constraint(already_exists("env_preset", name)));
+        }
+        let row = self
+            .env_presets
+            .get_mut(&id)
+            .expect("the row was read a statement ago under the same lock");
+        patch.apply(row);
+        row.updated_at = now;
+        Ok(CasOutcome::Applied(row.clone()))
+    }
+
+    /// Removes the env preset and every attachment that names it (`toolbox_binding.ref_id` has no
+    /// foreign key, M1 D3), returning how many attachments went.
+    fn delete_env_preset(&mut self, id: EnvPresetId) -> Result<u64> {
+        if self.env_presets.remove(&id).is_none() {
+            return Err(StoreError::NotFound {
+                entity: "env_preset",
+                id: id.to_string(),
+            });
+        }
+        let before = self.skill_bindings.len();
+        self.skill_bindings
+            .retain(|row| row.target != BindingRef::EnvPreset(id));
         Ok(u64::try_from(before - self.skill_bindings.len()).unwrap_or(u64::MAX))
     }
 
@@ -5461,18 +5719,16 @@ impl State {
             return Ok(CasOutcome::Stale(current));
         }
         // The target's own facts; an `mcp_server` attachment has no name to quote and no versions
-        // (MOD-127 M2 D4), and its row keeps the server's id in `skill_id`.
-        let (skill, skill_name) = match key.target {
-            BindingRef::Skill(skill) => (
-                skill,
-                self.skills
-                    .get(&skill)
-                    .map(|row| row.name.clone())
-                    .ok_or_else(|| StoreError::NotFound {
-                        entity: "skill",
-                        id: skill.to_string(),
-                    })?,
-            ),
+        // (MOD-127 M2 D4).
+        let skill_name = match key.target {
+            BindingRef::Skill(skill) => self
+                .skills
+                .get(&skill)
+                .map(|row| row.name.clone())
+                .ok_or_else(|| StoreError::NotFound {
+                    entity: "skill",
+                    id: skill.to_string(),
+                })?,
             BindingRef::McpServer(server) => {
                 if !self.mcp_servers.contains_key(&server) {
                     return Err(StoreError::NotFound {
@@ -5480,7 +5736,25 @@ impl State {
                         id: server.to_string(),
                     });
                 }
-                (SkillId::from_uuid(server.as_uuid()), String::new())
+                String::new()
+            }
+            BindingRef::Command(command) => {
+                if !self.commands.contains_key(&command) {
+                    return Err(StoreError::NotFound {
+                        entity: "command",
+                        id: command.to_string(),
+                    });
+                }
+                String::new()
+            }
+            BindingRef::EnvPreset(preset) => {
+                if !self.env_presets.contains_key(&preset) {
+                    return Err(StoreError::NotFound {
+                        entity: "env_preset",
+                        id: preset.to_string(),
+                    });
+                }
+                String::new()
             }
         };
         let project_slug = match key.project {
@@ -5541,12 +5815,14 @@ impl State {
             BindingChange::Attach(attachment) => attachment,
         };
         let versions: Vec<i32> = match key.target {
-            BindingRef::Skill(_) => self
+            BindingRef::Skill(skill) => self
                 .skill_version_rows(skill)
                 .iter()
                 .map(|row| row.version)
                 .collect(),
-            BindingRef::McpServer(_) => Vec::new(),
+            BindingRef::McpServer(_) | BindingRef::Command(_) | BindingRef::EnvPreset(_) => {
+                Vec::new()
+            }
         };
         let repos: Vec<String> = key
             .project
@@ -5573,7 +5849,7 @@ impl State {
 
         let row = Binding {
             id: current.map_or_else(SkillBindingId::new, |row| row.id),
-            skill_id: skill,
+            target: key.target,
             workspace_id: key.workspace,
             project_id: key.project,
             item_kind_id: key.item_kind,
@@ -13001,6 +13277,56 @@ impl WriteStore for MemStore {
         self.write(|state| state.delete_mcp_server(id))
     }
 
+    // command (MOD-127 M3 D3)
+
+    async fn commands(&self) -> Result<Vec<Command>> {
+        Ok(self.read(State::command_rows))
+    }
+
+    async fn create_command(&self, new: NewCommand) -> Result<Command> {
+        let now = self.now();
+        self.write(|state| state.create_command(new, now))
+    }
+
+    async fn update_command(
+        &self,
+        id: CommandId,
+        expected: DateTime<Utc>,
+        patch: CommandPatch,
+    ) -> Result<CasOutcome<Command>> {
+        let now = self.now();
+        self.write(|state| state.update_command(id, expected, patch, now))
+    }
+
+    async fn delete_command(&self, id: CommandId) -> Result<u64> {
+        self.write(|state| state.delete_command(id))
+    }
+
+    // env_preset (MOD-127 M3 D4)
+
+    async fn env_presets(&self) -> Result<Vec<EnvPreset>> {
+        Ok(self.read(State::env_preset_rows))
+    }
+
+    async fn create_env_preset(&self, new: NewEnvPreset) -> Result<EnvPreset> {
+        let now = self.now();
+        self.write(|state| state.create_env_preset(new, now))
+    }
+
+    async fn update_env_preset(
+        &self,
+        id: EnvPresetId,
+        expected: DateTime<Utc>,
+        patch: EnvPresetPatch,
+    ) -> Result<CasOutcome<EnvPreset>> {
+        let now = self.now();
+        self.write(|state| state.update_env_preset(id, expected, patch, now))
+    }
+
+    async fn delete_env_preset(&self, id: EnvPresetId) -> Result<u64> {
+        self.write(|state| state.delete_env_preset(id))
+    }
+
     async fn personas(&self) -> Result<Vec<Persona>> {
         Ok(self.read(State::persona_rows))
     }
@@ -15470,7 +15796,7 @@ mod tests {
         });
         data.skill_bindings.push(crate::model::Binding {
             id: crate::model::SkillBindingId::new(),
-            skill_id: house,
+            target: crate::model::BindingRef::Skill(house),
             workspace_id: None,
             project_id: None,
             item_kind_id: None,

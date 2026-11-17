@@ -227,8 +227,8 @@ fn a_template_cannot_place_the_persona_placeholder() {
     assert_eq!(Placeholder::Persona.token(), "persona");
     assert_eq!(
         Placeholder::ALL.len(),
-        20,
-        "the internal placeholder is not listed"
+        21,
+        "the internal placeholder is not listed (twenty, plus MOD-127 M3 D9's `commands`)"
     );
     assert!(!Placeholder::ALL.contains(&Placeholder::Persona));
     for role in [

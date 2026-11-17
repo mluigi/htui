@@ -16,7 +16,10 @@
 //! (blueprint H-28).
 
 use htui_core::model::{ChoiceReason, ItemId, SkillChoice};
-use htui_core::prompt::{McpChoice, McpOutcome, Section, TrimRecord};
+use htui_core::prompt::{
+    CommandChoice, CommandOutcome, EnvChoice, EnvOutcome, EnvSource, McpChoice, McpOutcome,
+    Section, TrimRecord,
+};
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::text::{Line, Text};
@@ -238,6 +241,26 @@ fn render_lines(preview: &PromptPreview) -> Vec<Row> {
     if !record.mcp_choices.is_empty() {
         lines.push(Row::default());
     }
+    // MOD-127 M3 D10: one row per command and one per env preset the step resolved, in the `mcp`
+    // style: one the prompt or the launch did not carry (off, not placed, a secret missing) is dim
+    // and says why.
+    for (index, choice) in record.command_choices.iter().enumerate() {
+        let label = if index == 0 { "command" } else { "" };
+        lines.push(Row {
+            text: labelled(label, &command_line(choice)),
+            dim: choice.outcome != CommandOutcome::Rendered,
+        });
+    }
+    for (index, choice) in record.env_choices.iter().enumerate() {
+        let label = if index == 0 { "env" } else { "" };
+        lines.push(Row {
+            text: labelled(label, &env_line(choice)),
+            dim: choice.outcome != EnvOutcome::Applied,
+        });
+    }
+    if !(record.command_choices.is_empty() && record.env_choices.is_empty()) {
+        lines.push(Row::default());
+    }
     for (index, note) in record.notes.iter().enumerate() {
         let label = if index == 0 { "notes" } else { "" };
         lines.push(Row::plain(labelled(label, note)));
@@ -283,6 +306,58 @@ fn mcp_line(choice: &McpChoice) -> String {
     let outcome = match &choice.outcome {
         McpOutcome::Rendered => "rendered".to_owned(),
         McpOutcome::Skipped(reason) => format!("skipped {}", reason.describe()),
+    };
+    format!(
+        "{} \u{b7} {} \u{b7} {} \u{2192} {outcome}",
+        choice.name.replace(['\n', '\r'], " "),
+        label::skill_level(choice.level),
+        label::activation(choice.activation),
+    )
+}
+
+/// One command choice as the pane lists it, in [`mcp_line`]'s shape: the outcome is `rendered`,
+/// or `skipped <reason>` (`off`, `not_placed`).
+fn command_line(choice: &CommandChoice) -> String {
+    let outcome = match &choice.outcome {
+        CommandOutcome::Rendered => "rendered".to_owned(),
+        CommandOutcome::Skipped(reason) => format!("skipped {}", reason.describe()),
+    };
+    format!(
+        "{} \u{b7} {} \u{b7} {} \u{2192} {outcome}",
+        choice.name.replace(['\n', '\r'], " "),
+        label::skill_level(choice.level),
+        label::activation(choice.activation),
+    )
+}
+
+/// One env preset choice as the pane lists it, in [`mcp_line`]'s shape: the outcome is
+/// `applied` followed by its keys (a secret's key names the secret, `KEY=@NAME` as the form
+/// writes it; a key a later preset set again says by whom), or `skipped <reason>` (`off`,
+/// `secret_missing <NAME>`). Names only: a value is in no record.
+fn env_line(choice: &EnvChoice) -> String {
+    let outcome = match &choice.outcome {
+        EnvOutcome::Applied => {
+            let keys: Vec<String> = choice
+                .keys
+                .iter()
+                .map(|key| {
+                    let text = match &key.from {
+                        EnvSource::Literal => key.key.clone(),
+                        EnvSource::Secret(name) => format!("{}=@{name}", key.key),
+                    };
+                    match &key.replaced_by {
+                        Some(by) => format!("{text} (replaced by {by})"),
+                        None => text,
+                    }
+                })
+                .collect();
+            if keys.is_empty() {
+                "applied".to_owned()
+            } else {
+                format!("applied {}", keys.join(", "))
+            }
+        }
+        EnvOutcome::Skipped(reason) => format!("skipped {}", reason.describe()),
     };
     format!(
         "{} \u{b7} {} \u{b7} {} \u{2192} {outcome}",
@@ -869,6 +944,89 @@ mod tests {
         );
         assert_eq!(rows[at + 2], Row::default(), "a blank row closes the block");
         assert_eq!(rows[at + 3].text, labelled("notes", "a note"));
+    }
+
+    /// MOD-127 M3 D10: one `command` row per command choice and one `env` row per preset choice,
+    /// in the `mcp` row style: an applied preset names its keys (and who replaced one), a skipped
+    /// one is dim and says why, by name and never by value.
+    #[test]
+    fn command_and_env_choices_are_rows() {
+        use crate::ui::tabs::backlog::detail::compose::bench::{Shell, drawn};
+        use htui_core::model::{CommandId, EnvPresetId};
+        use htui_core::prompt::{
+            CommandChoice, CommandOutcome, EnvChoice, EnvKeyChoice, EnvOutcome, EnvSource,
+            SkipReason,
+        };
+
+        let mut preview = previewed(&["implement"]);
+        let assembled = preview.outcome.as_mut().expect("the fixture assembles");
+        assembled.trim.skill_choices.clear();
+        assembled.trim.command_choices = vec![CommandChoice {
+            command: CommandId::new(),
+            name: "review".to_owned(),
+            level: BindingLevel::Phase,
+            activation: Activation::Always,
+            active: true,
+            outcome: CommandOutcome::Rendered,
+        }];
+        let key = |key: &str, from, replaced_by: Option<&str>| EnvKeyChoice {
+            key: key.to_owned(),
+            from,
+            replaced_by: replaced_by.map(str::to_owned),
+        };
+        assembled.trim.env_choices = vec![
+            EnvChoice {
+                preset: EnvPresetId::new(),
+                name: "build".to_owned(),
+                level: BindingLevel::Project,
+                activation: Activation::Always,
+                active: true,
+                outcome: EnvOutcome::Applied,
+                keys: vec![
+                    key("BUILD_MODE", EnvSource::Literal, Some("ci")),
+                    key(
+                        "REGISTRY_URL",
+                        EnvSource::Secret("REGISTRY".to_owned()),
+                        None,
+                    ),
+                ],
+            },
+            EnvChoice {
+                preset: EnvPresetId::new(),
+                name: "team".to_owned(),
+                level: BindingLevel::Phase,
+                activation: Activation::Always,
+                active: true,
+                outcome: EnvOutcome::Skipped(SkipReason::SecretMissing("TEAM_SECRET".to_owned())),
+                keys: Vec::new(),
+            },
+        ];
+
+        let rows = render_lines(&preview);
+        let at = rows
+            .iter()
+            .position(|row| row.text.starts_with(&labelled("command", "")))
+            .unwrap_or_else(|| panic!("the command choice is a row: {rows:#?}"));
+        assert!(!rows[at].dim, "a rendered command is not dim");
+        assert!(!rows[at + 1].dim, "an applied preset is not dim");
+        assert!(rows[at + 2].dim, "a skipped preset is dim");
+        assert_eq!(rows[at + 3], Row::default(), "a blank row closes the block");
+
+        let shell = Shell::new();
+        let mut tab = PromptTab::new();
+        tab.on_item_change(Some(htui_core::fixtures::ids::HTUI_FEAT_1));
+        tab.on_reply(
+            &StoreReply::PromptPreview(Box::new(preview)),
+            &mut shell.ctx(),
+        );
+        let drawn = drawn(110, 60, |frame, area| tab.render(frame, area, &shell.ctx()));
+        let text: String = drawn
+            .lines()
+            .skip_while(|row| !row.contains(&labelled("command", "")))
+            .take(4)
+            .map(|row| format!("{}\n", row.trim_end()))
+            .collect();
+        insta::assert_snapshot!(text);
     }
 
     /// The fixture's assembled prompt for FEAT-1, its budget from the app setting's default, one

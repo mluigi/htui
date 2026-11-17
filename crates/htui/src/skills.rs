@@ -19,9 +19,10 @@
 
 use chrono::{DateTime, Utc};
 use htui_core::model::{
-    Binding, BindingKey, BindingRef, EnvValue, ItemKind, McpServer, McpServerId, McpTransport,
-    NewMcpServer, NewSkill, NewSkillVersion, ProjectId, RepoBoxPath, Scope, Skill, SkillId,
-    SkillVersion, StepGraph, StepGraphPhase, WorkspaceId,
+    Binding, BindingKey, BindingRef, Command, CommandId, EnvPreset, EnvPresetId, EnvValue,
+    ItemKind, McpServer, McpServerId, McpTransport, NewCommand, NewEnvPreset, NewMcpServer,
+    NewSkill, NewSkillVersion, ProjectId, RepoBoxPath, Scope, Skill, SkillId, SkillVersion,
+    StepGraph, StepGraphPhase, WorkspaceId,
 };
 use htui_core::store::{BindingHome, CasOutcome, Result, StoreError, WriteStore as _};
 use htui_store::{Backend, DATABASE_UNREACHABLE, PROMPT_ON_SERVER_ONLY, Writer};
@@ -42,6 +43,12 @@ pub struct SkillsSnapshot {
     /// [`global`](Self::global), [`workspaces`](Self::workspaces) and
     /// [`projects`](Self::projects) whose [`mcp_server_of`](Self::mcp_server_of) answers `Some`.
     pub mcp_servers: Vec<McpServer>,
+    /// The commands in `name` byte order (MOD-127 M3 D3). Their attachments are the rows whose
+    /// [`command_of`](Self::command_of) answers `Some`.
+    pub commands: Vec<Command>,
+    /// The env presets in `name` byte order (MOD-127 M3 D4). Their attachments are the rows whose
+    /// [`env_preset_of`](Self::env_preset_of) answers `Some`.
+    pub env_presets: Vec<EnvPreset>,
     /// The global attachments (`skill_bindings(BindingHome::Global)`), in D91 order.
     pub global: Vec<Binding>,
     /// One entry per workspace the view attaches at: the scope's workspace
@@ -78,7 +85,7 @@ pub struct SkillEntry {
 pub struct ProjectSkills {
     /// Which project.
     pub project: ProjectId,
-    /// Its project, item-kind and phase attachments, `(skill_id, item_kind_id, phase_id)` byte
+    /// Its project, item-kind and phase attachments, `(ref_id, item_kind_id, phase_id)` byte
     /// order with the project row first (D91, MOD-127 D6).
     pub bindings: Vec<Binding>,
     /// Its item kinds, by `position` (the store's order): the rows an item-kind attachment sits
@@ -152,22 +159,58 @@ impl SkillsSnapshot {
         self.mcp_servers.iter().find(|server| server.name == name)
     }
 
-    /// The server a stored attachment row attaches; `None` for a skill's row. A row carries the
-    /// target's id only (`Binding::skill_id`), and the two id spaces are disjoint UUIDv7s, so a
-    /// row is a server's exactly when its id is a server's here.
+    /// The server a stored attachment row attaches; `None` for another kind's row, and for a
+    /// server this snapshot does not hold.
     #[must_use]
     pub fn mcp_server_of(&self, row: &Binding) -> Option<&McpServer> {
-        self.mcp_server(McpServerId::from_uuid(row.skill_id.as_uuid()))
+        match row.target {
+            BindingRef::McpServer(server) => self.mcp_server(server),
+            BindingRef::Skill(_) | BindingRef::Command(_) | BindingRef::EnvPreset(_) => None,
+        }
     }
 
-    /// The key a stored row sits under, of either kind (`BindingKey::of` reads every row as a
-    /// skill's).
-    fn key_of(&self, row: &Binding) -> BindingKey {
-        let mut key = BindingKey::of(row);
-        if let Some(server) = self.mcp_server_of(row) {
-            key.target = BindingRef::McpServer(server.id);
+    /// One command; `None` when none has that id.
+    #[must_use]
+    pub fn command(&self, id: CommandId) -> Option<&Command> {
+        self.commands.iter().find(|command| command.id == id)
+    }
+
+    /// The command named `name`.
+    #[must_use]
+    pub fn command_by_name(&self, name: &str) -> Option<&Command> {
+        self.commands.iter().find(|command| command.name == name)
+    }
+
+    /// The command a stored attachment row attaches; `None` for another kind's row, and for a
+    /// command this snapshot does not hold.
+    #[must_use]
+    pub fn command_of(&self, row: &Binding) -> Option<&Command> {
+        match row.target {
+            BindingRef::Command(command) => self.command(command),
+            BindingRef::Skill(_) | BindingRef::McpServer(_) | BindingRef::EnvPreset(_) => None,
         }
-        key
+    }
+
+    /// One env preset; `None` when none has that id.
+    #[must_use]
+    pub fn env_preset(&self, id: EnvPresetId) -> Option<&EnvPreset> {
+        self.env_presets.iter().find(|preset| preset.id == id)
+    }
+
+    /// The env preset named `name`.
+    #[must_use]
+    pub fn env_preset_by_name(&self, name: &str) -> Option<&EnvPreset> {
+        self.env_presets.iter().find(|preset| preset.name == name)
+    }
+
+    /// The env preset a stored attachment row attaches; `None` for another kind's row, and for a
+    /// preset this snapshot does not hold.
+    #[must_use]
+    pub fn env_preset_of(&self, row: &Binding) -> Option<&EnvPreset> {
+        match row.target {
+            BindingRef::EnvPreset(preset) => self.env_preset(preset),
+            BindingRef::Skill(_) | BindingRef::McpServer(_) | BindingRef::Command(_) => None,
+        }
     }
 
     /// The row at `key`: from that workspace's `bindings` when `key.workspace` is set, from
@@ -181,7 +224,7 @@ impl SkillsSnapshot {
             (None, None) => &self.global,
             (None, Some(project)) => &self.project(project)?.bindings,
         };
-        rows.iter().find(|row| self.key_of(row) == key)
+        rows.iter().find(|row| BindingKey::of(row) == key)
     }
 }
 
@@ -199,6 +242,12 @@ pub enum StaleWhat {
     /// [`StoreRequest::EditMcpServer`] or [`StoreRequest::DeleteMcpServer`]: the server changed
     /// since the form opened, or is gone.
     McpServer(McpServerId),
+    /// [`StoreRequest::EditCommand`] or [`StoreRequest::DeleteCommand`]: the command changed since
+    /// the form opened, or is gone (MOD-127 M3).
+    Command(CommandId),
+    /// [`StoreRequest::EditEnvPreset`] or [`StoreRequest::DeleteEnvPreset`]: the preset changed
+    /// since the form opened, or is gone (MOD-127 M3).
+    EnvPreset(EnvPresetId),
 }
 
 /// One read (D81, D97), through the writer: `skill_bindings(BindingHome::Global)`; the scope
@@ -206,7 +255,7 @@ pub enum StaleWhat {
 /// `scope.project_ids`, in that order, `skill_bindings(BindingHome::Project(p))`, `item_kinds(p)`,
 /// `step_graphs(p)` without the override graphs, `phases(g)` per graph and `repos(p)`'s names;
 /// then `skills()` and
-/// `skill_versions(s)` per skill.
+/// `skill_versions(s)` per skill; then `mcp_servers()`, `commands()` and `env_presets()`.
 ///
 /// `box_paths` is this box's `repo_box_path` rows, read by the caller once per request through
 /// the `Backend` (never once per repo), empty when the box is unregistered: each project's
@@ -277,9 +326,13 @@ pub async fn snapshot(
     // After the attachments, as the skills are: a server created in between is attached by no
     // row read above, never the other way round.
     let mcp_servers = writer.mcp_servers().await?;
+    let commands = writer.commands().await?;
+    let env_presets = writer.env_presets().await?;
     Ok(SkillsSnapshot {
         skills,
         mcp_servers,
+        commands,
+        env_presets,
         global,
         workspaces,
         projects,
@@ -309,6 +362,15 @@ pub const READ_NAME: &str = REQUEST_NAMES[0];
 /// pins them to [`StoreRequest::name`].
 pub const MCP_REQUEST_NAMES: [&str; 3] =
     ["create_mcp_server", "edit_mcp_server", "delete_mcp_server"];
+
+/// The three command request names, in [`StoreRequest`] order (MOD-127 M3 T9), pinned to
+/// [`StoreRequest::name`] as [`MCP_REQUEST_NAMES`] is.
+pub const COMMAND_REQUEST_NAMES: [&str; 3] = ["create_command", "edit_command", "delete_command"];
+
+/// The three env preset request names, in [`StoreRequest`] order (MOD-127 M3 T9), pinned to
+/// [`StoreRequest::name`] as [`MCP_REQUEST_NAMES`] is.
+pub const ENV_PRESET_REQUEST_NAMES: [&str; 3] =
+    ["create_env_preset", "edit_env_preset", "delete_env_preset"];
 
 /// What a new MCP server is made of: [`NewMcpServer`] without the two fields the worker fills,
 /// the id it mints and `created_by` (`R-NF-3`). The store's own refusals word the bad shapes.
@@ -375,6 +437,108 @@ impl McpServerWrite {
     }
 }
 
+/// What a new command is made of: [`NewCommand`] without the id the worker mints and the
+/// `created_by` it fills (`R-NF-3`). The store's own refusals word the bad shapes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandDraft {
+    /// `command.name`.
+    pub name: String,
+    /// `command.description`.
+    pub description: String,
+    /// `command.body`.
+    pub body: String,
+}
+
+/// What one command write did, carried by [`StoreReply::CommandWritten`] beside the snapshot
+/// re-read. Ids, names and counts only: a body stays in the snapshot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CommandWrite {
+    /// [`StoreRequest::CreateCommand`]: the command landed.
+    Created {
+        /// The id the worker minted.
+        command: CommandId,
+        /// The name, as stored.
+        name: String,
+    },
+    /// [`StoreRequest::EditCommand`]: the patch applied.
+    Edited {
+        /// Which command.
+        command: CommandId,
+        /// The name, as stored.
+        name: String,
+    },
+    /// [`StoreRequest::DeleteCommand`]: the command and its attachments are gone.
+    Deleted {
+        /// Which command.
+        command: CommandId,
+        /// How many attachment rows went with it.
+        bindings: u64,
+    },
+}
+
+impl CommandWrite {
+    /// The [`StoreRequest::name`] of the write this answers (what the view's `busy` holds).
+    #[must_use]
+    pub const fn request_name(&self) -> &'static str {
+        match self {
+            Self::Created { .. } => COMMAND_REQUEST_NAMES[0],
+            Self::Edited { .. } => COMMAND_REQUEST_NAMES[1],
+            Self::Deleted { .. } => COMMAND_REQUEST_NAMES[2],
+        }
+    }
+}
+
+/// What a new env preset is made of: [`NewEnvPreset`] without the id the worker mints and the
+/// `created_by` it fills (`R-NF-3`). The store's own refusals word the bad shapes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnvPresetDraft {
+    /// `env_preset.name`.
+    pub name: String,
+    /// `env_preset.description`.
+    pub description: String,
+    /// `env_preset.entries`, in order: secrets by name ([`EnvValue::Secret`]), never by value.
+    pub entries: Vec<(String, EnvValue)>,
+}
+
+/// What one env preset write did, carried by [`StoreReply::EnvPresetWritten`] beside the
+/// snapshot re-read. Ids, names and counts only.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EnvPresetWrite {
+    /// [`StoreRequest::CreateEnvPreset`]: the preset landed.
+    Created {
+        /// The id the worker minted.
+        preset: EnvPresetId,
+        /// The name, as stored.
+        name: String,
+    },
+    /// [`StoreRequest::EditEnvPreset`]: the patch applied.
+    Edited {
+        /// Which preset.
+        preset: EnvPresetId,
+        /// The name, as stored.
+        name: String,
+    },
+    /// [`StoreRequest::DeleteEnvPreset`]: the preset and its attachments are gone.
+    Deleted {
+        /// Which preset.
+        preset: EnvPresetId,
+        /// How many attachment rows went with it.
+        bindings: u64,
+    },
+}
+
+impl EnvPresetWrite {
+    /// The [`StoreRequest::name`] of the write this answers (what the view's `busy` holds).
+    #[must_use]
+    pub const fn request_name(&self) -> &'static str {
+        match self {
+            Self::Created { .. } => ENV_PRESET_REQUEST_NAMES[0],
+            Self::Edited { .. } => ENV_PRESET_REQUEST_NAMES[1],
+            Self::Deleted { .. } => ENV_PRESET_REQUEST_NAMES[2],
+        }
+    }
+}
+
 /// What one skill write did (MOD-59 D2), carried by [`StoreReply::SkillWritten`] beside the
 /// snapshot re-read. Ids, names, keys and tokens only: a body stays in the snapshot.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -437,13 +601,14 @@ impl SkillWrite {
 /// the row it names is gone: `NotFound` of the skill for `EditSkill`; of the skill or
 /// `skill_version` for `SaveSkillVersion`; of the skill, workspace, project, `item_kind` or `step_graph_phase` for
 /// `SetSkillBinding`. Every other refusal stays an error, so [`crate::store_worker::serve`]
-/// answers `Failed` with the store's sentence.
+/// answers `Failed` with the store's sentence (`BindingFailed`, with the key's kind, for
+/// `SetSkillBinding`: MOD-127 M3 R2).
 ///
 /// # Errors
 /// Whatever the seam reports; offline, [`StoreError::Unreachable`] with `PROMPT_ON_SERVER_ONLY`
 /// for the read (skills are not mirrored, the Templates read's sentence) and
 /// `DATABASE_UNREACHABLE` for the four writes and the import; [`StoreError::Backend`] for a
-/// request that is not one of this module's six.
+/// request that is not one of this module's.
 ///
 /// The import answers [`StoreReply::SkillImports`]: the report of every file and a fresh snapshot.
 /// A file that lost its token is a row of the report while the rest of the batch lands, so an
@@ -553,8 +718,8 @@ pub async fn serve(backend: &Backend, request: &StoreRequest) -> Result<StoreRep
                 Ok(CasOutcome::Stale(_))
                 | Err(StoreError::NotFound {
                     entity:
-                        "skill" | "mcp_server" | "project" | "step_graph_phase" | "workspace"
-                        | "item_kind",
+                        "skill" | "mcp_server" | "command" | "env_preset" | "project"
+                        | "step_graph_phase" | "workspace" | "item_kind",
                     ..
                 }) => WriteOutcome::Stale(StaleWhat::Binding(*key)),
                 Err(other) => return Err(other),
@@ -626,6 +791,119 @@ pub async fn serve(backend: &Backend, request: &StoreRequest) -> Result<StoreRep
             };
             answer_mcp(backend, &writer, scope, landed).await
         }
+        StoreRequest::CreateCommand { scope, draft } => {
+            let writer = write_access(backend)?;
+            let created_by = backend.this_user().await?;
+            // As a skill create: a refusal has no token to have spent, so it is `Failed`.
+            let command = writer
+                .create_command(NewCommand {
+                    id: CommandId::new(),
+                    name: draft.name.clone(),
+                    description: draft.description.clone(),
+                    body: draft.body.clone(),
+                    created_by,
+                })
+                .await?;
+            let landed = WriteOutcome::Applied(CommandWrite::Created {
+                command: command.id,
+                name: command.name,
+            });
+            answer_kind(backend, &writer, scope, landed, command_written).await
+        }
+        StoreRequest::EditCommand {
+            scope,
+            id,
+            expected,
+            patch,
+        } => {
+            let writer = write_access(backend)?;
+            let landed = match writer
+                .update_command(*id, *expected, (**patch).clone())
+                .await
+            {
+                Ok(CasOutcome::Applied(row)) => WriteOutcome::Applied(CommandWrite::Edited {
+                    command: row.id,
+                    name: row.name,
+                }),
+                Ok(CasOutcome::Stale(_))
+                | Err(StoreError::NotFound {
+                    entity: "command", ..
+                }) => WriteOutcome::Stale(StaleWhat::Command(*id)),
+                Err(other) => return Err(other),
+            };
+            answer_kind(backend, &writer, scope, landed, command_written).await
+        }
+        StoreRequest::DeleteCommand { scope, id } => {
+            let writer = write_access(backend)?;
+            let landed = match writer.delete_command(*id).await {
+                Ok(bindings) => WriteOutcome::Applied(CommandWrite::Deleted {
+                    command: *id,
+                    bindings,
+                }),
+                Err(StoreError::NotFound {
+                    entity: "command", ..
+                }) => WriteOutcome::Stale(StaleWhat::Command(*id)),
+                Err(other) => return Err(other),
+            };
+            answer_kind(backend, &writer, scope, landed, command_written).await
+        }
+        StoreRequest::CreateEnvPreset { scope, draft } => {
+            let writer = write_access(backend)?;
+            let created_by = backend.this_user().await?;
+            let preset = writer
+                .create_env_preset(NewEnvPreset {
+                    id: EnvPresetId::new(),
+                    name: draft.name.clone(),
+                    description: draft.description.clone(),
+                    entries: draft.entries.clone(),
+                    created_by,
+                })
+                .await?;
+            let landed = WriteOutcome::Applied(EnvPresetWrite::Created {
+                preset: preset.id,
+                name: preset.name,
+            });
+            answer_kind(backend, &writer, scope, landed, env_preset_written).await
+        }
+        StoreRequest::EditEnvPreset {
+            scope,
+            id,
+            expected,
+            patch,
+        } => {
+            let writer = write_access(backend)?;
+            let landed = match writer
+                .update_env_preset(*id, *expected, (**patch).clone())
+                .await
+            {
+                Ok(CasOutcome::Applied(row)) => WriteOutcome::Applied(EnvPresetWrite::Edited {
+                    preset: row.id,
+                    name: row.name,
+                }),
+                Ok(CasOutcome::Stale(_))
+                | Err(StoreError::NotFound {
+                    entity: "env_preset",
+                    ..
+                }) => WriteOutcome::Stale(StaleWhat::EnvPreset(*id)),
+                Err(other) => return Err(other),
+            };
+            answer_kind(backend, &writer, scope, landed, env_preset_written).await
+        }
+        StoreRequest::DeleteEnvPreset { scope, id } => {
+            let writer = write_access(backend)?;
+            let landed = match writer.delete_env_preset(*id).await {
+                Ok(bindings) => WriteOutcome::Applied(EnvPresetWrite::Deleted {
+                    preset: *id,
+                    bindings,
+                }),
+                Err(StoreError::NotFound {
+                    entity: "env_preset",
+                    ..
+                }) => WriteOutcome::Stale(StaleWhat::EnvPreset(*id)),
+                Err(other) => return Err(other),
+            };
+            answer_kind(backend, &writer, scope, landed, env_preset_written).await
+        }
         StoreRequest::ImportSkills { scope, paths } => {
             // The filesystem is read here and not in the view (`R-NF-3`): the walk is unbounded
             // work and the UI task must not carry it. The reply re-reads the whole snapshot, so the
@@ -638,7 +916,7 @@ pub async fn serve(backend: &Backend, request: &StoreRequest) -> Result<StoreRep
                 report,
             })))
         }
-        // `try_serve` routes exactly this module's six variants here, so the last arm is
+        // `try_serve` routes exactly this module's variants here, so the last arm is
         // unreachable from the shell; a caller that reached it anyway is better told which request
         // it sent than killed.
         other => Err(StoreError::Backend(format!(
@@ -693,18 +971,52 @@ async fn answer_mcp(
     scope: &Scope,
     landed: WriteOutcome<McpServerWrite, StaleWhat>,
 ) -> Result<StoreReply> {
+    answer_kind(backend, writer, scope, landed, |snapshot, outcome| {
+        StoreReply::McpServerWritten { snapshot, outcome }
+    })
+    .await
+}
+
+/// [`answer`] for a write of a toolbox kind with its own reply (MOD-127 M2 T7, M3 T9): `wrap`
+/// builds that reply from the re-read (or its failure, rendered through `Display`: the write
+/// landed either way) and the outcome; a stale write answers `SkillsStale`.
+async fn answer_kind<W>(
+    backend: &Backend,
+    writer: &Writer,
+    scope: &Scope,
+    landed: WriteOutcome<W, StaleWhat>,
+    wrap: fn(std::result::Result<Box<SkillsSnapshot>, String>, W) -> StoreReply,
+) -> Result<StoreReply> {
     let fresh = reread(backend, writer, scope).await;
     landed.answer(
         fresh,
-        |snapshot, outcome| StoreReply::McpServerWritten {
-            snapshot: snapshot.map(Box::new).map_err(|err| err.to_string()),
-            outcome,
+        |snapshot, outcome| {
+            wrap(
+                snapshot.map(Box::new).map_err(|err| err.to_string()),
+                outcome,
+            )
         },
         |snapshot, what| StoreReply::SkillsStale {
             snapshot: Box::new(snapshot),
             what,
         },
     )
+}
+
+/// The reply to a command write that applied.
+fn command_written(
+    snapshot: std::result::Result<Box<SkillsSnapshot>, String>,
+    outcome: CommandWrite,
+) -> StoreReply {
+    StoreReply::CommandWritten { snapshot, outcome }
+}
+
+/// The reply to an env preset write that applied.
+fn env_preset_written(
+    snapshot: std::result::Result<Box<SkillsSnapshot>, String>,
+    outcome: EnvPresetWrite,
+) -> StoreReply {
+    StoreReply::EnvPresetWritten { snapshot, outcome }
 }
 
 /// The snapshot after a write. Its callers are past `write_access`, so this box's paths are read
@@ -728,17 +1040,18 @@ fn written(reread: Result<SkillsSnapshot>, outcome: SkillWrite) -> StoreReply {
 #[cfg(test)]
 mod tests {
     use super::{
-        MCP_REQUEST_NAMES, McpServerDraft, McpServerWrite, READ_NAME, REQUEST_NAMES, SkillWrite,
-        SkillsSnapshot, StaleWhat, serve, written,
+        COMMAND_REQUEST_NAMES, CommandDraft, CommandWrite, ENV_PRESET_REQUEST_NAMES,
+        EnvPresetDraft, EnvPresetWrite, MCP_REQUEST_NAMES, McpServerDraft, McpServerWrite,
+        READ_NAME, REQUEST_NAMES, SkillWrite, SkillsSnapshot, StaleWhat, serve, written,
     };
     use crate::store_worker::{self, StoreReply, StoreRequest};
     use crate::templates::TemplateBody;
     use chrono::{DateTime, Duration, Utc};
     use htui_core::fixtures::{self, ids};
     use htui_core::model::{
-        Activation, Attachment, BindingChange, BindingKey, EnvValue, McpServerId, McpServerPatch,
-        McpTransport, NewRepo, PhaseId, RepoBoxPath, RepoId, Scope, SkillId, SkillPatch, StepGraph,
-        StepGraphId,
+        Activation, Attachment, BindingChange, BindingKey, BindingKind, CommandId, CommandPatch,
+        EnvPresetId, EnvPresetPatch, EnvValue, McpServerId, McpServerPatch, McpTransport, NewRepo,
+        PhaseId, RepoBoxPath, RepoId, Scope, SkillId, SkillPatch, StepGraph, StepGraphId,
     };
     use htui_core::store::{MemStore, StoreError, WriteStore as _};
     use htui_store::{Backend, CacheStore, DATABASE_UNREACHABLE, PROMPT_ON_SERVER_ONLY};
@@ -1409,12 +1722,41 @@ mod tests {
                 "{name}"
             );
             match store_worker::serve(&backend, write).await {
-                StoreReply::Failed { request, message } => {
+                StoreReply::Failed { request, message } if *name != REQUEST_NAMES[4] => {
                     assert_eq!(request, *name);
+                    assert!(message.contains(DATABASE_UNREACHABLE), "{message}");
+                }
+                // MOD-127 M3 R2 (L3): an attach is refused by its key's kind.
+                StoreReply::BindingFailed { kind, message } if *name == REQUEST_NAMES[4] => {
+                    assert_eq!(kind, BindingKind::Skill);
                     assert!(message.contains(DATABASE_UNREACHABLE), "{message}");
                 }
                 other => panic!("an offline {name} is refused, not {other:?}"),
             }
+        }
+    }
+
+    /// MOD-127 M3 R2 (L3): a refused attach names its key's kind, so the view of that kind alone
+    /// takes it, whichever toolbox kind the key attaches.
+    #[tokio::test]
+    async fn a_refused_attach_names_its_kind() {
+        let (_root, backend) = offline().await;
+        let scope = htui_scope();
+        let keys = [
+            BindingKey::global(McpServerId::new()),
+            BindingKey::global(CommandId::new()),
+            BindingKey::global(EnvPresetId::new()),
+            demo_phase_key(),
+        ];
+        for key in keys {
+            let reply =
+                store_worker::serve(&backend, &bind(&scope, key, None, BindingChange::Detach))
+                    .await;
+            let StoreReply::BindingFailed { kind, message } = reply else {
+                panic!("a refused attach answers `BindingFailed`, got {reply:?}")
+            };
+            assert_eq!(kind, key.target.kind());
+            assert!(message.contains(DATABASE_UNREACHABLE), "{message}");
         }
     }
 
@@ -1773,6 +2115,462 @@ mod tests {
             },
             McpServerWrite::Deleted {
                 server: id,
+                bindings: 0,
+            },
+        ];
+        for (outcome, request) in outcomes.iter().zip(&samples) {
+            assert_eq!(outcome.request_name(), request.name(), "{outcome:?}");
+        }
+    }
+
+    fn command_draft(name: &str) -> CommandDraft {
+        CommandDraft {
+            name: name.to_owned(),
+            description: format!("{name}, briefly"),
+            body: format!("Do the {name} thing.\n"),
+        }
+    }
+
+    fn create_command(scope: &Scope, name: &str) -> StoreRequest {
+        StoreRequest::CreateCommand {
+            scope: scope.clone(),
+            draft: Box::new(command_draft(name)),
+        }
+    }
+
+    fn edit_command(
+        scope: &Scope,
+        id: CommandId,
+        expected: DateTime<Utc>,
+        description: &str,
+    ) -> StoreRequest {
+        StoreRequest::EditCommand {
+            scope: scope.clone(),
+            id,
+            expected,
+            patch: Box::new(CommandPatch {
+                description: Some(description.to_owned()),
+                ..CommandPatch::default()
+            }),
+        }
+    }
+
+    fn delete_command(scope: &Scope, id: CommandId) -> StoreRequest {
+        StoreRequest::DeleteCommand {
+            scope: scope.clone(),
+            id,
+        }
+    }
+
+    fn preset_draft(name: &str) -> EnvPresetDraft {
+        EnvPresetDraft {
+            name: name.to_owned(),
+            description: format!("{name}, briefly"),
+            entries: vec![
+                ("RUST_LOG".to_owned(), EnvValue::Literal("debug".to_owned())),
+                ("DOCS_TOKEN".to_owned(), EnvValue::Secret("docs".to_owned())),
+            ],
+        }
+    }
+
+    fn create_preset(scope: &Scope, name: &str) -> StoreRequest {
+        StoreRequest::CreateEnvPreset {
+            scope: scope.clone(),
+            draft: Box::new(preset_draft(name)),
+        }
+    }
+
+    fn edit_preset(
+        scope: &Scope,
+        id: EnvPresetId,
+        expected: DateTime<Utc>,
+        description: &str,
+    ) -> StoreRequest {
+        StoreRequest::EditEnvPreset {
+            scope: scope.clone(),
+            id,
+            expected,
+            patch: Box::new(EnvPresetPatch {
+                description: Some(description.to_owned()),
+                ..EnvPresetPatch::default()
+            }),
+        }
+    }
+
+    fn delete_preset(scope: &Scope, id: EnvPresetId) -> StoreRequest {
+        StoreRequest::DeleteEnvPreset {
+            scope: scope.clone(),
+            id,
+        }
+    }
+
+    /// The snapshot and outcome of a `CommandWritten` reply whose re-read succeeded.
+    async fn applied_command(
+        backend: &Backend,
+        request: &StoreRequest,
+    ) -> (SkillsSnapshot, CommandWrite) {
+        match serve(backend, request).await {
+            Ok(StoreReply::CommandWritten {
+                snapshot: Ok(snapshot),
+                outcome,
+            }) => (*snapshot, outcome),
+            other => panic!("{} answered {other:?}", request.name()),
+        }
+    }
+
+    /// The snapshot and outcome of an `EnvPresetWritten` reply whose re-read succeeded.
+    async fn applied_preset(
+        backend: &Backend,
+        request: &StoreRequest,
+    ) -> (SkillsSnapshot, EnvPresetWrite) {
+        match serve(backend, request).await {
+            Ok(StoreReply::EnvPresetWritten {
+                snapshot: Ok(snapshot),
+                outcome,
+            }) => (*snapshot, outcome),
+            other => panic!("{} answered {other:?}", request.name()),
+        }
+    }
+
+    #[tokio::test]
+    async fn create_edit_delete_a_command() {
+        let backend = demo();
+        let scope = platform_scope(&backend).await;
+
+        let (snapshot, outcome) =
+            applied_command(&backend, &create_command(&scope, "review")).await;
+        let CommandWrite::Created { command, name } = outcome else {
+            panic!("a create answers `Created`, not {outcome:?}")
+        };
+        assert_eq!(name, "review");
+        let row = snapshot.command(command).expect("the re-read holds it");
+        assert_eq!(row.body, "Do the review thing.\n");
+        assert_eq!(
+            row.created_by,
+            backend.this_user().await.expect("this user"),
+            "the worker fills `created_by`"
+        );
+        assert_eq!(
+            snapshot.command_by_name("review").map(|row| row.id),
+            Some(command)
+        );
+
+        let token = row.updated_at;
+        let (snapshot, outcome) =
+            applied_command(&backend, &edit_command(&scope, command, token, "Review it")).await;
+        assert_eq!(
+            outcome,
+            CommandWrite::Edited {
+                command,
+                name: "review".to_owned()
+            }
+        );
+        let row = snapshot.command(command).expect("still there");
+        assert_eq!(row.description, "Review it");
+        assert!(row.updated_at > token, "the store stamped the edit");
+
+        let (snapshot, outcome) = applied_command(&backend, &delete_command(&scope, command)).await;
+        assert_eq!(
+            outcome,
+            CommandWrite::Deleted {
+                command,
+                bindings: 0
+            }
+        );
+        assert!(snapshot.commands.is_empty());
+    }
+
+    #[tokio::test]
+    async fn create_edit_delete_an_env_preset() {
+        let backend = demo();
+        let scope = platform_scope(&backend).await;
+
+        let (snapshot, outcome) = applied_preset(&backend, &create_preset(&scope, "debug")).await;
+        let EnvPresetWrite::Created { preset, name } = outcome else {
+            panic!("a create answers `Created`, not {outcome:?}")
+        };
+        assert_eq!(name, "debug");
+        let row = snapshot.env_preset(preset).expect("the re-read holds it");
+        assert_eq!(row.entries, preset_draft("debug").entries, "in their order");
+        assert_eq!(
+            row.created_by,
+            backend.this_user().await.expect("this user"),
+            "the worker fills `created_by`"
+        );
+        assert_eq!(
+            snapshot.env_preset_by_name("debug").map(|row| row.id),
+            Some(preset)
+        );
+
+        let token = row.updated_at;
+        let (snapshot, outcome) =
+            applied_preset(&backend, &edit_preset(&scope, preset, token, "Loud logs")).await;
+        assert_eq!(
+            outcome,
+            EnvPresetWrite::Edited {
+                preset,
+                name: "debug".to_owned()
+            }
+        );
+        let row = snapshot.env_preset(preset).expect("still there");
+        assert_eq!(row.description, "Loud logs");
+        assert!(row.updated_at > token, "the store stamped the edit");
+
+        let (snapshot, outcome) = applied_preset(&backend, &delete_preset(&scope, preset)).await;
+        assert_eq!(
+            outcome,
+            EnvPresetWrite::Deleted {
+                preset,
+                bindings: 0
+            }
+        );
+        assert!(snapshot.env_presets.is_empty());
+    }
+
+    /// A refusal that is no lost token (a bad or taken name, a bad entry) stays an error.
+    #[tokio::test]
+    async fn a_command_or_preset_refusal_is_an_error_not_a_stale() {
+        let backend = demo();
+        let scope = platform_scope(&backend).await;
+        applied_command(&backend, &create_command(&scope, "review")).await;
+        applied_preset(&backend, &create_preset(&scope, "debug")).await;
+
+        for bad in ["review", "Review", "-review"] {
+            let err = serve(&backend, &create_command(&scope, bad))
+                .await
+                .expect_err("refused");
+            assert!(matches!(err, StoreError::Constraint(_)), "{bad}: {err:?}");
+        }
+        let mut leaky = preset_draft("leaky");
+        leaky.entries = vec![("API_TOKEN".to_owned(), EnvValue::Literal("x".to_owned()))];
+        for request in [
+            create_preset(&scope, "debug"),
+            create_preset(&scope, "Debug"),
+            StoreRequest::CreateEnvPreset {
+                scope: scope.clone(),
+                draft: Box::new(leaky),
+            },
+        ] {
+            let err = serve(&backend, &request).await.expect_err("refused");
+            assert!(matches!(err, StoreError::Constraint(_)), "{err:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stale_command_edit_answers_stale() {
+        let backend = demo();
+        let scope = platform_scope(&backend).await;
+        let (snapshot, outcome) =
+            applied_command(&backend, &create_command(&scope, "review")).await;
+        let CommandWrite::Created { command, .. } = outcome else {
+            panic!("{outcome:?}")
+        };
+        let token = snapshot.command(command).expect("created").updated_at;
+        applied_command(&backend, &edit_command(&scope, command, token, "first")).await;
+
+        // The spent token: stale, the snapshot is the fresh one, the other writer's text stands.
+        let (snapshot, what) =
+            stale(&backend, &edit_command(&scope, command, token, "second")).await;
+        assert_eq!(what, StaleWhat::Command(command));
+        assert_eq!(
+            snapshot.command(command).expect("kept").description,
+            "first"
+        );
+
+        // A command that is gone: edit and delete both answer stale for it.
+        let gone = CommandId::new();
+        for request in [
+            edit_command(&scope, gone, token, "x"),
+            delete_command(&scope, gone),
+        ] {
+            let (_, what) = stale(&backend, &request).await;
+            assert_eq!(what, StaleWhat::Command(gone), "{}", request.name());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stale_env_preset_edit_answers_stale() {
+        let backend = demo();
+        let scope = platform_scope(&backend).await;
+        let (snapshot, outcome) = applied_preset(&backend, &create_preset(&scope, "debug")).await;
+        let EnvPresetWrite::Created { preset, .. } = outcome else {
+            panic!("{outcome:?}")
+        };
+        let token = snapshot.env_preset(preset).expect("created").updated_at;
+        applied_preset(&backend, &edit_preset(&scope, preset, token, "first")).await;
+
+        let (snapshot, what) = stale(&backend, &edit_preset(&scope, preset, token, "second")).await;
+        assert_eq!(what, StaleWhat::EnvPreset(preset));
+        assert_eq!(
+            snapshot.env_preset(preset).expect("kept").description,
+            "first"
+        );
+
+        let gone = EnvPresetId::new();
+        for request in [
+            edit_preset(&scope, gone, token, "x"),
+            delete_preset(&scope, gone),
+        ] {
+            let (_, what) = stale(&backend, &request).await;
+            assert_eq!(what, StaleWhat::EnvPreset(gone), "{}", request.name());
+        }
+    }
+
+    #[tokio::test]
+    async fn the_snapshot_lists_commands_presets_and_their_bindings() {
+        let backend = demo();
+        let scope = platform_scope(&backend).await;
+        let before = read(&backend, &scope).await;
+        assert!(before.commands.is_empty(), "the demo holds no command");
+        assert!(before.env_presets.is_empty(), "the demo holds no preset");
+
+        let (_, outcome) = applied_command(&backend, &create_command(&scope, "review")).await;
+        let CommandWrite::Created { command, .. } = outcome else {
+            panic!("{outcome:?}")
+        };
+        applied_command(&backend, &create_command(&scope, "audit")).await;
+        let (_, outcome) = applied_preset(&backend, &create_preset(&scope, "debug")).await;
+        let EnvPresetWrite::Created { preset, .. } = outcome else {
+            panic!("{outcome:?}")
+        };
+        applied_preset(&backend, &create_preset(&scope, "ci")).await;
+
+        let command_key = BindingKey::global(command);
+        applied(
+            &backend,
+            &bind(&scope, command_key, None, BindingChange::Attach(always())),
+        )
+        .await;
+        let preset_key = BindingKey::global(preset);
+        let (snapshot, _) = applied(
+            &backend,
+            &bind(&scope, preset_key, None, BindingChange::Attach(always())),
+        )
+        .await;
+
+        let names: Vec<&str> = snapshot
+            .commands
+            .iter()
+            .map(|row| row.name.as_str())
+            .collect();
+        assert_eq!(names, ["audit", "review"], "name byte order");
+        let names: Vec<&str> = snapshot
+            .env_presets
+            .iter()
+            .map(|row| row.name.as_str())
+            .collect();
+        assert_eq!(names, ["ci", "debug"], "name byte order");
+
+        let row = snapshot.binding(command_key).expect("the command's row");
+        assert!(
+            snapshot.command_of(row).is_some_and(|c| c.id == command),
+            "the row says which command it attaches"
+        );
+        assert!(snapshot.env_preset_of(row).is_none(), "and no preset");
+        assert!(snapshot.mcp_server_of(row).is_none(), "and no server");
+        let row = snapshot.binding(preset_key).expect("the preset's row");
+        assert!(
+            snapshot.env_preset_of(row).is_some_and(|p| p.id == preset),
+            "the row says which preset it attaches"
+        );
+        assert!(snapshot.command_of(row).is_none(), "and no command");
+        assert_eq!(snapshot.global.len(), 2);
+
+        // Deleting each takes its binding with it, and says how many.
+        let (_, outcome) = applied_command(&backend, &delete_command(&scope, command)).await;
+        assert_eq!(
+            outcome,
+            CommandWrite::Deleted {
+                command,
+                bindings: 1
+            }
+        );
+        let (snapshot, outcome) = applied_preset(&backend, &delete_preset(&scope, preset)).await;
+        assert_eq!(
+            outcome,
+            EnvPresetWrite::Deleted {
+                preset,
+                bindings: 1
+            }
+        );
+        assert!(snapshot.global.is_empty());
+    }
+
+    #[tokio::test]
+    async fn offline_command_and_preset_writes_are_refused() {
+        let (_dir, backend) = offline().await;
+        let scope = htui_scope();
+        let command = CommandId::new();
+        let preset = EnvPresetId::new();
+        for write in [
+            create_command(&scope, "review"),
+            edit_command(&scope, command, DateTime::UNIX_EPOCH, "x"),
+            delete_command(&scope, command),
+            create_preset(&scope, "debug"),
+            edit_preset(&scope, preset, DateTime::UNIX_EPOCH, "x"),
+            delete_preset(&scope, preset),
+        ] {
+            assert_eq!(
+                serve(&backend, &write).await.err(),
+                Some(StoreError::Unreachable(DATABASE_UNREACHABLE.to_owned())),
+                "{}",
+                write.name()
+            );
+        }
+    }
+
+    #[test]
+    fn command_request_names_match_the_name_arms() {
+        let scope = htui_scope();
+        let id = CommandId::new();
+        let samples = [
+            create_command(&scope, "review"),
+            edit_command(&scope, id, DateTime::UNIX_EPOCH, ""),
+            delete_command(&scope, id),
+        ];
+        let names: Vec<&str> = samples.iter().map(StoreRequest::name).collect();
+        assert_eq!(names, COMMAND_REQUEST_NAMES);
+        let outcomes = [
+            CommandWrite::Created {
+                command: id,
+                name: String::new(),
+            },
+            CommandWrite::Edited {
+                command: id,
+                name: String::new(),
+            },
+            CommandWrite::Deleted {
+                command: id,
+                bindings: 0,
+            },
+        ];
+        for (outcome, request) in outcomes.iter().zip(&samples) {
+            assert_eq!(outcome.request_name(), request.name(), "{outcome:?}");
+        }
+    }
+
+    #[test]
+    fn env_preset_request_names_match_the_name_arms() {
+        let scope = htui_scope();
+        let id = EnvPresetId::new();
+        let samples = [
+            create_preset(&scope, "debug"),
+            edit_preset(&scope, id, DateTime::UNIX_EPOCH, ""),
+            delete_preset(&scope, id),
+        ];
+        let names: Vec<&str> = samples.iter().map(StoreRequest::name).collect();
+        assert_eq!(names, ENV_PRESET_REQUEST_NAMES);
+        let outcomes = [
+            EnvPresetWrite::Created {
+                preset: id,
+                name: String::new(),
+            },
+            EnvPresetWrite::Edited {
+                preset: id,
+                name: String::new(),
+            },
+            EnvPresetWrite::Deleted {
+                preset: id,
                 bindings: 0,
             },
         ];

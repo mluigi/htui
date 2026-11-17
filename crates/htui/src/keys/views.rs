@@ -826,6 +826,64 @@ pub const MCP_FORM: Stack<'static> = Stack::new(&[
 pub const MCP_CONFIRM: Stack<'static> =
     Stack::new(&[Layer::view(Context::SkillsLibrary, &[]), CONFIRM, MODAL]);
 
+/// Skills > Commands, browsing (MOD-127 M3 T10): [`MCP_BROWSE`]'s shape, the view's own
+/// `attach` toggle, the switch, `new`, `edit`, `delete` and `reload`, then the list and pane keys.
+pub const COMMANDS_BROWSE: Stack<'static> = Stack::new(&[
+    Layer::view(Context::SkillsLibrary, &[Act::LibraryAttach]),
+    SKILLS_SWITCH,
+    Layer::only(
+        Context::Common,
+        &[Act::New, Act::Edit, Act::Delete, Act::Reload],
+    ),
+    LIST,
+    PANE_SCROLL,
+    LAYOUT,
+    HISTORY,
+    GLOBAL,
+]);
+
+/// Skills > Commands, the command editor (MOD-127 M3 T10): two text fields and a multi-line
+/// body, moved through and saved by the form's own keys.
+pub const COMMANDS_FORM: Stack<'static> = Stack::new(&[
+    Layer::view(Context::SkillsLibrary, &[]),
+    FIELD,
+    FORM_ALL,
+    MODAL,
+]);
+
+/// Skills > Commands, the delete question.
+pub const COMMANDS_CONFIRM: Stack<'static> =
+    Stack::new(&[Layer::view(Context::SkillsLibrary, &[]), CONFIRM, MODAL]);
+
+/// Skills > Env presets, browsing (MOD-127 M3 T11): [`COMMANDS_BROWSE`]'s shape, the view's own
+/// `attach` toggle, the switch, `new`, `edit`, `delete` and `reload`, then the list and pane keys.
+pub const ENV_PRESETS_BROWSE: Stack<'static> = Stack::new(&[
+    Layer::view(Context::SkillsLibrary, &[Act::LibraryAttach]),
+    SKILLS_SWITCH,
+    Layer::only(
+        Context::Common,
+        &[Act::New, Act::Edit, Act::Delete, Act::Reload],
+    ),
+    LIST,
+    PANE_SCROLL,
+    LAYOUT,
+    HISTORY,
+    GLOBAL,
+]);
+
+/// Skills > Env presets, the preset form (MOD-127 M3 T11): two text fields and the multi-line
+/// entries, moved through and saved by the form's own keys.
+pub const ENV_PRESETS_FORM: Stack<'static> = Stack::new(&[
+    Layer::view(Context::SkillsLibrary, &[]),
+    FIELD,
+    FORM_ALL,
+    MODAL,
+]);
+
+/// Skills > Env presets, the delete question.
+pub const ENV_PRESETS_CONFIRM: Stack<'static> =
+    Stack::new(&[Layer::view(Context::SkillsLibrary, &[]), CONFIRM, MODAL]);
+
 /// Skills > Library > Attachments, browsing the pane (`a` closes it: the Library's toggle).
 pub const ATTACH_BROWSE: Stack<'static> = Stack::new(&[
     Layer::view(
@@ -1417,6 +1475,8 @@ mod tests {
         source!("ui/tabs/skills/mod.rs"),
         source!("ui/tabs/skills/library.rs"),
         source!("ui/tabs/skills/mcp.rs"),
+        source!("ui/tabs/skills/commands.rs"),
+        source!("ui/tabs/skills/env_presets.rs"),
         source!("ui/tabs/skills/templates.rs"),
         source!("ui/tabs/skills/attach.rs"),
         source!("ui/tabs/skills/agent_help.rs"),
@@ -1558,6 +1618,12 @@ mod tests {
         MCP_BROWSE,
         MCP_FORM,
         MCP_CONFIRM,
+        COMMANDS_BROWSE,
+        COMMANDS_FORM,
+        COMMANDS_CONFIRM,
+        ENV_PRESETS_BROWSE,
+        ENV_PRESETS_FORM,
+        ENV_PRESETS_CONFIRM,
         ATTACH_BROWSE,
         ATTACH_FORM,
         ATTACH_PICKER,
@@ -1625,6 +1691,8 @@ mod tests {
         ("LIBRARY_BROWSE", &[SKILLS_TAB_RS]),
         ("LIBRARY_REPORT", &[SKILLS_TAB_RS]),
         ("MCP_BROWSE", &[SKILLS_TAB_RS]),
+        ("COMMANDS_BROWSE", &[SKILLS_TAB_RS]),
+        ("ENV_PRESETS_BROWSE", &[SKILLS_TAB_RS]),
         ("ATTACH_BROWSE", &[SKILLS_TAB_RS]),
         ("BACKLOG_BODY", &[BACKLOG_TAB_RS, SCROLL_RS]),
         ("BACKLOG_GRAPH", &[BACKLOG_TAB_RS]),
@@ -1870,6 +1938,16 @@ mod tests {
         assert_eq!(resolve(LIBRARY_BROWSE, "h"), [Act::SkillsPrevView]);
         assert_eq!(resolve(TEMPLATES_BROWSE, "["), [Act::SkillsPrevView]);
         assert_eq!(resolve(MCP_BROWSE, "shift-left"), [Act::SkillsPrevView]);
+        assert_eq!(resolve(COMMANDS_BROWSE, "l"), [Act::SkillsSwitchView]);
+        assert_eq!(resolve(COMMANDS_BROWSE, "d"), [Act::Delete]);
+        assert_eq!(resolve(COMMANDS_FORM, "ctrl-s"), [Act::FormSave]);
+        assert_eq!(resolve(COMMANDS_FORM, "l"), []);
+        assert_eq!(resolve(COMMANDS_CONFIRM, "y"), [Act::ConfirmYes]);
+        assert_eq!(resolve(ENV_PRESETS_BROWSE, "h"), [Act::SkillsPrevView]);
+        assert_eq!(resolve(ENV_PRESETS_BROWSE, "a"), [Act::LibraryAttach]);
+        assert_eq!(resolve(ENV_PRESETS_FORM, "ctrl-s"), [Act::FormSave]);
+        assert_eq!(resolve(ENV_PRESETS_FORM, "h"), []);
+        assert_eq!(resolve(ENV_PRESETS_CONFIRM, "y"), [Act::ConfirmYes]);
         for spec in ["ctrl-l", "ctrl-h", "alt-l"] {
             assert_eq!(resolve(LIBRARY_BROWSE, spec), [], "{spec}");
             assert_eq!(resolve(TEMPLATES_BROWSE, spec), [], "{spec}");
@@ -2298,6 +2376,8 @@ mod tests {
                 "LIBRARY_INFO",
                 "LIBRARY_EDITOR",
                 "MCP_FORM",
+                "COMMANDS_FORM",
+                "ENV_PRESETS_FORM",
                 "ATTACH_FORM",
                 "TEMPLATES_PROMPT",
                 "TEMPLATES_EDITOR",
@@ -2394,8 +2474,9 @@ mod tests {
         // D14: the part form's, 91; MOD-147 M3 D9: the owner documents pane's three, 94; MOD-122
         // M3 D10: the activity panel's, 95; MOD-127 M2 T8: the MCP servers view's three, 98;
         // MOD-116 M1 D10: the Workspaces tab's took the retired switcher's place, still 98;
-        // MOD-116 M2 D6: its question's, 99; MOD-116 M3 D14: its chooser's and forms', 101.
-        assert_eq!(views.len(), 101);
+        // MOD-116 M2 D6: its question's, 99; MOD-116 M3 D14: its chooser's and forms', 101;
+        // MOD-127 M3 T10: the Commands view's three, 104; M3 T11: the Env presets view's, 107.
+        assert_eq!(views.len(), 107);
         for &&(phrase, stack) in &views {
             let first = stack.layers()[0];
             assert!(first.inherits(), "{phrase}: layer 0 is not a view layer");

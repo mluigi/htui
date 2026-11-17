@@ -20,8 +20,8 @@ use chrono::Utc;
 use htui_core::fixtures::{DemoData, demo_data, ids};
 use htui_core::model::skill::{StepFiles, select};
 use htui_core::model::{
-    Activation, Binding, BindingLevel, ChoiceReason, ItemKindId, PhaseId, ProjectId, ResolveScope,
-    Skill, SkillBindingId, SkillId, SkillVersion, WorkspaceId,
+    Activation, Binding, BindingLevel, BindingRef, ChoiceReason, ItemKindId, PhaseId, ProjectId,
+    ResolveScope, Skill, SkillBindingId, SkillId, SkillVersion, WorkspaceId,
 };
 use htui_core::store::{MemStore, WriteStore as _};
 use htui_store::MIGRATOR;
@@ -163,7 +163,7 @@ fn mem_with(house: Option<SkillId>, attachments: &[Attachment]) -> MemStore {
         };
         data.skill_bindings.push(Binding {
             id: SkillBindingId::new(),
-            skill_id,
+            target: BindingRef::Skill(skill_id),
             workspace_id: None,
             project_id: *project_id,
             item_kind_id: None,
@@ -544,7 +544,7 @@ async fn plant_scoped(db: &common::TestDb, rows: &[Scoped]) -> MemStore {
         .unwrap_or_else(|err| panic!("plant {name}: {err}"));
         mem.skill_bindings.push(Binding {
             id: SkillBindingId::new(),
-            skill_id: skill,
+            target: BindingRef::Skill(skill),
             workspace_id: *workspace,
             project_id: *project,
             item_kind_id: *item_kind,

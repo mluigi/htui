@@ -662,9 +662,9 @@ fn shown(index: usize) -> Value {
 }
 
 #[test]
-fn trim_record_v6_records_the_entries_shown_after_trimming() {
+fn trim_record_v7_records_the_entries_shown_after_trimming() {
     let full = record_value(&ok(&spec()));
-    assert_eq!(full["v"], json!(6));
+    assert_eq!(full["v"], json!(7));
     assert_eq!(
         full["memory"],
         json!({ "shown": [shown(0), shown(1)], "total": 3 }),
@@ -675,7 +675,7 @@ fn trim_record_v6_records_the_entries_shown_after_trimming() {
 
     let bare = trimmable();
     let one = record_value(&ok(&at_target(&bare, full_cost(&bare) - 10)));
-    assert_eq!(one["v"], json!(6));
+    assert_eq!(one["v"], json!(7));
     assert_eq!(one["memory"], json!({ "shown": [shown(0)], "total": 3 }));
 
     let none = record_value(&ok(&at_target(&bare, full_cost(&bare) - 219)));
@@ -685,7 +685,7 @@ fn trim_record_v6_records_the_entries_shown_after_trimming() {
 #[test]
 fn the_memory_key_is_absent_without_memory_and_empty_when_the_cap_took_all() {
     let plain = record_value(&ok(&fixtures::phase_implement_attempt2()));
-    assert_eq!(plain["v"], json!(6));
+    assert_eq!(plain["v"], json!(7));
     assert!(plain.get("memory").is_none(), "{plain}");
 
     let mut capped = spec();
@@ -710,6 +710,60 @@ fn a_v4_record_still_answers_prompt_summary() {
         Some(i32::try_from(prompt.trim.estimated_after).expect("small"))
     );
     assert!(!trimmed);
+}
+
+/// MOD-127 M3 D10: a v 6 record, written before 0044, has neither `command_choices` nor
+/// `env_choices`; it still answers `prompt_summary`, and the two choice lists read as empty. A v 7
+/// record with both decodes them back into the types the assembler wrote.
+#[test]
+fn a_v6_record_decodes() {
+    use htui_core::prompt::{CommandChoice, EnvChoice};
+
+    let v6 = json!({
+        "v": 6,
+        "estimated_after": 321,
+        "sections": [{ "trimmed": false }],
+        "mcp_choices": [],
+    });
+    assert_eq!(prompt_summary(Some(&v6)), (Some(321), false));
+    let commands: Vec<CommandChoice> =
+        serde_json::from_value(v6.get("command_choices").cloned().unwrap_or(json!([])))
+            .expect("absent reads as none");
+    let env: Vec<EnvChoice> =
+        serde_json::from_value(v6.get("env_choices").cloned().unwrap_or(json!([])))
+            .expect("absent reads as none");
+    assert!(commands.is_empty() && env.is_empty());
+
+    let v7 = json!({
+        "v": 7,
+        "command_choices": [{
+            "command": Uuid::from_u128(1).to_string(),
+            "name": "audit",
+            "level": "project",
+            "activation": "always",
+            "active": true,
+            "outcome": "rendered",
+        }],
+        "env_choices": [{
+            "preset": Uuid::from_u128(2).to_string(),
+            "name": "ci",
+            "level": "global",
+            "activation": "always",
+            "active": true,
+            "outcome": { "skipped": { "secret_missing": "CI_TOKEN" } },
+            "keys": [],
+        }],
+    });
+    let commands: Vec<CommandChoice> =
+        serde_json::from_value(v7["command_choices"].clone()).expect("decodes");
+    assert_eq!(commands[0].name, "audit");
+    let env: Vec<EnvChoice> = serde_json::from_value(v7["env_choices"].clone()).expect("decodes");
+    assert_eq!(env[0].name, "ci");
+    assert_eq!(
+        serde_json::to_value(&env).expect("encodes"),
+        v7["env_choices"],
+        "the round trip is exact"
+    );
 }
 
 // -- MOD-164 D6: run-written entries share the section --------------------------------------------

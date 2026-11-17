@@ -3,6 +3,7 @@
 > One line per resolved item, newest first. Write-ups live at
 > `docs/decisions/<prefix>/<prefix>-N.md`. Format per `.claude/rules/workflow-docs.md`.
 - **[ANA-39](docs/decisions/ana/ana-39.md)** - Mandatory context tools for coding sessions (concluded, 2026-11-17)
+- **[MOD-127](docs/decisions/mod/mod-127.md)** - Generic Toolbox binding; MCP server, command and env-preset kinds (done, 2026-11-17)
 - **[MOD-116](docs/decisions/mod/mod-116.md)** - Workspaces tab and workspace lifecycle (done, 2026-11-16)
 - **[MOD-130](docs/decisions/mod/mod-130.md)** - Execution targets: target record, child boxes, target cascade (done, 2026-11-15)
 - **[MOD-133](docs/decisions/mod/mod-133.md)** - Integration records and modes (local, push, pull_request) (done, 2026-11-15)

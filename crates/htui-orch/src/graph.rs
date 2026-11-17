@@ -15,13 +15,14 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::{Mutex, OnceLock, PoisonError};
 
 use htui_core::model::{
-    Agent, AgentBox, AgentId, Attachment, Binding, BindingChange, BindingKey, BindingRef, BoundMcp,
-    BoundSkill, BoxId, CapError, EdgeId, Gate, GraphBody, GraphSnapshot, Isolation, Item, ItemId,
-    ItemPatch, McpPick, NewStepGraph, NodeBody, PhaseAgent, PhaseId, PhasePart, Project,
-    ProjectCaps, ProjectId, ProjectSettings, PromptTemplate, RepoId, ResolveScope, ResolvedGraph,
-    ResolvedPhase, RunMode, RuntimeChanges, SnapshotCandidate, SnapshotGraph, SnapshotJudge,
-    SnapshotMcpServer, SnapshotPersona, SnapshotPhase, SnapshotSettings, SnapshotTemplate,
-    SnapshotToolbox, StepGraph, StepGraphEdge, StepGraphId, StepGraphPhase,
+    Agent, AgentBox, AgentId, Attachment, Binding, BindingChange, BindingKey, BindingKind,
+    BindingRef, BoundCommand, BoundEnvPreset, BoundMcp, BoundSkill, BoxId, CapError, EdgeId, Gate,
+    GraphBody, GraphSnapshot, Isolation, Item, ItemId, ItemPatch, McpPick, NewStepGraph, NodeBody,
+    PhaseAgent, PhaseId, PhasePart, Project, ProjectCaps, ProjectId, ProjectSettings,
+    PromptTemplate, RepoId, ResolveScope, ResolvedGraph, ResolvedPhase, RunMode, RuntimeChanges,
+    SnapshotCandidate, SnapshotGraph, SnapshotJudge, SnapshotMcpServer, SnapshotPersona,
+    SnapshotPhase, SnapshotSettings, SnapshotTemplate, SnapshotToolbox, StepGraph, StepGraphEdge,
+    StepGraphId, StepGraphPhase,
 };
 use htui_core::model::{
     EdgeKind, GraphScope, ItemFilter, NodeRole, PLAN_SUFFIX, Scope, SnapshotDivide, SnapshotEdge,
@@ -32,6 +33,7 @@ use htui_core::model::{
     IntegrateMode, IntegrateSnapshot, MemoryState, PlanScope, SnapshotCapture,
     SnapshotCaptureModel, SnapshotMemory, run_branch_name,
 };
+use htui_core::model::{SnapshotCommand, SnapshotEnvPreset, TogglePick};
 use htui_core::prompt::{
     MEMORY_TOKEN_CAP, TokenEstimator, resolve_light_model, select_memory,
     settings::resolve_memory_capture,
@@ -144,6 +146,22 @@ pub trait GraphSource: Sync {
     /// # Errors
     /// The backend's own failures.
     async fn bound_mcp_servers(&self, scope: ResolveScope) -> Result<Vec<BoundMcp>>;
+
+    /// One step's commands (MOD-127 M3 D6): the attachments that apply in `scope`, resolved
+    /// most-specific-wins by `htui_core::model::resolve_commands` and ordered by name bytes. An
+    /// `off` winner is **included**, inactive: the step record shows it.
+    ///
+    /// # Errors
+    /// The backend's own failures.
+    async fn bound_commands(&self, scope: ResolveScope) -> Result<Vec<BoundCommand>>;
+
+    /// One step's env presets (MOD-127 M3 D6): the attachments that apply in `scope`, resolved
+    /// per preset by `htui_core::model::resolve_env_presets` and ordered by name bytes. An `off`
+    /// winner is **included**, inactive. The key-level merge is the launch's (D7).
+    ///
+    /// # Errors
+    /// The backend's own failures.
+    async fn bound_env_presets(&self, scope: ResolveScope) -> Result<Vec<BoundEnvPreset>>;
 
     /// `R-ORCH-10`'s read (MOD-7 milestone 3, D75): the entries of `item.required_tags` that
     /// `box_id` has neither probed nor declared (`box.probed_tags ∪ box.declared_tags`), compared
@@ -425,7 +443,7 @@ pub enum NotRunnable {
 /// ANA-2 defines the hash as "over the canonical serialisation of `phases[]`" (`:1479`) and never
 /// defines "canonical", so this is where it is defined: the envelope (`v`, `graph`, `mode`,
 /// `settings`, `scope`, `personas`, `memory`, `toolbox`) is excluded, as are the nodes' frozen
-/// MCP picks (`SnapshotPhase::mcp`, MOD-127 M2 D6), field order is [`SnapshotPhase`]'s
+/// toolbox picks (`SnapshotPhase::mcp`, MOD-127 M2 D6; `commands` and `env`, M3 D8), field order is [`SnapshotPhase`]'s
 /// declaration order and nulls are emitted, **except `persona`** (MOD-26 D9), which is skipped
 /// when `None`, so a persona-less phase serialises exactly as before and only a bound phase's
 /// digest names its persona. Any other field added to `SnapshotPhase` changes every digest and is a
@@ -455,12 +473,16 @@ pub fn topology(phases: &[SnapshotPhase]) -> std::result::Result<String, Resolve
     ))
 }
 
-/// MOD-127 M2 D6: `phases` as the digests read them, with each node's frozen MCP picks left out:
-/// editing a server never parks a run, and a snapshot's own digest is recomputed over phases that
-/// carry their picks (`resume_window`), so the picks must not be hashed. Borrowed when no node
-/// holds a pick, which is every snapshot written before M2 and every run with no server.
+/// MOD-127 M2 D6: `phases` as the digests read them, with each node's frozen toolbox picks left
+/// out (`mcp`; `commands` and `env`, M3 D8): editing a server, a command or a preset never parks
+/// a run, and a snapshot's own digest is recomputed over phases that carry their picks
+/// (`resume_window`), so the picks must not be hashed. Borrowed when no node holds a pick, which
+/// is every snapshot written before M2 and every run with an empty toolbox.
 fn without_picks(phases: &[SnapshotPhase]) -> std::borrow::Cow<'_, [SnapshotPhase]> {
-    if phases.iter().all(|phase| phase.mcp.is_empty()) {
+    if phases
+        .iter()
+        .all(|phase| phase.mcp.is_empty() && phase.commands.is_empty() && phase.env.is_empty())
+    {
         return std::borrow::Cow::Borrowed(phases);
     }
     std::borrow::Cow::Owned(
@@ -469,6 +491,8 @@ fn without_picks(phases: &[SnapshotPhase]) -> std::borrow::Cow<'_, [SnapshotPhas
             .cloned()
             .map(|mut phase| {
                 phase.mcp.clear();
+                phase.commands.clear();
+                phase.env.clear();
                 phase
             })
             .collect(),
@@ -631,11 +655,13 @@ pub async fn resolve_with<S: htui_core::store::WorkerStore, G: GraphSource>(
 /// phase}`, shared by the node's expansion (a divided node's planner and integrate rows) and by
 /// its judge (`SnapshotPhase::judge` is no node of its own). Each server is frozen once, by
 /// content, ordered by name bytes then id; a node's `mcp` indexes that list and keeps the
-/// resolver's order (name bytes), `off` winners included, inactive.
+/// resolver's order (name bytes), `off` winners included, inactive. MOD-127 M3 D8: the same three
+/// reads per live phase freeze the commands (`bound_commands`, into `commands`) and the env
+/// presets (`bound_env_presets`, into `env`) by the same rule.
 ///
-/// `snapshot.toolbox` stays `None` when no node resolved a server, so a run with none serialises
-/// as before. The attachment is read; the server's secrets are not: [`SnapshotMcpServer`] holds
-/// the secret **names**.
+/// `snapshot.toolbox` stays `None` when no node resolved a server, a command or a preset, so a
+/// run with none serialises as before. The attachment is read; the secrets are not:
+/// [`SnapshotMcpServer`] and [`SnapshotEnvPreset`] hold the secret **names**.
 ///
 /// # Errors
 /// The store's own failure from a read, as [`ResolveError::Store`]: the run does not start with a
@@ -647,8 +673,8 @@ async fn freeze_toolbox<G: GraphSource>(
     live: &[(String, PhaseId)],
     snapshot: &mut GraphSnapshot,
 ) -> std::result::Result<(), ResolveError> {
-    // One read per live phase, however many nodes its expansion made.
-    let mut read: Vec<(Option<PhaseId>, Vec<BoundMcp>)> = Vec::new();
+    // One read of each kind per live phase, however many nodes its expansion made.
+    let mut read: Vec<(Option<PhaseId>, PhaseToolbox)> = Vec::new();
     let mut per_node: Vec<usize> = Vec::with_capacity(snapshot.phases.len());
     for node in &snapshot.phases {
         let key = crate::divide::divided_name(node);
@@ -657,36 +683,46 @@ async fn freeze_toolbox<G: GraphSource>(
             per_node.push(at);
             continue;
         }
-        let bound = source
-            .bound_mcp_servers(ResolveScope {
-                workspace,
-                project: item.project_id,
-                item_kind: Some(item.kind_id),
-                phase,
-            })
-            .await?;
+        let scope = ResolveScope {
+            workspace,
+            project: item.project_id,
+            item_kind: Some(item.kind_id),
+            phase,
+        };
+        let bound = PhaseToolbox {
+            servers: source.bound_mcp_servers(scope).await?,
+            commands: source.bound_commands(scope).await?,
+            presets: source.bound_env_presets(scope).await?,
+        };
         per_node.push(read.len());
         read.push((phase, bound));
     }
 
-    let mut servers: Vec<SnapshotMcpServer> = Vec::new();
-    for (_, bound) in &read {
-        for pick in bound {
-            let frozen = SnapshotMcpServer::from(&pick.server);
-            if !servers.contains(&frozen) {
-                servers.push(frozen);
-            }
-        }
-    }
-    if servers.is_empty() {
+    let servers = frozen_list(
+        read.iter()
+            .flat_map(|(_, bound)| &bound.servers)
+            .map(|pick| SnapshotMcpServer::from(&pick.server)),
+        |a, b| (a.name.as_bytes(), a.id.as_uuid()).cmp(&(b.name.as_bytes(), b.id.as_uuid())),
+    );
+    let commands = frozen_list(
+        read.iter()
+            .flat_map(|(_, bound)| &bound.commands)
+            .map(|pick| SnapshotCommand::from(&pick.command)),
+        |a, b| (a.name.as_bytes(), a.id.as_uuid()).cmp(&(b.name.as_bytes(), b.id.as_uuid())),
+    );
+    let presets = frozen_list(
+        read.iter()
+            .flat_map(|(_, bound)| &bound.presets)
+            .map(|pick| SnapshotEnvPreset::from(&pick.preset)),
+        |a, b| (a.name.as_bytes(), a.id.as_uuid()).cmp(&(b.name.as_bytes(), b.id.as_uuid())),
+    );
+    if servers.is_empty() && commands.is_empty() && presets.is_empty() {
         return Ok(());
     }
-    servers.sort_by(|a, b| {
-        (a.name.as_bytes(), a.id.as_uuid()).cmp(&(b.name.as_bytes(), b.id.as_uuid()))
-    });
     for (node, at) in snapshot.phases.iter_mut().zip(per_node) {
-        node.mcp = read[at]
-            .1
+        let bound = &read[at].1;
+        node.mcp = bound
+            .servers
             .iter()
             .filter_map(|pick| {
                 let frozen = SnapshotMcpServer::from(&pick.server);
@@ -700,9 +736,66 @@ async fn freeze_toolbox<G: GraphSource>(
                     })
             })
             .collect();
+        node.commands = bound
+            .commands
+            .iter()
+            .filter_map(|pick| {
+                let frozen = SnapshotCommand::from(&pick.command);
+                commands
+                    .iter()
+                    .position(|command| *command == frozen)
+                    .map(|index| TogglePick {
+                        index,
+                        level: pick.level,
+                        active: pick.active,
+                    })
+            })
+            .collect();
+        node.env = bound
+            .presets
+            .iter()
+            .filter_map(|pick| {
+                let frozen = SnapshotEnvPreset::from(&pick.preset);
+                presets
+                    .iter()
+                    .position(|preset| *preset == frozen)
+                    .map(|index| TogglePick {
+                        index,
+                        level: pick.level,
+                        active: pick.active,
+                    })
+            })
+            .collect();
     }
-    snapshot.toolbox = Some(SnapshotToolbox { servers });
+    snapshot.toolbox = Some(SnapshotToolbox {
+        servers,
+        commands,
+        env_presets: presets,
+    });
     Ok(())
+}
+
+/// MOD-127 M3 D8: what [`freeze_toolbox`] read for one live phase.
+struct PhaseToolbox {
+    servers: Vec<BoundMcp>,
+    commands: Vec<BoundCommand>,
+    presets: Vec<BoundEnvPreset>,
+}
+
+/// MOD-127 M3 D8: `frozen` deduplicated by content (first seen kept) and sorted by `order`, the
+/// toolbox lists' order (name bytes, then id).
+fn frozen_list<T: PartialEq>(
+    frozen: impl Iterator<Item = T>,
+    order: impl Fn(&T, &T) -> std::cmp::Ordering,
+) -> Vec<T> {
+    let mut list: Vec<T> = Vec::new();
+    for item in frozen {
+        if !list.contains(&item) {
+            list.push(item);
+        }
+    }
+    list.sort_by(order);
+    list
 }
 
 /// MOD-133 D3: how each repo of `scope` integrates, frozen for `GraphSnapshot::integrate`: one
@@ -1623,32 +1716,53 @@ pub async fn override_graph<S: WriteStore, G: GraphSource>(
                 .is_some_and(|phase| sources.contains(&phase))
         })
         .collect();
-    // MOD-127 M2: `skill_bindings` lists both kinds and a row's `skill_id` holds its `ref_id`
-    // whichever it is, so each row is told apart by the table its id is found in (`Binding`
-    // carries no kind). A server attachment is copied like a skill's, under its own kind, so a
+    // MOD-127 M2: `skill_bindings` lists both kinds and each row carries its kind in `target`
+    // (M3 D1). A server attachment is copied like a skill's, under its own kind, so a
     // phase-level server attachment follows the phase into the clone (the plan had it left behind:
-    // a clone that dropped it would run its phase without a server the source's did); an id found
-    // in neither table is the `NotFound` the writer would answer.
+    // a clone that dropped it would run its phase without a server the source's did); a target
+    // found in neither table is the `NotFound` the writer would answer. Commands and env presets
+    // (M3 D5) are copied the same way; their tables are read only when a row names one.
     let mut copies: Vec<(Binding, BindingRef)> = Vec::new();
     let mut skills = Vec::new();
     if !phase_rows.is_empty() {
         skills = store.skills().await?;
         let servers = store.mcp_servers().await?;
-        for binding in phase_rows {
-            let target = if skills.iter().any(|skill| skill.id == binding.skill_id) {
-                BindingRef::Skill(binding.skill_id)
-            } else if let Some(server) = servers
+        let names_kind = |kind: BindingKind| {
+            phase_rows
                 .iter()
-                .find(|server| server.id.as_uuid() == binding.skill_id.as_uuid())
-            {
-                BindingRef::McpServer(server.id)
-            } else {
+                .any(|binding| binding.target.kind() == kind)
+        };
+        let commands = if names_kind(BindingKind::Command) {
+            store.commands().await?
+        } else {
+            Vec::new()
+        };
+        let presets = if names_kind(BindingKind::EnvPreset) {
+            store.env_presets().await?
+        } else {
+            Vec::new()
+        };
+        for binding in phase_rows {
+            let target = binding.target;
+            let exists = match target {
+                BindingRef::Skill(skill_id) => skills.iter().any(|skill| skill.id == skill_id),
+                BindingRef::McpServer(server_id) => {
+                    servers.iter().any(|server| server.id == server_id)
+                }
+                BindingRef::Command(command_id) => {
+                    commands.iter().any(|command| command.id == command_id)
+                }
+                BindingRef::EnvPreset(preset_id) => {
+                    presets.iter().any(|preset| preset.id == preset_id)
+                }
+            };
+            if !exists {
                 return Err(StoreError::NotFound {
                     entity: "skill",
-                    id: binding.skill_id.to_string(),
+                    id: target.as_uuid().to_string(),
                 }
                 .into());
-            };
+            }
             copies.push((binding, target));
         }
     }
@@ -1664,8 +1778,8 @@ pub async fn override_graph<S: WriteStore, G: GraphSource>(
             .await?
             .map_or_else(|| item.project_id.to_string(), |project| project.slug);
         for (binding, target) in &copies {
-            // A server has no name to quote in a pin sentence and no versions: its chain
-            // refuses a pin whole, whatever this says.
+            // A server, command or env preset has no name to quote in a pin sentence and no
+            // versions: its chain refuses a pin whole, whatever this says.
             let (skill_name, versions): (&str, Vec<i32>) = match *target {
                 BindingRef::Skill(skill_id) => (
                     skills
@@ -1679,7 +1793,9 @@ pub async fn override_graph<S: WriteStore, G: GraphSource>(
                         .map(|version| version.version)
                         .collect(),
                 ),
-                BindingRef::McpServer(_) => ("", Vec::new()),
+                BindingRef::McpServer(_) | BindingRef::Command(_) | BindingRef::EnvPreset(_) => {
+                    ("", Vec::new())
+                }
             };
             // The copy's key names the cloned phase, which is minted only once the clone is
             // written. The key here names the source phase instead, and `phase_project` is the
@@ -2223,6 +2339,8 @@ async fn snapshot_phase<G: GraphSource>(
         plan_scope: phase.plan_scope,
         divide: (phase.split == Split::Divide).then(|| divide_block(phase, &row.parts)),
         mcp: Vec::new(),
+        commands: Vec::new(),
+        env: Vec::new(),
     })
 }
 
@@ -2416,12 +2534,13 @@ mod tests {
     use serde_json::json;
 
     use super::{
-        Agent, AgentBox, AgentId, BTreeMap, BoundMcp, BoundSkill, BoxId, CasOutcome, GraphSnapshot,
-        GraphSource, Isolation, Item, ItemId, NotRunnable, PhaseAgent, PhaseId, PhasePart,
-        ProjectId, PromptTemplate, ResolveError, Resolved, ResolvedGraph, Result, RunBounds,
-        RunMode, SnapshotTemplate, StepGraph, StepGraphId, StepGraphPhase, Value, WriteStore,
-        effective_gate, expand_divide, first_decode_failure, override_graph, project_settings,
-        read_graph, resolve, resolve_with, run_bounds, snapshot_walk_refusal, topology_v2,
+        Agent, AgentBox, AgentId, BTreeMap, BindingRef, BoundCommand, BoundEnvPreset, BoundMcp,
+        BoundSkill, BoxId, CasOutcome, GraphSnapshot, GraphSource, Isolation, Item, ItemId,
+        NotRunnable, PhaseAgent, PhaseId, PhasePart, ProjectId, PromptTemplate, ResolveError,
+        Resolved, ResolvedGraph, Result, RunBounds, RunMode, SnapshotTemplate, StepGraph,
+        StepGraphId, StepGraphPhase, Value, WriteStore, effective_gate, expand_divide,
+        first_decode_failure, override_graph, project_settings, read_graph, resolve, resolve_with,
+        run_bounds, snapshot_walk_refusal, topology_v2,
     };
 
     /// CLEAN-11: a malformed document is first for its `(project, updated_at)` and not again; an
@@ -2561,6 +2680,12 @@ question and not a test fix. Decide the version bump first, then paste the new d
         mcp_fails: bool,
         /// How many times `bound_mcp_servers` was asked.
         mcp_reads: std::sync::atomic::AtomicUsize,
+        /// MOD-127 M3 D8: `bound_commands` fails.
+        command_fails: bool,
+        /// MOD-127 M3 D8: `bound_env_presets` fails.
+        env_fails: bool,
+        /// How many times `bound_commands` or `bound_env_presets` was asked.
+        toolbox_reads: std::sync::atomic::AtomicUsize,
     }
 
     impl<'a> TestSource<'a> {
@@ -2574,6 +2699,9 @@ question and not a test fix. Decide the version bump first, then paste the new d
                 dropped: None,
                 mcp_fails: false,
                 mcp_reads: std::sync::atomic::AtomicUsize::new(0),
+                command_fails: false,
+                env_fails: false,
+                toolbox_reads: std::sync::atomic::AtomicUsize::new(0),
             }
         }
 
@@ -2587,6 +2715,9 @@ question and not a test fix. Decide the version bump first, then paste the new d
                 dropped: None,
                 mcp_fails: false,
                 mcp_reads: std::sync::atomic::AtomicUsize::new(0),
+                command_fails: false,
+                env_fails: false,
+                toolbox_reads: std::sync::atomic::AtomicUsize::new(0),
             }
         }
     }
@@ -2671,6 +2802,28 @@ question and not a test fix. Decide the version bump first, then paste the new d
                 ));
             }
             self.store.bound_mcp_servers(scope).await
+        }
+
+        async fn bound_commands(&self, scope: ResolveScope) -> Result<Vec<BoundCommand>> {
+            self.toolbox_reads
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self.command_fails {
+                return Err(StoreError::Constraint(
+                    "the commands could not be read".to_owned(),
+                ));
+            }
+            self.store.bound_commands(scope).await
+        }
+
+        async fn bound_env_presets(&self, scope: ResolveScope) -> Result<Vec<BoundEnvPreset>> {
+            self.toolbox_reads
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self.env_fails {
+                return Err(StoreError::Constraint(
+                    "the presets could not be read".to_owned(),
+                ));
+            }
+            self.store.bound_env_presets(scope).await
         }
 
         async fn missing_tags(&self, item: ItemId, box_id: BoxId) -> Result<Vec<String>> {
@@ -3825,7 +3978,7 @@ question and not a test fix. Decide the version bump first, then paste the new d
         assert!(
             copies
                 .iter()
-                .any(|row| row.skill_id.as_uuid() == server.id.as_uuid() && row.position == 3),
+                .any(|row| row.target == BindingRef::McpServer(server.id) && row.position == 3),
             "the server's copy keeps its position: {copies:?}"
         );
     }
@@ -3918,9 +4071,9 @@ question and not a test fix. Decide the version bump first, then paste the new d
         );
         let copy = copies[0];
         assert_eq!(
-            (copy.skill_id, copy.project_id, copy.phase_id),
+            (copy.target, copy.project_id, copy.phase_id),
             (
-                ids::SKILL_RUST_STYLE,
+                BindingRef::Skill(ids::SKILL_RUST_STYLE),
                 Some(ids::PROJECT_HTUI),
                 Some(implement.id)
             ),
@@ -4131,7 +4284,7 @@ question and not a test fix. Decide the version bump first, then paste the new d
                 .clone();
             data.skill_bindings.push(Binding {
                 id: SkillBindingId::new(),
-                skill_id: ids::SKILL_TESTS,
+                target: BindingRef::Skill(ids::SKILL_TESTS),
                 pinned_version: None,
                 activation: Activation::Glob,
                 globs: vec!["core:src/**".to_owned(), "gone:**/*.rs".to_owned()],
@@ -4768,14 +4921,14 @@ question and not a test fix. Decide the version bump first, then paste the new d
         assert_eq!(copy.phase_id, Some(implement.id));
         assert_eq!(
             (
-                copy.skill_id,
+                copy.target,
                 copy.pinned_version,
                 copy.position,
                 copy.activation,
                 copy.globs.as_slice()
             ),
             (
-                source_row.skill_id,
+                source_row.target,
                 source_row.pinned_version,
                 source_row.position,
                 source_row.activation,
@@ -4803,7 +4956,7 @@ question and not a test fix. Decide the version bump first, then paste the new d
                 .clone();
             data.skill_bindings.push(Binding {
                 id: SkillBindingId::new(),
-                skill_id: ids::SKILL_TESTS,
+                target: BindingRef::Skill(ids::SKILL_TESTS),
                 pinned_version: None,
                 activation: Activation::Glob,
                 globs: vec!["core:src/**".to_owned()],
@@ -8041,5 +8194,501 @@ question and not a test fix. Decide the version bump first, then paste the new d
             FEATURE_TOPOLOGY,
             "{TOPOLOGY_MOVED}"
         );
+    }
+
+    /// MOD-127 M3 T5: the run-start freeze of commands and env presets (D8).
+    mod toolbox_m3 {
+        use htui_core::fixtures::ids;
+        use htui_core::model::{
+            Activation, BindingKey, BindingLevel, Command, CommandId, CommandPatch, EnvPreset,
+            EnvPresetId, EnvPresetPatch, EnvValue, NewCommand, NewEnvPreset,
+        };
+        use htui_core::store::{MemStore, StoreError};
+
+        use super::super::{
+            CasOutcome, GraphSnapshot, ResolveError, RunMode, WriteStore, topology_v2,
+        };
+        use super::{
+            BTreeMap, FEATURE_TOPOLOGY, FEATURE_TOPOLOGY_V2, TOPOLOGY_MOVED, TestSource,
+            attach_mcp, feat_1, resolve_feat,
+        };
+
+        /// A command called `name`, created through the store's writer.
+        async fn command(store: &MemStore, name: &str) -> Command {
+            store
+                .create_command(NewCommand {
+                    id: CommandId::new(),
+                    name: name.to_owned(),
+                    description: format!("the {name} command"),
+                    body: format!("Run the {name} routine."),
+                    created_by: ids::USER,
+                })
+                .await
+                .expect("the command is legal")
+        }
+
+        /// A preset called `name` setting `entries`, created through the store's writer.
+        async fn preset_with(
+            store: &MemStore,
+            name: &str,
+            entries: Vec<(String, EnvValue)>,
+        ) -> EnvPreset {
+            store
+                .create_env_preset(NewEnvPreset {
+                    id: EnvPresetId::new(),
+                    name: name.to_owned(),
+                    description: format!("the {name} preset"),
+                    entries,
+                    created_by: ids::USER,
+                })
+                .await
+                .expect("the preset is legal")
+        }
+
+        /// A preset called `name` setting one literal `REGION`.
+        async fn preset(store: &MemStore, name: &str) -> EnvPreset {
+            preset_with(
+                store,
+                name,
+                vec![("REGION".to_owned(), EnvValue::Literal(name.to_owned()))],
+            )
+            .await
+        }
+
+        /// The commands `node` picked, as `(name, level, active)`, through the snapshot's list.
+        fn commands_of(snapshot: &GraphSnapshot, node: &str) -> Vec<(String, BindingLevel, bool)> {
+            let toolbox = snapshot.toolbox.as_ref();
+            row(snapshot, node)
+                .commands
+                .iter()
+                .map(|pick| {
+                    let command = &toolbox.expect("a pick needs a toolbox").commands[pick.index];
+                    (command.name.clone(), pick.level, pick.active)
+                })
+                .collect()
+        }
+
+        /// The presets `node` picked, as `(name, level, active)`, through the snapshot's list.
+        fn presets_of(snapshot: &GraphSnapshot, node: &str) -> Vec<(String, BindingLevel, bool)> {
+            let toolbox = snapshot.toolbox.as_ref();
+            row(snapshot, node)
+                .env
+                .iter()
+                .map(|pick| {
+                    let preset = &toolbox.expect("a pick needs a toolbox").env_presets[pick.index];
+                    (preset.name.clone(), pick.level, pick.active)
+                })
+                .collect()
+        }
+
+        fn row<'a>(snapshot: &'a GraphSnapshot, node: &str) -> &'a htui_core::model::SnapshotPhase {
+            snapshot
+                .phases
+                .iter()
+                .find(|phase| phase.name == node)
+                .unwrap_or_else(|| panic!("the snapshot has node `{node}`"))
+        }
+
+        async fn frozen(store: &MemStore) -> GraphSnapshot {
+            resolve_feat(store, &TestSource::claude(store))
+                .await
+                .expect("the seeded feature graph resolves")
+                .snapshot
+        }
+
+        /// D6, D8: every row resolves its own commands and presets; the most specific level wins
+        /// whole, an `off` winner stays in the row inactive; each list is deduped and ordered by
+        /// name bytes; no server is bound, so the server list is empty.
+        #[tokio::test]
+        async fn the_frozen_toolbox_holds_commands_and_presets_per_phase_row() {
+            let store = MemStore::demo();
+            let ship = command(&store, "ship").await;
+            let lint = command(&store, "lint").await;
+            let billing = preset(&store, "billing").await;
+            let aws = preset(&store, "aws").await;
+            attach_mcp(&store, BindingKey::global(ship.id), Activation::Always).await;
+            attach_mcp(
+                &store,
+                BindingKey::project(ship.id, ids::PROJECT_HTUI),
+                Activation::Off,
+            )
+            .await;
+            attach_mcp(&store, BindingKey::global(lint.id), Activation::Always).await;
+            attach_mcp(&store, BindingKey::global(aws.id), Activation::Always).await;
+            attach_mcp(
+                &store,
+                BindingKey::project(billing.id, ids::PROJECT_HTUI),
+                Activation::Always,
+            )
+            .await;
+
+            let snapshot = frozen(&store).await;
+
+            let toolbox = snapshot
+                .toolbox
+                .as_ref()
+                .expect("commands and presets bound");
+            assert!(toolbox.servers.is_empty(), "no server is bound");
+            assert_eq!(
+                toolbox
+                    .commands
+                    .iter()
+                    .map(|command| command.name.as_str())
+                    .collect::<Vec<_>>(),
+                ["lint", "ship"],
+                "each command once, ordered by name bytes"
+            );
+            assert_eq!(
+                toolbox.commands[0],
+                htui_core::model::SnapshotCommand::from(&lint)
+            );
+            assert_eq!(
+                toolbox
+                    .env_presets
+                    .iter()
+                    .map(|preset| preset.name.as_str())
+                    .collect::<Vec<_>>(),
+                ["aws", "billing"],
+                "each preset once, ordered by name bytes"
+            );
+            assert_eq!(
+                toolbox.env_presets[1],
+                htui_core::model::SnapshotEnvPreset::from(&billing)
+            );
+            assert!(snapshot.phases.len() > 1, "the graph has several rows");
+            for phase in &snapshot.phases {
+                assert!(phase.mcp.is_empty(), "`{}` binds no server", phase.name);
+                assert_eq!(
+                    commands_of(&snapshot, &phase.name),
+                    [
+                        ("lint".to_owned(), BindingLevel::Global, true),
+                        ("ship".to_owned(), BindingLevel::Project, false),
+                    ],
+                    "row `{}`",
+                    phase.name
+                );
+                assert_eq!(
+                    presets_of(&snapshot, &phase.name),
+                    [
+                        ("aws".to_owned(), BindingLevel::Global, true),
+                        ("billing".to_owned(), BindingLevel::Project, true),
+                    ],
+                    "row `{}`",
+                    phase.name
+                );
+            }
+        }
+
+        /// D8: a phase-level attachment of either kind reaches only its phase's row.
+        #[tokio::test]
+        async fn a_phase_attachment_reaches_only_its_phase() {
+            let store = MemStore::demo();
+            let ship = command(&store, "ship").await;
+            let billing = preset(&store, "billing").await;
+            attach_mcp(
+                &store,
+                BindingKey::phase(ship.id, ids::PROJECT_HTUI, ids::PHASE_HTUI_IMPLEMENT),
+                Activation::Always,
+            )
+            .await;
+            attach_mcp(
+                &store,
+                BindingKey::phase(billing.id, ids::PROJECT_HTUI, ids::PHASE_HTUI_IMPLEMENT),
+                Activation::Always,
+            )
+            .await;
+
+            let snapshot = frozen(&store).await;
+
+            assert_eq!(
+                commands_of(&snapshot, "implement"),
+                [("ship".to_owned(), BindingLevel::Phase, true)]
+            );
+            assert_eq!(
+                presets_of(&snapshot, "implement"),
+                [("billing".to_owned(), BindingLevel::Phase, true)]
+            );
+            for phase in snapshot
+                .phases
+                .iter()
+                .filter(|phase| phase.name != "implement")
+            {
+                assert!(
+                    phase.commands.is_empty(),
+                    "`{}` binds no command",
+                    phase.name
+                );
+                assert!(phase.env.is_empty(), "`{}` binds no preset", phase.name);
+            }
+        }
+
+        /// D8: the freeze no longer stops at "no server": a toolbox of one preset is a toolbox.
+        #[tokio::test]
+        async fn a_toolbox_with_only_a_preset_is_frozen() {
+            let store = MemStore::demo();
+            let billing = preset(&store, "billing").await;
+            attach_mcp(
+                &store,
+                BindingKey::project(billing.id, ids::PROJECT_HTUI),
+                Activation::Always,
+            )
+            .await;
+
+            let snapshot = frozen(&store).await;
+
+            let toolbox = snapshot.toolbox.as_ref().expect("the preset is frozen");
+            assert!(toolbox.servers.is_empty() && toolbox.commands.is_empty());
+            assert_eq!(
+                toolbox.env_presets,
+                [htui_core::model::SnapshotEnvPreset::from(&billing)]
+            );
+            for phase in &snapshot.phases {
+                assert_eq!(
+                    presets_of(&snapshot, &phase.name),
+                    [("billing".to_owned(), BindingLevel::Project, true)]
+                );
+            }
+            let json = serde_json::to_value(&snapshot).expect("encodes");
+            assert!(json["toolbox"].get("commands").is_none(), "{json}");
+            let back: GraphSnapshot = serde_json::from_value(json).expect("decodes");
+            assert_eq!(back, snapshot);
+        }
+
+        /// D8: the snapshot is the run's own copy: a command or preset edited or deleted after
+        /// the resolve does not reach it.
+        #[tokio::test]
+        async fn a_later_edit_does_not_change_a_started_runs_set() {
+            let store = MemStore::demo();
+            let ship = command(&store, "ship").await;
+            let billing = preset(&store, "billing").await;
+            for key in [
+                BindingKey::project(ship.id, ids::PROJECT_HTUI),
+                BindingKey::project(billing.id, ids::PROJECT_HTUI),
+            ] {
+                attach_mcp(&store, key, Activation::Always).await;
+            }
+            let started = frozen(&store).await;
+            let bytes = serde_json::to_string(&started).expect("encodes");
+
+            let outcome = store
+                .update_command(
+                    ship.id,
+                    ship.updated_at,
+                    CommandPatch {
+                        body: Some("Edited.".to_owned()),
+                        ..CommandPatch::default()
+                    },
+                )
+                .await
+                .expect("the edit is legal");
+            assert!(matches!(outcome, CasOutcome::Applied(_)), "{outcome:?}");
+            let outcome = store
+                .update_env_preset(
+                    billing.id,
+                    billing.updated_at,
+                    EnvPresetPatch {
+                        entries: Some(vec![(
+                            "REGION".to_owned(),
+                            EnvValue::Literal("edited".to_owned()),
+                        )]),
+                        ..EnvPresetPatch::default()
+                    },
+                )
+                .await
+                .expect("the edit is legal");
+            assert!(matches!(outcome, CasOutcome::Applied(_)), "{outcome:?}");
+
+            let edited = frozen(&store).await;
+            let toolbox = edited.toolbox.as_ref().expect("still bound");
+            assert_eq!(
+                toolbox.commands[0].body, "Edited.",
+                "a run started now sees it"
+            );
+            assert_eq!(
+                toolbox.env_presets[0].entries,
+                [("REGION".to_owned(), EnvValue::Literal("edited".to_owned()))]
+            );
+            assert_eq!(
+                serde_json::to_string(&started).expect("encodes"),
+                bytes,
+                "the started run's copy does not"
+            );
+            let kept = started.toolbox.as_ref().expect("bound");
+            assert_eq!(kept.commands[0].body, "Run the ship routine.");
+            assert_eq!(
+                kept.env_presets[0].entries,
+                [("REGION".to_owned(), EnvValue::Literal("billing".to_owned()))]
+            );
+
+            store.delete_command(ship.id).await.expect("there");
+            store.delete_env_preset(billing.id).await.expect("there");
+            let gone = frozen(&store).await;
+            assert_eq!(gone.toolbox, None, "a run started now sees the deletes");
+            assert_eq!(serde_json::to_string(&started).expect("encodes"), bytes);
+        }
+
+        /// D4, D8: the snapshot carries a preset's secret **name** in the `{"secret": name}` shape
+        /// the launch resolves by, never a value. The freeze is handed no secret provider, so the
+        /// sentinel, the value a provider would hold for that name, cannot reach it; the launch
+        /// side is pinned where the env plan reads the secrets.
+        #[tokio::test]
+        async fn the_snapshot_carries_secret_names_not_values() {
+            const SENTINEL: &str = "sk-sentinel-value-0f3a";
+            let store = MemStore::demo();
+            let billing = preset_with(
+                &store,
+                "billing",
+                vec![
+                    (
+                        "API_TOKEN".to_owned(),
+                        EnvValue::Secret("BILLING_TOKEN".to_owned()),
+                    ),
+                    ("REGION".to_owned(), EnvValue::Literal("eu-west".to_owned())),
+                ],
+            )
+            .await;
+            attach_mcp(
+                &store,
+                BindingKey::project(billing.id, ids::PROJECT_HTUI),
+                Activation::Always,
+            )
+            .await;
+
+            let snapshot = frozen(&store).await;
+
+            let json = serde_json::to_string(&snapshot).expect("encodes");
+            let debug = format!("{snapshot:?}");
+            for text in [&json, &debug] {
+                assert!(text.contains("BILLING_TOKEN"), "the secret's name is kept");
+                assert!(!text.contains(SENTINEL), "no value is frozen");
+            }
+            assert!(
+                json.contains(r#"["API_TOKEN",{"secret":"BILLING_TOKEN"}]"#),
+                "{json}"
+            );
+        }
+
+        /// D8: commands and presets are not hashed: `without_picks` clears a node's `commands`
+        /// and `env` (its fast path included), so both digests are the bare graph's.
+        #[tokio::test]
+        async fn topology_ignores_the_new_lists() {
+            let store = MemStore::demo();
+            let ship = command(&store, "ship").await;
+            let billing = preset(&store, "billing").await;
+            attach_mcp(&store, BindingKey::global(ship.id), Activation::Always).await;
+            attach_mcp(&store, BindingKey::global(billing.id), Activation::Always).await;
+
+            let snapshot = frozen(&store).await;
+
+            assert!(snapshot.toolbox.is_some());
+            assert!(snapshot.phases.iter().all(|phase| phase.mcp.is_empty()
+                && !phase.commands.is_empty()
+                && !phase.env.is_empty()));
+            assert_eq!(snapshot.topology, FEATURE_TOPOLOGY_V2, "{TOPOLOGY_MOVED}");
+            assert_eq!(
+                topology_v2(&snapshot.phases, &snapshot.edges).expect("serialises"),
+                snapshot.topology,
+                "recomputed over phases that carry their picks"
+            );
+            assert_eq!(
+                super::super::topology(&snapshot.phases).expect("serialises"),
+                FEATURE_TOPOLOGY,
+                "{TOPOLOGY_MOVED}"
+            );
+
+            // One kind alone still takes the slow path.
+            for keep_commands in [true, false] {
+                let mut phases = snapshot.phases.clone();
+                for phase in &mut phases {
+                    if keep_commands {
+                        phase.env.clear();
+                    } else {
+                        phase.commands.clear();
+                    }
+                }
+                assert_eq!(
+                    super::super::topology(&phases).expect("serialises"),
+                    FEATURE_TOPOLOGY,
+                    "{TOPOLOGY_MOVED}"
+                );
+            }
+        }
+
+        /// D8: `resolve_or_refused`, what a resume calls, reads no command or preset and freezes
+        /// none; only `resolve` does.
+        #[tokio::test]
+        async fn resuming_a_run_does_not_refreeze() {
+            let store = MemStore::demo();
+            let ship = command(&store, "ship").await;
+            let billing = preset(&store, "billing").await;
+            attach_mcp(&store, BindingKey::global(ship.id), Activation::Always).await;
+            attach_mcp(&store, BindingKey::global(billing.id), Activation::Always).await;
+            let item = feat_1(&store).await;
+            let source = TestSource::claude(&store);
+
+            let resolution = super::super::resolve_or_refused(
+                &store,
+                &source,
+                &item,
+                RunMode::Manual,
+                &BTreeMap::new(),
+                None,
+                ids::BOX,
+            )
+            .await
+            .expect("the feature graph resolves");
+            let super::super::Resolution::Resolved(live) = resolution else {
+                panic!("the seeded feature graph is not refused");
+            };
+            assert_eq!(live.snapshot.toolbox, None, "resume's read freezes nothing");
+            assert!(
+                live.snapshot
+                    .phases
+                    .iter()
+                    .all(|phase| phase.commands.is_empty() && phase.env.is_empty())
+            );
+            assert_eq!(
+                source
+                    .toolbox_reads
+                    .load(std::sync::atomic::Ordering::SeqCst),
+                0,
+                "and reads no command or preset"
+            );
+
+            let started = resolve_feat(&store, &source)
+                .await
+                .expect("resolves")
+                .snapshot;
+            assert!(started.toolbox.is_some(), "resolve does");
+            assert!(
+                source
+                    .toolbox_reads
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                    > 0
+            );
+        }
+
+        /// D8: a failed read of either set refuses the run start; it is no silently empty set.
+        #[tokio::test]
+        async fn a_failed_command_or_preset_read_refuses_the_run_start() {
+            let store = MemStore::demo();
+            for (commands, presets, sentence) in [
+                (true, false, "the commands could not be read"),
+                (false, true, "the presets could not be read"),
+            ] {
+                let source = TestSource {
+                    command_fails: commands,
+                    env_fails: presets,
+                    ..TestSource::claude(&store)
+                };
+                let error = resolve_feat(&store, &source)
+                    .await
+                    .expect_err("the set cannot be read");
+                assert_eq!(
+                    error,
+                    ResolveError::Store(StoreError::Constraint(sentence.to_owned()))
+                );
+            }
+        }
     }
 }

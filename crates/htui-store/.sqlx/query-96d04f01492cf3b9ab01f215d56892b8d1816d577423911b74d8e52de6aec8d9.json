@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM toolbox_binding WHERE kind = 'command' AND ref_id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "96d04f01492cf3b9ab01f215d56892b8d1816d577423911b74d8e52de6aec8d9"
+}

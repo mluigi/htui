@@ -31,8 +31,9 @@ use htui_agent::fake::FakeAdapter;
 use htui_agent::registry::DriverFactory;
 use htui_core::fixtures::{edit_agent, ids};
 use htui_core::model::{
-    Activation, Attachment, Binding, BindingChange, BindingKey, EnvValue, McpServerId,
-    McpTransport, NewMcpServer, NewRepo, NewSkillVersion, RepoBoxPath, RepoId, SkillVersion,
+    Activation, Attachment, Binding, BindingChange, BindingKey, BindingRef, CommandId, EnvPresetId,
+    EnvValue, McpServerId, McpTransport, NewCommand, NewEnvPreset, NewMcpServer, NewRepo,
+    NewSkillVersion, RepoBoxPath, RepoId, SkillVersion,
 };
 use htui_core::model::{Agent, AgentBox, AgentId, Billing, EventKind, Scope, Transport};
 use htui_core::store::{
@@ -202,7 +203,7 @@ async fn htui_row(store: &MemStore, skill: htui_core::model::SkillId) -> Option<
         .await
         .expect("the attachments read")
         .into_iter()
-        .find(|row| row.skill_id == skill && row.phase_id.is_none())
+        .find(|row| row.target == BindingRef::Skill(skill) && row.phase_id.is_none())
 }
 
 /// An `Always`, unpinned, position-0 attachment with no globs.
@@ -1607,7 +1608,7 @@ async fn the_prefilled_fields_are_what_the_save_writes() {
         .await
         .expect("the global read")
         .into_iter()
-        .find(|row| row.skill_id == ids::SKILL_RUST_STYLE)
+        .find(|row| row.target == BindingRef::Skill(ids::SKILL_RUST_STYLE))
         .unwrap_or_else(|| panic!("the global row landed:\n{}", harness.render()));
     assert_eq!(row.activation, Activation::Glob);
     assert_eq!(row.languages, vec!["rust".to_owned()]);
@@ -2447,7 +2448,7 @@ async fn attach_a_server_at_workspace_and_item_kind_level() {
         .await
         .expect("the workspace rows");
     assert_eq!(rows.len(), 1, "one workspace row: {rows:?}");
-    assert_eq!(rows[0].skill_id.as_uuid(), server.as_uuid());
+    assert_eq!(rows[0].target, BindingRef::McpServer(server));
     assert_eq!(
         (rows[0].activation, rows[0].pinned_version, rows[0].position),
         (Activation::Always, None, 0)
@@ -2495,7 +2496,7 @@ async fn attach_a_server_at_workspace_and_item_kind_level() {
         .find(|row| row.item_kind_id == Some(ids::KIND_HTUI_ANA))
         .unwrap_or_else(|| panic!("the item-kind row: {rows:?}"));
     assert_eq!(row.activation, Activation::Off);
-    assert_eq!(row.skill_id.as_uuid(), server.as_uuid());
+    assert_eq!(row.target, BindingRef::McpServer(server));
     let frame = harness.render();
     assert!(
         line_with(&frame, "item kind ANA").contains("off"),
@@ -2546,11 +2547,8 @@ async fn deleting_a_server_names_its_bindings() {
         .await
         .expect("the global rows");
     assert_eq!(
-        global
-            .iter()
-            .map(|row| row.skill_id.as_uuid())
-            .collect::<Vec<_>>(),
-        [other.as_uuid()],
+        global.iter().map(|row| row.target).collect::<Vec<_>>(),
+        [BindingRef::McpServer(other)],
         "only the other server's row is left"
     );
     let frame = harness.render();
@@ -2598,4 +2596,850 @@ async fn mcp_servers() {
         frame.contains("Authorization=@WIKI_TOKEN"),
         "the header's secret by name: {frame}"
     );
+}
+
+// --- the Commands view (MOD-127 M3 T10) ---------------------------------------------------------
+
+/// Switches the open Skills tab to the Commands view: `skills.switch_view` three times, past
+/// Templates and MCP servers.
+fn to_commands(harness: &mut Harness) {
+    for _ in 0..3 {
+        harness.key("l");
+    }
+}
+
+/// One command named `name`, straight into the store, as another session would.
+async fn add_command(store: &MemStore, name: &str) -> CommandId {
+    let id = CommandId::new();
+    store
+        .create_command(NewCommand {
+            id,
+            name: name.to_owned(),
+            description: format!("the {name} routine"),
+            body: format!("Run the {name} routine.\nReport what it found."),
+            created_by: ids::USER,
+        })
+        .await
+        .expect("the command write");
+    id
+}
+
+/// The commands the store holds, by name.
+async fn commands(store: &MemStore) -> Vec<htui_core::model::Command> {
+    store.commands().await.expect("the commands read")
+}
+
+/// MOD-127 M3 T10: `n` opens the editor: a name, a description and a multi-line body (`Enter`
+/// breaks the line), and `Ctrl+S` creates the command.
+#[tokio::test]
+async fn create_a_command_through_the_editor() {
+    let store = MemStore::demo();
+    let mut harness = open_over(store.clone()).await;
+    to_commands(&mut harness);
+    let frame = harness.render();
+    assert!(
+        frame.contains("no commands"),
+        "the empty state says so: {frame}"
+    );
+    harness.key("n");
+    let frame = harness.render();
+    assert!(titled(&frame, "new command"), "the editor's title: {frame}");
+    type_text(&mut harness, "review");
+    harness.key("tab");
+    type_text(&mut harness, "Review the diff");
+    harness.key("tab");
+    type_text(&mut harness, "Read the diff.\nList each finding.");
+    let frame = harness.render();
+    assert!(
+        frame.contains("Read the diff.") && frame.contains("List each finding."),
+        "the body keeps its two lines: {frame}"
+    );
+    harness.key("ctrl-s");
+    harness.settle().await;
+    let rows = commands(&store).await;
+    assert_eq!(rows.len(), 1, "one command: {rows:?}");
+    let row = &rows[0];
+    assert_eq!(row.name, "review");
+    assert_eq!(row.description, "Review the diff");
+    assert_eq!(row.body, "Read the diff.\nList each finding.");
+    let frame = harness.render();
+    assert!(notice(&frame).contains("created `review`"), "{frame}");
+    assert!(
+        titled(&frame, "/review"),
+        "the editor closed on landing and the record shows: {frame}"
+    );
+    assert!(
+        frame.contains("List each finding."),
+        "the body is shown: {frame}"
+    );
+}
+
+/// MOD-127 M3 T10: a blank body is refused on the editor, in the store's own sentence, before
+/// anything is sent; a body typed in saves.
+#[tokio::test]
+async fn an_empty_body_is_refused_inline() {
+    let store = MemStore::demo();
+    let mut harness = open_over(store.clone()).await;
+    to_commands(&mut harness);
+    harness.key("n");
+    type_text(&mut harness, "review");
+    harness.key("tab");
+    harness.key("tab");
+    let frame = harness.render();
+    assert!(
+        frame.contains("a command needs a body"),
+        "the refusal is on the editor: {frame}"
+    );
+    harness.key("ctrl-s");
+    harness.settle().await;
+    assert!(commands(&store).await.is_empty(), "nothing was written");
+    let frame = harness.render();
+    assert!(
+        notice(&frame).contains("a command needs a body"),
+        "the notice repeats it: {frame}"
+    );
+    type_text(&mut harness, "Read the diff.");
+    let frame = harness.render();
+    assert!(
+        !frame.contains("a command needs a body"),
+        "a body is no refusal: {frame}"
+    );
+    harness.key("ctrl-s");
+    harness.settle().await;
+    let rows = commands(&store).await;
+    assert_eq!(
+        rows.iter()
+            .map(|row| (row.name.as_str(), row.body.as_str()))
+            .collect::<Vec<_>>(),
+        [("review", "Read the diff.")]
+    );
+}
+
+/// MOD-127 M3 T10: the attachments pane over a command: an item-kind row writes a key of the
+/// `command` kind; the activation cycles `always` and `off` and never `glob`; no pin, position or
+/// glob is asked.
+#[tokio::test]
+async fn attach_a_command_at_item_kind_level() {
+    let store = MemStore::demo();
+    let command = add_command(&store, "review").await;
+    let mut harness = open_platform_over(store.clone()).await;
+    to_commands(&mut harness);
+    harness.key("a");
+    let frame = harness.render();
+    assert!(
+        frame.contains("attachments \u{b7} review"),
+        "the pane's title: {frame}"
+    );
+    for label in ["global", "workspace Platform", "htui", "item kind ANA"] {
+        assert!(frame.contains(label), "row `{label}`: {frame}");
+    }
+    for _ in 0..3 {
+        harness.key("j");
+    }
+    harness.key("enter");
+    let frame = harness.render();
+    assert!(
+        frame.contains("attach review \u{b7} htui item kind ANA"),
+        "the form's title: {frame}"
+    );
+    assert!(
+        !frame.contains("pin") && !frame.contains("globs") && !frame.contains("position"),
+        "a command has no pin, position or globs: {frame}"
+    );
+    harness.key("space");
+    let frame = harness.render();
+    assert!(
+        line_has(&frame, &["activation", "off"]) && !frame.contains("by glob"),
+        "off after always: {frame}"
+    );
+    harness.key("space");
+    let frame = harness.render();
+    assert!(
+        line_has(&frame, &["activation", "always"]) && !frame.contains("by glob"),
+        "back to always, never by glob: {frame}"
+    );
+    harness.key("ctrl-s");
+    harness.settle().await;
+    let rows = store
+        .skill_bindings(BindingHome::Project(ids::PROJECT_HTUI))
+        .await
+        .expect("the project rows");
+    let row = rows
+        .iter()
+        .find(|row| row.item_kind_id == Some(ids::KIND_HTUI_ANA))
+        .unwrap_or_else(|| panic!("the item-kind row: {rows:?}"));
+    assert_eq!(row.target, BindingRef::Command(command));
+    assert_eq!(
+        (row.activation, row.pinned_version, row.position),
+        (Activation::Always, None, 0)
+    );
+    let frame = harness.render();
+    assert!(
+        notice(&frame).contains("attached to htui item kind ANA"),
+        "{frame}"
+    );
+    assert!(
+        line_with(&frame, "item kind ANA").contains("always"),
+        "the row says always: {frame}"
+    );
+}
+
+/// MOD-127 M3 T10: `d` asks first and names how many attachments the delete takes with it; any
+/// other key keeps the command, `y` deletes it and them.
+#[tokio::test]
+async fn deleting_a_command_names_its_bindings() {
+    let store = MemStore::demo();
+    let command = add_command(&store, "review").await;
+    let other = add_command(&store, "build").await;
+    for key in [
+        BindingKey::global(command),
+        BindingKey::workspace(command, ids::WORKSPACE_PLATFORM),
+        BindingKey::global(other),
+    ] {
+        set_binding(&store, key, None, BindingChange::Attach(always())).await;
+    }
+    let mut harness = open_platform_over(store.clone()).await;
+    to_commands(&mut harness);
+    // `build` sorts before `review`.
+    harness.key("j");
+    harness.key("d");
+    let frame = harness.render();
+    assert!(
+        notice(&frame).contains("delete `review`")
+            && notice(&frame).contains("2 attachments here")
+            && notice(&frame).contains("other workspaces or projects"),
+        "the question names the count seen here and that others may exist: {frame}"
+    );
+    harness.key("n");
+    harness.settle().await;
+    assert_eq!(commands(&store).await.len(), 2, "any other key keeps it");
+    assert!(notice(&harness.render()).contains("kept"));
+    harness.key("d");
+    harness.key("y");
+    harness.settle().await;
+    let rows = commands(&store).await;
+    assert_eq!(
+        rows.iter().map(|row| row.name.as_str()).collect::<Vec<_>>(),
+        ["build"]
+    );
+    let global = store
+        .skill_bindings(BindingHome::Global)
+        .await
+        .expect("the global rows");
+    assert_eq!(
+        global.iter().map(|row| row.target).collect::<Vec<_>>(),
+        [BindingRef::Command(other)],
+        "only the other command's row is left"
+    );
+    let frame = harness.render();
+    assert!(
+        notice(&frame).contains("deleted `review`") && notice(&frame).contains("2 attachments"),
+        "{frame}"
+    );
+}
+
+/// MOD-127 M3 T10: the list, and the record beside it: the description, then the body.
+#[tokio::test]
+async fn commands_view() {
+    let store = MemStore::demo();
+    add_command(&store, "review").await;
+    add_command(&store, "build").await;
+    let mut harness = open_over(store).await;
+    to_commands(&mut harness);
+    let frame = harness.render();
+    assert!(titled(&frame, "/build"), "{frame}");
+    insta::assert_snapshot!("commands", frame);
+    harness.key("j");
+    let frame = harness.render();
+    assert!(titled(&frame, "/review"), "{frame}");
+    assert!(
+        frame.contains("Run the review routine."),
+        "the body: {frame}"
+    );
+}
+
+// --- the Env presets view (MOD-127 M3 T11) ------------------------------------------------------
+
+/// Switches the open Skills tab to the Env presets view: `skills.switch_view` four times, past
+/// Templates, MCP servers and Commands.
+fn to_env_presets(harness: &mut Harness) {
+    for _ in 0..4 {
+        harness.key("l");
+    }
+}
+
+/// One env preset named `name`, straight into the store, as another session would.
+async fn add_env_preset(store: &MemStore, name: &str) -> EnvPresetId {
+    let id = EnvPresetId::new();
+    store
+        .create_env_preset(NewEnvPreset {
+            id,
+            name: name.to_owned(),
+            description: format!("the {name} settings"),
+            entries: vec![
+                (
+                    "LOG_LEVEL".to_owned(),
+                    EnvValue::Literal("debug".to_owned()),
+                ),
+                (
+                    "DOCS_KEY".to_owned(),
+                    EnvValue::Secret("DOCS_API_KEY".to_owned()),
+                ),
+            ],
+            created_by: ids::USER,
+        })
+        .await
+        .expect("the env preset write");
+    id
+}
+
+/// The env presets the store holds, by name.
+async fn env_presets(store: &MemStore) -> Vec<htui_core::model::EnvPreset> {
+    store.env_presets().await.expect("the env presets read")
+}
+
+/// MOD-127 M3 T11: `n` opens the form: a name, a description and the entries, one `NAME=value`
+/// per line (`Enter` breaks the line), `NAME=@SECRET` a secret reference and `@@` a literal `@`;
+/// `Ctrl+S` creates the preset.
+#[tokio::test]
+async fn create_a_preset_through_the_form() {
+    let store = MemStore::demo();
+    let mut harness = open_over(store.clone()).await;
+    to_env_presets(&mut harness);
+    let frame = harness.render();
+    assert!(
+        frame.contains("no env presets"),
+        "the empty state says so: {frame}"
+    );
+    harness.key("n");
+    let frame = harness.render();
+    assert!(
+        titled(&frame, "new env preset"),
+        "the form's title: {frame}"
+    );
+    type_text(&mut harness, "docs");
+    harness.key("tab");
+    type_text(&mut harness, "Docs site settings");
+    harness.key("tab");
+    type_text(
+        &mut harness,
+        "LOG_LEVEL=info\nDOCS_KEY=@DOCS_API_KEY\nMAIL=@@home",
+    );
+    let frame = harness.render();
+    assert!(
+        frame.contains("LOG_LEVEL=info") && frame.contains("DOCS_KEY=@DOCS_API_KEY"),
+        "the entries keep their lines: {frame}"
+    );
+    harness.key("ctrl-s");
+    harness.settle().await;
+    let rows = env_presets(&store).await;
+    assert_eq!(rows.len(), 1, "one preset: {rows:?}");
+    let row = &rows[0];
+    assert_eq!(row.name, "docs");
+    assert_eq!(row.description, "Docs site settings");
+    assert_eq!(
+        row.entries,
+        vec![
+            ("LOG_LEVEL".to_owned(), EnvValue::Literal("info".to_owned())),
+            (
+                "DOCS_KEY".to_owned(),
+                EnvValue::Secret("DOCS_API_KEY".to_owned())
+            ),
+            ("MAIL".to_owned(), EnvValue::Literal("@home".to_owned())),
+        ]
+    );
+    let frame = harness.render();
+    assert!(notice(&frame).contains("created `docs`"), "{frame}");
+    assert!(
+        titled(&frame, "docs"),
+        "the form closed on landing and the record shows: {frame}"
+    );
+    assert!(
+        frame.contains("DOCS_KEY=@DOCS_API_KEY") && frame.contains("MAIL=@@home"),
+        "the entries are shown in the form's syntax: {frame}"
+    );
+}
+
+/// MOD-127 M3 T11: a literal value under a key that looks secret is refused on the form, in the
+/// store's own sentence and without the value, before anything is sent; the key as a secret
+/// reference saves. (M2 T8's `a_literal_secret_is_refused_inline` holds the server form's.)
+#[tokio::test]
+async fn a_literal_secret_is_refused_inline_in_a_preset() {
+    const VALUE: &str = "sentinel-value-0451";
+    let store = MemStore::demo();
+    let mut harness = open_over(store.clone()).await;
+    to_env_presets(&mut harness);
+    harness.key("n");
+    type_text(&mut harness, "docs");
+    harness.key("tab");
+    harness.key("tab");
+    type_text(&mut harness, &format!("API_TOKEN={VALUE}"));
+    let refusal = "the env `API_TOKEN` looks like a secret";
+    let frame = harness.render();
+    assert!(
+        frame.contains(refusal),
+        "the refusal is on the form: {frame}"
+    );
+    harness.key("ctrl-s");
+    harness.settle().await;
+    assert!(env_presets(&store).await.is_empty(), "nothing was written");
+    let frame = harness.render();
+    assert!(
+        notice(&frame).contains(refusal) && !notice(&frame).contains(VALUE),
+        "the notice repeats it, never the value: {frame}"
+    );
+    for _ in 0..VALUE.len() {
+        harness.key("backspace");
+    }
+    type_text(&mut harness, "@API_TOKEN");
+    let frame = harness.render();
+    assert!(
+        !frame.contains(refusal),
+        "a reference is no refusal: {frame}"
+    );
+    harness.key("ctrl-s");
+    harness.settle().await;
+    let rows = env_presets(&store).await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(
+        rows[0].entries,
+        vec![(
+            "API_TOKEN".to_owned(),
+            EnvValue::Secret("API_TOKEN".to_owned())
+        )]
+    );
+}
+
+/// MOD-127 M3 T11: a key under htui's reserved prefix is refused on the form, whatever its case,
+/// in the store's own sentence; nothing is sent.
+#[tokio::test]
+async fn a_reserved_prefix_key_is_refused_inline() {
+    let store = MemStore::demo();
+    let mut harness = open_over(store.clone()).await;
+    to_env_presets(&mut harness);
+    harness.key("n");
+    type_text(&mut harness, "docs");
+    harness.key("tab");
+    harness.key("tab");
+    type_text(&mut harness, "LOG_LEVEL=info\nhtui_mode=fast");
+    let refusal = "starts with the reserved prefix `HTUI_`";
+    let frame = harness.render();
+    assert!(
+        frame.contains("env name `htui_mode` starts with the reserved"),
+        "the refusal is on the form: {frame}"
+    );
+    harness.key("ctrl-s");
+    harness.settle().await;
+    assert!(env_presets(&store).await.is_empty(), "nothing was written");
+    assert!(
+        notice(&harness.render()).contains(refusal),
+        "the notice repeats it"
+    );
+}
+
+/// MOD-127 M3 T11: the attachments pane over a preset: the workspace row writes a key of the
+/// `env_preset` kind; the activation cycles `always` and `off` and never `glob`; no pin,
+/// position or glob is asked.
+#[tokio::test]
+async fn attach_a_preset_at_workspace_level() {
+    let store = MemStore::demo();
+    let preset = add_env_preset(&store, "docs").await;
+    let mut harness = open_platform_over(store.clone()).await;
+    to_env_presets(&mut harness);
+    harness.key("a");
+    let frame = harness.render();
+    assert!(
+        frame.contains("attachments \u{b7} docs"),
+        "the pane's title: {frame}"
+    );
+    harness.key("j");
+    harness.key("enter");
+    let frame = harness.render();
+    assert!(
+        frame.contains("attach docs \u{b7} workspace Platform"),
+        "the form's title: {frame}"
+    );
+    assert!(
+        !frame.contains("pin") && !frame.contains("globs") && !frame.contains("position"),
+        "a preset has no pin, position or globs: {frame}"
+    );
+    assert!(
+        frame.contains("an attached env preset is set in every step"),
+        "the form says what an attachment does: {frame}"
+    );
+    harness.key("space");
+    let frame = harness.render();
+    assert!(
+        line_has(&frame, &["activation", "off"]) && !frame.contains("by glob"),
+        "off after always: {frame}"
+    );
+    harness.key("space");
+    harness.key("ctrl-s");
+    harness.settle().await;
+    let rows = store
+        .skill_bindings(BindingHome::Workspace(ids::WORKSPACE_PLATFORM))
+        .await
+        .expect("the workspace rows");
+    let row = rows
+        .iter()
+        .find(|row| row.target == BindingRef::EnvPreset(preset))
+        .unwrap_or_else(|| panic!("the preset's row: {rows:?}"));
+    assert_eq!(
+        (row.activation, row.pinned_version, row.position),
+        (Activation::Always, None, 0)
+    );
+    let frame = harness.render();
+    assert!(
+        notice(&frame).contains("attached to workspace Platform"),
+        "{frame}"
+    );
+    assert!(
+        line_with(&frame, "workspace Platform").contains("always"),
+        "the row says always: {frame}"
+    );
+}
+
+/// MOD-127 M3 T11: `d` asks first and names how many attachments the delete takes with it; any
+/// other key keeps the preset, `y` deletes it and them.
+#[tokio::test]
+async fn deleting_a_preset_names_its_bindings() {
+    let store = MemStore::demo();
+    let preset = add_env_preset(&store, "docs").await;
+    let other = add_env_preset(&store, "build").await;
+    for key in [
+        BindingKey::global(preset),
+        BindingKey::workspace(preset, ids::WORKSPACE_PLATFORM),
+        BindingKey::global(other),
+    ] {
+        set_binding(&store, key, None, BindingChange::Attach(always())).await;
+    }
+    let mut harness = open_platform_over(store.clone()).await;
+    to_env_presets(&mut harness);
+    // `build` sorts before `docs`.
+    harness.key("j");
+    harness.key("d");
+    let frame = harness.render();
+    assert!(
+        notice(&frame).contains("delete `docs`")
+            && notice(&frame).contains("2 attachments here")
+            && notice(&frame).contains("other workspaces or projects"),
+        "the question names the count seen here and that others may exist: {frame}"
+    );
+    harness.key("n");
+    harness.settle().await;
+    assert_eq!(env_presets(&store).await.len(), 2, "any other key keeps it");
+    assert!(notice(&harness.render()).contains("kept"));
+    harness.key("d");
+    harness.key("y");
+    harness.settle().await;
+    let rows = env_presets(&store).await;
+    assert_eq!(
+        rows.iter().map(|row| row.name.as_str()).collect::<Vec<_>>(),
+        ["build"]
+    );
+    let global = store
+        .skill_bindings(BindingHome::Global)
+        .await
+        .expect("the global rows");
+    assert_eq!(
+        global.iter().map(|row| row.target).collect::<Vec<_>>(),
+        [BindingRef::EnvPreset(other)],
+        "only the other preset's row is left"
+    );
+    let frame = harness.render();
+    assert!(
+        notice(&frame).contains("deleted `docs`") && notice(&frame).contains("2 attachments"),
+        "{frame}"
+    );
+}
+
+/// MOD-127 M3 T11: the list, and the record beside it: the description, then the entries one per
+/// line, a secret by its name only.
+#[tokio::test]
+async fn env_presets_view() {
+    let store = MemStore::demo();
+    add_env_preset(&store, "docs").await;
+    add_env_preset(&store, "build").await;
+    let mut harness = open_over(store).await;
+    to_env_presets(&mut harness);
+    let frame = harness.render();
+    assert!(titled(&frame, "build"), "{frame}");
+    insta::assert_snapshot!("env_presets", frame);
+    harness.key("j");
+    let frame = harness.render();
+    assert!(titled(&frame, "docs"), "{frame}");
+    assert!(
+        frame.contains("the docs settings") && frame.contains("DOCS_KEY=@DOCS_API_KEY"),
+        "the record: {frame}"
+    );
+}
+
+// --- MOD-127 M3 R2: a delete in flight and an editor on another record ---------------------------
+
+/// The cursor is on the first record: `d`, `y` sends its delete; before it is answered, `j` and
+/// `e` open the editor on the second, `Tab` moves to its description and `qq9` is typed. Then the
+/// delete's answer lands (or, `stale`, finds the record already gone). Returns the frame after.
+async fn delete_then_edit_another(harness: &mut Harness) -> String {
+    harness.key("d");
+    harness.key("y");
+    harness.key("j");
+    harness.key("e");
+    harness.key("tab");
+    type_text(harness, "qq9");
+    harness.settle().await;
+    harness.render()
+}
+
+/// What an editor left open over another record shows: its own title and the text typed.
+fn assert_editor_kept(frame: &str) {
+    assert!(
+        frame.contains("\u{b7} edit"),
+        "the other record's editor is still open: {frame}"
+    );
+    assert!(frame.contains("qq9"), "its typed text survives: {frame}");
+}
+
+/// MOD-127 M3 R2 (M2): `build`'s delete lands while the editor is open on `review`: the editor
+/// and its text stay, and the notice names the delete; a save then writes `review`.
+#[tokio::test]
+async fn a_landing_delete_leaves_another_commands_editor_open() {
+    let store = MemStore::demo();
+    add_command(&store, "build").await;
+    add_command(&store, "review").await;
+    let mut harness = open_over(store.clone()).await;
+    to_commands(&mut harness);
+    let frame = delete_then_edit_another(&mut harness).await;
+    assert_editor_kept(&frame);
+    assert!(notice(&frame).contains("deleted `build`"), "{frame}");
+    harness.key("ctrl-s");
+    harness.settle().await;
+    let rows = commands(&store).await;
+    assert_eq!(
+        rows.iter().map(|row| row.name.as_str()).collect::<Vec<_>>(),
+        ["review"]
+    );
+    assert!(rows[0].description.contains("qq9"), "{rows:?}");
+}
+
+/// MOD-127 M3 R2 (M2): `build` was deleted elsewhere, so its delete answers stale while the
+/// editor is open on `review`: the editor and its text stay, and the notice says it was gone.
+#[tokio::test]
+async fn a_stale_delete_leaves_another_commands_editor_open() {
+    let store = MemStore::demo();
+    let build = add_command(&store, "build").await;
+    add_command(&store, "review").await;
+    let mut harness = open_over(store.clone()).await;
+    to_commands(&mut harness);
+    store
+        .delete_command(build)
+        .await
+        .expect("deleted elsewhere");
+    let frame = delete_then_edit_another(&mut harness).await;
+    assert_editor_kept(&frame);
+    assert!(
+        notice(&frame).contains("already deleted elsewhere"),
+        "{frame}"
+    );
+    harness.key("ctrl-s");
+    harness.settle().await;
+    let rows = commands(&store).await;
+    assert!(rows[0].description.contains("qq9"), "{rows:?}");
+}
+
+/// MOD-127 M3 R2 (M2): `build`'s delete lands while the attachments pane is open on `review`:
+/// the pane stays.
+#[tokio::test]
+async fn a_landing_delete_leaves_another_commands_pane_open() {
+    let store = MemStore::demo();
+    add_command(&store, "build").await;
+    add_command(&store, "review").await;
+    let mut harness = open_over(store.clone()).await;
+    to_commands(&mut harness);
+    harness.key("d");
+    harness.key("y");
+    harness.key("j");
+    harness.key("a");
+    harness.settle().await;
+    let frame = harness.render();
+    assert!(
+        frame.contains("attachments \u{b7} review"),
+        "the pane on `review` stays: {frame}"
+    );
+    assert!(notice(&frame).contains("deleted `build`"), "{frame}");
+}
+
+/// MOD-127 M3 R2 (M2): as for a command, `build`'s delete lands while the form is open on
+/// `docs`.
+#[tokio::test]
+async fn a_landing_delete_leaves_another_presets_form_open() {
+    let store = MemStore::demo();
+    add_env_preset(&store, "build").await;
+    add_env_preset(&store, "docs").await;
+    let mut harness = open_over(store.clone()).await;
+    to_env_presets(&mut harness);
+    let frame = delete_then_edit_another(&mut harness).await;
+    assert_editor_kept(&frame);
+    assert!(notice(&frame).contains("deleted `build`"), "{frame}");
+    harness.key("ctrl-s");
+    harness.settle().await;
+    let rows = env_presets(&store).await;
+    assert_eq!(
+        rows.iter().map(|row| row.name.as_str()).collect::<Vec<_>>(),
+        ["docs"]
+    );
+    assert!(rows[0].description.contains("qq9"), "{rows:?}");
+}
+
+/// MOD-127 M3 R2 (M2): as for a command, a stale delete of `build` leaves the form on `docs`.
+#[tokio::test]
+async fn a_stale_delete_leaves_another_presets_form_open() {
+    let store = MemStore::demo();
+    let build = add_env_preset(&store, "build").await;
+    add_env_preset(&store, "docs").await;
+    let mut harness = open_over(store.clone()).await;
+    to_env_presets(&mut harness);
+    store
+        .delete_env_preset(build)
+        .await
+        .expect("deleted elsewhere");
+    let frame = delete_then_edit_another(&mut harness).await;
+    assert_editor_kept(&frame);
+    assert!(
+        notice(&frame).contains("already deleted elsewhere"),
+        "{frame}"
+    );
+}
+
+/// MOD-127 M3 R2 (M2): as for a command, `build`'s delete lands while the form is open on
+/// `docs`.
+#[tokio::test]
+async fn a_landing_delete_leaves_another_servers_form_open() {
+    let store = MemStore::demo();
+    add_server(&store, "build").await;
+    add_server(&store, "docs").await;
+    let mut harness = open_over(store.clone()).await;
+    to_servers(&mut harness);
+    let frame = delete_then_edit_another(&mut harness).await;
+    assert_editor_kept(&frame);
+    assert!(notice(&frame).contains("deleted `build`"), "{frame}");
+    harness.key("ctrl-s");
+    harness.settle().await;
+    let rows = servers(&store).await;
+    assert_eq!(
+        rows.iter().map(|row| row.name.as_str()).collect::<Vec<_>>(),
+        ["docs"]
+    );
+    assert!(rows[0].description.contains("qq9"), "{rows:?}");
+}
+
+/// MOD-127 M3 R2 (M2): as for a command, a stale delete of `build` leaves the form on `docs`.
+#[tokio::test]
+async fn a_stale_delete_leaves_another_servers_form_open() {
+    let store = MemStore::demo();
+    let build = add_server(&store, "build").await;
+    add_server(&store, "docs").await;
+    let mut harness = open_over(store.clone()).await;
+    to_servers(&mut harness);
+    store
+        .delete_mcp_server(build)
+        .await
+        .expect("deleted elsewhere");
+    let frame = delete_then_edit_another(&mut harness).await;
+    assert_editor_kept(&frame);
+    assert!(
+        notice(&frame).contains("already deleted elsewhere"),
+        "{frame}"
+    );
+}
+
+/// MOD-127 M3 R2 (L1): an entry is a line, so a value with a space saves whole; two entries on
+/// one line are refused naming the line, and nothing is written.
+#[tokio::test]
+async fn a_preset_value_keeps_its_spaces() {
+    let store = MemStore::demo();
+    let mut harness = open_over(store.clone()).await;
+    to_env_presets(&mut harness);
+    harness.key("n");
+    type_text(&mut harness, "greet");
+    harness.key("tab");
+    harness.key("tab");
+    type_text(&mut harness, "GREETING=hello world LOG=info");
+    harness.key("ctrl-s");
+    harness.settle().await;
+    assert!(env_presets(&store).await.is_empty(), "nothing was written");
+    let frame = harness.render();
+    assert!(
+        notice(&frame).contains("line 1 holds more than one entry"),
+        "{frame}"
+    );
+    for _ in 0.." LOG=info".len() {
+        harness.key("backspace");
+    }
+    harness.key("enter");
+    type_text(&mut harness, "\nLOG=info");
+    harness.key("ctrl-s");
+    harness.settle().await;
+    let rows = env_presets(&store).await;
+    assert_eq!(rows.len(), 1, "one preset: {rows:?}");
+    assert_eq!(
+        rows[0].entries,
+        vec![
+            (
+                "GREETING".to_owned(),
+                EnvValue::Literal("hello world".to_owned())
+            ),
+            ("LOG".to_owned(), EnvValue::Literal("info".to_owned())),
+        ],
+        "a blank line is skipped"
+    );
+    let frame = harness.render();
+    assert!(
+        frame.contains("GREETING=hello world"),
+        "the record shows the line as typed: {frame}"
+    );
+}
+
+/// MOD-127 M3 R2 (repair): a preset whose value holds a later `NAME=` word opens with the value in
+/// double quotes and saves back unchanged; typed bare, such a line is refused as two entries.
+#[tokio::test]
+async fn a_preset_value_holding_a_name_word_opens_and_saves() {
+    let store = MemStore::demo();
+    let entries = vec![(
+        "PGOPTIONS".to_owned(),
+        EnvValue::Literal("-c search_path=foo".to_owned()),
+    )];
+    store
+        .create_env_preset(NewEnvPreset {
+            id: EnvPresetId::new(),
+            name: "pg".to_owned(),
+            description: "the pg settings".to_owned(),
+            entries: entries.clone(),
+            created_by: ids::USER,
+        })
+        .await
+        .expect("the env preset write");
+    let mut harness = open_over(store.clone()).await;
+    to_env_presets(&mut harness);
+    harness.key("e");
+    let frame = harness.render();
+    assert!(
+        frame.contains("PGOPTIONS=\"-c search_path=foo\""),
+        "the editor shows the value quoted: {frame}"
+    );
+    harness.key("tab");
+    type_text(&mut harness, "qq9");
+    harness.key("ctrl-s");
+    harness.settle().await;
+    let frame = harness.render();
+    assert!(
+        !notice(&frame).contains("more than one entry"),
+        "the unchanged entries save: {frame}"
+    );
+    let rows = env_presets(&store).await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert!(
+        rows[0].description.contains("qq9"),
+        "the save landed: {rows:?}"
+    );
+    assert_eq!(rows[0].entries, entries, "the value reads back the same");
 }

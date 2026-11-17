@@ -394,6 +394,18 @@ pub static DECLARED: &[(&str, Stack<'static>)] = &[
     // phrase is unchanged.
     ("in a Workspaces picker", views::WORKSPACES_PICK),
     ("in a Workspaces form", views::WORKSPACES_FORM),
+    // MOD-127 M3 T10: the Skills tab's Commands view, appended so every first-reported phrase is
+    // unchanged.
+    ("in Skills > Commands", views::COMMANDS_BROWSE),
+    ("in the command form", views::COMMANDS_FORM),
+    ("in the command delete question", views::COMMANDS_CONFIRM),
+    // MOD-127 M3 T11: the Skills tab's Env presets view, appended likewise.
+    ("in Skills > Env presets", views::ENV_PRESETS_BROWSE),
+    ("in the env preset form", views::ENV_PRESETS_FORM),
+    (
+        "in the env preset delete question",
+        views::ENV_PRESETS_CONFIRM,
+    ),
 ];
 
 impl Keys {
@@ -492,7 +504,8 @@ mod tests {
         // MOD-116 M1 D10: the Workspaces tab's took the retired switcher's slot.
         // MOD-116 M2 D6: the Workspaces tab's question, 106.
         // MOD-116 M3 D14: its chooser and forms, 108.
-        assert_eq!(DECLARED.len(), 108);
+        // MOD-127 M3 T10: the Commands view's three, 111; M3 T11: the Env presets view's, 114.
+        assert_eq!(DECLARED.len(), 114);
         assert_eq!(
             DECLARED[101],
             ("in the activity panel", views::ACTIVITY_BROWSE)
@@ -512,6 +525,14 @@ mod tests {
         assert_eq!(
             DECLARED[107],
             ("in a Workspaces form", views::WORKSPACES_FORM)
+        );
+        assert_eq!(
+            DECLARED[108],
+            ("in Skills > Commands", views::COMMANDS_BROWSE)
+        );
+        assert_eq!(
+            DECLARED[111],
+            ("in Skills > Env presets", views::ENV_PRESETS_BROWSE)
         );
         assert_eq!(
             DECLARED

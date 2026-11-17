@@ -23,8 +23,9 @@ use htui_agent::event::{DriverEnvelope, StopReason};
 use htui_agent::probe::ProbeStatus;
 use htui_core::model::{ACTIVITY_PAGE, ActivityPage};
 use htui_core::model::{
-    AgentId, AgentSummary, AnswerOutcome, BatchClose, BatchId, BindingChange, BindingKey, BoxEdit,
-    BoxId, BoxInfo, CitationKind, Document, DocumentHead, DocumentId, EditReason, FollowUpRequest,
+    AgentId, AgentSummary, AnswerOutcome, BatchClose, BatchId, BindingChange, BindingKey,
+    BindingKind, BoxEdit, BoxId, BoxInfo, CitationKind, CommandId, CommandPatch, Document,
+    DocumentHead, DocumentId, EditReason, EnvPresetId, EnvPresetPatch, FollowUpRequest,
     FollowUpText, GraphBody, Item, ItemFilter, ItemId, ItemKindId, ItemKindPatch, ItemSpec,
     ItemSummary, KeyQualifier, LinkGraph, McpServerId, McpServerPatch, NewFollowUp, NewPersona,
     Note, PermissionId, Persona, PersonaId, PersonaPatch, PhaseId, PhasePatch, Priority, ProjectId,
@@ -78,7 +79,10 @@ use crate::requirements::{
 use crate::run_worker::{LiveChats, RunRuntime, RunServed, TuiRuns as _};
 use crate::secrets_settings::{self, IdentityEntry, Redacted, SecretCheck, SecretsSnapshot};
 use crate::skill_import::SkillImports;
-use crate::skills::{self, McpServerDraft, McpServerWrite, SkillWrite, SkillsSnapshot, StaleWhat};
+use crate::skills::{
+    self, CommandDraft, CommandWrite, EnvPresetDraft, EnvPresetWrite, McpServerDraft,
+    McpServerWrite, SkillWrite, SkillsSnapshot, StaleWhat,
+};
 use crate::stop_report::{ResumeWrite, StopTarget, StopWrite};
 use crate::templates::{self, TemplateBody, TemplatesSnapshot};
 use crate::ui::overlay::OverlayId;
@@ -1074,6 +1078,70 @@ pub enum StoreRequest {
         /// Which server.
         id: McpServerId,
     },
+    /// `create_command`: one `command` row (MOD-127 M3 D3). The worker mints the id and fills
+    /// `created_by`. Answered with [`StoreReply::CommandWritten`] when it applied; a refusal (a
+    /// bad or taken name, a blank or oversized body) is [`StoreReply::Failed`] with the store's
+    /// sentence.
+    CreateCommand {
+        /// The scope the reply re-reads.
+        scope: Scope,
+        /// What to create (boxed, as [`StoreRequest::CreateMcpServer`]'s draft).
+        draft: Box<CommandDraft>,
+    },
+    /// `update_command` under CAS on `command.updated_at`: answered with
+    /// [`StoreReply::CommandWritten`] when it applied and [`StoreReply::SkillsStale`] (naming
+    /// [`StaleWhat::Command`]) when the token was spent or the command is gone.
+    EditCommand {
+        /// The scope the reply re-reads.
+        scope: Scope,
+        /// Which command.
+        id: CommandId,
+        /// `command.updated_at` the form opened on: the CAS token.
+        expected: DateTime<Utc>,
+        /// The edit; `None` leaves a column (boxed, as `draft`).
+        patch: Box<CommandPatch>,
+    },
+    /// `delete_command`: the row and every attachment naming it. Answered with
+    /// [`StoreReply::CommandWritten`] when it applied and [`StoreReply::SkillsStale`] when the
+    /// command is already gone.
+    DeleteCommand {
+        /// The scope the reply re-reads.
+        scope: Scope,
+        /// Which command.
+        id: CommandId,
+    },
+    /// `create_env_preset`: one `env_preset` row (MOD-127 M3 D4). The worker mints the id and
+    /// fills `created_by`. Answered with [`StoreReply::EnvPresetWritten`] when it applied; a
+    /// refusal (a bad or taken name, no entry, a bad key, a literal under a secret-looking key)
+    /// is [`StoreReply::Failed`] with the store's sentence.
+    CreateEnvPreset {
+        /// The scope the reply re-reads.
+        scope: Scope,
+        /// What to create (boxed, as [`StoreRequest::CreateMcpServer`]'s draft).
+        draft: Box<EnvPresetDraft>,
+    },
+    /// `update_env_preset` under CAS on `env_preset.updated_at`: answered with
+    /// [`StoreReply::EnvPresetWritten`] when it applied and [`StoreReply::SkillsStale`] (naming
+    /// [`StaleWhat::EnvPreset`]) when the token was spent or the preset is gone.
+    EditEnvPreset {
+        /// The scope the reply re-reads.
+        scope: Scope,
+        /// Which preset.
+        id: EnvPresetId,
+        /// `env_preset.updated_at` the form opened on: the CAS token.
+        expected: DateTime<Utc>,
+        /// The edit; `None` leaves a column (boxed, as `draft`).
+        patch: Box<EnvPresetPatch>,
+    },
+    /// `delete_env_preset`: the row and every attachment naming it. Answered with
+    /// [`StoreReply::EnvPresetWritten`] when it applied and [`StoreReply::SkillsStale`] when the
+    /// preset is already gone.
+    DeleteEnvPreset {
+        /// The scope the reply re-reads.
+        scope: Scope,
+        /// Which preset.
+        id: EnvPresetId,
+    },
     /// Imports `SKILL.md` and rules files from the paths named, each a file or a directory (MOD-9
     /// milestone 4, import plan D97). The **worker** reads the filesystem: `R-NF-3` keeps the walk
     /// off the UI task, and the view types a path and nothing else. Writes `skill` and
@@ -1654,6 +1722,14 @@ impl StoreRequest {
             Self::CreateMcpServer { .. } => "create_mcp_server",
             Self::EditMcpServer { .. } => "edit_mcp_server",
             Self::DeleteMcpServer { .. } => "delete_mcp_server",
+            // The three of `skills::COMMAND_REQUEST_NAMES`, in that order (MOD-127 M3 T9).
+            Self::CreateCommand { .. } => "create_command",
+            Self::EditCommand { .. } => "edit_command",
+            Self::DeleteCommand { .. } => "delete_command",
+            // The three of `skills::ENV_PRESET_REQUEST_NAMES`, in that order (MOD-127 M3 T9).
+            Self::CreateEnvPreset { .. } => "create_env_preset",
+            Self::EditEnvPreset { .. } => "edit_env_preset",
+            Self::DeleteEnvPreset { .. } => "delete_env_preset",
             // The four of `connection::REQUEST_NAMES`, in that order (MOD-15 M6 D4).
             Self::ConnectionInfo => "connection_info",
             Self::SetDsn(_) => "set_dsn",
@@ -1964,6 +2040,15 @@ pub enum StoreReply {
         /// Which write went stale.
         what: StaleWhat,
     },
+    /// A [`StoreRequest::SetSkillBinding`] the store refused (MOD-127 M3 R2, L3): `Failed`, with
+    /// the kind of row the key attaches. Every toolbox view's attach shares the request's name,
+    /// so only the view of `kind` takes it.
+    BindingFailed {
+        /// The kind of the key's target.
+        kind: BindingKind,
+        /// The `StoreError`, rendered through `Display`.
+        message: String,
+    },
     /// The answer to every skill write that applied (MOD-59 D1): the snapshot re-read after it,
     /// and what the write did. Self-naming: the Skills view lands a write on this variant alone,
     /// and a plain [`StoreReply::Skills`] never closes its editor, form or question.
@@ -1983,6 +2068,26 @@ pub enum StoreReply {
         snapshot: Result<Box<SkillsSnapshot>, String>,
         /// What the write did.
         outcome: McpServerWrite,
+    },
+    /// The answer to every command write that applied (MOD-127 M3 T9), as
+    /// [`StoreReply::McpServerWritten`] is for a server. A stale write answers
+    /// [`StoreReply::SkillsStale`] with [`StaleWhat::Command`].
+    CommandWritten {
+        /// The snapshot as it is now; or, when only the re-read failed, its `StoreError` rendered
+        /// through `Display`. The write landed either way.
+        snapshot: Result<Box<SkillsSnapshot>, String>,
+        /// What the write did.
+        outcome: CommandWrite,
+    },
+    /// The answer to every env preset write that applied (MOD-127 M3 T9), as
+    /// [`StoreReply::McpServerWritten`] is for a server. A stale write answers
+    /// [`StoreReply::SkillsStale`] with [`StaleWhat::EnvPreset`].
+    EnvPresetWritten {
+        /// The snapshot as it is now; or, when only the re-read failed, its `StoreError` rendered
+        /// through `Display`. The write landed either way.
+        snapshot: Result<Box<SkillsSnapshot>, String>,
+        /// What the write did.
+        outcome: EnvPresetWrite,
     },
     /// The library after an import, and what happened to every file it touched
     /// ([`StoreRequest::ImportSkills`], MOD-9 import plan D97). One variant and not two: a file
@@ -2617,7 +2722,7 @@ pub struct ReplyEnvelope {
 pub async fn serve(backend: &Backend, request: &StoreRequest) -> StoreReply {
     match try_serve(backend, request).await {
         Ok(reply) => reply,
-        Err(err) => failed(request.name(), &err),
+        Err(err) => failed_for(request, &err),
     }
 }
 
@@ -2899,9 +3004,9 @@ async fn try_serve(backend: &Backend, request: &StoreRequest) -> StoreResult<Sto
         StoreRequest::Templates(..) | StoreRequest::SaveTemplate { .. } => {
             templates::serve(backend, request).await?
         }
-        // The six skill requests, or-ed for the reason the arms above are: a guard does not count
-        // towards exhaustivity in a wildcard-free `match` (MOD-15 M3 plan F-12, MOD-9 D81, import
-        // plan D97).
+        // The skill, MCP server, command and env preset requests, or-ed for the reason the arms
+        // above are: a guard does not count towards exhaustivity in a wildcard-free `match`
+        // (MOD-15 M3 plan F-12, MOD-9 D81, import plan D97).
         StoreRequest::Skills(..)
         | StoreRequest::CreateSkill { .. }
         | StoreRequest::EditSkill { .. }
@@ -2910,7 +3015,13 @@ async fn try_serve(backend: &Backend, request: &StoreRequest) -> StoreResult<Sto
         | StoreRequest::ImportSkills { .. }
         | StoreRequest::CreateMcpServer { .. }
         | StoreRequest::EditMcpServer { .. }
-        | StoreRequest::DeleteMcpServer { .. } => skills::serve(backend, request).await?,
+        | StoreRequest::DeleteMcpServer { .. }
+        | StoreRequest::CreateCommand { .. }
+        | StoreRequest::EditCommand { .. }
+        | StoreRequest::DeleteCommand { .. }
+        | StoreRequest::CreateEnvPreset { .. }
+        | StoreRequest::EditEnvPreset { .. }
+        | StoreRequest::DeleteEnvPreset { .. } => skills::serve(backend, request).await?,
         // The four connection requests, or-ed for the same reason the twenty-eight above are: a
         // guard does not count towards exhaustivity in a wildcard-free `match`, so `_ if …` would
         // be an E0004 here (MOD-15 M3 plan F-12, M6 plan D9). Only the read is answered: the three
@@ -3482,6 +3593,19 @@ fn failed(request: &'static str, err: &StoreError) -> StoreReply {
     StoreReply::Failed {
         request,
         message: err.to_string(),
+    }
+}
+
+/// [`failed`] for `request`: a refused [`StoreRequest::SetSkillBinding`] answers
+/// [`StoreReply::BindingFailed`] with its key's kind, so only the view of that kind takes it
+/// (MOD-127 M3 R2, L3).
+fn failed_for(request: &StoreRequest, err: &StoreError) -> StoreReply {
+    match request {
+        StoreRequest::SetSkillBinding { key, .. } => StoreReply::BindingFailed {
+            kind: key.target.kind(),
+            message: err.to_string(),
+        },
+        _ => failed(request.name(), err),
     }
 }
 
@@ -4150,7 +4274,7 @@ pub(crate) fn spawn_with_concepts(
                             }
                             match served {
                                 Ok(reply) => reply,
-                                Err(err) => failed(other.name(), &err),
+                                Err(err) => failed_for(other, &err),
                             }
                         }
                     };
@@ -8585,6 +8709,7 @@ mod tests {
             cwd: std::env::temp_dir(),
             extra_dirs: Vec::new(),
             transport: htui_core::model::Transport::Acp,
+            toolbox_writes: false,
         }
     }
 

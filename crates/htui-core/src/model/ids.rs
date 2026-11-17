@@ -139,4 +139,8 @@ id_newtype!(
     TargetId,
     /// `mcp_server.id` (MOD-127 M2 D2): one MCP server of the global toolbox.
     McpServerId,
+    /// `command.id` (MOD-127 M3 D3): one command of the global toolbox.
+    CommandId,
+    /// `env_preset.id` (MOD-127 M3 D4): one environment preset of the global toolbox.
+    EnvPresetId,
 );

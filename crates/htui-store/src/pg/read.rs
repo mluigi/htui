@@ -19,9 +19,9 @@ use htui_core::model::OwnerDocument;
 use htui_core::model::StepRole;
 use htui_core::model::{
     Activation, Agent, AgentBox, AgentId, AgentSummary, BatchClose, BatchId, Binding, BindingKey,
-    BindingRef, BoundSkill, BoxId, BoxInfo, BoxProfile, BoxRow, BoxTool, CitationKind,
-    CommandQueue, CoverageRow, Document, DocumentHead, DocumentId, Gate, GateOutcome, Isolation,
-    Item, ItemCitation, ItemFilter, ItemId, ItemKind, ItemKindId, ItemSummary, LinkEdge, LinkGraph,
+    BoundSkill, BoxId, BoxInfo, BoxProfile, BoxRow, BoxTool, CitationKind, CommandQueue,
+    CoverageRow, Document, DocumentHead, DocumentId, Gate, GateOutcome, Isolation, Item,
+    ItemCitation, ItemFilter, ItemId, ItemKind, ItemKindId, ItemSummary, LinkEdge, LinkGraph,
     LinkKind, MemoryEntry, MemoryEntryId, MemoryKind, MemoryRevision, MemoryState, Note, Persona,
     PersonaId, PersonaPermission, PersonaTools, PhaseAgent, PhaseId, Priority, Project, ProjectId,
     ProjectRef, PromptScope, PromptTemplate, QueueBatch, QueueEntry, QueueRow, QueueRunFact, Repo,
@@ -36,12 +36,15 @@ use htui_core::model::{
 };
 use htui_core::model::{ArtifactLinkKind, LinkedDocument};
 use htui_core::model::{
-    BoundMcp, EnvValue, McpCandidate, McpServer, McpServerId, McpTransport, resolve_mcp,
+    BoundCommand, BoundEnvPreset, BoundMcp, EnvValue, McpCandidate, McpServer, McpServerId,
+    McpTransport, resolve_mcp,
 };
+use htui_core::model::{Command, CommandCandidate, CommandId, resolve_commands};
 use htui_core::model::{
     EdgeId, EdgeKind, EdgePredicate, GraphBody, GraphScope, NodeBody, PhasePart, PlanScope,
     StepGraphEdge,
 };
+use htui_core::model::{EnvPreset, EnvPresetCandidate, EnvPresetId, resolve_env_presets};
 use htui_core::model::{PlanStatus, RunPlan, RunPlanId};
 use htui_core::model::{RefusedLanding, RunLanding};
 use htui_core::model::{TargetId, TargetSource};
@@ -57,8 +60,9 @@ use crate::backend::ScopeKeys;
 use crate::error::map_sqlx;
 use crate::pg::PgStore;
 use crate::pg::rows::{
-    LinkNodeRow, McpBindingRow, McpServerRow, MemoryEntryRow, PersonaRow, RunRow, SkillBindingRow,
-    StepRow, UpstreamRow,
+    CommandBindingRow, EnvPresetBindingRow, EnvPresetRow, KeyedBindingRow, LinkNodeRow,
+    ListedBindingRow, McpBindingRow, McpServerRow, MemoryEntryRow, PersonaRow, RunRow,
+    SkillBindingRow, StepRow, UpstreamRow,
 };
 use crate::{MAX_UPSTREAM_HOPS, order_documents};
 use htui_core::model::{MemoryEvidence, MemorySource};
@@ -2205,6 +2209,137 @@ impl PgStore {
         ))
     }
 
+    /// A step's commands (MOD-127 M3 D6): the `kind = 'command'` attachments that apply in
+    /// `scope` (the `WHERE` of [`bound_mcp_servers`](Self::bound_mcp_servers)), then the records
+    /// they name, resolved by [`resolve_commands`], the one rule `MemStore` calls too. An `off`
+    /// winner is included, inactive. An attachment whose command is gone (a read between a
+    /// delete's two statements) is dropped.
+    ///
+    /// # Errors
+    ///
+    /// Whatever the driver reports, through [`map_sqlx`].
+    pub async fn bound_commands(&self, scope: ResolveScope) -> Result<Vec<BoundCommand>> {
+        let workspace = scope.workspace.map(WorkspaceId::as_uuid);
+        let item_kind = scope.item_kind.map(ItemKindId::as_uuid);
+        let phase = scope.phase.map(PhaseId::as_uuid);
+        let bindings = sqlx::query_as!(
+            CommandBindingRow,
+            r#"
+            SELECT b.ref_id       AS "command_id: CommandId",
+                   b.workspace_id AS "workspace_id?: WorkspaceId",
+                   b.project_id   AS "project_id?: ProjectId",
+                   b.item_kind_id AS "item_kind_id?: ItemKindId",
+                   b.phase_id     AS "phase_id?: PhaseId",
+                   b.activation   AS "activation: Activation"
+              FROM toolbox_binding b
+             WHERE b.kind = 'command'
+               AND (   (b.workspace_id IS NULL AND b.project_id IS NULL
+                        AND b.item_kind_id IS NULL AND b.phase_id IS NULL)
+                    OR b.workspace_id = $1
+                    OR (b.project_id = $2 AND b.item_kind_id IS NULL AND b.phase_id IS NULL)
+                    OR (b.project_id = $2 AND b.item_kind_id = $3)
+                    OR (b.project_id = $2 AND b.phase_id = $4))
+            "#,
+            workspace,
+            scope.project.as_uuid(),
+            item_kind,
+            phase,
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_sqlx)?;
+        if bindings.is_empty() {
+            return Ok(Vec::new());
+        }
+        let wanted: Vec<Uuid> = bindings
+            .iter()
+            .map(|row| row.command_id.as_uuid())
+            .collect();
+        let commands: HashMap<CommandId, Command> = self
+            .command_rows_of(&wanted)
+            .await?
+            .into_iter()
+            .map(|command| (command.id, command))
+            .collect();
+        let candidates: Vec<CommandCandidate> = bindings
+            .iter()
+            .filter_map(|row| {
+                commands
+                    .get(&row.command_id)
+                    .map(|command| CommandCandidate {
+                        command: command.clone(),
+                        level: row.level(),
+                        activation: row.activation,
+                    })
+            })
+            .collect();
+        Ok(resolve_commands(&candidates))
+    }
+
+    /// A step's env presets (MOD-127 M3 D6): the `kind = 'env_preset'` attachments that apply
+    /// in `scope` (the `WHERE` of [`bound_commands`](Self::bound_commands)), then the records they
+    /// name, resolved per preset by [`resolve_env_presets`], the one rule `MemStore` calls too. An
+    /// `off` winner is included, inactive. An attachment whose preset is gone (a read between a
+    /// delete's two statements) is dropped.
+    ///
+    /// # Errors
+    ///
+    /// Whatever the driver reports, through [`map_sqlx`].
+    pub async fn bound_env_presets(&self, scope: ResolveScope) -> Result<Vec<BoundEnvPreset>> {
+        let workspace = scope.workspace.map(WorkspaceId::as_uuid);
+        let item_kind = scope.item_kind.map(ItemKindId::as_uuid);
+        let phase = scope.phase.map(PhaseId::as_uuid);
+        let bindings = sqlx::query_as!(
+            EnvPresetBindingRow,
+            r#"
+            SELECT b.ref_id       AS "preset_id: EnvPresetId",
+                   b.workspace_id AS "workspace_id?: WorkspaceId",
+                   b.project_id   AS "project_id?: ProjectId",
+                   b.item_kind_id AS "item_kind_id?: ItemKindId",
+                   b.phase_id     AS "phase_id?: PhaseId",
+                   b.activation   AS "activation: Activation"
+              FROM toolbox_binding b
+             WHERE b.kind = 'env_preset'
+               AND (   (b.workspace_id IS NULL AND b.project_id IS NULL
+                        AND b.item_kind_id IS NULL AND b.phase_id IS NULL)
+                    OR b.workspace_id = $1
+                    OR (b.project_id = $2 AND b.item_kind_id IS NULL AND b.phase_id IS NULL)
+                    OR (b.project_id = $2 AND b.item_kind_id = $3)
+                    OR (b.project_id = $2 AND b.phase_id = $4))
+            "#,
+            workspace,
+            scope.project.as_uuid(),
+            item_kind,
+            phase,
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_sqlx)?;
+        if bindings.is_empty() {
+            return Ok(Vec::new());
+        }
+        let wanted: Vec<Uuid> = bindings.iter().map(|row| row.preset_id.as_uuid()).collect();
+        let presets: HashMap<EnvPresetId, EnvPreset> = self
+            .env_preset_rows_of(&wanted)
+            .await?
+            .into_iter()
+            .map(|preset| (preset.id, preset))
+            .collect();
+        let candidates: Vec<EnvPresetCandidate> = bindings
+            .iter()
+            .filter_map(|row| {
+                presets
+                    .get(&row.preset_id)
+                    .map(|preset| EnvPresetCandidate {
+                        preset: preset.clone(),
+                        level: row.level(),
+                        activation: row.activation,
+                    })
+            })
+            .collect();
+        Ok(resolve_env_presets(&candidates))
+    }
+
     /// A step's MCP servers (MOD-127 M2 D5): the `kind = 'mcp_server'` attachments that apply in
     /// `scope` (the `WHERE` of [`bound_skills`](Self::bound_skills), over the same five levels),
     /// then the records they name, resolved by [`resolve_mcp`],
@@ -3927,25 +4062,185 @@ impl PgStore {
         Ok(row.map(McpServer::from))
     }
 
-    /// The attachments at one [`BindingHome`], of both kinds: the global rows, a workspace's, or a
-    /// project's project, item-kind and phase rows. Ordered by `(ref_id, item_kind_id NULLS
-    /// FIRST, phase_id NULLS FIRST)` (D91, MOD-127 D6). A row's `skill_id` holds its `ref_id`
-    /// whatever its `kind` (the model's `Binding` has no kind); a server's id is never a skill's.
+    /// Every command, ordered by `name` bytes (MOD-127 M3 D3).
     ///
     /// # Errors
     ///
     /// Whatever the driver reports, through [`map_sqlx`].
+    pub(crate) async fn command_rows(&self) -> Result<Vec<Command>> {
+        sqlx::query_as!(
+            Command,
+            r#"
+            SELECT id          AS "id: CommandId",
+                   name,
+                   description,
+                   body,
+                   created_by  AS "created_by: UserId",
+                   created_at,
+                   updated_at
+              FROM command
+             ORDER BY name COLLATE "C"
+            "#,
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_sqlx)
+    }
+
+    /// The commands whose ids are in `ids`, in no particular order.
+    ///
+    /// # Errors
+    ///
+    /// Whatever the driver reports, through [`map_sqlx`].
+    async fn command_rows_of(&self, ids: &[Uuid]) -> Result<Vec<Command>> {
+        sqlx::query_as!(
+            Command,
+            r#"
+            SELECT id          AS "id: CommandId",
+                   name,
+                   description,
+                   body,
+                   created_by  AS "created_by: UserId",
+                   created_at,
+                   updated_at
+              FROM command
+             WHERE id = ANY($1)
+            "#,
+            ids,
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_sqlx)
+    }
+
+    /// One command by id, `None` when there is no such row.
+    ///
+    /// # Errors
+    ///
+    /// Whatever the driver reports, through [`map_sqlx`].
+    pub(crate) async fn command_row(&self, id: CommandId) -> Result<Option<Command>> {
+        sqlx::query_as!(
+            Command,
+            r#"
+            SELECT id          AS "id: CommandId",
+                   name,
+                   description,
+                   body,
+                   created_by  AS "created_by: UserId",
+                   created_at,
+                   updated_at
+              FROM command
+             WHERE id = $1
+            "#,
+            id.as_uuid(),
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_sqlx)
+    }
+
+    /// Every env preset, ordered by `name` bytes (MOD-127 M3 D4).
+    ///
+    /// # Errors
+    ///
+    /// Whatever the driver reports, through [`map_sqlx`].
+    pub(crate) async fn env_preset_rows(&self) -> Result<Vec<EnvPreset>> {
+        let rows = sqlx::query_as!(
+            EnvPresetRow,
+            r#"
+            SELECT id          AS "id: EnvPresetId",
+                   name,
+                   description,
+                   entries     AS "entries: Json<Vec<(String, EnvValue)>>",
+                   created_by  AS "created_by: UserId",
+                   created_at,
+                   updated_at
+              FROM env_preset
+             ORDER BY name COLLATE "C"
+            "#,
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_sqlx)?;
+        Ok(rows.into_iter().map(EnvPreset::from).collect())
+    }
+
+    /// The env presets whose ids are in `ids`, in no particular order.
+    ///
+    /// # Errors
+    ///
+    /// Whatever the driver reports, through [`map_sqlx`].
+    async fn env_preset_rows_of(&self, ids: &[Uuid]) -> Result<Vec<EnvPreset>> {
+        let rows = sqlx::query_as!(
+            EnvPresetRow,
+            r#"
+            SELECT id          AS "id: EnvPresetId",
+                   name,
+                   description,
+                   entries     AS "entries: Json<Vec<(String, EnvValue)>>",
+                   created_by  AS "created_by: UserId",
+                   created_at,
+                   updated_at
+              FROM env_preset
+             WHERE id = ANY($1)
+            "#,
+            ids,
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_sqlx)?;
+        Ok(rows.into_iter().map(EnvPreset::from).collect())
+    }
+
+    /// One env preset by id, `None` when there is no such row.
+    ///
+    /// # Errors
+    ///
+    /// Whatever the driver reports, through [`map_sqlx`].
+    pub(crate) async fn env_preset_row(&self, id: EnvPresetId) -> Result<Option<EnvPreset>> {
+        let row = sqlx::query_as!(
+            EnvPresetRow,
+            r#"
+            SELECT id          AS "id: EnvPresetId",
+                   name,
+                   description,
+                   entries     AS "entries: Json<Vec<(String, EnvValue)>>",
+                   created_by  AS "created_by: UserId",
+                   created_at,
+                   updated_at
+              FROM env_preset
+             WHERE id = $1
+            "#,
+            id.as_uuid(),
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_sqlx)?;
+        Ok(row.map(EnvPreset::from))
+    }
+
+    /// The attachments at one [`BindingHome`], of every kind: the global rows, a workspace's, or a
+    /// project's project, item-kind and phase rows. Ordered by `(ref_id, kind COLLATE "C",
+    /// item_kind_id NULLS FIRST, phase_id NULLS FIRST)` (D91, MOD-127 D6): the kind breaks the tie
+    /// of a command or env preset holding another kind's id (MOD-127 M3 R1). Each row's `kind`
+    /// and `ref_id` become its [`Binding::target`] (MOD-127 M3 D1).
+    ///
+    /// # Errors
+    ///
+    /// Whatever the driver reports, through [`map_sqlx`]; [`StoreError::ParseEnum`] for a `kind`
+    /// this build does not know.
     pub(crate) async fn skill_binding_rows(&self, home: BindingHome) -> Result<Vec<Binding>> {
         let (workspace, project) = match home {
             BindingHome::Global => (None, None),
             BindingHome::Workspace(id) => (Some(id.as_uuid()), None),
             BindingHome::Project(id) => (None, Some(id.as_uuid())),
         };
-        sqlx::query_as!(
-            Binding,
+        let rows = sqlx::query_as!(
+            ListedBindingRow,
             r#"
             SELECT id             AS "id: SkillBindingId",
-                   ref_id         AS "skill_id: SkillId",
+                   kind,
+                   ref_id,
                    workspace_id   AS "workspace_id?: WorkspaceId",
                    project_id     AS "project_id?: ProjectId",
                    item_kind_id   AS "item_kind_id?: ItemKindId",
@@ -3961,14 +4256,17 @@ impl PgStore {
                     OR ($2::uuid IS NOT NULL AND project_id = $2)
                     OR ($1::uuid IS NULL AND $2::uuid IS NULL
                         AND workspace_id IS NULL AND project_id IS NULL))
-             ORDER BY ref_id, item_kind_id NULLS FIRST, phase_id NULLS FIRST
+             ORDER BY ref_id, kind COLLATE "C", item_kind_id NULLS FIRST, phase_id NULLS FIRST
             "#,
             workspace,
             project,
         )
         .fetch_all(&self.pool)
         .await
-        .map_err(map_sqlx)
+        .map_err(map_sqlx)?;
+        rows.into_iter()
+            .map(|row| Binding::try_from(row).map_err(StoreError::from))
+            .collect()
     }
 
     /// The row at one natural key (`UNIQUE NULLS NOT DISTINCT (kind, ref_id, workspace_id,
@@ -3978,12 +4276,9 @@ impl PgStore {
     ///
     /// Whatever the driver reports, through [`map_sqlx`].
     pub(crate) async fn skill_binding_row(&self, key: BindingKey) -> Result<Option<Binding>> {
-        let ref_id = match key.target {
-            BindingRef::Skill(skill) => skill.as_uuid(),
-            BindingRef::McpServer(server) => server.as_uuid(),
-        };
-        sqlx::query_as!(
-            Binding,
+        let ref_id = key.target.as_uuid();
+        let row = sqlx::query_as!(
+            KeyedBindingRow,
             r#"
             SELECT id             AS "id: SkillBindingId",
                    ref_id         AS "skill_id: SkillId",
@@ -4014,7 +4309,8 @@ impl PgStore {
         )
         .fetch_optional(&self.pool)
         .await
-        .map_err(map_sqlx)
+        .map_err(map_sqlx)?;
+        Ok(row.map(|row| row.with_kind(key.target.kind())))
     }
 
     /// One setting on one rung with the rung row's CAS token, or `None` when that row is absent

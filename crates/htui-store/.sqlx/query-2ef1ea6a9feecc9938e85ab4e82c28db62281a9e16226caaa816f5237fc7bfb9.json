@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM toolbox_binding WHERE kind = 'env_preset' AND ref_id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "2ef1ea6a9feecc9938e85ab4e82c28db62281a9e16226caaa816f5237fc7bfb9"
+}

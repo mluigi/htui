@@ -622,8 +622,8 @@ pub enum Act {
     WorkspacesTarget,
     /// `waiting.open`: open the selected waiting step.
     WaitingOpen,
-    /// `skills.switch_view`: the next of the Skills tab's views (Skills, Templates, MCP servers),
-    /// wrapping.
+    /// `skills.switch_view`: the next of the Skills tab's views (Skills, Templates, MCP servers,
+    /// Commands, Env presets), wrapping.
     SkillsSwitchView,
     /// `skills.prev_view`: the previous of the Skills tab's views, wrapping.
     SkillsPrevView,

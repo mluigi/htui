@@ -776,14 +776,24 @@ impl LibraryView {
             StoreReply::Failed { request, message }
                 if REQUEST_NAMES.contains(request) && self.busy == Some(*request) =>
             {
-                // A refused write leaves the draft, the form or the question's row as it was:
-                // nothing was written.
-                self.busy = None;
-                self.sent = None;
-                self.notice = Some(Notice::Error(message.clone()));
+                self.refused(message);
             }
+            // Every toolbox kind's attach shares `set_skill_binding`'s name: only a skill's
+            // refusal frees what this view has in flight (MOD-127 M3 R2, L3).
+            StoreReply::BindingFailed {
+                kind: BindingKind::Skill,
+                message,
+            } if self.busy == Some(REQUEST_NAMES[4]) => self.refused(message),
             _ => {}
         }
+    }
+
+    /// A refused write leaves the draft, the form or the question's row as it was: nothing was
+    /// written.
+    fn refused(&mut self, message: &str) {
+        self.busy = None;
+        self.sent = None;
+        self.notice = Some(Notice::Error(message.to_owned()));
     }
 
     /// The `$EDITOR` handoff came back. No handoff pending (the scope changed meanwhile, or the
@@ -1694,8 +1704,9 @@ impl LibraryView {
                 (Some(_), _) => {}
                 (None, _) => self.gone(),
             },
-            // The MCP servers view's write (MOD-127 M2 T8); no Skills editor holds one.
-            StaleWhat::McpServer(_) => {}
+            // The MCP servers, Commands and Env presets views' writes (MOD-127 M2 T8, M3); no
+            // Skills editor holds one.
+            StaleWhat::McpServer(_) | StaleWhat::Command(_) | StaleWhat::EnvPreset(_) => {}
             StaleWhat::Binding(_) => {
                 if let Some(pane) = &mut self.attach {
                     pane.on_stale(snapshot);
@@ -2346,6 +2357,8 @@ mod tests {
         Box::new(SkillsSnapshot {
             skills: Vec::new(),
             mcp_servers: Vec::new(),
+            commands: Vec::new(),
+            env_presets: Vec::new(),
             global: Vec::new(),
             workspaces: Vec::new(),
             projects: Vec::new(),
@@ -2391,6 +2404,19 @@ mod tests {
                 },
             },
             unread(SkillWrite::Detached { key: server }),
+            // MOD-127 M3 R2 (L3): a refused attach of every other kind.
+            StoreReply::BindingFailed {
+                kind: BindingKind::McpServer,
+                message: "refused".to_owned(),
+            },
+            StoreReply::BindingFailed {
+                kind: BindingKind::Command,
+                message: "refused".to_owned(),
+            },
+            StoreReply::BindingFailed {
+                kind: BindingKind::EnvPreset,
+                message: "refused".to_owned(),
+            },
         ];
         for reply in &foreign {
             view.on_reply(reply, &mut ctx);
@@ -4110,6 +4136,8 @@ mod tests {
             snapshot: Some(SkillsSnapshot {
                 mcp_servers: Vec::new(),
                 skills: Vec::new(),
+                commands: Vec::new(),
+                env_presets: Vec::new(),
                 global: Vec::new(),
                 workspaces: Vec::new(),
                 projects: Vec::new(),
@@ -4291,6 +4319,8 @@ mod tests {
             snapshot: Some(SkillsSnapshot {
                 mcp_servers: Vec::new(),
                 skills: Vec::new(),
+                commands: Vec::new(),
+                env_presets: Vec::new(),
                 global: Vec::new(),
                 workspaces: Vec::new(),
                 projects: Vec::new(),

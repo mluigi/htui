@@ -53,6 +53,7 @@ fn scope(cwd: &Path, exposed: bool) -> ToolScope {
         cwd: cwd.to_path_buf(),
         extra_dirs: Vec::new(),
         transport: Transport::Acp,
+        toolbox_writes: false,
     }
 }
 

@@ -30,16 +30,17 @@
 
 use chrono::{DateTime, Utc};
 use htui_core::model::{
-    Activation, AgentId, Binding, BindingKey, BindingLevel, BindingRef, BoxId, EnvValue,
-    GateOutcome, ItemId, ItemKindId, LinkNode, McpServer, McpServerId, McpTransport, MemoryEntry,
-    MemoryEntryId, MemoryEvidence, MemoryKind, MemorySource, MemoryState, MemoryUsage, Persona,
-    PersonaId, PersonaPermission, PersonaTools, PhaseId, ProjectId, RunId, RunKind, RunLanding,
-    RunMode, RunProvenance, RunStatus, RunStepSummary, RunSummary, SkillBindingId, SkillId, Status,
-    StepId, StepOpening, StepStatus, TargetId, TargetSource, UpstreamEntry, UserId, VerifyOutcome,
-    WorkspaceId,
+    Activation, AgentId, Binding, BindingKey, BindingKind, BindingLevel, BindingRef, BoxId,
+    CommandId, EnvPreset, EnvPresetId, EnvValue, GateOutcome, ItemId, ItemKindId, LinkNode,
+    McpServer, McpServerId, McpTransport, MemoryEntry, MemoryEntryId, MemoryEvidence, MemoryKind,
+    MemorySource, MemoryState, MemoryUsage, ParseEnumError, Persona, PersonaId, PersonaPermission,
+    PersonaTools, PhaseId, ProjectId, RunId, RunKind, RunLanding, RunMode, RunProvenance,
+    RunStatus, RunStepSummary, RunSummary, SkillBindingId, SkillId, Status, StepId, StepOpening,
+    StepStatus, TargetId, TargetSource, UpstreamEntry, UserId, VerifyOutcome, WorkspaceId,
 };
 use serde_json::Value;
 use sqlx::types::Json;
+use uuid::Uuid;
 
 /// One `run` row with the joined `box.hostname`: every [`RunSummary`] field except `steps`.
 #[derive(Debug, Clone)]
@@ -282,6 +283,112 @@ impl UpstreamRow {
     }
 }
 
+/// The `toolbox_binding` columns every [`Binding`] read selects, `kind` excepted: the row a
+/// query keyed on one [`BindingKey`] returns, so its kind is the key's (MOD-127 M3 D1).
+/// `query_as!` cannot map a column into the [`BindingRef`] enum, so the reads decode here and
+/// [`with_kind`](Self::with_kind) builds the target.
+#[derive(Debug, Clone)]
+pub(crate) struct KeyedBindingRow {
+    /// `toolbox_binding.id`.
+    pub(crate) id: SkillBindingId,
+    /// `toolbox_binding.ref_id`, typed as a [`SkillId`] by the query's alias whatever the kind.
+    pub(crate) skill_id: SkillId,
+    /// `toolbox_binding.workspace_id`.
+    pub(crate) workspace_id: Option<WorkspaceId>,
+    /// `toolbox_binding.project_id`.
+    pub(crate) project_id: Option<ProjectId>,
+    /// `toolbox_binding.item_kind_id`.
+    pub(crate) item_kind_id: Option<ItemKindId>,
+    /// `toolbox_binding.phase_id`.
+    pub(crate) phase_id: Option<PhaseId>,
+    /// `toolbox_binding.pinned_version`.
+    pub(crate) pinned_version: Option<i32>,
+    /// `toolbox_binding.position`.
+    pub(crate) position: i32,
+    /// `toolbox_binding.activation`.
+    pub(crate) activation: Activation,
+    /// `toolbox_binding.globs`.
+    pub(crate) globs: Vec<String>,
+    /// `toolbox_binding.languages`.
+    pub(crate) languages: Vec<String>,
+    /// `toolbox_binding.updated_at`.
+    pub(crate) updated_at: DateTime<Utc>,
+}
+
+impl KeyedBindingRow {
+    /// The row as the model's [`Binding`], its `ref_id` read as a `kind` reference.
+    pub(crate) fn with_kind(self, kind: BindingKind) -> Binding {
+        Binding {
+            id: self.id,
+            target: BindingRef::from_parts(kind, self.skill_id.as_uuid()),
+            workspace_id: self.workspace_id,
+            project_id: self.project_id,
+            item_kind_id: self.item_kind_id,
+            phase_id: self.phase_id,
+            pinned_version: self.pinned_version,
+            position: self.position,
+            activation: self.activation,
+            globs: self.globs,
+            languages: self.languages,
+            updated_at: self.updated_at,
+        }
+    }
+}
+
+/// A listed `toolbox_binding` row of any kind: [`KeyedBindingRow`]'s columns with `kind`, which a
+/// read over one home needs because it returns every kind (MOD-127 M3 D1).
+#[derive(Debug, Clone)]
+pub(crate) struct ListedBindingRow {
+    /// `toolbox_binding.id`.
+    pub(crate) id: SkillBindingId,
+    /// `toolbox_binding.kind`.
+    pub(crate) kind: String,
+    /// `toolbox_binding.ref_id`.
+    pub(crate) ref_id: Uuid,
+    /// `toolbox_binding.workspace_id`.
+    pub(crate) workspace_id: Option<WorkspaceId>,
+    /// `toolbox_binding.project_id`.
+    pub(crate) project_id: Option<ProjectId>,
+    /// `toolbox_binding.item_kind_id`.
+    pub(crate) item_kind_id: Option<ItemKindId>,
+    /// `toolbox_binding.phase_id`.
+    pub(crate) phase_id: Option<PhaseId>,
+    /// `toolbox_binding.pinned_version`.
+    pub(crate) pinned_version: Option<i32>,
+    /// `toolbox_binding.position`.
+    pub(crate) position: i32,
+    /// `toolbox_binding.activation`.
+    pub(crate) activation: Activation,
+    /// `toolbox_binding.globs`.
+    pub(crate) globs: Vec<String>,
+    /// `toolbox_binding.languages`.
+    pub(crate) languages: Vec<String>,
+    /// `toolbox_binding.updated_at`.
+    pub(crate) updated_at: DateTime<Utc>,
+}
+
+impl TryFrom<ListedBindingRow> for Binding {
+    type Error = ParseEnumError;
+
+    /// Refuses a `kind` this build does not know (the column's `CHECK` admits only known ones).
+    fn try_from(row: ListedBindingRow) -> Result<Self, Self::Error> {
+        Ok(Self {
+            id: row.id,
+            target: BindingRef::from_parts(row.kind.parse()?, row.ref_id),
+            workspace_id: row.workspace_id,
+            project_id: row.project_id,
+            item_kind_id: row.item_kind_id,
+            phase_id: row.phase_id,
+            pinned_version: row.pinned_version,
+            position: row.position,
+            activation: row.activation,
+            globs: row.globs,
+            languages: row.languages,
+            updated_at: row.updated_at,
+        })
+    }
+}
+
 /// One skill `toolbox_binding` row with `skill.name` joined: one attachment
 /// [`PgStore::bound_skills`](crate::PgStore::bound_skills) hands to
 /// `htui_core::model::skill::resolve`.
@@ -326,7 +433,7 @@ impl SkillBindingRow {
         (
             Binding {
                 id: self.id,
-                skill_id: self.skill_id,
+                target: BindingRef::Skill(self.skill_id),
                 workspace_id: self.workspace_id,
                 project_id: self.project_id,
                 item_kind_id: self.item_kind_id,
@@ -465,6 +572,109 @@ impl McpBindingRow {
     pub(crate) fn level(&self) -> BindingLevel {
         BindingKey {
             target: BindingRef::McpServer(self.server_id),
+            workspace: self.workspace_id,
+            project: self.project_id,
+            item_kind: self.item_kind_id,
+            phase: self.phase_id,
+        }
+        .level()
+    }
+}
+
+/// One `kind = 'command'` `toolbox_binding` row, reduced to what
+/// [`PgStore::bound_commands`](crate::PgStore::bound_commands) resolves on: [`McpBindingRow`]'s
+/// shape with the command in place of the server (MOD-127 M3 D6).
+#[derive(Debug, Clone)]
+pub(crate) struct CommandBindingRow {
+    /// `toolbox_binding.ref_id`: the command.
+    pub(crate) command_id: CommandId,
+    /// `toolbox_binding.workspace_id`.
+    pub(crate) workspace_id: Option<WorkspaceId>,
+    /// `toolbox_binding.project_id`.
+    pub(crate) project_id: Option<ProjectId>,
+    /// `toolbox_binding.item_kind_id`.
+    pub(crate) item_kind_id: Option<ItemKindId>,
+    /// `toolbox_binding.phase_id`.
+    pub(crate) phase_id: Option<PhaseId>,
+    /// `toolbox_binding.activation`.
+    pub(crate) activation: Activation,
+}
+
+impl CommandBindingRow {
+    /// The level this attachment sits at, by the model's one rule for the four keys.
+    pub(crate) fn level(&self) -> BindingLevel {
+        BindingKey {
+            target: BindingRef::Command(self.command_id),
+            workspace: self.workspace_id,
+            project: self.project_id,
+            item_kind: self.item_kind_id,
+            phase: self.phase_id,
+        }
+        .level()
+    }
+}
+
+/// One `env_preset` row with its `entries` `JSONB` still wrapped (MOD-127 M3 D4): ordered
+/// `[name, {"literal": ..} | {"secret": ..}]` pairs, [`McpServerRow::env`]'s encoding.
+///
+/// A hand-written blob that does not decode is the driver's decode error, which
+/// [`map_sqlx`](crate::error::map_sqlx) answers as a backend failure.
+#[derive(Debug)]
+pub(crate) struct EnvPresetRow {
+    /// `env_preset.id`.
+    pub(crate) id: EnvPresetId,
+    /// `env_preset.name`.
+    pub(crate) name: String,
+    /// `env_preset.description`.
+    pub(crate) description: String,
+    /// `env_preset.entries`.
+    pub(crate) entries: Json<Vec<(String, EnvValue)>>,
+    /// `env_preset.created_by`.
+    pub(crate) created_by: UserId,
+    /// `env_preset.created_at`.
+    pub(crate) created_at: DateTime<Utc>,
+    /// `env_preset.updated_at`.
+    pub(crate) updated_at: DateTime<Utc>,
+}
+
+impl From<EnvPresetRow> for EnvPreset {
+    fn from(row: EnvPresetRow) -> Self {
+        Self {
+            id: row.id,
+            name: row.name,
+            description: row.description,
+            entries: row.entries.0,
+            created_by: row.created_by,
+            created_at: row.created_at,
+            updated_at: row.updated_at,
+        }
+    }
+}
+
+/// One `kind = 'env_preset'` `toolbox_binding` row, reduced to what
+/// [`PgStore::bound_env_presets`](crate::PgStore::bound_env_presets) resolves on:
+/// [`CommandBindingRow`]'s shape with the preset in place of the command (MOD-127 M3 D6).
+#[derive(Debug, Clone)]
+pub(crate) struct EnvPresetBindingRow {
+    /// `toolbox_binding.ref_id`: the preset.
+    pub(crate) preset_id: EnvPresetId,
+    /// `toolbox_binding.workspace_id`.
+    pub(crate) workspace_id: Option<WorkspaceId>,
+    /// `toolbox_binding.project_id`.
+    pub(crate) project_id: Option<ProjectId>,
+    /// `toolbox_binding.item_kind_id`.
+    pub(crate) item_kind_id: Option<ItemKindId>,
+    /// `toolbox_binding.phase_id`.
+    pub(crate) phase_id: Option<PhaseId>,
+    /// `toolbox_binding.activation`.
+    pub(crate) activation: Activation,
+}
+
+impl EnvPresetBindingRow {
+    /// The level this attachment sits at, by the model's one rule for the four keys.
+    pub(crate) fn level(&self) -> BindingLevel {
+        BindingKey {
+            target: BindingRef::EnvPreset(self.preset_id),
             workspace: self.workspace_id,
             project: self.project_id,
             item_kind: self.item_kind_id,

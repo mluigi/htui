@@ -64,6 +64,11 @@ use htui_core::model::{
     RequestCollect, RunCollect,
 };
 use htui_core::model::{COMMAND_LOG_STORE_MAX, CommandLog, StoredCommandLog};
+use htui_core::model::{
+    Command, CommandId, CommandPatch, EnvPreset, EnvPresetId, EnvPresetPatch, NewCommand,
+    NewEnvPreset, command_patch_refusal, env_preset_patch_refusal, new_command_refusal,
+    new_env_preset_refusal,
+};
 use htui_core::model::{EdgeId, GraphBody, GraphScope, PhasePart, PlanScope, Split, StepGraphEdge};
 use htui_core::model::{
     EnvValue, McpServer, McpServerId, McpServerPatch, McpTransport, NewMcpServer,
@@ -134,7 +139,7 @@ use uuid::Uuid;
 use crate::error::map_sqlx;
 use crate::pg::PgStore;
 use crate::pg::read::{StepGraphRow, graph_body_on, graph_edges_on, phase_parts_on, phase_rows_on};
-use crate::pg::rows::{McpServerRow, MemoryEntryRow, PersonaRow};
+use crate::pg::rows::{EnvPresetRow, KeyedBindingRow, McpServerRow, MemoryEntryRow, PersonaRow};
 use htui_core::model::{
     CAPTURE_KEY, MEMORY_RUN_WRITE_CAP, MemoryEvidence, MemorySource, NewRunMemory, RunMemoryWrite,
 };
@@ -2327,6 +2332,49 @@ fn mcp_insert_refused(err: sqlx::Error, new: &NewMcpServer) -> StoreError {
     }
 }
 
+/// MOD-127 M3 D3: `command_name_key`'s `23505` in `MemStore`'s sentence; anything else through
+/// [`map_sqlx`].
+fn command_name_taken(err: sqlx::Error, name: &str) -> StoreError {
+    match &err {
+        sqlx::Error::Database(db) if db.constraint() == Some("command_name_key") => {
+            StoreError::Constraint(already_exists("command", name))
+        }
+        _ => map_sqlx(err),
+    }
+}
+
+/// `create_command`'s refusals in `MemStore`'s order: `command_pkey` is the id, then the name.
+fn command_insert_refused(err: sqlx::Error, new: &NewCommand) -> StoreError {
+    match &err {
+        sqlx::Error::Database(db) if db.constraint() == Some("command_pkey") => {
+            StoreError::Constraint(already_exists("command", new.id))
+        }
+        _ => command_name_taken(err, &new.name),
+    }
+}
+
+/// MOD-127 M3 D4: `env_preset_name_key`'s `23505` in `MemStore`'s sentence; anything else
+/// through [`map_sqlx`].
+fn env_preset_name_taken(err: sqlx::Error, name: &str) -> StoreError {
+    match &err {
+        sqlx::Error::Database(db) if db.constraint() == Some("env_preset_name_key") => {
+            StoreError::Constraint(already_exists("env_preset", name))
+        }
+        _ => map_sqlx(err),
+    }
+}
+
+/// `create_env_preset`'s refusals in `MemStore`'s order: `env_preset_pkey` is the id, then the
+/// name.
+fn env_preset_insert_refused(err: sqlx::Error, new: &NewEnvPreset) -> StoreError {
+    match &err {
+        sqlx::Error::Database(db) if db.constraint() == Some("env_preset_pkey") => {
+            StoreError::Constraint(already_exists("env_preset", new.id))
+        }
+        _ => env_preset_name_taken(err, &new.name),
+    }
+}
+
 /// MOD-26 D4: `uq_persona_name`'s `23505` in `MemStore`'s sentence; anything else through
 /// [`map_sqlx`].
 fn persona_name_taken(err: sqlx::Error, name: &str) -> StoreError {
@@ -2877,9 +2925,11 @@ fn skill_insert_refused(err: sqlx::Error, new: &NewSkill) -> StoreError {
     }
 }
 
-/// MOD-127 M2 R1: a skill and an `mcp_server` never share an id, because a `toolbox_binding` row
-/// holds either one in `ref_id` and the binding reads (`Binding.skill_id`) tell the kinds apart
-/// only by lookup. No constraint spans the two tables, so each create takes this transaction-scoped
+/// MOD-127 M2 R1: a skill and an `mcp_server` never share an id: `create_skill` and
+/// `create_mcp_server` refuse an id the other kind holds. The rule dates from M2, when a binding
+/// read told the two kinds apart by lookup; since M3 D1 every `toolbox_binding` row carries its
+/// `kind`, so reads no longer need it, but the refusal stands (commands and env presets take no
+/// part in it). No constraint spans the two tables, so each create takes this transaction-scoped
 /// lock on the id (the same key on both sides) and then reads the other table: two creates of one
 /// id in two kinds serialise, and the second sees the first.
 async fn lock_shared_id(conn: &mut PgConnection, id: Uuid) -> Result<()> {
@@ -6965,18 +7015,17 @@ impl WriteStore for PgStore {
             return Ok(CasOutcome::Stale(current));
         }
         // The target's own facts; an `mcp_server` attachment has no name to quote and no versions
-        // (MOD-127 M2 D4), and its row keeps the server's id in `skill_id`.
-        let (skill_id, skill_name) = match key.target {
-            BindingRef::Skill(skill_id) => (
-                skill_id,
+        // (MOD-127 M2 D4).
+        let skill_name = match key.target {
+            BindingRef::Skill(skill_id) => {
                 self.skill_row(skill_id)
                     .await?
                     .ok_or_else(|| StoreError::NotFound {
                         entity: "skill",
                         id: skill_id.to_string(),
                     })?
-                    .name,
-            ),
+                    .name
+            }
             BindingRef::McpServer(server) => {
                 if self.mcp_server_row(server).await?.is_none() {
                     return Err(StoreError::NotFound {
@@ -6984,7 +7033,25 @@ impl WriteStore for PgStore {
                         id: server.to_string(),
                     });
                 }
-                (SkillId::from_uuid(server.as_uuid()), String::new())
+                String::new()
+            }
+            BindingRef::Command(command) => {
+                if self.command_row(command).await?.is_none() {
+                    return Err(StoreError::NotFound {
+                        entity: "command",
+                        id: command.to_string(),
+                    });
+                }
+                String::new()
+            }
+            BindingRef::EnvPreset(preset) => {
+                if self.env_preset_row(preset).await?.is_none() {
+                    return Err(StoreError::NotFound {
+                        entity: "env_preset",
+                        id: preset.to_string(),
+                    });
+                }
+                String::new()
             }
         };
         let project_slug = match key.project {
@@ -7066,13 +7133,15 @@ impl WriteStore for PgStore {
             BindingChange::Attach(attachment) => attachment,
         };
         let versions: Vec<i32> = match key.target {
-            BindingRef::Skill(_) => self
+            BindingRef::Skill(skill_id) => self
                 .skill_version_rows(skill_id)
                 .await?
                 .iter()
                 .map(|row| row.version)
                 .collect(),
-            BindingRef::McpServer(_) => Vec::new(),
+            BindingRef::McpServer(_) | BindingRef::Command(_) | BindingRef::EnvPreset(_) => {
+                Vec::new()
+            }
         };
         let repos: Vec<String> = match key.project {
             Some(id) => self
@@ -7105,25 +7174,60 @@ impl WriteStore for PgStore {
                 // that its server exists and the INSERT are one transaction under a key-share
                 // lock on the server row. `delete_mcp_server` deletes the server first and the
                 // bindings second, so a delete in flight makes this wait, then refuse; one that
-                // commits after this commit removes the row this wrote.
+                // commits after this commit removes the row this wrote. A `command` row is held
+                // the same way against `delete_command`, an `env_preset` row against
+                // `delete_env_preset` (M3 D5).
                 let mut tx = self.pool.begin().await.map_err(map_sqlx)?;
-                if let BindingRef::McpServer(server) = key.target {
-                    let held = sqlx::query_scalar!(
-                        "SELECT id FROM mcp_server WHERE id = $1 FOR KEY SHARE",
-                        server.as_uuid(),
-                    )
-                    .fetch_optional(&mut *tx)
-                    .await
-                    .map_err(map_sqlx)?;
-                    if held.is_none() {
-                        return Err(StoreError::NotFound {
-                            entity: "mcp_server",
-                            id: server.to_string(),
-                        });
+                match key.target {
+                    BindingRef::McpServer(server) => {
+                        let held = sqlx::query_scalar!(
+                            "SELECT id FROM mcp_server WHERE id = $1 FOR KEY SHARE",
+                            server.as_uuid(),
+                        )
+                        .fetch_optional(&mut *tx)
+                        .await
+                        .map_err(map_sqlx)?;
+                        if held.is_none() {
+                            return Err(StoreError::NotFound {
+                                entity: "mcp_server",
+                                id: server.to_string(),
+                            });
+                        }
                     }
+                    BindingRef::Command(command) => {
+                        let held = sqlx::query_scalar!(
+                            "SELECT id FROM command WHERE id = $1 FOR KEY SHARE",
+                            command.as_uuid(),
+                        )
+                        .fetch_optional(&mut *tx)
+                        .await
+                        .map_err(map_sqlx)?;
+                        if held.is_none() {
+                            return Err(StoreError::NotFound {
+                                entity: "command",
+                                id: command.to_string(),
+                            });
+                        }
+                    }
+                    BindingRef::EnvPreset(preset) => {
+                        let held = sqlx::query_scalar!(
+                            "SELECT id FROM env_preset WHERE id = $1 FOR KEY SHARE",
+                            preset.as_uuid(),
+                        )
+                        .fetch_optional(&mut *tx)
+                        .await
+                        .map_err(map_sqlx)?;
+                        if held.is_none() {
+                            return Err(StoreError::NotFound {
+                                entity: "env_preset",
+                                id: preset.to_string(),
+                            });
+                        }
+                    }
+                    BindingRef::Skill(_) => {}
                 }
                 let inserted = sqlx::query_as!(
-                    Binding,
+                    KeyedBindingRow,
                     r#"
                 INSERT INTO toolbox_binding
                        (id, kind, ref_id, workspace_id, project_id, item_kind_id, phase_id,
@@ -7145,7 +7249,7 @@ impl WriteStore for PgStore {
                           updated_at
                 "#,
                     SkillBindingId::new().as_uuid(),
-                    skill_id.as_uuid(),
+                    key.target.as_uuid(),
                     key.workspace.map(WorkspaceId::as_uuid),
                     key.project.map(ProjectId::as_uuid),
                     key.item_kind.map(ItemKindId::as_uuid),
@@ -7164,7 +7268,7 @@ impl WriteStore for PgStore {
                 inserted
             }
             Some(row) => sqlx::query_as!(
-                Binding,
+                KeyedBindingRow,
                 r#"
                 UPDATE toolbox_binding SET
                     pinned_version = $3,
@@ -7199,7 +7303,7 @@ impl WriteStore for PgStore {
             .map_err(map_sqlx)?,
         };
         match written {
-            Some(row) => Ok(CasOutcome::Applied(Some(row))),
+            Some(row) => Ok(CasOutcome::Applied(Some(row.with_kind(key.target.kind())))),
             None => Ok(CasOutcome::Stale(self.skill_binding_row(key).await?)),
         }
     }
@@ -7431,6 +7535,288 @@ impl WriteStore for PgStore {
         }
         let attachments = sqlx::query!(
             "DELETE FROM toolbox_binding WHERE kind = 'mcp_server' AND ref_id = $1",
+            id.as_uuid(),
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx)?
+        .rows_affected();
+        tx.commit().await.map_err(map_sqlx)?;
+        Ok(attachments)
+    }
+
+    // command (MOD-127 M3 D3)
+
+    /// Every command in `name` byte order.
+    async fn commands(&self) -> Result<Vec<Command>> {
+        self.command_rows().await
+    }
+
+    /// `create_mcp_server`'s order: `new_command_refusal`, then `created_by` read before the
+    /// insert (the foreign key is checked only after the unique indexes and would lose to a taken
+    /// name), then `command_pkey` and `command_name_key`, both `23505`s worded as `MemStore` words
+    /// them. Both stamps are the columns' `now()` defaults. An id another kind holds is no
+    /// refusal: the binding key carries the kind (MOD-127 M3 D1).
+    async fn create_command(&self, new: NewCommand) -> Result<Command> {
+        if let Some(refusal) = new_command_refusal(&new) {
+            return Err(StoreError::Constraint(refusal));
+        }
+        let known = sqlx::query_scalar!(
+            r#"SELECT EXISTS (SELECT 1 FROM app_user WHERE id = $1) AS "known!""#,
+            new.created_by.as_uuid(),
+        )
+        .fetch_one(&self.pool)
+        .await
+        .map_err(map_sqlx)?;
+        if !known {
+            return Err(StoreError::Constraint(unknown_author(
+                "command.created_by",
+                new.created_by,
+            )));
+        }
+        sqlx::query_as!(
+            Command,
+            r#"
+            INSERT INTO command (id, name, description, body, created_by)
+            VALUES ($1, $2, $3, $4, $5)
+            RETURNING id          AS "id: CommandId",
+                      name,
+                      description,
+                      body,
+                      created_by  AS "created_by: UserId",
+                      created_at,
+                      updated_at
+            "#,
+            new.id.as_uuid(),
+            new.name,
+            new.description,
+            new.body,
+            new.created_by.as_uuid(),
+        )
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|err| command_insert_refused(err, &new))
+    }
+
+    /// `update_mcp_server`'s order, which `MemStore` keeps: the row is read first (`NotFound`,
+    /// then `Stale` for a spent token, then the patch's refusal over the row with the patch
+    /// applied), then one `UPDATE ... WHERE id AND updated_at` writes the whole result. A write
+    /// that loses to a concurrent edit matches no row and is re-read as `Stale`; a rename into a
+    /// taken name is `command_name_key`'s `23505`. `trg_command_updated_at` stamps `updated_at`,
+    /// an all-`None` patch included.
+    async fn update_command(
+        &self,
+        id: CommandId,
+        expected: DateTime<Utc>,
+        patch: CommandPatch,
+    ) -> Result<CasOutcome<Command>> {
+        let Some(current) = self.command_row(id).await? else {
+            return Err(StoreError::NotFound {
+                entity: "command",
+                id: id.to_string(),
+            });
+        };
+        if current.updated_at != expected {
+            return Ok(CasOutcome::Stale(current));
+        }
+        if let Some(refusal) = command_patch_refusal(&current, &patch) {
+            return Err(StoreError::Constraint(refusal));
+        }
+        let mut next = current.clone();
+        patch.apply(&mut next);
+        let updated = sqlx::query_as!(
+            Command,
+            r#"
+            UPDATE command SET
+                name        = $3,
+                description = $4,
+                body        = $5
+             WHERE id = $1 AND updated_at = $2
+            RETURNING id          AS "id: CommandId",
+                      name,
+                      description,
+                      body,
+                      created_by  AS "created_by: UserId",
+                      created_at,
+                      updated_at
+            "#,
+            id.as_uuid(),
+            expected,
+            next.name,
+            next.description,
+            next.body,
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|err| command_name_taken(err, &next.name))?;
+        match updated {
+            Some(row) => Ok(CasOutcome::Applied(row)),
+            None => cas_miss(self.command_row(id).await?, "command", id),
+        }
+    }
+
+    /// One transaction: the command row, then every `kind = 'command'` `toolbox_binding` row
+    /// that names it (`ref_id` has no foreign key, M1 D3). The count is the second statement's.
+    async fn delete_command(&self, id: CommandId) -> Result<u64> {
+        let mut tx = self.pool.begin().await.map_err(map_sqlx)?;
+        let removed = sqlx::query_scalar!(
+            "DELETE FROM command WHERE id = $1 RETURNING id",
+            id.as_uuid(),
+        )
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_sqlx)?;
+        if removed.is_none() {
+            return Err(StoreError::NotFound {
+                entity: "command",
+                id: id.to_string(),
+            });
+        }
+        let attachments = sqlx::query!(
+            "DELETE FROM toolbox_binding WHERE kind = 'command' AND ref_id = $1",
+            id.as_uuid(),
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx)?
+        .rows_affected();
+        tx.commit().await.map_err(map_sqlx)?;
+        Ok(attachments)
+    }
+
+    // env_preset (MOD-127 M3 D4)
+
+    /// Every env preset in `name` byte order.
+    async fn env_presets(&self) -> Result<Vec<EnvPreset>> {
+        self.env_preset_rows().await
+    }
+
+    /// `create_command`'s order: `new_env_preset_refusal`, then `created_by` read before the
+    /// insert (the foreign key is checked only after the unique indexes and would lose to a taken
+    /// name), then `env_preset_pkey` and `env_preset_name_key`, both `23505`s worded as
+    /// `MemStore` words them. `entries` is written as ordered pairs, `mcp_server.env`'s encoding.
+    /// Both stamps are the columns' `now()` defaults.
+    async fn create_env_preset(&self, new: NewEnvPreset) -> Result<EnvPreset> {
+        if let Some(refusal) = new_env_preset_refusal(&new) {
+            return Err(StoreError::Constraint(refusal));
+        }
+        let known = sqlx::query_scalar!(
+            r#"SELECT EXISTS (SELECT 1 FROM app_user WHERE id = $1) AS "known!""#,
+            new.created_by.as_uuid(),
+        )
+        .fetch_one(&self.pool)
+        .await
+        .map_err(map_sqlx)?;
+        if !known {
+            return Err(StoreError::Constraint(unknown_author(
+                "env_preset.created_by",
+                new.created_by,
+            )));
+        }
+        let entries = persona_json("env_preset.entries", &new.entries)?;
+        sqlx::query_as!(
+            EnvPresetRow,
+            r#"
+            INSERT INTO env_preset (id, name, description, entries, created_by)
+            VALUES ($1, $2, $3, $4, $5)
+            RETURNING id          AS "id: EnvPresetId",
+                      name,
+                      description,
+                      entries     AS "entries: Json<Vec<(String, EnvValue)>>",
+                      created_by  AS "created_by: UserId",
+                      created_at,
+                      updated_at
+            "#,
+            new.id.as_uuid(),
+            new.name,
+            new.description,
+            entries,
+            new.created_by.as_uuid(),
+        )
+        .fetch_one(&self.pool)
+        .await
+        .map(EnvPreset::from)
+        .map_err(|err| env_preset_insert_refused(err, &new))
+    }
+
+    /// `update_command`'s order, which `MemStore` keeps: the row is read first (`NotFound`, then
+    /// `Stale` for a spent token, then the patch's refusal over the row with the patch applied),
+    /// then one `UPDATE ... WHERE id AND updated_at` writes the whole result. A write that loses
+    /// to a concurrent edit matches no row and is re-read as `Stale`; a rename into a taken name
+    /// is `env_preset_name_key`'s `23505`. `trg_env_preset_updated_at` stamps `updated_at`, an
+    /// all-`None` patch included.
+    async fn update_env_preset(
+        &self,
+        id: EnvPresetId,
+        expected: DateTime<Utc>,
+        patch: EnvPresetPatch,
+    ) -> Result<CasOutcome<EnvPreset>> {
+        let Some(current) = self.env_preset_row(id).await? else {
+            return Err(StoreError::NotFound {
+                entity: "env_preset",
+                id: id.to_string(),
+            });
+        };
+        if current.updated_at != expected {
+            return Ok(CasOutcome::Stale(current));
+        }
+        if let Some(refusal) = env_preset_patch_refusal(&current, &patch) {
+            return Err(StoreError::Constraint(refusal));
+        }
+        let mut next = current.clone();
+        patch.apply(&mut next);
+        let entries = persona_json("env_preset.entries", &next.entries)?;
+        let updated = sqlx::query_as!(
+            EnvPresetRow,
+            r#"
+            UPDATE env_preset SET
+                name        = $3,
+                description = $4,
+                entries     = $5
+             WHERE id = $1 AND updated_at = $2
+            RETURNING id          AS "id: EnvPresetId",
+                      name,
+                      description,
+                      entries     AS "entries: Json<Vec<(String, EnvValue)>>",
+                      created_by  AS "created_by: UserId",
+                      created_at,
+                      updated_at
+            "#,
+            id.as_uuid(),
+            expected,
+            next.name,
+            next.description,
+            entries,
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|err| env_preset_name_taken(err, &next.name))?;
+        match updated {
+            Some(row) => Ok(CasOutcome::Applied(EnvPreset::from(row))),
+            None => cas_miss(self.env_preset_row(id).await?, "env_preset", id),
+        }
+    }
+
+    /// One transaction: the env preset row, then every `kind = 'env_preset'` `toolbox_binding`
+    /// row that names it (`ref_id` has no foreign key, M1 D3). The count is the second
+    /// statement's.
+    async fn delete_env_preset(&self, id: EnvPresetId) -> Result<u64> {
+        let mut tx = self.pool.begin().await.map_err(map_sqlx)?;
+        let removed = sqlx::query_scalar!(
+            "DELETE FROM env_preset WHERE id = $1 RETURNING id",
+            id.as_uuid(),
+        )
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_sqlx)?;
+        if removed.is_none() {
+            return Err(StoreError::NotFound {
+                entity: "env_preset",
+                id: id.to_string(),
+            });
+        }
+        let attachments = sqlx::query!(
+            "DELETE FROM toolbox_binding WHERE kind = 'env_preset' AND ref_id = $1",
             id.as_uuid(),
         )
         .execute(&mut *tx)

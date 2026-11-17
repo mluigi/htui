@@ -96,7 +96,7 @@ skipped**.
 |---|---|---|---|---|
 | 1 | Typed binding and resolver | A person can attach a skill at global, workspace, project, item-kind or phase level; one shared resolver gives the same answer on both stores; each step records what it received and why. Every earlier skill attachment behaves as before. | complete | `.claude/plans/mod-127-toolbox-binding-m1.plan.md` |
 | 2 | MCP server kind | A person can define an MCP server, attach it at any level, keep its secrets by reference, and have runs on Claude CLI and ACP start with exactly the resolved servers; other agents skip it with the reason shown. | complete | `.claude/plans/mod-127-toolbox-binding-m2.plan.md` |
-| 3 | Command and env-preset kinds | A person can define reusable commands and named environment sets, attach them like any kind, and see them reach the run (or be skipped with a reason); the htui agent can add them unasked. | pending | — |
+| 3 | Command and env-preset kinds | A person can define reusable commands and named environment sets, attach them like any kind, and see them reach the run (or be skipped with a reason); the htui agent can add them unasked. | complete | `.claude/plans/mod-127-toolbox-binding-m3.plan.md` |
 
 ## Open Questions
 Each carries the default the plan takes; the run does not stop for them. A different answer from the
@@ -129,4 +129,4 @@ maintainer amends the plan before implementation.
 | MOD-126 and MOD-130 land migrations at the same time | Medium | Low | Migration numbers are taken at merge; plan names no number |
 
 ---
-*Status: DRAFT — requirements only. Implementation planning pending via /plan.*
+*Status: COMPLETE — all three milestones delivered (2026-11-17); write-up `docs/decisions/mod/mod-127.md`.*
