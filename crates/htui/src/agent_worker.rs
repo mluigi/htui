@@ -104,6 +104,61 @@ pub const TOOL_LATEST_RETRY: Duration = Duration::from_secs(300);
 /// the tasks that fill it, each lock taken briefly and never across an await.
 type ToolLatestCache = Arc<Mutex<BTreeMap<String, ToolLatest>>>;
 
+/// The runtime's latest-version reads in flight (MOD-179 review L1): shared with the tasks that
+/// make them, as the cache is, each lock taken briefly and never across an await. Whenever both
+/// are held, this one is locked first.
+type ToolReadsShared = Arc<Mutex<ToolReads>>;
+
+/// The latest-version reads in flight and the requests waiting on them (MOD-179 review L1).
+///
+/// So a request whose stale keys are all being read already joins those reads instead of sending
+/// its own GETs against GitHub's unauthenticated limit: the Settings view asks twice at start,
+/// and offline every activation inside the client timeout asks again.
+#[derive(Debug, Default)]
+struct ToolReads {
+    /// Every key a task is reading right now.
+    reading: BTreeSet<String>,
+    /// Every request waiting on a read, answered from the cache when the last key it waits on
+    /// lands.
+    waiting: Vec<ToolWaiter>,
+}
+
+/// One [`StoreRequest::ToolVersions`] waiting on reads in flight.
+#[derive(Debug)]
+struct ToolWaiter {
+    addr: ReplyAddr,
+    /// Every seed key with its entry, in seed order: the rows its answer carries.
+    entries: Vec<(String, ToolEntry)>,
+    /// The keys whose reads it still waits on.
+    keys: BTreeSet<String>,
+}
+
+/// What a [`StoreRequest::ToolVersions`] is owed, as [`ask_tool_versions`] finds it.
+#[derive(Debug)]
+enum ToolAsk {
+    /// Every key is fresh: the rows, answered at once.
+    Cached(Vec<ToolLatest>),
+    /// Every stale key is being read already: the request waits on those reads.
+    Joined,
+    /// Some stale key is being read by nobody: the read of those keys, for a task to make.
+    Read(ToolRead),
+}
+
+/// One latest-version read's keys and the right to land them (MOD-179 review L1).
+///
+/// Landed with [`land`](Self::land). Dropped without landing, it frees its keys, and the
+/// requests that wait on any of them are taken off the list: answered with
+/// [`tool_versions_failed`] when the drop is a panic unwinding (the task's last word, to every
+/// joined address), and not at all when it is an abort, as an aborted task answers nothing.
+#[derive(Debug)]
+struct ToolRead {
+    keys: BTreeSet<String>,
+    reads: ToolReadsShared,
+    cache: ToolLatestCache,
+    tx: mpsc::UnboundedSender<ReplyEnvelope>,
+    landed: bool,
+}
+
 /// [`StoreRequest::ToolVersions`]'s name, which its refusals and its panic last word carry.
 const TOOL_VERSIONS: &str = "tool_versions";
 
@@ -531,6 +586,8 @@ pub struct AgentRuntime {
     /// [`StoreRequest::ToolVersions`] task, or by a tool plan's own read. An `Ok` is fresh for
     /// [`TOOL_LATEST_TTL`], an `Err` for [`TOOL_LATEST_RETRY`].
     tool_latest: ToolLatestCache,
+    /// The latest-version reads in flight and the requests joined to them (MOD-179 review L1).
+    tool_reads: ToolReadsShared,
     /// The install running right now, if any: an agent's or a tool's (MOD-179 D11).
     install: Option<LiveInstall>,
     /// The login running right now, if any (MOD-21 D18).
@@ -735,6 +792,7 @@ impl AgentRuntime {
             installer: None,
             tool_seed: None,
             tool_latest: ToolLatestCache::default(),
+            tool_reads: ToolReadsShared::default(),
             install: None,
             auth: None,
             opener: OpenerCommand::Platform,
@@ -2481,12 +2539,15 @@ impl AgentRuntime {
     /// The [`StoreRequest::ToolVersions`] path (MOD-179 M2-D2): every seed key's latest version.
     ///
     /// Refused only when the runtime has no installer (the bases the read goes to). When
-    /// `refresh` is false and every key has a [`fresh`] cache entry, the rows are answered at once;
-    /// otherwise a task reads the stale keys concurrently, stores them and answers once.
+    /// `refresh` is false and every key has a [`fresh`] cache entry, the rows are answered at once.
+    /// Otherwise the request waits on a read of every stale key: one already in flight is joined
+    /// (review L1, `refresh` too), and the rest are read by a task of its own, concurrently. Each
+    /// waiting request is answered once, from the cache, when the last read it waits on lands.
     ///
     /// No claim is taken and none is consulted: the task writes nothing but this runtime's cache,
     /// so it is a [`Background::reading`] beside an install, a probe or a login. Its panic last
-    /// word is [`tool_versions_failed`], so a view waiting on it is never left reading for ever.
+    /// word is [`tool_versions_failed`] at every request joined to it (see [`ToolRead`]), so a view
+    /// waiting on it is never left reading for ever.
     fn tool_versions(
         &mut self,
         replies: &mpsc::UnboundedSender<ReplyEnvelope>,
@@ -2500,31 +2561,29 @@ impl AgentRuntime {
             .iter()
             .map(|(key, entry)| (key.clone(), entry.clone()))
             .collect();
-        let now = Utc::now();
-        let stale: BTreeSet<String> = {
-            let cache = lock_tool_latest(&self.tool_latest);
-            entries
-                .iter()
-                .filter(|(key, _)| refresh || !cache.get(key).is_some_and(|row| fresh(row, now)))
-                .map(|(key, _)| key.clone())
-                .collect()
+        let read = match ask_tool_versions(
+            &self.tool_reads,
+            &self.tool_latest,
+            replies,
+            addr,
+            &entries,
+            refresh,
+            Utc::now(),
+        ) {
+            ToolAsk::Cached(rows) => return Ok(Served::Reply(StoreReply::ToolVersions(rows))),
+            ToolAsk::Joined => return Ok(Served::Deferred),
+            ToolAsk::Read(read) => read,
         };
-        if stale.is_empty() {
-            let rows = tool_rows(&entries, &lock_tool_latest(&self.tool_latest), now);
-            return Ok(Served::Reply(StoreReply::ToolVersions(rows)));
-        }
 
-        let answer = Answer::at(replies.clone(), addr.clone(), tool_versions_failed);
+        // The last word goes out through `read`, which knows every joined address.
         let task = tokio::spawn(answering(
             "tool versions",
             run_tool_versions(ToolVersionsArgs {
                 config,
                 entries,
-                stale,
-                cache: Arc::clone(&self.tool_latest),
-                frames: Frames::new(replies.clone(), addr),
+                read,
             }),
-            Some(answer),
+            None,
         ));
         self.background.push(Background::reading(task));
         Ok(Served::Deferred)
@@ -4317,37 +4376,35 @@ async fn run_tool_plan(args: ToolPlanArgs, cancel: CancellationToken) {
 /// Everything a [`StoreRequest::ToolVersions`] task owns (MOD-179 M2-D2).
 struct ToolVersionsArgs {
     config: InstallConfig,
-    /// Every seed key with its entry, in seed order: the rows the answer carries.
+    /// Every seed key with its entry, in seed order: where each read key's probe comes from.
     entries: Vec<(String, ToolEntry)>,
-    /// The keys to read; every other row is answered from the cache.
-    stale: BTreeSet<String>,
-    cache: ToolLatestCache,
-    frames: Frames,
+    /// The keys to read, and the right to land them.
+    read: ToolRead,
 }
 
 impl core::fmt::Debug for ToolVersionsArgs {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("ToolVersionsArgs")
-            .field("stale", &self.stale)
+            .field("keys", &self.read.keys)
             .finish_non_exhaustive()
     }
 }
 
-/// The latest-version read, in its own task (MOD-179 M2-D2): one read per stale key,
-/// concurrently, each stored in the cache, then one [`StoreReply::ToolVersions`] for every key.
+/// The latest-version read, in its own task (MOD-179 M2-D2): one read per key of `read`,
+/// concurrently, each stored in the cache, then one [`StoreReply::ToolVersions`] for every
+/// request that no longer waits on any read (review L1).
 ///
 /// A read that fails is an `Err` row, never a failed request: the view says which tool and why.
-/// An installer that cannot be built fails every stale row with its own message.
+/// An installer that cannot be built fails every row read with its own message.
 async fn run_tool_versions(args: ToolVersionsArgs) {
     let ToolVersionsArgs {
         config,
         entries,
-        stale,
-        cache,
-        frames,
+        mut read,
     } = args;
+    let stale = &read.keys;
 
-    let read: Vec<(String, Result<String, String>)> = match Installer::new(config) {
+    let latest: Vec<(String, Result<String, String>)> = match Installer::new(config) {
         Ok(installer) => {
             let installer = &installer;
             futures::future::join_all(entries.iter().filter(|(key, _)| stale.contains(key)).map(
@@ -4370,26 +4427,151 @@ async fn run_tool_versions(args: ToolVersionsArgs) {
     };
 
     let read_at = Utc::now();
-    let rows = {
-        let mut cached = lock_tool_latest(&cache);
-        for (key, latest) in read {
+    let rows = latest
+        .into_iter()
+        .map(|(key, latest)| {
             let probe = entries
                 .iter()
                 .find(|(entry_key, _)| *entry_key == key)
                 .map_or_else(|| key.clone(), |(_, entry)| entry.probe.clone());
-            cached.insert(
-                key.clone(),
-                ToolLatest {
-                    key,
-                    probe,
-                    latest,
-                    read_at,
-                },
-            );
+            ToolLatest {
+                key,
+                probe,
+                latest,
+                read_at,
+            }
+        })
+        .collect();
+    read.land(rows, read_at);
+}
+
+/// Where a [`StoreRequest::ToolVersions`] at `addr` stands (MOD-179 M2-D2, review L1), decided
+/// under one lock of `reads` (and, inside it, of `cache`), so a read cannot land between the
+/// look at the cache and the look at what is in flight.
+///
+/// A key is stale when `refresh` is set or its cache entry is not [`fresh`] at `now`. No stale
+/// key: the rows, at once. Otherwise the request waits on every stale key; the ones nobody reads
+/// yet are marked in flight and handed back as a [`ToolRead`], the rest are joined.
+fn ask_tool_versions(
+    reads: &ToolReadsShared,
+    cache: &ToolLatestCache,
+    replies: &mpsc::UnboundedSender<ReplyEnvelope>,
+    addr: ReplyAddr,
+    entries: &[(String, ToolEntry)],
+    refresh: bool,
+    now: DateTime<Utc>,
+) -> ToolAsk {
+    let mut in_flight = lock_tool_reads(reads);
+    let stale: BTreeSet<String> = {
+        let cached = lock_tool_latest(cache);
+        let stale: BTreeSet<String> = entries
+            .iter()
+            .filter(|(key, _)| refresh || !cached.get(key).is_some_and(|row| fresh(row, now)))
+            .map(|(key, _)| key.clone())
+            .collect();
+        if stale.is_empty() {
+            return ToolAsk::Cached(tool_rows(entries, &cached, now));
         }
-        tool_rows(&entries, &cached, read_at)
+        stale
     };
-    frames.reply(&frames.addr(), StoreReply::ToolVersions(rows));
+    let unread: BTreeSet<String> = stale.difference(&in_flight.reading).cloned().collect();
+    in_flight.waiting.push(ToolWaiter {
+        addr,
+        entries: entries.to_vec(),
+        keys: stale,
+    });
+    if unread.is_empty() {
+        return ToolAsk::Joined;
+    }
+    in_flight.reading.extend(unread.iter().cloned());
+    ToolAsk::Read(ToolRead {
+        keys: unread,
+        reads: Arc::clone(reads),
+        cache: Arc::clone(cache),
+        tx: replies.clone(),
+        landed: false,
+    })
+}
+
+impl ToolRead {
+    /// Stores `rows` (one per key of this read) in the cache, frees the keys, and answers every
+    /// request that waits on no read any more with its rows off the cache.
+    ///
+    /// `&mut self`, not `self`: a panic in here unwinds through this frame's locks first, so the
+    /// drop that follows finds them free.
+    fn land(&mut self, rows: Vec<ToolLatest>, read_at: DateTime<Utc>) {
+        let answers: Vec<(ReplyAddr, Vec<ToolLatest>)> = {
+            let mut in_flight = lock_tool_reads(&self.reads);
+            let mut cached = lock_tool_latest(&self.cache);
+            for row in rows {
+                cached.insert(row.key.clone(), row);
+            }
+            let keys = &self.keys;
+            in_flight.reading.retain(|key| !keys.contains(key));
+            let mut answers = Vec::new();
+            in_flight.waiting.retain_mut(|waiter| {
+                waiter.keys.retain(|key| !keys.contains(key));
+                if !waiter.keys.is_empty() {
+                    return true;
+                }
+                answers.push((
+                    waiter.addr.clone(),
+                    tool_rows(&waiter.entries, &cached, read_at),
+                ));
+                false
+            });
+            answers
+        };
+        self.landed = true;
+        for (addr, rows) in answers {
+            self.send(addr, StoreReply::ToolVersions(rows));
+        }
+    }
+
+    fn send(&self, addr: ReplyAddr, reply: StoreReply) {
+        // A UI that has gone away is not an error, as in `Frames::send`.
+        let _ = self.tx.send(ReplyEnvelope {
+            seq: addr.seq,
+            origin: addr.origin,
+            reply,
+        });
+    }
+}
+
+impl Drop for ToolRead {
+    fn drop(&mut self) {
+        if self.landed {
+            return;
+        }
+        let orphans: Vec<ReplyAddr> = {
+            let mut in_flight = lock_tool_reads(&self.reads);
+            let keys = &self.keys;
+            in_flight.reading.retain(|key| !keys.contains(key));
+            let mut orphans = Vec::new();
+            in_flight.waiting.retain(|waiter| {
+                if waiter.keys.is_disjoint(keys) {
+                    return true;
+                }
+                orphans.push(waiter.addr.clone());
+                false
+            });
+            orphans
+        };
+        // The task's own panic text is logged by `answering`; a drop cannot see the payload.
+        if std::thread::panicking() {
+            for addr in orphans {
+                for reply in tool_versions_failed("the tool versions task panicked".to_owned()) {
+                    self.send(addr.clone(), reply);
+                }
+            }
+        }
+    }
+}
+
+/// The reads in flight, locked. A poisoned lock is taken over: every write is one `retain`, one
+/// `push` or one `extend` of whole entries, so no panic can leave the list half-written.
+fn lock_tool_reads(reads: &Mutex<ToolReads>) -> std::sync::MutexGuard<'_, ToolReads> {
+    reads.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Whether a cached read still answers a request (MOD-179 M2-D2): an `Ok` for
@@ -13158,26 +13340,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn tool_versions_takes_no_install_claim() {
         let fixture = Fixture::start().await;
-        let archive = tool_archive();
-        tool_release(
-            &fixture,
-            Route {
-                status: 200,
-                body: archive,
-                ..Route::default()
-            },
-        );
-        // The release document arrives in two halves a second apart: every read of it is still
-        // running when the next request is served.
-        let mut release = fixture
-            .routes
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get("/repos/owner/faketool/releases/latest")
-            .cloned()
-            .expect("the release is scripted");
-        release.chunk_delay = Duration::from_secs(1);
-        fixture.route("/repos/owner/faketool/releases/latest", release);
+        slow_tool_release(&fixture);
         let tmp = tempfile::tempdir().expect("a temporary box");
         let backend = Backend::memory(tool_store());
         let mut runtime = tool_runtime(&fixture, tmp.path(), fake_hardware());
@@ -13224,6 +13387,159 @@ pub(crate) mod tests {
         seqs.sort_unstable();
         assert_eq!(seqs, vec![1, 2, 3], "each request answered once");
         runtime.finish_background(Duration::from_secs(5)).await;
+    }
+
+    /// The release scripted as [`tool_release_served`] scripts it, its document arriving in two
+    /// halves a second apart: every read of it is still running when the next request is served.
+    fn slow_tool_release(fixture: &Fixture) {
+        tool_release_served(fixture);
+        let mut release = fixture
+            .routes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get("/repos/owner/faketool/releases/latest")
+            .cloned()
+            .expect("the release is scripted");
+        release.chunk_delay = Duration::from_secs(1);
+        fixture.route("/repos/owner/faketool/releases/latest", release);
+    }
+
+    /// The next two replies, each a `ToolVersions` carrying the seed's one current row, by seq.
+    async fn two_tool_versions_replies(
+        rx: &mut mpsc::UnboundedReceiver<ReplyEnvelope>,
+    ) -> Vec<Seq> {
+        let mut seqs = Vec::new();
+        for _ in 0..2 {
+            let reply = next_reply(rx, Duration::from_secs(30)).await;
+            match &reply.reply {
+                StoreReply::ToolVersions(rows) => assert_one_current_row(rows),
+                other => panic!("a joined read answers with versions: {other:?}"),
+            }
+            seqs.push(reply.seq);
+        }
+        seqs.sort_unstable();
+        seqs
+    }
+
+    /// Review L1: a second request on a cold cache, while the first one's read is in flight,
+    /// joins that read: one release GET, and each request answered once at its own address.
+    #[tokio::test]
+    async fn tool_versions_a_second_request_joins_the_read_in_flight() {
+        let fixture = Fixture::start().await;
+        slow_tool_release(&fixture);
+        let tmp = tempfile::tempdir().expect("a temporary box");
+        let backend = Backend::memory(tool_store());
+        let mut runtime = tool_runtime(&fixture, tmp.path(), fake_hardware());
+        let (tx, mut rx) = mpsc::unbounded_channel();
+
+        let first = tool_versions_at(&mut runtime, &backend, &tx, 1, false).await;
+        let second = tool_versions_at(&mut runtime, &backend, &tx, 2, false).await;
+        assert!(matches!(first, Served::Deferred), "{first:?}");
+        assert!(
+            matches!(second, Served::Deferred),
+            "a joined request waits for the read: {second:?}"
+        );
+        assert_eq!(
+            runtime.background_len(),
+            1,
+            "the joined request spawned nothing"
+        );
+
+        assert_eq!(two_tool_versions_replies(&mut rx).await, vec![1, 2]);
+        runtime.finish_background(Duration::from_secs(5)).await;
+        assert_eq!(release_gets(&fixture), 1, "one read serves both requests");
+        assert!(rx.try_recv().is_err(), "each request is answered once");
+    }
+
+    /// Review L1: `refresh` while a read is in flight joins it rather than starting a second.
+    #[tokio::test]
+    async fn tool_versions_a_refresh_joins_the_read_in_flight() {
+        let fixture = Fixture::start().await;
+        slow_tool_release(&fixture);
+        let tmp = tempfile::tempdir().expect("a temporary box");
+        let backend = Backend::memory(tool_store());
+        let mut runtime = tool_runtime(&fixture, tmp.path(), fake_hardware());
+        let (tx, mut rx) = mpsc::unbounded_channel();
+
+        tool_versions_at(&mut runtime, &backend, &tx, 1, false).await;
+        let refreshed = tool_versions_at(&mut runtime, &backend, &tx, 2, true).await;
+        assert!(matches!(refreshed, Served::Deferred), "{refreshed:?}");
+        assert_eq!(runtime.background_len(), 1, "the refresh spawned nothing");
+
+        assert_eq!(two_tool_versions_replies(&mut rx).await, vec![1, 2]);
+        runtime.finish_background(Duration::from_secs(5)).await;
+        assert_eq!(
+            release_gets(&fixture),
+            1,
+            "the refresh joined the read in flight"
+        );
+        assert!(rx.try_recv().is_err(), "each request is answered once");
+
+        // With nothing in flight, a refresh reads again.
+        let again = tool_versions_at(&mut runtime, &backend, &tx, 3, true).await;
+        assert!(matches!(again, Served::Deferred), "{again:?}");
+        assert_one_current_row(&tool_versions_reply(&mut rx, 3).await);
+        assert_eq!(release_gets(&fixture), 2);
+        runtime.finish_background(Duration::from_secs(5)).await;
+    }
+
+    /// Review L1: a read that panics answers every request joined to it with the `tool_versions`
+    /// failure, once each, and frees its keys for the next request to read.
+    #[tokio::test]
+    async fn tool_versions_a_panicked_read_answers_every_joined_request() {
+        let reads = ToolReadsShared::default();
+        let cache = ToolLatestCache::default();
+        let entries: Vec<(String, ToolEntry)> = test_tool_seed().tools.into_iter().collect();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let ask = |seq: Seq| {
+            ask_tool_versions(
+                &reads,
+                &cache,
+                &tx,
+                ReplyAddr {
+                    seq,
+                    origin: Origin::Tab(crate::ui::tabs::TabId("settings")),
+                },
+                &entries,
+                false,
+                Utc::now(),
+            )
+        };
+
+        let ToolAsk::Read(read) = ask(1) else {
+            panic!("a cold cache starts a read");
+        };
+        assert!(
+            matches!(ask(2), ToolAsk::Joined),
+            "a second request joins it"
+        );
+        let task = tokio::spawn(answering(
+            "tool versions",
+            async move {
+                let _read = read;
+                tokio::task::yield_now().await;
+                panic!("a read that panics");
+            },
+            None,
+        ));
+        task.await.expect("answering catches the panic");
+
+        let mut seqs = Vec::new();
+        for _ in 0..2 {
+            let reply = next_reply(&mut rx, Duration::from_secs(5)).await;
+            match &reply.reply {
+                StoreReply::Failed { request, .. } => assert_eq!(*request, "tool_versions"),
+                other => panic!("a panicked read's last word is its failure: {other:?}"),
+            }
+            seqs.push(reply.seq);
+        }
+        seqs.sort_unstable();
+        assert_eq!(seqs, vec![1, 2], "every joined request is answered");
+        assert!(rx.try_recv().is_err(), "answered once each");
+        assert!(
+            matches!(ask(3), ToolAsk::Read(_)),
+            "the panicked read's keys are free again"
+        );
     }
 
     /// M2-D2: a runtime with no installer refuses the read by its own name.
