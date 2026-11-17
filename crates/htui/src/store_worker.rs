@@ -8585,6 +8585,7 @@ mod tests {
             cwd: std::env::temp_dir(),
             extra_dirs: Vec::new(),
             transport: htui_core::model::Transport::Acp,
+            toolbox_writes: false,
         }
     }
 

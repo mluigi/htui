@@ -46,6 +46,7 @@ fn scope() -> ToolScope {
         cwd: std::env::temp_dir(),
         extra_dirs: Vec::new(),
         transport: Transport::Acp,
+        toolbox_writes: false,
     }
 }
 

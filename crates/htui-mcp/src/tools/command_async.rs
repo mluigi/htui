@@ -754,6 +754,7 @@ mod tests {
                 cwd: std::env::temp_dir(),
                 extra_dirs: Vec::<PathBuf>::new(),
                 transport: Transport::Acp,
+                toolbox_writes: false,
             },
             store: store.clone(),
             ask: None,

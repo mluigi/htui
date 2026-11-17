@@ -1114,6 +1114,7 @@ impl AgentRuntime {
                         cwd: opening.cwd.clone(),
                         extra_dirs: Vec::new(),
                         transport: summary.agent.transport,
+                        toolbox_writes: false,
                     },
                 )?)
             }
@@ -2446,6 +2447,7 @@ impl AgentRuntime {
                     cwd: cwd.clone(),
                     extra_dirs: Vec::new(),
                     transport: summary.agent.transport,
+                    toolbox_writes: false,
                 },
             )?),
             None => None,

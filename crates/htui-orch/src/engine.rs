@@ -10918,6 +10918,8 @@ where
             // MOD-152 D11: the trees `command_run`'s `repo` argument names.
             extra_dirs: extra_dirs.to_vec(),
             transport,
+            // MOD-127 M3 D11, D13: `toolbox_add` is offered to no item step until MOD-121.
+            toolbox_writes: false,
         };
         let lease = host
             .open(scope)
@@ -27302,6 +27304,7 @@ mod tests {
                     cwd: spec.cwd.clone(),
                     extra_dirs: Vec::new(),
                     transport: Transport::Acp,
+                    toolbox_writes: false,
                 }]
             );
         }

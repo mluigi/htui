@@ -571,6 +571,30 @@ impl htui_core::store::WorkerStore for PgStore {
             host,
         }))
     }
+    async fn create_command(
+        &self,
+        new: htui_core::model::NewCommand,
+    ) -> Result<htui_core::model::Command> {
+        WriteStore::create_command(self, new).await
+    }
+    async fn create_env_preset(
+        &self,
+        new: htui_core::model::NewEnvPreset,
+    ) -> Result<htui_core::model::EnvPreset> {
+        WriteStore::create_env_preset(self, new).await
+    }
+    async fn create_mcp_server(
+        &self,
+        new: htui_core::model::NewMcpServer,
+    ) -> Result<htui_core::model::McpServer> {
+        WriteStore::create_mcp_server(self, new).await
+    }
+    async fn create_skill(
+        &self,
+        new: htui_core::model::NewSkill,
+    ) -> Result<(htui_core::model::Skill, htui_core::model::SkillVersion)> {
+        WriteStore::create_skill(self, new).await
+    }
 }
 
 impl htui_core::store::RecorderStore for Writer {
@@ -1175,6 +1199,30 @@ impl htui_core::store::WorkerStore for Writer {
             Self::Memory(store) => htui_core::store::WorkerStore::target_binding(store, id).await,
             Self::Online(pg) => htui_core::store::WorkerStore::target_binding(pg, id).await,
         }
+    }
+    async fn create_command(
+        &self,
+        new: htui_core::model::NewCommand,
+    ) -> Result<htui_core::model::Command> {
+        WriteStore::create_command(self, new).await
+    }
+    async fn create_env_preset(
+        &self,
+        new: htui_core::model::NewEnvPreset,
+    ) -> Result<htui_core::model::EnvPreset> {
+        WriteStore::create_env_preset(self, new).await
+    }
+    async fn create_mcp_server(
+        &self,
+        new: htui_core::model::NewMcpServer,
+    ) -> Result<htui_core::model::McpServer> {
+        WriteStore::create_mcp_server(self, new).await
+    }
+    async fn create_skill(
+        &self,
+        new: htui_core::model::NewSkill,
+    ) -> Result<(htui_core::model::Skill, htui_core::model::SkillVersion)> {
+        WriteStore::create_skill(self, new).await
     }
 }
 

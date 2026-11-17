@@ -48,6 +48,7 @@ fn scope(transport: Transport) -> ToolScope {
         cwd: PathBuf::from("."),
         extra_dirs: Vec::new(),
         transport,
+        toolbox_writes: false,
     }
 }
 

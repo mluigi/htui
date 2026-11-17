@@ -12,7 +12,7 @@
 //! [`WriteStore`] method of the same name by path (UFCS): this module defines the new traits, so
 //! both families are in scope here and a method-call body would be ambiguous.
 //!
-//! `WorkerStore` is 79 methods: 16 [`ReadStore`] reads (MOD-163 D12 adds `memory_entries`,
+//! `WorkerStore` is 83 methods: 16 [`ReadStore`] reads (MOD-163 D12 adds `memory_entries`,
 //! MOD-139 M1 `run_plans`), 9 [`WriteStore`] reads, 31 writes (MOD-139 M1 adds `insert_run_plan`,
 //! MOD-139 M2 `admit_plan` and `abandon_plans`),
 //! `write_document`, MOD-42's three command methods, MOD-11's
@@ -23,7 +23,9 @@
 //! `block_if_idle`; MOD-125 M3 the read `pending_resumes` and the writes `resume_run`,
 //! `cancel_stopped_run` and `record_opening`; MOD-133 the read `integrations` and the writes
 //! `take_integrations` and `settle_integration`, MOD-133 M2 the write `retry_landing`; MOD-130 M2
-//! the reads `scope_project` and `target_binding`; [`RelayStore`] is nine (MOD-42 plan D2, MOD-70
+//! the reads `scope_project` and `target_binding`; MOD-127 M3 the four toolbox creates
+//! `toolbox_add` makes (`create_command`, `create_env_preset`, `create_mcp_server`,
+//! `create_skill`); [`RelayStore`] is nine (MOD-42 plan D2, MOD-70
 //! plan D4).
 //! `WorkerHost` is `writer` plus 20 reads (blueprint F-5); MOD-41 T7 adds the 22nd,
 //! `queued_runs_on_box`; MOD-12 M1 adds seven (plan D3, D5, D6), the 29th `close_drained_batch`;
@@ -54,6 +56,9 @@ use crate::model::{
     RunStepCommit, RunStepTree, RunSummary, Scope, SessionEvent, SettleOutcome, Status,
     StepGraphId, StepGraphPhase, StepId, StepOpening, StepOutcome, StepPermission, StepStatus,
     UpstreamEntry, UserId, WorkspaceId, WorkspaceStop, WorkspaceSummary,
+};
+use crate::model::{
+    EnvPreset, McpServer, NewCommand, NewEnvPreset, NewMcpServer, NewSkill, Skill, SkillVersion,
 };
 use crate::model::{Integration, LandOutcome, TargetBinding, TargetId};
 use crate::store::error::{Result, StoreError};
@@ -622,6 +627,29 @@ pub trait WorkerStore: RecorderStore + RelayStore {
         &self,
         id: TargetId,
     ) -> impl Future<Output = Result<Option<TargetBinding>>> + Send;
+
+    // -- MOD-127 M3 D11: the toolbox creates `toolbox_add` makes (`R-AGT-11`). No fence: an
+    // entry is created unattached and belongs to no run.
+    /// [`WriteStore::create_command`].
+    fn create_command(
+        &self,
+        new: NewCommand,
+    ) -> impl Future<Output = Result<crate::model::Command>> + Send;
+    /// [`WriteStore::create_env_preset`].
+    fn create_env_preset(
+        &self,
+        new: NewEnvPreset,
+    ) -> impl Future<Output = Result<EnvPreset>> + Send;
+    /// [`WriteStore::create_mcp_server`].
+    fn create_mcp_server(
+        &self,
+        new: NewMcpServer,
+    ) -> impl Future<Output = Result<McpServer>> + Send;
+    /// [`WriteStore::create_skill`].
+    fn create_skill(
+        &self,
+        new: NewSkill,
+    ) -> impl Future<Output = Result<(Skill, SkillVersion)>> + Send;
 }
 
 /// The supervisor's source (plan D4): the process's store and every read the runtime makes.
@@ -1282,6 +1310,18 @@ impl WorkerStore for MemStore {
             bound,
             host,
         }))
+    }
+    async fn create_command(&self, new: NewCommand) -> Result<crate::model::Command> {
+        WriteStore::create_command(self, new).await
+    }
+    async fn create_env_preset(&self, new: NewEnvPreset) -> Result<EnvPreset> {
+        WriteStore::create_env_preset(self, new).await
+    }
+    async fn create_mcp_server(&self, new: NewMcpServer) -> Result<McpServer> {
+        WriteStore::create_mcp_server(self, new).await
+    }
+    async fn create_skill(&self, new: NewSkill) -> Result<(Skill, SkillVersion)> {
+        WriteStore::create_skill(self, new).await
     }
 }
 

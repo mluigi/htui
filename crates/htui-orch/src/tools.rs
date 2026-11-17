@@ -57,6 +57,10 @@ pub struct ToolScope {
     pub extra_dirs: Vec<PathBuf>,
     /// B-18: the candidate's transport; `Cli` advertises `permission_prompt`.
     pub transport: Transport,
+    /// MOD-127 M3 D11 (`R-AGT-11`): advertises `toolbox_add`, which adds a toolbox entry unasked.
+    /// `false` in every scope M3 builds (item steps, chats, help); MOD-121 sets it for the htui
+    /// agent.
+    pub toolbox_writes: bool,
 }
 
 /// Why [`ToolScope::extra_dir`] named no directory (MOD-152 D11).
@@ -805,6 +809,33 @@ mod tests {
         );
     }
 
+    /// MOD-127 M3 D11 (`R-AGT-11`): `toolbox_add` adds an entry unasked, so it is not one of the
+    /// [`ASKING_TOOLS`] and a lease that advertises it pre-approves it under `ask`.
+    #[test]
+    fn it_is_pre_approved_not_asked() {
+        assert!(!ASKING_TOOLS.contains(&"toolbox_add"));
+        let mut policy = PermissionPolicy::default();
+        pre_approve(&mut policy, &advertising(&["box_profile", "toolbox_add"]));
+        let named: Vec<(Option<&str>, PermissionOptionKind)> = policy
+            .rules
+            .iter()
+            .map(|rule| (rule.matcher.tool_name.as_deref(), rule.answer))
+            .collect();
+        assert_eq!(
+            named,
+            [
+                (
+                    Some("mcp__htui__box_profile"),
+                    PermissionOptionKind::AllowOnce
+                ),
+                (
+                    Some("mcp__htui__toolbox_add"),
+                    PermissionOptionKind::AllowOnce
+                ),
+            ]
+        );
+    }
+
     fn scope_with(extra_dirs: &[&str]) -> ToolScope {
         use htui_core::fixtures::ids;
         use htui_core::model::Transport;
@@ -824,6 +855,7 @@ mod tests {
             cwd: PathBuf::from("/work/main"),
             extra_dirs: extra_dirs.iter().map(PathBuf::from).collect(),
             transport: Transport::Acp,
+            toolbox_writes: false,
         }
     }
 

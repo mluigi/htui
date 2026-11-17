@@ -1,4 +1,5 @@
-//! The tool table (MOD-11 blueprint §2.10): twelve tools, fixed here once.
+//! The tool table (MOD-11 blueprint §2.10): thirteen tools, fixed here once (MOD-127 M3 D11
+//! adds `toolbox_add`).
 //!
 //! [`ALL`]'s order is `tools/list`'s order and a pin. Each file exports a [`ToolDef`] named `DEF`
 //! and an `async fn call`; a tool's owning task replaces both in its own file and never edits this
@@ -24,6 +25,7 @@ mod note;
 mod permission;
 mod search;
 mod status;
+mod toolbox;
 
 /// One tool: its name, its one-sentence description, its argument schema and when it is offered.
 pub(crate) struct ToolDef {
@@ -45,7 +47,7 @@ pub(crate) struct HostCaps {
 }
 
 /// Table order is `tools/list` order and a pin.
-pub(crate) const ALL: [&ToolDef; 12] = [
+pub(crate) const ALL: [&ToolDef; 13] = [
     &box_profile::DEF,
     &document::DEF,
     &note::DEF,
@@ -58,6 +60,7 @@ pub(crate) const ALL: [&ToolDef; 12] = [
     &command_async::WAIT,
     &command_async::CANCEL,
     &permission::DEF,
+    &toolbox::DEF,
 ];
 
 /// What a call sees: its session (scope, store, fence), the host it reads through, and the
@@ -97,6 +100,7 @@ pub(crate) async fn dispatch<H: htui_core::store::WorkerHost>(
         "command_wait" => command_async::wait_call(ctx, args).await,
         "command_cancel" => command_async::cancel_call(ctx, args).await,
         "permission_prompt" => permission::call(ctx, args).await,
+        "toolbox_add" => toolbox::call(ctx, args).await,
         other => Err(ToolError(format!("unknown tool: {other}"))),
     }
 }
@@ -174,6 +178,7 @@ mod tests {
                 "command_wait",
                 "command_cancel",
                 "permission_prompt",
+                "toolbox_add",
             ]
         );
     }
