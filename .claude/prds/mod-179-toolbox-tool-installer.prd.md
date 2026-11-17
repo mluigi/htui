@@ -97,7 +97,7 @@ re-probe through the box probe; Settings > Boxes listing, install and update.
 | # | Milestone | Outcome | Status | Plan |
 |---|---|---|---|---|
 | 1 | Tool installer and its sources | The installer takes a job that names an agent row or a tool seed entry; the seed holds the four tools; checksummed archive, brew, scoop, mise and uv sources install, ordered by the box's managers; re-probe through the box probe; update routes and latest-version read. Library and worker, tested with fake managers and a fixture server. | complete | `.claude/plans/mod-179-m1-tool-installer.plan.md` |
-| 2 | Settings > Boxes shows and installs tools | The local box's code-context tools, installed vs latest; install and update keys through the consent pane; progress and outcome as for agents. | pending | — |
+| 2 | Settings > Boxes shows and installs tools | The local box's code-context tools, installed vs latest; install and update keys through the consent pane; progress and outcome as for agents. | in-progress | `.claude/plans/mod-179-m2-boxes-tool-install.plan.md` |
 
 ## Open Questions
 
