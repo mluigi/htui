@@ -1,5 +1,8 @@
 # MOD-179 M1 — Tool installer and its sources
 
+> **Status: complete (2026-11-17)**: T1-T5 `fdf1b932`..`49328b2d`; review fix round R1a/R1b `80762c99`..`a847e406`;
+> verifier lows `4b5d1b88`, `50c46c4f`.
+>
 > Routed as **PRD** by `/handoff-run MOD-179`; ultracode for implement (lane script). Plan drafted by
 > code-architect (C2 fired), fact-checked and amended 2026-11-17 (see "Fact-check amendments").
 
