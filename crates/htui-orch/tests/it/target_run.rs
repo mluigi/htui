@@ -22,11 +22,11 @@ use htui_core::fixtures::ids;
 use htui_core::model::{
     COLLECT_KEY, COLLECT_POSITION, CollectConsent, CollectState, Gate, IntegrateMode,
     IntegrationState, Isolation, ItemId, ItemPatch, NewRepo, NewStepGraph, PREPARE_KEY,
-    PREPARE_POSITION, PhaseId, RepoBoxPath, RepoId, RunCollect, RunId, RunStatus,
+    PREPARE_POSITION, PhaseId, RepoBoxPath, RepoId, RunCollect, RunId, RunStatus, RunStepCommit,
     SnapshotCandidate, Split, StepGraphId, StepGraphPhase, StepRole, StepStatus,
 };
 use htui_core::scrub::MinimalScrubber;
-use htui_core::store::{MemStore, ReadStore as _, WriteStore as _};
+use htui_core::store::{MemStore, ReadStore as _, StepFence, WriteStore as _};
 use htui_orch::command::{Command, CommandOutcome, EngineError};
 use htui_orch::engine::target::{CollectReport, collected_local, waiting_to_collect};
 use htui_orch::engine::{DeadWalks, Engine, EngineParts, FirstCandidate, SessionKey};
@@ -229,8 +229,8 @@ impl Fixture {
             git.clone(),
             BTreeMap::from([(core, path.clone())]),
             scratch,
-        )
-        .with_run_root(move |_| run_root.clone());
+            move |_| run_root.clone(),
+        );
         Self {
             orch,
             dir,
@@ -976,4 +976,152 @@ async fn target_run_an_unreachable_target_is_refused_then_retried() {
     assert_eq!(report.rest.run, RunStatus::Done, "{report:?}");
     assert_eq!(fix.collect_row(run).await.state, CollectState::Collected);
     assert_eq!(fix.local(LOCAL_BRANCH).await, Some(tip));
+}
+
+/// MOD-132 M2 R1 F1: a driven run's walk works on this box's checkout (decision B), so a commit
+/// a walk step records is never on the collected branch. Here the step's commit is made on the
+/// checkout's `main` and recorded on a `done` step row while the run waits at collect. The
+/// landing hands over the collect's tip alone, so the production isolator lands it rather than
+/// refusing the walk's commit as `not_on_target`.
+#[tokio::test]
+async fn target_run_a_walk_commit_off_the_collected_branch_is_not_landed() {
+    let Some(git) = skip_without_git!() else {
+        return;
+    };
+    let fix = Fixture::new(&git, IntegrateMode::Push).await;
+    let run = fix.start().await;
+
+    std::fs::write(fix.path.join("walk.txt"), "the walk's work\n").expect("the file is written");
+    git_out(&git, &fix.path, &["add", "--", "walk.txt"]).await;
+    git_out(
+        &git,
+        &fix.path,
+        &[
+            "-c",
+            "user.name=Walk",
+            "-c",
+            "user.email=walk@localhost",
+            "commit",
+            "--quiet",
+            "--no-verify",
+            "-m",
+            "the walk's work",
+        ],
+    )
+    .await;
+    let walked = git_out(&git, &fix.path, &["rev-parse", "HEAD"]).await;
+    let step = fix
+        .orch
+        .steps(run)
+        .await
+        .into_iter()
+        .find(|step| step.role == StepRole::Step && step.status == StepStatus::Done)
+        .expect("the walk has a done step");
+    fix.orch
+        .store
+        .record_commits(
+            StepFence::Unleased,
+            step.id,
+            &[RunStepCommit {
+                run_step_id: step.id,
+                repo_id: fix.core,
+                before_hash: fix.head.clone(),
+                after_hash: Some(walked.clone()),
+            }],
+        )
+        .await
+        .expect("the parked run holds no lease");
+
+    let tip = fix
+        .commit_in_clone(run, &[("feature.txt", "the work\n")], "the work")
+        .await;
+    let report = fix.collect(run, Vec::new()).await;
+    assert_eq!(report.rest.run, RunStatus::Done, "{report:?}");
+    assert_eq!(fix.local(LOCAL_BRANCH).await, Some(tip.clone()));
+
+    let records = fix
+        .orch
+        .store
+        .integrations(run)
+        .await
+        .expect("MemStore never fails a read");
+    assert_eq!(
+        records
+            .iter()
+            .map(|record| (
+                record.state,
+                record.landed_hash.clone(),
+                record.refusal.clone()
+            ))
+            .collect::<Vec<_>>(),
+        [(IntegrationState::Landed, Some(tip.clone()), None)]
+    );
+    assert_eq!(
+        git_out(&git, &fix.remote, &["rev-parse", "refs/heads/main"]).await,
+        tip,
+        "the collected tip landed, not the walk's commit"
+    );
+}
+
+/// MOD-132 M2 R1 F4: a driven `pull_request` run's walk makes no run branch on this box: the
+/// local `htui/item/FEAT-3` is the collect's to create (P4). The collect creates it at the
+/// tip, and the landing pushes it to the remote under the same name.
+#[tokio::test]
+async fn target_run_a_pull_request_repo_is_collected_onto_a_new_branch_and_pushed() {
+    let Some(git) = skip_without_git!() else {
+        return;
+    };
+    let fix = Fixture::new(&git, IntegrateMode::PullRequest).await;
+    let run = fix.start().await;
+    assert_eq!(
+        fix.local(LOCAL_BRANCH).await,
+        None,
+        "the walk made no run branch on this box"
+    );
+
+    let tip = fix
+        .commit_in_clone(run, &[("feature.txt", "the work\n")], "the work")
+        .await;
+    let report = fix.collect(run, Vec::new()).await;
+    assert_eq!(report.rest.run, RunStatus::Done, "{report:?}");
+    assert_eq!(fix.collect_row(run).await.rewritten_from, None);
+    assert_eq!(fix.local(LOCAL_BRANCH).await, Some(tip.clone()));
+    assert_eq!(
+        git_out(&git, &fix.path, &["rev-parse", "refs/heads/main"]).await,
+        fix.head,
+        "the primary is untouched"
+    );
+
+    assert_eq!(
+        git_out(
+            &git,
+            &fix.remote,
+            &["rev-parse", &format!("refs/heads/{LOCAL_BRANCH}")]
+        )
+        .await,
+        tip,
+        "the landing pushed the collected branch"
+    );
+    assert_eq!(
+        git_out(&git, &fix.remote, &["rev-parse", "refs/heads/main"]).await,
+        fix.head,
+        "a pull request never pushes the target branch"
+    );
+    let records = fix
+        .orch
+        .store
+        .integrations(run)
+        .await
+        .expect("MemStore never fails a read");
+    assert_eq!(
+        records
+            .iter()
+            .map(|record| (
+                record.mode,
+                record.landed_hash.clone(),
+                record.refusal.clone()
+            ))
+            .collect::<Vec<_>>(),
+        [(IntegrateMode::PullRequest, Some(tip), None)]
+    );
 }

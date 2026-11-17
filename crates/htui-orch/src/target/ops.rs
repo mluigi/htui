@@ -25,7 +25,9 @@ use crate::isolate::git::Cli;
 use crate::target::collect::{
     COLLECT_CAP, CollectOutcome, CollectRefusal, CollectRequest, Consent, collect,
 };
-use crate::target::seed::{PrepareRefusal, RUNS_DIR, SeedRequest, Seeded, clear_unfinished, seed};
+use crate::target::seed::{
+    PrepareRefusal, RUNS_DIR, SeedRequest, Seeded, adopt_own, clear_unfinished, seed,
+};
 
 /// The future a [`TargetOps`] returns: boxed, so the trait stays dyn-compatible.
 pub type OpsFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -127,7 +129,7 @@ pub struct ChannelTargets {
     checkouts: BTreeMap<RepoId, PathBuf>,
     scratch: PathBuf,
     cap: u64,
-    root: Option<RunRoot>,
+    root: RunRoot,
 }
 
 impl fmt::Debug for ChannelTargets {
@@ -137,7 +139,6 @@ impl fmt::Debug for ChannelTargets {
             .field("checkouts", &self.checkouts)
             .field("scratch", &self.scratch)
             .field("cap", &self.cap)
-            .field("root", &self.root.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -145,13 +146,16 @@ impl fmt::Debug for ChannelTargets {
 impl ChannelTargets {
     /// `channels` makes each target's channel; `checkouts` is this box's checkout per repo (the
     /// seed's source and the collect's destination); `scratch` is an absolute directory on this
-    /// box for bundles and quarantines. The collect cap is [`COLLECT_CAP`].
+    /// box for bundles and quarantines; `run_root` answers where a target's run root is, so
+    /// [`TargetOps::clone_path`] answers an absolute path: the stand-in's home for the stand-in,
+    /// the transport's own root for MOD-44 and MOD-131. The collect cap is [`COLLECT_CAP`].
     #[must_use]
     pub fn new(
         channels: ChannelFactory,
         cli: Cli,
         checkouts: BTreeMap<RepoId, PathBuf>,
         scratch: PathBuf,
+        run_root: impl Fn(&TargetBinding) -> PathBuf + Send + Sync + 'static,
     ) -> Self {
         Self {
             channels,
@@ -159,7 +163,7 @@ impl ChannelTargets {
             checkouts,
             scratch,
             cap: COLLECT_CAP,
-            root: None,
+            root: Box::new(run_root),
         }
     }
 
@@ -167,18 +171,6 @@ impl ChannelTargets {
     #[must_use]
     pub const fn with_cap(mut self, cap: u64) -> Self {
         self.cap = cap;
-        self
-    }
-
-    /// Where a target's run root is, so [`TargetOps::clone_path`] answers an absolute path: the
-    /// stand-in's home for the stand-in, the transport's own root for MOD-44 and MOD-131.
-    /// Without it, `clone_path` answers the relative `dir` unchanged.
-    #[must_use]
-    pub fn with_run_root(
-        mut self,
-        root: impl Fn(&TargetBinding) -> PathBuf + Send + Sync + 'static,
-    ) -> Self {
-        self.root = Some(Box::new(root));
         self
     }
 
@@ -212,6 +204,15 @@ impl ChannelTargets {
                 clear_unfinished(channel.as_ref(), &req.target_dir).await?;
                 seed(&self.cli, channel.as_ref(), &seed_req).await
             }
+            // R1 F6: this run's own clone, seeded before a crash at a base this box's branch has
+            // since moved past. `htui-runs/<run>/<repo>` is this run's, so it is adopted at the
+            // marker's base when it holds the run branch; anything else stays refused.
+            Err(PrepareRefusal::SeededOther { dir, base }) => {
+                match adopt_own(channel.as_ref(), &req.target_dir, &req.run_branch, &base).await? {
+                    Some(adopted) => Ok(adopted),
+                    None => Err(PrepareRefusal::SeededOther { dir, base }),
+                }
+            }
             other => other,
         }
     }
@@ -240,9 +241,7 @@ impl ChannelTargets {
 
 impl TargetOps for ChannelTargets {
     fn clone_path(&self, binding: &TargetBinding, dir: &str) -> PathBuf {
-        self.root
-            .as_ref()
-            .map_or_else(|| PathBuf::from(dir), |root| root(binding).join(dir))
+        (self.root)(binding).join(dir)
     }
 
     fn prepare<'a>(

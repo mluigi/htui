@@ -17,6 +17,7 @@
 //! exit.
 //! Registering the clone in the store is M2's; making step worktrees in it is MOD-44's (D3).
 //! [`clear_unfinished`] removes what an interrupted seed left under [`RUNS_DIR`] (M2 P7).
+//! [`adopt_own`] takes back this run's own clone a seed refused for its older base (M2 R1 F6).
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -358,6 +359,35 @@ pub async fn clear_unfinished(
         return Err(IsolateError::Refused(clear_failed(dir, &last_stderr_line(&removed))).into());
     }
     Ok(())
+}
+
+/// MOD-132 M2 R1 F6: adopts a clone [`seed`] refused as [`PrepareRefusal::SeededOther`] at
+/// `base` (the marker's), when it is the caller's own: `dir` lies under [`RUNS_DIR`] (whose
+/// `htui-runs/<run>/<repo>` names one run's clone of one repo) and the clone holds `run_branch`.
+/// A crash between a seed and its record, then this box's branch moving on, leaves exactly that
+/// clone. `Some` is the clone, `reused`, at `base`; `None` leaves the refusal standing. A
+/// directory outside [`RUNS_DIR`] is never adopted.
+///
+/// # Errors
+/// [`PrepareRefusal::Channel`] when the target cannot run a command;
+/// [`PrepareRefusal::TargetGit`] when reading the run branch fails.
+pub async fn adopt_own(
+    channel: &dyn TargetChannel,
+    dir: &str,
+    run_branch: &str,
+    base: &str,
+) -> Result<Option<Seeded>, PrepareRefusal> {
+    if !under_runs(dir) {
+        return Ok(None);
+    }
+    let target = Target { channel, dir };
+    Ok(target
+        .has_ref(&format!("refs/heads/{run_branch}"))
+        .await?
+        .then(|| Seeded {
+            base: base.to_owned(),
+            reused: true,
+        }))
 }
 
 /// Whether `dir` is `htui-runs/<name>[/<name>…]`, each `<name>` a plain component (not empty,

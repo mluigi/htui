@@ -96,8 +96,8 @@ impl World {
             cli.clone(),
             BTreeMap::from([(self.repo, self.host.clone())]),
             self.scratch.clone(),
+            move |_| home.clone(),
         )
-        .with_run_root(move |_| home.clone())
     }
 
     fn dir(&self) -> String {
@@ -301,6 +301,7 @@ async fn target_ops_a_channel_the_factory_cannot_make_is_the_refusal() {
         cli.clone(),
         BTreeMap::from([(world.repo, world.host.clone())]),
         world.scratch.clone(),
+        |_| PathBuf::from("/nowhere"),
     );
     let refusal = targets
         .prepare(&binding(), &world.prepare_request())
@@ -414,6 +415,7 @@ async fn target_ops_a_dir_seeded_at_another_base_is_not_cleared() {
     let other_base = world.stdout(&elsewhere, &["rev-parse", "HEAD"]);
     assert_ne!(other_base, first);
     let full = world.stdout(&elsewhere, &["symbolic-ref", "HEAD"]);
+    // Another run's branch: a clone without this run's branch is never adopted (R1 F6).
     seed(
         &cli,
         &StandInChannel::new(&world.home),
@@ -421,7 +423,7 @@ async fn target_ops_a_dir_seeded_at_another_base_is_not_cleared() {
             repo: elsewhere.clone(),
             base_ref: full,
             target_dir: world.dir(),
-            run_branch: run_branch(world.run),
+            run_branch: run_branch(RunId::new()),
             remote_url: None,
             scratch: world.scratch.clone(),
         },
@@ -453,6 +455,81 @@ async fn target_ops_a_dir_seeded_at_another_base_is_not_cleared() {
         "the sentence names the dir: {refusal}"
     );
     assert_eq!(world.marker(&world.clone_dir()), other_base);
+}
+
+/// MOD-132 M2 R1 F6: a crash between the seed and `record_prepared`, then this box's branch
+/// moving on, leaves this run's own clone at an older base. Its directory is
+/// `htui-runs/<this run>/<repo>`, so prepare adopts it: the marker's base comes back, `reused`.
+/// A clone at another base outside `htui-runs/` is never adopted.
+#[tokio::test]
+async fn target_ops_this_runs_own_seed_at_an_older_base_is_adopted() {
+    let Some(cli) = skip_without_git!() else {
+        return;
+    };
+    let world = world();
+    let targets = world.targets(&cli);
+    let binding = binding();
+    let first = targets
+        .prepare(&binding, &world.prepare_request())
+        .await
+        .expect("the seed succeeds");
+    assert_eq!(first.base, world.base);
+
+    let move_host = |message: &str| {
+        world.stdout(
+            &world.host,
+            &[
+                "-c",
+                "user.name=Host",
+                "-c",
+                "user.email=host@localhost",
+                "commit",
+                "--quiet",
+                "--allow-empty",
+                "--no-verify",
+                "-m",
+                message,
+            ],
+        );
+        world.stdout(&world.host, &["rev-parse", "HEAD"])
+    };
+    let moved = move_host("the host moves on");
+    assert_ne!(moved, world.base);
+
+    let again = targets
+        .prepare(&binding, &world.prepare_request())
+        .await
+        .expect("this run's own clone is adopted");
+    assert_eq!(
+        again,
+        Seeded {
+            base: world.base.clone(),
+            reused: true,
+        }
+    );
+    assert_eq!(
+        world.marker(&world.clone_dir()),
+        world.base,
+        "the clone is left as it was"
+    );
+
+    // Outside `htui-runs/`: a clone at another base stays refused.
+    let mut outside = world.prepare_request();
+    outside.target_dir = "kept/clone".to_owned();
+    let kept = targets
+        .prepare(&binding, &outside)
+        .await
+        .expect("the seed outside the runs dir succeeds");
+    assert_eq!(kept.base, moved);
+    move_host("the host moves on again");
+    let refusal = targets
+        .prepare(&binding, &outside)
+        .await
+        .expect_err("a clone outside htui-runs/ is never adopted");
+    assert!(
+        matches!(&refusal, PrepareRefusal::SeededOther { dir, base } if dir == "kept/clone" && *base == moved),
+        "{refusal:?}"
+    );
 }
 
 #[tokio::test]
