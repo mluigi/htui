@@ -322,6 +322,25 @@ impl Transcript {
         transcript
     }
 
+    /// Rebuilds the rows from `envelopes`, in the order given, through [`Transcript::apply`],
+    /// keeping what the reader chose: the thoughts' folding and the scroll position (MOD-43 M2
+    /// P10). A followed replay calls it when a row lands below one it already drew, so the
+    /// conversation reads in `seq` order however its rows arrived. The line cache renders again
+    /// only the rows that differ from the last frame's.
+    pub fn rebuild<'a>(&mut self, envelopes: impl IntoIterator<Item = &'a DriverEnvelope>) {
+        self.rows.clear();
+        self.session_ref = None;
+        for envelope in envelopes {
+            self.apply(envelope);
+        }
+    }
+
+    /// Whether thoughts are folded, for the tests of a rebuild in the Chat tab.
+    #[cfg(test)]
+    pub(super) const fn thoughts_folded(&self) -> bool {
+        self.fold_thoughts
+    }
+
     /// Every row, for assertions.
     #[must_use]
     pub fn rows(&self) -> &[TranscriptRow] {
@@ -1225,6 +1244,38 @@ mod tests {
         };
         let transcript = Transcript::from_rows(&[text(0, "first"), text(1, "second")]);
         assert_eq!(transcript.len(), 2, "one persisted row, one rendered row");
+    }
+
+    /// MOD-43 M2 P10: a followed replay that met a late `seq` rebuilds from its whole log, in
+    /// `seq` order, and the reader's folding and scroll position survive the rebuild.
+    #[test]
+    fn rebuild_keeps_fold_and_scroll() {
+        let mut transcript = Transcript::new();
+        transcript.apply(&chunk("second", "m2"));
+        transcript.on_act(Act::ChatThoughts);
+        transcript.on_act(Act::ChatTop);
+
+        let log = [chunk("first", "m1"), chunk("second", "m2")];
+        transcript.rebuild(log.iter());
+
+        let mut fresh = Transcript::new();
+        for envelope in &log {
+            fresh.apply(envelope);
+        }
+        assert_eq!(
+            transcript.rows(),
+            fresh.rows(),
+            "the rows are the log's, in order"
+        );
+        assert!(
+            !transcript.fold_thoughts,
+            "`t` unfolded the thoughts and stays so"
+        );
+        assert_eq!(
+            transcript.scroll,
+            Scroll::At(0),
+            "the view stays where `g` put it"
+        );
     }
 
     #[test]

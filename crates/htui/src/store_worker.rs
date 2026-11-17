@@ -50,7 +50,8 @@ use htui_core::store::{
 use htui_store::cache::refresh::{RefreshSettings, Refresher};
 use htui_store::vector::SearchQuery;
 use htui_store::{
-    Backend, ConnEvent, DATABASE_UNREACHABLE, Dsn, PgStore, ScopeKeys, Started, Writer, connect,
+    Backend, ConnEvent, DATABASE_UNREACHABLE, Dsn, Heard, PgStore, ScopeKeys, Started, Writer,
+    connect, hints,
 };
 use htui_worker::WaitingView;
 use serde_json::Value;
@@ -63,6 +64,7 @@ use crate::box_settings::{self, BoxesSnapshot};
 use crate::catalogue::{self, CatalogueSnapshot, EditorSettings};
 use crate::concepts_worker::{self, ConceptsReply, ConceptsRuntime, ConceptsServed};
 use crate::connection::{self, Attempt, AttemptOutcome, ConnectionSnapshot};
+use crate::follow::{FOLLOW_POLL, Follower, Followers, HintBatch, HintGate};
 use crate::hand_written::{self, DocumentFormContext, HandText};
 use crate::hierarchy::{self, HierarchySnapshot, InferReport, MirrorAfterDelete, ScopeWrite};
 use crate::item_writes::{self, ItemDivergence, ItemFormContext, ItemWrite};
@@ -1874,6 +1876,26 @@ pub enum StoreReply {
         /// The step's rows, or `None` for "not on this box".
         events: Option<Vec<SessionEvent>>,
     },
+    /// MOD-43 M2 P8: a followed step's new rows and whether it is still followed, unsolicited, at
+    /// the `(origin, seq)` of the [`StoreRequest::StepEvents`] that opened its replay.
+    ///
+    /// The store worker follows a step it answered `StepEvents` for from a server (never from
+    /// the mirror or the demo store) while its status is `pending` or `running`. A hint that its
+    /// run moved, or the two-second backstop poll, re-reads the step from the
+    /// first `seq` the replay lacks, and the rows not yet sent come back here. `live: false` is
+    /// the last frame: the step rested, its row is gone, or the server was left.
+    ///
+    /// No request asks for it, so the shell passes it while that `StepEvents` is still the
+    /// origin's newest request, as it passes a [`StoreReply::RunStream`] frame; a replay of
+    /// another step ignores it.
+    StepTail {
+        /// The followed step.
+        step_id: StepId,
+        /// Rows not sent before, in `seq` order; may be empty when only the status moved.
+        events: Vec<SessionEvent>,
+        /// Whether the step is still followed: `false` on the follow's last frame.
+        live: bool,
+    },
     /// Answer to [`StoreRequest::PromptPreview`] (MOD-2 D102), from the deferred task's own task.
     ///
     /// Boxed for the reason [`StoreReply::Item`] is: it carries a whole assembled prompt — the
@@ -3665,6 +3687,13 @@ fn failed_for(request: &StoreRequest, err: &StoreError) -> StoreReply {
 /// - A **box heartbeat** every `Started::box_heartbeat` ([`connect::BOX_HEARTBEAT`]) while the
 ///   backend is `Online`: `PgStore::touch_box` on a spawned task, one at a time, its failure only
 ///   logged (MOD-40 plan D7).
+/// - A **hint listener** ([`hints::listen`]) while the backend is `Online` and
+///   `Started::hints` is set (MOD-43 M2 P7): started where the refresher is, stopped wherever it
+///   is. Its hints are throttled to one flush per 250 ms window; a flush tells the Runs pane's
+///   subscribers which items moved and re-reads every followed step it names.
+/// - **Followers** (P8): a [`StoreRequest::StepEvents`] answered from a server follows the step
+///   while it is `pending` or `running`, sending its new rows as [`StoreReply::StepTail`] at the
+///   request's address, on a hint and every two seconds besides.
 ///
 /// `started` is the bundle [`connect::start`] hands back; `Started::detached` is the `--demo` and
 /// test form, whose event channel is never written and whose ticker is disarmed, so the worker
@@ -3900,9 +3929,29 @@ pub(crate) fn spawn_with_concepts(
         // What `connect::apply_dsn` needs (D20); `None` from `detached`, which is what makes
         // `SetDsn` refuse under `--demo` and in a test that did not ask for one.
         connect,
+        // MOD-43 M2 P7: whether an `Online` backend keeps a hint listener; `false` from
+        // `detached`.
+        hints,
     } = started;
 
     tokio::spawn(async move {
+        // MOD-43 M2 P7: the hint listener's channel and slot, the throttle, and the followed
+        // steps. The slot keeps the sender, so `hints_rx` never closes while the loop lives.
+        let (hints_tx, mut hints_rx) = mpsc::unbounded_channel();
+        let mut listener = HintSlot::new(hints, hints_tx);
+        let mut gate = HintGate::default();
+        let mut followers = Followers::default();
+        // The last `Heard::Lost` sentence, so a listener that keeps failing the same way warns
+        // once; a `Listening` forgets it.
+        let mut lost: Option<String> = None;
+        let mut follow_poll =
+            tokio::time::interval_at(tokio::time::Instant::now() + FOLLOW_POLL, FOLLOW_POLL);
+        follow_poll.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        // Unlike the refresher, which only `go_online` starts, a backend that is `Online` when
+        // the loop starts (the `Started::detached(Online)` test form) gets its listener here
+        // (MOD-43 M2 P-FC 7). `start` hands over an `Offline` backend, and its listener starts
+        // at the `Online` that follows.
+        listener.start(&backend);
         // How many migrations are waiting, and the store that is waiting to apply them.
         let mut pending: Option<usize> = None;
         let mut held: Option<PgStore> = None;
@@ -4021,7 +4070,7 @@ pub(crate) fn spawn_with_concepts(
                                             }
                                             go_online(
                                                 &mut backend, pg, &mut refresher, &mut health,
-                                                &projects, settings,
+                                                &mut listener, &projects, settings,
                                             ).await;
                                             // MOD-7 D11: the registration probe, then D190's sweep.
                                             runtime.on_online(&backend, &tx);
@@ -4089,6 +4138,10 @@ pub(crate) fn spawn_with_concepts(
                                 previous.abort();
                             }
                             health = None;
+                            // MOD-43 M2 P7, P8: so did the hint listener, and every follow
+                            // reads the old server: each ends with its last frame.
+                            listener.stop();
+                            end_follows(&mut followers, &tx);
                             // (5) The old mirror's pool, closed rather than dropped: dropping the
                             // last handle closes it asynchronously, which is the race
                             // `CacheStore::close` exists to avoid (`cache/mod.rs:216-224`).
@@ -4292,7 +4345,10 @@ pub(crate) fn spawn_with_concepts(
                             // refresher, so a loss a read notices first leaves the walks on
                             // the pre-M4 path: the heartbeat fence, then adoption.
                             if let Some(err) = lost_the_store(&served) {
-                                let _ = go_offline(&mut backend, &mut refresher, &mut health, err);
+                                let _ = go_offline(
+                                    &mut backend, &mut refresher, &mut health, &mut listener, err,
+                                );
+                                end_follows(&mut followers, &tx);
                             }
                             // MOD-160 D5 (blueprint P-2): a URL write or clear, whatever it
                             // answered (a stale or refused one says the row may have moved), has
@@ -4307,10 +4363,74 @@ pub(crate) fn spawn_with_concepts(
                         }
                     };
 
+                    // MOD-43 M2 P8: a replay opened from a server follows its step. Read before
+                    // the reply moves; registered and woken once after it is sent, so the first
+                    // `StepTail` comes after the `StepEvents` it continues.
+                    let follow = match (&envelope.request, &reply) {
+                        (StoreRequest::StepEvents(step), StoreReply::StepEvents { events, .. })
+                            if backend.writable().is_some() =>
+                        {
+                            let rows = events.as_deref().unwrap_or_default();
+                            let follower = Follower::new(envelope.seq, *step, rows);
+                            Some((envelope.origin.clone(), follower))
+                        }
+                        _ => None,
+                    };
                     let answer = ReplyEnvelope { seq: envelope.seq, origin: envelope.origin, reply };
                     if tx.send(answer).is_err() {
                         break;
                     }
+                    if let Some((origin, follower)) = follow {
+                        followers.start(origin.clone(), follower);
+                        wake(&backend, &mut followers, &[origin], &tx).await;
+                    }
+                }
+
+                // MOD-43 M2 P7: what the hint listener heard.
+                Some(heard) = hints_rx.recv() => {
+                    match heard {
+                        // (Re)connected: whatever moved meanwhile was not heard, so every
+                        // subscriber re-reads its item and every follower re-reads and sends.
+                        Heard::Listening => {
+                            lost = None;
+                            runs.hint_every_subscriber();
+                            followers.forget_states();
+                            if backend.writable().is_some() {
+                                let origins = followers.origins();
+                                wake(&backend, &mut followers, &origins, &tx).await;
+                            }
+                        }
+                        Heard::Hint(hint) => {
+                            if let Some(batch) = gate.heard(hint, tokio::time::Instant::now()) {
+                                flush_hints(&batch, &runs, &backend, &mut followers, &tx).await;
+                            }
+                        }
+                        // The backstops carry on: the Runs pane's poll and `FOLLOW_POLL`.
+                        Heard::Lost(why) => {
+                            if lost.as_deref() != Some(why.as_str()) {
+                                tracing::warn!(
+                                    %why,
+                                    "hints: the listener is lost; polling meanwhile"
+                                );
+                                lost = Some(why);
+                            }
+                        }
+                    }
+                }
+
+                // MOD-43 M2 P7: the throttle's trailing edge.
+                () = hint_deadline(gate.deadline()) => {
+                    if let Some(batch) = gate.flush(tokio::time::Instant::now()) {
+                        flush_hints(&batch, &runs, &backend, &mut followers, &tx).await;
+                    }
+                }
+
+                // MOD-43 M2 P8: the followers' backstop, with or without a listener.
+                _ = follow_poll.tick(),
+                    if !followers.is_empty() && backend.writable().is_some() =>
+                {
+                    let origins = followers.origins();
+                    wake(&backend, &mut followers, &origins, &tx).await;
                 }
 
                 // The **one** generation check (ruling O-1, hazard H-6, review HIGH-1). It is at
@@ -4334,7 +4454,8 @@ pub(crate) fn spawn_with_concepts(
                         pending = None;
                         held = None;
                         go_online(
-                            &mut backend, pg, &mut refresher, &mut health, &projects, settings,
+                            &mut backend, pg, &mut refresher, &mut health, &mut listener,
+                            &projects, settings,
                         )
                         .await;
                         last_attempt = Some(Attempt { at: Utc::now(), outcome: AttemptOutcome::Online });
@@ -4401,9 +4522,10 @@ pub(crate) fn spawn_with_concepts(
                 err = lost_the_server(health.clone()) => {
                     // The refresher passes every `interval`, so it usually notices first.
                     // MOD-37 M4 D3 (R-46): the swap preempts every live walk.
-                    if go_offline(&mut backend, &mut refresher, &mut health, &err) {
+                    if go_offline(&mut backend, &mut refresher, &mut health, &mut listener, &err) {
                         runs.preempt_walks();
                     }
+                    end_follows(&mut followers, &tx);
                 }
 
                 _ = ticker.tick(),
@@ -4441,6 +4563,9 @@ pub(crate) fn spawn_with_concepts(
         if let Some(beat) = beat {
             beat.abort();
         }
+        // MOD-43 M2 P7, P8: the listener goes with the refresher, and every follow ends.
+        listener.stop();
+        end_follows(&mut followers, &tx);
     })
 }
 
@@ -4542,7 +4667,8 @@ async fn discard_stale(event: ConnEvent) {
     }
 }
 
-/// Swaps `Offline { cache, .. }` for `Online { pg, cache }` and (re)starts the refresher.
+/// Swaps `Offline { cache, .. }` for `Online { pg, cache }` and (re)starts the refresher and the
+/// hint listener.
 ///
 /// The mirror is moved across rather than re-opened: it is the file the shell has been reading
 /// from since startup, and `CacheStore` is a handle on one pool.
@@ -4551,6 +4677,7 @@ async fn go_online(
     pg: PgStore,
     refresher: &mut Option<Refresher>,
     health: &mut Option<watch::Receiver<Option<StoreError>>>,
+    listener: &mut HintSlot,
     projects: &watch::Sender<Vec<ProjectId>>,
     base: RefreshSettings,
 ) {
@@ -4567,14 +4694,16 @@ async fn go_online(
     }
     *refresher = spawn_refresher(backend, projects, settings);
     *health = refresher.as_ref().map(Refresher::health);
+    // MOD-43 M2 P7: and the hint listener, over the new server.
+    listener.start(backend);
 }
 
 /// The reverse of [`go_online`]: an `Online` backend that lost its server falls back on the mirror.
 ///
-/// Aborts the refresher - there is nothing left to mirror *from*, and its failing passes would
-/// otherwise report the same loss every interval - and drops the health watch, which disarms the
-/// `select!` arm that reads it. The reconnect ticker re-arms itself, its guard being
-/// `!backend.is_writable()`.
+/// Aborts the refresher and the hint listener - there is nothing left to mirror *from*, and the
+/// refresher's failing passes would otherwise report the same loss every interval - and drops the
+/// health watch, which disarms the `select!` arm that reads it. The reconnect ticker re-arms
+/// itself, its guard being `!backend.is_writable()`.
 ///
 /// **The refresher and the watch go first, and unconditionally.** Only the offline *age* may not
 /// be restarted by a second notice - a read and the refresher racing to report the same drop - so
@@ -4591,12 +4720,15 @@ fn go_offline(
     backend: &mut Backend,
     refresher: &mut Option<Refresher>,
     health: &mut Option<watch::Receiver<Option<StoreError>>>,
+    listener: &mut HintSlot,
     why: &StoreError,
 ) -> bool {
     if let Some(previous) = refresher.take() {
         previous.abort();
     }
     *health = None;
+    // MOD-43 M2 P7: the hint listener goes with the refresher, as unconditionally.
+    listener.stop();
     if !backend.went_offline() {
         return false;
     }
@@ -4644,6 +4776,136 @@ async fn lost_the_server(health: Option<watch::Receiver<Option<StoreError>>>) ->
         if let Some(why) = lost {
             return StoreError::Unreachable(why);
         }
+    }
+}
+
+/// The hint listener's slot (MOD-43 M2 P7): whether this worker keeps one (`Started::hints`), the
+/// sender it forwards on, and the task while one runs.
+#[derive(Debug)]
+struct HintSlot {
+    /// `Started::hints`: `false` under `--demo` and the tests over a fixed backend.
+    enabled: bool,
+    /// The loop's end of the channel; held here so the loop's receiver never closes.
+    tx: mpsc::UnboundedSender<Heard>,
+    /// The running [`hints::listen`] task.
+    task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl HintSlot {
+    const fn new(enabled: bool, tx: mpsc::UnboundedSender<Heard>) -> Self {
+        Self {
+            enabled,
+            tx,
+            task: None,
+        }
+    }
+
+    /// (Re)starts the listener over `backend`'s server, when this worker keeps one and the
+    /// backend has a server; stops the previous one either way.
+    fn start(&mut self, backend: &Backend) {
+        self.stop();
+        if self.enabled
+            && let Some(pg) = backend.writable()
+        {
+            self.task = Some(tokio::spawn(hints::listen(pg.clone(), self.tx.clone())));
+        }
+    }
+
+    /// A slot that never starts a listener, for the tests that call `go_offline` directly.
+    #[cfg(test)]
+    fn off() -> Self {
+        Self::new(false, mpsc::unbounded_channel().0)
+    }
+
+    /// Aborts the listener, if one runs. Its `LISTEN` connection closes with its pool.
+    fn stop(&mut self) {
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+    }
+}
+
+/// Resolves at the throttle's trailing edge, and never while it holds nothing.
+async fn hint_deadline(deadline: Option<tokio::time::Instant>) {
+    match deadline {
+        Some(deadline) => tokio::time::sleep_until(deadline).await,
+        None => std::future::pending().await,
+    }
+}
+
+/// One flush of the throttle (MOD-43 M2 P7): every item's frame to its Runs pane subscribers, and
+/// every follower the batch names re-reads its step.
+async fn flush_hints(
+    batch: &HintBatch,
+    runs: &RunRuntime,
+    backend: &Backend,
+    followers: &mut Followers,
+    tx: &mpsc::UnboundedSender<ReplyEnvelope>,
+) {
+    for frame in batch.frames() {
+        runs.publish_hint(&frame);
+    }
+    if backend.writable().is_some() {
+        let woken = followers.woken_by(batch);
+        wake(backend, followers, &woken, tx).await;
+    }
+}
+
+/// Re-reads each of `origins`' followed step from the first `seq` its replay lacks, inline: one
+/// indexed read each, and inline keeps one step's tails in order (MOD-43 M2 P8).
+///
+/// A frame goes out when a row is new, the status moved or the follow ends; a step that rested
+/// or is gone ends its follow. A failed read is logged and tried again on the next wake: a lost
+/// server is the refresher's to notice.
+async fn wake(
+    backend: &Backend,
+    followers: &mut Followers,
+    origins: &[Origin],
+    tx: &mpsc::UnboundedSender<ReplyEnvelope>,
+) {
+    for origin in origins {
+        let Some(follower) = followers.get_mut(origin) else {
+            continue;
+        };
+        let (step, seq) = (follower.step, follower.seq);
+        let (events, live) = match backend.step_tail(step, follower.next).await {
+            Ok(Some(tail)) => match follower.answer(tail) {
+                Some(frame) => frame,
+                None => continue,
+            },
+            Ok(None) => (Vec::new(), false),
+            Err(err) => {
+                tracing::warn!(%err, %step, "a followed step was not re-read; trying again");
+                continue;
+            }
+        };
+        if !live {
+            followers.remove(origin);
+        }
+        let _ = tx.send(ReplyEnvelope {
+            seq,
+            origin: origin.clone(),
+            reply: StoreReply::StepTail {
+                step_id: step,
+                events,
+                live,
+            },
+        });
+    }
+}
+
+/// Ends every follow with its last frame, `live: false` (MOD-43 M2 P8): the server is being left.
+fn end_follows(followers: &mut Followers, tx: &mpsc::UnboundedSender<ReplyEnvelope>) {
+    for (origin, seq, step_id) in followers.end_all() {
+        let _ = tx.send(ReplyEnvelope {
+            seq,
+            origin,
+            reply: StoreReply::StepTail {
+                step_id,
+                events: Vec::new(),
+                live: false,
+            },
+        });
     }
 }
 
@@ -4991,6 +5253,36 @@ mod tests {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .push(store.is_some());
         }
+    }
+
+    /// MOD-43 M2 P8, P11: a replay opened from the demo store is answered once and never
+    /// followed: only a step read from a server is, so no `StepTail` comes within the backstop's
+    /// period and a half. Real time: the loop's other tickers run beside it.
+    #[tokio::test]
+    async fn a_memory_replay_registers_no_follower() {
+        let (req_tx, mut rep_rx, worker) = detached(demo());
+        let reply = round_trip(
+            &req_tx,
+            &mut rep_rx,
+            StoreRequest::StepEvents(ids::STEP_PLAN),
+        )
+        .await;
+        assert!(
+            matches!(
+                reply,
+                StoreReply::StepEvents { step_id, events: Some(_) } if step_id == ids::STEP_PLAN
+            ),
+            "{reply:?}"
+        );
+        let quiet = tokio::time::Instant::now() + FOLLOW_POLL + FOLLOW_POLL / 2;
+        while let Ok(Some(answer)) = tokio::time::timeout_at(quiet, rep_rx.recv()).await {
+            assert!(
+                !matches!(answer.reply, StoreReply::StepTail { .. }),
+                "a memory replay is not followed: {answer:?}"
+            );
+        }
+        drop(req_tx);
+        worker.await.expect("the worker stops with its channel");
     }
 
     /// MOD-158 D6, blueprint P-2: the loop publishes the store it serves at the top of every
@@ -6948,7 +7240,13 @@ mod tests {
 
         // A memory backend has no mirror, so the swap is refused.
         assert!(
-            !go_offline(&mut backend, &mut refresher, &mut seen, &err),
+            !go_offline(
+                &mut backend,
+                &mut refresher,
+                &mut seen,
+                &mut HintSlot::off(),
+                &err
+            ),
             "a memory backend never swaps"
         );
         assert_eq!(backend.label(), "memory");
@@ -8666,7 +8964,13 @@ mod tests {
         let mut seen = None;
 
         assert!(
-            go_offline(&mut backend, &mut refresher, &mut seen, &err),
+            go_offline(
+                &mut backend,
+                &mut refresher,
+                &mut seen,
+                &mut HintSlot::off(),
+                &err
+            ),
             "an Online backend swaps"
         );
         assert!(
@@ -8675,7 +8979,13 @@ mod tests {
             backend.label()
         );
         assert!(
-            !go_offline(&mut backend, &mut refresher, &mut seen, &err),
+            !go_offline(
+                &mut backend,
+                &mut refresher,
+                &mut seen,
+                &mut HintSlot::off(),
+                &err
+            ),
             "a second notice of the same drop is no swap"
         );
 
@@ -8710,7 +9020,13 @@ mod tests {
             let mut seen = Some(watcher);
 
             assert!(
-                !go_offline(&mut backend, &mut refresher, &mut seen, &err),
+                !go_offline(
+                    &mut backend,
+                    &mut refresher,
+                    &mut seen,
+                    &mut HintSlot::off(),
+                    &err
+                ),
                 "{was} is not Online: no swap"
             );
 

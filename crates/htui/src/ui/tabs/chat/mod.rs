@@ -13,6 +13,12 @@
 //! it is open the tab sends nothing at all (D40). A live session underneath keeps receiving its
 //! frames the whole time and is exactly where it was when `Esc` closes the replay.
 //!
+//! Since MOD-43 M2 a replay of a step another box is still running may be **followed**: the store
+//! worker, which answered the `StepEvents`, sends the step's new rows as unasked
+//! [`StoreReply::StepTail`] frames at that request's address until the step rests, and the replay
+//! merges them in `seq` order. The replay still sends nothing: the follow is the worker's, and
+//! `on_key_replay` still takes no [`Ctx`].
+//!
 //! Milestone 4 also let a chat start with the store unreachable, in which case its rows went to the
 //! offline buffer instead of to Postgres, and the header said so (D42) from a writer label the
 //! acceptance carried. Since MOD-25 an offline chat is refused before it starts and the buffer has
@@ -32,9 +38,11 @@ pub mod composer;
 pub mod permission;
 pub mod transcript;
 
+use std::collections::BTreeMap;
+
 use htui_agent::driver::{AgentSessionRef, DriverCaps, PermissionAnswer};
-use htui_agent::event::DriverEvent;
-use htui_core::model::{AgentSummary, Scope, StepId};
+use htui_agent::event::{DriverEnvelope, DriverEvent};
+use htui_core::model::{AgentSummary, Scope, SessionEvent, StepId};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::text::Line;
@@ -173,6 +181,10 @@ pub struct PromotedHeader {
 /// this is `Some` the whole key path is `ChatTab::on_key_replay`, which is handed the keys in force
 /// and no [`Ctx`], and so cannot issue a request even by mistake. The live session underneath is
 /// untouched and comes back exactly as it was when `Esc` closes this.
+///
+/// Since MOD-43 M2 (P10) a step another box is still running is **followed**: the store worker
+/// sends its new rows as [`StoreReply::StepTail`] frames, unasked, and [`ReplayState::merge`]
+/// folds them in. Following changes what the replay draws, never what it can send.
 #[derive(Debug)]
 pub struct ReplayState {
     /// The step whose log is on screen.
@@ -180,8 +192,66 @@ pub struct ReplayState {
     /// Its rows, decoded and rendered through the live path (D37, `R-TUI-6`).
     pub transcript: Transcript,
     /// The reply carried `None`: this box has no rows for the step (D38). Distinct from a step
-    /// that recorded nothing, which is a conversation that happened and said nothing.
+    /// that recorded nothing, which is a conversation that happened and said nothing. A tail
+    /// that brings rows clears it (MOD-43 M2 P-FC 1): a running step simply had none yet.
     pub missing: bool,
+    /// Every row on screen by `seq`, each decoded once (at open, or as its tail arrived), so a
+    /// late row rebuilds the transcript without decoding the rest again (MOD-43 M2 P10).
+    pub log: BTreeMap<i32, DriverEnvelope>,
+    /// Whether the store worker still follows the step: `false` at open and after the follow's
+    /// last frame.
+    pub following: bool,
+}
+
+impl ReplayState {
+    /// A replay of `events`, as a [`StoreReply::StepEvents`] opens it: not yet followed.
+    fn open(step_id: StepId, events: Option<&[SessionEvent]>) -> Self {
+        let log: BTreeMap<i32, DriverEnvelope> = events
+            .unwrap_or_default()
+            .iter()
+            .map(|row| (row.seq, htui_agent::replay::envelope_or_other(row)))
+            .collect();
+        let mut transcript = Transcript::new();
+        transcript.rebuild(log.values());
+        Self {
+            step_id,
+            transcript,
+            missing: events.is_none(),
+            log,
+            following: false,
+        }
+    }
+
+    /// Merges one [`StoreReply::StepTail`] of this step (MOD-43 M2 P10).
+    ///
+    /// A `seq` already held is dropped. When every new row lands above the highest held, each
+    /// goes through [`Transcript::apply`], the live path; a row below it (a gap filled late)
+    /// rebuilds the transcript from the whole log instead, which keeps the reader's folding and
+    /// scroll. Only the new rows are decoded, and nothing is read or sent (`R-NF-3`, D40).
+    fn merge(&mut self, rows: &[SessionEvent], live: bool) {
+        let highest = self.log.keys().next_back().copied();
+        let mut fresh: Vec<&SessionEvent> = rows
+            .iter()
+            .filter(|row| !self.log.contains_key(&row.seq))
+            .collect();
+        fresh.sort_by_key(|row| row.seq);
+        fresh.dedup_by_key(|row| row.seq);
+        if let Some(lowest) = fresh.first().map(|row| row.seq) {
+            self.missing = false;
+            let in_order = highest.is_none_or(|highest| lowest > highest);
+            for row in fresh {
+                let envelope = htui_agent::replay::envelope_or_other(row);
+                if in_order {
+                    self.transcript.apply(&envelope);
+                }
+                self.log.insert(row.seq, envelope);
+            }
+            if !in_order {
+                self.transcript.rebuild(self.log.values());
+            }
+        }
+        self.following = live;
+    }
 }
 
 /// The one line a replay shows instead of a transcript, or `None` when it has rows to show.
@@ -348,8 +418,15 @@ impl ChatTab {
     fn replay_header(replay: &ReplayState) -> String {
         let id = replay.step_id.to_string();
         let step = id.get(id.len().saturating_sub(STEP_TAIL)..).unwrap_or(&id);
+        // MOD-43 M2 P10: a step another box still runs says so in place of `read-only`; the
+        // replay stays read-only all the same (D40).
+        let mode = if replay.following {
+            "following"
+        } else {
+            "read-only"
+        };
         format!(
-            "replay · step …{step} · {} · read-only",
+            "replay · step …{step} · {} · {mode}",
             plural(replay.transcript.len(), "row", "rows")
         )
     }
@@ -743,11 +820,22 @@ impl Tab for ChatTab {
                 // leaves it: disarming here is what stops the *next* `Esc` after the replay closes
                 // from cancelling the live chat outright.
                 self.cancel_armed = false;
-                self.replay = Some(ReplayState {
-                    step_id: *step_id,
-                    transcript: Transcript::from_rows(events.as_deref().unwrap_or_default()),
-                    missing: events.is_none(),
-                });
+                self.replay = Some(ReplayState::open(*step_id, events.as_deref()));
+            }
+            // MOD-43 M2 P10: a followed step's new rows, for the replay of that step only. The
+            // merge decodes the new rows and does no I/O, and it sends nothing (D40).
+            StoreReply::StepTail {
+                step_id,
+                events,
+                live,
+            } => {
+                if let Some(replay) = self
+                    .replay
+                    .as_mut()
+                    .filter(|replay| replay.step_id == *step_id)
+                {
+                    replay.merge(events, *live);
+                }
             }
             StoreReply::Chat(ChatFrame::Event(envelope)) => {
                 self.transcript.apply(envelope);
@@ -1165,6 +1253,229 @@ mod tests {
             );
         }
         assert!(shell.emit.is_empty(), "reading sends nothing either");
+    }
+
+    /// A followed step's tail, as the store worker sends it (MOD-43 M2 P8).
+    fn tail(
+        tab: &mut ChatTab,
+        shell: &Shell,
+        step_id: StepId,
+        events: Vec<SessionEvent>,
+        live: bool,
+    ) {
+        tab.on_reply(
+            &StoreReply::StepTail {
+                step_id,
+                events,
+                live,
+            },
+            &mut shell.ctx(),
+        );
+    }
+
+    fn text(seq: i32, text: &str) -> SessionEvent {
+        row(seq, EventKind::AssistantText, json!({ "text": text }))
+    }
+
+    /// The header the pane is titled with while the replay is open.
+    fn header(tab: &ChatTab) -> String {
+        ChatTab::replay_header(tab.replay().expect("a replay is open"))
+    }
+
+    /// MOD-43 M2 P10: rows above the highest held go through `Transcript::apply`, the live
+    /// path, and the header says the step is followed.
+    #[test]
+    fn a_tail_appends_through_the_live_path() {
+        let shell = Shell::new();
+        let mut tab = live(&shell);
+        replay(&mut tab, &shell, two_rows());
+        tail(
+            &mut tab,
+            &shell,
+            ids::STEP_PLAN,
+            vec![text(2, "and then")],
+            true,
+        );
+
+        let mut all = two_rows().expect("rows");
+        all.push(text(2, "and then"));
+        let replay = tab.replay().expect("still open");
+        assert_eq!(replay.transcript.rows(), Transcript::from_rows(&all).rows());
+        assert!(replay.following);
+        let id = ids::STEP_PLAN.to_string();
+        let step = &id[id.len() - STEP_TAIL..];
+        assert_eq!(
+            header(&tab),
+            format!("replay \u{b7} step \u{2026}{step} \u{b7} 3 rows \u{b7} following")
+        );
+    }
+
+    /// MOD-43 M2 P10: a tail is for the replay of its own step only.
+    #[test]
+    fn a_tail_for_another_step_is_ignored() {
+        let shell = Shell::new();
+        let mut tab = live(&shell);
+        tail(
+            &mut tab,
+            &shell,
+            ids::STEP_PLAN,
+            vec![text(0, "nobody reads")],
+            true,
+        );
+        assert!(tab.replay().is_none(), "a tail opens no replay");
+
+        replay(&mut tab, &shell, two_rows());
+        tail(
+            &mut tab,
+            &shell,
+            StepId::new(),
+            vec![text(2, "elsewhere")],
+            true,
+        );
+        let replay = tab.replay().expect("still open");
+        assert_eq!(replay.transcript.len(), 2);
+        assert!(!replay.following);
+        assert!(header(&tab).ends_with("read-only"), "{}", header(&tab));
+    }
+
+    /// MOD-43 M2 P10: a `seq` the replay already holds is not drawn again.
+    #[test]
+    fn a_repeated_seq_is_dropped() {
+        let shell = Shell::new();
+        let mut tab = live(&shell);
+        replay(&mut tab, &shell, two_rows());
+        tail(
+            &mut tab,
+            &shell,
+            ids::STEP_PLAN,
+            vec![text(1, "this did")],
+            true,
+        );
+        tail(
+            &mut tab,
+            &shell,
+            ids::STEP_PLAN,
+            vec![text(2, "new"), text(2, "new")],
+            true,
+        );
+        let mut all = two_rows().expect("rows");
+        all.push(text(2, "new"));
+        assert_eq!(
+            tab.replay().expect("open").transcript.rows(),
+            Transcript::from_rows(&all).rows()
+        );
+    }
+
+    /// MOD-43 M2 P10: a row below the highest held rebuilds the transcript from the whole log in
+    /// `seq` order, and the reader's `t` survives the rebuild.
+    #[test]
+    fn a_late_seq_rebuilds_in_seq_order() {
+        let shell = Shell::new();
+        let mut tab = live(&shell);
+        let thought = |seq: i32, text: &str| row(seq, EventKind::Thought, json!({ "text": text }));
+        replay(
+            &mut tab,
+            &shell,
+            Some(vec![thought(0, "hmm"), text(1, "one"), text(3, "three")]),
+        );
+        assert!(tab.replay().expect("open").transcript.thoughts_folded());
+        assert_eq!(
+            tab.on_key(key(KeyCode::Char('t')), &mut shell.ctx()),
+            Handled::Consumed
+        );
+        tail(&mut tab, &shell, ids::STEP_PLAN, vec![text(2, "two")], true);
+
+        let all = [
+            thought(0, "hmm"),
+            text(1, "one"),
+            text(2, "two"),
+            text(3, "three"),
+        ];
+        let replay = tab.replay().expect("open");
+        assert_eq!(replay.transcript.rows(), Transcript::from_rows(&all).rows());
+        assert!(
+            !replay.transcript.thoughts_folded(),
+            "`t` survives the rebuild"
+        );
+        assert!(replay.following);
+    }
+
+    /// MOD-43 M2 P10: the follow's last frame puts the header back to `read-only`.
+    #[test]
+    fn a_dead_tail_goes_back_to_read_only() {
+        let shell = Shell::new();
+        let mut tab = live(&shell);
+        replay(&mut tab, &shell, two_rows());
+        tail(&mut tab, &shell, ids::STEP_PLAN, Vec::new(), true);
+        assert!(header(&tab).ends_with("following"), "{}", header(&tab));
+        tail(
+            &mut tab,
+            &shell,
+            ids::STEP_PLAN,
+            vec![text(2, "last")],
+            false,
+        );
+        let replay = tab.replay().expect("still open: only `Esc` closes it");
+        assert!(!replay.following);
+        assert_eq!(
+            replay.transcript.len(),
+            3,
+            "the last frame's rows are drawn too"
+        );
+        assert!(
+            header(&tab).ends_with("3 rows \u{b7} read-only"),
+            "{}",
+            header(&tab)
+        );
+    }
+
+    /// MOD-43 M2 P-FC 1: a running step with no rows yet opens as "not on this box", and the
+    /// first tail with rows makes it a conversation.
+    #[test]
+    fn a_tail_with_rows_clears_missing() {
+        let shell = Shell::new();
+        let mut tab = live(&shell);
+        replay(&mut tab, &shell, None);
+        tail(&mut tab, &shell, ids::STEP_PLAN, Vec::new(), true);
+        assert!(
+            tab.replay().expect("open").missing,
+            "no rows yet, nothing to draw"
+        );
+        tail(
+            &mut tab,
+            &shell,
+            ids::STEP_PLAN,
+            vec![text(0, "first")],
+            true,
+        );
+        let replay = tab.replay().expect("open");
+        assert!(!replay.missing);
+        assert_eq!(replay_body(replay), None);
+        assert_eq!(replay.transcript.len(), 1);
+    }
+
+    /// D40 still holds under a follow: the merge sends nothing.
+    #[test]
+    fn a_tail_sends_nothing() {
+        let shell = Shell::new();
+        let mut tab = live(&shell);
+        replay(&mut tab, &shell, two_rows());
+        tail(
+            &mut tab,
+            &shell,
+            ids::STEP_PLAN,
+            vec![text(3, "late")],
+            true,
+        );
+        tail(
+            &mut tab,
+            &shell,
+            ids::STEP_PLAN,
+            vec![text(2, "early")],
+            true,
+        );
+        tail(&mut tab, &shell, ids::STEP_PLAN, Vec::new(), false);
+        assert!(shell.emit.is_empty(), "a followed replay asks for nothing");
     }
 
     /// MOD-115 M2 D7: the replay swallows what the live tab binds in force (its `[chat]` and
