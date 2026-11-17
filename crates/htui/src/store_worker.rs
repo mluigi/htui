@@ -24,8 +24,8 @@ use htui_agent::probe::ProbeStatus;
 use htui_core::model::{ACTIVITY_PAGE, ActivityPage};
 use htui_core::model::{
     AgentId, AgentSummary, AnswerOutcome, BatchClose, BatchId, BindingChange, BindingKey,
-    BindingKind, BoxEdit, BoxId, BoxInfo, CitationKind, CommandId, CommandPatch, Document,
-    DocumentHead, DocumentId, EditReason, EnvPresetId, EnvPresetPatch, FollowUpRequest,
+    BindingKind, BoxChoices, BoxEdit, BoxId, BoxInfo, CitationKind, CommandId, CommandPatch,
+    Document, DocumentHead, DocumentId, EditReason, EnvPresetId, EnvPresetPatch, FollowUpRequest,
     FollowUpText, GraphBody, Item, ItemFilter, ItemId, ItemKindId, ItemKindPatch, ItemSpec,
     ItemSummary, KeyQualifier, LinkGraph, McpServerId, McpServerPatch, NewFollowUp, NewPersona,
     Note, PermissionId, Persona, PersonaId, PersonaPatch, PhaseId, PhasePatch, Priority, ProjectId,
@@ -340,6 +340,15 @@ pub enum StoreRequest {
         box_id: BoxId,
         /// The level to store.
         level: LogShipLevel,
+    },
+    /// The machines a run of `item` can be sent to, each with what it lacks of the item's
+    /// required tags (MOD-43 M1 P11): `WriteStore::box_choices`, served by
+    /// [`box_settings::serve`] over the `Writer` and answered with [`StoreReply::RunOnChoices`].
+    /// Offline it is refused with `DATABASE_UNREACHABLE`. Not one of
+    /// `box_settings::REQUEST_NAMES`: the Runs pane, not Settings › Boxes, takes its refusal.
+    RunOnChoices {
+        /// The item the run would be of.
+        item: ItemId,
     },
     /// Create one `agent` row from the Settings form (MOD-23 D239). The worker mints the id and
     /// the clock, builds `launch` as `{command, args, env: {}}`, and copies `settings` from
@@ -1628,6 +1637,8 @@ impl StoreRequest {
             Self::EditBox { .. } => "edit_box",
             Self::SetProbeSpec { .. } => "set_probe_spec",
             Self::SetBoxLogLevel { .. } => "set_box_log_level",
+            // MOD-43 M1 P11: served beside them, but the Runs pane's (not in `REQUEST_NAMES`).
+            Self::RunOnChoices { .. } => "run_on_choices",
             // The three of `agent_settings::REQUEST_NAMES`, in that order (MOD-23 D241).
             Self::CreateAgent { .. } => "create_agent",
             Self::EditAgent { .. } => "edit_agent",
@@ -2157,6 +2168,16 @@ pub enum StoreReply {
     /// D4): the boxes as they are now, for the editor to reload against. The editor keeps its
     /// typed text and retries only on save.
     BoxesStale(Box<BoxesSnapshot>),
+    /// The answer to [`StoreRequest::RunOnChoices`] (MOD-43 M1 P11): the machines a run of `item`
+    /// can be sent to, and which of them is this box.
+    RunOnChoices {
+        /// The item asked about.
+        item: ItemId,
+        /// This process's box, from `Backend::box_info`; `None` before registration.
+        this_box: Option<BoxId>,
+        /// What `WriteStore::box_choices` answered.
+        choices: Box<BoxChoices>,
+    },
     /// The answer to every agent registry write (MOD-23 D240) and to `SetToolPaths` (MOD-66 D7):
     /// the registry re-read after the write, and what the write did. Self-naming (MOD-59): the
     /// Settings section lands a write on this variant alone, and a plain [`StoreReply::Agents`]
@@ -3039,10 +3060,12 @@ async fn try_serve(backend: &Backend, request: &StoreRequest) -> StoreResult<Sto
         // The four box requests, or-ed for the same reason the thirty-two above are: a guard
         // does not count towards exhaustivity in a wildcard-free `match`, so `_ if …` would be an
         // E0004 here (MOD-15 M3 plan F-12, MOD-7 milestone 2 D46, MOD-51 D4, MOD-122 M2 F9).
+        // MOD-43 M1 P11 adds the run-on picker's read, served through the same writer gate.
         StoreRequest::Boxes
         | StoreRequest::EditBox { .. }
         | StoreRequest::SetProbeSpec { .. }
-        | StoreRequest::SetBoxLogLevel { .. } => box_settings::serve(backend, request).await?,
+        | StoreRequest::SetBoxLogLevel { .. }
+        | StoreRequest::RunOnChoices { .. } => box_settings::serve(backend, request).await?,
         // The three agent registry writes, or-ed for the reason the arms above are: a guard does
         // not count towards exhaustivity in a wildcard-free `match` (MOD-15 M3 plan F-12, MOD-23
         // D241). Served here, in the loop: one statement and one read each (`R-NF-3`).
@@ -7392,6 +7415,13 @@ mod tests {
             ],
             box_settings::REQUEST_NAMES
         );
+        // MOD-43 M1 P11: served beside them, but not one of them.
+        let choices = StoreRequest::RunOnChoices {
+            item: ids::HTUI_FEAT_1,
+        }
+        .name();
+        assert_eq!(choices, "run_on_choices");
+        assert!(!box_settings::REQUEST_NAMES.contains(&choices));
     }
 
     /// The three agent registry requests are named exactly as `agent_settings::REQUEST_NAMES`
