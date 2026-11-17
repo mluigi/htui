@@ -8,7 +8,7 @@ use std::marker::PhantomData;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use chrono::{DateTime, TimeDelta, Utc};
 use htui_agent::AgentSettings;
@@ -298,7 +298,7 @@ struct Shared<P: ReplySink> {
     memory_sweeping: AtomicBool,
     /// MOD-166 D8: when the last memory sweep started, and the pins it found unchanged
     /// ([`PinMemo`]).
-    memory_sweep: StdMutex<(Option<Instant>, PinMemo)>,
+    memory_sweep: StdMutex<(Option<tokio::time::Instant>, PinMemo)>,
     /// MOD-166 D8: how often the memory sweep runs: [`MEMORY_SWEEP_EVERY`] unless
     /// [`RunRuntime::with_memory_sweep_every`] fixed it.
     memory_sweep_every: Duration,
@@ -2453,7 +2453,7 @@ fn memory_sweep<H: htui_core::store::WorkerHost, P: ReplySink>(ctx: &TaskCtx<H, 
             .0
             .is_none_or(|at| at.elapsed() >= shared.memory_sweep_every);
         if due {
-            last.0 = Some(Instant::now());
+            last.0 = Some(tokio::time::Instant::now());
         }
         due
     };
@@ -2469,16 +2469,18 @@ fn memory_sweep<H: htui_core::store::WorkerHost, P: ReplySink>(ctx: &TaskCtx<H, 
         name: "memory sweep",
         tag: Arc::default(),
     };
+    /// Frees the one-memory-sweep-at-a-time claim however the task ends, an abort before its
+    /// first poll included: it is built before the spawn and moved in.
+    struct Swept<P: ReplySink>(Arc<Shared<P>>);
+    impl<P: ReplySink> Drop for Swept<P> {
+        fn drop(&mut self) {
+            self.0.memory_sweeping.store(false, Ordering::SeqCst);
+        }
+    }
+    let swept = Swept(Arc::clone(&ctx.shared));
     let tag = Arc::clone(&ctx.tag);
     let handle = tokio::spawn(async move {
-        /// Frees the one-memory-sweep-at-a-time claim however the task ends.
-        struct Swept<P: ReplySink>(Arc<Shared<P>>);
-        impl<P: ReplySink> Drop for Swept<P> {
-            fn drop(&mut self) {
-                self.0.memory_sweeping.store(false, Ordering::SeqCst);
-            }
-        }
-        let _swept = Swept(Arc::clone(&ctx.shared));
+        let _swept = swept;
         match sweep_memory_on(&ctx, &writer, box_id).await {
             Ok(report) if report.flagged > 0 || report.retired > 0 => tracing::info!(
                 flagged = report.flagged,
@@ -2528,11 +2530,11 @@ async fn sweep_memory_on<H: htui_core::store::WorkerHost, P: ReplySink>(
             match tokio::task::spawn_blocking(Cli::locate).await {
                 Ok(Ok(cli)) => Arc::new(GitPinProbe::new(cli, checkouts)),
                 Ok(Err(err)) => {
-                    tracing::debug!(%err, "the memory sweep checks no pin: no usable git");
+                    git_missing(&err);
                     Arc::new(NoCheckouts)
                 }
                 Err(err) => {
-                    tracing::debug!(%err, "the memory sweep checks no pin: git was not located");
+                    git_missing(&err);
                     Arc::new(NoCheckouts)
                 }
             }
@@ -2553,6 +2555,7 @@ async fn sweep_memory_on<H: htui_core::store::WorkerHost, P: ReplySink>(
         &mut memo,
         box_id,
         ctx.shared.clock.now(),
+        &|| ctx.shared.walks.closed(),
     )
     .await;
     ctx.shared
@@ -2561,6 +2564,17 @@ async fn sweep_memory_on<H: htui_core::store::WorkerHost, P: ReplySink>(
         .unwrap_or_else(PoisonError::into_inner)
         .1 = memo;
     swept
+}
+
+/// MOD-166 D8 (F2, review L2): git could not be located, so the memory sweep checks no pin:
+/// warned once per process, then at debug, since every sweep finds the same.
+fn git_missing(err: &dyn std::fmt::Display) {
+    static WARNED: AtomicBool = AtomicBool::new(false);
+    if WARNED.swap(true, Ordering::SeqCst) {
+        tracing::debug!(%err, "the memory sweep checks no pin: no usable git");
+    } else {
+        tracing::warn!(%err, "the memory sweep checks no pin: no usable git (pins stay unchecked)");
+    }
 }
 
 /// MOD-166 D8: the pin probe of a box with no usable `git`: no head, so no pin is checked and

@@ -62,8 +62,9 @@ What it does:
   worker read before the change. A change to the box's command limits alone reaches the worker
   at its next sweep with no run walking, with no restart; while a run is walking, the worker keeps
   the limits it had, and refuses nothing.
-- Once an hour, after the sweep's land pass, checks the project memory of every workspace's
-  projects for freshness on a task of its own, so a slow git never holds up the next sweep. An
+- At start and then once an hour, after the sweep's land pass, checks the project memory of every
+  workspace's projects for freshness on a task of its own, so a slow git never holds up the next
+  sweep. A worker shutting down stops it between entries. An
   entry is marked suspect when a requirement it rests on changed since, when a path it is pinned
   to changed on the repo's default branch since the pinned commit, or when the prompts that
   showed it failed too often (a trusted entry is exempt from that last check). The pin check reads
@@ -72,7 +73,8 @@ What it does:
   the project or the app setting says otherwise) is retired; a person's entry, a trusted one, and
   one a person amended, re-confirmed or trusted are never retired. Every change is
   compare-and-set: when another box or a person changed the entry first, the worker leaves it.
-  It runs whether or not `memory_capture` is on, since existing entries still reach prompts.
+  It runs whether or not `memory_capture` is on, since existing entries still reach prompts. When
+  the box has no usable `git`, pins stay unchecked and the worker logs a warning once.
 - Marks the box as seen (`box.last_seen_at`) once at start and then every minute, whatever the
   executor.
 - Logs `htui worker ready` once connected, with the box id and the pool size.

@@ -299,9 +299,11 @@ async fn the_memory_arm_runs_only_in_the_executing_role() {
     assert_eq!(h.state(&entry).await, flagged());
 }
 
-/// D8: the arm sweeps at most once per `memory_sweep_every`: a second sweep within the period
-/// leaves a newly demoted entry alone, and a runtime whose period has passed flags it.
-#[tokio::test]
+/// D8: the arm sweeps at most once per `memory_sweep_every`, on tokio's clock: a second sweep
+/// within the period leaves a newly demoted entry alone, and the same runtime sweeps again once
+/// the period has passed. Time is paused (the fakes run no child process), so the hour is
+/// advanced, not waited.
+#[tokio::test(start_paused = true)]
 async fn the_memory_arm_honours_its_cadence() {
     let h = Harness::new().await;
     let first = h.demoted("First").await;
@@ -314,13 +316,22 @@ async fn the_memory_arm_honours_its_cadence() {
     h.sweep(&mut hourly).await;
     assert_eq!(h.state(&second).await, untouched(), "within the hour");
 
+    tokio::time::advance(Duration::from_secs(3600)).await;
+    h.sweep(&mut hourly).await;
+    assert_eq!(
+        h.state(&second).await,
+        flagged(),
+        "the same runtime, once the hour has passed"
+    );
+
     let mut always = h.runtime(Role::Tui, Duration::ZERO);
-    h.sweep(&mut always).await;
-    assert_eq!(h.state(&second).await, flagged());
     let third = h.demoted("Third").await;
     h.sweep(&mut always).await;
+    assert_eq!(h.state(&third).await, flagged());
+    let fourth = h.demoted("Fourth").await;
+    h.sweep(&mut always).await;
     assert_eq!(
-        h.state(&third).await,
+        h.state(&fourth).await,
         flagged(),
         "every sweep, at period zero"
     );
