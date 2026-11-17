@@ -943,6 +943,9 @@ impl AgentsSection {
                 self.install = InstallState::Idle;
                 self.notice = Some(message.clone());
             }
+            // MOD-179: a tool install's frames are Settings > Boxes' to render (M2); this pane
+            // never asked for one.
+            InstallFrame::ToolPlan(_) | InstallFrame::ToolDone(_) => {}
         }
     }
 
