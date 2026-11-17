@@ -82,12 +82,60 @@ What it does:
 
 What it does not do yet:
 
-- **No remote targeting until MOD-43.** A run targets the box that started it, and a worker only
-  takes runs targeted at its own box. The TUI cannot yet send a run to another machine's worker,
-  and nothing in the TUI tells you whether a worker is running.
+- **No liveness yet (MOD-43 M3).** A TUI can send a run to another machine (see
+  [Sending a run to another box](#sending-a-run-to-another-box)), and a worker only takes runs
+  queued for its own box. Nothing in the TUI yet tells you whether that machine's worker is
+  running: a run sent to a machine with no executor running stays `queued`.
 - It does not install itself; `htui provision <host>` installs it on another Linux machine (see
   [Provisioning a remote box](#provisioning-a-remote-box)). The
   [sample unit](#running-it-as-a-systemd-service) is for doing it by hand.
+
+## Sending a run to another box
+
+A run goes to another machine (MOD-43 M1) in two ways:
+
+- **`O` (run on box)** on the Runs pane opens the **Run on** picker, one row per machine of yours
+  (containers are left out): its hostname (`· this box` on this one), its executor, when it was
+  last seen (`seen 12 s`, `4 min`, `3 h`, `2 d`, by the database's clock), then `ready` or the
+  item's tags it lacks (`needs <tags>`). `j`/`k` move, `y` starts the run there, `n` or `Esc`
+  closes. A row that lacks tags, or whose executor this build does not know, is listed, but `y` on
+  it puts the reason on the status line. The run's target then reads
+  `runs on <hostname> · picked for this run`.
+- **A cascaded `local` target.** Each machine has one `local` target, named after its hostname
+  and created the first time you send a run there with `O`. An item, phase or project whose
+  target is another machine's `local` target sends its run there, with `R` and in auto mode alike.
+
+The run is created `queued` for that machine and this box never claims it: that machine's
+executor (its worker, or a TUI on it if its executor is `tui`) claims it at its next poll and walks
+it in a worktree of its own checkout. The Runs pane shows `queued`, and the queue overlay reads
+`queued for <hostname>` until the run starts there, then `running on <hostname>`.
+
+**Refusals.** A start is refused, and no run is created, when:
+
+- the machine has no checkout of a repository in the run's scope: `box <host> has no checkout of
+  <repos>; open htui on that box and set the path in Settings › Hierarchy, or choose another box`;
+- the machine's executor is a value this build does not know: ``box <host>'s executor `<value>`
+  is not known to this build; set it in Settings › Boxes or choose another box``;
+- the machine lacks the item's required tags: the usual missing-tags sentence. After `R` refuses
+  this way, the pane offers the machines that have them (`Run on a box with <tags>`, or `no box has
+  <tags>` on the status line); choosing one unblocks the item and starts the run there. Any other
+  key drops the offer;
+- this box's own executor is unknown: every start is refused here, one for another machine
+  included (I-1 fails closed).
+
+A start picked with `O` that is refused blocks nothing and writes no note; the sentence goes to the
+status line. A start whose target came from the cascade blocks the item and notes the reason, as
+any refused start does. A target of another kind that belongs to another box still refuses:
+`target <name> belongs to box <owner>; start the run there or choose another target`.
+
+**In auto mode** this box's runner admits an entry whose cascade names another machine's `local`
+target as an `auto` run of its batch, queued for that machine. The run holds no slot here: this
+box's slots count only the runs it executes or drives, and the other machine's claim checks its
+own. Within one sweep each admission still counts against this box's free slots, so admissions to
+other machines are paced by this box's free slots, about every 5 seconds. The batch stays open
+while any of its runs is live, wherever it runs, and its spend cap covers them all. Whether an
+entry is ready is still judged on this box, its required tags included: an entry that needs tags
+only the other machine has is not admitted.
 
 ## Who executes on a box: the executor setting
 
@@ -133,7 +181,7 @@ finishes it exactly as it would finish a run whose process crashed at that point
 
 | Key | What the TUI does on a worker box | What the worker then does |
 |---|---|---|
-| `R` start | Creates the run `queued` for this box. The Runs pane shows `queued`. | Claims it and walks it. |
+| `R` start | Creates the run `queued` for this box. The Runs pane shows `queued`. A run whose target is another machine's `local` target is queued for that machine instead (see [Sending a run to another box](#sending-a-run-to-another-box)). | Claims it and walks it. A run queued for another machine is that machine's to claim. |
 | `a` approve, `x` reject | Records the answer, gives the lease back. | An approval merges the step's work and walks on; a rejection loops back or fails the run, as the graph says. |
 | `A` accept | Runs the verification in the TUI, records the acceptance, then as `a`. | As `a`. |
 | `r` retry | Records the retry and creates the new attempt, gives the lease back. | Walks the new attempt. |
@@ -168,7 +216,7 @@ Two consequences of recovering "as after a crash":
 **The Runs pane refreshes itself** every 5 seconds while the selected item has a `queued`,
 `running` or `awaiting_approval` run, so a worker's progress shows up without re-selecting the
 item. This is a re-read, not a liveness signal: a run queued on a worker box with no worker running
-stays `queued`, and the pane cannot tell you why (MOD-43).
+stays `queued`, and the pane cannot tell you why (MOD-43 M3).
 
 ## If the worker crashes
 
