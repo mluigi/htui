@@ -106,6 +106,7 @@ pub mod predicate;
 pub mod queue;
 pub mod queue_settings;
 pub mod quota;
+pub mod reach;
 pub mod relay;
 pub mod requirement;
 pub mod run;
@@ -221,6 +222,7 @@ pub use quota::{
     Availability, CapError, PER_TOKEN_CAP_BATCH, PER_TOKEN_CAP_RUN, ProjectCaps, Quota,
     QuotaSource, QuotaWindow, SkipReason, Spend, available, normalize,
 };
+pub use reach::{ReachProject, ReadReach};
 pub use relay::{
     ALREADY_ANSWERED, ALREADY_APPLIED, AnswerOutcome, AnswerRefusal, CancelRequest, EXECUTOR_GONE,
     FOLLOW_UP_ALREADY_QUEUED, FOLLOW_UP_CANCELLING, FOLLOW_UP_CHAT_RUN, FOLLOW_UP_EMPTY,

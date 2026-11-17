@@ -28,7 +28,8 @@
 //! `settle_collect`; MOD-127 M3 the four toolbox creates `toolbox_add` makes (`create_command`,
 //! `create_env_preset`, `create_mcp_server`, `create_skill`); [`RelayStore`] is nine (MOD-42
 //! plan D2, MOD-70
-//! plan D4).
+//! plan D4). MOD-112 M1 (plan D3) adds the reads `items`, `read_reach` and
+//! `item_text_matches`, the agent's workspace reads.
 //! `WorkerHost` is `writer` plus 20 reads (blueprint F-5); MOD-41 T7 adds the 22nd,
 //! `queued_runs_on_box`; MOD-12 M1 adds seven (plan D3, D5, D6), the 29th `close_drained_batch`;
 //! MOD-12 M2 adds two (`batch_spend`, `project_settings`), 31.
@@ -64,6 +65,7 @@ use crate::model::{
     EnvPreset, McpServer, NewCommand, NewEnvPreset, NewMcpServer, NewSkill, Skill, SkillVersion,
 };
 use crate::model::{Integration, LandOutcome, TargetBinding, TargetId};
+use crate::model::{ItemFilter, ReadReach};
 use crate::store::error::{Result, StoreError};
 use crate::store::mem::MemStore;
 use crate::store::traits::{ParkOutcome, ReadStore, StepFence, WriteStore};
@@ -165,7 +167,13 @@ pub trait RelayStore: Send + Sync {
 /// `set_skill_binding`, `update_item`) are deliberately absent: it has no production caller and
 /// keeps its [`WriteStore`] bound.
 pub trait WorkerStore: RecorderStore + RelayStore {
-    // -- 17 ReadStore reads
+    // -- 18 ReadStore reads
+    /// [`ReadStore::items`] (MOD-112 M1 D3): the agent's `item_query` lists its reach.
+    fn items(
+        &self,
+        scope: &Scope,
+        filter: &ItemFilter,
+    ) -> impl Future<Output = Result<Vec<ItemSummary>>> + Send;
     /// [`ReadStore::item`].
     fn item(&self, id: ItemId) -> impl Future<Output = Result<Option<Item>>> + Send;
     /// [`ReadStore::documents`].
@@ -689,6 +697,32 @@ pub trait WorkerStore: RecorderStore + RelayStore {
         &self,
         new: NewSkill,
     ) -> impl Future<Output = Result<(Skill, SkillVersion)>> + Send;
+
+    // -- MOD-112 M1 (plan D3): the workspace reads
+    /// The projects a session of `home` may read (plan D2): `home`, then each workspace's scope
+    /// row and its members by `workspace_project.position`, each project once. `Some(ws)` spans
+    /// that workspace alone, or none when no workspace has the id (a deleted workspace narrows the
+    /// reach to `home`, never widens it); `None` spans every workspace of `home` (its
+    /// `workspace_project` rows and, for a scope row, its own workspace), none for a project in
+    /// none.
+    ///
+    /// # Errors
+    /// [`StoreError::NotFound`] (`entity: "project"`) when no project has the id `home`.
+    fn read_reach(
+        &self,
+        home: ProjectId,
+        workspace: Option<WorkspaceId>,
+    ) -> impl Future<Output = Result<ReadReach>> + Send;
+    /// The items of `projects` whose key, title or body holds `needle` as a literal,
+    /// case-insensitive substring (`%` and `_` are plain characters); an empty `needle` matches
+    /// every item, empty `projects` none, and an unknown project adds nothing; unordered. Case
+    /// folds as [`ItemFilter::text`] does: Unicode in `MemStore`, the database's locale in
+    /// Postgres.
+    fn item_text_matches(
+        &self,
+        projects: &[ProjectId],
+        needle: &str,
+    ) -> impl Future<Output = Result<Vec<ItemId>>> + Send;
 }
 
 /// The supervisor's source (plan D4): the process's store and every read the runtime makes.
@@ -914,6 +948,9 @@ impl RelayStore for MemStore {
 }
 
 impl WorkerStore for MemStore {
+    async fn items(&self, scope: &Scope, filter: &ItemFilter) -> Result<Vec<ItemSummary>> {
+        ReadStore::items(self, scope, filter).await
+    }
     async fn item(&self, id: ItemId) -> Result<Option<Item>> {
         ReadStore::item(self, id).await
     }
@@ -1395,6 +1432,16 @@ impl WorkerStore for MemStore {
     }
     async fn create_skill(&self, new: NewSkill) -> Result<(Skill, SkillVersion)> {
         WriteStore::create_skill(self, new).await
+    }
+    async fn read_reach(
+        &self,
+        home: ProjectId,
+        workspace: Option<WorkspaceId>,
+    ) -> Result<ReadReach> {
+        MemStore::read_reach(self, home, workspace).await
+    }
+    async fn item_text_matches(&self, projects: &[ProjectId], needle: &str) -> Result<Vec<ItemId>> {
+        MemStore::item_text_matches(self, projects, needle).await
     }
 }
 

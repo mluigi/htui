@@ -4711,6 +4711,89 @@ where
     }
 }
 
+/// The workspace read half of the suite (MOD-112 M1 plan D2-D5), in run order. A name never
+/// changes.
+///
+/// A seventh list beside [`CASES`], [`READ_CASES`], [`WORKER_LOG_CASES`], [`ACTIVITY_CASES`],
+/// [`INDEXER_LEASE_CASES`] and [`INDEX_CHANGES_CASES`], bound to `WriteStore + WorkerStore`:
+/// `read_reach` and `item_text_matches` are [`WorkerStore`](crate::store::WorkerStore) reads only
+/// `MemStore`, `PgStore` and `Writer` implement. Cases write, so [`run_all_workspace_reads`]
+/// builds a fresh store per case.
+pub const WORKSPACE_READ_CASES: &[&str] = &[
+    "read_reach_of_a_recorded_workspace_is_its_scope_row_and_members",
+    "read_reach_without_a_workspace_spans_every_workspace_of_the_project",
+    "read_reach_narrows_to_home_for_no_or_an_unknown_workspace",
+    "item_text_matches_finds_key_title_and_body_case_insensitively",
+    "item_text_matches_takes_percent_and_underscore_literally",
+    "worker_items_answers_what_read_store_items_answers",
+];
+
+/// Runs one [`WORKSPACE_READ_CASES`] case by name against an already-loaded store. Every arm is
+/// boxed, as [`run_case`]'s are (MOD-137).
+///
+/// # Panics
+///
+/// On the first failed assertion, naming the case, and on an unknown `name`.
+pub async fn run_workspace_read_case<S>(name: &str, store: &S)
+where
+    S: WriteStore + crate::store::WorkerStore,
+{
+    Box::pin(run_workspace_read_case_inline(name, store)).await;
+}
+
+async fn run_workspace_read_case_inline<S>(name: &str, store: &S)
+where
+    S: WriteStore + crate::store::WorkerStore,
+{
+    match name {
+        "read_reach_of_a_recorded_workspace_is_its_scope_row_and_members" => {
+            Box::pin(read_reach_of_a_recorded_workspace_is_its_scope_row_and_members(store)).await;
+        }
+        "read_reach_without_a_workspace_spans_every_workspace_of_the_project" => {
+            Box::pin(read_reach_without_a_workspace_spans_every_workspace_of_the_project(store))
+                .await;
+        }
+        "read_reach_narrows_to_home_for_no_or_an_unknown_workspace" => {
+            Box::pin(read_reach_narrows_to_home_for_no_or_an_unknown_workspace(
+                store,
+            ))
+            .await;
+        }
+        "item_text_matches_finds_key_title_and_body_case_insensitively" => {
+            Box::pin(item_text_matches_finds_key_title_and_body_case_insensitively(store)).await;
+        }
+        "item_text_matches_takes_percent_and_underscore_literally" => {
+            Box::pin(item_text_matches_takes_percent_and_underscore_literally(
+                store,
+            ))
+            .await;
+        }
+        "worker_items_answers_what_read_store_items_answers" => {
+            Box::pin(worker_items_answers_what_read_store_items_answers(store)).await;
+        }
+        other => panic!(
+            "unknown workspace read case `{other}`; WORKSPACE_READ_CASES and \
+             run_workspace_read_case disagree"
+        ),
+    }
+}
+
+/// Runs every case in [`WORKSPACE_READ_CASES`], each against a store `make` produced fresh.
+///
+/// # Panics
+///
+/// On the first failed assertion, naming the case.
+pub async fn run_all_workspace_reads<S, F, Fut>(make: F)
+where
+    S: WriteStore + crate::store::WorkerStore,
+    F: Fn() -> Fut,
+    Fut: Future<Output = S>,
+{
+    for name in WORKSPACE_READ_CASES {
+        run_workspace_read_case(name, &make().await).await;
+    }
+}
+
 /// The store's clock now, or a panic naming the case.
 async fn index_since<S: IndexChangesStore>(case: &str, store: &S) -> DateTime<Utc> {
     store.index_clock().await.expect(case)
@@ -48042,12 +48125,339 @@ async fn run_collect_rows_go_with_their_run<S: WriteStore>(store: &S) {
     );
 }
 
+/// A [`crate::model::ReachProject`] for the workspace read cases.
+fn reach_project(id: ProjectId, slug: &str) -> crate::model::ReachProject {
+    crate::model::ReachProject {
+        id,
+        slug: slug.to_owned(),
+    }
+}
+
+/// `WorkerStore::read_reach`, or a panic naming the case.
+async fn reach_of<S: crate::store::WorkerStore>(
+    case: &str,
+    store: &S,
+    home: ProjectId,
+    workspace: Option<WorkspaceId>,
+) -> crate::model::ReadReach {
+    crate::store::WorkerStore::read_reach(store, home, workspace)
+        .await
+        .expect(case)
+}
+
+/// `WorkerStore::item_text_matches`, sorted, or a panic naming the case.
+async fn text_matches_of<S: crate::store::WorkerStore>(
+    case: &str,
+    store: &S,
+    projects: &[ProjectId],
+    needle: &str,
+) -> Vec<ItemId> {
+    let mut ids = crate::store::WorkerStore::item_text_matches(store, projects, needle)
+        .await
+        .expect(case);
+    ids.sort_unstable();
+    ids
+}
+
+/// The id of the item `key` of `project` in the Platform scope, or a panic naming the case.
+async fn platform_item_id<S: WriteStore>(
+    case: &str,
+    store: &S,
+    project: ProjectId,
+    key: &str,
+) -> ItemId {
+    ReadStore::items(store, &platform_scope(), &ItemFilter::default())
+        .await
+        .expect(case)
+        .into_iter()
+        .find(|item| item.project_id == project && item.key == key)
+        .unwrap_or_else(|| panic!("{case}: the fixture has no {key} in {project}"))
+        .id
+}
+
+/// MOD-112 M1 D2: a recorded workspace spans its scope row and members after `home`, even when
+/// `home` is not one of its members.
+async fn read_reach_of_a_recorded_workspace_is_its_scope_row_and_members<S>(store: &S)
+where
+    S: WriteStore + crate::store::WorkerStore,
+{
+    const CASE: &str = "read_reach_of_a_recorded_workspace_is_its_scope_row_and_members";
+    assert_eq!(
+        reach_of(
+            CASE,
+            store,
+            ids::PROJECT_HTUI,
+            Some(ids::WORKSPACE_PLATFORM)
+        )
+        .await,
+        crate::model::ReadReach {
+            home: ids::PROJECT_HTUI,
+            workspaces: vec![ids::WORKSPACE_PLATFORM],
+            projects: vec![
+                reach_project(ids::PROJECT_HTUI, "htui"),
+                reach_project(ids::PROJECT_SCOPE_PLATFORM, "@platform"),
+                reach_project(ids::PROJECT_AGY, "agy"),
+            ],
+        },
+        "{CASE}: home first, then the scope row, then the members by position, each once"
+    );
+    assert_eq!(
+        reach_of(
+            CASE,
+            store,
+            ids::PROJECT_HTUI,
+            Some(ids::WORKSPACE_GRAPHICS)
+        )
+        .await,
+        crate::model::ReadReach {
+            home: ids::PROJECT_HTUI,
+            workspaces: vec![ids::WORKSPACE_GRAPHICS],
+            projects: vec![
+                reach_project(ids::PROJECT_HTUI, "htui"),
+                reach_project(ids::PROJECT_SCOPE_GRAPHICS, "@graphics"),
+                reach_project(ids::PROJECT_VULKAN, "vulkan-tutorials"),
+            ],
+        },
+        "{CASE}: the recorded workspace wins even when home is not its member"
+    );
+}
+
+/// MOD-112 M1 D2: no workspace spans every workspace of `home`, in id order: its
+/// `workspace_project` rows, or a scope row's own workspace.
+async fn read_reach_without_a_workspace_spans_every_workspace_of_the_project<S>(store: &S)
+where
+    S: WriteStore + crate::store::WorkerStore,
+{
+    const CASE: &str = "read_reach_without_a_workspace_spans_every_workspace_of_the_project";
+    store
+        .upsert_workspace_project(&WorkspaceProject {
+            workspace_id: ids::WORKSPACE_PLATFORM,
+            project_id: ids::PROJECT_VULKAN,
+            position: 2,
+        })
+        .await
+        .expect(CASE);
+    assert_eq!(
+        reach_of(CASE, store, ids::PROJECT_VULKAN, None).await,
+        crate::model::ReadReach {
+            home: ids::PROJECT_VULKAN,
+            workspaces: vec![ids::WORKSPACE_PLATFORM, ids::WORKSPACE_GRAPHICS],
+            projects: vec![
+                reach_project(ids::PROJECT_VULKAN, "vulkan-tutorials"),
+                reach_project(ids::PROJECT_SCOPE_PLATFORM, "@platform"),
+                reach_project(ids::PROJECT_HTUI, "htui"),
+                reach_project(ids::PROJECT_AGY, "agy"),
+                reach_project(ids::PROJECT_SCOPE_GRAPHICS, "@graphics"),
+            ],
+        },
+        "{CASE}: both workspaces in id order, home listed once"
+    );
+    assert_eq!(
+        reach_of(CASE, store, ids::PROJECT_SCOPE_GRAPHICS, None).await,
+        crate::model::ReadReach {
+            home: ids::PROJECT_SCOPE_GRAPHICS,
+            workspaces: vec![ids::WORKSPACE_GRAPHICS],
+            projects: vec![
+                reach_project(ids::PROJECT_SCOPE_GRAPHICS, "@graphics"),
+                reach_project(ids::PROJECT_VULKAN, "vulkan-tutorials"),
+            ],
+        },
+        "{CASE}: a scope row spans its own workspace"
+    );
+}
+
+/// MOD-112 M1 D2: a project in no workspace and an unknown workspace both narrow the reach to
+/// `home`; an unknown `home` is `NotFound`.
+async fn read_reach_narrows_to_home_for_no_or_an_unknown_workspace<S>(store: &S)
+where
+    S: WriteStore + crate::store::WorkerStore,
+{
+    const CASE: &str = "read_reach_narrows_to_home_for_no_or_an_unknown_workspace";
+    store
+        .remove_workspace_project(ids::WORKSPACE_GRAPHICS, ids::PROJECT_VULKAN)
+        .await
+        .expect(CASE);
+    assert_eq!(
+        reach_of(CASE, store, ids::PROJECT_VULKAN, None).await,
+        crate::model::ReadReach {
+            home: ids::PROJECT_VULKAN,
+            workspaces: Vec::new(),
+            projects: vec![reach_project(ids::PROJECT_VULKAN, "vulkan-tutorials")],
+        },
+        "{CASE}: a project in no workspace reaches itself alone"
+    );
+    assert_eq!(
+        reach_of(
+            CASE,
+            store,
+            ids::PROJECT_VULKAN,
+            Some(ids::WORKSPACE_GRAPHICS)
+        )
+        .await,
+        crate::model::ReadReach {
+            home: ids::PROJECT_VULKAN,
+            workspaces: vec![ids::WORKSPACE_GRAPHICS],
+            projects: vec![
+                reach_project(ids::PROJECT_VULKAN, "vulkan-tutorials"),
+                reach_project(ids::PROJECT_SCOPE_GRAPHICS, "@graphics"),
+            ],
+        },
+        "{CASE}: a recorded workspace still spans its scope row after its last member left"
+    );
+    assert_eq!(
+        reach_of(CASE, store, ids::PROJECT_HTUI, Some(WorkspaceId::new())).await,
+        crate::model::ReadReach {
+            home: ids::PROJECT_HTUI,
+            workspaces: Vec::new(),
+            projects: vec![reach_project(ids::PROJECT_HTUI, "htui")],
+        },
+        "{CASE}: an unknown workspace narrows the reach to home, never widens it"
+    );
+    let unknown = crate::store::WorkerStore::read_reach(store, ProjectId::new(), None).await;
+    assert!(
+        matches!(
+            unknown,
+            Err(StoreError::NotFound {
+                entity: "project",
+                ..
+            })
+        ),
+        "{CASE}: an unknown home is NotFound, got {unknown:?}"
+    );
+}
+
+/// MOD-112 M1 D4: the text read matches key, title and body as a literal, case-insensitive
+/// substring, inside the projects asked only.
+async fn item_text_matches_finds_key_title_and_body_case_insensitively<S>(store: &S)
+where
+    S: WriteStore + crate::store::WorkerStore,
+{
+    const CASE: &str = "item_text_matches_finds_key_title_and_body_case_insensitively";
+    let mut new = new_item(ids::PROJECT_AGY, ids::KIND_AGY_FEAT, "body-only match");
+    new.body = "Watch the Zebra-Crossing first.".to_owned();
+    let minted = store.mint_item(new).await.expect(CASE).id;
+    let platform = [ids::PROJECT_HTUI, ids::PROJECT_AGY];
+    assert_eq!(
+        text_matches_of(CASE, store, &platform, "zebra-crossing").await,
+        vec![minted],
+        "{CASE}: a body alone matches, in any case"
+    );
+
+    let htui_feat = platform_item_id(CASE, store, ids::PROJECT_HTUI, "FEAT-1").await;
+    let agy_feat = platform_item_id(CASE, store, ids::PROJECT_AGY, "FEAT-1").await;
+    let by_key = text_matches_of(CASE, store, &platform, "feat-1").await;
+    assert!(
+        by_key.contains(&htui_feat) && by_key.contains(&agy_feat),
+        "{CASE}: `feat-1` matches both FEAT-1 keys, got {by_key:?}"
+    );
+
+    let pg_store = platform_item_id(CASE, store, ids::PROJECT_HTUI, "FEAT-3").await;
+    let title = ReadStore::item(store, pg_store)
+        .await
+        .expect(CASE)
+        .expect(CASE)
+        .title;
+    let by_title = text_matches_of(CASE, store, &platform, &title.to_uppercase()).await;
+    assert!(
+        by_title.contains(&pg_store),
+        "{CASE}: a title in another case matches, got {by_title:?}"
+    );
+
+    let htui_only = text_matches_of(CASE, store, &[ids::PROJECT_HTUI], "feat-1").await;
+    assert!(
+        htui_only.contains(&htui_feat) && !htui_only.contains(&agy_feat),
+        "{CASE}: projects [htui] never answers agy's items, got {htui_only:?}"
+    );
+    assert!(
+        text_matches_of(CASE, store, &[ids::PROJECT_HTUI], "zebra-crossing")
+            .await
+            .is_empty(),
+        "{CASE}: nor agy's body match"
+    );
+}
+
+/// MOD-112 M1 D4: `%` and `_` are plain characters; an empty needle matches every item of the
+/// projects, and no projects match nothing.
+async fn item_text_matches_takes_percent_and_underscore_literally<S>(store: &S)
+where
+    S: WriteStore + crate::store::WorkerStore,
+{
+    const CASE: &str = "item_text_matches_takes_percent_and_underscore_literally";
+    let mut sale = new_item(ids::PROJECT_HTUI, ids::KIND_HTUI_FEAT, "sale");
+    sale.body = "50%_off".to_owned();
+    let sale = store.mint_item(sale).await.expect(CASE).id;
+    let mut plain = new_item(ids::PROJECT_HTUI, ids::KIND_HTUI_FEAT, "plain");
+    plain.body = "500 off".to_owned();
+    let plain = store.mint_item(plain).await.expect(CASE).id;
+    let platform = [ids::PROJECT_HTUI, ids::PROJECT_AGY];
+
+    assert_eq!(
+        text_matches_of(CASE, store, &platform, "%_").await,
+        vec![sale],
+        "{CASE}: `%_` is two plain characters, not a pattern"
+    );
+    assert_eq!(
+        text_matches_of(CASE, store, &platform, "0%").await,
+        vec![sale],
+        "{CASE}: `0%` matches only a literal `0%`"
+    );
+
+    let mut every: Vec<ItemId> = ReadStore::items(store, &platform_scope(), &ItemFilter::default())
+        .await
+        .expect(CASE)
+        .into_iter()
+        .map(|item| item.id)
+        .collect();
+    every.sort_unstable();
+    assert!(every.contains(&plain), "{CASE}: the mint is listed");
+    assert_eq!(
+        text_matches_of(CASE, store, &platform, "").await,
+        every,
+        "{CASE}: an empty needle matches every item of the projects"
+    );
+    assert!(
+        text_matches_of(CASE, store, &[], "").await.is_empty(),
+        "{CASE}: no projects match nothing"
+    );
+}
+
+/// MOD-112 M1 D3: `WorkerStore::items` is `ReadStore::items`, with and without a status filter.
+async fn worker_items_answers_what_read_store_items_answers<S>(store: &S)
+where
+    S: WriteStore + crate::store::WorkerStore,
+{
+    const CASE: &str = "worker_items_answers_what_read_store_items_answers";
+    let scope = platform_scope();
+    for filter in [
+        ItemFilter::default(),
+        ItemFilter {
+            statuses: Some(vec![Status::Open]),
+            ..ItemFilter::default()
+        },
+        ItemFilter {
+            statuses: Some(vec![Status::Closed, Status::Blocked]),
+            ..ItemFilter::default()
+        },
+    ] {
+        let read = ReadStore::items(store, &scope, &filter).await.expect(CASE);
+        let worker = crate::store::WorkerStore::items(store, &scope, &filter)
+            .await
+            .expect(CASE);
+        assert!(
+            filter.statuses.is_some() || !read.is_empty(),
+            "{CASE}: the unfiltered Platform scope has items"
+        );
+        assert_eq!(worker, read, "{CASE}: {filter:?}");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         ACTIVITY_CASES, CASES, INDEX_CHANGES_CASES, INDEXER_LEASE_CASES, READ_CASES,
-        WORKER_LOG_CASES, run_activity_case, run_case, run_index_changes_case,
-        run_indexer_lease_case, run_read_case, run_worker_log_case,
+        WORKER_LOG_CASES, WORKSPACE_READ_CASES, run_activity_case, run_case,
+        run_index_changes_case, run_indexer_lease_case, run_read_case, run_worker_log_case,
+        run_workspace_read_case,
     };
     use crate::store::MemStore;
 
@@ -48058,7 +48468,7 @@ mod tests {
         sorted.dedup();
         assert_eq!(sorted.len(), CASES.len(), "case names are the suite's API");
 
-        // The six lists are reported separately by MOD-6's binding, so a name may not be in two
+        // The seven lists are reported separately by MOD-6's binding, so a name may not be in two
         // either: a duplicate across them would be run twice and reported once.
         let mut all: Vec<&str> = CASES
             .iter()
@@ -48067,6 +48477,7 @@ mod tests {
             .chain(ACTIVITY_CASES)
             .chain(INDEXER_LEASE_CASES)
             .chain(INDEX_CHANGES_CASES)
+            .chain(WORKSPACE_READ_CASES)
             .copied()
             .collect();
         all.sort_unstable();
@@ -48078,8 +48489,9 @@ mod tests {
                 + WORKER_LOG_CASES.len()
                 + ACTIVITY_CASES.len()
                 + INDEXER_LEASE_CASES.len()
-                + INDEX_CHANGES_CASES.len(),
-            "a case name is unique across the six lists"
+                + INDEX_CHANGES_CASES.len()
+                + WORKSPACE_READ_CASES.len(),
+            "a case name is unique across the seven lists"
         );
     }
 
@@ -48268,6 +48680,15 @@ mod tests {
     async fn run_index_changes_case_accepts_every_name() {
         for name in INDEX_CHANGES_CASES {
             run_index_changes_case(name, &MemStore::demo()).await;
+        }
+    }
+
+    /// The same guard for the workspace reads (MOD-112 M1 plan D2-D5): each case writes, so each
+    /// gets a fresh store.
+    #[tokio::test]
+    async fn run_workspace_read_case_accepts_every_name() {
+        for name in WORKSPACE_READ_CASES {
+            run_workspace_read_case(name, &MemStore::demo()).await;
         }
     }
 }

@@ -1716,6 +1716,45 @@ impl MemStore {
         }))
     }
 
+    /// MOD-112 M1 D2: [`WorkerStore::read_reach`](crate::store::WorkerStore::read_reach) over
+    /// the state's workspaces, scope rows and `workspace_project` rows.
+    ///
+    /// # Errors
+    /// [`StoreError::NotFound`] (`entity: "project"`) when no project has the id `home`.
+    pub async fn read_reach(
+        &self,
+        home: ProjectId,
+        workspace: Option<WorkspaceId>,
+    ) -> Result<crate::model::ReadReach> {
+        self.read(|state| state.read_reach(home, workspace))
+    }
+
+    /// MOD-112 M1 D3, D4: [`WorkerStore::item_text_matches`](crate::store::WorkerStore::item_text_matches):
+    /// the items of `projects` whose key, title or body holds `needle`, Unicode case-folded.
+    ///
+    /// # Errors
+    /// Never; the signature matches `PgStore`'s.
+    pub async fn item_text_matches(
+        &self,
+        projects: &[ProjectId],
+        needle: &str,
+    ) -> Result<Vec<ItemId>> {
+        let needle = needle.to_lowercase();
+        Ok(self.read(|state| {
+            state
+                .items
+                .values()
+                .filter(|item| projects.contains(&item.project_id))
+                .filter(|item| {
+                    item.key.to_lowercase().contains(&needle)
+                        || item.title.to_lowercase().contains(&needle)
+                        || item.body.to_lowercase().contains(&needle)
+                })
+                .map(|item| item.id)
+                .collect()
+        }))
+    }
+
     /// MOD-12 D6: `claim_run`'s slot count — `running` runs executing on `box_id`, **not**
     /// `awaiting_approval` (that is [`MemStore::active_runs_on_box`]).
     ///
@@ -9159,6 +9198,58 @@ impl State {
                 .then(left.version.cmp(&right.version))
         });
         rows
+    }
+
+    /// MOD-112 M1 D2: [`MemStore::read_reach`]. The spanned workspaces are the recorded one
+    /// when it exists, else [`State::workspaces_of`] `home`; [`ReadReach::assemble`] orders them.
+    ///
+    /// [`ReadReach::assemble`]: crate::model::ReadReach::assemble
+    fn read_reach(
+        &self,
+        home: ProjectId,
+        workspace: Option<WorkspaceId>,
+    ) -> Result<crate::model::ReadReach> {
+        let reach_project = |row: &Project| crate::model::ReachProject {
+            id: row.id,
+            slug: row.slug.clone(),
+        };
+        let home_row = self
+            .projects
+            .get(&home)
+            .ok_or_else(|| StoreError::NotFound {
+                entity: "project",
+                id: home.to_string(),
+            })?;
+        let spanned: Vec<WorkspaceId> = match workspace {
+            Some(workspace) => vec![workspace],
+            None => self.workspaces_of(home),
+        }
+        .into_iter()
+        .filter(|workspace| self.workspaces.contains_key(workspace))
+        .collect();
+        let mut rows = Vec::new();
+        for workspace in &spanned {
+            if let Some(row) = self
+                .scope_row_of(*workspace)
+                .and_then(|id| self.projects.get(&id))
+            {
+                rows.push((*workspace, None, reach_project(row)));
+            }
+            for member in self
+                .workspace_projects
+                .iter()
+                .filter(|member| member.workspace_id == *workspace)
+            {
+                if let Some(row) = self.projects.get(&member.project_id) {
+                    rows.push((*workspace, Some(member.position), reach_project(row)));
+                }
+            }
+        }
+        Ok(crate::model::ReadReach::assemble(
+            reach_project(home_row),
+            spanned,
+            rows,
+        ))
     }
 
     /// MOD-147 D1: the workspace's scope row, the one project it owns.

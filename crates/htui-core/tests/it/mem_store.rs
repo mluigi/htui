@@ -52,6 +52,18 @@ async fn mem_store_index_changes_conformance() {
     conformance::run_all_index_changes(|| async { MemStore::demo() }).await;
 }
 
+/// The workspace read half of the suite (MOD-112 M1 plan D2-D5), bound to the same fixture: a
+/// seventh binding, because `run_all_workspace_reads` is generic over `WriteStore + WorkerStore`.
+#[tokio::test]
+async fn mem_store_workspace_read_conformance() {
+    assert_eq!(
+        conformance::WORKSPACE_READ_CASES.len(),
+        6,
+        "MOD-112 M1's six workspace-read cases (plan D2-D5)"
+    );
+    conformance::run_all_workspace_reads(|| async { MemStore::demo() }).await;
+}
+
 #[tokio::test]
 async fn demo_store_loads_the_fixture() {
     let store = MemStore::demo();
