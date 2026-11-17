@@ -5,18 +5,26 @@
 -- memory_entry gains what the freshness sweep reads and writes, as columns rather than tables: at
 -- most 5 paths and 5 requirement stamps per entry, read and written whole and never queried by
 -- path (0033's evidence JSONB is the precedent), and a side table would cascade from project.
--- trusted and person_touched are a person's marks (person_touched: a person amended, re-confirmed
--- or trusted the entry, so a capture never supersedes it and the sweep never auto-retires it).
+-- trusted and person_touched are a person's marks (person_touched: a person amended a run's
+-- entry, or re-confirmed or trusted any entry, so a capture never supersedes it and the sweep never
+-- auto-retires it; a person's entry is theirs anyway, and their amend of it leaves the mark alone).
 -- suspect_reason and suspect_since say why and since when the entry is doubted; they are set
 -- together, set on a suspect row, clear on an active one, and kept on a closed row for audit
--- (chk_memory_entry_suspect). The pin is a repo, a commit, 1 to 5 paths and the box that pinned
--- it: commit and paths are set together, and a repo or box only beside a commit
--- (chk_memory_entry_pin); a deleted repo or box leaves the commit (ON DELETE SET NULL). The
--- requirement stamps are a JSONB array of at most 5 {requirement_id, key, version}. The two
--- baselines are the usage counters as they stood at the last confirm, within the counters.
+-- (chk_memory_entry_suspect). The pin is a repo, a commit, 1 to 5 paths none of them NULL and
+-- the box that pinned it: commit and paths are set together, and a repo or box only beside a
+-- commit (chk_memory_entry_pin); a deleted repo or box leaves the commit (ON DELETE SET NULL).
+-- The requirement stamps are a JSONB array of at most 5 objects {requirement_id, key, version},
+-- the first two strings and the third a number, each element checked (chk_memory_entry_stamps,
+-- jsonb_path_exists, IMMUTABLE: strict mode for the object test, since lax mode would unwrap a
+-- nested array, and lax mode for the members, since strict mode errs on a missing key and an
+-- erring filter passes). The two baselines are the usage counters as they stood at the
+-- last amend or re-confirm (the text changed or a person vouched for it), within the counters.
 --
 -- Backfill (D3): before 0046 only a person's amend could move a live run entry past version 1, so
--- a run entry with an amended revision is person_touched.
+-- a run entry with an amended revision is person_touched. Every entry's baselines are set to its
+-- counters, so the usage trigger judges usage from the deploy on, never on a history that predates
+-- it. Both backfills run with trg_memory_entry_updated_at disabled: the lists walk entries newest
+-- first by updated_at (0033 D6), and a deploy must not reorder them.
 --
 -- memory_entry_revision.author_id becomes nullable (Q1): a revision the sweep writes has no
 -- author, and chk_memory_entry_revision_author allows NULL only for the sweep's four reasons.
@@ -50,9 +58,14 @@ ALTER TABLE memory_entry
     ADD CONSTRAINT chk_memory_entry_pin CHECK (
         (pin_commit IS NULL) = (pin_paths IS NULL)
         AND (pin_paths IS NULL OR cardinality(pin_paths) BETWEEN 1 AND 5)
+        AND array_position(pin_paths, NULL) IS NULL
         AND (pin_commit IS NOT NULL OR (pin_repo_id IS NULL AND pin_box_id IS NULL))),
     ADD CONSTRAINT chk_memory_entry_stamps CHECK (
-        jsonb_typeof(requirement_stamps) = 'array' AND jsonb_array_length(requirement_stamps) <= 5),
+        jsonb_typeof(requirement_stamps) = 'array' AND jsonb_array_length(requirement_stamps) <= 5
+        AND NOT jsonb_path_exists(requirement_stamps, 'strict $[*] ? (@.type() != "object")')
+        AND NOT jsonb_path_exists(requirement_stamps,
+            'lax $[*] ? (!(@.requirement_id.type() == "string") || !(@.key.type() == "string")
+                         || !(@.version.type() == "number"))')),
     ADD CONSTRAINT chk_memory_entry_baseline CHECK (
         baseline_shown BETWEEN 0 AND shown_steps AND baseline_failed BETWEEN 0 AND shown_failed);
 
@@ -60,11 +73,20 @@ ALTER TABLE memory_entry
 CREATE INDEX idx_memory_entry_pin_repo ON memory_entry(pin_repo_id) WHERE pin_repo_id IS NOT NULL;
 CREATE INDEX idx_memory_entry_pin_box ON memory_entry(pin_box_id) WHERE pin_box_id IS NOT NULL;
 
+-- The backfills leave updated_at alone: the lists walk entries newest first by it (0033 D6).
+ALTER TABLE memory_entry DISABLE TRIGGER trg_memory_entry_updated_at;
+
 -- D3 backfill: before 0046 only a person's amend could move a live run entry past version 1.
 UPDATE memory_entry m SET person_touched = true
  WHERE m.source = 'run'
    AND EXISTS (SELECT 1 FROM memory_entry_revision r
                 WHERE r.entry_id = m.id AND r.reason = 'amended');
+
+-- Baseline backfill (engine review M2): usage counts from the deploy on.
+UPDATE memory_entry SET baseline_shown = shown_steps, baseline_failed = shown_failed
+ WHERE (baseline_shown, baseline_failed) IS DISTINCT FROM (shown_steps, shown_failed);
+
+ALTER TABLE memory_entry ENABLE TRIGGER trg_memory_entry_updated_at;
 
 -- --------------------------------------------------------------------------------------------
 -- 2. memory_entry_revision: a sweep-written revision has no author (Q1)
@@ -95,8 +117,8 @@ COMMENT ON COLUMN memory_entry_revision.author_id IS
 COMMENT ON COLUMN memory_entry.trusted IS
     'MOD-166 D1: a person marked the entry trusted; usage never makes it suspect.';
 COMMENT ON COLUMN memory_entry.person_touched IS
-    'MOD-166 D3: a person amended, re-confirmed or trusted the entry, so a capture never '
-    'supersedes it and the sweep never auto-retires it.';
+    'MOD-166 D3: a person amended a run''s entry, or re-confirmed or trusted any entry, so a '
+    'capture never supersedes it and the sweep never auto-retires it.';
 COMMENT ON COLUMN memory_entry.suspect_reason IS
     'MOD-166 D1: why the entry was last doubted, pin, requirement or usage; set with '
     'suspect_since, and kept on a closed entry for audit.';
@@ -116,6 +138,8 @@ COMMENT ON COLUMN memory_entry.requirement_stamps IS
     'MOD-166 D1: at most 5 [{requirement_id, key, version}], the requirements the entry rests '
     'on as they stood when it was written or confirmed.';
 COMMENT ON COLUMN memory_entry.baseline_shown IS
-    'MOD-166 D1: shown_steps at the last confirm; the usage trigger counts from it.';
+    'MOD-166 D1: shown_steps at the last amend or re-confirm, or at 0046''s deploy; the usage '
+    'trigger counts from it.';
 COMMENT ON COLUMN memory_entry.baseline_failed IS
-    'MOD-166 D1: shown_failed at the last confirm; the usage trigger counts from it.';
+    'MOD-166 D1: shown_failed at the last amend or re-confirm, or at 0046''s deploy; the usage '
+    'trigger counts from it.';

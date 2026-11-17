@@ -1191,8 +1191,8 @@ const MOD166_COLUMN_COMMENTS: &[(&str, &str, &str)] = &[
     (
         "memory_entry",
         "person_touched",
-        "MOD-166 D3: a person amended, re-confirmed or trusted the entry, so a capture never \
-         supersedes it and the sweep never auto-retires it.",
+        "MOD-166 D3: a person amended a run's entry, or re-confirmed or trusted any entry, so a \
+         capture never supersedes it and the sweep never auto-retires it.",
     ),
     (
         "memory_entry",
@@ -1237,12 +1237,14 @@ const MOD166_COLUMN_COMMENTS: &[(&str, &str, &str)] = &[
     (
         "memory_entry",
         "baseline_shown",
-        "MOD-166 D1: shown_steps at the last confirm; the usage trigger counts from it.",
+        "MOD-166 D1: shown_steps at the last amend or re-confirm, or at 0046's deploy; the usage \
+         trigger counts from it.",
     ),
     (
         "memory_entry",
         "baseline_failed",
-        "MOD-166 D1: shown_failed at the last confirm; the usage trigger counts from it.",
+        "MOD-166 D1: shown_failed at the last amend or re-confirm, or at 0046's deploy; the \
+         usage trigger counts from it.",
     ),
 ];
 
@@ -10754,9 +10756,10 @@ async fn insert_memory_revision(
 /// unpinned, with no stamps and zero baselines. `chk_memory_entry_suspect_reason` takes the three
 /// reasons only; `chk_memory_entry_suspect` sets the reason and its time together, requires them
 /// on a suspect entry, refuses them on an active one and keeps them on a closed one;
-/// `chk_memory_entry_pin` sets the commit and 1 to 5 paths together and a repo or a box only
-/// beside them, and a deleted repo or box leaves the commit; `chk_memory_entry_stamps` takes an
-/// array of at most 5; `chk_memory_entry_baseline` holds each baseline within its counter; and
+/// `chk_memory_entry_pin` sets the commit and 1 to 5 non-NULL paths together and a repo or a box
+/// only beside them, and a deleted repo or box leaves the commit; `chk_memory_entry_stamps` takes
+/// an array of at most 5 objects, each with a string `requirement_id` and `key` and a number
+/// `version` (review L4); `chk_memory_entry_baseline` holds each baseline within its counter; and
 /// `chk_memory_entry_revision_author` takes a NULL author only for the sweep's four reasons. The
 /// two pin columns have partial indexes behind their `ON DELETE SET NULL`.
 #[tokio::test]
@@ -10843,8 +10846,44 @@ async fn the_0046_memory_freshness_checks_refuse_what_they_name() {
             "chk_memory_entry_stamps",
         ),
         (
-            "requirement_stamps = '[1,2,3,4,5,6]'::jsonb",
+            "requirement_stamps = '[1,2,3,4,5]'::jsonb",
             "chk_memory_entry_stamps",
+        ),
+        (
+            "requirement_stamps = '[null]'::jsonb",
+            "chk_memory_entry_stamps",
+        ),
+        (
+            "requirement_stamps = '[{\"key\": \"R-A-1\", \"version\": 1}]'::jsonb",
+            "chk_memory_entry_stamps",
+        ),
+        (
+            "requirement_stamps = \
+             '[{\"requirement_id\": 7, \"key\": \"R-A-1\", \"version\": 1}]'::jsonb",
+            "chk_memory_entry_stamps",
+        ),
+        (
+            "requirement_stamps = \
+             '[{\"requirement_id\": \"x\", \"key\": [\"R-A-1\"], \"version\": 1}]'::jsonb",
+            "chk_memory_entry_stamps",
+        ),
+        (
+            "requirement_stamps = \
+             '[{\"requirement_id\": \"x\", \"key\": \"R-A-1\", \"version\": \"1\"}]'::jsonb",
+            "chk_memory_entry_stamps",
+        ),
+        (
+            "requirement_stamps = \
+             '[[{\"requirement_id\": \"x\", \"key\": \"R-A-1\", \"version\": 1}]]'::jsonb",
+            "chk_memory_entry_stamps",
+        ),
+        (
+            "pin_commit = 'abc', pin_paths = ARRAY['src/lib.rs', NULL]",
+            "chk_memory_entry_pin",
+        ),
+        (
+            "pin_commit = 'abc', pin_paths = ARRAY[NULL]::text[]",
+            "chk_memory_entry_pin",
         ),
         ("baseline_shown = 1", "chk_memory_entry_baseline"),
         ("baseline_failed = -1", "chk_memory_entry_baseline"),
@@ -10862,11 +10901,25 @@ async fn the_0046_memory_freshness_checks_refuse_what_they_name() {
         );
     }
 
+    let stamps = |count: usize| {
+        let stamp = r#"{"requirement_id": "0190a000-0000-7000-8000-000000000001", "key": "R-A-1", "version": 2}"#;
+        format!(
+            "requirement_stamps = '[{}]'::jsonb",
+            vec![stamp; count].join(",")
+        )
+    };
+    assert_refused(
+        update(&stamps(6)).await,
+        "23514",
+        "chk_memory_entry_stamps",
+        "six well-formed stamps",
+    );
+    let five_stamps = stamps(5);
     for set in [
         "state = 'suspect', suspect_reason = 'pin', suspect_since = now()",
         "state = 'retired'",
         "pin_commit = 'abc', pin_paths = ARRAY['a','b','c','d','e']",
-        "requirement_stamps = '[1,2,3,4,5]'::jsonb",
+        five_stamps.as_str(),
         "shown_steps = 2, shown_failed = 1, baseline_shown = 2, baseline_failed = 1",
     ] {
         update(set)
@@ -10973,7 +11026,9 @@ async fn the_0046_memory_freshness_checks_refuse_what_they_name() {
 /// MOD-166 plan D3: `0046_memory_freshness.sql` over a v45 schema. Before 0046 only a person's
 /// amend moved a live run entry past version 1, so the backfill marks `person_touched` on exactly
 /// the run entries with an `amended` revision: not a run entry with only its `created` revision or
-/// a `superseded` one, and not a person's entry, amended or not. `author_id` turns nullable.
+/// a `superseded` one, and not a person's entry, amended or not. Every entry's usage baseline is
+/// set to its counters, so demotion judges usage from the deploy on (engine review M2).
+/// `author_id` turns nullable.
 #[tokio::test]
 async fn the_0046_backfill_marks_run_entries_a_person_amended() {
     let Some(db) = common::bare_db().await else {
@@ -10996,9 +11051,9 @@ async fn the_0046_backfill_marks_run_entries_a_person_amended() {
         sqlx::query(
             "INSERT INTO memory_entry \
                  (id, project_id, kind, subject, body, created_by, source, run_id, version, \
-                  state) \
+                  state, shown_steps, shown_done, shown_failed) \
              VALUES ($1, $2, 'fact', $3, 'body', $4, $5, \
-                     CASE WHEN $5 = 'run' THEN $6 END, $7, $8)",
+                     CASE WHEN $5 = 'run' THEN $6 END, $7, $8, $7 + 6, 2, $7 + 1)",
         )
         .bind(id)
         .bind(project)
@@ -11059,8 +11114,20 @@ async fn the_0046_backfill_marks_run_entries_a_person_amended() {
     )
     .await;
     let created_person = plant("created person", "person", &[("active", "created")]).await;
+    let stamped = async || -> Vec<(uuid::Uuid, chrono::DateTime<chrono::Utc>)> {
+        sqlx::query_as("SELECT id, updated_at FROM memory_entry ORDER BY id")
+            .fetch_all(pool)
+            .await
+            .expect("read updated_at")
+    };
+    let before = stamped().await;
 
     MIGRATOR.run_to(46, pool).await.expect("apply 0046");
+    assert_eq!(
+        stamped().await,
+        before,
+        "the backfills leave updated_at alone, so a deploy does not reorder the lists"
+    );
 
     let touched: BTreeSet<uuid::Uuid> =
         sqlx::query_scalar("SELECT id FROM memory_entry WHERE person_touched")
@@ -11074,6 +11141,20 @@ async fn the_0046_backfill_marks_run_entries_a_person_amended() {
         BTreeSet::from([amended_run, amended_then_retired]),
         "only the run entries a person amended are person-touched; not {:?}",
         [created_run, superseded_run, amended_person, created_person]
+    );
+
+    let off_baseline: Vec<String> = sqlx::query_scalar(
+        "SELECT subject FROM memory_entry \
+          WHERE (baseline_shown, baseline_failed) IS DISTINCT FROM (shown_steps, shown_failed) \
+             OR shown_steps < 7",
+    )
+    .fetch_all(pool)
+    .await
+    .expect("read the baselines");
+    assert!(
+        off_baseline.is_empty(),
+        "the backfill sets every entry's baseline to its counters, so usage counts from the \
+         deploy (engine review M2): {off_baseline:?}"
     );
 
     let author: String = sqlx::query_scalar(
