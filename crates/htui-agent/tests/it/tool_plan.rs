@@ -544,6 +544,68 @@ async fn an_older_recorded_tool_plans_an_update_through_its_recorded_route() {
 }
 
 #[tokio::test]
+async fn a_users_older_copy_shadowing_htuis_current_archive_install_is_current() {
+    let fixture = Fixture::start().await;
+    release(&fixture, "1.4.0", &format!("{ASSET_SHA}  {ASSET}\n"));
+    // The user's own 1.0.0 is earlier on PATH than htui's link to the 1.4.0 it installed.
+    let boxed = BoxFixture::new(&[], Some("1.0.0"));
+    let tools_bin = boxed.root.join("tools/bin");
+    std::fs::create_dir_all(&tools_bin).expect("the tools bin");
+    write_executable(
+        &tools_bin.join("faketool"),
+        "#!/bin/sh\necho \"faketool v1.4.0\"\n",
+    );
+    record(&boxed.root, "archive", "1.4.0").await;
+    let installer = installer(&fixture.base(), &boxed.root);
+    let entry = entry(github(), json!([archive_source()]));
+
+    let refused = plan_for(&installer, &entry, &boxed)
+        .await
+        .expect_err("htui's own copy is already the latest");
+
+    assert_eq!(
+        refused,
+        PlanError::Current {
+            key: "faketool".to_owned(),
+            version: "1.4.0".to_owned(),
+        },
+        "a shadowed install at latest is not an update offered forever"
+    );
+}
+
+#[tokio::test]
+async fn a_checksums_file_that_cannot_be_read_names_it_and_why() {
+    let fixture = Fixture::start().await;
+    release(&fixture, "1.4.0", "");
+    fixture.route(
+        "/dl/checksums.txt",
+        Route {
+            status: 500,
+            ..Route::default()
+        },
+    );
+    let boxed = BoxFixture::new(&[], None);
+    let installer = installer(&fixture.base(), &boxed.root);
+    let entry = entry(github(), json!([archive_source()]));
+
+    let refused = plan_for(&installer, &entry, &boxed)
+        .await
+        .expect_err("no digest, no plan");
+
+    let checksums = fixture.url("/dl/checksums.txt");
+    assert!(
+        matches!(&refused, PlanError::ChecksumsUnread { url, message }
+            if *url == checksums && message.contains("500")),
+        "{refused:?}"
+    );
+    let text = refused.to_string();
+    assert!(
+        text.contains(&checksums) && !text.contains("latest"),
+        "{text}"
+    );
+}
+
+#[tokio::test]
 async fn a_recorded_route_whose_manager_is_gone_is_no_route() {
     let fixture = Fixture::start().await;
     pypi_project(&fixture, "2.1.0");

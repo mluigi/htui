@@ -14,10 +14,12 @@ use std::process::{ExitStatus, Stdio};
 use process_wrap::tokio::{ChildWrapper, CommandWrap, KillOnDrop};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio_util::sync::CancellationToken;
+use tracing::warn;
 
+use super::latest::plain_version;
 use super::{
     Manager, ToolInstallRecord, ToolJob, ToolManifest, ToolOutcome, ToolRoute, ToolSource,
-    manifest_path, reprobe, steps,
+    manifest_path, recheck_probe, reprobe, steps,
 };
 use crate::install::{Consent, InstallError, InstallPhase, InstallProgress, Installer};
 use crate::probe::{INSTALL_ROOT_VAR, ProbeEnv, install_root, resolve_tool};
@@ -31,21 +33,25 @@ const LINE_MAX_BYTES: usize = 1024;
 
 /// Runs the plan's manager route.
 ///
-/// 1. The re-check (plan D10): the seed entry still lists a source of this manager whose argv,
-///    rebuilt from the plan's program, action and version, is the plan's argv; and the manager's
-///    spec probe resolves, on this box now, to the file the plan named.
-/// 2. Each step in order, in the box's environment and nothing else, from the box's home (never a
-///    repository: mise reads project configuration), bounded by `command_timeout` and by `cancel`.
+/// 1. The re-check (plan D10): the plan's probe key is the seed entry's; a version, when the plan
+///    pins one, is a plain version word, and a source that takes a pin (uv, mise) pins exactly the
+///    plan's latest; the seed entry still lists a source of this manager whose argv, rebuilt from
+///    the plan's program, action and version, is the plan's argv; and the manager's spec probe
+///    resolves, on this box now, to the file the plan named.
+/// 2. Each step in order, in the box's environment minus htui's own secret variables, from the
+///    box's home (never a repository: mise reads project configuration), bounded by
+///    `command_timeout` and by `cancel`.
 /// 3. The box probe. A tool it finds is recorded in the tool manifest with the route and the
-///    version the probe reports; a tool it does not find is [`ToolOutcome::Failed`] and the
-///    manifest is left as it was.
+///    version the probe reports, and a manifest that will not write is logged, not returned: the
+///    tool is installed and the caller must still record the probe. A tool it does not find is
+///    [`ToolOutcome::Failed`] and the manifest is left as it was.
 ///
 /// # Errors
 ///
 /// [`InstallError::PlanChanged`] when the re-check fails, before anything runs;
 /// [`InstallError::Command`] when a step exits non-zero or outlives the timeout;
-/// [`InstallError::Cancelled`]; [`InstallError::Io`] when a step cannot be started or the manifest
-/// cannot be written.
+/// [`InstallError::Cancelled`]; [`InstallError::Io`] when there is no install root or a step
+/// cannot be started.
 pub(crate) async fn install(
     installer: &Installer,
     job: ToolJob<'_>,
@@ -67,6 +73,8 @@ pub(crate) async fn install(
     let manager = *manager;
 
     // 1. The re-check, before anything runs.
+    recheck_probe(&job)?;
+    recheck_version(&job, manager, version.as_deref())?;
     let source = recheck_source(&job, manager, program, planned, version.as_deref())?;
     recheck_program(&job, manager, program).await?;
     let root = install_root(job.env).ok_or_else(|| InstallError::Io {
@@ -144,7 +152,13 @@ pub(crate) async fn install(
         record: None,
         installed_at: job.now,
     });
-    manifest.store(&path).await?;
+    if let Err(error) = manifest.store(&path).await {
+        warn!(
+            manifest = %path.display(),
+            %error,
+            "the tool manifest could not be written; consent will be asked again"
+        );
+    }
 
     Ok(ToolOutcome::Installed {
         key: plan.key.clone(),
@@ -156,6 +170,33 @@ pub(crate) async fn install(
         removed_versions: Vec::new(),
         shadowed_by: None,
     })
+}
+
+/// The plan's pin (plan D10): a plain version word when there is one, and for a source that takes
+/// a pin, exactly the plan's latest, the version `y` read.
+fn recheck_version(
+    job: &ToolJob<'_>,
+    manager: Manager,
+    version: Option<&str>,
+) -> Result<(), InstallError> {
+    let plan = job.plan;
+    let changed = |what: String| Err(InstallError::PlanChanged { what });
+    for word in version.into_iter().chain([plan.latest.as_str()]) {
+        if let Err(what) = plain_version("the plan", word) {
+            return changed(what);
+        }
+    }
+    // Every uv and mise source takes a pin ([`steps`]); brew and scoop install what their own
+    // index serves.
+    let pinned = matches!(manager, Manager::Uv | Manager::Mise);
+    if pinned && version != Some(plan.latest.as_str()) {
+        return changed(format!(
+            "the plan pins {} and its latest is {}",
+            version.unwrap_or("no version"),
+            plan.latest
+        ));
+    }
+    Ok(())
 }
 
 /// The seed entry's source of `manager` whose argv is the plan's (plan D10): the seed decides what
@@ -232,9 +273,11 @@ enum Stop {
 
 /// Runs one argv to its exit, keeping the last [`TAIL_LINES`] lines of its output.
 ///
-/// The environment is the box's variables and nothing inherited from htui. On unix the manager
-/// leads its own process group, so a timeout or a cancel ends whatever it started too (a build
-/// backend, a download helper); elsewhere the child is killed and its own children are not.
+/// The environment is the box's variables and nothing inherited from htui, less htui's own secret
+/// variables (`R-SEC-2`): the box's copy of the process environment carries them, and a manager is
+/// third-party code. A timeout or a cancel ends whatever the manager started too (a build backend,
+/// a download helper): on unix it leads its own process group, on Windows it runs in a job object
+/// (and without one, only the manager itself is killed, when the system refuses the job).
 async fn run_step(
     argv: &[String],
     env: &ProbeEnv,
@@ -245,20 +288,23 @@ async fn run_step(
     let Some((program, args)) = argv.split_first() else {
         return Ok(());
     };
-    let mut command = tokio::process::Command::new(program);
-    command
-        .args(args)
-        .env_clear()
-        .envs(&env.vars)
-        .current_dir(cwd)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut wrapped = CommandWrap::from(command);
-    #[cfg(unix)]
-    wrapped.wrap(process_wrap::tokio::ProcessGroup::leader());
-    wrapped.wrap(KillOnDrop);
-    let mut child: Box<dyn ChildWrapper> = wrapped.spawn().map_err(|error| InstallError::Io {
+    let build = || {
+        let mut command = tokio::process::Command::new(program);
+        command
+            .args(args)
+            .env_clear()
+            .envs(&env.vars)
+            .current_dir(cwd)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        // After `.envs`, so the box's variables cannot re-add one.
+        for key in htui_core::secret::HTUI_OWN_ENV {
+            command.env_remove(key);
+        }
+        CommandWrap::from(command)
+    };
+    let mut child: Box<dyn ChildWrapper> = spawn(build).map_err(|error| InstallError::Io {
         what: format!("run `{}`", argv.join(" ")),
         message: error.to_string(),
     })?;
@@ -281,6 +327,7 @@ async fn run_step(
         }
     };
 
+    let mut timed_out = false;
     let status = match stop {
         Stop::Exited(Ok(status)) if status.success() => return Ok(()),
         Stop::Exited(Ok(status)) => status.code(),
@@ -300,6 +347,7 @@ async fn run_step(
                 "htui timed out after {} s and killed it",
                 timeout.as_secs()
             ));
+            timed_out = true;
             None
         }
     };
@@ -313,7 +361,42 @@ async fn run_step(
         argv: argv.to_vec(),
         status,
         stderr_tail: tail.into(),
+        timed_out,
     })
+}
+
+/// Spawns a manager under the supervision a session gets: its own process group on unix.
+#[cfg(unix)]
+fn spawn(build: impl Fn() -> CommandWrap) -> std::io::Result<Box<dyn ChildWrapper>> {
+    let mut wrapped = build();
+    wrapped.wrap(process_wrap::tokio::ProcessGroup::leader());
+    wrapped.wrap(KillOnDrop);
+    wrapped.spawn()
+}
+
+/// Spawns a manager under the supervision a session gets: `CREATE_NO_WINDOW` and a job object on
+/// Windows, so a kill ends its children too. A refused job object degrades to the manager alone,
+/// as a session's spawn does (`launch.rs`).
+#[cfg(windows)]
+fn spawn(build: impl Fn() -> CommandWrap) -> std::io::Result<Box<dyn ChildWrapper>> {
+    use process_wrap::tokio::{CreationFlags, JobObject};
+    use windows::Win32::System::Threading::PROCESS_CREATION_FLAGS;
+
+    let flags = || CreationFlags(PROCESS_CREATION_FLAGS(crate::launch::CREATE_NO_WINDOW));
+    let mut wrapped = build();
+    wrapped.wrap(flags());
+    wrapped.wrap(JobObject);
+    wrapped.wrap(KillOnDrop);
+    match wrapped.spawn() {
+        Ok(child) => Ok(child),
+        Err(error) => {
+            warn!(%error, "job object assignment refused; running the manager without it");
+            let mut wrapped = build();
+            wrapped.wrap(flags());
+            wrapped.wrap(KillOnDrop);
+            wrapped.spawn()
+        }
+    }
 }
 
 /// The last [`TAIL_LINES`] lines of one stream, lossily decoded.

@@ -404,9 +404,15 @@ async fn a_download_that_does_not_match_checksums_unpacks_nothing_and_links_noth
     let published = "0".repeat(64);
     let plan = archive_plan(&fixture, &server, &body, &published);
 
-    let (result, _) = run(&fixture, &plan, &CancellationToken::new(), &mut |_| {}).await;
+    let (result, frames) = run(&fixture, &plan, &CancellationToken::new(), &mut |_| {}).await;
 
     let error = result.expect_err("a mismatch refuses");
+    assert!(
+        frames
+            .iter()
+            .all(|frame| frame.phase != InstallPhase::Unpacking),
+        "a mismatch stops before the unpack: {frames:?}"
+    );
     assert!(
         matches!(&error, InstallError::DigestMismatch { expected, computed }
             if *expected == published && *computed == hex(&body)),
@@ -604,6 +610,76 @@ async fn a_plan_whose_cmd_the_seed_no_longer_names_is_refused_before_any_request
     );
     assert!(server.lines().is_empty(), "no request was made");
     assert!(fixture.versions().is_empty());
+}
+
+/// Runs `plan` and asserts the re-check refused it before the fixture saw any request.
+async fn refused_before_any_request(fixture: &BoxFixture, server: &Fixture, plan: &ToolPlan) {
+    let (result, _) = run(fixture, plan, &CancellationToken::new(), &mut |_| {}).await;
+    let error = result.expect_err("the plan is data and is re-checked");
+    assert!(
+        matches!(error, InstallError::PlanChanged { .. }),
+        "{error:?}"
+    );
+    assert!(server.lines().is_empty(), "no request was made");
+    assert!(fixture.versions().is_empty());
+    assert!(std::fs::symlink_metadata(fixture.link()).is_err());
+}
+
+#[tokio::test]
+async fn an_archive_plan_without_a_published_digest_is_refused_before_any_request() {
+    let fixture = BoxFixture::new();
+    let body = good_archive();
+    let server = serving(&body, Route::default()).await;
+    let planned = archive_plan(&fixture, &server, &body, &hex(&body));
+
+    // What comes back through the confirm request is data: no digest at all ...
+    let mut wire = serde_json::to_value(&planned).expect("a plan serialises");
+    wire["route"]["sha256"] = serde_json::Value::Null;
+    let plan: ToolPlan = serde_json::from_value(wire).expect("the plan deserialises");
+    assert!(matches!(
+        &plan.route,
+        ToolRoute::Archive { sha256: None, .. }
+    ));
+    refused_before_any_request(&fixture, &server, &plan).await;
+
+    // ... or a digest that is not 64 lowercase hex digits.
+    for digest in [
+        hex(&body).to_ascii_uppercase(),
+        "abc".to_owned(),
+        String::new(),
+    ] {
+        let plan = archive_plan(&fixture, &server, &body, &digest);
+        refused_before_any_request(&fixture, &server, &plan).await;
+    }
+}
+
+#[tokio::test]
+async fn an_archive_plan_whose_probe_names_another_tool_is_refused_before_any_request() {
+    let fixture = BoxFixture::new();
+    let body = good_archive();
+    let server = serving(&body, Route::default()).await;
+    let mut plan = archive_plan(&fixture, &server, &body, &hex(&body));
+    "othertool".clone_into(&mut plan.probe);
+
+    refused_before_any_request(&fixture, &server, &plan).await;
+}
+
+#[tokio::test]
+async fn an_archive_plan_whose_version_is_not_a_plain_version_is_refused_before_any_request() {
+    let fixture = BoxFixture::new();
+    let body = good_archive();
+    let server = serving(&body, Route::default()).await;
+    for version in ["-1.2.3", "1.2.3 beta", "1.2.3;x"] {
+        let mut plan = archive_plan(&fixture, &server, &body, &hex(&body));
+        if let ToolRoute::Archive {
+            version: planned, ..
+        } = &mut plan.route
+        {
+            version.clone_into(planned);
+        }
+        version.clone_into(&mut plan.latest);
+        refused_before_any_request(&fixture, &server, &plan).await;
+    }
 }
 
 // ---------------------------------------------------------------------------------------------

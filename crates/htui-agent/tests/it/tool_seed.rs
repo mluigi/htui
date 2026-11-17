@@ -315,7 +315,7 @@ fn an_asset_the_installer_cannot_unpack_is_refused() {
     // The two shapes the unpacker reads pass.
     for asset in ["x.tar.gz", "x.tgz", "x.zip"] {
         assert_eq!(
-            validate(&one("sample", archive_entry(asset, "x")), probe_seed()),
+            validate(&one("sample", archive_entry(asset, "git")), probe_seed()),
             Ok(()),
             "{asset}"
         );
@@ -333,11 +333,31 @@ fn a_cmd_that_climbs_out_is_refused() {
     }
     assert_eq!(
         validate(
-            &one("sample", archive_entry("x.tar.gz", "./bin/x")),
+            &one("sample", archive_entry("x.tar.gz", "./bin/git")),
             probe_seed()
         ),
         Ok(())
     );
+}
+
+#[test]
+fn a_cmd_whose_file_stem_the_probe_does_not_look_for_is_refused() {
+    // The link under `<root>/tools/bin` is named after the `cmd` file, and the box probe looks
+    // for the probe entry's names: a `cmd` called anything else is installed and never found.
+    for cmd in ["x", "bin/gitx", "git-cli.exe"] {
+        let error = refused(&one("sample", archive_entry("x.tar.gz", cmd)));
+        assert!(
+            error.contains("tools.sample") && error.contains(&format!("`{cmd}`")),
+            "{cmd}: {error}"
+        );
+    }
+    for cmd in ["git", "bin/git", "./bin/git", "git.exe"] {
+        assert_eq!(
+            validate(&one("sample", archive_entry("x.tar.gz", cmd)), probe_seed()),
+            Ok(()),
+            "{cmd}"
+        );
+    }
 }
 
 #[test]

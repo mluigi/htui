@@ -363,18 +363,31 @@ async fn a_manager_that_exits_non_zero_is_a_command_error_with_its_stderr_tail()
 
     let (result, _) = run(&fixture, &plan, &entry, &CancellationToken::new()).await;
 
-    let Err(InstallError::Command {
+    let Err(error) = result else {
+        panic!("a command error: {result:?}");
+    };
+    let InstallError::Command {
         argv,
         status,
         stderr_tail,
-    }) = result
+        timed_out,
+    } = &error
     else {
-        panic!("a command error: {result:?}");
+        panic!("a command error: {error:?}");
     };
-    assert_eq!(argv, planned_steps(&plan)[0]);
+    let (status, timed_out) = (*status, *timed_out);
+    assert_eq!(argv, &planned_steps(&plan)[0]);
     assert_eq!(status, Some(3));
+    assert!(!timed_out);
+    assert!(
+        error.to_string().ends_with("exited with status 3"),
+        "{error}"
+    );
     let expected: Vec<String> = (6..=25).map(|i| format!("line {i}")).collect();
-    assert_eq!(stderr_tail, expected, "the last twenty lines, oldest first");
+    assert_eq!(
+        stderr_tail, &expected,
+        "the last twenty lines, oldest first"
+    );
     assert!(manifest_absent(&fixture));
 }
 
@@ -562,16 +575,27 @@ async fn a_manager_past_the_command_timeout_is_killed_as_a_command_error() {
     .await;
 
     assert!(started.elapsed() < Duration::from_secs(20));
-    let Err(InstallError::Command {
+    let Err(error) = result else {
+        panic!("a command error: {result:?}");
+    };
+    let InstallError::Command {
         argv,
         status,
         stderr_tail,
-    }) = result
+        timed_out,
+    } = &error
     else {
-        panic!("a command error: {result:?}");
+        panic!("a command error: {error:?}");
     };
-    assert_eq!(argv, planned_steps(&plan)[0]);
+    let (status, timed_out) = (*status, *timed_out);
+    assert_eq!(argv, &planned_steps(&plan)[0]);
     assert_eq!(status, None);
+    assert!(timed_out, "the timeout is named as such");
+    let message = error.to_string();
+    assert!(
+        message.contains("timed out") && !message.contains("signal"),
+        "{message}"
+    );
     assert_eq!(stderr_tail.first().map(String::as_str), Some("starting"));
     assert!(
         stderr_tail
@@ -580,4 +604,126 @@ async fn a_manager_past_the_command_timeout_is_killed_as_a_command_error() {
         "{stderr_tail:?}"
     );
     assert!(manifest_absent(&fixture));
+}
+
+#[tokio::test]
+async fn a_manager_plan_whose_probe_names_another_tool_is_refused_before_anything_runs() {
+    let fixture = BoxFixture::new();
+    let uv = fixture.installing_manager("uv", &fixture.bin);
+    let mut plan = manager_plan(&uv, &uv_source());
+    "othertool".clone_into(&mut plan.probe);
+    let entry = entry(json!([uv_source()]));
+
+    let (result, _) = run(&fixture, &plan, &entry, &CancellationToken::new()).await;
+
+    let Err(InstallError::PlanChanged { what }) = result else {
+        panic!("refused: {result:?}");
+    };
+    assert!(what.contains("othertool"), "{what}");
+    assert!(!fixture.log.exists(), "nothing ran");
+    assert!(manifest_absent(&fixture));
+}
+
+#[tokio::test]
+async fn a_pinned_version_that_is_not_the_plans_latest_or_not_plain_is_refused() {
+    let fixture = BoxFixture::new();
+    let uv = fixture.installing_manager("uv", &fixture.bin);
+    let entry = entry(json!([uv_source()]));
+    let source: ToolSource = serde_json::from_value(uv_source()).expect("a source");
+
+    // The argv the seed would build for each tampered pin, so only the pin itself is wrong.
+    let tampered = |version: Option<&str>, latest: &str| {
+        let mut plan = manager_plan(&uv, &uv_source());
+        latest.clone_into(&mut plan.latest);
+        if let ToolRoute::Manager {
+            steps: planned,
+            version: pinned,
+            ..
+        } = &mut plan.route
+        {
+            *pinned = version.map(str::to_owned);
+            *planned = steps(&uv, &source, ToolAction::Install, version).expect("uv has steps");
+        }
+        plan
+    };
+    for plan in [
+        tampered(Some("9.9.9"), VERSION),
+        tampered(None, VERSION),
+        tampered(Some("1.2.3 --pre"), "1.2.3 --pre"),
+        tampered(Some("-1.2.3"), "-1.2.3"),
+    ] {
+        let (result, _) = run(&fixture, &plan, &entry, &CancellationToken::new()).await;
+        assert!(
+            matches!(result, Err(InstallError::PlanChanged { .. })),
+            "{plan:?}: {result:?}"
+        );
+    }
+    assert!(!fixture.log.exists(), "nothing ran");
+    assert!(manifest_absent(&fixture));
+}
+
+#[tokio::test]
+async fn a_manager_never_sees_htuis_own_secret_variables() {
+    let mut fixture = BoxFixture::new();
+    for key in htui_core::secret::HTUI_OWN_ENV {
+        fixture
+            .env
+            .vars
+            .insert(key.to_owned(), "not-for-the-manager".to_owned());
+    }
+    let dump = fixture.tmp.path().join("env.dump");
+    let tool = fixture.bin.join("faketool");
+    let body = format!(
+        "/usr/bin/env > '{dump}'\n/bin/sh -c 'printf \"#!/bin/sh\\necho \\\"faketool v{VERSION}\\\"\\n\" > \"$1\" && \
+         /bin/chmod 755 \"$1\"' sh '{tool}'\nexit 0",
+        dump = dump.display(),
+        tool = tool.display()
+    );
+    let uv = fixture.manager_in(&fixture.bin, "uv", &body);
+    let plan = manager_plan(&uv, &uv_source());
+    let entry = entry(json!([uv_source()]));
+
+    let (result, _) = run(&fixture, &plan, &entry, &CancellationToken::new()).await;
+
+    assert!(
+        matches!(result, Ok(ToolOutcome::Installed { .. })),
+        "{result:?}"
+    );
+    let seen = std::fs::read_to_string(&dump).expect("the manager dumped its environment");
+    assert!(seen.lines().any(|line| line.starts_with("PATH=")), "{seen}");
+    for key in htui_core::secret::HTUI_OWN_ENV {
+        assert!(
+            !seen
+                .lines()
+                .any(|line| line.starts_with(&format!("{key}="))),
+            "{key} reached the manager"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_manifest_that_cannot_be_written_still_answers_installed_with_the_probe() {
+    let fixture = BoxFixture::new();
+    // `<root>/tools/faketool` is a file, so `<root>/tools/faketool/manifest.json` cannot be made.
+    let parent = manifest_path(&fixture.root(), "faketool")
+        .parent()
+        .expect("the manifest has a parent")
+        .to_path_buf();
+    std::fs::create_dir_all(parent.parent().expect("the tools directory"))
+        .expect("the tools directory");
+    std::fs::write(&parent, b"in the way\n").expect("a file where the directory goes");
+    let uv = fixture.installing_manager("uv", &fixture.bin);
+    let plan = manager_plan(&uv, &uv_source());
+    let entry = entry(json!([uv_source()]));
+
+    let (result, _) = run(&fixture, &plan, &entry, &CancellationToken::new()).await;
+
+    let Ok(ToolOutcome::Installed { tool, probe, .. }) = result else {
+        panic!("the probe found the tool, so the install stands: {result:?}");
+    };
+    assert_eq!(tool.version, VERSION);
+    assert!(
+        probe.tools.contains(&tool),
+        "the caller still gets the probe"
+    );
 }

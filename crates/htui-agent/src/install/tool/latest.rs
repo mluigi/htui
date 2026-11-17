@@ -164,8 +164,10 @@ fn pypi_project(url: &str, body: &[u8]) -> Result<Latest, String> {
 }
 
 /// `version` when it is one plain word: ASCII letters, digits and `.+-_`, starting with a letter
-/// or a digit.
-fn plain_version(url: &str, version: &str) -> Result<String, String> {
+/// or a digit. `url` names where it was read, for the refusal.
+///
+/// The run applies it again to the plan it was handed (plan D10): the plan is data.
+pub(crate) fn plain_version(url: &str, version: &str) -> Result<String, String> {
     let plain = version
         .chars()
         .next()

@@ -88,7 +88,10 @@ pub async fn probe_box(
 /// Appends `dir` to `env`'s `PATH` through [`std::env::join_paths`], so the separator is the
 /// platform's (`;` on Windows). The variable keeps the spelling it already has (`Path` on Windows
 /// is the same variable); a `PATH` that does not join is left as it was.
-fn append_to_path(env: &mut ProbeEnv, dir: PathBuf) {
+///
+/// The tool pre-flight appends the same directory the same way, so it sees the box as this probe
+/// does (plan MOD-179 D5).
+pub(crate) fn append_to_path(env: &mut ProbeEnv, dir: PathBuf) {
     let name = env
         .vars
         .keys()

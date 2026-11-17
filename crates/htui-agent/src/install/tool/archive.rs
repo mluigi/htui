@@ -13,9 +13,10 @@ use std::path::{Component, Path, PathBuf};
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
 
+use super::latest::{is_sha256, plain_version};
 use super::{
     ARCHIVE_ROUTE, ToolInstallRecord, ToolJob, ToolManifest, ToolOutcome, ToolRoute, ToolSource,
-    bin_dir, layout, reprobe,
+    bin_dir, layout, recheck_probe, reprobe,
 };
 use crate::install::plan::cmd_relative;
 use crate::install::run::{
@@ -27,8 +28,10 @@ use crate::probe::install_root;
 /// Runs the plan's archive route.
 ///
 /// 1. The re-check (plan D10): the plan's root is this box's install root, its platform is the
-///    box's, the seed still lists an archive asset for that platform whose `cmd` is the plan's,
-///    and that `cmd`, the key and the version are each safe to join under the root.
+///    box's, its probe key is the seed entry's, the seed still lists an archive asset for that
+///    platform whose `cmd` is the plan's, the version is a plain version word, the published
+///    digest is there and is 64 lowercase hex digits, and the `cmd`, the key and the version are
+///    each safe to join under the root.
 /// 2. Steps 0–5 of the agent pipeline under `Layout::new(<root>/tools)`, a transport failure
 ///    being [`InstallError::Transport`].
 /// 3. `<root>/tools/bin/<cmd file>` pointed at `<key>/<version>/<cmd>` through a temporary name
@@ -70,7 +73,7 @@ pub(crate) async fn install(
     let key = plan.key.as_str();
 
     // 1. The re-check, before any request.
-    recheck(&job, root, cmd, version)?;
+    let sha256 = recheck(&job, root, cmd, version, sha256.as_deref())?;
     let cmd_path = cmd_relative(cmd).map_err(|error| InstallError::PlanChanged {
         what: error.to_string(),
     })?;
@@ -90,7 +93,7 @@ pub(crate) async fn install(
         version,
         url,
         content_length: *content_length,
-        sha256: sha256.as_deref(),
+        sha256: Some(sha256),
         format: *format,
         cmd,
         platform: &plan.platform,
@@ -182,9 +185,30 @@ pub(crate) async fn install(
 }
 
 /// Plan D10 for the archive route: what the plan names is what the seed and the box still say.
-fn recheck(job: &ToolJob<'_>, root: &Path, cmd: &str, version: &str) -> Result<(), InstallError> {
+/// Answers the published digest, which the route verifies the download against.
+fn recheck<'p>(
+    job: &ToolJob<'_>,
+    root: &Path,
+    cmd: &str,
+    version: &str,
+    sha256: Option<&'p str>,
+) -> Result<&'p str, InstallError> {
     let changed = |what: String| Err(InstallError::PlanChanged { what });
     let plan = job.plan;
+    recheck_probe(job)?;
+    // The pre-flight refuses an asset without a published digest (plan D9); a plan that arrives
+    // without one, or with one the checksums file could not have given, is not what `y` read.
+    let Some(sha256) = sha256.filter(|digest| {
+        is_sha256(digest) && !digest.bytes().any(|byte| byte.is_ascii_uppercase())
+    }) else {
+        return changed(format!(
+            "the plan for `{}` carries no published sha256 to verify the download against",
+            plan.key
+        ));
+    };
+    if let Err(what) = plain_version("the plan", version) {
+        return changed(what);
+    }
     match install_root(job.env) {
         Some(now) if now == root => {}
         Some(now) => {
@@ -219,7 +243,7 @@ fn recheck(job: &ToolJob<'_>, root: &Path, cmd: &str, version: &str) -> Result<(
             return changed(format!("the {what} `{name}` is not one directory name"));
         }
     }
-    Ok(())
+    Ok(sha256)
 }
 
 /// Whether `name` joins under a directory as exactly one ordinary component.

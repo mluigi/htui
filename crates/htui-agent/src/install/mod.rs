@@ -536,6 +536,17 @@ pub enum PlanError {
         /// The checksums file's name or URL.
         checksums: String,
     },
+    /// The release's checksums file could not be downloaded (plan MOD-179 D9): refused, because
+    /// without it the download cannot be verified.
+    #[error(
+        "the checksums file {url} cannot be read: {message}; not installing an unverified download"
+    )]
+    ChecksumsUnread {
+        /// Where the checksums file is.
+        url: String,
+        /// What the transport said.
+        message: String,
+    },
 }
 
 /// Why the pipeline stopped short of the probe.
@@ -596,14 +607,16 @@ pub enum InstallError {
     #[error(transparent)]
     Driver(#[from] DriverError),
     /// A package manager's command failed (plan MOD-179).
-    #[error("`{}` {}", .argv.join(" "), exit_words(*.status))]
+    #[error("`{}` {}", .argv.join(" "), exit_words(*.status, *.timed_out))]
     Command {
         /// The command line, exactly as it was run.
         argv: Vec<String>,
-        /// The exit code; `None` when a signal ended it.
+        /// The exit code; `None` when a signal ended it, or htui did on a timeout.
         status: Option<i32>,
         /// The last lines of its stderr.
         stderr_tail: Vec<String>,
+        /// It outlived the command timeout and htui killed it.
+        timed_out: bool,
     },
     /// The transport failed on a route that has no manual steps to offer (plan MOD-179).
     #[error("{message}")]
@@ -620,8 +633,9 @@ pub enum InstallError {
 }
 
 /// The tail of [`InstallError::Command`]'s sentence.
-fn exit_words(status: Option<i32>) -> String {
+fn exit_words(status: Option<i32>, timed_out: bool) -> String {
     match status {
+        _ if timed_out => "timed out and was killed".to_owned(),
         Some(code) => format!("exited with status {code}"),
         None => "was ended by a signal".to_owned(),
     }

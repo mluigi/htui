@@ -16,6 +16,7 @@ use super::{
     ARCHIVE_ROUTE, ArchiveAsset, Manager, ToolAction, ToolEntry, ToolInstallRecord, ToolManifest,
     ToolPlan, ToolRoute, ToolSource, bin_dir, layout, manifest_path, steps,
 };
+use crate::box_probe::append_to_path;
 use crate::box_probe::spec::EffectiveSpec;
 use crate::install::plan::{available_space, cmd_relative, human_bytes};
 use crate::install::{ArchiveFormat, Installer, PlanError};
@@ -48,13 +49,17 @@ pub struct ToolPlanRequest<'a> {
 /// 4. The latest read ([`PlanError::LatestUnknown`], plan D8).
 /// 5. The action (plan D7): absent is an install; present at the latest is
 ///    [`PlanError::Current`]; present, older and recorded is an update through the **recorded**
-///    route; present and unrecorded is [`PlanError::NotOurs`].
+///    route; present and unrecorded is [`PlanError::NotOurs`]. A tool the probe found somewhere
+///    other than htui's own link in `<root>/tools/bin` (a copy earlier on `PATH` shadows it) is
+///    judged by the archive version htui recorded, so a user's older copy does not make htui
+///    offer an update of its current one forever.
 /// 6. The route: an install takes the first source whose manager is on the box, else an archive
 ///    with an asset for this platform, else [`PlanError::NoRoute`] naming the managers that would
 ///    serve.
 /// 7. An archive route: the asset's URL in the release ([`PlanError::NoAsset`]), a version
-///    directory that outranks the latest ([`PlanError::Outranked`]), the checksums file's digest
-///    for the asset ([`PlanError::NoDigest`], plan D9), the `HEAD`, and the disk at
+///    directory that outranks the latest ([`PlanError::Outranked`]), the checksums file
+///    ([`PlanError::ChecksumsUnread`]) and its digest for the asset ([`PlanError::NoDigest`],
+///    plan D9), the `HEAD`, and the disk at
 ///    `max(headroom_factor, disk_factor)` ([`PlanError::Disk`]). A manager route: [`steps`] with
 ///    the resolved program.
 ///
@@ -104,10 +109,17 @@ pub async fn plan(installer: &Installer, req: ToolPlanRequest<'_>) -> Result<Too
         })?;
 
     // 5. The action.
+    let shadowed = match (&installed, htui_link(entry, &env.platform, &root)) {
+        (Some(found), Some(link)) => {
+            found.path != link && tokio::fs::symlink_metadata(&link).await.is_ok()
+        }
+        _ => false,
+    };
     let action = decide(
         key,
         installed.as_ref(),
         manifest.installed.as_ref(),
+        shadowed,
         &latest.version,
     )?;
 
@@ -173,28 +185,7 @@ struct Installed {
 /// appended, so a copy the user installed earlier on `PATH` still wins.
 fn with_tools_bin(env: &ProbeEnv, root: &Path) -> ProbeEnv {
     let mut env = env.clone();
-    let name = env
-        .vars
-        .keys()
-        .find(|name| {
-            if cfg!(windows) {
-                name.eq_ignore_ascii_case("PATH")
-            } else {
-                name.as_str() == "PATH"
-            }
-        })
-        .cloned()
-        .unwrap_or_else(|| "PATH".to_owned());
-    let mut dirs: Vec<PathBuf> = env
-        .vars
-        .get(&name)
-        .filter(|value| !value.is_empty())
-        .map(|value| std::env::split_paths(value).collect())
-        .unwrap_or_default();
-    dirs.push(bin_dir(root));
-    if let Ok(joined) = std::env::join_paths(dirs) {
-        env.vars.insert(name, joined.to_string_lossy().into_owned());
-    }
+    append_to_path(&mut env, bin_dir(root));
     env
 }
 
@@ -275,16 +266,40 @@ async fn resolve_managers(
     found
 }
 
-/// Plan D7's action, or the refusal that replaces it.
+/// `<root>/tools/bin/<cmd file>`: the link the archive route makes for this platform's asset,
+/// when the entry has one.
+fn htui_link(entry: &ToolEntry, platform: &str, root: &Path) -> Option<PathBuf> {
+    entry.sources.iter().find_map(|source| match source {
+        ToolSource::Archive { assets, .. } => {
+            let cmd = cmd_relative(&assets.get(platform)?.cmd).ok()?;
+            Some(bin_dir(root).join(cmd.file_name()?))
+        }
+        _ => None,
+    })
+}
+
+/// Plan D7's action, or the refusal that replaces it. `shadowed`: the probe found a file other
+/// than htui's link, which exists.
 fn decide(
     key: &str,
     installed: Option<&Installed>,
     recorded: Option<&ToolInstallRecord>,
+    shadowed: bool,
     latest: &str,
 ) -> Result<ToolAction, PlanError> {
     let Some(found) = installed else {
         return Ok(ToolAction::Install);
     };
+    // The copy the probe found is not htui's: htui's own install is the one its record describes.
+    if shadowed
+        && let Some(record) = recorded.filter(|record| record.route == ARCHIVE_ROUTE)
+        && !older(&record.version, latest)
+    {
+        return Err(PlanError::Current {
+            key: key.to_owned(),
+            version: record.version.clone(),
+        });
+    }
     // A presence-only probe captures no version; the record says which one htui put there.
     let version = found
         .version
@@ -523,8 +538,8 @@ async fn archive_route(
         .http()
         .get_small(&checksums_url, None)
         .await
-        .map_err(|error| PlanError::LatestUnknown {
-            key: key.to_owned(),
+        .map_err(|error| PlanError::ChecksumsUnread {
+            url: checksums_url.clone(),
             message: error.message,
         })?;
     let sha256 =

@@ -300,12 +300,12 @@ fn check_entry(key: &str, entry: &ToolEntry, probe: &Spec) -> Result<(), String>
         ));
     }
     let at = format!("tools.{key}");
-    if !matches!(probe.tools.get(&entry.probe), Some(ToolProbe::Path { .. })) {
+    let Some(ToolProbe::Path { names, .. }) = probe.tools.get(&entry.probe) else {
         return Err(format!(
             "{at}.probe: `{}` is not a path tool of the box probe spec",
             entry.probe
         ));
-    }
+    };
     match &entry.latest {
         LatestRead::GithubRelease { repo } => repository(&format!("{at}.latest.repo"), repo)?,
         LatestRead::Pypi { package } => coordinate(&format!("{at}.latest.package"), package)?,
@@ -314,13 +314,18 @@ fn check_entry(key: &str, entry: &ToolEntry, probe: &Spec) -> Result<(), String>
         return Err(format!("{at}.sources: the tool lists no source"));
     }
     for source in &entry.sources {
-        check_source(&at, entry, source)?;
+        check_source(&at, entry, names, source)?;
     }
     Ok(())
 }
 
-/// One source's fields.
-fn check_source(at: &str, entry: &ToolEntry, source: &ToolSource) -> Result<(), String> {
+/// One source's fields. `names` are the file names the entry's probe looks for.
+fn check_source(
+    at: &str,
+    entry: &ToolEntry,
+    names: &[String],
+    source: &ToolSource,
+) -> Result<(), String> {
     let at = format!("{at}.sources.{}", source_kind(source));
     match source {
         ToolSource::Archive {
@@ -346,10 +351,24 @@ fn check_source(at: &str, entry: &ToolEntry, source: &ToolSource) -> Result<(), 
                         asset.asset
                     ));
                 }
-                if cmd_relative(&asset.cmd).is_err() {
+                let Ok(cmd) = cmd_relative(&asset.cmd) else {
                     return Err(format!(
                         "{here}.cmd: `{}` is not a relative path inside the archive",
                         asset.cmd
+                    ));
+                };
+                // The link in `<root>/tools/bin` is named after the file, and the box probe
+                // looks for the probe's names: any other name installs a tool nothing finds.
+                let probed = [cmd.file_name(), cmd.file_stem()]
+                    .into_iter()
+                    .flatten()
+                    .any(|file| names.iter().any(|name| file == name.as_str()));
+                if !probed {
+                    return Err(format!(
+                        "{here}.cmd: `{}` is not named as `{}` looks for it ({})",
+                        asset.cmd,
+                        entry.probe,
+                        names.join(", ")
                     ));
                 }
             }

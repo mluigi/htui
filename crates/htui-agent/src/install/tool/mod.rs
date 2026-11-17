@@ -11,7 +11,7 @@
 //! - a release **archive** under `<root>/tools/`, through the agent pipeline's fetch, verify,
 //!   unpack and promote steps, linked from `<root>/tools/bin` (plan D5).
 //!
-//! Either way the verdict is the box probe's (`R-AGT-6`, plan D4): [`reprobe`] runs the whole
+//! Either way the verdict is the box probe's (`R-AGT-6`, plan D4): `reprobe` runs the whole
 //! box probe under the box's effective spec, and the outcome carries the [`BoxProbe`] for the
 //! caller to record. The installer never sets a status.
 //!
@@ -257,7 +257,9 @@ pub struct ToolManifest {
 pub struct ToolInstallRecord {
     /// [`ARCHIVE_ROUTE`] or the manager's name ([`ToolSource::route_name`]).
     pub route: String,
-    /// The version the box probe reported after it.
+    /// The version htui installed: on the archive route the release's, whatever a copy earlier
+    /// on `PATH` reports; on a manager route the one the box probe reported after it (the
+    /// manager, not the plan, chooses what it installs), the plan's latest when it reported none.
     pub version: String,
     /// The archive route's download record.
     pub record: Option<InstallRecord>,
@@ -290,9 +292,9 @@ impl ToolManifest {
 /// The whole box probe under the job's spec, and the tool's row in it when the probe found it
 /// (plan D4).
 ///
-/// Public so both routes and their tests share one definition of "found": the row named by the
-/// plan's probe key.
-pub async fn reprobe(job: &ToolJob<'_>) -> (BoxProbe, Option<ProbedTool>) {
+/// Both routes share this one definition of "found": the row named by the seed entry's probe key,
+/// never the plan's (the plan is data, hazard H-16; [`recheck_probe`] refuses one that differs).
+pub(crate) async fn reprobe(job: &ToolJob<'_>) -> (BoxProbe, Option<ProbedTool>) {
     let probe = probe_box(
         job.box_id,
         job.env,
@@ -305,9 +307,23 @@ pub async fn reprobe(job: &ToolJob<'_>) -> (BoxProbe, Option<ProbedTool>) {
     let tool = probe
         .tools
         .iter()
-        .find(|tool| tool.name == job.plan.probe)
+        .find(|tool| tool.name == job.entry.probe)
         .cloned();
     (probe, tool)
+}
+
+/// Plan D10 for both routes: the probe key `y` saw is the one the seed entry names now.
+pub(crate) fn recheck_probe(job: &ToolJob<'_>) -> Result<(), InstallError> {
+    if job.plan.probe == job.entry.probe {
+        Ok(())
+    } else {
+        Err(InstallError::PlanChanged {
+            what: format!(
+                "the plan judges `{}` by the probe `{}` and the seed by `{}`",
+                job.plan.key, job.plan.probe, job.entry.probe
+            ),
+        })
+    }
 }
 
 /// Executes the plan `y` accepted, on the route it names.
