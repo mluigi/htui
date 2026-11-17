@@ -41,7 +41,7 @@ default for each one. The options stay here for the record.
    Templates). Options: `O` ("run **o**n…", beside `o` open output), `D` (dispatch). **Recommended: `O`**, act
    `RunsStartOn`, name `backlog.runs.start_run_on`, label `run on box`.
 4. **What a picked run's refusal writes** (T2, P8). Today every start refusal except a retired target writes a note
-   on the item and blocks it (`engine.rs:1765` `refuse_target`, `:1684` `refuse_missing_tags`, `:1665`
+   on the item and blocks it (`engine.rs:1765` `refuse_target`, `:1684` `refuse_missing_tags`, `:1666`
    `refuse_rung_four`). Options:
    - (a) a refusal of a run started from the picker writes nothing: the choice is for this run only (D2), and the
      sentence is on the status line at once;
@@ -136,8 +136,8 @@ Every brief carries this section.
     never this box's clock (the PRD's skew risk).
   - `boxes` holds this user's **machine** boxes (containers are left out), ordered by hostname bytes, then id.
   - `executor` is `Executor::of(&row.settings)` (`box_.rs` I-1 reading).
-  - `missing` is the item's `required_tags` that the box has neither probed nor declared, in `required_tags` order:
-    the same rule as `missing_tags(item, box)`.
+  - `missing` is the item's `required_tags` that the box has neither probed nor declared, sorted by bytes and
+    deduplicated: the same rule as `missing_tags(item, box)` (`mem.rs:7274-7287` `State::missing_for`).
   - An unknown item is `NotFound { entity: "item" }`.
 - **P5 — run-start rules for a `local` target on another box** (T2, `htui-core` `model/target.rs`).
   - `run_start_refusal`: the `BoundElsewhere` check is skipped when `target.kind == Local`, and stays for every other
@@ -181,7 +181,7 @@ Every brief carries this section.
     `claim`.
   - `htui-worker` `runtime.rs` `start_run` gets the same rule: the run row is read before the claim, as it already is
     for `queued_at`, and a run whose driver is not `kit.box_id` answers that outcome, as the `Tails::HandBack` branch
-    does (`:3065-3074`).
+    does (`:3068-3078`).
   - Nothing is queued for a retry here (`ctx.shared.queue`), and `claim_queued` never sees it: `queued_runs_on_box`
     keys on the driver (`pg/read.rs` `queued_runs_on_box`).
 - **P10 — auto mode (D3)** (T3). No runner change.
@@ -205,7 +205,7 @@ Every brief carries this section.
     in `views.rs`'s every-stack list and in `stack.rs`'s declared list (`"in the run-on picker"`, appended).
   - **Reading the choices.** `StoreRequest::RunOnChoices { item }` is answered by `StoreReply::RunOnChoices { item,
     choices: Box<BoxChoices> }`, served through `Backend::writer()`. Offline it is `Unreachable(DATABASE_UNREACHABLE)`,
-    as `box_settings::serve` is (`box_settings.rs:119`).
+    as `box_settings::serve` is (`box_settings.rs:121-124`).
   - **The press.** `O` reads `actions.run` (the `R` verdict, `start_enabled`): `Err` goes to the status line, and
     `Ok` sends `RunOnChoices` and enters `Mode::RunOn(RunOnStage::Loading { offer: None })`.
   - **The modal**, titled `Run on`, one row per box: `<hostname>` (`· this box` on this box), `<executor>`,
@@ -231,7 +231,7 @@ Every brief carries this section.
 - **P13 — the box is named where the person looks**.
   - **T4: `target_line`** (`runs.rs:1595`). A `Picked` run reads `runs on {name} · picked for this run`, and every
     other source keeps `from {source}`. The run grid's box column already shows the target box's hostname while
-    nothing executes (`RunSummary.box_hostname`, `run.rs:2015-2017`).
+    nothing executes (`RunSummary.box_hostname`, `run.rs:2020-2022`).
   - **T3: the queue overlay.** No change: `EntryState::Elsewhere` already reads `queued for <driver hostname>`
     (`queue.rs:620-629`), and the driver of a run queued for B is B. T3 pins it.
 
@@ -248,9 +248,9 @@ Every brief carries this section.
 | Second machine in Memory | `mem.rs:19000` `demo_with_foreign_and_second_box`; `htui-worker/tests/it/landing.rs:99` | `data.boxes.push(..)`, `MemStore::from_demo` |
 | Second machine on Postgres | `htui-store/tests/it/pg_criteria.rs:6693` `second_box`; `htui/tests/it/worker_pg.rs:816` `another_box` | a second `PgStore` client registered as another box |
 | Engine target tests | `engine.rs:20599` `a_local_run_names_no_driver`, `:20622` `enqueue_on_a_child_box_target_names_this_box_the_driver`, `:21018` `a_retired_target_refusal_neither_blocks_nor_notes` | `harness_engine!`, `recorded_target` |
-| Worker hand-back | `runtime.rs:3065-3074` (`Tails::HandBack` answers `Started { Queued }`); `htui/src/run_worker.rs:3489` `on_a_worker_box_start_run_only_queues` | |
+| Worker hand-back | `runtime.rs:3068-3078` (`Tails::HandBack` answers `Started { Queued }`); `htui/src/run_worker.rs:3489` `on_a_worker_box_start_run_only_queues` | |
 | A chooser of targets | `workspace_setup.rs:664` `target_choices`; `keys/views.rs:1348` `WORKSPACES_PICK`; `tests/it/workspaces_manage.rs:588` (snapshot `target_picker_100`) | `j`/`k`, `y`, `n`/`Esc` |
-| Writer-gated read | `box_settings.rs:119` `serve` (`DATABASE_UNREACHABLE` offline) | |
+| Writer-gated read | `box_settings.rs:121-124` `serve` (`DATABASE_UNREACHABLE` offline) | |
 | Key row, label in a sentence | `catalogue.rs:2147-2161`; `runs.rs:166` `no_runs_next` | |
 | A reply chained on `Done` | `runs.rs:817` `on_orch` (close-out `InFlight` → `Browse`) | |
 | Failed request routing | `runs.rs:2374` (`Failed { request, .. } if ORCH_NAMES.contains(request)`) | |
@@ -281,6 +281,8 @@ Every brief carries this section.
   - `crates/htui-store/tests/it/migrations.rs`: the pins above and `migration_0046_lets_each_box_hold_one_local_target`;
   - `crates/htui-store/tests/it/connect.rs`: the pins above;
   - `crates/htui-store/tests/it/pg_conformance.rs`: `EXPECTED_CASES` 397, plus its tally comment and message;
+  - `crates/htui-core/tests/it/mem_store.rs`: the second `CASES.len()` pin, 395 → 397 (`:65`), and its tally message
+    (fact-check: `demo_store_loads_the_fixture` fails at 397 otherwise);
   - `crates/htui-store/tests/it/pg_criteria.rs`: `box_target_and_box_choices_see_another_machine` (with `second_box`);
   - `crates/htui-agent/src/conformance.rs`: `UsageSpy` delegates both (`impl` at `:795`);
   - `crates/htui-agent/tests/it/recorder.rs`: `SpyStore`, both arms (`impl` at `:484`, as its `boxes` at `:553`).
@@ -323,7 +325,7 @@ Every brief carries this section.
     - `run_start_refusal`, `driver_of`, `TargetRefusal::{UnknownExecutor, NoCheckout}` and the `BoundElsewhere`
       sentence (P5);
     - tests `run_start_refusal_follows_its_order` (`:902`), `refusal_sentences_are_pinned` (`:1056`) and
-      `driver_of_names_here_only_for_work_elsewhere` (`:1127`);
+      `driver_of_names_here_only_for_work_elsewhere` (`:1131`);
   - `crates/htui-core/src/model/overlap.rs`: `missing_tags_in` (P5), beside `missing_tags_failure` (`:201`), with its
     round-trip test;
   - `crates/htui-core/src/model/mod.rs`: export `missing_tags_in`;
@@ -396,7 +398,7 @@ Every brief carries this section.
 - **Files**:
   - `crates/htui/tests/it/worker_pg.rs`: `a_run_sent_to_another_box_is_walked_there_by_its_worker`;
   - `crates/htui-worker/tests/it/auto_queue.rs`: the D3 cases;
-  - `crates/htui/src/queue_overview.rs`: one test (fixture pattern of `twelve_states`, `:411`);
+  - `crates/htui/src/queue_overview.rs`: one test (fixture pattern of `twelve_states`, `:400`);
   - `docs/htui-worker.md`:
     - `:85-88`, "No remote targeting until MOD-43", is replaced by what M1 does: `O` and a cascaded `local` target
       on another box, the refusals, and that liveness comes in M3;
@@ -436,7 +438,9 @@ Every brief carries this section.
     - `RUNS_BROWSE` gains the act after `RunsStartRun` (`:1071`);
     - `RUNS_PICK`, added to the every-stack list (`:1643`);
     - assertions `resolve(RUNS_BROWSE, "O")` and `resolve(RUNS_PICK, "y"/"j"/"esc")` beside `:2044`;
-  - `crates/htui/src/keys/stack.rs`: the declared list (append after the last entry) and its test (`:523`);
+    - the view-led stack count `assert_eq!(views.len(), 107)` (`:2482`) becomes 108, with its tally comment;
+  - `crates/htui/src/keys/stack.rs`: the declared list (append after the last entry) and its test (`:523`):
+    `DECLARED.len()` 114 → 115 (`:508`) and a `DECLARED[114]` assertion for the new phrase;
   - `crates/htui/src/store_worker.rs`: `StoreRequest::RunOnChoices`, its `name()` (`"run_on_choices"`) and the
     `try_serve` routing; `StoreReply::RunOnChoices`;
   - `crates/htui/src/box_settings.rs`: serves `RunOnChoices` beside `Boxes`;
@@ -449,8 +453,10 @@ Every brief carries this section.
     - `target_line` (P13);
   - `crates/htui/src/ui/tabs/backlog/detail/runs/run_on.rs` (new): P11's stage, rows, `seen_ago`, render;
   - `crates/htui/src/ui/tabs/backlog/detail/snapshots/` (new snapshots);
-  - `docs/htui-keys.md`: `[backlog.runs]` gains `start_run_on = ["O"]  # run on box` after `start_run`, byte for byte
-    as `--print-keys` prints it;
+  - `docs/htui-keys.md`: `[backlog.runs]` gains `start_run_on = ["O"]       # run on box` after `start_run`, byte for
+    byte as `--print-keys` prints it. `keys/print.rs:64-80` pads each section's names to its longest, so
+    `start_run_on` (12) widens the name column by one and every one of the section's 22 existing lines (`:286-307`)
+    re-pads too;
   - `crates/htui/tests/it/backlog_keys.rs`: the `Runs:` line (`:113`);
   - `README.md`: the Runs key table (`:333`) gains an `O` row.
 - **Exhaustive matches the new mode reaches** (owned here): `action`'s mode guard, `modal_key`, `stack`, `question`,
@@ -571,22 +577,22 @@ bash scripts/gate.sh   # main thread, once for the lane
 | `WriteStore` implementors: `MemStore`, `PgStore`, `Writer`, `UsageSpy`, `SpyStore` | TRUE | `mem.rs:12864`; `pg/write.rs:3117`; `writer.rs:401`; `htui-agent/src/conformance.rs:795`; `htui-agent/tests/it/recorder.rs:484` |
 | This box can read B's checkouts | TRUE | `WorkerStore::repo_box_paths(repo)` answers every box's rows (`pg/read.rs:3640-3657`, `WHERE repo_id = $1`); `WorkerHost::repo_paths(box_id)` (`pg/read.rs:2731`) |
 | On B a repo with no checkout fails isolation | TRUE | `runtime.rs:1025-1056` `repo_map` leaves it out; `isolate/real.rs:43` `no checkout for this repo on this box` |
-| `queued_runs_on_box` and `claim_run` key on the driver; slots on `executing_box_id` | TRUE | `pg/read.rs:2984-3002` `COALESCE(executing_box_id, target_box_id)`; `mem.rs:7573` `claimed.driver() != box_id`, `:7618-7625` |
+| `queued_runs_on_box` and `claim_run` key on the driver; slots on `executing_box_id` | TRUE | `pg/read.rs:2984-3002` `COALESCE(executing_box_id, target_box_id)`; `mem.rs:7571` `claimed.driver() != box_id`, `:7618-7625` |
 | `Run::driver()` exists | TRUE | `run.rs:345-351` |
-| `start_run` = `enqueue` then `claim`; the claim on a non-driver is `NotClaimable` → `ClaimRefused` | TRUE | `engine.rs:1581-1590`, `:1611-1649`; `mem.rs:7573-7575` |
-| The worker runtime's `start_run` re-queues a `ClaimRefused` for retry | TRUE | `runtime.rs:3098-3104` (`ctx.shared.queue`); so P9 hands back before the claim |
+| `start_run` = `enqueue` then `claim`; the claim on a non-driver is `NotClaimable` → `ClaimRefused` | TRUE | `engine.rs:1581-1590`, `:1611-1649`; `mem.rs:7571-7573` |
+| The worker runtime's `start_run` re-queues a `ClaimRefused` for retry | TRUE | `runtime.rs:3102-3108` (`ctx.shared.queue`); so P9 hands back before the claim |
 | `enqueue` callers keep their signature by adding `enqueue_on` | TRUE | callers: `start_run`, `runtime.rs:3059`, `fake.rs:3224`, `conformance.rs:465` `enqueue_fake`, engine tests |
 | 101 `StartRun {` matches in 16 files: 95 literals, 2 full destructures, 3 rest patterns, 1 declaration | TRUE | script over `git ls-files '*.rs'`; destructures `engine.rs:1363`, `runtime.rs:2960`; rest `runtime.rs:1242`, `:2994`, `views.rs:77` |
-| `Command` derives no `Serialize` | TRUE | `command.rs:57` `#[derive(Debug, Clone, PartialEq, Eq)]` |
+| `Command` derives no `Serialize` | TRUE | `command.rs:56` `#[derive(Debug, Clone, PartialEq, Eq)]` |
 | `ORCH_NAMES[0] = "start_run"`; the Runs pane routes `Failed` by request name | TRUE | `views.rs:38-51`; `runs.rs:2374` |
 | `StoreReply::Failed { request, message }` | TRUE | `store_worker.rs:2444-2449` |
 | `EngineError::MissingTags` reads `item {item}: missing tags: …` | TRUE | `command.rs:468`; `overlap.rs:201` |
 | Unblock of a blocked item with no live run reopens it | TRUE | `command.rs:349-351` `UnblockCase::Reopen` |
-| Admission counts this box's running and queued runs only; `admitted` caps every admission per sweep | TRUE | `runtime.rs:2508-2515` (`free_slots`), `:2624-2633` |
+| Admission counts this box's running and queued runs only; `admitted` caps every admission per sweep | TRUE | `runtime.rs:2494-2497` (`free_slots`), `:2627-2637` |
 | A batch closes only when no run with its `batch_id` is live, on any box | TRUE | `pg/write.rs:15119-15125` |
 | `ready_items` filters by this box's tags; an entry missing a tag waits unblocked | TRUE | `pg/read.rs` `ready_items` doc; `auto_queue.rs:883` |
-| `EntryState::Elsewhere` names the driver's hostname: `queued for <host>` | TRUE | `queue.rs:352-361`, `:620-629` |
-| `RunSummary.box_hostname` is the target box's while nothing executes | TRUE | `run.rs:2015-2017` |
+| `EntryState::Elsewhere` names the driver's hostname: `queued for <host>` | TRUE | `htui-core/src/model/queue.rs:352-361`, `:620-629` |
+| `RunSummary.box_hostname` is the target box's while nothing executes | TRUE | `run.rs:2020-2022` |
 | `target_line` hides only the built-in local default; reads `runs on {name} · from {source}` | TRUE | `runs.rs:1595-1609` |
 | `R` sends `StartRun` from `RunsTab::action` | TRUE | `runs.rs:986-993` |
 | `O` is unbound in every catalogue row; `D` only in Skills › Templates | TRUE | the 258 `row(` calls parsed (`catalogue.rs`); `TemplatesDiffDefault` `"D"` |
@@ -594,8 +600,55 @@ bash scripts/gate.sh   # main thread, once for the lane
 | `RUNS_BROWSE` view layer lists `RunsStartRun` after `RunsCollect`; every-stack list; `WORKSPACES_PICK` shape | TRUE | `keys/views.rs:1052-1084`, `:1643`, `:1348-1349`; `stack.rs:395` |
 | Keys reference and help pins | TRUE | `docs/htui-keys.md:299`; `tests/it/backlog_keys.rs:113`; `README.md:333` |
 | `Executor::of` fails closed to `Other` | TRUE | `box_.rs:228-235` |
-| A writer-gated read answers `DATABASE_UNREACHABLE` offline | TRUE | `box_settings.rs:119-124` |
+| A writer-gated read answers `DATABASE_UNREACHABLE` offline | TRUE | `box_settings.rs:121-124` |
 | The Workspaces target chooser lists every live target | TRUE | `workspace_setup.rs:664-700` |
 | `worker::run` takes the store whose box it works for; `another_box` registers a second box | TRUE | `worker_pg.rs:439-456`, `:816-829` |
 | `docs/htui-worker.md` MOD-43 text | TRUE | `:85-88` bullet, `:136` `R` row, `:171` |
 | CONCEPTS invariants touched | TRUE (none moves) | `CONCEPTS.md:64-71` "Runs go where you say" and "Routing" still hold; the picker is a run-start choice, not a cascade level |
+
+### Fact-check (2026-11-17, independent)
+
+Each claim re-read against `HEAD` (`bbd73925`). The rows above were re-verified too; drifted line numbers in them
+were corrected in place (`mem.rs:7571`, `runtime.rs:3102-3108`, `:2494-2497`, `:2627-2637`, `command.rs:56`,
+`run.rs:2020-2022`, `box_settings.rs:121-124`).
+
+| Claim | Verdict | Evidence |
+|---|---|---|
+| `0040`: `chk_target_local_shape` keeps `box_id` NULL on `local`; `uq_target_one_local` on `(kind)`; `chk_run_target_source` six values; nothing in `0041`-`0045` alters them | TRUE | `0040_execution_targets.sql:38-39`, `:41`, `:64-65`; only `0045`'s header and body read, no `target` DDL after `0040` |
+| P1's DDL and P2's `ON CONFLICT (box_id) WHERE kind = 'local' DO NOTHING` work on PG 18; second unbound `local` is `23505` on `uq_target_local_box` | TRUE | probe on a scratch DB (`localhost:5439`, PG 18.7): index created, second bound insert `INSERT 0 0`, unbound duplicate `23505 … Key (box_id)=(null)` |
+| P2 "two first asks race to one row" under `FOR SHARE` | TRUE (sequential race) | probe: a second txn's insert waits on the first's uncommitted row and answers `INSERT 0 0`. Only two inserts that both pass the arbiter pre-check before either writes can still hit `uq_target_name` (`23505`, non-arbiter index); `FOR UPDATE` on the box row would close that window |
+| Latest migration `0045` → new `0046`; cache migration latest `0014`, no cache migration needed | TRUE | `git ls-files crates/htui-store/migrations`; `cache_migrations/0014_execution_targets.sql` (no CHECKs, `target` full replace); `PgStore::schema_version()` = max embedded (`pg/mod.rs:761-763`) |
+| Migration pins: `migrations.rs` ×7, `connect.rs` ×3; none in other crates | TRUE | `migrations.rs:152`, `:174`, `:4621-4622`, `:4722-4723`, `:4731-4732`, `:4754-4755`, `:4906-4907`; `connect.rs:140-141`, `:155-157`, `:241-243`; no other `Pending(45)`/forty-five |
+| `TABLES` (`migrations.rs:43`), `MIRRORED_TABLES` (`cache/mod.rs:59`, 25) and `it__connection__confirm` stay | TRUE | no new table; the snapshot names "25 mirrored tables" only |
+| Store `CASES` 395 → 397: one pin (`pg_conformance.rs:93`) | FALSE → amended | `CASES` has 395 entries (`conformance.rs:163-600`), pinned twice: `pg_conformance.rs:93` **and** `htui-core/tests/it/mem_store.rs:65`; T1's file list gains the second |
+| `run_case<S: WriteStore>`; conformance can only reach this box and its children | TRUE | `conformance.rs:617`; `WriteStore` has no box registration (`traits.rs` methods), the demo has one machine (`fixtures.rs:52`) |
+| Orch `CASES` 288 stays | TRUE | `htui-orch/src/conformance.rs:20780-20782` |
+| `WorkerStore` implementors: `MemStore`, `PgStore`, `Writer` only; `WriteStore` adds `UsageSpy`, `SpyStore` only | TRUE | `git grep 'WorkerStore for\|WriteStore for'`: `store/worker.rs:916`, `htui-store/src/worker.rs:123`, `:804`, `mem.rs:12864`, `pg/write.rs:3117`, `writer.rs:401`, `htui-agent/src/conformance.rs:795`, `recorder.rs:484`; `htui-worker` `Failing` is a `WorkerHost` |
+| 101 `StartRun {` in 16 files: 95 literals, 2 full destructures, 3 rest patterns, 1 declaration; per-file counts and lines in T2 | TRUE | brace-matched scan of every site: patterns only at `engine.rs:1363`, `runtime.rs:2960` (full), `runtime.rs:1242`, `:2994`, `views.rs:77` (rest); all 56 engine literals sit inside `mod tests` (`:12519`); T2's per-file lines all match |
+| `Command` exhaustive matches: only `engine.rs` dispatch and `runtime.rs` `run_request`; the rest use `{ .. }` | TRUE | scan over `crates/`; `htui-agent` `cli` and `htui-bench` match other `Command` enums |
+| `TargetSource` exhaustive matches: `chosen_by` only (plus `str_enum!`'s own) | TRUE | `target.rs:122-131`; `TargetSource::ALL` read only in `target.rs` tests |
+| `TargetRefusal` has no exhaustive match | TRUE | uses: `engine.rs:1771` `matches!`, tests with `{ .. }`/literals |
+| `BoundElsewhere` sentence pinned only in `target.rs` | TRUE | `target.rs:217`, tests `:976-1008`, `:1085`; nothing else quotes "start the run there" |
+| `run_start_refusal` order; `driver_of` = `kind != Enrolled && runs_on != here`; `status_with` answers `Ready` for any `local` | TRUE | `target.rs:239-275`, `:288-290`, `:384-386` |
+| `driver_of_names_here_only_for_work_elsewhere` at `:1127` | FALSE → amended | `target.rs:1131` (attr `:1130`) |
+| `missing` in `required_tags` order, "the same rule as `missing_tags`" | FALSE → amended | `missing_for` sorts by bytes and dedups (`mem.rs:7274-7287`); P4 now says so |
+| `Executor::of` fails closed; `BoxRow.settings`; `BoxChoice` derives are satisfiable | TRUE | `box_.rs:229-239`, `:193` (`Executor: Debug, Clone, PartialEq, Eq`), `BoxRow` fields `:38-85` |
+| `target_binding` fills `bound`/`host` for any kind with `box_id` | TRUE | `htui-store/src/worker.rs:585-600`; `Writer` delegates `:1266-1271` |
+| `refuse_*` helpers and `enqueue_with` shape (P6-P8) | TRUE (one line drifted) | `engine.rs:1429-1578`; `refuse_rung_four` is `:1666`, not `:1665` (amended) |
+| Hand-back branch `runtime.rs:3065-3074`; run row read before claim | TRUE (lines drifted) | `:3068-3078` (amended in P9 and Patterns); `queued_at` read `:3080-3084` |
+| `walking_refusal` runs before enqueue in the TUI's `start_run` | NOTE | `runtime.rs:3050-3052`, `:1233-1236`: a TUI whose **own** executor is `Other` still refuses a run picked for B |
+| Isolator reads `repo_box_path` of the executing box | TRUE | `runtime.rs:1025-1056` `repo_map(host, writer, box_id)`; `isolate/real.rs:43` |
+| A run on B is not `is_driven` once B claims it | TRUE | `run.rs:359-364` (`executing_box_id == target_box_id` after B's claim) |
+| Auto mode: admitted runs reach no claim queue here; B's slots on `executing_box_id`; batch close keys on `batch_id` | TRUE | `runtime.rs:2636-2644` (publish only), `mem.rs:7618-7628`, `pg/write.rs:15122-15125` |
+| `RunsTab` exhaustive `match` on `Mode`: `stack`, `modal_key`, `footer`, `hint_spec`; `question`/`on_paste`/`on_reply` have catch-alls | TRUE | `runs.rs:834`, `:857`, `:2665`, `:2728`; `:2686` (`_ => return None`), `:2250`, `:2376` |
+| `StoreRequest` exhaustive: `name()` and `try_serve`; `StoreReply` none | TRUE | `store_worker.rs:1603`, `:2899` (54 arms, box arm `:3042-3045`); testkit `serve_next` ends `(request, ..)` (`testkit.rs:646`) |
+| `Act` exhaustive match: `catalogue.rs` `position` only | TRUE | `catalogue.rs:3172-3431`; other `Act` matches end in catch-alls |
+| `O` unbound everywhere; `D` only `TemplatesDiffDefault` | TRUE | no `"O"` in `catalogue.rs`, no `Char('O')` in `htui/src`; `catalogue.rs:1931` |
+| Catalogue lines `:712`, `:2158`, `:3166`, `:3430`, len 258 at `:3474` | TRUE | `catalogue.rs` |
+| `views.rs` and `stack.rs` pins move only at the lines T4 named | FALSE → amended | also `views.rs:2482` `views.len() == 107` → 108 and `stack.rs:508` `DECLARED.len() == 114` → 115 |
+| `docs/htui-keys.md` gains one line | FALSE → amended | `keys/print.rs:64-80` aligns per section: `start_run_on` (12 chars) re-pads all 22 lines of `[backlog.runs]` (`:286-307`); the new line is `start_run_on = ["O"]       # run on box` |
+| No existing `.snap` names the Runs keys | TRUE | no `.snap` contains `start run`; pins are `backlog_keys.rs:113-116`, `backlog_keys/l_b.rs:424` (empty-runs row, unchanged) |
+| `queue_overview.rs` `twelve_states` at `:411` | FALSE → amended | `:400` |
+| `box_settings::serve` is the writer-gated pattern; `REQUEST_NAMES` pins four | TRUE | `box_settings.rs:121-124`, `:198`; `store_worker.rs:7372-7395` |
+| A worker-only box has no headless way to register a checkout | TRUE | writers of `repo_box_path` in `src`: `hierarchy.rs`, `skills.rs`, `workspace_setup.rs` (TUI), `engine/target.rs:381` (collect home path), `runtime.rs` test |
+| Lane: T3 ∩ T4 files = ∅; each task's checks run on code of earlier tasks only | TRUE | file lists compared; T3 needs T1 (`box_target`) and T2 (`on`), T4 needs T1 (`BoxChoices`) and T2 (`on`, `missing_tags_in`) |
