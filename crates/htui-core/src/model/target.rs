@@ -2,6 +2,9 @@
 //!
 //! A row of `target` names a kind and a locator (names and addresses, never secrets). Its
 //! status is derived at read time and never stored (D4).
+//!
+//! A `local` row is either the seeded unbound one, the box that starts the run, or bound to one
+//! machine, that machine's worktree driven by its own executor (MOD-43 M1, P1).
 
 use std::collections::BTreeMap;
 
@@ -97,7 +100,8 @@ fn default_target_value(value: &Value) -> Result<TargetId, StoreError> {
 }
 
 str_enum!(
-    /// `run.target_source` (MOD-130 M2, D7): the cascade level that answered.
+    /// `run.target_source` (MOD-130 M2, D7): the cascade level that answered, or the person's
+    /// pick for one run (MOD-43 M1, P3).
     TargetSource {
         /// The item's own target.
         Item => "item",
@@ -111,6 +115,9 @@ str_enum!(
         Settings => "settings",
         /// No level named one: [`LOCAL_TARGET_ID`] (D2).
         Default => "default",
+        /// The person picked the box for this run, outside the cascade (MOD-43 M1, P3): the
+        /// `local` target bound to that box. [`resolve_target`] never answers it.
+        Picked => "picked",
     }
 );
 
@@ -127,6 +134,7 @@ impl TargetSource {
             Self::Workspace => "its workspace",
             Self::Settings => "the Settings default",
             Self::Default => "the built-in default",
+            Self::Picked => "you, for this run",
         }
     }
 }
@@ -345,7 +353,9 @@ pub struct Target {
     pub kind: TargetKind,
     /// `target.locator` (`JSONB` object): names and addresses only, never values.
     pub locator: Value,
-    /// `target.box_id`: the box the target runs on once bound; always `None` on `local` (D2).
+    /// `target.box_id`: the box the target runs on once bound. On `local`, `None` is the box that
+    /// starts the run (D2), and a machine's id is that machine's worktree, driven by its own
+    /// executor (MOD-43 M1, P1; [`box_target`](crate::store::WriteStore::box_target)).
     pub box_id: Option<BoxId>,
     /// `target.probed_at`: the last probe of the bound box through this target.
     pub probed_at: Option<DateTime<Utc>>,
@@ -409,7 +419,9 @@ impl Target {
 }
 
 /// A target to create (MOD-130 M1, P4): never `local`, and never bound to a box here, since only
-/// [`attach_child_box`](crate::store::WriteStore::attach_child_box) binds one in M1.
+/// [`attach_child_box`](crate::store::WriteStore::attach_child_box) binds one in M1. A machine's
+/// bound `local` row comes from [`box_target`](crate::store::WriteStore::box_target) alone
+/// (MOD-43 M1, P2).
 #[derive(Debug, Clone, PartialEq)]
 pub struct NewTarget {
     /// `target.id`, minted by the caller.
@@ -467,6 +479,24 @@ pub fn target_name_refusal(name: &str) -> Option<String> {
         || name != name.trim();
     refused.then(|| target_name_refused(name))
 }
+
+/// The two names [`box_target`](crate::store::WriteStore::box_target) gives a machine's `local`
+/// row (MOD-43 M1, P2), first choice first: the hostname cut to [`TARGET_NAME_MAX`] chars, then,
+/// when another target holds that, the hostname cut to 53 chars followed by
+/// ` (<the first 8 hex of the box id>)`, 64 chars at most. Both stores call this, so the names
+/// cannot drift.
+#[must_use]
+pub fn box_target_names(hostname: &str, box_id: BoxId) -> [String; 2] {
+    let cut = |max: usize| hostname.chars().take(max).collect::<String>();
+    let hex = box_id.as_uuid().simple().to_string();
+    [
+        cut(TARGET_NAME_MAX),
+        format!("{} ({})", cut(BOX_TARGET_HOST_MAX), &hex[..8]),
+    ]
+}
+
+/// The hostname's share of a suffixed [`box_target_names`] name: 64 less ` (` + 8 hex + `)`.
+const BOX_TARGET_HOST_MAX: usize = TARGET_NAME_MAX - 11;
 
 /// Why `locator` cannot be stored (MOD-130 M1, blueprint B4, B6), or `None`. First match wins:
 /// a NUL anywhere; not an object; a key at any depth whose normalisation (ASCII-lowercased, with
@@ -814,7 +844,8 @@ mod tests {
         }
     }
 
-    /// `chk_run_target_source`'s list in `0040_execution_targets.sql`, in order (MOD-130 M2, D7).
+    /// `chk_run_target_source`'s list in `0040_execution_targets.sql`, in order (MOD-130 M2, D7),
+    /// with `0046_box_local_target.sql`'s `picked` last (MOD-43 M1, P3).
     #[test]
     fn target_source_matches_the_check_list() {
         let sources: Vec<_> = TargetSource::ALL.iter().map(|s| s.as_str()).collect();
@@ -826,7 +857,8 @@ mod tests {
                 "project",
                 "workspace",
                 "settings",
-                "default"
+                "default",
+                "picked"
             ]
         );
         for &source in TargetSource::ALL {
@@ -841,6 +873,26 @@ mod tests {
                 source
             );
         }
+    }
+
+    /// MOD-43 M1 (P2): a short hostname is the name as is; a long one is cut to 64 chars, and
+    /// its suffixed form to 53 plus ` (<8 hex>)`, 64 in all. Cut by chars, never inside one.
+    #[test]
+    fn box_target_names_cut_by_chars_and_suffix_the_box_id() {
+        let id = BoxId::from_uuid(uuid::Uuid::from_u128(
+            0x0123_4567_89ab_cdef_0000_0000_0000_0001,
+        ));
+        assert_eq!(
+            box_target_names("dev-box", id),
+            ["dev-box".to_owned(), "dev-box (01234567)".to_owned()]
+        );
+        let long = "é".repeat(70);
+        let [plain, suffixed] = box_target_names(&long, id);
+        assert_eq!(plain, "é".repeat(64));
+        assert_eq!(suffixed, format!("{} (01234567)", "é".repeat(53)));
+        assert_eq!(suffixed.chars().count(), TARGET_NAME_MAX);
+        assert_eq!(target_name_refusal(&plain), None);
+        assert_eq!(target_name_refusal(&suffixed), None);
     }
 
     /// MOD-130 M2 R1 F1: the phrase a target refusal names its level with, one per source.
@@ -859,6 +911,7 @@ mod tests {
                 ("workspace", "its workspace"),
                 ("settings", "the Settings default"),
                 ("default", "the built-in default"),
+                ("picked", "you, for this run"),
             ]
         );
     }

@@ -63,8 +63,8 @@ use crate::model::{
     memory_subject_key, missing_tags_failure, moved_order, overlaps, prompt_summary, scope_of,
 };
 use crate::model::{
-    AttachedBox, BoxKind, NewChildBox, NewTarget, Target, TargetEdit, TargetId, TargetKind,
-    locator_refusal, target_name_refusal,
+    AttachedBox, BoxChoice, BoxChoices, BoxKind, NewChildBox, NewTarget, Target, TargetEdit,
+    TargetId, TargetKind, box_target_names, locator_refusal, target_name_refusal,
 };
 use crate::model::{
     BoundCommand, BoundEnvPreset, Command, CommandCandidate, CommandId, CommandPatch, EnvPreset,
@@ -141,7 +141,7 @@ use crate::store::traits::{
     MEMORY_EVIDENCE_OUTSIDE_THE_RUN, MEMORY_NEEDS_A_CAPTURE_STEP, run_memory_held_by_a_person,
 };
 use crate::store::traits::{
-    box_bound_to_other_target, box_hostname_is_blank, box_not_a_child_of,
+    box_bound_to_other_target, box_hostname_is_blank, box_not_a_child_of, box_target_refused,
     child_box_needs_a_machine, has_nul, target_bound_elsewhere, target_built_in, target_has_runs,
     target_name_taken, target_retired, target_takes_no_container,
 };
@@ -12662,6 +12662,93 @@ impl State {
         self.targets.remove(&id);
         Ok(())
     }
+
+    /// [`WriteStore::box_target`] (MOD-43 M1, P2): another user's or an unknown box, then a
+    /// container, then the stored row, else a new one under the first free
+    /// [`box_target_names`] name. The write lock serialises two first asks.
+    fn box_target(
+        &mut self,
+        user: Option<UserId>,
+        box_id: BoxId,
+        now: DateTime<Utc>,
+    ) -> Result<Target> {
+        let Some(row) = self
+            .boxes
+            .get(&box_id)
+            .filter(|row| Some(row.user_id) == user)
+        else {
+            return Err(StoreError::NotFound {
+                entity: "box",
+                id: box_id.to_string(),
+            });
+        };
+        if row.kind == BoxKind::Container {
+            return Err(StoreError::Constraint(box_target_refused(&row.hostname)));
+        }
+        if let Some(bound) = self
+            .targets
+            .values()
+            .find(|target| target.kind == TargetKind::Local && target.box_id == Some(box_id))
+        {
+            return Ok(bound.clone());
+        }
+        let [plain, suffixed] = box_target_names(&row.hostname, box_id);
+        let name = if self.target_name_held(&plain, None) {
+            suffixed
+        } else {
+            plain
+        };
+        if self.target_name_held(&name, None) {
+            return Err(StoreError::Constraint(target_name_taken(&name)));
+        }
+        let created = Target {
+            id: TargetId::new(),
+            name,
+            kind: TargetKind::Local,
+            locator: Value::Object(serde_json::Map::new()),
+            box_id: Some(box_id),
+            probed_at: None,
+            probe_error: None,
+            retired_at: None,
+            created_at: now,
+            updated_at: now,
+        };
+        self.targets.insert(created.id, created.clone());
+        Ok(created)
+    }
+
+    /// [`WriteStore::box_choices`] (MOD-43 M1, P4): the item first, then this user's machines by
+    /// hostname bytes and id, each with [`State::missing_for`]'s set.
+    fn box_choices(
+        &self,
+        user: Option<UserId>,
+        item: ItemId,
+        at: DateTime<Utc>,
+    ) -> Result<BoxChoices> {
+        let required = self.require_item(item)?.required_tags.clone();
+        let mut machines: Vec<&BoxRow> = self
+            .boxes
+            .values()
+            .filter(|row| Some(row.user_id) == user && row.kind == BoxKind::Machine)
+            .collect();
+        machines.sort_by(|left, right| {
+            left.hostname
+                .as_bytes()
+                .cmp(right.hostname.as_bytes())
+                .then_with(|| left.id.cmp(&right.id))
+        });
+        let boxes = machines
+            .into_iter()
+            .map(|row| BoxChoice {
+                box_id: row.id,
+                hostname: row.hostname.clone(),
+                executor: Executor::of(&row.settings),
+                last_seen_at: row.last_seen_at,
+                missing: self.missing_for(&required, row.id),
+            })
+            .collect();
+        Ok(BoxChoices { at, boxes })
+    }
 }
 
 impl ReadStore for MemStore {
@@ -14300,6 +14387,19 @@ impl WriteStore for MemStore {
 
     async fn delete_target(&self, id: TargetId) -> Result<()> {
         self.write(|state| state.delete_target(id))
+    }
+
+    async fn box_target(&self, box_id: BoxId) -> Result<Target> {
+        // Both before the write lock: `this_user` takes the read lock (blueprint F-K).
+        let user = self.this_user();
+        let now = self.now();
+        self.write(|state| state.box_target(user, box_id, now))
+    }
+
+    async fn box_choices(&self, item: ItemId) -> Result<BoxChoices> {
+        let user = self.this_user();
+        let at = self.now();
+        self.read(|state| state.box_choices(user, item, at))
     }
 }
 
@@ -19034,6 +19134,73 @@ mod tests {
             "the fixture user stays this user"
         );
         (store, stranger, foreign, second)
+    }
+
+    /// MOD-43 M1 (P2, P4): a second machine of this user gets its own `local` row, under its
+    /// hostname suffixed with its id when a target already holds the hostname, and the same row
+    /// on a later ask; another user's box is `NotFound` for `box_target` and missing from
+    /// `box_choices`, which lists both machines of this user by hostname bytes. The Postgres half
+    /// is `pg_criteria.rs::box_target_and_box_choices_see_another_machine`.
+    #[tokio::test]
+    async fn box_target_and_box_choices_see_a_second_machine_in_memory() {
+        use crate::model::{NewTarget, TargetId, TargetKind};
+
+        let (store, _, foreign, second) = demo_with_foreign_and_second_box();
+        store
+            .create_target(NewTarget {
+                id: TargetId::new(),
+                name: "SECOND".to_owned(),
+                kind: TargetKind::Docker,
+                locator: serde_json::json!({}),
+            })
+            .await
+            .expect("a docker target named like the second box");
+
+        let bound = store
+            .box_target(second)
+            .await
+            .expect("the second box's row");
+        assert_eq!(
+            (bound.kind, bound.box_id, bound.name.as_str()),
+            (TargetKind::Local, Some(second), "SECOND (00000000)"),
+            "the hostname is taken, so the row carries the box id's first 8 hex"
+        );
+        assert_eq!(
+            store.box_target(second).await.expect("a second ask"),
+            bound,
+            "the same row on a later ask"
+        );
+        let here = store.box_target(ids::BOX).await.expect("this box's row");
+        assert_ne!(here.id, bound.id, "one row per machine");
+        assert!(
+            matches!(
+                store.box_target(foreign).await,
+                Err(StoreError::NotFound { entity: "box", .. })
+            ),
+            "another user's box is NotFound"
+        );
+
+        let choices = store
+            .box_choices(ids::HTUI_ANA_2)
+            .await
+            .expect("the box choices");
+        let listed: Vec<BoxId> = choices.boxes.iter().map(|choice| choice.box_id).collect();
+        let fixture = store
+            .boxes()
+            .await
+            .expect("boxes")
+            .into_iter()
+            .find(|record| record.row.id == ids::BOX)
+            .expect("the fixture box")
+            .row
+            .hostname;
+        let mut expected = vec![(fixture, ids::BOX), ("SECOND".to_owned(), second)];
+        expected.sort_by(|left, right| left.0.as_bytes().cmp(right.0.as_bytes()));
+        assert_eq!(
+            listed,
+            expected.into_iter().map(|(_, id)| id).collect::<Vec<_>>(),
+            "both machines of this user, by hostname bytes; not the stranger's"
+        );
     }
 
     fn worker_line(text: &str) -> crate::model::NewWorkerLog {

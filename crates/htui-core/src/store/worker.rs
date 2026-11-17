@@ -252,7 +252,7 @@ pub trait WorkerStore: RecorderStore + RelayStore {
         workspace: WorkspaceId,
     ) -> impl Future<Output = Result<Option<WorkspaceStop>>> + Send;
 
-    // -- 29 writes (MOD-144 R1: `block_if_idle` besides)
+    // -- 29 writes (MOD-144 R1: `block_if_idle` besides; MOD-43 M1: `box_target` besides)
     /// [`WriteStore::transition`].
     fn transition(
         &self,
@@ -281,6 +281,12 @@ pub trait WorkerStore: RecorderStore + RelayStore {
         at: DateTime<Utc>,
         ttl: TimeDelta,
     ) -> impl Future<Output = Result<Claim>> + Send;
+    /// [`WriteStore::box_target`] (MOD-43 M1, P2): the `local` target bound to machine
+    /// `box_id`, created on first ask.
+    fn box_target(
+        &self,
+        box_id: BoxId,
+    ) -> impl Future<Output = Result<crate::model::Target>> + Send;
     /// [`WriteStore::refresh_lease`].
     fn refresh_lease(
         &self,
@@ -1027,6 +1033,9 @@ impl WorkerStore for MemStore {
         ttl: TimeDelta,
     ) -> Result<Claim> {
         WriteStore::claim_run(self, run, box_id, owner, at, ttl).await
+    }
+    async fn box_target(&self, box_id: BoxId) -> Result<crate::model::Target> {
+        WriteStore::box_target(self, box_id).await
     }
     async fn refresh_lease(&self, run: RunId, owner: Uuid, ttl: TimeDelta) -> Result<bool> {
         WriteStore::refresh_lease(self, run, owner, ttl).await

@@ -127,9 +127,10 @@ pub use activity::{
 };
 pub use agent::{Agent, AgentBox, AgentSummary, Billing, Transport};
 pub use box_::{
-    BOX_PROBE_SPEC_KEY, BoxEdit, BoxInfo, BoxKind, BoxProbe, BoxProfile, BoxRecord, BoxRow,
-    BoxSettings, BoxTool, DECLARED_TAG_MAX, DEFAULT_MAX_CONCURRENT_ITEMS, Executor, OsFamily,
-    ProbedTool, canonical_declared_tags, declared_tags_from_text, is_declared_tag,
+    BOX_PROBE_SPEC_KEY, BoxChoice, BoxChoices, BoxEdit, BoxInfo, BoxKind, BoxProbe, BoxProfile,
+    BoxRecord, BoxRow, BoxSettings, BoxTool, DECLARED_TAG_MAX, DEFAULT_MAX_CONCURRENT_ITEMS,
+    Executor, OsFamily, ProbedTool, canonical_declared_tags, declared_tags_from_text,
+    is_declared_tag,
 };
 pub use collect::{
     COLLECT_CONFIRM_PATHS, CollectConsent, CollectSettle, CollectState, NewRunCollect,
@@ -267,8 +268,8 @@ pub use stop::{
 pub use target::{
     AttachedBox, DEFAULT_TARGET_KEY, DefaultTarget, NewChildBox, NewTarget, RUNNABLE_KINDS,
     ResolvedTarget, Target, TargetBinding, TargetEdit, TargetKind, TargetLevels, TargetRefusal,
-    TargetSource, TargetStatus, default_target_in, driver_of, locator_refusal, resolve_target,
-    run_start_refusal, runs_on, target_name_refusal,
+    TargetSource, TargetStatus, box_target_names, default_target_in, driver_of, locator_refusal,
+    resolve_target, run_start_refusal, runs_on, target_name_refusal,
 };
 pub use usage::UsageTotals;
 pub use user::{AppUser, CapabilityTag};

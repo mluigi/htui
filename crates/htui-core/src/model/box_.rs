@@ -161,6 +161,33 @@ impl BoxRecord {
     }
 }
 
+/// The boxes a run can be sent to, as [`box_choices`](crate::store::WriteStore::box_choices)
+/// answers them for one item (MOD-43 M1, P4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BoxChoices {
+    /// The database clock when the list was read (`clock_timestamp()`; `MemStore`'s own clock),
+    /// so an age is `at - last_seen_at` and never this box's clock.
+    pub at: DateTime<Utc>,
+    /// This user's machine boxes (containers are left out), ordered by hostname bytes, then id.
+    pub boxes: Vec<BoxChoice>,
+}
+
+/// One machine a run can be sent to (MOD-43 M1, P4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BoxChoice {
+    /// `box.id`.
+    pub box_id: BoxId,
+    /// `box.hostname`.
+    pub hostname: String,
+    /// [`Executor::of`] the box's `settings` (I-1's reading).
+    pub executor: Executor,
+    /// `box.last_seen_at`.
+    pub last_seen_at: DateTime<Utc>,
+    /// The item's `required_tags` the box has neither probed nor declared, sorted by bytes and
+    /// deduplicated: `missing_tags`' rule (`R-ORCH-10`).
+    pub missing: Vec<String>,
+}
+
 /// The longest declared tag, in chars (MOD-7 D42).
 pub const DECLARED_TAG_MAX: usize = 64;
 

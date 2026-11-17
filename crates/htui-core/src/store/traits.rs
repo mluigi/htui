@@ -3400,6 +3400,38 @@ pub trait WriteStore: ReadStore {
     /// # Errors
     /// The refusals above, and the backend's own failures.
     async fn delete_target(&self, id: crate::model::TargetId) -> Result<()>;
+
+    // ---- MOD-43 M1: send a run to another box (P2, P4) ------------------------------------------
+
+    /// The `local` target bound to machine `box_id`, created on first ask (MOD-43 M1, P2): a
+    /// worktree on that box, driven by that box's own executor (D1). Decided in this order:
+    ///
+    /// 1. a box that does not exist or is not this user's is `NotFound { entity: "box" }`;
+    /// 2. a container is [`box_target_refused`];
+    /// 3. a stored `local` row bound to the box is answered as it is: a later ask, even after the
+    ///    hostname changed, never rewrites its name.
+    ///
+    /// Else the row is created with both stamps equal, named the box's hostname cut to 64
+    /// characters, or, when another target holds that name, the hostname cut to 53 followed by
+    /// ` (<the first 8 hex of the box id>)`. Postgres reads the box `FOR NO KEY UPDATE`, then
+    /// inserts `ON CONFLICT (box_id) WHERE kind = 'local' DO NOTHING` and reads the row back, in
+    /// one transaction, so two first asks race to one row. The row is `local`, so
+    /// [`edit_target`](Self::edit_target), [`retire_target`](Self::retire_target) and
+    /// [`delete_target`](Self::delete_target) refuse it as [`target_built_in`].
+    ///
+    /// # Errors
+    /// The refusals above, and the backend's own failures.
+    async fn box_target(&self, box_id: BoxId) -> Result<crate::model::Target>;
+
+    /// The machines a run of `item` can be sent to (MOD-43 M1, P4): this user's machine boxes,
+    /// containers left out, by hostname bytes then id, each with its
+    /// [`Executor::of`](crate::model::Executor::of), `last_seen_at` and the item's
+    /// `required_tags` it has neither probed nor declared (`missing_tags`' rule). `at` is the
+    /// database clock (`MemStore`'s own), so an age never reads this box's clock.
+    ///
+    /// # Errors
+    /// `NotFound { entity: "item" }` for an unknown item, and the backend's own failures.
+    async fn box_choices(&self, item: ItemId) -> Result<crate::model::BoxChoices>;
 }
 
 /// The `run_step.status` a terminal [`RunStatus`] closes a chat step with, or `None` when the
@@ -4948,6 +4980,13 @@ pub fn target_name_refused(name: &str) -> String {
         "target.name is 1-64 characters with no control character and no leading or trailing \
          space; {name:?} is not"
     )
+}
+
+/// MOD-43 M1 P2: [`WriteStore::box_target`] asked for a container. Only a machine runs a
+/// `local` target.
+#[must_use]
+pub fn box_target_refused(hostname: &str) -> String {
+    format!("box {hostname} is a container; only a machine runs a local target")
 }
 
 /// MOD-130 M1 P9 (blueprint B6): a locator that is not an object or looks like it holds a
