@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            SELECT r.id AS \"id: RunId\"\n              FROM run r\n             WHERE r.status = 'awaiting_approval' AND r.executing_box_id = $1\n               AND (EXISTS (SELECT 1 FROM run_collect c\n                             WHERE c.run_id = r.id AND c.state = 'requested')\n                    OR (EXISTS (SELECT 1 FROM run_collect c WHERE c.run_id = r.id)\n                        AND NOT EXISTS (SELECT 1 FROM run_collect c\n                                         WHERE c.run_id = r.id\n                                           AND c.state NOT IN ('collected', 'nothing'))))\n             ORDER BY r.queued_at, r.id\n            ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id: RunId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "run",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "0aa978a8cc7ff79a7a3a5abcf36e020af52f0d9523b10c1a261e69e6658a677d"
+}

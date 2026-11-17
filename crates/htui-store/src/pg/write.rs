@@ -11608,7 +11608,9 @@ impl WriteStore for PgStore {
     }
 
     /// MOD-132 M2 P10: the box's parked runs with a `requested` row, by `(queued_at, id)`; the
-    /// `EXISTS` is served by `idx_run_collect_requested`. Read on the pool.
+    /// first `EXISTS` is served by `idx_run_collect_requested`. R1 F2: also a parked run with at
+    /// least one row and every row home (`collected` or `nothing`), read through the primary
+    /// key's `run_id` prefix. Read on the pool.
     ///
     /// # Errors
     ///
@@ -11619,8 +11621,12 @@ impl WriteStore for PgStore {
             SELECT r.id AS "id: RunId"
               FROM run r
              WHERE r.status = 'awaiting_approval' AND r.executing_box_id = $1
-               AND EXISTS (SELECT 1 FROM run_collect c
-                            WHERE c.run_id = r.id AND c.state = 'requested')
+               AND (EXISTS (SELECT 1 FROM run_collect c
+                             WHERE c.run_id = r.id AND c.state = 'requested')
+                    OR (EXISTS (SELECT 1 FROM run_collect c WHERE c.run_id = r.id)
+                        AND NOT EXISTS (SELECT 1 FROM run_collect c
+                                         WHERE c.run_id = r.id
+                                           AND c.state NOT IN ('collected', 'nothing'))))
              ORDER BY r.queued_at, r.id
             "#,
             box_id.as_uuid(),
