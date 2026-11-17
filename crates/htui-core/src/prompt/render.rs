@@ -27,6 +27,7 @@
 //! budget.
 
 use crate::model::box_::BoxProfile;
+use crate::model::item::ItemState;
 use crate::model::link::UpstreamEntry;
 use crate::model::memory::{SnapshotMemory, SnapshotMemoryEntry};
 use crate::model::run::{PartMerge, PartPremerge, PremergeReport};
@@ -383,15 +384,29 @@ impl UpstreamEntry {
     /// §4.3's two one-line forms, byte-exact (`:726-729`). The ` - no summary yet` suffix appears
     /// on the Pending form and on no other.
     pub(crate) fn one_liner(&self, pending: bool) -> String {
-        let suffix = if pending { " - no summary yet" } else { "" };
-        format!(
-            "- {} - {} ({}){}",
-            self.qualified_key,
-            one_line_title(&self.title),
-            self.state().word(),
-            suffix,
-        )
+        let line = stub_line(&self.qualified_key, &self.title, self.state());
+        if pending {
+            format!("{line} - no summary yet")
+        } else {
+            line
+        }
     }
+}
+
+/// §4.3's one-line form of an upstream item (`R-PRM-2`): `- <qualified_key> - <title> (<state>)`,
+/// the title through [`one_line_title`].
+///
+/// The one stub text: the prompt's out-of-scope upstream line and an agent read's out-of-reach
+/// link end (MOD-112, `htui_core::reads`) are both this line, so an agent sees one shape for an
+/// item it may not open.
+#[must_use]
+pub fn stub_line(qualified_key: &str, title: &str, state: ItemState) -> String {
+    format!(
+        "- {} - {} ({})",
+        qualified_key,
+        one_line_title(title),
+        state.word()
+    )
 }
 
 /// §4.2's box projection, a fixed field list (`:516-536`).
@@ -1482,6 +1497,19 @@ mod tests {
         // budget counts the *title's* bytes, and the `&quot;` it expands to arrives whole.
         let quoted = format!("{}\"tail", "a".repeat(119));
         assert_eq!(title_attr(&quoted), format!("{}&quot;...", "a".repeat(119)));
+    }
+
+    #[test]
+    fn stub_line_is_the_upstream_one_liner() {
+        let mut out = entry("vulkan-tutorials:FEAT-1", 2, None, false);
+        out.title = "A  title\nover two lines".to_owned();
+        let line = stub_line(&out.qualified_key, &out.title, out.state());
+        assert_eq!(line, out.one_liner(false));
+        assert_eq!(
+            line,
+            "- vulkan-tutorials:FEAT-1 - A title over two lines (closed)"
+        );
+        assert_eq!(format!("{line} - no summary yet"), out.one_liner(true));
     }
 
     #[test]
