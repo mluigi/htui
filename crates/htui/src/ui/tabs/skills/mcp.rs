@@ -19,8 +19,7 @@ use core::cell::Cell;
 use chrono::{DateTime, Utc};
 use htui_core::model::mcp::{McpServerPatch, new_mcp_server_refusal};
 use htui_core::model::{
-    BindingChange, BindingKind, EnvValue, McpServer, McpServerId, McpTransport, NewMcpServer,
-    UserId,
+    BindingChange, BindingKind, McpServer, McpServerId, McpTransport, NewMcpServer, UserId,
 };
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
@@ -31,6 +30,7 @@ use super::attach::{AttachOutcome, AttachPane};
 use super::library::{
     NOTICE_LINES, Notice, SAVING, SCROLL_HINT, Sent, in_flight, in_scope, landed_unread,
 };
+use super::pairs::{delete_question, pair, pairs, parse_pairs, quote_word, split_words};
 use super::{Detail, DetailPane, holder, render_detail, view_chips, view_chips_if_room};
 use crate::app::{Ctx, Handled};
 use crate::editor::NO_CHANGES;
@@ -486,125 +486,10 @@ fn patch_of(current: &McpServer, draft: &McpServerDraft) -> McpServerPatch {
 
 // --- the text forms of the lists ------------------------------------------------------------
 
-/// Splits `text` into words the way a shell does, enough for an argument list: whitespace
-/// separates, a `"..."` or `'...'` groups (an empty pair is an empty word), and a backslash
-/// escapes the next character outside single quotes, inside double quotes only before `"` or `\`
-/// (so a Windows path survives).
-fn split_words(text: &str) -> Result<Vec<String>, String> {
-    let mut out = Vec::new();
-    let mut word = String::new();
-    let mut started = false;
-    let mut quote: Option<char> = None;
-    let mut chars = text.chars().peekable();
-    while let Some(c) = chars.next() {
-        match (quote, c) {
-            (Some(open), c) if c == open => quote = None,
-            (Some('"'), '\\') => match chars.peek() {
-                Some(&next) if next == '"' || next == '\\' => {
-                    word.push(next);
-                    chars.next();
-                }
-                _ => word.push('\\'),
-            },
-            (Some(_), c) => word.push(c),
-            (None, '"' | '\'') => {
-                quote = Some(c);
-                started = true;
-            }
-            (None, '\\') => {
-                started = true;
-                match chars.peek() {
-                    Some(&next) if next.is_whitespace() || "\"'\\".contains(next) => {
-                        word.push(next);
-                        chars.next();
-                    }
-                    _ => word.push('\\'),
-                }
-            }
-            (None, c) if c.is_whitespace() => {
-                if started {
-                    out.push(core::mem::take(&mut word));
-                    started = false;
-                }
-            }
-            (None, c) => {
-                word.push(c);
-                started = true;
-            }
-        }
-    }
-    if quote.is_some() {
-        return Err("a quote is not closed".to_owned());
-    }
-    if started {
-        out.push(word);
-    }
-    Ok(out)
-}
-
-/// `word` as [`split_words`] reads it back: bare when it can be, else in double quotes.
-fn quote_word(word: &str) -> String {
-    let plain = !word.is_empty()
-        && !word
-            .chars()
-            .any(|c| c.is_whitespace() || matches!(c, '"' | '\'' | '\\'));
-    if plain {
-        word.to_owned()
-    } else {
-        format!("\"{}\"", word.replace('\\', "\\\\").replace('"', "\\\""))
-    }
-}
-
 /// `args` as one line of quoted words.
 fn words(args: &[String]) -> String {
     args.iter()
         .map(|arg| quote_word(arg))
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
-/// Env or header entries from `NAME=value` words: `NAME=@SECRET` is the project secret `SECRET`,
-/// `NAME=@@text` the literal `@text`, anything else a literal.
-fn parse_pairs(text: &str) -> Result<Vec<(String, EnvValue)>, String> {
-    // An error names the entry's place, never the word: a value typed without its `NAME=` may be
-    // a secret, and the notice would show it.
-    split_words(text)?
-        .into_iter()
-        .enumerate()
-        .map(|(index, word)| {
-            let place = index + 1;
-            let Some((key, value)) = word.split_once('=') else {
-                return Err(format!("entry {place} needs the form NAME=value"));
-            };
-            if key.is_empty() {
-                return Err(format!("entry {place} has no name before the `=`"));
-            }
-            let value = match value.strip_prefix('@') {
-                Some(literal) if literal.starts_with('@') => EnvValue::Literal(literal.to_owned()),
-                Some("") => return Err(format!("`{key}=@` names no secret after the `@`")),
-                Some(secret) => EnvValue::Secret(secret.to_owned()),
-                None => EnvValue::Literal(value.to_owned()),
-            };
-            Ok((key.to_owned(), value))
-        })
-        .collect()
-}
-
-/// One entry as [`parse_pairs`] reads it back.
-fn pair(key: &str, value: &EnvValue) -> String {
-    let value = match value {
-        EnvValue::Literal(text) if text.starts_with('@') => format!("@{text}"),
-        EnvValue::Literal(text) => text.clone(),
-        EnvValue::Secret(name) => format!("@{name}"),
-    };
-    format!("{key}={}", quote_word(&value))
-}
-
-/// Entries as one line.
-fn pairs(entries: &[(String, EnvValue)]) -> String {
-    entries
-        .iter()
-        .map(|(key, value)| pair(key, value))
         .collect::<Vec<_>>()
         .join(" ")
 }
@@ -615,27 +500,6 @@ fn tool_names(text: &str) -> Vec<String> {
         .filter(|name| !name.is_empty())
         .map(str::to_owned)
         .collect()
-}
-
-/// The delete question over `name`, its answer `yes` (`ConfirmYes`'s label through `MCP_CONFIRM`).
-/// `bindings` counts the attachments the snapshot shows, the scope's own: the delete takes every
-/// one the store holds, so the question says there may be more in other workspaces or projects,
-/// and the notice after it names the store's exact count.
-fn delete_question(name: &str, bindings: usize, yes: Option<&str>) -> String {
-    let goes = if bindings == 0 {
-        " and any attachments in other workspaces or projects".to_owned()
-    } else {
-        format!(
-            " and its {} here, and any in other workspaces or projects",
-            label::plural(bindings, "attachment", "attachments")
-        )
-    };
-    match yes {
-        Some(yes) => {
-            format!("delete `{name}`{goes}? {yes} deletes, any other key keeps it")
-        }
-        None => format!("delete `{name}`{goes}?"),
-    }
 }
 
 /// A transport key on the form's choice row: `choice.toggle` cycles it, `Enter` and `Esc` submit
@@ -1594,7 +1458,7 @@ mod tests {
     use crate::ui::tabs::SkillsTab;
     use chrono::Utc;
     use htui_core::fixtures::ids;
-    use htui_core::model::{BindingKey, BindingRef, Scope, SkillId};
+    use htui_core::model::{BindingKey, BindingRef, EnvValue, Scope, SkillId};
 
     fn empty_snapshot() -> Box<SkillsSnapshot> {
         Box::new(SkillsSnapshot {
@@ -1704,29 +1568,6 @@ mod tests {
     }
 
     #[test]
-    fn entries_read_a_reference_a_literal_and_an_escaped_at() {
-        let entries = vec![
-            ("LOG".to_owned(), EnvValue::Literal("info".to_owned())),
-            (
-                "KEY".to_owned(),
-                EnvValue::Secret("DOCS_API_KEY".to_owned()),
-            ),
-            ("MAIL".to_owned(), EnvValue::Literal("@home".to_owned())),
-            ("NOTE".to_owned(), EnvValue::Literal("a b".to_owned())),
-            ("EMPTY".to_owned(), EnvValue::Literal(String::new())),
-        ];
-        let line = pairs(&entries);
-        assert_eq!(
-            line,
-            "LOG=info KEY=@DOCS_API_KEY MAIL=@@home NOTE=\"a b\" EMPTY=\"\""
-        );
-        assert_eq!(parse_pairs(&line), Ok(entries));
-        assert!(parse_pairs("NOEQUALS").is_err());
-        assert!(parse_pairs("=x").is_err());
-        assert!(parse_pairs("K=@").is_err());
-    }
-
-    #[test]
     fn tool_names_split_on_spaces_and_commas() {
         assert_eq!(
             tool_names("search, fetch  list"),
@@ -1817,42 +1658,6 @@ mod tests {
         http.url = Some("ftp://docs.example.test".to_owned());
         let sentence = draft_refusal(&http).expect("a wrong scheme");
         assert_eq!(blamed(&sentence, SField::Name), SField::Url, "{sentence}");
-    }
-
-    /// MOD-127 M2 R3: a parse error names the entry's place and, at most, its key; the typed
-    /// word, which may be a pasted secret, is never echoed.
-    #[test]
-    fn a_pair_error_never_echoes_a_typed_word() {
-        const SENTINEL: &str = "sentinel-secret-0451";
-        let text = format!("A=1 {SENTINEL}");
-        let why = parse_pairs(&text).expect_err("no `=`");
-        assert!(why.contains("entry 2"), "{why}");
-        assert!(!why.contains(SENTINEL), "{why}");
-        let text = format!("A=1 B=2 ={SENTINEL}");
-        let why = parse_pairs(&text).expect_err("no name");
-        assert!(why.contains("entry 3"), "{why}");
-        assert!(!why.contains(SENTINEL), "{why}");
-        assert_eq!(
-            parse_pairs("A=1 B=@").expect_err("no secret name"),
-            "`B=@` names no secret after the `@`"
-        );
-    }
-
-    #[test]
-    fn the_delete_question_names_the_count_seen_here() {
-        assert_eq!(
-            delete_question("docs", 2, Some("y")),
-            "delete `docs` and its 2 attachments here, and any in other workspaces or projects? \
-             y deletes, any other key keeps it"
-        );
-        assert_eq!(
-            delete_question("docs", 1, None),
-            "delete `docs` and its 1 attachment here, and any in other workspaces or projects?"
-        );
-        assert_eq!(
-            delete_question("docs", 0, None),
-            "delete `docs` and any attachments in other workspaces or projects?"
-        );
     }
 
     #[test]

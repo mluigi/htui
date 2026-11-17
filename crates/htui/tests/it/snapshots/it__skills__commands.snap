@@ -1,0 +1,33 @@
+---
+source: crates/htui/tests/it/skills.rs
+expression: frame
+---
+Graphics   ¹Workspaces  ²Backlog  ³Skills  ⁴Requirements  ⁵Settings  ⁶Chat      0 waiting ·  ?  keys
+╭──────‹ MCP servers  Commands ╮╭─ /build ─────────────────────────────────────────────────────────╮
+│▌  build                      ││the build routine                                                 │
+│   review                     ││                                                                  │
+│                              ││Run the build routine.                                            │
+│                              ││Report what it found.                                             │
+│                              ││                                                                  │
+│                              ││                                                                  │
+│                              ││                                                                  │
+│                              ││                                                                  │
+│                              ││                                                                  │
+│                              ││                                                                  │
+│                              ││                                                                  │
+│                              ││                                                                  │
+│                              ││                                                                  │
+│                              ││                                                                  │
+│                              ││                                                                  │
+│                              ││                                                                  │
+│                              ││                                                                  │
+│                              ││                                                                  │
+│                              ││                                                                  │
+│                              ││                                                                  │
+│                              ││                                                                  │
+│                              ││                                                                  │
+│                              ││                                                                  │
+│                              ││                                                                  │
+│                              ││                                                                  │
+│                              ││                                                                  │
+╰─j/k · n new──────────────────╯╰──────────────────────────────────────────────────────────────────╯
