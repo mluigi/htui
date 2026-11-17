@@ -21,14 +21,15 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Instant, SystemTime};
 
+use chrono::{DateTime, Utc};
 use htui_core::model::AgentBox;
 use tokio_util::sync::CancellationToken;
 use tracing::{error, warn};
 
 use super::plan::cmd_relative;
 use super::{
-    Consent, InstallError, InstallJob, InstallOutcome, InstallPhase, InstallProgress,
-    InstallRecord, Installer, Layout, Manifest, Throttle, archive, fetch, layout,
+    ArchiveFormat, Consent, InstallError, InstallJob, InstallOutcome, InstallPhase,
+    InstallProgress, InstallRecord, Installer, Layout, Manifest, Throttle, archive, fetch, layout,
 };
 use crate::launch::AgentLaunch;
 use crate::probe::{
@@ -39,8 +40,8 @@ use crate::probe::{
 ///
 /// 0. [`Layout::sweep`] clears what an aborted run left behind (blueprint P-10), and a
 ///    [`layout::nonce`] names everything this run puts in `.staging/`.
-/// 1. [`fetch::download`] streams the archive into `.staging/<id>-<v>-<n>.archive`, hashing it as
-///    it goes and reporting `Downloading` frames through the [`Throttle`].
+/// 1. [`fetch::download`]'s core streams the archive into `.staging/<id>-<v>-<n>.archive`,
+///    hashing it as it goes and reporting `Downloading` frames through the [`Throttle`].
 /// 2. `Verifying`: [`fetch::verify_digest`] against the digest the consent pane already showed.
 ///    A published digest that does not match is [`InstallError::DigestMismatch`] with **nothing**
 ///    unpacked; none published records the computed one as unverified (plan D2).
@@ -82,19 +83,24 @@ pub async fn install(
     let id = plan.registry_id.as_str();
     let version = plan.version.as_str();
     let layout = Layout::new(plan.root.clone());
-    let staging = Staging::new(&layout, id, version);
-
-    // Steps 0–5. Every way out of this call but `Ok` happened before the rename, so the staging
-    // entries are this run's own residue and go with it (hazard H-6). A set-aside that the promote
-    // never consumed is put back by `staged` itself, which is closer to the failure than a sweep
-    // an hour later.
-    let staged = match staged(installer, &job, &layout, &staging, progress, cancel).await {
-        Ok(staged) => staged,
-        Err(error) => {
-            staging.discard().await;
-            return Err(error);
-        }
+    let registry_base = installer.config().registry_base.as_str();
+    let network = |message| fetch::network(plan, registry_base, message);
+    let input = ArchiveInput {
+        id,
+        version,
+        url: &plan.archive_url,
+        content_length: plan.content_length,
+        sha256: plan.sha256.as_deref(),
+        format: plan.format,
+        cmd: &plan.cmd,
+        platform: &plan.platform,
+        recorded: plan.recorded.as_ref(),
+        now: job.ctx.now,
+        network: &network,
     };
+
+    // Steps 0–5.
+    let staged = stage_and_promote(installer, &input, &layout, progress, cancel).await?;
 
     // Step 6. From here `cancel` is ignored: the rename already happened, and a box that has the
     // tree is better served by the truth about it than by a rollback nobody asked for.
@@ -168,6 +174,61 @@ pub async fn install(
     })
 }
 
+/// What steps 0–5 need to know about one archive, whichever install target it is for (plan
+/// MOD-179 D2): the agent pipeline builds it from an `InstallPlan`, the tool archive route from a
+/// `ToolPlan`.
+pub(crate) struct ArchiveInput<'a> {
+    /// The directory name under the layout's root: a registry id or a tool key.
+    pub id: &'a str,
+    /// The version directory it is promoted to.
+    pub version: &'a str,
+    /// The archive's URL.
+    pub url: &'a str,
+    /// The size the pre-flight showed the user, when it knew one.
+    pub content_length: Option<u64>,
+    /// The published digest the download must match; `None` records the computed one unverified.
+    pub sha256: Option<&'a str>,
+    /// What kind of archive it is.
+    pub format: ArchiveFormat,
+    /// The executable inside it, checked by [`cmd_relative`] here and not trusted from the plan.
+    pub cmd: &'a str,
+    /// The platform key the record carries.
+    pub platform: &'a str,
+    /// The manifest's record of this same version, when it was installed before.
+    pub recorded: Option<&'a InstallRecord>,
+    /// What the record is stamped with.
+    pub now: DateTime<Utc>,
+    /// What a transport failure becomes on this route.
+    pub network: &'a (dyn Fn(String) -> InstallError + Sync),
+}
+
+/// Steps 0–5 (sweep, download, verify, unpack, set aside, promote) for either install target.
+///
+/// Every way out of this call but `Ok` happened before the rename, so the staging entries are
+/// this run's own residue and go with it (hazard H-6). A set-aside that the promote never
+/// consumed is put back before the error is returned, which is closer to the failure than a sweep
+/// an hour later.
+///
+/// # Errors
+///
+/// Every [`InstallError`] a step before the probe can produce, with nothing left in staging.
+pub(crate) async fn stage_and_promote(
+    installer: &Installer,
+    input: &ArchiveInput<'_>,
+    layout: &Layout,
+    progress: &mut (dyn FnMut(InstallProgress) + Send),
+    cancel: &CancellationToken,
+) -> Result<Promoted, InstallError> {
+    let staging = Staging::new(layout, input.id, input.version);
+    match staged(installer, input, layout, &staging, progress, cancel).await {
+        Ok(promoted) => Ok(promoted),
+        Err(error) => {
+            staging.discard().await;
+            Err(error)
+        }
+    }
+}
+
 /// The three names one run owns under `.staging/`, composed once from one nonce.
 ///
 /// The nonce travels with the paths rather than being recovered from one of them later: it is what
@@ -203,20 +264,20 @@ impl Staging {
 
 /// What steps 0–5 produced: a promoted directory and everything the rest of the pipeline needs to
 /// describe it or undo it.
-struct Staged {
+pub(crate) struct Promoted {
     /// `<root>/<id>/<version>/`, as it now exists.
-    dir: PathBuf,
+    pub dir: PathBuf,
     /// The `cmd` inside it, relative — what the glob has to resolve and what is made executable.
-    cmd: PathBuf,
+    pub cmd: PathBuf,
     /// What the download and the verify decided (plan D2, D17).
-    record: InstallRecord,
+    pub record: InstallRecord,
     /// This version was installed before and hashes differently now.
-    digest_changed: bool,
+    pub digest_changed: bool,
     /// The same-version tree that was moved out of the way, if there was one.
-    previous: Option<PathBuf>,
+    pub previous: Option<PathBuf>,
     /// Whether anything was installed under this id **before** the promote — the (b)/(c) split of
     /// plan D16, decided while it can still be decided honestly.
-    had_previous: bool,
+    pub had_previous: bool,
 }
 
 /// Steps 0 to 5: sweep, download, verify, unpack, set aside, promote.
@@ -227,16 +288,14 @@ struct Staged {
 /// install's sweep noticed.
 async fn staged(
     installer: &Installer,
-    job: &InstallJob<'_>,
+    input: &ArchiveInput<'_>,
     layout: &Layout,
     staging: &Staging,
     progress: &mut (dyn FnMut(InstallProgress) + Send),
     cancel: &CancellationToken,
-) -> Result<Staged, InstallError> {
+) -> Result<Promoted, InstallError> {
     let config = installer.config();
-    let plan = job.plan;
-    let id = plan.registry_id.as_str();
-    let version = plan.version.as_str();
+    let (id, version) = (input.id, input.version);
     let mut throttle = Throttle::new(config.progress_every);
 
     // 0. The residue of a run that was aborted rather than cancelled (blueprint P-10). A failure
@@ -247,13 +306,15 @@ async fn staged(
     stop_if_cancelled(cancel)?;
 
     // 1.
-    let downloaded = fetch::download(
+    let downloaded = fetch::download_url(
         installer,
-        plan,
+        input.url,
+        input.content_length,
         &staging.archive,
         &mut throttle,
         progress,
         cancel,
+        input.network,
     )
     .await?;
     stop_if_cancelled(cancel)?;
@@ -269,23 +330,22 @@ async fn staged(
             total: None,
         },
     );
-    let published = fetch::verify_digest(plan.sha256.as_deref(), &downloaded.sha256)?;
-    let digest_changed = plan
+    let published = fetch::verify_digest(input.sha256, &downloaded.sha256)?;
+    let digest_changed = input
         .recorded
-        .as_ref()
         .is_some_and(|record| record.sha256 != downloaded.sha256);
     let record = InstallRecord {
         sha256: downloaded.sha256.clone(),
         published,
-        archive: plan.archive_url.clone(),
-        platform: plan.platform.clone(),
-        installed_at: job.ctx.now,
+        archive: input.url.to_owned(),
+        platform: input.platform.to_owned(),
+        installed_at: input.now,
     };
     stop_if_cancelled(cancel)?;
 
     // 3. On a blocking thread, because a zip's directory is at its end and the whole file has to
     // be read; polled from here, because that thread cannot be awaited on and cannot be aborted.
-    let cmd = cmd_relative(&plan.cmd).map_err(|error| InstallError::Archive {
+    let cmd = cmd_relative(input.cmd).map_err(|error| InstallError::Archive {
         message: error.to_string(),
     })?;
     unpack_polling(
@@ -293,7 +353,7 @@ async fn staged(
         &downloaded.path,
         &staging.tree,
         &cmd,
-        plan.format,
+        input.format,
         progress,
         &mut throttle,
         cancel,
@@ -330,7 +390,7 @@ async fn staged(
             return Err(error);
         }
     };
-    Ok(Staged {
+    Ok(Promoted {
         dir,
         cmd,
         record,
@@ -356,7 +416,7 @@ async fn unpack_polling(
     from: &Path,
     into: &Path,
     cmd: &Path,
-    format: super::ArchiveFormat,
+    format: ArchiveFormat,
     progress: &mut (dyn FnMut(InstallProgress) + Send),
     throttle: &mut Throttle,
     cancel: &CancellationToken,
@@ -436,7 +496,7 @@ async fn unpack_polling(
 /// Both sides go through `canonicalize` because on Windows one of them arrives with a `\\?\`
 /// prefix and the other does not (plan D21), and a string comparison would refuse every correct
 /// install on that platform.
-async fn row_looks_here(job: &InstallJob<'_>, staged: &Staged) -> Result<(), InstallError> {
+async fn row_looks_here(job: &InstallJob<'_>, staged: &Promoted) -> Result<(), InstallError> {
     let promoted = staged.dir.join(&staged.cmd);
     let resolved = match tool_probe(job) {
         Some(probe) => match resolve_tool(&probe, &job.ctx.env).await {
@@ -489,7 +549,7 @@ async fn same_file(left: Option<&Path>, right: &Path) -> bool {
 async fn installed(
     layout: &Layout,
     job: &InstallJob<'_>,
-    staged: &Staged,
+    staged: &Promoted,
     row: AgentBox,
     status: ProbeStatus,
 ) -> InstallOutcome {
@@ -507,15 +567,7 @@ async fn installed(
     // to the sweep is not only about the duplicate gigabytes: a `.previous` outlives the retention
     // that deleted `<id>/<version>/`, and the next sweep, finding its target absent, would
     // *restore* it at any age (`Layout::sweep`'s first rule) and silently undo plan D16(a).
-    if let Some(previous) = &staged.previous
-        && let Err(error) = tokio::fs::remove_dir_all(previous).await
-    {
-        warn!(
-            previous = %previous.display(),
-            %error,
-            "the set-aside copy of this version could not be removed; it is disk, not an install"
-        );
-    }
+    drop_set_aside(staged.previous.as_deref()).await;
 
     let path = layout.manifest(id);
     let mut file = Manifest::load(&path).await;
@@ -550,9 +602,26 @@ async fn installed(
     }
 }
 
+/// Removes the set-aside copy of a version once the install it was kept for has succeeded.
+///
+/// `retain_only` walks `<root>/<id>/` and the copy is under `.staging/`, so it would outlive the
+/// retention, and the next sweep, finding its target absent, would restore it (plan D16(a)).
+/// A failure is logged: it is disk, not an install.
+pub(crate) async fn drop_set_aside(previous: Option<&Path>) {
+    if let Some(previous) = previous
+        && let Err(error) = tokio::fs::remove_dir_all(previous).await
+    {
+        warn!(
+            previous = %previous.display(),
+            %error,
+            "the set-aside copy of this version could not be removed; it is disk, not an install"
+        );
+    }
+}
+
 /// Plan D16(c): the promoted tree stays and the probe's own row describes it.
 fn failed_without_rollback(
-    staged: &Staged,
+    staged: &Promoted,
     version: &str,
     status: ProbeStatus,
     stderr_tail: Option<Vec<String>>,
@@ -583,21 +652,36 @@ fn failed_without_rollback(
 /// restored by the next sweep, it is **deleted** by it once it is an hour old, and this function's
 /// caller has already told the user that version is what the box was left with. So the final
 /// failure is an `error!` that names the directory to remove and the copy to rename back.
-async fn roll_back(layout: &Layout, job: &InstallJob<'_>, staged: &Staged) {
-    let id = job.plan.registry_id.as_str();
-    let version = job.plan.version.as_str();
+async fn roll_back(layout: &Layout, job: &InstallJob<'_>, staged: &Promoted) {
+    roll_back_version(
+        layout,
+        job.plan.registry_id.as_str(),
+        job.plan.version.as_str(),
+        staged.previous.as_deref(),
+    )
+    .await;
+}
+
+/// [`roll_back`] for either install target: `<layout>/<id>/<version>/` goes, retried, and the
+/// same-version tree set aside for it (`previous`) comes back.
+pub(crate) async fn roll_back_version(
+    layout: &Layout,
+    id: &str,
+    version: &str,
+    previous: Option<&Path>,
+) {
     if let Err(error) = remove_promoted(layout, id, version).await {
         error!(
             %error,
-            dir = %staged.dir.display(),
-            previous = ?staged.previous,
+            dir = %layout.version_dir(id, version).display(),
+            previous = ?previous,
             "the promoted tree could not be removed, so the version set aside for it cannot be put \
              back; remove that directory by hand and rename the `.previous` copy into its place \
              before the next sweep collects it"
         );
         return;
     }
-    restore(layout, id, version, staged.previous.as_deref()).await;
+    restore(layout, id, version, previous).await;
 }
 
 /// [`Layout::remove_version`] on [`promote`](Layout::promote)'s attempts and backoff.
@@ -656,7 +740,7 @@ fn verdict(probe: &ProbeOutcome) -> (ProbeStatus, Option<Vec<String>>) {
 ///
 /// Keyed the same way `probe::newest` keys a glob capture, so what this reports and what the row's
 /// glob will actually resolve after the rollback are the same directory rather than two guesses.
-fn newest_version(versions: &[String]) -> Option<String> {
+pub(crate) fn newest_version(versions: &[String]) -> Option<String> {
     versions
         .iter()
         .max_by_key(|name| (version_key(name), (*name).clone()))
