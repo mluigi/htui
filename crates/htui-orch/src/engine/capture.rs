@@ -12,12 +12,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use htui_core::capture::{
-    CAPTURE_TEMPLATE, CaptureOutput, EvidencePack, capture_prompt, capture_trigger, parse_capture,
+    CAPTURE_TEMPLATE, CaptureOutput, CitedKey, EvidencePack, capture_prompt, capture_trigger,
+    parse_capture,
 };
 use htui_core::model::{
     CAPTURE_KEY, CAPTURE_POSITION, CommandQueue, Gate, Isolation, ItemId, MemoryEntryId,
-    NewRunStep, NodeRole, Run, RunId, RunMemoryWrite, RunStep, SnapshotCandidate, SnapshotCapture,
-    SnapshotCaptureModel, SnapshotPhase, SnapshotTemplate, StepId, StepRole, StepStatus,
+    NewMemoryPin, NewRunStep, NodeRole, RepoId, Run, RunId, RunMemoryWrite, RunStep,
+    SnapshotCandidate, SnapshotCapture, SnapshotCaptureModel, SnapshotPhase, SnapshotTemplate,
+    StepId, StepRole, StepStatus,
 };
 use htui_core::store::StepFence;
 
@@ -326,8 +328,8 @@ where
             .await?;
         let phase = capture_phase(model);
         let pack = EvidencePack::build(steps, &self.evidence_outputs(steps).await?);
-        // MOD-166 M1 T3 stub: T5 passes the item's cited keys.
-        let prompt = capture_prompt(&pack, &[]);
+        let cited = self.cited_keys(item).await?;
+        let prompt = capture_prompt(&pack, &cited);
         let trim = prompt
             .trim
             .to_value(self.parts.scrubber)
@@ -384,11 +386,11 @@ where
         let Some(document) = self.output_of(item, &phase, row.id).await? else {
             return Ok(Err(gate::StepFailure::MissingOutput.to_string()));
         };
-        let output =
-            match parse_capture(&document.body, &pack, &BTreeSet::new(), self.parts.scrubber) {
-                Ok(output) => output,
-                Err(refusal) => return Ok(Err(refusal.to_string())),
-            };
+        let keys: BTreeSet<String> = cited.into_iter().map(|cited| cited.key).collect();
+        let output = match parse_capture(&document.body, &pack, &keys, self.parts.scrubber) {
+            Ok(output) => output,
+            Err(refusal) => return Ok(Err(refusal.to_string())),
+        };
         let commit = self.newest_commit(steps).await?;
         Ok(Ok(self.write_entries(row, output, commit).await?))
     }
@@ -419,9 +421,27 @@ where
         Ok(outputs)
     }
 
+    /// MOD-166 D6: the keys `item` cites, each once, in key order, with the requirement's body as
+    /// its excerpt: the keys the prompt lists and the only ones a capture may stamp.
+    async fn cited_keys(&self, item: ItemId) -> Result<Vec<CitedKey>, EngineError> {
+        let mut keys = BTreeMap::new();
+        for citation in self.parts.store.item_requirements(item).await? {
+            keys.entry(citation.requirement.key)
+                .or_insert(citation.requirement.body);
+        }
+        Ok(keys
+            .into_iter()
+            .map(|(key, excerpt)| CitedKey { key, excerpt })
+            .collect())
+    }
+
     /// D4's `commit`, which the engine fills and never the model: the newest `after_hash` of
-    /// the run's step commits, the last finished step's first, or `None`.
-    async fn newest_commit(&self, steps: &[RunStep]) -> Result<Option<String>, EngineError> {
+    /// the run's step commits, the last finished step's first, or `None`. MOD-166 D7: with the
+    /// repo it is in, which a pin names.
+    async fn newest_commit(
+        &self,
+        steps: &[RunStep],
+    ) -> Result<Option<(RepoId, String)>, EngineError> {
         let mut ordered: Vec<&RunStep> = steps
             .iter()
             .filter(|step| step.role != StepRole::Stage)
@@ -434,7 +454,7 @@ where
                 .step_commits(step.id)
                 .await?
                 .into_iter()
-                .find_map(|commit| commit.after_hash);
+                .find_map(|commit| Some((commit.repo_id, commit.after_hash?)));
             if newest.is_some() {
                 return Ok(newest);
             }
@@ -442,26 +462,55 @@ where
         Ok(None)
     }
 
+    /// MOD-166 D7: the pin of an entry naming `paths`: those of them the isolator finds at the
+    /// run's newest `commit`. No commit, no path, none surviving, or an isolator `Err` (warned)
+    /// is no pin; a pin never fails the capture.
+    async fn pin_of(
+        &self,
+        row: &RunStep,
+        commit: Option<&(RepoId, String)>,
+        paths: &[String],
+    ) -> Option<NewMemoryPin> {
+        let (repo, commit) = commit?;
+        if paths.is_empty() {
+            return None;
+        }
+        let held = match self.parts.isolator.paths_at(*repo, commit, paths).await {
+            Ok(held) => held,
+            Err(err) => {
+                tracing::warn!(step = %row.id, %err, "the capture's pin paths were not read");
+                return None;
+            }
+        };
+        (!held.is_empty()).then(|| NewMemoryPin {
+            repo_id: *repo,
+            commit: commit.clone(),
+            paths: held,
+        })
+    }
+
     /// D11 step 5: each kept entry through `write_run_memory`, one by one (the Postgres write cap
-    /// relies on a single sequential writer per step).
+    /// relies on a single sequential writer per step), with its pin (MOD-166 D7).
     async fn write_entries(
         &self,
         row: &RunStep,
         output: CaptureOutput,
-        commit: Option<String>,
+        commit: Option<(RepoId, String)>,
     ) -> Result<Written, EngineError> {
         let mut written = Written {
             dropped: output.dropped.iter().map(|(_, why)| why.as_str()).collect(),
             ..Written::default()
         };
         for entry in output.kept {
+            let pin = self.pin_of(row, commit.as_ref(), &entry.paths).await;
+            let hash = commit.as_ref().map(|(_, hash)| hash.clone());
             let answer = self
                 .parts
                 .store
                 .write_run_memory(
                     StepFence::Lease(self.parts.owner),
                     row.id,
-                    entry.into_new(MemoryEntryId::new(), commit.clone(), None),
+                    entry.into_new(MemoryEntryId::new(), hash, pin),
                 )
                 .await?;
             match answer {
