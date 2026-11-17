@@ -601,6 +601,45 @@ mod tests {
         }
     }
 
+    /// MOD-43 M1 (P13): an entry whose run is queued for another machine (its target box,
+    /// nothing executing it yet, so that machine drives it) reads `queued for <its hostname>`,
+    /// as `twelve_states`'s `elsewhere` row reads `running on` once it runs.
+    #[tokio::test]
+    async fn an_entry_queued_for_another_box_names_it() {
+        let mut data = demo_data();
+        let mut second = data
+            .boxes
+            .iter()
+            .find(|row| row.id == ids::BOX)
+            .expect("the demo box")
+            .clone();
+        second.id = BoxId::new();
+        second.hostname = "SECOND".to_owned();
+        let second_id = second.id;
+        data.boxes.push(second);
+        let sent = push_item(&mut data, ids::HTUI_ANA_2, 40, Status::Open, &[]);
+        let run = push_run(&mut data, sent, RunStatus::Queued, second_id, None);
+        assert!(
+            data.runs
+                .iter()
+                .any(|row| row.id == run && row.executing_box_id.is_none()),
+            "nothing executes it yet: SECOND drives it"
+        );
+        let store = MemStore::from_demo(data);
+        resume(&store).await;
+        queue(&store, &[sent]).await;
+
+        let overview = served(&Backend::memory(store)).await;
+
+        let state = EntryState::Elsewhere {
+            run,
+            hostname: Some("SECOND".to_owned()),
+            status: RunStatus::Queued,
+        };
+        assert_eq!(states(&overview), [(sent, state.clone())]);
+        assert_eq!(state.to_string(), "queued for SECOND");
+    }
+
     /// MOD-12 M3 D7 (M2 D4): a batch whose spend reached a project's cap holds that project's
     /// ready rows, as `admit` refuses them; another project's ready row is next.
     #[tokio::test]
