@@ -39,7 +39,7 @@ use crate::box_probe::probe_box;
 use crate::box_probe::spec::EffectiveSpec;
 use crate::probe::ProbeEnv;
 
-pub use plan::{ToolPlanRequest, plan};
+pub use plan::{ToolPlanRequest, older, plan};
 pub use seed::{
     ARCHIVE_ROUTE, ArchiveAsset, LatestRead, Manager, ToolAction, ToolEntry, ToolSeed, ToolSource,
     seed, steps, validate,

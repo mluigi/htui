@@ -326,7 +326,8 @@ fn decide(
 
 /// Whether `installed` is older than `latest`: by semver when both parse, else whenever the two
 /// spellings differ (a version that does not parse cannot be ranked, only told apart).
-fn older(installed: &str, latest: &str) -> bool {
+#[must_use]
+pub fn older(installed: &str, latest: &str) -> bool {
     match (version_key(installed), version_key(latest)) {
         (Some(installed), Some(latest)) => installed < latest,
         _ => {
