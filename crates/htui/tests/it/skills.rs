@@ -3398,3 +3398,48 @@ async fn a_preset_value_keeps_its_spaces() {
         "the record shows the line as typed: {frame}"
     );
 }
+
+/// MOD-127 M3 R2 (repair): a preset whose value holds a later `NAME=` word opens with the value in
+/// double quotes and saves back unchanged; typed bare, such a line is refused as two entries.
+#[tokio::test]
+async fn a_preset_value_holding_a_name_word_opens_and_saves() {
+    let store = MemStore::demo();
+    let entries = vec![(
+        "PGOPTIONS".to_owned(),
+        EnvValue::Literal("-c search_path=foo".to_owned()),
+    )];
+    store
+        .create_env_preset(NewEnvPreset {
+            id: EnvPresetId::new(),
+            name: "pg".to_owned(),
+            description: "the pg settings".to_owned(),
+            entries: entries.clone(),
+            created_by: ids::USER,
+        })
+        .await
+        .expect("the env preset write");
+    let mut harness = open_over(store.clone()).await;
+    to_env_presets(&mut harness);
+    harness.key("e");
+    let frame = harness.render();
+    assert!(
+        frame.contains("PGOPTIONS=\"-c search_path=foo\""),
+        "the editor shows the value quoted: {frame}"
+    );
+    harness.key("tab");
+    type_text(&mut harness, "qq9");
+    harness.key("ctrl-s");
+    harness.settle().await;
+    let frame = harness.render();
+    assert!(
+        !notice(&frame).contains("more than one entry"),
+        "the unchanged entries save: {frame}"
+    );
+    let rows = env_presets(&store).await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert!(
+        rows[0].description.contains("qq9"),
+        "the save landed: {rows:?}"
+    );
+    assert_eq!(rows[0].entries, entries, "the value reads back the same");
+}

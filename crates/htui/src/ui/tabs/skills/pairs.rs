@@ -112,7 +112,8 @@ fn env_value(key: &str, value: &str) -> Result<EnvValue, String> {
 /// Entries one per line, as the env presets' form holds them (MOD-127 M3 R2, L1): each non-blank
 /// line is `NAME=value`, the value the rest of the line after the first `=`, spaces and quotes
 /// kept, with [`parse_pairs`]'s `@` rule. A later word of the value shaped `NAME=` is refused as a
-/// second entry on the line. An error names the line, never what was typed on it.
+/// second entry on the line, unless the whole value is in double quotes: then it is the literal
+/// between them, taken as it is. An error names the line, never what was typed on it.
 pub(super) fn parse_pair_lines(text: &str) -> Result<Vec<(String, EnvValue)>, String> {
     text.lines()
         .enumerate()
@@ -126,18 +127,33 @@ pub(super) fn parse_pair_lines(text: &str) -> Result<Vec<(String, EnvValue)>, St
             if key.is_empty() {
                 return Err(format!("line {place} has no name before the `=`"));
             }
-            let second = value.split_whitespace().skip(1).any(|word| {
-                word.split_once('=')
-                    .is_some_and(|(name, _)| is_entry_name(name))
-            });
-            if second {
+            if let Some(literal) = quoted(value) {
+                return Ok((key.to_owned(), EnvValue::Literal(literal.to_owned())));
+            }
+            if holds_an_entry(value) {
                 return Err(format!(
-                    "line {place} holds more than one entry: one NAME=value per line"
+                    "line {place} holds more than one entry: one NAME=value per line, a value \
+                     holding a NAME= word in double quotes"
                 ));
             }
             Ok((key.to_owned(), env_value(key, value)?))
         })
         .collect()
+}
+
+/// The text between `value`'s double quotes when the whole of it is quoted (at least the two
+/// quotes), the form [`parse_pair_lines`] takes as it is.
+fn quoted(value: &str) -> Option<&str> {
+    value.strip_prefix('"')?.strip_suffix('"')
+}
+
+/// Whether a later word of `value` is shaped `NAME=`, so that [`parse_pair_lines`] reads the bare
+/// value as a second entry on its line.
+fn holds_an_entry(value: &str) -> bool {
+    value.split_whitespace().skip(1).any(|word| {
+        word.split_once('=')
+            .is_some_and(|(name, _)| is_entry_name(name))
+    })
 }
 
 /// Whether `name` is shaped as an environment variable name, `[A-Za-z_][A-Za-z0-9_]*`: what a
@@ -152,8 +168,9 @@ fn is_entry_name(name: &str) -> bool {
 
 /// The first entry of `entries` (`what`: `env` or `header`) its form cannot show so that it reads
 /// back the same, and why, by key alone (MOD-127 M3 R2, L2): a secret reference starting with `@`
-/// (`@@` makes it a literal), and, `per_line`, a literal holding a line break. `None` when every
-/// entry reads back.
+/// (`@@` makes it a literal), and, `per_line`, a literal holding a line break or a secret reference
+/// [`parse_pair_lines`] would read as a second entry (a reference has no quoted form). `None` when
+/// every entry reads back.
 pub(super) fn unshown(
     what: &str,
     entries: &[(String, EnvValue)],
@@ -166,6 +183,10 @@ pub(super) fn unshown(
         )),
         EnvValue::Literal(text) if per_line && text.contains(['\n', '\r']) => Some(format!(
             "the {what} `{key}` holds a line break, which this form cannot show"
+        )),
+        EnvValue::Secret(name) if per_line && holds_an_entry(name) => Some(format!(
+            "the secret reference of {what} `{key}` holds a NAME= word, which this form would \
+             read as a second entry"
         )),
         _ => None,
     })
@@ -181,9 +202,13 @@ pub(super) fn pair(key: &str, value: &EnvValue) -> String {
     format!("{key}={}", quote_word(&value))
 }
 
-/// One entry as [`parse_pair_lines`] reads it back: the value as it is, unquoted.
+/// One entry as [`parse_pair_lines`] reads it back: the value as it is, in double quotes only when
+/// it would read as a second entry or is itself wholly quoted.
 pub(super) fn pair_line(key: &str, value: &EnvValue) -> String {
     match value {
+        EnvValue::Literal(text) if quoted(text).is_some() || holds_an_entry(text) => {
+            format!("{key}=\"{text}\"")
+        }
         EnvValue::Literal(text) if text.starts_with('@') => format!("{key}=@{text}"),
         EnvValue::Literal(text) => format!("{key}={text}"),
         EnvValue::Secret(name) => format!("{key}=@{name}"),
@@ -337,6 +362,64 @@ mod tests {
         assert_eq!(
             parse_pair_lines("A=1\nB=@").expect_err("no secret name"),
             "`B=@` names no secret after the `@`"
+        );
+    }
+
+    /// MOD-127 M3 R2 (repair): a value whose later word is shaped `NAME=` is entered in double
+    /// quotes, taken as it is; a literal that would read as two entries, or is itself wholly
+    /// quoted, is shown quoted and reads back the same.
+    #[test]
+    fn a_value_holding_a_name_word_is_quoted_and_reads_back() {
+        assert_eq!(
+            parse_pair_lines("PGOPTIONS=\"-c search_path=foo\""),
+            Ok(vec![(
+                "PGOPTIONS".to_owned(),
+                EnvValue::Literal("-c search_path=foo".to_owned())
+            )])
+        );
+        let why = parse_pair_lines("PGOPTIONS=-c search_path=foo").expect_err("two entries");
+        assert!(
+            why.contains("line 1") && why.contains("double quotes"),
+            "{why}"
+        );
+        assert!(!why.contains("search_path"), "{why}");
+        let entries = vec![
+            (
+                "PGOPTIONS".to_owned(),
+                EnvValue::Literal("-c search_path=foo".to_owned()),
+            ),
+            (
+                "MAKEFLAGS".to_owned(),
+                EnvValue::Literal("@j4 V=1".to_owned()),
+            ),
+            ("QUOTED".to_owned(), EnvValue::Literal("\"x\"".to_owned())),
+            ("PAIR".to_owned(), EnvValue::Literal("\"\"".to_owned())),
+            ("ONE".to_owned(), EnvValue::Literal("\"".to_owned())),
+            ("OPEN".to_owned(), EnvValue::Literal("\"a\" b".to_owned())),
+        ];
+        let lines = pair_lines(&entries);
+        assert_eq!(
+            lines,
+            "PGOPTIONS=\"-c search_path=foo\"\nMAKEFLAGS=\"@j4 V=1\"\nQUOTED=\"\"x\"\"\n\
+             PAIR=\"\"\"\"\nONE=\"\nOPEN=\"a\" b"
+        );
+        assert_eq!(parse_pair_lines(&lines), Ok(entries.clone()));
+        assert_eq!(
+            unshown("env", &entries, true),
+            None,
+            "every literal reads back"
+        );
+        // A secret reference has no quoted form: one that would read as two entries is named.
+        let secret = vec![("TOKEN".to_owned(), EnvValue::Secret("docs B=1".to_owned()))];
+        let why = unshown("env", &secret, true).expect("refused one per line");
+        assert!(
+            why.contains("env `TOKEN`") && !why.contains("docs"),
+            "{why}"
+        );
+        assert_eq!(
+            unshown("env", &secret, false),
+            None,
+            "the word form quotes it"
         );
     }
 
