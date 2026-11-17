@@ -143,6 +143,9 @@ executor    = ["w"]  # executor
 probe       = ["p"]  # probe
 edit_spec   = ["s"]  # edit probe spec
 log_level   = ["v"]  # worker log level
+tools       = ["c"]  # code tools
+install     = ["i"]  # install or update
+cancel      = ["x"]  # cancel install
 
 [settings.personas]
 body       = ["b"]              # edit body

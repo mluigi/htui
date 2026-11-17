@@ -587,6 +587,12 @@ pub enum Act {
     BoxesEditSpec,
     /// `settings.boxes.log_level`: cycle the box's worker log level and save it (MOD-122 M2 D11).
     BoxesLogLevel,
+    /// `settings.boxes.tools`: open this box's code tools list (MOD-179 M2-D3).
+    BoxesTools,
+    /// `settings.boxes.install`: install or update the highlighted code tool (MOD-179 M2-D3).
+    BoxesInstall,
+    /// `settings.boxes.cancel`: cancel the running code tool install (MOD-179 M2-D4).
+    BoxesCancel,
     /// `settings.personas.body`: edit the persona's body.
     PersonasBody,
     /// `settings.personas.rules`: edit the persona's rules.
@@ -1562,6 +1568,31 @@ pub static CATALOGUE: &[ActionSpec] = &[
         "log_level",
         &["v"],
         "worker log level",
+    ),
+    // boxes.rs:1458: MOD-179 M2-D3, this box's code tools only.
+    row(
+        Act::BoxesTools,
+        SettingsBoxes,
+        "tools",
+        &["c"],
+        "code tools",
+    ),
+    // boxes.rs:1048: MOD-179 M2-D3, in the code tools list; one act installs or updates (the
+    // plan decides).
+    row(
+        Act::BoxesInstall,
+        SettingsBoxes,
+        "install",
+        &["i"],
+        "install or update",
+    ),
+    // boxes.rs:1049, 1461: MOD-179 M2-D4, while a code tool install is planned or runs.
+    row(
+        Act::BoxesCancel,
+        SettingsBoxes,
+        "cancel",
+        &["x"],
+        "cancel install",
     ),
     // [settings.personas]
     // personas.rs:444 `'b'`.
@@ -3164,6 +3195,9 @@ mod tests {
         Act::LeaveStop,
         Act::WorkspacesTarget,
         Act::RunsCollect,
+        Act::BoxesTools,
+        Act::BoxesInstall,
+        Act::BoxesCancel,
     ];
 
     /// `act`'s index in [`ALL`]. No wildcard arm: a new variant fails to compile here until it is
@@ -3428,6 +3462,9 @@ mod tests {
             Act::LeaveStop => 255,
             Act::WorkspacesTarget => 256,
             Act::RunsCollect => 257,
+            Act::BoxesTools => 258,
+            Act::BoxesInstall => 259,
+            Act::BoxesCancel => 260,
         }
     }
 
@@ -3471,7 +3508,8 @@ mod tests {
         // MOD-116 M3 D14: `workspaces.new` took the retired `settings.hierarchy.new_workspace`'s
         // slot, 256.
         // MOD-132 M3 P8: `backlog.runs.collect`, 258.
-        assert_eq!(CATALOGUE.len(), 258);
+        // MOD-179 M2: `settings.boxes.tools`, `install` and `cancel`, 261.
+        assert_eq!(CATALOGUE.len(), 261);
         let acts: HashSet<Act> = CATALOGUE.iter().map(|row| row.act).collect();
         assert_eq!(acts.len(), CATALOGUE.len(), "an act has two rows");
         for row in CATALOGUE {

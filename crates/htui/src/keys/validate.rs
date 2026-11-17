@@ -1472,6 +1472,12 @@ mod tests {
                     r#"[global] quit = "x": "x" is already settings.agents.cancel (default) in Settings > Agents"#
                         .to_owned()
                 ),
+                // MOD-179 M2: and `x` cancels a code tool install in Settings > Boxes.
+                (
+                    2,
+                    r#"[global] quit = "x": "x" is already settings.boxes.cancel (default) in Settings > Boxes"#
+                        .to_owned()
+                ),
                 (
                     2,
                     r#"[global] quit = "x": "x" is already skills.attach.detach (default) in Skills > Library > Attachments"#
@@ -1607,10 +1613,19 @@ mod tests {
     }
 
     /// MOD-67 M5 R1 M1 (a): the Chat replay resolves its own acts before its swallow, so they may
-    /// take `i`; only a global act there is shadowed.
+    /// take `i`; only a global act there is shadowed. MOD-179 M2: the Boxes code tools list binds
+    /// `back` beside `settings.boxes.install = i`, so `[common] back = ["i"]` clashes there, and
+    /// there only: the Chat replay still takes it.
     #[test]
     fn the_chat_replays_own_acts_may_take_its_swallowed_keys() {
-        assert_eq!(errors("[common]\nback = [\"i\"]\n"), []);
+        assert_eq!(
+            errors("[common]\nback = [\"i\"]\n"),
+            [(
+                2,
+                r#"[common] back = "i": "i" is already settings.boxes.install (default) in the Boxes code tools list"#
+                    .to_owned()
+            )]
+        );
         assert_eq!(errors("[chat]\nthoughts = [\"i\"]\n"), []);
     }
 

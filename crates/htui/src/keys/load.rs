@@ -830,12 +830,13 @@ mod tests {
             None,
             "Esc alone is the default"
         );
-        // A view's override of a shared verb keeps the shared row's Esc too.
+        // A view's override of a shared verb keeps the shared row's Esc too. `z`, a chord no
+        // Boxes stack binds (MOD-179 M2: `x` is `settings.boxes.cancel` now).
         let keys =
-            load_str("version = 2\n[settings.boxes]\ndismiss = [\"x\"]\n").expect("it loads");
+            load_str("version = 2\n[settings.boxes]\ndismiss = [\"z\"]\n").expect("it loads");
         assert_eq!(
             keys.chords(Context::SettingsBoxes, Act::Dismiss),
-            [chord("x"), chord("esc")]
+            [chord("z"), chord("esc")]
         );
     }
 
@@ -1245,6 +1246,11 @@ quit = ["x", "shift-a"]
                 13,
                 r#"[global] quit = "x": "x" is already settings.agents.cancel (default) in Settings > Agents"#,
             ),
+            // MOD-179 M2: and `x` cancels a code tool install in Settings > Boxes.
+            (
+                13,
+                r#"[global] quit = "x": "x" is already settings.boxes.cancel (default) in Settings > Boxes"#,
+            ),
             // MOD-67 M4: and `x` detaches in the Library's attachments pane.
             (
                 13,
@@ -1475,8 +1481,9 @@ quit = ["x", "shift-a"]
 
     #[test]
     fn a_view_table_refuses_what_none_of_its_modes_offer() {
-        let boxes = "has edit_tags, edit_quirks, executor, probe, edit_spec, log_level, and may \
-                     override down, up, yes, no, save, reload, dismiss, next_section, prev_section";
+        let boxes = "has edit_tags, edit_quirks, executor, probe, edit_spec, log_level, tools, \
+                     install, cancel, and may override down, up, yes, no, save, reload, back, \
+                     dismiss, next_section, prev_section";
         assert_eq!(
             errors("[settings.boxes]\nedit = \"E\"\n"),
             one(

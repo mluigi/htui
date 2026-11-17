@@ -575,6 +575,8 @@ pub const BOXES_BROWSE: Stack<'static> = Stack::new(&[
             Act::BoxesProbe,
             Act::BoxesEditSpec,
             Act::BoxesLogLevel,
+            Act::BoxesTools,
+            Act::BoxesCancel,
         ],
     ),
     SETTINGS,
@@ -595,6 +597,30 @@ pub const BOXES_EDITOR: Stack<'static> = Stack::new(&[
 /// Settings > Boxes, the executor question.
 pub const BOXES_EXECUTOR: Stack<'static> =
     Stack::new(&[Layer::view(Context::SettingsBoxes, &[]), CONFIRM, MODAL]);
+
+/// Settings > Boxes, this box's code tools list (MOD-179 M2-D3), with no consent open.
+pub const BOXES_TOOLS: Stack<'static> = Stack::new(&[
+    Layer::view(
+        Context::SettingsBoxes,
+        &[Act::BoxesInstall, Act::BoxesCancel],
+    ),
+    SETTINGS,
+    Layer::only(Context::Common, &[Act::Reload, Act::Back]),
+    LIST,
+    HISTORY,
+    GLOBAL,
+]);
+
+/// Settings > Boxes, the code tool install question (MOD-179 M2-D4). Its own stack rather than
+/// `AGENTS_CONSENT`, whose view layer is Settings > Agents': a `[settings.boxes]` override applies
+/// here and a `[settings.agents]` one does not.
+pub const BOXES_CONSENT: Stack<'static> = Stack::new(&[
+    Layer::view(Context::SettingsBoxes, &[]),
+    SETTINGS,
+    CONFIRM,
+    HISTORY,
+    GLOBAL,
+]);
 
 /// Settings > Personas, browsing.
 pub const PERSONAS_BROWSE: Stack<'static> = Stack::new(&[
@@ -1596,6 +1622,8 @@ mod tests {
         BOXES_BROWSE,
         BOXES_EDITOR,
         BOXES_EXECUTOR,
+        BOXES_TOOLS,
+        BOXES_CONSENT,
         PERSONAS_BROWSE,
         PERSONAS_FORM,
         PERSONAS_EDITOR,
@@ -1684,6 +1712,8 @@ mod tests {
         ("CONNECTION_BROWSE", &[SETTINGS_TAB_RS]),
         ("QDRANT_BROWSE", &[SETTINGS_TAB_RS]),
         ("BOXES_BROWSE", &[SETTINGS_TAB_RS]),
+        ("BOXES_TOOLS", &[SETTINGS_TAB_RS]),
+        ("BOXES_CONSENT", &[SETTINGS_TAB_RS]),
         ("PERSONAS_BROWSE", &[SETTINGS_TAB_RS]),
         ("SECRETS_BROWSE", &[SETTINGS_TAB_RS]),
         ("QUEUE_BROWSE", &[SETTINGS_TAB_RS]),
@@ -1835,6 +1865,11 @@ mod tests {
         );
         // MOD-122 M2 F8: `v` cycles the worker log level; section navigation is untouched.
         assert_eq!(resolve(BOXES_BROWSE, "v"), [Act::BoxesLogLevel]);
+        // MOD-179 M2-D3: `c` opens this box's code tools; `i` installs there, `Esc` goes back.
+        assert_eq!(resolve(BOXES_BROWSE, "c"), [Act::BoxesTools]);
+        assert_eq!(resolve(BOXES_TOOLS, "i"), [Act::BoxesInstall]);
+        assert_eq!(resolve(BOXES_TOOLS, "esc"), [Act::Back]);
+        assert_eq!(resolve(BOXES_CONSENT, "y"), [Act::ConfirmYes]);
         assert_eq!(resolve(BOXES_BROWSE, "shift-right"), [Act::NextSection]);
         assert_eq!(resolve(BOXES_BROWSE, "shift-left"), [Act::PrevSection]);
         assert_eq!(resolve(KINDS_BROWSE, "g"), [Act::KindsGraph]);
@@ -2479,7 +2514,8 @@ mod tests {
         // MOD-116 M1 D10: the Workspaces tab's took the retired switcher's place, still 98;
         // MOD-116 M2 D6: its question's, 99; MOD-116 M3 D14: its chooser's and forms', 101;
         // MOD-127 M3 T10: the Commands view's three, 104; M3 T11: the Env presets view's, 107.
-        assert_eq!(views.len(), 107);
+        // MOD-179 M2: the Boxes code tools list and its install question, 109.
+        assert_eq!(views.len(), 109);
         for &&(phrase, stack) in &views {
             let first = stack.layers()[0];
             assert!(first.inherits(), "{phrase}: layer 0 is not a view layer");

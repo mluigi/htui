@@ -262,6 +262,8 @@ mod binary {
                     r#"13: [global] quit = "shift-a": write a shifted letter as "A""#.to_owned(),
                     r#"13: [global] quit = "x": "x" is already settings.agents.cancel (default) in Settings > Agents"#
                         .to_owned(),
+                    r#"13: [global] quit = "x": "x" is already settings.boxes.cancel (default) in Settings > Boxes"#
+                        .to_owned(),
                     r#"13: [global] quit = "x": "x" is already skills.attach.detach (default) in Skills > Library > Attachments"#
                         .to_owned(),
                     r#"13: [global] quit = "x": "x" is already backlog.runs.reject (default) in Backlog > Runs"#
