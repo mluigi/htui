@@ -7,6 +7,7 @@
 //! selection band mark the cursor), `kit::empty` the empty state, and the key hint sits on the
 //! modal's bottom border.
 
+use std::borrow::Cow;
 use std::cell::Cell;
 
 use htui_core::model::{ItemId, RunId, Scope, StepId};
@@ -17,7 +18,7 @@ use ratatui::text::Line;
 use ratatui::widgets::Paragraph;
 
 use crate::app::{Action, Ctx, Handled, OverlayAction, RevealTarget};
-use crate::keys::{Act, Hint, HintSpec, KeyChord, Stack, views};
+use crate::keys::{Act, Hint, HintSpec, KeyChord, Keys, Stack, views};
 use crate::store_worker::{StoreReply, StoreRequest};
 use crate::ui::Theme;
 use crate::ui::cells::{self, cell_width, clip_line};
@@ -25,6 +26,7 @@ use crate::ui::kit::empty::{self, NextStep};
 use crate::ui::kit::list::{self, Row, RowKind};
 use crate::ui::kit::modal::{Modal, ModalSize};
 use crate::ui::overlay::registry::{Overlay, OverlayId};
+use crate::ui::tabs::backlog::detail::runs::COLLECT_UNBOUND;
 use crossterm::event::KeyEvent;
 
 /// The margin in front of every row, after the list's gutter, so the columns stay put whether or
@@ -192,18 +194,18 @@ struct Columns {
     step: usize,
     /// The reason's label.
     label: usize,
-    /// The reason's text.
+    /// The reason's text, as [`shown_text`] shows it.
     text: usize,
 }
 
 impl Columns {
-    fn of(rows: &[WaitingRow]) -> Self {
+    fn of(rows: &[WaitingRow], keys: &Keys) -> Self {
         let widest = |cell: &dyn Fn(&WaitingRow) -> usize| rows.iter().map(cell).max().unwrap_or(0);
         Self {
             key: widest(&|row| cell_width(&row.display_key)),
             step: widest(&|row| cell_width(step_text(row))),
             label: widest(&|row| cell_width(row.reason.label())),
-            text: widest(&|row| cell_width(&row.text)),
+            text: widest(&|row| cell_width(&shown_text(row, keys))),
         }
     }
 
@@ -223,9 +225,26 @@ fn step_text(row: &WaitingRow) -> &str {
     }
 }
 
+/// The text a row shows: its own, and (MOD-132 M3 P10) on a `collect` row the key that answers
+/// it, ` - <key> collects it` through the Runs pane's browse stack, so a rebound key is the one
+/// named, or ` - ` and where to bind one.
+fn shown_text<'a>(row: &'a WaitingRow, keys: &Keys) -> Cow<'a, str> {
+    if row.reason != WaitingReason::Collect {
+        return Cow::Borrowed(&row.text);
+    }
+    let named = keys
+        .label(views::RUNS_BROWSE, Act::RunsCollect)
+        .map_or_else(
+            || COLLECT_UNBOUND.to_owned(),
+            |key| format!("{key} collects it"),
+        );
+    Cow::Owned(format!("{} - {named}", row.text))
+}
+
 /// One row: `{LEAD}{key}{GAP}{step}{GAP}{label}{GAP}{text}`, the first three padded to their
-/// column. The text is whole: the list cuts it at the box's edge with an ellipsis.
-fn item_row(row: &WaitingRow, columns: &Columns, theme: &Theme) -> Row<'static> {
+/// column. The text is whole ([`shown_text`]): the list cuts it at the box's edge with an
+/// ellipsis.
+fn item_row(row: &WaitingRow, columns: &Columns, keys: &Keys, theme: &Theme) -> Row<'static> {
     Row {
         line: Line::styled(
             format!(
@@ -233,7 +252,7 @@ fn item_row(row: &WaitingRow, columns: &Columns, theme: &Theme) -> Row<'static> 
                 cells::fit(&row.display_key, columns.key),
                 cells::fit(step_text(row), columns.step),
                 cells::fit(row.reason.label(), columns.label),
-                row.text,
+                shown_text(row, keys),
             ),
             theme.base,
         ),
@@ -304,7 +323,7 @@ impl Overlay for WaitingList {
         let waiting = ctx.top_bar.waiting.as_ref();
         let rows = waiting.map_or(&[][..], |view| view.rows.as_slice());
         let theme = ctx.theme;
-        let columns = Columns::of(rows);
+        let columns = Columns::of(rows, ctx.keys());
         let body = Body::of(waiting);
         let notes = Self::notes(waiting, theme);
         let hint = ctx.keys().hint(views::WAITING_LIST, HINT);
@@ -341,7 +360,7 @@ impl Overlay for WaitingList {
                 let offset = list::scroll_into_view(at, 0, usize::from(body_area.height), total);
                 let item_rows: Vec<Row<'static>> = rows
                     .iter()
-                    .map(|row| item_row(row, &columns, theme))
+                    .map(|row| item_row(row, &columns, ctx.keys(), theme))
                     .collect();
                 list::render(
                     frame,
@@ -714,10 +733,10 @@ mod tests {
             permission("ANA-2", ids::HTUI_ANA_2),
             reopen("FEAT-2", ids::HTUI_FEAT_2),
         ];
-        let columns = Columns::of(&rows);
+        let columns = Columns::of(&rows, Keys::compiled());
         let lines: Vec<Line<'static>> = rows
             .iter()
-            .map(|row| item_row(row, &columns, &Theme::default()).line)
+            .map(|row| item_row(row, &columns, Keys::compiled(), &Theme::default()).line)
             .collect();
         assert_eq!(
             texts(&lines),
@@ -726,6 +745,73 @@ mod tests {
                 " ANA-2   prd 0.1  permission  edit: src/lib.rs",
                 " FEAT-2  \u{2014}        unblock     blocked, no active run: u reopens it",
             ]
+        );
+    }
+
+    /// A run parked at its `collect` stage, waiting on the person.
+    fn collect(key: &str, item: ItemId) -> WaitingRow {
+        WaitingRow {
+            step_label: "collect branch".to_owned(),
+            reason: WaitingReason::Collect,
+            text: "`web` needs your confirmation: .envrc".to_owned(),
+            ..gate(key, item)
+        }
+    }
+
+    /// MOD-132 M3 P10: a `collect` row names the collect key after its text, and the column
+    /// widths count it, so the row is whole in the box. Snapshot.
+    #[test]
+    fn a_collect_row_names_the_collect_key() {
+        let rows = vec![
+            gate("ANA-2", ids::HTUI_ANA_2),
+            collect("FEAT-1", ids::HTUI_FEAT_1),
+        ];
+        let keys = Keys::compiled();
+        let columns = Columns::of(&rows, keys);
+        let lines: Vec<Line<'static>> = rows
+            .iter()
+            .map(|row| item_row(row, &columns, keys, &Theme::default()).line)
+            .collect();
+        let named = "`web` needs your confirmation: .envrc - b collects it";
+        assert_eq!(
+            texts(&lines),
+            vec![
+                " ANA-2   prd 0.1         gate     gate".to_owned(),
+                format!(" FEAT-1  collect branch  collect  {named}"),
+            ]
+        );
+        assert_eq!(columns.text, cell_width(named));
+        let bench = Bench::over(Some(view(rows)));
+        let rendered = bench.render(&WaitingList::new());
+        assert!(rendered.contains(named), "{rendered}");
+        insta::assert_snapshot!("collect_row", rendered);
+    }
+
+    /// MOD-132 M3 P10: a rebound collect key is the one the row names; an unbound one says
+    /// where to bind it.
+    #[test]
+    fn a_rebound_collect_key_is_the_one_named() {
+        let mut bench = Bench::over(Some(view(vec![collect("FEAT-1", ids::HTUI_FEAT_1)])));
+        bench.keys = crate::keys::load_str("version = 2\n[backlog.runs]\ncollect = \"ctrl-b\"\n")
+            .expect("loads");
+        let rendered = bench.render(&WaitingList::new());
+        assert!(
+            rendered.contains(".envrc - Ctrl+b collects it"),
+            "{rendered}"
+        );
+        // Unbound, the sentence is longer than the 100-column bench: the shown text is checked.
+        let unbound =
+            crate::keys::load_str("version = 2\n[backlog.runs]\ncollect = []\n").expect("loads");
+        let row = collect("FEAT-1", ids::HTUI_FEAT_1);
+        assert_eq!(
+            shown_text(&row, &unbound),
+            "`web` needs your confirmation: .envrc - bind backlog.runs.collect in keys.toml to \
+             collect it"
+        );
+        assert_eq!(
+            shown_text(&gate("ANA-2", ids::HTUI_ANA_2), &unbound),
+            "gate",
+            "only a collect row names the key"
         );
     }
 
