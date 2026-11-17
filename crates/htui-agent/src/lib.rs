@@ -171,6 +171,11 @@ pub use install::{
     Manifest, ManualSteps, PlanError, REGISTRY_BASE, RegistryAgent, RegistryDocument,
     RegistrySource, STAGING_MAX_AGE, SweepReport, Throttle, install, plan as plan_install,
 };
+// `plan_tool_install`/`install_tool`, not `plan`/`install`: the agent installer holds the bare
+// names, and at the crate root a tool's pre-flight must say which target it plans (MOD-179 D1).
+pub use install::tool::{
+    ToolJob, ToolOutcome, ToolPlan, ToolSeed, install as install_tool, plan as plan_tool_install,
+};
 pub use launch::{
     AcpSettings, AgentLaunch, AgentSettings, CliSettings, ClientCapabilities, CredentialProbe,
     Discovery, FallbackCommand, Install, InstallSource, PlatformGlob, QuotaSettings, QuotaSource,

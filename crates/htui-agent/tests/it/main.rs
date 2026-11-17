@@ -26,6 +26,11 @@ mod recorder;
 mod relay;
 mod replay;
 mod target_channel;
+mod tool_archive;
+mod tool_manager;
+mod tool_plan;
+mod tool_seed;
+mod tool_support;
 #[path = "../../../../tests/rust/write_executable.rs"]
 mod write_executable;
 

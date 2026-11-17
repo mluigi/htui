@@ -337,6 +337,79 @@ fn the_installer_names_no_vendor() {
     );
 }
 
+/// The `src/` half of `R-AGT-5` for MOD-179's tool installer (plan D3, D12): which tools exist,
+/// and every package, repo and bucket they come from, is `install/tool/tools.json`'s to name. The
+/// installer's code knows managers (a closed vocabulary of mechanisms) and never a tool, so a
+/// `match key { "<tool>" => .. }` is the hard-coded tool this sweep exists to forbid.
+///
+/// Scoped to `crates/htui-agent/src/install/**/*.rs`, and identifier-bounded, because a crate-wide
+/// substring sweep cannot hold: `excerpt.rs` names one of these tools in a doc, and `install/mod.rs`
+/// has a `headroom_factor` that is no tool at all. The JSON seeds are data and are exempt, as
+/// `spec.json` already names tools.
+#[test]
+fn the_tool_installer_names_no_tool() {
+    /// The tools of the seed and the coordinates they install from.
+    const VOCABULARY: [&str; 9] = [
+        "gortex",
+        "serena",
+        "graphify",
+        "headroom",
+        "zzet",
+        "gortexhq",
+        "graphifyy",
+        "headroom-ai",
+        "serena-agent",
+    ];
+
+    let mut swept = 0;
+    let mut offenders = Vec::new();
+    for path in tree_files() {
+        let parts: Vec<&std::ffi::OsStr> = path.components().map(|part| part.as_os_str()).collect();
+        let under_install = parts
+            .windows(3)
+            .any(|window| window == ["htui-agent", "src", "install"]);
+        if !under_install || path.extension().is_none_or(|ext| ext != "rs") {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        swept += 1;
+        for name in VOCABULARY {
+            if names_identifier(production_half(&text), name) {
+                offenders.push(format!("{}: {name}", path.display()));
+            }
+        }
+    }
+
+    assert!(swept > 0, "the sweep found no `install/` source to read");
+    assert!(
+        offenders.is_empty(),
+        "`R-AGT-5` says a tool costs a seed entry and no source change, so an installer that \
+         spells one has stopped being data-driven: {offenders:?}"
+    );
+}
+
+/// Whether `text` holds `name` with no identifier character on either side: `headroom` matches in
+/// `"headroom"` and `headroom-ai`, and not in `headroom_factor`.
+fn names_identifier(text: &str, name: &str) -> bool {
+    let ident = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    text.match_indices(name).any(|(at, _)| {
+        let before = text[..at].chars().next_back();
+        let after = text[at + name.len()..].chars().next();
+        !before.is_some_and(ident) && !after.is_some_and(ident)
+    })
+}
+
+#[test]
+fn the_identifier_bound_is_the_one_the_tool_sweep_needs() {
+    assert!(names_identifier("let x = \"headroom\";", "headroom"));
+    assert!(names_identifier("uv tool install headroom-ai", "headroom"));
+    assert!(!names_identifier("config.headroom_factor", "headroom"));
+    assert!(!names_identifier("DISK_HEADROOM_FACTOR", "headroom"));
+    assert!(!names_identifier("myserena", "serena"));
+}
+
 /// The `src/` half of `R-AGT-5` for MOD-97's billing strip (plan D2): which variables move a
 /// session onto API billing is row data (`agent.settings.api_billing_env`, seeded on the
 /// subscription rows), and no production source spells one. A row without the list strips nothing,
