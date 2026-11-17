@@ -68,6 +68,12 @@ pub const LIGHT_MODEL_MAX_CHARS: usize = 200;
 /// which falls back to the same fourteen for anything outside `1..=365`.
 pub const LOG_RETENTION_DAYS_DEFAULT: u64 = 14;
 
+/// MOD-166 M1 D9: `memory_suspect_retire_days`'s compiled default, fourteen days: how long a
+/// suspect memory entry waits before the freshness sweep retires it. An App **and** Project key
+/// with no seeded row, like `memory_capture`; [`resolve_memory_suspect_retire_days`] falls back to
+/// it for anything outside `1..=365`.
+pub const MEMORY_SUSPECT_RETIRE_DAYS_DEFAULT: u32 = 14;
+
 /// `project.settings.allow_env_files`'s compiled default: a provider project whose session trees
 /// hold env files is refused (MOD-89 D3, D4). Not a field of [`Defaults`]: no App rung.
 pub const ALLOW_ENV_FILES_DEFAULT: bool = false;
@@ -143,6 +149,7 @@ impl Defaults {
             SettingKey::LogRetentionDays => Value::from(LOG_RETENTION_DAYS_DEFAULT),
             SettingKey::MaxSkillTokens => Value::from(self.max_skill_tokens),
             SettingKey::MemoryCapture => Value::Bool(MEMORY_CAPTURE_DEFAULT),
+            SettingKey::MemorySuspectRetireDays => Value::from(MEMORY_SUSPECT_RETIRE_DAYS_DEFAULT),
             SettingKey::PromptReserveFraction => {
                 Value::from(f64::from(self.prompt_reserve_fraction_bp) / 10_000.0)
             }
@@ -177,6 +184,7 @@ impl Defaults {
             SettingKey::LogRetentionDays => LOG_RETENTION_DAYS_DEFAULT.cast_signed(),
             SettingKey::MaxSkillTokens => self.max_skill_tokens,
             SettingKey::MemoryCapture => i64::from(MEMORY_CAPTURE_DEFAULT),
+            SettingKey::MemorySuspectRetireDays => i64::from(MEMORY_SUSPECT_RETIRE_DAYS_DEFAULT),
             SettingKey::PromptReserveFraction => i64::from(self.prompt_reserve_fraction_bp),
             SettingKey::UpstreamHops => i64::from(self.prompt_upstream_hops),
             SettingKey::TokenBudget => self.token_budget,
@@ -184,13 +192,14 @@ impl Defaults {
     }
 }
 
-/// The seventeen keys of the registry — ANA-5 §5.3's ten `app_setting` keys, two project-only
+/// The eighteen keys of the registry — ANA-5 §5.3's ten `app_setting` keys, two project-only
 /// switches, MOD-33's `box_hostname` and MOD-89's `allow_env_files`, MOD-133's project-only
 /// `integrate` (the project's default [`IntegrateMode`]), MOD-163's
 /// `memory_capture`, a switch both the App and the Project rung hold, MOD-141's
 /// `compete_fan_out`, a switch only the App rung holds, MOD-164's `light_model`, an agent and
-/// model only the App rung holds, and MOD-122's `log_retention_days`, a number of days only the
-/// App rung holds — declared in **key byte order**: the discriminant indexes [`SPECS`].
+/// model only the App rung holds, MOD-122's `log_retention_days`, a number of days only the
+/// App rung holds, and MOD-166's `memory_suspect_retire_days`, a number of days both the App
+/// and the Project rung hold — declared in **key byte order**: the discriminant indexes [`SPECS`].
 ///
 /// A typed key rather than a `&str`, because the writer this exists for is the one place a typo
 /// used to be invisible: `positive_i64` treats an unknown key exactly as it treats a malformed
@@ -230,17 +239,21 @@ pub enum SettingKey {
     MaxSkillTokens = 12,
     /// `memory_capture`, MOD-163 D19: automatic memory capture at run end; read by MOD-164.
     MemoryCapture = 13,
+    /// `memory_suspect_retire_days`, MOD-166 M1 D9: the days a suspect memory entry waits before
+    /// the freshness sweep retires it; App and Project, read by
+    /// [`resolve_memory_suspect_retire_days`].
+    MemorySuspectRetireDays = 14,
     /// `prompt_reserve_fraction`, the one [`SettingKind::Fraction`] of the App keys.
-    PromptReserveFraction = 14,
+    PromptReserveFraction = 15,
     /// `prompt_upstream_hops` on the App rung, `upstream_hops` on a project (flag A).
-    UpstreamHops = 15,
+    UpstreamHops = 16,
     /// `token_budget`, the only key all three rungs accept.
-    TokenBudget = 16,
+    TokenBudget = 17,
 }
 
 impl SettingKey {
     /// Every key, in key byte order. Not the `app_setting` list — that is [`Self::app_keys`].
-    pub const ALL: [Self; 17] = [
+    pub const ALL: [Self; 18] = [
         Self::AllowEnvFiles,
         Self::BoxHostname,
         Self::CompeteFanOut,
@@ -255,6 +268,7 @@ impl SettingKey {
         Self::LogRetentionDays,
         Self::MaxSkillTokens,
         Self::MemoryCapture,
+        Self::MemorySuspectRetireDays,
         Self::PromptReserveFraction,
         Self::UpstreamHops,
         Self::TokenBudget,
@@ -262,8 +276,9 @@ impl SettingKey {
 
     /// The keys whose spec admits the `App` rung, in [`Self::ALL`] order: the ten `app_setting`
     /// keys migration `0002` seeds plus MOD-163's unseeded `memory_capture`, MOD-141's unseeded
-    /// `compete_fan_out`, MOD-164's unseeded `light_model` and MOD-122's unseeded
-    /// `log_retention_days`, and no project-only key (MOD-33 D276). [`Defaults::as_rows`] and the `app` group of `Settings > Prompt` iterate this, never
+    /// `compete_fan_out`, MOD-164's unseeded `light_model`, MOD-122's unseeded
+    /// `log_retention_days` and MOD-166's unseeded `memory_suspect_retire_days`, and no
+    /// project-only key (MOD-33 D276). [`Defaults::as_rows`] and the `app` group of `Settings > Prompt` iterate this, never
     /// `ALL`.
     pub fn app_keys() -> impl Iterator<Item = Self> {
         Self::ALL
@@ -283,7 +298,7 @@ impl SettingKey {
         self.spec().key
     }
 
-    /// The reverse of [`Self::key`], `None` for a string outside the seventeen.
+    /// The reverse of [`Self::key`], `None` for a string outside the eighteen.
     ///
     /// The two MOD-6 cache keys (`cache_refresh_seconds`, `cache_overlap_seconds`) are deliberately
     /// outside: their reader is `connect.rs`'s own `> 0` rule and the `0002` pin asserts exactly
@@ -416,7 +431,7 @@ pub struct SettingSpec {
 const U32_MAX: i64 = u32::MAX as i64;
 
 /// The registry, indexed by [`SettingKey`]'s discriminant.
-pub const SPECS: [SettingSpec; 17] = [
+pub const SPECS: [SettingSpec; 18] = [
     SettingSpec {
         key: "allow_env_files",
         project_key: Some("allow_env_files"),
@@ -571,6 +586,17 @@ pub const SPECS: [SettingSpec; 17] = [
         not_above: None,
         unit: "on/off",
         doc: "Automatic memory capture at run end (takes effect with automatic capture, MOD-164).",
+    },
+    SettingSpec {
+        key: "memory_suspect_retire_days",
+        project_key: Some("memory_suspect_retire_days"),
+        kind: SettingKind::Integer,
+        min: 1,
+        max: 365,
+        rungs: Rungs::APP.or(Rungs::PROJECT),
+        not_above: None,
+        unit: "days",
+        doc: "Days a suspect memory entry waits before the freshness sweep retires it.",
     },
     SettingSpec {
         key: "prompt_reserve_fraction",
@@ -956,6 +982,27 @@ pub fn resolve_memory_capture(project: Option<&Value>, app: &BTreeMap<String, Va
         .unwrap_or(MEMORY_CAPTURE_DEFAULT)
 }
 
+/// `memory_suspect_retire_days` (MOD-166 M1 D9): the project's value, else the `app_setting`
+/// row's, else [`MEMORY_SUSPECT_RETIRE_DAYS_DEFAULT`]. A value outside the spec's `1..=365`,
+/// or anything but a JSON whole number, is not a value and the next rung answers, so the sweep
+/// never waits a number of days the writer would have refused.
+#[must_use]
+pub fn resolve_memory_suspect_retire_days(
+    project: Option<&Value>,
+    app: &BTreeMap<String, Value>,
+) -> u32 {
+    let spec = SettingKey::MemorySuspectRetireDays.spec();
+    let days = |value: Option<&Value>| {
+        value
+            .and_then(Value::as_i64)
+            .filter(|n| (spec.min..=spec.max).contains(n))
+            .and_then(|n| u32::try_from(n).ok())
+    };
+    days(project_key(project, spec.project_key.unwrap_or(spec.key)))
+        .or_else(|| days(app.get(spec.key)))
+        .unwrap_or(MEMORY_SUSPECT_RETIRE_DAYS_DEFAULT)
+}
+
 /// `compete_fan_out` (MOD-141 M2 D5): the `app_setting` row's boolean, else
 /// [`COMPETE_FAN_OUT_DEFAULT`] (off). The house fall-through rule: absent, `null` or a
 /// non-boolean is not a value. Only the graph editor reads it; the engine runs a compete node
@@ -1124,26 +1171,31 @@ mod tests {
         assert_eq!(rows.len(), 10, "ANA-5 §5.3 reserves ten keys, got {rows:?}");
         let mut expected = rows.clone();
         expected.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
-        // MOD-163 D19, MOD-141 M2 D5, MOD-164 D7 and MOD-122 M3 D6: `memory_capture`,
-        // `compete_fan_out`, `light_model` and `log_retention_days` are App keys 0002 does not
-        // seed; their readers fall through to the compiled defaults, so the seeded ten are the
-        // rows without them.
+        // MOD-163 D19, MOD-141 M2 D5, MOD-164 D7, MOD-122 M3 D6 and MOD-166 M1 D9:
+        // `memory_capture`, `compete_fan_out`, `light_model`, `log_retention_days` and
+        // `memory_suspect_retire_days` are App keys 0002 does not seed; their readers fall through
+        // to the compiled defaults, so the seeded ten are the rows without them.
         let rows = DEFAULTS.as_rows();
         assert_eq!(
             rows.len(),
-            14,
+            15,
             "0002's ten rows plus the unseeded `memory_capture`, `compete_fan_out`, \
-             `light_model` and `log_retention_days`"
+             `light_model`, `log_retention_days` and `memory_suspect_retire_days`"
         );
         assert!(rows.contains(&("memory_capture", Value::Bool(true))));
         assert!(rows.contains(&("compete_fan_out", Value::Bool(false))));
         assert!(rows.contains(&("light_model", Value::Null)));
         assert!(rows.contains(&("log_retention_days", json!(14))));
+        assert!(rows.contains(&("memory_suspect_retire_days", json!(14))));
         assert_eq!(
             rows.into_iter()
                 .filter(|(key, _)| !matches!(
                     *key,
-                    "memory_capture" | "compete_fan_out" | "light_model" | "log_retention_days"
+                    "memory_capture"
+                        | "compete_fan_out"
+                        | "light_model"
+                        | "log_retention_days"
+                        | "memory_suspect_retire_days"
                 ))
                 .collect::<Vec<_>>(),
             expected
@@ -1377,6 +1429,137 @@ mod tests {
         assert!(
             !resolve_memory_capture(Some(&json!({"memory_capture": "no"})), &off),
             "a non-boolean is not a value, so the App row answers"
+        );
+    }
+
+    /// MOD-166 M1 D9: the days a suspect memory entry waits before the sweep retires it. An App
+    /// and Project whole number of days in `1..=365`, default 14, under the same name on both
+    /// rungs.
+    #[test]
+    fn memory_suspect_retire_days_is_an_app_and_project_integer() {
+        let key = SettingKey::MemorySuspectRetireDays;
+        let spec = key.spec();
+        assert_eq!(
+            *spec,
+            SettingSpec {
+                key: "memory_suspect_retire_days",
+                project_key: Some("memory_suspect_retire_days"),
+                kind: SettingKind::Integer,
+                min: 1,
+                max: 365,
+                rungs: Rungs::APP.or(Rungs::PROJECT),
+                not_above: None,
+                unit: "days",
+                doc: spec.doc,
+            }
+        );
+        assert!(!spec.doc.is_empty(), "the editor has a line to show");
+        assert_eq!(
+            SettingKey::ALL[14],
+            key,
+            "`memory_suspect_retire_days` sorts between `memory_capture` and \
+             `prompt_reserve_fraction`"
+        );
+        assert_eq!(
+            SettingKey::from_key("memory_suspect_retire_days"),
+            Some(key)
+        );
+        assert_eq!(MEMORY_SUSPECT_RETIRE_DAYS_DEFAULT, 14);
+        assert_eq!(DEFAULTS.value_of(key), json!(14), "a JSON number");
+        assert_eq!(DEFAULTS.integer(key), 14);
+        assert_eq!(rung_refusal(key, Rungs::APP), None);
+        assert_eq!(rung_refusal(key, Rungs::PROJECT), None);
+        assert!(rung_refusal(key, Rungs::PHASE).is_some());
+
+        for at in [Rungs::APP, Rungs::PROJECT] {
+            for days in [1, 14, 365] {
+                assert_eq!(
+                    validate(key, at, &json!(days), None),
+                    Ok(()),
+                    "{days} on {at}"
+                );
+            }
+            assert_eq!(
+                validate(key, at, &json!(0), None),
+                Err("`memory_suspect_retire_days` = 0 is outside 1..=365 days".to_owned())
+            );
+            assert_eq!(
+                validate(key, at, &json!(366), None),
+                Err("`memory_suspect_retire_days` = 366 is outside 1..=365 days".to_owned())
+            );
+            assert!(
+                validate(key, at, &json!("30"), None).is_err(),
+                "a string is refused, never parsed, on the {at} rung"
+            );
+            assert!(
+                validate(key, at, &json!(1.5), None).is_err(),
+                "a fraction of a day is not a value on the {at} rung"
+            );
+        }
+    }
+
+    /// MOD-166 M1 D9: the project's value, else the App row's, else 14; a value outside
+    /// `1..=365`, or not a whole number, is not a value and the next rung answers.
+    #[test]
+    fn resolve_memory_suspect_retire_days_project_then_app_then_default() {
+        let name = "memory_suspect_retire_days";
+        let none = BTreeMap::new();
+        assert_eq!(
+            resolve_memory_suspect_retire_days(None, &none),
+            14,
+            "default"
+        );
+        let thirty = app(&[(name, json!(30))]);
+        assert_eq!(
+            resolve_memory_suspect_retire_days(None, &thirty),
+            30,
+            "the App row answers when no project is given"
+        );
+        assert_eq!(
+            resolve_memory_suspect_retire_days(Some(&json!({})), &thirty),
+            30,
+            "…or when the project holds no value"
+        );
+        assert_eq!(
+            resolve_memory_suspect_retire_days(Some(&json!({ name: 7 })), &thirty),
+            7,
+            "the project beats the App row"
+        );
+        for edge in [1, 365] {
+            assert_eq!(
+                resolve_memory_suspect_retire_days(Some(&json!({ name: edge })), &thirty),
+                edge,
+                "{edge} is inside the range"
+            );
+            assert_eq!(
+                resolve_memory_suspect_retire_days(None, &app(&[(name, json!(edge))])),
+                edge
+            );
+        }
+        for bad in [
+            json!(0),
+            json!(366),
+            json!(-3),
+            json!(1.5),
+            json!("7"),
+            json!(true),
+            Value::Null,
+        ] {
+            assert_eq!(
+                resolve_memory_suspect_retire_days(Some(&json!({ name: bad.clone() })), &thirty),
+                30,
+                "a project {bad} is ignored, so the App row answers"
+            );
+            assert_eq!(
+                resolve_memory_suspect_retire_days(None, &app(&[(name, bad.clone())])),
+                14,
+                "an App {bad} is ignored, so the default answers"
+            );
+        }
+        assert_eq!(
+            resolve_memory_suspect_retire_days(Some(&json!([7])), &thirty),
+            30,
+            "a project settings value that is not an object holds no key"
         );
     }
 
@@ -1718,22 +1901,23 @@ mod tests {
 
     /// D276: the App group and `as_rows` are the `app_setting` keys, never a project-only one:
     /// `0002`'s ten plus MOD-163's unseeded `memory_capture` (D19), MOD-141's unseeded
-    /// `compete_fan_out` (M2 D5), MOD-164's unseeded `light_model` (D7) and MOD-122's unseeded
-    /// `log_retention_days` (M3 D6).
+    /// `compete_fan_out` (M2 D5), MOD-164's unseeded `light_model` (D7), MOD-122's unseeded
+    /// `log_retention_days` (M3 D6) and MOD-166's unseeded `memory_suspect_retire_days` (M1 D9).
     #[test]
     fn app_keys_are_0002s_ten_plus_memory_capture_in_byte_order() {
         let app: Vec<SettingKey> = SettingKey::app_keys().collect();
         assert_eq!(
             app.len(),
-            14,
+            15,
             "migration 0002 seeds ten rows, and `memory_capture`, `compete_fan_out`, \
-             `light_model` and `log_retention_days`, unseeded"
+             `light_model`, `log_retention_days` and `memory_suspect_retire_days`, unseeded"
         );
-        assert_eq!(SettingKey::app_keys().count(), 14);
+        assert_eq!(SettingKey::app_keys().count(), 15);
         assert!(app.contains(&SettingKey::MemoryCapture));
         assert!(app.contains(&SettingKey::CompeteFanOut));
         assert!(app.contains(&SettingKey::LightModel));
         assert!(app.contains(&SettingKey::LogRetentionDays));
+        assert!(app.contains(&SettingKey::MemorySuspectRetireDays));
         assert!(!app.contains(&SettingKey::AllowEnvFiles));
         assert!(!app.contains(&SettingKey::BoxHostname));
         assert!(!app.contains(&SettingKey::Integrate));
@@ -1856,7 +2040,7 @@ mod tests {
         sorted.dedup();
         assert_eq!(
             keys, sorted,
-            "seventeen distinct keys, strictly ascending as bytes"
+            "eighteen distinct keys, strictly ascending as bytes"
         );
         assert!(
             SettingKey::from_key("cache_refresh_seconds").is_none(),
