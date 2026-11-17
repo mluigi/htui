@@ -714,6 +714,7 @@ def install_node(node_dir, line, dl):
 
 
 def setup(args):
+    os.makedirs(T1, exist_ok=True)  # node_facts and npm run with cwd=T1; a fresh /tmp has none
     if bool(args.node_dir) == bool(args.node):
         fail("setup", "give exactly one of --node-dir (download Node) or --node (reuse one)")
     if args.node_dir:

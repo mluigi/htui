@@ -787,7 +787,7 @@ def q7_cleanup() -> dict:
     branch other than BRANCH: that tree is not the probe's."""
     key = str(WT.resolve())
     wts = _registered_worktrees()
-    if key in wts and wts[key] not in (f"refs/heads/{BRANCH}", None):
+    if key in wts and wts[key] != f"refs/heads/{BRANCH}":
         raise RuntimeError(f"q7_cleanup: {WT} is a registered worktree on {wts[key]}, "
                            f"not {BRANCH}; refusing to remove it.")
     res = {}
@@ -1235,6 +1235,9 @@ def q4live(out: Path) -> None:
     sandbox); the driver does not remove those. Each case records every path that
     appeared under ~/.gemini (`gemini_new_paths`). Permission requests are answered
     `allow_once` only (never `allow_always`), so no rule is persisted."""
+    # agy may start the user's own `gortex mcp` (gortex init writes agy MCP config), and
+    # `gortex mcp` auto-starts a daemon when none answers: refuse unless the real one is live.
+    require_real_daemon()
     gemini = Path.home() / ".gemini"
     cli_dir = gemini / "antigravity-cli/mod181-cli"
     if cli_dir.exists():

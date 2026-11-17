@@ -715,6 +715,11 @@ def main() -> None:
               flush=True)
         summarize(_merge(recs, a.out), a.out, owed_recs)
         sys.exit(130)
+    except BaseException:
+        # Any other failure: never let the exit handler run the queued (token-spending) cases.
+        kill_running()
+        pool.shutdown(wait=False, cancel_futures=True)
+        raise
     pool.shutdown(wait=True)
     if owed_recs:
         print(f"[probe] owed {sorted(r['id'] for r in owed_recs)}", flush=True)
