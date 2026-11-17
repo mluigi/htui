@@ -111,7 +111,9 @@ pub async fn plan(installer: &Installer, req: ToolPlanRequest<'_>) -> Result<Too
     // 5. The action.
     let shadowed = match (&installed, htui_link(entry, &env.platform, &root)) {
         (Some(found), Some(link)) => {
-            found.path != link && tokio::fs::symlink_metadata(&link).await.is_ok()
+            // `metadata` follows the link: a dangling one (htui's tree is gone) is no install
+            // of htui's, so the repair update stays on offer.
+            found.path != link && tokio::fs::metadata(&link).await.is_ok()
         }
         _ => false,
     };

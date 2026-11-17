@@ -573,6 +573,32 @@ async fn a_users_older_copy_shadowing_htuis_current_archive_install_is_current()
     );
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn a_dangling_htui_link_beside_a_users_older_copy_still_offers_the_update() {
+    let fixture = Fixture::start().await;
+    release(&fixture, "1.4.0", &format!("{ASSET_SHA}  {ASSET}\n"));
+    // htui's 1.4.0 tree is gone and its link dangles; the probe finds the user's 1.0.0.
+    let boxed = BoxFixture::new(&[], Some("1.0.0"));
+    let tools_bin = boxed.root.join("tools/bin");
+    std::fs::create_dir_all(&tools_bin).expect("the tools bin");
+    std::os::unix::fs::symlink("../faketool/1.4.0/faketool", tools_bin.join("faketool"))
+        .expect("the dangling link");
+    record(&boxed.root, "archive", "1.4.0").await;
+    let installer = installer(&fixture.base(), &boxed.root);
+    let entry = entry(github(), json!([archive_source()]));
+
+    let plan = plan_for(&installer, &entry, &boxed)
+        .await
+        .expect("a dangling link is not htui's install, so the repair is planned");
+
+    assert_eq!(
+        plan.action,
+        ToolAction::Update,
+        "a dangling link must not read as a current install"
+    );
+}
+
 #[tokio::test]
 async fn a_checksums_file_that_cannot_be_read_names_it_and_why() {
     let fixture = Fixture::start().await;

@@ -785,7 +785,8 @@ impl AgentRuntime {
     /// box probe, a login, an install or a background probe) defers the probe, silently (R-12),
     /// until the claim comes free: [`serve`](Self::serve) starts it after the first request it
     /// answers with the claim free, and [`finish_background`](Self::finish_background) after it
-    /// has awaited every holder. A later swap replaces a deferred probe with its own.
+    /// has awaited every holder. A later swap replaces a deferred probe with its own, keeping a
+    /// deferred `decide: false`.
     ///
     /// Deferred rather than skipped (MOD-179 M1 R1b): a tool install records a whole box probe,
     /// stamping the box with this `htui` and this spec, so a probe skipped beside one would be
@@ -797,6 +798,8 @@ impl AgentRuntime {
             return;
         }
         self.sweep_finished();
+        // A swap keeps a deferred probe's `decide: false`: the tool install that deferred it may
+        // already have stamped the box, and deciding now would skip the agent probe for good.
         self.deferred_registration = None;
         self.start_registration(backend, replies, true);
     }
@@ -13355,6 +13358,77 @@ pub(crate) mod tests {
         assert!(
             runtime.box_probe.is_some(),
             "the deferred registration probe starts once the claim is free"
+        );
+        runtime.finish_background(Duration::from_secs(10)).await;
+        let report = the_report(&sent(&mut rx));
+        assert_eq!(report.box_failed, None, "{report:?}");
+        assert_eq!(
+            report.agents_failed, None,
+            "the agent probe ran: {report:?}"
+        );
+    }
+
+    /// MOD-179 M1 R1b (review low): an `Online` swap after the tool install ended, before any
+    /// request, keeps the deferred probe's `decide: false`, so the agent probe still runs.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_swap_after_a_tool_install_keeps_the_deferred_registration_undecided() {
+        let fixture = Fixture::start().await;
+        tool_release(
+            &fixture,
+            Route {
+                status: 200,
+                body: tool_archive(),
+                ..Route::default()
+            },
+        );
+        let tmp = tempfile::tempdir().expect("a temporary box");
+        let store = tool_store();
+        let backend = Backend::memory(store.clone());
+        let mut runtime =
+            tool_runtime(&fixture, tmp.path(), fake_hardware()).with_registration_probe();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let plan = tool_plan_through(&mut runtime, &backend, &tx, &mut rx, 1).await;
+        plan_task_ends(&runtime).await;
+        let served = runtime
+            .serve(
+                &backend,
+                &tx,
+                &envelope(
+                    2,
+                    StoreRequest::ToolInstallConfirm {
+                        plan: Box::new(plan),
+                    },
+                ),
+            )
+            .await;
+        assert!(matches!(served, Served::Deferred), "{served:?}");
+
+        runtime.on_online(&backend, &tx);
+        assert!(
+            !runtime.box_probe_running(),
+            "the tool install holds the claim"
+        );
+        loop {
+            let reply = next_reply(&mut rx, Duration::from_secs(60)).await;
+            assert_eq!(reply.seq, 2, "nothing else answers yet: {:?}", reply.reply);
+            match reply.reply {
+                StoreReply::Install(InstallFrame::ToolDone(_)) => break,
+                StoreReply::Install(InstallFrame::Progress { .. }) => {}
+                other => panic!("a tool install answers with progress then done: {other:?}"),
+            }
+        }
+        plan_task_ends(&runtime).await;
+        assert!(
+            this_box_record(&store).await.row.last_probed_at.is_some(),
+            "the install stamped the box"
+        );
+
+        // A swap lands before any request: it must not decide over the box the install stamped.
+        runtime.on_online(&backend, &tx);
+        assert!(
+            runtime.box_probe.is_some(),
+            "the swap starts the registration probe once the claim is free"
         );
         runtime.finish_background(Duration::from_secs(10)).await;
         let report = the_report(&sent(&mut rx));
