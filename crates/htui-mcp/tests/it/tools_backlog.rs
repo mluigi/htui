@@ -155,6 +155,7 @@ impl Leased {
             run_id: self.run,
             step_id: self.step,
             project_id: self.project,
+            workspace_id: None,
             item_id: Some(self.item),
             box_id: ids::BOX,
             user: ids::USER,

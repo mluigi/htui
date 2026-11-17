@@ -86,6 +86,7 @@ fn phase_scope(project: ProjectId) -> ToolScope {
         run_id: RunId::new(),
         step_id: StepId::new(),
         project_id: project,
+        workspace_id: None,
         item_id: Some(ItemId::new()),
         box_id: ids::BOX,
         user: ids::USER,

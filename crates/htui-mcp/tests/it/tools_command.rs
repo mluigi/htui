@@ -43,6 +43,7 @@ fn scope(cwd: &Path, exposed: bool) -> ToolScope {
         run_id: ids::RUN_2,
         step_id: ids::STEP_R2_PRD,
         project_id: ids::PROJECT_HTUI,
+        workspace_id: None,
         item_id: None,
         box_id: ids::BOX,
         user: ids::USER,

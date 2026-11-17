@@ -624,6 +624,7 @@ pub(crate) mod tests {
             run_id: RunId::new(),
             step_id: StepId::new(),
             project_id: ids::PROJECT_HTUI,
+            workspace_id: None,
             item_id: None,
             box_id: ids::BOX,
             user: ids::USER,

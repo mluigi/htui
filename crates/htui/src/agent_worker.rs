@@ -1325,6 +1325,8 @@ impl AgentRuntime {
                         run_id: run,
                         step_id,
                         project_id,
+                        // MOD-112 M1 D1: chats read every workspace of their project (PRD).
+                        workspace_id: None,
                         item_id,
                         box_id,
                         user: backend.this_user().await?,
@@ -2883,6 +2885,8 @@ impl AgentRuntime {
                     run_id: chat.run_id,
                     step_id: chat.step_id,
                     project_id,
+                    // MOD-112 M1 D1: chats read every workspace of their project (PRD).
+                    workspace_id: None,
                     item_id: None,
                     box_id,
                     user,
@@ -10500,6 +10504,11 @@ pub(crate) mod tests {
             );
             assert!(
                 opened.iter().all(|scope| !scope.toolbox_writes),
+                "{opened:?}"
+            );
+            // MOD-112 M1 D1: a chat, fresh or promoted, reads every workspace of its project.
+            assert!(
+                opened.iter().all(|scope| scope.workspace_id.is_none()),
                 "{opened:?}"
             );
         }
