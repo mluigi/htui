@@ -200,7 +200,8 @@ pub use memory::{
 };
 pub use note::{NewNote, Note};
 pub use overlap::{
-    Claim, OverlapRule, RepoScope, RunScope, missing_tags_failure, overlaps, scope_of,
+    Claim, OverlapRule, RepoScope, RunScope, missing_tags_failure, missing_tags_in, overlaps,
+    scope_of,
 };
 pub use persona::{
     NewPersona, Persona, PersonaAnswer, PersonaDefault, PersonaFile, PersonaFileError,
