@@ -15,6 +15,15 @@
   Also refresh "Parallel runs" below: drop the closed ID and promote what it unblocked.
 - Every item cites the requirement IDs it addresses (`R-NF-4`).
 
+**Current status (2026-11-17):** **MOD-179 is done** (`docs/decisions/mod/mod-179.md`; M1 merged on main, M2 on
+`hr/MOD-179`, to collect): Settings > Boxes lists this box's code-context tools (Gortex, Serena, Graphify, Headroom)
+with installed and latest versions, and `c`/`i`/`x` list, install or update, and cancel through the agent
+installer's consent pane; routes are the box's own managers (brew cask, scoop bucket, mise, `uv tool`) or the
+checksummed release archive, from the seed `crates/htui-agent/src/install/tool/tools.json` keyed by name. No
+migration. Owed on the host: `scripts/hr collect MOD-179`, the merged-tree Postgres gate, a Windows build (manager
+`JobObject` kill, archive hard-link/copy) and scoop's `bucket add` on an existing bucket. MOD-105 can reuse the
+routes; MOD-128 moves to wave 1.
+
 **Current status (2026-11-17):** **MOD-181 is done** (`docs/decisions/mod/mod-181.md`; spike, no product code):
 - Claude's deny channels hold on the CLI and on the ACP adapter, both the pin and latest. Command rules are literal
   prefixes, so the search deny lists every flag spelling.
@@ -57,14 +66,6 @@ and set the default target; the leave dialog lists every live workspace and `S` 
 is gone and Settings › Hierarchy keeps projects and repos only. No migration; conformance `CASES` 370. Owed on the
 host: the merged-tree Postgres gate, the live-Qdrant suites, real use and the Windows
 build (the write-up lists them). MOD-117 and MOD-118 are unblocked.
-**MOD-130 is done** (`docs/decisions/mod/mod-130.md`; merged on main): an item runs where its target says. A `target` record names the kind and the box; the item,
-its workflow, its project, its workspace and the Settings default each may set one, the first wins, and the run
-records it with the level that chose it. Only `local` runs in this build; any other kind is refused at run start with a
-sentence naming the level. The queue, claim and worker poll key on the box that drives a run, so a driven target starts
-on this box. The Runs tab says `runs on <target> · from <level>` (hidden for a plain local run), the queue overlay names
-the driving box, and Settings › Boxes lists a container under its machine. M3 and M4 add no migration. Owed on the host:
-the merged-tree Postgres gate (`CASES` 359) and the Windows build. MOD-132 no longer
-waits; MOD-131 waits on MOD-44 only.
 Gate notes (TOOL-17, `docs/decisions/tool/tool-17.md`): `cargo-nextest` 0.9.151 is required (host:
 `~/.cargo/bin`; sandboxes: `scripts/hr build`, owed); a sandbox run on the old test layout that adds a
 `tests/<name>.rs` moves it under `tests/it/` at collect (TOOL-15); many Postgres cases failing `57P03` means the dev
@@ -149,7 +150,6 @@ items it follows are done.
 
 **Wave 1 (together)**
 
-- MOD-179: opus
 - MOD-43: opus
 - MOD-166: opus
 - MOD-112: opus
@@ -158,13 +158,13 @@ items it follows are done.
 - MOD-44: opus
 - MOD-117: sonnet
 - MOD-118: sonnet
+- MOD-128: sonnet
 
 **Wave 2**
 
 - MOD-131: opus
 - MOD-136: opus
 - MOD-154: sonnet
-- MOD-128: sonnet
 - MOD-161: sonnet
 - MOD-167: opus
 - MOD-8: sonnet
@@ -765,8 +765,8 @@ items it follows are done.
   `agy` come from `mise`, the latter via `aqua:google-antigravity/antigravity-cli`), and show the
   installed version beside the latest. Autodiscovery must see mise and volta shims. **ANA-39 (2026-11-17,
   `docs/ANA-39.md` §8 Q10):** MOD-179 lifts the installer off `&Agent` and adds the tool-manager sources (brew,
-  scoop, mise, uv, signed archive) with update routes; this item reuses them for the claude rows and lands
-  after it.
+  scoop, mise, uv, signed archive) with update routes; this item reuses them for the claude rows. MOD-179 is done
+  (`docs/decisions/mod/mod-179.md`): `ToolSource`, `ToolPlan` and the shared install claim are the seam.
 - [ ] **MOD-106 - Enforce one primary repo per project** (from the 2026-10-14 requirements audit).
   `R-ENT-3`. The schema stops two primaries (`uq_repo_primary`) but not zero: a project with repos
   and no primary is reachable (`crates/htui/src/ui/tabs/settings/hierarchy.rs:684`), and
@@ -1049,7 +1049,7 @@ items it follows are done.
   `search_symbols`, …, 145 tools; list in `.claude/plans/mod-181.probes/T3-results.md`), not `read`/`search`, so
   the row's expected names follow the preset. A configured LLM provider (daemon env or config, or a repo's
   `.gortex.yaml`) turns on `ask` and `search_symbols`' assist mode: surface it in the probe status.
-  **MOD-179 M1 (2026-11-17):** a bundle part names its install entry by key in
+  **MOD-179 (done, `docs/decisions/mod/mod-179.md`):** a bundle part names its install entry by key in
   `crates/htui-agent/src/install/tool/tools.json` (`gortex`, `serena`, `graphify`, `headroom`); the four probe
   seed entries exist (presence only for `serena` and `headroom`); a tool htui installed from an archive is on the
   box probe's `PATH` only, so a binding uses `box_tool.path`.
@@ -1106,26 +1106,6 @@ items it follows are done.
   - **agy:** use `agy --settings '<json>' acp` (`agy acp` has no `--settings`). Deny strings are unvalidated.
     Whether the deny reaches the session is owed on the host:
     `python3 -I .claude/plans/mod-181.probes/gortex_agy.py --out /tmp/mod181/host-q4 q4live`.
-- [ ] **MOD-179 - Installer for Toolbox tools through box tool managers** (from ANA-39, `docs/ANA-39.md` §7.4,
-  §8 Q10). `R-AGT-10`, `R-AGT-11`. Lift `install::plan`/`run` off `&Agent` so a job names a catalogue part;
-  new `InstallSource` values for brew (cask), scoop (bucket), mise (`github:`, `pipx:`), `uv tool` and a signed
-  archive checked against its checksum file; an update route per source (`gortex upgrade`, `brew upgrade --cask`,
-  `scoop update`, `uv tool upgrade`, the mise pin) and a latest-version read (GitHub releases, PyPI JSON);
-  re-probe with the box probe; digest, licence line (Serena: GPL-3.0-or-later) and consent manifest reused. Never
-  runs a vendor's own setup command (`gortex install`/`init`, `serena setup`, `graphify ... install`, `headroom
-  wrap`). Lands before MOD-105, which reuses its routes. Not blocked.
-  **Phase 1 landed (hr/MOD-179, 2026-11-17):** M1, the library and worker
-  (`.claude/prds/mod-179-toolbox-tool-installer.prd.md`, plan `.claude/plans/mod-179-m1-tool-installer.plan.md`):
-  tool seed `crates/htui-agent/src/install/tool/tools.json` keyed by name (maintainer D-A: a seed file, MOD-128's
-  parts point at its keys); `ToolPlan`/`ToolJob`/`ToolOutcome` beside the agent types; sources brew cask, scoop
-  bucket, mise `github:`/`pipx:`, `uv tool` and the release archive checked against `checksums.txt`, the box's own
-  managers first; update as a plan action through the recorded route; latest read from GitHub releases or PyPI
-  JSON; re-probe through the box probe, recorded with `record_box_probe`; archive tools under
-  `<root>/tools/`, linked from `<root>/tools/bin`, which the box probe appends to `PATH` (reached by absolute
-  path, D15); worker requests `ToolInstallPlan`/`ToolInstallConfirm` on the shared install claim. Box-probe seed
-  47 tools. Remaining: M2, Settings > Boxes lists the tools with installed vs latest and install/update keys
-  (maintainer D-B; the Agents pane already ignores streams it does not own). Owed on the host: a Windows build
-  (manager `JobObject` kill, archive hard-link/copy), and scoop's `bucket add` on an existing bucket.
 - [ ] **MOD-180 - Command-backed excerpt provider** (from ANA-39, `docs/ANA-39.md` §6.6, §7.6). `R-PRM-1`,
   `R-PRM-3`, `R-ID-6`. A generic `ExcerptProvider` that runs a catalogue entry's declared excerpt command
   (placeholders, JSON mapped to candidates, confidence pointer, repo-prefix strip, one call per root, body on
@@ -1290,6 +1270,6 @@ items it follows are done.
 | Area    | Open                                                                                     |
 |---------|-------------------------------------------------------------------------------------------|
 | ANA-N   | 4 (ANA-25 learned weights, ANA-31 agy isolation, ANA-32 warm-start measurement, ANA-41 project workflows) |
-| MOD-N   | 73 (MOD-16 Windows verification, MOD-27 consult-mode spawn_subagent, MOD-75 agent question tool, MOD-43 remote dispatch, MOD-44 container env, MOD-131 driven targets, MOD-134 forge adapter and credentials, MOD-135 close-out checklist, MOD-136 coordinator turns, MOD-145 folder repos and repo-less runs, MOD-148 per-type seeds, MOD-151 tool guidance, MOD-153 test results and presets, MOD-154 status requests, MOD-155 pending links and citations, MOD-156 document_patch, MOD-157 attachment tools, MOD-161 related items at draft time, MOD-162 retrieval benchmark, MOD-165 lesson detector, MOD-166 memory freshness, MOD-167 memory in Qdrant, MOD-168 global memory scope, MOD-169 memory measurement, MOD-46 NOTIFY streaming, MOD-47 control plane, MOD-48 config manager, MOD-88 item-graph flow mode, MOD-94 permission answers outside the TUI, MOD-98 summary phase, MOD-99 error-reporting endpoint, MOD-100 retention sweep, MOD-101 step exit code, MOD-102 workspace prompt scope, MOD-103 chat per session, MOD-104 identity bootstrap, MOD-105 claude login and install, MOD-106 primary repo, MOD-107 priority and labels, MOD-108 boxes and repos, MOD-109 settings surfaces, MOD-110 agents and quota, MOD-111 run control, MOD-112 agent context over MCP, MOD-113 prompt library, MOD-114 TUI notifications/coverage/attachments/editor, MOD-117 workspace components, MOD-118 requirements in Workspaces, MOD-119 Backlog redesign, MOD-120 graphs redesign, MOD-121 Chat groups and htui agent, MOD-123 Settings redesign, MOD-124 Toolbox and workflow editor, MOD-126 light model, MOD-128 bundles, MOD-129 hooks/sub-agents/mods run resources, MOD-140 planner tools and run-time changes, MOD-142 runs pane for divided runs, MOD-143 subgraph nodes, MOD-171 per-graph run bounds, MOD-172 part keys with / or @, MOD-173 new key defaults give way, MOD-174 graph editor polish, MOD-175 Qdrant admin deadline, MOD-176 worktree resume without reflogs, MOD-177 coding-session admission, MOD-178 agent-row deny set, MOD-179 Toolbox tool installer, MOD-180 command-backed excerpt provider, MOD-8 import; deferred MOD-36 weighted assignment, MOD-3 diff, MOD-5 tracker) |
+| MOD-N   | 72 (MOD-16 Windows verification, MOD-27 consult-mode spawn_subagent, MOD-75 agent question tool, MOD-43 remote dispatch, MOD-44 container env, MOD-131 driven targets, MOD-134 forge adapter and credentials, MOD-135 close-out checklist, MOD-136 coordinator turns, MOD-145 folder repos and repo-less runs, MOD-148 per-type seeds, MOD-151 tool guidance, MOD-153 test results and presets, MOD-154 status requests, MOD-155 pending links and citations, MOD-156 document_patch, MOD-157 attachment tools, MOD-161 related items at draft time, MOD-162 retrieval benchmark, MOD-165 lesson detector, MOD-166 memory freshness, MOD-167 memory in Qdrant, MOD-168 global memory scope, MOD-169 memory measurement, MOD-46 NOTIFY streaming, MOD-47 control plane, MOD-48 config manager, MOD-88 item-graph flow mode, MOD-94 permission answers outside the TUI, MOD-98 summary phase, MOD-99 error-reporting endpoint, MOD-100 retention sweep, MOD-101 step exit code, MOD-102 workspace prompt scope, MOD-103 chat per session, MOD-104 identity bootstrap, MOD-105 claude login and install, MOD-106 primary repo, MOD-107 priority and labels, MOD-108 boxes and repos, MOD-109 settings surfaces, MOD-110 agents and quota, MOD-111 run control, MOD-112 agent context over MCP, MOD-113 prompt library, MOD-114 TUI notifications/coverage/attachments/editor, MOD-117 workspace components, MOD-118 requirements in Workspaces, MOD-119 Backlog redesign, MOD-120 graphs redesign, MOD-121 Chat groups and htui agent, MOD-123 Settings redesign, MOD-124 Toolbox and workflow editor, MOD-126 light model, MOD-128 bundles, MOD-129 hooks/sub-agents/mods run resources, MOD-140 planner tools and run-time changes, MOD-142 runs pane for divided runs, MOD-143 subgraph nodes, MOD-171 per-graph run bounds, MOD-172 part keys with / or @, MOD-173 new key defaults give way, MOD-174 graph editor polish, MOD-175 Qdrant admin deadline, MOD-176 worktree resume without reflogs, MOD-177 coding-session admission, MOD-178 agent-row deny set, MOD-180 command-backed excerpt provider, MOD-8 import; deferred MOD-36 weighted assignment, MOD-3 diff, MOD-5 tracker) |
 | CLEAN-N | 0 |
 | TOOL-N  | 3 (TOOL-12 sandbox settings hardening, TOOL-13 requirement-citation check, TOOL-18 dev Postgres crash) |

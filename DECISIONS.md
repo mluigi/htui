@@ -2,6 +2,7 @@
 
 > One line per resolved item, newest first. Write-ups live at
 > `docs/decisions/<prefix>/<prefix>-N.md`. Format per `.claude/rules/workflow-docs.md`.
+- **[MOD-179](docs/decisions/mod/mod-179.md)** - Installer for Toolbox tools through box tool managers (done, 2026-11-17)
 - **[MOD-181](docs/decisions/mod/mod-181.md)** - Spike: Claude deny channels and read-before-edit (done, 2026-11-17)
 - **[ANA-39](docs/decisions/ana/ana-39.md)** - Mandatory context tools for coding sessions (concluded, 2026-11-17)
 - **[MOD-127](docs/decisions/mod/mod-127.md)** - Generic Toolbox binding; MCP server, command and env-preset kinds (done, 2026-11-17)

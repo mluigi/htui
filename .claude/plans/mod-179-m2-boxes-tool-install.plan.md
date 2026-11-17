@@ -1,7 +1,7 @@
 # MOD-179 M2: Settings > Boxes shows and installs tools
 
-> **Status: fact-checked (2026-11-17).** Not started. T1 → T2 → T3, run one after another (T2
-> compiles against T1's types; T3 drives both).
+> **Status: complete (2026-11-17)**: plan `97bbed40`; T1 `f70f3ef3`, `adc9fe1e`; T2 `4428ec86`..`27b9053f`; T3
+> `6f76ca92`; review fix round R1a `0e2c2245`, `b35d9161`, R1b `060b68f5`, `c3a8be1f`.
 >
 > Routed as PRD by /handoff-run MOD-179, M2 planned directly (no architect pass: the M1 library
 > and worker are done, and this milestone is one worker request and one section).
