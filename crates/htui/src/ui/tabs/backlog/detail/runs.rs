@@ -66,11 +66,12 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use htui_agent::event::{PermissionOption, PermissionOptionKind};
 use htui_core::model::{
-    Document, DocumentId, FOLLOW_UP_CHAT_RUN, FOLLOW_UP_JUDGE, FOLLOW_UP_NOT_RUNNING,
-    FOLLOW_UP_QUEUED, FOLLOW_UP_REFUSED, FOLLOW_UP_SENT, FollowUpText, FollowUpView, ItemId,
-    PermissionId, RelayOption, RelayOptionKind, RelayView, Resolution, RunCommandStatus, RunId,
-    RunKind, RunMode, RunStatus, RunStepSummary, RunSummary, StepId, StepOpening, StepPermission,
-    StepStatus, TargetSource, ToolCallCount, UsageTotals,
+    CAPTURE_KEY, COLLECT_KEY, Document, DocumentId, FOLLOW_UP_CHAT_RUN, FOLLOW_UP_JUDGE,
+    FOLLOW_UP_NOT_RUNNING, FOLLOW_UP_QUEUED, FOLLOW_UP_REFUSED, FOLLOW_UP_SENT, FollowUpText,
+    FollowUpView, ItemId, PREPARE_KEY, PermissionId, RelayOption, RelayOptionKind, RelayView,
+    Resolution, RunCommandStatus, RunId, RunKind, RunMode, RunStatus, RunStepSummary, RunSummary,
+    STAGE_KEYS, StepId, StepOpening, StepPermission, StepStatus, TargetSource, ToolCallCount,
+    UsageTotals,
 };
 use htui_core::seed::LOCAL_TARGET_ID;
 use htui_orch::closeout::Preview;
@@ -335,7 +336,8 @@ pub struct RunsTab {
     /// First visible run.
     scroll: Scroll,
     /// Index into [`RunsTab::entries`]: runs in reply order, steps in each run's own order
-    /// (`RunSummary.steps` is already sorted by `(position, attempt, fanout_index)`).
+    /// (`RunSummary.steps` sorted by `(position, attempt, fanout_index)`, then stably by
+    /// [`stage_band`] in [`RunsTab::on_runs`]).
     ///
     /// `None` while there is no run, which is also every state before the first `Runs` reply.
     selected: Option<usize>,
@@ -668,6 +670,12 @@ impl RunsTab {
     fn on_runs(&mut self, runs: &[RunSummary], ctx: &Ctx<'_>) {
         let kept = self.entry().and_then(|entry| self.entry_key(entry));
         self.runs = runs.to_vec();
+        // MOD-132 M3 P7: the store orders by position, which puts every stage first; a stable
+        // sort by band draws them where the run does them, so the list, the cursor and the flow
+        // agree.
+        for run in &mut self.runs {
+            run.steps.sort_by_key(|step| stage_band(step.position));
+        }
         let entries = self.entries();
         self.selected = kept
             .and_then(|kept| {
@@ -1655,7 +1663,48 @@ fn who(agent: Option<&str>, model: Option<&str>) -> String {
     format!("{agent}/{model}")
 }
 
-/// One step's two lines (D197, MOD-115 M4 E10): the phase (the step's name), its status mark, its
+/// MOD-132 M3 P7: the collect stage's title in the list and the flow.
+const COLLECT_TITLE: &str = "collect branch";
+
+/// MOD-132 M3 P7: the stage a step at `position` is, by [`STAGE_KEYS`]: -4..=-1 are capture, pick,
+/// prepare and collect, and no other position is a stage. `RunStepSummary` carries no role or
+/// key, so the position names it: the store holds a stage to exactly a negative position
+/// (`chk_run_step_stage`, `run_step_refusal`), and the engine writes each key at its own
+/// `*_POSITION`, which `htui-core`'s `run.rs` pins.
+fn stage_of(position: i32) -> Option<&'static str> {
+    let at = usize::try_from(position.checked_add(4)?).ok()?;
+    STAGE_KEYS.get(at).copied()
+}
+
+/// MOD-132 M3 P7: the band a step at `position` is drawn in, in the order the run does it: 0 for
+/// pick and prepare, 1 for the nodes, 2 for collect (after the last node), 3 for capture (after
+/// collect). The list, the cursor and the flow all order a run's steps by it first.
+fn stage_band(position: i32) -> u8 {
+    match stage_of(position) {
+        None => 1,
+        Some(COLLECT_KEY) => 2,
+        Some(CAPTURE_KEY) => 3,
+        Some(_) => 0,
+    }
+}
+
+/// MOD-132 M3 P7: what a step is called in the list and the flow: `prepare · <target>` (or
+/// `prepare` when the run's target has no name), `collect branch`, `capture` and `pick` for the
+/// stages, and every other step its phase.
+fn step_title(step: &RunStepSummary, target: Option<&str>) -> String {
+    match stage_of(step.position) {
+        None => step.phase_name.clone(),
+        Some(PREPARE_KEY) => target.map_or_else(
+            || PREPARE_KEY.to_owned(),
+            |name| format!("{PREPARE_KEY} \u{b7} {name}"),
+        ),
+        Some(COLLECT_KEY) => COLLECT_TITLE.to_owned(),
+        Some(key) => key.to_owned(),
+    }
+}
+
+/// One step's two lines (D197, MOD-115 M4 E10): the phase (the step's [`step_title`], `target` the
+/// run's target name, MOD-132 M3 P7), its status mark, its
 /// usage and duration; then its [`place`] in the run's place column, its gate and the tail, the
 /// tail left blank when it wraps to [`tail_line`]. `siblings` are the steps of its run, which the
 /// place is read against, and `places` their [`place_width`], computed once per run (RV2-L2).
@@ -1665,6 +1714,7 @@ fn who(agent: Option<&str>, model: Option<&str>) -> String {
 fn step_lines(
     step: &RunStepSummary,
     siblings: &[RunStepSummary],
+    target: Option<&str>,
     places: usize,
     on_cursor: bool,
     accent: Style,
@@ -1675,7 +1725,7 @@ fn step_lines(
     let first = Line::from(vec![
         Span::styled(mark, name),
         Span::raw(" "),
-        Span::styled(cells::fit(&step.phase_name, PHASE_WIDTH), name),
+        Span::styled(cells::fit(&step_title(step, target), PHASE_WIDTH), name),
         Span::raw(" "),
         Span::styled(
             cells::fit(&mark_text(label::step_status(step.status)), STATUS_WIDTH),
@@ -2449,7 +2499,13 @@ impl RunsTab {
             for step in &run.steps {
                 let on_cursor = step_cursor == Some(step.id);
                 lines.extend(step_lines(
-                    step, &run.steps, places, on_cursor, accent, theme,
+                    step,
+                    &run.steps,
+                    run.target_name.as_deref(),
+                    places,
+                    on_cursor,
+                    accent,
+                    theme,
                 ));
                 lines.extend(tail_line(step, places, theme));
                 lines.extend(note_line(step, theme));
@@ -2568,11 +2624,13 @@ mod tests {
     use crossterm::event::{KeyCode, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
     use htui_core::fixtures::{demo_at, ids};
     use htui_core::model::{
+        CAPTURE_POSITION, COLLECT_POSITION, PREPARE_POSITION, Status, TargetId,
+    };
+    use htui_core::model::{
         FOLLOW_UP_EMPTY, FOLLOW_UP_RUN_CANCELLED, FOLLOW_UP_SESSION_CANCELLED,
         FOLLOW_UP_SESSION_ENDED, GateOutcome, PermissionStatus, ProjectRef, RelaySessionId,
         RunCommandId, Scope, executor_scrub_refusal,
     };
-    use htui_core::model::{Status, TargetId};
     use htui_core::seed::LOCAL_TARGET_NAME;
     use htui_core::store::{MemStore, ReadStore};
     use htui_orch::Rest;
@@ -2933,6 +2991,7 @@ mod tests {
         let [_, second] = step_lines(
             &step,
             std::slice::from_ref(&step),
+            None,
             place_width(std::slice::from_ref(&step)),
             false,
             theme.accent,
@@ -3280,6 +3339,7 @@ mod tests {
                 let [first, second] = step_lines(
                     step,
                     &steps,
+                    None,
                     place_width(&steps),
                     on_cursor,
                     theme.accent,
@@ -3333,6 +3393,7 @@ mod tests {
         let [_, gate] = step_lines(
             &steps[5],
             &steps,
+            None,
             place_width(&steps),
             false,
             theme.accent,
@@ -3359,6 +3420,7 @@ mod tests {
         let [_, second] = step_lines(
             &steps[4],
             steps,
+            None,
             place_width(steps),
             false,
             theme.accent,
@@ -3388,6 +3450,7 @@ mod tests {
                 let [_, second] = step_lines(
                     step,
                     &steps,
+                    None,
                     place_width(&steps),
                     false,
                     theme.accent,
@@ -3407,6 +3470,7 @@ mod tests {
         let [single, second] = step_lines(
             &base,
             std::slice::from_ref(&base),
+            None,
             place_width(std::slice::from_ref(&base)),
             false,
             theme.accent,
@@ -3671,6 +3735,222 @@ mod tests {
         );
     }
 
+    /// MOD-132 M3 P7: each reserved position names its stage, pinned against the engine's
+    /// constants; no other position names one.
+    #[test]
+    fn stage_of_maps_each_reserved_position_to_its_key() {
+        assert_eq!(stage_of(CAPTURE_POSITION), Some(CAPTURE_KEY));
+        assert_eq!(stage_of(PREPARE_POSITION), Some(PREPARE_KEY));
+        assert_eq!(stage_of(COLLECT_POSITION), Some(COLLECT_KEY));
+        for (at, key) in (-4..).zip(STAGE_KEYS) {
+            assert_eq!(stage_of(at), Some(key), "position {at}");
+        }
+        for position in [i32::MIN, -5, 0, 1, i32::MAX] {
+            assert_eq!(stage_of(position), None, "position {position}");
+        }
+    }
+
+    /// The name of the child-box target [`staged_run`] runs on; short enough that
+    /// `prepare · box-2` fills the phase column whole.
+    const STAGED_TARGET: &str = "box-2";
+
+    /// A stage row at the reserved `position`, its key as its phase, on `base`'s other fields; only
+    /// a done one keeps `base`'s times.
+    fn stage_step(base: &RunStepSummary, position: i32, status: StepStatus) -> RunStepSummary {
+        let settled = status == StepStatus::Done;
+        RunStepSummary {
+            started_at: base.started_at.filter(|_| settled),
+            finished_at: base.finished_at.filter(|_| settled),
+            id: StepId::new(),
+            position,
+            attempt: 1,
+            fanout_index: 0,
+            phase_name: stage_of(position).expect("a reserved position").to_owned(),
+            status,
+            agent_id: None,
+            model: None,
+            agent_name: None,
+            gate_outcome: None,
+            gate_note: None,
+            prompt_tokens: None,
+            trimmed: false,
+            usage: None,
+            selected: None,
+            promoted_at: None,
+            opening: None,
+            ..base.clone()
+        }
+    }
+
+    /// `FEAT-1`'s walk driven on [`STAGED_TARGET`], its steps in the store's order (by position):
+    /// capture, prepare and collect, then the four nodes. Prepare is done, the rest pending.
+    async fn staged_run() -> RunSummary {
+        let run = placed(
+            feat_1_runs().await.remove(0),
+            TargetId::new(),
+            STAGED_TARGET,
+            TargetSource::Item,
+        );
+        let base = run.steps[0].clone();
+        let mut steps = vec![
+            stage_step(&base, CAPTURE_POSITION, StepStatus::Pending),
+            stage_step(&base, PREPARE_POSITION, StepStatus::Done),
+            stage_step(&base, COLLECT_POSITION, StepStatus::Pending),
+        ];
+        steps.extend(run.steps.iter().cloned());
+        RunSummary { steps, ..run }
+    }
+
+    /// A Runs pane over `run`, what its reply asked for drained.
+    fn pane_over(shell: &Shell, run: RunSummary) -> RunsTab {
+        let mut pane = RunsTab::new();
+        pane.on_item_change(Some(ids::HTUI_FEAT_1));
+        pane.on_reply(&StoreReply::Runs(vec![run]), &mut shell.ctx());
+        let _ = shell.emit.take();
+        pane
+    }
+
+    /// The titles [`staged_run`]'s steps are drawn under, in drawn order: prepare first, the
+    /// nodes, collect after the last node, capture last.
+    async fn staged_titles() -> Vec<String> {
+        let nodes = feat_1_runs().await.remove(0).steps;
+        let mut titles = vec![format!("prepare \u{b7} {STAGED_TARGET}")];
+        titles.extend(nodes.into_iter().map(|step| step.phase_name));
+        titles.extend(["collect branch".to_owned(), "capture".to_owned()]);
+        titles
+    }
+
+    /// MOD-132 M3 P7: a driven run lists prepare first, collect after the last node and capture
+    /// last, whatever the store's order; snapshot.
+    #[tokio::test]
+    async fn a_driven_run_lists_prepare_first_and_collect_last() {
+        let shell = Shell::new();
+        let pane = pane_over(&shell, staged_run().await);
+        let titles: Vec<String> = pane.runs[0]
+            .steps
+            .iter()
+            .map(|step| step_title(step, Some(STAGED_TARGET)))
+            .collect();
+        assert_eq!(titles, staged_titles().await);
+        let drawn = drawn_at(&pane, &shell, PANE_WIDTH, 24);
+        let rows: Vec<&String> = drawn
+            .iter()
+            .filter(|row| {
+                ["prepare", "collect branch", "capture"]
+                    .iter()
+                    .any(|title| row.contains(title))
+            })
+            .collect();
+        assert_eq!(rows.len(), 3, "{drawn:#?}");
+        assert!(rows[0].contains("prepare \u{b7} box-2"), "{drawn:#?}");
+        assert!(rows[1].contains("collect branch"), "{drawn:#?}");
+        assert!(rows[2].contains("capture"), "{drawn:#?}");
+        insta::assert_snapshot!("the_list_names_the_stages", drawn.join("\n"));
+    }
+
+    /// MOD-132 M3 P7: the flow draws the stages in the list's order, under the same titles;
+    /// snapshot.
+    #[tokio::test]
+    async fn the_flow_names_the_stages() {
+        let shell = Shell::new();
+        let mut pane = pane_over(&shell, staged_run().await);
+        pane.on_key(key(KeyCode::Char('v')), &mut shell.ctx());
+        assert_eq!(pane.view, View::Flow);
+        let drawn = drawn_at(&pane, &shell, PANE_WIDTH, 72);
+        let at = |title: &str| {
+            drawn
+                .iter()
+                .position(|row| row.contains(title))
+                .unwrap_or_else(|| panic!("{title} is drawn: {drawn:#?}"))
+        };
+        let (prepare, collect, capture) = (
+            at("prepare \u{b7} box-2"),
+            at("collect branch"),
+            at("capture"),
+        );
+        let node = at(&staged_titles().await[1]);
+        assert!(
+            prepare < node && node < collect && collect < capture,
+            "{drawn:#?}"
+        );
+        insta::assert_snapshot!("the_flow_names_the_stages", drawn.join("\n"));
+    }
+
+    /// MOD-132 M3 P7: a prepare whose target has no name reads `prepare`; every stage reads its
+    /// title and a node its phase.
+    #[tokio::test]
+    async fn a_prepare_without_a_target_name_reads_prepare() {
+        let run = staged_run().await;
+        let at = |position: i32| {
+            run.steps
+                .iter()
+                .find(|step| step.position == position)
+                .expect("the stage is in the run")
+        };
+        assert_eq!(step_title(at(PREPARE_POSITION), None), "prepare");
+        assert_eq!(
+            step_title(at(PREPARE_POSITION), Some("box-2")),
+            "prepare \u{b7} box-2"
+        );
+        assert_eq!(step_title(at(COLLECT_POSITION), None), "collect branch");
+        assert_eq!(step_title(at(CAPTURE_POSITION), None), "capture");
+        let pick = RunStepSummary {
+            position: -3,
+            ..at(PREPARE_POSITION).clone()
+        };
+        assert_eq!(step_title(&pick, Some("box-2")), "pick");
+        let node = at(0);
+        assert_eq!(step_title(node, Some("box-2")), node.phase_name);
+
+        let shell = Shell::new();
+        let pane = pane_over(
+            &shell,
+            RunSummary {
+                target_name: None,
+                ..run.clone()
+            },
+        );
+        let drawn = drawn_at(&pane, &shell, PANE_WIDTH, 24);
+        let row = drawn
+            .iter()
+            .find(|row| row.contains("prepare"))
+            .unwrap_or_else(|| panic!("prepare is drawn: {drawn:#?}"));
+        assert!(!row.contains('\u{b7}'), "{row:?}");
+    }
+
+    /// MOD-132 M3 P7: `J` and `K` walk the steps in the order they are drawn, stages included.
+    #[tokio::test]
+    async fn the_cursor_walks_the_stages_in_drawn_order() {
+        let shell = Shell::new();
+        let mut pane = pane_over(&shell, staged_run().await);
+        let expected = staged_titles().await;
+        let title = |pane: &RunsTab| {
+            let (_, step) = pane.entry_step().expect("a step is under the cursor");
+            step_title(step, Some(STAGED_TARGET))
+        };
+        let mut down = vec![title(&pane)];
+        for _ in 1..expected.len() {
+            pane.on_key(key(KeyCode::Char('J')), &mut shell.ctx());
+            down.push(title(&pane));
+            let drawn = lines(&pane, &shell);
+            let fitted = cells::fit(&title(&pane), PHASE_WIDTH);
+            assert!(
+                drawn
+                    .iter()
+                    .any(|row| row.starts_with(CURSOR) && row.contains(fitted.trim_end())),
+                "the cursor row is the step's: {drawn:#?}"
+            );
+        }
+        assert_eq!(down, expected);
+        let mut up = vec![title(&pane)];
+        for _ in 1..expected.len() {
+            pane.on_key(key(KeyCode::Char('K')), &mut shell.ctx());
+            up.push(title(&pane));
+        }
+        up.reverse();
+        assert_eq!(up, expected);
+    }
+
     /// D170: no clock is read in `render`, so a step still running has no duration yet.
     #[tokio::test]
     async fn a_running_step_shows_no_duration() {
@@ -3684,6 +3964,7 @@ mod tests {
         let [first, _] = step_lines(
             &running,
             std::slice::from_ref(&running),
+            None,
             place_width(std::slice::from_ref(&running)),
             false,
             theme.accent,
@@ -3835,6 +4116,7 @@ mod tests {
         let [first, _] = step_lines(
             &step,
             std::slice::from_ref(&step),
+            None,
             place_width(std::slice::from_ref(&step)),
             false,
             theme.accent,
@@ -7747,8 +8029,16 @@ mod tests {
         let lines: Vec<[String; 2]> = slot
             .iter()
             .map(|step| {
-                step_lines(step, &slot, place_width(&slot), false, theme.accent, &theme)
-                    .map(|l| text(&l))
+                step_lines(
+                    step,
+                    &slot,
+                    None,
+                    place_width(&slot),
+                    false,
+                    theme.accent,
+                    &theme,
+                )
+                .map(|l| text(&l))
             })
             .collect();
         assert!(lines[0][0].starts_with("  prd "), "{:?}", lines[0][0]);
@@ -7772,6 +8062,7 @@ mod tests {
         let [_, second] = step_lines(
             &plain,
             std::slice::from_ref(&plain),
+            None,
             place_width(std::slice::from_ref(&plain)),
             false,
             theme.accent,
@@ -7799,7 +8090,15 @@ mod tests {
 
     /// A step's lines as the list draws them: [`step_lines`], then the wrapped tail if any.
     fn drawn(step: &RunStepSummary, slot: &[RunStepSummary], theme: &Theme) -> Vec<String> {
-        let [first, second] = step_lines(step, slot, place_width(slot), false, theme.accent, theme);
+        let [first, second] = step_lines(
+            step,
+            slot,
+            None,
+            place_width(slot),
+            false,
+            theme.accent,
+            theme,
+        );
         let mut lines = vec![first, second];
         lines.extend(tail_line(step, place_width(slot), theme));
         for line in &lines {
@@ -7891,6 +8190,7 @@ mod tests {
                 let lines = step_lines(
                     &step,
                     std::slice::from_ref(&step),
+                    None,
                     place_width(std::slice::from_ref(&step)),
                     on_cursor,
                     theme.accent,
@@ -8180,6 +8480,7 @@ mod tests {
         let [on, _] = step_lines(
             &step,
             std::slice::from_ref(&step),
+            None,
             place_width(std::slice::from_ref(&step)),
             true,
             accent,
@@ -8192,6 +8493,7 @@ mod tests {
         let [off, _] = step_lines(
             &step,
             std::slice::from_ref(&step),
+            None,
             place_width(std::slice::from_ref(&step)),
             false,
             accent,
@@ -8218,6 +8520,7 @@ mod tests {
         let [on, _] = step_lines(
             &step,
             std::slice::from_ref(&step),
+            None,
             place_width(std::slice::from_ref(&step)),
             true,
             accent,
@@ -8234,6 +8537,7 @@ mod tests {
         let [off, _] = step_lines(
             &step,
             std::slice::from_ref(&step),
+            None,
             place_width(std::slice::from_ref(&step)),
             false,
             accent,
