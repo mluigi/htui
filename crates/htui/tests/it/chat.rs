@@ -2440,8 +2440,12 @@ async fn a_rebound_thoughts_key_folds_and_t_is_inert() {
 /// the replay on `i`, and its hint names that key (MOD-115 M3 D5: the title no longer does).
 #[tokio::test]
 async fn a_back_rebound_onto_i_leaves_the_replay() {
-    let keys = htui::keys::load_str("version = 1\n[common]\nback = [\"i\"]\n")
-        .expect("the key file loads");
+    // MOD-179 M2: `[common] back = ["i"]` alone now clashes with `settings.boxes.install` in
+    // the Boxes code tools list, so the file moves that one aside.
+    let keys = htui::keys::load_str(
+        "version = 1\n[common]\nback = [\"i\"]\n[settings.boxes]\ninstall = [\"I\"]\n",
+    )
+    .expect("the key file loads");
     let mut harness = Harness::demo()
         .with_keys(keys)
         .with_tab(Box::new(ChatTab::new()))

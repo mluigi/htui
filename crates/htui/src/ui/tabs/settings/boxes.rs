@@ -1148,7 +1148,8 @@ impl BoxesSection {
     /// and an agent install sends the same `Progress`, `Cancelling`, `Cancelled` and `Failed`, so
     /// those act here only while this section owns a stream (M1 R1b in reverse): the runtime's
     /// one install claim means no other install streams then. A tool plan is taken only in answer
-    /// to this section's own `Planning` for its key, and opens the tools view over it.
+    /// to this section's own `Planning` for its key, and opens the tools view over it (from
+    /// Browse or the view; an open editor is not closed under the user's typing).
     fn on_tool_frame(&mut self, frame: &InstallFrame, ctx: &Ctx<'_>) {
         let owns_a_stream = self.tool_install.owns_a_stream();
         match frame {
@@ -1169,7 +1170,11 @@ impl BoxesSection {
                         .position(|row| row.key == plan.key)
                         .unwrap_or(0);
                     self.tool_install = ToolInstall::Pending { plan: plan.clone() };
-                    self.mode = Mode::Tools { cursor };
+                    // An editor opened while the plan was read keeps its text: the question
+                    // waits behind it, and `c` shows it once the editor closes.
+                    if matches!(self.mode, Mode::Browse | Mode::Tools { .. }) {
+                        self.mode = Mode::Tools { cursor };
+                    }
                     self.notice = None;
                 }
             }

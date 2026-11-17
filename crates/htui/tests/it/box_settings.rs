@@ -3727,3 +3727,66 @@ async fn a_rebound_tools_key_opens_the_view() {
         "{frame}"
     );
 }
+
+/// M2-D4: a plan that lands while an editor is open does not close it under the typing; the
+/// question waits, and `c` shows it once the editor is closed.
+#[tokio::test]
+async fn a_tool_plan_waits_behind_an_open_editor() {
+    let (bench, mut section) = tools_bench().await;
+    bench.key(&mut section, "c");
+    bench.key(&mut section, "i");
+    bench.key(&mut section, "esc");
+    bench.key(&mut section, "t");
+    let plan = tool_plan("faketool", ToolAction::Update, Some("1.0.0"));
+    bench.reply(&mut section, &plan_frame(&plan));
+    let _ = bench.drained();
+
+    assert!(section.captures_input(), "the tag editor is still open");
+    bench.key(&mut section, "esc");
+    bench.key(&mut section, "c");
+    let frame = bench.render_section(&section, 100);
+    assert!(frame.contains(&plan.consent_lines()[0]), "{frame}");
+    bench.key(&mut section, "y");
+    assert!(matches!(
+        requests(&bench).as_slice(),
+        [StoreRequest::ToolInstallConfirm { .. }]
+    ));
+}
+
+/// M2-D4: a plan that failed on the network leaves its manual steps under the rows, its sentence
+/// first; `Esc` leaves the view and drops them.
+#[tokio::test]
+async fn a_network_plan_failure_shows_the_manual_steps() {
+    let (bench, mut section) = tools_bench().await;
+    bench.key(&mut section, "c");
+    bench.key(&mut section, "i");
+    let steps = ManualSteps {
+        registry_url: "https://example.invalid/releases".to_owned(),
+        id: "faketool".to_owned(),
+        platform: "linux-x86_64".to_owned(),
+        version: Some("1.2.0".to_owned()),
+        unpack_into: PathBuf::from("/opt/htui/tools/faketool/1.2.0"),
+        cmd: Some("faketool".to_owned()),
+        override_key: "HTUI_TOOL_FAKETOOL".to_owned(),
+    };
+    bench.reply(
+        &mut section,
+        &StoreReply::Install(InstallFrame::Failed {
+            message: "the release could not be read".to_owned(),
+            manual: Some(Box::new(steps.clone())),
+        }),
+    );
+
+    let frame = bench.render_section(&section, 100);
+    assert!(frame.contains("the release could not be read"), "{frame}");
+    // A long step wraps in the pane, so the frame is read as words.
+    for line in steps.lines() {
+        assert!(words(&frame).contains(&words(&line)), "`{line}` in {frame}");
+    }
+    assert!(!frame.contains("planning\u{2026}"), "{frame}");
+
+    bench.key(&mut section, "esc");
+    bench.key(&mut section, "c");
+    let frame = bench.render_section(&section, 100);
+    assert!(!frame.contains("the release could not be read"), "{frame}");
+}
