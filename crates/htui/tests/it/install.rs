@@ -905,17 +905,16 @@ fn release_gets(fixture: &Fixture) -> usize {
 /// `c` opens the tools view on this box. The network sees release `GET`s and nothing else, and
 /// once the cache holds the answer neither Browse `r` nor `c` reads again.
 ///
-/// The count after the rig settles is one per `ToolVersions` the shell sent with a cold cache:
-/// the harness activates the tab twice at start (`register_tab`, then the first workspace's scope
-/// change), and both asks reach the runtime before the first read lands, which does not coalesce
-/// a read in flight. Opening Settings in the app is one activation, so one `GET`.
+/// The harness activates the tab twice at start (`register_tab`, then the first workspace's scope
+/// change), and both asks reach the runtime before the first read lands: the second joins the
+/// read in flight (review L1), so the rig settles on one `GET`.
 #[tokio::test]
 async fn boxes_lists_the_seeded_tool_with_its_latest_and_c_opens_it() {
     let mut rig = ToolRig::new().await;
-    let reads = release_gets(&rig.fixture);
-    assert!(
-        (1..=2).contains(&reads),
-        "one read per cold ask at start: {:?}",
+    assert_eq!(
+        release_gets(&rig.fixture),
+        1,
+        "the cold asks at start share one read: {:?}",
         rig.fixture.lines()
     );
     assert!(
@@ -946,7 +945,7 @@ async fn boxes_lists_the_seeded_tool_with_its_latest_and_c_opens_it() {
     assert!(row.ends_with("not installed"), "{row:?}");
     assert_eq!(
         rig.fixture.lines(),
-        vec![TOOL_RELEASE_GET.to_owned(); reads],
+        vec![TOOL_RELEASE_GET.to_owned()],
         "latest reads only, and none once the cache holds the answer"
     );
 }
@@ -996,7 +995,8 @@ async fn boxes_tool_consent_then_n_fetches_no_archive() {
 }
 
 /// `y` runs the install to its end; the notice says what landed, the row reads `installed` (a
-/// presence-only probe has no version), and the box's re-read lists the tool (`R-AGT-6`).
+/// presence-only probe has no version), and the box's re-read lists the tool (`R-AGT-6`). The
+/// latest re-read after `ToolDone` is answered from the cache the plan seeded (M2-D2): no `GET`.
 #[cfg(unix)]
 #[tokio::test]
 async fn boxes_tool_install_y_streams_to_installed_and_the_probe_lists_it() {
@@ -1005,6 +1005,7 @@ async fn boxes_tool_install_y_streams_to_installed_and_the_probe_lists_it() {
     rig.harness.key("c");
     rig.harness.key("i");
     rig.harness.drive_to_end().await;
+    let planned = release_gets(&rig.fixture);
     rig.harness.key("y");
     tokio::time::timeout(PATIENCE, rig.harness.drive_to_end())
         .await
@@ -1027,6 +1028,12 @@ async fn boxes_tool_install_y_streams_to_installed_and_the_probe_lists_it() {
             .iter()
             .any(|name| name == TOOL_KEY),
         "the re-probe recorded the tool"
+    );
+    assert_eq!(
+        release_gets(&rig.fixture),
+        planned,
+        "the re-read after `ToolDone` reads the cache: {:?}",
+        rig.fixture.lines()
     );
 
     rig.harness.key("esc");
