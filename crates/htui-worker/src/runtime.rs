@@ -2962,7 +2962,8 @@ async fn run_request<H: htui_core::store::WorkerHost, P: ReplySink>(
             mode,
             repo_scope,
             workspace,
-        }) => start_run(ctx, item, mode, repo_scope, workspace).await,
+            on,
+        }) => start_run(ctx, item, mode, repo_scope, workspace, on).await,
         OrchRequest::Command(Command::Unblock { item }) => unblock(ctx, item).await,
         OrchRequest::Command(Command::Collect { run, consents }) => {
             collect(ctx, run, consents).await;
@@ -3041,6 +3042,7 @@ async fn start_run<H: htui_core::store::WorkerHost, P: ReplySink>(
     mode: htui_core::model::RunMode,
     repo_scope: Option<Vec<RepoId>>,
     workspace: Option<WorkspaceId>,
+    on: Option<BoxId>,
 ) {
     let _ = ctx.tag.item.set(item);
     let kit = match Kit::read(&ctx.shared, &ctx.host, true).await {
@@ -3056,7 +3058,10 @@ async fn start_run<H: htui_core::store::WorkerHost, P: ReplySink>(
     if ctx.shared.walks.closed() {
         return ctx.refuse(PREEMPTED.to_owned());
     }
-    let run = match engine.enqueue(item, mode, repo_scope, workspace).await {
+    let run = match engine
+        .enqueue_on(item, mode, repo_scope, workspace, on)
+        .await
+    {
         Ok(run) => run,
         Err(err) => return ctx.refuse(err.to_string()),
     };
@@ -3077,11 +3082,23 @@ async fn start_run<H: htui_core::store::WorkerHost, P: ReplySink>(
         });
     }
     // M5 D84: read now, so a refused claim joins the queue with no await after the refusal.
-    let queued_at = htui_core::store::WorkerStore::run(&kit.writer, run)
+    let row = htui_core::store::WorkerStore::run(&kit.writer, run)
         .await
         .ok()
-        .flatten()
-        .map_or_else(|| ctx.shared.clock.now(), |row| row.queued_at);
+        .flatten();
+    // MOD-43 M1 (P9): a run another box drives (a machine picked or cascaded to) is queued for
+    // it, as the hand-back above: that box claims it, and nothing here queues it for a retry.
+    if row.as_ref().is_some_and(|row| row.driver() != kit.box_id) {
+        return ctx.done(CommandOutcome::Started {
+            run,
+            rest: Rest {
+                run: RunStatus::Queued,
+                position: None,
+                failure: None,
+            },
+        });
+    }
+    let queued_at = row.map_or_else(|| ctx.shared.clock.now(), |row| row.queued_at);
 
     let Some(guard) = ctx.shared.lock_unless_cancelled(run, &walk).await else {
         return ctx.refuse(PREEMPTED.to_owned());
@@ -6855,6 +6872,153 @@ mod role_gate {
         );
     }
 
+    /// A sink that keeps every reply, for a case that reads a command's answer.
+    #[derive(Debug, Clone, Default)]
+    struct Kept(Arc<StdMutex<Vec<RunReply>>>);
+
+    impl ReplySink for Kept {
+        type Addr = u64;
+        type Subscriber = u64;
+
+        fn subscriber(addr: &u64) -> u64 {
+            *addr
+        }
+
+        fn send(&self, _to: &u64, reply: RunReply) {
+            self.0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(reply);
+        }
+    }
+
+    /// MOD-43 M1 (P9), as `htui`'s `on_a_worker_box_start_run_only_queues`: a TUI's `StartRun`
+    /// picked for another machine answers `Started` at `queued`, takes no lease, and neither the
+    /// start nor this runtime's next sweep claims or walks it: the run is that machine's.
+    #[tokio::test]
+    async fn a_start_run_on_another_box_only_queues_it() {
+        let mut data = demo_data();
+        let second = htui_core::model::BoxId::new();
+        let mut row = data
+            .boxes
+            .iter()
+            .find(|row| row.id == ids::BOX)
+            .expect("the fixture box")
+            .clone();
+        row.id = second;
+        row.hostname = "SECOND".to_owned();
+        data.boxes.push(row);
+        let store = seeded(MemStore::from_demo(data)).await;
+        let primary = store
+            .repos(ids::PROJECT_HTUI)
+            .await
+            .expect("the read answers")
+            .into_iter()
+            .find(|repo| repo.is_primary)
+            .expect("seeded adds a primary repo");
+        store
+            .upsert_repo_box_path(&RepoBoxPath {
+                repo_id: primary.id,
+                box_id: second,
+                local_path: "/src/htui".to_owned(),
+                updated_at: Utc::now(),
+            })
+            .await
+            .expect("both rows exist");
+        let scripted = store
+            .agents()
+            .await
+            .expect("the read answers")
+            .into_iter()
+            .find(|summary| summary.agent.enabled)
+            .expect("seeded enables one agent")
+            .agent
+            .id;
+        store
+            .upsert_agent_box(&AgentBox {
+                agent_id: scripted,
+                box_id: second,
+                enabled: true,
+                version: Some("0.0.0-fake".to_owned()),
+                path: None,
+                probed_at: Some(demo_at(0, 0)),
+                quota: None,
+                quota_at: None,
+                updated_at: demo_at(0, 0),
+                probe: Some(json!({ "status": "ready", "source": "probe" })),
+            })
+            .await
+            .expect("the agent_box row lands");
+        let mut factory = DriverFactory::new();
+        factory.register("acp", Box::new(OneTurn));
+        let mut runtime: RunRuntime<Backend, Kept> = RunRuntime::with_parts(
+            Arc::new(FakeIsolator::new()) as Arc<dyn Isolator>,
+            Arc::new(FakeVerifier::new()),
+            factory,
+        )
+        .with_author(Arc::new(OutputAuthor));
+        let backend = Backend::memory(store.clone());
+        let sink = Kept::default();
+
+        runtime
+            .serve_request(
+                &backend,
+                &sink,
+                1,
+                RunRequest::Orch(crate::OrchRequest::Command(htui_orch::Command::StartRun {
+                    item: ids::HTUI_FEAT_3,
+                    mode: RunMode::Manual,
+                    repo_scope: None,
+                    workspace: None,
+                    on: Some(second),
+                })),
+                &LiveChats::default(),
+            )
+            .await;
+        assert!(runtime.settle(PATIENCE).await.is_empty(), "no task stuck");
+        let answers: Vec<_> = sink
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .filter_map(|reply| match reply {
+                RunReply::Orch(crate::OrchReply::Done(outcome)) => Some((**outcome).clone()),
+                RunReply::Failed { message, .. } => panic!("the start was refused: {message}"),
+                _ => None,
+            })
+            .collect();
+        let [htui_orch::CommandOutcome::Started { run, rest }] = answers.as_slice() else {
+            panic!("one `Started` answer: {answers:?}");
+        };
+        assert_eq!(
+            (rest.run, rest.position, rest.failure.clone()),
+            (RunStatus::Queued, None, None)
+        );
+        let run = *run;
+
+        runtime.sweep_with(&backend, &sink);
+        assert!(runtime.settle(PATIENCE).await.is_empty(), "no task stuck");
+        let row = store
+            .run(run)
+            .await
+            .expect("the read answers")
+            .expect("the run");
+        assert_eq!(
+            (row.status, row.lease_box_id, row.lease_expires_at),
+            (RunStatus::Queued, None, None),
+            "SECOND claims it, not this TUI"
+        );
+        assert_eq!(row.driver(), second);
+        assert!(
+            store
+                .run_steps(run)
+                .await
+                .expect("the read answers")
+                .is_empty(),
+            "nothing walked"
+        );
+    }
+
     /// MOD-138 M3 D3 (V13, V14): an `AnswerGate` sent while a walk drains waits on the run's
     /// lock, announced by one `Waiting` frame, and lands once the walk ended. On the diamond,
     /// `plan` parks at its gate while `implement`'s session is held; the walk drains on it, the
@@ -6907,6 +7071,7 @@ mod role_gate {
                     mode: RunMode::Manual,
                     repo_scope: None,
                     workspace: None,
+                    on: None,
                 })),
                 &live,
             )

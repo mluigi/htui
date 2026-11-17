@@ -356,6 +356,7 @@ async fn a_pull_request_run_lands_on_its_run_branch_and_pushes_it() {
                 mode: RunMode::Manual,
                 repo_scope: Some(vec![fix.core]),
                 workspace: None,
+                on: None,
             },
         )
         .await

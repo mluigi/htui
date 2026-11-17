@@ -607,6 +607,7 @@ fn start_run(item: ItemId) -> RunRequest {
         mode: RunMode::Manual,
         repo_scope: None,
         workspace: None,
+        on: None,
     }))
 }
 

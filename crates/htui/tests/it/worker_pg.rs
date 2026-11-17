@@ -416,6 +416,7 @@ impl Stack {
                 mode: RunMode::Manual,
                 repo_scope: None,
                 workspace,
+                on: None,
             })
             .await
         {

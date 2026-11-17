@@ -266,6 +266,7 @@ impl Fixture {
                     mode: RunMode::Manual,
                     repo_scope: Some(vec![self.core.id, self.docs.id]),
                     workspace: None,
+                    on: None,
                 },
             )
             .await
@@ -3218,6 +3219,7 @@ async fn a_lost_merge_is_recognised_not_repeated() {
                     mode: RunMode::Manual,
                     repo_scope: Some(vec![fix.core.id, fix.docs.id]),
                     workspace: None,
+                    on: None,
                 })
                 .await
         )

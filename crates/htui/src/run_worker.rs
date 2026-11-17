@@ -897,6 +897,7 @@ pub(crate) mod tests {
             mode: RunMode::Manual,
             repo_scope: None,
             workspace: None,
+            on: None,
         }))
     }
 
@@ -907,6 +908,7 @@ pub(crate) mod tests {
             mode: RunMode::Manual,
             repo_scope: None,
             workspace: Some(workspace),
+            on: None,
         }))
     }
 
@@ -3185,6 +3187,7 @@ pub(crate) mod tests {
                 mode: RunMode::Manual,
                 repo_scope: None,
                 workspace: None,
+                on: None,
             }),
             OrchRequest::Command(Command::AnswerGate {
                 run,

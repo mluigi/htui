@@ -990,6 +990,7 @@ impl RunsTab {
                         mode: RunMode::Manual,
                         repo_scope: None,
                         workspace: Some(ctx.scope.workspace_id),
+                        on: None,
                     }));
                 }
             }
@@ -4520,6 +4521,7 @@ mod tests {
                 repo_scope: None,
                 // MOD-125 D3: the run is recorded under the scope it was started from.
                 workspace: Some(ids::WORKSPACE_PLATFORM),
+                on: None,
             })
         );
         assert_refused(shift('R'), "run").await;

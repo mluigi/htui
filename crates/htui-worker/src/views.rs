@@ -1414,6 +1414,7 @@ mod tests {
                 mode: RunMode::Manual,
                 repo_scope: None,
                 workspace: None,
+                on: None,
             })
             .await
             .expect("the walk starts");
