@@ -5771,6 +5771,7 @@ mod tests {
         let needs = CollectOutcome::NeedsConsent {
             tip: "b".repeat(40),
             rewritten_from: None,
+            local_tip: None,
             config_paths: vec![".claude/settings.json".to_owned()],
         };
         targets.script_collect(plain, needs.clone());

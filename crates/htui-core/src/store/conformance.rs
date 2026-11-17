@@ -44886,6 +44886,9 @@ const COLLECT_BASE: &str = "1111111111111111111111111111111111111111";
 const COLLECT_TIP: &str = "2222222222222222222222222222222222222222";
 /// A local tip a rewrite would drop.
 const COLLECT_FROM: &str = "3333333333333333333333333333333333333333";
+/// The local branch's tip when a consent was asked (MOD-132 M3 P1); apart from
+/// [`COLLECT_FROM`], so a swapped column shows.
+const COLLECT_LOCAL: &str = "4444444444444444444444444444444444444444";
 
 /// A driven run (P1) of a fresh item over `repos` fresh repos (in `repo_id` order): its work on a
 /// docker target's child box, driven and claimed by the fixture box under the answered owner.
@@ -45185,13 +45188,14 @@ async fn record_prepared_is_once_per_run_and_repo<S: WriteStore>(store: &S) {
             (
                 &row.tip,
                 &row.rewritten_from,
+                &row.local_tip,
                 &row.config_paths,
                 &row.refusal,
                 &row.consent,
                 row.requested_by,
                 row.requested_at,
             ),
-            (&None, &None, &Vec::new(), &None, &None, None, None),
+            (&None, &None, &None, &Vec::new(), &None, &None, None, None),
             "{CASE}: no outcome and no request yet"
         );
     }
@@ -45408,6 +45412,7 @@ async fn request_collect_moves_only_requestable_rows_with_their_consent<S: Write
         CollectSettle::NeedsConsent {
             tip: COLLECT_TIP.to_owned(),
             rewritten_from: Some(COLLECT_FROM.to_owned()),
+            local_tip: Some(COLLECT_FROM.to_owned()),
             config_paths: vec![".envrc".to_owned()],
         },
     )
@@ -45473,10 +45478,27 @@ async fn request_collect_moves_only_requestable_rows_with_their_consent<S: Write
                 new.repo_id
             );
             assert_eq!(
-                (&new.tip, &new.rewritten_from, &new.config_paths),
-                (&old.tip, &old.rewritten_from, &old.config_paths),
+                (
+                    &new.tip,
+                    &new.rewritten_from,
+                    &new.local_tip,
+                    &new.config_paths
+                ),
+                (
+                    &old.tip,
+                    &old.rewritten_from,
+                    &old.local_tip,
+                    &old.config_paths
+                ),
                 "{CASE}: the consent prompt's facts stay until the collect settles"
             );
+            if new.repo_id == repos[0] {
+                assert_eq!(
+                    new.local_tip.as_deref(),
+                    Some(COLLECT_FROM),
+                    "{CASE}: the needs_consent row keeps the local tip it was asked over"
+                );
+            }
             assert_eq!(
                 new.refusal, None,
                 "{CASE}: a requested row holds no refusal (chk_run_collect_refusal)"
@@ -45632,6 +45654,7 @@ async fn pending_collects_lists_a_parked_run_whose_every_row_is_home<S: WriteSto
             &CollectSettle::NeedsConsent {
                 tip: COLLECT_TIP.to_owned(),
                 rewritten_from: None,
+                local_tip: None,
                 config_paths: vec![".envrc".to_owned()],
             },
             seam_clock(),
@@ -45728,6 +45751,7 @@ async fn settle_collect_writes_each_outcome_and_clears_consent<S: WriteStore>(st
         CollectSettle::NeedsConsent {
             tip: COLLECT_TIP.to_owned(),
             rewritten_from: Some(COLLECT_FROM.to_owned()),
+            local_tip: Some(COLLECT_LOCAL.to_owned()),
             config_paths: vec![".envrc".to_owned(), "tools/run.sh".to_owned()],
         },
         CollectSettle::Refused {
@@ -45748,6 +45772,7 @@ async fn settle_collect_writes_each_outcome_and_clears_consent<S: WriteStore>(st
             row.state,
             row.tip.clone(),
             row.rewritten_from.clone(),
+            row.local_tip.clone(),
             row.config_paths.clone(),
             row.refusal.clone(),
             row.consent.clone(),
@@ -45762,6 +45787,7 @@ async fn settle_collect_writes_each_outcome_and_clears_consent<S: WriteStore>(st
                 CollectState::Collected,
                 Some(COLLECT_TIP.to_owned()),
                 None,
+                None,
                 Vec::new(),
                 None,
                 None,
@@ -45769,6 +45795,7 @@ async fn settle_collect_writes_each_outcome_and_clears_consent<S: WriteStore>(st
             ),
             (
                 CollectState::Nothing,
+                None,
                 None,
                 None,
                 Vec::new(),
@@ -45780,6 +45807,7 @@ async fn settle_collect_writes_each_outcome_and_clears_consent<S: WriteStore>(st
                 CollectState::NeedsConsent,
                 Some(COLLECT_TIP.to_owned()),
                 Some(COLLECT_FROM.to_owned()),
+                Some(COLLECT_LOCAL.to_owned()),
                 vec![".envrc".to_owned(), "tools/run.sh".to_owned()],
                 None,
                 None,
@@ -45787,6 +45815,7 @@ async fn settle_collect_writes_each_outcome_and_clears_consent<S: WriteStore>(st
             ),
             (
                 CollectState::Refused,
+                None,
                 None,
                 None,
                 Vec::new(),
@@ -45875,12 +45904,13 @@ async fn settle_collect_writes_each_outcome_and_clears_consent<S: WriteStore>(st
                 CollectState::Collected,
                 Some(COLLECT_FROM.to_owned()),
                 None,
+                None,
                 Vec::new(),
                 None,
                 None,
                 at
             ),
-            "{CASE}: the last outcome's rewrite, paths and refusal are overwritten"
+            "{CASE}: the last outcome's rewrite, local tip, paths and refusal are overwritten"
         );
     }
 }

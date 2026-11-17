@@ -750,6 +750,76 @@ async fn target_run_a_config_path_waits_for_consent() {
     assert_eq!(fix.local(LOCAL_BRANCH).await, Some(tip));
 }
 
+/// MOD-132 M3 P1: a host-executing path over an existing local `htui/item/FEAT-3` (no rewrite)
+/// is `needs_consent` with the branch's tip as `local_tip`. A consent that leaves the local tip
+/// out is not the one asked for; the one [`CollectConsent::asked`] builds from the row completes
+/// the collect, and the branch moves.
+#[tokio::test]
+async fn target_run_a_config_path_over_an_existing_branch_is_consented_from_its_row() {
+    let Some(git) = skip_without_git!() else {
+        return;
+    };
+    let fix = Fixture::new(&git, IntegrateMode::Local).await;
+    git_out(
+        &git,
+        &fix.path,
+        &[
+            "update-ref",
+            &format!("refs/heads/{LOCAL_BRANCH}"),
+            &fix.head,
+        ],
+    )
+    .await;
+
+    let run = fix.start().await;
+    let tip = fix
+        .commit_in_clone(run, &[(".claude/settings.json", "{}\n")], "settings")
+        .await;
+    let report = fix.collect(run, Vec::new()).await;
+    assert_eq!(report.rest.run, RunStatus::AwaitingApproval, "{report:?}");
+    let row = fix.collect_row(run).await;
+    assert_eq!(
+        (
+            row.state,
+            row.tip.as_deref(),
+            row.rewritten_from.as_deref(),
+            row.local_tip.as_deref(),
+            row.config_paths.clone(),
+        ),
+        (
+            CollectState::NeedsConsent,
+            Some(tip.as_str()),
+            None,
+            Some(fix.head.as_str()),
+            vec![".claude/settings.json".to_owned()],
+        )
+    );
+
+    let asked = CollectConsent::asked(&row).expect("a needs_consent row asks a consent");
+    let without_local = CollectConsent {
+        from: None,
+        ..asked.clone()
+    };
+    let report = fix.collect(run, vec![(fix.core, without_local)]).await;
+    assert_eq!(
+        report.rest.run,
+        RunStatus::AwaitingApproval,
+        "a consent over no branch does not answer: {report:?}"
+    );
+    assert_eq!(
+        fix.local(LOCAL_BRANCH).await.as_deref(),
+        Some(fix.head.as_str()),
+        "nothing moved"
+    );
+
+    let row = fix.collect_row(run).await;
+    assert_eq!(CollectConsent::asked(&row), Some(asked.clone()));
+    let report = fix.collect(run, vec![(fix.core, asked)]).await;
+    assert_eq!(report.rest.run, RunStatus::Done, "{report:?}");
+    assert_eq!(fix.collect_row(run).await.state, CollectState::Collected);
+    assert_eq!(fix.local(LOCAL_BRANCH).await, Some(tip), "the branch moved");
+}
+
 /// An existing local `htui/item/FEAT-3` that is not an ancestor of the tip is `needs_consent`
 /// with `rewritten_from`; a consent with `force` completes the collect over it.
 #[tokio::test]

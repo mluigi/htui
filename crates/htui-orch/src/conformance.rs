@@ -19812,6 +19812,7 @@ fn needs_consent() -> CollectOutcome {
     CollectOutcome::NeedsConsent {
         tip: "ab".repeat(20),
         rewritten_from: Some("cd".repeat(20)),
+        local_tip: Some("cd".repeat(20)),
         config_paths: vec![".claude/settings.json".to_owned()],
     }
 }
@@ -19835,12 +19836,14 @@ async fn a_collect_needing_consent_leaves_the_run_parked<H: CaseHarness>(harness
             row.state,
             row.tip,
             row.rewritten_from,
+            row.local_tip,
             row.config_paths,
             row.consent
         ),
         (
             CollectState::NeedsConsent,
             Some("ab".repeat(20)),
+            Some("cd".repeat(20)),
             Some("cd".repeat(20)),
             vec![".claude/settings.json".to_owned()],
             None

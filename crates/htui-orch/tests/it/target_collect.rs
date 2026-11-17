@@ -490,6 +490,7 @@ async fn a_rewrite_needs_a_forcing_consent_for_its_tip() {
     let needs = CollectOutcome::NeedsConsent {
         tip: rewritten.clone(),
         rewritten_from: Some(first.clone()),
+        local_tip: Some(first.clone()),
         config_paths: Vec::new(),
     };
 
@@ -550,8 +551,10 @@ async fn a_host_executing_path_needs_consent_for_its_tip_and_list() {
         CollectOutcome::NeedsConsent {
             tip: first.clone(),
             rewritten_from: None,
+            local_tip: None,
             config_paths: vec![".claude/settings.json".to_owned()],
-        }
+        },
+        "no local branch yet: no local tip"
     );
     assert_eq!(world.local(), None, "nothing was created");
     assert_eq!(world.packs(), packs, "no pack was kept");
@@ -609,8 +612,10 @@ async fn a_host_executing_path_needs_consent_for_its_tip_and_list() {
         CollectOutcome::NeedsConsent {
             tip: second.clone(),
             rewritten_from: None,
+            local_tip: Some(first.clone()),
             config_paths: listed.clone(),
-        }
+        },
+        "a fast-forward over an existing branch names the local tip it was asked over"
     );
     assert_eq!(world.local(), Some(first.clone()));
 
@@ -681,6 +686,7 @@ async fn a_non_utf8_host_executing_path_still_needs_consent() {
         CollectOutcome::NeedsConsent {
             tip: tip.clone(),
             rewritten_from: None,
+            local_tip: None,
             config_paths: listed.clone(),
         }
     );
@@ -1338,6 +1344,7 @@ async fn a_consent_is_bound_to_the_local_tip_it_was_given_over() {
         CollectOutcome::NeedsConsent {
             tip: rewritten.clone(),
             rewritten_from: Some(moved.clone()),
+            local_tip: Some(moved.clone()),
             config_paths: Vec::new(),
         }
     );

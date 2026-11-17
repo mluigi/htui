@@ -161,10 +161,12 @@ fn settle_of(outcome: CollectOutcome) -> CollectSettle {
         CollectOutcome::NeedsConsent {
             tip,
             rewritten_from,
+            local_tip,
             config_paths,
         } => CollectSettle::NeedsConsent {
             tip,
             rewritten_from,
+            local_tip,
             config_paths,
         },
     }
@@ -726,6 +728,7 @@ where
                         tip,
                         rewritten_from,
                         config_paths,
+                        ..
                     } => collect_needs_consent(
                         &name,
                         &target,

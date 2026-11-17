@@ -9273,6 +9273,7 @@ impl State {
                 state: CollectState::Prepared,
                 tip: None,
                 rewritten_from: None,
+                local_tip: None,
                 config_paths: Vec::new(),
                 refusal: None,
                 consent: None,
@@ -9406,23 +9407,27 @@ impl State {
             return Ok(false);
         };
         row.state = outcome.state();
-        let (tip, rewritten_from, config_paths, refusal) = match outcome {
-            CollectSettle::Collected { tip } => (Some(tip.clone()), None, Vec::new(), None),
-            CollectSettle::Nothing => (None, None, Vec::new(), None),
+        let (tip, (rewritten_from, local_tip), config_paths, refusal) = match outcome {
+            CollectSettle::Collected { tip } => (Some(tip.clone()), (None, None), Vec::new(), None),
+            CollectSettle::Nothing => (None, (None, None), Vec::new(), None),
             CollectSettle::NeedsConsent {
                 tip,
                 rewritten_from,
+                local_tip,
                 config_paths,
             } => (
                 Some(tip.clone()),
-                rewritten_from.clone(),
+                (rewritten_from.clone(), local_tip.clone()),
                 config_paths.clone(),
                 None,
             ),
-            CollectSettle::Refused { reason } => (None, None, Vec::new(), Some(reason.clone())),
+            CollectSettle::Refused { reason } => {
+                (None, (None, None), Vec::new(), Some(reason.clone()))
+            }
         };
         row.tip = tip;
         row.rewritten_from = rewritten_from;
+        row.local_tip = local_tip;
         row.config_paths = config_paths;
         row.refusal = refusal;
         row.consent = None;
