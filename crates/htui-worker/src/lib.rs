@@ -54,7 +54,7 @@ pub use runtime::{
     switched_off, unknown_executor, workspace_is_stopped,
 };
 pub use views::{
-    Enabled, FrameKind, ItemActions, LiveChats, ORCH_NAMES, OrchReply, OrchRequest, ProgressSink,
-    RunActions, RunFrame, StepActions, StepAuthor, Via, WaitingReason, WaitingRow, WaitingView,
-    actions, waiting,
+    CollectAsk, CollectQuestion, Enabled, FrameKind, ItemActions, LiveChats, ORCH_NAMES, OrchReply,
+    OrchRequest, ProgressSink, RunActions, RunFrame, StepActions, StepAuthor, Via, WaitingReason,
+    WaitingRow, WaitingView, actions, collect_facts, waiting,
 };

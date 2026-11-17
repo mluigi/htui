@@ -53,6 +53,19 @@ expression: pretty(&answer)
       "age_seconds": 61200
     },
     {
+      "reason": "collect",
+      "item_key": "MOD-11",
+      "project": "htui",
+      "qualified_key": "htui:MOD-11",
+      "item_id": "00000000-0000-0000-0000-000000000108",
+      "run_id": "00000000-0000-0000-0000-000000000208",
+      "step_id": "00000000-0000-0000-0000-000000000308",
+      "step": "collect branch",
+      "text": "`htui` needs your confirmation, rewrites htui/item/MOD-11 at 0a1b2c3: .envrc; `web` ready to collect",
+      "since": "2026-09-03T03:00:00Z",
+      "age_seconds": 75600
+    },
+    {
       "reason": "selection",
       "item_key": "MOD-6",
       "project": "htui",

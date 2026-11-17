@@ -9,17 +9,21 @@ use htui_agent::driver::{AgentDriver, AgentSession, DriverCaps, DriverFuture, Se
 use htui_agent::error::DriverError;
 use htui_agent::event::DoneEvent;
 use htui_core::model::{
-    DocumentHead, DocumentId, IntegrationState, Item, ItemId, KeyQualifier, NewDocument, ProjectId,
-    Run, RunId, RunStatus, RunStep, Scope, SnapshotPhase, StepId, StepStatus, WaitingCandidate,
+    COLLECT_KEY, CollectConsent, CollectState, DocumentHead, DocumentId, IntegrationState, Item,
+    ItemId, KeyQualifier, NewDocument, ProjectId, RepoId, Run, RunCollect, RunId, RunStatus,
+    RunStep, Scope, SnapshotPhase, StepId, StepStatus, WaitingCandidate, WaitingCollect,
     WaitingPermission, latest_graph_run,
 };
 use htui_core::store::{Result as StoreResult, StepFence, StoreError};
-use htui_orch::command::{answer_gate_enabled, cancel_enabled, select_enabled};
+use htui_orch::command::{answer_gate_enabled, cancel_enabled, nothing_to_collect, select_enabled};
+use htui_orch::land::short_hash;
 use htui_orch::status::{group_at, judge_at, run_resumable};
+use htui_orch::target::collect::display_path;
 use htui_orch::{
     Command, CommandOutcome, Cursor, EngineError, GateAnswer, Rest, SessionKey, SessionSink,
-    UnblockCase, accept_enabled, cleanup_enabled, close_out_enabled, cursor, operator_row,
-    phase_at, promote_enabled, retry_admitted, snapshot_of, start_enabled, unblock_enabled,
+    UnblockCase, accept_enabled, cleanup_enabled, close_out_enabled, collect_enabled, cursor,
+    operator_row, phase_at, promote_enabled, retry_admitted, snapshot_of, start_enabled,
+    unblock_enabled,
 };
 use htui_store::DATABASE_UNREACHABLE;
 use uuid::Uuid;
@@ -204,6 +208,42 @@ pub struct RunActions {
     pub cancel: Enabled,
     /// Retry its terminal cleanup (R-25).
     pub cleanup: Enabled,
+    /// MOD-132 M3 P6: collect a driven run parked at its `collect` stage, with what the person
+    /// must confirm first; [`collect_enabled`]'s sentence, or (online) no repo left to request.
+    pub collect: Result<CollectAsk, String>,
+}
+
+/// MOD-132 M3 P6: what a collect asks the person before it is sent. No question: send it at
+/// once, with no consent.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CollectAsk {
+    /// One per `needs_consent` repo, by repo name.
+    pub questions: Vec<CollectQuestion>,
+}
+
+impl CollectAsk {
+    /// The consents a `yes` sends with `Command::Collect`, by repo.
+    #[must_use]
+    pub fn consents(&self) -> Vec<(RepoId, CollectConsent)> {
+        self.questions
+            .iter()
+            .map(|question| (question.repo, question.consent.clone()))
+            .collect()
+    }
+}
+
+/// MOD-132 M3 P6: one repo whose collect needs the person's confirmation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CollectQuestion {
+    /// The repo.
+    pub repo: RepoId,
+    /// `repo.name`.
+    pub repo_name: String,
+    /// The branch the collect moves on this box.
+    pub local_branch: String,
+    /// The consent that answers the row as it asks ([`CollectConsent::asked`]): its tip, its
+    /// host-executing paths, and whether it rewrites the branch.
+    pub consent: CollectConsent,
 }
 
 /// The step-level verdicts.
@@ -294,27 +334,149 @@ pub async fn actions<H: htui_core::store::WorkerHost>(
     };
 
     let mut actions = verdicts(&row, &runs, &heads, live, refused);
-    if !online {
-        let offline = || Err(DATABASE_UNREACHABLE.to_owned());
-        actions.run = offline();
-        actions.unblock = offline();
-        actions.close_out = offline();
-        for verdict in actions.runs.values_mut() {
-            *verdict = RunActions {
-                cancel: offline(),
-                cleanup: offline(),
-            };
+    match host.writer() {
+        // MOD-132 M3 P6: `run_collect` is read online only.
+        Some(writer) => {
+            for (run, _) in &runs {
+                let Some(verdict) = actions.runs.get_mut(&run.id) else {
+                    continue;
+                };
+                if verdict.collect.is_ok() {
+                    verdict.collect = collect_ask(&writer, run).await?;
+                }
+            }
         }
-        for verdict in actions.steps.values_mut() {
-            verdict.approve = offline();
-            verdict.reject = offline();
-            verdict.retry = offline();
-            verdict.promote = offline();
-            verdict.accept = offline();
-            verdict.select = offline();
-        }
+        None => refuse_offline(&mut actions),
     }
     Ok(actions)
+}
+
+/// Off the server every command verdict of `actions` is [`DATABASE_UNREACHABLE`] (D174).
+fn refuse_offline(actions: &mut ItemActions) {
+    let offline = || Err(DATABASE_UNREACHABLE.to_owned());
+    actions.run = offline();
+    actions.unblock = offline();
+    actions.close_out = offline();
+    for verdict in actions.runs.values_mut() {
+        *verdict = RunActions {
+            cancel: offline(),
+            cleanup: offline(),
+            collect: Err(DATABASE_UNREACHABLE.to_owned()),
+        };
+    }
+    for verdict in actions.steps.values_mut() {
+        verdict.approve = offline();
+        verdict.reject = offline();
+        verdict.retry = offline();
+        verdict.promote = offline();
+        verdict.accept = offline();
+        verdict.select = offline();
+    }
+}
+
+/// MOD-132 M3 P6: the `collect` verdict of `run`, which [`collect_enabled`] admits, over its
+/// `run_collect` rows. No repo requestable and not every repo home is the engine's
+/// [`nothing_to_collect`] refusal; every repo home stays enabled, since the request finishes the
+/// run (M2 R1 F2). Otherwise one question per `needs_consent` row, by repo name.
+async fn collect_ask<S: htui_core::store::WorkerStore>(
+    store: &S,
+    run: &Run,
+) -> StoreResult<Result<CollectAsk, String>> {
+    let rows = htui_core::store::WorkerStore::run_collects(store, run.id).await?;
+    let requestable = rows.iter().any(|row| row.state.is_requestable());
+    let home = !rows.is_empty() && rows.iter().all(|row| row.state.is_home());
+    if !requestable && !home {
+        return Ok(Err(EngineError::NotCollecting {
+            run: run.id,
+            why: nothing_to_collect(),
+        }
+        .to_string()));
+    }
+    let asked: Vec<(&RunCollect, CollectConsent)> = rows
+        .iter()
+        .filter_map(|row| CollectConsent::asked(row).map(|consent| (row, consent)))
+        .collect();
+    if asked.is_empty() {
+        return Ok(Ok(CollectAsk::default()));
+    }
+    let names = repo_names(store, run.project_id).await?;
+    let mut questions: Vec<CollectQuestion> = asked
+        .into_iter()
+        .map(|(row, consent)| CollectQuestion {
+            repo: row.repo_id,
+            repo_name: repo_name(&names, row.repo_id),
+            local_branch: row.local_branch.clone(),
+            consent,
+        })
+        .collect();
+    questions
+        .sort_by(|a, b| (a.repo_name.as_bytes(), a.repo).cmp(&(b.repo_name.as_bytes(), b.repo)));
+    Ok(Ok(CollectAsk { questions }))
+}
+
+/// `project`'s repo names, by id.
+async fn repo_names<S: htui_core::store::WorkerStore>(
+    store: &S,
+    project: ProjectId,
+) -> StoreResult<BTreeMap<RepoId, String>> {
+    Ok(htui_core::store::WorkerStore::repos(store, project)
+        .await?
+        .into_iter()
+        .map(|repo| (repo.id, repo.name))
+        .collect())
+}
+
+/// `repo`'s name in `names`, or its id when the repo is gone.
+fn repo_name(names: &BTreeMap<RepoId, String>, repo: RepoId) -> String {
+    names
+        .get(&repo)
+        .cloned()
+        .unwrap_or_else(|| repo.to_string())
+}
+
+/// MOD-132 M3 P5: fills each candidate's [`WaitingCandidate::collects`] with the `run_collect`
+/// rows of its runs parked at their `collect` stage ([`collect_enabled`]), each with its repo's
+/// name, by repo name. Every other run is not read. Online only: `run_collect` is not mirrored,
+/// so the offline list keeps the generic text.
+///
+/// # Errors
+/// The store's own read failures.
+pub async fn collect_facts<S: htui_core::store::WorkerStore>(
+    store: &S,
+    candidates: &mut [WaitingCandidate],
+) -> StoreResult<()> {
+    let mut names: BTreeMap<ProjectId, BTreeMap<RepoId, String>> = BTreeMap::new();
+    for candidate in candidates.iter_mut() {
+        let mut collects = Vec::new();
+        for (run, steps) in &candidate.runs {
+            if collect_enabled(run, steps).is_err() {
+                continue;
+            }
+            let rows = htui_core::store::WorkerStore::run_collects(store, run.id).await?;
+            if rows.is_empty() {
+                continue;
+            }
+            let repos = match names.entry(run.project_id) {
+                std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    entry.insert(repo_names(store, run.project_id).await?)
+                }
+            };
+            collects.extend(rows.into_iter().map(|row| WaitingCollect {
+                repo_name: repo_name(repos, row.repo_id),
+                row,
+            }));
+        }
+        collects.sort_by(|a, b| {
+            (a.repo_name.as_bytes(), a.row.run_id, a.row.repo_id).cmp(&(
+                b.repo_name.as_bytes(),
+                b.row.run_id,
+                b.row.repo_id,
+            ))
+        });
+        candidate.collects = collects;
+    }
+    Ok(())
 }
 
 /// MOD-133 M2 E6: the latest graph run of `runs` when it is `done` and holds a `refused`
@@ -384,6 +546,9 @@ fn verdicts(
                     .clone()
                     .and_then(|()| cancel_enabled(run).map_err(sentence)),
                 cleanup: cleanup_enabled(run).map_err(sentence),
+                collect: collect_enabled(run, steps)
+                    .map(|()| CollectAsk::default())
+                    .map_err(sentence),
             },
         );
         let snapshot = match snapshot_of(run) {
@@ -542,6 +707,9 @@ pub enum WaitingReason {
     /// MOD-133 M2 E4: the item's latest graph run is `done` and the landing of one or more of its
     /// repos was refused: `u` retries it.
     Landing,
+    /// MOD-132 M3 P4: a driven run parked at its `collect` stage: collect its branch home, after
+    /// confirming what a repo asks.
+    Collect,
     /// A run parked by an interrupt (the engine's `park_interrupted`: the run `awaiting_approval`
     /// over a `failed` step with no gate outcome and an `interrupted…` note), which no rule above
     /// lists: retry, promote or cancel it from the Runs pane (MOD-69 review H1).
@@ -560,6 +728,7 @@ impl WaitingReason {
             Self::Selection => "selection",
             Self::Unblock => "unblock",
             Self::Landing => "landing",
+            Self::Collect => "collect",
             Self::Interrupted => "interrupted",
             Self::Permission => "permission",
         }
@@ -593,7 +762,7 @@ pub struct WaitingRow {
     /// The reason's text: a gate or judge note, the tool, or the Unblock case's sentence.
     pub text: String,
     /// When the row began waiting, as the store last stamped it (MOD-92 D5): the parked step's
-    /// `updated_at` for a gate, the judge's for a failed judge, the run's for a selection, an
+    /// `updated_at` for a gate or a collect, the judge's for a failed judge, the run's for a selection, an
     /// interrupted run and an Unblock row over a run, the item's for a Reopen row, the newest
     /// refused record's for a landing row, and the request's
     /// `created_at` for a permission. The store's clock (`set_updated_at()`'s `clock_timestamp()`); a
@@ -647,6 +816,61 @@ const RESUME_TEXT: &str = "parked by an interrupted command: u resumes it";
 const LANDING_HINT: &str = " - u retries the landing";
 /// An Interrupted row's text when its rest step carries no note (MOD-69 review H1).
 const INTERRUPTED_TEXT: &str = "interrupted";
+/// A `collect` row's step label (MOD-132 M3 P4).
+const COLLECT_LABEL: &str = "collect branch";
+/// A `collect` row's text with no facts: offline, where `run_collect` is not mirrored, or not
+/// read (MOD-132 M3 P5).
+const COLLECT_TEXT: &str = "waiting to collect its branch";
+
+/// MOD-132 M3 P4: a `collect` row's text over its run's `run_collect` rows: one clause per repo,
+/// by repo name, joined with `"; "`; [`COLLECT_TEXT`] with none.
+fn collect_text(collects: &[WaitingCollect]) -> String {
+    if collects.is_empty() {
+        return COLLECT_TEXT.to_owned();
+    }
+    let mut collects: Vec<&WaitingCollect> = collects.iter().collect();
+    collects.sort_by(|a, b| a.repo_name.as_bytes().cmp(b.repo_name.as_bytes()));
+    collects
+        .into_iter()
+        .map(collect_clause)
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+/// One repo's clause of [`collect_text`].
+fn collect_clause(collect: &WaitingCollect) -> String {
+    let name = &collect.repo_name;
+    let row = &collect.row;
+    match row.state {
+        CollectState::Prepared | CollectState::Waiting => format!("`{name}` ready to collect"),
+        CollectState::Requested => format!("`{name}` collecting"),
+        CollectState::NeedsConsent => {
+            let mut text = format!("`{name}` needs your confirmation");
+            if let Some(from) = &row.rewritten_from {
+                text.push_str(&format!(
+                    ", rewrites {} at {}",
+                    row.local_branch,
+                    short_hash(from)
+                ));
+            }
+            if !row.config_paths.is_empty() {
+                let paths: Vec<String> = row
+                    .config_paths
+                    .iter()
+                    .map(|path| display_path(path))
+                    .collect();
+                text.push_str(&format!(": {}", paths.join(", ")));
+            }
+            text
+        }
+        CollectState::Refused => format!(
+            "`{name}` refused: {}",
+            row.refusal.as_deref().unwrap_or_default()
+        ),
+        CollectState::Collected => format!("`{name}` collected"),
+        CollectState::Nothing => format!("`{name}` nothing to collect"),
+    }
+}
 
 /// The waiting-on-you list over one candidate read (MOD-69 plan D1-D5, D9), with the engine's own
 /// guards: `selectable_slots` (`verdicts`' own `select` with no live chat; heads feed only
@@ -717,6 +941,25 @@ pub fn waiting(
                 .filter(|step| step.status == StepStatus::AwaitingApproval)
                 .collect();
             for step in &parked {
+                // MOD-132 M3 P4: the parked `collect` stage is the run's `collect` row, worded by
+                // its repos' facts when they were read.
+                if step.is_stage(COLLECT_KEY) {
+                    let collects: Vec<WaitingCollect> = candidate
+                        .collects
+                        .iter()
+                        .filter(|collect| collect.row.run_id == run.id)
+                        .cloned()
+                        .collect();
+                    keyed.push(row(
+                        Some(at(run)),
+                        Some(step),
+                        COLLECT_LABEL.to_owned(),
+                        WaitingReason::Collect,
+                        collect_text(&collects),
+                        step.updated_at,
+                    ));
+                    continue;
+                }
                 let text = match &step.gate_note {
                     Some(note) if !note.is_empty() => note.clone(),
                     _ if step.promoted_at.is_some() => PROMOTED_TEXT.to_owned(),
@@ -1119,10 +1362,11 @@ mod tests {
     use chrono::{DateTime, Duration, Utc};
     use htui_core::fixtures::{demo_at, demo_data, ids};
     use htui_core::model::{
-        GateOutcome, GraphSnapshot, IntegrateMode, Item, ItemId, ItemState, KeyQualifier,
-        PermissionId, PermissionStatus, ProjectId, RefusedLanding, RelaySessionId, RepoId, Run,
-        RunId, RunMode, RunStatus, RunStep, Scope, Status, StepId, StepPermission, StepStatus,
-        WaitingCandidate, WaitingPermission, latest_graph_run,
+        BoxId, COLLECT_KEY, COLLECT_POSITION, CollectState, GateOutcome, GraphSnapshot,
+        IntegrateMode, Item, ItemId, ItemState, KeyQualifier, PermissionId, PermissionStatus,
+        ProjectId, RefusedLanding, RelaySessionId, RepoId, Run, RunCollect, RunId, RunMode,
+        RunStatus, RunStep, Scope, Status, StepId, StepPermission, StepRole, StepStatus, TargetId,
+        WaitingCandidate, WaitingCollect, WaitingPermission, latest_graph_run,
     };
     use htui_core::store::{MemStore, ReadStore as _, StoreError, WriteStore as _};
     use htui_orch::conformance::Orchestrate as _;
@@ -1133,9 +1377,10 @@ mod tests {
     use uuid::Uuid;
 
     use super::{
-        Enabled, FOLLOW_TEXT, GATE_TEXT, ItemActions, LANDING_HINT, LiveChats, PERMISSION_TEXT,
-        REOPEN_TEXT, RESUME_TEXT, SELECTION_TEXT, WaitingReason, WaitingRow, WaitingView,
-        selectable_slots, unblock_case, verdicts, waiting,
+        COLLECT_LABEL, COLLECT_TEXT, CollectAsk, Enabled, FOLLOW_TEXT, GATE_TEXT, ItemActions,
+        LANDING_HINT, LiveChats, PERMISSION_TEXT, REOPEN_TEXT, RESUME_TEXT, SELECTION_TEXT,
+        WaitingReason, WaitingRow, WaitingView, collect_text, refuse_offline, selectable_slots,
+        unblock_case, verdicts, waiting,
     };
     use std::collections::BTreeSet;
 
@@ -1638,7 +1883,11 @@ mod tests {
                 .expect("the row's step is the candidate's")
         });
         match (reason, run, step) {
-            (WaitingReason::Gate | WaitingReason::JudgeFailed, _, Some(step)) => step.updated_at,
+            (
+                WaitingReason::Gate | WaitingReason::JudgeFailed | WaitingReason::Collect,
+                _,
+                Some(step),
+            ) => step.updated_at,
             (
                 WaitingReason::Selection | WaitingReason::Unblock | WaitingReason::Interrupted,
                 Some(run),
@@ -1750,6 +1999,65 @@ mod tests {
         );
         let steps = steps(&run);
         candidate(&item, vec![(run, steps)])
+    }
+
+    /// `run` driven (MOD-132 M2 P1): a target it names, driven by another box.
+    fn driven(mut run: Run) -> Run {
+        run.target_id = Some(TargetId::from_uuid(Uuid::from_u128(0x7a)));
+        run.executing_box_id = Some(BoxId::from_uuid(Uuid::from_u128(0xd1)));
+        run
+    }
+
+    /// Step `n` of `run`: its `collect` stage row at `status`.
+    fn collect_stage(n: u128, run: &Run, status: StepStatus) -> RunStep {
+        let mut stage = step(n, run, (0, 1, 0), status);
+        stage.position = COLLECT_POSITION;
+        stage.role = StepRole::Stage;
+        stage.node_key = Some(COLLECT_KEY.to_owned());
+        stage.phase_name = COLLECT_KEY.to_owned();
+        stage
+    }
+
+    /// MOD-132 M3: a driven run of an `open` item parked at its `collect` stage after its last
+    /// node (every phase `done`), with no facts read.
+    fn collect_parked() -> WaitingCandidate {
+        let item = item("FEAT", 1, ids::PROJECT_HTUI, Status::Open);
+        let run = driven(parked(1, &item, 1, 1));
+        let mut steps = vec![collect_stage(9, &run, StepStatus::AwaitingApproval)];
+        for position in 0..4_i32 {
+            steps.push(step(
+                u128::from(position.unsigned_abs()) + 1,
+                &run,
+                (position, 1, 0),
+                StepStatus::Done,
+            ));
+        }
+        candidate(&item, vec![(run, steps)])
+    }
+
+    /// `run`'s `run_collect` row of a repo named `repo`, at `state`.
+    fn collected(run: RunId, repo: &str, state: CollectState) -> WaitingCollect {
+        WaitingCollect {
+            repo_name: repo.to_owned(),
+            row: RunCollect {
+                run_id: run,
+                repo_id: RepoId::new(),
+                target_dir: format!("htui-runs/{run}/{repo}"),
+                run_branch: format!("htui/run/{run}"),
+                base: "a".repeat(40),
+                local_branch: "htui/item/FEAT-1".to_owned(),
+                state,
+                tip: None,
+                rewritten_from: None,
+                local_tip: None,
+                config_paths: Vec::new(),
+                refusal: None,
+                consent: None,
+                requested_by: None,
+                requested_at: None,
+                updated_at: demo_at(2, 8),
+            },
+        }
     }
 
     /// A decided slot at `prd` (winner and loser) under a parked run, with `plan`'s gate parked
@@ -2312,6 +2620,171 @@ mod tests {
         assert_eq!(view.rows[0].since, demo_at(2, 0) + Duration::minutes(30));
     }
 
+    /// MOD-132 M3 P4: a driven run parked at its `collect` stage is one `collect` row on the
+    /// stage row, never a `gate` row, and nothing else of the run is listed.
+    #[test]
+    fn a_parked_collect_stage_is_a_collect_row_not_a_gate_row() {
+        let parked = collect_parked();
+        let (run, steps) = &parked.runs[0];
+
+        let view = one(&parked);
+
+        // The item's `u` row beside it is `unblock_case`'s (the walk's `Finished` cursor reads
+        // resumable), not this rule's: only the stage's own row is pinned here.
+        let own: Vec<WaitingRow> = view
+            .rows
+            .iter()
+            .filter(|row| row.reason != WaitingReason::Unblock)
+            .cloned()
+            .collect();
+        assert_eq!(
+            own,
+            [row(
+                &parked,
+                Some(run.id),
+                Some(steps[0].id),
+                COLLECT_LABEL,
+                WaitingReason::Collect,
+                COLLECT_TEXT,
+            )]
+        );
+        assert_eq!(WaitingReason::Collect.label(), "collect");
+        assert_eq!(view.working, 1, "the parked run owns its rows");
+    }
+
+    /// MOD-132 M3 P4: one clause per repo, by repo name, for every state, naming a rewrite and
+    /// the host-executing paths, each path escaped.
+    #[test]
+    fn collect_text_names_each_repo_state() {
+        let run = RunId::from_uuid(Uuid::from_u128(1));
+        let mut docs = collected(run, "docs", CollectState::NeedsConsent);
+        docs.row.tip = Some("c".repeat(40));
+        docs.row.rewritten_from = Some("b".repeat(40));
+        docs.row.local_tip = docs.row.rewritten_from.clone();
+        docs.row.config_paths = vec![".envrc".to_owned(), "hooks/\npost".to_owned()];
+        let mut etc = collected(run, "etc", CollectState::NeedsConsent);
+        etc.row.tip = Some("c".repeat(40));
+        etc.row.config_paths = vec!["Makefile".to_owned()];
+        let mut web = collected(run, "web", CollectState::Refused);
+        web.row.refusal = Some("`web` has uncommitted changes on htui/item/FEAT-1".to_owned());
+        let rows = [
+            web,
+            collected(run, "www", CollectState::Nothing),
+            docs,
+            collected(run, "cli", CollectState::Waiting),
+            collected(run, "wiki", CollectState::Collected),
+            collected(run, "api", CollectState::Prepared),
+            etc,
+            collected(run, "db", CollectState::Requested),
+        ];
+
+        let text = collect_text(&rows);
+
+        assert_eq!(
+            text,
+            [
+                "`api` ready to collect".to_owned(),
+                "`cli` ready to collect".to_owned(),
+                "`db` collecting".to_owned(),
+                format!(
+                    "`docs` needs your confirmation, rewrites htui/item/FEAT-1 at bbbbbbb: \
+                     .envrc, {}",
+                    htui_orch::target::collect::display_path("hooks/\npost")
+                ),
+                "`etc` needs your confirmation: Makefile".to_owned(),
+                "`web` refused: `web` has uncommitted changes on htui/item/FEAT-1".to_owned(),
+                "`wiki` collected".to_owned(),
+                "`www` nothing to collect".to_owned(),
+            ]
+            .join("; ")
+        );
+        assert!(
+            !text.contains('\n'),
+            "a control character is escaped: {text}"
+        );
+    }
+
+    /// MOD-132 M3 P5: with no facts (offline, or not read) the row reads the generic text; with
+    /// them, only its own run's rows.
+    #[test]
+    fn a_collect_row_without_facts_reads_the_generic_text() {
+        let mut parked = collect_parked();
+        assert_eq!(one(&parked).rows[0].text, COLLECT_TEXT);
+
+        let run = parked.runs[0].0.id;
+        let other = RunId::from_uuid(Uuid::from_u128(99));
+        parked.collects = vec![
+            collected(run, "web", CollectState::Waiting),
+            collected(other, "api", CollectState::Collected),
+        ];
+        assert_eq!(one(&parked).rows[0].text, "`web` ready to collect");
+    }
+
+    /// MOD-132 M3 P4: a `collect` row is since its stage row's last change.
+    #[test]
+    fn a_collect_row_is_since_the_stage_rows_last_change() {
+        let parked = stamped(collect_parked());
+        let mut rows = sinces(&parked);
+        rows.retain(|(reason, _, _)| *reason != WaitingReason::Unblock);
+
+        assert_eq!(
+            rows,
+            [(
+                WaitingReason::Collect,
+                COLLECT_TEXT.to_owned(),
+                demo_at(2, 6)
+            )]
+        );
+    }
+
+    /// MOD-132 M3 P6: the `collect` verdict is `collect_enabled`'s: a driven run parked at
+    /// `collect` asks nothing yet; a local run and a walking one carry the engine's sentence.
+    #[test]
+    fn verdicts_collect_refuses_a_local_run_and_a_walking_run() {
+        let parked = collect_parked();
+        let run = parked.runs[0].0.id;
+        let collect = |candidate: &WaitingCandidate| verdict(candidate).runs[&run].collect.clone();
+        assert_eq!(collect(&parked), Ok(CollectAsk::default()));
+
+        let mut local = parked.clone();
+        local.runs[0].0.executing_box_id = Some(local.runs[0].0.target_box_id);
+        assert_eq!(
+            collect(&local),
+            Err(format!(
+                "run {run} cannot be collected: {}",
+                htui_orch::command::not_driven()
+            ))
+        );
+
+        let mut walking = parked.clone();
+        walking.runs[0].0.status = RunStatus::Running;
+        walking.runs[0].1[0].status = StepStatus::Running;
+        assert_eq!(
+            collect(&walking),
+            Err(format!(
+                "run {run} cannot be collected: {}",
+                htui_orch::command::not_waiting_to_collect(RunStatus::Running)
+            ))
+        );
+    }
+
+    /// MOD-132 M3 P6: offline the `collect` verdict is unreachable, as `cancel` and `cleanup`
+    /// are, even for a run the rows say is parked at `collect`.
+    #[test]
+    fn the_collect_verdict_is_unreachable_offline() {
+        let parked = collect_parked();
+        let run = parked.runs[0].0.id;
+        let mut actions = verdict(&parked);
+        assert!(actions.runs[&run].collect.is_ok(), "online it is enabled");
+
+        refuse_offline(&mut actions);
+
+        let unreachable = htui_store::DATABASE_UNREACHABLE.to_owned();
+        assert_eq!(actions.runs[&run].collect, Err(unreachable.clone()));
+        assert_eq!(actions.runs[&run].cancel, Err(unreachable.clone()));
+        assert_eq!(actions.runs[&run].cleanup, Err(unreachable));
+    }
+
     /// MOD-69 review H1's invariant over every fixture: an active run parked at
     /// `awaiting_approval` always owns at least one row, so the top bar never counts it working.
     #[test]
@@ -2336,6 +2809,7 @@ mod tests {
             interrupted_park(Some("interrupted")),
             interrupted_park(Some("interrupted, tree not reset")),
             interrupted_park(None),
+            collect_parked(),
         ];
 
         for candidate in &fixtures {
@@ -2384,6 +2858,7 @@ mod tests {
             WaitingReason::Gate
             | WaitingReason::Unblock
             | WaitingReason::Landing
+            | WaitingReason::Collect
             | WaitingReason::Permission => None,
         };
         let id = |candidate: &WaitingCandidate, index: usize| Some(step_of(candidate, index).id);

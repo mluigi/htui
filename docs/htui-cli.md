@@ -259,8 +259,8 @@ not in `projects`. With `--project` or `--cwd` the rows cover that one project o
 | `item_id` | uuid | The item's id. |
 | `run_id` | uuid or `null` | The run the row is about. `null` for an Unblock row that reopens the item (no run). |
 | `step_id` | uuid or `null` | The step the row is about. `null` when the row is about a whole run, or about no run. |
-| `step` | string or `null` | The step as the Runs pane labels it after its phase: `prd 0.1`, `research 0.1/1` (a fan-out slot), `research 0.1/j` (its judge). `null` when there is no step. |
-| `text` | string | The reason's text: the gate note or judge note, the tool a permission asks for, the Unblock sentence, or a landing row's refused repos. |
+| `step` | string or `null` | The step as the Runs pane labels it after its phase: `prd 0.1`, `research 0.1/1` (a fan-out slot), `research 0.1/j` (its judge); `collect branch` for a `collect` row. `null` when there is no step. |
+| `text` | string | The reason's text: the gate note or judge note, the tool a permission asks for, the Unblock sentence, a landing row's refused repos, or a collect row's repo states. |
 | `since` | timestamp | When the row began waiting. See below. |
 | `age_seconds` | integer | Whole seconds from `since` to now, never below 0. |
 
@@ -273,6 +273,7 @@ The `reason` values:
 | `selection` | pick a fan-out winner (no judge verdict) | the run's `updated_at` |
 | `unblock` | press `u` on a blocked item: reopen it, follow its parked run, or resume the run | the run's `updated_at`; for a reopen row (no run), the item's `updated_at` |
 | `landing` | press `u` to retry a finished run's refused landing; the text names each refused repo, its mode and target branch, and the reason | the newest refusal's `updated_at` |
+| `collect` | collect the branch of a run that worked on another box's target; the text names each repo's state (ready to collect, collecting, needs your confirmation with the paths and any rewrite, refused with the reason, collected, nothing to collect), or `waiting to collect its branch` when the states could not be read | the run's `collect` step's `updated_at` |
 | `interrupted` | retry, promote or cancel a run parked by an interrupt | the run's `updated_at` |
 | `permission` | answer an agent's permission request | the request's `created_at` |
 

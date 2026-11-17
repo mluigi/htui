@@ -3926,6 +3926,7 @@ mod tests {
                         RunActions {
                             cancel: verdict("cancel"),
                             cleanup: verdict("cleanup"),
+                            collect: Err(refused("collect")),
                         },
                     )
                 })
