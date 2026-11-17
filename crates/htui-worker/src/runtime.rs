@@ -8,23 +8,29 @@ use std::marker::PhantomData;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
 use htui_agent::AgentSettings;
 use htui_agent::driver::{AgentDriver, PermissionPolicy};
 use htui_agent::error::DriverError;
 use htui_agent::record::{Control, Signal};
 use htui_agent::registry::DriverFactory;
+use htui_core::freshness::MEMORY_SWEEP_EVERY;
 use htui_core::model::{
     AgentId, AgentSummary, BatchId, BatchStop, BoxId, BoxProfile, CancelRequest, CapError,
     CollectConsent, Executor, ItemId, ProjectCaps, ProjectId, RepoId, Run, RunCommandId,
     RunCommandStatus, RunId, RunKind, RunStatus, SnapshotCandidate, StopMode, UserId, WorkspaceId,
     admission_limit, admission_order, batch_budget, free_slots, min_budget_micros,
 };
+use htui_core::prompt::settings::resolve_memory_suspect_retire_days;
 use htui_core::scrub::MinimalScrubber;
 use htui_core::secret::SecretSource;
 use htui_core::store::{Result as StoreResult, StoreError};
+use htui_orch::freshness::{
+    GitPinProbe, PinCheck, PinCheckout, PinFuture, PinMemo, PinProbe, ProjectSweep, SweepReport,
+};
+use htui_orch::isolate::git::Cli;
 use htui_orch::kill_point::{KillPoint, Site};
 use htui_orch::target::ops::TargetOps;
 use htui_orch::tools::ToolHost;
@@ -287,6 +293,18 @@ struct Shared<P: ReplySink> {
     applied: Notify,
     /// MOD-42 plan D11, B-19: the grace a graceful preempt gives a session's cancel.
     cancel_grace: Duration,
+    /// MOD-166 D8: one memory freshness sweep at a time, on a task of its own, so a slow git
+    /// never holds the next tick.
+    memory_sweeping: AtomicBool,
+    /// MOD-166 D8: when the last memory sweep started, and the pins it found unchanged
+    /// ([`PinMemo`]).
+    memory_sweep: StdMutex<(Option<Instant>, PinMemo)>,
+    /// MOD-166 D8: how often the memory sweep runs: [`MEMORY_SWEEP_EVERY`] unless
+    /// [`RunRuntime::with_memory_sweep_every`] fixed it.
+    memory_sweep_every: Duration,
+    /// MOD-166 D8: the pin probe [`RunRuntime::with_pin_probe`] injected; `None`, the production
+    /// value, builds a [`GitPinProbe`] over this box's checkouts at each memory sweep.
+    pin_probe: Option<Arc<dyn PinProbe>>,
 }
 
 /// MOD-12 M2 D4: whether `batch` is new to `noted`, recording it if so (once-per-batch logs).
@@ -1027,32 +1045,78 @@ async fn repo_map<H: htui_core::store::WorkerHost>(
     writer: &H::Store,
     box_id: BoxId,
 ) -> StoreResult<BTreeMap<RepoId, RepoCheckout>> {
+    Ok(checked_out(host, writer, box_id)
+        .await?
+        .into_iter()
+        .map(|(repo, local_path)| {
+            (
+                repo.id,
+                RepoCheckout {
+                    name: repo.name,
+                    local_path,
+                    is_primary: repo.is_primary,
+                },
+            )
+        })
+        .collect())
+}
+
+/// MOD-166 D8: [`repo_map`]'s sibling for the memory sweep's [`GitPinProbe`]: each checked-out
+/// repo's path on this box with its default branch.
+async fn pin_checkouts<H: htui_core::store::WorkerHost>(
+    host: &H,
+    writer: &H::Store,
+    box_id: BoxId,
+) -> StoreResult<BTreeMap<RepoId, PinCheckout>> {
+    Ok(checked_out(host, writer, box_id)
+        .await?
+        .into_iter()
+        .map(|(repo, path)| {
+            (
+                repo.id,
+                PinCheckout {
+                    path,
+                    default_branch: repo.default_branch,
+                },
+            )
+        })
+        .collect())
+}
+
+/// Every repo of every project of every workspace that has a checkout on this box, with its path
+/// ([`repo_map`] and [`pin_checkouts`]).
+async fn checked_out<H: htui_core::store::WorkerHost>(
+    host: &H,
+    writer: &H::Store,
+    box_id: BoxId,
+) -> StoreResult<Vec<(htui_core::model::Repo, PathBuf)>> {
     let paths: BTreeMap<RepoId, String> = host
         .repo_paths(box_id)
         .await?
         .into_iter()
         .map(|path| (path.repo_id, path.local_path))
         .collect();
-    let mut projects = BTreeSet::new();
-    for workspace in host.workspaces().await? {
-        projects.extend(workspace.projects.iter().map(|project| project.project_id));
-    }
-    let mut repos = BTreeMap::new();
-    for project in projects {
+    let mut repos = Vec::new();
+    for project in workspace_projects(host).await? {
         for repo in htui_core::store::WorkerStore::repos(writer, project).await? {
             if let Some(path) = paths.get(&repo.id) {
-                repos.insert(
-                    repo.id,
-                    RepoCheckout {
-                        name: repo.name,
-                        local_path: PathBuf::from(path),
-                        is_primary: repo.is_primary,
-                    },
-                );
+                let path = PathBuf::from(path);
+                repos.push((repo, path));
             }
         }
     }
     Ok(repos)
+}
+
+/// The projects of every workspace, once each.
+async fn workspace_projects<H: htui_core::store::WorkerHost>(
+    host: &H,
+) -> StoreResult<BTreeSet<ProjectId>> {
+    let mut projects = BTreeSet::new();
+    for workspace in host.workspaces().await? {
+        projects.extend(workspace.projects.iter().map(|project| project.project_id));
+    }
+    Ok(projects)
 }
 
 /// MOD-11 D15 and MOD-76 B-1 (R-55): the two raw layers of the box's command limits, the box row's
@@ -1432,6 +1496,10 @@ impl<H: htui_core::store::WorkerHost, P: ReplySink> RunRuntime<H, P> {
                 last_live: StdMutex::default(),
                 applied: Notify::new(),
                 cancel_grace: CANCEL_GRACE,
+                memory_sweeping: AtomicBool::new(false),
+                memory_sweep: StdMutex::new((None, PinMemo::new())),
+                memory_sweep_every: MEMORY_SWEEP_EVERY,
+                pin_probe: None,
             }),
             events: Some(receiver),
             host: PhantomData,
@@ -1571,6 +1639,28 @@ impl<H: htui_core::store::WorkerHost, P: ReplySink> RunRuntime<H, P> {
     #[must_use]
     pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
         self.configure().clock = clock;
+        self
+    }
+
+    /// MOD-166 D8: a runtime whose sweep runs the memory freshness arm at most once per `every`
+    /// instead of [`MEMORY_SWEEP_EVERY`]; zero runs it at every sweep.
+    ///
+    /// # Panics
+    /// When called after the runtime has served.
+    #[must_use]
+    pub fn with_memory_sweep_every(mut self, every: Duration) -> Self {
+        self.configure().memory_sweep_every = every;
+        self
+    }
+
+    /// MOD-166 D8: a runtime whose memory freshness arm reads pins through `probe` instead of a
+    /// [`GitPinProbe`] over the box's checkouts.
+    ///
+    /// # Panics
+    /// When called after the runtime has served.
+    #[must_use]
+    pub fn with_pin_probe(mut self, probe: Arc<dyn PinProbe>) -> Self {
+        self.configure().pin_probe = Some(probe);
         self
     }
 
@@ -2269,7 +2359,8 @@ async fn reclaim<H: htui_core::store::WorkerHost, P: ReplySink>(
 /// adoption's short-circuit must not skip them). Between the adoption and the claim scan, the
 /// queue runner admits this box's queued ready items (MOD-12 D6, [`admit`]). Last, the land arm
 /// lands this box's pending integration records (MOD-133 D10, [`land`]): after the claims (F2
-/// M1), so a remote that does not answer delays no admission and no claim.
+/// M1), so a remote that does not answer delays no admission and no claim. After it, the memory
+/// freshness arm (MOD-166 D8, [`memory_sweep`]) starts its own task when its period is due.
 async fn sweep_once<H: htui_core::store::WorkerHost, P: ReplySink>(ctx: TaskCtx<H, P>) {
     let host = &ctx.host;
     if !ctx.shared.sweep_fixed
@@ -2329,6 +2420,167 @@ async fn sweep_once<H: htui_core::store::WorkerHost, P: ReplySink>(ctx: TaskCtx<
     // MOD-133 D10: unconditionally, for both roles; it builds nothing when nothing is pending.
     // F2 M1: last, so its network verbs never hold up the admission and the claims above.
     land(&ctx, box_id).await;
+    // MOD-166 D8: on a task of its own, whatever `memory_capture` says (existing entries still
+    // reach prompts).
+    memory_sweep(&ctx, box_id);
+}
+
+/// MOD-166 D8: the sweep's memory freshness arm, once per sweep of the box's executing process
+/// (I-1 is `sweep_once`'s early return), so one per box and no global lease: pins need a local
+/// checkout anyway, and every write is compare-and-set. When `memory_sweep_every` has passed
+/// since the last one started, and none is running, it starts [`sweep_memory_on`] on a tracked
+/// task of its own, so a slow git never holds the next tick. A failure is logged, and the next
+/// due sweep tries again.
+fn memory_sweep<H: htui_core::store::WorkerHost, P: ReplySink>(ctx: &TaskCtx<H, P>, box_id: BoxId) {
+    let shared = &ctx.shared;
+    let Some(writer) = ctx.host.writer() else {
+        return;
+    };
+    if shared.walks.closed()
+        || shared
+            .memory_sweeping
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+    {
+        return;
+    }
+    let due = {
+        let mut last = shared
+            .memory_sweep
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let due = last
+            .0
+            .is_none_or(|at| at.elapsed() >= shared.memory_sweep_every);
+        if due {
+            last.0 = Some(Instant::now());
+        }
+        due
+    };
+    if !due {
+        shared.memory_sweeping.store(false, Ordering::SeqCst);
+        return;
+    }
+    let ctx = TaskCtx {
+        shared: Arc::clone(shared),
+        host: ctx.host.clone(),
+        sink: ctx.sink.clone(),
+        addr: None,
+        name: "memory sweep",
+        tag: Arc::default(),
+    };
+    let tag = Arc::clone(&ctx.tag);
+    let handle = tokio::spawn(async move {
+        /// Frees the one-memory-sweep-at-a-time claim however the task ends.
+        struct Swept<P: ReplySink>(Arc<Shared<P>>);
+        impl<P: ReplySink> Drop for Swept<P> {
+            fn drop(&mut self) {
+                self.0.memory_sweeping.store(false, Ordering::SeqCst);
+            }
+        }
+        let _swept = Swept(Arc::clone(&ctx.shared));
+        match sweep_memory_on(&ctx, &writer, box_id).await {
+            Ok(report) if report.flagged > 0 || report.retired > 0 => tracing::info!(
+                flagged = report.flagged,
+                retired = report.retired,
+                diverged = report.diverged,
+                refused = report.refused,
+                checks = report.checks,
+                "the memory sweep doubted or retired entries"
+            ),
+            Ok(report) => tracing::debug!(
+                diverged = report.diverged,
+                refused = report.refused,
+                checks = report.checks,
+                "the memory sweep changed nothing"
+            ),
+            Err(err) => tracing::warn!(%err, "the memory sweep failed"),
+        }
+    });
+    shared.track(tag, handle);
+}
+
+/// MOD-166 D8: one memory freshness sweep of every workspace's projects, each with its resolved
+/// `memory_suspect_retire_days`, at the runtime clock's now, with the memo of the last sweep.
+///
+/// # Errors
+/// A store failure of the reads or of `sweep_memory`.
+async fn sweep_memory_on<H: htui_core::store::WorkerHost, P: ReplySink>(
+    ctx: &TaskCtx<H, P>,
+    writer: &H::Store,
+    box_id: BoxId,
+) -> StoreResult<SweepReport> {
+    let host = &ctx.host;
+    let app = host.app_settings().await?;
+    let mut projects = Vec::new();
+    for project in workspace_projects(host).await? {
+        let settings = host.project_settings(project).await?;
+        let days = resolve_memory_suspect_retire_days(settings.as_ref(), &app);
+        projects.push(ProjectSweep {
+            project,
+            retire_after: TimeDelta::days(i64::from(days)),
+        });
+    }
+    let probe: Arc<dyn PinProbe> = match &ctx.shared.pin_probe {
+        Some(probe) => Arc::clone(probe),
+        None => {
+            let checkouts = pin_checkouts(host, writer, box_id).await?;
+            match tokio::task::spawn_blocking(Cli::locate).await {
+                Ok(Ok(cli)) => Arc::new(GitPinProbe::new(cli, checkouts)),
+                Ok(Err(err)) => {
+                    tracing::debug!(%err, "the memory sweep checks no pin: no usable git");
+                    Arc::new(NoCheckouts)
+                }
+                Err(err) => {
+                    tracing::debug!(%err, "the memory sweep checks no pin: git was not located");
+                    Arc::new(NoCheckouts)
+                }
+            }
+        }
+    };
+    let mut memo = std::mem::take(
+        &mut ctx
+            .shared
+            .memory_sweep
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .1,
+    );
+    let swept = htui_orch::freshness::sweep_memory(
+        writer,
+        &projects,
+        probe.as_ref(),
+        &mut memo,
+        box_id,
+        ctx.shared.clock.now(),
+    )
+    .await;
+    ctx.shared
+        .memory_sweep
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .1 = memo;
+    swept
+}
+
+/// MOD-166 D8: the pin probe of a box with no usable `git`: no head, so no pin is checked and
+/// the sweep judges the database facts alone.
+struct NoCheckouts;
+
+impl PinProbe for NoCheckouts {
+    fn head<'a>(&'a self, _repo: RepoId) -> PinFuture<'a, Option<String>> {
+        Box::pin(async { None })
+    }
+
+    fn check<'a>(
+        &'a self,
+        _repo: RepoId,
+        _pinned: &'a str,
+        _head: &'a str,
+        _paths: &'a [String],
+    ) -> PinFuture<'a, PinCheck> {
+        Box::pin(async { PinCheck::Unknown })
+    }
 }
 
 /// MOD-133 D10: the sweep's land arm, once per sweep of the box's executing process (I-1 is
