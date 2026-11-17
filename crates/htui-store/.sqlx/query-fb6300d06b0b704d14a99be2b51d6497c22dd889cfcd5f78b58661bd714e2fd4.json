@@ -1,0 +1,137 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            SELECT s.run_id        AS \"run_id!: RunId\",\n                   s.status        AS \"status!: StepStatus\",\n                   e.seq           AS \"seq?\",\n                   e.turn          AS \"turn?\",\n                   e.kind          AS \"kind?: htui_core::model::EventKind\",\n                   e.role          AS \"role?: htui_core::model::EventRole\",\n                   e.tool_call_id,\n                   e.payload       AS \"payload?\",\n                   e.raw,\n                   e.at            AS \"at?\"\n              FROM run_step s\n              LEFT JOIN session_event e ON e.run_step_id = s.id AND e.seq >= $2\n             WHERE s.id = $1\n             ORDER BY e.seq\n            ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "run_id!: RunId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "run_step",
+            "name": "run_id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "status!: StepStatus",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "run_step",
+            "name": "status"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "seq?",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "session_event",
+            "name": "seq"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "turn?",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "session_event",
+            "name": "turn"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "kind?: htui_core::model::EventKind",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "session_event",
+            "name": "kind"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "role?: htui_core::model::EventRole",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "session_event",
+            "name": "role"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "tool_call_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "session_event",
+            "name": "tool_call_id"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "payload?",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "session_event",
+            "name": "payload"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "raw",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "session_event",
+            "name": "raw"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "at?",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "session_event",
+            "name": "at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Int4"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+      false,
+      true,
+      false
+    ]
+  },
+  "hash": "fb6300d06b0b704d14a99be2b51d6497c22dd889cfcd5f78b58661bd714e2fd4"
+}

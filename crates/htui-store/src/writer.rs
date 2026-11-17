@@ -43,7 +43,7 @@ use htui_core::model::{
     RunMemoryWrite, RunStatus, RunStep, RunStepCommit, RunStepTree, RunSummary, Scope,
     SessionEvent, SettleOutcome, Skill, SkillId, SkillPatch, SkillVersion, Status, StepGraph,
     StepGraphId, StepGraphPatch, StepGraphPhase, StepId, StepOpening, StepOutcome, StepPermission,
-    StepStatus, StopMode, ToolCallCount, UpstreamEntry, UserId, WaitingCandidate,
+    StepStatus, StepTail, StopMode, ToolCallCount, UpstreamEntry, UserId, WaitingCandidate,
     WaitingPermission, Workspace, WorkspaceBoxPath, WorkspaceId, WorkspacePatch, WorkspaceProject,
     WorkspaceRunCounts, WorkspaceStop,
 };
@@ -180,6 +180,13 @@ impl ReadStore for Writer {
         match self {
             Self::Memory(store) => store.step_events(step).await,
             Self::Online(pg) => pg.step_events(step).await,
+        }
+    }
+
+    async fn step_tail(&self, step: StepId, from: i32) -> Result<Option<StepTail>> {
+        match self {
+            Self::Memory(store) => store.step_tail(step, from).await,
+            Self::Online(pg) => pg.step_tail(step, from).await,
         }
     }
 

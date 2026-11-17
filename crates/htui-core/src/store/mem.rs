@@ -58,7 +58,7 @@ use crate::model::{
     RunStepCommit, RunStepSummary, RunStepTree, RunSummary, Scope, SessionEvent, SettleOutcome,
     Skill, SkillBindingId, SkillId, SkillPatch, SkillVersion, Status, StepGraph, StepGraphId,
     StepGraphPatch, StepGraphPhase, StepId, StepOpening, StepOutcome, StepPermission, StepStatus,
-    StopMode, TIMESTAMPTZ_DIGITS, ToolCallCount, UpstreamEntry, UserId, WaitingCandidate,
+    StepTail, StopMode, TIMESTAMPTZ_DIGITS, ToolCallCount, UpstreamEntry, UserId, WaitingCandidate,
     WaitingPermission, Workspace, WorkspaceBoxPath, WorkspaceId, WorkspacePatch, WorkspaceProject,
     WorkspaceRunCounts, WorkspaceStop, WorkspaceSummary, canonical_declared_tags,
     memory_subject_key, missing_tags_failure, moved_order, overlaps, prompt_summary, scope_of,
@@ -2568,6 +2568,25 @@ impl State {
         }
         events.sort_by_key(|event| event.seq);
         Some(events)
+    }
+
+    /// MOD-43 M2 P3: the step's run and status with its rows from `from` on, `None` when no
+    /// `run_step` row has that id. Read under the one lock the caller holds.
+    fn step_tail(&self, step: StepId, from: i32) -> Option<StepTail> {
+        let row = self.steps.get(&step)?;
+        let from = from.max(0);
+        let mut events: Vec<SessionEvent> = self
+            .events
+            .iter()
+            .filter(|event| event.run_step_id == step && event.seq >= from)
+            .cloned()
+            .collect();
+        events.sort_by_key(|event| event.seq);
+        Some(StepTail {
+            run: row.run_id,
+            status: row.status,
+            events,
+        })
     }
 
     /// MOD-72 plan D3: the item's `tool_call` rows per `(step, tool_kind)`, a kind that is not a
@@ -12803,6 +12822,10 @@ impl ReadStore for MemStore {
         Ok(self.read(|state| state.step_log(step)))
     }
 
+    async fn step_tail(&self, step: StepId, from: i32) -> Result<Option<StepTail>> {
+        Ok(self.read(|state| state.step_tail(step, from)))
+    }
+
     async fn document(&self, id: DocumentId) -> Result<Option<Document>> {
         Ok(self.read(|state| {
             state
@@ -15293,6 +15316,65 @@ mod tests {
     use chrono::{SubsecRound as _, TimeDelta, Utc};
     use serde_json::{Value, json};
     use uuid::Uuid;
+
+    /// MOD-43 M2 P3: a `pending` step with no rows answers its status and no rows, and rows
+    /// appended out of order (`seq` 0, 2, then 1) read back sorted from the asked `seq`.
+    #[tokio::test]
+    async fn step_tail_answers_a_bare_step_and_sorts_rows_appended_out_of_order() {
+        use crate::model::{EventKind, EventRole, SessionEvent, StepTail};
+        use crate::store::StepFence;
+
+        let store = MemStore::demo();
+        let run = store
+            .create_run(graph_run(ids::HTUI_ANA_2, ids::PROJECT_HTUI, Vec::new()))
+            .await
+            .expect("the run is created")
+            .id;
+        let step = store
+            .create_step(new_step(run, 0, 1, 0))
+            .await
+            .expect("the step is created")
+            .id;
+        assert_eq!(
+            store.step_tail(step, 0).await.expect("the tail reads"),
+            Some(StepTail {
+                run,
+                status: StepStatus::Pending,
+                events: Vec::new(),
+            }),
+            "a bare pending step is its status and no rows"
+        );
+
+        let row = |seq: i32| SessionEvent {
+            run_step_id: step,
+            seq,
+            turn: 0,
+            kind: EventKind::AssistantText,
+            role: EventRole::Agent,
+            tool_call_id: None,
+            payload: json!({ "text": format!("row {seq}") }),
+            raw: None,
+            at: Utc::now().trunc_subsecs(TIMESTAMPTZ_DIGITS),
+        };
+        for seq in [0, 2, 1] {
+            store
+                .append_events(StepFence::Unleased, &[row(seq)])
+                .await
+                .expect("the row lands");
+        }
+        let tail = store
+            .step_tail(step, 1)
+            .await
+            .expect("the tail reads")
+            .expect("the step has a row");
+        assert_eq!(tail.run, run);
+        assert_eq!(tail.status, StepStatus::Pending);
+        assert_eq!(
+            tail.events.iter().map(|e| e.seq).collect::<Vec<_>>(),
+            vec![1, 2],
+            "the rows from seq 1, in seq order"
+        );
+    }
 
     /// MOD-139 M2 D9 (blueprint P-4): the check no API path reaches. Admission moves its planner
     /// to `done`, and `done -> running` is illegal, so the planner is rewound by hand here: a

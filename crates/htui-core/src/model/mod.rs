@@ -150,7 +150,7 @@ pub use env_preset::{
     EnvPresetPatch, NewEnvPreset, env_preset_patch_refusal, invalid_env_preset_name,
     new_env_preset_refusal, resolve_env_presets, validate_env_preset_name,
 };
-pub use event::{EventKind, EventRole, SessionEvent};
+pub use event::{EventKind, EventRole, SessionEvent, StepTail};
 pub use hand_written::HandWrittenError;
 pub use hierarchy::{
     NewProject, NewRepo, NewWorkspace, PROJECTS_DIR, Project, ProjectPatch, ProjectRef,

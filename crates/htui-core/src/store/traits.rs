@@ -91,9 +91,10 @@ use crate::model::{
     RunCommand, RunCommandId, RunCommandStatus, RunId, RunMemoryWrite, RunPlan, RunStatus, RunStep,
     RunStepCommit, RunStepTree, RunSummary, Scope, SessionEvent, SettleOutcome, Skill, SkillId,
     SkillPatch, SkillVersion, Status, StepGraph, StepGraphId, StepGraphPatch, StepGraphPhase,
-    StepId, StepOpening, StepOutcome, StepPermission, StepStatus, StopMode, ToolCallCount,
-    UpstreamEntry, UserId, WaitingCandidate, WaitingPermission, Workspace, WorkspaceBoxPath,
-    WorkspaceId, WorkspacePatch, WorkspaceProject, WorkspaceRunCounts, WorkspaceStop,
+    StepId, StepOpening, StepOutcome, StepPermission, StepStatus, StepTail, StopMode,
+    ToolCallCount, UpstreamEntry, UserId, WaitingCandidate, WaitingPermission, Workspace,
+    WorkspaceBoxPath, WorkspaceId, WorkspacePatch, WorkspaceProject, WorkspaceRunCounts,
+    WorkspaceStop,
 };
 use crate::model::{CollectConsent, CollectSettle, NewRunCollect, RequestCollect, RunCollect};
 use crate::model::{EdgeId, EdgeKind, GraphBody, GraphScope, PhasePart, Split, StepGraphEdge};
@@ -145,6 +146,14 @@ pub trait ReadStore: Send + Sync {
     async fn runs(&self, id: ItemId) -> Result<Vec<RunSummary>>;
     /// The replay log of one step.
     async fn step_events(&self, step: StepId) -> Result<Option<Vec<SessionEvent>>>; // None = not cached
+    /// The step's run and status with its log's rows from `seq` `from` on, in `seq` order
+    /// (MOD-43 M2 P3); a negative `from` reads as 0, and the rows may be empty.
+    ///
+    /// `None` means this backend has no `run_step` row for `step`, which is not what
+    /// [`step_events`](ReadStore::step_events)' `None` ("no event rows") says: a follower needs
+    /// the status of a step that has not logged yet. The status and the rows come from one
+    /// snapshot, so a terminal status never comes with rows read before the last flush.
+    async fn step_tail(&self, step: StepId, from: i32) -> Result<Option<StepTail>>;
 
     /// One document **with its body**, or `None` when no row has that id (`docs/ANA-5.md` §8).
     ///

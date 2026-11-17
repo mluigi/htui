@@ -47,9 +47,9 @@ use htui_core::model::{
     RunCommand, RunCommandId, RunCommandStatus, RunId, RunStatus, RunStep, RunStepCommit,
     RunStepTree, RunSummary, Scope, SessionEvent, SettleOutcome, Skill, SkillId, SkillPatch,
     SkillVersion, Status, StepGraph, StepGraphId, StepGraphPatch, StepGraphPhase, StepId,
-    StepOpening, StepOutcome, StepPermission, StepStatus, ToolCallCount, UpstreamEntry, UserId,
-    WaitingCandidate, WaitingPermission, Workspace, WorkspaceBoxPath, WorkspaceId, WorkspacePatch,
-    WorkspaceProject, normalize,
+    StepOpening, StepOutcome, StepPermission, StepStatus, StepTail, ToolCallCount, UpstreamEntry,
+    UserId, WaitingCandidate, WaitingPermission, Workspace, WorkspaceBoxPath, WorkspaceId,
+    WorkspacePatch, WorkspaceProject, normalize,
 };
 use htui_core::model::{EdgeId, GraphBody, PhasePart, StepGraphEdge};
 use htui_core::prompt::settings::SettingKey;
@@ -663,6 +663,9 @@ impl<S: WriteStore> ReadStore for UsageSpy<'_, S> {
     }
     async fn step_events(&self, step: StepId) -> StoreResult<Option<Vec<SessionEvent>>> {
         self.inner.step_events(step).await
+    }
+    async fn step_tail(&self, step: StepId, from: i32) -> StoreResult<Option<StepTail>> {
+        self.inner.step_tail(step, from).await
     }
     async fn document(&self, id: DocumentId) -> StoreResult<Option<Document>> {
         self.inner.document(id).await

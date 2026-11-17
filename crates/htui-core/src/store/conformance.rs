@@ -44,7 +44,7 @@ use crate::model::{
     RunMemoryWrite, RunMode, RunProvenance, RunScope, RunStatus, RunStep, RunStepCommit,
     RunStepTree, Scope, SessionEvent, SettleOutcome, Skill, SkillId, SkillPatch, SkillVersion,
     SnapshotGraph, SnapshotSettings, Status, StepGraphId, StepGraphPatch, StepGraphPhase, StepId,
-    StepOpening, StepOutcome, StepPermission, StepStatus, StopMode, TIMESTAMPTZ_DIGITS,
+    StepOpening, StepOutcome, StepPermission, StepStatus, StepTail, StopMode, TIMESTAMPTZ_DIGITS,
     ToolCallCount, Transport, UpstreamEntry, UserId, VerifyOutcome, WaitingCandidate,
     WaitingPermission, WorkspaceBoxPath, WorkspaceId, WorkspacePatch, WorkspaceProject,
     WorkspaceRunCounts, WorkspaceStop, canonical_declared_tags, executor_scrub_refusal,
@@ -1938,7 +1938,7 @@ where
 ///
 /// A second list beside [`CASES`] rather than a relaxed bound on [`run_case`]: eleven of the
 /// twenty-three cases above call [`WriteStore`] methods, so `run_case` cannot be generalised to
-/// [`ReadStore`] without splitting every one of them. These six are written against `ReadStore`
+/// [`ReadStore`] without splitting every one of them. These sixteen are written against `ReadStore`
 /// alone, which is what lets the **mirror** be a target — `CacheStore` implements `ReadStore` and
 /// not `WriteStore`, so before this list there was no way to assert that an offline read and an
 /// online one agree beyond comparing them pairwise in `htui-store`'s own tests.
@@ -1962,6 +1962,7 @@ pub const READ_CASES: &[&str] = &[
     "coverage_carries_status_and_resolution",
     "requirement_revisions_or_not_cached",
     "tool_call_counts_read_back",
+    "step_tail_reads_from_a_seq",
 ];
 
 /// Runs one [`READ_CASES`] case by name against an already-loaded store.
@@ -1994,6 +1995,7 @@ pub async fn run_read_case<S: ReadStore>(name: &str, store: &S) {
         }
         "requirement_revisions_or_not_cached" => requirement_revisions_or_not_cached(store).await,
         "tool_call_counts_read_back" => tool_call_counts_read_back(store).await,
+        "step_tail_reads_from_a_seq" => step_tail_reads_from_a_seq(store).await,
         other => panic!("unknown read case `{other}`; READ_CASES and run_read_case disagree"),
     }
 }
@@ -28283,6 +28285,68 @@ async fn tool_call_counts_read_back<S: ReadStore>(store: &S) {
             "{CASE}: {item} recorded no call"
         );
     }
+}
+
+/// MOD-43 M2 P3: [`ReadStore::step_tail`] over the fixture's `STEP_PLAN` (`RUN_1`, `done`, `seq`
+/// 0..=7). The status and the rows from a `seq` come back together; a `from` past the log is the
+/// status with no rows, a negative one reads as 0, and a step this backend has no row for is
+/// `None`.
+async fn step_tail_reads_from_a_seq<S: ReadStore>(store: &S) {
+    const CASE: &str = "step_tail_reads_from_a_seq";
+    let seqs = |tail: &StepTail| tail.events.iter().map(|e| e.seq).collect::<Vec<_>>();
+
+    let tail = store
+        .step_tail(ids::STEP_PLAN, 5)
+        .await
+        .expect(CASE)
+        .unwrap_or_else(|| panic!("{CASE}: the plan step has a row"));
+    assert_eq!(tail.run, ids::RUN_1, "{CASE}: the step's run");
+    assert_eq!(tail.status, StepStatus::Done, "{CASE}: the step's status");
+    assert_eq!(seqs(&tail), vec![5, 6, 7], "{CASE}: the rows from seq 5");
+    assert!(
+        tail.events.iter().all(|e| e.run_step_id == ids::STEP_PLAN),
+        "{CASE}: only the plan step's rows"
+    );
+
+    let whole = store
+        .step_tail(ids::STEP_PLAN, 0)
+        .await
+        .expect(CASE)
+        .unwrap_or_else(|| panic!("{CASE}: the plan step has a row"));
+    let log = store
+        .step_events(ids::STEP_PLAN)
+        .await
+        .expect(CASE)
+        .unwrap_or_else(|| panic!("{CASE}: the plan step has a log"));
+    assert_eq!(whole.events, log, "{CASE}: from 0 is the whole log");
+
+    let negative = store
+        .step_tail(ids::STEP_PLAN, -3)
+        .await
+        .expect(CASE)
+        .unwrap_or_else(|| panic!("{CASE}: the plan step has a row"));
+    assert_eq!(negative, whole, "{CASE}: a negative from reads as 0");
+
+    let past = store
+        .step_tail(ids::STEP_PLAN, 8)
+        .await
+        .expect(CASE)
+        .unwrap_or_else(|| panic!("{CASE}: the plan step has a row"));
+    assert_eq!(
+        past,
+        StepTail {
+            run: ids::RUN_1,
+            status: StepStatus::Done,
+            events: Vec::new(),
+        },
+        "{CASE}: past the log is the status with no rows"
+    );
+
+    assert_eq!(
+        store.step_tail(StepId::new(), 0).await.expect(CASE),
+        None,
+        "{CASE}: an unknown step is None"
+    );
 }
 
 // ------------------------------------------------------------------------------------------

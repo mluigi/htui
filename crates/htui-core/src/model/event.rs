@@ -4,7 +4,8 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::model::ids::StepId;
+use crate::model::ids::{RunId, StepId};
+use crate::model::run::StepStatus;
 
 str_enum!(
     /// `session_event.kind` (§4.3). The payload contract per kind is the table in §4.3: the
@@ -75,4 +76,20 @@ pub struct SessionEvent {
     pub raw: Option<Value>,
     /// `session_event.at`: capture time on the executing box.
     pub at: DateTime<Utc>,
+}
+
+/// One step's live state and the rows of its log from a `seq` on
+/// ([`ReadStore::step_tail`](crate::store::ReadStore::step_tail), MOD-43 M2 P3): what a follower
+/// of a step another box runs re-reads on each hint.
+///
+/// The status and the rows are read together, in one statement on Postgres and under one lock in
+/// memory, so a terminal status never comes with a row set read before the last flush committed.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StepTail {
+    /// `run_step.run_id`.
+    pub run: RunId,
+    /// `run_step.status` at the read.
+    pub status: StepStatus,
+    /// The step's `session_event` rows with `seq >= from`, in `seq` order; may be empty.
+    pub events: Vec<SessionEvent>,
 }
