@@ -109,7 +109,9 @@ const NO_BOXES_NEXT: &str = "a box is listed once htui connects from it";
 /// The Browse keys (MOD-51 D6: `s` opens the probe spec editor; `p probe this box` became
 /// `p probe` so the line fits an 80-column terminal, blueprint F-10, and [`THIS_BOX_ONLY`] still
 /// explains `p` on another box). The worker log level (MOD-122 M2 D11) comes last: at 80 columns
-/// it is the one the line's ellipsis takes, and its row's help still names the key.
+/// it is the one the line's ellipsis takes, and its row's help still names the key. The code tools
+/// key (MOD-179 M2-D3, R1a L4) comes before reload; since it joined, the ellipsis takes the level
+/// at 100 columns too, and at 80 reload and the level.
 const HINT_BROWSE: HintSpec = &[
     Hint::Pair(Act::ListDown, Act::ListUp, "move"),
     Hint::One(Act::BoxesEditTags, "tags"),
@@ -117,6 +119,22 @@ const HINT_BROWSE: HintSpec = &[
     Hint::One(Act::BoxesExecutor, "executor"),
     Hint::One(Act::BoxesProbe, "probe"),
     Hint::One(Act::BoxesEditSpec, "spec"),
+    Hint::One(Act::BoxesTools, "tools"),
+    Hint::One(Act::Reload, "reload"),
+    Hint::One(Act::BoxesLogLevel, "worker level"),
+];
+
+/// [`HINT_BROWSE`] while this section's code tool install is planned or runs (MOD-179 M2-D4,
+/// R1a L4): the install outlives the tools view, and its cancel key still works here.
+const HINT_BROWSE_INSTALLING: HintSpec = &[
+    Hint::Pair(Act::ListDown, Act::ListUp, "move"),
+    Hint::One(Act::BoxesEditTags, "tags"),
+    Hint::One(Act::BoxesEditQuirks, "quirks"),
+    Hint::One(Act::BoxesExecutor, "executor"),
+    Hint::One(Act::BoxesProbe, "probe"),
+    Hint::One(Act::BoxesEditSpec, "spec"),
+    Hint::One(Act::BoxesTools, "tools"),
+    Hint::One(Act::BoxesCancel, "cancel install"),
     Hint::One(Act::Reload, "reload"),
     Hint::One(Act::BoxesLogLevel, "worker level"),
 ];
@@ -185,6 +203,7 @@ const HINT_TOOLS_UPDATE: HintSpec = &[
 const HINT_TOOLS_RUNNING: HintSpec = &[
     Hint::Pair(Act::ListDown, Act::ListUp, "move"),
     Hint::One(Act::BoxesCancel, "cancel"),
+    Hint::One(Act::Reload, "reload"),
     Hint::One(Act::Back, "back"),
 ];
 
@@ -231,6 +250,37 @@ const INSTALL_WHILE_PROBING: &str = "a probe is running; install afterwards";
 
 /// `i` while this section's install is planned or runs (MOD-179 M2-D4).
 const INSTALL_RUNNING: &str = "an install is already running";
+
+/// The `code tools` row over manual steps a failed plan left behind an editor (R1a M1).
+const MANUAL_WAITS: &str = "manual steps wait";
+
+/// The hint's sign of a plan that landed behind an open editor (R1a L2).
+const QUESTION_WAITS: &str = "an install question waits";
+
+/// The `code tools` row over a plan that waits for an answer (R1a L2): what it would do, and the
+/// tools key (`settings.boxes.tools` through the browse stack) that shows the question; unbound,
+/// the clause goes.
+fn question_waits(plan: &ToolPlan, tools_key: Option<&str>) -> String {
+    let waits = format!(
+        "{} of {} waits for an answer",
+        plan.action.as_str(),
+        plan.key
+    );
+    match tools_key {
+        Some(key) => format!("{waits} \u{b7} {key} shows it"),
+        None => waits,
+    }
+}
+
+/// The notice a plan that failed on the network leaves behind an open editor (R1a M1): the plan's
+/// sentence, and the tools key that shows the steps once the editor is closed; unbound, the
+/// sentence alone.
+fn manual_waits(message: &str, tools_key: Option<&str>) -> String {
+    match tools_key {
+        Some(key) => format!("{message}; {key} shows the manual steps"),
+        None => message.to_owned(),
+    }
+}
 
 /// `p` while this section's install is planned or runs (MOD-179 M2-D4, Agents' `r`).
 const PROBE_WHILE_INSTALLING: &str = "an install is running; probe afterwards";
@@ -376,6 +426,9 @@ pub struct BoxesSection {
     /// This section's code tool install (MOD-179 M2-D4): on the section, not the mode, so it
     /// outlives leaving the tools view.
     tool_install: ToolInstall,
+    /// The last notice the install set (R1a L3): a save's reply clears the notice line only when
+    /// what it shows is not this, so "installed …" outlives a save that was in flight beside it.
+    install_said: Option<String>,
 }
 
 /// The code tools' latest versions (MOD-179 M2-D2): one row per seed key, in seed order.
@@ -442,10 +495,12 @@ impl ToolInstall {
 enum ToolState {
     /// Its latest version is being read.
     Reading,
-    /// The box probe did not find it.
-    NotInstalled,
-    /// The box probe found it but reports no version (a presence-only probe).
-    Installed,
+    /// The box probe did not find it; and why the latest could not be read, when it could not
+    /// (R1a M2).
+    NotInstalled(Option<String>),
+    /// The box probe found it but reports no version (a presence-only probe); and why the latest
+    /// could not be read, when it could not.
+    Installed(Option<String>),
     /// The installed version is the latest.
     Current,
     /// A newer release is out, by the plan's own comparison.
@@ -459,12 +514,26 @@ impl ToolState {
     fn word(&self) -> String {
         match self {
             Self::Reading => READING.to_owned(),
-            Self::NotInstalled => "not installed".to_owned(),
-            Self::Installed => "installed".to_owned(),
+            Self::NotInstalled(why) => with_unknown("not installed", why.as_deref()),
+            Self::Installed(why) => with_unknown("installed", why.as_deref()),
             Self::Current => "current".to_owned(),
             Self::UpdateAvailable => "update available".to_owned(),
-            Self::LatestUnknown(why) => format!("latest unknown: {why}"),
+            Self::LatestUnknown(why) => latest_unknown(why),
         }
+    }
+}
+
+/// What a row says of a latest read that was refused.
+fn latest_unknown(why: &str) -> String {
+    format!("latest unknown: {why}")
+}
+
+/// `fact`, then the refused latest read's reason when there is one (R1a M2): the installed fact
+/// stays first, so the row still says it under a read that failed.
+fn with_unknown(fact: &str, why: Option<&str>) -> String {
+    match why {
+        Some(why) => format!("{fact} \u{b7} {}", latest_unknown(why)),
+        None => fact.to_owned(),
     }
 }
 
@@ -476,11 +545,12 @@ fn tool_state(installed: Option<&BoxTool>, latest: Option<&Result<String, String
     let Some(latest) = latest else {
         return ToolState::Reading;
     };
+    let unknown = latest.as_ref().err().cloned();
     let Some(tool) = installed else {
-        return ToolState::NotInstalled;
+        return ToolState::NotInstalled(unknown);
     };
     if tool.version.is_empty() {
-        return ToolState::Installed;
+        return ToolState::Installed(unknown);
     }
     match latest {
         Err(why) => ToolState::LatestUnknown(why.clone()),
@@ -510,7 +580,7 @@ fn tool_summary(versions: &Versions, record: &BoxRecord, tools_key: Option<&str>
         .collect();
     let found = states
         .iter()
-        .filter(|state| **state != ToolState::NotInstalled)
+        .filter(|state| !matches!(state, ToolState::NotInstalled(_)))
         .count();
     let updates = states
         .iter()
@@ -748,9 +818,24 @@ impl BoxesSection {
             if !matches!(self.mode, Mode::Tools { .. }) {
                 self.mode = Mode::Browse;
             }
-            self.notice = (name == SPEC_NAME)
-                .then(|| spec_saved(keys.label(views::BOXES_BROWSE, Act::BoxesProbe).as_deref()));
+            // R1a L3: the notice the save owns goes (its editor's, its own in-flight one); one
+            // the install set meanwhile is not the save's to erase.
+            let install_notice = self.notice.is_some() && self.notice == self.install_said;
+            if name == SPEC_NAME {
+                self.notice = Some(spec_saved(
+                    keys.label(views::BOXES_BROWSE, Act::BoxesProbe).as_deref(),
+                ));
+            } else if !install_notice {
+                self.notice = None;
+            }
         }
+    }
+
+    /// A notice the install sets (R1a L3): remembered, so a save's reply does not take it for
+    /// its own.
+    fn say_install(&mut self, notice: String) {
+        self.install_said = Some(notice.clone());
+        self.notice = Some(notice);
     }
 
     /// `BoxesStale` (D48): the list is replaced, the editor keeps its text and takes the current
@@ -978,6 +1063,14 @@ impl BoxesSection {
         }
     }
 
+    /// The tools view's row of seed key `key`; the first row when it is not listed.
+    fn tool_row(&self, key: &str) -> usize {
+        self.tool_rows()
+            .iter()
+            .position(|row| row.key == key)
+            .unwrap_or(0)
+    }
+
     /// The seed key and progress cell of this section's install while it is planned or runs.
     fn stream_cell(&self) -> Option<(&str, String)> {
         match &self.tool_install {
@@ -1018,7 +1111,12 @@ impl BoxesSection {
             return;
         };
         if snapshot.this_box == Some(selected) {
-            self.mode = Mode::Tools { cursor: 0 };
+            // R1a L2: a question that waited opens over the row it was planned for.
+            let cursor = match &self.tool_install {
+                ToolInstall::Pending { plan } => self.tool_row(&plan.key),
+                _ => 0,
+            };
+            self.mode = Mode::Tools { cursor };
             self.notice = None;
         } else {
             self.notice = Some(TOOLS_THIS_BOX_ONLY.to_owned());
@@ -1126,7 +1224,7 @@ impl BoxesSection {
                 }
                 Act::ConfirmNo => {
                     self.tool_install = ToolInstall::Idle;
-                    self.notice = Some(DECLINED.to_owned());
+                    self.say_install(DECLINED.to_owned());
                 }
                 _ => continue,
             }
@@ -1164,11 +1262,7 @@ impl BoxesSection {
                 let asked =
                     matches!(&self.tool_install, ToolInstall::Planning { key } if *key == plan.key);
                 if asked {
-                    let cursor = self
-                        .tool_rows()
-                        .iter()
-                        .position(|row| row.key == plan.key)
-                        .unwrap_or(0);
+                    let cursor = self.tool_row(&plan.key);
                     self.tool_install = ToolInstall::Pending { plan: plan.clone() };
                     // An editor opened while the plan was read keeps its text: the question
                     // waits behind it, and `c` shows it once the editor closes.
@@ -1183,7 +1277,7 @@ impl BoxesSection {
             InstallFrame::ToolDone(outcome) => {
                 if matches!(self.tool_install, ToolInstall::Running { .. }) {
                     self.tool_install = ToolInstall::Idle;
-                    self.notice = Some(tool_notice(outcome));
+                    self.say_install(tool_notice(outcome));
                     self.read_versions(false, ctx);
                 }
             }
@@ -1207,22 +1301,37 @@ impl BoxesSection {
             }
             InstallFrame::Cancelled => {
                 self.tool_install = ToolInstall::Idle;
-                self.notice = Some(CANCELLED.to_owned());
+                self.say_install(CANCELLED.to_owned());
             }
+            // R1a M1: as a plan does, the steps open the tools view over their row from Browse
+            // or the view; behind an open editor the notice says which key shows them.
             InstallFrame::Failed {
                 message,
                 manual: Some(steps),
             } => {
+                let key = match &self.tool_install {
+                    ToolInstall::Planning { key } | ToolInstall::Running { key, .. } => {
+                        Some(key.clone())
+                    }
+                    _ => None,
+                };
                 self.tool_install = ToolInstall::Manual {
                     steps: steps.clone(),
                     message: message.clone(),
                 };
-                self.notice = None;
+                if matches!(self.mode, Mode::Browse | Mode::Tools { .. }) {
+                    let cursor = key.map_or(0, |key| self.tool_row(&key));
+                    self.mode = Mode::Tools { cursor };
+                    self.notice = None;
+                } else {
+                    let tools = ctx.keys().label(views::BOXES_BROWSE, Act::BoxesTools);
+                    self.say_install(manual_waits(message, tools.as_deref()));
+                }
             }
             // Also a plan task's: `Installer::new` failed, or the task panicked.
             InstallFrame::Failed { message, .. } => {
                 self.tool_install = ToolInstall::Idle;
-                self.notice = Some(message.clone());
+                self.say_install(message.clone());
             }
         }
     }
@@ -2007,12 +2116,19 @@ impl BoxesSection {
         // progress cell instead, so leaving the tools view does not hide it.
         if this_box {
             let lists = ctx.keys().label(views::BOXES_BROWSE, Act::BoxesTools);
-            let summary = match self.stream_cell() {
-                Some((key, cell)) => match &lists {
+            let summary = match (self.stream_cell(), &self.tool_install) {
+                (Some((key, cell)), _) => match &lists {
                     Some(lists) => format!("{key} {cell} \u{b7} {lists} lists them"),
                     None => format!("{key} {cell}"),
                 },
-                None => tool_summary(&self.versions, record, lists.as_deref()),
+                // R1a L2: a question that landed behind an editor says it waits.
+                (None, ToolInstall::Pending { plan }) => question_waits(plan, lists.as_deref()),
+                // R1a M1: so do steps that failed behind one, once its notice is gone.
+                (None, ToolInstall::Manual { .. }) => match &lists {
+                    Some(lists) => format!("{MANUAL_WAITS} \u{b7} {lists} shows them"),
+                    None => MANUAL_WAITS.to_owned(),
+                },
+                (None, _) => tool_summary(&self.versions, record, lists.as_deref()),
             };
             fields.push(read(
                 "code tools",
@@ -2087,6 +2203,7 @@ impl BoxesSection {
         let readable = self.unavailable.is_none() && self.snapshot.is_some();
         let listed = readable && !self.boxes().is_empty();
         let spec = match self.mode {
+            Mode::Browse if listed && self.tool_install.owns_a_stream() => HINT_BROWSE_INSTALLING,
             Mode::Browse if listed => HINT_BROWSE,
             Mode::Browse if readable => HINT_NO_LIST,
             Mode::Browse => HINT_RELOAD,
@@ -2102,6 +2219,13 @@ impl BoxesSection {
         }
         if self.tool_install.owns_a_stream() && !matches!(self.mode, Mode::Tools { .. }) {
             hint.push_str(" \u{b7} installing\u{2026}");
+        }
+        // R1a L2: a plan that landed behind an editor waits with a sign; the `code tools` row
+        // names the key that shows it.
+        if matches!(self.tool_install, ToolInstall::Pending { .. })
+            && !matches!(self.mode, Mode::Tools { .. })
+        {
+            hint.push_str(&format!(" \u{b7} {QUESTION_WAITS}"));
         }
         if self.busy.is_some() {
             hint.push_str(" \u{b7} saving\u{2026}");
@@ -2433,15 +2557,21 @@ mod tests {
         assert_eq!(tool_state(None, None), ToolState::Reading);
         assert_eq!(
             tool_state(None, Some(&ok("1.2.0"))),
-            ToolState::NotInstalled
+            ToolState::NotInstalled(None)
         );
+        assert_eq!(tool_state(None, Some(&ok("1.2.0"))).word(), "not installed");
+        // R1a M2: the installed fact stays, and the read's refusal follows it.
         assert_eq!(
-            tool_state(None, Some(&Err("offline".to_owned()))),
-            ToolState::NotInstalled
+            tool_state(None, Some(&Err("offline".to_owned()))).word(),
+            "not installed \u{b7} latest unknown: offline"
         );
         assert_eq!(
             tool_state(Some(&presence), Some(&ok("1.2.0"))),
-            ToolState::Installed
+            ToolState::Installed(None)
+        );
+        assert_eq!(
+            tool_state(Some(&presence), Some(&Err("offline".to_owned()))).word(),
+            "installed \u{b7} latest unknown: offline"
         );
         assert_eq!(
             tool_state(Some(&current), Some(&ok("1.2.0"))),
@@ -2592,7 +2722,16 @@ mod tests {
         );
         assert_eq!(
             keys.hint(views::BOXES_TOOLS, HINT_TOOLS_RUNNING),
-            "j/k move \u{b7} x cancel \u{b7} Esc back"
+            "j/k move \u{b7} x cancel \u{b7} r reload \u{b7} Esc back"
+        );
+        // R1a L4: the Browse hints name the tools key, and the cancel key while an install runs.
+        assert!(
+            keys.hint(views::BOXES_BROWSE, HINT_BROWSE)
+                .contains("c tools"),
+        );
+        assert!(
+            keys.hint(views::BOXES_BROWSE, HINT_BROWSE_INSTALLING)
+                .contains("x cancel install"),
         );
         assert_eq!(
             keys.hint(views::BOXES_CONSENT, HINT_TOOL_CONSENT_INSTALL),

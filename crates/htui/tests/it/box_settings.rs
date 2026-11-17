@@ -19,12 +19,14 @@ use htui::testkit::{Harness, SectionBench};
 use htui::ui::Theme;
 use htui::ui::tabs::settings::{BoxesSection, PromptSection, SettingsSection, SettingsTab};
 use htui_agent::box_probe::spec;
+use htui_agent::install::InstallRecord;
 use htui_agent::install::tool::{Manager, ToolAction, ToolOutcome, ToolPlan, ToolRoute};
-use htui_agent::{InstallPhase, ManualSteps};
+use htui_agent::probe::{ProbeOutcome, ProbeStatus};
+use htui_agent::{ArchiveFormat, InstallOutcome, InstallPhase, InstallPlan, ManualSteps};
 use htui_core::fixtures::{demo_data, ids};
 use htui_core::model::{
-    BoxEdit, BoxId, BoxKind, BoxProbe, BoxRecord, BoxTool, Executor, LogShipLevel, ProbedTool,
-    Scope, canonical_declared_tags,
+    AgentId, BoxEdit, BoxId, BoxKind, BoxProbe, BoxRecord, BoxTool, Executor, LogShipLevel,
+    ProbedTool, Scope, canonical_declared_tags,
 };
 use htui_core::store::traits::BOX_PROBE_SPEC_CLEAR_NEEDS_A_TOKEN;
 use htui_core::store::{MemStore, StoreError};
@@ -3260,6 +3262,7 @@ async fn the_tools_view_lists_every_row_with_its_state() {
             latest("plaintool", Ok("3.0.0")),
             latest("newtool", Ok("0.9.0")),
             latest("lonetool", Err("rate limited")),
+            latest("gonetool", Err("offline")),
         ]),
     );
     bench.key(&mut section, "c");
@@ -3272,13 +3275,21 @@ async fn the_tools_view_lists_every_row_with_its_state() {
         "plaintool \u{2014} 3.0.0 installed",
         "newtool \u{2014} 0.9.0 not installed",
         "lonetool 1.0.0 \u{2014} latest unknown: rate limited",
+        "gonetool \u{2014} \u{2014} not installed \u{b7} latest unknown: offline",
     ] {
         assert!(words.contains(expected), "`{expected}` in {frame}");
     }
-    let order: Vec<usize> = ["faketool", "othertool", "plaintool", "newtool", "lonetool"]
-        .iter()
-        .map(|key| frame.find(key).expect("listed"))
-        .collect();
+    let order: Vec<usize> = [
+        "faketool",
+        "othertool",
+        "plaintool",
+        "newtool",
+        "lonetool",
+        "gonetool",
+    ]
+    .iter()
+    .map(|key| frame.find(key).expect("listed"))
+    .collect();
     assert!(
         order.windows(2).all(|pair| pair[0] < pair[1]),
         "reply order: {frame}"
@@ -3292,7 +3303,7 @@ async fn the_tools_view_lists_every_row_with_its_state() {
     let frame = bench.render_section(&section, 100);
     assert_eq!(
         frame.matches("reading\u{2026}").count(),
-        5,
+        6,
         "every row is being read: {frame}"
     );
 }
@@ -3453,21 +3464,114 @@ async fn progress_moves_the_row_and_x_sends_install_cancel() {
     ));
 }
 
-/// M2-D4 (M1 R1b in reverse): an agent install's frames never touch Boxes, idle or with a consent
-/// open.
+/// An agent install's plan, as Settings > Agents' pre-flight answers it: every value made up.
+fn agent_plan() -> InstallPlan {
+    InstallPlan {
+        agent_id: AgentId::new(),
+        agent_name: "declared".to_owned(),
+        tool: "demo_server".to_owned(),
+        registry_id: "demo-acp".to_owned(),
+        registry_name: "Demo".to_owned(),
+        version: "1.2.3".to_owned(),
+        platform: "linux-x86_64".to_owned(),
+        archive_url: "http://127.0.0.1:1/archive.zip".to_owned(),
+        format: ArchiveFormat::Zip,
+        content_length: None,
+        sha256: None,
+        cmd: "./demo_server".to_owned(),
+        args: Vec::new(),
+        env: std::collections::BTreeMap::new(),
+        license: None,
+        license_url: None,
+        root: PathBuf::from("/tmp/htui-agents"),
+        install_dir: PathBuf::from("/tmp/htui-agents/demo-acp/1.2.3"),
+        existing_versions: Vec::new(),
+        available_bytes: None,
+        need_bytes: None,
+        args_differ: false,
+        consent: None,
+        recorded: None,
+        registry_cached_age_secs: None,
+        planned_at: DateTime::<Utc>::UNIX_EPOCH,
+    }
+}
+
+/// An agent install's end: a re-probe that kept the stored row.
+fn agent_done() -> InstallOutcome {
+    InstallOutcome::Failed {
+        record: InstallRecord {
+            sha256: "ab".repeat(32),
+            published: false,
+            archive: "http://127.0.0.1:1/archive.zip".to_owned(),
+            platform: "linux-x86_64".to_owned(),
+            installed_at: DateTime::<Utc>::UNIX_EPOCH,
+        },
+        version: "1.2.3".to_owned(),
+        status: ProbeStatus::Missing,
+        stderr_tail: None,
+        restored: None,
+        probe: ProbeOutcome::Kept {
+            reason: "kept for the test",
+        },
+    }
+}
+
+/// The manual steps a plan that failed on the network leaves.
+fn manual_steps() -> ManualSteps {
+    ManualSteps {
+        registry_url: "https://example.invalid/releases".to_owned(),
+        id: "faketool".to_owned(),
+        platform: "linux-x86_64".to_owned(),
+        version: Some("1.2.0".to_owned()),
+        unpack_into: PathBuf::from("/opt/htui/tools/faketool/1.2.0"),
+        cmd: Some("faketool".to_owned()),
+        override_key: "HTUI_TOOL_FAKETOOL".to_owned(),
+    }
+}
+
+/// The frame a plan that failed on the network arrives in.
+fn network_failure(steps: &ManualSteps) -> StoreReply {
+    StoreReply::Install(InstallFrame::Failed {
+        message: "the release could not be read".to_owned(),
+        manual: Some(Box::new(steps.clone())),
+    })
+}
+
+/// M2-D4 (M1 R1b in reverse): an agent install's frames never touch Boxes, idle, with a consent
+/// open or with manual steps on screen.
 #[tokio::test]
 async fn an_agent_installs_frames_leave_the_tools_view_alone() {
     let agent_frames = || {
         [
+            StoreReply::Install(InstallFrame::Plan(Box::new(agent_plan()))),
             progress(InstallPhase::Downloading, 10, Some(100)),
             StoreReply::Install(InstallFrame::Cancelling),
             StoreReply::Install(InstallFrame::Failed {
                 message: "an agent's install failed".to_owned(),
                 manual: None,
             }),
+            StoreReply::Install(InstallFrame::Failed {
+                message: "an agent's registry could not be read".to_owned(),
+                manual: Some(Box::new(manual_steps())),
+            }),
             StoreReply::Install(InstallFrame::Cancelled),
+            StoreReply::Install(InstallFrame::Done(Box::new(agent_done()))),
         ]
     };
+
+    // Manual: the steps stay on screen.
+    let (bench, mut section) = tools_bench().await;
+    bench.key(&mut section, "c");
+    bench.key(&mut section, "i");
+    bench.reply(&mut section, &network_failure(&manual_steps()));
+    let _ = bench.drained();
+    let before = bench.render_section(&section, 100);
+    assert!(before.contains("the release could not be read"), "{before}");
+    for frame in agent_frames() {
+        bench.reply(&mut section, &frame);
+    }
+    assert_eq!(bench.render_section(&section, 100), before);
+    assert!(requests(&bench).is_empty());
 
     // Idle.
     let (bench, mut section) = tools_bench().await;
@@ -3729,9 +3833,53 @@ async fn a_rebound_tools_key_opens_the_view() {
 }
 
 /// M2-D4: a plan that lands while an editor is open does not close it under the typing; the
-/// question waits, and `c` shows it once the editor is closed.
+/// question waits, the hint and the summary row say so (R1a L2), and `c` shows it once the editor
+/// is closed, over the row it was planned for.
 #[tokio::test]
 async fn a_tool_plan_waits_behind_an_open_editor() {
+    let (bench, mut section) = tools_bench().await;
+    bench.key(&mut section, "c");
+    bench.key(&mut section, "j");
+    bench.key(&mut section, "i");
+    bench.key(&mut section, "esc");
+    bench.key(&mut section, "t");
+    let plan = tool_plan("othertool", ToolAction::Install, None);
+    bench.reply(&mut section, &plan_frame(&plan));
+    let _ = bench.drained();
+
+    assert!(section.captures_input(), "the tag editor is still open");
+    let hint = bench.key_hint(&section);
+    assert!(hint.contains("an install question waits"), "{hint}");
+    let frame = bench.render_section(&section, 100);
+    assert!(
+        words(&frame)
+            .contains("code tools install of othertool waits for an answer \u{b7} c shows it"),
+        "{frame}"
+    );
+
+    bench.key(&mut section, "esc");
+    let frame = bench.render_section(&section, 100);
+    assert!(
+        words(&frame)
+            .contains("code tools install of othertool waits for an answer \u{b7} c shows it"),
+        "{frame}"
+    );
+    bench.key(&mut section, "c");
+    let frame = bench.render_section(&section, 100);
+    assert!(frame.contains(&plan.consent_lines()[0]), "{frame}");
+    assert!(
+        !bench.key_hint(&section).contains("question waits"),
+        "the question is on screen"
+    );
+    // Declined, the hint follows the highlighted row: othertool, which `i` installs.
+    bench.key(&mut section, "n");
+    let hint = bench.key_hint(&section);
+    assert!(hint.contains("i install"), "{hint}");
+}
+
+/// M2-D4: `y` confirms a plan that waited behind an editor.
+#[tokio::test]
+async fn a_plan_that_waited_behind_an_editor_is_confirmed_by_y() {
     let (bench, mut section) = tools_bench().await;
     bench.key(&mut section, "c");
     bench.key(&mut section, "i");
@@ -3741,11 +3889,8 @@ async fn a_tool_plan_waits_behind_an_open_editor() {
     bench.reply(&mut section, &plan_frame(&plan));
     let _ = bench.drained();
 
-    assert!(section.captures_input(), "the tag editor is still open");
     bench.key(&mut section, "esc");
     bench.key(&mut section, "c");
-    let frame = bench.render_section(&section, 100);
-    assert!(frame.contains(&plan.consent_lines()[0]), "{frame}");
     bench.key(&mut section, "y");
     assert!(matches!(
         requests(&bench).as_slice(),
@@ -3789,4 +3934,232 @@ async fn a_network_plan_failure_shows_the_manual_steps() {
     bench.key(&mut section, "c");
     let frame = bench.render_section(&section, 100);
     assert!(!frame.contains("the release could not be read"), "{frame}");
+}
+
+/// R1a M1: a plan that fails on the network after the user left the tools view opens the view
+/// over the steps, the row it was planned for highlighted.
+#[tokio::test]
+async fn a_network_plan_failure_after_leaving_the_view_shows_the_manual_steps() {
+    let (bench, mut section) = tools_bench().await;
+    bench.key(&mut section, "c");
+    bench.key(&mut section, "j");
+    bench.key(&mut section, "i");
+    bench.key(&mut section, "esc");
+    let steps = manual_steps();
+    bench.reply(&mut section, &network_failure(&steps));
+
+    let frame = bench.render_section(&section, 100);
+    assert!(frame.contains("code tools on"), "{frame}");
+    assert!(frame.contains("the release could not be read"), "{frame}");
+    for line in steps.lines() {
+        assert!(words(&frame).contains(&words(&line)), "`{line}` in {frame}");
+    }
+    assert!(
+        bench.key_hint(&section).contains("i install"),
+        "the cursor is on othertool's row: {}",
+        bench.key_hint(&section)
+    );
+}
+
+/// R1a M1: behind an open editor the failure is a notice that names the tools key; the editor
+/// keeps its text, and the key shows the steps once it is closed.
+#[tokio::test]
+async fn a_network_plan_failure_behind_an_editor_names_the_tools_key() {
+    let (bench, mut section) = tools_bench().await;
+    bench.key(&mut section, "c");
+    bench.key(&mut section, "i");
+    bench.key(&mut section, "esc");
+    bench.key(&mut section, "t");
+    let steps = manual_steps();
+    bench.reply(&mut section, &network_failure(&steps));
+
+    assert!(section.captures_input(), "the tag editor is still open");
+    let frame = bench.render_section(&section, 100);
+    assert!(
+        words(&frame).contains("the release could not be read; c shows the manual steps"),
+        "{frame}"
+    );
+    // Closing the editor clears its notice; the row still says the steps wait.
+    bench.key(&mut section, "esc");
+    let frame = bench.render_section(&section, 100);
+    assert!(
+        words(&frame).contains("code tools manual steps wait \u{b7} c shows them"),
+        "{frame}"
+    );
+    bench.key(&mut section, "c");
+    let frame = bench.render_section(&section, 100);
+    for line in steps.lines() {
+        assert!(words(&frame).contains(&words(&line)), "`{line}` in {frame}");
+    }
+}
+
+/// R1a M1: the notice names the tools key in force.
+#[tokio::test]
+async fn a_network_plan_failure_behind_an_editor_names_a_rebound_tools_key() {
+    let snapshot = demo_with_tools(&[("faketool", "1.0.0")]).await;
+    let bench = SectionBench::new()
+        .await
+        .with_keys(rebound("version = 2\n[settings.boxes]\ntools = [\"T\"]\n"));
+    let mut section = BoxesSection::new();
+    feed(&bench, &mut section, &snapshot);
+    bench.reply(&mut section, &two_rows());
+    bench.key(&mut section, "T");
+    bench.key(&mut section, "i");
+    bench.key(&mut section, "esc");
+    bench.key(&mut section, "t");
+    bench.reply(&mut section, &network_failure(&manual_steps()));
+
+    let frame = bench.render_section(&section, 100);
+    assert!(
+        words(&frame).contains("the release could not be read; T shows the manual steps"),
+        "{frame}"
+    );
+}
+
+/// R1a L3: the reply to a save in flight closes its editor, not the notice a finished install
+/// left meanwhile.
+#[tokio::test]
+async fn a_save_reply_keeps_the_install_notice() {
+    let (bench, mut section) = tools_bench().await;
+    let snapshot = demo_with_tools(&[("faketool", "1.0.0")]).await;
+    run_faketool(&bench, &mut section);
+    bench.key(&mut section, "esc");
+    bench.key(&mut section, "v");
+    assert!(
+        matches!(
+            requests(&bench).as_slice(),
+            [StoreRequest::SetBoxLogLevel { .. }]
+        ),
+        "a level save in flight"
+    );
+    bench.reply(
+        &mut section,
+        &installed("faketool", ToolAction::Update, "1.2.0", None),
+    );
+    let _ = bench.drained();
+
+    feed(&bench, &mut section, &snapshot);
+    let frame = bench.render_section(&section, 100);
+    assert!(frame.contains("updated faketool 1.2.0"), "{frame}");
+    assert!(
+        !bench.key_hint(&section).contains("saving"),
+        "the save was answered: {}",
+        bench.key_hint(&section)
+    );
+}
+
+/// R1a L4: the Browse hint offers the tools key, and the cancel key while an install runs; the
+/// running tools view's hint offers reload.
+#[tokio::test]
+async fn the_hints_offer_tools_cancel_and_reload_where_they_work() {
+    let (bench, mut section) = tools_bench().await;
+    let hint = bench.key_hint(&section);
+    assert!(hint.contains("c tools"), "{hint}");
+    assert!(!hint.contains("x cancel"), "nothing to cancel: {hint}");
+
+    run_faketool(&bench, &mut section);
+    let hint = bench.key_hint(&section);
+    assert!(hint.contains("r reload"), "{hint}");
+    assert!(hint.contains("x cancel"), "{hint}");
+
+    bench.key(&mut section, "esc");
+    let hint = bench.key_hint(&section);
+    assert!(hint.contains("x cancel install"), "{hint}");
+    assert!(hint.contains("c tools"), "{hint}");
+}
+
+/// The frame a refused `InstallCancel` answers: nothing was left to stop.
+fn refused_cancel() -> StoreReply {
+    StoreReply::Failed {
+        request: "install_cancel",
+        message: "no install is running".to_owned(),
+    }
+}
+
+/// R1a L5: a refused cancel ends this section's own stream, running or planned, and leaves a
+/// state it does not own alone: idle, or a question an agent's cancel shares the name with.
+#[tokio::test]
+async fn a_refused_cancel_ends_only_this_sections_stream() {
+    // Running: back to a row a second `i` updates.
+    let (bench, mut section) = tools_bench().await;
+    run_faketool(&bench, &mut section);
+    bench.reply(&mut section, &refused_cancel());
+    let frame = bench.render_section(&section, 100);
+    assert!(
+        words(&frame).contains("faketool 1.0.0 1.2.0 update available"),
+        "{frame}"
+    );
+    assert!(bench.key_hint(&section).contains("i update"));
+
+    // Planning: a second `i` plans again.
+    let (bench, mut section) = tools_bench().await;
+    bench.key(&mut section, "c");
+    bench.key(&mut section, "i");
+    let _ = bench.drained();
+    bench.reply(&mut section, &refused_cancel());
+    assert!(
+        !bench
+            .render_section(&section, 100)
+            .contains("planning\u{2026}")
+    );
+    bench.key(&mut section, "i");
+    assert!(matches!(
+        requests(&bench).as_slice(),
+        [StoreRequest::ToolInstallPlan { .. }]
+    ));
+
+    // Idle: nothing moves.
+    let (bench, mut section) = tools_bench().await;
+    bench.key(&mut section, "c");
+    let before = bench.render_section(&section, 100);
+    bench.reply(&mut section, &refused_cancel());
+    assert_eq!(bench.render_section(&section, 100), before);
+
+    // Pending: the question stays, and `y` still confirms it.
+    let (bench, mut section) = tools_bench().await;
+    bench.key(&mut section, "c");
+    bench.key(&mut section, "i");
+    let plan = tool_plan("faketool", ToolAction::Update, Some("1.0.0"));
+    bench.reply(&mut section, &plan_frame(&plan));
+    let _ = bench.drained();
+    let before = bench.render_section(&section, 100);
+    bench.reply(&mut section, &refused_cancel());
+    assert_eq!(bench.render_section(&section, 100), before);
+    bench.key(&mut section, "y");
+    assert!(matches!(
+        requests(&bench).as_slice(),
+        [StoreRequest::ToolInstallConfirm { .. }]
+    ));
+}
+
+/// R1a L5: a refused confirm (the claim taken meanwhile) returns the running row to idle; the
+/// sentence is the shell's, and a second `i` plans again.
+#[tokio::test]
+async fn a_refused_tool_confirm_returns_to_idle() {
+    let (bench, mut section) = tools_bench().await;
+    run_faketool(&bench, &mut section);
+    assert!(
+        bench
+            .render_section(&section, 100)
+            .contains("planning\u{2026}")
+    );
+    bench.reply(
+        &mut section,
+        &StoreReply::Failed {
+            request: "tool_install_confirm",
+            message: "an install is already running".to_owned(),
+        },
+    );
+
+    let frame = bench.render_section(&section, 100);
+    assert!(!frame.contains("planning\u{2026}"), "{frame}");
+    assert!(
+        words(&frame).contains("faketool 1.0.0 1.2.0 update available"),
+        "{frame}"
+    );
+    bench.key(&mut section, "i");
+    assert!(matches!(
+        requests(&bench).as_slice(),
+        [StoreRequest::ToolInstallPlan { .. }]
+    ));
 }

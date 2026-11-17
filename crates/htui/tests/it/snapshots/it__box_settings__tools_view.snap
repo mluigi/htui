@@ -8,3 +8,4 @@ expression: frame
                               plaintool  —      3.0.0  installed
                               newtool    —      0.9.0  not installed
                               lonetool   1.0.0  —      latest unknown: rate limited
+                              gonetool   —      —      not installed · latest unknown: offline
