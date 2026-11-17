@@ -636,10 +636,33 @@ struct RawEntry {
     body: String,
     #[serde(default)]
     evidence: Vec<RawCitation>,
-    #[serde(default)]
-    paths: Vec<String>,
-    #[serde(default)]
-    requirements: Vec<String>,
+    #[serde(default, deserialize_with = "lenient_refs")]
+    paths: RawRefs,
+    #[serde(default, deserialize_with = "lenient_refs")]
+    requirements: RawRefs,
+}
+
+/// MOD-166 D6: `paths` or `requirements` as written, read leniently so refs never refuse the
+/// answer: null or missing is empty, a single string is one item, and every item that is not a
+/// string is counted in `not_strings` (and so in [`CaptureOutput::refs_dropped`]).
+#[derive(Default)]
+struct RawRefs {
+    items: Vec<String>,
+    not_strings: usize,
+}
+
+fn lenient_refs<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<RawRefs, D::Error> {
+    let mut refs = RawRefs::default();
+    let mut take = |value: Value| match value {
+        Value::String(item) => refs.items.push(item),
+        _ => refs.not_strings += 1,
+    };
+    match Value::deserialize(deserializer)? {
+        Value::Null => {}
+        Value::Array(values) => values.into_iter().for_each(&mut take),
+        value => take(value),
+    }
+    Ok(refs)
 }
 
 /// One citation as written.
@@ -666,7 +689,9 @@ struct RawCitation {
 /// [`normalise_pin_path`] refuses or the scrubber refuses or masks, a key that is not
 /// [valid](Requirement::key_is_valid) or not in `cited`, a duplicate, and any past
 /// [`MEMORY_PIN_PATHS_MAX`] paths or [`MEMORY_STAMPS_MAX`] keys are dropped from the entry, never
-/// the entry itself, and counted in [`CaptureOutput::refs_dropped`].
+/// the entry itself, and counted in [`CaptureOutput::refs_dropped`]. Refs never refuse the answer:
+/// null or missing reads as none, a single string as one, and an item that is not a string is
+/// dropped and counted the same way.
 ///
 /// # Errors
 /// [`CaptureRefusal`] when the answer is refused whole.
@@ -730,13 +755,16 @@ fn check_entry(
         .iter()
         .map(|citation| check_citation(citation, pack, scrubber))
         .collect::<Result<Vec<_>, _>>()?;
-    let (paths, paths_dropped) = keep_refs(entry.paths, MEMORY_PIN_PATHS_MAX, |raw| {
+    let (paths, paths_dropped) = keep_refs(entry.paths.items, MEMORY_PIN_PATHS_MAX, |raw| {
         normalise_pin_path(raw).filter(|path| scrubs_clean(path, scrubber))
     });
-    let (requirements, keys_dropped) = keep_refs(entry.requirements, MEMORY_STAMPS_MAX, |raw| {
-        let key = raw.trim();
-        (Requirement::key_is_valid(key) && cited.contains(key)).then(|| key.to_owned())
-    });
+    let (requirements, keys_dropped) =
+        keep_refs(entry.requirements.items, MEMORY_STAMPS_MAX, |raw| {
+            let key = raw.trim();
+            (Requirement::key_is_valid(key) && cited.contains(key)).then(|| key.to_owned())
+        });
+    let paths_dropped = paths_dropped + entry.paths.not_strings;
+    let keys_dropped = keys_dropped + entry.requirements.not_strings;
     let entry = CapturedEntry {
         kind,
         subject,

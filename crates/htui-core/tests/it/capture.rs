@@ -927,16 +927,33 @@ fn refs_of_a_dropped_entry_are_not_counted() {
 }
 
 #[test]
-fn refs_that_are_not_strings_refuse_the_answer() {
-    for (paths, requirements) in [(json!([1]), json!([])), (json!([]), json!("R-MEM-1"))] {
-        assert!(matches!(
-            parse_capture(
-                &body(&[with_refs(paths, requirements)]),
-                &sample_pack(),
-                &keys(&["R-MEM-1"]),
-                &plain(),
-            ),
-            Err(CaptureRefusal::Malformed { .. })
-        ));
+fn refs_are_read_leniently_and_never_refuse_the_answer() {
+    // (paths, requirements, kept paths, kept keys, refs dropped)
+    let cases = [
+        (json!([1]), json!([]), vec![], vec![], 1),
+        (json!(null), json!(null), vec![], vec![], 0),
+        (json!("src/lib.rs"), json!("R-MEM-1"), vec!["src/lib.rs"], vec!["R-MEM-1"], 0),
+        (
+            json!(["src/lib.rs", 7, null, {"p": "x"}, ["src/f.rs"]]),
+            json!([true, "R-MEM-1", 2.5]),
+            vec!["src/lib.rs"],
+            vec!["R-MEM-1"],
+            4 + 2,
+        ),
+        (json!(42), json!({"key": "R-MEM-1"}), vec![], vec![], 2),
+    ];
+    for (paths, requirements, want_paths, want_keys, want_dropped) in cases {
+        let label = format!("{paths} / {requirements}");
+        let out = parse_capture(
+            &body(&[with_refs(paths, requirements)]),
+            &sample_pack(),
+            &keys(&["R-MEM-1"]),
+            &plain(),
+        )
+        .unwrap_or_else(|refusal| panic!("{label}: refused: {refusal}"));
+        assert!(out.dropped.is_empty(), "{label}: {:?}", out.dropped);
+        assert_eq!(out.kept[0].paths, want_paths, "{label}");
+        assert_eq!(out.kept[0].requirements, want_keys, "{label}");
+        assert_eq!(out.refs_dropped, want_dropped, "{label}");
     }
 }
