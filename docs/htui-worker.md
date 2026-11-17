@@ -96,19 +96,28 @@ A run goes to another machine (MOD-43 M1) in two ways:
 
 - **`O` (run on box)** on the Runs pane opens the **Run on** picker, one row per machine of yours
   (containers are left out): its hostname (`· this box` on this one), its executor, when it was
-  last seen (`seen 12 s`, `4 min`, `3 h`, `2 d`, by the database's clock), then `ready` or the
-  item's tags it lacks (`needs <tags>`). `j`/`k` move, `y` starts the run there, `n` or `Esc`
-  closes. A row that lacks tags, or whose executor this build does not know, is listed, but `y` on
-  it puts the reason on the status line. The run's target then reads
-  `runs on <hostname> · picked for this run`.
-- **A cascaded `local` target.** Each machine has one `local` target, named after its hostname
-  and created the first time you send a run there with `O`. An item, phase or project whose
-  target is another machine's `local` target sends its run there, with `R` and in auto mode alike.
+  last seen (`seen 12 s`, `4 min`, `3 h`, `2 d`, by the database's clock), then `ready`, the
+  item's tags it lacks (`needs <tags>`), or the item's repositories it has no checkout of
+  (`no checkout of <repos>`; never on this box, whose own isolator answers a local run). `j`/`k`
+  move, `y` starts the run there, `n` or `Esc` closes. A row that lacks tags or a checkout, or
+  whose executor this build does not know, is listed, but `y` on it puts the reason on the status
+  line and sends nothing. The run's target then reads `runs on <name> · picked for this run`.
+- **A cascaded `local` target.** Each machine has one `local` target, created the first time you
+  send a run there with `O`. An item, workflow, project or workspace whose target is another
+  machine's `local` target, or the Settings default when it names one, sends its run there, with
+  `R` and in auto mode alike.
+
+A machine's `local` target is named after its hostname: `<hostname>`, or, when another target
+already holds that name, `<hostname cut to 53 chars> (<first 8 hex of the box id>)`. It keeps that
+first name when the machine's hostname changes later. The target line shows this name.
 
 The run is created `queued` for that machine and this box never claims it: that machine's
 executor (its worker, or a TUI on it if its executor is `tui`) claims it at its next poll and walks
-it in a worktree of its own checkout. The Runs pane shows `queued`, and the queue overlay reads
-`queued for <hostname>` until the run starts there, then `running on <hostname>`.
+it in a worktree of its own checkout. The Runs pane shows `queued`, its target line
+`runs on <name>` and its box column the machine. A run started with `O` or `R` is not a queue
+entry, so it shows there only; an entry auto mode admitted for that machine also reads
+`queued for <hostname>` in the queue overlay until the run starts there, then
+`running on <hostname>`.
 
 **Refusals.** A start is refused, and no run is created, when:
 
@@ -116,10 +125,13 @@ it in a worktree of its own checkout. The Runs pane shows `queued`, and the queu
   <repos>; open htui on that box and set the path in Settings › Hierarchy, or choose another box`;
 - the machine's executor is a value this build does not know: ``box <host>'s executor `<value>`
   is not known to this build; set it in Settings › Boxes or choose another box``;
-- the machine lacks the item's required tags: the usual missing-tags sentence. After `R` refuses
-  this way, the pane offers the machines that have them (`Run on a box with <tags>`, or `no box has
-  <tags>` on the status line); choosing one unblocks the item and starts the run there. Any other
-  key drops the offer;
+- the machine lacks the item's required tags: the usual missing-tags sentence. After any `R`
+  refused this way, this box's own start included, the pane offers the machines that have them
+  (`Run on a box with <tags>`, or `no box has <tags>` on the status line), provided no key was
+  pressed between `R` and the refusal. Choosing one unblocks the item and starts the run there.
+  A machine with no checkout of the item's repositories is listed but cannot be chosen (`y` puts
+  the no-checkout sentence on the status line), so the offer never unblocks an item it cannot
+  start. Any other key drops the offer;
 - this box's own executor is unknown: every start is refused here, one for another machine
   included (I-1 fails closed).
 

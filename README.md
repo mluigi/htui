@@ -331,7 +331,7 @@ If an action isn't allowed right now, the status line says why and nothing happe
 | Key | Action |
 |---|---|
 | `R` | Start a run on the item |
-| `O` | Start a run on a box you pick: each box shows its executor, when it was last seen and the tags it lacks |
+| `O` | Start a run on a box you pick: each box shows its executor, when it was last seen and the tags or repository checkouts it lacks; a box that lacks either cannot be chosen |
 | `a` / `x` | Approve / reject the step (rejecting asks for a note) |
 | `r` | Retry the step |
 | `s` | Pick this step as the winner of a fan-out |
