@@ -51,7 +51,7 @@
 //! [`WriteStore::settle_integration`]. The mirror holds the table for its readiness read only, so
 //! neither `ReadStore` nor `CacheStore` grows.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use chrono::{DateTime, TimeDelta, Utc};
 use serde_json::Value;
@@ -77,23 +77,24 @@ use crate::model::{
     CommandRunStatus, CoverageRow, CoverageState, Document, DocumentHead, DocumentId,
     FollowUpRequest, FollowUpSettle, GateOutcome, Item, ItemCitation, ItemFilter, ItemId, ItemKind,
     ItemKindId, ItemKindPatch, ItemPatch, ItemRequirement, ItemRevision, ItemSummary, LinkGraph,
-    McpServerId, MemoryEntry, MemoryEntryId, MemoryPatch, MemoryRevision, MemorySource,
-    MemoryState, MemorySupersede, MemoryUpdate, NewCommandRun, NewDocument, NewFollowUp, NewItem,
-    NewItemKind, NewMemoryEntry, NewNote, NewOwnerDocument, NewPersona, NewProject,
-    NewPromptTemplate, NewRepo, NewRequirement, NewRequirementArea, NewRun, NewRunMemory,
-    NewRunPlan, NewRunStep, NewSkill, NewSkillVersion, NewStepGraph, NewWorkspace, Note,
-    OpenPermission, OwnerDocument, PendingStop, PermissionChoice, PermissionId, PermissionStatus,
-    Persona, PersonaId, PersonaPatch, PhaseAgent, PhaseId, PhasePatch, Project, ProjectId,
-    ProjectPatch, ProjectType, PromptScope, PromptTemplate, QueueSetting, QueuedFollowUp,
-    RelaySessionId, RelayView, Repo, RepoBoxPath, RepoId, RepoPatch, Requirement, RequirementArea,
-    RequirementAreaId, RequirementFilter, RequirementId, RequirementPatch, RequirementRevision,
-    RequirementSpec, RequirementState, RequirementUpdate, Resolution, ResolvedInput, Run,
-    RunCommand, RunCommandId, RunCommandStatus, RunId, RunMemoryWrite, RunPlan, RunStatus, RunStep,
-    RunStepCommit, RunStepTree, RunSummary, Scope, SessionEvent, SettleOutcome, Skill, SkillId,
-    SkillPatch, SkillVersion, Status, StepGraph, StepGraphId, StepGraphPatch, StepGraphPhase,
-    StepId, StepOpening, StepOutcome, StepPermission, StepStatus, StopMode, ToolCallCount,
-    UpstreamEntry, UserId, WaitingCandidate, WaitingPermission, Workspace, WorkspaceBoxPath,
-    WorkspaceId, WorkspacePatch, WorkspaceProject, WorkspaceRunCounts, WorkspaceStop,
+    McpServerId, MemoryEntry, MemoryEntryId, MemoryPatch, MemoryReconfirm, MemoryRevision,
+    MemorySource, MemoryState, MemorySupersede, MemoryUpdate, NewCommandRun, NewDocument,
+    NewFollowUp, NewItem, NewItemKind, NewMemoryEntry, NewNote, NewOwnerDocument, NewPersona,
+    NewProject, NewPromptTemplate, NewRepo, NewRequirement, NewRequirementArea, NewRun,
+    NewRunMemory, NewRunPlan, NewRunStep, NewSkill, NewSkillVersion, NewStepGraph, NewWorkspace,
+    Note, OpenPermission, OwnerDocument, PendingStop, PermissionChoice, PermissionId,
+    PermissionStatus, Persona, PersonaId, PersonaPatch, PhaseAgent, PhaseId, PhasePatch, Project,
+    ProjectId, ProjectPatch, ProjectType, PromptScope, PromptTemplate, QueueSetting,
+    QueuedFollowUp, RelaySessionId, RelayView, Repo, RepoBoxPath, RepoId, RepoPatch, Requirement,
+    RequirementArea, RequirementAreaId, RequirementFilter, RequirementId, RequirementPatch,
+    RequirementRevision, RequirementSpec, RequirementState, RequirementUpdate, Resolution,
+    ResolvedInput, Run, RunCommand, RunCommandId, RunCommandStatus, RunId, RunMemoryWrite, RunPlan,
+    RunStatus, RunStep, RunStepCommit, RunStepTree, RunSummary, Scope, SessionEvent, SettleOutcome,
+    Skill, SkillId, SkillPatch, SkillVersion, Status, StepGraph, StepGraphId, StepGraphPatch,
+    StepGraphPhase, StepId, StepOpening, StepOutcome, StepPermission, StepStatus, StopMode,
+    SuspectReason, ToolCallCount, UpstreamEntry, UserId, WaitingCandidate, WaitingPermission,
+    Workspace, WorkspaceBoxPath, WorkspaceId, WorkspacePatch, WorkspaceProject, WorkspaceRunCounts,
+    WorkspaceStop,
 };
 use crate::model::{CollectConsent, CollectSettle, NewRunCollect, RequestCollect, RunCollect};
 use crate::model::{EdgeId, EdgeKind, GraphBody, GraphScope, PhasePart, Split, StepGraphEdge};
@@ -3212,6 +3213,19 @@ pub trait WriteStore: ReadStore {
     ///    `Constraint(`[`MEMORY_NEEDS_A_CAPTURE_STEP`]`)`;
     /// 3. `new.evidence` cites at least one step, and every cited step is a step of `step`'s run,
     ///    else `Constraint(`[`MEMORY_EVIDENCE_OUTSIDE_THE_RUN`]`)`;
+    ///
+    ///    a. (MOD-166 D4) with `new.pin` set: a non-empty commit and 1 to
+    ///    [`MEMORY_PIN_PATHS_MAX`](crate::model::MEMORY_PIN_PATHS_MAX) paths, each one
+    ///    [`normalise_pin_path`](crate::model::normalise_pin_path) leaves as it is, else
+    ///    `Constraint(`[`MEMORY_PIN_REFUSED`]`)`; then a repo of the run's project, else
+    ///    `Constraint(`[`MEMORY_PIN_OUTSIDE_THE_PROJECT`]`)`. The pin's box is the run's
+    ///    `lease_box_id`, taken from the rows;
+    ///
+    ///    b. (MOD-166 D4) `new.requirements` keeps the keys the run's item cites live
+    ///    (`item_requirement.deleted_at IS NULL`), each stamped at the requirement's current
+    ///    version, in the order `new` names them, the first of a repeated key, at most
+    ///    [`MEMORY_STAMPS_MAX`](crate::model::MEMORY_STAMPS_MAX). An uncited key, and a key two
+    ///    cited requirements share, is dropped silently;
     /// 4. [`MEMORY_RUN_WRITE_CAP`](crate::model::MEMORY_RUN_WRITE_CAP) entries already name
     ///    `step` (every state): [`RunMemoryWrite::CapReached`], nothing written;
     /// 5. the live entry of the run's project whose subject folds to `new.subject`'s:
@@ -3241,6 +3255,90 @@ pub trait WriteStore: ReadStore {
         step: StepId,
         new: NewRunMemory,
     ) -> Result<RunMemoryWrite>;
+
+    // ---- MOD-166 M1: memory freshness (blueprint D4) ----------------------------------------
+
+    /// The current `version` of each of `ids` that names a requirement; an unknown id is absent
+    /// (MOD-166 D4). The freshness sweep compares an entry's stamps with it.
+    ///
+    /// # Errors
+    /// The backend's own failures only.
+    async fn requirement_versions(
+        &self,
+        ids: &[RequirementId],
+    ) -> Result<BTreeMap<RequirementId, i32>>;
+
+    /// The freshness sweep doubts an entry (MOD-166 D4): `active → suspect`, compare-and-set as
+    /// [`amend_memory_entry`](WriteStore::amend_memory_entry), with `suspect_reason = reason`
+    /// and `suspect_since = at`, `version + 1` and a revision `suspect_<reason>` with no author
+    /// on `box_id`. The text and `confirmed_at` stay. Checked in the order NotFound, divergence,
+    /// closed, not active, box.
+    ///
+    /// # Errors
+    /// As [`amend_memory_entry`](WriteStore::amend_memory_entry), and
+    /// `Constraint(`[`MEMORY_ENTRY_NOT_ACTIVE`]`)` for a live entry that is already `suspect`.
+    async fn flag_memory_suspect(
+        &self,
+        id: MemoryEntryId,
+        expected_version: i32,
+        reason: SuspectReason,
+        box_id: Option<BoxId>,
+        at: DateTime<Utc>,
+    ) -> Result<MemoryUpdate>;
+
+    /// The freshness sweep retires a run's entry left suspect for `period` (MOD-166 D4, D5):
+    /// `suspect → retired`, compare-and-set, `version + 1` and a revision `auto_retired` with no
+    /// author on `box_id`. `confirmed_at` and the suspicion stay, for audit. Only a `suspect`,
+    /// `run`-written entry that is neither trusted nor person-touched, and whose
+    /// `suspect_since + period <= at`, retires. Checked in the order NotFound, divergence,
+    /// closed, not retirable, box.
+    ///
+    /// # Errors
+    /// As [`amend_memory_entry`](WriteStore::amend_memory_entry), and
+    /// `Constraint(`[`MEMORY_NOT_AUTO_RETIRABLE`]`)` for any entry the rule above keeps.
+    async fn auto_retire_memory(
+        &self,
+        id: MemoryEntryId,
+        expected_version: i32,
+        period: TimeDelta,
+        box_id: Option<BoxId>,
+        at: DateTime<Utc>,
+    ) -> Result<MemoryUpdate>;
+
+    /// A person re-confirms an entry (MOD-166 D4, amendment A1): compare-and-set,
+    /// `active | suspect → active` with the suspicion cleared, every requirement stamp re-stamped
+    /// at the requirement's current key and version (a stamp whose requirement is gone is
+    /// dropped), the usage baseline set to the current counters, `confirmed_at` = now,
+    /// `person_touched` set, `version + 1` and a revision `reconfirmed`. `reconfirm.pin_commit`
+    /// `Some` moves the pin's commit and sets its box to `reconfirm.box_id`. Checked in the order
+    /// NotFound, divergence, closed, no pin, author, box.
+    ///
+    /// # Errors
+    /// As [`amend_memory_entry`](WriteStore::amend_memory_entry), and
+    /// `Constraint(`[`MEMORY_ENTRY_HAS_NO_PIN`]`)` for a commit to move a pin the entry does not
+    /// have.
+    async fn reconfirm_memory_entry(
+        &self,
+        id: MemoryEntryId,
+        expected_version: i32,
+        reconfirm: MemoryReconfirm,
+    ) -> Result<MemoryUpdate>;
+
+    /// A person marks an entry trusted or not (MOD-166 D4): compare-and-set, `trusted` set,
+    /// `person_touched` set, `version + 1` and a revision `trusted` or `untrusted`, always, even
+    /// when the mark does not change. The state, the text and `confirmed_at` stay. Checked in the
+    /// order NotFound, divergence, closed, author, box.
+    ///
+    /// # Errors
+    /// As [`amend_memory_entry`](WriteStore::amend_memory_entry).
+    async fn set_memory_trusted(
+        &self,
+        id: MemoryEntryId,
+        expected_version: i32,
+        trusted: bool,
+        author_id: UserId,
+        box_id: Option<BoxId>,
+    ) -> Result<MemoryUpdate>;
 
     // ---- MOD-130 M1: execution targets (P4, P6, P9, blueprint B2, B10) -------------------------
 
@@ -4877,6 +4975,90 @@ pub const MEMORY_NEEDS_A_CAPTURE_STEP: &str = "memory_needs_a_capture_step";
 /// [`MEMORY_NEEDS_A_CAPTURE_STEP`].
 pub const MEMORY_EVIDENCE_OUTSIDE_THE_RUN: &str = "memory_evidence_outside_the_run";
 
+/// MOD-166 D4: [`WriteStore::flag_memory_suspect`] doubts an `active` entry only. A stable
+/// code word.
+pub const MEMORY_ENTRY_NOT_ACTIVE: &str = "memory_entry_not_active";
+
+/// MOD-166 D4, D5: [`WriteStore::auto_retire_memory`] retires only a `suspect`, run-written
+/// entry no person trusted or touched, suspect for at least the period. A stable code word.
+pub const MEMORY_NOT_AUTO_RETIRABLE: &str = "memory_not_auto_retirable";
+
+/// MOD-166 D4: [`WriteStore::reconfirm_memory_entry`] moves the commit of a pin the entry has;
+/// an unpinned entry is refused. A stable code word.
+pub const MEMORY_ENTRY_HAS_NO_PIN: &str = "memory_entry_has_no_pin";
+
+/// MOD-166 D4 step 3a: [`WriteStore::write_run_memory`]'s pin has an empty commit, no path, more
+/// than [`MEMORY_PIN_PATHS_MAX`](crate::model::MEMORY_PIN_PATHS_MAX) paths, or a path
+/// [`normalise_pin_path`](crate::model::normalise_pin_path) refuses or changes. A stable code
+/// word.
+pub const MEMORY_PIN_REFUSED: &str = "memory_pin_refused";
+
+/// MOD-166 D4 step 3a: [`WriteStore::write_run_memory`]'s pin names a repo that is not the run's
+/// project's. A stable code word.
+pub const MEMORY_PIN_OUTSIDE_THE_PROJECT: &str = "memory_pin_outside_the_project";
+
+/// MOD-166 D4 step 3a: whether `pin`'s commit and paths are well-formed for a run's write: a
+/// non-empty commit, 1 to [`MEMORY_PIN_PATHS_MAX`](crate::model::MEMORY_PIN_PATHS_MAX) paths,
+/// each a fixed point of [`normalise_pin_path`](crate::model::normalise_pin_path). Shared so
+/// the two stores cannot disagree.
+#[must_use]
+pub fn memory_pin_is_well_formed(pin: &crate::model::NewMemoryPin) -> bool {
+    !pin.commit.trim().is_empty()
+        && (1..=crate::model::MEMORY_PIN_PATHS_MAX).contains(&pin.paths.len())
+        && pin
+            .paths
+            .iter()
+            .all(|path| crate::model::normalise_pin_path(path).as_deref() == Some(path.as_str()))
+}
+
+/// MOD-166 D4, D5, Q4: whether the freshness sweep may retire `head` at `at` after `period`:
+/// a `suspect`, run-written entry no person trusted or touched, suspect since at least
+/// `period` before `at`. Shared so the two stores cannot disagree.
+#[must_use]
+pub fn memory_auto_retirable(head: &MemoryEntry, period: TimeDelta, at: DateTime<Utc>) -> bool {
+    head.state == MemoryState::Suspect
+        && head.source == MemorySource::Run
+        && !head.freshness.trusted
+        && !head.freshness.person_touched
+        && head.freshness.suspect.is_some_and(|suspicion| {
+            suspicion
+                .since
+                .checked_add_signed(period)
+                .is_some_and(|due| due <= at)
+        })
+}
+
+/// MOD-166 D4 step 3b: the stamps a run's entry carries. `requested` are the capture's keys,
+/// `cited` the requirements the run's item cites live, at their current key and version (a
+/// requirement cited twice, under two kinds, may appear twice). Kept in `requested`'s order: a
+/// key no cited requirement has, a key two distinct cited requirements share, and a repeat of a
+/// key already kept are dropped, and at most [`MEMORY_STAMPS_MAX`](crate::model::MEMORY_STAMPS_MAX)
+/// are kept. Shared so the two stores cannot disagree.
+#[must_use]
+pub fn run_memory_stamps(
+    requested: &[String],
+    cited: &[crate::model::RequirementStamp],
+) -> Vec<crate::model::RequirementStamp> {
+    let mut stamps: Vec<crate::model::RequirementStamp> = Vec::new();
+    for key in requested {
+        if stamps.len() == crate::model::MEMORY_STAMPS_MAX {
+            break;
+        }
+        if stamps.iter().any(|kept| &kept.key == key) {
+            continue;
+        }
+        let mut matching = cited.iter().filter(|row| &row.key == key);
+        let Some(first) = matching.next() else {
+            continue;
+        };
+        if matching.any(|other| other.requirement_id != first.requirement_id) {
+            continue;
+        }
+        stamps.push(first.clone());
+    }
+    stamps
+}
+
 /// MOD-164 D4 (review M1), MOD-166 D3: whether a live entry holding a capture write's subject is
 /// a person's, so the run leaves it alone ([`RunMemoryWrite::PersonHolds`]). A `person` entry
 /// is; so is a `run` entry a person amended, re-confirmed or trusted (`person_touched`), since
@@ -6254,5 +6436,75 @@ mod tests {
             super::planner_already_admitted(planner, 0),
             format!("planner step {planner} already admitted plan revision 0")
         );
+    }
+
+    /// MOD-166 D4 step 3b: the stamps keep the requested order, drop an uncited key, a repeat
+    /// and a key two distinct requirements share (a requirement cited twice is one), and stop
+    /// at `MEMORY_STAMPS_MAX`.
+    #[test]
+    fn run_memory_stamps_keeps_unambiguous_cited_keys_in_order() {
+        use crate::model::{MEMORY_STAMPS_MAX, RequirementId, RequirementStamp};
+
+        let stamp = |key: &str, version: i32| RequirementStamp {
+            requirement_id: RequirementId::new(),
+            key: key.to_owned(),
+            version,
+        };
+        let (a, b, shared_1, shared_2) = (
+            stamp("R-A-1", 3),
+            stamp("R-B-1", 1),
+            stamp("R-S-1", 1),
+            stamp("R-S-1", 2),
+        );
+        let cited = vec![a.clone(), b.clone(), a.clone(), shared_1, shared_2];
+        let requested: Vec<String> = ["R-B-1", "R-X-9", "R-S-1", "R-A-1", "R-B-1"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(
+            super::run_memory_stamps(&requested, &cited),
+            vec![b, a],
+            "cited keys once each in the order named; the shared key and the uncited one dropped"
+        );
+
+        let many: Vec<RequirementStamp> = (0..7).map(|n| stamp(&format!("R-M-{n}"), 1)).collect();
+        let keys: Vec<String> = many.iter().map(|row| row.key.clone()).collect();
+        assert_eq!(
+            super::run_memory_stamps(&keys, &many),
+            many[..MEMORY_STAMPS_MAX].to_vec(),
+            "at most MEMORY_STAMPS_MAX, the first named"
+        );
+    }
+
+    /// MOD-166 D4 step 3a: a pin is a non-blank commit and 1 to 5 normalised paths.
+    #[test]
+    fn memory_pin_is_well_formed_wants_a_commit_and_normalised_paths() {
+        use crate::model::{NewMemoryPin, RepoId};
+
+        let pin = |commit: &str, paths: &[&str]| NewMemoryPin {
+            repo_id: RepoId::new(),
+            commit: commit.to_owned(),
+            paths: paths.iter().map(|path| (*path).to_owned()).collect(),
+        };
+        assert!(super::memory_pin_is_well_formed(&pin(
+            "abc",
+            &["src/lib.rs"]
+        )));
+        assert!(super::memory_pin_is_well_formed(&pin(
+            "abc",
+            &["a", "b", "c", "d", "e"]
+        )));
+        for (commit, paths) in [
+            (" ", &["src/lib.rs"][..]),
+            ("abc", &[][..]),
+            ("abc", &["a", "b", "c", "d", "e", "f"][..]),
+            ("abc", &["./src/lib.rs"][..]),
+            ("abc", &["src/../lib.rs"][..]),
+        ] {
+            assert!(
+                !super::memory_pin_is_well_formed(&pin(commit, paths)),
+                "{commit:?} {paths:?} is refused"
+            );
+        }
     }
 }

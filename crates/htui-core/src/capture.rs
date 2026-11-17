@@ -470,6 +470,8 @@ impl CapturedEntry {
             body: self.body,
             evidence: self.evidence,
             commit,
+            pin: None,
+            requirements: Vec::new(),
         }
     }
 }

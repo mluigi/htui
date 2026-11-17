@@ -193,10 +193,11 @@ pub use mcp::{
 pub use memory::{
     MEMORY_BODY_MAX, MEMORY_PIN_PATH_MAX_BYTES, MEMORY_PIN_PATHS_MAX, MEMORY_RUN_WRITE_CAP,
     MEMORY_STAMPS_MAX, MEMORY_SUBJECT_MAX, MemoryBody, MemoryCitation, MemoryEntry, MemoryEvidence,
-    MemoryFreshness, MemoryKind, MemoryPatch, MemoryPin, MemoryRevision, MemorySource, MemoryState,
-    MemorySubject, MemorySupersede, MemorySuspicion, MemoryTextError, MemoryUpdate, MemoryUsage,
-    NewMemoryEntry, NewMemoryPin, NewRunMemory, RequirementStamp, RunMemoryWrite, RunProvenance,
-    SnapshotMemory, SnapshotMemoryEntry, SuspectReason, memory_subject_key, normalise_pin_path,
+    MemoryFreshness, MemoryKind, MemoryPatch, MemoryPin, MemoryReconfirm, MemoryRevision,
+    MemorySource, MemoryState, MemorySubject, MemorySupersede, MemorySuspicion, MemoryTextError,
+    MemoryUpdate, MemoryUsage, NewMemoryEntry, NewMemoryPin, NewRunMemory, RequirementStamp,
+    RunMemoryWrite, RunProvenance, SnapshotMemory, SnapshotMemoryEntry, SuspectReason,
+    memory_subject_key, normalise_pin_path,
 };
 pub use note::{NewNote, Note};
 pub use overlap::{

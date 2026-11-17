@@ -486,6 +486,25 @@ pub struct NewRunMemory {
     pub evidence: MemoryEvidence,
     /// `memory_entry.commit_hash`.
     pub commit: Option<String>,
+    /// The pin the capture asks for (MOD-166 D7), its paths already [`normalise_pin_path`]'s;
+    /// the store stamps the pin's box from the run's lease.
+    pub pin: Option<NewMemoryPin>,
+    /// The requirement keys the capture names (MOD-166 D4 step 3b). The store keeps those the
+    /// run's item cites and stamps them at their current version; the rest are dropped.
+    pub requirements: Vec<String>,
+}
+
+/// Arguments of
+/// [`WriteStore::reconfirm_memory_entry`](crate::store::WriteStore::reconfirm_memory_entry)
+/// (MOD-166 D4): a person's re-confirm.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MemoryReconfirm {
+    /// `Some` moves the pin to this commit (on the box `box_id`); `None` leaves the pin.
+    pub pin_commit: Option<String>,
+    /// The revision's `author_id`.
+    pub author_id: UserId,
+    /// The revision's `box_id`, and the pin's new box when `pin_commit` is `Some`.
+    pub box_id: Option<BoxId>,
 }
 
 /// Result of [`WriteStore::write_run_memory`](crate::store::WriteStore::write_run_memory)
