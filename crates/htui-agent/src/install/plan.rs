@@ -270,7 +270,7 @@ pub(crate) fn cmd_relative(cmd: &str) -> Result<PathBuf, PlanError> {
 /// `fs4::available_space` is the space a non-privileged user may actually take, not the total
 /// free space, which is the number D11's arithmetic is about. It is a blocking `statvfs`, so it
 /// runs where blocking calls belong.
-async fn available_space(root: PathBuf) -> Option<u64> {
+pub(crate) async fn available_space(root: PathBuf) -> Option<u64> {
     crate::contained::spawn_blocking(move || {
         root.ancestors()
             .find_map(|path| fs4::available_space(path).ok())
@@ -449,7 +449,7 @@ impl ManualSteps {
 }
 
 /// A byte count as the consent pane says it.
-fn human_bytes(bytes: u64) -> String {
+pub(crate) fn human_bytes(bytes: u64) -> String {
     const KIB: u64 = 1024;
     const MIB: u64 = 1024 * KIB;
     const GIB: u64 = 1024 * MIB;
