@@ -390,10 +390,12 @@ fn the_tool_installer_names_no_tool() {
     );
 }
 
-/// Whether `text` holds `name` with no identifier character on either side: `headroom` matches in
-/// `"headroom"` and `headroom-ai`, and not in `headroom_factor`.
+/// Whether `text` holds `name` in any case with no identifier character on either side:
+/// `headroom` matches in `"headroom"`, `headroom-ai` and `Headroom`, and not in `headroom_factor`.
+/// `name` is lowercase; ASCII lowercasing keeps every byte offset.
 fn names_identifier(text: &str, name: &str) -> bool {
     let ident = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let text = text.to_ascii_lowercase();
     text.match_indices(name).any(|(at, _)| {
         let before = text[..at].chars().next_back();
         let after = text[at + name.len()..].chars().next();
@@ -408,6 +410,11 @@ fn the_identifier_bound_is_the_one_the_tool_sweep_needs() {
     assert!(!names_identifier("config.headroom_factor", "headroom"));
     assert!(!names_identifier("DISK_HEADROOM_FACTOR", "headroom"));
     assert!(!names_identifier("myserena", "serena"));
+    // Any case: a capitalised name in a doc or a shouted constant is still the name.
+    assert!(names_identifier("/// Installs Gortex.", "gortex"));
+    assert!(names_identifier("const SERENA: &str = \"\";", "serena"));
+    assert!(names_identifier("Headroom-AI", "headroom-ai"));
+    assert!(!names_identifier("MySerena", "serena"));
 }
 
 /// The `src/` half of `R-AGT-5` for MOD-97's billing strip (plan D2): which variables move a
