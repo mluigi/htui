@@ -76,8 +76,8 @@ use crate::model::{
     mcp_server_patch_refusal, new_mcp_server_refusal, resolve_mcp,
 };
 use crate::model::{
-    CAPTURE_KEY, MEMORY_RUN_WRITE_CAP, MemoryFreshness, MemorySource, MemoryUsage, NewRunMemory,
-    RunMemoryWrite, RunProvenance,
+    CAPTURE_KEY, MEMORY_RUN_WRITE_CAP, MemoryBaseline, MemoryFreshness, MemorySource, MemoryUsage,
+    NewRunMemory, RunMemoryWrite, RunProvenance,
 };
 use crate::model::{
     COLLECT_KEY, CollectConsent, CollectSettle, CollectState, NewRunCollect, PREPARE_KEY,
@@ -139,10 +139,10 @@ use crate::store::traits::{
     target_user_item, target_user_project,
 };
 use crate::store::traits::{
-    MEMORY_ENTRY_HAS_NO_PIN, MEMORY_ENTRY_NOT_ACTIVE, MEMORY_EVIDENCE_OUTSIDE_THE_RUN,
-    MEMORY_NEEDS_A_CAPTURE_STEP, MEMORY_NOT_AUTO_RETIRABLE, MEMORY_PIN_OUTSIDE_THE_PROJECT,
-    MEMORY_PIN_REFUSED, memory_auto_retirable, memory_pin_is_well_formed,
-    run_memory_held_by_a_person, run_memory_stamps,
+    MEMORY_ENTRY_HAS_NO_PIN, MEMORY_ENTRY_NOT_ACTIVE, MEMORY_ENTRY_TRUSTED,
+    MEMORY_EVIDENCE_OUTSIDE_THE_RUN, MEMORY_NEEDS_A_CAPTURE_STEP, MEMORY_NOT_AUTO_RETIRABLE,
+    MEMORY_PIN_OUTSIDE_THE_PROJECT, MEMORY_PIN_REFUSED, memory_auto_retirable, memory_pin_commit,
+    memory_pin_is_well_formed, run_memory_held_by_a_person, run_memory_stamps,
 };
 use crate::store::traits::{
     box_bound_to_other_target, box_hostname_is_blank, box_not_a_child_of,
@@ -10984,17 +10984,19 @@ struct MemoryEdit {
     superseded_by: Option<MemoryEntryId>,
     /// Whether `confirmed_at` moves to now (plan D3: an amend does; retire and supersede do not).
     restamp: bool,
-    /// Whether `person_touched` turns on (MOD-166 D3: an amend, only a person's verb, does).
-    touch: bool,
+    /// Which entries `person_touched` turns on for (MOD-166 D3, review L5).
+    touch: MemoryTouch,
     /// MOD-166 D4: the suspicion to set (`Some(None)` clears it), if any.
     suspect: Option<Option<MemorySuspicion>>,
     /// MOD-166 D4: `trusted` to set, if any.
     trusted: Option<bool>,
     /// MOD-166 D4: the pin's new commit and box, if any; the entry must be pinned.
     pin_commit: Option<(String, Option<BoxId>)>,
-    /// MOD-166 D4: whether the requirement stamps are re-stamped from the rows and the usage
-    /// baseline set to the counters (a re-confirm).
-    rebase: bool,
+    /// MOD-166 D4: whether the requirement stamps are re-stamped from the rows (a re-confirm).
+    restamp_requirements: bool,
+    /// MOD-166 D4, D5: whether the usage baseline is set to the counters (an amend and a
+    /// re-confirm: the text changed, or a person vouched for it).
+    rebaseline: bool,
     /// MOD-166 D4: the refusal the verb adds after the compare-and-set.
     gate: MemoryGate,
     /// The revision's `author_id`: `None` only on the freshness sweep's revisions (MOD-166 Q1).
@@ -11005,13 +11007,28 @@ struct MemoryEdit {
     reason: &'static str,
 }
 
+/// MOD-166 D3: which entries a writer marks `person_touched`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MemoryTouch {
+    /// None (the sweep's writers, retire, supersede).
+    Never,
+    /// A run's entry only (an amend: a person's entry is the person's whatever the mark says,
+    /// review L5).
+    RunEntry,
+    /// Any entry (a re-confirm, a trust mark).
+    Always,
+}
+
 /// MOD-166 D4: what a freshness verb requires of the live head, after the compare-and-set.
 #[derive(Clone, Copy)]
 enum MemoryGate {
     /// Any live entry (amend, retire, supersede, re-confirm, trust).
     Live,
-    /// An `active` entry ([`WriteStore::flag_memory_suspect`]).
+    /// An `active` entry ([`WriteStore::flag_memory_suspect`] for a pin or a requirement).
     Active,
+    /// An `active` entry no person trusted ([`WriteStore::flag_memory_suspect`] for usage,
+    /// review L7).
+    ActiveUntrusted,
     /// [`memory_auto_retirable`] at `at` after `period` ([`WriteStore::auto_retire_memory`]).
     AutoRetirable {
         period: TimeDelta,
@@ -11020,7 +11037,8 @@ enum MemoryGate {
 }
 
 impl MemoryEdit {
-    /// An amend (plan D3, D6): the patched columns, the state kept, `confirmed_at` re-stamped.
+    /// An amend (plan D3, D6): the patched columns, the state kept, `confirmed_at` re-stamped,
+    /// the usage baseline set to the counters, a run's entry person-touched (MOD-166 D3, D5).
     fn amend(patch: MemoryPatch) -> Self {
         Self {
             kind: patch.kind,
@@ -11029,7 +11047,8 @@ impl MemoryEdit {
             to: None,
             superseded_by: None,
             restamp: true,
-            touch: true,
+            touch: MemoryTouch::RunEntry,
+            rebaseline: true,
             author_id: Some(patch.author_id),
             box_id: patch.box_id,
             reason: "amended",
@@ -11047,11 +11066,12 @@ impl MemoryEdit {
             to: None,
             superseded_by: None,
             restamp: false,
-            touch: false,
+            touch: MemoryTouch::Never,
             suspect: None,
             trusted: None,
             pin_commit: None,
-            rebase: false,
+            restamp_requirements: false,
+            rebaseline: false,
             gate: MemoryGate::Live,
             author_id: None,
             box_id: None,
@@ -11059,12 +11079,20 @@ impl MemoryEdit {
         }
     }
 
-    /// The sweep's flag (MOD-166 D4): `suspect`, why and since, no author.
+    /// The sweep's flag (MOD-166 D4): `suspect`, why and since (to the microsecond, as Postgres
+    /// keeps it), no author; a usage flag only on an untrusted entry.
     fn flag(reason: SuspectReason, box_id: Option<BoxId>, at: DateTime<Utc>) -> Self {
         Self {
             to: Some(MemoryState::Suspect),
-            suspect: Some(Some(MemorySuspicion { reason, since: at })),
-            gate: MemoryGate::Active,
+            suspect: Some(Some(MemorySuspicion {
+                reason,
+                since: at.trunc_subsecs(TIMESTAMPTZ_DIGITS),
+            })),
+            gate: if reason == SuspectReason::Usage {
+                MemoryGate::ActiveUntrusted
+            } else {
+                MemoryGate::Active
+            },
             box_id,
             reason: match reason {
                 SuspectReason::Pin => "suspect_pin",
@@ -11075,11 +11103,15 @@ impl MemoryEdit {
         }
     }
 
-    /// The sweep's auto-retire (MOD-166 D4, D5): `retired`, the suspicion kept, no author.
+    /// The sweep's auto-retire (MOD-166 D4, D5): `retired`, the suspicion kept, no author; `at`
+    /// judged to the microsecond, as Postgres keeps `suspect_since`.
     fn auto_retire(period: TimeDelta, box_id: Option<BoxId>, at: DateTime<Utc>) -> Self {
         Self {
             to: Some(MemoryState::Retired),
-            gate: MemoryGate::AutoRetirable { period, at },
+            gate: MemoryGate::AutoRetirable {
+                period,
+                at: at.trunc_subsecs(TIMESTAMPTZ_DIGITS),
+            },
             box_id,
             reason: "auto_retired",
             ..Self::untouched()
@@ -11092,12 +11124,13 @@ impl MemoryEdit {
         Self {
             to: Some(MemoryState::Active),
             restamp: true,
-            touch: true,
+            touch: MemoryTouch::Always,
             suspect: Some(None),
             pin_commit: reconfirm
                 .pin_commit
                 .map(|commit| (commit, reconfirm.box_id)),
-            rebase: true,
+            restamp_requirements: true,
+            rebaseline: true,
             author_id: Some(reconfirm.author_id),
             box_id: reconfirm.box_id,
             reason: "reconfirmed",
@@ -11108,7 +11141,7 @@ impl MemoryEdit {
     /// A person's trust mark (MOD-166 D4): `trusted` as asked, person-touched.
     fn trust(trusted: bool, author_id: UserId, box_id: Option<BoxId>) -> Self {
         Self {
-            touch: true,
+            touch: MemoryTouch::Always,
             trusted: Some(trusted),
             author_id: Some(author_id),
             box_id,
@@ -11319,7 +11352,7 @@ impl State {
         edit: MemoryEdit,
         now: DateTime<Utc>,
     ) -> MemoryEntry {
-        let restamped: Option<Vec<RequirementStamp>> = edit.rebase.then(|| {
+        let restamped: Option<Vec<RequirementStamp>> = edit.restamp_requirements.then(|| {
             self.memory_entries
                 .get(&id)
                 .map(|row| row.freshness.stamps.as_slice())
@@ -11359,8 +11392,12 @@ impl State {
         if edit.restamp {
             row.confirmed_at = now;
         }
-        if edit.touch {
-            row.freshness.person_touched = true;
+        match edit.touch {
+            MemoryTouch::Always => row.freshness.person_touched = true,
+            MemoryTouch::RunEntry if row.source == MemorySource::Run => {
+                row.freshness.person_touched = true;
+            }
+            MemoryTouch::RunEntry | MemoryTouch::Never => {}
         }
         if let Some(suspect) = edit.suspect {
             row.freshness.suspect = suspect;
@@ -11374,9 +11411,10 @@ impl State {
         }
         if let Some(stamps) = restamped {
             row.freshness.stamps = stamps;
-            row.freshness.baseline = MemoryUsage {
+        }
+        if edit.rebaseline {
+            row.freshness.baseline = MemoryBaseline {
                 shown: row.usage.shown,
-                done: 0,
                 failed: row.usage.failed,
             };
         }
@@ -11398,7 +11436,8 @@ impl State {
 
     /// [`WriteStore::amend_memory_entry`], [`WriteStore::retire_memory_entry`] and MOD-166's
     /// four freshness verbs: the compare-and-set, then the verb's gate (an `active` head for a
-    /// flag, [`memory_auto_retirable`] for an auto-retire), then a pin to move on an unpinned
+    /// flag, an untrusted one too for a usage flag, [`memory_auto_retirable`] for an
+    /// auto-retire), then a pin to move on an unpinned
     /// entry, then a new subject's clash (never with the entry itself), the author (if any) and
     /// the box, then the edit.
     fn revise_memory_entry(
@@ -11414,10 +11453,15 @@ impl State {
         };
         match edit.gate {
             MemoryGate::Live => {}
-            MemoryGate::Active if head.state != MemoryState::Active => {
+            MemoryGate::Active | MemoryGate::ActiveUntrusted
+                if head.state != MemoryState::Active =>
+            {
                 return Err(StoreError::Constraint(MEMORY_ENTRY_NOT_ACTIVE.to_owned()));
             }
-            MemoryGate::Active => {}
+            MemoryGate::ActiveUntrusted if head.freshness.trusted => {
+                return Err(StoreError::Constraint(MEMORY_ENTRY_TRUSTED.to_owned()));
+            }
+            MemoryGate::Active | MemoryGate::ActiveUntrusted => {}
             MemoryGate::AutoRetirable { period, at } => {
                 if !memory_auto_retirable(&head, period, at) {
                     return Err(StoreError::Constraint(MEMORY_NOT_AUTO_RETIRABLE.to_owned()));
@@ -11598,7 +11642,7 @@ impl State {
         created.evidence = Some(new.evidence);
         created.freshness.pin = new.pin.map(|pin| MemoryPin {
             repo_id: Some(pin.repo_id),
-            commit: pin.commit,
+            commit: pin.commit.trim().to_owned(),
             paths: pin.paths,
             box_id,
         });
@@ -14440,6 +14484,18 @@ impl WriteStore for MemStore {
         expected_version: i32,
         reconfirm: MemoryReconfirm,
     ) -> Result<MemoryUpdate> {
+        let pin_commit = match reconfirm.pin_commit.as_deref() {
+            Some(raw) => Some(
+                memory_pin_commit(raw)
+                    .ok_or_else(|| StoreError::Constraint(MEMORY_PIN_REFUSED.to_owned()))?
+                    .to_owned(),
+            ),
+            None => None,
+        };
+        let reconfirm = MemoryReconfirm {
+            pin_commit,
+            ..reconfirm
+        };
         let now = self.now();
         self.write(|state| {
             state.revise_memory_entry(id, expected_version, MemoryEdit::reconfirm(reconfirm), now)

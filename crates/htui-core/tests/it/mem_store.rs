@@ -62,7 +62,7 @@ async fn demo_store_loads_the_fixture() {
     );
     assert_eq!(
         conformance::CASES.len(),
-        410,
+        414,
         "B.9's fifteen cases, MOD-2's five store-seam cases (plan D3), milestone 7's two quota \
          cases (plans D67 and D74), milestone 9's `set_step_prompt`, MOD-15 milestone 1's \
          twelve, one per entity group (plan D12), milestone 2's seed case (plan D7), MOD-4 \
@@ -142,7 +142,8 @@ async fn demo_store_loads_the_fixture() {
          for the command registry and its attachments (D3, D5), and MOD-127 M3 T4's six for the \
          env-preset registry and its attachments (D4, D5), and MOD-127 M3 R1's one for the kind \
          order of bindings sharing an id, and MOD-166 M1 T1's one for an entry's empty freshness \
-         (D1-D3), and MOD-166 M1 T2's fourteen for the freshness verbs, pins and stamps (D3, D4)"
+         (D1-D3), and MOD-166 M1 T2's fourteen for the freshness verbs, pins and stamps (D3, D4), and \
+         MOD-166 M1 F1's four for the store review's fixes (D3-D5)"
     );
     assert_eq!(
         conformance::READ_CASES.len(),

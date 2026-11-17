@@ -12,15 +12,17 @@
 //! [`WriteStore`] method of the same name by path (UFCS): this module defines the new traits, so
 //! both families are in scope here and a method-call body would be ambiguous.
 //!
-//! `WorkerStore` is 93 methods: 17 [`ReadStore`] reads (MOD-163 D12 adds `memory_entries`,
-//! MOD-139 M1 `run_plans`, MOD-166 M1 `item_requirements`), 12 [`WriteStore`] reads (MOD-166 M1
-//! adds `requirement_versions`), 41 writes (MOD-139 M1 adds `insert_run_plan`,
-//! MOD-139 M2 `admit_plan` and `abandon_plans`, MOD-166 M1 `flag_memory_suspect` and
-//! `auto_retire_memory`),
-//! `write_document`, MOD-42's three command methods, MOD-11's
-//! four agent writes and
-//! `item_by_key` (plan D13, B-4), its five command-queue methods (plan D14) and MOD-12 M2's
-//! `run_batch_spend`; MOD-125 M1 adds `workspace_stop` and `stop_run`, MOD-125 M2 the read
+//! `WorkerStore` is 102 methods, in the sections its declaration marks: 18 [`ReadStore`] reads
+//! (MOD-163 D12 adds `memory_entries`, MOD-139 M1 `run_plans`, MOD-150 M2 `links`, MOD-166 M1
+//! `item_requirements`); 8 [`WriteStore`] reads (MOD-166 M1 adds `requirement_versions`); 46
+//! run, step and lease methods, four of them reads (`pending_resumes`, `pending_collects`,
+//! `integrations`, `run_collects`; MOD-139 M1 adds `insert_run_plan`, MOD-139 M2 `admit_plan`
+//! and `abandon_plans`); `write_document`; MOD-42's 4 command methods (`pending_stops` among
+//! them); MOD-11's 11 agent writes and lookups (`item_by_key`, `lease_holds`; MOD-164 adds
+//! `write_run_memory`, MOD-166 M1 `flag_memory_suspect` and `auto_retire_memory`); 10 beside
+//! the command queue (plan D14: its 7 methods, MOD-12 M2's `run_batch_spend`, MOD-130 M2's
+//! `scope_project` and `target_binding`); and MOD-127 M3's 4 toolbox creates. History:
+//! MOD-125 M1 adds `workspace_stop` and `stop_run`, MOD-125 M2 the read
 //! `pending_stops`; MOD-144 R1 adds the write
 //! `block_if_idle`; MOD-125 M3 the read `pending_resumes` and the writes `resume_run`,
 //! `cancel_stopped_run` and `record_opening`; MOD-133 the read `integrations` and the writes
@@ -268,7 +270,8 @@ pub trait WorkerStore: RecorderStore + RelayStore {
         ids: &[RequirementId],
     ) -> impl Future<Output = Result<BTreeMap<RequirementId, i32>>> + Send;
 
-    // -- 29 writes (MOD-144 R1: `block_if_idle` besides)
+    // -- 46 run, step and lease methods: 42 writes and 4 reads (`pending_resumes`,
+    // `pending_collects`, `integrations`, `run_collects`)
     /// [`WriteStore::transition`].
     fn transition(
         &self,

@@ -119,7 +119,7 @@ pub fn judge(
                 .is_some_and(|held| held.repo_id.is_none() || pin == PinVerdict::Stale)
             {
                 Verdict::Flag(SuspectReason::Pin)
-            } else if !freshness.trusted && demoted(entry.usage, freshness.baseline) {
+            } else if !freshness.trusted && demoted(entry.usage, freshness.baseline.into()) {
                 Verdict::Flag(SuspectReason::Usage)
             } else {
                 Verdict::Keep

@@ -3134,9 +3134,14 @@ pub trait WriteStore: ReadStore {
     ) -> Result<MemoryEntry>;
 
     /// Compare-and-set amend, one transaction (plan D3, D6): the patched columns, `version + 1`,
-    /// `confirmed_at` = now and a revision with `reason = "amended"`; the state is kept. Only a
-    /// person amends, so the entry is marked `person_touched` (MOD-166 D3). A patch that sets
-    /// nothing re-confirms the entry. Checked in the order NotFound, divergence, Constraint.
+    /// `confirmed_at` = now and a revision with `reason = "amended"`. The state is kept: a
+    /// suspect entry stays suspect with its suspicion, and the freshness re-confirm that clears
+    /// it is [`reconfirm_memory_entry`](WriteStore::reconfirm_memory_entry). The text changed,
+    /// so the usage baseline is set to the counters (MOD-166 D5); the requirement stamps stay.
+    /// Only a person amends, so a `run` entry is marked `person_touched` (MOD-166 D3); a
+    /// `person` entry is the person's whatever the mark says and keeps it as it was. A patch that
+    /// sets nothing only moves `confirmed_at`, the baseline and the version. Checked in the order
+    /// NotFound, divergence, Constraint.
     /// A token that does not match answers `Diverged` with the revision at `expected_version` and
     /// writes nothing.
     ///
@@ -3214,8 +3219,9 @@ pub trait WriteStore: ReadStore {
     /// 3. `new.evidence` cites at least one step, and every cited step is a step of `step`'s run,
     ///    else `Constraint(`[`MEMORY_EVIDENCE_OUTSIDE_THE_RUN`]`)`;
     ///
-    ///    a. (MOD-166 D4) with `new.pin` set: a non-empty commit and 1 to
-    ///    [`MEMORY_PIN_PATHS_MAX`](crate::model::MEMORY_PIN_PATHS_MAX) paths, each one
+    ///    a. (MOD-166 D4) with `new.pin` set ([`memory_pin_is_well_formed`]): a non-blank commit,
+    ///    stored trimmed, and 1 to [`MEMORY_PIN_PATHS_MAX`](crate::model::MEMORY_PIN_PATHS_MAX)
+    ///    distinct paths, each one
     ///    [`normalise_pin_path`](crate::model::normalise_pin_path) leaves as it is, else
     ///    `Constraint(`[`MEMORY_PIN_REFUSED`]`)`; then a repo of the run's project, else
     ///    `Constraint(`[`MEMORY_PIN_OUTSIDE_THE_PROJECT`]`)`. The pin's box is the run's
@@ -3271,12 +3277,15 @@ pub trait WriteStore: ReadStore {
     /// The freshness sweep doubts an entry (MOD-166 D4): `active → suspect`, compare-and-set as
     /// [`amend_memory_entry`](WriteStore::amend_memory_entry), with `suspect_reason = reason`
     /// and `suspect_since = at`, `version + 1` and a revision `suspect_<reason>` with no author
-    /// on `box_id`. The text and `confirmed_at` stay. Checked in the order NotFound, divergence,
-    /// closed, not active, box.
+    /// on `box_id`. `at` is kept to the microsecond, as Postgres keeps it, in both stores. The
+    /// text and `confirmed_at` stay. Checked in the order NotFound, divergence, closed, not
+    /// active, trusted (a `usage` flag only), box.
     ///
     /// # Errors
-    /// As [`amend_memory_entry`](WriteStore::amend_memory_entry), and
-    /// `Constraint(`[`MEMORY_ENTRY_NOT_ACTIVE`]`)` for a live entry that is already `suspect`.
+    /// As [`amend_memory_entry`](WriteStore::amend_memory_entry),
+    /// `Constraint(`[`MEMORY_ENTRY_NOT_ACTIVE`]`)` for a live entry that is already `suspect`,
+    /// and `Constraint(`[`MEMORY_ENTRY_TRUSTED`]`)` for a [`SuspectReason::Usage`] flag on a
+    /// trusted entry (trust exempts an entry from demotion).
     async fn flag_memory_suspect(
         &self,
         id: MemoryEntryId,
@@ -3290,8 +3299,8 @@ pub trait WriteStore: ReadStore {
     /// `suspect → retired`, compare-and-set, `version + 1` and a revision `auto_retired` with no
     /// author on `box_id`. `confirmed_at` and the suspicion stay, for audit. Only a `suspect`,
     /// `run`-written entry that is neither trusted nor person-touched, and whose
-    /// `suspect_since + period <= at`, retires. Checked in the order NotFound, divergence,
-    /// closed, not retirable, box.
+    /// `suspect_since + period <= at`, retires, `at` judged to the microsecond. Checked in the
+    /// order NotFound, divergence, closed, not retirable, box.
     ///
     /// # Errors
     /// As [`amend_memory_entry`](WriteStore::amend_memory_entry), and
@@ -3310,11 +3319,13 @@ pub trait WriteStore: ReadStore {
     /// at the requirement's current key and version (a stamp whose requirement is gone is
     /// dropped), the usage baseline set to the current counters, `confirmed_at` = now,
     /// `person_touched` set, `version + 1` and a revision `reconfirmed`. `reconfirm.pin_commit`
-    /// `Some` moves the pin's commit and sets its box to `reconfirm.box_id`. Checked in the order
-    /// NotFound, divergence, closed, no pin, author, box.
+    /// `Some` moves the pin's commit, trimmed, and sets its box to `reconfirm.box_id`. Checked in
+    /// the order blank commit (before anything is read), NotFound, divergence, closed, no pin,
+    /// author, box.
     ///
     /// # Errors
-    /// As [`amend_memory_entry`](WriteStore::amend_memory_entry), and
+    /// As [`amend_memory_entry`](WriteStore::amend_memory_entry),
+    /// `Constraint(`[`MEMORY_PIN_REFUSED`]`)` for a blank `reconfirm.pin_commit`, and
     /// `Constraint(`[`MEMORY_ENTRY_HAS_NO_PIN`]`)` for a commit to move a pin the entry does not
     /// have.
     async fn reconfirm_memory_entry(
@@ -4979,6 +4990,10 @@ pub const MEMORY_EVIDENCE_OUTSIDE_THE_RUN: &str = "memory_evidence_outside_the_r
 /// code word.
 pub const MEMORY_ENTRY_NOT_ACTIVE: &str = "memory_entry_not_active";
 
+/// MOD-166 D4, D5 (review L7): [`WriteStore::flag_memory_suspect`] never doubts a trusted entry
+/// for its usage, since trust exempts an entry from demotion. A stable code word.
+pub const MEMORY_ENTRY_TRUSTED: &str = "memory_entry_trusted";
+
 /// MOD-166 D4, D5: [`WriteStore::auto_retire_memory`] retires only a `suspect`, run-written
 /// entry no person trusted or touched, suspect for at least the period. A stable code word.
 pub const MEMORY_NOT_AUTO_RETIRABLE: &str = "memory_not_auto_retirable";
@@ -4987,10 +5002,10 @@ pub const MEMORY_NOT_AUTO_RETIRABLE: &str = "memory_not_auto_retirable";
 /// an unpinned entry is refused. A stable code word.
 pub const MEMORY_ENTRY_HAS_NO_PIN: &str = "memory_entry_has_no_pin";
 
-/// MOD-166 D4 step 3a: [`WriteStore::write_run_memory`]'s pin has an empty commit, no path, more
-/// than [`MEMORY_PIN_PATHS_MAX`](crate::model::MEMORY_PIN_PATHS_MAX) paths, or a path
-/// [`normalise_pin_path`](crate::model::normalise_pin_path) refuses or changes. A stable code
-/// word.
+/// MOD-166 D4 step 3a: [`WriteStore::write_run_memory`]'s pin has a blank commit, no path, more
+/// than [`MEMORY_PIN_PATHS_MAX`](crate::model::MEMORY_PIN_PATHS_MAX) paths, a repeated path, or a
+/// path [`normalise_pin_path`](crate::model::normalise_pin_path) refuses or changes; or
+/// [`WriteStore::reconfirm_memory_entry`]'s commit is blank. A stable code word.
 pub const MEMORY_PIN_REFUSED: &str = "memory_pin_refused";
 
 /// MOD-166 D4 step 3a: [`WriteStore::write_run_memory`]'s pin names a repo that is not the run's
@@ -4998,17 +5013,27 @@ pub const MEMORY_PIN_REFUSED: &str = "memory_pin_refused";
 pub const MEMORY_PIN_OUTSIDE_THE_PROJECT: &str = "memory_pin_outside_the_project";
 
 /// MOD-166 D4 step 3a: whether `pin`'s commit and paths are well-formed for a run's write: a
-/// non-empty commit, 1 to [`MEMORY_PIN_PATHS_MAX`](crate::model::MEMORY_PIN_PATHS_MAX) paths,
-/// each a fixed point of [`normalise_pin_path`](crate::model::normalise_pin_path). Shared so
-/// the two stores cannot disagree.
+/// non-blank commit ([`memory_pin_commit`]), 1 to
+/// [`MEMORY_PIN_PATHS_MAX`](crate::model::MEMORY_PIN_PATHS_MAX) distinct paths, each a fixed
+/// point of [`normalise_pin_path`](crate::model::normalise_pin_path). Shared so the two stores
+/// cannot disagree.
 #[must_use]
 pub fn memory_pin_is_well_formed(pin: &crate::model::NewMemoryPin) -> bool {
-    !pin.commit.trim().is_empty()
+    memory_pin_commit(&pin.commit).is_some()
         && (1..=crate::model::MEMORY_PIN_PATHS_MAX).contains(&pin.paths.len())
-        && pin
-            .paths
-            .iter()
-            .all(|path| crate::model::normalise_pin_path(path).as_deref() == Some(path.as_str()))
+        && pin.paths.iter().enumerate().all(|(at, path)| {
+            crate::model::normalise_pin_path(path).as_deref() == Some(path.as_str())
+                && !pin.paths[..at].contains(path)
+        })
+}
+
+/// MOD-166 D4 (review M3): `raw` as a pin's commit, trimmed, or `None` when it is blank. Every
+/// write path stores a pin's commit through it ([`WriteStore::write_run_memory`],
+/// [`WriteStore::reconfirm_memory_entry`]). Shared so the two stores cannot disagree.
+#[must_use]
+pub fn memory_pin_commit(raw: &str) -> Option<&str> {
+    let commit = raw.trim();
+    (!commit.is_empty()).then_some(commit)
 }
 
 /// MOD-166 D4, D5, Q4: whether the freshness sweep may retire `head` at `at` after `period`:
@@ -6476,7 +6501,7 @@ mod tests {
         );
     }
 
-    /// MOD-166 D4 step 3a: a pin is a non-blank commit and 1 to 5 normalised paths.
+    /// MOD-166 D4 step 3a: a pin is a non-blank commit and 1 to 5 distinct normalised paths.
     #[test]
     fn memory_pin_is_well_formed_wants_a_commit_and_normalised_paths() {
         use crate::model::{NewMemoryPin, RepoId};
@@ -6500,6 +6525,9 @@ mod tests {
             ("abc", &["a", "b", "c", "d", "e", "f"][..]),
             ("abc", &["./src/lib.rs"][..]),
             ("abc", &["src/../lib.rs"][..]),
+            ("abc", &["src/./lib.rs"][..]),
+            ("abc", &["."][..]),
+            ("abc", &["src/lib.rs", "docs/a.md", "src/lib.rs"][..]),
         ] {
             assert!(
                 !super::memory_pin_is_well_formed(&pin(commit, paths)),

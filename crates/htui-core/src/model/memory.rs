@@ -176,7 +176,7 @@ pub fn memory_subject_key(subject: &str) -> String {
 
 /// MOD-166 D2: `raw` as a pin path, or `None` when it is not one. The text is trimmed and loses
 /// any leading `./`; what is left must be non-empty, relative (no leading `/`), free of `\` and
-/// NUL, made of non-empty segments none of which is `..`, and at most
+/// NUL, made of non-empty segments none of which is `.` or `..`, and at most
 /// [`MEMORY_PIN_PATH_MAX_BYTES`] bytes. The capture parse, both stores and M3's person pins all
 /// go through it.
 #[must_use]
@@ -191,7 +191,7 @@ pub fn normalise_pin_path(raw: &str) -> Option<String> {
         || path.contains(['\\', '\0'])
         || path
             .split('/')
-            .any(|segment| segment.is_empty() || segment == "..");
+            .any(|segment| matches!(segment, "" | "." | ".."));
     (!refused).then(|| path.to_owned())
 }
 
@@ -311,9 +311,31 @@ pub struct MemoryFreshness {
     pub pin: Option<MemoryPin>,
     /// `memory_entry.requirement_stamps`: at most [`MEMORY_STAMPS_MAX`].
     pub stamps: Vec<RequirementStamp>,
-    /// `memory_entry.baseline_shown` and `baseline_failed` as `shown` and `failed`: the usage
-    /// counters at the last confirm. `done` has no baseline column and is always 0.
-    pub baseline: MemoryUsage,
+    /// `memory_entry.baseline_shown` and `baseline_failed`: the usage counters at the last amend
+    /// or re-confirm, or at 0046's deploy.
+    pub baseline: MemoryBaseline,
+}
+
+/// The usage counters the freshness sweep's demotion counts from (MOD-166 D2, D5):
+/// `memory_entry.baseline_shown` and `baseline_failed`. `done` plays no part in demotion and has
+/// no baseline.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryBaseline {
+    /// `memory_entry.baseline_shown`: `shown_steps` when the baseline was set.
+    pub shown: i32,
+    /// `memory_entry.baseline_failed`: `shown_failed` when the baseline was set.
+    pub failed: i32,
+}
+
+impl From<MemoryBaseline> for MemoryUsage {
+    /// The baseline as counters, `done` 0.
+    fn from(baseline: MemoryBaseline) -> Self {
+        Self {
+            shown: baseline.shown,
+            done: 0,
+            failed: baseline.failed,
+        }
+    }
 }
 
 /// Why and since when an entry is doubted (MOD-166 D2).
@@ -955,8 +977,8 @@ mod tests {
         assert_eq!(normalise_pin_path(&at_cap), Some(at_cap.clone()));
     }
 
-    /// MOD-166 D2: an empty or absolute path, a backslash, a `..` or empty segment, a NUL and more
-    /// than 512 bytes are refused.
+    /// MOD-166 D2: an empty or absolute path, a backslash, a `.`, `..` or empty segment, a NUL
+    /// and more than 512 bytes are refused.
     #[test]
     fn normalise_pin_path_refuses_what_is_not_a_repo_path() {
         for raw in [
@@ -973,6 +995,11 @@ mod tests {
             "src//lib.rs",
             "src/",
             "a\0b",
+            ".",
+            "./.",
+            "src/./lib.rs",
+            "src/.",
+            "./src/./lib.rs",
         ] {
             assert_eq!(normalise_pin_path(raw), None, "{raw:?}");
         }
@@ -1026,7 +1053,10 @@ mod tests {
                 suspect: None,
                 pin: None,
                 stamps: Vec::new(),
-                baseline: MemoryUsage::default(),
+                baseline: MemoryBaseline {
+                    shown: 0,
+                    failed: 0
+                },
             }
         );
     }

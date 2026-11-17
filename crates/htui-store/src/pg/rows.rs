@@ -33,13 +33,13 @@ use chrono::{DateTime, Utc};
 use htui_core::model::{
     Activation, AgentId, Binding, BindingKey, BindingKind, BindingLevel, BindingRef, BoxId,
     CommandId, EnvPreset, EnvPresetId, EnvValue, GateOutcome, ItemId, ItemKindId, LinkNode,
-    McpServer, McpServerId, McpTransport, MemoryEntry, MemoryEntryId, MemoryEvidence,
-    MemoryFreshness, MemoryKind, MemoryPin, MemorySource, MemoryState, MemorySuspicion,
-    MemoryUsage, ParseEnumError, Persona, PersonaId, PersonaPermission, PersonaTools, PhaseId,
-    ProjectId, RepoId, RequirementStamp, RunId, RunKind, RunLanding, RunMode, RunProvenance,
-    RunStatus, RunStepSummary, RunSummary, SkillBindingId, SkillId, Status, StepId, StepOpening,
-    StepStatus, SuspectReason, TargetId, TargetSource, UpstreamEntry, UserId, VerifyOutcome,
-    WorkspaceId,
+    McpServer, McpServerId, McpTransport, MemoryBaseline, MemoryEntry, MemoryEntryId,
+    MemoryEvidence, MemoryFreshness, MemoryKind, MemoryPin, MemorySource, MemoryState,
+    MemorySuspicion, MemoryUsage, ParseEnumError, Persona, PersonaId, PersonaPermission,
+    PersonaTools, PhaseId, ProjectId, RepoId, RequirementStamp, RunId, RunKind, RunLanding,
+    RunMode, RunProvenance, RunStatus, RunStepSummary, RunSummary, SkillBindingId, SkillId, Status,
+    StepId, StepOpening, StepStatus, SuspectReason, TargetId, TargetSource, UpstreamEntry, UserId,
+    VerifyOutcome, WorkspaceId,
 };
 use serde_json::Value;
 use sqlx::types::Json;
@@ -814,9 +814,8 @@ impl From<MemoryEntryRow> for MemoryEntry {
                         box_id: row.pin_box_id,
                     }),
                 stamps: row.requirement_stamps.0,
-                baseline: MemoryUsage {
+                baseline: MemoryBaseline {
                     shown: row.baseline_shown,
-                    done: 0,
                     failed: row.baseline_failed,
                 },
             },
