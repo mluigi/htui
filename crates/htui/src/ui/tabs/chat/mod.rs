@@ -183,8 +183,8 @@ pub struct PromotedHeader {
 /// untouched and comes back exactly as it was when `Esc` closes this.
 ///
 /// Since MOD-43 M2 (P10) a step another box is still running is **followed**: the store worker
-/// sends its new rows as [`StoreReply::StepTail`] frames, unasked, and [`ReplayState::merge`]
-/// folds them in. Following changes what the replay draws, never what it can send.
+/// sends its new rows as [`StoreReply::StepTail`] frames, unasked, and the replay merges them in
+/// `seq` order. Following changes what the replay draws, never what it can send.
 #[derive(Debug)]
 pub struct ReplayState {
     /// The step whose log is on screen.
