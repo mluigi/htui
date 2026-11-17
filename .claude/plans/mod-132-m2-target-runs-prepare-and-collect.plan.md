@@ -3,7 +3,18 @@
 **Source PRD**: `.claude/prds/mod-132-target-prepare-and-collect.prd.md`
 **Selected Milestone**: 2 — Target runs prepare and wait to be collected
 **Complexity**: Large
-**Status**: in progress
+**Status**: complete (`828fbf88`..`5514e3d1`, 2026-11-17).
+- The lane (T1–T6) is `828fbf88`..`23ce0e72`. It includes the T3 verifier's repair, `543504fa` and `fa5e30c2`:
+  - a driven run's integration records count only its collect row's commits;
+  - a collect that died before the run ended is finished on the next walk.
+- The review fix round R1 (F1–F7) is `0806d63c`..`5514e3d1`.
+- Deviations from this text:
+  - all six `run_collect` methods are on `WorkerStore` too;
+  - `run_collect.repo_id` is `DEFERRABLE INITIALLY DEFERRED`;
+  - the `ChannelTargets` run root is a required argument;
+  - a driven run lands only its collected tip, and its walk ensures no run branch on this box;
+  - `pending_collects` also lists a parked run whose every repo is home;
+  - an own clone refused `SeededOther` under `htui-runs/` is adopted at its marker's base.
 **Routing**: PRD path (C2, C3 and C4 fired), ultracode for implement (C4, at least 3 criteria). The run is
 `/handoff-run MOD-132` in the `hr/MOD-132` sandbox. It is one serial lane of six tasks through `scripts/task-lane.js`,
 since every task after T1 builds on an earlier one and T3 to T5 all edit `engine.rs`. There is no `code-architect`:

@@ -449,8 +449,21 @@ items it follows are done.
   `target::collect` (bundle into a capped quarantine, header, `bundle verify`, `index-pack --strict` into a quarantine
   object dir, commit and connectivity checks, consent bound to tip, local tip and path list, compare-and-swap). git
   2.43 skips fsck on a bundle fetch, hence `index-pack --strict`. Host-executing paths widened to nested tool files
-  (maintainer 2026-11-16). No engine, store or TUI change. M2 (stage rows, waiting at collect) and M3 (surfaces,
-  MOD-44/131/117 notes) remain.
+  (maintainer 2026-11-16). No engine, store or TUI change.
+  **Phase M2 landed (`828fbf88`..`5514e3d1`, 2026-11-17, on `hr/MOD-132`):** plan
+  `.claude/plans/mod-132-m2-target-runs-prepare-and-collect.plan.md`. A driven run (`Run::is_driven`) writes a
+  `prepare` stage row at -2, seeding each repo's clone through the `TargetOps` seam (`ChannelTargets` over a
+  `TargetChannel`) and registering it as the target box's checkout; after its last node it parks at a `collect` row
+  at -1. The store-backed verb `Command::Collect` writes the request to `run_collect` (migration `0043`), and the
+  driving box's poll collects each repo: `collected`, `nothing`, `needs_consent` (bound to tip, local tip and paths)
+  or `refused` with its sentence. The run ends `done` only when every repo is home, and integration lands only the
+  collected tip (`LandRequest.source_branch` for `push`). PRD D6 (maintainer 2026-11-16): a driven run's agent steps
+  still work on this box; step worktrees in a clone move to MOD-44/131. `RUNNABLE_KINDS` is unchanged, production
+  passes `targets: None`, and there is no TUI change; until M3 a parked collect row reads as `gate` in Waiting.
+  Sandbox gate 9,671/9,672: the one failure is the known `cache::the_spawned_refresher_passes_and_follows_the_scope`
+  load flake. Owed on the host: `scripts/hr collect MOD-132`, the merged-tree Postgres gate and the Windows build.
+  M3 remains: the run-graph stage names, the Waiting collect row with its keys and confirmation, and the
+  MOD-44/131/117 notes (with D6).
 - [ ] **MOD-134 - Forge adapter and push/forge credentials** (from ANA-34, `docs/ANA-34.md` §7.4,
   §7.5). `R-ORCH-14`, `R-BOX-4`, `R-STO-1`, `R-SEC-2`, `R-SEC-3`, `R-SEC-4`. A forge adapter with four
   verbs (push a branch, open or update a PR, set auto-merge, read PR state); OneDev REST first
