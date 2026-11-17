@@ -30,6 +30,7 @@ use htui_core::model::{
 };
 use htui_core::model::{CollectConsent, CollectSettle, NewRunCollect, RequestCollect, RunCollect};
 use htui_core::model::{Integration, LandOutcome, TargetBinding, TargetId};
+use htui_core::model::{ItemFilter, ReadReach};
 use htui_core::store::{ParkOutcome, ReadStore, Result, StepFence, StoreError, WriteStore};
 use serde_json::Value;
 use uuid::Uuid;
@@ -121,6 +122,9 @@ impl htui_core::store::RelayStore for PgStore {
 }
 
 impl htui_core::store::WorkerStore for PgStore {
+    async fn items(&self, scope: &Scope, filter: &ItemFilter) -> Result<Vec<ItemSummary>> {
+        ReadStore::items(self, scope, filter).await
+    }
     async fn item(&self, id: ItemId) -> Result<Option<Item>> {
         ReadStore::item(self, id).await
     }
@@ -630,6 +634,16 @@ impl htui_core::store::WorkerStore for PgStore {
     ) -> Result<(htui_core::model::Skill, htui_core::model::SkillVersion)> {
         WriteStore::create_skill(self, new).await
     }
+    async fn read_reach(
+        &self,
+        home: ProjectId,
+        workspace: Option<WorkspaceId>,
+    ) -> Result<ReadReach> {
+        PgStore::read_reach(self, home, workspace).await
+    }
+    async fn item_text_matches(&self, projects: &[ProjectId], needle: &str) -> Result<Vec<ItemId>> {
+        PgStore::item_text_matches(self, projects, needle).await
+    }
 }
 
 impl htui_core::store::RecorderStore for Writer {
@@ -802,6 +816,9 @@ impl htui_core::store::RelayStore for Writer {
 }
 
 impl htui_core::store::WorkerStore for Writer {
+    async fn items(&self, scope: &Scope, filter: &ItemFilter) -> Result<Vec<ItemSummary>> {
+        ReadStore::items(self, scope, filter).await
+    }
     async fn item(&self, id: ItemId) -> Result<Option<Item>> {
         ReadStore::item(self, id).await
     }
@@ -1292,6 +1309,30 @@ impl htui_core::store::WorkerStore for Writer {
         new: htui_core::model::NewSkill,
     ) -> Result<(htui_core::model::Skill, htui_core::model::SkillVersion)> {
         WriteStore::create_skill(self, new).await
+    }
+    async fn read_reach(
+        &self,
+        home: ProjectId,
+        workspace: Option<WorkspaceId>,
+    ) -> Result<ReadReach> {
+        match self {
+            Self::Memory(store) => {
+                htui_core::store::WorkerStore::read_reach(store, home, workspace).await
+            }
+            Self::Online(pg) => {
+                htui_core::store::WorkerStore::read_reach(pg, home, workspace).await
+            }
+        }
+    }
+    async fn item_text_matches(&self, projects: &[ProjectId], needle: &str) -> Result<Vec<ItemId>> {
+        match self {
+            Self::Memory(store) => {
+                htui_core::store::WorkerStore::item_text_matches(store, projects, needle).await
+            }
+            Self::Online(pg) => {
+                htui_core::store::WorkerStore::item_text_matches(pg, projects, needle).await
+            }
+        }
     }
 }
 

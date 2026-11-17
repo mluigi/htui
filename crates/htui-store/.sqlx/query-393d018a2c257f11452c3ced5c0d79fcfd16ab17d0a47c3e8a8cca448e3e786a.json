@@ -1,0 +1,29 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            SELECT i.id AS \"id: ItemId\"\n              FROM item i\n             WHERE i.project_id = ANY($1)\n               AND (position(lower($2::text) in lower(i.key)) > 0\n                 OR position(lower($2::text) in lower(i.title)) > 0\n                 OR position(lower($2::text) in lower(i.body)) > 0)\n            ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id: ItemId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "item",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "UuidArray",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "393d018a2c257f11452c3ced5c0d79fcfd16ab17d0a47c3e8a8cca448e3e786a"
+}

@@ -306,6 +306,27 @@ async fn pg_store_index_changes_conformance() {
     }
 }
 
+/// MOD-112 M1's workspace read suite (`WORKSPACE_READ_CASES`, plan D2-D5) run against
+/// `PgStore`, one database per case: every case writes.
+#[tokio::test]
+async fn pg_store_workspace_read_conformance() {
+    use htui_core::store::conformance;
+
+    assert_eq!(
+        conformance::WORKSPACE_READ_CASES.len(),
+        6,
+        "MOD-112 M1's six workspace-read cases, as `mem_store.rs` pins them"
+    );
+    for name in conformance::WORKSPACE_READ_CASES {
+        let Some(db) = Box::pin(common::demo_db()).await else {
+            return; // `common` printed the skip line already (plan D13).
+        };
+        println!("workspace read case {name}");
+        conformance::run_workspace_read_case(name, &db.store).await;
+        db.drop_db().await;
+    }
+}
+
 /// MOD-159 M1 plan D3 (review R1): eight takes of one collection at once, by distinct owners on
 /// one shared box or boxes of their own, have exactly one winner, on a collection with no row
 /// (the `INSERT ... ON CONFLICT` race) and on one lapsed under another owner (the `UPDATE` race,

@@ -13,6 +13,7 @@ mod read;
 mod relay;
 mod rows;
 mod worker_log;
+mod workspace_reads;
 mod write;
 
 use std::str::FromStr as _;
