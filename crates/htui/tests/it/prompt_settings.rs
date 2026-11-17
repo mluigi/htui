@@ -102,7 +102,7 @@ async fn demo_settings(backend: &Backend) -> SettingsSnapshot {
 fn app_token(snapshot: &SettingsSnapshot, key: SettingKey) -> DateTime<Utc> {
     snapshot
         .app_entry(key)
-        .expect("the snapshot carries all fourteen keys")
+        .expect("the snapshot carries all fifteen keys")
         .updated_at
         .expect("an applied write leaves the row a token")
 }
@@ -151,22 +151,24 @@ fn prompt_settings_names_are_stable() {
     assert_eq!(unique.len(), REQUEST_NAMES.len(), "three distinct names");
 }
 
-/// The shape of one read (D3/D4): fourteen `App` entries in `SettingKey::app_keys` order (`0002`'s
-/// ten plus MOD-163's `memory_capture`, MOD-141's `compete_fan_out`, MOD-164's `light_model` and
-/// MOD-122's `log_retention_days`; the test keeps the name it was given at eleven), all empty on a fresh `MemStore` (F-7), the
+/// The shape of one read (D3/D4): fifteen `App` entries in `SettingKey::app_keys` order (`0002`'s
+/// ten plus MOD-163's `memory_capture`, MOD-141's `compete_fan_out`, MOD-164's `light_model`,
+/// MOD-122's `log_retention_days` and MOD-166's `memory_suspect_retire_days`; the test keeps the
+/// name it was given at eleven), all empty on a fresh `MemStore` (F-7), the
 /// agent registry the `light_model` row cycles through (MOD-164 D7), and one project
 /// entry per scope project carrying exactly the keys the `Project` rung accepts, in
 /// [`project_keys`] order — `allow_env_files` first (MOD-89 D4), then `box_hostname` (MOD-33
-/// D276), then `integrate` (MOD-133 M2 E7), then `memory_capture` (MOD-163 D19).
+/// D276), then `integrate` (MOD-133 M2 E7), then `memory_capture` (MOD-163 D19), then
+/// `memory_suspect_retire_days` (MOD-166 M1 D9).
 ///
-/// The demo project's own blob already holds `token_budget`, so the fifth project value is a
+/// The demo project's own blob already holds `token_budget`, so the seventh project value is a
 /// stored number rather than `None` — which is what makes the `project_key` mapping of D2
 /// observable from the first read.
 #[tokio::test]
 async fn the_demo_snapshot_has_eleven_app_entries_and_five_keys_per_project() {
     let snapshot = demo_settings(&demo()).await;
 
-    assert_eq!(snapshot.app.len(), 14);
+    assert_eq!(snapshot.app.len(), 15);
     let names: Vec<&str> = snapshot
         .agents
         .iter()
@@ -197,14 +199,15 @@ async fn the_demo_snapshot_has_eleven_app_entries_and_five_keys_per_project() {
             SettingKey::BoxHostname,
             SettingKey::Integrate,
             SettingKey::MemoryCapture,
+            SettingKey::MemorySuspectRetireDays,
             SettingKey::UpstreamHops,
             SettingKey::TokenBudget
         ]
     );
-    for value in &project.values[0..=4] {
+    for value in &project.values[0..=5] {
         assert_eq!(value.value, None, "`{:?}` holds nothing", value.key);
     }
-    assert_eq!(project.values[5].value, Some(json!(120_000)));
+    assert_eq!(project.values[6].value, Some(json!(120_000)));
     assert!(
         !project.has_remote,
         "the demo holds no repo, so no remote (MOD-133 M2 E9)"
@@ -288,7 +291,7 @@ async fn set_setting_on_app_with_no_row_applies_then_the_old_token_is_stale() {
     let applied = settings(serve(&backend, &set_budget(None)).await);
     let entry = applied
         .app_entry(SettingKey::TokenBudget)
-        .expect("the snapshot carries all fourteen keys");
+        .expect("the snapshot carries all fifteen keys");
     assert_eq!(entry.value, Some(json!(5_000)));
     let first = app_token(&applied, SettingKey::TokenBudget);
 
@@ -337,7 +340,7 @@ async fn clear_setting_on_app_returns_the_entry_to_none() {
     );
     let entry = cleared
         .app_entry(SettingKey::MaxSkillTokens)
-        .expect("the snapshot carries all fourteen keys");
+        .expect("the snapshot carries all fifteen keys");
     assert_eq!(entry.value, None);
     assert_eq!(entry.updated_at, None);
     assert!(cleared.app_map().is_empty());
@@ -346,7 +349,7 @@ async fn clear_setting_on_app_returns_the_entry_to_none() {
     assert_eq!(
         reset
             .app_entry(SettingKey::MaxSkillTokens)
-            .expect("the snapshot carries all fourteen keys")
+            .expect("the snapshot carries all fifteen keys")
             .value,
         Some(json!(4_000)),
         "the rung is writable again with `expected: None`"
@@ -437,8 +440,8 @@ async fn set_setting_on_project_stores_under_the_project_key_and_keeps_foreign_k
     assert_eq!(blob.get("keep_raw_events"), Some(&json!(false)));
     assert_eq!(blob.get("token_budget"), Some(&json!(120_000)));
 
-    assert_eq!(entry.values[4].key, SettingKey::UpstreamHops);
-    assert_eq!(entry.values[4].value, Some(json!(2)));
+    assert_eq!(entry.values[5].key, SettingKey::UpstreamHops);
+    assert_eq!(entry.values[5].value, Some(json!(2)));
     assert_ne!(
         entry.project.updated_at, token,
         "the project's own token is what a project-rung write moves"
@@ -693,26 +696,26 @@ async fn a_migrated_postgres_presents_ten_seeded_app_rows_and_an_unseeded_memory
         .await
         .expect("one read of the migrated scope");
 
-    assert_eq!(snapshot.app.len(), 14);
+    assert_eq!(snapshot.app.len(), 15);
     let capture = snapshot
         .app_entry(SettingKey::MemoryCapture)
-        .expect("the snapshot carries all fourteen keys");
+        .expect("the snapshot carries all fifteen keys");
     assert_eq!(capture.value, None, "0002 seeds no `memory_capture` row");
     assert_eq!(capture.updated_at, None, "so a set passes `expected: None`");
     let compete = snapshot
         .app_entry(SettingKey::CompeteFanOut)
-        .expect("the snapshot carries all fourteen keys");
+        .expect("the snapshot carries all fifteen keys");
     assert_eq!(compete.value, None, "0002 seeds no `compete_fan_out` row");
     assert_eq!(compete.updated_at, None, "so a set passes `expected: None`");
     let light = snapshot
         .app_entry(SettingKey::LightModel)
-        .expect("the snapshot carries all fourteen keys");
+        .expect("the snapshot carries all fifteen keys");
     assert_eq!(light.value, None, "0002 seeds no `light_model` row");
     assert_eq!(light.updated_at, None, "so a set passes `expected: None`");
     assert!(!snapshot.agents.is_empty(), "the seeded agents come along");
     let retention = snapshot
         .app_entry(SettingKey::LogRetentionDays)
-        .expect("the snapshot carries all fourteen keys");
+        .expect("the snapshot carries all fifteen keys");
     assert_eq!(
         retention.value, None,
         "0002 seeds no `log_retention_days` row"
@@ -721,11 +724,20 @@ async fn a_migrated_postgres_presents_ten_seeded_app_rows_and_an_unseeded_memory
         retention.updated_at, None,
         "so a set passes `expected: None`"
     );
+    let suspect = snapshot
+        .app_entry(SettingKey::MemorySuspectRetireDays)
+        .expect("the snapshot carries all fifteen keys");
+    assert_eq!(
+        suspect.value, None,
+        "0002 seeds no `memory_suspect_retire_days` row"
+    );
+    assert_eq!(suspect.updated_at, None, "so a set passes `expected: None`");
     let unseeded = [
         SettingKey::MemoryCapture,
         SettingKey::CompeteFanOut,
         SettingKey::LightModel,
         SettingKey::LogRetentionDays,
+        SettingKey::MemorySuspectRetireDays,
     ];
     for entry in snapshot
         .app
@@ -860,15 +872,15 @@ fn project_token(snapshot: &SettingsSnapshot) -> DateTime<Utc> {
     snapshot.projects[0].project.updated_at
 }
 
-/// Which row of the tree one `App` key is: the `app` header is row 0 and the fourteen keys follow in
+/// Which row of the tree one `App` key is: the `app` header is row 0 and the fifteen keys follow in
 /// `SettingKey::app_keys` order (D9).
 fn app_row(key: SettingKey) -> usize {
     1 + SettingKey::app_keys()
         .position(|candidate| candidate == key)
-        .expect("one of the fourteen")
+        .expect("one of the fifteen")
 }
 
-/// Which row of the tree one `Project`-rung key of the scope's single project is: the fourteen `App`
+/// Which row of the tree one `Project`-rung key of the scope's single project is: the fifteen `App`
 /// rows and their header, then the `project` header.
 fn project_row(key: SettingKey) -> usize {
     SettingKey::app_keys().count()
@@ -955,12 +967,13 @@ fn shell_error_text(harness: &mut Harness) -> Vec<String> {
 }
 
 /// One frame's lines with the Settings block's border stripped, so a `Harness` frame and a
-/// `SectionBench` frame read the same.
+/// `SectionBench` frame read the same. The right border is `│`, or the scroll bar's `┃` on a row
+/// it covers once the tree is taller than the pane.
 fn body(frame: &str) -> Vec<&str> {
     frame
         .lines()
         .map(|line| line.strip_prefix('\u{2502}').unwrap_or(line))
-        .map(|line| line.strip_suffix('\u{2502}').unwrap_or(line))
+        .map(|line| line.strip_suffix(['\u{2502}', '\u{2503}']).unwrap_or(line))
         .collect()
 }
 
@@ -1049,7 +1062,7 @@ fn row_of(frame: &str, key: SettingKey, nth: usize) -> &str {
         .unwrap_or_else(|| panic!("no row {nth} for `{key}`: {frame}"))
 }
 
-/// The demo world as the section draws it (D9): the `app` group with the fourteen registry keys, then
+/// The demo world as the section draws it (D9): the `app` group with the fifteen registry keys, then
 /// one group per project of the scope with the keys the `Project` rung accepts.
 ///
 /// The demo project's blob already holds `token_budget` (`fixtures.rs:644-648`), so that row reads
@@ -1140,7 +1153,7 @@ async fn the_demo_snapshot_renders_the_tree() {
 }
 
 /// A scope with no project is the `app` group alone: there is no rung below it to list, and the
-/// fourteen `App` rows are never empty.
+/// fifteen `App` rows are never empty.
 #[tokio::test]
 async fn no_workspace_lists_the_app_group_alone() {
     let mut harness = prompt_over(MemStore::new()).await;
@@ -1204,7 +1217,7 @@ async fn offline_is_unavailable_with_the_worker_sentence() {
     insta::assert_snapshot!("offline", frame);
 }
 
-/// D9: a key is listed on a rung only when its spec admits it. The `App` group is the fourteen of
+/// D9: a key is listed on a rung only when its spec admits it. The `App` group is the fifteen of
 /// `SettingKey::app_keys`; a project group is `project_keys()` and nothing else.
 #[tokio::test]
 async fn no_key_is_listed_on_a_rung_its_spec_refuses() {
@@ -1215,7 +1228,7 @@ async fn no_key_is_listed_on_a_rung_its_spec_refuses() {
     assert_eq!(
         rows.len(),
         SettingKey::app_keys().count() + project_keys().count(),
-        "fourteen app rows and one group of project rows: {frame}"
+        "fifteen app rows and one group of project rows: {frame}"
     );
 
     let project_rows = &rows[SettingKey::app_keys().count()..];
@@ -1431,7 +1444,7 @@ async fn memory_capture_is_listed_and_set_on_both_rungs() {
     .await;
     assert_eq!(
         off.app_entry(SettingKey::MemoryCapture)
-            .expect("the snapshot carries all fourteen keys")
+            .expect("the snapshot carries all fifteen keys")
             .value,
         Some(json!(false))
     );
@@ -1492,7 +1505,7 @@ async fn compete_fan_out_is_listed_on_the_app_rung_only_and_set_there() {
     .await;
     assert_eq!(
         on.app_entry(SettingKey::CompeteFanOut)
-            .expect("the snapshot carries all fourteen keys")
+            .expect("the snapshot carries all fifteen keys")
             .value,
         Some(json!(true))
     );
@@ -1575,7 +1588,7 @@ async fn log_retention_days_is_listed_on_the_app_rung_only_and_set_there() {
     let kept = applied(&backend, set_app(key, json!(30), None)).await;
     assert_eq!(
         kept.app_entry(key)
-            .expect("the snapshot carries all fourteen keys")
+            .expect("the snapshot carries all fifteen keys")
             .value,
         Some(json!(30))
     );
@@ -1619,6 +1632,110 @@ async fn log_retention_days_is_listed_on_the_app_rung_only_and_set_there() {
     }
 }
 
+/// MOD-166 M1 D9 (T4): `memory_suspect_retire_days` is listed on both rungs with its help and
+/// reads `14 (default)` until a rung holds a value. `e` sets it on the `App` rung as a JSON number
+/// with `expected: None` (0002 seeds no row); the App row then answers for the project too, a
+/// project value beats it on the project row, and the seam refuses a day count outside `1..=365`.
+#[tokio::test]
+async fn memory_suspect_retire_days_is_listed_on_both_rungs_and_the_project_beats_the_app() {
+    let key = SettingKey::MemorySuspectRetireDays;
+    let backend = demo();
+    let (bench, mut section, _) = bench_with(&backend).await;
+    move_to(&bench, &mut section, app_row(key));
+
+    let frame = bench.render_section(&section, 100);
+    for nth in [0, 1] {
+        assert!(
+            row_of(&frame, key, nth).contains("unset | 14 (default)"),
+            "row {nth} reads fourteen days until a rung says otherwise: {frame}"
+        );
+    }
+    let help = flat(&frame);
+    assert!(
+        help.contains("Days a suspect memory entry waits before the freshness sweep retires it"),
+        "the row's help: {frame}"
+    );
+    assert!(help.contains("range 1..=365 days"), "{frame}");
+    assert!(help.contains("rungs app|project"), "{frame}");
+    assert!(project_keys().any(|candidate| candidate == key));
+
+    bench.key(&mut section, "e");
+    type_at(&bench, &mut section, "30");
+    bench.key(&mut section, "enter");
+
+    let asked = bench.drained();
+    let [
+        Action::Store(StoreRequest::SetSetting {
+            scope,
+            rung,
+            key: written,
+            value,
+            expected,
+        }),
+    ] = asked.as_slice()
+    else {
+        panic!("`Enter` writes once: {asked:?}");
+    };
+    assert_eq!(*scope, bench_scope().await, "every write carries the scope");
+    assert_eq!(*rung, SettingRung::App);
+    assert_eq!(*written, key);
+    assert_eq!(*value, json!(30), "a JSON number");
+    assert_eq!(
+        *expected, None,
+        "no `app_setting` row: `expected: None` is the token"
+    );
+
+    let thirty = applied(&backend, set_app(key, json!(30), None)).await;
+    let (bench, section) = bench_from(&thirty).await;
+    let frame = bench.render_section(&section, 100);
+    let app_setting = label::setting_source(BudgetSource::AppSetting);
+    assert!(
+        row_of(&frame, key, 0).contains(&format!("30 | 30 ({app_setting})")),
+        "the re-read shows the App row: {frame}"
+    );
+    assert!(
+        row_of(&frame, key, 1).contains(&format!("unset | 30 ({app_setting})")),
+        "the project inherits it and names the App rung: {frame}"
+    );
+
+    let seven = applied(&backend, set_project(key, json!(7), project_token(&thirty))).await;
+    let (bench, section) = bench_from(&seven).await;
+    let frame = bench.render_section(&section, 100);
+    let project = label::setting_source(BudgetSource::Project);
+    assert!(
+        row_of(&frame, key, 0).contains(&format!("30 | 30 ({app_setting})")),
+        "the App row keeps its own value: {frame}"
+    );
+    assert!(
+        row_of(&frame, key, 1).contains(&format!("7 | 7 ({project})")),
+        "the project value beats the App row: {frame}"
+    );
+
+    for (days, sentence) in [
+        (
+            json!(0),
+            "`memory_suspect_retire_days` = 0 is outside 1..=365 days",
+        ),
+        (
+            json!(366),
+            "`memory_suspect_retire_days` = 366 is outside 1..=365 days",
+        ),
+    ] {
+        let (request, message) = refusal(
+            serve(
+                &backend,
+                &set_project(key, days.clone(), project_token(&seven)),
+            )
+            .await,
+        );
+        assert_eq!(request, "set_setting");
+        assert!(
+            message.contains(sentence),
+            "{days} is refused with the validator's sentence: {message}"
+        );
+    }
+}
+
 /// The `light_model` value naming `agent` and `model` (MOD-164 D7's shape).
 fn light(agent: AgentId, model: &str) -> Value {
     json!({ "agent_id": agent.to_string(), "model": model })
@@ -1653,7 +1770,7 @@ fn with_light(
         .app
         .iter_mut()
         .find(|entry| entry.key == SettingKey::LightModel)
-        .expect("the snapshot carries all fourteen keys");
+        .expect("the snapshot carries all fifteen keys");
     entry.value = held;
     entry.updated_at = at;
     next
@@ -1853,7 +1970,7 @@ async fn not_set_clears_the_row() {
     let cleared = applied(&backend, request.clone()).await;
     let entry = cleared
         .app_entry(SettingKey::LightModel)
-        .expect("the snapshot carries all fourteen keys");
+        .expect("the snapshot carries all fifteen keys");
     assert_eq!(entry.value, None, "the row is gone");
     assert_eq!(entry.updated_at, None);
     assert_eq!(resolve_light_model(&cleared.app_map()), None);
@@ -3180,13 +3297,13 @@ async fn the_section_scrolls_its_cursor_and_help_into_view() {
 /// MOD-81: the section at 80 columns, through the shell. The value rows fit the pane instead of
 /// being cut at its right edge, so every row ends with its unit.
 ///
-/// 26 rows rather than 24 since MOD-122's `log_retention_days` (M3 T7) and MOD-133's project
-/// `integrate` (M2 E7): the case is about the width, and the whole demo tree has to be on screen
-/// for the row count below to hold.
+/// 28 rows rather than 24 since MOD-122's `log_retention_days` (M3 T7), MOD-133's project
+/// `integrate` (M2 E7) and MOD-166's `memory_suspect_retire_days` on both rungs (M1 D9): the case
+/// is about the width, and the whole demo tree has to be on screen for the row count below to hold.
 #[tokio::test]
 async fn the_section_at_80_columns() {
     let mut harness = Harness::over(MemStore::demo())
-        .size(80, 26)
+        .size(80, 28)
         .with_tab(Box::new(SettingsTab::with_sections(vec![
             Box::new(AgentsSection::new()),
             Box::new(HierarchySection::new()),

@@ -14,6 +14,7 @@ expression: frame
    log_retention_days             unset | 14 (default) days
    max_skill_tokens               unset | 20000 (default) tokens
    memory_capture                 unset | on (default) on/off
+   memory_suspect_retire_days     unset | 14 (default) days
 ▌  prompt_reserve_fraction        0.1
                                   now 0.1 | 10% (0.1) (app setting) fraction · Share of the budget
                                   held back for the answer, 0.0 to 0.5 · range 0–50% (0..=5000 bp) ·
@@ -25,5 +26,6 @@ expression: frame
    box_hostname                   unset | on (default) on/off
    integrate                      local (default)
    memory_capture                 unset | on (default) on/off
+   memory_suspect_retire_days     unset | 14 (default) days
    prompt_upstream_hops           unset | 2 (default) hops
    token_budget                   120000 | 120000 (project) tokens

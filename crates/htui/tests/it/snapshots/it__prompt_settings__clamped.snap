@@ -17,6 +17,7 @@ expression: frame
    log_retention_days             unset | 14 (default) days
    max_skill_tokens               unset | 20000 (default) tokens
    memory_capture                 unset | on (default) on/off
+   memory_suspect_retire_days     unset | 14 (default) days
    prompt_reserve_fraction        unset | 10% (0.1) (default) fraction
    prompt_upstream_hops           unset | 2 (default) hops
    token_budget                   unset | 120000 (default) tokens
@@ -25,5 +26,6 @@ expression: frame
    box_hostname                   unset | on (default) on/off
    integrate                      local (default)
    memory_capture                 unset | on (default) on/off
+   memory_suspect_retire_days     unset | 14 (default) days
    prompt_upstream_hops           unset | 2 (default) hops
    token_budget                   120000 | 120000 (project) tokens
