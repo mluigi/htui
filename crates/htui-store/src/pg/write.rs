@@ -2829,9 +2829,11 @@ fn skill_insert_refused(err: sqlx::Error, new: &NewSkill) -> StoreError {
     }
 }
 
-/// MOD-127 M2 R1: a skill and an `mcp_server` never share an id, because a `toolbox_binding` row
-/// holds either one in `ref_id` and the binding reads (`Binding.skill_id`) tell the kinds apart
-/// only by lookup. No constraint spans the two tables, so each create takes this transaction-scoped
+/// MOD-127 M2 R1: a skill and an `mcp_server` never share an id: `create_skill` and
+/// `create_mcp_server` refuse an id the other kind holds. The rule dates from M2, when a binding
+/// read told the two kinds apart by lookup; since M3 D1 every `toolbox_binding` row carries its
+/// `kind`, so reads no longer need it, but the refusal stands (commands and env presets take no
+/// part in it). No constraint spans the two tables, so each create takes this transaction-scoped
 /// lock on the id (the same key on both sides) and then reads the other table: two creates of one
 /// id in two kinds serialise, and the second sees the first.
 async fn lock_shared_id(conn: &mut PgConnection, id: Uuid) -> Result<()> {

@@ -10015,8 +10015,9 @@ where
             // winning (`model::skill::resolve`); the assembler's `select` decides which render and
             // records every candidate in `trim_record.skill_choices`.
             skills,
-            // MOD-127 M3 D9: the run's frozen commands are not passed here yet; none renders as
-            // before.
+            // MOD-127 M3 D9: empty here because this builder is also the handoff's, and a handoff
+            // places no `{{commands}}`; `assemble_prompt` fills the phase's frozen commands for a
+            // phase prompt.
             commands: Vec::new(),
             // The pass runs in `assemble_prompt` (`Self::with_excerpts`, MOD-7 milestone 4 D125),
             // not here: this builder is also the promote/handoff path's, and a handoff never reads

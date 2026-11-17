@@ -1230,9 +1230,10 @@ fn scrubbed_inputs(
         mask(scrubber, &mut skill.body, &skills_name)?;
     }
 
-    // MOD-127 M3 D9: names and bodies, as skills' are, when the body places the section: a
-    // command the model never sees must not refuse a prompt (the hostname's rule, D269). The
-    // record's names are scrubbed again, whole, by `TrimRecord::to_value`.
+    // MOD-127 M3 D9: when the body places the section, every command's name and body is scrubbed,
+    // as skills' are, `off` ones included, so an unmaskable `off` body still refuses the prompt.
+    // A body that places no `{{commands}}` shows none, so none can refuse it. The record's names
+    // are scrubbed again, whole, by `TrimRecord::to_value`.
     if parsed.used.contains(&Placeholder::Commands) {
         let commands_name = SectionName::Commands.render();
         for command in &mut spec.commands {
