@@ -4,7 +4,9 @@
 >
 > **Requirements addressed:** `R-LATER-7`, `R-ID-4`, `R-ID-6`.
 >
-> **Status (2026-09-14): concluded.**
+> **Status (2026-09-14): concluded. Superseded by ANA-39 (2026-11-17, `docs/ANA-39.md`):** its §2 and §4 tool
+> descriptions are partly wrong (Headroom compresses LLM traffic and analyses no C++ headers); `docs/ANA-39.md`
+> §2.6 lists the corrections.
 
 ---
 

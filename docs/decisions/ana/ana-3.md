@@ -6,6 +6,9 @@ Concluded the design for integrating external context tools (Headroom, Serena, G
 
 Design is documented in `docs/ANA-3.md`.
 
+**Superseded by ANA-39 (2026-11-17, `docs/decisions/ana/ana-39.md`):** one mandatory reader (Gortex) replaces the four
+optional providers; `docs/ANA-39.md` §2.6 corrects this analysis's tool descriptions.
+
 ## What was decided
 
 1. **Provider Impls:** Defined the execution parameters for Headroom, Serena, Graphify, and structural diff, translating their outputs into `ExcerptCandidate`s.

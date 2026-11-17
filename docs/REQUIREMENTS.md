@@ -104,6 +104,11 @@ withdrawn).
 amended 2026-11-14 by maintainer decision on ANA-42 (`docs/ANA-42.md` §8 Q4,
 `docs/decisions/ana/ana-42.md`) — R-NF-2 amended in place (`dockerd` and `sshd` opt-in per execution
 target, merged into ANA-37's text; written by MOD-130).
+amended 2026-11-17 by maintainer decision on ANA-39 (`docs/ANA-39.md` §7.10, §8 Q9,
+`docs/decisions/ana/ana-39.md`) — R-LATER-7 amended in place (one mandatory reader, default Gortex;
+Serena and Graphify optional; Headroom a compression part, not a reader; a step waits for the person
+when the reader is missing), R-NF-2 amended in place (code-context daemons may outlive a session,
+never a system service unasked), R-AGT-10 amended in place (also installs the code-context tools).
 **Governed by:** `.claude/rules/workflow-docs.md`
 
 This file is the product requirements for `htui`. It sits above every `ANA-N` analysis and every
@@ -486,11 +491,11 @@ conflict. Their verdicts survive only where restated here.
   where it does not, the user is told that before the download, not after. Where the adapter is
   proprietary, its licence and account-type consequences are surfaced before `htui` fetches it on
   the user's behalf. Besides a row's direct source, `htui` installs, detects and updates agents
-  through the tool managers a box has — `mise`, `npm`/`volta`, `brew`, `winget`, `scoop` — preferring
-  the one the box already uses, then the row's direct source; it shows the installed version beside
-  the latest. Added by maintainer decision, 2026-09-09, reversing `docs/ANA-4.md` §4.6's
-  deferral of registry-driven installation; implemented as MOD-20; amended 2026-10-15 (tool
-  managers, updates).
+  and the Toolbox's code-context tools (R-LATER-7) through the tool managers a box has — `mise`,
+  `npm`/`volta`, `brew`, `winget`, `scoop` — preferring the one the box already uses, then the row's
+  direct source; it shows the installed version beside the latest. Added by maintainer decision,
+  2026-09-09, reversing `docs/ANA-4.md` §4.6's deferral of registry-driven installation; implemented
+  as MOD-20; amended 2026-10-15 (tool managers, updates) and 2026-11-17 (ANA-39, code-context tools).
 - **R-AGT-11 (must).** A global htui agent, present in every workspace, manages `htui` itself:
   settings, Toolbox entries (R-TUI-7), agent rows, execution targets (installing and logging in
   agents on a remote box, setting up a docker context, R-ORCH-15) and the component catalogue
@@ -880,10 +885,15 @@ and R-LATER-7 were promoted to must on 2026-10-15 and keep their IDs.
   MOD-41, 2026-09-29.
 - **R-LATER-5.** Team support (R-USR-3).
 - **R-LATER-6.** Additional agents beyond `claude`, `claude-cli` and `agy` via the registry (R-AGT-5).
-- **R-LATER-7 (must, promoted 2026-10-15).** Code-context tools (Gortex, Serena, Graphify, Headroom)
-  are mandatory in coding sessions and replace the agent's plain search and read tools there; they
-  also serve as excerpt providers for R-PRM-1. When one is missing on a box, `htui` installs it
-  (R-AGT-10's routes) or tells the user how. Design in ANA-39.
+- **R-LATER-7 (must, promoted 2026-10-15).** In coding sessions — sessions of a project whose type is
+  a coding type, over repos the reader indexes — a code-context **reader** (default Gortex; Serena may
+  serve instead) is mandatory: the agent's plain search tools are removed or denied there and its
+  plain reads are steered to the reader; a reader with an excerpt route (Gortex) also serves as an
+  excerpt provider for R-PRM-1. Serena and Graphify are optional parts; Headroom is an optional
+  context-compression part, not a reader. When the reader is missing or not ready, `htui` installs it
+  (R-AGT-10's routes) or tells the user how, and the step waits for the person; it never runs without
+  one unless the person says so for that step or project. Design in ANA-39; amended 2026-11-17
+  (ANA-39).
 - **R-LATER-8.** A web front end over the same Postgres (R-ID-2).
 - **R-LATER-9.** Multiplexer-like terminal panes: several agents, shells and editors side by side in
   `htui` (R-ID-2).
@@ -906,7 +916,8 @@ and R-LATER-7 were promoted to must on 2026-10-15 and keep their IDs.
   prompt or close-out waits on it. While no Qdrant is configured, agents are not offered the search tool
   (R-MCP-2). Every box and process uses that one Qdrant; none runs or names a Qdrant of its own, except
   a development or CI override (R-STO-1). Beyond Postgres, Qdrant and the agents, no required
-  dependency on any external daemon, except the code-context tools in coding sessions (R-LATER-7).
+  dependency on any external daemon, except the code-context tools in coding sessions (R-LATER-7;
+  their daemons may outlive a session; `htui` never installs one as a system service unasked).
   `dockerd` and `sshd` are opt-in per execution target (R-ORCH-15): only a docker or ssh target needs
   them, gated by the box probe's `docker` tag and a successful target probe; a project that never adds
   such a target needs neither. An error-reporting endpoint the user configures in Settings stays

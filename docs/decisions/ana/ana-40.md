@@ -51,3 +51,9 @@ workflow editor) stays as filed and now builds on this verdict.
 See `docs/ANA-40.md` §10: R-AGT-5, R-HIS-1 and R-SKL-3 text; ANA-39's design; whether per-run mod
 loading works under isolation (a spike inside MOD-129); whether the box probe extends past
 `kind:path` tools; web claims that were recalled, not fetched.
+
+## Amended by ANA-39 (2026-11-17)
+
+`docs/ANA-39.md` §7.1, §8 Q2, Q3 (`docs/decisions/ana/ana-39.md`): each tool is one bundle entry whose parts are
+its components; Gortex is the mandatory reader, default-on for coding projects; Serena and Graphify are optional and
+**off** by default (was default-on); Headroom is optional, MCP route only.
