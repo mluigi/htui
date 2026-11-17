@@ -652,6 +652,18 @@ pub enum StoreRequest {
         /// The plan the consent pane rendered, unchanged. Boxed for `InstallConfirm`'s reason.
         plan: Box<htui_agent::ToolPlan>,
     },
+    /// The latest version of every tool seed key (MOD-179 M2-D2).
+    ///
+    /// Served by the agent runtime **without** the install claim: it reads, and writes nothing
+    /// but the runtime's own cache. When every key has a fresh cache entry and `refresh` is
+    /// false it is answered at once; otherwise a task of the runtime reads the stale keys
+    /// concurrently and answers once. Either way the answer is one
+    /// [`StoreReply::ToolVersions`], with a read that failed as an `Err` row rather than a
+    /// [`StoreReply::Failed`]; only a runtime with no installer answers `Failed`.
+    ToolVersions {
+        /// Read every key again, fresh cache entries included.
+        refresh: bool,
+    },
     /// Start a login for one registry row (MOD-21 D18, `R-AGT-9`).
     ///
     /// Served by the agent runtime's own task, never inside the loop: a flow spawns the adapter
@@ -1690,6 +1702,7 @@ impl StoreRequest {
             Self::InstallCancel => "install_cancel",
             Self::ToolInstallPlan { .. } => "tool_install_plan",
             Self::ToolInstallConfirm { .. } => "tool_install_confirm",
+            Self::ToolVersions { .. } => "tool_versions",
             Self::AuthStart { .. } => "auth_start",
             Self::AuthChoose { .. } => "auth_choose",
             Self::AuthOpen { .. } => "auth_open",
@@ -1834,6 +1847,19 @@ impl StoreRequest {
     }
 }
 
+/// One seed tool's latest version as the runtime last read it (MOD-179 M2-D2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolLatest {
+    /// The tool seed key.
+    pub key: String,
+    /// The box probe key the seed entry names, so a view never reads the seed itself.
+    pub probe: String,
+    /// The latest version, without a leading `v`, or why it could not be read.
+    pub latest: Result<String, String>,
+    /// When the read answered.
+    pub read_at: DateTime<Utc>,
+}
+
 /// The answer to exactly one [`StoreRequest`].
 #[derive(Debug, Clone)]
 pub enum StoreReply {
@@ -1904,6 +1930,8 @@ pub enum StoreReply {
     /// [`StoreRequest::InstallConfirm`] that started it, at that request's own `seq`; the
     /// acknowledgement of a cancel answers the [`StoreRequest::InstallCancel`] at *its* `seq`.
     Install(InstallFrame),
+    /// Answer to [`StoreRequest::ToolVersions`]: one row per tool seed key, in seed order.
+    ToolVersions(Vec<ToolLatest>),
     /// One frame of a login (MOD-21 D18).
     ///
     /// The method list answers the [`StoreRequest::AuthStart`] that asked for it; every frame from
@@ -2963,9 +2991,10 @@ async fn try_serve(backend: &Backend, request: &StoreRequest) -> StoreResult<Sto
         },
         // The six chat requests (MOD-55's help among them) need the worker loop's own state (the
         // live sessions), and the two probes, the preview, the three install requests, MOD-179's
-        // two tool install ones, MOD-21's four login ones, MOD-22's delivery, MOD-66's tool-paths
-        // write and MOD-10 M4's provider and scope checks need the runtime that owns their tasks,
-        // so all twenty-two are served ahead of this function, exactly as `ApplyMigrations` is.
+        // two tool install ones and its latest-version read, MOD-21's four login ones, MOD-22's
+        // delivery, MOD-66's tool-paths write and MOD-10 M4's provider and scope checks need the
+        // runtime that owns their tasks (or its cache), so all twenty-three are served ahead of
+        // this function, exactly as `ApplyMigrations` is.
         // One of them that reaches here at all belongs to a caller with no runtime — the test
         // harness without one — and saying so is more use than a panic.
         StoreRequest::PromptPreview { .. }
@@ -2982,6 +3011,7 @@ async fn try_serve(backend: &Backend, request: &StoreRequest) -> StoreResult<Sto
         | StoreRequest::InstallCancel
         | StoreRequest::ToolInstallPlan { .. }
         | StoreRequest::ToolInstallConfirm { .. }
+        | StoreRequest::ToolVersions { .. }
         | StoreRequest::AuthStart { .. }
         | StoreRequest::AuthChoose { .. }
         | StoreRequest::AuthOpen { .. }
@@ -4211,6 +4241,7 @@ pub(crate) fn spawn_with_concepts(
                         | StoreRequest::InstallCancel
                         | StoreRequest::ToolInstallPlan { .. }
                         | StoreRequest::ToolInstallConfirm { .. }
+                        | StoreRequest::ToolVersions { .. }
                         | StoreRequest::AuthStart { .. }
                         | StoreRequest::AuthChoose { .. }
                         | StoreRequest::AuthOpen { .. }
@@ -7131,8 +7162,9 @@ mod tests {
         db.drop_db().await;
     }
 
-    /// The three install requests and the two tool install ones (MOD-179 D11) are named like every
-    /// other, and a build with no runtime says so rather than dropping the reply (MOD-20 D18).
+    /// The three install requests, the two tool install ones (MOD-179 D11) and the latest-version
+    /// read (MOD-179 M2-D2) are named like every other, and a build with no runtime says so
+    /// rather than dropping the reply (MOD-20 D18).
     #[tokio::test]
     async fn the_install_requests_are_named_and_refused_without_a_runtime() {
         let plan = crate::agent_worker::tests::demo_plan(
@@ -7169,6 +7201,10 @@ mod tests {
                     plan: Box::new(tool_plan),
                 },
                 "tool_install_confirm",
+            ),
+            (
+                StoreRequest::ToolVersions { refresh: false },
+                "tool_versions",
             ),
         ] {
             assert_eq!(request.name(), name);

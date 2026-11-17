@@ -15,7 +15,7 @@
 //! harness awaits it inline, which is what keeps chat-tab snapshots byte-stable with no sleeps —
 //! the same trade `Harness::settle` makes for store requests.
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -86,11 +86,26 @@ use crate::secrets_settings::{
 };
 use crate::store_worker::{
     AuthFrame, ChatFrame, EDIT_HELP, InstallFrame, Origin, ReplyEnvelope, RequestEnvelope, Seq,
-    StoreReply, StoreRequest, UNSOLICITED,
+    StoreReply, StoreRequest, ToolLatest, UNSOLICITED,
 };
 
 /// How long a cancelled session may take the graceful path before its tree is killed.
 pub const CANCEL_GRACE: Duration = Duration::from_secs(2);
+
+/// How long a latest version read as `Ok` stays fresh in the runtime's cache (MOD-179 M2-D2).
+pub const TOOL_LATEST_TTL: Duration = Duration::from_secs(3600);
+
+/// How long a failed latest read stays fresh (MOD-179 M2-D2): short, so a transient outage does
+/// not stick for [`TOOL_LATEST_TTL`], and long enough that a rate-limited read is not retried on
+/// every activation of the view.
+pub const TOOL_LATEST_RETRY: Duration = Duration::from_secs(300);
+
+/// The runtime's latest-version cache, keyed on the tool seed key (MOD-179 M2-D2): shared with
+/// the tasks that fill it, each lock taken briefly and never across an await.
+type ToolLatestCache = Arc<Mutex<BTreeMap<String, ToolLatest>>>;
+
+/// [`StoreRequest::ToolVersions`]'s name, which its refusals and its panic last word carry.
+const TOOL_VERSIONS: &str = "tool_versions";
 
 /// Depth of the recorder's render channel.
 ///
@@ -512,6 +527,10 @@ pub struct AgentRuntime {
     /// [`seed`](htui_agent::install::tool::seed), and a test injects its own through
     /// [`with_tool_seed`](Self::with_tool_seed).
     tool_seed: Option<Arc<ToolSeed>>,
+    /// Every seed key's latest version as last read (MOD-179 M2-D2): by a
+    /// [`StoreRequest::ToolVersions`] task, or by a tool plan's own read. An `Ok` is fresh for
+    /// [`TOOL_LATEST_TTL`], an `Err` for [`TOOL_LATEST_RETRY`].
+    tool_latest: ToolLatestCache,
     /// The install running right now, if any: an agent's or a tool's (MOD-179 D11).
     install: Option<LiveInstall>,
     /// The login running right now, if any (MOD-21 D18).
@@ -715,6 +734,7 @@ impl AgentRuntime {
             previews: HashMap::new(),
             installer: None,
             tool_seed: None,
+            tool_latest: ToolLatestCache::default(),
             install: None,
             auth: None,
             opener: OpenerCommand::Platform,
@@ -1544,6 +1564,12 @@ impl AgentRuntime {
                     Err(err) => Served::Reply(failed("tool_install_confirm", &err)),
                 }
             }
+            StoreRequest::ToolVersions { refresh } => {
+                match self.tool_versions(replies, addr, *refresh) {
+                    Ok(served) => served,
+                    Err(err) => Served::Reply(failed(TOOL_VERSIONS, &err)),
+                }
+            }
             StoreRequest::AuthStart { agent_id } => {
                 match self.auth_start(backend, replies, addr, *agent_id).await {
                     Ok(served) => served,
@@ -2244,6 +2270,7 @@ impl AgentRuntime {
                     key: key.clone(),
                     entry,
                     env,
+                    cache: Arc::clone(&self.tool_latest),
                     frames,
                 },
                 cancel.clone(),
@@ -2451,6 +2478,67 @@ impl AgentRuntime {
         Served::Reply(StoreReply::Auth(AuthFrame::Cancelling))
     }
 
+    /// The [`StoreRequest::ToolVersions`] path (MOD-179 M2-D2): every seed key's latest version.
+    ///
+    /// Refused only when the runtime has no installer (the bases the read goes to). When
+    /// `refresh` is false and every key has a [`fresh`] cache entry, the rows are answered at once;
+    /// otherwise a task reads the stale keys concurrently, stores them and answers once.
+    ///
+    /// No claim is taken and none is consulted: the task writes nothing but this runtime's cache,
+    /// so it is a [`Background::reading`] beside an install, a probe or a login. Its panic last
+    /// word is [`tool_versions_failed`], so a view waiting on it is never left reading for ever.
+    fn tool_versions(
+        &mut self,
+        replies: &mpsc::UnboundedSender<ReplyEnvelope>,
+        addr: ReplyAddr,
+        refresh: bool,
+    ) -> Result<Served, StoreError> {
+        let config = self.install_config()?;
+        let entries: Vec<(String, ToolEntry)> = self
+            .tool_seed()
+            .tools
+            .iter()
+            .map(|(key, entry)| (key.clone(), entry.clone()))
+            .collect();
+        let now = Utc::now();
+        let stale: BTreeSet<String> = {
+            let cache = lock_tool_latest(&self.tool_latest);
+            entries
+                .iter()
+                .filter(|(key, _)| refresh || !cache.get(key).is_some_and(|row| fresh(row, now)))
+                .map(|(key, _)| key.clone())
+                .collect()
+        };
+        if stale.is_empty() {
+            let rows = tool_rows(&entries, &lock_tool_latest(&self.tool_latest), now);
+            return Ok(Served::Reply(StoreReply::ToolVersions(rows)));
+        }
+
+        let answer = Answer::at(replies.clone(), addr.clone(), tool_versions_failed);
+        let task = tokio::spawn(answering(
+            "tool versions",
+            run_tool_versions(ToolVersionsArgs {
+                config,
+                entries,
+                stale,
+                cache: Arc::clone(&self.tool_latest),
+                frames: Frames::new(replies.clone(), addr),
+            }),
+            Some(answer),
+        ));
+        self.background.push(Background::reading(task));
+        Ok(Served::Deferred)
+    }
+
+    /// Moves every cached latest read `by` into the past, so a case can cross a TTL without
+    /// waiting for it.
+    #[cfg(test)]
+    fn backdate_tool_latest(&self, by: chrono::Duration) {
+        for row in lock_tool_latest(&self.tool_latest).values_mut() {
+            row.read_at -= by;
+        }
+    }
+
     /// Where this runtime would install from, or the refusal that says it cannot.
     fn install_config(&self) -> Result<InstallConfig, StoreError> {
         self.installer
@@ -2458,13 +2546,17 @@ impl AgentRuntime {
             .ok_or_else(|| StoreError::Backend("this runtime has no installer".to_owned()))
     }
 
+    /// The tool seed this runtime offers: the injected one, else the compiled
+    /// [`seed`](htui_agent::install::tool::seed) (MOD-179).
+    fn tool_seed(&self) -> &ToolSeed {
+        self.tool_seed
+            .as_deref()
+            .unwrap_or_else(|| htui_agent::install::tool::seed())
+    }
+
     /// The seed entry for `key`, or the pre-flight's own refusal naming it (MOD-179).
     fn tool_entry(&self, key: &str) -> Result<ToolEntry, StoreError> {
-        let seed = self
-            .tool_seed
-            .as_deref()
-            .unwrap_or_else(|| htui_agent::install::tool::seed());
-        seed.tools.get(key).cloned().ok_or_else(|| {
+        self.tool_seed().tools.get(key).cloned().ok_or_else(|| {
             StoreError::Backend(
                 PlanError::UnknownTool {
                     key: key.to_owned(),
@@ -4081,6 +4173,8 @@ struct ToolPlanArgs {
     key: String,
     entry: ToolEntry,
     env: ProbeEnv,
+    /// The runtime's latest-version cache, which a plan's own read seeds (MOD-179 M2-D2).
+    cache: ToolLatestCache,
     frames: Frames,
 }
 
@@ -4143,6 +4237,7 @@ async fn run_tool_plan(args: ToolPlanArgs, cancel: CancellationToken) {
         key,
         entry,
         env,
+        cache,
         frames,
     } = args;
     let addr = frames.addr();
@@ -4193,7 +4288,20 @@ async fn run_tool_plan(args: ToolPlanArgs, cancel: CancellationToken) {
     };
 
     let reply = match planned {
-        Ok(plan) => StoreReply::Install(InstallFrame::ToolPlan(Box::new(plan))),
+        Ok(plan) => {
+            // The same read, at the same moment, as a `ToolVersions` would make (M2-D2): the
+            // re-read after the install's `ToolDone` is answered from here.
+            lock_tool_latest(&cache).insert(
+                plan.key.clone(),
+                ToolLatest {
+                    key: plan.key.clone(),
+                    probe: plan.probe.clone(),
+                    latest: Ok(plan.latest.clone()),
+                    read_at: Utc::now(),
+                },
+            );
+            StoreReply::Install(InstallFrame::ToolPlan(Box::new(plan)))
+        }
         Err(PlanError::Network { message, manual }) => StoreReply::Install(InstallFrame::Failed {
             message,
             manual: Some(manual),
@@ -4204,6 +4312,131 @@ async fn run_tool_plan(args: ToolPlanArgs, cancel: CancellationToken) {
         },
     };
     frames.reply(&addr, reply);
+}
+
+/// Everything a [`StoreRequest::ToolVersions`] task owns (MOD-179 M2-D2).
+struct ToolVersionsArgs {
+    config: InstallConfig,
+    /// Every seed key with its entry, in seed order: the rows the answer carries.
+    entries: Vec<(String, ToolEntry)>,
+    /// The keys to read; every other row is answered from the cache.
+    stale: BTreeSet<String>,
+    cache: ToolLatestCache,
+    frames: Frames,
+}
+
+impl core::fmt::Debug for ToolVersionsArgs {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ToolVersionsArgs")
+            .field("stale", &self.stale)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The latest-version read, in its own task (MOD-179 M2-D2): one read per stale key,
+/// concurrently, each stored in the cache, then one [`StoreReply::ToolVersions`] for every key.
+///
+/// A read that fails is an `Err` row, never a failed request: the view says which tool and why.
+/// An installer that cannot be built fails every stale row with its own message.
+async fn run_tool_versions(args: ToolVersionsArgs) {
+    let ToolVersionsArgs {
+        config,
+        entries,
+        stale,
+        cache,
+        frames,
+    } = args;
+
+    let read: Vec<(String, Result<String, String>)> = match Installer::new(config) {
+        Ok(installer) => {
+            let installer = &installer;
+            futures::future::join_all(entries.iter().filter(|(key, _)| stale.contains(key)).map(
+                |(key, entry)| async move {
+                    let latest = htui_agent::install::tool::latest::read(installer, &entry.latest)
+                        .await
+                        .map(|latest| latest.version);
+                    (key.clone(), latest)
+                },
+            ))
+            .await
+        }
+        Err(err) => {
+            let message = err.to_string();
+            stale
+                .iter()
+                .map(|key| (key.clone(), Err(message.clone())))
+                .collect()
+        }
+    };
+
+    let read_at = Utc::now();
+    let rows = {
+        let mut cached = lock_tool_latest(&cache);
+        for (key, latest) in read {
+            let probe = entries
+                .iter()
+                .find(|(entry_key, _)| *entry_key == key)
+                .map_or_else(|| key.clone(), |(_, entry)| entry.probe.clone());
+            cached.insert(
+                key.clone(),
+                ToolLatest {
+                    key,
+                    probe,
+                    latest,
+                    read_at,
+                },
+            );
+        }
+        tool_rows(&entries, &cached, read_at)
+    };
+    frames.reply(&frames.addr(), StoreReply::ToolVersions(rows));
+}
+
+/// Whether a cached read still answers a request (MOD-179 M2-D2): an `Ok` for
+/// [`TOOL_LATEST_TTL`], an `Err` for [`TOOL_LATEST_RETRY`]. A read stamped after `now` is fresh.
+fn fresh(row: &ToolLatest, now: DateTime<Utc>) -> bool {
+    let ttl = if row.latest.is_ok() {
+        TOOL_LATEST_TTL
+    } else {
+        TOOL_LATEST_RETRY
+    };
+    match (now - row.read_at).to_std() {
+        Ok(age) => age < ttl,
+        Err(_) => true,
+    }
+}
+
+/// One row per seed key, in seed order, off `cache`. The probe key is the entry's own, so the
+/// rows follow the seed the runtime holds. A key with no entry yet (none is left unread by the
+/// paths that call this) is an `Err` row stamped `now`.
+fn tool_rows(
+    entries: &[(String, ToolEntry)],
+    cache: &BTreeMap<String, ToolLatest>,
+    now: DateTime<Utc>,
+) -> Vec<ToolLatest> {
+    entries
+        .iter()
+        .map(|(key, entry)| {
+            let (latest, read_at) = cache.get(key).map_or_else(
+                || (Err("the latest version was not read".to_owned()), now),
+                |row| (row.latest.clone(), row.read_at),
+            );
+            ToolLatest {
+                key: key.clone(),
+                probe: entry.probe.clone(),
+                latest,
+                read_at,
+            }
+        })
+        .collect()
+}
+
+/// The cache, locked. A poisoned lock is taken over: every write is one `insert` or one field
+/// assignment, so no panic can leave a row half-written.
+fn lock_tool_latest(
+    cache: &Mutex<BTreeMap<String, ToolLatest>>,
+) -> std::sync::MutexGuard<'_, BTreeMap<String, ToolLatest>> {
+    cache.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// The confirmed tool install, in its own task (MOD-179 D2, D4, D10).
@@ -4970,6 +5203,15 @@ fn preview_failed(message: String) -> Vec<StoreReply> {
 fn provider_check_failed(message: String) -> Vec<StoreReply> {
     vec![StoreReply::Failed {
         request: CHECK_SECRET_PROVIDER,
+        message,
+    }]
+}
+
+/// A panicked latest-version read's last word (MOD-179 M2-D2): the `tool_versions` failure the
+/// Boxes section absorbs into its row, so the row is never left reading.
+fn tool_versions_failed(message: String) -> Vec<StoreReply> {
+    vec![StoreReply::Failed {
+        request: TOOL_VERSIONS,
         message,
     }]
 }
@@ -12653,6 +12895,355 @@ pub(crate) mod tests {
         })
         .await
         .expect("the pre-flight task ends after its frame");
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // MOD-179 M2 T1: the latest-version read and its cache (M2-D2)
+    // -----------------------------------------------------------------------------------------
+
+    /// The fixture path of the test seed's one latest read.
+    const TOOL_RELEASE_GET: &str = "GET /repos/owner/faketool/releases/latest";
+
+    /// How many latest reads `fixture` has answered.
+    fn release_gets(fixture: &Fixture) -> usize {
+        fixture
+            .lines()
+            .iter()
+            .filter(|line| line.as_str() == TOOL_RELEASE_GET)
+            .count()
+    }
+
+    /// The release scripted as every passing tool case scripts it.
+    fn tool_release_served(fixture: &Fixture) {
+        tool_release(
+            fixture,
+            Route {
+                status: 200,
+                body: tool_archive(),
+                ..Route::default()
+            },
+        );
+    }
+
+    /// Serves a `ToolVersions` at `seq`.
+    async fn tool_versions_at(
+        runtime: &mut AgentRuntime,
+        backend: &Backend,
+        tx: &mpsc::UnboundedSender<ReplyEnvelope>,
+        seq: Seq,
+        refresh: bool,
+    ) -> Served {
+        runtime
+            .serve(
+                backend,
+                tx,
+                &envelope(seq, StoreRequest::ToolVersions { refresh }),
+            )
+            .await
+    }
+
+    /// The rows of the next reply, which must answer `seq` with `ToolVersions`.
+    async fn tool_versions_reply(
+        rx: &mut mpsc::UnboundedReceiver<ReplyEnvelope>,
+        seq: Seq,
+    ) -> Vec<ToolLatest> {
+        let reply = next_reply(rx, Duration::from_secs(30)).await;
+        assert_eq!(reply.seq, seq, "the read answers its own request");
+        match reply.reply {
+            StoreReply::ToolVersions(rows) => rows,
+            other => panic!("a latest read answers with versions: {other:?}"),
+        }
+    }
+
+    /// The rows of an answer served at once, from the cache.
+    fn tool_versions_cached(served: Served) -> Vec<ToolLatest> {
+        match served {
+            Served::Reply(StoreReply::ToolVersions(rows)) => rows,
+            other => panic!("a fresh cache answers at once: {other:?}"),
+        }
+    }
+
+    /// The test seed's one row, read as `Ok(TOOL_VERSION)`.
+    fn assert_one_current_row(rows: &[ToolLatest]) {
+        assert_eq!(rows.len(), 1, "one row per seed key: {rows:?}");
+        assert_eq!(rows[0].key, TOOL_KEY);
+        assert_eq!(rows[0].probe, TOOL_KEY);
+        assert_eq!(rows[0].latest, Ok(TOOL_VERSION.to_owned()));
+    }
+
+    /// M2-D2: a cold cache spawns one read per seed key and answers once, at its own address.
+    #[tokio::test]
+    async fn tool_versions_reads_every_seed_key_and_answers_once() {
+        let fixture = Fixture::start().await;
+        tool_release_served(&fixture);
+        let tmp = tempfile::tempdir().expect("a temporary box");
+        let backend = Backend::memory(tool_store());
+        let mut runtime = tool_runtime(&fixture, tmp.path(), fake_hardware());
+        let (tx, mut rx) = mpsc::unbounded_channel();
+
+        let served = tool_versions_at(&mut runtime, &backend, &tx, 1, false).await;
+        assert!(
+            matches!(served, Served::Deferred),
+            "a cold read answers from its own task: {served:?}"
+        );
+        assert_one_current_row(&tool_versions_reply(&mut rx, 1).await);
+        assert_eq!(fixture.lines(), vec![TOOL_RELEASE_GET.to_owned()]);
+
+        runtime.finish_background(Duration::from_secs(5)).await;
+        assert!(rx.try_recv().is_err(), "a latest read answers exactly once");
+    }
+
+    /// M2-D2: inside the TTL the cache answers at once and the network is not touched.
+    #[tokio::test]
+    async fn tool_versions_answers_from_the_cache_inside_the_ttl() {
+        let fixture = Fixture::start().await;
+        tool_release_served(&fixture);
+        let tmp = tempfile::tempdir().expect("a temporary box");
+        let backend = Backend::memory(tool_store());
+        let mut runtime = tool_runtime(&fixture, tmp.path(), fake_hardware());
+        let (tx, mut rx) = mpsc::unbounded_channel();
+
+        tool_versions_at(&mut runtime, &backend, &tx, 1, false).await;
+        let first = tool_versions_reply(&mut rx, 1).await;
+        let second =
+            tool_versions_cached(tool_versions_at(&mut runtime, &backend, &tx, 2, false).await);
+
+        assert_eq!(second, first, "the cache hands back what the read stored");
+        assert_eq!(release_gets(&fixture), 1, "no second GET inside the TTL");
+        runtime.finish_background(Duration::from_secs(5)).await;
+    }
+
+    /// M2-D2b: `refresh` reads again although every entry is fresh.
+    #[tokio::test]
+    async fn tool_versions_with_refresh_reads_again() {
+        let fixture = Fixture::start().await;
+        tool_release_served(&fixture);
+        let tmp = tempfile::tempdir().expect("a temporary box");
+        let backend = Backend::memory(tool_store());
+        let mut runtime = tool_runtime(&fixture, tmp.path(), fake_hardware());
+        let (tx, mut rx) = mpsc::unbounded_channel();
+
+        tool_versions_at(&mut runtime, &backend, &tx, 1, false).await;
+        tool_versions_reply(&mut rx, 1).await;
+        let served = tool_versions_at(&mut runtime, &backend, &tx, 2, true).await;
+        assert!(matches!(served, Served::Deferred), "{served:?}");
+        assert_one_current_row(&tool_versions_reply(&mut rx, 2).await);
+
+        assert_eq!(release_gets(&fixture), 2, "a refresh is a second GET");
+        runtime.finish_background(Duration::from_secs(5)).await;
+    }
+
+    /// M2-D2: an `Ok` entry older than [`TOOL_LATEST_TTL`] is read again.
+    #[tokio::test]
+    async fn tool_versions_reads_a_stale_entry_again() {
+        let fixture = Fixture::start().await;
+        tool_release_served(&fixture);
+        let tmp = tempfile::tempdir().expect("a temporary box");
+        let backend = Backend::memory(tool_store());
+        let mut runtime = tool_runtime(&fixture, tmp.path(), fake_hardware());
+        let (tx, mut rx) = mpsc::unbounded_channel();
+
+        tool_versions_at(&mut runtime, &backend, &tx, 1, false).await;
+        tool_versions_reply(&mut rx, 1).await;
+        runtime.backdate_tool_latest(
+            chrono::Duration::from_std(TOOL_LATEST_TTL).expect("an hour fits")
+                + chrono::Duration::seconds(1),
+        );
+        let served = tool_versions_at(&mut runtime, &backend, &tx, 2, false).await;
+        assert!(
+            matches!(served, Served::Deferred),
+            "a stale entry is read again: {served:?}"
+        );
+        assert_one_current_row(&tool_versions_reply(&mut rx, 2).await);
+
+        assert_eq!(release_gets(&fixture), 2);
+        runtime.finish_background(Duration::from_secs(5)).await;
+    }
+
+    /// M2-D2: a release that cannot be read is a `latest unknown` row of a `ToolVersions` reply,
+    /// never a failed request: the view says which tool, and why.
+    #[tokio::test]
+    async fn tool_versions_an_unreachable_release_is_latest_unknown_not_a_failed_request() {
+        let fixture = Fixture::start().await;
+        fixture.route(
+            "/repos/owner/faketool/releases/latest",
+            Route {
+                status: 500,
+                ..Route::default()
+            },
+        );
+        let tmp = tempfile::tempdir().expect("a temporary box");
+        let backend = Backend::memory(tool_store());
+        let mut runtime = tool_runtime(&fixture, tmp.path(), fake_hardware());
+        let (tx, mut rx) = mpsc::unbounded_channel();
+
+        let served = tool_versions_at(&mut runtime, &backend, &tx, 1, false).await;
+        assert!(matches!(served, Served::Deferred), "{served:?}");
+        let rows = tool_versions_reply(&mut rx, 1).await;
+
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].key, TOOL_KEY);
+        assert_eq!(rows[0].probe, TOOL_KEY);
+        assert!(
+            matches!(&rows[0].latest, Err(reason) if !reason.is_empty()),
+            "an unreadable release is an Err row with its reason: {rows:?}"
+        );
+        runtime.finish_background(Duration::from_secs(5)).await;
+        assert!(rx.try_recv().is_err(), "answered once");
+    }
+
+    /// M2-D2: a failed read is cached for [`TOOL_LATEST_RETRY`] only, then read again.
+    #[tokio::test]
+    async fn tool_versions_retries_a_failed_read_after_the_short_ttl() {
+        // No release route yet: the read answers 404.
+        let fixture = Fixture::start().await;
+        let tmp = tempfile::tempdir().expect("a temporary box");
+        let backend = Backend::memory(tool_store());
+        let mut runtime = tool_runtime(&fixture, tmp.path(), fake_hardware());
+        let (tx, mut rx) = mpsc::unbounded_channel();
+
+        tool_versions_at(&mut runtime, &backend, &tx, 1, false).await;
+        let failed = tool_versions_reply(&mut rx, 1).await;
+        assert!(failed[0].latest.is_err(), "{failed:?}");
+        let gets = release_gets(&fixture);
+
+        // Inside the short TTL the failure is answered from the cache, with no GET.
+        let cached =
+            tool_versions_cached(tool_versions_at(&mut runtime, &backend, &tx, 2, false).await);
+        assert_eq!(cached, failed);
+        assert_eq!(
+            release_gets(&fixture),
+            gets,
+            "a failure is not retried at once"
+        );
+
+        // Past it, and still inside the long TTL, it is read again.
+        tool_release_served(&fixture);
+        runtime.backdate_tool_latest(
+            chrono::Duration::from_std(TOOL_LATEST_RETRY).expect("minutes fit")
+                + chrono::Duration::seconds(1),
+        );
+        let served = tool_versions_at(&mut runtime, &backend, &tx, 3, false).await;
+        assert!(
+            matches!(served, Served::Deferred),
+            "a failure past the short TTL is read again: {served:?}"
+        );
+        assert_one_current_row(&tool_versions_reply(&mut rx, 3).await);
+        assert_eq!(release_gets(&fixture), gets + 1);
+        runtime.finish_background(Duration::from_secs(5)).await;
+    }
+
+    /// M2-D2: a tool plan's latest read seeds the cache, so the re-read after `ToolDone` costs
+    /// no request.
+    #[tokio::test]
+    async fn tool_versions_a_tool_plan_seeds_the_cache() {
+        let fixture = Fixture::start().await;
+        tool_release_served(&fixture);
+        let tmp = tempfile::tempdir().expect("a temporary box");
+        let backend = Backend::memory(tool_store());
+        let mut runtime = tool_runtime(&fixture, tmp.path(), fake_hardware());
+        let (tx, mut rx) = mpsc::unbounded_channel();
+
+        tool_plan_through(&mut runtime, &backend, &tx, &mut rx, 1).await;
+        plan_task_ends(&runtime).await;
+        let rows =
+            tool_versions_cached(tool_versions_at(&mut runtime, &backend, &tx, 2, false).await);
+
+        assert_one_current_row(&rows);
+        assert_eq!(release_gets(&fixture), 1, "the plan's read is the only one");
+        runtime.finish_background(Duration::from_secs(5)).await;
+    }
+
+    /// M2-D2: the read takes no install claim, and a claim held does not refuse it.
+    #[tokio::test]
+    async fn tool_versions_takes_no_install_claim() {
+        let fixture = Fixture::start().await;
+        let archive = tool_archive();
+        tool_release(
+            &fixture,
+            Route {
+                status: 200,
+                body: archive,
+                ..Route::default()
+            },
+        );
+        // The release document arrives in two halves a second apart: every read of it is still
+        // running when the next request is served.
+        let mut release = fixture
+            .routes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get("/repos/owner/faketool/releases/latest")
+            .cloned()
+            .expect("the release is scripted");
+        release.chunk_delay = Duration::from_secs(1);
+        fixture.route("/repos/owner/faketool/releases/latest", release);
+        let tmp = tempfile::tempdir().expect("a temporary box");
+        let backend = Backend::memory(tool_store());
+        let mut runtime = tool_runtime(&fixture, tmp.path(), fake_hardware());
+        let (tx, mut rx) = mpsc::unbounded_channel();
+
+        let served = tool_versions_at(&mut runtime, &backend, &tx, 1, false).await;
+        assert!(matches!(served, Served::Deferred), "{served:?}");
+        assert!(!runtime.install_running(), "a latest read is no install");
+
+        let planned = runtime
+            .serve(
+                &backend,
+                &tx,
+                &envelope(
+                    2,
+                    StoreRequest::ToolInstallPlan {
+                        key: TOOL_KEY.to_owned(),
+                    },
+                ),
+            )
+            .await;
+        assert!(
+            matches!(planned, Served::Deferred),
+            "a running latest read does not refuse a tool plan: {planned:?}"
+        );
+        assert!(runtime.install_running());
+
+        let read = tool_versions_at(&mut runtime, &backend, &tx, 3, true).await;
+        assert!(
+            matches!(read, Served::Deferred),
+            "a held install claim does not refuse a latest read: {read:?}"
+        );
+
+        let mut seqs = Vec::new();
+        for _ in 0..3 {
+            let reply = next_reply(&mut rx, Duration::from_secs(30)).await;
+            match (reply.seq, &reply.reply) {
+                (1 | 3, StoreReply::ToolVersions(rows)) => assert_one_current_row(rows),
+                (2, StoreReply::Install(InstallFrame::ToolPlan(_))) => {}
+                (seq, other) => panic!("an unexpected answer at {seq}: {other:?}"),
+            }
+            seqs.push(reply.seq);
+        }
+        seqs.sort_unstable();
+        assert_eq!(seqs, vec![1, 2, 3], "each request answered once");
+        runtime.finish_background(Duration::from_secs(5)).await;
+    }
+
+    /// M2-D2: a runtime with no installer refuses the read by its own name.
+    #[tokio::test]
+    async fn tool_versions_without_an_installer_is_refused_by_name() {
+        let backend = Backend::memory(tool_store());
+        let mut runtime = AgentRuntime::new(DriverFactory::new()).with_tool_seed(test_tool_seed());
+        let (tx, _rx) = mpsc::unbounded_channel();
+
+        match tool_versions_at(&mut runtime, &backend, &tx, 1, false).await {
+            Served::Reply(StoreReply::Failed { request, message }) => {
+                assert_eq!(request, "tool_versions");
+                assert!(
+                    message.ends_with("this runtime has no installer"),
+                    "the refusal says why: {message}"
+                );
+            }
+            other => panic!("no installer is a refusal: {other:?}"),
+        }
+        assert_eq!(runtime.background_len(), 0, "nothing was spawned");
     }
 
     /// Hardware that answers only once the test opens the gate: a box probe that provably holds

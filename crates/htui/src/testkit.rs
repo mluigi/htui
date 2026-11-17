@@ -344,6 +344,8 @@ impl Harness {
                         // MOD-179 D11: a tool install shares the install's claim and cancel.
                         | StoreRequest::ToolInstallPlan { .. }
                         | StoreRequest::ToolInstallConfirm { .. }
+                        // MOD-179 M2-D2: the latest-version read, off the runtime's cache.
+                        | StoreRequest::ToolVersions { .. }
                         | StoreRequest::AuthStart { .. }
                         | StoreRequest::AuthChoose { .. }
                         | StoreRequest::AuthOpen { .. }
