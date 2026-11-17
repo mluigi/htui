@@ -569,6 +569,8 @@ pub const CASES: &[&str] = &[
     "settle_collect_refuses_a_refusal_without_a_reason",
     "driven_stage_rows_sit_at_minus_two_and_minus_one",
     "run_collect_rows_go_with_their_run",
+    // MOD-132 M2 T3 repair: a driven run's integration records come from its collect row (P9)
+    "finish_done_of_a_driven_run_counts_only_its_collect_commits",
 ];
 
 /// Runs one case by name against an already-loaded store.
@@ -1815,6 +1817,13 @@ async fn run_case_inline<S: WriteStore>(name: &str, store: &S) {
         }
         "run_collect_rows_go_with_their_run" => {
             boxed(run_collect_rows_go_with_their_run, store).await;
+        }
+        "finish_done_of_a_driven_run_counts_only_its_collect_commits" => {
+            boxed(
+                finish_done_of_a_driven_run_counts_only_its_collect_commits,
+                store,
+            )
+            .await;
         }
         other => panic!("unknown conformance case `{other}`; CASES and run_case disagree"),
     }
@@ -45900,6 +45909,88 @@ async fn driven_stage_rows_sit_at_minus_two_and_minus_one<S: WriteStore>(store: 
         run_row(CASE, store, run).await.status,
         RunStatus::AwaitingApproval,
         "{CASE}: the collect row {collect} parked the run"
+    );
+}
+
+/// MOD-132 M2 P9: `finish_run(Done)` of a driven run writes records from its `collect` stage
+/// row's commits alone: a `push` repo its walk committed to but its collect did not bring home
+/// gets no record.
+async fn finish_done_of_a_driven_run_counts_only_its_collect_commits<S: WriteStore>(store: &S) {
+    const CASE: &str = "finish_done_of_a_driven_run_counts_only_its_collect_commits";
+    let collected = integration_repo(CASE, store, "collected").await;
+    let walked = integration_repo(CASE, store, "walked").await;
+    let mut scope = vec![collected.id, walked.id];
+    scope.sort_unstable();
+    let (child, target) = driven_child_box(CASE, store, "integrated").await;
+    let item = minted(CASE, store, "driven-integrated").await;
+    let mut spec = NewRun {
+        target_box_id: child,
+        executing_box_id: Some(ids::BOX),
+        target: Some(ResolvedTarget {
+            target,
+            source: TargetSource::Item,
+        }),
+        ..new_run(ids::PROJECT_HTUI, item, scope)
+    };
+    spec.graph_snapshot.integrate = [&collected, &walked]
+        .into_iter()
+        .map(|repo| integrate_entry(repo, IntegrateMode::Push))
+        .collect();
+    let run = store.create_run(spec).await.expect(CASE).id;
+    let owner = Uuid::now_v7();
+    let at = seam_clock();
+    assert_eq!(
+        store
+            .claim_run(run, ids::BOX, owner, at, LEASE)
+            .await
+            .expect(CASE),
+        Claim::Admitted,
+        "{CASE}: the driving box claims the driven run"
+    );
+    assert!(
+        run_row(CASE, store, run).await.is_driven(),
+        "{CASE}: the run is driven (P1)"
+    );
+    let fence = StepFence::Lease(owner);
+    let commit = |step: StepId, repo: RepoId| RunStepCommit {
+        run_step_id: step,
+        repo_id: repo,
+        before_hash: "0000000000000000000000000000000000000000".to_owned(),
+        after_hash: Some("1111111111111111111111111111111111111111".to_owned()),
+    };
+    let walk = running_step(CASE, store, run, (0, 1, 0), at).await;
+    store
+        .record_commits(
+            fence,
+            walk,
+            &[commit(walk, collected.id), commit(walk, walked.id)],
+        )
+        .await
+        .expect(CASE);
+    let collect = running_stage(CASE, store, run, COLLECT_POSITION, COLLECT_KEY).await;
+    store
+        .record_commits(fence, collect, &[commit(collect, collected.id)])
+        .await
+        .expect(CASE);
+    for step in [walk, collect] {
+        assert!(
+            store
+                .transition_step(step, StepStatus::Running, StepStatus::Done, at)
+                .await
+                .expect(CASE),
+            "{CASE}: running -> done is a sanctioned move"
+        );
+    }
+    store
+        .finish_run(run, RunStatus::Done, None, at)
+        .await
+        .expect(CASE);
+
+    assert_eq!(
+        integration_states(CASE, store, run).await,
+        [(collected.id, IntegrationState::Pending)],
+        "{CASE}: a record for the repo collect brought home, none for the one only the walk \
+         committed to"
     );
 }
 

@@ -3022,6 +3022,10 @@ async fn finish_run_on(
 /// others are written), and an otherwise well-formed entry whose key is not a UUID fails the cast
 /// `e.key::uuid` and with it `finish_run(Done)`. `MemStore` decodes the whole map at once, so one
 /// bad entry, key or field, leaves the run with no records at all.
+///
+/// MOD-132 M2 P9: a driven run (`Run::is_driven`: a target, and an executing box that is not the
+/// target's box) lands what its collect brought home, so only the commits of its `collect` stage
+/// row count; its walk's commits do not.
 async fn write_integrations(conn: &mut PgConnection, run: RunId) -> Result<()> {
     sqlx::query!(
         r#"
@@ -3041,11 +3045,16 @@ async fn write_integrations(conn: &mut PgConnection, run: RunId) -> Result<()> {
                          JOIN run_step s ON s.id = c.run_step_id
                         WHERE s.run_id = r.id
                           AND c.repo_id = e.key::uuid
-                          AND c.after_hash IS NOT NULL)
+                          AND c.after_hash IS NOT NULL
+                          AND (NOT (r.target_id IS NOT NULL
+                                    AND r.executing_box_id IS NOT NULL
+                                    AND r.executing_box_id <> r.target_box_id)
+                               OR (s.role = 'stage' AND s.node_key = $2)))
          ORDER BY 2
         ON CONFLICT DO NOTHING
         "#,
         run.as_uuid(),
+        COLLECT_KEY,
     )
     .execute(conn)
     .await

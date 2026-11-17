@@ -9063,11 +9063,15 @@ impl State {
     /// `run_step_commit` with an `after_hash` in this run. A snapshot whose `integrate` does not
     /// decode holds no entry, as the column's own decode would fail on every reader; an existing
     /// row is left (`ON CONFLICT DO NOTHING`).
+    ///
+    /// MOD-132 M2 P9: a driven run ([`Run::is_driven`]) lands what its collect brought home, so
+    /// only the commits of its `collect` stage row count; its walk's commits do not.
     fn write_integrations(&mut self, run: RunId, now: DateTime<Utc>) {
         let Some(row) = self.runs.get(&run) else {
             return;
         };
         let project = row.project_id;
+        let driven = row.is_driven();
         let entries: BTreeMap<RepoId, IntegrateSnapshot> = row
             .graph_snapshot
             .as_ref()
@@ -9082,10 +9086,12 @@ impl State {
             .values()
             .filter(|commit| {
                 commit.after_hash.is_some()
-                    && self
-                        .steps
-                        .get(&commit.run_step_id)
-                        .is_some_and(|step| step.run_id == run)
+                    && self.steps.get(&commit.run_step_id).is_some_and(|step| {
+                        step.run_id == run
+                            && (!driven
+                                || (step.role == StepRole::Stage
+                                    && step.node_key.as_deref() == Some(COLLECT_KEY)))
+                    })
             })
             .map(|commit| commit.repo_id)
             .collect();
