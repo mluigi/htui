@@ -125,7 +125,7 @@ such instead of a silent `queued`.**
 
 | # | Milestone | Outcome | Status | Plan |
 |---|---|---|---|---|
-| 1 | Send a run to another box | A `local` target on box B is runnable and waits for B's executor; the "run on…" picker starts one; auto mode sends cascaded items there; refusals name the missing checkout, tag or executor | pending | — |
+| 1 | Send a run to another box | A `local` target on box B is runnable and waits for B's executor; the "run on…" picker starts one; auto mode sends cascaded items there; refusals name the missing checkout, tag or executor | in-progress | `.claude/plans/mod-43-m1-send-a-run-to-another-box.plan.md` |
 | 2 | Follow a remote run | The Runs view follows events by `seq`, woken by `NOTIFY` hints with a poll backstop, on the Online backend; Offline and Memory unchanged | pending | — |
 | 3 | Liveness | Per-step and per-run liveness labels derived at read time, with evidence age and window settings | pending | — |
 
