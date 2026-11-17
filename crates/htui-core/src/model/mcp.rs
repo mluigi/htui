@@ -331,6 +331,14 @@ pub(crate) fn pairs_refusal(
                         "the secret reference of {what} `{key}` must name a project secret"
                     ));
                 }
+                // MOD-127 M3 R1: the form's `@@` escape reads `KEY=@@x` back as the literal
+                // `@x`, so such a reference could never round-trip through it.
+                if name.starts_with('@') {
+                    return Some(format!(
+                        "the secret reference of {what} `{key}` must name a project secret, not \
+                         start with `@`"
+                    ));
+                }
             }
         }
     }
@@ -887,6 +895,37 @@ mod tests {
         // A reference must name something.
         http.headers = vec![("Authorization".to_owned(), EnvValue::Secret(" ".to_owned()))];
         assert!(new_mcp_server_refusal(&http).is_some());
+    }
+
+    /// MOD-127 M3 R1: the form writes `Secret("@x")` as `KEY=@@x`, which reads back as the
+    /// literal `@x`, so a reference whose name starts with `@` is refused, by key, never by value.
+    #[test]
+    fn a_secret_reference_starting_with_at_is_refused() {
+        let mut server = new_server("a");
+        server.env = vec![(
+            "API_TOKEN".to_owned(),
+            EnvValue::Secret("@DOCS_TOKEN".to_owned()),
+        )];
+        assert_eq!(
+            new_mcp_server_refusal(&server).as_deref(),
+            Some(
+                "the secret reference of env `API_TOKEN` must name a project secret, not start with `@`"
+            )
+        );
+        let mut http = http_server("a");
+        http.headers = vec![(
+            "Authorization".to_owned(),
+            EnvValue::Secret("@DOCS_BEARER".to_owned()),
+        )];
+        let sentence = new_mcp_server_refusal(&http).expect("refused");
+        assert!(sentence.contains("header `Authorization`"), "{sentence}");
+        assert!(!sentence.contains("DOCS_BEARER"), "{sentence}");
+        // An `@` past the first character is part of the name.
+        server.env = vec![(
+            "API_TOKEN".to_owned(),
+            EnvValue::Secret("DOCS@TOKEN".to_owned()),
+        )];
+        assert_eq!(new_mcp_server_refusal(&server), None);
     }
 
     #[test]

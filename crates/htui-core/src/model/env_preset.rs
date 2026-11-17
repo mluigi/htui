@@ -377,6 +377,23 @@ mod tests {
         }
     }
 
+    /// MOD-127 M3 R1: the form's `@@` escape reads `KEY=@@x` back as the literal `@x`, so a
+    /// reference starting with `@` could not round-trip and is refused, naming the key only.
+    #[test]
+    fn a_secret_reference_starting_with_at_is_refused() {
+        let sentence = new_env_preset_refusal(&with_entries(vec![(
+            "API_TOKEN".to_owned(),
+            EnvValue::Secret("@DOCS_TOKEN".to_owned()),
+        )]));
+        assert_eq!(
+            sentence.as_deref(),
+            Some(
+                "the secret reference of env `API_TOKEN` must name a project secret, not start \
+                 with `@`"
+            )
+        );
+    }
+
     #[test]
     fn a_literal_with_a_nul_is_refused() {
         let sentence = new_env_preset_refusal(&with_entries(vec![literal("REGION", "e\0u")]))
