@@ -21,9 +21,11 @@ use htui_core::model::{
     NewStepGraph, PhaseId, ResolvedTarget, RunId, RunMode, RunStatus, Split, StepGraphId,
     StepGraphPhase, StopMode,
 };
-use htui_core::store::{CasOutcome, MemStore, ReadStore as _, WriteStore as _};
+use htui_core::store::{CasOutcome, MemStore, ReadStore as _, StepFence, WriteStore as _};
 use htui_orch::command::not_waiting_to_collect;
-use htui_orch::fake::{FakeIsolator, FakeOrchestrator, FakeVerifier, ScriptedStep, TargetCall};
+use htui_orch::fake::{
+    FakeIsolator, FakeOrchestrator, FakeTargets, FakeVerifier, ScriptedStep, TargetCall,
+};
 use htui_orch::isolate::Clock as _;
 use htui_orch::target::ops::TargetOps;
 use htui_orch::{Command, CommandOutcome, Isolator};
@@ -402,6 +404,60 @@ async fn a_collect_from_a_process_that_does_not_execute_the_box_is_left_to_the_p
     h.poll(&mut worker).await;
     assert_eq!(h.collects(), 1);
     assert_eq!(h.states(run).await, [CollectState::Collected]);
+    assert_eq!(h.run(run).await.status, RunStatus::Done);
+}
+
+/// R1 F2: a collect that settled every repo home and died before it unparked the run leaves it
+/// parked with no `requested` row. The executing process's command poll finds it all the same
+/// and its collect ends the run `done`, asking the target for nothing again.
+#[tokio::test]
+async fn the_poll_finishes_a_collect_that_died_before_its_unpark() {
+    let h = Harness::new().await;
+    let run = h.queued().await;
+    h.park(run).await;
+    h.executor(Executor::Worker).await;
+    assert!(
+        h.orch
+            .store
+            .request_collect(run, &[], ids::USER, h.orch.clock.now())
+            .await
+            .expect("the run is parked")
+            == htui_core::model::RequestCollect::Requested(1),
+        "the request moves the one row"
+    );
+    let repo = h
+        .orch
+        .store
+        .run_collects(run)
+        .await
+        .expect("MemStore never fails a read")[0]
+        .repo_id;
+    assert!(
+        h.orch
+            .store
+            .settle_collect(
+                StepFence::Unleased,
+                run,
+                repo,
+                &htui_core::model::CollectSettle::Collected {
+                    tip: FakeTargets::tip_of(repo),
+                },
+                h.orch.clock.now(),
+            )
+            .await
+            .expect("the parked run holds no lease"),
+        "the dead collect settled the row"
+    );
+    assert_eq!(h.states(run).await, [CollectState::Collected]);
+    assert_eq!(h.run(run).await.status, RunStatus::AwaitingApproval);
+
+    let mut worker = h.runtime(Role::Worker);
+    h.poll(&mut worker).await;
+    assert_eq!(
+        h.collects(),
+        0,
+        "the repo is home: nothing is collected again"
+    );
     assert_eq!(h.run(run).await.status, RunStatus::Done);
 }
 
