@@ -28,10 +28,10 @@ use crate::model::{
     FollowUpRefusal, FollowUpRequest, FollowUpSettle, FollowUpText, FollowUpView, Gate,
     GateOutcome, GraphSnapshot, Isolation, Item, ItemCitation, ItemFilter, ItemId, ItemKindId,
     ItemKindPatch, ItemPatch, ItemSummary, LinkKind, MEMORY_RUN_WRITE_CAP, MemoryBody,
-    MemoryCitation, MemoryEntry, MemoryEntryId, MemoryEvidence, MemoryKind, MemoryPatch,
-    MemoryRevision, MemorySource, MemoryState, MemorySubject, MemorySupersede, MemoryUpdate,
-    MemoryUsage, NewCommandRun, NewDocument, NewFollowUp, NewItem, NewItemKind, NewMemoryEntry,
-    NewNote, NewPersona, NewProject, NewPromptTemplate, NewRepo, NewRequirement,
+    MemoryCitation, MemoryEntry, MemoryEntryId, MemoryEvidence, MemoryFreshness, MemoryKind,
+    MemoryPatch, MemoryRevision, MemorySource, MemoryState, MemorySubject, MemorySupersede,
+    MemoryUpdate, MemoryUsage, NewCommandRun, NewDocument, NewFollowUp, NewItem, NewItemKind,
+    NewMemoryEntry, NewNote, NewPersona, NewProject, NewPromptTemplate, NewRepo, NewRequirement,
     NewRequirementArea, NewRun, NewRunMemory, NewRunStep, NewSkill, NewSkillVersion, NewStepGraph,
     NewWorkspace, Note, NoteId, OpenPermission, OverlapRule, PendingStop, PermissionChoice,
     PermissionId, PermissionStatus, Persona, PersonaAnswer, PersonaId, PersonaMatch, PersonaPatch,
@@ -442,6 +442,8 @@ pub const CASES: &[&str] = &[
     "run_memory_refuses_evidence_outside_the_run",
     "finish_run_counts_memory_usage_once",
     "finish_run_skips_deleted_or_unlisted_entries",
+    // MOD-166: memory freshness (blueprint D1-D3)
+    "memory_freshness_starts_empty",
     // MOD-144: the item status reduction (ANA-35 §7.1, plan "The rules")
     "create_run_refuses_a_second_live_graph_run",
     "readiness_skips_cancelled_runs",
@@ -1504,6 +1506,7 @@ async fn run_case_inline<S: WriteStore>(name: &str, store: &S) {
         "finish_run_skips_deleted_or_unlisted_entries" => {
             boxed(finish_run_skips_deleted_or_unlisted_entries, store).await
         }
+        "memory_freshness_starts_empty" => boxed(memory_freshness_starts_empty, store).await,
         "create_run_refuses_a_second_live_graph_run" => {
             boxed(create_run_refuses_a_second_live_graph_run, store).await
         }
@@ -37791,7 +37794,7 @@ async fn memory_create_writes_the_row_and_revision_1<S: WriteStore>(store: &S) {
             subject: "Build cache".to_owned(),
             body: "Clear target/ when the disk fills.".to_owned(),
             state: MemoryState::Active,
-            author_id: ids::USER,
+            author_id: Some(ids::USER),
             box_id: Some(ids::BOX),
             reason: "created".to_owned(),
             created_at: row.created_at,
@@ -38101,7 +38104,7 @@ async fn memory_retire_closes_the_entry_once<S: WriteStore>(store: &S) {
     );
     assert_eq!(
         (history[1].author_id, history[1].box_id),
-        (ids::USER, Some(ids::BOX)),
+        (Some(ids::USER), Some(ids::BOX)),
         "{CASE}: the retire's revision names its author and box"
     );
 
@@ -38364,7 +38367,7 @@ async fn memory_supersede_replaces_in_one_step<S: WriteStore>(store: &S) {
     );
     assert_eq!(
         (old_history[1].author_id, old_history[1].box_id),
-        (ids::USER, None),
+        (Some(ids::USER), None),
         "{CASE}: the new entry's author and box write the old entry's revision"
     );
     assert_eq!(
@@ -38999,7 +39002,7 @@ async fn run_memory_creates_a_run_entry_with_stamped_provenance<S: WriteStore>(s
             subject: "Linker".to_owned(),
             body: "Install a C toolchain before building.".to_owned(),
             state: MemoryState::Active,
-            author_id: ids::USER,
+            author_id: Some(ids::USER),
             box_id: Some(ids::BOX),
             reason: "created".to_owned(),
             created_at: row.created_at,
@@ -39096,7 +39099,7 @@ async fn run_memory_supersedes_a_live_run_entry_on_the_folded_subject<S: WriteSt
     );
     assert_eq!(
         (history[1].author_id, history[1].box_id),
-        (ids::USER, Some(ids::BOX)),
+        (Some(ids::USER), Some(ids::BOX)),
         "{CASE}: the `superseded` revision is the run's starter's, on its lease box"
     );
     assert_eq!(
@@ -39153,10 +39156,9 @@ async fn run_memory_never_replaces_a_person_entry<S: WriteStore>(store: &S) {
     );
 }
 
-/// MOD-164 D4 (review M1): a run entry a person amended is the person's. Runs create entries at
-/// version 1 and only move them to `superseded`, so a live run entry past version 1 was edited by
-/// a person: a later capture write on its folded subject answers `PersonHolds` naming it, writes
-/// nothing, and the person's text stays.
+/// MOD-164 D4 (review M1), MOD-166 D3: a run entry a person amended is the person's. The amend
+/// marks it `person_touched`, so a later capture write on its folded subject answers `PersonHolds`
+/// naming it, writes nothing, and the person's text stays.
 async fn run_memory_keeps_a_run_entry_a_person_amended<S: WriteStore>(store: &S) {
     const CASE: &str = "run_memory_keeps_a_run_entry_a_person_amended";
     let a = Uuid::now_v7();
@@ -39189,6 +39191,10 @@ async fn run_memory_keeps_a_run_entry_a_person_amended<S: WriteStore>(store: &S)
         (MemorySource::Run, 2),
         "{CASE}: the amend keeps the run's source and moves the version"
     );
+    assert!(
+        !written.freshness.person_touched && amended.freshness.person_touched,
+        "{CASE}: the amend, a person's verb, marks the run's entry person-touched (D3)"
+    );
 
     let retry = store.create_step(capture_row(run, 2)).await.expect(CASE).id;
     assert_eq!(
@@ -39215,6 +39221,93 @@ async fn run_memory_keeps_a_run_entry_a_person_amended<S: WriteStore>(store: &S)
         2,
         "{CASE}: the amended entry gained no revision"
     );
+}
+
+/// MOD-166 D1-D3: a person's entry and a run's entry are written untrusted, untouched, unflagged,
+/// unpinned, unstamped and with a zero baseline, and read back so. A person's amend marks only
+/// `person_touched`; a retire and a supersede leave the freshness as it was. Every revision those
+/// writers wrote names its author.
+async fn memory_freshness_starts_empty<S: WriteStore>(store: &S) {
+    const CASE: &str = "memory_freshness_starts_empty";
+    let empty = MemoryFreshness::default();
+    let a = Uuid::now_v7();
+    let (_, _, step) = capture_step(CASE, store, a).await;
+
+    let person = memory_create(CASE, store, ids::PROJECT_HTUI, "Fresh person", "Kept.").await;
+    let run = run_memory_created(
+        CASE,
+        store
+            .write_run_memory(
+                StepFence::Lease(a),
+                step,
+                run_memory_new(CASE, step, "Fresh run", "Kept too."),
+            )
+            .await
+            .expect(CASE),
+    );
+    assert_eq!(
+        (&person.freshness, &run.freshness),
+        (&empty, &empty),
+        "{CASE}: both writers start an entry with an empty freshness"
+    );
+    let listed = memory_list(CASE, store, ids::PROJECT_HTUI, None).await;
+    assert!(
+        listed.iter().all(|row| row.freshness == empty),
+        "{CASE}: and the store reads it back empty: {listed:?}"
+    );
+
+    let amended = memory_updated(
+        CASE,
+        store
+            .amend_memory_entry(person.id, 1, memory_patch(CASE, None, Some("Amended.")))
+            .await
+            .expect(CASE),
+    );
+    let retired = memory_updated(
+        CASE,
+        store
+            .retire_memory_entry(run.id, 1, ids::USER, Some(ids::BOX))
+            .await
+            .expect(CASE),
+    );
+    let (old, new) = memory_superseded(
+        CASE,
+        store
+            .supersede_memory_entry(
+                amended.id,
+                2,
+                memory_new(CASE, MemoryKind::Fact, "Fresh person", "Replaced."),
+            )
+            .await
+            .expect(CASE),
+    );
+    let touched = MemoryFreshness {
+        person_touched: true,
+        ..MemoryFreshness::default()
+    };
+    assert_eq!(
+        [
+            &amended.freshness,
+            &retired.freshness,
+            &old.freshness,
+            &new.freshness
+        ],
+        [&touched, &empty, &touched, &empty],
+        "{CASE}: the amend marks person_touched; retire and supersede move no freshness"
+    );
+    let mut listed = memory_list(CASE, store, ids::PROJECT_HTUI, None).await;
+    listed.sort_by_key(|row| row.id);
+    let mut expected = vec![retired, old, new];
+    expected.sort_by_key(|row| row.id);
+    assert_eq!(listed, expected, "{CASE}: the store reads the heads back");
+
+    for row in &expected {
+        let history = memory_history(CASE, store, row.id).await;
+        assert!(
+            history.iter().all(|rev| rev.author_id.is_some()),
+            "{CASE}: a person's or a run's revision names its author: {history:?}"
+        );
+    }
 }
 
 /// MOD-164 D4: a capture step writes at most [`MEMORY_RUN_WRITE_CAP`] entries, counted over every

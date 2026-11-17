@@ -23,7 +23,8 @@
 //! - [`PersonaRow`] keeps `persona`'s two `JSONB` columns wrapped in [`Json`], which `query_as!`
 //!   can decode where the model's blob types have no `sqlx::Type` (MOD-26 B-15).
 //! - [`MemoryEntryRow`] is `memory_entry` flat (MOD-164 D2): [`MemoryEntry`] nests the run's
-//!   provenance, its evidence (`JSONB`, wrapped in [`Json`]) and its usage counters.
+//!   provenance, its evidence (`JSONB`, wrapped in [`Json`]), its usage counters and its
+//!   freshness (MOD-166 D2).
 //!
 //! Field order is load-bearing: `query_as!` binds result columns to fields positionally, so the
 //! `SELECT` list in `read.rs` is written in the order declared here.
@@ -32,11 +33,13 @@ use chrono::{DateTime, Utc};
 use htui_core::model::{
     Activation, AgentId, Binding, BindingKey, BindingKind, BindingLevel, BindingRef, BoxId,
     CommandId, EnvPreset, EnvPresetId, EnvValue, GateOutcome, ItemId, ItemKindId, LinkNode,
-    McpServer, McpServerId, McpTransport, MemoryEntry, MemoryEntryId, MemoryEvidence, MemoryKind,
-    MemorySource, MemoryState, MemoryUsage, ParseEnumError, Persona, PersonaId, PersonaPermission,
-    PersonaTools, PhaseId, ProjectId, RunId, RunKind, RunLanding, RunMode, RunProvenance,
+    McpServer, McpServerId, McpTransport, MemoryEntry, MemoryEntryId, MemoryEvidence,
+    MemoryFreshness, MemoryKind, MemoryPin, MemorySource, MemoryState, MemorySuspicion,
+    MemoryUsage, ParseEnumError, Persona, PersonaId, PersonaPermission, PersonaTools, PhaseId,
+    ProjectId, RepoId, RequirementStamp, RunId, RunKind, RunLanding, RunMode, RunProvenance,
     RunStatus, RunStepSummary, RunSummary, SkillBindingId, SkillId, Status, StepId, StepOpening,
-    StepStatus, TargetId, TargetSource, UpstreamEntry, UserId, VerifyOutcome, WorkspaceId,
+    StepStatus, SuspectReason, TargetId, TargetSource, UpstreamEntry, UserId, VerifyOutcome,
+    WorkspaceId,
 };
 use serde_json::Value;
 use sqlx::types::Json;
@@ -735,11 +738,35 @@ pub(crate) struct MemoryEntryRow {
     pub(crate) shown_done: i32,
     /// `memory_entry.shown_failed`.
     pub(crate) shown_failed: i32,
+    /// `memory_entry.trusted` (MOD-166 D1).
+    pub(crate) trusted: bool,
+    /// `memory_entry.person_touched` (MOD-166 D3).
+    pub(crate) person_touched: bool,
+    /// `memory_entry.suspect_reason`.
+    pub(crate) suspect_reason: Option<SuspectReason>,
+    /// `memory_entry.suspect_since`.
+    pub(crate) suspect_since: Option<DateTime<Utc>>,
+    /// `memory_entry.pin_repo_id`.
+    pub(crate) pin_repo_id: Option<RepoId>,
+    /// `memory_entry.pin_commit`.
+    pub(crate) pin_commit: Option<String>,
+    /// `memory_entry.pin_paths`.
+    pub(crate) pin_paths: Option<Vec<String>>,
+    /// `memory_entry.pin_box_id`.
+    pub(crate) pin_box_id: Option<BoxId>,
+    /// `memory_entry.requirement_stamps`.
+    pub(crate) requirement_stamps: Json<Vec<RequirementStamp>>,
+    /// `memory_entry.baseline_shown`.
+    pub(crate) baseline_shown: i32,
+    /// `memory_entry.baseline_failed`.
+    pub(crate) baseline_failed: i32,
 }
 
 impl From<MemoryEntryRow> for MemoryEntry {
     /// `provenance` is `Some` iff the entry is a run's (`chk_memory_entry_person_has_no_run` keeps
-    /// a person's columns NULL, and its `item_id` is not read as provenance).
+    /// a person's columns NULL, and its `item_id` is not read as provenance). `freshness.suspect`
+    /// is `Some` iff both suspect columns are set, and `freshness.pin` iff the commit and the
+    /// paths are (`chk_memory_entry_suspect` and `chk_memory_entry_pin` set each pair together).
     fn from(row: MemoryEntryRow) -> Self {
         let provenance = (row.source == MemorySource::Run).then_some(RunProvenance {
             run_id: row.run_id,
@@ -769,6 +796,29 @@ impl From<MemoryEntryRow> for MemoryEntry {
                 shown: row.shown_steps,
                 done: row.shown_done,
                 failed: row.shown_failed,
+            },
+            freshness: MemoryFreshness {
+                trusted: row.trusted,
+                person_touched: row.person_touched,
+                suspect: row
+                    .suspect_reason
+                    .zip(row.suspect_since)
+                    .map(|(reason, since)| MemorySuspicion { reason, since }),
+                pin: row
+                    .pin_commit
+                    .zip(row.pin_paths)
+                    .map(|(commit, paths)| MemoryPin {
+                        repo_id: row.pin_repo_id,
+                        commit,
+                        paths,
+                        box_id: row.pin_box_id,
+                    }),
+                stamps: row.requirement_stamps.0,
+                baseline: MemoryUsage {
+                    shown: row.baseline_shown,
+                    done: 0,
+                    failed: row.baseline_failed,
+                },
             },
         }
     }

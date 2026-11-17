@@ -76,8 +76,8 @@ use crate::model::{
     mcp_server_patch_refusal, new_mcp_server_refusal, resolve_mcp,
 };
 use crate::model::{
-    CAPTURE_KEY, MEMORY_RUN_WRITE_CAP, MemorySource, MemoryUsage, NewRunMemory, RunMemoryWrite,
-    RunProvenance,
+    CAPTURE_KEY, MEMORY_RUN_WRITE_CAP, MemoryFreshness, MemorySource, MemoryUsage, NewRunMemory,
+    RunMemoryWrite, RunProvenance,
 };
 use crate::model::{
     COLLECT_KEY, CollectConsent, CollectSettle, CollectState, NewRunCollect, PREPARE_KEY,
@@ -10980,6 +10980,8 @@ struct MemoryEdit {
     superseded_by: Option<MemoryEntryId>,
     /// Whether `confirmed_at` moves to now (plan D3: an amend does; retire and supersede do not).
     restamp: bool,
+    /// Whether `person_touched` turns on (MOD-166 D3: an amend, only a person's verb, does).
+    touch: bool,
     /// The revision's `author_id`.
     author_id: UserId,
     /// The revision's `box_id`.
@@ -10998,6 +11000,7 @@ impl MemoryEdit {
             to: None,
             superseded_by: None,
             restamp: true,
+            touch: true,
             author_id: patch.author_id,
             box_id: patch.box_id,
             reason: "amended",
@@ -11013,6 +11016,7 @@ impl MemoryEdit {
             to: Some(MemoryState::Retired),
             superseded_by: None,
             restamp: false,
+            touch: false,
             author_id,
             box_id,
             reason: "retired",
@@ -11029,6 +11033,7 @@ impl MemoryEdit {
             to: Some(MemoryState::Superseded),
             superseded_by: Some(new.id),
             restamp: false,
+            touch: false,
             author_id: new.created_by,
             box_id: new.box_id,
             reason: "superseded",
@@ -11153,6 +11158,7 @@ impl State {
             provenance: None,
             evidence: None,
             usage: MemoryUsage::default(),
+            freshness: MemoryFreshness::default(),
         };
         self.memory_revisions.push(MemoryRevision {
             entry_id: row.id,
@@ -11161,7 +11167,7 @@ impl State {
             subject: row.subject.clone(),
             body: row.body.clone(),
             state: row.state,
-            author_id: new.created_by,
+            author_id: Some(new.created_by),
             box_id: new.box_id,
             reason: "created".to_owned(),
             created_at: now,
@@ -11236,6 +11242,9 @@ impl State {
         if edit.restamp {
             row.confirmed_at = now;
         }
+        if edit.touch {
+            row.freshness.person_touched = true;
+        }
         let head = row.clone();
         self.memory_revisions.push(MemoryRevision {
             entry_id: id,
@@ -11244,7 +11253,7 @@ impl State {
             subject: head.subject.clone(),
             body: head.body.clone(),
             state: head.state,
-            author_id: edit.author_id,
+            author_id: Some(edit.author_id),
             box_id: edit.box_id,
             reason: edit.reason.to_owned(),
             created_at: now,
@@ -11362,7 +11371,7 @@ impl State {
             .map(|entry| {
                 (
                     entry.id,
-                    run_memory_held_by_a_person(entry.source, entry.version),
+                    run_memory_held_by_a_person(entry.source, entry.freshness.person_touched),
                 )
             });
         if let Some((existing, true)) = holder {

@@ -76,6 +76,7 @@ use htui_core::model::{
 };
 use htui_core::model::{IntegrateMode, Integration, IntegrationState, LandOutcome};
 use htui_core::model::{NewRunPlan, PlanAdmission, PlanStatus, PlanToAdmit, RunPlan, RunPlanId};
+use htui_core::model::{RequirementStamp, SuspectReason};
 use htui_core::prompt::DEFAULT_TEMPLATES;
 use htui_core::prompt::settings::{SettingKey, rung_refusal, validate};
 use htui_core::qdrant::{QDRANT_URL_KEY, QdrantUrl, StoredQdrantUrl};
@@ -1481,6 +1482,8 @@ struct MemoryEdit {
     superseded_by: Option<MemoryEntryId>,
     /// `confirmed_at = now()`: an amend only (plan D3).
     restamp: bool,
+    /// `person_touched = true`: an amend only, a person's verb (MOD-166 D3).
+    touch: bool,
     author_id: UserId,
     box_id: Option<BoxId>,
     reason: &'static str,
@@ -1523,7 +1526,18 @@ async fn memory_cas_head(
                evidence      AS "evidence: Json<MemoryEvidence>",
                shown_steps,
                shown_done,
-               shown_failed
+               shown_failed,
+               trusted,
+               person_touched,
+               suspect_reason AS "suspect_reason: SuspectReason",
+               suspect_since,
+               pin_repo_id   AS "pin_repo_id: RepoId",
+               pin_commit,
+               pin_paths,
+               pin_box_id    AS "pin_box_id: BoxId",
+               requirement_stamps AS "requirement_stamps: Json<Vec<RequirementStamp>>",
+               baseline_shown,
+               baseline_failed
           FROM memory_entry WHERE id = $1 FOR UPDATE
         "#,
         id.as_uuid(),
@@ -1591,12 +1605,15 @@ async fn apply_memory_edit(
                 state         = COALESCE($5, state),
                 superseded_by = COALESCE($6, superseded_by),
                 confirmed_at  = CASE WHEN $7::boolean THEN now() ELSE confirmed_at END,
+                person_touched = person_touched OR $11::boolean,
                 version       = version + 1
              WHERE id = $1
             RETURNING id, project_id, kind, subject, body, state, version, confirmed_at,
                       superseded_by, created_by, created_at, updated_at, source, run_id,
                       step_id, item_id, agent_id, model, commit_hash, evidence, shown_steps,
-                      shown_done, shown_failed
+                      shown_done, shown_failed, trusted, person_touched, suspect_reason,
+                      suspect_since, pin_repo_id, pin_commit, pin_paths, pin_box_id,
+                      requirement_stamps, baseline_shown, baseline_failed
         ), v AS (
             INSERT INTO memory_entry_revision (entry_id, version, kind, subject, body, state,
                                                author_id, box_id, reason)
@@ -1625,7 +1642,18 @@ async fn apply_memory_edit(
                u.evidence      AS "evidence: Json<MemoryEvidence>",
                u.shown_steps   AS "shown_steps!",
                u.shown_done    AS "shown_done!",
-               u.shown_failed  AS "shown_failed!"
+               u.shown_failed  AS "shown_failed!",
+               u.trusted       AS "trusted!",
+               u.person_touched AS "person_touched!",
+               u.suspect_reason AS "suspect_reason?: SuspectReason",
+               u.suspect_since AS "suspect_since?",
+               u.pin_repo_id   AS "pin_repo_id?: RepoId",
+               u.pin_commit    AS "pin_commit?",
+               u.pin_paths     AS "pin_paths?",
+               u.pin_box_id    AS "pin_box_id?: BoxId",
+               u.requirement_stamps AS "requirement_stamps!: Json<Vec<RequirementStamp>>",
+               u.baseline_shown AS "baseline_shown!",
+               u.baseline_failed AS "baseline_failed!"
           FROM u, v
         "#,
         id.as_uuid(),
@@ -1638,6 +1666,7 @@ async fn apply_memory_edit(
         edit.author_id.as_uuid(),
         edit.box_id.map(BoxId::as_uuid),
         edit.reason,
+        edit.touch,
     )
     .fetch_optional(&mut *conn)
     .await
@@ -1662,7 +1691,9 @@ async fn insert_memory_entry(
             RETURNING id, project_id, kind, subject, body, state, version, confirmed_at,
                       superseded_by, created_by, created_at, updated_at, source, run_id,
                       step_id, item_id, agent_id, model, commit_hash, evidence, shown_steps,
-                      shown_done, shown_failed
+                      shown_done, shown_failed, trusted, person_touched, suspect_reason,
+                      suspect_since, pin_repo_id, pin_commit, pin_paths, pin_box_id,
+                      requirement_stamps, baseline_shown, baseline_failed
         ), v AS (
             INSERT INTO memory_entry_revision (entry_id, version, kind, subject, body, state,
                                                author_id, box_id, reason)
@@ -1691,7 +1722,18 @@ async fn insert_memory_entry(
                e.evidence      AS "evidence: Json<MemoryEvidence>",
                e.shown_steps   AS "shown_steps!",
                e.shown_done    AS "shown_done!",
-               e.shown_failed  AS "shown_failed!"
+               e.shown_failed  AS "shown_failed!",
+               e.trusted       AS "trusted!",
+               e.person_touched AS "person_touched!",
+               e.suspect_reason AS "suspect_reason?: SuspectReason",
+               e.suspect_since AS "suspect_since?",
+               e.pin_repo_id   AS "pin_repo_id?: RepoId",
+               e.pin_commit    AS "pin_commit?",
+               e.pin_paths     AS "pin_paths?",
+               e.pin_box_id    AS "pin_box_id?: BoxId",
+               e.requirement_stamps AS "requirement_stamps!: Json<Vec<RequirementStamp>>",
+               e.baseline_shown AS "baseline_shown!",
+               e.baseline_failed AS "baseline_failed!"
           FROM e, v
         "#,
         project.as_uuid(),
@@ -1824,7 +1866,9 @@ async fn insert_run_memory_entry(
             RETURNING id, project_id, kind, subject, body, state, version, confirmed_at,
                       superseded_by, created_by, created_at, updated_at, source, run_id,
                       step_id, item_id, agent_id, model, commit_hash, evidence, shown_steps,
-                      shown_done, shown_failed
+                      shown_done, shown_failed, trusted, person_touched, suspect_reason,
+                      suspect_since, pin_repo_id, pin_commit, pin_paths, pin_box_id,
+                      requirement_stamps, baseline_shown, baseline_failed
         ), v AS (
             INSERT INTO memory_entry_revision (entry_id, version, kind, subject, body, state,
                                                author_id, box_id, reason)
@@ -1853,7 +1897,18 @@ async fn insert_run_memory_entry(
                e.evidence      AS "evidence: Json<MemoryEvidence>",
                e.shown_steps   AS "shown_steps!",
                e.shown_done    AS "shown_done!",
-               e.shown_failed  AS "shown_failed!"
+               e.shown_failed  AS "shown_failed!",
+               e.trusted       AS "trusted!",
+               e.person_touched AS "person_touched!",
+               e.suspect_reason AS "suspect_reason?: SuspectReason",
+               e.suspect_since AS "suspect_since?",
+               e.pin_repo_id   AS "pin_repo_id?: RepoId",
+               e.pin_commit    AS "pin_commit?",
+               e.pin_paths     AS "pin_paths?",
+               e.pin_box_id    AS "pin_box_id?: BoxId",
+               e.requirement_stamps AS "requirement_stamps!: Json<Vec<RequirementStamp>>",
+               e.baseline_shown AS "baseline_shown!",
+               e.baseline_failed AS "baseline_failed!"
           FROM e, v
         "#,
         new.id.as_uuid(),
@@ -13849,7 +13904,8 @@ impl WriteStore for PgStore {
     }
 
     /// `memory_cas_head`'s three decisions, then one statement that keeps the state, re-stamps
-    /// `confirmed_at` and writes the `amended` revision (plan D3, D6).
+    /// `confirmed_at`, marks the entry `person_touched` (MOD-166 D3) and writes the `amended`
+    /// revision (plan D3, D6).
     async fn amend_memory_entry(
         &self,
         id: MemoryEntryId,
@@ -13864,6 +13920,7 @@ impl WriteStore for PgStore {
             state: None,
             superseded_by: None,
             restamp: true,
+            touch: true,
             author_id: patch.author_id,
             box_id: patch.box_id,
             reason: "amended",
@@ -13887,6 +13944,7 @@ impl WriteStore for PgStore {
             state: Some(MemoryState::Retired),
             superseded_by: None,
             restamp: false,
+            touch: false,
             author_id,
             box_id,
             reason: "retired",
@@ -13917,6 +13975,7 @@ impl WriteStore for PgStore {
             state: Some(MemoryState::Superseded),
             superseded_by: Some(new.id),
             restamp: false,
+            touch: false,
             author_id: new.created_by,
             box_id: new.box_id,
             reason: "superseded",
@@ -14027,9 +14086,9 @@ impl WriteStore for PgStore {
         }
         let holder = sqlx::query!(
             r#"
-            SELECT id      AS "id: MemoryEntryId",
-                   source  AS "source: MemorySource",
-                   version
+            SELECT id             AS "id: MemoryEntryId",
+                   source         AS "source: MemorySource",
+                   person_touched
               FROM memory_entry
              WHERE project_id = $1 AND state IN ('active','suspect')
                AND lower(btrim(subject)) = lower(btrim($2::text))
@@ -14044,7 +14103,7 @@ impl WriteStore for PgStore {
         .map_err(map_sqlx)?;
 
         let old = match holder {
-            Some(holder) if run_memory_held_by_a_person(holder.source, holder.version) => {
+            Some(holder) if run_memory_held_by_a_person(holder.source, holder.person_touched) => {
                 return Ok(RunMemoryWrite::PersonHolds {
                     existing: holder.id,
                 });
@@ -14057,6 +14116,7 @@ impl WriteStore for PgStore {
                     state: Some(MemoryState::Superseded),
                     superseded_by: Some(new.id),
                     restamp: false,
+                    touch: false,
                     author_id: facts.started_by,
                     box_id: facts.lease_box_id,
                     reason: "superseded",

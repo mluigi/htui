@@ -3133,8 +3133,9 @@ pub trait WriteStore: ReadStore {
     ) -> Result<MemoryEntry>;
 
     /// Compare-and-set amend, one transaction (plan D3, D6): the patched columns, `version + 1`,
-    /// `confirmed_at` = now and a revision with `reason = "amended"`; the state is kept. A patch that
-    /// sets nothing re-confirms the entry. Checked in the order NotFound, divergence, Constraint.
+    /// `confirmed_at` = now and a revision with `reason = "amended"`; the state is kept. Only a
+    /// person amends, so the entry is marked `person_touched` (MOD-166 D3). A patch that sets
+    /// nothing re-confirms the entry. Checked in the order NotFound, divergence, Constraint.
     /// A token that does not match answers `Diverged` with the revision at `expected_version` and
     /// writes nothing.
     ///
@@ -3218,8 +3219,8 @@ pub trait WriteStore: ReadStore {
     ///    written ([`RunMemoryWrite::PersonHolds`]); a run's - it is superseded as
     ///    [`supersede_memory_entry`](WriteStore::supersede_memory_entry) supersedes one
     ///    ([`RunMemoryWrite::Superseded`]). A person's is a `person` entry, or a `run` entry a
-    ///    person amended: one past version 1, since a run only creates entries and only moves
-    ///    them to `superseded` ([`run_memory_held_by_a_person`]).
+    ///    person amended, re-confirmed or trusted (`person_touched`, MOD-166 D3;
+    ///    [`run_memory_held_by_a_person`]).
     ///
     /// Two writes on one step are serialized: Postgres locks the step row `FOR NO KEY UPDATE`
     /// before step 1, so the cap's count in step 4 is never read by two writers at once; the
@@ -4876,14 +4877,15 @@ pub const MEMORY_NEEDS_A_CAPTURE_STEP: &str = "memory_needs_a_capture_step";
 /// [`MEMORY_NEEDS_A_CAPTURE_STEP`].
 pub const MEMORY_EVIDENCE_OUTSIDE_THE_RUN: &str = "memory_evidence_outside_the_run";
 
-/// MOD-164 D4 (review M1): whether a live entry holding a capture write's subject is a person's,
-/// so the run leaves it alone ([`RunMemoryWrite::PersonHolds`]). A `person` entry is; so is a
-/// `run` entry past version 1, since a run only creates entries (version 1) and only moves them
-/// to `superseded` (out of the live set): a live run entry at version 2 or later was amended by a
-/// person, and the text is theirs now. Shared so the two stores cannot disagree.
+/// MOD-164 D4 (review M1), MOD-166 D3: whether a live entry holding a capture write's subject is
+/// a person's, so the run leaves it alone ([`RunMemoryWrite::PersonHolds`]). A `person` entry
+/// is; so is a `run` entry a person amended, re-confirmed or trusted (`person_touched`), since
+/// the text is theirs now. The version no longer tells: the freshness sweep writes revisions too,
+/// so a run entry it flagged sits past version 1 untouched by any person. Shared so the two
+/// stores cannot disagree.
 #[must_use]
-pub fn run_memory_held_by_a_person(source: MemorySource, version: i32) -> bool {
-    source == MemorySource::Person || version > 1
+pub fn run_memory_held_by_a_person(source: MemorySource, person_touched: bool) -> bool {
+    source == MemorySource::Person || person_touched
 }
 
 // ---- MOD-11: the agent writes' refusals (plan D13, B-4..B-6) ----
