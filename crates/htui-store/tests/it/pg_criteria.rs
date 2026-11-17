@@ -16195,5 +16195,124 @@ async fn box_target_and_box_choices_see_another_machine() {
             .all(|choice| choices.at >= choice.last_seen_at),
         "at is the database clock, not before any last_seen_at"
     );
+
+    // MOD-43 M1 R1a: the item's primary repo, checked out nowhere. B names it; A, this box, is
+    // never asked (its isolator answers a local run). A checkout on B empties the list.
+    let project = db
+        .store
+        .item(ids::HTUI_ANA_2)
+        .await
+        .expect("read the item")
+        .expect("the item exists")
+        .project_id;
+    let core = db
+        .store
+        .create_repo(NewRepo {
+            id: RepoId::new(),
+            project_id: project,
+            name: "m43-core".to_owned(),
+            remote_url: None,
+            default_branch: "main".to_owned(),
+            is_primary: true,
+        })
+        .await
+        .expect("a primary repo");
+    let no_checkout = async || -> Vec<(BoxId, Vec<String>)> {
+        db.store
+            .box_choices(ids::HTUI_ANA_2)
+            .await
+            .expect("the box choices")
+            .boxes
+            .into_iter()
+            .map(|choice| (choice.box_id, choice.no_checkout))
+            .collect()
+    };
+    let found = no_checkout().await;
+    assert!(
+        found.contains(&(other, vec!["m43-core".to_owned()]))
+            && found.contains(&(db.store.this_box(), Vec::new())),
+        "B has no checkout of the primary; A is not asked: {found:?}"
+    );
+    db.store
+        .upsert_repo_box_path(&htui_core::model::RepoBoxPath {
+            repo_id: core.id,
+            box_id: other,
+            local_path: "/src/m43-core".to_owned(),
+            updated_at: Utc::now(),
+        })
+        .await
+        .expect("a checkout on B");
+    assert!(
+        no_checkout()
+            .await
+            .iter()
+            .all(|(_, repos)| repos.is_empty()),
+        "a checkout on B empties the list"
+    );
+    db.drop_db().await;
+}
+
+/// MOD-43 M1 R1a (P2): two machines of one hostname asking at once. A's first ask holds the plain
+/// name uncommitted, so B's ask reads it free and its insert waits on A's row; once A commits,
+/// B's insert hits `uq_target_name` and is retried once under the suffixed name, as `MemStore`
+/// picks it, instead of failing `target_name_taken`.
+#[tokio::test(flavor = "multi_thread")]
+async fn box_target_retries_a_name_a_concurrent_first_ask_took() {
+    let Some(db) = common::demo_db().await else {
+        return;
+    };
+    let (b, _root) = second_box(&db).await;
+    let here = db.store.this_box();
+    let other = b.this_box();
+    let hostname = db
+        .store
+        .boxes()
+        .await
+        .expect("A lists the boxes")
+        .into_iter()
+        .find(|record| record.row.id == other)
+        .expect("B's box is one of this user's")
+        .row
+        .hostname;
+    let [plain, suffixed] = htui_core::model::box_target_names(&hostname, other);
+
+    let mut holder = db.pool.begin().await.expect("A's first ask begins");
+    sqlx::query("INSERT INTO target (name, kind, box_id) VALUES ($1, 'local', $2)")
+        .bind(&plain)
+        .bind(here.as_uuid())
+        .execute(&mut *holder)
+        .await
+        .expect("A's local row under the plain name, not committed");
+    let asking = tokio::spawn(async move { b.box_target(other).await });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        let waiting: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_stat_activity
+              WHERE datname = current_database() AND wait_event_type = 'Lock'
+                AND query LIKE '%INSERT INTO target%'",
+        )
+        .fetch_one(&db.pool)
+        .await
+        .expect("read the waiting backends");
+        if waiting > 0 {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "B's insert never waited on A's row"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    holder.commit().await.expect("A's first ask commits");
+
+    let bound = asking
+        .await
+        .expect("B's ask does not panic")
+        .expect("B's ask takes the suffixed name");
+    assert_eq!(
+        (bound.kind, bound.box_id, bound.name),
+        (TargetKind::Local, Some(other), suffixed),
+        "the plain name lost the race, so the suffixed one is taken"
+    );
     db.drop_db().await;
 }

@@ -9089,6 +9089,7 @@ mod tests {
             executor,
             last_seen_at: run_on_clock() - ago,
             missing: missing.iter().map(|tag| (*tag).to_owned()).collect(),
+            no_checkout: Vec::new(),
         }
     }
 
@@ -9253,6 +9254,83 @@ mod tests {
         );
         assert!(shell.emit.take().is_empty(), "closing sends nothing");
         assert!(!pane.captures_input());
+    }
+
+    /// `choices` with `SECOND-BOX` lacking a checkout of `repos`.
+    fn second_without_checkout(mut choices: BoxChoices, repos: &[&str]) -> BoxChoices {
+        for choice in &mut choices.boxes {
+            if choice.box_id == second() {
+                choice.no_checkout = repos.iter().map(|repo| (*repo).to_owned()).collect();
+            }
+        }
+        choices
+    }
+
+    /// The engine's `NoCheckout` sentence for `SECOND-BOX`.
+    const SECOND_NO_CHECKOUT: &str = "box SECOND-BOX has no checkout of core, docs; open htui on \
+                                      that box and set the path in Settings \u{203a} Hierarchy, \
+                                      or choose another box";
+
+    /// MOD-43 M1 R1a: a box with no checkout of the item's repos is listed, says so in place of
+    /// `ready`, and `y` on it puts the engine's sentence on the status line and sends nothing.
+    #[tokio::test]
+    async fn a_box_with_no_checkout_is_listed_but_not_chosen() {
+        let shell = Shell::new();
+        let (mut pane, _) = driven(&shell, true).await;
+        pane.on_key(shift('O'), &mut shell.ctx());
+        let _ = shell.emit.take();
+        pane.on_reply(
+            &choices_reply(second_without_checkout(
+                run_on_choices(&[]),
+                &["core", "docs"],
+            )),
+            &mut shell.ctx(),
+        );
+        // Wide enough for the whole line.
+        let joined = drawn_at(&pane, &shell, 100, 16).join("\n");
+        assert!(
+            joined.contains("worker \u{b7} seen 4 min \u{b7} no checkout of core, docs"),
+            "{joined}"
+        );
+        // DESKTOP-HTUI, then ODD-BOX, then SECOND-BOX.
+        for _ in 0..2 {
+            pane.on_key(key(KeyCode::Char('j')), &mut shell.ctx());
+        }
+        pane.on_key(key(KeyCode::Char('y')), &mut shell.ctx());
+        let emitted = shell.emit.take();
+        assert!(
+            matches!(emitted.as_slice(), [Action::Error(sentence)]
+                if sentence == SECOND_NO_CHECKOUT),
+            "{emitted:?}"
+        );
+        assert!(pane.captures_input(), "the picker stays up");
+    }
+
+    /// MOD-43 M1 R1a: the offer lists a box with the tags but no checkout, and `y` on it is
+    /// refused before `Unblock`, so the item is never unblocked for a start that would fail.
+    #[tokio::test]
+    async fn the_offer_never_unblocks_for_a_box_with_no_checkout() {
+        let shell = Shell::new();
+        let mut pane = refused_for_gpu(&shell).await;
+        pane.on_reply(
+            &choices_reply(second_without_checkout(
+                run_on_choices(&["gpu"]),
+                &["core", "docs"],
+            )),
+            &mut shell.ctx(),
+        );
+        let joined = drawn_at(&pane, &shell, 100, 16).join("\n");
+        assert!(joined.contains("no checkout of core, docs"), "{joined}");
+        // ODD-BOX, then SECOND-BOX.
+        pane.on_key(key(KeyCode::Char('j')), &mut shell.ctx());
+        pane.on_key(key(KeyCode::Char('y')), &mut shell.ctx());
+        let emitted = shell.emit.take();
+        assert!(
+            matches!(emitted.as_slice(), [Action::Error(sentence)]
+                if sentence == SECOND_NO_CHECKOUT),
+            "no Unblock, only the reason: {emitted:?}"
+        );
+        assert!(pane.captures_input(), "the offer stays up");
     }
 
     #[tokio::test]

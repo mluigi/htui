@@ -48299,6 +48299,30 @@ async fn box_choices_list_machines_with_executor_age_and_missing_tags<S: WriteSt
         "{CASE}: a declared tag leaves missing"
     );
 
+    // MOD-43 M1 (P7): the item's primary repo has no checkout anywhere. Another machine names
+    // it; this box never does, because its isolator answers a local run.
+    store
+        .create_repo(new_repo(ids::PROJECT_HTUI, "m43-choices-core", true))
+        .await
+        .expect(CASE);
+    let (choices, mine) = choice_of(item).await;
+    assert_eq!(
+        mine.no_checkout,
+        Vec::<String>::new(),
+        "{CASE}: this box is never asked for a checkout"
+    );
+    for choice in choices
+        .boxes
+        .iter()
+        .filter(|choice| choice.box_id != ids::BOX)
+    {
+        assert_eq!(
+            choice.no_checkout,
+            tags(&["m43-choices-core"]),
+            "{CASE}: another machine names the primary it has no checkout of"
+        );
+    }
+
     not_found_on(
         CASE,
         store.box_choices(ItemId::new()).await,

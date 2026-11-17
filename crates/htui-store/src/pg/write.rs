@@ -23,6 +23,7 @@ use std::collections::BTreeSet;
 use chrono::{DateTime, TimeDelta, Utc};
 use htui_core::model::ItemState;
 use htui_core::model::StepRole;
+use htui_core::model::box_::{ScopeRepo, no_checkout_of};
 use htui_core::model::link::{
     ArtifactLinkKind, DocumentLink, DocumentRef, ItemArtifactLink, ItemLink, LinkKind,
     LinkedDocument, ProposeDocumentLink, ProposeLink, WithdrawDocumentLink, WithdrawLink,
@@ -4627,8 +4628,10 @@ impl WriteStore for PgStore {
 
     /// MOD-43 M1 (P2): one transaction. The box is read `FOR NO KEY UPDATE` (`FOR SHARE` would
     /// let two first asks both pass the name read, and one fail on `uq_target_name`), so two first
-    /// asks are serialised; the row is inserted `ON CONFLICT (box_id) WHERE kind = 'local' DO
-    /// NOTHING` and read back.
+    /// asks of one box are serialised; the row is inserted `ON CONFLICT (box_id) WHERE kind =
+    /// 'local' DO NOTHING` and read back. Two machines of one hostname are not serialised: the
+    /// insert runs in a savepoint, and a plain name another first ask committed meanwhile
+    /// (`uq_target_name`) is retried once under the suffixed one.
     async fn box_target(&self, box_id: BoxId) -> Result<Target> {
         let mut tx = self.pool.begin().await.map_err(map_sqlx)?;
         let machine = sqlx::query!(
@@ -4658,25 +4661,43 @@ impl WriteStore for PgStore {
             return Ok(bound);
         }
         let [plain, suffixed] = box_target_names(&machine.hostname, box_id);
-        let name = if target_name_held(&mut tx, &plain, None).await? {
-            suffixed
+        let mut name = if target_name_held(&mut tx, &plain, None).await? {
+            suffixed.clone()
         } else {
             plain
         };
         let id = TargetId::new();
-        sqlx::query!(
-            r#"
-            INSERT INTO target (id, name, kind, box_id)
-            VALUES ($1, $2, 'local', $3)
-            ON CONFLICT (box_id) WHERE kind = 'local' DO NOTHING
-            "#,
-            id.as_uuid(),
-            name,
-            box_id.as_uuid(),
-        )
-        .execute(&mut *tx)
-        .await
-        .map_err(|err| target_write_refused(err, id, Some(&name)))?;
+        // Each insert in a savepoint: a first ask of another box under the same hostname can
+        // commit the plain name after the read above, and its `uq_target_name` failure is
+        // retried once under the suffixed name, as `MemStore` picks it.
+        loop {
+            let mut attempt = sqlx::Connection::begin(&mut *tx).await.map_err(map_sqlx)?;
+            let inserted = sqlx::query!(
+                r#"
+                INSERT INTO target (id, name, kind, box_id)
+                VALUES ($1, $2, 'local', $3)
+                ON CONFLICT (box_id) WHERE kind = 'local' DO NOTHING
+                "#,
+                id.as_uuid(),
+                name,
+                box_id.as_uuid(),
+            )
+            .execute(&mut *attempt)
+            .await;
+            match inserted {
+                Ok(_) => {
+                    attempt.commit().await.map_err(map_sqlx)?;
+                    break;
+                }
+                Err(sqlx::Error::Database(db))
+                    if db.constraint() == Some("uq_target_name") && name != suffixed =>
+                {
+                    attempt.rollback().await.map_err(map_sqlx)?;
+                    name.clone_from(&suffixed);
+                }
+                Err(err) => return Err(target_write_refused(err, id, Some(&name))),
+            }
+        }
         let bound = bound_local_target(&mut tx, box_id)
             .await?
             .ok_or_else(|| StoreError::Backend(format!("box {box_id}'s local target is gone")))?;
@@ -4685,9 +4706,10 @@ impl WriteStore for PgStore {
     }
 
     /// MOD-43 M1 (P4): one repeatable-read snapshot. The machines with their missing tags
-    /// (`missing_tags`' predicate and `COLLATE "C"` order, per box in an `ARRAY` subquery), then
-    /// `clock_timestamp()` and the item's existence: read after the rows, `at` is not before any
-    /// `last_seen_at` the snapshot shows.
+    /// (`missing_tags`' predicate and `COLLATE "C"` order, per box in an `ARRAY` subquery), the
+    /// item's project repos with the boxes that have a checkout of each (for [`no_checkout_of`];
+    /// none asked of this box, P7), then `clock_timestamp()` and the item's existence: read after
+    /// the rows, `at` is not before any `last_seen_at` the snapshot shows.
     async fn box_choices(&self, item: ItemId) -> Result<BoxChoices> {
         let mut tx = begin_repeatable_read(&self.pool).await?;
         let rows = sqlx::query!(
@@ -4703,6 +4725,19 @@ impl WriteStore for PgStore {
             "#,
             item.as_uuid(),
             self.this_user().as_uuid(),
+        )
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(map_sqlx)?;
+        let repos = sqlx::query!(
+            r#"
+            SELECT r.id AS "id: RepoId", r.name, r.is_primary, i.touched_paths,
+                   ARRAY(SELECT p.box_id FROM repo_box_path p WHERE p.repo_id = r.id)
+                       AS "checked_out!"
+              FROM item i JOIN repo r ON r.project_id = i.project_id
+             WHERE i.id = $1
+            "#,
+            item.as_uuid(),
         )
         .fetch_all(&mut *tx)
         .await
@@ -4724,11 +4759,30 @@ impl WriteStore for PgStore {
                 id: item.to_string(),
             });
         }
+        let touched = repos
+            .first()
+            .map_or(&[][..], |repo| repo.touched_paths.as_slice());
+        let scope: Vec<ScopeRepo<'_>> = repos
+            .iter()
+            .map(|repo| (repo.id, repo.name.as_str(), repo.is_primary))
+            .collect();
+        let no_checkout = |box_id: BoxId| {
+            if box_id == self.this_box {
+                return Vec::new();
+            }
+            no_checkout_of(touched, &scope, |id| {
+                repos
+                    .iter()
+                    .find(|repo| repo.id == id)
+                    .is_some_and(|repo| repo.checked_out.contains(&box_id.as_uuid()))
+            })
+        };
         Ok(BoxChoices {
             at: head.at,
             boxes: rows
                 .into_iter()
                 .map(|row| BoxChoice {
+                    no_checkout: no_checkout(row.box_id),
                     box_id: row.box_id,
                     hostname: row.hostname,
                     executor: Executor::of(&row.settings),

@@ -4,14 +4,17 @@
 //! `WriteStore::box_choices` ([`StoreRequest::RunOnChoices`](crate::store_worker::StoreRequest::RunOnChoices)); the picker lists this user's
 //! machines, each on two lines: its hostname (`· this box` on this box), then its executor, how
 //! long ago it was last seen (by the database's clock, so this box's clock never skews it) and
-//! the item's required tags it lacks, or `ready`. `j`/`k` move, `y` chooses, `n`/`Esc` closes
-//! ([`views::RUNS_PICK`](crate::keys::views::RUNS_PICK)). A box that lacks tags, or whose
-//! executor this build does not know, is listed dim, and `y` on it says why on the status line.
+//! the item's required tags it lacks, else the item's repos it has no checkout of, or `ready`.
+//! `j`/`k` move, `y` chooses, `n`/`Esc` closes
+//! ([`views::RUNS_PICK`](crate::keys::views::RUNS_PICK)). A box that lacks tags or a checkout, or
+//! whose executor this build does not know, is listed dim, and `y` on it says why on the status
+//! line and sends nothing.
 //!
 //! The offer (P12, `R-ORCH-10`): a plain `R` whose start is refused for missing tags opens the
 //! picker over only the boxes that have them. Choosing one unblocks the item the refusal blocked
-//! ([`RunOnStage::Unblocking`]) and, once `Unblocked` comes back, starts it there. The offer is
-//! unsolicited, so any key but its own drops it.
+//! ([`RunOnStage::Unblocking`]) and, once `Unblocked` comes back, starts it there; a box with no
+//! checkout is refused before the unblock, so the offer never unblocks an item it cannot start.
+//! The offer is unsolicited, so any key but its own drops it.
 
 use chrono::{DateTime, TimeDelta, Utc};
 use htui_core::model::{
@@ -129,17 +132,20 @@ impl Picker {
         title(self.offer.as_deref())
     }
 
-    /// A box's two lines: its hostname, then `executor · seen <age> · ready|needs <tags>`.
+    /// A box's two lines: its hostname, then
+    /// `executor · seen <age> · ready|needs <tags>|no checkout of <repos>`.
     fn lines(&self, choice: &BoxChoice) -> [String; 2] {
         let host = if self.this_box == Some(choice.box_id) {
             format!("{} {THIS_BOX}", choice.hostname)
         } else {
             choice.hostname.clone()
         };
-        let fit = if choice.missing.is_empty() {
-            READY.to_owned()
-        } else {
+        let fit = if !choice.missing.is_empty() {
             format!("needs {}", choice.missing.join(", "))
+        } else if !choice.no_checkout.is_empty() {
+            format!("no checkout of {}", choice.no_checkout.join(", "))
+        } else {
+            READY.to_owned()
         };
         let detail = format!(
             "{DETAIL_INDENT}{} \u{b7} seen {} \u{b7} {fit}",
@@ -231,8 +237,9 @@ fn title(offer: Option<&[String]>) -> String {
     )
 }
 
-/// Why `choice` cannot be chosen, or `None`: an executor this build does not know (the engine's
-/// own sentence, P5), then the item's tags it lacks (`R-ORCH-10`'s words).
+/// Why `choice` cannot be chosen, or `None`, in the engine's order: an executor this build does
+/// not know (its own sentence, P5), then the item's tags it lacks (`R-ORCH-10`'s words), then the
+/// item's repos it has no checkout of (the engine's `NoCheckout` sentence, P7).
 pub(super) fn refusal(choice: &BoxChoice) -> Option<String> {
     if let Executor::Other(executor) = &choice.executor {
         return Some(
@@ -244,12 +251,20 @@ pub(super) fn refusal(choice: &BoxChoice) -> Option<String> {
             .to_string(),
         );
     }
-    (!choice.missing.is_empty()).then(|| {
-        format!(
+    if !choice.missing.is_empty() {
+        return Some(format!(
             "box {} is {}",
             choice.hostname,
             missing_tags_failure(&choice.missing)
-        )
+        ));
+    }
+    (!choice.no_checkout.is_empty()).then(|| {
+        TargetRefusal::NoCheckout {
+            name: choice.hostname.clone(),
+            host: choice.hostname.clone(),
+            repos: choice.no_checkout.clone(),
+        }
+        .to_string()
     })
 }
 

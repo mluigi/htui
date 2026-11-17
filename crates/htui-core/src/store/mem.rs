@@ -22,6 +22,7 @@ use crate::clock::Clock;
 #[cfg(feature = "test-support")]
 use crate::clock::TestClock;
 use crate::model::ArtifactLinkId;
+use crate::model::box_::{ScopeRepo, no_checkout_of};
 use crate::model::link::{
     ArtifactLinkKind, DocumentLink, DocumentRef, ItemArtifactLink, LinkedDocument,
     ProposeDocumentLink, ProposeLink, WithdrawDocumentLink, WithdrawLink,
@@ -12718,14 +12719,32 @@ impl State {
     }
 
     /// [`WriteStore::box_choices`] (MOD-43 M1, P4): the item first, then this user's machines by
-    /// hostname bytes and id, each with [`State::missing_for`]'s set.
+    /// hostname bytes and id, each with [`State::missing_for`]'s set and the repos of the item's
+    /// default scope it has no checkout of ([`no_checkout_of`]; none for this box, P7).
     fn box_choices(
         &self,
         user: Option<UserId>,
         item: ItemId,
         at: DateTime<Utc>,
     ) -> Result<BoxChoices> {
-        let required = self.require_item(item)?.required_tags.clone();
+        let head = self.require_item(item)?;
+        let required = head.required_tags.clone();
+        let repos: Vec<ScopeRepo<'_>> = self
+            .repos
+            .values()
+            .filter(|repo| repo.project_id == head.project_id)
+            .map(|repo| (repo.id, repo.name.as_str(), repo.is_primary))
+            .collect();
+        let no_checkout = |box_id: BoxId| {
+            if self.this_box == Some(box_id) {
+                return Vec::new();
+            }
+            no_checkout_of(&head.touched_paths, &repos, |repo| {
+                self.repo_box_paths
+                    .iter()
+                    .any(|path| path.repo_id == repo && path.box_id == box_id)
+            })
+        };
         let mut machines: Vec<&BoxRow> = self
             .boxes
             .values()
@@ -12745,6 +12764,7 @@ impl State {
                 executor: Executor::of(&row.settings),
                 last_seen_at: row.last_seen_at,
                 missing: self.missing_for(&required, row.id),
+                no_checkout: no_checkout(row.id),
             })
             .collect();
         Ok(BoxChoices { at, boxes })
@@ -19200,6 +19220,65 @@ mod tests {
             listed,
             expected.into_iter().map(|(_, id)| id).collect::<Vec<_>>(),
             "both machines of this user, by hostname bytes; not the stranger's"
+        );
+        assert!(
+            choices
+                .boxes
+                .iter()
+                .all(|choice| choice.no_checkout.is_empty()),
+            "a project with no repo needs no checkout"
+        );
+
+        // MOD-43 M1 (P7): the item's primary repo, checked out nowhere. The second machine names
+        // it; this box never does, its isolator answers a local run.
+        let project = store
+            .item(ids::HTUI_ANA_2)
+            .await
+            .expect("the item")
+            .expect("the item exists")
+            .project_id;
+        let core = store
+            .create_repo(NewRepo {
+                id: RepoId::new(),
+                project_id: project,
+                name: "m43-core".to_owned(),
+                remote_url: None,
+                default_branch: "main".to_owned(),
+                is_primary: true,
+            })
+            .await
+            .expect("a primary repo");
+        let no_checkout = async || -> Vec<(BoxId, Vec<String>)> {
+            store
+                .box_choices(ids::HTUI_ANA_2)
+                .await
+                .expect("the box choices")
+                .boxes
+                .into_iter()
+                .map(|choice| (choice.box_id, choice.no_checkout))
+                .collect()
+        };
+        let found = no_checkout().await;
+        assert!(
+            found.contains(&(second, vec!["m43-core".to_owned()]))
+                && found.contains(&(ids::BOX, Vec::new())),
+            "the second machine has no checkout of the primary; this box is not asked: {found:?}"
+        );
+        store
+            .upsert_repo_box_path(&crate::model::RepoBoxPath {
+                repo_id: core.id,
+                box_id: second,
+                local_path: "/src/m43-core".to_owned(),
+                updated_at: Utc::now(),
+            })
+            .await
+            .expect("a checkout on the second machine");
+        assert!(
+            no_checkout()
+                .await
+                .iter()
+                .all(|(_, repos)| repos.is_empty()),
+            "a checkout empties the list"
         );
     }
 
