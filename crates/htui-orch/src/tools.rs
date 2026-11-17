@@ -17,10 +17,13 @@ use htui_agent::event::PermissionOptionKind;
 use htui_agent::prompt_bridge::PromptPort;
 use htui_core::model::{
     BoxId, EnvValue, ItemId, McpPick, McpTransport, ProjectId, RunId, SERVER_NAME,
-    SnapshotMcpServer, SnapshotToolbox, StepId, Transport, UserId,
+    SnapshotEnvPreset, SnapshotMcpServer, SnapshotToolbox, StepId, TogglePick, Transport, UserId,
 };
 use htui_core::prompt::render::HostnameLine;
-use htui_core::prompt::{McpChoice, McpOutcome, SkipReason};
+use htui_core::prompt::{
+    EnvChoice, EnvKeyChoice, EnvOutcome, EnvSource, FrozenCommand, McpChoice, McpOutcome,
+    SkipReason,
+};
 use htui_core::store::StepFence;
 
 /// Everything a session's tools are scoped to. Built by the engine or the chat runtime; never
@@ -349,6 +352,161 @@ fn substitute(
     Ok(resolved)
 }
 
+/// MOD-127 M3 D7: what one step's launch adds to its agent's environment from the run's frozen
+/// env presets, and the record of why.
+///
+/// `env` holds resolved secret **values** and is for the launch only: the `Debug` prints its keys
+/// and never a value, and nothing here is persisted but `choices`, which carry names only.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct EnvPlan {
+    /// The merged variables: for one key, the value of the last preset to apply.
+    pub env: BTreeMap<String, String>,
+    /// Every resolved preset, applied or skipped, in the order they apply.
+    pub choices: Vec<EnvChoice>,
+}
+
+impl EnvPlan {
+    /// Lays `env` over `base` (the project's secrets map, D7), so a preset's key wins over a
+    /// project secret of the same name.
+    pub fn apply(self, base: &mut BTreeMap<String, String>) {
+        base.extend(self.env);
+    }
+}
+
+impl core::fmt::Debug for EnvPlan {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("EnvPlan")
+            .field("env", &self.env.keys().collect::<Vec<_>>())
+            .field("choices", &self.choices)
+            .finish()
+    }
+}
+
+/// MOD-127 M3 D7, D10: the key-level merge of a phase's frozen env presets, and the record of
+/// each.
+///
+/// Pure: no store, no clock, no secret provider. The presets apply in order of **level
+/// ascending, then name bytes** (then id), so for one key the most specific level wins and, at
+/// one level, the preset whose name sorts last; `choices` lists them in that order. Per pick:
+/// - the winning attachment is `off`: skipped `off`, no key;
+/// - a `Secret` an entry names is not in `secrets`: skipped `secret_missing` with that **name**
+///   (the first in order), and the preset contributes **no** key, its literals included;
+/// - else applied: every entry is set, and each key a later applied preset sets again records
+///   that preset's name in `replaced_by` (the last one, whose value the agent gets).
+///
+/// `secrets` is the project's **unmerged** map, as [`plan_mcp`] reads it, so a preset's key
+/// never satisfies another preset's or a server's `Secret`. A pick whose index is outside the
+/// toolbox is dropped; `toolbox: None` (a run made before M3) plans nothing.
+#[must_use]
+pub fn plan_env(
+    toolbox: Option<&SnapshotToolbox>,
+    picks: &[TogglePick],
+    secrets: &BTreeMap<String, String>,
+) -> EnvPlan {
+    let Some(toolbox) = toolbox else {
+        return EnvPlan::default();
+    };
+    let mut rows: Vec<(&SnapshotEnvPreset, &TogglePick)> = picks
+        .iter()
+        .filter_map(|pick| {
+            toolbox
+                .env_presets
+                .get(pick.index)
+                .map(|preset| (preset, pick))
+        })
+        .collect();
+    rows.sort_by(|(a, x), (b, y)| {
+        x.level
+            .cmp(&y.level)
+            .then_with(|| a.name.as_bytes().cmp(b.name.as_bytes()))
+            .then_with(|| a.id.as_uuid().cmp(&b.id.as_uuid()))
+    });
+    let mut plan = EnvPlan::default();
+    // Per key, the choice that set it last: its name goes into every earlier setter's row.
+    let mut last: BTreeMap<String, usize> = BTreeMap::new();
+    for (preset, pick) in rows {
+        let resolved = if pick.active {
+            substitute(&preset.entries, secrets)
+        } else {
+            Err(SkipReason::Off)
+        };
+        let (outcome, keys) = match resolved {
+            Ok(values) => {
+                for key in values.keys() {
+                    last.insert(key.clone(), plan.choices.len());
+                }
+                plan.env.extend(values);
+                let keys = preset
+                    .entries
+                    .iter()
+                    .map(|(key, value)| EnvKeyChoice {
+                        key: key.clone(),
+                        from: match value {
+                            EnvValue::Literal(_) => EnvSource::Literal,
+                            EnvValue::Secret(name) => EnvSource::Secret(name.clone()),
+                        },
+                        replaced_by: None,
+                    })
+                    .collect();
+                (EnvOutcome::Applied, keys)
+            }
+            Err(reason) => (EnvOutcome::Skipped(reason), Vec::new()),
+        };
+        plan.choices.push(EnvChoice {
+            preset: preset.id,
+            name: preset.name.clone(),
+            level: pick.level,
+            activation: if pick.active {
+                htui_core::model::Activation::Always
+            } else {
+                htui_core::model::Activation::Off
+            },
+            active: pick.active,
+            outcome,
+            keys,
+        });
+    }
+    let winners: Vec<String> = plan.choices.iter().map(|c| c.name.clone()).collect();
+    for (index, choice) in plan.choices.iter_mut().enumerate() {
+        for key in &mut choice.keys {
+            key.replaced_by = last
+                .get(&key.key)
+                .filter(|winner| **winner != index)
+                .map(|winner| winners[*winner].clone());
+        }
+    }
+    plan
+}
+
+/// MOD-127 M3 D9: a phase's frozen command picks as the prompt's `commands`, `off` ones
+/// included (the assembler records them `off` and renders only the active ones, in name byte
+/// order). A pick whose index is outside the toolbox is dropped; `toolbox: None` (a run made
+/// before M3) yields none.
+#[must_use]
+pub fn frozen_commands(
+    toolbox: Option<&SnapshotToolbox>,
+    picks: &[TogglePick],
+) -> Vec<FrozenCommand> {
+    let Some(toolbox) = toolbox else {
+        return Vec::new();
+    };
+    picks
+        .iter()
+        .filter_map(|pick| {
+            toolbox
+                .commands
+                .get(pick.index)
+                .map(|command| FrozenCommand {
+                    id: command.id,
+                    name: command.name.clone(),
+                    body: command.body.clone(),
+                    level: pick.level,
+                    active: pick.active,
+                })
+        })
+        .collect()
+}
+
 /// MOD-127 M2 D9: `server`'s `allow` tools pre-approved, as [`pre_approve`] does for htui's own:
 /// one `allow_once` per tool, matched on `mcp__<server>__<tool>` and appended after every rule
 /// the policy holds, and only under the default `ask`. A tool the server also lists in `deny` is
@@ -461,15 +619,16 @@ mod tests {
     use htui_agent::event::{PermissionOption, PermissionOptionKind, ToolCallEvent, ToolKind};
     use htui_agent::permission::evaluate;
     use htui_core::model::{
-        EnvValue, McpPick, McpTransport, SERVER_NAME, SnapshotMcpServer, SnapshotToolbox,
+        Activation, BindingLevel, EnvValue, McpPick, McpTransport, SERVER_NAME, SnapshotCommand,
+        SnapshotEnvPreset, SnapshotMcpServer, SnapshotToolbox, TogglePick,
     };
-    use htui_core::prompt::{McpOutcome, SkipReason};
+    use htui_core::prompt::{EnvKeyChoice, EnvOutcome, EnvSource, McpOutcome, SkipReason};
 
     use std::path::{Path, PathBuf};
 
     use super::{
-        ASKING_TOOLS, ExtraDirRefusal, McpPlan, McpTools, ToolLease, ToolScope, apply_mcp_tools,
-        plan_mcp, pre_approve, pre_approve_server,
+        ASKING_TOOLS, EnvPlan, ExtraDirRefusal, McpPlan, McpTools, ToolLease, ToolScope,
+        apply_mcp_tools, frozen_commands, plan_env, plan_mcp, pre_approve, pre_approve_server,
     };
 
     const SECRET: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
@@ -808,7 +967,7 @@ mod tests {
         let picks = (0..servers.len())
             .map(|server| McpPick {
                 server,
-                level: htui_core::model::BindingLevel::Project,
+                level: BindingLevel::Project,
                 active: true,
             })
             .collect();
@@ -880,10 +1039,7 @@ mod tests {
             ]
         );
         assert!(!plan.choices[0].active);
-        assert_eq!(
-            plan.choices[0].activation,
-            htui_core::model::Activation::Off
-        );
+        assert_eq!(plan.choices[0].activation, Activation::Off);
     }
 
     #[test]
@@ -1166,5 +1322,340 @@ mod tests {
             twice
         };
         assert_eq!(again, deny, "a name is listed once");
+    }
+
+    // -- MOD-127 M3 D7: plan_env --------------------------------------------------------------
+
+    const TEAM_TOKEN: &str = "sentinel-team-token-value-0002";
+
+    fn preset(name: &str, entries: &[(&str, EnvValue)]) -> SnapshotEnvPreset {
+        SnapshotEnvPreset {
+            id: htui_core::model::EnvPresetId::new(),
+            name: name.to_owned(),
+            description: String::new(),
+            entries: entries
+                .iter()
+                .map(|(key, value)| ((*key).to_owned(), value.clone()))
+                .collect(),
+        }
+    }
+
+    fn literal(text: &str) -> EnvValue {
+        EnvValue::Literal(text.to_owned())
+    }
+
+    /// A toolbox of `presets`, each picked active at its paired level.
+    fn presets(rows: Vec<(SnapshotEnvPreset, BindingLevel)>) -> (SnapshotToolbox, Vec<TogglePick>) {
+        let picks = rows
+            .iter()
+            .enumerate()
+            .map(|(index, (_, level))| TogglePick {
+                index,
+                level: *level,
+                active: true,
+            })
+            .collect();
+        (
+            SnapshotToolbox {
+                servers: Vec::new(),
+                commands: Vec::new(),
+                env_presets: rows.into_iter().map(|(preset, _)| preset).collect(),
+            },
+            picks,
+        )
+    }
+
+    fn env_outcomes(plan: &EnvPlan) -> Vec<(&str, EnvOutcome)> {
+        plan.choices
+            .iter()
+            .map(|choice| (choice.name.as_str(), choice.outcome.clone()))
+            .collect()
+    }
+
+    fn key_of<'p>(plan: &'p EnvPlan, preset: &str, key: &str) -> &'p EnvKeyChoice {
+        plan.choices
+            .iter()
+            .find(|choice| choice.name == preset)
+            .and_then(|choice| choice.keys.iter().find(|row| row.key == key))
+            .unwrap_or_else(|| panic!("{preset} records {key}: {:?}", plan.choices))
+    }
+
+    #[test]
+    fn the_most_specific_level_wins_a_key() {
+        // Listed most specific first, so the order of the picks cannot be what decides.
+        let (toolbox, picks) = presets(vec![
+            (
+                preset("phase-env", &[("MODE", literal("phase"))]),
+                BindingLevel::Phase,
+            ),
+            (
+                preset("aaa-global", &[("MODE", literal("global"))]),
+                BindingLevel::Global,
+            ),
+            (
+                preset(
+                    "project-env",
+                    &[("MODE", literal("project")), ("ONLY", literal("p"))],
+                ),
+                BindingLevel::Project,
+            ),
+        ]);
+        let plan = plan_env(Some(&toolbox), &picks, &BTreeMap::new());
+        assert_eq!(
+            plan.env,
+            BTreeMap::from([
+                ("MODE".to_owned(), "phase".to_owned()),
+                ("ONLY".to_owned(), "p".to_owned()),
+            ])
+        );
+        let applied: Vec<&str> = plan.choices.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(
+            applied,
+            ["aaa-global", "project-env", "phase-env"],
+            "the record lists them in the order they apply: level ascending"
+        );
+        assert_eq!(
+            key_of(&plan, "aaa-global", "MODE").replaced_by.as_deref(),
+            Some("phase-env"),
+            "replaced by the preset whose value the agent got, not the next one"
+        );
+        assert_eq!(
+            key_of(&plan, "project-env", "MODE").replaced_by.as_deref(),
+            Some("phase-env")
+        );
+        assert_eq!(key_of(&plan, "project-env", "ONLY").replaced_by, None);
+        assert_eq!(key_of(&plan, "phase-env", "MODE").replaced_by, None);
+    }
+
+    #[test]
+    fn at_one_level_the_later_name_wins_and_the_record_says_replaced() {
+        let (toolbox, picks) = presets(vec![
+            (
+                preset("zz-late", &[("MODE", literal("late"))]),
+                BindingLevel::Project,
+            ),
+            (
+                preset("Early", &[("MODE", literal("early"))]),
+                BindingLevel::Project,
+            ),
+        ]);
+        let plan = plan_env(Some(&toolbox), &picks, &BTreeMap::new());
+        assert_eq!(plan.env.get("MODE").map(String::as_str), Some("late"));
+        assert_eq!(
+            env_outcomes(&plan),
+            [
+                ("Early", EnvOutcome::Applied),
+                ("zz-late", EnvOutcome::Applied)
+            ],
+            "name bytes: `E` sorts before `z`"
+        );
+        let early = key_of(&plan, "Early", "MODE");
+        assert_eq!(early.from, EnvSource::Literal);
+        assert_eq!(early.replaced_by.as_deref(), Some("zz-late"));
+        assert_eq!(key_of(&plan, "zz-late", "MODE").replaced_by, None);
+    }
+
+    #[test]
+    fn an_off_preset_is_listed_and_sets_nothing() {
+        let (toolbox, mut picks) = presets(vec![
+            (
+                preset("quiet", &[("MODE", literal("quiet"))]),
+                BindingLevel::Phase,
+            ),
+            (
+                preset("loud", &[("LEVEL", literal("high"))]),
+                BindingLevel::Project,
+            ),
+        ]);
+        picks[0].active = false;
+        let plan = plan_env(Some(&toolbox), &picks, &BTreeMap::new());
+        assert_eq!(
+            plan.env,
+            BTreeMap::from([("LEVEL".to_owned(), "high".to_owned())])
+        );
+        let quiet = plan
+            .choices
+            .iter()
+            .find(|choice| choice.name == "quiet")
+            .expect("an off preset is listed");
+        assert_eq!(quiet.outcome, EnvOutcome::Skipped(SkipReason::Off));
+        assert_eq!((quiet.active, quiet.activation), (false, Activation::Off));
+        assert!(quiet.keys.is_empty(), "{quiet:?}");
+    }
+
+    #[test]
+    fn a_missing_secret_skips_the_whole_preset() {
+        let (toolbox, picks) = presets(vec![
+            (
+                preset(
+                    "team",
+                    &[
+                        ("MODE", literal("team")),
+                        ("TEAM_TOKEN", EnvValue::Secret("NOT_THERE".to_owned())),
+                    ],
+                ),
+                BindingLevel::Phase,
+            ),
+            (
+                preset("base", &[("MODE", literal("base"))]),
+                BindingLevel::Project,
+            ),
+        ]);
+        let plan = plan_env(Some(&toolbox), &picks, &BTreeMap::new());
+        assert_eq!(
+            plan.env,
+            BTreeMap::from([("MODE".to_owned(), "base".to_owned())]),
+            "not even the literal of a skipped preset is set"
+        );
+        assert_eq!(
+            env_outcomes(&plan),
+            [
+                ("base", EnvOutcome::Applied),
+                (
+                    "team",
+                    EnvOutcome::Skipped(SkipReason::SecretMissing("NOT_THERE".to_owned()))
+                ),
+            ]
+        );
+        assert_eq!(
+            key_of(&plan, "base", "MODE").replaced_by,
+            None,
+            "a skipped preset replaces nothing"
+        );
+        assert!(plan.choices[1].keys.is_empty());
+    }
+
+    #[test]
+    fn a_secret_value_reaches_the_env_and_no_record() {
+        let (toolbox, picks) = presets(vec![(
+            preset(
+                "team",
+                &[("TEAM_TOKEN", EnvValue::Secret("TEAM_SECRET".to_owned()))],
+            ),
+            BindingLevel::Project,
+        )]);
+        let secrets = BTreeMap::from([("TEAM_SECRET".to_owned(), TEAM_TOKEN.to_owned())]);
+        let plan = plan_env(Some(&toolbox), &picks, &secrets);
+        assert_eq!(
+            plan.env.get("TEAM_TOKEN").map(String::as_str),
+            Some(TEAM_TOKEN)
+        );
+        assert_eq!(
+            key_of(&plan, "team", "TEAM_TOKEN").from,
+            EnvSource::Secret("TEAM_SECRET".to_owned()),
+            "the record names the secret"
+        );
+        let record = serde_json::to_string(&plan.choices).expect("encodes");
+        assert!(!record.contains(TEAM_TOKEN), "{record}");
+        assert!(!format!("{plan:?}").contains(TEAM_TOKEN), "{plan:?}");
+        assert!(
+            !serde_json::to_string(&toolbox.env_presets)
+                .expect("encodes")
+                .contains(TEAM_TOKEN),
+            "the frozen set holds names only"
+        );
+    }
+
+    #[test]
+    fn presets_apply_over_project_secrets() {
+        let (toolbox, picks) = presets(vec![(
+            preset(
+                "team",
+                &[
+                    ("SHARED", literal("from-the-preset")),
+                    ("COPY", EnvValue::Secret("SHARED".to_owned())),
+                ],
+            ),
+            BindingLevel::Project,
+        )]);
+        let secrets = BTreeMap::from([
+            ("SHARED".to_owned(), "from-the-project".to_owned()),
+            ("OTHER".to_owned(), "kept".to_owned()),
+        ]);
+        let plan = plan_env(Some(&toolbox), &picks, &secrets);
+        assert_eq!(
+            plan.env.get("COPY").map(String::as_str),
+            Some("from-the-project"),
+            "a preset's `Secret` reads the unmerged project map"
+        );
+        let mut env = secrets.clone();
+        plan.apply(&mut env);
+        assert_eq!(
+            env,
+            BTreeMap::from([
+                ("COPY".to_owned(), "from-the-project".to_owned()),
+                ("OTHER".to_owned(), "kept".to_owned()),
+                ("SHARED".to_owned(), "from-the-preset".to_owned()),
+            ]),
+            "the preset's key wins over the project secret of the same name"
+        );
+    }
+
+    #[test]
+    fn a_snapshot_without_presets_plans_no_env() {
+        let (_, picks) = presets(vec![(
+            preset("team", &[("MODE", literal("team"))]),
+            BindingLevel::Project,
+        )]);
+        assert_eq!(plan_env(None, &picks, &BTreeMap::new()), EnvPlan::default());
+        let empty = SnapshotToolbox {
+            servers: Vec::new(),
+            commands: Vec::new(),
+            env_presets: Vec::new(),
+        };
+        assert_eq!(
+            plan_env(Some(&empty), &picks, &BTreeMap::new()),
+            EnvPlan::default(),
+            "a pick outside the toolbox is dropped"
+        );
+    }
+
+    // -- MOD-127 M3 D9: frozen_commands ------------------------------------------------------
+
+    #[test]
+    fn frozen_commands_carry_each_pick_with_its_body() {
+        let command = |name: &str| SnapshotCommand {
+            id: htui_core::model::CommandId::new(),
+            name: name.to_owned(),
+            description: String::new(),
+            body: format!("Do {name}."),
+        };
+        let toolbox = SnapshotToolbox {
+            servers: Vec::new(),
+            commands: vec![command("review"), command("ship")],
+            env_presets: Vec::new(),
+        };
+        let picks = [
+            TogglePick {
+                index: 1,
+                level: BindingLevel::Phase,
+                active: false,
+            },
+            TogglePick {
+                index: 0,
+                level: BindingLevel::Project,
+                active: true,
+            },
+            TogglePick {
+                index: 7,
+                level: BindingLevel::Project,
+                active: true,
+            },
+        ];
+        let frozen = frozen_commands(Some(&toolbox), &picks);
+        let rows: Vec<(&str, &str, BindingLevel, bool)> = frozen
+            .iter()
+            .map(|c| (c.name.as_str(), c.body.as_str(), c.level, c.active))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("ship", "Do ship.", BindingLevel::Phase, false),
+                ("review", "Do review.", BindingLevel::Project, true),
+            ],
+            "every pick inside the toolbox, `off` included; the assembler orders them"
+        );
+        assert_eq!(frozen[1].id, toolbox.commands[0].id);
+        assert!(frozen_commands(None, &picks).is_empty());
     }
 }
