@@ -1456,6 +1456,19 @@ impl<H: htui_core::store::WorkerHost, P: ReplySink> RunRuntime<H, P> {
         Duration::from_millis(self.shared.sweep_every.load(Ordering::SeqCst))
     }
 
+    /// MOD-43 M2 P6: a hint the store worker heard, as one frame to every subscriber of its item,
+    /// at each one's address, through the same publisher the walks use. Writes and reads nothing.
+    pub fn publish_hint(&self, frame: &RunFrame) {
+        self.shared.publisher.publish(frame);
+    }
+
+    /// MOD-43 M2 P6: the catch-up after the hint listener (re)connects, when any item may have
+    /// moved unheard: every subscriber a `Hinted` frame of its own item, with no run. Writes and
+    /// reads nothing.
+    pub fn hint_every_subscriber(&self) {
+        self.shared.publisher.publish_each(&FrameKind::Hinted);
+    }
+
     /// D158, D189, D190: one recovery sweep on a task of its own. Returns at once: the tick is
     /// skipped while a sweep is still running, and nothing happens without a server.
     ///
@@ -4681,6 +4694,81 @@ mod tests {
             sink.frames_of(ids::HTUI_FEAT_1),
             [11],
             "at its later subscription's address"
+        );
+    }
+
+    /// MOD-43 M2 P6: a hint goes out through `publish`, so it reaches the subscribers of its
+    /// item, each at its own address, and nobody else; its run rides along.
+    #[tokio::test]
+    async fn publish_hint_reaches_only_the_items_subscribers() {
+        let backend = Backend::memory(MemStore::demo());
+        let sink = Recording::default();
+        let mut runtime = runtime();
+        subscribe(&mut runtime, &backend, &sink, 10, ids::HTUI_ANA_2).await;
+        subscribe(&mut runtime, &backend, &sink, 20, ids::HTUI_ANA_2).await;
+        subscribe(&mut runtime, &backend, &sink, 30, ids::HTUI_FEAT_1).await;
+
+        runtime.publish_hint(&RunFrame {
+            item: ids::HTUI_ANA_2,
+            run: Some(ids::RUN_8),
+            kind: FrameKind::Hinted,
+        });
+        let replies = std::mem::take(&mut *sink.0.lock().unwrap_or_else(PoisonError::into_inner));
+        let mut reached: Vec<u64> = replies
+            .iter()
+            .map(|(addr, reply)| {
+                assert!(
+                    matches!(reply, RunReply::Frame(RunFrame { item, run: Some(run), kind: FrameKind::Hinted })
+                        if *item == ids::HTUI_ANA_2 && *run == ids::RUN_8),
+                    "{reply:?} at {addr}"
+                );
+                *addr
+            })
+            .collect();
+        reached.sort_unstable();
+        assert_eq!(reached, [10, 20], "the item's subscribers, and only they");
+
+        runtime.publish_hint(&RunFrame {
+            item: ids::HTUI_FEAT_1,
+            run: None,
+            kind: FrameKind::Events {
+                step: ids::STEP_PLAN,
+            },
+        });
+        assert_eq!(sink.frames_of(ids::HTUI_FEAT_1), [30]);
+    }
+
+    /// MOD-43 M2 P6: the catch-up sends every subscriber one `Hinted` frame of its own item, with
+    /// no run; with nobody subscribed it sends nothing.
+    #[tokio::test]
+    async fn hint_every_subscriber_sends_each_its_own_item() {
+        let backend = Backend::memory(MemStore::demo());
+        let sink = Recording::default();
+        let mut runtime = runtime();
+        runtime.hint_every_subscriber();
+        assert!(sink.frames_of(ids::HTUI_ANA_2).is_empty(), "nobody to hint");
+
+        subscribe(&mut runtime, &backend, &sink, 10, ids::HTUI_ANA_2).await;
+        subscribe(&mut runtime, &backend, &sink, 20, ids::HTUI_FEAT_1).await;
+        runtime.hint_every_subscriber();
+        let mut replies =
+            std::mem::take(&mut *sink.0.lock().unwrap_or_else(PoisonError::into_inner));
+        replies.sort_unstable_by_key(|(addr, _)| *addr);
+        let reached: Vec<(u64, ItemId)> = replies
+            .into_iter()
+            .map(|(addr, reply)| match reply {
+                RunReply::Frame(RunFrame {
+                    item,
+                    run: None,
+                    kind: FrameKind::Hinted,
+                }) => (addr, item),
+                other => panic!("only run-less `Hinted` frames, got {other:?} at {addr}"),
+            })
+            .collect();
+        assert_eq!(
+            reached,
+            [(10, ids::HTUI_ANA_2), (20, ids::HTUI_FEAT_1)],
+            "one frame each, of its own item"
         );
     }
 }

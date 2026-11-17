@@ -222,6 +222,25 @@ impl<P: ReplySink> Publisher<P> {
     pub(crate) fn subscribe(&self, addr: P::Addr, item: ItemId) {
         self.lock().subs.insert(P::subscriber(&addr), (addr, item));
     }
+
+    /// MOD-43 M2 P6: one frame of `kind` to every subscriber, each of **its own** item and with no
+    /// run, at its subscription's address. Nothing goes out before a sink is wired.
+    pub(crate) fn publish_each(&self, kind: &FrameKind) {
+        let state = self.lock();
+        let Some(sink) = state.sink.as_ref() else {
+            return;
+        };
+        for (addr, item) in state.subs.values() {
+            sink.send(
+                addr,
+                RunReply::Frame(RunFrame {
+                    item: *item,
+                    run: None,
+                    kind: kind.clone(),
+                }),
+            );
+        }
+    }
 }
 
 /// MOD-41 blueprint F-9: what [`ChatEnd`] and [`ProgressSink`] publish through, so neither names
