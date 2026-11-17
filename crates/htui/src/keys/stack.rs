@@ -406,6 +406,8 @@ pub static DECLARED: &[(&str, Stack<'static>)] = &[
         "in the env preset delete question",
         views::ENV_PRESETS_CONFIRM,
     ),
+    // MOD-43 M1 P11: Backlog > Runs' run-on picker, appended likewise.
+    ("in the run-on picker", views::RUNS_PICK),
 ];
 
 impl Keys {
@@ -505,7 +507,9 @@ mod tests {
         // MOD-116 M2 D6: the Workspaces tab's question, 106.
         // MOD-116 M3 D14: its chooser and forms, 108.
         // MOD-127 M3 T10: the Commands view's three, 111; M3 T11: the Env presets view's, 114.
-        assert_eq!(DECLARED.len(), 114);
+        // MOD-43 M1 P11: the run-on picker, 115.
+        assert_eq!(DECLARED.len(), 115);
+        assert_eq!(DECLARED[114], ("in the run-on picker", views::RUNS_PICK));
         assert_eq!(
             DECLARED[101],
             ("in the activity panel", views::ACTIVITY_BROWSE)

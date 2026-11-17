@@ -30,6 +30,7 @@
 //! | `c` | run | `CancelRun`, after a `y` |
 //! | `T` | run | a retry of the run's cleanup |
 //! | `u` / `R` | item | `Unblock` / `StartRun` |
+//! | `O` | item | `StartRun` on a box picked from a list (MOD-43 M1, `run_on.rs`) |
 //! | `C` | item | close-out: the counts, a picked resolution, a `y`, the key typed back (D167) |
 //! | `1`-`9` | step with a pending request | `AnswerPermission` with that option (MOD-42 D14) |
 //! | `i` | running engine step | a typed follow-up (`FollowUp`, MOD-70 D14) |
@@ -60,6 +61,7 @@
 //! MOD-144), starting on `Resolution::default_for` (MOD-39 plan P13).
 
 mod execution_graph;
+mod run_on;
 
 use core::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
@@ -71,13 +73,13 @@ use htui_core::model::{
     FollowUpView, ItemId, PREPARE_KEY, PermissionId, RelayOption, RelayOptionKind, RelayView,
     Resolution, RunCommandStatus, RunId, RunKind, RunMode, RunStatus, RunStepSummary, RunSummary,
     STAGE_KEYS, StepId, StepOpening, StepPermission, StepStatus, TargetSource, ToolCallCount,
-    UsageTotals,
+    UsageTotals, missing_tags_in,
 };
 use htui_core::seed::LOCAL_TARGET_ID;
 use htui_orch::closeout::Preview;
 use htui_orch::land::short_hash;
 use htui_orch::target::collect::display_path;
-use htui_orch::{Command, CommandOutcome, GateAnswer};
+use htui_orch::{Command, CommandOutcome, GateAnswer, UnblockCase};
 use htui_worker::{CollectAsk, CollectQuestion};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Position, Rect};
@@ -87,6 +89,7 @@ use ratatui::widgets::{Paragraph, Wrap};
 use serde_json::Value;
 
 use self::execution_graph::{ExecutionGraph, by_step, drawable};
+use self::run_on::{Picker, RunOnStage};
 use crate::app::{Action, Ctx, Handled};
 use crate::keys::{Act, Hint, HintSpec, Keys, Stack, views};
 use crate::run_worker::{Enabled, FrameKind, ItemActions, ORCH_NAMES, OrchReply, OrchRequest};
@@ -134,6 +137,16 @@ pub const NOT_ON_BOX: &str = "the document is not on this box";
 
 /// `StoreRequest::Document`'s name, which a refused read is answered under.
 const DOCUMENT: &str = "document";
+
+/// `StoreRequest::RunOnChoices`'s name, which a refused read of the boxes is answered under
+/// (MOD-43 M1 P11).
+const RUN_ON_CHOICES: &str = "run_on_choices";
+
+/// `Command::StartRun`'s and `Command::Unblock`'s names (`ORCH_NAMES`), which the missing-tags
+/// offer reads (MOD-43 M1 P12).
+const START_RUN: &str = "start_run";
+/// See [`START_RUN`].
+const UNBLOCK: &str = "unblock";
 
 /// `StoreRequest::AnswerPermission`'s name, which a refused answer is answered under (MOD-42
 /// blueprint B-13).
@@ -412,6 +425,9 @@ pub struct RunsTab {
     /// How the detail pane and the list beside it are drawn this frame (`DetailTab::framing`,
     /// MOD-115 M4 RV2-L1; RV, repair 2): what the no-item and failed-read steps read.
     told: Told,
+    /// MOD-43 M1 P12: the item a plain `R` was sent for, until its answer or the next key. A
+    /// missing-tags refusal of that start opens the run-on picker over the boxes that have them.
+    offer: Option<ItemId>,
 }
 
 /// One place the cursor can be (blueprint D198): a step, or the header of a run with no step.
@@ -505,6 +521,8 @@ enum Mode {
         /// `render` knows it. `0` until the first draw, read as [`PANE`].
         width: Cell<u16>,
     },
+    /// `O`, or the missing-tags offer: the run-on picker (MOD-43 M1 P11, P12; `run_on.rs`).
+    RunOn(RunOnStage),
 }
 
 /// Where a close-out confirmation is (MOD-15's slug confirmation, `settings/hierarchy.rs`).
@@ -813,9 +831,20 @@ impl RunsTab {
     }
 
     /// The close-out's transitions on an `Orch` answer (D167): the counts move `Counting` to
-    /// `Warn`, and `ClosedOut` ends an in-flight close-out.
-    fn on_orch(&mut self, reply: &OrchReply) {
+    /// `Warn`, and `ClosedOut` ends an in-flight close-out. MOD-43 M1 P12: the offer's
+    /// `Unblocked` (`Reopen`) starts the run on the box it chose; any other case ends it.
+    fn on_orch(&mut self, reply: &OrchReply, ctx: &Ctx<'_>) {
         match (reply, &self.mode) {
+            (OrchReply::Done(outcome), Mode::RunOn(RunOnStage::Unblocking { on, .. })) => {
+                if let CommandOutcome::Unblocked { item, case, .. } = &**outcome
+                    && Some(*item) == self.item
+                {
+                    if *case == UnblockCase::Reopen {
+                        ctx.request(command(run_on::start_on(*item, *on, ctx)));
+                    }
+                    self.mode = Mode::Browse;
+                }
+            }
             (OrchReply::CloseOutPreview(preview), Mode::CloseOut(CloseOutStage::Counting)) => {
                 self.mode = Mode::CloseOut(CloseOutStage::Warn((**preview).clone()));
             }
@@ -844,6 +873,7 @@ impl RunsTab {
             Mode::CloseOut(CloseOutStage::Warn(_)) => views::RUNS_CONFIRM,
             Mode::CloseOut(CloseOutStage::Counting) => views::RUNS_COUNTING,
             Mode::Artifact { .. } => views::RUNS_ARTIFACT,
+            Mode::RunOn(_) => views::RUNS_PICK,
         }
     }
 
@@ -879,6 +909,10 @@ impl RunsTab {
             },
             Mode::CloseOut(stage) => match self.item {
                 Some(item) => close_out_key(item, stage, key, stack, ctx),
+                None => (Mode::Browse, Handled::Consumed),
+            },
+            Mode::RunOn(stage) => match self.item {
+                Some(item) => stage.on_key(item, stack, chord, ctx),
                 None => (Mode::Browse, Handled::Consumed),
             },
             Mode::Artifact {
@@ -957,8 +991,8 @@ impl RunsTab {
 
     /// One action verb in [`Mode::Browse`] (MOD-4 plan D168, blueprint §9.3): `backlog.runs.*`'s
     /// `approve`, `reject`, `retry`, `promote`, `select`, `accept` and `open` on the step under
-    /// the cursor, `cancel_run`, `cleanup` and `collect` on its run, `unblock`, `start_run` and
-    /// `close_out` on the item, and `follow_up` on a running step (MOD-67 M5: acts, not
+    /// the cursor, `cancel_run`, `cleanup` and `collect` on its run, `unblock`, `start_run`,
+    /// `start_run_on` (MOD-43 M1) and `close_out` on the item, and `follow_up` on a running step (MOD-67 M5: acts, not
     /// characters).
     ///
     /// Each verb reads its verdict first: none yet says so, a refusal puts the guard's sentence
@@ -992,6 +1026,15 @@ impl RunsTab {
                         workspace: Some(ctx.scope.workspace_id),
                         on: None,
                     }));
+                    // MOD-43 M1 P12: a missing-tags refusal of it offers the boxes that fit.
+                    self.offer = Some(item);
+                }
+            }
+            // MOD-43 M1 P11: the `R` verdict, then the boxes to pick from.
+            Act::RunsStartOn => {
+                if allowed(&actions.run, ctx) {
+                    ctx.request(StoreRequest::RunOnChoices { item });
+                    self.mode = Mode::RunOn(RunOnStage::Loading { offer: None });
                 }
             }
             Act::RunsCloseOut => {
@@ -1589,7 +1632,8 @@ fn stamp(at: Option<chrono::DateTime<chrono::Utc>>) -> String {
 }
 
 /// A run's target line, `runs on {name} · from {source}` (MOD-130 M4 P1): where the cascade put
-/// the run and which level chose it, dimmed and fitted to the pane. `None` when there is nothing
+/// the run and which level chose it, dimmed and fitted to the pane. A run sent to a box from the
+/// run-on picker reads `runs on {name} · picked for this run` (MOD-43 M1 P13). `None` when there is nothing
 /// to explain: a chat run (no target, D17), and the built-in local target chosen by the default,
 /// which is every run as it ran before targets. A target whose row no longer answers reads
 /// `a removed target`.
@@ -1600,11 +1644,13 @@ fn target_line(run: &RunSummary, theme: &Theme) -> Option<Line<'static>> {
         return None;
     }
     let name = run.target_name.as_deref().unwrap_or("a removed target");
+    let why = if source == TargetSource::Picked {
+        "picked for this run".to_owned()
+    } else {
+        format!("from {}", source.as_str())
+    };
     Some(Line::from(Span::styled(
-        cells::fit(
-            &format!("runs on {name} \u{b7} from {}", source.as_str()),
-            PANE,
-        ),
+        cells::fit(&format!("runs on {name} \u{b7} {why}"), PANE),
         theme.dim,
     )))
 }
@@ -2117,6 +2163,7 @@ impl DetailTab for RunsTab {
         self.tool_calls.clear();
         self.answering = None;
         self.mode = Mode::Browse;
+        self.offer = None; // MOD-43 M1 P12
         self.end_gesture(); // MOD-71 D11, MOD-74 D4
         self.pending_focus = None; // MOD-69 plan D8
     }
@@ -2143,6 +2190,8 @@ impl DetailTab for RunsTab {
         if !matches!(self.mode, Mode::Browse) {
             return self.modal_key(key, ctx);
         }
+        // MOD-43 M1 P12: any key after `R` drops its offer; `R` itself arms it again.
+        self.offer = None;
         let chord = ctx.pressed(&key);
         // MOD-42 D14: while the step under the cursor has a pending request, `answer.option_*`
         // (the digits) is this pane's, as the chat's parked strip takes it (`chat/mod.rs`);
@@ -2208,6 +2257,7 @@ impl DetailTab for RunsTab {
                 | Act::RunsFollowUp
                 | Act::RunsAccept
                 | Act::RunsStartRun
+                | Act::RunsStartOn
                 | Act::RunsCloseOut
                 | Act::RunsCleanup
                 | Act::RunsCollect => {
@@ -2370,19 +2420,59 @@ impl DetailTab for RunsTab {
             }
             StoreReply::Orch(reply) => {
                 self.re_read(ctx);
-                self.on_orch(reply);
+                self.on_orch(reply, ctx);
             }
-            StoreReply::Failed { request, .. } if ORCH_NAMES.contains(request) => {
+            StoreReply::Failed { request, message } if ORCH_NAMES.contains(request) => {
                 self.re_read(ctx);
                 let ends = match &self.mode {
                     Mode::CloseOut(CloseOutStage::Counting) => *request == CLOSE_OUT_PREVIEW,
                     Mode::CloseOut(CloseOutStage::InFlight) => *request == CLOSE_OUT,
+                    // MOD-43 M1 P12: a refused unblock ends the offer; nothing starts.
+                    Mode::RunOn(RunOnStage::Unblocking { .. }) => *request == UNBLOCK,
                     _ => false,
                 };
                 if ends {
                     // The refusal is on the status line already (`app/update.rs`).
                     self.mode = Mode::Browse;
                 }
+                // MOD-43 M1 P12 (R-ORCH-10): `R`'s start refused for missing tags offers the
+                // boxes that have them. The refusal has blocked the item already.
+                if *request == START_RUN
+                    && let Some(item) = self.offer.take()
+                    && Some(item) == self.item
+                    && matches!(self.mode, Mode::Browse)
+                    && let Some(missing) = missing_tags_in(message)
+                {
+                    ctx.request(StoreRequest::RunOnChoices { item });
+                    self.mode = Mode::RunOn(RunOnStage::Loading {
+                        offer: Some(missing),
+                    });
+                }
+            }
+            // MOD-43 M1 P11: this item's boxes, for a picker still waiting on them.
+            StoreReply::RunOnChoices {
+                item,
+                this_box,
+                choices,
+            } if Some(*item) == self.item => {
+                if let Mode::RunOn(RunOnStage::Loading { offer }) = &mut self.mode {
+                    let offer = offer.take();
+                    self.mode = match Picker::new(offer, *this_box, choices) {
+                        Ok(picker) => Mode::RunOn(RunOnStage::Picking(picker)),
+                        Err(sentence) => {
+                            ctx.emit(Action::Error(sentence));
+                            Mode::Browse
+                        }
+                    };
+                }
+            }
+            // The read failed (offline, or a store error): its sentence is on the status line
+            // already, and the picker closes rather than wait for a list that will not come.
+            StoreReply::Failed { request, .. }
+                if *request == RUN_ON_CHOICES
+                    && matches!(self.mode, Mode::RunOn(RunOnStage::Loading { .. })) =>
+            {
+                self.mode = Mode::Browse;
             }
             StoreReply::Failed { request, .. }
                 if *request == DOCUMENT && matches!(self.mode, Mode::Artifact { .. }) =>
@@ -2419,7 +2509,8 @@ impl DetailTab for RunsTab {
     /// selected, nor while a question is up, whose modal carries its keys (MOD-115 M4 C7).
     fn key_hint(&self, keys: &Keys, theme: &Theme) -> Option<Line<'static>> {
         self.item?;
-        if self.question(keys).is_some() {
+        // MOD-43 M1 P11: the run-on picker's keys are on its border, as a question's are.
+        if self.question(keys).is_some() || matches!(self.mode, Mode::RunOn(_)) {
             return None;
         }
         let hint = keys.hint(self.stack(), self.hint_spec());
@@ -2458,6 +2549,11 @@ impl DetailTab for RunsTab {
                 ask = ask.input("", field);
             }
             let content = ask.render(frame, area, ctx.theme);
+            clear_beside(frame, area, content);
+        }
+        if let Mode::RunOn(stage) = &self.mode {
+            let hint = ctx.keys().hint(self.stack(), self.hint_spec());
+            let content = stage.render(frame, area, &hint, ctx);
             clear_beside(frame, area, content);
         }
     }
@@ -2676,7 +2772,8 @@ impl RunsTab {
             | Mode::Artifact { .. }
             | Mode::ConfirmCancel { .. }
             | Mode::ConfirmCollect { .. }
-            | Mode::CloseOut(_) => Vec::new(),
+            | Mode::CloseOut(_)
+            | Mode::RunOn(_) => Vec::new(),
         }
     }
 
@@ -2742,6 +2839,7 @@ impl RunsTab {
             Mode::CloseOut(CloseOutStage::Naming { .. }) => NAMING_HINT,
             Mode::CloseOut(CloseOutStage::Typed { .. }) => TYPED_HINT,
             Mode::CloseOut(CloseOutStage::InFlight) => IN_FLIGHT_HINT,
+            Mode::RunOn(stage) => stage.hint_spec(),
         }
     }
 }
@@ -2756,6 +2854,7 @@ mod tests {
     use chrono::TimeDelta;
     use crossterm::event::{KeyCode, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
     use htui_core::fixtures::{demo_at, ids};
+    use htui_core::model::{BoxChoice, BoxChoices, BoxId, Executor};
     use htui_core::model::{
         CAPTURE_POSITION, COLLECT_POSITION, PREPARE_POSITION, Status, TargetId,
     };
@@ -8965,5 +9064,422 @@ mod tests {
             Handled::Consumed
         );
         assert_eq!(picked(&pane), Resolution::Duplicate);
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // The run-on picker and the missing-tags offer (MOD-43 M1 P11, P12, P13).
+    // -----------------------------------------------------------------------------------------
+
+    /// The second machine of the hand-built choices.
+    fn second() -> BoxId {
+        BoxId::from_uuid(uuid::Uuid::from_u128(0x5ec0))
+    }
+
+    /// A machine `host`, seen `ago` before the read, lacking `missing`.
+    fn machine(
+        box_id: BoxId,
+        host: &str,
+        executor: Executor,
+        ago: TimeDelta,
+        missing: &[&str],
+    ) -> BoxChoice {
+        BoxChoice {
+            box_id,
+            hostname: host.to_owned(),
+            executor,
+            last_seen_at: run_on_clock() - ago,
+            missing: missing.iter().map(|tag| (*tag).to_owned()).collect(),
+        }
+    }
+
+    /// The database clock of the hand-built read.
+    fn run_on_clock() -> chrono::DateTime<chrono::Utc> {
+        chrono::DateTime::from_timestamp(1_800_000_000, 0).expect("a valid instant")
+    }
+
+    /// Four machines by hostname: this box (seen 12 s ago, ready), `SECOND-BOX` (a worker, ready),
+    /// `TINY-BOX` (lacks `cuda` and `gpu`) and `ODD-BOX` (an executor this build does not know).
+    /// `missing` is what this box lacks, for the offer.
+    fn run_on_choices(this_lacks: &[&str]) -> BoxChoices {
+        BoxChoices {
+            at: run_on_clock(),
+            boxes: vec![
+                machine(
+                    ids::BOX,
+                    "DESKTOP-HTUI",
+                    Executor::Tui,
+                    TimeDelta::seconds(12),
+                    this_lacks,
+                ),
+                machine(
+                    BoxId::from_uuid(uuid::Uuid::from_u128(0x0dd)),
+                    "ODD-BOX",
+                    Executor::Other("robot".to_owned()),
+                    TimeDelta::hours(3) + TimeDelta::minutes(59),
+                    &[],
+                ),
+                machine(
+                    second(),
+                    "SECOND-BOX",
+                    Executor::Worker,
+                    TimeDelta::minutes(4),
+                    &[],
+                ),
+                machine(
+                    BoxId::from_uuid(uuid::Uuid::from_u128(0x7e7)),
+                    "TINY-BOX",
+                    Executor::Tui,
+                    TimeDelta::days(2),
+                    &["cuda", "gpu"],
+                ),
+            ],
+        }
+    }
+
+    /// The `RunOnChoices` reply for `FEAT-1`.
+    fn choices_reply(choices: BoxChoices) -> StoreReply {
+        StoreReply::RunOnChoices {
+            item: ids::HTUI_FEAT_1,
+            this_box: Some(ids::BOX),
+            choices: Box::new(choices),
+        }
+    }
+
+    /// Whether `emitted` asks for `FEAT-1`'s box choices.
+    fn asks_for_choices(emitted: &[Action]) -> bool {
+        emitted.iter().any(|action| {
+            matches!(action, Action::Store(StoreRequest::RunOnChoices { item })
+                if *item == ids::HTUI_FEAT_1)
+        })
+    }
+
+    /// The `StartRun` sent to `on`.
+    fn started_on(on: BoxId) -> Command {
+        Command::StartRun {
+            item: ids::HTUI_FEAT_1,
+            mode: RunMode::Manual,
+            repo_scope: None,
+            workspace: Some(ids::WORKSPACE_PLATFORM),
+            on: Some(on),
+        }
+    }
+
+    /// A `FEAT-1` pane whose verdicts allow, with `O`'s picker open over [`run_on_choices`].
+    async fn picking(shell: &Shell) -> RunsTab {
+        let (mut pane, _) = driven(shell, true).await;
+        assert_eq!(pane.on_key(shift('O'), &mut shell.ctx()), Handled::Consumed);
+        assert!(asks_for_choices(&shell.emit.take()));
+        pane.on_reply(&choices_reply(run_on_choices(&[])), &mut shell.ctx());
+        let _ = shell.emit.take();
+        pane
+    }
+
+    #[tokio::test]
+    async fn o_shift_opens_the_picker_and_y_starts_on_the_chosen_box() {
+        let shell = Shell::new();
+        let (mut pane, _) = driven(&shell, true).await;
+        assert_eq!(pane.on_key(shift('O'), &mut shell.ctx()), Handled::Consumed);
+        let emitted = shell.emit.take();
+        assert!(
+            matches!(emitted.as_slice(), [Action::Store(StoreRequest::RunOnChoices { item })]
+                if *item == ids::HTUI_FEAT_1),
+            "`O` asks for the boxes and nothing else: {emitted:?}"
+        );
+        assert!(pane.captures_input(), "the picker is up while it loads");
+        pane.on_reply(&choices_reply(run_on_choices(&[])), &mut shell.ctx());
+        assert!(shell.emit.take().is_empty(), "the list sends nothing");
+        // DESKTOP-HTUI, then ODD-BOX, then SECOND-BOX.
+        for _ in 0..2 {
+            pane.on_key(key(KeyCode::Char('j')), &mut shell.ctx());
+        }
+        assert_eq!(
+            pane.on_key(key(KeyCode::Char('y')), &mut shell.ctx()),
+            Handled::Consumed
+        );
+        let emitted = shell.emit.take();
+        assert_eq!(emitted.len(), 1, "{emitted:?}");
+        assert_eq!(sent_command(&emitted[0]), Some(&started_on(second())));
+        assert!(!pane.captures_input(), "a choice goes back to browsing");
+    }
+
+    #[tokio::test]
+    async fn the_picker_names_executor_age_and_missing_tags() {
+        let shell = Shell::new();
+        let pane = picking(&shell).await;
+        let rows = drawn_at(&pane, &shell, PANE_WIDTH, 16);
+        let joined = rows.join("\n");
+        for needle in [
+            "Run on",
+            "DESKTOP-HTUI \u{b7} this box",
+            "tui \u{b7} seen 12 s \u{b7} ready",
+            "robot \u{b7} seen 3 h \u{b7} ready",
+            "worker \u{b7} seen 4 min \u{b7} ready",
+            "tui \u{b7} seen 2 d \u{b7} needs cuda, gpu",
+            "j/k move \u{b7} y choose \u{b7} n close",
+        ] {
+            assert!(joined.contains(needle), "{needle:?}:\n{joined}");
+        }
+        insta::assert_snapshot!("the_run_on_picker", joined);
+    }
+
+    #[tokio::test]
+    async fn a_box_missing_tags_or_with_an_unknown_executor_is_not_chosen() {
+        let shell = Shell::new();
+        let mut pane = picking(&shell).await;
+        pane.on_key(key(KeyCode::Char('j')), &mut shell.ctx());
+        pane.on_key(key(KeyCode::Char('y')), &mut shell.ctx());
+        let emitted = shell.emit.take();
+        assert!(
+            matches!(emitted.as_slice(), [Action::Error(sentence)] if sentence
+                == "box ODD-BOX's executor `robot` is not known to this build; set it in \
+                    Settings \u{203a} Boxes or choose another box"),
+            "{emitted:?}"
+        );
+        assert!(pane.captures_input(), "the picker stays up");
+        for _ in 0..2 {
+            pane.on_key(key(KeyCode::Char('j')), &mut shell.ctx());
+        }
+        pane.on_key(key(KeyCode::Char('y')), &mut shell.ctx());
+        let emitted = shell.emit.take();
+        assert!(
+            matches!(emitted.as_slice(), [Action::Error(sentence)]
+                if sentence == "box TINY-BOX is missing tags: cuda, gpu"),
+            "{emitted:?}"
+        );
+        assert!(pane.captures_input(), "the picker stays up");
+        assert_eq!(
+            pane.on_key(key(KeyCode::Esc), &mut shell.ctx()),
+            Handled::Consumed
+        );
+        assert!(shell.emit.take().is_empty(), "closing sends nothing");
+        assert!(!pane.captures_input());
+    }
+
+    #[tokio::test]
+    async fn o_on_an_item_that_cannot_start_shows_the_r_verdict() {
+        assert_refused(shift('O'), "run").await;
+    }
+
+    /// `R` on `FEAT-1` refused for `gpu`: the pane with the offer loading, its emit drained.
+    async fn refused_for_gpu(shell: &Shell) -> RunsTab {
+        let (mut pane, _) = driven(shell, true).await;
+        pane.on_key(shift('R'), &mut shell.ctx());
+        let _ = shell.emit.take();
+        pane.on_reply(
+            &StoreReply::Failed {
+                request: "start_run",
+                message: "orchestrator: item FEAT-1: missing tags: gpu".to_owned(),
+            },
+            &mut shell.ctx(),
+        );
+        assert!(
+            asks_for_choices(&shell.emit.take()),
+            "the refusal asks for the boxes"
+        );
+        assert!(pane.captures_input(), "the offer is up while it loads");
+        pane
+    }
+
+    #[tokio::test]
+    async fn a_missing_tags_refusal_offers_the_boxes_that_have_them() {
+        let shell = Shell::new();
+        let mut pane = refused_for_gpu(&shell).await;
+        pane.on_reply(&choices_reply(run_on_choices(&["gpu"])), &mut shell.ctx());
+        let rows = drawn_at(&pane, &shell, PANE_WIDTH, 16);
+        let joined = rows.join("\n");
+        assert!(joined.contains("Run on a box with gpu"), "{joined}");
+        // The run grid names DESKTOP-HTUI as the run's box; the offer does not list it.
+        assert!(
+            !joined.contains("this box"),
+            "this box lacks gpu:\n{joined}"
+        );
+        assert!(
+            !joined.contains("TINY-BOX"),
+            "TINY-BOX lacks gpu:\n{joined}"
+        );
+        insta::assert_snapshot!("the_run_on_offer", joined);
+
+        // ODD-BOX, then SECOND-BOX.
+        pane.on_key(key(KeyCode::Char('j')), &mut shell.ctx());
+        pane.on_key(key(KeyCode::Char('y')), &mut shell.ctx());
+        let emitted = shell.emit.take();
+        assert_eq!(emitted.len(), 1, "{emitted:?}");
+        assert_eq!(
+            sent_command(&emitted[0]),
+            Some(&Command::Unblock {
+                item: ids::HTUI_FEAT_1
+            })
+        );
+        assert!(pane.captures_input(), "it waits for the unblock");
+
+        pane.on_reply(
+            &StoreReply::Orch(OrchReply::Done(Box::new(CommandOutcome::Unblocked {
+                item: ids::HTUI_FEAT_1,
+                case: UnblockCase::Reopen,
+                rest: None,
+            }))),
+            &mut shell.ctx(),
+        );
+        let emitted = shell.emit.take();
+        let commands: Vec<&Command> = emitted.iter().filter_map(sent_command).collect();
+        assert_eq!(commands, [&started_on(second())], "{emitted:?}");
+        assert!(!pane.captures_input(), "the start goes back to browsing");
+    }
+
+    #[tokio::test]
+    async fn a_refused_unblock_ends_the_offer() {
+        let shell = Shell::new();
+        let mut pane = refused_for_gpu(&shell).await;
+        pane.on_reply(&choices_reply(run_on_choices(&["gpu"])), &mut shell.ctx());
+        pane.on_key(key(KeyCode::Char('j')), &mut shell.ctx());
+        pane.on_key(key(KeyCode::Char('y')), &mut shell.ctx());
+        let _ = shell.emit.take();
+        pane.on_reply(
+            &StoreReply::Failed {
+                request: "unblock",
+                message: "orchestrator: the item is not blocked".to_owned(),
+            },
+            &mut shell.ctx(),
+        );
+        assert!(!pane.captures_input());
+        let commands: Vec<Command> = shell
+            .emit
+            .take()
+            .iter()
+            .filter_map(sent_command)
+            .cloned()
+            .collect();
+        assert!(commands.is_empty(), "nothing starts: {commands:?}");
+    }
+
+    #[tokio::test]
+    async fn any_other_key_drops_the_offer() {
+        let shell = Shell::new();
+        let mut pane = refused_for_gpu(&shell).await;
+        pane.on_reply(&choices_reply(run_on_choices(&["gpu"])), &mut shell.ctx());
+        pane.on_key(key(KeyCode::Char('x')), &mut shell.ctx());
+        assert!(!pane.captures_input(), "`x` drops the offer");
+        assert!(shell.emit.take().is_empty(), "and sends nothing");
+
+        // A refusal that is not about tags, or a key between `R` and its refusal, offers nothing.
+        let (mut pane, _) = driven(&shell, true).await;
+        pane.on_key(shift('R'), &mut shell.ctx());
+        pane.on_reply(
+            &StoreReply::Failed {
+                request: "start_run",
+                message: "orchestrator: item FEAT-1 is blocked".to_owned(),
+            },
+            &mut shell.ctx(),
+        );
+        assert!(!asks_for_choices(&shell.emit.take()));
+        assert!(!pane.captures_input());
+        pane.on_key(shift('R'), &mut shell.ctx());
+        pane.on_key(key(KeyCode::Char('J')), &mut shell.ctx());
+        pane.on_reply(
+            &StoreReply::Failed {
+                request: "start_run",
+                message: "orchestrator: item FEAT-1: missing tags: gpu".to_owned(),
+            },
+            &mut shell.ctx(),
+        );
+        assert!(!asks_for_choices(&shell.emit.take()));
+        assert!(!pane.captures_input());
+    }
+
+    #[tokio::test]
+    async fn an_offer_with_no_fitting_box_says_so() {
+        let shell = Shell::new();
+        let mut pane = refused_for_gpu(&shell).await;
+        let mut choices = run_on_choices(&["gpu"]);
+        for choice in &mut choices.boxes {
+            choice.missing = vec!["gpu".to_owned()];
+        }
+        pane.on_reply(&choices_reply(choices), &mut shell.ctx());
+        let emitted = shell.emit.take();
+        assert!(
+            matches!(emitted.as_slice(), [Action::Error(sentence)] if sentence == "no box has gpu"),
+            "{emitted:?}"
+        );
+        assert!(!pane.captures_input());
+    }
+
+    #[tokio::test]
+    async fn a_failed_choices_read_leaves_the_picker() {
+        let shell = Shell::new();
+        let (mut pane, _) = driven(&shell, true).await;
+        pane.on_key(shift('O'), &mut shell.ctx());
+        let _ = shell.emit.take();
+        pane.on_reply(
+            &StoreReply::Failed {
+                request: "run_on_choices",
+                message: htui_store::DATABASE_UNREACHABLE.to_owned(),
+            },
+            &mut shell.ctx(),
+        );
+        // The sentence is on the status line already (`app/update.rs`).
+        assert!(shell.emit.take().is_empty());
+        assert!(!pane.captures_input(), "a failed read leaves the picker");
+
+        pane.on_key(shift('O'), &mut shell.ctx());
+        let _ = shell.emit.take();
+        assert!(pane.captures_input());
+        assert_eq!(
+            pane.on_key(key(KeyCode::Esc), &mut shell.ctx()),
+            Handled::Consumed
+        );
+        assert!(!pane.captures_input(), "`Esc` leaves the loading picker");
+        // A late reply opens nothing.
+        pane.on_reply(&choices_reply(run_on_choices(&[])), &mut shell.ctx());
+        assert!(!pane.captures_input());
+    }
+
+    #[tokio::test]
+    async fn a_picked_run_reads_picked_for_this_run() {
+        let shell = Shell::new();
+        let run = placed(
+            feat_1_runs().await.remove(0),
+            TargetId::new(),
+            "SECOND-BOX",
+            TargetSource::Picked,
+        );
+        let line = target_line(&run, &shell.theme).expect("a picked run names its box");
+        assert_eq!(
+            text(&line).trim_end(),
+            "runs on SECOND-BOX \u{b7} picked for this run"
+        );
+        let mut pane = RunsTab::new();
+        pane.on_item_change(Some(ids::HTUI_FEAT_1));
+        pane.on_reply(&StoreReply::Runs(vec![run]), &mut shell.ctx());
+        let _ = shell.emit.take();
+        insta::assert_snapshot!(
+            "the_list_names_a_picked_run",
+            drawn_at(&pane, &shell, PANE_WIDTH, 16).join("\n")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_rebound_run_on_key_is_the_one_used() {
+        let mut shell = Shell::new();
+        shell.keys =
+            crate::keys::load_str("version = 2\n[backlog.runs]\nstart_run_on = \"ctrl-b\"\n")
+                .expect("the keys load");
+        let chord = |spec: &str| KeyChord::parse_strict(spec).expect("a valid spec");
+        let (mut pane, _) = driven(&shell, true).await;
+        let o = shift('O');
+        assert_eq!(
+            pane.on_key(o, &mut shell.ctx().with_pressed(o, chord("O"))),
+            Handled::Pass
+        );
+        assert!(shell.emit.take().is_empty(), "`O` is no longer the key");
+        let ctrl_b = KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL);
+        assert_eq!(
+            pane.on_key(
+                ctrl_b,
+                &mut shell.ctx().with_pressed(ctrl_b, chord("ctrl-b"))
+            ),
+            Handled::Consumed
+        );
+        assert!(asks_for_choices(&shell.emit.take()));
+        assert!(pane.captures_input());
     }
 }

@@ -1069,6 +1069,7 @@ pub const RUNS_BROWSE: Stack<'static> = Stack::new(&[
             Act::RunsUnblock,
             Act::RunsCollect,
             Act::RunsStartRun,
+            Act::RunsStartOn,
             Act::RunsCloseOut,
             Act::RunsFollowUp,
             Act::RunsToggleView,
@@ -1103,6 +1104,11 @@ pub const RUNS_CANCEL: Stack<'static> =
 /// `[workspaces]` view default adds `enter` to `confirm.yes`.
 pub const WORKSPACES_CONFIRM: Stack<'static> =
     Stack::new(&[Layer::view(Context::Workspaces, &[]), CONFIRM, MODAL]);
+
+/// Backlog > Runs, the run-on picker (MOD-43 M1 P11), [`WORKSPACES_PICK`]'s shape: `j`/`k` move,
+/// `y` chooses, `n`/`Esc` closes.
+pub const RUNS_PICK: Stack<'static> =
+    Stack::new(&[Layer::view(Context::BacklogRuns, &[]), CONFIRM, LIST, MODAL]);
 
 /// Backlog > Runs, while the close-out counts (it can only be left).
 pub const RUNS_COUNTING: Stack<'static> =
@@ -1506,11 +1512,13 @@ mod tests {
 
     /// Act sites beside [`VIEWS`] (MOD-67 M6 D7): files that handle a view stack's acts without
     /// naming a stack (`ChatTop`/`ChatBottom` are named only in the transcript), the directory
-    /// picker, whose host names its stack, and the kit's pane scroll (MOD-115 M4 T0).
+    /// picker, whose host names its stack, the kit's pane scroll (MOD-115 M4 T0), and the Runs
+    /// pane's run-on picker, whose host names its stack (MOD-43 M1 P11).
     const ACT_SITES: &[(&str, &str)] = &[
         source!("ui/tabs/chat/transcript.rs"),
         source!("ui/path_picker.rs"),
         source!("ui/kit/scroll.rs"),
+        source!("ui/tabs/backlog/detail/runs/run_on.rs"),
     ];
 
     /// The Settings tab: it switches sections for every section's browse stack.
@@ -1524,6 +1532,8 @@ mod tests {
     const TRANSCRIPT_RS: &str = "ui/tabs/chat/transcript.rs";
     /// The directory picker: it handles the picker acts of the Hierarchy stack that hosts it.
     const PATH_PICKER_RS: &str = "ui/path_picker.rs";
+    /// The run-on picker (MOD-43 M1 P11): it moves its cursor for the Runs pane that hosts it.
+    const RUN_ON_RS: &str = "ui/tabs/backlog/detail/runs/run_on.rs";
     /// The kit's pane scroll (MOD-115 M4 T0): `Scroll::apply` handles the `pane` scroll acts of
     /// the Body sub-tab, which hands them over without naming them.
     const SCROLL_RS: &str = "ui/kit/scroll.rs";
@@ -1643,6 +1653,7 @@ mod tests {
         RUNS_BROWSE,
         RUNS_CONFIRM,
         RUNS_CANCEL,
+        RUNS_PICK,
         RUNS_COUNTING,
         RUNS_ARTIFACT,
         BACKLOG_GRAPH,
@@ -1704,6 +1715,7 @@ mod tests {
         ("CHAT_LIVE", &[TRANSCRIPT_RS]),
         ("CHAT_REPLAY", &[TRANSCRIPT_RS]),
         ("HIERARCHY_PICKER", &[PATH_PICKER_RS]),
+        ("RUNS_PICK", &[RUN_ON_RS]),
     ];
 
     /// `source`'s production code: up to its test module, its comment lines dropped, so a name
@@ -2042,6 +2054,14 @@ mod tests {
         assert_eq!(resolve(RUNS_BROWSE, "x"), [Act::RunsReject]);
         // MOD-132 M3 P8: `b` collects a parked run's branch.
         assert_eq!(resolve(RUNS_BROWSE, "b"), [Act::RunsCollect]);
+        // MOD-43 M1 P11: `O` opens the run-on picker, whose `j`/`k` move and `y` chooses.
+        assert_eq!(resolve(RUNS_BROWSE, "O"), [Act::RunsStartOn]);
+        assert_eq!(resolve(RUNS_PICK, "y"), [Act::ConfirmYes]);
+        assert_eq!(resolve(RUNS_PICK, "j"), [Act::ListDown]);
+        assert_eq!(resolve(RUNS_PICK, "k"), [Act::ListUp]);
+        assert_eq!(resolve(RUNS_PICK, "esc"), [Act::ConfirmNo]);
+        assert_eq!(resolve(RUNS_PICK, "n"), [Act::ConfirmNo]);
+        assert_eq!(resolve(RUNS_PICK, "O"), []);
         assert_eq!(resolve(RUNS_BROWSE, "+"), [Act::RunsZoomIn]);
         assert_eq!(resolve(RUNS_BROWSE, "pgdn"), [Act::PanePageDown]);
         assert_eq!(
@@ -2478,8 +2498,9 @@ mod tests {
         // M3 D10: the activity panel's, 95; MOD-127 M2 T8: the MCP servers view's three, 98;
         // MOD-116 M1 D10: the Workspaces tab's took the retired switcher's place, still 98;
         // MOD-116 M2 D6: its question's, 99; MOD-116 M3 D14: its chooser's and forms', 101;
-        // MOD-127 M3 T10: the Commands view's three, 104; M3 T11: the Env presets view's, 107.
-        assert_eq!(views.len(), 107);
+        // MOD-127 M3 T10: the Commands view's three, 104; M3 T11: the Env presets view's, 107;
+        // MOD-43 M1 P11: the run-on picker's, 108.
+        assert_eq!(views.len(), 108);
         for &&(phrase, stack) in &views {
             let first = stack.layers()[0];
             assert!(first.inherits(), "{phrase}: layer 0 is not a view layer");
