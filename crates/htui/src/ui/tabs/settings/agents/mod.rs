@@ -66,6 +66,10 @@ mod flows;
 mod form;
 mod table;
 
+/// What Settings > Boxes' code tools list shares with this section's install cells (MOD-179
+/// M2-D4): one progress cell, one cancelling word.
+pub(crate) use flows::{CANCELLING, phase_cell};
+
 use htui_agent::auth::loopback::{self, PASTE_MAX};
 use htui_agent::probe::ProbeStatus;
 use htui_core::model::{AgentId, AgentSummary, Scope};

@@ -1,0 +1,14 @@
+---
+source: crates/htui/tests/it/box_settings.rs
+expression: frame
+---
+▌DESKTOP-HTUI (this box)      code tools on DESKTOP-HTUI (this box)
+                             ▌faketool   1.0.0  1.2.0  update available
+                              othertool  —      2.0.0  not installed
+
+                              update faketool 1.2.0 (linux-x86_64)
+                              now     1.0.0
+                              run     mise use --global faketool@1.2.0
+                              licence MIT — y accepts these terms
+                              digest  no pinned digest: mise checks its own index
+                              outside htui: mise changes its own state

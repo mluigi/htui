@@ -14,14 +14,17 @@ use chrono::{DateTime, Utc};
 use htui::agent_worker::BoxProbeReport;
 use htui::app::{Action, Handled};
 use htui::box_settings::{self, BoxesSnapshot, REQUEST_NAMES, spec_view};
-use htui::store_worker::{StoreReply, StoreRequest, serve};
+use htui::store_worker::{InstallFrame, StoreReply, StoreRequest, ToolLatest, serve};
 use htui::testkit::{Harness, SectionBench};
 use htui::ui::Theme;
 use htui::ui::tabs::settings::{BoxesSection, PromptSection, SettingsSection, SettingsTab};
 use htui_agent::box_probe::spec;
+use htui_agent::install::tool::{Manager, ToolAction, ToolOutcome, ToolPlan, ToolRoute};
+use htui_agent::{InstallPhase, ManualSteps};
 use htui_core::fixtures::{demo_data, ids};
 use htui_core::model::{
-    BoxEdit, BoxId, BoxKind, BoxRecord, Executor, LogShipLevel, Scope, canonical_declared_tags,
+    BoxEdit, BoxId, BoxKind, BoxProbe, BoxRecord, BoxTool, Executor, LogShipLevel, ProbedTool,
+    Scope, canonical_declared_tags,
 };
 use htui_core::store::traits::BOX_PROBE_SPEC_CLEAR_NEEDS_A_TOKEN;
 use htui_core::store::{MemStore, StoreError};
@@ -32,6 +35,7 @@ use ratatui::layout::Rect;
 use ratatui::style::Color;
 use ratatui::{Terminal, TerminalOptions, Viewport};
 use serde_json::{Value, json};
+use std::path::PathBuf;
 use uuid::Uuid;
 
 /// The demo world behind a memory backend: one box, `DESKTOP-HTUI`, which is this box.
@@ -723,7 +727,8 @@ fn reconnected(snapshot: &BoxesSnapshot) -> BoxesSnapshot {
     later
 }
 
-/// D47: the one read, whatever the scope (boxes are the user's, not the workspace's).
+/// D47: the one read, whatever the scope (boxes are the user's, not the workspace's), and since
+/// MOD-179 M2-D2b the code tools' latest versions, from the runtime's cache.
 #[tokio::test]
 async fn activation_asks_for_boxes() {
     let workspaces = MemStore::demo()
@@ -736,8 +741,14 @@ async fn activation_asks_for_boxes() {
     for workspace in &workspaces[..2] {
         let wanted = section.wants_requests(&Scope::from_workspace(workspace));
         assert!(
-            matches!(wanted.as_slice(), [StoreRequest::Boxes]),
-            "exactly one `boxes` read in {}: {wanted:?}",
+            matches!(
+                wanted.as_slice(),
+                [
+                    StoreRequest::Boxes,
+                    StoreRequest::ToolVersions { refresh: false }
+                ]
+            ),
+            "one `boxes` read and one cached versions read in {}: {wanted:?}",
             workspace.name
         );
     }
@@ -1272,7 +1283,8 @@ async fn a_boxes_reload_override_moves_boxes_alone() {
     harness.key("r");
     assert_eq!(harness.queued(), 0, "`r` is not boxes' reload any more");
     harness.key("f5");
-    assert_eq!(harness.queued(), 1, "`F5` reads the boxes");
+    // MOD-179 M2-D2b: and the code tools' latest versions, from the cache.
+    assert_eq!(harness.queued(), 2, "`F5` reads the boxes and the versions");
     harness.settle().await;
 
     harness.key("l");
@@ -2961,5 +2973,757 @@ async fn the_list_reports_its_scroll_for_the_pane() {
         span.offset,
         total - 30,
         "the selection is on the last row: {frame}"
+    );
+}
+
+// -------------------------------------------------------------------------------------------
+// MOD-179 M2: this box's code tools (M2-D1 to M2-D4). The latest rows, the plans and the
+// outcomes are built by hand with made-up keys; the runtime half is `agent_worker`'s own.
+// -------------------------------------------------------------------------------------------
+
+/// One latest row for `key`, whose box probe key is `key` too.
+fn latest(key: &str, latest: Result<&str, &str>) -> ToolLatest {
+    ToolLatest {
+        key: key.to_owned(),
+        probe: key.to_owned(),
+        latest: latest.map(str::to_owned).map_err(str::to_owned),
+        read_at: DateTime::<Utc>::UNIX_EPOCH,
+    }
+}
+
+/// The demo snapshot with `tools` (`(name, version)`; an empty version is presence-only) added
+/// to this box's probed tools.
+async fn demo_with_tools(tools: &[(&str, &str)]) -> BoxesSnapshot {
+    let mut snapshot = snap_of(MemStore::demo()).await;
+    let record = &mut snapshot.boxes[0];
+    for (name, version) in tools {
+        record.tools.push(BoxTool {
+            box_id: record.row.id,
+            name: (*name).to_owned(),
+            version: (*version).to_owned(),
+            path: format!("/usr/local/bin/{name}"),
+            probed_at: DateTime::<Utc>::UNIX_EPOCH,
+        });
+    }
+    snapshot
+}
+
+/// The two rows most cases read: `faketool` 1.0.0 is installed and 1.2.0 is out; `othertool` is
+/// not installed.
+fn two_rows() -> StoreReply {
+    StoreReply::ToolVersions(vec![
+        latest("faketool", Ok("1.2.0")),
+        latest("othertool", Ok("2.0.0")),
+    ])
+}
+
+/// A section over the demo box with `faketool` 1.0.0 probed and [`two_rows`] read.
+async fn tools_bench() -> (SectionBench, BoxesSection) {
+    let snapshot = demo_with_tools(&[("faketool", "1.0.0")]).await;
+    let (bench, mut section) = bench_with(&snapshot).await;
+    bench.reply(&mut section, &two_rows());
+    let _ = bench.drained();
+    (bench, section)
+}
+
+/// A manager-route plan for `key`: `action`, from `installed` to 1.2.0.
+fn tool_plan(key: &str, action: ToolAction, installed: Option<&str>) -> ToolPlan {
+    ToolPlan {
+        key: key.to_owned(),
+        probe: key.to_owned(),
+        action,
+        installed: installed.map(str::to_owned),
+        latest: "1.2.0".to_owned(),
+        platform: "linux-x86_64".to_owned(),
+        route: ToolRoute::Manager {
+            manager: Manager::Mise,
+            program: PathBuf::from("/usr/local/bin/mise"),
+            steps: vec![vec![
+                "mise".to_owned(),
+                "use".to_owned(),
+                "--global".to_owned(),
+                format!("{key}@1.2.0"),
+            ]],
+            version: Some("1.2.0".to_owned()),
+            index_digest: None,
+        },
+        license: Some("MIT".to_owned()),
+        license_url: None,
+        consent: None,
+        planned_at: DateTime::<Utc>::UNIX_EPOCH,
+    }
+}
+
+/// The frame a tool plan arrives in.
+fn plan_frame(plan: &ToolPlan) -> StoreReply {
+    StoreReply::Install(InstallFrame::ToolPlan(Box::new(plan.clone())))
+}
+
+/// A re-probe that found nothing in particular: the outcomes carry one, nobody reads it here.
+fn some_probe() -> BoxProbe {
+    BoxProbe {
+        box_id: ids::BOX,
+        os_version: String::new(),
+        cpu: String::new(),
+        ram_mb: None,
+        gpu_present: false,
+        gpu_vendor: None,
+        tools: Vec::new(),
+        probed_tags: Vec::new(),
+        htui_version: String::new(),
+        spec_digest: String::new(),
+        probed_at: DateTime::<Utc>::UNIX_EPOCH,
+    }
+}
+
+/// An install of `key` that the box probe confirmed at `version`.
+fn installed(
+    key: &str,
+    action: ToolAction,
+    version: &str,
+    shadowed_by: Option<&str>,
+) -> StoreReply {
+    StoreReply::Install(InstallFrame::ToolDone(Box::new(ToolOutcome::Installed {
+        key: key.to_owned(),
+        action,
+        version: version.to_owned(),
+        tool: ProbedTool {
+            name: key.to_owned(),
+            version: version.to_owned(),
+            path: format!("/usr/local/bin/{key}"),
+        },
+        probe: some_probe(),
+        record: None,
+        removed_versions: Vec::new(),
+        shadowed_by: shadowed_by.map(str::to_owned),
+    })))
+}
+
+/// An install of `key` the box probe did not confirm.
+fn failed_install(
+    key: &str,
+    action: ToolAction,
+    reason: &str,
+    restored: Option<&str>,
+) -> StoreReply {
+    StoreReply::Install(InstallFrame::ToolDone(Box::new(ToolOutcome::Failed {
+        key: key.to_owned(),
+        action,
+        reason: reason.to_owned(),
+        probe: some_probe(),
+        restored: restored.map(str::to_owned),
+        record: None,
+    })))
+}
+
+/// One progress frame.
+fn progress(phase: InstallPhase, done: u64, total: Option<u64>) -> StoreReply {
+    StoreReply::Install(InstallFrame::Progress { phase, done, total })
+}
+
+/// `c`, `i` on the first row, the plan, `y`: a running install of `faketool` (an update).
+fn run_faketool(bench: &SectionBench, section: &mut BoxesSection) {
+    bench.key(section, "c");
+    bench.key(section, "i");
+    bench.reply(
+        section,
+        &plan_frame(&tool_plan("faketool", ToolAction::Update, Some("1.0.0"))),
+    );
+    bench.key(section, "y");
+    let _ = bench.drained();
+}
+
+/// M2-D1: the `code tools` row is this box's alone; another box's detail reads as before.
+#[tokio::test]
+async fn the_code_tools_row_shows_on_this_box_only() {
+    let (bench, mut section) = bench_with(&snap_of(two_boxes()).await).await;
+    bench.reply(&mut section, &two_rows());
+
+    let frame = bench.render_section(&section, 100);
+    assert!(
+        frame.contains(&host_row("DESKTOP-HTUI (this box)")),
+        "{frame}"
+    );
+    assert!(frame.contains("code tools"), "{frame}");
+
+    bench.key(&mut section, "k");
+    let frame = bench.render_section(&section, 100);
+    assert!(frame.contains(&host_row("SECOND-BOX")), "{frame}");
+    assert!(!frame.contains("code tools"), "{frame}");
+}
+
+/// M2-D1: the summary counts the rows the box probe found and the ones with a newer release, and
+/// names the key that lists them; `reading…` before the first read.
+#[tokio::test]
+async fn the_code_tools_summary_counts_installed_and_updates() {
+    let snapshot = demo_with_tools(&[("faketool", "1.0.0")]).await;
+    let (bench, mut section) = bench_with(&snapshot).await;
+    let frame = bench.render_section(&section, 100);
+    assert!(
+        frame.contains(&format!("{:<16}reading\u{2026}", "code tools")),
+        "{frame}"
+    );
+
+    bench.reply(
+        &mut section,
+        &StoreReply::ToolVersions(vec![
+            latest("faketool", Ok("1.2.0")),
+            latest("othertool", Ok("2.0.0")),
+            latest("thirdtool", Err("rate limited")),
+            latest("fourthtool", Ok("0.1.0")),
+        ]),
+    );
+    let frame = bench.render_section(&section, 100);
+    assert!(
+        frame.contains(&format!(
+            "{:<16}1 of 4 installed \u{b7} 1 update \u{b7} c lists them",
+            "code tools"
+        )),
+        "{frame}"
+    );
+}
+
+/// M2-D2: a refused versions read is this section's to say: the row says why, and the shell
+/// keeps it off the status line.
+#[tokio::test]
+async fn a_refused_versions_read_is_absorbed_and_shown_in_the_row() {
+    let (bench, mut section) = bench_with(&snap_of(MemStore::demo()).await).await;
+    bench.reply(
+        &mut section,
+        &StoreReply::Failed {
+            request: "tool_versions",
+            message: "no agent runtime".to_owned(),
+        },
+    );
+
+    assert!(section.absorbs_failure("tool_versions"));
+    assert!(!section.absorbs_failure("boxes"), "only the versions read");
+    let frame = bench.render_section(&section, 100);
+    assert!(
+        frame.contains(&format!(
+            "{:<16}unavailable: no agent runtime",
+            "code tools"
+        )),
+        "{frame}"
+    );
+}
+
+/// M2-D3: `c` opens the tools view over this box; on another box it says why not.
+#[tokio::test]
+async fn c_opens_the_tools_view_on_this_box_and_says_why_elsewhere() {
+    let (bench, mut section) = bench_with(&snap_of(two_boxes()).await).await;
+    bench.reply(&mut section, &two_rows());
+
+    bench.key(&mut section, "k");
+    assert_eq!(bench.key(&mut section, "c"), Handled::Consumed);
+    let frame = bench.render_section(&section, 100);
+    assert!(
+        frame.contains("code tools are listed for this box only"),
+        "{frame}"
+    );
+    assert!(!frame.contains("code tools on"), "{frame}");
+
+    bench.key(&mut section, "j");
+    bench.key(&mut section, "c");
+    let frame = bench.render_section(&section, 100);
+    assert!(
+        frame.contains("code tools on DESKTOP-HTUI (this box)"),
+        "{frame}"
+    );
+    assert!(
+        !frame.contains(&host_row("DESKTOP-HTUI")),
+        "the view replaces the detail: {frame}"
+    );
+    assert!(
+        !section.captures_input(),
+        "the tab still offers its section keys"
+    );
+}
+
+/// M2-D1: one row per seed key, in reply order, with what is installed, the latest and a state
+/// word: every word but `reading…`, which only a re-read draws.
+#[tokio::test]
+async fn the_tools_view_lists_every_row_with_its_state() {
+    let snapshot = demo_with_tools(&[
+        ("faketool", "1.0.0"),
+        ("othertool", "2.0.0"),
+        ("plaintool", ""),
+        ("lonetool", "1.0.0"),
+    ])
+    .await;
+    let (bench, mut section) = bench_with(&snapshot).await;
+    bench.reply(
+        &mut section,
+        &StoreReply::ToolVersions(vec![
+            latest("faketool", Ok("1.2.0")),
+            latest("othertool", Ok("2.0.0")),
+            latest("plaintool", Ok("3.0.0")),
+            latest("newtool", Ok("0.9.0")),
+            latest("lonetool", Err("rate limited")),
+        ]),
+    );
+    bench.key(&mut section, "c");
+
+    let frame = bench.render_section(&section, 100);
+    let words = words(&frame);
+    for expected in [
+        "faketool 1.0.0 1.2.0 update available",
+        "othertool 2.0.0 2.0.0 current",
+        "plaintool \u{2014} 3.0.0 installed",
+        "newtool \u{2014} 0.9.0 not installed",
+        "lonetool 1.0.0 \u{2014} latest unknown: rate limited",
+    ] {
+        assert!(words.contains(expected), "`{expected}` in {frame}");
+    }
+    let order: Vec<usize> = ["faketool", "othertool", "plaintool", "newtool", "lonetool"]
+        .iter()
+        .map(|key| frame.find(key).expect("listed"))
+        .collect();
+    assert!(
+        order.windows(2).all(|pair| pair[0] < pair[1]),
+        "reply order: {frame}"
+    );
+    insta::with_settings!({ filters => vec![DIGEST_FILTER] }, {
+        insta::assert_snapshot!("tools_view", frame);
+    });
+
+    // A re-read in flight: every row says so until the reply.
+    bench.key(&mut section, "r");
+    let frame = bench.render_section(&section, 100);
+    assert_eq!(
+        frame.matches("reading\u{2026}").count(),
+        5,
+        "every row is being read: {frame}"
+    );
+}
+
+/// M2-D3: `i` pre-flights the highlighted row's key, once, and nothing else.
+#[tokio::test]
+async fn i_sends_one_tool_install_plan_for_the_highlighted_key() {
+    let (bench, mut section) = tools_bench().await;
+    bench.key(&mut section, "c");
+    bench.key(&mut section, "j");
+    assert_eq!(bench.key(&mut section, "i"), Handled::Consumed);
+
+    let sent = requests(&bench);
+    assert!(
+        matches!(sent.as_slice(), [StoreRequest::ToolInstallPlan { key }] if key == "othertool"),
+        "{sent:?}"
+    );
+    let frame = bench.render_section(&section, 100);
+    assert!(
+        words(&frame).contains("othertool \u{2014} 2.0.0 planning\u{2026}"),
+        "{frame}"
+    );
+}
+
+/// M2-D4: `i` is refused locally, with no request, while a probe runs, while a save is in flight
+/// and while this section's own install runs; each refusal says why.
+#[tokio::test]
+async fn i_while_probing_saving_or_installing_sends_nothing_and_says_why() {
+    // Probing.
+    let (bench, mut section) = tools_bench().await;
+    bench.key(&mut section, "p");
+    let _ = bench.drained();
+    bench.key(&mut section, "c");
+    bench.key(&mut section, "i");
+    assert!(requests(&bench).is_empty(), "nothing while probing");
+    let frame = bench.render_section(&section, 100);
+    assert!(
+        frame.contains("a probe is running; install afterwards"),
+        "{frame}"
+    );
+
+    // Saving.
+    let (bench, mut section) = tools_bench().await;
+    bench.key(&mut section, "v");
+    let _ = bench.drained();
+    bench.key(&mut section, "c");
+    bench.key(&mut section, "i");
+    assert!(requests(&bench).is_empty(), "nothing while saving");
+    let frame = bench.render_section(&section, 100);
+    assert!(
+        frame.contains("still saving the worker level \u{2014} wait for the store's answer"),
+        "{frame}"
+    );
+
+    // Installing.
+    let (bench, mut section) = tools_bench().await;
+    run_faketool(&bench, &mut section);
+    bench.key(&mut section, "j");
+    bench.key(&mut section, "i");
+    assert!(requests(&bench).is_empty(), "nothing while installing");
+    let frame = bench.render_section(&section, 100);
+    assert!(frame.contains("an install is already running"), "{frame}");
+}
+
+/// M2-D4: the plan opens the consent under the rows, in the plan's own words.
+#[tokio::test]
+async fn a_tool_plan_opens_the_consent_with_the_plans_own_lines() {
+    let (bench, mut section) = tools_bench().await;
+    bench.key(&mut section, "c");
+    bench.key(&mut section, "i");
+    let plan = tool_plan("faketool", ToolAction::Update, Some("1.0.0"));
+    bench.reply(&mut section, &plan_frame(&plan));
+
+    let frame = bench.render_section(&section, 100);
+    for line in plan.consent_lines() {
+        assert!(frame.contains(&line), "`{line}` in {frame}");
+    }
+    assert_eq!(
+        bench.key_hint(&section),
+        "y update \u{b7} n/Esc cancel",
+        "the consent's own keys"
+    );
+    insta::with_settings!({ filters => vec![DIGEST_FILTER] }, {
+        insta::assert_snapshot!("tool_consent", frame);
+    });
+}
+
+/// M2-D4: `y` sends back exactly the plan it was shown; `n` declines and sends nothing.
+#[tokio::test]
+async fn y_confirms_exactly_the_plan_and_n_declines() {
+    let (bench, mut section) = tools_bench().await;
+    bench.key(&mut section, "c");
+    bench.key(&mut section, "i");
+    let plan = tool_plan("faketool", ToolAction::Update, Some("1.0.0"));
+    bench.reply(&mut section, &plan_frame(&plan));
+    let _ = bench.drained();
+    // The consent swallows the section's own keys: the row under it cannot move.
+    assert_eq!(bench.key(&mut section, "j"), Handled::Consumed);
+    assert!(requests(&bench).is_empty());
+
+    bench.key(&mut section, "y");
+    let sent = requests(&bench);
+    assert!(
+        matches!(sent.as_slice(), [StoreRequest::ToolInstallConfirm { plan: sent }] if **sent == plan),
+        "{sent:?}"
+    );
+
+    let (bench, mut section) = tools_bench().await;
+    bench.key(&mut section, "c");
+    bench.key(&mut section, "i");
+    bench.reply(&mut section, &plan_frame(&plan));
+    let _ = bench.drained();
+    bench.key(&mut section, "n");
+    assert!(requests(&bench).is_empty());
+    let frame = bench.render_section(&section, 100);
+    assert!(frame.contains("install declined"), "{frame}");
+    assert!(!frame.contains(&plan.consent_lines()[0]), "{frame}");
+}
+
+/// M2-D4: progress moves the running row's cell, and `x` sends one `InstallCancel`.
+#[tokio::test]
+async fn progress_moves_the_row_and_x_sends_install_cancel() {
+    let (bench, mut section) = tools_bench().await;
+    run_faketool(&bench, &mut section);
+    bench.reply(&mut section, &progress(InstallPhase::Running, 1, Some(2)));
+
+    let frame = bench.render_section(&section, 100);
+    assert!(
+        words(&frame).contains("faketool 1.0.0 1.2.0 running 50%"),
+        "{frame}"
+    );
+    insta::with_settings!({ filters => vec![DIGEST_FILTER] }, {
+        insta::assert_snapshot!("tool_running", frame);
+    });
+
+    bench.key(&mut section, "x");
+    assert!(
+        matches!(requests(&bench).as_slice(), [StoreRequest::InstallCancel]),
+        "one cancel"
+    );
+    let frame = bench.render_section(&section, 100);
+    assert!(
+        words(&frame).contains("faketool 1.0.0 1.2.0 cancelling\u{2026}"),
+        "{frame}"
+    );
+
+    // Back in Browse the summary row shows the phase cell, and `x` still cancels.
+    bench.key(&mut section, "esc");
+    let frame = bench.render_section(&section, 100);
+    assert!(
+        words(&frame).contains("code tools faketool cancelling\u{2026}"),
+        "{frame}"
+    );
+    bench.key(&mut section, "x");
+    assert!(matches!(
+        requests(&bench).as_slice(),
+        [StoreRequest::InstallCancel]
+    ));
+}
+
+/// M2-D4 (M1 R1b in reverse): an agent install's frames never touch Boxes, idle or with a consent
+/// open.
+#[tokio::test]
+async fn an_agent_installs_frames_leave_the_tools_view_alone() {
+    let agent_frames = || {
+        [
+            progress(InstallPhase::Downloading, 10, Some(100)),
+            StoreReply::Install(InstallFrame::Cancelling),
+            StoreReply::Install(InstallFrame::Failed {
+                message: "an agent's install failed".to_owned(),
+                manual: None,
+            }),
+            StoreReply::Install(InstallFrame::Cancelled),
+        ]
+    };
+
+    // Idle.
+    let (bench, mut section) = tools_bench().await;
+    bench.key(&mut section, "c");
+    let before = bench.render_section(&section, 100);
+    for frame in agent_frames() {
+        bench.reply(&mut section, &frame);
+    }
+    assert_eq!(bench.render_section(&section, 100), before);
+    assert!(requests(&bench).is_empty());
+
+    // Pending: the consent stays open.
+    bench.key(&mut section, "i");
+    let plan = tool_plan("faketool", ToolAction::Update, Some("1.0.0"));
+    bench.reply(&mut section, &plan_frame(&plan));
+    let _ = bench.drained();
+    let before = bench.render_section(&section, 100);
+    for frame in agent_frames() {
+        bench.reply(&mut section, &frame);
+    }
+    // A plan for nobody here: not this section's `Planning`.
+    bench.reply(
+        &mut section,
+        &plan_frame(&tool_plan("othertool", ToolAction::Install, None)),
+    );
+    assert_eq!(bench.render_section(&section, 100), before);
+    assert!(requests(&bench).is_empty());
+    bench.key(&mut section, "y");
+    assert!(matches!(
+        requests(&bench).as_slice(),
+        [StoreRequest::ToolInstallConfirm { .. }]
+    ));
+}
+
+/// The re-reads a finished install sends: the boxes, and the versions from the cache.
+#[track_caller]
+fn assert_rereads(sent: &[StoreRequest]) {
+    assert!(
+        matches!(
+            sent,
+            [
+                StoreRequest::Boxes,
+                StoreRequest::ToolVersions { refresh: false }
+            ]
+        ),
+        "{sent:?}"
+    );
+}
+
+/// M2-D4: `ToolDone` says what was installed, then re-reads the boxes and the versions.
+#[tokio::test]
+async fn tool_done_says_installed_and_rereads_boxes_and_versions() {
+    let (bench, mut section) = tools_bench().await;
+    bench.key(&mut section, "c");
+    bench.key(&mut section, "j");
+    bench.key(&mut section, "i");
+    bench.reply(
+        &mut section,
+        &plan_frame(&tool_plan("othertool", ToolAction::Install, None)),
+    );
+    bench.key(&mut section, "y");
+    let _ = bench.drained();
+
+    bench.reply(
+        &mut section,
+        &installed("othertool", ToolAction::Install, "2.0.0", None),
+    );
+    assert_rereads(&requests(&bench));
+    let frame = bench.render_section(&section, 100);
+    assert!(frame.contains("installed othertool 2.0.0"), "{frame}");
+}
+
+/// M2-D4: an update says so.
+#[tokio::test]
+async fn tool_done_says_updated_and_rereads_boxes_and_versions() {
+    let (bench, mut section) = tools_bench().await;
+    run_faketool(&bench, &mut section);
+
+    bench.reply(
+        &mut section,
+        &installed("faketool", ToolAction::Update, "1.2.0", None),
+    );
+    assert_rereads(&requests(&bench));
+    let frame = bench.render_section(&section, 100);
+    assert!(frame.contains("updated faketool 1.2.0"), "{frame}");
+}
+
+/// M2-D4: a failure names the verb, the reason and the version a rollback restored.
+#[tokio::test]
+async fn a_failed_tool_install_says_what_was_restored() {
+    let (bench, mut section) = tools_bench().await;
+    run_faketool(&bench, &mut section);
+
+    bench.reply(
+        &mut section,
+        &failed_install(
+            "faketool",
+            ToolAction::Update,
+            "the probe found no faketool",
+            Some("1.0.0"),
+        ),
+    );
+    assert_rereads(&requests(&bench));
+    let frame = bench.render_section(&section, 100);
+    assert!(
+        words(&frame)
+            .contains("update of faketool failed: the probe found no faketool; 1.0.0 restored"),
+        "{frame}"
+    );
+}
+
+/// M2-D4: an install a copy earlier on `PATH` shadows says where that copy is.
+#[tokio::test]
+async fn a_shadowed_install_names_the_other_copy() {
+    let (bench, mut section) = tools_bench().await;
+    run_faketool(&bench, &mut section);
+
+    bench.reply(
+        &mut section,
+        &installed(
+            "faketool",
+            ToolAction::Update,
+            "1.0.0",
+            Some("/usr/bin/faketool"),
+        ),
+    );
+    let frame = bench.render_section(&section, 100);
+    assert!(
+        words(&frame).contains(
+            "updated faketool 1.0.0; another copy comes first on PATH: /usr/bin/faketool"
+        ),
+        "{frame}"
+    );
+}
+
+/// M2-D4: a refused plan request (the claim held by an agent install, no runtime) is the shell's
+/// sentence; the section returns to a state a second `i` starts from.
+#[tokio::test]
+async fn a_refused_tool_plan_returns_to_idle() {
+    let (bench, mut section) = tools_bench().await;
+    bench.key(&mut section, "c");
+    bench.key(&mut section, "i");
+    let _ = bench.drained();
+    bench.reply(
+        &mut section,
+        &StoreReply::Failed {
+            request: "tool_install_plan",
+            message: "an install is already running".to_owned(),
+        },
+    );
+
+    let frame = bench.render_section(&section, 100);
+    assert!(!frame.contains("planning\u{2026}"), "{frame}");
+    bench.key(&mut section, "i");
+    assert!(matches!(
+        requests(&bench).as_slice(),
+        [StoreRequest::ToolInstallPlan { .. }]
+    ));
+}
+
+/// M2-D2b: `r` in the tools view reads every key again.
+#[tokio::test]
+async fn r_in_the_tools_view_asks_for_a_fresh_read() {
+    let (bench, mut section) = tools_bench().await;
+    bench.key(&mut section, "c");
+    bench.key(&mut section, "r");
+    let sent = requests(&bench);
+    assert!(
+        matches!(
+            sent.as_slice(),
+            [
+                StoreRequest::Boxes,
+                StoreRequest::ToolVersions { refresh: true }
+            ]
+        ),
+        "{sent:?}"
+    );
+}
+
+/// M2-D2b: `r` in Browse recovers lost replies, network-free inside the cache's lifetime.
+#[tokio::test]
+async fn r_in_browse_reads_from_the_cache() {
+    let (bench, mut section) = tools_bench().await;
+    bench.key(&mut section, "r");
+    assert_rereads(&requests(&bench));
+}
+
+/// M2-D4: `p` is refused while a code tool install runs, as Agents' probe is.
+#[tokio::test]
+async fn p_while_a_tool_install_runs_is_refused() {
+    let (bench, mut section) = tools_bench().await;
+    run_faketool(&bench, &mut section);
+    bench.key(&mut section, "esc");
+    bench.key(&mut section, "p");
+
+    assert!(requests(&bench).is_empty());
+    let frame = bench.render_section(&section, 100);
+    assert!(
+        frame.contains("an install is running; probe afterwards"),
+        "{frame}"
+    );
+}
+
+/// M2-D3: `Esc` returns from the tools view to the detail.
+#[tokio::test]
+async fn esc_leaves_the_tools_view() {
+    let (bench, mut section) = tools_bench().await;
+    bench.key(&mut section, "c");
+    assert_eq!(bench.key(&mut section, "esc"), Handled::Consumed);
+
+    let frame = bench.render_section(&section, 100);
+    assert!(!frame.contains("code tools on"), "{frame}");
+    assert!(
+        frame.contains(&host_row("DESKTOP-HTUI (this box)")),
+        "{frame}"
+    );
+}
+
+/// M2-D3: one act installs or updates, and the hint says which by the highlighted row.
+#[tokio::test]
+async fn the_tools_hint_says_install_or_update_by_row() {
+    let (bench, mut section) = tools_bench().await;
+    bench.key(&mut section, "c");
+    let hint = bench.key_hint(&section);
+    assert!(hint.contains("i update"), "faketool is installed: {hint}");
+    assert!(hint.contains("Esc back"), "{hint}");
+
+    bench.key(&mut section, "j");
+    let hint = bench.key_hint(&section);
+    assert!(hint.contains("i install"), "othertool is not: {hint}");
+}
+
+/// M2-D3: every chord comes from the keys in force: a rebound `tools` opens the view, the old
+/// one does not, and the summary names the new one.
+#[tokio::test]
+async fn a_rebound_tools_key_opens_the_view() {
+    let snapshot = demo_with_tools(&[("faketool", "1.0.0")]).await;
+    let bench = SectionBench::new()
+        .await
+        .with_keys(rebound("version = 2\n[settings.boxes]\ntools = [\"T\"]\n"));
+    let mut section = BoxesSection::new();
+    feed(&bench, &mut section, &snapshot);
+    bench.reply(&mut section, &two_rows());
+
+    let frame = bench.render_section(&section, 100);
+    assert!(frame.contains("T lists them"), "{frame}");
+    bench.key(&mut section, "c");
+    assert!(
+        !bench
+            .render_section(&section, 100)
+            .contains("code tools on")
+    );
+    bench.key(&mut section, "T");
+    let frame = bench.render_section(&section, 100);
+    assert!(
+        frame.contains("code tools on DESKTOP-HTUI (this box)"),
+        "{frame}"
     );
 }

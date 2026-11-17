@@ -23,6 +23,6 @@ Graphics   ¹Settings       0 working · 0 waiting · memory ·  F9  about   ?  
 │                                              box · v cycles                  │
 │                              tools           cargo 1.98.0, cmake, git 2.51.0,│
 │                                              rustc 1.98.0                    │
-│                                                                              │
+│                              code tools      unavailable: no agent runtime i…│
 │                              probe spec: seed · <digest>                 │
 ╰─j/k move · t tags · e quirks · w executor · p probe · s spec · r reload …────╯

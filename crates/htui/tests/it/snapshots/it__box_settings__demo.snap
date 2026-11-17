@@ -20,9 +20,9 @@ Graphics   ¹Settings            0 working · 0 waiting · memory · DESKTOP-HTU
 │                              worker level    warn                                                │
 │                                              applies to `htui worker` on this box · v cycles     │
 │                              tools           cargo 1.98.0, cmake, git 2.51.0, rustc 1.98.0       │
+│                              code tools      unavailable: no agent runtime in this build         │
 │                                                                                                  │
 │                              probe spec: seed · <digest>                                     │
-│                                                                                                  │
 │                                                                                                  │
 │                                                                                                  │
 │                                                                                                  │

@@ -1,0 +1,7 @@
+---
+source: crates/htui/tests/it/box_settings.rs
+expression: frame
+---
+▌DESKTOP-HTUI (this box)      code tools on DESKTOP-HTUI (this box)
+                             ▌faketool   1.0.0  1.2.0  running 50%
+                              othertool  —      2.0.0  not installed

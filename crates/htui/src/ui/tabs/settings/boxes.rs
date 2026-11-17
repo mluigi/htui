@@ -5,6 +5,13 @@
 //! the body, box or no box. `v` cycles the box's worker log level and saves it at once, last
 //! write wins, no token (MOD-122 M2 D11).
 //!
+//! On this box only, the detail's `code tools` row summarises the developer tools the seed knows
+//! (MOD-179 M2-D1): `c` opens the **tools view** in the detail pane, one row per seed key with
+//! what the box probe found, the latest release and a state word, and `i` pre-flights an install
+//! or update whose plan is answered `y`/`n` under the rows (M2-D3, M2-D4). The latest versions
+//! come from the agent runtime's cache ([`StoreRequest::ToolVersions`], M2-D2); the stream is
+//! this section's alone, so an agent install's frames never touch it.
+//!
 //! Holds no store handle and mints no id (`R-NF-3`): every `BoxId` it sends came out of a
 //! [`BoxesSnapshot`].
 //!
@@ -37,10 +44,11 @@ use htui_core::model::{
 use std::cell::Cell;
 use std::collections::BTreeSet;
 
+use super::agents::{CANCELLING, phase_cell};
 use crate::app::{Ctx, Handled};
 use crate::box_settings::{BoxesSnapshot, READ_NAME, REQUEST_NAMES, SpecView};
 use crate::keys::{Act, Hint, HintSpec, Keys, Stack, views};
-use crate::store_worker::{StoreReply, StoreRequest};
+use crate::store_worker::{InstallFrame, StoreReply, StoreRequest, ToolLatest};
 use crate::ui::cells::{self, cell_width};
 use crate::ui::kit::empty::{self, NextStep};
 use crate::ui::kit::form::{self, Form};
@@ -56,12 +64,15 @@ use crate::ui::tabs::settings::{
 use crate::ui::{FieldOutcome, TextArea, TextField, Theme};
 use chrono::{DateTime, Utc};
 use crossterm::event::KeyEvent;
+use htui_agent::install::tool::{ToolAction, ToolOutcome, ToolPlan, older};
+use htui_agent::{InstallPhase, ManualSteps};
 use htui_core::model::BoxEdit;
+use htui_core::model::BoxTool;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::Paragraph;
+use ratatui::widgets::{Paragraph, Wrap};
 use serde_json::Value;
 
 /// What the body says before any boxes have arrived; [`reads_them`] is its next step.
@@ -152,6 +163,89 @@ const HINT_SPEC: HintSpec = &[
     Hint::One(Act::FieldSubmit, "breaks the line"),
     Hint::Text("blank clears"),
 ];
+
+/// The tools view's keys over a row the box probe did not find (MOD-179 M2-D3): one act installs
+/// or updates, so its label follows the row.
+const HINT_TOOLS_INSTALL: HintSpec = &[
+    Hint::Pair(Act::ListDown, Act::ListUp, "move"),
+    Hint::One(Act::BoxesInstall, "install"),
+    Hint::One(Act::Reload, "reload"),
+    Hint::One(Act::Back, "back"),
+];
+
+/// The tools view's keys over a row the box probe found (MOD-179 M2-D3).
+const HINT_TOOLS_UPDATE: HintSpec = &[
+    Hint::Pair(Act::ListDown, Act::ListUp, "move"),
+    Hint::One(Act::BoxesInstall, "update"),
+    Hint::One(Act::Reload, "reload"),
+    Hint::One(Act::Back, "back"),
+];
+
+/// The tools view's keys while this section's install is planned or runs (MOD-179 M2-D4).
+const HINT_TOOLS_RUNNING: HintSpec = &[
+    Hint::Pair(Act::ListDown, Act::ListUp, "move"),
+    Hint::One(Act::BoxesCancel, "cancel"),
+    Hint::One(Act::Back, "back"),
+];
+
+/// The install question's keys (MOD-179 M2-D4): `y install · n/Esc cancel` by default.
+const HINT_TOOL_CONSENT_INSTALL: HintSpec = &[
+    Hint::One(Act::ConfirmYes, "install"),
+    Hint::All(Act::ConfirmNo, "cancel"),
+];
+
+/// The update question's keys (MOD-179 M2-D4): `y update · n/Esc cancel` by default.
+const HINT_TOOL_CONSENT_UPDATE: HintSpec = &[
+    Hint::One(Act::ConfirmYes, "update"),
+    Hint::All(Act::ConfirmNo, "cancel"),
+];
+
+/// What the install question swallows rather than passes (MOD-179 M2-D4, Agents'
+/// `CONSENT_SWALLOWS`): the tools view's own keys, resolved through [`views::BOXES_TOOLS`] so a
+/// rebound one is swallowed under its new chord, and kept out of [`views::BOXES_CONSENT`] so the
+/// `?` box lists no dead key under the question.
+const BOXES_CONSENT_SWALLOWS: &[Act] = &[
+    Act::ListDown,
+    Act::ListUp,
+    Act::BoxesInstall,
+    Act::BoxesCancel,
+    Act::BoxesTools,
+    Act::Reload,
+];
+
+/// [`StoreRequest::ToolVersions`]'s name: its refusal is this section's to say (M2-D2).
+const VERSIONS_NAME: &str = "tool_versions";
+
+/// [`StoreRequest::ToolInstallPlan`]'s and [`StoreRequest::ToolInstallConfirm`]'s names: their
+/// refusals are the shell's sentence, and this section returns to `Idle` (M2-D4).
+const TOOL_INSTALL_NAMES: [&str; 2] = ["tool_install_plan", "tool_install_confirm"];
+
+/// [`StoreRequest::InstallCancel`]'s name, shared with an agent install's cancel.
+const CANCEL_NAME: &str = "install_cancel";
+
+/// `c` on a box that is not this one (MOD-179 M2-D3).
+const TOOLS_THIS_BOX_ONLY: &str = "code tools are listed for this box only";
+
+/// `i` while a probe runs (MOD-179 M2-D4): the install ends by re-probing the box.
+const INSTALL_WHILE_PROBING: &str = "a probe is running; install afterwards";
+
+/// `i` while this section's install is planned or runs (MOD-179 M2-D4).
+const INSTALL_RUNNING: &str = "an install is already running";
+
+/// `p` while this section's install is planned or runs (MOD-179 M2-D4, Agents' `r`).
+const PROBE_WHILE_INSTALLING: &str = "an install is running; probe afterwards";
+
+/// What the section says of an install the user turned down.
+const DECLINED: &str = "install declined";
+
+/// What the section says of an install that was stopped.
+const CANCELLED: &str = "install cancelled";
+
+/// What a versions read in flight reads as, in the summary and in a row's state.
+const READING: &str = "reading\u{2026}";
+
+/// A version the tools view has none of: not installed, presence-only, or no latest read.
+const ABSENT: &str = "\u{2014}";
 
 /// The dim line above the probe spec editor: what the text is, and what blank does (MOD-51 D6).
 /// It names no setting key (MOD-115 M3: no internal value on screen) and wraps in a narrow body.
@@ -274,6 +368,202 @@ pub struct BoxesSection {
     /// The list's scroll as of the last render, for the Settings pane's scrollbar (MOD-115 M3
     /// D-11, RV2): beside the list's rows; `None` while no list is drawn.
     scroll: Cell<Option<ScrollSpan>>,
+    /// The code tools' latest versions as the runtime last answered (MOD-179 M2-D2).
+    versions: Versions,
+    /// A `ToolVersions` is in flight over rows already read: every row's state says `reading…`
+    /// until it answers.
+    rereading: bool,
+    /// This section's code tool install (MOD-179 M2-D4): on the section, not the mode, so it
+    /// outlives leaving the tools view.
+    tool_install: ToolInstall,
+}
+
+/// The code tools' latest versions (MOD-179 M2-D2): one row per seed key, in seed order.
+#[derive(Debug, Default)]
+enum Versions {
+    /// Nothing answered yet.
+    #[default]
+    NotRead,
+    /// The last `ToolVersions`.
+    Read(Vec<ToolLatest>),
+    /// The read was refused (`Failed { request: "tool_versions" }`): why.
+    Unavailable(String),
+}
+
+/// How far a code tool install this section asked for has got (MOD-179 M2-D4; Agents'
+/// `InstallState`, keyed on the seed key).
+#[derive(Debug, Default)]
+enum ToolInstall {
+    /// Nothing is planned, running or waiting to be read.
+    #[default]
+    Idle,
+    /// `i` was pressed and the pre-flight has not answered yet.
+    Planning {
+        /// The seed key it was pressed on.
+        key: String,
+    },
+    /// A plan is on screen, waiting for `y`, `n` or `Esc`. Held whole: `y` sends it back
+    /// unchanged (MOD-179 D10).
+    Pending {
+        /// Exactly what `y` accepts.
+        plan: Box<ToolPlan>,
+    },
+    /// The user consented and the stream is running.
+    Running {
+        /// Whose row the progress cell belongs to.
+        key: String,
+        /// The phase of the last frame.
+        phase: InstallPhase,
+        /// How far into that phase.
+        done: u64,
+        /// The denominator, when the phase has one.
+        total: Option<u64>,
+        /// `x` was pressed, or the runtime acknowledged one.
+        cancelling: bool,
+    },
+    /// The plan failed on the network: the steps to route around it by hand.
+    Manual {
+        /// The steps.
+        steps: Box<ManualSteps>,
+        /// Why the plan stopped.
+        message: String,
+    },
+}
+
+impl ToolInstall {
+    /// Whether a stream of this section's is planned or running: the frames it accepts.
+    fn owns_a_stream(&self) -> bool {
+        matches!(self, Self::Planning { .. } | Self::Running { .. })
+    }
+}
+
+/// What a code tool row says of itself (MOD-179 M2-D1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ToolState {
+    /// Its latest version is being read.
+    Reading,
+    /// The box probe did not find it.
+    NotInstalled,
+    /// The box probe found it but reports no version (a presence-only probe).
+    Installed,
+    /// The installed version is the latest.
+    Current,
+    /// A newer release is out, by the plan's own comparison.
+    UpdateAvailable,
+    /// The latest version could not be read: why.
+    LatestUnknown(String),
+}
+
+impl ToolState {
+    /// The state word a row shows.
+    fn word(&self) -> String {
+        match self {
+            Self::Reading => READING.to_owned(),
+            Self::NotInstalled => "not installed".to_owned(),
+            Self::Installed => "installed".to_owned(),
+            Self::Current => "current".to_owned(),
+            Self::UpdateAvailable => "update available".to_owned(),
+            Self::LatestUnknown(why) => format!("latest unknown: {why}"),
+        }
+    }
+}
+
+/// A row's state from what the box probe found (`installed`) and the latest read (`latest`,
+/// `None` while it is being read). An installed version older than the latest, by
+/// [`older`] (the plan's own comparison, so the row never says "update" where the plan would
+/// refuse one), is an update; a presence-only probe cannot be compared.
+fn tool_state(installed: Option<&BoxTool>, latest: Option<&Result<String, String>>) -> ToolState {
+    let Some(latest) = latest else {
+        return ToolState::Reading;
+    };
+    let Some(tool) = installed else {
+        return ToolState::NotInstalled;
+    };
+    if tool.version.is_empty() {
+        return ToolState::Installed;
+    }
+    match latest {
+        Err(why) => ToolState::LatestUnknown(why.clone()),
+        Ok(latest) if older(&tool.version, latest) => ToolState::UpdateAvailable,
+        Ok(_) => ToolState::Current,
+    }
+}
+
+/// The box probe's row for a latest row: matched by the seed entry's probe key.
+fn probed<'a>(record: &'a BoxRecord, row: &ToolLatest) -> Option<&'a BoxTool> {
+    record.tools.iter().find(|tool| tool.name == row.probe)
+}
+
+/// The `code tools` row's one line (MOD-179 M2-D1): how many rows the box probe found, how many
+/// have an update, and the key that lists them (`tools_key`, `settings.boxes.tools` through the
+/// browse stack; unbound, the clause goes); `reading…` before the first read, or why it was
+/// refused.
+fn tool_summary(versions: &Versions, record: &BoxRecord, tools_key: Option<&str>) -> String {
+    let rows = match versions {
+        Versions::NotRead => return READING.to_owned(),
+        Versions::Unavailable(why) => return format!("unavailable: {why}"),
+        Versions::Read(rows) => rows,
+    };
+    let states: Vec<ToolState> = rows
+        .iter()
+        .map(|row| tool_state(probed(record, row), Some(&row.latest)))
+        .collect();
+    let found = states
+        .iter()
+        .filter(|state| **state != ToolState::NotInstalled)
+        .count();
+    let updates = states
+        .iter()
+        .filter(|state| **state == ToolState::UpdateAvailable)
+        .count();
+    let mut summary = format!("{found} of {} installed", rows.len());
+    if updates > 0 {
+        summary.push_str(&format!(
+            " \u{b7} {}",
+            label::plural(updates, "update", "updates")
+        ));
+    }
+    if let Some(key) = tools_key {
+        summary.push_str(&format!(" \u{b7} {key} lists them"));
+    }
+    summary
+}
+
+/// The one line a finished code tool install leaves (MOD-179 M2-D4): what the box probe now
+/// finds, and a copy earlier on `PATH` when one wins; or what failed and what a rollback restored.
+fn tool_notice(outcome: &ToolOutcome) -> String {
+    match outcome {
+        ToolOutcome::Installed {
+            key,
+            action,
+            version,
+            shadowed_by,
+            ..
+        } => {
+            let done = match action {
+                ToolAction::Install => "installed",
+                ToolAction::Update => "updated",
+            };
+            let mut notice = format!("{done} {key} {version}");
+            if let Some(path) = shadowed_by {
+                notice.push_str(&format!("; another copy comes first on PATH: {path}"));
+            }
+            notice
+        }
+        ToolOutcome::Failed {
+            key,
+            action,
+            reason,
+            restored,
+            ..
+        } => {
+            let mut notice = format!("{} of {key} failed: {reason}", action.as_str());
+            if let Some(version) = restored {
+                notice.push_str(&format!("; {version} restored"));
+            }
+            notice
+        }
+    }
 }
 
 /// Browse, or one editor open: over one box, or over the app-wide probe spec (MOD-51 D6).
@@ -290,6 +580,12 @@ enum Mode {
     Executor(ExecutorFlip),
     /// The probe spec editor (MOD-51 D6): app-wide, over no box.
     Spec(SpecEditor),
+    /// This box's code tools list in the detail pane (MOD-179 M2-D3), the highlighted row at
+    /// `cursor` in the versions' reply order.
+    Tools {
+        /// The highlighted row.
+        cursor: usize,
+    },
 }
 
 /// An open probe spec editor: the token it holds, and the widget.
@@ -398,7 +694,7 @@ impl BoxesSection {
     /// The box an open editor is over; the probe spec editor is over none.
     fn editor_box(&self) -> Option<BoxId> {
         match &self.mode {
-            Mode::Browse | Mode::Spec(_) => None,
+            Mode::Browse | Mode::Spec(_) | Mode::Tools { .. } => None,
             Mode::Tags(editor) => Some(editor.box_id),
             Mode::Quirks(editor) => Some(editor.box_id),
             Mode::Executor(flip) => Some(flip.box_id),
@@ -447,7 +743,11 @@ impl BoxesSection {
     fn on_boxes(&mut self, snapshot: &BoxesSnapshot, keys: &Keys) {
         self.replace(snapshot);
         if let Some(name) = self.busy.take() {
-            self.mode = Mode::Browse;
+            // The save's editor closes; the tools view is no editor (a level write cycled from
+            // Browse may answer after `c` opened it), so it stays.
+            if !matches!(self.mode, Mode::Tools { .. }) {
+                self.mode = Mode::Browse;
+            }
             self.notice = (name == SPEC_NAME)
                 .then(|| spec_saved(keys.label(views::BOXES_BROWSE, Act::BoxesProbe).as_deref()));
         }
@@ -502,7 +802,9 @@ impl BoxesSection {
                         .as_deref(),
                 )
             }
-            (Some(_), Mode::Browse | Mode::Spec(_)) => changed_elsewhere(submit.as_deref()),
+            (Some(_), Mode::Browse | Mode::Spec(_) | Mode::Tools { .. }) => {
+                changed_elsewhere(submit.as_deref())
+            }
             (None, _) => {
                 self.mode = Mode::Browse;
                 DELETED_ELSEWHERE.to_owned()
@@ -637,6 +939,12 @@ impl BoxesSection {
         if self.unavailable.is_some() {
             return;
         }
+        // MOD-179 M2-D4, Agents' rule: the install ends by re-probing this box, and a probe
+        // beside it would race it for the same rows.
+        if self.tool_install.owns_a_stream() {
+            self.notice = Some(PROBE_WHILE_INSTALLING.to_owned());
+            return;
+        }
         if self.probing {
             self.notice = Some(crate::agent_worker::BOX_PROBE_RUNNING.to_owned());
             return;
@@ -656,6 +964,264 @@ impl BoxesSection {
         }
     }
 
+    /// This box's record, when it is listed: the one the code tools are probed on.
+    fn this_record(&self) -> Option<&BoxRecord> {
+        let this = self.snapshot.as_ref()?.this_box?;
+        self.boxes().iter().find(|record| record.row.id == this)
+    }
+
+    /// The code tools' rows as last read; empty before a read and over a refused one.
+    fn tool_rows(&self) -> &[ToolLatest] {
+        match &self.versions {
+            Versions::Read(rows) => rows,
+            Versions::NotRead | Versions::Unavailable(_) => &[],
+        }
+    }
+
+    /// The seed key and progress cell of this section's install while it is planned or runs.
+    fn stream_cell(&self) -> Option<(&str, String)> {
+        match &self.tool_install {
+            ToolInstall::Planning { key } => {
+                Some((key, phase_cell(InstallPhase::Planning, 0, None)))
+            }
+            ToolInstall::Running {
+                key,
+                cancelling: true,
+                ..
+            } => Some((key, CANCELLING.to_owned())),
+            ToolInstall::Running {
+                key,
+                phase,
+                done,
+                total,
+                ..
+            } => Some((key, phase_cell(*phase, *done, *total))),
+            ToolInstall::Idle | ToolInstall::Pending { .. } | ToolInstall::Manual { .. } => None,
+        }
+    }
+
+    /// `r` (M2-D2b): the boxes and the code tools' versions, `refresh` reading every key again
+    /// (the tools view) rather than serving a fresh cache (Browse, how a lost reply is
+    /// recovered). Rows already read say `reading…` until the answer.
+    fn read_versions(&mut self, refresh: bool, ctx: &Ctx<'_>) {
+        ctx.request(StoreRequest::Boxes);
+        ctx.request(StoreRequest::ToolVersions { refresh });
+        self.rereading = matches!(self.versions, Versions::Read(_));
+    }
+
+    /// `c` (MOD-179 M2-D3): the tools view over this box; on another box, why not.
+    fn open_tools(&mut self) {
+        if self.unavailable.is_some() {
+            return;
+        }
+        let (Some(snapshot), Some(selected)) = (&self.snapshot, self.selected) else {
+            return;
+        };
+        if snapshot.this_box == Some(selected) {
+            self.mode = Mode::Tools { cursor: 0 };
+            self.notice = None;
+        } else {
+            self.notice = Some(TOOLS_THIS_BOX_ONLY.to_owned());
+        }
+    }
+
+    /// One key in the tools view (MOD-179 M2-D3): the install question answers first while a
+    /// plan is pending; otherwise the first candidate of [`views::BOXES_TOOLS`] this state
+    /// accepts, and a global act or a declined one is the shell's.
+    fn on_tools_key(&mut self, key: KeyEvent, ctx: &mut Ctx<'_>) -> Handled {
+        if matches!(self.tool_install, ToolInstall::Pending { .. }) {
+            return self.answer_tool_consent(key, ctx);
+        }
+        let chord = ctx.pressed(&key);
+        for act in ctx.keys().actions(views::BOXES_TOOLS, chord) {
+            match act {
+                Act::ListDown | Act::ListUp => {
+                    let last = self.tool_rows().len().saturating_sub(1);
+                    if let Mode::Tools { cursor } = &mut self.mode {
+                        *cursor = if act == Act::ListDown {
+                            (*cursor + 1).min(last)
+                        } else {
+                            cursor.saturating_sub(1)
+                        };
+                    }
+                }
+                Act::BoxesInstall => self.begin_tool_install(ctx),
+                Act::BoxesCancel if self.tool_install.owns_a_stream() => {
+                    self.cancel_tool_install(ctx);
+                }
+                Act::Reload => self.read_versions(true, ctx),
+                // A manual-steps pane was read once the view is left.
+                Act::Back => {
+                    if matches!(self.tool_install, ToolInstall::Manual { .. }) {
+                        self.tool_install = ToolInstall::Idle;
+                    }
+                    self.mode = Mode::Browse;
+                }
+                _ => continue,
+            }
+            return Handled::Consumed;
+        }
+        Handled::Pass
+    }
+
+    /// `i` (MOD-179 M2-D3, M2-D4): pre-flight the highlighted row's key, or say why not. Every
+    /// refusal is local and sends nothing: a probe would race the install's own re-probe, a save
+    /// in flight is still answered, and the runtime holds one install at a time.
+    fn begin_tool_install(&mut self, ctx: &Ctx<'_>) {
+        if self.probing {
+            self.notice = Some(INSTALL_WHILE_PROBING.to_owned());
+            return;
+        }
+        if let Some(name) = self.busy {
+            self.notice = Some(in_flight(name));
+            return;
+        }
+        if self.tool_install.owns_a_stream() {
+            self.notice = Some(INSTALL_RUNNING.to_owned());
+            return;
+        }
+        let Mode::Tools { cursor } = self.mode else {
+            return;
+        };
+        let Some(row) = self.tool_rows().get(cursor) else {
+            return;
+        };
+        let key = row.key.clone();
+        self.tool_install = ToolInstall::Planning { key: key.clone() };
+        self.notice = None;
+        ctx.request(StoreRequest::ToolInstallPlan { key });
+    }
+
+    /// `x` (MOD-179 M2-D4): cancel the install this section planned or runs. A plan task that
+    /// ended without a frame would otherwise leave `Planning` with no way out (Agents' reason);
+    /// the runtime answers a cancel with nothing to stop with `Failed { "install_cancel" }`.
+    fn cancel_tool_install(&mut self, ctx: &Ctx<'_>) {
+        if let ToolInstall::Running { cancelling, .. } = &mut self.tool_install {
+            *cancelling = true;
+        }
+        ctx.request(StoreRequest::InstallCancel);
+    }
+
+    /// The install question (MOD-179 M2-D4) through [`views::BOXES_CONSENT`]: `y` sends the plan
+    /// back unchanged, `n`/`Esc` decline. The tools view's own keys are swallowed so the row
+    /// under the question cannot move; anything else goes to the shell, so `q` still quits.
+    fn answer_tool_consent(&mut self, key: KeyEvent, ctx: &Ctx<'_>) -> Handled {
+        let chord = ctx.pressed(&key);
+        for act in ctx.keys().actions(views::BOXES_CONSENT, chord) {
+            match act {
+                Act::ConfirmYes => {
+                    if let ToolInstall::Pending { plan } =
+                        core::mem::replace(&mut self.tool_install, ToolInstall::Idle)
+                    {
+                        self.tool_install = ToolInstall::Running {
+                            key: plan.key.clone(),
+                            phase: InstallPhase::Planning,
+                            done: 0,
+                            total: None,
+                            cancelling: false,
+                        };
+                        self.notice = None;
+                        ctx.request(StoreRequest::ToolInstallConfirm { plan });
+                    }
+                }
+                Act::ConfirmNo => {
+                    self.tool_install = ToolInstall::Idle;
+                    self.notice = Some(DECLINED.to_owned());
+                }
+                _ => continue,
+            }
+            return Handled::Consumed;
+        }
+        let swallowed = ctx
+            .keys()
+            .actions(views::BOXES_TOOLS, chord)
+            .iter()
+            .any(|act| BOXES_CONSENT_SWALLOWS.contains(act));
+        if swallowed {
+            Handled::Consumed
+        } else {
+            Handled::Pass
+        }
+    }
+
+    /// One install frame (MOD-179 M2-D4). Every install frame reaches every Settings section,
+    /// and an agent install sends the same `Progress`, `Cancelling`, `Cancelled` and `Failed`, so
+    /// those act here only while this section owns a stream (M1 R1b in reverse): the runtime's
+    /// one install claim means no other install streams then. A tool plan is taken only in answer
+    /// to this section's own `Planning` for its key, and opens the tools view over it.
+    fn on_tool_frame(&mut self, frame: &InstallFrame, ctx: &Ctx<'_>) {
+        let owns_a_stream = self.tool_install.owns_a_stream();
+        match frame {
+            // Settings > Agents' own frames.
+            InstallFrame::Plan(_) | InstallFrame::Done(_) => {}
+            InstallFrame::Progress { .. }
+            | InstallFrame::Cancelling
+            | InstallFrame::Cancelled
+            | InstallFrame::Failed { .. }
+                if !owns_a_stream => {}
+            InstallFrame::ToolPlan(plan) => {
+                let asked =
+                    matches!(&self.tool_install, ToolInstall::Planning { key } if *key == plan.key);
+                if asked {
+                    let cursor = self
+                        .tool_rows()
+                        .iter()
+                        .position(|row| row.key == plan.key)
+                        .unwrap_or(0);
+                    self.tool_install = ToolInstall::Pending { plan: plan.clone() };
+                    self.mode = Mode::Tools { cursor };
+                    self.notice = None;
+                }
+            }
+            // The box probe was recorded before this frame was sent: the re-read lists the box
+            // as it is now, and the versions come from the cache the plan seeded.
+            InstallFrame::ToolDone(outcome) => {
+                if matches!(self.tool_install, ToolInstall::Running { .. }) {
+                    self.tool_install = ToolInstall::Idle;
+                    self.notice = Some(tool_notice(outcome));
+                    self.read_versions(false, ctx);
+                }
+            }
+            InstallFrame::Progress { phase, done, total } => {
+                if let ToolInstall::Running {
+                    phase: at,
+                    done: reached,
+                    total: of,
+                    ..
+                } = &mut self.tool_install
+                {
+                    *at = *phase;
+                    *reached = *done;
+                    *of = *total;
+                }
+            }
+            InstallFrame::Cancelling => {
+                if let ToolInstall::Running { cancelling, .. } = &mut self.tool_install {
+                    *cancelling = true;
+                }
+            }
+            InstallFrame::Cancelled => {
+                self.tool_install = ToolInstall::Idle;
+                self.notice = Some(CANCELLED.to_owned());
+            }
+            InstallFrame::Failed {
+                message,
+                manual: Some(steps),
+            } => {
+                self.tool_install = ToolInstall::Manual {
+                    steps: steps.clone(),
+                    message: message.clone(),
+                };
+                self.notice = None;
+            }
+            // Also a plan task's: `Installer::new` failed, or the task panicked.
+            InstallFrame::Failed { message, .. } => {
+                self.tool_install = ToolInstall::Idle;
+                self.notice = Some(message.clone());
+            }
+        }
+    }
+
     /// One key while an editor is open: the widget answers first, so every letter is text
     /// (MOD-67 D6, skeleton (a)).
     ///
@@ -668,6 +1234,7 @@ impl BoxesSection {
         let outcome = match &mut self.mode {
             Mode::Browse => return Handled::Pass,
             Mode::Executor(_) => return self.on_executor_key(key, ctx),
+            Mode::Tools { .. } => return self.on_tools_key(key, ctx),
             Mode::Tags(editor) => editor.input.on_key(key),
             // `PageUp`/`PageDown` move by the editor's drawn height.
             Mode::Quirks(editor) => editor.input.on_key(key, QUIRKS_HEIGHT),
@@ -730,7 +1297,7 @@ impl BoxesSection {
             return;
         }
         let request = match &self.mode {
-            Mode::Browse => return,
+            Mode::Browse | Mode::Tools { .. } => return,
             Mode::Tags(editor) => {
                 let text = editor.input.text().unwrap_or_default();
                 match declared_tags_from_text(text) {
@@ -824,23 +1391,30 @@ impl SettingsSection for BoxesSection {
     }
 
     fn wants_requests(&self, _scope: &Scope) -> Vec<StoreRequest> {
-        // Boxes are the user's, not the workspace's: the same read whatever the scope.
-        vec![StoreRequest::Boxes]
+        // Boxes are the user's, not the workspace's: the same read whatever the scope. The code
+        // tools' versions come from the runtime's cache, network-free inside its lifetime
+        // (MOD-179 M2-D2b).
+        vec![
+            StoreRequest::Boxes,
+            StoreRequest::ToolVersions { refresh: false },
+        ]
     }
 
     fn on_scope_change(&mut self, _scope: &Scope) {
         // Nothing here belongs to a workspace.
     }
 
+    /// The tools view (MOD-179 M2-D3) types no text: the tab keeps its section keys, and a paste
+    /// is not offered.
     fn captures_input(&self) -> bool {
-        !matches!(self.mode, Mode::Browse)
+        !matches!(self.mode, Mode::Browse | Mode::Tools { .. })
     }
 
     /// MOD-22 review M-1: a bracketed paste into the open tags field, quirks editor or probe
     /// spec editor (MOD-51 D6).
     fn on_paste(&mut self, text: &str, _ctx: &mut Ctx<'_>) -> Handled {
         match &mut self.mode {
-            Mode::Browse | Mode::Executor(_) => return Handled::Pass,
+            Mode::Browse | Mode::Executor(_) | Mode::Tools { .. } => return Handled::Pass,
             Mode::Tags(editor) => {
                 editor.input.on_paste(text);
             }
@@ -880,9 +1454,17 @@ impl SettingsSection for BoxesSection {
                 // MOD-51 D6: the probe spec is app-wide, so `s` needs no listed box.
                 Act::BoxesEditSpec => self.open_spec(),
                 Act::BoxesProbe => self.probe(ctx),
+                // MOD-179 M2-D3: this box's code tools.
+                Act::BoxesTools => self.open_tools(),
+                // MOD-179 M2-D4: an install outlives leaving the tools view, and `x` still stops
+                // it; otherwise the key is not this state's.
+                Act::BoxesCancel if self.tool_install.owns_a_stream() => {
+                    self.cancel_tool_install(ctx);
+                }
                 // Always allowed (the kinds section's reason): re-reading is how a section that
-                // lost a reply recovers, and a read never touches an open editor's token.
-                Act::Reload => ctx.request(StoreRequest::Boxes),
+                // lost a reply recovers, and a read never touches an open editor's token. The
+                // versions come from the cache (MOD-179 M2-D2b).
+                Act::Reload => self.read_versions(false, ctx),
                 // Only when there is something to clear: a section that swallowed every `Esc`
                 // would take the one the shell uses to close an overlay over it.
                 Act::Dismiss if self.notice.is_some() => self.notice = None,
@@ -926,8 +1508,39 @@ impl SettingsSection for BoxesSection {
                 self.probing = false;
                 self.notice = Some(message.clone());
             }
+            // MOD-179 M2-D2: the code tools' latest versions, or why there are none; the row
+            // says the refusal, so the shell keeps it off the status line.
+            StoreReply::ToolVersions(rows) => {
+                self.versions = Versions::Read(rows.clone());
+                self.rereading = false;
+                if let Mode::Tools { cursor } = &mut self.mode {
+                    *cursor = (*cursor).min(rows.len().saturating_sub(1));
+                }
+            }
+            StoreReply::Failed { request, message } if *request == VERSIONS_NAME => {
+                self.versions = Versions::Unavailable(message.clone());
+                self.rereading = false;
+            }
+            StoreReply::Install(frame) => self.on_tool_frame(frame, ctx),
+            // MOD-179 M2-D4: a refused pre-flight or confirm (the claim held by an agent install,
+            // no runtime) is the shell's sentence; all this section owes is a state a second `i`
+            // starts from.
+            StoreReply::Failed { request, .. } if TOOL_INSTALL_NAMES.contains(request) => {
+                self.tool_install = ToolInstall::Idle;
+            }
+            // A cancel with nothing left to stop; an agent install's cancel shares the name, so
+            // only while this section owns a stream.
+            StoreReply::Failed { request, .. }
+                if *request == CANCEL_NAME && self.tool_install.owns_a_stream() =>
+            {
+                self.tool_install = ToolInstall::Idle;
+            }
             _ => {}
         }
+    }
+
+    fn absorbs_failure(&self, request: &str) -> bool {
+        request == VERSIONS_NAME
     }
 
     fn key_hint(&self, keys: &Keys, theme: &Theme) -> Option<Line<'static>> {
@@ -1048,12 +1661,133 @@ impl BoxesSection {
         let [list, detail] =
             Layout::horizontal([Constraint::Length(LIST_WIDTH), Constraint::Min(0)]).areas(area);
         self.render_list(frame, list, snapshot, ctx);
-        if let Some(record) = self.selected_record() {
+        // MOD-179 M2-D1: the tools view replaces the detail, as the spec editor replaces the body.
+        if let Mode::Tools { cursor } = self.mode {
+            self.render_tools(frame, detail, cursor, ctx);
+        } else if let Some(record) = self.selected_record() {
             frame.render_widget(
-                Paragraph::new(self.detail(record, snapshot, detail.width, ctx)),
+                Paragraph::new(self.detail(record, snapshot, detail.width, detail.height, ctx)),
                 detail,
             );
         }
+    }
+
+    /// The tools view (MOD-179 M2-D1, M2-D4): a dim header naming this box, one `kit::list` row
+    /// per seed key (key, installed, latest, state; a running row's state is its progress cell),
+    /// then the install question's lines or a failed plan's manual steps under a blank line.
+    fn render_tools(&self, frame: &mut Frame<'_>, area: Rect, cursor: usize, ctx: &Ctx<'_>) {
+        let theme = ctx.theme;
+        let host = self
+            .this_record()
+            .map_or_else(String::new, |record| record.row.hostname.clone());
+        // Behind the list's gutter cell, so the header lines up with the rows under it.
+        let mut header = vec![Line::styled(
+            format!(" code tools on {host} (this box)"),
+            theme.dim,
+        )];
+        let rows = self.tool_rows();
+        if rows.is_empty() {
+            let why = match &self.versions {
+                Versions::Unavailable(why) => format!("unavailable: {why}"),
+                Versions::NotRead | Versions::Read(_) => READING.to_owned(),
+            };
+            header.push(Line::styled(format!(" {why}"), theme.dim));
+        }
+        let header_height = u16::try_from(header.len()).unwrap_or(u16::MAX);
+        let list_height = u16::try_from(rows.len()).unwrap_or(u16::MAX);
+        let [header_area, list_area, pane_area] = Layout::vertical([
+            Constraint::Length(header_height),
+            Constraint::Length(list_height),
+            Constraint::Min(0),
+        ])
+        .areas(area);
+        frame.render_widget(Paragraph::new(header), header_area);
+
+        let record = self.this_record();
+        let running = self.stream_cell();
+        let cells: Vec<[String; 4]> = rows
+            .iter()
+            .map(|row| {
+                let found = record.and_then(|record| probed(record, row));
+                let installed = found
+                    .filter(|tool| !tool.version.is_empty())
+                    .map_or_else(|| ABSENT.to_owned(), |tool| tool.version.clone());
+                let latest = row
+                    .latest
+                    .as_ref()
+                    .map_or_else(|_| ABSENT.to_owned(), Clone::clone);
+                let state = match &running {
+                    Some((key, cell)) if *key == row.key => cell.clone(),
+                    _ => tool_state(found, (!self.rereading).then_some(&row.latest)).word(),
+                };
+                [row.key.clone(), installed, latest, state]
+            })
+            .collect();
+        let widths: [usize; 3] = core::array::from_fn(|column| {
+            cells
+                .iter()
+                .map(|row| cell_width(&row[column]))
+                .max()
+                .unwrap_or(0)
+        });
+        let lines: Vec<list::Row<'static>> = cells
+            .into_iter()
+            .map(|[key, installed, latest, state]| {
+                let pad = |text: String, width: usize| {
+                    let gap = width.saturating_sub(cell_width(&text));
+                    format!("{text}{}", " ".repeat(gap))
+                };
+                list::Row {
+                    line: Line::styled(
+                        format!(
+                            "{}  {}  {}  {state}",
+                            pad(key, widths[0]),
+                            pad(installed, widths[1]),
+                            pad(latest, widths[2]),
+                        ),
+                        theme.base,
+                    ),
+                    kind: RowKind::Item,
+                }
+            })
+            .collect();
+        let offset = list::scroll_into_view(cursor, 0, usize::from(list_area.height), lines.len());
+        list::render(
+            frame,
+            list_area,
+            &lines,
+            Some(cursor),
+            offset,
+            ctx.accent(),
+            theme,
+        );
+
+        // Behind the list's gutter, as the plan composed them: the column spacing is the plan's,
+        // so a long line wraps without its spaces collapsed.
+        let behind_gutter = |text: &str, style: Style| Line::styled(format!(" {text}"), style);
+        let mut pane: Vec<Line<'static>> = Vec::new();
+        match &self.tool_install {
+            ToolInstall::Pending { plan } => {
+                pane.push(Line::default());
+                pane.extend(
+                    plan.consent_lines()
+                        .iter()
+                        .map(|line| behind_gutter(line, theme.base)),
+                );
+            }
+            ToolInstall::Manual { steps, message } => {
+                pane.push(Line::default());
+                pane.push(behind_gutter(message, theme.error));
+                pane.extend(
+                    steps
+                        .lines()
+                        .iter()
+                        .map(|line| behind_gutter(line, theme.base)),
+                );
+            }
+            ToolInstall::Idle | ToolInstall::Planning { .. } | ToolInstall::Running { .. } => {}
+        }
+        frame.render_widget(Paragraph::new(pane).wrap(Wrap { trim: false }), pane_area);
     }
 
     /// The list pane: one `kit::list` row per box, the selected one behind the gutter in the
@@ -1094,11 +1828,16 @@ impl BoxesSection {
     /// per field; an open editor is its row's value and the form's focus, whichever box is
     /// selected, so a reload that moved the selection never leaves someone typing into a field
     /// they cannot see. The spec the next probe runs under follows the form.
+    ///
+    /// On this box the form ends in the `code tools` row (MOD-179 M2-D1), one line clipped to the
+    /// value width. The pane does not scroll, so when the form and the spec lines exceed `height`
+    /// the blank spacer between them goes first.
     fn detail(
         &self,
         record: &BoxRecord,
         snapshot: &BoxesSnapshot,
         width: u16,
+        height: u16,
         ctx: &Ctx<'_>,
     ) -> Vec<Line<'static>> {
         let theme = ctx.theme;
@@ -1259,6 +1998,23 @@ impl BoxesSection {
             fields.push(read("tools", tools.join(", ")));
         }
 
+        // MOD-179 M2-D1: this box only, never wrapped. While an install runs the row shows its
+        // progress cell instead, so leaving the tools view does not hide it.
+        if this_box {
+            let lists = ctx.keys().label(views::BOXES_BROWSE, Act::BoxesTools);
+            let summary = match self.stream_cell() {
+                Some((key, cell)) => match &lists {
+                    Some(lists) => format!("{key} {cell} \u{b7} {lists} lists them"),
+                    None => format!("{key} {cell}"),
+                },
+                None => tool_summary(&self.versions, record, lists.as_deref()),
+            };
+            fields.push(read(
+                "code tools",
+                cells::clip(&summary, usize::from(value_width)),
+            ));
+        }
+
         let form = fields
             .into_iter()
             .fold(Form::new().label_width(LABEL_WIDTH), Form::field);
@@ -1268,18 +2024,17 @@ impl BoxesSection {
             None => form,
         };
         let mut lines = form.lines(width, ctx.accent(), theme);
-        lines.push(Line::default());
         // Behind the form's gutter cell, so the spec lines up with the labels above it.
         let room = usize::from(width.saturating_sub(1)).max(1);
-        lines.extend(
-            spec_lines(&snapshot.spec, room, theme)
-                .into_iter()
-                .map(|line| {
-                    let mut spans = vec![Span::raw(" ")];
-                    spans.extend(line.spans);
-                    Line::from(spans).style(line.style)
-                }),
-        );
+        let spec = spec_lines(&snapshot.spec, room, theme);
+        if lines.len() + 1 + spec.len() <= usize::from(height) {
+            lines.push(Line::default());
+        }
+        lines.extend(spec.into_iter().map(|line| {
+            let mut spans = vec![Span::raw(" ")];
+            spans.extend(line.spans);
+            Line::from(spans).style(line.style)
+        }));
         lines
     }
 
@@ -1291,6 +2046,33 @@ impl BoxesSection {
             Mode::Tags(_) => views::CAPTURE,
             Mode::Quirks(_) | Mode::Spec(_) => views::BOXES_EDITOR,
             Mode::Executor(_) => views::BOXES_EXECUTOR,
+            Mode::Tools { .. } if matches!(self.tool_install, ToolInstall::Pending { .. }) => {
+                views::BOXES_CONSENT
+            }
+            Mode::Tools { .. } => views::BOXES_TOOLS,
+        }
+    }
+
+    /// The tools view's keys (MOD-179 M2-D3, M2-D4): the question's while a plan is pending,
+    /// `cancel` while the install runs, else `install` or `update` by the highlighted row.
+    fn tools_hint(&self, cursor: usize) -> HintSpec {
+        match &self.tool_install {
+            ToolInstall::Pending { plan } => match plan.action {
+                ToolAction::Install => HINT_TOOL_CONSENT_INSTALL,
+                ToolAction::Update => HINT_TOOL_CONSENT_UPDATE,
+            },
+            ToolInstall::Planning { .. } | ToolInstall::Running { .. } => HINT_TOOLS_RUNNING,
+            ToolInstall::Idle | ToolInstall::Manual { .. } => {
+                let found = self.tool_rows().get(cursor).is_some_and(|row| {
+                    self.this_record()
+                        .is_some_and(|record| probed(record, row).is_some())
+                });
+                if found {
+                    HINT_TOOLS_UPDATE
+                } else {
+                    HINT_TOOLS_INSTALL
+                }
+            }
         }
     }
 
@@ -1307,10 +2089,14 @@ impl BoxesSection {
             Mode::Quirks(_) => HINT_QUIRKS,
             Mode::Executor(_) => HINT_EXECUTOR,
             Mode::Spec(_) => HINT_SPEC,
+            Mode::Tools { cursor } => self.tools_hint(cursor),
         };
         let mut hint = keys.hint(self.stack(), spec);
         if self.probing {
             hint.push_str(" \u{b7} probing\u{2026}");
+        }
+        if self.tool_install.owns_a_stream() && !matches!(self.mode, Mode::Tools { .. }) {
+            hint.push_str(" \u{b7} installing\u{2026}");
         }
         if self.busy.is_some() {
             hint.push_str(" \u{b7} saving\u{2026}");
@@ -1607,6 +2393,206 @@ mod tests {
         assert!(out.starts_with("\u{2514} x"), "{out:?}");
         assert!(out.ends_with(" (this box)"), "{out:?}");
         assert!(out.contains('\u{2026}'), "{out:?}");
+    }
+
+    /// A probed tool row for `name` at `version` (empty: presence-only).
+    fn tool(name: &str, version: &str) -> BoxTool {
+        BoxTool {
+            box_id: BoxId::new(),
+            name: name.to_owned(),
+            version: version.to_owned(),
+            path: format!("/usr/local/bin/{name}"),
+            probed_at: DateTime::<Utc>::UNIX_EPOCH,
+        }
+    }
+
+    /// A latest row for `key`, probed as `probe`.
+    fn latest(key: &str, probe: &str, latest: Result<&str, &str>) -> ToolLatest {
+        ToolLatest {
+            key: key.to_owned(),
+            probe: probe.to_owned(),
+            latest: latest.map(str::to_owned).map_err(str::to_owned),
+            read_at: DateTime::<Utc>::UNIX_EPOCH,
+        }
+    }
+
+    /// MOD-179 M2-D1: every state word, from the probe's row and the latest read.
+    #[test]
+    fn a_tool_state_follows_the_probe_and_the_latest_read() {
+        let ok = |version: &str| Ok::<String, String>(version.to_owned());
+        let current = tool("faketool", "1.2.0");
+        let behind = tool("faketool", "1.0.0");
+        let presence = tool("faketool", "");
+
+        assert_eq!(tool_state(Some(&behind), None), ToolState::Reading);
+        assert_eq!(tool_state(None, None), ToolState::Reading);
+        assert_eq!(
+            tool_state(None, Some(&ok("1.2.0"))),
+            ToolState::NotInstalled
+        );
+        assert_eq!(
+            tool_state(None, Some(&Err("offline".to_owned()))),
+            ToolState::NotInstalled
+        );
+        assert_eq!(
+            tool_state(Some(&presence), Some(&ok("1.2.0"))),
+            ToolState::Installed
+        );
+        assert_eq!(
+            tool_state(Some(&current), Some(&ok("1.2.0"))),
+            ToolState::Current
+        );
+        // The plan's own comparison: a leading `v` is the same version, a newer one is current.
+        assert_eq!(
+            tool_state(Some(&current), Some(&ok("v1.2.0"))),
+            ToolState::Current
+        );
+        assert_eq!(
+            tool_state(Some(&current), Some(&ok("1.1.0"))),
+            ToolState::Current
+        );
+        assert_eq!(
+            tool_state(Some(&behind), Some(&ok("1.2.0"))),
+            ToolState::UpdateAvailable
+        );
+        assert_eq!(
+            tool_state(Some(&behind), Some(&Err("rate limited".to_owned()))),
+            ToolState::LatestUnknown("rate limited".to_owned())
+        );
+        assert_eq!(
+            ToolState::LatestUnknown("rate limited".to_owned()).word(),
+            "latest unknown: rate limited"
+        );
+        assert_eq!(ToolState::Reading.word(), "reading\u{2026}");
+    }
+
+    /// MOD-179 M2-D1: the summary counts by the probe key, names the listing key only when one is
+    /// bound, and says `reading…` or the refusal before rows.
+    #[test]
+    fn the_tool_summary_counts_by_probe_key() {
+        let mut box_record = record("host");
+        box_record.tools = vec![tool("fake-probe", "1.0.0"), tool("plaintool", "")];
+        let rows = vec![
+            latest("faketool", "fake-probe", Ok("1.2.0")),
+            latest("plaintool", "plaintool", Ok("3.0.0")),
+            // Probed under another name than its key: not found as `othertool`.
+            latest("othertool", "other-probe", Ok("2.0.0")),
+        ];
+        assert_eq!(
+            tool_summary(&Versions::Read(rows.clone()), &box_record, Some("c")),
+            "2 of 3 installed \u{b7} 1 update \u{b7} c lists them"
+        );
+        assert_eq!(
+            tool_summary(&Versions::Read(rows), &box_record, None),
+            "2 of 3 installed \u{b7} 1 update"
+        );
+        assert_eq!(
+            tool_summary(&Versions::Read(Vec::new()), &box_record, Some("c")),
+            "0 of 0 installed \u{b7} c lists them"
+        );
+        assert_eq!(
+            tool_summary(&Versions::NotRead, &box_record, Some("c")),
+            "reading\u{2026}"
+        );
+        assert_eq!(
+            tool_summary(
+                &Versions::Unavailable("no runtime".to_owned()),
+                &box_record,
+                None
+            ),
+            "unavailable: no runtime"
+        );
+    }
+
+    /// MOD-179 M2-D4: the notice a finished install leaves, by verb, with the shadowing copy and
+    /// the restored version when there is one.
+    #[test]
+    fn a_tool_notice_names_the_verb_the_copy_and_the_rollback() {
+        use htui_core::model::{BoxProbe, ProbedTool};
+        let probe = BoxProbe {
+            box_id: BoxId::new(),
+            os_version: String::new(),
+            cpu: String::new(),
+            ram_mb: None,
+            gpu_present: false,
+            gpu_vendor: None,
+            tools: Vec::new(),
+            probed_tags: Vec::new(),
+            htui_version: String::new(),
+            spec_digest: String::new(),
+            probed_at: DateTime::<Utc>::UNIX_EPOCH,
+        };
+        let installed = |action, shadowed_by: Option<&str>| ToolOutcome::Installed {
+            key: "faketool".to_owned(),
+            action,
+            version: "1.2.0".to_owned(),
+            tool: ProbedTool {
+                name: "faketool".to_owned(),
+                version: "1.2.0".to_owned(),
+                path: String::new(),
+            },
+            probe: probe.clone(),
+            record: None,
+            removed_versions: Vec::new(),
+            shadowed_by: shadowed_by.map(str::to_owned),
+        };
+        let failed = |action, restored: Option<&str>| ToolOutcome::Failed {
+            key: "faketool".to_owned(),
+            action,
+            reason: "not found".to_owned(),
+            probe: probe.clone(),
+            restored: restored.map(str::to_owned),
+            record: None,
+        };
+
+        assert_eq!(
+            tool_notice(&installed(ToolAction::Install, None)),
+            "installed faketool 1.2.0"
+        );
+        assert_eq!(
+            tool_notice(&installed(ToolAction::Update, Some("/usr/bin/faketool"))),
+            "updated faketool 1.2.0; another copy comes first on PATH: /usr/bin/faketool"
+        );
+        assert_eq!(
+            tool_notice(&failed(ToolAction::Install, None)),
+            "install of faketool failed: not found"
+        );
+        assert_eq!(
+            tool_notice(&failed(ToolAction::Update, Some("1.0.0"))),
+            "update of faketool failed: not found; 1.0.0 restored"
+        );
+    }
+
+    /// The request names the section matches its refusals on are the requests' own.
+    #[test]
+    fn the_tool_request_names_are_the_requests_own() {
+        assert_eq!(
+            StoreRequest::ToolVersions { refresh: false }.name(),
+            VERSIONS_NAME
+        );
+        assert_eq!(
+            StoreRequest::ToolInstallPlan { key: String::new() }.name(),
+            TOOL_INSTALL_NAMES[0]
+        );
+        assert_eq!(StoreRequest::InstallCancel.name(), CANCEL_NAME);
+    }
+
+    /// MOD-179 M2-D3: the tools view's hints under the compiled keys.
+    #[test]
+    fn the_tools_hints_read_under_the_compiled_keys() {
+        let keys = Keys::compiled();
+        assert_eq!(
+            keys.hint(views::BOXES_TOOLS, HINT_TOOLS_INSTALL),
+            "j/k move \u{b7} i install \u{b7} r reload \u{b7} Esc back"
+        );
+        assert_eq!(
+            keys.hint(views::BOXES_TOOLS, HINT_TOOLS_RUNNING),
+            "j/k move \u{b7} x cancel \u{b7} Esc back"
+        );
+        assert_eq!(
+            keys.hint(views::BOXES_CONSENT, HINT_TOOL_CONSENT_INSTALL),
+            "y install \u{b7} n/Esc cancel"
+        );
     }
 
     /// MOD-69 D7 (blueprint H-14): `Ctrl+W` is the global waiting list, so over a listed box it

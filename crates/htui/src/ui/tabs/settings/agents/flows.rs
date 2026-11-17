@@ -29,8 +29,9 @@ use crossterm::event::KeyEvent;
 use super::table::verdict;
 use super::{AgentsSection, Mode, swallows};
 
-/// What the `on this box` column reads between `x` and the install's own last frame.
-pub(super) const CANCELLING: &str = "cancelling\u{2026}";
+/// What the `on this box` column reads between `x` and the install's own last frame; Settings >
+/// Boxes' code tools list reads the same (MOD-179 M2-D4).
+pub(crate) const CANCELLING: &str = "cancelling\u{2026}";
 
 /// What the note line says when there is no notice and the section is idle: the one limit of this
 /// section that is not a key (MOD-2 D73).
@@ -963,7 +964,8 @@ impl AgentsSection {
                 self.notice = Some(message.clone());
             }
             // MOD-179: a tool install's own frames. They reach this section because every reply
-            // reaches every section; Settings > Boxes asked for them and renders them (M2).
+            // reaches every section; Settings > Boxes owns them: it asked for them, and its code
+            // tools list renders them (M2-D4).
             InstallFrame::ToolPlan(_) | InstallFrame::ToolDone(_) => {}
         }
     }
@@ -1086,7 +1088,9 @@ pub(super) fn declares_a_source(launch: &Value) -> bool {
 /// reports `done = 0` for the whole unpack and then jumps straight to `done == total`. A
 /// percentage computed from that reads `0%` for the entire phase and then vanishes, which says
 /// less than the phase word does and says it wrongly.
-pub(super) fn phase_cell(phase: InstallPhase, done: u64, total: Option<u64>) -> String {
+///
+/// Settings > Boxes draws a code tool install's row with it too (MOD-179 M2-D4).
+pub(crate) fn phase_cell(phase: InstallPhase, done: u64, total: Option<u64>) -> String {
     if done == 0 {
         return format!("{phase}\u{2026}");
     }
