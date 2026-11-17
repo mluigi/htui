@@ -264,7 +264,7 @@ mod tests {
             format!("r {ITEM} -"),
             format!("e {ITEM} - {STEP}"),
             format!("e {ITEM} {RUN} -"),
-            format!("e - - -"),
+            "e - - -".to_owned(),
         ] {
             assert_eq!(Hint::parse(&payload), None, "{payload:?}");
         }
