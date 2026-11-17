@@ -21,6 +21,7 @@ mod claude_plugin;
 mod concepts_search;
 mod connection;
 mod editor_pane;
+mod follow_pg;
 mod graph_editor;
 mod hand_written_pg;
 mod hierarchy;
