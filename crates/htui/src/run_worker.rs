@@ -3221,20 +3221,26 @@ pub(crate) mod tests {
                 item: ids::HTUI_ANA_2,
             },
             OrchRequest::Cleanup { run },
+            OrchRequest::Command(Command::Collect {
+                run,
+                consents: Vec::new(),
+            }),
         ]
     }
 
-    /// Blueprint D209, §12: eleven distinct names, each the `name()` of its request, none shared
-    /// with another `StoreRequest`.
+    /// Blueprint D209, §12: twelve distinct names, each the `name()` of its request, none shared
+    /// with another `StoreRequest`. MOD-132 M2 P10 appended `collect`, so no earlier index moved.
     #[test]
-    fn orch_names_are_eleven_distinct_request_names() {
+    fn orch_names_are_twelve_distinct_request_names() {
         let requests = every_orch_request();
         assert_eq!(requests.len(), ORCH_NAMES.len());
         for (request, name) in requests.into_iter().zip(ORCH_NAMES) {
             assert_eq!(StoreRequest::Orch(request).name(), name);
         }
         let distinct: BTreeSet<&str> = ORCH_NAMES.into_iter().collect();
-        assert_eq!(distinct.len(), 11);
+        assert_eq!(distinct.len(), 12);
+        assert_eq!(ORCH_NAMES[5], "promote_step", "read by index in `htui`");
+        assert_eq!(ORCH_NAMES[11], "collect");
         for other in [
             StoreRequest::RunStream {
                 item: ids::HTUI_ANA_2,

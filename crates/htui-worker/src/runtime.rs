@@ -18,14 +18,15 @@ use htui_agent::record::{Control, Signal};
 use htui_agent::registry::DriverFactory;
 use htui_core::model::{
     AgentId, AgentSummary, BatchId, BatchStop, BoxId, BoxProfile, CancelRequest, CapError,
-    Executor, ItemId, ProjectCaps, ProjectId, RepoId, Run, RunCommandId, RunCommandStatus, RunId,
-    RunKind, RunStatus, SnapshotCandidate, StopMode, UserId, WorkspaceId, admission_limit,
-    admission_order, batch_budget, free_slots, min_budget_micros,
+    CollectConsent, Executor, ItemId, ProjectCaps, ProjectId, RepoId, Run, RunCommandId,
+    RunCommandStatus, RunId, RunKind, RunStatus, SnapshotCandidate, StopMode, UserId, WorkspaceId,
+    admission_limit, admission_order, batch_budget, free_slots, min_budget_micros,
 };
 use htui_core::scrub::MinimalScrubber;
 use htui_core::secret::SecretSource;
 use htui_core::store::{Result as StoreResult, StoreError};
 use htui_orch::kill_point::{KillPoint, Site};
+use htui_orch::target::ops::TargetOps;
 use htui_orch::tools::ToolHost;
 use htui_orch::{
     Adopted, Clock, Command, CommandOutcome, DeadWalks, DriverFor, Engine, EngineError,
@@ -219,6 +220,9 @@ struct Shared<P: ReplySink> {
     /// MOD-11 D11: htui's MCP host every engine of this runtime opens its leases on; closed by
     /// [`RunRuntime::shutdown`] (B-19).
     tools: Option<Arc<dyn ToolHost>>,
+    /// MOD-132 M2 P3: the target operations every engine of this runtime prepares and collects a
+    /// driven run through; `None`, the production value, refuses a driven run at prepare.
+    targets: Option<Arc<dyn TargetOps>>,
     /// MOD-10 D15: the process's secret source, handed to every `Kit`'s `RunSecrets`; `None`
     /// refuses provider projects (`secrets_refused`) and leaves the rest untouched.
     secrets: Option<Arc<dyn SecretSource>>,
@@ -1146,6 +1150,8 @@ struct Kit<H: htui_core::store::WorkerHost> {
     control: Box<dyn Fn(RunId) -> Control + Send + Sync>,
     /// MOD-11 D11: the runtime's tool host, handed to every engine.
     tools: Option<Arc<dyn ToolHost>>,
+    /// MOD-132 M2 P3: the runtime's target operations, lent to every engine.
+    targets: Option<Arc<dyn TargetOps>>,
 }
 
 impl<H: htui_core::store::WorkerHost> Kit<H> {
@@ -1218,6 +1224,7 @@ impl<H: htui_core::store::WorkerHost> Kit<H> {
             policy,
             control: Box::new(move |run| walks.control(run)),
             tools: shared.tools.clone(),
+            targets: shared.targets.clone(),
         })
     }
 
@@ -1292,7 +1299,7 @@ impl<H: htui_core::store::WorkerHost> Kit<H> {
             user: self.user,
             tails: self.tails,
             tools: self.tools.clone(),
-            targets: None,
+            targets: self.targets.as_deref(),
         })
     }
 }
@@ -1394,6 +1401,7 @@ impl<H: htui_core::store::WorkerHost, P: ReplySink> RunRuntime<H, P> {
                 clock: Arc::new(SystemClock),
                 author: None,
                 tools: None,
+                targets: None,
                 secrets: None,
                 owner: Uuid::now_v7(),
                 dead_walks: Arc::new(DeadWalks::new()),
@@ -1585,6 +1593,17 @@ impl<H: htui_core::store::WorkerHost, P: ReplySink> RunRuntime<H, P> {
     #[must_use]
     pub fn with_tool_host(mut self, tools: Arc<dyn ToolHost>) -> Self {
         self.configure().tools = Some(tools);
+        self
+    }
+
+    /// MOD-132 M2 P3: a runtime whose engines prepare and collect a driven run through `targets`
+    /// (a test's `FakeTargets`). Production builds none, so no run is driven yet (D1).
+    ///
+    /// # Panics
+    /// When called after the runtime has served.
+    #[must_use]
+    pub fn with_targets(mut self, targets: Arc<dyn TargetOps>) -> Self {
+        self.configure().targets = Some(targets);
         self
     }
 
@@ -1937,7 +1956,7 @@ fn rest_of(outcome: &CommandOutcome) -> Option<Rest> {
         | CommandOutcome::Promoted { rest, .. }
         | CommandOutcome::Accepted { rest } => Some(rest.clone()),
         CommandOutcome::Unblocked { rest, .. } => rest.clone(),
-        CommandOutcome::ClosedOut { .. } => None,
+        CommandOutcome::ClosedOut { .. } | CommandOutcome::CollectRequested { .. } => None,
     }
 }
 
@@ -2945,6 +2964,9 @@ async fn run_request<H: htui_core::store::WorkerHost, P: ReplySink>(
             workspace,
         }) => start_run(ctx, item, mode, repo_scope, workspace).await,
         OrchRequest::Command(Command::Unblock { item }) => unblock(ctx, item).await,
+        OrchRequest::Command(Command::Collect { run, consents }) => {
+            collect(ctx, run, consents).await;
+        }
         OrchRequest::Command(command @ Command::CloseOut { item, .. }) => {
             let _ = ctx.tag.item.set(item);
             let kit = match Kit::read(&ctx.shared, &ctx.host, false).await {
@@ -2972,7 +2994,8 @@ async fn run_request<H: htui_core::store::WorkerHost, P: ReplySink>(
                 Command::StartRun { .. }
                 | Command::Unblock { .. }
                 | Command::CloseOut { .. }
-                | Command::CancelRun { .. } => {
+                | Command::CancelRun { .. }
+                | Command::Collect { .. } => {
                     unreachable!("matched above")
                 }
             };
@@ -3569,6 +3592,110 @@ async fn poll_once<H: htui_core::store::WorkerHost, P: ReplySink>(
             resume_walk(task, run, in_flight).await;
         });
     }
+    // MOD-132 M2 P10: the collects a person asked of the runs this box drives, by the same role.
+    // A run with a pending cancel is left to it; one a task of this process works on (a walk, or
+    // a collect in flight) is not collected twice. The walk token is minted here, before the
+    // task, so the next poll skips the run while its collect waits for the lock.
+    let collects = match htui_core::store::WorkerStore::pending_collects(&writer, box_id).await {
+        Ok(collects) => collects,
+        Err(err) => {
+            tracing::warn!(%err, "reading the pending collects failed");
+            return;
+        }
+    };
+    for run in collects {
+        if cancelling.contains(&run) || ctx.shared.walks.is_live(run) {
+            continue;
+        }
+        let walk = ctx.shared.walks.child(run);
+        let task = ctx.unaddressed("collect");
+        spawn_supervised(task.clone(), async move {
+            polled_collect(task, run, walk).await;
+        });
+    }
+}
+
+/// MOD-132 M2 P10: one requested collect the command poll found, unless the run's workspace is
+/// stopped: then the rows stay `requested` and a poll after the resume collects them.
+async fn polled_collect<H: htui_core::store::WorkerHost, P: ReplySink>(
+    ctx: TaskCtx<H, P>,
+    run: RunId,
+    walk: WalkToken,
+) {
+    let kit = match Kit::read(&ctx.shared, &ctx.host, false).await {
+        Ok(kit) => kit,
+        Err(message) => {
+            tracing::warn!(%run, %message, "a requested collect could not build its engine; the next poll retries it");
+            return;
+        }
+    };
+    let row = ctx.tag_run(&kit.writer, run).await;
+    if let Some(refusal) = stopped_workspace_refusal(&ctx.host, &kit.writer, row.as_ref()).await {
+        tracing::debug!(%run, %refusal, "a requested collect waits for its workspace");
+        return;
+    }
+    collect_here(&ctx, &kit, run, walk).await;
+}
+
+/// MOD-132 M2 P10: `Collect`. A stopped workspace is refused before anything is written (MOD-125
+/// M2 D7). The request is the engine's (`dispatch`, a compare-and-set on the run's `run_collect`
+/// rows) and is answered at once, `CollectRequested`. When this process executes its box and the
+/// box drives the run, it then collects in this same task ([`collect_here`]), unless a task of
+/// this process already works on the run; otherwise the driving box's command poll collects.
+async fn collect<H: htui_core::store::WorkerHost, P: ReplySink>(
+    ctx: TaskCtx<H, P>,
+    run: RunId,
+    consents: Vec<(RepoId, CollectConsent)>,
+) {
+    let _ = ctx.tag(run).await;
+    let kit = match Kit::read(&ctx.shared, &ctx.host, false).await {
+        Ok(kit) => kit,
+        Err(message) => return ctx.refuse(message),
+    };
+    let row = ctx.tag_run(&kit.writer, run).await;
+    if let Some(refusal) = stopped_workspace_refusal(&ctx.host, &kit.writer, row.as_ref()).await {
+        return ctx.refuse(refusal);
+    }
+    let driver = |candidate: &SnapshotCandidate, _key: &SessionKey<'_>| kit.driver(candidate);
+    let engine = kit.engine(&driver);
+    match Box::pin(engine.dispatch(Command::Collect { run, consents })).await {
+        Ok(outcome) => ctx.done(outcome),
+        Err(err) => return ctx.refuse(err.to_string()),
+    }
+    let drives_here = row
+        .as_ref()
+        .is_some_and(|row| row.executing_box_id == Some(kit.box_id));
+    if drives_here && kit.role.executes(&kit.executor) && !ctx.shared.walks.is_live(run) {
+        let walk = ctx.shared.walks.child(run);
+        collect_here(&ctx, &kit, run, walk).await;
+    }
+}
+
+/// MOD-132 M2 P10: `Engine::collect_run` of `run` under the run's lock and `walk`, the run's
+/// token: its rest is published, and a refusal is logged and published for the item (the command,
+/// if any, was answered already). A refused collect leaves the rows `requested`, so this box's
+/// next command poll tries again.
+async fn collect_here<H: htui_core::store::WorkerHost, P: ReplySink>(
+    ctx: &TaskCtx<H, P>,
+    kit: &Kit<H>,
+    run: RunId,
+    walk: WalkToken,
+) {
+    let Some(guard) = ctx.shared.lock_unless_cancelled(run, &walk).await else {
+        return;
+    };
+    let driver = |candidate: &SnapshotCandidate, _key: &SessionKey<'_>| kit.driver(candidate);
+    let engine = kit.engine(&driver);
+    match walked(&walk, Box::pin(engine.collect_run(run))).await {
+        // MOD-42 B-3: a collect that stopped on its control was preempted, gracefully.
+        None | Some(Err(EngineError::Cancelled { .. })) => engine.abandoned(run).await,
+        Some(Ok(report)) => ctx.publish(Some(run), FrameKind::Rested(report.rest)),
+        Some(Err(err)) => {
+            tracing::warn!(%run, %err, "collecting the run failed; its rows stay requested for the next command poll");
+            ctx.publish(Some(run), FrameKind::Error(err.to_string()));
+        }
+    }
+    drop(guard);
 }
 
 /// MOD-125 M3 D8: one stopped run's resume, [`resumed`]'s walk without adoption's backoff, dead-walk

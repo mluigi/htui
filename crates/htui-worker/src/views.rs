@@ -28,8 +28,10 @@ use crate::address::Publish;
 
 /// Blueprint D209: the TUI's `StoreRequest::name` of each [`OrchRequest`], in [`OrchRequest`]'s
 /// order — the nine commands of [`Command`], then the close-out preview and the cleanup retry. The status line reads `retry_step: …`, and the Runs
-/// pane and the Chat tab match a `Failed` reply's `request` against this list.
-pub const ORCH_NAMES: [&str; 11] = [
+/// pane and the Chat tab match a `Failed` reply's `request` against this list. MOD-132 M2 P10
+/// appends [`Command::Collect`]'s `collect` last, so no earlier index moves (`htui` reads
+/// `ORCH_NAMES[5]` by index).
+pub const ORCH_NAMES: [&str; 12] = [
     "start_run",
     "answer_gate",
     "retry_step",
@@ -41,6 +43,7 @@ pub const ORCH_NAMES: [&str; 11] = [
     "close_out",
     "close_out_preview",
     "cleanup_run",
+    "collect",
 ];
 
 /// Plan D154: one orchestrator command or read.
@@ -76,6 +79,7 @@ impl OrchRequest {
                 Command::AcceptArtifact { .. } => ORCH_NAMES[6],
                 Command::Unblock { .. } => ORCH_NAMES[7],
                 Command::CloseOut { .. } => ORCH_NAMES[8],
+                Command::Collect { .. } => ORCH_NAMES[11],
             },
             Self::CloseOutPreview { .. } => ORCH_NAMES[9],
             Self::Cleanup { .. } => ORCH_NAMES[10],
