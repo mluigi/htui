@@ -436,6 +436,14 @@ pub struct RunStep {
     pub updated_at: DateTime<Utc>,
 }
 
+impl RunStep {
+    /// MOD-132 M3 P2: whether this is the run's stage row keyed `key` ([`STAGE_KEYS`]).
+    #[must_use]
+    pub fn is_stage(&self, key: &str) -> bool {
+        self.role == StepRole::Stage && self.node_key.as_deref() == Some(key)
+    }
+}
+
 /// Fractional-second digits Postgres `timestamptz` keeps: microseconds (§5.8).
 ///
 /// Public because [`ChatRunSpec::mint`] is no longer the only caller that has to respect it. Every
@@ -3529,6 +3537,24 @@ mod tests {
         assert_eq!(super::COLLECT_POSITION, -1);
         assert_eq!(super::STAGE_KEYS[2], super::PREPARE_KEY);
         assert_eq!(super::STAGE_KEYS[3], super::COLLECT_KEY);
+    }
+
+    /// MOD-132 M3 P2: a stage row is its key's stage; a node row carrying the key is not.
+    #[test]
+    fn is_stage_needs_the_stage_role_and_the_key() {
+        use super::StepRole;
+        let mut step = crate::fixtures::demo_data()
+            .steps
+            .into_iter()
+            .next()
+            .expect("the fixture holds steps");
+        step.node_key = Some(super::COLLECT_KEY.to_owned());
+        assert!(!step.is_stage(super::COLLECT_KEY), "a step row is no stage");
+        step.role = StepRole::Stage;
+        assert!(step.is_stage(super::COLLECT_KEY));
+        assert!(!step.is_stage(super::PREPARE_KEY), "another key");
+        step.node_key = None;
+        assert!(!step.is_stage(super::COLLECT_KEY), "no key");
     }
 
     /// MOD-132 M2 P1: a run is driven when another box drives it on a target it names.

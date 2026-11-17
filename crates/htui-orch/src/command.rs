@@ -26,9 +26,10 @@ use std::path::PathBuf;
 
 use htui_agent::driver::AgentSessionRef;
 use htui_core::model::{
-    AgentId, Claim, CollectConsent, DocumentId, GraphSnapshot, Item, ItemId, ItemState, RepoId,
-    Resolution, Run, RunFacts, RunId, RunMode, RunStatus, RunStep, SnapshotPhase, Status, StepId,
-    StepRole, StepStatus, WorkspaceId, latest_graph_run, latest_live_graph_run,
+    AgentId, COLLECT_KEY, Claim, CollectConsent, DocumentId, GraphSnapshot, Item, ItemId,
+    ItemState, RepoId, Resolution, Run, RunFacts, RunId, RunMode, RunStatus, RunStep,
+    SnapshotPhase, Status, StepId, StepRole, StepStatus, WorkspaceId, latest_graph_run,
+    latest_live_graph_run,
 };
 use htui_core::prompt::AssembleError;
 use htui_core::store::StoreError;
@@ -1555,6 +1556,35 @@ pub fn cleanup_enabled(run: &Run) -> Result<(), EngineError> {
     })
 }
 
+/// MOD-132 M3 P3: whether `run` can be collected, over its steps. [`crate::Engine::collect_run`]
+/// calls it before its lease, and the Runs pane's `collect` verdict reads it, so the two refuse
+/// by one rule.
+///
+/// # Errors
+/// [`EngineError::NotCollecting`] for a run that is not driven ([`not_driven`]), or that is not
+/// `awaiting_approval` with its `collect` stage row `awaiting_approval`
+/// ([`not_waiting_to_collect`]).
+pub fn collect_enabled(run: &Run, steps: &[RunStep]) -> Result<(), EngineError> {
+    if !run.is_driven() {
+        return Err(EngineError::NotCollecting {
+            run: run.id,
+            why: not_driven(),
+        });
+    }
+    let parked = run.status == RunStatus::AwaitingApproval
+        && steps
+            .iter()
+            .find(|step| step.is_stage(COLLECT_KEY))
+            .is_some_and(|step| step.status == StepStatus::AwaitingApproval);
+    if parked {
+        return Ok(());
+    }
+    Err(EngineError::NotCollecting {
+        run: run.id,
+        why: not_waiting_to_collect(run.status),
+    })
+}
+
 /// §6.2's `run`/`queue` over the item row and its runs: the mirror of `create_run`'s own check
 /// (MOD-144: `open` and no live graph run, [`htui_core::store::startable`]), so the Runs tab greys
 /// `R` by the same law.
@@ -1588,9 +1618,10 @@ mod tests {
 
     use super::{
         EngineError, GateAnswer, UnblockCase, accept_enabled, answer_gate_enabled, cleanup_enabled,
-        close_out_enabled, integrate_promotion, node_of, nothing_is_blocked, operator_row,
-        promote_enabled, retry_admitted, retry_enabled, retry_group_enabled, run_is_walking,
-        run_waits_at_a_gate, select_enabled, start_enabled, unblock_enabled, unmerged_park,
+        close_out_enabled, collect_enabled, integrate_promotion, node_of, not_driven,
+        not_waiting_to_collect, nothing_is_blocked, operator_row, promote_enabled, retry_admitted,
+        retry_enabled, retry_group_enabled, run_is_walking, run_waits_at_a_gate, select_enabled,
+        start_enabled, unblock_enabled, unmerged_park,
     };
     use crate::status::{Cursor, resumable};
 
@@ -3160,5 +3191,73 @@ mod tests {
         };
         assert!(start_enabled(&item, &[summary(RunStatus::Done)]).is_ok());
         assert!(start_enabled(&item, &[summary(RunStatus::Stopped)]).is_err());
+    }
+
+    /// MOD-132 M3 P3: `collect_enabled` is `Engine::collect_run`'s guard, moved: a local run is
+    /// refused as not driven; a driven run is admitted only `awaiting_approval` with its
+    /// `collect` stage row `awaiting_approval`, and refused with its status otherwise.
+    #[test]
+    fn collect_enabled_is_collect_runs_guard() {
+        use htui_core::model::{BoxId, COLLECT_KEY, PREPARE_KEY, StepRole, TargetId};
+
+        let (gate, _) = review();
+        let stage = |key: &str, status: StepStatus| {
+            let mut row = gate.clone();
+            row.id = StepId::new();
+            row.role = StepRole::Stage;
+            row.node_key = Some(key.to_owned());
+            row.status = status;
+            row
+        };
+        let mut local = parked_run();
+        local.target_id = Some(TargetId::new());
+        local.executing_box_id = Some(local.target_box_id);
+        let mut driven = local.clone();
+        driven.executing_box_id = Some(BoxId::new());
+        assert!(driven.is_driven() && !local.is_driven());
+        let parked = vec![
+            stage(PREPARE_KEY, StepStatus::Done),
+            stage(COLLECT_KEY, StepStatus::AwaitingApproval),
+        ];
+        let why = |result: Result<(), EngineError>| match result {
+            Err(EngineError::NotCollecting { run, why }) => {
+                assert_eq!(run, driven.id, "the run named");
+                why
+            }
+            other => panic!("`NotCollecting`, not {other:?}"),
+        };
+
+        assert!(
+            collect_enabled(&driven, &parked).is_ok(),
+            "parked at collect"
+        );
+        assert_eq!(why(collect_enabled(&local, &parked)), not_driven());
+        for status in [RunStatus::Queued, RunStatus::Running, RunStatus::Done] {
+            let mut walking = driven.clone();
+            walking.status = status;
+            assert_eq!(
+                why(collect_enabled(&walking, &parked)),
+                not_waiting_to_collect(status)
+            );
+        }
+        let mut at_a_gate = gate.clone();
+        at_a_gate.status = StepStatus::AwaitingApproval;
+        let not_collect = vec![
+            stage(PREPARE_KEY, StepStatus::Done),
+            at_a_gate,
+            stage(COLLECT_KEY, StepStatus::Pending),
+        ];
+        assert_eq!(
+            why(collect_enabled(&driven, &not_collect)),
+            not_waiting_to_collect(RunStatus::AwaitingApproval),
+            "parked at a gate, not at collect"
+        );
+        let mut node = stage(COLLECT_KEY, StepStatus::AwaitingApproval);
+        node.role = StepRole::Step;
+        assert_eq!(
+            why(collect_enabled(&driven, &[node])),
+            not_waiting_to_collect(RunStatus::AwaitingApproval),
+            "a node row is no stage"
+        );
     }
 }

@@ -1550,6 +1550,7 @@ mod tests {
             item: item.clone(),
             runs,
             refused: Vec::new(),
+            collects: Vec::new(),
         }
     }
 

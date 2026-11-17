@@ -21,7 +21,7 @@ use htui_core::store::{ParkOutcome, StepFence};
 
 use super::{AgentSelector, Engine, EngineError, GraphSource, Isolator, SessionSink, Verifier};
 use crate::command::{
-    Rest, not_driven, not_waiting_to_collect, nothing_to_collect, stale_run, stale_step,
+    Rest, collect_enabled, not_waiting_to_collect, nothing_to_collect, stale_run, stale_step,
 };
 use crate::isolate::Clock;
 use crate::land::short_hash;
@@ -42,9 +42,9 @@ pub struct CollectReport {
     pub rest: Rest,
 }
 
-/// Whether `step` is the run's stage row keyed `key`.
+/// Whether `step` is the run's stage row keyed `key` ([`RunStep::is_stage`]).
 fn is_stage(step: &RunStep, key: &str) -> bool {
-    step.role == StepRole::Stage && step.node_key.as_deref() == Some(key)
+    step.is_stage(key)
 }
 
 // One named function per sentence (plan P11).
@@ -611,24 +611,23 @@ where
     /// parked and its lease goes back.
     ///
     /// # Errors
-    /// [`EngineError::NotCollecting`] for a run that is not driven ([`not_driven`]) or not
-    /// waiting at its `collect` stage ([`not_waiting_to_collect`]); the lease's refusals
+    /// [`EngineError::NotCollecting`] for a run that is not driven
+    /// ([`not_driven`](crate::command::not_driven)) or not waiting at its `collect` stage
+    /// ([`not_waiting_to_collect`]): [`collect_enabled`]'s refusals; the lease's refusals
     /// ([`EngineError::LeaseHeld`], [`EngineError::RunStatus`]); the store's own.
     pub async fn collect_run(&self, run: RunId) -> Result<CollectReport, EngineError> {
         let row = self.run(run).await?;
-        if !row.is_driven() {
-            return Err(EngineError::NotCollecting {
-                run,
-                why: not_driven(),
-            });
-        }
-        let steps = self.parts.store.run_steps(run).await?;
-        let stage = steps
+        let steps = if row.is_driven() {
+            self.parts.store.run_steps(run).await?
+        } else {
+            Vec::new()
+        };
+        collect_enabled(&row, &steps)?;
+        let Some(stage) = steps
             .iter()
             .find(|step| is_stage(step, COLLECT_KEY))
-            .filter(|step| step.status == StepStatus::AwaitingApproval)
-            .cloned();
-        let Some(stage) = stage.filter(|_| row.status == RunStatus::AwaitingApproval) else {
+            .cloned()
+        else {
             return Err(EngineError::NotCollecting {
                 run,
                 why: not_waiting_to_collect(row.status),
