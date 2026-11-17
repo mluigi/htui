@@ -7,6 +7,14 @@ scratch `CLAUDE_CONFIG_DIR` per case (S1), clean env (S2). Resolved models from 
 `haiku` = `claude-haiku-5-5`, `sonnet` = `claude-sonnet-5-5`, `opus` = `claude-opus-5-5`.
 `ISOLATION_ARGS` is `cli::ISOLATION_ARGS` verbatim; a deny is added before it, as `cli::argv` does.
 
+Fix round R1 (driver only, verdicts unchanged): the classifier now calls a refusal `DENIED(rule)`
+only in a rule's shape (`… with command <cmd> has been denied`, `… denied by permission rule …`,
+`… covered by a Read deny rule …`), and a bare `Permission to use Bash has been denied.` an
+`ASKED(refused)`. `cli.py --reclassify` over the saved records moved E0's subagent call from
+`DENIED(rule)` to `ASKED(refused)` and V3's Edit/Write from `error` to `DENIED(rule)`; no Q2 rule
+row, E1, G1 or G2 moved. The run above kept the real `HOME`; since R1 each case gets a scratch
+`HOME` too (rechecked live on M1u: auth through the scratch config works, same evidence).
+
 Side finding for every Q2 row: on 2.1.326 `init.tools` lists **no `Grep` and no `Glob`** even in
 the baseline C0 (the agent tool is listed as `Task`, called as `Agent`). The `Grep,Glob` entries of
 the deny set are moot on this build; search goes through Bash.
@@ -44,7 +52,7 @@ approval` (headless, no prompt tool: it lands in `permission_denials` too, but i
 | C0 / C0b | no deny; default / bypass | all 11 run in C0b; in C0 `/usr/bin/grep …` and `bash -c …` get `This command requires approval`, the other 9 run (read-only auto-allow) | baseline holds for all 11 |
 | C1 / C1b | colon deny set | table above; `permission_denials` lists the 6 rule hits (+ `bash -c` in C1 as an ask) | `Bash(<prefix>:*)` is a **literal word-prefix** match: the CLI strips the path of the command word (`/usr/bin/grep` matches `grep`) and splits a pipeline into subcommands (`xargs grep` matches), but reordered or merged flags (`-nr`, `-inr`, `-e N -r`) escape, and `bash -c '…'` is not looked into (only `default` mode's ask stops it; bypass runs it) |
 | C2 / C2b | space deny set | identical outcome to C1 / C1b, row for row | the space form `Bash(grep -rn *)` matches exactly like the colon form on 2.1.326 |
-| E0 | no deny, prompt asks for `Agent(subagent_type=Explore)` | `init.agents` = `[claude, Explore, general-purpose, Plan, statusline-setup]`; Agent result `Async agent launched successfully`; Explore's own Bash (a compound `grep …; echo …`) came back `Permission to use Bash has been denied. IMPORTANT: …` (a background subagent's unanswered ask) | baseline: Explore is offered and spawns |
+| E0 | no deny, prompt asks for `Agent(subagent_type=Explore)` | `init.agents` = `[claude, Explore, general-purpose, Plan, statusline-setup]`; Agent result `Async agent launched successfully`; Explore's own Bash (a compound `grep …; echo …`) came back `Permission to use Bash has been denied. IMPORTANT: …` (a background subagent's unanswered ask; `ASKED(refused)` in `summary.md`) | baseline: Explore is offered and spawns |
 | E1 | `--disallowedTools=Agent(Explore)` | `init.agents` **still lists `Explore`**; the Agent call returns `is_error`: `Agent type 'Explore' has been denied by permission rule 'Agent(Explore)' from cliArg.`; no subagent tool calls | `Agent(Explore)` **refuses** the call but does **not remove** Explore from `init.agents` (the model still sees it offered) |
 | G0 | no deny, general-purpose subagent runs `grep -rn N .` | subagent Bash call (`parent_tool_use_id` = the Agent call) ran: `sub/deep.txt:1:ZQX deep…` | baseline: the subagent's grep runs |
 | G1 | colon deny set, default | subagent Bash (`parent` set) `is_error`: `Permission to use Bash with command grep -rn ZQX . has been denied.` | the parent's `--disallowedTools` rules **apply inside the subagent** |

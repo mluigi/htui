@@ -11,19 +11,42 @@ each case's evidence, then its verdict.
   --only C0,C1     run just these cases (default: all)
   --jobs N         run N cases at once (default 4)
   --list           print the case ids and exit
+  --reclassify     re-evaluate the saved `<out>/<case>/stream.jsonl` records with the current
+                   classifier, print every outcome that moved, rewrite the case JSONs' evidence
+                   and summary.md; runs no claude
+
+Each case runs in its own process group with a scratch HOME (`<out>/<case>/home`). The group is
+killed after every case, on every path (S2: stub servers and background Bash die with it). Ctrl-C
+or SIGTERM cancels the queued cases and kills the running groups. A case is not started when the
+copied OAuth token has under TOKEN_MIN_LEFT_MIN minutes left: it is listed as owed, not failed.
 """
 import argparse
 import concurrent.futures as cf
 import json
 import os
+import re
+import shlex
 import shutil
+import signal
 import subprocess
 import sys
+import threading
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 STUB = os.path.join(HERE, "stub_mcp.py")
 REAL_CREDS = os.path.expanduser("~/.claude/.credentials.json")
+TOKEN_MIN_LEFT_MIN = 10
+CASE_TIMEOUT_S = 900
+
+# M4: every running claude process group, so Ctrl-C can kill them; STOP refuses new starts.
+_RUN_LOCK = threading.Lock()
+_RUNNING: set = set()
+STOP = threading.Event()
+
+
+class Stopped(Exception):
+    """The driver is shutting down: the case was not started."""
 
 # S3: htui's cli::ISOLATION_ARGS, verbatim.
 ISOLATION_ARGS = [
@@ -65,9 +88,13 @@ def scratch_config(cfg: str, cwd: str, extra_global: dict | None = None,
     with open(REAL_CREDS, encoding="utf-8") as f:
         oauth = dict(json.load(f)["claudeAiOauth"])
     oauth.pop("refreshToken", None)
-    with open(os.path.join(cfg, ".credentials.json"), "w", encoding="utf-8") as f:
+    cred = os.path.join(cfg, ".credentials.json")
+    if os.path.exists(cred):
+        os.unlink(cred)
+    # created 0600: no umask window with the token in a world-readable file
+    fd = os.open(cred, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
         json.dump({"claudeAiOauth": oauth}, f)
-    os.chmod(os.path.join(cfg, ".credentials.json"), 0o600)
     project = {"hasTrustDialogAccepted": True, "hasClaudeMdExternalIncludesApproved": True}
     project.update(project_extra or {})
     glob = {"hasCompletedOnboarding": True, "projects": {os.path.realpath(cwd): project}}
@@ -84,16 +111,29 @@ def token_expiry_ms() -> int:
         return int(json.load(f)["claudeAiOauth"]["expiresAt"])
 
 
-def clean_env(cfg: str) -> dict:
+def token_minutes_left() -> float:
+    return (token_expiry_ms() - time.time() * 1000) / 60000
+
+
+def clean_env(cfg: str, home: str) -> dict:
+    """S2: no CLAUDE*/ANTHROPIC_* but the scratch config dir; a scratch HOME (bypassPermissions
+    cases run model-chosen Bash) with the XDG dirs following it. PATH is kept, and `claude` is
+    resolved to an absolute path before HOME moves."""
     env = {}
     for k, v in os.environ.items():
-        if k.startswith("ANTHROPIC_"):
-            continue
-        if k.startswith("CLAUDE") and k != "CLAUDE_CODE_EXECUTABLE":
+        if k.startswith(("ANTHROPIC_", "CLAUDE", "XDG_")):
             continue
         env[k] = v
+    env["HOME"] = home
     env["CLAUDE_CONFIG_DIR"] = cfg
     return env
+
+
+def claude_bin() -> str:
+    path = shutil.which("claude")
+    if not path:
+        sys.exit("claude not on PATH")
+    return os.path.realpath(path)
 
 
 def git_cwd(cwd: str, files: dict) -> None:
@@ -114,19 +154,49 @@ def git_cwd(cwd: str, files: dict) -> None:
 # running and parsing
 
 
-def run_claude(case: dict, cfg: str, cwd: str, prompt: str, args: list, timeout: int = 900):
-    argv = ["claude", "-p", prompt, "--output-format", "stream-json", "--verbose",
+def _killpg(pgid: int) -> None:
+    try:
+        os.killpg(pgid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
+
+
+def kill_running() -> None:
+    """Refuse new starts and SIGKILL every running case's process group."""
+    with _RUN_LOCK:
+        STOP.set()
+        for pgid in list(_RUNNING):
+            _killpg(pgid)
+
+
+def run_claude(case: dict, cfg: str, cwd: str, home: str, prompt: str, args: list,
+               timeout: int = CASE_TIMEOUT_S, binary: str = "claude"):
+    argv = [binary, "-p", prompt, "--output-format", "stream-json", "--verbose",
             "--model", case["model"]] + args
     t0 = time.time()
-    proc = subprocess.Popen(argv, cwd=cwd, env=clean_env(cfg), stdin=subprocess.DEVNULL,
-                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                            start_new_session=True)
+    with _RUN_LOCK:  # no start after kill_running() has swept the set
+        if STOP.is_set():
+            raise Stopped(case["id"])
+        proc = subprocess.Popen(argv, cwd=cwd, env=clean_env(cfg, home), stdin=subprocess.DEVNULL,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                start_new_session=True)
+        _RUNNING.add(proc.pid)
     try:
-        out, err = proc.communicate(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        os.killpg(proc.pid, 9)
-        out, err = proc.communicate()
-        err += "\n[probe] TIMEOUT"
+        try:
+            out, err = proc.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            _killpg(proc.pid)
+            out, err = proc.communicate()
+            err += "\n[probe] TIMEOUT"
+    finally:
+        # the leader's pid is the group id; members (stubs, background Bash) outlive it
+        _killpg(proc.pid)
+        with _RUN_LOCK:
+            _RUNNING.discard(proc.pid)
+        if proc.poll() is None:
+            proc.wait()
+    if STOP.is_set():
+        err += "\n[probe] INTERRUPTED"
     return argv, proc.returncode, out, err, time.time() - t0
 
 
@@ -190,14 +260,26 @@ def pair(ev: dict) -> list:
     return out
 
 
+# A rule hit names what the rule matched: `Permission to use Bash with command <cmd> has been
+# denied.`, `Agent type 'X' has been denied by permission rule '...'`, or a path rule's
+# `File is covered by a Read deny rule ...`. A bare `Permission to use Bash has been denied.
+# IMPORTANT: ...` is an ask nobody answered (e.g. a background subagent's), not a rule.
+RULE_DENIAL = re.compile(r"permission to use \S+ with command .* has been denied"
+                         r"|has been denied by permission rule"
+                         r"|is covered by a \S+ deny rule", re.S)
+ASK_REFUSED = re.compile(r"permission to use \S+ has been denied")
+
+
 def classify(call: dict) -> str:
     if call["is_error"] is None:
         return "no-result"
     if not call["is_error"]:
         return "ran"
     txt = (call["result"] or "").lower()
-    if "has been denied" in txt or "permission to use" in txt and "denied" in txt:
+    if RULE_DENIAL.search(txt):
         return "DENIED(rule)"
+    if ASK_REFUSED.search(txt):
+        return "ASKED(refused)"
     if "haven't granted" in txt or "requires approval" in txt or "requested permission" in txt:
         return "ASKED(no grant)"
     if "exit code" in txt or "exited with" in txt:
@@ -420,12 +502,23 @@ print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse",
 '''
 
 
-def run_case(case: dict, out: str) -> dict:
+def owed(case: dict, why: str) -> dict:
+    return {"id": case["id"], "owed": why}
+
+
+def run_case(case: dict, out: str, binary: str = "claude") -> dict:
+    if STOP.is_set():
+        return owed(case, "driver interrupted before the case started")
+    left = token_minutes_left()
+    if left < TOKEN_MIN_LEFT_MIN:  # never refresh: the case waits for the host to refresh it
+        return owed(case, f"OAuth token {left:.0f} min from expiry; re-run after the host "
+                          "refreshes it")
     d = os.path.join(out, case["id"])
     shutil.rmtree(d, ignore_errors=True)
-    cfg, cwd = os.path.join(d, "cfg"), os.path.join(d, "work")
+    cfg, cwd, home = os.path.join(d, "cfg"), os.path.join(d, "work"), os.path.join(d, "home")
     case["dir"], case["cwd"] = d, cwd
     os.makedirs(d)
+    os.makedirs(home)
     git_cwd(cwd, case["files"])
     args = list(case["args"])
     settings = None
@@ -443,7 +536,7 @@ def run_case(case: dict, out: str) -> dict:
             f.write(HOOK_SRC)
         settings = {"hooks": {"PreToolUse": [{"matcher": "Read", "hooks": [
             {"type": "command",
-             "command": f"python3 -I {hook} {os.path.join(d, 'hook.log')}"}]}]}}
+             "command": shlex.join(["python3", "-I", hook, os.path.join(d, "hook.log")])}]}]}}
     if case.get("mcp_q5"):
         extra_global = {"mcpServers": {"gortex": stub_entry(d, "U")}}
         with open(os.path.join(cwd, ".mcp.json"), "w", encoding="utf-8") as f:
@@ -459,7 +552,14 @@ def run_case(case: dict, out: str) -> dict:
             args = [f"--mcp-config={mc}"] + (["--strict-mcp-config"] if case["strict"] else []) \
                 + args
     scratch_config(cfg, cwd, extra_global, project_extra, settings)
-    argv, rc, sout, serr, secs = run_claude(case, cfg, cwd, prompt, args)
+    try:
+        argv, rc, sout, serr, secs = run_claude(case, cfg, cwd, home, prompt, args, binary=binary)
+    except Stopped:
+        return owed(case, "driver interrupted before the case started")
+    if STOP.is_set():  # killed mid-run: keep the stream, but write no verdict record
+        with open(os.path.join(d, "stream.jsonl"), "w", encoding="utf-8") as f:
+            f.write(sout)
+        return owed(case, "killed mid-run by the driver's interrupt")
     with open(os.path.join(d, "stream.jsonl"), "w", encoding="utf-8") as f:
         f.write(sout)
     ev = parse_stream(sout)
@@ -480,8 +580,55 @@ def run_case(case: dict, out: str) -> dict:
     return rec
 
 
-def summarize(recs: list, out: str) -> None:
+def reclassify(cases: list, out: str) -> list:
+    """Re-run each case's evaluator on its saved stream.jsonl (and on-disk files / stub logs);
+    print every per-call outcome that moved. Returns the updated records."""
+    by_id = {c["id"]: c for c in cases}
+    recs = []
+    for name in sorted(os.listdir(out)):
+        if not name.endswith(".json"):
+            continue
+        p = os.path.join(out, name)
+        with open(p, encoding="utf-8") as f:
+            rec = json.load(f)
+        case, stream = by_id.get(rec.get("id")), os.path.join(out, name[:-5], "stream.jsonl")
+        if case is None or not os.path.exists(stream):
+            print(f"[reclassify] {name}: no case or no stream.jsonl, kept as is")
+            recs.append(rec)
+            continue
+        case["dir"], case["cwd"] = os.path.join(out, case["id"]), os.path.join(out, case["id"], "work")
+        with open(stream, encoding="utf-8") as f:
+            ev = parse_stream(f.read())
+        new = case["eval"](ev, case)
+        if "hook_log" in rec["evidence"]:
+            new["hook_log"] = rec["evidence"]["hook_log"]
+        old_o, new_o = _outcomes(rec["evidence"]), _outcomes(new)
+        for k in sorted(set(old_o) | set(new_o)):
+            if old_o.get(k) != new_o.get(k):
+                print(f"[reclassify] {rec['id']} {k}: {old_o.get(k)} -> {new_o.get(k)}")
+        rec["evidence"] = new
+        with open(p, "w", encoding="utf-8") as f:
+            json.dump(rec, f, indent=1)
+        recs.append(rec)
+    return recs
+
+
+def _outcomes(e: dict) -> dict:
+    o = {}
+    for i, r in enumerate(e.get("rows") or []):
+        o[f"row{i} {r['command']}"] = r["outcome"]
+    for key in ("unmatched_bash_calls", "agent_calls", "subagent_calls", "sequence"):
+        for i, c in enumerate(e.get(key) or []):
+            o[f"{key}[{i}]"] = c.get("outcome")
+    return o
+
+
+def summarize(recs: list, out: str, owed_recs: list = ()) -> None:
     lines = ["# MOD-181 T2 summary", ""]
+    if owed_recs:
+        lines.append("## Owed (not run, not failed)")
+        lines += [f"- {r['id']}: {r['owed']}" for r in sorted(owed_recs, key=lambda r: r["id"])]
+        lines.append("")
     for r in sorted(recs, key=lambda r: r["id"]):
         init = r["init"] or {}
         lines.append(f"## {r['id']} ({r['q']}): {r['note']}")
@@ -515,33 +662,74 @@ def main() -> None:
     ap.add_argument("--only", default="")
     ap.add_argument("--jobs", type=int, default=4)
     ap.add_argument("--list", action="store_true")
+    ap.add_argument("--reclassify", action="store_true")
     a = ap.parse_args()
     cases = build_cases()
     if a.list:
         print(" ".join(c["id"] for c in cases))
         return
+    if a.reclassify:
+        summarize(reclassify(cases, a.out), a.out)
+        return
     if a.only:
         keep = set(a.only.split(","))
+        unknown = keep - {c["id"] for c in cases}
+        if unknown:
+            sys.exit(f"unknown case ids: {sorted(unknown)}")
         cases = [c for c in cases if c["id"] in keep]
-    left = (token_expiry_ms() - time.time() * 1000) / 60000
-    print(f"[probe] OAuth access token valid for {left:.0f} more minutes", flush=True)
-    if left < 10:
-        sys.exit("token too close to expiry: re-copy after the host refreshes it; never refresh")
+    binary = os.environ.get("MOD181_CLAUDE_BIN") or claude_bin()  # a fake claude for no-token checks
+    print(f"[probe] OAuth access token valid for {token_minutes_left():.0f} more minutes "
+          f"(checked again before each case)", flush=True)
     os.makedirs(a.out, exist_ok=True)
-    recs = []
-    with cf.ThreadPoolExecutor(a.jobs) as pool:
-        futs = {pool.submit(run_case, c, a.out): c["id"] for c in cases}
+
+    def on_term(signum, frame):
+        raise KeyboardInterrupt
+    signal.signal(signal.SIGTERM, on_term)
+
+    recs, owed_recs = [], []
+    pool = cf.ThreadPoolExecutor(a.jobs)
+    futs = {pool.submit(run_case, c, a.out, binary): c["id"] for c in cases}
+    try:
         for fut in cf.as_completed(futs):
             r = fut.result()
-            print(f"[probe] {r['id']} rc={r['rc']} {r['secs']}s", flush=True)
-            recs.append(r)
-    # merge with earlier runs in the same --out so summary.md covers every case run there
+            if "owed" in r:
+                print(f"[probe] {r['id']} OWED: {r['owed']}", flush=True)
+                owed_recs.append(r)
+            else:
+                print(f"[probe] {r['id']} rc={r['rc']} {r['secs']}s", flush=True)
+                recs.append(r)
+    except KeyboardInterrupt:
+        kill_running()
+        pool.shutdown(wait=False, cancel_futures=True)
+        pool.shutdown(wait=True)  # the killed groups end each worker's communicate() at once
+        done = {r["id"] for r in recs + owed_recs}
+        for fut, cid in futs.items():
+            if cid in done:
+                continue
+            if fut.cancelled() or fut.exception() is not None:
+                owed_recs.append({"id": cid, "owed": "cancelled by the driver's interrupt"})
+            else:
+                r = fut.result()
+                (owed_recs if "owed" in r else recs).append(r)
+        print(f"[probe] interrupted: owed {sorted(r['id'] for r in owed_recs)}", file=sys.stderr,
+              flush=True)
+        summarize(_merge(recs, a.out), a.out, owed_recs)
+        sys.exit(130)
+    pool.shutdown(wait=True)
+    if owed_recs:
+        print(f"[probe] owed {sorted(r['id'] for r in owed_recs)}", flush=True)
+    summarize(_merge(recs, a.out), a.out, owed_recs)
+
+
+def _merge(recs: list, out: str) -> list:
+    """Merge with earlier runs in the same --out so summary.md covers every case run there."""
+    recs = list(recs)
     seen = {r["id"] for r in recs}
-    for name in os.listdir(a.out):
+    for name in os.listdir(out):
         if name.endswith(".json") and name[:-5] not in seen:
-            with open(os.path.join(a.out, name), encoding="utf-8") as f:
+            with open(os.path.join(out, name), encoding="utf-8") as f:
                 recs.append(json.load(f))
-    summarize(recs, a.out)
+    return recs
 
 
 if __name__ == "__main__":
