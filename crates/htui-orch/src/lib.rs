@@ -30,7 +30,9 @@
 //! siblings. MOD-133 adds [`land`], landing's pure half: a finished run's landed commits and the
 //! sentences a landing is refused or noted with. MOD-132 adds [`target`], preparing a target and
 //! collecting its work as a git bundle; M1 lands the bundle header parser, the seed of a
-//! target's clone and the collect of its run branch.
+//! target's clone and the collect of its run branch. MOD-166 adds [`freshness`], the memory
+//! freshness sweep's runner: the pure judge's verdicts on each project's entries, written
+//! compare-and-set, with git read through a [`freshness::PinProbe`].
 //!
 //! [`walk`]: mod@walk
 #![warn(missing_docs)]
@@ -44,6 +46,7 @@ pub mod engine;
 #[cfg(feature = "test-support")]
 pub mod fake;
 pub mod fanout;
+pub mod freshness;
 pub mod gate;
 pub mod graph;
 pub mod infer;
