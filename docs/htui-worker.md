@@ -225,10 +225,35 @@ Two consequences of recovering "as after a crash":
   worker cannot adopt the run until the lease lapses on its own, after the lease's full
   time-to-live instead of at its next poll. Nothing is lost; the run is just late.
 
-**The Runs pane refreshes itself** every 5 seconds while the selected item has a `queued`,
-`running` or `awaiting_approval` run, so a worker's progress shows up without re-selecting the
-item. This is a re-read, not a liveness signal: a run queued on a worker box with no worker running
-stays `queued`, and the pane cannot tell you why (MOD-43 M3).
+**The Runs pane follows the run** without re-selecting the item. A TUI connected to Postgres
+listens for the database's notifications (`LISTEN htui_hint`): every write any process makes to a
+run, its steps, its permission requests, its commands, its follow-ups or its session log tells
+every TUI which item and run moved. The pane re-reads the item's runs within about a second of a
+worker's write, on this box or another, and its tool-call chips move as the agent's log grows. A
+replay of a step another process is running (**Chat**, the step's log read-only) follows it the same
+way: its header reads `following` while new rows arrive, and goes back to `read-only` when the step
+rests.
+
+- **How fast.** A worker's new log row reaches the Runs pane of a TUI on another box within a
+  second (95 times in 100), and a replay of that step shows the row within a second too; a change of
+  a run's or a step's status re-reads the runs within a second. Notifications that arrive close
+  together are bunched into one re-read per quarter of a second, so a busy agent does not make
+  every TUI re-read on every row.
+- **The poll is the backstop.** The pane still reads the runs again every 4 seconds while the
+  selected item has a `queued`, `running` or `awaiting_approval` run, and a followed replay reads
+  its step again every 2 seconds while the TUI is online. The pane's poll is how a TUI with no
+  listener (`--demo`, or offline on the mirror) moves, and both polls cover a notification that
+  never arrives.
+- **A notification can be lost.** Postgres keeps none for a listener that is not connected: what
+  is written while the TUI's listening connection is down (the server restarted, the network
+  dropped, the connection was killed) is never told to it. When the listener connects again, every
+  Runs pane re-reads its item and every followed replay re-reads its step, so nothing written
+  meanwhile is missed for longer than that reconnect, and the polls above still bound it. A listener
+  that cannot connect logs one `warn` line and retries every 5 seconds.
+
+This is a re-read, not a liveness signal: a run queued on a worker box with no worker running
+stays `queued`, and the pane cannot tell you why (MOD-43 M3). `crates/htui/tests/it/follow_pg.rs`
+pins the timings and the reconnect against a real Postgres.
 
 ## If the worker crashes
 
@@ -269,7 +294,8 @@ as on one the TUI walks:
    on this box or another, shows it under the step: `asks: <what>`, then the options numbered as
    in a chat. Put the cursor on the step and press the option's digit. The worker reads the answer
    within about a second, hands it to the agent, records it in the step's log as yours, and the
-   step goes on. The pane refreshes itself every 5 seconds, so a new request shows up within that.
+   step goes on. The pane [follows the run](#the-tui-on-a-worker-box), so a new request shows up
+   within about a second, and at most 4 seconds when a notification is lost.
 
 Things to know:
 
@@ -364,8 +390,9 @@ is restarted, and the step stays `running`.
   follow-up only when the agent finishes a turn; nothing steers a turn already under way. A long
   turn keeps the follow-up queued until it ends, and so does a turn parked on a
   [permission request](#permission-requests-on-worker-steps): answer it, and the follow-up goes
-  when that turn ends. The pane reads the step again every 5 seconds while the item has a run
-  going, so the line changes to `follow-up sent` within about 5 seconds of the turn end.
+  when that turn ends. The pane re-reads the run when the walking process sends the follow-up, so
+  the line changes to `follow-up sent` within about a second of the turn end, and at most 4 seconds
+  when a notification is lost.
 - **One at a time per step.** While one is queued, another is refused: "a follow-up is already
   queued". Once it is sent, the next can be queued, and it goes when the turn the first one started
   ends.
@@ -508,8 +535,10 @@ A `--qdrant-key-stdin` line is the key for the life of the process. The key is *
 
 `--pool-size N` sets how many Postgres connections the worker may hold. The default is 4; any value
 is clamped to 2 through 8, with a warning in the log when it was moved. The pool is sized before
-any setting is read from the database. The TUI keeps its own pool of 8, so keep the sum over every
-running `htui` process below your server's `max_connections`.
+any setting is read from the database. The TUI keeps its own pool of 8, plus one connection of its
+own for listening to the database's notifications while it is online, so 9 per TUI; keep the sum
+over every running `htui` process below your server's `max_connections`. The worker holds no
+listening connection.
 
 ## The concepts index
 
