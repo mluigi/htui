@@ -112,8 +112,8 @@ async fn the_runs_pane_status_line_and_box_list_every_layer() {
         [
             "Runs: J next step · K previous step · a approve · x reject · r retry step · \
              p promote to chat · s select winner · A accept output · o open output · \
-             c cancel run · T retry cleanup · u unblock · R start run · C close out · \
-             i follow up · v list / flow · + zoom in · - zoom out · = fit the run",
+             c cancel run · T retry cleanup · u unblock · b collect branch · R start run · \
+             C close out · i follow up · v list / flow · + zoom in · - zoom out · = fit the run",
             "Answer: 1-9 answer",
             "Pane: PgDn page down · PgUp page up · l/]/Shift+Right next sub-tab · \
              h/[/Shift+Left previous sub-tab",

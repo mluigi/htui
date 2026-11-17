@@ -75,7 +75,10 @@ use htui_core::model::{
 };
 use htui_core::seed::LOCAL_TARGET_ID;
 use htui_orch::closeout::Preview;
+use htui_orch::land::short_hash;
+use htui_orch::target::collect::display_path;
 use htui_orch::{Command, CommandOutcome, GateAnswer};
+use htui_worker::{CollectAsk, CollectQuestion};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::Style;
@@ -168,9 +171,34 @@ fn no_runs_next(keys: &Keys) -> String {
         )
 }
 
+/// MOD-132 M3 P10: what the pane and the Waiting overlay say while `backlog.runs.collect` is
+/// bound to no key.
+pub const COLLECT_UNBOUND: &str = "bind backlog.runs.collect in keys.toml to collect it";
+
+/// MOD-132 M3 P10: the line under a parked collect step, `<key> collects the branch` through the
+/// browse stack, so a rebound key is the one named, or [`COLLECT_UNBOUND`].
+fn collect_next(keys: &Keys) -> String {
+    keys.label(views::RUNS_BROWSE, Act::RunsCollect)
+        .map_or_else(
+            || COLLECT_UNBOUND.to_owned(),
+            |key| format!("{key} collects the branch"),
+        )
+}
+
 /// What a relayed request with no summary asks for (MOD-42 blueprint B-14: the transport named no
 /// call, or the scrubber refused it).
 const NO_SUMMARY: &str = "a permission";
+
+/// MOD-132 M3 P9: the collect question's title, and its last line.
+const COLLECT_QUESTION_TITLE: &str = "Collect branch";
+/// See [`COLLECT_QUESTION_TITLE`].
+const COLLECT_QUESTION: &str = "collect it?";
+
+/// MOD-132 M3 P9: the collect question's hint, `y collect · n not now` under the defaults.
+const CONFIRM_COLLECT_HINT: HintSpec = &[
+    Hint::One(Act::ConfirmYes, "collect"),
+    Hint::One(Act::ConfirmNo, "not now"),
+];
 
 /// The close-out question's title (MOD-115 M4 C7), both stages.
 const CLOSE_OUT_TITLE: &str = "Close out";
@@ -449,6 +477,14 @@ enum Mode {
     ConfirmCancel {
         /// The run to cancel.
         run: RunId,
+    },
+    /// `b` over a repo that needs the person's consent (MOD-132 M3 P9): `y` sends `Collect` with
+    /// the asked consents, `n` or `Esc` sends nothing.
+    ConfirmCollect {
+        /// The parked run.
+        run: RunId,
+        /// What the `collect` verdict asks, one question per repo.
+        ask: CollectAsk,
     },
     /// `C`: the two-stage close-out confirmation (MOD-4 plan D167).
     CloseOut(CloseOutStage),
@@ -799,7 +835,7 @@ impl RunsTab {
                 | CloseOutStage::Typed { .. }
                 | CloseOutStage::InFlight,
             ) => views::CAPTURE,
-            Mode::ConfirmCancel { .. } => views::RUNS_CANCEL,
+            Mode::ConfirmCancel { .. } | Mode::ConfirmCollect { .. } => views::RUNS_CANCEL,
             Mode::CloseOut(CloseOutStage::Warn(_)) => views::RUNS_CONFIRM,
             Mode::CloseOut(CloseOutStage::Counting) => views::RUNS_COUNTING,
             Mode::Artifact { .. } => views::RUNS_ARTIFACT,
@@ -824,6 +860,17 @@ impl RunsTab {
                 }
                 Some(Act::ConfirmNo) => (Mode::Browse, Handled::Consumed),
                 _ => (Mode::ConfirmCancel { run }, modal_rest(stack, chord)),
+            },
+            Mode::ConfirmCollect { run, ask } => match ctx.keys().actions(stack, chord).first() {
+                Some(Act::ConfirmYes) => {
+                    ctx.request(command(Command::Collect {
+                        run,
+                        consents: ask.consents(),
+                    }));
+                    (Mode::Browse, Handled::Consumed)
+                }
+                Some(Act::ConfirmNo) => (Mode::Browse, Handled::Consumed),
+                _ => (Mode::ConfirmCollect { run, ask }, modal_rest(stack, chord)),
             },
             Mode::CloseOut(stage) => match self.item {
                 Some(item) => close_out_key(item, stage, key, stack, ctx),
@@ -905,7 +952,7 @@ impl RunsTab {
 
     /// One action verb in [`Mode::Browse`] (MOD-4 plan D168, blueprint §9.3): `backlog.runs.*`'s
     /// `approve`, `reject`, `retry`, `promote`, `select`, `accept` and `open` on the step under
-    /// the cursor, `cancel_run` and `cleanup` on its run, `unblock`, `start_run` and `close_out` on
+    /// the cursor, `cancel_run`, `cleanup` and `collect` on its run, `unblock`, `start_run` and `close_out` on
     /// the item, and `follow_up` on a running step (MOD-67 M5: acts, not characters).
     ///
     /// Each verb reads its verdict first: none yet says so, a refusal puts the guard's sentence
@@ -944,6 +991,27 @@ impl RunsTab {
                 if allowed(&actions.close_out, ctx) {
                     ctx.request(StoreRequest::Orch(OrchRequest::CloseOutPreview { item }));
                     self.mode = Mode::CloseOut(CloseOutStage::Counting);
+                }
+            }
+            // MOD-132 M3 P9: the run's `collect` verdict; a repo that needs consent asks first.
+            Act::RunsCollect => {
+                let Some(run) = self.entry_run().map(|run| run.id) else {
+                    ctx.emit(Action::Error(NO_RUN.to_owned()));
+                    return Handled::Consumed;
+                };
+                let verdict = actions.runs.get(&run).map_or_else(
+                    || Err(NOT_LOADED.to_owned()),
+                    |verdicts| verdicts.collect.clone(),
+                );
+                match verdict {
+                    Err(sentence) => ctx.emit(Action::Error(sentence)),
+                    Ok(ask) if ask.questions.is_empty() => {
+                        ctx.request(command(Command::Collect {
+                            run,
+                            consents: Vec::new(),
+                        }));
+                    }
+                    Ok(ask) => self.mode = Mode::ConfirmCollect { run, ask },
                 }
             }
             Act::RunsCancelRun | Act::RunsCleanup => {
@@ -1801,6 +1869,57 @@ fn note_line(step: &RunStepSummary, theme: &Theme) -> Option<Line<'static>> {
     ]))
 }
 
+/// MOD-132 M3 P10: the line under a parked collect step ([`collect_next`]), at the indent and
+/// wrapped to the pane, so [`COLLECT_UNBOUND`] is whole on two; none for any other step.
+fn collect_key_lines(step: &RunStepSummary, keys: &Keys, theme: &Theme) -> Vec<Line<'static>> {
+    if step.status != StepStatus::AwaitingApproval || stage_of(step.position) != Some(COLLECT_KEY) {
+        return Vec::new();
+    }
+    cells::wrap(&collect_next(keys), PANE - INDENT)
+        .into_iter()
+        .map(|row| {
+            Line::from(vec![
+                Span::raw(blank(INDENT)),
+                Span::styled(cells::fit(&row, PANE - INDENT), theme.warning),
+            ])
+        })
+        .collect()
+}
+
+/// MOD-132 M3 P9: the collect question's lines: per repo, `` `web` changes <paths> `` when it
+/// runs host-executing paths and `` `web` replaces <branch> at <short> `` when it rewrites the
+/// branch, then [`COLLECT_QUESTION`]. Each path is escaped as the orchestrator shows it.
+fn collect_lines(ask: &CollectAsk) -> Vec<String> {
+    let mut lines: Vec<String> = ask.questions.iter().flat_map(question_lines).collect();
+    lines.push(COLLECT_QUESTION.to_owned());
+    lines
+}
+
+/// One repo's lines in [`collect_lines`].
+fn question_lines(question: &CollectQuestion) -> Vec<String> {
+    let name = &question.repo_name;
+    let consent = &question.consent;
+    let mut lines = Vec::new();
+    if !consent.config_paths.is_empty() {
+        let paths: Vec<String> = consent
+            .config_paths
+            .iter()
+            .map(|path| display_path(path))
+            .collect();
+        lines.push(format!("`{name}` changes {}", paths.join(", ")));
+    }
+    if consent.force
+        && let Some(from) = &consent.from
+    {
+        lines.push(format!(
+            "`{name}` replaces {} at {}",
+            question.local_branch,
+            short_hash(from)
+        ));
+    }
+    lines
+}
+
 /// MOD-37 M5 (ANA-27 T5): the two lines under a step whose promoted chat opened without its
 /// context, split at `; ` so neither is cut at the pane's 35 free columns. Joined with a space they
 /// are `promote::CONTEXT_NOT_CARRIED`, and `resume failed; ` before it.
@@ -2083,7 +2202,8 @@ impl DetailTab for RunsTab {
                 | Act::RunsAccept
                 | Act::RunsStartRun
                 | Act::RunsCloseOut
-                | Act::RunsCleanup => {
+                | Act::RunsCleanup
+                | Act::RunsCollect => {
                     let handled = self.action(act, ctx);
                     // MOD-71 D11, MOD-74 D4: a mode that captures input ends a live gesture
                     // (blueprint B-8).
@@ -2447,6 +2567,7 @@ impl RunsTab {
         }
         if let Some((_, step)) = self.entry_step() {
             lines.extend(note_line(step, theme));
+            lines.extend(collect_key_lines(step, keys, theme));
             lines.extend(opening_lines(step, theme));
             if let Some(pending) = self.pending_on(step.id) {
                 lines.extend(permission_lines(pending, keys, theme));
@@ -2509,6 +2630,8 @@ impl RunsTab {
                 ));
                 lines.extend(tail_line(step, places, theme));
                 lines.extend(note_line(step, theme));
+                // MOD-132 M3 P10: a parked collect names the key that answers it.
+                lines.extend(collect_key_lines(step, keys, theme));
                 // MOD-37 M5 (ANA-27 T5): how the step's chat opened, after R-3's reason.
                 lines.extend(opening_lines(step, theme));
                 // MOD-42 D14: the request's two lines belong to the step, so the cursor's end
@@ -2545,6 +2668,7 @@ impl RunsTab {
             Mode::Browse
             | Mode::Artifact { .. }
             | Mode::ConfirmCancel { .. }
+            | Mode::ConfirmCollect { .. }
             | Mode::CloseOut(_) => Vec::new(),
         }
     }
@@ -2555,6 +2679,7 @@ impl RunsTab {
     fn question(&self, keys: &Keys) -> Option<Question<'_>> {
         let (title, lines, input) = match &self.mode {
             Mode::ConfirmCancel { .. } => (CANCEL_TITLE, vec![CANCEL_QUESTION.to_owned()], None),
+            Mode::ConfirmCollect { ask, .. } => (COLLECT_QUESTION_TITLE, collect_lines(ask), None),
             Mode::CloseOut(CloseOutStage::Warn(preview)) => (
                 CLOSE_OUT_TITLE,
                 vec![close_out_summary(preview, None)],
@@ -2604,6 +2729,7 @@ impl RunsTab {
             Mode::RejectNote { .. } => REJECT_HINT,
             Mode::FollowUp { .. } => FOLLOW_UP_HINT,
             Mode::ConfirmCancel { .. } => CONFIRM_CANCEL_HINT,
+            Mode::ConfirmCollect { .. } => CONFIRM_COLLECT_HINT,
             Mode::CloseOut(CloseOutStage::Counting) => COUNTING_HINT,
             Mode::CloseOut(CloseOutStage::Warn(_)) => WARN_HINT,
             Mode::CloseOut(CloseOutStage::Naming { .. }) => NAMING_HINT,
@@ -2626,6 +2752,7 @@ mod tests {
     use htui_core::model::{
         CAPTURE_POSITION, COLLECT_POSITION, PREPARE_POSITION, Status, TargetId,
     };
+    use htui_core::model::{CollectConsent, RepoId};
     use htui_core::model::{
         FOLLOW_UP_EMPTY, FOLLOW_UP_RUN_CANCELLED, FOLLOW_UP_SESSION_CANCELLED,
         FOLLOW_UP_SESSION_ENDED, GateOutcome, PermissionStatus, ProjectRef, RelaySessionId,
@@ -2634,6 +2761,7 @@ mod tests {
     use htui_core::seed::LOCAL_TARGET_NAME;
     use htui_core::store::{MemStore, ReadStore};
     use htui_orch::Rest;
+    use htui_worker::CollectQuestion;
     use serde_json::json;
 
     /// Everything a `Ctx` borrows, kept alive for the length of a test.
@@ -4208,7 +4336,11 @@ mod tests {
                         RunActions {
                             cancel: verdict("cancel"),
                             cleanup: verdict("cleanup"),
-                            collect: Err(refused("collect")),
+                            collect: if allow {
+                                Ok(CollectAsk::default())
+                            } else {
+                                Err(refused("collect"))
+                            },
                         },
                     )
                 })
@@ -8438,6 +8570,229 @@ mod tests {
             crate::keys::load_str("version = 2\n[confirm]\nyes = \"Y\"\n").expect("loads");
         let question = pane.question(&rebound).expect("the cancel question");
         assert_eq!(question.hint, "Y cancel it \u{b7} n keep it");
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // MOD-132 M3 P9, P10: the collect key, its question, and the key named.
+    // -----------------------------------------------------------------------------------------
+
+    /// A 40-hex tip of one repeated digit.
+    fn tip(digit: char) -> String {
+        digit.to_string().repeat(40)
+    }
+
+    /// A collect question: `web` with host-executing paths over a branch it rewrites, or `api`
+    /// with paths alone over a branch that did not exist.
+    fn collect_question(rewrite: bool) -> CollectQuestion {
+        let (name, from) = if rewrite {
+            ("web", Some(tip('b')))
+        } else {
+            ("api", None)
+        };
+        CollectQuestion {
+            repo: RepoId::new(),
+            repo_name: name.to_owned(),
+            local_branch: "htui/item/FEAT-1".to_owned(),
+            consent: CollectConsent {
+                tip: tip('a'),
+                force: from.is_some(),
+                from,
+                config_paths: vec![".github/workflows/ci.yml".to_owned(), ".envrc".to_owned()],
+            },
+        }
+    }
+
+    /// A `FEAT-1` pane whose verdicts all allow, the cursor's run's `collect` verdict `collect`.
+    async fn collecting(shell: &Shell, collect: Result<CollectAsk, String>) -> RunsTab {
+        let mut pane = pane(shell).await;
+        let mut actions = verdicts(ids::HTUI_FEAT_1, &pane.runs, true, DocumentId::new());
+        let run = pane.runs[0].id;
+        actions
+            .runs
+            .get_mut(&run)
+            .expect("the run's verdicts")
+            .collect = collect;
+        pane.on_reply(&StoreReply::RunActions(Box::new(actions)), &mut shell.ctx());
+        let _ = shell.emit.take();
+        pane
+    }
+
+    /// P9: `b` on a run that runs on this box puts the guard's sentence on the status line and
+    /// sends nothing.
+    #[tokio::test]
+    async fn b_on_a_local_run_shows_the_not_driven_sentence() {
+        let shell = Shell::new();
+        let probe = pane(&shell).await;
+        let sentence = format!(
+            "run {} cannot be collected: it runs on this box, so its work is here already",
+            probe.runs[0].id
+        );
+        let mut pane = collecting(&shell, Err(sentence.clone())).await;
+        assert_eq!(
+            pane.on_key(key(KeyCode::Char('b')), &mut shell.ctx()),
+            Handled::Consumed
+        );
+        let emitted = shell.emit.take();
+        assert!(
+            matches!(emitted.as_slice(), [Action::Error(said)] if *said == sentence),
+            "{emitted:?}"
+        );
+        assert!(!pane.captures_input(), "a refused collect asks nothing");
+        assert_refused(key(KeyCode::Char('b')), "collect").await;
+    }
+
+    /// P9: `b` with no repo to confirm sends `Collect` at once, with no consent.
+    #[tokio::test]
+    async fn b_with_nothing_to_confirm_sends_collect_at_once() {
+        let (pane, action, _) = allowed_emit(key(KeyCode::Char('b')), 0).await;
+        assert_eq!(
+            sent_command(&action),
+            Some(&Command::Collect {
+                run: pane.runs[0].id,
+                consents: Vec::new(),
+            })
+        );
+        assert!(!pane.captures_input(), "nothing to confirm asks nothing");
+    }
+
+    /// P9: `b` over a repo that needs the person's consent asks first, naming its paths and the
+    /// rewrite; `y` sends exactly the asked consents, `n` sends nothing. Snapshot.
+    #[tokio::test]
+    async fn b_over_a_needs_consent_repo_asks_first() {
+        let ask = CollectAsk {
+            questions: vec![collect_question(false), collect_question(true)],
+        };
+        let shell = Shell::new();
+        let mut pane = collecting(&shell, Ok(ask.clone())).await;
+        let run = pane.runs[0].id;
+        assert_eq!(
+            pane.on_key(key(KeyCode::Char('b')), &mut shell.ctx()),
+            Handled::Consumed
+        );
+        assert!(shell.emit.take().is_empty(), "nothing is sent before `y`");
+        assert!(pane.captures_input(), "the question captures the keys");
+        let rows = drawn_at(&pane, &shell, PANE_WIDTH, 24);
+        let (inside, border) = asked(&rows, "Collect branch");
+        // The modal wraps each line; the lines themselves are pinned below.
+        assert!(inside.contains("`web` replaces"), "{rows:#?}");
+        assert!(inside.contains("bbbbbbb"), "{rows:#?}");
+        assert!(inside.contains("collect it?"), "{rows:#?}");
+        assert!(border.contains("y collect \u{b7} n not now"), "{border:?}");
+        assert!(pane.key_hint(Keys::compiled(), &shell.theme).is_none());
+        let question = pane
+            .question(Keys::compiled())
+            .expect("the collect question");
+        assert_eq!(
+            question.lines,
+            [
+                "`api` changes .github/workflows/ci.yml, .envrc",
+                "`web` changes .github/workflows/ci.yml, .envrc",
+                "`web` replaces htui/item/FEAT-1 at bbbbbbb",
+                "collect it?",
+            ]
+        );
+        insta::assert_snapshot!("the_collect_question", rows.join("\n"));
+
+        pane.on_key(key(KeyCode::Char('y')), &mut shell.ctx());
+        let emitted = shell.emit.take();
+        let sent: Vec<&Command> = emitted.iter().filter_map(sent_command).collect();
+        assert_eq!(
+            sent,
+            [&Command::Collect {
+                run,
+                consents: ask.consents(),
+            }]
+        );
+        assert!(!pane.captures_input(), "`y` goes back to browsing");
+
+        let mut pane = collecting(&shell, Ok(ask)).await;
+        pane.on_key(key(KeyCode::Char('b')), &mut shell.ctx());
+        pane.on_key(key(KeyCode::Char('n')), &mut shell.ctx());
+        assert!(shell.emit.take().is_empty(), "`n` sends nothing");
+        assert!(!pane.captures_input(), "`n` goes back to browsing");
+    }
+
+    /// [`staged_run`] parked at its `collect` stage.
+    async fn parked_at_collect() -> RunSummary {
+        let mut run = staged_run().await;
+        run.status = RunStatus::AwaitingApproval;
+        for step in &mut run.steps {
+            if stage_of(step.position) == Some(COLLECT_KEY) {
+                step.status = StepStatus::AwaitingApproval;
+            }
+        }
+        run
+    }
+
+    /// The list's rows as text.
+    fn list_texts(pane: &RunsTab, keys: &Keys, theme: &Theme) -> Vec<String> {
+        pane.list_lines(keys, theme)
+            .0
+            .iter()
+            .map(|line| {
+                line.spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect()
+    }
+
+    /// P10: a parked collect step names the collect key on the line after its own.
+    #[tokio::test]
+    async fn the_parked_collect_step_names_its_key() {
+        let shell = Shell::new();
+        let pane = pane_over(&shell, parked_at_collect().await);
+        let rows = list_texts(&pane, Keys::compiled(), &shell.theme);
+        let collect = rows
+            .iter()
+            .position(|row| row.contains(COLLECT_TITLE))
+            .unwrap_or_else(|| panic!("the collect step is listed: {rows:#?}"));
+        let named = rows
+            .iter()
+            .position(|row| row.trim() == "b collects the branch")
+            .unwrap_or_else(|| panic!("the key is named: {rows:#?}"));
+        assert!(named > collect + 1, "under the step's two lines: {rows:#?}");
+        assert_eq!(
+            rows.iter().filter(|row| row.contains("collects")).count(),
+            1,
+            "{rows:#?}"
+        );
+
+        // A collect step that is not parked names nothing.
+        let shell = Shell::new();
+        let pane = pane_over(&shell, staged_run().await);
+        let rows = list_texts(&pane, Keys::compiled(), &shell.theme);
+        assert!(
+            !rows.iter().any(|row| row.contains("collects")),
+            "{rows:#?}"
+        );
+    }
+
+    /// P10: a rebound collect key is the one the pane names; an unbound one says where to bind
+    /// it.
+    #[tokio::test]
+    async fn a_rebound_collect_key_is_the_one_named() {
+        let shell = Shell::new();
+        let pane = pane_over(&shell, parked_at_collect().await);
+        let rebound = crate::keys::load_str("version = 2\n[backlog.runs]\ncollect = \"ctrl-b\"\n")
+            .expect("loads");
+        let rows = list_texts(&pane, &rebound, &shell.theme);
+        assert!(
+            rows.iter()
+                .any(|row| row.trim() == "Ctrl+b collects the branch"),
+            "{rows:#?}"
+        );
+        let unbound =
+            crate::keys::load_str("version = 2\n[backlog.runs]\ncollect = []\n").expect("loads");
+        let rows = list_texts(&pane, &unbound, &shell.theme);
+        let joined: Vec<&str> = rows.iter().map(|row| row.trim()).collect();
+        assert!(
+            joined
+                .join(" ")
+                .contains("bind backlog.runs.collect in keys.toml to collect it"),
+            "whole, wrapped under the step: {rows:#?}"
+        );
     }
 
     /// E9 (MOD-85): the run entry under the cursor (a run with no step) is the selection band

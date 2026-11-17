@@ -295,6 +295,7 @@ open        = ["o"]       # open output
 cancel_run  = ["c"]       # cancel run
 cleanup     = ["T"]       # retry cleanup
 unblock     = ["u"]       # unblock
+collect     = ["b"]       # collect branch
 start_run   = ["R"]       # start run
 close_out   = ["C"]       # close out
 follow_up   = ["i"]       # follow up
