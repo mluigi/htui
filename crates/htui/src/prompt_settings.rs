@@ -1,6 +1,7 @@
 //! The prompt settings behind `Settings > Prompt`: the fifteen `app_setting` keys of the registry
 //! (`0002`'s ten plus MOD-163's unseeded `memory_capture`, MOD-141's unseeded `compete_fan_out`,
-//! MOD-164's unseeded `light_model` and MOD-122's unseeded `log_retention_days`), the agent
+//! MOD-164's unseeded `light_model`, MOD-122's unseeded `log_retention_days` and MOD-166's unseeded
+//! `memory_suspect_retire_days`), the agent
 //! registry the `light_model` row picks from, and, per project of the scope, the keys the
 //! `Project` rung accepts (MOD-15 milestone 5, D1/D3).
 //!
