@@ -102,7 +102,8 @@ pub(crate) const DEF: ToolDef = ToolDef {
 #[derive(Serialize)]
 struct Answer {
     hits: Vec<WireHit>,
-    /// Each failed workspace's scope row slug (`@graphics`), else its id; omitted when none.
+    /// Each failed workspace's scope row slug (`@graphics`), else its id (an unknown row, or a
+    /// failed read of it, M4 R1 L5); omitted when none.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     unavailable: Vec<String>,
 }
@@ -257,11 +258,14 @@ pub(crate) async fn call<H: WorkerHost>(ctx: Ctx<'_, H>, arguments: Value) -> To
         })
         .await
         .map_err(|cause| ToolError(unavailable(&cause)))?;
+    // M4 R1 L5: the name is a nicety on a search that answered; a failed read of it falls back
+    // to the id, as a workspace the reach does not know does, and never fails the search.
     let mut unavailable_names = Vec::with_capacity(answer.unavailable.len());
     for workspace in answer.unavailable {
         let scope_row = WorkerStore::scope_project(store, workspace)
             .await
-            .map_err(store_error)?;
+            .ok()
+            .flatten();
         unavailable_names.push(
             scope_row
                 .and_then(|row| reach.slug(row))

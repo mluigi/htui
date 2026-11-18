@@ -158,7 +158,10 @@ fn host(search: Option<Arc<Recording>>) -> McpHost<Backend> {
 
 /// A live session on `scope` and its initialised client. The host and the lease must outlive the
 /// client's calls: dropping either ends the session.
-async fn open(host: &McpHost<Backend>, scope: ToolScope) -> (ToolLease, McpClient) {
+async fn open<H: htui_core::store::WorkerHost>(
+    host: &McpHost<H>,
+    scope: ToolScope,
+) -> (ToolLease, McpClient) {
     let lease = host.open(scope).expect("a lease");
     let mut client = host
         .client(&lease.spec.env[ENV_TOKEN])
@@ -605,6 +608,85 @@ async fn a_workspace_whose_index_failed_is_named() {
     let (_lease, mut client) = open(&every, htui_step()).await;
     let answer = ok(&search(&mut client, json!({"query": "x"})).await);
     assert_eq!(answer, json!({"hits": []}), "no unavailable key");
+}
+
+/// A concept index that closes `pool` before it answers: every store read after the search, the
+/// failed workspace's name included, then fails.
+struct ClosingPool<P> {
+    inner: Arc<Recording>,
+    close: P,
+}
+
+impl<P> std::fmt::Debug for ClosingPool<P> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ClosingPool")
+            .field("inner", &self.inner)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<P, F> ConceptSearch for ClosingPool<P>
+where
+    P: Fn() -> F + Send + Sync,
+    F: Future<Output = ()> + Send,
+{
+    fn search(
+        &self,
+        query: ConceptQuery,
+    ) -> Pin<Box<dyn Future<Output = Result<ConceptAnswer, String>> + Send + '_>> {
+        Box::pin(async move {
+            let answer = self.inner.search(query).await;
+            (self.close)().await;
+            answer
+        })
+    }
+
+    fn offered(&self) -> bool {
+        self.inner.offered()
+    }
+}
+
+/// M4 R1 L5: a failed workspace's name is a nicety; when its read fails the workspace is named
+/// by its id, as one the reach does not know, and the hits still answer, never
+/// `store unavailable`.
+#[tokio::test]
+async fn a_failed_name_read_falls_back_to_the_workspace_id() {
+    let Some(db) = htui_store::testkit::demo_db().await else {
+        return;
+    };
+    {
+        let pool = db.pool.clone();
+        let index = Arc::new(ClosingPool {
+            inner: Recording::answering(Ok(ConceptAnswer {
+                hits: vec![hit(
+                    ConceptType::Item,
+                    OwnerKind::Item,
+                    ids::PROJECT_VULKAN,
+                    "FEAT-1",
+                )],
+                unavailable: vec![ids::WORKSPACE_PLATFORM],
+            })),
+            close: move || {
+                let pool = pool.clone();
+                async move { pool.close().await }
+            },
+        });
+        let host = McpHost::new(db.store.clone())
+            .expect("a host")
+            .with_search(index);
+        let (_lease, mut client) = open(
+            &host,
+            step_scope(ids::PROJECT_VULKAN, Some(ids::WORKSPACE_GRAPHICS)),
+        )
+        .await;
+        let answer = ok(&search(&mut client, json!({"query": "x"})).await);
+        assert_eq!(
+            answer["unavailable"],
+            json!([ids::WORKSPACE_PLATFORM.to_string()])
+        );
+        assert_eq!(answer["hits"][0]["key"], "FEAT-1");
+    }
+    db.drop_db().await;
 }
 
 #[tokio::test]
