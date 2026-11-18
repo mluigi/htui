@@ -405,7 +405,7 @@ pub async fn index_under_leases<S, I>(
     note: &mut impl FnMut(String),
 ) -> anyhow::Result<SyncReport>
 where
-    S: ReadStore + IndexerLeaseStore,
+    S: ReadStore + IndexChangesStore + IndexerLeaseStore,
     I: JobIndex,
 {
     let mut report = SyncReport::default();

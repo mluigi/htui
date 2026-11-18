@@ -31,14 +31,32 @@
 //! points of what it rebuilds (stale sections, a rebuilt requirement's off-ID points, superseded
 //! owner documents), under the same guard. It never deletes a row's points because the row is
 //! gone or moved: that is the full reconcile's, which confirms orphans against a re-listing.
+//!
+//! Notes and transcripts follow (MOD-112 M3 D4, D6, D7, D10): each note of an item, and the
+//! `prompt`, `follow_up`, `assistant_text` and `plan` events of every step of an item's runs (a
+//! free-standing chat never), as their own text with no key prefix, cut to
+//! [`INDEXED_TEXT_BYTES`], left out when blank or when it still matches a credential rule, and
+//! split into sections ([`note_points`], [`transcript_points`]). Both are append-only, so a held
+//! note is in step when its point IDs are the ones its text gives, and a held event when a point of
+//! its step carries its `seq`. A plan is one point per `(step, turn)`, the turn's newest plan
+//! overwriting the older one under the same ID. The reconcile runs the notes inside each project's
+//! rows pass, then a second loop over the projects for the transcripts, after every project's rows
+//! (a refilled collection finds its items before the long transcript fill), with its own guarded
+//! delete batch per project: points of an unlisted note or step are orphans, deleted only when a
+//! re-listing confirms them gone. The incremental pass reads a project's held points without
+//! the transcripts ([`VectorStore::indexed_of`]), and writes the new events it is given with no
+//! index read and no delete: an event past the cursor is new, and a plan overwrites its turn's
+//! point by ID.
 use crate::vector::{
     ConceptPoint, DocumentRef, IndexedPoint, Owner, PointType, Subject, VectorStore,
 };
 use htui_core::model::{
-    Document, DocumentId, IndexChanges, Item, ItemFilter, ItemId, OwnerDocument, Project,
-    ProjectId, Requirement, RequirementFilter, RequirementId, Scope, Status,
+    Document, DocumentId, EventKind, IndexChanges, Item, ItemFilter, ItemId, Note, NoteId,
+    OwnerDocument, Project, ProjectId, Requirement, RequirementFilter, RequirementId, Scope,
+    SessionEvent, Status, StepId, StepTranscript, TranscriptKey,
 };
-use htui_core::store::{ReadStore, StoreError};
+use htui_core::scrub::{MinimalScrubber, Scrubber};
+use htui_core::store::{IndexChangesStore, ReadStore, StoreError};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use uuid::Uuid;
 
@@ -46,8 +64,25 @@ use uuid::Uuid;
 /// tokens; 2000 characters of English prose stays under that.
 pub const MAX_CHUNK_CHARS: usize = 2000;
 
-/// Most requirement points written in one upsert.
+/// Most requirement points written in one upsert; most transcript events read and written in one
+/// call (MOD-112 M3 D10).
 const UPSERT_BATCH: usize = 256;
+
+/// Longest note or transcript-event text indexed, in UTF-8 bytes (MOD-112 M3 D4), as
+/// `transcript_read` cuts an event.
+pub const INDEXED_TEXT_BYTES: usize = 8 * 1024;
+
+/// Bytes a cut inside a token run backs off at most ([`cut_text`]), as `transcript_read`'s cut.
+const TOKEN_BACK_OFF: usize = 256;
+
+/// The point types the incremental pass reads (MOD-112 M3 D10): every type but transcripts, so
+/// its per-cycle read does not grow with the transcript volume.
+const ROW_TYPES: [PointType; 4] = [
+    PointType::Item,
+    PointType::Document,
+    PointType::Requirement,
+    PointType::Note,
+];
 
 /// What one [`Indexer::sync`] did.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -119,6 +154,11 @@ struct Doomed {
     /// Points of owner documents the listing missed, kept when a re-listing shows the document
     /// as the newest of its kind.
     documents: HashMap<DocumentId, Vec<Uuid>>,
+    /// Points of notes the listing missed, kept when a re-listing finds the note (MOD-112 M3).
+    notes: HashMap<NoteId, Vec<Uuid>>,
+    /// Points of steps the transcript listing missed, kept when a re-listing of the heads finds
+    /// the step (MOD-112 M3).
+    steps: HashMap<StepId, Vec<Uuid>>,
 }
 
 impl Doomed {
@@ -127,6 +167,8 @@ impl Doomed {
             && self.items.is_empty()
             && self.requirements.is_empty()
             && self.documents.is_empty()
+            && self.notes.is_empty()
+            && self.steps.is_empty()
     }
 
     /// The batch to delete: `stale`, and every orphan a re-listing of its kind does not show to
@@ -136,7 +178,7 @@ impl Doomed {
     /// it. A kept point is left for the next pass to settle.
     async fn confirm(
         self,
-        read: &impl ReadStore,
+        read: &(impl ReadStore + IndexChangesStore),
         one: &Scope,
         project: ProjectId,
     ) -> Result<Vec<Uuid>, StoreError> {
@@ -179,8 +221,69 @@ impl Doomed {
                 }
             }
         }
+        if !self.notes.is_empty() {
+            let present: HashSet<NoteId> = read
+                .index_notes(project)
+                .await?
+                .into_iter()
+                .map(|note| note.id)
+                .collect();
+            for (id, points) in self.notes {
+                if !present.contains(&id) {
+                    batch.extend(points);
+                }
+            }
+        }
+        if !self.steps.is_empty() {
+            let present = read.index_transcript_heads(&[project]).await?;
+            for (id, points) in self.steps {
+                if !present.contains_key(&id) {
+                    batch.extend(points);
+                }
+            }
+        }
         Ok(batch)
     }
+
+    /// Confirms the orphans, then deletes the batch once `guard` allows it (MOD-159 D6): `false`
+    /// when the guard refused, with nothing deleted and [`SyncReport::abandoned`] set.
+    async fn delete(
+        self,
+        read: &(impl ReadStore + IndexChangesStore),
+        one: &Scope,
+        project: ProjectId,
+        store: &impl VectorStore,
+        guard: &impl DeleteGuard,
+        report: &mut SyncReport,
+    ) -> Result<bool, StoreError> {
+        if self.is_empty() {
+            return Ok(true);
+        }
+        // Confirm first and ask the guard last, right before the delete it guards, and only
+        // when something is to go (review R1).
+        let batch = self.confirm(read, one, project).await?;
+        delete_guarded(batch, store, guard, report).await
+    }
+}
+
+/// Deletes `batch` once `guard` allows it, asking only when it is not empty: `false` when the
+/// guard refused, with nothing deleted and [`SyncReport::abandoned`] set.
+async fn delete_guarded(
+    batch: Vec<Uuid>,
+    store: &impl VectorStore,
+    guard: &impl DeleteGuard,
+    report: &mut SyncReport,
+) -> Result<bool, StoreError> {
+    if batch.is_empty() {
+        return Ok(true);
+    }
+    if !guard.before_delete().await? {
+        report.abandoned = true;
+        return Ok(false);
+    }
+    report.points_deleted += batch.len();
+    store.delete(batch).await?;
+    Ok(true)
 }
 
 /// Builds concept points from the store and reconciles the index with them.
@@ -190,31 +293,40 @@ pub struct Indexer;
 impl Indexer {
     /// Reconciles the index with every project of `scope`. Per project, the upserts go as they
     /// are built and every delete waits for one batch at the project's end (MOD-159 D6): each
-    /// orphan (a point of an item, requirement or owner document the listing missed) is checked
-    /// against a re-listing of its kind, and one that turns out to be the project's stays; then,
-    /// when the batch is not empty, `guard` is asked, and a refusal ends the pass with
-    /// [`abandoned`](SyncReport::abandoned) set and nothing of the batch deleted.
+    /// orphan (a point of an item, requirement, owner document or note the listing missed) is
+    /// checked against a re-listing of its kind, and one that turns out to be the project's stays;
+    /// then, when the batch is not empty, `guard` is asked, and a refusal ends the pass with
+    /// [`abandoned`](SyncReport::abandoned) set and nothing of the batch deleted. A second loop
+    /// over the projects then does the same for their transcripts (MOD-112 M3 D10), with one
+    /// batch per project of its own.
     ///
     /// # Errors
     /// The first failed store read, vector-store call or guard check.
     pub async fn sync(
-        read: &impl ReadStore,
+        read: &(impl ReadStore + IndexChangesStore),
         scope: &Scope,
         store: &impl VectorStore,
         guard: &impl DeleteGuard,
     ) -> Result<SyncReport, StoreError> {
         let mut report = SyncReport::default();
+        // Every listed item's key, for the transcripts loop (MOD-112 M3 D10).
+        let mut keys: HashMap<ItemId, Option<String>> = HashMap::new();
+        let mut transcripts: Vec<(ProjectId, HashMap<StepId, Vec<IndexedPoint>>)> = Vec::new();
         for &project in &scope.project_ids {
-            let one = Scope {
-                workspace_id: scope.workspace_id,
-                project_ids: vec![project],
-            };
+            let one = one_project(scope, project);
             let items = read.items(&one, &ItemFilter::default()).await?;
             let Held {
                 items: mut indexed,
                 requirements: requirement_points,
                 documents: owner_points,
+                notes: note_points,
+                steps: step_points,
             } = Held::read(store, project).await?;
+            transcripts.push((project, step_points));
+            let listed: HashMap<ItemId, String> = items
+                .iter()
+                .map(|summary| (summary.id, summary.key.clone()))
+                .collect();
 
             let mut doomed = Doomed::default();
             for summary in items {
@@ -234,117 +346,169 @@ impl Indexer {
                 sync_requirements(read, project, requirement_points, store, &mut doomed).await?;
             // MOD-147 M4 D5: owner-document points are never among the item orphans.
             report += sync_owner_documents(read, project, owner_points, store, &mut doomed).await?;
+            report += sync_notes(read, project, &listed, note_points, store, &mut doomed).await?;
+            keys.extend(listed.into_iter().map(|(id, key)| (id, Some(key))));
             doomed.items = indexed
                 .into_iter()
                 .map(|(id, points)| (id, points.into_iter().map(|p| p.id).collect()))
                 .collect();
 
-            if doomed.is_empty() {
-                continue;
-            }
-            // Confirm first and ask the guard last, right before the delete it guards, and only
-            // when something is to go (review R1).
-            let batch = doomed.confirm(read, &one, project).await?;
-            if batch.is_empty() {
-                continue;
-            }
-            if !guard.before_delete().await? {
-                report.abandoned = true;
+            if !doomed
+                .delete(read, &one, project, store, guard, &mut report)
+                .await?
+            {
                 return Ok(report);
             }
-            report.points_deleted += batch.len();
-            store.delete(batch).await?;
+        }
+
+        for (project, held) in transcripts {
+            let mut doomed = Doomed::default();
+            report += sync_transcripts(read, project, &mut keys, held, store, &mut doomed).await?;
+            if !doomed
+                .delete(
+                    read,
+                    &one_project(scope, project),
+                    project,
+                    store,
+                    guard,
+                    &mut report,
+                )
+                .await?
+            {
+                return Ok(report);
+            }
         }
         Ok(report)
     }
 
     /// The incremental pass (MOD-159 M2 D7): rebuilds the rows `changes` lists for the projects
     /// of `scope`, in scope order, with [`sync`](Self::sync)'s freshness test, reading each
-    /// project's points once. A listed item or requirement that is gone, or that belongs to
-    /// another project than the one it is listed under, is skipped: its own project's entry, or
-    /// the full reconcile, settles it. A listed owner document runs the project's owner-document
-    /// half as `sync` does. The one delete batch per project holds only stale points of what was
-    /// rebuilt (no orphan: deleting a row's points is the full reconcile's, which confirms them),
-    /// and `guard` is asked right before it, as in `sync`; a refusal ends the pass with
-    /// [`abandoned`](SyncReport::abandoned) set and nothing of the batch deleted.
+    /// project's points once, transcripts left out ([`VectorStore::indexed_of`], MOD-112 M3
+    /// D10). A listed item or requirement that is gone, or that belongs to another project than
+    /// the one it is listed under, is skipped: its own project's entry, or the full reconcile,
+    /// settles it. A listed owner document runs the project's owner-document half as `sync` does;
+    /// a noted item runs its notes through `sync`'s note rule. The listed transcript events are
+    /// written with no index read and no delete: each is past the cursor, so new, and a plan
+    /// overwrites its turn's point by ID. The one delete batch per project holds only stale
+    /// points of what was rebuilt (no orphan: deleting a row's points is the full reconcile's,
+    /// which confirms them), and `guard` is asked right before it, as in `sync`; a refusal ends
+    /// the pass with [`abandoned`](SyncReport::abandoned) set and nothing of the batch deleted.
     ///
     /// # Errors
     /// The first failed store read, vector-store call or guard check.
     pub async fn sync_changes(
-        read: &impl ReadStore,
+        read: &(impl ReadStore + IndexChangesStore),
         scope: &Scope,
         changes: &IndexChanges,
         store: &impl VectorStore,
         guard: &impl DeleteGuard,
     ) -> Result<SyncReport, StoreError> {
         let mut report = SyncReport::default();
+        let mut keys: HashMap<ItemId, Option<String>> = HashMap::new();
         for &project in &scope.project_ids {
             let Some(listed) = changes.projects.get(&project) else {
                 continue;
             };
-            let Held {
-                items: mut item_points,
-                requirements: mut requirement_points,
-                documents: owner_points,
-            } = Held::read(store, project).await?;
-
             let mut doomed = Doomed::default();
-            for &id in &listed.items {
-                let Some(item) = read.item(id).await? else {
-                    continue; // gone: the full reconcile drops its points
-                };
-                if item.project_id != project {
-                    continue; // its own project's entry or the full reconcile settles it
-                }
-                let old = item_points.remove(&id).unwrap_or_default();
-                let latest = latest_documents(read, id).await?;
-                if item_in_step(&old, item.updated_at, item.status, &latest) {
-                    report.items_unchanged += 1;
-                    continue;
-                }
-                report += rebuild_item(read, &item, &latest, &old, store, &mut doomed).await?;
+            if !(listed.items.is_empty()
+                && listed.requirements.is_empty()
+                && listed.owner_documents.is_empty()
+                && listed.noted_items.is_empty())
+            {
+                report += sync_listed_rows(read, project, listed, store, &mut doomed).await?;
             }
-
-            let mut points = Vec::new();
-            for &id in &listed.requirements {
-                let Some(row) = read.requirement(id).await? else {
-                    continue;
-                };
-                if row.project_id != project {
-                    continue;
-                }
-                let old = requirement_points.remove(&id).unwrap_or_default();
-                if let Some(point) = rebuilt_requirement(&row, &old, &mut doomed) {
-                    report.requirements_rebuilt += 1;
-                    points.push(point);
-                } else {
-                    report.requirements_unchanged += 1;
-                }
-            }
-            report.points_upserted += points.len();
-            upsert_requirements(&points, store).await?;
-
-            if !listed.owner_documents.is_empty() {
-                report +=
-                    sync_owner_documents(read, project, owner_points, store, &mut doomed).await?;
-                // Only superseded documents' points stay doomed: an orphan is the full
-                // reconcile's to confirm.
-                doomed.documents.clear();
-            }
-
-            let batch = doomed.stale;
-            if batch.is_empty() {
-                continue;
-            }
-            if !guard.before_delete().await? {
-                report.abandoned = true;
+            report += write_new_transcripts(read, &listed.transcripts, &mut keys, store).await?;
+            if !delete_guarded(doomed.stale, store, guard, &mut report).await? {
                 return Ok(report);
             }
-            report.points_deleted += batch.len();
-            store.delete(batch).await?;
         }
         Ok(report)
     }
+}
+
+/// `scope` narrowed to `project`: the scope one project's pass lists with.
+fn one_project(scope: &Scope, project: ProjectId) -> Scope {
+    Scope {
+        workspace_id: scope.workspace_id,
+        project_ids: vec![project],
+    }
+}
+
+/// The rows half of one project's incremental pass (MOD-159 M2 D7): one read of the project's
+/// points but its transcripts, then each listed item, requirement, owner document and noted item.
+/// Only stale points of what it rebuilds join `doomed`.
+async fn sync_listed_rows(
+    read: &impl ReadStore,
+    project: ProjectId,
+    listed: &htui_core::model::ProjectChanges,
+    store: &impl VectorStore,
+    doomed: &mut Doomed,
+) -> Result<SyncReport, StoreError> {
+    let mut report = SyncReport::default();
+    let Held {
+        items: mut item_points,
+        requirements: mut requirement_points,
+        documents: owner_points,
+        notes: mut note_points,
+        steps: _,
+    } = Held::of(store.indexed_of(project, &ROW_TYPES).await?);
+
+    for &id in &listed.items {
+        let Some(item) = read.item(id).await? else {
+            continue; // gone: the full reconcile drops its points
+        };
+        if item.project_id != project {
+            continue; // its own project's entry or the full reconcile settles it
+        }
+        let old = item_points.remove(&id).unwrap_or_default();
+        let latest = latest_documents(read, id).await?;
+        if item_in_step(&old, item.updated_at, item.status, &latest) {
+            report.items_unchanged += 1;
+            continue;
+        }
+        report += rebuild_item(read, &item, &latest, &old, store, doomed).await?;
+    }
+
+    let mut points = Vec::new();
+    for &id in &listed.requirements {
+        let Some(row) = read.requirement(id).await? else {
+            continue;
+        };
+        if row.project_id != project {
+            continue;
+        }
+        let old = requirement_points.remove(&id).unwrap_or_default();
+        if let Some(point) = rebuilt_requirement(&row, &old, doomed) {
+            report.requirements_rebuilt += 1;
+            points.push(point);
+        } else {
+            report.requirements_unchanged += 1;
+        }
+    }
+    report.points_upserted += points.len();
+    upsert_requirements(&points, store).await?;
+
+    if !listed.owner_documents.is_empty() {
+        report += sync_owner_documents(read, project, owner_points, store, doomed).await?;
+        // Only superseded documents' points stay doomed: an orphan is the full reconcile's to
+        // confirm.
+        doomed.documents.clear();
+    }
+
+    // MOD-112 M3 D10: a noted item's notes, under the reconcile's note rule.
+    for &id in &listed.noted_items {
+        let Some(item) = read.item(id).await? else {
+            continue;
+        };
+        if item.project_id != project {
+            continue;
+        }
+        for note in read.notes(id).await? {
+            let old = note_points.remove(&note.id).unwrap_or_default();
+            report += rebuild_note(&item.key, project, &note, &old, store, doomed).await?;
+        }
+    }
+    Ok(report)
 }
 
 /// One project's points in the index, by owner.
@@ -353,23 +517,223 @@ struct Held {
     items: HashMap<ItemId, Vec<IndexedPoint>>,
     requirements: HashMap<RequirementId, Vec<IndexedPoint>>,
     documents: HashMap<DocumentId, Vec<IndexedPoint>>,
+    notes: HashMap<NoteId, Vec<IndexedPoint>>,
+    steps: HashMap<StepId, Vec<IndexedPoint>>,
 }
 
 impl Held {
     /// One read of `project`'s points, grouped by owner.
     async fn read(store: &impl VectorStore, project: ProjectId) -> Result<Self, StoreError> {
+        Ok(Self::of(store.indexed(project).await?))
+    }
+
+    /// `points` grouped by owner.
+    fn of(points: Vec<IndexedPoint>) -> Self {
         let mut held = Self::default();
-        for point in store.indexed(project).await? {
+        for point in points {
             match point.owner {
                 Owner::Item(id) => held.items.entry(id).or_default().push(point),
                 Owner::Requirement(id) => held.requirements.entry(id).or_default().push(point),
                 Owner::Document(id) => held.documents.entry(id).or_default().push(point),
-                // Grouped by T3 (MOD-112 M3 D10).
-                Owner::Note(_) | Owner::Step(_) => {}
+                Owner::Note(id) => held.notes.entry(id).or_default().push(point),
+                Owner::Step(id) => held.steps.entry(id).or_default().push(point),
             }
         }
-        Ok(held)
+        held
     }
+}
+
+/// The note half of one project's reconcile (MOD-112 M3 D10): each listed note of an item the
+/// pass listed (`keys`) rebuilt when its held points are not exactly [`note_points`]' IDs, and
+/// the points of notes the listing missed made orphans. A note whose item the pass did not list
+/// (written since) is left as it is, for the next pass.
+async fn sync_notes(
+    read: &impl IndexChangesStore,
+    project: ProjectId,
+    keys: &HashMap<ItemId, String>,
+    mut held: HashMap<NoteId, Vec<IndexedPoint>>,
+    store: &impl VectorStore,
+    doomed: &mut Doomed,
+) -> Result<SyncReport, StoreError> {
+    let mut report = SyncReport::default();
+    for note in read.index_notes(project).await? {
+        let old = held.remove(&note.id).unwrap_or_default();
+        let Some(key) = keys.get(&note.item_id) else {
+            continue;
+        };
+        report += rebuild_note(key, project, &note, &old, store, doomed).await?;
+    }
+    for (id, old) in held {
+        doomed
+            .notes
+            .insert(id, old.into_iter().map(|p| p.id).collect());
+    }
+    Ok(report)
+}
+
+/// Writes `note`'s points in one upsert unless `old` holds exactly their IDs; `old`'s other
+/// points join `doomed`'s stale ones.
+async fn rebuild_note(
+    key: &str,
+    project: ProjectId,
+    note: &Note,
+    old: &[IndexedPoint],
+    store: &impl VectorStore,
+    doomed: &mut Doomed,
+) -> Result<SyncReport, StoreError> {
+    let points = note_points(key, project, note);
+    let want: BTreeSet<Uuid> = points.iter().map(ConceptPoint::id).collect();
+    let held: BTreeSet<Uuid> = old.iter().map(|p| p.id).collect();
+    if want == held {
+        return Ok(SyncReport::default());
+    }
+    doomed.stale.extend(held.difference(&want).copied());
+    let report = SyncReport {
+        points_upserted: points.len(),
+        ..SyncReport::default()
+    };
+    if !points.is_empty() {
+        store.upsert(points).await?;
+    }
+    Ok(report)
+}
+
+/// The transcript half of one project's reconcile (MOD-112 M3 D10): every step of the project's
+/// item runs with its transcript keys; a key is in step when a held point of its step carries its
+/// `seq`, and the missing ones are read and written in batches. A listed step's held points of no
+/// expected `seq` (and not just rewritten) are stale; an unlisted step's are orphans. A step whose
+/// item is gone is left as it is.
+async fn sync_transcripts(
+    read: &(impl ReadStore + IndexChangesStore),
+    project: ProjectId,
+    keys: &mut HashMap<ItemId, Option<String>>,
+    mut held: HashMap<StepId, Vec<IndexedPoint>>,
+    store: &impl VectorStore,
+    doomed: &mut Doomed,
+) -> Result<SyncReport, StoreError> {
+    let mut wanted: Vec<(StepId, i32)> = Vec::new();
+    let mut known: HashMap<StepId, (StepTranscript, String)> = HashMap::new();
+    let mut stale: Vec<Uuid> = Vec::new();
+    for step in read.index_transcripts(&[project], &BTreeMap::new()).await? {
+        let old = held.remove(&step.step_id).unwrap_or_default();
+        let Some(key) = item_key(read, keys, step.item_id).await? else {
+            continue;
+        };
+        let expected: BTreeSet<i32> = expected_keys(&step.events)
+            .into_iter()
+            .map(|k| k.seq)
+            .collect();
+        let have: BTreeSet<i32> = old.iter().filter_map(|p| p.seq).collect();
+        wanted.extend(expected.difference(&have).map(|&seq| (step.step_id, seq)));
+        stale.extend(
+            old.iter()
+                .filter(|p| p.seq.is_none_or(|seq| !expected.contains(&seq)))
+                .map(|p| p.id),
+        );
+        known.insert(step.step_id, (step, key));
+    }
+    let (report, written) = write_events(read, &wanted, &known, store).await?;
+    // A turn's newer plan is written under its older plan's ID: that point is not stale.
+    doomed
+        .stale
+        .extend(stale.into_iter().filter(|id| !written.contains(id)));
+    for (id, old) in held {
+        doomed
+            .steps
+            .insert(id, old.into_iter().map(|p| p.id).collect());
+    }
+    Ok(report)
+}
+
+/// The incremental pass's transcripts (MOD-112 M3 D10): each listed step's keys, plans cut to
+/// the newest of each turn, read and written with no index read and no delete. A step whose item
+/// is gone is skipped.
+async fn write_new_transcripts(
+    read: &(impl ReadStore + IndexChangesStore),
+    steps: &[StepTranscript],
+    keys: &mut HashMap<ItemId, Option<String>>,
+    store: &impl VectorStore,
+) -> Result<SyncReport, StoreError> {
+    let mut wanted: Vec<(StepId, i32)> = Vec::new();
+    let mut known: HashMap<StepId, (StepTranscript, String)> = HashMap::new();
+    for step in steps {
+        if step.events.is_empty() {
+            continue;
+        }
+        let Some(key) = item_key(read, keys, step.item_id).await? else {
+            continue;
+        };
+        wanted.extend(
+            expected_keys(&step.events)
+                .into_iter()
+                .map(|k| (step.step_id, k.seq)),
+        );
+        known.insert(step.step_id, (step.clone(), key));
+    }
+    Ok(write_events(read, &wanted, &known, store).await?.0)
+}
+
+/// Reads the events `wanted` names in batches of [`UPSERT_BATCH`] keys and writes each batch's
+/// points in one upsert, so an event's points never straddle two calls; with the IDs written.
+async fn write_events(
+    read: &impl IndexChangesStore,
+    wanted: &[(StepId, i32)],
+    known: &HashMap<StepId, (StepTranscript, String)>,
+    store: &impl VectorStore,
+) -> Result<(SyncReport, HashSet<Uuid>), StoreError> {
+    let mut report = SyncReport::default();
+    let mut written = HashSet::new();
+    for batch in wanted.chunks(UPSERT_BATCH) {
+        let mut points = Vec::new();
+        for event in read.index_events(batch).await? {
+            if let Some((step, key)) = known.get(&event.run_step_id) {
+                points.extend(transcript_points(key, step, &event));
+            }
+        }
+        if points.is_empty() {
+            continue;
+        }
+        written.extend(points.iter().map(ConceptPoint::id));
+        report.points_upserted += points.len();
+        store.upsert(points).await?;
+    }
+    Ok((report, written))
+}
+
+/// `item`'s key, from `keys` or else read once and remembered; `None` when the item is gone.
+async fn item_key(
+    read: &impl ReadStore,
+    keys: &mut HashMap<ItemId, Option<String>>,
+    item: ItemId,
+) -> Result<Option<String>, StoreError> {
+    if let Some(key) = keys.get(&item) {
+        return Ok(key.clone());
+    }
+    let key = read.item(item).await?.map(|row| row.key);
+    keys.insert(item, key.clone());
+    Ok(key)
+}
+
+/// The keys of a step that get a point (MOD-112 M3 D4): every key but a plan, and the newest
+/// plan of each turn; `seq` ascending.
+fn expected_keys(events: &[TranscriptKey]) -> Vec<TranscriptKey> {
+    let mut plans: BTreeMap<i32, TranscriptKey> = BTreeMap::new();
+    let mut keys: Vec<TranscriptKey> = Vec::new();
+    for &key in events {
+        if key.kind != EventKind::Plan {
+            keys.push(key);
+            continue;
+        }
+        match plans.get(&key.turn) {
+            Some(newest) if newest.seq >= key.seq => {}
+            _ => {
+                plans.insert(key.turn, key);
+            }
+        }
+    }
+    keys.extend(plans.into_values());
+    keys.sort_by_key(|key| key.seq);
+    keys
 }
 
 /// Whether an item's points `old` are in step with it: its item point carries `updated_at` and
@@ -705,6 +1069,123 @@ pub fn owner_document_points(owner: &Project, doc: &OwnerDocument) -> Vec<Concep
         .collect()
 }
 
+/// One point per section of a note (MOD-112 M3 D4, D7): its body with no prefix, cut to
+/// [`INDEXED_TEXT_BYTES`] and split as a document is, keyed by its item's `key` and filed under
+/// `project`. None when the body is blank or still matches a credential rule (a person's note
+/// was never scrubbed), which is never logged.
+#[must_use]
+pub fn note_points(key: &str, project: ProjectId, note: &Note) -> Vec<ConceptPoint> {
+    let Some(text) = indexable(&note.body) else {
+        return Vec::new();
+    };
+    chunk_markdown(&text, MAX_CHUNK_CHARS)
+        .into_iter()
+        .enumerate()
+        .map(|(chunk, section)| ConceptPoint {
+            subject: Subject::Note {
+                id: note.id,
+                item: note.item_id,
+                by_step: note.via_step_id,
+                chunk: u32::try_from(chunk).unwrap_or(u32::MAX),
+            },
+            key: key.to_owned(),
+            project_id: project,
+            updated_at: note.created_at,
+            document: None,
+            text: section,
+        })
+        .collect()
+}
+
+/// The points of one transcript event of `step` (MOD-112 M3 D4, D7):
+/// [`SessionEvent::transcript_text`] with no prefix, cut to [`INDEXED_TEXT_BYTES`], keyed by the
+/// run's item `key` and filed under the run's project. A plan is one point, its text cut to
+/// [`MAX_CHUNK_CHARS`] characters, under its turn's ID; any other kind one per section. None for
+/// a kind outside the transcript, a blank text, or one that still matches a credential rule.
+#[must_use]
+pub fn transcript_points(
+    key: &str,
+    step: &StepTranscript,
+    event: &SessionEvent,
+) -> Vec<ConceptPoint> {
+    let Some(text) = event.transcript_text().as_deref().and_then(indexable) else {
+        return Vec::new();
+    };
+    let sections = if event.kind == EventKind::Plan {
+        vec![
+            text.chars()
+                .take(MAX_CHUNK_CHARS)
+                .collect::<String>()
+                .trim_end()
+                .to_owned(),
+        ]
+    } else {
+        chunk_markdown(&text, MAX_CHUNK_CHARS)
+    };
+    sections
+        .into_iter()
+        .enumerate()
+        .map(|(chunk, section)| ConceptPoint {
+            subject: Subject::Transcript {
+                item: step.item_id,
+                run: step.run_id,
+                step: step.step_id,
+                phase: step.phase.clone(),
+                seq: event.seq,
+                turn: event.turn,
+                kind: event.kind,
+                role: event.role,
+                chunk: u32::try_from(chunk).unwrap_or(u32::MAX),
+            },
+            key: key.to_owned(),
+            project_id: step.project_id,
+            updated_at: event.at,
+            document: None,
+            text: section,
+        })
+        .collect()
+}
+
+/// The text a note or an event is indexed from (MOD-112 M3 D4, D7): `text` cut to
+/// [`INDEXED_TEXT_BYTES`] ([`cut_text`]) and trimmed; `None` when that is blank or when the
+/// pattern rules of a [`MinimalScrubber`] with no known secret still find a credential in it.
+fn indexable(text: &str) -> Option<String> {
+    let text = cut_text(text, INDEXED_TEXT_BYTES).trim();
+    if text.is_empty() {
+        return None;
+    }
+    let mut value = serde_json::Value::String(text.to_owned());
+    MinimalScrubber::new(Vec::<String>::new())
+        .scrub(&mut value)
+        .ok()?;
+    Some(text.to_owned())
+}
+
+/// `text` cut to at most `max` bytes on a char boundary. A cut inside a run of credential
+/// characters (`[A-Za-z0-9_.-]`) backs off to the run's start, at most [`TOKEN_BACK_OFF`] bytes,
+/// so the dropped tail never leaves a credential's first characters behind (as
+/// `transcript_read`'s cut, MOD-112 M2 R1).
+fn cut_text(text: &str, max: usize) -> &str {
+    if text.len() <= max {
+        return text;
+    }
+    let mut end = max;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let bytes = text.as_bytes();
+    let token = |byte: u8| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'-');
+    if end > 0 && token(bytes[end - 1]) && token(bytes[end]) {
+        let floor = end.saturating_sub(TOKEN_BACK_OFF);
+        // Every byte after the answer up to `end` is an ASCII token byte, so it is a boundary.
+        end = bytes[floor..end]
+            .iter()
+            .rposition(|&byte| !token(byte))
+            .map_or(floor, |at| floor + at + 1);
+    }
+    &text[..end]
+}
+
 /// Splits markdown at `#` and `##` headings, then splits any section longer than `max` characters
 /// at line boundaries (a single longer line is kept whole rather than cut mid-word). Blank
 /// sections are dropped.
@@ -735,19 +1216,19 @@ pub fn chunk_markdown(text: &str, max: usize) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::vector::{MemVectorStore, SearchQuery};
+    use crate::vector::{MemVectorStore, SearchQuery, note_point_id, plan_point_id};
     use chrono::Utc;
     use htui_core::fixtures::ids;
     use htui_core::model::document::GOALS_KIND;
     use htui_core::model::{
-        CoverageRow, DocumentHead, ItemCitation, ItemPatch, ItemSummary, LinkGraph, MemoryEntry,
-        MemoryEntryId, MemoryRevision, MemoryState, NewDocument, NewItem, NewOwnerDocument, Note,
-        ProjectChanges, PromptScope, RequirementArea, RequirementPatch, RequirementRevision,
-        RequirementSpec, RequirementState, Resolution, ResolvedInput, Run, RunId, RunPlan, RunStep,
-        RunStepCommit, RunStepTree, RunSummary, SessionEvent, Status, StepId, ToolCallCount,
-        UpstreamEntry, WaitingCandidate, WorkspaceId,
+        ChatRunSpec, CoverageRow, DocumentHead, EventRole, ItemCitation, ItemPatch, ItemSummary,
+        LinkGraph, MemoryEntry, MemoryEntryId, MemoryRevision, MemoryState, NewDocument, NewItem,
+        NewNote, NewOwnerDocument, Note, ProjectChanges, PromptScope, RequirementArea,
+        RequirementPatch, RequirementRevision, RequirementSpec, RequirementState, Resolution,
+        ResolvedInput, Run, RunId, RunPlan, RunStep, RunStepCommit, RunStepTree, RunSummary,
+        SessionEvent, Status, StepId, ToolCallCount, UpstreamEntry, WaitingCandidate, WorkspaceId,
     };
-    use htui_core::store::{IndexChangesStore, MemStore, Result as StoreResult, WriteStore};
+    use htui_core::store::{MemStore, Result as StoreResult, StepFence, WriteStore};
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -1586,8 +2067,11 @@ mod tests {
         item: Option<ItemId>,
         requirement: Option<RequirementId>,
         document: Mutex<Option<DocumentId>>,
+        /// A note the first `index_notes` misses (MOD-112 M3 D10).
+        note: Option<NoteId>,
         items_listed: AtomicBool,
         requirements_listed: AtomicBool,
+        notes_listed: AtomicBool,
     }
 
     impl<'a> Unlisted<'a> {
@@ -1597,8 +2081,10 @@ mod tests {
                 item: None,
                 requirement: None,
                 document: Mutex::new(None),
+                note: None,
                 items_listed: AtomicBool::new(false),
                 requirements_listed: AtomicBool::new(false),
+                notes_listed: AtomicBool::new(false),
             }
         }
     }
@@ -1762,6 +2248,43 @@ mod tests {
         }
         async fn run_plans(&self, run: RunId) -> StoreResult<Vec<RunPlan>> {
             self.inner.run_plans(run).await
+        }
+    }
+
+    /// The inner store's, but the first `index_notes` misses `note` (MOD-112 M3 D10).
+    impl IndexChangesStore for Unlisted<'_> {
+        async fn index_clock(&self) -> StoreResult<chrono::DateTime<Utc>> {
+            self.inner.index_clock().await
+        }
+        async fn index_changes(
+            &self,
+            projects: &[ProjectId],
+            since: chrono::DateTime<Utc>,
+        ) -> StoreResult<IndexChanges> {
+            self.inner.index_changes(projects, since).await
+        }
+        async fn index_notes(&self, project: ProjectId) -> StoreResult<Vec<Note>> {
+            let mut rows = self.inner.index_notes(project).await?;
+            if !self.notes_listed.swap(true, Ordering::SeqCst) {
+                rows.retain(|row| Some(row.id) != self.note);
+            }
+            Ok(rows)
+        }
+        async fn index_transcript_heads(
+            &self,
+            projects: &[ProjectId],
+        ) -> StoreResult<BTreeMap<StepId, i32>> {
+            self.inner.index_transcript_heads(projects).await
+        }
+        async fn index_transcripts(
+            &self,
+            projects: &[ProjectId],
+            after: &BTreeMap<StepId, i32>,
+        ) -> StoreResult<Vec<StepTranscript>> {
+            self.inner.index_transcripts(projects, after).await
+        }
+        async fn index_events(&self, keys: &[(StepId, i32)]) -> StoreResult<Vec<SessionEvent>> {
+            self.inner.index_events(keys).await
         }
     }
 
@@ -2353,6 +2876,570 @@ mod tests {
         assert_eq!(full.items_rebuilt, 0, "{full:?}");
         assert_eq!(full.requirements_rebuilt, 0);
         assert_eq!(full.points_upserted, 0);
+        assert_eq!(full.points_deleted, 0);
+    }
+
+    // MOD-112 M3 D4, D6, D7, D10: notes and transcripts.
+
+    fn of_type(store: &MemVectorStore, point_type: PointType) -> Vec<ConceptPoint> {
+        store
+            .points()
+            .into_iter()
+            .filter(|p| p.point_type() == point_type)
+            .collect()
+    }
+
+    fn of_step(store: &MemVectorStore, step: StepId) -> Vec<ConceptPoint> {
+        store
+            .points()
+            .into_iter()
+            .filter(|p| p.subject.owner() == Owner::Step(step))
+            .collect()
+    }
+
+    fn seqs(points: &[ConceptPoint]) -> BTreeSet<i32> {
+        points.iter().filter_map(|p| p.subject.seq()).collect()
+    }
+
+    fn ids_of(points: &[ConceptPoint]) -> BTreeSet<Uuid> {
+        points.iter().map(ConceptPoint::id).collect()
+    }
+
+    async fn add_note(read: &MemStore, item: ItemId, body: &str) -> Note {
+        read.add_note(NewNote {
+            id: NoteId::new(),
+            item_id: item,
+            body: body.into(),
+            created_by: ids::USER,
+            box_id: Some(ids::BOX),
+            via_step_id: None,
+            created_at: Utc::now(),
+        })
+        .await
+        .unwrap()
+    }
+
+    fn text_event(step: StepId, seq: i32, turn: i32, text: &str) -> SessionEvent {
+        SessionEvent {
+            run_step_id: step,
+            seq,
+            turn,
+            kind: EventKind::AssistantText,
+            role: EventRole::Agent,
+            tool_call_id: None,
+            payload: serde_json::json!({ "text": text }),
+            raw: None,
+            at: Utc::now(),
+        }
+    }
+
+    fn plan_event(step: StepId, seq: i32, turn: i32, content: &str) -> SessionEvent {
+        SessionEvent {
+            kind: EventKind::Plan,
+            payload: serde_json::json!({
+                "entries": [{ "content": content, "status": "pending", "priority": "high" }],
+            }),
+            ..text_event(step, seq, turn, "")
+        }
+    }
+
+    async fn append(read: &MemStore, events: &[SessionEvent]) {
+        assert_eq!(
+            read.append_events(StepFence::Unleased, events)
+                .await
+                .unwrap(),
+            events.len()
+        );
+    }
+
+    /// A rule-matching Anthropic key, built so no scanner meets it whole in the source.
+    fn credential() -> String {
+        format!("sk-ant-api03-{}", "x".repeat(32))
+    }
+
+    #[test]
+    fn indexable_cuts_trims_and_refuses_blank_or_credential_text() {
+        assert_eq!(indexable("  some text \n").as_deref(), Some("some text"));
+        assert_eq!(indexable(" \n\t "), None);
+        assert_eq!(indexable(&format!("token {} here", credential())), None);
+        let long = "é".repeat(INDEXED_TEXT_BYTES); // two bytes each
+        let cut = indexable(&long).unwrap();
+        assert_eq!(cut.len(), INDEXED_TEXT_BYTES, "cut on a char boundary");
+        // A cut inside a token run backs off to its start, so no credential head is left behind.
+        let tail = format!(
+            "{} {}",
+            "a ".repeat(INDEXED_TEXT_BYTES / 2 - 4),
+            credential()
+        );
+        let cut = indexable(&tail).unwrap();
+        assert!(!cut.contains("sk-ant"), "{}", &cut[cut.len() - 20..]);
+    }
+
+    #[tokio::test]
+    async fn the_first_sync_indexes_notes_and_item_run_transcripts() {
+        let read = MemStore::demo();
+        let store = MemVectorStore::new();
+        let chat = ChatRunSpec::mint(
+            ids::PROJECT_HTUI,
+            ids::BOX,
+            ids::USER,
+            Some(ids::AGENT_CLAUDE),
+            Some("sonnet".to_owned()),
+        );
+        read.start_chat_run(&chat).await.unwrap();
+        append(
+            &read,
+            &[text_event(
+                chat.step_id,
+                0,
+                0,
+                "a free chat about the store",
+            )],
+        )
+        .await;
+
+        let report = Indexer::sync(&read, &scope(vec![ids::PROJECT_HTUI]), &store, &Unguarded)
+            .await
+            .unwrap();
+        assert_eq!(report.points_upserted, store.points().len());
+        let feat = read.item(ids::HTUI_FEAT_1).await.unwrap().unwrap();
+        let notes = of_type(&store, PointType::Note);
+        assert_eq!(notes.len(), 2, "{notes:?}");
+        for point in &notes {
+            assert_eq!(point.key, feat.key);
+            assert_eq!(point.project_id, ids::PROJECT_HTUI);
+            assert!(matches!(
+                point.subject,
+                Subject::Note { item, by_step: None, chunk: 0, .. } if item == feat.id
+            ));
+        }
+        assert_eq!(
+            ids_of(&notes),
+            BTreeSet::from([note_point_id(ids::NOTE_1, 0), note_point_id(ids::NOTE_2, 0)])
+        );
+        let plan = of_step(&store, ids::STEP_PLAN);
+        assert_eq!(seqs(&plan), BTreeSet::from([0, 1, 5]), "{plan:?}");
+        assert!(plan.iter().all(|p| p.key == feat.key));
+        assert!(plan.iter().all(|p| p.point_type() == PointType::Transcript));
+        assert!(
+            of_step(&store, chat.step_id).is_empty(),
+            "a free chat is never indexed"
+        );
+        assert_eq!(
+            of_type(&store, PointType::Transcript).len(),
+            plan.len(),
+            "STEP_PLAN is the demo's one step with events"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_second_sync_writes_no_note_or_transcript_point() {
+        let read = MemStore::demo();
+        let store = MemVectorStore::new();
+        let s = scope(vec![ids::PROJECT_HTUI]);
+        Indexer::sync(&read, &s, &store, &Unguarded).await.unwrap();
+        assert!(!of_type(&store, PointType::Note).is_empty());
+        assert!(!of_type(&store, PointType::Transcript).is_empty());
+        let before = store.points();
+        let upserted = store.upserted();
+        let guard = CountingGuard::answering(true);
+        let report = Indexer::sync(&read, &s, &store, &guard).await.unwrap();
+        assert_eq!(report.points_upserted, 0, "{report:?}");
+        assert_eq!(report.points_deleted, 0);
+        assert_eq!(store.upserted(), upserted);
+        assert_eq!(guard.asked(), 0);
+        assert_eq!(store.points(), before);
+    }
+
+    #[tokio::test]
+    async fn a_long_note_is_cut_to_8_kib_and_chunked() {
+        let read = MemStore::demo();
+        let store = MemVectorStore::new();
+        let line = "A long note line about the vector index and its chunking.\n";
+        let body = line.repeat(20 * 1024 / line.len() + 1);
+        assert!(body.len() > 20 * 1024);
+        let note = add_note(&read, ids::HTUI_FEAT_1, &body).await;
+        Indexer::sync(&read, &scope(vec![ids::PROJECT_HTUI]), &store, &Unguarded)
+            .await
+            .unwrap();
+        let points: Vec<_> = of_type(&store, PointType::Note)
+            .into_iter()
+            .filter(|p| p.subject.owner() == Owner::Note(note.id))
+            .collect();
+        let n = u32::try_from(points.len()).unwrap();
+        assert!(n >= 4, "8 KiB in 2000-character chunks: {n}");
+        assert_eq!(
+            ids_of(&points),
+            (0..n).map(|c| note_point_id(note.id, c)).collect()
+        );
+        assert!(
+            points
+                .iter()
+                .all(|p| p.text.chars().count() <= MAX_CHUNK_CHARS)
+        );
+        let total: usize = points.iter().map(|p| p.text.len()).sum();
+        assert!(total <= INDEXED_TEXT_BYTES, "{total}");
+        let key = ids_key(&read).await;
+        assert!(points.iter().all(|p| !p.text.starts_with(&key)));
+    }
+
+    /// The key of `FEAT-1`, which no note or transcript text is prefixed with (D4).
+    async fn ids_key(read: &MemStore) -> String {
+        read.item(ids::HTUI_FEAT_1).await.unwrap().unwrap().key
+    }
+
+    #[tokio::test]
+    async fn a_note_with_a_credential_is_left_out() {
+        let read = MemStore::demo();
+        let store = MemVectorStore::new();
+        let secret = add_note(
+            &read,
+            ids::HTUI_FEAT_1,
+            &format!("pasted by a person: {}", credential()),
+        )
+        .await;
+        let report = Indexer::sync(&read, &scope(vec![ids::PROJECT_HTUI]), &store, &Unguarded)
+            .await
+            .unwrap();
+        let notes = of_type(&store, PointType::Note);
+        assert!(
+            notes
+                .iter()
+                .all(|p| p.subject.owner() != Owner::Note(secret.id))
+        );
+        assert!(store.points().iter().all(|p| !p.text.contains("sk-ant")));
+        assert_eq!(
+            ids_of(&notes),
+            BTreeSet::from([note_point_id(ids::NOTE_1, 0), note_point_id(ids::NOTE_2, 0)]),
+            "the other notes are indexed"
+        );
+        assert_eq!(report.points_upserted, store.points().len());
+        let again = Indexer::sync(&read, &scope(vec![ids::PROJECT_HTUI]), &store, &Unguarded)
+            .await
+            .unwrap();
+        assert_eq!(
+            again.points_upserted, 0,
+            "a left-out note stays out quietly"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_turns_newest_plan_replaces_its_plan_point() {
+        let read = MemStore::demo();
+        let store = MemVectorStore::new();
+        let s = scope(vec![ids::PROJECT_HTUI]);
+        Indexer::sync(&read, &s, &store, &Unguarded).await.unwrap();
+        append(
+            &read,
+            &[plan_event(ids::STEP_PLAN, 8, 0, "Ship the indexer")],
+        )
+        .await;
+        let guard = CountingGuard::answering(true);
+        let report = Indexer::sync(&read, &s, &store, &guard).await.unwrap();
+        assert_eq!(report.points_upserted, 1, "{report:?}");
+        assert_eq!(report.points_deleted, 0, "nothing stale");
+        assert_eq!(guard.asked(), 0);
+        let plans: Vec<_> = of_step(&store, ids::STEP_PLAN)
+            .into_iter()
+            .filter(|p| {
+                matches!(
+                    p.subject,
+                    Subject::Transcript {
+                        kind: EventKind::Plan,
+                        ..
+                    }
+                )
+            })
+            .collect();
+        assert_eq!(plans.len(), 1, "{plans:?}");
+        assert_eq!(plans[0].id(), plan_point_id(ids::STEP_PLAN, 0));
+        assert_eq!(plans[0].subject.seq(), Some(8));
+        assert!(plans[0].text.contains("Ship the indexer"));
+        assert_eq!(
+            seqs(&of_step(&store, ids::STEP_PLAN)),
+            BTreeSet::from([0, 1, 8])
+        );
+        let again = Indexer::sync(&read, &s, &store, &Unguarded).await.unwrap();
+        assert_eq!((again.points_upserted, again.points_deleted), (0, 0));
+    }
+
+    #[tokio::test]
+    async fn points_of_a_gone_note_or_step_are_deleted_after_confirmation() {
+        let read = MemStore::demo();
+        let store = MemVectorStore::new();
+        let s = scope(vec![ids::PROJECT_HTUI]);
+        Indexer::sync(&read, &s, &store, &Unguarded).await.unwrap();
+        let ghost_note = Note {
+            id: NoteId::new(),
+            item_id: ids::HTUI_FEAT_1,
+            body: "a note deleted since".into(),
+            created_by: ids::USER,
+            box_id: None,
+            via_step_id: None,
+            created_at: Utc::now(),
+        };
+        store
+            .upsert(note_points("FEAT-1", ids::PROJECT_HTUI, &ghost_note))
+            .await
+            .unwrap();
+        let ghost_step = StepTranscript {
+            project_id: ids::PROJECT_HTUI,
+            item_id: ids::HTUI_FEAT_1,
+            run_id: ids::RUN_1,
+            step_id: StepId::new(),
+            phase: "plan".into(),
+            head: 0,
+            events: Vec::new(),
+        };
+        store
+            .upsert(transcript_points(
+                "FEAT-1",
+                &ghost_step,
+                &text_event(ghost_step.step_id, 0, 0, "a step gone since"),
+            ))
+            .await
+            .unwrap();
+        let guard = CountingGuard::answering(true);
+        let report = Indexer::sync(&read, &s, &store, &guard).await.unwrap();
+        assert_eq!(report.points_deleted, 2, "{report:?}");
+        assert_eq!(guard.asked(), 2, "once per loop, each with a batch");
+        assert!(
+            store
+                .points()
+                .iter()
+                .all(|p| p.subject.owner() != Owner::Note(ghost_note.id)
+                    && p.subject.owner() != Owner::Step(ghost_step.step_id))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_note_created_after_the_listing_keeps_its_points() {
+        let read = MemStore::demo();
+        let store = MemVectorStore::new();
+        let s = scope(vec![ids::PROJECT_HTUI]);
+        Indexer::sync(&read, &s, &store, &Unguarded).await.unwrap();
+        let before = store.points();
+        assert!(
+            before
+                .iter()
+                .any(|p| p.subject.owner() == Owner::Note(ids::NOTE_1))
+        );
+        let late = Unlisted {
+            note: Some(ids::NOTE_1),
+            ..Unlisted::over(&read)
+        };
+        let guard = CountingGuard::answering(true);
+        let report = Indexer::sync(&late, &s, &store, &guard).await.unwrap();
+        assert_eq!(guard.asked(), 0, "the re-listing kept its points");
+        assert_eq!(report.points_deleted, 0);
+        assert_eq!(store.points(), before);
+    }
+
+    #[tokio::test]
+    async fn sync_changes_indexes_a_new_note_through_its_item() {
+        let read = MemStore::demo();
+        let store = MemVectorStore::new();
+        let s = scope(vec![ids::PROJECT_HTUI]);
+        Indexer::sync(&read, &s, &store, &Unguarded).await.unwrap();
+        let since = clock(&read).await;
+        let note = add_note(
+            &read,
+            ids::HTUI_FEAT_1,
+            "An incremental note about chunking.",
+        )
+        .await;
+        let changes = changes_since(&read, &s.project_ids, since).await;
+        assert_eq!(
+            changes.projects[&ids::PROJECT_HTUI].noted_items,
+            BTreeSet::from([ids::HTUI_FEAT_1])
+        );
+        let guard = CountingGuard::answering(true);
+        let report = Indexer::sync_changes(&read, &s, &changes, &store, &guard)
+            .await
+            .unwrap();
+        assert_eq!(report.points_upserted, 1, "the new note alone: {report:?}");
+        assert_eq!(report.points_deleted, 0);
+        assert_eq!(guard.asked(), 0);
+        let point = store
+            .points()
+            .into_iter()
+            .find(|p| p.subject.owner() == Owner::Note(note.id))
+            .expect("the new note is indexed");
+        assert_eq!(point.key, ids_key(&read).await);
+        assert_eq!(point.text, "An incremental note about chunking.");
+    }
+
+    /// A vector store that counts its index reads and the types `indexed_of` is asked for.
+    struct Counting<'a> {
+        inner: &'a MemVectorStore,
+        indexed: AtomicUsize,
+        indexed_of: Mutex<Vec<BTreeSet<&'static str>>>,
+    }
+
+    impl<'a> Counting<'a> {
+        fn over(inner: &'a MemVectorStore) -> Self {
+            Self {
+                inner,
+                indexed: AtomicUsize::new(0),
+                indexed_of: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn reads(&self) -> usize {
+            self.indexed.load(Ordering::SeqCst) + self.indexed_of.lock().unwrap().len()
+        }
+    }
+
+    impl VectorStore for Counting<'_> {
+        async fn upsert(&self, points: Vec<ConceptPoint>) -> Result<(), StoreError> {
+            self.inner.upsert(points).await
+        }
+        async fn delete(&self, ids: Vec<Uuid>) -> Result<(), StoreError> {
+            self.inner.delete(ids).await
+        }
+        async fn indexed(&self, project: ProjectId) -> Result<Vec<IndexedPoint>, StoreError> {
+            self.indexed.fetch_add(1, Ordering::SeqCst);
+            self.inner.indexed(project).await
+        }
+        async fn indexed_of(
+            &self,
+            project: ProjectId,
+            types: &[PointType],
+        ) -> Result<Vec<IndexedPoint>, StoreError> {
+            self.indexed_of
+                .lock()
+                .unwrap()
+                .push(types.iter().map(|t| t.as_str()).collect());
+            self.inner.indexed_of(project, types).await
+        }
+        async fn search(&self, query: &SearchQuery) -> Result<Vec<crate::vector::Hit>, StoreError> {
+            self.inner.search(query).await
+        }
+    }
+
+    /// What moved past `heads`, filed as the job files it (MOD-112 M3 D8).
+    async fn transcripts_since(
+        read: &MemStore,
+        projects: &[ProjectId],
+        heads: &BTreeMap<StepId, i32>,
+        mut changes: IndexChanges,
+    ) -> IndexChanges {
+        changes.add_transcripts(read.index_transcripts(projects, heads).await.unwrap());
+        changes
+    }
+
+    #[tokio::test]
+    async fn sync_changes_indexes_new_events_without_reading_the_index() {
+        let read = MemStore::demo();
+        let store = MemVectorStore::new();
+        let s = scope(vec![ids::PROJECT_HTUI]);
+        Indexer::sync(&read, &s, &store, &Unguarded).await.unwrap();
+        let before = ids_of(&store.points());
+        let heads = read.index_transcript_heads(&s.project_ids).await.unwrap();
+        append(
+            &read,
+            &[
+                text_event(ids::STEP_PLAN, 8, 0, "New agent text about the cursor."),
+                plan_event(ids::STEP_PLAN, 9, 0, "First newer plan"),
+                plan_event(ids::STEP_PLAN, 10, 0, "Second newer plan"),
+            ],
+        )
+        .await;
+        let changes =
+            transcripts_since(&read, &s.project_ids, &heads, IndexChanges::default()).await;
+        assert!(changes.has_work());
+
+        let counting = Counting::over(&store);
+        let guard = CountingGuard::answering(true);
+        let report = Indexer::sync_changes(&read, &s, &changes, &counting, &guard)
+            .await
+            .unwrap();
+        assert_eq!(
+            counting.reads(),
+            0,
+            "a transcript-only change reads no index"
+        );
+        assert_eq!(guard.asked(), 0);
+        assert_eq!(report.points_deleted, 0);
+        assert_eq!(
+            report.points_upserted, 2,
+            "the text and the turn's newest plan: {report:?}"
+        );
+        let after = of_step(&store, ids::STEP_PLAN);
+        assert_eq!(seqs(&after), BTreeSet::from([0, 1, 8, 10]));
+        assert!(
+            before.is_subset(&ids_of(&store.points())),
+            "nothing is deleted"
+        );
+        let plan = after
+            .iter()
+            .find(|p| p.id() == plan_point_id(ids::STEP_PLAN, 0))
+            .unwrap();
+        assert!(plan.text.contains("Second newer plan"));
+    }
+
+    #[tokio::test]
+    async fn sync_changes_reads_rows_without_transcript_points() {
+        let read = MemStore::demo();
+        let store = MemVectorStore::new();
+        let s = scope(vec![ids::PROJECT_HTUI]);
+        Indexer::sync(&read, &s, &store, &Unguarded).await.unwrap();
+        let since = clock(&read).await;
+        edit_body(&read, ids::HTUI_FEAT_1, "an edit read through indexed_of").await;
+        let changes = changes_since(&read, &s.project_ids, since).await;
+
+        let counting = Counting::over(&store);
+        let report = Indexer::sync_changes(&read, &s, &changes, &counting, &Unguarded)
+            .await
+            .unwrap();
+        assert_eq!(report.items_rebuilt, 1);
+        assert_eq!(counting.indexed.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            *counting.indexed_of.lock().unwrap(),
+            vec![BTreeSet::from(["item", "document", "requirement", "note"])]
+        );
+    }
+
+    #[tokio::test]
+    async fn after_sync_changes_a_full_sync_writes_no_note_or_transcript_point() {
+        let read = MemStore::demo();
+        let store = MemVectorStore::new();
+        let both = scope(vec![ids::PROJECT_HTUI, ids::PROJECT_AGY]);
+        Indexer::sync(&read, &both, &store, &Unguarded)
+            .await
+            .unwrap();
+        let since = clock(&read).await;
+        let heads = read
+            .index_transcript_heads(&both.project_ids)
+            .await
+            .unwrap();
+        add_note(&read, ids::HTUI_FEAT_1, "A note between two reconciles.").await;
+        append(
+            &read,
+            &[
+                text_event(ids::STEP_PLAN, 8, 0, "Text between two reconciles."),
+                plan_event(ids::STEP_PLAN, 9, 0, "A newer plan"),
+                text_event(ids::STEP_PLAN, 10, 1, "A new turn's text."),
+                plan_event(ids::STEP_PLAN, 11, 1, "The new turn's plan"),
+            ],
+        )
+        .await;
+        let changes = transcripts_since(
+            &read,
+            &both.project_ids,
+            &heads,
+            changes_since(&read, &both.project_ids, since).await,
+        )
+        .await;
+        let report = Indexer::sync_changes(&read, &both, &changes, &store, &Unguarded)
+            .await
+            .unwrap();
+        assert_eq!(report.points_upserted, 5, "{report:?}");
+
+        let full = Indexer::sync(&read, &both, &store, &Unguarded)
+            .await
+            .unwrap();
+        assert_eq!(full.points_upserted, 0, "{full:?}");
         assert_eq!(full.points_deleted, 0);
     }
 }
