@@ -109,10 +109,18 @@ pub enum Heard {
 /// The connection comes from a pool of its own, of at most one connection, so the store's pool
 /// is never touched: a TUI holds its pool's connections plus this one. A connection quiet for a
 /// probe interval is probed (see [`HINT_PROBE`]).
+///
+/// sqlx's own reconnect is off (`eager_reconnect(false)`): a reconnect inside `try_recv` would run
+/// under the probe interval's timeout, and one cut short there would be finished silently by the
+/// next query on the listener, so no [`Heard::Listening`] would tell the hearer to catch up. A
+/// closed connection is re-established only by [`HintListener::next`], outside that timeout.
 #[derive(Debug)]
 pub struct HintListener {
     listener: PgListener,
     probe: Duration,
+    /// The connection closed and is not re-established yet. While it is `false` the listener
+    /// holds a connection, so neither `try_recv` nor the probe connects on its own.
+    closed: bool,
 }
 
 impl HintListener {
@@ -132,31 +140,42 @@ impl HintListener {
             .acquire_timeout(CONNECT_TIMEOUT)
             .connect_lazy_with((*store.pool().connect_options()).clone());
         let mut listener = PgListener::connect_with(&pool).await.map_err(map_sqlx)?;
+        listener.eager_reconnect(false);
         listener.listen(HINT_CHANNEL).await.map_err(map_sqlx)?;
-        Ok(Self { listener, probe })
+        Ok(Self {
+            listener,
+            probe,
+            closed: false,
+        })
     }
 
     /// Waits for the next hint.
     ///
-    /// A payload that does not parse is logged at `debug` and skipped. A lost connection that
-    /// was re-established, `LISTEN` included, answers [`Heard::Listening`]: hints sent in between
-    /// are lost. After a probe interval with nothing heard it runs `SELECT 1` on the connection
-    /// and waits again once that answers.
+    /// A payload that does not parse is logged at `debug` and skipped. A connection that closed
+    /// is re-established, `LISTEN` included, however long that takes within its bound, and then
+    /// answers [`Heard::Listening`]: hints sent in between are lost. After a probe interval with
+    /// nothing heard it runs `SELECT 1` on the connection and waits again once that answers.
     ///
     /// # Errors
     ///
-    /// When the connection is lost and no new one could be made, the server answers an error, or
-    /// the probe fails or has no answer within [`HINT_PROBE_TIMEOUT`] (or the probe interval, if
+    /// When the connection closed and no new one answered within [`CONNECT_TIMEOUT`] plus
+    /// [`HINT_PROBE_TIMEOUT`] (the next call tries again), the server answers an error, or the
+    /// probe fails or has no answer within [`HINT_PROBE_TIMEOUT`] (or the probe interval, if
     /// shorter): a connection dropped without a FIN is only noticed that way.
     pub async fn next(&mut self) -> Result<Heard> {
         loop {
+            if self.closed {
+                self.reconnect().await?;
+                self.closed = false;
+                return Ok(Heard::Listening);
+            }
             let Ok(received) = tokio::time::timeout(self.probe, self.listener.try_recv()).await
             else {
                 self.probe().await?;
                 continue;
             };
             match received.map_err(map_sqlx)? {
-                None => return Ok(Heard::Listening),
+                None => self.closed = true,
                 Some(notification) => match Hint::parse(notification.payload()) {
                     Some(hint) => return Ok(Heard::Hint(hint)),
                     None => tracing::debug!(
@@ -165,6 +184,19 @@ impl HintListener {
                     ),
                 },
             }
+        }
+    }
+
+    /// Makes a new connection after the old one closed: `SELECT 1` on the listener connects, runs
+    /// `LISTEN` again and then answers, all within [`CONNECT_TIMEOUT`] plus [`HINT_PROBE_TIMEOUT`].
+    async fn reconnect(&mut self) -> Result<()> {
+        let within = CONNECT_TIMEOUT + HINT_PROBE_TIMEOUT;
+        let reconnect = sqlx::query("SELECT 1").execute(&mut self.listener);
+        match tokio::time::timeout(within, reconnect).await {
+            Ok(answered) => answered.map(drop).map_err(map_sqlx),
+            Err(_) => Err(StoreError::Unreachable(format!(
+                "the listening connection closed and no new one answered within {within:?}"
+            ))),
         }
     }
 

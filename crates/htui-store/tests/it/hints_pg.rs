@@ -5,7 +5,8 @@
 //! for another box: raw SQL over `db.pool`, or a second `PgStore` registered as the fixture box.
 //! Every wait is bounded by a real-time deadline; "no hint" is the absence of one for [`QUIET`].
 //! The probe cases (R1a) listen with a [`PROBE`] interval far below the production 30 s, and the
-//! one that loses its connection does so through a [`Relay`] that goes quiet without a FIN.
+//! one that loses its connection does so through a [`Relay`] that goes quiet without a FIN, or
+//! closes it and answers the reconnect only after the probe interval.
 #![cfg(feature = "test-support")]
 
 use htui_store::testkit as common;
@@ -15,7 +16,7 @@ use std::net::{Shutdown, TcpListener, TcpStream};
 use std::str::FromStr as _;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use htui_core::fixtures::ids;
@@ -512,14 +513,64 @@ async fn a_connection_gone_quiet_is_probed_lost_and_listened_again() {
     db.drop_db().await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_closed_connection_reconnected_past_the_probe_says_listening() {
+    let Some(db) = common::demo_db().await else {
+        return;
+    };
+    let upstream = PgConnectOptions::from_str(&db.url).expect("the test DSN parses");
+    if upstream.get_socket().is_some() {
+        println!("skipped: the test DSN is a Unix socket, which the relay cannot carry");
+        db.drop_db().await;
+        return;
+    }
+    let relay = Relay::start(upstream.get_host().to_owned(), upstream.get_port());
+    let relayed = upstream.host("127.0.0.1").port(relay.port).to_url_lossy();
+    let identity = Identity {
+        box_id: ids::BOX,
+        hostname: "DESKTOP-HTUI".to_owned(),
+    };
+    let store = PgStore::lazy(relayed.as_str(), &identity, htui_store::pg::CONNECT_TIMEOUT)
+        .expect("a store over the relay");
+    let run = ids::RUN_3;
+    let item = item_of(&db.pool, run).await;
+    // The reconnect is answered 1.5 s after the close, past this 1 s probe interval but within
+    // one probe's own time after it: a reconnect cut short by the probe interval and finished by
+    // the probe would be silent.
+    let mut listener = HintListener::connect(&store, Duration::from_secs(1))
+        .await
+        .expect("listen over the relay");
+    exec(&db.pool, "UPDATE run SET failure = 'x' WHERE id = $1", run).await;
+    assert_eq!(hint(&mut listener).await, Hint::Rows { item, run });
+
+    let (first, ()) = tokio::join!(heard(&mut listener), async {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        relay.close_and_hold(Duration::from_millis(1500));
+        tokio::time::sleep(Duration::from_millis(2500)).await;
+        exec(&db.pool, "UPDATE run SET failure = 'y' WHERE id = $1", run).await;
+    });
+    assert_eq!(
+        first,
+        Heard::Listening,
+        "a closed connection, however slow its reconnect, says so before the next hint"
+    );
+    assert_eq!(hint(&mut listener).await, Hint::Rows { item, run });
+
+    drop(listener);
+    drop(relay);
+    db.drop_db().await;
+}
+
 /// A TCP relay to Postgres that can go quiet the way a dropped NAT mapping or a sleeping laptop
 /// does: after [`Relay::go_quiet`] the connections it carries forward no byte in either
 /// direction, and it sends no FIN or RST and keeps their sockets open. A connection made after
-/// that is relayed as before. Dropping it shuts every socket.
+/// that is relayed as before. After [`Relay::close_and_hold`] they close (a FIN each way) and a new
+/// connection is relayed only once the hold has passed. Dropping it shuts every socket.
 struct Relay {
     port: u16,
     links: Arc<Mutex<Vec<Link>>>,
     stop: Arc<AtomicBool>,
+    hold: Arc<Mutex<Option<Instant>>>,
 }
 
 /// One relayed connection: its two sockets and whether it went quiet.
@@ -536,14 +587,20 @@ impl Relay {
             port: listener.local_addr().expect("the relay's address").port(),
             links: Arc::default(),
             stop: Arc::default(),
+            hold: Arc::default(),
         };
         let (links, stop) = (Arc::clone(&relay.links), Arc::clone(&relay.stop));
+        let hold = Arc::clone(&relay.hold);
         std::thread::spawn(move || {
             for client in listener.incoming() {
                 if stop.load(Ordering::SeqCst) {
                     return;
                 }
                 let Ok(client) = client else { continue };
+                let until = *hold.lock().unwrap();
+                if let Some(until) = until {
+                    std::thread::sleep(until.saturating_duration_since(Instant::now()));
+                }
                 let Ok(server) = TcpStream::connect((host.as_str(), port)) else {
                     continue;
                 };
@@ -566,6 +623,17 @@ impl Relay {
     fn go_quiet(&self) {
         for link in self.links.lock().unwrap().iter() {
             link.quiet.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// Every connection carried so far closes both ways, and a connection made in the next
+    /// `hold` reaches Postgres only once it has passed.
+    fn close_and_hold(&self, hold: Duration) {
+        *self.hold.lock().unwrap() = Some(Instant::now() + hold);
+        for link in self.links.lock().unwrap().iter() {
+            for socket in &link.sockets {
+                let _ = socket.shutdown(Shutdown::Both);
+            }
         }
     }
 }
