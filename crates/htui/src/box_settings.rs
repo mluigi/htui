@@ -104,7 +104,7 @@ pub fn tree_order(boxes: Vec<BoxRecord>) -> Vec<BoxRecord> {
 }
 
 /// Serves `Boxes`, `EditBox`, `SetProbeSpec` and `SetBoxLogLevel` (D45, D46; MOD-51 D4; MOD-122
-/// M2 F9).
+/// M2 F9), and the Runs pane's `RunOnChoices` (MOD-43 M1 P11).
 /// `Err(Unreachable(DATABASE_UNREACHABLE))` offline (the writer is `None`), for the read too.
 /// `EditBox` answers `Boxes` on `Applied`, `BoxesStale` on `Stale`, and `BoxesStale` on
 /// `NotFound { entity: "box" }` too, so a box that vanished under an open editor reaches the
@@ -112,12 +112,13 @@ pub fn tree_order(boxes: Vec<BoxRecord>) -> Vec<BoxRecord> {
 /// `BoxesStale` on `Stale` (the row gone included); an overlay `spec::check` refuses is
 /// `Err(Constraint("{SPEC_REFUSED}: {fault}"))` before the store is reached (MOD-51 D3).
 /// `SetBoxLogLevel` answers `Boxes` when the level was written and `BoxesStale` when the box is
-/// gone (no box of mine), `EditBox`'s `NotFound` rule.
+/// gone (no box of mine), `EditBox`'s `NotFound` rule. `RunOnChoices` answers
+/// `WriteStore::box_choices` for its item, with this box's id beside it.
 ///
 /// # Errors
 /// Whatever the seam reports (a `Constraint` becomes `Failed` with the store's tag, executor or
 /// overlay sentence), the checker's refusal above, plus
-/// `Unreachable` offline and `Backend` for a request that is not one of the four.
+/// `Unreachable` offline and `Backend` for a request that is not one of the five.
 pub async fn serve(backend: &Backend, request: &StoreRequest) -> Result<StoreReply> {
     let writer = backend
         .writer()
@@ -181,7 +182,12 @@ pub async fn serve(backend: &Backend, request: &StoreRequest) -> Result<StoreRep
                 StoreReply::BoxesStale(fresh)
             })
         }
-        // `try_serve` routes exactly this module's four variants here, so the last arm is
+        StoreRequest::RunOnChoices { item } => Ok(StoreReply::RunOnChoices {
+            item: *item,
+            this_box: backend.box_info().await?.map(|info| info.box_id),
+            choices: Box::new(writer.box_choices(*item).await?),
+        }),
+        // `try_serve` routes exactly this module's five variants here, so the last arm is
         // unreachable from the shell; a caller that reached it anyway is better told which request
         // it sent than killed.
         other => Err(StoreError::Backend(format!(
@@ -204,9 +210,61 @@ pub const READ_NAME: &str = REQUEST_NAMES[0];
 #[cfg(test)]
 mod tests {
     use chrono::{DateTime, Utc};
+    use htui_core::fixtures::ids;
     use htui_core::model::{BoxKind, BoxRow, OsFamily, UserId};
+    use htui_core::store::MemStore;
+    use htui_store::{CacheStore, PgStore};
 
     use super::*;
+
+    /// MOD-43 M1 P11: the run-on picker's read is gated on the writer, as `Boxes` is: offline it
+    /// is refused with MOD-25's sentence and never reaches the mirror.
+    #[tokio::test]
+    async fn the_picker_is_unreachable_offline() {
+        let root = tempfile::tempdir().expect("a throwaway config root");
+        let cache = CacheStore::open(root.path(), "run-on-offline", PgStore::schema_version())
+            .await
+            .expect("a fresh mirror");
+        let backend = Backend::Offline {
+            cache,
+            since: Some(Utc::now()),
+        };
+        let request = StoreRequest::RunOnChoices {
+            item: ids::HTUI_FEAT_1,
+        };
+        match serve(&backend, &request).await {
+            Err(StoreError::Unreachable(message)) => {
+                assert_eq!(message, DATABASE_UNREACHABLE);
+            }
+            other => panic!("offline, the picker is unreachable: {other:?}"),
+        }
+    }
+
+    /// MOD-43 M1 P11: online, the read answers `box_choices` for the item, this box named.
+    #[tokio::test]
+    async fn the_picker_reads_the_items_box_choices() {
+        let store = MemStore::demo();
+        let want = store
+            .box_choices(ids::HTUI_FEAT_1)
+            .await
+            .expect("the demo item");
+        let backend = Backend::memory(store);
+        let request = StoreRequest::RunOnChoices {
+            item: ids::HTUI_FEAT_1,
+        };
+        match serve(&backend, &request).await {
+            Ok(StoreReply::RunOnChoices {
+                item,
+                this_box,
+                choices,
+            }) => {
+                assert_eq!(item, ids::HTUI_FEAT_1);
+                assert_eq!(this_box, Some(ids::BOX));
+                assert_eq!(choices.boxes, want.boxes);
+            }
+            other => panic!("the choices: {other:?}"),
+        }
+    }
 
     /// A box called `hostname`, a child of `parent` when there is one.
     fn record(hostname: &str, parent: Option<BoxId>) -> BoxRecord {

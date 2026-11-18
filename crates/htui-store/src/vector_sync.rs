@@ -742,8 +742,8 @@ mod tests {
         MemoryEntryId, MemoryRevision, MemoryState, NewDocument, NewItem, NewOwnerDocument, Note,
         ProjectChanges, PromptScope, RequirementArea, RequirementPatch, RequirementRevision,
         RequirementSpec, RequirementState, Resolution, ResolvedInput, Run, RunId, RunPlan, RunStep,
-        RunStepCommit, RunStepTree, RunSummary, SessionEvent, Status, StepId, ToolCallCount,
-        UpstreamEntry, WaitingCandidate, WorkspaceId,
+        RunStepCommit, RunStepTree, RunSummary, SessionEvent, Status, StepId, StepTail,
+        ToolCallCount, UpstreamEntry, WaitingCandidate, WorkspaceId,
     };
     use htui_core::store::{IndexChangesStore, MemStore, Result as StoreResult, WriteStore};
     use std::sync::Mutex;
@@ -1630,6 +1630,9 @@ mod tests {
         }
         async fn step_events(&self, step: StepId) -> StoreResult<Option<Vec<SessionEvent>>> {
             self.inner.step_events(step).await
+        }
+        async fn step_tail(&self, step: StepId, from: i32) -> StoreResult<Option<StepTail>> {
+            self.inner.step_tail(step, from).await
         }
         async fn document(&self, id: DocumentId) -> StoreResult<Option<Document>> {
             self.inner.document(id).await

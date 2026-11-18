@@ -34,7 +34,9 @@ use crate::secret;
 pub const RECONNECT: Duration = Duration::from_secs(30);
 
 /// How often the store worker stamps this box's `last_seen_at` while it is online (MOD-40 plan
-/// D7): [`PgStore::touch_box`] on its own task, first one period after the loop starts.
+/// D7), and `executor_seen_at` when the TUI is the box's executor (MOD-43 M3 P3):
+/// [`PgStore::touch_box`] on its own task, first at once when the loop starts, so a TUI opened on
+/// a `tui` box after a long gap does not read its own queued runs as "no worker" for a period.
 pub const BOX_HEARTBEAT: Duration = Duration::from_secs(60);
 
 /// The cache directory name used when there is no DSN to fingerprint.
@@ -280,6 +282,10 @@ pub struct Started {
     /// What [`apply_dsn`] needs (D20). `None` from [`Started::detached`] and therefore under
     /// `--demo`, which is what makes `SetDsn` refuse there.
     pub connect: Option<ConnectContext>,
+    /// Whether the store worker keeps a [`crate::hints::listen`] task while it is online (MOD-43
+    /// M2): `true` from [`start`], `false` from [`Started::detached`], so `--demo` and the tests
+    /// over a fixed backend open no `LISTEN` connection unless they ask for one.
+    pub hints: bool,
 }
 
 impl core::fmt::Debug for Started {
@@ -290,6 +296,7 @@ impl core::fmt::Debug for Started {
             .field("box_heartbeat", &self.box_heartbeat)
             .field("reconnect", &self.reconnect.is_some())
             .field("connect", &self.connect)
+            .field("hints", &self.hints)
             .finish_non_exhaustive()
     }
 }
@@ -313,6 +320,7 @@ impl Started {
             box_heartbeat: BOX_HEARTBEAT,
             reconnect: None,
             connect: None,
+            hints: false,
         }
     }
 }
@@ -432,6 +440,7 @@ pub async fn start(opts: StartOptions) -> Result<Started> {
             offline: opts.offline,
             registered,
         }),
+        hints: true,
     })
 }
 
@@ -697,12 +706,26 @@ mod tests {
         );
         assert!(started.reconnect.is_none(), "no ticker with --offline");
         assert!(
+            started.hints,
+            "a started worker keeps a hint listener whenever it is online"
+        );
+        assert!(
             root.path().join("box.toml").exists(),
             "the identity is minted under the throwaway root, not %APPDATA%"
         );
         if let Some(cache) = started.backend.cache() {
             cache.close().await;
         }
+    }
+
+    #[tokio::test]
+    async fn a_detached_backend_keeps_no_hint_listener() {
+        let started = super::Started::detached(Backend::Memory(htui_core::store::MemStore::new()));
+        assert!(
+            !started.hints,
+            "--demo and the fixed-backend tests open no LISTEN"
+        );
+        assert!(format!("{started:?}").contains("hints: false"));
     }
 
     #[test]

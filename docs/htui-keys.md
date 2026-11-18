@@ -286,28 +286,29 @@ queue        = ["Q"]      # queue / dequeue
 pause_queue  = ["P"]      # pause / resume queue
 
 [backlog.runs]
-next_step   = ["J"]       # next step
-prev_step   = ["K"]       # previous step
-approve     = ["a"]       # approve
-reject      = ["x"]       # reject
-retry       = ["r"]       # retry step
-promote     = ["p"]       # promote to chat
-select      = ["s"]       # select winner
-accept      = ["A"]       # accept output
-open        = ["o"]       # open output
-cancel_run  = ["c"]       # cancel run
-cleanup     = ["T"]       # retry cleanup
-unblock     = ["u"]       # unblock
-collect     = ["b"]       # collect branch
-start_run   = ["R"]       # start run
-close_out   = ["C"]       # close out
-follow_up   = ["i"]       # follow up
-toggle_view = ["v"]       # list / flow
-zoom_in     = ["+"]       # zoom in
-zoom_out    = ["-"]       # zoom out
-zoom_fit    = ["="]       # fit the run
-scroll_down = ["J", "j"]  # scroll down
-scroll_up   = ["K", "k"]  # scroll up
+next_step    = ["J"]       # next step
+prev_step    = ["K"]       # previous step
+approve      = ["a"]       # approve
+reject       = ["x"]       # reject
+retry        = ["r"]       # retry step
+promote      = ["p"]       # promote to chat
+select       = ["s"]       # select winner
+accept       = ["A"]       # accept output
+open         = ["o"]       # open output
+cancel_run   = ["c"]       # cancel run
+cleanup      = ["T"]       # retry cleanup
+unblock      = ["u"]       # unblock
+collect      = ["b"]       # collect branch
+start_run    = ["R"]       # start run
+start_run_on = ["O"]       # run on box
+close_out    = ["C"]       # close out
+follow_up    = ["i"]       # follow up
+toggle_view  = ["v"]       # list / flow
+zoom_in      = ["+"]       # zoom in
+zoom_out     = ["-"]       # zoom out
+zoom_fit     = ["="]       # fit the run
+scroll_down  = ["J", "j"]  # scroll down
+scroll_up    = ["K", "k"]  # scroll up
 
 [backlog.graph]
 next_row  = ["J"]      # next row

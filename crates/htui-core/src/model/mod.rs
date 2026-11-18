@@ -97,6 +97,7 @@ pub mod item_spec;
 pub mod key;
 pub mod kind;
 pub mod link;
+pub mod liveness;
 pub mod mcp;
 pub mod memory;
 pub mod note;
@@ -127,9 +128,10 @@ pub use activity::{
 };
 pub use agent::{Agent, AgentBox, AgentSummary, Billing, Transport};
 pub use box_::{
-    BOX_PROBE_SPEC_KEY, BoxEdit, BoxInfo, BoxKind, BoxProbe, BoxProfile, BoxRecord, BoxRow,
-    BoxSettings, BoxTool, DECLARED_TAG_MAX, DEFAULT_MAX_CONCURRENT_ITEMS, Executor, OsFamily,
-    ProbedTool, canonical_declared_tags, declared_tags_from_text, is_declared_tag,
+    BOX_PROBE_SPEC_KEY, BoxChoice, BoxChoices, BoxEdit, BoxInfo, BoxKind, BoxProbe, BoxProfile,
+    BoxRecord, BoxRow, BoxSettings, BoxTool, DECLARED_TAG_MAX, DEFAULT_MAX_CONCURRENT_ITEMS,
+    Executor, OsFamily, ProbedTool, canonical_declared_tags, declared_tags_from_text,
+    is_declared_tag,
 };
 pub use collect::{
     COLLECT_CONFIRM_PATHS, CollectConsent, CollectSettle, CollectState, NewRunCollect,
@@ -149,7 +151,7 @@ pub use env_preset::{
     EnvPresetPatch, NewEnvPreset, env_preset_patch_refusal, invalid_env_preset_name,
     new_env_preset_refusal, resolve_env_presets, validate_env_preset_name,
 };
-pub use event::{EventKind, EventRole, SessionEvent};
+pub use event::{EventKind, EventRole, SessionEvent, StepTail};
 pub use hand_written::HandWrittenError;
 pub use hierarchy::{
     NewProject, NewRepo, NewWorkspace, PROJECTS_DIR, Project, ProjectPatch, ProjectRef,
@@ -185,6 +187,11 @@ pub use link::{
     ArtifactLinkKind, DocumentLink, DocumentRef, ItemArtifactLink, ItemLink, LinkEdge, LinkGraph,
     LinkKind, LinkNode, LinkedDocument, ProposeDocumentLink, UpstreamEntry, WithdrawDocumentLink,
 };
+pub use liveness::{
+    DEFAULT_NO_WORKER_SECONDS, DEFAULT_QUIET_SECONDS, Labels, LiveView, Liveness, LivenessRead,
+    LivenessWindows, RunEvidence, RunLiveness, Since, StepEvidence, WaitBox, Why, deadline_of,
+    labels, run_liveness, step_liveness, tool_of,
+};
 pub use mcp::{
     BoundMcp, EnvValue, McpCandidate, McpServer, McpServerPatch, McpTransport, NewMcpServer,
     SERVER_NAME, invalid_mcp_name, mcp_server_patch_refusal, new_mcp_server_refusal, resolve_mcp,
@@ -201,7 +208,8 @@ pub use memory::{
 };
 pub use note::{NewNote, Note};
 pub use overlap::{
-    Claim, OverlapRule, RepoScope, RunScope, missing_tags_failure, overlaps, scope_of,
+    Claim, OverlapRule, RepoScope, RunScope, missing_tags_failure, missing_tags_in, overlaps,
+    scope_of,
 };
 pub use persona::{
     NewPersona, Persona, PersonaAnswer, PersonaDefault, PersonaFile, PersonaFileError,
@@ -269,8 +277,8 @@ pub use stop::{
 pub use target::{
     AttachedBox, DEFAULT_TARGET_KEY, DefaultTarget, NewChildBox, NewTarget, RUNNABLE_KINDS,
     ResolvedTarget, Target, TargetBinding, TargetEdit, TargetKind, TargetLevels, TargetRefusal,
-    TargetSource, TargetStatus, default_target_in, driver_of, locator_refusal, resolve_target,
-    run_start_refusal, runs_on, target_name_refusal,
+    TargetSource, TargetStatus, box_target_names, default_target_in, driver_of, locator_refusal,
+    resolve_target, run_start_refusal, runs_on, target_name_refusal,
 };
 pub use usage::UsageTotals;
 pub use user::{AppUser, CapabilityTag};

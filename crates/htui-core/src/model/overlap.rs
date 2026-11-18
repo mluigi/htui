@@ -13,6 +13,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::model::box_::is_declared_tag;
 use crate::model::{RepoId, RunId, WorkspaceId};
 
 /// Plan D79: `GraphSnapshot.scope`, the scope a run was resolved to at `StartRun`. Keys equal
@@ -199,7 +200,22 @@ impl fmt::Display for Claim {
 /// sentences live in `store::traits`).
 #[must_use]
 pub fn missing_tags_failure(missing: &[String]) -> String {
-    format!("missing tags: {}", missing.join(", "))
+    format!("{MISSING_TAGS_LEAD}{}", missing.join(", "))
+}
+
+/// The words [`missing_tags_failure`] starts with.
+const MISSING_TAGS_LEAD: &str = "missing tags: ";
+
+/// The inverse of [`missing_tags_failure`] (MOD-43 M1, P5): the tags after the last
+/// `missing tags: ` in `sentence`, split on `", "`, or `None` when the sentence holds no such
+/// part or any token is not a [`is_declared_tag`] tag. It reads the engine's
+/// `item … : missing tags: a, b` back into its tags.
+#[must_use]
+pub fn missing_tags_in(sentence: &str) -> Option<Vec<String>> {
+    let (_, tail) = sentence.rsplit_once(MISSING_TAGS_LEAD)?;
+    tail.split(", ")
+        .map(|tag| is_declared_tag(tag).then(|| tag.to_owned()))
+        .collect()
 }
 
 #[cfg(test)]
@@ -435,6 +451,43 @@ mod tests {
             missing_tags_failure(&["vulkan".into(), "docker".into()]),
             "missing tags: vulkan, docker"
         );
+    }
+
+    /// MOD-43 M1 (P5): the inverse of [`missing_tags_failure`], read back from the engine's
+    /// `item … : missing tags: a, b`; anything else, or a token that is not a tag, is `None`.
+    #[test]
+    fn missing_tags_in_reads_back_missing_tags_failure() {
+        let tags: Vec<String> = vec!["docker".into(), "vulkan".into()];
+        assert_eq!(
+            missing_tags_in(&missing_tags_failure(&tags)),
+            Some(tags.clone())
+        );
+        let item = "00000000-0000-4000-8000-000000000001";
+        assert_eq!(
+            missing_tags_in(&format!("item {item}: {}", missing_tags_failure(&tags))),
+            Some(tags)
+        );
+        assert_eq!(
+            missing_tags_in("item x: missing tags: gpu"),
+            Some(vec!["gpu".to_owned()])
+        );
+        // The last `missing tags: ` is the one read.
+        assert_eq!(
+            missing_tags_in("missing tags: a: missing tags: b"),
+            Some(vec!["b".to_owned()])
+        );
+        for other in [
+            "",
+            "claim refused: box full (2 of 2 running)",
+            "target rust is retired; choose another target or inherit",
+            "missing tags: ",
+            "missing tags: GPU",
+            "missing tags: gpu, ",
+            "missing tags: gpu,vulkan",
+            "missing tags: gpu; chosen by its project",
+        ] {
+            assert_eq!(missing_tags_in(other), None, "{other:?}");
+        }
     }
 
     #[test]

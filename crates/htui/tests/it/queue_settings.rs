@@ -98,7 +98,7 @@ fn app_token(snapshot: &QueueSettingsSnapshot, key: QueueSetting) -> QueueToken 
         .app
         .iter()
         .find(|entry| entry.key == key)
-        .expect("the snapshot carries all three app keys")
+        .expect("the snapshot carries every app key")
         .token
 }
 
@@ -156,11 +156,11 @@ fn queue_settings_names_are_stable() {
     assert_eq!(unique.len(), REQUEST_NAMES.len(), "three distinct names");
 }
 
-/// The shape of one read (D8): the three `app_setting` keys in `APP_KEYS` order, all unset on a
+/// The shape of one read (D8): every `app_setting` key in `APP_KEYS` order, all unset on a
 /// fresh `MemStore`; the scope's one project with neither cap; and this box with its seeded
 /// `max_concurrent_items` of 2, which is also what it admits.
 #[tokio::test]
-async fn the_demo_snapshot_has_three_app_keys_each_scope_project_and_this_box() {
+async fn the_demo_snapshot_has_every_app_key_each_scope_project_and_this_box() {
     let snapshot = demo_settings(&demo()).await;
 
     let keys: Vec<QueueSetting> = snapshot.app.iter().map(|entry| entry.key).collect();
@@ -438,8 +438,12 @@ mod row {
     pub const APP_LIMIT: usize = 5;
     /// `window`.
     pub const WINDOW: usize = 6;
+    /// `quiet after` (MOD-43 M3 P5).
+    pub const QUIET: usize = 7;
+    /// `no worker after` (MOD-43 M3 P5).
+    pub const NO_WORKER: usize = 8;
     /// This box's `max concurrent`.
-    pub const BOX_LIMIT: usize = 8;
+    pub const BOX_LIMIT: usize = 10;
 }
 
 /// A bench and a section with `snapshot` already delivered as a read's reply.
@@ -555,7 +559,7 @@ fn line_of<'a>(frame: &'a str, label: &str, nth: usize) -> &'a str {
 
 /// D8's three groups, each with its effective value: the project's caps unbounded, the app
 /// default of `max_concurrent_items` shown as the default it falls back to, the window flagged as
-/// stored-only, and the demo box's own limit of 2.
+/// stored-only, the two liveness windows at their defaults, and the demo box's own limit of 2.
 #[tokio::test]
 async fn the_section_renders_three_groups_with_effective_values() {
     let snapshot = bench_settings(&demo()).await;
@@ -582,6 +586,15 @@ async fn the_section_renders_three_groups_with_effective_values() {
     );
     assert!(
         line_of(&frame, "max concurrent", 1).ends_with(" 2"),
+        "{frame}"
+    );
+    // MOD-43 M3 P5: the two liveness windows read their defaults.
+    assert!(
+        line_of(&frame, "quiet after", 0).contains("120 s (default)"),
+        "{frame}"
+    );
+    assert!(
+        line_of(&frame, "no worker after", 0).contains("150 s (default)"),
         "{frame}"
     );
     assert!(frame.contains(UNKNOWN_COST), "{frame}");
@@ -785,6 +798,56 @@ async fn the_window_row_says_stored_not_enforced() {
     let row = line_of(&frame, "window", 0);
     assert!(row.contains("22:00-06:00"), "{row}");
     assert!(row.contains("stored, not enforced"), "{row}");
+}
+
+/// MOD-43 M3 P5: the two liveness windows are whole seconds. A value inside the bounds is stored
+/// as the integer and shown back as `<n> s`; one outside them is refused with the validator's
+/// sentence and writes nothing; text that is not a whole number gets the parser's.
+#[tokio::test]
+async fn the_liveness_windows_take_whole_seconds() {
+    let backend = demo();
+    let unset = bench_settings(&backend).await;
+
+    let (bench, mut section) = bench_from(&unset).await;
+    edit(&bench, &mut section, row::QUIET, "300");
+    bench.key(&mut section, "enter");
+    let request = only_request(&bench);
+    let StoreRequest::SetQueueSetting { key, value, .. } = &request else {
+        panic!("expected a set: {request:?}");
+    };
+    assert_eq!(*key, QueueSetting::LivenessQuietSeconds);
+    assert_eq!(*value, json!(300));
+    bench.reply(&mut section, &serve(&backend, &request).await);
+    let frame = bench.render_section(&section, 100);
+    assert!(
+        line_of(&frame, "quiet after", 0).contains("300 s"),
+        "{frame}"
+    );
+    assert!(
+        line_of(&frame, "no worker after", 0).contains("150 s (default)"),
+        "{frame}"
+    );
+
+    let (bench, mut section) = bench_from(&unset).await;
+    edit(&bench, &mut section, row::NO_WORKER, "60");
+    bench.key(&mut section, "enter");
+    assert!(bench.drained().is_empty(), "a refused value asks nothing");
+    let sentence = QueueSetting::LivenessNoWorkerSeconds
+        .validate(&json!(60))
+        .expect_err("below the floor");
+    assert_eq!(
+        sentence,
+        "liveness_no_worker_seconds must be a whole number of seconds from 90 to 86400, got 60"
+    );
+    let frame = bench.render_section(&section, 100);
+    assert!(frame.contains(&sentence), "{frame}");
+
+    let (bench, mut section) = bench_from(&unset).await;
+    edit(&bench, &mut section, row::NO_WORKER, "2m");
+    bench.key(&mut section, "enter");
+    assert!(bench.drained().is_empty(), "a refused value asks nothing");
+    let frame = bench.render_section(&section, 100);
+    assert!(frame.contains("type a whole number"), "{frame}");
 }
 
 /// Offline the read is refused with the sentence every orchestration request gets off the server,
@@ -1148,7 +1211,7 @@ async fn the_section_reports_its_scroll() {
     let _ = bench.render_section(&section, 100);
     let span = section.scroll().expect("the rows scroll");
     assert_eq!(span.offset, 0);
-    assert_eq!(span.total, row::BOX_LIMIT + 1, "nine rows");
+    assert_eq!(span.total, row::BOX_LIMIT + 1, "eleven rows");
     let rows = span.rows.expect("the rect the rows were drawn into");
     assert_eq!(
         (rows.y, rows.height),

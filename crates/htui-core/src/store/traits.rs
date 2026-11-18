@@ -91,10 +91,10 @@ use crate::model::{
     ResolvedInput, Run, RunCommand, RunCommandId, RunCommandStatus, RunId, RunMemoryWrite, RunPlan,
     RunStatus, RunStep, RunStepCommit, RunStepTree, RunSummary, Scope, SessionEvent, SettleOutcome,
     Skill, SkillId, SkillPatch, SkillVersion, Status, StepGraph, StepGraphId, StepGraphPatch,
-    StepGraphPhase, StepId, StepOpening, StepOutcome, StepPermission, StepStatus, StopMode,
-    SuspectReason, ToolCallCount, UpstreamEntry, UserId, WaitingCandidate, WaitingPermission,
-    Workspace, WorkspaceBoxPath, WorkspaceId, WorkspacePatch, WorkspaceProject, WorkspaceRunCounts,
-    WorkspaceStop,
+    StepGraphPhase, StepId, StepOpening, StepOutcome, StepPermission, StepStatus, StepTail,
+    StopMode, SuspectReason, ToolCallCount, UpstreamEntry, UserId, WaitingCandidate,
+    WaitingPermission, Workspace, WorkspaceBoxPath, WorkspaceId, WorkspacePatch, WorkspaceProject,
+    WorkspaceRunCounts, WorkspaceStop,
 };
 use crate::model::{CollectConsent, CollectSettle, NewRunCollect, RequestCollect, RunCollect};
 use crate::model::{EdgeId, EdgeKind, GraphBody, GraphScope, PhasePart, Split, StepGraphEdge};
@@ -146,6 +146,14 @@ pub trait ReadStore: Send + Sync {
     async fn runs(&self, id: ItemId) -> Result<Vec<RunSummary>>;
     /// The replay log of one step.
     async fn step_events(&self, step: StepId) -> Result<Option<Vec<SessionEvent>>>; // None = not cached
+    /// The step's run and status with its log's rows from `seq` `from` on, in `seq` order
+    /// (MOD-43 M2 P3); a negative `from` reads as 0, and the rows may be empty.
+    ///
+    /// `None` means this backend has no `run_step` row for `step`, which is not what
+    /// [`step_events`](ReadStore::step_events)' `None` ("no event rows") says: a follower needs
+    /// the status of a step that has not logged yet. The status and the rows come from one
+    /// snapshot, so a terminal status never comes with rows read before the last flush.
+    async fn step_tail(&self, step: StepId, from: i32) -> Result<Option<StepTail>>;
 
     /// One document **with its body**, or `None` when no row has that id (`docs/ANA-5.md` §8).
     ///
@@ -3510,6 +3518,56 @@ pub trait WriteStore: ReadStore {
     /// # Errors
     /// The refusals above, and the backend's own failures.
     async fn delete_target(&self, id: crate::model::TargetId) -> Result<()>;
+
+    // ---- MOD-43 M1: send a run to another box (P2, P4) ------------------------------------------
+
+    /// The `local` target bound to machine `box_id`, created on first ask (MOD-43 M1, P2): a
+    /// worktree on that box, driven by that box's own executor (D1). Decided in this order:
+    ///
+    /// 1. a box that does not exist or is not this user's is `NotFound { entity: "box" }`;
+    /// 2. a container is [`box_target_refused`];
+    /// 3. a stored `local` row bound to the box is answered as it is: a later ask, even after the
+    ///    hostname changed, never rewrites its name.
+    ///
+    /// Else the row is created with both stamps equal, named the box's hostname cut to 64
+    /// characters, or, when another target holds that name, the hostname cut to 53 followed by
+    /// ` (<the first 8 hex of the box id>)`. Postgres reads the box `FOR NO KEY UPDATE`, then
+    /// inserts `ON CONFLICT (box_id) WHERE kind = 'local' DO NOTHING` and reads the row back, in
+    /// one transaction, so two first asks race to one row. The row is `local`, so
+    /// [`edit_target`](Self::edit_target), [`retire_target`](Self::retire_target) and
+    /// [`delete_target`](Self::delete_target) refuse it as [`target_built_in`].
+    ///
+    /// # Errors
+    /// The refusals above, and the backend's own failures.
+    async fn box_target(&self, box_id: BoxId) -> Result<crate::model::Target>;
+
+    /// The machines a run of `item` can be sent to (MOD-43 M1, P4): this user's machine boxes,
+    /// containers left out, by hostname bytes then id, each with its
+    /// [`Executor::of`](crate::model::Executor::of), `last_seen_at` and the item's
+    /// `required_tags` it has neither probed nor declared (`missing_tags`' rule). `at` is the
+    /// database clock (`MemStore`'s own), so an age never reads this box's clock.
+    ///
+    /// # Errors
+    /// `NotFound { entity: "item" }` for an unknown item, and the backend's own failures.
+    async fn box_choices(&self, item: ItemId) -> Result<crate::model::BoxChoices>;
+
+    /// The liveness evidence of `item`'s `queued` and `running` runs (MOD-43 M3, P4), one read:
+    /// each run in `(queued_at, id)` order with its lease (held, expiry) and the box it waits for
+    /// or runs on (`COALESCE(executing_box_id, target_box_id)`: hostname,
+    /// [`Executor::of`](crate::model::Executor::of) its settings, `executor_seen_at`); a
+    /// `running` run's `running` steps in `(position, attempt, fanout_index)` order, each with
+    /// `started_at`, the newest stored stamp among its 64 highest `seq`s, the snapshot's phase
+    /// deadline ([`deadline_of`](crate::model::deadline_of): anything but a whole number in
+    /// `u32` is `None`, never an error) and whether it was promoted; and the two
+    /// [`LivenessWindows`](crate::model::LivenessWindows) from their `app_setting` rows. `at` is
+    /// the database clock read after the rows (`MemStore`'s own), so no stamp the read shows is
+    /// later and no age reads this box's clock.
+    ///
+    /// A display read: an unknown item answers `runs: []`, never `NotFound`.
+    ///
+    /// # Errors
+    /// The backend's own failures.
+    async fn liveness(&self, item: ItemId) -> Result<crate::model::LivenessRead>;
 }
 
 /// The `run_step.status` a terminal [`RunStatus`] closes a chat step with, or `None` when the
@@ -5157,6 +5215,13 @@ pub fn target_name_refused(name: &str) -> String {
         "target.name is 1-64 characters with no control character and no leading or trailing \
          space; {name:?} is not"
     )
+}
+
+/// MOD-43 M1 P2: [`WriteStore::box_target`] asked for a container. Only a machine runs a
+/// `local` target.
+#[must_use]
+pub fn box_target_refused(hostname: &str) -> String {
+    format!("box {hostname} is a container; only a machine runs a local target")
 }
 
 /// MOD-130 M1 P9 (blueprint B6): a locator that is not an object or looks like it holds a

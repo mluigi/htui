@@ -4,6 +4,7 @@
 use std::future::Future;
 use std::time::Duration;
 
+use htui_core::model::Executor;
 use htui_store::PgStore;
 use tokio::task::JoinHandle;
 use tokio::time::MissedTickBehavior;
@@ -25,7 +26,8 @@ pub const WALK_GRACE: Duration = Duration::from_secs(2);
 pub struct WorkerConfig {
     /// Sweep and claim scan.
     pub poll: Duration,
-    /// `box.last_seen_at`; the first beat is at start.
+    /// `box.last_seen_at` and, on a `worker` box, `box.executor_seen_at`; the first beat is at
+    /// start.
     pub box_beat: Duration,
     /// Walk grace on shutdown.
     pub grace: Duration,
@@ -91,11 +93,13 @@ async fn in_flight(beat: &mut Option<JoinHandle<()>>) {
     }
 }
 
-/// One box heartbeat (MOD-40 plan D7), whatever the box's executor. A failure is logged and
-/// nothing else: the next sweep meets the same outage and the loop carries on.
+/// One box heartbeat (MOD-40 plan D7), whatever the box's executor: `last_seen_at` always, and
+/// `executor_seen_at` when the box's executor is `worker` (MOD-43 M3 P3), the stamp the Runs pane
+/// reads to tell a queued run's live worker from a missing one. A failure is logged and nothing
+/// else: the next sweep meets the same outage and the loop carries on.
 async fn beat_once(pg: PgStore) {
     let id = pg.this_box();
-    match pg.touch_box(id).await {
+    match pg.touch_box(id, &Executor::Worker).await {
         Ok(true) => {}
         Ok(false) => tracing::warn!(box_id = %id, "the box heartbeat found no box row to touch"),
         Err(err) => tracing::warn!(box_id = %id, %err, "the box heartbeat failed"),

@@ -21,19 +21,19 @@ use htui_agent::auth::{AuthCall, AuthChoice, AuthMethodInfo};
 use htui_agent::driver::{AgentSessionRef, DriverCaps, PermissionAnswer, PermissionRequestId};
 use htui_agent::event::{DriverEnvelope, StopReason};
 use htui_agent::probe::ProbeStatus;
-use htui_core::model::{ACTIVITY_PAGE, ActivityPage};
+use htui_core::model::{ACTIVITY_PAGE, ActivityPage, Executor};
 use htui_core::model::{
     AgentId, AgentSummary, AnswerOutcome, BatchClose, BatchId, BindingChange, BindingKey,
-    BindingKind, BoxEdit, BoxId, BoxInfo, CitationKind, CommandId, CommandPatch, Document,
-    DocumentHead, DocumentId, EditReason, EnvPresetId, EnvPresetPatch, FollowUpRequest,
+    BindingKind, BoxChoices, BoxEdit, BoxId, BoxInfo, CitationKind, CommandId, CommandPatch,
+    Document, DocumentHead, DocumentId, EditReason, EnvPresetId, EnvPresetPatch, FollowUpRequest,
     FollowUpText, GraphBody, Item, ItemFilter, ItemId, ItemKindId, ItemKindPatch, ItemSpec,
-    ItemSummary, KeyQualifier, LinkGraph, McpServerId, McpServerPatch, NewFollowUp, NewPersona,
-    Note, PermissionId, Persona, PersonaId, PersonaPatch, PhaseId, PhasePatch, Priority, ProjectId,
-    ProjectPatch, ProjectRef, ProjectType, RelayView, RepoId, RepoPatch, RequirementAreaId,
-    RequirementId, RunCommandId, RunStatus, RunSummary, Scope, SessionEvent, SkillId, SkillPatch,
-    SpecChanges, StepGraphId, StepGraphPatch, StepId, StopMode, TIMESTAMPTZ_DIGITS, ToolCallCount,
-    WaitingPermission, WorkspaceId, WorkspacePatch, WorkspaceRunCounts, WorkspaceStop,
-    WorkspaceSummary,
+    ItemSummary, KeyQualifier, LinkGraph, LiveView, McpServerId, McpServerPatch, NewFollowUp,
+    NewPersona, Note, PermissionId, Persona, PersonaId, PersonaPatch, PhaseId, PhasePatch,
+    Priority, ProjectId, ProjectPatch, ProjectRef, ProjectType, RelayView, RepoId, RepoPatch,
+    RequirementAreaId, RequirementId, RunCommandId, RunStatus, RunSummary, Scope, SessionEvent,
+    SkillId, SkillPatch, SpecChanges, StepGraphId, StepGraphPatch, StepId, StopMode,
+    TIMESTAMPTZ_DIGITS, ToolCallCount, WaitingPermission, WorkspaceId, WorkspacePatch,
+    WorkspaceRunCounts, WorkspaceStop, WorkspaceSummary,
 };
 use htui_core::model::{
     LogShipLevel, MemoryBody, MemoryEntry, MemoryEntryId, MemoryKind, MemorySubject, OwnerDocument,
@@ -43,14 +43,15 @@ use htui_core::prompt::SettingKey;
 use htui_core::root_path::{DirListing, RootRefusal, list_dirs};
 use htui_core::secret::{SecretScope, SecretSource};
 use htui_core::store::{
-    ActivityStore as _, CasOutcome, DeleteReach, DeleteTarget, PER_USER_CAP, QueueTarget,
+    ActivityStore as _, CasOutcome, DeleteReach, DeleteTarget, MemStore, PER_USER_CAP, QueueTarget,
     QueueToken, ReadStore, Result as StoreResult, SettingRung, StoreError, WorkerLogStore as _,
     WriteStore,
 };
 use htui_store::cache::refresh::{RefreshSettings, Refresher};
 use htui_store::vector::SearchQuery;
 use htui_store::{
-    Backend, ConnEvent, DATABASE_UNREACHABLE, Dsn, PgStore, ScopeKeys, Started, Writer, connect,
+    Backend, ConnEvent, DATABASE_UNREACHABLE, Dsn, Heard, PgStore, ScopeKeys, Started, Writer,
+    connect, hints,
 };
 use htui_worker::WaitingView;
 use serde_json::Value;
@@ -63,6 +64,7 @@ use crate::box_settings::{self, BoxesSnapshot};
 use crate::catalogue::{self, CatalogueSnapshot, EditorSettings};
 use crate::concepts_worker::{self, ConceptsReply, ConceptsRuntime, ConceptsServed};
 use crate::connection::{self, Attempt, AttemptOutcome, ConnectionSnapshot};
+use crate::follow::{FOLLOW_POLL, Follower, Followers, HintBatch, HintGate};
 use crate::hand_written::{self, DocumentFormContext, HandText};
 use crate::hierarchy::{self, HierarchySnapshot, InferReport, MirrorAfterDelete, ScopeWrite};
 use crate::item_writes::{self, ItemDivergence, ItemFormContext, ItemWrite};
@@ -340,6 +342,15 @@ pub enum StoreRequest {
         box_id: BoxId,
         /// The level to store.
         level: LogShipLevel,
+    },
+    /// The machines a run of `item` can be sent to, each with what it lacks of the item's
+    /// required tags (MOD-43 M1 P11): `WriteStore::box_choices`, served by
+    /// [`box_settings::serve`] over the `Writer` and answered with [`StoreReply::RunOnChoices`].
+    /// Offline it is refused with `DATABASE_UNREACHABLE`. Not one of
+    /// `box_settings::REQUEST_NAMES`: the Runs pane, not Settings › Boxes, takes its refusal.
+    RunOnChoices {
+        /// The item the run would be of.
+        item: ItemId,
     },
     /// Create one `agent` row from the Settings form (MOD-23 D239). The worker mints the id and
     /// the clock, builds `launch` as `{command, args, env: {}}`, and copies `settings` from
@@ -1663,6 +1674,8 @@ impl StoreRequest {
             Self::EditBox { .. } => "edit_box",
             Self::SetProbeSpec { .. } => "set_probe_spec",
             Self::SetBoxLogLevel { .. } => "set_box_log_level",
+            // MOD-43 M1 P11: served beside them, but the Runs pane's (not in `REQUEST_NAMES`).
+            Self::RunOnChoices { .. } => "run_on_choices",
             // The three of `agent_settings::REQUEST_NAMES`, in that order (MOD-23 D241).
             Self::CreateAgent { .. } => "create_agent",
             Self::EditAgent { .. } => "edit_agent",
@@ -1913,6 +1926,26 @@ pub enum StoreReply {
         step_id: StepId,
         /// The step's rows, or `None` for "not on this box".
         events: Option<Vec<SessionEvent>>,
+    },
+    /// MOD-43 M2 P8: a followed step's new rows and whether it is still followed, unsolicited, at
+    /// the `(origin, seq)` of the [`StoreRequest::StepEvents`] that opened its replay.
+    ///
+    /// The store worker follows a step it answered `StepEvents` for from a server (never from
+    /// the mirror or the demo store) while its status is `pending` or `running`. A hint that its
+    /// run moved, or the two-second backstop poll, re-reads the step from the
+    /// first `seq` the replay lacks, and the rows not yet sent come back here. `live: false` is
+    /// the last frame: the step rested, its row is gone, or the server was left.
+    ///
+    /// No request asks for it, so the shell passes it while that `StepEvents` is still the
+    /// origin's newest request, as it passes a [`StoreReply::RunStream`] frame; a replay of
+    /// another step ignores it.
+    StepTail {
+        /// The followed step.
+        step_id: StepId,
+        /// Rows not sent before, in `seq` order; may be empty when only the status moved.
+        events: Vec<SessionEvent>,
+        /// Whether the step is still followed: `false` on the follow's last frame.
+        live: bool,
     },
     /// Answer to [`StoreRequest::PromptPreview`] (MOD-2 D102), from the deferred task's own task.
     ///
@@ -2180,6 +2213,11 @@ pub enum StoreReply {
         item: ItemId,
         /// What it holds.
         view: Box<RelayView>,
+        /// MOD-43 M3 P9: the item's liveness evidence, read after `view` so every `created_at`
+        /// the view holds is before its `at`; [`LiveView::Offline`] with no writer. A reply field
+        /// rather than one of `RelayView` (the engine's read too) or `RunSummary` (read offline),
+        /// so the pane's refresh stays one request and pairs the permissions with the evidence.
+        live: LiveView,
     },
     /// Answer to [`StoreRequest::ToolCalls`] for `item`, in `ToolCallCount::sort_canonical` order.
     ToolCalls {
@@ -2210,6 +2248,16 @@ pub enum StoreReply {
     /// D4): the boxes as they are now, for the editor to reload against. The editor keeps its
     /// typed text and retries only on save.
     BoxesStale(Box<BoxesSnapshot>),
+    /// The answer to [`StoreRequest::RunOnChoices`] (MOD-43 M1 P11): the machines a run of `item`
+    /// can be sent to, and which of them is this box.
+    RunOnChoices {
+        /// The item asked about.
+        item: ItemId,
+        /// This process's box, from `Backend::box_info`; `None` before registration.
+        this_box: Option<BoxId>,
+        /// What `WriteStore::box_choices` answered.
+        choices: Box<BoxChoices>,
+    },
     /// The answer to every agent registry write (MOD-23 D240) and to `SetToolPaths` (MOD-66 D7):
     /// the registry re-read after the write, and what the write did. Self-naming (MOD-59): the
     /// Settings section lands a write on this variant alone, and a plain [`StoreReply::Agents`]
@@ -3102,10 +3150,12 @@ async fn try_serve(backend: &Backend, request: &StoreRequest) -> StoreResult<Sto
         // The four box requests, or-ed for the same reason the thirty-two above are: a guard
         // does not count towards exhaustivity in a wildcard-free `match`, so `_ if …` would be an
         // E0004 here (MOD-15 M3 plan F-12, MOD-7 milestone 2 D46, MOD-51 D4, MOD-122 M2 F9).
+        // MOD-43 M1 P11 adds the run-on picker's read, served through the same writer gate.
         StoreRequest::Boxes
         | StoreRequest::EditBox { .. }
         | StoreRequest::SetProbeSpec { .. }
-        | StoreRequest::SetBoxLogLevel { .. } => box_settings::serve(backend, request).await?,
+        | StoreRequest::SetBoxLogLevel { .. }
+        | StoreRequest::RunOnChoices { .. } => box_settings::serve(backend, request).await?,
         // The three agent registry writes, or-ed for the reason the arms above are: a guard does
         // not count towards exhaustivity in a wildcard-free `match` (MOD-15 M3 plan F-12, MOD-23
         // D241). Served here, in the loop: one statement and one read each (`R-NF-3`).
@@ -3288,12 +3338,23 @@ async fn try_serve(backend: &Backend, request: &StoreRequest) -> StoreResult<Sto
         // MOD-42 D14: a display read; offline (no writer) the view is empty, never `Failed` or
         // `Unreachable` (OQ-4): a `Failed` lands on the status line (`app/update.rs`) and an
         // `Unreachable` drops the backend through `go_offline`.
-        StoreRequest::RelayView { item } => StoreReply::RelayView {
-            item: *item,
-            view: Box::new(match backend.writer() {
-                Some(writer) => WriteStore::relay_view(&writer, *item).await?,
-                None => RelayView::default(),
-            }),
+        // MOD-43 M3 P9: the liveness read follows the view's, so `at` is after every stamp the
+        // view holds; a failed liveness read is the arm's error, as a failed view read is.
+        StoreRequest::RelayView { item } => match backend.writer() {
+            Some(writer) => {
+                let view = WriteStore::relay_view(&writer, *item).await?;
+                let live = WriteStore::liveness(&writer, *item).await?;
+                StoreReply::RelayView {
+                    item: *item,
+                    view: Box::new(view),
+                    live: LiveView::Read(Box::new(live)),
+                }
+            }
+            None => StoreReply::RelayView {
+                item: *item,
+                view: Box::default(),
+                live: LiveView::Offline,
+            },
         },
         // MOD-42 D3, D14: refused offline before anything is sent (the `requirements.rs`
         // pattern); a lost compare-and-set is the refusal's sentence on the status line (B-13).
@@ -3702,9 +3763,21 @@ fn failed_for(request: &StoreRequest, err: &StoreError) -> StoreReply {
 ///   behaviour is `Delay`, not the default `Burst`: a dial that overran its slot - a ten-second
 ///   acquire timeout inside a thirty-second interval, or a laptop that was suspended - must not
 ///   be followed by a queue of catch-up dials fired back to back.
-/// - A **box heartbeat** every `Started::box_heartbeat` ([`connect::BOX_HEARTBEAT`]) while the
-///   backend is `Online`: `PgStore::touch_box` on a spawned task, one at a time, its failure only
-///   logged (MOD-40 plan D7).
+/// - A **box heartbeat** at loop start and every `Started::box_heartbeat`
+///   ([`connect::BOX_HEARTBEAT`]) after it while the backend is `Online`: `PgStore::touch_box` on
+///   a spawned task, one at a time, its failure only logged (MOD-40 plan D7). It stamps
+///   `executor_seen_at` too when the TUI is the box's executor (MOD-43 M3 P3). A Memory backend
+///   (`--demo`) beats as well, inline, its first beat before the first request is served:
+///   `MemStore::touch_box` on its own box as `tui` (MOD-43 M3 R1a, P-FC 6).
+/// - A **hint listener** ([`hints::listen`]) while the backend is `Online` and
+///   `Started::hints` is set (MOD-43 M2 P7): started where the refresher is, stopped wherever it
+///   is. Its hints are throttled to one flush per 250 ms window; a flush tells the Runs pane's
+///   subscribers which items moved and re-reads every followed step it names.
+/// - **Followers** (P8): a [`StoreRequest::StepEvents`] answered from a server follows the step
+///   while it is `pending` or `running`, sending its new rows as [`StoreReply::StepTail`] at the
+///   request's address, on a hint and every two seconds besides. Going offline parks them (no
+///   reads, the replay still `following`); the next `Online` or listener `Listening` catches
+///   each one up. A follow ends when its step rests, at `SetDsn` and at the shutdown (R1b).
 ///
 /// `started` is the bundle [`connect::start`] hands back; `Started::detached` is the `--demo` and
 /// test form, whose event channel is never written and whose ticker is disarmed, so the worker
@@ -3940,9 +4013,29 @@ pub(crate) fn spawn_with_concepts(
         // What `connect::apply_dsn` needs (D20); `None` from `detached`, which is what makes
         // `SetDsn` refuse under `--demo` and in a test that did not ask for one.
         connect,
+        // MOD-43 M2 P7: whether an `Online` backend keeps a hint listener; `false` from
+        // `detached`.
+        hints,
     } = started;
 
     tokio::spawn(async move {
+        // MOD-43 M2 P7: the hint listener's channel and slot, the throttle, and the followed
+        // steps. The slot keeps the sender, so `hints_rx` never closes while the loop lives.
+        let (hints_tx, mut hints_rx) = mpsc::unbounded_channel();
+        let mut listener = HintSlot::new(hints, hints_tx);
+        let mut gate = HintGate::default();
+        let mut followers = Followers::default();
+        // The last `Heard::Lost` sentence, so a listener that keeps failing the same way warns
+        // once; a `Listening` forgets it.
+        let mut lost: Option<String> = None;
+        let mut follow_poll =
+            tokio::time::interval_at(tokio::time::Instant::now() + FOLLOW_POLL, FOLLOW_POLL);
+        follow_poll.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        // Unlike the refresher, which only `go_online` starts, a backend that is `Online` when
+        // the loop starts (the `Started::detached(Online)` test form) gets its listener here
+        // (MOD-43 M2 P-FC 7). `start` hands over an `Offline` backend, and its listener starts
+        // at the `Online` that follows.
+        listener.start(&backend);
         // How many migrations are waiting, and the store that is waiting to apply them.
         let mut pending: Option<usize> = None;
         let mut held: Option<PgStore> = None;
@@ -3978,12 +4071,20 @@ pub(crate) fn spawn_with_concepts(
         if backend.writer().is_some() {
             runs.sweep(&backend, &tx);
         }
-        // MOD-40 plan D7 (C4): the box heartbeat's ticker, first beat one period out and `Delay`
-        // on a missed one like the two above, and the beat in flight, if any (blueprint B14).
-        let mut box_beat =
-            tokio::time::interval_at(tokio::time::Instant::now() + box_heartbeat, box_heartbeat);
+        // MOD-40 plan D7 (C4): the box heartbeat's ticker, `Delay` on a missed one like the two
+        // above, and the beat in flight, if any (blueprint B14). MOD-43 M3 P3: the first beat is
+        // at once, so a TUI opened on a `tui` box after a long gap stamps `executor_seen_at`
+        // before its own queued runs could read "no worker" for a whole period.
+        let mut box_beat = tokio::time::interval(box_heartbeat);
         box_beat.set_missed_tick_behavior(MissedTickBehavior::Delay);
         let mut beat: Option<tokio::task::JoinHandle<()>> = None;
+        // MOD-43 M3 R1a (P-FC 6): a Memory backend's first beat is here, before the first
+        // request is served, so `--demo`'s first Runs read already finds its own box seen; the
+        // ticker's immediate first tick is spent on it, and the arm below beats every period.
+        if let Backend::Memory(store) = &backend {
+            beat_memory(store).await;
+            box_beat.tick().await;
+        }
         // MOD-147 D1: each workspace's scope row, once a read has named it ([`refresher_projects`]).
         let mut scope_rows: BTreeMap<WorkspaceId, ProjectId> = BTreeMap::new();
 
@@ -4061,7 +4162,11 @@ pub(crate) fn spawn_with_concepts(
                                             }
                                             go_online(
                                                 &mut backend, pg, &mut refresher, &mut health,
-                                                &projects, settings,
+                                                &mut listener, &projects, settings,
+                                            ).await;
+                                            // MOD-43 M2 R1b: so do the parked followers.
+                                            catch_up(
+                                                &backend, &mut followers, &mut follow_poll, &tx,
                                             ).await;
                                             // MOD-7 D11: the registration probe, then D190's sweep.
                                             runtime.on_online(&backend, &tx);
@@ -4129,6 +4234,10 @@ pub(crate) fn spawn_with_concepts(
                                 previous.abort();
                             }
                             health = None;
+                            // MOD-43 M2 P7, P8: so did the hint listener, and every follow
+                            // reads the old server: each ends with its last frame.
+                            listener.stop();
+                            end_follows(&mut followers, &tx);
                             // (5) The old mirror's pool, closed rather than dropped: dropping the
                             // last handle closes it asynchronously, which is the race
                             // `CacheStore::close` exists to avoid (`cache/mod.rs:216-224`).
@@ -4334,8 +4443,11 @@ pub(crate) fn spawn_with_concepts(
                             // the refresher's arm preempts, and `go_offline` aborts the
                             // refresher, so a loss a read notices first leaves the walks on
                             // the pre-M4 path: the heartbeat fence, then adoption.
+                            // MOD-43 M2 R1b: the followers park, as on the refresher's notice.
                             if let Some(err) = lost_the_store(&served) {
-                                let _ = go_offline(&mut backend, &mut refresher, &mut health, err);
+                                let _ = go_offline(
+                                    &mut backend, &mut refresher, &mut health, &mut listener, err,
+                                );
                             }
                             // MOD-160 D5 (blueprint P-2): a URL write or clear, whatever it
                             // answered (a stale or refused one says the row may have moved), has
@@ -4350,10 +4462,80 @@ pub(crate) fn spawn_with_concepts(
                         }
                     };
 
+                    // MOD-43 M2 P8: a replay opened from a server follows its step. Read before
+                    // the reply moves; registered and woken once after it is sent, so the first
+                    // `StepTail` comes after the `StepEvents` it continues.
+                    let follow = match (&envelope.request, &reply) {
+                        (StoreRequest::StepEvents(step), StoreReply::StepEvents { events, .. })
+                            if backend.writable().is_some() =>
+                        {
+                            let rows = events.as_deref().unwrap_or_default();
+                            let follower = Follower::new(envelope.seq, *step, rows);
+                            Some((envelope.origin.clone(), follower))
+                        }
+                        // MOD-43 M2 R1b: a replay read from the mirror is not followed, and it
+                        // replaces the one this origin had open, which a parked follower must not
+                        // outlive.
+                        (StoreRequest::StepEvents(_), _) => {
+                            followers.remove(&envelope.origin);
+                            None
+                        }
+                        _ => None,
+                    };
                     let answer = ReplyEnvelope { seq: envelope.seq, origin: envelope.origin, reply };
                     if tx.send(answer).is_err() {
                         break;
                     }
+                    if let Some((origin, follower)) = follow {
+                        followers.start(origin.clone(), follower);
+                        wake(&backend, &mut followers, &[origin], &tx).await;
+                        // MOD-43 M2 R1b: that read is the poll's; a tick the arm missed while
+                        // nothing was followed must not fire a second one at once.
+                        follow_poll.reset();
+                    }
+                }
+
+                // MOD-43 M2 P7: what the hint listener heard.
+                Some(heard) = hints_rx.recv() => {
+                    match heard {
+                        // (Re)connected: whatever moved meanwhile was not heard, so every
+                        // subscriber re-reads its item and every follower re-reads and sends.
+                        Heard::Listening => {
+                            lost = None;
+                            runs.hint_every_subscriber();
+                            catch_up(&backend, &mut followers, &mut follow_poll, &tx).await;
+                        }
+                        Heard::Hint(hint) => {
+                            if let Some(batch) = gate.heard(hint, tokio::time::Instant::now()) {
+                                flush_hints(&batch, &runs, &backend, &mut followers, &tx).await;
+                            }
+                        }
+                        // The backstops carry on: the Runs pane's poll and `FOLLOW_POLL`.
+                        Heard::Lost(why) => {
+                            if lost.as_deref() != Some(why.as_str()) {
+                                tracing::warn!(
+                                    %why,
+                                    "hints: the listener is lost; polling meanwhile"
+                                );
+                                lost = Some(why);
+                            }
+                        }
+                    }
+                }
+
+                // MOD-43 M2 P7: the throttle's trailing edge.
+                () = hint_deadline(gate.deadline()) => {
+                    if let Some(batch) = gate.flush(tokio::time::Instant::now()) {
+                        flush_hints(&batch, &runs, &backend, &mut followers, &tx).await;
+                    }
+                }
+
+                // MOD-43 M2 P8: the followers' backstop, with or without a listener.
+                _ = follow_poll.tick(),
+                    if !followers.is_empty() && backend.writable().is_some() =>
+                {
+                    let origins = followers.origins();
+                    wake(&backend, &mut followers, &origins, &tx).await;
                 }
 
                 // The **one** generation check (ruling O-1, hazard H-6, review HIGH-1). It is at
@@ -4377,9 +4559,12 @@ pub(crate) fn spawn_with_concepts(
                         pending = None;
                         held = None;
                         go_online(
-                            &mut backend, pg, &mut refresher, &mut health, &projects, settings,
+                            &mut backend, pg, &mut refresher, &mut health, &mut listener,
+                            &projects, settings,
                         )
                         .await;
+                        // MOD-43 M2 R1b: the followers parked by the loss catch up.
+                        catch_up(&backend, &mut followers, &mut follow_poll, &tx).await;
                         last_attempt = Some(Attempt { at: Utc::now(), outcome: AttemptOutcome::Online });
                         tracing::info!(label = backend.label(), "store online");
                         // MOD-7 D11: the registration probe decides on its own task.
@@ -4428,9 +4613,12 @@ pub(crate) fn spawn_with_concepts(
                 // D7: only a backend with a server to beat against, and never a second beat
                 // while one is in flight: a touch that waits on a registration's or an editor's
                 // row lock is not joined by another every period. Spawned, so the loop never
-                // waits on the server (`R-NF-3`).
-                _ = box_beat.tick(), if backend.writable().is_some() && beat.is_none() => {
-                    if let Some(pg) = backend.writable().cloned() {
+                // waits on the server (`R-NF-3`). MOD-43 M3 R1a (P-FC 6): a Memory backend
+                // (`--demo`) beats too, inline: its touch is a lock and a map write, no I/O.
+                _ = box_beat.tick(), if beats(&backend) && beat.is_none() => {
+                    if let Backend::Memory(store) = &backend {
+                        beat_memory(store).await;
+                    } else if let Some(pg) = backend.writable().cloned() {
                         beat = Some(tokio::spawn(beat_once(pg)));
                     }
                 }
@@ -4444,9 +4632,13 @@ pub(crate) fn spawn_with_concepts(
                 err = lost_the_server(health.clone()) => {
                     // The refresher passes every `interval`, so it usually notices first.
                     // MOD-37 M4 D3 (R-46): the swap preempts every live walk.
-                    if go_offline(&mut backend, &mut refresher, &mut health, &err) {
+                    if go_offline(&mut backend, &mut refresher, &mut health, &mut listener, &err) {
                         runs.preempt_walks();
                     }
+                    // MOD-43 M2 R1b: every follower parks: no wake reads while there is no
+                    // writable backend, and its replay keeps saying `following`. The `Online`
+                    // that follows catches each one up; a blip (`PoolTimedOut` with the server
+                    // up) must not turn every live replay read-only for good.
                 }
 
                 _ = ticker.tick(),
@@ -4484,6 +4676,9 @@ pub(crate) fn spawn_with_concepts(
         if let Some(beat) = beat {
             beat.abort();
         }
+        // MOD-43 M2 P7, P8: the listener goes with the refresher, and every follow ends.
+        listener.stop();
+        end_follows(&mut followers, &tx);
     })
 }
 
@@ -4519,19 +4714,43 @@ async fn in_flight(beat: &mut Option<tokio::task::JoinHandle<()>>) {
     }
 }
 
-/// One box heartbeat (MOD-40 plan D7), on its own task.
+/// One box heartbeat (MOD-40 plan D7), on its own task: `last_seen_at` always, and
+/// `executor_seen_at` when the box's executor is `tui` (MOD-43 M3 P3), the stamp the Runs pane
+/// reads to tell a queued run's live executor from a missing one.
 ///
 /// A failure is logged and nothing else. A lost server is the refresher's to report
 /// ([`lost_the_server`]); a heartbeat that swapped the backend itself would be a second path to
 /// [`go_offline`] racing the first, from a task that does not own the backend (blueprint B14).
 async fn beat_once(pg: PgStore) {
     let id = pg.this_box();
-    match pg.touch_box(id).await {
+    match pg.touch_box(id, &Executor::Tui).await {
         Ok(true) => {}
         Ok(false) => tracing::warn!(box_id = %id, "the box heartbeat found no box row to touch"),
         Err(err) => {
             tracing::debug!(%err, "the box heartbeat failed; the refresher reports a lost server");
         }
+    }
+}
+
+/// Whether `backend` has a box to beat (MOD-40 plan D7, MOD-43 M3 R1a): a server online, or the
+/// memory store's own box (`--demo`, P-FC 6). An offline mirror has nothing to beat against.
+fn beats(backend: &Backend) -> bool {
+    matches!(backend, Backend::Memory(_)) || backend.writable().is_some()
+}
+
+/// One box heartbeat on a Memory backend (MOD-43 M3 R1a, P-FC 6): `MemStore::touch_box` on the
+/// store's own box as the `tui` executor, by `PgStore::touch_box`'s rule, so `--demo`'s queued
+/// runs read as waiting on a seen TUI rather than "no worker" over "never seen". A store with no
+/// box of its own has nothing to beat; a failure is logged, as [`beat_once`]'s is.
+async fn beat_memory(store: &MemStore) {
+    match store.box_info().await {
+        Ok(Some(info)) => {
+            if !store.touch_box(info.box_id, &Executor::Tui) {
+                tracing::warn!(box_id = %info.box_id, "the box heartbeat found no box row to touch");
+            }
+        }
+        Ok(None) => {}
+        Err(err) => tracing::debug!(%err, "the box heartbeat could not read this box"),
     }
 }
 
@@ -4585,7 +4804,8 @@ async fn discard_stale(event: ConnEvent) {
     }
 }
 
-/// Swaps `Offline { cache, .. }` for `Online { pg, cache }` and (re)starts the refresher.
+/// Swaps `Offline { cache, .. }` for `Online { pg, cache }` and (re)starts the refresher and the
+/// hint listener.
 ///
 /// The mirror is moved across rather than re-opened: it is the file the shell has been reading
 /// from since startup, and `CacheStore` is a handle on one pool.
@@ -4594,6 +4814,7 @@ async fn go_online(
     pg: PgStore,
     refresher: &mut Option<Refresher>,
     health: &mut Option<watch::Receiver<Option<StoreError>>>,
+    listener: &mut HintSlot,
     projects: &watch::Sender<Vec<ProjectId>>,
     base: RefreshSettings,
 ) {
@@ -4610,14 +4831,16 @@ async fn go_online(
     }
     *refresher = spawn_refresher(backend, projects, settings);
     *health = refresher.as_ref().map(Refresher::health);
+    // MOD-43 M2 P7: and the hint listener, over the new server.
+    listener.start(backend);
 }
 
 /// The reverse of [`go_online`]: an `Online` backend that lost its server falls back on the mirror.
 ///
-/// Aborts the refresher - there is nothing left to mirror *from*, and its failing passes would
-/// otherwise report the same loss every interval - and drops the health watch, which disarms the
-/// `select!` arm that reads it. The reconnect ticker re-arms itself, its guard being
-/// `!backend.is_writable()`.
+/// Aborts the refresher and the hint listener - there is nothing left to mirror *from*, and the
+/// refresher's failing passes would otherwise report the same loss every interval - and drops the
+/// health watch, which disarms the `select!` arm that reads it. The reconnect ticker re-arms
+/// itself, its guard being `!backend.is_writable()`.
 ///
 /// **The refresher and the watch go first, and unconditionally.** Only the offline *age* may not
 /// be restarted by a second notice - a read and the refresher racing to report the same drop - so
@@ -4634,12 +4857,15 @@ fn go_offline(
     backend: &mut Backend,
     refresher: &mut Option<Refresher>,
     health: &mut Option<watch::Receiver<Option<StoreError>>>,
+    listener: &mut HintSlot,
     why: &StoreError,
 ) -> bool {
     if let Some(previous) = refresher.take() {
         previous.abort();
     }
     *health = None;
+    // MOD-43 M2 P7: the hint listener goes with the refresher, as unconditionally.
+    listener.stop();
     if !backend.went_offline() {
         return false;
     }
@@ -4687,6 +4913,159 @@ async fn lost_the_server(health: Option<watch::Receiver<Option<StoreError>>>) ->
         if let Some(why) = lost {
             return StoreError::Unreachable(why);
         }
+    }
+}
+
+/// The hint listener's slot (MOD-43 M2 P7): whether this worker keeps one (`Started::hints`), the
+/// sender it forwards on, and the task while one runs.
+#[derive(Debug)]
+struct HintSlot {
+    /// `Started::hints`: `false` under `--demo` and the tests over a fixed backend.
+    enabled: bool,
+    /// The loop's end of the channel; held here so the loop's receiver never closes.
+    tx: mpsc::UnboundedSender<Heard>,
+    /// The running [`hints::listen`] task.
+    task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl HintSlot {
+    const fn new(enabled: bool, tx: mpsc::UnboundedSender<Heard>) -> Self {
+        Self {
+            enabled,
+            tx,
+            task: None,
+        }
+    }
+
+    /// (Re)starts the listener over `backend`'s server, when this worker keeps one and the
+    /// backend has a server; stops the previous one either way.
+    fn start(&mut self, backend: &Backend) {
+        self.stop();
+        if self.enabled
+            && let Some(pg) = backend.writable()
+        {
+            self.task = Some(tokio::spawn(hints::listen(
+                pg.clone(),
+                self.tx.clone(),
+                hints::HINT_PROBE,
+            )));
+        }
+    }
+
+    /// A slot that never starts a listener, for the tests that call `go_offline` directly.
+    #[cfg(test)]
+    fn off() -> Self {
+        Self::new(false, mpsc::unbounded_channel().0)
+    }
+
+    /// Aborts the listener, if one runs. Its `LISTEN` connection closes with its pool.
+    fn stop(&mut self) {
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+    }
+}
+
+/// Resolves at the throttle's trailing edge, and never while it holds nothing.
+async fn hint_deadline(deadline: Option<tokio::time::Instant>) {
+    match deadline {
+        Some(deadline) => tokio::time::sleep_until(deadline).await,
+        None => std::future::pending().await,
+    }
+}
+
+/// One flush of the throttle (MOD-43 M2 P7): every item's frame to its Runs pane subscribers, and
+/// every follower the batch names re-reads its step.
+async fn flush_hints(
+    batch: &HintBatch,
+    runs: &RunRuntime,
+    backend: &Backend,
+    followers: &mut Followers,
+    tx: &mpsc::UnboundedSender<ReplyEnvelope>,
+) {
+    for frame in batch.frames() {
+        runs.publish_hint(&frame);
+    }
+    if backend.writable().is_some() {
+        let woken = followers.woken_by(batch);
+        wake(backend, followers, &woken, tx).await;
+    }
+}
+
+/// Re-reads each of `origins`' followed step from the first `seq` its replay lacks, inline: one
+/// indexed read each, and inline keeps one step's tails in order (MOD-43 M2 P8).
+///
+/// A frame goes out when a row is new, the status moved or the follow ends; a step that rested
+/// or is gone ends its follow. A failed read is logged and tried again on the next wake: a lost
+/// server is the refresher's to notice.
+async fn wake(
+    backend: &Backend,
+    followers: &mut Followers,
+    origins: &[Origin],
+    tx: &mpsc::UnboundedSender<ReplyEnvelope>,
+) {
+    for origin in origins {
+        let Some(follower) = followers.get_mut(origin) else {
+            continue;
+        };
+        let (step, seq) = (follower.step, follower.seq);
+        let (events, live) = match backend.step_tail(step, follower.next).await {
+            Ok(Some(tail)) => match follower.answer(tail, tokio::time::Instant::now()) {
+                Some(frame) => frame,
+                None => continue,
+            },
+            Ok(None) => (Vec::new(), false),
+            Err(err) => {
+                tracing::warn!(%err, %step, "a followed step was not re-read; trying again");
+                continue;
+            }
+        };
+        if !live {
+            followers.remove(origin);
+        }
+        let _ = tx.send(ReplyEnvelope {
+            seq,
+            origin: origin.clone(),
+            reply: StoreReply::StepTail {
+                step_id: step,
+                events,
+                live,
+            },
+        });
+    }
+}
+
+/// Every follower re-reads its step and sends (MOD-43 M2 P-FC 2, R1b): the backend came back
+/// online or the listener (re)connected, so whatever moved meanwhile was not heard, and a
+/// follower parked while offline catches up. Nothing while no backend is writable. The poll
+/// restarts from this read, which is the one it would have made.
+async fn catch_up(
+    backend: &Backend,
+    followers: &mut Followers,
+    follow_poll: &mut tokio::time::Interval,
+    tx: &mpsc::UnboundedSender<ReplyEnvelope>,
+) {
+    followers.forget_states();
+    if backend.writable().is_some() && !followers.is_empty() {
+        let origins = followers.origins();
+        wake(backend, followers, &origins, tx).await;
+        follow_poll.reset();
+    }
+}
+
+/// Ends every follow with its last frame, `live: false` (MOD-43 M2 P8): the server is being left
+/// (`SetDsn`, the shutdown). Going offline parks the followers instead (R1b).
+fn end_follows(followers: &mut Followers, tx: &mpsc::UnboundedSender<ReplyEnvelope>) {
+    for (origin, seq, step_id) in followers.end_all() {
+        let _ = tx.send(ReplyEnvelope {
+            seq,
+            origin,
+            reply: StoreReply::StepTail {
+                step_id,
+                events: Vec::new(),
+                live: false,
+            },
+        });
     }
 }
 
@@ -5034,6 +5413,261 @@ mod tests {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .push(store.is_some());
         }
+    }
+
+    /// MOD-43 M2 P8, P11: a replay opened from the demo store is answered once and never
+    /// followed: only a step read from a server is, so no `StepTail` comes within the backstop's
+    /// period and a half. Real time: the loop's other tickers run beside it.
+    #[tokio::test]
+    async fn a_memory_replay_registers_no_follower() {
+        let (req_tx, mut rep_rx, worker) = detached(demo());
+        let reply = round_trip(
+            &req_tx,
+            &mut rep_rx,
+            StoreRequest::StepEvents(ids::STEP_PLAN),
+        )
+        .await;
+        assert!(
+            matches!(
+                reply,
+                StoreReply::StepEvents { step_id, events: Some(_) } if step_id == ids::STEP_PLAN
+            ),
+            "{reply:?}"
+        );
+        let quiet = tokio::time::Instant::now() + FOLLOW_POLL + FOLLOW_POLL / 2;
+        while let Ok(Some(answer)) = tokio::time::timeout_at(quiet, rep_rx.recv()).await {
+            assert!(
+                !matches!(answer.reply, StoreReply::StepTail { .. }),
+                "a memory replay is not followed: {answer:?}"
+            );
+        }
+        drop(req_tx);
+        worker.await.expect("the worker stops with its channel");
+    }
+
+    /// MOD-43 M2 R1b (finding 4): a lost server parks the followers instead of ending them, and
+    /// the `Online` that follows catches each one up.
+    ///
+    /// Over a demo database whose `RUN_2` another box holds (a lease an hour out, so the fake
+    /// runtime's sweep never adopts it) with its one step `running`. The loop opens the replay,
+    /// then the backend is swapped for a server nothing listens on (`ConnEvent::Online` over a
+    /// lazy pool), and a read that meets it drops the backend to the mirror. No `StepTail` comes
+    /// meanwhile, least of all a `live: false` one. A row lands on the real server, and the
+    /// `Online` back to it sends the replay that row before the loop answers anything after it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_lost_server_parks_its_followers_and_the_next_online_catches_them_up() {
+        use htui_agent::registry::DriverFactory;
+        use htui_core::model::{EventKind, EventRole, SessionEvent};
+        use htui_core::store::StepFence;
+        use htui_orch::fake::{FakeIsolator, FakeVerifier};
+
+        const PATIENCE: std::time::Duration = std::time::Duration::from_secs(20);
+        let step = ids::STEP_R2_PRD;
+        let replay = Origin::Tab(crate::ui::tabs::chat::ChatTab::ID);
+
+        let Some(db) = htui_store::testkit::demo_db().await else {
+            return;
+        };
+        let _keyring = htui_store::testkit::mock_keyring().await;
+        // Box B, which holds the run.
+        let b_root = tempfile::tempdir().expect("a throwaway config root");
+        let b_identity = htui_store::identity::load_or_mint(b_root.path()).expect("mint box.toml");
+        let b = PgStore::connect(&db.url, &b_identity)
+            .await
+            .expect("the second client connects")
+            .store;
+        let owner = uuid::Uuid::new_v4();
+        sqlx::query(
+            "UPDATE run SET status = 'running', executing_box_id = $2, lease_box_id = $2, \
+                            lease_owner = $3, lease_expires_at = now() + interval '1 hour', \
+                            started_at = COALESCE(started_at, now()) \
+              WHERE id = $1",
+        )
+        .bind(ids::RUN_2.as_uuid())
+        .bind(b.this_box().as_uuid())
+        .bind(owner)
+        .execute(&db.pool)
+        .await
+        .expect("B holds the run");
+        sqlx::query(
+            "UPDATE run_step SET status = 'running', started_at = COALESCE(started_at, now()) \
+              WHERE id = $1",
+        )
+        .bind(step.as_uuid())
+        .execute(&db.pool)
+        .await
+        .expect("the step runs on B");
+
+        let root = tempfile::tempdir().expect("temp root");
+        let cache = CacheStore::open(root.path(), "follow-park", PgStore::schema_version())
+            .await
+            .expect("open a throwaway mirror");
+        let (req_tx, req_rx) = mpsc::unbounded_channel();
+        let (rep_tx, mut rep_rx) = mpsc::unbounded_channel();
+        let mut started = Started::detached(Backend::Online {
+            pg: db.store.clone(),
+            cache: cache.clone(),
+        });
+        started.reconnect = None;
+        let events_tx = started.events_tx.clone();
+        let runs = RunRuntime::with_parts(
+            Arc::new(FakeIsolator::new()),
+            Arc::new(FakeVerifier::new()),
+            DriverFactory::new(),
+        );
+        let worker = spawn_with_runtimes(
+            started,
+            req_rx,
+            rep_tx,
+            AgentRuntime::new(DriverFactory::new()),
+            runs,
+        );
+
+        // Sends `request` at a new `seq`; its reply, and every other reply that came first.
+        let mut next_seq = 0;
+        let mut ask = async |origin: Origin, request: StoreRequest| {
+            next_seq += 1;
+            let seq = next_seq;
+            req_tx
+                .send(RequestEnvelope {
+                    seq,
+                    origin: origin.clone(),
+                    request,
+                })
+                .expect("the worker is alive");
+            let mut before = Vec::new();
+            loop {
+                let reply = tokio::time::timeout(PATIENCE, rep_rx.recv())
+                    .await
+                    .expect("the worker answers in time")
+                    .expect("the worker is alive");
+                if reply.seq == seq && reply.origin == origin {
+                    return (seq, reply.reply, before);
+                }
+                before.push(reply);
+            }
+        };
+        let tails = |replies: &[ReplyEnvelope], seq: u64| -> Vec<(Vec<i32>, bool)> {
+            replies
+                .iter()
+                .filter(|reply| reply.seq == seq && reply.origin == replay)
+                .filter_map(|reply| match &reply.reply {
+                    StoreReply::StepTail {
+                        step_id,
+                        events,
+                        live,
+                    } if *step_id == step => {
+                        Some((events.iter().map(|row| row.seq).collect(), *live))
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
+
+        // The replay opens and the follow's first tail answers it (P-FC 2).
+        let (replay_seq, opened, _) = ask(replay.clone(), StoreRequest::StepEvents(step)).await;
+        assert!(
+            matches!(opened, StoreReply::StepEvents { step_id, .. } if step_id == step),
+            "{opened:?}"
+        );
+        let (_, _, seen) = ask(Origin::App, StoreRequest::StoreState).await;
+        assert_eq!(tails(&seen, replay_seq), vec![(vec![], true)]);
+
+        // The server goes: `Online` over one nothing listens on, then a read that meets it.
+        let identity = Identity {
+            box_id: BoxId::new(),
+            hostname: "HTUI-TEST".to_owned(),
+        };
+        let gone = PgStore::lazy(
+            "postgres://nobody:nothing@127.0.0.1:1/none",
+            &identity,
+            std::time::Duration::from_millis(250),
+        )
+        .expect("a lazy pool opens no socket");
+        events_tx
+            .send((connect::LAUNCH_GENERATION, ConnEvent::Online(gone)))
+            .await
+            .expect("the worker is alive");
+        let mut meanwhile = Vec::new();
+        let deadline = tokio::time::Instant::now() + PATIENCE;
+        loop {
+            let (_, _, seen) = ask(Origin::App, StoreRequest::Workspaces).await;
+            meanwhile.extend(seen);
+            let (_, state, seen) = ask(Origin::App, StoreRequest::StoreState).await;
+            meanwhile.extend(seen);
+            let StoreReply::StoreState { label, .. } = state else {
+                panic!("wrong reply variant: {state:?}")
+            };
+            if label.starts_with("offline") {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the backend never went offline: {label}"
+            );
+        }
+        // A backstop period and a half offline: the follower is parked, not ended or read.
+        tokio::time::sleep(FOLLOW_POLL + FOLLOW_POLL / 2).await;
+        let (_, _, seen) = ask(Origin::App, StoreRequest::StoreState).await;
+        meanwhile.extend(seen);
+        assert!(
+            tails(&meanwhile, replay_seq).iter().all(|(_, live)| *live),
+            "going offline ends no follow: {meanwhile:?}"
+        );
+
+        // B writes a row while A is away, and A comes back to the real server.
+        let row = SessionEvent {
+            run_step_id: step,
+            seq: 0,
+            turn: 0,
+            kind: EventKind::AssistantText,
+            role: EventRole::Agent,
+            tool_call_id: None,
+            payload: serde_json::json!({ "text": "while you were away" }),
+            raw: None,
+            at: Utc::now(),
+        };
+        assert_eq!(
+            b.append_events(StepFence::Lease(owner), &[row])
+                .await
+                .expect("B's fenced append lands"),
+            1
+        );
+        events_tx
+            .send((
+                connect::LAUNCH_GENERATION,
+                ConnEvent::Online(db.store.clone()),
+            ))
+            .await
+            .expect("the worker is alive");
+        // `select!` picks at random between the event and a request: ask until the event was
+        // taken. Its arm catches the followers up inline, so the tail precedes that answer.
+        let mut back = Vec::new();
+        loop {
+            let (_, state, seen) = ask(Origin::App, StoreRequest::StoreState).await;
+            back.extend(seen);
+            let StoreReply::StoreState { label, .. } = state else {
+                panic!("wrong reply variant: {state:?}")
+            };
+            if label == "online" {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline + PATIENCE,
+                "the backend never came back: {label}"
+            );
+        }
+        assert_eq!(
+            tails(&back, replay_seq),
+            vec![(vec![0], true)],
+            "the parked follower catches up at the `Online`: {back:?}"
+        );
+
+        drop(req_tx);
+        worker.await.expect("the worker stops with its channel");
+        cache.close().await;
+        b.close().await;
+        db.drop_db().await;
     }
 
     /// MOD-158 D6, blueprint P-2: the loop publishes the store it serves at the top of every
@@ -6545,6 +7179,140 @@ mod tests {
         worker.await.expect("the worker stops with its channel");
     }
 
+    /// MOD-43 M3 P9: with a writer the relay read also carries the item's liveness evidence:
+    /// the demo's `FEAT-3` reads `Read` with its queued `RUN_2`, waiting on the demo box.
+    #[tokio::test]
+    async fn a_relay_view_carries_the_items_liveness_read() {
+        let (tx, mut rx, worker) = detached(demo());
+        let item = ids::HTUI_FEAT_3;
+        let StoreReply::RelayView {
+            item: asked, live, ..
+        } = round_trip(&tx, &mut rx, StoreRequest::RelayView { item }).await
+        else {
+            panic!("wrong reply variant")
+        };
+        assert_eq!(asked, item);
+        let LiveView::Read(read) = live else {
+            panic!("a writer reads the evidence: {live:?}")
+        };
+        let run = read
+            .runs
+            .iter()
+            .find(|run| run.run == ids::RUN_2)
+            .expect("RUN_2 is FEAT-3's queued run");
+        assert_eq!(run.status, RunStatus::Queued);
+        assert_eq!(run.waits_on.box_id, ids::BOX);
+        assert!(run.steps.is_empty(), "a queued run has no running step");
+        drop(tx);
+        worker.await.expect("the worker stops with its channel");
+    }
+
+    /// `FEAT-3`'s queued `RUN_2` as one `RelayView` read through the loop sees it: its
+    /// executor's stamp and its run label.
+    async fn run_2_seen(
+        tx: &mpsc::UnboundedSender<RequestEnvelope>,
+        rx: &mut mpsc::UnboundedReceiver<ReplyEnvelope>,
+    ) -> (Option<DateTime<Utc>>, Option<htui_core::model::RunLiveness>) {
+        let item = ids::HTUI_FEAT_3;
+        let StoreReply::RelayView { live, .. } =
+            round_trip(tx, rx, StoreRequest::RelayView { item }).await
+        else {
+            panic!("wrong reply variant")
+        };
+        let LiveView::Read(read) = live else {
+            panic!("Memory is a writer, so it reads the evidence: {live:?}")
+        };
+        let run = read
+            .runs
+            .iter()
+            .find(|run| run.run == ids::RUN_2)
+            .expect("RUN_2 is FEAT-3's queued run");
+        (
+            run.waits_on.executor_seen_at,
+            htui_core::model::run_liveness(&read, run),
+        )
+    }
+
+    /// MOD-43 M3 R1a (P-FC 6): a Memory-backed loop (`--demo`) beats its own box as the `tui`
+    /// executor at loop start, before it serves the first request, so the demo's queued `RUN_2`
+    /// reads as waiting on a seen executor, not "no worker" over "tui on … never seen". The demo
+    /// box has no beat of its own until the loop's.
+    #[tokio::test]
+    async fn a_memory_loops_first_beat_shows_the_demo_box_seen() {
+        let at = Utc::now().trunc_subsecs(6) - chrono::TimeDelta::days(1);
+        let store = MemStore::demo().with_clock(Arc::new(htui_core::clock::TestClock::at(at)));
+        let before = WriteStore::liveness(&store, ids::HTUI_FEAT_3)
+            .await
+            .expect("the demo reads its evidence");
+        assert!(
+            before
+                .runs
+                .iter()
+                .all(|run| run.waits_on.executor_seen_at.is_none()),
+            "the demo box is never seen before a loop beats it"
+        );
+
+        let mut started = Started::detached(Backend::memory(store));
+        started.box_heartbeat = std::time::Duration::from_secs(3600);
+        let (req_tx, req_rx) = mpsc::unbounded_channel();
+        let (rep_tx, mut rx) = mpsc::unbounded_channel();
+        let worker = spawn(started, req_rx, rep_tx);
+
+        let (seen, label) = run_2_seen(&req_tx, &mut rx).await;
+        assert_eq!(
+            seen,
+            Some(at),
+            "the first beat stamped the executor on the store's clock"
+        );
+        let Some(htui_core::model::RunLiveness::Waiting { executor, ago, .. }) = label else {
+            panic!("RUN_2 waits on a seen executor, not no worker: {label:?}")
+        };
+        assert_eq!(
+            executor,
+            Executor::Tui,
+            "the demo box's executor is the TUI"
+        );
+        assert_eq!(ago, chrono::TimeDelta::zero());
+        drop(req_tx);
+        worker.await.expect("the worker stops with its channel");
+    }
+
+    /// MOD-43 M3 R1a (P-FC 6): the Memory beat repeats every `Started::box_heartbeat`, as the
+    /// Postgres one does, so a long `--demo` session never lets its own box lapse into "no
+    /// worker". The store's clock moves an hour; the next beat stamps the new "now".
+    #[tokio::test]
+    async fn a_memory_loop_beats_again_every_period() {
+        let at = Utc::now().trunc_subsecs(6) - chrono::TimeDelta::days(1);
+        let clock = Arc::new(htui_core::clock::TestClock::at(at));
+        let store = MemStore::demo().with_clock(clock.clone());
+        let mut started = Started::detached(Backend::memory(store));
+        started.box_heartbeat = std::time::Duration::from_millis(20);
+        let (req_tx, req_rx) = mpsc::unbounded_channel();
+        let (rep_tx, mut rx) = mpsc::unbounded_channel();
+        let worker = spawn(started, req_rx, rep_tx);
+
+        assert_eq!(
+            run_2_seen(&req_tx, &mut rx).await.0,
+            Some(at),
+            "the first beat"
+        );
+        let later = at + chrono::TimeDelta::hours(1);
+        clock.set(later);
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut seen = run_2_seen(&req_tx, &mut rx).await.0;
+        while seen != Some(later) && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            seen = run_2_seen(&req_tx, &mut rx).await.0;
+        }
+        assert_eq!(
+            seen,
+            Some(later),
+            "a later beat stamped the store's new now"
+        );
+        drop(req_tx);
+        worker.await.expect("the worker stops with its channel");
+    }
+
     #[tokio::test]
     async fn store_state_reports_the_backend_label_and_no_pending_count() {
         let (tx, mut rx, worker) = detached(demo());
@@ -6832,8 +7600,11 @@ mod tests {
         db.drop_db().await;
     }
 
-    /// MOD-40 plan D7 (C4): an `Online` worker stamps its box's `last_seen_at` every
-    /// `Started::box_heartbeat`, against a real server, and moves no editor's token doing it.
+    /// MOD-40 plan D7 (C4), MOD-43 M3 (P3): an `Online` worker stamps its box's `last_seen_at`
+    /// against a real server, first at loop start (the period here is an hour, so only the
+    /// first beat can land), and moves no editor's token doing it. On a `tui` box (`settings`
+    /// `{}`, the registered row) the TUI is the executor, so the beat also stamps
+    /// `executor_seen_at`; on a `worker` box it does not.
     #[tokio::test(flavor = "multi_thread")]
     async fn the_box_heartbeat_stamps_last_seen_at_while_online() {
         let Some(db) = htui_store::testkit::fresh_db().await else {
@@ -6841,47 +7612,70 @@ mod tests {
         };
         let id = db.store.this_box();
         let seen = || async {
-            sqlx::query_scalar::<_, DateTime<Utc>>("SELECT last_seen_at FROM box WHERE id = $1")
-                .bind(id.as_uuid())
-                .fetch_one(&db.pool)
-                .await
-                .expect("read the registered box row")
+            sqlx::query_as::<_, (DateTime<Utc>, Option<DateTime<Utc>>)>(
+                "SELECT last_seen_at, executor_seen_at FROM box WHERE id = $1",
+            )
+            .bind(id.as_uuid())
+            .fetch_one(&db.pool)
+            .await
+            .expect("read the registered box row")
         };
-        let before = seen().await;
         let root = tempfile::tempdir().expect("temp root");
         let cache = CacheStore::open(root.path(), "heartbeat", 1)
             .await
             .expect("open a throwaway mirror");
 
-        let (req_tx, req_rx) = mpsc::unbounded_channel();
-        let (rep_tx, _rep_rx) = mpsc::unbounded_channel();
-        let mut started = Started::detached(Backend::Online {
-            pg: db.store.clone(),
-            cache: cache.clone(),
-        });
-        started.reconnect = None;
-        started.box_heartbeat = std::time::Duration::from_millis(50);
-        let worker = spawn(started, req_rx, rep_tx);
+        // (settings, whether the TUI's beat stamps `executor_seen_at`)
+        for (settings, stamps) in [
+            (serde_json::json!({}), true),
+            (serde_json::json!({ "executor": "worker" }), false),
+        ] {
+            sqlx::query("UPDATE box SET settings = $2, executor_seen_at = NULL WHERE id = $1")
+                .bind(id.as_uuid())
+                .bind(&settings)
+                .execute(&db.pool)
+                .await
+                .expect("plant the box's executor");
+            let (before, _) = seen().await;
 
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
-        let mut stamped = seen().await;
-        while stamped <= before && tokio::time::Instant::now() < deadline {
-            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-            stamped = seen().await;
+            let (req_tx, req_rx) = mpsc::unbounded_channel();
+            let (rep_tx, _rep_rx) = mpsc::unbounded_channel();
+            let mut started = Started::detached(Backend::Online {
+                pg: db.store.clone(),
+                cache: cache.clone(),
+            });
+            started.reconnect = None;
+            started.box_heartbeat = std::time::Duration::from_secs(3600);
+            let worker = spawn(started, req_rx, rep_tx);
+
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+            let mut stamped = seen().await;
+            while stamped.0 <= before && tokio::time::Instant::now() < deadline {
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                stamped = seen().await;
+            }
+            assert!(
+                stamped.0 > before,
+                "{settings}: the beat at loop start stamped the box: {before} -> {}",
+                stamped.0
+            );
+            assert_eq!(
+                stamped.1.is_some(),
+                stamps,
+                "{settings}: the TUI's beat stamps `executor_seen_at` only on a `tui` box"
+            );
+            let edit_version: i32 =
+                sqlx::query_scalar("SELECT edit_version FROM box WHERE id = $1")
+                    .bind(id.as_uuid())
+                    .fetch_one(&db.pool)
+                    .await
+                    .expect("read the box's editor token");
+            assert_eq!(edit_version, 0, "{settings}: no editor token moved");
+
+            drop(req_tx);
+            worker.await.expect("the worker stops with its channel");
         }
-        assert!(
-            stamped > before,
-            "a beat stamped the box while online: {before} -> {stamped}"
-        );
-        let edit_version: i32 = sqlx::query_scalar("SELECT edit_version FROM box WHERE id = $1")
-            .bind(id.as_uuid())
-            .fetch_one(&db.pool)
-            .await
-            .expect("read the box's editor token");
-        assert_eq!(edit_version, 0, "no editor token moved");
 
-        drop(req_tx);
-        worker.await.expect("the worker stops with its channel");
         cache.close().await;
         db.drop_db().await;
     }
@@ -6991,7 +7785,13 @@ mod tests {
 
         // A memory backend has no mirror, so the swap is refused.
         assert!(
-            !go_offline(&mut backend, &mut refresher, &mut seen, &err),
+            !go_offline(
+                &mut backend,
+                &mut refresher,
+                &mut seen,
+                &mut HintSlot::off(),
+                &err
+            ),
             "a memory backend never swaps"
         );
         assert_eq!(backend.label(), "memory");
@@ -7479,6 +8279,13 @@ mod tests {
             ],
             box_settings::REQUEST_NAMES
         );
+        // MOD-43 M1 P11: served beside them, but not one of them.
+        let choices = StoreRequest::RunOnChoices {
+            item: ids::HTUI_FEAT_1,
+        }
+        .name();
+        assert_eq!(choices, "run_on_choices");
+        assert!(!box_settings::REQUEST_NAMES.contains(&choices));
     }
 
     /// The three agent registry requests are named exactly as `agent_settings::REQUEST_NAMES`
@@ -8326,9 +9133,15 @@ mod tests {
 
         let item = ids::HTUI_FEAT_3;
         match try_serve(&backend, &StoreRequest::RelayView { item }).await {
-            Ok(StoreReply::RelayView { item: asked, view }) => {
+            Ok(StoreReply::RelayView {
+                item: asked,
+                view,
+                live,
+            }) => {
                 assert_eq!(asked, item);
                 assert_eq!(*view, RelayView::default(), "offline the view is empty");
+                // MOD-43 M3 P9: offline nothing is read; the pane labels every live run unknown.
+                assert_eq!(live, LiveView::Offline, "offline the liveness is Offline");
             }
             other => panic!("an offline relay read is an empty view: {other:?}"),
         }
@@ -8723,7 +9536,13 @@ mod tests {
         let mut seen = None;
 
         assert!(
-            go_offline(&mut backend, &mut refresher, &mut seen, &err),
+            go_offline(
+                &mut backend,
+                &mut refresher,
+                &mut seen,
+                &mut HintSlot::off(),
+                &err
+            ),
             "an Online backend swaps"
         );
         assert!(
@@ -8732,7 +9551,13 @@ mod tests {
             backend.label()
         );
         assert!(
-            !go_offline(&mut backend, &mut refresher, &mut seen, &err),
+            !go_offline(
+                &mut backend,
+                &mut refresher,
+                &mut seen,
+                &mut HintSlot::off(),
+                &err
+            ),
             "a second notice of the same drop is no swap"
         );
 
@@ -8767,7 +9592,13 @@ mod tests {
             let mut seen = Some(watcher);
 
             assert!(
-                !go_offline(&mut backend, &mut refresher, &mut seen, &err),
+                !go_offline(
+                    &mut backend,
+                    &mut refresher,
+                    &mut seen,
+                    &mut HintSlot::off(),
+                    &err
+                ),
                 "{was} is not Online: no swap"
             );
 

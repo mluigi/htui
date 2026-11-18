@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE box SET last_seen_at = clock_timestamp(), executor_seen_at = CASE WHEN jsonb_typeof(settings) = 'object' AND COALESCE(settings->'executor', '\"tui\"'::jsonb) = to_jsonb($2::text) THEN clock_timestamp() ELSE executor_seen_at END WHERE id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "96a4bcc8c190e07754f7cf2e60085de34bbecb531ac50453d10da442ed1cbc48"
+}

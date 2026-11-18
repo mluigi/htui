@@ -2,6 +2,9 @@
 //!
 //! A row of `target` names a kind and a locator (names and addresses, never secrets). Its
 //! status is derived at read time and never stored (D4).
+//!
+//! A `local` row is either the seeded unbound one, the box that starts the run, or bound to one
+//! machine, that machine's worktree driven by its own executor (MOD-43 M1, P1).
 
 use std::collections::BTreeMap;
 
@@ -9,7 +12,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::model::box_::{BoxKind, BoxRow};
+use crate::model::box_::{BoxKind, BoxRow, Executor};
 use crate::model::ids::{BoxId, TargetId};
 use crate::seed::LOCAL_TARGET_ID;
 use crate::store::StoreError;
@@ -97,7 +100,8 @@ fn default_target_value(value: &Value) -> Result<TargetId, StoreError> {
 }
 
 str_enum!(
-    /// `run.target_source` (MOD-130 M2, D7): the cascade level that answered.
+    /// `run.target_source` (MOD-130 M2, D7): the cascade level that answered, or the person's
+    /// pick for one run (MOD-43 M1, P3).
     TargetSource {
         /// The item's own target.
         Item => "item",
@@ -111,6 +115,9 @@ str_enum!(
         Settings => "settings",
         /// No level named one: [`LOCAL_TARGET_ID`] (D2).
         Default => "default",
+        /// The person picked the box for this run, outside the cascade (MOD-43 M1, P3): the
+        /// `local` target bound to that box. [`resolve_target`] never answers it.
+        Picked => "picked",
     }
 );
 
@@ -127,6 +134,7 @@ impl TargetSource {
             Self::Workspace => "its workspace",
             Self::Settings => "the Settings default",
             Self::Default => "the built-in default",
+            Self::Picked => "you, for this run",
         }
     }
 }
@@ -212,10 +220,9 @@ pub enum TargetRefusal {
         /// The handoff item that brings the kind.
         owner: &'static str,
     },
-    /// The target runs on a box that is neither this box nor a child of it (D10).
-    #[error(
-        "target {name} belongs to box {owner}; start the run there (MOD-43) or choose another target"
-    )]
+    /// The target runs on a box that is neither this box nor a child of it (D10). A `local`
+    /// target bound to another machine is not this case: that machine runs it (MOD-43 M1, P5).
+    #[error("target {name} belongs to box {owner}; start the run there or choose another target")]
     BoundElsewhere {
         /// `target.name`.
         name: String,
@@ -230,11 +237,43 @@ pub enum TargetRefusal {
         /// The derived status.
         status: TargetStatus,
     },
+    /// A `local` target bound to another machine whose `box.settings.executor` this build does
+    /// not know (MOD-43 M1, P5): neither role there would claim the run (I-1, fail closed).
+    #[error(
+        "box {host}'s executor `{executor}` is not known to this build; set it in Settings › \
+         Boxes or choose another box"
+    )]
+    UnknownExecutor {
+        /// `target.name`.
+        name: String,
+        /// The bound machine's hostname.
+        host: String,
+        /// The executor as stored ([`Executor::as_str`]).
+        executor: String,
+    },
+    /// A `local` target bound to another machine that has no checkout of some repo of the run's
+    /// scope (MOD-43 M1, P7): no `repo_box_path` row for it on that box. The engine computes it;
+    /// [`run_start_refusal`] never answers it.
+    #[error(
+        "box {host} has no checkout of {}; open htui on that box and set the path in Settings › \
+         Hierarchy, or choose another box",
+        .repos.join(", ")
+    )]
+    NoCheckout {
+        /// `target.name`.
+        name: String,
+        /// The bound machine's hostname.
+        host: String,
+        /// The repos with no checkout there, by name, in scope order.
+        repos: Vec<String>,
+    },
 }
 
 /// Why a run on `binding` cannot start on box `here`, or `None` (MOD-130 M2, D1, D10). First
 /// match wins: retired; kind not in `runnable` (owner from [`TargetKind::owner`]); `host` (or
-/// `bound` when it is a machine) is not `here`; [`Target::status_with`] is not `Ready`.
+/// `bound` when it is a machine) is not `here`, except for a `local` target, which that machine
+/// runs (MOD-43 M1, P5); a `local` target on another machine whose [`Executor::of`] is
+/// [`Executor::Other`]; [`Target::status_with`] is not `Ready`.
 #[must_use]
 pub fn run_start_refusal(
     binding: &TargetBinding,
@@ -260,10 +299,19 @@ pub fn run_start_refusal(
             .filter(|bound| bound.kind == BoxKind::Machine)
     });
     if let Some(machine) = machine.filter(|machine| machine.id != here) {
-        return Some(TargetRefusal::BoundElsewhere {
-            name: name(),
-            owner: machine.id,
-        });
+        if target.kind != TargetKind::Local {
+            return Some(TargetRefusal::BoundElsewhere {
+                name: name(),
+                owner: machine.id,
+            });
+        }
+        if let Executor::Other(executor) = Executor::of(&machine.settings) {
+            return Some(TargetRefusal::UnknownExecutor {
+                name: name(),
+                host: machine.hostname.clone(),
+                executor,
+            });
+        }
     }
     match target.status_with(runnable, binding.bound.as_ref(), binding.host.as_ref()) {
         TargetStatus::Ready => None,
@@ -281,12 +329,17 @@ pub fn runs_on(binding: &TargetBinding, here: BoxId) -> BoxId {
 }
 
 /// The box that drives a run on `binding` started on `here`, as `NewRun.executing_box_id`
-/// (MOD-130 M3, D8, P1): `None` for `enrolled` (its own worker drives it) and whenever the work
-/// runs on `here` (local), where `COALESCE(executing_box_id, target_box_id)` already names
-/// `here`; else `Some(here)`.
+/// (MOD-130 M3, D8, P1): `None` for `enrolled` (its own worker drives it), for `local` (the
+/// machine it is bound to drives it with its own executor, MOD-43 M1, P5) and whenever the work
+/// runs on `here`, where `COALESCE(executing_box_id, target_box_id)` already names the driver;
+/// else `Some(here)`.
 #[must_use]
 pub fn driver_of(binding: &TargetBinding, here: BoxId) -> Option<BoxId> {
-    (binding.target.kind != TargetKind::Enrolled && runs_on(binding, here) != here).then_some(here)
+    (!matches!(
+        binding.target.kind,
+        TargetKind::Local | TargetKind::Enrolled
+    ) && runs_on(binding, here) != here)
+        .then_some(here)
 }
 
 /// The Settings level of the cascade (MOD-130 M2, P5, D3): the [`DEFAULT_TARGET_KEY`] entry of
@@ -345,7 +398,9 @@ pub struct Target {
     pub kind: TargetKind,
     /// `target.locator` (`JSONB` object): names and addresses only, never values.
     pub locator: Value,
-    /// `target.box_id`: the box the target runs on once bound; always `None` on `local` (D2).
+    /// `target.box_id`: the box the target runs on once bound. On `local`, `None` is the box that
+    /// starts the run (D2), and a machine's id is that machine's worktree, driven by its own
+    /// executor (MOD-43 M1, P1; [`box_target`](crate::store::WriteStore::box_target)).
     pub box_id: Option<BoxId>,
     /// `target.probed_at`: the last probe of the bound box through this target.
     pub probed_at: Option<DateTime<Utc>>,
@@ -409,7 +464,9 @@ impl Target {
 }
 
 /// A target to create (MOD-130 M1, P4): never `local`, and never bound to a box here, since only
-/// [`attach_child_box`](crate::store::WriteStore::attach_child_box) binds one in M1.
+/// [`attach_child_box`](crate::store::WriteStore::attach_child_box) binds one in M1. A machine's
+/// bound `local` row comes from [`box_target`](crate::store::WriteStore::box_target) alone
+/// (MOD-43 M1, P2).
 #[derive(Debug, Clone, PartialEq)]
 pub struct NewTarget {
     /// `target.id`, minted by the caller.
@@ -467,6 +524,24 @@ pub fn target_name_refusal(name: &str) -> Option<String> {
         || name != name.trim();
     refused.then(|| target_name_refused(name))
 }
+
+/// The two names [`box_target`](crate::store::WriteStore::box_target) gives a machine's `local`
+/// row (MOD-43 M1, P2), first choice first: the hostname cut to 64 chars, then,
+/// when another target holds that, the hostname cut to 53 chars followed by
+/// ` (<the first 8 hex of the box id>)`, 64 chars at most. Both stores call this, so the names
+/// cannot drift.
+#[must_use]
+pub fn box_target_names(hostname: &str, box_id: BoxId) -> [String; 2] {
+    let cut = |max: usize| hostname.chars().take(max).collect::<String>();
+    let hex = box_id.as_uuid().simple().to_string();
+    [
+        cut(TARGET_NAME_MAX),
+        format!("{} ({})", cut(BOX_TARGET_HOST_MAX), &hex[..8]),
+    ]
+}
+
+/// The hostname's share of a suffixed [`box_target_names`] name: 64 less ` (` + 8 hex + `)`.
+const BOX_TARGET_HOST_MAX: usize = TARGET_NAME_MAX - 11;
 
 /// Why `locator` cannot be stored (MOD-130 M1, blueprint B4, B6), or `None`. First match wins:
 /// a NUL anywhere; not an object; a key at any depth whose normalisation (ASCII-lowercased, with
@@ -814,7 +889,8 @@ mod tests {
         }
     }
 
-    /// `chk_run_target_source`'s list in `0040_execution_targets.sql`, in order (MOD-130 M2, D7).
+    /// `chk_run_target_source`'s list in `0040_execution_targets.sql`, in order (MOD-130 M2, D7),
+    /// with `0047_box_local_target.sql`'s `picked` last (MOD-43 M1, P3).
     #[test]
     fn target_source_matches_the_check_list() {
         let sources: Vec<_> = TargetSource::ALL.iter().map(|s| s.as_str()).collect();
@@ -826,7 +902,8 @@ mod tests {
                 "project",
                 "workspace",
                 "settings",
-                "default"
+                "default",
+                "picked"
             ]
         );
         for &source in TargetSource::ALL {
@@ -841,6 +918,26 @@ mod tests {
                 source
             );
         }
+    }
+
+    /// MOD-43 M1 (P2): a short hostname is the name as is; a long one is cut to 64 chars, and
+    /// its suffixed form to 53 plus ` (<8 hex>)`, 64 in all. Cut by chars, never inside one.
+    #[test]
+    fn box_target_names_cut_by_chars_and_suffix_the_box_id() {
+        let id = BoxId::from_uuid(uuid::Uuid::from_u128(
+            0x0123_4567_89ab_cdef_0000_0000_0000_0001,
+        ));
+        assert_eq!(
+            box_target_names("dev-box", id),
+            ["dev-box".to_owned(), "dev-box (01234567)".to_owned()]
+        );
+        let long = "é".repeat(70);
+        let [plain, suffixed] = box_target_names(&long, id);
+        assert_eq!(plain, "é".repeat(64));
+        assert_eq!(suffixed, format!("{} (01234567)", "é".repeat(53)));
+        assert_eq!(suffixed.chars().count(), TARGET_NAME_MAX);
+        assert_eq!(target_name_refusal(&plain), None);
+        assert_eq!(target_name_refusal(&suffixed), None);
     }
 
     /// MOD-130 M2 R1 F1: the phrase a target refusal names its level with, one per source.
@@ -859,6 +956,7 @@ mod tests {
                 ("workspace", "its workspace"),
                 ("settings", "the Settings default"),
                 ("default", "the built-in default"),
+                ("picked", "you, for this run"),
             ]
         );
     }
@@ -1050,6 +1148,72 @@ mod tests {
             ),
             None
         );
+
+        // MOD-43 M1 (P5): a local target bound to another machine runs, on that machine.
+        let mut other = a_box(&[], &[]);
+        other.hostname = "far".to_owned();
+        let mut on_other = target(TargetKind::Local);
+        on_other.box_id = Some(other.id);
+        assert_eq!(
+            run_start_refusal(
+                &binding(on_other.clone(), Some(other.clone()), Some(other.clone())),
+                here,
+                RUNNABLE_KINDS
+            ),
+            None,
+            "a local target bound to another machine is runnable"
+        );
+        // Bound to here itself, it runs as well, whatever executor here names.
+        let mut here_named = here_box.clone();
+        here_named.settings = json!({ "executor": "container" });
+        let mut on_here = target(TargetKind::Local);
+        on_here.box_id = Some(here);
+        assert_eq!(
+            run_start_refusal(
+                &binding(on_here, Some(here_named.clone()), Some(here_named)),
+                here,
+                RUNNABLE_KINDS
+            ),
+            None,
+            "here's own executor is the runtime's check, not this one"
+        );
+        // An executor this build does not know on that machine is refused, after NotRunnable.
+        other.settings = json!({ "executor": "container" });
+        assert_eq!(
+            run_start_refusal(
+                &binding(on_other.clone(), Some(other.clone()), Some(other.clone())),
+                here,
+                RUNNABLE_KINDS
+            ),
+            Some(TargetRefusal::UnknownExecutor {
+                name: on_other.name.clone(),
+                host: "far".to_owned(),
+                executor: "container".to_owned(),
+            })
+        );
+        assert_eq!(
+            run_start_refusal(
+                &binding(on_other.clone(), Some(other.clone()), Some(other.clone())),
+                here,
+                &[]
+            ),
+            Some(TargetRefusal::NotRunnable {
+                name: on_other.name.clone(),
+                kind: TargetKind::Local,
+                owner: "a later item"
+            }),
+            "NotRunnable comes before UnknownExecutor"
+        );
+        // A worker box is a known executor.
+        other.settings = json!({ "executor": "worker" });
+        assert_eq!(
+            run_start_refusal(
+                &binding(on_other.clone(), Some(other.clone()), Some(other)),
+                here,
+                RUNNABLE_KINDS
+            ),
+            None
+        );
     }
 
     /// The sentences are the contract (MOD-130 M2, P6): pinned verbatim.
@@ -1087,7 +1251,25 @@ mod tests {
                     owner,
                 },
                 "target rust belongs to box 00000000-0000-4000-8000-0000000000b0; start the run \
-                 there (MOD-43) or choose another target",
+                 there or choose another target",
+            ),
+            (
+                TargetRefusal::UnknownExecutor {
+                    name: "far".to_owned(),
+                    host: "far".to_owned(),
+                    executor: "container".to_owned(),
+                },
+                "box far's executor `container` is not known to this build; set it in Settings \
+                 › Boxes or choose another box",
+            ),
+            (
+                TargetRefusal::NoCheckout {
+                    name: "far".to_owned(),
+                    host: "far".to_owned(),
+                    repos: vec!["htui".to_owned(), "docs".to_owned()],
+                },
+                "box far has no checkout of htui, docs; open htui on that box and set the path \
+                 in Settings › Hierarchy, or choose another box",
             ),
             (
                 TargetRefusal::NotReady {
@@ -1176,9 +1358,21 @@ mod tests {
         let mut enrolled = target(TargetKind::Enrolled);
         enrolled.box_id = Some(other.id);
         assert_eq!(
-            driver_of(&binding(enrolled, Some(other.clone()), Some(other)), here),
+            driver_of(
+                &binding(enrolled, Some(other.clone()), Some(other.clone())),
+                here
+            ),
             None,
             "enrolled on another machine"
+        );
+
+        // MOD-43 M1 (P5): a local target bound to another machine is driven by that machine.
+        let mut local = target(TargetKind::Local);
+        local.box_id = Some(other.id);
+        assert_eq!(
+            driver_of(&binding(local, Some(other.clone()), Some(other)), here),
+            None,
+            "local bound to another machine"
         );
     }
 

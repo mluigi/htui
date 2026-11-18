@@ -39,8 +39,9 @@ use htui_core::model::{
     RequirementArea, RequirementFilter, RequirementId, RequirementRevision, RequirementSpec,
     RequirementState, Resolution, ResolvedInput, Run, RunId, RunKind, RunLanding, RunMode,
     RunStatus, RunStep, RunStepCommit, RunStepSummary, RunStepTree, RunSummary, Scope,
-    SessionEvent, Status, StepGraphId, StepId, StepOpening, StepStatus, ToolCallCount, Transport,
-    UpstreamEntry, UserId, VerifyOutcome, WaitingCandidate, WorkspaceId, WorkspaceSummary,
+    SessionEvent, Status, StepGraphId, StepId, StepOpening, StepStatus, StepTail, ToolCallCount,
+    Transport, UpstreamEntry, UserId, VerifyOutcome, WaitingCandidate, WorkspaceId,
+    WorkspaceSummary,
 };
 use htui_core::model::{ArtifactLinkKind, IntegrateMode, LinkedDocument};
 use htui_core::model::{PlanScope, PlanStatus, RunPlan, RunPlanId};
@@ -494,6 +495,21 @@ fn get<'r, T: sqlx::Decode<'r, sqlx::Sqlite> + sqlx::Type<sqlx::Sqlite>>(
 // ------------------------------------------------------------------------------------------------
 // The seven `ReadStore` methods
 // ------------------------------------------------------------------------------------------------
+
+/// One mirrored `session_event` row, as `step_events` and `step_tail` select it.
+fn session_event_of(row: &SqliteRow) -> Result<SessionEvent> {
+    Ok(SessionEvent {
+        run_step_id: uuid_col("session_event.run_step_id", &text(row, "run_step_id")?)?,
+        seq: get(row, "seq")?,
+        turn: get(row, "turn")?,
+        kind: get::<EventKind>(row, "kind")?,
+        role: get::<EventRole>(row, "role")?,
+        tool_call_id: opt_text(row, "tool_call_id")?,
+        payload: json_col("session_event.payload", &text(row, "payload")?)?,
+        raw: opt_json_col("session_event.raw", opt_text(row, "raw")?.as_deref())?,
+        at: ts_col("session_event.at", get(row, "at")?)?,
+    })
+}
 
 impl ReadStore for CacheStore {
     async fn items(&self, scope: &Scope, filter: &ItemFilter) -> Result<Vec<ItemSummary>> {
@@ -966,21 +982,42 @@ impl ReadStore for CacheStore {
         }
 
         rows.iter()
-            .map(|row| {
-                Ok(SessionEvent {
-                    run_step_id: uuid_col("session_event.run_step_id", &text(row, "run_step_id")?)?,
-                    seq: get(row, "seq")?,
-                    turn: get(row, "turn")?,
-                    kind: get::<EventKind>(row, "kind")?,
-                    role: get::<EventRole>(row, "role")?,
-                    tool_call_id: opt_text(row, "tool_call_id")?,
-                    payload: json_col("session_event.payload", &text(row, "payload")?)?,
-                    raw: opt_json_col("session_event.raw", opt_text(row, "raw")?.as_deref())?,
-                    at: ts_col("session_event.at", get(row, "at")?)?,
-                })
-            })
+            .map(session_event_of)
             .collect::<Result<Vec<_>>>()
             .map(Some)
+    }
+
+    /// MOD-43 M2 P3: `run_step` first, then its `session_event` rows from `from` on. Two reads
+    /// rather than one statement because the mirror's file has a single writer and is static
+    /// offline, so nothing commits between them that a snapshot would have to hide.
+    async fn step_tail(&self, step: StepId, from: i32) -> Result<Option<StepTail>> {
+        let Some(head) = sqlx::query("SELECT run_id, status FROM run_step WHERE id = ?")
+            .bind(step.to_string())
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(map_sqlx)?
+        else {
+            return Ok(None);
+        };
+        let run: RunId = uuid_col("run_step.run_id", &text(&head, "run_id")?)?;
+        let status = get::<StepStatus>(&head, "status")?;
+
+        let rows = sqlx::query(
+            "SELECT run_step_id, seq, turn, kind, role, tool_call_id, payload, raw, at \
+               FROM session_event WHERE run_step_id = ? AND seq >= ? ORDER BY seq",
+        )
+        .bind(step.to_string())
+        .bind(from.max(0))
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_sqlx)?;
+        let events = rows.iter().map(session_event_of).collect::<Result<_>>()?;
+
+        Ok(Some(StepTail {
+            run,
+            status,
+            events,
+        }))
     }
 
     // -------------------------------------------------------------------------------------------

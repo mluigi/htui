@@ -137,8 +137,8 @@ async fn start_reports_the_pending_count_over_a_bare_database() {
     };
     assert_eq!(
         db.migrations_at_connect,
-        MigrationState::Pending(46),
-        "the harness left the schema unapplied: forty-six embedded migrations, through MOD-166 M1's 0046_memory_freshness.sql"
+        MigrationState::Pending(49),
+        "the harness left the schema unapplied: forty-nine embedded migrations, through MOD-43 M3's 0049_liveness_evidence.sql"
     );
     let root = tempfile::tempdir().expect("temp root");
 
@@ -152,9 +152,9 @@ async fn start_reports_the_pending_count_over_a_bare_database() {
 
     match next_event(&mut started, "a bare database").await {
         ConnEvent::MigrationsPending(_, pending) => assert_eq!(
-            pending, 46,
-            "all forty-six embedded migrations are waiting (R-STO-5: nothing is applied unasked); \
-             forty-six embedded migrations, through MOD-166 M1's 0046_memory_freshness.sql"
+            pending, 49,
+            "all forty-nine embedded migrations are waiting (R-STO-5: nothing is applied unasked); \
+             forty-nine embedded migrations, through MOD-43 M3's 0049_liveness_evidence.sql"
         ),
         other => panic!("expected MigrationsPending, got {other:?}"),
     }
@@ -238,9 +238,9 @@ async fn apply_migrations_then_persist_writes_a_minted_id_back() {
     };
     assert_eq!(
         db.migrations_at_connect,
-        MigrationState::Pending(46),
-        "the store was handed back before any registration (forty-six embedded migrations, \
-         through MOD-166 M1's 0046_memory_freshness.sql)"
+        MigrationState::Pending(49),
+        "the store was handed back before any registration (forty-nine embedded migrations, \
+         through MOD-43 M3's 0049_liveness_evidence.sql)"
     );
 
     // The schema and the single `app_user` exist before this store registers, so the other

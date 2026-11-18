@@ -30,9 +30,9 @@ use htui_core::model::{
     ResolveScope, ResolvedGraph, ResolvedInput, ResolvedPhase, Run, RunId, RunKind, RunMode,
     RunStatus, RunStep, RunStepCommit, RunStepSummary, RunStepTree, RunSummary, Scope,
     SessionEvent, Skill, SkillBindingId, SkillId, SkillVersion, Split, Status, StepGraph,
-    StepGraphId, StepGraphPhase, StepId, StepStatus, ToolCallCount, UpstreamEntry, UserId,
-    VerifyOutcome, WaitingCandidate, Workspace, WorkspaceBoxPath, WorkspaceId, WorkspaceProject,
-    WorkspaceSummary,
+    StepGraphId, StepGraphPhase, StepId, StepStatus, StepTail, ToolCallCount, UpstreamEntry,
+    UserId, VerifyOutcome, WaitingCandidate, Workspace, WorkspaceBoxPath, WorkspaceId,
+    WorkspaceProject, WorkspaceSummary,
 };
 use htui_core::model::{ArtifactLinkKind, LinkedDocument};
 use htui_core::model::{
@@ -602,6 +602,66 @@ impl ReadStore for PgStore {
         .map_err(map_sqlx)?;
 
         Ok((!events.is_empty()).then_some(events))
+    }
+
+    /// MOD-43 M2 P3: the step's run and status with its rows from `from` on, in **one
+    /// statement**, so the status and the rows share a snapshot and a terminal status never
+    /// comes with a row set read before the last flush committed. The `LEFT JOIN` keeps the
+    /// step's row when no event matches; its event columns are then all `NULL`, and such a row
+    /// carries no event. No `run_step` row at all is `Ok(None)`.
+    async fn step_tail(&self, step: StepId, from: i32) -> Result<Option<StepTail>> {
+        let rows = sqlx::query!(
+            r#"
+            SELECT s.run_id        AS "run_id!: RunId",
+                   s.status        AS "status!: StepStatus",
+                   e.seq           AS "seq?",
+                   e.turn          AS "turn?",
+                   e.kind          AS "kind?: htui_core::model::EventKind",
+                   e.role          AS "role?: htui_core::model::EventRole",
+                   e.tool_call_id,
+                   e.payload       AS "payload?",
+                   e.raw,
+                   e.at            AS "at?"
+              FROM run_step s
+              LEFT JOIN session_event e ON e.run_step_id = s.id AND e.seq >= $2
+             WHERE s.id = $1
+             ORDER BY e.seq
+            "#,
+            step.as_uuid(),
+            from.max(0),
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_sqlx)?;
+
+        let Some(first) = rows.first() else {
+            return Ok(None);
+        };
+        let (run, status) = (first.run_id, first.status);
+        let mut events = Vec::with_capacity(rows.len());
+        for row in rows {
+            let (Some(seq), Some(turn), Some(kind), Some(role), Some(payload), Some(at)) =
+                (row.seq, row.turn, row.kind, row.role, row.payload, row.at)
+            else {
+                continue; // the step's row with no event joined
+            };
+            events.push(SessionEvent {
+                run_step_id: step,
+                seq,
+                turn,
+                kind,
+                role,
+                tool_call_id: row.tool_call_id,
+                payload,
+                raw: row.raw,
+                at,
+            });
+        }
+        Ok(Some(StepTail {
+            run,
+            status,
+            events,
+        }))
     }
 
     // -------------------------------------------------------------------------------------------

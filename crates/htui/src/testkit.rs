@@ -1010,6 +1010,7 @@ mod tests {
                     mode: RunMode::Manual,
                     repo_scope: None,
                     workspace: Some(ids::WORKSPACE_PLATFORM),
+                    on: None,
                 },
             ))));
         harness.app().update(Action::SetScope {

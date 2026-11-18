@@ -1524,6 +1524,19 @@ impl<H: htui_core::store::WorkerHost, P: ReplySink> RunRuntime<H, P> {
         Duration::from_millis(self.shared.sweep_every.load(Ordering::SeqCst))
     }
 
+    /// MOD-43 M2 P6: a hint the store worker heard, as one frame to every subscriber of its item,
+    /// at each one's address, through the same publisher the walks use. Writes and reads nothing.
+    pub fn publish_hint(&self, frame: &RunFrame) {
+        self.shared.publisher.publish(frame);
+    }
+
+    /// MOD-43 M2 P6: the catch-up after the hint listener (re)connects, when any item may have
+    /// moved unheard: every subscriber a `Hinted` frame of its own item, with no run. Writes and
+    /// reads nothing.
+    pub fn hint_every_subscriber(&self) {
+        self.shared.publisher.publish_each(&FrameKind::Hinted);
+    }
+
     /// D158, D189, D190: one recovery sweep on a task of its own. Returns at once: the tick is
     /// skipped while a sweep is still running, and nothing happens without a server.
     ///
@@ -3228,7 +3241,8 @@ async fn run_request<H: htui_core::store::WorkerHost, P: ReplySink>(
             mode,
             repo_scope,
             workspace,
-        }) => start_run(ctx, item, mode, repo_scope, workspace).await,
+            on,
+        }) => start_run(ctx, item, mode, repo_scope, workspace, on).await,
         OrchRequest::Command(Command::Unblock { item }) => unblock(ctx, item).await,
         OrchRequest::Command(Command::Collect { run, consents }) => {
             collect(ctx, run, consents).await;
@@ -3307,6 +3321,7 @@ async fn start_run<H: htui_core::store::WorkerHost, P: ReplySink>(
     mode: htui_core::model::RunMode,
     repo_scope: Option<Vec<RepoId>>,
     workspace: Option<WorkspaceId>,
+    on: Option<BoxId>,
 ) {
     let _ = ctx.tag.item.set(item);
     let kit = match Kit::read(&ctx.shared, &ctx.host, true).await {
@@ -3322,10 +3337,14 @@ async fn start_run<H: htui_core::store::WorkerHost, P: ReplySink>(
     if ctx.shared.walks.closed() {
         return ctx.refuse(PREEMPTED.to_owned());
     }
-    let run = match engine.enqueue(item, mode, repo_scope, workspace).await {
-        Ok(run) => run,
+    let row = match engine
+        .enqueue_on(item, mode, repo_scope, workspace, on)
+        .await
+    {
+        Ok(row) => row,
         Err(err) => return ctx.refuse(err.to_string()),
     };
+    let run = row.id;
     // Blueprint B-9: the run is this task's before anything awaits, so a claim scan that read it
     // meanwhile skips it.
     let walk = ctx.shared.walks.child(run);
@@ -3342,12 +3361,22 @@ async fn start_run<H: htui_core::store::WorkerHost, P: ReplySink>(
             },
         });
     }
-    // M5 D84: read now, so a refused claim joins the queue with no await after the refusal.
-    let queued_at = htui_core::store::WorkerStore::run(&kit.writer, run)
-        .await
-        .ok()
-        .flatten()
-        .map_or_else(|| ctx.shared.clock.now(), |row| row.queued_at);
+    // MOD-43 M1 (P9): a run another box drives (a machine picked or cascaded to) is queued for
+    // it, as the hand-back above: that box claims it, and nothing here queues it for a retry.
+    // R1b: the driver is the enqueued row's, never a read after it that could fail.
+    if row.driver() != kit.box_id {
+        return ctx.done(CommandOutcome::Started {
+            run,
+            rest: Rest {
+                run: RunStatus::Queued,
+                position: None,
+                failure: None,
+            },
+        });
+    }
+    // M5 D84: the enqueued row's, so a refused claim joins the queue with no await after the
+    // refusal.
+    let queued_at = row.queued_at;
 
     let Some(guard) = ctx.shared.lock_unless_cancelled(run, &walk).await else {
         return ctx.refuse(PREEMPTED.to_owned());
@@ -4931,6 +4960,81 @@ mod tests {
             sink.frames_of(ids::HTUI_FEAT_1),
             [11],
             "at its later subscription's address"
+        );
+    }
+
+    /// MOD-43 M2 P6: a hint goes out through `publish`, so it reaches the subscribers of its
+    /// item, each at its own address, and nobody else; its run rides along.
+    #[tokio::test]
+    async fn publish_hint_reaches_only_the_items_subscribers() {
+        let backend = Backend::memory(MemStore::demo());
+        let sink = Recording::default();
+        let mut runtime = runtime();
+        subscribe(&mut runtime, &backend, &sink, 10, ids::HTUI_ANA_2).await;
+        subscribe(&mut runtime, &backend, &sink, 20, ids::HTUI_ANA_2).await;
+        subscribe(&mut runtime, &backend, &sink, 30, ids::HTUI_FEAT_1).await;
+
+        runtime.publish_hint(&RunFrame {
+            item: ids::HTUI_ANA_2,
+            run: Some(ids::RUN_8),
+            kind: FrameKind::Hinted,
+        });
+        let replies = std::mem::take(&mut *sink.0.lock().unwrap_or_else(PoisonError::into_inner));
+        let mut reached: Vec<u64> = replies
+            .iter()
+            .map(|(addr, reply)| {
+                assert!(
+                    matches!(reply, RunReply::Frame(RunFrame { item, run: Some(run), kind: FrameKind::Hinted })
+                        if *item == ids::HTUI_ANA_2 && *run == ids::RUN_8),
+                    "{reply:?} at {addr}"
+                );
+                *addr
+            })
+            .collect();
+        reached.sort_unstable();
+        assert_eq!(reached, [10, 20], "the item's subscribers, and only they");
+
+        runtime.publish_hint(&RunFrame {
+            item: ids::HTUI_FEAT_1,
+            run: None,
+            kind: FrameKind::Events {
+                step: ids::STEP_PLAN,
+            },
+        });
+        assert_eq!(sink.frames_of(ids::HTUI_FEAT_1), [30]);
+    }
+
+    /// MOD-43 M2 P6: the catch-up sends every subscriber one `Hinted` frame of its own item, with
+    /// no run; with nobody subscribed it sends nothing.
+    #[tokio::test]
+    async fn hint_every_subscriber_sends_each_its_own_item() {
+        let backend = Backend::memory(MemStore::demo());
+        let sink = Recording::default();
+        let mut runtime = runtime();
+        runtime.hint_every_subscriber();
+        assert!(sink.frames_of(ids::HTUI_ANA_2).is_empty(), "nobody to hint");
+
+        subscribe(&mut runtime, &backend, &sink, 10, ids::HTUI_ANA_2).await;
+        subscribe(&mut runtime, &backend, &sink, 20, ids::HTUI_FEAT_1).await;
+        runtime.hint_every_subscriber();
+        let mut replies =
+            std::mem::take(&mut *sink.0.lock().unwrap_or_else(PoisonError::into_inner));
+        replies.sort_unstable_by_key(|(addr, _)| *addr);
+        let reached: Vec<(u64, ItemId)> = replies
+            .into_iter()
+            .map(|(addr, reply)| match reply {
+                RunReply::Frame(RunFrame {
+                    item,
+                    run: None,
+                    kind: FrameKind::Hinted,
+                }) => (addr, item),
+                other => panic!("only run-less `Hinted` frames, got {other:?} at {addr}"),
+            })
+            .collect();
+        assert_eq!(
+            reached,
+            [(10, ids::HTUI_ANA_2), (20, ids::HTUI_FEAT_1)],
+            "one frame each, of its own item"
         );
     }
 }
@@ -7121,6 +7225,180 @@ mod role_gate {
         );
     }
 
+    /// A sink that keeps every reply, for a case that reads a command's answer.
+    #[derive(Debug, Clone, Default)]
+    struct Kept(Arc<StdMutex<Vec<RunReply>>>);
+
+    impl ReplySink for Kept {
+        type Addr = u64;
+        type Subscriber = u64;
+
+        fn subscriber(addr: &u64) -> u64 {
+            *addr
+        }
+
+        fn send(&self, _to: &u64, reply: RunReply) {
+            self.0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(reply);
+        }
+    }
+
+    /// MOD-43 M1 (P9), as `htui`'s `on_a_worker_box_start_run_only_queues`: a TUI's `StartRun`
+    /// picked for another machine answers `Started` at `queued`, takes no lease, and neither the
+    /// start nor this runtime's next sweep claims or walks it: the run is that machine's.
+    #[tokio::test]
+    async fn a_start_run_on_another_box_only_queues_it() {
+        start_run_on_another_box(false).await;
+    }
+
+    /// MOD-43 M1 R1b (finding 3): the same start with every read of the run failing still answers
+    /// `queued` and puts nothing on this runtime's claim-retry queue: "queued for another box"
+    /// comes from what the start enqueued, not from a read after it.
+    #[tokio::test]
+    async fn a_start_run_on_another_box_needs_no_run_read() {
+        start_run_on_another_box(true).await;
+    }
+
+    /// `StartRun` picked for a second machine, with [`MemFault::Run`] on through the start when
+    /// `fail_run_read`.
+    ///
+    /// [`MemFault::Run`]: htui_core::store::mem::MemFault::Run
+    async fn start_run_on_another_box(fail_run_read: bool) {
+        let mut data = demo_data();
+        let second = htui_core::model::BoxId::new();
+        let mut row = data
+            .boxes
+            .iter()
+            .find(|row| row.id == ids::BOX)
+            .expect("the fixture box")
+            .clone();
+        row.id = second;
+        row.hostname = "SECOND".to_owned();
+        data.boxes.push(row);
+        let store = seeded(MemStore::from_demo(data)).await;
+        let primary = store
+            .repos(ids::PROJECT_HTUI)
+            .await
+            .expect("the read answers")
+            .into_iter()
+            .find(|repo| repo.is_primary)
+            .expect("seeded adds a primary repo");
+        store
+            .upsert_repo_box_path(&RepoBoxPath {
+                repo_id: primary.id,
+                box_id: second,
+                local_path: "/src/htui".to_owned(),
+                updated_at: Utc::now(),
+            })
+            .await
+            .expect("both rows exist");
+        let scripted = store
+            .agents()
+            .await
+            .expect("the read answers")
+            .into_iter()
+            .find(|summary| summary.agent.enabled)
+            .expect("seeded enables one agent")
+            .agent
+            .id;
+        store
+            .upsert_agent_box(&AgentBox {
+                agent_id: scripted,
+                box_id: second,
+                enabled: true,
+                version: Some("0.0.0-fake".to_owned()),
+                path: None,
+                probed_at: Some(demo_at(0, 0)),
+                quota: None,
+                quota_at: None,
+                updated_at: demo_at(0, 0),
+                probe: Some(json!({ "status": "ready", "source": "probe" })),
+            })
+            .await
+            .expect("the agent_box row lands");
+        let mut factory = DriverFactory::new();
+        factory.register("acp", Box::new(OneTurn));
+        let mut runtime: RunRuntime<Backend, Kept> = RunRuntime::with_parts(
+            Arc::new(FakeIsolator::new()) as Arc<dyn Isolator>,
+            Arc::new(FakeVerifier::new()),
+            factory,
+        )
+        .with_author(Arc::new(OutputAuthor));
+        let backend = Backend::memory(store.clone());
+        let sink = Kept::default();
+
+        store.set_fault(htui_core::store::mem::MemFault::Run, fail_run_read);
+        runtime
+            .serve_request(
+                &backend,
+                &sink,
+                1,
+                RunRequest::Orch(crate::OrchRequest::Command(htui_orch::Command::StartRun {
+                    item: ids::HTUI_FEAT_3,
+                    mode: RunMode::Manual,
+                    repo_scope: None,
+                    workspace: None,
+                    on: Some(second),
+                })),
+                &LiveChats::default(),
+            )
+            .await;
+        assert!(runtime.settle(PATIENCE).await.is_empty(), "no task stuck");
+        store.set_fault(htui_core::store::mem::MemFault::Run, false);
+        assert!(
+            runtime
+                .shared
+                .queued
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_empty(),
+            "nothing waits on this runtime's claim retry"
+        );
+        let answers: Vec<_> = sink
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .filter_map(|reply| match reply {
+                RunReply::Orch(crate::OrchReply::Done(outcome)) => Some((**outcome).clone()),
+                RunReply::Failed { message, .. } => panic!("the start was refused: {message}"),
+                _ => None,
+            })
+            .collect();
+        let [htui_orch::CommandOutcome::Started { run, rest }] = answers.as_slice() else {
+            panic!("one `Started` answer: {answers:?}");
+        };
+        assert_eq!(
+            (rest.run, rest.position, rest.failure.clone()),
+            (RunStatus::Queued, None, None)
+        );
+        let run = *run;
+
+        runtime.sweep_with(&backend, &sink);
+        assert!(runtime.settle(PATIENCE).await.is_empty(), "no task stuck");
+        let row = store
+            .run(run)
+            .await
+            .expect("the read answers")
+            .expect("the run");
+        assert_eq!(
+            (row.status, row.lease_box_id, row.lease_expires_at),
+            (RunStatus::Queued, None, None),
+            "SECOND claims it, not this TUI"
+        );
+        assert_eq!(row.driver(), second);
+        assert!(
+            store
+                .run_steps(run)
+                .await
+                .expect("the read answers")
+                .is_empty(),
+            "nothing walked"
+        );
+    }
+
     /// MOD-138 M3 D3 (V13, V14): an `AnswerGate` sent while a walk drains waits on the run's
     /// lock, announced by one `Waiting` frame, and lands once the walk ended. On the diamond,
     /// `plan` parks at its gate while `implement`'s session is held; the walk drains on it, the
@@ -7173,6 +7451,7 @@ mod role_gate {
                     mode: RunMode::Manual,
                     repo_scope: None,
                     workspace: None,
+                    on: None,
                 })),
                 &live,
             )

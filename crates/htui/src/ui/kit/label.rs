@@ -10,8 +10,8 @@ use htui_agent::event::{PlanEntryStatus, StopReason, ToolKind};
 use htui_agent::probe::ProbeStatus;
 use htui_core::model::{
     Activation, Billing, BindingKind, BindingLevel, CitationKind, CommandQueue, Gate, GateOutcome,
-    Isolation, LinkKind, McpTransport, OsFamily, Priority, RequirementState, Resolution, RunKind,
-    RunMode, RunStatus, StepStatus, Transport, WorkspaceLifecycle,
+    Isolation, LinkKind, Liveness, McpTransport, OsFamily, Priority, RequirementState, Resolution,
+    RunKind, RunLiveness, RunMode, RunStatus, StepStatus, Transport, Why, WorkspaceLifecycle,
 };
 use htui_core::prompt::BudgetSource;
 use ratatui::style::Style;
@@ -134,6 +134,45 @@ pub const fn run_status(status: RunStatus) -> Mark {
         RunStatus::Done => DONE,
         RunStatus::Failed => FAILED,
         RunStatus::Cancelled => CANCELLED,
+    }
+}
+
+/// MOD-43 M3 P8: a running step's liveness, its glyph and word; the age and the detail are the
+/// Runs pane's. *Unknown* reads dim when it only means offline (nothing was read), and needs you
+/// when the lease shows the walk is gone.
+#[must_use]
+pub const fn liveness(label: &Liveness) -> Mark {
+    match label {
+        Liveness::Working { .. } => mark("◉", "working", Tone::Running),
+        Liveness::Quiet(_) => mark("◎", "quiet", Tone::Idle),
+        Liveness::WaitingOnYou { .. } => mark("⚠", "waiting on you", Tone::NeedsYou),
+        Liveness::Overdue { .. } => mark("⧗", "overdue", Tone::NeedsYou),
+        Liveness::Unknown(why) => unknown(why),
+    }
+}
+
+/// MOD-43 M3 P8: a run's own liveness: a queued run's executor (`◌ queued`, [`run_status`]'s
+/// mark, while it checks in; `⊗ no worker` when it does not, or is not one this build knows), or
+/// a running run's *unknown*.
+#[must_use]
+pub const fn run_liveness(label: &RunLiveness) -> Mark {
+    match label {
+        RunLiveness::Waiting { .. } => run_status(RunStatus::Queued),
+        RunLiveness::NoWorker { .. } | RunLiveness::UnknownExecutor { .. } => {
+            mark("⊗", "no worker", Tone::NeedsYou)
+        }
+        RunLiveness::Unknown(why) => unknown(why),
+        RunLiveness::Offline => unknown(&Why::Offline),
+    }
+}
+
+/// *Unknown*, dim when it only means offline.
+const fn unknown(why: &Why) -> Mark {
+    match why {
+        Why::Offline => mark("?", "unknown", Tone::Dim),
+        Why::GivenBack { .. } | Why::Lapsed { .. } | Why::NoLease => {
+            mark("?", "unknown", Tone::NeedsYou)
+        }
     }
 }
 
@@ -392,6 +431,8 @@ mod tests {
 
     use super::*;
     use crate::ui::cells::cell_width;
+    use chrono::TimeDelta;
+    use htui_core::model::{Executor, Since};
 
     /// `BudgetSource` has no generated `ALL`, so this list is by hand. It is checked against
     /// [`budget_source_after`], whose `match` stops compiling when a variant is added.
@@ -1019,6 +1060,119 @@ mod tests {
         assert_eq!(plural(2, "option", "options"), "2 options");
         assert_eq!(plural(1, "entry", "entries"), "1 entry");
         assert_eq!(plural(12, "entry", "entries"), "12 entries");
+    }
+
+    /// MOD-43 M3 P8: one of each step label and run label, by name.
+    fn liveness_table() -> Vec<(&'static str, Mark)> {
+        let ago = TimeDelta::seconds(12);
+        vec![
+            ("working", liveness(&Liveness::Working { ago })),
+            ("quiet", liveness(&Liveness::Quiet(Since::Nothing))),
+            (
+                "waiting on you",
+                liveness(&Liveness::WaitingOnYou {
+                    count: 1,
+                    tool: None,
+                    ago,
+                }),
+            ),
+            (
+                "overdue",
+                liveness(&Liveness::Overdue {
+                    past: ago,
+                    deadline: 60,
+                }),
+            ),
+            ("unknown", liveness(&Liveness::Unknown(Why::NoLease))),
+            (
+                "queued",
+                run_liveness(&RunLiveness::Waiting {
+                    host: "build-1".to_owned(),
+                    executor: Executor::Worker,
+                    ago,
+                }),
+            ),
+            (
+                "no worker",
+                run_liveness(&RunLiveness::NoWorker {
+                    host: "build-1".to_owned(),
+                    executor: Executor::Worker,
+                    ago: None,
+                }),
+            ),
+        ]
+    }
+
+    /// MOD-43 M3 P8: every liveness glyph is one cell, glyph and word go together, and no two
+    /// labels read alike without colour.
+    #[test]
+    fn every_liveness_glyph_is_one_cell_and_every_word_is_distinct() {
+        let table = liveness_table();
+        for (name, mark) in &table {
+            assert_eq!(cell_width(mark.glyph), 1, "{name}: {}", mark.glyph);
+            assert_eq!(mark.word, *name, "{name} reads its own word");
+        }
+        for (i, (name, a)) in table.iter().enumerate() {
+            for (other, b) in &table[i + 1..] {
+                assert_ne!(a.word, b.word, "{name} and {other}");
+                assert_ne!(a.glyph, b.glyph, "{name} and {other}");
+            }
+        }
+        let glyphs: Vec<&str> = table.iter().map(|(_, mark)| mark.glyph).collect();
+        assert_eq!(glyphs, ["◉", "◎", "⚠", "⧗", "?", "◌", "⊗"]);
+    }
+
+    /// MOD-43 M3 P8: the tones; an unknown that only means offline is dim, every other unknown
+    /// needs you; a queued run's mark is `run_status`'s.
+    #[test]
+    fn a_liveness_mark_takes_its_tone() {
+        let ago = TimeDelta::seconds(3);
+        let tones: Vec<Tone> = liveness_table().iter().map(|(_, mark)| mark.tone).collect();
+        assert_eq!(
+            tones,
+            [
+                Tone::Running,
+                Tone::Idle,
+                Tone::NeedsYou,
+                Tone::NeedsYou,
+                Tone::NeedsYou,
+                Tone::Idle,
+                Tone::NeedsYou,
+            ]
+        );
+        assert_eq!(liveness(&Liveness::Unknown(Why::Offline)).tone, Tone::Dim);
+        for why in [Why::GivenBack { ago }, Why::Lapsed { ago }, Why::NoLease] {
+            assert_eq!(
+                liveness(&Liveness::Unknown(why.clone())),
+                run_liveness(&RunLiveness::Unknown(why)),
+            );
+        }
+        assert_eq!(
+            run_liveness(&RunLiveness::Offline),
+            liveness(&Liveness::Unknown(Why::Offline))
+        );
+        assert_eq!(
+            run_liveness(&RunLiveness::UnknownExecutor {
+                host: "build-1".to_owned(),
+                executor: "cron".to_owned(),
+            }),
+            run_liveness(&RunLiveness::NoWorker {
+                host: "build-1".to_owned(),
+                executor: Executor::Tui,
+                ago: Some(ago),
+            })
+        );
+        let queued = run_status(RunStatus::Queued);
+        let waiting = run_liveness(&RunLiveness::Waiting {
+            host: "build-1".to_owned(),
+            executor: Executor::Tui,
+            ago,
+        });
+        assert_eq!((waiting.glyph, waiting.word), (queued.glyph, queued.word));
+        assert_eq!(
+            liveness(&Liveness::Quiet(Since::LastEvent { ago })),
+            liveness(&Liveness::Quiet(Since::Started { ago }))
+        );
     }
 
     #[test]

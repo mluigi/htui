@@ -45,7 +45,7 @@ use htui_core::model::{
     RunMemoryWrite, RunStatus, RunStep, RunStepCommit, RunStepTree, RunSummary, Scope,
     SessionEvent, SettleOutcome, Skill, SkillId, SkillPatch, SkillVersion, Status, StepGraph,
     StepGraphId, StepGraphPatch, StepGraphPhase, StepId, StepOpening, StepOutcome, StepPermission,
-    StepStatus, StopMode, ToolCallCount, UpstreamEntry, UserId, WaitingCandidate,
+    StepStatus, StepTail, StopMode, ToolCallCount, UpstreamEntry, UserId, WaitingCandidate,
     WaitingPermission, Workspace, WorkspaceBoxPath, WorkspaceId, WorkspacePatch, WorkspaceProject,
     WorkspaceRunCounts, WorkspaceStop,
 };
@@ -183,6 +183,13 @@ impl ReadStore for Writer {
         match self {
             Self::Memory(store) => store.step_events(step).await,
             Self::Online(pg) => pg.step_events(step).await,
+        }
+    }
+
+    async fn step_tail(&self, step: StepId, from: i32) -> Result<Option<StepTail>> {
+        match self {
+            Self::Memory(store) => store.step_tail(step, from).await,
+            Self::Online(pg) => pg.step_tail(step, from).await,
         }
     }
 
@@ -642,6 +649,27 @@ impl WriteStore for Writer {
         match self {
             Self::Memory(store) => store.delete_target(id).await,
             Self::Online(pg) => pg.delete_target(id).await,
+        }
+    }
+
+    async fn box_target(&self, box_id: BoxId) -> Result<htui_core::model::Target> {
+        match self {
+            Self::Memory(store) => store.box_target(box_id).await,
+            Self::Online(pg) => pg.box_target(box_id).await,
+        }
+    }
+
+    async fn box_choices(&self, item: ItemId) -> Result<htui_core::model::BoxChoices> {
+        match self {
+            Self::Memory(store) => store.box_choices(item).await,
+            Self::Online(pg) => pg.box_choices(item).await,
+        }
+    }
+
+    async fn liveness(&self, item: ItemId) -> Result<htui_core::model::LivenessRead> {
+        match self {
+            Self::Memory(store) => store.liveness(item).await,
+            Self::Online(pg) => pg.liveness(item).await,
         }
     }
 

@@ -409,6 +409,8 @@ pub static DECLARED: &[(&str, Stack<'static>)] = &[
     // MOD-179 M2-D3, M2-D4: appended, so the indices the test pins stay put.
     ("in the Boxes code tools list", views::BOXES_TOOLS),
     ("in the Boxes install question", views::BOXES_CONSENT),
+    // MOD-43 M1 P11: Backlog > Runs' run-on picker, appended likewise.
+    ("in the run-on picker", views::RUNS_PICK),
 ];
 
 impl Keys {
@@ -509,7 +511,9 @@ mod tests {
         // MOD-116 M3 D14: its chooser and forms, 108.
         // MOD-127 M3 T10: the Commands view's three, 111; M3 T11: the Env presets view's, 114.
         // MOD-179 M2: the Boxes code tools list and its install question, 116.
-        assert_eq!(DECLARED.len(), 116);
+        // MOD-43 M1 P11: the run-on picker, 117.
+        assert_eq!(DECLARED.len(), 117);
+        assert_eq!(DECLARED[116], ("in the run-on picker", views::RUNS_PICK));
         assert_eq!(
             DECLARED[101],
             ("in the activity panel", views::ACTIVITY_BROWSE)

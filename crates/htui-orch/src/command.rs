@@ -26,7 +26,7 @@ use std::path::PathBuf;
 
 use htui_agent::driver::AgentSessionRef;
 use htui_core::model::{
-    AgentId, COLLECT_KEY, Claim, CollectConsent, DocumentId, GraphSnapshot, Item, ItemId,
+    AgentId, BoxId, COLLECT_KEY, Claim, CollectConsent, DocumentId, GraphSnapshot, Item, ItemId,
     ItemState, RepoId, Resolution, Run, RunFacts, RunId, RunMode, RunStatus, RunStep,
     SnapshotPhase, Status, StepId, StepRole, StepStatus, WorkspaceId, latest_graph_run,
     latest_live_graph_run,
@@ -68,6 +68,11 @@ pub enum Command {
         /// MOD-125 D3: the workspace the run is started from, recorded as `run.workspace_id`;
         /// `None` (a test, an unscoped caller) is never gated by a workspace stop.
         workspace: Option<WorkspaceId>,
+        /// MOD-43 M1 (P6): the box this run goes to, from the picker: that machine's `local`
+        /// target ([`box_target`](htui_core::store::WriteStore::box_target)), recorded as
+        /// [`Picked`](htui_core::model::TargetSource::Picked), and a refusal writes nothing to
+        /// the item (P8). `None` resolves the cascade.
+        on: Option<BoxId>,
     },
     /// §6.2's `approve` and `reject with note`: a human answers a parked gate.
     AnswerGate {

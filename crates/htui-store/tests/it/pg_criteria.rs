@@ -2553,9 +2553,11 @@ async fn an_older_quota_leaves_the_row_byte_identical() {
     db.drop_db().await;
 }
 
-/// MOD-40 plan D7 (C4): the box heartbeat stamps `last_seen_at` with the server's clock and
-/// touches nothing else. The rest of the row is read as `jsonb` minus the two columns the beat
-/// and its trigger move, and compared whole.
+/// MOD-40 plan D7 (C4), MOD-43 M3 (P3): the box heartbeat stamps `last_seen_at` with the server's
+/// clock and touches nothing else a person, the probe or registration owns. The registered box's
+/// `settings` is `{}`, a `tui` box, so a `Tui` beat also stamps `executor_seen_at`: the beat moves
+/// three columns (`last_seen_at`, `executor_seen_at`, and `updated_at` through its trigger). The
+/// rest of the row is read as `jsonb` minus those three and compared whole.
 #[tokio::test(flavor = "multi_thread")]
 async fn touch_box_advances_last_seen_at() {
     let Some(db) = common::fresh_db().await else {
@@ -2564,7 +2566,8 @@ async fn touch_box_advances_last_seen_at() {
     let id = db.store.this_box();
     let row = || async {
         let row = sqlx::query(
-            "SELECT last_seen_at, to_jsonb(b) - 'last_seen_at' - 'updated_at' AS rest \
+            "SELECT last_seen_at, \
+                    to_jsonb(b) - 'last_seen_at' - 'updated_at' - 'executor_seen_at' AS rest \
              FROM box b WHERE id = $1",
         )
         .bind(id.as_uuid())
@@ -2584,7 +2587,7 @@ async fn touch_box_advances_last_seen_at() {
 
     assert!(
         db.store
-            .touch_box(id)
+            .touch_box(id, &htui_core::model::Executor::Tui)
             .await
             .expect("the heartbeat reaches the server"),
         "the registered box has a row to touch"
@@ -2607,6 +2610,113 @@ async fn touch_box_advances_last_seen_at() {
     db.drop_db().await;
 }
 
+/// MOD-43 M3 (P3): a beat stamps `executor_seen_at` only when the beating role is the box's
+/// executor by `Executor::of`'s reading (a missing key is `tui`; JSON `null`, a number or a
+/// non-object blob is nobody), and always moves `last_seen_at`.
+#[tokio::test(flavor = "multi_thread")]
+async fn touch_box_stamps_the_executor_only_for_its_own_role() {
+    use htui_core::model::Executor;
+
+    let Some(db) = common::fresh_db().await else {
+        return;
+    };
+    let id = db.store.this_box();
+    let set = |settings: serde_json::Value| {
+        let pool = db.pool.clone();
+        async move {
+            sqlx::query(
+                "UPDATE box SET settings = $2, executor_seen_at = NULL, \
+                        last_seen_at = '2000-01-01T00:00:00Z' WHERE id = $1",
+            )
+            .bind(id.as_uuid())
+            .bind(settings)
+            .execute(&pool)
+            .await
+            .expect("plant the box's settings");
+        }
+    };
+    let read = || async {
+        sqlx::query_as::<_, (DateTime<Utc>, Option<DateTime<Utc>>)>(
+            "SELECT last_seen_at, executor_seen_at FROM box WHERE id = $1",
+        )
+        .bind(id.as_uuid())
+        .fetch_one(&db.pool)
+        .await
+        .expect("read the box's stamps")
+    };
+    let planted: DateTime<Utc> = "2000-01-01T00:00:00Z".parse().expect("a timestamp");
+
+    // (settings, role, executor_seen_at stamped)
+    let cases = [
+        (serde_json::json!({}), Executor::Tui, true),
+        (serde_json::json!({}), Executor::Worker, false),
+        (
+            serde_json::json!({ "executor": "tui" }),
+            Executor::Tui,
+            true,
+        ),
+        (
+            serde_json::json!({ "executor": "worker" }),
+            Executor::Worker,
+            true,
+        ),
+        (
+            serde_json::json!({ "executor": "worker" }),
+            Executor::Tui,
+            false,
+        ),
+        (
+            serde_json::json!({ "executor": "Worker" }),
+            Executor::Worker,
+            false,
+        ),
+        (
+            serde_json::json!({ "executor": null }),
+            Executor::Tui,
+            false,
+        ),
+        (
+            serde_json::json!({ "executor": null }),
+            Executor::Worker,
+            false,
+        ),
+        (serde_json::json!({ "executor": 7 }), Executor::Tui, false),
+        (
+            serde_json::json!({ "executor": 7 }),
+            Executor::Worker,
+            false,
+        ),
+        (serde_json::json!([]), Executor::Tui, false),
+        (serde_json::json!([]), Executor::Worker, false),
+    ];
+    for (settings, role, stamped) in cases {
+        let case = format!("{settings} beaten by {role}");
+        set(settings).await;
+        assert!(
+            db.store
+                .touch_box(id, &role)
+                .await
+                .unwrap_or_else(|err| panic!("{case}: the beat reaches the server: {err}")),
+            "{case}: the registered box has a row to touch"
+        );
+        let (seen, executor_seen) = read().await;
+        assert!(seen > planted, "{case}: `last_seen_at` always moves");
+        assert_eq!(
+            executor_seen.is_some(),
+            stamped,
+            "{case}: `executor_seen_at` is stamped only by the box's own executor"
+        );
+        if let Some(at) = executor_seen {
+            assert!(
+                at > planted,
+                "{case}: the executor's stamp is the server's clock"
+            );
+        }
+    }
+
+    db.drop_db().await;
+}
+
 /// MOD-40 plan D7: a heartbeat for an id with no row answers `false` and inserts nothing.
 #[tokio::test(flavor = "multi_thread")]
 async fn touch_box_on_an_unknown_box_is_false() {
@@ -2617,7 +2727,7 @@ async fn touch_box_on_an_unknown_box_is_false() {
 
     assert!(
         !db.store
-            .touch_box(BoxId::new())
+            .touch_box(BoxId::new(), &htui_core::model::Executor::Worker)
             .await
             .expect("a heartbeat for an unknown id is not an error"),
         "an unknown id has no row to touch"
@@ -2627,6 +2737,284 @@ async fn touch_box_on_an_unknown_box_is_false() {
         before,
         "no insert path: an unknown id is `false`, never a row"
     );
+
+    db.drop_db().await;
+}
+
+/// MOD-43 M3 (P4): `liveness` over Postgres. A run queued for another box (`{"executor":
+/// "worker"}`) reads that box's own check-in once its worker beats. A step running there reads
+/// the newest `stored_at` among its 64 highest `seq`s: a later row with no stamp (`NULL`, as a
+/// row from before migration 0048 reads) does not hide it while it is inside that window, and
+/// once 64 later rows push it out the step reads none. A snapshot whose `phases` is not an array,
+/// or whose deadline is not a whole number in `u32` (`1e20`, `1.5`, `-1`), reads no deadline
+/// instead of failing (P-FC 2).
+#[tokio::test(flavor = "multi_thread")]
+async fn liveness_reads_another_boxs_check_in_and_a_remote_steps_stored_event() {
+    use htui_core::model::{Executor, WaitBox};
+
+    let Some(db) = common::demo_db().await else {
+        return;
+    };
+    let other = BoxId::new();
+    sqlx::query(
+        "INSERT INTO box (id, user_id, hostname, os_family, os_version, arch, htui_version, \
+                          settings) \
+         VALUES ($1, (SELECT id FROM app_user ORDER BY created_at, id LIMIT 1), 'elsewhere', \
+                 'linux', '', 'x86_64', '0.0.0', $2)",
+    )
+    .bind(other.as_uuid())
+    .bind(serde_json::json!({ "executor": "worker" }))
+    .execute(&db.pool)
+    .await
+    .expect("plant the worker box");
+    let read = |item: ItemId| {
+        let store = &db.store;
+        async move { store.liveness(item).await.expect("the liveness read") }
+    };
+
+    // A run queued for the worker box: never seen, then its worker's beat.
+    let waiting = db
+        .store
+        .mint_item(race_item(ids::KIND_HTUI_FEAT, "queued for elsewhere"))
+        .await
+        .expect("the mint lands")
+        .id;
+    db.store
+        .create_run(NewRun {
+            target_box_id: other,
+            ..race_run(waiting)
+        })
+        .await
+        .expect("the run is queued");
+    let unseen = WaitBox {
+        box_id: other,
+        hostname: "elsewhere".to_owned(),
+        executor: Executor::Worker,
+        executor_seen_at: None,
+    };
+    assert_eq!(
+        read(waiting).await.runs[0].waits_on,
+        unseen,
+        "the worker box, never seen"
+    );
+    assert!(
+        db.store
+            .touch_box(other, &Executor::Worker)
+            .await
+            .expect("the beat reaches the server"),
+        "the worker box has a row"
+    );
+    let seen: Option<DateTime<Utc>> =
+        sqlx::query_scalar("SELECT executor_seen_at FROM box WHERE id = $1")
+            .bind(other.as_uuid())
+            .fetch_one(&db.pool)
+            .await
+            .expect("read the check-in");
+    assert!(seen.is_some(), "the worker's own beat stamps its check-in");
+    let after = read(waiting).await;
+    assert_eq!(
+        after.runs[0].waits_on,
+        WaitBox {
+            executor_seen_at: seen,
+            ..unseen
+        },
+        "the queued run reads its box's check-in"
+    );
+    assert!(
+        seen <= Some(after.at),
+        "`at` is read after the stamp it shows"
+    );
+
+    // A step running on the worker box.
+    let item = db
+        .store
+        .mint_item(race_item(ids::KIND_HTUI_FEAT, "runs elsewhere"))
+        .await
+        .expect("the mint lands")
+        .id;
+    let run = db
+        .store
+        .create_run(NewRun {
+            target_box_id: other,
+            ..race_run(item)
+        })
+        .await
+        .expect("the run is queued")
+        .id;
+    let owner = uuid::Uuid::now_v7();
+    assert_eq!(
+        db.store
+            .claim_run(run, other, owner, Utc::now(), TimeDelta::minutes(5))
+            .await
+            .expect("the claim is answered"),
+        Claim::Admitted,
+        "the worker box claims the run"
+    );
+    let step = db
+        .store
+        .create_step(htui_core::model::NewRunStep {
+            id: StepId::new(),
+            run_id: run,
+            position: 0,
+            attempt: 1,
+            fanout_index: 0,
+            phase_name: "implement".to_owned(),
+            agent_id: Some(ids::AGENT_CLAUDE),
+            model: None,
+            role: StepRole::Step,
+            parent_step_id: None,
+            node_key: None,
+        })
+        .await
+        .expect("create the step")
+        .id;
+    assert!(
+        db.store
+            .transition_step(
+                step,
+                htui_core::model::StepStatus::Pending,
+                htui_core::model::StepStatus::Running,
+                Utc::now()
+            )
+            .await
+            .expect("the move"),
+        "pending -> running"
+    );
+    let stored = |seq: i32| SessionEvent {
+        run_step_id: step,
+        seq,
+        turn: 0,
+        kind: EventKind::AssistantText,
+        role: EventRole::Agent,
+        tool_call_id: None,
+        payload: serde_json::json!({ "text": "remote" }),
+        raw: None,
+        at: Utc::now(),
+    };
+    assert_eq!(
+        db.store
+            .append_events(StepFence::Lease(owner), &[stored(0)])
+            .await
+            .expect("the row lands"),
+        1
+    );
+    let stamped: Option<DateTime<Utc>> = sqlx::query_scalar(
+        "SELECT stored_at FROM session_event WHERE run_step_id = $1 AND seq = 0",
+    )
+    .bind(step.as_uuid())
+    .fetch_one(&db.pool)
+    .await
+    .expect("read the stamp");
+    assert!(stamped.is_some(), "the column default stamps the insert");
+    let unstamped = |from: i32, to: i32| {
+        let pool = db.pool.clone();
+        async move {
+            sqlx::query(
+                "INSERT INTO session_event (run_step_id, seq, kind, role, payload, at, stored_at) \
+                 SELECT $1, s, 'assistant_text', 'agent', '{}'::jsonb, now(), NULL \
+                   FROM generate_series($2::int, $3::int) AS s",
+            )
+            .bind(step.as_uuid())
+            .bind(from)
+            .bind(to)
+            .execute(&pool)
+            .await
+            .expect("insert rows with no stamp");
+        }
+    };
+    let last_stored = || async {
+        let read = read(item).await;
+        assert_eq!(
+            read.runs
+                .iter()
+                .map(|evidence| (evidence.run, evidence.steps.len()))
+                .collect::<Vec<_>>(),
+            vec![(run, 1)],
+            "the running run and its running step"
+        );
+        read.runs[0].steps[0].last_stored_at
+    };
+    unstamped(1, 63).await;
+    assert_eq!(
+        last_stored().await,
+        stamped,
+        "seq 0 is still among the 64 highest: later unstamped rows do not hide it"
+    );
+    unstamped(64, 64).await;
+    assert_eq!(
+        last_stored().await,
+        None,
+        "64 later rows push seq 0 out of the window"
+    );
+
+    // The deadline: a whole number in `u32` at the step's position, else none, never an error.
+    let snapshot = |phases: serde_json::Value| {
+        let pool = db.pool.clone();
+        async move {
+            sqlx::query(
+                "UPDATE run SET graph_snapshot = jsonb_set(graph_snapshot, '{phases}', $2) \
+                 WHERE id = $1",
+            )
+            .bind(run.as_uuid())
+            .bind(phases)
+            .execute(&pool)
+            .await
+            .expect("plant the snapshot's phases");
+        }
+    };
+    let deadline = || async { read(item).await.runs[0].steps[0].deadline_seconds };
+    let phase = |deadline: serde_json::Value| {
+        serde_json::json!([{ "position": 1, "deadline_seconds": 60 },
+                           { "position": 0, "deadline_seconds": deadline }])
+    };
+    let cases = [
+        (phase(serde_json::json!(600)), Some(600)),
+        (phase(serde_json::json!(600.0)), Some(600)),
+        (phase(serde_json::json!(0)), Some(0)),
+        (phase(serde_json::json!(4_294_967_295_u64)), Some(u32::MAX)),
+        (phase(serde_json::json!(4_294_967_296_u64)), None),
+        (phase(serde_json::json!(1e20)), None),
+        (phase(serde_json::json!(1.5)), None),
+        (phase(serde_json::json!(-1)), None),
+        (phase(serde_json::json!("600")), None),
+        (phase(serde_json::Value::Null), None),
+        (
+            serde_json::json!([{ "position": 1, "deadline_seconds": 60 }]),
+            None,
+        ),
+        (serde_json::json!("oops"), None),
+        (
+            serde_json::json!({ "position": 0, "deadline_seconds": 600 }),
+            None,
+        ),
+        (
+            serde_json::json!([[{ "position": 0, "deadline_seconds": 600 }]]),
+            None,
+        ),
+        (
+            serde_json::json!([{ "position": 0, "deadline_seconds": 1.5 },
+                               { "position": 0, "deadline_seconds": 600 }]),
+            None,
+        ),
+    ];
+    for (phases, expected) in cases {
+        let case = phases.to_string();
+        snapshot(phases).await;
+        assert_eq!(deadline().await, expected, "phases {case}");
+    }
+    for whole in [
+        serde_json::json!("oops"),
+        serde_json::json!([1, 2]),
+        serde_json::Value::Null,
+    ] {
+        sqlx::query("UPDATE run SET graph_snapshot = $2 WHERE id = $1")
+            .bind(run.as_uuid())
+            .bind(&whole)
+            .execute(&db.pool)
+            .await
+            .expect("plant the whole snapshot");
+        assert_eq!(deadline().await, None, "snapshot {whole}");
+    }
 
     db.drop_db().await;
 }
@@ -16085,6 +16473,234 @@ async fn worker_scope_project_answers_as_the_read_store() {
             .expect("read must not fail")
             .is_some(),
         "a workspace has its scope row"
+    );
+    db.drop_db().await;
+}
+
+/// MOD-43 M1 (P2, P4): a second registered machine gets its own `local` row from `box_target`,
+/// under its hostname suffixed with the first 8 hex of its id when a docker target already
+/// holds the hostname, and the same row on a later ask; `box_choices` lists it with the executor
+/// `edit_box` set. The Memory half is `mem.rs`'s
+/// `box_target_and_box_choices_see_a_second_machine_in_memory`.
+#[tokio::test(flavor = "multi_thread")]
+async fn box_target_and_box_choices_see_another_machine() {
+    let Some(db) = common::demo_db().await else {
+        return;
+    };
+    let (b, _root) = second_box(&db).await;
+    let other = b.this_box();
+    let row = db
+        .store
+        .boxes()
+        .await
+        .expect("A lists the boxes")
+        .into_iter()
+        .find(|record| record.row.id == other)
+        .expect("B's box is one of this user's")
+        .row;
+    db.store
+        .create_target(NewTarget {
+            id: TargetId::new(),
+            name: row.hostname.chars().take(64).collect(),
+            kind: TargetKind::Docker,
+            locator: serde_json::json!({}),
+        })
+        .await
+        .expect("a docker target named like B's hostname");
+
+    let bound = db
+        .store
+        .box_target(other)
+        .await
+        .expect("A asks for B's local target");
+    let hex = other.as_uuid().simple().to_string();
+    let host: String = row.hostname.chars().take(53).collect();
+    assert_eq!(
+        (bound.kind, bound.box_id, bound.name.clone()),
+        (
+            TargetKind::Local,
+            Some(other),
+            format!("{host} ({})", &hex[..8])
+        ),
+        "B's own local row, its taken hostname suffixed with its id"
+    );
+    assert_eq!(
+        b.box_target(other).await.expect("B asks for it too"),
+        bound,
+        "the same row on a later ask, from either box"
+    );
+    let here = db
+        .store
+        .box_target(db.store.this_box())
+        .await
+        .expect("A's own local target");
+    assert_ne!(here.id, bound.id, "one row per machine");
+    let locals: i64 = sqlx::query_scalar("SELECT count(*) FROM target WHERE kind = 'local'")
+        .fetch_one(&db.pool)
+        .await
+        .expect("count the local targets");
+    assert_eq!(locals, 3, "the seeded row, A's and B's");
+
+    let edited = db
+        .store
+        .edit_box(
+            other,
+            row.edit_version,
+            htui_core::model::BoxEdit {
+                executor: Some(htui_core::model::Executor::Worker),
+                ..htui_core::model::BoxEdit::default()
+            },
+        )
+        .await
+        .expect("set B's executor");
+    assert!(matches!(edited, CasOutcome::Applied(_)), "{edited:?}");
+    let choices = db
+        .store
+        .box_choices(ids::HTUI_ANA_2)
+        .await
+        .expect("the box choices");
+    let listed: Vec<_> = choices
+        .boxes
+        .iter()
+        .map(|choice| (choice.box_id, choice.executor.clone()))
+        .collect();
+    assert!(
+        listed.contains(&(other, htui_core::model::Executor::Worker))
+            && listed.contains(&(db.store.this_box(), htui_core::model::Executor::Tui)),
+        "both machines, B with the executor edit_box set, got {listed:?}"
+    );
+    assert!(
+        choices
+            .boxes
+            .windows(2)
+            .all(|pair| pair[0].hostname.as_bytes() <= pair[1].hostname.as_bytes()),
+        "by hostname bytes"
+    );
+    assert!(
+        choices
+            .boxes
+            .iter()
+            .all(|choice| choices.at >= choice.last_seen_at),
+        "at is the database clock, not before any last_seen_at"
+    );
+
+    // MOD-43 M1 R1a: the item's primary repo, checked out nowhere. B names it; A, this box, is
+    // never asked (its isolator answers a local run). A checkout on B empties the list.
+    let project = db
+        .store
+        .item(ids::HTUI_ANA_2)
+        .await
+        .expect("read the item")
+        .expect("the item exists")
+        .project_id;
+    let core = db
+        .store
+        .create_repo(NewRepo {
+            id: RepoId::new(),
+            project_id: project,
+            name: "m43-core".to_owned(),
+            remote_url: None,
+            default_branch: "main".to_owned(),
+            is_primary: true,
+        })
+        .await
+        .expect("a primary repo");
+    let no_checkout = async || -> Vec<(BoxId, Vec<String>)> {
+        db.store
+            .box_choices(ids::HTUI_ANA_2)
+            .await
+            .expect("the box choices")
+            .boxes
+            .into_iter()
+            .map(|choice| (choice.box_id, choice.no_checkout))
+            .collect()
+    };
+    let found = no_checkout().await;
+    assert!(
+        found.contains(&(other, vec!["m43-core".to_owned()]))
+            && found.contains(&(db.store.this_box(), Vec::new())),
+        "B has no checkout of the primary; A is not asked: {found:?}"
+    );
+    db.store
+        .upsert_repo_box_path(&htui_core::model::RepoBoxPath {
+            repo_id: core.id,
+            box_id: other,
+            local_path: "/src/m43-core".to_owned(),
+            updated_at: Utc::now(),
+        })
+        .await
+        .expect("a checkout on B");
+    assert!(
+        no_checkout()
+            .await
+            .iter()
+            .all(|(_, repos)| repos.is_empty()),
+        "a checkout on B empties the list"
+    );
+    db.drop_db().await;
+}
+
+/// MOD-43 M1 R1a (P2): two machines of one hostname asking at once. A's first ask holds the plain
+/// name uncommitted, so B's ask reads it free and its insert waits on A's row; once A commits,
+/// B's insert hits `uq_target_name` and is retried once under the suffixed name, as `MemStore`
+/// picks it, instead of failing `target_name_taken`.
+#[tokio::test(flavor = "multi_thread")]
+async fn box_target_retries_a_name_a_concurrent_first_ask_took() {
+    let Some(db) = common::demo_db().await else {
+        return;
+    };
+    let (b, _root) = second_box(&db).await;
+    let here = db.store.this_box();
+    let other = b.this_box();
+    let hostname = db
+        .store
+        .boxes()
+        .await
+        .expect("A lists the boxes")
+        .into_iter()
+        .find(|record| record.row.id == other)
+        .expect("B's box is one of this user's")
+        .row
+        .hostname;
+    let [plain, suffixed] = htui_core::model::box_target_names(&hostname, other);
+
+    let mut holder = db.pool.begin().await.expect("A's first ask begins");
+    sqlx::query("INSERT INTO target (name, kind, box_id) VALUES ($1, 'local', $2)")
+        .bind(&plain)
+        .bind(here.as_uuid())
+        .execute(&mut *holder)
+        .await
+        .expect("A's local row under the plain name, not committed");
+    let asking = tokio::spawn(async move { b.box_target(other).await });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        let waiting: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_stat_activity
+              WHERE datname = current_database() AND wait_event_type = 'Lock'
+                AND query LIKE '%INSERT INTO target%'",
+        )
+        .fetch_one(&db.pool)
+        .await
+        .expect("read the waiting backends");
+        if waiting > 0 {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "B's insert never waited on A's row"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    holder.commit().await.expect("A's first ask commits");
+
+    let bound = asking
+        .await
+        .expect("B's ask does not panic")
+        .expect("B's ask takes the suffixed name");
+    assert_eq!(
+        (bound.kind, bound.box_id, bound.name),
+        (TargetKind::Local, Some(other), suffixed),
+        "the plain name lost the race, so the suffixed one is taken"
     );
     db.drop_db().await;
 }

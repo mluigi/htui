@@ -1732,9 +1732,9 @@ async fn plus_and_minus_change_the_graph_depth() {
 /// Rows down to htui `FEAT-3`, the item whose run (`RUN_2`) is the fixture's only active one.
 const TO_FEAT_3: usize = 5;
 
-/// 250 ms ticks between two `Runs` polls: a refresh is every fourth tick and a poll every fifth
-/// refresh, so 5 s (D16).
-const TICKS_PER_POLL: usize = 20;
+/// 250 ms ticks between two `Runs` polls: a refresh is every fourth tick and a poll every fourth
+/// refresh, so 4 s (D16; MOD-43 M2 P9, the hint listener's backstop).
+const TICKS_PER_POLL: usize = 16;
 
 /// A settled Backlog tab over `store`, scoped to `Platform`, with no run runtime: nothing but the
 /// poll can tell the pane that a run moved, because no process here walks it and so no
@@ -1804,8 +1804,8 @@ async fn running_store() -> MemStore {
     store
 }
 
-/// D16: a run another process walks moves in the store; the pane re-reads it on the fifth
-/// refresh, and not before.
+/// D16: a run another process walks moves in the store; the pane re-reads it on the fourth
+/// refresh (MOD-43 M2 P9), and not before.
 #[tokio::test]
 async fn the_runs_pane_rereads_an_active_run_every_poll() {
     let store = running_store().await;
@@ -1837,7 +1837,7 @@ async fn the_runs_pane_rereads_an_active_run_every_poll() {
     assert_eq!(
         run_status(&frame).as_deref(),
         Some("running"),
-        "nineteen ticks are four refreshes: no poll yet:\n{frame}"
+        "fifteen ticks are three refreshes: no poll yet:\n{frame}"
     );
 
     tick(&mut harness, 1).await;
@@ -1845,7 +1845,7 @@ async fn the_runs_pane_rereads_an_active_run_every_poll() {
     assert_eq!(
         run_status(&frame).as_deref(),
         Some("needs you"),
-        "the twentieth tick is the fifth refresh, and the poll shows the park:\n{frame}"
+        "the sixteenth tick is the fourth refresh, and the poll shows the park:\n{frame}"
     );
     assert_eq!(harness.app().status, None, "and nothing failed");
 }
@@ -1887,7 +1887,7 @@ async fn the_runs_pane_does_not_poll_a_finished_item() {
     let frame = harness.render();
     assert!(
         !frame.contains("unpolled"),
-        "forty ticks sent no `Runs` for an item with no active run:\n{frame}"
+        "thirty-two ticks sent no `Runs` for an item with no active run:\n{frame}"
     );
 
     harness.key("k");
@@ -2249,6 +2249,50 @@ async fn on_feat_3_runs(store: MemStore) -> Harness {
     harness
 }
 
+/// MOD-43 M3 R1a (P-FC 6): `--demo`'s shape. A store worker loop over the demo's own
+/// `MemStore`, as `--demo` starts one, beats the demo box as its `tui` executor before it
+/// serves anything, so `FEAT-3`'s queued `RUN_2` reads as waiting on a seen TUI rather than
+/// `⊗ no worker` over `tui on DESKTOP-HTUI never seen`. The store's clock is fixed, so the age
+/// is too. The harness serves inline and runs no loop, so the loop here is the beat.
+#[tokio::test]
+async fn demo_queued_run_reads_its_own_box_seen() {
+    let store =
+        MemStore::demo().with_clock(Arc::new(htui_core::clock::TestClock::at(demo_at(2, 10))));
+    let (req_tx, req_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (rep_tx, mut rep_rx) = tokio::sync::mpsc::unbounded_channel();
+    let worker = htui::store_worker::spawn(
+        htui_store::Started::detached(Backend::memory(store.clone())),
+        req_rx,
+        rep_tx,
+    );
+    req_tx
+        .send(htui::store_worker::RequestEnvelope {
+            seq: 0,
+            origin: htui::store_worker::Origin::App,
+            request: StoreRequest::StoreState,
+        })
+        .expect("the worker is alive");
+    rep_rx
+        .recv()
+        .await
+        .expect("the worker answers after its first beat");
+    drop(req_tx);
+    worker.await.expect("the worker stops with its channel");
+
+    let mut harness = on_feat_3_runs(store).await;
+    let frame = harness.render();
+    let pane = detail_pane(&frame);
+    assert!(
+        pane.contains("tui on DESKTOP-HTUI seen"),
+        "RUN_2 waits on the demo's own TUI:\n{frame}"
+    );
+    assert!(
+        !pane.contains("no worker") && !pane.contains("never seen"),
+        "the demo does not warn about its own box:\n{frame}"
+    );
+    insta::assert_snapshot!("runs_demo_queued_seen", frame);
+}
+
 /// D14: the step's pending request is drawn under it: the scrubbed summary and the strip.
 #[tokio::test]
 async fn runs_pane_shows_a_pending_permission() {
@@ -2394,8 +2438,12 @@ const FOLLOW_UP: &str = "use the smaller fixture";
 /// The demo with `FEAT-3`'s queued run claimed on the demo box by `owner` for
 /// [`MAX_LEASE_TTL`], its `prd` step running and that step's follow-up window open under a fresh
 /// session, as a walk on another process would have opened it. Answers the session.
+///
+/// The store's clock stands an hour after the claim (MOD-43 M3 P12): the Runs pane's liveness
+/// line measures from it, so a wall clock would make its age, and the snapshots, move each day.
 async fn following_store(owner: uuid::Uuid) -> (MemStore, RelaySessionId) {
-    let store = MemStore::demo();
+    let store =
+        MemStore::demo().with_clock(Arc::new(htui_core::clock::TestClock::at(demo_at(2, 10))));
     assert_eq!(
         store
             .claim_run(ids::RUN_2, ids::BOX, owner, demo_at(2, 9), MAX_LEASE_TTL)

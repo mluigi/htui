@@ -149,7 +149,8 @@ async fn migrations_apply_on_a_clean_database() {
         applied,
         vec![
             1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24,
-            25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46
+            25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46,
+            47, 48, 49
         ],
         "0001_init.sql, MOD-2 milestone 5's 0002_agent_probe.sql, MOD-4 milestone 1's \
          0003_orchestration.sql, MOD-4 milestone 4's 0004_max_agents_per_run_default.sql, \
@@ -171,8 +172,9 @@ async fn migrations_apply_on_a_clean_database() {
          0039_integration.sql, MOD-130 M1's 0040_execution_targets.sql, MOD-127 M1's \
          0041_toolbox_binding.sql, MOD-127 M2's 0042_mcp_server.sql, MOD-132 M2's \
          0043_run_collect.sql, MOD-127 M3's 0044_command_env_preset.sql, MOD-132 M3's \
-         0045_run_collect_local_tip.sql and MOD-166 M1's 0046_memory_freshness.sql, in ordinal \
-         order"
+         0045_run_collect_local_tip.sql, MOD-166 M1's 0046_memory_freshness.sql, MOD-43 M1's \
+         0047_box_local_target.sql, MOD-43 M2's 0048_run_hints.sql and MOD-43 M3's \
+         0049_liveness_evidence.sql, in ordinal order"
     );
 
     let present: BTreeSet<String> = sqlx::query_scalar(
@@ -1326,6 +1328,25 @@ const MOD139_TABLE_COMMENT: (&str, &str) = (
      transaction (MOD-139 M2). Mirrored.",
 );
 
+/// The `COMMENT ON COLUMN` texts of `0049_liveness_evidence.sql` (MOD-43 M3 P2, P3), verbatim
+/// and in migration order, for [`ANA_COLUMN_COMMENTS`]'s reason.
+const MOD43_M3_COLUMN_COMMENTS: &[(&str, &str, &str)] = &[
+    (
+        "session_event",
+        "stored_at",
+        "MOD-43 M3 (P2): when the row reached the server, on its clock (clock_timestamp() at the \
+         insert). NULL on every row stored before 0049: no stored event. The Runs pane reads a \
+         step's newest stamp as its last sign of work.",
+    ),
+    (
+        "box",
+        "executor_seen_at",
+        "MOD-43 M3 (P3): last beat by the process that is this box's executor \
+         (settings.executor, missing = tui), on the server's clock. NULL = never seen. The Runs \
+         pane reads it to tell a queued run waiting for a live executor from one with no worker.",
+    ),
+];
+
 /// The `COMMENT ON COLUMN` texts of `0040_execution_targets.sql` (MOD-130 M1), verbatim and in
 /// migration order, for [`ANA_COLUMN_COMMENTS`]'s reason. `box.os_family` carries none.
 const MOD130_COLUMN_COMMENTS: &[(&str, &str, &str)] = &[
@@ -1345,8 +1366,10 @@ const MOD130_COLUMN_COMMENTS: &[(&str, &str, &str)] = &[
     (
         "target",
         "box_id",
-        "MOD-130 M1 (D2, P4): the box the target runs on once bound; NULL on the local \
-         target, which means the box that starts the run, and on a target not yet bound.",
+        "MOD-130 M1 (D2, P4), MOD-43 M1 (D1, P1): the box the target runs on once bound; \
+         NULL on a target not yet bound and on the seeded local target, which means the box \
+         that starts the run. A local row bound to a machine is that machine's worktree, driven \
+         by its own executor; one per machine (uq_target_local_box).",
     ),
     (
         "target",
@@ -1398,9 +1421,9 @@ const MOD130_COLUMN_COMMENTS: &[(&str, &str, &str)] = &[
     (
         "run",
         "target_source",
-        "MOD-130 M1 (D7): the level that named run.target_id: item, workflow, project, \
-         workspace, settings or default (no level and no Settings default: the local \
-         target).",
+        "MOD-130 M1 (D7), MOD-43 M1 (P3): the level that named run.target_id: item, \
+         workflow, project, workspace, settings or default (no level and no Settings default: \
+         the local target), or picked (the person chose the box for this run).",
     ),
 ];
 
@@ -1681,6 +1704,7 @@ async fn the_ana_column_comments_are_present_and_verbatim() {
         .chain(MOD166_COLUMN_COMMENTS)
         .chain(MOD130_COLUMN_COMMENTS)
         .chain(MOD127_COLUMN_COMMENTS)
+        .chain(MOD43_M3_COLUMN_COMMENTS)
     {
         let actual: Option<String> = sqlx::query_scalar(
             "SELECT pg_catalog.col_description(c.oid, a.attnum) \
@@ -1699,7 +1723,7 @@ async fn the_ana_column_comments_are_present_and_verbatim() {
             Some(*expected),
             "{table}.{column}'s comment is the ANA (or MOD-7, MOD-9, MOD-23, MOD-33, MOD-26, \
              MOD-11, MOD-12, MOD-125, MOD-137, MOD-146, MOD-163, MOD-163 M2, MOD-139, MOD-164, \
-             MOD-166, MOD-130, MOD-127, MOD-127 M2 or MOD-127 M3) text byte for byte"
+             MOD-166, MOD-130, MOD-127, MOD-127 M2, MOD-127 M3 or MOD-43 M3) text byte for byte"
         );
     }
 
@@ -1768,6 +1792,7 @@ async fn the_ana_column_comments_are_present_and_verbatim() {
             .chain(MOD166_COLUMN_COMMENTS)
             .chain(MOD130_COLUMN_COMMENTS)
             .chain(MOD127_COLUMN_COMMENTS)
+            .chain(MOD43_M3_COLUMN_COMMENTS)
             .map(|(table, _, _)| (*table).to_owned())
             .collect::<BTreeSet<String>>()
             .into_iter()
@@ -1797,6 +1822,7 @@ async fn the_ana_column_comments_are_present_and_verbatim() {
         .chain(MOD166_COLUMN_COMMENTS)
         .chain(MOD130_COLUMN_COMMENTS)
         .chain(MOD127_COLUMN_COMMENTS)
+        .chain(MOD43_M3_COLUMN_COMMENTS)
         .map(|(table, column, _)| ((*table).to_owned(), (*column).to_owned()))
         .collect();
     expected.sort();
@@ -4701,8 +4727,8 @@ async fn connect_reports_pending_on_a_bare_database() {
 
     assert_eq!(
         db.migrations_at_connect,
-        MigrationState::Pending(46),
-        "forty-six embedded migrations, none applied (through MOD-166 M1's 0046_memory_freshness.sql)"
+        MigrationState::Pending(49),
+        "forty-nine embedded migrations, none applied (through MOD-43 M3's 0049_liveness_evidence.sql)"
     );
 
     db.drop_db().await;
@@ -4802,8 +4828,8 @@ async fn a_headless_connect_never_migrates() {
     };
     assert_eq!(
         db.migrations_at_connect,
-        MigrationState::Pending(46),
-        "forty-six embedded migrations, through MOD-166 M1's 0046_memory_freshness.sql"
+        MigrationState::Pending(49),
+        "forty-nine embedded migrations, through MOD-43 M3's 0049_liveness_evidence.sql"
     );
 
     let refused = PgStore::connect_headless(&db.url, &db.identity, HEADLESS_WAIT, PoolSize::TUI)
@@ -4811,8 +4837,8 @@ async fn a_headless_connect_never_migrates() {
         .expect_err("a pending schema is refused");
     assert_eq!(
         refused,
-        HeadlessError::MigrationsPending(46),
-        "every one of the forty-six, through MOD-166 M1's 0046_memory_freshness.sql, is pending"
+        HeadlessError::MigrationsPending(49),
+        "every one of the forty-nine, through MOD-43 M3's 0049_liveness_evidence.sql, is pending"
     );
     assert_eq!(
         common::count(&db.pool, "_sqlx_migrations").await,
@@ -4834,8 +4860,8 @@ async fn a_headless_connect_never_migrates() {
         .expect_err("no migrations table is every migration pending");
     assert_eq!(
         refused,
-        HeadlessError::MigrationsPending(46),
-        "every one of the forty-six, through MOD-166 M1's 0046_memory_freshness.sql, is pending"
+        HeadlessError::MigrationsPending(49),
+        "every one of the forty-nine, through MOD-43 M3's 0049_liveness_evidence.sql, is pending"
     );
     let absent: bool = sqlx::query_scalar("SELECT to_regclass('_sqlx_migrations') IS NULL")
         .fetch_one(&db.pool)
@@ -4986,8 +5012,8 @@ async fn applying_migrations_raises_the_target_and_never_lowers_it() {
 
     assert_eq!(
         common::count(&db.pool, "_sqlx_migrations").await,
-        46,
-        "the later applies migrate nothing: the forty-six embedded migrations (through MOD-166 M1's 0046_memory_freshness.sql) are applied once"
+        49,
+        "the later applies migrate nothing: the forty-nine embedded migrations (through MOD-43 M3's 0049_liveness_evidence.sql) are applied once"
     );
 
     db.drop_db().await;
@@ -11166,6 +11192,352 @@ async fn the_0046_backfill_marks_run_entries_a_person_amended() {
     .await
     .expect("read memory_entry_revision.author_id");
     assert_eq!(author, "YES", "0046 drops author_id's NOT NULL");
+
+    db.drop_db().await;
+}
+
+/// MOD-43 M1 (P1, P3): `0047_box_local_target.sql` over a v46 schema holding the seeded `local`
+/// row. A `local` row may be bound to a machine, one per box and one unbound
+/// (`uq_target_local_box`); a bound one still carries no locator (`chk_target_local_shape`); and
+/// `run.target_source` takes `picked`.
+#[tokio::test]
+async fn migration_0047_lets_each_box_hold_one_local_target() {
+    let Some(db) = common::bare_db().await else {
+        return;
+    };
+    MIGRATOR
+        .run_to(46, &db.pool)
+        .await
+        .expect("apply 0001 through 0046");
+    let pool = &db.pool;
+    let user = insert_user(pool, "mod43m1").await;
+    let (project, _) = plant_project_kind(pool, user, "picked").await;
+    let box_id = insert_box(pool, user).await;
+    let run = insert_run(pool, project, "graph", "done", box_id, user).await;
+
+    MIGRATOR.run_to(47, pool).await.expect("apply 0047");
+
+    let seeded: (uuid::Uuid, Option<uuid::Uuid>) =
+        sqlx::query_as("SELECT id, box_id FROM target WHERE kind = 'local'")
+            .fetch_one(pool)
+            .await
+            .expect("the seeded local target survives");
+    assert_eq!(
+        seeded,
+        (htui_core::seed::LOCAL_TARGET_ID.0, None),
+        "the seeded row stays the one unbound local target"
+    );
+    let insert_local = async |name: &str, bound: Option<uuid::Uuid>, locator: serde_json::Value| {
+        sqlx::query("INSERT INTO target (name, kind, box_id, locator) VALUES ($1, 'local', $2, $3)")
+            .bind(name)
+            .bind(bound)
+            .bind(locator)
+            .execute(pool)
+            .await
+    };
+    let refused = |result: Result<sqlx::postgres::PgQueryResult, sqlx::Error>,
+                   state: &str,
+                   constraint: &str,
+                   what: &str| {
+        let err = result.expect_err(what);
+        assert_eq!(
+            refusal_of(&err),
+            (state.to_owned(), constraint.to_owned()),
+            "{what} is refused by {constraint} ({state})"
+        );
+    };
+
+    insert_local("bound", Some(box_id), json!({}))
+        .await
+        .expect("a local row bound to a machine inserts");
+    refused(
+        insert_local("bound again", Some(box_id), json!({})).await,
+        "23505",
+        "uq_target_local_box",
+        "a second local row for the same box",
+    );
+    refused(
+        insert_local("unbound again", None, json!({})).await,
+        "23505",
+        "uq_target_local_box",
+        "a second unbound local row",
+    );
+    let other_box = insert_box(pool, user).await;
+    refused(
+        insert_local("with a locator", Some(other_box), json!({"context": "c"})).await,
+        "23514",
+        "chk_target_local_shape",
+        "a bound local row with a locator",
+    );
+
+    let set_source = async |source: &str| {
+        sqlx::query("UPDATE run SET target_id = $2, target_source = $3 WHERE id = $1")
+            .bind(run)
+            .bind(htui_core::seed::LOCAL_TARGET_ID.0)
+            .bind(source)
+            .execute(pool)
+            .await
+    };
+    set_source("picked")
+        .await
+        .expect("run.target_source = 'picked' inserts");
+    refused(
+        set_source("bogus").await,
+        "23514",
+        "chk_run_target_source",
+        "an unknown target source",
+    );
+
+    let index: String =
+        sqlx::query_scalar("SELECT pg_get_indexdef('uq_target_local_box'::regclass)")
+            .fetch_one(pool)
+            .await
+            .expect("read uq_target_local_box");
+    assert_eq!(
+        index,
+        "CREATE UNIQUE INDEX uq_target_local_box ON public.target USING btree (box_id) \
+         NULLS NOT DISTINCT WHERE (kind = 'local'::text)"
+    );
+    let old: Option<String> = sqlx::query_scalar("SELECT to_regclass('uq_target_one_local')::text")
+        .fetch_one(pool)
+        .await
+        .expect("look for uq_target_one_local");
+    assert_eq!(
+        old, None,
+        "uq_target_local_box replaces uq_target_one_local"
+    );
+
+    db.drop_db().await;
+}
+
+/// MOD-43 M2 (P1, R1a): `0048_run_hints.sql` over a v47 schema. Nine triggers notify `htui_hint`:
+/// `trg_session_event_hint` once per statement over its `NEW TABLE` transition, and the eight on
+/// the run's other rows once per inserted or updated row, after the write.
+#[tokio::test]
+async fn migration_0048_adds_the_hint_triggers() {
+    /// `pg_trigger.tgtype` bits (`catalog/pg_trigger.h`).
+    const ROW: i16 = 1;
+    const INSERT: i16 = 4;
+    const UPDATE: i16 = 16;
+
+    let Some(db) = common::bare_db().await else {
+        return;
+    };
+    MIGRATOR
+        .run_to(47, &db.pool)
+        .await
+        .expect("apply 0001 through 0047");
+    let pool = &db.pool;
+    let triggers = async || -> Vec<(String, String, i16, Option<String>, String)> {
+        sqlx::query_as(
+            "SELECT c.relname::text, t.tgname::text, t.tgtype, t.tgnewtable::text, \
+                    p.proname::text \
+               FROM pg_trigger t \
+               JOIN pg_class c ON c.oid = t.tgrelid \
+               JOIN pg_proc p ON p.oid = t.tgfoid \
+              WHERE NOT t.tgisinternal AND t.tgname LIKE '%\\_hint' \
+              ORDER BY t.tgname",
+        )
+        .fetch_all(pool)
+        .await
+        .expect("read pg_trigger")
+    };
+    assert_eq!(triggers().await, vec![], "no hint trigger before 0048");
+
+    MIGRATOR.run_to(48, pool).await.expect("apply 0048");
+
+    let row = |table: &str| {
+        (
+            table.to_owned(),
+            format!("trg_{table}_hint"),
+            ROW | INSERT | UPDATE,
+            None,
+            "htui_hint_row".to_owned(),
+        )
+    };
+    assert_eq!(
+        triggers().await,
+        vec![
+            row("follow_up_window"),
+            row("integration"),
+            row("run_collect"),
+            row("run_command"),
+            row("run"),
+            row("run_plan"),
+            row("run_step"),
+            (
+                "session_event".to_owned(),
+                "trg_session_event_hint".to_owned(),
+                INSERT,
+                Some("new_rows".to_owned()),
+                "htui_hint_events".to_owned(),
+            ),
+            row("step_permission"),
+        ],
+        "session_event's is statement-level AFTER INSERT over a NEW TABLE; the other eight are \
+         row-level AFTER INSERT OR UPDATE"
+    );
+
+    db.drop_db().await;
+}
+
+/// MOD-43 M3 (P2): `0049_liveness_evidence.sql` over a v48 schema. `session_event.stored_at` and
+/// `box.executor_seen_at` are nullable `TIMESTAMPTZ` columns, both commented. `stored_at`'s
+/// default (`clock_timestamp()`) is set after the `ADD COLUMN`, so the table is not rewritten
+/// (`relfilenode` unchanged), every row written before 48 stays `NULL` ("no stored event"), and a
+/// row `append_events` writes after it is stamped by the server.
+#[tokio::test]
+async fn migration_0049_adds_the_liveness_columns() {
+    use htui_core::store::{StepFence, WriteStore as _};
+
+    let Some(mut db) = common::bare_db().await else {
+        return;
+    };
+    MIGRATOR
+        .run_to(48, &db.pool)
+        .await
+        .expect("apply 0001 through 0048");
+    let data = htui_core::fixtures::demo_data();
+    db.store
+        .load_demo(&data)
+        .await
+        .expect("load the demo fixture over a v48 schema");
+    let pool = db.pool.clone();
+    let planted = common::count(&pool, "session_event").await;
+    assert!(planted > 0, "the fixture stores session events before 48");
+    let relfilenode = async || -> i64 {
+        sqlx::query_scalar(
+            "SELECT relfilenode::bigint FROM pg_class \
+              WHERE relnamespace = 'public'::regnamespace AND relname = 'session_event'",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("read session_event's relfilenode")
+    };
+    let before = relfilenode().await;
+
+    MIGRATOR.run_to(49, &pool).await.expect("apply 0049");
+
+    assert_eq!(
+        relfilenode().await,
+        before,
+        "the default is set after the ADD COLUMN, so session_event is not rewritten"
+    );
+    let columns: Vec<(String, String, String, String)> = sqlx::query_as(
+        "SELECT table_name::text, column_name::text, data_type::text, is_nullable::text \
+           FROM information_schema.columns \
+          WHERE table_schema = 'public' \
+            AND ((table_name = 'session_event' AND column_name = 'stored_at') \
+              OR (table_name = 'box' AND column_name = 'executor_seen_at')) \
+          ORDER BY table_name",
+    )
+    .fetch_all(&pool)
+    .await
+    .expect("read the two columns");
+    let column = |table: &str, name: &str| {
+        (
+            table.to_owned(),
+            name.to_owned(),
+            "timestamp with time zone".to_owned(),
+            "YES".to_owned(),
+        )
+    };
+    assert_eq!(
+        columns,
+        vec![
+            column("box", "executor_seen_at"),
+            column("session_event", "stored_at"),
+        ],
+        "0049 adds two nullable TIMESTAMPTZ columns"
+    );
+    for (table, name) in [("session_event", "stored_at"), ("box", "executor_seen_at")] {
+        let (comment, default): (Option<String>, Option<String>) = sqlx::query_as(
+            "SELECT pg_catalog.col_description(c.oid, a.attnum), \
+                    pg_catalog.pg_get_expr(d.adbin, d.adrelid) \
+               FROM pg_class c \
+               JOIN pg_attribute a ON a.attrelid = c.oid \
+               LEFT JOIN pg_attrdef d ON d.adrelid = c.oid AND d.adnum = a.attnum \
+              WHERE c.relnamespace = 'public'::regnamespace AND c.relkind = 'r' \
+                AND c.relname = $1 AND a.attname = $2",
+        )
+        .bind(table)
+        .bind(name)
+        .fetch_one(&pool)
+        .await
+        .unwrap_or_else(|err| panic!("read {table}.{name}'s comment and default: {err}"));
+        assert!(
+            comment
+                .as_deref()
+                .is_some_and(|text| text.contains("MOD-43 M3")),
+            "{table}.{name} is commented with its milestone, got {comment:?}"
+        );
+        let expected = (table == "session_event").then(|| "clock_timestamp()".to_owned());
+        assert_eq!(
+            default, expected,
+            "stored_at defaults to the server's clock; executor_seen_at has no default"
+        );
+    }
+
+    let stamped = async || -> (i64, i64) {
+        sqlx::query_as(
+            "SELECT count(*) FILTER (WHERE stored_at IS NULL), \
+                    count(*) FILTER (WHERE stored_at IS NOT NULL) \
+               FROM session_event",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("count stamped rows")
+    };
+    assert_eq!(
+        stamped().await,
+        (planted, 0),
+        "every row stored before 48 reads as \"no stored event\""
+    );
+
+    let step = data
+        .events
+        .first()
+        .expect("the fixture has an event")
+        .run_step_id;
+    let owner: Option<uuid::Uuid> = sqlx::query_scalar(
+        "SELECT r.lease_owner FROM run r JOIN run_step s ON s.run_id = r.id WHERE s.id = $1",
+    )
+    .bind(step.as_uuid())
+    .fetch_one(&pool)
+    .await
+    .expect("read the step's lease");
+    let fence = owner.map_or(StepFence::Unleased, StepFence::Lease);
+    let mut event = data
+        .events
+        .last()
+        .expect("the fixture has an event")
+        .clone();
+    event.seq = data.events.iter().map(|e| e.seq).max().unwrap_or(0) + 1;
+    let server: chrono::DateTime<chrono::Utc> = sqlx::query_scalar("SELECT clock_timestamp()")
+        .fetch_one(&pool)
+        .await
+        .expect("read the server's clock");
+    assert_eq!(
+        db.store
+            .append_events(fence, &[event])
+            .await
+            .expect("append one event after 48"),
+        1
+    );
+    assert_eq!(
+        stamped().await,
+        (planted, 1),
+        "append_events names its columns, and the default still stamps the new row"
+    );
+    let stored: Option<chrono::DateTime<chrono::Utc>> =
+        sqlx::query_scalar("SELECT max(stored_at) FROM session_event")
+            .fetch_one(&pool)
+            .await
+            .expect("read the stamp");
+    assert!(
+        stored.is_some_and(|at| at >= server),
+        "the stamp is the server's, taken at the insert: {stored:?} vs {server}"
+    );
 
     db.drop_db().await;
 }

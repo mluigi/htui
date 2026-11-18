@@ -8,18 +8,18 @@ Platform   ¹Backlog    2 working · 2 waiting · memory · DESKTOP-HTUI ·  F9 
 │ ▾ htui (8)                                          ││mode                            finished   │
 │  ANA-1    ● done       Data model, box registry and…││graph  ◐ running   DESKTOP-HTUI 09-03 09:00│
 │  ANA-2    ○ open       Orchestrator step graphs and…││manual                          —          │
-│  CLEAN-1  ✗ failed     Drop the legacy markdown exp…││graph  ● done      DESKTOP-HTUI 09-02 08:00│
-│▌ FEAT-1   ◐ running    TUI scaffold                 ││manual                          09-02 12:00│
-│  FEAT-2   ⊘ blocked    Agent driver and chat tab    ││  prd             ● done            —  1h00│
-│  FEAT-3   ◌ queued     Postgres store and cache     ││    approved   claude/sonnet               │
-│  FIX-1    ✓ closed     Terminal left raw after panic││  plan            ● done          14k  1h00│
+│  CLEAN-1  ✗ failed     Drop the legacy markdown exp…││    ? unknown                              │
+│▌ FEAT-1   ◐ running    TUI scaffold                 ││      no lease held                        │
+│  FEAT-2   ⊘ blocked    Agent driver and chat tab    ││graph  ● done      DESKTOP-HTUI 09-02 08:00│
+│  FEAT-3   ◌ queued     Postgres store and cache     ││manual                          09-02 12:00│
+│  FIX-1    ✓ closed     Terminal left raw after panic││  prd             ● done            —  1h00│
 │  TOOL-1   ⚠ needs you  CI matrix for the three OSes ││    approved   claude/sonnet               │
-│ ▾ agy (3)                                           ││  implement       ● done            —  1h00│
-│  ANA-1    ● done       Prompt assembly survey       ││    approved   ~36k ! claude/opus          │
-│  FEAT-1   ○ open       ACP transport upgrade        ││  review          ● done            —  1h00│
-│  FIX-1    ○ open       Session leak on cancel       ││    approved   agy/default                 │
-│                                                     ││                                           │
-│                                                     ││                                           │
+│ ▾ agy (3)                                           ││  plan            ● done          14k  1h00│
+│  ANA-1    ● done       Prompt assembly survey       ││    approved   claude/sonnet               │
+│  FEAT-1   ○ open       ACP transport upgrade        ││  implement       ● done            —  1h00│
+│  FIX-1    ○ open       Session leak on cancel       ││    approved   ~36k ! claude/opus          │
+│                                                     ││  review          ● done            —  1h00│
+│                                                     ││    approved   agy/default                 │
 │                                                     ││                                           │
 │                                                     ││                                           │
 │                                                     ││                                           │

@@ -30,6 +30,7 @@
 //! | `c` | run | `CancelRun`, after a `y` |
 //! | `T` | run | a retry of the run's cleanup |
 //! | `u` / `R` | item | `Unblock` / `StartRun` |
+//! | `O` | item | `StartRun` on a box picked from a list (MOD-43 M1, `run_on.rs`) |
 //! | `C` | item | close-out: the counts, a picked resolution, a `y`, the key typed back (D167) |
 //! | `1`-`9` | step with a pending request | `AnswerPermission` with that option (MOD-42 D14) |
 //! | `i` | running engine step | a typed follow-up (`FollowUp`, MOD-70 D14) |
@@ -43,13 +44,25 @@
 //! newest follow-up takes one line (queued, sent) or up to three (refused: the label and its
 //! reason), from column 2 (MOD-70 D14, blueprint B-7).
 //!
+//! MOD-43 M3: the `RelayView` reply also carries the item's liveness evidence, and each running
+//! step, and each run that has a word of its own, takes a two-line label: the mark and an age,
+//! then the detail. A step reads `◉ working` (an event stored within the quiet window), `◎ quiet`
+//! (alive by its lease but nothing stored lately, or nothing yet), `⚠ waiting on you` (its open
+//! requests and the oldest's tool), `⧗ overdue` (past its phase's deadline, measured from the
+//! walk's own start stamp), or `? unknown` (the lease lapsed, was given back or was never held;
+//! dim when the pane is offline). A queued run reads `◌ queued` while its box's executor checks
+//! in and `⊗ no worker` when it has not within the no-worker window, never has, or is an executor
+//! this build does not know; a running run between steps whose lease is gone reads `? unknown`.
+//! Every age is as of the last read, on the store's clock: it moves when the next reply comes
+//! back (every poll of a live item and every hint), never on a redraw.
+//!
 //! MOD-28: `v` draws the run under the cursor as a flow (`execution_graph.rs`). The flow's selected
 //! node *is* the cursor, so every key above acts the same in both views (ANA-12 invariant 2).
 //! `PageUp`/`PageDown` do nothing there.
 //!
 //! MOD-72: in the flow, a node's third line counts its step's tool calls by kind
-//! (`⚒ read×5 exec×3`). Every `Runs` reply in the flow, and `v` into it, asks for them
-//! (`ToolCalls`); the list never does.
+//! (`⚒ read×5 exec×3`). Every `Runs` reply in the flow, `v` into it, and an `Events` frame of the
+//! item while it is drawn (MOD-43 M2 P5) ask for them (`ToolCalls`); the list never does.
 //!
 //! MOD-71: in the flow, while browsing, the pane takes the mouse (D1): a click on a node moves the
 //! cursor there, a drag on empty canvas pans, and the wheel zooms at the pointer. Every other view
@@ -60,6 +73,7 @@
 //! MOD-144), starting on `Resolution::default_for` (MOD-39 plan P13).
 
 mod execution_graph;
+mod run_on;
 
 use core::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
@@ -68,16 +82,18 @@ use htui_agent::event::{PermissionOption, PermissionOptionKind};
 use htui_core::model::{
     CAPTURE_KEY, COLLECT_KEY, Document, DocumentId, FOLLOW_UP_CHAT_RUN, FOLLOW_UP_JUDGE,
     FOLLOW_UP_NOT_RUNNING, FOLLOW_UP_QUEUED, FOLLOW_UP_REFUSED, FOLLOW_UP_SENT, FollowUpText,
-    FollowUpView, ItemId, PREPARE_KEY, PermissionId, RelayOption, RelayOptionKind, RelayView,
-    Resolution, RunCommandStatus, RunId, RunKind, RunMode, RunStatus, RunStepSummary, RunSummary,
-    STAGE_KEYS, StepId, StepOpening, StepPermission, StepStatus, TargetSource, ToolCallCount,
-    UsageTotals,
+    FollowUpView, ItemId, Labels, LiveView, Liveness, PREPARE_KEY, PermissionId, RelayOption,
+    RelayOptionKind, RelayView, Resolution, RunCommandStatus, RunId, RunKind, RunLiveness, RunMode,
+    RunStatus, RunStepSummary, RunSummary, STAGE_KEYS, StepId, StepOpening, StepPermission,
+    StepStatus, TargetSource, ToolCallCount, UsageTotals, missing_tags_in,
 };
+use htui_core::model::{Since, Why};
 use htui_core::seed::LOCAL_TARGET_ID;
+use htui_core::store::StoreError;
 use htui_orch::closeout::Preview;
 use htui_orch::land::short_hash;
 use htui_orch::target::collect::display_path;
-use htui_orch::{Command, CommandOutcome, GateAnswer};
+use htui_orch::{Command, CommandOutcome, GateAnswer, UnblockCase};
 use htui_worker::{CollectAsk, CollectQuestion};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Position, Rect};
@@ -87,6 +103,7 @@ use ratatui::widgets::{Paragraph, Wrap};
 use serde_json::Value;
 
 use self::execution_graph::{ExecutionGraph, by_step, drawable};
+use self::run_on::{Picker, RunOnStage, seen_ago};
 use crate::app::{Action, Ctx, Handled};
 use crate::keys::{Act, Hint, HintSpec, Keys, Stack, views};
 use crate::run_worker::{Enabled, FrameKind, ItemActions, ORCH_NAMES, OrchReply, OrchRequest};
@@ -135,12 +152,26 @@ pub const NOT_ON_BOX: &str = "the document is not on this box";
 /// `StoreRequest::Document`'s name, which a refused read is answered under.
 const DOCUMENT: &str = "document";
 
+/// `StoreRequest::RunOnChoices`'s name, which a refused read of the boxes is answered under
+/// (MOD-43 M1 P11).
+const RUN_ON_CHOICES: &str = "run_on_choices";
+
+/// `Command::StartRun`'s and `Command::Unblock`'s names (`ORCH_NAMES`), which the missing-tags
+/// offer reads (MOD-43 M1 P12).
+const START_RUN: &str = "start_run";
+/// See [`START_RUN`].
+const UNBLOCK: &str = "unblock";
+
 /// `StoreRequest::AnswerPermission`'s name, which a refused answer is answered under (MOD-42
 /// blueprint B-13).
 const ANSWER_PERMISSION: &str = "answer_permission";
 
 /// `StoreRequest::FollowUp`'s name, which a refused follow-up is answered under (MOD-70 plan D13).
 const FOLLOW_UP: &str = "follow_up";
+
+/// `StoreRequest::RelayView`'s name, which a failed relay and liveness read is answered under
+/// (MOD-43 M3 R1b).
+const RELAY_VIEW: &str = "relay_view";
 
 /// The line under a run with a pending cancel (MOD-42 plan D14). The pane's own label: the
 /// runtime's sentence is longer than the pane is wide.
@@ -319,6 +350,10 @@ const INDENT: usize = 4;
 /// See [`INDENT`].
 const GATE_WIDTH: usize = 10;
 
+/// MOD-43 M3 P-FC 1: where a liveness label's second line, its detail, starts: two cells in from
+/// its first line at [`INDENT`].
+const DETAIL_INDENT: usize = INDENT + 2;
+
 /// The widest a place column grows ([`place_width`]): the whole of line 2 but the gate, so any
 /// place a real run has (`try 12 · candidate 3` is 20 cells) reads whole; the tail then wraps
 /// ([`tail_line`]). Only a place past 27 cells (a try or a candidate in the millions) is cut.
@@ -379,6 +414,12 @@ pub struct RunsTab {
     mode: Mode,
     /// MOD-42 plan D14: the last `RelayView` for [`RunsTab::item`]; `None` until the first one.
     relay: Option<RelayView>,
+    /// MOD-43 M3 P10: the liveness evidence the last `RelayView` reply carried for
+    /// [`RunsTab::item`]; [`LiveView::Unread`] until the first one.
+    live: LiveView,
+    /// MOD-43 M3 P10: what [`RunsTab::relabel`] derived from [`RunsTab::live`], the runs and the
+    /// relay's requests. Drawing only looks these up: no derivation and no clock on draw.
+    labels: Labels,
     /// The request this pane last sent an `AnswerPermission` for, until a refusal frees it.
     ///
     /// A second answer to it would supersede the first in the app's staleness gate
@@ -412,6 +453,9 @@ pub struct RunsTab {
     /// How the detail pane and the list beside it are drawn this frame (`DetailTab::framing`,
     /// MOD-115 M4 RV2-L1; RV, repair 2): what the no-item and failed-read steps read.
     told: Told,
+    /// MOD-43 M1 P12: the item a plain `R` was sent for, until its answer or the next key. A
+    /// missing-tags refusal of that start opens the run-on picker over the boxes that have them.
+    offer: Option<ItemId>,
 }
 
 /// One place the cursor can be (blueprint D198): a step, or the header of a run with no step.
@@ -505,6 +549,8 @@ enum Mode {
         /// `render` knows it. `0` until the first draw, read as [`PANE`].
         width: Cell<u16>,
     },
+    /// `O`, or the missing-tags offer: the run-on picker (MOD-43 M1 P11, P12; `run_on.rs`).
+    RunOn(RunOnStage),
 }
 
 /// Where a close-out confirmation is (MOD-15's slug confirmation, `settings/hierarchy.rs`).
@@ -731,6 +777,7 @@ impl RunsTab {
             tracing::debug!("the revealed step is not in the runs reply");
             self.pending_focus = None;
         }
+        self.relabel();
         self.sync_graph(ctx.theme);
         let Some(item) = self.item else {
             return;
@@ -746,6 +793,40 @@ impl RunsTab {
         if self.view == View::Flow {
             ctx.request(StoreRequest::ToolCalls { item });
         }
+    }
+
+    /// MOD-43 M3 P10: [`RunsTab::labels`] from the last liveness read, the runs and the relay's
+    /// open requests. A label whose run or step has moved on since the read (a step no longer
+    /// `running`, a queued run that started) is dropped, so a `Runs` reply clears it before the
+    /// next view comes back.
+    fn relabel(&mut self) {
+        let open = self
+            .relay
+            .as_ref()
+            .map_or(&[][..], |relay| relay.permissions.as_slice());
+        let mut labels = htui_core::model::labels(&self.live, &self.runs, open);
+        let running: BTreeSet<StepId> = self
+            .runs
+            .iter()
+            .filter(|run| run.status == RunStatus::Running)
+            .flat_map(|run| &run.steps)
+            .filter(|step| step.status == StepStatus::Running)
+            .map(|step| step.id)
+            .collect();
+        labels.steps.retain(|step, _| running.contains(step));
+        let status: BTreeMap<RunId, RunStatus> =
+            self.runs.iter().map(|run| (run.id, run.status)).collect();
+        labels.runs.retain(|run, label| {
+            let want = match label {
+                RunLiveness::Unknown(_) => RunStatus::Running,
+                RunLiveness::Waiting { .. }
+                | RunLiveness::NoWorker { .. }
+                | RunLiveness::UnknownExecutor { .. }
+                | RunLiveness::Offline => RunStatus::Queued,
+            };
+            status.get(run) == Some(&want)
+        });
+        self.labels = labels;
     }
 
     /// MOD-42 plan D14: the pending request on `step`, as the last `RelayView` had it.
@@ -813,9 +894,20 @@ impl RunsTab {
     }
 
     /// The close-out's transitions on an `Orch` answer (D167): the counts move `Counting` to
-    /// `Warn`, and `ClosedOut` ends an in-flight close-out.
-    fn on_orch(&mut self, reply: &OrchReply) {
+    /// `Warn`, and `ClosedOut` ends an in-flight close-out. MOD-43 M1 P12: the offer's
+    /// `Unblocked` (`Reopen`) starts the run on the box it chose; any other case ends it.
+    fn on_orch(&mut self, reply: &OrchReply, ctx: &Ctx<'_>) {
         match (reply, &self.mode) {
+            (OrchReply::Done(outcome), Mode::RunOn(RunOnStage::Unblocking { on, .. })) => {
+                if let CommandOutcome::Unblocked { item, case, .. } = &**outcome
+                    && Some(*item) == self.item
+                {
+                    if *case == UnblockCase::Reopen {
+                        ctx.request(command(run_on::start_on(*item, *on, ctx)));
+                    }
+                    self.mode = Mode::Browse;
+                }
+            }
             (OrchReply::CloseOutPreview(preview), Mode::CloseOut(CloseOutStage::Counting)) => {
                 self.mode = Mode::CloseOut(CloseOutStage::Warn((**preview).clone()));
             }
@@ -844,6 +936,7 @@ impl RunsTab {
             Mode::CloseOut(CloseOutStage::Warn(_)) => views::RUNS_CONFIRM,
             Mode::CloseOut(CloseOutStage::Counting) => views::RUNS_COUNTING,
             Mode::Artifact { .. } => views::RUNS_ARTIFACT,
+            Mode::RunOn(_) => views::RUNS_PICK,
         }
     }
 
@@ -879,6 +972,10 @@ impl RunsTab {
             },
             Mode::CloseOut(stage) => match self.item {
                 Some(item) => close_out_key(item, stage, key, stack, ctx),
+                None => (Mode::Browse, Handled::Consumed),
+            },
+            Mode::RunOn(stage) => match self.item {
+                Some(item) => stage.on_key(item, stack, chord, ctx),
                 None => (Mode::Browse, Handled::Consumed),
             },
             Mode::Artifact {
@@ -957,8 +1054,8 @@ impl RunsTab {
 
     /// One action verb in [`Mode::Browse`] (MOD-4 plan D168, blueprint §9.3): `backlog.runs.*`'s
     /// `approve`, `reject`, `retry`, `promote`, `select`, `accept` and `open` on the step under
-    /// the cursor, `cancel_run`, `cleanup` and `collect` on its run, `unblock`, `start_run` and
-    /// `close_out` on the item, and `follow_up` on a running step (MOD-67 M5: acts, not
+    /// the cursor, `cancel_run`, `cleanup` and `collect` on its run, `unblock`, `start_run`,
+    /// `start_run_on` (MOD-43 M1) and `close_out` on the item, and `follow_up` on a running step (MOD-67 M5: acts, not
     /// characters).
     ///
     /// Each verb reads its verdict first: none yet says so, a refusal puts the guard's sentence
@@ -990,7 +1087,17 @@ impl RunsTab {
                         mode: RunMode::Manual,
                         repo_scope: None,
                         workspace: Some(ctx.scope.workspace_id),
+                        on: None,
                     }));
+                    // MOD-43 M1 P12: a missing-tags refusal of it offers the boxes that fit.
+                    self.offer = Some(item);
+                }
+            }
+            // MOD-43 M1 P11: the `R` verdict, then the boxes to pick from.
+            Act::RunsStartOn => {
+                if allowed(&actions.run, ctx) {
+                    ctx.request(StoreRequest::RunOnChoices { item });
+                    self.mode = Mode::RunOn(RunOnStage::Loading { offer: None });
                 }
             }
             Act::RunsCloseOut => {
@@ -1118,17 +1225,19 @@ impl RunsTab {
 }
 
 /// Whether a frame of the pane's item means its rows changed: every kind but the subscription's
-/// acknowledgement (D172) and a command's wait (R-51). Written out, so a new kind has to be placed
-/// deliberately.
+/// acknowledgement (D172), a command's wait (R-51) and landed event rows (MOD-43 M2 P5, which
+/// `on_reply` answers with the chips alone). Another writer's hint (`Hinted`) does. Written out,
+/// so a new kind has to be placed deliberately.
 const fn invalidates(kind: &FrameKind) -> bool {
     match kind {
-        FrameKind::Subscribed | FrameKind::Waiting => false,
+        FrameKind::Subscribed | FrameKind::Waiting | FrameKind::Events { .. } => false,
         FrameKind::Started
         | FrameKind::SessionDone { .. }
         | FrameKind::Rested(_)
         | FrameKind::Changed
         | FrameKind::Adopted
-        | FrameKind::Error(_) => true,
+        | FrameKind::Error(_)
+        | FrameKind::Hinted => true,
     }
 }
 
@@ -1588,7 +1697,8 @@ fn stamp(at: Option<chrono::DateTime<chrono::Utc>>) -> String {
 }
 
 /// A run's target line, `runs on {name} · from {source}` (MOD-130 M4 P1): where the cascade put
-/// the run and which level chose it, dimmed and fitted to the pane. `None` when there is nothing
+/// the run and which level chose it, dimmed and fitted to the pane. A run sent to a box from the
+/// run-on picker reads `runs on {name} · picked for this run` (MOD-43 M1 P13). `None` when there is nothing
 /// to explain: a chat run (no target, D17), and the built-in local target chosen by the default,
 /// which is every run as it ran before targets. A target whose row no longer answers reads
 /// `a removed target`.
@@ -1599,11 +1709,13 @@ fn target_line(run: &RunSummary, theme: &Theme) -> Option<Line<'static>> {
         return None;
     }
     let name = run.target_name.as_deref().unwrap_or("a removed target");
+    let why = if source == TargetSource::Picked {
+        "picked for this run".to_owned()
+    } else {
+        format!("from {}", source.as_str())
+    };
     Some(Line::from(Span::styled(
-        cells::fit(
-            &format!("runs on {name} \u{b7} from {}", source.as_str()),
-            PANE,
-        ),
+        cells::fit(&format!("runs on {name} \u{b7} {why}"), PANE),
         theme.dim,
     )))
 }
@@ -1875,6 +1987,157 @@ fn note_line(step: &RunStepSummary, theme: &Theme) -> Option<Line<'static>> {
     ]))
 }
 
+/// MOD-43 M3 P-FC 1: what an *unknown* says offline, under `? unknown · offline`.
+const OFFLINE_DETAIL: &str = "the database is offline";
+
+/// MOD-43 M3 P8, P-FC 1: a liveness label's two lines. Line 1 at [`INDENT`] is the mark and the
+/// age, `⊗ no worker · 6 min`, in the mark's tone; line 2 at [`DETAIL_INDENT`] is the detail,
+/// dim, cut to the pane with `…`.
+fn liveness_lines(
+    mark: Mark,
+    age: Option<String>,
+    detail: &str,
+    theme: &Theme,
+) -> [Line<'static>; 2] {
+    let head = match age {
+        Some(age) => format!("{} \u{b7} {age}", mark_text(mark)),
+        None => mark_text(mark),
+    };
+    [
+        Line::from(vec![
+            Span::raw(blank(INDENT)),
+            Span::styled(
+                cells::fit(&head, PANE - INDENT),
+                label::tone_style(mark.tone, theme),
+            ),
+        ]),
+        Line::from(vec![
+            Span::raw(blank(DETAIL_INDENT)),
+            Span::styled(cells::fit(detail, PANE - DETAIL_INDENT), theme.dim),
+        ]),
+    ]
+}
+
+/// A deadline, exact: its non-zero units from days down to seconds (`1 h 30 min`, `2 h`,
+/// `1 min 59 s`, `45 s`), where [`seen_ago`] rounds an age down to one. Zero reads `0 s`.
+fn exact_duration(seconds: u32) -> String {
+    let units = [
+        (seconds / 86_400, "d"),
+        (seconds % 86_400 / 3_600, "h"),
+        (seconds % 3_600 / 60, "min"),
+        (seconds % 60, "s"),
+    ];
+    let parts: Vec<String> = units
+        .iter()
+        .filter(|(count, _)| *count > 0)
+        .map(|(count, unit)| format!("{count} {unit}"))
+        .collect();
+    if parts.is_empty() {
+        "0 s".to_owned()
+    } else {
+        parts.join(" ")
+    }
+}
+
+/// The age and the detail of an *unknown* (P6 rule 1, P7).
+fn why_parts(why: &Why) -> (Option<String>, String) {
+    match why {
+        Why::GivenBack { ago } => (
+            Some(seen_ago(*ago)),
+            format!("lease given back {} ago", seen_ago(*ago)),
+        ),
+        Why::Lapsed { ago } => (
+            Some(seen_ago(*ago)),
+            format!("lease lapsed {} ago", seen_ago(*ago)),
+        ),
+        Why::NoLease => (None, "no lease held".to_owned()),
+        Why::Offline => (Some("offline".to_owned()), OFFLINE_DETAIL.to_owned()),
+    }
+}
+
+/// MOD-43 M3 P8: a running step's label lines (`◉ working · 12 s` over `last event 12 s ago`).
+fn step_liveness_lines(live: &Liveness, theme: &Theme) -> [Line<'static>; 2] {
+    let (age, detail) = match live {
+        Liveness::Working { ago } | Liveness::Quiet(Since::LastEvent { ago }) => (
+            Some(seen_ago(*ago)),
+            format!("last event {} ago", seen_ago(*ago)),
+        ),
+        Liveness::Quiet(Since::Started { ago }) => (
+            Some(seen_ago(*ago)),
+            format!("no event in {}", seen_ago(*ago)),
+        ),
+        Liveness::Quiet(Since::Nothing) => (None, "no event yet".to_owned()),
+        Liveness::WaitingOnYou { count, tool, ago } => {
+            let requests = plural(*count, "request", "requests");
+            (
+                Some(seen_ago(*ago)),
+                match tool {
+                    Some(tool) => format!("{requests} \u{b7} {tool}"),
+                    None => requests,
+                },
+            )
+        }
+        Liveness::Overdue { past, deadline } => (
+            Some(seen_ago(*past)),
+            format!("past its {} deadline", exact_duration(*deadline)),
+        ),
+        Liveness::Unknown(why) => why_parts(why),
+    };
+    liveness_lines(label::liveness(live), age, &detail, theme)
+}
+
+/// MOD-43 M3 P8: a run's own label lines (`⊗ no worker · 6 min` over `worker on build-1 not
+/// seen`). The age is line 1's; an executor this build does not know reads `` unknown `cron` on
+/// build-1 ``.
+fn run_liveness_lines(live: &RunLiveness, theme: &Theme) -> [Line<'static>; 2] {
+    let (age, detail) = match live {
+        RunLiveness::Waiting {
+            host,
+            executor,
+            ago,
+        } => (
+            Some(seen_ago(*ago)),
+            on_host(
+                executor.as_str(),
+                host,
+                &format!("seen {} ago", seen_ago(*ago)),
+            ),
+        ),
+        RunLiveness::NoWorker {
+            host,
+            executor,
+            ago: Some(ago),
+        } => (
+            Some(seen_ago(*ago)),
+            on_host(executor.as_str(), host, "not seen"),
+        ),
+        RunLiveness::NoWorker {
+            host,
+            executor,
+            ago: None,
+        } => (None, on_host(executor.as_str(), host, "never seen")),
+        RunLiveness::UnknownExecutor { host, executor } => {
+            (None, on_host(&format!("unknown `{executor}`"), host, ""))
+        }
+        RunLiveness::Unknown(why) => why_parts(why),
+        RunLiveness::Offline => why_parts(&Why::Offline),
+    };
+    liveness_lines(label::run_liveness(live), age, &detail, theme)
+}
+
+/// `<who> on <host> <what>` (no `what`: `<who> on <host>`), the host cut first (P8) so `who`
+/// and `what` stay whole in a detail line's cells; [`liveness_lines`] then fits the whole.
+fn on_host(who: &str, host: &str, what: &str) -> String {
+    let tail = if what.is_empty() {
+        String::new()
+    } else {
+        format!(" {what}")
+    };
+    let rest = cell_width(who) + cell_width(" on ") + cell_width(&tail);
+    let room = (PANE - DETAIL_INDENT).saturating_sub(rest).max(1);
+    format!("{who} on {}{tail}", cells::clip(host, room))
+}
+
 /// MOD-132 M3 P10: the line under a parked collect step ([`collect_next`]), at the indent and
 /// wrapped to the pane, so [`COLLECT_UNBOUND`] is whole on two; none for any other step.
 fn collect_key_lines(step: &RunStepSummary, keys: &Keys, theme: &Theme) -> Vec<Line<'static>> {
@@ -2113,9 +2376,12 @@ impl DetailTab for RunsTab {
         self.selected = None;
         self.actions = None;
         self.relay = None;
+        self.live = LiveView::Unread; // MOD-43 M3 P10
+        self.labels = Labels::default();
         self.tool_calls.clear();
         self.answering = None;
         self.mode = Mode::Browse;
+        self.offer = None; // MOD-43 M1 P12
         self.end_gesture(); // MOD-71 D11, MOD-74 D4
         self.pending_focus = None; // MOD-69 plan D8
     }
@@ -2142,6 +2408,8 @@ impl DetailTab for RunsTab {
         if !matches!(self.mode, Mode::Browse) {
             return self.modal_key(key, ctx);
         }
+        // MOD-43 M1 P12: any key after `R` drops its offer; `R` itself arms it again.
+        self.offer = None;
         let chord = ctx.pressed(&key);
         // MOD-42 D14: while the step under the cursor has a pending request, `answer.option_*`
         // (the digits) is this pane's, as the chat's parked strip takes it (`chat/mod.rs`);
@@ -2207,6 +2475,7 @@ impl DetailTab for RunsTab {
                 | Act::RunsFollowUp
                 | Act::RunsAccept
                 | Act::RunsStartRun
+                | Act::RunsStartOn
                 | Act::RunsCloseOut
                 | Act::RunsCleanup
                 | Act::RunsCollect => {
@@ -2334,7 +2603,8 @@ impl DetailTab for RunsTab {
     ///
     /// Every `Orch` answer and every refusal of an orchestrator request re-reads the runs, so a
     /// compare-and-set miss renders the rows as they are (D171); so does every frame of the item's
-    /// stream but the acknowledgement (D172).
+    /// stream but the acknowledgement (D172), a wait (R-51) and landed event rows, which ask the
+    /// flow's chips alone (MOD-43 M2 P5).
     fn on_reply(&mut self, reply: &StoreReply, ctx: &mut Ctx<'_>) {
         match reply {
             StoreReply::Runs(runs) => self.on_runs(runs, ctx),
@@ -2345,6 +2615,16 @@ impl DetailTab for RunsTab {
                 if Some(frame.item) == self.item && matches!(frame.kind, FrameKind::Waiting) =>
             {
                 self.waiting.extend(frame.run);
+            }
+            // MOD-43 M2 P5: rows of a step landed, which moves only the flow's chips; the list
+            // draws none and asks nothing.
+            StoreReply::RunStream(frame)
+                if Some(frame.item) == self.item
+                    && matches!(frame.kind, FrameKind::Events { .. }) =>
+            {
+                if self.view == View::Flow {
+                    ctx.request(StoreRequest::ToolCalls { item: frame.item });
+                }
             }
             StoreReply::RunStream(frame)
                 if Some(frame.item) == self.item && invalidates(&frame.kind) =>
@@ -2369,19 +2649,59 @@ impl DetailTab for RunsTab {
             }
             StoreReply::Orch(reply) => {
                 self.re_read(ctx);
-                self.on_orch(reply);
+                self.on_orch(reply, ctx);
             }
-            StoreReply::Failed { request, .. } if ORCH_NAMES.contains(request) => {
+            StoreReply::Failed { request, message } if ORCH_NAMES.contains(request) => {
                 self.re_read(ctx);
                 let ends = match &self.mode {
                     Mode::CloseOut(CloseOutStage::Counting) => *request == CLOSE_OUT_PREVIEW,
                     Mode::CloseOut(CloseOutStage::InFlight) => *request == CLOSE_OUT,
+                    // MOD-43 M1 P12: a refused unblock ends the offer; nothing starts.
+                    Mode::RunOn(RunOnStage::Unblocking { .. }) => *request == UNBLOCK,
                     _ => false,
                 };
                 if ends {
                     // The refusal is on the status line already (`app/update.rs`).
                     self.mode = Mode::Browse;
                 }
+                // MOD-43 M1 P12 (R-ORCH-10): `R`'s start refused for missing tags offers the
+                // boxes that have them. The refusal has blocked the item already.
+                if *request == START_RUN
+                    && let Some(item) = self.offer.take()
+                    && Some(item) == self.item
+                    && matches!(self.mode, Mode::Browse)
+                    && let Some(missing) = missing_tags_in(message)
+                {
+                    ctx.request(StoreRequest::RunOnChoices { item });
+                    self.mode = Mode::RunOn(RunOnStage::Loading {
+                        offer: Some(missing),
+                    });
+                }
+            }
+            // MOD-43 M1 P11: this item's boxes, for a picker still waiting on them.
+            StoreReply::RunOnChoices {
+                item,
+                this_box,
+                choices,
+            } if Some(*item) == self.item => {
+                if let Mode::RunOn(RunOnStage::Loading { offer }) = &mut self.mode {
+                    let offer = offer.take();
+                    self.mode = match Picker::new(offer, *this_box, choices) {
+                        Ok(picker) => Mode::RunOn(RunOnStage::Picking(picker)),
+                        Err(sentence) => {
+                            ctx.emit(Action::Error(sentence));
+                            Mode::Browse
+                        }
+                    };
+                }
+            }
+            // The read failed (offline, or a store error): its sentence is on the status line
+            // already, and the picker closes rather than wait for a list that will not come.
+            StoreReply::Failed { request, .. }
+                if *request == RUN_ON_CHOICES
+                    && matches!(self.mode, Mode::RunOn(RunOnStage::Loading { .. })) =>
+            {
+                self.mode = Mode::Browse;
             }
             StoreReply::Failed { request, .. }
                 if *request == DOCUMENT && matches!(self.mode, Mode::Artifact { .. }) =>
@@ -2392,8 +2712,25 @@ impl DetailTab for RunsTab {
             // MOD-42 D14, B-13: the relay view of this item; an answer, applied or refused,
             // re-reads the runs (a refusal's sentence is on the status line already), and the
             // re-read brings a fresh view.
-            StoreReply::RelayView { item, view } if Some(*item) == self.item => {
+            // MOD-43 M3 P10: with the liveness read of the same moment, which relabels.
+            StoreReply::RelayView { item, view, live } if Some(*item) == self.item => {
                 self.relay = Some((**view).clone());
+                self.live = live.clone();
+                self.relabel();
+            }
+            // MOD-43 M3 R1b: a failed read leaves no age to keep (its sentence is on the status
+            // line already). A lost database reads offline, as the mirror's next view will; any
+            // other failure forgets the last read, so a later `Runs` reply cannot relabel from it
+            // and freeze `working · 12 s`. The read was this item's: an item change resets
+            // `live` itself.
+            StoreReply::Failed { request, message } if *request == RELAY_VIEW => {
+                let lost = StoreError::Unreachable(String::new()).to_string();
+                self.live = if message.starts_with(&lost) {
+                    LiveView::Offline
+                } else {
+                    LiveView::Unread
+                };
+                self.relabel();
             }
             // MOD-72 D4, D7: this item's chips; another item's reply is dropped.
             StoreReply::ToolCalls { item, counts } if Some(*item) == self.item => {
@@ -2418,7 +2755,8 @@ impl DetailTab for RunsTab {
     /// selected, nor while a question is up, whose modal carries its keys (MOD-115 M4 C7).
     fn key_hint(&self, keys: &Keys, theme: &Theme) -> Option<Line<'static>> {
         self.item?;
-        if self.question(keys).is_some() {
+        // MOD-43 M1 P11: the run-on picker's keys are on its border, as a question's are.
+        if self.question(keys).is_some() || matches!(self.mode, Mode::RunOn(_)) {
             return None;
         }
         let hint = keys.hint(self.stack(), self.hint_spec());
@@ -2457,6 +2795,11 @@ impl DetailTab for RunsTab {
                 ask = ask.input("", field);
             }
             let content = ask.render(frame, area, ctx.theme);
+            clear_beside(frame, area, content);
+        }
+        if let Mode::RunOn(stage) = &self.mode {
+            let hint = ctx.keys().hint(self.stack(), self.hint_spec());
+            let content = stage.render(frame, area, &hint, ctx);
             clear_beside(frame, area, content);
         }
     }
@@ -2571,7 +2914,14 @@ impl RunsTab {
         if self.waiting.contains(&run.id) {
             lines.push(Line::styled(cells::fit(WAITING_LINE, PANE), theme.warning));
         }
+        // MOD-43 M3 P10: the run's label after its header, the cursor step's first of its lines.
+        if let Some(live) = self.labels.runs.get(&run.id) {
+            lines.extend(run_liveness_lines(live, theme));
+        }
         if let Some((_, step)) = self.entry_step() {
+            if let Some(live) = self.labels.steps.get(&step.id) {
+                lines.extend(step_liveness_lines(live, theme));
+            }
             lines.extend(note_line(step, theme));
             lines.extend(collect_key_lines(step, keys, theme));
             lines.extend(opening_lines(step, theme));
@@ -2611,6 +2961,10 @@ impl RunsTab {
             if self.waiting.contains(&run.id) {
                 header.push(Line::styled(cells::fit(WAITING_LINE, PANE), theme.warning));
             }
+            // MOD-43 M3 P10: the run's own label closes its header.
+            if let Some(live) = self.labels.runs.get(&run.id) {
+                header.extend(run_liveness_lines(live, theme));
+            }
             if cursor == Some(Entry::Run { run: at }) {
                 // A run with no step is its own entry (D198); the run grid has no cursor column,
                 // so its kind cell is the selection band instead (MOD-115 M4 E9: legible
@@ -2635,6 +2989,10 @@ impl RunsTab {
                     theme,
                 ));
                 lines.extend(tail_line(step, places, theme));
+                // MOD-43 M3 P10: with the step's own rows, before the requests it summarises.
+                if let Some(live) = self.labels.steps.get(&step.id) {
+                    lines.extend(step_liveness_lines(live, theme));
+                }
                 lines.extend(note_line(step, theme));
                 // MOD-132 M3 P10: a parked collect names the key that answers it.
                 lines.extend(collect_key_lines(step, keys, theme));
@@ -2675,7 +3033,8 @@ impl RunsTab {
             | Mode::Artifact { .. }
             | Mode::ConfirmCancel { .. }
             | Mode::ConfirmCollect { .. }
-            | Mode::CloseOut(_) => Vec::new(),
+            | Mode::CloseOut(_)
+            | Mode::RunOn(_) => Vec::new(),
         }
     }
 
@@ -2741,6 +3100,7 @@ impl RunsTab {
             Mode::CloseOut(CloseOutStage::Naming { .. }) => NAMING_HINT,
             Mode::CloseOut(CloseOutStage::Typed { .. }) => TYPED_HINT,
             Mode::CloseOut(CloseOutStage::InFlight) => IN_FLIGHT_HINT,
+            Mode::RunOn(stage) => stage.hint_spec(),
         }
     }
 }
@@ -2755,6 +3115,7 @@ mod tests {
     use chrono::TimeDelta;
     use crossterm::event::{KeyCode, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
     use htui_core::fixtures::{demo_at, ids};
+    use htui_core::model::{BoxChoice, BoxChoices, BoxId, Executor};
     use htui_core::model::{
         CAPTURE_POSITION, COLLECT_POSITION, PREPARE_POSITION, Status, TargetId,
     };
@@ -2764,6 +3125,7 @@ mod tests {
         FOLLOW_UP_SESSION_ENDED, GateOutcome, PermissionStatus, ProjectRef, RelaySessionId,
         RunCommandId, Scope, executor_scrub_refusal,
     };
+    use htui_core::model::{LivenessRead, LivenessWindows, RunEvidence, StepEvidence, WaitBox};
     use htui_core::seed::LOCAL_TARGET_NAME;
     use htui_core::store::{MemStore, ReadStore};
     use htui_orch::Rest;
@@ -4520,6 +4882,7 @@ mod tests {
                 repo_scope: None,
                 // MOD-125 D3: the run is recorded under the scope it was started from.
                 workspace: Some(ids::WORKSPACE_PLATFORM),
+                on: None,
             })
         );
         assert_refused(shift('R'), "run").await;
@@ -5698,6 +6061,113 @@ mod tests {
             shell.emit.is_empty(),
             "another item's frame is not this pane's"
         );
+    }
+
+    /// MOD-43 M2 P5: another writer changed the item's rows, so the pane re-reads them, whether
+    /// the hint names one run or none.
+    #[tokio::test]
+    async fn a_hinted_frame_re_reads_the_runs() {
+        let shell = Shell::new();
+        let (mut pane, _) = driven(&shell, true).await;
+        let _ = shell.emit.take();
+        for run in [None, Some(ids::RUN_1)] {
+            pane.on_reply(
+                &StoreReply::RunStream(RunFrame {
+                    item: ids::HTUI_FEAT_1,
+                    run,
+                    kind: FrameKind::Hinted,
+                }),
+                &mut shell.ctx(),
+            );
+            assert!(
+                is_one_re_read(&requests(shell.emit.take()), ids::HTUI_FEAT_1),
+                "a hint for {run:?} re-reads"
+            );
+        }
+    }
+
+    /// MOD-43 M2 P5, R-51: only `Rested`, `Error` and `Adopted` end a command's wait, so a hint,
+    /// of the waiting run or of none, keeps the line.
+    #[tokio::test]
+    async fn a_hinted_frame_keeps_the_waiting_line() {
+        let shell = Shell::new();
+        let (mut pane, _) = driven(&shell, true).await;
+        let frame = |run, kind| {
+            StoreReply::RunStream(RunFrame {
+                item: ids::HTUI_FEAT_1,
+                run,
+                kind,
+            })
+        };
+        let shown = |pane: &_| {
+            lines(pane, &shell)
+                .iter()
+                .any(|line| line.trim() == "waiting for the walk")
+        };
+        pane.on_reply(
+            &frame(Some(ids::RUN_1), FrameKind::Waiting),
+            &mut shell.ctx(),
+        );
+        assert!(shown(&pane));
+        for run in [Some(ids::RUN_1), None] {
+            pane.on_reply(&frame(run, FrameKind::Hinted), &mut shell.ctx());
+            let _ = shell.emit.take();
+            assert!(shown(&pane), "a hint for {run:?} keeps the line");
+        }
+    }
+
+    /// MOD-43 M2 P5: event rows landed, so the flow asks for its chips, exactly that; the list
+    /// draws no chips and asks nothing.
+    #[tokio::test]
+    async fn an_events_frame_reads_the_chips_in_flow_only() {
+        let shell = Shell::new();
+        let (mut pane, _) = driven(&shell, true).await;
+        let _ = shell.emit.take();
+        let events = frame(
+            ids::HTUI_FEAT_1,
+            FrameKind::Events {
+                step: ids::STEP_PLAN,
+            },
+        );
+        pane.on_reply(&events, &mut shell.ctx());
+        assert!(shell.emit.take().is_empty(), "the list asks nothing");
+
+        pane.on_key(key(KeyCode::Char('v')), &mut shell.ctx());
+        assert_eq!(pane.view, View::Flow);
+        let _ = shell.emit.take();
+        pane.on_reply(&events, &mut shell.ctx());
+        let emitted = shell.emit.take();
+        assert!(
+            matches!(emitted.as_slice(),
+                [Action::Store(StoreRequest::ToolCalls { item })] if *item == ids::HTUI_FEAT_1),
+            "the flow asks only for the chips: {emitted:?}"
+        );
+    }
+
+    /// MOD-43 M2 P5: a hint of another item is not the pane's, in either view.
+    #[tokio::test]
+    async fn a_frame_for_another_item_is_dropped() {
+        let shell = Shell::new();
+        let (mut pane, _) = driven(&shell, true).await;
+        let _ = shell.emit.take();
+        let kinds = [
+            FrameKind::Hinted,
+            FrameKind::Events {
+                step: ids::STEP_PLAN,
+            },
+        ];
+        for view in [View::List, View::Flow] {
+            if pane.view != view {
+                pane.on_key(key(KeyCode::Char('v')), &mut shell.ctx());
+                let _ = shell.emit.take();
+            }
+            assert_eq!(pane.view, view);
+            for kind in kinds.clone() {
+                let name = format!("{kind:?} in {view:?}");
+                pane.on_reply(&frame(ids::HTUI_ANA_2, kind), &mut shell.ctx());
+                assert!(shell.emit.take().is_empty(), "{name} is dropped");
+            }
+        }
     }
 
     /// R-41: the sentence of a dropped failure rides the stream's `Error` frame, which keeps the
@@ -7005,6 +7475,7 @@ mod tests {
                 cancels,
                 follow_ups: Vec::new(),
             }),
+            live: LiveView::Unread,
         }
     }
 
@@ -7609,6 +8080,7 @@ mod tests {
                 cancels: Vec::new(),
                 follow_ups,
             }),
+            live: LiveView::Unread,
         }
     }
 
@@ -8963,5 +9435,1236 @@ mod tests {
             Handled::Consumed
         );
         assert_eq!(picked(&pane), Resolution::Duplicate);
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // The run-on picker and the missing-tags offer (MOD-43 M1 P11, P12, P13).
+    // -----------------------------------------------------------------------------------------
+
+    /// The second machine of the hand-built choices.
+    fn second() -> BoxId {
+        BoxId::from_uuid(uuid::Uuid::from_u128(0x5ec0))
+    }
+
+    /// A machine `host`, seen `ago` before the read, lacking `missing`.
+    fn machine(
+        box_id: BoxId,
+        host: &str,
+        executor: Executor,
+        ago: TimeDelta,
+        missing: &[&str],
+    ) -> BoxChoice {
+        BoxChoice {
+            box_id,
+            hostname: host.to_owned(),
+            executor,
+            last_seen_at: run_on_clock() - ago,
+            missing: missing.iter().map(|tag| (*tag).to_owned()).collect(),
+            no_checkout: Vec::new(),
+        }
+    }
+
+    /// The database clock of the hand-built read.
+    fn run_on_clock() -> chrono::DateTime<chrono::Utc> {
+        chrono::DateTime::from_timestamp(1_800_000_000, 0).expect("a valid instant")
+    }
+
+    /// Four machines by hostname: this box (seen 12 s ago, ready), `SECOND-BOX` (a worker, ready),
+    /// `TINY-BOX` (lacks `cuda` and `gpu`) and `ODD-BOX` (an executor this build does not know).
+    /// `missing` is what this box lacks, for the offer.
+    fn run_on_choices(this_lacks: &[&str]) -> BoxChoices {
+        BoxChoices {
+            at: run_on_clock(),
+            boxes: vec![
+                machine(
+                    ids::BOX,
+                    "DESKTOP-HTUI",
+                    Executor::Tui,
+                    TimeDelta::seconds(12),
+                    this_lacks,
+                ),
+                machine(
+                    BoxId::from_uuid(uuid::Uuid::from_u128(0x0dd)),
+                    "ODD-BOX",
+                    Executor::Other("robot".to_owned()),
+                    TimeDelta::hours(3) + TimeDelta::minutes(59),
+                    &[],
+                ),
+                machine(
+                    second(),
+                    "SECOND-BOX",
+                    Executor::Worker,
+                    TimeDelta::minutes(4),
+                    &[],
+                ),
+                machine(
+                    BoxId::from_uuid(uuid::Uuid::from_u128(0x7e7)),
+                    "TINY-BOX",
+                    Executor::Tui,
+                    TimeDelta::days(2),
+                    &["cuda", "gpu"],
+                ),
+            ],
+        }
+    }
+
+    /// The `RunOnChoices` reply for `FEAT-1`.
+    fn choices_reply(choices: BoxChoices) -> StoreReply {
+        StoreReply::RunOnChoices {
+            item: ids::HTUI_FEAT_1,
+            this_box: Some(ids::BOX),
+            choices: Box::new(choices),
+        }
+    }
+
+    /// Whether `emitted` asks for `FEAT-1`'s box choices.
+    fn asks_for_choices(emitted: &[Action]) -> bool {
+        emitted.iter().any(|action| {
+            matches!(action, Action::Store(StoreRequest::RunOnChoices { item })
+                if *item == ids::HTUI_FEAT_1)
+        })
+    }
+
+    /// The `StartRun` sent to `on`.
+    fn started_on(on: BoxId) -> Command {
+        Command::StartRun {
+            item: ids::HTUI_FEAT_1,
+            mode: RunMode::Manual,
+            repo_scope: None,
+            workspace: Some(ids::WORKSPACE_PLATFORM),
+            on: Some(on),
+        }
+    }
+
+    /// A `FEAT-1` pane whose verdicts allow, with `O`'s picker open over [`run_on_choices`].
+    async fn picking(shell: &Shell) -> RunsTab {
+        let (mut pane, _) = driven(shell, true).await;
+        assert_eq!(pane.on_key(shift('O'), &mut shell.ctx()), Handled::Consumed);
+        assert!(asks_for_choices(&shell.emit.take()));
+        pane.on_reply(&choices_reply(run_on_choices(&[])), &mut shell.ctx());
+        let _ = shell.emit.take();
+        pane
+    }
+
+    #[tokio::test]
+    async fn o_shift_opens_the_picker_and_y_starts_on_the_chosen_box() {
+        let shell = Shell::new();
+        let (mut pane, _) = driven(&shell, true).await;
+        assert_eq!(pane.on_key(shift('O'), &mut shell.ctx()), Handled::Consumed);
+        let emitted = shell.emit.take();
+        assert!(
+            matches!(emitted.as_slice(), [Action::Store(StoreRequest::RunOnChoices { item })]
+                if *item == ids::HTUI_FEAT_1),
+            "`O` asks for the boxes and nothing else: {emitted:?}"
+        );
+        assert!(pane.captures_input(), "the picker is up while it loads");
+        pane.on_reply(&choices_reply(run_on_choices(&[])), &mut shell.ctx());
+        assert!(shell.emit.take().is_empty(), "the list sends nothing");
+        // DESKTOP-HTUI, then ODD-BOX, then SECOND-BOX.
+        for _ in 0..2 {
+            pane.on_key(key(KeyCode::Char('j')), &mut shell.ctx());
+        }
+        assert_eq!(
+            pane.on_key(key(KeyCode::Char('y')), &mut shell.ctx()),
+            Handled::Consumed
+        );
+        let emitted = shell.emit.take();
+        assert_eq!(emitted.len(), 1, "{emitted:?}");
+        assert_eq!(sent_command(&emitted[0]), Some(&started_on(second())));
+        assert!(!pane.captures_input(), "a choice goes back to browsing");
+    }
+
+    #[tokio::test]
+    async fn the_picker_names_executor_age_and_missing_tags() {
+        let shell = Shell::new();
+        let pane = picking(&shell).await;
+        let rows = drawn_at(&pane, &shell, PANE_WIDTH, 16);
+        let joined = rows.join("\n");
+        for needle in [
+            "Run on",
+            "DESKTOP-HTUI \u{b7} this box",
+            "tui \u{b7} seen 12 s \u{b7} ready",
+            "robot \u{b7} seen 3 h \u{b7} ready",
+            "worker \u{b7} seen 4 min \u{b7} ready",
+            "tui \u{b7} seen 2 d \u{b7} needs cuda, gpu",
+            "j/k move \u{b7} y choose \u{b7} n close",
+        ] {
+            assert!(joined.contains(needle), "{needle:?}:\n{joined}");
+        }
+        insta::assert_snapshot!("the_run_on_picker", joined);
+    }
+
+    #[tokio::test]
+    async fn a_box_missing_tags_or_with_an_unknown_executor_is_not_chosen() {
+        let shell = Shell::new();
+        let mut pane = picking(&shell).await;
+        pane.on_key(key(KeyCode::Char('j')), &mut shell.ctx());
+        pane.on_key(key(KeyCode::Char('y')), &mut shell.ctx());
+        let emitted = shell.emit.take();
+        assert!(
+            matches!(emitted.as_slice(), [Action::Error(sentence)] if sentence
+                == "box ODD-BOX's executor `robot` is not known to this build; set it in \
+                    Settings \u{203a} Boxes or choose another box"),
+            "{emitted:?}"
+        );
+        assert!(pane.captures_input(), "the picker stays up");
+        for _ in 0..2 {
+            pane.on_key(key(KeyCode::Char('j')), &mut shell.ctx());
+        }
+        pane.on_key(key(KeyCode::Char('y')), &mut shell.ctx());
+        let emitted = shell.emit.take();
+        assert!(
+            matches!(emitted.as_slice(), [Action::Error(sentence)]
+                if sentence == "box TINY-BOX is missing tags: cuda, gpu"),
+            "{emitted:?}"
+        );
+        assert!(pane.captures_input(), "the picker stays up");
+        assert_eq!(
+            pane.on_key(key(KeyCode::Esc), &mut shell.ctx()),
+            Handled::Consumed
+        );
+        assert!(shell.emit.take().is_empty(), "closing sends nothing");
+        assert!(!pane.captures_input());
+    }
+
+    /// `choices` with `SECOND-BOX` lacking a checkout of `repos`.
+    fn second_without_checkout(mut choices: BoxChoices, repos: &[&str]) -> BoxChoices {
+        for choice in &mut choices.boxes {
+            if choice.box_id == second() {
+                choice.no_checkout = repos.iter().map(|repo| (*repo).to_owned()).collect();
+            }
+        }
+        choices
+    }
+
+    /// The engine's `NoCheckout` sentence for `SECOND-BOX`.
+    const SECOND_NO_CHECKOUT: &str = "box SECOND-BOX has no checkout of core, docs; open htui on \
+                                      that box and set the path in Settings \u{203a} Hierarchy, \
+                                      or choose another box";
+
+    /// MOD-43 M1 R1a: a box with no checkout of the item's repos is listed, says so in place of
+    /// `ready`, and `y` on it puts the engine's sentence on the status line and sends nothing.
+    #[tokio::test]
+    async fn a_box_with_no_checkout_is_listed_but_not_chosen() {
+        let shell = Shell::new();
+        let (mut pane, _) = driven(&shell, true).await;
+        pane.on_key(shift('O'), &mut shell.ctx());
+        let _ = shell.emit.take();
+        pane.on_reply(
+            &choices_reply(second_without_checkout(
+                run_on_choices(&[]),
+                &["core", "docs"],
+            )),
+            &mut shell.ctx(),
+        );
+        // Wide enough for the whole line.
+        let joined = drawn_at(&pane, &shell, 100, 16).join("\n");
+        assert!(
+            joined.contains("worker \u{b7} seen 4 min \u{b7} no checkout of core, docs"),
+            "{joined}"
+        );
+        // DESKTOP-HTUI, then ODD-BOX, then SECOND-BOX.
+        for _ in 0..2 {
+            pane.on_key(key(KeyCode::Char('j')), &mut shell.ctx());
+        }
+        pane.on_key(key(KeyCode::Char('y')), &mut shell.ctx());
+        let emitted = shell.emit.take();
+        assert!(
+            matches!(emitted.as_slice(), [Action::Error(sentence)]
+                if sentence == SECOND_NO_CHECKOUT),
+            "{emitted:?}"
+        );
+        assert!(pane.captures_input(), "the picker stays up");
+    }
+
+    /// MOD-43 M1 R1a: the offer lists a box with the tags but no checkout, and `y` on it is
+    /// refused before `Unblock`, so the item is never unblocked for a start that would fail.
+    #[tokio::test]
+    async fn the_offer_never_unblocks_for_a_box_with_no_checkout() {
+        let shell = Shell::new();
+        let mut pane = refused_for_gpu(&shell).await;
+        pane.on_reply(
+            &choices_reply(second_without_checkout(
+                run_on_choices(&["gpu"]),
+                &["core", "docs"],
+            )),
+            &mut shell.ctx(),
+        );
+        let joined = drawn_at(&pane, &shell, 100, 16).join("\n");
+        assert!(joined.contains("no checkout of core, docs"), "{joined}");
+        // ODD-BOX, then SECOND-BOX.
+        pane.on_key(key(KeyCode::Char('j')), &mut shell.ctx());
+        pane.on_key(key(KeyCode::Char('y')), &mut shell.ctx());
+        let emitted = shell.emit.take();
+        assert!(
+            matches!(emitted.as_slice(), [Action::Error(sentence)]
+                if sentence == SECOND_NO_CHECKOUT),
+            "no Unblock, only the reason: {emitted:?}"
+        );
+        assert!(pane.captures_input(), "the offer stays up");
+    }
+
+    #[tokio::test]
+    async fn o_on_an_item_that_cannot_start_shows_the_r_verdict() {
+        assert_refused(shift('O'), "run").await;
+    }
+
+    /// `R` on `FEAT-1` refused for `gpu`: the pane with the offer loading, its emit drained.
+    async fn refused_for_gpu(shell: &Shell) -> RunsTab {
+        let (mut pane, _) = driven(shell, true).await;
+        pane.on_key(shift('R'), &mut shell.ctx());
+        let _ = shell.emit.take();
+        pane.on_reply(
+            &StoreReply::Failed {
+                request: "start_run",
+                message: "orchestrator: item FEAT-1: missing tags: gpu".to_owned(),
+            },
+            &mut shell.ctx(),
+        );
+        assert!(
+            asks_for_choices(&shell.emit.take()),
+            "the refusal asks for the boxes"
+        );
+        assert!(pane.captures_input(), "the offer is up while it loads");
+        pane
+    }
+
+    #[tokio::test]
+    async fn a_missing_tags_refusal_offers_the_boxes_that_have_them() {
+        let shell = Shell::new();
+        let mut pane = refused_for_gpu(&shell).await;
+        pane.on_reply(&choices_reply(run_on_choices(&["gpu"])), &mut shell.ctx());
+        let rows = drawn_at(&pane, &shell, PANE_WIDTH, 16);
+        let joined = rows.join("\n");
+        assert!(joined.contains("Run on a box with gpu"), "{joined}");
+        // The run grid names DESKTOP-HTUI as the run's box; the offer does not list it.
+        assert!(
+            !joined.contains("this box"),
+            "this box lacks gpu:\n{joined}"
+        );
+        assert!(
+            !joined.contains("TINY-BOX"),
+            "TINY-BOX lacks gpu:\n{joined}"
+        );
+        insta::assert_snapshot!("the_run_on_offer", joined);
+
+        // ODD-BOX, then SECOND-BOX.
+        pane.on_key(key(KeyCode::Char('j')), &mut shell.ctx());
+        pane.on_key(key(KeyCode::Char('y')), &mut shell.ctx());
+        let emitted = shell.emit.take();
+        assert_eq!(emitted.len(), 1, "{emitted:?}");
+        assert_eq!(
+            sent_command(&emitted[0]),
+            Some(&Command::Unblock {
+                item: ids::HTUI_FEAT_1
+            })
+        );
+        assert!(pane.captures_input(), "it waits for the unblock");
+
+        pane.on_reply(
+            &StoreReply::Orch(OrchReply::Done(Box::new(CommandOutcome::Unblocked {
+                item: ids::HTUI_FEAT_1,
+                case: UnblockCase::Reopen,
+                rest: None,
+            }))),
+            &mut shell.ctx(),
+        );
+        let emitted = shell.emit.take();
+        let commands: Vec<&Command> = emitted.iter().filter_map(sent_command).collect();
+        assert_eq!(commands, [&started_on(second())], "{emitted:?}");
+        assert!(!pane.captures_input(), "the start goes back to browsing");
+    }
+
+    #[tokio::test]
+    async fn a_refused_unblock_ends_the_offer() {
+        let shell = Shell::new();
+        let mut pane = refused_for_gpu(&shell).await;
+        pane.on_reply(&choices_reply(run_on_choices(&["gpu"])), &mut shell.ctx());
+        pane.on_key(key(KeyCode::Char('j')), &mut shell.ctx());
+        pane.on_key(key(KeyCode::Char('y')), &mut shell.ctx());
+        let _ = shell.emit.take();
+        pane.on_reply(
+            &StoreReply::Failed {
+                request: "unblock",
+                message: "orchestrator: the item is not blocked".to_owned(),
+            },
+            &mut shell.ctx(),
+        );
+        assert!(!pane.captures_input());
+        let commands: Vec<Command> = shell
+            .emit
+            .take()
+            .iter()
+            .filter_map(sent_command)
+            .cloned()
+            .collect();
+        assert!(commands.is_empty(), "nothing starts: {commands:?}");
+    }
+
+    #[tokio::test]
+    async fn any_other_key_drops_the_offer() {
+        let shell = Shell::new();
+        let mut pane = refused_for_gpu(&shell).await;
+        pane.on_reply(&choices_reply(run_on_choices(&["gpu"])), &mut shell.ctx());
+        pane.on_key(key(KeyCode::Char('x')), &mut shell.ctx());
+        assert!(!pane.captures_input(), "`x` drops the offer");
+        assert!(shell.emit.take().is_empty(), "and sends nothing");
+
+        // A refusal that is not about tags, or a key between `R` and its refusal, offers nothing.
+        let (mut pane, _) = driven(&shell, true).await;
+        pane.on_key(shift('R'), &mut shell.ctx());
+        pane.on_reply(
+            &StoreReply::Failed {
+                request: "start_run",
+                message: "orchestrator: item FEAT-1 is blocked".to_owned(),
+            },
+            &mut shell.ctx(),
+        );
+        assert!(!asks_for_choices(&shell.emit.take()));
+        assert!(!pane.captures_input());
+        pane.on_key(shift('R'), &mut shell.ctx());
+        pane.on_key(key(KeyCode::Char('J')), &mut shell.ctx());
+        pane.on_reply(
+            &StoreReply::Failed {
+                request: "start_run",
+                message: "orchestrator: item FEAT-1: missing tags: gpu".to_owned(),
+            },
+            &mut shell.ctx(),
+        );
+        assert!(!asks_for_choices(&shell.emit.take()));
+        assert!(!pane.captures_input());
+    }
+
+    #[tokio::test]
+    async fn an_offer_with_no_fitting_box_says_so() {
+        let shell = Shell::new();
+        let mut pane = refused_for_gpu(&shell).await;
+        let mut choices = run_on_choices(&["gpu"]);
+        for choice in &mut choices.boxes {
+            choice.missing = vec!["gpu".to_owned()];
+        }
+        pane.on_reply(&choices_reply(choices), &mut shell.ctx());
+        let emitted = shell.emit.take();
+        assert!(
+            matches!(emitted.as_slice(), [Action::Error(sentence)] if sentence == "no box has gpu"),
+            "{emitted:?}"
+        );
+        assert!(!pane.captures_input());
+    }
+
+    #[tokio::test]
+    async fn a_failed_choices_read_leaves_the_picker() {
+        let shell = Shell::new();
+        let (mut pane, _) = driven(&shell, true).await;
+        pane.on_key(shift('O'), &mut shell.ctx());
+        let _ = shell.emit.take();
+        pane.on_reply(
+            &StoreReply::Failed {
+                request: "run_on_choices",
+                message: htui_store::DATABASE_UNREACHABLE.to_owned(),
+            },
+            &mut shell.ctx(),
+        );
+        // The sentence is on the status line already (`app/update.rs`).
+        assert!(shell.emit.take().is_empty());
+        assert!(!pane.captures_input(), "a failed read leaves the picker");
+
+        pane.on_key(shift('O'), &mut shell.ctx());
+        let _ = shell.emit.take();
+        assert!(pane.captures_input());
+        assert_eq!(
+            pane.on_key(key(KeyCode::Esc), &mut shell.ctx()),
+            Handled::Consumed
+        );
+        assert!(!pane.captures_input(), "`Esc` leaves the loading picker");
+        // A late reply opens nothing.
+        pane.on_reply(&choices_reply(run_on_choices(&[])), &mut shell.ctx());
+        assert!(!pane.captures_input());
+    }
+
+    #[tokio::test]
+    async fn a_picked_run_reads_picked_for_this_run() {
+        let shell = Shell::new();
+        let run = placed(
+            feat_1_runs().await.remove(0),
+            TargetId::new(),
+            "SECOND-BOX",
+            TargetSource::Picked,
+        );
+        let line = target_line(&run, &shell.theme).expect("a picked run names its box");
+        assert_eq!(
+            text(&line).trim_end(),
+            "runs on SECOND-BOX \u{b7} picked for this run"
+        );
+        let mut pane = RunsTab::new();
+        pane.on_item_change(Some(ids::HTUI_FEAT_1));
+        pane.on_reply(&StoreReply::Runs(vec![run]), &mut shell.ctx());
+        let _ = shell.emit.take();
+        insta::assert_snapshot!(
+            "the_list_names_a_picked_run",
+            drawn_at(&pane, &shell, PANE_WIDTH, 16).join("\n")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_rebound_run_on_key_is_the_one_used() {
+        let mut shell = Shell::new();
+        shell.keys =
+            crate::keys::load_str("version = 2\n[backlog.runs]\nstart_run_on = \"ctrl-b\"\n")
+                .expect("the keys load");
+        let chord = |spec: &str| KeyChord::parse_strict(spec).expect("a valid spec");
+        let (mut pane, _) = driven(&shell, true).await;
+        let o = shift('O');
+        assert_eq!(
+            pane.on_key(o, &mut shell.ctx().with_pressed(o, chord("O"))),
+            Handled::Pass
+        );
+        assert!(shell.emit.take().is_empty(), "`O` is no longer the key");
+        let ctrl_b = KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL);
+        assert_eq!(
+            pane.on_key(
+                ctrl_b,
+                &mut shell.ctx().with_pressed(ctrl_b, chord("ctrl-b"))
+            ),
+            Handled::Consumed
+        );
+        assert!(asks_for_choices(&shell.emit.take()));
+        assert!(pane.captures_input());
+    }
+
+    // -- MOD-43 M3 P10: the liveness lines -------------------------------------------------------
+
+    /// The liveness read's clock: every age below is measured from it.
+    fn live_at() -> chrono::DateTime<chrono::Utc> {
+        demo_at(3, 12)
+    }
+
+    fn secs(n: i64) -> TimeDelta {
+        TimeDelta::seconds(n)
+    }
+
+    /// A copy of `FEAT-1`'s walk under a fresh id with `status`: a running one keeps one step,
+    /// running under a fresh id; a queued one has none.
+    async fn live_run(status: RunStatus) -> RunSummary {
+        let mut run = feat_1_runs().await.remove(0);
+        run.id = RunId::new();
+        run.status = status;
+        run.finished_at = None;
+        run.failure = None;
+        run.steps.truncate(1);
+        if status == RunStatus::Queued {
+            run.steps.clear();
+            run.started_at = None;
+        }
+        for step in &mut run.steps {
+            step.id = StepId::new();
+            step.status = StepStatus::Running;
+            step.gate_outcome = None;
+            step.gate_note = None;
+            step.finished_at = None;
+            step.opening = None;
+        }
+        run
+    }
+
+    /// `run`'s evidence: a live lease (another minute), its box's `worker` seen 20 s ago, and each
+    /// running step started 10 min ago with an event stored 12 s ago.
+    fn evidence(run: &RunSummary) -> RunEvidence {
+        RunEvidence {
+            run: run.id,
+            kind: run.kind,
+            status: run.status,
+            lease_held: true,
+            lease_expires_at: Some(live_at() + secs(60)),
+            waits_on: WaitBox {
+                box_id: run.target_box_id,
+                hostname: run.box_hostname.clone(),
+                executor: Executor::Worker,
+                executor_seen_at: Some(live_at() - secs(20)),
+            },
+            steps: run
+                .steps
+                .iter()
+                .filter(|step| step.status == StepStatus::Running)
+                .map(|step| StepEvidence {
+                    step: step.id,
+                    started_at: Some(live_at() - secs(600)),
+                    last_stored_at: Some(live_at() - secs(12)),
+                    deadline_seconds: None,
+                    promoted: false,
+                })
+                .collect(),
+        }
+    }
+
+    /// A `RelayView` reply for `FEAT-1` with `permissions` and the evidence of `runs`, read at
+    /// [`live_at`] under the default windows.
+    fn live_reply(permissions: Vec<StepPermission>, runs: Vec<RunEvidence>) -> StoreReply {
+        StoreReply::RelayView {
+            item: ids::HTUI_FEAT_1,
+            view: Box::new(RelayView {
+                permissions,
+                cancels: Vec::new(),
+                follow_ups: Vec::new(),
+            }),
+            live: LiveView::Read(Box::new(LivenessRead {
+                at: live_at(),
+                windows: LivenessWindows::default(),
+                runs,
+            })),
+        }
+    }
+
+    /// A `FEAT-1` pane over `runs`, what the reply asked for drained.
+    fn pane_of(shell: &Shell, runs: Vec<RunSummary>) -> RunsTab {
+        let mut pane = RunsTab::new();
+        pane.on_item_change(Some(ids::HTUI_FEAT_1));
+        pane.on_reply(&StoreReply::Runs(runs), &mut shell.ctx());
+        let _ = shell.emit.take();
+        pane
+    }
+
+    /// The list's lines, each trimmed of its padding.
+    fn listed(pane: &RunsTab, shell: &Shell) -> Vec<String> {
+        let (lines, _) = pane.list_lines(&shell.keys, &shell.theme);
+        lines
+            .iter()
+            .map(|line| text(line).trim_end().to_owned())
+            .collect()
+    }
+
+    /// The two lines of the label that starts with `glyph`, at the indent and the detail's.
+    fn label_of(rows: &[String], glyph: &str) -> (String, String) {
+        let at = rows
+            .iter()
+            .position(|row| row.trim_start().starts_with(glyph))
+            .unwrap_or_else(|| panic!("a `{glyph}` label is drawn: {rows:#?}"));
+        assert!(rows[at].starts_with(&blank(INDENT)), "{rows:#?}");
+        assert!(rows[at + 1].starts_with(&blank(DETAIL_INDENT)), "{rows:#?}");
+        (rows[at].trim().to_owned(), rows[at + 1].trim().to_owned())
+    }
+
+    /// A pending request on `step` parked `ago` before the read, with `summary`.
+    fn open_on(run: RunId, step: StepId, summary: &str, ago: i64) -> StepPermission {
+        let mut permission = pending_on(run, step, Some(summary), two_options());
+        permission.created_at = live_at() - secs(ago);
+        permission
+    }
+
+    /// One running step's label, pinned for each of the five (P6), at the indent under the step.
+    #[tokio::test]
+    async fn a_running_step_shows_its_liveness_line() {
+        let shell = Shell::new();
+        let run = live_run(RunStatus::Running).await;
+        let step = run.steps[0].id;
+        let lapsed = || {
+            let mut e = evidence(&run);
+            e.lease_expires_at = Some(live_at() - secs(6 * 60));
+            e
+        };
+        let quiet = || {
+            let mut e = evidence(&run);
+            e.steps[0].last_stored_at = Some(live_at() - secs(4 * 60 + 5));
+            e
+        };
+        let overdue = || {
+            let mut e = evidence(&run);
+            e.steps[0].deadline_seconds = Some(7_200);
+            e.steps[0].started_at = Some(live_at() - secs(7_200 + 12 * 60));
+            e
+        };
+        let cases = [
+            (
+                "working",
+                evidence(&run),
+                Vec::new(),
+                ("◉ working · 12 s", "last event 12 s ago"),
+            ),
+            (
+                "quiet",
+                quiet(),
+                Vec::new(),
+                ("◎ quiet · 4 min", "last event 4 min ago"),
+            ),
+            (
+                "waiting on you",
+                evidence(&run),
+                vec![open_on(run.id, step, "execute: cargo test", 3 * 60)],
+                ("⚠ waiting on you · 3 min", "1 request · execute"),
+            ),
+            (
+                "overdue",
+                overdue(),
+                Vec::new(),
+                ("⧗ overdue · 12 min", "past its 2 h deadline"),
+            ),
+            (
+                "unknown",
+                lapsed(),
+                Vec::new(),
+                ("? unknown · 6 min", "lease lapsed 6 min ago"),
+            ),
+        ];
+        for (name, evidence, permissions, (head, detail)) in cases {
+            let mut pane = pane_of(&shell, vec![run.clone()]);
+            pane.on_reply(&live_reply(permissions, vec![evidence]), &mut shell.ctx());
+            let rows = listed(&pane, &shell);
+            let glyph = head.split(' ').next().expect("a glyph");
+            assert_eq!(
+                label_of(&rows, glyph),
+                (head.to_owned(), detail.to_owned()),
+                "{name}"
+            );
+            // Right after the step's own rows: its two grid lines.
+            let at = rows
+                .iter()
+                .position(|row| row.trim_start().starts_with(glyph))
+                .expect("drawn");
+            let header = run_lines(&pane.runs[0], false, &shell.theme).len();
+            assert_eq!(at, header + 2, "{name}: {rows:#?}");
+        }
+    }
+
+    /// P6 rule 5 and rule 1's other reasons: no stored event, nothing at all, a released lease,
+    /// no lease.
+    #[tokio::test]
+    async fn every_quiet_and_unknown_reason_reads_its_detail() {
+        let shell = Shell::new();
+        let run = live_run(RunStatus::Running).await;
+        let mut started = evidence(&run);
+        started.steps[0].last_stored_at = None;
+        started.steps[0].started_at = Some(live_at() - secs(3 * 60));
+        let mut nothing = started.clone();
+        nothing.steps[0].started_at = None;
+        let mut given_back = evidence(&run);
+        given_back.lease_held = false;
+        given_back.lease_expires_at = Some(live_at() - secs(2 * 60));
+        let mut no_lease = evidence(&run);
+        no_lease.lease_expires_at = None;
+        let cases = [
+            (started, ("◎ quiet · 3 min", "no event in 3 min")),
+            (nothing, ("◎ quiet", "no event yet")),
+            (
+                given_back,
+                ("? unknown · 2 min", "lease given back 2 min ago"),
+            ),
+            (no_lease, ("? unknown", "no lease held")),
+        ];
+        for (evidence, (head, detail)) in cases {
+            let mut pane = pane_of(&shell, vec![run.clone()]);
+            pane.on_reply(&live_reply(Vec::new(), vec![evidence]), &mut shell.ctx());
+            let glyph = head.split(' ').next().expect("a glyph");
+            assert_eq!(
+                label_of(&listed(&pane, &shell), glyph),
+                (head.to_owned(), detail.to_owned())
+            );
+        }
+    }
+
+    /// P7: a queued run whose box's executor has not checked in for six minutes reads
+    /// `no worker` with its box and the age, under the run's header.
+    #[tokio::test]
+    async fn a_queued_run_shows_no_worker_with_its_box_and_age() {
+        let shell = Shell::new();
+        let run = live_run(RunStatus::Queued).await;
+        let host = run.box_hostname.clone();
+        let mut queued = evidence(&run);
+        queued.waits_on.executor_seen_at = Some(live_at() - secs(6 * 60));
+        let mut pane = pane_of(&shell, vec![run.clone()]);
+        pane.on_reply(&live_reply(Vec::new(), vec![queued]), &mut shell.ctx());
+        let rows = listed(&pane, &shell);
+        assert_eq!(
+            label_of(&rows, "⊗"),
+            (
+                "⊗ no worker · 6 min".to_owned(),
+                format!("worker on {host} not seen")
+            )
+        );
+        let header = run_lines(&pane.runs[0], false, &shell.theme).len();
+        assert_eq!(
+            rows.len(),
+            header + 2,
+            "the label closes the run: {rows:#?}"
+        );
+
+        // Seen within the window: queued, with the age.
+        let mut pane = pane_of(&shell, vec![run.clone()]);
+        pane.on_reply(
+            &live_reply(Vec::new(), vec![evidence(&run)]),
+            &mut shell.ctx(),
+        );
+        assert_eq!(
+            label_of(&listed(&pane, &shell), "◌"),
+            (
+                "◌ queued · 20 s".to_owned(),
+                format!("worker on {host} seen 20 s ago")
+            )
+        );
+    }
+
+    /// P7: an executor that never checked in reads `never seen`, with no age.
+    #[tokio::test]
+    async fn a_queued_run_shows_no_worker_with_its_box_and_age_never_seen() {
+        let shell = Shell::new();
+        let run = live_run(RunStatus::Queued).await;
+        let mut queued = evidence(&run);
+        queued.waits_on.executor = Executor::Tui;
+        queued.waits_on.executor_seen_at = None;
+        let mut pane = pane_of(&shell, vec![run.clone()]);
+        pane.on_reply(&live_reply(Vec::new(), vec![queued]), &mut shell.ctx());
+        assert_eq!(
+            label_of(&listed(&pane, &shell), "⊗"),
+            (
+                "⊗ no worker".to_owned(),
+                format!("tui on {} never seen", run.box_hostname)
+            )
+        );
+    }
+
+    /// P7: a box whose executor this build does not know: nothing will take the run.
+    #[tokio::test]
+    async fn a_queued_run_shows_no_worker_with_its_box_and_age_unknown_executor() {
+        let shell = Shell::new();
+        let run = live_run(RunStatus::Queued).await;
+        let mut queued = evidence(&run);
+        queued.waits_on.executor = Executor::Other("cron".to_owned());
+        let mut pane = pane_of(&shell, vec![run.clone()]);
+        pane.on_reply(&live_reply(Vec::new(), vec![queued]), &mut shell.ctx());
+        assert_eq!(
+            label_of(&listed(&pane, &shell), "⊗"),
+            (
+                "⊗ no worker".to_owned(),
+                format!("unknown `cron` on {}", run.box_hostname)
+            )
+        );
+    }
+
+    /// P6 rule 2: the count of the step's open requests, the oldest's tool and its age.
+    #[tokio::test]
+    async fn waiting_on_you_counts_the_steps_open_requests_and_names_the_tool() {
+        let shell = Shell::new();
+        let run = live_run(RunStatus::Running).await;
+        let step = run.steps[0].id;
+        let newer = open_on(run.id, step, "edit: src/lib.rs", 30);
+        let oldest = open_on(run.id, step, "execute: cargo test", 3 * 60 + 40);
+        let elsewhere = open_on(run.id, StepId::new(), "fetch: docs", 10 * 60);
+        let mut pane = pane_of(&shell, vec![run.clone()]);
+        pane.on_reply(
+            &live_reply(vec![newer, oldest, elsewhere], vec![evidence(&run)]),
+            &mut shell.ctx(),
+        );
+        assert_eq!(
+            label_of(&listed(&pane, &shell), "⚠ waiting"),
+            (
+                "⚠ waiting on you · 3 min".to_owned(),
+                "2 requests · execute".to_owned()
+            )
+        );
+    }
+
+    /// P7: offline nothing is read, so every running step reads unknown and every queued run
+    /// too, both dim.
+    #[tokio::test]
+    async fn offline_every_live_run_reads_unknown() {
+        let shell = Shell::new();
+        let running = live_run(RunStatus::Running).await;
+        let queued = live_run(RunStatus::Queued).await;
+        let mut pane = pane_of(&shell, vec![queued, running]);
+        pane.on_reply(
+            &StoreReply::RelayView {
+                item: ids::HTUI_FEAT_1,
+                view: Box::default(),
+                live: LiveView::Offline,
+            },
+            &mut shell.ctx(),
+        );
+        let (lines, _) = pane.list_lines(&shell.keys, &shell.theme);
+        let heads: Vec<&Line<'_>> = lines
+            .iter()
+            .filter(|line| text(line).trim_start().starts_with('?'))
+            .collect();
+        assert_eq!(heads.len(), 2, "the queued run and the running step");
+        for head in heads {
+            assert_eq!(text(head).trim(), "? unknown · offline");
+            assert_eq!(head.spans[1].style, shell.theme.dim, "offline reads dim");
+        }
+        let rows = listed(&pane, &shell);
+        assert_eq!(
+            label_of(&rows, "?").1,
+            "the database is offline",
+            "{rows:#?}"
+        );
+    }
+
+    /// Unread (every helper-built reply before M3): no liveness line, so every existing test
+    /// keeps its text.
+    #[tokio::test]
+    async fn an_unread_view_draws_no_liveness() {
+        let shell = Shell::new();
+        let running = live_run(RunStatus::Running).await;
+        let queued = live_run(RunStatus::Queued).await;
+        let mut pane = pane_of(&shell, vec![queued.clone(), running.clone()]);
+        let before = listed(&pane, &shell);
+        pane.on_reply(
+            &relay(ids::HTUI_FEAT_1, Vec::new(), Vec::new()),
+            &mut shell.ctx(),
+        );
+        assert_eq!(pane.labels, Labels::default());
+        assert_eq!(listed(&pane, &shell), before);
+        for glyph in ["◉", "◎", "⧗", "?", "⊗"] {
+            assert!(
+                before
+                    .iter()
+                    .all(|row| !row.trim_start().starts_with(glyph)),
+                "{before:#?}"
+            );
+        }
+        // An item change forgets the last read.
+        pane.on_reply(
+            &live_reply(Vec::new(), vec![evidence(&queued), evidence(&running)]),
+            &mut shell.ctx(),
+        );
+        assert_eq!(pane.labels.steps.len() + pane.labels.runs.len(), 2);
+        pane.on_item_change(Some(ids::HTUI_ANA_2));
+        assert_eq!(pane.live, LiveView::Unread);
+        assert_eq!(pane.labels, Labels::default());
+    }
+
+    /// R1b (finding 3): the deadline reads exact, never rounded down to its unit.
+    #[test]
+    fn a_deadline_reads_exact() {
+        for (seconds, want) in [
+            (5_400, "1 h 30 min"),
+            (119, "1 min 59 s"),
+            (7_200, "2 h"),
+            (45, "45 s"),
+            (3_661, "1 h 1 min 1 s"),
+            (3_605, "1 h 5 s"),
+            (90_000, "1 d 1 h"),
+            (0, "0 s"),
+        ] {
+            assert_eq!(exact_duration(seconds), want, "{seconds} s");
+        }
+    }
+
+    /// R1b (finding 3): an overdue step's detail names its deadline exactly (5400 s is not `1 h`),
+    /// and a deadline too long for the pane is cut with `…` like the rest of the line.
+    #[tokio::test]
+    async fn an_overdue_detail_names_its_exact_deadline() {
+        let shell = Shell::new();
+        let run = live_run(RunStatus::Running).await;
+        for (deadline, want) in [
+            (5_400, "past its 1 h 30 min deadline"),
+            (119, "past its 1 min 59 s deadline"),
+            (7_200, "past its 2 h deadline"),
+            (45, "past its 45 s deadline"),
+        ] {
+            let mut e = evidence(&run);
+            e.steps[0].deadline_seconds = Some(deadline);
+            e.steps[0].started_at = Some(live_at() - secs(i64::from(deadline) + 12 * 60));
+            let mut pane = pane_of(&shell, vec![run.clone()]);
+            pane.on_reply(&live_reply(Vec::new(), vec![e]), &mut shell.ctx());
+            let rows = listed(&pane, &shell);
+            assert_eq!(
+                label_of(&rows, "⧗"),
+                ("⧗ overdue · 12 min".to_owned(), want.to_owned()),
+                "{rows:#?}"
+            );
+        }
+        let mut e = evidence(&run);
+        e.steps[0].deadline_seconds = Some(172_799);
+        e.steps[0].started_at = Some(live_at() - secs(172_799 + 60));
+        let mut pane = pane_of(&shell, vec![run.clone()]);
+        pane.on_reply(&live_reply(Vec::new(), vec![e]), &mut shell.ctx());
+        let rows = listed(&pane, &shell);
+        let (_, detail) = label_of(&rows, "⧗");
+        assert!(detail.ends_with('…'), "{rows:#?}");
+        assert!(cell_width(&detail) <= PANE - DETAIL_INDENT, "{rows:#?}");
+    }
+
+    /// R1b (finding 4): a failed relay read leaves no age frozen. A store error drops every label
+    /// (the next `Runs` reply relabels from nothing), the unreachable database reads offline.
+    #[tokio::test]
+    async fn a_failed_relay_read_freezes_no_age() {
+        let shell = Shell::new();
+        let running = live_run(RunStatus::Running).await;
+        let queued = live_run(RunStatus::Queued).await;
+        let runs = vec![queued.clone(), running.clone()];
+        let read = || live_reply(Vec::new(), vec![evidence(&queued), evidence(&running)]);
+
+        let mut pane = pane_of(&shell, runs.clone());
+        let before = listed(&pane, &shell);
+        pane.on_reply(&read(), &mut shell.ctx());
+        assert_eq!(pane.labels.steps.len() + pane.labels.runs.len(), 2);
+        pane.on_reply(
+            &StoreReply::Failed {
+                request: "relay_view",
+                message: StoreError::Backend("syntax error".to_owned()).to_string(),
+            },
+            &mut shell.ctx(),
+        );
+        assert_eq!(pane.live, LiveView::Unread);
+        assert_eq!(pane.labels, Labels::default());
+        assert_eq!(listed(&pane, &shell), before, "no label is drawn");
+        pane.on_reply(&StoreReply::Runs(runs.clone()), &mut shell.ctx());
+        assert_eq!(
+            pane.labels,
+            Labels::default(),
+            "a later Runs reply relabels from nothing"
+        );
+
+        let mut pane = pane_of(&shell, runs.clone());
+        pane.on_reply(&read(), &mut shell.ctx());
+        pane.on_reply(
+            &StoreReply::Failed {
+                request: "relay_view",
+                message: StoreError::Unreachable("connection reset".to_owned()).to_string(),
+            },
+            &mut shell.ctx(),
+        );
+        assert_eq!(pane.live, LiveView::Offline);
+        pane.on_reply(&StoreReply::Runs(runs), &mut shell.ctx());
+        let rows = listed(&pane, &shell);
+        let heads: Vec<&String> = rows
+            .iter()
+            .filter(|row| row.trim_start().starts_with('?'))
+            .collect();
+        assert_eq!(heads.len(), 2, "{rows:#?}");
+        assert!(
+            heads.iter().all(|row| row.trim() == "? unknown · offline"),
+            "{rows:#?}"
+        );
+
+        // Another request's failure leaves the labels alone.
+        let mut pane = pane_of(&shell, vec![queued.clone(), running.clone()]);
+        pane.on_reply(&read(), &mut shell.ctx());
+        let labels = pane.labels.clone();
+        pane.on_reply(
+            &StoreReply::Failed {
+                request: "tool_calls",
+                message: "store error".to_owned(),
+            },
+            &mut shell.ctx(),
+        );
+        assert_eq!(pane.labels, labels);
+    }
+
+    /// The cursor's end counts the step's label lines, so the scroll keeps them in view.
+    #[tokio::test]
+    async fn the_cursor_end_counts_the_liveness_line() {
+        let shell = Shell::new();
+        let run = live_run(RunStatus::Running).await;
+        let mut pane = pane_of(&shell, vec![run.clone()]);
+        assert_eq!(pane.selected_step(), Some(run.steps[0].id));
+        let (_, unread) = pane.list_lines(&shell.keys, &shell.theme);
+        pane.on_reply(
+            &live_reply(Vec::new(), vec![evidence(&run)]),
+            &mut shell.ctx(),
+        );
+        let (lines, end) = pane.list_lines(&shell.keys, &shell.theme);
+        assert_eq!(end, unread + 2, "both label lines");
+        assert_eq!(end, lines.len());
+        assert_eq!(text(&lines[end - 2]).trim(), "◉ working · 12 s");
+    }
+
+    /// P10: the flow's head shows the run's label after its header and the cursor step's label
+    /// first among the step's lines.
+    #[tokio::test]
+    async fn the_flow_head_shows_the_run_and_cursor_step_labels() {
+        let shell = Shell::new();
+        let mut run = live_run(RunStatus::Running).await;
+        run.kind = RunKind::Graph;
+        let mut parked = run.steps[0].clone();
+        parked.id = StepId::new();
+        parked.status = StepStatus::AwaitingApproval;
+        parked.gate_note = Some("needs a second look".to_owned());
+        run.steps.push(parked);
+        let mut pane = pane_of(&shell, vec![run.clone()]);
+        pane.on_key(key(KeyCode::Char('v')), &mut shell.ctx());
+        assert_eq!(pane.view, View::Flow);
+        let mut lapsed = evidence(&run);
+        lapsed.lease_expires_at = Some(live_at() - secs(60));
+        pane.on_reply(&live_reply(Vec::new(), vec![lapsed]), &mut shell.ctx());
+        let head: Vec<String> = pane
+            .flow_head(&pane.runs[0], &shell.keys, &shell.theme)
+            .iter()
+            .map(|line| text(line).trim().to_owned())
+            .collect();
+        let header = run_lines(&pane.runs[0], false, &shell.theme).len();
+        assert_eq!(
+            head[header..],
+            ["? unknown · 1 min", "lease lapsed 1 min ago"],
+            "the cursor step's label: {head:#?}"
+        );
+
+        // A running graph run between steps, its lease gone: the run's own label.
+        let mut between = live_run(RunStatus::Running).await;
+        between.steps.clear();
+        let mut pane = pane_of(&shell, vec![between.clone()]);
+        pane.on_key(key(KeyCode::Char('v')), &mut shell.ctx());
+        let mut gone = evidence(&between);
+        gone.lease_held = false;
+        gone.lease_expires_at = Some(live_at() - secs(2 * 60));
+        pane.on_reply(&live_reply(Vec::new(), vec![gone]), &mut shell.ctx());
+        let head: Vec<String> = pane
+            .flow_head(&pane.runs[0], &shell.keys, &shell.theme)
+            .iter()
+            .map(|line| text(line).trim().to_owned())
+            .collect();
+        let header = run_lines(&pane.runs[0], false, &shell.theme).len();
+        assert_eq!(
+            head[header..],
+            ["? unknown · 2 min", "lease given back 2 min ago"],
+            "{head:#?}"
+        );
+    }
+
+    /// A `Runs` reply relabels from the last view: a step that left `running` loses its line, and
+    /// a queued run that started loses its queued label, before the next view comes back.
+    #[tokio::test]
+    async fn a_runs_reply_relabels_from_the_last_view() {
+        let shell = Shell::new();
+        let running = live_run(RunStatus::Running).await;
+        let queued = live_run(RunStatus::Queued).await;
+        let mut pane = pane_of(&shell, vec![queued.clone(), running.clone()]);
+        pane.on_reply(
+            &live_reply(Vec::new(), vec![evidence(&queued), evidence(&running)]),
+            &mut shell.ctx(),
+        );
+        assert!(pane.labels.steps.contains_key(&running.steps[0].id));
+        assert!(pane.labels.runs.contains_key(&queued.id));
+
+        let mut done = running.clone();
+        done.steps[0].status = StepStatus::Done;
+        let mut started = queued.clone();
+        started.status = RunStatus::Running;
+        pane.on_reply(&StoreReply::Runs(vec![started, done]), &mut shell.ctx());
+        let _ = shell.emit.take();
+        assert_eq!(
+            pane.labels,
+            Labels::default(),
+            "nothing the rows contradict"
+        );
+        let rows = listed(&pane, &shell);
+        assert!(
+            rows.iter()
+                .all(|row| !row.contains("working") && !row.contains("queued ·")),
+            "{rows:#?}"
+        );
+
+        // Back to running: the same view labels it again.
+        pane.on_reply(
+            &StoreReply::Runs(vec![queued.clone(), running.clone()]),
+            &mut shell.ctx(),
+        );
+        assert_eq!(pane.labels.steps.len() + pane.labels.runs.len(), 2);
+    }
+
+    /// Every label line is the pane's width; a 64-character hostname is cut first, so the
+    /// executor and the verdict stay whole, and the glyph and the word are never cut.
+    #[tokio::test]
+    async fn the_liveness_lines_fit_the_pane() {
+        let shell = Shell::new();
+        let host = "h".repeat(64);
+        let mut run = live_run(RunStatus::Queued).await;
+        run.box_hostname.clone_from(&host);
+        let mut queued = evidence(&run);
+        queued.waits_on.executor_seen_at = None;
+        let mut pane = pane_of(&shell, vec![run.clone()]);
+        pane.on_reply(&live_reply(Vec::new(), vec![queued]), &mut shell.ctx());
+        let (lines, _) = pane.list_lines(&shell.keys, &shell.theme);
+        for line in &lines {
+            assert!(cell_width(&text(line)) <= PANE, "{:?}", text(line));
+        }
+        let (head, detail) = label_of(&listed(&pane, &shell), "⊗");
+        assert_eq!(head, "⊗ no worker");
+        assert!(detail.starts_with("worker on hhh"), "{detail}");
+        assert!(detail.ends_with("\u{2026} never seen"), "{detail}");
+        assert_eq!(cell_width(&detail), PANE - DETAIL_INDENT, "{detail}");
+    }
+
+    /// One run per label at fixed evidence: three running steps (working, waiting on you,
+    /// overdue) in one run, a quiet and an unknown one, and two queued runs; the pane's width and
+    /// a wide one.
+    async fn liveness_pane(shell: &Shell) -> RunsTab {
+        let mut busy = live_run(RunStatus::Running).await;
+        let base = busy.steps[0].clone();
+        busy.steps = (0..3)
+            .map(|at| RunStepSummary {
+                id: StepId::new(),
+                attempt: at + 1,
+                ..base.clone()
+            })
+            .collect();
+        let quiet = live_run(RunStatus::Running).await;
+        let lapsed = live_run(RunStatus::Running).await;
+        let waiting = live_run(RunStatus::Queued).await;
+        let mut absent = live_run(RunStatus::Queued).await;
+        absent.box_hostname = "build-box-in-the-basement".to_owned();
+        let mut busy_e = evidence(&busy);
+        busy_e.steps[2].deadline_seconds = Some(7_200);
+        busy_e.steps[2].started_at = Some(live_at() - secs(7_200 + 12 * 60));
+        let mut quiet_e = evidence(&quiet);
+        quiet_e.steps[0].last_stored_at = Some(live_at() - secs(4 * 60));
+        let mut lapsed_e = evidence(&lapsed);
+        lapsed_e.lease_expires_at = Some(live_at() - secs(6 * 60));
+        let mut absent_e = evidence(&absent);
+        absent_e.waits_on.executor_seen_at = Some(live_at() - secs(6 * 60));
+        let permissions = vec![
+            open_on(busy.id, busy.steps[1].id, "execute: cargo test", 3 * 60),
+            open_on(busy.id, busy.steps[1].id, "edit: src/lib.rs", 20),
+        ];
+        let runs = vec![
+            waiting.clone(),
+            absent.clone(),
+            busy.clone(),
+            quiet.clone(),
+            lapsed.clone(),
+        ];
+        let mut pane = pane_of(shell, runs);
+        pane.on_reply(
+            &live_reply(
+                permissions,
+                vec![evidence(&waiting), absent_e, busy_e, quiet_e, lapsed_e],
+            ),
+            &mut shell.ctx(),
+        );
+        pane
+    }
+
+    /// Snapshot: one run per label, at the pane's width and a wide one.
+    #[tokio::test]
+    async fn runs_liveness_list() {
+        let shell = Shell::new();
+        let pane = liveness_pane(&shell).await;
+        insta::assert_snapshot!(
+            "runs_liveness_list",
+            drawn_at(&pane, &shell, PANE_WIDTH, 64).join("\n")
+        );
+        insta::assert_snapshot!(
+            "runs_liveness_list_wide",
+            drawn_at(&pane, &shell, 80, 64).join("\n")
+        );
+    }
+
+    /// Snapshot: offline, a queued run and a running step read unknown.
+    #[tokio::test]
+    async fn runs_liveness_offline() {
+        let shell = Shell::new();
+        let running = live_run(RunStatus::Running).await;
+        let queued = live_run(RunStatus::Queued).await;
+        let mut pane = pane_of(&shell, vec![queued, running]);
+        pane.on_reply(
+            &StoreReply::RelayView {
+                item: ids::HTUI_FEAT_1,
+                view: Box::default(),
+                live: LiveView::Offline,
+            },
+            &mut shell.ctx(),
+        );
+        insta::assert_snapshot!(
+            "runs_liveness_offline",
+            drawn_at(&pane, &shell, PANE_WIDTH, 24).join("\n")
+        );
     }
 }

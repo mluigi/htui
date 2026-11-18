@@ -22,6 +22,7 @@ use crate::clock::Clock;
 #[cfg(feature = "test-support")]
 use crate::clock::TestClock;
 use crate::model::ArtifactLinkId;
+use crate::model::box_::{ScopeRepo, no_checkout_of};
 use crate::model::link::{
     ArtifactLinkKind, DocumentLink, DocumentRef, ItemArtifactLink, LinkedDocument,
     ProposeDocumentLink, ProposeLink, WithdrawDocumentLink, WithdrawLink,
@@ -57,14 +58,15 @@ use crate::model::{
     RunStepCommit, RunStepSummary, RunStepTree, RunSummary, Scope, SessionEvent, SettleOutcome,
     Skill, SkillBindingId, SkillId, SkillPatch, SkillVersion, Status, StepGraph, StepGraphId,
     StepGraphPatch, StepGraphPhase, StepId, StepOpening, StepOutcome, StepPermission, StepStatus,
-    StopMode, TIMESTAMPTZ_DIGITS, ToolCallCount, UpstreamEntry, UserId, WaitingCandidate,
+    StepTail, StopMode, TIMESTAMPTZ_DIGITS, ToolCallCount, UpstreamEntry, UserId, WaitingCandidate,
     WaitingPermission, Workspace, WorkspaceBoxPath, WorkspaceId, WorkspacePatch, WorkspaceProject,
     WorkspaceRunCounts, WorkspaceStop, WorkspaceSummary, canonical_declared_tags,
     memory_subject_key, missing_tags_failure, moved_order, overlaps, prompt_summary, scope_of,
 };
 use crate::model::{
-    AttachedBox, BoxKind, NewChildBox, NewTarget, Target, TargetEdit, TargetId, TargetKind,
-    locator_refusal, target_name_refusal,
+    AttachedBox, BoxChoice, BoxChoices, BoxKind, LivenessRead, LivenessWindows, NewChildBox,
+    NewTarget, RunEvidence, StepEvidence, Target, TargetEdit, TargetId, TargetKind, WaitBox,
+    box_target_names, deadline_of, locator_refusal, target_name_refusal,
 };
 use crate::model::{
     BoundCommand, BoundEnvPreset, Command, CommandCandidate, CommandId, CommandPatch, EnvPreset,
@@ -145,7 +147,7 @@ use crate::store::traits::{
     memory_pin_is_well_formed, run_memory_held_by_a_person, run_memory_stamps,
 };
 use crate::store::traits::{
-    box_bound_to_other_target, box_hostname_is_blank, box_not_a_child_of,
+    box_bound_to_other_target, box_hostname_is_blank, box_not_a_child_of, box_target_refused,
     child_box_needs_a_machine, has_nul, target_bound_elsewhere, target_built_in, target_has_runs,
     target_name_taken, target_retired, target_takes_no_container,
 };
@@ -236,6 +238,9 @@ pub enum MemFault {
     /// [`WriteStore::repos`] (MOD-125 M3 F1): a read a stopped step's resume makes beside its
     /// trees, which must fail before any guard is retaken.
     Repos,
+    /// [`ReadStore::run`] (MOD-43 M1 R1b): a start that answers from what it enqueued makes no
+    /// such read, so a failing one cannot turn a run queued for another box into a refusal.
+    Run,
 }
 
 /// A `step_permission` row with its `owner`, which [`StepPermission`] deliberately omits
@@ -306,6 +311,12 @@ struct State {
     targets: BTreeMap<TargetId, Target>,
     /// The box this process runs on (`box.toml`), for the top bar.
     this_box: Option<BoxId>,
+    /// `box.executor_seen_at` (MOD-43 M3 P3): the last beat by the process that is the box's
+    /// executor, set by `MemStore::touch_box`. A Memory-backed store worker (`--demo`) beats
+    /// its own box as `tui` at loop start and every heartbeat period (P-FC 6), so the demo box
+    /// reads seen; any other box reads "never seen" until something touches it. Read by
+    /// [`WriteStore::liveness`].
+    executor_seen: BTreeMap<BoxId, DateTime<Utc>>,
     /// `workspace`.
     workspaces: HashMap<WorkspaceId, Workspace>,
     /// `workspace_project`.
@@ -463,6 +474,10 @@ struct State {
     follow_up_windows: BTreeMap<StepId, FollowUpWindow>,
     /// `session_event`.
     events: Vec<SessionEvent>,
+    /// `session_event.stored_at` (MOD-43 M3 P4), the newest per step: this handle's clock when
+    /// [`State::append_events`] inserted at least one row of the step. A fixture's rows carry
+    /// none, as rows written before migration 0048 read `NULL`.
+    event_stored: BTreeMap<StepId, DateTime<Utc>>,
     /// `requirement_spec` (ANA-11 §4.4), keyed by its primary key, the project (MOD-38).
     requirement_specs: HashMap<ProjectId, RequirementSpec>,
     /// `requirement_area`.
@@ -584,6 +599,7 @@ impl MemStore {
             boxes: data.boxes.into_iter().map(|row| (row.id, row)).collect(),
             targets: BTreeMap::new(),
             this_box: data.this_box,
+            executor_seen: BTreeMap::new(),
             workspaces: data
                 .workspaces
                 .into_iter()
@@ -645,6 +661,7 @@ impl MemStore {
             follow_up_payloads: BTreeMap::new(),
             follow_up_windows: BTreeMap::new(),
             events: data.events,
+            event_stored: BTreeMap::new(),
             requirement_specs: data
                 .requirement_specs
                 .into_iter()
@@ -1905,6 +1922,35 @@ impl MemStore {
         })
     }
 
+    /// MOD-43 M3 (P3): the box heartbeat, `PgStore::touch_box`'s rule on this store and every
+    /// clone of it. `last_seen_at` moves to this handle's "now"; `executor_seen_at` moves with it
+    /// only when `role` is the box's executor by `Executor::of`'s reading of a JSON object
+    /// (a missing `executor` key is `tui`; JSON `null`, a number, a non-object blob or another
+    /// case is nobody). `edit_version` and `updated_at` do not move (Postgres's trigger moves
+    /// `updated_at`, which nothing keys on). Whether the row exists.
+    ///
+    /// Not a test seam alone (P-FC 6): the store worker's beat calls it on a Memory backend, so
+    /// `--demo` never warns that its own box's executor is missing.
+    pub fn touch_box(&self, id: BoxId, role: &Executor) -> bool {
+        let now = self.now();
+        self.write(|state| {
+            let Some(row) = state.boxes.get_mut(&id) else {
+                return false;
+            };
+            row.last_seen_at = now;
+            let executes = row.settings.as_object().is_some_and(|map| {
+                map.get(Executor::KEY)
+                    .map_or(*role == Executor::Tui, |value| {
+                        value.as_str() == Some(role.as_str())
+                    })
+            });
+            if executes {
+                state.executor_seen.insert(id, now);
+            }
+            true
+        })
+    }
+
     /// MOD-138 T5: replaces `run.graph_snapshot` as no writer does (a run's snapshot is frozen,
     /// `R-ORCH-11`), on this store and every clone of it; `updated_at` does not move. The v1
     /// resume fixtures rewrite a run's snapshot through it. Whether the run exists.
@@ -2570,6 +2616,25 @@ impl State {
         Some(events)
     }
 
+    /// MOD-43 M2 P3: the step's run and status with its rows from `from` on, `None` when no
+    /// `run_step` row has that id. Read under the one lock the caller holds.
+    fn step_tail(&self, step: StepId, from: i32) -> Option<StepTail> {
+        let row = self.steps.get(&step)?;
+        let from = from.max(0);
+        let mut events: Vec<SessionEvent> = self
+            .events
+            .iter()
+            .filter(|event| event.run_step_id == step && event.seq >= from)
+            .cloned()
+            .collect();
+        events.sort_by_key(|event| event.seq);
+        Some(StepTail {
+            run: row.run_id,
+            status: row.status,
+            events,
+        })
+    }
+
     /// MOD-72 plan D3: the item's `tool_call` rows per `(step, tool_kind)`, a kind that is not a
     /// JSON string counted as `other` (blueprint E3), in canonical order.
     fn tool_call_counts(&self, item: ItemId) -> Vec<ToolCallCount> {
@@ -2922,7 +2987,16 @@ impl State {
     /// in one statement: a batch naming a step that does not exist must write none of its rows.
     /// Existence first, then the fence (MOD-40 plan D1), lowest step first, both before the first
     /// insert.
-    fn append_events(&mut self, fence: StepFence, events: &[SessionEvent]) -> Result<usize> {
+    ///
+    /// MOD-43 M3 P4: each step the batch inserted at least one row of has its
+    /// [`event_stored`](State::event_stored) stamp moved to `now`, the column default Postgres
+    /// stamps each inserted row with; a row skipped as already stored moves nothing.
+    fn append_events(
+        &mut self,
+        fence: StepFence,
+        events: &[SessionEvent],
+        now: DateTime<Utc>,
+    ) -> Result<usize> {
         for event in events {
             if !self.steps.contains_key(&event.run_step_id) {
                 return Err(StoreError::Constraint(format!(
@@ -2951,6 +3025,7 @@ impl State {
                 continue;
             }
             self.events.push(event.clone());
+            self.event_stored.insert(event.run_step_id, now);
             inserted += 1;
         }
         Ok(inserted)
@@ -12904,6 +12979,183 @@ impl State {
         self.targets.remove(&id);
         Ok(())
     }
+
+    /// [`WriteStore::box_target`] (MOD-43 M1, P2): another user's or an unknown box, then a
+    /// container, then the stored row, else a new one under the first free
+    /// [`box_target_names`] name. The write lock serialises two first asks.
+    fn box_target(
+        &mut self,
+        user: Option<UserId>,
+        box_id: BoxId,
+        now: DateTime<Utc>,
+    ) -> Result<Target> {
+        let Some(row) = self
+            .boxes
+            .get(&box_id)
+            .filter(|row| Some(row.user_id) == user)
+        else {
+            return Err(StoreError::NotFound {
+                entity: "box",
+                id: box_id.to_string(),
+            });
+        };
+        if row.kind == BoxKind::Container {
+            return Err(StoreError::Constraint(box_target_refused(&row.hostname)));
+        }
+        if let Some(bound) = self
+            .targets
+            .values()
+            .find(|target| target.kind == TargetKind::Local && target.box_id == Some(box_id))
+        {
+            return Ok(bound.clone());
+        }
+        let [plain, suffixed] = box_target_names(&row.hostname, box_id);
+        let name = if self.target_name_held(&plain, None) {
+            suffixed
+        } else {
+            plain
+        };
+        if self.target_name_held(&name, None) {
+            return Err(StoreError::Constraint(target_name_taken(&name)));
+        }
+        let created = Target {
+            id: TargetId::new(),
+            name,
+            kind: TargetKind::Local,
+            locator: Value::Object(serde_json::Map::new()),
+            box_id: Some(box_id),
+            probed_at: None,
+            probe_error: None,
+            retired_at: None,
+            created_at: now,
+            updated_at: now,
+        };
+        self.targets.insert(created.id, created.clone());
+        Ok(created)
+    }
+
+    /// [`WriteStore::box_choices`] (MOD-43 M1, P4): the item first, then this user's machines by
+    /// hostname bytes and id, each with [`State::missing_for`]'s set and the repos of the item's
+    /// default scope it has no checkout of ([`no_checkout_of`]; none for this box, P7).
+    fn box_choices(
+        &self,
+        user: Option<UserId>,
+        item: ItemId,
+        at: DateTime<Utc>,
+    ) -> Result<BoxChoices> {
+        let head = self.require_item(item)?;
+        let required = head.required_tags.clone();
+        let repos: Vec<ScopeRepo<'_>> = self
+            .repos
+            .values()
+            .filter(|repo| repo.project_id == head.project_id)
+            .map(|repo| (repo.id, repo.name.as_str(), repo.is_primary))
+            .collect();
+        let no_checkout = |box_id: BoxId| {
+            if self.this_box == Some(box_id) {
+                return Vec::new();
+            }
+            no_checkout_of(&head.touched_paths, &repos, |repo| {
+                self.repo_box_paths
+                    .iter()
+                    .any(|path| path.repo_id == repo && path.box_id == box_id)
+            })
+        };
+        let mut machines: Vec<&BoxRow> = self
+            .boxes
+            .values()
+            .filter(|row| Some(row.user_id) == user && row.kind == BoxKind::Machine)
+            .collect();
+        machines.sort_by(|left, right| {
+            left.hostname
+                .as_bytes()
+                .cmp(right.hostname.as_bytes())
+                .then_with(|| left.id.cmp(&right.id))
+        });
+        let boxes = machines
+            .into_iter()
+            .map(|row| BoxChoice {
+                box_id: row.id,
+                hostname: row.hostname.clone(),
+                executor: Executor::of(&row.settings),
+                last_seen_at: row.last_seen_at,
+                missing: self.missing_for(&required, row.id),
+                no_checkout: no_checkout(row.id),
+            })
+            .collect();
+        Ok(BoxChoices { at, boxes })
+    }
+
+    /// [`WriteStore::liveness`] (MOD-43 M3, P4), Postgres's three statements over one lock: the
+    /// item's `queued` and `running` runs by `(queued_at, id)`, each joined to the box it waits
+    /// for or runs on (a run whose box is gone is left out, as the inner join leaves it), a
+    /// `running` run's `running` steps by `(position, attempt, fanout_index)` with their
+    /// [`event_stored`](State::event_stored) stamp and [`deadline_of`] their run's snapshot, then
+    /// the two windows. `at` is this handle's clock, read before the lock.
+    fn liveness(&self, item: ItemId, at: DateTime<Utc>) -> LivenessRead {
+        let stored =
+            |key: QueueSetting| self.app_settings.get(key.as_str()).map(|(value, _)| value);
+        let windows = LivenessWindows::from_app(
+            stored(QueueSetting::LivenessQuietSeconds),
+            stored(QueueSetting::LivenessNoWorkerSeconds),
+        );
+        let mut runs: Vec<&Run> = self
+            .runs
+            .values()
+            .filter(|run| {
+                run.item_id == Some(item)
+                    && matches!(run.status, RunStatus::Queued | RunStatus::Running)
+            })
+            .collect();
+        runs.sort_by_key(|run| (run.queued_at, run.id));
+        let runs = runs
+            .into_iter()
+            .filter_map(|run| {
+                let row = self
+                    .boxes
+                    .get(&run.executing_box_id.unwrap_or(run.target_box_id))?;
+                Some(RunEvidence {
+                    run: run.id,
+                    kind: run.kind,
+                    status: run.status,
+                    lease_held: self.lease_owners.contains_key(&run.id),
+                    lease_expires_at: run.lease_expires_at,
+                    waits_on: WaitBox {
+                        box_id: row.id,
+                        hostname: row.hostname.clone(),
+                        executor: Executor::of(&row.settings),
+                        executor_seen_at: self.executor_seen.get(&row.id).copied(),
+                    },
+                    steps: self.running_step_evidence(run),
+                })
+            })
+            .collect();
+        LivenessRead { at, windows, runs }
+    }
+
+    /// The `running` steps of `run` when it is `running` (none otherwise), by
+    /// `(position, attempt, fanout_index)`, as [`State::liveness`] reads them.
+    fn running_step_evidence(&self, run: &Run) -> Vec<StepEvidence> {
+        if run.status != RunStatus::Running {
+            return Vec::new();
+        }
+        let mut steps: Vec<&RunStep> = self
+            .steps
+            .values()
+            .filter(|step| step.run_id == run.id && step.status == StepStatus::Running)
+            .collect();
+        steps.sort_by_key(|step| (step.position, step.attempt, step.fanout_index));
+        steps
+            .into_iter()
+            .map(|step| StepEvidence {
+                step: step.id,
+                started_at: step.started_at,
+                last_stored_at: self.event_stored.get(&step.id).copied(),
+                deadline_seconds: deadline_of(run.graph_snapshot.as_ref(), step.position),
+                promoted: step.promoted_at.is_some(),
+            })
+            .collect()
+    }
 }
 
 impl ReadStore for MemStore {
@@ -12933,6 +13185,10 @@ impl ReadStore for MemStore {
 
     async fn step_events(&self, step: StepId) -> Result<Option<Vec<SessionEvent>>> {
         Ok(self.read(|state| state.step_log(step)))
+    }
+
+    async fn step_tail(&self, step: StepId, from: i32) -> Result<Option<StepTail>> {
+        Ok(self.read(|state| state.step_tail(step, from)))
     }
 
     async fn document(&self, id: DocumentId) -> Result<Option<Document>> {
@@ -12966,6 +13222,8 @@ impl ReadStore for MemStore {
     // (plan D1). All five are total; only the writers refuse.
 
     async fn run(&self, id: RunId) -> Result<Option<Run>> {
+        #[cfg(feature = "test-support")]
+        self.check_fault(MemFault::Run)?;
         Ok(self.read(|state| state.runs.get(&id).cloned()))
     }
 
@@ -13130,7 +13388,8 @@ impl WriteStore for MemStore {
     }
 
     async fn append_events(&self, fence: StepFence, events: &[SessionEvent]) -> Result<usize> {
-        self.write(|state| state.append_events(fence, events))
+        let now = self.now();
+        self.write(|state| state.append_events(fence, events, now))
     }
 
     async fn set_step_usage(
@@ -14637,6 +14896,24 @@ impl WriteStore for MemStore {
     async fn delete_target(&self, id: TargetId) -> Result<()> {
         self.write(|state| state.delete_target(id))
     }
+
+    async fn box_target(&self, box_id: BoxId) -> Result<Target> {
+        // Both before the write lock: `this_user` takes the read lock (blueprint F-K).
+        let user = self.this_user();
+        let now = self.now();
+        self.write(|state| state.box_target(user, box_id, now))
+    }
+
+    async fn box_choices(&self, item: ItemId) -> Result<BoxChoices> {
+        let user = self.this_user();
+        let at = self.now();
+        self.read(|state| state.box_choices(user, item, at))
+    }
+
+    async fn liveness(&self, item: ItemId) -> Result<LivenessRead> {
+        let at = self.now();
+        Ok(self.read(|state| state.liveness(item, at)))
+    }
 }
 
 /// MOD-159 M1 plan D3: `indexer_lease` in memory, `PgStore`'s rules. Expiry is judged, and
@@ -15504,6 +15781,331 @@ mod tests {
     use chrono::{SubsecRound as _, TimeDelta, Utc};
     use serde_json::{Value, json};
     use uuid::Uuid;
+
+    /// MOD-43 M3 P3: Memory's heartbeat stamps `executor_seen` by `PgStore::touch_box`'s rule:
+    /// only when the beating role is the box's executor (a missing key is `tui`; JSON `null`, a
+    /// number, another case or a non-object blob is nobody), while `last_seen_at` always moves.
+    /// An unknown box is `false` and stamps nothing.
+    #[test]
+    fn touch_box_stamps_the_executor_only_for_its_own_role() {
+        use crate::model::Executor;
+
+        let at = Utc::now().trunc_subsecs(6) + TimeDelta::days(1);
+        let store = MemStore::demo().with_clock(Arc::new(TestClock::at(at)));
+        let cases = [
+            (json!({}), Executor::Tui, true),
+            (json!({}), Executor::Worker, false),
+            (json!({ "executor": "tui" }), Executor::Tui, true),
+            (json!({ "executor": "worker" }), Executor::Worker, true),
+            (json!({ "executor": "worker" }), Executor::Tui, false),
+            (json!({ "executor": "Worker" }), Executor::Worker, false),
+            (json!({ "executor": null }), Executor::Tui, false),
+            (json!({ "executor": null }), Executor::Worker, false),
+            (json!({ "executor": 7 }), Executor::Tui, false),
+            (json!({ "executor": 7 }), Executor::Worker, false),
+            (json!([]), Executor::Tui, false),
+            (json!([]), Executor::Worker, false),
+        ];
+        for (settings, role, stamped) in cases {
+            let case = format!("{settings} beaten by {role}");
+            let planted = store.write(|state| {
+                state.executor_seen.clear();
+                let row = state.boxes.get_mut(&ids::BOX).expect("the demo box");
+                row.settings = settings;
+                row.last_seen_at -= TimeDelta::days(400);
+                row.last_seen_at
+            });
+            assert!(
+                store.touch_box(ids::BOX, &role),
+                "{case}: the demo box has a row"
+            );
+            let (seen, executor_seen) = store.read(|state| {
+                (
+                    state.boxes[&ids::BOX].last_seen_at,
+                    state.executor_seen.get(&ids::BOX).copied(),
+                )
+            });
+            assert!(seen > planted, "{case}: `last_seen_at` always moves");
+            assert_eq!(seen, at, "{case}: the stamp is this handle's clock");
+            assert_eq!(
+                executor_seen,
+                stamped.then_some(at),
+                "{case}: `executor_seen` is stamped only by the box's own executor"
+            );
+        }
+
+        assert!(
+            !store.touch_box(BoxId::new(), &Executor::Tui),
+            "an unknown box has no row to touch"
+        );
+        assert!(
+            store.read(|state| state.executor_seen.is_empty()),
+            "an unknown box stamps nothing (the last case left no stamp)"
+        );
+    }
+
+    /// One `assistant_text` row of `step` at `seq` (MOD-43 M3).
+    fn text_row(step: StepId, seq: i32) -> crate::model::SessionEvent {
+        crate::model::SessionEvent {
+            run_step_id: step,
+            seq,
+            turn: 0,
+            kind: crate::model::EventKind::AssistantText,
+            role: crate::model::EventRole::Agent,
+            tool_call_id: None,
+            payload: json!({ "text": format!("row {seq}") }),
+            raw: None,
+            at: Utc::now().trunc_subsecs(TIMESTAMPTZ_DIGITS),
+        }
+    }
+
+    /// MOD-43 M3 P4: `event_stored` is Postgres's `session_event.stored_at`, stamped with this
+    /// handle's clock for each step a batch inserted at least one row of. A full replay leaves the
+    /// stamp; a batch that replays one step's rows and inserts another's moves only the other.
+    #[tokio::test]
+    async fn event_stored_moves_only_for_a_step_a_batch_inserted_a_row_of() {
+        let at = Utc::now().trunc_subsecs(6) + TimeDelta::days(1);
+        let clock = Arc::new(TestClock::at(at));
+        let store = MemStore::demo().with_clock(clock.clone());
+        let run = store
+            .create_run(graph_run(ids::HTUI_ANA_2, ids::PROJECT_HTUI, Vec::new()))
+            .await
+            .expect("the run is created")
+            .id;
+        let mut steps = Vec::new();
+        for position in [0, 1] {
+            steps.push(
+                store
+                    .create_step(new_step(run, position, 1, 0))
+                    .await
+                    .expect("the step is created")
+                    .id,
+            );
+        }
+        let [first, second] = steps[..] else {
+            unreachable!("two steps")
+        };
+        let stamp = |step: StepId| store.read(|state| state.event_stored.get(&step).copied());
+
+        let append = async |rows: &[crate::model::SessionEvent]| {
+            store
+                .append_events(StepFence::Unleased, rows)
+                .await
+                .expect("the batch lands")
+        };
+        assert_eq!(append(&[text_row(first, 0), text_row(first, 1)]).await, 2);
+        assert_eq!(stamp(first), Some(at), "a batch stamps its step");
+        assert_eq!(stamp(second), None, "a step with no row has no stamp");
+
+        clock.advance(TimeDelta::minutes(1));
+        assert_eq!(append(&[text_row(first, 0), text_row(first, 1)]).await, 0);
+        assert_eq!(
+            stamp(first),
+            Some(at),
+            "a full replay inserted nothing: no move"
+        );
+
+        assert_eq!(append(&[text_row(first, 1), text_row(second, 0)]).await, 1);
+        assert_eq!(
+            (stamp(first), stamp(second)),
+            (Some(at), Some(at + TimeDelta::minutes(1))),
+            "only the step the batch inserted a row of moves"
+        );
+
+        clock.advance(TimeDelta::minutes(1));
+        assert_eq!(append(&[text_row(first, 1), text_row(first, 2)]).await, 1);
+        assert_eq!(
+            stamp(first),
+            Some(at + TimeDelta::minutes(2)),
+            "one new row is enough"
+        );
+    }
+
+    /// MOD-43 M3 P3, P4: `liveness` shows the stamp `MemStore::touch_box` wrote for the box a
+    /// queued run waits on, at this handle's clock; before the beat it reads "never seen".
+    #[tokio::test]
+    async fn liveness_shows_the_executor_stamp_touch_box_wrote() {
+        use crate::model::Executor;
+
+        let at = Utc::now().trunc_subsecs(6) + TimeDelta::days(1);
+        let clock = Arc::new(TestClock::at(at));
+        let store = MemStore::demo().with_clock(clock.clone());
+        store.write(|state| {
+            state
+                .boxes
+                .get_mut(&ids::BOX)
+                .expect("the demo box")
+                .settings = json!({});
+        });
+        let run = store
+            .create_run(graph_run(ids::HTUI_ANA_2, ids::PROJECT_HTUI, Vec::new()))
+            .await
+            .expect("the run is created")
+            .id;
+        let read = store.liveness(ids::HTUI_ANA_2).await.expect("the read");
+        assert_eq!(read.at, at, "`at` is this handle's clock");
+        assert_eq!(
+            read.runs.iter().map(|run| run.run).collect::<Vec<_>>(),
+            vec![run],
+            "the queued run"
+        );
+        assert_eq!(read.runs[0].waits_on.box_id, ids::BOX);
+        assert_eq!(read.runs[0].waits_on.executor, Executor::Tui);
+        assert_eq!(
+            read.runs[0].waits_on.executor_seen_at, None,
+            "never beaten: never seen"
+        );
+
+        clock.advance(TimeDelta::seconds(20));
+        assert!(store.touch_box(ids::BOX, &Executor::Tui), "the box beats");
+        clock.advance(TimeDelta::seconds(5));
+        let read = store.liveness(ids::HTUI_ANA_2).await.expect("the read");
+        assert_eq!(
+            (read.at, read.runs[0].waits_on.executor_seen_at),
+            (
+                at + TimeDelta::seconds(25),
+                Some(at + TimeDelta::seconds(20))
+            ),
+            "the read shows the beat's stamp, as of its own clock"
+        );
+    }
+
+    /// MOD-43 M3 P4, P-FC 2: a running step's deadline is the snapshot phase's whole number in
+    /// `u32`; `1e20`, `1.5`, `-1` and a `phases` that is not an array read no deadline, never an
+    /// error and never rounded.
+    #[tokio::test]
+    async fn liveness_reads_only_a_whole_u32_deadline() {
+        let store = MemStore::demo();
+        let run = store
+            .create_run(graph_run(ids::HTUI_ANA_2, ids::PROJECT_HTUI, Vec::new()))
+            .await
+            .expect("the run is created")
+            .id;
+        assert_eq!(
+            store
+                .claim_run(
+                    run,
+                    ids::BOX,
+                    Uuid::now_v7(),
+                    Utc::now(),
+                    TimeDelta::minutes(5)
+                )
+                .await
+                .expect("the claim"),
+            Claim::Admitted
+        );
+        let step = store
+            .create_step(new_step(run, 2, 1, 0))
+            .await
+            .expect("the step is created")
+            .id;
+        assert!(
+            store
+                .transition_step(step, StepStatus::Pending, StepStatus::Running, Utc::now())
+                .await
+                .expect("the move"),
+            "pending -> running"
+        );
+        let cases = [
+            (
+                json!([{ "position": 2, "deadline_seconds": 600 }]),
+                Some(600),
+            ),
+            (
+                json!([{ "position": 2, "deadline_seconds": 600.0 }]),
+                Some(600),
+            ),
+            (
+                json!([{ "position": 2, "deadline_seconds": 4_294_967_295_u64 }]),
+                Some(u32::MAX),
+            ),
+            (json!([{ "position": 1, "deadline_seconds": 600 }]), None),
+            (json!([{ "position": 2, "deadline_seconds": 1e20 }]), None),
+            (json!([{ "position": 2, "deadline_seconds": 1.5 }]), None),
+            (json!([{ "position": 2, "deadline_seconds": -1 }]), None),
+            (json!([{ "position": 2, "deadline_seconds": "600" }]), None),
+            (json!("oops"), None),
+            (json!({ "position": 2, "deadline_seconds": 600 }), None),
+            (json!([[{ "position": 2, "deadline_seconds": 600 }]]), None),
+            (
+                json!([{ "position": 2, "deadline_seconds": 1.5 },
+                       { "position": 2, "deadline_seconds": 600 }]),
+                None,
+            ),
+        ];
+        for (phases, deadline) in cases {
+            assert!(store.set_run_snapshot(run, json!({ "phases": phases })));
+            let read = store.liveness(ids::HTUI_ANA_2).await.expect("the read");
+            assert_eq!(
+                read.runs[0]
+                    .steps
+                    .iter()
+                    .map(|step| (step.step, step.deadline_seconds))
+                    .collect::<Vec<_>>(),
+                vec![(step, deadline)],
+                "phases {phases}"
+            );
+        }
+    }
+
+    /// MOD-43 M2 P3: a `pending` step with no rows answers its status and no rows, and rows
+    /// appended out of order (`seq` 0, 2, then 1) read back sorted from the asked `seq`.
+    #[tokio::test]
+    async fn step_tail_answers_a_bare_step_and_sorts_rows_appended_out_of_order() {
+        use crate::model::{EventKind, EventRole, SessionEvent, StepTail};
+        use crate::store::StepFence;
+
+        let store = MemStore::demo();
+        let run = store
+            .create_run(graph_run(ids::HTUI_ANA_2, ids::PROJECT_HTUI, Vec::new()))
+            .await
+            .expect("the run is created")
+            .id;
+        let step = store
+            .create_step(new_step(run, 0, 1, 0))
+            .await
+            .expect("the step is created")
+            .id;
+        assert_eq!(
+            store.step_tail(step, 0).await.expect("the tail reads"),
+            Some(StepTail {
+                run,
+                status: StepStatus::Pending,
+                events: Vec::new(),
+            }),
+            "a bare pending step is its status and no rows"
+        );
+
+        let row = |seq: i32| SessionEvent {
+            run_step_id: step,
+            seq,
+            turn: 0,
+            kind: EventKind::AssistantText,
+            role: EventRole::Agent,
+            tool_call_id: None,
+            payload: json!({ "text": format!("row {seq}") }),
+            raw: None,
+            at: Utc::now().trunc_subsecs(TIMESTAMPTZ_DIGITS),
+        };
+        for seq in [0, 2, 1] {
+            store
+                .append_events(StepFence::Unleased, &[row(seq)])
+                .await
+                .expect("the row lands");
+        }
+        let tail = store
+            .step_tail(step, 1)
+            .await
+            .expect("the tail reads")
+            .expect("the step has a row");
+        assert_eq!(tail.run, run);
+        assert_eq!(tail.status, StepStatus::Pending);
+        assert_eq!(
+            tail.events.iter().map(|e| e.seq).collect::<Vec<_>>(),
+            vec![1, 2],
+            "the rows from seq 1, in seq order"
+        );
+    }
 
     /// MOD-139 M2 D9 (blueprint P-4): the check no API path reaches. Admission moves its planner
     /// to `done`, and `done -> running` is illegal, so the planner is rewound by hand here: a
@@ -19370,6 +19972,132 @@ mod tests {
             "the fixture user stays this user"
         );
         (store, stranger, foreign, second)
+    }
+
+    /// MOD-43 M1 (P2, P4): a second machine of this user gets its own `local` row, under its
+    /// hostname suffixed with its id when a target already holds the hostname, and the same row
+    /// on a later ask; another user's box is `NotFound` for `box_target` and missing from
+    /// `box_choices`, which lists both machines of this user by hostname bytes. The Postgres half
+    /// is `pg_criteria.rs::box_target_and_box_choices_see_another_machine`.
+    #[tokio::test]
+    async fn box_target_and_box_choices_see_a_second_machine_in_memory() {
+        use crate::model::{NewTarget, TargetId, TargetKind};
+
+        let (store, _, foreign, second) = demo_with_foreign_and_second_box();
+        store
+            .create_target(NewTarget {
+                id: TargetId::new(),
+                name: "SECOND".to_owned(),
+                kind: TargetKind::Docker,
+                locator: serde_json::json!({}),
+            })
+            .await
+            .expect("a docker target named like the second box");
+
+        let bound = store
+            .box_target(second)
+            .await
+            .expect("the second box's row");
+        assert_eq!(
+            (bound.kind, bound.box_id, bound.name.as_str()),
+            (TargetKind::Local, Some(second), "SECOND (00000000)"),
+            "the hostname is taken, so the row carries the box id's first 8 hex"
+        );
+        assert_eq!(
+            store.box_target(second).await.expect("a second ask"),
+            bound,
+            "the same row on a later ask"
+        );
+        let here = store.box_target(ids::BOX).await.expect("this box's row");
+        assert_ne!(here.id, bound.id, "one row per machine");
+        assert!(
+            matches!(
+                store.box_target(foreign).await,
+                Err(StoreError::NotFound { entity: "box", .. })
+            ),
+            "another user's box is NotFound"
+        );
+
+        let choices = store
+            .box_choices(ids::HTUI_ANA_2)
+            .await
+            .expect("the box choices");
+        let listed: Vec<BoxId> = choices.boxes.iter().map(|choice| choice.box_id).collect();
+        let fixture = store
+            .boxes()
+            .await
+            .expect("boxes")
+            .into_iter()
+            .find(|record| record.row.id == ids::BOX)
+            .expect("the fixture box")
+            .row
+            .hostname;
+        let mut expected = vec![(fixture, ids::BOX), ("SECOND".to_owned(), second)];
+        expected.sort_by(|left, right| left.0.as_bytes().cmp(right.0.as_bytes()));
+        assert_eq!(
+            listed,
+            expected.into_iter().map(|(_, id)| id).collect::<Vec<_>>(),
+            "both machines of this user, by hostname bytes; not the stranger's"
+        );
+        assert!(
+            choices
+                .boxes
+                .iter()
+                .all(|choice| choice.no_checkout.is_empty()),
+            "a project with no repo needs no checkout"
+        );
+
+        // MOD-43 M1 (P7): the item's primary repo, checked out nowhere. The second machine names
+        // it; this box never does, its isolator answers a local run.
+        let project = store
+            .item(ids::HTUI_ANA_2)
+            .await
+            .expect("the item")
+            .expect("the item exists")
+            .project_id;
+        let core = store
+            .create_repo(NewRepo {
+                id: RepoId::new(),
+                project_id: project,
+                name: "m43-core".to_owned(),
+                remote_url: None,
+                default_branch: "main".to_owned(),
+                is_primary: true,
+            })
+            .await
+            .expect("a primary repo");
+        let no_checkout = async || -> Vec<(BoxId, Vec<String>)> {
+            store
+                .box_choices(ids::HTUI_ANA_2)
+                .await
+                .expect("the box choices")
+                .boxes
+                .into_iter()
+                .map(|choice| (choice.box_id, choice.no_checkout))
+                .collect()
+        };
+        let found = no_checkout().await;
+        assert!(
+            found.contains(&(second, vec!["m43-core".to_owned()]))
+                && found.contains(&(ids::BOX, Vec::new())),
+            "the second machine has no checkout of the primary; this box is not asked: {found:?}"
+        );
+        store
+            .upsert_repo_box_path(&crate::model::RepoBoxPath {
+                repo_id: core.id,
+                box_id: second,
+                local_path: "/src/m43-core".to_owned(),
+                updated_at: Utc::now(),
+            })
+            .await
+            .expect("a checkout on the second machine");
+        assert!(
+            no_checkout()
+                .await
+                .iter()
+                .all(|(_, repos)| repos.is_empty()),
+            "a checkout empties the list"
+        );
     }
 
     fn worker_line(text: &str) -> crate::model::NewWorkerLog {

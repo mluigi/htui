@@ -33,8 +33,8 @@ use htui_core::model::{
     QueueRow, RepoBoxPath, RepoId, Requirement, RequirementArea, RequirementFilter, RequirementId,
     RequirementRevision, RequirementSpec, ResolveScope, ResolvedGraph, ResolvedInput, Run, RunId,
     RunStatus, RunStep, RunStepCommit, RunStepTree, RunSummary, Scope, SessionEvent, StepGraph,
-    StepGraphId, StepId, ToolCallCount, UpstreamEntry, UserId, WaitingCandidate, WorkspaceId,
-    WorkspaceSummary,
+    StepGraphId, StepId, StepTail, ToolCallCount, UpstreamEntry, UserId, WaitingCandidate,
+    WorkspaceId, WorkspaceSummary,
 };
 use htui_core::model::{IndexedCollection, IndexerLease, LeaseTake};
 use htui_core::store::{IndexerLeaseStore, MemStore, ReadStore, Result, StoreError, WriteStore};
@@ -1212,6 +1212,14 @@ impl ReadStore for Backend {
             Self::Memory(store) => store.step_events(step).await,
             Self::Online { pg, .. } => pg.step_events(step).await,
             Self::Offline { cache, .. } => cache.step_events(step).await,
+        }
+    }
+
+    async fn step_tail(&self, step: StepId, from: i32) -> Result<Option<StepTail>> {
+        match self {
+            Self::Memory(store) => store.step_tail(step, from).await,
+            Self::Online { pg, .. } => pg.step_tail(step, from).await,
+            Self::Offline { cache, .. } => cache.step_tail(step, from).await,
         }
     }
 

@@ -7,8 +7,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
-use crate::model::ids::{BoxId, UserId};
+use crate::model::ids::{BoxId, RepoId, UserId};
 use crate::model::worker_log::LogShipLevel;
+use crate::prompt::excerpt::PathPrefix;
 
 str_enum!(
     /// `box.os_family` (§5.2).
@@ -159,6 +160,83 @@ impl BoxRecord {
             || self.row.htui_version != running
             || self.probe_spec_digest.as_deref() != Some(spec_digest)
     }
+}
+
+/// The boxes a run can be sent to, as [`box_choices`](crate::store::WriteStore::box_choices)
+/// answers them for one item (MOD-43 M1, P4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BoxChoices {
+    /// The database clock when the list was read (`clock_timestamp()`; `MemStore`'s own clock),
+    /// so an age is `at - last_seen_at` and never this box's clock.
+    pub at: DateTime<Utc>,
+    /// This user's machine boxes (containers are left out), ordered by hostname bytes, then id.
+    pub boxes: Vec<BoxChoice>,
+}
+
+/// One machine a run can be sent to (MOD-43 M1, P4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BoxChoice {
+    /// `box.id`.
+    pub box_id: BoxId,
+    /// `box.hostname`.
+    pub hostname: String,
+    /// [`Executor::of`] the box's `settings` (I-1's reading).
+    pub executor: Executor,
+    /// `box.last_seen_at`.
+    pub last_seen_at: DateTime<Utc>,
+    /// The item's `required_tags` the box has neither probed nor declared, sorted by bytes and
+    /// deduplicated: `missing_tags`' rule (`R-ORCH-10`).
+    pub missing: Vec<String>,
+    /// The repos of the item's default scope the box has no `repo_box_path` row for, by name in
+    /// scope order: the engine's `NoCheckout` refusal for a run started there with no
+    /// `repo_scope` ([`no_checkout_of`]). Empty for this box, whose isolator answers a local run
+    /// (MOD-43 M1, P7).
+    pub no_checkout: Vec<String>,
+}
+
+/// One repo of an item's project as [`no_checkout_of`] reads it: `repo.id`, `repo.name` and
+/// `repo.is_primary`.
+pub type ScopeRepo<'a> = (RepoId, &'a str, bool);
+
+/// The repos of an item's default scope that `checked_out` says a box has no checkout of, by
+/// name in scope order (MOD-43 M1, P7).
+///
+/// The default scope is the one a run started with no `repo_scope` resolves to
+/// (`htui_orch::overlap::resolve`): every repo a `touched_paths` entry names (a bare glob, or one
+/// qualified with the primary's name, is the primary's; with no primary a bare glob names none),
+/// plus the primary when no glob is declared, in `RepoId` order. A qualifier no repo of `repos`
+/// carries is left out: the engine refuses that item before any box is asked.
+#[must_use]
+pub fn no_checkout_of(
+    touched_paths: &[String],
+    repos: &[ScopeRepo<'_>],
+    checked_out: impl Fn(RepoId) -> bool,
+) -> Vec<String> {
+    let primary = repos.iter().find(|(_, _, is_primary)| *is_primary);
+    let primary_name = primary.map_or("", |(_, name, _)| *name);
+    let mut scope: Vec<(RepoId, &str)> = touched_paths
+        .iter()
+        .filter_map(|touched| {
+            let parsed = PathPrefix::parse(touched, primary_name);
+            if parsed.repo.is_empty() {
+                return None;
+            }
+            repos
+                .iter()
+                .find(|(_, name, _)| *name == parsed.repo)
+                .map(|(id, name, _)| (*id, *name))
+        })
+        .collect();
+    if touched_paths.is_empty() {
+        scope.extend(primary.map(|(id, name, _)| (*id, *name)));
+    }
+    scope.sort_unstable();
+    scope.dedup();
+    scope
+        .into_iter()
+        .filter(|(id, _)| !checked_out(*id))
+        .map(|(_, name)| name.to_owned())
+        .collect()
 }
 
 /// The longest declared tag, in chars (MOD-7 D42).
@@ -924,5 +1002,59 @@ mod tests {
                 json!(kind.as_str())
             );
         }
+    }
+
+    /// MOD-43 M1 (P7): the default scope is `overlap::resolve`'s with no `repo_scope` (the
+    /// primary for no glob or a bare one, a qualified glob's repo, a qualifier no repo carries
+    /// left out), in `RepoId` order and named; a repo with a checkout drops out.
+    #[test]
+    fn no_checkout_of_names_the_default_scope_s_repos_without_a_checkout() {
+        let id = |n: u128| RepoId::from_uuid(uuid::Uuid::from_u128(n));
+        let repos = [
+            (id(3), "web", false),
+            (id(2), "core", true),
+            (id(1), "docs", false),
+        ];
+        let none = |_: RepoId| false;
+        let paths = |globs: &[&str]| {
+            globs
+                .iter()
+                .map(|&glob| glob.to_owned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            no_checkout_of(&[], &repos, none),
+            ["core"],
+            "no glob: the primary"
+        );
+        assert_eq!(
+            no_checkout_of(&paths(&["src/**", "core:lib/*"]), &repos, none),
+            ["core"],
+            "a bare glob and the primary's qualifier are the primary"
+        );
+        assert_eq!(
+            no_checkout_of(
+                &paths(&["web:src/**", "docs:**", "src/*", "gone:x"]),
+                &repos,
+                none
+            ),
+            ["docs", "core", "web"],
+            "the named repos in RepoId order, an unknown qualifier left out"
+        );
+        assert_eq!(
+            no_checkout_of(&paths(&["web:src/**", "src/*"]), &repos, |repo| repo
+                == id(2)),
+            ["web"],
+            "a repo with a checkout drops out"
+        );
+        let no_primary = [(id(3), "web", false)];
+        assert!(
+            no_checkout_of(&paths(&["src/**"]), &no_primary, none).is_empty(),
+            "with no primary a bare glob names nothing"
+        );
+        assert!(
+            no_checkout_of(&[], &no_primary, none).is_empty(),
+            "with no primary and no glob the scope is empty"
+        );
     }
 }

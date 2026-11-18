@@ -1,5 +1,6 @@
 //! The queue section of the Settings tab (MOD-12 milestone 2, D8-D10): the spend caps of each
-//! scope project, the three box-wide `app_setting` keys and this box's concurrency limit.
+//! scope project, the five box-wide `app_setting` keys (MOD-43 M3 P5 added the two liveness
+//! windows, in whole seconds) and this box's concurrency limit.
 //!
 //! It holds **no store handle** (`R-NF-3`): it names one read ([`StoreRequest::QueueSettings`]),
 //! is handed the snapshot that comes back, and every write leaves through `ctx.request` for
@@ -19,8 +20,8 @@
 //! resolved from `Ctx::pressed` (MD-A).
 
 use htui_core::model::{
-    BoxId, DEFAULT_MAX_CONCURRENT_ITEMS, ProjectId, QueueSetting, Scope, format_usd, format_window,
-    parse_usd, parse_window,
+    BoxId, DEFAULT_MAX_CONCURRENT_ITEMS, DEFAULT_NO_WORKER_SECONDS, DEFAULT_QUIET_SECONDS,
+    ProjectId, QueueSetting, Scope, format_usd, format_window, parse_usd, parse_window,
 };
 use htui_core::store::{QueueTarget, QueueToken};
 use std::cell::Cell;
@@ -91,8 +92,8 @@ fn asks_again(reload: Option<&str>) -> String {
     )
 }
 
-/// The label column: today's, the widest label (`max concurrent`) wide.
-const LABEL_WIDTH: u16 = 14;
+/// The label column: today's, the widest label (`no worker after`) wide.
+const LABEL_WIDTH: u16 = 15;
 
 /// What `e` says on a group header. `edit` is `Edit`'s first label through `QUEUE_BROWSE`
 /// (MOD-67 M6 D4); with none bound the sentence names no key.
@@ -856,6 +857,8 @@ const fn label(key: QueueSetting) -> &'static str {
         QueueSetting::MinBudgetForNewAttempt => "min budget",
         QueueSetting::MaxConcurrentItems => "max concurrent",
         QueueSetting::SchedulerWindow => "window",
+        QueueSetting::LivenessQuietSeconds => "quiet after",
+        QueueSetting::LivenessNoWorkerSeconds => "no worker after",
     }
 }
 
@@ -867,6 +870,7 @@ const fn unit(key: QueueSetting) -> &'static str {
         | QueueSetting::MinBudgetForNewAttempt => "USD",
         QueueSetting::MaxConcurrentItems => "runs",
         QueueSetting::SchedulerWindow => "HH:MM-HH:MM",
+        QueueSetting::LivenessQuietSeconds | QueueSetting::LivenessNoWorkerSeconds => "seconds",
     }
 }
 
@@ -886,6 +890,20 @@ fn shown(target: Target, stored: Option<&Value>, snapshot: &QueueSettingsSnapsho
             };
             format!("{window} \u{b7} {WINDOW_NOT_ENFORCED}")
         }
+        (
+            Target::App(
+                key @ (QueueSetting::LivenessQuietSeconds | QueueSetting::LivenessNoWorkerSeconds),
+            ),
+            stored,
+        ) => match stored {
+            Some(value) => value
+                .as_u64()
+                .map_or_else(|| value.to_string(), |seconds| format!("{seconds} s")),
+            None if key == QueueSetting::LivenessQuietSeconds => {
+                format!("{DEFAULT_QUIET_SECONDS} s (default)")
+            }
+            None => format!("{DEFAULT_NO_WORKER_SECONDS} s (default)"),
+        },
         (Target::App(_), None) => format!("{DEFAULT_MAX_CONCURRENT_ITEMS} (default)"),
         (Target::Box(_), None) => {
             let effective = snapshot
@@ -921,8 +939,11 @@ fn parse(key: QueueSetting, text: &str) -> Result<Value, String> {
         QueueSetting::PerTokenCapRun
         | QueueSetting::PerTokenCapBatch
         | QueueSetting::MinBudgetForNewAttempt => parse_usd(text).map(|micros| json!(micros)),
-        // `u64`, so a limit past `u32::MAX` reaches the validator and its sentence.
-        QueueSetting::MaxConcurrentItems => text
+        // `u64`, so a limit past `u32::MAX` (or a window past its bounds) reaches the validator
+        // and its sentence.
+        QueueSetting::MaxConcurrentItems
+        | QueueSetting::LivenessQuietSeconds
+        | QueueSetting::LivenessNoWorkerSeconds => text
             .parse::<u64>()
             .map(|limit| json!(limit))
             .map_err(|_| WHOLE_NUMBER.to_owned()),
@@ -1005,6 +1026,8 @@ mod tests {
                 QueueSetting::SchedulerWindow,
                 json!({"start": "22:00", "end": "06:00"}),
             ),
+            (QueueSetting::LivenessQuietSeconds, json!(120)),
+            (QueueSetting::LivenessNoWorkerSeconds, json!(86_400)),
         ] {
             assert_eq!(parse(key, &typed(key, &value)), Ok(value), "{key}");
         }
@@ -1016,5 +1039,47 @@ mod tests {
             parse(QueueSetting::MaxConcurrentItems, "-1"),
             Err(WHOLE_NUMBER.to_owned())
         );
+        for text in ["-1", "1.5", "2m", ""] {
+            assert_eq!(
+                parse(QueueSetting::LivenessQuietSeconds, text),
+                Err(WHOLE_NUMBER.to_owned()),
+                "{text:?}"
+            );
+        }
+        // Past the bounds still parses, so the validator's sentence is what is shown.
+        assert_eq!(
+            parse(QueueSetting::LivenessNoWorkerSeconds, "5"),
+            Ok(json!(5))
+        );
+    }
+
+    /// MOD-43 M3 P5: a window row shows its seconds, and an unset one its default.
+    #[test]
+    fn the_liveness_windows_show_seconds_and_their_default() {
+        let snapshot = QueueSettingsSnapshot {
+            app: Vec::new(),
+            projects: Vec::new(),
+            this_box: None,
+        };
+        let quiet = Target::App(QueueSetting::LivenessQuietSeconds);
+        let no_worker = Target::App(QueueSetting::LivenessNoWorkerSeconds);
+
+        assert_eq!(shown(quiet, None, &snapshot), "120 s (default)");
+        assert_eq!(shown(no_worker, None, &snapshot), "150 s (default)");
+        assert_eq!(shown(quiet, Some(&json!(300)), &snapshot), "300 s");
+        assert_eq!(shown(no_worker, Some(&json!("x")), &snapshot), "\"x\"");
+        assert_eq!(label(QueueSetting::LivenessQuietSeconds), "quiet after");
+        assert_eq!(
+            label(QueueSetting::LivenessNoWorkerSeconds),
+            "no worker after"
+        );
+        assert_eq!(unit(QueueSetting::LivenessQuietSeconds), "seconds");
+        assert_eq!(unit(QueueSetting::LivenessNoWorkerSeconds), "seconds");
+        let widest = QueueSetting::ALL
+            .iter()
+            .map(|key| label(*key).len())
+            .max()
+            .expect("keys");
+        assert_eq!(usize::from(LABEL_WIDTH), widest);
     }
 }

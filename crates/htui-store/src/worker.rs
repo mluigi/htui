@@ -245,6 +245,9 @@ impl htui_core::store::WorkerStore for PgStore {
     ) -> Result<Claim> {
         WriteStore::claim_run(self, run, box_id, owner, at, ttl).await
     }
+    async fn box_target(&self, box_id: BoxId) -> Result<htui_core::model::Target> {
+        WriteStore::box_target(self, box_id).await
+    }
     async fn refresh_lease(&self, run: RunId, owner: Uuid, ttl: TimeDelta) -> Result<bool> {
         WriteStore::refresh_lease(self, run, owner, ttl).await
     }
@@ -636,6 +639,17 @@ impl htui_core::store::WorkerStore for PgStore {
             host,
         }))
     }
+    async fn box_row(&self, id: BoxId) -> Result<Option<BoxRow>> {
+        PgStore::box_row(self, id).await
+    }
+    async fn local_target(&self, box_id: BoxId) -> Result<Option<htui_core::model::Target>> {
+        Ok(ReadStore::targets(self).await?.into_iter().find(|target| {
+            target.kind == htui_core::model::TargetKind::Local && target.box_id == Some(box_id)
+        }))
+    }
+    async fn repo_paths(&self, box_id: BoxId) -> Result<Vec<RepoBoxPath>> {
+        PgStore::repo_paths(self, box_id).await
+    }
     async fn create_command(
         &self,
         new: htui_core::model::NewCommand,
@@ -954,6 +968,9 @@ impl htui_core::store::WorkerStore for Writer {
         ttl: TimeDelta,
     ) -> Result<Claim> {
         WriteStore::claim_run(self, run, box_id, owner, at, ttl).await
+    }
+    async fn box_target(&self, box_id: BoxId) -> Result<htui_core::model::Target> {
+        WriteStore::box_target(self, box_id).await
     }
     async fn refresh_lease(&self, run: RunId, owner: Uuid, ttl: TimeDelta) -> Result<bool> {
         WriteStore::refresh_lease(self, run, owner, ttl).await
@@ -1326,6 +1343,24 @@ impl htui_core::store::WorkerStore for Writer {
         match self {
             Self::Memory(store) => htui_core::store::WorkerStore::target_binding(store, id).await,
             Self::Online(pg) => htui_core::store::WorkerStore::target_binding(pg, id).await,
+        }
+    }
+    async fn box_row(&self, id: BoxId) -> Result<Option<BoxRow>> {
+        match self {
+            Self::Memory(store) => htui_core::store::MemStore::box_row(store, id).await,
+            Self::Online(pg) => PgStore::box_row(pg, id).await,
+        }
+    }
+    async fn local_target(&self, box_id: BoxId) -> Result<Option<htui_core::model::Target>> {
+        match self {
+            Self::Memory(store) => htui_core::store::WorkerStore::local_target(store, box_id).await,
+            Self::Online(pg) => htui_core::store::WorkerStore::local_target(pg, box_id).await,
+        }
+    }
+    async fn repo_paths(&self, box_id: BoxId) -> Result<Vec<RepoBoxPath>> {
+        match self {
+            Self::Memory(store) => htui_core::store::MemStore::repo_paths(store, box_id).await,
+            Self::Online(pg) => PgStore::repo_paths(pg, box_id).await,
         }
     }
     async fn create_command(

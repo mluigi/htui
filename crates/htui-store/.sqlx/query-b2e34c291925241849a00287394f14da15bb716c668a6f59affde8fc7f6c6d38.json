@@ -1,0 +1,72 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            SELECT b.id AS \"box_id: BoxId\", b.hostname, b.settings, b.last_seen_at,\n                   ARRAY(SELECT DISTINCT t COLLATE \"C\"\n                           FROM UNNEST(i.required_tags) t\n                          WHERE t <> ALL (b.probed_tags || b.declared_tags)\n                          ORDER BY 1) AS \"missing!\"\n              FROM box b CROSS JOIN item i\n             WHERE i.id = $1 AND b.user_id = $2 AND b.kind = 'machine'\n             ORDER BY b.hostname COLLATE \"C\", b.id\n            ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "box_id: BoxId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "box",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "hostname",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "box",
+            "name": "hostname"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "settings",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "box",
+            "name": "settings"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "last_seen_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "box",
+            "name": "last_seen_at"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "missing!",
+        "type_info": "TextArray",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      null
+    ]
+  },
+  "hash": "b2e34c291925241849a00287394f14da15bb716c668a6f59affde8fc7f6c6d38"
+}

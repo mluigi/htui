@@ -44,8 +44,8 @@ use crate::model::{
     RunCommandStatus, RunId, RunKind, RunMemoryWrite, RunMode, RunProvenance, RunScope, RunStatus,
     RunStep, RunStepCommit, RunStepTree, Scope, SessionEvent, SettleOutcome, Skill, SkillId,
     SkillPatch, SkillVersion, SnapshotGraph, SnapshotSettings, Status, StepGraphId, StepGraphPatch,
-    StepGraphPhase, StepId, StepOpening, StepOutcome, StepPermission, StepStatus, StopMode,
-    TIMESTAMPTZ_DIGITS, ToolCallCount, Transport, UpstreamEntry, UserId, VerifyOutcome,
+    StepGraphPhase, StepId, StepOpening, StepOutcome, StepPermission, StepStatus, StepTail,
+    StopMode, TIMESTAMPTZ_DIGITS, ToolCallCount, Transport, UpstreamEntry, UserId, VerifyOutcome,
     WaitingCandidate, WaitingPermission, WorkspaceBoxPath, WorkspaceId, WorkspacePatch,
     WorkspaceProject, WorkspaceRunCounts, WorkspaceStop, canonical_declared_tags,
     executor_scrub_refusal, missing_tags_failure,
@@ -119,9 +119,9 @@ use crate::store::traits::{
 };
 use crate::store::traits::{
     DEFAULT_TARGET_CLEAR_NEEDS_A_TOKEN, box_bound_to_other_target, box_hostname_is_blank,
-    box_not_a_child_of, child_box_needs_a_machine, target_bound_elsewhere, target_built_in,
-    target_has_runs, target_in_use, target_locator_refused, target_name_refused, target_name_taken,
-    target_retired, target_takes_no_container,
+    box_not_a_child_of, box_target_refused, child_box_needs_a_machine, target_bound_elsewhere,
+    target_built_in, target_has_runs, target_in_use, target_locator_refused, target_name_refused,
+    target_name_taken, target_retired, target_takes_no_container,
 };
 use crate::store::traits::{
     MAX_PARENT_DEPTH, parent_cycle, parent_too_deep, second_canonical, second_parent,
@@ -626,6 +626,11 @@ pub const CASES: &[&str] = &[
     "run_collect_rows_go_with_their_run",
     // MOD-132 M2 T3 repair: a driven run's integration records come from its collect row (P9)
     "finish_done_of_a_driven_run_counts_only_its_collect_commits",
+    // MOD-43 M1: send a run to another box (P1, P2, P4)
+    "box_target_binds_one_local_target_per_machine",
+    "box_choices_list_machines_with_executor_age_and_missing_tags",
+    // MOD-43 M3: the liveness read (P4)
+    "liveness_reads_leases_stored_events_deadlines_and_windows",
 ];
 
 /// Runs one case by name against an already-loaded store.
@@ -1997,6 +2002,23 @@ async fn run_case_inline<S: WriteStore>(name: &str, store: &S) {
             )
             .await;
         }
+        "box_target_binds_one_local_target_per_machine" => {
+            boxed(box_target_binds_one_local_target_per_machine, store).await;
+        }
+        "box_choices_list_machines_with_executor_age_and_missing_tags" => {
+            boxed(
+                box_choices_list_machines_with_executor_age_and_missing_tags,
+                store,
+            )
+            .await;
+        }
+        "liveness_reads_leases_stored_events_deadlines_and_windows" => {
+            boxed(
+                liveness_reads_leases_stored_events_deadlines_and_windows,
+                store,
+            )
+            .await;
+        }
         other => panic!("unknown conformance case `{other}`; CASES and run_case disagree"),
     }
 }
@@ -2025,7 +2047,7 @@ where
 ///
 /// A second list beside [`CASES`] rather than a relaxed bound on [`run_case`]: eleven of the
 /// twenty-three cases above call [`WriteStore`] methods, so `run_case` cannot be generalised to
-/// [`ReadStore`] without splitting every one of them. These six are written against `ReadStore`
+/// [`ReadStore`] without splitting every one of them. These sixteen are written against `ReadStore`
 /// alone, which is what lets the **mirror** be a target — `CacheStore` implements `ReadStore` and
 /// not `WriteStore`, so before this list there was no way to assert that an offline read and an
 /// online one agree beyond comparing them pairwise in `htui-store`'s own tests.
@@ -2049,6 +2071,7 @@ pub const READ_CASES: &[&str] = &[
     "coverage_carries_status_and_resolution",
     "requirement_revisions_or_not_cached",
     "tool_call_counts_read_back",
+    "step_tail_reads_from_a_seq",
 ];
 
 /// Runs one [`READ_CASES`] case by name against an already-loaded store.
@@ -2081,6 +2104,7 @@ pub async fn run_read_case<S: ReadStore>(name: &str, store: &S) {
         }
         "requirement_revisions_or_not_cached" => requirement_revisions_or_not_cached(store).await,
         "tool_call_counts_read_back" => tool_call_counts_read_back(store).await,
+        "step_tail_reads_from_a_seq" => step_tail_reads_from_a_seq(store).await,
         other => panic!("unknown read case `{other}`; READ_CASES and run_read_case disagree"),
     }
 }
@@ -28372,6 +28396,68 @@ async fn tool_call_counts_read_back<S: ReadStore>(store: &S) {
     }
 }
 
+/// MOD-43 M2 P3: [`ReadStore::step_tail`] over the fixture's `STEP_PLAN` (`RUN_1`, `done`, `seq`
+/// 0..=7). The status and the rows from a `seq` come back together; a `from` past the log is the
+/// status with no rows, a negative one reads as 0, and a step this backend has no row for is
+/// `None`.
+async fn step_tail_reads_from_a_seq<S: ReadStore>(store: &S) {
+    const CASE: &str = "step_tail_reads_from_a_seq";
+    let seqs = |tail: &StepTail| tail.events.iter().map(|e| e.seq).collect::<Vec<_>>();
+
+    let tail = store
+        .step_tail(ids::STEP_PLAN, 5)
+        .await
+        .expect(CASE)
+        .unwrap_or_else(|| panic!("{CASE}: the plan step has a row"));
+    assert_eq!(tail.run, ids::RUN_1, "{CASE}: the step's run");
+    assert_eq!(tail.status, StepStatus::Done, "{CASE}: the step's status");
+    assert_eq!(seqs(&tail), vec![5, 6, 7], "{CASE}: the rows from seq 5");
+    assert!(
+        tail.events.iter().all(|e| e.run_step_id == ids::STEP_PLAN),
+        "{CASE}: only the plan step's rows"
+    );
+
+    let whole = store
+        .step_tail(ids::STEP_PLAN, 0)
+        .await
+        .expect(CASE)
+        .unwrap_or_else(|| panic!("{CASE}: the plan step has a row"));
+    let log = store
+        .step_events(ids::STEP_PLAN)
+        .await
+        .expect(CASE)
+        .unwrap_or_else(|| panic!("{CASE}: the plan step has a log"));
+    assert_eq!(whole.events, log, "{CASE}: from 0 is the whole log");
+
+    let negative = store
+        .step_tail(ids::STEP_PLAN, -3)
+        .await
+        .expect(CASE)
+        .unwrap_or_else(|| panic!("{CASE}: the plan step has a row"));
+    assert_eq!(negative, whole, "{CASE}: a negative from reads as 0");
+
+    let past = store
+        .step_tail(ids::STEP_PLAN, 8)
+        .await
+        .expect(CASE)
+        .unwrap_or_else(|| panic!("{CASE}: the plan step has a row"));
+    assert_eq!(
+        past,
+        StepTail {
+            run: ids::RUN_1,
+            status: StepStatus::Done,
+            events: Vec::new(),
+        },
+        "{CASE}: past the log is the status with no rows"
+    );
+
+    assert_eq!(
+        store.step_tail(StepId::new(), 0).await.expect(CASE),
+        None,
+        "{CASE}: an unknown step is None"
+    );
+}
+
 // ------------------------------------------------------------------------------------------
 // MOD-42 T0 (plan D1-D5, D12, D13; blueprint B-4, B-7, B-9): the permission and control relay.
 // Each case starts from `leased_step` (owner A, the fixture box, item `HTUI_ANA_2`); the demo
@@ -49755,6 +49841,476 @@ async fn run_collect_rows_go_with_their_run<S: WriteStore>(store: &S) {
     assert!(
         store.run_collects(run).await.expect(CASE).is_empty(),
         "{CASE}: and its rows with it"
+    );
+}
+
+/// MOD-43 M1 (P1, P2): `box_target` binds one `local` target to this machine on its first ask,
+/// named its hostname, and answers the same row on the next; the row is `local`, so the target
+/// editors refuse it. A container is refused with the P2 sentence, an unknown box is `NotFound`.
+/// The name-collision suffix needs a second machine, so it is pinned per backend (`mem.rs`,
+/// `pg_criteria.rs`).
+async fn box_target_binds_one_local_target_per_machine<S: WriteStore>(store: &S) {
+    const CASE: &str = "box_target_binds_one_local_target_per_machine";
+    let machine = fixture_box_row(store, CASE).await;
+
+    let first = store.box_target(ids::BOX).await.expect(CASE);
+    assert_eq!(first.kind, TargetKind::Local, "{CASE}: a local target");
+    assert_eq!(first.box_id, Some(ids::BOX), "{CASE}: bound to this box");
+    assert_eq!(first.name, machine.hostname, "{CASE}: named its hostname");
+    assert_ne!(
+        first.id,
+        seed::LOCAL_TARGET_ID,
+        "{CASE}: a row of its own, not the seeded one"
+    );
+    assert_eq!(first.locator, json!({}), "{CASE}: no locator");
+    assert_eq!(
+        (first.retired_at, first.created_at),
+        (None, first.updated_at),
+        "{CASE}: live, both stamps equal"
+    );
+    let again = store.box_target(ids::BOX).await.expect(CASE);
+    assert_eq!(again, first, "{CASE}: the same row on a second ask");
+    assert_eq!(
+        store.target(first.id).await.expect(CASE),
+        first,
+        "{CASE}: target() reads it back"
+    );
+    let locals: Vec<(TargetId, Option<BoxId>)> = store
+        .targets()
+        .await
+        .expect(CASE)
+        .into_iter()
+        .filter(|target| target.kind == TargetKind::Local)
+        .map(|target| (target.id, target.box_id))
+        .collect();
+    assert!(
+        locals.contains(&(seed::LOCAL_TARGET_ID, None))
+            && locals.contains(&(first.id, Some(ids::BOX))),
+        "{CASE}: targets() lists the seeded row and the bound one, got {locals:?}"
+    );
+
+    // A container runs no local target.
+    let docker = store
+        .create_target(new_target("box docker", TargetKind::Docker, json!({})))
+        .await
+        .expect(CASE);
+    let child = BoxId::new();
+    store
+        .attach_child_box(NewChildBox {
+            id: child,
+            parent: ids::BOX,
+            hostname: "dev-rust".to_owned(),
+            target: docker.id,
+        })
+        .await
+        .expect(CASE);
+    constraint_exactly(
+        CASE,
+        store.box_target(child).await,
+        &box_target_refused("dev-rust"),
+        "a container",
+    );
+    not_found_on(
+        CASE,
+        store.box_target(BoxId::new()).await,
+        "box",
+        "an unknown box",
+    );
+
+    // The row is `local`: built in for every target editor.
+    constraint_exactly(
+        CASE,
+        store
+            .edit_target(
+                first.id,
+                first.updated_at,
+                TargetEdit {
+                    name: Some("renamed".to_owned()),
+                    ..TargetEdit::default()
+                },
+            )
+            .await,
+        &target_built_in(),
+        "an edit",
+    );
+    constraint_exactly(
+        CASE,
+        store.retire_target(first.id, first.updated_at).await,
+        &target_built_in(),
+        "a retire",
+    );
+    constraint_exactly(
+        CASE,
+        store.delete_target(first.id).await,
+        &target_built_in(),
+        "a delete",
+    );
+    assert_eq!(
+        store.target(first.id).await.expect(CASE),
+        first,
+        "{CASE}: every refusal wrote nothing"
+    );
+}
+
+/// MOD-43 M1 (P4): `box_choices` lists this user's machines (a container is left out) by
+/// hostname bytes then id, each with its executor (`tui` by default), `last_seen_at` and the
+/// item's required tags it lacks; `missing` follows a `required_tags` edit and a declared tag.
+/// `at` is not before any `last_seen_at`. An unknown item is `NotFound`.
+async fn box_choices_list_machines_with_executor_age_and_missing_tags<S: WriteStore>(store: &S) {
+    const CASE: &str = "box_choices_list_machines_with_executor_age_and_missing_tags";
+    let machine = fixture_box_row(store, CASE).await;
+    let docker = store
+        .create_target(new_target("choices docker", TargetKind::Docker, json!({})))
+        .await
+        .expect(CASE);
+    let child = BoxId::new();
+    store
+        .attach_child_box(NewChildBox {
+            id: child,
+            parent: ids::BOX,
+            hostname: "dev-rust".to_owned(),
+            target: docker.id,
+        })
+        .await
+        .expect(CASE);
+    let item = mint_tagged(CASE, store, "needs two tags", &["m43-gpu", "m43-cuda"]).await;
+    let choice_of = async |item: ItemId| {
+        let choices = store.box_choices(item).await.expect(CASE);
+        let mine = choices
+            .boxes
+            .iter()
+            .find(|choice| choice.box_id == ids::BOX)
+            .unwrap_or_else(|| panic!("{CASE}: this machine is listed"))
+            .clone();
+        (choices, mine)
+    };
+
+    let (choices, mine) = choice_of(item).await;
+    let mut machines: Vec<(String, BoxId)> = store
+        .boxes()
+        .await
+        .expect(CASE)
+        .into_iter()
+        .filter(|record| record.row.kind == BoxKind::Machine)
+        .map(|record| (record.row.hostname, record.row.id))
+        .collect();
+    machines.sort_by(|left, right| {
+        left.0
+            .as_bytes()
+            .cmp(right.0.as_bytes())
+            .then_with(|| left.1.cmp(&right.1))
+    });
+    assert_eq!(
+        choices
+            .boxes
+            .iter()
+            .map(|choice| (choice.hostname.clone(), choice.box_id))
+            .collect::<Vec<_>>(),
+        machines,
+        "{CASE}: this user's machines by hostname bytes, then id; the container left out"
+    );
+    assert!(
+        choices.boxes.iter().all(|choice| choice.box_id != child),
+        "{CASE}: no container"
+    );
+    assert_eq!(mine.hostname, machine.hostname, "{CASE}: its hostname");
+    assert_eq!(
+        mine.executor,
+        Executor::of(&machine.settings),
+        "{CASE}: Executor::of its settings"
+    );
+    assert_eq!(mine.executor, Executor::Tui, "{CASE}: tui by default");
+    assert_eq!(
+        mine.last_seen_at, machine.last_seen_at,
+        "{CASE}: its last_seen_at"
+    );
+    assert!(
+        choices
+            .boxes
+            .iter()
+            .all(|choice| choices.at >= choice.last_seen_at),
+        "{CASE}: at ({}) is not before any last_seen_at",
+        choices.at
+    );
+    assert_eq!(
+        mine.missing,
+        tags(&["m43-cuda", "m43-gpu"]),
+        "{CASE}: the required tags it lacks, sorted by bytes"
+    );
+
+    // A `required_tags` edit moves `missing`.
+    let head = store.item(item).await.expect(CASE).expect(CASE);
+    let outcome = store
+        .update_item(
+            item,
+            head.version,
+            ItemPatch {
+                required_tags: Some(tags(&["m43-gpu", "m43-npu"])),
+                author_id: ids::USER,
+                box_id: Some(ids::BOX),
+                reason: "retagged".to_owned(),
+                ..ItemPatch::default()
+            },
+        )
+        .await
+        .expect(CASE);
+    assert!(
+        matches!(outcome, UpdateOutcome::Updated(_)),
+        "{CASE}: the tag edit applies, got {outcome:?}"
+    );
+    assert_eq!(
+        choice_of(item).await.1.missing,
+        tags(&["m43-gpu", "m43-npu"]),
+        "{CASE}: missing follows the required_tags edit"
+    );
+
+    // A declared tag covers one.
+    let mut declared = machine.declared_tags.clone();
+    declared.push("m43-gpu".to_owned());
+    let edited = store
+        .edit_box(
+            ids::BOX,
+            machine.edit_version,
+            BoxEdit {
+                declared_tags: Some(declared),
+                ..BoxEdit::default()
+            },
+        )
+        .await
+        .expect(CASE);
+    assert!(
+        matches!(edited, CasOutcome::Applied(_)),
+        "{CASE}: the box edit applies, got {edited:?}"
+    );
+    assert_eq!(
+        choice_of(item).await.1.missing,
+        tags(&["m43-npu"]),
+        "{CASE}: a declared tag leaves missing"
+    );
+
+    // MOD-43 M1 (P7): the item's primary repo has no checkout anywhere. Another machine names
+    // it; this box never does, because its isolator answers a local run.
+    store
+        .create_repo(new_repo(ids::PROJECT_HTUI, "m43-choices-core", true))
+        .await
+        .expect(CASE);
+    let (choices, mine) = choice_of(item).await;
+    assert_eq!(
+        mine.no_checkout,
+        Vec::<String>::new(),
+        "{CASE}: this box is never asked for a checkout"
+    );
+    for choice in choices
+        .boxes
+        .iter()
+        .filter(|choice| choice.box_id != ids::BOX)
+    {
+        assert_eq!(
+            choice.no_checkout,
+            tags(&["m43-choices-core"]),
+            "{CASE}: another machine names the primary it has no checkout of"
+        );
+    }
+
+    not_found_on(
+        CASE,
+        store.box_choices(ItemId::new()).await,
+        "item",
+        "an unknown item",
+    );
+}
+
+/// MOD-43 M3 (P4): `liveness` reads an item's `queued` and `running` runs with their lease and the
+/// box each waits for or runs on, a running run's `running` steps with the newest stored event and
+/// the snapshot's phase deadline, and the two windows from their `app_setting` rows. Generic, so
+/// no box beats: this store's box reads `executor_seen_at: None`. A finished run is absent, and an
+/// unknown item answers no run, never `NotFound`.
+async fn liveness_reads_leases_stored_events_deadlines_and_windows<S: WriteStore>(store: &S) {
+    use crate::model::{LivenessWindows, RunEvidence, StepEvidence, WaitBox};
+
+    const CASE: &str = "liveness_reads_leases_stored_events_deadlines_and_windows";
+    let machine = fixture_box_row(store, CASE).await;
+    let item = minted(CASE, store, "is its agent still alive").await;
+    let read = async || store.liveness(item).await.expect(CASE);
+
+    let bare = read().await;
+    assert_eq!(bare.runs, Vec::new(), "{CASE}: no run yet");
+    assert_eq!(
+        bare.windows,
+        LivenessWindows::default(),
+        "{CASE}: unset windows are the defaults"
+    );
+
+    let mut snapshot = run_snapshot();
+    snapshot.phases = vec![crate::model::SnapshotPhase {
+        position: 0,
+        name: "implement".to_owned(),
+        fan_out: 1,
+        gate: Gate::Never,
+        gate_effective: Gate::Never,
+        gate_hard: false,
+        retry_limit: 0,
+        input_kinds: Vec::new(),
+        output_kind: "code".to_owned(),
+        isolation: Isolation::Worktree,
+        command_queue: CommandQueue::Off,
+        verify_command: None,
+        deadline_seconds: Some(600),
+        template: crate::model::SnapshotTemplate {
+            name: "implement".to_owned(),
+            version: 1,
+        },
+        token_budget: None,
+        candidates: Vec::new(),
+        judge: None,
+        persona: None,
+        role: crate::model::NodeRole::Step,
+        palette: false,
+        plan_scope: None,
+        divide: None,
+        mcp: Vec::new(),
+        commands: Vec::new(),
+        env: Vec::new(),
+    }];
+    let run = store
+        .create_run(NewRun {
+            graph_snapshot: snapshot,
+            ..new_run(ids::PROJECT_HTUI, item, Vec::new())
+        })
+        .await
+        .expect(CASE)
+        .id;
+    let waits_on = WaitBox {
+        box_id: ids::BOX,
+        hostname: machine.hostname.clone(),
+        executor: Executor::of(&machine.settings),
+        executor_seen_at: None,
+    };
+    let queued = read().await;
+    assert_eq!(
+        queued.runs,
+        vec![RunEvidence {
+            run,
+            kind: RunKind::Graph,
+            status: RunStatus::Queued,
+            lease_held: false,
+            lease_expires_at: None,
+            waits_on: waits_on.clone(),
+            steps: Vec::new(),
+        }],
+        "{CASE}: the queued run, waiting on this box, never seen (nothing beats in a case)"
+    );
+
+    // Claimed: `running`, its lease held and live by the store's clock. A step that is not
+    // `running` is not evidence.
+    let owner = Uuid::now_v7();
+    let at = seam_clock();
+    assert_eq!(
+        store
+            .claim_run(run, ids::BOX, owner, at, LEASE)
+            .await
+            .expect(CASE),
+        Claim::Admitted,
+        "{CASE}: the run is claimed"
+    );
+    store
+        .create_step(new_run_step(run, 1, 1, 0))
+        .await
+        .expect(CASE);
+    let step = running_step(CASE, store, run, (0, 1, 0), at).await;
+    let running = read().await;
+    let [evidence] = running.runs.as_slice() else {
+        panic!("{CASE}: one run, got {:?}", running.runs);
+    };
+    assert_eq!(
+        (evidence.run, evidence.status, evidence.lease_held),
+        (run, RunStatus::Running, true),
+        "{CASE}: the claimed run is running under a held lease"
+    );
+    let expires = evidence
+        .lease_expires_at
+        .unwrap_or_else(|| panic!("{CASE}: a claim stamps the lease's expiry"));
+    assert!(
+        expires > running.at,
+        "{CASE}: the lease is live at the read: {expires} <= {}",
+        running.at
+    );
+    assert_eq!(
+        evidence.waits_on, waits_on,
+        "{CASE}: it runs on the box that claimed it"
+    );
+    assert_eq!(
+        evidence.steps,
+        vec![StepEvidence {
+            step,
+            started_at: Some(at),
+            last_stored_at: None,
+            deadline_seconds: Some(600),
+            promoted: false,
+        }],
+        "{CASE}: the running step, its phase's deadline, nothing stored yet"
+    );
+
+    // One stored batch: the step's newest stored stamp, read no later than `at`.
+    let before = running.at;
+    assert_eq!(
+        store
+            .append_events(
+                StepFence::Lease(owner),
+                &[chat_event(step, 0), chat_event(step, 1)]
+            )
+            .await
+            .expect(CASE),
+        2,
+        "{CASE}: both rows land"
+    );
+    let stored = read().await;
+    let last = stored.runs[0].steps[0]
+        .last_stored_at
+        .unwrap_or_else(|| panic!("{CASE}: a stored batch stamps the step"));
+    assert!(
+        before <= last && last <= stored.at,
+        "{CASE}: the stamp is the store's clock between the reads: {before} <= {last} <= {}",
+        stored.at
+    );
+
+    // A window written through Settings > Queue is read; the other stays the default.
+    applied(
+        CASE,
+        store
+            .set_queue_setting(
+                QueueTarget::App,
+                QueueSetting::LivenessQuietSeconds,
+                json!(30),
+                QueueToken::Stamp(None),
+            )
+            .await
+            .expect(CASE),
+    );
+    assert_eq!(
+        read().await.windows,
+        LivenessWindows {
+            quiet: TimeDelta::seconds(30),
+            no_worker: LivenessWindows::default().no_worker,
+        },
+        "{CASE}: the quiet window is the stored one, the no-worker window the default"
+    );
+
+    // A finished run is not evidence.
+    store
+        .fail_run(run, "the agent is gone", seam_clock())
+        .await
+        .expect(CASE);
+    assert_eq!(
+        read().await.runs,
+        Vec::new(),
+        "{CASE}: a finished run is absent"
+    );
+
+    assert_eq!(
+        store.liveness(ItemId::new()).await.expect(CASE).runs,
+        Vec::new(),
+        "{CASE}: an unknown item answers no run, never NotFound"
     );
 }
 

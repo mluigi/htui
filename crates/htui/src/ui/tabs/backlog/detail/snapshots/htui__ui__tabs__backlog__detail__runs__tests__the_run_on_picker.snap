@@ -1,0 +1,17 @@
+---
+source: crates/htui/src/ui/tabs/backlog/detail/runs.rs
+expression: joined
+---
+kind   status      box          started
+mode                            finished
+graph  ● done      DESKTOP-HTUI 09-02 08:00
+   ╭ Run on ────────────────────────────╮
+   │▌DESKTOP-HTUI · this box            │
+   │▌  tui · seen 12 s · ready          │
+   │ ODD-BOX                            │
+   │   robot · seen 3 h · ready         │
+   │ SECOND-BOX                         │
+   │   worker · seen 4 min · ready      │
+   │ TINY-BOX                           │
+   │   tui · seen 2 d · needs cuda, gpu │
+   ╰ j/k move · y choose · n close ─────╯

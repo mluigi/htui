@@ -160,6 +160,7 @@ async fn start(orch: &FakeOrchestrator, repo: RepoId) -> Result<CommandOutcome, 
         mode: RunMode::Manual,
         repo_scope: Some(vec![repo]),
         workspace: None,
+        on: None,
     })
     .await
 }
@@ -343,6 +344,7 @@ async fn an_isolator_error_skips_the_passs_other_records_for_that_remote() {
             mode: RunMode::Manual,
             repo_scope: Some(scope),
             workspace: None,
+            on: None,
         })
         .await
         .expect("the run starts");

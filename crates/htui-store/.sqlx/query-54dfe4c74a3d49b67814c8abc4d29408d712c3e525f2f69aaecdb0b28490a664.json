@@ -1,0 +1,73 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            SELECT s.run_id AS \"run_id: RunId\", s.id AS \"id: StepId\", s.started_at,\n                   s.promoted_at IS NOT NULL AS \"promoted!\",\n                   (SELECT max(t.stored_at)\n                      FROM (SELECT e.stored_at FROM session_event e\n                             WHERE e.run_step_id = s.id\n                             ORDER BY e.seq DESC LIMIT 64) t) AS last_stored_at,\n                   (SELECT CASE WHEN jsonb_typeof(x.d) IS DISTINCT FROM 'number' THEN NULL\n                                WHEN x.d::numeric BETWEEN 0 AND 4294967295\n                                     AND x.d::numeric = trunc(x.d::numeric)\n                                THEN x.d::numeric::bigint\n                           END\n                      FROM (SELECT CASE WHEN jsonb_typeof(r.graph_snapshot -> 'phases') = 'array'\n                                        THEN jsonb_path_query_first(\n                                                 r.graph_snapshot,\n                                                 'strict $.phases[*] ? (@.position == $p)',\n                                                 jsonb_build_object('p', s.position),\n                                                 true) -> 'deadline_seconds'\n                                   END AS d) x) AS deadline_seconds\n              FROM run_step s JOIN run r ON r.id = s.run_id\n             WHERE r.item_id = $1 AND r.status = 'running' AND s.status = 'running'\n             ORDER BY s.run_id, s.position, s.attempt, s.fanout_index\n            ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "run_id: RunId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "run_step",
+            "name": "run_id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "id: StepId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "run_step",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "started_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "run_step",
+            "name": "started_at"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "promoted!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 4,
+        "name": "last_stored_at",
+        "type_info": "Timestamptz",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 5,
+        "name": "deadline_seconds",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      true,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "54dfe4c74a3d49b67814c8abc4d29408d712c3e525f2f69aaecdb0b28490a664"
+}

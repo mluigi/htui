@@ -177,6 +177,16 @@ pub enum FrameKind {
     Adopted,
     /// A command or walk failed, with the sentence.
     Error(String),
+    /// MOD-43 M2 P5: another writer changed this item's rows (a `htui_hint` notification, or the
+    /// catch-up after the listener connects). The pane re-reads the runs. A `Waiting` line stays:
+    /// only `Rested`, `Error` and `Adopted` end a command's wait (R-51).
+    Hinted,
+    /// MOD-43 M2 P5: event rows of `step` landed. The pane asks for its tool-call chips while it
+    /// draws the flow, and nothing else.
+    Events {
+        /// The step whose rows landed.
+        step: StepId,
+    },
 }
 
 /// One action's enabling verdict: `Ok`, or the refusal's `Display` (D182, D184).
@@ -1414,6 +1424,7 @@ mod tests {
                 mode: RunMode::Manual,
                 repo_scope: None,
                 workspace: None,
+                on: None,
             })
             .await
             .expect("the walk starts");

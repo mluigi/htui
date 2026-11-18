@@ -718,6 +718,8 @@ pub enum Act {
     RunsCollect,
     /// `backlog.runs.start_run`: start a run.
     RunsStartRun,
+    /// `backlog.runs.start_run_on`: start a run on a box picked from a list (MOD-43 M1).
+    RunsStartOn,
     /// `backlog.runs.close_out`: close the item out.
     RunsCloseOut,
     /// `backlog.runs.follow_up`: send a follow-up.
@@ -2194,6 +2196,14 @@ pub static CATALOGUE: &[ActionSpec] = &[
         &["R"],
         "start run",
     ),
+    // MOD-43 M1 P11: `O` picks the box the run goes to; runs.rs `run_on`.
+    row(
+        Act::RunsStartOn,
+        BacklogRuns,
+        "start_run_on",
+        &["O"],
+        "run on box",
+    ),
     // runs.rs:842.
     row(
         Act::RunsCloseOut,
@@ -3198,6 +3208,7 @@ mod tests {
         Act::BoxesTools,
         Act::BoxesInstall,
         Act::BoxesCancel,
+        Act::RunsStartOn,
     ];
 
     /// `act`'s index in [`ALL`]. No wildcard arm: a new variant fails to compile here until it is
@@ -3465,6 +3476,7 @@ mod tests {
             Act::BoxesTools => 258,
             Act::BoxesInstall => 259,
             Act::BoxesCancel => 260,
+            Act::RunsStartOn => 261,
         }
     }
 
@@ -3509,7 +3521,8 @@ mod tests {
         // slot, 256.
         // MOD-132 M3 P8: `backlog.runs.collect`, 258.
         // MOD-179 M2: `settings.boxes.tools`, `install` and `cancel`, 261.
-        assert_eq!(CATALOGUE.len(), 261);
+        // MOD-43 M1 P11: `backlog.runs.start_run_on`, 262.
+        assert_eq!(CATALOGUE.len(), 262);
         let acts: HashSet<Act> = CATALOGUE.iter().map(|row| row.act).collect();
         assert_eq!(acts.len(), CATALOGUE.len(), "an act has two rows");
         for row in CATALOGUE {

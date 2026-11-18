@@ -20,6 +20,10 @@
 //! and then answers or cancels, and each case reads the transcript's `follow_up` row and probes
 //! `run_command` directly for `text IS NULL` (PRD metric 3), which no store method returns.
 //!
+//! MOD-43 M1 (T3) sends a run to another box: the TUI picks machine B (`StartRun { on }`), and
+//! B's own worker loop, over B's own client and parts, claims and walks it while box A's TUI only
+//! queued it.
+//!
 //! Case 4 is the headless connect's refusal, and cases 5 to 8 spawn the `htui` binary with a
 //! cleared environment whose `HOME` and `XDG_CONFIG_HOME` are a temporary directory, so nothing
 //! reaches the developer's `~/.config/htui` (blueprint F-22). No case walks a run with production
@@ -48,9 +52,9 @@ use htui_core::fixtures::{edit_agent, ids};
 use htui_core::model::{
     Agent, AgentBox, AgentId, AnswerOutcome, Billing, BoxEdit, BoxId, DocumentId, EventKind,
     Executor, FOLLOW_UP_RUN_CANCELLED, FOLLOW_UP_SESSION_ENDED, FollowUpRefusal, FollowUpRequest,
-    FollowUpText, ItemId, NewDocument, NewFollowUp, NewRepo, PermissionStatus, RepoId,
+    FollowUpText, ItemId, NewDocument, NewFollowUp, NewRepo, PermissionStatus, RepoBoxPath, RepoId,
     RunCommandId, RunCommandStatus, RunId, RunMode, RunStatus, RunStep, SnapshotPhase, Status,
-    StepId, StepPermission, StepStatus, StopMode, Transport, WorkspaceId,
+    StepId, StepPermission, StepStatus, StopMode, TargetSource, Transport, WorkspaceId,
 };
 use htui_core::store::{CasOutcome, ReadStore as _, WriteStore as _};
 use htui_orch::fake::{FakeIsolator, FakeVerifier};
@@ -416,6 +420,7 @@ impl Stack {
                 mode: RunMode::Manual,
                 repo_scope: None,
                 workspace,
+                on: None,
             })
             .await
         {
@@ -457,30 +462,14 @@ impl Stack {
 
     /// The box's executor, written through its editor (MOD-41 plan D10).
     async fn set_executor(&self, executor: Executor) {
-        let row = self
-            .db
-            .store
-            .box_row(ids::BOX)
-            .await
-            .expect("the read answers")
-            .expect("the demo box");
-        let edited = self
-            .db
-            .store
-            .edit_box(
-                ids::BOX,
-                row.edit_version,
-                BoxEdit {
-                    executor: Some(executor),
-                    ..BoxEdit::default()
-                },
-            )
-            .await
-            .expect("the edit answers");
-        assert!(
-            matches!(edited, CasOutcome::Applied(_)),
-            "the executor was written: {edited:?}"
-        );
+        edit_own_box(
+            &self.db.store,
+            BoxEdit {
+                executor: Some(executor),
+                ..BoxEdit::default()
+            },
+        )
+        .await;
     }
 
     /// Every phase of `htui`'s default `FEAT` graph ungated, so a walk reaches `done` alone.
@@ -584,6 +573,24 @@ impl Stack {
         cache.close().await;
         db.drop_db().await;
     }
+}
+
+/// `edit` on `store`'s own box, through its editor (MOD-41 plan D10).
+async fn edit_own_box(store: &PgStore, edit: BoxEdit) {
+    let id = store.this_box();
+    let row = store
+        .box_row(id)
+        .await
+        .expect("the read answers")
+        .expect("the client's own box");
+    let edited = store
+        .edit_box(id, row.edit_version, edit)
+        .await
+        .expect("the edit answers");
+    assert!(
+        matches!(edited, CasOutcome::Applied(_)),
+        "the edit was written: {edited:?}"
+    );
 }
 
 /// A worker loop on its own task, stopped through a `oneshot` as a signal would.
@@ -1614,6 +1621,165 @@ async fn no_follow_up_is_left_pending_after_the_step_ends() {
     );
     assert_eq!(stack.rested(run).await.status, RunStatus::Done);
     stack.released(run).await;
+    worker.stop().await;
+    stack.finish().await;
+}
+
+// ---------------------------------------------------------------------------------------------
+// MOD-43 M1: a run sent to another box
+// ---------------------------------------------------------------------------------------------
+
+/// What machine `client`'s box needs before `item` can be sent there (MOD-43 M1, P5 and P7):
+/// executor `worker` and the item's tags declared, the scripted agent enabled and probed ready on
+/// it, and a checkout of every repo of the demo project.
+async fn ready_there(client: &PgStore, item: ItemId) {
+    let there = client.this_box();
+    let at = Utc::now();
+    let required = client
+        .item(item)
+        .await
+        .expect("the item reads")
+        .expect("the item exists")
+        .required_tags;
+    edit_own_box(
+        client,
+        BoxEdit {
+            declared_tags: Some(required),
+            executor: Some(Executor::Worker),
+            ..BoxEdit::default()
+        },
+    )
+    .await;
+    let scripted = client
+        .agents()
+        .await
+        .expect("the agents read")
+        .into_iter()
+        .map(|summary| summary.agent)
+        .find(|agent| agent.name == "scripted")
+        .expect("the seeded scripted agent");
+    client
+        .upsert_agent_box(&AgentBox {
+            agent_id: scripted.id,
+            box_id: there,
+            enabled: true,
+            version: Some("0.0.0-fake".to_owned()),
+            path: None,
+            probed_at: Some(at),
+            quota: None,
+            quota_at: None,
+            updated_at: at,
+            probe: Some(json!({ "status": "ready", "source": "probe" })),
+        })
+        .await
+        .expect("the agent_box row lands on the other box");
+    let repos = client
+        .repos(ids::PROJECT_HTUI)
+        .await
+        .expect("the repos read");
+    assert!(!repos.is_empty(), "the seed made a repo");
+    for repo in repos {
+        client
+            .upsert_repo_box_path(&RepoBoxPath {
+                repo_id: repo.id,
+                box_id: there,
+                local_path: format!("/srv/{}", repo.name),
+                updated_at: at,
+            })
+            .await
+            .expect("the checkout path lands on the other box");
+    }
+}
+
+/// MOD-43 PRD metric 1: the TUI on box A sends `FEAT-3` to machine B (`StartRun { on: Some(B) }`)
+/// and gets it back `queued`; the run names B's `local` target, picked, and no executing box
+/// yet. B's own `htui worker`, over B's own store client, claims and walks it to `done`; A's TUI
+/// never holds its lease.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_sent_to_another_box_is_walked_there_by_its_worker() {
+    let Some(mut stack) = Stack::new().await else {
+        return;
+    };
+    stack.ungate_feat().await;
+    let (client, _client_root) = another_box(&stack.db).await;
+    let there = client.this_box();
+    ready_there(&client, ids::HTUI_FEAT_3).await;
+
+    let (run, rest) = match stack
+        .command(Command::StartRun {
+            item: ids::HTUI_FEAT_3,
+            mode: RunMode::Manual,
+            repo_scope: None,
+            workspace: None,
+            on: Some(there),
+        })
+        .await
+    {
+        CommandOutcome::Started { run, rest } => (run, rest),
+        other => panic!("a start answers Started, got {other:?}"),
+    };
+    assert_eq!(rest.run, RunStatus::Queued, "box A only queues it");
+    let row = stack.run_row(run).await;
+    assert_eq!(
+        (
+            row.target_box_id,
+            row.executing_box_id,
+            row.target_source,
+            row.lease_box_id
+        ),
+        (there, None, Some(TargetSource::Picked), None),
+        "queued for B, picked, claimed by nobody"
+    );
+
+    // B's worker: its own parts, its own store client, the worker role.
+    let runtime: RunRuntime<PgStore, Unaddressed> = Parts::new().runtime().with_role(Role::Worker);
+    let (stop, stopped) = oneshot::channel::<()>();
+    let worker = Running {
+        stop,
+        task: tokio::spawn(worker::run(client.clone(), runtime, CONFIG, async move {
+            let _ = stopped.await;
+        })),
+    };
+    let deadline = Instant::now() + PATIENCE;
+    let row = loop {
+        let row = stack.run_row(run).await;
+        assert_ne!(
+            row.lease_box_id,
+            Some(ids::BOX),
+            "box A's TUI never holds the lease"
+        );
+        let walking = stack
+            .steps(run)
+            .await
+            .iter()
+            .any(|step| step.status == StepStatus::Running);
+        if !matches!(row.status, RunStatus::Queued | RunStatus::Running) && !walking {
+            break row;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "run {run} did not rest within {PATIENCE:?}: it is `{}`",
+            row.status
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert_eq!(
+        row.status,
+        RunStatus::Done,
+        "B's worker walked it to the end"
+    );
+    assert_eq!(
+        (row.executing_box_id, row.lease_box_id),
+        (Some(there), Some(there)),
+        "B executed it and held its lease"
+    );
+    stack.released(run).await;
+    let steps = stack.steps(run).await;
+    assert!(
+        !steps.is_empty() && steps.iter().all(|step| step.status == StepStatus::Done),
+        "every step is done: {:?}",
+        shape(&steps)
+    );
     worker.stop().await;
     stack.finish().await;
 }

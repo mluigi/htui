@@ -21,6 +21,7 @@ pub mod concepts_worker;
 pub mod connection;
 pub mod editor;
 pub mod event_loop;
+mod follow;
 pub mod hand_written;
 pub mod hierarchy;
 pub mod item_writes;

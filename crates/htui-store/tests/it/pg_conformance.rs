@@ -92,15 +92,17 @@ use htui_store::testkit as common;
 /// and MOD-127 M3 R1's kind-order case for bindings sharing an id makes it 395,
 /// and MOD-166 M1 T1's empty-freshness case (D1-D3) makes it 396,
 /// and MOD-166 M1 T2's fourteen freshness-verb, pin and stamp cases (D3, D4) make it 410,
-/// and MOD-166 M1 F1's four store-review cases (D3-D5) make it 414.
-const EXPECTED_CASES: usize = 414;
+/// and MOD-166 M1 F1's four store-review cases (D3-D5) make it 414,
+/// and MOD-43 M1's machine local-target and box-choices cases (P1, P2, P4) make it 416,
+/// and MOD-43 M3's liveness read (P4) makes it 417.
+const EXPECTED_CASES: usize = 417;
 
 #[test]
 fn case_list_matches_mem_store() {
     assert_eq!(
         htui_core::store::conformance::CASES.len(),
         EXPECTED_CASES,
-        "every conformance case must run against PgStore too (414 since MOD-78's `lease_holds` \
+        "every conformance case must run against PgStore too (417 since MOD-78's `lease_holds` \
          case, MOD-10 M4's secret-column case, MOD-12 M2's five queue-setting cases and \
          MOD-125 M1's run-workspace and four stop-verb and four claim-gate cases and its \
          settlement and deleted-workspace cases, MOD-137's eighteen graph v2 cases and its \
@@ -132,7 +134,8 @@ fn case_list_matches_mem_store() {
              T3's five command and attachment cases, and MOD-127 M3 T4's six env-preset and \
              attachment cases, and MOD-127 M3 R1's kind-order case, and MOD-166 M1 T1's \
              empty-freshness case, and MOD-166 M1 T2's fourteen freshness cases, and MOD-166 M1 \
-             F1's four store-review cases)"
+             F1's four store-review cases, and MOD-43 M1's local-target and box-choices cases, \
+             and MOD-43 M3's liveness read)"
     );
 }
 

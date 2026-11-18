@@ -17,6 +17,7 @@ pub mod connect;
 pub mod dsn;
 pub mod embed;
 pub mod error;
+pub mod hints;
 pub mod identity;
 /// The pinned BGE-small model files: where they are cached and how they are fetched (MOD-68).
 #[cfg(feature = "local-embed")]
@@ -37,6 +38,7 @@ pub use cache::{CacheMeta, CacheStore};
 pub use connect::{Applied, ConnEvent, ConnectContext, StartOptions, Started};
 pub use dsn::{Dsn, DsnError};
 pub use error::map_sqlx;
+pub use hints::{HINT_CHANNEL, HINT_RETRY, Heard, Hint, HintListener};
 pub use identity::{Fingerprint, Identity};
 pub use pg::{
     Connected, HTUI_VERSION, HeadlessError, MigrationState, PgStore, Registration,

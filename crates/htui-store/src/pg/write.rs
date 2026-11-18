@@ -23,6 +23,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use chrono::{DateTime, SubsecRound as _, TimeDelta, Utc};
 use htui_core::model::ItemState;
 use htui_core::model::StepRole;
+use htui_core::model::box_::{ScopeRepo, no_checkout_of};
 use htui_core::model::link::{
     ArtifactLinkKind, DocumentLink, DocumentRef, ItemArtifactLink, ItemLink, LinkKind,
     LinkedDocument, ProposeDocumentLink, ProposeLink, WithdrawDocumentLink, WithdrawLink,
@@ -56,8 +57,10 @@ use htui_core::model::{
 };
 use htui_core::model::{ArtifactLinkId, DocumentId};
 use htui_core::model::{
-    AttachedBox, BoxKind, DEFAULT_TARGET_KEY, DefaultTarget, NewChildBox, NewTarget, Target,
-    TargetEdit, TargetId, TargetKind, TargetSource, locator_refusal, target_name_refusal,
+    AttachedBox, BoxChoice, BoxChoices, BoxKind, DEFAULT_TARGET_KEY, DefaultTarget, LivenessRead,
+    LivenessWindows, NewChildBox, NewTarget, RunEvidence, StepEvidence, Target, TargetEdit,
+    TargetId, TargetKind, TargetSource, WaitBox, box_target_names, locator_refusal,
+    target_name_refusal,
 };
 use htui_core::model::{
     COLLECT_KEY, CollectConsent, CollectSettle, CollectState, NewRunCollect, PREPARE_KEY,
@@ -93,10 +96,10 @@ use htui_core::store::traits::{
 };
 use htui_core::store::traits::{
     DEFAULT_TARGET_CLEAR_NEEDS_A_TOKEN, TARGET_USER_DEFAULT, box_bound_to_other_target,
-    box_hostname_is_blank, box_not_a_child_of, child_box_needs_a_machine, has_nul,
-    target_bound_elsewhere, target_built_in, target_has_runs, target_in_use, target_name_taken,
-    target_retired, target_takes_no_container, target_user_graph, target_user_item,
-    target_user_project,
+    box_hostname_is_blank, box_not_a_child_of, box_target_refused, child_box_needs_a_machine,
+    has_nul, target_bound_elsewhere, target_built_in, target_has_runs, target_in_use,
+    target_name_taken, target_retired, target_takes_no_container, target_user_graph,
+    target_user_item, target_user_project,
 };
 use htui_core::store::traits::{
     document_already_pinned, document_outside_reach, document_ref_label,
@@ -2366,6 +2369,31 @@ async fn lock_target(conn: &mut PgConnection, id: TargetId) -> Result<Target> {
         entity: "target",
         id: id.to_string(),
     })
+}
+
+/// MOD-43 M1 (P2): the `local` target bound to `box_id`, if there is one.
+async fn bound_local_target(conn: &mut PgConnection, box_id: BoxId) -> Result<Option<Target>> {
+    sqlx::query_as!(
+        Target,
+        r#"
+            SELECT id          AS "id: TargetId",
+                   name,
+                   kind        AS "kind: TargetKind",
+                   locator,
+                   box_id      AS "box_id: BoxId",
+                   probed_at,
+                   probe_error,
+                   retired_at,
+                   created_at,
+                   updated_at
+              FROM target
+             WHERE kind = 'local' AND box_id = $1
+            "#,
+        box_id.as_uuid(),
+    )
+    .fetch_optional(conn)
+    .await
+    .map_err(map_sqlx)
 }
 
 /// MOD-130 M1 T2 (blueprint B7): a whole `box` row locked `FOR UPDATE` for the rest of `conn`'s
@@ -4797,6 +4825,276 @@ impl WriteStore for PgStore {
             .map_err(map_sqlx)?;
         tx.commit().await.map_err(map_sqlx)?;
         Ok(())
+    }
+
+    /// MOD-43 M1 (P2): one transaction. The box is read `FOR NO KEY UPDATE` (`FOR SHARE` would
+    /// let two first asks both pass the name read, and one fail on `uq_target_name`), so two first
+    /// asks of one box are serialised; the row is inserted `ON CONFLICT (box_id) WHERE kind =
+    /// 'local' DO NOTHING` and read back. Two machines of one hostname are not serialised: the
+    /// insert runs in a savepoint, and a plain name another first ask committed meanwhile
+    /// (`uq_target_name`) is retried once under the suffixed one.
+    async fn box_target(&self, box_id: BoxId) -> Result<Target> {
+        let mut tx = self.pool.begin().await.map_err(map_sqlx)?;
+        let machine = sqlx::query!(
+            r#"
+            SELECT hostname, kind AS "kind: BoxKind"
+              FROM box WHERE id = $1 AND user_id = $2
+               FOR NO KEY UPDATE
+            "#,
+            box_id.as_uuid(),
+            self.this_user().as_uuid(),
+        )
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_sqlx)?;
+        let Some(machine) = machine else {
+            return Err(StoreError::NotFound {
+                entity: "box",
+                id: box_id.to_string(),
+            });
+        };
+        if machine.kind == BoxKind::Container {
+            return Err(StoreError::Constraint(box_target_refused(
+                &machine.hostname,
+            )));
+        }
+        if let Some(bound) = bound_local_target(&mut tx, box_id).await? {
+            return Ok(bound);
+        }
+        let [plain, suffixed] = box_target_names(&machine.hostname, box_id);
+        let mut name = if target_name_held(&mut tx, &plain, None).await? {
+            suffixed.clone()
+        } else {
+            plain
+        };
+        let id = TargetId::new();
+        // Each insert in a savepoint: a first ask of another box under the same hostname can
+        // commit the plain name after the read above, and its `uq_target_name` failure is
+        // retried once under the suffixed name, as `MemStore` picks it.
+        loop {
+            let mut attempt = sqlx::Connection::begin(&mut *tx).await.map_err(map_sqlx)?;
+            let inserted = sqlx::query!(
+                r#"
+                INSERT INTO target (id, name, kind, box_id)
+                VALUES ($1, $2, 'local', $3)
+                ON CONFLICT (box_id) WHERE kind = 'local' DO NOTHING
+                "#,
+                id.as_uuid(),
+                name,
+                box_id.as_uuid(),
+            )
+            .execute(&mut *attempt)
+            .await;
+            match inserted {
+                Ok(_) => {
+                    attempt.commit().await.map_err(map_sqlx)?;
+                    break;
+                }
+                Err(sqlx::Error::Database(db))
+                    if db.constraint() == Some("uq_target_name") && name != suffixed =>
+                {
+                    attempt.rollback().await.map_err(map_sqlx)?;
+                    name.clone_from(&suffixed);
+                }
+                Err(err) => return Err(target_write_refused(err, id, Some(&name))),
+            }
+        }
+        let bound = bound_local_target(&mut tx, box_id)
+            .await?
+            .ok_or_else(|| StoreError::Backend(format!("box {box_id}'s local target is gone")))?;
+        tx.commit().await.map_err(map_sqlx)?;
+        Ok(bound)
+    }
+
+    /// MOD-43 M1 (P4): one repeatable-read snapshot. The machines with their missing tags
+    /// (`missing_tags`' predicate and `COLLATE "C"` order, per box in an `ARRAY` subquery), the
+    /// item's project repos with the boxes that have a checkout of each (for [`no_checkout_of`];
+    /// none asked of this box, P7), then `clock_timestamp()` and the item's existence: read after
+    /// the rows, `at` is not before any `last_seen_at` the snapshot shows.
+    async fn box_choices(&self, item: ItemId) -> Result<BoxChoices> {
+        let mut tx = begin_repeatable_read(&self.pool).await?;
+        let rows = sqlx::query!(
+            r#"
+            SELECT b.id AS "box_id: BoxId", b.hostname, b.settings, b.last_seen_at,
+                   ARRAY(SELECT DISTINCT t COLLATE "C"
+                           FROM UNNEST(i.required_tags) t
+                          WHERE t <> ALL (b.probed_tags || b.declared_tags)
+                          ORDER BY 1) AS "missing!"
+              FROM box b CROSS JOIN item i
+             WHERE i.id = $1 AND b.user_id = $2 AND b.kind = 'machine'
+             ORDER BY b.hostname COLLATE "C", b.id
+            "#,
+            item.as_uuid(),
+            self.this_user().as_uuid(),
+        )
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(map_sqlx)?;
+        let repos = sqlx::query!(
+            r#"
+            SELECT r.id AS "id: RepoId", r.name, r.is_primary, i.touched_paths,
+                   ARRAY(SELECT p.box_id FROM repo_box_path p WHERE p.repo_id = r.id)
+                       AS "checked_out!"
+              FROM item i JOIN repo r ON r.project_id = i.project_id
+             WHERE i.id = $1
+            "#,
+            item.as_uuid(),
+        )
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(map_sqlx)?;
+        let head = sqlx::query!(
+            r#"
+            SELECT clock_timestamp() AS "at!",
+                   EXISTS (SELECT 1 FROM item WHERE id = $1) AS "known!"
+            "#,
+            item.as_uuid(),
+        )
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(map_sqlx)?;
+        tx.commit().await.map_err(map_sqlx)?;
+        if !head.known {
+            return Err(StoreError::NotFound {
+                entity: "item",
+                id: item.to_string(),
+            });
+        }
+        let touched = repos
+            .first()
+            .map_or(&[][..], |repo| repo.touched_paths.as_slice());
+        let scope: Vec<ScopeRepo<'_>> = repos
+            .iter()
+            .map(|repo| (repo.id, repo.name.as_str(), repo.is_primary))
+            .collect();
+        let no_checkout = |box_id: BoxId| {
+            if box_id == self.this_box {
+                return Vec::new();
+            }
+            no_checkout_of(touched, &scope, |id| {
+                repos
+                    .iter()
+                    .find(|repo| repo.id == id)
+                    .is_some_and(|repo| repo.checked_out.contains(&box_id.as_uuid()))
+            })
+        };
+        Ok(BoxChoices {
+            at: head.at,
+            boxes: rows
+                .into_iter()
+                .map(|row| BoxChoice {
+                    no_checkout: no_checkout(row.box_id),
+                    box_id: row.box_id,
+                    hostname: row.hostname,
+                    executor: Executor::of(&row.settings),
+                    last_seen_at: row.last_seen_at,
+                    missing: row.missing,
+                })
+                .collect(),
+        })
+    }
+
+    /// MOD-43 M3 (P4): one repeatable-read snapshot, `box_choices`' shape. The item's `queued`
+    /// and `running` runs joined to the box each waits for or runs on; the `running` steps of its
+    /// `running` runs, each with the newest `stored_at` among its 64 highest `seq`s (the primary
+    /// key's index; 64 rows cover a held `edit_proposal` written after higher `seq`s) and the
+    /// first snapshot phase at its position's `deadline_seconds`, kept only when a whole number in
+    /// `u32` (a `CASE`, so a string, a fraction or `1e20` is `NULL`, never a cast error, and the
+    /// same reading as [`deadline_of`](htui_core::model::deadline_of)); then `clock_timestamp()`
+    /// and the two windows' rows, read last so `at` is not before any stamp the snapshot shows.
+    async fn liveness(&self, item: ItemId) -> Result<LivenessRead> {
+        let mut tx = begin_repeatable_read(&self.pool).await?;
+        let runs = sqlx::query!(
+            r#"
+            SELECT r.id AS "id: RunId", r.kind AS "kind: RunKind",
+                   r.status AS "status: RunStatus",
+                   r.lease_owner IS NOT NULL AS "lease_held!", r.lease_expires_at,
+                   w.id AS "box_id: BoxId", w.hostname, w.settings, w.executor_seen_at
+              FROM run r JOIN box w ON w.id = COALESCE(r.executing_box_id, r.target_box_id)
+             WHERE r.item_id = $1 AND r.status IN ('queued', 'running')
+             ORDER BY r.queued_at, r.id
+            "#,
+            item.as_uuid(),
+        )
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(map_sqlx)?;
+        let steps = sqlx::query!(
+            r#"
+            SELECT s.run_id AS "run_id: RunId", s.id AS "id: StepId", s.started_at,
+                   s.promoted_at IS NOT NULL AS "promoted!",
+                   (SELECT max(t.stored_at)
+                      FROM (SELECT e.stored_at FROM session_event e
+                             WHERE e.run_step_id = s.id
+                             ORDER BY e.seq DESC LIMIT 64) t) AS last_stored_at,
+                   (SELECT CASE WHEN jsonb_typeof(x.d) IS DISTINCT FROM 'number' THEN NULL
+                                WHEN x.d::numeric BETWEEN 0 AND 4294967295
+                                     AND x.d::numeric = trunc(x.d::numeric)
+                                THEN x.d::numeric::bigint
+                           END
+                      FROM (SELECT CASE WHEN jsonb_typeof(r.graph_snapshot -> 'phases') = 'array'
+                                        THEN jsonb_path_query_first(
+                                                 r.graph_snapshot,
+                                                 'strict $.phases[*] ? (@.position == $p)',
+                                                 jsonb_build_object('p', s.position),
+                                                 true) -> 'deadline_seconds'
+                                   END AS d) x) AS deadline_seconds
+              FROM run_step s JOIN run r ON r.id = s.run_id
+             WHERE r.item_id = $1 AND r.status = 'running' AND s.status = 'running'
+             ORDER BY s.run_id, s.position, s.attempt, s.fanout_index
+            "#,
+            item.as_uuid(),
+        )
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(map_sqlx)?;
+        let head = sqlx::query!(
+            r#"
+            SELECT clock_timestamp() AS "at!",
+                   (SELECT value FROM app_setting WHERE key = $1) AS quiet,
+                   (SELECT value FROM app_setting WHERE key = $2) AS no_worker
+            "#,
+            QueueSetting::LivenessQuietSeconds.as_str(),
+            QueueSetting::LivenessNoWorkerSeconds.as_str(),
+        )
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(map_sqlx)?;
+        tx.commit().await.map_err(map_sqlx)?;
+        let runs = runs
+            .into_iter()
+            .map(|row| RunEvidence {
+                run: row.id,
+                kind: row.kind,
+                status: row.status,
+                lease_held: row.lease_held,
+                lease_expires_at: row.lease_expires_at,
+                waits_on: WaitBox {
+                    box_id: row.box_id,
+                    hostname: row.hostname,
+                    executor: Executor::of(&row.settings),
+                    executor_seen_at: row.executor_seen_at,
+                },
+                steps: steps
+                    .iter()
+                    .filter(|step| step.run_id == row.id)
+                    .map(|step| StepEvidence {
+                        step: step.id,
+                        started_at: step.started_at,
+                        last_stored_at: step.last_stored_at,
+                        deadline_seconds: step
+                            .deadline_seconds
+                            .and_then(|seconds| u32::try_from(seconds).ok()),
+                        promoted: step.promoted,
+                    })
+                    .collect(),
+            })
+            .collect();
+        Ok(LivenessRead {
+            at: head.at,
+            windows: LivenessWindows::from_app(head.quiet.as_ref(), head.no_worker.as_ref()),
+            runs,
+        })
     }
 
     /// MOD-130 M1 T2 (P4, P5, blueprint B7, B10): one transaction. The target row is locked

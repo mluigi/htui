@@ -1,0 +1,17 @@
+---
+source: crates/htui/src/ui/tabs/backlog/detail/runs.rs
+assertion_line: 10497
+expression: "drawn_at(&pane, &shell, PANE_WIDTH, 24).join(\"\\n\")"
+---
+kind   status      box          started
+mode                            finished
+graph  ◌ queued    DESKTOP-HTUI —
+manual                          —
+    ? unknown · offline
+      the database is offline
+graph  ◐ running   DESKTOP-HTUI 09-02 08:00
+manual                          —
+  prd             ◐ running         —     …
+    —          claude/sonnet
+    ? unknown · offline
+      the database is offline

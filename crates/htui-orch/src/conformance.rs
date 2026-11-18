@@ -1949,6 +1949,7 @@ async fn a_stopped_run_holds_its_item<H: CaseHarness>(harness: &H) {
             mode: RunMode::Manual,
             repo_scope: None,
             workspace: None,
+            on: None,
         })
         .await
         .expect_err("a stopped run is live");
@@ -2360,6 +2361,7 @@ async fn start_in<O: Orchestrate>(orch: &O, item: ItemId, mode: RunMode) -> (Run
             mode,
             repo_scope: None,
             workspace: None,
+            on: None,
         })
         .await
         .expect("the graph resolves and the box has a slot");
@@ -4158,6 +4160,7 @@ async fn no_candidate_agent_blocks_the_item<H: CaseHarness>(harness: &H) {
             mode: RunMode::Manual,
             repo_scope: None,
             workspace: None,
+            on: None,
         })
         .await
         .expect_err("rung 4 refuses before a run row exists");
@@ -4217,6 +4220,7 @@ async fn a_capability_refusal_writes_no_run_and_unblock_reopens<H: CaseHarness>(
             mode: RunMode::Manual,
             repo_scope: None,
             workspace: None,
+            on: None,
         })
         .await
         .expect_err("the demo box has neither `docker` nor `vulkan`");
@@ -5099,6 +5103,7 @@ async fn fan_out_above_max_fan_out_is_refused_at_start<H: CaseHarness>(harness: 
             mode: RunMode::Manual,
             repo_scope: None,
             workspace: None,
+            on: None,
         })
         .await
         .expect_err("fan_out 5 exceeds max_fan_out 4");
@@ -5133,6 +5138,7 @@ async fn a_malformed_cap_is_refused_at_start<H: CaseHarness>(harness: &H) {
             mode: RunMode::Manual,
             repo_scope: None,
             workspace: None,
+            on: None,
         })
         .await
         .expect_err("a string cap is refused");
@@ -5177,6 +5183,7 @@ async fn max_agents_per_run_is_refused_at_start<H: CaseHarness>(harness: &H) {
             mode: RunMode::Manual,
             repo_scope: None,
             workspace: None,
+            on: None,
         })
         .await
         .expect_err("seven agents exceed six");
@@ -5368,6 +5375,7 @@ async fn start_refused<O: Orchestrate>(orch: &O, item: ItemId) -> (RunId, Claim)
             mode: RunMode::Manual,
             repo_scope: None,
             workspace: None,
+            on: None,
         })
         .await
         .expect_err("the claim is refused");
@@ -5638,6 +5646,7 @@ async fn a_suspended_walk_cannot_write_after_adoption<H: CaseHarness>(harness: &
         mode: RunMode::Manual,
         repo_scope: None,
         workspace: None,
+        on: None,
     }));
     if let Either::Left(_) =
         futures::future::select(walk.as_mut(), Box::pin(stalled.notified())).await
@@ -5743,6 +5752,7 @@ async fn a_walk_woken_after_done_records_no_commits<H: CaseHarness>(harness: &H)
         mode: RunMode::Manual,
         repo_scope: None,
         workspace: None,
+        on: None,
     }));
     if let Either::Left(_) =
         futures::future::select(walk.as_mut(), Box::pin(stalled.notified())).await
@@ -5827,6 +5837,7 @@ async fn crash<O: Orchestrate>(orch: &O, item: ItemId, stalled: &Notify) -> RunI
             mode: RunMode::Manual,
             repo_scope: None,
             workspace: None,
+            on: None,
         }),
         stalled,
     )
@@ -7300,6 +7311,7 @@ async fn unblock_opens_a_blocked_item_with_no_run<H: CaseHarness>(harness: &H) {
         mode: RunMode::Manual,
         repo_scope: None,
         workspace: None,
+        on: None,
     })
     .await
     .expect_err("rung 4 refuses before a run row exists");
@@ -10018,6 +10030,7 @@ async fn a_capture_after_a_walk_cut_still_finishes_the_run<H: CaseHarness>(harne
                     mode: RunMode::Manual,
                     repo_scope: None,
                     workspace: None,
+                    on: None,
                 }),
                 meddle
             )
@@ -14013,6 +14026,7 @@ async fn crash_on_all<O: Orchestrate>(orch: &O, item: ItemId, stalled: &[Arc<Not
         mode: RunMode::Manual,
         repo_scope: None,
         workspace: None,
+        on: None,
     });
     match within(
         futures::future::select(Box::pin(walk), Box::pin(every)),
@@ -15970,6 +15984,7 @@ async fn assert_resolve_refused<O: Orchestrate>(
             mode: RunMode::Manual,
             repo_scope: None,
             workspace: None,
+            on: None,
         })
         .await;
     assert!(
@@ -16091,6 +16106,7 @@ async fn start_run_refuses_a_planner_agent_and_what_admission_would<H: CaseHarne
             mode: RunMode::Manual,
             repo_scope: None,
             workspace: None,
+            on: None,
         })
         .await
         .expect("the valid divided graph starts");
@@ -19039,6 +19055,7 @@ async fn a_stopped_step_with_no_banner_opens_fresh_on_its_rows<H: CaseHarness>(h
         mode: RunMode::Manual,
         repo_scope: None,
         workspace: None,
+        on: None,
     });
     match futures::future::select(Box::pin(walk), Box::pin(hold.live(1))).await {
         Either::Left((outcome, _)) => panic!("the walk finished instead of holding: {outcome:?}"),
@@ -22183,6 +22200,7 @@ mod fanout_paths {
                 mode: htui_core::model::RunMode::Manual,
                 repo_scope: None,
                 workspace: None,
+                on: None,
             })
             .await
             .expect_err("the refused selection is raised");
@@ -22400,6 +22418,7 @@ mod fanout_paths {
                 mode: htui_core::model::RunMode::Manual,
                 repo_scope: None,
                 workspace: None,
+                on: None,
             })),
             async {
                 stalled.notified().await;
