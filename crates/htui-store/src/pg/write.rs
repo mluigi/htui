@@ -15306,9 +15306,13 @@ impl PgStore {
         if let Some(named) = named.filter(|named| named.as_uuid() < item.as_uuid()) {
             Box::pin(key_share_item(&mut tx, named)).await?;
         }
-        // MOD-135 R2a: the one wait of this transaction a cycle can close on. A `delete_project`
-        // holds the item `FOR NO KEY UPDATE` and its cascade then waits on a requirement locked
-        // above; Postgres aborts this side, and `close_out_accepted` runs it again.
+        // MOD-135 R2a: the likeliest wait of this transaction a cycle closes on. A
+        // `delete_project` holds the item `FOR NO KEY UPDATE` and its cascade then waits on a
+        // requirement locked above; Postgres aborts this side, and `close_out_accepted` runs it
+        // again. Narrower windows against the same delete are not retried and surface `40P01`:
+        // the requirements' `FOR SHARE` with several re-confirms (the cascade takes them in scan
+        // order), the named item's `key_share_item` mid-cascade, and the commit upsert against
+        // `release_repo_references`. Each needs a project delete during this close-out.
         let locked = match sqlx::query!(
             r#"SELECT status     AS "status: Status",
                       project_id AS "project_id: ProjectId"
