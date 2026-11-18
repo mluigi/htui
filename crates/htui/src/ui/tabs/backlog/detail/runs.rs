@@ -70,10 +70,10 @@ use htui_agent::event::{PermissionOption, PermissionOptionKind};
 use htui_core::model::{
     CAPTURE_KEY, COLLECT_KEY, Document, DocumentId, FOLLOW_UP_CHAT_RUN, FOLLOW_UP_JUDGE,
     FOLLOW_UP_NOT_RUNNING, FOLLOW_UP_QUEUED, FOLLOW_UP_REFUSED, FOLLOW_UP_SENT, FollowUpText,
-    FollowUpView, ItemId, PREPARE_KEY, PermissionId, RelayOption, RelayOptionKind, RelayView,
-    Resolution, RunCommandStatus, RunId, RunKind, RunMode, RunStatus, RunStepSummary, RunSummary,
-    STAGE_KEYS, StepId, StepOpening, StepPermission, StepStatus, TargetSource, ToolCallCount,
-    UsageTotals, missing_tags_in,
+    FollowUpView, ItemId, Labels, LiveView, Liveness, PREPARE_KEY, PermissionId, RelayOption,
+    RelayOptionKind, RelayView, Resolution, RunCommandStatus, RunId, RunKind, RunLiveness, RunMode,
+    RunStatus, RunStepSummary, RunSummary, STAGE_KEYS, StepId, StepOpening, StepPermission,
+    StepStatus, TargetSource, ToolCallCount, UsageTotals, missing_tags_in,
 };
 use htui_core::seed::LOCAL_TARGET_ID;
 use htui_orch::closeout::Preview;
@@ -392,6 +392,12 @@ pub struct RunsTab {
     mode: Mode,
     /// MOD-42 plan D14: the last `RelayView` for [`RunsTab::item`]; `None` until the first one.
     relay: Option<RelayView>,
+    /// MOD-43 M3 P10: the liveness evidence the last `RelayView` reply carried for
+    /// [`RunsTab::item`]; [`LiveView::Unread`] until the first one.
+    live: LiveView,
+    /// MOD-43 M3 P10: what [`RunsTab::relabel`] derived from [`RunsTab::live`], the runs and the
+    /// relay's requests. Drawing only looks these up: no derivation and no clock on draw.
+    labels: Labels,
     /// The request this pane last sent an `AnswerPermission` for, until a refusal frees it.
     ///
     /// A second answer to it would supersede the first in the app's staleness gate
@@ -749,6 +755,7 @@ impl RunsTab {
             tracing::debug!("the revealed step is not in the runs reply");
             self.pending_focus = None;
         }
+        self.relabel();
         self.sync_graph(ctx.theme);
         let Some(item) = self.item else {
             return;
@@ -764,6 +771,40 @@ impl RunsTab {
         if self.view == View::Flow {
             ctx.request(StoreRequest::ToolCalls { item });
         }
+    }
+
+    /// MOD-43 M3 P10: [`RunsTab::labels`] from the last liveness read, the runs and the relay's
+    /// open requests. A label whose run or step has moved on since the read (a step no longer
+    /// `running`, a queued run that started) is dropped, so a `Runs` reply clears it before the
+    /// next view comes back.
+    fn relabel(&mut self) {
+        let open = self
+            .relay
+            .as_ref()
+            .map_or(&[][..], |relay| relay.permissions.as_slice());
+        let mut labels = htui_core::model::labels(&self.live, &self.runs, open);
+        let running: BTreeSet<StepId> = self
+            .runs
+            .iter()
+            .filter(|run| run.status == RunStatus::Running)
+            .flat_map(|run| &run.steps)
+            .filter(|step| step.status == StepStatus::Running)
+            .map(|step| step.id)
+            .collect();
+        labels.steps.retain(|step, _| running.contains(step));
+        let status: BTreeMap<RunId, RunStatus> =
+            self.runs.iter().map(|run| (run.id, run.status)).collect();
+        labels.runs.retain(|run, label| {
+            let want = match label {
+                RunLiveness::Unknown(_) => RunStatus::Running,
+                RunLiveness::Waiting { .. }
+                | RunLiveness::NoWorker { .. }
+                | RunLiveness::UnknownExecutor { .. }
+                | RunLiveness::Offline => RunStatus::Queued,
+            };
+            status.get(run) == Some(&want)
+        });
+        self.labels = labels;
     }
 
     /// MOD-42 plan D14: the pending request on `step`, as the last `RelayView` had it.
@@ -2162,6 +2203,8 @@ impl DetailTab for RunsTab {
         self.selected = None;
         self.actions = None;
         self.relay = None;
+        self.live = LiveView::Unread; // MOD-43 M3 P10
+        self.labels = Labels::default();
         self.tool_calls.clear();
         self.answering = None;
         self.mode = Mode::Browse;
@@ -2496,8 +2539,11 @@ impl DetailTab for RunsTab {
             // MOD-42 D14, B-13: the relay view of this item; an answer, applied or refused,
             // re-reads the runs (a refusal's sentence is on the status line already), and the
             // re-read brings a fresh view.
-            StoreReply::RelayView { item, view } if Some(*item) == self.item => {
+            // MOD-43 M3 P10: with the liveness read of the same moment, which relabels.
+            StoreReply::RelayView { item, view, live } if Some(*item) == self.item => {
                 self.relay = Some((**view).clone());
+                self.live = live.clone();
+                self.relabel();
             }
             // MOD-72 D4, D7: this item's chips; another item's reply is dropped.
             StoreReply::ToolCalls { item, counts } if Some(*item) == self.item => {
@@ -7226,6 +7272,7 @@ mod tests {
                 cancels,
                 follow_ups: Vec::new(),
             }),
+            live: LiveView::Unread,
         }
     }
 
@@ -7830,6 +7877,7 @@ mod tests {
                 cancels: Vec::new(),
                 follow_ups,
             }),
+            live: LiveView::Unread,
         }
     }
 

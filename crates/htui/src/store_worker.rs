@@ -27,13 +27,13 @@ use htui_core::model::{
     BindingKind, BoxChoices, BoxEdit, BoxId, BoxInfo, CitationKind, CommandId, CommandPatch,
     Document, DocumentHead, DocumentId, EditReason, EnvPresetId, EnvPresetPatch, FollowUpRequest,
     FollowUpText, GraphBody, Item, ItemFilter, ItemId, ItemKindId, ItemKindPatch, ItemSpec,
-    ItemSummary, KeyQualifier, LinkGraph, McpServerId, McpServerPatch, NewFollowUp, NewPersona,
-    Note, PermissionId, Persona, PersonaId, PersonaPatch, PhaseId, PhasePatch, Priority, ProjectId,
-    ProjectPatch, ProjectRef, ProjectType, RelayView, RepoId, RepoPatch, RequirementAreaId,
-    RequirementId, RunCommandId, RunStatus, RunSummary, Scope, SessionEvent, SkillId, SkillPatch,
-    SpecChanges, StepGraphId, StepGraphPatch, StepId, StopMode, TIMESTAMPTZ_DIGITS, ToolCallCount,
-    WaitingPermission, WorkspaceId, WorkspacePatch, WorkspaceRunCounts, WorkspaceStop,
-    WorkspaceSummary,
+    ItemSummary, KeyQualifier, LinkGraph, LiveView, McpServerId, McpServerPatch, NewFollowUp,
+    NewPersona, Note, PermissionId, Persona, PersonaId, PersonaPatch, PhaseId, PhasePatch,
+    Priority, ProjectId, ProjectPatch, ProjectRef, ProjectType, RelayView, RepoId, RepoPatch,
+    RequirementAreaId, RequirementId, RunCommandId, RunStatus, RunSummary, Scope, SessionEvent,
+    SkillId, SkillPatch, SpecChanges, StepGraphId, StepGraphPatch, StepId, StopMode,
+    TIMESTAMPTZ_DIGITS, ToolCallCount, WaitingPermission, WorkspaceId, WorkspacePatch,
+    WorkspaceRunCounts, WorkspaceStop, WorkspaceSummary,
 };
 use htui_core::model::{
     LogShipLevel, MemoryBody, MemoryEntry, MemoryEntryId, MemoryKind, MemorySubject, OwnerDocument,
@@ -2160,6 +2160,11 @@ pub enum StoreReply {
         item: ItemId,
         /// What it holds.
         view: Box<RelayView>,
+        /// MOD-43 M3 P9: the item's liveness evidence, read after `view` so every `created_at`
+        /// the view holds is before its `at`; [`LiveView::Offline`] with no writer. A reply field
+        /// rather than one of `RelayView` (the engine's read too) or `RunSummary` (read offline),
+        /// so the pane's refresh stays one request and pairs the permissions with the evidence.
+        live: LiveView,
     },
     /// Answer to [`StoreRequest::ToolCalls`] for `item`, in `ToolCallCount::sort_canonical` order.
     ToolCalls {
@@ -3270,12 +3275,23 @@ async fn try_serve(backend: &Backend, request: &StoreRequest) -> StoreResult<Sto
         // MOD-42 D14: a display read; offline (no writer) the view is empty, never `Failed` or
         // `Unreachable` (OQ-4): a `Failed` lands on the status line (`app/update.rs`) and an
         // `Unreachable` drops the backend through `go_offline`.
-        StoreRequest::RelayView { item } => StoreReply::RelayView {
-            item: *item,
-            view: Box::new(match backend.writer() {
-                Some(writer) => WriteStore::relay_view(&writer, *item).await?,
-                None => RelayView::default(),
-            }),
+        // MOD-43 M3 P9: the liveness read follows the view's, so `at` is after every stamp the
+        // view holds; a failed liveness read is the arm's error, as a failed view read is.
+        StoreRequest::RelayView { item } => match backend.writer() {
+            Some(writer) => {
+                let view = WriteStore::relay_view(&writer, *item).await?;
+                let live = WriteStore::liveness(&writer, *item).await?;
+                StoreReply::RelayView {
+                    item: *item,
+                    view: Box::new(view),
+                    live: LiveView::Read(Box::new(live)),
+                }
+            }
+            None => StoreReply::RelayView {
+                item: *item,
+                view: Box::default(),
+                live: LiveView::Offline,
+            },
         },
         // MOD-42 D3, D14: refused offline before anything is sent (the `requirements.rs`
         // pattern); a lost compare-and-set is the refusal's sentence on the status line (B-13).
@@ -7063,6 +7079,34 @@ mod tests {
         worker.await.expect("the worker stops with its channel");
     }
 
+    /// MOD-43 M3 P9: with a writer the relay read also carries the item's liveness evidence:
+    /// the demo's `FEAT-3` reads `Read` with its queued `RUN_2`, waiting on the demo box.
+    #[tokio::test]
+    async fn a_relay_view_carries_the_items_liveness_read() {
+        let (tx, mut rx, worker) = detached(demo());
+        let item = ids::HTUI_FEAT_3;
+        let StoreReply::RelayView {
+            item: asked, live, ..
+        } = round_trip(&tx, &mut rx, StoreRequest::RelayView { item }).await
+        else {
+            panic!("wrong reply variant")
+        };
+        assert_eq!(asked, item);
+        let LiveView::Read(read) = live else {
+            panic!("a writer reads the evidence: {live:?}")
+        };
+        let run = read
+            .runs
+            .iter()
+            .find(|run| run.run == ids::RUN_2)
+            .expect("RUN_2 is FEAT-3's queued run");
+        assert_eq!(run.status, RunStatus::Queued);
+        assert_eq!(run.waits_on.box_id, ids::BOX);
+        assert!(run.steps.is_empty(), "a queued run has no running step");
+        drop(tx);
+        worker.await.expect("the worker stops with its channel");
+    }
+
     #[tokio::test]
     async fn store_state_reports_the_backend_label_and_no_pending_count() {
         let (tx, mut rx, worker) = detached(demo());
@@ -8862,9 +8906,15 @@ mod tests {
 
         let item = ids::HTUI_FEAT_3;
         match try_serve(&backend, &StoreRequest::RelayView { item }).await {
-            Ok(StoreReply::RelayView { item: asked, view }) => {
+            Ok(StoreReply::RelayView {
+                item: asked,
+                view,
+                live,
+            }) => {
                 assert_eq!(asked, item);
                 assert_eq!(*view, RelayView::default(), "offline the view is empty");
+                // MOD-43 M3 P9: offline nothing is read; the pane labels every live run unknown.
+                assert_eq!(live, LiveView::Offline, "offline the liveness is Offline");
             }
             other => panic!("an offline relay read is an empty view: {other:?}"),
         }
