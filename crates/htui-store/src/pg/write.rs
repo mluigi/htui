@@ -74,7 +74,8 @@ use htui_core::model::{
     new_env_preset_refusal,
 };
 use htui_core::model::{
-    EdgeId, GraphBody, GraphScope, PhasePart, PlanScope, Split, StepGraphEdge, SubgraphSource,
+    EdgeId, GraphBody, GraphScope, NodeBody, PhasePart, PlanScope, Split, StepGraphEdge,
+    SubgraphSource,
 };
 use htui_core::model::{
     EnvValue, McpServer, McpServerId, McpServerPatch, McpTransport, NewMcpServer,
@@ -150,7 +151,9 @@ use uuid::Uuid;
 
 use crate::error::map_sqlx;
 use crate::pg::PgStore;
-use crate::pg::read::{StepGraphRow, graph_body_on, graph_edges_on, phase_parts_on, phase_rows_on};
+use crate::pg::read::{
+    StepGraphRow, graph_body_on, graph_edges_on, phase_parts_on, phase_rows_on, step_graph_row_on,
+};
 use crate::pg::rows::{EnvPresetRow, KeyedBindingRow, McpServerRow, MemoryEntryRow, PersonaRow};
 use htui_core::model::{
     CAPTURE_KEY, MEMORY_RUN_WRITE_CAP, MemoryEvidence, MemoryRevalidation, MemorySource,
@@ -2681,9 +2684,10 @@ fn persona_insert_refused(err: sqlx::Error, new: &NewPersona) -> StoreError {
     }
 }
 
-/// MOD-26 D5, MOD-137 D7, MOD-141 M2 D2: a phase row's six foreign keys
+/// MOD-26 D5, MOD-137 D7, MOD-141 M2 D2, MOD-143 R1 F3: a phase row's seven foreign keys
 /// (`fk_step_graph_phase_persona`, the four divide columns' and the judge's; 0003 left the
-/// judge's unnamed: Postgres's own `<table>_<column>_fkey`) in `MemStore`'s sentence (every other
+/// judge's unnamed: Postgres's own `<table>_<column>_fkey`; and the subgraph graph's) in
+/// `MemStore`'s sentence (every other
 /// `23xxx` stays raw, `error.rs`);
 /// anything else through [`map_sqlx`]. Sound only because the writer decided the position and
 /// name clashes before the statement (blueprint §T2.2): the deferrable uniques are checked after
@@ -2691,7 +2695,7 @@ fn persona_insert_refused(err: sqlx::Error, new: &NewPersona) -> StoreError {
 /// for a row deleted after [`phase_reference_refusal`]'s pre-read; `update_phase`'s one column
 /// (`persona_id`) has no rival reference to order against.
 fn phase_fk_refused(err: sqlx::Error, phase: &StepGraphPhase) -> StoreError {
-    let refs: [(&str, &str, Option<Uuid>, &str); 6] = [
+    let refs: [(&str, &str, Option<Uuid>, &str); 7] = [
         (
             "fk_step_graph_phase_persona",
             "step_graph_phase.persona_id",
@@ -2727,6 +2731,12 @@ fn phase_fk_refused(err: sqlx::Error, phase: &StepGraphPhase) -> StoreError {
             "step_graph_phase.judge_agent_id",
             phase.judge_agent_id.map(AgentId::as_uuid),
             "agent",
+        ),
+        (
+            "fk_step_graph_phase_subgraph",
+            "step_graph_phase.subgraph_graph_id",
+            phase.subgraph_graph_id.map(StepGraphId::as_uuid),
+            "step_graph",
         ),
     ];
     if let sqlx::Error::Database(db) = &err
@@ -6738,7 +6748,9 @@ impl WriteStore for PgStore {
     /// `phase_reference_refusal`'s pre-read and worded
     /// `references_no_row("step_graph_phase.<column>", id, "persona" | "agent")` (MOD-26 D5); a
     /// row deleted after that read is the six FKs' `23503`, mapped to the same words by
-    /// `phase_fk_refused`.
+    /// `phase_fk_refused`; then (MOD-143 R1 F3) the subgraph reference, read by
+    /// `subgraph_ref_refusal_on` as `replace_graph` reads it, `FOR SHARE`; the seventh FK's
+    /// entry in `phase_fk_refused` is a backstop in the same words.
     async fn create_phase(&self, phase: &StepGraphPhase) -> Result<StepGraphPhase> {
         if let Some(refusal) = phase_name_refusal(&phase.name) {
             return Err(StoreError::Constraint(refusal));
@@ -6769,6 +6781,25 @@ impl WriteStore for PgStore {
         }
         if let Some(refusal) = phase_reference_refusal(&mut tx, phase).await? {
             return Err(StoreError::Constraint(refusal));
+        }
+        // MOD-143 R1 F3: `replace_graph`'s subgraph-reference rule on the one new node, after the
+        // agents as there; the bump holds the graph row, so its scope is the one written under.
+        if phase.subgraph_graph_id.is_some()
+            && let Some(graph) = step_graph_row_on(&mut *tx, phase.graph_id).await?
+        {
+            let scope = graph.scope;
+            let body = GraphBody {
+                graph,
+                nodes: vec![NodeBody {
+                    phase: phase.clone(),
+                    agents: Vec::new(),
+                    parts: Vec::new(),
+                }],
+                edges: Vec::new(),
+            };
+            if let Some(refusal) = Box::pin(subgraph_ref_refusal_on(&mut tx, scope, &body)).await? {
+                return Err(StoreError::Constraint(refusal));
+            }
         }
         // MOD-138 D7: the graph's shape under the bump's lock, then the edges follow the insert.
         let (before, before_edges) = Box::pin(graph_shape_on(&mut tx, phase.graph_id)).await?;

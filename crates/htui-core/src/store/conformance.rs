@@ -662,6 +662,8 @@ pub const CASES: &[&str] = &[
     "replace_graph_stores_a_subgraph_node",
     "replace_graph_refuses_a_bad_subgraph_node",
     "delete_workspace_refuses_a_graph_a_subgraph_node_holds",
+    // MOD-143 R1 F3: `create_phase` checks a subgraph reference as `replace_graph` does
+    "create_phase_refuses_a_bad_subgraph_reference",
     // MOD-143 T3: the store operations of the wait (S9, the T3 rows)
     "item_children_lists_the_live_parent_links",
     "child_runs_lists_a_parent_runs_children",
@@ -2150,6 +2152,9 @@ async fn run_case_inline<S: WriteStore>(name: &str, store: &S) {
                 store,
             )
             .await;
+        }
+        "create_phase_refuses_a_bad_subgraph_reference" => {
+            boxed(create_phase_refuses_a_bad_subgraph_reference, store).await;
         }
         "item_children_lists_the_live_parent_links" => {
             boxed(item_children_lists_the_live_parent_links, store).await;
@@ -54727,6 +54732,101 @@ async fn replace_graph_refuses_a_bad_subgraph_node<S: WriteStore>(store: &S) {
             .replace_graph(holder.id, held.graph.revision, reachable)
             .await
             .expect(CASE),
+    );
+}
+
+/// MOD-143 R1 F3: `create_phase` runs `replace_graph`'s subgraph-reference rule on the new row,
+/// in the same sentences and order: an unknown graph, an override graph, then a graph the parent's
+/// scope cannot reach (a project graph naming another project's, a workspace graph naming another
+/// workspace's). A refusal writes nothing; a reachable graph (the library's) is taken.
+async fn create_phase_refuses_a_bad_subgraph_reference<S: WriteStore>(store: &S) {
+    const CASE: &str = "create_phase_refuses_a_bad_subgraph_reference";
+    let (graph, _) = scratch_graph(CASE, store, "sg-new-parent", &["plan"]).await;
+    let before = body_now(CASE, store, graph).await;
+    let node = |parent: StepGraphId, position: i32, child: StepGraphId| {
+        let mut phase = new_phase(parent, position, "children");
+        phase.subgraph_graph_id = Some(child);
+        phase.subgraph_source = Some(crate::model::SubgraphSource::Children);
+        phase
+    };
+
+    let unknown = StepGraphId::new();
+    constraint_exactly(
+        CASE,
+        store.create_phase(&node(graph, 1, unknown)).await,
+        &references_no_row("step_graph_phase.subgraph_graph_id", unknown, "step_graph"),
+        "an unknown graph",
+    );
+    let clone = store
+        .create_step_graph(scoped_graph(
+            GraphScope::Project(ids::PROJECT_HTUI),
+            "sg-new-override",
+            true,
+        ))
+        .await
+        .expect(CASE);
+    constraint_exactly(
+        CASE,
+        store.create_phase(&node(graph, 1, clone.id)).await,
+        &subgraph_graph_is_override("children", clone.id),
+        "an override graph",
+    );
+    let elsewhere = store
+        .create_step_graph(scoped_graph(
+            GraphScope::Project(ids::PROJECT_AGY),
+            "sg-new-elsewhere",
+            false,
+        ))
+        .await
+        .expect(CASE);
+    constraint_exactly(
+        CASE,
+        store.create_phase(&node(graph, 1, elsewhere.id)).await,
+        &subgraph_graph_out_of_scope("children", elsewhere.id),
+        "another project's graph",
+    );
+    assert_eq!(
+        body_now(CASE, store, graph).await,
+        before,
+        "{CASE}: nothing was written"
+    );
+
+    let ours = linked_workspace(CASE, store, "sg-new-ours", ids::PROJECT_HTUI).await;
+    let theirs = linked_workspace(CASE, store, "sg-new-theirs", ids::PROJECT_HTUI).await;
+    let holder = store
+        .create_step_graph(scoped_graph(
+            GraphScope::Workspace(ours),
+            "sg-new-holder",
+            false,
+        ))
+        .await
+        .expect(CASE);
+    let target = store
+        .create_step_graph(scoped_graph(
+            GraphScope::Workspace(theirs),
+            "sg-new-target",
+            false,
+        ))
+        .await
+        .expect(CASE);
+    constraint_exactly(
+        CASE,
+        store.create_phase(&node(holder.id, 0, target.id)).await,
+        &subgraph_graph_out_of_scope("children", target.id),
+        "another workspace's graph",
+    );
+    let library = store
+        .create_step_graph(scoped_graph(GraphScope::Library, "sg-new-library", false))
+        .await
+        .expect(CASE);
+    let taken = store
+        .create_phase(&node(holder.id, 0, library.id))
+        .await
+        .expect(CASE);
+    assert_eq!(
+        taken.subgraph_graph_id,
+        Some(library.id),
+        "{CASE}: a library graph is in reach of a workspace graph"
     );
 }
 

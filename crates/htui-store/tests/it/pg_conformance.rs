@@ -100,15 +100,16 @@ use htui_store::testkit as common;
 /// and MOD-135 M1's five close-out cases (S1, S4, S5, S8) make it 432,
 /// and MOD-143 T1's three waiting-run and parent-link cases (S1, S3-S5) make it 435,
 /// and MOD-143 T2's three stored-subgraph-node cases (S6) make it 438,
-/// and MOD-143 T3's nine store operations of the wait (S9, the T3 rows) make it 447.
-const EXPECTED_CASES: usize = 447;
+/// and MOD-143 T3's nine store operations of the wait (S9, the T3 rows) make it 447,
+/// and MOD-143 R1's `create_phase` subgraph-reference case (F3) makes it 448.
+const EXPECTED_CASES: usize = 448;
 
 #[test]
 fn case_list_matches_mem_store() {
     assert_eq!(
         htui_core::store::conformance::CASES.len(),
         EXPECTED_CASES,
-        "every conformance case must run against PgStore too (447 since MOD-143 T3's nine store operations of the wait, 438 since MOD-143 T2's three stored-subgraph-node cases, 435 since MOD-143 T1's three waiting-run and parent-link cases, 432 since MOD-135 M1's five close-out cases, 427 since MOD-166 M2 R1a's two amend compare-and-set cases, 425 since MOD-166 M2 T2's eight re-validation cases, 417 since MOD-78's `lease_holds` \
+        "every conformance case must run against PgStore too (448 since MOD-143 R1's `create_phase` subgraph-reference case, 447 since MOD-143 T3's nine store operations of the wait, 438 since MOD-143 T2's three stored-subgraph-node cases, 435 since MOD-143 T1's three waiting-run and parent-link cases, 432 since MOD-135 M1's five close-out cases, 427 since MOD-166 M2 R1a's two amend compare-and-set cases, 425 since MOD-166 M2 T2's eight re-validation cases, 417 since MOD-78's `lease_holds` \
          case, MOD-10 M4's secret-column case, MOD-12 M2's five queue-setting cases and \
          MOD-125 M1's run-workspace and four stop-verb and four claim-gate cases and its \
          settlement and deleted-workspace cases, MOD-137's eighteen graph v2 cases and its \

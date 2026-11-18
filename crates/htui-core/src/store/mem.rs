@@ -4786,6 +4786,23 @@ impl State {
                 )));
             }
         }
+        // MOD-143 R1 F3: `replace_graph`'s subgraph-reference rule, after the agents as there.
+        if phase.subgraph_graph_id.is_some()
+            && let Some(graph) = self.graphs.get(&phase.graph_id)
+        {
+            let body = GraphBody {
+                graph: graph.clone(),
+                nodes: vec![NodeBody {
+                    phase: phase.clone(),
+                    agents: Vec::new(),
+                    parts: Vec::new(),
+                }],
+                edges: Vec::new(),
+            };
+            if let Some(refusal) = self.subgraph_ref_refusal(graph.scope, &body) {
+                return Err(StoreError::Constraint(refusal));
+            }
+        }
         let before = self.phase_rows(phase.graph_id);
         let before_edges = self.graph_edge_rows(phase.graph_id);
         let mut row = phase.clone();

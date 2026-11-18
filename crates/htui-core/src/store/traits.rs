@@ -1133,7 +1133,12 @@ pub trait WriteStore: ReadStore {
     /// any phase holds ([`already_exists`]); then `persona_id`,
     /// `planner_persona_id`, `integrate_persona_id`, `planner_agent_id`, `integrate_agent_id`,
     /// `judge_agent_id` naming no row, in that order and worded
-    /// `references_no_row("step_graph_phase.<column>", id, "persona" | "agent")` (MOD-26 D5).
+    /// `references_no_row("step_graph_phase.<column>", id, "persona" | "agent")` (MOD-26 D5);
+    /// then (MOD-143 R1 F3) a `subgraph_graph_id` refused as
+    /// [`replace_graph`](Self::replace_graph) refuses it, in the same sentences: a graph that
+    /// names no row (`references_no_row("step_graph_phase.subgraph_graph_id", id, "step_graph")`),
+    /// an override graph ([`subgraph_graph_is_override`]), then a graph the phase's graph's scope
+    /// cannot reach ([`subgraph_graph_out_of_scope`]).
     async fn create_phase(&self, phase: &StepGraphPhase) -> Result<StepGraphPhase>;
 
     /// Inserts `agents` as `phase`'s candidate rows, all or nothing; an empty slice writes nothing
