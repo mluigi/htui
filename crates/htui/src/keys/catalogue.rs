@@ -988,6 +988,16 @@ pub enum Act {
     KindsEditor,
     /// `backlog.item.reject_draft`: reject the draft the item form is open on (MOD-112 M5 D12).
     DraftReject,
+    /// `settings.memory.detail`: open why the selected memory entry is here (MOD-166 M3 D9).
+    MemoryDetail,
+    /// `settings.memory.reconfirm`: re-confirm the selected memory entry (MOD-166 M3 D4).
+    MemoryReconfirm,
+    /// `settings.memory.trust`: mark the selected memory entry trusted, or untrusted (MOD-166 M3
+    /// D4).
+    MemoryTrust,
+    /// `settings.memory.pin`: edit a person's entry's pin paths and requirement keys (MOD-166 M3
+    /// D10).
+    MemoryFacts,
 }
 
 impl Act {
@@ -1643,6 +1653,35 @@ pub static CATALOGUE: &[ActionSpec] = &[
         "clash_replace",
         &["r"],
         "replace it",
+    ),
+    // MOD-166 M3 D7: the entry's detail, re-confirm, trust mark, and pin and keys form.
+    row(
+        Act::MemoryDetail,
+        SettingsMemory,
+        "detail",
+        &["enter"],
+        "why is this here",
+    ),
+    row(
+        Act::MemoryReconfirm,
+        SettingsMemory,
+        "reconfirm",
+        &["c"],
+        "re-confirm",
+    ),
+    row(
+        Act::MemoryTrust,
+        SettingsMemory,
+        "trust",
+        &["t"],
+        "trust/untrust",
+    ),
+    row(
+        Act::MemoryFacts,
+        SettingsMemory,
+        "pin",
+        &["p"],
+        "pin and keys",
     ),
     // [settings.documents]: the Hierarchy owner documents pane's own acts (MOD-147 M3 D9); its
     // new and back are the common ones, as the memory pane's are.
@@ -3220,6 +3259,10 @@ mod tests {
         Act::BoxesCancel,
         Act::RunsStartOn,
         Act::DraftReject,
+        Act::MemoryDetail,
+        Act::MemoryReconfirm,
+        Act::MemoryTrust,
+        Act::MemoryFacts,
     ];
 
     /// `act`'s index in [`ALL`]. No wildcard arm: a new variant fails to compile here until it is
@@ -3489,6 +3532,10 @@ mod tests {
             Act::BoxesCancel => 260,
             Act::RunsStartOn => 261,
             Act::DraftReject => 262,
+            Act::MemoryDetail => 263,
+            Act::MemoryReconfirm => 264,
+            Act::MemoryTrust => 265,
+            Act::MemoryFacts => 266,
         }
     }
 
@@ -3535,7 +3582,8 @@ mod tests {
         // MOD-179 M2: `settings.boxes.tools`, `install` and `cancel`, 261.
         // MOD-43 M1 P11: `backlog.runs.start_run_on`, 262.
         // MOD-112 M5 D12: `backlog.item.reject_draft`, 263.
-        assert_eq!(CATALOGUE.len(), 263);
+        // MOD-166 M3 D7: `settings.memory.detail`, `reconfirm`, `trust` and `pin`, 267.
+        assert_eq!(CATALOGUE.len(), 267);
         let acts: HashSet<Act> = CATALOGUE.iter().map(|row| row.act).collect();
         assert_eq!(acts.len(), CATALOGUE.len(), "an act has two rows");
         for row in CATALOGUE {

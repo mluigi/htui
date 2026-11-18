@@ -168,6 +168,10 @@ body          = ["b"]              # edit body
 all           = ["a"]              # all states
 clash_edit    = ["e"]              # edit it
 clash_replace = ["r"]              # replace it
+detail        = ["enter"]          # why is this here
+reconfirm     = ["c"]              # re-confirm
+trust         = ["t"]              # trust/untrust
+pin           = ["p"]              # pin and keys
 next_field    = ["tab", "down"]    # next field
 prev_field    = ["backtab", "up"]  # previous field
 

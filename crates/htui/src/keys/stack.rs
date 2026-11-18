@@ -411,6 +411,9 @@ pub static DECLARED: &[(&str, Stack<'static>)] = &[
     ("in the Boxes install question", views::BOXES_CONSENT),
     // MOD-43 M1 P11: Backlog > Runs' run-on picker, appended likewise.
     ("in the run-on picker", views::RUNS_PICK),
+    // MOD-166 M3 D7: the memory pane's entry detail and its pin and keys form, appended likewise.
+    ("in the Memory entry detail", views::MEMORY_DETAIL),
+    ("in the Memory pin and keys form", views::MEMORY_FACTS),
 ];
 
 impl Keys {
@@ -512,8 +515,17 @@ mod tests {
         // MOD-127 M3 T10: the Commands view's three, 111; M3 T11: the Env presets view's, 114.
         // MOD-179 M2: the Boxes code tools list and its install question, 116.
         // MOD-43 M1 P11: the run-on picker, 117.
-        assert_eq!(DECLARED.len(), 117);
+        // MOD-166 M3 D7: the memory entry detail and its pin and keys form, 119.
+        assert_eq!(DECLARED.len(), 119);
         assert_eq!(DECLARED[116], ("in the run-on picker", views::RUNS_PICK));
+        assert_eq!(
+            DECLARED[117],
+            ("in the Memory entry detail", views::MEMORY_DETAIL)
+        );
+        assert_eq!(
+            DECLARED[118],
+            ("in the Memory pin and keys form", views::MEMORY_FACTS)
+        );
         assert_eq!(
             DECLARED[101],
             ("in the activity panel", views::ACTIVITY_BROWSE)
