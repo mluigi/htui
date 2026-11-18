@@ -330,6 +330,7 @@ async fn an_applied_mint_closes_the_form_clears_the_filter_and_reveals_it() {
             id: minted,
             key: "ANA-3".to_owned(),
             focus: None,
+            close_out: false,
         })
     );
     let actions = bench.actions();

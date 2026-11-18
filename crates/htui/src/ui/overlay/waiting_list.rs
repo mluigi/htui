@@ -1,7 +1,8 @@
 //! The waiting-on-you list (MOD-69 plan D6, D7; `R-TUI-11`): every row of the shell's last
 //! `Waiting` reply, read straight from `ctx.top_bar.waiting`, so the list holds nothing but its
 //! cursor and refreshes on every tick with no request of its own. `Enter` reveals the row's step;
-//! the Runs pane stays the one place that answers (PRD scope).
+//! a `close-out` row opens its checklist (MOD-135 M2 D7). The Runs pane stays the one place that
+//! answers (PRD scope).
 //!
 //! Drawn on the MOD-115 kit: [`Modal`] is the frame, `kit::list` the rows (the `▌` gutter and the
 //! selection band mark the cursor), `kit::empty` the empty state, and the key hint sits on the
@@ -125,7 +126,8 @@ impl WaitingList {
     }
 
     /// `Enter`: close, then reveal the selected row's step, both applied by the same drain (the
-    /// `ConceptsSearch` order). Nothing on an empty list. A workspace's own item (MOD-147 D10: its
+    /// `ConceptsSearch` order); a `close-out` row has no step and reveals its item's close-out
+    /// checklist instead (MOD-135 M2 D7). Nothing on an empty list. A workspace's own item (MOD-147 D10: its
     /// project is the scope row, which the asked scope never holds) reveals like any other row
     /// (M3 D6): the reveal resolves by id, and the Backlog's `Items` read covers the scope row.
     fn enter(&self, rows: &[WaitingRow], ctx: &Ctx<'_>) {
@@ -133,12 +135,20 @@ impl WaitingList {
             return;
         };
         ctx.emit(Action::Overlay(OverlayAction::Close));
-        ctx.emit(Action::Reveal(RevealTarget::Step {
-            item: row.item,
-            key: row.item_key.clone(),
-            run: row.run,
-            step: row.step,
-        }));
+        let target = if row.reason == WaitingReason::CloseOut {
+            RevealTarget::CloseOut {
+                item: row.item,
+                key: row.item_key.clone(),
+            }
+        } else {
+            RevealTarget::Step {
+                item: row.item,
+                key: row.item_key.clone(),
+                run: row.run,
+                step: row.step,
+            }
+        };
+        ctx.emit(Action::Reveal(target));
     }
 
     /// The note lines under the list: the reading line before the first reply, and the offline
@@ -931,6 +941,41 @@ mod tests {
         let mut list = WaitingList::new();
         assert_eq!(bench.code(&mut list, KeyCode::Enter), Handled::Consumed);
         assert_closes_then_reveals(&bench.emit.take(), &ws);
+    }
+
+    /// MOD-135 M2 D7: a `close-out` row has no step to reveal; `Enter` closes the list and opens
+    /// the item's close-out checklist instead.
+    #[test]
+    fn enter_on_a_close_out_row_reveals_its_close_out() {
+        let close_out = WaitingRow {
+            run: None,
+            step: None,
+            step_label: String::new(),
+            reason: WaitingReason::CloseOut,
+            text: "work finished: close it out".to_owned(),
+            ..gate("ANA-1", ids::HTUI_ANA_1)
+        };
+        let rows = vec![close_out, gate("ANA-2", ids::HTUI_ANA_2)];
+        let bench = Bench::over(Some(view(rows.clone())));
+        let mut list = WaitingList::new();
+        assert_eq!(bench.code(&mut list, KeyCode::Enter), Handled::Consumed);
+        match bench.emit.take().as_slice() {
+            [
+                Action::Overlay(OverlayAction::Close),
+                Action::Reveal(target),
+            ] => assert_eq!(
+                *target,
+                RevealTarget::CloseOut {
+                    item: ids::HTUI_ANA_1,
+                    key: "ANA-1".to_owned(),
+                }
+            ),
+            other => panic!("expected Close then Reveal: {other:?}"),
+        }
+        // Every other reason still reveals its step.
+        bench.code(&mut list, KeyCode::Down);
+        bench.code(&mut list, KeyCode::Enter);
+        assert_closes_then_reveals(&bench.emit.take(), &rows[1]);
     }
 
     /// MOD-147 D11: the key column draws each row's display key, widened to the longest.

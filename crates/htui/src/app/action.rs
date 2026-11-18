@@ -184,6 +184,13 @@ pub enum RevealTarget {
         /// The step, when the row has one.
         step: Option<StepId>,
     },
+    /// MOD-135 M2 D7: an item, opened on its Runs sub-tab with its close-out checklist.
+    CloseOut {
+        /// The item.
+        item: ItemId,
+        /// Its key, for the miss sentence (blueprint D248).
+        key: String,
+    },
     /// A requirement.
     Requirement {
         /// The requirement.
@@ -198,7 +205,7 @@ impl RevealTarget {
     #[must_use]
     pub const fn kind(&self) -> RevealKind {
         match self {
-            Self::Item { .. } | Self::Step { .. } => RevealKind::Item,
+            Self::Item { .. } | Self::Step { .. } | Self::CloseOut { .. } => RevealKind::Item,
             Self::Requirement { .. } => RevealKind::Requirement,
         }
     }
@@ -207,7 +214,10 @@ impl RevealTarget {
     #[must_use]
     pub fn key(&self) -> &str {
         match self {
-            Self::Item { key, .. } | Self::Step { key, .. } | Self::Requirement { key, .. } => key,
+            Self::Item { key, .. }
+            | Self::Step { key, .. }
+            | Self::CloseOut { key, .. }
+            | Self::Requirement { key, .. } => key,
         }
     }
 }
@@ -259,5 +269,17 @@ mod tests {
         };
         assert_eq!(reopen.kind(), RevealKind::Item);
         assert_eq!(reopen.key(), "FEAT-2");
+    }
+
+    /// MOD-135 M2 D7: a close-out reveal is routed to the Backlog, as an item's is, and its miss
+    /// sentence names the item's key.
+    #[test]
+    fn a_close_out_target_routes_as_an_item_and_keeps_its_key() {
+        let target = RevealTarget::CloseOut {
+            item: ItemId::new(),
+            key: "ANA-1".to_owned(),
+        };
+        assert_eq!(target.kind(), RevealKind::Item);
+        assert_eq!(target.key(), "ANA-1");
     }
 }

@@ -222,6 +222,7 @@ async fn revealing_a_step_of_an_unloaded_item_carries_the_focus_to_the_items_rep
             id: ids::HTUI_FEAT_1,
             key: "FEAT-1".to_owned(),
             focus: Some((Some(ids::RUN_1), Some(ids::STEP_REVIEW))),
+            close_out: false,
         })
     );
     let actions = bench.actions();

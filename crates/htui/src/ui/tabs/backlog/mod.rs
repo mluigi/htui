@@ -133,7 +133,8 @@ enum QueueIntent {
 }
 
 /// A reveal waiting for the next `Items` reply (MOD-64 D235), with the key its miss is reported by
-/// and, for `RevealTarget::Step`, the run and step the Runs pane is to focus (MOD-69 plan D8).
+/// and, for `RevealTarget::Step`, the run and step the Runs pane is to focus (MOD-69 plan D8), or,
+/// for `RevealTarget::CloseOut`, the close-out the Runs pane is to open (MOD-135 M2 D7).
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct PendingReveal {
     /// The item to select.
@@ -142,6 +143,8 @@ struct PendingReveal {
     key: String,
     /// The Runs pane's focus; `None` for an item reveal.
     focus: Option<(Option<RunId>, Option<StepId>)>,
+    /// Whether the Runs pane opens the item's close-out checklist.
+    close_out: bool,
 }
 
 /// The Backlog screen.
@@ -582,7 +585,13 @@ impl Tab for BacklogTab {
                 list::group_projects(scope_row, members).any(|scoped| scoped.project_id == *project)
             });
             // MOD-64 D251: a reveal of an item that was not loaded is decided by this list.
-            if let Some(PendingReveal { id, key, focus }) = self.pending_reveal.take() {
+            if let Some(PendingReveal {
+                id,
+                key,
+                focus,
+                close_out,
+            }) = self.pending_reveal.take()
+            {
                 match self.items.iter().find(|item| item.id == id) {
                     Some(item) => {
                         let project = item.project_id;
@@ -592,6 +601,10 @@ impl Tab for BacklogTab {
                         // eat the focus.
                         if let Some((run, step)) = focus {
                             self.focus_runs(id, run, step, was_selected, ctx);
+                        }
+                        // MOD-135 M2 D7: likewise after the item change, on a pane in `Browse`.
+                        if close_out {
+                            self.open_close_out(ctx);
                         }
                     }
                     None => ctx.emit(Action::Error(not_in_this_backlog(&key))),
@@ -807,8 +820,10 @@ impl Tab for BacklogTab {
                 run,
                 step,
             } => (*item, key, Some((*run, *step))),
+            RevealTarget::CloseOut { item, key } => (*item, key, None),
             RevealTarget::Requirement { .. } => return false,
         };
+        let close_out = matches!(target, RevealTarget::CloseOut { .. });
         // A half-typed note or reject reason would be lost by the move (`go` resets the sub-tabs),
         // and so would a half-edited filter or a half-typed item.
         if self.form.is_some() || self.item_form.is_some() || self.detail.captures_input() {
@@ -826,6 +841,10 @@ impl Tab for BacklogTab {
                 if let Some((run, step)) = focus {
                     self.focus_runs(id, run, step, was_selected, ctx);
                 }
+                // MOD-135 M2 D7: likewise after the item change, on a pane in `Browse`.
+                if close_out {
+                    self.open_close_out(ctx);
+                }
             }
             // Not loaded, or not in the rows read so far: re-read and decide on arrival (D251).
             // MOD-13 D4: the re-read is unfiltered. The tab cannot tell "hidden by the filter"
@@ -837,6 +856,7 @@ impl Tab for BacklogTab {
                     id,
                     key: key.clone(),
                     focus,
+                    close_out,
                 });
                 ctx.request(self.filter.to_request(ctx.scope));
             }
