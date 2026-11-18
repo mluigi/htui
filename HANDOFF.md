@@ -23,6 +23,13 @@ key closes, re-confirms and mints the accepted follow-ups in one transaction (`D
 PgStore's `accept_draft` now locks the proposing item before minting (a sibling-draft deadlock). No migration. Owed on
 the host: `scripts/hr collect MOD-135`, the merged-tree Postgres gate. MOD-136 and MOD-154 are no longer blocked.
 
+**Current status (2026-11-18):** **MOD-166 is done** (`docs/decisions/mod/mod-166.md`; M1 and M2 merged on main, M3
+on `hr/MOD-166`, to collect): project memory checks itself. A sweep flags entries whose pinned paths or stamped
+requirements moved, or whose prompts mostly failed. Those entries are held back from prompts, re-validated by the
+light model at the next run's end, and auto-retired after 14 days if unresolved. Settings > Hierarchy > Memory shows
+why each entry is there. A person can re-confirm (`c`), trust (`t`) and pin paths and keys on their own entries (`p`).
+No new migration in M3. Owed on the host: `scripts/hr collect MOD-166` and the merged-tree Postgres gate.
+
 **Current status (2026-11-18):** **MOD-112 is done** (`docs/decisions/mod/mod-112.md`; all five milestones on
 `hr/MOD-112`, to collect): agents read past their prompt across their workspace reach (`item_query`, `item_read`,
 `document_read`, `requirement_query`, `requirement_read`, `transcript_read`; writes stay run-scoped; every answer
@@ -88,7 +95,6 @@ items it follows are done.
 
 **Wave 1 (together)**
 
-- MOD-166: opus
 - MOD-143: opus
 - MOD-44: opus
 - MOD-117: sonnet
@@ -98,6 +104,8 @@ items it follows are done.
 - MOD-167: opus
 - MOD-136: opus
 - MOD-154: sonnet
+- MOD-162: opus
+- MOD-47: opus
 
 **Wave 2**
 
@@ -480,64 +488,6 @@ items it follows are done.
   retry detail run records store today (not verified in ANA-38) and report before building. MOD-164 is done
   (`docs/decisions/mod/mod-164.md`): its trigger is `capture_trigger` (`htui-core/src/capture.rs`), failures
   and retries only; measured wins are this item's. "Must" (`R-ENT-13`, 2026-10-20).
-- [ ] **MOD-166 - Memory freshness sweep, pins and re-validation** (from ANA-38, `docs/ANA-38.md` §7.2 P4).
-  `R-ENT-13`, `R-ENT-15`, `R-ID-6`. A version-stamp suspect flag on cited rows (the `makes_suspect` /
-  `reconfirm` pattern); an optional pin (repo, commit, cited paths or symbols, never lines) from the
-  writing step's `after_hash`, git projects only, checked by a sweep arm and never inside prompt assembly;
-  a suspect entry held back from prompts, then an automatic re-validation turn that re-confirms (new stamp),
-  amends (new superseding version) or retires; auto-retire of an unresolved suspect entry after a
-  configurable period (starting default 14 days); pin-as-trusted (exempt from auto-retire and usage
-  demotion, still held back when suspect); a "why is this here" view. The re-validation turn can reuse MOD-164's
-  capture step and write path (done, `docs/decisions/mod/mod-164.md`; usage counters `shown_*` on
-  `memory_entry`). "Must" (`R-ENT-13`, 2026-10-20).
-  **Phase 1 landed (hr/MOD-166, 2026-11-18):** M1, freshness facts and sweep
-  (PRD `.claude/prds/mod-166-memory-freshness.prd.md`, plan `.claude/plans/mod-166-m1-freshness.plan.md`).
-  - **Schema:** migration `0046_memory_freshness` adds to `memory_entry`:
-    - the trusted and `person_touched` flags;
-    - the suspicion (reason `pin` / `requirement` / `usage`, and since when);
-    - a path pin (repo, commit, up to 5 paths, the writing box);
-    - requirement stamps;
-    - a demotion baseline, backfilled to the counters at deploy.
-    A sweep-written revision has no author.
-  - **Capture:** the turn may name paths and requirement keys. Code keeps the paths that exist at the run's
-    newest commit, pinning the repo that keeps the most of them, and the keys the item cites; stamps come
-    from rows.
-  - **Freshness:** a pure judge (`htui-core/src/freshness.rs`), and an hourly arm of the worker runtime's
-    `sweep_once` (`htui-orch/src/freshness.rs`). The arm flags stale pins (three-dot diff against the
-    local default branch; a missing commit counts only on the pin's box), moved requirements, and demoted
-    usage (at least 5 shown, at least 60% failed since the baseline).
-  - **Auto-retire:** unresolved run entries retire after `memory_suspect_retire_days` (default 14, app and
-    project rungs). Entries a person wrote, touched or trusted never do.
-  - **Fixed MOD-164 hazard:** the person-held test was `version > 1`; it now reads `person_touched`.
-  - **Store verbs:** `flag_memory_suspect`, `auto_retire_memory`, `reconfirm_memory_entry` (the person's
-    form; M2 needs a model variant that leaves `person_touched`) and `set_memory_trusted`.
-  - **Commits:** `0fce5705`..`18545d9d`. Reviewed by `rust-reviewer` (two areas, one High), then fix round
-    F1/F2.
-  - **Owed on the host:** the merged-tree Postgres gate, and
-    `cache::the_spawned_refresher_passes_and_follows_the_scope`, red in both sandbox gates (known load
-    flake, no `cache/` change).
-  - **Deferred low:** the tie half of `a_capture_pins_the_repo_that_keeps_the_most_paths` does not tell
-    primary-first from id order.
-  **Phase 2 landed (hr/MOD-166, 2026-11-18):** M2, the re-validation turn
-  (plan `.claude/plans/mod-166-m2-revalidation.plan.md`).
-  - **Schema:** migration `0051_memory_revalidation` widens `chk_run_step_stage` to -5..-1 with a fifth stage key
-    `revalidate` and adds `memory_entry.suspect_note`. Revisions `revalidated`, `revalidation_retired` and
-    `revalidation_declined` carry no author.
-  - **Turn:** after capture, under the same `memory_capture` switch, a `revalidate` stage row runs the frozen light model
-    over up to 5 suspect entries, oldest first. Entries with a note are skipped. The evidence pack is htui-built: the
-    pinned paths' diff (`Isolator::pin_view`), the stamped and current requirement text, and the usage counters.
-  - **Answers:** re-confirm, amend (through `write_run_memory`, compare-and-set by `NewRunMemory.supersedes`) or retire,
-    through `revalidate_memory_entry` (fenced, compare-and-set).
-    - A person's, person-touched or trusted entry may only be re-confirmed. Any other answer is recorded as a note.
-    - An unanswered or too-large entry also gets a note, so it is not offered again until a person revises it.
-    - The pin moves only when the model saw the whole diff and every pinned path is at the head.
-  - **Commits:** `ca166acb`..`ec443c3d`. Reviewed by `rust-reviewer` in two areas (3 Medium, 6 Low), then fix round
-    R1a/R1b. Gate: 10,214/10,216, with the known `cache::the_spawned_refresher_passes_and_follows_the_scope` flake.
-    The R1b count pin was fixed after the gate.
-  - **Owed on the host:** the merged-tree Postgres gate, and nothing of the renumber (done at merge: main took `0050`, this is `0051`).
-  - **Deferred low:** R1b's two amend-window engine cases would also pass on the pre-fix code. The compare-and-set is
-    pinned by R1a's store conformance cases.
-  - **Next:** M3 (Memory pane visibility: "why is this here", the suspect note, person re-confirm, trust, pins).
 - [ ] **MOD-167 - Memory in Qdrant: point type and near-duplicate candidates** (from ANA-38,
   `docs/ANA-38.md` §7.2 P5; reconciled with ANA-37 on 2026-10-20). `R-STO-8`, `R-ENT-13`, `R-NF-2`. A
   memory point type (active entries; scope, kind and state in the payload; rebuilt when `version`
@@ -561,8 +511,8 @@ items it follows are done.
   not bounded by the active workspace); the per-level promotion switch. Global entries are indexed in
   the global collection (MOD-159, MOD-167), never copied into a workspace's, and reach agents' search
   beside the workspace's (`R-MCP-1`, `R-MCP-2`, amended 2026-10-20). Build after MOD-169's first read on
-  MOD-163..167. Blocked on MOD-166 (MOD-164 done; the scope row pattern is MOD-147's, done,
-  `docs/decisions/mod/mod-147.md`). "Must" (`R-ENT-13`,
+  MOD-163..167. Not blocked: MOD-166 is done (`docs/decisions/mod/mod-166.md`), MOD-164 done; the scope row pattern is MOD-147's,
+  done, `docs/decisions/mod/mod-147.md`. "Must" (`R-ENT-13`,
   2026-10-20); built after that first read.
 - [ ] **MOD-169 - Memory measurement on real htui steps** (from ANA-38, `docs/ANA-38.md` §7.2 P7).
   `R-ENT-13`, `R-STO-8`. Before/after on real steps, recall of known gotchas, harm from wrong or stale
@@ -1224,6 +1174,6 @@ items it follows are done.
 | Area    | Open                                                                                     |
 |---------|-------------------------------------------------------------------------------------------|
 | ANA-N   | 4 (ANA-25 learned weights, ANA-31 agy isolation, ANA-32 warm-start measurement, ANA-41 project workflows) |
-| MOD-N   | 70 (MOD-16 Windows verification, MOD-27 consult-mode spawn_subagent, MOD-75 agent question tool, MOD-44 container env, MOD-131 driven targets, MOD-134 forge adapter and credentials, MOD-136 coordinator turns, MOD-145 folder repos and repo-less runs, MOD-148 per-type seeds, MOD-151 tool guidance, MOD-153 test results and presets, MOD-154 status requests, MOD-155 pending links and citations, MOD-156 document_patch, MOD-157 attachment tools, MOD-161 related items at draft time, MOD-162 retrieval benchmark, MOD-165 lesson detector, MOD-166 memory freshness, MOD-167 memory in Qdrant, MOD-168 global memory scope, MOD-169 memory measurement, MOD-46 NOTIFY streaming, MOD-47 control plane, MOD-48 config manager, MOD-88 item-graph flow mode, MOD-94 permission answers outside the TUI, MOD-98 summary phase, MOD-99 error-reporting endpoint, MOD-100 retention sweep, MOD-101 step exit code, MOD-102 workspace prompt scope, MOD-103 chat per session, MOD-104 identity bootstrap, MOD-105 claude login and install, MOD-106 primary repo, MOD-107 priority and labels, MOD-108 boxes and repos, MOD-109 settings surfaces, MOD-110 agents and quota, MOD-111 run control, MOD-113 prompt library, MOD-114 TUI notifications/coverage/attachments/editor, MOD-117 workspace components, MOD-118 requirements in Workspaces, MOD-119 Backlog redesign, MOD-120 graphs redesign, MOD-121 Chat groups and htui agent, MOD-123 Settings redesign, MOD-124 Toolbox and workflow editor, MOD-126 light model, MOD-128 bundles, MOD-129 hooks/sub-agents/mods run resources, MOD-140 planner tools and run-time changes, MOD-142 runs pane for divided runs, MOD-143 subgraph nodes, MOD-171 per-graph run bounds, MOD-172 part keys with / or @, MOD-173 new key defaults give way, MOD-174 graph editor polish, MOD-175 Qdrant admin deadline, MOD-176 worktree resume without reflogs, MOD-177 coding-session admission, MOD-178 agent-row deny set, MOD-180 command-backed excerpt provider, MOD-8 import; deferred MOD-36 weighted assignment, MOD-3 diff, MOD-5 tracker, MOD-182 worker-box checkouts) |
+| MOD-N   | 69 (MOD-16 Windows verification, MOD-27 consult-mode spawn_subagent, MOD-75 agent question tool, MOD-44 container env, MOD-131 driven targets, MOD-134 forge adapter and credentials, MOD-136 coordinator turns, MOD-145 folder repos and repo-less runs, MOD-148 per-type seeds, MOD-151 tool guidance, MOD-153 test results and presets, MOD-154 status requests, MOD-155 pending links and citations, MOD-156 document_patch, MOD-157 attachment tools, MOD-161 related items at draft time, MOD-162 retrieval benchmark, MOD-165 lesson detector, MOD-167 memory in Qdrant, MOD-168 global memory scope, MOD-169 memory measurement, MOD-46 NOTIFY streaming, MOD-47 control plane, MOD-48 config manager, MOD-88 item-graph flow mode, MOD-94 permission answers outside the TUI, MOD-98 summary phase, MOD-99 error-reporting endpoint, MOD-100 retention sweep, MOD-101 step exit code, MOD-102 workspace prompt scope, MOD-103 chat per session, MOD-104 identity bootstrap, MOD-105 claude login and install, MOD-106 primary repo, MOD-107 priority and labels, MOD-108 boxes and repos, MOD-109 settings surfaces, MOD-110 agents and quota, MOD-111 run control, MOD-113 prompt library, MOD-114 TUI notifications/coverage/attachments/editor, MOD-117 workspace components, MOD-118 requirements in Workspaces, MOD-119 Backlog redesign, MOD-120 graphs redesign, MOD-121 Chat groups and htui agent, MOD-123 Settings redesign, MOD-124 Toolbox and workflow editor, MOD-126 light model, MOD-128 bundles, MOD-129 hooks/sub-agents/mods run resources, MOD-140 planner tools and run-time changes, MOD-142 runs pane for divided runs, MOD-143 subgraph nodes, MOD-171 per-graph run bounds, MOD-172 part keys with / or @, MOD-173 new key defaults give way, MOD-174 graph editor polish, MOD-175 Qdrant admin deadline, MOD-176 worktree resume without reflogs, MOD-177 coding-session admission, MOD-178 agent-row deny set, MOD-180 command-backed excerpt provider, MOD-8 import; deferred MOD-36 weighted assignment, MOD-3 diff, MOD-5 tracker, MOD-182 worker-box checkouts) |
 | CLEAN-N | 0 |
 | TOOL-N  | 3 (TOOL-12 sandbox settings hardening, TOOL-13 requirement-citation check, TOOL-18 dev Postgres crash) |

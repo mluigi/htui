@@ -101,6 +101,9 @@ use crate::model::{
 use crate::model::{IntegrateMode, IntegrateSnapshot, Integration, IntegrationState, LandOutcome};
 use crate::model::{ItemState, latest_graph_run, latest_live_graph_run};
 use crate::model::{LogShipLevel, NewWorkerLog, WorkerLogLine};
+use crate::model::{
+    MEMORY_SHOWINGS_MAX, MEMORY_SHOWINGS_SCAN_RUNS, MemoryFacts, MemoryPinChange, MemoryShowing,
+};
 use crate::model::{MemoryPin, MemoryReconfirm, MemorySuspicion, RequirementStamp, SuspectReason};
 use crate::model::{NewOwnerDocument, NewRunPlan, OwnerDocument, PlanStatus, RunPlan, StepRole};
 use crate::model::{PlanAdmission, PlanToAdmit};
@@ -148,11 +151,12 @@ use crate::store::traits::{
 };
 use crate::store::traits::{
     MEMORY_ENTRY_HAS_NO_PIN, MEMORY_ENTRY_NOT_ACTIVE, MEMORY_ENTRY_NOT_SUSPECT,
-    MEMORY_ENTRY_TRUSTED, MEMORY_EVIDENCE_OUTSIDE_THE_RUN, MEMORY_NEEDS_A_CAPTURE_STEP,
-    MEMORY_NEEDS_A_REVALIDATE_STEP, MEMORY_NOT_AUTO_RETIRABLE, MEMORY_NOT_MODEL_RETIRABLE,
-    MEMORY_PIN_OUTSIDE_THE_PROJECT, MEMORY_PIN_REFUSED, MEMORY_SUPERSEDE_MOVED,
-    memory_auto_retirable, memory_model_retirable, memory_pin_commit, memory_pin_is_well_formed,
-    run_memory_carried_stamps, run_memory_held_by_a_person, run_memory_stamps,
+    MEMORY_ENTRY_TRUSTED, MEMORY_EVIDENCE_OUTSIDE_THE_RUN, MEMORY_FACTS_PERSON_ONLY,
+    MEMORY_NEEDS_A_CAPTURE_STEP, MEMORY_NEEDS_A_REVALIDATE_STEP, MEMORY_NOT_AUTO_RETIRABLE,
+    MEMORY_NOT_MODEL_RETIRABLE, MEMORY_PIN_OUTSIDE_THE_PROJECT, MEMORY_PIN_REFUSED,
+    MEMORY_SUPERSEDE_MOVED, memory_auto_retirable, memory_fact_keys, memory_model_retirable,
+    memory_pin_commit, memory_pin_is_well_formed, memory_stamp_unknown, run_memory_carried_stamps,
+    run_memory_held_by_a_person, run_memory_stamps,
 };
 use crate::store::traits::{
     box_bound_to_other_target, box_hostname_is_blank, box_not_a_child_of, box_target_refused,
@@ -11350,8 +11354,12 @@ struct MemoryEdit {
     suspect_note: Option<String>,
     /// MOD-166 D4: the pin's new commit and box, if any; the entry must be pinned.
     pin_commit: Option<(String, Option<BoxId>)>,
+    /// MOD-166 M3 D3: the pin that replaces the entry's (`Some(None)` clears it), if any.
+    set_pin: Option<Option<MemoryPin>>,
     /// MOD-166 D4: whether the requirement stamps are re-stamped from the rows (a re-confirm).
     restamp_requirements: bool,
+    /// MOD-166 M3 D3: the stamps that replace the entry's, if any.
+    set_stamps: Option<Vec<RequirementStamp>>,
     /// MOD-166 D4, D5: whether the usage baseline is set to the counters (an amend and a
     /// re-confirm: the text changed, or a person vouched for it).
     rebaseline: bool,
@@ -11434,7 +11442,9 @@ impl MemoryEdit {
             trusted: None,
             suspect_note: None,
             pin_commit: None,
+            set_pin: None,
             restamp_requirements: false,
+            set_stamps: None,
             rebaseline: false,
             gate: MemoryGate::Live,
             author_id: None,
@@ -11550,6 +11560,25 @@ impl MemoryEdit {
             author_id: Some(author_id),
             box_id,
             reason: if trusted { "trusted" } else { "untrusted" },
+            ..Self::untouched()
+        }
+    }
+
+    /// A person's facts (MOD-166 M3 D3): the pin replaced (`Some(None)` clears it, `None` keeps
+    /// it as stored, box included) and the stamps replaced, already checked and resolved; nothing
+    /// else moves but the note, which clears.
+    fn facts(
+        pin: Option<Option<MemoryPin>>,
+        stamps: Vec<RequirementStamp>,
+        author_id: UserId,
+        box_id: Option<BoxId>,
+    ) -> Self {
+        Self {
+            set_pin: pin,
+            set_stamps: Some(stamps),
+            author_id: Some(author_id),
+            box_id,
+            reason: "facts_set",
             ..Self::untouched()
         }
     }
@@ -11814,7 +11843,10 @@ impl State {
             pin.commit = commit;
             pin.box_id = box_id;
         }
-        if let Some(stamps) = restamped {
+        if let Some(pin) = edit.set_pin {
+            row.freshness.pin = pin;
+        }
+        if let Some(stamps) = restamped.or(edit.set_stamps) {
             row.freshness.stamps = stamps;
         }
         if edit.rebaseline {
@@ -11895,6 +11927,131 @@ impl State {
         }
         self.require_memory_box(edit.box_id)?;
         Ok(MemoryUpdate::Updated(self.apply_memory_edit(id, edit, now)))
+    }
+
+    /// [`WriteStore::set_memory_facts`] (MOD-166 M3 D3): the compare-and-set, then a person's
+    /// entry, a set pin's shape and repo (a kept or cleared pin checks nothing), the keys' count
+    /// and each key's requirement in the entry's project, then
+    /// [`revise_memory_entry`](Self::revise_memory_entry)'s author and box.
+    fn set_memory_facts(
+        &mut self,
+        id: MemoryEntryId,
+        expected_version: i32,
+        facts: MemoryFacts,
+        author_id: UserId,
+        box_id: Option<BoxId>,
+        now: DateTime<Utc>,
+    ) -> Result<MemoryUpdate> {
+        let head = match self.memory_cas_head(id, expected_version)? {
+            MemoryUpdate::Updated(head) => head,
+            diverged @ MemoryUpdate::Diverged { .. } => return Ok(diverged),
+        };
+        if head.source != MemorySource::Person {
+            return Err(StoreError::Constraint(MEMORY_FACTS_PERSON_ONLY.to_owned()));
+        }
+        let pin = match facts.pin {
+            MemoryPinChange::Keep => None,
+            MemoryPinChange::Clear => Some(None),
+            MemoryPinChange::Set(pin) => {
+                let commit = memory_pin_commit(&pin.commit)
+                    .filter(|_| memory_pin_is_well_formed(&pin))
+                    .ok_or_else(|| StoreError::Constraint(MEMORY_PIN_REFUSED.to_owned()))?
+                    .to_owned();
+                if !self
+                    .repos
+                    .get(&pin.repo_id)
+                    .is_some_and(|repo| repo.project_id == head.project_id)
+                {
+                    return Err(StoreError::Constraint(
+                        MEMORY_PIN_OUTSIDE_THE_PROJECT.to_owned(),
+                    ));
+                }
+                Some(Some(MemoryPin {
+                    repo_id: Some(pin.repo_id),
+                    commit,
+                    paths: pin.paths,
+                    box_id,
+                }))
+            }
+        };
+        let stamps = memory_fact_keys(&facts.requirement_keys)
+            .map_err(StoreError::Constraint)?
+            .iter()
+            .map(|key| {
+                self.requirements
+                    .values()
+                    .find(|row| row.project_id == head.project_id && row.key == *key)
+                    .map(|row| RequirementStamp {
+                        requirement_id: row.id,
+                        key: row.key.clone(),
+                        version: row.version,
+                    })
+                    .ok_or_else(|| StoreError::Constraint(memory_stamp_unknown(key)))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        self.revise_memory_entry(
+            id,
+            expected_version,
+            MemoryEdit::facts(pin, stamps, author_id, box_id),
+            now,
+        )
+    }
+
+    /// [`WriteStore::memory_showings`] (MOD-166 M3 D2): of the entry's project's newest
+    /// [`MEMORY_SHOWINGS_SCAN_RUNS`] runs by `(queued_at DESC, id DESC)`, those with a step whose
+    /// `trim_record.memory.shown` is an array listing the entry's id (its text, as Postgres
+    /// compares `->> 'id'`), newest first, at most [`MEMORY_SHOWINGS_MAX`].
+    fn memory_showings(&self, id: MemoryEntryId) -> Vec<MemoryShowing> {
+        let Some(entry) = self.memory_entries.get(&id) else {
+            return Vec::new();
+        };
+        let text = id.to_string();
+        let mut runs: Vec<&Run> = self
+            .runs
+            .values()
+            .filter(|run| run.project_id == entry.project_id)
+            .collect();
+        runs.sort_by(|a, b| b.queued_at.cmp(&a.queued_at).then(b.id.cmp(&a.id)));
+        runs.truncate(MEMORY_SHOWINGS_SCAN_RUNS);
+        let shows = |step: &RunStep| {
+            step.trim_record
+                .as_ref()
+                .and_then(|record| record.get("memory"))
+                .and_then(|memory| memory.get("shown"))
+                .and_then(Value::as_array)
+                .is_some_and(|rows| {
+                    rows.iter()
+                        .any(|row| row.get("id").and_then(Value::as_str) == Some(text.as_str()))
+                })
+        };
+        runs.into_iter()
+            .filter_map(|run| {
+                let (mut steps, mut failed) = (0, 0);
+                for step in self
+                    .steps
+                    .values()
+                    .filter(|step| step.run_id == run.id && shows(step))
+                {
+                    steps += 1;
+                    if step.status == StepStatus::Failed {
+                        failed += 1;
+                    }
+                }
+                (steps > 0).then(|| MemoryShowing {
+                    run_id: run.id,
+                    item_id: run.item_id,
+                    item_key: run
+                        .item_id
+                        .and_then(|item| self.items.get(&item))
+                        .map(|item| item.key.clone()),
+                    status: run.status,
+                    queued_at: run.queued_at,
+                    steps,
+                    failed,
+                })
+            })
+            .take(MEMORY_SHOWINGS_MAX)
+            .collect()
     }
 
     /// [`WriteStore::supersede_memory_entry`]: every check of both halves first (the old entry's
@@ -15226,6 +15383,24 @@ impl WriteStore for MemStore {
                 now,
             )
         })
+    }
+
+    async fn set_memory_facts(
+        &self,
+        id: MemoryEntryId,
+        expected_version: i32,
+        facts: MemoryFacts,
+        author_id: UserId,
+        box_id: Option<BoxId>,
+    ) -> Result<MemoryUpdate> {
+        let now = self.now();
+        self.write(|state| {
+            state.set_memory_facts(id, expected_version, facts, author_id, box_id, now)
+        })
+    }
+
+    async fn memory_showings(&self, id: MemoryEntryId) -> Result<Vec<MemoryShowing>> {
+        Ok(self.read(|state| state.memory_showings(id)))
     }
 
     // -- MOD-70: follow-ups for engine steps (plan D1-D5, D9)

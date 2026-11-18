@@ -1,12 +1,12 @@
 ---
-source: crates/htui/tests/settings_memory.rs
+source: crates/htui/tests/it/settings_memory.rs
 expression: "frame(&bench, &section)"
 ---
 memory · vulkan-tutorials
-▌gotcha   Build cache   active      person  2026-11-07
+▌gotcha   Build cache   active                person  2026-11-07  trusted
      Clear target/ when the sqlx offline data goes stale.
- decision Error crates  active      person  2026-11-05
- fact     Shader dir    suspect     person  2026-11-03
+ decision Error crates  active                person  2026-11-05
+ fact     Shader dir    suspect: pin          person  2026-11-03
 
 
 
@@ -33,4 +33,4 @@ memory · vulkan-tutorials
 
 
 
-j/k select · n new · e edit · b body · d retire · a all · Esc back
+j/k select · n new · e edit · b body · d retire · Enter why · c re-confirm · t trust · p pin · a all · Esc back

@@ -32,6 +32,17 @@ pub const MEMORY_SUSPECT_NOTE_MAX: usize = 300;
 /// MOD-166 D2: the longest pin path [`normalise_pin_path`] keeps, in bytes.
 pub const MEMORY_PIN_PATH_MAX_BYTES: usize = 512;
 
+/// MOD-166 M3 D2: the most runs [`WriteStore::memory_showings`] answers.
+///
+/// [`WriteStore::memory_showings`]: crate::store::WriteStore::memory_showings
+pub const MEMORY_SHOWINGS_MAX: usize = 10;
+
+/// MOD-166 M3 D2: how many of the project's newest runs [`WriteStore::memory_showings`] looks
+/// through, by `(queued_at DESC, id DESC)`; a run older than those is never scanned.
+///
+/// [`WriteStore::memory_showings`]: crate::store::WriteStore::memory_showings
+pub const MEMORY_SHOWINGS_SCAN_RUNS: usize = 200;
+
 str_enum!(
     /// `memory_entry.kind` (MOD-163 plan D1).
     MemoryKind {
@@ -84,7 +95,10 @@ str_enum!(
 
 impl MemorySource {
     /// The `trust` attribute the memory section renders (D15): `person-written` for a person's
-    /// entry, `model-written` for a run's (MOD-164 D2); MOD-166 adds `pinned`.
+    /// entry, `model-written` for a run's (MOD-164 D2). A person-trusted entry renders
+    /// `person-trusted` instead, whoever wrote it ([`SnapshotMemoryEntry::trusted`], MOD-166 M3
+    /// D1); not `pinned`, since a pin names paths and the prompt must not call an entry pinned
+    /// that is not.
     #[must_use]
     pub const fn trust(self) -> &'static str {
         match self {
@@ -128,12 +142,18 @@ pub struct SnapshotMemoryEntry {
     pub subject: String,
     /// The body, rendered verbatim (LF-normalised).
     pub body: String,
-    /// Who wrote it; `trust` derives from it.
+    /// Who wrote it; `trust` derives from it unless `trusted`.
     pub source: MemorySource,
+    /// MOD-166 M3 D1: a person marked the entry trusted ([`MemoryFreshness::trusted`]) when the
+    /// run froze it, so `trust` renders `person-trusted`. Left out of the JSON when `false`, so an
+    /// untrusted entry serialises to the bytes it had before M3, and a snapshot frozen before M3
+    /// decodes as untrusted (A6).
+    #[serde(default, skip_serializing_if = "core::ops::Not::not")]
+    pub trusted: bool,
 }
 
 impl SnapshotMemoryEntry {
-    /// Freezes `entry` (D11): its id, version, kind and text, with `source`.
+    /// Freezes `entry` (D11): its id, version, kind, text and trust mark, with `source`.
     #[must_use]
     pub fn freeze(entry: &MemoryEntry, source: MemorySource) -> Self {
         Self {
@@ -143,6 +163,7 @@ impl SnapshotMemoryEntry {
             subject: entry.subject.clone(),
             body: entry.body.clone(),
             source,
+            trusted: entry.freshness.trusted,
         }
     }
 }
@@ -548,6 +569,56 @@ pub struct MemoryReconfirm {
     pub author_id: UserId,
     /// The revision's `box_id`, and the pin's new box when `pin_commit` is `Some`.
     pub box_id: Option<BoxId>,
+}
+
+/// What [`WriteStore::set_memory_facts`](crate::store::WriteStore::set_memory_facts) does to
+/// the entry's pin (MOD-166 M3 D3, review R1a F1).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum MemoryPinChange {
+    /// The pin stays exactly as stored: its repo, commit, paths and box. Nothing about it is
+    /// checked, so a person who edits only the keys never moves their pin (no "false fresh" pin).
+    #[default]
+    Keep,
+    /// The pin is cleared.
+    Clear,
+    /// The pin is replaced; the store checks its shape and repo and stamps its box from the
+    /// call's `box_id`.
+    Set(NewMemoryPin),
+}
+
+/// Arguments of
+/// [`WriteStore::set_memory_facts`](crate::store::WriteStore::set_memory_facts) (MOD-166 M3
+/// D3): a person's pin and requirement keys for their entry. The keys **replace** what the entry
+/// holds (an empty `requirement_keys` clears the stamps); the pin moves as `pin` says.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MemoryFacts {
+    /// What happens to the pin: kept, cleared, or replaced.
+    pub pin: MemoryPinChange,
+    /// The requirement keys (`R-<AREA>-<N>`) of the entry's project the entry rests on; the
+    /// store trims them, drops repeats in order, and stamps each at the requirement's current
+    /// id, key and version.
+    pub requirement_keys: Vec<String>,
+}
+
+/// One run whose prompts showed an entry (MOD-166 M3 D2), as
+/// [`WriteStore::memory_showings`](crate::store::WriteStore::memory_showings) answers it: the
+/// run, its item, and how many of its steps showed the entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MemoryShowing {
+    /// `run.id`.
+    pub run_id: RunId,
+    /// `run.item_id`: `None` for a chat run.
+    pub item_id: Option<ItemId>,
+    /// The item's key (`item.key`), when the run has an item.
+    pub item_key: Option<String>,
+    /// `run.status` now.
+    pub status: crate::model::RunStatus,
+    /// `run.queued_at`.
+    pub queued_at: DateTime<Utc>,
+    /// The run's steps whose `trim_record.memory.shown` lists the entry.
+    pub steps: i32,
+    /// Of those, the steps whose status is `failed` (`finish_run`'s tally rule).
+    pub failed: i32,
 }
 
 /// The answer a re-validation turn gives the store for one suspect entry, as
@@ -1020,6 +1091,7 @@ mod tests {
                 subject: "Build cache".to_owned(),
                 body: "Clear target/.".to_owned(),
                 source: MemorySource::Person,
+                trusted: false,
             }],
         };
         let mut json = serde_json::to_value(&memory).expect("serialise");
@@ -1252,6 +1324,86 @@ mod tests {
             serde_json::from_value::<MemoryEntry>(json).expect("decode"),
             entry
         );
+    }
+
+    /// A person's active entry with every column at a plain value, for the freeze tests.
+    fn plain_entry() -> MemoryEntry {
+        let at = DateTime::from_timestamp(1_793_491_200, 0).expect("in range");
+        MemoryEntry {
+            id: MemoryEntryId::from_uuid(uuid::Uuid::from_u128(1)),
+            project_id: ProjectId::from_uuid(uuid::Uuid::from_u128(2)),
+            kind: MemoryKind::Fact,
+            subject: "Build cache".to_owned(),
+            body: "Clear target/.".to_owned(),
+            state: MemoryState::Active,
+            version: 4,
+            confirmed_at: at,
+            superseded_by: None,
+            created_by: UserId::from_uuid(uuid::Uuid::from_u128(3)),
+            created_at: at,
+            updated_at: at,
+            source: MemorySource::Run,
+            provenance: None,
+            evidence: None,
+            usage: MemoryUsage::default(),
+            freshness: MemoryFreshness::default(),
+        }
+    }
+
+    /// MOD-166 M3 D1: `freeze` copies the entry's trust mark, and the source stays the writer's.
+    #[test]
+    fn freeze_carries_the_trust_mark() {
+        let mut entry = plain_entry();
+        let frozen = SnapshotMemoryEntry::freeze(&entry, MemorySource::Run);
+        assert!(!frozen.trusted, "an untrusted entry freezes untrusted");
+        entry.freshness.trusted = true;
+        let frozen = SnapshotMemoryEntry::freeze(&entry, MemorySource::Run);
+        assert_eq!(
+            (frozen.trusted, frozen.source, frozen.version),
+            (true, MemorySource::Run, 4),
+            "a trusted entry freezes trusted, its source and version as they were"
+        );
+    }
+
+    /// MOD-166 M3 D1, A6: an untrusted entry serialises to the bytes it had before M3 (no
+    /// `trusted` key), a snapshot frozen before M3 decodes untrusted, and a trusted one round-trips.
+    #[test]
+    fn snapshot_trusted_is_omitted_when_false_and_defaults_on_decode() {
+        let untrusted = SnapshotMemoryEntry::freeze(&plain_entry(), MemorySource::Person);
+        let json = serde_json::to_value(&untrusted).expect("serialise");
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "id": untrusted.id.to_string(),
+                "version": 4,
+                "kind": "fact",
+                "subject": "Build cache",
+                "body": "Clear target/.",
+                "source": "person",
+            }),
+            "no `trusted` key: the pre-M3 bytes"
+        );
+        assert_eq!(
+            serde_json::from_value::<SnapshotMemoryEntry>(json).expect("decode an old snapshot"),
+            untrusted,
+            "an old snapshot decodes untrusted"
+        );
+        let trusted = SnapshotMemoryEntry {
+            trusted: true,
+            ..untrusted
+        };
+        let json = serde_json::to_value(&trusted).expect("serialise");
+        assert_eq!(json["trusted"], serde_json::json!(true));
+        assert_eq!(
+            serde_json::from_value::<SnapshotMemoryEntry>(json).expect("decode"),
+            trusted
+        );
+    }
+
+    /// MOD-166 M3 D2: the showings' bounds.
+    #[test]
+    fn showings_bounds() {
+        assert_eq!((MEMORY_SHOWINGS_MAX, MEMORY_SHOWINGS_SCAN_RUNS), (10, 200));
     }
 
     #[test]

@@ -1736,7 +1736,8 @@ impl SettingsSection for HierarchySection {
             StoreReply::Memory { .. }
             | StoreReply::MemoryWritten { .. }
             | StoreReply::MemoryStale { .. }
-            | StoreReply::MemorySubjectTaken { .. } => {
+            | StoreReply::MemorySubjectTaken { .. }
+            | StoreReply::MemoryDetail { .. } => {
                 if let Mode::Memory { pane, .. } = &mut self.mode {
                     pane.on_reply(reply, ctx);
                 }

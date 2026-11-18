@@ -22,6 +22,8 @@ pub mod kinds;
 pub mod logging;
 /// A project's memory pane, opened from Settings › Hierarchy (MOD-163 D20).
 pub mod memory;
+/// One memory entry's detail, drawn by the memory pane (MOD-166 M3 D9).
+pub mod memory_detail;
 /// A workspace's or a project's owner documents pane, opened from Settings › Hierarchy (MOD-147
 /// M3 D9).
 pub mod owner_documents;

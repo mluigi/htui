@@ -15,6 +15,12 @@
 //! form. A subject another live entry holds comes back as [`StoreReply::MemorySubjectTaken`] and
 //! opens the question: edit that entry, or (for a new entry only, MOD-163 O-1) replace it.
 //!
+//! MOD-166 M3: `Enter` opens the selected entry's detail (D9: why it is here, its evidence,
+//! freshness, usage, the runs that showed it and its revisions), drawn by
+//! [`memory_detail`](crate::ui::tabs::settings::memory_detail) from the row plus the store's
+//! answer; `c` re-confirms, `t` trusts or untrusts, and on a person's entry `p` opens the pin and
+//! keys form (D10), from the list or from the detail, which stays open over the re-read.
+//!
 //! Every hint and every sentence that names a key reads it from the stack in force, and every act
 //! resolves from [`Ctx::pressed`].
 //!
@@ -26,8 +32,8 @@ use core::cell::Cell;
 
 use crossterm::event::KeyEvent;
 use htui_core::model::{
-    MemoryBody, MemoryEntry, MemoryEntryId, MemoryKind, MemorySubject, ProjectId,
-    memory_subject_key,
+    MEMORY_PIN_PATHS_MAX, MEMORY_STAMPS_MAX, MemoryBody, MemoryEntry, MemoryEntryId, MemoryKind,
+    MemorySource, MemoryState, MemorySubject, ProjectId, memory_subject_key, normalise_pin_path,
 };
 use htui_core::scrub::MinimalScrubber;
 use ratatui::Frame;
@@ -37,7 +43,7 @@ use ratatui::widgets::Paragraph;
 
 use crate::app::{Ctx, Handled};
 use crate::keys::{Act, Hint, HintSpec, Keys, Stack, views};
-use crate::memory::{MemoryWrite, READ_NAME, is_write};
+use crate::memory::{DETAIL_NAME, MemoryDetail, MemoryWrite, PinMove, READ_NAME, is_write};
 use crate::store_worker::{StoreReply, StoreRequest};
 use crate::ui::cells::cell_width;
 use crate::ui::kit::empty::{self, NextStep};
@@ -46,6 +52,7 @@ use crate::ui::kit::list::{self, RowKind};
 use crate::ui::kit::modal::modal_rest;
 use crate::ui::kit::pane::ScrollSpan;
 use crate::ui::kit::text::{Tone, notice, wrapped};
+use crate::ui::tabs::settings::memory_detail::{DetailRead, detail_lines};
 use crate::ui::tabs::settings::{changed_elsewhere, is_error};
 use crate::ui::{FieldOutcome, TextArea, TextField, Theme};
 
@@ -74,8 +81,15 @@ pub const UNCHANGED: &str = "nothing changed; nothing was written";
 /// A stale answer whose entry is no longer live: the edit has nothing to land on.
 pub const CLOSED_ELSEWHERE: &str = "retired or replaced elsewhere; nothing was written";
 
+/// MOD-166 M3 D4: the pin and keys key on a run's entry, refused in place; nothing is sent.
+pub const RUN_ENTRY_FACTS: &str =
+    "a run's entry keeps the pin and keys its run wrote: re-confirm or trust it";
+
 /// The opening of a refused read, drawn `{UNAVAILABLE}: {message}`.
 pub const UNAVAILABLE: &str = "memory unavailable";
+
+/// The detail of an entry the re-read list no longer holds.
+const ENTRY_LEFT_THE_LIST: &str = "this entry is no longer in the list";
 
 /// The next step of [`NOT_READ`].
 const NOT_READ_NEXT: &str = "the entries appear once the store answers";
@@ -102,13 +116,17 @@ fn quoted(subject: &str) -> String {
 }
 
 /// The Browse keys over a readable list with rows: `j/k select · n new · e edit · b body · d
-/// retire · a all · Esc back` with the default keys.
+/// retire · Enter why · c re-confirm · t trust · p pin · a all · Esc back` with the default keys.
 pub const HINT_BROWSE: HintSpec = &[
     Hint::Pair(Act::ListDown, Act::ListUp, "select"),
     Hint::One(Act::New, "new"),
     Hint::One(Act::Edit, "edit"),
     Hint::One(Act::MemoryBody, "body"),
     Hint::One(Act::Delete, "retire"),
+    Hint::One(Act::MemoryDetail, "why"),
+    Hint::One(Act::MemoryReconfirm, "re-confirm"),
+    Hint::One(Act::MemoryTrust, "trust"),
+    Hint::One(Act::MemoryFacts, "pin"),
     Hint::One(Act::MemoryAll, "all"),
     Hint::One(Act::Back, "back"),
 ];
@@ -157,6 +175,22 @@ pub const HINT_CLASH_AMEND: HintSpec = &[
     Hint::One(Act::Back, "back"),
 ];
 
+/// One entry's detail (MOD-166 M3 D9): `j/k scroll · c re-confirm · t trust · p pin · Esc back`.
+pub const HINT_DETAIL: HintSpec = &[
+    Hint::Pair(Act::ListDown, Act::ListUp, "scroll"),
+    Hint::One(Act::MemoryReconfirm, "re-confirm"),
+    Hint::One(Act::MemoryTrust, "trust"),
+    Hint::One(Act::MemoryFacts, "pin"),
+    Hint::One(Act::Back, "back"),
+];
+
+/// The pin and keys form (D10): `Tab/Shift+Tab field · Ctrl+s save · Esc cancel`.
+pub const HINT_FACTS: HintSpec = &[
+    Hint::Pair(Act::FormNextField, Act::FormPrevField, "field"),
+    Hint::One(Act::FormSave, "save"),
+    Hint::One(Act::FieldCancel, "cancel"),
+];
+
 /// How many lines `PgUp`/`PgDn` move in the body editor.
 const EDITOR_PAGE: u16 = 10;
 
@@ -165,11 +199,24 @@ const KIND_ROW: usize = 0;
 /// The subject row.
 const SUBJECT_ROW: usize = 1;
 
+/// The pin and keys form's rows, in tab order: the pin's paths.
+const PATHS_ROW: usize = 0;
+/// The requirement keys.
+const KEYS_ROW: usize = 1;
+
+/// The pin and keys form's line under its rows.
+const FACTS_HELP: &str = "separate paths and keys with spaces or commas, so a path holding a space \
+                          or a comma cannot be pinned; the pin is read at the repo's head on this \
+                          box; an empty row clears it";
+
 /// The separator of a row's segments.
 const DOT: &str = " \u{b7} ";
 
 /// The widest the list's subject column grows, in cells.
 const SUBJECT_COLUMN: usize = 48;
+
+/// How many characters of a commit a sentence names.
+const COMMIT_SHOWN: usize = 12;
 
 /// What one key did to the pane: handled (or passed) inside it, or the pane asks its host to close
 /// it.
@@ -239,6 +286,142 @@ enum Mode {
         /// The body editor the write came from, kept whole for `Esc`.
         editor: BodyEditor,
     },
+    /// `Enter`: one entry's detail (MOD-166 M3 D9), open over re-reads and its own writes.
+    Detail(DetailView),
+    /// `p` on a person's entry: its pin paths and requirement keys (D10).
+    Facts(FactsForm),
+}
+
+/// The detail view's state: the entry (drawn from the list's row), the store's answer and the
+/// scroll.
+#[derive(Debug)]
+struct DetailView {
+    /// The entry shown.
+    id: MemoryEntryId,
+    /// What the `MemoryDetail` read answered.
+    read: DetailAnswer,
+    /// The first line drawn.
+    offset: usize,
+    /// The furthest `offset` goes, as of the last render.
+    max_offset: Cell<usize>,
+}
+
+impl DetailView {
+    /// Open on `id`, its read asked.
+    fn new(id: MemoryEntryId) -> Self {
+        Self {
+            id,
+            read: DetailAnswer::Reading,
+            offset: 0,
+            max_offset: Cell::new(0),
+        }
+    }
+}
+
+/// What the detail's read answered.
+#[derive(Debug)]
+enum DetailAnswer {
+    /// Asked, not answered.
+    Reading,
+    /// `Failed { memory_detail }` (A9): the message.
+    Failed(String),
+    /// The answer. Boxed: it holds every revision.
+    Read(Box<MemoryDetail>),
+}
+
+impl DetailAnswer {
+    /// The renderer's view of it.
+    fn as_read(&self) -> DetailRead<'_> {
+        match self {
+            Self::Reading => DetailRead::Reading,
+            Self::Failed(message) => DetailRead::Failed(message),
+            Self::Read(detail) => DetailRead::Read(detail),
+        }
+    }
+}
+
+/// The pin and keys form over one person's entry (D10): two text rows, the baseline they opened
+/// on, and where `Esc` and a landed write go back to.
+#[derive(Debug)]
+struct FactsForm {
+    /// The entry.
+    id: MemoryEntryId,
+    /// The token: its version as the list (or a stale answer) read it.
+    expected: i32,
+    /// Its subject, for the header.
+    subject: String,
+    /// The pin's paths it opened on: the "unchanged" baseline.
+    was_paths: Vec<String>,
+    /// The stamps' keys it opened on.
+    was_keys: Vec<String>,
+    /// The paths row.
+    paths: TextField,
+    /// The requirement keys row.
+    keys: TextField,
+    /// [`PATHS_ROW`] or [`KEYS_ROW`].
+    focus: usize,
+    /// The detail it was opened from; `None`: the list.
+    back: Option<Box<DetailView>>,
+}
+
+impl FactsForm {
+    /// Over `entry`'s pin paths and stamp keys, space separated.
+    fn of(entry: &MemoryEntry) -> Self {
+        let was_paths = entry
+            .freshness
+            .pin
+            .as_ref()
+            .map(|pin| pin.paths.clone())
+            .unwrap_or_default();
+        let was_keys: Vec<String> = entry
+            .freshness
+            .stamps
+            .iter()
+            .map(|stamp| stamp.key.clone())
+            .collect();
+        Self {
+            id: entry.id,
+            expected: entry.version,
+            subject: entry.subject.clone(),
+            paths: TextField::with_text(&was_paths.join(" ")),
+            keys: TextField::with_text(&was_keys.join(" ")),
+            was_paths,
+            was_keys,
+            focus: PATHS_ROW,
+            back: None,
+        }
+    }
+
+    /// The focused row.
+    const fn focused(&mut self) -> &mut TextField {
+        if self.focus == PATHS_ROW {
+            &mut self.paths
+        } else {
+            &mut self.keys
+        }
+    }
+
+    /// A missed version: the head's version, pin and stamps become the baseline.
+    fn rebase(&mut self, head: &MemoryEntry) {
+        let fresh = Self::of(head);
+        self.expected = fresh.expected;
+        self.was_paths = fresh.was_paths;
+        self.was_keys = fresh.was_keys;
+    }
+
+    /// The two rows as a kit form.
+    fn form(&self) -> Form<'_> {
+        Form::new()
+            .field(form::Field::new("paths", Value::Text(&self.paths)))
+            .field(form::Field::new("requirements", Value::Text(&self.keys)))
+            .focus(self.focus)
+            .editing(true)
+    }
+
+    /// Where the form goes back to: its detail, or the list.
+    fn leave(self) -> Mode {
+        self.back.map_or(Mode::Browse, |view| Mode::Detail(*view))
+    }
 }
 
 /// What an open form or editor writes.
@@ -505,6 +688,8 @@ impl MemoryPane {
                 Target::New => views::MEMORY_CLASH,
                 Target::Amend { .. } => views::MEMORY_CLASH_AMEND,
             },
+            Mode::Detail(_) => views::MEMORY_DETAIL,
+            Mode::Facts(_) => views::MEMORY_FACTS,
         }
     }
 
@@ -526,6 +711,8 @@ impl MemoryPane {
                 Target::New => HINT_CLASH,
                 Target::Amend { .. } => HINT_CLASH_AMEND,
             },
+            Mode::Detail(_) => HINT_DETAIL,
+            Mode::Facts(_) => HINT_FACTS,
         }
     }
 
@@ -565,6 +752,8 @@ impl MemoryPane {
             Mode::Body(editor) => editor.target.id() == Some(id),
             Mode::Retiring { id: asked, .. } => *asked == id,
             Mode::Clash { existing, .. } => existing.id == id,
+            Mode::Detail(view) => view.id == id,
+            Mode::Facts(form) => form.id == id,
             Mode::Browse => false,
         }
     }
@@ -597,6 +786,8 @@ impl MemoryPane {
             Mode::Body(_) => self.on_body_key(key, ctx),
             Mode::Retiring { .. } => self.on_retire_key(key, ctx),
             Mode::Clash { .. } => self.on_clash_key(key, ctx),
+            Mode::Detail(_) => self.on_detail_key(key, ctx),
+            Mode::Facts(_) => self.on_facts_key(key, ctx),
         };
         PaneKey::Handled(handled)
     }
@@ -619,7 +810,14 @@ impl MemoryPane {
                     self.notice = None;
                     ctx.request(self.read_request());
                 }
-                Act::New | Act::Edit | Act::MemoryBody | Act::Delete => self.open_write(act),
+                Act::New
+                | Act::Edit
+                | Act::MemoryBody
+                | Act::Delete
+                | Act::MemoryReconfirm
+                | Act::MemoryTrust
+                | Act::MemoryFacts => self.open_write(act, ctx),
+                Act::MemoryDetail => self.open_detail(ctx),
                 _ => continue,
             }
             return PaneKey::Handled(Handled::Consumed);
@@ -627,9 +825,74 @@ impl MemoryPane {
         PaneKey::Handled(modal_rest(stack, chord))
     }
 
+    /// `Enter` in Browse (MOD-166 M3 D9, D11): refused in place as a write is, offline, before
+    /// the read or while a write is in flight; any state's entry has a detail. Opens the view
+    /// and asks for what it shows beside the row.
+    fn open_detail(&mut self, ctx: &Ctx<'_>) {
+        if let Some(why) = self.write_refusal() {
+            self.notice = Some(Notice::Error(why));
+            return;
+        }
+        let Some(id) = self.selected().map(|entry| entry.id) else {
+            self.notice = Some(Notice::Error(NO_ROW.to_owned()));
+            return;
+        };
+        self.mode = Mode::Detail(DetailView::new(id));
+        self.notice = None;
+        self.read_detail(id, ctx);
+    }
+
+    /// Asks for entry `id`'s detail (a read: nothing is busy).
+    fn read_detail(&self, id: MemoryEntryId, ctx: &Ctx<'_>) {
+        ctx.request(StoreRequest::MemoryDetail {
+            project: self.project,
+            id,
+        });
+    }
+
+    /// One key in the detail, through `MEMORY_DETAIL`: the list's moves scroll it, `Back` returns
+    /// to the list on the same entry, and the three entry actions work as in the list.
+    fn on_detail_key(&mut self, key: KeyEvent, ctx: &Ctx<'_>) -> Handled {
+        let stack = views::MEMORY_DETAIL;
+        let chord = ctx.pressed(&key);
+        for act in ctx.keys().actions(stack, chord) {
+            let Mode::Detail(view) = &mut self.mode else {
+                return Handled::Pass;
+            };
+            match act {
+                Act::ListDown => view.offset = (view.offset + 1).min(view.max_offset.get()),
+                // From where the last render drew it: a shorter re-read may have cut the end.
+                Act::ListUp => {
+                    view.offset = view.offset.min(view.max_offset.get()).saturating_sub(1);
+                }
+                Act::Back => {
+                    let id = view.id;
+                    self.mode = Mode::Browse;
+                    self.notice = None;
+                    self.reselect(Some(id));
+                }
+                Act::MemoryReconfirm | Act::MemoryTrust | Act::MemoryFacts => {
+                    let id = view.id;
+                    // The actions read the cursor row: it is put on the entry shown first.
+                    match self.rows().iter().position(|entry| entry.id == id) {
+                        Some(index) => {
+                            self.cursor = index;
+                            self.open_write(act, ctx);
+                        }
+                        None => self.notice = Some(Notice::Error(NO_ROW.to_owned())),
+                    }
+                }
+                _ => continue,
+            }
+            return Handled::Consumed;
+        }
+        modal_rest(stack, chord)
+    }
+
     /// One of Browse's writing keys: refused in place (nothing sent) offline, before the read, or
-    /// while a write is in flight.
-    fn open_write(&mut self, act: Act) {
+    /// while a write is in flight. Re-confirm and trust send at once under the row's version
+    /// (MOD-166 M3 D4); the pin and keys are a person's entry's only.
+    fn open_write(&mut self, act: Act, ctx: &Ctx<'_>) {
         if let Some(why) = self.write_refusal() {
             self.notice = Some(Notice::Error(why));
             return;
@@ -651,7 +914,43 @@ impl MemoryPane {
             )));
             return;
         }
+        let (project, all, id, expected) = (self.project, self.all, row.id, row.version);
         let mode = match act {
+            Act::MemoryReconfirm => {
+                let request = StoreRequest::ReconfirmMemoryEntry {
+                    project,
+                    all,
+                    id,
+                    expected,
+                };
+                self.notice = None;
+                self.send(request, ctx);
+                return;
+            }
+            Act::MemoryTrust => {
+                let request = StoreRequest::SetMemoryTrusted {
+                    project,
+                    all,
+                    id,
+                    expected,
+                    trusted: !row.freshness.trusted,
+                };
+                self.notice = None;
+                self.send(request, ctx);
+                return;
+            }
+            Act::MemoryFacts => {
+                if row.source != MemorySource::Person {
+                    self.notice = Some(Notice::Error(RUN_ENTRY_FACTS.to_owned()));
+                    return;
+                }
+                let mut form = FactsForm::of(row);
+                form.back = match core::mem::take(&mut self.mode) {
+                    Mode::Detail(view) => Some(Box::new(view)),
+                    _ => None,
+                };
+                Mode::Facts(form)
+            }
             Act::Edit => Mode::Editing(EntryForm::amend(row)),
             Act::MemoryBody => match MemorySubject::new(&row.subject, &scrubber()) {
                 Ok(subject) => Mode::Body(BodyEditor::of(row, subject)),
@@ -997,9 +1296,127 @@ impl MemoryPane {
         self.send(request, ctx);
     }
 
+    /// One key in the pin and keys form, through `MEMORY_FACTS`: the focused row first, then the
+    /// form's moves and its save. `Enter` saves too, as the other settings forms do.
+    fn on_facts_key(&mut self, key: KeyEvent, ctx: &Ctx<'_>) -> Handled {
+        let stack = views::MEMORY_FACTS;
+        let chord = ctx.pressed(&key);
+        let step = {
+            let Mode::Facts(form) = &mut self.mode else {
+                return Handled::Pass;
+            };
+            match form.focused().on_key(key) {
+                FieldOutcome::Consumed => FormStep::Done(Handled::Consumed),
+                FieldOutcome::Submit => FormStep::Submit,
+                FieldOutcome::Cancel => FormStep::Cancel,
+                FieldOutcome::Pass => match ctx.keys().actions(stack, chord).first() {
+                    Some(Act::FormNextField | Act::FormPrevField) => {
+                        form.focus = if form.focus == PATHS_ROW {
+                            KEYS_ROW
+                        } else {
+                            PATHS_ROW
+                        };
+                        FormStep::Done(Handled::Consumed)
+                    }
+                    Some(Act::FormSave) => FormStep::Submit,
+                    Some(Act::FieldCancel) => FormStep::Cancel,
+                    _ => FormStep::Done(modal_rest(stack, chord)),
+                },
+            }
+        };
+        match step {
+            FormStep::Done(handled) => handled,
+            FormStep::Submit => {
+                self.save_facts(ctx);
+                Handled::Consumed
+            }
+            FormStep::Cancel => {
+                if let Some(busy) = self.busy {
+                    self.notice = Some(Notice::Error(in_flight(busy)));
+                } else if let Mode::Facts(form) = core::mem::take(&mut self.mode) {
+                    self.leave_facts(form, ctx);
+                    self.notice = None;
+                }
+                Handled::Consumed
+            }
+        }
+    }
+
+    /// `Ctrl+S` in the pin and keys form (D10): each path is checked as the store checks it,
+    /// the counts against the store's caps, and a form that changes nothing writes nothing; then
+    /// one `SetMemoryFacts` under the form's version. A refusal stays in the form, and the form
+    /// stays open until the store's answer.
+    fn save_facts(&mut self, ctx: &Ctx<'_>) {
+        if let Some(why) = self.write_refusal() {
+            self.notice = Some(Notice::Error(why));
+            return;
+        }
+        let (project, all) = (self.project, self.all);
+        let Mode::Facts(form) = &mut self.mode else {
+            return;
+        };
+        let paths = match facts_paths(form.paths.text().unwrap_or_default()) {
+            Ok(paths) => paths,
+            Err(why) => {
+                form.focus = PATHS_ROW;
+                self.notice = Some(Notice::Error(why));
+                return;
+            }
+        };
+        let keys = match facts_keys(form.keys.text().unwrap_or_default()) {
+            Ok(keys) => keys,
+            Err(why) => {
+                form.focus = KEYS_ROW;
+                self.notice = Some(Notice::Error(why));
+                return;
+            }
+        };
+        if paths == form.was_paths && keys == form.was_keys {
+            if let Mode::Facts(form) = core::mem::take(&mut self.mode) {
+                self.leave_facts(form, ctx);
+            }
+            self.notice = Some(Notice::Info(UNCHANGED.to_owned()));
+            return;
+        }
+        let request = StoreRequest::SetMemoryFacts {
+            project,
+            all,
+            id: form.id,
+            expected: form.expected,
+            paths,
+            keys,
+        };
+        self.notice = None;
+        self.send(request, ctx);
+    }
+
+    /// The form goes back to where it was opened; a detail it goes back to whose answer has not
+    /// landed is asked for again (review M1), as the answer may have been refused meanwhile.
+    fn leave_facts(&mut self, form: FactsForm, ctx: &Ctx<'_>) {
+        self.mode = form.leave();
+        if let Mode::Detail(view) = &self.mode
+            && !matches!(view.read, DetailAnswer::Read(_))
+        {
+            self.read_detail(view.id, ctx);
+        }
+    }
+
+    /// The open detail: the view, or the one the pin and keys form goes back to (review M1).
+    fn detail_view(&mut self) -> Option<&mut DetailView> {
+        match &mut self.mode {
+            Mode::Detail(view) => Some(view),
+            Mode::Facts(form) => form.back.as_deref_mut(),
+            _ => None,
+        }
+    }
+
     /// A bracketed paste into the focused field.
     pub fn on_paste(&mut self, text: &str) -> Handled {
         match &mut self.mode {
+            Mode::Facts(form) => {
+                form.focused().on_paste(text);
+                Handled::Consumed
+            }
             Mode::Editing(form) if form.focus == SUBJECT_ROW => {
                 form.subject.on_paste(text);
                 Handled::Consumed
@@ -1040,9 +1457,19 @@ impl MemoryPane {
                 entries,
             } if *project == self.project => {
                 self.busy = None;
-                // A retired entry leaves the live list: its subject comes from the question.
+                // A retired entry leaves the live list: its subject comes from the question. The
+                // detail stays open over the re-read, and the pin and keys form goes back to
+                // where it was opened (MOD-166 M3 D9, A9).
                 let asked = match core::mem::take(&mut self.mode) {
                     Mode::Retiring { subject, .. } => Some(subject),
+                    Mode::Detail(view) => {
+                        self.mode = Mode::Detail(view);
+                        None
+                    }
+                    Mode::Facts(form) => {
+                        self.mode = form.leave();
+                        None
+                    }
                     _ => None,
                 };
                 match entries {
@@ -1052,15 +1479,16 @@ impl MemoryPane {
                         self.offline = false;
                         self.refused = None;
                         self.reselect(Some(written.entry()));
-                        self.notice = Some(Notice::Info(self.landed(*written, asked)));
+                        self.notice = Some(Notice::Info(self.landed(*written, asked, true)));
                     }
                     Err(why) => {
                         self.notice = Some(Notice::Error(format!(
                             "{}{DOT}the list was not re-read: {why}",
-                            self.landed(*written, asked)
+                            self.landed(*written, asked, false)
                         )));
                     }
                 }
+                self.reread_detail(ctx);
             }
             StoreReply::MemoryStale {
                 project,
@@ -1078,6 +1506,7 @@ impl MemoryPane {
                 self.read = true;
                 self.reselect(keep);
                 self.on_stale(head, ctx.keys());
+                self.reread_detail(ctx);
             }
             StoreReply::MemorySubjectTaken { project, existing } if *project == self.project => {
                 self.busy = None;
@@ -1093,9 +1522,30 @@ impl MemoryPane {
                     other => self.mode = other,
                 }
             }
+            StoreReply::MemoryDetail {
+                project,
+                id,
+                detail,
+            } if *project == self.project => {
+                if let Some(view) = self.detail_view()
+                    && view.id == *id
+                {
+                    view.read = DetailAnswer::Read(detail.clone());
+                }
+            }
             StoreReply::Failed { request, message } if *request == READ_NAME => {
                 self.read = true;
                 self.refused = Some(message.clone());
+            }
+            StoreReply::Failed { request, message } if *request == DETAIL_NAME => {
+                // A refusal names no entry (review L1): it lands only on a detail still reading,
+                // so a refused re-read keeps the answer shown, and one for a detail since closed
+                // never lands on the next.
+                if let Some(view) = self.detail_view()
+                    && matches!(view.read, DetailAnswer::Reading)
+                {
+                    view.read = DetailAnswer::Failed(message.clone());
+                }
             }
             StoreReply::Failed { request, .. }
                 if is_write(request) && self.busy == Some(*request) =>
@@ -1111,12 +1561,25 @@ impl MemoryPane {
         }
     }
 
-    /// What a landed write says; `asked` is the retire question's subject.
-    fn landed(&self, written: MemoryWrite, asked: Option<String>) -> String {
-        let subject = self
-            .rows()
-            .iter()
-            .find(|entry| entry.id == written.entry())
+    /// The detail, while open (behind the pin and keys form too, review M1), asks for its answer
+    /// again: a write or a stale answer moved the entry's history.
+    fn reread_detail(&self, ctx: &Ctx<'_>) {
+        let view = match &self.mode {
+            Mode::Detail(view) => Some(view),
+            Mode::Facts(form) => form.back.as_deref(),
+            _ => None,
+        };
+        if let Some(view) = view {
+            self.read_detail(view.id, ctx);
+        }
+    }
+
+    /// What a landed write says; `asked` is the retire question's subject. A re-confirm adds what
+    /// became of the pin (MOD-166 M3 D5): the commit it moved to is the re-read entry's, so with
+    /// no re-read (`reread` false) the sentence names none.
+    fn landed(&self, written: MemoryWrite, asked: Option<String>, reread: bool) -> String {
+        let row = self.rows().iter().find(|entry| entry.id == written.entry());
+        let subject = row
             .map(|entry| entry.subject.clone())
             .or(asked)
             .map(|subject| quoted(&subject));
@@ -1124,18 +1587,48 @@ impl MemoryPane {
             MemoryWrite::Created { .. } | MemoryWrite::Amended { .. } => "saved",
             MemoryWrite::Retired { .. } => "retired",
             MemoryWrite::Superseded { .. } => "replaced",
+            MemoryWrite::Reconfirmed { .. } => "re-confirmed",
+            MemoryWrite::Trusted { trusted: true, .. } => "trusted",
+            MemoryWrite::Trusted { trusted: false, .. } => "untrusted",
+            MemoryWrite::FactsSet { .. } => "saved pin and keys",
         };
-        match subject {
-            Some(subject) => format!("{verb} `{subject}`"),
+        // The pin and keys are the entry's: "saved pin and keys of `x`" (review L2).
+        let of = if matches!(written, MemoryWrite::FactsSet { .. }) {
+            " of"
+        } else {
+            ""
+        };
+        let mut said = match subject {
+            Some(subject) => format!("{verb}{of} `{subject}`"),
             None => verb.to_owned(),
+        };
+        if let MemoryWrite::Reconfirmed { pin, .. } = written {
+            match pin {
+                PinMove::Moved => {
+                    let commit = row
+                        .filter(|_| reread)
+                        .and_then(|entry| entry.freshness.pin.as_ref())
+                        .map(|pin| pin.commit.chars().take(COMMIT_SHOWN).collect::<String>());
+                    said.push_str(DOT);
+                    match commit {
+                        Some(commit) => said.push_str(&format!("pin moved to {commit}")),
+                        None => said.push_str("pin moved"),
+                    }
+                }
+                PinMove::Kept { why } => said.push_str(&format!("{DOT}pin kept: {why}")),
+                PinMove::Unchanged => said.push_str(&format!("{DOT}pin already at the head")),
+                PinMove::Unpinned => {}
+            }
         }
+        said
     }
 
     /// A missed version: an open editor of `head` keeps its text and takes the head's version
     /// while the entry is live; a closed entry ends the edit.
     fn on_stale(&mut self, head: &MemoryEntry, keys: &Keys) {
         let live = head.state.is_live();
-        if !self.targets(head.id) {
+        // The detail has no text to keep: it shows the re-read row and reads its answer again.
+        if !self.targets(head.id) || matches!(self.mode, Mode::Detail(_)) {
             self.notice = Some(Notice::Error(
                 "changed elsewhere; nothing was written".to_owned(),
             ));
@@ -1145,6 +1638,7 @@ impl MemoryPane {
             match core::mem::take(&mut self.mode) {
                 // The holder of the subject closed: the draft goes back to its editor.
                 Mode::Clash { editor, .. } => self.mode = Mode::Body(editor),
+                Mode::Facts(form) => self.mode = form.leave(),
                 _ => self.mode = Mode::Browse,
             }
             self.notice = Some(Notice::Error(CLOSED_ELSEWHERE.to_owned()));
@@ -1183,6 +1677,10 @@ impl MemoryPane {
                 *in_flight = false;
                 keys.label(views::MEMORY_RETIRE, Act::ConfirmYes)
             }
+            Mode::Facts(form) => {
+                form.rebase(head);
+                keys.label(views::MEMORY_FACTS, Act::FormSave)
+            }
             Mode::Clash { existing, editor } => {
                 **existing = head.clone();
                 // An amend's question offers no replace (O-1): name the key it does offer.
@@ -1193,7 +1691,7 @@ impl MemoryPane {
                     }
                 }
             }
-            Mode::Browse => None,
+            Mode::Browse | Mode::Detail(_) => None,
         };
         self.notice = Some(Notice::Error(changed_elsewhere(retry.as_deref())));
     }
@@ -1246,6 +1744,24 @@ impl MemoryPane {
                     wrapped(&existing.body, width.saturating_sub(4).max(1))
                         .into_iter()
                         .map(|line| Line::styled(format!("    {line}"), theme.dim)),
+                );
+                frame.render_widget(Paragraph::new(lines), pane);
+            }
+            Mode::Detail(view) => self.render_detail(frame, pane, view, ctx),
+            Mode::Facts(form) => {
+                let mut lines = vec![
+                    Line::styled(
+                        format!("pin and keys of `{}`", quoted(&form.subject)),
+                        theme.base,
+                    ),
+                    Line::default(),
+                ];
+                lines.extend(form.form().lines(pane.width, ctx.accent(), theme));
+                lines.push(Line::default());
+                lines.extend(
+                    wrapped(FACTS_HELP, usize::from(pane.width).max(1))
+                        .into_iter()
+                        .map(|line| Line::styled(line, theme.dim)),
                 );
                 frame.render_widget(Paragraph::new(lines), pane);
             }
@@ -1310,7 +1826,7 @@ impl MemoryPane {
                 kind: RowKind::Item,
             });
             if index == self.cursor {
-                for line in wrapped(&entry.body, width.saturating_sub(4).max(1)) {
+                for line in note_lines(entry, width.saturating_sub(4).max(1)) {
                     rows.push(list::Row {
                         line: Line::styled(format!("    {line}"), theme.dim),
                         kind: RowKind::Note,
@@ -1331,6 +1847,33 @@ impl MemoryPane {
             ctx.accent(),
             theme,
         );
+        self.scroll.set(Some(ScrollSpan::new(total, offset)));
+    }
+
+    /// The detail of `view`'s entry, from its row in the list and the store's answer, scrolled.
+    /// With the row gone from the list, the list's own state says why (offline, refused), or
+    /// that the entry left it.
+    fn render_detail(&self, frame: &mut Frame<'_>, area: Rect, view: &DetailView, ctx: &Ctx<'_>) {
+        let theme = ctx.theme;
+        let Some(entry) = self.rows().iter().find(|entry| entry.id == view.id) else {
+            if self.offline || self.refused.is_some() || !self.read {
+                self.render_list(frame, area, ctx);
+            } else {
+                frame.render_widget(
+                    Paragraph::new(Line::styled(ENTRY_LEFT_THE_LIST, theme.dim)),
+                    area,
+                );
+            }
+            return;
+        };
+        let width = usize::from(area.width.saturating_sub(1)).max(1);
+        let lines = detail_lines(entry, view.read.as_read(), width, theme);
+        let total = lines.len();
+        let max_offset = total.saturating_sub(usize::from(area.height));
+        view.max_offset.set(max_offset);
+        let offset = view.offset.min(max_offset);
+        let shown: Vec<Line<'static>> = lines.into_iter().skip(offset).collect();
+        frame.render_widget(Paragraph::new(shown), area);
         self.scroll.set(Some(ScrollSpan::new(total, offset)));
     }
 
@@ -1394,20 +1937,55 @@ fn rebase(target: &mut Target, head: &MemoryEntry) {
     }
 }
 
-/// One list row: `{kind:<8} {subject:<column}  {state:<10}  {source:<6}  {confirmed_at:%Y-%m-%d}`
-/// (D20; MOD-164 D12 adds the source, `person` or `run`), the subject padded in display cells;
+/// One list row: `{kind:<8} {subject:<column}  {state:<20}  {source:<6}
+/// {confirmed_at:%Y-%m-%d}{trusted}` (D20; MOD-164 D12 adds the source, `person` or `run`;
+/// MOD-166 M3 D8 the suspicion's reason and `  trusted`), the subject padded in display cells;
 /// one wider than `column` pushes its own row's tail only.
 fn row_line(entry: &MemoryEntry, column: usize) -> String {
     let pad = column.saturating_sub(cell_width(&entry.subject));
     format!(
-        "{:<8} {}{}  {:<10}  {:<6}  {}",
+        "{:<8} {}{}  {:<20}  {:<6}  {}{}",
         entry.kind.as_str(),
         entry.subject,
         " ".repeat(pad),
-        entry.state.as_str(),
+        state_text(entry),
         entry.source.as_str(),
-        entry.confirmed_at.format("%Y-%m-%d")
+        entry.confirmed_at.format("%Y-%m-%d"),
+        if entry.freshness.trusted {
+            "  trusted"
+        } else {
+            ""
+        }
     )
+}
+
+/// The list's state column (MOD-166 M3 D8): `active`, `superseded`, `retired`, or
+/// `suspect: <reason>` (`suspect` alone when no reason was read).
+fn state_text(entry: &MemoryEntry) -> String {
+    match (entry.state, &entry.freshness.suspect) {
+        (MemoryState::Suspect, Some(suspicion)) => {
+            format!("suspect: {}", suspicion.reason.as_str())
+        }
+        (state, _) => state.as_str().to_owned(),
+    }
+}
+
+/// The cursor row's notes, wrapped to `width` (MOD-166 M3 D8): the body, then for a suspect
+/// entry `suspect since <date>` and, when a re-validation turn left one, `note: <note>`.
+fn note_lines(entry: &MemoryEntry, width: usize) -> Vec<String> {
+    let mut lines = wrapped(&entry.body, width);
+    if entry.state == MemoryState::Suspect {
+        if let Some(suspicion) = &entry.freshness.suspect {
+            lines.extend(wrapped(
+                &format!("suspect since {}", suspicion.since.format("%Y-%m-%d")),
+                width,
+            ));
+        }
+        if let Some(note) = &entry.freshness.suspect_note {
+            lines.extend(wrapped(&format!("note: {note}"), width));
+        }
+    }
+    lines
 }
 
 /// The body editor's lines: its header, then the area.
@@ -1431,6 +2009,56 @@ fn body_lines(editor: &BodyEditor, width: u16, height: u16, theme: &Theme) -> Ve
             .lines(width, height.saturating_sub(1), true, theme),
     );
     lines
+}
+
+/// The pin and keys form's paths (D10): split on whitespace and commas, each normalised as the
+/// store does ([`normalise_pin_path`]), duplicates dropped in order, at most
+/// [`MEMORY_PIN_PATHS_MAX`]. The refusal names the path.
+fn facts_paths(text: &str) -> Result<Vec<String>, String> {
+    let mut paths: Vec<String> = Vec::new();
+    for raw in split_list(text) {
+        let Some(path) = normalise_pin_path(raw) else {
+            return Err(format!(
+                "paths: `{}` is not a relative path in the repo",
+                quoted(raw)
+            ));
+        };
+        if !paths.contains(&path) {
+            paths.push(path);
+        }
+    }
+    if paths.len() > MEMORY_PIN_PATHS_MAX {
+        return Err(format!(
+            "paths: at most {MEMORY_PIN_PATHS_MAX} paths in a pin, not {}",
+            paths.len()
+        ));
+    }
+    Ok(paths)
+}
+
+/// The pin and keys form's requirement keys (D10): split on whitespace and commas, duplicates
+/// dropped in order (the store's rule), at most [`MEMORY_STAMPS_MAX`]. Whether each names a
+/// requirement of the project is the store's to say.
+fn facts_keys(text: &str) -> Result<Vec<String>, String> {
+    let mut keys: Vec<String> = Vec::new();
+    for key in split_list(text) {
+        if !keys.iter().any(|known| known == key) {
+            keys.push(key.to_owned());
+        }
+    }
+    if keys.len() > MEMORY_STAMPS_MAX {
+        return Err(format!(
+            "requirements: at most {MEMORY_STAMPS_MAX} requirement keys, not {}",
+            keys.len()
+        ));
+    }
+    Ok(keys)
+}
+
+/// `text`'s words, split on whitespace and commas.
+fn split_list(text: &str) -> impl Iterator<Item = &str> {
+    text.split(|c: char| c.is_whitespace() || c == ',')
+        .filter(|word| !word.is_empty())
 }
 
 /// A `TextArea` over `text` with the cursor at the end.
@@ -1473,6 +2101,9 @@ fn in_flight(busy: &str) -> String {
         "amend_memory_entry" => "saving the entry",
         "retire_memory_entry" => "retiring the entry",
         "supersede_memory_entry" => "replacing the entry",
+        "reconfirm_memory_entry" => "re-confirming the entry",
+        "set_memory_trusted" => "marking the entry",
+        "set_memory_facts" => "saving the pin and keys",
         _ => "writing",
     };
     format!("still {doing} \u{2014} wait for the store's answer")
@@ -1481,11 +2112,11 @@ fn in_flight(busy: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::memory::REQUEST_NAMES;
+    use crate::memory::WRITE_NAMES;
 
     #[test]
     fn a_write_in_flight_reads_in_words() {
-        for name in &REQUEST_NAMES[1..] {
+        for name in &WRITE_NAMES {
             assert!(!in_flight(name).contains("writing"), "{name}");
             assert!(!in_flight(name).contains('_'), "{}", in_flight(name));
         }

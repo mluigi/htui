@@ -1,0 +1,36 @@
+---
+source: crates/htui/tests/it/settings_memory.rs
+expression: shown
+---
+memory · vulkan-tutorials
+why this is here
+  fact · Shader dir · suspect · v3
+  written by run a1b2c3d4 (item VK-12, claude-opus-5-5, commit 0123456789ab) on 2026-11-01
+
+evidence
+  step b1000000: "Shaders load from assets/shaders at startup."
+  step b2000000: "The pipeline reads every .spv under assets/shaders."
+
+freshness
+  trusted: no
+  person-touched: yes
+  pin: shaders-repo @ fedcba987654: assets/shaders, src/pipeline.rs (box c0ffee00)
+  stamps: R-GFX-3 v3, R-GFX-7 v1
+  suspect: pin since 2026-11-04
+  note: the shaders moved but the rule holds
+
+usage
+  shown 12 · done 9 · failed 2; since the last confirm: shown 3 · failed 1
+
+shown in
+  2026-11-06 a2000000 VK-12 done · 2 steps, 0 failed
+  2026-11-05 a3000000 - failed · 1 steps, 1 failed
+
+revisions
+  v3 2026-11-04 suspected suspect by htui
+  v2 2026-11-03 reconfirmed active by person
+  v1 2026-11-02 created active by htui
+
+
+
+j/k scroll · c re-confirm · t trust · p pin · Esc back

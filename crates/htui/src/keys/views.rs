@@ -309,9 +309,20 @@ pub const HIERARCHY_DELETE_WARN: Stack<'static> =
     Stack::new(&[Layer::view(Context::SettingsHierarchy, &[]), CONFIRM, MODAL]);
 
 /// Settings > Hierarchy > Memory, the list (MOD-163 D22). The pane captures input, so no
-/// `SETTINGS` layer: sections do not cycle while it is open.
+/// `SETTINGS` layer: sections do not cycle while it is open. MOD-166 M3 D7 adds the entry's
+/// detail, re-confirm, trust mark, and pin and keys form.
 pub const MEMORY_BROWSE: Stack<'static> = Stack::new(&[
-    Layer::view(Context::SettingsMemory, &[Act::MemoryBody, Act::MemoryAll]),
+    Layer::view(
+        Context::SettingsMemory,
+        &[
+            Act::MemoryBody,
+            Act::MemoryAll,
+            Act::MemoryDetail,
+            Act::MemoryReconfirm,
+            Act::MemoryTrust,
+            Act::MemoryFacts,
+        ],
+    ),
     Layer::only(
         Context::Common,
         &[Act::New, Act::Edit, Act::Delete, Act::Back],
@@ -357,6 +368,27 @@ pub const MEMORY_CLASH: Stack<'static> = Stack::new(&[
 pub const MEMORY_CLASH_AMEND: Stack<'static> = Stack::new(&[
     Layer::view(Context::SettingsMemory, &[Act::MemoryClashEdit]),
     BACK,
+    MODAL,
+]);
+
+/// Settings > Hierarchy > Memory, one entry's detail (MOD-166 M3 D9): the three actions work as
+/// in the list, the list's moves scroll it, `Back` returns to the list.
+pub const MEMORY_DETAIL: Stack<'static> = Stack::new(&[
+    Layer::view(
+        Context::SettingsMemory,
+        &[Act::MemoryReconfirm, Act::MemoryTrust, Act::MemoryFacts],
+    ),
+    BACK,
+    LIST,
+    MODAL,
+]);
+
+/// Settings > Hierarchy > Memory, a person's entry's pin paths and requirement keys (MOD-166 M3
+/// D10): two text rows, the `MEMORY_EDIT` shape with a save.
+pub const MEMORY_FACTS: Stack<'static> = Stack::new(&[
+    Layer::view(Context::SettingsMemory, &[]),
+    FIELD,
+    FORM_ALL,
     MODAL,
 ]);
 
@@ -1620,6 +1652,8 @@ mod tests {
         MEMORY_RETIRE,
         MEMORY_CLASH,
         MEMORY_CLASH_AMEND,
+        MEMORY_DETAIL,
+        MEMORY_FACTS,
         DOCUMENTS_BROWSE,
         DOCUMENTS_VIEW,
         DOCUMENTS_FORM,
@@ -1798,6 +1832,33 @@ mod tests {
         Keys::compiled().actions(stack, chord(spec))
     }
 
+    /// MOD-166 M3 D7: the memory pane's four new acts are rebound through `[settings.memory]`,
+    /// in the list and over the detail alike.
+    #[test]
+    fn the_memory_entry_acts_are_configurable() {
+        let rebound = crate::keys::load_str(
+            "version = 2\n[settings.memory]\ndetail = [\"v\"]\nreconfirm = [\"ctrl-k\"]\n\
+             trust = [\"T\"]\npin = [\"P\"]\n",
+        )
+        .expect("the file loads");
+        assert_eq!(
+            rebound.actions(MEMORY_BROWSE, chord("v")),
+            [Act::MemoryDetail]
+        );
+        assert_eq!(rebound.actions(MEMORY_BROWSE, chord("enter")), []);
+        for stack in [MEMORY_BROWSE, MEMORY_DETAIL] {
+            assert_eq!(
+                rebound.actions(stack, chord("ctrl-k")),
+                [Act::MemoryReconfirm]
+            );
+            assert_eq!(rebound.actions(stack, chord("T")), [Act::MemoryTrust]);
+            assert_eq!(rebound.actions(stack, chord("P")), [Act::MemoryFacts]);
+            assert_eq!(rebound.actions(stack, chord("c")), []);
+            assert_eq!(rebound.actions(stack, chord("t")), []);
+            assert_eq!(rebound.actions(stack, chord("p")), []);
+        }
+    }
+
     /// MOD-112 M5 D12: the item form's reject is `ctrl-r` by default, and a `keys.toml`
     /// rebinding moves it.
     #[test]
@@ -1958,6 +2019,27 @@ mod tests {
             [Act::FormNextField, Act::FieldLineDown]
         );
         assert_eq!(resolve(MEMORY_RETIRE, "y"), [Act::ConfirmYes]);
+        // MOD-166 M3 D7: the entry's detail, re-confirm, trust mark, and pin and keys form, in
+        // the list and (but the detail itself) over the detail, whose `j`/`k` scroll it.
+        assert_eq!(resolve(MEMORY_BROWSE, "enter"), [Act::MemoryDetail]);
+        assert_eq!(resolve(MEMORY_BROWSE, "c"), [Act::MemoryReconfirm]);
+        assert_eq!(resolve(MEMORY_BROWSE, "t"), [Act::MemoryTrust]);
+        assert_eq!(resolve(MEMORY_BROWSE, "p"), [Act::MemoryFacts]);
+        assert_eq!(resolve(MEMORY_DETAIL, "c"), [Act::MemoryReconfirm]);
+        assert_eq!(resolve(MEMORY_DETAIL, "t"), [Act::MemoryTrust]);
+        assert_eq!(resolve(MEMORY_DETAIL, "p"), [Act::MemoryFacts]);
+        assert_eq!(resolve(MEMORY_DETAIL, "esc"), [Act::Back]);
+        assert_eq!(resolve(MEMORY_DETAIL, "j"), [Act::ListDown]);
+        assert_eq!(resolve(MEMORY_DETAIL, "k"), [Act::ListUp]);
+        assert_eq!(resolve(MEMORY_DETAIL, "enter"), []);
+        assert_eq!(resolve(MEMORY_DETAIL, "e"), []);
+        assert_eq!(resolve(MEMORY_DETAIL, "q"), []);
+        assert_eq!(resolve(MEMORY_FACTS, "ctrl-s"), [Act::FormSave]);
+        assert_eq!(resolve(MEMORY_FACTS, "esc"), [Act::FieldCancel]);
+        assert_eq!(resolve(MEMORY_FACTS, "tab"), [Act::FormNextField]);
+        assert_eq!(resolve(MEMORY_FACTS, "p"), []);
+        assert!(MEMORY_FACTS.captures_text());
+        assert!(!MEMORY_DETAIL.captures_text());
         // MOD-133 M2 E8: the repo editor's `integrate` row is a choice, so the Hierarchy editor
         // resolves as the memory form (kind choice and text field) does.
         assert_eq!(
@@ -2451,6 +2533,7 @@ mod tests {
                 "HIERARCHY_EDITOR",
                 "MEMORY_EDIT",
                 "MEMORY_BODY",
+                "MEMORY_FACTS",
                 "DOCUMENTS_FORM",
                 "KINDS_EDITOR",
                 "GRAPH_EDITOR_NODE_FORM",
@@ -2567,7 +2650,8 @@ mod tests {
         // MOD-127 M3 T10: the Commands view's three, 104; M3 T11: the Env presets view's, 107.
         // MOD-179 M2: the Boxes code tools list and its install question, 109.
         // MOD-43 M1 P11: the run-on picker's, 110.
-        assert_eq!(views.len(), 110);
+        // MOD-166 M3 D7: the memory entry detail's and its pin and keys form's, 112.
+        assert_eq!(views.len(), 112);
         for &&(phrase, stack) in &views {
             let first = stack.layers()[0];
             assert!(first.inherits(), "{phrase}: layer 0 is not a view layer");

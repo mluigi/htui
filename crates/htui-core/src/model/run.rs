@@ -3030,6 +3030,7 @@ mod tests {
                 subject: "Build cache".to_owned(),
                 body: "Clear target/.".to_owned(),
                 source: MemorySource::Person,
+                trusted: false,
             }],
         });
         let value = serde_json::to_value(&with).expect("encodes");

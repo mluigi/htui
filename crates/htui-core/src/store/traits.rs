@@ -3459,6 +3459,56 @@ pub trait WriteStore: ReadStore {
         box_id: Option<BoxId>,
     ) -> Result<MemoryUpdate>;
 
+    /// A person sets their entry's pin and requirement stamps (MOD-166 M3 D3): compare-and-set.
+    /// The stamps are **replaced** (an empty `facts.requirement_keys` clears them); the pin moves
+    /// as `facts.pin` says ([`MemoryPinChange`](crate::model::MemoryPinChange)): `Keep` leaves its
+    /// repo, commit, paths and box exactly as stored and checks nothing about it, `Clear` clears
+    /// it, `Set` replaces it, its commit stored trimmed and its box `box_id`. The keys are
+    /// trimmed, blank ones and repeats dropped, in order; each is stamped at the current id, key and
+    /// version of the requirement of the entry's project that has it (a withdrawn one included,
+    /// as a run's stamp of one is). `version + 1` and a revision `facts_set` by `author_id` on
+    /// `box_id`. The state, the suspicion, the text, `confirmed_at`, the usage baseline and the
+    /// marks stay; `suspect_note` clears (M2's rule).
+    ///
+    /// Checked in this order: NotFound, divergence, closed ([`memory_entry_closed`]), an entry
+    /// that is not a person's (`Constraint(`[`MEMORY_FACTS_PERSON_ONLY`]`)`), a set pin's shape
+    /// ([`memory_pin_is_well_formed`], else `Constraint(`[`MEMORY_PIN_REFUSED`]`)`), a set pin's
+    /// repo a repo of the entry's project (else
+    /// `Constraint(`[`MEMORY_PIN_OUTSIDE_THE_PROJECT`]`)`), more than
+    /// [`MEMORY_STAMPS_MAX`](crate::model::MEMORY_STAMPS_MAX) distinct keys
+    /// (`Constraint(`[`memory_stamps_too_many`]`())`), the first key no requirement of the
+    /// entry's project has (`Constraint(`[`memory_stamp_unknown`]`(key))`; a key is unique in a
+    /// project, so one names at most one requirement, and another project's key, a workspace's
+    /// `W-` key included, is unknown here), author, box. A refusal writes nothing.
+    ///
+    /// # Errors
+    /// The refusals above, as [`amend_memory_entry`](WriteStore::amend_memory_entry) answers
+    /// NotFound, author and box.
+    async fn set_memory_facts(
+        &self,
+        id: MemoryEntryId,
+        expected_version: i32,
+        facts: crate::model::MemoryFacts,
+        author_id: UserId,
+        box_id: Option<BoxId>,
+    ) -> Result<MemoryUpdate>;
+
+    /// The newest runs whose prompts showed entry `id` (MOD-166 M3 D2), for the Settings detail
+    /// view. Of the newest [`MEMORY_SHOWINGS_SCAN_RUNS`](crate::model::MEMORY_SHOWINGS_SCAN_RUNS)
+    /// runs of the entry's project by `(queued_at DESC, id DESC)`, those with at least one step
+    /// whose `trim_record.memory.shown` is an array holding an element whose `id` is `id`'s text:
+    /// one row per run, newest first, at most
+    /// [`MEMORY_SHOWINGS_MAX`](crate::model::MEMORY_SHOWINGS_MAX). A run older than the scanned
+    /// ones is never looked at, so the answer is a recent window, not a history. An unknown entry
+    /// answers `vec![]`.
+    ///
+    /// A read on `WriteStore` by [`open_permissions`](Self::open_permissions)' precedent: a run
+    /// step's `trim_record` is read live, and memory is not mirrored.
+    ///
+    /// # Errors
+    /// The backend's own failures only.
+    async fn memory_showings(&self, id: MemoryEntryId) -> Result<Vec<crate::model::MemoryShowing>>;
+
     // ---- MOD-130 M1: execution targets (P4, P6, P9, blueprint B2, B10) -------------------------
 
     /// Creates a target, unbound (MOD-130 M1, P4), with both stamps equal. Decided in this order,
@@ -5249,6 +5299,50 @@ pub const MEMORY_PIN_REFUSED: &str = "memory_pin_refused";
 /// project's. A stable code word.
 pub const MEMORY_PIN_OUTSIDE_THE_PROJECT: &str = "memory_pin_outside_the_project";
 
+/// MOD-166 M3 D3, D4: [`WriteStore::set_memory_facts`] sets the pin and keys of a person's entry
+/// only; a run's entry keeps the pin and keys its run wrote. A stable code word.
+pub const MEMORY_FACTS_PERSON_ONLY: &str = "memory_facts_person_only";
+
+/// MOD-166 M3 D3: [`WriteStore::set_memory_facts`] names more than
+/// [`MEMORY_STAMPS_MAX`](crate::model::MEMORY_STAMPS_MAX) distinct requirement keys.
+#[must_use]
+pub fn memory_stamps_too_many() -> String {
+    format!(
+        "a memory entry rests on at most {} requirements",
+        crate::model::MEMORY_STAMPS_MAX
+    )
+}
+
+/// MOD-166 M3 D3: [`WriteStore::set_memory_facts`] names `key`, which no requirement of the
+/// entry's project has.
+#[must_use]
+pub fn memory_stamp_unknown(key: &str) -> String {
+    format!("no requirement of this project has the key `{key}`")
+}
+
+/// MOD-166 M3 D3: [`WriteStore::set_memory_facts`]'s keys, each trimmed, a blank one and a
+/// repeat dropped, in the order named; more than
+/// [`MEMORY_STAMPS_MAX`](crate::model::MEMORY_STAMPS_MAX) distinct is
+/// [`memory_stamps_too_many`]'s refusal, answered as soon as the count passes the bound (R1a L3:
+/// a huge list costs no more than the bound's worth of comparisons per key). Shared so the two
+/// stores cannot disagree.
+///
+/// # Errors
+/// [`memory_stamps_too_many`]'s text, for the caller to wrap as a `Constraint`.
+pub fn memory_fact_keys(raw: &[String]) -> core::result::Result<Vec<String>, String> {
+    let mut keys: Vec<String> = Vec::new();
+    for key in raw.iter().map(|key| key.trim()) {
+        if key.is_empty() || keys.iter().any(|kept| kept == key) {
+            continue;
+        }
+        if keys.len() == crate::model::MEMORY_STAMPS_MAX {
+            return Err(memory_stamps_too_many());
+        }
+        keys.push(key.to_owned());
+    }
+    Ok(keys)
+}
+
 /// MOD-166 D4 step 3a: whether `pin`'s commit and paths are well-formed for a run's write: a
 /// non-blank commit ([`memory_pin_commit`]), 1 to
 /// [`MEMORY_PIN_PATHS_MAX`](crate::model::MEMORY_PIN_PATHS_MAX) distinct paths, each a fixed
@@ -6783,6 +6877,42 @@ mod tests {
             super::run_memory_stamps(&keys, &many),
             many[..MEMORY_STAMPS_MAX].to_vec(),
             "at most MEMORY_STAMPS_MAX, the first named"
+        );
+    }
+
+    /// MOD-166 M3 R1a L3: the facts keys are trimmed, blank ones and repeats dropped, in order;
+    /// more than `MEMORY_STAMPS_MAX` distinct is refused, and a huge list is refused as soon as
+    /// the count passes the bound, never compared whole.
+    #[test]
+    fn memory_fact_keys_drops_blanks_and_repeats_and_stops_early() {
+        use crate::model::MEMORY_STAMPS_MAX;
+
+        let owned = |keys: &[&str]| keys.iter().map(|key| (*key).to_owned()).collect::<Vec<_>>();
+        assert_eq!(
+            super::memory_fact_keys(&owned(&["", " R-A-1 ", "  ", "R-B-1", "R-A-1", "\t\n"])),
+            Ok(owned(&["R-A-1", "R-B-1"])),
+            "trimmed, blanks and repeats dropped, in order"
+        );
+        assert_eq!(
+            super::memory_fact_keys(&owned(&["", " "])),
+            Ok(Vec::new()),
+            "only blanks is no key"
+        );
+        let five = owned(&["a", "", "b", "c", " ", "d", "e", "a", ""]);
+        assert_eq!(
+            super::memory_fact_keys(&five).map(|keys| keys.len()),
+            Ok(MEMORY_STAMPS_MAX),
+            "blanks do not count towards the bound"
+        );
+        assert_eq!(
+            super::memory_fact_keys(&owned(&["a", "b", "c", "d", "e", "f"])),
+            Err(super::memory_stamps_too_many()),
+        );
+        let huge: Vec<String> = (0..1_000_000).map(|n| format!("R-H-{n}")).collect();
+        assert_eq!(
+            super::memory_fact_keys(&huge),
+            Err(super::memory_stamps_too_many()),
+            "a huge list is refused at the sixth distinct key"
         );
     }
 

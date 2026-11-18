@@ -69,7 +69,7 @@ use crate::follow::{FOLLOW_POLL, Follower, Followers, HintBatch, HintGate};
 use crate::hand_written::{self, DocumentFormContext, HandText};
 use crate::hierarchy::{self, HierarchySnapshot, InferReport, MirrorAfterDelete, ScopeWrite};
 use crate::item_writes::{self, ItemDivergence, ItemFormContext, ItemWrite};
-use crate::memory::{self, MemoryWrite};
+use crate::memory::{self, MemoryDetail, MemoryWrite};
 use crate::owner_documents::{self, DocumentOwner};
 use crate::persona_import::PersonaImports;
 use crate::persona_settings::{self, PersonaWrite};
@@ -1514,6 +1514,60 @@ pub enum StoreRequest {
         /// The new entry's checked body.
         body: MemoryBody,
     },
+    /// MOD-166 M3 D6: what the detail view shows beside the listed row: the entry's revisions,
+    /// the runs that showed it, the project's repo names and the provenance item's key. Answered
+    /// with [`StoreReply::MemoryDetail`]; refused offline before anything is sent, as a write is.
+    MemoryDetail {
+        /// The entry's project.
+        project: ProjectId,
+        /// The entry.
+        id: MemoryEntryId,
+    },
+    /// A person's compare-and-set re-confirm (MOD-166 M3 D5): the pin moves to its repo's head on
+    /// this box when that head holds every pinned path. `MemoryWritten`, `MemoryStale`, or
+    /// `Failed`.
+    ReconfirmMemoryEntry {
+        /// The entry's project.
+        project: ProjectId,
+        /// The pane's toggle.
+        all: bool,
+        /// The entry.
+        id: MemoryEntryId,
+        /// The version the pane read.
+        expected: i32,
+    },
+    /// A person's compare-and-set trust mark (MOD-166 M3 D4): `MemoryWritten`, `MemoryStale`, or
+    /// `Failed`.
+    SetMemoryTrusted {
+        /// The entry's project.
+        project: ProjectId,
+        /// The pane's toggle.
+        all: bool,
+        /// The entry.
+        id: MemoryEntryId,
+        /// The version the pane read.
+        expected: i32,
+        /// The mark to write.
+        trusted: bool,
+    },
+    /// A person's pin paths and requirement keys for their entry (MOD-166 M3 D3, D5), both
+    /// replacing what it holds; the worker reads the pin's repo and commit from this box's
+    /// checkouts. `MemoryWritten`, `MemoryStale`, or `Failed` (a D5 refusal included). Paths and
+    /// keys are not secrets, so they print (A3).
+    SetMemoryFacts {
+        /// The entry's project.
+        project: ProjectId,
+        /// The pane's toggle.
+        all: bool,
+        /// The entry.
+        id: MemoryEntryId,
+        /// The version the pane read.
+        expected: i32,
+        /// The pin's paths; none clears the pin.
+        paths: Vec<String>,
+        /// The requirement keys; none clears the stamps.
+        keys: Vec<String>,
+    },
     /// MOD-13 milestone 2 D3: the read that opens the Backlog's item form; answered with
     /// [`StoreReply::ItemForm`]. Refused offline (D2). For an edit, `project` must be the item's.
     ItemForm {
@@ -1859,12 +1913,16 @@ impl StoreRequest {
             Self::CiteRequirement { .. } => "cite_requirement",
             Self::UnciteRequirement { .. } => "uncite_requirement",
             Self::ReconfirmCitation { .. } => "reconfirm_citation",
-            // The five of `memory::REQUEST_NAMES`, in that order (MOD-163 D21).
+            // The nine of `memory::REQUEST_NAMES`, in that order (MOD-163 D21, MOD-166 M3 D6).
             Self::MemoryEntries { .. } => "memory_entries",
             Self::CreateMemoryEntry { .. } => "create_memory_entry",
             Self::AmendMemoryEntry { .. } => "amend_memory_entry",
             Self::RetireMemoryEntry { .. } => "retire_memory_entry",
             Self::SupersedeMemoryEntry { .. } => "supersede_memory_entry",
+            Self::MemoryDetail { .. } => "memory_detail",
+            Self::ReconfirmMemoryEntry { .. } => "reconfirm_memory_entry",
+            Self::SetMemoryTrusted { .. } => "set_memory_trusted",
+            Self::SetMemoryFacts { .. } => "set_memory_facts",
             // The six of `item_writes::REQUEST_NAMES`, in that order (MOD-13 milestone 2,
             // MOD-112 M5 D12).
             Self::ItemForm { .. } => "item_form",
@@ -2474,6 +2532,15 @@ pub enum StoreReply {
         project: ProjectId,
         /// The live entry that holds the subject.
         existing: Box<MemoryEntry>,
+    },
+    /// Answer to [`StoreRequest::MemoryDetail`] (MOD-166 M3 D6).
+    MemoryDetail {
+        /// The entry's project; a pane open on another project ignores this.
+        project: ProjectId,
+        /// The entry read; a view open on another entry ignores this.
+        id: MemoryEntryId,
+        /// The revisions, showings, repo names and item key.
+        detail: Box<MemoryDetail>,
     },
     /// Answer to [`StoreRequest::ItemForm`]; boxed, it carries a whole `Item`.
     ItemForm(Box<ItemFormContext>),
@@ -3319,13 +3386,17 @@ async fn try_serve(backend: &Backend, request: &StoreRequest) -> StoreResult<Sto
         | StoreRequest::CiteRequirement { .. }
         | StoreRequest::UnciteRequirement { .. }
         | StoreRequest::ReconfirmCitation { .. } => requirements::serve(backend, request).await?,
-        // The five memory requests, or-ed for the reason the arms above are (MOD-15 M3 plan F-12,
-        // MOD-163 D21).
+        // The nine memory requests, or-ed for the reason the arms above are (MOD-15 M3 plan F-12,
+        // MOD-163 D21, MOD-166 M3 D6).
         StoreRequest::MemoryEntries { .. }
         | StoreRequest::CreateMemoryEntry { .. }
         | StoreRequest::AmendMemoryEntry { .. }
         | StoreRequest::RetireMemoryEntry { .. }
-        | StoreRequest::SupersedeMemoryEntry { .. } => memory::serve(backend, request).await?,
+        | StoreRequest::SupersedeMemoryEntry { .. }
+        | StoreRequest::MemoryDetail { .. }
+        | StoreRequest::ReconfirmMemoryEntry { .. }
+        | StoreRequest::SetMemoryTrusted { .. }
+        | StoreRequest::SetMemoryFacts { .. } => memory::serve(backend, request).await?,
         // The six item requests, or-ed for the reason the arms above are: a guard does not
         // count towards exhaustivity in a wildcard-free `match` (MOD-15 M3 plan F-12, MOD-13
         // milestone 2 D1, MOD-112 M5 D12).

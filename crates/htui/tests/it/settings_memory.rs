@@ -6,18 +6,24 @@
 use chrono::{DateTime, TimeZone as _, Utc};
 use htui::app::Action;
 use htui::keys::{load_str, views};
-use htui::memory::{MemoryWrite, READ_NAME};
+use htui::memory::{
+    MemoryDetail, MemoryWrite, PIN_NO_HEAD, PIN_NOT_CHECKED_OUT, PIN_PATH_GONE, PIN_REPO_GONE,
+    PinMove, READ_NAME,
+};
 use htui::store_worker::{StoreReply, StoreRequest, serve};
 use htui::testkit::{Harness, SectionBench};
 use htui::ui::tabs::settings::hierarchy::PICK_A_PROJECT;
 use htui::ui::tabs::settings::memory::{
-    CLASH_QUESTION, CLASH_QUESTION_AMEND, CLOSED_ELSEWHERE, MEMORY_NEEDS_THE_DATABASE, UNAVAILABLE,
-    UNCHANGED,
+    CLASH_QUESTION, CLASH_QUESTION_AMEND, CLOSED_ELSEWHERE, MEMORY_NEEDS_THE_DATABASE,
+    RUN_ENTRY_FACTS, UNAVAILABLE, UNCHANGED,
 };
 use htui::ui::tabs::settings::{AgentsSection, HierarchySection, SettingsSection, SettingsTab};
 use htui_core::fixtures::ids;
 use htui_core::model::{
-    MemoryEntry, MemoryEntryId, MemoryKind, MemorySource, MemoryState, ProjectId, RunProvenance,
+    MEMORY_PIN_PATHS_MAX, MEMORY_STAMPS_MAX, MemoryBaseline, MemoryCitation, MemoryEntry,
+    MemoryEntryId, MemoryEvidence, MemoryKind, MemoryPin, MemoryRevision, MemoryShowing,
+    MemorySource, MemoryState, MemorySuspicion, MemoryUsage, ProjectId, RequirementStamp,
+    RunProvenance, RunStatus, SuspectReason,
 };
 use htui_core::store::{MemStore, ReadStore as _};
 use htui_store::Backend;
@@ -56,14 +62,15 @@ fn entry(
         source: MemorySource::Person,
         provenance: None,
         evidence: None,
-        usage: htui_core::model::MemoryUsage::default(),
+        usage: MemoryUsage::default(),
         freshness: htui_core::model::MemoryFreshness::default(),
     }
 }
 
-/// The live list, newest first: an active gotcha at version 2, an active decision, a suspect fact.
+/// The live list, newest first: an active gotcha at version 2 a person trusted, an active
+/// decision, and a fact the sweep doubted on the 4th for its pin, with a turn's note.
 fn live() -> Vec<MemoryEntry> {
-    vec![
+    let mut rows = vec![
         entry(
             1,
             MemoryKind::Gotcha,
@@ -91,7 +98,14 @@ fn live() -> Vec<MemoryEntry> {
             1,
             3,
         ),
-    ]
+    ];
+    rows[0].freshness.trusted = true;
+    rows[2].freshness.suspect = Some(MemorySuspicion {
+        reason: SuspectReason::Pin,
+        since: at(4),
+    });
+    rows[2].freshness.suspect_note = Some("the shaders moved but the rule holds".to_owned());
+    rows
 }
 
 /// Every state: the live list plus a retired and a superseded entry.
@@ -317,12 +331,18 @@ async fn the_source_column_names_a_person_or_a_run() {
     let (bench, section) = opened(Some(entries)).await;
     let shown = frame(&bench, &section);
     assert!(
-        shown.contains("active      person  2026-11-07"),
+        shown.contains("active                person  2026-11-07  trusted"),
         "a person's entry says person after its state: {shown}"
     );
+    let run_row = shown
+        .lines()
+        .find(|line| line.contains("Error crates"))
+        .unwrap_or_default();
     assert!(
-        shown.contains("active      run     2026-11-05"),
-        "a run's entry says run after its state: {shown}"
+        run_row
+            .trim_end()
+            .ends_with("active                run     2026-11-05"),
+        "a run's entry says run after its state, and an untrusted one no mark: {shown}"
     );
     insta::assert_snapshot!("source", shown);
 }
@@ -1226,4 +1246,1080 @@ async fn the_pane_renders_at_width_40() {
     narrow(&bench, &section);
     let (bench, section) = opened(None).await;
     narrow(&bench, &section);
+}
+
+/// MOD-166 M3 D8: the cursor row's notes keep the body, then for a suspect entry since when and
+/// the re-validation turn's note.
+#[tokio::test]
+async fn the_cursor_notes_of_a_suspect_entry_say_since_when_and_the_note() {
+    let (bench, mut section) = opened(Some(live())).await;
+    let first = frame(&bench, &section);
+    assert!(!shows(&first, "suspect since"), "{first}");
+
+    keys(&bench, &mut section, &["j", "j"]);
+
+    let shown = frame(&bench, &section);
+    assert!(cursor_row(&shown).contains("suspect: pin"), "{shown}");
+    let body = shown
+        .find("Shaders live under assets/shaders.")
+        .expect("the body");
+    let since = shown.find("suspect since 2026-11-04").expect("since");
+    let note = shown
+        .find("note: the shaders moved but the rule holds")
+        .expect("the note");
+    assert!(body < since && since < note, "{shown}");
+}
+
+/// `entries` with `live()[0]` pinned at `commit`.
+fn pinned_at(commit: &str) -> Vec<MemoryEntry> {
+    let mut rows = live();
+    rows[0].version = 3;
+    rows[0].freshness.pin = Some(MemoryPin {
+        repo_id: None,
+        commit: commit.to_owned(),
+        paths: vec!["build.rs".to_owned()],
+        box_id: None,
+    });
+    rows
+}
+
+/// MOD-166 M3 D4, D5: `c` re-confirms the cursor row under its version, and the landed notice
+/// says what happened to the pin.
+#[tokio::test]
+async fn c_reconfirms_under_the_rows_version_and_says_where_the_pin_went() {
+    let (bench, mut section) = opened(Some(live())).await;
+
+    bench.key(&mut section, "c");
+
+    let sent = requests(&bench);
+    assert!(
+        matches!(
+            sent.as_slice(),
+            [StoreRequest::ReconfirmMemoryEntry { project, all: false, id, expected: 2 }]
+                if *project == ids::PROJECT_VULKAN && *id == live()[0].id
+        ),
+        "{sent:?}"
+    );
+    let commit = "0123456789abcdef0123456789abcdef01234567";
+    bench.reply(
+        &mut section,
+        &StoreReply::MemoryWritten {
+            project: ids::PROJECT_VULKAN,
+            written: MemoryWrite::Reconfirmed {
+                id: live()[0].id,
+                pin: PinMove::Moved,
+            },
+            entries: Ok(pinned_at(commit)),
+        },
+    );
+    let shown = frame(&bench, &section);
+    assert!(
+        shows(
+            &shown,
+            "re-confirmed `Build cache` \u{b7} pin moved to 0123456789ab"
+        ),
+        "{shown}"
+    );
+    assert!(!shows(&shown, "0123456789abc"), "12 characters: {shown}");
+
+    let kept = [
+        PIN_PATH_GONE,
+        PIN_REPO_GONE,
+        PIN_NOT_CHECKED_OUT,
+        PIN_NO_HEAD,
+    ]
+    .map(|why| {
+        (
+            PinMove::Kept { why },
+            format!("re-confirmed `Build cache` \u{b7} pin kept: {why}"),
+        )
+    });
+    for (pin, said) in kept.into_iter().chain([
+        (
+            PinMove::Unchanged,
+            "re-confirmed `Build cache` \u{b7} pin already at the head".to_owned(),
+        ),
+        (PinMove::Unpinned, "re-confirmed `Build cache`".to_owned()),
+    ]) {
+        bench.key(&mut section, "c");
+        let sent = requests(&bench);
+        assert!(
+            matches!(
+                sent.as_slice(),
+                [StoreRequest::ReconfirmMemoryEntry { expected: 3, .. }]
+            ),
+            "the re-read version: {sent:?}"
+        );
+        bench.reply(
+            &mut section,
+            &StoreReply::MemoryWritten {
+                project: ids::PROJECT_VULKAN,
+                written: MemoryWrite::Reconfirmed {
+                    id: live()[0].id,
+                    pin,
+                },
+                entries: Ok(pinned_at(commit)),
+            },
+        );
+        let shown = frame(&bench, &section);
+        assert!(shows(&shown, &said), "{pin:?}: {shown}");
+        if pin == PinMove::Unpinned {
+            assert!(!shows(&shown, "`Build cache` \u{b7} pin"), "{shown}");
+        }
+    }
+}
+
+/// A landed re-confirm whose re-read failed has no new commit to name.
+#[tokio::test]
+async fn a_moved_pin_without_a_reread_names_no_commit() {
+    let (bench, mut section) = opened(Some(pinned_at("feedfacefeedfacefeed"))).await;
+    bench.key(&mut section, "c");
+    let _ = bench.drained();
+
+    bench.reply(
+        &mut section,
+        &StoreReply::MemoryWritten {
+            project: ids::PROJECT_VULKAN,
+            written: MemoryWrite::Reconfirmed {
+                id: live()[0].id,
+                pin: PinMove::Moved,
+            },
+            entries: Err("pool closed".to_owned()),
+        },
+    );
+
+    let shown = frame(&bench, &section);
+    assert!(
+        shows(
+            &shown,
+            "re-confirmed `Build cache` \u{b7} pin moved \u{b7} the list was not re-read: pool closed"
+        ),
+        "{shown}"
+    );
+    assert!(!shows(&shown, "feedface"), "{shown}");
+}
+
+/// MOD-166 M3 D4: `t` flips the cursor row's trust mark under its version.
+#[tokio::test]
+async fn t_flips_the_trust_mark_under_the_rows_version() {
+    let (bench, mut section) = opened(Some(live())).await;
+
+    bench.key(&mut section, "t");
+
+    let sent = requests(&bench);
+    assert!(
+        matches!(
+            sent.as_slice(),
+            [StoreRequest::SetMemoryTrusted { project, all: false, id, expected: 2, trusted: false }]
+                if *project == ids::PROJECT_VULKAN && *id == live()[0].id
+        ),
+        "a trusted row is untrusted: {sent:?}"
+    );
+    let mut fresh = live();
+    fresh[0].freshness.trusted = false;
+    bench.reply(
+        &mut section,
+        &StoreReply::MemoryWritten {
+            project: ids::PROJECT_VULKAN,
+            written: MemoryWrite::Trusted {
+                id: live()[0].id,
+                trusted: false,
+            },
+            entries: Ok(fresh.clone()),
+        },
+    );
+    assert!(shows(&frame(&bench, &section), "untrusted `Build cache`"));
+
+    keys(&bench, &mut section, &["j", "t"]);
+
+    let sent = requests(&bench);
+    assert!(
+        matches!(
+            sent.as_slice(),
+            [StoreRequest::SetMemoryTrusted { id, expected: 1, trusted: true, .. }]
+                if *id == live()[1].id
+        ),
+        "an untrusted row is trusted: {sent:?}"
+    );
+    fresh[1].freshness.trusted = true;
+    bench.reply(
+        &mut section,
+        &StoreReply::MemoryWritten {
+            project: ids::PROJECT_VULKAN,
+            written: MemoryWrite::Trusted {
+                id: live()[1].id,
+                trusted: true,
+            },
+            entries: Ok(fresh),
+        },
+    );
+    let shown = frame(&bench, &section);
+    assert!(shows(&shown, "trusted `Error crates`"), "{shown}");
+    assert!(!shows(&shown, "untrusted `Error crates`"), "{shown}");
+}
+
+/// MOD-166 M3 D11: offline, the new keys are refused in place, as edit and retire are.
+#[tokio::test]
+async fn the_entry_keys_are_refused_offline() {
+    let (bench, mut section) = opened(None).await;
+
+    for chord in ["enter", "c", "t", "p"] {
+        bench.key(&mut section, chord);
+        assert!(requests(&bench).is_empty(), "{chord} sends nothing");
+        assert_eq!(section.key_stack(), Some(views::MEMORY_BROWSE), "{chord}");
+    }
+    assert!(shows(&frame(&bench, &section), MEMORY_NEEDS_THE_DATABASE));
+}
+
+/// MOD-166 M3 D11: one write at a time; a second key over a write in flight says what it waits
+/// on and sends nothing.
+#[tokio::test]
+async fn the_entry_keys_wait_for_a_write_in_flight() {
+    let (bench, mut section) = opened(Some(live())).await;
+    bench.key(&mut section, "c");
+    assert_eq!(requests(&bench).len(), 1);
+
+    for chord in ["t", "c", "p", "enter"] {
+        bench.key(&mut section, chord);
+        assert!(requests(&bench).is_empty(), "{chord} sends nothing");
+        let shown = frame(&bench, &section);
+        assert!(shows(&shown, "still re-confirming the entry"), "{shown}");
+    }
+
+    bench.reply(
+        &mut section,
+        &StoreReply::Failed {
+            request: "reconfirm_memory_entry",
+            message: "connection closed".to_owned(),
+        },
+    );
+    bench.key(&mut section, "t");
+    assert!(
+        matches!(
+            requests(&bench).as_slice(),
+            [StoreRequest::SetMemoryTrusted { .. }]
+        ),
+        "free again"
+    );
+}
+
+/// MOD-166 M3 D4: re-confirm and trust write a live entry only; a closed one is refused in place.
+#[tokio::test]
+async fn the_entry_writes_refuse_a_closed_entry() {
+    let (bench, mut section) = opened(Some(every())).await;
+    keys(&bench, &mut section, &["j", "j", "j"]);
+
+    for chord in ["c", "t", "p"] {
+        bench.key(&mut section, chord);
+        assert!(requests(&bench).is_empty(), "{chord} sends nothing");
+        let shown = frame(&bench, &section);
+        assert!(
+            shows(
+                &shown,
+                "`Flaky test` is retired: only a live entry is written"
+            ),
+            "{chord}: {shown}"
+        );
+    }
+}
+
+/// MOD-166 M3 D4: a run's entry keeps the pin and keys its run wrote; `p` says so in place.
+#[tokio::test]
+async fn p_on_a_run_entry_is_refused_in_place() {
+    let mut entries = live();
+    entries[0] = by_run(entries[0].clone());
+    let (bench, mut section) = opened(Some(entries)).await;
+
+    bench.key(&mut section, "p");
+
+    assert!(requests(&bench).is_empty());
+    assert_eq!(section.key_stack(), Some(views::MEMORY_BROWSE));
+    let shown = frame(&bench, &section);
+    assert!(shows(&shown, RUN_ENTRY_FACTS), "{shown}");
+    assert_eq!(
+        RUN_ENTRY_FACTS,
+        "a run's entry keeps the pin and keys its run wrote: re-confirm or trust it"
+    );
+}
+
+/// MOD-166 M3 D7: the list's hint names the new keys from the keys in force.
+#[tokio::test]
+async fn the_browse_hint_names_the_entry_keys() {
+    let (bench, section) = opened(Some(live())).await;
+
+    let hint = bench.key_hint(&section);
+
+    for part in ["Enter why", "c re-confirm", "t trust", "p pin"] {
+        assert!(hint.contains(part), "{part}: {hint}");
+    }
+}
+
+/// An id of any kind from a readable UUID.
+fn uid<T: From<Uuid>>(text: &str) -> T {
+    Uuid::parse_str(text).expect("a UUID").into()
+}
+
+/// `live()[2]` ("Shader dir", suspect for its pin, with a note) as a run wrote it, at version 3:
+/// its provenance, two citations, a pin, two stamps, usage past its baseline, and a person's
+/// touch.
+fn run_entry() -> MemoryEntry {
+    let mut e = live()[2].clone();
+    e.version = 3;
+    e.source = MemorySource::Run;
+    e.provenance = Some(RunProvenance {
+        run_id: Some(uid("a1b2c3d4-0000-7000-8000-000000000001")),
+        step_id: Some(uid("b1000000-0000-7000-8000-000000000001")),
+        item_id: Some(uid("e1000000-0000-7000-8000-000000000001")),
+        agent_id: None,
+        model: Some("claude-opus-5-5".to_owned()),
+        commit: Some("0123456789abcdef0123456789abcdef01234567".to_owned()),
+    });
+    e.evidence = Some(MemoryEvidence {
+        citations: vec![
+            MemoryCitation {
+                step_id: uid("b1000000-0000-7000-8000-000000000001"),
+                quote: "Shaders load from assets/shaders at startup.".to_owned(),
+            },
+            MemoryCitation {
+                step_id: uid("b2000000-0000-7000-8000-000000000002"),
+                quote: "The pipeline reads every .spv under assets/shaders.".to_owned(),
+            },
+        ],
+    });
+    e.usage = MemoryUsage {
+        shown: 12,
+        done: 9,
+        failed: 2,
+    };
+    e.freshness.person_touched = true;
+    e.freshness.baseline = MemoryBaseline {
+        shown: 9,
+        failed: 1,
+    };
+    e.freshness.pin = Some(MemoryPin {
+        repo_id: Some(uid("f1000000-0000-7000-8000-000000000001")),
+        commit: "fedcba9876543210fedcba9876543210fedcba98".to_owned(),
+        paths: vec!["assets/shaders".to_owned(), "src/pipeline.rs".to_owned()],
+        box_id: Some(uid("c0ffee00-0000-7000-8000-000000000001")),
+    });
+    e.freshness.stamps = vec![
+        RequirementStamp {
+            requirement_id: uid("d1000000-0000-7000-8000-000000000001"),
+            key: "R-GFX-3".to_owned(),
+            version: 3,
+        },
+        RequirementStamp {
+            requirement_id: uid("d2000000-0000-7000-8000-000000000002"),
+            key: "R-GFX-7".to_owned(),
+            version: 1,
+        },
+    ];
+    e
+}
+
+/// One revision of `entry` at `version`.
+fn revision(
+    entry: &MemoryEntry,
+    version: i32,
+    reason: &str,
+    state: MemoryState,
+    by_person: bool,
+    day: u32,
+) -> MemoryRevision {
+    MemoryRevision {
+        entry_id: entry.id,
+        version,
+        kind: entry.kind,
+        subject: entry.subject.clone(),
+        body: entry.body.clone(),
+        state,
+        author_id: by_person.then_some(ids::USER),
+        box_id: None,
+        reason: reason.to_owned(),
+        created_at: at(day),
+    }
+}
+
+/// What the store answers for [`run_entry`]: its project's repo, its item's key, two runs that
+/// showed it (newest first) and its three revisions (oldest first, as the store answers).
+fn run_detail() -> MemoryDetail {
+    let e = run_entry();
+    MemoryDetail {
+        revisions: vec![
+            revision(&e, 1, "created", MemoryState::Active, false, 2),
+            revision(&e, 2, "reconfirmed", MemoryState::Active, true, 3),
+            revision(&e, 3, "suspected", MemoryState::Suspect, false, 4),
+        ],
+        showings: vec![
+            MemoryShowing {
+                run_id: uid("a2000000-0000-7000-8000-000000000002"),
+                item_id: Some(uid("e1000000-0000-7000-8000-000000000001")),
+                item_key: Some("VK-12".to_owned()),
+                status: RunStatus::Done,
+                queued_at: at(6),
+                steps: 2,
+                failed: 0,
+            },
+            MemoryShowing {
+                run_id: uid("a3000000-0000-7000-8000-000000000003"),
+                item_id: None,
+                item_key: None,
+                status: RunStatus::Failed,
+                queued_at: at(5),
+                steps: 1,
+                failed: 1,
+            },
+        ],
+        repos: vec![(
+            uid("f1000000-0000-7000-8000-000000000001"),
+            "shaders-repo".to_owned(),
+        )],
+        item_key: Some("VK-12".to_owned()),
+    }
+}
+
+/// The live list with [`run_entry`] in place of the third row.
+fn with_run_entry() -> Vec<MemoryEntry> {
+    let mut rows = live();
+    rows[2] = run_entry();
+    rows
+}
+
+/// The detail reply for `entry` carrying `detail`.
+fn detail_reply(entry: &MemoryEntry, detail: MemoryDetail) -> StoreReply {
+    StoreReply::MemoryDetail {
+        project: ids::PROJECT_VULKAN,
+        id: entry.id,
+        detail: Box::new(detail),
+    }
+}
+
+/// MOD-166 M3 D9: `Enter` opens the cursor row's detail and reads it; the two reply-fed
+/// sections (shown in, revisions) say "reading..." until the answer lands.
+#[tokio::test]
+async fn enter_opens_the_detail_and_reads_it() {
+    let (bench, mut section) = opened(Some(with_run_entry())).await;
+    keys(&bench, &mut section, &["j", "j"]);
+
+    bench.key(&mut section, "enter");
+
+    let sent = requests(&bench);
+    assert!(
+        matches!(
+            sent.as_slice(),
+            [StoreRequest::MemoryDetail { project, id }]
+                if *project == ids::PROJECT_VULKAN && *id == run_entry().id
+        ),
+        "{sent:?}"
+    );
+    assert_eq!(section.key_stack(), Some(views::MEMORY_DETAIL));
+    let shown = frame(&bench, &section);
+    assert!(shows(&shown, "why this is here"), "{shown}");
+    assert!(shows(&shown, "reading..."), "{shown}");
+    assert!(!shows(&shown, "a2000000"), "{shown}");
+
+    bench.reply(&mut section, &detail_reply(&run_entry(), run_detail()));
+
+    let shown = frame(&bench, &section);
+    assert!(!shows(&shown, "reading..."), "{shown}");
+    insta::assert_snapshot!("detail_run", shown);
+}
+
+/// D9: a person's entry cites no step: its evidence reads `none`, its source a person.
+#[tokio::test]
+async fn the_detail_of_a_persons_entry_has_no_evidence() {
+    let (bench, mut section) = opened(Some(live())).await;
+    bench.key(&mut section, "enter");
+    let _ = bench.drained();
+
+    bench.reply(
+        &mut section,
+        &detail_reply(&live()[0], MemoryDetail::default()),
+    );
+
+    let shown = frame(&bench, &section);
+    assert!(
+        shows(&shown, "gotcha \u{b7} Build cache \u{b7} active \u{b7} v2"),
+        "{shown}"
+    );
+    assert!(
+        shows(&shown, "written by a person on 2026-11-01"),
+        "{shown}"
+    );
+    assert!(shows(&shown, "evidence none"), "{shown}");
+    assert!(shows(&shown, "trusted: yes"), "{shown}");
+    assert!(shows(&shown, "pin: none"), "{shown}");
+    assert!(shows(&shown, "stamps: none"), "{shown}");
+    assert!(shows(&shown, "shown in none"), "{shown}");
+    assert!(shows(&shown, "revisions none"), "{shown}");
+}
+
+/// A9: a refused detail read leaves the view open, saying why in place of "reading...".
+#[tokio::test]
+async fn a_refused_detail_read_says_so_in_the_view() {
+    let (bench, mut section) = opened(Some(live())).await;
+    bench.key(&mut section, "enter");
+    let _ = bench.drained();
+
+    bench.reply(
+        &mut section,
+        &StoreReply::Failed {
+            request: "memory_detail",
+            message: "pool closed".to_owned(),
+        },
+    );
+
+    assert_eq!(section.key_stack(), Some(views::MEMORY_DETAIL));
+    let shown = frame(&bench, &section);
+    assert!(shows(&shown, "read failed: pool closed"), "{shown}");
+    assert!(!shows(&shown, "reading..."), "{shown}");
+}
+
+/// D9: `Back` returns to the list with the cursor on the entry the detail showed.
+#[tokio::test]
+async fn back_from_the_detail_keeps_the_cursor() {
+    let (bench, mut section) = opened(Some(live())).await;
+    keys(&bench, &mut section, &["j", "enter"]);
+    assert_eq!(section.key_stack(), Some(views::MEMORY_DETAIL));
+
+    bench.key(&mut section, "esc");
+
+    assert_eq!(section.key_stack(), Some(views::MEMORY_BROWSE));
+    let shown = frame(&bench, &section);
+    assert!(cursor_row(&shown).contains("Error crates"), "{shown}");
+}
+
+/// D9: the actions work from the detail as from the list, and the view stays open over the
+/// re-read, asking for its detail again.
+#[tokio::test]
+async fn a_reconfirm_from_the_detail_keeps_it_open_and_reads_it_again() {
+    let (bench, mut section) = opened(Some(live())).await;
+    bench.key(&mut section, "enter");
+    bench.reply(
+        &mut section,
+        &detail_reply(&live()[0], MemoryDetail::default()),
+    );
+    let _ = bench.drained();
+
+    bench.key(&mut section, "c");
+
+    let sent = requests(&bench);
+    assert!(
+        matches!(
+            sent.as_slice(),
+            [StoreRequest::ReconfirmMemoryEntry { id, expected: 2, .. }] if *id == live()[0].id
+        ),
+        "{sent:?}"
+    );
+    bench.reply(
+        &mut section,
+        &StoreReply::MemoryWritten {
+            project: ids::PROJECT_VULKAN,
+            written: MemoryWrite::Reconfirmed {
+                id: live()[0].id,
+                pin: PinMove::Unpinned,
+            },
+            entries: Ok(live()),
+        },
+    );
+    assert_eq!(section.key_stack(), Some(views::MEMORY_DETAIL));
+    let sent = requests(&bench);
+    assert!(
+        matches!(
+            sent.as_slice(),
+            [StoreRequest::MemoryDetail { id, .. }] if *id == live()[0].id
+        ),
+        "{sent:?}"
+    );
+    assert!(shows(
+        &frame(&bench, &section),
+        "re-confirmed `Build cache`"
+    ));
+}
+
+/// D7: the detail's hint names its keys from the keys in force.
+#[tokio::test]
+async fn the_detail_hint_names_its_keys() {
+    let (bench, mut section) = opened(Some(live())).await;
+    bench.key(&mut section, "enter");
+
+    let hint = bench.key_hint(&section);
+
+    for part in ["j/k scroll", "c re-confirm", "t trust", "p pin", "Esc back"] {
+        assert!(hint.contains(part), "{part}: {hint}");
+    }
+}
+
+/// `live()` with its first row (a person's) pinned to two paths and stamped with one key.
+fn with_facts() -> Vec<MemoryEntry> {
+    let mut rows = live();
+    rows[0].freshness.pin = Some(MemoryPin {
+        repo_id: Some(uid("f1000000-0000-7000-8000-000000000001")),
+        commit: "fedcba9876543210fedcba9876543210fedcba98".to_owned(),
+        paths: vec!["build.rs".to_owned(), "src/lib.rs".to_owned()],
+        box_id: None,
+    });
+    rows[0].freshness.stamps = vec![RequirementStamp {
+        requirement_id: uid("d1000000-0000-7000-8000-000000000001"),
+        key: "R-BLD-1".to_owned(),
+        version: 3,
+    }];
+    rows
+}
+
+/// MOD-166 M3 D10: `p` on a person's entry opens the form over its pin's paths and its stamps'
+/// keys.
+#[tokio::test]
+async fn p_opens_the_facts_form_prefilled() {
+    let (bench, mut section) = opened(Some(with_facts())).await;
+
+    bench.key(&mut section, "p");
+
+    assert!(requests(&bench).is_empty());
+    assert_eq!(section.key_stack(), Some(views::MEMORY_FACTS));
+    let shown = frame(&bench, &section);
+    assert!(shows(&shown, "build.rs src/lib.rs"), "{shown}");
+    assert!(shows(&shown, "R-BLD-1"), "{shown}");
+    assert!(shows(&shown, "`Build cache`"), "{shown}");
+    let hint = bench.key_hint(&section);
+    for part in ["Tab/Shift+Tab field", "Ctrl+s save", "Esc cancel"] {
+        assert!(hint.contains(part), "{part}: {hint}");
+    }
+}
+
+/// D10: a path that is not a repo path is refused in place, by name, and nothing is sent.
+#[tokio::test]
+async fn a_bad_path_is_refused_in_place_naming_it() {
+    let (bench, mut section) = opened(Some(with_facts())).await;
+    bench.key(&mut section, "p");
+    bench.paste(&mut section, " ../secrets");
+
+    bench.key(&mut section, "ctrl-s");
+
+    assert!(requests(&bench).is_empty());
+    assert_eq!(section.key_stack(), Some(views::MEMORY_FACTS));
+    let shown = frame(&bench, &section);
+    assert!(shows(&shown, "`../secrets`"), "{shown}");
+}
+
+/// D10: at most `MEMORY_PIN_PATHS_MAX` paths and `MEMORY_STAMPS_MAX` keys; more is refused in
+/// place.
+#[tokio::test]
+async fn too_many_paths_or_keys_are_refused_in_place() {
+    let (bench, mut section) = opened(Some(with_facts())).await;
+    bench.key(&mut section, "p");
+    bench.paste(&mut section, " a.rs, b.rs c.rs d.rs");
+
+    bench.key(&mut section, "ctrl-s");
+
+    assert!(requests(&bench).is_empty());
+    assert_eq!(section.key_stack(), Some(views::MEMORY_FACTS));
+    let shown = frame(&bench, &section);
+    assert!(
+        shows(&shown, &format!("at most {MEMORY_PIN_PATHS_MAX} paths")),
+        "{shown}"
+    );
+
+    let (bench, mut section) = opened(Some(with_facts())).await;
+    keys(&bench, &mut section, &["p", "tab"]);
+    bench.paste(&mut section, " R-A-1 R-A-2,R-A-3 R-A-4 R-A-5");
+
+    bench.key(&mut section, "ctrl-s");
+
+    assert!(requests(&bench).is_empty());
+    let shown = frame(&bench, &section);
+    assert!(
+        shows(
+            &shown,
+            &format!("at most {MEMORY_STAMPS_MAX} requirement keys")
+        ),
+        "{shown}"
+    );
+}
+
+/// D10: a form saved as it opened writes nothing and says so.
+#[tokio::test]
+async fn an_unchanged_facts_form_writes_nothing() {
+    let (bench, mut section) = opened(Some(with_facts())).await;
+
+    keys(&bench, &mut section, &["p", "ctrl-s"]);
+
+    assert!(requests(&bench).is_empty());
+    assert_eq!(section.key_stack(), Some(views::MEMORY_BROWSE));
+    assert!(shows(&frame(&bench, &section), UNCHANGED));
+}
+
+/// D10: `Ctrl+S` sends the paths (split on whitespace and commas, normalised) and the keys under
+/// the row's version; the landed write goes back to the list.
+#[tokio::test]
+async fn save_sends_the_facts_under_the_rows_version() {
+    let (bench, mut section) = opened(Some(with_facts())).await;
+    bench.key(&mut section, "p");
+    bench.paste(&mut section, ",./docs/a.md");
+    bench.key(&mut section, "tab");
+    bench.paste(&mut section, " R-GFX-3,  R-BLD-1");
+
+    bench.key(&mut section, "ctrl-s");
+
+    let sent = requests(&bench);
+    let [
+        StoreRequest::SetMemoryFacts {
+            project,
+            all: false,
+            id,
+            expected: 2,
+            paths,
+            keys: stamped,
+        },
+    ] = sent.as_slice()
+    else {
+        panic!("{sent:?}");
+    };
+    assert_eq!(*project, ids::PROJECT_VULKAN);
+    assert_eq!(*id, live()[0].id);
+    assert_eq!(paths, &["build.rs", "src/lib.rs", "docs/a.md"]);
+    assert_eq!(stamped, &["R-BLD-1", "R-GFX-3"]);
+    assert_eq!(
+        section.key_stack(),
+        Some(views::MEMORY_FACTS),
+        "open until the reply"
+    );
+
+    bench.reply(
+        &mut section,
+        &StoreReply::MemoryWritten {
+            project: ids::PROJECT_VULKAN,
+            written: MemoryWrite::FactsSet { id: live()[0].id },
+            entries: Ok(with_facts()),
+        },
+    );
+    assert_eq!(section.key_stack(), Some(views::MEMORY_BROWSE));
+    let shown = frame(&bench, &section);
+    assert!(
+        shows(&shown, "saved pin and keys of `Build cache`"),
+        "{shown}"
+    );
+}
+
+/// D10: a refused write (a D5 refusal included) keeps the form and its text; it can be sent
+/// again.
+#[tokio::test]
+async fn a_failed_facts_write_keeps_the_form() {
+    let (bench, mut section) = opened(Some(with_facts())).await;
+    bench.key(&mut section, "p");
+    bench.paste(&mut section, " docs/a.md");
+    bench.key(&mut section, "ctrl-s");
+    assert_eq!(requests(&bench).len(), 1);
+
+    bench.reply(
+        &mut section,
+        &StoreReply::Failed {
+            request: "set_memory_facts",
+            message: "not at core main head: docs/a.md; nothing was written".to_owned(),
+        },
+    );
+
+    assert_eq!(section.key_stack(), Some(views::MEMORY_FACTS));
+    assert!(shows(&frame(&bench, &section), "src/lib.rs docs/a.md"));
+    bench.key(&mut section, "ctrl-s");
+    assert!(
+        matches!(
+            requests(&bench).as_slice(),
+            [StoreRequest::SetMemoryFacts { .. }]
+        ),
+        "free again"
+    );
+}
+
+/// D10: a stale answer keeps the form's text and moves its version to the head's.
+#[tokio::test]
+async fn a_stale_facts_write_rebases_the_form() {
+    let (bench, mut section) = opened(Some(with_facts())).await;
+    bench.key(&mut section, "p");
+    bench.paste(&mut section, " docs/a.md");
+    bench.key(&mut section, "ctrl-s");
+    let _ = bench.drained();
+
+    let mut fresh = with_facts();
+    fresh[0].version = 5;
+    bench.reply(
+        &mut section,
+        &StoreReply::MemoryStale {
+            project: ids::PROJECT_VULKAN,
+            head: Box::new(fresh[0].clone()),
+            entries: fresh,
+        },
+    );
+
+    assert_eq!(section.key_stack(), Some(views::MEMORY_FACTS));
+    let shown = frame(&bench, &section);
+    assert!(shows(&shown, "src/lib.rs docs/a.md"), "{shown}");
+    assert!(shows(&shown, "changed elsewhere"), "{shown}");
+    bench.key(&mut section, "ctrl-s");
+    let sent = requests(&bench);
+    assert!(
+        matches!(
+            sent.as_slice(),
+            [StoreRequest::SetMemoryFacts { expected: 5, .. }]
+        ),
+        "{sent:?}"
+    );
+}
+
+/// D10: `Esc` leaves the form for where it was opened; from the detail, a landed write goes
+/// back to the detail and reads it again.
+#[tokio::test]
+async fn the_facts_form_goes_back_to_the_detail_it_came_from() {
+    let (bench, mut section) = opened(Some(with_facts())).await;
+    keys(&bench, &mut section, &["enter", "p"]);
+    assert_eq!(section.key_stack(), Some(views::MEMORY_FACTS));
+    bench.key(&mut section, "esc");
+    assert_eq!(section.key_stack(), Some(views::MEMORY_DETAIL));
+    let _ = bench.drained();
+
+    bench.key(&mut section, "p");
+    bench.paste(&mut section, " docs/a.md");
+    bench.key(&mut section, "ctrl-s");
+    let _ = bench.drained();
+    bench.reply(
+        &mut section,
+        &StoreReply::MemoryWritten {
+            project: ids::PROJECT_VULKAN,
+            written: MemoryWrite::FactsSet { id: live()[0].id },
+            entries: Ok(with_facts()),
+        },
+    );
+
+    assert_eq!(section.key_stack(), Some(views::MEMORY_DETAIL));
+    assert!(
+        matches!(
+            requests(&bench).as_slice(),
+            [StoreRequest::MemoryDetail { .. }]
+        ),
+        "the detail is read again"
+    );
+}
+
+/// Review M1: a detail answer that lands while the pin and keys form sits over the detail is
+/// kept, so `Esc` shows the read detail.
+#[tokio::test]
+async fn a_detail_answer_behind_the_facts_form_lands() {
+    let (bench, mut section) = opened(Some(with_facts())).await;
+    keys(&bench, &mut section, &["enter", "p"]);
+    assert_eq!(section.key_stack(), Some(views::MEMORY_FACTS));
+    let _ = bench.drained();
+
+    bench.reply(&mut section, &detail_reply(&live()[0], run_detail()));
+    bench.key(&mut section, "esc");
+
+    assert_eq!(section.key_stack(), Some(views::MEMORY_DETAIL));
+    assert!(
+        requests(&bench).is_empty(),
+        "the answer is in: no read again"
+    );
+    let shown = frame(&bench, &section);
+    assert!(!shows(&shown, "reading..."), "{shown}");
+    assert!(shows(&shown, "VK-12"), "{shown}");
+}
+
+/// Review M1: leaving the form for a detail still unanswered asks for it again, as does a stale
+/// answer while the form is open over the detail.
+#[tokio::test]
+async fn leaving_the_facts_form_for_an_unanswered_detail_reads_it_again() {
+    let (bench, mut section) = opened(Some(with_facts())).await;
+    keys(&bench, &mut section, &["enter", "p"]);
+    let _ = bench.drained();
+
+    bench.key(&mut section, "esc");
+
+    assert_eq!(section.key_stack(), Some(views::MEMORY_DETAIL));
+    let sent = requests(&bench);
+    assert!(
+        matches!(
+            sent.as_slice(),
+            [StoreRequest::MemoryDetail { id, .. }] if *id == live()[0].id
+        ),
+        "{sent:?}"
+    );
+
+    bench.key(&mut section, "p");
+    bench.paste(&mut section, " docs/a.md");
+    bench.key(&mut section, "ctrl-s");
+    let _ = bench.drained();
+    let mut fresh = with_facts();
+    fresh[0].version = 5;
+    bench.reply(
+        &mut section,
+        &StoreReply::MemoryStale {
+            project: ids::PROJECT_VULKAN,
+            head: Box::new(fresh[0].clone()),
+            entries: fresh,
+        },
+    );
+
+    assert_eq!(section.key_stack(), Some(views::MEMORY_FACTS));
+    let sent = requests(&bench);
+    assert!(
+        matches!(
+            sent.as_slice(),
+            [StoreRequest::MemoryDetail { id, .. }] if *id == live()[0].id
+        ),
+        "the detail behind the form is read again: {sent:?}"
+    );
+}
+
+/// Review L1: a refused detail read lands only on a detail still reading; a re-read refused
+/// after an answer keeps the answer.
+#[tokio::test]
+async fn a_refused_reread_keeps_the_answer_shown() {
+    let (bench, mut section) = opened(Some(with_run_entry())).await;
+    keys(&bench, &mut section, &["j", "j", "enter"]);
+    bench.reply(&mut section, &detail_reply(&run_entry(), run_detail()));
+
+    bench.reply(
+        &mut section,
+        &StoreReply::Failed {
+            request: "memory_detail",
+            message: "pool closed".to_owned(),
+        },
+    );
+
+    let shown = frame(&bench, &section);
+    assert!(!shows(&shown, "read failed"), "{shown}");
+    assert!(shows(&shown, "VK-12"), "{shown}");
+}
+
+/// Review L5: a stale answer while the detail is open says so and reads the detail again.
+#[tokio::test]
+async fn a_stale_answer_under_the_detail_reads_it_again() {
+    let (bench, mut section) = opened(Some(live())).await;
+    bench.key(&mut section, "enter");
+    bench.reply(
+        &mut section,
+        &detail_reply(&live()[0], MemoryDetail::default()),
+    );
+    let _ = bench.drained();
+    let mut fresh = live();
+    fresh[0].version = 4;
+
+    bench.reply(
+        &mut section,
+        &StoreReply::MemoryStale {
+            project: ids::PROJECT_VULKAN,
+            head: Box::new(fresh[0].clone()),
+            entries: fresh,
+        },
+    );
+
+    assert_eq!(section.key_stack(), Some(views::MEMORY_DETAIL));
+    let sent = requests(&bench);
+    assert!(
+        matches!(
+            sent.as_slice(),
+            [StoreRequest::MemoryDetail { id, .. }] if *id == live()[0].id
+        ),
+        "{sent:?}"
+    );
+    let shown = frame(&bench, &section);
+    assert!(shows(&shown, "changed elsewhere"), "{shown}");
+    assert!(shows(&shown, "v4"), "the re-read row: {shown}");
+}
+
+/// Review L5: a detail answer for another entry is not shown.
+#[tokio::test]
+async fn a_detail_answer_for_another_entry_is_ignored() {
+    let (bench, mut section) = opened(Some(with_run_entry())).await;
+    bench.key(&mut section, "enter");
+
+    bench.reply(&mut section, &detail_reply(&run_entry(), run_detail()));
+
+    let shown = frame(&bench, &section);
+    assert!(shows(&shown, "reading..."), "{shown}");
+    assert!(!shows(&shown, "VK-12"), "{shown}");
+}
+
+/// `run_detail()` with `n` revisions, enough to scroll at 100x30.
+fn long_detail(n: i32) -> MemoryDetail {
+    let e = run_entry();
+    MemoryDetail {
+        revisions: (1..=n)
+            .map(|version| revision(&e, version, "amended", MemoryState::Active, true, 2))
+            .collect(),
+        ..run_detail()
+    }
+}
+
+/// Review L5: `j`/`k` scroll the detail, `j` stops at its end, and after a shorter re-read both
+/// move from the end the shorter answer has.
+#[tokio::test]
+async fn the_detail_scrolls_and_clamps_after_a_shorter_reread() {
+    let (bench, mut section) = opened(Some(with_run_entry())).await;
+    keys(&bench, &mut section, &["j", "j", "enter"]);
+    bench.reply(&mut section, &detail_reply(&run_entry(), long_detail(60)));
+    let top = frame(&bench, &section);
+
+    bench.key(&mut section, "j");
+    let one = frame(&bench, &section);
+    assert_ne!(one, top, "j scrolls");
+    bench.key(&mut section, "k");
+    assert_eq!(frame(&bench, &section), top, "k scrolls back");
+
+    for _ in 0..200 {
+        bench.key(&mut section, "j");
+    }
+    let end = frame(&bench, &section);
+    bench.key(&mut section, "j");
+    assert_eq!(frame(&bench, &section), end, "j stops at the end");
+
+    bench.reply(&mut section, &detail_reply(&run_entry(), long_detail(30)));
+    let shorter_end = frame(&bench, &section);
+    assert!(
+        shows(&shorter_end, "v1 2026-11-02 amended"),
+        "at the shorter end: {shorter_end}"
+    );
+
+    bench.key(&mut section, "k");
+    let up = frame(&bench, &section);
+    assert_ne!(up, shorter_end, "k moves at once from the shorter end");
+    bench.key(&mut section, "j");
+    assert_eq!(
+        frame(&bench, &section),
+        shorter_end,
+        "j goes back to the end"
+    );
+}
+
+/// Review L5: `Enter` saves the pin and keys form, as `Ctrl+S` does.
+#[tokio::test]
+async fn enter_saves_the_facts_form() {
+    let (bench, mut section) = opened(Some(with_facts())).await;
+    bench.key(&mut section, "p");
+    bench.paste(&mut section, " docs/a.md");
+
+    bench.key(&mut section, "enter");
+
+    let sent = requests(&bench);
+    assert!(
+        matches!(
+            sent.as_slice(),
+            [StoreRequest::SetMemoryFacts { expected: 2, paths, .. }]
+                if paths == &["build.rs", "src/lib.rs", "docs/a.md"]
+        ),
+        "{sent:?}"
+    );
+}
+
+/// Review L9: the form's help says what separates paths, so a path holding either cannot be
+/// pinned.
+#[tokio::test]
+async fn the_facts_help_says_what_separates_paths() {
+    let (bench, mut section) = opened(Some(with_facts())).await;
+
+    bench.key(&mut section, "p");
+
+    let shown = frame(&bench, &section);
+    assert!(
+        shows(&shown, "a path holding a space or a comma cannot be pinned"),
+        "{shown}"
+    );
 }

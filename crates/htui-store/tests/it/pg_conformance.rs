@@ -97,15 +97,16 @@ use htui_store::testkit as common;
 /// and MOD-43 M3's liveness read (P4) makes it 417,
 /// and MOD-166 M2 T2's eight re-validation cases (D3-D5, A2) make it 425,
 /// and MOD-166 M2 R1a's two amend compare-and-set cases (D3, D5) make it 427,
-/// and MOD-135 M1's five close-out cases (S1, S4, S5, S8) make it 432.
-const EXPECTED_CASES: usize = 432;
+/// and MOD-135 M1's five close-out cases (S1, S4, S5, S8) make it 432; MOD-166 M3 T1's four
+/// facts and showings cases make it 436, and MOD-166 M3 R1a's kept-pin case (F1) makes it 437.
+const EXPECTED_CASES: usize = 437;
 
 #[test]
 fn case_list_matches_mem_store() {
     assert_eq!(
         htui_core::store::conformance::CASES.len(),
         EXPECTED_CASES,
-        "every conformance case must run against PgStore too (432 since MOD-135 M1's five close-out cases, 427 since MOD-166 M2 R1a's two amend compare-and-set cases, 425 since MOD-166 M2 T2's eight re-validation cases, 417 since MOD-78's `lease_holds` \
+        "every conformance case must run against PgStore too (437 since MOD-166 M3 R1a's kept-pin case, 436 since MOD-166 M3 T1's four facts and showings cases, 432 since MOD-135 M1's five close-out cases, 427 since MOD-166 M2 R1a's two amend compare-and-set cases, 425 since MOD-166 M2 T2's eight re-validation cases, 417 since MOD-78's `lease_holds` \
          case, MOD-10 M4's secret-column case, MOD-12 M2's five queue-setting cases and \
          MOD-125 M1's run-workspace and four stop-verb and four claim-gate cases and its \
          settlement and deleted-workspace cases, MOD-137's eighteen graph v2 cases and its \
