@@ -908,6 +908,9 @@ impl WalkScopes {
 /// MOD-164 D11: the run-end capture step, [`Engine::capture`].
 mod capture;
 
+/// MOD-166 M2: the run-end re-validation step, [`Engine::revalidate`].
+mod revalidate;
+
 // MOD-132 M2: a driven run's `prepare` and `collect` stages and its collect verb (the module's
 // own docs, so its links resolve there).
 pub mod target;
@@ -5429,13 +5432,15 @@ where
         let mut failed: Option<EngineError> = None;
         for step in self.parts.store.run_steps(run.id).await? {
             // MOD-139 M2 (P-19): htui's own stage rows are not the walk's to cut. MOD-164 D11:
-            // but a `capture` row left `pending` or `running` is cancelled with its siblings, and
-            // so (MOD-132 M2 P9) are a driven run's `prepare` and `collect` rows.
+            // but a `capture` row left `pending` or `running` is cancelled with its siblings (so
+            // is MOD-166 M2's `revalidate` row), and so (MOD-132 M2 P9) are a driven run's
+            // `prepare` and `collect` rows.
             if (step.role == StepRole::Stage
                 && !matches!(
                     step.node_key.as_deref(),
                     Some(
                         htui_core::model::CAPTURE_KEY
+                            | htui_core::model::REVALIDATE_KEY
                             | htui_core::model::PREPARE_KEY
                             | htui_core::model::COLLECT_KEY
                     )
@@ -10856,7 +10861,7 @@ where
         // MOD-138 M3 D3: under an open walk the session drives on the walk's control, which also
         // carries the walk's cut. MOD-164 F1 (review H1): the capture is the run's end, not a
         // sibling of the walk, so it drives on the run's own control, which no cut reaches.
-        let mut control = if capture::is_capture_row(step) {
+        let mut control = if capture::is_capture_row(step) || revalidate::is_revalidate_row(step) {
             (self.parts.control)(run.id)
         } else {
             self.session_control(run.id)
@@ -11334,6 +11339,15 @@ where
                             // ends.
                             Err(err) => {
                                 tracing::warn!(%run, %err, "the capture step did not settle; the run ends without it");
+                            }
+                        }
+                        // MOD-166 M2: the suspect entries are re-validated after the capture,
+                        // under the same gates; it never moves the run's end either.
+                        match Box::pin(self.revalidate(&row, &capture)).await {
+                            Ok(()) => {}
+                            Err(err) if self.passes_through(run, &err) => return Err(err),
+                            Err(err) => {
+                                tracing::warn!(%run, %err, "the re-validation step did not settle; the run ends without it");
                             }
                         }
                         at = at.max(self.now());

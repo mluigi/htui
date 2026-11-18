@@ -21,6 +21,7 @@ use htui_core::model::{
     SnapshotCandidate, SnapshotCapture, SnapshotCaptureModel, SnapshotPhase, SnapshotTemplate,
     StepId, StepRole, StepStatus,
 };
+use htui_core::prompt::AssembledPrompt;
 use htui_core::store::{MEMORY_PIN_OUTSIDE_THE_PROJECT, MEMORY_PIN_REFUSED, StepFence, StoreError};
 
 use super::{
@@ -179,40 +180,17 @@ where
     ) -> Result<(), EngineError> {
         let steps = self.parts.store.run_steps(run.id).await?;
         if let Some(row) = steps.iter().find(|step| is_capture_row(step)) {
-            self.interrupt_leftover(row).await?;
+            self.interrupt_leftover(row, CAPTURE_INTERRUPTED).await?;
             return Ok(());
         }
         if capture_trigger(&steps).is_none() {
             return Ok(());
         }
         let item = Self::item_of(run)?;
-        let fence = StepFence::Lease(self.parts.owner);
 
         let Some(model) = &capture.model else {
             let row = self.capture_row(run, None).await?;
-            let now = self.now();
-            self.move_step(
-                run.id,
-                row.id,
-                StepStatus::Pending,
-                StepStatus::Running,
-                now,
-            )
-            .await?;
-            if !self
-                .parts
-                .store
-                .pass_step(fence, row.id, Some(NO_LIGHT_MODEL), now)
-                .await?
-            {
-                return Err(stale_step(
-                    run.id,
-                    row.id,
-                    StepStatus::Running,
-                    StepStatus::Done,
-                ));
-            }
-            return Ok(());
+            return self.pass_without_a_model(run, &row).await;
         };
 
         self.walks.cut(run.id);
@@ -227,7 +205,10 @@ where
         .await?;
         self.step_started(run, row.id);
         let settled = match self.capture_turn(run, item, &steps, &row, model).await {
-            Ok(Ok(written)) => self.capture_done(run, item, &row, &written).await.map(Ok),
+            Ok(Ok(written)) => self
+                .done_with_note(run, item, &row, written.note(), "capture")
+                .await
+                .map(Ok),
             Ok(Err(reason)) => Ok(Err(reason)),
             Err(err) => Err(err),
         };
@@ -254,9 +235,14 @@ where
         Ok(())
     }
 
-    /// D11 step 1: a capture row a crash left `running` is interrupted, and one it left `pending`
-    /// (review M4) is moved `running` first and interrupted the same way; any other is settled.
-    async fn interrupt_leftover(&self, row: &RunStep) -> Result<(), EngineError> {
+    /// D11 step 1: a run-end row a crash left `running` is interrupted with `reason`, and one it
+    /// left `pending` (review M4) is moved `running` first and interrupted the same way; any other
+    /// is settled. Shared with the re-validation row (MOD-166 M2).
+    pub(super) async fn interrupt_leftover(
+        &self,
+        row: &RunStep,
+        reason: &str,
+    ) -> Result<(), EngineError> {
         let now = self.now();
         let running = match row.status {
             StepStatus::Running => true,
@@ -269,10 +255,7 @@ where
             _ => false,
         };
         if running {
-            self.parts
-                .store
-                .interrupt_step(row.id, CAPTURE_INTERRUPTED, now)
-                .await?;
+            self.parts.store.interrupt_step(row.id, reason, now).await?;
         }
         Ok(())
     }
@@ -303,21 +286,56 @@ where
             .await?)
     }
 
-    /// D11 step 6's success: the row `running -> done` and the item note of what was written.
-    /// The move's engine error is returned whole, for [`Self::capture`] to sort (review L5).
-    async fn capture_done(
+    /// A run-end row passed without a turn (D11 step 3, MOD-166 M2 D9): `pending -> running`, then
+    /// passed `skipped` with [`NO_LIGHT_MODEL`].
+    pub(super) async fn pass_without_a_model(
+        &self,
+        run: &Run,
+        row: &RunStep,
+    ) -> Result<(), EngineError> {
+        let fence = StepFence::Lease(self.parts.owner);
+        let now = self.now();
+        self.move_step(
+            run.id,
+            row.id,
+            StepStatus::Pending,
+            StepStatus::Running,
+            now,
+        )
+        .await?;
+        if !self
+            .parts
+            .store
+            .pass_step(fence, row.id, Some(NO_LIGHT_MODEL), now)
+            .await?
+        {
+            return Err(stale_step(
+                run.id,
+                row.id,
+                StepStatus::Running,
+                StepStatus::Done,
+            ));
+        }
+        Ok(())
+    }
+
+    /// D11 step 6's success: the row `running -> done` and the item `note` of what was done. The
+    /// move's engine error is returned whole, for the caller to sort (review L5); `what` names
+    /// the step in the warning of a note that was not written.
+    pub(super) async fn done_with_note(
         &self,
         run: &Run,
         item: ItemId,
         row: &RunStep,
-        written: &Written,
+        note: String,
+        what: &str,
     ) -> Result<(), EngineError> {
         let now = self.now();
         self.move_step(run.id, row.id, StepStatus::Running, StepStatus::Done, now)
             .await?;
         // The row is settled: a note that cannot be written is warned, not a second settle.
-        if let Err(err) = self.note(item, written.note(), Some(row.id), now).await {
-            tracing::warn!(run = %run.id, step = %row.id, %err, "the capture's item note was not written");
+        if let Err(err) = self.note(item, note, Some(row.id), now).await {
+            tracing::warn!(run = %run.id, step = %row.id, %err, "the {what}'s item note was not written");
         }
         Ok(())
     }
@@ -332,15 +350,40 @@ where
         row: &RunStep,
         model: &SnapshotCaptureModel,
     ) -> Result<Result<Written, String>, EngineError> {
+        let phase = capture_phase(model);
+        let pack = EvidencePack::build(steps, &self.evidence_outputs(steps).await?);
+        let cited = self.cited_keys(item).await?;
+        let prompt = capture_prompt(&pack, &cited);
+        let body = match self.run_end_turn(run, item, row, &phase, &prompt).await? {
+            Ok(body) => body,
+            Err(reason) => return Ok(Err(reason)),
+        };
+        let keys: BTreeSet<String> = cited.into_iter().map(|cited| cited.key).collect();
+        let output = match parse_capture(&body, &pack, &keys, self.parts.scrubber) {
+            Ok(output) => output,
+            Err(refusal) => return Ok(Err(refusal.to_string())),
+        };
+        let commits = self.run_commits(run, steps).await?;
+        Ok(Ok(self.write_entries(row, output, &commits).await?))
+    }
+
+    /// The one light-model turn of a run-end step (D11 steps 4 and 5, MOD-166 M2): the row's
+    /// prompt recorded, one session on the run's own control under [`CAPTURE_DEADLINE`], and the
+    /// document it wrote as `phase`'s output kind. The inner `Err` is a reason the row fails with;
+    /// the outer one is an engine error, which the step's caller sorts.
+    pub(super) async fn run_end_turn(
+        &self,
+        run: &Run,
+        item: ItemId,
+        row: &RunStep,
+        phase: &SnapshotPhase,
+        prompt: &AssembledPrompt,
+    ) -> Result<Result<String, String>, EngineError> {
         let prepared = self
             .parts
             .isolator
             .prepare(run.id, row.id, &[], Isolation::Local, None)
             .await?;
-        let phase = capture_phase(model);
-        let pack = EvidencePack::build(steps, &self.evidence_outputs(steps).await?);
-        let cited = self.cited_keys(item).await?;
-        let prompt = capture_prompt(&pack, &cited);
         let trim = prompt
             .trim
             .to_value(self.parts.scrubber)
@@ -352,16 +395,16 @@ where
             .await?;
 
         let (mut recorder, cap_batch) = self
-            .open_recorder(run, row, RecorderStart::Prompt(&prompt))
+            .open_recorder(run, row, RecorderStart::Prompt(prompt))
             .await?;
         let key = SessionKey::of(row);
         let opening = SessionOpening::Fresh(&prompt.text);
         let driving = Box::pin(self.drive_once(
             run,
-            // The capture phase binds no server, so nothing here reads the snapshot.
+            // The run-end phases bind no server, so nothing here reads the snapshot.
             None,
             row,
-            &phase,
+            phase,
             None,
             &key,
             &opening,
@@ -372,7 +415,7 @@ where
             &mut recorder,
         ));
         // MOD-164 F1 (review H1): the session drives on the run's own control (`drive_once` reads
-        // the capture row), so neither the walk's cut nor its forwarding is needed here.
+        // the run-end row), so neither the walk's cut nor its forwarding is needed here.
         let driven = driving.await;
         let finished = recorder.finish().await;
         let driven = driven?;
@@ -392,18 +435,12 @@ where
         }
         self.parts
             .sink
-            .after_done(item, row, &phase, &key, &done)
+            .after_done(item, row, phase, &key, &done)
             .await?;
-        let Some(document) = self.output_of(item, &phase, row.id).await? else {
+        let Some(document) = self.output_of(item, phase, row.id).await? else {
             return Ok(Err(gate::StepFailure::MissingOutput.to_string()));
         };
-        let keys: BTreeSet<String> = cited.into_iter().map(|cited| cited.key).collect();
-        let output = match parse_capture(&document.body, &pack, &keys, self.parts.scrubber) {
-            Ok(output) => output,
-            Err(refusal) => return Ok(Err(refusal.to_string())),
-        };
-        let commits = self.run_commits(run, steps).await?;
-        Ok(Ok(self.write_entries(row, output, &commits).await?))
+        Ok(Ok(document.body))
     }
 
     /// The latest `command_run.output` of every step the trigger reads (D9's rows), for the
@@ -568,7 +605,7 @@ where
     /// One `write_run_memory`; D7 (F2, review store M1): a pin the store refuses
     /// ([`MEMORY_PIN_REFUSED`], [`MEMORY_PIN_OUTSIDE_THE_PROJECT`]) is warned and the entry
     /// written once more without it, so a pin never fails the capture.
-    async fn write_one(
+    pub(super) async fn write_one(
         &self,
         row: &RunStep,
         new: NewRunMemory,
