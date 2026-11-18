@@ -142,6 +142,9 @@ fn compose_next(keys: &Keys) -> String {
 /// the shell asked for it on the tab's behalf.
 const PROMOTE_STEP: &str = crate::run_worker::ORCH_NAMES[5];
 
+/// `StoreRequest::StepEvents`'s name, the one a failed replay read is answered under.
+const STEP_EVENTS: &str = "step_events";
+
 /// The live chat, once one has been accepted.
 #[derive(Debug, Clone)]
 pub struct ChatSessionState {
@@ -911,6 +914,14 @@ impl Tab for ChatTab {
                 self.pending_start = false;
                 self.refusal = Some(message.clone());
             }
+            // MOD-43 M3 R1a (carried M2 low): a failed `step_events` read ended this origin's
+            // follow in the store worker, so no more tails come: the open replay stops saying
+            // `following` and reads as a non-live replay. Its rows stay on screen.
+            StoreReply::Failed { request, .. } if *request == STEP_EVENTS => {
+                if let Some(replay) = self.replay.as_mut() {
+                    replay.following = false;
+                }
+            }
             _ => {}
         }
     }
@@ -1435,6 +1446,43 @@ mod tests {
             "{}",
             header(&tab)
         );
+    }
+
+    /// MOD-43 M3 R1a (carried M2 low): a `step_events` read that failed ends the follow, since
+    /// the store worker dropped this origin's follower with it, so the open replay stops saying
+    /// `following` and reads as a non-live replay. Another request's failure leaves it be, and a
+    /// failure with no replay open opens none.
+    #[test]
+    fn a_failed_step_events_read_ends_following() {
+        let shell = Shell::new();
+        let mut tab = live(&shell);
+        let failed = |request: &'static str| StoreReply::Failed {
+            request,
+            message: "database unreachable".to_owned(),
+        };
+        tab.on_reply(&failed("step_events"), &mut shell.ctx());
+        assert!(tab.replay().is_none(), "a failure opens no replay");
+
+        replay(&mut tab, &shell, two_rows());
+        tail(&mut tab, &shell, ids::STEP_PLAN, Vec::new(), true);
+        assert!(header(&tab).ends_with("following"), "{}", header(&tab));
+
+        tab.on_reply(&failed("tool_calls"), &mut shell.ctx());
+        assert!(
+            tab.replay().expect("open").following,
+            "another read's failure is not the follow's"
+        );
+
+        tab.on_reply(&failed("step_events"), &mut shell.ctx());
+        let replay = tab.replay().expect("still open: only `Esc` closes it");
+        assert!(!replay.following, "the worker follows the step no more");
+        assert_eq!(replay.transcript.len(), 2, "the rows on screen stay");
+        assert!(
+            header(&tab).ends_with("2 rows \u{b7} read-only"),
+            "{}",
+            header(&tab)
+        );
+        assert!(shell.emit.is_empty(), "and nothing is asked for again");
     }
 
     /// MOD-43 M2 P-FC 1 (R1b finding 5): a running step with no rows yet opens as "not on this
