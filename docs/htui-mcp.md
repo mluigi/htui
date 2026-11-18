@@ -321,9 +321,10 @@ and `item_link` keeps the reach [above](#the-tools).
 - **Sizes and the 48 KiB budget.** Every size above counts the bytes JSON writes, so an escaped
   newline or quote is 2 and another control character 6. A whole answer, a notes or runs page
   included, stays under 48 KiB. Past it the read sheds entries from the end of its lists, in
-  order `links`, `document_links`, the steps of the last run that has any, the notes after the
-  first, `documents`, and marks each list it cut: `links_truncated`, `document_links_truncated`,
-  `steps_truncated` on the run, `documents_truncated` (each `true`, absent when nothing was cut);
+  order `links`, `document_links`, the steps of the last run that has any, the run's `drafts`
+  ([below](#drafts)), the notes after the first, `documents`, and marks each list it cut:
+  `links_truncated`, `document_links_truncated`, `steps_truncated` on the run, `drafts_truncated`,
+  `documents_truncated` (each `true`, absent when nothing was cut);
   shed notes are left to `notes_next`, which then names the last note kept. Only when nothing else
   is left is the `title` cut, with `title_truncated: true`.
 - **A link whose other end is outside the reach** is not opened: it carries `stub`, the same
@@ -466,8 +467,10 @@ keeps pointing at the draft, and the draft at its item.
   `invalid arguments: <slug> has no kind <kind>; its kinds: FEAT (feature), FIX (fix)`.
 - **`item_read` shows the run's drafts.** On the session's own item, the answer carries
   `drafts`, the drafts this run proposed in number order: each `{"draft": "draft:7", "project",
-  "kind"?, "title", "status", "item"?, "reason"?, "author": {"by": "agent", "step", "phase"}}`,
-  with `item` (the minted item's key) once accepted and `reason` once rejected with one. An item
+  "kind"?, "title", "status", "item"?, "reason"?, "author": {"by": "agent", "phase"?,
+  "attempt"?, "agent"?}}`, with `item` (the minted item's key) once accepted and `reason` (at
+  most 1 KiB) once rejected with one; past the 48 KiB budget drafts go from the end, marked
+  `drafts_truncated: true`. An item
   minted from a draft carries `from_draft`, `{"draft": "draft:7", "proposed_by_step"?,
   "accepted_at"}`, for every reader: the "accepted draft" mark on its author. Neither field
   rides on a `notes:` or `runs:` page.
@@ -477,7 +480,8 @@ keeps pointing at the draft, and the draft at its item.
   `Ctrl+S` accepts it as the form holds it: the item is minted, the draft marked accepted, and
   the new item gets an `origin` link to the proposing item, all in one write. `Ctrl+R`
   (`backlog.item.reject_draft`) rejects it; `Esc` leaves it pending. A draft accepted or rejected
-  elsewhere meanwhile refuses the save in the form.
+  elsewhere meanwhile refuses the accept or the reject: the form closes with a notice and the
+  waiting list is read again.
 
 ## The output instruction in the prompt
 
