@@ -248,6 +248,13 @@ const CANCEL_TITLE: &str = "Cancel run";
 /// See [`CANCEL_TITLE`].
 const CANCEL_QUESTION: &str = "cancel this run?";
 
+/// MOD-135 R1b F2: why a close-out waiting row did not open the checklist over a typed note or
+/// follow-up, which the pane keeps.
+const CLOSE_OUT_AFTER_TYPING: &str = "finish or drop the typed text, then close the item out";
+/// MOD-135 R1b F2: why it did not open while the run-on offer's unblock is on its way, whose
+/// answer starts the run.
+const CLOSE_OUT_AFTER_START: &str = "a run is starting on the chosen box; close the item out after";
+
 /// The cancel question's hint (MOD-67 M5): `y cancel it · n keep it` under the defaults.
 const CONFIRM_CANCEL_HINT: HintSpec = &[
     Hint::One(Act::ConfirmYes, "cancel it"),
@@ -2418,11 +2425,31 @@ impl DetailTab for RunsTab {
     /// MOD-135 M2 D7: a `close-out` waiting row opens the close-out as `C` does, minus the
     /// `RunActions` verdict, which may not have loaded yet: the engine's preview guard answers,
     /// and a refusal puts its sentence on the status line.
+    ///
+    /// MOD-135 R1b F2: over an item already selected the pane may be in another mode. One that
+    /// sends nothing on leaving (the artifact view, the run-on picker while it loads or picks,
+    /// the cancel and collect questions) is left, as a fresh reveal leaves it. One that holds
+    /// typed text, or the run-on offer's unblock whose answer starts the run, is kept, and the
+    /// status line says why. A close-out already up, at any stage, is what was asked for.
     fn close_out(&mut self, ctx: &Ctx<'_>) {
-        if let (Some(item), Mode::Browse) = (self.item, &self.mode) {
-            ctx.request(StoreRequest::Orch(OrchRequest::CloseOutPreview { item }));
-            self.mode = Mode::CloseOut(CloseOutStage::Counting);
-        }
+        let Some(item) = self.item else {
+            return;
+        };
+        let kept = match &self.mode {
+            Mode::CloseOut(_) => return,
+            Mode::RejectNote { .. } | Mode::FollowUp { .. } => CLOSE_OUT_AFTER_TYPING,
+            Mode::RunOn(RunOnStage::Unblocking { .. }) => CLOSE_OUT_AFTER_START,
+            Mode::Browse
+            | Mode::Artifact { .. }
+            | Mode::ConfirmCancel { .. }
+            | Mode::ConfirmCollect { .. }
+            | Mode::RunOn(RunOnStage::Loading { .. } | RunOnStage::Picking(_)) => {
+                ctx.request(StoreRequest::Orch(OrchRequest::CloseOutPreview { item }));
+                self.mode = Mode::CloseOut(CloseOutStage::Counting);
+                return;
+            }
+        };
+        ctx.emit(Action::Error(kept.to_owned()));
     }
 
     fn focus(&mut self, run: Option<RunId>, step: Option<StepId>, ctx: &Ctx<'_>) {
@@ -5932,6 +5959,130 @@ mod tests {
         let mut empty = RunsTab::new();
         empty.close_out(&shell.ctx());
         assert!(shell.emit.is_empty() && !empty.captures_input());
+    }
+
+    /// MOD-135 R1b F2: the hook over an already-selected item leaves a transient mode (the
+    /// artifact view, the run-on picker while it loads or picks, the cancel and collect questions)
+    /// and opens the checklist, as a fresh reveal does.
+    #[tokio::test]
+    async fn the_close_out_hook_leaves_a_transient_mode_for_the_checklist() {
+        let shell = Shell::new();
+        let picker =
+            || Picker::new(None, None, &run_on_choices(&[])).expect("the fixture lists boxes");
+        let transient: Vec<(&str, Mode)> = vec![
+            (
+                "artifact",
+                Mode::Artifact {
+                    id: DocumentId::default(),
+                    doc: None,
+                    scroll: Scroll::default(),
+                    width: Cell::new(0),
+                },
+            ),
+            (
+                "run-on loading",
+                Mode::RunOn(RunOnStage::Loading { offer: None }),
+            ),
+            ("run-on picking", Mode::RunOn(RunOnStage::Picking(picker()))),
+            ("cancel question", Mode::ConfirmCancel { run: ids::RUN_1 }),
+            (
+                "collect question",
+                Mode::ConfirmCollect {
+                    run: ids::RUN_1,
+                    ask: CollectAsk::default(),
+                },
+            ),
+        ];
+        for (name, mode) in transient {
+            let mut pane = pane(&shell).await;
+            pane.mode = mode;
+            pane.close_out(&shell.ctx());
+            let emitted = shell.emit.take();
+            assert!(
+                matches!(emitted.as_slice(),
+                    [Action::Store(StoreRequest::Orch(OrchRequest::CloseOutPreview { item }))]
+                        if *item == ids::HTUI_FEAT_1),
+                "{name}: {emitted:?}"
+            );
+            assert_eq!(pane.stack(), views::RUNS_COUNTING, "{name}");
+            pane.on_reply(
+                &StoreReply::Orch(OrchReply::CloseOutPreview(Box::new(cited()))),
+                &mut shell.ctx(),
+            );
+            assert_eq!(
+                pane.stack(),
+                views::RUNS_CONFIRM,
+                "{name}: the checklist is up"
+            );
+        }
+    }
+
+    /// MOD-135 R1b F2: the hook keeps a mode that holds typed text or an action on its way, and
+    /// the status line says why the checklist did not open; nothing is asked for.
+    #[tokio::test]
+    async fn the_close_out_hook_keeps_typed_text_and_says_so() {
+        let shell = Shell::new();
+        let kept: Vec<(&str, Mode, &str)> = vec![
+            (
+                "rejection note",
+                Mode::RejectNote {
+                    run: ids::RUN_1,
+                    step: ids::STEP_PLAN,
+                    field: TextField::new(),
+                },
+                CLOSE_OUT_AFTER_TYPING,
+            ),
+            (
+                "follow-up",
+                Mode::FollowUp {
+                    step: ids::STEP_PLAN,
+                    field: TextField::new(),
+                },
+                CLOSE_OUT_AFTER_TYPING,
+            ),
+            (
+                "unblocking",
+                Mode::RunOn(RunOnStage::Unblocking {
+                    on: BoxId::default(),
+                    host: "ODD-BOX".to_owned(),
+                }),
+                CLOSE_OUT_AFTER_START,
+            ),
+        ];
+        for (name, mode, sentence) in kept {
+            let mut pane = pane(&shell).await;
+            pane.mode = mode;
+            let stack = pane.stack();
+            pane.close_out(&shell.ctx());
+            let emitted = shell.emit.take();
+            assert!(
+                matches!(emitted.as_slice(), [Action::Error(said)] if said == sentence),
+                "{name}: {emitted:?}"
+            );
+            assert_eq!(pane.stack(), stack, "{name}: the mode is kept");
+        }
+
+        // A close-out already up, at any stage, is the close-out: nothing to say or ask.
+        let closing: Vec<(&str, Mode)> = vec![
+            ("counting", Mode::CloseOut(CloseOutStage::Counting)),
+            (
+                "typed",
+                Mode::CloseOut(CloseOutStage::Typed {
+                    checklist: Box::new(Checklist::new(cited())),
+                    names: None,
+                    field: TextField::new(),
+                }),
+            ),
+            ("in flight", Mode::CloseOut(CloseOutStage::InFlight)),
+        ];
+        for (name, mode) in closing {
+            let mut pane = pane(&shell).await;
+            pane.mode = mode;
+            let stack = pane.stack();
+            pane.close_out(&shell.ctx());
+            assert!(shell.emit.take().is_empty(), "{name}");
+            assert_eq!(pane.stack(), stack, "{name}");
+        }
     }
 
     /// MOD-135 M2 D4: the checklist's border names the row keys only when there are rows to move
