@@ -79,7 +79,7 @@ transaction; `done`/`concluded` require landed work; auto mode never closes.
 | # | Milestone | Outcome | Status | Plan |
 |---|---|---|---|---|
 | 1 | Close-out law and the `CloseOut` row | Finished, settled items appear on the waiting-on-you list as `CloseOut`; close-out refuses `done`/`concluded` over unlanded work; a deterministic checklist read is available from every store; auto mode stops at the row | in-progress | `.claude/plans/mod-135-m1-close-out-law-and-row.plan.md` |
-| 2 | The checklist in the TUI | Opening a `CloseOut` row (or close-out from the Runs pane) shows the checklist: integration outcomes, proposed resolution, suspect citations with re-confirm/leave, open-children flag; one typed-key confirmation closes and re-confirms atomically; `R-TUI-9`/`R-ENT-15` text updated | pending | — |
+| 2 | The checklist in the TUI | Opening a `CloseOut` row (or close-out from the Runs pane) shows the checklist: integration outcomes, proposed resolution, suspect citations with re-confirm/leave, open-children flag; one typed-key confirmation closes and re-confirms atomically; `R-TUI-9`/`R-ENT-15` text updated | in-progress | `.claude/plans/mod-135-m2-checklist-in-the-tui.plan.md` |
 | 3 | Follow-up drafts | The checklist lists follow-up item drafts from MOD-112's draft store; accepted ones are created as items in the close-out transaction | blocked on `hr/MOD-112` merge | — |
 
 ## Open Questions
