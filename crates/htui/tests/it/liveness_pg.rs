@@ -11,9 +11,11 @@
 //!
 //! Each case reads the labels the way the pane derives them (`labels` over the reply's `live`
 //! and the view's permissions), so what is pinned is the read and the derivation together. Every
-//! age is the database clock's, as of the reply's `at`. Every wait is bounded by a deadline; no
-//! case sleeps longer than a window plus five seconds. Each case prints `testkit::SKIP` and
-//! returns with `HTUI_TEST_DATABASE_URL` unset, and panics instead when `CI` is set.
+//! age is the database clock's, as of the reply's `at`, and is bounded by the wall time the case
+//! measured around its write and read (`within`), never by a fixed slack. Every wait is bounded
+//! by a deadline; no case sleeps longer than a window plus five seconds. Each case prints
+//! `testkit::SKIP` and returns with `HTUI_TEST_DATABASE_URL` unset, and panics instead when `CI`
+//! is set.
 #![cfg(feature = "testkit")]
 
 use std::sync::Arc;
@@ -50,8 +52,9 @@ const ITEM: ItemId = ids::HTUI_FEAT_3;
 const PATIENCE: Duration = Duration::from_secs(20);
 /// The quiet window the *working then quiet* case sets: the setting's floor (P5).
 const QUIET_SECONDS: i64 = 10;
-/// An age the database's clock reaches within a case's few round trips, even under load.
-const FEW: TimeDelta = TimeDelta::seconds(10);
+/// What [`within`] allows past the wall time it measured: the database's clock and the test's
+/// monotonic one each round a little, and need not tick together.
+const GRAIN: TimeDelta = TimeDelta::seconds(1);
 
 /// The origin a Runs pane asks from.
 const RUNS: Origin = Origin::Tab(TabId("runs"));
@@ -300,11 +303,16 @@ impl Loop {
     }
 }
 
-/// `ago` is at least `low` and at most `low + FEW`.
-fn about(ago: TimeDelta, low: TimeDelta, what: &str) {
+/// `ago`, an age the database measured from a stamp written after `since` to a read before now,
+/// is at least `low` and at most `low` plus the wall time since `since` (and [`GRAIN`]). The
+/// bound is what the case knows, never a fixed slack: under load the read lands seconds after
+/// the write, and the age with it, but never more than the time the test saw pass.
+fn within(ago: TimeDelta, low: TimeDelta, since: Instant, what: &str) {
+    let passed = TimeDelta::from_std(since.elapsed()).expect("a case's wall time fits");
+    let high = low + passed + GRAIN;
     assert!(
-        ago >= low && ago <= low + FEW,
-        "{what}: {ago} is not about {low}"
+        ago >= low && ago <= high,
+        "{what}: {ago} is not within {low}..={high} ({passed} passed since the write)"
     );
 }
 
@@ -380,6 +388,7 @@ async fn a_run_queued_for_a_silent_worker_box_reads_no_worker() {
     );
 
     // The worker's check-in.
+    let since = Instant::now();
     assert!(
         world
             .b
@@ -399,7 +408,7 @@ async fn a_run_queued_for_a_silent_worker_box_reads_no_worker() {
     };
     assert_eq!(seen_host, host, "the box waited on");
     assert_eq!(executor, Executor::Worker, "its executor");
-    about(ago, TimeDelta::zero(), "since the check-in");
+    within(ago, TimeDelta::zero(), since, "since the check-in");
 
     lp.finish().await;
     world.finish().await;
@@ -433,6 +442,7 @@ async fn a_remote_steps_stored_event_reads_working_then_quiet() {
         before.step_label()
     );
 
+    let since = Instant::now();
     world.append(&[0, 1], Utc::now()).await;
     let working = lp.relay_view().await;
     let Some(Liveness::Working { ago }) = working.step_label() else {
@@ -441,7 +451,7 @@ async fn a_remote_steps_stored_event_reads_working_then_quiet() {
             working.step_label()
         );
     };
-    about(ago, TimeDelta::zero(), "since the stored event");
+    within(ago, TimeDelta::zero(), since, "since the stored event");
     let stored = working.read.runs[0].steps[0]
         .last_stored_at
         .expect("the append was stamped on the server");
@@ -486,6 +496,7 @@ async fn a_lapsed_lease_reads_unknown() {
         return;
     };
     world.append(&[0], Utc::now()).await;
+    let since = Instant::now();
     sqlx::query("UPDATE run SET lease_expires_at = now() - interval '30 seconds' WHERE id = $1")
         .bind(RUN.as_uuid())
         .execute(&world.db.pool)
@@ -497,7 +508,7 @@ async fn a_lapsed_lease_reads_unknown() {
     let Some(Liveness::Unknown(Why::Lapsed { ago })) = reply.step_label() else {
         panic!("a lapsed lease reads unknown: {:?}", reply.step_label());
     };
-    about(ago, TimeDelta::seconds(30), "since the lease lapsed");
+    within(ago, TimeDelta::seconds(30), since, "since the lease lapsed");
 
     lp.finish().await;
     world.finish().await;
@@ -512,6 +523,7 @@ async fn an_open_request_reads_waiting_on_you() {
     };
     world.append(&[0], Utc::now()).await;
     let id = PermissionId::new();
+    let since = Instant::now();
     let opened = world
         .b
         .open_permission(OpenPermission {
@@ -543,7 +555,12 @@ async fn an_open_request_reads_waiting_on_you() {
     };
     assert_eq!(count, 1, "one open request");
     assert_eq!(tool.as_deref(), Some("execute"), "its tool, as stored");
-    about(ago, TimeDelta::zero(), "since the request was parked");
+    within(
+        ago,
+        TimeDelta::zero(),
+        since,
+        "since the request was parked",
+    );
 
     lp.finish().await;
     world.finish().await;
@@ -557,6 +574,7 @@ async fn ages_ignore_the_executing_boxs_clock() {
         return;
     };
     let ahead = Utc::now() + TimeDelta::days(365);
+    let since = Instant::now();
     world.append(&[0, 1, 2], ahead).await;
     let mut lp = Loop::spawn(&world).await;
 
@@ -564,9 +582,10 @@ async fn ages_ignore_the_executing_boxs_clock() {
     let Some(Liveness::Working { ago }) = reply.step_label() else {
         panic!("a fresh store reads working: {:?}", reply.step_label());
     };
-    about(
+    within(
         ago,
         TimeDelta::zero(),
+        since,
         "since the store, on the server's clock",
     );
     let stored = reply.read.runs[0].steps[0]
