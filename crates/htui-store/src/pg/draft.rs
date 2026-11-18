@@ -212,9 +212,10 @@ impl PgStore {
                 created_by: follow_ups.decided_by,
                 box_id: follow_ups.box_id,
             };
-            // Cannot refuse on what step 1 decided (the kind exists and is the draft's
-            // project's, MOD-112 D5), but explained as `accept_draft` explains it should a
-            // caller's id or author be refused.
+            // `None` means `mint_on`'s kind or target guard fired, which step 1 already ruled
+            // out (the kind exists and is the draft's project's, MOD-112 D5); explained as
+            // `accept_draft` explains it. A caller's duplicate item id or unknown author fails
+            // the statement itself, comes back through `?`, and the transaction rolls back.
             let Some(new_item) = Box::pin(mint_on(&mut tx, &new)).await? else {
                 tx.rollback().await.map_err(map_sqlx)?;
                 return Err(self.mint_refusal(&new).await);
