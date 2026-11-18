@@ -15,6 +15,16 @@
   Also refresh "Parallel runs" below: drop the closed ID and promote what it unblocked.
 - Every item cites the requirement IDs it addresses (`R-NF-4`).
 
+**Current status (2026-11-18):** **MOD-43 is done** (`docs/decisions/mod/mod-43.md`; all three milestones on `hr/MOD-43`, to collect):
+`O` in the Runs pane starts a run on another machine, picked from a list with each box's executor, last-seen age and
+what it lacks; the run waits `queued` for that box's `htui worker` (or its TUI). A run refused for missing tags offers
+the boxes that have them. The Runs pane follows remote progress by Postgres `NOTIFY` hints (about 1 s; the poll is
+every 4 s) and a live step's replay follows too. Each running step and queued run shows a liveness label on the
+database clock (`working`, `quiet`, `waiting on you`, `overdue`, `unknown`, `no worker`), with windows in Settings ›
+Queue. Migrations `0046_box_local_target`, `0047_run_hints`, `0048_liveness_evidence`; `CASES` 398. Owed on the host:
+`scripts/hr collect MOD-43` (renumber the three migrations if main moved), the merged-tree Postgres gate, a
+two-machine run and the Windows build. Filed MOD-182 (a worker-only box's checkouts).
+
 **Current status (2026-11-17):** **ANA-39 is concluded** (`docs/decisions/ana/ana-39.md`, `docs/ANA-39.md`; merged on
 main): Gortex is the one mandatory code reader in coding sessions and the default; Serena and
 Graphify are optional and off by default; Headroom is a compressor, MCP route only. Search is removed and recursive
@@ -40,21 +50,6 @@ paths and a rewritten branch. The branch comes home by bundle under `scripts/hr 
 the repo's mode. Users see no change until MOD-44 or MOD-131 implements the channel (only `local` runs). Migrations
 `0043_run_collect` and `0045_run_collect_local_tip` (neither is mirrored; MOD-127 M3 took `0044`). Owed on the host: `scripts/hr collect MOD-132`, the
 merged-tree Postgres gate and the Windows build.
-**MOD-116 is done** (`docs/decisions/mod/mod-116.md`; merged on main): Workspaces is tab 1 with every workspace's derived state (open, background, stopping, stopped; no column),
-overviews, `o` to open without stopping another, `s`/`s`/`r` to stop, force and resume (the words `htui stop` prints),
-`N` to create a workspace or a project (existing git folder, git URL clone, new repo), `e`/`d`/`T` to edit, delete
-and set the default target; the leave dialog lists every live workspace and `S` stops them first; the `w` switcher
-is gone and Settings › Hierarchy keeps projects and repos only. No migration; conformance `CASES` 370. Owed on the
-host: the merged-tree Postgres gate, the live-Qdrant suites, real use and the Windows
-build (the write-up lists them). MOD-117 and MOD-118 are unblocked.
-**MOD-130 is done** (`docs/decisions/mod/mod-130.md`; merged on main): an item runs where its target says. A `target` record names the kind and the box; the item,
-its workflow, its project, its workspace and the Settings default each may set one, the first wins, and the run
-records it with the level that chose it. Only `local` runs in this build; any other kind is refused at run start with a
-sentence naming the level. The queue, claim and worker poll key on the box that drives a run, so a driven target starts
-on this box. The Runs tab says `runs on <target> · from <level>` (hidden for a plain local run), the queue overlay names
-the driving box, and Settings › Boxes lists a container under its machine. M3 and M4 add no migration. Owed on the host:
-the merged-tree Postgres gate (`CASES` 359) and the Windows build. MOD-132 no longer
-waits; MOD-131 waits on MOD-44 only.
 Gate notes (TOOL-17, `docs/decisions/tool/tool-17.md`): `cargo-nextest` 0.9.151 is required (host:
 `~/.cargo/bin`; sandboxes: `scripts/hr build`, owed); a sandbox run on the old test layout that adds a
 `tests/<name>.rs` moves it under `tests/it/` at collect (TOOL-15); many Postgres cases failing `57P03` means the dev
@@ -129,7 +124,7 @@ and MOD-171. Pins: store conformance `CASES` 395 (`htui-core/tests/mem_store.rs`
 (`htui-store/tests/migrations.rs` `TABLES`).
 ---
 
-## Parallel runs (2026-11-17)
+## Parallel runs (2026-11-18)
 
 The next ten items by `next-item.sh` ranking, then what each wave unlocks, by dependencies only (file and
 migration overlap is not checked; trigger-gated and "wanted later" items are left out). One item per line:
@@ -141,7 +136,6 @@ items it follows are done.
 
 - MOD-181: opus
 - MOD-179: opus
-- MOD-43: opus
 - MOD-166: opus
 - MOD-112: opus
 - MOD-135: sonnet
@@ -149,6 +143,7 @@ items it follows are done.
 - MOD-44: opus
 - MOD-117: sonnet
 - MOD-118: sonnet
+- MOD-145: opus
 
 **Wave 2**
 
@@ -362,22 +357,6 @@ items it follows are done.
   (`docs/decisions/mod/mod-57.md`); its M2 adds to this check: other tabs working while the ConPTY editor
   waits, and the quit and abort questions killing it.
 
-- [ ] **MOD-43 - Remote dispatch in the TUI** (from ANA-16, §8 item 4). `R-ORCH-11`, `R-ORCH-12`,
-  `R-TUI-1`, `R-NF-3`. Target box on run start and in auto mode; a non-local target stays `queued`
-  until its worker claims it (ANA-42 §8 Q2, accepted 2026-11-14: the enrolled kind only; a driven target
-  starts on this box, MOD-130, done: `docs/decisions/mod/mod-130.md`); the Runs view follows `session_event` by `seq` with `LISTEN`/`NOTIFY`
-  hints and a poll backstop, and shows worker liveness. Its auto-mode half builds on MOD-12, now done
-  (`docs/decisions/mod/mod-12.md`: the queue runs on the local box only and reports a run live elsewhere)
-  (MOD-42 is done: `docs/decisions/mod/mod-42.md`; its relay answers within a 1 s poll, which a
-  `NOTIFY` hint would shorten).
-  **ANA-27 note (2026-10-01, `docs/ANA-27.md` §5.1 T3):** the liveness the Runs view shows is
-  derived from rows at read time, never reported by the agent, and "unknown" is a value. Per running
-  step: *working* (a `session_event` within a window), *quiet* (none within it), *waiting on you*
-  (MOD-42's open permission requests, with count and tool), *overdue* (past `deadline_seconds`;
-  display only; MOD-37 phase 4 now cuts the session at the deadline), and *unknown* (the run's lease holder has not
-  refreshed within the TTL). Per run: *queued, no worker* when the target box's worker has not
-  checked in (`docs/htui-worker.md`, "the pane cannot tell you why"). The windows are settings, and
-  each label shows the age of the evidence behind it.
 - [ ] **MOD-44 - Container execution environment** (from ANA-16, §8 item 5). `R-BOX-1..3`,
   `R-AGT-5`, `R-AGT-6`, `R-AGT-9`, `R-SEC-2`, `R-MCP-1`, `R-NF-1`, `R-NF-2`. A child `box` of kind
   `container` with its own id and hostname; probe, install and auth inside the image; one container
@@ -409,10 +388,14 @@ items it follows are done.
   driven run's agent steps work on this box, D6), widens `RUNNABLE_KINDS` to `docker` and passes `targets: Some(..)`
   in production. The project setting `collect_confirm_paths` (extra paths a collect asks consent for) has no settings
   writer yet; add one with the first container run a person can start.
+  **From MOD-43 (2026-11-18, `docs/decisions/mod/mod-43.md`, M1 Q2):** auto mode's pre-enqueue tag filter
+  (`ready_items`) still reads this box's tags, so an item cascaded to another machine's `local` target whose tags only
+  that machine has is never admitted here; switch it with the other pre-enqueue filters.
 - [ ] **MOD-46 - Live streaming via `NOTIFY` (optional)** (from ANA-16, §8 item 7). `R-HIS-1`,
   `R-NF-3`. Transient `NOTIFY` deltas under 8000 bytes between recorder flushes, droppable, superseded
   by durable `session_event` rows. Start only if 16 KiB flush bursts prove unusable; replaced by
-  MOD-47's relay if phase 2 is already open. Blocked on MOD-43.
+  MOD-47's relay if phase 2 is already open. MOD-43 is done (`docs/decisions/mod/mod-43.md`): `0047_run_hints` sends
+  id-only hints on channel `htui_hint` and each TUI holds one listener; deltas would ride beside them.
 - [ ] **MOD-47 - `htui server` control plane (phase 2)** (from ANA-16, §7, §8 item 8). `R-NF-2`,
   `R-ID-2`, `R-ORCH-12`, `R-STO-1`, `R-STO-5`, `R-USR-3`, `R-SEC-1..4`, `R-ID-7`. **Trigger-gated:**
   start only when a worker runs outside the trusted network or behind NAT, team use (`R-USR-3`)
@@ -788,6 +771,13 @@ items it follows are done.
   keyring for git to use (a credential helper), never in a file. MOD-134 (from ANA-34) reuses the
   helper for push and forge credentials. Not blocked. **ANA-39 input (2026-11-17, `docs/ANA-39.md` §7.4):** add
   `uv` and `pipx` to (1)'s managers; MOD-179 installs the code-context tools through them.
+- [ ] **MOD-182 - Register a worker-only box's checkouts without a TUI on it** (from MOD-43, M1 Q1,
+  `docs/decisions/mod/mod-43.md`). `R-ORCH-12`, `R-BOX-4`, `R-STO-1`. A run sent to another machine is refused at run
+  start when that box has no `repo_box_path` row for a repo in scope (`TargetRefusal::NoCheckout`), and only a TUI on
+  the box writes those rows (`SetRepoPath` canonicalises a path on its own filesystem; `htui provision` registers
+  none). Give a box that only runs `htui worker` a headless way to register its checkouts (a `htui worker`/`htui
+  provision` option, or the worker inferring them under a configured root), checked on that box's filesystem. Related:
+  MOD-108 (2) clones a missing repo onto a box. Not blocked.
 - [ ] **MOD-109 - Settings and configuration surfaces** (from the 2026-10-15 requirements review).
   `R-TUI-10`, `R-TUI-8`, `R-STO-1`, `R-STO-3`, `R-STO-5`, `R-SEC-2`, `R-AGT-5`, `R-ID-5`, `R-MCP-3`.
   Five settled changes, landable as separate milestones:
@@ -822,10 +812,11 @@ items it follows are done.
   shown on the gate, and the person still decides. (2) Manual mode can **run one chosen step, skip a
   step, or restart from any step**. (3) **Fork from history**: start a new chat or run from a past
   step's context. (4) A run refused for missing capability tags **offers dispatch to a box that has
-  them**; this part needs MOD-43. (5) In manual mode, a step about to start trimmed says so and lets the
+  them**; MOD-43 M1 built it (`docs/decisions/mod/mod-43.md`: the `O` picker's missing-tags offer), so only
+  the rest of this item remains. (5) In manual mode, a step about to start trimmed says so and lets the
   user **raise the budget** first (`R-PRM-3`'s trim stays as ANA-5 §4.4 built it). **Amended by ANA-33
   (2026-10-18, `docs/decisions/ana/ana-33.md`):** step control addresses nodes by position and `node_key`
-  (MOD-138's v2 graph, divided parts and stage rows included). Not blocked except part (4).
+  (MOD-138's v2 graph, divided parts and stage rows included). Not blocked.
 - [ ] **MOD-112 - Agent context over MCP: read tools, item drafts, wider search** (from the
   2026-10-15 requirements review). `R-MCP-1`, `R-MCP-2`, `R-PRM-1`, `R-STO-8`, `R-ID-6`. (1) Read
   tools for items, documents and requirements, with **read scope wider than the run** (the active
@@ -984,6 +975,9 @@ items it follows are done.
   `runtime_changes` default (`off`, `ask` default, `automatic`) that MOD-140 freezes into a run's bounds; a graph
   may override it (MOD-171). Overlaps
   MOD-109's surfaces: land beside it. MOD-115 is done (`docs/decisions/mod/mod-115.md`).
+  **From MOD-43 (2026-11-18, `docs/decisions/mod/mod-43.md`, M1 Q5):** a machine's own `local` target row exists only
+  after its first pick (`WriteStore::box_target` gets or creates it); a Targets surface that should offer every machine
+  can call `box_target` for it.
 - [ ] **MOD-124 - Toolbox tab and workflow editor** (from the UI redesign review, `docs/ui-redesign-findings-2026-10-15.md` §4.6).
   `R-TUI-7`, `R-ORCH-1`, `R-PRM-4`. The Toolbox tab with the kinds ANA-40 settled (`docs/decisions/ana/ana-40.md`; templates stay a
   group here, MOD-113), and the workflow template editor: a rataflow graph with loops drawn through
@@ -1237,6 +1231,6 @@ items it follows are done.
 | Area    | Open                                                                                     |
 |---------|-------------------------------------------------------------------------------------------|
 | ANA-N   | 4 (ANA-25 learned weights, ANA-31 agy isolation, ANA-32 warm-start measurement, ANA-41 project workflows) |
-| MOD-N   | 74 (MOD-16 Windows verification, MOD-27 consult-mode spawn_subagent, MOD-75 agent question tool, MOD-43 remote dispatch, MOD-44 container env, MOD-131 driven targets, MOD-134 forge adapter and credentials, MOD-135 close-out checklist, MOD-136 coordinator turns, MOD-145 folder repos and repo-less runs, MOD-148 per-type seeds, MOD-151 tool guidance, MOD-153 test results and presets, MOD-154 status requests, MOD-155 pending links and citations, MOD-156 document_patch, MOD-157 attachment tools, MOD-161 related items at draft time, MOD-162 retrieval benchmark, MOD-165 lesson detector, MOD-166 memory freshness, MOD-167 memory in Qdrant, MOD-168 global memory scope, MOD-169 memory measurement, MOD-46 NOTIFY streaming, MOD-47 control plane, MOD-48 config manager, MOD-88 item-graph flow mode, MOD-94 permission answers outside the TUI, MOD-98 summary phase, MOD-99 error-reporting endpoint, MOD-100 retention sweep, MOD-101 step exit code, MOD-102 workspace prompt scope, MOD-103 chat per session, MOD-104 identity bootstrap, MOD-105 claude login and install, MOD-106 primary repo, MOD-107 priority and labels, MOD-108 boxes and repos, MOD-109 settings surfaces, MOD-110 agents and quota, MOD-111 run control, MOD-112 agent context over MCP, MOD-113 prompt library, MOD-114 TUI notifications/coverage/attachments/editor, MOD-117 workspace components, MOD-118 requirements in Workspaces, MOD-119 Backlog redesign, MOD-120 graphs redesign, MOD-121 Chat groups and htui agent, MOD-123 Settings redesign, MOD-124 Toolbox and workflow editor, MOD-126 light model, MOD-128 bundles, MOD-129 hooks/sub-agents/mods run resources, MOD-140 planner tools and run-time changes, MOD-142 runs pane for divided runs, MOD-143 subgraph nodes, MOD-171 per-graph run bounds, MOD-172 part keys with / or @, MOD-173 new key defaults give way, MOD-174 graph editor polish, MOD-175 Qdrant admin deadline, MOD-176 worktree resume without reflogs, MOD-177 coding-session admission, MOD-178 agent-row deny set, MOD-179 Toolbox tool installer, MOD-180 command-backed excerpt provider, MOD-181 Claude deny-channel spike, MOD-8 import; deferred MOD-36 weighted assignment, MOD-3 diff, MOD-5 tracker) |
+| MOD-N   | 74 (MOD-16 Windows verification, MOD-27 consult-mode spawn_subagent, MOD-75 agent question tool, MOD-44 container env, MOD-131 driven targets, MOD-134 forge adapter and credentials, MOD-135 close-out checklist, MOD-136 coordinator turns, MOD-145 folder repos and repo-less runs, MOD-148 per-type seeds, MOD-151 tool guidance, MOD-153 test results and presets, MOD-154 status requests, MOD-155 pending links and citations, MOD-156 document_patch, MOD-157 attachment tools, MOD-161 related items at draft time, MOD-162 retrieval benchmark, MOD-165 lesson detector, MOD-166 memory freshness, MOD-167 memory in Qdrant, MOD-168 global memory scope, MOD-169 memory measurement, MOD-46 NOTIFY streaming, MOD-47 control plane, MOD-48 config manager, MOD-88 item-graph flow mode, MOD-94 permission answers outside the TUI, MOD-98 summary phase, MOD-99 error-reporting endpoint, MOD-100 retention sweep, MOD-101 step exit code, MOD-102 workspace prompt scope, MOD-103 chat per session, MOD-104 identity bootstrap, MOD-105 claude login and install, MOD-106 primary repo, MOD-107 priority and labels, MOD-108 boxes and repos, MOD-109 settings surfaces, MOD-110 agents and quota, MOD-111 run control, MOD-112 agent context over MCP, MOD-113 prompt library, MOD-114 TUI notifications/coverage/attachments/editor, MOD-117 workspace components, MOD-118 requirements in Workspaces, MOD-119 Backlog redesign, MOD-120 graphs redesign, MOD-121 Chat groups and htui agent, MOD-123 Settings redesign, MOD-124 Toolbox and workflow editor, MOD-126 light model, MOD-128 bundles, MOD-129 hooks/sub-agents/mods run resources, MOD-140 planner tools and run-time changes, MOD-142 runs pane for divided runs, MOD-143 subgraph nodes, MOD-171 per-graph run bounds, MOD-172 part keys with / or @, MOD-173 new key defaults give way, MOD-174 graph editor polish, MOD-175 Qdrant admin deadline, MOD-176 worktree resume without reflogs, MOD-177 coding-session admission, MOD-178 agent-row deny set, MOD-179 Toolbox tool installer, MOD-180 command-backed excerpt provider, MOD-181 Claude deny-channel spike, MOD-182 worker-box checkouts, MOD-8 import; deferred MOD-36 weighted assignment, MOD-3 diff, MOD-5 tracker) |
 | CLEAN-N | 0 |
 | TOOL-N  | 3 (TOOL-12 sandbox settings hardening, TOOL-13 requirement-citation check, TOOL-18 dev Postgres crash) |

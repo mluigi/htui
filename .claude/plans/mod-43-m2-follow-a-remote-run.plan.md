@@ -3,7 +3,7 @@
 **Source PRD**: `.claude/prds/mod-43-remote-dispatch.prd.md`
 **Selected Milestone**: 2 — Follow a remote run
 **Complexity**: Large
-**Status**: planned (2026-11-17, `hr/MOD-43`), drafted while M1's lane was committing on the same checkout.
+**Status**: complete (2026-11-18, `hr/MOD-43`, `a7127e37`..`79570a64`, R1 `34155f83`..`1dbefedf`).
 **Routing**: plan path off the existing PRD, ultracode accepted at routing. Five code tasks. T1 and T2 are
 foundations. T3 shares no file with T1 or T2 and could run beside them; the default lane is serial
 (T1 → T2 → T3 → T4 → T5), since a worktree costs about 10 GB of `target/` and M1 still holds the tree. T6 is the

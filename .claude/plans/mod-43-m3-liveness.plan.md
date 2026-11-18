@@ -3,7 +3,7 @@
 **Source PRD**: `.claude/prds/mod-43-remote-dispatch.prd.md`
 **Selected Milestone**: 3 — Liveness
 **Complexity**: Large
-**Status**: planned (2026-11-17, `hr/MOD-43`), drafted while M2's lane was committing on the same checkout.
+**Status**: complete (2026-11-18, `hr/MOD-43`, `b6d359df`..`5620334c`, R1 `a61fe757`..`1c05e9e4`; gate 9,980/9,980).
 Line numbers were read on `789754f0` (M1 landed, **none of M2 landed yet**). Every citation names its symbol too;
 the fact-check re-anchors them on M2's last commit.
 **Routing**: plan path off the existing PRD. Five code tasks. T1, T2 and T3 are foundations. The lane is serial

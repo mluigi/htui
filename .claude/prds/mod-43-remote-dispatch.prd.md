@@ -126,8 +126,8 @@ such instead of a silent `queued`.**
 | # | Milestone | Outcome | Status | Plan |
 |---|---|---|---|---|
 | 1 | Send a run to another box | A `local` target on box B is runnable and waits for B's executor; the "run on…" picker starts one; auto mode sends cascaded items there; refusals name the missing checkout, tag or executor | complete | `.claude/plans/mod-43-m1-send-a-run-to-another-box.plan.md` |
-| 2 | Follow a remote run | The Runs view follows events by `seq`, woken by `NOTIFY` hints with a poll backstop, on the Online backend; Offline and Memory unchanged | in-progress | `.claude/plans/mod-43-m2-follow-a-remote-run.plan.md` |
-| 3 | Liveness | Per-step and per-run liveness labels derived at read time, with evidence age and window settings | in-progress | `.claude/plans/mod-43-m3-liveness.plan.md` |
+| 2 | Follow a remote run | The Runs view follows events by `seq`, woken by `NOTIFY` hints with a poll backstop, on the Online backend; Offline and Memory unchanged | complete | `.claude/plans/mod-43-m2-follow-a-remote-run.plan.md` |
+| 3 | Liveness | Per-step and per-run liveness labels derived at read time, with evidence age and window settings | complete | `.claude/plans/mod-43-m3-liveness.plan.md` |
 
 ## Open Questions
 
@@ -147,4 +147,4 @@ such instead of a silent `queued`.**
 | The remote box lacks the repo checkout | High | Failed claim or walk | Refusal at run start, naming the box and the repo |
 
 ---
-*Status: requirements settled. Implementation planning per milestone via /plan.*
+*Status: complete (2026-11-18), all three milestones on `hr/MOD-43`; write-up `docs/decisions/mod/mod-43.md`.*
