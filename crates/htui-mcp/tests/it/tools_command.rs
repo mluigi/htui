@@ -859,7 +859,10 @@ async fn command_run_is_not_advertised_when_exposure_is_off() {
     let store = MemStore::demo();
     let host = host(&store);
     let (_off, mut off) = open(&host, scope(dir.path(), false)).await;
-    assert_eq!(off.tool_names().await.expect("tools/list"), ["box_profile"]);
+    assert_eq!(
+        off.tool_names().await.expect("tools/list"),
+        ["box_profile", "item_query", "item_read"]
+    );
     let answer = off
         .call("command_run", json!({"class": "run", "command": "true"}))
         .await
@@ -877,6 +880,8 @@ async fn command_run_is_not_advertised_when_exposure_is_off() {
             "command_start",
             "command_wait",
             "command_cancel",
+            "item_query",
+            "item_read",
         ]
     );
 }

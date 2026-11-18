@@ -533,14 +533,18 @@ async fn item_status_offers_exactly_the_three_statuses() {
 }
 
 /// OQ-8: a fresh chat (`item_id NULL`, unleased) on a host with a concept index sees
-/// `box_profile` and `search_concepts`, and nothing else; the `tools/list` entry is pinned.
+/// `box_profile`, `search_concepts` and the reads (MOD-112 D11), and nothing else; the
+/// `tools/list` entry is pinned.
 #[tokio::test]
 async fn a_fresh_chat_scope_sees_box_profile_and_search_concepts() {
     let host = host(Some(Recording::empty()));
     let (_lease, mut client) = open(&host, fresh_chat_scope()).await;
 
     let names = client.tool_names().await.expect("tools/list");
-    assert_eq!(names, ["box_profile", "search_concepts"]);
+    assert_eq!(
+        names,
+        ["box_profile", "search_concepts", "item_query", "item_read"]
+    );
 
     let listed = client
         .request("tools/list", json!({}))

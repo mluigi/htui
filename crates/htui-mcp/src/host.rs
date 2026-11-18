@@ -702,8 +702,8 @@ pub(crate) mod tests {
         let acp = host.open(scope(Transport::Acp)).expect("a lease");
         assert_eq!(
             acp.tools,
-            ["box_profile"],
-            "no item, no queue, no prompt tool"
+            ["box_profile", "item_query", "item_read"],
+            "no item, no queue, no prompt tool; the reads always"
         );
         let cli = host
             .open(ToolScope {
@@ -727,6 +727,8 @@ pub(crate) mod tests {
                 "command_wait",
                 "command_cancel",
                 "permission_prompt",
+                "item_query",
+                "item_read",
             ]
         );
     }
@@ -990,8 +992,8 @@ pub(crate) mod tests {
     }
 
     /// I-7: a fresh chat (no item, no command queue, ACP, no concept index) is offered
-    /// `box_profile` only; `McpHost` itself refuses every other name with -32602, before any tool
-    /// code runs.
+    /// `box_profile` and the reads only (MOD-112 D11); `McpHost` itself refuses every other name
+    /// with -32602, before any tool code runs.
     #[tokio::test]
     async fn an_unadvertised_tool_is_refused_by_the_host_with_minus_32602() {
         let host = demo_host();
@@ -1000,14 +1002,12 @@ pub(crate) mod tests {
             .client(&lease.spec.env[ENV_TOKEN])
             .expect("a live session");
         client.initialize().await.expect("initialize");
-        assert_eq!(
-            client.tool_names().await.expect("tools/list"),
-            ["box_profile"]
-        );
+        let offered = ["box_profile", "item_query", "item_read"];
+        assert_eq!(client.tool_names().await.expect("tools/list"), offered);
         for name in crate::tools::ALL
             .iter()
             .map(|def| def.name)
-            .filter(|name| *name != "box_profile")
+            .filter(|name| !offered.contains(name))
             .chain(["no_such_tool"])
         {
             let answer = client

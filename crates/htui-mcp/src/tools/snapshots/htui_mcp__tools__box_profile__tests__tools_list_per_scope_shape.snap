@@ -12,6 +12,95 @@ expression: "serde_json::to_string_pretty(&Value::Object(lists)).expect(\"serial
         "additionalProperties": false,
         "title": "BoxProfileArgs"
       }
+    },
+    {
+      "name": "item_query",
+      "description": "Lists items of this session's workspace (its projects and the workspace's own items) by status, project or literal text in a key, title or body; works without knowledge search.",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "text": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Literal text, matched case-insensitively in an item's key, title or body.",
+            "default": null
+          },
+          "statuses": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string",
+              "enum": [
+                "open",
+                "blocked",
+                "closed"
+              ]
+            },
+            "description": "Item statuses to keep; every status when omitted.",
+            "default": null
+          },
+          "project": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "One project of this workspace by slug: `api`, or `@shop` for workspace `shop`'s own items.",
+            "default": null
+          },
+          "limit": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "uint64",
+            "minimum": 1,
+            "description": "At most this many items, 1 to 50; 20 when omitted.",
+            "maximum": 50,
+            "default": null
+          },
+          "cursor": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The previous answer's `next_cursor`, for the next page.",
+            "default": null
+          }
+        },
+        "title": "QueryArgs"
+      }
+    },
+    {
+      "name": "item_read",
+      "description": "Reads one item of this session's workspace by key (this step's item when omitted): body, links both ways with their states, documents by kind, notes and runs with their authors; pages with `cursor`.",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "key": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The item's key: `FEAT-12` in this project, `api:FEAT-12` in project `api`, or `@shop:WS-1` for workspace `shop`'s own item; this step's item when omitted.",
+            "default": null
+          },
+          "cursor": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A previous answer's `notes_next` or `runs_next`, for the notes or runs after it.",
+            "default": null
+          }
+        },
+        "title": "ReadArgs"
+      }
     }
   ],
   "promoted chat": [
@@ -186,6 +275,95 @@ expression: "serde_json::to_string_pretty(&Value::Object(lists)).expect(\"serial
         ],
         "title": "LinkArgs"
       }
+    },
+    {
+      "name": "item_query",
+      "description": "Lists items of this session's workspace (its projects and the workspace's own items) by status, project or literal text in a key, title or body; works without knowledge search.",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "text": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Literal text, matched case-insensitively in an item's key, title or body.",
+            "default": null
+          },
+          "statuses": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string",
+              "enum": [
+                "open",
+                "blocked",
+                "closed"
+              ]
+            },
+            "description": "Item statuses to keep; every status when omitted.",
+            "default": null
+          },
+          "project": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "One project of this workspace by slug: `api`, or `@shop` for workspace `shop`'s own items.",
+            "default": null
+          },
+          "limit": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "uint64",
+            "minimum": 1,
+            "description": "At most this many items, 1 to 50; 20 when omitted.",
+            "maximum": 50,
+            "default": null
+          },
+          "cursor": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The previous answer's `next_cursor`, for the next page.",
+            "default": null
+          }
+        },
+        "title": "QueryArgs"
+      }
+    },
+    {
+      "name": "item_read",
+      "description": "Reads one item of this session's workspace by key (this step's item when omitted): body, links both ways with their states, documents by kind, notes and runs with their authors; pages with `cursor`.",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "key": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The item's key: `FEAT-12` in this project, `api:FEAT-12` in project `api`, or `@shop:WS-1` for workspace `shop`'s own item; this step's item when omitted.",
+            "default": null
+          },
+          "cursor": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A previous answer's `notes_next` or `runs_next`, for the notes or runs after it.",
+            "default": null
+          }
+        },
+        "title": "ReadArgs"
+      }
     }
   ],
   "phase step": [
@@ -359,6 +537,95 @@ expression: "serde_json::to_string_pretty(&Value::Object(lists)).expect(\"serial
           "kind"
         ],
         "title": "LinkArgs"
+      }
+    },
+    {
+      "name": "item_query",
+      "description": "Lists items of this session's workspace (its projects and the workspace's own items) by status, project or literal text in a key, title or body; works without knowledge search.",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "text": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Literal text, matched case-insensitively in an item's key, title or body.",
+            "default": null
+          },
+          "statuses": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string",
+              "enum": [
+                "open",
+                "blocked",
+                "closed"
+              ]
+            },
+            "description": "Item statuses to keep; every status when omitted.",
+            "default": null
+          },
+          "project": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "One project of this workspace by slug: `api`, or `@shop` for workspace `shop`'s own items.",
+            "default": null
+          },
+          "limit": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "uint64",
+            "minimum": 1,
+            "description": "At most this many items, 1 to 50; 20 when omitted.",
+            "maximum": 50,
+            "default": null
+          },
+          "cursor": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The previous answer's `next_cursor`, for the next page.",
+            "default": null
+          }
+        },
+        "title": "QueryArgs"
+      }
+    },
+    {
+      "name": "item_read",
+      "description": "Reads one item of this session's workspace by key (this step's item when omitted): body, links both ways with their states, documents by kind, notes and runs with their authors; pages with `cursor`.",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "key": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The item's key: `FEAT-12` in this project, `api:FEAT-12` in project `api`, or `@shop:WS-1` for workspace `shop`'s own item; this step's item when omitted.",
+            "default": null
+          },
+          "cursor": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A previous answer's `notes_next` or `runs_next`, for the notes or runs after it.",
+            "default": null
+          }
+        },
+        "title": "ReadArgs"
       }
     }
   ],
@@ -560,6 +827,95 @@ expression: "serde_json::to_string_pretty(&Value::Object(lists)).expect(\"serial
           "tool_name",
           "input"
         ]
+      }
+    },
+    {
+      "name": "item_query",
+      "description": "Lists items of this session's workspace (its projects and the workspace's own items) by status, project or literal text in a key, title or body; works without knowledge search.",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "text": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Literal text, matched case-insensitively in an item's key, title or body.",
+            "default": null
+          },
+          "statuses": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string",
+              "enum": [
+                "open",
+                "blocked",
+                "closed"
+              ]
+            },
+            "description": "Item statuses to keep; every status when omitted.",
+            "default": null
+          },
+          "project": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "One project of this workspace by slug: `api`, or `@shop` for workspace `shop`'s own items.",
+            "default": null
+          },
+          "limit": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "uint64",
+            "minimum": 1,
+            "description": "At most this many items, 1 to 50; 20 when omitted.",
+            "maximum": 50,
+            "default": null
+          },
+          "cursor": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The previous answer's `next_cursor`, for the next page.",
+            "default": null
+          }
+        },
+        "title": "QueryArgs"
+      }
+    },
+    {
+      "name": "item_read",
+      "description": "Reads one item of this session's workspace by key (this step's item when omitted): body, links both ways with their states, documents by kind, notes and runs with their authors; pages with `cursor`.",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "key": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The item's key: `FEAT-12` in this project, `api:FEAT-12` in project `api`, or `@shop:WS-1` for workspace `shop`'s own item; this step's item when omitted.",
+            "default": null
+          },
+          "cursor": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A previous answer's `notes_next` or `runs_next`, for the notes or runs after it.",
+            "default": null
+          }
+        },
+        "title": "ReadArgs"
       }
     }
   ]

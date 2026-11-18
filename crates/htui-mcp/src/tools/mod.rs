@@ -1,11 +1,12 @@
-//! The tool table (MOD-11 blueprint §2.10): thirteen tools, fixed here once (MOD-127 M3 D11
-//! adds `toolbox_add`).
+//! The tool table (MOD-11 blueprint §2.10): fifteen tools, fixed here once (MOD-127 M3 D11
+//! adds `toolbox_add`; MOD-112 M1 D11 appends the workspace reads `item_query` and `item_read`).
 //!
 //! [`ALL`]'s order is `tools/list`'s order and a pin. Each file exports a [`ToolDef`] named `DEF`
 //! and an `async fn call`; a tool's owning task replaces both in its own file and never edits this
 //! one. A tool whose `advertised` answers `false` for a scope is absent from that session's
 //! `tools/list` and refused by `tools/call` (I-7).
 
+use htui_core::reads::{self, ReadRefusal};
 use htui_core::scrub::Scrubber;
 use htui_core::store::StoreError;
 use htui_orch::tools::ToolScope;
@@ -20,6 +21,8 @@ mod command;
 mod command_async;
 mod command_log;
 mod document;
+mod item_query;
+mod item_read;
 mod link;
 mod note;
 mod permission;
@@ -47,7 +50,7 @@ pub(crate) struct HostCaps {
 }
 
 /// Table order is `tools/list` order and a pin.
-pub(crate) const ALL: [&ToolDef; 13] = [
+pub(crate) const ALL: [&ToolDef; 15] = [
     &box_profile::DEF,
     &document::DEF,
     &note::DEF,
@@ -61,6 +64,8 @@ pub(crate) const ALL: [&ToolDef; 13] = [
     &command_async::CANCEL,
     &permission::DEF,
     &toolbox::DEF,
+    &item_query::DEF,
+    &item_read::DEF,
 ];
 
 /// What a call sees: its session (scope, store, fence), the host it reads through, and the
@@ -101,6 +106,9 @@ pub(crate) async fn dispatch<H: htui_core::store::WorkerHost>(
         "command_cancel" => command_async::cancel_call(ctx, args).await,
         "permission_prompt" => permission::call(ctx, args).await,
         "toolbox_add" => toolbox::call(ctx, args).await,
+        // MOD-112 D15: boxed, as `item_read` awaits several store reads.
+        "item_query" => Box::pin(item_query::call(ctx, args)).await,
+        "item_read" => Box::pin(item_read::call(ctx, args)).await,
         other => Err(ToolError(format!("unknown tool: {other}"))),
     }
 }
@@ -137,6 +145,31 @@ pub(crate) fn scrubbed(s: &dyn Scrubber, text: String) -> Result<String, ToolErr
     }
 }
 
+/// A read's refusal as the agent reads it (MOD-112 D12): `out of scope: `, `invalid arguments: `
+/// or, through [`store_error`], `store unavailable: `.
+pub(crate) fn read_refusal(refusal: ReadRefusal) -> ToolError {
+    match refusal {
+        ReadRefusal::Store(err) => store_error(err),
+        other @ (ReadRefusal::OutOfScope(_) | ReadRefusal::Invalid(_)) => {
+            ToolError(other.to_string())
+        }
+    }
+}
+
+/// A read's answer as JSON, scrubbed leaf by leaf (MOD-112 D10): a leaf the scrubber cannot mask
+/// is withheld by rule and the read still answers; only a match on the whole answer refuses it.
+pub(crate) fn scrubbed_read<T: serde::Serialize>(s: &dyn Scrubber, answer: &T) -> ToolResult {
+    let mut value = serde_json::to_value(answer)
+        .map_err(|err| ToolError(format!("refused: the read did not serialise: {err}")))?;
+    reads::scrub_read(s, &mut value).map_err(|unmasked| {
+        ToolError(format!(
+            "refused: the read matched credential rule {}",
+            unmasked.rule
+        ))
+    })?;
+    Ok(value)
+}
+
 /// A store failure as the agent reads it.
 pub(crate) fn store_error(err: StoreError) -> ToolError {
     ToolError(match err {
@@ -158,7 +191,10 @@ mod tests {
     use htui_core::scrub::MinimalScrubber;
     use htui_core::store::StoreError;
 
-    use super::{ALL, ToolError, scrubbed, store_error};
+    use htui_core::reads::ReadRefusal;
+    use serde_json::json;
+
+    use super::{ALL, ToolError, read_refusal, scrubbed, scrubbed_read, store_error};
 
     #[test]
     fn the_table_is_the_pinned_order() {
@@ -179,6 +215,8 @@ mod tests {
                 "command_cancel",
                 "permission_prompt",
                 "toolbox_add",
+                "item_query",
+                "item_read",
             ]
         );
     }
@@ -224,5 +262,46 @@ mod tests {
             "{refused:?}"
         );
         assert!(!refused.0.contains(leaked));
+    }
+
+    /// MOD-112 D12: a read's refusals keep their prefixes; a store failure reads as `store_error`.
+    #[test]
+    fn read_refusals_read_with_their_prefixes() {
+        assert_eq!(
+            read_refusal(ReadRefusal::OutOfScope(
+                "x:FEAT-1 is not an item of this workspace".to_owned()
+            )),
+            ToolError("out of scope: x:FEAT-1 is not an item of this workspace".to_owned())
+        );
+        assert_eq!(
+            read_refusal(ReadRefusal::Invalid("unknown cursor".to_owned())),
+            ToolError("invalid arguments: unknown cursor".to_owned())
+        );
+        assert_eq!(
+            read_refusal(ReadRefusal::Store(StoreError::Unreachable(
+                "down".to_owned()
+            ))),
+            ToolError("store unavailable: down".to_owned())
+        );
+    }
+
+    /// MOD-112 D10: a read withholds the leaf a credential survives in and refuses only when the
+    /// whole answer is that leaf, naming the rule, never the text.
+    #[test]
+    fn a_read_withholds_a_leaf_and_refuses_only_a_whole_match() {
+        let scrubber = MinimalScrubber::new([]);
+        let leaked = "sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123456789";
+        assert_eq!(
+            scrubbed_read(&scrubber, &json!({"key": "FEAT-1", "body": leaked})),
+            Ok(json!({
+                "key": "FEAT-1",
+                "body": "[withheld: it matched credential rule anthropic_api_key]",
+            }))
+        );
+        let refused = scrubbed_read(&scrubber, &leaked).expect_err("the whole answer");
+        assert_eq!(
+            refused,
+            ToolError("refused: the read matched credential rule anthropic_api_key".to_owned())
+        );
     }
 }
