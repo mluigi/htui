@@ -6,7 +6,10 @@
 use chrono::{DateTime, TimeZone as _, Utc};
 use htui::app::Action;
 use htui::keys::{load_str, views};
-use htui::memory::{MemoryDetail, MemoryWrite, PIN_PATH_GONE, PinMove, READ_NAME};
+use htui::memory::{
+    MemoryDetail, MemoryWrite, PIN_NO_HEAD, PIN_NOT_CHECKED_OUT, PIN_PATH_GONE, PIN_REPO_GONE,
+    PinMove, READ_NAME,
+};
 use htui::store_worker::{StoreReply, StoreRequest, serve};
 use htui::testkit::{Harness, SectionBench};
 use htui::ui::tabs::settings::hierarchy::PICK_A_PROJECT;
@@ -1319,13 +1322,25 @@ async fn c_reconfirms_under_the_rows_version_and_says_where_the_pin_went() {
     );
     assert!(!shows(&shown, "0123456789abc"), "12 characters: {shown}");
 
-    for (pin, said) in [
+    let kept = [
+        PIN_PATH_GONE,
+        PIN_REPO_GONE,
+        PIN_NOT_CHECKED_OUT,
+        PIN_NO_HEAD,
+    ]
+    .map(|why| {
         (
-            PinMove::Kept { why: PIN_PATH_GONE },
-            format!("re-confirmed `Build cache` \u{b7} pin kept: {PIN_PATH_GONE}"),
+            PinMove::Kept { why },
+            format!("re-confirmed `Build cache` \u{b7} pin kept: {why}"),
+        )
+    });
+    for (pin, said) in kept.into_iter().chain([
+        (
+            PinMove::Unchanged,
+            "re-confirmed `Build cache` \u{b7} pin already at the head".to_owned(),
         ),
         (PinMove::Unpinned, "re-confirmed `Build cache`".to_owned()),
-    ] {
+    ]) {
         bench.key(&mut section, "c");
         let sent = requests(&bench);
         assert!(
@@ -1679,8 +1694,8 @@ fn detail_reply(entry: &MemoryEntry, detail: MemoryDetail) -> StoreReply {
     }
 }
 
-/// MOD-166 M3 D9: `Enter` opens the cursor row's detail and reads it; the three reply-fed
-/// sections say "reading..." until the answer lands.
+/// MOD-166 M3 D9: `Enter` opens the cursor row's detail and reads it; the two reply-fed
+/// sections (shown in, revisions) say "reading..." until the answer lands.
 #[tokio::test]
 async fn enter_opens_the_detail_and_reads_it() {
     let (bench, mut section) = opened(Some(with_run_entry())).await;
@@ -1979,7 +1994,11 @@ async fn save_sends_the_facts_under_the_rows_version() {
         },
     );
     assert_eq!(section.key_stack(), Some(views::MEMORY_BROWSE));
-    assert!(shows(&frame(&bench, &section), "saved `Build cache`"));
+    let shown = frame(&bench, &section);
+    assert!(
+        shows(&shown, "saved pin and keys of `Build cache`"),
+        "{shown}"
+    );
 }
 
 /// D10: a refused write (a D5 refusal included) keeps the form and its text; it can be sent
@@ -2078,5 +2097,229 @@ async fn the_facts_form_goes_back_to_the_detail_it_came_from() {
             [StoreRequest::MemoryDetail { .. }]
         ),
         "the detail is read again"
+    );
+}
+
+/// Review M1: a detail answer that lands while the pin and keys form sits over the detail is
+/// kept, so `Esc` shows the read detail.
+#[tokio::test]
+async fn a_detail_answer_behind_the_facts_form_lands() {
+    let (bench, mut section) = opened(Some(with_facts())).await;
+    keys(&bench, &mut section, &["enter", "p"]);
+    assert_eq!(section.key_stack(), Some(views::MEMORY_FACTS));
+    let _ = bench.drained();
+
+    bench.reply(&mut section, &detail_reply(&live()[0], run_detail()));
+    bench.key(&mut section, "esc");
+
+    assert_eq!(section.key_stack(), Some(views::MEMORY_DETAIL));
+    assert!(
+        requests(&bench).is_empty(),
+        "the answer is in: no read again"
+    );
+    let shown = frame(&bench, &section);
+    assert!(!shows(&shown, "reading..."), "{shown}");
+    assert!(shows(&shown, "VK-12"), "{shown}");
+}
+
+/// Review M1: leaving the form for a detail still unanswered asks for it again, as does a stale
+/// answer while the form is open over the detail.
+#[tokio::test]
+async fn leaving_the_facts_form_for_an_unanswered_detail_reads_it_again() {
+    let (bench, mut section) = opened(Some(with_facts())).await;
+    keys(&bench, &mut section, &["enter", "p"]);
+    let _ = bench.drained();
+
+    bench.key(&mut section, "esc");
+
+    assert_eq!(section.key_stack(), Some(views::MEMORY_DETAIL));
+    let sent = requests(&bench);
+    assert!(
+        matches!(
+            sent.as_slice(),
+            [StoreRequest::MemoryDetail { id, .. }] if *id == live()[0].id
+        ),
+        "{sent:?}"
+    );
+
+    bench.key(&mut section, "p");
+    bench.paste(&mut section, " docs/a.md");
+    bench.key(&mut section, "ctrl-s");
+    let _ = bench.drained();
+    let mut fresh = with_facts();
+    fresh[0].version = 5;
+    bench.reply(
+        &mut section,
+        &StoreReply::MemoryStale {
+            project: ids::PROJECT_VULKAN,
+            head: Box::new(fresh[0].clone()),
+            entries: fresh,
+        },
+    );
+
+    assert_eq!(section.key_stack(), Some(views::MEMORY_FACTS));
+    let sent = requests(&bench);
+    assert!(
+        matches!(
+            sent.as_slice(),
+            [StoreRequest::MemoryDetail { id, .. }] if *id == live()[0].id
+        ),
+        "the detail behind the form is read again: {sent:?}"
+    );
+}
+
+/// Review L1: a refused detail read lands only on a detail still reading; a re-read refused
+/// after an answer keeps the answer.
+#[tokio::test]
+async fn a_refused_reread_keeps_the_answer_shown() {
+    let (bench, mut section) = opened(Some(with_run_entry())).await;
+    keys(&bench, &mut section, &["j", "j", "enter"]);
+    bench.reply(&mut section, &detail_reply(&run_entry(), run_detail()));
+
+    bench.reply(
+        &mut section,
+        &StoreReply::Failed {
+            request: "memory_detail",
+            message: "pool closed".to_owned(),
+        },
+    );
+
+    let shown = frame(&bench, &section);
+    assert!(!shows(&shown, "read failed"), "{shown}");
+    assert!(shows(&shown, "VK-12"), "{shown}");
+}
+
+/// Review L5: a stale answer while the detail is open says so and reads the detail again.
+#[tokio::test]
+async fn a_stale_answer_under_the_detail_reads_it_again() {
+    let (bench, mut section) = opened(Some(live())).await;
+    bench.key(&mut section, "enter");
+    bench.reply(
+        &mut section,
+        &detail_reply(&live()[0], MemoryDetail::default()),
+    );
+    let _ = bench.drained();
+    let mut fresh = live();
+    fresh[0].version = 4;
+
+    bench.reply(
+        &mut section,
+        &StoreReply::MemoryStale {
+            project: ids::PROJECT_VULKAN,
+            head: Box::new(fresh[0].clone()),
+            entries: fresh,
+        },
+    );
+
+    assert_eq!(section.key_stack(), Some(views::MEMORY_DETAIL));
+    let sent = requests(&bench);
+    assert!(
+        matches!(
+            sent.as_slice(),
+            [StoreRequest::MemoryDetail { id, .. }] if *id == live()[0].id
+        ),
+        "{sent:?}"
+    );
+    let shown = frame(&bench, &section);
+    assert!(shows(&shown, "changed elsewhere"), "{shown}");
+    assert!(shows(&shown, "v4"), "the re-read row: {shown}");
+}
+
+/// Review L5: a detail answer for another entry is not shown.
+#[tokio::test]
+async fn a_detail_answer_for_another_entry_is_ignored() {
+    let (bench, mut section) = opened(Some(with_run_entry())).await;
+    bench.key(&mut section, "enter");
+
+    bench.reply(&mut section, &detail_reply(&run_entry(), run_detail()));
+
+    let shown = frame(&bench, &section);
+    assert!(shows(&shown, "reading..."), "{shown}");
+    assert!(!shows(&shown, "VK-12"), "{shown}");
+}
+
+/// `run_detail()` with `n` revisions, enough to scroll at 100x30.
+fn long_detail(n: i32) -> MemoryDetail {
+    let e = run_entry();
+    MemoryDetail {
+        revisions: (1..=n)
+            .map(|version| revision(&e, version, "amended", MemoryState::Active, true, 2))
+            .collect(),
+        ..run_detail()
+    }
+}
+
+/// Review L5: `j`/`k` scroll the detail, `j` stops at its end, and after a shorter re-read both
+/// move from the end the shorter answer has.
+#[tokio::test]
+async fn the_detail_scrolls_and_clamps_after_a_shorter_reread() {
+    let (bench, mut section) = opened(Some(with_run_entry())).await;
+    keys(&bench, &mut section, &["j", "j", "enter"]);
+    bench.reply(&mut section, &detail_reply(&run_entry(), long_detail(60)));
+    let top = frame(&bench, &section);
+
+    bench.key(&mut section, "j");
+    let one = frame(&bench, &section);
+    assert_ne!(one, top, "j scrolls");
+    bench.key(&mut section, "k");
+    assert_eq!(frame(&bench, &section), top, "k scrolls back");
+
+    for _ in 0..200 {
+        bench.key(&mut section, "j");
+    }
+    let end = frame(&bench, &section);
+    bench.key(&mut section, "j");
+    assert_eq!(frame(&bench, &section), end, "j stops at the end");
+
+    bench.reply(&mut section, &detail_reply(&run_entry(), long_detail(30)));
+    let shorter_end = frame(&bench, &section);
+    assert!(
+        shows(&shorter_end, "v1 2026-11-02 amended"),
+        "at the shorter end: {shorter_end}"
+    );
+
+    bench.key(&mut section, "k");
+    let up = frame(&bench, &section);
+    assert_ne!(up, shorter_end, "k moves at once from the shorter end");
+    bench.key(&mut section, "j");
+    assert_eq!(
+        frame(&bench, &section),
+        shorter_end,
+        "j goes back to the end"
+    );
+}
+
+/// Review L5: `Enter` saves the pin and keys form, as `Ctrl+S` does.
+#[tokio::test]
+async fn enter_saves_the_facts_form() {
+    let (bench, mut section) = opened(Some(with_facts())).await;
+    bench.key(&mut section, "p");
+    bench.paste(&mut section, " docs/a.md");
+
+    bench.key(&mut section, "enter");
+
+    let sent = requests(&bench);
+    assert!(
+        matches!(
+            sent.as_slice(),
+            [StoreRequest::SetMemoryFacts { expected: 2, paths, .. }]
+                if paths == &["build.rs", "src/lib.rs", "docs/a.md"]
+        ),
+        "{sent:?}"
+    );
+}
+
+/// Review L9: the form's help says what separates paths, so a path holding either cannot be
+/// pinned.
+#[tokio::test]
+async fn the_facts_help_says_what_separates_paths() {
+    let (bench, mut section) = opened(Some(with_facts())).await;
+
+    bench.key(&mut section, "p");
+
+    let shown = frame(&bench, &section);
+    assert!(
+        shows(&shown, "a path holding a space or a comma cannot be pinned"),
+        "{shown}"
     );
 }

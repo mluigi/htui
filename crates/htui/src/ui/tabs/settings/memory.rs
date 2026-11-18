@@ -205,8 +205,9 @@ const PATHS_ROW: usize = 0;
 const KEYS_ROW: usize = 1;
 
 /// The pin and keys form's line under its rows.
-const FACTS_HELP: &str = "separate paths and keys with spaces or commas; the pin is read at the \
-                          repo's head on this box; an empty row clears it";
+const FACTS_HELP: &str = "separate paths and keys with spaces or commas, so a path holding a space \
+                          or a comma cannot be pinned; the pin is read at the repo's head on this \
+                          box; an empty row clears it";
 
 /// The separator of a row's segments.
 const DOT: &str = " \u{b7} ";
@@ -860,7 +861,10 @@ impl MemoryPane {
             };
             match act {
                 Act::ListDown => view.offset = (view.offset + 1).min(view.max_offset.get()),
-                Act::ListUp => view.offset = view.offset.saturating_sub(1),
+                // From where the last render drew it: a shorter re-read may have cut the end.
+                Act::ListUp => {
+                    view.offset = view.offset.min(view.max_offset.get()).saturating_sub(1);
+                }
                 Act::Back => {
                     let id = view.id;
                     self.mode = Mode::Browse;
@@ -1330,7 +1334,7 @@ impl MemoryPane {
                 if let Some(busy) = self.busy {
                     self.notice = Some(Notice::Error(in_flight(busy)));
                 } else if let Mode::Facts(form) = core::mem::take(&mut self.mode) {
-                    self.mode = form.leave();
+                    self.leave_facts(form, ctx);
                     self.notice = None;
                 }
                 Handled::Consumed
@@ -1369,7 +1373,7 @@ impl MemoryPane {
         };
         if paths == form.was_paths && keys == form.was_keys {
             if let Mode::Facts(form) = core::mem::take(&mut self.mode) {
-                self.mode = form.leave();
+                self.leave_facts(form, ctx);
             }
             self.notice = Some(Notice::Info(UNCHANGED.to_owned()));
             return;
@@ -1384,6 +1388,26 @@ impl MemoryPane {
         };
         self.notice = None;
         self.send(request, ctx);
+    }
+
+    /// The form goes back to where it was opened; a detail it goes back to whose answer has not
+    /// landed is asked for again (review M1), as the answer may have been refused meanwhile.
+    fn leave_facts(&mut self, form: FactsForm, ctx: &Ctx<'_>) {
+        self.mode = form.leave();
+        if let Mode::Detail(view) = &self.mode
+            && !matches!(view.read, DetailAnswer::Read(_))
+        {
+            self.read_detail(view.id, ctx);
+        }
+    }
+
+    /// The open detail: the view, or the one the pin and keys form goes back to (review M1).
+    fn detail_view(&mut self) -> Option<&mut DetailView> {
+        match &mut self.mode {
+            Mode::Detail(view) => Some(view),
+            Mode::Facts(form) => form.back.as_deref_mut(),
+            _ => None,
+        }
     }
 
     /// A bracketed paste into the focused field.
@@ -1503,7 +1527,7 @@ impl MemoryPane {
                 id,
                 detail,
             } if *project == self.project => {
-                if let Mode::Detail(view) = &mut self.mode
+                if let Some(view) = self.detail_view()
                     && view.id == *id
                 {
                     view.read = DetailAnswer::Read(detail.clone());
@@ -1514,7 +1538,12 @@ impl MemoryPane {
                 self.refused = Some(message.clone());
             }
             StoreReply::Failed { request, message } if *request == DETAIL_NAME => {
-                if let Mode::Detail(view) = &mut self.mode {
+                // A refusal names no entry (review L1): it lands only on a detail still reading,
+                // so a refused re-read keeps the answer shown, and one for a detail since closed
+                // never lands on the next.
+                if let Some(view) = self.detail_view()
+                    && matches!(view.read, DetailAnswer::Reading)
+                {
                     view.read = DetailAnswer::Failed(message.clone());
                 }
             }
@@ -1532,10 +1561,15 @@ impl MemoryPane {
         }
     }
 
-    /// The detail, while open, asks for its answer again: a write or a stale answer moved the
-    /// entry's history.
+    /// The detail, while open (behind the pin and keys form too, review M1), asks for its answer
+    /// again: a write or a stale answer moved the entry's history.
     fn reread_detail(&self, ctx: &Ctx<'_>) {
-        if let Mode::Detail(view) = &self.mode {
+        let view = match &self.mode {
+            Mode::Detail(view) => Some(view),
+            Mode::Facts(form) => form.back.as_deref(),
+            _ => None,
+        };
+        if let Some(view) = view {
             self.read_detail(view.id, ctx);
         }
     }
@@ -1556,10 +1590,16 @@ impl MemoryPane {
             MemoryWrite::Reconfirmed { .. } => "re-confirmed",
             MemoryWrite::Trusted { trusted: true, .. } => "trusted",
             MemoryWrite::Trusted { trusted: false, .. } => "untrusted",
-            MemoryWrite::FactsSet { .. } => "saved",
+            MemoryWrite::FactsSet { .. } => "saved pin and keys",
+        };
+        // The pin and keys are the entry's: "saved pin and keys of `x`" (review L2).
+        let of = if matches!(written, MemoryWrite::FactsSet { .. }) {
+            " of"
+        } else {
+            ""
         };
         let mut said = match subject {
-            Some(subject) => format!("{verb} `{subject}`"),
+            Some(subject) => format!("{verb}{of} `{subject}`"),
             None => verb.to_owned(),
         };
         if let MemoryWrite::Reconfirmed { pin, .. } = written {
@@ -1576,7 +1616,8 @@ impl MemoryPane {
                     }
                 }
                 PinMove::Kept { why } => said.push_str(&format!("{DOT}pin kept: {why}")),
-                PinMove::Unchanged | PinMove::Unpinned => {}
+                PinMove::Unchanged => said.push_str(&format!("{DOT}pin already at the head")),
+                PinMove::Unpinned => {}
             }
         }
         said
