@@ -23,7 +23,7 @@
 use crossterm::event::KeyEvent;
 use htui_core::model::{IndexerLease, ProjectId, ProjectRef, RequirementState, Scope, WorkspaceId};
 use htui_core::qdrant::KNOWLEDGE_SEARCH_UNAVAILABLE;
-use htui_store::vector::{Hit, Owner, PointType, QUERY_EMBED_FAILED, SearchQuery};
+use htui_store::vector::{Hit, HitAbout, Owner, PointType, QUERY_EMBED_FAILED, SearchQuery};
 use htui_store::vector_sync::SyncReport;
 use ratatui::Frame;
 use ratatui::layout::Rect;
@@ -601,9 +601,12 @@ impl Overlay for ConceptsSearch {
     }
 }
 
-/// What `Enter` on `hit` reveals: its item (a document hit's owner item) or its requirement, with
-/// the key the tab's miss sentence names (D235, blueprint D248). `None` for a project's or a
-/// workspace's own document (MOD-147 M4 D10): it opens from Settings, not a tab `Reveal` reaches.
+/// What `Enter` on `hit` reveals: its item (a document hit's owner item, a note hit's item) or
+/// its requirement, with the key the tab's miss sentence names (D235, blueprint D248); a
+/// transcript hit reveals its item on the Runs sub-tab at the event's step (MOD-112 M3 D12,
+/// MOD-69 D8), from where `Enter` replays the step. `None` for a project's or a workspace's own
+/// document (MOD-147 M4 D10): it opens from Settings, not a tab `Reveal` reaches; and for a note
+/// or a step hit without its [`HitAbout`], which names no item to open.
 fn target(hit: &Hit) -> Option<RevealTarget> {
     match hit.owner {
         Owner::Item(id) => Some(RevealTarget::Item {
@@ -615,6 +618,20 @@ fn target(hit: &Hit) -> Option<RevealTarget> {
             key: hit.key.clone(),
         }),
         Owner::Document(_) => None,
+        Owner::Note(_) | Owner::Step(_) => match hit.about.as_ref()? {
+            HitAbout::Note { item, .. } => Some(RevealTarget::Item {
+                id: *item,
+                key: hit.key.clone(),
+            }),
+            HitAbout::Transcript {
+                item, run, step, ..
+            } => Some(RevealTarget::Step {
+                item: *item,
+                key: hit.key.clone(),
+                run: Some(*run),
+                step: Some(*step),
+            }),
+        },
     }
 }
 
@@ -926,6 +943,7 @@ mod tests {
             state: None,
             score: 2.0,
             snippet: "FEAT-1 TUI scaffold".to_owned(),
+            about: None,
         }
     }
 
@@ -1354,6 +1372,85 @@ mod tests {
             &emitted[1],
             Action::Reveal(RevealTarget::Item { id, .. }) if *id == ids::HTUI_FEAT_1
         ));
+    }
+
+    /// MOD-112 M3 D12: `Enter` on a note hit reveals its item; on a transcript hit, the item on
+    /// its Runs sub-tab at the event's step.
+    #[test]
+    fn a_note_hit_reveals_its_item_and_a_transcript_hit_its_step() {
+        use htui_core::model::{EventKind, EventRole, NoteId, RunId, StepId};
+
+        let bench = Bench::platform();
+        let note = Hit {
+            point_type: PointType::Note,
+            owner: Owner::Note(NoteId::new()),
+            key: "ANA-1".to_owned(),
+            about: Some(HitAbout::Note {
+                item: ids::HTUI_ANA_1,
+                by_step: None,
+            }),
+            ..item_hit()
+        };
+        let mut search = ConceptsSearch::new();
+        searched(&bench, &mut search, "postgres", vec![note]);
+        bench.code(&mut search, KeyCode::Enter);
+        let emitted = bench.emit.take();
+        assert_eq!(emitted.len(), 2, "{emitted:?}");
+        assert!(matches!(emitted[0], Action::Overlay(OverlayAction::Close)));
+        assert!(matches!(
+            &emitted[1],
+            Action::Reveal(RevealTarget::Item { id, key })
+                if *id == ids::HTUI_ANA_1 && key == "ANA-1"
+        ));
+
+        let (run, step) = (RunId::new(), StepId::new());
+        let transcript = Hit {
+            point_type: PointType::Transcript,
+            owner: Owner::Step(step),
+            key: "ANA-1".to_owned(),
+            about: Some(HitAbout::Transcript {
+                item: ids::HTUI_ANA_1,
+                run,
+                step,
+                phase: "implement".to_owned(),
+                seq: 4,
+                kind: EventKind::AssistantText,
+                role: EventRole::Agent,
+            }),
+            ..item_hit()
+        };
+        let mut search = ConceptsSearch::new();
+        searched(&bench, &mut search, "postgres", vec![transcript]);
+        bench.code(&mut search, KeyCode::Enter);
+        let emitted = bench.emit.take();
+        assert_eq!(emitted.len(), 2, "{emitted:?}");
+        assert!(matches!(emitted[0], Action::Overlay(OverlayAction::Close)));
+        match &emitted[1] {
+            Action::Reveal(target) => assert_eq!(
+                *target,
+                RevealTarget::Step {
+                    item: ids::HTUI_ANA_1,
+                    key: "ANA-1".to_owned(),
+                    run: Some(run),
+                    step: Some(step),
+                }
+            ),
+            other => panic!("expected a reveal, got {other:?}"),
+        }
+
+        // A note or step hit without `about` has nowhere to go, as an owner document.
+        let bare = Hit {
+            point_type: PointType::Transcript,
+            owner: Owner::Step(step),
+            ..item_hit()
+        };
+        assert_eq!(target(&bare), None);
+        let bare = Hit {
+            point_type: PointType::Note,
+            owner: Owner::Note(NoteId::new()),
+            ..item_hit()
+        };
+        assert_eq!(target(&bare), None);
     }
 
     #[test]

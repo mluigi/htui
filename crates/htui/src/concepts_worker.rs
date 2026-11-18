@@ -109,6 +109,8 @@ pub fn merge_hits(lists: Vec<Vec<Hit>>, limit: u64) -> Vec<Hit> {
             hit.owner,
             hit.document.clone(),
             hit.snippet.clone(),
+            // MOD-112 M3 D12: two events of one step can share a snippet.
+            hit.about.clone(),
         ))
     });
     hits.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
@@ -3857,7 +3859,44 @@ mod tests {
             state: None,
             score,
             snippet: snippet.to_owned(),
+            about: None,
         }
+    }
+
+    /// MOD-112 M3 D12: two events of one step with the same snippet are two hits; the same event
+    /// from two collections is still one.
+    #[test]
+    fn merge_keeps_two_events_with_one_snippet_apart() {
+        use htui_core::model::{EventKind, EventRole, ItemId, RunId, StepId};
+        use htui_store::vector::HitAbout;
+
+        let (item, run, step) = (ItemId::new(), RunId::new(), StepId::new());
+        let event = |seq: i32, score: f32| Hit {
+            point_type: PointType::Transcript,
+            owner: Owner::Step(step),
+            about: Some(HitAbout::Transcript {
+                item,
+                run,
+                step,
+                phase: "implement".to_owned(),
+                seq,
+                kind: EventKind::FollowUp,
+                role: EventRole::User,
+            }),
+            ..hit("HTUI-1", "go on", score)
+        };
+        let merged = merge_hits(
+            vec![vec![event(3, 0.9), event(5, 0.8)], vec![event(3, 0.7)]],
+            10,
+        );
+        let seqs: Vec<i32> = merged
+            .iter()
+            .filter_map(|h| match &h.about {
+                Some(HitAbout::Transcript { seq, .. }) => Some(*seq),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(seqs, [3, 5]);
     }
 
     /// D9: hits merge best first, a hit two collections hold is kept once (its best), and the

@@ -1502,6 +1502,7 @@ mod tests {
             state: None,
             score: 0.5,
             snippet: "a decision is a closed item".into(),
+            about: None,
         }
     }
 

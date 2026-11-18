@@ -367,6 +367,7 @@ mod tests {
             state: None,
             score,
             snippet: format!("{key} snippet"),
+            about: None,
         }
     }
 

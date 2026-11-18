@@ -3,7 +3,8 @@
 //!
 //! `htui-mcp` has no `htui-store` dependency, so it speaks its own plain types; [`McpSearch`]
 //! maps them to `SearchQuery` and back from `Hit` by hand. The query is scoped to the one project
-//! the tool names (the session's, I-1) and never asks for resolutions. [`production`] searches the
+//! the tool names (the session's, I-1) and never asks for resolutions, nor for notes or
+//! transcripts until MOD-112 M4 maps them (M3 D13). [`production`] searches the
 //! process-wide index the TUI's concepts runtime searches too ([`shared_index`], H-26).
 //!
 //! [`shared_index`]: crate::concepts_worker::shared_index
@@ -35,6 +36,9 @@ impl core::fmt::Debug for McpSearch {
 }
 
 impl ConceptSearch for McpSearch {
+    /// MOD-112 M3 D13: a query naming no type asks for items, documents and requirements alone,
+    /// so an agent never sees a note or a transcript point; M4 widens it, with the two new
+    /// `ConceptType`s and scrubbed snippets.
     fn search(
         &self,
         query: ConceptQuery,
@@ -42,7 +46,11 @@ impl ConceptSearch for McpSearch {
         let query = SearchQuery {
             text: query.text,
             projects: vec![query.project],
-            types: query.types.into_iter().map(point_type).collect(),
+            types: if query.types.is_empty() {
+                AGENT_TYPES.to_vec()
+            } else {
+                query.types.into_iter().map(point_type).collect()
+            },
             statuses: query.statuses,
             resolutions: Vec::new(),
             limit: query.limit,
@@ -51,7 +59,7 @@ impl ConceptSearch for McpSearch {
         // searched; the session's project filter alone decides what it sees.
         Box::pin(async move {
             let hits = self.0.search(SearchIn::Everywhere, query).await?;
-            Ok(hits.into_iter().map(concept_hit).collect())
+            Ok(hits.into_iter().filter_map(concept_hit).collect())
         })
     }
 
@@ -59,6 +67,9 @@ impl ConceptSearch for McpSearch {
         self.0.offered()
     }
 }
+
+/// What an agent's search asks for when the tool names no type (MOD-112 M3 D13).
+const AGENT_TYPES: [PointType; 3] = [PointType::Item, PointType::Document, PointType::Requirement];
 
 /// The index's name for a tool's type.
 const fn point_type(t: ConceptType) -> PointType {
@@ -69,19 +80,23 @@ const fn point_type(t: ConceptType) -> PointType {
     }
 }
 
-/// A hit as the tool returns it: field by field, nothing looked up.
-fn concept_hit(hit: Hit) -> ConceptHit {
-    ConceptHit {
+/// A hit as the tool returns it: field by field, nothing looked up. `None` for a note or a
+/// transcript hit, by type or by owner (MOD-112 M3 D13): the query never asks for them, so this
+/// is the defensive half, until M4 maps them.
+fn concept_hit(hit: Hit) -> Option<ConceptHit> {
+    Some(ConceptHit {
         point_type: match hit.point_type {
             PointType::Item => ConceptType::Item,
             PointType::Document => ConceptType::Document,
             PointType::Requirement => ConceptType::Requirement,
+            PointType::Note | PointType::Transcript => return None,
         },
         owner_kind: match hit.owner {
             Owner::Item(_) => OwnerKind::Item,
             Owner::Requirement(_) => OwnerKind::Requirement,
             // MOD-147 M4 D11: a project's own document; its key is the project's slug.
             Owner::Document(_) => OwnerKind::Project,
+            Owner::Note(_) | Owner::Step(_) => return None,
         },
         key: hit.key,
         document_kind: hit.document.map(|(_, kind)| kind),
@@ -89,7 +104,7 @@ fn concept_hit(hit: Hit) -> ConceptHit {
         state: hit.state.map(|s| s.as_str().to_owned()),
         score: hit.score,
         snippet: hit.snippet,
-    }
+    })
 }
 
 /// The production concept search for `htui_mcp::McpHost::with_search`: an [`McpSearch`] over the
@@ -407,6 +422,105 @@ mod tests {
         fn offered(&self) -> bool {
             false
         }
+    }
+
+    /// MOD-112 M3 D13: notes and transcripts stay out of an agent's search until M4 maps them
+    /// (and scrubs their snippets): the query never asks for them, and a hit of either maps to
+    /// nothing.
+    #[tokio::test]
+    async fn notes_and_transcripts_are_not_returned_to_agents_yet() {
+        use htui_core::model::{EventKind, EventRole, NoteId, RunId, StepId};
+        use htui_store::vector::{Hit, HitAbout, Owner, PointType};
+
+        let project = ProjectId::new();
+        let item_id = ItemId::new();
+        let (step, run) = (StepId::new(), RunId::new());
+        let ours = |subject: Subject| ConceptPoint {
+            subject,
+            key: "HTUI-1".to_owned(),
+            project_id: project,
+            updated_at: at(),
+            document: None,
+            text: format!("HTUI-1 {WORDS}"),
+        };
+        let search = seeded(vec![
+            item(project, "HTUI-1", None),
+            ours(Subject::Note {
+                id: NoteId::new(),
+                item: item_id,
+                by_step: None,
+                chunk: 0,
+            }),
+            ours(Subject::Transcript {
+                item: item_id,
+                run,
+                step,
+                phase: "implement".to_owned(),
+                seq: 3,
+                turn: 1,
+                kind: EventKind::AssistantText,
+                role: EventRole::Agent,
+                chunk: 0,
+            }),
+        ])
+        .await;
+        let hits = search
+            .search(query(project))
+            .await
+            .expect("the fake answers");
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        assert_eq!(hits[0].point_type, ConceptType::Item);
+
+        let hit = |point_type, owner, about| Hit {
+            point_type,
+            owner,
+            key: "HTUI-1".to_owned(),
+            document: None,
+            resolution: None,
+            state: None,
+            score: 1.0,
+            snippet: WORDS.to_owned(),
+            about,
+        };
+        let note = HitAbout::Note {
+            item: item_id,
+            by_step: None,
+        };
+        let event = HitAbout::Transcript {
+            item: item_id,
+            run,
+            step,
+            phase: "implement".to_owned(),
+            seq: 3,
+            kind: EventKind::Prompt,
+            role: EventRole::User,
+        };
+        assert_eq!(
+            super::concept_hit(hit(
+                PointType::Note,
+                Owner::Note(NoteId::new()),
+                Some(note.clone())
+            )),
+            None
+        );
+        assert_eq!(
+            super::concept_hit(hit(PointType::Transcript, Owner::Step(step), Some(event))),
+            None
+        );
+        // Defensive: either owner under another type maps to nothing too.
+        assert_eq!(
+            super::concept_hit(hit(PointType::Item, Owner::Step(step), None)),
+            None
+        );
+        assert_eq!(
+            super::concept_hit(hit(
+                PointType::Document,
+                Owner::Note(NoteId::new()),
+                Some(note)
+            )),
+            None
+        );
+        assert!(super::concept_hit(hit(PointType::Item, Owner::Item(item_id), None)).is_some());
     }
 
     /// MOD-160 D5: the adapter offers the tool exactly when its index does.
