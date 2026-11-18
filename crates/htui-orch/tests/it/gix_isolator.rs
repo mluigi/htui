@@ -46,14 +46,17 @@ use htui_orch::isolate::copy;
 use htui_orch::isolate::git::testkit::{
     commit_file, repo_with_one_commit, usable_git, worktree_list,
 };
-use htui_orch::isolate::git::{Cli, IDENTITY_ENV, merge_conflict, premerge_message};
+use htui_orch::isolate::git::{
+    Cli, IDENTITY_ENV, PIN_VIEW_DIFF_MAX, merge_conflict, premerge_message,
+};
 use htui_orch::isolate::real::{
     dirty_landing_tree, dirty_tree_not_reset, local_moved, no_collected_branch,
     run_branch_checked_out, run_branch_in_place,
 };
 use htui_orch::isolate::{
     ChangedPaths, EnvFiles, FanoutSlot, GixIsolator, IsolateError, Isolator, IsolatorConfig,
-    IsolatorFuture, LandRequest, PartTip, Prepared, RepoCheckout, ResetReport, RunBranches,
+    IsolatorFuture, LandRequest, PartTip, PinView, Prepared, RepoCheckout, ResetReport,
+    RunBranches,
 };
 use htui_orch::secrets::RunSecrets;
 use htui_orch::skip_without_git;
@@ -2075,6 +2078,16 @@ impl Isolator for StallAfterReconcile<'_> {
         paths: &'a [String],
     ) -> IsolatorFuture<'a, Vec<String>> {
         self.inner.paths_at(repo, commit, paths)
+    }
+
+    fn pin_view<'a>(
+        &'a self,
+        repo: RepoId,
+        default_branch: &'a str,
+        pinned: &'a str,
+        paths: &'a [String],
+    ) -> IsolatorFuture<'a, Option<PinView>> {
+        self.inner.pin_view(repo, default_branch, pinned, paths)
     }
 
     fn run_branches<'a>(
@@ -6126,4 +6139,138 @@ async fn paths_at_answers_the_paths_the_commit_holds() {
         Vec::<String>::new(),
         "a repo with no checkout here"
     );
+}
+
+/// MOD-166 D8: `pin_view` answers the default branch's head and the diff of the pinned paths
+/// since the pin: empty while the paths are untouched (however far the branch moved elsewhere),
+/// the unified patch once one changed.
+#[tokio::test]
+async fn pin_view_answers_the_head_and_the_diff_of_the_pinned_paths() {
+    let Some(git) = skip_without_git!() else {
+        return;
+    };
+    let fix = Fixture::new(Isolation::Worktree, None).await;
+    let core = &fix.core.path;
+    let pinned = fix.core.head.clone();
+    let paths = vec!["f".to_owned()];
+
+    let same = fix
+        .isolator
+        .pin_view(fix.core.id, "main", &pinned, &paths)
+        .await
+        .expect("the read runs")
+        .expect("the checkout holds the pin");
+    assert_eq!(
+        same,
+        PinView {
+            head: pinned.clone(),
+            diff: String::new(),
+            truncated: false
+        }
+    );
+
+    let elsewhere = commit_file(core, "other.txt", "elsewhere\n", "another file");
+    let moved = fix
+        .isolator
+        .pin_view(fix.core.id, "main", &pinned, &paths)
+        .await
+        .expect("the read runs")
+        .expect("the checkout holds the pin");
+    assert_eq!(moved.head, elsewhere, "the head moved");
+    assert_eq!(moved.diff, "", "the pinned path did not");
+    assert!(!moved.truncated);
+
+    let changed = commit_file(core, "f", "second\n", "f changed");
+    let view = fix
+        .isolator
+        .pin_view(fix.core.id, "main", &pinned, &paths)
+        .await
+        .expect("the read runs")
+        .expect("the checkout holds the pin");
+    assert_eq!(view.head, changed);
+    assert!(view.diff.contains("diff --git a/f b/f"), "{}", view.diff);
+    assert!(view.diff.contains("-first\n"), "{}", view.diff);
+    assert!(view.diff.contains("+second\n"), "{}", view.diff);
+    assert!(!view.diff.contains("other.txt"), "only the pinned paths");
+    assert!(!view.truncated);
+    assert_eq!(head_of(&git, core).await, changed);
+
+    let none = fix
+        .isolator
+        .pin_view(fix.core.id, "main", &pinned, &[])
+        .await
+        .expect("the read runs")
+        .expect("the checkout holds the pin");
+    assert_eq!(
+        (none.head.as_str(), none.diff.as_str()),
+        (changed.as_str(), "")
+    );
+}
+
+/// MOD-166 D8: a pinned commit the checkout lacks, a default branch it lacks and a repo with no
+/// checkout here all answer `None`: the model never writes a stamp it could not check.
+#[tokio::test]
+async fn pin_view_is_none_without_a_checkout_the_commit_or_the_branch() {
+    let Some(_git) = skip_without_git!() else {
+        return;
+    };
+    let fix = Fixture::new(Isolation::Worktree, None).await;
+    let paths = vec!["f".to_owned()];
+    // The fixtures' first commits are the same commit, so pin a later one only `core` holds.
+    let pinned = commit_file(&fix.core.path, "f", "second\n", "only core has it");
+    let absent = "a".repeat(40);
+
+    assert_eq!(
+        fix.isolator
+            .pin_view(fix.core.id, "main", &absent, &paths)
+            .await
+            .expect("a missing commit is not an error"),
+        None
+    );
+    assert_eq!(
+        fix.isolator
+            .pin_view(fix.docs.id, "main", &pinned, &paths)
+            .await
+            .expect("`docs` does not hold `core`'s commit"),
+        None
+    );
+    assert_eq!(
+        fix.isolator
+            .pin_view(RepoId::new(), "main", &pinned, &paths)
+            .await
+            .expect("no checkout is not an error"),
+        None
+    );
+    assert_eq!(
+        fix.isolator
+            .pin_view(fix.core.id, "no-such-branch", &pinned, &paths)
+            .await
+            .expect("no such branch is not an error"),
+        None
+    );
+}
+
+/// MOD-166 D8: a diff over `PIN_VIEW_DIFF_MAX` is cut and says so.
+#[tokio::test]
+async fn pin_view_cuts_an_over_cap_diff_and_says_so() {
+    let Some(_git) = skip_without_git!() else {
+        return;
+    };
+    let fix = Fixture::new(Isolation::Worktree, None).await;
+    let pinned = fix.core.head.clone();
+    let big: String = (0..PIN_VIEW_DIFF_MAX)
+        .map(|n| format!("line {n}\n"))
+        .collect();
+    commit_file(&fix.core.path, "big.txt", &big, "a big file");
+    let paths = vec!["big.txt".to_owned()];
+
+    let view = fix
+        .isolator
+        .pin_view(fix.core.id, "main", &pinned, &paths)
+        .await
+        .expect("the read runs")
+        .expect("the checkout holds the pin");
+    assert!(view.truncated);
+    assert!(view.diff.len() <= PIN_VIEW_DIFF_MAX, "{}", view.diff.len());
+    assert!(view.diff.starts_with("diff --git a/big.txt b/big.txt"));
 }

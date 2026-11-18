@@ -77,10 +77,10 @@ use crate::model::{
     CommandRunStatus, CoverageRow, CoverageState, Document, DocumentHead, DocumentId,
     FollowUpRequest, FollowUpSettle, GateOutcome, Item, ItemCitation, ItemFilter, ItemId, ItemKind,
     ItemKindId, ItemKindPatch, ItemPatch, ItemRequirement, ItemRevision, ItemSummary, LinkGraph,
-    McpServerId, MemoryEntry, MemoryEntryId, MemoryPatch, MemoryReconfirm, MemoryRevision,
-    MemorySource, MemoryState, MemorySupersede, MemoryUpdate, NewCommandRun, NewDocument,
-    NewFollowUp, NewItem, NewItemKind, NewMemoryEntry, NewNote, NewOwnerDocument, NewPersona,
-    NewProject, NewPromptTemplate, NewRepo, NewRequirement, NewRequirementArea, NewRun,
+    McpServerId, MemoryEntry, MemoryEntryId, MemoryPatch, MemoryReconfirm, MemoryRevalidation,
+    MemoryRevision, MemorySource, MemoryState, MemorySupersede, MemoryUpdate, NewCommandRun,
+    NewDocument, NewFollowUp, NewItem, NewItemKind, NewMemoryEntry, NewNote, NewOwnerDocument,
+    NewPersona, NewProject, NewPromptTemplate, NewRepo, NewRequirement, NewRequirementArea, NewRun,
     NewRunMemory, NewRunPlan, NewRunStep, NewSkill, NewSkillVersion, NewStepGraph, NewWorkspace,
     Note, OpenPermission, OwnerDocument, PendingStop, PermissionChoice, PermissionId,
     PermissionStatus, Persona, PersonaId, PersonaPatch, PhaseAgent, PhaseId, PhasePatch, Project,
@@ -3216,13 +3216,14 @@ pub trait WriteStore: ReadStore {
         new: NewMemoryEntry,
     ) -> Result<MemorySupersede>;
 
-    // ---- MOD-164: a run's capture step writes memory (plan D4) -------------------------------
+    // ---- MOD-164: a run's capture (and MOD-166 M2 revalidate) step writes memory (plan D4) ---
 
-    /// A capture step's memory write, one transaction (MOD-164 D4). Decided in this order:
+    /// A capture or revalidate step's memory write, one transaction (MOD-164 D4, MOD-166 M2 D5).
+    /// Decided in this order:
     ///
     /// 1. `step` exists and its run carries `fence`'s lease (`NotFound { entity: "run_step" }`,
     ///    then `Fenced { step }`: `write_step_document`'s order);
-    /// 2. the step is a `stage` row keyed `capture`, else
+    /// 2. the step is a `stage` row keyed `capture` or `revalidate` (MOD-166 M2 D5), else
     ///    `Constraint(`[`MEMORY_NEEDS_A_CAPTURE_STEP`]`)`;
     /// 3. `new.evidence` cites at least one step, and every cited step is a step of `step`'s run,
     ///    else `Constraint(`[`MEMORY_EVIDENCE_OUTSIDE_THE_RUN`]`)`;
@@ -3239,7 +3240,9 @@ pub trait WriteStore: ReadStore {
     ///    (`item_requirement.deleted_at IS NULL`), each stamped at the requirement's current
     ///    version, in the order `new` names them, the first of a repeated key, at most
     ///    [`MEMORY_STAMPS_MAX`](crate::model::MEMORY_STAMPS_MAX). An uncited key, and a key two
-    ///    cited requirements share, is dropped silently;
+    ///    cited requirements share, is dropped silently. Then (MOD-166 M2 A2) `new.carry_stamps`,
+    ///    each requirement that still exists at its current key and version, cited or not, joins
+    ///    them ([`run_memory_carried_stamps`]);
     /// 4. [`MEMORY_RUN_WRITE_CAP`](crate::model::MEMORY_RUN_WRITE_CAP) entries already name
     ///    `step` (every state): [`RunMemoryWrite::CapReached`], nothing written;
     /// 5. the live entry of the run's project whose subject folds to `new.subject`'s:
@@ -3248,7 +3251,12 @@ pub trait WriteStore: ReadStore {
     ///    [`supersede_memory_entry`](WriteStore::supersede_memory_entry) supersedes one
     ///    ([`RunMemoryWrite::Superseded`]). A person's is a `person` entry, or a `run` entry a
     ///    person amended, re-confirmed or trusted (`person_touched`, MOD-166 D3;
-    ///    [`run_memory_held_by_a_person`]).
+    ///    [`run_memory_held_by_a_person`]). An amend (MOD-166 M2 D3, D5) is compare-and-set:
+    ///    with [`new.supersedes`](NewRunMemory::supersedes) `Some((id, version))`, after the
+    ///    person's rule, a holder that is not `id` at `version`, or no live holder at all (it was
+    ///    retired or superseded in the window), is
+    ///    `Constraint(`[`MEMORY_SUPERSEDE_MOVED`]`)` and nothing is written, never `Created`.
+    ///    The holder is read under the write's lock (Postgres: `FOR UPDATE`).
     ///
     /// Two writes on one step are serialized: Postgres locks the step row `FOR NO KEY UPDATE`
     /// before step 1, so the cap's count in step 4 is never read by two writers at once; the
@@ -3261,8 +3269,9 @@ pub trait WriteStore: ReadStore {
     /// entry's is `superseded`.
     ///
     /// # Errors
-    /// The refusals of steps 1 to 3 above, then `Constraint(`[`already_exists`]`)` for a
-    /// duplicate `new.id`, and the backend's own failures.
+    /// The refusals of steps 1 to 3 above, step 5's [`MEMORY_SUPERSEDE_MOVED`], then
+    /// `Constraint(`[`already_exists`]`)` for a duplicate `new.id`, and the backend's own
+    /// failures.
     async fn write_run_memory(
         &self,
         fence: StepFence,
@@ -3341,6 +3350,45 @@ pub trait WriteStore: ReadStore {
         id: MemoryEntryId,
         expected_version: i32,
         reconfirm: MemoryReconfirm,
+    ) -> Result<MemoryUpdate>;
+
+    /// A re-validation turn's answer for one entry (MOD-166 M2 D4), one transaction, written by
+    /// the model: no author, the revision on the run's lease box. A blank `pin_commit` is
+    /// refused ([`MEMORY_PIN_REFUSED`]) before anything is read. Then, in this order:
+    ///
+    /// 1. `step` exists and its run carries `fence`'s lease (`NotFound { entity: "run_step" }`,
+    ///    then `Fenced { step }`);
+    /// 2. the step is a `stage` row keyed `revalidate`, else
+    ///    `Constraint(`[`MEMORY_NEEDS_A_REVALIDATE_STEP`]`)`;
+    /// 3. the entry exists and is the run's project's (`NotFound { entity: "memory_entry" }`),
+    ///    the compare-and-set on `expected_version` (`Diverged`), and a live head
+    ///    ([`memory_entry_closed`]);
+    /// 4. the answer's own rule:
+    ///    [`Reconfirm`](MemoryRevalidation::Reconfirm) takes an `active` or `suspect` head, as
+    ///    [`reconfirm_memory_entry`](WriteStore::reconfirm_memory_entry) does: `active`, the
+    ///    suspicion and note cleared, the stamps re-stamped, the baseline set to the counters,
+    ///    `confirmed_at` = now, the pin's commit (trimmed, a blank one is
+    ///    [`MEMORY_PIN_REFUSED`], one for an unpinned entry [`MEMORY_ENTRY_HAS_NO_PIN`]) and box
+    ///    moved when `pin_commit` is `Some`, a revision `revalidated`; `person_touched` and
+    ///    `trusted` stay as they were.
+    ///    [`Retire`](MemoryRevalidation::Retire) takes a `suspect` head
+    ///    ([`MEMORY_ENTRY_NOT_SUSPECT`]) that [`memory_model_retirable`] ([`MEMORY_NOT_MODEL_RETIRABLE`]):
+    ///    `retired`, the suspicion kept, a revision `revalidation_retired`.
+    ///    [`Decline`](MemoryRevalidation::Decline) takes a `suspect` head
+    ///    ([`MEMORY_ENTRY_NOT_SUSPECT`]) and keeps it `suspect`, sets the note, `version + 1`
+    ///    and a revision `revalidation_declined`.
+    ///
+    /// Every other revise of an entry clears its `suspect_note`.
+    ///
+    /// # Errors
+    /// The refusals above, and the backend's own failures.
+    async fn revalidate_memory_entry(
+        &self,
+        fence: StepFence,
+        step: StepId,
+        id: MemoryEntryId,
+        expected_version: i32,
+        answer: MemoryRevalidation,
     ) -> Result<MemoryUpdate>;
 
     /// A person marks an entry trusted or not (MOD-166 D4): compare-and-set, `trusted` set,
@@ -3771,8 +3819,8 @@ pub fn phase_name_refusal(name: &str) -> Option<String> {
 /// `chk_run_step_stage` as `0033_memory_capture.sql` restated it, plus a `node_key` NUL Postgres
 /// `text` cannot hold, in the one sentence both stores give; `None` when the row may be written.
 /// Judged before any read. In order: a part names its parent step and its node key; a step is not
-/// its own parent (the self-parent CHECK, MOD-139 M1 R1); a stage sits at -4..-1 (MOD-164 D3 added
-/// -4); a negative position is a stage's only; a stage's key is one of [`STAGE_KEYS`]; then the
+/// its own parent (the self-parent CHECK, MOD-139 M1 R1); a stage sits at -5..-1 (MOD-164 D3 added
+/// -4, MOD-166 M2 D1 -5); a negative position is a stage's only; a stage's key is one of [`STAGE_KEYS`]; then the
 /// NUL. As in the CHECK, nothing binds a key to its position.
 #[must_use]
 pub fn run_step_refusal(new: &NewRunStep) -> Option<String> {
@@ -3783,9 +3831,9 @@ pub fn run_step_refusal(new: &NewRunStep) -> Option<String> {
     if new.parent_step_id == Some(new.id) {
         return Some("a step is not its own parent".to_owned());
     }
-    if stage && !(-4..=-1).contains(&new.position) {
+    if stage && !(-5..=-1).contains(&new.position) {
         return Some(format!(
-            "a stage step sits at position -4, -3, -2 or -1, not {}",
+            "a stage step sits at position -5, -4, -3, -2 or -1, not {}",
             new.position
         ));
     }
@@ -3802,7 +3850,7 @@ pub fn run_step_refusal(new: &NewRunStep) -> Option<String> {
             .is_some_and(|key| STAGE_KEYS.contains(&key))
     {
         return Some(format!(
-            "a stage step's node key is capture, pick, prepare or collect, not {}",
+            "a stage step's node key is revalidate, capture, pick, prepare or collect, not {}",
             new.node_key
                 .as_deref()
                 .map_or_else(|| "none".to_owned(), |key| format!("`{key}`"))
@@ -5035,8 +5083,29 @@ pub fn memory_entry_closed(id: MemoryEntryId, state: MemoryState) -> String {
 }
 
 /// MOD-164 D4: [`WriteStore::write_run_memory`] writes for a run's capture stage only (`role =
-/// stage`, `node_key = capture`). A stable code word, so the engine can tell it apart.
+/// stage`, `node_key = capture`); MOD-166 M2 D5 admits the revalidate stage (`node_key =
+/// revalidate`) too, and the code word, a stable one so the engine can tell it apart, is kept
+/// as it was.
 pub const MEMORY_NEEDS_A_CAPTURE_STEP: &str = "memory_needs_a_capture_step";
+
+/// MOD-166 M2 D4: [`WriteStore::revalidate_memory_entry`] answers for a run's revalidate stage
+/// only (`role = stage`, `node_key = revalidate`). A stable code word.
+pub const MEMORY_NEEDS_A_REVALIDATE_STEP: &str = "memory_needs_a_revalidate_step";
+
+/// MOD-166 M2 D3, D5: [`WriteStore::write_run_memory`] with
+/// [`NewRunMemory::supersedes`](crate::model::NewRunMemory::supersedes) `Some((id, version))`
+/// found the subject's live holder is not `id` at `version` (it moved on, it was retired or
+/// superseded, or there is none), so the amend writes nothing. A stable code word.
+pub const MEMORY_SUPERSEDE_MOVED: &str = "memory_supersede_moved";
+
+/// MOD-166 M2 D4: [`WriteStore::revalidate_memory_entry`] retires, or declines, a `suspect`
+/// entry only. A stable code word.
+pub const MEMORY_ENTRY_NOT_SUSPECT: &str = "memory_entry_not_suspect";
+
+/// MOD-166 M2 D4 (D3's person rule, plan addition D4): [`WriteStore::revalidate_memory_entry`]
+/// never retires a person's entry, a person-touched one or a trusted one, since that is a
+/// person's call ([`memory_model_retirable`]). A stable code word.
+pub const MEMORY_NOT_MODEL_RETIRABLE: &str = "memory_not_model_retirable";
 
 /// MOD-164 D4 (review L4): a run's entry rests on quotes of its own run.
 /// [`WriteStore::write_run_memory`] refuses an empty `evidence.citations` and a citation whose
@@ -5109,6 +5178,39 @@ pub fn memory_auto_retirable(head: &MemoryEntry, period: TimeDelta, at: DateTime
                 .checked_add_signed(period)
                 .is_some_and(|due| due <= at)
         })
+}
+
+/// MOD-166 M2 D4: whether a re-validation turn may retire `head`: a `run`-written entry no person
+/// touched or trusted. (A trust mark touches the entry, but the rule names both.) Shared so the
+/// two stores cannot disagree.
+#[must_use]
+pub fn memory_model_retirable(head: &MemoryEntry) -> bool {
+    head.source == MemorySource::Run && !head.freshness.person_touched && !head.freshness.trusted
+}
+
+/// MOD-166 M2 A2: `stamps` ([`run_memory_stamps`]'s) followed by `carried`, the requirements an
+/// amended entry rested on, each at its current key and version, in the order the capture named
+/// them. A carried stamp whose requirement or key `stamps` already holds, and a repeat, are
+/// dropped, and at most [`MEMORY_STAMPS_MAX`](crate::model::MEMORY_STAMPS_MAX) are kept. Shared so
+/// the two stores cannot disagree.
+#[must_use]
+pub fn run_memory_carried_stamps(
+    mut stamps: Vec<crate::model::RequirementStamp>,
+    carried: &[crate::model::RequirementStamp],
+) -> Vec<crate::model::RequirementStamp> {
+    for stamp in carried {
+        if stamps.len() >= crate::model::MEMORY_STAMPS_MAX {
+            break;
+        }
+        if stamps
+            .iter()
+            .any(|kept| kept.requirement_id == stamp.requirement_id || kept.key == stamp.key)
+        {
+            continue;
+        }
+        stamps.push(stamp.clone());
+    }
+    stamps
 }
 
 /// MOD-166 D4 step 3b: the stamps a run's entry carries. `requested` are the capture's keys,
@@ -6237,7 +6339,11 @@ mod tests {
             None
         );
         // MOD-164 D3: capture at -4; nothing binds a key to its position, so -4/pick passes too.
+        // MOD-166 M2 D1: revalidate at -5, and (as the CHECK) at any other stage position.
         for (position, key) in [
+            (-5, "revalidate"),
+            (-1, "revalidate"),
+            (-5, "capture"),
             (-4, "capture"),
             (-4, "pick"),
             (-3, "pick"),
@@ -6279,11 +6385,11 @@ mod tests {
         // chk_run_step_stage.
         assert_eq!(
             refused(row(StepRole::Stage, 0, None, Some("pick"))).as_deref(),
-            Some("a stage step sits at position -4, -3, -2 or -1, not 0")
+            Some("a stage step sits at position -5, -4, -3, -2 or -1, not 0")
         );
         assert_eq!(
-            refused(row(StepRole::Stage, -5, None, Some("capture"))).as_deref(),
-            Some("a stage step sits at position -4, -3, -2 or -1, not -5")
+            refused(row(StepRole::Stage, -6, None, Some("capture"))).as_deref(),
+            Some("a stage step sits at position -5, -4, -3, -2 or -1, not -6")
         );
         assert_eq!(
             refused(row(StepRole::Step, -4, None, None)).as_deref(),
@@ -6299,11 +6405,15 @@ mod tests {
         );
         assert_eq!(
             refused(row(StepRole::Stage, -1, None, Some("nope"))).as_deref(),
-            Some("a stage step's node key is capture, pick, prepare or collect, not `nope`")
+            Some(
+                "a stage step's node key is revalidate, capture, pick, prepare or collect, not `nope`"
+            )
         );
         assert_eq!(
             refused(row(StepRole::Stage, -1, None, None)).as_deref(),
-            Some("a stage step's node key is capture, pick, prepare or collect, not none")
+            Some(
+                "a stage step's node key is revalidate, capture, pick, prepare or collect, not none"
+            )
         );
 
         // The NUL Postgres `text` cannot hold.
@@ -6444,7 +6554,7 @@ mod tests {
                 part.run_id = RunId::new();
             }))
             .as_deref(),
-            Some("a stage step sits at position -4, -3, -2 or -1, not 5")
+            Some("a stage step sits at position -5, -4, -3, -2 or -1, not 5")
         );
         // …then the role…
         let part = clean.parts[0].id;

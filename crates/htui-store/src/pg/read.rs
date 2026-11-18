@@ -1315,6 +1315,7 @@ impl ReadStore for PgStore {
                    person_touched,
                    suspect_reason AS "suspect_reason: SuspectReason",
                    suspect_since,
+                   suspect_note,
                    pin_repo_id   AS "pin_repo_id: RepoId",
                    pin_commit,
                    pin_paths,

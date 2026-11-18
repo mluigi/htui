@@ -794,8 +794,8 @@ mod tests {
     use crossterm::event::{KeyModifiers, MouseButton, MouseEventKind};
     use htui_core::fixtures::demo_at;
     use htui_core::model::{
-        BoxId, CAPTURE_POSITION, COLLECT_POSITION, PREPARE_POSITION, ProjectId, RunId, RunKind,
-        RunMode, RunStatus, StepStatus,
+        BoxId, CAPTURE_POSITION, COLLECT_POSITION, PREPARE_POSITION, ProjectId,
+        REVALIDATE_POSITION, RunId, RunKind, RunMode, RunStatus, StepStatus,
     };
     use ratatui::style::{Color, Modifier};
     use uuid::Uuid;
@@ -1136,8 +1136,9 @@ mod tests {
     /// last, whatever their reserved positions sort to.
     #[test]
     fn layers_draw_prepare_first_then_nodes_then_collect_then_capture() {
-        // -3 is pick's reserved position (`STAGE_KEYS[1]`), which has no constant of its own.
+        // -3 is pick's reserved position (`STAGE_KEYS[2]`), which has no constant of its own.
         let steps = vec![
+            step(8, REVALIDATE_POSITION, 1, 0),
             step(1, CAPTURE_POSITION, 1, 0),
             step(2, -3, 1, 0),
             step(3, PREPARE_POSITION, 1, 0),
@@ -1160,6 +1161,7 @@ mod tests {
                 (1, 2),
                 (COLLECT_POSITION, 1),
                 (CAPTURE_POSITION, 1),
+                (REVALIDATE_POSITION, 1),
             ]
         );
     }
@@ -1179,6 +1181,10 @@ mod tests {
             "collect branch"
         );
         assert_eq!(phase(&step(3, CAPTURE_POSITION, 1, 0), None), "capture");
+        assert_eq!(
+            phase(&step(5, REVALIDATE_POSITION, 1, 0), None),
+            "revalidate"
+        );
         assert_eq!(phase(&step(4, 0, 1, 0), Some("box-2")), "step 0.1");
     }
 

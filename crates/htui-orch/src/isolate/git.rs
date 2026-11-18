@@ -110,6 +110,13 @@ pub const CAPTURE_TAIL: usize = 64 * 1024;
 /// `diff --git`/`---`/`+++` headers and begins mid-hunk, which no reader can place.
 pub const DIFF_CAP: usize = 64 * 1024;
 
+/// MOD-166 D8: bytes kept of [`Cli::unified_diff_since`]'s patch: the first 32 KiB, at most what
+/// [`DIFF_CAP`] lets the verb capture. A re-validation's whole prompt holds 8,000 tokens, so a
+/// larger patch is never read.
+pub const PIN_VIEW_DIFF_MAX: usize = 32 * 1024;
+
+const _: () = assert!(PIN_VIEW_DIFF_MAX <= DIFF_CAP);
+
 /// What [`HeadBuffer::into_string`] appends to a capture that overflowed its cap (D55).
 const DIFF_TRUNCATED: &str = "\n[diff truncated at 64 KiB]";
 
@@ -1294,6 +1301,81 @@ impl Cli {
         let (bytes, overflowed) = captured.stdout.into_bytes();
         Ok(parse_name_only(&bytes, overflowed))
     }
+
+    /// MOD-166 D8: `git diff --no-color --no-renames --no-ext-diff --no-textconv
+    /// <pinned>...<head> -- <paths>` in `repo` under `GIT_LITERAL_PATHSPECS=1`: the unified patch
+    /// of those of `paths` the default branch changed since its merge-base with `pinned`, the
+    /// range and the literal paths of [`changed_since`](Cli::changed_since). The first
+    /// [`PIN_VIEW_DIFF_MAX`] bytes, cut at a character boundary, and whether anything was cut.
+    /// No path asks nothing, and answers an empty patch without spawning git. Not retried: a
+    /// read.
+    ///
+    /// # Errors
+    /// [`IsolateError::Refused`] when `pinned` or `head` starts with `-` (never an option);
+    /// [`IsolateError::Git`] as [`changed_since`](Cli::changed_since)'s.
+    pub async fn unified_diff_since(
+        &self,
+        repo: &Path,
+        pinned: &str,
+        head: &str,
+        paths: &[String],
+    ) -> Result<(String, bool), IsolateError> {
+        if paths.is_empty() {
+            return Ok((String::new(), false));
+        }
+        if pinned.starts_with('-') || head.starts_with('-') {
+            return Err(IsolateError::Refused(format!(
+                "git diff: `{pinned}...{head}` is not a range"
+            )));
+        }
+        let range = format!("{pinned}...{head}");
+        let mut args = vec![
+            OsStr::new("diff"),
+            OsStr::new("--no-color"),
+            OsStr::new("--no-renames"),
+            OsStr::new("--no-ext-diff"),
+            OsStr::new("--no-textconv"),
+            OsStr::new(&range),
+            OsStr::new("--"),
+        ];
+        args.extend(paths.iter().map(OsStr::new));
+        let captured = self
+            .run_captured(
+                "diff",
+                repo,
+                &args,
+                &[("GIT_LITERAL_PATHSPECS", "1")],
+                Capture::HeadBytes,
+                Input::Null,
+            )
+            .await?;
+        if captured.code != Some(0) {
+            return Err(Exited {
+                code: captured.code,
+                stdout: String::new(),
+                stderr: captured.stderr,
+            }
+            .failure("diff"));
+        }
+        let (bytes, overflowed) = captured.stdout.into_bytes();
+        Ok(cut_patch(&bytes, overflowed))
+    }
+}
+
+/// [`Cli::unified_diff_since`]'s patch: `bytes` cut to [`PIN_VIEW_DIFF_MAX`] at a character
+/// boundary and decoded, with whether it was cut (or `overflowed` the capture before).
+fn cut_patch(bytes: &[u8], overflowed: bool) -> (String, bool) {
+    let cut = bytes.len() > PIN_VIEW_DIFF_MAX;
+    let kept = &bytes[..bytes.len().min(PIN_VIEW_DIFF_MAX)];
+    let kept = match std::str::from_utf8(kept) {
+        // A character the cut split: drop its start rather than decode it to U+FFFD.
+        Err(err) if err.error_len().is_none() && (cut || overflowed) => &kept[..err.valid_up_to()],
+        _ => kept,
+    };
+    (
+        String::from_utf8_lossy(kept).into_owned(),
+        cut || overflowed,
+    )
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -2772,6 +2854,43 @@ pub fn paths_at(path: &Path, commit: &str, paths: &[String]) -> Result<Vec<Strin
     Ok(held)
 }
 
+/// MOD-166 D8: [`Isolator::pin_view`](super::Isolator::pin_view) over the checkout at `path`:
+/// `default_branch`'s local head and, through `cli`, the three-dot diff of `paths` from `pinned`
+/// to it. `None` when the checkout has no such branch or lacks the `pinned` commit.
+///
+/// # Errors
+/// [`IsolateError::Git`] when the checkout cannot be read, `pinned` is not a hash, or the diff
+/// fails; [`IsolateError::Refused`] as [`Cli::unified_diff_since`]'s.
+pub async fn pin_view(
+    cli: &Cli,
+    path: &Path,
+    default_branch: &str,
+    pinned: &str,
+    paths: &[String],
+) -> Result<Option<super::PinView>, IsolateError> {
+    let (local, branch, commit) = (
+        path.to_path_buf(),
+        default_branch.to_owned(),
+        pinned.to_owned(),
+    );
+    let head = blocking(move || {
+        let Some(head) = branch_target(&local, &branch)? else {
+            return Ok(None);
+        };
+        Ok(has_commit(&local, &commit)?.then_some(head))
+    })
+    .await?;
+    let Some(head) = head else {
+        return Ok(None);
+    };
+    let (diff, truncated) = cli.unified_diff_since(path, pinned, &head, paths).await?;
+    Ok(Some(super::PinView {
+        head,
+        diff,
+        truncated,
+    }))
+}
+
 /// `HEAD`'s parents as hex, in order (`gix-0.87.1/src/object/commit.rs:154`).
 ///
 /// D25's post-condition after `merge --no-ff`: exactly `[before, after]`.
@@ -3897,7 +4016,8 @@ mod tests {
     };
     use super::{
         CAPTURE_TAIL, Cli, DIFF_CAP, Exited, HeadBuffer, MIN_GIT, MergeAttempt, NameOnly,
-        SCRUBBED_ENV, TailBuffer, ancestor_walk, is_lock_error, merge_walk, parse_name_only,
+        SCRUBBED_ENV, TailBuffer, ancestor_walk, cut_patch, is_lock_error, merge_walk,
+        parse_name_only,
     };
     use crate::isolate::IsolateError;
 
@@ -6127,6 +6247,24 @@ mod tests {
             },
             "a non-UTF-8 name is kept apart, lossily decoded"
         );
+    }
+
+    /// MOD-166 D8: a patch under the cap is kept whole, one over it is cut at a character
+    /// boundary and flagged, and a capture that overflowed already is flagged too.
+    #[test]
+    fn cut_patch_keeps_to_the_cap_at_a_character_boundary() {
+        assert_eq!(cut_patch(b"+one\n", false), ("+one\n".to_owned(), false));
+        assert_eq!(cut_patch(b"+one\n", true), ("+one\n".to_owned(), true));
+        let mut bytes = vec![b'a'; super::PIN_VIEW_DIFF_MAX - 1];
+        bytes.extend("é tail".as_bytes());
+        let (text, cut) = cut_patch(&bytes, true);
+        assert!(cut);
+        assert_eq!(
+            text.len(),
+            super::PIN_VIEW_DIFF_MAX - 1,
+            "the split `é` is dropped"
+        );
+        assert!(!text.contains('\u{fffd}'));
     }
 
     /// A-3's read: whether an object database holds a commit, with no subprocess.

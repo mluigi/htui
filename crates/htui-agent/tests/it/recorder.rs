@@ -1724,6 +1724,19 @@ impl WriteStore for SpyStore {
             .await
     }
 
+    async fn revalidate_memory_entry(
+        &self,
+        fence: StepFence,
+        step: StepId,
+        id: MemoryEntryId,
+        expected_version: i32,
+        answer: htui_core::model::MemoryRevalidation,
+    ) -> StoreResult<MemoryUpdate> {
+        self.inner
+            .revalidate_memory_entry(fence, step, id, expected_version, answer)
+            .await
+    }
+
     async fn set_memory_trusted(
         &self,
         id: MemoryEntryId,

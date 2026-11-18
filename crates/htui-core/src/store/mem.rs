@@ -78,8 +78,8 @@ use crate::model::{
     mcp_server_patch_refusal, new_mcp_server_refusal, resolve_mcp,
 };
 use crate::model::{
-    CAPTURE_KEY, MEMORY_RUN_WRITE_CAP, MemoryBaseline, MemoryFreshness, MemorySource, MemoryUsage,
-    NewRunMemory, RunMemoryWrite, RunProvenance,
+    CAPTURE_KEY, MEMORY_RUN_WRITE_CAP, MemoryBaseline, MemoryFreshness, MemoryRevalidation,
+    MemorySource, MemoryUsage, NewRunMemory, REVALIDATE_KEY, RunMemoryWrite, RunProvenance,
 };
 use crate::model::{
     COLLECT_KEY, CollectConsent, CollectSettle, CollectState, NewRunCollect, PREPARE_KEY,
@@ -143,10 +143,12 @@ use crate::store::traits::{
     target_user_item, target_user_project,
 };
 use crate::store::traits::{
-    MEMORY_ENTRY_HAS_NO_PIN, MEMORY_ENTRY_NOT_ACTIVE, MEMORY_ENTRY_TRUSTED,
-    MEMORY_EVIDENCE_OUTSIDE_THE_RUN, MEMORY_NEEDS_A_CAPTURE_STEP, MEMORY_NOT_AUTO_RETIRABLE,
-    MEMORY_PIN_OUTSIDE_THE_PROJECT, MEMORY_PIN_REFUSED, memory_auto_retirable, memory_pin_commit,
-    memory_pin_is_well_formed, run_memory_held_by_a_person, run_memory_stamps,
+    MEMORY_ENTRY_HAS_NO_PIN, MEMORY_ENTRY_NOT_ACTIVE, MEMORY_ENTRY_NOT_SUSPECT,
+    MEMORY_ENTRY_TRUSTED, MEMORY_EVIDENCE_OUTSIDE_THE_RUN, MEMORY_NEEDS_A_CAPTURE_STEP,
+    MEMORY_NEEDS_A_REVALIDATE_STEP, MEMORY_NOT_AUTO_RETIRABLE, MEMORY_NOT_MODEL_RETIRABLE,
+    MEMORY_PIN_OUTSIDE_THE_PROJECT, MEMORY_PIN_REFUSED, MEMORY_SUPERSEDE_MOVED,
+    memory_auto_retirable, memory_model_retirable, memory_pin_commit, memory_pin_is_well_formed,
+    run_memory_carried_stamps, run_memory_held_by_a_person, run_memory_stamps,
 };
 use crate::store::traits::{
     box_bound_to_other_target, box_hostname_is_blank, box_not_a_child_of, box_target_refused,
@@ -11191,6 +11193,9 @@ struct MemoryEdit {
     suspect: Option<Option<MemorySuspicion>>,
     /// MOD-166 D4: `trusted` to set, if any.
     trusted: Option<bool>,
+    /// MOD-166 M2 D4: the entry's `suspect_note` after the edit. Every revise but a model's
+    /// decline leaves `None`, which clears it.
+    suspect_note: Option<String>,
     /// MOD-166 D4: the pin's new commit and box, if any; the entry must be pinned.
     pin_commit: Option<(String, Option<BoxId>)>,
     /// MOD-166 D4: whether the requirement stamps are re-stamped from the rows (a re-confirm).
@@ -11230,6 +11235,11 @@ enum MemoryGate {
     /// An `active` entry no person trusted ([`WriteStore::flag_memory_suspect`] for usage,
     /// review L7).
     ActiveUntrusted,
+    /// A `suspect` entry ([`WriteStore::revalidate_memory_entry`]'s decline).
+    Suspect,
+    /// A `suspect` entry [`memory_model_retirable`] ([`WriteStore::revalidate_memory_entry`]'s
+    /// retire).
+    SuspectModelRetirable,
     /// [`memory_auto_retirable`] at `at` after `period` ([`WriteStore::auto_retire_memory`]).
     AutoRetirable {
         period: TimeDelta,
@@ -11270,6 +11280,7 @@ impl MemoryEdit {
             touch: MemoryTouch::Never,
             suspect: None,
             trusted: None,
+            suspect_note: None,
             pin_commit: None,
             restamp_requirements: false,
             rebaseline: false,
@@ -11335,6 +11346,46 @@ impl MemoryEdit {
             author_id: Some(reconfirm.author_id),
             box_id: reconfirm.box_id,
             reason: "reconfirmed",
+            ..Self::untouched()
+        }
+    }
+
+    /// The model's re-confirm (MOD-166 M2 D4): a person's re-confirm without the person: `active`,
+    /// the suspicion cleared, the stamps and baseline re-based, `confirmed_at` re-stamped, the
+    /// pin moved if asked on `box_id`; nobody's mark moves and the revision has no author.
+    fn revalidated(pin_commit: Option<String>, box_id: Option<BoxId>) -> Self {
+        Self {
+            to: Some(MemoryState::Active),
+            restamp: true,
+            suspect: Some(None),
+            pin_commit: pin_commit.map(|commit| (commit, box_id)),
+            restamp_requirements: true,
+            rebaseline: true,
+            box_id,
+            reason: "revalidated",
+            ..Self::untouched()
+        }
+    }
+
+    /// The model's retire of a suspect entry (MOD-166 M2 D4): `retired`, the suspicion kept, no
+    /// author.
+    fn revalidation_retired(box_id: Option<BoxId>) -> Self {
+        Self {
+            to: Some(MemoryState::Retired),
+            gate: MemoryGate::SuspectModelRetirable,
+            box_id,
+            reason: "revalidation_retired",
+            ..Self::untouched()
+        }
+    }
+
+    /// The model's decline (MOD-166 M2 D4): the entry stays `suspect`, with `note`.
+    fn revalidation_declined(note: String, box_id: Option<BoxId>) -> Self {
+        Self {
+            suspect_note: Some(note),
+            gate: MemoryGate::Suspect,
+            box_id,
+            reason: "revalidation_declined",
             ..Self::untouched()
         }
     }
@@ -11606,6 +11657,7 @@ impl State {
         if let Some(trusted) = edit.trusted {
             row.freshness.trusted = trusted;
         }
+        row.freshness.suspect_note = edit.suspect_note;
         if let (Some((commit, box_id)), Some(pin)) = (edit.pin_commit, row.freshness.pin.as_mut()) {
             pin.commit = commit;
             pin.box_id = box_id;
@@ -11663,6 +11715,17 @@ impl State {
                 return Err(StoreError::Constraint(MEMORY_ENTRY_TRUSTED.to_owned()));
             }
             MemoryGate::Active | MemoryGate::ActiveUntrusted => {}
+            MemoryGate::Suspect | MemoryGate::SuspectModelRetirable
+                if head.state != MemoryState::Suspect =>
+            {
+                return Err(StoreError::Constraint(MEMORY_ENTRY_NOT_SUSPECT.to_owned()));
+            }
+            MemoryGate::SuspectModelRetirable if !memory_model_retirable(&head) => {
+                return Err(StoreError::Constraint(
+                    MEMORY_NOT_MODEL_RETIRABLE.to_owned(),
+                ));
+            }
+            MemoryGate::Suspect | MemoryGate::SuspectModelRetirable => {}
             MemoryGate::AutoRetirable { period, at } => {
                 if !memory_auto_retirable(&head, period, at) {
                     return Err(StoreError::Constraint(MEMORY_NOT_AUTO_RETIRABLE.to_owned()));
@@ -11717,8 +11780,9 @@ impl State {
     }
 
     /// [`WriteStore::write_run_memory`] (MOD-164 D4), in Postgres's order: the fence, the capture
-    /// stage, the cap, then the folded subject's live holder. Every refusal is decided before the
-    /// first write; then at most one supersede and one insert, the supersede first.
+    /// stage, the cap, then the folded subject's live holder (a person's first, then an amend's
+    /// compare-and-set, MOD-166 M2 D3). Every refusal is decided before the first write; then at
+    /// most one supersede and one insert, the supersede first.
     fn write_run_memory(
         &mut self,
         fence: StepFence,
@@ -11728,7 +11792,9 @@ impl State {
     ) -> Result<RunMemoryWrite> {
         let (run, item, project) = self.step_scope(step, fence)?;
         let row = self.require_step(step)?;
-        if row.role != StepRole::Stage || row.node_key.as_deref() != Some(CAPTURE_KEY) {
+        if row.role != StepRole::Stage
+            || !matches!(row.node_key.as_deref(), Some(CAPTURE_KEY | REVALIDATE_KEY))
+        {
             return Err(StoreError::Constraint(
                 MEMORY_NEEDS_A_CAPTURE_STEP.to_owned(),
             ));
@@ -11771,7 +11837,20 @@ impl State {
                 })
             })
             .collect();
-        let stamps = run_memory_stamps(&new.requirements, &cited);
+        let carried: Vec<RequirementStamp> = new
+            .carry_stamps
+            .iter()
+            .filter_map(|id| {
+                let requirement = self.requirements.get(id)?;
+                Some(RequirementStamp {
+                    requirement_id: requirement.id,
+                    key: requirement.key.clone(),
+                    version: requirement.version,
+                })
+            })
+            .collect();
+        let stamps =
+            run_memory_carried_stamps(run_memory_stamps(&new.requirements, &cited), &carried);
         let written = self
             .memory_entries
             .values()
@@ -11799,10 +11878,16 @@ impl State {
                 (
                     entry.id,
                     run_memory_held_by_a_person(entry.source, entry.freshness.person_touched),
+                    entry.version,
                 )
             });
-        if let Some((existing, true)) = holder {
+        if let Some((existing, true, _)) = holder {
             return Ok(RunMemoryWrite::PersonHolds { existing });
+        }
+        if new.supersedes.is_some()
+            && new.supersedes != holder.map(|(existing, _, version)| (existing, version))
+        {
+            return Err(StoreError::Constraint(MEMORY_SUPERSEDE_MOVED.to_owned()));
         }
         if self.memory_entries.contains_key(&new.id) {
             return Err(StoreError::Constraint(already_exists(
@@ -11822,7 +11907,7 @@ impl State {
             box_id,
         };
         let old = holder
-            .map(|(old, _)| self.apply_memory_edit(old, MemoryEdit::superseded_by(&entry), now));
+            .map(|(old, _, _)| self.apply_memory_edit(old, MemoryEdit::superseded_by(&entry), now));
         let id = self
             .create_memory_entry(project, entry, now)
             .expect("every check of the create passed above under the same lock")
@@ -11853,6 +11938,48 @@ impl State {
             Some(old) => RunMemoryWrite::Superseded { old, new: created },
             None => RunMemoryWrite::Created(created),
         })
+    }
+
+    /// [`WriteStore::revalidate_memory_entry`] (MOD-166 M2 D4), in Postgres's order: the fence,
+    /// the revalidate stage, the entry's project, then the compare-and-set and the answer's own
+    /// rule as [`State::revise_memory_entry`] decides them.
+    fn revalidate_memory_entry(
+        &mut self,
+        fence: StepFence,
+        step: StepId,
+        id: MemoryEntryId,
+        expected_version: i32,
+        answer: MemoryRevalidation,
+        now: DateTime<Utc>,
+    ) -> Result<MemoryUpdate> {
+        let (run, _, project) = self.step_scope(step, fence)?;
+        let row = self.require_step(step)?;
+        if row.role != StepRole::Stage || row.node_key.as_deref() != Some(REVALIDATE_KEY) {
+            return Err(StoreError::Constraint(
+                MEMORY_NEEDS_A_REVALIDATE_STEP.to_owned(),
+            ));
+        }
+        let box_id = self.require_run(run)?.lease_box_id;
+        if self
+            .memory_entries
+            .get(&id)
+            .is_some_and(|entry| entry.project_id != project)
+        {
+            return Err(StoreError::NotFound {
+                entity: "memory_entry",
+                id: id.to_string(),
+            });
+        }
+        let edit = match answer {
+            MemoryRevalidation::Reconfirm { pin_commit } => {
+                MemoryEdit::revalidated(pin_commit, box_id)
+            }
+            MemoryRevalidation::Retire => MemoryEdit::revalidation_retired(box_id),
+            MemoryRevalidation::Decline { note } => {
+                MemoryEdit::revalidation_declined(note.into_string(), box_id)
+            }
+        };
+        self.revise_memory_entry(id, expected_version, edit, now)
     }
 
     /// MOD-164 D5: [`WriteStore::finish_run`]'s usage tally. For every step of `run` whose
@@ -14884,6 +15011,32 @@ impl WriteStore for MemStore {
         let now = self.now();
         self.write(|state| {
             state.revise_memory_entry(id, expected_version, MemoryEdit::reconfirm(reconfirm), now)
+        })
+    }
+
+    async fn revalidate_memory_entry(
+        &self,
+        fence: StepFence,
+        step: StepId,
+        id: MemoryEntryId,
+        expected_version: i32,
+        answer: MemoryRevalidation,
+    ) -> Result<MemoryUpdate> {
+        let answer = match answer {
+            MemoryRevalidation::Reconfirm {
+                pin_commit: Some(raw),
+            } => MemoryRevalidation::Reconfirm {
+                pin_commit: Some(
+                    memory_pin_commit(&raw)
+                        .ok_or_else(|| StoreError::Constraint(MEMORY_PIN_REFUSED.to_owned()))?
+                        .to_owned(),
+                ),
+            },
+            other => other,
+        };
+        let now = self.now();
+        self.write(|state| {
+            state.revalidate_memory_entry(fence, step, id, expected_version, answer, now)
         })
     }
 

@@ -615,7 +615,26 @@ items it follows are done.
     flake, no `cache/` change).
   - **Deferred low:** the tie half of `a_capture_pins_the_repo_that_keeps_the_most_paths` does not tell
     primary-first from id order.
-  - **Next:** M2 (re-validation turn at run end), then M3 (Memory pane visibility).
+  **Phase 2 landed (hr/MOD-166, 2026-11-18):** M2, the re-validation turn
+  (plan `.claude/plans/mod-166-m2-revalidation.plan.md`).
+  - **Schema:** migration `0051_memory_revalidation` widens `chk_run_step_stage` to -5..-1 with a fifth stage key
+    `revalidate` and adds `memory_entry.suspect_note`. Revisions `revalidated`, `revalidation_retired` and
+    `revalidation_declined` carry no author.
+  - **Turn:** after capture, under the same `memory_capture` switch, a `revalidate` stage row runs the frozen light model
+    over up to 5 suspect entries, oldest first. Entries with a note are skipped. The evidence pack is htui-built: the
+    pinned paths' diff (`Isolator::pin_view`), the stamped and current requirement text, and the usage counters.
+  - **Answers:** re-confirm, amend (through `write_run_memory`, compare-and-set by `NewRunMemory.supersedes`) or retire,
+    through `revalidate_memory_entry` (fenced, compare-and-set).
+    - A person's, person-touched or trusted entry may only be re-confirmed. Any other answer is recorded as a note.
+    - An unanswered or too-large entry also gets a note, so it is not offered again until a person revises it.
+    - The pin moves only when the model saw the whole diff and every pinned path is at the head.
+  - **Commits:** `ca166acb`..`ec443c3d`. Reviewed by `rust-reviewer` in two areas (3 Medium, 6 Low), then fix round
+    R1a/R1b. Gate: 10,214/10,216, with the known `cache::the_spawned_refresher_passes_and_follows_the_scope` flake.
+    The R1b count pin was fixed after the gate.
+  - **Owed on the host:** the merged-tree Postgres gate, and nothing of the renumber (done at merge: main took `0050`, this is `0051`).
+  - **Deferred low:** R1b's two amend-window engine cases would also pass on the pre-fix code. The compare-and-set is
+    pinned by R1a's store conformance cases.
+  - **Next:** M3 (Memory pane visibility: "why is this here", the suspect note, person re-confirm, trust, pins).
 - [ ] **MOD-167 - Memory in Qdrant: point type and near-duplicate candidates** (from ANA-38,
   `docs/ANA-38.md` §7.2 P5; reconciled with ANA-37 on 2026-10-20). `R-STO-8`, `R-ENT-13`, `R-NF-2`. A
   memory point type (active entries; scope, kind and state in the payload; rebuilt when `version`

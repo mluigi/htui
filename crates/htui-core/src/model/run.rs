@@ -1392,31 +1392,46 @@ str_enum!(
         Subgraph => "subgraph",
         /// A read-only consult-mode subagent (MOD-27).
         Consult => "consult",
-        /// One of htui's own stages at positions -4..-1, keyed by [`STAGE_KEYS`] (ANA-33 §7.11,
+        /// One of htui's own stages at positions -5..-1, keyed by [`STAGE_KEYS`] (ANA-33 §7.11,
         /// `chk_run_step_stage`); MOD-126 and MOD-132 write pick, prepare and collect, MOD-164
-        /// writes capture.
+        /// writes capture, MOD-166 M2 writes revalidate.
         Stage => "stage",
     }
 );
 
-/// The `node_key`s a [`StepRole::Stage`] row may carry, in reserved-position order: `capture` at -4
-/// (MOD-164 D3), `pick` at -3, `prepare` at -2, `collect` at -1 (ANA-33 §7.11).
-/// `chk_run_step_stage` lists the same four (`0033_memory_capture.sql`); the CHECK does not bind a
-/// key to its position (blueprint F-1), so neither does [`run_step_refusal`].
+/// The `node_key`s a [`StepRole::Stage`] row may carry, in reserved-position order: `revalidate`
+/// at -5 (MOD-166 M2 D1), `capture` at -4 (MOD-164 D3), `pick` at -3, `prepare` at -2, `collect`
+/// at -1 (ANA-33 §7.11). `chk_run_step_stage` lists the same five (`0051_memory_revalidation.sql`);
+/// the CHECK does not bind a key to its position (blueprint F-1), so neither does
+/// [`run_step_refusal`].
 ///
 /// [`run_step_refusal`]: crate::store::run_step_refusal
-pub const STAGE_KEYS: [&str; 4] = ["capture", "pick", "prepare", "collect"];
+pub const STAGE_KEYS: [&str; 5] = ["revalidate", "capture", "pick", "prepare", "collect"];
+
+/// The re-validation stage's `node_key` and `phase_name` (MOD-166 M2 D1): the run-end turn that
+/// re-checks the project's suspect memory entries. A key of its own, because
+/// `is_capture_row` matches on the key alone, so a second row under `capture` would be taken for
+/// the capture row at the next end.
+pub const REVALIDATE_KEY: &str = "revalidate";
+
+/// The re-validation stage row's reserved position (MOD-166 M2 D1), the first of
+/// [`STAGE_KEYS`]'s.
+pub const REVALIDATE_POSITION: i32 = -5;
+
+/// The `document_write` output kind of the re-validation turn (MOD-166 M2 D10), as capture's
+/// `memory_capture` is for the capture turn.
+pub const REVALIDATE_KIND: &str = "memory_revalidation";
 
 /// The capture stage's `node_key` and `phase_name` (MOD-164 D3): the run-end memory capture turn.
 pub const CAPTURE_KEY: &str = "capture";
 
-/// The capture stage row's reserved position (MOD-164 D3), the first of [`STAGE_KEYS`]'s.
+/// The capture stage row's reserved position (MOD-164 D3), the second of [`STAGE_KEYS`]'s.
 pub const CAPTURE_POSITION: i32 = -4;
 
 /// The prepare stage's `node_key` (MOD-132 M2 P6): a driven run seeds its target's clones there.
 pub const PREPARE_KEY: &str = "prepare";
 
-/// The prepare stage row's reserved position (MOD-132 M2 P6), the third of [`STAGE_KEYS`]'s.
+/// The prepare stage row's reserved position (MOD-132 M2 P6), the fourth of [`STAGE_KEYS`]'s.
 pub const PREPARE_POSITION: i32 = -2;
 
 /// The collect stage's `node_key` (MOD-132 M2 P8): a driven run waits there to be collected.
@@ -3744,14 +3759,37 @@ mod tests {
         );
     }
 
-    /// MOD-164 D3: `capture` is the fourth stage key, at the reserved position -4, ahead of the
-    /// other three in reserved-position order.
+    /// MOD-164 D3: `capture` is a stage key at the reserved position -4, ahead of the other three
+    /// in reserved-position order.
     #[test]
     fn capture_is_a_stage_key_at_minus_four() {
-        assert_eq!(super::STAGE_KEYS, ["capture", "pick", "prepare", "collect"]);
+        assert_eq!(
+            super::STAGE_KEYS,
+            ["revalidate", "capture", "pick", "prepare", "collect"]
+        );
         assert_eq!(super::CAPTURE_KEY, "capture");
         assert_eq!(super::CAPTURE_POSITION, -4);
         assert!(super::STAGE_KEYS.contains(&super::CAPTURE_KEY));
+        assert_eq!(super::STAGE_KEYS[1], super::CAPTURE_KEY);
+    }
+
+    /// MOD-166 M2 D1: `revalidate` is the first stage key, at the reserved position -5, and its
+    /// output kind is `memory_revalidation`. The keys sit in reserved-position order.
+    #[test]
+    fn revalidate_is_the_first_stage_key_at_minus_five() {
+        assert_eq!(super::REVALIDATE_KEY, "revalidate");
+        assert_eq!(super::REVALIDATE_POSITION, -5);
+        assert_eq!(super::REVALIDATE_KIND, "memory_revalidation");
+        assert_eq!(super::STAGE_KEYS[0], super::REVALIDATE_KEY);
+        let positions = [
+            super::REVALIDATE_POSITION,
+            super::CAPTURE_POSITION,
+            -3,
+            super::PREPARE_POSITION,
+            super::COLLECT_POSITION,
+        ];
+        assert!(positions.windows(2).all(|pair| pair[0] + 1 == pair[1]));
+        assert_eq!(positions.len(), super::STAGE_KEYS.len());
     }
 
     /// MOD-132 M2 P6, P8: `prepare` at -2 and `collect` at -1 are stage keys, in
@@ -3762,8 +3800,8 @@ mod tests {
         assert_eq!(super::PREPARE_POSITION, -2);
         assert_eq!(super::COLLECT_KEY, "collect");
         assert_eq!(super::COLLECT_POSITION, -1);
-        assert_eq!(super::STAGE_KEYS[2], super::PREPARE_KEY);
-        assert_eq!(super::STAGE_KEYS[3], super::COLLECT_KEY);
+        assert_eq!(super::STAGE_KEYS[3], super::PREPARE_KEY);
+        assert_eq!(super::STAGE_KEYS[4], super::COLLECT_KEY);
     }
 
     /// MOD-132 M3 P2: a stage row is its key's stage; a node row carrying the key is not.

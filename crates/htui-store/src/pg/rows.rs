@@ -746,6 +746,8 @@ pub(crate) struct MemoryEntryRow {
     pub(crate) suspect_reason: Option<SuspectReason>,
     /// `memory_entry.suspect_since`.
     pub(crate) suspect_since: Option<DateTime<Utc>>,
+    /// `memory_entry.suspect_note` (0050, MOD-166 M2 D3).
+    pub(crate) suspect_note: Option<String>,
     /// `memory_entry.pin_repo_id`.
     pub(crate) pin_repo_id: Option<RepoId>,
     /// `memory_entry.pin_commit`.
@@ -804,6 +806,7 @@ impl From<MemoryEntryRow> for MemoryEntry {
                     .suspect_reason
                     .zip(row.suspect_since)
                     .map(|(reason, since)| MemorySuspicion { reason, since }),
+                suspect_note: row.suspect_note,
                 pin: row
                     .pin_commit
                     .zip(row.pin_paths)

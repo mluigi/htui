@@ -26,7 +26,7 @@ use super::env_files::{self, EnvFiles};
 use super::git::{self, Cli, MergeAttempt, blocking};
 use super::{
     ChangedPaths, FanoutSlot, IsolateError, Isolator, IsolatorFuture, LandRequest, PartTip,
-    Prepared, PreparedTree, ResetReport, RunBranches,
+    PinView, Prepared, PreparedTree, ResetReport, RunBranches,
 };
 use crate::{infer, land};
 
@@ -2219,6 +2219,30 @@ impl Isolator for GixIsolator {
                 paths.to_vec(),
             );
             blocking(move || git::paths_at(&local, &commit, &paths)).await
+        })
+    }
+
+    /// MOD-166 D8: [`git::pin_view`] over the repo's checkout on this box. A repo with no
+    /// checkout here answers `None`, as does a checkout without the branch or the commit.
+    fn pin_view<'a>(
+        &'a self,
+        repo: RepoId,
+        default_branch: &'a str,
+        pinned: &'a str,
+        paths: &'a [String],
+    ) -> IsolatorFuture<'a, Option<PinView>> {
+        Box::pin(async move {
+            let Some(checkout) = self.config.repos.get(&repo) else {
+                return Ok(None);
+            };
+            git::pin_view(
+                self.cli()?,
+                &checkout.local_path,
+                default_branch,
+                pinned,
+                paths,
+            )
+            .await
         })
     }
 

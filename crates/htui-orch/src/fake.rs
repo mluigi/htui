@@ -69,7 +69,7 @@ use crate::engine::{ControlFor, DeadWalks, PolicyFor, SessionKey, Tails};
 use crate::graph::GraphSource;
 use crate::isolate::{
     ChangedPaths, Clock, EnvFiles, FanoutSlot, IsolateError, Isolator, IsolatorFuture, LandRequest,
-    PartTip, Prepared, PreparedTree, ResetReport, RunBranches,
+    PartTip, PinView, Prepared, PreparedTree, ResetReport, RunBranches,
 };
 use crate::target::collect::{CollectOutcome, CollectRefusal};
 use crate::target::ops::{CollectRepo, OpsFuture, PrepareRepo, TargetOps};
@@ -228,7 +228,17 @@ pub struct FakeIsolator {
     /// MOD-166 D7: every [`paths_at`](Isolator::paths_at) call's `(repo, commit, paths)`, in call
     /// order.
     paths_at_requests: Mutex<Vec<(RepoId, String, Vec<String>)>>,
+    /// MOD-166 D8: the view [`pin_view`](Isolator::pin_view) answers, whatever it was asked;
+    /// unscripted the fake has no checkout and answers `None`.
+    pin_view_answer: Mutex<Option<PinView>>,
+    /// MOD-166 D8: every [`pin_view`](Isolator::pin_view) call's `(repo, default branch, pinned
+    /// commit, paths)`, in call order.
+    pin_view_requests: Mutex<Vec<PinViewRequest>>,
 }
+
+/// One [`pin_view`](Isolator::pin_view) call as [`FakeIsolator`] saw it: `(repo, default branch,
+/// pinned commit, paths)`.
+pub type PinViewRequest = (RepoId, String, String, Vec<String>);
 
 /// One [`reconcile_onto`](Isolator::reconcile_onto) call as [`FakeIsolator`] saw it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -917,6 +927,25 @@ impl FakeIsolator {
             .clone()
     }
 
+    /// MOD-166 D8: from now on every [`pin_view`](Isolator::pin_view) call answers `view`
+    /// (`None`: no checkout, or a commit it lacks), whatever it was asked.
+    pub fn script_pin_view(&self, view: Option<PinView>) {
+        *self
+            .pin_view_answer
+            .lock()
+            .expect("no panic holds the fake isolator's lock") = view;
+    }
+
+    /// MOD-166 D8: every [`pin_view`](Isolator::pin_view) call so far, as `(repo, default branch,
+    /// pinned commit, paths)`, in call order.
+    #[must_use]
+    pub fn pin_view_requests(&self) -> Vec<PinViewRequest> {
+        self.pin_view_requests
+            .lock()
+            .expect("no panic holds the fake isolator's lock")
+            .clone()
+    }
+
     /// MOD-138 M3 T3: every call this isolator has seen, in order (see [`IsolatorCall`]).
     #[must_use]
     pub fn call_log(&self) -> Vec<IsolatorCall> {
@@ -1452,6 +1481,33 @@ impl Isolator for FakeIsolator {
                 })
                 .cloned()
                 .collect())
+        })
+    }
+
+    /// MOD-166 D8: the scripted [`script_pin_view`](FakeIsolator::script_pin_view) answer, or
+    /// `None`. The call is recorded.
+    fn pin_view<'a>(
+        &'a self,
+        repo: RepoId,
+        default_branch: &'a str,
+        pinned: &'a str,
+        paths: &'a [String],
+    ) -> IsolatorFuture<'a, Option<PinView>> {
+        Box::pin(async move {
+            self.pin_view_requests
+                .lock()
+                .expect("no panic holds the fake isolator's lock")
+                .push((
+                    repo,
+                    default_branch.to_owned(),
+                    pinned.to_owned(),
+                    paths.to_vec(),
+                ));
+            Ok(self
+                .pin_view_answer
+                .lock()
+                .expect("no panic holds the fake isolator's lock")
+                .clone())
         })
     }
 

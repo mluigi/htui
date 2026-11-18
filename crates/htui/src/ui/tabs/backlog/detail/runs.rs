@@ -82,10 +82,10 @@ use htui_agent::event::{PermissionOption, PermissionOptionKind};
 use htui_core::model::{
     CAPTURE_KEY, COLLECT_KEY, Document, DocumentId, FOLLOW_UP_CHAT_RUN, FOLLOW_UP_JUDGE,
     FOLLOW_UP_NOT_RUNNING, FOLLOW_UP_QUEUED, FOLLOW_UP_REFUSED, FOLLOW_UP_SENT, FollowUpText,
-    FollowUpView, ItemId, Labels, LiveView, Liveness, PREPARE_KEY, PermissionId, RelayOption,
-    RelayOptionKind, RelayView, Resolution, RunCommandStatus, RunId, RunKind, RunLiveness, RunMode,
-    RunStatus, RunStepSummary, RunSummary, STAGE_KEYS, StepId, StepOpening, StepPermission,
-    StepStatus, TargetSource, ToolCallCount, UsageTotals, missing_tags_in,
+    FollowUpView, ItemId, Labels, LiveView, Liveness, PREPARE_KEY, PermissionId, REVALIDATE_KEY,
+    RelayOption, RelayOptionKind, RelayView, Resolution, RunCommandStatus, RunId, RunKind,
+    RunLiveness, RunMode, RunStatus, RunStepSummary, RunSummary, STAGE_KEYS, StepId, StepOpening,
+    StepPermission, StepStatus, TargetSource, ToolCallCount, UsageTotals, missing_tags_in,
 };
 use htui_core::model::{Since, Why};
 use htui_core::seed::LOCAL_TARGET_ID;
@@ -1852,24 +1852,25 @@ fn who(agent: Option<&str>, model: Option<&str>) -> String {
 /// MOD-132 M3 P7: the collect stage's title in the list and the flow.
 const COLLECT_TITLE: &str = "collect branch";
 
-/// MOD-132 M3 P7: the stage a step at `position` is, by [`STAGE_KEYS`]: -4..=-1 are capture, pick,
-/// prepare and collect, and no other position is a stage. `RunStepSummary` carries no role or
+/// MOD-132 M3 P7: the stage a step at `position` is, by [`STAGE_KEYS`]: -5..=-1 are revalidate,
+/// capture, pick, prepare and collect, and no other position is a stage. `RunStepSummary` carries no role or
 /// key, so the position names it: the store holds a stage to exactly a negative position
 /// (`chk_run_step_stage`, `run_step_refusal`), and the engine writes each key at its own
 /// `*_POSITION`, which `htui-core`'s `run.rs` pins.
 fn stage_of(position: i32) -> Option<&'static str> {
-    let at = usize::try_from(position.checked_add(4)?).ok()?;
+    let at = usize::try_from(position.checked_add(5)?).ok()?;
     STAGE_KEYS.get(at).copied()
 }
 
 /// MOD-132 M3 P7: the band a step at `position` is drawn in, in the order the run does it: 0 for
 /// pick and prepare, 1 for the nodes, 2 for collect (after the last node), 3 for capture (after
-/// collect). The list, the cursor and the flow all order a run's steps by it first.
+/// collect), 4 for revalidate (after capture). The list, the cursor and the flow all order a run's steps by it first.
 fn stage_band(position: i32) -> u8 {
     match stage_of(position) {
         None => 1,
         Some(COLLECT_KEY) => 2,
         Some(CAPTURE_KEY) => 3,
+        Some(REVALIDATE_KEY) => 4,
         Some(_) => 0,
     }
 }
@@ -3117,7 +3118,7 @@ mod tests {
     use htui_core::fixtures::{demo_at, ids};
     use htui_core::model::{BoxChoice, BoxChoices, BoxId, Executor};
     use htui_core::model::{
-        CAPTURE_POSITION, COLLECT_POSITION, PREPARE_POSITION, Status, TargetId,
+        CAPTURE_POSITION, COLLECT_POSITION, PREPARE_POSITION, REVALIDATE_POSITION, Status, TargetId,
     };
     use htui_core::model::{CollectConsent, RepoId};
     use htui_core::model::{
@@ -4238,12 +4239,28 @@ mod tests {
         assert_eq!(stage_of(CAPTURE_POSITION), Some(CAPTURE_KEY));
         assert_eq!(stage_of(PREPARE_POSITION), Some(PREPARE_KEY));
         assert_eq!(stage_of(COLLECT_POSITION), Some(COLLECT_KEY));
-        for (at, key) in (-4..).zip(STAGE_KEYS) {
+        assert_eq!(stage_of(REVALIDATE_POSITION), Some(REVALIDATE_KEY));
+        for (at, key) in (-5..).zip(STAGE_KEYS) {
             assert_eq!(stage_of(at), Some(key), "position {at}");
         }
-        for position in [i32::MIN, -5, 0, 1, i32::MAX] {
+        for position in [i32::MIN, -6, 0, 1, i32::MAX] {
             assert_eq!(stage_of(position), None, "position {position}");
         }
+    }
+
+    /// MOD-166 M2 D1, A6: revalidate is drawn after capture, which is after collect, after the
+    /// nodes, after pick and prepare.
+    #[test]
+    fn stage_band_puts_revalidate_after_capture() {
+        let bands = [
+            stage_band(-3),
+            stage_band(PREPARE_POSITION),
+            stage_band(0),
+            stage_band(COLLECT_POSITION),
+            stage_band(CAPTURE_POSITION),
+            stage_band(REVALIDATE_POSITION),
+        ];
+        assert_eq!(bands, [0, 0, 1, 2, 3, 4]);
     }
 
     /// The name of the child-box target [`staged_run`] runs on; short enough that
@@ -4372,6 +4389,86 @@ mod tests {
         insta::assert_snapshot!("the_flow_names_the_stages", drawn.join("\n"));
     }
 
+    /// [`staged_run`] with a `revalidate` row after its `capture` row, the store's order (by
+    /// position): `status` and `note` are the new row's (MOD-166 M2 T5).
+    async fn revalidated_run(status: StepStatus, note: Option<&str>) -> RunSummary {
+        let run = staged_run().await;
+        let base = run.steps[0].clone();
+        let mut row = stage_step(&base, REVALIDATE_POSITION, status);
+        row.gate_note = note.map(str::to_owned);
+        let mut steps = vec![row];
+        steps.extend(run.steps.iter().cloned());
+        RunSummary { steps, ..run }
+    }
+
+    /// MOD-166 M2 T5: the list names the re-validation row `revalidate` and draws it last, after
+    /// `capture`, whether it is done or was skipped; snapshot. The list does not show a stage
+    /// row's note (the detail does), so a skipped row draws as a done one (R1b E7): one snapshot.
+    #[tokio::test]
+    async fn the_list_names_the_revalidate_row_after_capture() {
+        let mut done_drawn = None;
+        for (name, status, note) in [
+            ("done", StepStatus::Done, None),
+            (
+                "skipped",
+                StepStatus::Done,
+                Some("skipped: no light model configured"),
+            ),
+        ] {
+            let shell = Shell::new();
+            let run = revalidated_run(status, note).await;
+            let pane = pane_over(&shell, run);
+            let titles: Vec<String> = pane.runs[0]
+                .steps
+                .iter()
+                .map(|step| step_title(step, Some(STAGED_TARGET)))
+                .collect();
+            let mut expected = staged_titles().await;
+            expected.push("revalidate".to_owned());
+            assert_eq!(titles, expected, "{name}");
+            let drawn = drawn_at(&pane, &shell, PANE_WIDTH, 26);
+            let at = |title: &str| {
+                drawn
+                    .iter()
+                    .position(|row| row.contains(title))
+                    .unwrap_or_else(|| panic!("{title} is drawn ({name}): {drawn:#?}"))
+            };
+            assert!(at("capture") < at("revalidate"), "{name}: {drawn:#?}");
+            match &done_drawn {
+                None => {
+                    insta::assert_snapshot!(
+                        "the_list_names_the_revalidate_row_done",
+                        drawn.join("\n")
+                    );
+                    done_drawn = Some(drawn);
+                }
+                Some(done) => assert_eq!(&drawn, done, "{name}: the list shows no note"),
+            }
+        }
+    }
+
+    /// MOD-166 M2 T5: the flow draws `revalidate` after `capture`, under its key.
+    #[tokio::test]
+    async fn the_flow_draws_the_revalidate_row_after_capture() {
+        let shell = Shell::new();
+        let mut pane = pane_over(&shell, revalidated_run(StepStatus::Done, None).await);
+        pane.on_key(key(KeyCode::Char('v')), &mut shell.ctx());
+        assert_eq!(pane.view, View::Flow);
+        let drawn = drawn_at(&pane, &shell, PANE_WIDTH, 90);
+        let at = |title: &str| {
+            drawn
+                .iter()
+                .position(|row| row.contains(title))
+                .unwrap_or_else(|| panic!("{title} is drawn: {drawn:#?}"))
+        };
+        assert!(at("collect branch") < at("capture"), "{drawn:#?}");
+        assert!(at("capture") < at("revalidate"), "{drawn:#?}");
+        insta::assert_snapshot!(
+            "the_flow_draws_the_revalidate_row_after_capture",
+            drawn.join("\n")
+        );
+    }
+
     /// MOD-132 M3 P7: a prepare whose target has no name reads `prepare`; every stage reads its
     /// title and a node its phase.
     #[tokio::test]
@@ -4390,6 +4487,9 @@ mod tests {
         );
         assert_eq!(step_title(at(COLLECT_POSITION), None), "collect branch");
         assert_eq!(step_title(at(CAPTURE_POSITION), None), "capture");
+        let base = at(CAPTURE_POSITION);
+        let revalidate = stage_step(base, REVALIDATE_POSITION, StepStatus::Pending);
+        assert_eq!(step_title(&revalidate, None), "revalidate");
         let pick = RunStepSummary {
             position: -3,
             ..at(PREPARE_POSITION).clone()

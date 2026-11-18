@@ -228,6 +228,8 @@ impl World {
                         paths: paths.iter().map(|path| (*path).to_owned()).collect(),
                     }),
                     requirements: keys.iter().map(|key| (*key).to_owned()).collect(),
+                    carry_stamps: Vec::new(),
+                    supersedes: None,
                 },
             )
             .await
