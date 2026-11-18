@@ -58,8 +58,8 @@ async fn mem_store_index_changes_conformance() {
 async fn mem_store_workspace_read_conformance() {
     assert_eq!(
         conformance::WORKSPACE_READ_CASES.len(),
-        6,
-        "MOD-112 M1's six workspace-read cases (plan D2-D5)"
+        7,
+        "MOD-112 M1-M2's seven workspace-read cases"
     );
     conformance::run_all_workspace_reads(|| async { MemStore::demo() }).await;
 }

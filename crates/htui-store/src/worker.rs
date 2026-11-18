@@ -29,6 +29,7 @@ use htui_core::model::{
     WorkspaceSummary,
 };
 use htui_core::model::{CollectConsent, CollectSettle, NewRunCollect, RequestCollect, RunCollect};
+use htui_core::model::{CoverageRow, OwnerDocument, Requirement, RequirementFilter, RequirementId};
 use htui_core::model::{Integration, LandOutcome, TargetBinding, TargetId};
 use htui_core::model::{ItemFilter, ReadReach};
 use htui_core::store::{ParkOutcome, ReadStore, Result, StepFence, StoreError, WriteStore};
@@ -189,6 +190,25 @@ impl htui_core::store::WorkerStore for PgStore {
     }
     async fn links(&self, id: ItemId, hops: u8) -> Result<LinkGraph> {
         ReadStore::links(self, id, hops).await
+    }
+    async fn requirements(
+        &self,
+        project: ProjectId,
+        filter: &RequirementFilter,
+    ) -> Result<Vec<Requirement>> {
+        ReadStore::requirements(self, project, filter).await
+    }
+    async fn requirement(&self, id: RequirementId) -> Result<Option<Requirement>> {
+        ReadStore::requirement(self, id).await
+    }
+    async fn requirement_coverage(&self, requirement: RequirementId) -> Result<Vec<CoverageRow>> {
+        ReadStore::requirement_coverage(self, requirement).await
+    }
+    async fn requirement_refinements(&self, id: RequirementId) -> Result<Vec<Requirement>> {
+        ReadStore::requirement_refinements(self, id).await
+    }
+    async fn owner_documents(&self, project: ProjectId) -> Result<Vec<OwnerDocument>> {
+        ReadStore::owner_documents(self, project).await
     }
     async fn repos(&self, project: ProjectId) -> Result<Vec<Repo>> {
         WriteStore::repos(self, project).await
@@ -883,6 +903,25 @@ impl htui_core::store::WorkerStore for Writer {
     }
     async fn links(&self, id: ItemId, hops: u8) -> Result<LinkGraph> {
         ReadStore::links(self, id, hops).await
+    }
+    async fn requirements(
+        &self,
+        project: ProjectId,
+        filter: &RequirementFilter,
+    ) -> Result<Vec<Requirement>> {
+        ReadStore::requirements(self, project, filter).await
+    }
+    async fn requirement(&self, id: RequirementId) -> Result<Option<Requirement>> {
+        ReadStore::requirement(self, id).await
+    }
+    async fn requirement_coverage(&self, requirement: RequirementId) -> Result<Vec<CoverageRow>> {
+        ReadStore::requirement_coverage(self, requirement).await
+    }
+    async fn requirement_refinements(&self, id: RequirementId) -> Result<Vec<Requirement>> {
+        ReadStore::requirement_refinements(self, id).await
+    }
+    async fn owner_documents(&self, project: ProjectId) -> Result<Vec<OwnerDocument>> {
+        ReadStore::owner_documents(self, project).await
     }
     async fn repos(&self, project: ProjectId) -> Result<Vec<Repo>> {
         WriteStore::repos(self, project).await

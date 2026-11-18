@@ -4711,8 +4711,8 @@ where
     }
 }
 
-/// The workspace read half of the suite (MOD-112 M1 plan D2-D5), in run order. A name never
-/// changes.
+/// The workspace read half of the suite (MOD-112 M1 plan D2-D5, M2 plan D2), in run order. A
+/// name never changes.
 ///
 /// A seventh list beside [`CASES`], [`READ_CASES`], [`WORKER_LOG_CASES`], [`ACTIVITY_CASES`],
 /// [`INDEXER_LEASE_CASES`] and [`INDEX_CHANGES_CASES`], bound to `WriteStore + WorkerStore`:
@@ -4726,6 +4726,7 @@ pub const WORKSPACE_READ_CASES: &[&str] = &[
     "item_text_matches_finds_key_title_and_body_case_insensitively",
     "item_text_matches_takes_percent_and_underscore_literally",
     "worker_items_answers_what_read_store_items_answers",
+    "worker_requirement_and_owner_document_reads_answer_what_read_store_answers",
 ];
 
 /// Runs one [`WORKSPACE_READ_CASES`] case by name against an already-loaded store. Every arm is
@@ -4770,6 +4771,12 @@ where
         }
         "worker_items_answers_what_read_store_items_answers" => {
             Box::pin(worker_items_answers_what_read_store_items_answers(store)).await;
+        }
+        "worker_requirement_and_owner_document_reads_answer_what_read_store_answers" => {
+            Box::pin(
+                worker_requirement_and_owner_document_reads_answer_what_read_store_answers(store),
+            )
+            .await;
         }
         other => panic!(
             "unknown workspace read case `{other}`; WORKSPACE_READ_CASES and \
@@ -48449,6 +48456,97 @@ where
         );
         assert_eq!(worker, read, "{CASE}: {filter:?}");
     }
+}
+
+/// MOD-112 M2 D2: `WorkerStore`'s five requirement and owner-document reads are the
+/// [`ReadStore`] reads of the same name.
+async fn worker_requirement_and_owner_document_reads_answer_what_read_store_answers<S>(store: &S)
+where
+    S: WriteStore + crate::store::WorkerStore,
+{
+    const CASE: &str = "worker_requirement_and_owner_document_reads_answer_what_read_store_answers";
+    for (filter, keys) in [
+        (
+            RequirementFilter::default(),
+            vec!["R-ENT-1", "R-ENT-2", "R-STO-1"],
+        ),
+        (
+            RequirementFilter {
+                text: Some("postgres".to_owned()),
+                ..RequirementFilter::default()
+            },
+            vec!["R-STO-1"],
+        ),
+    ] {
+        let read = ReadStore::requirements(store, ids::PROJECT_HTUI, &filter)
+            .await
+            .expect(CASE);
+        let worker = crate::store::WorkerStore::requirements(store, ids::PROJECT_HTUI, &filter)
+            .await
+            .expect(CASE);
+        assert_eq!(
+            read.iter().map(|r| r.key.as_str()).collect::<Vec<_>>(),
+            keys,
+            "{CASE}: the demo's requirements under {filter:?}"
+        );
+        assert_eq!(worker, read, "{CASE}: {filter:?}");
+    }
+
+    let read = ReadStore::requirement(store, ids::REQ_ENT_1)
+        .await
+        .expect(CASE);
+    assert!(read.is_some(), "{CASE}: R-ENT-1 is seeded");
+    assert_eq!(
+        crate::store::WorkerStore::requirement(store, ids::REQ_ENT_1)
+            .await
+            .expect(CASE),
+        read,
+        "{CASE}: requirement"
+    );
+
+    let read = ReadStore::requirement_coverage(store, ids::REQ_ENT_1)
+        .await
+        .expect(CASE);
+    assert_eq!(
+        read.iter().map(|row| row.kind).collect::<Vec<_>>(),
+        [CitationKind::Addresses, CitationKind::Amends],
+        "{CASE}: R-ENT-1's demo citations"
+    );
+    assert_eq!(
+        crate::store::WorkerStore::requirement_coverage(store, ids::REQ_ENT_1)
+            .await
+            .expect(CASE),
+        read,
+        "{CASE}: requirement_coverage"
+    );
+
+    let read = ReadStore::requirement_refinements(store, ids::REQ_ENT_1)
+        .await
+        .expect(CASE);
+    assert!(read.is_empty(), "{CASE}: R-ENT-1 has no refinements");
+    assert_eq!(
+        crate::store::WorkerStore::requirement_refinements(store, ids::REQ_ENT_1)
+            .await
+            .expect(CASE),
+        read,
+        "{CASE}: requirement_refinements"
+    );
+
+    store
+        .write_owner_document(new_owner_document(ids::PROJECT_SCOPE_PLATFORM, "goals"))
+        .await
+        .expect(CASE);
+    let read = ReadStore::owner_documents(store, ids::PROJECT_SCOPE_PLATFORM)
+        .await
+        .expect(CASE);
+    assert_eq!(read.len(), 1, "{CASE}: the scope row's one goals document");
+    assert_eq!(
+        crate::store::WorkerStore::owner_documents(store, ids::PROJECT_SCOPE_PLATFORM)
+            .await
+            .expect(CASE),
+        read,
+        "{CASE}: owner_documents"
+    );
 }
 
 #[cfg(test)]
