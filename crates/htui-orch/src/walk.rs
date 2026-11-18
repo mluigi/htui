@@ -33,8 +33,8 @@ pub enum NodeState<'s> {
     /// holds a `selected` `done` candidate, which is the winner carried here.
     Done(&'s RunStep),
     /// [`Cursor::Run`], [`Cursor::Resume`], [`Cursor::Rest`], [`Cursor::Fan`], [`Cursor::Select`] or (MOD-139 M2 D3,
-    /// a divided node's parts) [`Cursor::Parts`]: a live row or slot the engine drives or waits
-    /// on.
+    /// a divided node's parts) [`Cursor::Parts`] or (MOD-143 S12, a subgraph row)
+    /// [`Cursor::Children`]: a live row or slot the engine drives or waits on.
     Live(Cursor),
     /// The latest row or slot is superseded or cancelled: create it again at `attempt`.
     Retired {
@@ -91,6 +91,16 @@ pub fn node_state<'s>(phase: &SnapshotPhase, steps: &'s [RunStep]) -> NodeState<
     };
     if phase.role == NodeRole::Planner && step.status == StepStatus::Done {
         return parts_state(phase, step, steps);
+    }
+    // MOD-143 S12: a subgraph row the engine still owes children or their outcome. `done` is the
+    // node done, and `failed`, `cancelled` and `superseded` follow the generic rules below.
+    if phase.role == NodeRole::Subgraph
+        && matches!(
+            step.status,
+            StepStatus::Pending | StepStatus::Running | StepStatus::Stopped
+        )
+    {
+        return NodeState::Live(Cursor::Children { step: step.id });
     }
     match step.status {
         StepStatus::Done => NodeState::Done(step),
@@ -1121,6 +1131,68 @@ pub(crate) mod tests {
             ready(&snapshot, &[prd, done, api]),
             [Cursor::Parts { position: 1 }]
         );
+    }
+
+    /// MOD-143 S12: a subgraph row at `pending`, `running` or `stopped` is the `Children` cursor;
+    /// `done` is the node done, `failed` rests on the row (`settle_failed`'s), and `cancelled` and
+    /// `superseded` retire it for the next attempt.
+    #[test]
+    fn a_subgraph_row_maps_to_its_cursor_at_each_status() {
+        let mut snapshot = graph(
+            &[("plan", 0), ("kids", 1), ("review", 2)],
+            &[("plan", "kids", NEXT), ("kids", "review", NEXT)],
+        );
+        snapshot.phases[1].role = NodeRole::Subgraph;
+        let plan = done(&snapshot, "plan");
+        let kids = |status: StepStatus| {
+            let mut kids = row(&snapshot, "kids", 1, status);
+            kids.role = StepRole::Subgraph;
+            kids
+        };
+        for status in [
+            StepStatus::Pending,
+            StepStatus::Running,
+            StepStatus::Stopped,
+        ] {
+            let at = kids(status);
+            assert_eq!(
+                ready(&snapshot, &[plan.clone(), at.clone()]),
+                [Cursor::Children { step: at.id }],
+                "{status}"
+            );
+        }
+        assert_eq!(
+            ready(&snapshot, &[plan.clone(), kids(StepStatus::Done)]),
+            [create(2)],
+            "a done subgraph row is the node done"
+        );
+        let failed = kids(StepStatus::Failed);
+        assert_eq!(
+            ready(&snapshot, &[plan.clone(), failed.clone()]),
+            [Cursor::Rest {
+                step: failed.id,
+                status: StepStatus::Failed
+            }]
+        );
+        let awaiting = kids(StepStatus::AwaitingApproval);
+        assert_eq!(
+            ready(&snapshot, &[plan.clone(), awaiting.clone()]),
+            [Cursor::Rest {
+                step: awaiting.id,
+                status: StepStatus::AwaitingApproval
+            }],
+            "never written; read by the generic rule"
+        );
+        for status in [StepStatus::Cancelled, StepStatus::Superseded] {
+            assert_eq!(
+                ready(&snapshot, &[plan.clone(), kids(status)]),
+                [Cursor::Create {
+                    position: 1,
+                    attempt: 2
+                }],
+                "{status}"
+            );
+        }
     }
 
     /// MOD-139 M2 D3: the divided node is done only when every part's latest attempt is.

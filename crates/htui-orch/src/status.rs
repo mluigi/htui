@@ -210,6 +210,67 @@ pub enum RunFailure {
         /// The parts' keys, plan order.
         parts: Vec<String>,
     },
+    /// MOD-143 S11, S14: a subgraph node found no open child item to run (`existing + create ==
+    /// 0`).
+    SubgraphNoChildren {
+        /// The subgraph node's name.
+        node: String,
+    },
+    /// MOD-143 S11, S14: a subgraph node would run more child runs than the frozen
+    /// `max_child_runs`.
+    SubgraphOverCap {
+        /// The subgraph node's name.
+        node: String,
+        /// The child runs it would run (`existing + create`).
+        children: u32,
+        /// The snapshot's `max_child_runs`.
+        max: u32,
+    },
+    /// MOD-143 S11, S14: child items whose latest run is live and not one of this node's.
+    SubgraphChildrenBusy {
+        /// The subgraph node's name.
+        node: String,
+        /// The children's keys, `item_children` order.
+        items: Vec<String>,
+    },
+    /// MOD-143 S11, S14: child items that are `blocked`.
+    SubgraphChildrenBlocked {
+        /// The subgraph node's name.
+        node: String,
+        /// The children's keys, `item_children` order.
+        items: Vec<String>,
+    },
+    /// MOD-143 S11, S14: child items of another project than the parent run's.
+    SubgraphChildElsewhere {
+        /// The subgraph node's name.
+        node: String,
+        /// The children's keys, `item_children` order.
+        items: Vec<String>,
+    },
+    /// MOD-143 S11, S14: a child whose run could not be built or created.
+    SubgraphChildRefused {
+        /// The subgraph node's name.
+        node: String,
+        /// The child's key.
+        item: String,
+        /// Why: the resolve's or the store's refusal, or `the item is gone`.
+        reason: String,
+    },
+    /// MOD-143 S12, S14: a child run of the node ended other than `done`.
+    SubgraphChildrenFailed {
+        /// The subgraph node's name.
+        node: String,
+        /// The children's keys, `item_children` order.
+        items: Vec<String>,
+    },
+}
+
+/// MOD-143 S14: `{keys}`, each key in backticks, joined by `, `.
+fn backticked(keys: &[String]) -> String {
+    keys.iter()
+        .map(|key| format!("`{key}`"))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// MOD-139 M3 D6: `IntegrateIncomplete`'s one sentence, shared by [`RunFailure`] and
@@ -371,6 +432,43 @@ impl fmt::Display for RunFailure {
             Self::IntegrateIncomplete { node, parts } => {
                 f.write_str(&integrate_incomplete(node, parts))
             }
+            Self::SubgraphNoChildren { node } => write!(
+                f,
+                "no_children: subgraph node `{node}` found no open child item to run"
+            ),
+            Self::SubgraphOverCap {
+                node,
+                children,
+                max,
+            } => write!(
+                f,
+                "children_over_cap: subgraph node `{node}` would run {children} child runs; \
+                 max_child_runs is {max}"
+            ),
+            Self::SubgraphChildrenBusy { node, items } => write!(
+                f,
+                "children_busy: subgraph node `{node}`: {} already have a live run",
+                backticked(items)
+            ),
+            Self::SubgraphChildrenBlocked { node, items } => write!(
+                f,
+                "children_blocked: subgraph node `{node}`: {} are blocked",
+                backticked(items)
+            ),
+            Self::SubgraphChildElsewhere { node, items } => write!(
+                f,
+                "children_elsewhere: subgraph node `{node}`: {} are in another project",
+                backticked(items)
+            ),
+            Self::SubgraphChildRefused { node, item, reason } => write!(
+                f,
+                "child_refused: subgraph node `{node}` cannot start {item}: {reason}"
+            ),
+            Self::SubgraphChildrenFailed { node, items } => write!(
+                f,
+                "children_failed: subgraph node `{node}`: {} did not finish done",
+                backticked(items)
+            ),
         }
     }
 }
@@ -440,6 +538,13 @@ pub enum Cursor {
         /// The edge's target key; the edge is `(step's node, to, asks_you)`, unique by MOD-137
         /// rule (c).
         to: String,
+    },
+    /// MOD-143 S12: a subgraph node's row at `pending`, `running` or `stopped`: the engine
+    /// creates the node's missing child runs, waits for them, or settles the row by their
+    /// outcome. It starts no session and weighs nothing.
+    Children {
+        /// The subgraph row.
+        step: StepId,
     },
     /// Every walked node of the snapshot is done at its latest attempt, or skipped (MOD-138 M2
     /// D2), and nothing is owed.
@@ -602,7 +707,9 @@ pub(crate) fn cursor_by_position(snapshot: &GraphSnapshot, steps: &[RunStep]) ->
 /// between its first write and its unpark: every step the run is parked over is `done`,
 /// `superseded` or `selected`, and no gate is waiting on a human. `Decide` and `Loop` (MOD-138 M2
 /// D2) are writes the engine still owes, which a crash, or a decision the isolator could not
-/// read (D6), cut off. `Parts` (MOD-139 M2 D4) is a write the engine owes, as `Decide`. `Rest`,
+/// read (D6), cut off. `Parts` (MOD-139 M2 D4) is a write the engine owes, as `Decide`, and so is
+/// `Children` (MOD-143 S12): a subgraph row's children are the engine's to create or settle,
+/// never a person's to answer, so a gate-parked run beside one resumes. `Rest`,
 /// `Fan` and `Select` are real parks a human has to answer. `Resume` (MOD-125 M3) is not one
 /// either: a stopped step resumes only through `Engine::resume_stopped`, never a park's resume.
 /// `Engine::resume`'s own walk and `Unblock`'s third case (plan D161) both read this one
@@ -619,6 +726,7 @@ pub fn resumable_park(cursor: &Cursor) -> bool {
             | Cursor::Decide { .. }
             | Cursor::Loop { .. }
             | Cursor::Parts { .. }
+            | Cursor::Children { .. }
             | Cursor::Finished
     )
 }
@@ -677,7 +785,8 @@ pub fn position_of(cursor: &Cursor, steps: &[RunStep]) -> Option<i32> {
         | Cursor::Resume(step)
         | Cursor::Rest { step, .. }
         | Cursor::Decide { step }
-        | Cursor::Loop { step, .. } => step,
+        | Cursor::Loop { step, .. }
+        | Cursor::Children { step } => step,
         Cursor::Finished => return None,
     };
     let row = steps.iter().find(|row| row.id == *step)?;
@@ -883,6 +992,22 @@ mod tests {
             None,
             "a part whose planner the rows lack"
         );
+    }
+
+    /// MOD-143 S12: a `Children` cursor stands on its subgraph row's position, and is an owed
+    /// write a resume walks on from, never a person's park.
+    #[test]
+    fn a_children_cursor_reads_its_row_and_resumes() {
+        let snapshot = diamond();
+        let mut kids = row(&snapshot, "c", 1, StepStatus::Running);
+        kids.role = htui_core::model::StepRole::Subgraph;
+        let cursor = Cursor::Children { step: kids.id };
+        assert_eq!(
+            position_of(&cursor, std::slice::from_ref(&kids)),
+            Some(kids.position)
+        );
+        assert_eq!(position_of(&cursor, &[]), None, "a row the steps lack");
+        assert!(resumable_park(&cursor), "an owed write");
     }
 
     /// MOD-138 M3 A6: on a linear graph `run_resumable` is the first cursor's `resumable`.
@@ -1278,6 +1403,69 @@ mod tests {
             .to_string(),
             "integrate_incomplete: parts `api`, `ui` of `implement` are not merged",
             "MOD-139 M3 D6, several parts"
+        );
+        let kids = || "kids".to_owned();
+        let keys = || vec!["HTUI-7".to_owned(), "HTUI-9".to_owned()];
+        assert_eq!(
+            RunFailure::SubgraphNoChildren { node: kids() }.to_string(),
+            "no_children: subgraph node `kids` found no open child item to run",
+            "MOD-143 S14"
+        );
+        assert_eq!(
+            RunFailure::SubgraphOverCap {
+                node: kids(),
+                children: 9,
+                max: 8,
+            }
+            .to_string(),
+            "children_over_cap: subgraph node `kids` would run 9 child runs; max_child_runs is 8",
+            "MOD-143 S14"
+        );
+        assert_eq!(
+            RunFailure::SubgraphChildrenBusy {
+                node: kids(),
+                items: keys(),
+            }
+            .to_string(),
+            "children_busy: subgraph node `kids`: `HTUI-7`, `HTUI-9` already have a live run",
+            "MOD-143 S14"
+        );
+        assert_eq!(
+            RunFailure::SubgraphChildrenBlocked {
+                node: kids(),
+                items: vec!["HTUI-7".to_owned()],
+            }
+            .to_string(),
+            "children_blocked: subgraph node `kids`: `HTUI-7` are blocked",
+            "MOD-143 S14"
+        );
+        assert_eq!(
+            RunFailure::SubgraphChildElsewhere {
+                node: kids(),
+                items: keys(),
+            }
+            .to_string(),
+            "children_elsewhere: subgraph node `kids`: `HTUI-7`, `HTUI-9` are in another project",
+            "MOD-143 S14"
+        );
+        assert_eq!(
+            RunFailure::SubgraphChildRefused {
+                node: kids(),
+                item: "HTUI-7".to_owned(),
+                reason: "the item is gone".to_owned(),
+            }
+            .to_string(),
+            "child_refused: subgraph node `kids` cannot start HTUI-7: the item is gone",
+            "MOD-143 S14"
+        );
+        assert_eq!(
+            RunFailure::SubgraphChildrenFailed {
+                node: kids(),
+                items: keys(),
+            }
+            .to_string(),
+            "children_failed: subgraph node `kids`: `HTUI-7`, `HTUI-9` did not finish done",
+            "MOD-143 S14"
         );
     }
 

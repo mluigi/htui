@@ -825,10 +825,6 @@ async fn freeze_subgraphs<S: htui_core::store::WorkerStore, G: GraphSource>(
 /// # Errors
 /// What [`crate::overlap::resolve`] and the `integrate` freeze refuse for the child (an unknown
 /// touched repo, a repo that cannot integrate); the store's own failures.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "MOD-143 T4's engine creates the child runs")
-)]
 pub(crate) async fn child_run<S: htui_core::store::WorkerStore>(
     store: &S,
     frozen: &GraphSnapshot,
