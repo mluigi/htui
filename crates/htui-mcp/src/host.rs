@@ -702,7 +702,14 @@ pub(crate) mod tests {
         let acp = host.open(scope(Transport::Acp)).expect("a lease");
         assert_eq!(
             acp.tools,
-            ["box_profile", "item_query", "item_read"],
+            [
+                "box_profile",
+                "item_query",
+                "item_read",
+                "document_read",
+                "requirement_query",
+                "requirement_read",
+            ],
             "no item, no queue, no prompt tool; the reads always"
         );
         let cli = host
@@ -729,6 +736,10 @@ pub(crate) mod tests {
                 "permission_prompt",
                 "item_query",
                 "item_read",
+                "document_read",
+                "requirement_query",
+                "requirement_read",
+                "transcript_read",
             ]
         );
     }
@@ -1002,7 +1013,14 @@ pub(crate) mod tests {
             .client(&lease.spec.env[ENV_TOKEN])
             .expect("a live session");
         client.initialize().await.expect("initialize");
-        let offered = ["box_profile", "item_query", "item_read"];
+        let offered = [
+            "box_profile",
+            "item_query",
+            "item_read",
+            "document_read",
+            "requirement_query",
+            "requirement_read",
+        ];
         assert_eq!(client.tool_names().await.expect("tools/list"), offered);
         for name in crate::tools::ALL
             .iter()

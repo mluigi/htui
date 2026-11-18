@@ -112,9 +112,17 @@ async fn the_prompt_tool_is_advertised_only_on_cli_scopes() {
     let (_cli_lease, mut cli) = open(&host, scope(Transport::Cli)).await;
     let names = cli.tool_names().await.expect("tools/list");
     assert_eq!(
-        names[names.len().saturating_sub(3)..],
-        ["permission_prompt", "item_query", "item_read"],
-        "last in table order but the reads (MOD-112 D11): {names:?}"
+        names[names.len().saturating_sub(7)..],
+        [
+            "permission_prompt",
+            "item_query",
+            "item_read",
+            "document_read",
+            "requirement_query",
+            "requirement_read",
+            "transcript_read",
+        ],
+        "last in table order but the reads (MOD-112 D1/D11): {names:?}"
     );
 
     let (_acp_lease, mut acp) = open(&host, scope(Transport::Acp)).await;

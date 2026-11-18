@@ -861,7 +861,14 @@ async fn command_run_is_not_advertised_when_exposure_is_off() {
     let (_off, mut off) = open(&host, scope(dir.path(), false)).await;
     assert_eq!(
         off.tool_names().await.expect("tools/list"),
-        ["box_profile", "item_query", "item_read"]
+        [
+            "box_profile",
+            "item_query",
+            "item_read",
+            "document_read",
+            "requirement_query",
+            "requirement_read",
+        ]
     );
     let answer = off
         .call("command_run", json!({"class": "run", "command": "true"}))
@@ -882,6 +889,9 @@ async fn command_run_is_not_advertised_when_exposure_is_off() {
             "command_cancel",
             "item_query",
             "item_read",
+            "document_read",
+            "requirement_query",
+            "requirement_read",
         ]
     );
 }

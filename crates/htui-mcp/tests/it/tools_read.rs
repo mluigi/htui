@@ -1,6 +1,10 @@
 //! MOD-112 M1 T4: the workspace reads `item_query` and `item_read` through `McpHost::client`
 //! (plan D1, D6-D8, D10-D13; `R-MCP-1`, `R-MCP-2`, `R-PRM-2`, `R-ID-6`, `R-ID-7`).
 //!
+//! MOD-112 M2 T5: `document_read`, `requirement_query`, `requirement_read` and `transcript_read`
+//! (M2 plan D1, D4, D8-D11; `R-MCP-1`, `R-MCP-2`, `R-ENT-12`, `R-ENT-15`, `R-PRM-1`, `R-ID-6`,
+//! `R-ID-7`, `R-NF-2`).
+//!
 //! The host is `McpHost<Backend>` over a `MemStore::demo()` (blueprint B-1), as
 //! `tools_search.rs` hosts it. The demo's workspace `Platform` holds `htui` and `agy`, `Graphics`
 //! holds `vulkan-tutorials`; a scope's reach is its project's recorded workspace, else every
@@ -12,9 +16,10 @@ use htui_agent::event::PermissionOptionKind;
 use htui_core::fixtures::ids;
 use htui_core::model::GraphSnapshot;
 use htui_core::model::{
-    Claim, Isolation, ItemId, NewItem, NewNote, NewRun, NewRunStep, NoteId, ProjectId, RunId,
-    RunMode, SnapshotGraph, SnapshotSettings, StepId, StepRole, Transport, WorkspaceId,
-    WorkspaceProject,
+    Claim, DocumentId, Isolation, ItemId, NewDocument, NewItem, NewNote, NewOwnerDocument,
+    NewRequirement, NewRequirementArea, NewRun, NewRunStep, NoteId, Priority, ProjectId,
+    RequirementAreaId, RequirementId, RunId, RunMode, SnapshotGraph, SnapshotSettings, StepId,
+    StepRole, Transport, WorkspaceId, WorkspaceProject,
 };
 use htui_core::prompt::render::{HostnameLine, stub_line};
 use htui_core::store::{MemStore, ReadStore, StepFence, WriteStore};
@@ -618,27 +623,35 @@ async fn bad_arguments_are_refused() {
     );
 }
 
-/// D11: both reads are offered to every session, last in the table, and pre-approved under `ask`.
+/// D11, M2 D1: the reads are offered to every session, last in the table, `transcript_read`
+/// only with an item, and every one is pre-approved under `ask`.
 #[tokio::test]
 async fn the_reads_are_listed_everywhere_and_pre_approved() {
     let store = MemStore::demo();
     let host = host(&store);
-    for scope in [fresh_chat_scope(), platform_step()] {
+    let reads = [
+        "item_query",
+        "item_read",
+        "document_read",
+        "requirement_query",
+        "requirement_read",
+    ];
+    for (scope, expected) in [
+        (fresh_chat_scope(), reads.to_vec()),
+        (platform_step(), [&reads[..], &["transcript_read"]].concat()),
+    ] {
         let (lease, mut client) = open(&host, scope).await;
         let names = client.tool_names().await.expect("tools/list");
-        assert_eq!(
-            names[names.len() - 2..],
-            ["item_query", "item_read"],
-            "{names:?}"
-        );
+        assert_eq!(names[names.len() - expected.len()..], expected, "{names:?}");
         assert_eq!(lease.tools, names, "the lease names what tools/list lists");
 
         let mut policy = PermissionPolicy::default();
         pre_approve(&mut policy, &lease);
-        for tool in ["mcp__htui__item_query", "mcp__htui__item_read"] {
+        for read in expected {
+            let tool = format!("mcp__htui__{read}");
             assert!(
                 policy.rules.iter().any(|rule| {
-                    rule.matcher.tool_name.as_deref() == Some(tool)
+                    rule.matcher.tool_name.as_deref() == Some(tool.as_str())
                         && rule.answer == PermissionOptionKind::AllowOnce
                 }),
                 "{tool}: {:?}",
@@ -646,4 +659,444 @@ async fn the_reads_are_listed_everywhere_and_pre_approved() {
             );
         }
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// MOD-112 M2: documents, requirements and step transcripts
+// ---------------------------------------------------------------------------------------------
+
+/// Writes an item document of `kind` on `item` by hand.
+async fn item_document(store: &MemStore, item: ItemId, kind: &str, body: String) {
+    store
+        .write_document(NewDocument {
+            id: DocumentId::new(),
+            item_id: item,
+            kind: kind.to_owned(),
+            title: format!("A {kind}"),
+            body,
+            produced_by_step_id: None,
+            created_by: ids::USER,
+            created_at: Utc::now(),
+        })
+        .await
+        .expect("an item document");
+}
+
+/// Writes `project`'s owner document of `kind` titled `title`.
+async fn owner_document(store: &MemStore, project: ProjectId, kind: &str, title: &str) {
+    store
+        .write_owner_document(NewOwnerDocument {
+            id: DocumentId::new(),
+            project_id: project,
+            kind: kind.to_owned(),
+            title: title.to_owned(),
+            body: format!("# {title}\n\nShip it.\n"),
+            created_by: ids::USER,
+            created_at: Utc::now(),
+        })
+        .await
+        .expect("an owner document");
+}
+
+/// Creates area `ORCH` in the scope row `@platform` and mints its `W-ORCH-1`.
+async fn mint_platform_requirement(store: &MemStore) {
+    let area = store
+        .create_requirement_area(NewRequirementArea {
+            id: RequirementAreaId::new(),
+            project_id: ids::PROJECT_SCOPE_PLATFORM,
+            code: "ORCH".to_owned(),
+            title: "Orchestration".to_owned(),
+            description: String::new(),
+            position: 0,
+        })
+        .await
+        .expect("the ORCH area");
+    let row = store
+        .mint_requirement(
+            area.id,
+            NewRequirement {
+                id: RequirementId::new(),
+                body: "The orchestrator runs every item through its graph.".to_owned(),
+                rationale: String::new(),
+                priority: Priority::Must,
+                created_by: ids::USER,
+                box_id: None,
+                refines_id: None,
+            },
+        )
+        .await
+        .expect("W-ORCH-1");
+    assert_eq!(row.key, "W-ORCH-1");
+}
+
+/// The keys of a `requirement_query` page.
+fn requirement_keys(page: &Value) -> Vec<&str> {
+    page["requirements"]
+        .as_array()
+        .expect("requirements")
+        .iter()
+        .map(|row| row["key"].as_str().expect("a key"))
+        .collect()
+}
+
+/// M2 D4-D6 (`R-ENT-12`): the session's item lists its kinds, a kind reads as its latest outline,
+/// a long section pages to its end by cursor, and a project's own document reads by its slug.
+#[tokio::test]
+async fn document_read_follows_a_document_link_and_pages_a_section() {
+    let store = MemStore::demo();
+    let host = host(&store);
+    let (_lease, mut client) = open(&host, platform_step()).await;
+
+    let kinds = ok(&call(&mut client, "document_read", json!({})).await);
+    assert_eq!(kinds["owner"], "FEAT-1");
+    let listed: Vec<(&str, i64)> = kinds["documents"]
+        .as_array()
+        .expect("documents")
+        .iter()
+        .map(|view| {
+            (
+                view["kind"].as_str().expect("a kind"),
+                view["latest_version"].as_i64().expect("a version"),
+            )
+        })
+        .collect();
+    assert_eq!(listed, [("plan", 2), ("prd", 1)]);
+
+    // A listed kind is followed by passing its `owner` and `kind` back, as a document link's.
+    let followed = json!({"owner": kinds["owner"], "kind": kinds["documents"][0]["kind"]});
+    let outline = ok(&call(&mut client, "document_read", followed).await);
+    assert_eq!(outline["owner"], "FEAT-1");
+    assert_eq!(outline["kind"], "plan");
+    assert_eq!(outline["version"], 2);
+    assert_eq!(outline["latest"], 2);
+    assert_eq!(outline["outline"][0]["id"], "plan-tui-scaffold-revised");
+    let first = ok(&call(
+        &mut client,
+        "document_read",
+        json!({"kind": "plan", "version": 1}),
+    )
+    .await);
+    assert_eq!(first["title"], "Plan: TUI scaffold");
+
+    let line = "A line of the long section, long enough to count.\n";
+    let long = line.repeat(40 * 1024 / line.len() + 1);
+    item_document(
+        &store,
+        ids::HTUI_FEAT_1,
+        "spec",
+        format!("# Spec\n\nIntro.\n\n## Long\n{long}"),
+    )
+    .await;
+    let outline = ok(&call(&mut client, "document_read", json!({"kind": "spec"})).await);
+    assert!(outline.get("body").is_none(), "a 40 KiB body is not inline");
+    let ids: Vec<&str> = outline["outline"]
+        .as_array()
+        .expect("an outline")
+        .iter()
+        .map(|entry| entry["id"].as_str().expect("an id"))
+        .collect();
+    assert_eq!(ids, ["spec", "long"]);
+    let mut text = String::new();
+    let mut args = json!({"kind": "spec", "section": "long"});
+    let mut pages = 0;
+    loop {
+        let page = ok(&call(&mut client, "document_read", args).await);
+        pages += 1;
+        assert_eq!(page["section"], "long");
+        assert_eq!(page["version"], 1);
+        text.push_str(page["text"].as_str().expect("a page's text"));
+        match page.get("next_cursor").and_then(Value::as_str) {
+            Some(cursor) => {
+                assert!(cursor.starts_with("s:1:"), "{cursor}");
+                args = json!({"kind": "spec", "cursor": cursor});
+            }
+            None => break,
+        }
+    }
+    assert!(pages >= 3, "{pages} pages of 16 KiB");
+    assert_eq!(
+        text,
+        format!("## Long\n{long}"),
+        "the pages join to the section"
+    );
+
+    owner_document(
+        &store,
+        ids::PROJECT_SCOPE_PLATFORM,
+        "goals",
+        "Platform goals",
+    )
+    .await;
+    let goals = ok(&call(
+        &mut client,
+        "document_read",
+        json!({"owner": "@platform", "kind": "goals"}),
+    )
+    .await);
+    assert_eq!(goals["owner"], "@platform");
+    assert_eq!(goals["body"], "# Platform goals\n\nShip it.\n");
+    assert_eq!(goals["author"], json!({"by": "person"}));
+}
+
+/// M2 D4: an owner outside the reach reads as a missing one; a fresh chat names an owner.
+#[tokio::test]
+async fn document_reads_stay_in_the_workspace() {
+    let store = MemStore::demo();
+    owner_document(&store, ids::PROJECT_VULKAN, "goals", "Vulkan goals").await;
+    let host = host(&store);
+    let (_step, mut step) = open(&host, platform_step()).await;
+    for owner in ["vulkan-tutorials:FEAT-1", "vulkan-tutorials", "NOPE-9"] {
+        assert_eq!(
+            refused(&call(&mut step, "document_read", json!({ "owner": owner })).await),
+            format!("out of scope: {owner} is not an item or project of this workspace"),
+            "`{owner}`"
+        );
+    }
+    assert_eq!(
+        refused(
+            &call(
+                &mut step,
+                "document_read",
+                json!({"owner": "vulkan-tutorials", "kind": "goals"})
+            )
+            .await
+        ),
+        "out of scope: vulkan-tutorials is not an item or project of this workspace"
+    );
+
+    let (_chat, mut chat) = open(&host, fresh_chat_scope()).await;
+    assert_eq!(
+        refused(&call(&mut chat, "document_read", json!({})).await),
+        "invalid arguments: name an owner"
+    );
+}
+
+/// M2 D7-D9 (`R-MCP-1`, `R-ENT-15`): an `agy` step of `Platform` finds `htui`'s requirement by a
+/// body word, reads the scope row's bare `W-` key, and `R-ENT-1` carries its `addresses`
+/// (suspect) and `amends` citations.
+#[tokio::test]
+async fn requirements_read_across_the_workspace_with_every_citation_kind() {
+    let store = MemStore::demo();
+    mint_platform_requirement(&store).await;
+    let host = host(&store);
+    let agy = step_scope(
+        ids::PROJECT_AGY,
+        Some(ids::WORKSPACE_PLATFORM),
+        ids::AGY_FEAT_1,
+    );
+    let (_agy, mut agy) = open(&host, agy).await;
+
+    let page = ok(&call(&mut agy, "requirement_query", json!({"text": "postgres"})).await);
+    assert_eq!(requirement_keys(&page), ["htui:R-STO-1"], "{page}");
+    assert_eq!(page["total"], 1);
+    let row = &page["requirements"][0];
+    assert_eq!(row["project"], "htui");
+    assert_eq!(row["state"], "active");
+
+    let orch = ok(&call(&mut agy, "requirement_read", json!({"key": "W-ORCH-1"})).await);
+    assert_eq!(orch["key"], "@platform:W-ORCH-1");
+    assert_eq!(
+        orch["body"],
+        "The orchestrator runs every item through its graph."
+    );
+
+    let (_htui, mut htui) = open(&host, platform_step()).await;
+    let ent_1 = ok(&call(&mut htui, "requirement_read", json!({"key": "R-ENT-1"})).await);
+    assert_eq!(ent_1["key"], "R-ENT-1");
+    let citations = ent_1["citations"].as_array().expect("citations");
+    let addresses = citations
+        .iter()
+        .find(|citation| citation["kind"] == "addresses")
+        .expect("an addresses citation");
+    assert_eq!(addresses["suspect"], true, "{addresses}");
+    assert!(
+        citations
+            .iter()
+            .any(|citation| citation["kind"] == "amends"),
+        "{citations:?}"
+    );
+    assert_eq!(ent_1["citations_total"], citations.len());
+
+    let all = ok(&call(&mut htui, "requirement_query", json!({"limit": 50})).await);
+    assert_eq!(
+        requirement_keys(&all),
+        ["R-ENT-1", "R-ENT-2", "R-STO-1", "@platform:W-ORCH-1"]
+    );
+}
+
+/// M2 D8 (`R-MCP-2`, `R-NF-2`): with no concept index the requirement text filter still finds a
+/// requirement by a body word.
+#[tokio::test]
+async fn requirement_text_filter_works_without_a_concept_index() {
+    let store = MemStore::demo();
+    let host = host(&store);
+    let (_lease, mut client) = open(&host, fresh_chat_scope()).await;
+
+    let names = client.tool_names().await.expect("tools/list");
+    assert!(
+        !names.iter().any(|name| name == "search_concepts"),
+        "{names:?}"
+    );
+    let page = ok(&call(
+        &mut client,
+        "requirement_query",
+        json!({"text": "  POSTGRES "}),
+    )
+    .await);
+    assert_eq!(requirement_keys(&page), ["R-STO-1"], "{page}");
+    let by_key = ok(&call(&mut client, "requirement_query", json!({"text": "r-sto"})).await);
+    assert_eq!(requirement_keys(&by_key), ["R-STO-1"], "{by_key}");
+}
+
+/// M2 D10 (`R-PRM-1`, `R-ID-6`): a step of the session's item reads its transcript tail; a step
+/// of another item is out of scope; a fresh chat is not offered the tool.
+#[tokio::test]
+async fn a_transcript_tail_is_offered_only_with_an_item_and_only_for_its_steps() {
+    let store = MemStore::demo();
+    let host = host(&store);
+    let step = ids::STEP_PLAN.to_string();
+
+    let (_feat, mut feat) = open(&host, platform_step()).await;
+    let tail = ok(&call(&mut feat, "transcript_read", json!({ "step": step })).await);
+    assert_eq!(tail["step"], step);
+    assert_eq!(tail["phase"], "plan");
+    let events: Vec<(&str, &str)> = tail["events"]
+        .as_array()
+        .expect("events")
+        .iter()
+        .map(|event| {
+            (
+                event["kind"].as_str().expect("a kind"),
+                event["role"].as_str().expect("a role"),
+            )
+        })
+        .collect();
+    assert_eq!(
+        events,
+        [
+            ("prompt", "htui"),
+            ("assistant_text", "agent"),
+            ("plan", "agent"),
+        ]
+    );
+    assert!(tail.get("next_cursor").is_none(), "{tail}");
+
+    let fix = step_scope(
+        ids::PROJECT_HTUI,
+        Some(ids::WORKSPACE_PLATFORM),
+        ids::HTUI_FIX_1,
+    );
+    let (_fix, mut fix) = open(&host, fix).await;
+    assert_eq!(
+        refused(&call(&mut fix, "transcript_read", json!({ "step": step })).await),
+        format!("out of scope: step {step} is not a step of this item")
+    );
+
+    let (_chat, mut chat) = open(&host, fresh_chat_scope()).await;
+    let names = chat.tool_names().await.expect("tools/list");
+    assert!(
+        !names.iter().any(|name| name == "transcript_read"),
+        "{names:?}"
+    );
+    assert_eq!(
+        refused(&call(&mut chat, "transcript_read", json!({ "step": step })).await),
+        "unknown tool: transcript_read"
+    );
+}
+
+/// M2 D11 (`R-ID-7`): a credential in a document section is withheld by rule; the read answers.
+#[tokio::test]
+async fn a_credential_in_a_document_section_is_withheld_not_refused() {
+    let store = MemStore::demo();
+    let credential = "sk-ant-api03-aaaaaaaaaaaaaaaaaaaaaaaa";
+    item_document(
+        &store,
+        ids::HTUI_FEAT_1,
+        "notes",
+        format!("# Notes\n\nthe key is {credential}\n"),
+    )
+    .await;
+    let host = host(&store);
+    let (_lease, mut client) = open(&host, platform_step()).await;
+
+    let result = call(
+        &mut client,
+        "document_read",
+        json!({"kind": "notes", "section": "notes"}),
+    )
+    .await;
+    assert!(!result.text.contains(credential), "{}", result.text);
+    let page = ok(&result);
+    assert_eq!(
+        page["text"],
+        "[withheld: it matched credential rule anthropic_api_key]"
+    );
+    assert_eq!(page["section"], "notes", "the rest of the read stands");
+}
+
+/// M2 D4, D8, D10: arguments the M2 reads cannot take are `invalid arguments`.
+#[tokio::test]
+async fn the_m2_reads_refuse_bad_arguments() {
+    let store = MemStore::demo();
+    let host = host(&store);
+    let (_step, mut step) = open(&host, platform_step()).await;
+
+    for tool in [
+        "document_read",
+        "requirement_query",
+        "requirement_read",
+        "transcript_read",
+    ] {
+        let unknown = call(&mut step, tool, json!({"run_id": "r-1"})).await;
+        assert!(
+            refused(&unknown).starts_with("invalid arguments: unknown field `run_id`"),
+            "{tool}: {}",
+            unknown.text
+        );
+    }
+    assert_eq!(
+        refused(
+            &call(
+                &mut step,
+                "document_read",
+                json!({"kind": "plan", "version": 0})
+            )
+            .await
+        ),
+        "invalid arguments: FEAT-1's plan has versions 1 to 2"
+    );
+    assert_eq!(
+        refused(&call(&mut step, "document_read", json!({"kind": "spec"})).await),
+        "invalid arguments: FEAT-1 has no spec document; its kinds: plan, prd"
+    );
+    assert_eq!(
+        refused(&call(&mut step, "requirement_query", json!({"text": "  "})).await),
+        "invalid arguments: text is empty"
+    );
+    for limit in [0, 51, 300] {
+        assert_eq!(
+            refused(&call(&mut step, "requirement_query", json!({ "limit": limit })).await),
+            "invalid arguments: limit is 1 to 50",
+            "{limit}"
+        );
+    }
+    assert!(
+        refused(&call(&mut step, "requirement_read", json!({})).await)
+            .starts_with("invalid arguments: missing field `key`")
+    );
+    assert_eq!(
+        refused(&call(&mut step, "transcript_read", json!({"step": "nope"})).await),
+        "invalid arguments: step is not a step id"
+    );
+    assert_eq!(
+        refused(
+            &call(
+                &mut step,
+                "transcript_read",
+                json!({"step": ids::STEP_PLAN.to_string(), "cursor": "q:1"})
+            )
+            .await
+        ),
+        "invalid arguments: unknown cursor"
+    );
 }

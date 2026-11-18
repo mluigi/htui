@@ -543,7 +543,15 @@ async fn a_fresh_chat_scope_sees_box_profile_and_search_concepts() {
     let names = client.tool_names().await.expect("tools/list");
     assert_eq!(
         names,
-        ["box_profile", "search_concepts", "item_query", "item_read"]
+        [
+            "box_profile",
+            "search_concepts",
+            "item_query",
+            "item_read",
+            "document_read",
+            "requirement_query",
+            "requirement_read",
+        ]
     );
 
     let listed = client

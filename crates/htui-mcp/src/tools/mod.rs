@@ -1,5 +1,7 @@
-//! The tool table (MOD-11 blueprint §2.10): fifteen tools, fixed here once (MOD-127 M3 D11
-//! adds `toolbox_add`; MOD-112 M1 D11 appends the workspace reads `item_query` and `item_read`).
+//! The tool table (MOD-11 blueprint §2.10): nineteen tools, fixed here once (MOD-127 M3 D11
+//! adds `toolbox_add`; MOD-112 M1 D11 appends the workspace reads `item_query` and `item_read`;
+//! MOD-112 M2 appends `document_read`, `requirement_query`, `requirement_read` and
+//! `transcript_read`).
 //!
 //! [`ALL`]'s order is `tools/list`'s order and a pin. Each file exports a [`ToolDef`] named `DEF`
 //! and an `async fn call`; a tool's owning task replaces both in its own file and never edits this
@@ -21,14 +23,18 @@ mod command;
 mod command_async;
 mod command_log;
 mod document;
+mod document_read;
 mod item_query;
 mod item_read;
 mod link;
 mod note;
 mod permission;
+mod requirement_query;
+mod requirement_read;
 mod search;
 mod status;
 mod toolbox;
+mod transcript_read;
 
 /// One tool: its name, its one-sentence description, its argument schema and when it is offered.
 pub(crate) struct ToolDef {
@@ -50,7 +56,7 @@ pub(crate) struct HostCaps {
 }
 
 /// Table order is `tools/list` order and a pin.
-pub(crate) const ALL: [&ToolDef; 15] = [
+pub(crate) const ALL: [&ToolDef; 19] = [
     &box_profile::DEF,
     &document::DEF,
     &note::DEF,
@@ -66,6 +72,10 @@ pub(crate) const ALL: [&ToolDef; 15] = [
     &toolbox::DEF,
     &item_query::DEF,
     &item_read::DEF,
+    &document_read::DEF,
+    &requirement_query::DEF,
+    &requirement_read::DEF,
+    &transcript_read::DEF,
 ];
 
 /// What a call sees: its session (scope, store, fence), the host it reads through, and the
@@ -109,6 +119,11 @@ pub(crate) async fn dispatch<H: htui_core::store::WorkerHost>(
         // MOD-112 D15: boxed, as `item_read` awaits several store reads.
         "item_query" => Box::pin(item_query::call(ctx, args)).await,
         "item_read" => Box::pin(item_read::call(ctx, args)).await,
+        // MOD-112 M2 D11: boxed as M1's reads are.
+        "document_read" => Box::pin(document_read::call(ctx, args)).await,
+        "requirement_query" => Box::pin(requirement_query::call(ctx, args)).await,
+        "requirement_read" => Box::pin(requirement_read::call(ctx, args)).await,
+        "transcript_read" => Box::pin(transcript_read::call(ctx, args)).await,
         other => Err(ToolError(format!("unknown tool: {other}"))),
     }
 }
@@ -217,6 +232,10 @@ mod tests {
                 "toolbox_add",
                 "item_query",
                 "item_read",
+                "document_read",
+                "requirement_query",
+                "requirement_read",
+                "transcript_read",
             ]
         );
     }

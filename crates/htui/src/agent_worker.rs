@@ -10426,7 +10426,7 @@ pub(crate) mod tests {
         /// OQ-8, as far as T6 can pin it: a fresh chat has no item, so it sees `box_profile`
         /// alone (T7 adds `search_concepts`) — plus, because the fake row is `cli`, MOD-11 D18's
         /// `permission_prompt`, which the CLI hides from the model and `run_turn` answers, and
-        /// MOD-112's workspace reads, offered to every session.
+        /// MOD-112's workspace reads offered to every session (`transcript_read` needs an item).
         #[tokio::test]
         async fn a_fresh_chat_sees_box_profile_only() {
             let (_store, backend, runtime, agent_id, slot) =
@@ -10444,7 +10444,10 @@ pub(crate) mod tests {
                     "box_profile",
                     "permission_prompt",
                     "item_query",
-                    "item_read"
+                    "item_read",
+                    "document_read",
+                    "requirement_query",
+                    "requirement_read",
                 ]
             );
             assert!(
@@ -10602,7 +10605,8 @@ pub(crate) mod tests {
 
         /// MOD-11 R1 M2: a chat's policy pre-approves every htui tool its scope advertises —
         /// after the agent's own rules — except `permission_prompt` (and `command_run`, which no
-        /// chat is offered); a fresh chat's is `box_profile` and MOD-112's two reads.
+        /// chat is offered); a fresh chat's is `box_profile` and MOD-112's five item-less reads, a
+        /// promoted chat's adds the item's tools and `transcript_read`.
         #[tokio::test]
         async fn a_chat_pre_approves_the_htui_tools_it_is_offered() {
             let allowed = |spec: &htui_agent::driver::SessionSpec| -> Vec<String> {
@@ -10630,6 +10634,9 @@ pub(crate) mod tests {
                     "mcp__htui__box_profile",
                     "mcp__htui__item_query",
                     "mcp__htui__item_read",
+                    "mcp__htui__document_read",
+                    "mcp__htui__requirement_query",
+                    "mcp__htui__requirement_read",
                 ]
             );
             end(&mut runtime, &backend, &mut fresh).await;
@@ -10652,6 +10659,10 @@ pub(crate) mod tests {
                     "mcp__htui__item_link",
                     "mcp__htui__item_query",
                     "mcp__htui__item_read",
+                    "mcp__htui__document_read",
+                    "mcp__htui__requirement_query",
+                    "mcp__htui__requirement_read",
+                    "mcp__htui__transcript_read",
                 ]
             );
             end(&mut runtime, &backend, &mut attached).await;
