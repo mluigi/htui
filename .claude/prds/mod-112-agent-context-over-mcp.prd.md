@@ -117,7 +117,7 @@ Decided upstream, not asked again:
 
 ## Delivery Milestones
 
-<!-- Status: pending | complete | complete -->
+<!-- Status: pending | in-progress | complete -->
 
 | # | Milestone | Outcome | Status | Plan |
 |---|---|---|---|---|
