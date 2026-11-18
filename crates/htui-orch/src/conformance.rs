@@ -1244,6 +1244,16 @@ pub const CASES: &[&str] = &[
     "a_crash_during_revalidation_interrupts_it_and_finishes_the_run",
     "an_amend_over_an_entry_a_person_moved_is_skipped",
     "a_declined_entry_is_not_offered_at_the_next_run_end",
+    // MOD-166 M2 R1b: a pin moves only to a head whose whole diff the model saw and where every
+    // pinned path still exists (E1, E6); an amend is compare-and-set on the version read at the
+    // row's start (E2); an entry left unanswered or too large is declined with a note (E3).
+    "a_reconfirm_keeps_the_pin_unless_the_model_saw_its_whole_diff",
+    "a_pin_diff_the_pack_cut_keeps_the_pin",
+    "a_pinned_path_gone_at_the_head_keeps_the_pin_and_a_whole_diff_moves_it",
+    "an_amend_over_an_entry_a_person_retired_is_not_recreated",
+    "an_amend_over_an_entry_another_run_reconfirmed_does_not_supersede_it",
+    "an_entry_the_turn_left_unanswered_is_declined_and_not_offered_again",
+    "an_entry_too_large_to_revalidate_is_declined_and_the_others_judged",
 ];
 
 /// Run one case by name.
@@ -1725,6 +1735,27 @@ fn revalidate_case<'a, H: CaseHarness>(
         }
         "a_declined_entry_is_not_offered_at_the_next_run_end" => {
             Box::pin(a_declined_entry_is_not_offered_at_the_next_run_end(harness))
+        }
+        "a_reconfirm_keeps_the_pin_unless_the_model_saw_its_whole_diff" => {
+            Box::pin(a_reconfirm_keeps_the_pin_unless_the_model_saw_its_whole_diff(harness))
+        }
+        "a_pin_diff_the_pack_cut_keeps_the_pin" => {
+            Box::pin(a_pin_diff_the_pack_cut_keeps_the_pin(harness))
+        }
+        "a_pinned_path_gone_at_the_head_keeps_the_pin_and_a_whole_diff_moves_it" => Box::pin(
+            a_pinned_path_gone_at_the_head_keeps_the_pin_and_a_whole_diff_moves_it(harness),
+        ),
+        "an_amend_over_an_entry_a_person_retired_is_not_recreated" => Box::pin(
+            an_amend_over_an_entry_a_person_retired_is_not_recreated(harness),
+        ),
+        "an_amend_over_an_entry_another_run_reconfirmed_does_not_supersede_it" => {
+            Box::pin(an_amend_over_an_entry_another_run_reconfirmed_does_not_supersede_it(harness))
+        }
+        "an_entry_the_turn_left_unanswered_is_declined_and_not_offered_again" => {
+            Box::pin(an_entry_the_turn_left_unanswered_is_declined_and_not_offered_again(harness))
+        }
+        "an_entry_too_large_to_revalidate_is_declined_and_the_others_judged" => {
+            Box::pin(an_entry_too_large_to_revalidate_is_declined_and_the_others_judged(harness))
         }
         _ => return None,
     })
@@ -10511,11 +10542,17 @@ async fn clean_feat_3_with_a_light_model<O: Orchestrate>(orch: &O) {
 
 /// The pin view the isolator answers, whatever it is asked.
 fn script_pin_view<O: Orchestrate>(orch: &O) {
+    script_pin_view_of(orch, REVALIDATE_DIFF, false);
+}
+
+/// The pin view the isolator answers, whatever it is asked: `diff` at [`REVALIDATE_HEAD`], cut at
+/// its source when `truncated`.
+fn script_pin_view_of<O: Orchestrate>(orch: &O, diff: &str, truncated: bool) {
     orch.isolator()
         .script_pin_view(Some(crate::isolate::PinView {
             head: REVALIDATE_HEAD.to_owned(),
-            diff: REVALIDATE_DIFF.to_owned(),
-            truncated: false,
+            diff: diff.to_owned(),
+            truncated,
         }));
 }
 
@@ -10631,13 +10668,16 @@ async fn a_pin_suspect_entry_is_reconfirmed_and_a_run_entry_retired<H: CaseHarne
     );
     assert_eq!(
         revalidate_notes(&orch, ids::HTUI_FEAT_3).await,
-        ["memory re-validation: confirmed 1, amended 0, retired 1, left suspect 0, dropped 0"]
+        [
+            "memory re-validation: confirmed 1, amended 0, retired 1, left suspect 0, skipped 0, dropped 0"
+        ]
     );
 }
 
 /// MOD-166 M2 D5: a requirement-suspect entry the model amends is superseded by a new run entry
-/// that cites the `revalidate` row, is pinned at the head with the old paths that still exist
-/// there, and keeps its requirement stamp though the run's item does not cite it (A2).
+/// that cites the `revalidate` row, keeps the old pin as it was (the model saw no diff, and a path
+/// is gone at the head: R1b E1, E6), and keeps its requirement stamp though the run's item does
+/// not cite it (A2).
 async fn a_requirement_suspect_entry_is_amended_and_the_old_one_superseded<H: CaseHarness>(
     harness: &H,
 ) {
@@ -10734,19 +10774,24 @@ async fn a_requirement_suspect_entry_is_amended_and_the_old_one_superseded<H: Ca
         }],
         "the old stamp is carried, at the current version"
     );
-    let pin = new.freshness.pin.expect("a path survives at the head");
+    let pin = new.freshness.pin.expect("the old pin is kept");
     assert_eq!(
         (pin.repo_id, pin.commit.as_str(), pin.paths),
         (
             Some(repo),
-            REVALIDATE_HEAD,
-            vec!["crates/htui-store/.sqlx".to_owned()]
+            REVALIDATE_PINNED,
+            vec![
+                "crates/htui-store/.sqlx".to_owned(),
+                "src/gone.rs".to_owned()
+            ]
         ),
-        "the head, and the old paths that still exist there"
+        "the old pin as it was: the pin may not move"
     );
     assert_eq!(
         revalidate_notes(&orch, ids::HTUI_FEAT_3).await,
-        ["memory re-validation: confirmed 0, amended 1, retired 0, left suspect 0, dropped 0"]
+        [
+            "memory re-validation: confirmed 0, amended 1, retired 0, left suspect 0, skipped 0, dropped 0"
+        ]
     );
 }
 
@@ -10798,7 +10843,9 @@ async fn a_persons_suspect_entry_answered_retire_stays_suspect_with_the_note<H: 
     );
     assert_eq!(
         revalidate_notes(&orch, ids::HTUI_FEAT_3).await,
-        ["memory re-validation: confirmed 0, amended 0, retired 0, left suspect 1, dropped 0"]
+        [
+            "memory re-validation: confirmed 0, amended 0, retired 0, left suspect 1, skipped 0, dropped 0"
+        ]
     );
 }
 
@@ -10872,7 +10919,9 @@ async fn a_trusted_run_entry_answered_retire_or_amend_stays_suspect<H: CaseHarne
     }
     assert_eq!(
         revalidate_notes(&orch, ids::HTUI_FEAT_3).await,
-        ["memory re-validation: confirmed 0, amended 0, retired 0, left suspect 2, dropped 0"]
+        [
+            "memory re-validation: confirmed 0, amended 0, retired 0, left suspect 2, skipped 0, dropped 0"
+        ]
     );
 }
 
@@ -11200,7 +11249,9 @@ async fn an_amend_over_an_entry_a_person_moved_is_skipped<H: CaseHarness>(harnes
     );
     assert_eq!(
         revalidate_notes(&orch, ids::HTUI_FEAT_3).await,
-        ["memory re-validation: confirmed 0, amended 0, retired 0, left suspect 1, dropped 0"]
+        [
+            "memory re-validation: confirmed 0, amended 0, retired 0, left suspect 0, skipped 1, dropped 0"
+        ]
     );
 }
 
@@ -11234,6 +11285,598 @@ async fn a_declined_entry_is_not_offered_at_the_next_run_end<H: CaseHarness>(har
     assert!(revalidate_rows(&steps).is_empty(), "{steps:?}");
     assert_eq!(entry_now(&orch, person.id).await, declined);
     assert_eq!(revalidate_notes(&orch, ids::HTUI_FEAT_3).await.len(), 1);
+}
+
+/// The pin entry `id` has now: its commit and paths.
+async fn pin_now<O: Orchestrate>(orch: &O, id: MemoryEntryId) -> (String, Vec<String>) {
+    let pin = entry_now(orch, id)
+        .await
+        .freshness
+        .pin
+        .expect("the entry is pinned");
+    (pin.commit, pin.paths)
+}
+
+/// A seeded pin as it was written: [`REVALIDATE_PINNED`] and `paths`.
+fn seeded_pin(paths: &[&str]) -> (String, Vec<String>) {
+    (
+        REVALIDATE_PINNED.to_owned(),
+        paths.iter().map(|path| (*path).to_owned()).collect(),
+    )
+}
+
+/// MOD-166 M2 R1b (E1, D8): a re-confirm moves a pin only to a head whose whole diff the model
+/// saw. A usage-suspect pinned entry is shown no diff, and a pin-suspect one's diff was cut at its
+/// source: both are re-confirmed and keep their pin's commit.
+async fn a_reconfirm_keeps_the_pin_unless_the_model_saw_its_whole_diff<H: CaseHarness>(
+    harness: &H,
+) {
+    let orch = harness.fresh();
+    let repo = primary_repo(&orch).await;
+    let seeded = seed_entries(
+        &orch,
+        &[
+            Seed {
+                subject: "Retry count",
+                pin: Some((repo, &["src/retry.rs"])),
+                keys: &[],
+            },
+            Seed {
+                subject: "Retry flake",
+                pin: Some((repo, &["src/retry.rs"])),
+                keys: &[],
+            },
+        ],
+    )
+    .await;
+    let usage = flag_suspect(&orch, &seeded[0], htui_core::model::SuspectReason::Usage, 0).await;
+    let cut = flag_suspect(&orch, &seeded[1], htui_core::model::SuspectReason::Pin, 1).await;
+    clean_feat_3_with_a_light_model(&orch).await;
+    script_pin_view_of(&orch, REVALIDATE_DIFF, true);
+    script_revalidate(
+        &orch,
+        &serde_json::json!([
+            { "entry": "E1", "action": "reconfirm", "reason": "The flake is still there." },
+            { "entry": "E2", "action": "reconfirm", "reason": "The constant still gates retries." },
+        ]),
+    );
+    let (_, rest) = start(&orch, ids::HTUI_FEAT_3).await;
+    assert_eq!(rest.run, RunStatus::Done);
+
+    for entry in [&usage, &cut] {
+        assert_eq!(
+            entry_now(&orch, entry.id).await.state,
+            htui_core::model::MemoryState::Active,
+            "re-confirmed"
+        );
+        assert_eq!(
+            pin_now(&orch, entry.id).await,
+            seeded_pin(&["src/retry.rs"]),
+            "{:?} keeps its pin: no whole diff was shown",
+            entry.freshness.suspect
+        );
+    }
+    assert_eq!(
+        revalidate_notes(&orch, ids::HTUI_FEAT_3).await,
+        [
+            "memory re-validation: confirmed 2, amended 0, retired 0, left suspect 0, skipped 0, dropped 0"
+        ]
+    );
+}
+
+/// MOD-166 M2 R1b (E1): a pin-suspect entry whose diff the pack cut to meet its token cap is
+/// re-confirmed and keeps its pin: the model never saw the diff's tail.
+async fn a_pin_diff_the_pack_cut_keeps_the_pin<H: CaseHarness>(harness: &H) {
+    let orch = harness.fresh();
+    let repo = primary_repo(&orch).await;
+    let seeded = seed_entries(
+        &orch,
+        &[Seed {
+            subject: "Retry count",
+            pin: Some((repo, &["src/retry.rs"])),
+            keys: &[],
+        }],
+    )
+    .await;
+    let suspect = flag_suspect(&orch, &seeded[0], htui_core::model::SuspectReason::Pin, 0).await;
+    clean_feat_3_with_a_light_model(&orch).await;
+    let long = format!(
+        "{REVALIDATE_DIFF}\n{}",
+        "+let filler_line = 1;\n".repeat(2_000)
+    );
+    script_pin_view_of(&orch, &long, false);
+    script_revalidate(
+        &orch,
+        &serde_json::json!([
+            { "entry": "E1", "action": "reconfirm", "reason": "The constant still gates retries." },
+        ]),
+    );
+    let (run, rest) = start(&orch, ids::HTUI_FEAT_3).await;
+    assert_eq!(rest.run, RunStatus::Done);
+    let prompt = prompt_text(&orch, revalidate_row(&steps_of(&orch, run).await).id).await;
+    assert!(
+        prompt.contains("characters of the diff cut"),
+        "the pack cut the diff:\n{prompt}"
+    );
+
+    let now = entry_now(&orch, suspect.id).await;
+    assert_eq!(now.state, htui_core::model::MemoryState::Active);
+    assert_eq!(
+        pin_now(&orch, suspect.id).await,
+        seeded_pin(&["src/retry.rs"]),
+        "the pin stays where it was"
+    );
+}
+
+/// MOD-166 M2 R1b (E1, E6): a pin-suspect entry whose whole diff was shown keeps its pin when a
+/// pinned path is gone at the head; one whose every path is still there moves, and its amend is
+/// pinned at the head with all of them.
+async fn a_pinned_path_gone_at_the_head_keeps_the_pin_and_a_whole_diff_moves_it<H: CaseHarness>(
+    harness: &H,
+) {
+    let orch = harness.fresh();
+    let repo = primary_repo(&orch).await;
+    let seeded = seed_entries(
+        &orch,
+        &[
+            Seed {
+                subject: "Retry count",
+                pin: Some((repo, &["src/retry.rs", "src/gone.rs"])),
+                keys: &[],
+            },
+            Seed {
+                subject: "Retry flake",
+                pin: Some((repo, &["src/retry.rs"])),
+                keys: &[],
+            },
+        ],
+    )
+    .await;
+    let gone = flag_suspect(&orch, &seeded[0], htui_core::model::SuspectReason::Pin, 0).await;
+    let whole = flag_suspect(&orch, &seeded[1], htui_core::model::SuspectReason::Pin, 1).await;
+    clean_feat_3_with_a_light_model(&orch).await;
+    script_pin_view(&orch);
+    orch.isolator().missing_paths(["src/gone.rs"]);
+    script_revalidate(
+        &orch,
+        &serde_json::json!([
+            { "entry": "E1", "action": "reconfirm", "reason": "The constant still gates retries." },
+            {
+                "entry": "E2",
+                "action": "amend",
+                "reason": "The count changed.",
+                "body": "Retries are capped at five.",
+                "evidence": [{ "block": "E2", "quote": REVALIDATE_QUOTE }],
+            },
+        ]),
+    );
+    let (_, rest) = start(&orch, ids::HTUI_FEAT_3).await;
+    assert_eq!(rest.run, RunStatus::Done);
+
+    assert!(
+        orch.isolator().paths_at_requests().contains(&(
+            repo,
+            REVALIDATE_HEAD.to_owned(),
+            vec!["src/retry.rs".to_owned(), "src/gone.rs".to_owned()]
+        )),
+        "the pinned paths are looked up at the head: {:?}",
+        orch.isolator().paths_at_requests()
+    );
+    assert_eq!(
+        entry_now(&orch, gone.id).await.state,
+        htui_core::model::MemoryState::Active
+    );
+    assert_eq!(
+        pin_now(&orch, gone.id).await,
+        seeded_pin(&["src/retry.rs", "src/gone.rs"]),
+        "a path gone at the head keeps the pin"
+    );
+    let old = entry_now(&orch, whole.id).await;
+    assert_eq!(old.state, htui_core::model::MemoryState::Superseded);
+    let new = old
+        .superseded_by
+        .expect("the old entry names its successor");
+    assert_eq!(
+        pin_now(&orch, new).await,
+        (REVALIDATE_HEAD.to_owned(), vec!["src/retry.rs".to_owned()]),
+        "a whole diff and every path at the head: the amend is pinned at the head"
+    );
+    assert_eq!(
+        revalidate_notes(&orch, ids::HTUI_FEAT_3).await,
+        [
+            "memory re-validation: confirmed 1, amended 1, retired 0, left suspect 0, skipped 0, dropped 0"
+        ]
+    );
+}
+
+/// MOD-166 M2 R1b (E2): an amend is compare-and-set on the version read at the row's start. A
+/// person who retires the entry during the turn wins: the amend writes nothing, so the entry is
+/// not re-created, and the answer counts as skipped.
+async fn an_amend_over_an_entry_a_person_retired_is_not_recreated<H: CaseHarness>(harness: &H) {
+    let orch = harness.fresh();
+    let seeded = seed_entries(
+        &orch,
+        &[Seed {
+            subject: "Linker",
+            pin: None,
+            keys: &[],
+        }],
+    )
+    .await;
+    let suspect = flag_suspect(&orch, &seeded[0], htui_core::model::SuspectReason::Usage, 0).await;
+    clean_feat_3_with_a_light_model(&orch).await;
+    script_revalidate(
+        &orch,
+        &serde_json::json!([{
+            "entry": "E1",
+            "action": "amend",
+            "reason": "Changed.",
+            "body": "A body the model wrote from a stale read.",
+            "evidence": [{ "block": "E1", "quote": REVALIDATE_QUOTE }],
+        }]),
+    );
+    let hold = orch.hold_sessions(&[(htui_core::model::REVALIDATE_KEY, 1)]);
+    let before = htui_memory(&orch).await.len();
+    let meddle = async {
+        within(hold.live(1), "the re-validation session held").await;
+        let retired = orch
+            .store()
+            .retire_memory_entry(suspect.id, suspect.version, ids::USER, None)
+            .await
+            .expect("a person retires");
+        assert!(matches!(retired, MemoryUpdate::Updated(_)), "{retired:?}");
+        hold.release();
+    };
+    let ((run, rest), ()) = within(
+        async { tokio::join!(start(&orch, ids::HTUI_FEAT_3), meddle) },
+        "the end",
+    )
+    .await;
+    assert_eq!(rest.run, RunStatus::Done);
+    assert_eq!(
+        revalidate_row(&steps_of(&orch, run).await).status,
+        StepStatus::Done
+    );
+    assert_eq!(
+        htui_memory(&orch).await.len(),
+        before,
+        "nothing was written: the subject is not re-created"
+    );
+    let now = entry_now(&orch, suspect.id).await;
+    assert_eq!(
+        (now.state, now.version, now.superseded_by),
+        (
+            htui_core::model::MemoryState::Retired,
+            suspect.version + 1,
+            None
+        ),
+        "the person's retire stands"
+    );
+    assert_eq!(
+        revalidate_notes(&orch, ids::HTUI_FEAT_3).await,
+        [
+            "memory re-validation: confirmed 0, amended 0, retired 0, left suspect 0, skipped 1, dropped 0"
+        ]
+    );
+}
+
+/// Another run of `HTUI`'s, claimed, with a `revalidate` row: a writer that is not the run under
+/// test. Its lease owner and the row.
+async fn another_runs_revalidate_row<O: Orchestrate>(orch: &O) -> (Uuid, StepId) {
+    let store = orch.store();
+    let snapshot = store
+        .run(ids::RUN_1)
+        .await
+        .expect("MemStore never fails a read")
+        .and_then(|run| run.graph_snapshot)
+        .expect("RUN_1 carries a snapshot");
+    let run = store
+        .create_run(htui_core::model::NewRun {
+            id: RunId::new(),
+            project_id: ids::PROJECT_HTUI,
+            item_id: ids::HTUI_ANA_2,
+            mode: RunMode::Manual,
+            target_box_id: ids::BOX,
+            executing_box_id: None,
+            started_by: ids::USER,
+            graph_snapshot: serde_json::from_value(snapshot).expect("RUN_1's snapshot decodes"),
+            repo_scope: Vec::new(),
+            queued_at: chrono::Utc::now(),
+            batch_id: None,
+            workspace_id: None,
+            target: None,
+        })
+        .await
+        .expect("the other run is created")
+        .id;
+    let owner = Uuid::now_v7();
+    assert_eq!(
+        store
+            .claim_run(
+                run,
+                ids::BOX,
+                owner,
+                chrono::Utc::now(),
+                TimeDelta::minutes(5)
+            )
+            .await
+            .expect("the claim answers"),
+        Claim::Admitted
+    );
+    let row = store
+        .create_step(htui_core::model::NewRunStep {
+            id: StepId::new(),
+            run_id: run,
+            position: htui_core::model::REVALIDATE_POSITION,
+            attempt: 1,
+            fanout_index: 0,
+            phase_name: htui_core::model::REVALIDATE_KEY.to_owned(),
+            agent_id: None,
+            model: Some("light".to_owned()),
+            role: StepRole::Stage,
+            parent_step_id: None,
+            node_key: Some(htui_core::model::REVALIDATE_KEY.to_owned()),
+        })
+        .await
+        .expect("the other run's revalidate step is created")
+        .id;
+    (owner, row)
+}
+
+/// MOD-166 M2 R1b (E2): another run's re-validation that re-confirms the entry during the turn
+/// wins: this run's amend does not supersede it, writes nothing and counts as skipped.
+async fn an_amend_over_an_entry_another_run_reconfirmed_does_not_supersede_it<H: CaseHarness>(
+    harness: &H,
+) {
+    let orch = harness.fresh();
+    let seeded = seed_entries(
+        &orch,
+        &[Seed {
+            subject: "Linker",
+            pin: None,
+            keys: &[],
+        }],
+    )
+    .await;
+    let suspect = flag_suspect(&orch, &seeded[0], htui_core::model::SuspectReason::Usage, 0).await;
+    clean_feat_3_with_a_light_model(&orch).await;
+    script_revalidate(
+        &orch,
+        &serde_json::json!([{
+            "entry": "E1",
+            "action": "amend",
+            "reason": "Changed.",
+            "body": "A body the model wrote from a stale read.",
+            "evidence": [{ "block": "E1", "quote": REVALIDATE_QUOTE }],
+        }]),
+    );
+    let (owner, other) = another_runs_revalidate_row(&orch).await;
+    let hold = orch.hold_sessions(&[(htui_core::model::REVALIDATE_KEY, 1)]);
+    let before = htui_memory(&orch).await.len();
+    let meddle = async {
+        within(hold.live(1), "the re-validation session held").await;
+        let moved = orch
+            .store()
+            .revalidate_memory_entry(
+                StepFence::Lease(owner),
+                other,
+                suspect.id,
+                suspect.version,
+                htui_core::model::MemoryRevalidation::Reconfirm { pin_commit: None },
+            )
+            .await
+            .expect("the other run re-confirms");
+        assert!(matches!(moved, MemoryUpdate::Updated(_)), "{moved:?}");
+        hold.release();
+    };
+    let ((run, rest), ()) = within(
+        async { tokio::join!(start(&orch, ids::HTUI_FEAT_3), meddle) },
+        "the end",
+    )
+    .await;
+    assert_eq!(rest.run, RunStatus::Done);
+    assert_eq!(
+        revalidate_row(&steps_of(&orch, run).await).status,
+        StepStatus::Done
+    );
+    assert_eq!(
+        htui_memory(&orch).await.len(),
+        before,
+        "nothing was written"
+    );
+    let now = entry_now(&orch, suspect.id).await;
+    assert_eq!(
+        (
+            now.state,
+            now.version,
+            now.superseded_by,
+            now.freshness.person_touched
+        ),
+        (
+            htui_core::model::MemoryState::Active,
+            suspect.version + 1,
+            None,
+            false
+        ),
+        "the other run's re-confirm stands, not superseded"
+    );
+    assert_eq!(
+        revalidate_notes(&orch, ids::HTUI_FEAT_3).await,
+        [
+            "memory re-validation: confirmed 0, amended 0, retired 0, left suspect 0, skipped 1, dropped 0"
+        ]
+    );
+}
+
+/// MOD-166 M2 R1b (E3, plan A10): after a turn that settled, an offered entry the model left
+/// unanswered (here beside an answer the parse dropped) is declined with a note, so it is not
+/// offered at the next run end and newer suspects get their turn.
+async fn an_entry_the_turn_left_unanswered_is_declined_and_not_offered_again<H: CaseHarness>(
+    harness: &H,
+) {
+    let orch = harness.fresh();
+    let seeded = seed_entries(
+        &orch,
+        &[
+            Seed {
+                subject: "Linker one",
+                pin: None,
+                keys: &[],
+            },
+            Seed {
+                subject: "Linker two",
+                pin: None,
+                keys: &[],
+            },
+        ],
+    )
+    .await;
+    let answered = flag_suspect(&orch, &seeded[0], htui_core::model::SuspectReason::Usage, 0).await;
+    let unanswered =
+        flag_suspect(&orch, &seeded[1], htui_core::model::SuspectReason::Usage, 1).await;
+    clean_feat_3_with_a_light_model(&orch).await;
+    script_revalidate(
+        &orch,
+        &serde_json::json!([
+            { "entry": "E1", "action": "reconfirm", "reason": "Still true." },
+            { "entry": "E9", "action": "retire", "reason": "No such block." },
+        ]),
+    );
+    let (first, rest) = start(&orch, ids::HTUI_FEAT_3).await;
+    assert_eq!(rest.run, RunStatus::Done);
+    assert_eq!(
+        revalidate_row(&steps_of(&orch, first).await).status,
+        StepStatus::Done
+    );
+    assert_eq!(
+        entry_now(&orch, answered.id).await.state,
+        htui_core::model::MemoryState::Active
+    );
+    let declined = entry_now(&orch, unanswered.id).await;
+    assert_eq!(
+        (
+            declined.state,
+            declined.version,
+            declined.freshness.suspect_note.as_deref()
+        ),
+        (
+            htui_core::model::MemoryState::Suspect,
+            unanswered.version + 1,
+            Some("not judged by the re-validation turn")
+        )
+    );
+    assert_eq!(
+        revision_reasons(&orch, unanswered.id).await.last(),
+        Some(&("revalidation_declined".to_owned(), false))
+    );
+    assert_eq!(
+        revalidate_notes(&orch, ids::HTUI_FEAT_3).await,
+        [
+            "memory re-validation: confirmed 1, amended 0, retired 0, left suspect 1, skipped 0, dropped 1"
+        ]
+    );
+
+    let (second, rest) = start(&orch, ids::HTUI_FEAT_3).await;
+    assert_eq!(rest.run, RunStatus::Done);
+    let steps = steps_of(&orch, second).await;
+    assert!(revalidate_rows(&steps).is_empty(), "{steps:?}");
+    assert_eq!(entry_now(&orch, unanswered.id).await, declined);
+}
+
+/// MOD-166 M2 R1b (E3, plan A10): an entry whose block alone does not fit the evidence cap is not
+/// offered: it is declined with a note, and the others are judged. Without it the oldest suspect
+/// emptied the pack and failed the row at every run end.
+async fn an_entry_too_large_to_revalidate_is_declined_and_the_others_judged<H: CaseHarness>(
+    harness: &H,
+) {
+    let orch = harness.fresh();
+    let seeded = seed_entries(
+        &orch,
+        &[
+            Seed {
+                subject: "Store rows",
+                pin: None,
+                keys: &["R-STO-1"],
+            },
+            Seed {
+                subject: "Old flag",
+                pin: None,
+                keys: &[],
+            },
+        ],
+    )
+    .await;
+    let requirement = orch
+        .store()
+        .requirement(ids::REQ_STO_1)
+        .await
+        .expect("MemStore never fails a read")
+        .expect("the requirement exists");
+    orch.store()
+        .amend_requirement(
+            ids::REQ_STO_1,
+            requirement.version,
+            htui_core::model::RequirementPatch {
+                body: Some("The store keeps every row it was given. ".repeat(2_500)),
+                rationale: None,
+                priority: None,
+                author_id: ids::USER,
+                box_id: Some(ids::BOX),
+                reason: "amended".to_owned(),
+            },
+            ids::HTUI_ANA_2,
+        )
+        .await
+        .expect("the requirement is amended");
+    let large = flag_suspect(
+        &orch,
+        &entry_now(&orch, seeded[0].id).await,
+        htui_core::model::SuspectReason::Requirement,
+        0,
+    )
+    .await;
+    let small = flag_suspect(&orch, &seeded[1], htui_core::model::SuspectReason::Usage, 1).await;
+    clean_feat_3_with_a_light_model(&orch).await;
+    script_revalidate(
+        &orch,
+        &serde_json::json!([
+            { "entry": "E1", "action": "retire", "reason": "The flag was removed." },
+        ]),
+    );
+    let (run, rest) = start(&orch, ids::HTUI_FEAT_3).await;
+    assert_eq!(rest.run, RunStatus::Done);
+    let row = revalidate_row(&steps_of(&orch, run).await);
+    assert_eq!(row.status, StepStatus::Done, "{row:?}");
+    let prompt = prompt_text(&orch, row.id).await;
+    assert!(prompt.contains("Old flag"), "{prompt}");
+    assert!(
+        !prompt.contains("Store rows"),
+        "the large entry is not offered"
+    );
+
+    let declined = entry_now(&orch, large.id).await;
+    assert_eq!(
+        (
+            declined.state,
+            declined.version,
+            declined.freshness.suspect_note.as_deref()
+        ),
+        (
+            htui_core::model::MemoryState::Suspect,
+            large.version + 1,
+            Some("too large to re-validate")
+        )
+    );
+    assert_eq!(
+        entry_now(&orch, small.id).await.state,
+        htui_core::model::MemoryState::Retired
+    );
+    assert_eq!(
+        revalidate_notes(&orch, ids::HTUI_FEAT_3).await,
+        [
+            "memory re-validation: confirmed 0, amended 0, retired 1, left suspect 1, skipped 0, dropped 0"
+        ]
+    );
 }
 
 // -- MOD-11 T8: the command queue's exposure and the R-MCP-4 denials (plan D16, D17) --------

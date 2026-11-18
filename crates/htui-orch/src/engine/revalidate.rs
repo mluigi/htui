@@ -9,7 +9,7 @@
 //! person's or trusted entry is only ever re-confirmed (a retire or an amend becomes a note on the
 //! entry). Whatever the turn meets settles the re-validation row; the run's own status never moves.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use htui_core::model::{
     CommandQueue, Gate, Isolation, ItemId, MemoryCitation, MemoryEntry, MemoryEntryId,
@@ -19,10 +19,10 @@ use htui_core::model::{
     SnapshotPhase, SnapshotTemplate, StepId, StepRole, StepStatus, SuspectNote, SuspectReason,
 };
 use htui_core::revalidate::{
-    Answer, MEMORY_REVALIDATE_CAP, PinViewText, REVALIDATE_TEMPLATE, RevalidationInput,
-    RevalidationPack, StampedText, parse_revalidation, revalidation_prompt,
+    Answer, MEMORY_REVALIDATE_CAP, PinViewText, REVALIDATE_TEMPLATE, RevalidationBlock,
+    RevalidationInput, RevalidationPack, StampedText, parse_revalidation, revalidation_prompt,
 };
-use htui_core::store::{MEMORY_NOT_MODEL_RETIRABLE, StepFence, StoreError};
+use htui_core::store::{MEMORY_NOT_MODEL_RETIRABLE, MEMORY_SUPERSEDE_MOVED, StepFence, StoreError};
 
 use super::{
     AgentSelector, Engine, EngineError, GraphSource, Isolator, SessionSink, Verifier, failure_text,
@@ -37,6 +37,14 @@ pub(super) const REVALIDATE_INTERRUPTED: &str =
 /// The reason a re-validation row fails with when a cancel that is not the run's own (a walk's
 /// cut) reached it. The run still ends.
 const REVALIDATE_CUT: &str = "cut by the walk";
+
+/// Plan A10 (R1b E3): the note an offered entry the settled turn left unanswered is declined
+/// with, so the next run end offers newer suspects (D3's skip rule).
+const NOT_JUDGED: &str = "not judged by the re-validation turn";
+
+/// Plan A10 (R1b E3): the note an entry whose block alone does not fit the evidence cap is
+/// declined with, instead of being offered.
+const TOO_LARGE: &str = "too large to re-validate";
 
 /// Whether `step` is a run's re-validation row (D1): `stage`, keyed [`REVALIDATE_KEY`].
 pub(super) fn is_revalidate_row(step: &RunStep) -> bool {
@@ -83,8 +91,9 @@ fn revalidate_phase(model: &SnapshotCaptureModel) -> SnapshotPhase {
     }
 }
 
-/// What a successful re-validation did, for its item note.
-#[derive(Debug, Default)]
+/// What a re-validation did, for its item note: every entry it offered or declined as too large
+/// lands in exactly one of the first six counts.
+#[derive(Debug, Default, PartialEq, Eq)]
 struct Tally {
     /// Entries re-confirmed.
     confirmed: usize,
@@ -92,20 +101,52 @@ struct Tally {
     amended: usize,
     /// Entries retired.
     retired: usize,
+    /// Entries declined: kept suspect with a note (a held entry's retire or amend, an entry left
+    /// unanswered, one too large to offer).
+    declined: usize,
+    /// Answered entries no write touched (an amend whose subject was refused, or over the cap).
+    untouched: usize,
+    /// Answers another writer got in front of: the entry diverged or moved.
+    skipped: usize,
     /// Answers the parse dropped.
     dropped: usize,
 }
 
 impl Tally {
-    /// `memory re-validation: confirmed N, amended N, retired N, left suspect N, dropped N`, with
-    /// `offered` the entries the pack showed.
-    fn note(&self, offered: usize) -> String {
-        let left = offered.saturating_sub(self.confirmed + self.amended + self.retired);
+    /// `memory re-validation: confirmed N, amended N, retired N, left suspect N, skipped N,
+    /// dropped N`; left suspect is the declined and the untouched.
+    fn note(&self) -> String {
         format!(
-            "memory re-validation: confirmed {}, amended {}, retired {}, left suspect {left}, \
-             dropped {}",
-            self.confirmed, self.amended, self.retired, self.dropped
+            "memory re-validation: confirmed {}, amended {}, retired {}, left suspect {}, \
+             skipped {}, dropped {}",
+            self.confirmed,
+            self.amended,
+            self.retired,
+            self.declined + self.untouched,
+            self.skipped,
+            self.dropped
         )
+    }
+
+    /// R1b E5: a failed row's item note, `memory re-validation failed: <reason>`, followed by
+    /// `(after confirmed N, amended N, retired N, declined N, skipped N)` once a write landed.
+    fn failure(&self, reason: &str) -> String {
+        if self.confirmed + self.amended + self.retired + self.declined == 0 {
+            return format!("memory re-validation failed: {reason}");
+        }
+        format!(
+            "memory re-validation failed: {reason} (after confirmed {}, amended {}, retired {}, \
+             declined {}, skipped {})",
+            self.confirmed, self.amended, self.retired, self.declined, self.skipped
+        )
+    }
+
+    /// Counts a decline: landed, or skipped.
+    fn decline(&mut self, applied: &Applied) {
+        match applied {
+            Applied::Updated => self.declined += 1,
+            Applied::Skipped | Applied::NotRetirable => self.skipped += 1,
+        }
     }
 }
 
@@ -170,6 +211,7 @@ where
 
         self.walks.cut(run.id);
         let row = self.revalidate_row(run, Some(model)).await?;
+        let mut tally = Tally::default();
         self.move_step(
             run.id,
             row.id,
@@ -180,11 +222,11 @@ where
         .await?;
         self.step_started(run, row.id);
         let settled = match self
-            .revalidate_turn(run, item, &row, model, candidates)
+            .revalidate_turn(run, item, &row, model, candidates, &mut tally)
             .await
         {
-            Ok(Ok(note)) => self
-                .done_with_note(run, item, &row, note, "re-validation")
+            Ok(Ok(())) => self
+                .done_with_note(run, item, &row, tally.note(), "re-validation")
                 .await
                 .map(Ok),
             Ok(Err(reason)) => Ok(Err(reason)),
@@ -202,13 +244,8 @@ where
                 .store
                 .interrupt_step(row.id, &reason, now)
                 .await?;
-            self.note(
-                item,
-                format!("memory re-validation failed: {reason}"),
-                Some(row.id),
-                now,
-            )
-            .await?;
+            self.note(item, tally.failure(&reason), Some(row.id), now)
+                .await?;
         }
         Ok(())
     }
@@ -257,8 +294,12 @@ where
             .await?)
     }
 
-    /// The turn and the writes. The inner `Ok` is the item note; the inner `Err` a reason the row
-    /// fails with; the outer one an engine error, which [`Self::revalidate`] sorts.
+    /// The turn and the writes, counted in `tally` as they land. The inner `Err` is a reason the
+    /// row fails with; the outer one an engine error, which [`Self::revalidate`] sorts.
+    ///
+    /// Plan A10 (R1b E3): an entry whose block alone does not fit the evidence cap is declined
+    /// ([`TOO_LARGE`]) instead of offered, and the rest are tried; the row fails only when no
+    /// entry fits and none was declined.
     async fn revalidate_turn(
         &self,
         run: &Run,
@@ -266,7 +307,8 @@ where
         row: &RunStep,
         model: &SnapshotCaptureModel,
         candidates: Vec<MemoryEntry>,
-    ) -> Result<Result<String, String>, EngineError> {
+        tally: &mut Tally,
+    ) -> Result<Result<(), String>, EngineError> {
         let repos = self.parts.store.repos(run.project_id).await?;
         let mut inputs = Vec::with_capacity(candidates.len());
         let mut views: BTreeMap<MemoryEntryId, PinView> = BTreeMap::new();
@@ -295,11 +337,19 @@ where
                 requirement_texts,
             });
         }
+        let (inputs, too_large): (Vec<_>, Vec<_>) = inputs
+            .into_iter()
+            .partition(|input| !RevalidationPack::build(std::slice::from_ref(input)).is_empty());
+        for input in &too_large {
+            Box::pin(self.decline_with(row, &input.entry, TOO_LARGE, tally)).await?;
+        }
         let pack = RevalidationPack::build(&inputs);
         if pack.is_empty() {
-            return Ok(Err(
-                "no suspect entry fitted the evidence cap; none was offered".to_owned(),
-            ));
+            return Ok(if too_large.is_empty() {
+                Err("no suspect entry fitted the evidence cap; none was offered".to_owned())
+            } else {
+                Ok(())
+            });
         }
         let phase = revalidate_phase(model);
         let prompt = revalidation_prompt(&pack);
@@ -311,10 +361,8 @@ where
             Ok(output) => output,
             Err(refusal) => return Ok(Err(refusal.to_string())),
         };
-        let tally = self
-            .apply_answers(run, row, &pack, &candidates, &views, output)
-            .await?;
-        Ok(Ok(tally.note(pack.blocks().len())))
+        Box::pin(self.apply_answers(row, &pack, &candidates, &views, output, tally)).await?;
+        Ok(Ok(()))
     }
 
     /// D6, D8: what the isolator reads of `entry`'s pin: the default-branch head and the diff of
@@ -378,67 +426,44 @@ where
         Ok(texts)
     }
 
-    /// D4, D5: each kept answer through its store write, one by one. A person's or trusted
-    /// entry (the block's `held`) is only re-confirmed: a retire or an amend of it becomes a
-    /// [`MemoryRevalidation::Decline`] with the model's reason. A write another writer got in
-    /// front of is skipped.
+    /// D4, D5: each kept answer through its store write, one by one, counted in `tally`. A
+    /// person's or trusted entry (the block's `held`) is only re-confirmed: a retire or an amend
+    /// of it becomes a [`MemoryRevalidation::Decline`] with the model's reason. A write another
+    /// writer got in front of is skipped. Then (plan A10, R1b E3) every offered entry the model
+    /// left unanswered is declined with [`NOT_JUDGED`].
     async fn apply_answers(
         &self,
-        run: &Run,
         row: &RunStep,
         pack: &RevalidationPack,
         candidates: &[MemoryEntry],
         views: &BTreeMap<MemoryEntryId, PinView>,
         output: htui_core::revalidate::RevalidationOutput,
-    ) -> Result<Tally, EngineError> {
-        let mut tally = Tally {
-            dropped: output.dropped.len(),
-            ..Tally::default()
-        };
-        // Read once, for an amend's compare-and-set: `write_run_memory` takes no version.
-        let live: BTreeMap<MemoryEntryId, i32> = if output
-            .answers
-            .iter()
-            .any(|answer| matches!(answer, Answer::Amend { .. }))
-        {
-            self.parts
-                .store
-                .memory_entries(run.project_id, Some(vec![MemoryState::Suspect]))
-                .await?
-                .unwrap_or_default()
-                .into_iter()
-                .map(|entry| (entry.id, entry.version))
-                .collect()
-        } else {
-            BTreeMap::new()
-        };
+        tally: &mut Tally,
+    ) -> Result<(), EngineError> {
+        tally.dropped = output.dropped.len();
+        let mut answered = BTreeSet::new();
         for answer in output.answers {
             let id = answer.entry();
             let version = answer.version();
             let Some(entry) = candidates.iter().find(|entry| entry.id == id) else {
                 continue;
             };
-            let held = pack
-                .blocks()
-                .iter()
-                .any(|block| block.entry_id == id && block.held);
+            let Some(block) = pack.blocks().iter().find(|block| block.entry_id == id) else {
+                continue;
+            };
+            answered.insert(id);
             match answer {
                 Answer::Reconfirm { .. } => {
-                    // A pinned entry moves to the head the isolator read; one it could not read
-                    // keeps its pin.
-                    let pin_commit = entry
-                        .freshness
-                        .pin
-                        .as_ref()
-                        .and_then(|_| views.get(&id))
-                        .map(|view| view.head.clone());
+                    let pin_commit =
+                        Box::pin(self.movable_head(row, entry, block, views.get(&id))).await;
                     let answer = MemoryRevalidation::Reconfirm { pin_commit };
-                    if let Applied::Updated = self.apply(row, id, version, answer).await? {
-                        tally.confirmed += 1;
+                    match self.apply(row, id, version, answer).await? {
+                        Applied::Updated => tally.confirmed += 1,
+                        Applied::Skipped | Applied::NotRetirable => tally.skipped += 1,
                     }
                 }
                 Answer::Retire { reason, .. } => {
-                    let applied = if held {
+                    let applied = if block.held {
                         Applied::NotRetirable
                     } else {
                         self.apply(row, id, version, MemoryRevalidation::Retire)
@@ -446,8 +471,11 @@ where
                     };
                     match applied {
                         Applied::Updated => tally.retired += 1,
-                        Applied::NotRetirable => self.decline(row, id, version, reason).await?,
-                        Applied::Skipped => {}
+                        Applied::NotRetirable => {
+                            let declined = self.decline(row, id, version, reason).await?;
+                            tally.decline(&declined);
+                        }
+                        Applied::Skipped => tally.skipped += 1,
                     }
                 }
                 Answer::Amend {
@@ -456,21 +484,18 @@ where
                     evidence,
                     ..
                 } => {
-                    if held {
-                        self.decline(row, id, version, reason).await?;
-                        continue;
-                    }
-                    if live.get(&id) != Some(&version) {
-                        tracing::info!(step = %row.id, entry = %id, "the entry moved during the re-validation; its amend is skipped");
+                    if block.held {
+                        let declined = self.decline(row, id, version, reason).await?;
+                        tally.decline(&declined);
                         continue;
                     }
                     let Ok(subject) = MemorySubject::new(&entry.subject, self.parts.scrubber)
                     else {
                         tracing::warn!(step = %row.id, entry = %id, "the entry's subject was not accepted again; its amend is skipped");
+                        tally.untouched += 1;
                         continue;
                     };
-                    let head = views.get(&id).map(|view| view.head.clone());
-                    let pin = self.amended_pin(row, entry, head.as_deref()).await;
+                    let head = Box::pin(self.movable_head(row, entry, block, views.get(&id))).await;
                     let new = NewRunMemory {
                         id: MemoryEntryId::new(),
                         kind: entry.kind,
@@ -485,8 +510,8 @@ where
                                 })
                                 .collect(),
                         },
-                        commit: head,
-                        pin,
+                        commit: views.get(&id).map(|view| view.head.clone()),
+                        pin: amended_pin(entry, head),
                         requirements: Vec::new(),
                         carry_stamps: entry
                             .freshness
@@ -494,52 +519,94 @@ where
                             .iter()
                             .map(|stamp| stamp.requirement_id)
                             .collect(),
-                        supersedes: None,
+                        // R1b E2: compare-and-set on the version read at the row's start.
+                        supersedes: Some((entry.id, entry.version)),
                     };
-                    match self.write_one(row, new).await? {
-                        RunMemoryWrite::Created(_) | RunMemoryWrite::Superseded { .. } => {
+                    match self.write_one(row, new).await {
+                        Ok(RunMemoryWrite::Created(_) | RunMemoryWrite::Superseded { .. }) => {
                             tally.amended += 1;
                         }
-                        RunMemoryWrite::PersonHolds { .. } => {
-                            self.decline(row, id, version, reason).await?;
+                        Ok(RunMemoryWrite::PersonHolds { .. }) => {
+                            let declined = self.decline(row, id, version, reason).await?;
+                            tally.decline(&declined);
                         }
-                        RunMemoryWrite::CapReached { .. } => {}
+                        Ok(RunMemoryWrite::CapReached { .. }) => tally.untouched += 1,
+                        Err(EngineError::Store(StoreError::Constraint(code)))
+                            if code == MEMORY_SUPERSEDE_MOVED =>
+                        {
+                            tracing::info!(step = %row.id, entry = %id, "the entry moved during the re-validation; its amend is skipped");
+                            tally.skipped += 1;
+                        }
+                        Err(err) => return Err(err),
                     }
                 }
             }
         }
-        Ok(tally)
+        for block in pack.blocks() {
+            if answered.contains(&block.entry_id) {
+                continue;
+            }
+            if let Some(entry) = candidates.iter().find(|entry| entry.id == block.entry_id) {
+                Box::pin(self.decline_with(row, entry, NOT_JUDGED, tally)).await?;
+            }
+        }
+        Ok(())
     }
 
-    /// D5: the pin an amended entry takes: the head the isolator read and those of the old pin's
-    /// paths that still exist there. No head, no old pin, a repo that is gone, no path left, or an
-    /// isolator `Err` (warned) is no pin.
-    async fn amended_pin(
+    /// D8 (R1b E1, E6): the head `entry`'s pin may move to. Only a `pin`-suspect entry whose
+    /// block showed the whole diff ([`RevalidationBlock::diff_in_full`]), not cut at its source,
+    /// and whose every pinned path still exists at the head moves; anything else, an isolator
+    /// `Err` (warned) included, keeps the pin where it is: a model never writes a fresh stamp it
+    /// could not check.
+    async fn movable_head(
         &self,
         row: &RunStep,
         entry: &MemoryEntry,
-        head: Option<&str>,
-    ) -> Option<NewMemoryPin> {
+        block: &RevalidationBlock,
+        view: Option<&PinView>,
+    ) -> Option<String> {
         let pin = entry.freshness.pin.as_ref()?;
         let repo_id = pin.repo_id?;
-        let head = head?;
-        let held = match self
+        let view = view?;
+        let reason = entry.freshness.suspect.map(|doubt| doubt.reason);
+        if reason != Some(SuspectReason::Pin) || !block.diff_in_full || view.truncated {
+            return None;
+        }
+        match self
             .parts
             .isolator
-            .paths_at(repo_id, head, &pin.paths)
+            .paths_at(repo_id, &view.head, &pin.paths)
             .await
         {
-            Ok(held) => held,
+            Ok(held) => pin
+                .paths
+                .iter()
+                .all(|path| held.contains(path))
+                .then(|| view.head.clone()),
             Err(err) => {
-                tracing::warn!(step = %row.id, entry = %entry.id, %err, "the amend's pin paths were not read");
-                return None;
+                tracing::warn!(step = %row.id, entry = %entry.id, %err, "the pinned paths were not read at the head; the pin stays");
+                None
             }
+        }
+    }
+
+    /// Plan A10 (R1b E3): `entry` declined at the version read at the row's start, with the fixed
+    /// `note`, counted in `tally`.
+    async fn decline_with(
+        &self,
+        row: &RunStep,
+        entry: &MemoryEntry,
+        note: &str,
+        tally: &mut Tally,
+    ) -> Result<(), EngineError> {
+        let Ok(note) = SuspectNote::new(note, self.parts.scrubber) else {
+            tracing::warn!(step = %row.id, entry = %entry.id, "the decline's note was not accepted; the entry is left as it is");
+            tally.untouched += 1;
+            return Ok(());
         };
-        (!held.is_empty()).then(|| NewMemoryPin {
-            repo_id,
-            commit: head.to_owned(),
-            paths: held,
-        })
+        let declined = self.decline(row, entry.id, entry.version, note).await?;
+        tally.decline(&declined);
+        Ok(())
     }
 
     /// D4: the entry stays suspect, with the model's `reason` as its note.
@@ -549,15 +616,14 @@ where
         id: MemoryEntryId,
         version: i32,
         reason: SuspectNote,
-    ) -> Result<(), EngineError> {
+    ) -> Result<Applied, EngineError> {
         self.apply(
             row,
             id,
             version,
             MemoryRevalidation::Decline { note: reason },
         )
-        .await?;
-        Ok(())
+        .await
     }
 
     /// One `revalidate_memory_entry`. A divergence, or a refusal that leaves the entry as it is,
@@ -591,5 +657,61 @@ where
             }
             Err(err) => Err(err.into()),
         }
+    }
+}
+
+/// D5 (R1b E1): the pin an amended entry takes. With `head` (the pin may move,
+/// [`Engine::movable_head`]), the head and every old path, which all exist there; otherwise the
+/// old pin as it is. No old pin, or one whose repo is gone, is no pin.
+fn amended_pin(entry: &MemoryEntry, head: Option<String>) -> Option<NewMemoryPin> {
+    let pin = entry.freshness.pin.as_ref()?;
+    Some(NewMemoryPin {
+        repo_id: pin.repo_id?,
+        commit: head.unwrap_or_else(|| pin.commit.clone()),
+        paths: pin.paths.clone(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Tally;
+
+    /// R1b E4: left suspect counts the declined and the untouched, never the skipped.
+    #[test]
+    fn the_note_counts_skipped_apart_from_left_suspect() {
+        let tally = Tally {
+            confirmed: 1,
+            amended: 2,
+            retired: 3,
+            declined: 4,
+            untouched: 5,
+            skipped: 6,
+            dropped: 7,
+        };
+        assert_eq!(
+            tally.note(),
+            "memory re-validation: confirmed 1, amended 2, retired 3, left suspect 9, skipped 6, \
+             dropped 7"
+        );
+    }
+
+    /// R1b E5: a failed row's note carries the writes that landed, and only once one did.
+    #[test]
+    fn a_failure_after_a_write_names_the_running_tally() {
+        let mut tally = Tally {
+            skipped: 1,
+            ..Tally::default()
+        };
+        assert_eq!(
+            tally.failure("the store is gone"),
+            "memory re-validation failed: the store is gone"
+        );
+        tally.retired = 1;
+        tally.declined = 2;
+        assert_eq!(
+            tally.failure("the store is gone"),
+            "memory re-validation failed: the store is gone (after confirmed 0, amended 0, \
+             retired 1, declined 2, skipped 1)"
+        );
     }
 }

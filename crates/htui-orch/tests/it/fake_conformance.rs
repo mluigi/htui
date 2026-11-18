@@ -15,7 +15,7 @@ impl CaseHarness for Demo {
 fn cases_len_is_pinned() {
     assert_eq!(
         CASES.len(),
-        307,
+        314,
         "73 before MOD-41; CLEAN-4 makes it 74, T1's fenced capture (plan D1) 75, T9's eleven hand-back \
          cases (plan D12, OQ-6) 86, MOD-37 review L1's crashed rejection handed back 87, MOD-26's \
          five persona cases (plan D9, D12, D13) 92, MOD-37 M4's R-49 admission pin 93, MOD-73's \
@@ -94,7 +94,10 @@ fn cases_len_is_pinned() {
          keeping the most paths, an isolator error as no pin, a refused pin written unpinned) 295, and MOD-166 M2 T4's twelve re-validation cases (plan D1-D10: a pin-suspect \
          entry re-confirmed, an amend superseding, a person's and a trusted entry kept suspect, no row \
          without a suspect entry, no light model, a malformed answer, a cancelled run, a cancel and a \
-         crash during the turn, a diverged write, a declined entry not offered again) 307"
+         crash during the turn, a diverged write, a declined entry not offered again) 307, and MOD-166 M2 \
+         R1b's seven (a pin kept unless its whole diff was shown, a pack-cut diff, a path gone at \
+         the head, an amend over a retired and over a re-confirmed entry, an unanswered and a too \
+         large entry declined) 314"
     );
 }
 
