@@ -2380,6 +2380,37 @@ impl WriteStore for Writer {
         }
     }
 
+    async fn set_memory_facts(
+        &self,
+        id: MemoryEntryId,
+        expected_version: i32,
+        facts: htui_core::model::MemoryFacts,
+        author_id: UserId,
+        box_id: Option<BoxId>,
+    ) -> Result<MemoryUpdate> {
+        match self {
+            Self::Memory(store) => {
+                store
+                    .set_memory_facts(id, expected_version, facts, author_id, box_id)
+                    .await
+            }
+            Self::Online(pg) => {
+                pg.set_memory_facts(id, expected_version, facts, author_id, box_id)
+                    .await
+            }
+        }
+    }
+
+    async fn memory_showings(
+        &self,
+        id: MemoryEntryId,
+    ) -> Result<Vec<htui_core::model::MemoryShowing>> {
+        match self {
+            Self::Memory(store) => store.memory_showings(id).await,
+            Self::Online(pg) => pg.memory_showings(id).await,
+        }
+    }
+
     // -- MOD-70: follow-ups for engine steps (plan D1-D5, D9)
 
     async fn request_follow_up(&self, new: NewFollowUp) -> Result<FollowUpRequest> {

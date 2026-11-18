@@ -854,6 +854,7 @@ pub fn memory_two_of_three() -> SnapshotMemory {
                 subject: "Build cache".to_owned(),
                 body: "Clear target/ when the sqlx offline data goes stale.".to_owned(),
                 source: MemorySource::Person,
+                trusted: false,
             },
             SnapshotMemoryEntry {
                 id: MemoryEntryId::from_uuid(Uuid::from_u128(0xe2)),
@@ -862,6 +863,7 @@ pub fn memory_two_of_three() -> SnapshotMemory {
                 subject: "Errors & \"context\"".to_owned(),
                 body: "Library crates use thiserror; binaries use anyhow.".to_owned(),
                 source: MemorySource::Person,
+                trusted: false,
             },
         ],
     }

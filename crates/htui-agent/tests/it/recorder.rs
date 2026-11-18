@@ -1767,6 +1767,26 @@ impl WriteStore for SpyStore {
             .await
     }
 
+    async fn set_memory_facts(
+        &self,
+        id: MemoryEntryId,
+        expected_version: i32,
+        facts: htui_core::model::MemoryFacts,
+        author_id: UserId,
+        box_id: Option<BoxId>,
+    ) -> StoreResult<MemoryUpdate> {
+        self.inner
+            .set_memory_facts(id, expected_version, facts, author_id, box_id)
+            .await
+    }
+
+    async fn memory_showings(
+        &self,
+        id: MemoryEntryId,
+    ) -> StoreResult<Vec<htui_core::model::MemoryShowing>> {
+        self.inner.memory_showings(id).await
+    }
+
     async fn request_follow_up(&self, new: NewFollowUp) -> StoreResult<FollowUpRequest> {
         self.inner.request_follow_up(new).await
     }

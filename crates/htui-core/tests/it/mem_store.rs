@@ -74,7 +74,7 @@ async fn demo_store_loads_the_fixture() {
     );
     assert_eq!(
         conformance::CASES.len(),
-        432,
+        436,
         "B.9's fifteen cases, MOD-2's five store-seam cases (plan D3), milestone 7's two quota \
          cases (plans D67 and D74), milestone 9's `set_step_prompt`, MOD-15 milestone 1's \
          twelve, one per entity group (plan D12), milestone 2's seed case (plan D7), MOD-4 \
@@ -159,7 +159,8 @@ async fn demo_store_loads_the_fixture() {
          machine's local target and the box choices (P1, P2, P4), and MOD-43 M3's liveness read (P4), and MOD-166 M2 T2's eight for the model's re-validation \
          verbs and a carried stamp (D3-D5, A2), and MOD-166 M2 R1a's two for an amend's \
          compare-and-set (D3, D5), and MOD-135 M1's five for the close-out row, the landed-work \
-         law, the checklist and the accepted close-out (S1-S8)"
+         law, the checklist and the accepted close-out (S1-S8), and MOD-166 M3 T1's four for a \
+         person's facts and an entry's showings (D2, D3)"
     );
     assert_eq!(
         conformance::READ_CASES.len(),

@@ -14798,6 +14798,24 @@ impl WriteStore for PgStore {
         };
         revise_memory_entry(&self.pool, id, expected_version, edit, None).await
     }
+
+    async fn set_memory_facts(
+        &self,
+        _id: MemoryEntryId,
+        _expected_version: i32,
+        _facts: htui_core::model::MemoryFacts,
+        _author_id: UserId,
+        _box_id: Option<BoxId>,
+    ) -> Result<MemoryUpdate> {
+        Err(StoreError::Backend("set_memory_facts: not yet".to_owned()))
+    }
+
+    async fn memory_showings(
+        &self,
+        _id: MemoryEntryId,
+    ) -> Result<Vec<htui_core::model::MemoryShowing>> {
+        Err(StoreError::Backend("memory_showings: not yet".to_owned()))
+    }
 }
 
 /// Amend, retire and MOD-166's four freshness verbs' shared body (plan D6, MOD-166 D4): one

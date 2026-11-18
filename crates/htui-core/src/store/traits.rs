@@ -3459,6 +3459,54 @@ pub trait WriteStore: ReadStore {
         box_id: Option<BoxId>,
     ) -> Result<MemoryUpdate>;
 
+    /// A person sets their entry's pin and requirement stamps (MOD-166 M3 D3): compare-and-set,
+    /// both **replaced**: `facts.pin` `None` clears the pin, an empty `facts.requirement_keys`
+    /// clears the stamps. The pin's commit is stored trimmed and its box is `box_id`. The keys are
+    /// trimmed and their repeats dropped, in order; each is stamped at the current id, key and
+    /// version of the requirement of the entry's project that has it (a withdrawn one included,
+    /// as a run's stamp of one is). `version + 1` and a revision `facts_set` by `author_id` on
+    /// `box_id`. The state, the suspicion, the text, `confirmed_at`, the usage baseline and the
+    /// marks stay; `suspect_note` clears (M2's rule).
+    ///
+    /// Checked in this order: NotFound, divergence, closed ([`memory_entry_closed`]), an entry
+    /// that is not a person's (`Constraint(`[`MEMORY_FACTS_PERSON_ONLY`]`)`), the pin's shape
+    /// ([`memory_pin_is_well_formed`], else `Constraint(`[`MEMORY_PIN_REFUSED`]`)`), the pin's
+    /// repo a repo of the entry's project (else
+    /// `Constraint(`[`MEMORY_PIN_OUTSIDE_THE_PROJECT`]`)`), more than
+    /// [`MEMORY_STAMPS_MAX`](crate::model::MEMORY_STAMPS_MAX) distinct keys
+    /// (`Constraint(`[`memory_stamps_too_many`]`())`), the first key no requirement of the
+    /// entry's project has (`Constraint(`[`memory_stamp_unknown`]`(key))`; a key is unique in a
+    /// project, so one names at most one requirement, and another project's key, a workspace's
+    /// `W-` key included, is unknown here), author, box. A refusal writes nothing.
+    ///
+    /// # Errors
+    /// The refusals above, as [`amend_memory_entry`](WriteStore::amend_memory_entry) answers
+    /// NotFound, author and box.
+    async fn set_memory_facts(
+        &self,
+        id: MemoryEntryId,
+        expected_version: i32,
+        facts: crate::model::MemoryFacts,
+        author_id: UserId,
+        box_id: Option<BoxId>,
+    ) -> Result<MemoryUpdate>;
+
+    /// The newest runs whose prompts showed entry `id` (MOD-166 M3 D2), for the Settings detail
+    /// view. Of the newest [`MEMORY_SHOWINGS_SCAN_RUNS`](crate::model::MEMORY_SHOWINGS_SCAN_RUNS)
+    /// runs of the entry's project by `(queued_at DESC, id DESC)`, those with at least one step
+    /// whose `trim_record.memory.shown` is an array holding an element whose `id` is `id`'s text:
+    /// one row per run, newest first, at most
+    /// [`MEMORY_SHOWINGS_MAX`](crate::model::MEMORY_SHOWINGS_MAX). A run older than the scanned
+    /// ones is never looked at, so the answer is a recent window, not a history. An unknown entry
+    /// answers `vec![]`.
+    ///
+    /// A read on `WriteStore` by [`open_permissions`](Self::open_permissions)' precedent: a run
+    /// step's `trim_record` is read live, and memory is not mirrored.
+    ///
+    /// # Errors
+    /// The backend's own failures only.
+    async fn memory_showings(&self, id: MemoryEntryId) -> Result<Vec<crate::model::MemoryShowing>>;
+
     // ---- MOD-130 M1: execution targets (P4, P6, P9, blueprint B2, B10) -------------------------
 
     /// Creates a target, unbound (MOD-130 M1, P4), with both stamps equal. Decided in this order,
@@ -5248,6 +5296,46 @@ pub const MEMORY_PIN_REFUSED: &str = "memory_pin_refused";
 /// MOD-166 D4 step 3a: [`WriteStore::write_run_memory`]'s pin names a repo that is not the run's
 /// project's. A stable code word.
 pub const MEMORY_PIN_OUTSIDE_THE_PROJECT: &str = "memory_pin_outside_the_project";
+
+/// MOD-166 M3 D3, D4: [`WriteStore::set_memory_facts`] sets the pin and keys of a person's entry
+/// only; a run's entry keeps the pin and keys its run wrote. A stable code word.
+pub const MEMORY_FACTS_PERSON_ONLY: &str = "memory_facts_person_only";
+
+/// MOD-166 M3 D3: [`WriteStore::set_memory_facts`] names more than
+/// [`MEMORY_STAMPS_MAX`](crate::model::MEMORY_STAMPS_MAX) distinct requirement keys.
+#[must_use]
+pub fn memory_stamps_too_many() -> String {
+    format!(
+        "a memory entry rests on at most {} requirements",
+        crate::model::MEMORY_STAMPS_MAX
+    )
+}
+
+/// MOD-166 M3 D3: [`WriteStore::set_memory_facts`] names `key`, which no requirement of the
+/// entry's project has.
+#[must_use]
+pub fn memory_stamp_unknown(key: &str) -> String {
+    format!("no requirement of this project has the key `{key}`")
+}
+
+/// MOD-166 M3 D3: [`WriteStore::set_memory_facts`]'s keys, each trimmed, a repeat dropped, in
+/// the order named; more than [`MEMORY_STAMPS_MAX`](crate::model::MEMORY_STAMPS_MAX) left is
+/// [`memory_stamps_too_many`]'s refusal. Shared so the two stores cannot disagree.
+///
+/// # Errors
+/// [`memory_stamps_too_many`]'s text, for the caller to wrap as a `Constraint`.
+pub fn memory_fact_keys(raw: &[String]) -> core::result::Result<Vec<String>, String> {
+    let mut keys: Vec<String> = Vec::new();
+    for key in raw.iter().map(|key| key.trim()) {
+        if !keys.iter().any(|kept| kept == key) {
+            keys.push(key.to_owned());
+        }
+    }
+    if keys.len() > crate::model::MEMORY_STAMPS_MAX {
+        return Err(memory_stamps_too_many());
+    }
+    Ok(keys)
+}
 
 /// MOD-166 D4 step 3a: whether `pin`'s commit and paths are well-formed for a run's write: a
 /// non-blank commit ([`memory_pin_commit`]), 1 to
