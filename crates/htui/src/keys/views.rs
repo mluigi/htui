@@ -1495,11 +1495,11 @@ mod tests {
         Stack::EDITOR_OPEN,
     ];
 
-    /// Stacks declared ahead of the view that will be in them: MOD-166 M3 T4 declares the memory
-    /// entry detail's and the pin and keys form's for T5's modes. No view names them yet, so the
-    /// two checks that read the views' source skip them; once a view names one,
-    /// `every_view_stack_is_named_by_a_view` fails until it leaves this list.
-    const AHEAD: &[&str] = &["MEMORY_DETAIL", "MEMORY_FACTS"];
+    /// Stacks declared ahead of the view that will be in them (MOD-166 M3 T4 declared the memory
+    /// entry detail's and the pin and keys form's this way until T5's modes named them). No view
+    /// names them yet, so the two checks that read the views' source skip them; once a view names
+    /// one, `every_view_stack_is_named_by_a_view` fails until it leaves this list.
+    const AHEAD: &[&str] = &[];
 
     /// `DECLARED` entries that do not open with a view layer.
     const NOT_VIEW_LED: &[Stack<'static>] = &[
