@@ -4402,9 +4402,11 @@ mod tests {
     }
 
     /// MOD-166 M2 T5: the list names the re-validation row `revalidate` and draws it last, after
-    /// `capture`, whether it is done or was skipped; snapshots.
+    /// `capture`, whether it is done or was skipped; snapshot. The list does not show a stage
+    /// row's note (the detail does), so a skipped row draws as a done one (R1b E7): one snapshot.
     #[tokio::test]
     async fn the_list_names_the_revalidate_row_after_capture() {
+        let mut done_drawn = None;
         for (name, status, note) in [
             ("done", StepStatus::Done, None),
             (
@@ -4432,10 +4434,16 @@ mod tests {
                     .unwrap_or_else(|| panic!("{title} is drawn ({name}): {drawn:#?}"))
             };
             assert!(at("capture") < at("revalidate"), "{name}: {drawn:#?}");
-            insta::assert_snapshot!(
-                format!("the_list_names_the_revalidate_row_{name}"),
-                drawn.join("\n")
-            );
+            match &done_drawn {
+                None => {
+                    insta::assert_snapshot!(
+                        "the_list_names_the_revalidate_row_done",
+                        drawn.join("\n")
+                    );
+                    done_drawn = Some(drawn);
+                }
+                Some(done) => assert_eq!(&drawn, done, "{name}: the list shows no note"),
+            }
         }
     }
 
