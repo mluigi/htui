@@ -663,6 +663,7 @@ async fn collect_facts_fills_only_runs_parked_at_collect() {
         1,
         &candidates[at..=at],
         Some(&[]),
+        &[],
         &KeyQualifier::default(),
     );
     let collect: Vec<(&str, &str)> = view

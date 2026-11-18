@@ -14,6 +14,7 @@ use htui_core::model::{
     RunStep, Scope, SnapshotPhase, StepId, StepStatus, WaitingCandidate, WaitingCollect,
     WaitingPermission, latest_graph_run,
 };
+use htui_core::model::{DraftRef, WaitingDraft};
 use htui_core::store::{Result as StoreResult, StepFence, StoreError};
 use htui_orch::command::{answer_gate_enabled, cancel_enabled, nothing_to_collect, select_enabled};
 use htui_orch::land::short_hash;
@@ -716,6 +717,10 @@ pub enum WaitingReason {
     Interrupted,
     /// An open permission request of a live session.
     Permission,
+    /// MOD-112 M5 D11: a pending draft an agent proposed through `item_create`, on its proposing
+    /// item and step: accept or reject it. Declared last; the reference keeps two drafts of one
+    /// step two rows (a row is `(item, run, step, reason)`) and sorts them by number.
+    Draft(DraftRef),
 }
 
 impl WaitingReason {
@@ -731,6 +736,7 @@ impl WaitingReason {
             Self::Collect => "collect",
             Self::Interrupted => "interrupted",
             Self::Permission => "permission",
+            Self::Draft(_) => "draft",
         }
     }
 }
@@ -879,13 +885,16 @@ fn collect_clause(collect: &WaitingCollect) -> String {
 /// (review H1). `permissions` is `None` offline or when the permission read failed (review L4).
 /// `active` is `Backend::active_runs` over the same scope. Each row's [`WaitingRow::since`] is the
 /// stamp of the row its reason waits on (MOD-92 D5). `keys` prints each row's
-/// [`WaitingRow::display_key`] (MOD-147 D11).
+/// [`WaitingRow::display_key`] (MOD-147 D11). `drafts` are the pending drafts of the scope
+/// (MOD-112 M5 D11), one [`WaitingReason::Draft`] row each on its proposing step; empty offline,
+/// where drafts are not mirrored.
 #[must_use]
 pub fn waiting(
     scope: &Scope,
     active: usize,
     candidates: &[WaitingCandidate],
     permissions: Option<&[WaitingPermission]>,
+    drafts: &[WaitingDraft],
     keys: &KeyQualifier,
 ) -> WaitingView {
     let project_at = |project: ProjectId| {
@@ -1140,16 +1149,53 @@ pub fn waiting(
         keyed.push((key, row));
     }
 
+    // MOD-112 M5 D11: one row per pending draft, on the proposing item and step; the target
+    // rides in the text.
+    for d in drafts {
+        let reason = WaitingReason::Draft(d.draft);
+        let key = RowKey {
+            project: project_at(d.project),
+            key_prefix: d.key_prefix.as_str(),
+            key_number: d.key_number,
+            item: d.item,
+            run_missing: false,
+            run: Some((d.run_queued_at, d.run_id)),
+            step_missing: false,
+            step: Some((d.step_position, d.step_attempt, d.step_fanout_index)),
+            reason,
+        };
+        let row = WaitingRow {
+            item: d.item,
+            item_key: d.item_key.clone(),
+            project: d.project,
+            display_key: keys.display(d.project, &d.item_key),
+            run: Some(d.run_id),
+            step: Some(d.step_id),
+            step_label: slot_label(
+                &d.phase_name,
+                d.step_position,
+                d.step_attempt,
+                d.step_fanout_index,
+                d.step_fanned,
+            ),
+            reason,
+            text: draft_text(d),
+            since: d.created_at,
+        };
+        keyed.push((key, row));
+    }
+
     // The row's text is the last tie-break (two permissions on one step), read from the row
     // rather than cloned into the key.
     keyed.sort_by(|(a, a_row), (b, b_row)| a.cmp(b).then_with(|| a_row.text.cmp(&b_row.text)));
     let rows: Vec<WaitingRow> = keyed.into_iter().map(|(_, row)| row).collect();
     // Plan D5, blueprint H-19: a run owning several rows counts once; `saturating_sub` also
     // absorbs the race between `active_runs` and the candidate read. A `landing` row's run is
-    // `done`, never one of the active runs counted (MOD-133 M2 E4).
+    // `done`, never one of the active runs counted (MOD-133 M2 E4). A `draft` row does not own
+    // its run either: an agent still running after it proposed is working (MOD-112 M5 D11).
     let owning = rows
         .iter()
-        .filter(|row| row.reason != WaitingReason::Landing)
+        .filter(|row| !matches!(row.reason, WaitingReason::Landing | WaitingReason::Draft(_)))
         .filter_map(|row| row.run)
         .collect::<BTreeSet<_>>()
         .len();
@@ -1159,6 +1205,18 @@ pub fn waiting(
         permissions_known: permissions.is_some(),
         offline: false,
     }
+}
+
+/// A `draft` row's text (MOD-112 M5 D11): `draft:7 · <target slug> · <kind prefix, or "?" once
+/// the kind is deleted> · <title on one line>`.
+fn draft_text(draft: &WaitingDraft) -> String {
+    let title = draft.title.split_whitespace().collect::<Vec<_>>().join(" ");
+    format!(
+        "{} · {} · {} · {title}",
+        draft.draft,
+        draft.target_slug,
+        draft.kind_prefix.as_deref().unwrap_or("?"),
+    )
 }
 
 /// A row's place in the list: plan D9 (project position, item key, run creation, step position),
@@ -1368,6 +1426,7 @@ mod tests {
         RunStatus, RunStep, Scope, Status, StepId, StepPermission, StepRole, StepStatus, TargetId,
         WaitingCandidate, WaitingCollect, WaitingPermission, latest_graph_run,
     };
+    use htui_core::model::{DraftId, DraftRef, WaitingDraft};
     use htui_core::store::{MemStore, ReadStore as _, StoreError, WriteStore as _};
     use htui_orch::conformance::Orchestrate as _;
     use htui_orch::fake::{FakeOrchestrator, ScriptedStep};
@@ -1823,6 +1882,7 @@ mod tests {
             2,
             std::slice::from_ref(candidate),
             Some(&[]),
+            &[],
             &KeyQualifier::default(),
         )
     }
@@ -1894,6 +1954,9 @@ mod tests {
                 _,
             ) => run.updated_at,
             (WaitingReason::Unblock, None, _) => candidate.item.updated_at,
+            (WaitingReason::Draft(draft), _, _) => {
+                panic!("{draft} is no candidate's row: its since is the draft's `created_at`")
+            }
             _ => panic!("no D5 rule for a {reason:?} row over {run:?} and {step:?}"),
         }
     }
@@ -2612,6 +2675,7 @@ mod tests {
             1,
             &[],
             Some(&[asked]),
+            &[],
             &KeyQualifier::default(),
         );
 
@@ -2852,7 +2916,8 @@ mod tests {
             | WaitingReason::Unblock
             | WaitingReason::Landing
             | WaitingReason::Collect
-            | WaitingReason::Permission => None,
+            | WaitingReason::Permission
+            | WaitingReason::Draft(_) => None,
         };
         let id = |candidate: &WaitingCandidate, index: usize| Some(step_of(candidate, index).id);
 
@@ -3031,7 +3096,7 @@ mod tests {
         ];
         let scope = scope(&[ids::PROJECT_HTUI]);
 
-        let online = waiting(&scope, 1, &[], Some(&perms), &KeyQualifier::default());
+        let online = waiting(&scope, 1, &[], Some(&perms), &[], &KeyQualifier::default());
         let expected = |text: &str, since: DateTime<Utc>| WaitingRow {
             item: item.id,
             item_key: "FEAT-1".to_owned(),
@@ -3054,7 +3119,7 @@ mod tests {
         assert!(online.permissions_known);
         assert_eq!(online.working, 0);
 
-        let offline = waiting(&scope, 1, &[], None, &KeyQualifier::default());
+        let offline = waiting(&scope, 1, &[], None, &[], &KeyQualifier::default());
         assert!(offline.rows.is_empty());
         assert!(!offline.permissions_known);
         assert_eq!(offline.working, 1);
@@ -3077,6 +3142,7 @@ mod tests {
             1,
             &[],
             Some(&[fanned, bare]),
+            &[],
             &KeyQualifier::default(),
         )
         .rows
@@ -3084,6 +3150,176 @@ mod tests {
         .map(|row| format!("{} {}", row.step_label, row.text))
         .collect();
         assert_eq!(labels, ["prd 0.1 bare", "prd 0.1/0 permission"]);
+    }
+
+    /// MOD-112 M5 D11: pending draft `number` of `step`, aimed at `(target slug, kind prefix,
+    /// title)`, proposed `created_minute` minutes into day 2.
+    fn draft(
+        item: &Item,
+        run: &Run,
+        step: &RunStep,
+        number: i64,
+        (target, kind, title): (&str, Option<&str>, &str),
+        created_minute: i64,
+    ) -> WaitingDraft {
+        WaitingDraft {
+            item: item.id,
+            project: item.project_id,
+            item_key: item.key.clone(),
+            key_prefix: item.key_prefix.clone(),
+            key_number: item.key_number,
+            run_id: run.id,
+            run_queued_at: run.queued_at,
+            step_id: step.id,
+            step_position: step.position,
+            step_attempt: step.attempt,
+            step_fanout_index: step.fanout_index,
+            step_fanned: step.fanout_index != 0,
+            phase_name: step.phase_name.clone(),
+            draft: DraftRef {
+                number,
+                id: DraftId::new(),
+            },
+            target_slug: target.to_owned(),
+            kind_prefix: kind.map(str::to_owned),
+            title: title.to_owned(),
+            created_at: demo_at(2, 0) + Duration::minutes(created_minute),
+        }
+    }
+
+    /// The list of `drafts` alone over `htui`, online, under `active` active runs.
+    fn drafted(active: usize, drafts: &[WaitingDraft]) -> WaitingView {
+        waiting(
+            &scope(&[ids::PROJECT_HTUI]),
+            active,
+            &[],
+            Some(&[]),
+            drafts,
+            &KeyQualifier::default(),
+        )
+    }
+
+    /// MOD-112 M5 D11: a draft is a row of the proposing item and step, its target in the text.
+    #[test]
+    fn a_draft_is_a_row_of_its_proposing_step() {
+        let item = item("FEAT", 1, ids::PROJECT_HTUI, Status::Open);
+        let run = run(1, &item, RunStatus::Running, Some(snapshot(1)), 1);
+        let live = step(1, &run, (0, 1, 0), StepStatus::Running);
+        let proposed = draft(&item, &run, &live, 3, ("agy", Some("FEAT"), "Title"), 30);
+
+        let view = drafted(1, std::slice::from_ref(&proposed));
+
+        assert_eq!(
+            view.rows,
+            [WaitingRow {
+                item: item.id,
+                item_key: "FEAT-1".to_owned(),
+                project: ids::PROJECT_HTUI,
+                display_key: "FEAT-1".to_owned(),
+                run: Some(run.id),
+                step: Some(live.id),
+                step_label: "prd 0.1".to_owned(),
+                reason: WaitingReason::Draft(proposed.draft),
+                text: "draft:3 · agy · FEAT · Title".to_owned(),
+                since: demo_at(2, 0) + Duration::minutes(30),
+            }]
+        );
+        assert_eq!(view.rows[0].reason.label(), "draft");
+    }
+
+    /// D11: the reference keeps two drafts of one step two rows, ordered by number whatever
+    /// their creation order.
+    #[test]
+    fn two_drafts_of_one_step_are_two_rows_by_number() {
+        let item = item("FEAT", 1, ids::PROJECT_HTUI, Status::Open);
+        let run = run(1, &item, RunStatus::Running, Some(snapshot(1)), 1);
+        let live = step(1, &run, (0, 1, 0), StepStatus::Running);
+        let drafts = [
+            draft(&item, &run, &live, 5, ("htui", Some("FIX"), "Later"), 1),
+            draft(&item, &run, &live, 4, ("htui", Some("FEAT"), "Earlier"), 2),
+        ];
+
+        let texts: Vec<String> = drafted(1, &drafts)
+            .rows
+            .into_iter()
+            .map(|row| row.text)
+            .collect();
+        assert_eq!(
+            texts,
+            [
+                "draft:4 · htui · FEAT · Earlier",
+                "draft:5 · htui · FIX · Later"
+            ]
+        );
+    }
+
+    /// D11: `Draft` is declared last, so on one step the permission row comes first.
+    #[test]
+    fn a_draft_row_sorts_after_the_steps_permission() {
+        let item = item("FEAT", 1, ids::PROJECT_HTUI, Status::Open);
+        let run = run(1, &item, RunStatus::Running, Some(snapshot(1)), 1);
+        let live = step(1, &run, (0, 1, 0), StepStatus::Running);
+        let proposed = draft(&item, &run, &live, 1, ("htui", Some("FEAT"), "A"), 0);
+        let asked = permission(&item, &run, &live, Some("edit"), 5);
+
+        let reasons: Vec<WaitingReason> = waiting(
+            &scope(&[ids::PROJECT_HTUI]),
+            1,
+            &[],
+            Some(&[asked]),
+            std::slice::from_ref(&proposed),
+            &KeyQualifier::default(),
+        )
+        .rows
+        .into_iter()
+        .map(|row| row.reason)
+        .collect();
+        assert_eq!(
+            reasons,
+            [
+                WaitingReason::Permission,
+                WaitingReason::Draft(proposed.draft)
+            ]
+        );
+    }
+
+    /// D11: an agent still running after it proposed is working; a draft row is no owner.
+    #[test]
+    fn a_draft_row_leaves_its_run_working() {
+        let item = item("FEAT", 1, ids::PROJECT_HTUI, Status::Open);
+        let run = run(1, &item, RunStatus::Running, Some(snapshot(1)), 1);
+        let live = step(1, &run, (0, 1, 0), StepStatus::Running);
+        let proposed = draft(&item, &run, &live, 1, ("htui", Some("FEAT"), "A"), 0);
+
+        let view = drafted(1, std::slice::from_ref(&proposed));
+        assert_eq!((view.working, view.waiting()), (1, 1));
+
+        let asked = permission(&item, &run, &live, None, 1);
+        let view = waiting(
+            &scope(&[ids::PROJECT_HTUI]),
+            1,
+            &[],
+            Some(&[asked]),
+            std::slice::from_ref(&proposed),
+            &KeyQualifier::default(),
+        );
+        assert_eq!(
+            (view.working, view.waiting()),
+            (0, 2),
+            "a permission still owns the run"
+        );
+    }
+
+    /// D11: a deleted kind prints `?`, and the title is collapsed onto one line.
+    #[test]
+    fn a_draft_of_a_deleted_kind_prints_a_question_mark() {
+        let item = item("FEAT", 1, ids::PROJECT_HTUI, Status::Open);
+        let run = run(1, &item, RunStatus::Running, Some(snapshot(1)), 1);
+        let live = step(1, &run, (0, 1, 0), StepStatus::Running);
+        let proposed = draft(&item, &run, &live, 2, ("agy", None, "Two\n  lines\r\n"), 0);
+
+        let view = drafted(1, std::slice::from_ref(&proposed));
+        assert_eq!(view.rows[0].text, "draft:2 · agy · ? · Two lines");
     }
 
     #[test]
@@ -3102,6 +3338,7 @@ mod tests {
             5,
             &candidates,
             Some(&perms),
+            &[],
             &KeyQualifier::default(),
         );
         assert_parked_runs_own_rows(&candidates, &view);
@@ -3114,6 +3351,7 @@ mod tests {
                 1,
                 &candidates,
                 Some(&perms),
+                &[],
                 &KeyQualifier::default()
             )
             .working,
@@ -3166,6 +3404,7 @@ mod tests {
             4,
             &candidates,
             Some(&perms),
+            &[],
             &KeyQualifier::default(),
         );
         assert_parked_runs_own_rows(&candidates, &view);
@@ -3263,7 +3502,7 @@ mod tests {
             (web, "web".to_owned(), vec!["FEAT".to_owned()]),
         ]);
 
-        let view = waiting(&scope(&[api, web]), 1, &candidates, Some(&perms), &keys);
+        let view = waiting(&scope(&[api, web]), 1, &candidates, Some(&perms), &[], &keys);
 
         let shown: Vec<(ProjectId, &str, &str, WaitingReason)> = view
             .rows
