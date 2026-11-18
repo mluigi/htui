@@ -7,9 +7,9 @@
 
 use chrono::{DateTime, Utc};
 use htui_core::model::{
-    CloseOutChecklist, DocumentHead, DocumentId, IntegrateMode, Integration, IntegrationState,
-    Item, ItemId, LinkGraph, LinkKind, NewDocument, Repo, RepoId, Resolution, RunId, RunStepCommit,
-    RunSummary, Status, StepId, UserId, run_branch_name,
+    CloseOutChecklist, DocumentHead, DocumentId, Draft, IntegrateMode, Integration,
+    IntegrationState, Item, ItemId, LinkGraph, LinkKind, NewDocument, Repo, RepoId, Resolution,
+    RunId, RunStepCommit, RunSummary, Status, StepId, UserId, run_branch_name,
 };
 
 use crate::infer::redact_remote;
@@ -49,6 +49,29 @@ pub struct Preview {
     /// ([`ReadStore::close_out_checklist`](htui_core::store::ReadStore::close_out_checklist)),
     /// read with the preview so the Runs pane's checklist and this confirmation are one reply.
     pub checklist: CloseOutChecklist,
+    /// MOD-135 M3 D1: the item's pending follow-up drafts, by number, read through
+    /// [`DraftStore::run_drafts`](htui_core::store::DraftStore::run_drafts) (never the
+    /// `ReadStore` checklist, MOD-112 D8).
+    pub follow_ups: Vec<FollowUp>,
+}
+
+/// MOD-135 M3 D1: a pending follow-up draft of the item, as the checklist shows it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FollowUp {
+    /// The draft row (its `Debug` prints lengths, never text).
+    pub draft: Draft,
+    /// The target project's slug.
+    pub target_slug: String,
+    /// The kind's prefix; `None` once the kind is deleted (not acceptable on the checklist).
+    pub kind_prefix: Option<String>,
+}
+
+impl FollowUp {
+    /// Whether the checklist may accept it: its kind still exists (MOD-135 M3 D2).
+    #[must_use]
+    pub fn acceptable(&self) -> bool {
+        self.draft.kind_id.is_some() && self.kind_prefix.is_some()
+    }
 }
 
 /// The first confirmation's figures, counted over exactly what [`summary`] would write.
@@ -98,6 +121,7 @@ pub fn preview(
             by
         },
         checklist,
+        follow_ups: Vec::new(),
     }
 }
 
@@ -1046,6 +1070,7 @@ mod tests {
                 duplicate_of: None,
                 superseded_by: Vec::new(),
                 checklist: done.clone(),
+                follow_ups: Vec::new(),
             }
         );
         assert_eq!(first.rows, 2);
@@ -1146,6 +1171,7 @@ mod tests {
                 duplicate_of: None,
                 superseded_by: Vec::new(),
                 checklist: checklist(None),
+                follow_ups: Vec::new(),
             },
             "no link stands"
         );

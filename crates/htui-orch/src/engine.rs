@@ -34,16 +34,16 @@ use htui_agent::record::{
 };
 use htui_core::model::{
     AcceptedReconfirm, AgentId, BatchId, BoundSkill, BoxId, BoxProfile, BranchFacts, Claim,
-    CloseOutAccept, CommandRunId, CommandRunStatus, Document, DocumentId, EdgeKind, EventKind,
-    FOLLOW_UP_RUN_CANCELLED, FOLLOW_UP_SESSION_ENDED, Gate, GateOutcome, GraphSnapshot,
-    IfPredicate, Integration, Isolation, Item, ItemId, ItemKindId, LandOutcome, NewCommandRun,
-    NewNote, NewRun, NewRunPlan, NewRunStep, NodeRole, NoteId, PlanAdmission, PlanScope,
-    PlanStatus, PlanToAdmit, Project, ProjectId, ProjectSettings, PromptScope, RelaySessionId,
-    Repo, RepoId, Resolution, ResolveScope, Run, RunId, RunPlanId, RunStatus, RunStep,
-    RunStepCommit, RunStepTree, RunSummary, SessionEvent, SnapshotCandidate, SnapshotEdge,
-    SnapshotPersona, SnapshotPhase, SnapshotTemplate, Status, StepFiles, StepId, StepOpening,
-    StepOutcome, StepRole, StepStatus, TIMESTAMPTZ_DIGITS, Transport, UserId, VerifyOutcome,
-    WorkspaceId, min_budget_micros, missing_tags_failure,
+    CloseOutAccept, CloseOutFollowUps, CommandRunId, CommandRunStatus, Document, DocumentId,
+    DraftId, EdgeKind, EventKind, FOLLOW_UP_RUN_CANCELLED, FOLLOW_UP_SESSION_ENDED, Gate,
+    GateOutcome, GraphSnapshot, IfPredicate, Integration, Isolation, Item, ItemId, ItemKindId,
+    LandOutcome, NewCommandRun, NewNote, NewRun, NewRunPlan, NewRunStep, NodeRole, NoteId,
+    PlanAdmission, PlanScope, PlanStatus, PlanToAdmit, Project, ProjectId, ProjectSettings,
+    PromptScope, RelaySessionId, Repo, RepoId, Resolution, ResolveScope, Run, RunId, RunPlanId,
+    RunStatus, RunStep, RunStepCommit, RunStepTree, RunSummary, SessionEvent, SnapshotCandidate,
+    SnapshotEdge, SnapshotPersona, SnapshotPhase, SnapshotTemplate, Status, StepFiles, StepId,
+    StepOpening, StepOutcome, StepRole, StepStatus, TIMESTAMPTZ_DIGITS, Transport, UserId,
+    VerifyOutcome, WorkspaceId, min_budget_micros, missing_tags_failure,
 };
 use htui_core::prompt::excerpt::{
     BUILTIN_ID, ExcerptAudit, ExcerptSet, RepoPath, RepoRoot, RootSource,
@@ -1398,7 +1398,11 @@ where
                 resolution,
                 names,
                 reconfirm,
-            } => Box::pin(self.close_out(item, resolution, names.as_deref(), reconfirm)).await,
+                follow_ups,
+            } => {
+                Box::pin(self.close_out(item, resolution, names.as_deref(), reconfirm, follow_ups))
+                    .await
+            }
             // MOD-132 M2 P10: the request alone. The driving box collects, under the run's lease
             // (`collect_run`): the worker at once when it drives the run, else at its poll.
             Command::Collect { run, consents } => {
@@ -3194,7 +3198,14 @@ where
     /// and each accepted citation inside that transaction (its S8 guard order), so a run started
     /// since, a landing moved since or a requirement amended since
     /// (`reconfirm_saw_another_version`) is refused there with nothing written. The commit rows
-    /// already exist, so none are passed. The guard admits an open or blocked item; `default_for`
+    /// already exist, so none are passed.
+    ///
+    /// MOD-135 M3 D6: with `follow_ups` accepted on the checklist, the same write goes through
+    /// `DraftStore::close_out_with_follow_ups` instead, which also mints each draft as proposed
+    /// (a fresh item id each, by this engine's user, from its box), marks it accepted and links
+    /// the new item `origin` to this one; the store decides the drafts first (unknown, decided,
+    /// another item's, kind deleted) and writes nothing on a refusal. With none, the write is
+    /// `close_out_accepted`'s, as before. `ClosedOut` names the summary either way. The guard admits an open or blocked item; `default_for`
     /// reads the latest graph run (MOD-144); `resolution` is the one the Runs pane's picker sent.
     ///
     /// MOD-150 M2 D7: `names`, the key the person typed (`slug:KEY` accepted), is resolved in the
@@ -3212,6 +3223,7 @@ where
         resolution: Resolution,
         names: Option<&str>,
         reconfirm: Vec<AcceptedReconfirm>,
+        follow_ups: Vec<DraftId>,
     ) -> Result<CommandOutcome, EngineError> {
         let reads = self.close_out_reads(item).await?;
         let (_, finished) = crate::command::close_out_enabled(&reads.item, &reads.runs)?;
@@ -3281,11 +3293,33 @@ where
             names,
             reconfirm,
         };
-        let written = self
-            .parts
-            .store
-            .close_out_accepted(item, &accept, summary, &[])
-            .await?;
+        let written = if follow_ups.is_empty() {
+            self.parts
+                .store
+                .close_out_accepted(item, &accept, summary, &[])
+                .await?
+        } else {
+            // MOD-135 M3 D5, D6: minted by the person who closes, from this box; a repeated
+            // draft collapses into one key of the map.
+            let follow_ups = CloseOutFollowUps {
+                accepted: follow_ups
+                    .into_iter()
+                    .map(|draft| (draft, ItemId::new()))
+                    .collect(),
+                decided_by: self.parts.user,
+                box_id: Some(self.parts.box_id),
+            };
+            htui_core::store::DraftStore::close_out_with_follow_ups(
+                self.parts.store,
+                item,
+                &accept,
+                &follow_ups,
+                summary,
+                &[],
+            )
+            .await?
+            .summary
+        };
         Ok(CommandOutcome::ClosedOut {
             item,
             summary: written.id,
@@ -4091,7 +4125,8 @@ where
     /// the item's standing `duplicates` and `supersedes` links read from its one-hop link graph
     /// (MOD-150 M2 D7), and its close-out checklist (MOD-135 M2 D1), whose landed-aware proposal
     /// the Runs pane's picker starts on (MOD-38 plan D6, MOD-39 plan P13). The guard decides
-    /// refusals only: its resolution is not read.
+    /// refusals only: its resolution is not read. MOD-135 M3 D1: the item's pending follow-up
+    /// drafts ride along, read after the checklist through `DraftStore::run_drafts`.
     ///
     /// # Errors
     /// [`EngineError::RunStatus`] or [`EngineError::NotClosable`], and the store's own.
@@ -4101,14 +4136,72 @@ where
         let heads = self.parts.store.documents(item).await?;
         let links = self.parts.store.links(item, 1).await?;
         let checklist = self.parts.store.close_out_checklist(item).await?;
-        Ok(closeout::preview(
-            &reads.item,
-            checklist,
-            &reads.summaries,
-            &reads.commits,
-            &heads,
-            &links,
-        ))
+        let follow_ups = self.follow_ups(&reads).await?;
+        Ok(closeout::Preview {
+            follow_ups,
+            ..closeout::preview(
+                &reads.item,
+                checklist,
+                &reads.summaries,
+                &reads.commits,
+                &heads,
+                &links,
+            )
+        })
+    }
+
+    /// MOD-135 M3 D1: the item's pending follow-up drafts, by number: every run's
+    /// [`DraftStore::run_drafts`](htui_core::store::DraftStore::run_drafts) (never a `ReadStore`
+    /// read, MOD-112 D8), kept `pending`, each with its target project's slug (the project id's
+    /// text when the project is gone) and its kind's prefix (`None` once the kind is deleted).
+    /// The project and its kinds are read once per distinct target project.
+    async fn follow_ups(
+        &self,
+        reads: &CloseOutReads,
+    ) -> Result<Vec<closeout::FollowUp>, EngineError> {
+        let mut drafts = Vec::new();
+        for run in &reads.summaries {
+            drafts.extend(
+                htui_core::store::DraftStore::run_drafts(self.parts.store, run.id)
+                    .await?
+                    .into_iter()
+                    .filter(|draft| draft.status == htui_core::model::DraftStatus::Pending),
+            );
+        }
+        drafts.sort_by_key(|draft| draft.number);
+        let mut targets: BTreeMap<ProjectId, (String, BTreeMap<ItemKindId, String>)> =
+            BTreeMap::new();
+        for draft in &drafts {
+            if targets.contains_key(&draft.project_id) {
+                continue;
+            }
+            let slug = self
+                .parts
+                .store
+                .project(draft.project_id)
+                .await?
+                .map_or_else(|| draft.project_id.to_string(), |project| project.slug);
+            let kinds = self
+                .parts
+                .store
+                .item_kinds(draft.project_id)
+                .await?
+                .into_iter()
+                .map(|kind| (kind.id, kind.prefix))
+                .collect();
+            targets.insert(draft.project_id, (slug, kinds));
+        }
+        Ok(drafts
+            .into_iter()
+            .map(|draft| {
+                let (slug, kinds) = &targets[&draft.project_id];
+                closeout::FollowUp {
+                    target_slug: slug.clone(),
+                    kind_prefix: draft.kind_id.and_then(|kind| kinds.get(&kind).cloned()),
+                    draft,
+                }
+            })
+            .collect())
     }
 
     /// Close-out's reads, shared by the preview and the command so both count the same rows: the
@@ -23403,6 +23496,7 @@ mod tests {
                 resolution: Resolution::Duplicate,
                 names: Some("FEAT-1".to_owned()),
                 reconfirm: Vec::new(),
+                follow_ups: Vec::new(),
             })
             .await
             .expect("`FEAT-1` is an item of `htui`");
@@ -23432,6 +23526,7 @@ mod tests {
                 resolution: Resolution::Superseded,
                 names: Some("agy:FIX-1".to_owned()),
                 reconfirm: Vec::new(),
+                follow_ups: Vec::new(),
             })
             .await
             .expect("`agy` shares the `platform` workspace with `htui`");
@@ -23454,6 +23549,7 @@ mod tests {
                     resolution: Resolution::Duplicate,
                     names: Some(key.to_owned()),
                     reconfirm: Vec::new(),
+                    follow_ups: Vec::new(),
                 })
                 .await
                 .expect_err("no item holds the key");
@@ -23500,6 +23596,7 @@ mod tests {
                     resolution: Resolution::Withdrawn,
                     names: Some(key.to_owned()),
                     reconfirm: Vec::new(),
+                    follow_ups: Vec::new(),
                 })
                 .await
                 .expect_err("`withdrawn` names no item");
@@ -23522,6 +23619,7 @@ mod tests {
                 resolution: Resolution::Done,
                 names: Some("FEAT-99".to_owned()),
                 reconfirm: Vec::new(),
+                follow_ups: Vec::new(),
             })
             .await
             .expect_err("an open item does not close as `done`");
@@ -23632,6 +23730,7 @@ mod tests {
                 resolution: Resolution::Done,
                 names: Some("FEAT-99".to_owned()),
                 reconfirm: Vec::new(),
+                follow_ups: Vec::new(),
             })
             .await
             .expect_err("unlanded work does not close as `done`");
@@ -23710,6 +23809,7 @@ mod tests {
                 resolution: checklist.proposed,
                 names: None,
                 reconfirm,
+                follow_ups: Vec::new(),
             })
             .await
     }
@@ -23855,6 +23955,232 @@ mod tests {
         assert_eq!((row.status, row.resolution), (Status::Open, None));
         assert_eq!(summaries_of_ana_1(&harness).await, summaries, "no summary");
         assert_eq!(ana_1_ent_1(&harness).await, ent_1, "the citation unchanged");
+    }
+
+    /// MOD-135 M3: a pending draft proposed by `step` (of a lease-less run) targeting `htui`
+    /// `FEAT`, titled `title`.
+    async fn proposed_by(harness: &Harness, step: StepId, title: &str) -> htui_core::model::Draft {
+        htui_core::store::DraftStore::propose_draft(
+            &harness.orch.store,
+            StepFence::Unleased,
+            htui_core::model::NewDraft {
+                id: htui_core::model::DraftId::new(),
+                project_id: ids::PROJECT_HTUI,
+                kind_id: ids::KIND_HTUI_FEAT,
+                title: title.to_owned(),
+                body: format!("why {title}"),
+                step,
+            },
+        )
+        .await
+        .expect("the step's run is lease-less and of an item")
+    }
+
+    /// MOD-135 M3: a draft of `HTUI_ANA_1`'s done `RUN_3`, from its research step.
+    async fn ana_1_follow_up(harness: &Harness, title: &str) -> htui_core::model::Draft {
+        proposed_by(harness, ids::STEP_R3_RESEARCH_A, title).await
+    }
+
+    /// MOD-135 M3: a fresh queued run of `HTUI_ANA_2` (`RUN_3`'s snapshot) with one step.
+    async fn ana_2_step(harness: &Harness) -> StepId {
+        let run = htui_core::model::RunId::new();
+        harness
+            .orch
+            .store
+            .create_run(htui_core::model::NewRun {
+                workspace_id: None,
+                id: run,
+                project_id: ids::PROJECT_HTUI,
+                item_id: ids::HTUI_ANA_2,
+                mode: RunMode::Manual,
+                target_box_id: ids::BOX,
+                executing_box_id: None,
+                started_by: harness.orch.user(),
+                graph_snapshot: snapshot_of(harness, ids::RUN_3).await,
+                repo_scope: Vec::new(),
+                queued_at: harness.orch.clock.now(),
+                batch_id: None,
+                target: None,
+            })
+            .await
+            .expect("MemStore creates the run");
+        harness
+            .orch
+            .store
+            .create_step(NewRunStep {
+                id: StepId::new(),
+                run_id: run,
+                position: 0,
+                attempt: 1,
+                fanout_index: 0,
+                phase_name: "implement".to_owned(),
+                agent_id: None,
+                model: None,
+                role: StepRole::Step,
+                parent_step_id: None,
+                node_key: None,
+            })
+            .await
+            .expect("MemStore creates the step")
+            .id
+    }
+
+    /// `draft`, as the store holds it now.
+    async fn draft_now(
+        harness: &Harness,
+        draft: htui_core::model::DraftId,
+    ) -> htui_core::model::Draft {
+        htui_core::store::DraftStore::draft(&harness.orch.store, draft)
+            .await
+            .expect("MemStore never fails a read")
+            .expect("the draft exists")
+    }
+
+    /// MOD-135 M3 D1: the preview lists the item's pending follow-ups, by number, with their
+    /// target slug and kind prefix; a rejected draft and another item's draft are not listed.
+    #[tokio::test]
+    async fn close_out_preview_lists_the_items_pending_follow_ups() {
+        let harness = Harness::new().await;
+        harness_engine!(harness.orch, engine);
+        let before = engine
+            .close_out_preview(ids::HTUI_ANA_1)
+            .await
+            .expect("an open item with no live run");
+        assert!(
+            before.follow_ups.is_empty(),
+            "no draft yet: {:?}",
+            before.follow_ups
+        );
+        let a = ana_1_follow_up(&harness, "follow-up a").await;
+        let b = ana_1_follow_up(&harness, "follow-up b").await;
+        htui_core::store::DraftStore::reject_draft(&harness.orch.store, b.id, ids::USER, None)
+            .await
+            .expect("`b` is pending");
+        let step = ana_2_step(&harness).await;
+        let c = proposed_by(&harness, step, "follow-up c").await;
+
+        let preview = engine
+            .close_out_preview(ids::HTUI_ANA_1)
+            .await
+            .expect("an open item with no live run");
+        assert_eq!(
+            preview
+                .follow_ups
+                .iter()
+                .map(|follow_up| follow_up.draft.id)
+                .collect::<Vec<_>>(),
+            [a.id],
+            "`b` is rejected and `c` is `ANA-2`'s (c = {:?})",
+            c.id
+        );
+        let follow_up = &preview.follow_ups[0];
+        assert_eq!(follow_up.draft, a);
+        assert_eq!(
+            (
+                follow_up.target_slug.as_str(),
+                follow_up.kind_prefix.as_deref()
+            ),
+            ("htui", Some("FEAT"))
+        );
+        assert!(follow_up.acceptable());
+    }
+
+    /// MOD-135 M3 D6: `CloseOut`'s `follow_ups` are minted with the close: the draft accepted by
+    /// the engine's user, an item of its title, linked `origin` to the closed item.
+    #[tokio::test]
+    async fn close_out_mints_the_accepted_follow_ups() {
+        let harness = Harness::new().await;
+        let a = ana_1_follow_up(&harness, "follow-up a").await;
+        let resolution = harness
+            .orch
+            .store
+            .close_out_checklist(ids::HTUI_ANA_1)
+            .await
+            .expect("MemStore never fails a read")
+            .proposed;
+        let outcome = harness
+            .dispatch(Command::CloseOut {
+                item: ids::HTUI_ANA_1,
+                resolution,
+                names: None,
+                reconfirm: vec![],
+                follow_ups: vec![a.id],
+            })
+            .await
+            .expect("`a` is pending and `ANA-1`'s");
+        assert!(
+            matches!(outcome, CommandOutcome::ClosedOut { item, .. } if item == ids::HTUI_ANA_1),
+            "{outcome:?}"
+        );
+        assert_eq!(
+            harness.orch.item(ids::HTUI_ANA_1).await.status,
+            Status::Closed
+        );
+        let decided = draft_now(&harness, a.id).await;
+        assert_eq!(
+            (decided.status, decided.decided_by),
+            (
+                htui_core::model::DraftStatus::Accepted,
+                Some(harness.orch.user())
+            )
+        );
+        let minted = decided.item_id.expect("an accepted draft names its item");
+        assert_eq!(harness.orch.item(minted).await.title, a.title);
+        let links = harness
+            .orch
+            .store
+            .links(minted, 1)
+            .await
+            .expect("MemStore never fails a read");
+        assert!(
+            links.edges.iter().any(|edge| edge.kind == LinkKind::Origin
+                && edge.from_item_id == minted
+                && edge.to_item_id == ids::HTUI_ANA_1),
+            "{:?}",
+            links.edges
+        );
+    }
+
+    /// MOD-135 M3 D4: a follow-up decided since the preview is the store's `draft_decided`, and
+    /// nothing is written: the item stays open with no new summary.
+    #[tokio::test]
+    async fn close_out_refuses_a_decided_follow_up_and_writes_nothing() {
+        let harness = Harness::new().await;
+        let a = ana_1_follow_up(&harness, "follow-up a").await;
+        htui_core::store::DraftStore::reject_draft(&harness.orch.store, a.id, ids::USER, None)
+            .await
+            .expect("`a` is pending");
+        let summaries = summaries_of_ana_1(&harness).await;
+        let resolution = harness
+            .orch
+            .store
+            .close_out_checklist(ids::HTUI_ANA_1)
+            .await
+            .expect("MemStore never fails a read")
+            .proposed;
+        let refused = harness
+            .dispatch(Command::CloseOut {
+                item: ids::HTUI_ANA_1,
+                resolution,
+                names: None,
+                reconfirm: vec![],
+                follow_ups: vec![a.id],
+            })
+            .await
+            .expect_err("`a` is rejected");
+        let expected =
+            htui_core::store::draft_decided(a.reference(), htui_core::model::DraftStatus::Rejected);
+        assert!(
+            matches!(
+                &refused,
+                EngineError::Store(htui_core::store::StoreError::Constraint(why))
+                    if *why == expected
+            ),
+            "{refused}"
+        );
+        let row = harness.orch.item(ids::HTUI_ANA_1).await;
+        assert_eq!((row.status, row.resolution), (Status::Open, None));
+        assert_eq!(summaries_of_ana_1(&harness).await, summaries, "no summary");
     }
 
     // -- MOD-7 milestone 4: excerpts reach a phase prompt (D107-D109, D125, D133) ---------------

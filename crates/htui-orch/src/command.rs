@@ -26,7 +26,7 @@ use std::path::PathBuf;
 
 use htui_agent::driver::AgentSessionRef;
 use htui_core::model::{
-    AcceptedReconfirm, AgentId, BoxId, COLLECT_KEY, Claim, CollectConsent, DocumentId,
+    AcceptedReconfirm, AgentId, BoxId, COLLECT_KEY, Claim, CollectConsent, DocumentId, DraftId,
     GraphSnapshot, Item, ItemId, ItemState, RepoId, Resolution, Run, RunFacts, RunId, RunMode,
     RunStatus, RunStep, SnapshotPhase, Status, StepId, StepRole, StepStatus, WorkspaceId,
     latest_graph_run, latest_live_graph_run,
@@ -140,7 +140,9 @@ pub enum Command {
     /// `resolution` (MOD-38 PRD D2), with the re-confirmed citations re-stamped in the same
     /// transaction (MOD-135 M2 D2). The engine builds the summary; the caller names the item, the
     /// resolution and what it accepted on the checklist: the Runs pane's picker starts on the
-    /// checklist's proposal and sends the one picked (MOD-39 plan P13, MOD-135 M2 D1).
+    /// checklist's proposal and sends the one picked (MOD-39 plan P13, MOD-135 M2 D1). The
+    /// follow-up drafts it accepted there are minted in that same transaction, each with an
+    /// `origin` link to the item (MOD-135 M3 D6).
     CloseOut {
         /// The item to close.
         item: ItemId,
@@ -155,6 +157,10 @@ pub enum Command {
         /// shown; written in the close-out's transaction (`WorkerStore::close_out_accepted`,
         /// MOD-135 M2 D2).
         reconfirm: Vec<AcceptedReconfirm>,
+        /// The pending follow-up drafts the person accepted on the checklist; each is minted as
+        /// proposed, in the close-out's transaction (`DraftStore::close_out_with_follow_ups`,
+        /// MOD-135 M3 D6); empty accepts none.
+        follow_ups: Vec<DraftId>,
     },
     /// MOD-132 M2 P10: a person's collect of a driven run waiting at its `collect` stage. Every
     /// repo of the run still to collect is requested, with its consent out of `consents`, and the
