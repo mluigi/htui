@@ -829,7 +829,7 @@ async fn withdraw_document_link_in(
 /// foreign key takes anyway, taken early so `close_out` holds its two item rows in id order. A
 /// missing row locks nothing and answers nothing here: `close_out_link` refuses it at its place
 /// in D2's order.
-async fn key_share_item(conn: &mut PgConnection, id: ItemId) -> Result<()> {
+pub(super) async fn key_share_item(conn: &mut PgConnection, id: ItemId) -> Result<()> {
     sqlx::query_scalar!(
         r#"SELECT 1 AS "one!" FROM item WHERE id = $1 FOR KEY SHARE"#,
         id.as_uuid(),
@@ -1157,7 +1157,7 @@ const DELETE_PERSONA_PASSES: u32 = 3;
 /// waits for the delete and finds the item gone. Three for [`DELETE_ATTEMPTS`]'s reasons: a cycle
 /// needs a writer that already holds the item, and a steady stream of them must not hang the
 /// close-out.
-const CLOSE_OUT_ATTEMPTS: u32 = 3;
+pub(super) const CLOSE_OUT_ATTEMPTS: u32 = 3;
 
 /// Opens a transaction at `REPEATABLE READ`, which is where the two delete paths count (review M1).
 ///
@@ -15428,8 +15428,34 @@ impl PgStore {
         summary: NewDocument,
         commits: &[RunStepCommit],
     ) -> Result<std::result::Result<Document, sqlx::Error>> {
-        let (resolution, names) = (accept.resolution, accept.names);
         let mut tx = self.pool.begin().await.map_err(map_sqlx)?;
+        match Box::pin(Self::close_out_on(&mut tx, item, accept, summary, commits)).await? {
+            Ok(written) => {
+                tx.commit().await.map_err(map_sqlx)?;
+                Ok(Ok(written))
+            }
+            Err(err) => Ok(Err(err)),
+        }
+    }
+
+    /// The close-out's statements on the caller's transaction `tx`, from its first lock to the
+    /// item's close, without the commit (MOD-135 M3): `close_out_accepted_once` commits it, and
+    /// `pg/draft.rs`'s `close_out_with_follow_ups` mints and links the accepted drafts after it in
+    /// the same transaction. `Ok(Err(_))` is the driver's `40P01`/`40001` at the item lock, which
+    /// the caller rolls back and may run again. A refusal answers before any write, so a caller
+    /// that drops `tx` on it writes nothing.
+    ///
+    /// # Errors
+    ///
+    /// Every refusal and failure of `close_out_accepted` but the retryable one.
+    pub(super) async fn close_out_on(
+        tx: &mut PgConnection,
+        item: ItemId,
+        accept: &CloseOutAccept,
+        summary: NewDocument,
+        commits: &[RunStepCommit],
+    ) -> Result<std::result::Result<Document, sqlx::Error>> {
+        let (resolution, names) = (accept.resolution, accept.names);
 
         // MOD-150 M2 D4: a named `duplicate` takes `propose_link`'s per-item advisory lock, so a
         // concurrent agent proposal of another canonical meets the second-canonical check rather
@@ -15438,7 +15464,7 @@ impl PgStore {
         // item row; the other order would deadlock against it.
         if resolution == Resolution::Duplicate && names.is_some() {
             Box::pin(advisory_xact_lock(
-                &mut tx,
+                tx,
                 format!("item_link:duplicates:{item}"),
             ))
             .await?;
@@ -15474,7 +15500,7 @@ impl PgStore {
         // and wait on the other's (`40P01`).
         let named = names.filter(|named| *named != item);
         if let Some(named) = named.filter(|named| named.as_uuid() < item.as_uuid()) {
-            Box::pin(key_share_item(&mut tx, named)).await?;
+            Box::pin(key_share_item(tx, named)).await?;
         }
         // MOD-135 R2a: the likeliest wait of this transaction a cycle closes on. A
         // `delete_project` holds the item `FOR NO KEY UPDATE` and its cascade then waits on a
@@ -15482,7 +15508,10 @@ impl PgStore {
         // again. Narrower windows against the same delete are not retried and surface `40P01`:
         // the requirements' `FOR SHARE` with several re-confirms (the cascade takes them in scan
         // order), the named item's `key_share_item` mid-cascade, and the commit upsert against
-        // `release_repo_references`. Each needs a project delete during this close-out.
+        // `release_repo_references`. Each needs a project delete during this close-out. With
+        // follow-ups (`pg/draft.rs`, MOD-135 M3 D4), two more: a `delete_project` cascading over
+        // a draft this write holds, met at `lock_pending`; a `delete_item_kind` setting an
+        // accepted draft's kind `NULL` while the mint waits on that kind.
         let locked = match sqlx::query!(
             r#"SELECT status     AS "status: Status",
                       project_id AS "project_id: ProjectId"
@@ -15504,7 +15533,7 @@ impl PgStore {
         };
         let status = locked.status;
         if let Some(named) = named.filter(|named| named.as_uuid() > item.as_uuid()) {
-            Box::pin(key_share_item(&mut tx, named)).await?;
+            Box::pin(key_share_item(tx, named)).await?;
         }
 
         if let Some(live) = sqlx::query!(
@@ -15592,7 +15621,7 @@ impl PgStore {
         // MOD-150 M2 D2: the link a `duplicate` or `superseded` close-out names or needs. Boxed,
         // as are the lock and the upsert, for `propose_link`'s stack reason.
         let link = Box::pin(close_out_link(
-            &mut tx,
+            tx,
             item,
             locked.project_id,
             resolution,
@@ -15647,12 +15676,12 @@ impl PgStore {
         let mut probed: Vec<StepId> = Vec::new();
         for row in commits {
             if !probed.contains(&row.run_step_id) {
-                step_exists(&mut tx, row.run_step_id).await?;
+                step_exists(tx, row.run_step_id).await?;
                 probed.push(row.run_step_id);
             }
         }
 
-        let written = insert_document(&mut tx, summary).await?;
+        let written = insert_document(tx, summary).await?;
 
         for row in commits {
             sqlx::query!(
@@ -15672,7 +15701,7 @@ impl PgStore {
         }
 
         if let Some((from, to, kind)) = link {
-            Box::pin(upsert_link(&mut tx, from, to, kind, None)).await?;
+            Box::pin(upsert_link(tx, from, to, kind, None)).await?;
         }
 
         // MOD-135 S8: the re-stamps, each to the version the person saw (checked current above,
@@ -15713,7 +15742,6 @@ impl PgStore {
             )));
         }
 
-        tx.commit().await.map_err(map_sqlx)?;
         Ok(Ok(written))
     }
 

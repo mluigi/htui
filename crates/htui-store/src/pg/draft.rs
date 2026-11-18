@@ -5,22 +5,28 @@
 //! It reuses `write.rs`'s step fence (`step_scope`), mint (`mint_on`, `mint_item`'s statement
 //! byte for byte) and link upsert, so a proposal is fenced as every step write is and an
 //! acceptance mints and links as `mint_item` and a person's link do. Proposal, acceptance and
-//! rejection are each one transaction; a refusal writes nothing, the key counter included.
+//! rejection are each one transaction; a refusal writes nothing, the key counter included. A
+//! close-out with follow-ups (MOD-135 M3) runs `write.rs`'s close-out statements (`close_out_on`)
+//! and the acceptance's mint, mark and link in one transaction, the drafts locked first.
 
 use htui_core::model::item_spec::parse_title;
 use htui_core::model::{
-    AcceptDraft, AcceptedDraft, DRAFTS_PER_RUN, Draft, DraftId, DraftRef, DraftStatus, ItemId,
-    ItemKindId, LinkKind, NewDraft, ProjectId, RunId, Scope, StepId, UserId, WaitingDraft,
+    AcceptDraft, AcceptedDraft, CloseOutAccept, CloseOutFollowUps, CloseOutWritten, DRAFTS_PER_RUN,
+    Draft, DraftId, DraftRef, DraftStatus, ItemId, ItemKindId, LinkKind, NewDocument, NewDraft,
+    NewItem, ProjectId, RunId, RunStepCommit, Scope, StepId, UserId, WaitingDraft,
 };
 use htui_core::store::draft::draft_reason_refusal;
 use htui_core::store::{
     DraftStore, Result, StepFence, StoreError, draft_body_refusal, draft_cap_reached,
-    draft_decided, draft_needs_an_item_run, draft_title_refusal, item_kind_not_in_project,
+    draft_decided, draft_needs_an_item_run, draft_title_refusal, follow_up_has_no_kind,
+    follow_up_of_another_item, item_kind_not_in_project,
 };
 use uuid::Uuid;
 
 use super::PgStore;
-use super::write::{advisory_xact_lock, mint_on, step_scope, upsert_link};
+use super::write::{
+    CLOSE_OUT_ATTEMPTS, advisory_xact_lock, key_share_item, mint_on, step_scope, upsert_link,
+};
 use crate::error::map_sqlx;
 
 /// The draft `id` locked for its decision (`FOR UPDATE OF d`): its reference, its status and
@@ -70,6 +76,171 @@ async fn kind_project(conn: &mut sqlx::PgConnection, id: ItemKindId) -> Result<O
     .fetch_optional(&mut *conn)
     .await
     .map_err(map_sqlx)
+}
+
+/// MOD-135 M3: the draft reads and writes `accept_draft` and `close_out_with_follow_ups` share,
+/// on the caller's connection. Associated fns at the trait impl's depth, so each `r#"…"#` keeps
+/// its statement's bytes and with them its `.sqlx` entry (D10).
+impl PgStore {
+    /// Draft `id` on `conn`, as [`DraftStore::draft`] reads it; `None` for an unknown id.
+    async fn draft_on(conn: &mut sqlx::PgConnection, id: DraftId) -> Result<Option<Draft>> {
+        sqlx::query_as!(
+            Draft,
+            r#"SELECT id         AS "id: DraftId",
+                      number,
+                      project_id AS "project_id: ProjectId",
+                      kind_id    AS "kind_id: ItemKindId",
+                      title,
+                      body,
+                      run_id     AS "run_id: RunId",
+                      step_id    AS "step_id: StepId",
+                      status     AS "status: DraftStatus",
+                      item_id    AS "item_id: ItemId",
+                      decided_by AS "decided_by: UserId",
+                      decided_at,
+                      reason,
+                      created_at
+                 FROM item_draft
+                WHERE id = $1"#,
+            id.as_uuid(),
+        )
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(map_sqlx)
+    }
+
+    /// Marks draft `draft` `accepted` by `by` with the minted `item`, as
+    /// [`DraftStore::accept_draft`] does, and answers the row as stored.
+    async fn mark_accepted(
+        conn: &mut sqlx::PgConnection,
+        draft: DraftId,
+        item: ItemId,
+        by: UserId,
+    ) -> Result<Draft> {
+        sqlx::query_as!(
+            Draft,
+            r#"UPDATE item_draft
+                  SET status = 'accepted', item_id = $2, decided_by = $3,
+                      decided_at = clock_timestamp()
+                WHERE id = $1
+               RETURNING id         AS "id: DraftId",
+                         number,
+                         project_id AS "project_id: ProjectId",
+                         kind_id    AS "kind_id: ItemKindId",
+                         title,
+                         body,
+                         run_id     AS "run_id: RunId",
+                         step_id    AS "step_id: StepId",
+                         status     AS "status: DraftStatus",
+                         item_id    AS "item_id: ItemId",
+                         decided_by AS "decided_by: UserId",
+                         decided_at,
+                         reason,
+                         created_at"#,
+            draft.as_uuid(),
+            item.as_uuid(),
+            by.as_uuid(),
+        )
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(map_sqlx)
+    }
+
+    /// One attempt of [`DraftStore::close_out_with_follow_ups`], whose doc is the contract.
+    /// `Ok(Err(_))` is the driver's `40P01`/`40001` at the close-out's item lock: the
+    /// transaction is rolled back with nothing written, and the caller may run it again.
+    ///
+    /// # Errors
+    ///
+    /// Every refusal and failure of `close_out_with_follow_ups` but that one.
+    async fn close_out_with_follow_ups_once(
+        &self,
+        item: ItemId,
+        accept: &CloseOutAccept,
+        follow_ups: &CloseOutFollowUps,
+        summary: NewDocument,
+        commits: &[RunStepCommit],
+    ) -> Result<std::result::Result<CloseOutWritten, sqlx::Error>> {
+        let mut tx = self.pool.begin().await.map_err(map_sqlx)?;
+        // D4 step 1, under each draft's row lock, in draft-id order: unknown or decided
+        // (`lock_pending`), proposed by a run of another item, then with no kind.
+        let mut decided = Vec::with_capacity(follow_ups.accepted.len());
+        for (&id, &minted) in &follow_ups.accepted {
+            let proposing = lock_pending(&mut tx, id).await?;
+            let row = Self::draft_on(&mut tx, id)
+                .await?
+                .ok_or_else(|| StoreError::NotFound {
+                    entity: "item_draft",
+                    id: id.to_string(),
+                })?;
+            if proposing != Some(item) {
+                return Err(StoreError::Constraint(follow_up_of_another_item(
+                    row.reference(),
+                    item,
+                )));
+            }
+            let Some(kind_id) = row.kind_id else {
+                return Err(StoreError::Constraint(follow_up_has_no_kind(
+                    row.reference(),
+                )));
+            };
+            decided.push((row, kind_id, minted));
+        }
+        // D4 step 2: the close-out's own guards and writes, unchanged.
+        let summary = match Box::pin(PgStore::close_out_on(
+            &mut tx, item, accept, summary, commits,
+        ))
+        .await?
+        {
+            Ok(summary) => summary,
+            Err(err) => return Ok(Err(err)),
+        };
+        // D4 step 3: each mint, the mark, then the `origin` link as a person's.
+        let mut written = Vec::with_capacity(decided.len());
+        for (row, kind_id, minted) in decided {
+            let new = NewItem {
+                id: minted,
+                project_id: row.project_id,
+                kind_id,
+                title: row.title,
+                body: row.body,
+                required_tags: Vec::new(),
+                touched_paths: Vec::new(),
+                priority: 0,
+                step_graph_id: None,
+                target_id: None,
+                created_by: follow_ups.decided_by,
+                box_id: follow_ups.box_id,
+            };
+            // Cannot refuse on what step 1 decided (the kind exists and is the draft's
+            // project's, MOD-112 D5), but explained as `accept_draft` explains it should a
+            // caller's id or author be refused.
+            let Some(new_item) = Box::pin(mint_on(&mut tx, &new)).await? else {
+                tx.rollback().await.map_err(map_sqlx)?;
+                return Err(self.mint_refusal(&new).await);
+            };
+            let draft =
+                Self::mark_accepted(&mut tx, row.id, new_item.id, follow_ups.decided_by).await?;
+            let origin = Box::pin(upsert_link(
+                &mut tx,
+                new_item.id,
+                item,
+                LinkKind::Origin,
+                None,
+            ))
+            .await?;
+            written.push(AcceptedDraft {
+                item: new_item,
+                draft,
+                origin: Some(origin),
+            });
+        }
+        tx.commit().await.map_err(map_sqlx)?;
+        Ok(Ok(CloseOutWritten {
+            summary,
+            follow_ups: written,
+        }))
+    }
 }
 
 impl DraftStore for PgStore {
@@ -169,29 +340,8 @@ impl DraftStore for PgStore {
     }
 
     async fn draft(&self, id: DraftId) -> Result<Option<Draft>> {
-        sqlx::query_as!(
-            Draft,
-            r#"SELECT id         AS "id: DraftId",
-                      number,
-                      project_id AS "project_id: ProjectId",
-                      kind_id    AS "kind_id: ItemKindId",
-                      title,
-                      body,
-                      run_id     AS "run_id: RunId",
-                      step_id    AS "step_id: StepId",
-                      status     AS "status: DraftStatus",
-                      item_id    AS "item_id: ItemId",
-                      decided_by AS "decided_by: UserId",
-                      decided_at,
-                      reason,
-                      created_at
-                 FROM item_draft
-                WHERE id = $1"#,
-            id.as_uuid(),
-        )
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(map_sqlx)
+        let mut conn = self.pool.acquire().await.map_err(map_sqlx)?;
+        Self::draft_on(&mut conn, id).await
     }
 
     async fn draft_of_item(&self, item: ItemId) -> Result<Option<Draft>> {
@@ -295,11 +445,19 @@ impl DraftStore for PgStore {
     /// Plan D6, in `MemStore`'s order: the pending check under the draft's row lock, a known kind
     /// of another project, the mint (`mint_item`'s statement), the mark, then the `origin` link
     /// as a person's. A refused mint rolls the transaction back, so no key number is consumed,
-    /// and is then explained as `mint_item` explains it.
+    /// and is then explained as `mint_item` explains it. Locks: the draft, then the proposing
+    /// item `FOR KEY SHARE` (MOD-135 M3 D4), then the key counter.
     async fn accept_draft(&self, accept: AcceptDraft) -> Result<AcceptedDraft> {
         let new = accept.item;
         let mut tx = self.pool.begin().await.map_err(map_sqlx)?;
         let proposing = lock_pending(&mut tx, accept.draft).await?;
+        // MOD-135 M3 D4: the `origin` insert's foreign-key lock on the proposing item, taken
+        // before the mint holds the key counter. A close-out accepting a sibling draft of the
+        // same `(project, prefix)` holds the item `FOR UPDATE` and then mints; had this accept
+        // held the counter while it waited on the item, the two would close a cycle (`40P01`).
+        if let Some(to) = proposing {
+            key_share_item(&mut tx, to).await?;
+        }
         if let Some(project) = kind_project(&mut tx, new.kind_id).await?
             && project != new.project_id
         {
@@ -312,33 +470,7 @@ impl DraftStore for PgStore {
             tx.rollback().await.map_err(map_sqlx)?;
             return Err(self.mint_refusal(&new).await);
         };
-        let draft = sqlx::query_as!(
-            Draft,
-            r#"UPDATE item_draft
-                  SET status = 'accepted', item_id = $2, decided_by = $3,
-                      decided_at = clock_timestamp()
-                WHERE id = $1
-               RETURNING id         AS "id: DraftId",
-                         number,
-                         project_id AS "project_id: ProjectId",
-                         kind_id    AS "kind_id: ItemKindId",
-                         title,
-                         body,
-                         run_id     AS "run_id: RunId",
-                         step_id    AS "step_id: StepId",
-                         status     AS "status: DraftStatus",
-                         item_id    AS "item_id: ItemId",
-                         decided_by AS "decided_by: UserId",
-                         decided_at,
-                         reason,
-                         created_at"#,
-            accept.draft.as_uuid(),
-            item.id.as_uuid(),
-            new.created_by.as_uuid(),
-        )
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(map_sqlx)?;
+        let draft = Self::mark_accepted(&mut tx, accept.draft, item.id, new.created_by).await?;
         let origin = match proposing {
             Some(to) => Some(upsert_link(&mut tx, item.id, to, LinkKind::Origin, None).await?),
             None => None,
@@ -394,5 +526,40 @@ impl DraftStore for PgStore {
         .map_err(map_sqlx)?;
         tx.commit().await.map_err(map_sqlx)?;
         Ok(draft)
+    }
+
+    /// MOD-135 M3 D3, D4: the drafts are locked `FOR UPDATE` first, in id order
+    /// (`lock_pending`), then the close-out takes its advisory lock, requirement locks and item
+    /// lock (`close_out_on`), then each draft is minted, marked and linked; one transaction, so
+    /// a refusal anywhere writes nothing. Drafts come before the item because `accept_draft`
+    /// locks its draft and only then the proposing item (`FOR KEY SHARE`, the `origin` insert's
+    /// foreign key): the other order would hold the item while waiting on a draft an accept
+    /// holds while it waits on the item. With drafts first, whichever transaction reaches a draft
+    /// first runs to its commit and the other reads it decided. A `40P01` at the close-out's item
+    /// lock re-runs the whole write, as `close_out_accepted` does (`CLOSE_OUT_ATTEMPTS`).
+    async fn close_out_with_follow_ups(
+        &self,
+        item: ItemId,
+        accept: &CloseOutAccept,
+        follow_ups: &CloseOutFollowUps,
+        summary: NewDocument,
+        commits: &[RunStepCommit],
+    ) -> Result<CloseOutWritten> {
+        let mut attempt = 1;
+        loop {
+            match Box::pin(self.close_out_with_follow_ups_once(
+                item,
+                accept,
+                follow_ups,
+                summary.clone(),
+                commits,
+            ))
+            .await?
+            {
+                Ok(written) => return Ok(written),
+                Err(_) if attempt < CLOSE_OUT_ATTEMPTS => attempt += 1,
+                Err(err) => return Err(map_sqlx(err)),
+            }
+        }
     }
 }

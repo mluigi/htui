@@ -2517,6 +2517,30 @@ impl htui_core::store::DraftStore for Writer {
             }
         }
     }
+
+    async fn close_out_with_follow_ups(
+        &self,
+        item: ItemId,
+        accept: &CloseOutAccept,
+        follow_ups: &htui_core::model::CloseOutFollowUps,
+        summary: NewDocument,
+        commits: &[RunStepCommit],
+    ) -> Result<htui_core::model::CloseOutWritten> {
+        match self {
+            Self::Memory(store) => {
+                htui_core::store::DraftStore::close_out_with_follow_ups(
+                    store, item, accept, follow_ups, summary, commits,
+                )
+                .await
+            }
+            Self::Online(pg) => {
+                htui_core::store::DraftStore::close_out_with_follow_ups(
+                    pg, item, accept, follow_ups, summary, commits,
+                )
+                .await
+            }
+        }
+    }
 }
 
 #[cfg(test)]

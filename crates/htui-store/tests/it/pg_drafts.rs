@@ -1,18 +1,20 @@
 //! MOD-112 M5's draft store (`htui_core::store::DraftStore`, plan D1-D8) over Postgres: the
-//! eleven `DRAFT_CASES` against `PgStore`, then what only Postgres can show (two accepts racing
-//! one draft, a refused accept rolling the key counter back) and the `Writer`'s forwarding.
+//! thirteen `DRAFT_CASES` against `PgStore`, then what only Postgres can show (two accepts racing
+//! one draft, a refused accept rolling the key counter back, a close-out racing an accept of its
+//! follow-ups) and the `Writer`'s forwarding.
 //!
 //! Each conformance case gets its own database, as `pg_conformance.rs` does: every case writes.
 
 use htui_core::fixtures::ids;
 use htui_core::model::{
-    AcceptDraft, DraftId, DraftStatus, GraphSnapshot, ItemId, ItemKindId, NewDraft, NewItem,
-    NewRun, NewRunStep, ProjectId, RunId, RunMode, Scope, StepId, StepRole,
+    AcceptDraft, CloseOutAccept, CloseOutFollowUps, DocumentId, DraftId, DraftStatus,
+    GraphSnapshot, ItemId, ItemKindId, NewDocument, NewDraft, NewItem, NewRun, NewRunStep,
+    ProjectId, RunId, RunMode, Scope, Status, StepId, StepRole,
 };
 use htui_core::store::draft::conformance::{DRAFT_CASES, run_draft_case};
 use htui_core::store::{
-    DraftStore, MemStore, ReadStore, StepFence, StoreError, WriteStore, draft_cap_reached,
-    draft_decided, item_kind_not_in_project,
+    DraftStore, MemStore, ReadStore, StepFence, StoreError, WorkerStore, WriteStore,
+    draft_cap_reached, draft_decided, item_kind_not_in_project,
 };
 use htui_store::Writer;
 use htui_store::identity::Identity;
@@ -130,8 +132,9 @@ async fn pg_store_draft_conformance() {
 fn draft_case_list_matches_mem_store() {
     assert_eq!(
         DRAFT_CASES.len(),
-        11,
-        "MOD-112 M5's eleven draft cases, the count htui-core's draft_store pins for MemStore"
+        13,
+        "MOD-112 M5's eleven draft cases and MOD-135 M3's two, the count htui-core's draft_store \
+         pins for MemStore"
     );
 }
 
@@ -489,6 +492,229 @@ async fn an_accept_racing_a_reject_has_one_winner() {
         other => panic!("exactly one decision wins, got {other:?}"),
     }
     db.drop_db().await;
+}
+
+/// A draft of `ANA-1` (`htui` `FEAT`, titled `title`), proposed from `RUN_3`'s
+/// `STEP_R3_RESEARCH_A`: the demo's finished, landed item with no live run, so its close-out
+/// passes every guard of its own.
+async fn ana_1_draft(store: &PgStore, title: &str) -> htui_core::model::Draft {
+    store
+        .propose_draft(
+            StepFence::Unleased,
+            new_draft(ids::STEP_R3_RESEARCH_A, title),
+        )
+        .await
+        .expect("propose a draft of ANA-1")
+}
+
+/// `ANA-1`'s close-out as its checklist proposes it (no re-confirmation), its summary, and the
+/// fixture user's follow-ups `accepted`.
+async fn ana_1_close_out(
+    store: &PgStore,
+    accepted: impl IntoIterator<Item = (DraftId, ItemId)>,
+) -> (CloseOutAccept, NewDocument, CloseOutFollowUps) {
+    let list = WorkerStore::close_out_checklist(store, ids::HTUI_ANA_1)
+        .await
+        .expect("ANA-1's checklist");
+    let accept = CloseOutAccept {
+        resolution: list.proposed,
+        names: None,
+        reconfirm: Vec::new(),
+    };
+    let summary = NewDocument {
+        id: DocumentId::new(),
+        item_id: ids::HTUI_ANA_1,
+        kind: "summary".to_owned(),
+        title: "summary of ANA-1".to_owned(),
+        body: String::new(),
+        produced_by_step_id: None,
+        created_by: ids::USER,
+        created_at: chrono::Utc::now(),
+    };
+    let follow_ups = CloseOutFollowUps {
+        accepted: accepted.into_iter().collect(),
+        decided_by: ids::USER,
+        box_id: Some(ids::BOX),
+    };
+    (accept, summary, follow_ups)
+}
+
+/// The number of `summary` documents of `ANA-1`.
+async fn ana_1_summaries(store: &PgStore) -> usize {
+    WorkerStore::documents(store, ids::HTUI_ANA_1)
+        .await
+        .expect("ANA-1's documents")
+        .iter()
+        .filter(|head| head.kind == "summary")
+        .count()
+}
+
+/// `ANA-1`'s status.
+async fn ana_1_status(store: &PgStore) -> Status {
+    WorkerStore::item(store, ids::HTUI_ANA_1)
+        .await
+        .expect("read ANA-1")
+        .expect("ANA-1 exists")
+        .status
+}
+
+/// Opens a second pooled connection beside the first, so the two writes of a race below start
+/// together rather than one waiting out the other's connect.
+async fn warm_pool(store: &PgStore) {
+    let (a, b) = tokio::join!(
+        ReadStore::item(store, ids::HTUI_ANA_1),
+        ReadStore::item(store, ids::HTUI_ANA_2),
+    );
+    a.and(b).expect("warm the pool");
+}
+
+/// Whether `answer` is the driver's `40P01`, which neither race below may answer.
+fn is_deadlock<T>(answer: &Result<T, StoreError>) -> bool {
+    matches!(answer, Err(StoreError::Backend(text)) if text.contains("40P01") || text.contains("deadlock"))
+}
+
+/// MOD-135 M3 D4: a close-out accepting a follow-up races a waiting-list acceptance of the same
+/// draft. Both lock the draft first, so whichever reaches it runs to its commit and the other
+/// reads it decided: exactly one mints an item for it, and no answer is a deadlock. Ten rounds,
+/// each on a fresh database.
+#[tokio::test]
+async fn a_close_out_racing_an_accept_of_its_follow_up_has_one_winner() {
+    for round in 0..10 {
+        let Some(db) = Box::pin(common::demo_db()).await else {
+            return;
+        };
+        let store = &db.store;
+        let draft = ana_1_draft(store, "raced follow-up").await;
+        let summaries = ana_1_summaries(store).await;
+        let minted_by_close = ItemId::new();
+        let (accept, summary, follow_ups) =
+            ana_1_close_out(store, [(draft.id, minted_by_close)]).await;
+        let item = new_item(ids::PROJECT_HTUI, ids::KIND_HTUI_FEAT, "accepted");
+        warm_pool(store).await;
+        let (closed, accepted) = tokio::join!(
+            store.close_out_with_follow_ups(ids::HTUI_ANA_1, &accept, &follow_ups, summary, &[]),
+            store.accept_draft(AcceptDraft {
+                draft: draft.id,
+                item: item.clone(),
+            }),
+        );
+        assert!(
+            !is_deadlock(&closed) && !is_deadlock(&accepted),
+            "round {round}: no deadlock, got {closed:?} / {accepted:?}"
+        );
+        let decided =
+            StoreError::Constraint(draft_decided(draft.reference(), DraftStatus::Accepted));
+        let by_close = ReadStore::item(store, minted_by_close)
+            .await
+            .expect("read the close-out's item");
+        let by_accept = ReadStore::item(store, item.id)
+            .await
+            .expect("read the accept's item");
+        let stored = store
+            .draft(draft.id)
+            .await
+            .expect("read the draft")
+            .expect("the draft is kept");
+        match (closed, accepted) {
+            (Ok(written), Err(lost)) => {
+                assert_eq!(lost, decided, "round {round}: the accept reads it accepted");
+                assert_eq!(
+                    written
+                        .follow_ups
+                        .iter()
+                        .map(|row| row.item.id)
+                        .collect::<Vec<_>>(),
+                    vec![minted_by_close],
+                    "round {round}: the close-out minted the follow-up"
+                );
+                assert!(by_close.is_some(), "round {round}: its item is stored");
+                assert_eq!(
+                    by_accept, None,
+                    "round {round}: the lost accept minted nothing"
+                );
+                assert_eq!(stored.item_id, Some(minted_by_close), "round {round}");
+                assert_eq!(ana_1_status(store).await, Status::Closed, "round {round}");
+                assert_eq!(ana_1_summaries(store).await, summaries + 1, "round {round}");
+            }
+            (Err(lost), Ok(won)) => {
+                assert_eq!(
+                    lost, decided,
+                    "round {round}: the close-out reads it accepted"
+                );
+                assert_eq!(won.item.id, item.id, "round {round}");
+                assert!(
+                    by_accept.is_some(),
+                    "round {round}: the accept's item is stored"
+                );
+                assert_eq!(
+                    by_close, None,
+                    "round {round}: the lost close-out minted nothing"
+                );
+                assert_eq!(stored.item_id, Some(item.id), "round {round}");
+                assert_ne!(
+                    ana_1_status(store).await,
+                    Status::Closed,
+                    "round {round}: ANA-1 is still open"
+                );
+                assert_eq!(
+                    ana_1_summaries(store).await,
+                    summaries,
+                    "round {round}: no new summary"
+                );
+            }
+            other => panic!("round {round}: exactly one decision wins, got {other:?}"),
+        }
+        db.drop_db().await;
+    }
+}
+
+/// MOD-135 M3 D4's fact-check amendment: a close-out accepting `d1` races a waiting-list
+/// acceptance of its sibling `d2`, both minting `htui` `FEAT`. The accept takes `FOR KEY SHARE`
+/// on the proposing item before its mint holds the key counter, so it never holds the counter
+/// while it waits on the closing item: both answer, two items with distinct numbers, and no
+/// answer is a deadlock. Ten rounds, each on a fresh database.
+#[tokio::test]
+async fn a_close_out_racing_an_accept_of_a_sibling_draft_never_deadlocks() {
+    for round in 0..10 {
+        let Some(db) = Box::pin(common::demo_db()).await else {
+            return;
+        };
+        let store = &db.store;
+        let d1 = ana_1_draft(store, "closed with ANA-1").await;
+        let d2 = ana_1_draft(store, "accepted from the waiting list").await;
+        let (accept, summary, follow_ups) = ana_1_close_out(store, [(d1.id, ItemId::new())]).await;
+        warm_pool(store).await;
+        let (closed, accepted) = tokio::join!(
+            store.close_out_with_follow_ups(ids::HTUI_ANA_1, &accept, &follow_ups, summary, &[]),
+            store.accept_draft(AcceptDraft {
+                draft: d2.id,
+                item: new_item(ids::PROJECT_HTUI, ids::KIND_HTUI_FEAT, "sibling"),
+            }),
+        );
+        assert!(
+            !is_deadlock(&closed) && !is_deadlock(&accepted),
+            "round {round}: no deadlock, got {closed:?} / {accepted:?}"
+        );
+        let written = closed.unwrap_or_else(|err| panic!("round {round}: the close-out: {err}"));
+        let won = accepted.unwrap_or_else(|err| panic!("round {round}: the accept: {err}"));
+        let minted = &written.follow_ups[0].item;
+        assert_eq!(
+            (minted.key_prefix.as_str(), won.item.key_prefix.as_str()),
+            ("FEAT", "FEAT"),
+            "round {round}"
+        );
+        assert_ne!(
+            minted.key_number, won.item.key_number,
+            "round {round}: two FEAT numbers"
+        );
+        assert_eq!(ana_1_status(store).await, Status::Closed, "round {round}");
+        assert_eq!(
+            won.origin.map(|link| link.to_item_id),
+            Some(ids::HTUI_ANA_1),
+            "round {round}: the accept links to the now-closed ANA-1"
+        );
+        db.drop_db().await;
+    }
 }
 
 /// Review R1 L6, L7: the reason's CHECK backs the store's cap (`chk_item_draft_reason_size`,
