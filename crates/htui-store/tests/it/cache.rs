@@ -1036,15 +1036,18 @@ async fn the_mirror_lists_waiting_candidates_like_postgres() {
     assert_eq!(
         mirrored.iter().map(|row| row.item.id).collect::<Vec<_>>(),
         vec![
+            ids::HTUI_ANA_1,
             ids::HTUI_ANA_2,
             ids::HTUI_FEAT_2,
             ids::HTUI_FEAT_3,
             minted,
             stopped,
             ids::HTUI_TOOL_1,
+            ids::AGY_ANA_1,
             ids::AGY_FIX_1
         ],
-        "ANA-2, FEAT-2, FEAT-3, the two minted items and TOOL-1 of htui, then agy's FIX-1"
+        "ANA-1 (its close-out, MOD-135 S11), ANA-2, FEAT-2, FEAT-3, the two minted items and \
+         TOOL-1 of htui, then agy's ANA-1 (its close-out) and FIX-1"
     );
     assert_eq!(
         mirrored
@@ -3756,6 +3759,232 @@ async fn the_mirror_derives_the_landing_like_postgres() {
             .iter()
             .any(|candidate| [ids::HTUI_ANA_1, ids::HTUI_FEAT_1].contains(&candidate.item.id)),
         "a pending landing and an older run's refusal are not waiting"
+    );
+
+    teardown(db, &[&cache]).await;
+}
+
+/// MOD-135 M1 (S1, S2, S5): the mirror derives the `close-out` waiting row and the close-out
+/// checklist exactly as Postgres does. `htui:ANA-1` (`RUN_3`, `done`) gets a `landed` record, a
+/// suspect citation and an open `parent` child (`htui:FEAT-1`), so it waits for its close-out;
+/// `agy:ANA-1` (`RUN_7`, `done`) gets a `pending` record, so it does not; `htui:FEAT-1` is still
+/// running. One pass, then the waiting list and the three checklists are compared, Postgres
+/// against the mirror.
+#[tokio::test]
+async fn the_mirror_derives_close_out_rows_and_checklists_like_postgres() {
+    use htui_core::model::{NewRequirement, Priority, RequirementPatch, RequirementUpdate};
+
+    let Some(db) = common::demo_db().await else {
+        return;
+    };
+    let store = &db.store;
+    let repo = |project: ProjectId, name: &'static str| {
+        let pool = db.pool.clone();
+        async move {
+            sqlx::query_scalar::<_, uuid::Uuid>(
+                "INSERT INTO repo (project_id, name, is_primary) VALUES ($1, $2, false) \
+                 RETURNING id",
+            )
+            .bind(project.as_uuid())
+            .bind(name)
+            .fetch_one(&pool)
+            .await
+            .expect("a repo for the records to key on")
+        }
+    };
+    let (htui, agy) = (
+        repo(ids::PROJECT_HTUI, "htui").await,
+        repo(ids::PROJECT_AGY, "agy").await,
+    );
+    let record = |run: RunId, repo: uuid::Uuid, project: ProjectId, landed: bool| {
+        let pool = db.pool.clone();
+        async move {
+            sqlx::query(
+                "INSERT INTO integration (run_id, repo_id, project_id, mode, remote, \
+                                          target_branch, state, landed_hash) \
+                 VALUES ($1, $2, $3, 'push', 'https://forge.invalid/x.git', 'main', \
+                         CASE WHEN $4 THEN 'landed' ELSE 'pending' END, \
+                         CASE WHEN $4 THEN 'd4e5f6a7' END)",
+            )
+            .bind(run.as_uuid())
+            .bind(repo)
+            .bind(project.as_uuid())
+            .bind(landed)
+            .execute(&pool)
+            .await
+            .expect("an integration record");
+        }
+    };
+    record(ids::RUN_3, htui, ids::PROJECT_HTUI, true).await;
+    record(ids::RUN_7, agy, ids::PROJECT_AGY, false).await;
+
+    sqlx::query("INSERT INTO item_link (from_item_id, to_item_id, kind) VALUES ($1, $2, 'parent')")
+        .bind(ids::HTUI_FEAT_1.as_uuid())
+        .bind(ids::HTUI_ANA_1.as_uuid())
+        .execute(&db.pool)
+        .await
+        .expect("htui:FEAT-1 is a child of htui:ANA-1");
+
+    let cited = store
+        .mint_requirement(
+            ids::AREA_ENT,
+            NewRequirement {
+                id: htui_core::model::RequirementId::new(),
+                body: "Close-out reads its suspect citations.".to_owned(),
+                rationale: String::new(),
+                priority: Priority::Must,
+                created_by: ids::USER,
+                box_id: None,
+                refines_id: None,
+            },
+        )
+        .await
+        .expect("mint a requirement");
+    store
+        .cite(ids::HTUI_ANA_1, cited.id, CitationKind::Addresses, None)
+        .await
+        .expect("cite it from htui:ANA-1");
+    let amended = store
+        .amend_requirement(
+            cited.id,
+            cited.version,
+            RequirementPatch {
+                body: Some("Close-out reads every suspect citation.".to_owned()),
+                rationale: None,
+                priority: None,
+                author_id: ids::USER,
+                box_id: None,
+                reason: "amended".to_owned(),
+            },
+            ids::HTUI_FIX_1,
+        )
+        .await
+        .expect("amend it");
+    assert!(
+        matches!(amended, RequirementUpdate::Updated(_)),
+        "the amend moves the requirement on, so the citation is suspect"
+    );
+
+    let cache = open_cache(&db).await;
+    run_pass(&db.pool, &cache, &all_projects(), &settings(&db, 20))
+        .await
+        .expect("one pass");
+    assert_eq!(mirror_count(cache.pool(), "integration").await, 2);
+    let scope = Scope {
+        workspace_id: ids::WORKSPACE_PLATFORM,
+        project_ids: all_projects(),
+    };
+
+    let mirrored = cache
+        .waiting_candidates(&scope)
+        .await
+        .expect("cache waiting_candidates");
+    assert_eq!(
+        mirrored,
+        store
+            .waiting_candidates(&scope)
+            .await
+            .expect("pg waiting_candidates"),
+        "the waiting candidates, `close_out` included"
+    );
+    let close_out = |item| {
+        mirrored
+            .iter()
+            .find(|candidate| candidate.item.id == item)
+            .and_then(|candidate| candidate.close_out)
+    };
+    let waiting = close_out(ids::HTUI_ANA_1).expect("htui:ANA-1 waits for its close-out");
+    assert_eq!(waiting.run, ids::RUN_3);
+    let run_3 = store
+        .run(ids::RUN_3)
+        .await
+        .expect("read RUN_3")
+        .expect("RUN_3 exists");
+    let record_at: chrono::DateTime<Utc> =
+        sqlx::query_scalar("SELECT updated_at FROM integration WHERE run_id = $1")
+            .bind(ids::RUN_3.as_uuid())
+            .fetch_one(&db.pool)
+            .await
+            .expect("RUN_3's record");
+    assert_eq!(
+        (waiting.run_queued_at, waiting.since),
+        (run_3.queued_at, run_3.updated_at.max(record_at)),
+        "since: the later of the run's and its records' `updated_at`"
+    );
+    assert_eq!(
+        close_out(ids::AGY_ANA_1),
+        None,
+        "a pending record is not settled"
+    );
+
+    for item in [ids::HTUI_ANA_1, ids::AGY_ANA_1, ids::HTUI_FEAT_1] {
+        assert_eq!(
+            cache
+                .close_out_checklist(item)
+                .await
+                .expect("cache close_out_checklist"),
+            store
+                .close_out_checklist(item)
+                .await
+                .expect("pg close_out_checklist"),
+            "the checklist of {item}"
+        );
+    }
+    let list = cache
+        .close_out_checklist(ids::HTUI_ANA_1)
+        .await
+        .expect("cache close_out_checklist");
+    assert!(list.waiting && list.landed && list.finished);
+    assert!(
+        list.suspect
+            .iter()
+            .any(|row| row.requirement.id == cited.id),
+        "the amended citation is suspect, got {:?}",
+        list.suspect
+    );
+    assert_eq!(
+        list.open_children
+            .iter()
+            .map(|child| child.item)
+            .collect::<Vec<_>>(),
+        [ids::HTUI_FEAT_1],
+        "the open child"
+    );
+    assert_eq!(
+        list.records
+            .iter()
+            .map(|row| (row.repo_name.as_str(), row.record.state))
+            .collect::<Vec<_>>(),
+        [("htui", htui_core::model::IntegrationState::Landed)]
+    );
+    let pending = cache
+        .close_out_checklist(ids::AGY_ANA_1)
+        .await
+        .expect("cache close_out_checklist");
+    assert!(!pending.landed && !pending.waiting && pending.finished);
+    assert_eq!(
+        pending.proposed,
+        Resolution::Withdrawn,
+        "an unlanded finished item proposes `withdrawn`"
+    );
+    assert!(
+        !pending.closable.contains(&Resolution::Done),
+        "and cannot close as `done`"
+    );
+    let running = cache
+        .close_out_checklist(ids::HTUI_FEAT_1)
+        .await
+        .expect("cache close_out_checklist");
+    assert!(
+        running.live_run.is_some() && running.closable.is_empty(),
+        "a live run closes nothing"
+    );
+    let unknown = cache
+        .close_out_checklist(htui_core::model::ItemId::new())
+        .await;
+    assert!(
+        matches!(unknown, Err(StoreError::NotFound { entity: "item", .. })),
+        "an unknown item is NotFound, got {unknown:?}"
     );
 
     teardown(db, &[&cache]).await;
