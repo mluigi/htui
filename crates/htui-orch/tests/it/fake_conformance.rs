@@ -15,7 +15,7 @@ impl CaseHarness for Demo {
 fn cases_len_is_pinned() {
     assert_eq!(
         CASES.len(),
-        295,
+        296,
         "73 before MOD-41; CLEAN-4 makes it 74, T1's fenced capture (plan D1) 75, T9's eleven hand-back \
          cases (plan D12, OQ-6) 86, MOD-37 review L1's crashed rejection handed back 87, MOD-26's \
          five persona cases (plan D9, D12, D13) 92, MOD-37 M4's R-49 admission pin 93, MOD-73's \
@@ -91,7 +91,7 @@ fn cases_len_is_pinned() {
          `pull_request` run's walk, a prepared repo's checkout path) 288, and MOD-166 M1 T5's \
          four capture pin and stamp cases (D6, D7: paths pinned, missing paths dropped, cited keys \
          stamped, no pin without a commit) 292, and MOD-166 M1 F2's three (a pin in the repo \
-         keeping the most paths, an isolator error as no pin, a refused pin written unpinned) 295"
+         keeping the most paths, an isolator error as no pin, a refused pin written unpinned) 295, and MOD-135 M1's auto-mode close-out stop 296"
     );
 }
 

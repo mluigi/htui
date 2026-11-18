@@ -3194,8 +3194,10 @@ where
     /// resolution records a link and refuses everything else (R-ENT-9). A key no item holds is
     /// `Store(NotFound { entity: "item", id: <key> })`, with nothing written. A name on a
     /// resolution that records no link is the store's `close_out_names_no_link`, answered before
-    /// the lookup (review L5) and after the close-out law's `resolution_not_closable`, as the store
-    /// orders them, so an unknown key does not turn it into `NotFound`.
+    /// the lookup (review L5) and after the close-out law's `resolution_not_closable` and then
+    /// MOD-135 S4's landed-work refusal (`close_out_landed_refusal` over the latest graph run's
+    /// records), as the store orders them: law, landed, then the name. So an unknown key does not
+    /// turn either refusal into `NotFound`.
     async fn close_out(
         &self,
         item: ItemId,
@@ -3217,6 +3219,20 @@ where
                         resolution,
                     ),
                 )));
+            }
+            // MOD-135 S4: then the landed-work law, before the name.
+            if resolution.needs_landed_work()
+                && let Some(latest) = htui_core::model::latest_graph_run(&reads.runs)
+            {
+                let records = self.parts.store.integrations(latest.id).await?;
+                if let Some(why) = htui_core::store::traits::close_out_landed_refusal(
+                    item,
+                    resolution,
+                    latest.id,
+                    records.iter().map(|record| (record.repo_id, record.state)),
+                ) {
+                    return Err(EngineError::Store(StoreError::Constraint(why)));
+                }
             }
             return Err(EngineError::Store(StoreError::Constraint(
                 htui_core::store::traits::close_out_names_no_link(resolution),
@@ -23490,6 +23506,122 @@ mod tests {
         );
         let row = harness.orch.item(ids::HTUI_ANA_2).await;
         assert_eq!((row.status, row.resolution), (Status::Open, None));
+    }
+
+    /// MOD-135 M1 S4: the engine's pre-check for a name on a linkless resolution asks the
+    /// close-out law's landed-work question before the name's, as the store orders them: a done
+    /// run whose record is still `pending` answers `close_out_needs_landed_work`, not
+    /// `close_out_names_no_link`, and nothing is written.
+    #[tokio::test]
+    async fn close_out_refuses_unlanded_work_before_a_name() {
+        use htui_core::model::{IntegrateMode, IntegrationState, RepoPatch};
+
+        let harness = Harness::new().await;
+        harness.free_feat_3().await;
+        harness
+            .repoint(ids::HTUI_FEAT_3, |phase| phase.gate = Gate::Never)
+            .await;
+        harness
+            .orch
+            .script("review", 1, ScriptedStep::review("approve", "fine"));
+        let repo = RepoId::new();
+        let row = harness
+            .orch
+            .store
+            .create_repo(NewRepo {
+                id: repo,
+                project_id: ids::PROJECT_HTUI,
+                name: "htui".to_owned(),
+                remote_url: Some("https://forge.example/o/htui.git".to_owned()),
+                default_branch: "main".to_owned(),
+                is_primary: true,
+            })
+            .await
+            .expect("the demo project has no repo yet");
+        let moved = harness
+            .orch
+            .store
+            .update_repo(
+                repo,
+                row.updated_at,
+                RepoPatch {
+                    integrate: Some(Some(IntegrateMode::Push)),
+                    ..RepoPatch::default()
+                },
+            )
+            .await
+            .expect("the repo is there");
+        assert!(matches!(moved, CasOutcome::Applied(_)), "{moved:?}");
+        // An isolator error leaves the record `pending` and the walk still rests `done`.
+        harness.orch.isolator.fail_land(IsolateError::Git(
+            "git push timed out after 120s".to_owned(),
+        ));
+        let CommandOutcome::Started { run, rest } = harness
+            .dispatch(Command::StartRun {
+                item: ids::HTUI_FEAT_3,
+                mode: RunMode::Manual,
+                repo_scope: Some(vec![repo]),
+                workspace: None,
+                on: None,
+            })
+            .await
+            .expect("the walk starts")
+        else {
+            panic!("`StartRun` answers `Started`");
+        };
+        assert_eq!(rest.run, RunStatus::Done);
+        let records = harness
+            .orch
+            .store
+            .integrations(run)
+            .await
+            .expect("MemStore never fails a read");
+        assert_eq!(
+            records
+                .iter()
+                .map(|record| record.state)
+                .collect::<Vec<_>>(),
+            [IntegrationState::Pending]
+        );
+
+        let refused = harness
+            .dispatch(Command::CloseOut {
+                item: ids::HTUI_FEAT_3,
+                resolution: Resolution::Done,
+                names: Some("FEAT-99".to_owned()),
+            })
+            .await
+            .expect_err("unlanded work does not close as `done`");
+        let expected = htui_core::store::traits::close_out_needs_landed_work(
+            ids::HTUI_FEAT_3,
+            Resolution::Done,
+            run,
+            &[(repo, IntegrationState::Pending)],
+        );
+        assert!(
+            matches!(
+                &refused,
+                EngineError::Store(htui_core::store::StoreError::Constraint(why))
+                    if *why == expected
+            ),
+            "the landed-work sentence, not the name's: {refused}"
+        );
+        let row = harness.orch.item(ids::HTUI_FEAT_3).await;
+        assert_eq!(
+            (row.status, row.resolution, row.closed_at),
+            (Status::Open, None, None)
+        );
+        assert!(
+            harness
+                .orch
+                .store
+                .documents(ids::HTUI_FEAT_3)
+                .await
+                .expect("MemStore never fails a read")
+                .iter()
+                .all(|head| head.kind != "summary"),
+            "no summary is written"
+        );
     }
 
     // -- MOD-7 milestone 4: excerpts reach a phase prompt (D107-D109, D125, D133) ---------------

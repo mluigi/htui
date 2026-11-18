@@ -12,8 +12,8 @@ use htui_core::model::link::ProposeLink;
 use htui_core::model::{
     Gate, GraphBody, GraphSnapshot, IntegrateMode, IntegrationState, Isolation, ItemFilter, ItemId,
     ItemPatch, LandOutcome, LinkKind, NewItem, NewRepo, NewRun, NewRunStep, NewStepGraph, PhaseId,
-    PhasePart, RepoId, RepoPatch, RunId, RunMode, RunStatus, Scope, Split, StepGraphId,
-    StepGraphPhase, StepId, StepRole,
+    PhasePart, RepoId, RepoPatch, Resolution, RunId, RunMode, RunStatus, Scope, Split, Status,
+    StepGraphId, StepGraphPhase, StepId, StepRole,
 };
 use htui_core::store::{CasOutcome, MemStore, ReadStore as _, StepFence, WriteStore as _};
 use htui_orch::command::{Command, CommandOutcome, EngineError, GateAnswer};
@@ -305,6 +305,78 @@ async fn an_isolator_error_leaves_the_record_pending() {
         .await
         .expect("MemStore never fails a read");
     assert_eq!(records[0].state, IntegrationState::Landed);
+}
+
+/// The close-out row of `FEAT-3`'s waiting candidate in the HTUI project; `None` when it is no
+/// candidate or waits for something else.
+async fn feat_3_close_out(orch: &FakeOrchestrator) -> Option<htui_core::model::CloseOutWaiting> {
+    orch.store
+        .waiting_candidates(&Scope {
+            workspace_id: ids::WORKSPACE_PLATFORM,
+            project_ids: vec![ids::PROJECT_HTUI],
+        })
+        .await
+        .expect("MemStore never fails a read")
+        .into_iter()
+        .find(|candidate| candidate.item.id == ids::HTUI_FEAT_3)
+        .and_then(|candidate| candidate.close_out)
+}
+
+/// MOD-135 M1 S1, S9: a finished `push` run whose record is still `pending` does not wait for a
+/// close-out yet; once a sweep lands it, the `close-out` row names the run while the item stays
+/// `open` with no resolution (nothing closes it but a person), and its checklist is landed and
+/// proposes `done`.
+#[tokio::test]
+async fn a_landed_push_run_waits_for_close_out_and_stays_open() {
+    let orch = harness(&[]).await;
+    let repo = repo(&orch, Some(REMOTE), Some(IntegrateMode::Push)).await;
+    orch.isolator.fail_land(IsolateError::Git(
+        "git push timed out after 120s".to_owned(),
+    ));
+
+    let (run, rest) = started(&orch, repo).await;
+    assert_eq!(rest, RunStatus::Done);
+    let records = orch
+        .store
+        .integrations(run)
+        .await
+        .expect("MemStore never fails a read");
+    assert_eq!(records[0].state, IntegrationState::Pending);
+    assert_eq!(
+        feat_3_close_out(&orch).await,
+        None,
+        "a pending record is not settled yet"
+    );
+    let item = orch.item(ids::HTUI_FEAT_3).await;
+    assert_eq!((item.status, item.resolution), (Status::Open, None));
+
+    assert_eq!(orch.land(Some(run)).await.expect("the pass runs"), 1);
+    let records = orch
+        .store
+        .integrations(run)
+        .await
+        .expect("MemStore never fails a read");
+    assert_eq!(records[0].state, IntegrationState::Landed);
+    assert_eq!(
+        feat_3_close_out(&orch).await.map(|close_out| close_out.run),
+        Some(run),
+        "the landed run waits for its close-out"
+    );
+    let item = orch.item(ids::HTUI_FEAT_3).await;
+    assert_eq!(
+        (item.status, item.resolution, item.closed_at),
+        (Status::Open, None, None),
+        "landing never closes the item"
+    );
+    let checklist = orch
+        .store
+        .close_out_checklist(ids::HTUI_FEAT_3)
+        .await
+        .expect("the item is there");
+    assert_eq!(
+        (checklist.landed, checklist.proposed),
+        (true, Resolution::Done)
+    );
 }
 
 /// F2 M1: an isolator error for a remote skips the pass's later records for that remote (they
