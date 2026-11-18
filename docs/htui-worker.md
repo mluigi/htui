@@ -543,7 +543,8 @@ refuses the database anyway ("schema is newer than this htui").
 The [liveness labels](#is-it-working) need `0048_liveness_evidence.sql`. A worker already running
 when a TUI applies it keeps walking, but no older `htui` that executes on a box (a worker, or a TUI
 on a `tui` box) ever records the executor's check-in, so that box's queued runs read
-`⊗ no worker`, `never seen`, until it is restarted on the upgraded binary. Events stored before the migration read as no stored event.
+`⊗ no worker`, `never seen`, until it is restarted on the upgraded binary. Events stored before
+the migration read as no stored event.
 
 ## Where the DSN comes from
 
