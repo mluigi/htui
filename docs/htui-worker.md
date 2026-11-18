@@ -227,9 +227,10 @@ Two consequences of recovering "as after a crash":
 
 **The Runs pane follows the run** without re-selecting the item. A TUI connected to Postgres
 listens for the database's notifications (`LISTEN htui_hint`): every write any process makes to a
-run, its steps, its permission requests, its commands, its follow-ups or its session log tells
-every TUI which item and run moved. The pane re-reads the item's runs within about a second of a
-worker's write, on this box or another, and its tool-call chips move as the agent's log grows. A
+run, its steps, its permission requests, its commands, its follow-ups, its plan, its collects, its
+landings or its session log tells every TUI which item and run moved, so a collect settled on
+another box or a landing's outcome shows as soon as one on this box would, even on a `done` run.
+The pane re-reads the item's runs within about a second of a worker's write, on this box or another, and its tool-call chips move as the agent's log grows. A
 replay of a step another process is running (**Chat**, the step's log read-only) follows it the same
 way: its header reads `following` while new rows arrive, and goes back to `read-only` when the step
 rests.
@@ -246,10 +247,13 @@ rests.
   never arrives.
 - **A notification can be lost.** Postgres keeps none for a listener that is not connected: what
   is written while the TUI's listening connection is down (the server restarted, the network
-  dropped, the connection was killed) is never told to it. When the listener connects again, every
-  Runs pane re-reads its item and every followed replay re-reads its step, so nothing written
-  meanwhile is missed for longer than that reconnect, and the polls above still bound it. A listener
-  that cannot connect logs one `warn` line and retries every 5 seconds.
+  dropped, the connection was killed) is never told to it. A connection that closes is noticed at
+  once; one that goes silent without closing (a NAT or VPN dropped it, the laptop slept) is noticed
+  by the listener's probe: after 30 seconds with no notification it asks the server a trivial query,
+  and no answer within 5 seconds counts as a lost connection, so within about 30 seconds. When the
+  listener connects again, every Runs pane re-reads its item and every followed replay re-reads its
+  step, so nothing written meanwhile is missed for longer than that reconnect, and the polls above
+  still bound it. A listener that cannot connect logs one `warn` line and retries every 5 seconds.
 
 This is a re-read, not a liveness signal: a run queued on a worker box with no worker running
 stays `queued`, and the pane cannot tell you why (MOD-43 M3). `crates/htui/tests/it/follow_pg.rs`
@@ -538,7 +542,9 @@ is clamped to 2 through 8, with a warning in the log when it was moved. The pool
 any setting is read from the database. The TUI keeps its own pool of 8, plus one connection of its
 own for listening to the database's notifications while it is online, so 9 per TUI; keep the sum
 over every running `htui` process below your server's `max_connections`. The worker holds no
-listening connection.
+listening connection. A suspended TUI (Ctrl-Z) keeps its listening connection, and Postgres holds
+every notification sent since in its shared queue until that TUI reads them, so the queue grows for
+as long as the TUI is stopped: resume it (`fg`) or quit it.
 
 ## The concepts index
 
