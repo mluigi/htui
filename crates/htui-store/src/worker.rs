@@ -10,6 +10,7 @@
 use std::collections::BTreeMap;
 
 use chrono::{DateTime, TimeDelta, Utc};
+use htui_core::model::CloseOutAccept;
 use htui_core::model::link::{
     DocumentLink, ItemLink, LinkGraph, ProposeDocumentLink, ProposeLink, WithdrawDocumentLink,
     WithdrawLink,
@@ -476,6 +477,15 @@ impl htui_core::store::WorkerStore for PgStore {
         commits: &[RunStepCommit],
     ) -> Result<Document> {
         WriteStore::close_out(self, item, resolution, names, summary, commits).await
+    }
+    async fn close_out_accepted(
+        &self,
+        item: ItemId,
+        accept: &CloseOutAccept,
+        summary: NewDocument,
+        commits: &[RunStepCommit],
+    ) -> Result<Document> {
+        WriteStore::close_out_accepted(self, item, accept, summary, commits).await
     }
     async fn add_note(&self, note: NewNote) -> Result<Note> {
         WriteStore::add_note(self, note).await
@@ -1200,6 +1210,15 @@ impl htui_core::store::WorkerStore for Writer {
         commits: &[RunStepCommit],
     ) -> Result<Document> {
         WriteStore::close_out(self, item, resolution, names, summary, commits).await
+    }
+    async fn close_out_accepted(
+        &self,
+        item: ItemId,
+        accept: &CloseOutAccept,
+        summary: NewDocument,
+        commits: &[RunStepCommit],
+    ) -> Result<Document> {
+        WriteStore::close_out_accepted(self, item, accept, summary, commits).await
     }
     async fn add_note(&self, note: NewNote) -> Result<Note> {
         WriteStore::add_note(self, note).await

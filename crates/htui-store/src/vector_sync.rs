@@ -1738,6 +1738,12 @@ mod tests {
         async fn waiting_candidates(&self, scope: &Scope) -> StoreResult<Vec<WaitingCandidate>> {
             self.inner.waiting_candidates(scope).await
         }
+        async fn close_out_checklist(
+            &self,
+            item: ItemId,
+        ) -> StoreResult<htui_core::model::CloseOutChecklist> {
+            self.inner.close_out_checklist(item).await
+        }
         async fn memory_entries(
             &self,
             project: ProjectId,

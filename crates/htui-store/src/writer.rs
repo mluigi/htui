@@ -49,6 +49,7 @@ use htui_core::model::{
     WaitingPermission, Workspace, WorkspaceBoxPath, WorkspaceId, WorkspacePatch, WorkspaceProject,
     WorkspaceRunCounts, WorkspaceStop,
 };
+use htui_core::model::{CloseOutAccept, CloseOutChecklist};
 use htui_core::model::{CollectConsent, CollectSettle, NewRunCollect, RequestCollect, RunCollect};
 use htui_core::model::{EdgeId, GraphBody, PhasePart, StepGraphEdge};
 use htui_core::model::{Integration, LandOutcome};
@@ -348,6 +349,13 @@ impl ReadStore for Writer {
         match self {
             Self::Memory(store) => store.waiting_candidates(scope).await,
             Self::Online(pg) => pg.waiting_candidates(scope).await,
+        }
+    }
+
+    async fn close_out_checklist(&self, item: ItemId) -> Result<CloseOutChecklist> {
+        match self {
+            Self::Memory(store) => store.close_out_checklist(item).await,
+            Self::Online(pg) => pg.close_out_checklist(item).await,
         }
     }
 
@@ -1798,6 +1806,23 @@ impl WriteStore for Writer {
                 pg.close_out(item, resolution, names, summary, commits)
                     .await
             }
+        }
+    }
+
+    async fn close_out_accepted(
+        &self,
+        item: ItemId,
+        accept: &CloseOutAccept,
+        summary: NewDocument,
+        commits: &[RunStepCommit],
+    ) -> Result<Document> {
+        match self {
+            Self::Memory(store) => {
+                store
+                    .close_out_accepted(item, accept, summary, commits)
+                    .await
+            }
+            Self::Online(pg) => pg.close_out_accepted(item, accept, summary, commits).await,
         }
     }
 

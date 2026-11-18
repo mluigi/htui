@@ -39,14 +39,17 @@ use htui_core::model::{
     BoundCommand, BoundEnvPreset, BoundMcp, EnvValue, McpCandidate, McpServer, McpServerId,
     McpTransport, resolve_mcp,
 };
+use htui_core::model::{
+    CloseOutChecklist, CloseOutFacts, CloseOutRecord, CloseOutWaiting, IntegrationState, OpenChild,
+};
 use htui_core::model::{Command, CommandCandidate, CommandId, resolve_commands};
 use htui_core::model::{
     EdgeId, EdgeKind, EdgePredicate, GraphBody, GraphScope, NodeBody, PhasePart, PlanScope,
     StepGraphEdge,
 };
 use htui_core::model::{EnvPreset, EnvPresetCandidate, EnvPresetId, resolve_env_presets};
+use htui_core::model::{Integration, RefusedLanding, RunLanding};
 use htui_core::model::{PlanStatus, RunPlan, RunPlanId};
-use htui_core::model::{RefusedLanding, RunLanding};
 use htui_core::model::{RequirementStamp, SuspectReason};
 use htui_core::model::{TargetId, TargetSource};
 use htui_core::prompt::settings::SettingKey;
@@ -1692,13 +1695,15 @@ impl ReadStore for PgStore {
         Ok(counts)
     }
 
-    /// MOD-69 plan D1, D2: four reads — the candidate items, their active runs, those runs' steps,
-    /// their latest graph run's refused records (MOD-133 M2 E4) — grouped and ordered by
-    /// `WaitingCandidate::assemble`. A display read: the statements need not share a snapshot
-    /// (blueprint H-7). The run read's `status IN (...)` is `LIVE_RUN_STATUSES`' literal
-    /// (blueprint H-24). A candidate is `blocked`, owns a run at `awaiting_approval` (MOD-144), or
-    /// is `open` over a latest graph run (`kind = 'graph'`, `cancelled` skipped, by
-    /// `(queued_at, id)`) that is `done` and holds a `refused` record (MOD-133 M2 E4).
+    /// MOD-69 plan D1, D2: five reads — the candidate items, their active runs, those runs' steps,
+    /// their latest graph run's refused records (MOD-133 M2 E4) and their close-out rows (MOD-135
+    /// S1, S2) — grouped and ordered by `WaitingCandidate::assemble`. A display read: the
+    /// statements need not share a snapshot (blueprint H-7). The run read's `status IN (...)` is
+    /// `LIVE_RUN_STATUSES`' literal (blueprint H-24). A candidate is `blocked`, owns a run at
+    /// `awaiting_approval` (MOD-144), is `open` over a latest graph run (`kind = 'graph'`,
+    /// `cancelled` skipped, by `(queued_at, id)`) that is `done` and holds a `refused` record
+    /// (MOD-133 M2 E4), or waits for its close-out: `open`, no live graph run, and that latest run
+    /// `done` with every record `landed | pr_merged | pr_closed` (MOD-135 S1).
     async fn waiting_candidates(&self, scope: &Scope) -> Result<Vec<WaitingCandidate>> {
         if scope.is_empty() {
             return Ok(Vec::new());
@@ -1740,7 +1745,23 @@ impl ReadStore for PgStore {
                                             ORDER BY r.queued_at DESC, r.id DESC
                                             LIMIT 1) lr
                               JOIN integration g ON g.run_id = lr.id
-                             WHERE lr.status = 'done' AND g.state = 'refused')))
+                             WHERE lr.status = 'done' AND g.state = 'refused'))
+                    OR (i.status = 'open'
+                        AND NOT EXISTS (
+                            SELECT 1 FROM run lv
+                             WHERE lv.item_id = i.id AND lv.kind = 'graph'
+                               AND lv.status IN ('queued','running','awaiting_approval','stopped'))
+                        AND EXISTS (
+                            SELECT 1 FROM (SELECT r.id, r.status FROM run r
+                                            WHERE r.item_id = i.id AND r.kind = 'graph'
+                                              AND r.status <> 'cancelled'
+                                            ORDER BY r.queued_at DESC, r.id DESC
+                                            LIMIT 1) lr
+                             WHERE lr.status = 'done'
+                               AND NOT EXISTS (
+                                   SELECT 1 FROM integration g
+                                    WHERE g.run_id = lr.id
+                                      AND g.state NOT IN ('landed','pr_merged','pr_closed')))))
             "#,
             &projects[..],
         )
@@ -1877,9 +1898,171 @@ impl ReadStore for PgStore {
             )
         })
         .collect();
+
+        // MOD-135 S1, S2: the close-out row of each candidate the item filter's fourth arm let in,
+        // since the later of its latest graph run's `updated_at` and every record's
+        // (`GREATEST` ignores the `NULL` of a run with no records).
+        let close_outs = sqlx::query!(
+            r#"
+            SELECT i.id         AS "item_id!: ItemId",
+                   lr.id        AS "run!: RunId",
+                   lr.queued_at AS "run_queued_at!",
+                   GREATEST(lr.updated_at,
+                            (SELECT MAX(g.updated_at) FROM integration g WHERE g.run_id = lr.id))
+                                AS "since!"
+              FROM item i
+              JOIN LATERAL (
+                    SELECT r.id, r.status, r.queued_at, r.updated_at FROM run r
+                     WHERE r.item_id = i.id AND r.kind = 'graph' AND r.status <> 'cancelled'
+                     ORDER BY r.queued_at DESC, r.id DESC
+                     LIMIT 1
+                   ) lr ON true
+             WHERE i.id = ANY($1) AND i.status = 'open' AND lr.status = 'done'
+               AND NOT EXISTS (
+                   SELECT 1 FROM run lv
+                    WHERE lv.item_id = i.id AND lv.kind = 'graph'
+                      AND lv.status IN ('queued','running','awaiting_approval','stopped'))
+               AND NOT EXISTS (
+                   SELECT 1 FROM integration g
+                    WHERE g.run_id = lr.id
+                      AND g.state NOT IN ('landed','pr_merged','pr_closed'))
+            "#,
+            &item_ids[..],
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_sqlx)?
+        .into_iter()
+        .map(|row| {
+            (
+                row.item_id,
+                CloseOutWaiting {
+                    run: row.run,
+                    run_queued_at: row.run_queued_at,
+                    since: row.since,
+                },
+            )
+        })
+        .collect();
         Ok(WaitingCandidate::assemble(
-            scope, items, runs, steps, refused,
+            scope, items, runs, steps, refused, close_outs,
         ))
+    }
+
+    /// MOD-135 S5: the close-out checklist. Five reads (the item, its runs, their records with
+    /// each repo's name, the item's citations, the live `parent` links into it), then
+    /// [`CloseOutChecklist::assemble`]. A display read: the statements need not share a snapshot.
+    async fn close_out_checklist(&self, item: ItemId) -> Result<CloseOutChecklist> {
+        let Some(row) = self.item(item).await? else {
+            return Err(StoreError::NotFound {
+                entity: "item",
+                id: item.to_string(),
+            });
+        };
+        let runs = sqlx::query_as!(
+            Run,
+            r#"
+            SELECT id               AS "id: RunId",
+                   project_id       AS "project_id: ProjectId",
+                   item_id          AS "item_id: ItemId",
+                   workspace_id     AS "workspace_id: WorkspaceId",
+                   kind             AS "kind: RunKind",
+                   mode             AS "mode: RunMode",
+                   status           AS "status: RunStatus",
+                   target_box_id    AS "target_box_id: BoxId",
+                   target_id        AS "target_id: TargetId",
+                   target_source    AS "target_source: TargetSource",
+                   executing_box_id AS "executing_box_id: BoxId",
+                   graph_snapshot,
+                   started_by       AS "started_by: UserId",
+                   queued_at,
+                   started_at,
+                   finished_at,
+                   failure,
+                   repo_scope       AS "repo_scope: Vec<RepoId>",
+                   lease_box_id     AS "lease_box_id: BoxId",
+                   lease_expires_at,
+                   updated_at
+              FROM run
+             WHERE item_id = $1
+            "#,
+            item.as_uuid(),
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_sqlx)?;
+        let records = sqlx::query!(
+            r#"
+            SELECT g.run_id        AS "run_id: RunId",
+                   g.repo_id       AS "repo_id: RepoId",
+                   g.project_id    AS "project_id: ProjectId",
+                   g.mode          AS "mode: IntegrateMode",
+                   g.remote,
+                   g.target_branch,
+                   g.state         AS "state: IntegrationState",
+                   g.refusal,
+                   g.landed_hash,
+                   g.pr_ref,
+                   g.pr_url,
+                   g.created_at,
+                   g.updated_at,
+                   rp.name         AS "repo_name",
+                   r.queued_at     AS "run_queued_at"
+              FROM integration g
+              JOIN run r  ON r.id = g.run_id
+              JOIN repo rp ON rp.id = g.repo_id
+             WHERE r.item_id = $1
+            "#,
+            item.as_uuid(),
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_sqlx)?
+        .into_iter()
+        .map(|row| CloseOutRecord {
+            record: Integration {
+                run_id: row.run_id,
+                repo_id: row.repo_id,
+                project_id: row.project_id,
+                mode: row.mode,
+                remote: row.remote,
+                target_branch: row.target_branch,
+                state: row.state,
+                refusal: row.refusal,
+                landed_hash: row.landed_hash,
+                pr_ref: row.pr_ref,
+                pr_url: row.pr_url,
+                created_at: row.created_at,
+                updated_at: row.updated_at,
+            },
+            repo_name: row.repo_name,
+            run_queued_at: row.run_queued_at,
+        })
+        .collect();
+        let citations = self.item_requirements(item).await?;
+        let children = sqlx::query_as!(
+            OpenChild,
+            r#"
+            SELECT c.id         AS "item: ItemId",
+                   c.project_id AS "project_id: ProjectId",
+                   c.key        AS "key!",
+                   c.status     AS "status: Status"
+              FROM item_link l
+              JOIN item c ON c.id = l.from_item_id
+             WHERE l.to_item_id = $1 AND l.kind = 'parent' AND l.deleted_at IS NULL
+            "#,
+            item.as_uuid(),
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_sqlx)?;
+        Ok(CloseOutChecklist::assemble(CloseOutFacts {
+            item: row,
+            runs,
+            records,
+            citations,
+            children,
+        }))
     }
 }
 

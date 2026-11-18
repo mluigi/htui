@@ -1,0 +1,196 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            SELECT g.run_id        AS \"run_id: RunId\",\n                   g.repo_id       AS \"repo_id: RepoId\",\n                   g.project_id    AS \"project_id: ProjectId\",\n                   g.mode          AS \"mode: IntegrateMode\",\n                   g.remote,\n                   g.target_branch,\n                   g.state         AS \"state: IntegrationState\",\n                   g.refusal,\n                   g.landed_hash,\n                   g.pr_ref,\n                   g.pr_url,\n                   g.created_at,\n                   g.updated_at,\n                   rp.name         AS \"repo_name\",\n                   r.queued_at     AS \"run_queued_at\"\n              FROM integration g\n              JOIN run r  ON r.id = g.run_id\n              JOIN repo rp ON rp.id = g.repo_id\n             WHERE r.item_id = $1\n            ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "run_id: RunId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "integration",
+            "name": "run_id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "repo_id: RepoId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "integration",
+            "name": "repo_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "project_id: ProjectId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "integration",
+            "name": "project_id"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "mode: IntegrateMode",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "integration",
+            "name": "mode"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "remote",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "integration",
+            "name": "remote"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "target_branch",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "integration",
+            "name": "target_branch"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "state: IntegrationState",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "integration",
+            "name": "state"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "refusal",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "integration",
+            "name": "refusal"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "landed_hash",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "integration",
+            "name": "landed_hash"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "pr_ref",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "integration",
+            "name": "pr_ref"
+          }
+        }
+      },
+      {
+        "ordinal": 10,
+        "name": "pr_url",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "integration",
+            "name": "pr_url"
+          }
+        }
+      },
+      {
+        "ordinal": 11,
+        "name": "created_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "integration",
+            "name": "created_at"
+          }
+        }
+      },
+      {
+        "ordinal": 12,
+        "name": "updated_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "integration",
+            "name": "updated_at"
+          }
+        }
+      },
+      {
+        "ordinal": 13,
+        "name": "repo_name",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "repo",
+            "name": "name"
+          }
+        }
+      },
+      {
+        "ordinal": 14,
+        "name": "run_queued_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "run",
+            "name": "queued_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+      true,
+      true,
+      true,
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "d40b5036a49351dcf130451db15eee9bb44a7e78856a60862f2af4c889b259bd"
+}

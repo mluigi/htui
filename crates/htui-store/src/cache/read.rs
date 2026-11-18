@@ -44,6 +44,10 @@ use htui_core::model::{
     WorkspaceSummary,
 };
 use htui_core::model::{ArtifactLinkKind, IntegrateMode, LinkedDocument};
+use htui_core::model::{
+    CloseOutChecklist, CloseOutFacts, CloseOutRecord, CloseOutWaiting, Integration,
+    IntegrationState, OpenChild,
+};
 use htui_core::model::{PlanScope, PlanStatus, RunPlan, RunPlanId};
 use htui_core::model::{Target, TargetId, TargetKind, TargetSource};
 use htui_core::store::{ReadStore, Result, StoreError};
@@ -269,6 +273,16 @@ const LATEST_OF_I: &str = "(SELECT r.status FROM run r WHERE r.item_id = i.id AN
 /// [`LATEST_OF_I`]'s order (`cancelled` skipped), `NULL` when none.
 const LATEST_ID_OF_I: &str = "(SELECT r.id FROM run r WHERE r.item_id = i.id AND r.kind = 'graph' \
      AND r.status <> 'cancelled' ORDER BY r.queued_at DESC, r.id DESC LIMIT 1)";
+
+/// MOD-135 S1: a live graph run (`queued | running | awaiting_approval | stopped`) of the item
+/// aliased `i`, as the body of an `EXISTS`.
+const LIVE_GRAPH_RUN_OF_I: &str = "SELECT 1 FROM run lv WHERE lv.item_id = i.id \
+     AND lv.kind = 'graph' AND lv.status IN ('queued', 'running', 'awaiting_approval', 'stopped')";
+
+/// MOD-135 S1: a record of the run aliased `lr` that is not settled (`landed | pr_merged |
+/// pr_closed`), as the body of an `EXISTS`.
+const UNSETTLED_OF_LR: &str = "SELECT 1 FROM integration g WHERE g.run_id = lr.id \
+     AND g.state NOT IN ('landed', 'pr_merged', 'pr_closed')";
 
 /// MOD-133 M2 E3: the [`RunLanding`] text of the item aliased `i`, over the `integration` records
 /// of **that same run** ([`LATEST_ID_OF_I`]): `refused` when one is refused, else `pending` when
@@ -1725,15 +1739,17 @@ impl ReadStore for CacheStore {
         Ok(counts)
     }
 
-    /// MOD-69 plan D1, D2: Postgres' three reads over the mirror, grouped and ordered by
-    /// `WaitingCandidate::assemble`. The mirror carries every `run` and `run_step` row of a
-    /// project, so after a pass this answers what Postgres does.
+    /// MOD-69 plan D1, D2: Postgres' five reads over the mirror, grouped and ordered by
+    /// `WaitingCandidate::assemble`. The mirror carries every `run`, `run_step` and
+    /// `integration` row of a project, so after a pass this answers what Postgres does.
     async fn waiting_candidates(&self, scope: &Scope) -> Result<Vec<WaitingCandidate>> {
         if scope.project_ids.is_empty() {
             return Ok(Vec::new());
         }
         // MOD-133 M2 E4: the third arm, an `open` item whose latest graph run is `done` and holds a
-        // `refused` record (`pg/read.rs`' `lr` LATERAL as [`LATEST_ID_OF_I`]).
+        // `refused` record (`pg/read.rs`' `lr` LATERAL as [`LATEST_ID_OF_I`]). MOD-135 S1: the
+        // fourth, an `open` item with no live graph run whose latest graph run is `done` and has
+        // every record settled.
         let sql = format!(
             "SELECT {ITEM_SELECT} FROM item i WHERE i.project_id IN ({}) \
                AND (i.status = 'blocked' \
@@ -1743,7 +1759,12 @@ impl ReadStore for CacheStore {
                         AND EXISTS (SELECT 1 FROM run lr \
                                       JOIN integration g ON g.run_id = lr.id \
                                      WHERE lr.id = {LATEST_ID_OF_I} AND lr.status = 'done' \
-                                       AND g.state = 'refused')))",
+                                       AND g.state = 'refused')) \
+                    OR (i.status = 'open' \
+                        AND NOT EXISTS ({LIVE_GRAPH_RUN_OF_I}) \
+                        AND EXISTS (SELECT 1 FROM run lr \
+                                     WHERE lr.id = {LATEST_ID_OF_I} AND lr.status = 'done' \
+                                       AND NOT EXISTS ({UNSETTLED_OF_LR}))))",
             placeholders(scope.project_ids.len()),
         );
         let mut query = sqlx::query(AssertSqlSafe(sql));
@@ -1833,9 +1854,134 @@ impl ReadStore for CacheStore {
                 ))
             })
             .collect::<Result<Vec<_>>>()?;
+        // MOD-135 S1, S2: the close-out row of each candidate the fourth arm let in. The two
+        // `updated_at`s are read apart and their max taken here: SQLite's scalar `MAX(x, NULL)`
+        // is `NULL`, where Postgres' `GREATEST` ignores it.
+        let sql = format!(
+            "SELECT i.id AS item_id, lr.id AS run_id, lr.queued_at, lr.updated_at, \
+                    (SELECT MAX(g.updated_at) FROM integration g WHERE g.run_id = lr.id) \
+                        AS record_at \
+               FROM item i \
+               JOIN run lr ON lr.id = {LATEST_ID_OF_I} \
+              WHERE i.id IN ({}) AND i.status = 'open' AND lr.status = 'done' \
+                AND NOT EXISTS ({LIVE_GRAPH_RUN_OF_I}) \
+                AND NOT EXISTS ({UNSETTLED_OF_LR})",
+            placeholders(items.len()),
+        );
+        let mut query = sqlx::query(AssertSqlSafe(sql));
+        for item in &items {
+            query = query.bind(item.id.to_string());
+        }
+        let close_outs = query
+            .fetch_all(&self.pool)
+            .await
+            .map_err(map_sqlx)?
+            .iter()
+            .map(|row| {
+                let updated_at = ts_col("run.updated_at", get(row, "updated_at")?)?;
+                let record_at = opt_ts_col("integration.updated_at", get(row, "record_at")?)?;
+                Ok((
+                    uuid_col::<ItemId>("item.id", &text(row, "item_id")?)?,
+                    CloseOutWaiting {
+                        run: uuid_col::<RunId>("run.id", &text(row, "run_id")?)?,
+                        run_queued_at: ts_col("run.queued_at", get(row, "queued_at")?)?,
+                        since: record_at.map_or(updated_at, |at| at.max(updated_at)),
+                    },
+                ))
+            })
+            .collect::<Result<Vec<_>>>()?;
         Ok(WaitingCandidate::assemble(
-            scope, items, runs, steps, refused,
+            scope, items, runs, steps, refused, close_outs,
         ))
+    }
+
+    /// MOD-135 S5: `pg/read.rs`' five reads over the mirror, then
+    /// [`CloseOutChecklist::assemble`]. The mirror's `item_link` holds live rows only, and its
+    /// `item_requirements` is its own.
+    async fn close_out_checklist(&self, item: ItemId) -> Result<CloseOutChecklist> {
+        let Some(row) = self.item(item).await? else {
+            return Err(StoreError::NotFound {
+                entity: "item",
+                id: item.to_string(),
+            });
+        };
+        let runs = sqlx::query(AssertSqlSafe(format!(
+            "SELECT {RUN_SELECT} FROM run WHERE item_id = ?"
+        )))
+        .bind(item.to_string())
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_sqlx)?
+        .iter()
+        .map(run_of)
+        .collect::<Result<Vec<_>>>()?;
+        let records = sqlx::query(
+            "SELECT g.run_id, g.repo_id, g.project_id, g.mode, g.remote, g.target_branch, \
+                    g.state, g.refusal, g.landed_hash, g.pr_ref, g.pr_url, g.created_at, \
+                    g.updated_at, rp.name AS repo_name, r.queued_at AS run_queued_at \
+               FROM integration g \
+               JOIN run r   ON r.id = g.run_id \
+               JOIN repo rp ON rp.id = g.repo_id \
+              WHERE r.item_id = ?",
+        )
+        .bind(item.to_string())
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_sqlx)?
+        .iter()
+        .map(|row| {
+            Ok(CloseOutRecord {
+                record: Integration {
+                    run_id: uuid_col::<RunId>("integration.run_id", &text(row, "run_id")?)?,
+                    repo_id: uuid_col::<RepoId>("integration.repo_id", &text(row, "repo_id")?)?,
+                    project_id: uuid_col::<ProjectId>(
+                        "integration.project_id",
+                        &text(row, "project_id")?,
+                    )?,
+                    mode: get::<IntegrateMode>(row, "mode")?,
+                    remote: text(row, "remote")?,
+                    target_branch: text(row, "target_branch")?,
+                    state: get::<IntegrationState>(row, "state")?,
+                    refusal: opt_text(row, "refusal")?,
+                    landed_hash: opt_text(row, "landed_hash")?,
+                    pr_ref: opt_text(row, "pr_ref")?,
+                    pr_url: opt_text(row, "pr_url")?,
+                    created_at: ts_col("integration.created_at", get(row, "created_at")?)?,
+                    updated_at: ts_col("integration.updated_at", get(row, "updated_at")?)?,
+                },
+                repo_name: text(row, "repo_name")?,
+                run_queued_at: ts_col("run.queued_at", get(row, "run_queued_at")?)?,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+        let citations = self.item_requirements(item).await?;
+        let children = sqlx::query(
+            "SELECT c.id, c.project_id, c.key, c.status \
+               FROM item_link l \
+               JOIN item c ON c.id = l.from_item_id \
+              WHERE l.to_item_id = ? AND l.kind = 'parent'",
+        )
+        .bind(item.to_string())
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_sqlx)?
+        .iter()
+        .map(|row| {
+            Ok(OpenChild {
+                item: uuid_col::<ItemId>("item.id", &text(row, "id")?)?,
+                project_id: uuid_col::<ProjectId>("item.project_id", &text(row, "project_id")?)?,
+                key: text(row, "key")?,
+                status: get::<Status>(row, "status")?,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+        Ok(CloseOutChecklist::assemble(CloseOutFacts {
+            item: row,
+            runs,
+            records,
+            citations,
+            children,
+        }))
     }
 }
 

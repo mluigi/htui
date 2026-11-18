@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE item_requirement SET requirement_version = $4 WHERE item_id = $1 AND requirement_id = $2 AND kind = $3 AND deleted_at IS NULL",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Int4"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "b5f46a75d542117d807e83da22ed366ee0e2bd22ae45641b40388754009cf715"
+}

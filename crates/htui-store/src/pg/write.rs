@@ -67,6 +67,7 @@ use htui_core::model::{
     RequestCollect, RunCollect,
 };
 use htui_core::model::{COMMAND_LOG_STORE_MAX, CommandLog, StoredCommandLog};
+use htui_core::model::{CloseOutAccept, IntegrateMode, Integration, IntegrationState, LandOutcome};
 use htui_core::model::{
     Command, CommandId, CommandPatch, EnvPreset, EnvPresetId, EnvPresetPatch, NewCommand,
     NewEnvPreset, command_patch_refusal, env_preset_patch_refusal, new_command_refusal,
@@ -77,7 +78,6 @@ use htui_core::model::{
     EnvValue, McpServer, McpServerId, McpServerPatch, McpTransport, NewMcpServer,
     mcp_server_patch_refusal, new_mcp_server_refusal,
 };
-use htui_core::model::{IntegrateMode, Integration, IntegrationState, LandOutcome};
 use htui_core::model::{MemoryReconfirm, RequirementStamp, SuspectReason, TIMESTAMPTZ_DIGITS};
 use htui_core::model::{NewRunPlan, PlanAdmission, PlanStatus, PlanToAdmit, RunPlan, RunPlanId};
 use htui_core::prompt::DEFAULT_TEMPLATES;
@@ -87,12 +87,13 @@ use htui_core::seed;
 use htui_core::store::traits::{
     BOX_PROBE_SPEC_CLEAR_NEEDS_A_TOKEN, BOX_PROBE_SPEC_NOT_AN_OBJECT, BOX_SETTINGS_NOT_AN_OBJECT,
     COMMAND_STALE_AFTER, EXECUTOR_MUST_BE_KNOWN, MAX_PARENT_DEPTH, batch_is_closed,
-    close_out_names_no_link, close_out_needs_a_link, command_finish_status, command_log_too_large,
-    command_not_claimable, command_not_queued, document_needs_a_step, link_key,
-    link_not_proposed_by_run, link_outside_reach, memory_entry_closed, memory_subject_taken,
-    note_needs_a_step, parent_cycle, parent_too_deep, project_settings_not_an_object, reaped_note,
-    run_workspace_for, scope_row_run_workspace, second_canonical, second_parent, self_link,
-    step_document_refusal, step_note_refusal, step_writes_own_item, workspace_prefix_taken,
+    close_out_landed_refusal, close_out_names_no_link, close_out_needs_a_link,
+    command_finish_status, command_log_too_large, command_not_claimable, command_not_queued,
+    document_needs_a_step, link_key, link_not_proposed_by_run, link_outside_reach,
+    memory_entry_closed, memory_subject_taken, note_needs_a_step, parent_cycle, parent_too_deep,
+    project_settings_not_an_object, reaped_note, reconfirm_saw_another_version, run_workspace_for,
+    scope_row_run_workspace, second_canonical, second_parent, self_link, step_document_refusal,
+    step_note_refusal, step_writes_own_item, workspace_prefix_taken,
 };
 use htui_core::store::traits::{
     DEFAULT_TARGET_CLEAR_NEEDS_A_TOKEN, TARGET_USER_DEFAULT, box_bound_to_other_target,
@@ -12595,7 +12596,32 @@ impl WriteStore for PgStore {
         Ok(moved == 1)
     }
 
-    /// `R-TUI-9`'s close-out: the summary, the commits and the item's move to `closed`, one
+    /// `R-TUI-9`'s close-out: [`close_out_accepted`](WriteStore::close_out_accepted) with no
+    /// re-confirmations (MOD-135 S8), whose body this is.
+    ///
+    /// # Errors
+    ///
+    /// Every error of [`close_out_accepted`](WriteStore::close_out_accepted) but its citation
+    /// refusals.
+    async fn close_out(
+        &self,
+        item: ItemId,
+        resolution: Resolution,
+        names: Option<ItemId>,
+        summary: NewDocument,
+        commits: &[RunStepCommit],
+    ) -> Result<Document> {
+        Box::pin(self.close_out_accepted(
+            item,
+            &CloseOutAccept::new(resolution, names),
+            summary,
+            commits,
+        ))
+        .await
+    }
+
+    /// `R-TUI-9`'s close-out as a person accepted it on the checklist (MOD-135 S8): the summary,
+    /// the commits, the link, the re-confirmed citations and the item's move to `closed`, one
     /// transaction (plan D6), refused while any run of the item is still active.
     ///
     /// The item's row is taken `FOR UPDATE` before any read the close-out decides on (after the
@@ -12622,25 +12648,39 @@ impl WriteStore for PgStore {
     /// `closed_at` fixed, since `closed` is terminal by construction here. Its `AND status = $2`
     /// cannot miss under the row lock, and is kept as the assertion that it cannot.
     ///
+    /// Guard order, every guard before any write (S8): `NotFound` item, live run, summary kind,
+    /// summary item, `closes_from`, landed work (S4: the latest graph run's records, read under
+    /// the item lock; nothing moves a record out of `landed`, so they need no lock of their own),
+    /// the MOD-150 link rule, each accepted citation in the order given, then the commit steps.
+    /// Each citation is read as [`reconfirm`](WriteStore::reconfirm) reads it, the requirement
+    /// `FOR SHARE`, so a concurrent amend's `FOR UPDATE` either waits for this commit or commits
+    /// first and this answers [`reconfirm_saw_another_version`]. Writes, in order: the document,
+    /// the commits, the link, the re-stamps (each to the version the person saw) and the item.
+    ///
     /// # Errors
     ///
-    /// [`StoreError::NotFound`] `{ entity: "item" }`, or `{ entity: "run_step" }` for a commit row
-    /// naming a step that does not exist; [`StoreError::Constraint`] when a run of the item is
-    /// live (`queued | running | awaiting_approval | stopped`), when `summary.kind` is not
+    /// [`StoreError::NotFound`] `{ entity: "item" }`, `{ entity: "item_requirement" }` for an
+    /// accepted citation that is not live ([`citation_key`]), or `{ entity: "run_step" }` for a
+    /// commit row naming a step that does not exist; [`StoreError::Constraint`] when a run of the
+    /// item is live (`queued | running | awaiting_approval | stopped`), when `summary.kind` is not
     /// `summary`, when `summary.item_id` is not `item`, when `resolution` does not close the item
     /// under ANA-35 §7.1's law ([`Resolution::closes_from`]: `done`/`concluded` need an `open`
     /// item whose latest graph run is `done`; [`resolution_not_closable`] names its
-    /// [`ItemState`]), when a commit row names an unknown repo, or when
-    /// the summary duplicates a document id or names an unknown `created_by` /
+    /// [`ItemState`]), when `done`/`concluded` would close over an unlanded record of that run
+    /// ([`close_out_landed_refusal`]), on the MOD-150 link rule, for an accepted `addresses` /
+    /// `reserves` citation of a withdrawn requirement ([`withdrawn_requirement_cited`]) or of a
+    /// requirement now at another version than the one seen
+    /// ([`reconfirm_saw_another_version`]), when a commit row names an unknown repo, or when the
+    /// summary duplicates a document id or names an unknown `created_by` /
     /// `produced_by_step_id`. No refusal writes anything.
-    async fn close_out(
+    async fn close_out_accepted(
         &self,
         item: ItemId,
-        resolution: Resolution,
-        names: Option<ItemId>,
+        accept: &CloseOutAccept,
         summary: NewDocument,
         commits: &[RunStepCommit],
     ) -> Result<Document> {
+        let (resolution, names) = (accept.resolution, accept.names);
         let mut tx = self.pool.begin().await.map_err(map_sqlx)?;
 
         // MOD-150 M2 D4: a named `duplicate` takes `propose_link`'s per-item advisory lock, so a
@@ -12720,8 +12760,9 @@ impl WriteStore for PgStore {
         // MOD-144: `done`/`concluded` need a finished item: its latest graph run, `cancelled`
         // skipped, is `done`. Read under the item lock; no run can go live meanwhile (`create_run`
         // takes the same lock).
-        let latest = sqlx::query_scalar!(
-            r#"SELECT status AS "status: RunStatus"
+        let latest_run = sqlx::query!(
+            r#"SELECT id     AS "id: RunId",
+                      status AS "status: RunStatus"
                  FROM run
                 WHERE item_id = $1 AND kind = 'graph' AND status <> 'cancelled'
                 ORDER BY queued_at DESC, id DESC
@@ -12731,6 +12772,7 @@ impl WriteStore for PgStore {
         .fetch_optional(&mut *tx)
         .await
         .map_err(map_sqlx)?;
+        let latest = latest_run.as_ref().map(|run| run.status);
         // ANA-35 §7.1's law, not §4.3's table: close-out is the only way into `closed` (MOD-38
         // PRD D1). `chk_item_resolution_iff_closed` would refuse a missing resolution; this refuses
         // a wrong one, before the first write.
@@ -12740,6 +12782,29 @@ impl WriteStore for PgStore {
                 ItemState::of(status, latest),
                 resolution,
             )));
+        }
+        // MOD-135 S4: `closes_from` passed, so `done` and `concluded` stand over a `done` run;
+        // every record of it must have landed. Only those two ask, so only they read.
+        if let Some(run) = latest_run.as_ref().map(|run| run.id)
+            && resolution.needs_landed_work()
+        {
+            let records = sqlx::query!(
+                r#"SELECT repo_id AS "repo_id: RepoId",
+                          state   AS "state: IntegrationState"
+                     FROM integration WHERE run_id = $1"#,
+                run.as_uuid(),
+            )
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(map_sqlx)?;
+            if let Some(why) = close_out_landed_refusal(
+                item,
+                resolution,
+                run,
+                records.into_iter().map(|row| (row.repo_id, row.state)),
+            ) {
+                return Err(StoreError::Constraint(why));
+            }
         }
         // MOD-150 M2 D2: the link a `duplicate` or `superseded` close-out names or needs. Boxed,
         // as are the lock and the upsert, for `propose_link`'s stack reason.
@@ -12751,6 +12816,49 @@ impl WriteStore for PgStore {
             names,
         ))
         .await?;
+
+        // MOD-135 S8: each accepted citation, in the order given, as `reconfirm` decides it (live,
+        // then withdrawn), then the stale check against the version the person saw.
+        for accepted in &accept.reconfirm {
+            let kind = accepted.kind;
+            let cited = sqlx::query!(
+                r#"
+                SELECT r.key     AS "key!",
+                       r.state   AS "state: RequirementState",
+                       r.version AS "version!"
+                  FROM item_requirement ir
+                  JOIN requirement r ON r.id = ir.requirement_id
+                 WHERE ir.item_id = $1 AND ir.requirement_id = $2 AND ir.kind = $3
+                   AND ir.deleted_at IS NULL
+                   FOR SHARE OF r
+                "#,
+                item.as_uuid(),
+                accepted.requirement.as_uuid(),
+                kind.as_str(),
+            )
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(map_sqlx)?
+            .ok_or_else(|| StoreError::NotFound {
+                entity: "item_requirement",
+                id: citation_key(item, accepted.requirement, kind),
+            })?;
+            if cited.state == RequirementState::Withdrawn
+                && matches!(kind, CitationKind::Addresses | CitationKind::Reserves)
+            {
+                return Err(StoreError::Constraint(withdrawn_requirement_cited(
+                    &cited.key, kind,
+                )));
+            }
+            if cited.version != accepted.version {
+                return Err(StoreError::Constraint(reconfirm_saw_another_version(
+                    &cited.key,
+                    kind,
+                    accepted.version,
+                    cited.version,
+                )));
+            }
+        }
 
         let mut probed: Vec<StepId> = Vec::new();
         for row in commits {
@@ -12781,6 +12889,23 @@ impl WriteStore for PgStore {
 
         if let Some((from, to, kind)) = link {
             Box::pin(upsert_link(&mut tx, from, to, kind, None)).await?;
+        }
+
+        // MOD-135 S8: the re-stamps, each to the version the person saw (checked current above,
+        // and held so by the `FOR SHARE` lock).
+        for accepted in &accept.reconfirm {
+            sqlx::query!(
+                "UPDATE item_requirement SET requirement_version = $4 \
+                  WHERE item_id = $1 AND requirement_id = $2 AND kind = $3 \
+                    AND deleted_at IS NULL",
+                item.as_uuid(),
+                accepted.requirement.as_uuid(),
+                accepted.kind.as_str(),
+                accepted.version,
+            )
+            .execute(&mut *tx)
+            .await
+            .map_err(map_sqlx)?;
         }
 
         let closed = sqlx::query!(
