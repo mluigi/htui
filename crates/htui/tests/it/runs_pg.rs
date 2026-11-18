@@ -59,11 +59,12 @@ use htui_agent::fake::{FakeAdapter, FakeDriver};
 use htui_agent::registry::{DriverFactory, TransportBuilder};
 use htui_core::fixtures::{edit_agent, ids};
 use htui_core::model::{
-    Agent, AgentBox, AgentId, AnswerOutcome, Billing, BoxEdit, DocumentHead, DocumentId, EventKind,
-    EventRole, FollowUpRequest, FollowUpText, Item, ItemId, ItemPatch, NewDocument, NewFollowUp,
-    NewRepo, PermissionStatus, RepoId, Resolution, Run, RunCommandId, RunId, RunMode, RunStatus,
-    RunStep, RunStepCommit, SessionEvent, SnapshotPhase, Status, StepId, StepPermission,
-    StepStatus, Transport, UsageTotals,
+    AcceptedReconfirm, Agent, AgentBox, AgentId, AnswerOutcome, Billing, BoxEdit, CitationKind,
+    DocumentHead, DocumentId, EventKind, EventRole, FollowUpRequest, FollowUpText, Item, ItemId,
+    ItemPatch, NewDocument, NewFollowUp, NewRepo, PermissionStatus, RepoId, RequirementId,
+    RequirementPatch, Resolution, Run, RunCommandId, RunId, RunMode, RunStatus, RunStep,
+    RunStepCommit, SessionEvent, SnapshotPhase, Status, StepId, StepPermission, StepStatus,
+    Transport, UsageTotals,
 };
 use htui_core::store::{CasOutcome, ReadStore as _, StepFence, StoreError, WriteStore as _};
 use htui_orch::fake::{FakeIsolator, FakeVerifier};
@@ -1315,6 +1316,124 @@ async fn closes_open_ana_2_as(resolution: Resolution) {
     assert_eq!(closed.status, Status::Closed);
     assert_eq!(closed.resolution, Some(resolution));
     assert!(closed.closed_at.is_some(), "`closed_at` is set");
+
+    stack.finish().await;
+}
+
+/// `item`'s live citation of `requirement` on Postgres: whether it is suspect, and its stamp.
+async fn citation_of(stack: &Stack, item: ItemId, requirement: RequirementId) -> (bool, i32) {
+    let citations = stack
+        .db
+        .store
+        .item_requirements(item)
+        .await
+        .expect("the citations read");
+    let citation = citations
+        .iter()
+        .find(|citation| citation.requirement.id == requirement)
+        .unwrap_or_else(|| panic!("{item} cites {requirement}: {citations:?}"));
+    (citation.suspect, citation.requirement_version)
+}
+
+/// MOD-135 M2 D2, D5 on Postgres: `ANA-2` cites `R-STO-1`, which is then amended, so the citation
+/// is suspect; the close-out that re-confirms it at the version shown closes the item and
+/// re-stamps the citation in one write. `ANA-1`'s demo citation of `R-ENT-1` (stamped v1, now v2)
+/// re-confirmed at the stale v1 refuses the whole close-out: the item stays open, no summary is
+/// written and the citation stays suspect.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_close_out_reconfirms_on_postgres() {
+    let Some(mut stack) = Stack::new(None).await else {
+        return;
+    };
+    let store = stack.db.store.clone();
+    let item = ids::HTUI_ANA_2;
+    store
+        .cite(item, ids::REQ_STO_1, CitationKind::Addresses, None)
+        .await
+        .expect("the cite lands");
+    let version = store
+        .requirement(ids::REQ_STO_1)
+        .await
+        .expect("the requirement reads")
+        .expect("the fixture holds R-STO-1")
+        .version;
+    store
+        .amend_requirement(
+            ids::REQ_STO_1,
+            version,
+            RequirementPatch {
+                body: Some("amended for the close-out".to_owned()),
+                rationale: None,
+                priority: None,
+                author_id: ids::USER,
+                box_id: Some(ids::BOX),
+                reason: "amended".to_owned(),
+            },
+            ids::HTUI_FEAT_3,
+        )
+        .await
+        .expect("the amend lands");
+    assert_eq!(
+        citation_of(&stack, item, ids::REQ_STO_1).await,
+        (true, version),
+        "the amend made the citation suspect"
+    );
+
+    stack
+        .command(Command::CloseOut {
+            item,
+            resolution: Resolution::Withdrawn,
+            names: None,
+            reconfirm: vec![AcceptedReconfirm {
+                requirement: ids::REQ_STO_1,
+                kind: CitationKind::Addresses,
+                version: version + 1,
+            }],
+        })
+        .await;
+    assert_eq!(stack.take_status(), None, "the close-out was accepted");
+    assert_eq!(stack.item(item).await.status, Status::Closed);
+    assert_eq!(
+        citation_of(&stack, item, ids::REQ_STO_1).await,
+        (false, version + 1),
+        "re-stamped at the version shown"
+    );
+
+    let stale = ids::HTUI_ANA_1;
+    assert_eq!(
+        citation_of(&stack, stale, ids::REQ_ENT_1).await,
+        (true, 1),
+        "the demo's suspect citation"
+    );
+    let summaries = stack.summaries(stale).await.len();
+    stack
+        .command(Command::CloseOut {
+            item: stale,
+            resolution: Resolution::Done,
+            names: None,
+            reconfirm: vec![AcceptedReconfirm {
+                requirement: ids::REQ_ENT_1,
+                kind: CitationKind::Addresses,
+                version: 1,
+            }],
+        })
+        .await;
+    let refused = stack.take_status().expect("the close-out was refused");
+    assert!(
+        refused.starts_with("close_out: constraint violated: requirement R-ENT-1 is at version"),
+        "{refused}"
+    );
+    assert_eq!(stack.item(stale).await.status, Status::Open, "still open");
+    assert_eq!(
+        stack.summaries(stale).await.len(),
+        summaries,
+        "no summary was written"
+    );
+    assert_eq!(
+        citation_of(&stack, stale, ids::REQ_ENT_1).await,
+        (true, 1),
+        "nothing re-stamped"
+    );
 
     stack.finish().await;
 }

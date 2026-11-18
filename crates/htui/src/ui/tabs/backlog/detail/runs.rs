@@ -572,19 +572,19 @@ enum CloseOutStage {
     /// `Preview::resolution` (MOD-39 plan P13) or flip a citation, and `y` goes on to the naming
     /// stage when the resolution needs a link none stands for, else to the typed stage, which
     /// sends it.
-    Checklist(Checklist),
+    Checklist(Box<Checklist>),
     /// MOD-150 M2 D8: `duplicate` with no live canonical, or `superseded` with no live
     /// supersessor: the key of the item it links to has to be typed first.
     Naming {
         /// The checklist, and the resolution that needs the link.
-        checklist: Checklist,
+        checklist: Box<Checklist>,
         /// What was typed.
         field: TextField,
     },
     /// The item key has to be typed back.
     Typed {
         /// The checklist, and the key to match.
-        checklist: Checklist,
+        checklist: Box<Checklist>,
         /// The item named in the naming stage, which `CloseOut` sends; `None` when no naming
         /// stage was asked.
         names: Option<String>,
@@ -920,9 +920,8 @@ impl RunsTab {
                 }
             }
             (OrchReply::CloseOutPreview(preview), Mode::CloseOut(CloseOutStage::Counting)) => {
-                self.mode = Mode::CloseOut(CloseOutStage::Checklist(Checklist::new(
-                    (**preview).clone(),
-                )));
+                let checklist = Checklist::new((**preview).clone());
+                self.mode = Mode::CloseOut(CloseOutStage::Checklist(Box::new(checklist)));
             }
             (OrchReply::Done(outcome), Mode::CloseOut(CloseOutStage::InFlight))
                 if matches!(**outcome, CommandOutcome::ClosedOut { .. }) =>
