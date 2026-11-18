@@ -228,7 +228,15 @@ impl ReplayState {
     /// goes through [`Transcript::apply`], the live path; a row below it (a gap filled late)
     /// rebuilds the transcript from the whole log instead, which keeps the reader's folding and
     /// scroll. Only the new rows are decoded, and nothing is read or sent (`R-NF-3`, D40).
+    ///
+    /// A live tail clears `missing`, rows or none (MOD-43 M2 P-FC 1, R1b): the worker read the
+    /// step's `run_step` row, so a running step with no rows yet recorded nothing, and is not
+    /// "not on this box". The last frame of a follow (`live: false`) proves nothing of the kind:
+    /// its step may be gone.
     fn merge(&mut self, rows: &[SessionEvent], live: bool) {
+        if live {
+            self.missing = false;
+        }
         let highest = self.log.keys().next_back().copied();
         let mut fresh: Vec<&SessionEvent> = rows
             .iter()
@@ -1429,16 +1437,20 @@ mod tests {
         );
     }
 
-    /// MOD-43 M2 P-FC 1: a running step with no rows yet opens as "not on this box", and the
-    /// first tail with rows makes it a conversation.
+    /// MOD-43 M2 P-FC 1 (R1b finding 5): a running step with no rows yet opens as "not on this
+    /// box", and its first live tail, rows or none, says the worker has seen the step: it recorded
+    /// nothing yet. The first tail with rows makes it a conversation.
     #[test]
-    fn a_tail_with_rows_clears_missing() {
+    fn a_live_tail_clears_missing() {
         let shell = Shell::new();
         let mut tab = live(&shell);
         replay(&mut tab, &shell, None);
         tail(&mut tab, &shell, ids::STEP_PLAN, Vec::new(), true);
-        assert!(
-            tab.replay().expect("open").missing,
+        let replay_state = tab.replay().expect("open");
+        assert!(!replay_state.missing, "the step is on the server");
+        assert_eq!(
+            replay_body(replay_state),
+            Some("this step recorded nothing"),
             "no rows yet, nothing to draw"
         );
         tail(
@@ -1452,6 +1464,22 @@ mod tests {
         assert!(!replay.missing);
         assert_eq!(replay_body(replay), None);
         assert_eq!(replay.transcript.len(), 1);
+    }
+
+    /// R1b finding 5: the last frame of a follow whose step is gone (`live: false`, no rows) is
+    /// no proof the step is anywhere, so an unknown step stays unknown.
+    #[test]
+    fn an_ended_follow_with_no_rows_leaves_missing() {
+        let shell = Shell::new();
+        let mut tab = live(&shell);
+        replay(&mut tab, &shell, None);
+        tail(&mut tab, &shell, ids::STEP_PLAN, Vec::new(), false);
+        let replay_state = tab.replay().expect("open");
+        assert!(replay_state.missing);
+        assert_eq!(
+            replay_body(replay_state),
+            Some("this step is not on this box")
+        );
     }
 
     /// D40 still holds under a follow: the merge sends nothing.
