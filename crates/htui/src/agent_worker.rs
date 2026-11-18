@@ -10428,7 +10428,7 @@ pub(crate) mod tests {
         /// `permission_prompt`, which the CLI hides from the model and `run_turn` answers, and
         /// MOD-112's workspace reads offered to every session (`transcript_read` needs an item).
         #[tokio::test]
-        async fn a_fresh_chat_sees_box_profile_only() {
+        async fn a_fresh_chat_sees_box_profile_permission_prompt_and_the_reads() {
             let (_store, backend, runtime, agent_id, slot) =
                 fixture_with_spec_spy(one_turn(), None).await;
             let (mut runtime, host) = hosted(runtime, &backend);

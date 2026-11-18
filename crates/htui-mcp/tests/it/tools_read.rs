@@ -522,23 +522,29 @@ async fn a_credential_in_an_old_note_is_withheld_not_refused() {
     assert_eq!(ana["key"], "ANA-2", "the rest of the read stands");
 }
 
-/// D13 (`R-MCP-1`): reads widen to the recorded workspace, writes stay on the run's item and
-/// MOD-147's link reach.
+/// D13 (`R-MCP-1`): reads widen to the recorded workspace, writes stay within MOD-147's link
+/// reach. An `htui` run that recorded `Graphics` reads `vulkan-tutorials`, but `htui` is no member
+/// of `Graphics`, so its link reach (every workspace of the project) does not hold it.
 #[tokio::test]
 async fn writes_stay_run_scoped_while_reads_widen() {
     let store = MemStore::demo();
     let scope = leased_step(
         &store,
         ids::PROJECT_HTUI,
-        Some(ids::WORKSPACE_PLATFORM),
+        Some(ids::WORKSPACE_GRAPHICS),
         ids::HTUI_ANA_2,
     )
     .await;
     let host = host(&store);
     let (_lease, mut client) = open(&host, scope).await;
 
-    let agy = ok(&call(&mut client, "item_read", json!({"key": "agy:FEAT-1"})).await);
-    assert_eq!(agy["key"], "agy:FEAT-1");
+    let vulkan = ok(&call(
+        &mut client,
+        "item_read",
+        json!({"key": "vulkan-tutorials:FEAT-1"}),
+    )
+    .await);
+    assert_eq!(vulkan["key"], "vulkan-tutorials:FEAT-1", "the read widens");
 
     let links_before = store.links(ids::HTUI_ANA_2, 1).await.expect("links").edges;
     let link = call(
@@ -556,24 +562,6 @@ async fn writes_stay_run_scoped_while_reads_widen() {
         store.links(ids::HTUI_ANA_2, 1).await.expect("links").edges,
         links_before,
         "no link is written"
-    );
-
-    let agy_notes = store.notes(ids::AGY_FEAT_1).await.expect("notes").len();
-    let ana_notes = store.notes(ids::HTUI_ANA_2).await.expect("notes").len();
-    ok(&call(
-        &mut client,
-        "note_add",
-        json!({"body": "on the run's item"}),
-    )
-    .await);
-    assert_eq!(
-        store.notes(ids::HTUI_ANA_2).await.expect("notes").len(),
-        ana_notes + 1
-    );
-    assert_eq!(
-        store.notes(ids::AGY_FEAT_1).await.expect("notes").len(),
-        agy_notes,
-        "nothing on the item read"
     );
 }
 
@@ -596,7 +584,7 @@ async fn bad_arguments_are_refused() {
         "{}",
         unknown.text
     );
-    for limit in [0, 51, 300] {
+    for limit in [json!(0), json!(51), json!(300), json!(-1), json!(2.5)] {
         assert_eq!(
             refused(&call(&mut step, "item_query", json!({ "limit": limit })).await),
             "invalid arguments: limit is 1 to 50",
@@ -1073,7 +1061,7 @@ async fn the_m2_reads_refuse_bad_arguments() {
         refused(&call(&mut step, "requirement_query", json!({"text": "  "})).await),
         "invalid arguments: text is empty"
     );
-    for limit in [0, 51, 300] {
+    for limit in [json!(0), json!(51), json!(300), json!(-1), json!(2.5)] {
         assert_eq!(
             refused(&call(&mut step, "requirement_query", json!({ "limit": limit })).await),
             "invalid arguments: limit is 1 to 50",

@@ -269,8 +269,12 @@ and `item_link` keeps the reach [above](#the-tools).
 - **`item_query`** lists in the reach's order (project by project, then by prefix and number),
   20 items a page by default and at most 50. `text` is matched literally, ignoring case, in an
   item's key, title and body (`%` and `_` are plain characters); it needs no Qdrant, so it works
-  where `search_concepts` is not offered. A title is cut to one line. `next_cursor` fetches the
-  next page; a cursor this tool did not hand out answers `invalid arguments: unknown cursor`.
+  where `search_concepts` is not offered. `text` holding a NUL answers
+  `invalid arguments: text may not contain NUL`, and a `limit` that is not a whole number 1 to 50
+  answers `invalid arguments: limit is 1 to 50`. A title is cut to one line. `next_cursor`,
+  `q:<offset>`, fetches the next page. The cursor is not tied to the query that handed it out: any
+  `q:<offset>` pages the query it is passed with from that offset, and anything else answers
+  `invalid arguments: unknown cursor`.
 - **`item_read`** answers the item's `key`, `project`, `title`, `status`, `state`, `resolution`
   and `body` (cut at 12 KiB, with `body_truncated: true`); its live `links` both ways
   (`direction` `out` or `in`, `kind`, and the other end's `key`, `title` and `state`) and its
@@ -279,8 +283,16 @@ and `item_link` keeps the reach [above](#the-tools).
   bodies a page (a longer first note is cut, `truncated: true`); and its `runs`,
   newest first, three a page, each with its steps (each with the `id` that
   [`transcript_read`](#step-transcripts) takes), their outcomes and their commits (a failure or
-  gate note is cut at 1 KiB). A whole answer stays under 48 KiB. `notes_next` and `runs_next`
-  come only when more follow; passed back as `cursor`, they answer just `key` and the next page.
+  gate note is cut at 1 KiB). `notes_next` and `runs_next` come only when more follow; passed
+  back as `cursor`, they answer just `key` and the next page.
+- **Sizes and the 48 KiB budget.** Every size above counts the bytes JSON writes, so an escaped
+  newline or quote is 2 and another control character 6. A whole answer, a notes or runs page
+  included, stays under 48 KiB. Past it the read sheds entries from the end of its lists, in
+  order `links`, `document_links`, the steps of the last run that has any, the notes after the
+  first, `documents`, and marks each list it cut: `links_truncated`, `document_links_truncated`,
+  `steps_truncated` on the run, `documents_truncated` (each `true`, absent when nothing was cut);
+  shed notes are left to `notes_next`, which then names the last note kept. Only when nothing else
+  is left is the `title` cut, with `title_truncated: true`.
 - **A link whose other end is outside the reach** is not opened: it carries `stub`, the same
   one line the prompt shows for such an item, `- <key> - <title> (<state>)`.
 - **Authors**: a note or document written by hand reads `{"by": "person"}`; one an agent's step
@@ -345,11 +357,14 @@ link is followed by passing those back (`doc_kind` as `kind`).
   refinement right after its parent, 20 a page by default and at most 50. `text` is matched literally, ignoring case, in a
   requirement's key or body (a requirement has no title; its rationale is not searched); it needs
   no Qdrant. Withdrawn requirements are listed, marked by their `state`, unless `states` leaves
-  them out. `summary` is the body's first line.
+  them out. `summary` is the body's first line. `text`, `limit` and `cursor` are refused and
+  paged as `item_query`'s are.
 - **`requirement_read`** answers the requirement's text (`body` and `rationale`, each cut at
-  8 KiB with `body_truncated` or `rationale_truncated`), the requirement it `refines`, those
-  refining it (`refinements`, at most 50) and its live `citations`, at most 80, with
-  `citations_total` counting them all. A citation carries its `kind` as stored (`addresses`,
+  8 KiB as JSON writes it, with `body_truncated` or `rationale_truncated`), the requirement it
+  `refines`, those refining it (`refinements`, at most 50, `refinements_truncated: true` when more
+  exist) and its live `citations`, at most 80, with `citations_total` counting them all. The answer
+  stays under 48 KiB: past it, citations are shed from the end first (`citations_total` still
+  counts them all), then refinements (`refinements_truncated: true`). A citation carries its `kind` as stored (`addresses`,
   `amends`, `reserves`, `withdraws` today, and any kind the store gains later), the citing item's
   `key`, `title`, `state` and `resolution`, the `stamped_version` it was made at and `suspect`, true
   when the requirement changed since. Anything outside the reach shows no text: a parent or
@@ -369,7 +384,8 @@ through it (`R-PRM-1`). An id that does not parse answers
   turn up, and they are not what knowledge search indexes either.
 - **`role`** says who wrote each event: `htui` (the prompt htui sent), `user` or `agent`.
 - **Newest last.** A page walks back from the newest event and takes at most 20 events and 24 KiB
-  of text, each event cut at 8 KiB (`truncated: true`); it is returned oldest first.
+  of text, each event cut at 8 KiB (`truncated: true`), both counted as JSON writes the text, so a
+  page stays under 48 KiB; it is returned oldest first.
   `next_cursor`, `before:<seq>`, comes while older events remain; any other cursor answers
   `invalid arguments: unknown cursor`.
 

@@ -373,7 +373,9 @@ fn unknown_cursor() -> ReadRefusal {
     ReadRefusal::Invalid("unknown cursor".to_owned())
 }
 
-/// The offset a `q:<offset>` cursor names: `None` is the first page (MOD-112 M2 D3).
+/// The offset a `q:<offset>` cursor names: `None` is the first page (MOD-112 M2 D3). A cursor is
+/// not bound to the query that handed it out: it pages whatever query it comes with from its
+/// offset.
 ///
 /// # Errors
 ///

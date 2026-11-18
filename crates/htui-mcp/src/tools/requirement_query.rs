@@ -9,11 +9,11 @@
 //! leaf (plan D11).
 
 use htui_core::model::RequirementState;
-use htui_core::reads::ITEM_QUERY_LIMIT_DEFAULT;
 use htui_core::reads::requirement::{self, RequirementQuery};
 use htui_core::store::{WorkerHost, WorkerStore};
 use serde_json::Value;
 
+use super::item_query::{limit_of, limit_schema_of};
 use super::{Ctx, ToolDef, ToolResult, args, read_refusal, schema_of, scrubbed_read, store_error};
 
 // The reach is the scope's (I-1): a `run_id`, a `project_id` or a `workspace` is refused. A plain
@@ -36,10 +36,10 @@ struct QueryArgs {
     )]
     #[serde(default)]
     project: Option<String>,
-    #[schemars(description = "At most this many requirements, 1 to 50; 20 when omitted.")]
+    // Any number decodes, so `-1` and `2.5` are refused as `0` and `51` are (`limit_of`).
     #[serde(default)]
-    #[schemars(range(min = 1, max = 50))]
-    limit: Option<u64>,
+    #[schemars(schema_with = "limit_schema")]
+    limit: Option<serde_json::Number>,
     #[schemars(description = "The previous answer's `next_cursor`, for the next page.")]
     #[serde(default)]
     cursor: Option<String>,
@@ -55,6 +55,11 @@ fn states_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
         "type": ["array", "null"],
         "items": {"type": "string", "enum": names}
     })
+}
+
+/// `item_query`'s limit schema, for requirements.
+fn limit_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    limit_schema_of("requirements")
 }
 
 /// Advertised to every session (plan D1): a fresh chat has a project and so a reach.
@@ -82,10 +87,7 @@ pub(crate) async fn call<H: WorkerHost>(ctx: Ctx<'_, H>, arguments: Value) -> To
         WorkerStore::read_reach(store, session.scope.project_id, session.scope.workspace_id)
             .await
             .map_err(store_error)?;
-    // A limit past `u8` is as far outside 1 to 50 as 0 is: the read refuses both alike.
-    let limit = limit.map_or(ITEM_QUERY_LIMIT_DEFAULT, |limit| {
-        u8::try_from(limit).unwrap_or(0)
-    });
+    let limit = limit_of(limit.as_ref());
     let query = RequirementQuery {
         text,
         states,

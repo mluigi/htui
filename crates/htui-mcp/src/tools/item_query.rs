@@ -8,7 +8,7 @@
 //! with an opaque `q:<offset>` cursor. The whole answer is scrubbed leaf by leaf (plan D10).
 
 use htui_core::model::Status;
-use htui_core::reads::{self, ITEM_QUERY_LIMIT_DEFAULT, ItemQuery};
+use htui_core::reads::{self, ITEM_QUERY_LIMIT_DEFAULT, ITEM_QUERY_LIMIT_MAX, ItemQuery};
 use htui_core::store::{WorkerHost, WorkerStore};
 use serde_json::Value;
 
@@ -34,10 +34,10 @@ struct QueryArgs {
     )]
     #[serde(default)]
     project: Option<String>,
-    #[schemars(description = "At most this many items, 1 to 50; 20 when omitted.")]
+    // Any number decodes, so `-1` and `2.5` are refused as `0` and `51` are (`limit_of`).
     #[serde(default)]
-    #[schemars(range(min = 1, max = 50))]
-    limit: Option<u64>,
+    #[schemars(schema_with = "limit_schema")]
+    limit: Option<serde_json::Number>,
     #[schemars(description = "The previous answer's `next_cursor`, for the next page.")]
     #[serde(default)]
     cursor: Option<String>,
@@ -49,6 +49,38 @@ fn statuses_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
     schemars::json_schema!({
         "type": ["array", "null"],
         "items": {"type": "string", "enum": names}
+    })
+}
+
+/// `limit`'s schema: an integer 1 to [`ITEM_QUERY_LIMIT_MAX`], `noun`s counted.
+pub(super) fn limit_schema_of(noun: &str) -> schemars::Schema {
+    let description = format!(
+        "At most this many {noun}, 1 to {ITEM_QUERY_LIMIT_MAX}; {ITEM_QUERY_LIMIT_DEFAULT} when \
+         omitted."
+    );
+    schemars::json_schema!({
+        "type": ["integer", "null"],
+        "format": "uint64",
+        "minimum": 1,
+        "description": description,
+        "maximum": ITEM_QUERY_LIMIT_MAX,
+    })
+}
+
+/// [`limit_schema_of`] for items.
+fn limit_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    limit_schema_of("items")
+}
+
+/// A query's page size: [`ITEM_QUERY_LIMIT_DEFAULT`] when omitted; anything not an integer 1 to
+/// `u8::MAX` is `0`, which the read refuses in the words it refuses any limit outside 1 to
+/// [`ITEM_QUERY_LIMIT_MAX`] in.
+pub(super) fn limit_of(limit: Option<&serde_json::Number>) -> u8 {
+    limit.map_or(ITEM_QUERY_LIMIT_DEFAULT, |limit| {
+        limit
+            .as_u64()
+            .and_then(|limit| u8::try_from(limit).ok())
+            .unwrap_or(0)
     })
 }
 
@@ -77,10 +109,7 @@ pub(crate) async fn call<H: WorkerHost>(ctx: Ctx<'_, H>, arguments: Value) -> To
         WorkerStore::read_reach(store, session.scope.project_id, session.scope.workspace_id)
             .await
             .map_err(store_error)?;
-    // A limit past `u8` is as far outside 1 to 50 as 0 is: the read refuses both alike.
-    let limit = limit.map_or(ITEM_QUERY_LIMIT_DEFAULT, |limit| {
-        u8::try_from(limit).unwrap_or(0)
-    });
+    let limit = limit_of(limit.as_ref());
     let query = ItemQuery {
         text,
         statuses,
