@@ -89,6 +89,7 @@ use htui_core::model::{
 };
 use htui_core::model::{Since, Why};
 use htui_core::seed::LOCAL_TARGET_ID;
+use htui_core::store::StoreError;
 use htui_orch::closeout::Preview;
 use htui_orch::land::short_hash;
 use htui_orch::target::collect::display_path;
@@ -167,6 +168,10 @@ const ANSWER_PERMISSION: &str = "answer_permission";
 
 /// `StoreRequest::FollowUp`'s name, which a refused follow-up is answered under (MOD-70 plan D13).
 const FOLLOW_UP: &str = "follow_up";
+
+/// `StoreRequest::RelayView`'s name, which a failed relay and liveness read is answered under
+/// (MOD-43 M3 R1b).
+const RELAY_VIEW: &str = "relay_view";
 
 /// The line under a run with a pending cancel (MOD-42 plan D14). The pane's own label: the
 /// runtime's sentence is longer than the pane is wide.
@@ -2013,6 +2018,27 @@ fn liveness_lines(
     ]
 }
 
+/// A deadline, exact: its non-zero units from days down to seconds (`1 h 30 min`, `2 h`,
+/// `1 min 59 s`, `45 s`), where [`seen_ago`] rounds an age down to one. Zero reads `0 s`.
+fn exact_duration(seconds: u32) -> String {
+    let units = [
+        (seconds / 86_400, "d"),
+        (seconds % 86_400 / 3_600, "h"),
+        (seconds % 3_600 / 60, "min"),
+        (seconds % 60, "s"),
+    ];
+    let parts: Vec<String> = units
+        .iter()
+        .filter(|(count, _)| *count > 0)
+        .map(|(count, unit)| format!("{count} {unit}"))
+        .collect();
+    if parts.is_empty() {
+        "0 s".to_owned()
+    } else {
+        parts.join(" ")
+    }
+}
+
 /// The age and the detail of an *unknown* (P6 rule 1, P7).
 fn why_parts(why: &Why) -> (Option<String>, String) {
     match why {
@@ -2053,10 +2079,7 @@ fn step_liveness_lines(live: &Liveness, theme: &Theme) -> [Line<'static>; 2] {
         }
         Liveness::Overdue { past, deadline } => (
             Some(seen_ago(*past)),
-            format!(
-                "past its {} deadline",
-                seen_ago(chrono::TimeDelta::seconds(i64::from(*deadline)))
-            ),
+            format!("past its {} deadline", exact_duration(*deadline)),
         ),
         Liveness::Unknown(why) => why_parts(why),
     };
@@ -2693,6 +2716,20 @@ impl DetailTab for RunsTab {
             StoreReply::RelayView { item, view, live } if Some(*item) == self.item => {
                 self.relay = Some((**view).clone());
                 self.live = live.clone();
+                self.relabel();
+            }
+            // MOD-43 M3 R1b: a failed read leaves no age to keep (its sentence is on the status
+            // line already). A lost database reads offline, as the mirror's next view will; any
+            // other failure forgets the last read, so a later `Runs` reply cannot relabel from it
+            // and freeze `working · 12 s`. The read was this item's: an item change resets
+            // `live` itself.
+            StoreReply::Failed { request, message } if *request == RELAY_VIEW => {
+                let lost = StoreError::Unreachable(String::new()).to_string();
+                self.live = if message.starts_with(&lost) {
+                    LiveView::Offline
+                } else {
+                    LiveView::Unread
+                };
                 self.relabel();
             }
             // MOD-72 D4, D7: this item's chips; another item's reply is dropped.
@@ -10291,6 +10328,125 @@ mod tests {
         pane.on_item_change(Some(ids::HTUI_ANA_2));
         assert_eq!(pane.live, LiveView::Unread);
         assert_eq!(pane.labels, Labels::default());
+    }
+
+    /// R1b (finding 3): the deadline reads exact, never rounded down to its unit.
+    #[test]
+    fn a_deadline_reads_exact() {
+        for (seconds, want) in [
+            (5_400, "1 h 30 min"),
+            (119, "1 min 59 s"),
+            (7_200, "2 h"),
+            (45, "45 s"),
+            (3_661, "1 h 1 min 1 s"),
+            (3_605, "1 h 5 s"),
+            (90_000, "1 d 1 h"),
+            (0, "0 s"),
+        ] {
+            assert_eq!(exact_duration(seconds), want, "{seconds} s");
+        }
+    }
+
+    /// R1b (finding 3): an overdue step's detail names its deadline exactly (5400 s is not `1 h`),
+    /// and a deadline too long for the pane is cut with `…` like the rest of the line.
+    #[tokio::test]
+    async fn an_overdue_detail_names_its_exact_deadline() {
+        let shell = Shell::new();
+        let run = live_run(RunStatus::Running).await;
+        for (deadline, want) in [
+            (5_400, "past its 1 h 30 min deadline"),
+            (119, "past its 1 min 59 s deadline"),
+            (7_200, "past its 2 h deadline"),
+            (45, "past its 45 s deadline"),
+        ] {
+            let mut e = evidence(&run);
+            e.steps[0].deadline_seconds = Some(deadline);
+            e.steps[0].started_at = Some(live_at() - secs(i64::from(deadline) + 12 * 60));
+            let mut pane = pane_of(&shell, vec![run.clone()]);
+            pane.on_reply(&live_reply(Vec::new(), vec![e]), &mut shell.ctx());
+            let rows = listed(&pane, &shell);
+            assert_eq!(
+                label_of(&rows, "⧗"),
+                ("⧗ overdue · 12 min".to_owned(), want.to_owned()),
+                "{rows:#?}"
+            );
+        }
+        let mut e = evidence(&run);
+        e.steps[0].deadline_seconds = Some(172_799);
+        e.steps[0].started_at = Some(live_at() - secs(172_799 + 60));
+        let mut pane = pane_of(&shell, vec![run.clone()]);
+        pane.on_reply(&live_reply(Vec::new(), vec![e]), &mut shell.ctx());
+        let rows = listed(&pane, &shell);
+        let (_, detail) = label_of(&rows, "⧗");
+        assert!(detail.ends_with('…'), "{rows:#?}");
+        assert!(cell_width(&detail) <= PANE - DETAIL_INDENT, "{rows:#?}");
+    }
+
+    /// R1b (finding 4): a failed relay read leaves no age frozen. A store error drops every label
+    /// (the next `Runs` reply relabels from nothing), the unreachable database reads offline.
+    #[tokio::test]
+    async fn a_failed_relay_read_freezes_no_age() {
+        let shell = Shell::new();
+        let running = live_run(RunStatus::Running).await;
+        let queued = live_run(RunStatus::Queued).await;
+        let runs = vec![queued.clone(), running.clone()];
+        let read = || live_reply(Vec::new(), vec![evidence(&queued), evidence(&running)]);
+
+        let mut pane = pane_of(&shell, runs.clone());
+        let before = listed(&pane, &shell);
+        pane.on_reply(&read(), &mut shell.ctx());
+        assert_eq!(pane.labels.steps.len() + pane.labels.runs.len(), 2);
+        pane.on_reply(
+            &StoreReply::Failed {
+                request: "relay_view",
+                message: StoreError::Backend("syntax error".to_owned()).to_string(),
+            },
+            &mut shell.ctx(),
+        );
+        assert_eq!(pane.live, LiveView::Unread);
+        assert_eq!(pane.labels, Labels::default());
+        assert_eq!(listed(&pane, &shell), before, "no label is drawn");
+        pane.on_reply(&StoreReply::Runs(runs.clone()), &mut shell.ctx());
+        assert_eq!(
+            pane.labels,
+            Labels::default(),
+            "a later Runs reply relabels from nothing"
+        );
+
+        let mut pane = pane_of(&shell, runs.clone());
+        pane.on_reply(&read(), &mut shell.ctx());
+        pane.on_reply(
+            &StoreReply::Failed {
+                request: "relay_view",
+                message: StoreError::Unreachable("connection reset".to_owned()).to_string(),
+            },
+            &mut shell.ctx(),
+        );
+        assert_eq!(pane.live, LiveView::Offline);
+        pane.on_reply(&StoreReply::Runs(runs), &mut shell.ctx());
+        let rows = listed(&pane, &shell);
+        let heads: Vec<&String> = rows
+            .iter()
+            .filter(|row| row.trim_start().starts_with('?'))
+            .collect();
+        assert_eq!(heads.len(), 2, "{rows:#?}");
+        assert!(
+            heads.iter().all(|row| row.trim() == "? unknown · offline"),
+            "{rows:#?}"
+        );
+
+        // Another request's failure leaves the labels alone.
+        let mut pane = pane_of(&shell, vec![queued.clone(), running.clone()]);
+        pane.on_reply(&read(), &mut shell.ctx());
+        let labels = pane.labels.clone();
+        pane.on_reply(
+            &StoreReply::Failed {
+                request: "tool_calls",
+                message: "store error".to_owned(),
+            },
+            &mut shell.ctx(),
+        );
+        assert_eq!(pane.labels, labels);
     }
 
     /// The cursor's end counts the step's label lines, so the scroll keeps them in view.
