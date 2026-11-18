@@ -1145,7 +1145,6 @@ impl GraphSnapshot {
     }
 
     /// MOD-26 D12, I-4: the frozen persona `phase` names. `Ok(None)` for a persona-less phase;
-
     /// `Err` is [`PersonaNotInSnapshot`](crate::model::persona::PersonaNotInSnapshot) when the
     /// snapshot does not carry the name.
     ///

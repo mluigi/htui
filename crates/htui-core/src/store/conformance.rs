@@ -53663,248 +53663,6 @@ async fn close_out_rows_and_checklists_of_the_fixture<S: ReadStore>(store: &S) {
     assert!(fix.closable.is_empty(), "{CASE}: nothing closes it again");
 }
 
-#[cfg(test)]
-mod tests {
-    use super::{
-        ACTIVITY_CASES, CASES, INDEX_CHANGES_CASES, INDEXER_LEASE_CASES, READ_CASES,
-        WORKER_LOG_CASES, WORKSPACE_READ_CASES, run_activity_case, run_case,
-        run_index_changes_case, run_indexer_lease_case, run_read_case, run_worker_log_case,
-        run_workspace_read_case,
-    };
-    use crate::store::MemStore;
-
-    #[test]
-    fn case_names_are_unique() {
-        let mut sorted = CASES.to_vec();
-        sorted.sort_unstable();
-        sorted.dedup();
-        assert_eq!(sorted.len(), CASES.len(), "case names are the suite's API");
-
-        // The seven lists are reported separately by MOD-6's binding, so a name may not be in two
-        // either: a duplicate across them would be run twice and reported once.
-        let mut all: Vec<&str> = CASES
-            .iter()
-            .chain(READ_CASES)
-            .chain(WORKER_LOG_CASES)
-            .chain(ACTIVITY_CASES)
-            .chain(INDEXER_LEASE_CASES)
-            .chain(INDEX_CHANGES_CASES)
-            .chain(WORKSPACE_READ_CASES)
-            .copied()
-            .collect();
-        all.sort_unstable();
-        all.dedup();
-        assert_eq!(
-            all.len(),
-            CASES.len()
-                + READ_CASES.len()
-                + WORKER_LOG_CASES.len()
-                + ACTIVITY_CASES.len()
-                + INDEXER_LEASE_CASES.len()
-                + INDEX_CHANGES_CASES.len()
-                + WORKSPACE_READ_CASES.len(),
-            "a case name is unique across the seven lists"
-        );
-    }
-
-    /// Every test this module's doc comments cross-refer to exists under the name they give it.
-    ///
-    /// The suite delegates what §6.1 cannot read back - `run_step.usage`, `run_step.prompt_digest`,
-    /// the `agent` row - to *named* per-backend tests, so a name that never existed (or has since
-    /// been renamed) turns the delegation into a dead end that reads like coverage:
-    /// `set_step_usage_writes_usage_and_digest` shipped naming a `store::mem` test that was never
-    /// written. Two shapes of reference are checked, both taken from inline-code spans: a bare
-    /// snake_case name of four or more underscores (a test in this crate) and `<file>.rs::<name>`
-    /// (a test in the named file). A file the table below does not know is a failure, not a skip:
-    /// an unchecked reference is exactly the hole this test exists to close. Besides this module
-    /// and `mem.rs`, the table reads two `htui-store` integration tests at run time: `pg_criteria.rs`
-    /// and, for MOD-7 milestone 2's box editor, `box_identity.rs`. Spans that are not
-    /// plain snake_case are skipped, which is what keeps this test's own message templates -
-    /// compiled into the source it scans - from being read as references.
-    ///
-    /// A third shape is a failure rather than either: `<file>::<name>`, two snake_case halves
-    /// joined by `::` where the right one reads like a test name. It is the near-miss of the
-    /// second shape - MOD-4 shipped four of them - and it reaches neither arm, so it was skipped
-    /// in silence while reading exactly like a checked delegation. Module and lint paths
-    /// (`store::mem`, `clippy::type_complexity`) are not test names and stay skipped. `PENDING`
-    /// below is the one sanctioned exemption, for a delegation whose target another task writes.
-    #[test]
-    fn every_cross_referenced_test_name_exists() {
-        /// This module's own source: the text that was compiled, doc comments included.
-        const SELF: &str = include_str!("conformance.rs");
-        /// The sibling `MemStore` unit tests.
-        const MEM: &str = include_str!("mem.rs");
-
-        /// Names the doc comments above delegate to that the tree does not carry **yet**: each is
-        /// a `pg_criteria.rs` test T2 of MOD-4 writes, against a column or a concurrency the
-        /// `MemStore` half cannot show.
-        ///
-        /// An entry is an exemption from the assertion below and nothing else: the reference is
-        /// still spelled `pg_criteria.rs::<name>`, so the moment T2 defines the fn the exemption
-        /// goes stale and this test says so by name. Deleting the entry is then the whole of the
-        /// work, and the delegation becomes checked for real. Writing the reference *without* the
-        /// `.rs` instead - which is how these four shipped - is no longer possible: a span that
-        /// joins two snake_case halves with `::` and whose right half reads like a test name is a
-        /// failure below, because that shape reaches neither arm and was silently skipped.
-        const PENDING: &[&str] = &[];
-
-        // Another crate's integration test binary, so it is read at run time rather than through
-        // `include_str!`: `htui-core` must not take a compile-time dependency on `htui-store`.
-        let pg_criteria = std::fs::read_to_string(
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../htui-store/tests/it/pg_criteria.rs"),
-        )
-        .expect("read crates/htui-store/tests/it/pg_criteria.rs");
-        // The same, for MOD-7 milestone 2's Postgres-only box editor tests (D54).
-        let box_identity = std::fs::read_to_string(
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../htui-store/tests/it/box_identity.rs"),
-        )
-        .expect("read crates/htui-store/tests/it/box_identity.rs");
-
-        // `(` for a plain fn, `<` for a generic one: every case in this module is `fn name<S: ..>`.
-        let defines = |source: &str, name: &str| {
-            source.contains(&format!("fn {name}(")) || source.contains(&format!("fn {name}<"))
-        };
-        let snake_case = |token: &str| {
-            token.starts_with(|c: char| c.is_ascii_lowercase())
-                && token
-                    .chars()
-                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
-        };
-
-        let mut checked = 0_usize;
-        // Inline-code spans, line by line: a span never wraps a line in this file, and taking the
-        // odd fields of a line-local split keeps an unbalanced backtick from shifting every later
-        // token by one.
-        for token in SELF
-            .lines()
-            .flat_map(|line| line.split('`').skip(1).step_by(2))
-        {
-            if let Some((file, name)) = token.split_once(".rs::") {
-                if !snake_case(file) || !snake_case(name) {
-                    continue;
-                }
-                let source = match file {
-                    "conformance" => SELF,
-                    "mem" => MEM,
-                    "pg_criteria" => pg_criteria.as_str(),
-                    "box_identity" => box_identity.as_str(),
-                    other => panic!(
-                        "`{other}.rs::{name}` points at a file this test cannot read: add it to \
-                         the table in `every_cross_referenced_test_name_exists`"
-                    ),
-                };
-                if PENDING.contains(&name) {
-                    assert!(
-                        !defines(source, name),
-                        "`{file}.rs` now defines `{name}`: delete its PENDING entry, which is \
-                         what turns the reference into a checked one"
-                    );
-                    continue;
-                }
-                assert!(
-                    defines(source, name),
-                    "a doc comment names `{file}.rs::{name}`, but `{file}.rs` defines no such fn"
-                );
-                checked += 1;
-            } else if let Some((left, right)) = token.split_once("::")
-                && snake_case(left)
-                && snake_case(right)
-                && right.matches('_').count() >= 4
-            {
-                // `store::mem` and `clippy::type_complexity` are module and lint paths and stay
-                // skipped; a right half shaped like a test name is a delegation that meant to be
-                // checked and reached neither arm above.
-                panic!(
-                    "a doc comment names the test `{token}`, which this scanner cannot check: \
-                     spell a test in another file with its file name and extension, as the doc \
-                     comment on this fn describes"
-                );
-            } else if snake_case(token) && token.matches('_').count() >= 4 {
-                assert!(
-                    defines(SELF, token) || defines(MEM, token),
-                    "a doc comment names the test `{token}`, but neither `conformance.rs` nor \
-                     `mem.rs` defines a fn by that name"
-                );
-                checked += 1;
-            }
-        }
-        assert!(
-            checked >= 4,
-            "the scanner found only {checked} cross-references: the doc comments it reads have \
-             been reshaped and it is no longer checking them"
-        );
-    }
-
-    #[tokio::test]
-    async fn run_case_accepts_every_name_in_cases() {
-        // `run_case` panics on a name it does not know, which is the whole point of its `match`:
-        // running the list through it is what keeps `CASES` and the dispatcher in step.
-        for name in CASES {
-            run_case(name, &MemStore::demo()).await;
-        }
-    }
-
-    /// The same guard for the read half (plan D96): `run_read_case`'s `match` is the only thing
-    /// that can disagree with [`READ_CASES`], and a name in the list with no arm is a case that
-    /// silently never ran on the mirror.
-    #[tokio::test]
-    async fn run_read_case_accepts_every_name_in_read_cases() {
-        // One store for all six: every read case writes nothing, which is what makes the list
-        // runnable against a `CacheStore` at all.
-        let store = MemStore::demo();
-        for name in READ_CASES {
-            run_read_case(name, &store).await;
-        }
-    }
-
-    /// The same guard for the worker log half (MOD-122 M2, blueprint F1): each case writes, so
-    /// each gets a fresh store.
-    #[tokio::test]
-    async fn run_worker_log_case_accepts_every_name() {
-        for name in WORKER_LOG_CASES {
-            run_worker_log_case(name, &MemStore::demo()).await;
-        }
-    }
-
-    /// The same guard for the activity half (MOD-122 M3): each case writes, so each gets a fresh
-    /// store.
-    #[tokio::test]
-    async fn run_activity_case_accepts_every_name() {
-        for name in ACTIVITY_CASES {
-            run_activity_case(name, &MemStore::demo()).await;
-        }
-    }
-
-    /// The same guard for the indexer lease half (MOD-159 M1 plan D3): each case writes, so each
-    /// gets a fresh store.
-    #[tokio::test]
-    async fn run_indexer_lease_case_accepts_every_name() {
-        for name in INDEXER_LEASE_CASES {
-            run_indexer_lease_case(name, &MemStore::demo()).await;
-        }
-    }
-
-    /// The same guard for the index change read (MOD-159 M2 plan D3): each case writes, so each
-    /// gets a fresh store.
-    #[tokio::test]
-    async fn run_index_changes_case_accepts_every_name() {
-        for name in INDEX_CHANGES_CASES {
-            run_index_changes_case(name, &MemStore::demo()).await;
-        }
-    }
-
-    /// The same guard for the workspace reads (MOD-112 M1 plan D2-D5): each case writes, so each
-    /// gets a fresh store.
-    #[tokio::test]
-    async fn run_workspace_read_case_accepts_every_name() {
-        for name in WORKSPACE_READ_CASES {
-            run_workspace_read_case(name, &MemStore::demo()).await;
-        }
-    }
-}
-
 /// MOD-143 S6: a subgraph node's two columns round-trip through `replace_graph` on a kept node (the
 /// in-place `UPDATE`) and on a new one (the shared insert), read back by `graph_body`; a kept node
 /// then clears both.
@@ -54284,4 +54042,246 @@ async fn delete_workspace_refuses_a_graph_a_subgraph_node_holds<S: WriteStore>(s
         store.graph_body(inner.id).await.expect(CASE).is_none(),
         "{CASE}: the in-workspace holder went too"
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        ACTIVITY_CASES, CASES, INDEX_CHANGES_CASES, INDEXER_LEASE_CASES, READ_CASES,
+        WORKER_LOG_CASES, WORKSPACE_READ_CASES, run_activity_case, run_case,
+        run_index_changes_case, run_indexer_lease_case, run_read_case, run_worker_log_case,
+        run_workspace_read_case,
+    };
+    use crate::store::MemStore;
+
+    #[test]
+    fn case_names_are_unique() {
+        let mut sorted = CASES.to_vec();
+        sorted.sort_unstable();
+        sorted.dedup();
+        assert_eq!(sorted.len(), CASES.len(), "case names are the suite's API");
+
+        // The seven lists are reported separately by MOD-6's binding, so a name may not be in two
+        // either: a duplicate across them would be run twice and reported once.
+        let mut all: Vec<&str> = CASES
+            .iter()
+            .chain(READ_CASES)
+            .chain(WORKER_LOG_CASES)
+            .chain(ACTIVITY_CASES)
+            .chain(INDEXER_LEASE_CASES)
+            .chain(INDEX_CHANGES_CASES)
+            .chain(WORKSPACE_READ_CASES)
+            .copied()
+            .collect();
+        all.sort_unstable();
+        all.dedup();
+        assert_eq!(
+            all.len(),
+            CASES.len()
+                + READ_CASES.len()
+                + WORKER_LOG_CASES.len()
+                + ACTIVITY_CASES.len()
+                + INDEXER_LEASE_CASES.len()
+                + INDEX_CHANGES_CASES.len()
+                + WORKSPACE_READ_CASES.len(),
+            "a case name is unique across the seven lists"
+        );
+    }
+
+    /// Every test this module's doc comments cross-refer to exists under the name they give it.
+    ///
+    /// The suite delegates what §6.1 cannot read back - `run_step.usage`, `run_step.prompt_digest`,
+    /// the `agent` row - to *named* per-backend tests, so a name that never existed (or has since
+    /// been renamed) turns the delegation into a dead end that reads like coverage:
+    /// `set_step_usage_writes_usage_and_digest` shipped naming a `store::mem` test that was never
+    /// written. Two shapes of reference are checked, both taken from inline-code spans: a bare
+    /// snake_case name of four or more underscores (a test in this crate) and `<file>.rs::<name>`
+    /// (a test in the named file). A file the table below does not know is a failure, not a skip:
+    /// an unchecked reference is exactly the hole this test exists to close. Besides this module
+    /// and `mem.rs`, the table reads two `htui-store` integration tests at run time: `pg_criteria.rs`
+    /// and, for MOD-7 milestone 2's box editor, `box_identity.rs`. Spans that are not
+    /// plain snake_case are skipped, which is what keeps this test's own message templates -
+    /// compiled into the source it scans - from being read as references.
+    ///
+    /// A third shape is a failure rather than either: `<file>::<name>`, two snake_case halves
+    /// joined by `::` where the right one reads like a test name. It is the near-miss of the
+    /// second shape - MOD-4 shipped four of them - and it reaches neither arm, so it was skipped
+    /// in silence while reading exactly like a checked delegation. Module and lint paths
+    /// (`store::mem`, `clippy::type_complexity`) are not test names and stay skipped. `PENDING`
+    /// below is the one sanctioned exemption, for a delegation whose target another task writes.
+    #[test]
+    fn every_cross_referenced_test_name_exists() {
+        /// This module's own source: the text that was compiled, doc comments included.
+        const SELF: &str = include_str!("conformance.rs");
+        /// The sibling `MemStore` unit tests.
+        const MEM: &str = include_str!("mem.rs");
+
+        /// Names the doc comments above delegate to that the tree does not carry **yet**: each is
+        /// a `pg_criteria.rs` test T2 of MOD-4 writes, against a column or a concurrency the
+        /// `MemStore` half cannot show.
+        ///
+        /// An entry is an exemption from the assertion below and nothing else: the reference is
+        /// still spelled `pg_criteria.rs::<name>`, so the moment T2 defines the fn the exemption
+        /// goes stale and this test says so by name. Deleting the entry is then the whole of the
+        /// work, and the delegation becomes checked for real. Writing the reference *without* the
+        /// `.rs` instead - which is how these four shipped - is no longer possible: a span that
+        /// joins two snake_case halves with `::` and whose right half reads like a test name is a
+        /// failure below, because that shape reaches neither arm and was silently skipped.
+        const PENDING: &[&str] = &[];
+
+        // Another crate's integration test binary, so it is read at run time rather than through
+        // `include_str!`: `htui-core` must not take a compile-time dependency on `htui-store`.
+        let pg_criteria = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../htui-store/tests/it/pg_criteria.rs"),
+        )
+        .expect("read crates/htui-store/tests/it/pg_criteria.rs");
+        // The same, for MOD-7 milestone 2's Postgres-only box editor tests (D54).
+        let box_identity = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../htui-store/tests/it/box_identity.rs"),
+        )
+        .expect("read crates/htui-store/tests/it/box_identity.rs");
+
+        // `(` for a plain fn, `<` for a generic one: every case in this module is `fn name<S: ..>`.
+        let defines = |source: &str, name: &str| {
+            source.contains(&format!("fn {name}(")) || source.contains(&format!("fn {name}<"))
+        };
+        let snake_case = |token: &str| {
+            token.starts_with(|c: char| c.is_ascii_lowercase())
+                && token
+                    .chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+        };
+
+        let mut checked = 0_usize;
+        // Inline-code spans, line by line: a span never wraps a line in this file, and taking the
+        // odd fields of a line-local split keeps an unbalanced backtick from shifting every later
+        // token by one.
+        for token in SELF
+            .lines()
+            .flat_map(|line| line.split('`').skip(1).step_by(2))
+        {
+            if let Some((file, name)) = token.split_once(".rs::") {
+                if !snake_case(file) || !snake_case(name) {
+                    continue;
+                }
+                let source = match file {
+                    "conformance" => SELF,
+                    "mem" => MEM,
+                    "pg_criteria" => pg_criteria.as_str(),
+                    "box_identity" => box_identity.as_str(),
+                    other => panic!(
+                        "`{other}.rs::{name}` points at a file this test cannot read: add it to \
+                         the table in `every_cross_referenced_test_name_exists`"
+                    ),
+                };
+                if PENDING.contains(&name) {
+                    assert!(
+                        !defines(source, name),
+                        "`{file}.rs` now defines `{name}`: delete its PENDING entry, which is \
+                         what turns the reference into a checked one"
+                    );
+                    continue;
+                }
+                assert!(
+                    defines(source, name),
+                    "a doc comment names `{file}.rs::{name}`, but `{file}.rs` defines no such fn"
+                );
+                checked += 1;
+            } else if let Some((left, right)) = token.split_once("::")
+                && snake_case(left)
+                && snake_case(right)
+                && right.matches('_').count() >= 4
+            {
+                // `store::mem` and `clippy::type_complexity` are module and lint paths and stay
+                // skipped; a right half shaped like a test name is a delegation that meant to be
+                // checked and reached neither arm above.
+                panic!(
+                    "a doc comment names the test `{token}`, which this scanner cannot check: \
+                     spell a test in another file with its file name and extension, as the doc \
+                     comment on this fn describes"
+                );
+            } else if snake_case(token) && token.matches('_').count() >= 4 {
+                assert!(
+                    defines(SELF, token) || defines(MEM, token),
+                    "a doc comment names the test `{token}`, but neither `conformance.rs` nor \
+                     `mem.rs` defines a fn by that name"
+                );
+                checked += 1;
+            }
+        }
+        assert!(
+            checked >= 4,
+            "the scanner found only {checked} cross-references: the doc comments it reads have \
+             been reshaped and it is no longer checking them"
+        );
+    }
+
+    #[tokio::test]
+    async fn run_case_accepts_every_name_in_cases() {
+        // `run_case` panics on a name it does not know, which is the whole point of its `match`:
+        // running the list through it is what keeps `CASES` and the dispatcher in step.
+        for name in CASES {
+            run_case(name, &MemStore::demo()).await;
+        }
+    }
+
+    /// The same guard for the read half (plan D96): `run_read_case`'s `match` is the only thing
+    /// that can disagree with [`READ_CASES`], and a name in the list with no arm is a case that
+    /// silently never ran on the mirror.
+    #[tokio::test]
+    async fn run_read_case_accepts_every_name_in_read_cases() {
+        // One store for all six: every read case writes nothing, which is what makes the list
+        // runnable against a `CacheStore` at all.
+        let store = MemStore::demo();
+        for name in READ_CASES {
+            run_read_case(name, &store).await;
+        }
+    }
+
+    /// The same guard for the worker log half (MOD-122 M2, blueprint F1): each case writes, so
+    /// each gets a fresh store.
+    #[tokio::test]
+    async fn run_worker_log_case_accepts_every_name() {
+        for name in WORKER_LOG_CASES {
+            run_worker_log_case(name, &MemStore::demo()).await;
+        }
+    }
+
+    /// The same guard for the activity half (MOD-122 M3): each case writes, so each gets a fresh
+    /// store.
+    #[tokio::test]
+    async fn run_activity_case_accepts_every_name() {
+        for name in ACTIVITY_CASES {
+            run_activity_case(name, &MemStore::demo()).await;
+        }
+    }
+
+    /// The same guard for the indexer lease half (MOD-159 M1 plan D3): each case writes, so each
+    /// gets a fresh store.
+    #[tokio::test]
+    async fn run_indexer_lease_case_accepts_every_name() {
+        for name in INDEXER_LEASE_CASES {
+            run_indexer_lease_case(name, &MemStore::demo()).await;
+        }
+    }
+
+    /// The same guard for the index change read (MOD-159 M2 plan D3): each case writes, so each
+    /// gets a fresh store.
+    #[tokio::test]
+    async fn run_index_changes_case_accepts_every_name() {
+        for name in INDEX_CHANGES_CASES {
+            run_index_changes_case(name, &MemStore::demo()).await;
+        }
+    }
+
+    /// The same guard for the workspace reads (MOD-112 M1 plan D2-D5): each case writes, so each
+    /// gets a fresh store.
+    #[tokio::test]
+    async fn run_workspace_read_case_accepts_every_name() {
+        for name in WORKSPACE_READ_CASES {
+            run_workspace_read_case(name, &MemStore::demo()).await;
+        }
+    }
 }
