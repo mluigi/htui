@@ -109,10 +109,12 @@ async fn on_runs(harness: &mut Harness, down: usize) {
 
 /// MOD-81, E10: `FEAT-1`'s Runs at 80 columns. The phase leads each step, and the run and step
 /// statuses read their marks; the Runs grid is the 43 cells of a 100-column detail pane, so the
-/// narrower pane shows its left part (the redesign for narrow panes is MOD-119's).
+/// narrower pane shows its left part (the redesign for narrow panes is MOD-119's). Two rows over
+/// the default 24: `RUN_4`'s liveness label (MOD-43 M3 P12, `? unknown · no lease held`) takes
+/// two lines above `RUN_1`, and `review` must still show.
 #[tokio::test]
 async fn the_runs_list_at_80_columns() {
-    let mut harness = backlog_at(80, 24).await;
+    let mut harness = backlog_at(80, 26).await;
     on_runs(&mut harness, TO_FEAT_1).await;
     // MOD-144: the pane opens on the demo's stepless rework run `RUN_4`; `J` steps to `RUN_1`'s
     // `prd`.

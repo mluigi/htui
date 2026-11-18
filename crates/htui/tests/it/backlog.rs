@@ -2394,8 +2394,12 @@ const FOLLOW_UP: &str = "use the smaller fixture";
 /// The demo with `FEAT-3`'s queued run claimed on the demo box by `owner` for
 /// [`MAX_LEASE_TTL`], its `prd` step running and that step's follow-up window open under a fresh
 /// session, as a walk on another process would have opened it. Answers the session.
+///
+/// The store's clock stands an hour after the claim (MOD-43 M3 P12): the Runs pane's liveness
+/// line measures from it, so a wall clock would make its age, and the snapshots, move each day.
 async fn following_store(owner: uuid::Uuid) -> (MemStore, RelaySessionId) {
-    let store = MemStore::demo();
+    let store =
+        MemStore::demo().with_clock(Arc::new(htui_core::clock::TestClock::at(demo_at(2, 10))));
     assert_eq!(
         store
             .claim_run(ids::RUN_2, ids::BOX, owner, demo_at(2, 9), MAX_LEASE_TTL)

@@ -10,8 +10,8 @@ Platform   ¹Backlog            2 working · 2 waiting · memory · DESKTOP-HTUI
 │  ANA-2    ○ open       Orchestrator step graphs and…││automatic                       —          │
 │  CLEAN-1  ✗ failed     Drop the legacy markdown exp…││▸ prd             ◐ running         —     …│
 │  FEAT-1   ◐ running    TUI scaffold                 ││    —          claude/sonnet               │
-│  FEAT-2   ⊘ blocked    Agent driver and chat tab    ││                                           │
-│▌ FEAT-3   ◐ running    Postgres store and cache     ││                                           │
+│  FEAT-2   ⊘ blocked    Agent driver and chat tab    ││    ◎ quiet · 1 h                          │
+│▌ FEAT-3   ◐ running    Postgres store and cache     ││      no event in 1 h                      │
 │  FIX-1    ✓ closed     Terminal left raw after panic││                                           │
 │  TOOL-1   ⚠ needs you  CI matrix for the three OSes ││                                           │
 │ ▾ agy (3)                                           ││                                           │

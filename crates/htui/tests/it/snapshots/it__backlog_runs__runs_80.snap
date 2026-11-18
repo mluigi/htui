@@ -8,16 +8,18 @@ Platform   ¹Backlog        2 working · 2 waiting · memory ·  F9  about   ?  
 │ ▾ htui (8)                               ││mode                            fi│
 │  ANA-1    ● done       Data model, box r…││graph  ◐ running   DESKTOP-HTUI 09│
 │  ANA-2    ○ open       Orchestrator step…││manual                          — │
-│  CLEAN-1  ✗ failed     Drop the legacy m…││graph  ● done      DESKTOP-HTUI 09│
-│▌ FEAT-1   ◐ running    TUI scaffold      ││manual                          09│
-│  FEAT-2   ⊘ blocked    Agent driver and …││▸ prd             ● done          │
-│  FEAT-3   ◌ queued     Postgres store an…││    approved   claude/sonnet      │
-│  FIX-1    ✓ closed     Terminal left raw…││  plan            ● done          │
+│  CLEAN-1  ✗ failed     Drop the legacy m…││    ? unknown                     │
+│▌ FEAT-1   ◐ running    TUI scaffold      ││      no lease held               │
+│  FEAT-2   ⊘ blocked    Agent driver and …││graph  ● done      DESKTOP-HTUI 09│
+│  FEAT-3   ◌ queued     Postgres store an…││manual                          09│
+│  FIX-1    ✓ closed     Terminal left raw…││▸ prd             ● done          │
 │  TOOL-1   ⚠ needs you  CI matrix for the…││    approved   claude/sonnet      │
-│ ▾ agy (3)                                ││  implement       ● done          │
-│  ANA-1    ● done       Prompt assembly s…││    approved   ~36k ! claude/opus │
-│  FEAT-1   ○ open       ACP transport upg…││  review          ● done          │
-│  FIX-1    ○ open       Session leak on c…││    approved   agy/default        │
+│ ▾ agy (3)                                ││  plan            ● done          │
+│  ANA-1    ● done       Prompt assembly s…││    approved   claude/sonnet      │
+│  FEAT-1   ○ open       ACP transport upg…││  implement       ● done          │
+│  FIX-1    ○ open       Session leak on c…││    approved   ~36k ! claude/opus │
+│                                          ││  review          ● done          │
+│                                          ││    approved   agy/default        │
 ╰─j/k move · h/l sub-tab · f filter …──────╯╰──────────────────────────────────╯
 ╭─ Activity · all workspaces ──────────────────────────────────────────────────╮
 │                                                                              │
