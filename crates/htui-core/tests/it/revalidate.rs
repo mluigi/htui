@@ -347,6 +347,54 @@ fn fits(pack: &RevalidationPack) {
     );
 }
 
+/// MOD-166 M2 R1b (E1): a block says whether the model saw its pin's whole diff, so a re-confirm
+/// moves a pin only to a head whose diff was shown in full.
+#[test]
+fn a_block_says_whether_its_diff_was_shown_in_full() {
+    let in_full = |pack: &RevalidationPack| -> Vec<bool> {
+        pack.blocks()
+            .iter()
+            .map(|block| block.diff_in_full)
+            .collect()
+    };
+    assert_eq!(
+        in_full(&sample_pack()),
+        [true, false, false],
+        "a pin block's whole diff; a requirement or usage block shows none"
+    );
+
+    let mut empty = pin_input(1, "Rename cache");
+    empty.pin_view.as_mut().expect("a view").diff = String::new();
+    let mut unread = pin_input(2, "Unread");
+    unread.pin_view = None;
+    let mut source_cut = pin_input(3, "Source cut");
+    source_cut.pin_view.as_mut().expect("a view").truncated = true;
+    let mut usage_with_a_view = usage_input(4, "Usage");
+    usage_with_a_view.entry = pinned(usage_with_a_view.entry);
+    usage_with_a_view.pin_view = pin_input(4, "Usage").pin_view;
+    assert_eq!(
+        in_full(&RevalidationPack::build(&[
+            empty,
+            unread,
+            source_cut,
+            usage_with_a_view
+        ])),
+        [true, false, false, false],
+        "an empty diff is whole; none read, one cut at its source, or one never shown is not"
+    );
+
+    let huge = format!("{DIFF}{}", "+let filler_line = 1;\n".repeat(4_000));
+    let mut cut = pin_input(5, "Cut by the pack");
+    cut.pin_view.as_mut().expect("a view").diff = huge;
+    let pack = RevalidationPack::build(&[pin_input(6, "Short"), cut]);
+    assert!(pack.diffs_cut());
+    assert_eq!(
+        in_full(&pack),
+        [true, false],
+        "the pack's cut takes the long diff's tail, never the short one's"
+    );
+}
+
 #[test]
 fn an_over_cap_pack_cuts_the_diffs_first() {
     let huge = format!("{DIFF}{}", "+let filler_line = 1;\n".repeat(4_000));

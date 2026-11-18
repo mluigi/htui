@@ -107,6 +107,11 @@ pub struct RevalidationBlock {
     /// Whether a person holds the entry: written by one, touched by one, or trusted by one. The
     /// model may only re-confirm it.
     pub held: bool,
+    /// Whether the block is a `pin` block that showed its pin's whole diff: one the isolator
+    /// read, cut neither at its source nor by the pack to meet [`REVALIDATE_INPUT_TOKEN_CAP`].
+    /// Only then may a re-confirm or an amend move the pin to the head (MOD-166 M2 D8): the model
+    /// never writes a fresh stamp it could not check.
+    pub diff_in_full: bool,
     /// The rendered block, `<block label="…">` to `</block>`: htui's fixed label lines around
     /// the entry's [`spans`](Self::spans).
     pub text: String,
@@ -297,9 +302,10 @@ fn render_block(number: usize, input: &RevalidationInput, limit: usize) -> Reval
             spans.push(quote.to_owned());
         }
     }
+    let mut diff_in_full = false;
     match reason {
         Some(crate::model::SuspectReason::Pin) => {
-            render_pin(&mut text, &mut spans, input, limit);
+            diff_in_full = render_pin(&mut text, &mut spans, input, limit);
         }
         Some(crate::model::SuspectReason::Requirement) => {
             render_requirements(&mut text, &mut spans, &input.requirement_texts);
@@ -320,13 +326,20 @@ fn render_block(number: usize, input: &RevalidationInput, limit: usize) -> Reval
         entry_id: entry.id,
         version: entry.version,
         held,
+        diff_in_full,
         text,
         spans,
     }
 }
 
-/// The `pin` evidence: the pin, and the diff of its paths as far as `limit` allows.
-fn render_pin(text: &mut String, spans: &mut Vec<String>, input: &RevalidationInput, limit: usize) {
+/// The `pin` evidence: the pin, and the diff of its paths as far as `limit` allows. Whether the
+/// whole diff was shown: read, and cut neither at its source nor here.
+fn render_pin(
+    text: &mut String,
+    spans: &mut Vec<String>,
+    input: &RevalidationInput,
+    limit: usize,
+) -> bool {
     let pin = input.entry.freshness.pin.as_ref();
     let paths = pin.map_or_else(String::new, |pin| format!(" ({})", pin.paths.join(", ")));
     let commit = pin.map_or("none", |pin| pin.commit.as_str());
@@ -335,12 +348,12 @@ fn render_pin(text: &mut String, spans: &mut Vec<String>, input: &RevalidationIn
         text.push_str(
             "diff: unavailable (no checkout of the repo here, or the commit is missing)\n",
         );
-        return;
+        return false;
     };
     text.push_str(&format!("pin: {commit} -> {}{paths}\n", view.head));
     if view.diff.trim().is_empty() {
         text.push_str("diff: empty\n");
-        return;
+        return !view.truncated;
     }
     text.push_str("diff:\n");
     let total = view.diff.chars().count();
@@ -370,6 +383,7 @@ fn render_pin(text: &mut String, spans: &mut Vec<String>, input: &RevalidationIn
     if view.truncated {
         text.push_str("[diff cut at its source]\n");
     }
+    total <= limit && !view.truncated
 }
 
 /// The `requirement` evidence: each stamped requirement as it was and as it is.
