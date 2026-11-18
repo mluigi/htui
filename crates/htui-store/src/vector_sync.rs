@@ -1958,6 +1958,7 @@ mod tests {
                     items: items.iter().copied().collect(),
                     requirements: requirements.iter().copied().collect(),
                     owner_documents: owner_documents.iter().copied().collect(),
+                    ..ProjectChanges::default()
                 },
             )]),
         }

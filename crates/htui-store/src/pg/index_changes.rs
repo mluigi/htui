@@ -11,10 +11,22 @@
 //! document version in the same window comes back once, and every arm reads the same snapshot.
 //! An item document is listed under the item's project (it joins `item`), which
 //! `fk_document_item_project` pins to the document's own anyway.
+//!
+//! MOD-112 M3 (plan D6, D8, D9) adds a fifth arm, items that gained a note, and the transcript
+//! reads. A transcript's cursor is not a clock but each step's last `seq` seen: the heads read is
+//! a per-step `max(seq)`, the transcripts read lists the steps past the caller's cursor (bound as
+//! two parallel arrays) with their transcript-kind events as keys, and the events read fetches
+//! the named rows whole. Only steps of a run with an item are read (`run.item_id IS NOT NULL`),
+//! whatever the run's status, kind or phase. `session_event`'s primary key `(run_step_id, seq)`
+//! serves the `max(seq)` probe, the `seq > seen` range and the `(step, seq)` lookups, so there
+//! is no migration.
+
+use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{DateTime, Utc};
 use htui_core::model::{
-    DocumentId, IndexChanges, ItemId, ProjectChanges, ProjectId, RequirementId,
+    DocumentId, EventKind, IndexChanges, ItemId, Note, ProjectChanges, ProjectId, RequirementId,
+    RunId, SessionEvent, StepId, StepTranscript, TranscriptKey,
 };
 use htui_core::store::{IndexChangesStore, Result, StoreError};
 use uuid::Uuid;
@@ -53,6 +65,10 @@ impl IndexChangesStore for PgStore {
             UNION
             SELECT 'owner_document', d.project_id, d.id
               FROM document d WHERE d.item_id IS NULL AND d.project_id = ANY($1) AND d.created_at > $2
+            UNION
+            SELECT 'note', i.project_id, i.id
+              FROM item_note n JOIN item i ON i.id = n.item_id
+             WHERE i.project_id = ANY($1) AND n.created_at > $2
             "#,
             &asked,
             since,
@@ -77,6 +93,9 @@ impl IndexChangesStore for PgStore {
                 "owner_document" => {
                     entry.owner_documents.insert(DocumentId::from_uuid(row.id));
                 }
+                "note" => {
+                    entry.noted_items.insert(ItemId::from_uuid(row.id));
+                }
                 other => {
                     return Err(StoreError::Backend(format!(
                         "index change read answered an unknown kind `{other}`"
@@ -85,5 +104,163 @@ impl IndexChangesStore for PgStore {
             }
         }
         Ok(changes)
+    }
+
+    async fn index_notes(&self, project: ProjectId) -> Result<Vec<Note>> {
+        sqlx::query_as!(
+            Note,
+            r#"
+            SELECT n.id          AS "id: htui_core::model::NoteId",
+                   n.item_id     AS "item_id: ItemId",
+                   n.body,
+                   n.created_by  AS "created_by: htui_core::model::UserId",
+                   n.box_id      AS "box_id: htui_core::model::BoxId",
+                   n.via_step_id AS "via_step_id: StepId",
+                   n.created_at
+              FROM item_note n JOIN item i ON i.id = n.item_id
+             WHERE i.project_id = $1
+             ORDER BY n.created_at, n.id
+            "#,
+            project.as_uuid(),
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_sqlx)
+    }
+
+    async fn index_transcript_heads(
+        &self,
+        projects: &[ProjectId],
+    ) -> Result<BTreeMap<StepId, i32>> {
+        if projects.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let asked: Vec<Uuid> = projects.iter().map(|id| id.as_uuid()).collect();
+        let rows = sqlx::query!(
+            r#"
+            SELECT s.id AS "step_id!", h.head AS "head!"
+              FROM run r
+              JOIN run_step s ON s.run_id = r.id
+             CROSS JOIN LATERAL (
+                   SELECT max(e.seq) AS head FROM session_event e WHERE e.run_step_id = s.id
+             ) h
+             WHERE r.project_id = ANY($1) AND r.item_id IS NOT NULL AND h.head IS NOT NULL
+            "#,
+            &asked,
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_sqlx)?;
+        Ok(rows
+            .into_iter()
+            .map(|row| (StepId::from_uuid(row.step_id), row.head))
+            .collect())
+    }
+
+    async fn index_transcripts(
+        &self,
+        projects: &[ProjectId],
+        after: &BTreeMap<StepId, i32>,
+    ) -> Result<Vec<StepTranscript>> {
+        if projects.is_empty() {
+            return Ok(Vec::new());
+        }
+        let asked: Vec<Uuid> = projects.iter().map(|id| id.as_uuid()).collect();
+        let (seen_steps, seen): (Vec<Uuid>, Vec<i32>) = after
+            .iter()
+            .map(|(step, seq)| (step.as_uuid(), *seq))
+            .unzip();
+        let kinds: Vec<String> = EventKind::ALL
+            .iter()
+            .filter(|kind| kind.is_transcript())
+            .map(|kind| kind.as_str().to_owned())
+            .collect();
+        // One row per (step, transcript event past the cursor), or one row with no event for a
+        // step past the cursor whose new events are all of other kinds (the LEFT JOIN).
+        let rows = sqlx::query!(
+            r#"
+            SELECT r.project_id  AS "project_id!",
+                   r.item_id     AS "item_id!",
+                   r.id          AS "run_id!",
+                   s.id          AS "step_id!",
+                   s.phase_name  AS "phase!",
+                   h.head        AS "head!",
+                   e.seq         AS "seq?",
+                   e.turn        AS "turn?",
+                   e.kind        AS "kind?: EventKind"
+              FROM run r
+              JOIN run_step s ON s.run_id = r.id
+             CROSS JOIN LATERAL (
+                   SELECT max(e.seq) AS head FROM session_event e WHERE e.run_step_id = s.id
+             ) h
+              LEFT JOIN unnest($2::uuid[], $3::int4[]) AS c(step_id, seen) ON c.step_id = s.id
+              LEFT JOIN session_event e
+                ON e.run_step_id = s.id AND e.seq > COALESCE(c.seen, -1) AND e.kind = ANY($4)
+             WHERE r.project_id = ANY($1) AND r.item_id IS NOT NULL AND h.head IS NOT NULL
+               AND h.head > COALESCE(c.seen, -1)
+             ORDER BY s.id, e.seq
+            "#,
+            &asked,
+            &seen_steps,
+            &seen,
+            &kinds,
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_sqlx)?;
+
+        let mut listed: BTreeMap<StepId, StepTranscript> = BTreeMap::new();
+        for row in rows {
+            let step_id = StepId::from_uuid(row.step_id);
+            let step = listed.entry(step_id).or_insert_with(|| StepTranscript {
+                project_id: ProjectId::from_uuid(row.project_id),
+                item_id: ItemId::from_uuid(row.item_id),
+                run_id: RunId::from_uuid(row.run_id),
+                step_id,
+                phase: row.phase,
+                head: row.head,
+                events: Vec::new(),
+            });
+            if let (Some(seq), Some(turn), Some(kind)) = (row.seq, row.turn, row.kind) {
+                step.events.push(TranscriptKey { seq, turn, kind });
+            }
+        }
+        // Postgres orders UUIDs as `StepId`'s `Ord` does, but the map is the order either way;
+        // within a step the rows came `seq` ascending.
+        Ok(listed.into_values().collect())
+    }
+
+    async fn index_events(&self, keys: &[(StepId, i32)]) -> Result<Vec<SessionEvent>> {
+        if keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        // Each key once, as `MemStore` reads them: a repeated key answers its row once.
+        let unique: BTreeSet<(StepId, i32)> = keys.iter().copied().collect();
+        let (steps, seqs): (Vec<Uuid>, Vec<i32>) = unique
+            .into_iter()
+            .map(|(step, seq)| (step.as_uuid(), seq))
+            .unzip();
+        sqlx::query_as!(
+            SessionEvent,
+            r#"
+            SELECT e.run_step_id  AS "run_step_id: StepId",
+                   e.seq,
+                   e.turn,
+                   e.kind         AS "kind: EventKind",
+                   e.role         AS "role: htui_core::model::EventRole",
+                   e.tool_call_id,
+                   e.payload,
+                   NULL::jsonb    AS "raw?",
+                   e.at
+              FROM unnest($1::uuid[], $2::int4[]) AS k(step_id, seq)
+              JOIN session_event e ON e.run_step_id = k.step_id AND e.seq = k.seq
+             ORDER BY e.run_step_id, e.seq
+            "#,
+            &steps,
+            &seqs,
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_sqlx)
     }
 }

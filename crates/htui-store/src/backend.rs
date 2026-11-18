@@ -36,8 +36,10 @@ use htui_core::model::{
     StepGraphId, StepId, ToolCallCount, UpstreamEntry, UserId, WaitingCandidate, WorkspaceId,
     WorkspaceSummary,
 };
-use htui_core::model::{IndexedCollection, IndexerLease, LeaseTake};
-use htui_core::store::{IndexerLeaseStore, MemStore, ReadStore, Result, StoreError, WriteStore};
+use htui_core::model::{IndexChanges, IndexedCollection, IndexerLease, LeaseTake, StepTranscript};
+use htui_core::store::{
+    IndexChangesStore, IndexerLeaseStore, MemStore, ReadStore, Result, StoreError, WriteStore,
+};
 use serde_json::Value;
 use uuid::Uuid;
 
@@ -1155,6 +1157,71 @@ impl IndexerLeaseStore for Backend {
     }
 }
 
+/// MOD-112 M3 plan D8: the index change read goes to the arm's store, `MemStore` for `--demo` and
+/// the overlay tests, Postgres online, because the indexer reads through a [`Backend`]. Offline
+/// every read is refused with [`DATABASE_UNREACHABLE`]: the mirror has no server clock to answer
+/// `index_clock` with, and an indexer that cannot hold its lease offline has nothing to sync.
+impl IndexChangesStore for Backend {
+    async fn index_clock(&self) -> Result<DateTime<Utc>> {
+        match self {
+            Self::Memory(store) => store.index_clock().await,
+            Self::Online { pg, .. } => pg.index_clock().await,
+            Self::Offline { .. } => Err(orchestration_offline()),
+        }
+    }
+
+    async fn index_changes(
+        &self,
+        projects: &[ProjectId],
+        since: DateTime<Utc>,
+    ) -> Result<IndexChanges> {
+        match self {
+            Self::Memory(store) => store.index_changes(projects, since).await,
+            Self::Online { pg, .. } => pg.index_changes(projects, since).await,
+            Self::Offline { .. } => Err(orchestration_offline()),
+        }
+    }
+
+    async fn index_notes(&self, project: ProjectId) -> Result<Vec<Note>> {
+        match self {
+            Self::Memory(store) => store.index_notes(project).await,
+            Self::Online { pg, .. } => pg.index_notes(project).await,
+            Self::Offline { .. } => Err(orchestration_offline()),
+        }
+    }
+
+    async fn index_transcript_heads(
+        &self,
+        projects: &[ProjectId],
+    ) -> Result<BTreeMap<StepId, i32>> {
+        match self {
+            Self::Memory(store) => store.index_transcript_heads(projects).await,
+            Self::Online { pg, .. } => pg.index_transcript_heads(projects).await,
+            Self::Offline { .. } => Err(orchestration_offline()),
+        }
+    }
+
+    async fn index_transcripts(
+        &self,
+        projects: &[ProjectId],
+        after: &BTreeMap<StepId, i32>,
+    ) -> Result<Vec<StepTranscript>> {
+        match self {
+            Self::Memory(store) => store.index_transcripts(projects, after).await,
+            Self::Online { pg, .. } => pg.index_transcripts(projects, after).await,
+            Self::Offline { .. } => Err(orchestration_offline()),
+        }
+    }
+
+    async fn index_events(&self, keys: &[(StepId, i32)]) -> Result<Vec<SessionEvent>> {
+        match self {
+            Self::Memory(store) => store.index_events(keys).await,
+            Self::Online { pg, .. } => pg.index_events(keys).await,
+            Self::Offline { .. } => Err(orchestration_offline()),
+        }
+    }
+}
+
 /// The dispatch rule of plan D12: [`Backend::Online`] reads go to **Postgres**, never to the
 /// mirror — live reads come from the source of truth while it is reachable (ANA-9 §4.4's last
 /// paragraph) — and [`Backend::Offline`] reads come from the mirror.
@@ -1723,6 +1790,109 @@ mod tests {
             offline.claim_indexer_pass(&global, owner).await,
             Err(StoreError::Unreachable(_))
         ));
+        cache.close().await;
+    }
+
+    /// MOD-112 M3 plan D8: the change read forwards in memory, so `MemIndex::sync` reads through
+    /// a memory backend; offline the mirror holds neither the clock nor every row the read joins,
+    /// so each of the six is refused with the orchestration-offline sentence.
+    #[tokio::test]
+    async fn the_change_read_forwards_in_memory_and_is_refused_offline() {
+        use std::collections::BTreeMap;
+
+        use htui_core::fixtures::ids;
+        use htui_core::store::{IndexChangesStore, StoreError};
+
+        use crate::writer::DATABASE_UNREACHABLE;
+
+        let projects = [ids::PROJECT_HTUI];
+        let memory = Backend::memory(MemStore::demo());
+        let store = MemStore::demo();
+        let since = memory.index_clock().await.expect("clock in memory");
+        assert_eq!(
+            memory
+                .index_changes(&projects, since)
+                .await
+                .expect("changes in memory"),
+            store
+                .index_changes(&projects, since)
+                .await
+                .expect("changes in the store")
+        );
+        assert_eq!(
+            memory
+                .index_notes(ids::PROJECT_HTUI)
+                .await
+                .expect("notes in memory"),
+            store
+                .index_notes(ids::PROJECT_HTUI)
+                .await
+                .expect("notes in the store")
+        );
+        let heads = memory
+            .index_transcript_heads(&projects)
+            .await
+            .expect("heads in memory");
+        assert_eq!(
+            heads,
+            store
+                .index_transcript_heads(&projects)
+                .await
+                .expect("heads in the store")
+        );
+        assert!(!heads.is_empty(), "the demo's item runs have events");
+        assert_eq!(
+            memory
+                .index_transcripts(&projects, &BTreeMap::new())
+                .await
+                .expect("transcripts in memory"),
+            store
+                .index_transcripts(&projects, &BTreeMap::new())
+                .await
+                .expect("transcripts in the store")
+        );
+        let keys = [(ids::STEP_PLAN, 0)];
+        assert_eq!(
+            memory.index_events(&keys).await.expect("events in memory"),
+            store
+                .index_events(&keys)
+                .await
+                .expect("events in the store")
+        );
+
+        let root = tempfile::tempdir().expect("temp root");
+        let cache = cache(root.path()).await;
+        let offline = Backend::Offline {
+            cache: cache.clone(),
+            since: None,
+        };
+        let refused = |answer: Result<(), StoreError>, read: &str| {
+            assert!(
+                matches!(&answer, Err(StoreError::Unreachable(said)) if said == DATABASE_UNREACHABLE),
+                "{read} offline answered {answer:?}"
+            );
+        };
+        refused(offline.index_clock().await.map(drop), "index_clock");
+        refused(
+            offline.index_changes(&projects, since).await.map(drop),
+            "index_changes",
+        );
+        refused(
+            offline.index_notes(ids::PROJECT_HTUI).await.map(drop),
+            "index_notes",
+        );
+        refused(
+            offline.index_transcript_heads(&projects).await.map(drop),
+            "index_transcript_heads",
+        );
+        refused(
+            offline
+                .index_transcripts(&projects, &BTreeMap::new())
+                .await
+                .map(drop),
+            "index_transcripts",
+        );
+        refused(offline.index_events(&keys).await.map(drop), "index_events");
         cache.close().await;
     }
 }

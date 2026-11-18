@@ -1,0 +1,122 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            SELECT r.project_id  AS \"project_id!\",\n                   r.item_id     AS \"item_id!\",\n                   r.id          AS \"run_id!\",\n                   s.id          AS \"step_id!\",\n                   s.phase_name  AS \"phase!\",\n                   h.head        AS \"head!\",\n                   e.seq         AS \"seq?\",\n                   e.turn        AS \"turn?\",\n                   e.kind        AS \"kind?: EventKind\"\n              FROM run r\n              JOIN run_step s ON s.run_id = r.id\n             CROSS JOIN LATERAL (\n                   SELECT max(e.seq) AS head FROM session_event e WHERE e.run_step_id = s.id\n             ) h\n              LEFT JOIN unnest($2::uuid[], $3::int4[]) AS c(step_id, seen) ON c.step_id = s.id\n              LEFT JOIN session_event e\n                ON e.run_step_id = s.id AND e.seq > COALESCE(c.seen, -1) AND e.kind = ANY($4)\n             WHERE r.project_id = ANY($1) AND r.item_id IS NOT NULL AND h.head IS NOT NULL\n               AND h.head > COALESCE(c.seen, -1)\n             ORDER BY s.id, e.seq\n            ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "project_id!",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "run",
+            "name": "project_id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "item_id!",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "run",
+            "name": "item_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "run_id!",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "run",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "step_id!",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "run_step",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "phase!",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "run_step",
+            "name": "phase_name"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "head!",
+        "type_info": "Int4",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 6,
+        "name": "seq?",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "session_event",
+            "name": "seq"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "turn?",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "session_event",
+            "name": "turn"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "kind?: EventKind",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "session_event",
+            "name": "kind"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "UuidArray",
+        "UuidArray",
+        "Int4Array",
+        "TextArray"
+      ]
+    },
+    "nullable": [
+      false,
+      true,
+      false,
+      false,
+      false,
+      null,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "9f63597118740f29de88e5fe7eb1fedb1c190baf76baf1654c59da3475d73592"
+}
