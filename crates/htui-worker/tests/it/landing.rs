@@ -37,7 +37,7 @@ use htui_core::store::{CasOutcome, MemStore, ReadStore as _, StepFence, WriteSto
 use htui_orch::Isolator;
 use htui_orch::fake::{FakeIsolator, FakeVerifier};
 use htui_orch::isolate::{
-    ChangedPaths, EnvFiles, FanoutSlot, IsolatorFuture, LandRequest, PartTip, Prepared,
+    ChangedPaths, EnvFiles, FanoutSlot, IsolatorFuture, LandRequest, PartTip, PinView, Prepared,
     ResetReport, RunBranches,
 };
 use htui_orch::{Command, CommandOutcome, UnblockCase};
@@ -612,6 +612,16 @@ impl<B: BeforeLand> Isolator for Watched<B> {
         paths: &'a [String],
     ) -> IsolatorFuture<'a, Vec<String>> {
         self.inner.paths_at(repo, commit, paths)
+    }
+
+    fn pin_view<'a>(
+        &'a self,
+        repo: RepoId,
+        default_branch: &'a str,
+        pinned: &'a str,
+        paths: &'a [String],
+    ) -> IsolatorFuture<'a, Option<PinView>> {
+        self.inner.pin_view(repo, default_branch, pinned, paths)
     }
 
     fn run_branches<'a>(

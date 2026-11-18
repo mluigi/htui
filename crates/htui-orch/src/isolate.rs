@@ -165,6 +165,19 @@ pub struct PartTip {
     pub commits: Vec<RunStepCommit>,
 }
 
+/// MOD-166 D8: what [`Isolator::pin_view`] read for one pinned entry: the default branch's head
+/// and the diff of the pinned paths since the pin.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PinView {
+    /// The local default branch's head, as a full hash.
+    pub head: String,
+    /// The unified diff of the pinned paths from the pin to `head`, three-dot (from their
+    /// merge-base): empty when none of them changed. At most [`git::PIN_VIEW_DIFF_MAX`] bytes.
+    pub diff: String,
+    /// The diff was longer than the cap and was cut.
+    pub truncated: bool,
+}
+
 /// MOD-133 D8: one `integration` record as [`Isolator::land`] lands it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LandRequest {
@@ -244,6 +257,20 @@ pub trait Isolator: Send + Sync + fmt::Debug {
     /// `shared_serialized`'s sibling 1 cannot prepare until sibling 0 captures — so the base cannot
     /// come from candidate 0's own `prepare`.
     fn base<'a>(&'a self, scope: &'a [RepoId]) -> IsolatorFuture<'a, BTreeMap<RepoId, String>>;
+
+    /// MOD-166 D8: the local `default_branch` head of `repo`'s checkout and the unified diff of
+    /// `paths` from `pinned` to it (three-dot, as the freshness sweep reads a pin, so a lagging
+    /// checkout only delays), for a memory re-validation's evidence. `None` when this isolator
+    /// has no checkout of `repo`, the checkout lacks the `default_branch` ref, or it lacks the
+    /// `pinned` commit: a pin that cannot be checked is never given a fresh stamp. A read: no
+    /// guard, no store, no fetch. The engine reads an `Err` as "no view".
+    fn pin_view<'a>(
+        &'a self,
+        repo: RepoId,
+        default_branch: &'a str,
+        pinned: &'a str,
+        paths: &'a [String],
+    ) -> IsolatorFuture<'a, Option<PinView>>;
 
     /// MOD-133 M3 D1: makes sure each `refs/heads/<branch>` of `branches` exists in its repo's
     /// checkout, and answers its tip, keyed by repo. Per repo, under that repo's admin lock: a
