@@ -15,6 +15,15 @@
   Also refresh "Parallel runs" below: drop the closed ID and promote what it unblocked.
 - Every item cites the requirement IDs it addresses (`R-NF-4`).
 
+**Current status (2026-11-18):** **MOD-112 is done** (`docs/decisions/mod/mod-112.md`; all five milestones on
+`hr/MOD-112`, to collect): agents read past their prompt across their workspace reach (`item_query`, `item_read`,
+`document_read`, `requirement_query`, `requirement_read`, `transcript_read`; writes stay run-scoped; every answer
+scrubbed and under 48 KiB); notes and item-run transcripts are indexed (payload schema 4) and found by `Ctrl+F`,
+`--search-items` and `search_concepts`, which now searches the session's workspace; `item_create` stores a draft only
+its run sees, accepted or rejected from the waiting-on-you list. Migration `0046_item_drafts`. Owed on the host:
+`scripts/hr collect MOD-112`, the merged-tree Postgres gate, a real agent session and M3's transcript-volume
+measurement. MOD-167 is no longer blocked; MOD-135 reuses the draft store.
+
 **Current status (2026-11-17):** **MOD-179 is done** (`docs/decisions/mod/mod-179.md`; M1 merged on main, M2 on
 `hr/MOD-179`, to collect): Settings > Boxes lists this box's code-context tools (Gortex, Serena, Graphify, Headroom)
 with installed and latest versions, and `c`/`i`/`x` list, install or update, and cancel through the agent
@@ -51,95 +60,6 @@ M3's migration was renumbered to `0044_command_env_preset` at collect (MOD-132 M
 conformance `CASES` 395, tables 64. Owed on the host: the merged-tree Postgres gate and one real Claude CLI run
 with a bound server, command and preset. MOD-129 now waits on MOD-128 only.
 
-**Current status (2026-11-17):** **MOD-132 is done** (`docs/decisions/mod/mod-132.md`; all three milestones on `hr/MOD-132`, to collect): a run
-whose target is not this box prepares the target first (a `prepare · <target>` stage seeds a push-disabled clone by
-bundle) and, after its last node, waits at a `collect branch` stage. Waiting shows it as a `collect` row with each
-repo's state; `b` in the Runs pane (`backlog.runs.collect`) collects, asking first, by naming them, about host-executing
-paths and a rewritten branch. The branch comes home by bundle under `scripts/hr collect`'s rules, then integrates by
-the repo's mode. Users see no change until MOD-44 or MOD-131 implements the channel (only `local` runs). Migrations
-`0043_run_collect` and `0045_run_collect_local_tip` (neither is mirrored; MOD-127 M3 took `0044`). Owed on the host: `scripts/hr collect MOD-132`, the
-merged-tree Postgres gate and the Windows build.
-**MOD-116 is done** (`docs/decisions/mod/mod-116.md`; merged on main): Workspaces is tab 1 with every workspace's derived state (open, background, stopping, stopped; no column),
-overviews, `o` to open without stopping another, `s`/`s`/`r` to stop, force and resume (the words `htui stop` prints),
-`N` to create a workspace or a project (existing git folder, git URL clone, new repo), `e`/`d`/`T` to edit, delete
-and set the default target; the leave dialog lists every live workspace and `S` stops them first; the `w` switcher
-is gone and Settings › Hierarchy keeps projects and repos only. No migration; conformance `CASES` 370. Owed on the
-host: the merged-tree Postgres gate, the live-Qdrant suites, real use and the Windows
-build (the write-up lists them). MOD-117 and MOD-118 are unblocked.
-Gate notes (TOOL-17, `docs/decisions/tool/tool-17.md`): `cargo-nextest` 0.9.151 is required (host:
-`~/.cargo/bin`; sandboxes: `scripts/hr build`, owed); a sandbox run on the old test layout that adds a
-`tests/<name>.rs` moves it under `tests/it/` at collect (TOOL-15); many Postgres cases failing `57P03` means the dev
-Postgres crashed (TOOL-18): re-run.
-Phases landed on main with the item still open:
-MOD-162 M1; its note says what is next.
-MOD-152 (`docs/decisions/mod/mod-152.md`) is on `hr/MOD-152`, to collect.
-MOD-159 (`docs/decisions/mod/mod-159.md`): M3 is on `hr/MOD-159`, to collect; `cache::the_spawned_refresher_passes_and_follows_the_scope` is a known load flake.
-MOD-141 (`docs/decisions/mod/mod-141.md`): M3 is on `hr/MOD-141`, to collect. MOD-139
-(`docs/decisions/mod/mod-139.md`) still owes the host Qdrant suites and Postgres gate; its migration is
-`0029_divided_fanout` (MOD-97 took `0028`).
-Earlier completions, MOD-159, MOD-133, MOD-125, MOD-149, MOD-122, TOOL-17, MOD-164, MOD-152, TOOL-16, TOOL-15, MOD-141, MOD-170, MOD-139, MOD-97 and MOD-163 back to the 2026-10-14
-requirements audit, are in `DECISIONS.md`; the 2026-10-15 reviews are in
-`docs/requirements-review-2026-10-15.md` and `docs/ui-redesign-findings-2026-10-15.md`.
-Requirement edits still waiting for the maintainer: ANA-34's (`docs/ANA-34.md` §10, `R-TUI-9` final
-text and others; `R-ENT-8`'s, §10.11 and, with MOD-133, §10.2 `R-ORCH-14` and §10.9 `R-ORCH-11` already applied) and ANA-40's (`R-TUI-7` and others). Open
-from ANA-29: **MOD-94** behind a maintainer decision. **MOD-99** (hard-coded Sentry DSN in a public
-repo) owes key rotation and a history rewrite, after the live `hr` branches merge. Owed on the host: the
-Postgres gates on the merged tree (TOOL-8's included); MOD-159's `scripts/hr collect`, merged-tree Postgres gate and
-live-Qdrant suites; MOD-125's MCP relay reinstall and `htui claude emit --force` on
-each box, with its live probes (`cli_live` 12-13, `isolation_live` `reopen`); the Windows runs (TOOL-17's `gate.ps1` test step and `-SelfTest`, TOOL-14's `gate.ps1
--SelfTest`, TOOL-8's `claude -p "/gate fmt"` and `.ps1` commands, TOOL-9's `.ps1` gate files);
-TOOL-8's `dev-health` docker path against the real `htui-postgres` (`docs/htui-dev.md`); MOD-93's live
-install and `tsc` on the mod; TOOL-10's real `scripts/hr up` and Docker bats case; MOD-97's live `cli_live` case 11 (an inherited key, `apiKeySource` stays `none`) and Windows build of its
-`remove_case_variants`; MOD-122's, MOD-141's, MOD-147's, MOD-149's, MOD-152's, MOD-162's and MOD-164's merged-tree Postgres gate and live-Qdrant suites (MOD-122's also
-its Windows build and real-keyring smoke), with
-MOD-162's bench live wiring test and its two reference runs (`docs/benchmarks/mod-162-m1-2026-11-11.md`);
-MOD-152's, MOD-158's, MOD-160's and MOD-163's live-Qdrant suites (`qdrant_live`, `qdrant_worker`,
-`state_cli_pg`'s index case, MOD-160's
-`concepts_worker` mismatch case; the sandbox Qdrant times out creating collections), `claude_plugin`'s TypeScript check (failed in the MOD-152 sandbox on
-`claude` CLI type drift, in a plugin MOD-152 does not touch), MOD-158's bats `3h2` and a real
-`htui provision` with a key; MOD-160's `gate.ps1` run and a real TUI launch against a down or keyless Qdrant; ANA-30's checks of
-which credit the $100 is (Console) and of stored ACP `session_info_update` titles (`docs/ANA-30.md` §8
-calls 2, 6).
-MOD-132 (done 2026-11-17, on `hr/MOD-132`, to collect) adds `0043_run_collect` and `0045_run_collect_local_tip` (neither mirrored), store conformance `CASES` 382 and `htui-orch` `CASES` 288 on its branch, key catalogue 258. Live coordinates after MOD-125, MOD-122, MOD-149, MOD-150, MOD-164 and MOD-152 (2026-11-14), MOD-133 M1, MOD-130 M1, MOD-130 M2 and MOD-133 M2 (merged on main 2026-11-15), MOD-130 done (2026-11-15, `docs/decisions/mod/mod-130.md`; M3 and M4 on `hr/MOD-130`, no migration; `RunSummary` carries `target_id`, `target_name`, `target_source`; store conformance `CASES` 359 on the branch), and MOD-159 (done 2026-11-15, `docs/decisions/mod/mod-159.md`; M1 and M2 on main, M3 on `hr/MOD-159`): migrations run through `0040_execution_targets` (MOD-130 M1: `target` with the seeded local row, `box.kind`/`parent_box_id`, `target_id` on project/step_graph/item/run, `run.target_source`; mirrored by cache `0014_execution_targets`; `0037`/cache `0013` on its branch; `TABLES` 60, mirrored tables 25, store conformance `CASES` 354 after MOD-130 M2 and MOD-133 M2 and M3 (354 on `hr/MOD-133`, 349 on main until it is collected), none with a migration), before it `0039_integration` (MOD-133 M1: `integration`, one record per (run, repo), and nullable `repo.integrate`; mirrored by cache `0013_integration`), before it `0038_indexer_lease` (MOD-159 M1: `indexer_lease`, one lease row per Qdrant collection,
-`pass_requested_at` written since M3; not mirrored; `0036` on its branch; collections `htui_ws_<uuid>` per workspace and
-`htui_global`; the API MOD-112 (4), MOD-161 and MOD-167 plug into is `IndexerLeaseStore` (take, renew, release,
-`request_indexer_pass`, `claim_indexer_pass`), `take_or_request_pass` → `LeaseTurn::{Ours, Requested, Held}`,
-`IndexChangesStore` and `Indexer::sync`/`sync_changes`, run by the index job in `htui/src/concepts.rs`; see
-`docs/decisions/mod/mod-159.md`), before it the index-only
-`0037_stopped_run_index` (MOD-125 M4: `idx_run_stopped_box`, serves `pending_resumes`; not mirrored; `0036` on its branch), before it `0036_activity_event` (MOD-122 M3:
-`activity_event`, deferred constraint triggers on `run`/`run_step`/`item`/`step_permission`, one event per transition per
-transaction, unique `(txid, kind, subject)`; not mirrored; `0034` on its branch), before it `0035_requirement_keys` (MOD-149: stored `requirement.key`, `refines_id`, `child_number`,
-nullable `number`, `requirement_child_counter`; mirrored by cache `0012_requirement_keys`), before it `0034_item_artifact_link` (MOD-150 M3:
-`item_artifact_link`, item → document version, `to_attachment_id` without its FK until MOD-114 (3); mirrored by cache `0011`), before it `0033_memory_capture` (MOD-164: `memory_entry` `source`, run provenance, `evidence`, usage counters,
-a counter-blind `updated_at` trigger; `chk_run_step_stage` widened to -4 `capture`; no new table; not mirrored), before it `0032_worker_log` (MOD-122 M2: `worker_log`, per-box
-worker log lines, `ON DELETE CASCADE` from `box`; not mirrored), before it `0031_command_log` (MOD-152: `command_log`, one
-scrubbed, capped log per `command_run` row, `ON DELETE CASCADE`; not mirrored), before it `0030_link_kinds` (MOD-150 M1: `item_link`
-kinds `parent`/`duplicates`/`implements`, `uq_item_link_one_parent`/`_one_canonical`; no new table; not mirrored), before it
-`0029_divided_fanout` (MOD-139: `run_step` role, parent and node key, `run_plan`; mirrored by cache `0010`), before it
-`0028_seed_api_billing_env` (MOD-97: data-only, adds `settings.api_billing_env` to seeded `claude`/`claude-cli` rows; not mirrored), before it
-`0027_trim_record_v5` (MOD-163 M2: comment-only, `run_step.trim_record` v 5; not mirrored), before it
-`0026_workspace_scope` (MOD-147 M1: `project.owner_workspace_id`, the scope-row CHECKs, `document.project_id` with
-nullable `item_id`, `workspace_box_path.folder_path`; no new table; mirrored by cache `0009_workspace_scope`), before it
-`0025_run_step_branch` (MOD-138 M2: `run_step.branch`, the recorded `if` decision; no new table; mirrored by cache
-`0008_run_step_branch`), before it `0024_item_status` (MOD-144: three-value `item.status`, `uq_run_item_live`; no new table), before it
-`0023_default_edges_repair` (MOD-138 M1: re-derives default edges once; no table, not mirrored), before it `0022_memory`
-(MOD-163 M1: `memory_entry`, `memory_entry_revision`; not mirrored), before it `0021_project_type` (MOD-146:
-`project_type`, `project.type`), `0020_step_graph_v2` (MOD-137: `step_graph_edge`, `phase_part`, owner scope,
-`revision`) and `0019_stop_runs` (MOD-125 M1: `stopped` status, `run.workspace_id`, `queue_entry.workspace_id`,
-`workspace_stop`), so **the next migration is `0046`** (`0041`, `0042` and `0044` are MOD-127's `toolbox_binding`, `mcp_server`, `command_env_preset`; `0043` and `0045` are MOD-132's `run_collect`, `run_collect_local_tip`) (the concepts payload schema is 3 since MOD-147 M4; a payload change bumps it) (cache: through `0014_execution_targets`, next `0015`;
-`0006_run_workspace` mirrors `run.workspace_id`). Cache `schema_version` is `PgStore::schema_version()`, the highest
-migration number, so any new migration forces one mirror rebuild per box. Numbers collide when branches run in parallel:
-MOD-146's and MOD-163's both landed as `0020` and were renumbered `0021` and `0022` at their merges, and MOD-144's `0023` became `0024` behind MOD-138's (as MOD-11's and
-MOD-70's were before), so a branch adding a migration renumbers at merge time and repins
-`htui-store/tests/migrations.rs`. MOD-163's `0026_trim_record_v5` became `0027` behind MOD-147's `0026_workspace_scope` at this merge, and MOD-127's `0043_command_env_preset` became `0044` behind MOD-132's `0043_run_collect` (its trim-record comment keeps "written before 0043"), and MOD-132 M3's `0044_run_collect_local_tip` became `0045` behind MOD-127's `0044_command_env_preset`. `0027`'s column
-comment keeps its own bytes ("written before 0026") and `MOD163_M2_COLUMN_COMMENTS` pins them (`8d69db61`); an applied
-migration's SQL is never edited to follow a rename. Items that still owe one include MOD-143
-and MOD-171. Pins: store conformance `CASES` 395 (`htui-core/tests/mem_store.rs`, `htui-store/tests/pg_conformance.rs`), `READ_CASES` 15,
-`ACTIVITY_CASES` 12 (`htui-core/src/store/conformance.rs`, MOD-122 M3), `INDEXER_LEASE_CASES` 15 (MOD-159; 10 on main until M3 is collected), `INDEX_CHANGES_CASES` 7 (MOD-159 M2), `htui-orch` `CASES` 265
-(`htui-orch/tests/fake_conformance.rs`); Postgres tables 64
-(`htui-store/tests/migrations.rs` `TABLES`).
----
-
 ## Parallel runs (2026-11-17)
 
 The next ten items by `next-item.sh` ranking, then what each wave unlocks, by dependencies only (file and
@@ -152,13 +72,13 @@ items it follows are done.
 
 - MOD-43: opus
 - MOD-166: opus
-- MOD-112: opus
 - MOD-135: sonnet
 - MOD-143: opus
 - MOD-44: opus
 - MOD-117: sonnet
 - MOD-118: sonnet
 - MOD-128: sonnet
+- MOD-167: opus
 
 **Wave 2**
 
@@ -166,7 +86,6 @@ items it follows are done.
 - MOD-136: opus
 - MOD-154: sonnet
 - MOD-161: sonnet
-- MOD-167: opus
 - MOD-8: sonnet
 
 **Wave 3**
@@ -488,6 +407,10 @@ items it follows are done.
   ANA-36 §7.2 adds design input: MOD-154's typed status request is the checklist's proposed resolution;
   follow-ups come from `item_create` drafts.
   MOD-161 (from ANA-37) shows related items beside its follow-up drafts, a later consumer of the draft store.
+  **MOD-112 built the draft store (2026-11-18, `docs/decisions/mod/mod-112.md`):** `item_draft` (migration
+  `0046`, on `hr/MOD-112`), `DraftStore` (propose, run drafts, pending, accept in one transaction with an `origin`
+  link, reject), a nullable proposer step for follow-ups the core writes, and acceptance from the waiting-on-you
+  list (`WaitingReason::Draft`, the prefilled new-item form). Reuse it for follow-up drafts; do not add a second store.
 - [ ] **MOD-136 - Coordinator turns and the workspace scope** (from ANA-34, `docs/ANA-34.md` §7.1,
   §7.2, §7.7). `R-ORCH-14`, `R-TUI-6`, `R-MCP-2`, `R-ID-6`, `R-ENT-14`. A run kind `coordinator` and
   workspace-owned runs; a `ToolScope` and a `WaitingRow` variant without an item; coordinator MCP tools
@@ -500,7 +423,7 @@ items it follows are done.
   `WaitingRow` variants stay, and `uq_run_item_live` (graph runs only) leaves the `coordinator` kind
   alone. Blocked on MOD-135 (MOD-147 is done, `docs/decisions/mod/mod-147.md`; MOD-115 is done,
   `docs/decisions/mod/mod-115.md`).
-  ANA-36 §7.2 adds design input: share the read code with MOD-112's `item_read`; link requests go through
+  ANA-36 §7.2 adds design input: share the read code with MOD-112's `item_read` (`htui_core::reads`, done); link requests go through
   MOD-155's pending state.
 - [ ] **MOD-145 - Plain-folder repos and repo-less runs** (from ANA-35, `docs/ANA-35.md` §7.2).
   `R-ENT-3`, `R-ENT-4`, `R-BOX-4`, `R-ORCH-8`. `repo.vcs` (`git`, `folder`) with registration checks;
@@ -523,7 +446,7 @@ items it follows are done.
   record; `COMMAND_QUEUE_TEXT` reworded so it no longer says "verification" (the tool refuses `verify`),
   accepting the prompt-digest change; results gain `structuredContent` with an `outputSchema`, typed
   stable refusals that are not `isError` (ANA-33's `plan_submit` style), and `readOnlyHint` on reads. Not
-  blocked (MOD-11 is done); describe MOD-112's tools the same way. **ANA-39 input (2026-11-17,
+  blocked (MOD-11 is done); describe MOD-112's tools (done: eight reads, `item_create`, the workspace-wide `search_concepts`) the same way. **ANA-39 input (2026-11-17,
   `docs/ANA-39.md` §7.2, §7.7):** in coding sessions the section names the reader's tools (Gortex) as the way to
   find and read the repo's source, keeps plain Read and `grep -n` over named files for non-indexed files (docs,
   logs), and carries the "run without a reader" notice; it is the only route to the reader a denied command
@@ -588,8 +511,8 @@ items it follows are done.
   not transfer) that the indexer runs on each new entry, recording near duplicates as candidates for the
   visibility list and MOD-169. Nothing is superseded from a score (`R-ENT-13`, `R-STO-8`,
   `docs/ANA-37.md` §5.4) unless MOD-169 measures a usable threshold and the maintainer amends both; no run
-  waits on Qdrant (`R-NF-2`), and there is no full-text fallback. Blocked on
-  MOD-112 (4) for the tool's workspace scope (MOD-159 done, `docs/decisions/mod/mod-159.md`; MOD-163 and MOD-164 done). "Must" (`R-ENT-13`, 2026-10-20).
+  waits on Qdrant (`R-NF-2`), and there is no full-text fallback. Not blocked:
+  MOD-112 is done (`docs/decisions/mod/mod-112.md`: `search_concepts` searches the session's workspace and takes `types`; MOD-159 done, `docs/decisions/mod/mod-159.md`; MOD-163 and MOD-164 done). "Must" (`R-ENT-13`, 2026-10-20).
 - [ ] **MOD-168 - Global memory scope and automatic promotion** (from ANA-38, `docs/ANA-38.md` §7.2 P6).
   `R-ENT-13`, `R-PRM-1`, `R-ID-7`, `R-SEC-3`. A third hidden scope row (global), on the pattern of
   ANA-35's workspace scope row; an automatic promotion pipeline (a generalization check by the light model,
@@ -841,40 +764,21 @@ items it follows are done.
   user **raise the budget** first (`R-PRM-3`'s trim stays as ANA-5 §4.4 built it). **Amended by ANA-33
   (2026-10-18, `docs/decisions/ana/ana-33.md`):** step control addresses nodes by position and `node_key`
   (MOD-138's v2 graph, divided parts and stage rows included). Not blocked except part (4).
-- [ ] **MOD-112 - Agent context over MCP: read tools, item drafts, wider search** (from the
-  2026-10-15 requirements review). `R-MCP-1`, `R-MCP-2`, `R-PRM-1`, `R-STO-8`, `R-ID-6`. (1) Read
-  tools for items, documents and requirements, with **read scope wider than the run** (the active
-  workspace) and writes still run-scoped. (2) A **search** tool over R-STO-8's index. (3)
-  **`item_create`**: an agent proposes an item, held as a draft until a person accepts it. (4) The index
-  also covers **notes** and **scrubbed run transcripts**, and searches can be scoped to a workspace
-  (member projects plus the workspace's scope row, `docs/ANA-35.md` §7.5). The question tool is MOD-75's;
-  the planner's tools are MOD-140's (from ANA-33, `docs/decisions/ana/ana-33.md`). Not blocked: part (4) waited on MOD-159 (done, `docs/decisions/mod/mod-159.md`) and, for its
-  workspace scope, on `htui_store::vector_sync::workspace_search_scope` (MOD-147, done,
-  `docs/decisions/mod/mod-147.md`) (from ANA-35).
-  ANA-36 §7.2 adds design input: `item_read` with links both ways and authors marked, outline-first
-  `document_read`, out-of-workspace stubs and stable draft ids; part (1) also gains a scrubbed transcript
-  tail of a named step of the same item (its §8 Q11).
-  **ANA-37 (concluded 2026-10-19, `docs/decisions/ana/ana-37.md`):**
-  part (2) exists as `search_concepts` (MOD-11), project-only today. Part (4) keeps notes, scrubbed
-  transcripts (prompt, follow-up, assistant-text and plan events; no tool calls, tool results or edit
-  proposals), workspace-owned items once ANA-35 lands, and agents' workspace scope (`R-MCP-1` now covers
-  notes and transcript snippets); it plugs into MOD-159's indexer (done, `docs/decisions/mod/mod-159.md`; the lease, change read and index job). Part (1)'s
-  read tools carry a text filter over keys, titles and bodies that works without Qdrant, agents' fallback
-  while knowledge search is unavailable (`R-MCP-2`).
 - [ ] **MOD-161 - Related items at draft time** (from ANA-37, `docs/ANA-37.md` §7.4, §8 Q7).
   `R-STO-8`, `R-ID-6`, `R-ENT-9`, `R-MCP-2`. The top 5 nearest items across the workspace (open and
   closed, decisions included) beside item creation in the TUI, `item_create` drafts, the coordinator's
   follow-up drafts and the MOD-8 importer, for a person to judge; display-only, nothing written from a
   score (no score separated duplicates, `docs/ANA-37.md` §5.4); "knowledge search unavailable" during an
-  outage, filing unaffected. MOD-159 is done (`docs/decisions/mod/mod-159.md`), so the TUI part is not blocked; the
-  `item_create`, follow-up and importer parts wait on MOD-112 (3), MOD-135 and MOD-8.
+  outage, filing unaffected. MOD-159 is done (`docs/decisions/mod/mod-159.md`), so the TUI part is not blocked; MOD-112 is
+  done (`docs/decisions/mod/mod-112.md`: drafts in `item_draft`, `DraftStore`), so the `item_create` part is not blocked
+  either; the follow-up and importer parts wait on MOD-135 and MOD-8.
 - [ ] **MOD-162 - Retrieval benchmark in the repo; rerun at workspace scale** (from ANA-37,
   `docs/ANA-37.md` §5, §11). `R-STO-8`. Move the ANA-37 harness (corpus builder, frozen queries with
   their hash, metrics, McNemar) from `/tmp` into the repo as a dev tool against a scratch Qdrant; build
   a workspace corpus from Postgres (several projects, notes, transcripts); add cross-project duplicate
   and question queries; report dense-only beside the hybrid; rerun the agent trial on a corpus that does
   not fit one read. The workspace-scale gain stays unmeasured until it runs. MOD-169 runs its memory
-  measurements on this harness. Not blocked; the workspace rerun needs MOD-112 (4) and MOD-8.
+  measurements on this harness. Not blocked; the workspace rerun needs MOD-8 (MOD-112 (4), notes and transcripts in the index, is done).
   **Phase 1 landed (hr/MOD-162, 2026-11-11):** M1 harness in the repo as the dev-tool crate
   `crates/htui-bench` (`docs/htui-bench.md`): corpus from a pinned commit (`d15e9fea`, 1,099 points), every
   ANA-37 backend plus htui's own no-Qdrant search (H), re-authored 72-query set frozen with its sha256
@@ -882,7 +786,7 @@ items it follows are done.
   `QdrantStore::search_arms` (dense-only, sparse-only; the hybrid request unchanged, unit-pinned). Owed on the
   host: `qdrant_live`, the bench's live wiring test and the two reference runs
   (`docs/benchmarks/mod-162-m1-2026-11-11.md`; the sandbox Qdrant times out). M2 (workspace corpus from
-  Postgres) and M3 (agent trial, blocked on MOD-112 (1)) open: PRD
+  Postgres) and M3 (agent trial; MOD-112's read tools are done) open: PRD
   `.claude/prds/mod-162-retrieval-benchmark.prd.md`.
 - [ ] **MOD-113 - Prompt library: templates and skills** (from the 2026-10-15 requirements review).
   `R-PRM-4`, `R-SKL-1`, `R-SKL-2`, `R-SKL-4`, `R-TUI-1`, `R-TUI-7`. (1) A **template library**
@@ -1270,6 +1174,6 @@ items it follows are done.
 | Area    | Open                                                                                     |
 |---------|-------------------------------------------------------------------------------------------|
 | ANA-N   | 4 (ANA-25 learned weights, ANA-31 agy isolation, ANA-32 warm-start measurement, ANA-41 project workflows) |
-| MOD-N   | 72 (MOD-16 Windows verification, MOD-27 consult-mode spawn_subagent, MOD-75 agent question tool, MOD-43 remote dispatch, MOD-44 container env, MOD-131 driven targets, MOD-134 forge adapter and credentials, MOD-135 close-out checklist, MOD-136 coordinator turns, MOD-145 folder repos and repo-less runs, MOD-148 per-type seeds, MOD-151 tool guidance, MOD-153 test results and presets, MOD-154 status requests, MOD-155 pending links and citations, MOD-156 document_patch, MOD-157 attachment tools, MOD-161 related items at draft time, MOD-162 retrieval benchmark, MOD-165 lesson detector, MOD-166 memory freshness, MOD-167 memory in Qdrant, MOD-168 global memory scope, MOD-169 memory measurement, MOD-46 NOTIFY streaming, MOD-47 control plane, MOD-48 config manager, MOD-88 item-graph flow mode, MOD-94 permission answers outside the TUI, MOD-98 summary phase, MOD-99 error-reporting endpoint, MOD-100 retention sweep, MOD-101 step exit code, MOD-102 workspace prompt scope, MOD-103 chat per session, MOD-104 identity bootstrap, MOD-105 claude login and install, MOD-106 primary repo, MOD-107 priority and labels, MOD-108 boxes and repos, MOD-109 settings surfaces, MOD-110 agents and quota, MOD-111 run control, MOD-112 agent context over MCP, MOD-113 prompt library, MOD-114 TUI notifications/coverage/attachments/editor, MOD-117 workspace components, MOD-118 requirements in Workspaces, MOD-119 Backlog redesign, MOD-120 graphs redesign, MOD-121 Chat groups and htui agent, MOD-123 Settings redesign, MOD-124 Toolbox and workflow editor, MOD-126 light model, MOD-128 bundles, MOD-129 hooks/sub-agents/mods run resources, MOD-140 planner tools and run-time changes, MOD-142 runs pane for divided runs, MOD-143 subgraph nodes, MOD-171 per-graph run bounds, MOD-172 part keys with / or @, MOD-173 new key defaults give way, MOD-174 graph editor polish, MOD-175 Qdrant admin deadline, MOD-176 worktree resume without reflogs, MOD-177 coding-session admission, MOD-178 agent-row deny set, MOD-180 command-backed excerpt provider, MOD-8 import; deferred MOD-36 weighted assignment, MOD-3 diff, MOD-5 tracker) |
+| MOD-N   | 71 (MOD-16 Windows verification, MOD-27 consult-mode spawn_subagent, MOD-75 agent question tool, MOD-43 remote dispatch, MOD-44 container env, MOD-131 driven targets, MOD-134 forge adapter and credentials, MOD-135 close-out checklist, MOD-136 coordinator turns, MOD-145 folder repos and repo-less runs, MOD-148 per-type seeds, MOD-151 tool guidance, MOD-153 test results and presets, MOD-154 status requests, MOD-155 pending links and citations, MOD-156 document_patch, MOD-157 attachment tools, MOD-161 related items at draft time, MOD-162 retrieval benchmark, MOD-165 lesson detector, MOD-166 memory freshness, MOD-167 memory in Qdrant, MOD-168 global memory scope, MOD-169 memory measurement, MOD-46 NOTIFY streaming, MOD-47 control plane, MOD-48 config manager, MOD-88 item-graph flow mode, MOD-94 permission answers outside the TUI, MOD-98 summary phase, MOD-99 error-reporting endpoint, MOD-100 retention sweep, MOD-101 step exit code, MOD-102 workspace prompt scope, MOD-103 chat per session, MOD-104 identity bootstrap, MOD-105 claude login and install, MOD-106 primary repo, MOD-107 priority and labels, MOD-108 boxes and repos, MOD-109 settings surfaces, MOD-110 agents and quota, MOD-111 run control, MOD-113 prompt library, MOD-114 TUI notifications/coverage/attachments/editor, MOD-117 workspace components, MOD-118 requirements in Workspaces, MOD-119 Backlog redesign, MOD-120 graphs redesign, MOD-121 Chat groups and htui agent, MOD-123 Settings redesign, MOD-124 Toolbox and workflow editor, MOD-126 light model, MOD-128 bundles, MOD-129 hooks/sub-agents/mods run resources, MOD-140 planner tools and run-time changes, MOD-142 runs pane for divided runs, MOD-143 subgraph nodes, MOD-171 per-graph run bounds, MOD-172 part keys with / or @, MOD-173 new key defaults give way, MOD-174 graph editor polish, MOD-175 Qdrant admin deadline, MOD-176 worktree resume without reflogs, MOD-177 coding-session admission, MOD-178 agent-row deny set, MOD-180 command-backed excerpt provider, MOD-8 import; deferred MOD-36 weighted assignment, MOD-3 diff, MOD-5 tracker) |
 | CLEAN-N | 0 |
 | TOOL-N  | 3 (TOOL-12 sandbox settings hardening, TOOL-13 requirement-citation check, TOOL-18 dev Postgres crash) |

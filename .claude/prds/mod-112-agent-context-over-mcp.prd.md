@@ -117,23 +117,23 @@ Decided upstream, not asked again:
 
 ## Delivery Milestones
 
-<!-- Status: pending | in-progress | complete -->
+<!-- Status: pending | complete | complete -->
 
 | # | Milestone | Outcome | Status | Plan |
 |---|---|---|---|---|
-| 1 | Workspace read scope and item reads | `ToolScope` carries the session's workspace reach; `WorkerStore` gains the workspace-scoped reads; `item_query` (filters and the Qdrant-free text filter over keys, titles, bodies) and `item_read` (links both ways with status, notes by author, documents by kind, runs and steps with outcomes and commits, out-of-workspace stubs) answer across the workspace | in-progress | `.claude/plans/mod-112-m1-workspace-reads.plan.md` |
-| 2 | Document, requirement and transcript reads | `document_read` (outline first, then a section, byte-capped with a cursor), `requirement_query`/`requirement_read` (text filter; citations of all five kinds), and a scrubbed transcript tail of a named step of the session's own item | in-progress | `.claude/plans/mod-112-m2-document-requirement-transcript-reads.plan.md` |
-| 3 | Notes and transcripts in the index | Note and transcript point types (payload schema 4); the incremental cycle reads notes by `created_at` and transcripts by `(run_step_id, seq)`; people find them with `Ctrl+F` and `--search-items` | in-progress | `.claude/plans/mod-112-m3-notes-transcripts-index.plan.md` |
-| 4 | Agent search at workspace scope | `search_concepts` searches the session's workspace (members, scope row, global) by default, narrows to a project on request, returns note and transcript hits marked by author; "knowledge search unavailable" on outage | in-progress | `.claude/plans/mod-112-m4-agent-workspace-search.plan.md` |
-| 5 | Item drafts | A draft store (migration, fenced write, stable draft ids); `item_create` writes a draft and answers its id; drafts are read only by their own run until accepted; a person accepts (editing first) or rejects in the TUI, and acceptance mints the item | in-progress | `.claude/plans/mod-112-m5-item-drafts.plan.md` |
+| 1 | Workspace read scope and item reads | `ToolScope` carries the session's workspace reach; `WorkerStore` gains the workspace-scoped reads; `item_query` (filters and the Qdrant-free text filter over keys, titles, bodies) and `item_read` (links both ways with status, notes by author, documents by kind, runs and steps with outcomes and commits, out-of-workspace stubs) answer across the workspace | complete | `.claude/plans/mod-112-m1-workspace-reads.plan.md` |
+| 2 | Document, requirement and transcript reads | `document_read` (outline first, then a section, byte-capped with a cursor), `requirement_query`/`requirement_read` (text filter; citations of all five kinds), and a scrubbed transcript tail of a named step of the session's own item | complete | `.claude/plans/mod-112-m2-document-requirement-transcript-reads.plan.md` |
+| 3 | Notes and transcripts in the index | Note and transcript point types (payload schema 4); the incremental cycle reads notes by `created_at` and transcripts by `(run_step_id, seq)`; people find them with `Ctrl+F` and `--search-items` | complete | `.claude/plans/mod-112-m3-notes-transcripts-index.plan.md` |
+| 4 | Agent search at workspace scope | `search_concepts` searches the session's workspace (members, scope row, global) by default, narrows to a project on request, returns note and transcript hits marked by author; "knowledge search unavailable" on outage | complete | `.claude/plans/mod-112-m4-agent-workspace-search.plan.md` |
+| 5 | Item drafts | A draft store (migration, fenced write, stable draft ids); `item_create` writes a draft and answers its id; drafts are read only by their own run until accepted; a person accepts (editing first) or rejects in the TUI, and acceptance mints the item | complete | `.claude/plans/mod-112-m5-item-drafts.plan.md` |
 
 ## Open Questions
 
 - [x] Where a person sees and accepts a draft in the TUI — waiting-on-you row (maintainer, 2026-11-17).
 - [x] Which projects an `item_create` draft may target — any of the session's workspace (maintainer, 2026-11-17).
 - [x] Whether chat transcripts (runs with no item) are indexed — no, item runs only (maintainer, 2026-11-17).
-- [ ] The byte caps and cursor shape for `document_read` and the transcript tail — TBD, settle in `/plan` M2.
-- [ ] Transcript chunking (one point per event, or per turn) — TBD, settle in `/plan` M3.
+- [x] The byte caps and cursor shape for `document_read` and the transcript tail — settled in the M2 plan (D6, D10).
+- [x] Transcript chunking — one point per event (M3 plan D5).
 
 ## Risks
 
@@ -147,4 +147,4 @@ Decided upstream, not asked again:
 | Large reads overflow an agent's context | Medium | Medium | Outline first, byte caps and cursors (ANA-36 §7.4.8) |
 
 ---
-*Status: DRAFT — requirements only. Implementation planning pending via /plan.*
+*Status: COMPLETE — all five milestones built on `hr/MOD-112` (2026-11-18); write-up `docs/decisions/mod/mod-112.md`.*
