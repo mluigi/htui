@@ -169,6 +169,10 @@ pub struct ItemView {
     /// and absent, for any other reader.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub drafts: Vec<DraftView>,
+    /// Whether drafts were shed from the end of `drafts` to stay within [`READ_BUDGET`] (review
+    /// R1 L6).
+    #[serde(skip_serializing_if = "core::ops::Not::not")]
+    pub drafts_truncated: bool,
     /// The accepted draft that minted the item, for every reader (MOD-112 M5 D10, ANA-36 §7.4
     /// rule 3).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -592,8 +596,9 @@ fn fit_runs_page(page: &mut RunsPage) {
 }
 
 /// [`fit`] for the whole item, one list a pass: links, document links, steps of the last run
-/// back, notes past the first (`notes_next` names the last kept; `notes` is the page's source,
-/// newest first), document kinds; and last the title, the one text with no cap of its own.
+/// back, the own run's drafts from the end (review R1 L6), notes past the first (`notes_next`
+/// names the last kept; `notes` is the page's source, newest first), document kinds; and last
+/// the title, the one text with no cap of its own.
 fn fit_item(view: &mut ItemView, notes: &[Note]) {
     fit(view, |view, over| {
         if shed_tail(&mut view.links, 0, over) {
@@ -605,6 +610,10 @@ fn fit_item(view: &mut ItemView, notes: &[Note]) {
             return true;
         }
         if shed_steps(&mut view.runs, over) {
+            return true;
+        }
+        if shed_tail(&mut view.drafts, 0, over) {
+            view.drafts_truncated = true;
             return true;
         }
         if shed_tail(&mut view.notes, 1, over) {
@@ -853,6 +862,7 @@ async fn whole_item<S: WorkerStore>(
         runs,
         runs_next,
         drafts,
+        drafts_truncated: false,
         from_draft,
     };
     fit_item(&mut view, &all_notes);
@@ -2414,6 +2424,76 @@ mod tests {
             serde_json::to_value(steps[0]).expect("a step id")
         );
         assert!(json.get("drafts").is_none(), "{json}");
+    }
+
+    /// Review R1 L6: an item past the budget sheds its own run's drafts from the end, marked
+    /// `drafts_truncated`, before any note goes.
+    #[test]
+    fn fit_item_sheds_drafts_before_notes() {
+        let draft = |number: usize| DraftView {
+            draft: format!("draft:{number}"),
+            project: "htui".to_owned(),
+            kind: Some("FEAT".to_owned()),
+            title: "t".repeat(crate::model::DRAFT_TITLE_MAX),
+            status: DraftStatus::Rejected,
+            item: None,
+            reason: Some("r".repeat(crate::model::draft::DRAFT_REASON_MAX)),
+            author: Author::Agent {
+                phase: Some("implement".to_owned()),
+                attempt: Some(1),
+                agent: None,
+            },
+        };
+        let note = |body: String| NoteView {
+            at: DateTime::UNIX_EPOCH,
+            author: Author::Person,
+            body,
+            truncated: false,
+        };
+        let mut view = ItemView {
+            key: "ANA-2".to_owned(),
+            project: "htui".to_owned(),
+            title: "a title".to_owned(),
+            title_truncated: false,
+            status: Status::Open,
+            state: ItemState::of(Status::Open, None),
+            resolution: None,
+            body: "b".repeat(ITEM_BODY_BYTES),
+            body_truncated: false,
+            links: Vec::new(),
+            links_truncated: false,
+            document_links: Vec::new(),
+            document_links_truncated: false,
+            documents: Vec::new(),
+            documents_truncated: false,
+            notes: vec![note("n".repeat(6 * 1024)), note("o".repeat(6 * 1024))],
+            notes_next: None,
+            runs: Vec::new(),
+            runs_next: None,
+            drafts: (1..=crate::model::DRAFTS_PER_RUN).map(draft).collect(),
+            drafts_truncated: false,
+            from_draft: None,
+        };
+        assert!(
+            json_len(&view) > READ_BUDGET,
+            "the item starts past the budget"
+        );
+        fit_item(&mut view, &[]);
+        assert!(json_len(&view) <= READ_BUDGET, "{} bytes", json_len(&view));
+        assert!(view.drafts_truncated);
+        assert!(
+            !view.drafts.is_empty() && view.drafts.len() < crate::model::DRAFTS_PER_RUN,
+            "{} drafts kept",
+            view.drafts.len()
+        );
+        assert_eq!(
+            view.drafts[0].draft, "draft:1",
+            "the tail goes, the first stay"
+        );
+        assert_eq!(view.notes.len(), 2, "no note goes while a draft can");
+        assert_eq!(view.notes_next, None);
+        let json = serde_json::to_value(&view).expect("json");
+        assert_eq!(json["drafts_truncated"], true);
     }
 
     /// MOD-112 M5 D10: a run's 20 drafts with 256-byte titles fit beside an item already at the

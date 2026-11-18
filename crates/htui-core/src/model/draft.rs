@@ -23,6 +23,10 @@ pub const DRAFT_BODY_MAX: usize = 16 * 1024;
 /// How many drafts one run may propose, of every status (plan D5).
 pub const DRAFTS_PER_RUN: usize = 20;
 
+/// `item_draft.reason`'s cap in bytes, judged on the trimmed text (MOD-112 M5 R1 L6): the
+/// CHECK's upper bound, so a run's twenty rejections stay within an item read's budget.
+pub const DRAFT_REASON_MAX: usize = 1024;
+
 str_enum!(
     /// `item_draft.status` (plan D1).
     DraftStatus {
@@ -65,7 +69,9 @@ impl fmt::Display for DraftRef {
 }
 
 /// A row of `item_draft` (plan D1).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+///
+/// `Debug` is hand-written (review R1 L3): see the impl.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct Draft {
     /// `item_draft.id`.
     pub id: DraftId,
@@ -95,6 +101,30 @@ pub struct Draft {
     pub reason: Option<String>,
     /// `item_draft.created_at`, the store's clock.
     pub created_at: DateTime<Utc>,
+}
+
+/// Ids, the reference, the status and the lengths of the title, body and reason, never their
+/// text (review R1 L3): an agent's proposal is model text, and a `Draft` rides in the TUI's
+/// `StoreReply`, which a trace may print.
+impl fmt::Debug for Draft {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Draft")
+            .field("id", &self.id)
+            .field("reference", &self.reference().to_string())
+            .field("project_id", &self.project_id)
+            .field("kind_id", &self.kind_id)
+            .field("title_len", &self.title.len())
+            .field("body_len", &self.body.len())
+            .field("run_id", &self.run_id)
+            .field("step_id", &self.step_id)
+            .field("status", &self.status)
+            .field("item_id", &self.item_id)
+            .field("decided_by", &self.decided_by)
+            .field("decided_at", &self.decided_at)
+            .field("reason_len", &self.reason.as_ref().map(String::len))
+            .field("created_at", &self.created_at)
+            .finish()
+    }
 }
 
 impl Draft {
@@ -179,6 +209,43 @@ mod tests {
                 None,
                 "`{refused}` is no reference"
             );
+        }
+    }
+
+    /// Review R1 L3: `{:?}` names the draft and measures its texts, and holds none of them.
+    #[test]
+    fn a_drafts_debug_holds_no_text() {
+        let draft = Draft {
+            id: DraftId::from_uuid(Uuid::from_u128(1)),
+            number: 7,
+            project_id: ProjectId::from_uuid(Uuid::from_u128(2)),
+            kind_id: None,
+            title: "secret-title-words".to_owned(),
+            body: "secret-body-words".to_owned(),
+            run_id: RunId::from_uuid(Uuid::from_u128(3)),
+            step_id: None,
+            status: DraftStatus::Rejected,
+            item_id: None,
+            decided_by: None,
+            decided_at: None,
+            reason: Some("secret-reason-words".to_owned()),
+            created_at: DateTime::UNIX_EPOCH,
+        };
+        let printed = format!("{draft:?}");
+        for text in [
+            "secret-title-words",
+            "secret-body-words",
+            "secret-reason-words",
+        ] {
+            assert!(!printed.contains(text), "`{text}` leaked: {printed}");
+        }
+        for shown in [
+            "draft:7",
+            "title_len: 18",
+            "body_len: 17",
+            "reason_len: Some(19)",
+        ] {
+            assert!(printed.contains(shown), "`{shown}` missing: {printed}");
         }
     }
 

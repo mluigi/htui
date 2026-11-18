@@ -13,6 +13,7 @@ use chrono::{TimeDelta, Utc};
 use uuid::Uuid;
 
 use crate::fixtures::ids;
+use crate::model::draft::DRAFT_REASON_MAX;
 use crate::model::{
     AcceptDraft, Claim, DRAFT_TITLE_MAX, DRAFTS_PER_RUN, Draft, DraftStatus, GraphSnapshot,
     Isolation, ItemFilter, ItemId, ItemKindId, LinkEdge, LinkKind, NewDraft, NewItem, NewItemKind,
@@ -20,6 +21,7 @@ use crate::model::{
     SnapshotSettings, StepId, StepRole, WaitingDraft,
 };
 use crate::model::{ChatRunSpec, DraftId};
+use crate::store::draft::draft_reason_refusal;
 use crate::store::{
     DraftStore, ReadStore, StepFence, StoreError, WorkerStore, WriteStore, draft_cap_reached,
     draft_decided, draft_needs_an_item_run, item_kind_not_in_project,
@@ -606,8 +608,9 @@ where
     );
 }
 
-/// D8: a pending draft is not an item: no item read, text match, waiting candidate, upstream
-/// summary, link or note changes when one is written.
+/// D8: a pending draft is not an item: no item read, text match or waiting candidate changes
+/// when one is written, nor the proposing item's own reads (`ANA-2`'s upstream summaries, links,
+/// notes, row and runs), the item a draft would reach first (review R1 L2).
 async fn a_pending_draft_reaches_no_item_read<S>(store: &S)
 where
     S: WriteStore + WorkerStore + DraftStore,
@@ -632,18 +635,17 @@ where
             ReadStore::waiting_candidates(store, &reach)
                 .await
                 .expect(CASE),
-            WorkerStore::upstream_summaries(store, ids::HTUI_FEAT_1, 2, &prompt)
-                .await
-                .expect(CASE),
-            WorkerStore::links(store, ids::HTUI_FEAT_1, 2)
-                .await
-                .expect(CASE),
-            WorkerStore::notes(store, ids::HTUI_FEAT_1)
+            WorkerStore::upstream_summaries(store, ids::HTUI_ANA_2, 2, &prompt)
                 .await
                 .expect(CASE),
             WorkerStore::links(store, ids::HTUI_ANA_2, 2)
                 .await
                 .expect(CASE),
+            WorkerStore::notes(store, ids::HTUI_ANA_2)
+                .await
+                .expect(CASE),
+            WorkerStore::item(store, ids::HTUI_ANA_2).await.expect(CASE),
+            WorkerStore::runs(store, ids::HTUI_ANA_2).await.expect(CASE),
         )
     };
     let before = reads().await;
@@ -677,12 +679,13 @@ where
         after.3, before.3,
         "{CASE}: upstream_summaries reaches no draft"
     );
-    assert_eq!(after.4, before.4, "{CASE}: links reach no draft");
-    assert_eq!(after.5, before.5, "{CASE}: notes hold no draft");
     assert_eq!(
-        after.6, before.6,
+        after.4, before.4,
         "{CASE}: the proposing item links to no draft"
     );
+    assert_eq!(after.5, before.5, "{CASE}: its notes hold no draft");
+    assert_eq!(after.6, before.6, "{CASE}: its row is unchanged");
+    assert_eq!(after.7, before.7, "{CASE}: its runs are unchanged");
 }
 
 /// D11: a pending draft with a step is listed under its proposing item's project, with the
@@ -1094,6 +1097,36 @@ where
         store.run_drafts(by.run).await.expect(CASE),
         vec![rejected, blank, silent],
         "{CASE}: the run still lists its rejected drafts"
+    );
+
+    // Review R1 L6: a reason is capped, judged trimmed; an over-long one writes nothing.
+    let long = proposed(CASE, store, by, "long reason").await;
+    let over = "x".repeat(DRAFT_REASON_MAX + 1);
+    assert_refused(
+        CASE,
+        store
+            .reject_draft(long.id, ids::USER, Some(over.clone()))
+            .await,
+        &draft_reason_refusal(&over).expect("over the cap"),
+        "a reason over the cap",
+    );
+    assert_eq!(
+        store.draft(long.id).await.expect(CASE),
+        Some(long.clone()),
+        "{CASE}: a refused rejection leaves the draft pending"
+    );
+    let at_cap = store
+        .reject_draft(
+            long.id,
+            ids::USER,
+            Some(format!(" {} ", "x".repeat(DRAFT_REASON_MAX))),
+        )
+        .await
+        .expect(CASE);
+    assert_eq!(
+        at_cap.reason.as_deref().map(str::len),
+        Some(DRAFT_REASON_MAX),
+        "{CASE}: a reason at the cap once trimmed is kept"
     );
 
     let missing = store.reject_draft(DraftId::new(), ids::USER, None).await;

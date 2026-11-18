@@ -21,6 +21,7 @@
 
 use std::future::Future;
 
+use crate::model::draft::DRAFT_REASON_MAX;
 use crate::model::{
     AcceptDraft, AcceptedDraft, DRAFT_BODY_MAX, DRAFT_TITLE_MAX, DRAFTS_PER_RUN, Draft, DraftId,
     DraftRef, DraftStatus, ItemId, NewDraft, RunId, Scope, UserId, WaitingDraft,
@@ -108,8 +109,8 @@ pub trait DraftStore: Send + Sync {
     ///
     /// [`StoreError::NotFound`](crate::store::StoreError::NotFound) (`item_draft`) for an unknown
     /// draft; [`StoreError::Constraint`](crate::store::StoreError::Constraint) with
-    /// [`draft_decided`] for a decided one, or for a reason holding a NUL; whatever the backend
-    /// reports.
+    /// [`draft_decided`] for a decided one, or [`draft_reason_refusal`] for a reason holding a NUL
+    /// or over [`DRAFT_REASON_MAX`] bytes; whatever the backend reports.
     fn reject_draft(
         &self,
         id: DraftId,
@@ -170,6 +171,23 @@ pub fn draft_body_refusal(body: &str) -> Option<String> {
     })
 }
 
+/// Plan D7, review R1 L6: why a rejection's reason may not be stored, judged on the trimmed
+/// text: a NUL, or over [`DRAFT_REASON_MAX`] bytes. `None` when it may; a blank reason may (it
+/// is stored as none).
+#[must_use]
+pub fn draft_reason_refusal(reason: &str) -> Option<String> {
+    let reason = reason.trim();
+    if reason.contains('\0') {
+        return Some(has_nul("item_draft.reason"));
+    }
+    (reason.len() > DRAFT_REASON_MAX).then(|| {
+        format!(
+            "a rejection's reason is at most {DRAFT_REASON_MAX} bytes, this one is {}",
+            reason.len()
+        )
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -196,5 +214,15 @@ mod tests {
         assert_eq!(draft_body_refusal(""), None);
         assert!(draft_body_refusal("a\0b").is_some());
         assert!(draft_body_refusal(&"x".repeat(DRAFT_BODY_MAX + 1)).is_some());
+        assert_eq!(draft_reason_refusal(" \t "), None);
+        assert_eq!(
+            draft_reason_refusal(&format!(" {} ", "x".repeat(DRAFT_REASON_MAX))),
+            None
+        );
+        assert_eq!(
+            draft_reason_refusal(&"x".repeat(DRAFT_REASON_MAX + 1)).as_deref(),
+            Some("a rejection's reason is at most 1024 bytes, this one is 1025")
+        );
+        assert!(draft_reason_refusal("a\0b").is_some());
     }
 }

@@ -10,6 +10,7 @@ use crate::model::{
     AcceptDraft, AcceptedDraft, DRAFTS_PER_RUN, Draft, DraftId, DraftStatus, ItemId, LinkKind,
     NewDraft, RunId, Scope, UserId, WaitingDraft,
 };
+use crate::store::draft::draft_reason_refusal;
 use crate::store::error::{Result, StoreError};
 use crate::store::{
     DraftStore, StepFence, already_exists, draft_body_refusal, draft_cap_reached, draft_decided,
@@ -174,7 +175,8 @@ impl State {
         })
     }
 
-    /// Plan D7: the pending check, then the mark; the reason trimmed, blank as none.
+    /// Plan D7: the pending check, then the reason (trimmed, blank as none, refused by
+    /// [`draft_reason_refusal`]), then the mark.
     fn reject_draft(
         &mut self,
         id: DraftId,
@@ -188,8 +190,8 @@ impl State {
             .map(str::trim)
             .filter(|text| !text.is_empty())
             .map(str::to_owned);
-        if reason.as_ref().is_some_and(|text| text.contains('\0')) {
-            return Err(StoreError::Constraint(has_nul("item_draft.reason")));
+        if let Some(refusal) = reason.as_deref().and_then(draft_reason_refusal) {
+            return Err(StoreError::Constraint(refusal));
         }
         self.require_user(by, "item_draft.decided_by")?;
         let draft = &mut self.drafts[at];
