@@ -199,12 +199,13 @@ pub use mcp::{
 };
 pub use memory::{
     MEMORY_BODY_MAX, MEMORY_PIN_PATH_MAX_BYTES, MEMORY_PIN_PATHS_MAX, MEMORY_RUN_WRITE_CAP,
-    MEMORY_STAMPS_MAX, MEMORY_SUBJECT_MAX, MemoryBaseline, MemoryBody, MemoryCitation, MemoryEntry,
-    MemoryEvidence, MemoryFreshness, MemoryKind, MemoryPatch, MemoryPin, MemoryReconfirm,
-    MemoryRevision, MemorySource, MemoryState, MemorySubject, MemorySupersede, MemorySuspicion,
-    MemoryTextError, MemoryUpdate, MemoryUsage, NewMemoryEntry, NewMemoryPin, NewRunMemory,
-    RequirementStamp, RunMemoryWrite, RunProvenance, SnapshotMemory, SnapshotMemoryEntry,
-    SuspectReason, memory_subject_key, normalise_pin_path,
+    MEMORY_STAMPS_MAX, MEMORY_SUBJECT_MAX, MEMORY_SUSPECT_NOTE_MAX, MemoryBaseline, MemoryBody,
+    MemoryCitation, MemoryEntry, MemoryEvidence, MemoryFreshness, MemoryKind, MemoryPatch,
+    MemoryPin, MemoryReconfirm, MemoryRevalidation, MemoryRevision, MemorySource, MemoryState,
+    MemorySubject, MemorySupersede, MemorySuspicion, MemoryTextError, MemoryUpdate, MemoryUsage,
+    NewMemoryEntry, NewMemoryPin, NewRunMemory, RequirementStamp, RunMemoryWrite, RunProvenance,
+    SnapshotMemory, SnapshotMemoryEntry, SuspectNote, SuspectReason, memory_subject_key,
+    normalise_pin_path,
 };
 pub use note::{NewNote, Note};
 pub use overlap::{
@@ -252,15 +253,15 @@ pub use run::{
     COMMAND_LOG_STORE_MAX, ChatRunSpec, CommandLog, CommandRun, CommandRunStatus, GateOutcome,
     GraphSnapshot, IntegrateSnapshot, McpPick, NewCommandRun, NewRun, NewRunPlan, NewRunStep,
     NodeRole, PLAN_SUFFIX, PREPARE_KEY, PREPARE_POSITION, PartMerge, PartPremerge, PlanAdmission,
-    PlanStatus, PlanToAdmit, PremergeReport, RepoPremerge, Run, RunFacts, RunKind, RunMode,
-    RunPlan, RunStatus, RunStep, RunStepCommit, RunStepSummary, RunStepTree, RunSummary,
-    RuntimeChanges, STAGE_KEYS, SnapshotCandidate, SnapshotCapture, SnapshotCaptureModel,
-    SnapshotCommand, SnapshotDivide, SnapshotEdge, SnapshotEnvPreset, SnapshotGraph, SnapshotJudge,
-    SnapshotMcpServer, SnapshotPart, SnapshotPhase, SnapshotSeat, SnapshotSettings, SnapshotSource,
-    SnapshotTemplate, SnapshotToolbox, SourceHow, StepOpening, StepOutcome, StepRole, StepStatus,
-    StoredCommandLog, TIMESTAMPTZ_DIGITS, TogglePick, ToolCallCount, VerifyOutcome,
-    default_snapshot_edges, edge_sort_key, latest_graph_run, latest_live_graph_run, prompt_summary,
-    sort_snapshot_edges,
+    PlanStatus, PlanToAdmit, PremergeReport, REVALIDATE_KEY, REVALIDATE_KIND, REVALIDATE_POSITION,
+    RepoPremerge, Run, RunFacts, RunKind, RunMode, RunPlan, RunStatus, RunStep, RunStepCommit,
+    RunStepSummary, RunStepTree, RunSummary, RuntimeChanges, STAGE_KEYS, SnapshotCandidate,
+    SnapshotCapture, SnapshotCaptureModel, SnapshotCommand, SnapshotDivide, SnapshotEdge,
+    SnapshotEnvPreset, SnapshotGraph, SnapshotJudge, SnapshotMcpServer, SnapshotPart,
+    SnapshotPhase, SnapshotSeat, SnapshotSettings, SnapshotSource, SnapshotTemplate,
+    SnapshotToolbox, SourceHow, StepOpening, StepOutcome, StepRole, StepStatus, StoredCommandLog,
+    TIMESTAMPTZ_DIGITS, TogglePick, ToolCallCount, VerifyOutcome, default_snapshot_edges,
+    edge_sort_key, latest_graph_run, latest_live_graph_run, prompt_summary, sort_snapshot_edges,
 };
 pub use scope::{PromptScope, Scope};
 pub use skill::{

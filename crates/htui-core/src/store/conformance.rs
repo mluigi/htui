@@ -43358,8 +43358,8 @@ async fn create_step_refuses_a_part_without_parent_or_key<S: WriteStore>(store: 
     .await;
 }
 
-/// MOD-139 D1 (ANA-33 §7.11), MOD-164 D3: positions -4..-1 are the stage rows' and only theirs,
-/// and a stage names capture, pick, prepare or collect. Each refusal is [`run_step_refusal`]'s
+/// MOD-139 D1 (ANA-33 §7.11), MOD-164 D3, MOD-166 M2 D1: positions -5..-1 are the stage rows' and
+/// only theirs, and a stage names revalidate, capture, pick, prepare or collect. Each refusal is [`run_step_refusal`]'s
 /// sentence on every store, and nothing is written. The capture stage at -4 is accepted.
 async fn create_step_reserves_negative_positions_for_stages<S: WriteStore>(store: &S) {
     const CASE: &str = "create_step_reserves_negative_positions_for_stages";
@@ -43370,12 +43370,12 @@ async fn create_step_reserves_negative_positions_for_stages<S: WriteStore>(store
             "a stage at position 0",
         ),
         (
-            role_step(run, -5, StepRole::Stage, None, Some("capture")),
-            "a stage at position -5",
+            role_step(run, -6, StepRole::Stage, None, Some("capture")),
+            "a stage at position -6",
         ),
         (
-            role_step(run, -5, StepRole::Step, None, None),
-            "a step at position -5",
+            role_step(run, -6, StepRole::Step, None, None),
+            "a step at position -6",
         ),
         (
             role_step(run, -1, StepRole::Stage, None, Some("nope")),

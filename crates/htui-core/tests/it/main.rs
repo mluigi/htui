@@ -11,6 +11,7 @@ mod prompt_parts;
 mod prompt_persona;
 mod prompt_render;
 mod prompt_skills;
+mod revalidate;
 mod skill_import;
 
 #[cfg(not(feature = "test-support"))]

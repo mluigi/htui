@@ -804,6 +804,8 @@ impl From<MemoryEntryRow> for MemoryEntry {
                     .suspect_reason
                     .zip(row.suspect_since)
                     .map(|(reason, since)| MemorySuspicion { reason, since }),
+                // T2 reads `memory_entry.suspect_note` (migration 0050).
+                suspect_note: None,
                 pin: row
                     .pin_commit
                     .zip(row.pin_paths)

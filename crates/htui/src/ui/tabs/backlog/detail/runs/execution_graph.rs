@@ -1136,7 +1136,7 @@ mod tests {
     /// last, whatever their reserved positions sort to.
     #[test]
     fn layers_draw_prepare_first_then_nodes_then_collect_then_capture() {
-        // -3 is pick's reserved position (`STAGE_KEYS[1]`), which has no constant of its own.
+        // -3 is pick's reserved position (`STAGE_KEYS[2]`), which has no constant of its own.
         let steps = vec![
             step(1, CAPTURE_POSITION, 1, 0),
             step(2, -3, 1, 0),

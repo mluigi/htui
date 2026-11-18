@@ -26,6 +26,9 @@ pub const MEMORY_PIN_PATHS_MAX: usize = 5;
 /// MOD-166 D1: how many requirement stamps one entry holds (`chk_memory_entry_stamps`).
 pub const MEMORY_STAMPS_MAX: usize = 5;
 
+/// MOD-166 M2 D4: the longest `memory_entry.suspect_note`, in characters, after scrubbing.
+pub const MEMORY_SUSPECT_NOTE_MAX: usize = 300;
+
 /// MOD-166 D2: the longest pin path [`normalise_pin_path`] keeps, in bytes.
 pub const MEMORY_PIN_PATH_MAX_BYTES: usize = 512;
 
@@ -307,6 +310,12 @@ pub struct MemoryFreshness {
     /// `memory_entry.suspect_reason` and `suspect_since`: `Some` on a suspect entry, `None` on an
     /// active one, and kept on a closed one for audit.
     pub suspect: Option<MemorySuspicion>,
+    /// `memory_entry.suspect_note` (MOD-166 M2 D3, D4): why a re-validation turn declined to act
+    /// on this suspect entry, at most [`MEMORY_SUSPECT_NOTE_MAX`] characters. `Some` keeps the
+    /// entry out of the next turn's candidates; any other revise clears it. Defaults to `None`,
+    /// so a value serialised before M2 still decodes.
+    #[serde(default)]
+    pub suspect_note: Option<String>,
     /// `memory_entry.pin_*`: `None` when unpinned.
     pub pin: Option<MemoryPin>,
     /// `memory_entry.requirement_stamps`: at most [`MEMORY_STAMPS_MAX`].
@@ -529,6 +538,29 @@ pub struct MemoryReconfirm {
     pub box_id: Option<BoxId>,
 }
 
+/// The answer a re-validation turn gives the store for one suspect entry, as
+/// `WriteStore::revalidate_memory_entry` takes it (MOD-166 M2 D4). The author is the model, so
+/// the revision's `author_id` is `NULL`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MemoryRevalidation {
+    /// The entry still holds: restamp, rebaseline, clear the suspicion and move the pin (as a
+    /// person's re-confirm does), but leave `person_touched` and `trusted` as they are.
+    Reconfirm {
+        /// `Some` moves the pin to this commit; `None` leaves the pin (the engine could not read
+        /// the repo, and a model never writes a "fresh" stamp it could not check).
+        pin_commit: Option<String>,
+    },
+    /// The entry no longer holds: `suspect -> retired`. The store refuses it for a person's or a
+    /// trusted entry (`MEMORY_NOT_MODEL_RETIRABLE`).
+    Retire,
+    /// The model would amend or retire an entry it may not (a person's, a trusted one, or one the
+    /// amend could not be written for): the entry stays suspect, with this note.
+    Decline {
+        /// Why, scrubbed and capped at [`MEMORY_SUSPECT_NOTE_MAX`].
+        note: SuspectNote,
+    },
+}
+
 /// Result of [`WriteStore::write_run_memory`](crate::store::WriteStore::write_run_memory)
 /// (MOD-164 D4).
 #[derive(Debug, Clone, PartialEq)]
@@ -674,6 +706,43 @@ impl core::fmt::Debug for MemoryBody {
     /// `MemoryBody { len: <bytes> }`, never the text.
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("MemoryBody")
+            .field("len", &self.0.len())
+            .finish()
+    }
+}
+
+/// MOD-166 M2 D4: a suspect note, checked as a [`MemoryBody`] is but capped at
+/// [`MEMORY_SUSPECT_NOTE_MAX`] characters after scrubbing. A distinct type: it never stands where a
+/// subject or a body is expected. `Debug` prints the length only; no `Display`, no serde.
+#[derive(Clone, PartialEq, Eq)]
+pub struct SuspectNote(String);
+
+impl SuspectNote {
+    /// A note: [`MEMORY_SUSPECT_NOTE_MAX`] characters after scrubbing.
+    ///
+    /// # Errors
+    /// As [`MemorySubject::new`], with `max: MEMORY_SUSPECT_NOTE_MAX`.
+    pub fn new(raw: &str, scrubber: &dyn Scrubber) -> Result<Self, MemoryTextError> {
+        checked(raw, MEMORY_SUSPECT_NOTE_MAX, scrubber).map(Self)
+    }
+
+    /// The checked text.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// The checked text, moved out.
+    #[must_use]
+    pub fn into_string(self) -> String {
+        self.0
+    }
+}
+
+impl core::fmt::Debug for SuspectNote {
+    /// `SuspectNote { len: <bytes> }`, never the text.
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("SuspectNote")
             .field("len", &self.0.len())
             .finish()
     }
@@ -1051,12 +1120,89 @@ mod tests {
                 trusted: false,
                 person_touched: false,
                 suspect: None,
+                suspect_note: None,
                 pin: None,
                 stamps: Vec::new(),
                 baseline: MemoryBaseline {
                     shown: 0,
                     failed: 0
                 },
+            }
+        );
+    }
+
+    /// MOD-166 M2 D4: a freshness serialised before the note column decodes with no note.
+    #[test]
+    fn a_freshness_without_a_suspect_note_decodes_with_none() {
+        let mut json = serde_json::to_value(MemoryFreshness {
+            suspect_note: Some("kept".to_owned()),
+            ..MemoryFreshness::default()
+        })
+        .expect("serialise");
+        assert_eq!(json["suspect_note"], "kept");
+        json.as_object_mut()
+            .expect("an object")
+            .remove("suspect_note")
+            .expect("serialised");
+        assert_eq!(
+            serde_json::from_value::<MemoryFreshness>(json).expect("decode"),
+            MemoryFreshness::default()
+        );
+    }
+
+    /// MOD-166 M2 D4: the note is trimmed, scrubbed, and capped at 300 characters after
+    /// scrubbing.
+    #[test]
+    fn a_suspect_note_is_checked_like_the_other_texts() {
+        assert_eq!(MEMORY_SUSPECT_NOTE_MAX, 300);
+        let note = SuspectNote::new("  The path moved.\n", &plain()).expect("a note");
+        assert_eq!(note.as_str(), "The path moved.");
+        assert_eq!(format!("{note:?}"), "SuspectNote { len: 15 }");
+        assert_eq!(note.into_string(), "The path moved.");
+        let at = "é".repeat(MEMORY_SUSPECT_NOTE_MAX);
+        assert!(SuspectNote::new(&at, &plain()).is_ok());
+        assert_eq!(
+            SuspectNote::new(&"é".repeat(301), &plain()),
+            Err(MemoryTextError::TooLong { max: 300 })
+        );
+        assert_eq!(
+            SuspectNote::new("  ", &plain()),
+            Err(MemoryTextError::Empty)
+        );
+        assert_eq!(
+            SuspectNote::new("a\0b", &plain()),
+            Err(MemoryTextError::Nul)
+        );
+        let masked = MinimalScrubber::new(["hunter2-secret".to_owned()]);
+        assert_eq!(
+            SuspectNote::new("pass hunter2-secret", &masked)
+                .expect("masked")
+                .as_str(),
+            "pass [REDACTED]"
+        );
+        let refused = SuspectNote::new("key sk-ant-api03-do-not-print-me", &plain())
+            .expect_err("credential-shaped");
+        assert!(matches!(refused, MemoryTextError::Unmasked(_)));
+        assert!(!format!("{refused:?}").contains("do-not-print-me"));
+    }
+
+    /// MOD-166 M2 D4: the three answers the store takes from a re-validation turn.
+    #[test]
+    fn a_revalidation_is_one_of_three_answers() {
+        let note = SuspectNote::new("the file still exists", &plain()).expect("a note");
+        let answers = [
+            MemoryRevalidation::Reconfirm {
+                pin_commit: Some("abc".to_owned()),
+            },
+            MemoryRevalidation::Retire,
+            MemoryRevalidation::Decline { note },
+        ];
+        assert_eq!(answers.len(), 3);
+        assert_ne!(answers[0], answers[1]);
+        assert_eq!(
+            answers[0].clone(),
+            MemoryRevalidation::Reconfirm {
+                pin_commit: Some("abc".to_owned())
             }
         );
     }

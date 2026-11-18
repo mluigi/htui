@@ -3771,8 +3771,8 @@ pub fn phase_name_refusal(name: &str) -> Option<String> {
 /// `chk_run_step_stage` as `0033_memory_capture.sql` restated it, plus a `node_key` NUL Postgres
 /// `text` cannot hold, in the one sentence both stores give; `None` when the row may be written.
 /// Judged before any read. In order: a part names its parent step and its node key; a step is not
-/// its own parent (the self-parent CHECK, MOD-139 M1 R1); a stage sits at -4..-1 (MOD-164 D3 added
-/// -4); a negative position is a stage's only; a stage's key is one of [`STAGE_KEYS`]; then the
+/// its own parent (the self-parent CHECK, MOD-139 M1 R1); a stage sits at -5..-1 (MOD-164 D3 added
+/// -4, MOD-166 M2 D1 -5); a negative position is a stage's only; a stage's key is one of [`STAGE_KEYS`]; then the
 /// NUL. As in the CHECK, nothing binds a key to its position.
 #[must_use]
 pub fn run_step_refusal(new: &NewRunStep) -> Option<String> {
@@ -3783,9 +3783,9 @@ pub fn run_step_refusal(new: &NewRunStep) -> Option<String> {
     if new.parent_step_id == Some(new.id) {
         return Some("a step is not its own parent".to_owned());
     }
-    if stage && !(-4..=-1).contains(&new.position) {
+    if stage && !(-5..=-1).contains(&new.position) {
         return Some(format!(
-            "a stage step sits at position -4, -3, -2 or -1, not {}",
+            "a stage step sits at position -5, -4, -3, -2 or -1, not {}",
             new.position
         ));
     }
@@ -3802,7 +3802,7 @@ pub fn run_step_refusal(new: &NewRunStep) -> Option<String> {
             .is_some_and(|key| STAGE_KEYS.contains(&key))
     {
         return Some(format!(
-            "a stage step's node key is capture, pick, prepare or collect, not {}",
+            "a stage step's node key is revalidate, capture, pick, prepare or collect, not {}",
             new.node_key
                 .as_deref()
                 .map_or_else(|| "none".to_owned(), |key| format!("`{key}`"))
@@ -6237,7 +6237,11 @@ mod tests {
             None
         );
         // MOD-164 D3: capture at -4; nothing binds a key to its position, so -4/pick passes too.
+        // MOD-166 M2 D1: revalidate at -5, and (as the CHECK) at any other stage position.
         for (position, key) in [
+            (-5, "revalidate"),
+            (-1, "revalidate"),
+            (-5, "capture"),
             (-4, "capture"),
             (-4, "pick"),
             (-3, "pick"),
@@ -6279,11 +6283,11 @@ mod tests {
         // chk_run_step_stage.
         assert_eq!(
             refused(row(StepRole::Stage, 0, None, Some("pick"))).as_deref(),
-            Some("a stage step sits at position -4, -3, -2 or -1, not 0")
+            Some("a stage step sits at position -5, -4, -3, -2 or -1, not 0")
         );
         assert_eq!(
-            refused(row(StepRole::Stage, -5, None, Some("capture"))).as_deref(),
-            Some("a stage step sits at position -4, -3, -2 or -1, not -5")
+            refused(row(StepRole::Stage, -6, None, Some("capture"))).as_deref(),
+            Some("a stage step sits at position -5, -4, -3, -2 or -1, not -6")
         );
         assert_eq!(
             refused(row(StepRole::Step, -4, None, None)).as_deref(),
@@ -6299,11 +6303,15 @@ mod tests {
         );
         assert_eq!(
             refused(row(StepRole::Stage, -1, None, Some("nope"))).as_deref(),
-            Some("a stage step's node key is capture, pick, prepare or collect, not `nope`")
+            Some(
+                "a stage step's node key is revalidate, capture, pick, prepare or collect, not `nope`"
+            )
         );
         assert_eq!(
             refused(row(StepRole::Stage, -1, None, None)).as_deref(),
-            Some("a stage step's node key is capture, pick, prepare or collect, not none")
+            Some(
+                "a stage step's node key is revalidate, capture, pick, prepare or collect, not none"
+            )
         );
 
         // The NUL Postgres `text` cannot hold.
@@ -6444,7 +6452,7 @@ mod tests {
                 part.run_id = RunId::new();
             }))
             .as_deref(),
-            Some("a stage step sits at position -4, -3, -2 or -1, not 5")
+            Some("a stage step sits at position -5, -4, -3, -2 or -1, not 5")
         );
         // …then the role…
         let part = clean.parts[0].id;
