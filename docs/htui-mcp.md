@@ -149,7 +149,8 @@ it out too. The
 dropped, at most 280 characters), not scrubbed. It looks nothing else up. A search that cannot
 answer (Qdrant down or refusing the key, an index written by another embedding model, the model
 failing to load) answers `knowledge search unavailable: <cause>`. A project that was never indexed
-answers no hits, and the search creates nothing in Qdrant.
+answers no hits, and the search creates nothing in Qdrant. Notes and run transcripts are indexed
+for people's searches but not returned by `search_concepts` yet.
 
 **`command_run`**: see [below](#command_run-and-the-command-queue); **`command_output_read`**:
 [Command logs](#command-logs-command_output_read); **`command_start`**, **`command_wait`** and

@@ -99,7 +99,7 @@ checkable is the one everybody actually builds with. Keep all three in step when
 | `--default-keys` | Ignore `keys.toml` for this run and use the default keys. |
 | `--print-keys` | Print every key binding in force as a commented `keys.toml` and exit. With an invalid file, print its errors and exit with status 2. |
 | `--index-items` | Update the search index from the database, then exit. See [Search](#search). |
-| `--search-items <QUERY>` | Search items, their documents and requirements, print the results and exit. Exits 3 when the database or the search index cannot be reached, 2 on a refusal (for example no index address or connection string saved) and 1 on any other failure. |
+| `--search-items <QUERY>` | Search items, their documents, notes and run transcripts, and requirements, print the results and exit. Exits 3 when the database or the search index cannot be reached, 2 on a refusal (for example no index address or connection string saved) and 1 on any other failure. |
 | `--project <SLUG>` | With `--index-items` or `--search-items`: only this project. `status` and `waiting` take their own `--project`, after the subcommand. |
 | `--decisions` | With `--search-items`: only decisions, meaning items closed as done, concluded or rejected, and their documents. |
 | `--limit <N>` | With `--search-items`: how many results to print, from 1 to 1000 (default 10). |
@@ -567,7 +567,8 @@ such as a subscription's usage window. It updates as you chat.
 
 ## Search
 
-`htui` can search your items, their documents and your requirements by meaning and by exact words.
+`htui` can search your items, their documents, their notes, their runs' transcripts and your
+requirements by meaning and by exact words.
 This is optional and needs a [Qdrant](https://qdrant.tech/) server, which `docker compose up -d`
 also starts.
 
@@ -592,9 +593,14 @@ also starts.
    htui --search-items "database choice" --decisions --project my-project --limit 5
    ```
 
-Each result says what matched: an item, one of its documents, or a requirement. A closed item also
-shows how it closed, for example `item (rejected)`, and a withdrawn requirement shows
-`requirement (withdrawn)`.
+Each result says what matched: an item, one of its documents, a requirement, a note or a run
+transcript. A closed item also shows how it closed, for example `item (rejected)`, and a withdrawn
+requirement shows `requirement (withdrawn)`. A note says who wrote it, `note (person)` or
+`note (agent)`. A transcript result is a prompt, a follow-up, the agent's text or its plan, with the
+step's phase, for example `agent text (implement)` or `prompt (plan)`; only these are indexed, not
+tool calls, tool output or edits, and only from item runs, never from a free chat. In the app,
+`Ctrl+f` searches the same index, and `Enter` on a result opens its item, or for a transcript the
+item's Runs sub-tab at that step, where `Enter` replays it.
 
 Run `--index-items` again to pick up changes. When an upgrade changes what the index stores for
 each point, htui drops its collection (`htui_concepts_v2`) on first use and the next

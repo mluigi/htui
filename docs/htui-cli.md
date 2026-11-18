@@ -305,6 +305,9 @@ off by the difference; an age that would be negative is reported as `0`.
       "document_kind": null,
       "resolution": null,
       "requirement_state": null,
+      "by": null,
+      "phase": null,
+      "event_kind": null,
       "score": 0.731,
       "snippet": "a decision is a closed item"
     },
@@ -314,8 +317,35 @@ off by the difference; an age that would be negative is reported as `0`.
       "document_kind": "prd",
       "resolution": "done",
       "requirement_state": null,
+      "by": null,
+      "phase": null,
+      "event_kind": null,
       "score": 0.5,
       "snippet": "the concepts index"
+    },
+    {
+      "key": "MOD-34",
+      "place": "note",
+      "document_kind": null,
+      "resolution": null,
+      "requirement_state": null,
+      "by": "person",
+      "phase": null,
+      "event_kind": null,
+      "score": 0.42,
+      "snippet": "closed items keep their notes"
+    },
+    {
+      "key": "ANA-11",
+      "place": "transcript",
+      "document_kind": null,
+      "resolution": null,
+      "requirement_state": null,
+      "by": "agent",
+      "phase": "implement",
+      "event_kind": "assistant_text",
+      "score": 0.4,
+      "snippet": "Closed items stay searchable as decisions."
     }
   ]
 }
@@ -340,10 +370,13 @@ off by the difference; an age that would be negative is reported as `0`.
 | `decisions` | boolean | Whether `--decisions` was given. |
 | `hits` | array | Present for `online` and `empty` only. The best hits first. |
 | `hits[].key` | string | The item's or requirement's key, or the owning project's slug on a project or workspace document (`@platform` for the `platform` workspace's own). |
-| `hits[].place` | string | What matched: `"item"`, `"document"` (one of the item's documents, or a project's or a workspace's own document) or `"requirement"`. |
+| `hits[].place` | string | What matched: `"item"`, `"document"` (one of the item's documents, or a project's or a workspace's own document), `"requirement"`, `"note"` (one of the item's notes) or `"transcript"` (a prompt, follow-up, agent text or plan of one of the item's runs). |
 | `hits[].document_kind` | string or `null` | The document's kind, such as `prd`, on a document hit; otherwise `null`. |
 | `hits[].resolution` | string or `null` | How the item closed (`done`, `concluded`, `rejected`, `withdrawn`, `superseded`, `duplicate`), on an item or document hit of a closed item; otherwise `null`. |
 | `hits[].requirement_state` | string or `null` | `active` or `withdrawn`, on a requirement hit; otherwise `null`. |
+| `hits[].by` | string or `null` | Who wrote it: on a note hit, `person` or `agent` (the note came through an agent step); on a transcript hit, the event's role, `user`, `agent` or `htui`; otherwise `null`. |
+| `hits[].phase` | string or `null` | The run step's phase, such as `implement`, on a transcript hit; otherwise `null`. |
+| `hits[].event_kind` | string or `null` | `prompt`, `follow_up`, `assistant_text` or `plan`, on a transcript hit; otherwise `null`. |
 | `hits[].score` | number | The fused rank score. Compare scores within one search only. |
 | `hits[].snippet` | string | The start of the indexed text, whitespace folded and control characters removed. |
 | `error` | object | Present for `offline`, `refused` and `error` only: `code` and `message`, as in [Failure documents](#failure-documents). |
