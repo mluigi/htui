@@ -33,16 +33,17 @@ use htui_agent::record::{
     drive,
 };
 use htui_core::model::{
-    AgentId, BatchId, BoundSkill, BoxId, BoxProfile, BranchFacts, Claim, CommandRunId,
-    CommandRunStatus, Document, DocumentId, EdgeKind, EventKind, FOLLOW_UP_RUN_CANCELLED,
-    FOLLOW_UP_SESSION_ENDED, Gate, GateOutcome, GraphSnapshot, IfPredicate, Integration, Isolation,
-    Item, ItemId, ItemKindId, LandOutcome, NewCommandRun, NewNote, NewRun, NewRunPlan, NewRunStep,
-    NodeRole, NoteId, PlanAdmission, PlanScope, PlanStatus, PlanToAdmit, Project, ProjectId,
-    ProjectSettings, PromptScope, RelaySessionId, Repo, RepoId, Resolution, ResolveScope, Run,
-    RunId, RunPlanId, RunStatus, RunStep, RunStepCommit, RunStepTree, RunSummary, SessionEvent,
-    SnapshotCandidate, SnapshotEdge, SnapshotPersona, SnapshotPhase, SnapshotTemplate, Status,
-    StepFiles, StepId, StepOpening, StepOutcome, StepRole, StepStatus, TIMESTAMPTZ_DIGITS,
-    Transport, UserId, VerifyOutcome, WorkspaceId, min_budget_micros, missing_tags_failure,
+    AcceptedReconfirm, AgentId, BatchId, BoundSkill, BoxId, BoxProfile, BranchFacts, Claim,
+    CloseOutAccept, CommandRunId, CommandRunStatus, Document, DocumentId, EdgeKind, EventKind,
+    FOLLOW_UP_RUN_CANCELLED, FOLLOW_UP_SESSION_ENDED, Gate, GateOutcome, GraphSnapshot,
+    IfPredicate, Integration, Isolation, Item, ItemId, ItemKindId, LandOutcome, NewCommandRun,
+    NewNote, NewRun, NewRunPlan, NewRunStep, NodeRole, NoteId, PlanAdmission, PlanScope,
+    PlanStatus, PlanToAdmit, Project, ProjectId, ProjectSettings, PromptScope, RelaySessionId,
+    Repo, RepoId, Resolution, ResolveScope, Run, RunId, RunPlanId, RunStatus, RunStep,
+    RunStepCommit, RunStepTree, RunSummary, SessionEvent, SnapshotCandidate, SnapshotEdge,
+    SnapshotPersona, SnapshotPhase, SnapshotTemplate, Status, StepFiles, StepId, StepOpening,
+    StepOutcome, StepRole, StepStatus, TIMESTAMPTZ_DIGITS, Transport, UserId, VerifyOutcome,
+    WorkspaceId, min_budget_micros, missing_tags_failure,
 };
 use htui_core::prompt::excerpt::{
     BUILTIN_ID, ExcerptAudit, ExcerptSet, RepoPath, RepoRoot, RootSource,
@@ -1393,7 +1394,8 @@ where
                 item,
                 resolution,
                 names,
-            } => Box::pin(self.close_out(item, resolution, names.as_deref())).await,
+                reconfirm,
+            } => Box::pin(self.close_out(item, resolution, names.as_deref(), reconfirm)).await,
             // MOD-132 M2 P10: the request alone. The driving box collects, under the run's lease
             // (`collect_run`): the worker at once when it drives the run, else at its poll.
             Command::Collect { run, consents } => {
@@ -3182,11 +3184,13 @@ where
     ///
     /// The reads [`Self::close_out_preview`] counts over, the guard
     /// ([`crate::command::close_out_enabled`]), then one `summary` document built by
-    /// [`closeout::summary`] and written by `WorkerStore::close_out` with the item's move to
-    /// `closed` as `resolution`, in one transaction. No run lease is involved: the store re-checks
-    /// a live run, the item's status and `Resolution::closes_from` inside that transaction, so a
-    /// run started since is refused there with nothing written. The commit rows already exist, so
-    /// none are passed. The guard admits an open or blocked item; `default_for` reads the latest
+    /// [`closeout::summary`] and written by `WorkerStore::close_out_accepted` with the item's move
+    /// to `closed` as `resolution`, in one transaction that also re-stamps each citation in
+    /// `reconfirm` at the version the person saw (MOD-135 M2 D2). No run lease is involved: the
+    /// store re-checks a live run, the item's status, `Resolution::closes_from`, the landed work
+    /// and each accepted citation inside that transaction (its S8 guard order), so a run started
+    /// since, a landing moved since or a requirement amended since (`reconfirm_saw_another_version`)
+    /// is refused there with nothing written. The commit rows already exist, so none are passed. The guard admits an open or blocked item; `default_for` reads the latest
     /// graph run (MOD-144); `resolution` is the one the Runs pane's picker sent.
     ///
     /// MOD-150 M2 D7: `names`, the key the person typed (`slug:KEY` accepted), is resolved in the
@@ -3203,6 +3207,7 @@ where
         item: ItemId,
         resolution: Resolution,
         names: Option<&str>,
+        reconfirm: Vec<AcceptedReconfirm>,
     ) -> Result<CommandOutcome, EngineError> {
         let reads = self.close_out_reads(item).await?;
         let (_, finished) = crate::command::close_out_enabled(&reads.item, &reads.runs)?;
@@ -3267,10 +3272,15 @@ where
             self.now(),
             &integrations,
         );
+        let accept = CloseOutAccept {
+            resolution,
+            names,
+            reconfirm,
+        };
         let written = self
             .parts
             .store
-            .close_out(item, resolution, names, summary, &[])
+            .close_out_accepted(item, &accept, summary, &[])
             .await?;
         Ok(CommandOutcome::ClosedOut {
             item,
@@ -4074,21 +4084,22 @@ where
 
     /// MOD-4 plan D167's first confirmation, read-only: [`crate::command::close_out_enabled`],
     /// then [`closeout::preview`] over exactly the rows `CloseOut` would write the summary from,
-    /// carrying the resolution the guard answers, which the Runs pane's picker starts on (MOD-38
-    /// plan D6, MOD-39 plan P13), and the item's standing `duplicates` and `supersedes` links read
-    /// from its one-hop link graph (MOD-150 M2 D7).
+    /// the item's standing `duplicates` and `supersedes` links read from its one-hop link graph
+    /// (MOD-150 M2 D7), and its close-out checklist (MOD-135 M2 D1), whose landed-aware proposal
+    /// the Runs pane's picker starts on (MOD-38 plan D6, MOD-39 plan P13). The guard decides
+    /// refusals only: its resolution is not read.
     ///
     /// # Errors
     /// [`EngineError::RunStatus`] or [`EngineError::NotClosable`], and the store's own.
     pub async fn close_out_preview(&self, item: ItemId) -> Result<closeout::Preview, EngineError> {
         let reads = self.close_out_reads(item).await?;
-        let (resolution, finished) = crate::command::close_out_enabled(&reads.item, &reads.runs)?;
+        crate::command::close_out_enabled(&reads.item, &reads.runs)?;
         let heads = self.parts.store.documents(item).await?;
         let links = self.parts.store.links(item, 1).await?;
+        let checklist = self.parts.store.close_out_checklist(item).await?;
         Ok(closeout::preview(
             &reads.item,
-            resolution,
-            finished,
+            checklist,
             &reads.summaries,
             &reads.commits,
             &heads,
@@ -23374,6 +23385,7 @@ mod tests {
                 item: ids::HTUI_ANA_2,
                 resolution: Resolution::Duplicate,
                 names: Some("FEAT-1".to_owned()),
+                reconfirm: Vec::new(),
             })
             .await
             .expect("`FEAT-1` is an item of `htui`");
@@ -23402,6 +23414,7 @@ mod tests {
                 item: ids::HTUI_ANA_2,
                 resolution: Resolution::Superseded,
                 names: Some("agy:FIX-1".to_owned()),
+                reconfirm: Vec::new(),
             })
             .await
             .expect("`agy` shares the `platform` workspace with `htui`");
@@ -23423,6 +23436,7 @@ mod tests {
                     item: ids::HTUI_ANA_2,
                     resolution: Resolution::Duplicate,
                     names: Some(key.to_owned()),
+                    reconfirm: Vec::new(),
                 })
                 .await
                 .expect_err("no item holds the key");
@@ -23468,6 +23482,7 @@ mod tests {
                     item: ids::HTUI_ANA_2,
                     resolution: Resolution::Withdrawn,
                     names: Some(key.to_owned()),
+                    reconfirm: Vec::new(),
                 })
                 .await
                 .expect_err("`withdrawn` names no item");
@@ -23489,6 +23504,7 @@ mod tests {
                 item: ids::HTUI_ANA_2,
                 resolution: Resolution::Done,
                 names: Some("FEAT-99".to_owned()),
+                reconfirm: Vec::new(),
             })
             .await
             .expect_err("an open item does not close as `done`");
@@ -23508,15 +23524,11 @@ mod tests {
         assert_eq!((row.status, row.resolution), (Status::Open, None));
     }
 
-    /// MOD-135 M1 S4: the engine's pre-check for a name on a linkless resolution asks the
-    /// close-out law's landed-work question before the name's, as the store orders them: a done
-    /// run whose record is still `pending` answers `close_out_needs_landed_work`, not
-    /// `close_out_names_no_link`, and nothing is written.
-    #[tokio::test]
-    async fn close_out_refuses_unlanded_work_before_a_name() {
+    /// MOD-135 M1 S4: `FEAT-3` freed and walked `done` over its primary `push` repo, whose landing
+    /// failed: the run's one record stays `pending`. Answers the run and the repo.
+    async fn unlanded_feat_3(harness: &Harness) -> (htui_core::model::RunId, RepoId) {
         use htui_core::model::{IntegrateMode, IntegrationState, RepoPatch};
 
-        let harness = Harness::new().await;
         harness.free_feat_3().await;
         harness
             .repoint(ids::HTUI_FEAT_3, |phase| phase.gate = Gate::Never)
@@ -23583,12 +23595,26 @@ mod tests {
                 .collect::<Vec<_>>(),
             [IntegrationState::Pending]
         );
+        (run, repo)
+    }
+
+    /// MOD-135 M1 S4: the engine's pre-check for a name on a linkless resolution asks the
+    /// close-out law's landed-work question before the name's, as the store orders them: a done
+    /// run whose record is still `pending` answers `close_out_needs_landed_work`, not
+    /// `close_out_names_no_link`, and nothing is written.
+    #[tokio::test]
+    async fn close_out_refuses_unlanded_work_before_a_name() {
+        use htui_core::model::IntegrationState;
+
+        let harness = Harness::new().await;
+        let (run, repo) = unlanded_feat_3(&harness).await;
 
         let refused = harness
             .dispatch(Command::CloseOut {
                 item: ids::HTUI_FEAT_3,
                 resolution: Resolution::Done,
                 names: Some("FEAT-99".to_owned()),
+                reconfirm: Vec::new(),
             })
             .await
             .expect_err("unlanded work does not close as `done`");
@@ -23622,6 +23648,196 @@ mod tests {
                 .all(|head| head.kind != "summary"),
             "no summary is written"
         );
+    }
+
+    /// `HTUI_ANA_1`'s fixture citation of `R-ENT-1`, suspect since `ANA-2` amended it.
+    async fn ana_1_ent_1(harness: &Harness) -> htui_core::model::ItemCitation {
+        harness
+            .orch
+            .store
+            .item_requirements(ids::HTUI_ANA_1)
+            .await
+            .expect("MemStore never fails a read")
+            .into_iter()
+            .find(|citation| citation.requirement.id == ids::REQ_ENT_1)
+            .expect("`ANA-1` cites `R-ENT-1`")
+    }
+
+    /// `HTUI_ANA_1`'s `summary` documents.
+    async fn summaries_of_ana_1(harness: &Harness) -> usize {
+        harness
+            .orch
+            .store
+            .documents(ids::HTUI_ANA_1)
+            .await
+            .expect("MemStore never fails a read")
+            .iter()
+            .filter(|head| head.kind == "summary")
+            .count()
+    }
+
+    /// `CloseOut` of `HTUI_ANA_1` at its checklist's proposal, re-confirming `reconfirm`.
+    async fn close_ana_1(
+        harness: &Harness,
+        reconfirm: Vec<htui_core::model::AcceptedReconfirm>,
+    ) -> Result<CommandOutcome, EngineError> {
+        let checklist = harness
+            .orch
+            .store
+            .close_out_checklist(ids::HTUI_ANA_1)
+            .await
+            .expect("MemStore never fails a read");
+        harness
+            .dispatch(Command::CloseOut {
+                item: ids::HTUI_ANA_1,
+                resolution: checklist.proposed,
+                names: None,
+                reconfirm,
+            })
+            .await
+    }
+
+    /// MOD-135 M2 D1: the preview carries the store's checklist whole, the fixture's suspect
+    /// `R-ENT-1` citation among it, and starts on its proposal.
+    #[tokio::test]
+    async fn close_out_preview_carries_the_checklist() {
+        let harness = Harness::new().await;
+        harness_engine!(harness.orch, engine);
+        let preview = engine
+            .close_out_preview(ids::HTUI_ANA_1)
+            .await
+            .expect("an open item with no live run");
+        let checklist = harness
+            .orch
+            .store
+            .close_out_checklist(ids::HTUI_ANA_1)
+            .await
+            .expect("MemStore never fails a read");
+        assert_eq!(preview.checklist, checklist);
+        assert_eq!(
+            checklist
+                .suspect
+                .iter()
+                .map(|citation| citation.requirement.id)
+                .collect::<Vec<_>>(),
+            [ids::REQ_ENT_1]
+        );
+        assert_eq!(
+            (preview.resolution, preview.finished),
+            (checklist.proposed, checklist.finished)
+        );
+    }
+
+    /// MOD-135 M2 D1: over a done run whose record is still `pending`, the preview proposes
+    /// `withdrawn` and offers neither success resolution.
+    #[tokio::test]
+    async fn close_out_preview_proposes_withdrawn_over_unlanded_work() {
+        let harness = Harness::new().await;
+        unlanded_feat_3(&harness).await;
+        harness_engine!(harness.orch, engine);
+        let preview = engine
+            .close_out_preview(ids::HTUI_FEAT_3)
+            .await
+            .expect("a done item with no live run");
+        assert_eq!(
+            (preview.resolution, preview.finished),
+            (Resolution::Withdrawn, true)
+        );
+        assert!(
+            !preview.checklist.closable.contains(&Resolution::Done)
+                && !preview.checklist.closable.contains(&Resolution::Concluded),
+            "{:?}",
+            preview.checklist.closable
+        );
+    }
+
+    /// MOD-135 M2 D2: `CloseOut`'s `reconfirm` re-stamps each accepted citation at the version
+    /// shown, in the close-out's transaction.
+    #[tokio::test]
+    async fn close_out_reconfirms_the_accepted_citations() {
+        let harness = Harness::new().await;
+        let ent_1 = ana_1_ent_1(&harness).await;
+        assert!(ent_1.suspect, "the fixture's suspect citation");
+        let outcome = close_ana_1(
+            &harness,
+            vec![htui_core::model::AcceptedReconfirm {
+                requirement: ids::REQ_ENT_1,
+                kind: htui_core::model::CitationKind::Addresses,
+                version: ent_1.requirement.version,
+            }],
+        )
+        .await
+        .expect("the citation is at the version shown");
+        assert!(
+            matches!(outcome, CommandOutcome::ClosedOut { item, .. } if item == ids::HTUI_ANA_1),
+            "{outcome:?}"
+        );
+        assert_eq!(
+            harness.orch.item(ids::HTUI_ANA_1).await.status,
+            Status::Closed
+        );
+        let after = ana_1_ent_1(&harness).await;
+        assert_eq!(
+            (after.suspect, after.requirement_version),
+            (false, ent_1.requirement.version)
+        );
+    }
+
+    /// MOD-135 M2 D2: nothing re-confirmed leaves the citation suspect; the item still closes.
+    #[tokio::test]
+    async fn close_out_without_reconfirm_leaves_citations_suspect() {
+        let harness = Harness::new().await;
+        let ent_1 = ana_1_ent_1(&harness).await;
+        close_ana_1(&harness, Vec::new())
+            .await
+            .expect("re-confirming is never required");
+        assert_eq!(
+            harness.orch.item(ids::HTUI_ANA_1).await.status,
+            Status::Closed
+        );
+        assert_eq!(
+            ana_1_ent_1(&harness).await,
+            ent_1,
+            "still suspect, unstamped"
+        );
+    }
+
+    /// MOD-135 M2 D6: a re-confirmation at a version the requirement no longer has is the
+    /// store's `reconfirm_saw_another_version`, and nothing is written.
+    #[tokio::test]
+    async fn close_out_refuses_a_stale_reconfirm_and_writes_nothing() {
+        let harness = Harness::new().await;
+        let ent_1 = ana_1_ent_1(&harness).await;
+        let summaries = summaries_of_ana_1(&harness).await;
+        let now = ent_1.requirement.version;
+        let refused = close_ana_1(
+            &harness,
+            vec![htui_core::model::AcceptedReconfirm {
+                requirement: ids::REQ_ENT_1,
+                kind: htui_core::model::CitationKind::Addresses,
+                version: now - 1,
+            }],
+        )
+        .await
+        .expect_err("the requirement moved on");
+        let expected = htui_core::store::traits::reconfirm_saw_another_version(
+            &ent_1.requirement.key,
+            htui_core::model::CitationKind::Addresses,
+            now - 1,
+            now,
+        );
+        assert!(
+            matches!(
+                &refused,
+                EngineError::Store(htui_core::store::StoreError::Constraint(why))
+                    if *why == expected
+            ),
+            "{refused}"
+        );
+        let row = harness.orch.item(ids::HTUI_ANA_1).await;
+        assert_eq!((row.status, row.resolution), (Status::Open, None));
+        assert_eq!(summaries_of_ana_1(&harness).await, summaries, "no summary");
+        assert_eq!(ana_1_ent_1(&harness).await, ent_1, "the citation unchanged");
     }
 
     // -- MOD-7 milestone 4: excerpts reach a phase prompt (D107-D109, D125, D133) ---------------

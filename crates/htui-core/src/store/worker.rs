@@ -12,16 +12,18 @@
 //! [`WriteStore`] method of the same name by path (UFCS): this module defines the new traits, so
 //! both families are in scope here and a method-call body would be ambiguous.
 //!
-//! `WorkerStore` is 102 methods, in the sections its declaration marks: 18 [`ReadStore`] reads
+//! `WorkerStore` is 107 methods, in the sections its declaration marks: 19 [`ReadStore`] reads
 //! (MOD-163 D12 adds `memory_entries`, MOD-139 M1 `run_plans`, MOD-150 M2 `links`, MOD-166 M1
-//! `item_requirements`); 8 [`WriteStore`] reads (MOD-166 M1 adds `requirement_versions`); 46
-//! run, step and lease methods, four of them reads (`pending_resumes`, `pending_collects`,
-//! `integrations`, `run_collects`; MOD-139 M1 adds `insert_run_plan`, MOD-139 M2 `admit_plan`
-//! and `abandon_plans`); `write_document`; MOD-42's 4 command methods (`pending_stops` among
-//! them); MOD-11's 11 agent writes and lookups (`item_by_key`, `lease_holds`; MOD-164 adds
-//! `write_run_memory`, MOD-166 M1 `flag_memory_suspect` and `auto_retire_memory`); 10 beside
-//! the command queue (plan D14: its 7 methods, MOD-12 M2's `run_batch_spend`, MOD-130 M2's
-//! `scope_project` and `target_binding`); and MOD-127 M3's 4 toolbox creates. History:
+//! `item_requirements`, MOD-135 M2 `close_out_checklist`); 8 [`WriteStore`] reads (MOD-166 M1
+//! adds `requirement_versions`); 47 run, step and lease methods, five of them reads
+//! (`pending_resumes`, `pending_collects`, `integrations`, `run_collects`, `box_target`; MOD-139
+//! M1 adds `insert_run_plan`, MOD-139 M2 `admit_plan` and `abandon_plans`; MOD-135 M2 replaces
+//! `close_out` with `close_out_accepted`); `write_document`; MOD-42's 4 command methods
+//! (`pending_stops` among them); MOD-11's 11 agent writes and lookups (`item_by_key`,
+//! `lease_holds`; MOD-164 adds `write_run_memory`, MOD-166 M1 `flag_memory_suspect` and
+//! `auto_retire_memory`); 13 beside the command queue (plan D14: its 7 methods, MOD-12 M2's
+//! `run_batch_spend`, MOD-130 M2's `scope_project` and `target_binding`, MOD-43 M1's `box_row`,
+//! `local_target` and `repo_paths`); and MOD-127 M3's 4 toolbox creates. History:
 //! MOD-125 M1 adds `workspace_stop` and `stop_run`, MOD-125 M2 the read
 //! `pending_stops`; MOD-144 R1 adds the write
 //! `block_if_idle`; MOD-125 M3 the read `pending_resumes` and the writes `resume_run`,
@@ -44,7 +46,6 @@ use chrono::{DateTime, TimeDelta, Utc};
 use serde_json::Value;
 use uuid::Uuid;
 
-use crate::model::CloseOutAccept;
 use crate::model::StoredCommandLog;
 use crate::model::link::{
     DocumentLink, ItemLink, LinkGraph, ProposeDocumentLink, ProposeLink, WithdrawDocumentLink,
@@ -59,12 +60,13 @@ use crate::model::{
     NewRunStep, Note, OpenPermission, PendingStop, PermissionChoice, PermissionId,
     PermissionStatus, PhaseAgent, PhaseId, PlanAdmission, Project, ProjectId, PromptScope,
     PromptTemplate, QueueBatch, QueueEntry, QueuedFollowUp, RelaySessionId, Repo, RepoBoxPath,
-    RepoId, Resolution, ResolveScope, ResolvedGraph, ResolvedInput, Run, RunCommand, RunCommandId,
+    RepoId, ResolveScope, ResolvedGraph, ResolvedInput, Run, RunCommand, RunCommandId,
     RunCommandStatus, RunId, RunMemoryWrite, RunPlan, RunStatus, RunStep, RunStepCommit,
     RunStepTree, RunSummary, Scope, SessionEvent, SettleOutcome, Status, StepGraphId,
     StepGraphPhase, StepId, StepOpening, StepOutcome, StepPermission, StepStatus, UpstreamEntry,
     UserId, WorkspaceId, WorkspaceStop, WorkspaceSummary,
 };
+use crate::model::{CloseOutAccept, CloseOutChecklist};
 use crate::model::{CollectConsent, CollectSettle, NewRunCollect, RequestCollect, RunCollect};
 use crate::model::{
     EnvPreset, McpServer, NewCommand, NewEnvPreset, NewMcpServer, NewSkill, Skill, SkillVersion,
@@ -172,7 +174,7 @@ pub trait RelayStore: Send + Sync {
 /// `set_skill_binding`, `update_item`) are deliberately absent: it has no production caller and
 /// keeps its [`WriteStore`] bound.
 pub trait WorkerStore: RecorderStore + RelayStore {
-    // -- 18 ReadStore reads
+    // -- 19 ReadStore reads
     /// [`ReadStore::item`].
     fn item(&self, id: ItemId) -> impl Future<Output = Result<Option<Item>>> + Send;
     /// [`ReadStore::documents`].
@@ -237,6 +239,12 @@ pub trait WorkerStore: RecorderStore + RelayStore {
         &self,
         item: ItemId,
     ) -> impl Future<Output = Result<Vec<ItemCitation>>> + Send;
+    /// [`ReadStore::close_out_checklist`]: MOD-135 M2's close-out preview reads the checklist
+    /// (D1).
+    fn close_out_checklist(
+        &self,
+        item: ItemId,
+    ) -> impl Future<Output = Result<CloseOutChecklist>> + Send;
 
     // -- 8 WriteStore reads
     /// [`WriteStore::repos`].
@@ -535,16 +543,7 @@ pub trait WorkerStore: RecorderStore + RelayStore {
         outcome: &CollectSettle,
         at: DateTime<Utc>,
     ) -> impl Future<Output = Result<bool>> + Send;
-    /// [`WriteStore::close_out`].
-    fn close_out(
-        &self,
-        item: ItemId,
-        resolution: Resolution,
-        names: Option<ItemId>,
-        summary: NewDocument,
-        commits: &[RunStepCommit],
-    ) -> impl Future<Output = Result<Document>> + Send;
-    /// [`WriteStore::close_out_accepted`].
+    /// [`WriteStore::close_out_accepted`]: the engine's close-out (MOD-135 M2 D2).
     fn close_out_accepted(
         &self,
         item: ItemId,
@@ -1046,6 +1045,9 @@ impl WorkerStore for MemStore {
     async fn item_requirements(&self, item: ItemId) -> Result<Vec<ItemCitation>> {
         ReadStore::item_requirements(self, item).await
     }
+    async fn close_out_checklist(&self, item: ItemId) -> Result<CloseOutChecklist> {
+        ReadStore::close_out_checklist(self, item).await
+    }
     async fn repos(&self, project: ProjectId) -> Result<Vec<Repo>> {
         WriteStore::repos(self, project).await
     }
@@ -1314,16 +1316,6 @@ impl WorkerStore for MemStore {
         at: DateTime<Utc>,
     ) -> Result<bool> {
         WriteStore::settle_collect(self, fence, run, repo, outcome, at).await
-    }
-    async fn close_out(
-        &self,
-        item: ItemId,
-        resolution: Resolution,
-        names: Option<ItemId>,
-        summary: NewDocument,
-        commits: &[RunStepCommit],
-    ) -> Result<Document> {
-        WriteStore::close_out(self, item, resolution, names, summary, commits).await
     }
     async fn close_out_accepted(
         &self,

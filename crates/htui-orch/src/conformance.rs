@@ -1981,6 +1981,7 @@ async fn a_stopped_run_holds_its_item<H: CaseHarness>(harness: &H) {
             item: ids::HTUI_FEAT_3,
             resolution: Resolution::Withdrawn,
             names: None,
+            reconfirm: Vec::new(),
         })
         .await
         .expect_err("a live run");
@@ -2048,6 +2049,7 @@ async fn a_rework_run_on_a_finished_item_is_admitted<H: CaseHarness>(harness: &H
             item: ids::HTUI_FEAT_3,
             resolution: Resolution::Done,
             names: None,
+            reconfirm: Vec::new(),
         })
         .await
         .expect("a finished item closes `done`");
@@ -7525,6 +7527,7 @@ async fn close_out_writes_one_summary_and_closes_the_item<H: CaseHarness>(harnes
             item: ids::HTUI_FEAT_3,
             resolution: Resolution::Done,
             names: None,
+            reconfirm: Vec::new(),
         })
         .await
         .expect("a done item with no live run");
@@ -7585,6 +7588,7 @@ async fn close_out_is_refused_while_a_run_is_live<H: CaseHarness>(harness: &H) {
             item: ids::HTUI_FEAT_3,
             resolution: Resolution::Done,
             names: None,
+            reconfirm: Vec::new(),
         })
         .await
         .expect_err("a live run");
@@ -7612,6 +7616,7 @@ async fn close_out_records_the_named_canonical<H: CaseHarness>(harness: &H) {
         item: ids::HTUI_ANA_2,
         resolution: Resolution::Duplicate,
         names: names.map(str::to_owned),
+        reconfirm: Vec::new(),
     };
     let refused = orch
         .dispatch(close(None))

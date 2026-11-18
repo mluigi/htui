@@ -10,7 +10,6 @@
 use std::collections::BTreeMap;
 
 use chrono::{DateTime, TimeDelta, Utc};
-use htui_core::model::CloseOutAccept;
 use htui_core::model::link::{
     DocumentLink, ItemLink, LinkGraph, ProposeDocumentLink, ProposeLink, WithdrawDocumentLink,
     WithdrawLink,
@@ -22,13 +21,13 @@ use htui_core::model::{
     MemoryState, NewCommandRun, NewDocument, NewNote, NewRun, NewRunMemory, NewRunStep, Note,
     OpenPermission, PendingStop, PermissionChoice, PermissionId, PermissionStatus, PhaseAgent,
     PhaseId, Project, ProjectId, PromptScope, PromptTemplate, QueueBatch, QueueEntry,
-    QueuedFollowUp, RelaySessionId, Repo, RepoBoxPath, RepoId, Resolution, ResolveScope,
-    ResolvedGraph, ResolvedInput, Run, RunCommand, RunCommandId, RunCommandStatus, RunId,
-    RunMemoryWrite, RunStatus, RunStep, RunStepCommit, RunStepTree, RunSummary, Scope,
-    SessionEvent, SettleOutcome, Status, StepGraphId, StepGraphPhase, StepId, StepOpening,
-    StepOutcome, StepPermission, StepStatus, UpstreamEntry, UserId, WorkspaceId, WorkspaceStop,
-    WorkspaceSummary,
+    QueuedFollowUp, RelaySessionId, Repo, RepoBoxPath, RepoId, ResolveScope, ResolvedGraph,
+    ResolvedInput, Run, RunCommand, RunCommandId, RunCommandStatus, RunId, RunMemoryWrite,
+    RunStatus, RunStep, RunStepCommit, RunStepTree, RunSummary, Scope, SessionEvent, SettleOutcome,
+    Status, StepGraphId, StepGraphPhase, StepId, StepOpening, StepOutcome, StepPermission,
+    StepStatus, UpstreamEntry, UserId, WorkspaceId, WorkspaceStop, WorkspaceSummary,
 };
+use htui_core::model::{CloseOutAccept, CloseOutChecklist};
 use htui_core::model::{CollectConsent, CollectSettle, NewRunCollect, RequestCollect, RunCollect};
 use htui_core::model::{Integration, LandOutcome, TargetBinding, TargetId};
 use htui_core::model::{ItemCitation, MemoryEntryId, MemoryUpdate, RequirementId, SuspectReason};
@@ -190,6 +189,9 @@ impl htui_core::store::WorkerStore for PgStore {
     }
     async fn item_requirements(&self, item: ItemId) -> Result<Vec<ItemCitation>> {
         ReadStore::item_requirements(self, item).await
+    }
+    async fn close_out_checklist(&self, item: ItemId) -> Result<CloseOutChecklist> {
+        ReadStore::close_out_checklist(self, item).await
     }
     async fn repos(&self, project: ProjectId) -> Result<Vec<Repo>> {
         WriteStore::repos(self, project).await
@@ -467,16 +469,6 @@ impl htui_core::store::WorkerStore for PgStore {
         at: DateTime<Utc>,
     ) -> Result<bool> {
         WriteStore::settle_collect(self, fence, run, repo, outcome, at).await
-    }
-    async fn close_out(
-        &self,
-        item: ItemId,
-        resolution: Resolution,
-        names: Option<ItemId>,
-        summary: NewDocument,
-        commits: &[RunStepCommit],
-    ) -> Result<Document> {
-        WriteStore::close_out(self, item, resolution, names, summary, commits).await
     }
     async fn close_out_accepted(
         &self,
@@ -924,6 +916,9 @@ impl htui_core::store::WorkerStore for Writer {
     async fn item_requirements(&self, item: ItemId) -> Result<Vec<ItemCitation>> {
         ReadStore::item_requirements(self, item).await
     }
+    async fn close_out_checklist(&self, item: ItemId) -> Result<CloseOutChecklist> {
+        ReadStore::close_out_checklist(self, item).await
+    }
     async fn repos(&self, project: ProjectId) -> Result<Vec<Repo>> {
         WriteStore::repos(self, project).await
     }
@@ -1200,16 +1195,6 @@ impl htui_core::store::WorkerStore for Writer {
         at: DateTime<Utc>,
     ) -> Result<bool> {
         WriteStore::settle_collect(self, fence, run, repo, outcome, at).await
-    }
-    async fn close_out(
-        &self,
-        item: ItemId,
-        resolution: Resolution,
-        names: Option<ItemId>,
-        summary: NewDocument,
-        commits: &[RunStepCommit],
-    ) -> Result<Document> {
-        WriteStore::close_out(self, item, resolution, names, summary, commits).await
     }
     async fn close_out_accepted(
         &self,
