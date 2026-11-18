@@ -2249,6 +2249,50 @@ async fn on_feat_3_runs(store: MemStore) -> Harness {
     harness
 }
 
+/// MOD-43 M3 R1a (P-FC 6): `--demo`'s shape. A store worker loop over the demo's own
+/// `MemStore`, as `--demo` starts one, beats the demo box as its `tui` executor before it
+/// serves anything, so `FEAT-3`'s queued `RUN_2` reads as waiting on a seen TUI rather than
+/// `⊗ no worker` over `tui on DESKTOP-HTUI never seen`. The store's clock is fixed, so the age
+/// is too. The harness serves inline and runs no loop, so the loop here is the beat.
+#[tokio::test]
+async fn demo_queued_run_reads_its_own_box_seen() {
+    let store =
+        MemStore::demo().with_clock(Arc::new(htui_core::clock::TestClock::at(demo_at(2, 10))));
+    let (req_tx, req_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (rep_tx, mut rep_rx) = tokio::sync::mpsc::unbounded_channel();
+    let worker = htui::store_worker::spawn(
+        htui_store::Started::detached(Backend::memory(store.clone())),
+        req_rx,
+        rep_tx,
+    );
+    req_tx
+        .send(htui::store_worker::RequestEnvelope {
+            seq: 0,
+            origin: htui::store_worker::Origin::App,
+            request: StoreRequest::StoreState,
+        })
+        .expect("the worker is alive");
+    rep_rx
+        .recv()
+        .await
+        .expect("the worker answers after its first beat");
+    drop(req_tx);
+    worker.await.expect("the worker stops with its channel");
+
+    let mut harness = on_feat_3_runs(store).await;
+    let frame = harness.render();
+    let pane = detail_pane(&frame);
+    assert!(
+        pane.contains("tui on DESKTOP-HTUI seen"),
+        "RUN_2 waits on the demo's own TUI:\n{frame}"
+    );
+    assert!(
+        !pane.contains("no worker") && !pane.contains("never seen"),
+        "the demo does not warn about its own box:\n{frame}"
+    );
+    insta::assert_snapshot!("runs_demo_queued_seen", frame);
+}
+
 /// D14: the step's pending request is drawn under it: the scrubbed summary and the strip.
 #[tokio::test]
 async fn runs_pane_shows_a_pending_permission() {

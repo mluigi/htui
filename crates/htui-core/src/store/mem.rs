@@ -308,9 +308,10 @@ struct State {
     /// The box this process runs on (`box.toml`), for the top bar.
     this_box: Option<BoxId>,
     /// `box.executor_seen_at` (MOD-43 M3 P3): the last beat by the process that is the box's
-    /// executor, set by `MemStore::touch_box` (test-support). Memory never beats in production
-    /// (`Backend::writable()` is `None`), so outside the tests every box reads "never seen".
-    /// Read by [`WriteStore::liveness`].
+    /// executor, set by `MemStore::touch_box`. A Memory-backed store worker (`--demo`) beats
+    /// its own box as `tui` at loop start and every heartbeat period (P-FC 6), so the demo box
+    /// reads seen; any other box reads "never seen" until something touches it. Read by
+    /// [`WriteStore::liveness`].
     executor_seen: BTreeMap<BoxId, DateTime<Utc>>,
     /// `workspace`.
     workspaces: HashMap<WorkspaceId, Workspace>,
@@ -1923,7 +1924,9 @@ impl MemStore {
     /// (a missing `executor` key is `tui`; JSON `null`, a number, a non-object blob or another
     /// case is nobody). `edit_version` and `updated_at` do not move (Postgres's trigger moves
     /// `updated_at`, which nothing keys on). Whether the row exists.
-    #[cfg(feature = "test-support")]
+    ///
+    /// Not a test seam alone (P-FC 6): the store worker's beat calls it on a Memory backend, so
+    /// `--demo` never warns that its own box's executor is missing.
     pub fn touch_box(&self, id: BoxId, role: &Executor) -> bool {
         let now = self.now();
         self.write(|state| {

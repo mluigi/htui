@@ -43,7 +43,7 @@ use htui_core::prompt::SettingKey;
 use htui_core::root_path::{DirListing, RootRefusal, list_dirs};
 use htui_core::secret::{SecretScope, SecretSource};
 use htui_core::store::{
-    ActivityStore as _, CasOutcome, DeleteReach, DeleteTarget, PER_USER_CAP, QueueTarget,
+    ActivityStore as _, CasOutcome, DeleteReach, DeleteTarget, MemStore, PER_USER_CAP, QueueTarget,
     QueueToken, ReadStore, Result as StoreResult, SettingRung, StoreError, WorkerLogStore as _,
     WriteStore,
 };
@@ -3703,7 +3703,9 @@ fn failed_for(request: &StoreRequest, err: &StoreError) -> StoreReply {
 /// - A **box heartbeat** at loop start and every `Started::box_heartbeat`
 ///   ([`connect::BOX_HEARTBEAT`]) after it while the backend is `Online`: `PgStore::touch_box` on
 ///   a spawned task, one at a time, its failure only logged (MOD-40 plan D7). It stamps
-///   `executor_seen_at` too when the TUI is the box's executor (MOD-43 M3 P3).
+///   `executor_seen_at` too when the TUI is the box's executor (MOD-43 M3 P3). A Memory backend
+///   (`--demo`) beats as well, inline, its first beat before the first request is served:
+///   `MemStore::touch_box` on its own box as `tui` (MOD-43 M3 R1a, P-FC 6).
 /// - A **hint listener** ([`hints::listen`]) while the backend is `Online` and
 ///   `Started::hints` is set (MOD-43 M2 P7): started where the refresher is, stopped wherever it
 ///   is. Its hints are throttled to one flush per 250 ms window; a flush tells the Runs pane's
@@ -4013,6 +4015,13 @@ pub(crate) fn spawn_with_concepts(
         let mut box_beat = tokio::time::interval(box_heartbeat);
         box_beat.set_missed_tick_behavior(MissedTickBehavior::Delay);
         let mut beat: Option<tokio::task::JoinHandle<()>> = None;
+        // MOD-43 M3 R1a (P-FC 6): a Memory backend's first beat is here, before the first
+        // request is served, so `--demo`'s first Runs read already finds its own box seen; the
+        // ticker's immediate first tick is spent on it, and the arm below beats every period.
+        if let Backend::Memory(store) = &backend {
+            beat_memory(store).await;
+            box_beat.tick().await;
+        }
         // MOD-147 D1: each workspace's scope row, once a read has named it ([`refresher_projects`]).
         let mut scope_rows: BTreeMap<WorkspaceId, ProjectId> = BTreeMap::new();
 
@@ -4538,9 +4547,12 @@ pub(crate) fn spawn_with_concepts(
                 // D7: only a backend with a server to beat against, and never a second beat
                 // while one is in flight: a touch that waits on a registration's or an editor's
                 // row lock is not joined by another every period. Spawned, so the loop never
-                // waits on the server (`R-NF-3`).
-                _ = box_beat.tick(), if backend.writable().is_some() && beat.is_none() => {
-                    if let Some(pg) = backend.writable().cloned() {
+                // waits on the server (`R-NF-3`). MOD-43 M3 R1a (P-FC 6): a Memory backend
+                // (`--demo`) beats too, inline: its touch is a lock and a map write, no I/O.
+                _ = box_beat.tick(), if beats(&backend) && beat.is_none() => {
+                    if let Backend::Memory(store) = &backend {
+                        beat_memory(store).await;
+                    } else if let Some(pg) = backend.writable().cloned() {
                         beat = Some(tokio::spawn(beat_once(pg)));
                     }
                 }
@@ -4651,6 +4663,28 @@ async fn beat_once(pg: PgStore) {
         Err(err) => {
             tracing::debug!(%err, "the box heartbeat failed; the refresher reports a lost server");
         }
+    }
+}
+
+/// Whether `backend` has a box to beat (MOD-40 plan D7, MOD-43 M3 R1a): a server online, or the
+/// memory store's own box (`--demo`, P-FC 6). An offline mirror has nothing to beat against.
+fn beats(backend: &Backend) -> bool {
+    matches!(backend, Backend::Memory(_)) || backend.writable().is_some()
+}
+
+/// One box heartbeat on a Memory backend (MOD-43 M3 R1a, P-FC 6): `MemStore::touch_box` on the
+/// store's own box as the `tui` executor, by `PgStore::touch_box`'s rule, so `--demo`'s queued
+/// runs read as waiting on a seen TUI rather than "no worker" over "never seen". A store with no
+/// box of its own has nothing to beat; a failure is logged, as [`beat_once`]'s is.
+async fn beat_memory(store: &MemStore) {
+    match store.box_info().await {
+        Ok(Some(info)) => {
+            if !store.touch_box(info.box_id, &Executor::Tui) {
+                tracing::warn!(box_id = %info.box_id, "the box heartbeat found no box row to touch");
+            }
+        }
+        Ok(None) => {}
+        Err(err) => tracing::debug!(%err, "the box heartbeat could not read this box"),
     }
 }
 
@@ -7104,6 +7138,112 @@ mod tests {
         assert_eq!(run.waits_on.box_id, ids::BOX);
         assert!(run.steps.is_empty(), "a queued run has no running step");
         drop(tx);
+        worker.await.expect("the worker stops with its channel");
+    }
+
+    /// `FEAT-3`'s queued `RUN_2` as one `RelayView` read through the loop sees it: its
+    /// executor's stamp and its run label.
+    async fn run_2_seen(
+        tx: &mpsc::UnboundedSender<RequestEnvelope>,
+        rx: &mut mpsc::UnboundedReceiver<ReplyEnvelope>,
+    ) -> (Option<DateTime<Utc>>, Option<htui_core::model::RunLiveness>) {
+        let item = ids::HTUI_FEAT_3;
+        let StoreReply::RelayView { live, .. } =
+            round_trip(tx, rx, StoreRequest::RelayView { item }).await
+        else {
+            panic!("wrong reply variant")
+        };
+        let LiveView::Read(read) = live else {
+            panic!("Memory is a writer, so it reads the evidence: {live:?}")
+        };
+        let run = read
+            .runs
+            .iter()
+            .find(|run| run.run == ids::RUN_2)
+            .expect("RUN_2 is FEAT-3's queued run");
+        (
+            run.waits_on.executor_seen_at,
+            htui_core::model::run_liveness(&read, run),
+        )
+    }
+
+    /// MOD-43 M3 R1a (P-FC 6): a Memory-backed loop (`--demo`) beats its own box as the `tui`
+    /// executor at loop start, before it serves the first request, so the demo's queued `RUN_2`
+    /// reads as waiting on a seen executor, not "no worker" over "tui on … never seen". The demo
+    /// box has no beat of its own until the loop's.
+    #[tokio::test]
+    async fn a_memory_loops_first_beat_shows_the_demo_box_seen() {
+        let at = Utc::now().trunc_subsecs(6) - chrono::TimeDelta::days(1);
+        let store = MemStore::demo().with_clock(Arc::new(htui_core::clock::TestClock::at(at)));
+        let before = WriteStore::liveness(&store, ids::HTUI_FEAT_3)
+            .await
+            .expect("the demo reads its evidence");
+        assert!(
+            before
+                .runs
+                .iter()
+                .all(|run| run.waits_on.executor_seen_at.is_none()),
+            "the demo box is never seen before a loop beats it"
+        );
+
+        let mut started = Started::detached(Backend::memory(store));
+        started.box_heartbeat = std::time::Duration::from_secs(3600);
+        let (req_tx, req_rx) = mpsc::unbounded_channel();
+        let (rep_tx, mut rx) = mpsc::unbounded_channel();
+        let worker = spawn(started, req_rx, rep_tx);
+
+        let (seen, label) = run_2_seen(&req_tx, &mut rx).await;
+        assert_eq!(
+            seen,
+            Some(at),
+            "the first beat stamped the executor on the store's clock"
+        );
+        let Some(htui_core::model::RunLiveness::Waiting { executor, ago, .. }) = label else {
+            panic!("RUN_2 waits on a seen executor, not no worker: {label:?}")
+        };
+        assert_eq!(
+            executor,
+            Executor::Tui,
+            "the demo box's executor is the TUI"
+        );
+        assert_eq!(ago, chrono::TimeDelta::zero());
+        drop(req_tx);
+        worker.await.expect("the worker stops with its channel");
+    }
+
+    /// MOD-43 M3 R1a (P-FC 6): the Memory beat repeats every `Started::box_heartbeat`, as the
+    /// Postgres one does, so a long `--demo` session never lets its own box lapse into "no
+    /// worker". The store's clock moves an hour; the next beat stamps the new "now".
+    #[tokio::test]
+    async fn a_memory_loop_beats_again_every_period() {
+        let at = Utc::now().trunc_subsecs(6) - chrono::TimeDelta::days(1);
+        let clock = Arc::new(htui_core::clock::TestClock::at(at));
+        let store = MemStore::demo().with_clock(clock.clone());
+        let mut started = Started::detached(Backend::memory(store));
+        started.box_heartbeat = std::time::Duration::from_millis(20);
+        let (req_tx, req_rx) = mpsc::unbounded_channel();
+        let (rep_tx, mut rx) = mpsc::unbounded_channel();
+        let worker = spawn(started, req_rx, rep_tx);
+
+        assert_eq!(
+            run_2_seen(&req_tx, &mut rx).await.0,
+            Some(at),
+            "the first beat"
+        );
+        let later = at + chrono::TimeDelta::hours(1);
+        clock.set(later);
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut seen = run_2_seen(&req_tx, &mut rx).await.0;
+        while seen != Some(later) && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            seen = run_2_seen(&req_tx, &mut rx).await.0;
+        }
+        assert_eq!(
+            seen,
+            Some(later),
+            "a later beat stamped the store's new now"
+        );
+        drop(req_tx);
         worker.await.expect("the worker stops with its channel");
     }
 
