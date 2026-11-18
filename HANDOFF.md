@@ -15,6 +15,13 @@
   Also refresh "Parallel runs" below: drop the closed ID and promote what it unblocked.
 - Every item cites the requirement IDs it addresses (`R-NF-4`).
 
+**Current status (2026-11-18):** **MOD-143 is done** (`docs/decisions/mod/mod-143.md`; all three milestones on
+`hr/MOD-143`, to collect): a step graph node may name a child graph, and a run over an umbrella item then starts one
+ordinary child run per open `parent`-link child (normal claim, own close-out, capped by `max_child_runs`), waits in
+the new `waiting` run status without a per-box slot, and resumes slot-checked when every child is terminal: all done
+-> the node is done, a failed child fails it. Depth 1; the `planner` item source waits for MOD-140; the editor shows
+the node read-only (form: MOD-183). Migration `0052_subgraph_nodes`, cache `0015_subgraph_runs`; `CASES` 448. Owed on
+the host: `scripts/hr collect MOD-143`, the merged-tree Postgres gate and a real umbrella-item run.
 **Current status (2026-11-18):** **MOD-112 is done** (`docs/decisions/mod/mod-112.md`; all five milestones on
 `hr/MOD-112`, to collect): agents read past their prompt across their workspace reach (`item_query`, `item_read`,
 `document_read`, `requirement_query`, `requirement_read`, `transcript_read`; writes stay run-scoped; every answer
@@ -152,8 +159,8 @@ MOD-146's and MOD-163's both landed as `0020` and were renumbered `0021` and `00
 MOD-70's were before), so a branch adding a migration renumbers at merge time and repins
 `htui-store/tests/migrations.rs`. MOD-163's `0026_trim_record_v5` became `0027` behind MOD-147's `0026_workspace_scope` at this merge, and MOD-127's `0043_command_env_preset` became `0044` behind MOD-132's `0043_run_collect` (its trim-record comment keeps "written before 0043"), and MOD-132 M3's `0044_run_collect_local_tip` became `0045` behind MOD-127's `0044_command_env_preset`. `0027`'s column
 comment keeps its own bytes ("written before 0026") and `MOD163_M2_COLUMN_COMMENTS` pins them (`8d69db61`); an applied
-migration's SQL is never edited to follow a rename. Items that still owe one include MOD-143
-and MOD-171. Pins: store conformance `CASES` 395 (`htui-core/tests/mem_store.rs`, `htui-store/tests/pg_conformance.rs`), `READ_CASES` 15,
+migration's SQL is never edited to follow a rename. MOD-143 added `0052_subgraph_nodes` (cache
+`0015_subgraph_runs`; renumbers at collect behind anything merged first); MOD-171 still owes one. Pins: store conformance `CASES` 448 on `hr/MOD-143` (`htui-core/tests/mem_store.rs`, `htui-store/tests/pg_conformance.rs`), `READ_CASES` 15,
 `ACTIVITY_CASES` 12 (`htui-core/src/store/conformance.rs`, MOD-122 M3), `INDEXER_LEASE_CASES` 15 (MOD-159; 10 on main until M3 is collected), `INDEX_CHANGES_CASES` 7 (MOD-159 M2), `htui-orch` `CASES` 265
 (`htui-orch/tests/fake_conformance.rs`); Postgres tables 64
 (`htui-store/tests/migrations.rs` `TABLES`).
@@ -171,13 +178,14 @@ items it follows are done.
 
 - MOD-166: opus
 - MOD-135: sonnet
-- MOD-143: opus
 - MOD-44: opus
 - MOD-117: sonnet
 - MOD-118: sonnet
 - MOD-128: sonnet
 - MOD-145: opus
 - MOD-167: opus
+- MOD-162: opus
+- MOD-47: opus
 
 **Wave 2**
 
@@ -1188,6 +1196,7 @@ items it follows are done.
   revision ≥ 1), parts and integrate run; resolve refuses a planner agent (`NotRunnable::PlannerAgent`), a
   part-less divide (`NoParts`) and a non-`parts` plan scope (`PlanScope`) until this item lifts them. Owed here from
   MOD-139: `refuse_admission`'s end-to-end case (its M3 ruling R-2) and per-part personas (refused at admission).
+  MOD-143 (done) stores a subgraph node's `planner` item source and refuses it at resolve until these tools exist.
 - [ ] **MOD-142 - Runs pane for divided and planned runs** (from ANA-33, `docs/ANA-33.md` §7.10, §10). `R-TUI-4`,
   `R-ORCH-11`. `RunSummary` carries the decoded v2 graph and `run_plan` rows; the step list groups planner, parts and
   integrate as a tree with each part's key, agent and state, offline from the mirrored `role`, `parent_step_id` and
@@ -1195,14 +1204,8 @@ items it follows are done.
   appear only on a compete node. Amends MOD-120, whose run graph reads the same graph, plans and stage rows.
   MOD-139 is done (`docs/decisions/mod/mod-139.md`): the rows, `run_plan` and the integrate pre-merge report (an
   item note on the integrate step, not a column) exist; the list view does not need MOD-115.
-- [ ] **MOD-143 - Subgraph nodes: one graph runs several items** (from ANA-33, `docs/ANA-33.md` §7.9, §10). `R-ORCH-1`,
-  `R-ORCH-9`, `R-ORCH-14`. Migration: `run.parent_run_id`, `run.parent_step_id` and `UNIQUE (parent_step_id,
-  item_id)`. The `subgraph` node with a frozen child snapshot and an item source (planner-named existing items, or
-  ANA-35's `parent` children); one ordinary child run per item through the normal claim, capped by `max_child_runs`;
-  done when every child is done, a failed child fails the node; the parent releases its per-box slot while it waits;
-  idempotent recovery; depth 1. MOD-138 is done (`docs/decisions/mod/mod-138.md`). MOD-133 is done
-  (`docs/decisions/mod/mod-133.md`, child integration from ANA-34); MOD-150's `parent` link is done (`docs/decisions/mod/mod-150.md`). ANA-35's status change shipped with MOD-144 (waiting is read from runs);
-  whether a parent run waiting on its children needs a state beyond that is the plan's to check (`docs/ANA-33.md` §7.9).
+  MOD-143 (done) adds child runs (`run.parent_run_id`, `run.parent_step_id`) and the `waiting` status; show a
+  parent run with its child runs as a tree.
 - [ ] **MOD-171 - Per-graph run bounds and the `runtime_changes` override** (from MOD-141's M2 plan,
   `.claude/plans/mod-141-m2-splits-palette-header.plan.md` M-1; ANA-33 §7.6, §7.8, §7.10). `R-ORCH-1`, `R-TUI-8`.
   ANA-33 says a graph may tighten the run bounds, never loosen them, and may override `runtime_changes`. Today
@@ -1233,6 +1236,12 @@ items it follows are done.
   "limits not read yet" (M1's `agents not read yet` has the same shape); the step form's list hints offer remove
   and order on the empty placeholder rows of both lists (candidates and parts), where they always refuse; the
   part form panel does not scroll like the step form's `fitted`. Polish across M1 and M2 alike.
+- [ ] **MOD-183 - Graph editor form for subgraph nodes** (from MOD-143, `docs/decisions/mod/mod-143.md`). `R-TUI-8`,
+  `R-ORCH-1`. MOD-143 stores a `subgraph` node (child graph id and item source on `step_graph_phase`) and the graph
+  editor shows it read-only; a person can only author one through `replace_graph`. Add the node form: a child graph
+  picker limited to the graphs the holder's scope may name (not override graphs, no graph holding a subgraph node),
+  the item source (`children`; `planner` once MOD-140 lands), and the per-graph `max_child_runs` once MOD-171 stores
+  it. Keys through the catalogue (MOD-124's contexts).
 - [ ] **MOD-176 - Worktree resume without reflogs (`labels_between`)** (from MOD-125 M3, `docs/decisions/mod/mod-125.md`).
   `R-ORCH-16`. Resuming a stopped run retakes its worktrees without a reset (`Isolator::reacquire`) and refuses a
   checkout moved while stopped; `labels_between` tells an unmoved `htui/<W>` worktree branch point apart by its
@@ -1333,6 +1342,6 @@ items it follows are done.
 | Area    | Open                                                                                     |
 |---------|-------------------------------------------------------------------------------------------|
 | ANA-N   | 4 (ANA-25 learned weights, ANA-31 agy isolation, ANA-32 warm-start measurement, ANA-41 project workflows) |
-| MOD-N   | 71 (MOD-16 Windows verification, MOD-27 consult-mode spawn_subagent, MOD-75 agent question tool, MOD-44 container env, MOD-131 driven targets, MOD-134 forge adapter and credentials, MOD-135 close-out checklist, MOD-136 coordinator turns, MOD-145 folder repos and repo-less runs, MOD-148 per-type seeds, MOD-151 tool guidance, MOD-153 test results and presets, MOD-154 status requests, MOD-155 pending links and citations, MOD-156 document_patch, MOD-157 attachment tools, MOD-161 related items at draft time, MOD-162 retrieval benchmark, MOD-165 lesson detector, MOD-166 memory freshness, MOD-167 memory in Qdrant, MOD-168 global memory scope, MOD-169 memory measurement, MOD-46 NOTIFY streaming, MOD-47 control plane, MOD-48 config manager, MOD-88 item-graph flow mode, MOD-94 permission answers outside the TUI, MOD-98 summary phase, MOD-99 error-reporting endpoint, MOD-100 retention sweep, MOD-101 step exit code, MOD-102 workspace prompt scope, MOD-103 chat per session, MOD-104 identity bootstrap, MOD-105 claude login and install, MOD-106 primary repo, MOD-107 priority and labels, MOD-108 boxes and repos, MOD-109 settings surfaces, MOD-110 agents and quota, MOD-111 run control, MOD-113 prompt library, MOD-114 TUI notifications/coverage/attachments/editor, MOD-117 workspace components, MOD-118 requirements in Workspaces, MOD-119 Backlog redesign, MOD-120 graphs redesign, MOD-121 Chat groups and htui agent, MOD-123 Settings redesign, MOD-124 Toolbox and workflow editor, MOD-126 light model, MOD-128 bundles, MOD-129 hooks/sub-agents/mods run resources, MOD-140 planner tools and run-time changes, MOD-142 runs pane for divided runs, MOD-143 subgraph nodes, MOD-171 per-graph run bounds, MOD-172 part keys with / or @, MOD-173 new key defaults give way, MOD-174 graph editor polish, MOD-175 Qdrant admin deadline, MOD-176 worktree resume without reflogs, MOD-177 coding-session admission, MOD-178 agent-row deny set, MOD-180 command-backed excerpt provider, MOD-8 import; deferred MOD-36 weighted assignment, MOD-3 diff, MOD-5 tracker, MOD-182 worker-box checkouts) |
+| MOD-N   | 71 (MOD-16 Windows verification, MOD-27 consult-mode spawn_subagent, MOD-75 agent question tool, MOD-44 container env, MOD-131 driven targets, MOD-134 forge adapter and credentials, MOD-135 close-out checklist, MOD-136 coordinator turns, MOD-145 folder repos and repo-less runs, MOD-148 per-type seeds, MOD-151 tool guidance, MOD-153 test results and presets, MOD-154 status requests, MOD-155 pending links and citations, MOD-156 document_patch, MOD-157 attachment tools, MOD-161 related items at draft time, MOD-162 retrieval benchmark, MOD-165 lesson detector, MOD-166 memory freshness, MOD-167 memory in Qdrant, MOD-168 global memory scope, MOD-169 memory measurement, MOD-46 NOTIFY streaming, MOD-47 control plane, MOD-48 config manager, MOD-88 item-graph flow mode, MOD-94 permission answers outside the TUI, MOD-98 summary phase, MOD-99 error-reporting endpoint, MOD-100 retention sweep, MOD-101 step exit code, MOD-102 workspace prompt scope, MOD-103 chat per session, MOD-104 identity bootstrap, MOD-105 claude login and install, MOD-106 primary repo, MOD-107 priority and labels, MOD-108 boxes and repos, MOD-109 settings surfaces, MOD-110 agents and quota, MOD-111 run control, MOD-113 prompt library, MOD-114 TUI notifications/coverage/attachments/editor, MOD-117 workspace components, MOD-118 requirements in Workspaces, MOD-119 Backlog redesign, MOD-120 graphs redesign, MOD-121 Chat groups and htui agent, MOD-123 Settings redesign, MOD-124 Toolbox and workflow editor, MOD-126 light model, MOD-128 bundles, MOD-129 hooks/sub-agents/mods run resources, MOD-140 planner tools and run-time changes, MOD-142 runs pane for divided runs, MOD-171 per-graph run bounds, MOD-172 part keys with / or @, MOD-173 new key defaults give way, MOD-174 graph editor polish, MOD-175 Qdrant admin deadline, MOD-176 worktree resume without reflogs, MOD-177 coding-session admission, MOD-178 agent-row deny set, MOD-180 command-backed excerpt provider, MOD-183 subgraph node form, MOD-8 import; deferred MOD-36 weighted assignment, MOD-3 diff, MOD-5 tracker, MOD-182 worker-box checkouts) |
 | CLEAN-N | 0 |
 | TOOL-N  | 3 (TOOL-12 sandbox settings hardening, TOOL-13 requirement-citation check, TOOL-18 dev Postgres crash) |

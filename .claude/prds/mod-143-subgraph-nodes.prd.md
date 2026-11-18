@@ -63,9 +63,9 @@ twice.**
 ## Delivery Milestones
 | # | Milestone | Outcome | Status | Plan |
 |---|---|---|---|---|
-| 1 | Storage and snapshot | Runs can be linked parent/child, `waiting` exists in both stores and the mirror, and a graph with a subgraph node stores, resolves and freezes (depth and planner-source refusals included) | pending | — |
-| 2 | Engine: create, wait, wake | A run over an umbrella item starts its children, waits without a slot, resumes after them and follows its edges; crash recovery re-creates nothing | pending | — |
-| 3 | Surfaces and docs | `waiting` is labelled in the TUI, the editor shows the node read-only, CONCEPTS/REQUIREMENTS/HANDOFF follow-ups recorded | pending | — |
+| 1 | Storage and snapshot | Runs can be linked parent/child, `waiting` exists in both stores and the mirror, and a graph with a subgraph node stores, resolves and freezes (depth and planner-source refusals included) | complete | `.claude/plans/mod-143-subgraph-nodes.plan.md` |
+| 2 | Engine: create, wait, wake | A run over an umbrella item starts its children, waits without a slot, resumes after them and follows its edges; crash recovery re-creates nothing | complete | `.claude/plans/mod-143-subgraph-nodes.plan.md` |
+| 3 | Surfaces and docs | `waiting` is labelled in the TUI, the editor shows the node read-only, CONCEPTS/REQUIREMENTS/HANDOFF follow-ups recorded | complete | `.claude/plans/mod-143-subgraph-nodes.plan.md` |
 
 ## Open Questions
 - [x] Item source without MOD-140 — children now, planner variant refused (maintainer, 2026-11-18).
@@ -88,4 +88,4 @@ twice.**
 | Crash between child creation and the parent's status move | Medium | Duplicate or orphaned children | `UNIQUE (parent_step_id, item_id)` and re-derive from rows on recovery |
 
 ---
-*Status: DRAFT — requirements only. Implementation planning pending via /plan.*
+*Status: COMPLETE — all milestones built on `hr/MOD-143` (2026-11-18); write-up `docs/decisions/mod/mod-143.md`.*
