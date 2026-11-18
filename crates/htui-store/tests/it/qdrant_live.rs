@@ -1554,3 +1554,81 @@ async fn notes_and_transcripts_round_trip_through_qdrant_and_indexed_of_filters_
     );
     store.drop_collection().await.expect("drop");
 }
+
+/// MOD-112 M3 D10: `Indexer::sync` writes the demo's notes and an item run's events into Qdrant,
+/// and a search finds each by its own words, with what it says about its row; a decisions
+/// search finds neither.
+#[tokio::test]
+async fn a_note_and_a_transcript_event_are_found_after_a_sync() {
+    let Some((_turn, store)) = throwaway().await else {
+        return;
+    };
+    let read = MemStore::demo();
+    let event = htui_core::model::SessionEvent {
+        run_step_id: ids::STEP_PLAN,
+        seq: 8,
+        turn: 0,
+        kind: EventKind::AssistantText,
+        role: EventRole::Agent,
+        tool_call_id: None,
+        payload: serde_json::json!({ "text": "Quokka telemetry reconciled under the lease." }),
+        raw: None,
+        at: chrono::Utc::now(),
+    };
+    read.append_events(htui_core::store::StepFence::Unleased, &[event])
+        .await
+        .expect("append");
+    Indexer::sync(&read, &scope(), &store, &Unguarded)
+        .await
+        .expect("sync");
+
+    let wide = |text: &str| SearchQuery {
+        limit: 20,
+        ..query(text)
+    };
+    let hits = store
+        .search(&wide("Snapshot sizes fixed"))
+        .await
+        .expect("search");
+    assert!(
+        hits.iter().any(|h| h.point_type == PointType::Note
+            && h.owner == Owner::Note(ids::NOTE_2)
+            && h.about
+                == Some(HitAbout::Note {
+                    item: ids::HTUI_FEAT_1,
+                    by_step: None,
+                })),
+        "{hits:?}"
+    );
+    let hits = store
+        .search(&wide("Quokka telemetry"))
+        .await
+        .expect("search");
+    assert!(
+        hits.iter().any(|h| h.point_type == PointType::Transcript
+            && h.owner == Owner::Step(ids::STEP_PLAN)
+            && matches!(
+                &h.about,
+                Some(HitAbout::Transcript { step, seq: 8, .. }) if *step == ids::STEP_PLAN
+            )),
+        "{hits:?}"
+    );
+
+    for text in ["Snapshot sizes fixed", "Quokka telemetry"] {
+        let decisions = SearchQuery {
+            resolutions: vec![
+                Resolution::Done,
+                Resolution::Concluded,
+                Resolution::Rejected,
+            ],
+            ..wide(text)
+        };
+        let hits = store.search(&decisions).await.expect("search");
+        assert!(
+            hits.iter()
+                .all(|h| !matches!(h.owner, Owner::Note(_) | Owner::Step(_))),
+            "{hits:?}"
+        );
+    }
+    store.drop_collection().await.expect("drop");
+}
