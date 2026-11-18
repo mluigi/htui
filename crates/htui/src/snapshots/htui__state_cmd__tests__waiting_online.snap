@@ -105,6 +105,19 @@ expression: pretty(&answer)
       "age_seconds": 72000
     },
     {
+      "reason": "close_out",
+      "item_key": "MOD-12",
+      "project": "htui",
+      "qualified_key": "htui:MOD-12",
+      "item_id": "00000000-0000-0000-0000-000000000109",
+      "run_id": "00000000-0000-0000-0000-000000000209",
+      "step_id": null,
+      "step": null,
+      "text": "finished: close it out",
+      "since": "2026-09-03T02:00:00Z",
+      "age_seconds": 79200
+    },
+    {
       "reason": "interrupted",
       "item_key": "MOD-8",
       "project": "htui",
