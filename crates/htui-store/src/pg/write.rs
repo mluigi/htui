@@ -152,8 +152,8 @@ use htui_core::store::traits::{
     MEMORY_ENTRY_HAS_NO_PIN, MEMORY_ENTRY_NOT_ACTIVE, MEMORY_ENTRY_NOT_SUSPECT,
     MEMORY_ENTRY_TRUSTED, MEMORY_EVIDENCE_OUTSIDE_THE_RUN, MEMORY_NEEDS_A_CAPTURE_STEP,
     MEMORY_NEEDS_A_REVALIDATE_STEP, MEMORY_NOT_AUTO_RETIRABLE, MEMORY_NOT_MODEL_RETIRABLE,
-    MEMORY_PIN_OUTSIDE_THE_PROJECT, MEMORY_PIN_REFUSED, memory_auto_retirable,
-    memory_model_retirable, memory_pin_commit, memory_pin_is_well_formed,
+    MEMORY_PIN_OUTSIDE_THE_PROJECT, MEMORY_PIN_REFUSED, MEMORY_SUPERSEDE_MOVED,
+    memory_auto_retirable, memory_model_retirable, memory_pin_commit, memory_pin_is_well_formed,
     run_memory_carried_stamps, run_memory_held_by_a_person, run_memory_stamps,
 };
 
@@ -1620,14 +1620,16 @@ impl MemoryEdit {
 /// The seam's first three decisions for an amend, a retire or a supersede, on the caller's
 /// transaction: the row is locked `FOR UPDATE`, so nothing moves between them and the write.
 ///
-/// NotFound (no such entry), then divergence (`Ok(Err((head, ancestor)))`: the revision at
-/// `expected_version`; a token that names no revision is `NotFound { entity:
+/// NotFound (no such entry, or with `only_project` `Some`, an entry of another project, as if it
+/// did not exist: MOD-166 M2 review R1a S1), then divergence (`Ok(Err((head, ancestor)))`: the
+/// revision at `expected_version`; a token that names no revision is `NotFound { entity:
 /// "memory_entry_revision" }`, as for `requirement_revision`), then a closed entry
 /// ([`memory_entry_closed`]).
 async fn memory_cas_head(
     conn: &mut PgConnection,
     id: MemoryEntryId,
     expected_version: i32,
+    only_project: Option<ProjectId>,
 ) -> Result<core::result::Result<MemoryEntry, (MemoryEntry, MemoryRevision)>> {
     let Some(head) = sqlx::query_as!(
         MemoryEntryRow,
@@ -1674,7 +1676,8 @@ async fn memory_cas_head(
     .fetch_optional(&mut *conn)
     .await
     .map_err(map_sqlx)?
-    .map(MemoryEntry::from) else {
+    .map(MemoryEntry::from)
+    .filter(|head| only_project.is_none_or(|project| head.project_id == project)) else {
         return Err(StoreError::NotFound {
             entity: "memory_entry",
             id: id.to_string(),
@@ -14427,7 +14430,7 @@ impl WriteStore for PgStore {
         new: NewMemoryEntry,
     ) -> Result<MemorySupersede> {
         let mut tx = self.pool.begin().await.map_err(map_sqlx)?;
-        let head = match memory_cas_head(&mut tx, old, expected_version).await? {
+        let head = match memory_cas_head(&mut tx, old, expected_version, None).await? {
             Ok(head) => head,
             Err((head, ancestor)) => return Ok(MemorySupersede::Diverged { head, ancestor }),
         };
@@ -14479,9 +14482,10 @@ impl WriteStore for PgStore {
     /// before `step_scope`, never as an upgrade after it: two transactions both holding `FOR
     /// SHARE` would deadlock upgrading. `FOR NO KEY UPDATE` leaves the step's `FOR KEY SHARE`
     /// (the foreign keys' lock) free. A holder [`run_memory_held_by_a_person`] answers
-    /// `PersonHolds`; any other is superseded by `apply_memory_edit` before the new entry is
-    /// inserted (`superseded_by`'s FK is deferred to `COMMIT`). Any refusal rolls back, then
-    /// `memory_write_refused` names it.
+    /// `PersonHolds`; with `new.supersedes` set, a holder (locked) that is not that entry at that
+    /// version, or none, is [`MEMORY_SUPERSEDE_MOVED`]; any other is superseded by
+    /// `apply_memory_edit` before the new entry is inserted (`superseded_by`'s FK is deferred to
+    /// `COMMIT`). Any refusal rolls back, then `memory_write_refused` names it.
     async fn write_run_memory(
         &self,
         fence: StepFence,
@@ -14597,7 +14601,8 @@ impl WriteStore for PgStore {
             r#"
             SELECT id             AS "id: MemoryEntryId",
                    source         AS "source: MemorySource",
-                   person_touched
+                   person_touched,
+                   version
               FROM memory_entry
              WHERE project_id = $1 AND state IN ('active','suspect')
                AND lower(btrim(subject)) = lower(btrim($2::text))
@@ -14611,6 +14616,17 @@ impl WriteStore for PgStore {
         .await
         .map_err(map_sqlx)?;
 
+        // MOD-166 M2 D3: an amend supersedes exactly the entry, at exactly the version, it read;
+        // a person's holder still answers `PersonHolds` below, first.
+        if let Some(expected) = new.supersedes {
+            let held = holder.as_ref().is_some_and(|holder| {
+                run_memory_held_by_a_person(holder.source, holder.person_touched)
+            });
+            if !held && holder.as_ref().map(|holder| (holder.id, holder.version)) != Some(expected)
+            {
+                return Err(StoreError::Constraint(MEMORY_SUPERSEDE_MOVED.to_owned()));
+            }
+        }
         let old = match holder {
             Some(holder) if run_memory_held_by_a_person(holder.source, holder.person_touched) => {
                 return Ok(RunMemoryWrite::PersonHolds {
@@ -14767,10 +14783,12 @@ impl WriteStore for PgStore {
     }
 
     /// One transaction (MOD-166 M2 D4): a blank commit refused before anything is read, then
-    /// `step_scope`'s fence (`FOR SHARE` on the step and its run), the revalidate-stage check, the
-    /// entry's project (another project's entry is `NotFound`), then `memory_cas_head`'s three
-    /// decisions, the answer's gate and one statement: the run's lease box on the revision, no
-    /// author, and `person_touched` and `trusted` untouched.
+    /// `step_scope`'s fence (`FOR SHARE` on the step and its run), the revalidate-stage check,
+    /// then `memory_cas_head`'s decisions with the run's project: another project's entry is
+    /// `NotFound` straight after the row is locked, before its version, history or state is
+    /// looked at; then the divergence and the closed entry, the answer's gate and one
+    /// statement: the run's lease box on the revision, no author, and `person_touched` and
+    /// `trusted` untouched.
     async fn revalidate_memory_entry(
         &self,
         fence: StepFence,
@@ -14873,7 +14891,9 @@ async fn revise_memory_entry(
 
 /// [`revise_memory_entry`]'s body on a transaction the caller began (MOD-166 M2: a re-validation
 /// answer takes its fence's locks first). `only_project` `Some` makes an entry of another project
-/// `NotFound`, as if it did not exist, before the compare-and-set reads its history.
+/// `NotFound`, as if it did not exist, straight after the `FOR UPDATE` read and before the
+/// compare-and-set compares its version, reads its history or looks at its state
+/// ([`memory_cas_head`]).
 async fn revise_memory_entry_on(
     pool: &sqlx::PgPool,
     mut tx: sqlx::Transaction<'static, sqlx::Postgres>,
@@ -14883,24 +14903,10 @@ async fn revise_memory_entry_on(
     subject: Option<String>,
     only_project: Option<ProjectId>,
 ) -> Result<MemoryUpdate> {
-    let head = match memory_cas_head(&mut tx, id, expected_version).await? {
+    let head = match memory_cas_head(&mut tx, id, expected_version, only_project).await? {
         Ok(head) => head,
-        Err((head, ancestor)) => {
-            if only_project.is_some_and(|project| head.project_id != project) {
-                return Err(StoreError::NotFound {
-                    entity: "memory_entry",
-                    id: id.to_string(),
-                });
-            }
-            return Ok(MemoryUpdate::Diverged { head, ancestor });
-        }
+        Err((head, ancestor)) => return Ok(MemoryUpdate::Diverged { head, ancestor }),
     };
-    if only_project.is_some_and(|project| head.project_id != project) {
-        return Err(StoreError::NotFound {
-            entity: "memory_entry",
-            id: id.to_string(),
-        });
-    }
     if let Some(code) = edit.refusal(&head) {
         return Err(StoreError::Constraint(code.to_owned()));
     }

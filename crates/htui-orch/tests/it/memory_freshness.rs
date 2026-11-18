@@ -229,6 +229,7 @@ impl World {
                     }),
                     requirements: keys.iter().map(|key| (*key).to_owned()).collect(),
                     carry_stamps: Vec::new(),
+                    supersedes: None,
                 },
             )
             .await

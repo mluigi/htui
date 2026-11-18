@@ -10404,6 +10404,7 @@ async fn seed_entries<O: Orchestrate>(orch: &O, seeds: &[Seed<'_>]) -> Vec<Memor
                         }),
                     requirements: seed.keys.iter().map(|key| (*key).to_owned()).collect(),
                     carry_stamps: Vec::new(),
+                    supersedes: None,
                 },
             )
             .await

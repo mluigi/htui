@@ -144,8 +144,8 @@ use crate::store::traits::{
     MEMORY_ENTRY_HAS_NO_PIN, MEMORY_ENTRY_NOT_ACTIVE, MEMORY_ENTRY_NOT_SUSPECT,
     MEMORY_ENTRY_TRUSTED, MEMORY_EVIDENCE_OUTSIDE_THE_RUN, MEMORY_NEEDS_A_CAPTURE_STEP,
     MEMORY_NEEDS_A_REVALIDATE_STEP, MEMORY_NOT_AUTO_RETIRABLE, MEMORY_NOT_MODEL_RETIRABLE,
-    MEMORY_PIN_OUTSIDE_THE_PROJECT, MEMORY_PIN_REFUSED, memory_auto_retirable,
-    memory_model_retirable, memory_pin_commit, memory_pin_is_well_formed,
+    MEMORY_PIN_OUTSIDE_THE_PROJECT, MEMORY_PIN_REFUSED, MEMORY_SUPERSEDE_MOVED,
+    memory_auto_retirable, memory_model_retirable, memory_pin_commit, memory_pin_is_well_formed,
     run_memory_carried_stamps, run_memory_held_by_a_person, run_memory_stamps,
 };
 use crate::store::traits::{
@@ -11654,8 +11654,9 @@ impl State {
     }
 
     /// [`WriteStore::write_run_memory`] (MOD-164 D4), in Postgres's order: the fence, the capture
-    /// stage, the cap, then the folded subject's live holder. Every refusal is decided before the
-    /// first write; then at most one supersede and one insert, the supersede first.
+    /// stage, the cap, then the folded subject's live holder (a person's first, then an amend's
+    /// compare-and-set, MOD-166 M2 D3). Every refusal is decided before the first write; then at
+    /// most one supersede and one insert, the supersede first.
     fn write_run_memory(
         &mut self,
         fence: StepFence,
@@ -11751,10 +11752,16 @@ impl State {
                 (
                     entry.id,
                     run_memory_held_by_a_person(entry.source, entry.freshness.person_touched),
+                    entry.version,
                 )
             });
-        if let Some((existing, true)) = holder {
+        if let Some((existing, true, _)) = holder {
             return Ok(RunMemoryWrite::PersonHolds { existing });
+        }
+        if new.supersedes.is_some()
+            && new.supersedes != holder.map(|(existing, _, version)| (existing, version))
+        {
+            return Err(StoreError::Constraint(MEMORY_SUPERSEDE_MOVED.to_owned()));
         }
         if self.memory_entries.contains_key(&new.id) {
             return Err(StoreError::Constraint(already_exists(
@@ -11774,7 +11781,7 @@ impl State {
             box_id,
         };
         let old = holder
-            .map(|(old, _)| self.apply_memory_edit(old, MemoryEdit::superseded_by(&entry), now));
+            .map(|(old, _, _)| self.apply_memory_edit(old, MemoryEdit::superseded_by(&entry), now));
         let id = self
             .create_memory_entry(project, entry, now)
             .expect("every check of the create passed above under the same lock")

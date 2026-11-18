@@ -528,6 +528,13 @@ pub struct NewRunMemory {
     /// what the old entry rested on). The store looks each up (one that no longer exists is
     /// dropped) and appends it after the cited stamps; empty for a capture.
     pub carry_stamps: Vec<RequirementId>,
+    /// MOD-166 M2 D3, D5: an amend's compare-and-set, the entry it replaces and the version it
+    /// read at the row's start. `Some` makes the write a supersede of exactly that entry at
+    /// exactly that version: any other live holder of the folded subject, a closed one or none
+    /// is refused with
+    /// [`MEMORY_SUPERSEDE_MOVED`](crate::store::MEMORY_SUPERSEDE_MOVED) and nothing is written.
+    /// `None` (a capture) supersedes whatever run entry holds the subject, as before.
+    pub supersedes: Option<(MemoryEntryId, i32)>,
 }
 
 /// Arguments of

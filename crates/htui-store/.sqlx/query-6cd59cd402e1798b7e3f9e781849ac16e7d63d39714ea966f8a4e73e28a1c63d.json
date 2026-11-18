@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n            SELECT id             AS \"id: MemoryEntryId\",\n                   source         AS \"source: MemorySource\",\n                   person_touched\n              FROM memory_entry\n             WHERE project_id = $1 AND state IN ('active','suspect')\n               AND lower(btrim(subject)) = lower(btrim($2::text))\n             ORDER BY id LIMIT 1\n               FOR UPDATE\n            ",
+  "query": "\n            SELECT id             AS \"id: MemoryEntryId\",\n                   source         AS \"source: MemorySource\",\n                   person_touched,\n                   version\n              FROM memory_entry\n             WHERE project_id = $1 AND state IN ('active','suspect')\n               AND lower(btrim(subject)) = lower(btrim($2::text))\n             ORDER BY id LIMIT 1\n               FOR UPDATE\n            ",
   "describe": {
     "columns": [
       {
@@ -35,6 +35,17 @@
             "name": "person_touched"
           }
         }
+      },
+      {
+        "ordinal": 3,
+        "name": "version",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "memory_entry",
+            "name": "version"
+          }
+        }
       }
     ],
     "parameters": {
@@ -46,8 +57,9 @@
     "nullable": [
       false,
       false,
+      false,
       false
     ]
   },
-  "hash": "88f1a47fc37bfcc746865351f1f0aff26efa1ef0414137da83d0d666d314e9fc"
+  "hash": "6cd59cd402e1798b7e3f9e781849ac16e7d63d39714ea966f8a4e73e28a1c63d"
 }

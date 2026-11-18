@@ -3216,19 +3216,17 @@ pub trait WriteStore: ReadStore {
         new: NewMemoryEntry,
     ) -> Result<MemorySupersede>;
 
-    // ---- MOD-164: a run's capture step writes memory (plan D4) -------------------------------
+    // ---- MOD-164: a run's capture (and MOD-166 M2 revalidate) step writes memory (plan D4) ---
 
-    /// A capture step's memory write, one transaction (MOD-164 D4). Decided in this order:
+    /// A capture or revalidate step's memory write, one transaction (MOD-164 D4, MOD-166 M2 D5).
+    /// Decided in this order:
     ///
     /// 1. `step` exists and its run carries `fence`'s lease (`NotFound { entity: "run_step" }`,
     ///    then `Fenced { step }`: `write_step_document`'s order);
-    /// 2. the step is a `stage` row keyed `capture`, else
+    /// 2. the step is a `stage` row keyed `capture` or `revalidate` (MOD-166 M2 D5), else
     ///    `Constraint(`[`MEMORY_NEEDS_A_CAPTURE_STEP`]`)`;
     /// 3. `new.evidence` cites at least one step, and every cited step is a step of `step`'s run,
     ///    else `Constraint(`[`MEMORY_EVIDENCE_OUTSIDE_THE_RUN`]`)`;
-    ///
-    ///    (MOD-166 M2 D5: the step is a `capture` or a `revalidate` stage; the refusal's code
-    ///    word is the same.)
     ///
     ///    a. (MOD-166 D4) with `new.pin` set ([`memory_pin_is_well_formed`]): a non-blank commit,
     ///    stored trimmed, and 1 to [`MEMORY_PIN_PATHS_MAX`](crate::model::MEMORY_PIN_PATHS_MAX)
@@ -3253,7 +3251,12 @@ pub trait WriteStore: ReadStore {
     ///    [`supersede_memory_entry`](WriteStore::supersede_memory_entry) supersedes one
     ///    ([`RunMemoryWrite::Superseded`]). A person's is a `person` entry, or a `run` entry a
     ///    person amended, re-confirmed or trusted (`person_touched`, MOD-166 D3;
-    ///    [`run_memory_held_by_a_person`]).
+    ///    [`run_memory_held_by_a_person`]). An amend (MOD-166 M2 D3, D5) is compare-and-set:
+    ///    with [`new.supersedes`](NewRunMemory::supersedes) `Some((id, version))`, after the
+    ///    person's rule, a holder that is not `id` at `version`, or no live holder at all (it was
+    ///    retired or superseded in the window), is
+    ///    `Constraint(`[`MEMORY_SUPERSEDE_MOVED`]`)` and nothing is written, never `Created`.
+    ///    The holder is read under the write's lock (Postgres: `FOR UPDATE`).
     ///
     /// Two writes on one step are serialized: Postgres locks the step row `FOR NO KEY UPDATE`
     /// before step 1, so the cap's count in step 4 is never read by two writers at once; the
@@ -3266,8 +3269,9 @@ pub trait WriteStore: ReadStore {
     /// entry's is `superseded`.
     ///
     /// # Errors
-    /// The refusals of steps 1 to 3 above, then `Constraint(`[`already_exists`]`)` for a
-    /// duplicate `new.id`, and the backend's own failures.
+    /// The refusals of steps 1 to 3 above, step 5's [`MEMORY_SUPERSEDE_MOVED`], then
+    /// `Constraint(`[`already_exists`]`)` for a duplicate `new.id`, and the backend's own
+    /// failures.
     async fn write_run_memory(
         &self,
         fence: StepFence,
@@ -5087,6 +5091,12 @@ pub const MEMORY_NEEDS_A_CAPTURE_STEP: &str = "memory_needs_a_capture_step";
 /// MOD-166 M2 D4: [`WriteStore::revalidate_memory_entry`] answers for a run's revalidate stage
 /// only (`role = stage`, `node_key = revalidate`). A stable code word.
 pub const MEMORY_NEEDS_A_REVALIDATE_STEP: &str = "memory_needs_a_revalidate_step";
+
+/// MOD-166 M2 D3, D5: [`WriteStore::write_run_memory`] with
+/// [`NewRunMemory::supersedes`](crate::model::NewRunMemory::supersedes) `Some((id, version))`
+/// found the subject's live holder is not `id` at `version` (it moved on, it was retired or
+/// superseded, or there is none), so the amend writes nothing. A stable code word.
+pub const MEMORY_SUPERSEDE_MOVED: &str = "memory_supersede_moved";
 
 /// MOD-166 M2 D4: [`WriteStore::revalidate_memory_entry`] retires, or declines, a `suspect`
 /// entry only. A stable code word.

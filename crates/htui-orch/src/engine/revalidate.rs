@@ -494,6 +494,7 @@ where
                             .iter()
                             .map(|stamp| stamp.requirement_id)
                             .collect(),
+                        supersedes: None,
                     };
                     match self.write_one(row, new).await? {
                         RunMemoryWrite::Created(_) | RunMemoryWrite::Superseded { .. } => {

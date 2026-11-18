@@ -539,6 +539,7 @@ impl CapturedEntry {
             pin,
             requirements: self.requirements,
             carry_stamps: Vec::new(),
+            supersedes: None,
         }
     }
 }

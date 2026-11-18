@@ -106,10 +106,10 @@ use crate::store::traits::BindingHome;
 use crate::store::traits::{
     BLANK_PERSONA_BODY, BOX_PROBE_SPEC_CLEAR_NEEDS_A_TOKEN, BOX_PROBE_SPEC_NOT_AN_OBJECT,
     CasOutcome, DeleteReach, DeleteTarget, EXECUTOR_MUST_BE_KNOWN, MAX_LEASE_TTL,
-    MEMORY_EVIDENCE_OUTSIDE_THE_RUN, MEMORY_NEEDS_A_CAPTURE_STEP, ParkOutcome, QueueStored,
-    QueueTarget, QueueToken, RULE_MATCHES_EVERYTHING, ReadStore, SettingRung, StepFence,
-    StoredSetting, UpdateOutcome, WriteStore, allow_names_an_mcp_tool, already_exists,
-    citation_key, command_finish_status, command_not_claimable, command_not_queued,
+    MEMORY_EVIDENCE_OUTSIDE_THE_RUN, MEMORY_NEEDS_A_CAPTURE_STEP, MEMORY_SUPERSEDE_MOVED,
+    ParkOutcome, QueueStored, QueueTarget, QueueToken, RULE_MATCHES_EVERYTHING, ReadStore,
+    SettingRung, StepFence, StoredSetting, UpdateOutcome, WriteStore, allow_names_an_mcp_tool,
+    already_exists, citation_key, command_finish_status, command_not_claimable, command_not_queued,
     document_needs_a_step, has_nul, illegal_move, invalid_area_code, invalid_persona_name,
     kind_not_narrowable, link_key, link_not_proposed_by_run, link_outside_reach,
     memory_entry_closed, memory_subject_taken, not_a_tool_name, note_needs_a_step,
@@ -477,6 +477,9 @@ pub const CASES: &[&str] = &[
     "revalidate_refuses_a_lost_fence_a_wrong_step_and_a_foreign_entry",
     "run_memory_from_a_revalidate_step_supersedes_a_run_entry_only",
     "run_memory_carries_the_stamps_it_is_told_to",
+    // MOD-166 M2 R1a: an amend's compare-and-set (D3, D5)
+    "run_memory_supersede_at_its_version_replaces_the_holder",
+    "run_memory_supersede_refuses_a_moved_holder",
     // MOD-166 M1 F1: the store review's fixes (D3-D5)
     "memory_flag_keeps_microseconds_as_postgres_does",
     "memory_pin_commit_is_trimmed_and_never_blank",
@@ -1647,6 +1650,16 @@ async fn run_case_inline<S: WriteStore>(name: &str, store: &S) {
         }
         "run_memory_carries_the_stamps_it_is_told_to" => {
             boxed(run_memory_carries_the_stamps_it_is_told_to, store).await;
+        }
+        "run_memory_supersede_at_its_version_replaces_the_holder" => {
+            boxed(
+                run_memory_supersede_at_its_version_replaces_the_holder,
+                store,
+            )
+            .await;
+        }
+        "run_memory_supersede_refuses_a_moved_holder" => {
+            boxed(run_memory_supersede_refuses_a_moved_holder, store).await;
         }
         "memory_flag_keeps_microseconds_as_postgres_does" => {
             boxed(memory_flag_keeps_microseconds_as_postgres_does, store).await;
@@ -39141,6 +39154,7 @@ fn run_memory_new(case: &str, step: StepId, subject: &str, body: &str) -> NewRun
         pin: None,
         requirements: Vec::new(),
         carry_stamps: Vec::new(),
+        supersedes: None,
     }
 }
 
@@ -41571,6 +41585,42 @@ async fn revalidate_refuses_a_lost_fence_a_wrong_step_and_a_foreign_entry<S: Wri
         matches!(&foreign, Err(StoreError::NotFound { entity: "memory_entry", id }) if *id == elsewhere.id.to_string()),
         "{CASE}: another project's entry is NotFound, got {foreign:?}"
     );
+    // Review R1a S1: the project is checked before the compare-and-set reads anything, so a
+    // closed foreign entry at its version, and a foreign entry at a version no revision
+    // carries, are NotFound too, never `memory_entry_closed` or `memory_entry_revision`.
+    let closed = memory_create(
+        CASE,
+        store,
+        ids::PROJECT_AGY,
+        "Elsewhere retired",
+        "Another project, retired.",
+    )
+    .await;
+    let closed = memory_updated(
+        CASE,
+        store
+            .retire_memory_entry(closed.id, closed.version, ids::USER, Some(ids::BOX))
+            .await
+            .expect(CASE),
+    );
+    for (foreign, version, what) in [
+        (
+            closed.id,
+            closed.version,
+            "a closed foreign entry at its version",
+        ),
+        (
+            elsewhere.id,
+            elsewhere.version + 40,
+            "a foreign entry at a version with no revision",
+        ),
+    ] {
+        let refused = revalidate_entry(store, a, step, foreign, version, answer()).await;
+        assert!(
+            matches!(&refused, Err(StoreError::NotFound { entity: "memory_entry", id }) if *id == foreign.to_string()),
+            "{CASE}: {what} is NotFound, got {refused:?}"
+        );
+    }
     taken_by(CASE, store, run, a, b).await;
     let stale = revalidate_entry(store, a, step, entry.id, flagged.version, answer()).await;
     assert!(
@@ -41778,6 +41828,139 @@ async fn run_memory_carries_the_stamps_it_is_told_to<S: WriteStore>(store: &S) {
         only_carried.freshness.stamps,
         vec![stamp(&sto_2)],
         "{CASE}: a carried stamp is at the requirement's current version"
+    );
+}
+
+/// MOD-166 M2 D3, D5 (review R1a S3): an amend's write is compare-and-set. With `supersedes`
+/// naming the subject's live holder at its version, the write supersedes it as a capture's
+/// does; `supersedes: None` still supersedes whatever run entry holds the subject.
+async fn run_memory_supersede_at_its_version_replaces_the_holder<S: WriteStore>(store: &S) {
+    const CASE: &str = "run_memory_supersede_at_its_version_replaces_the_holder";
+    let a = Uuid::now_v7();
+    let (_, capture, step) = revalidate_step(CASE, store, a).await;
+    let entry = run_entry_on(CASE, store, a, capture, "Amended").await;
+    let flagged = flag_entry(CASE, store, &entry, SuspectReason::Pin, seam_clock()).await;
+
+    let amend = NewRunMemory {
+        supersedes: Some((entry.id, flagged.version)),
+        ..run_memory_new(CASE, step, " AMENDED", "The amend.")
+    };
+    let amend_id = amend.id;
+    match store
+        .write_run_memory(StepFence::Lease(a), step, amend)
+        .await
+        .expect(CASE)
+    {
+        RunMemoryWrite::Superseded { old, new } => {
+            assert_eq!(
+                (old.id, old.state, old.superseded_by, old.version),
+                (
+                    entry.id,
+                    MemoryState::Superseded,
+                    Some(amend_id),
+                    flagged.version + 1
+                ),
+                "{CASE}: the holder at the version read is superseded"
+            );
+            assert_eq!(
+                (new.id, new.state),
+                (amend_id, MemoryState::Active),
+                "{CASE}: the amend is the live entry"
+            );
+        }
+        other => panic!("{CASE}: expected Superseded, got {other:?}"),
+    }
+
+    let capture_write = run_memory_new(CASE, step, "amended", "A capture's rewrite.");
+    let capture_id = capture_write.id;
+    match store
+        .write_run_memory(StepFence::Lease(a), step, capture_write)
+        .await
+        .expect(CASE)
+    {
+        RunMemoryWrite::Superseded { old, new } => assert_eq!(
+            (old.id, old.superseded_by, new.id),
+            (amend_id, Some(capture_id), capture_id),
+            "{CASE}: `supersedes: None` supersedes the run entry holding the subject"
+        ),
+        other => panic!("{CASE}: expected Superseded, got {other:?}"),
+    }
+}
+
+/// MOD-166 M2 D3, D5 (review R1a S3): an amend whose holder moved writes nothing. A stale
+/// version (a re-confirm landed in the window), a holder retired in the window, no holder at
+/// all, and a holder that is another entry are each refused with [`MEMORY_SUPERSEDE_MOVED`]; a
+/// person's holder still answers `PersonHolds` first, whatever version the amend read.
+async fn run_memory_supersede_refuses_a_moved_holder<S: WriteStore>(store: &S) {
+    const CASE: &str = "run_memory_supersede_refuses_a_moved_holder";
+    let a = Uuid::now_v7();
+    let (_, capture, step) = revalidate_step(CASE, store, a).await;
+    let moved = run_entry_on(CASE, store, a, capture, "Moved").await;
+    let moved_on = flag_entry(CASE, store, &moved, SuspectReason::Pin, seam_clock()).await;
+    let retired = run_entry_on(CASE, store, a, capture, "Retired").await;
+    let retired = memory_updated(
+        CASE,
+        store
+            .retire_memory_entry(retired.id, retired.version, ids::USER, Some(ids::BOX))
+            .await
+            .expect(CASE),
+    );
+    let theirs = memory_create(
+        CASE,
+        store,
+        ids::PROJECT_HTUI,
+        "Theirs",
+        "A person wrote it.",
+    )
+    .await;
+    let before = memory_list(CASE, store, ids::PROJECT_HTUI, None).await;
+
+    for (subject, supersedes, what) in [
+        ("moved", (moved.id, moved.version), "a stale version"),
+        ("retired", (retired.id, retired.version), "a retired holder"),
+        ("Nobody", (MemoryEntryId::new(), 1), "no holder"),
+        (
+            "moved",
+            (retired.id, moved_on.version),
+            "another entry holding the subject",
+        ),
+    ] {
+        let refused = store
+            .write_run_memory(
+                StepFence::Lease(a),
+                step,
+                NewRunMemory {
+                    supersedes: Some(supersedes),
+                    ..run_memory_new(CASE, step, subject, "The amend.")
+                },
+            )
+            .await;
+        assert!(
+            refused_by_code(&refused, MEMORY_SUPERSEDE_MOVED),
+            "{CASE}: {what} is refused with the code word, got {refused:?}"
+        );
+    }
+    assert_eq!(
+        store
+            .write_run_memory(
+                StepFence::Lease(a),
+                step,
+                NewRunMemory {
+                    supersedes: Some((theirs.id, theirs.version + 1)),
+                    ..run_memory_new(CASE, step, "theirs", "A model's rewrite.")
+                },
+            )
+            .await
+            .expect(CASE),
+        RunMemoryWrite::PersonHolds {
+            existing: theirs.id
+        },
+        "{CASE}: a person's holder answers first"
+    );
+    assert_eq!(
+        memory_list(CASE, store, ids::PROJECT_HTUI, None).await,
+        before,
+        "{CASE}: no refusal wrote"
     );
 }
 
