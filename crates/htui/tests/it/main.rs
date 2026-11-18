@@ -34,6 +34,7 @@ mod keys_file;
 mod kinds;
 mod kit_chrome;
 mod leave_dialog;
+mod liveness_pg;
 mod mcp_stdio;
 mod no_hardcoded_keys;
 mod overlays;
