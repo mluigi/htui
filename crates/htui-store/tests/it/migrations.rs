@@ -153,7 +153,7 @@ async fn migrations_apply_on_a_clean_database() {
         vec![
             1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24,
             25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46,
-            47, 48, 49, 50, 51
+            47, 48, 49, 50, 51, 52
         ],
         "0001_init.sql, MOD-2 milestone 5's 0002_agent_probe.sql, MOD-4 milestone 1's \
          0003_orchestration.sql, MOD-4 milestone 4's 0004_max_agents_per_run_default.sql, \
@@ -177,8 +177,8 @@ async fn migrations_apply_on_a_clean_database() {
          0043_run_collect.sql, MOD-127 M3's 0044_command_env_preset.sql, MOD-132 M3's \
          0045_run_collect_local_tip.sql, MOD-166 M1's 0046_memory_freshness.sql, MOD-43 M1's \
          0047_box_local_target.sql, MOD-43 M2's 0048_run_hints.sql, MOD-43 M3's \
-         0049_liveness_evidence.sql, MOD-112 M5's 0050_item_drafts.sql and MOD-166 M2's \
-         0051_memory_revalidation.sql, in ordinal order"
+         0049_liveness_evidence.sql, MOD-112 M5's 0050_item_drafts.sql, MOD-166 M2's \
+         0051_memory_revalidation.sql and MOD-143 T1's 0052_subgraph_nodes.sql, in ordinal order"
     );
 
     let present: BTreeSet<String> = sqlx::query_scalar(
@@ -1335,6 +1335,34 @@ const MOD139_TABLE_COMMENT: (&str, &str) = (
      transaction (MOD-139 M2). Mirrored.",
 );
 
+/// The `COMMENT ON COLUMN` texts `0052_subgraph_nodes.sql` adds (MOD-143 S4, S6), verbatim, for
+/// [`ANA_COLUMN_COMMENTS`]'s reason.
+const MOD143_COLUMN_COMMENTS: &[(&str, &str, &str)] = &[
+    (
+        "run",
+        "parent_run_id",
+        "MOD-143 S4: the run whose subgraph step this child run runs under; set with \
+         parent_step_id.",
+    ),
+    (
+        "run",
+        "parent_step_id",
+        "MOD-143 S4: the subgraph step of parent_run_id this child run runs under; SET NULL with \
+         its step.",
+    ),
+    (
+        "step_graph_phase",
+        "subgraph_graph_id",
+        "MOD-143 S6: the graph a subgraph node runs for each child item; null on every other node.",
+    ),
+    (
+        "step_graph_phase",
+        "subgraph_source",
+        "MOD-143 S6: where a subgraph node finds its child items: children (the item's children) \
+         or planner (stored, not yet runnable, MOD-140).",
+    ),
+];
+
 /// The `COMMENT ON COLUMN` text `0051_memory_revalidation.sql` adds (MOD-166 M2 D3), verbatim, for
 /// [`ANA_COLUMN_COMMENTS`]'s reason. Its restatement of `memory_entry_revision.author_id` is in
 /// [`MOD166_COLUMN_COMMENTS`].
@@ -1724,6 +1752,7 @@ async fn the_ana_column_comments_are_present_and_verbatim() {
         .chain(MOD130_COLUMN_COMMENTS)
         .chain(MOD127_COLUMN_COMMENTS)
         .chain(MOD43_M3_COLUMN_COMMENTS)
+        .chain(MOD143_COLUMN_COMMENTS)
     {
         let actual: Option<String> = sqlx::query_scalar(
             "SELECT pg_catalog.col_description(c.oid, a.attnum) \
@@ -1742,7 +1771,8 @@ async fn the_ana_column_comments_are_present_and_verbatim() {
             Some(*expected),
             "{table}.{column}'s comment is the ANA (or MOD-7, MOD-9, MOD-23, MOD-33, MOD-26, \
              MOD-11, MOD-12, MOD-125, MOD-137, MOD-146, MOD-163, MOD-163 M2, MOD-139, MOD-164, \
-             MOD-166, MOD-130, MOD-127, MOD-127 M2, MOD-127 M3 or MOD-43 M3) text byte for byte"
+             MOD-166, MOD-130, MOD-127, MOD-127 M2, MOD-127 M3, MOD-43 M3 or MOD-143) text byte for \
+             byte"
         );
     }
 
@@ -1813,6 +1843,7 @@ async fn the_ana_column_comments_are_present_and_verbatim() {
             .chain(MOD130_COLUMN_COMMENTS)
             .chain(MOD127_COLUMN_COMMENTS)
             .chain(MOD43_M3_COLUMN_COMMENTS)
+            .chain(MOD143_COLUMN_COMMENTS)
             .map(|(table, _, _)| (*table).to_owned())
             .collect::<BTreeSet<String>>()
             .into_iter()
@@ -1844,6 +1875,7 @@ async fn the_ana_column_comments_are_present_and_verbatim() {
         .chain(MOD130_COLUMN_COMMENTS)
         .chain(MOD127_COLUMN_COMMENTS)
         .chain(MOD43_M3_COLUMN_COMMENTS)
+        .chain(MOD143_COLUMN_COMMENTS)
         .map(|(table, column, _)| ((*table).to_owned(), (*column).to_owned()))
         .collect();
     expected.sort();
@@ -2636,9 +2668,10 @@ async fn migration_0019_admits_stopped_and_refuses_an_unknown_stop_mode() {
     assert_eq!(
         status,
         "CHECK ((status = ANY (ARRAY['queued'::text, 'running'::text, \
-         'awaiting_approval'::text, 'stopped'::text, 'done'::text, 'failed'::text, \
-         'cancelled'::text])))",
-        "run's status CHECK lists RunStatus::ALL in order, `stopped` after `awaiting_approval`"
+         'awaiting_approval'::text, 'stopped'::text, 'waiting'::text, 'done'::text, \
+         'failed'::text, 'cancelled'::text])))",
+        "run's status CHECK lists RunStatus::ALL in order, `stopped` after `awaiting_approval` \
+         (`waiting` since MOD-143's 0052)"
     );
 
     let stop = |mode: &'static str| {
@@ -4748,8 +4781,8 @@ async fn connect_reports_pending_on_a_bare_database() {
 
     assert_eq!(
         db.migrations_at_connect,
-        MigrationState::Pending(51),
-        "fifty-one embedded migrations, none applied (through MOD-166 M2's 0051_memory_revalidation.sql)"
+        MigrationState::Pending(52),
+        "fifty-two embedded migrations, none applied (through MOD-143 T1's 0052_subgraph_nodes.sql)"
     );
 
     db.drop_db().await;
@@ -4849,8 +4882,8 @@ async fn a_headless_connect_never_migrates() {
     };
     assert_eq!(
         db.migrations_at_connect,
-        MigrationState::Pending(51),
-        "fifty-one embedded migrations, through MOD-166 M2's 0051_memory_revalidation.sql"
+        MigrationState::Pending(52),
+        "fifty-two embedded migrations, through MOD-143 T1's 0052_subgraph_nodes.sql"
     );
 
     let refused = PgStore::connect_headless(&db.url, &db.identity, HEADLESS_WAIT, PoolSize::TUI)
@@ -4858,8 +4891,8 @@ async fn a_headless_connect_never_migrates() {
         .expect_err("a pending schema is refused");
     assert_eq!(
         refused,
-        HeadlessError::MigrationsPending(51),
-        "every one of the fifty-one, through MOD-166 M2's 0051_memory_revalidation.sql, is pending"
+        HeadlessError::MigrationsPending(52),
+        "every one of the fifty-two, through MOD-143 T1's 0052_subgraph_nodes.sql, is pending"
     );
     assert_eq!(
         common::count(&db.pool, "_sqlx_migrations").await,
@@ -4881,8 +4914,8 @@ async fn a_headless_connect_never_migrates() {
         .expect_err("no migrations table is every migration pending");
     assert_eq!(
         refused,
-        HeadlessError::MigrationsPending(51),
-        "every one of the fifty-one, through MOD-166 M2's 0051_memory_revalidation.sql, is pending"
+        HeadlessError::MigrationsPending(52),
+        "every one of the fifty-two, through MOD-143 T1's 0052_subgraph_nodes.sql, is pending"
     );
     let absent: bool = sqlx::query_scalar("SELECT to_regclass('_sqlx_migrations') IS NULL")
         .fetch_one(&db.pool)
@@ -5033,8 +5066,8 @@ async fn applying_migrations_raises_the_target_and_never_lowers_it() {
 
     assert_eq!(
         common::count(&db.pool, "_sqlx_migrations").await,
-        51,
-        "the later applies migrate nothing: the fifty-one embedded migrations (through MOD-166 M2's 0051_memory_revalidation.sql) are applied once"
+        52,
+        "the later applies migrate nothing: the fifty-two embedded migrations (through MOD-143 T1's 0052_subgraph_nodes.sql) are applied once"
     );
 
     db.drop_db().await;
@@ -8324,10 +8357,14 @@ async fn cache_0014_applies_over_a_populated_0013_mirror() {
         "item gains target_id last"
     );
     assert!(
-        columns("run")
-            .await
-            .ends_with(&["target_id".to_owned(), "target_source".to_owned()]),
-        "run gains target_id and target_source last"
+        columns("run").await.ends_with(&[
+            "target_id".to_owned(),
+            "target_source".to_owned(),
+            "parent_run_id".to_owned(),
+            "parent_step_id".to_owned(),
+        ]),
+        "run gains target_id and target_source, and only cache 0015's parent pair (MOD-143 S4) \
+         after them"
     );
 
     for (table, id) in [("project", "p1"), ("item", "i1")] {
@@ -11884,6 +11921,331 @@ async fn migration_0050_creates_item_draft() {
         .await
         .expect("count drafts");
     assert_eq!(left, 0, "the run's drafts went with it");
+
+    db.drop_db().await;
+}
+
+/// Inserts a `queued` (or `status`) graph run of `item` with the MOD-143 S4 parent pair as
+/// given, straight through SQL so only `0052_subgraph_nodes.sql`'s rules decide.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "a test helper planting one row; a struct would only rename the columns"
+)]
+async fn insert_child_run(
+    pool: &sqlx::PgPool,
+    project: uuid::Uuid,
+    item: uuid::Uuid,
+    status: &str,
+    box_id: uuid::Uuid,
+    user: uuid::Uuid,
+    parent_run: Option<uuid::Uuid>,
+    parent_step: Option<uuid::Uuid>,
+) -> Result<uuid::Uuid, sqlx::Error> {
+    let id = uuid::Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO run (id, project_id, item_id, kind, mode, status, target_box_id, \
+                          graph_snapshot, started_by, queued_at, finished_at, parent_run_id, \
+                          parent_step_id) \
+         VALUES ($1, $2, $3, 'graph', 'manual', $4, $5, '{}'::jsonb, $6, clock_timestamp(), \
+                 CASE WHEN $4 IN ('done','failed','cancelled') THEN clock_timestamp() END, $7, $8)",
+    )
+    .bind(id)
+    .bind(project)
+    .bind(item)
+    .bind(status)
+    .bind(box_id)
+    .bind(user)
+    .bind(parent_run)
+    .bind(parent_step)
+    .execute(pool)
+    .await?;
+    Ok(id)
+}
+
+/// MOD-143 T1 (plan S1, S4): `0052_subgraph_nodes.sql` over a v51 schema holding a running
+/// parent run with a `subgraph` step. `run_status_check` lists `waiting` after `stopped`; a half
+/// pair is refused by `chk_run_parent_pair`, a step of another run by `fk_run_parent_step`, and a
+/// second child of one `(step, item)` by `uq_run_parent_step_item`; deleting the step clears both
+/// columns; `uq_run_item_live` refuses a second live run over a `waiting` one, and the unblock
+/// trigger's live list names `waiting`.
+#[tokio::test]
+async fn migration_0052_adds_waiting_and_the_run_parent_link() {
+    let Some(db) = common::bare_db().await else {
+        return;
+    };
+    MIGRATOR
+        .run_to(51, &db.pool)
+        .await
+        .expect("apply 0001 through 0051");
+    let pool = &db.pool;
+    let user = insert_user(pool, "mod143t1").await;
+    let pk = plant_project_kind(pool, user, "subgraphs").await;
+    let box_id = insert_box(pool, user).await;
+    let parent_item = plant_item(pool, pk, 1, "open", None, user).await;
+    let child_item = plant_item(pool, pk, 2, "open", None, user).await;
+    let other_item = plant_item(pool, pk, 3, "open", None, user).await;
+    let at = "2026-11-18T00:00:00Z";
+    let parent = insert_item_run(
+        pool,
+        pk.0,
+        parent_item,
+        "graph",
+        "running",
+        at,
+        box_id,
+        user,
+    )
+    .await
+    .expect("plant a v51 parent run");
+    let step = insert_role_step(pool, parent, 0, "subgraph", None, None)
+        .await
+        .expect("plant a v51 subgraph step");
+    let other = insert_item_run(pool, pk.0, other_item, "graph", "running", at, box_id, user)
+        .await
+        .expect("plant a second v51 run");
+    let elsewhere = insert_role_step(pool, other, 0, "subgraph", None, None)
+        .await
+        .expect("plant a step of the second run");
+
+    MIGRATOR.run_to(52, pool).await.expect("apply 0052");
+
+    let status: String = sqlx::query_scalar(
+        "SELECT pg_get_constraintdef(oid) FROM pg_constraint \
+          WHERE conrelid = 'run'::regclass AND conname = 'run_status_check'",
+    )
+    .fetch_one(pool)
+    .await
+    .expect("read run's status CHECK");
+    assert_eq!(
+        status,
+        "CHECK ((status = ANY (ARRAY['queued'::text, 'running'::text, \
+         'awaiting_approval'::text, 'stopped'::text, 'waiting'::text, 'done'::text, \
+         'failed'::text, 'cancelled'::text])))",
+        "run's status CHECK lists RunStatus::ALL in order, `waiting` after `stopped`"
+    );
+
+    let child = async |status: &str, run: Option<uuid::Uuid>, step: Option<uuid::Uuid>| {
+        insert_child_run(pool, pk.0, child_item, status, box_id, user, run, step).await
+    };
+    for (run, step, what) in [
+        (Some(parent), None, "a parent run without its step"),
+        (None, Some(step), "a parent step without its run"),
+    ] {
+        let err = child("queued", run, step).await.expect_err(what);
+        assert_refused_by(err, "chk_run_parent_pair", what);
+    }
+    let err = child("queued", Some(parent), Some(elsewhere))
+        .await
+        .expect_err("a step of another run");
+    assert_refused_by(err, "fk_run_parent_step", "a step of another run");
+    let err = child("queued", Some(parent), Some(uuid::Uuid::now_v7()))
+        .await
+        .expect_err("an unknown step");
+    assert_refused_by(err, "fk_run_parent_step", "an unknown step");
+
+    let first = child("failed", Some(parent), Some(step))
+        .await
+        .expect("a child run under the parent's step is admitted");
+    let err = child("queued", Some(parent), Some(step))
+        .await
+        .expect_err("a second child of one (step, item)");
+    assert_refused_by(
+        err,
+        "uq_run_parent_step_item",
+        "a second child of one (step, item)",
+    );
+    child("queued", None, None)
+        .await
+        .expect("an unlinked run of the same item is admitted");
+
+    sqlx::query("UPDATE run SET status = 'waiting' WHERE id = $1")
+        .bind(parent)
+        .execute(pool)
+        .await
+        .expect("a running run moves to waiting");
+    let err = insert_item_run(pool, pk.0, parent_item, "graph", "queued", at, box_id, user)
+        .await
+        .expect_err("a second live run over a waiting one");
+    assert_refused_by(
+        err,
+        "uq_run_item_live",
+        "a second live run over a waiting one",
+    );
+    let trigger: String =
+        sqlx::query_scalar("SELECT pg_get_functiondef('activity_item_update'::regproc)")
+            .fetch_one(pool)
+            .await
+            .expect("read the unblock trigger's function");
+    assert!(
+        trigger.contains("'queued', 'running', 'awaiting_approval', 'stopped', 'waiting'"),
+        "the unblock trigger's live list names waiting: {trigger}"
+    );
+
+    sqlx::query("DELETE FROM run_step WHERE id = $1")
+        .bind(step)
+        .execute(pool)
+        .await
+        .expect("delete the subgraph step");
+    let link: (Option<uuid::Uuid>, Option<uuid::Uuid>) =
+        sqlx::query_as("SELECT parent_run_id, parent_step_id FROM run WHERE id = $1")
+            .bind(first)
+            .fetch_one(pool)
+            .await
+            .expect("read the child's link");
+    assert_eq!(link, (None, None), "a deleted step clears both columns");
+
+    let uncommented: Vec<String> = sqlx::query_scalar(
+        "SELECT a.attname::text FROM pg_attribute a \
+          WHERE a.attrelid = 'run'::regclass \
+            AND a.attname IN ('parent_run_id', 'parent_step_id') \
+            AND coalesce(col_description(a.attrelid, a.attnum), '') NOT LIKE 'MOD-143 S4: %' \
+          ORDER BY a.attnum",
+    )
+    .fetch_all(pool)
+    .await
+    .expect("read the column comments");
+    assert!(
+        uncommented.is_empty(),
+        "both columns' comments start `MOD-143 S4: `, these do not: {uncommented:?}"
+    );
+
+    db.drop_db().await;
+}
+
+/// MOD-143 T1 (plan S6): `0052_subgraph_nodes.sql`'s `step_graph_phase` columns. A subgraph node
+/// naming another graph is admitted with either source; an unknown source, a half pair, a split
+/// or palette node, a node naming its own graph and an unknown graph are each refused by the one
+/// rule that names them.
+#[tokio::test]
+async fn migration_0052_checks_the_subgraph_columns() {
+    let Some(db) = common::bare_db().await else {
+        return;
+    };
+    MIGRATOR
+        .run_to(51, &db.pool)
+        .await
+        .expect("apply 0001 through 0051");
+    let pool = &db.pool;
+    let user = insert_user(pool, "mod143t1").await;
+    let (project, _) = plant_project_kind(pool, user, "nodes").await;
+    let parent = insert_graph(pool, project, "parent").await;
+    let child = insert_graph(pool, project, "child").await;
+
+    MIGRATOR.run_to(52, pool).await.expect("apply 0052");
+
+    let position = std::sync::atomic::AtomicI32::new(0);
+    let insert = async |split: &str,
+                        fan_out: i32,
+                        palette: bool,
+                        graph: Option<uuid::Uuid>,
+                        source: Option<&str>| {
+        let at = position.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        sqlx::query(
+            "INSERT INTO step_graph_phase (graph_id, position, name, output_kind, template_name, \
+             split, fan_out, palette, subgraph_graph_id, subgraph_source) \
+             VALUES ($1, $2, $3, 'doc', 'tpl', $4, $5, $6, $7, $8)",
+        )
+        .bind(parent)
+        .bind(at)
+        .bind(format!("node{at}"))
+        .bind(split)
+        .bind(fan_out)
+        .bind(palette)
+        .bind(graph)
+        .bind(source)
+        .execute(pool)
+        .await
+        .map(|_| ())
+    };
+    insert("none", 1, false, Some(child), Some("children"))
+        .await
+        .expect("a children subgraph node is admitted");
+    insert("none", 1, false, Some(child), Some("planner"))
+        .await
+        .expect("a planner subgraph node is admitted");
+    insert("none", 1, false, None, None)
+        .await
+        .expect("a plain node is admitted");
+
+    for (split, fan_out, palette, graph, source, constraint, what) in [
+        (
+            "none",
+            1,
+            false,
+            Some(child),
+            Some("siblings"),
+            "ck_phase_subgraph_source",
+            "an unknown source",
+        ),
+        (
+            "none",
+            1,
+            false,
+            Some(child),
+            None,
+            "ck_phase_subgraph_pair",
+            "a graph without a source",
+        ),
+        (
+            "none",
+            1,
+            false,
+            None,
+            Some("children"),
+            "ck_phase_subgraph_pair",
+            "a source without a graph",
+        ),
+        (
+            "compete",
+            2,
+            false,
+            Some(child),
+            Some("children"),
+            "ck_phase_subgraph_split",
+            "a compete subgraph node",
+        ),
+        (
+            "divide",
+            1,
+            false,
+            Some(child),
+            Some("children"),
+            "ck_phase_subgraph_split",
+            "a divide subgraph node",
+        ),
+        (
+            "none",
+            1,
+            true,
+            Some(child),
+            Some("children"),
+            "ck_phase_subgraph_split",
+            "a palette subgraph node",
+        ),
+        (
+            "none",
+            1,
+            false,
+            Some(parent),
+            Some("children"),
+            "ck_phase_subgraph_not_self",
+            "a node naming its own graph",
+        ),
+        (
+            "none",
+            1,
+            false,
+            Some(uuid::Uuid::now_v7()),
+            Some("children"),
+            "fk_step_graph_phase_subgraph",
+            "an unknown graph",
+        ),
+    ] {
+        let err = insert(split, fan_out, palette, graph, source)
+            .await
+            .expect_err(what);
+        assert_refused_by(err, constraint, what);
+    }
 
     db.drop_db().await;
 }
