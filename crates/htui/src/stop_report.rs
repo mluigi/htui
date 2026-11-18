@@ -127,6 +127,9 @@ pub enum RunResume {
     Continues,
     /// `stopped` with no executing box (M3 D6): it can only be cancelled.
     NoBox,
+    /// MOD-143 S3: `waiting` for its child runs; a stop never moves it, since it has no session,
+    /// and its box wakes it once they have ended.
+    AfterChildren,
 }
 
 impl RunResume {
@@ -155,6 +158,7 @@ impl RunResume {
             }
             Self::Continues => "resumes: continues from where it stopped".to_owned(),
             Self::NoBox => "cannot be resumed: cancel it from the Runs pane".to_owned(),
+            Self::AfterChildren => "waits for its child runs".to_owned(),
         }
     }
 
@@ -173,6 +177,8 @@ impl RunLine {
             (RunStatus::Stopped, None) => "stopped, no box".to_owned(),
             (RunStatus::Running, Some(host)) => format!("running on {host}"),
             (RunStatus::AwaitingApproval, _) => "awaiting approval".to_owned(),
+            // MOD-143 S3: no session runs on its box while it waits.
+            (RunStatus::Waiting, _) => "waiting".to_owned(),
             (status, _) => status.to_string(),
         }
     }
@@ -294,6 +300,7 @@ pub async fn report<S: ReadStore + WriteStore>(
             RunStatus::Running => RunResume::Stopping,
             RunStatus::Queued => RunResume::Held,
             RunStatus::AwaitingApproval => RunResume::AtGate,
+            RunStatus::Waiting => RunResume::AfterChildren,
             _ if run.executing_box_id.is_none() => RunResume::NoBox,
             _ => stopped_resume(store, caps, run.id).await?,
         };
@@ -770,6 +777,44 @@ mod tests {
         assert_eq!(
             line.under(StopMode::Graceful),
             ["stops before its next step"]
+        );
+    }
+
+    /// MOD-143 S3: a `waiting` run reads `waiting` and waits for its child runs, whether or not
+    /// its workspace is stopped, and a stop of either mode leaves it as it is.
+    #[tokio::test(start_paused = true)]
+    async fn a_waiting_run_waits_for_its_children() {
+        let store = MemStore::demo();
+        let ws = ids::WORKSPACE_GRAPHICS;
+        let caps = caps_map(store.agents().await.expect("agents"));
+        let owner = Uuid::now_v7();
+        let waiting = claimed(&store, ws, 1, owner).await;
+        assert!(store.wait_run(waiting, owner).await.expect("wait"));
+
+        let read = report(&store, &caps, Some(&Default::default()), ws, "graphics")
+            .await
+            .expect("report");
+        let line = read
+            .lines
+            .iter()
+            .find(|line| line.run == waiting)
+            .unwrap_or_else(|| panic!("a line for the waiting run: {:?}", read.lines));
+        assert_eq!(line.status, RunStatus::Waiting);
+        assert_eq!(line.resume, RunResume::AfterChildren);
+        assert_eq!(line.status_words(), "waiting");
+        assert_eq!(line.steps, []);
+        for stopped in [true, false] {
+            assert_eq!(line.resume.words(stopped), "waits for its child runs");
+        }
+        for mode in [StopMode::Graceful, StopMode::Forced] {
+            assert_eq!(line.under(mode), ["waits for its child runs"]);
+        }
+        assert!(!line.resume.resumes(), "its box does not resume it");
+        assert!(
+            read.to_string()
+                .lines()
+                .any(|text| text.contains("waiting") && text.ends_with("waits for its child runs")),
+            "{read}"
         );
     }
 

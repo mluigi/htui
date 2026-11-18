@@ -517,6 +517,26 @@ mod tests {
         );
     }
 
+    /// MOD-143 S3: the Runs section words a waiting run, stopped or not.
+    #[test]
+    fn the_runs_section_words_a_waiting_run() {
+        let theme = Theme::default();
+        let lines = vec![line(
+            "HT-5",
+            RunStatus::Waiting,
+            Some("demo-box"),
+            RunResume::AfterChildren,
+            Vec::new(),
+        )];
+        for stop in [None, Some(stop(StopMode::Graceful))] {
+            assert_eq!(
+                text(&runs_lines_at(&report(stop.clone(), lines.clone()), &theme)),
+                ["Runs", "HT-5  waiting", "  waits for its child runs"],
+                "{stop:?}"
+            );
+        }
+    }
+
     /// D2/D5: under a stop, a running run's steps say when they stop, a pausing agent's at its
     /// turn boundary and the others' at once; forced, both now. A running run with no stop row
     /// says nothing under it.

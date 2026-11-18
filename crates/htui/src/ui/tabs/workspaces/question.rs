@@ -82,11 +82,12 @@ pub(super) fn needs_the_database(stop: bool, message: &str) -> String {
     format!("{what} needs the database: {message}")
 }
 
-/// Whether `line`'s run is live: `queued`, `running` or `awaiting_approval`.
+/// Whether `line`'s run is live: `queued`, `running`, `awaiting_approval` or (MOD-143 S3)
+/// `waiting`.
 pub(super) fn is_live(line: &RunLine) -> bool {
     matches!(
         line.status,
-        RunStatus::Queued | RunStatus::Running | RunStatus::AwaitingApproval
+        RunStatus::Queued | RunStatus::Running | RunStatus::AwaitingApproval | RunStatus::Waiting
     )
 }
 
@@ -240,6 +241,33 @@ mod tests {
                 "HT-3  stopped on demo-box",
                 "  resumes: continues from where it stopped",
             ]
+        );
+    }
+
+    /// MOD-143 S3: a graceful stop lists a waiting run as live, and it waits for its child runs
+    /// under either stop; a forced stop lists only the running runs.
+    #[test]
+    fn a_stop_lists_a_waiting_run_as_waiting_for_its_children() {
+        let theme = Theme::default();
+        let mut report = report();
+        report.lines.push(line(
+            "HT-4",
+            RunStatus::Waiting,
+            RunResume::AfterChildren,
+            Vec::new(),
+        ));
+        assert!(is_live(&report.lines[3]));
+        let graceful = text(&stop_lines(&report, StopMode::Graceful, 80, &theme));
+        assert_eq!(
+            graceful[graceful.len() - 2..],
+            ["HT-4  waiting", "  waits for its child runs"]
+        );
+        let forced = text(&stop_lines(&report, StopMode::Forced, 80, &theme));
+        assert!(!forced.iter().any(|row| row.contains("HT-4")), "{forced:?}");
+        let resume = text(&resume_lines(&report, 80, &theme));
+        assert_eq!(
+            resume[resume.len() - 2..],
+            ["HT-4  waiting", "  waits for its child runs"]
         );
     }
 
