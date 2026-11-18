@@ -63,7 +63,9 @@ What it does:
   at its next sweep with no run walking, with no restart; while a run is walking, the worker keeps
   the limits it had, and refuses nothing.
 - Marks the box as seen (`box.last_seen_at`) once at start and then every minute, whatever the
-  executor.
+  executor. When the box's executor is `worker`, the same beat also records the executor's own
+  check-in (`box.executor_seen_at`), which the Runs pane of every TUI reads to tell a queued run's
+  worker is there (see [Is it working?](#is-it-working)).
 - Logs `htui worker ready` once connected, with the box id and the pool size.
 - Hosts htui's MCP tools for the sessions it starts, on a private local socket; nothing listens
   on the network (see [htui's MCP tools](#htuis-mcp-tools-on-worker-steps)).
@@ -82,10 +84,6 @@ What it does:
 
 What it does not do yet:
 
-- **No liveness yet (MOD-43 M3).** A TUI can send a run to another machine (see
-  [Sending a run to another box](#sending-a-run-to-another-box)), and a worker only takes runs
-  queued for its own box. Nothing in the TUI yet tells you whether that machine's worker is
-  running: a run sent to a machine with no executor running stays `queued`.
 - It does not install itself; `htui provision <host>` installs it on another Linux machine (see
   [Provisioning a remote box](#provisioning-a-remote-box)). The
   [sample unit](#running-it-as-a-systemd-service) is for doing it by hand.
@@ -117,7 +115,8 @@ it in a worktree of its own checkout. The Runs pane shows `queued`, its target l
 `runs on <name>` and its box column the machine. A run started with `O` or `R` is not a queue
 entry, so it shows there only; an entry auto mode admitted for that machine also reads
 `queued for <hostname>` in the queue overlay until the run starts there, then
-`running on <hostname>`.
+`running on <hostname>`. Under the run, the pane says whether that machine's executor is checking
+in (see [Is it working?](#is-it-working)).
 
 **Refusals.** A start is refused, and no run is created, when:
 
@@ -148,6 +147,55 @@ other machines are paced by this box's free slots, about every 5 seconds. The ba
 while any of its runs is live, wherever it runs, and its spend cap covers them all. Whether an
 entry is ready is still judged on this box, its required tags included: an entry that needs tags
 only the other machine has is not admitted.
+
+## Is it working?
+
+The Runs pane puts a two-line label under each running step, and under each queued run (and a
+running one between steps whose walk is gone): the mark and an age, then the detail. It reads the
+same whichever box walks the run.
+
+Under a running step:
+
+- **`◉ working · 12 s`**, `last event 12 s ago`: the step's agent stored an event within the quiet
+  window.
+- **`◎ quiet · 4 min`**: the walk holds its lease, but nothing was stored within the quiet window:
+  `last event 4 min ago`, `no event in 3 min` (nothing stored since the step started) or
+  `no event yet`. An agent thinking through a long turn reads this; it is not a fault.
+- **`⚠ waiting on you · 3 min`**, `2 requests · execute`: the step's agent asked for a permission
+  and waits for an answer (see [Permission requests](#permission-requests-on-worker-steps)); the
+  age is the oldest request's, the tool its.
+- **`⧗ overdue · 12 min`**, `past its 2 h deadline`: past its phase's deadline, measured from the
+  step's start as the walking box stamped it, as the walk measures it. The walk cuts the session at
+  its deadline, so a live walk shows this only in the moments before the step settles.
+- **`? unknown · 6 min`**: nothing proves the walk alive: `lease lapsed 6 min ago` (its executor
+  stopped renewing the lease), `lease given back 2 min ago`, or `no lease held`. A walk that died
+  is adopted by its box's executor at its next sweep (see
+  [If the worker crashes](#if-the-worker-crashes)).
+  Offline it reads `? unknown · offline`, `the database is offline`, dimmed: nothing was read.
+
+Under a queued run:
+
+- **`◌ queued · 20 s`**, `worker on <host> seen 20 s ago`: the box's executor (`worker`, or `tui`
+  when a TUI on that box executes) checked in within the no-worker window, so it claims the run at
+  its next poll.
+- **`⊗ no worker · 6 min`**, `worker on <host> not seen`: it has not checked in within the window,
+  or **`⊗ no worker`**, `never seen`: it never has. Start the worker on that box (or a TUI, for a
+  `tui` box), or send the run elsewhere. ``unknown `<value>` on <host>``: the box's executor is a
+  value this build does not know, so nothing there will take it.
+
+The check-in is the executor's own: a `worker` box is checked in by `htui worker` alone, a `tui`
+box by a TUI on it alone (once when it starts, then every minute). A TUI open on a `worker` box
+still marks the box as seen, but not as its executor, so it never makes a silent worker read
+`queued`.
+
+**The windows** are in Settings › Queue, app-wide: **quiet after** (default 120 s, one lease's
+time to live; 10 to 86 400 s) and **no worker after** (default 150 s, two missed check-ins plus
+30 s; 90 to 86 400 s). A value out of range is ignored and the default used.
+
+**The ages** are the database's clock, as of the pane's last read: every 4 seconds while the item
+has a live run, and on every notification (see [The TUI on a worker box](#the-tui-on-a-worker-box)).
+They do not move between reads, and no machine's own clock enters them, the walking box's
+included. `crates/htui/tests/it/liveness_pg.rs` pins the labels against a real Postgres.
 
 ## Who executes on a box: the executor setting
 
@@ -256,8 +304,9 @@ rests.
   still bound it. A listener that cannot connect logs one `warn` line and retries every 5 seconds.
 
 This is a re-read, not a liveness signal: a run queued on a worker box with no worker running
-stays `queued`, and the pane cannot tell you why (MOD-43 M3). `crates/htui/tests/it/follow_pg.rs`
-pins the timings and the reconnect against a real Postgres.
+stays `queued`; the label under it reads `⊗ no worker` with the box and how long since its executor
+checked in (see [Is it working?](#is-it-working)). `crates/htui/tests/it/follow_pg.rs` pins the
+timings and the reconnect against a real Postgres.
 
 ## If the worker crashes
 
@@ -486,6 +535,11 @@ walks, or on any run of its box that has finished or whose lease has lapsed: a f
 walk left queued, or one a database outage stranded, breaks it too. Stop every TUI and worker that uses the database, on every box, upgrade them all, start one
 TUI to apply the migration, then start the workers. An older binary started after the migration
 refuses the database anyway ("schema is newer than this htui").
+
+The [liveness labels](#is-it-working) need `0048_liveness_evidence.sql`. A worker already running
+when a TUI applies it keeps walking, but an older binary never records the executor's check-in, so
+its box's queued runs read `⊗ no worker`, `never seen`, until that worker is restarted on the
+upgraded binary. Events stored before the migration read as no stored event.
 
 ## Where the DSN comes from
 
@@ -891,6 +945,11 @@ counts, and an `htui` TUI on that host with the same `box.toml` moves it too. Th
 best-effort, and a line on standard error says so: `note: box <id> was already in Postgres when the
 install returned, so the check-in is best-effort: an htui TUI on <destination> with the same
 box.toml would also count`.
+
+The check above reads `last_seen_at`, the box's own beat. The Runs pane's
+[no-worker label](#is-it-working) reads the executor's check-in instead, which the worker records
+only once the executor is `worker`: a run queued for the new box reads `⊗ no worker`, `never seen`,
+for up to a minute after `htui provision` returns, until the worker's next beat.
 
 An active service with a `box.toml` does not prove the worker connected: it writes `box.toml`
 before it connects, and a worker refused at start (exit 2) is restarted every 10 seconds and looks
