@@ -480,6 +480,7 @@ mod tests {
         let hit = |point_type, owner, about| Hit {
             point_type,
             owner,
+            project_id: ProjectId::default(),
             key: "HTUI-1".to_owned(),
             document: None,
             resolution: None,

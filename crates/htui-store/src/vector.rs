@@ -613,6 +613,8 @@ pub struct Hit {
     /// The item, the requirement, the owner document itself (MOD-147 M4), the note or the step
     /// (MOD-112 M3).
     pub owner: Owner,
+    /// The point's project (MOD-112 M4 D5): an agent search qualifies keys by it.
+    pub project_id: ProjectId,
     /// The item's or the requirement's key; the owning project's slug on an owner document.
     pub key: String,
     /// The document and its kind, on document hits.
@@ -1046,6 +1048,7 @@ fn hit(payload: &HashMap<String, Value>, score: f32) -> Option<Hit> {
     Some(Hit {
         point_type,
         owner: owner_of(point_type, payload)?,
+        project_id: uuid_of(payload, PROJECT_ID).map(ProjectId)?,
         key: text_of(payload, KEY)?.to_owned(),
         document,
         resolution: parsed(payload, RESOLUTION),
@@ -1994,6 +1997,7 @@ impl VectorStore for MemVectorStore {
                 (score > 0.0).then(|| Hit {
                     point_type: p.point_type(),
                     owner: p.subject.owner(),
+                    project_id: p.project_id,
                     key: p.key.clone(),
                     document: p.document.as_ref().map(|d| (d.id, d.kind.clone())),
                     resolution: p.subject.resolution(),
@@ -2233,6 +2237,7 @@ mod tests {
         assert_eq!(h.point_type, PointType::Note);
         assert_eq!(h.owner, Owner::Note(NOTE));
         assert_eq!(h.key, "MOD-34");
+        assert_eq!(h.project_id, p.project_id);
         assert_eq!(h.document, None);
         assert_eq!(h.resolution, None);
         assert_eq!(h.state, None);
@@ -2291,6 +2296,7 @@ mod tests {
         let h = hit(&payload, 0.5).unwrap();
         assert_eq!(h.point_type, PointType::Transcript);
         assert_eq!(h.owner, Owner::Step(STEP));
+        assert_eq!(h.project_id, t.project_id);
         assert_eq!(h.resolution, None);
         assert_eq!(h.state, None);
         assert_eq!(
@@ -2533,6 +2539,7 @@ mod tests {
         assert_eq!(indexed.owner, Owner::Item(ItemId(Uuid::from_u128(1))));
         let h = hit(&payload, 0.5).unwrap();
         assert_eq!(h.key, "MOD-34");
+        assert_eq!(h.project_id, p.project_id);
         assert_eq!(
             h.document,
             Some((DocumentId(Uuid::from_u128(4)), "summary".into()))
@@ -2627,6 +2634,40 @@ mod tests {
             ..q
         };
         assert!(store.search(&other).await.unwrap().is_empty());
+    }
+
+    /// MOD-112 M4 D5: a search naming two projects answers each hit with its own point's project.
+    #[tokio::test]
+    async fn mem_store_hits_carry_their_points_project() {
+        let store = MemVectorStore::new();
+        let other = ProjectId(Uuid::from_u128(9));
+        let theirs = ConceptPoint {
+            subject: Subject::Item {
+                id: ItemId(Uuid::from_u128(8)),
+                kind_id: ItemKindId(Uuid::from_u128(3)),
+                status: Status::Open,
+                resolution: None,
+            },
+            key: "FEAT-1".into(),
+            project_id: other,
+            text: "FEAT-1 qdrant search elsewhere".into(),
+            ..point(None)
+        };
+        store.upsert(vec![point(None), theirs]).await.unwrap();
+        let q = SearchQuery {
+            projects: vec![ProjectId(Uuid::from_u128(2)), other],
+            ..scoped("qdrant")
+        };
+        let hits = store.search(&q).await.unwrap();
+        assert_eq!(hits.len(), 2, "{hits:?}");
+        for h in &hits {
+            let expected = match h.key.as_str() {
+                "MOD-34" => ProjectId(Uuid::from_u128(2)),
+                "FEAT-1" => other,
+                key => panic!("unexpected hit {key}"),
+            };
+            assert_eq!(h.project_id, expected, "{}", h.key);
+        }
     }
 
     #[tokio::test]
@@ -2730,6 +2771,7 @@ mod tests {
         assert_eq!(h.point_type, PointType::Document);
         assert_eq!(h.owner, Owner::Document(id));
         assert_eq!(h.key, "@platform");
+        assert_eq!(h.project_id, p.project_id);
         assert_eq!(h.document, Some((id, "goals".into())));
         assert_eq!(h.resolution, None);
         assert_eq!(h.state, None);

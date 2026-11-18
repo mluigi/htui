@@ -1519,6 +1519,7 @@ mod tests {
         Hit {
             point_type,
             owner: Owner::Item(ItemId(Uuid::nil())),
+            project_id: ProjectId::default(),
             key: "ANA-11".into(),
             document: document.map(|kind| (DocumentId(Uuid::nil()), kind.to_owned())),
             resolution: None,

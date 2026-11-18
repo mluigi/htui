@@ -935,6 +935,7 @@ mod tests {
         Hit {
             point_type: PointType::Item,
             owner: Owner::Item(ids::HTUI_FEAT_1),
+            project_id: ProjectId::default(),
             key: "FEAT-1".to_owned(),
             document: None,
             resolution: None,
