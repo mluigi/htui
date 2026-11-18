@@ -15,35 +15,143 @@
 //!
 //! The worker fills the author and the box from [`Backend::this_user`] and [`Backend::box_info`]:
 //! the render side never holds a `UserId` (`R-NF-3`). Nothing here reads the clock.
+//!
+//! **MOD-166 M3 D5, D6: the detail, the person's verbs, and where a pin's commit comes from.**
+//! [`StoreRequest::MemoryDetail`] reads an entry's revisions, the runs that showed it, the
+//! project's repo names and the provenance item's key; it reads unmirrored rows, so offline it is
+//! refused before anything is sent, as a write is. A re-confirm, a trust mark and a person's pin
+//! and keys answer as the other writes do. A pin's commit is read here, never typed: the head of
+//! the repo's default branch in this box's checkout of it (`repo_box_path`), through
+//! `htui_orch::isolate::git`'s `gix` reads, run off the runtime. A re-confirm moves a pin to that
+//! head only when the head still holds every pinned path ([`PinMove`]); a person's pin goes to the
+//! repo whose head holds the most of the paths (a tie: the primary, then id order, the capture's
+//! rule) and is refused, naming the missing paths, unless that repo holds all of them.
+
+use std::path::PathBuf;
 
 use htui_core::model::{
-    MemoryEntry, MemoryEntryId, MemoryPatch, MemoryState, MemorySupersede, MemoryUpdate,
-    NewMemoryEntry, ProjectId, memory_subject_key,
+    BoxId, MemoryEntry, MemoryEntryId, MemoryFacts, MemoryPatch, MemoryPin, MemoryReconfirm,
+    MemoryRevision, MemoryShowing, MemoryState, MemorySupersede, MemoryUpdate, NewMemoryEntry,
+    NewMemoryPin, ProjectId, Repo, RepoId, memory_subject_key, normalise_pin_path,
 };
 use htui_core::store::{ReadStore as _, Result, StoreError, WriteStore as _};
+use htui_orch::isolate::git;
 use htui_store::{Backend, DATABASE_UNREACHABLE, Writer};
 
 use crate::store_worker::{StoreReply, StoreRequest};
 
-/// The five request names, in [`StoreRequest`] order.
+/// The nine request names, in [`StoreRequest`] order.
 ///
-/// The pane's `Failed` matches read from here. [`StoreRequest::name`]'s arms spell the same five
+/// The pane's `Failed` matches read from here. [`StoreRequest::name`]'s arms spell the same nine
 /// as literals, and the `request_names_match_the_name_arms` test pins them to this list.
-pub const REQUEST_NAMES: [&str; 5] = [
+pub const REQUEST_NAMES: [&str; 9] = [
     "memory_entries",
     "create_memory_entry",
     "amend_memory_entry",
     "retire_memory_entry",
     "supersede_memory_entry",
+    "memory_detail",
+    "reconfirm_memory_entry",
+    "set_memory_trusted",
+    "set_memory_facts",
 ];
 
 /// The pane's read: a refused read leaves the pane with no list.
 pub const READ_NAME: &str = REQUEST_NAMES[0];
 
-/// Whether `name` is one of the four memory writes.
+/// MOD-166 M3 D6: the detail view's read. A refusal leaves the open view saying so (A9).
+pub const DETAIL_NAME: &str = REQUEST_NAMES[5];
+
+/// The seven memory writes (A3): every request but the list and the detail.
+pub const WRITE_NAMES: [&str; 7] = [
+    REQUEST_NAMES[1],
+    REQUEST_NAMES[2],
+    REQUEST_NAMES[3],
+    REQUEST_NAMES[4],
+    REQUEST_NAMES[6],
+    REQUEST_NAMES[7],
+    REQUEST_NAMES[8],
+];
+
+/// Whether `name` is one of the seven memory writes ([`WRITE_NAMES`]).
 #[must_use]
 pub fn is_write(name: &str) -> bool {
-    REQUEST_NAMES[1..].contains(&name)
+    WRITE_NAMES.contains(&name)
+}
+
+/// D5: a re-confirmed pin stays because its repo was deleted (A10).
+pub const PIN_REPO_GONE: &str = "the pin's repo is gone";
+
+/// D5: a re-confirmed pin stays because this box has no checkout of its repo.
+pub const PIN_NOT_CHECKED_OUT: &str = "the pin's repo is not checked out on this box";
+
+/// D5: a re-confirmed pin stays because its repo's default branch has no head in this box's
+/// checkout.
+pub const PIN_NO_HEAD: &str = "the pin's branch has no head on this box";
+
+/// D5: a re-confirmed pin stays because this box's checkout of its repo could not be read.
+pub const PIN_UNREADABLE: &str = "the pin's repo could not be read on this box";
+
+/// D5: a re-confirmed pin stays because the head no longer holds every pinned path.
+pub const PIN_PATH_GONE: &str = "a pinned path is not at the head";
+
+/// D5: a person's pin in a project without a repo.
+pub const PINS_NEED_A_REPO: &str = "pins need a git repo; this project has none";
+
+/// D5: a person's pin where no repo of the project is checked out on this box.
+pub const NO_CHECKOUT_HERE: &str = "no repo of this project is checked out on this box";
+
+/// D5: a person's pin whose chosen repo's head lacks `missing`; nothing was written.
+#[must_use]
+pub fn not_at_head(repo: &str, branch: &str, missing: &[String]) -> String {
+    format!(
+        "not at {repo} {branch} head: {}; nothing was written",
+        missing.join(", ")
+    )
+}
+
+/// D5: a person's pin where the only checkouts here have no head on their default branch.
+#[must_use]
+pub fn no_head_here(repo: &str, branch: &str) -> String {
+    format!("{repo} has no {branch} head on this box; nothing was written")
+}
+
+/// D5: a person's pin where the only checkouts here could not be read.
+#[must_use]
+pub fn unreadable_here(repo: &str, error: &str) -> String {
+    format!("cannot read {repo} on this box: {error}; nothing was written")
+}
+
+/// What a re-confirm did with the entry's pin (MOD-166 M3 D5). `Copy`, so [`MemoryWrite`] stays
+/// `Copy` (A2): the reason is a fixed sentence, and the new commit is the re-read entry's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PinMove {
+    /// The pin's commit moved to its repo's head on this box, which holds every pinned path.
+    Moved,
+    /// The re-confirm landed and the pin stayed where it was, so the sweep may flag the entry
+    /// again.
+    Kept {
+        /// Why: one of `PIN_REPO_GONE`, `PIN_NOT_CHECKED_OUT`, `PIN_NO_HEAD`, `PIN_UNREADABLE`
+        /// or `PIN_PATH_GONE`.
+        why: &'static str,
+    },
+    /// The entry has no pin.
+    Unpinned,
+}
+
+/// What [`StoreRequest::MemoryDetail`] answers beside the entry the pane already lists (MOD-166
+/// M3 D6).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct MemoryDetail {
+    /// The entry's revisions in `version` order, oldest first, as the store answers them.
+    pub revisions: Vec<MemoryRevision>,
+    /// The recent runs whose prompts showed the entry, newest first (D2's window).
+    pub showings: Vec<MemoryShowing>,
+    /// The project's repos by name order, for the pin line.
+    pub repos: Vec<(RepoId, String)>,
+    /// The key of the entry's provenance item; `None` for a person's entry, or once the item is
+    /// gone.
+    pub item_key: Option<String>,
 }
 
 /// What a landed memory write did, carried by [`StoreReply::MemoryWritten`] beside the re-read
@@ -75,6 +183,25 @@ pub enum MemoryWrite {
         /// The entry that replaced it.
         new: MemoryEntryId,
     },
+    /// [`StoreRequest::ReconfirmMemoryEntry`] at the head (MOD-166 M3 D5).
+    Reconfirmed {
+        /// The entry.
+        id: MemoryEntryId,
+        /// What happened to its pin.
+        pin: PinMove,
+    },
+    /// [`StoreRequest::SetMemoryTrusted`] at the head.
+    Trusted {
+        /// The entry.
+        id: MemoryEntryId,
+        /// The mark written.
+        trusted: bool,
+    },
+    /// [`StoreRequest::SetMemoryFacts`] at the head: the pin and the stamps replaced.
+    FactsSet {
+        /// The entry.
+        id: MemoryEntryId,
+    },
 }
 
 impl MemoryWrite {
@@ -86,6 +213,9 @@ impl MemoryWrite {
             Self::Amended { .. } => REQUEST_NAMES[2],
             Self::Retired { .. } => REQUEST_NAMES[3],
             Self::Superseded { .. } => REQUEST_NAMES[4],
+            Self::Reconfirmed { .. } => REQUEST_NAMES[6],
+            Self::Trusted { .. } => REQUEST_NAMES[7],
+            Self::FactsSet { .. } => REQUEST_NAMES[8],
         }
     }
 
@@ -93,7 +223,12 @@ impl MemoryWrite {
     #[must_use]
     pub const fn entry(self) -> MemoryEntryId {
         match self {
-            Self::Created { id } | Self::Amended { id, .. } | Self::Retired { id } => id,
+            Self::Created { id }
+            | Self::Amended { id, .. }
+            | Self::Retired { id }
+            | Self::Reconfirmed { id, .. }
+            | Self::Trusted { id, .. }
+            | Self::FactsSet { id } => id,
             Self::Superseded { new, .. } => new,
         }
     }
@@ -110,9 +245,10 @@ pub fn states(all: bool) -> Option<Vec<MemoryState>> {
 ///
 /// # Errors
 /// [`StoreError::Unreachable`] with `DATABASE_UNREACHABLE` for a write offline, before anything
-/// is sent; the store's own refusal otherwise (a subject clash with a live holder is answered as
-/// [`StoreReply::MemorySubjectTaken`] instead); [`StoreError::Backend`] for a request that is not
-/// one of this module's five.
+/// is sent, and for the detail too; the store's own refusal otherwise (a subject clash with a live
+/// holder is answered as [`StoreReply::MemorySubjectTaken`] instead); a person's pin D5 refuses as
+/// a [`StoreError::Constraint`] sentence; [`StoreError::Backend`] for a request that is not one of
+/// this module's nine.
 pub async fn serve(backend: &Backend, request: &StoreRequest) -> Result<StoreReply> {
     match request {
         StoreRequest::MemoryEntries { project, all } => Ok(StoreReply::Memory {
@@ -238,7 +374,111 @@ pub async fn serve(backend: &Backend, request: &StoreRequest) -> Result<StoreRep
                 }
             }
         }
-        // `try_serve` routes exactly this module's five variants here, so the last arm is
+        StoreRequest::MemoryDetail { project, id } => {
+            let writer = write_access(backend)?;
+            let detail = MemoryDetail {
+                revisions: backend.memory_revisions(*id).await?.unwrap_or_default(),
+                showings: writer.memory_showings(*id).await?,
+                repos: writer
+                    .repos(*project)
+                    .await?
+                    .into_iter()
+                    .map(|repo| (repo.id, repo.name))
+                    .collect(),
+                item_key: item_key(backend, *project, *id).await?,
+            };
+            Ok(StoreReply::MemoryDetail {
+                project: *project,
+                id: *id,
+                detail: Box::new(detail),
+            })
+        }
+        StoreRequest::ReconfirmMemoryEntry {
+            project,
+            all,
+            id,
+            expected,
+        } => {
+            let writer = write_access(backend)?;
+            let me = backend.this_user().await?;
+            let here = backend.box_info().await?.map(|row| row.box_id);
+            let pin = entry(backend, *project, *id)
+                .await?
+                .and_then(|row| row.freshness.pin);
+            let (moved, pin_commit) = match pin {
+                Some(pin) => pin_move(&writer, *project, here, &pin).await?,
+                None => (PinMove::Unpinned, None),
+            };
+            let reconfirm = MemoryReconfirm {
+                pin_commit,
+                author_id: me,
+                box_id: here,
+            };
+            match writer
+                .reconfirm_memory_entry(*id, *expected, reconfirm)
+                .await?
+            {
+                MemoryUpdate::Updated(row) => {
+                    let landed = MemoryWrite::Reconfirmed {
+                        id: row.id,
+                        pin: moved,
+                    };
+                    Ok(written(backend, *project, *all, landed).await)
+                }
+                MemoryUpdate::Diverged { head, .. } => stale(backend, *project, *all, head).await,
+            }
+        }
+        StoreRequest::SetMemoryTrusted {
+            project,
+            all,
+            id,
+            expected,
+            trusted,
+        } => {
+            let writer = write_access(backend)?;
+            let me = backend.this_user().await?;
+            let box_id = backend.box_info().await?.map(|row| row.box_id);
+            match writer
+                .set_memory_trusted(*id, *expected, *trusted, me, box_id)
+                .await?
+            {
+                MemoryUpdate::Updated(row) => {
+                    let landed = MemoryWrite::Trusted {
+                        id: row.id,
+                        trusted: *trusted,
+                    };
+                    Ok(written(backend, *project, *all, landed).await)
+                }
+                MemoryUpdate::Diverged { head, .. } => stale(backend, *project, *all, head).await,
+            }
+        }
+        StoreRequest::SetMemoryFacts {
+            project,
+            all,
+            id,
+            expected,
+            paths,
+            keys,
+        } => {
+            let writer = write_access(backend)?;
+            let me = backend.this_user().await?;
+            let here = backend.box_info().await?.map(|row| row.box_id);
+            let facts = MemoryFacts {
+                pin: person_pin(&writer, *project, here, paths).await?,
+                requirement_keys: keys.clone(),
+            };
+            match writer
+                .set_memory_facts(*id, *expected, facts, me, here)
+                .await?
+            {
+                MemoryUpdate::Updated(row) => {
+                    let landed = MemoryWrite::FactsSet { id: row.id };
+                    Ok(written(backend, *project, *all, landed).await)
+                }
+                MemoryUpdate::Diverged { head, .. } => stale(backend, *project, *all, head).await,
+            }
+        }
+        // `try_serve` routes exactly this module's nine variants here, so the last arm is
         // unreachable from the shell; a caller that reached it anyway is told which request it
         // sent.
         other => Err(StoreError::Backend(format!(
@@ -246,6 +486,193 @@ pub async fn serve(backend: &Backend, request: &StoreRequest) -> Result<StoreRep
             other.name()
         ))),
     }
+}
+
+/// The entry `id` of `project` in any state, or `None` when the project holds no such entry.
+async fn entry(
+    backend: &Backend,
+    project: ProjectId,
+    id: MemoryEntryId,
+) -> Result<Option<MemoryEntry>> {
+    Ok(backend
+        .memory_entries(project, None)
+        .await?
+        .unwrap_or_default()
+        .into_iter()
+        .find(|row| row.id == id))
+}
+
+/// D6: the key of entry `id`'s provenance item; `None` for a person's entry, an unknown entry, or
+/// an item since deleted.
+async fn item_key(
+    backend: &Backend,
+    project: ProjectId,
+    id: MemoryEntryId,
+) -> Result<Option<String>> {
+    let item = entry(backend, project, id)
+        .await?
+        .and_then(|row| row.provenance)
+        .and_then(|provenance| provenance.item_id);
+    match item {
+        Some(item) => Ok(backend.item(item).await?.map(|row| row.key)),
+        None => Ok(None),
+    }
+}
+
+/// This box's checkout of `repo`, from its `repo_box_path` row; `None` without a box or a row.
+async fn checkout(writer: &Writer, repo: RepoId, here: Option<BoxId>) -> Result<Option<PathBuf>> {
+    let Some(here) = here else {
+        return Ok(None);
+    };
+    Ok(writer
+        .repo_box_paths(repo)
+        .await?
+        .into_iter()
+        .find(|row| row.box_id == here)
+        .map(|row| PathBuf::from(row.local_path)))
+}
+
+/// A checkout's head, and those of the asked paths it holds, in the order asked.
+struct Head {
+    /// The default branch's commit.
+    commit: String,
+    /// The paths that commit's tree holds.
+    held: Vec<String>,
+}
+
+/// D5: the head of `branch` in the checkout at `path` and those of `paths` it holds, or `None`
+/// when the branch does not exist there. Both are `gix` reads, so they run off the runtime.
+///
+/// # Errors
+/// The read's failure as a sentence.
+async fn head_holding(
+    path: PathBuf,
+    branch: String,
+    paths: Vec<String>,
+) -> std::result::Result<Option<Head>, String> {
+    tokio::task::spawn_blocking(move || {
+        let Some(commit) = git::branch_target(&path, &branch).map_err(|err| err.to_string())?
+        else {
+            return Ok(None);
+        };
+        let held = git::paths_at(&path, &commit, &paths).map_err(|err| err.to_string())?;
+        Ok(Some(Head { commit, held }))
+    })
+    .await
+    .map_err(|err| format!("the git read did not finish: {err}"))?
+}
+
+/// D5: where a re-confirm puts the entry's `pin`. It moves to its repo's head on this box when
+/// that head holds every pinned path; otherwise it stays, and the outcome says why.
+async fn pin_move(
+    writer: &Writer,
+    project: ProjectId,
+    here: Option<BoxId>,
+    pin: &MemoryPin,
+) -> Result<(PinMove, Option<String>)> {
+    let kept = |why| Ok((PinMove::Kept { why }, None));
+    let Some(repo_id) = pin.repo_id else {
+        return kept(PIN_REPO_GONE);
+    };
+    let Some(repo) = writer
+        .repos(project)
+        .await?
+        .into_iter()
+        .find(|repo| repo.id == repo_id)
+    else {
+        return kept(PIN_REPO_GONE);
+    };
+    let Some(path) = checkout(writer, repo.id, here).await? else {
+        return kept(PIN_NOT_CHECKED_OUT);
+    };
+    match head_holding(path, repo.default_branch, pin.paths.clone()).await {
+        Ok(Some(head)) if head.held.len() == pin.paths.len() => {
+            Ok((PinMove::Moved, Some(head.commit)))
+        }
+        Ok(Some(_)) => kept(PIN_PATH_GONE),
+        Ok(None) => kept(PIN_NO_HEAD),
+        Err(err) => {
+            tracing::warn!(repo = %repo.id, %err, "a re-confirm could not read its pin's repo");
+            kept(PIN_UNREADABLE)
+        }
+    }
+}
+
+/// D5: a person's pin over `raw` paths, or `None` for no paths (which clears the pin). Every
+/// project repo with a checkout here is read; the pin goes to the repo whose head holds the most
+/// of the paths (a tie: the primary, then id order, the capture's `pin_of` rule), and is refused
+/// unless that repo holds every one.
+///
+/// # Errors
+/// [`StoreError::Constraint`] with [`PINS_NEED_A_REPO`], [`NO_CHECKOUT_HERE`],
+/// [`not_at_head`], [`no_head_here`] or [`unreadable_here`]: nothing is written.
+async fn person_pin(
+    writer: &Writer,
+    project: ProjectId,
+    here: Option<BoxId>,
+    raw: &[String],
+) -> Result<Option<NewMemoryPin>> {
+    let mut paths: Vec<String> = Vec::new();
+    for raw in raw {
+        // A path that does not normalise is passed on as typed: the store refuses it.
+        let path = normalise_pin_path(raw).unwrap_or_else(|| raw.clone());
+        if !paths.contains(&path) {
+            paths.push(path);
+        }
+    }
+    if paths.is_empty() {
+        return Ok(None);
+    }
+    let mut repos = writer.repos(project).await?;
+    if repos.is_empty() {
+        return Err(StoreError::Constraint(PINS_NEED_A_REPO.to_owned()));
+    }
+    repos.sort_by_key(|repo| (!repo.is_primary, repo.id));
+    let mut best: Option<(Repo, Head)> = None;
+    let mut problem: Option<String> = None;
+    for repo in repos {
+        let Some(path) = checkout(writer, repo.id, here).await? else {
+            continue;
+        };
+        match head_holding(path, repo.default_branch.clone(), paths.clone()).await {
+            Ok(Some(head)) => {
+                if best
+                    .as_ref()
+                    .is_none_or(|(_, kept)| head.held.len() > kept.held.len())
+                {
+                    best = Some((repo, head));
+                }
+            }
+            Ok(None) => {
+                problem.get_or_insert_with(|| no_head_here(&repo.name, &repo.default_branch));
+            }
+            Err(err) => {
+                problem.get_or_insert_with(|| unreadable_here(&repo.name, &err));
+            }
+        }
+    }
+    let Some((repo, head)) = best else {
+        return Err(StoreError::Constraint(
+            problem.unwrap_or_else(|| NO_CHECKOUT_HERE.to_owned()),
+        ));
+    };
+    if head.held.len() < paths.len() {
+        let missing: Vec<String> = paths
+            .iter()
+            .filter(|path| !head.held.contains(path))
+            .cloned()
+            .collect();
+        return Err(StoreError::Constraint(not_at_head(
+            &repo.name,
+            &repo.default_branch,
+            &missing,
+        )));
+    }
+    Ok(Some(NewMemoryPin {
+        repo_id: repo.id,
+        commit: head.commit,
+        paths,
+    }))
 }
 
 /// The writer, or the refusal every memory write answers offline, before anything is sent.
@@ -320,15 +747,27 @@ async fn clash(
 
 #[cfg(test)]
 mod tests {
-    use super::{MemoryWrite, READ_NAME, REQUEST_NAMES, is_write, serve, states};
+    use super::{
+        DETAIL_NAME, MemoryWrite, NO_CHECKOUT_HERE, PIN_PATH_GONE, PINS_NEED_A_REPO, PinMove,
+        READ_NAME, REQUEST_NAMES, WRITE_NAMES, is_write, not_at_head, serve, states,
+    };
     use crate::store_worker::{self, StoreReply, StoreRequest};
+    use chrono::Utc;
     use htui_core::fixtures::ids;
     use htui_core::model::{
-        MemoryBody, MemoryEntry, MemoryEntryId, MemoryKind, MemoryState, MemorySubject, ProjectId,
+        CAPTURE_KEY, MemoryBody, MemoryCitation, MemoryEntry, MemoryEntryId, MemoryEvidence,
+        MemoryFacts, MemoryKind, MemoryState, MemorySubject, NewMemoryPin, NewRepo, NewRunMemory,
+        NewRunStep, ProjectId, Repo, RepoBoxPath, RepoId, RunMemoryWrite, StepId, StepRole,
     };
     use htui_core::scrub::MinimalScrubber;
-    use htui_core::store::{MemStore, StoreError};
+    use htui_core::store::{
+        MEMORY_FACTS_PERSON_ONLY, MemStore, ReadStore as _, StepFence, StoreError, WriteStore as _,
+    };
+    use htui_orch::isolate::git::testkit::{commit_file, commit_removal, repo_with_one_commit};
+    use htui_orch::isolate::git::{branch_target, repo_facts};
     use htui_store::{Backend, CacheStore, DATABASE_UNREACHABLE};
+    use serde_json::json;
+    use tempfile::TempDir;
 
     fn demo() -> Backend {
         Backend::memory(MemStore::demo())
@@ -385,6 +824,169 @@ mod tests {
         }
     }
 
+    fn detail(id: MemoryEntryId) -> StoreRequest {
+        StoreRequest::MemoryDetail {
+            project: ids::PROJECT_HTUI,
+            id,
+        }
+    }
+
+    fn reconfirm(id: MemoryEntryId, expected: i32) -> StoreRequest {
+        StoreRequest::ReconfirmMemoryEntry {
+            project: ids::PROJECT_HTUI,
+            all: false,
+            id,
+            expected,
+        }
+    }
+
+    fn trust(id: MemoryEntryId, expected: i32, trusted: bool) -> StoreRequest {
+        StoreRequest::SetMemoryTrusted {
+            project: ids::PROJECT_HTUI,
+            all: false,
+            id,
+            expected,
+            trusted,
+        }
+    }
+
+    fn facts(id: MemoryEntryId, expected: i32, paths: &[&str], keys: &[&str]) -> StoreRequest {
+        StoreRequest::SetMemoryFacts {
+            project: ids::PROJECT_HTUI,
+            all: false,
+            id,
+            expected,
+            paths: paths.iter().map(|path| (*path).to_owned()).collect(),
+            keys: keys.iter().map(|key| (*key).to_owned()).collect(),
+        }
+    }
+
+    /// A store and the demo backend over it, so a test can seed rows the worker never writes.
+    fn seeded() -> (MemStore, Backend) {
+        let store = MemStore::demo();
+        (store.clone(), Backend::memory(store))
+    }
+
+    /// A repo of `htui` named `name`, its checkout on the demo box: a fresh repository whose one
+    /// commit holds `f`. The branch is read from the repository, never assumed (A12).
+    async fn checkout(store: &MemStore, name: &str, primary: bool) -> (TempDir, Repo) {
+        let dir = tempfile::tempdir().expect("a checkout directory");
+        repo_with_one_commit(dir.path());
+        let branch = repo_facts(dir.path())
+            .expect("the repository reads")
+            .and_then(|facts| facts.branch)
+            .expect("HEAD names a branch");
+        let repo = store
+            .create_repo(NewRepo {
+                id: RepoId::new(),
+                project_id: ids::PROJECT_HTUI,
+                name: name.to_owned(),
+                remote_url: None,
+                default_branch: branch,
+                is_primary: primary,
+            })
+            .await
+            .expect("the repo lands");
+        store
+            .upsert_repo_box_path(&RepoBoxPath {
+                repo_id: repo.id,
+                box_id: ids::BOX,
+                local_path: dir.path().display().to_string(),
+                updated_at: Utc::now(),
+            })
+            .await
+            .expect("the checkout lands");
+        (dir, repo)
+    }
+
+    /// The head of `repo`'s default branch in `dir`.
+    fn head_of(dir: &TempDir, repo: &Repo) -> String {
+        branch_target(dir.path(), &repo.default_branch)
+            .expect("the branch reads")
+            .expect("the branch has a head")
+    }
+
+    /// The entry `id` in every state, as the store holds it now.
+    async fn stored(backend: &Backend, id: MemoryEntryId) -> MemoryEntry {
+        entries(backend, true)
+            .await
+            .into_iter()
+            .find(|entry| entry.id == id)
+            .expect("the entry is listed")
+    }
+
+    /// Pins `entry` to `repo` at `commit` over `paths`, through the store.
+    async fn pin(
+        store: &MemStore,
+        entry: &MemoryEntry,
+        repo: &Repo,
+        commit: &str,
+        paths: &[&str],
+    ) -> MemoryEntry {
+        let facts = MemoryFacts {
+            pin: Some(NewMemoryPin {
+                repo_id: repo.id,
+                commit: commit.to_owned(),
+                paths: paths.iter().map(|path| (*path).to_owned()).collect(),
+            }),
+            requirement_keys: Vec::new(),
+        };
+        match store
+            .set_memory_facts(entry.id, entry.version, facts, ids::USER, Some(ids::BOX))
+            .await
+            .expect("the pin lands")
+        {
+            htui_core::model::MemoryUpdate::Updated(row) => row,
+            other => panic!("the pin answered {other:?}"),
+        }
+    }
+
+    /// A run's entry, written by a capture stage of the demo's `RUN_1`.
+    async fn run_entry(store: &MemStore, title: &str) -> MemoryEntry {
+        let step = store
+            .create_step(NewRunStep {
+                id: StepId::new(),
+                run_id: ids::RUN_1,
+                position: -4,
+                attempt: 1,
+                fanout_index: 0,
+                phase_name: "capture".to_owned(),
+                agent_id: Some(ids::AGENT_CLAUDE),
+                model: Some("light".to_owned()),
+                role: StepRole::Stage,
+                parent_step_id: None,
+                node_key: Some(CAPTURE_KEY.to_owned()),
+            })
+            .await
+            .expect("the capture step lands")
+            .id;
+        let new = NewRunMemory {
+            id: MemoryEntryId::new(),
+            kind: MemoryKind::Gotcha,
+            subject: subject(title),
+            body: body("Written by a run."),
+            evidence: MemoryEvidence {
+                citations: vec![MemoryCitation {
+                    step_id: step,
+                    quote: "a quote".to_owned(),
+                }],
+            },
+            commit: None,
+            pin: None,
+            requirements: Vec::new(),
+            carry_stamps: Vec::new(),
+            supersedes: None,
+        };
+        match store
+            .write_run_memory(StepFence::Unleased, step, new)
+            .await
+            .expect("the run's entry lands")
+        {
+            RunMemoryWrite::Created(row) => row,
+            other => panic!("the capture answered {other:?}"),
+        }
+    }
+
     /// Creates `title` in `htui` and answers the landed entry.
     async fn created(backend: &Backend, title: &str) -> MemoryEntry {
         match serve(backend, &create(ids::PROJECT_HTUI, false, title)).await {
@@ -430,24 +1032,55 @@ mod tests {
             amend(id, 1, "A subject", "A body."),
             retire(id, 1),
             supersede(id, 1, "A subject"),
+            detail(id),
+            reconfirm(id, 1),
+            trust(id, 1, true),
+            facts(id, 1, &["src"], &["R-X-1"]),
         ];
         let names: Vec<&str> = samples.iter().map(StoreRequest::name).collect();
         assert_eq!(names, REQUEST_NAMES);
         assert_eq!(READ_NAME, REQUEST_NAMES[0]);
+        assert_eq!(DETAIL_NAME, REQUEST_NAMES[5]);
+        // A3: the two reads are the list and the detail; the other seven write.
         for (index, name) in REQUEST_NAMES.iter().enumerate() {
-            assert_eq!(is_write(name), index > 0, "{name}");
+            assert_eq!(is_write(name), index != 0 && index != 5, "{name}");
         }
+        assert_eq!(WRITE_NAMES.len(), 7);
         assert!(!is_write("requirements"));
 
         let outcomes = [
-            MemoryWrite::Created { id },
-            MemoryWrite::Amended { id, version: 2 },
-            MemoryWrite::Retired { id },
-            MemoryWrite::Superseded { old: id, new: id },
+            (MemoryWrite::Created { id }, 1),
+            (MemoryWrite::Amended { id, version: 2 }, 2),
+            (MemoryWrite::Retired { id }, 3),
+            (MemoryWrite::Superseded { old: id, new: id }, 4),
+            (
+                MemoryWrite::Reconfirmed {
+                    id,
+                    pin: PinMove::Kept { why: PIN_PATH_GONE },
+                },
+                6,
+            ),
+            (MemoryWrite::Trusted { id, trusted: true }, 7),
+            (MemoryWrite::FactsSet { id }, 8),
         ];
-        for (outcome, request) in outcomes.iter().zip(&samples[1..]) {
-            assert_eq!(outcome.name(), request.name(), "{outcome:?}");
+        for (outcome, at) in outcomes {
+            assert_eq!(outcome.name(), samples[at].name(), "{outcome:?}");
+            assert_eq!(outcome.entry(), id, "{outcome:?}");
         }
+    }
+
+    /// A3: paths and keys are not secrets, so the facts request prints them.
+    #[test]
+    fn a_facts_request_prints_its_paths_and_keys() {
+        let shown = format!(
+            "{:?}",
+            facts(MemoryEntryId::new(), 3, &["src/lib.rs"], &["R-X-1"])
+        );
+
+        assert!(
+            shown.contains("src/lib.rs") && shown.contains("R-X-1"),
+            "{shown}"
+        );
     }
 
     /// `StoreRequest` derives `Debug`; a subject and a body are user prose, so a request prints
@@ -731,6 +1364,11 @@ mod tests {
             amend(id, 1, "A subject", "A body."),
             retire(id, 1),
             supersede(id, 1, "A subject"),
+            // D6, D11: the detail reads unmirrored rows, so it is refused offline as a write is.
+            detail(id),
+            reconfirm(id, 1),
+            trust(id, 1, false),
+            facts(id, 1, &["f"], &[]),
         ];
         for write in &writes {
             assert_eq!(
@@ -761,9 +1399,10 @@ mod tests {
         );
     }
 
-    /// The shell's `serve` routes the five here: a read answers `Memory`, and each write lands.
+    /// The shell's `serve` routes the nine here: a read answers `Memory`, the detail answers
+    /// `MemoryDetail`, and each write lands.
     #[tokio::test]
-    async fn try_serve_routes_the_five() {
+    async fn try_serve_routes_the_nine() {
         let backend = demo();
         let read = StoreRequest::MemoryEntries {
             project: ids::PROJECT_HTUI,
@@ -783,9 +1422,23 @@ mod tests {
         else {
             panic!("the create is routed")
         };
+        match store_worker::serve(&backend, &detail(id)).await {
+            StoreReply::MemoryDetail {
+                project,
+                id: read,
+                detail,
+            } => {
+                assert_eq!((project, read), (ids::PROJECT_HTUI, id));
+                assert_eq!(detail.revisions.len(), 1);
+            }
+            other => panic!("the detail answered {other:?}"),
+        }
         let writes = [
-            (amend(id, 1, "Alpha", "Two."), "amend_memory_entry"),
-            (supersede(id, 2, "Alpha"), "supersede_memory_entry"),
+            (reconfirm(id, 1), "reconfirm_memory_entry"),
+            (trust(id, 2, true), "set_memory_trusted"),
+            (facts(id, 3, &[], &[]), "set_memory_facts"),
+            (amend(id, 4, "Alpha", "Two."), "amend_memory_entry"),
+            (supersede(id, 5, "Alpha"), "supersede_memory_entry"),
         ];
         for (write, name) in writes {
             match store_worker::serve(&backend, &write).await {
@@ -800,5 +1453,332 @@ mod tests {
             panic!("the retire is routed")
         };
         assert_eq!(written.name(), "retire_memory_entry");
+    }
+
+    /// The landed write's outcome, or a panic naming what came instead.
+    async fn landed(backend: &Backend, request: &StoreRequest) -> MemoryWrite {
+        match serve(backend, request).await {
+            Ok(StoreReply::MemoryWritten {
+                written,
+                entries: Ok(_),
+                ..
+            }) => written,
+            other => panic!("{} answered {other:?}", request.name()),
+        }
+    }
+
+    /// The constraint `request` is refused with, through the worker's `serve`; the shell's
+    /// `serve` answers it as `Failed` naming the request.
+    async fn refused(backend: &Backend, request: &StoreRequest) -> String {
+        let refusal = match serve(backend, request).await {
+            Err(StoreError::Constraint(refusal)) => refusal,
+            other => panic!("{} answered {other:?}", request.name()),
+        };
+        match store_worker::serve(backend, request).await {
+            StoreReply::Failed {
+                request: name,
+                message,
+            } => {
+                assert_eq!(name, request.name());
+                assert!(message.contains(&refusal), "{message}");
+            }
+            other => panic!("{} answered {other:?}", request.name()),
+        }
+        refusal
+    }
+
+    /// D6: the detail answers the entry's revisions in version order, the runs that showed it,
+    /// the project's repo names and the provenance item's key.
+    #[tokio::test]
+    async fn detail_answers_revisions_showings_repos_and_the_item_key() {
+        let (store, backend) = seeded();
+        let (_dir, repo) = checkout(&store, "core", true).await;
+        let entry = run_entry(&store, "Linker").await;
+        let trusted = landed(&backend, &trust(entry.id, entry.version, true)).await;
+        assert_eq!(
+            trusted,
+            MemoryWrite::Trusted {
+                id: entry.id,
+                trusted: true
+            }
+        );
+        let trim = json!({
+            "v": 7,
+            "sections": [],
+            "memory": { "shown": [{ "id": entry.id.to_string(), "version": 1 }], "total": 1 },
+        });
+        store
+            .set_step_prompt(StepFence::Unleased, ids::STEP_PRD, "sha256:shown", &trim)
+            .await
+            .expect("the prompt record lands");
+        let run = store
+            .run(ids::RUN_1)
+            .await
+            .expect("the run reads")
+            .expect("RUN_1 exists");
+        let item = store
+            .item(run.item_id.expect("RUN_1 has an item"))
+            .await
+            .expect("the item reads")
+            .expect("the item exists");
+
+        let reply = serve(&backend, &detail(entry.id)).await;
+
+        let Ok(StoreReply::MemoryDetail {
+            project,
+            id,
+            detail: answer,
+        }) = reply
+        else {
+            panic!("the detail answered {reply:?}")
+        };
+        assert_eq!((project, id), (ids::PROJECT_HTUI, entry.id));
+        assert_eq!(
+            answer
+                .revisions
+                .iter()
+                .map(|revision| revision.version)
+                .collect::<Vec<_>>(),
+            [1, 2]
+        );
+        assert_eq!(
+            answer
+                .showings
+                .iter()
+                .map(|showing| (showing.run_id, showing.steps))
+                .collect::<Vec<_>>(),
+            [(ids::RUN_1, 1)]
+        );
+        assert_eq!(answer.repos, [(repo.id, "core".to_owned())]);
+        assert_eq!(answer.item_key.as_deref(), Some(item.key.as_str()));
+
+        let person = created(&backend, "Mine").await;
+        let Ok(StoreReply::MemoryDetail { detail: answer, .. }) =
+            serve(&backend, &detail(person.id)).await
+        else {
+            panic!("the person's detail is answered")
+        };
+        assert_eq!(answer.item_key, None, "a person's entry has no item");
+        assert!(answer.showings.is_empty());
+    }
+
+    #[tokio::test]
+    async fn trust_toggles_and_answers_trusted() {
+        let backend = demo();
+        let alpha = created(&backend, "Alpha").await;
+
+        let on = landed(&backend, &trust(alpha.id, 1, true)).await;
+        assert_eq!(
+            on,
+            MemoryWrite::Trusted {
+                id: alpha.id,
+                trusted: true
+            }
+        );
+        assert!(stored(&backend, alpha.id).await.freshness.trusted);
+
+        let off = landed(&backend, &trust(alpha.id, 2, false)).await;
+        assert_eq!(
+            off,
+            MemoryWrite::Trusted {
+                id: alpha.id,
+                trusted: false
+            }
+        );
+        let row = stored(&backend, alpha.id).await;
+        assert!(!row.freshness.trusted);
+        assert_eq!(row.version, 3);
+    }
+
+    #[tokio::test]
+    async fn reconfirm_of_an_unpinned_entry_answers_unpinned() {
+        let backend = demo();
+        let alpha = created(&backend, "Alpha").await;
+
+        let written = landed(&backend, &reconfirm(alpha.id, alpha.version)).await;
+
+        assert_eq!(
+            written,
+            MemoryWrite::Reconfirmed {
+                id: alpha.id,
+                pin: PinMove::Unpinned
+            }
+        );
+        assert_eq!(stored(&backend, alpha.id).await.version, 2);
+    }
+
+    /// D5: a pin whose repo is checked out here and whose every path is at the head moves to the
+    /// head; with a path gone it stays, and the outcome says why.
+    #[tokio::test]
+    async fn reconfirm_moves_a_held_pin_to_the_head_and_keeps_one_with_a_path_gone() {
+        let (store, backend) = seeded();
+        let (dir, repo) = checkout(&store, "core", true).await;
+        let first = head_of(&dir, &repo);
+        commit_file(dir.path(), "g", "second\n", "two");
+        let alpha = created(&backend, "Alpha").await;
+        let alpha = pin(&store, &alpha, &repo, &first, &["f", "g"]).await;
+        let head = head_of(&dir, &repo);
+        assert_ne!(head, first);
+
+        let moved = landed(&backend, &reconfirm(alpha.id, alpha.version)).await;
+
+        assert_eq!(
+            moved,
+            MemoryWrite::Reconfirmed {
+                id: alpha.id,
+                pin: PinMove::Moved
+            }
+        );
+        let row = stored(&backend, alpha.id).await;
+        let held = row.freshness.pin.expect("still pinned");
+        assert_eq!(held.commit, head, "the pin moved to the head");
+        assert_eq!(held.box_id, Some(ids::BOX));
+
+        commit_removal(dir.path(), "g", "three");
+        let kept = landed(&backend, &reconfirm(row.id, row.version)).await;
+
+        assert_eq!(
+            kept,
+            MemoryWrite::Reconfirmed {
+                id: alpha.id,
+                pin: PinMove::Kept { why: PIN_PATH_GONE }
+            }
+        );
+        let row = stored(&backend, alpha.id).await;
+        assert_eq!(
+            row.freshness.pin.expect("still pinned").commit,
+            head,
+            "a pin whose path is gone stays where it was"
+        );
+    }
+
+    /// D5: the pin goes to the repo whose head holds the most paths; the primary does not win
+    /// when another repo holds every path.
+    #[tokio::test]
+    async fn set_facts_pins_the_repo_whose_head_holds_every_path() {
+        let (store, backend) = seeded();
+        let (_main_dir, _main) = checkout(&store, "main-repo", true).await;
+        let (dir, other) = checkout(&store, "other", false).await;
+        commit_file(dir.path(), "g", "two\n", "two");
+        let head = head_of(&dir, &other);
+        let alpha = created(&backend, "Alpha").await;
+
+        let written = landed(
+            &backend,
+            &facts(alpha.id, alpha.version, &["./g", "f"], &[]),
+        )
+        .await;
+
+        assert_eq!(written, MemoryWrite::FactsSet { id: alpha.id });
+        let held = stored(&backend, alpha.id)
+            .await
+            .freshness
+            .pin
+            .expect("pinned");
+        assert_eq!(held.repo_id, Some(other.id));
+        assert_eq!(held.commit, head);
+        assert_eq!(held.paths, ["g", "f"], "normalised, in the order given");
+        assert_eq!(held.box_id, Some(ids::BOX));
+
+        let cleared = stored(&backend, alpha.id).await;
+        let written = landed(&backend, &facts(alpha.id, cleared.version, &[], &[])).await;
+        assert_eq!(written, MemoryWrite::FactsSet { id: alpha.id });
+        assert_eq!(
+            stored(&backend, alpha.id).await.freshness.pin,
+            None,
+            "no paths clears the pin"
+        );
+    }
+
+    /// D5: a person is told rather than trimmed: unless the chosen repo holds every path, nothing
+    /// is written and the refusal names the missing ones.
+    #[tokio::test]
+    async fn a_missing_path_refuses_naming_it_and_writes_nothing() {
+        let (store, backend) = seeded();
+        let (_dir, repo) = checkout(&store, "core", true).await;
+        let alpha = created(&backend, "Alpha").await;
+
+        let refusal = refused(
+            &backend,
+            &facts(alpha.id, alpha.version, &["f", "nope", "gone/x"], &[]),
+        )
+        .await;
+
+        assert_eq!(
+            refusal,
+            not_at_head(
+                "core",
+                &repo.default_branch,
+                &["nope".to_owned(), "gone/x".to_owned()]
+            )
+        );
+        assert!(refusal.contains("nope, gone/x"), "{refusal}");
+        assert!(refusal.ends_with("nothing was written"), "{refusal}");
+        let row = stored(&backend, alpha.id).await;
+        assert_eq!(row.version, alpha.version, "nothing was written");
+        assert_eq!(row.freshness.pin, None);
+    }
+
+    #[tokio::test]
+    async fn pins_need_a_repo_and_a_checkout_here() {
+        let (store, backend) = seeded();
+        let alpha = created(&backend, "Alpha").await;
+
+        assert_eq!(
+            refused(&backend, &facts(alpha.id, alpha.version, &["f"], &[])).await,
+            PINS_NEED_A_REPO
+        );
+
+        store
+            .create_repo(NewRepo {
+                id: RepoId::new(),
+                project_id: ids::PROJECT_HTUI,
+                name: "elsewhere".to_owned(),
+                remote_url: None,
+                default_branch: "main".to_owned(),
+                is_primary: true,
+            })
+            .await
+            .expect("the repo lands");
+
+        assert_eq!(
+            refused(&backend, &facts(alpha.id, alpha.version, &["f"], &[])).await,
+            NO_CHECKOUT_HERE
+        );
+        assert_eq!(stored(&backend, alpha.id).await.version, alpha.version);
+    }
+
+    /// D4: pins and keys are a person's entry's; a run's entry is refused by the store.
+    #[tokio::test]
+    async fn facts_on_a_run_entry_are_the_stores_refusal() {
+        let (store, backend) = seeded();
+        let entry = run_entry(&store, "Linker").await;
+
+        assert_eq!(
+            refused(&backend, &facts(entry.id, entry.version, &[], &[])).await,
+            MEMORY_FACTS_PERSON_ONLY
+        );
+    }
+
+    #[tokio::test]
+    async fn a_stale_version_answers_stale_for_the_new_writes() {
+        let backend = demo();
+        let alpha = created(&backend, "Alpha").await;
+        landed(&backend, &trust(alpha.id, 1, true)).await;
+
+        for request in [
+            reconfirm(alpha.id, 1),
+            trust(alpha.id, 1, false),
+            facts(alpha.id, 1, &[], &[]),
+        ] {
+            match serve(&backend, &request).await {
+                Ok(StoreReply::MemoryStale { head, entries, .. }) => {
+                    assert_eq!((head.id, head.version), (alpha.id, 2), "{}", request.name());
+                    assert_eq!(entries.len(), 1);
+                }
+                other => panic!("a stale {} answers stale, not {other:?}", request.name()),
+            }
+        }
+        assert_eq!(stored(&backend, alpha.id).await.version, 2);
     }
 }

@@ -1124,6 +1124,10 @@ impl MemoryPane {
             MemoryWrite::Created { .. } | MemoryWrite::Amended { .. } => "saved",
             MemoryWrite::Retired { .. } => "retired",
             MemoryWrite::Superseded { .. } => "replaced",
+            MemoryWrite::Reconfirmed { .. } => "re-confirmed",
+            MemoryWrite::Trusted { trusted: true, .. } => "trusted",
+            MemoryWrite::Trusted { trusted: false, .. } => "untrusted",
+            MemoryWrite::FactsSet { .. } => "saved",
         };
         match subject {
             Some(subject) => format!("{verb} `{subject}`"),
@@ -1473,6 +1477,9 @@ fn in_flight(busy: &str) -> String {
         "amend_memory_entry" => "saving the entry",
         "retire_memory_entry" => "retiring the entry",
         "supersede_memory_entry" => "replacing the entry",
+        "reconfirm_memory_entry" => "re-confirming the entry",
+        "set_memory_trusted" => "marking the entry",
+        "set_memory_facts" => "saving the pin and keys",
         _ => "writing",
     };
     format!("still {doing} \u{2014} wait for the store's answer")
@@ -1481,11 +1488,11 @@ fn in_flight(busy: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::memory::REQUEST_NAMES;
+    use crate::memory::WRITE_NAMES;
 
     #[test]
     fn a_write_in_flight_reads_in_words() {
-        for name in &REQUEST_NAMES[1..] {
+        for name in &WRITE_NAMES {
             assert!(!in_flight(name).contains("writing"), "{name}");
             assert!(!in_flight(name).contains('_'), "{}", in_flight(name));
         }
