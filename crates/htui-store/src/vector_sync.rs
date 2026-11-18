@@ -47,6 +47,14 @@
 //! the transcripts ([`VectorStore::indexed_of`]), and writes the new events it is given with no
 //! index read and no delete: an event past the cursor is new, and a plan overwrites its turn's
 //! point by ID.
+//!
+//! The credential check (D7) runs when a point is built, and the two kinds are re-checked
+//! unequally (M3 R1). A note's points are rebuilt from its text at every reconcile, so a rule
+//! added to the scrubber removes a note it now matches at the next reconcile. A held transcript
+//! event is in step by its `seq` alone and is never rebuilt, so a new rule reaches the transcript
+//! points only at the next [`PAYLOAD_SCHEMA`](crate::vector::PAYLOAD_SCHEMA) bump (which refills
+//! the collection) or a manual reindex. A cut inside a token run is checked over the whole run,
+//! and a plan's one section is checked again after its cut.
 use crate::vector::{
     ConceptPoint, DocumentRef, IndexedPoint, Owner, PointType, Subject, VectorStore,
 };
@@ -55,6 +63,7 @@ use htui_core::model::{
     OwnerDocument, Project, ProjectId, Requirement, RequirementFilter, RequirementId, Scope,
     SessionEvent, Status, StepId, StepTranscript, TranscriptKey,
 };
+use htui_core::reads::{token_run_end, token_safe_end};
 use htui_core::scrub::{MinimalScrubber, Scrubber};
 use htui_core::store::{IndexChangesStore, ReadStore, StoreError};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -71,9 +80,6 @@ const UPSERT_BATCH: usize = 256;
 /// Longest note or transcript-event text indexed, in UTF-8 bytes (MOD-112 M3 D4), as
 /// `transcript_read` cuts an event.
 pub const INDEXED_TEXT_BYTES: usize = 8 * 1024;
-
-/// Bytes a cut inside a token run backs off at most ([`cut_text`]), as `transcript_read`'s cut.
-const TOKEN_BACK_OFF: usize = 256;
 
 /// The point types the incremental pass reads (MOD-112 M3 D10): every type but transcripts, so
 /// its per-cycle read does not grow with the transcript volume.
@@ -1112,13 +1118,15 @@ pub fn transcript_points(
         return Vec::new();
     };
     let sections = if event.kind == EventKind::Plan {
-        vec![
-            text.chars()
-                .take(MAX_CHUNK_CHARS)
-                .collect::<String>()
-                .trim_end()
-                .to_owned(),
-        ]
+        // M3 R1 L3: the one section is cut out of any token run, and checked again on its own.
+        let end = text
+            .char_indices()
+            .nth(MAX_CHUNK_CHARS)
+            .map_or(text.len(), |(at, _)| at);
+        match indexable(&text[..token_safe_end(&text, end)]) {
+            Some(section) => vec![section],
+            None => return Vec::new(),
+        }
     } else {
         chunk_markdown(&text, MAX_CHUNK_CHARS)
     };
@@ -1148,42 +1156,46 @@ pub fn transcript_points(
 
 /// The text a note or an event is indexed from (MOD-112 M3 D4, D7): `text` cut to
 /// [`INDEXED_TEXT_BYTES`] ([`cut_text`]) and trimmed; `None` when that is blank or when the
-/// pattern rules of a [`MinimalScrubber`] with no known secret still find a credential in it.
+/// pattern rules of a [`MinimalScrubber`] with no known secret still find a credential in it, or
+/// in the text up to the end of the token run the cut fell inside (M3 R1: a credential across the
+/// cut, a JWT of any length, leaves the text out as one inside it does).
 fn indexable(text: &str) -> Option<String> {
-    let text = cut_text(text, INDEXED_TEXT_BYTES).trim();
-    if text.is_empty() {
+    let (cut, checked) = cut_text(text, INDEXED_TEXT_BYTES);
+    let cut = cut.trim();
+    if cut.is_empty() || holds_credential(cut) {
         return None;
     }
+    if checked.len() > cut.len() && holds_credential(checked) {
+        return None;
+    }
+    Some(cut.to_owned())
+}
+
+/// Whether the pattern rules of a [`MinimalScrubber`] with no known secret find a credential in
+/// `text`.
+fn holds_credential(text: &str) -> bool {
     let mut value = serde_json::Value::String(text.to_owned());
     MinimalScrubber::new(Vec::<String>::new())
         .scrub(&mut value)
-        .ok()?;
-    Some(text.to_owned())
+        .is_err()
 }
 
-/// `text` cut to at most `max` bytes on a char boundary. A cut inside a run of credential
-/// characters (`[A-Za-z0-9_.-]`) backs off to the run's start, at most [`TOKEN_BACK_OFF`] bytes,
-/// so the dropped tail never leaves a credential's first characters behind (as
-/// `transcript_read`'s cut, MOD-112 M2 R1).
-fn cut_text(text: &str, max: usize) -> &str {
+/// `text` cut to at most `max` bytes on a char boundary, out of any token run per
+/// `htui_core`'s [`token_safe_end`] (as `transcript_read`'s cut, MOD-112 M2 R1), and the text the
+/// credential check reads: up to the end of the token run the cut fell inside ([`token_run_end`]),
+/// so a credential across the cut is checked whole (M3 R1).
+fn cut_text(text: &str, max: usize) -> (&str, &str) {
     if text.len() <= max {
-        return text;
+        return (text, text);
     }
     let mut end = max;
     while !text.is_char_boundary(end) {
         end -= 1;
     }
-    let bytes = text.as_bytes();
-    let token = |byte: u8| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'-');
-    if end > 0 && token(bytes[end - 1]) && token(bytes[end]) {
-        let floor = end.saturating_sub(TOKEN_BACK_OFF);
-        // Every byte after the answer up to `end` is an ASCII token byte, so it is a boundary.
-        end = bytes[floor..end]
-            .iter()
-            .rposition(|&byte| !token(byte))
-            .map_or(floor, |at| floor + at + 1);
-    }
-    &text[..end]
+    (
+        &text[..token_safe_end(text, end)],
+        &text[..token_run_end(text, end)],
+    )
 }
 
 /// Splits markdown at `#` and `##` headings, then splits any section longer than `max` characters
@@ -2069,9 +2081,12 @@ mod tests {
         document: Mutex<Option<DocumentId>>,
         /// A note the first `index_notes` misses (MOD-112 M3 D10).
         note: Option<NoteId>,
+        /// A step the first `index_transcripts` misses (M3 R1 L6).
+        step: Option<StepId>,
         items_listed: AtomicBool,
         requirements_listed: AtomicBool,
         notes_listed: AtomicBool,
+        transcripts_listed: AtomicBool,
     }
 
     impl<'a> Unlisted<'a> {
@@ -2082,9 +2097,11 @@ mod tests {
                 requirement: None,
                 document: Mutex::new(None),
                 note: None,
+                step: None,
                 items_listed: AtomicBool::new(false),
                 requirements_listed: AtomicBool::new(false),
                 notes_listed: AtomicBool::new(false),
+                transcripts_listed: AtomicBool::new(false),
             }
         }
     }
@@ -2251,7 +2268,8 @@ mod tests {
         }
     }
 
-    /// The inner store's, but the first `index_notes` misses `note` (MOD-112 M3 D10).
+    /// The inner store's, but the first `index_notes` misses `note` (MOD-112 M3 D10) and the first
+    /// `index_transcripts` misses `step` (M3 R1 L6).
     impl IndexChangesStore for Unlisted<'_> {
         async fn index_clock(&self) -> StoreResult<chrono::DateTime<Utc>> {
             self.inner.index_clock().await
@@ -2281,7 +2299,11 @@ mod tests {
             projects: &[ProjectId],
             after: &BTreeMap<StepId, i32>,
         ) -> StoreResult<Vec<StepTranscript>> {
-            self.inner.index_transcripts(projects, after).await
+            let mut rows = self.inner.index_transcripts(projects, after).await?;
+            if !self.transcripts_listed.swap(true, Ordering::SeqCst) {
+                rows.retain(|row| Some(row.step_id) != self.step);
+            }
+            Ok(rows)
         }
         async fn index_events(&self, keys: &[(StepId, i32)]) -> StoreResult<Vec<SessionEvent>> {
             self.inner.index_events(keys).await
@@ -2965,14 +2987,77 @@ mod tests {
         let long = "é".repeat(INDEXED_TEXT_BYTES); // two bytes each
         let cut = indexable(&long).unwrap();
         assert_eq!(cut.len(), INDEXED_TEXT_BYTES, "cut on a char boundary");
-        // A cut inside a token run backs off to its start, so no credential head is left behind.
+        // M3 R1 L2: a cut inside a token run is checked over the whole run, so a credential
+        // across the cut leaves the text out (D7), as one inside it does.
         let tail = format!(
             "{} {}",
             "a ".repeat(INDEXED_TEXT_BYTES / 2 - 4),
             credential()
         );
-        let cut = indexable(&tail).unwrap();
-        assert!(!cut.contains("sk-ant"), "{}", &cut[cut.len() - 20..]);
+        assert_eq!(indexable(&tail), None);
+        // A run with no credential across the cut backs off to its start.
+        let run = format!(
+            "{} {}",
+            "a ".repeat(INDEXED_TEXT_BYTES / 2 - 4),
+            "x".repeat(64)
+        );
+        let cut = indexable(&run).unwrap();
+        assert!(!cut.contains('x'), "{}", &cut[cut.len() - 20..]);
+    }
+
+    /// A JWT longer than any fixed back-off: its first two segments are unbounded.
+    fn long_jwt() -> String {
+        format!(
+            "eyJ{}.eyJ{}.{}",
+            "Q7".repeat(165),
+            "Q7".repeat(165),
+            "Q7".repeat(15)
+        )
+    }
+
+    /// M3 R1 L2: a person's note with a JWT longer than 256 bytes across the 8 KiB index cut,
+    /// wherever the cut lands in it, indexes no fragment of it: the whole run is checked, the
+    /// JWT matches, and the note is left out (D7).
+    #[test]
+    fn a_long_jwt_across_the_index_cut_leaves_the_note_out() {
+        let jwt = long_jwt();
+        for into in (1..jwt.len()).step_by(37) {
+            let lead = INDEXED_TEXT_BYTES - into;
+            let body = format!("{} {jwt} tail", "w".repeat(lead - 1));
+            assert_eq!(body.find("eyJ"), Some(lead), "{into}");
+            let note = Note {
+                id: NoteId::new(),
+                item_id: ids::HTUI_FEAT_1,
+                body,
+                created_by: ids::USER,
+                box_id: None,
+                via_step_id: None,
+                created_at: Utc::now(),
+            };
+            let points = note_points("FEAT-1", ids::PROJECT_HTUI, &note);
+            assert!(points.is_empty(), "{into} bytes in: {points:?}");
+        }
+    }
+
+    /// M3 R1 L3: a plan is cut to its one section's characters out of a token run, and the
+    /// section it keeps passes the credential check.
+    #[test]
+    fn a_plan_is_cut_out_of_a_token_run() {
+        let step = StepTranscript {
+            project_id: ids::PROJECT_HTUI,
+            item_id: ids::HTUI_FEAT_1,
+            run_id: ids::RUN_1,
+            step_id: StepId::new(),
+            phase: "plan".into(),
+            head: 0,
+            events: Vec::new(),
+        };
+        // `[pending] ` and 397 words are 1995 characters: the cut lands 5 into the run.
+        let content = format!("{}{} end", "word ".repeat(397), "x".repeat(600));
+        let points = transcript_points("FEAT-1", &step, &plan_event(step.step_id, 0, 0, &content));
+        assert_eq!(points.len(), 1, "{points:?}");
+        assert!(points[0].text.ends_with("word"), "{}", points[0].text);
+        assert!(!points[0].text.contains('x'));
     }
 
     #[tokio::test]
@@ -3233,6 +3318,115 @@ mod tests {
         assert_eq!(guard.asked(), 0, "the re-listing kept its points");
         assert_eq!(report.points_deleted, 0);
         assert_eq!(store.points(), before);
+    }
+
+    /// M3 R1 L6: a step the transcript listing missed (created after it) keeps its points, since
+    /// the heads re-read lists it; the guard is never asked, nothing else being due to go.
+    #[tokio::test]
+    async fn a_step_created_after_the_listing_keeps_its_points() {
+        let read = MemStore::demo();
+        let store = MemVectorStore::new();
+        let s = scope(vec![ids::PROJECT_HTUI]);
+        Indexer::sync(&read, &s, &store, &Unguarded).await.unwrap();
+        let before = store.points();
+        assert!(
+            before
+                .iter()
+                .any(|p| p.subject.owner() == Owner::Step(ids::STEP_PLAN))
+        );
+        let late = Unlisted {
+            step: Some(ids::STEP_PLAN),
+            ..Unlisted::over(&read)
+        };
+        let guard = CountingGuard::answering(true);
+        let report = Indexer::sync(&late, &s, &store, &guard).await.unwrap();
+        assert_eq!(guard.asked(), 0, "the heads re-read kept its points");
+        assert_eq!(report.points_deleted, 0);
+        assert_eq!(store.points(), before);
+    }
+
+    /// The points of a step of `project` that the store does not have, planted as if it were
+    /// deleted since the last sync; its ID.
+    async fn plant_ghost_step(store: &MemVectorStore, project: ProjectId) -> StepId {
+        let ghost = StepTranscript {
+            project_id: project,
+            item_id: ItemId::new(),
+            run_id: ids::RUN_1,
+            step_id: StepId::new(),
+            phase: "plan".into(),
+            head: 0,
+            events: Vec::new(),
+        };
+        let points = transcript_points(
+            "GHOST-1",
+            &ghost,
+            &text_event(ghost.step_id, 0, 0, "a step gone since"),
+        );
+        assert_eq!(points.len(), 1);
+        store.upsert(points).await.unwrap();
+        ghost.step_id
+    }
+
+    /// M3 R1 L6: a guard refusal in the transcripts loop abandons the pass there: neither that
+    /// project's step orphans nor a later project's are deleted.
+    #[tokio::test]
+    async fn a_refused_guard_in_the_transcripts_loop_deletes_no_transcript() {
+        let read = MemStore::demo();
+        let store = MemVectorStore::new();
+        let s = scope(vec![ids::PROJECT_HTUI, ids::PROJECT_AGY]);
+        Indexer::sync(&read, &s, &store, &Unguarded).await.unwrap();
+        let ghosts = [
+            plant_ghost_step(&store, ids::PROJECT_HTUI).await,
+            plant_ghost_step(&store, ids::PROJECT_AGY).await,
+        ];
+        let before = store.points();
+
+        let guard = CountingGuard::answering(false);
+        let report = Indexer::sync(&read, &s, &store, &guard).await.unwrap();
+        assert!(report.abandoned);
+        assert_eq!(report.points_deleted, 0);
+        assert_eq!(
+            guard.asked(),
+            1,
+            "asked once, by the first project's transcripts"
+        );
+        assert_eq!(store.points(), before);
+        for ghost in ghosts {
+            assert!(
+                store
+                    .points()
+                    .iter()
+                    .any(|p| p.subject.owner() == Owner::Step(ghost))
+            );
+        }
+    }
+
+    /// M3 R1 L6: rows really deleted from the store (the project with its items, notes and
+    /// runs; the store deletes no single item) lose their item, note and transcript points at the
+    /// next reconcile, once the re-listings confirm them gone.
+    #[tokio::test]
+    async fn deleted_rows_lose_their_note_and_transcript_points_at_the_next_reconcile() {
+        let read = MemStore::demo();
+        let store = MemVectorStore::new();
+        let s = scope(vec![ids::PROJECT_HTUI]);
+        Indexer::sync(&read, &s, &store, &Unguarded).await.unwrap();
+        let held = |point_type| {
+            store
+                .points()
+                .iter()
+                .filter(|p| p.point_type() == point_type)
+                .count()
+        };
+        assert!(held(PointType::Note) > 0 && held(PointType::Transcript) > 0);
+        read.delete_project(ids::PROJECT_HTUI).await.unwrap();
+
+        let guard = CountingGuard::answering(true);
+        let report = Indexer::sync(&read, &s, &store, &guard).await.unwrap();
+        assert!(!report.abandoned);
+        assert_eq!(held(PointType::Note), 0, "the notes' points went");
+        assert_eq!(held(PointType::Transcript), 0, "and the transcripts'");
+        assert_eq!(held(PointType::Item), 0);
+        assert_eq!(guard.asked(), 2, "one batch per loop");
     }
 
     #[tokio::test]

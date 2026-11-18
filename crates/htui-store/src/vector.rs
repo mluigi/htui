@@ -51,9 +51,9 @@ pub const EMBEDDER_KEY: &str = "embedder";
 /// The collection metadata key the payload layout's version is stored under (MOD-144 Decision B).
 pub const PAYLOAD_SCHEMA_KEY: &str = "payload_schema";
 /// The payload layout this htui writes. 2: MOD-144's three-value `status`. 3: MOD-147 M4's
-/// owner-document points. 4: MOD-112 M3's note and transcript points. Bump it with any change to what a point's payload means; a collection
-/// stamped with an older one (or none) is dropped, recreated and refilled by the next
-/// `Indexer::sync`; one stamped with a newer one is refused.
+/// owner-document points. 4: MOD-112 M3's note and transcript points. Bump it with any change to
+/// what a point's payload means; a collection stamped with an older one (or none) is dropped,
+/// recreated and refilled by the next `Indexer::sync`; one stamped with a newer one is refused.
 pub const PAYLOAD_SCHEMA: u64 = 4;
 /// How the message of every refusal of an existing collection begins, before `: ` and what is
 /// wrong with which collection and how to rebuild it (MOD-68 D8, review L3). The one spelling

@@ -431,9 +431,11 @@ fn cut(text: &str, max: usize) -> (String, bool) {
     (text.to_owned(), false)
 }
 
-/// The bytes a cut inside a token run backs off at most, and the bytes on each side of a
-/// `document_read` page edge checked for a split credential: past every pattern rule's shortest
-/// match, so a credential cut short of matching is always inside it.
+/// The bytes on each side of a `document_read` page edge outside a token run checked for a split
+/// known secret or credential, and the bytes a cut inside a token run that holds no credential
+/// backs off at most: past every bounded pattern rule's shortest match. It bounds nothing inside
+/// a token run that holds one (`jwt`'s first two segments are unbounded, `scrub.rs`): such a cut
+/// drops the whole run, and an edge inside a run is checked over the whole run (MOD-112 M3 R1).
 pub(crate) const TOKEN_BACK_OFF: usize = 256;
 
 /// Whether `byte` can be part of a credential: `[A-Za-z0-9_.-]`, every pattern rule's charset
@@ -448,18 +450,54 @@ pub(crate) fn mid_token(text: &str, at: usize) -> bool {
     at > 0 && at < bytes.len() && is_token_byte(bytes[at - 1]) && is_token_byte(bytes[at])
 }
 
-/// Where a cut of `text` at `end` (a char boundary) keeps nothing of the token run it lands in:
-/// `end` outside a run, else the run's start, but at most [`TOKEN_BACK_OFF`] bytes back. Every
-/// byte past the answer is ASCII, so it is a char boundary.
-pub(crate) fn token_safe_end(text: &str, end: usize) -> usize {
-    if !mid_token(text, end) {
-        return end;
+/// Where the token run `at` (a char boundary of `text`) falls inside begins: `at` when it falls
+/// inside none ([`mid_token`]). Every byte from the answer to `at` is ASCII.
+pub(crate) fn token_run_start(text: &str, at: usize) -> usize {
+    if !mid_token(text, at) {
+        return at;
     }
-    let floor = end.saturating_sub(TOKEN_BACK_OFF);
-    text.as_bytes()[floor..end]
+    text.as_bytes()[..at]
         .iter()
         .rposition(|byte| !is_token_byte(*byte))
-        .map_or(floor, |at| floor + at + 1)
+        .map_or(0, |stop| stop + 1)
+}
+
+/// Where the token run `at` (a char boundary of `text`) falls inside ends, the text's end at the
+/// most: `at` when it falls inside none ([`mid_token`]). Every byte from `at` to the answer is
+/// ASCII, so it is a char boundary (MOD-112 M3 R1: the text a credential check of a cut reads).
+#[must_use]
+pub fn token_run_end(text: &str, at: usize) -> usize {
+    if !mid_token(text, at) {
+        return at;
+    }
+    text.as_bytes()[at..]
+        .iter()
+        .position(|byte| !is_token_byte(*byte))
+        .map_or(text.len(), |stop| at + stop)
+}
+
+/// Where a cut of `text` at `end` (a char boundary) keeps nothing of the token run it lands in
+/// that could be a credential: `end` outside a run, else the run's start when it is at most
+/// [`TOKEN_BACK_OFF`] bytes back or when the whole run (both sides of `end`) holds a credential
+/// by the pattern rules (MOD-112 M3 R1: a JWT has no length bound), else [`TOKEN_BACK_OFF`] bytes
+/// back. Every byte past the answer is ASCII, so it is a char boundary. Shared by `htui-store`'s
+/// index cut.
+#[must_use]
+pub fn token_safe_end(text: &str, end: usize) -> usize {
+    let start = token_run_start(text, end);
+    if end - start <= TOKEN_BACK_OFF || holds_credential(&text[start..token_run_end(text, end)]) {
+        return start;
+    }
+    end - TOKEN_BACK_OFF
+}
+
+/// Whether the pattern rules of a [`MinimalScrubber`](crate::scrub::MinimalScrubber) with no
+/// known secret find a credential in `text`.
+fn holds_credential(text: &str) -> bool {
+    let mut value = Value::String(text.to_owned());
+    crate::scrub::MinimalScrubber::new(Vec::<String>::new())
+        .scrub(&mut value)
+        .is_err()
 }
 
 /// The bytes `answer` serialises to; one that cannot serialise counts as past any budget.
@@ -1735,6 +1773,33 @@ mod tests {
             "the end is no cut"
         );
         assert_eq!(token_safe_end("ab cd", 2), 2, "a space after: not in a run");
+    }
+
+    /// M3 R1 L2: a cut inside a run that holds a credential longer than the back-off (a JWT's
+    /// first two segments are unbounded) drops the whole run, so no part of it stays behind; the
+    /// run's end is where the whole token ends.
+    #[test]
+    fn a_cut_inside_a_long_jwt_drops_the_whole_run() {
+        let jwt = format!(
+            "eyJ{}.eyJ{}.{}",
+            "Q7".repeat(165),
+            "Q7".repeat(165),
+            "Q7".repeat(15)
+        );
+        assert!(jwt.len() > 2 * TOKEN_BACK_OFF);
+        for lead in ["the token is ", "the token is aaaa.", "the token is x-"] {
+            let text = format!("{lead}{jwt} and more");
+            let run = "the token is ".len();
+            let end = lead.len() + jwt.len();
+            for max in (run + 1..end).step_by(11) {
+                let (kept, was_cut) = cut(&text, max);
+                assert!(was_cut);
+                assert_eq!(kept, "the token is ", "{lead:?} cut at {max}");
+                assert_eq!(token_run_end(&text, max), end, "{lead:?} at {max}");
+            }
+        }
+        assert_eq!(token_run_end("ab cd", 2), 2, "not in a run: where it is");
+        assert_eq!(token_run_end("abcd", 2), 4, "a run to the text's end");
     }
 
     #[tokio::test]

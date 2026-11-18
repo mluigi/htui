@@ -12,7 +12,10 @@ use std::collections::{BTreeMap, HashMap};
 use serde::Serialize;
 use serde_json::Value;
 
-use super::{Author, DocumentKindView, ReadRefusal, TOKEN_BACK_OFF, is_token_byte, mid_token};
+use super::{
+    Author, DocumentKindView, ReadRefusal, TOKEN_BACK_OFF, is_token_byte, mid_token, token_run_end,
+    token_run_start,
+};
 use crate::model::{DocumentId, ItemId, ProjectId, ReadReach, StepId};
 use crate::prompt::render::one_line_title;
 use crate::scrub::Scrubber;
@@ -150,7 +153,8 @@ pub struct SectionPage {
     edges: Vec<Edge>,
 }
 
-/// The text around one edge of a [`SectionPage`]: up to [`TOKEN_BACK_OFF`] bytes on each side.
+/// The text around one edge of a [`SectionPage`]: up to [`TOKEN_BACK_OFF`] bytes on each side,
+/// and the whole token run the edge falls inside, however long (MOD-112 M3 R1).
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Edge {
     /// The section's text around the edge.
@@ -164,13 +168,17 @@ struct Edge {
 const SPLIT_SECRET_RULE: &str = "known_secret";
 
 impl Edge {
-    /// The edge of `span` at `at` (a char boundary inside it).
+    /// The edge of `span` at `at` (a char boundary inside it). An edge inside a token run widens
+    /// to the whole run, bounded by the section (MOD-112 M3 R1): a JWT longer than the fixed
+    /// context is then seen whole by the scrub.
     fn around(span: &str, at: usize) -> Self {
-        let start = floor_boundary(span, at.saturating_sub(TOKEN_BACK_OFF));
+        let start =
+            floor_boundary(span, at.saturating_sub(TOKEN_BACK_OFF)).min(token_run_start(span, at));
         let mut end = (at + TOKEN_BACK_OFF).min(span.len());
         while !span.is_char_boundary(end) {
             end += 1;
         }
+        let end = end.max(token_run_end(span, at));
         Self {
             context: span[start..end].to_owned(),
             at: at - start,
@@ -611,6 +619,20 @@ fn page(span: &str, offset: usize) -> &str {
     }
 }
 
+/// Whether paging `span` from its start reaches `offset` exactly: a page boundary this read
+/// hands out as a cursor (MOD-112 M3 R1).
+fn hands_out(span: &str, offset: usize) -> bool {
+    let mut at = 0;
+    while at < offset {
+        let text = page(span, at);
+        if text.is_empty() {
+            return false;
+        }
+        at += text.len();
+    }
+    at == offset
+}
+
 /// `rest` cut to `window` bytes per D6.
 fn window_of(rest: &str, window: usize) -> &str {
     if rest.len() <= window {
@@ -636,8 +658,8 @@ fn window_of(rest: &str, window: usize) -> &str {
 /// # Errors
 /// [`ReadRefusal::OutOfScope`] for an owner that is neither an item nor a project of the reach;
 /// [`ReadRefusal::Invalid`] for no owner without a session item, a kind, version or section the
-/// owner does not have, or a cursor this read did not hand out; [`ReadRefusal::Store`] when a
-/// read fails.
+/// owner does not have, or a cursor this read did not hand out (an offset inside a token run that
+/// no paging from the section's start reaches included); [`ReadRefusal::Store`] when a read fails.
 pub async fn document_read<S: WorkerStore>(
     store: &S,
     reach: &ReadReach,
@@ -761,7 +783,9 @@ pub async fn document_read<S: WorkerStore>(
     };
     let span = &body[section.start..section.end];
     let offset = cursor.as_ref().map_or(0, |cursor| cursor.offset);
-    if !span.is_char_boundary(offset) {
+    // MOD-112 M3 R1: an offset inside a token run is a cursor only when this read hands it out
+    // (a run longer than a page), so no hand-written cursor starts a page on a credential's tail.
+    if !span.is_char_boundary(offset) || (mid_token(span, offset) && !hands_out(span, offset)) {
         return Err(super::unknown_cursor());
     }
     let text = page(span, offset);
@@ -1691,25 +1715,67 @@ mod tests {
         }
     }
 
-    /// R1 M-1 (fix round): a hand-written cursor that starts a page inside a known credential
-    /// gets the page withheld, not the credential's tail.
+    /// R1 M-1 (fix round), M3 R1 L2: a hand-written cursor that starts a page inside a token run
+    /// (here a known credential) is a page boundary this read never hands out: it is refused, so
+    /// no page starts on a credential's tail. One at the run's start still reads.
     #[tokio::test]
-    async fn a_cursor_inside_a_known_credential_withholds_the_page() {
+    async fn a_cursor_inside_a_token_run_is_refused() {
         let store = MemStore::demo();
         let key = format!("sk-ant-api03-{}", "Zx9".repeat(30));
         let body = format!("# E\nwords {key} more\n");
         write_item_document(&store, ids::HTUI_FEAT_2, "spaced", body).await;
-        let query = DocumentQuery {
-            cursor: Some("s:1:37:e".to_owned()),
+        let at = |offset: usize| DocumentQuery {
+            cursor: Some(format!("s:1:{offset}:e")),
             ..query("FEAT-2", Some("spaced"))
         };
-        let mut page = page_of(read(&store, &query).await);
-        assert!(page.text.contains("x9Z"), "the page starts inside the key");
-        page.withhold_split_secrets(&MinimalScrubber::new([key]));
-        assert_eq!(
-            page.text,
-            "[withheld: it matched credential rule anthropic_api_key]"
+        for offset in [11, 37, 4 + 6 + key.len() - 1] {
+            assert_eq!(
+                refused(&store, &at(offset)).await,
+                "invalid arguments: unknown cursor",
+                "offset {offset}"
+            );
+        }
+        let page = page_of(read(&store, &at(10)).await);
+        assert!(
+            page.text.starts_with("sk-ant-api03-"),
+            "a run's start reads"
         );
+    }
+
+    /// M3 R1 L2: a JWT longer than the 256 bytes an edge used to look at, cut by a page edge
+    /// inside a line of token bytes, wherever the edge lands in it: the edge's context widens to
+    /// the whole run, so no page shows any part of it in clear.
+    #[tokio::test]
+    async fn a_long_jwt_across_a_page_edge_is_withheld_on_both_sides() {
+        let store = MemStore::demo();
+        let jwt = format!(
+            "eyJ{}.eyJ{}.{}",
+            "Q7".repeat(165),
+            "Q7".repeat(165),
+            "Q7".repeat(15)
+        );
+        assert!(jwt.len() > 690, "{}", jwt.len());
+        let scrubber = MinimalScrubber::new([]);
+        for shift in (0..=jwt.len() + 8).step_by(7) {
+            let kind = format!("jwt{shift}");
+            let filler = "a".repeat(SECTION_PAGE_BYTES - shift - 1);
+            let body = format!("# K\n{filler}.{jwt}aaaa\n");
+            write_item_document(&store, ids::HTUI_FEAT_2, &kind, body.clone()).await;
+            let mut pages = pages(&store, &kind, "k").await;
+            assert_eq!(joined(&pages), body, "shift {shift}");
+            for page in &mut pages {
+                page.withhold_split_secrets(&scrubber);
+                // The tool's leaf scrub, as `document_read` runs it after the edge check.
+                let mut text = Value::String(page.text.clone());
+                if let Err(unmasked) = scrubber.scrub(&mut text) {
+                    text = Value::String(super::super::withheld(unmasked.rule));
+                }
+                assert!(
+                    !text.as_str().is_some_and(|text| text.contains("Q7")),
+                    "shift {shift}: part of the JWT in clear: {text}"
+                );
+            }
+        }
     }
 
     /// R1 M-1: a known secret the back-off splits at its space is withheld on both pages.
