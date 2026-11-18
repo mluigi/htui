@@ -716,10 +716,16 @@ pub fn persona(block: &PersonaBlock) -> Rendered {
     }
 }
 
+/// MOD-166 M3 D1: the `trust` label of an entry a person marked trusted, whoever wrote it. Not
+/// `pinned`: a pin names paths, and the prompt must not call an entry pinned when it is not.
+const PERSON_TRUSTED: &str = "person-trusted";
+
 /// MOD-163 D15: one `<entry kind="…" subject="…" source="…" trust="…">` block, the `<skill>`
 /// shape one level down: one LF each side of the body (`content_of`), `</entry>` closing. The
 /// subject goes through [`attr`]; `<`/`>` stay (rule 4), so a body holding `</entry>` or
-/// `</section>` is inert. Ids and versions are never rendered.
+/// `</section>` is inert. Ids and versions are never rendered. `trust` is `person-trusted` for a
+/// [trusted](SnapshotMemoryEntry::trusted) entry, else the source's label (MOD-166 M3 D1), so an
+/// untrusted entry renders the bytes it did before M3.
 #[must_use]
 pub fn memory_entry_block(entry: &SnapshotMemoryEntry) -> String {
     let open = format!(
@@ -727,7 +733,11 @@ pub fn memory_entry_block(entry: &SnapshotMemoryEntry) -> String {
         entry.kind.as_str(),
         attr(&entry.subject),
         entry.source.as_str(),
-        entry.source.trust()
+        if entry.trusted {
+            PERSON_TRUSTED
+        } else {
+            entry.source.trust()
+        }
     );
     let body = content_of(&entry.body);
     // A `MemoryBody` is never empty; the guard keeps the pure function total (as `skills`).

@@ -829,3 +829,64 @@ fn mixed_person_and_run_entries_keep_newest_first_under_one_cap() {
     );
     assert_eq!(memory.total, 4);
 }
+
+// -- MOD-166 M3 D1: a person-trusted entry says so, whoever wrote it ------------------------------
+
+/// `e` with its freshness marked trusted by a person.
+fn trusted(mut e: MemoryEntry) -> MemoryEntry {
+    e.freshness.trusted = true;
+    e
+}
+
+#[test]
+fn a_trusted_person_entry_renders_person_trusted() {
+    let entries = [trusted(entry(
+        1,
+        "Build cache",
+        "Clear target/ when stale.",
+        1,
+    ))];
+    let memory = select(&entries, MEMORY_TOKEN_CAP, TokenEstimator::DEFAULT).expect("active");
+    assert!(memory.entries[0].trusted, "select freezes the trust mark");
+    assert_eq!(
+        memory_entry_block(&memory.entries[0]),
+        "<entry kind=\"fact\" subject=\"Build cache\" source=\"person\" \
+         trust=\"person-trusted\">\nClear target/ when stale.\n</entry>"
+    );
+}
+
+#[test]
+fn a_trusted_run_entry_renders_person_trusted_and_keeps_its_source() {
+    let entries = [trusted(run_entry(
+        1,
+        "Build cache",
+        "Clear target/ when stale.",
+        1,
+    ))];
+    let memory = select(&entries, MEMORY_TOKEN_CAP, TokenEstimator::DEFAULT).expect("active");
+    assert_eq!(
+        memory_entry_block(&memory.entries[0]),
+        "<entry kind=\"fact\" subject=\"Build cache\" source=\"run\" \
+         trust=\"person-trusted\">\nClear target/ when stale.\n</entry>"
+    );
+}
+
+#[test]
+fn an_untrusted_entry_renders_its_source_trust_as_before() {
+    let entries = [
+        entry(1, "person", "Run the gate.", 2),
+        run_entry(2, "run", "Use cargo nextest.", 1),
+    ];
+    let memory = select(&entries, MEMORY_TOKEN_CAP, TokenEstimator::DEFAULT).expect("active");
+    assert!(memory.entries.iter().all(|e| !e.trusted));
+    assert_eq!(
+        memory_entry_block(&memory.entries[0]),
+        "<entry kind=\"fact\" subject=\"person\" source=\"person\" \
+         trust=\"person-written\">\nRun the gate.\n</entry>"
+    );
+    assert_eq!(
+        memory_entry_block(&memory.entries[1]),
+        "<entry kind=\"fact\" subject=\"run\" source=\"run\" \
+         trust=\"model-written\">\nUse cargo nextest.\n</entry>"
+    );
+}
