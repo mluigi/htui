@@ -97,6 +97,7 @@ pub mod item_spec;
 pub mod key;
 pub mod kind;
 pub mod link;
+pub mod liveness;
 pub mod mcp;
 pub mod memory;
 pub mod note;
@@ -185,6 +186,11 @@ pub use kind::{
 pub use link::{
     ArtifactLinkKind, DocumentLink, DocumentRef, ItemArtifactLink, ItemLink, LinkEdge, LinkGraph,
     LinkKind, LinkNode, LinkedDocument, ProposeDocumentLink, UpstreamEntry, WithdrawDocumentLink,
+};
+pub use liveness::{
+    DEFAULT_NO_WORKER_SECONDS, DEFAULT_QUIET_SECONDS, Labels, LiveView, Liveness, LivenessRead,
+    LivenessWindows, RunEvidence, RunLiveness, Since, StepEvidence, WaitBox, Why, deadline_of,
+    labels, run_liveness, step_liveness, tool_of,
 };
 pub use mcp::{
     BoundMcp, EnvValue, McpCandidate, McpServer, McpServerPatch, McpTransport, NewMcpServer,

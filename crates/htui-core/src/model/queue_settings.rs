@@ -1,6 +1,7 @@
-//! The keys `Settings > Queue` writes (MOD-12 M2 D8-D10): two `project.settings` caps, three
-//! `app_setting` rows and one `box.settings` key, each with its own validator, plus the USD and
-//! window text the editor types. Nothing here touches a store.
+//! The keys `Settings > Queue` writes (MOD-12 M2 D8-D10): two `project.settings` caps, five
+//! `app_setting` rows (MOD-43 M3 P5 added the two liveness windows) and one `box.settings` key,
+//! each with its own validator, plus the USD and window text the editor types. Nothing here
+//! touches a store.
 
 use serde_json::Value;
 
@@ -21,6 +22,13 @@ str_enum!(
         MaxConcurrentItems => "max_concurrent_items",
         /// `app_setting.scheduler_window` (D10): stored, not enforced.
         SchedulerWindow => "scheduler_window",
+        /// `app_setting.liveness_quiet_seconds` (MOD-43 M3 P5): how long a stored event reads
+        /// *working*; unset is [`DEFAULT_QUIET_SECONDS`](crate::model::DEFAULT_QUIET_SECONDS).
+        LivenessQuietSeconds => "liveness_quiet_seconds",
+        /// `app_setting.liveness_no_worker_seconds` (MOD-43 M3 P5): how long a box executor's
+        /// check-in counts; unset is
+        /// [`DEFAULT_NO_WORKER_SECONDS`](crate::model::DEFAULT_NO_WORKER_SECONDS).
+        LivenessNoWorkerSeconds => "liveness_no_worker_seconds",
     }
 );
 
@@ -42,14 +50,26 @@ pub const WINDOW_EMPTY: &str = "the window starts and ends on the same minute";
 /// Micros in one dollar.
 const MICROS_PER_USD: i64 = 1_000_000;
 
+/// MOD-43 M3 P5: the quiet window's floor; below it the Runs pane's 4 s poll would flap it.
+const LIVENESS_QUIET_FLOOR: u64 = 10;
+
+/// MOD-43 M3 P5: the no-worker window's floor: one 60 s box beat plus `htui provision`'s 30 s
+/// slack, so a healthy executor never flaps.
+const LIVENESS_NO_WORKER_FLOOR: u64 = 90;
+
+/// MOD-43 M3 P5: both windows' ceiling, a day.
+const LIVENESS_WINDOW_MAX: u64 = 86_400;
+
 impl QueueSetting {
     /// The keys a project target takes, in row order.
     pub const PROJECT_KEYS: [Self; 2] = [Self::PerTokenCapRun, Self::PerTokenCapBatch];
     /// The keys the app target takes, in row order.
-    pub const APP_KEYS: [Self; 3] = [
+    pub const APP_KEYS: [Self; 5] = [
         Self::MinBudgetForNewAttempt,
         Self::MaxConcurrentItems,
         Self::SchedulerWindow,
+        Self::LivenessQuietSeconds,
+        Self::LivenessNoWorkerSeconds,
     ];
     /// The keys a box target takes.
     pub const BOX_KEYS: [Self; 1] = [Self::MaxConcurrentItems];
@@ -68,7 +88,8 @@ impl QueueSetting {
     /// The caps take an integer `>= 0` (`0` is a real cap) and say
     /// [`CapError`]'s sentence, so a `null` is refused too: clearing is its own write. The minimum
     /// takes an integer `> 0`, the concurrency limit `1..=u32::MAX` (`BoxSettings` holds a
-    /// `u32`), and the window `null` or D10's object.
+    /// `u32`), the window `null` or D10's object, and the two liveness windows (MOD-43 M3 P5)
+    /// whole seconds from their floor (10 quiet, 90 no worker) to 86 400.
     ///
     /// # Errors
     ///
@@ -114,6 +135,20 @@ impl QueueSetting {
                         "scheduler_window must be null or {{\"start\":\"HH:MM\",\"end\":\"HH:MM\"}} \
                          with two different minutes, got {value}"
                     ))
+                }
+            }
+            Self::LivenessQuietSeconds | Self::LivenessNoWorkerSeconds => {
+                let floor = if self == Self::LivenessQuietSeconds {
+                    LIVENESS_QUIET_FLOOR
+                } else {
+                    LIVENESS_NO_WORKER_FLOOR
+                };
+                match value.as_u64() {
+                    Some(seconds) if (floor..=LIVENESS_WINDOW_MAX).contains(&seconds) => Ok(()),
+                    _ => Err(format!(
+                        "{self} must be a whole number of seconds from {floor} to \
+                         {LIVENESS_WINDOW_MAX}, got {value}"
+                    )),
                 }
             }
         }
@@ -252,6 +287,8 @@ mod tests {
                 "min_budget_for_new_attempt",
                 "max_concurrent_items",
                 "scheduler_window",
+                "liveness_quiet_seconds",
+                "liveness_no_worker_seconds",
             ]
         );
         assert_eq!(
@@ -264,6 +301,8 @@ mod tests {
                 QueueSetting::MinBudgetForNewAttempt,
                 QueueSetting::MaxConcurrentItems,
                 QueueSetting::SchedulerWindow,
+                QueueSetting::LivenessQuietSeconds,
+                QueueSetting::LivenessNoWorkerSeconds,
             ]
         );
         assert_eq!(QueueSetting::BOX_KEYS, [QueueSetting::MaxConcurrentItems]);
@@ -399,6 +438,54 @@ mod tests {
             assert_eq!(format_window(&bad), None, "{bad}");
         }
         assert_eq!(format_window(&Value::Null), None);
+    }
+
+    /// MOD-43 M3 P5: each window takes whole seconds from its own floor to a day, and says so.
+    #[test]
+    fn the_liveness_windows_take_whole_seconds_within_their_bounds() {
+        for (key, floor) in [
+            (QueueSetting::LivenessQuietSeconds, 10_u64),
+            (QueueSetting::LivenessNoWorkerSeconds, 90),
+        ] {
+            assert_eq!(key.validate(&json!(floor)), Ok(()), "{key}: the floor");
+            assert_eq!(key.validate(&json!(86_400)), Ok(()), "{key}: a day");
+            for (value, found) in [
+                (json!(floor - 1), (floor - 1).to_string()),
+                (json!(86_401), "86401".to_owned()),
+                (json!(0), "0".to_owned()),
+                (json!(-1), "-1".to_owned()),
+                (json!(120.0), "120.0".to_owned()),
+                (json!(120.5), "120.5".to_owned()),
+                (json!("120"), "\"120\"".to_owned()),
+                (Value::Null, "null".to_owned()),
+            ] {
+                assert_eq!(
+                    key.validate(&value),
+                    Err(format!(
+                        "{key} must be a whole number of seconds from {floor} to 86400, got \
+                         {found}"
+                    )),
+                    "{key}: {value}"
+                );
+            }
+        }
+        assert_eq!(
+            QueueSetting::LivenessQuietSeconds.validate(&json!(9)),
+            Err(
+                "liveness_quiet_seconds must be a whole number of seconds from 10 to 86400, got 9"
+                    .to_owned()
+            )
+        );
+        assert_eq!(
+            QueueSetting::LivenessNoWorkerSeconds.validate(&json!(89)),
+            Err(
+                "liveness_no_worker_seconds must be a whole number of seconds from 90 to 86400, \
+                 got 89"
+                    .to_owned()
+            )
+        );
+        assert!(!QueueSetting::LivenessQuietSeconds.is_money());
+        assert!(!QueueSetting::LivenessNoWorkerSeconds.is_money());
     }
 
     #[test]
