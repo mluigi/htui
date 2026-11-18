@@ -9416,22 +9416,28 @@ async fn a_capture_without_commits_writes_no_pin<H: CaseHarness>(harness: &H) {
 
 /// MOD-166 M1 F2 (review M1): a run that committed to two repos asks each of them for an
 /// entry's paths, at that repo's newest commit, and pins the repo that keeps the most; a tie
-/// goes to the primary. The provenance's `commit` keeps its meaning (D4).
+/// goes to the primary, even when its id sorts last. The provenance's `commit` keeps its meaning
+/// (D4).
 async fn a_capture_pins_the_repo_that_keeps_the_most_paths<H: CaseHarness>(harness: &H) {
     let orch = harness.fresh();
-    let htui = primary_repo(&orch).await;
-    let docs = RepoId::new();
-    orch.store()
-        .create_repo(NewRepo {
-            id: docs,
-            project_id: ids::PROJECT_HTUI,
-            name: "docs".to_owned(),
-            remote_url: None,
-            default_branch: "main".to_owned(),
-            is_primary: false,
-        })
-        .await
-        .expect("a second repo of another name");
+    // The primary takes the larger id, so a tie that fell back to id order would pick `docs`.
+    let mut by_id = [RepoId::new(), RepoId::new()];
+    by_id.sort();
+    let [docs, htui] = by_id;
+    for (id, name, is_primary) in [(htui, "htui", true), (docs, "docs", false)] {
+        orch.store()
+            .create_repo(NewRepo {
+                id,
+                project_id: ids::PROJECT_HTUI,
+                name: name.to_owned(),
+                remote_url: None,
+                default_branch: "main".to_owned(),
+                is_primary,
+            })
+            .await
+            .expect("the demo project has no repo yet");
+    }
+    assert!(htui > docs, "the primary's id sorts after the other repo's");
     feat_3_retried(&orch, 1, |_| {}).await;
     touch(&orch, ids::HTUI_FEAT_3, &["htui:src/**", "docs:guide/**"]).await;
     set_light_model(&orch);
