@@ -14,7 +14,7 @@ use std::collections::HashMap;
 
 use serde::Serialize;
 
-use super::{ITEM_QUERY_LIMIT_MAX, ReadRefusal, cut, offset_cursor};
+use super::{ITEM_QUERY_LIMIT_MAX, ReadRefusal, cut, fit, offset_cursor, refuse_nul, shed_tail};
 use crate::model::{
     CitationKind, CoverageRow, ItemState, Priority, ProjectId, ReadReach, Requirement,
     RequirementFilter, RequirementState, Resolution, split_qualified,
@@ -22,8 +22,8 @@ use crate::model::{
 use crate::prompt::render::{one_line_title, stub_line};
 use crate::store::WorkerStore;
 
-/// The bytes of a requirement's `body` and `rationale` `requirement_read` returns; longer text is
-/// cut on a char boundary (D9).
+/// The bytes, as JSON writes them, of a requirement's `body` and `rationale` `requirement_read`
+/// returns; longer text is cut on a char boundary (D9).
 pub const REQUIREMENT_TEXT_BYTES: usize = 8 * 1024;
 /// The refinements one `requirement_read` answer lists at most (D9).
 pub const REFINEMENTS_MAX: usize = 50;
@@ -103,9 +103,14 @@ pub struct RequirementView {
     /// The requirements that refine this one, nested or across owners, at most
     /// [`REFINEMENTS_MAX`].
     pub refinements: Vec<RefinementView>,
-    /// The live citations in store order, at most [`CITATIONS_MAX`].
+    /// Whether `refinements` stops short: past [`REFINEMENTS_MAX`], or shed from the end to stay
+    /// within [`READ_BUDGET`](super::READ_BUDGET).
+    #[serde(skip_serializing_if = "core::ops::Not::not")]
+    pub refinements_truncated: bool,
+    /// The live citations in store order, at most [`CITATIONS_MAX`] and shed from the end
+    /// first to stay within [`READ_BUDGET`](super::READ_BUDGET).
     pub citations: Vec<CitationView>,
-    /// How many live citations the requirement has.
+    /// How many live citations the requirement has: more than `citations` holds when it was cut.
     pub citations_total: usize,
 }
 
@@ -252,9 +257,9 @@ pub async fn resolve_requirement<S: WorkerStore>(
 /// `q:<offset>` cursor. Withdrawn requirements are listed unless `states` drops them.
 ///
 /// # Errors
-/// [`ReadRefusal::Invalid`] for blank text, a limit outside 1 to [`ITEM_QUERY_LIMIT_MAX`] or a
-/// cursor that is not `q:<offset>`; [`ReadRefusal::OutOfScope`] for a project slug outside the
-/// reach; [`ReadRefusal::Store`] when a read fails.
+/// [`ReadRefusal::Invalid`] for blank text or text holding a NUL, a limit outside 1 to
+/// [`ITEM_QUERY_LIMIT_MAX`] or a cursor that is not `q:<offset>`; [`ReadRefusal::OutOfScope`] for
+/// a project slug outside the reach; [`ReadRefusal::Store`] when a read fails.
 pub async fn requirement_query<S: WorkerStore>(
     store: &S,
     reach: &ReadReach,
@@ -264,6 +269,7 @@ pub async fn requirement_query<S: WorkerStore>(
         Some("") => return Err(ReadRefusal::Invalid("text is empty".to_owned())),
         other => other,
     };
+    refuse_nul(text)?;
     if !(1..=ITEM_QUERY_LIMIT_MAX).contains(&query.limit) {
         return Err(ReadRefusal::Invalid(format!(
             "limit is 1 to {ITEM_QUERY_LIMIT_MAX}"
@@ -355,7 +361,8 @@ impl<'a, S: WorkerStore> ForeignSlugs<'a, S> {
 }
 
 /// The requirement keyed `key` whole (D9): its text cut at [`REQUIREMENT_TEXT_BYTES`], the
-/// requirement it refines, those refining it and its live citations in store order. Anything
+/// requirement it refines, those refining it and its live citations in store order, within
+/// [`READ_BUDGET`](super::READ_BUDGET). Anything
 /// outside the reach shows its qualified key and state, or a citing item's stub line, never its
 /// text.
 ///
@@ -381,13 +388,10 @@ pub async fn requirement_read<S: WorkerStore>(
             }),
         },
     };
+    let children = store.requirement_refinements(row.id).await?;
+    let refinements_truncated = children.len() > REFINEMENTS_MAX;
     let mut refinements = Vec::new();
-    for child in store
-        .requirement_refinements(row.id)
-        .await?
-        .into_iter()
-        .take(REFINEMENTS_MAX)
-    {
+    for child in children.into_iter().take(REFINEMENTS_MAX) {
         refinements.push(RefinementView {
             key: slugs.key(child.project_id, &child.key).await?,
             state: child.state,
@@ -401,7 +405,7 @@ pub async fn requirement_read<S: WorkerStore>(
     for citation in coverage.iter().take(CITATIONS_MAX) {
         citations.push(citation_view(&mut slugs, citation).await?);
     }
-    Ok(RequirementView {
+    let mut view = RequirementView {
         key: reach.canonical_key(row.project_id, &project, &row.key),
         project,
         state: row.state,
@@ -413,9 +417,19 @@ pub async fn requirement_read<S: WorkerStore>(
         rationale_truncated,
         refines,
         refinements,
+        refinements_truncated,
         citations,
         citations_total: coverage.len(),
-    })
+    };
+    fit(&mut view, |view, over| {
+        if shed_tail(&mut view.citations, 0, over) {
+            return true;
+        }
+        let shed = shed_tail(&mut view.refinements, 0, over);
+        view.refinements_truncated |= shed;
+        shed
+    });
+    Ok(view)
 }
 
 /// One citation as D9 prints it: the citing item whole in reach, else its stub line.
@@ -458,7 +472,7 @@ mod tests {
         RequirementAreaId, RequirementId, WorkspaceId, WorkspaceProject,
     };
     use crate::prompt::render::stub_line;
-    use crate::reads::{ITEM_QUERY_LIMIT_DEFAULT, READ_BUDGET};
+    use crate::reads::{ITEM_QUERY_LIMIT_DEFAULT, READ_BUDGET, json_text_len};
     use crate::store::{MemStore, WriteStore};
 
     const W_ORCH_1_BODY: &str = "The orchestrator runs every item through its graph.";
@@ -823,6 +837,13 @@ mod tests {
                 },
                 "invalid arguments: text is empty",
             ),
+            (
+                RequirementQuery {
+                    text: Some("a\0b".to_owned()),
+                    ..query(ITEM_QUERY_LIMIT_DEFAULT)
+                },
+                "invalid arguments: text may not contain NUL",
+            ),
             (query(0), "invalid arguments: limit is 1 to 50"),
             (
                 query(ITEM_QUERY_LIMIT_MAX + 1),
@@ -1014,5 +1035,58 @@ mod tests {
         assert_eq!(view.citations_total, 120);
         let bytes = serde_json::to_vec(&view).expect("a view serialises").len();
         assert!(bytes <= READ_BUDGET, "{bytes} bytes");
+    }
+
+    #[tokio::test]
+    async fn requirement_read_trims_to_the_read_budget_however_the_text_escapes() {
+        let store = MemStore::demo();
+        // 8 JSON bytes for every 2 of text: a newline and a control char.
+        let escaping = "\n\u{1}".repeat(10 * 1024);
+        let row = store
+            .mint_requirement(
+                ids::AREA_STO,
+                NewRequirement {
+                    rationale: escaping.clone(),
+                    ..new_requirement(&escaping, None)
+                },
+            )
+            .await
+            .expect("an escaping requirement");
+        let line = "\u{1}".repeat(200);
+        for _ in 0..60 {
+            store
+                .mint_requirement(ids::AREA_STO, new_requirement(&line, Some(row.id)))
+                .await
+                .expect("a child");
+        }
+        for _ in 0..120 {
+            let item = store
+                .mint_item(new_item(ids::KIND_HTUI_FEAT, &line))
+                .await
+                .expect("a citing item");
+            store
+                .cite(item.id, row.id, CitationKind::Addresses, None)
+                .await
+                .expect("a citation");
+        }
+        let reach = platform(&store).await;
+        let view = requirement_read(&store, &reach, &row.key)
+            .await
+            .expect("the escaping requirement");
+        let bytes = serde_json::to_vec(&view).expect("a view serialises").len();
+        assert!(bytes <= READ_BUDGET, "{bytes} bytes");
+        assert!(view.body_truncated && view.rationale_truncated);
+        assert!(json_text_len(&view.body) <= REQUIREMENT_TEXT_BYTES);
+        assert!(json_text_len(&view.rationale) <= REQUIREMENT_TEXT_BYTES);
+        assert!(escaping.starts_with(&view.body));
+        assert_eq!(view.citations_total, 120);
+        assert!(
+            view.citations.len() < CITATIONS_MAX,
+            "{}",
+            view.citations.len()
+        );
+        assert!(view.refinements_truncated);
+        let json = serde_json::to_value(&view).expect("json");
+        assert_eq!(json["refinements_truncated"], true);
     }
 }

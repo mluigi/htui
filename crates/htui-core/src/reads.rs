@@ -31,17 +31,22 @@ pub mod transcript;
 pub const ITEM_QUERY_LIMIT_DEFAULT: u8 = 20;
 /// `item_query`'s largest page size.
 pub const ITEM_QUERY_LIMIT_MAX: u8 = 50;
-/// The bytes of an item body `item_read` returns; a longer body is cut on a char boundary.
+/// The bytes of an item body `item_read` returns, counted as JSON writes them (an escaped
+/// newline is 2); a longer body is cut on a char boundary.
 pub const ITEM_BODY_BYTES: usize = 12 * 1024;
 /// The notes one `item_read` page holds at most.
 pub const NOTES_PAGE: usize = 10;
-/// The note body bytes one `item_read` page holds at most (its first note is cut to fit).
+/// The note body bytes, as JSON writes them, one `item_read` page holds at most (its first note
+/// is cut to fit).
 pub const NOTES_BYTES: usize = 16 * 1024;
 /// The runs one `item_read` page holds at most.
 pub const RUNS_PAGE: usize = 3;
-/// The bytes of a run's `failure` and a step's `gate_note` `item_read` returns.
+/// The bytes, as JSON writes them, of a run's `failure` and a step's `gate_note` `item_read`
+/// returns.
 pub const RUN_TEXT_BYTES: usize = 1024;
-/// What a whole `item_read` answer serialises under at every cap.
+/// What a read's whole answer serialises under. Past it `item_read` sheds list entries from the
+/// end and marks each list it cut ([`ItemView`], [`RunView`]); `requirement_read` sheds its
+/// citations, then its refinements.
 pub const READ_BUDGET: usize = 48 * 1024;
 
 /// Why a read answers nothing. The read tools map each to its refusal prefix.
@@ -117,8 +122,11 @@ pub struct ItemView {
     pub key: String,
     /// The item's project slug.
     pub project: String,
-    /// `item.title`.
+    /// `item.title`; cut only when nothing else is left to shed to stay within [`READ_BUDGET`].
     pub title: String,
+    /// Whether `title` was cut.
+    #[serde(skip_serializing_if = "core::ops::Not::not")]
+    pub title_truncated: bool,
     /// `item.status`.
     pub status: Status,
     /// The derived display state, from the latest run and its landing.
@@ -133,11 +141,20 @@ pub struct ItemView {
     pub body_truncated: bool,
     /// The item's live links, both directions.
     pub links: Vec<LinkView>,
+    /// Whether links were shed from the end of `links` to stay within [`READ_BUDGET`].
+    #[serde(skip_serializing_if = "core::ops::Not::not")]
+    pub links_truncated: bool,
     /// The item's live links to documents.
     pub document_links: Vec<DocumentLinkView>,
+    /// Whether links were shed from the end of `document_links` to stay within [`READ_BUDGET`].
+    #[serde(skip_serializing_if = "core::ops::Not::not")]
+    pub document_links_truncated: bool,
     /// The item's documents, one entry per kind, kinds by bytes.
     pub documents: Vec<DocumentKindView>,
-    /// The newest notes.
+    /// Whether kinds were shed from the end of `documents` to stay within [`READ_BUDGET`].
+    #[serde(skip_serializing_if = "core::ops::Not::not")]
+    pub documents_truncated: bool,
+    /// The newest notes; past [`READ_BUDGET`] the page ends early and `notes_next` pages on.
     pub notes: Vec<NoteView>,
     /// The cursor of the next notes page, when there is one.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -297,6 +314,9 @@ pub struct RunView {
     pub failure: Option<String>,
     /// The run's steps, by `(position, attempt, fanout_index)`.
     pub steps: Vec<StepView>,
+    /// Whether steps were shed from the end of `steps` to stay within [`READ_BUDGET`].
+    #[serde(skip_serializing_if = "core::ops::Not::not")]
+    pub steps_truncated: bool,
 }
 
 /// One step of a [`RunView`].
@@ -369,16 +389,122 @@ fn offset_cursor(cursor: Option<&str>) -> Result<usize, ReadRefusal> {
     }
 }
 
-/// `text` cut to at most `max` bytes on a char boundary, and whether it was cut.
+/// The refusal of a text filter holding a NUL: Postgres fails it as a parameter (`22021`), so
+/// neither store is asked.
+fn refuse_nul(text: Option<&str>) -> Result<(), ReadRefusal> {
+    match text {
+        Some(text) if text.contains('\0') => {
+            Err(ReadRefusal::Invalid("text may not contain NUL".to_owned()))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// The bytes `c` takes inside a JSON string as `serde_json` writes it: `"`, `\\` and the short
+/// escapes are 2, any other control char 6 (`\u0001`), the rest its UTF-8 length.
+const fn json_char_len(c: char) -> usize {
+    match c {
+        '"' | '\\' | '\n' | '\r' | '\t' | '\u{8}' | '\u{c}' => 2,
+        '\0'..='\u{1f}' => 6,
+        c => c.len_utf8(),
+    }
+}
+
+/// The bytes `text` takes inside a JSON string, its quotes not counted.
+pub(crate) fn json_text_len(text: &str) -> usize {
+    text.chars().map(json_char_len).sum()
+}
+
+/// `text` cut on a char boundary to at most `max` bytes as JSON writes it ([`json_text_len`]),
+/// and whether it was cut.
 fn cut(text: &str, max: usize) -> (String, bool) {
-    if text.len() <= max {
-        return (text.to_owned(), false);
+    let mut used = 0;
+    for (at, c) in text.char_indices() {
+        used += json_char_len(c);
+        if used > max {
+            return (text[..at].to_owned(), true);
+        }
     }
-    let mut end = max;
-    while !text.is_char_boundary(end) {
-        end -= 1;
+    (text.to_owned(), false)
+}
+
+/// The bytes `answer` serialises to; one that cannot serialise counts as past any budget.
+fn json_len<T: Serialize + ?Sized>(answer: &T) -> usize {
+    serde_json::to_vec(answer).map_or(usize::MAX, |bytes| bytes.len())
+}
+
+/// Brings `answer` within [`READ_BUDGET`]: while it serialises past it, `shed` takes about the
+/// bytes over (the argument) from it, answering `false` once it has nothing left to take.
+fn fit<T: Serialize>(answer: &mut T, mut shed: impl FnMut(&mut T, usize) -> bool) {
+    loop {
+        let over = json_len(answer).saturating_sub(READ_BUDGET);
+        if over == 0 || !shed(answer, over) {
+            return;
+        }
     }
-    (text[..end].to_owned(), true)
+}
+
+/// Pops entries from the end of `list`, keeping its first `keep`, until about `over` bytes are
+/// gone; whether any went.
+fn shed_tail<T: Serialize>(list: &mut Vec<T>, keep: usize, over: usize) -> bool {
+    let mut gone = 0;
+    let mut popped = false;
+    while gone < over && list.len() > keep {
+        let Some(last) = list.pop() else { break };
+        // The entry and the comma before it.
+        gone = gone.saturating_add(json_len(&last)).saturating_add(1);
+        popped = true;
+    }
+    popped
+}
+
+/// Sheds about `over` bytes of steps from the last run of `runs` that has any, and marks it;
+/// whether any went.
+fn shed_steps(runs: &mut [RunView], over: usize) -> bool {
+    let Some(run) = runs.iter_mut().rev().find(|run| !run.steps.is_empty()) else {
+        return false;
+    };
+    run.steps_truncated |= shed_tail(&mut run.steps, 0, over);
+    true
+}
+
+/// [`fit`] for a page of runs: steps go from the last run back.
+fn fit_runs_page(page: &mut RunsPage) {
+    fit(page, |page, over| shed_steps(&mut page.runs, over));
+}
+
+/// [`fit`] for the whole item, one list a pass: links, document links, steps of the last run
+/// back, notes past the first (`notes_next` names the last kept; `notes` is the page's source,
+/// newest first), document kinds; and last the title, the one text with no cap of its own.
+fn fit_item(view: &mut ItemView, notes: &[Note]) {
+    fit(view, |view, over| {
+        if shed_tail(&mut view.links, 0, over) {
+            view.links_truncated = true;
+            return true;
+        }
+        if shed_tail(&mut view.document_links, 0, over) {
+            view.document_links_truncated = true;
+            return true;
+        }
+        if shed_steps(&mut view.runs, over) {
+            return true;
+        }
+        if shed_tail(&mut view.notes, 1, over) {
+            view.notes_next = notes
+                .get(view.notes.len().saturating_sub(1))
+                .map(|note| format!("notes:{}", note.id));
+            return true;
+        }
+        if shed_tail(&mut view.documents, 0, over) {
+            view.documents_truncated = true;
+            return true;
+        }
+        let room = json_text_len(&view.title).saturating_sub(over);
+        let (title, was_cut) = cut(&view.title, room);
+        view.title = title;
+        view.title_truncated |= was_cut;
+        was_cut
+    });
 }
 
 /// Resolves `key` (`KEY` in the reach's home, `slug:KEY` or `@ws:KEY`) to an item of the reach
@@ -405,9 +531,9 @@ pub async fn resolve_key<S: WorkerStore>(
 /// or body, in store order, paged by count with a `q:<offset>` cursor.
 ///
 /// # Errors
-/// [`ReadRefusal::Invalid`] for blank text, a limit outside 1 to [`ITEM_QUERY_LIMIT_MAX`] or a
-/// cursor that is not `q:<offset>`; [`ReadRefusal::OutOfScope`] for a project slug outside the
-/// reach; [`ReadRefusal::Store`] when a read fails.
+/// [`ReadRefusal::Invalid`] for blank text or text holding a NUL, a limit outside 1 to
+/// [`ITEM_QUERY_LIMIT_MAX`] or a cursor that is not `q:<offset>`; [`ReadRefusal::OutOfScope`] for
+/// a project slug outside the reach; [`ReadRefusal::Store`] when a read fails.
 pub async fn item_query<S: WorkerStore>(
     store: &S,
     reach: &ReadReach,
@@ -417,6 +543,7 @@ pub async fn item_query<S: WorkerStore>(
         Some("") => return Err(ReadRefusal::Invalid("text is empty".to_owned())),
         other => other,
     };
+    refuse_nul(text)?;
     if !(1..=ITEM_QUERY_LIMIT_MAX).contains(&query.limit) {
         return Err(ReadRefusal::Invalid(format!(
             "limit is 1 to {ITEM_QUERY_LIMIT_MAX}"
@@ -473,8 +600,8 @@ pub async fn item_query<S: WorkerStore>(
 }
 
 /// The item `item` of the reach (plan D8): whole without a cursor, else the page of notes
-/// (`notes:<NoteId>`) or runs (`runs:<RunId>`) after the entry the cursor names. The caller
-/// resolves the key first ([`resolve_key`]).
+/// (`notes:<NoteId>`) or runs (`runs:<RunId>`) after the entry the cursor names, each within
+/// [`READ_BUDGET`]. The caller resolves the key first ([`resolve_key`]).
 ///
 /// # Errors
 /// [`ReadRefusal::OutOfScope`] when no item has the id or it is outside the reach;
@@ -520,11 +647,13 @@ pub async fn item_read<S: WorkerStore>(
                     + 1;
                 let repos = store.repos(row.project_id).await?;
                 let (runs, runs_next) = runs_page(store, &runs, start, &repos).await?;
-                Ok(ItemRead::Runs(RunsPage {
+                let mut page = RunsPage {
                     key,
                     runs,
                     runs_next,
-                }))
+                };
+                fit_runs_page(&mut page);
+                Ok(ItemRead::Runs(page))
             } else {
                 Err(unknown_cursor())
             }
@@ -542,7 +671,7 @@ async fn whole_item<S: WorkerStore>(
 ) -> Result<ItemRead, ReadRefusal> {
     let graph = store.links(item.id, 1).await?;
     let documents = store.documents(item.id).await?;
-    let notes = newest_notes(store.notes(item.id).await?);
+    let all_notes = newest_notes(store.notes(item.id).await?);
     let runs = store.runs(item.id).await?;
     let repos = store.repos(item.project_id).await?;
     let steps = steps_of(&runs);
@@ -551,25 +680,31 @@ async fn whole_item<S: WorkerStore>(
         .node(item.id)
         .map_or_else(|| ItemState::of(item.status, None), |root| root.state());
     let (body, body_truncated) = cut(&item.body, ITEM_BODY_BYTES);
-    let (notes, notes_next) = notes_page(&notes, 0, &steps);
+    let (notes, notes_next) = notes_page(&all_notes, 0, &steps);
     let (runs, runs_next) = runs_page(store, &runs, 0, &repos).await?;
-    Ok(ItemRead::Whole(ItemView {
+    let mut view = ItemView {
         key,
         project,
         title: item.title,
+        title_truncated: false,
         status: item.status,
         state,
         resolution: item.resolution,
         body,
         body_truncated,
         links: link_views(reach, &graph),
+        links_truncated: false,
         document_links: document_link_views(reach, &graph),
+        document_links_truncated: false,
         documents: document_kinds(&documents, &steps),
+        documents_truncated: false,
         notes,
         notes_next,
         runs,
         runs_next,
-    }))
+    };
+    fit_item(&mut view, &all_notes);
+    Ok(ItemRead::Whole(view))
 }
 
 /// Every step of `runs`, by id: what an author is looked up in.
@@ -606,7 +741,8 @@ fn newest_notes(mut notes: Vec<Note>) -> Vec<Note> {
 }
 
 /// The page of `notes` (newest first) from `start`: at most [`NOTES_PAGE`] notes and
-/// [`NOTES_BYTES`] of bodies, the first note cut to the budget; and the next page's cursor.
+/// [`NOTES_BYTES`] of bodies as JSON writes them, the first note cut to the budget; and the next
+/// page's cursor.
 fn notes_page(
     notes: &[Note],
     start: usize,
@@ -616,11 +752,13 @@ fn notes_page(
     let mut bytes = 0;
     let mut next = start;
     while let Some(note) = notes.get(next) {
-        if page.len() == NOTES_PAGE || (!page.is_empty() && bytes + note.body.len() > NOTES_BYTES) {
+        if page.len() == NOTES_PAGE
+            || (!page.is_empty() && bytes + json_text_len(&note.body) > NOTES_BYTES)
+        {
             break;
         }
         let (body, truncated) = cut(&note.body, NOTES_BYTES);
-        bytes += body.len();
+        bytes += json_text_len(&body);
         page.push(NoteView {
             at: note.created_at,
             author: author(note.via_step_id, steps),
@@ -688,6 +826,7 @@ async fn runs_page<S: WorkerStore>(
                 .as_deref()
                 .map(|failure| cut(failure, RUN_TEXT_BYTES).0),
             steps,
+            steps_truncated: false,
         });
     }
     let cursor = (end < runs.len() && end > start).then(|| format!("runs:{}", runs[end - 1].id));
@@ -841,10 +980,15 @@ fn nodes(value: &Value) -> usize {
 mod tests {
     use chrono::TimeDelta;
     use serde_json::json;
+    use uuid::Uuid;
 
     use super::*;
-    use crate::fixtures::{demo_at, ids};
-    use crate::model::{NewItem, NewNote, NoteId, ProjectId, WorkspaceId};
+    use crate::fixtures::{demo_at, demo_data, ids};
+    use crate::model::link::{DocumentRef, ProposeDocumentLink, ProposeLink};
+    use crate::model::{
+        Claim, DocumentId, GraphSnapshot, NewDocument, NewItem, NewNote, NewRun, NewRunStep,
+        NoteId, ProjectId, RunId, StepRole, WorkspaceId, WorkspaceProject,
+    };
     use crate::scrub::{MinimalScrubber, REDACTED};
     use crate::store::{MemStore, StepFence, WriteStore};
 
@@ -891,6 +1035,94 @@ mod tests {
             via_step_id: None,
             created_at: demo_at(5, 0) + TimeDelta::minutes(minute),
         }
+    }
+
+    /// A hand-written document of `kind` on `item`, titled `title`.
+    fn new_document(item: ItemId, kind: &str, title: &str) -> NewDocument {
+        NewDocument {
+            id: DocumentId::new(),
+            item_id: item,
+            kind: kind.to_owned(),
+            title: title.to_owned(),
+            body: format!("# {kind}\n"),
+            produced_by_step_id: None,
+            created_by: ids::USER,
+            created_at: demo_at(5, 0),
+        }
+    }
+
+    /// A run of `item` (an `htui` item with no live run) claimed by a fresh owner, with `steps`
+    /// `implement` steps by `claude`: the steps and the fence that writes them.
+    pub(super) async fn leased_steps(
+        store: &MemStore,
+        item: ItemId,
+        steps: i32,
+    ) -> (Vec<StepId>, StepFence) {
+        let owner = Uuid::now_v7();
+        let snapshot: GraphSnapshot = serde_json::from_value(
+            demo_data().runs[0]
+                .graph_snapshot
+                .clone()
+                .expect("the fixture run carries a snapshot"),
+        )
+        .expect("the fixture snapshot decodes");
+        let run = RunId::new();
+        WriteStore::create_run(
+            store,
+            NewRun {
+                workspace_id: None,
+                id: run,
+                project_id: ids::PROJECT_HTUI,
+                item_id: item,
+                mode: RunMode::Manual,
+                target_box_id: ids::BOX,
+                executing_box_id: None,
+                started_by: ids::USER,
+                graph_snapshot: snapshot,
+                repo_scope: Vec::new(),
+                queued_at: Utc::now(),
+                batch_id: None,
+                target: None,
+            },
+        )
+        .await
+        .expect("the run is created");
+        assert_eq!(
+            WriteStore::claim_run(
+                store,
+                run,
+                ids::BOX,
+                owner,
+                Utc::now(),
+                TimeDelta::minutes(5)
+            )
+            .await
+            .expect("the claim is answered"),
+            Claim::Admitted
+        );
+        let mut ids = Vec::new();
+        for position in 0..steps {
+            let step = WriteStore::create_step(
+                store,
+                NewRunStep {
+                    id: StepId::new(),
+                    run_id: run,
+                    position,
+                    attempt: 1,
+                    fanout_index: 0,
+                    phase_name: "implement".to_owned(),
+                    agent_id: Some(ids::AGENT_CLAUDE),
+                    model: Some("opus".to_owned()),
+                    role: StepRole::Step,
+                    parent_step_id: None,
+                    node_key: None,
+                },
+            )
+            .await
+            .expect("the step is created");
+            ids.push(step.id);
+        }
+        (ids, StepFence::Lease(owner))
     }
 
     fn whole(read: ItemRead) -> ItemView {
@@ -1083,6 +1315,17 @@ mod tests {
             refused_text(item_query(&store, &reach, &blank).await),
             "invalid arguments: text is empty"
         );
+        for text in ["a\0b", "\0"] {
+            let nul = ItemQuery {
+                text: Some(text.to_owned()),
+                ..query(ITEM_QUERY_LIMIT_DEFAULT)
+            };
+            assert_eq!(
+                refused_text(item_query(&store, &reach, &nul).await),
+                "invalid arguments: text may not contain NUL",
+                "{text:?}: refused before either store is asked (Postgres fails it, `22021`)"
+            );
+        }
         for limit in [0, ITEM_QUERY_LIMIT_MAX + 1] {
             assert_eq!(
                 refused_text(item_query(&store, &reach, &query(limit)).await),
@@ -1404,6 +1647,260 @@ mod tests {
         assert!(!view.body_truncated);
         let json = serde_json::to_value(&view).expect("json");
         assert!(json.get("body_truncated").is_none(), "absent when not cut");
+    }
+
+    #[test]
+    fn json_text_len_counts_what_serde_json_writes() {
+        let chars = (0..0x80)
+            .filter_map(char::from_u32)
+            .chain(['é', '€', '\u{2028}', '\u{1f600}']);
+        for c in chars {
+            let text = c.to_string();
+            let written = serde_json::to_string(&text).expect("json").len();
+            assert_eq!(json_text_len(&text) + 2, written, "{c:?}");
+        }
+        assert_eq!(
+            cut("\n\n\n", 5),
+            ("\n\n".to_owned(), true),
+            "4 bytes as JSON"
+        );
+        assert_eq!(
+            cut("a\u{1}", 6),
+            ("a".to_owned(), true),
+            "a control char is 6"
+        );
+        assert_eq!(cut("é\"", 4), ("é\"".to_owned(), false));
+    }
+
+    #[tokio::test]
+    async fn item_read_trims_its_lists_to_the_read_budget_however_the_text_escapes() {
+        let store = MemStore::demo();
+        // 10 JSON bytes for every 3 of text: a newline, a control char and a quote.
+        let escaping = "\n\u{1}\"".repeat(8 * 1024);
+        let item = WriteStore::mint_item(
+            &store,
+            new_item(ids::PROJECT_HTUI, ids::KIND_HTUI_FEAT, &escaping),
+        )
+        .await
+        .expect("an item");
+        for n in 0..12 {
+            WriteStore::add_note(&store, new_note(item.id, escaping.clone(), n))
+                .await
+                .expect("a note");
+        }
+        let (steps, fence) = leased_steps(&store, item.id, 40).await;
+        let title = "\u{1}".repeat(200);
+        for _ in 0..120 {
+            let target = WriteStore::mint_item(
+                &store,
+                NewItem {
+                    title: title.clone(),
+                    ..new_item(ids::PROJECT_HTUI, ids::KIND_HTUI_FEAT, "")
+                },
+            )
+            .await
+            .expect("a linked item");
+            WriteStore::write_document(&store, new_document(target.id, "spec", &title))
+                .await
+                .expect("a document");
+            WriteStore::propose_link(
+                &store,
+                fence,
+                ProposeLink {
+                    from: item.id,
+                    to: target.id,
+                    kind: LinkKind::Relates,
+                    step: steps[0],
+                },
+            )
+            .await
+            .expect("a link");
+            WriteStore::propose_document_link(
+                &store,
+                fence,
+                ProposeDocumentLink {
+                    from: item.id,
+                    kind: ArtifactLinkKind::Relates,
+                    to: DocumentRef {
+                        owner: target.key.clone(),
+                        kind: "spec".to_owned(),
+                        version: None,
+                    },
+                    step: steps[0],
+                },
+            )
+            .await
+            .expect("a document link");
+        }
+        for step in &steps {
+            let at = demo_at(5, 0);
+            WriteStore::transition_step(
+                &store,
+                *step,
+                StepStatus::Pending,
+                StepStatus::Running,
+                at,
+            )
+            .await
+            .expect("the step runs");
+            assert!(
+                WriteStore::interrupt_step(&store, *step, &escaping, at)
+                    .await
+                    .expect("the step fails")
+            );
+        }
+
+        let reach = reach(&store, ids::PROJECT_HTUI, None).await;
+        let view = whole(
+            item_read(&store, &reach, item.id, None)
+                .await
+                .expect("whole"),
+        );
+        let bytes = serde_json::to_vec(&view).expect("json").len();
+        assert!(bytes <= READ_BUDGET, "{bytes} bytes");
+        assert!(view.body_truncated);
+        assert!(json_text_len(&view.body) <= ITEM_BODY_BYTES);
+        assert!(escaping.starts_with(&view.body));
+        let note_bytes: usize = view
+            .notes
+            .iter()
+            .map(|note| json_text_len(&note.body))
+            .sum();
+        assert!(note_bytes <= NOTES_BYTES, "{note_bytes} note bytes");
+        assert!(view.notes_next.is_some());
+        assert!(view.links_truncated && view.links.len() < 120);
+        assert!(view.document_links_truncated && view.document_links.len() < 120);
+        let run = view.runs.first().expect("the run");
+        assert!(run.steps_truncated && run.steps.len() < steps.len());
+        assert!(!run.steps.is_empty(), "the budget holds some steps");
+        assert!(run.steps.iter().all(|step| {
+            step.gate_note
+                .as_deref()
+                .is_some_and(|note| json_text_len(note) <= RUN_TEXT_BYTES)
+        }));
+        let json = serde_json::to_value(&view).expect("json");
+        assert_eq!(json["links_truncated"], true);
+        assert_eq!(json["document_links_truncated"], true);
+        assert_eq!(json["runs"][0]["steps_truncated"], true);
+        assert!(
+            json.get("documents_truncated").is_none(),
+            "absent when whole"
+        );
+
+        let ItemRead::Notes(more) = item_read(&store, &reach, item.id, view.notes_next.as_deref())
+            .await
+            .expect("the next notes page")
+        else {
+            panic!("a notes cursor answers notes");
+        };
+        assert!(
+            !more.notes.is_empty(),
+            "the cursor pages on past the page kept"
+        );
+    }
+
+    #[test]
+    fn a_runs_page_sheds_steps_of_its_last_run_to_the_read_budget() {
+        let step = |n: i32| StepView {
+            id: StepId::new(),
+            phase: "implement".to_owned(),
+            attempt: 1,
+            fanout: n,
+            status: StepStatus::Failed,
+            gate_outcome: None,
+            gate_note: Some(cut(&"\n".repeat(4 * 1024), RUN_TEXT_BYTES).0),
+            verify_outcome: None,
+            exit_code: None,
+            agent: None,
+            commits: Vec::new(),
+        };
+        let run = |steps: i32| RunView {
+            status: RunStatus::Failed,
+            kind: RunKind::Graph,
+            mode: RunMode::Manual,
+            queued_at: demo_at(5, 0),
+            finished_at: None,
+            failure: None,
+            steps: (0..steps).map(step).collect(),
+            steps_truncated: false,
+        };
+        let mut page = RunsPage {
+            key: "FEAT-1".to_owned(),
+            runs: vec![run(30), run(30)],
+            runs_next: None,
+        };
+        fit_runs_page(&mut page);
+        let bytes = json_len(&page);
+        assert!(bytes <= READ_BUDGET, "{bytes} bytes");
+        assert!(page.runs[1].steps_truncated && page.runs[1].steps.len() < 30);
+        assert!(!page.runs[0].steps_truncated && page.runs[0].steps.len() == 30);
+    }
+
+    #[tokio::test]
+    async fn item_read_titles_only_document_links_whose_owner_is_in_reach() {
+        let store = MemStore::demo();
+        for (item, title) in [
+            (ids::VULKAN_FEAT_1, "the vulkan spec"),
+            (ids::AGY_FEAT_1, "the agy spec"),
+        ] {
+            WriteStore::write_document(&store, new_document(item, "spec", title))
+                .await
+                .expect("a document");
+        }
+        // htui joins Graphics: its link reach (every workspace of the project) then holds
+        // vulkan-tutorials, while a run that recorded Platform reads only Platform.
+        store
+            .upsert_workspace_project(&WorkspaceProject {
+                workspace_id: ids::WORKSPACE_GRAPHICS,
+                project_id: ids::PROJECT_HTUI,
+                position: 5,
+            })
+            .await
+            .expect("htui joins Graphics");
+        for owner in ["vulkan-tutorials:FEAT-1", "agy:FEAT-1"] {
+            WriteStore::propose_document_link(
+                &store,
+                StepFence::Unleased,
+                ProposeDocumentLink {
+                    from: ids::HTUI_FEAT_1,
+                    kind: ArtifactLinkKind::Relates,
+                    to: DocumentRef {
+                        owner: owner.to_owned(),
+                        kind: "spec".to_owned(),
+                        version: None,
+                    },
+                    step: ids::STEP_PLAN,
+                },
+            )
+            .await
+            .expect(owner);
+        }
+        let reach = reach(&store, ids::PROJECT_HTUI, Some(ids::WORKSPACE_PLATFORM)).await;
+        let feat = whole(
+            item_read(&store, &reach, ids::HTUI_FEAT_1, None)
+                .await
+                .expect("htui FEAT-1"),
+        );
+        let spec = |owner: &str| {
+            feat.document_links
+                .iter()
+                .find(|link| link.doc_kind == "spec" && link.owner == owner)
+                .unwrap_or_else(|| panic!("{owner}: {:?}", feat.document_links))
+                .clone()
+        };
+        let vulkan = spec("vulkan-tutorials:FEAT-1");
+        assert_eq!(vulkan.title, None, "out of reach: no title");
+        assert_eq!((vulkan.version, vulkan.latest), (1, 1));
+        let agy = spec("agy:FEAT-1");
+        assert_eq!(agy.title.as_deref(), Some("the agy spec"));
+        let json = serde_json::to_value(&feat.document_links).expect("json");
+        assert!(
+            json.as_array()
+                .expect("an array")
+                .iter()
+                .any(|link| link["owner"] == "vulkan-tutorials:FEAT-1"
+                    && link.get("title").is_none())
+        );
     }
 
     #[test]

@@ -87,7 +87,9 @@ impl PgStore {
 
     /// `WorkerStore::item_text_matches` (plan D3, D4): `position(lower(..) in lower(..))`, as
     /// `ItemFilter.text` reads, so `%` and `_` are plain characters and an empty needle matches
-    /// every item. Case folds by the database's locale.
+    /// every item. Case folds by the database's locale. A needle holding a NUL matches nothing
+    /// before the query, which Postgres would fail on the parameter (`22021`), as `MemStore`
+    /// answers it.
     ///
     /// # Errors
     /// The database's own failures.
@@ -96,7 +98,7 @@ impl PgStore {
         projects: &[ProjectId],
         needle: &str,
     ) -> Result<Vec<ItemId>> {
-        if projects.is_empty() {
+        if projects.is_empty() || needle.contains('\0') {
             return Ok(Vec::new());
         }
         let asked: Vec<Uuid> = projects.iter().map(|id| id.as_uuid()).collect();

@@ -10,15 +10,18 @@
 
 use serde::Serialize;
 
-use super::{ReadRefusal, cut, steps_of, unknown_cursor};
+use super::{ReadRefusal, cut, json_text_len, steps_of, unknown_cursor};
 use crate::model::{EventKind, EventRole, ItemId, SessionEvent, StepId, StepStatus};
 use crate::store::WorkerStore;
 
 /// The transcript events one `transcript_read` page holds at most.
 pub const TRANSCRIPT_EVENTS_PAGE: usize = 20;
-/// The text bytes one `transcript_read` page holds at most; its first event always fits.
+/// The text bytes, as JSON writes them, one `transcript_read` page holds at most; its first event
+/// always fits. With the events' other fields the page stays within
+/// [`READ_BUDGET`](super::READ_BUDGET).
 pub const TRANSCRIPT_PAGE_BYTES: usize = 24 * 1024;
-/// The text bytes of one event `transcript_read` returns; a longer text is cut on a char boundary.
+/// The text bytes, as JSON writes them, of one event `transcript_read` returns; a longer text is
+/// cut on a char boundary.
 pub const TRANSCRIPT_EVENT_BYTES: usize = 8 * 1024;
 
 /// One page of a step's transcript, newest last (D10).
@@ -102,10 +105,11 @@ pub async fn transcript_read<S: WorkerStore>(
             break;
         }
         let (text, truncated) = cut(text, TRANSCRIPT_EVENT_BYTES);
-        if !page.is_empty() && bytes + text.len() > TRANSCRIPT_PAGE_BYTES {
+        let text_bytes = json_text_len(&text);
+        if !page.is_empty() && bytes + text_bytes > TRANSCRIPT_PAGE_BYTES {
             break;
         }
-        bytes += text.len();
+        bytes += text_bytes;
         page.push(TranscriptEvent {
             seq: event.seq,
             turn: event.turn,
@@ -150,85 +154,18 @@ fn before_cursor(cursor: Option<&str>) -> Result<Option<i32>, ReadRefusal> {
 
 #[cfg(all(test, feature = "test-support"))]
 mod tests {
-    use chrono::{TimeDelta, Utc};
+    use chrono::Utc;
     use serde_json::json;
-    use uuid::Uuid;
 
     use super::*;
-    use crate::fixtures::{demo_data, ids};
-    use crate::model::{Claim, GraphSnapshot, NewRun, NewRunStep, RunId, RunMode, StepRole};
-    use crate::reads::READ_BUDGET;
-    use crate::store::{MemStore, RecorderStore, StepFence, WriteStore};
+    use crate::fixtures::ids;
+    use crate::reads::{READ_BUDGET, json_text_len};
+    use crate::store::{MemStore, RecorderStore, StepFence};
 
     /// A run of `ANA-2` claimed by a fresh owner, with `steps` `implement` steps by `claude`
-    /// (as `tools_read.rs::leased_step` builds one; `FEAT-1` has a live run, so it takes no
-    /// other): the steps and the fence that writes them.
+    /// (`FEAT-1` has a live run, so it takes no other): the steps and the fence that writes them.
     async fn leased_steps(store: &MemStore, steps: i32) -> (Vec<StepId>, StepFence) {
-        let owner = Uuid::now_v7();
-        let snapshot: GraphSnapshot = serde_json::from_value(
-            demo_data().runs[0]
-                .graph_snapshot
-                .clone()
-                .expect("the fixture run carries a snapshot"),
-        )
-        .expect("the fixture snapshot decodes");
-        let run = RunId::new();
-        WriteStore::create_run(
-            store,
-            NewRun {
-                workspace_id: None,
-                id: run,
-                project_id: ids::PROJECT_HTUI,
-                item_id: ids::HTUI_ANA_2,
-                mode: RunMode::Manual,
-                target_box_id: ids::BOX,
-                executing_box_id: None,
-                started_by: ids::USER,
-                graph_snapshot: snapshot,
-                repo_scope: Vec::new(),
-                queued_at: Utc::now(),
-                batch_id: None,
-                target: None,
-            },
-        )
-        .await
-        .expect("the run is created");
-        assert_eq!(
-            WriteStore::claim_run(
-                store,
-                run,
-                ids::BOX,
-                owner,
-                Utc::now(),
-                TimeDelta::minutes(5)
-            )
-            .await
-            .expect("the claim is answered"),
-            Claim::Admitted
-        );
-        let mut ids = Vec::new();
-        for position in 0..steps {
-            let step = WriteStore::create_step(
-                store,
-                NewRunStep {
-                    id: StepId::new(),
-                    run_id: run,
-                    position,
-                    attempt: 1,
-                    fanout_index: 0,
-                    phase_name: "implement".to_owned(),
-                    agent_id: Some(ids::AGENT_CLAUDE),
-                    model: Some("opus".to_owned()),
-                    role: StepRole::Step,
-                    parent_step_id: None,
-                    node_key: None,
-                },
-            )
-            .await
-            .expect("the step is created");
-            ids.push(step.id);
-        }
-        (ids, StepFence::Lease(owner))
+        crate::reads::tests::leased_steps(store, ids::HTUI_ANA_2, steps).await
     }
 
     /// An agent event of `step` at `seq`.
@@ -417,5 +354,45 @@ mod tests {
         let empty = read(&store, ids::HTUI_ANA_2, silent, None).await;
         assert!(empty.events.is_empty());
         assert_eq!(empty.next_cursor, None);
+    }
+
+    #[tokio::test]
+    async fn a_page_of_escaping_text_stays_within_the_read_budget() {
+        let store = MemStore::demo();
+        let (steps, fence) = leased_steps(&store, 1).await;
+        // 8 JSON bytes for every 2 of text: a newline and a control char.
+        let escaping = "\n\u{1}".repeat(10 * 1024);
+        let events: Vec<SessionEvent> = (0..7)
+            .map(|seq| event(steps[0], seq, EventKind::AssistantText, &escaping))
+            .collect();
+        RecorderStore::append_events(&store, fence, &events)
+            .await
+            .expect("the events are stored");
+
+        let mut cursor: Option<String> = None;
+        let mut seen = 0;
+        loop {
+            let page = read(&store, ids::HTUI_ANA_2, steps[0], cursor.as_deref()).await;
+            assert!(!page.events.is_empty());
+            assert!(page.events.iter().all(|event| event.truncated
+                && json_text_len(&event.text) <= TRANSCRIPT_EVENT_BYTES
+                && escaping.starts_with(&event.text)));
+            let text: usize = page
+                .events
+                .iter()
+                .map(|event| json_text_len(&event.text))
+                .sum();
+            assert!(text <= TRANSCRIPT_PAGE_BYTES, "{text} text bytes");
+            let bytes = serde_json::to_vec(&page)
+                .expect("the page serialises")
+                .len();
+            assert!(bytes <= READ_BUDGET, "{bytes} bytes");
+            seen += page.events.len();
+            cursor = page.next_cursor;
+            if cursor.is_none() {
+                break;
+            }
+        }
+        assert_eq!(seen, events.len(), "every event is read once");
     }
 }

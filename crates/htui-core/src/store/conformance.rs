@@ -48384,7 +48384,8 @@ where
 }
 
 /// MOD-112 M1 D4: `%` and `_` are plain characters; an empty needle matches every item of the
-/// projects, and no projects match nothing.
+/// projects, and no projects match nothing. A needle holding a NUL (Postgres fails it as a
+/// parameter, `22021`) matches nothing on both stores, as `item_by_key` answers it.
 async fn item_text_matches_takes_percent_and_underscore_literally<S>(store: &S)
 where
     S: WriteStore + crate::store::WorkerStore,
@@ -48426,6 +48427,14 @@ where
         text_matches_of(CASE, store, &[], "").await.is_empty(),
         "{CASE}: no projects match nothing"
     );
+    for needle in ["50%\0", "\0"] {
+        assert!(
+            text_matches_of(CASE, store, &platform, needle)
+                .await
+                .is_empty(),
+            "{CASE}: {needle:?} holds a NUL no text holds: no match, no store failure"
+        );
+    }
 }
 
 /// MOD-112 M1 D3: `WorkerStore::items` is `ReadStore::items`, with and without a status filter.
