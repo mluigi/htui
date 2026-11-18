@@ -180,7 +180,8 @@ impl Edge {
     /// The rule of a secret that runs across the edge, which neither side alone would show
     /// (R1 M-1): the scrubber refuses or masks the context differently from its two sides. When
     /// a side alone is refused too, the edge counts only inside a token run, where a credential
-    /// could cross it.
+    /// could cross it. A side refused while the whole scrubs clean counts always: a known secret
+    /// masked across the edge hides a credential's prefix on one side and its tail on the other.
     fn split_secret(&self, scrubber: &dyn Scrubber) -> Option<&'static str> {
         let scrub = |text: &str| {
             let mut value = Value::String(text.to_owned());
@@ -201,7 +202,9 @@ impl Edge {
             }
             (Err(rule), Ok(_), Ok(_)) => Some(rule),
             (Err(rule), _, _) => mid_token(&self.context, self.at).then_some(rule),
-            (Ok(_), _, _) => None,
+            // The whole scrubs clean only because a known secret that crosses the edge masks the
+            // credential a side alone is refused for: the other side holds the secret's rest.
+            (Ok(_), Err(rule), _) | (Ok(_), _, Err(rule)) => Some(rule),
         }
     }
 }
@@ -1656,6 +1659,57 @@ mod tests {
         );
         assert!(pages.iter().all(|page| !page.text.contains("Q7")));
         assert!(pages[1].next_cursor.is_some(), "the paging stands");
+    }
+
+    /// R1 M-1 (fix round): a credential that is also a known secret, cut inside a line of token
+    /// bytes, is withheld on both sides of the edge wherever the cut lands. The scrubber masks it
+    /// whole, so only the side that holds its prefix is refused; the side with its tail is not.
+    #[tokio::test]
+    async fn a_known_credential_across_a_page_edge_is_never_returned_in_clear() {
+        let store = MemStore::demo();
+        let key = format!("sk-ant-api03-{}", "Zx9".repeat(30));
+        let scrubber = MinimalScrubber::new([key.clone()]);
+        for shift in 0..=key.len() + 8 {
+            let kind = format!("dense{shift}");
+            let filler = "a".repeat(SECTION_PAGE_BYTES - shift - 1);
+            let body = format!("# K\n{filler}.{key}aaaa\n");
+            write_item_document(&store, ids::HTUI_FEAT_2, &kind, body.clone()).await;
+            let mut pages = pages(&store, &kind, "k").await;
+            assert_eq!(joined(&pages), body, "shift {shift}");
+            for page in &mut pages {
+                page.withhold_split_secrets(&scrubber);
+                // The tool's leaf scrub, as `document_read` runs it after the edge check.
+                let mut text = Value::String(page.text.clone());
+                if let Err(unmasked) = scrubber.scrub(&mut text) {
+                    text = Value::String(super::super::withheld(unmasked.rule));
+                }
+                assert!(
+                    !text.as_str().is_some_and(|text| text.contains("x9Z")),
+                    "shift {shift}: the key's tail in clear: {text}"
+                );
+            }
+        }
+    }
+
+    /// R1 M-1 (fix round): a hand-written cursor that starts a page inside a known credential
+    /// gets the page withheld, not the credential's tail.
+    #[tokio::test]
+    async fn a_cursor_inside_a_known_credential_withholds_the_page() {
+        let store = MemStore::demo();
+        let key = format!("sk-ant-api03-{}", "Zx9".repeat(30));
+        let body = format!("# E\nwords {key} more\n");
+        write_item_document(&store, ids::HTUI_FEAT_2, "spaced", body).await;
+        let query = DocumentQuery {
+            cursor: Some("s:1:37:e".to_owned()),
+            ..query("FEAT-2", Some("spaced"))
+        };
+        let mut page = page_of(read(&store, &query).await);
+        assert!(page.text.contains("x9Z"), "the page starts inside the key");
+        page.withhold_split_secrets(&MinimalScrubber::new([key]));
+        assert_eq!(
+            page.text,
+            "[withheld: it matched credential rule anthropic_api_key]"
+        );
     }
 
     /// R1 M-1: a known secret the back-off splits at its space is withheld on both pages.
