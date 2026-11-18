@@ -31,7 +31,8 @@
 //! plan D4). MOD-112 M1 (plan D3) adds the reads `items`, `read_reach` and
 //! `item_text_matches`, the agent's workspace reads; MOD-112 M2 (plan D2) the reads
 //! `requirements`, `requirement`, `requirement_coverage`, `requirement_refinements` and
-//! `owner_documents`.
+//! `owner_documents`. MOD-112 M5 (plan D4) makes [`DraftStore`] a supertrait, so the MCP
+//! tools' `S: WorkerStore` and the TUI's `Writer` reach the drafts with no new bound.
 //! `WorkerHost` is `writer` plus 20 reads (blueprint F-5); MOD-41 T7 adds the 22nd,
 //! `queued_runs_on_box`; MOD-12 M1 adds seven (plan D3, D5, D6), the 29th `close_drained_batch`;
 //! MOD-12 M2 adds two (`batch_spend`, `project_settings`), 31.
@@ -69,6 +70,7 @@ use crate::model::{
 };
 use crate::model::{Integration, LandOutcome, TargetBinding, TargetId};
 use crate::model::{ItemFilter, ReadReach};
+use crate::store::draft::DraftStore;
 use crate::store::error::{Result, StoreError};
 use crate::store::mem::MemStore;
 use crate::store::traits::{ParkOutcome, ReadStore, StepFence, WriteStore};
@@ -169,7 +171,7 @@ pub trait RelayStore: Send + Sync {
 /// `create_step_graph`, `replace_graph`, `skill_bindings`, `skills`, `skill_versions`,
 /// `set_skill_binding`, `update_item`) are deliberately absent: it has no production caller and
 /// keeps its [`WriteStore`] bound.
-pub trait WorkerStore: RecorderStore + RelayStore {
+pub trait WorkerStore: RecorderStore + RelayStore + DraftStore {
     // -- 23 ReadStore reads
     /// [`ReadStore::items`] (MOD-112 M1 D3): the agent's `item_query` lists its reach.
     fn items(

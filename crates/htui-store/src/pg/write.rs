@@ -831,7 +831,7 @@ async fn key_share_item(conn: &mut PgConnection, id: ItemId) -> Result<()> {
 
 /// MOD-150 D3: the transaction-scoped advisory lock on `key`. This is `claim_command`'s statement
 /// text verbatim, so it reuses that query's `.sqlx` entry.
-async fn advisory_xact_lock(conn: &mut PgConnection, key: String) -> Result<()> {
+pub(super) async fn advisory_xact_lock(conn: &mut PgConnection, key: String) -> Result<()> {
     sqlx::query!("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", key)
         .execute(&mut *conn)
         .await
@@ -868,7 +868,7 @@ async fn live_other_link(
 /// D13, B-6's upsert on the primary key `(from, to, kind)`: a new row is `proposer`'s, a live
 /// row keeps its proposer, a tombstone revives as `proposer`'s. `None` is a person (MOD-150 M2
 /// D3). `updated_at` is the `BEFORE UPDATE` trigger's.
-async fn upsert_link(
+pub(super) async fn upsert_link(
     conn: &mut PgConnection,
     from: ItemId,
     to: ItemId,
@@ -980,13 +980,13 @@ async fn close_out_link(
 
 /// MOD-11 F-21: what [`step_scope`] answers — the step's run, its item (`None` for a chat run)
 /// and its project.
-struct StepScope {
+pub(super) struct StepScope {
     /// `run.id`.
-    run: RunId,
+    pub(super) run: RunId,
     /// `run.item_id`.
-    item: Option<ItemId>,
+    pub(super) item: Option<ItemId>,
     /// `run.project_id`.
-    project: ProjectId,
+    pub(super) project: ProjectId,
 }
 
 /// MOD-11 F-21: [`step_fence`] that also answers the run's id, item and project, read in the
@@ -1000,7 +1000,11 @@ struct StepScope {
 /// and the two deadlocked (`40P01`, round 0 of
 /// `pg_criteria.rs::a_step_document_racing_a_park_never_deadlocks`). Holding the step first
 /// makes whichever of the two reaches it first run to its commit.
-async fn step_scope(conn: &mut PgConnection, step: StepId, fence: StepFence) -> Result<StepScope> {
+pub(super) async fn step_scope(
+    conn: &mut PgConnection,
+    step: StepId,
+    fence: StepFence,
+) -> Result<StepScope> {
     let row = sqlx::query!(
         r#"SELECT r.id          AS "run_id: RunId",
                   r.item_id     AS "item_id: ItemId",
@@ -3114,31 +3118,14 @@ async fn write_integrations(conn: &mut PgConnection, run: RunId) -> Result<()> {
     Ok(())
 }
 
-impl WriteStore for PgStore {
-    /// Mints an item: counter upsert, key assembly and revision 1 in one statement (ANA-9 §7.1).
-    ///
-    /// The kind-belongs-to-project guard is folded into the counter CTE's `SELECT`, so an invalid
-    /// kind makes `c` empty and nothing is inserted anywhere - no key number is burned by a mint
-    /// that never lands (`mint_unknown_kind_rejected`, `nil_author_rejected`). Zero rows out of the
-    /// outer `SELECT` is therefore exactly "the guard fired".
-    ///
-    /// `key_prefix` comes from the kind, never from the caller ([`NewItem`] has no such field), and
-    /// `r` is joined into the final `SELECT` so the dependency on the revision insert is written
-    /// down rather than implied.
-    ///
-    /// # Errors
-    ///
-    /// MOD-130 M1 D11 (blueprint B3): a target that names no row, or a retired one, is a second
-    /// conjunct of the same guard, so a refused target burns no key number either; the zero-row
-    /// answer reads the kind first, then the target, `MemStore`'s order.
-    ///
-    /// [`StoreError::Constraint`] for an unknown or cross-project kind, for a target that names no
-    /// row or is retired, for a duplicate `item.id` (`23505`) and for a `created_by` that names no
-    /// `app_user` row (`23503`, which is what the nil UUID does).
-    async fn mint_item(&self, new: NewItem) -> Result<Item> {
-        let minted = sqlx::query_as!(
-            Item,
-            r#"
+/// MOD-112 M5 D6: `mint_item`'s statement on `conn`, so an acceptance mints in its own
+/// transaction with the same SQL (byte-identical, so its `.sqlx` entry is shared). `None` is the
+/// zero-row answer, the guard of the `INSERT … SELECT` firing: [`PgStore::mint_refusal`] says
+/// which.
+pub(super) async fn mint_on(conn: &mut PgConnection, new: &NewItem) -> Result<Option<Item>> {
+    sqlx::query_as!(
+        Item,
+        r#"
             WITH c AS (
                 INSERT INTO item_key_counter (project_id, prefix, last_value)
                 SELECT $2, k.prefix, 1 FROM item_kind k WHERE k.id = $3 AND k.project_id = $2
@@ -3184,48 +3171,80 @@ impl WriteStore for PgStore {
                    i.resolution    AS "resolution?: htui_core::model::Resolution"
               FROM i, r
             "#,
-            new.id.as_uuid(),
-            new.project_id.as_uuid(),
-            new.kind_id.as_uuid(),
-            new.title,
-            new.body,
-            new.priority,
-            &new.required_tags[..],
-            &new.touched_paths[..],
-            new.step_graph_id.map(|id| id.as_uuid()),
-            new.created_by.as_uuid(),
-            new.box_id.map(|id| id.as_uuid()),
-            new.target_id.map(|id| id.as_uuid()),
-        )
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(map_sqlx)?;
+        new.id.as_uuid(),
+        new.project_id.as_uuid(),
+        new.kind_id.as_uuid(),
+        &new.title,
+        &new.body,
+        new.priority,
+        &new.required_tags[..],
+        &new.touched_paths[..],
+        new.step_graph_id.map(|id| id.as_uuid()),
+        new.created_by.as_uuid(),
+        new.box_id.map(|id| id.as_uuid()),
+        new.target_id.map(|id| id.as_uuid()),
+    )
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(map_sqlx)
+}
 
-        if let Some(item) = minted {
-            return Ok(item);
-        }
-        let kind_held = self
-            .item_kind(new.kind_id)
-            .await?
-            .is_some_and(|kind| kind.project_id == new.project_id);
+impl PgStore {
+    /// MOD-112 M5 D6: why [`mint_on`] minted nothing, read after the fact in `MemStore`'s order:
+    /// the kind, then the target; a backend fault when both read clean.
+    pub(super) async fn mint_refusal(&self, new: &NewItem) -> StoreError {
+        let kind_held = match self.item_kind(new.kind_id).await {
+            Ok(kind) => kind.is_some_and(|kind| kind.project_id == new.project_id),
+            Err(err) => return err,
+        };
         if !kind_held {
-            return Err(StoreError::Constraint(kind_not_in_project(
-                new.kind_id,
-                new.project_id,
-            )));
+            return StoreError::Constraint(kind_not_in_project(new.kind_id, new.project_id));
         }
-        if let Some(target) = new.target_id
-            && let Some(refusal) = self.item_target_refusal(target).await?
-        {
-            return Err(StoreError::Constraint(refusal));
+        if let Some(target) = new.target_id {
+            match self.item_target_refusal(target).await {
+                Ok(Some(refusal)) => return StoreError::Constraint(refusal),
+                Ok(None) => {}
+                Err(err) => return err,
+            }
         }
         // The kind and the target both read clean, so no guard of the `INSERT … SELECT` explains
         // the zero rows: a backend fault, not a rule.
-        Err(StoreError::Backend(format!(
+        StoreError::Backend(format!(
             "item `{}` refused a mint whose kind and target read clean: no rule of §4.2 can \
              produce this",
             new.id
-        )))
+        ))
+    }
+}
+
+impl WriteStore for PgStore {
+    /// Mints an item: counter upsert, key assembly and revision 1 in one statement (ANA-9 §7.1).
+    ///
+    /// The kind-belongs-to-project guard is folded into the counter CTE's `SELECT`, so an invalid
+    /// kind makes `c` empty and nothing is inserted anywhere - no key number is burned by a mint
+    /// that never lands (`mint_unknown_kind_rejected`, `nil_author_rejected`). Zero rows out of the
+    /// outer `SELECT` is therefore exactly "the guard fired".
+    ///
+    /// `key_prefix` comes from the kind, never from the caller ([`NewItem`] has no such field), and
+    /// `r` is joined into the final `SELECT` so the dependency on the revision insert is written
+    /// down rather than implied.
+    ///
+    /// # Errors
+    ///
+    /// MOD-130 M1 D11 (blueprint B3): a target that names no row, or a retired one, is a second
+    /// conjunct of the same guard, so a refused target burns no key number either; the zero-row
+    /// answer reads the kind first, then the target, `MemStore`'s order.
+    ///
+    /// [`StoreError::Constraint`] for an unknown or cross-project kind, for a target that names no
+    /// row or is retired, for a duplicate `item.id` (`23505`) and for a `created_by` that names no
+    /// `app_user` row (`23503`, which is what the nil UUID does).
+    async fn mint_item(&self, new: NewItem) -> Result<Item> {
+        let mut conn = self.pool.acquire().await.map_err(map_sqlx)?;
+        if let Some(item) = mint_on(&mut conn, &new).await? {
+            return Ok(item);
+        }
+        drop(conn);
+        Err(self.mint_refusal(&new).await)
     }
 
     /// Compare-and-set edit over the eight spec columns of ANA-9 §4.2 (the eighth, `target_id`, is

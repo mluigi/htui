@@ -22,7 +22,7 @@ use sqlx::Row as _;
 /// The `connect_timeout` every headless connect here passes.
 const HEADLESS_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// The 62 tables, in creation order: blueprint B.1's 32, then the one `0003_orchestration.sql`
+/// The 65 tables, in creation order: blueprint B.1's 32, then the one `0003_orchestration.sql`
 /// adds (`run_step_tree`, ANA-2 §9), then the six of `0006_requirements.sql` (ANA-11 §5), then
 /// the two of `0011_permission_relay.sql` (MOD-42 plan D1), then the one of `0012_persona.sql`
 /// (MOD-26 plan D1), then the two of `0016_auto_queue.sql` (MOD-12 plan D1, D2), then the one of
@@ -39,7 +39,8 @@ const HEADLESS_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 /// `0040_execution_targets.sql` (MOD-130 M1). `0041_toolbox_binding.sql` (MOD-127 M1) renames
 /// `skill_binding` to `toolbox_binding` and adds none; `0042_mcp_server.sql` (MOD-127 M2) adds
 /// `mcp_server`, `0043_run_collect.sql` (MOD-132 M2) adds `run_collect`, and
-/// `0044_command_env_preset.sql` (MOD-127 M3) adds `command` and `env_preset`.
+/// `0044_command_env_preset.sql` (MOD-127 M3) adds `command` and `env_preset`, and
+/// `0046_item_drafts.sql` (MOD-112 M5) adds `item_draft`.
 const TABLES: &[&str] = &[
     "app_user",
     "capability_tag",
@@ -127,6 +128,8 @@ const TABLES: &[&str] = &[
     // 0044_command_env_preset.sql (MOD-127 M3)
     "command",
     "env_preset",
+    // 0046_item_drafts.sql (MOD-112 M5)
+    "item_draft",
 ];
 
 #[tokio::test]
@@ -149,7 +152,7 @@ async fn migrations_apply_on_a_clean_database() {
         applied,
         vec![
             1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24,
-            25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45
+            25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46
         ],
         "0001_init.sql, MOD-2 milestone 5's 0002_agent_probe.sql, MOD-4 milestone 1's \
          0003_orchestration.sql, MOD-4 milestone 4's 0004_max_agents_per_run_default.sql, \
@@ -170,8 +173,8 @@ async fn migrations_apply_on_a_clean_database() {
          0037_stopped_run_index.sql, MOD-159 M1's 0038_indexer_lease.sql, MOD-133 M1's \
          0039_integration.sql, MOD-130 M1's 0040_execution_targets.sql, MOD-127 M1's \
          0041_toolbox_binding.sql, MOD-127 M2's 0042_mcp_server.sql, MOD-132 M2's \
-         0043_run_collect.sql, MOD-127 M3's 0044_command_env_preset.sql and MOD-132 M3's \
-         0045_run_collect_local_tip.sql, in ordinal order"
+         0043_run_collect.sql, MOD-127 M3's 0044_command_env_preset.sql, MOD-132 M3's \
+         0045_run_collect_local_tip.sql and MOD-112 M5's 0046_item_drafts.sql, in ordinal order"
     );
 
     let present: BTreeSet<String> = sqlx::query_scalar(
@@ -189,7 +192,7 @@ async fn migrations_apply_on_a_clean_database() {
     }
     assert_eq!(
         TABLES.len(),
-        64,
+        65,
         "blueprint B.1 lists 32 tables (ANA-9 §3's prose count of 30 is wrong, H.1), \
          0003_orchestration.sql adds run_step_tree, 0006_requirements.sql adds ANA-11 §5's six, \
          MOD-42's 0011_permission_relay.sql adds step_permission and run_command, MOD-26's \
@@ -206,13 +209,14 @@ async fn migrations_apply_on_a_clean_database() {
          0039_integration.sql adds integration and MOD-130 M1's \
          0040_execution_targets.sql adds target and MOD-127 M2's 0042_mcp_server.sql adds mcp_server \
          and MOD-132 M2's 0043_run_collect.sql adds run_collect \
-         and MOD-127 M3's 0044_command_env_preset.sql adds command and env_preset"
+         and MOD-127 M3's 0044_command_env_preset.sql adds command and env_preset \
+         and MOD-112 M5's 0046_item_drafts.sql adds item_draft"
     );
     // `_sqlx_migrations` is the only extra table sqlx adds.
     assert_eq!(
         present.len(),
         TABLES.len() + 1,
-        "the migrations create the 64 tables of B.1 as amended by ANA-2 §9, ANA-11 §5, \
+        "the migrations create the 65 tables of B.1 as amended by ANA-2 §9, ANA-11 §5, \
          MOD-42's 0011_permission_relay.sql, MOD-26's 0012_persona.sql and MOD-12's 0016_auto_queue.sql (queue_batch, queue_entry) and MOD-70's \
          0017_follow_up.sql and MOD-125's 0019_stop_runs.sql and MOD-137's 0020_step_graph_v2.sql \
          and MOD-146's 0021_project_type.sql (project_type) and MOD-163's 0022_memory.sql \
@@ -225,7 +229,8 @@ async fn migrations_apply_on_a_clean_database() {
          (indexer_lease) and MOD-133 M1's 0039_integration.sql (integration) and MOD-130 M1's \
          0040_execution_targets.sql (target) and MOD-127 M2's 0042_mcp_server.sql (mcp_server) \
          and MOD-132 M2's 0043_run_collect.sql (run_collect) and MOD-127 M3's \
-         0044_command_env_preset.sql (command, env_preset) and nothing else, \
+         0044_command_env_preset.sql (command, env_preset) and MOD-112 M5's \
+         0046_item_drafts.sql (item_draft) and nothing else, \
          got {present:?}"
     );
 
@@ -4618,8 +4623,8 @@ async fn connect_reports_pending_on_a_bare_database() {
 
     assert_eq!(
         db.migrations_at_connect,
-        MigrationState::Pending(45),
-        "forty-five embedded migrations, none applied (through MOD-132 M3's 0045_run_collect_local_tip.sql)"
+        MigrationState::Pending(46),
+        "forty-six embedded migrations, none applied (through MOD-112 M5's 0046_item_drafts.sql)"
     );
 
     db.drop_db().await;
@@ -4719,8 +4724,8 @@ async fn a_headless_connect_never_migrates() {
     };
     assert_eq!(
         db.migrations_at_connect,
-        MigrationState::Pending(45),
-        "forty-five embedded migrations, through MOD-132 M3's 0045_run_collect_local_tip.sql"
+        MigrationState::Pending(46),
+        "forty-six embedded migrations, through MOD-112 M5's 0046_item_drafts.sql"
     );
 
     let refused = PgStore::connect_headless(&db.url, &db.identity, HEADLESS_WAIT, PoolSize::TUI)
@@ -4728,8 +4733,8 @@ async fn a_headless_connect_never_migrates() {
         .expect_err("a pending schema is refused");
     assert_eq!(
         refused,
-        HeadlessError::MigrationsPending(45),
-        "every one of the forty-five, through MOD-132 M3's 0045_run_collect_local_tip.sql, is pending"
+        HeadlessError::MigrationsPending(46),
+        "every one of the forty-six, through MOD-112 M5's 0046_item_drafts.sql, is pending"
     );
     assert_eq!(
         common::count(&db.pool, "_sqlx_migrations").await,
@@ -4751,8 +4756,8 @@ async fn a_headless_connect_never_migrates() {
         .expect_err("no migrations table is every migration pending");
     assert_eq!(
         refused,
-        HeadlessError::MigrationsPending(45),
-        "every one of the forty-five, through MOD-132 M3's 0045_run_collect_local_tip.sql, is pending"
+        HeadlessError::MigrationsPending(46),
+        "every one of the forty-six, through MOD-112 M5's 0046_item_drafts.sql, is pending"
     );
     let absent: bool = sqlx::query_scalar("SELECT to_regclass('_sqlx_migrations') IS NULL")
         .fetch_one(&db.pool)
@@ -4903,8 +4908,8 @@ async fn applying_migrations_raises_the_target_and_never_lowers_it() {
 
     assert_eq!(
         common::count(&db.pool, "_sqlx_migrations").await,
-        45,
-        "the later applies migrate nothing: the forty-five embedded migrations (through MOD-132 M3's 0045_run_collect_local_tip.sql) are applied once"
+        46,
+        "the later applies migrate nothing: the forty-six embedded migrations (through MOD-112 M5's 0046_item_drafts.sql) are applied once"
     );
 
     db.drop_db().await;
@@ -10642,6 +10647,242 @@ async fn migration_0045_adds_run_collect_local_tip() {
     }
     set(LOCAL).await.expect("a hash passes");
     assert_eq!(local_tip().await.as_deref(), Some(LOCAL));
+
+    db.drop_db().await;
+}
+
+/// Inserts a pending `item_draft` of `run`'s `step` targeting `(project, kind)`, and answers its
+/// id and number.
+async fn insert_draft(
+    pool: &sqlx::PgPool,
+    (project, kind): (uuid::Uuid, uuid::Uuid),
+    (run, step): (uuid::Uuid, uuid::Uuid),
+    title: &str,
+    body: &str,
+) -> Result<(uuid::Uuid, i64), sqlx::Error> {
+    sqlx::query_as(
+        "INSERT INTO item_draft (id, project_id, kind_id, title, body, run_id, step_id) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id, number",
+    )
+    .bind(uuid::Uuid::now_v7())
+    .bind(project)
+    .bind(kind)
+    .bind(title)
+    .bind(body)
+    .bind(run)
+    .bind(step)
+    .fetch_one(pool)
+    .await
+}
+
+/// MOD-112 M5 plan D1: `0046_item_drafts.sql` over a v45 schema holding a project, a kind, an
+/// item, its run and a step. A pending draft is admitted and numbered in order; each CHECK refuses
+/// the one bad row it names (`23514`), and one item is minted by at most one draft; deleting the
+/// accepted item clears `item_id`, and deleting the run deletes its drafts. The table's comment
+/// says it is not mirrored, and every column carries a `MOD-112 M5 D1:` comment.
+#[tokio::test]
+async fn migration_0046_creates_item_draft() {
+    let Some(db) = common::bare_db().await else {
+        return;
+    };
+    MIGRATOR
+        .run_to(45, &db.pool)
+        .await
+        .expect("apply 0001 through 0045");
+    let pool = &db.pool;
+    let user = insert_user(pool, "mod112m5").await;
+    let pk = plant_project_kind(pool, user, "drafts").await;
+    let box_id = insert_box(pool, user).await;
+    let item = plant_item(pool, pk, 1, "open", None, user).await;
+    let minted = plant_item(pool, pk, 2, "open", None, user).await;
+    let run = insert_item_run(
+        pool,
+        pk.0,
+        item,
+        "graph",
+        "running",
+        "2026-11-18T00:00:00Z",
+        box_id,
+        user,
+    )
+    .await
+    .expect("plant a v45 item run");
+    let step = insert_role_step(pool, run, 0, "step", None, None)
+        .await
+        .expect("plant a v45 step");
+
+    MIGRATOR.run_to(46, pool).await.expect("apply 0046");
+
+    let (first, first_number) = insert_draft(pool, pk, (run, step), "a draft", "why")
+        .await
+        .expect("a pending draft is admitted");
+    let (second, second_number) = insert_draft(pool, pk, (run, step), "another", "")
+        .await
+        .expect("a second pending draft is admitted");
+    assert!(
+        second_number > first_number,
+        "number increases: {first_number}, then {second_number}"
+    );
+    let (status, created): (String, bool) =
+        sqlx::query_as("SELECT status, created_at IS NOT NULL FROM item_draft WHERE id = $1")
+            .bind(first)
+            .fetch_one(pool)
+            .await
+            .expect("read the draft");
+    assert_eq!(
+        (status.as_str(), created),
+        ("pending", true),
+        "a new row is pending and stamped"
+    );
+
+    let update = async |sql: &'static str, extra: Option<uuid::Uuid>| {
+        sqlx::query(sql)
+            .bind(first)
+            .bind(extra)
+            .execute(pool)
+            .await
+            .map(|_| ())
+    };
+    for (sql, extra, constraint, what) in [
+        (
+            "UPDATE item_draft SET status = 'maybe', decided_by = $2, \
+             decided_at = clock_timestamp() WHERE id = $1",
+            Some(user),
+            "chk_item_draft_status",
+            "an unknown status",
+        ),
+        (
+            "UPDATE item_draft SET status = 'rejected' WHERE id = $1 AND $2::uuid IS NULL",
+            None,
+            "chk_item_draft_decided",
+            "a decided draft with no decider or time",
+        ),
+        (
+            "UPDATE item_draft SET decided_by = $2 WHERE id = $1",
+            Some(user),
+            "chk_item_draft_decided",
+            "a pending draft with a decider",
+        ),
+        (
+            "UPDATE item_draft SET item_id = $2 WHERE id = $1",
+            Some(minted),
+            "chk_item_draft_item",
+            "a pending draft with an item",
+        ),
+        (
+            "UPDATE item_draft SET reason = 'no' WHERE id = $1 AND $2::uuid IS NULL",
+            None,
+            "chk_item_draft_reason",
+            "a pending draft with a reason",
+        ),
+    ] {
+        let err = update(sql, extra).await.expect_err(what);
+        assert_refused_by(err, constraint, what);
+    }
+    for (title, body, constraint, what) in [
+        (
+            "   ".to_owned(),
+            String::new(),
+            "chk_item_draft_title",
+            "a blank title (btrim trims spaces only; the store trims the rest)",
+        ),
+        (
+            "x".repeat(257),
+            String::new(),
+            "chk_item_draft_title",
+            "a 257-byte title",
+        ),
+        (
+            "fine".to_owned(),
+            "x".repeat(16 * 1024 + 1),
+            "chk_item_draft_body",
+            "a body over 16 KiB",
+        ),
+    ] {
+        let err = insert_draft(pool, pk, (run, step), &title, &body)
+            .await
+            .expect_err(what);
+        assert_refused_by(err, constraint, what);
+    }
+    insert_draft(
+        pool,
+        pk,
+        (run, step),
+        &"x".repeat(256),
+        &"x".repeat(16 * 1024),
+    )
+    .await
+    .expect("a title and body at their caps are admitted");
+
+    let accept = async |draft: uuid::Uuid, item: uuid::Uuid| {
+        sqlx::query(
+            "UPDATE item_draft SET status = 'accepted', item_id = $2, decided_by = $3, \
+             decided_at = clock_timestamp() WHERE id = $1",
+        )
+        .bind(draft)
+        .bind(item)
+        .bind(user)
+        .execute(pool)
+        .await
+        .map(|_| ())
+    };
+    accept(first, minted)
+        .await
+        .expect("an acceptance is admitted");
+    let err = accept(second, minted)
+        .await
+        .expect_err("a second draft naming the same item");
+    assert_refused_by(err, "uq_item_draft_item", "two drafts minting one item");
+
+    let item_of = async |draft: uuid::Uuid| -> Option<uuid::Uuid> {
+        sqlx::query_scalar("SELECT item_id FROM item_draft WHERE id = $1")
+            .bind(draft)
+            .fetch_one(pool)
+            .await
+            .expect("read the draft's item")
+    };
+    sqlx::query("DELETE FROM item WHERE id = $1")
+        .bind(minted)
+        .execute(pool)
+        .await
+        .expect("delete the minted item");
+    assert_eq!(item_of(first).await, None, "a deleted item clears item_id");
+
+    let table: Option<String> =
+        sqlx::query_scalar("SELECT obj_description('item_draft'::regclass, 'pg_class')")
+            .fetch_one(pool)
+            .await
+            .expect("read the table comment");
+    assert!(
+        table
+            .as_deref()
+            .is_some_and(|text| text.ends_with("Not mirrored.")),
+        "the table comment says it is not mirrored, got {table:?}"
+    );
+    let uncommented: Vec<String> = sqlx::query_scalar(
+        "SELECT a.attname::text FROM pg_attribute a \
+          WHERE a.attrelid = 'item_draft'::regclass AND a.attnum > 0 AND NOT a.attisdropped \
+            AND coalesce(col_description(a.attrelid, a.attnum), '') NOT LIKE 'MOD-112 M5 D1: %' \
+          ORDER BY a.attnum",
+    )
+    .fetch_all(pool)
+    .await
+    .expect("read the column comments");
+    assert!(
+        uncommented.is_empty(),
+        "every column's comment starts `MOD-112 M5 D1: `, these do not: {uncommented:?}"
+    );
+
+    sqlx::query("DELETE FROM run WHERE id = $1")
+        .bind(run)
+        .execute(pool)
+        .await
+        .expect("delete the run");
+    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM item_draft")
+        .fetch_one(pool)
+        .await
+        .expect("count drafts");
+    assert_eq!(left, 0, "the run's drafts went with it");
 
     db.drop_db().await;
 }
