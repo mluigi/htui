@@ -10606,7 +10606,7 @@ pub(crate) mod tests {
         /// MOD-11 R1 M2: a chat's policy pre-approves every htui tool its scope advertises —
         /// after the agent's own rules — except `permission_prompt` (and `command_run`, which no
         /// chat is offered); a fresh chat's is `box_profile` and MOD-112's five item-less reads, a
-        /// promoted chat's adds the item's tools and `transcript_read`.
+        /// promoted chat's adds the item's tools, `transcript_read` and M5's `item_create`.
         #[tokio::test]
         async fn a_chat_pre_approves_the_htui_tools_it_is_offered() {
             let allowed = |spec: &htui_agent::driver::SessionSpec| -> Vec<String> {
@@ -10663,6 +10663,7 @@ pub(crate) mod tests {
                     "mcp__htui__requirement_query",
                     "mcp__htui__requirement_read",
                     "mcp__htui__transcript_read",
+                    "mcp__htui__item_create",
                 ]
             );
             end(&mut runtime, &backend, &mut attached).await;

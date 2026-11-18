@@ -7,6 +7,7 @@
 //! `R-PRM-2` stub ([`stub_line`]). Everything returned goes through [`scrub_read`] (plan D10),
 //! which withholds an unmaskable leaf rather than refusing the read.
 
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use chrono::{DateTime, Utc};
@@ -107,8 +108,8 @@ pub struct ItemRow {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(untagged)]
 pub enum ItemRead {
-    /// No cursor: the whole item.
-    Whole(ItemView),
+    /// No cursor: the whole item, boxed: it is many times the size of a page.
+    Whole(Box<ItemView>),
     /// A `notes:` cursor.
     Notes(NotesPage),
     /// A `runs:` cursor.
@@ -855,7 +856,7 @@ async fn whole_item<S: WorkerStore>(
         from_draft,
     };
     fit_item(&mut view, &all_notes);
-    Ok(ItemRead::Whole(view))
+    Ok(ItemRead::Whole(Box::new(view)))
 }
 
 /// The drafts of `run`, by number, each with its target's slug and kind prefix, its minted item's
@@ -871,9 +872,8 @@ async fn draft_views<S: WorkerStore>(
     let mut slugs: HashMap<ProjectId, String> = HashMap::new();
     let mut views = Vec::with_capacity(drafts.len());
     for draft in drafts {
-        if !kinds.contains_key(&draft.project_id) {
-            let known = store.item_kinds(draft.project_id).await?;
-            kinds.insert(draft.project_id, known);
+        if let Entry::Vacant(slot) = kinds.entry(draft.project_id) {
+            slot.insert(store.item_kinds(draft.project_id).await?);
         }
         let kind = draft.kind_id.and_then(|id| {
             kinds
@@ -1356,7 +1356,7 @@ mod tests {
 
     fn whole(read: ItemRead) -> ItemView {
         match read {
-            ItemRead::Whole(view) => view,
+            ItemRead::Whole(view) => *view,
             other => panic!("expected the whole item, got {other:?}"),
         }
     }
