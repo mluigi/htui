@@ -292,7 +292,7 @@ fn whole_u32(value: &Value) -> Option<u32> {
     }
     let float = value.as_f64()?;
     // `as` is exact here: the value is whole and within `u32`.
-    (float.fract() == 0.0 && (0.0..=f64::from(u32::MAX)).contains(&float)).then(|| float as u32)
+    (float.fract() == 0.0 && (0.0..=f64::from(u32::MAX)).contains(&float)).then_some(float as u32)
 }
 
 /// The tool of a `StepPermission::summary` (`"<tool_kind>: <title>"`): the text before the first
