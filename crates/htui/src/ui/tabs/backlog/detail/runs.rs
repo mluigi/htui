@@ -1491,6 +1491,7 @@ fn close_out_key(
                     resolution: checklist.preview.resolution,
                     names,
                     reconfirm: checklist.reconfirm(),
+                    follow_ups: checklist.follow_ups(),
                 }));
                 (CloseOutStage::InFlight, Handled::Consumed)
             }
@@ -1575,8 +1576,14 @@ fn needs_a_name(preview: &Preview) -> bool {
 /// `superseded` close-out then names its link (MOD-150 M2 D8): the live one, else `names`, the
 /// item typed at the naming stage; any other resolution names none. MOD-135 M2 D5: `reconfirms`
 /// citations set to re-confirm add ` · re-confirms <n citation(s)>`; none adds nothing, so a
-/// close-out without re-confirmations reads as before.
-fn close_out_summary(preview: &Preview, names: Option<&str>, reconfirms: usize) -> String {
+/// close-out without re-confirmations reads as before. MOD-135 M3 D8: `follow_ups` drafts set to
+/// accept then add ` · creates <n follow-up(s)>`, and none adds nothing.
+fn close_out_summary(
+    preview: &Preview,
+    names: Option<&str>,
+    reconfirms: usize,
+    follow_ups: usize,
+) -> String {
     let link = match preview.resolution {
         Resolution::Duplicate => preview
             .duplicate_of
@@ -1598,8 +1605,16 @@ fn close_out_summary(preview: &Preview, names: Option<&str>, reconfirms: usize) 
     } else {
         String::new()
     };
+    let creates = if follow_ups > 0 {
+        format!(
+            " \u{b7} creates {}",
+            plural(follow_ups, "follow-up", "follow-ups")
+        )
+    } else {
+        String::new()
+    };
     format!(
-        "close {} as {} \u{b7} {} \u{b7} {} \u{b7} summary v{}{}{reconfirms}",
+        "close {} as {} \u{b7} {} \u{b7} {} \u{b7} summary v{}{}{reconfirms}{creates}",
         preview.key,
         label::resolution(preview.resolution),
         plural(preview.runs, "run", "runs"),
@@ -3127,7 +3142,12 @@ impl RunsTab {
             Mode::CloseOut(CloseOutStage::Naming { checklist, field }) => (
                 CLOSE_OUT_TITLE,
                 vec![
-                    close_out_summary(&checklist.preview, None, checklist.accepted()),
+                    close_out_summary(
+                        &checklist.preview,
+                        None,
+                        checklist.accepted(),
+                        checklist.accepted_follow_ups(),
+                    ),
                     naming_question(checklist.preview.resolution).to_owned(),
                 ],
                 Some(field),
@@ -3139,7 +3159,12 @@ impl RunsTab {
             }) => (
                 CLOSE_OUT_TITLE,
                 vec![
-                    close_out_summary(&checklist.preview, names.as_deref(), checklist.accepted()),
+                    close_out_summary(
+                        &checklist.preview,
+                        names.as_deref(),
+                        checklist.accepted(),
+                        checklist.accepted_follow_ups(),
+                    ),
                     format!("type {} to close it:", checklist.preview.key),
                 ],
                 Some(field),
@@ -5537,6 +5562,7 @@ mod tests {
                 resolution: Resolution::Withdrawn,
                 names: None,
                 reconfirm: Vec::new(),
+                follow_ups: Vec::new(),
             }]
         );
     }
@@ -5723,6 +5749,7 @@ mod tests {
                 resolution: Resolution::Rejected,
                 names: None,
                 reconfirm: Vec::new(),
+                follow_ups: Vec::new(),
             }]
         );
     }
@@ -5774,6 +5801,7 @@ mod tests {
                 resolution: Resolution::Duplicate,
                 names: Some("FIX-17".to_owned()),
                 reconfirm: Vec::new(),
+                follow_ups: Vec::new(),
             }]
         );
     }
@@ -5809,6 +5837,7 @@ mod tests {
                 resolution: Resolution::Duplicate,
                 names: None,
                 reconfirm: Vec::new(),
+                follow_ups: Vec::new(),
             }]
         );
     }
@@ -5874,6 +5903,7 @@ mod tests {
                 resolution: Resolution::Superseded,
                 names: Some("agy:FIX-1".to_owned()),
                 reconfirm: Vec::new(),
+                follow_ups: Vec::new(),
             }]
         );
 
@@ -5908,6 +5938,7 @@ mod tests {
                 resolution: Resolution::Superseded,
                 names: None,
                 reconfirm: Vec::new(),
+                follow_ups: Vec::new(),
             }]
         );
     }
@@ -6005,6 +6036,7 @@ mod tests {
                     kind: htui_core::model::CitationKind::Addresses,
                     version: 2,
                 }],
+                follow_ups: Vec::new(),
             }]
         );
 
@@ -6023,6 +6055,54 @@ mod tests {
                 [Command::CloseOut { reconfirm, .. }] if reconfirm.is_empty()
             ),
             "nothing is re-confirmed unless pressed (R-ID-6)"
+        );
+    }
+
+    /// MOD-135 M3 D8: `j` to the follow-up, Space to accept it, `y`, the key and `Enter`: the
+    /// close-out carries the draft, and the typed stage's summary counts it.
+    #[tokio::test]
+    async fn the_typed_key_sends_the_accepted_follow_ups() {
+        let shell = Shell::new();
+        let follow_up = checklist::tests::follow_up(7, "Retry the landing", Some("FEAT"));
+        let draft = follow_up.draft.id;
+        let preview = Preview {
+            follow_ups: vec![follow_up],
+            ..preview()
+        };
+        let mut pane = warned_with(&shell, preview).await;
+        for code in [KeyCode::Char('j'), KeyCode::Char(' ')] {
+            assert_eq!(pane.on_key(key(code), &mut shell.ctx()), Handled::Consumed);
+        }
+        let shown = footer(&pane);
+        assert!(
+            shown
+                .iter()
+                .any(|line| line
+                    == "draft:7: accept \u{b7} htui \u{b7} FEAT \u{b7} Retry the landing"),
+            "{shown:?}"
+        );
+        pane.on_key(key(KeyCode::Char('y')), &mut shell.ctx());
+        assert!(
+            footer(&pane)[0].ends_with("summary v2 \u{b7} creates 1 follow-up"),
+            "{:?}",
+            footer(&pane)
+        );
+        type_text(&mut pane, &shell, "FEAT-1");
+        pane.on_key(key(KeyCode::Enter), &mut shell.ctx());
+        assert_eq!(
+            shell
+                .emit
+                .take()
+                .iter()
+                .filter_map(sent_command)
+                .collect::<Vec<_>>(),
+            [&Command::CloseOut {
+                item: ids::HTUI_FEAT_1,
+                resolution: Resolution::Done,
+                names: None,
+                reconfirm: Vec::new(),
+                follow_ups: vec![draft],
+            }]
         );
     }
 
@@ -6244,6 +6324,7 @@ mod tests {
                 resolution: Resolution::Done,
                 names: None,
                 reconfirm: Vec::new(),
+                follow_ups: Vec::new(),
             }]
         );
         for swallowed in [KeyCode::Esc, KeyCode::Char('y'), KeyCode::Enter] {
@@ -9332,7 +9413,7 @@ mod tests {
     #[test]
     fn the_close_out_summary_counts_in_words() {
         assert_eq!(
-            close_out_summary(&preview(), None, 0),
+            close_out_summary(&preview(), None, 0, 0),
             "close FEAT-1 as done \u{b7} 1 run \u{b7} 3 commit rows \u{b7} summary v2"
         );
         let other = Preview {
@@ -9342,7 +9423,7 @@ mod tests {
             ..preview()
         };
         assert_eq!(
-            close_out_summary(&other, None, 0),
+            close_out_summary(&other, None, 0, 0),
             "close FEAT-1 as duplicate \u{b7} 2 runs \u{b7} 1 commit row \u{b7} summary v2"
         );
         // MOD-150 M2 D8: the standing canonical wins over a typed name; other resolutions name
@@ -9352,12 +9433,12 @@ mod tests {
             ..other.clone()
         };
         assert_eq!(
-            close_out_summary(&standing, Some("FIX-17"), 0),
+            close_out_summary(&standing, Some("FIX-17"), 0, 0),
             "close FEAT-1 as duplicate \u{b7} 2 runs \u{b7} 1 commit row \u{b7} summary v2 \
              \u{b7} duplicate of agy:FIX-1"
         );
         assert_eq!(
-            close_out_summary(&other, Some("FIX-17"), 0),
+            close_out_summary(&other, Some("FIX-17"), 0, 0),
             "close FEAT-1 as duplicate \u{b7} 2 runs \u{b7} 1 commit row \u{b7} summary v2 \
              \u{b7} duplicate of FIX-17"
         );
@@ -9367,8 +9448,19 @@ mod tests {
             ..preview()
         };
         assert_eq!(
-            close_out_summary(&done, None, 0),
-            close_out_summary(&preview(), None, 0)
+            close_out_summary(&done, None, 0, 0),
+            close_out_summary(&preview(), None, 0, 0)
+        );
+        // MOD-135 M3 D8: accepted follow-ups come after the re-confirms; none adds nothing.
+        assert_eq!(
+            close_out_summary(&preview(), None, 1, 2),
+            "close FEAT-1 as done \u{b7} 1 run \u{b7} 3 commit rows \u{b7} summary v2 \u{b7} \
+             re-confirms 1 citation \u{b7} creates 2 follow-ups"
+        );
+        assert_eq!(
+            close_out_summary(&preview(), None, 0, 1),
+            "close FEAT-1 as done \u{b7} 1 run \u{b7} 3 commit rows \u{b7} summary v2 \u{b7} \
+             creates 1 follow-up"
         );
     }
 

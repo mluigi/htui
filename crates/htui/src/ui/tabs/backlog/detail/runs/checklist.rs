@@ -5,16 +5,20 @@
 //! is the checklist's proposal; when the latest graph run finished but its work has not landed,
 //! the records that hold `done` back; the integration records, one per line (`nothing to land`
 //! with none), earlier runs dim; the suspect citations, one row each, set to `re-confirm` or
-//! `leave`; and the item's open children, in the warning style.
+//! `leave`; the pending follow-up drafts (MOD-135 M3 D8), one row each, set to `accept` or
+//! `leave`, a draft whose kind was deleted followed by a dim line saying so; and the item's open
+//! children, in the warning style.
 //!
 //! `list.down`/`list.up` move the cursor over the rows; `choice.prev`/`next`/`toggle` cycle the
-//! resolution over `checklist.closable` on row 0 and flip a citation between `re-confirm` and
-//! `leave` on its row. Every citation starts on `leave`: nothing is re-confirmed unless the person
-//! presses (R-ID-6). Rows are drawn ellipsized, every other line wraps, and the window keeps the
-//! cursor's row in view.
+//! resolution over `checklist.closable` on row 0, flip a citation between `re-confirm` and
+//! `leave` on its row, and flip a follow-up between `accept` and `leave` on its row unless its
+//! kind is gone. Every citation and every follow-up starts on `leave`: nothing is re-confirmed or
+//! created unless the person presses (R-ID-6). Rows are drawn ellipsized, every other line wraps,
+//! and the window keeps the cursor's row in view.
 
-use htui_core::model::AcceptedReconfirm;
-use htui_orch::closeout::{Preview, integration_outcome};
+use htui_core::model::{AcceptedReconfirm, DraftId};
+use htui_core::store::follow_up_has_no_kind;
+use htui_orch::closeout::{FollowUp, Preview, integration_outcome};
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::Style;
@@ -46,6 +50,12 @@ pub(super) const RECONFIRM: &str = "re-confirm";
 /// A suspect citation the close-out leaves suspect: every citation's start (R-ID-6).
 pub(super) const LEAVE: &str = "leave";
 
+/// The heading over the follow-up drafts (MOD-135 M3 D8).
+pub(super) const FOLLOW_UPS_HEAD: &str = "follow-ups:";
+
+/// A follow-up draft the close-out accepts, minting its item (MOD-135 M3 D2).
+pub(super) const ACCEPT: &str = "accept";
+
 /// After the resolution while it is the checklist's proposal.
 pub(super) const PROPOSED: &str = " (proposed)";
 
@@ -73,8 +83,9 @@ const MARGIN_COLS: u16 = 4;
 const RECORD_INDENT: &str = "  ";
 
 /// The close-out checklist on screen (MOD-135 M2 D4): the preview with its checklist, the cursor
-/// (0 = the resolution row, 1..=n = `preview.checklist.suspect[i - 1]`), and what each suspect
-/// citation is set to.
+/// (0 = the resolution row, 1..=n = `preview.checklist.suspect[i - 1]`, n+1..=n+m =
+/// `preview.follow_ups[i - n - 1]`), what each suspect citation is set to, and what each
+/// follow-up is set to (MOD-135 M3 D8).
 #[derive(Debug)]
 pub(super) struct Checklist {
     /// The engine's preview; `preview.resolution` is the resolution picked.
@@ -83,31 +94,40 @@ pub(super) struct Checklist {
     cursor: usize,
     /// Per suspect citation, in `preview.checklist.suspect` order: `true` = re-confirm.
     accepted: Vec<bool>,
+    /// Per follow-up draft, in `preview.follow_ups` order: `true` = accept.
+    follow: Vec<bool>,
 }
 
 impl Checklist {
-    /// The checklist over `preview`: the cursor on the resolution, every citation on `leave`.
+    /// The checklist over `preview`: the cursor on the resolution, every citation and every
+    /// follow-up on `leave`.
     pub(super) fn new(preview: Preview) -> Self {
         let accepted = vec![false; preview.checklist.suspect.len()];
+        let follow = vec![false; preview.follow_ups.len()];
         Self {
             preview,
             cursor: 0,
             accepted,
+            follow,
         }
     }
 
-    /// Whether the checklist lists a suspect citation, so the cursor has rows to move over.
+    /// Whether the checklist lists a suspect citation or a follow-up, so the cursor has rows to
+    /// move over.
     pub(super) fn has_rows(&self) -> bool {
-        !self.accepted.is_empty()
+        !self.accepted.is_empty() || !self.follow.is_empty()
     }
 
     /// One act of [`views::RUNS_CONFIRM`](crate::keys::views::RUNS_CONFIRM) other than its
     /// answers: `list.down`/`list.up` move the cursor, and `choice.prev`/`next`/`toggle` cycle the
-    /// resolution on row 0 (`toggle` steps forward) or flip the citation under the cursor.
-    /// `true` when the act was the checklist's.
+    /// resolution on row 0 (`toggle` steps forward) or flip the citation or follow-up under the
+    /// cursor (a follow-up whose kind is gone stays on `leave`). `true` when the act was the
+    /// checklist's.
     pub(super) fn on_act(&mut self, act: Act) -> bool {
         match act {
-            Act::ListDown => self.cursor = (self.cursor + 1).min(self.accepted.len()),
+            Act::ListDown => {
+                self.cursor = (self.cursor + 1).min(self.accepted.len() + self.follow.len());
+            }
             Act::ListUp => self.cursor = self.cursor.saturating_sub(1),
             Act::ChoicePrev | Act::ChoiceNext | Act::ChoiceToggle => {
                 match self.cursor.checked_sub(1) {
@@ -115,6 +135,15 @@ impl Checklist {
                     Some(row) => {
                         if let Some(accepted) = self.accepted.get_mut(row) {
                             *accepted = !*accepted;
+                        } else if let Some(index) = row.checked_sub(self.accepted.len())
+                            && self
+                                .preview
+                                .follow_ups
+                                .get(index)
+                                .is_some_and(FollowUp::acceptable)
+                            && let Some(follow) = self.follow.get_mut(index)
+                        {
+                            *follow = !*follow;
                         }
                     }
                 }
@@ -141,18 +170,36 @@ impl Checklist {
             .collect()
     }
 
+    /// The follow-up drafts set to accept, in row order (MOD-135 M3 D8): what
+    /// `Command::CloseOut` carries.
+    pub(super) fn follow_ups(&self) -> Vec<DraftId> {
+        self.preview
+            .follow_ups
+            .iter()
+            .zip(&self.follow)
+            .filter(|&(_, &accept)| accept)
+            .map(|(follow_up, _)| follow_up.draft.id)
+            .collect()
+    }
+
+    /// How many follow-up drafts are set to accept.
+    pub(super) fn accepted_follow_ups(&self) -> usize {
+        self.follow.iter().filter(|&&accept| accept).count()
+    }
+
     /// How many citations are set to re-confirm.
     pub(super) fn accepted(&self) -> usize {
         self.accepted.iter().filter(|&&accepted| accepted).count()
     }
 
     /// The checklist's lines in order (D4), each with its row: `Some(0)` the resolution,
-    /// `Some(i)` the `i`th suspect citation, `None` a line the cursor never lands on.
+    /// `Some(i)` the `i`th suspect citation, then the follow-ups after the last citation's row,
+    /// `None` a line the cursor never lands on.
     pub(super) fn lines(&self, theme: &Theme) -> Vec<(Line<'static>, Option<usize>)> {
         let preview = &self.preview;
         let checklist = &preview.checklist;
         let mut lines = vec![(
-            styled(close_out_summary(preview, None, 0), theme.base),
+            styled(close_out_summary(preview, None, 0, 0), theme.base),
             None,
         )];
         let proposed = if preview.resolution == checklist.proposed {
@@ -212,7 +259,7 @@ impl Checklist {
                 ));
             }
         }
-        if self.has_rows() {
+        if !self.accepted.is_empty() {
             lines.push((styled(SUSPECT_HEAD.to_owned(), theme.base), None));
             for (index, (citation, &accepted)) in
                 checklist.suspect.iter().zip(&self.accepted).enumerate()
@@ -231,6 +278,39 @@ impl Checklist {
                     ),
                     Some(index + 1),
                 ));
+            }
+        }
+        if !self.follow.is_empty() {
+            lines.push((styled(FOLLOW_UPS_HEAD.to_owned(), theme.base), None));
+            let first = self.accepted.len() + 1;
+            for (index, (follow_up, &accept)) in
+                preview.follow_ups.iter().zip(&self.follow).enumerate()
+            {
+                let draft = &follow_up.draft;
+                // One line, as the waiting list's `draft_text` draws it.
+                let title = draft.title.split_whitespace().collect::<Vec<_>>().join(" ");
+                lines.push((
+                    styled(
+                        format!(
+                            "{}: {} \u{b7} {} \u{b7} {} \u{b7} {title}",
+                            draft.reference(),
+                            if accept { ACCEPT } else { LEAVE },
+                            follow_up.target_slug,
+                            follow_up.kind_prefix.as_deref().unwrap_or("?"),
+                        ),
+                        theme.base,
+                    ),
+                    Some(first + index),
+                ));
+                if !follow_up.acceptable() {
+                    lines.push((
+                        styled(
+                            format!("  {}", follow_up_has_no_kind(draft.reference())),
+                            theme.dim,
+                        ),
+                        None,
+                    ));
+                }
             }
         }
         if checklist.has_open_children() {
@@ -366,10 +446,10 @@ pub(crate) mod tests {
     use chrono::{DateTime, TimeZone, Utc};
     use htui_core::fixtures::ids;
     use htui_core::model::{
-        CitationKind, CloseOutChecklist, CloseOutRecord, IntegrateMode, Integration,
-        IntegrationState, ItemCitation, ItemState, OpenChild, Priority, ProjectId, RepoId,
-        Requirement, RequirementAreaId, RequirementId, RequirementState, Resolution, RunId, Status,
-        UserId,
+        CitationKind, CloseOutChecklist, CloseOutRecord, Draft, DraftStatus, IntegrateMode,
+        Integration, IntegrationState, ItemCitation, ItemState, OpenChild, Priority, ProjectId,
+        RepoId, Requirement, RequirementAreaId, RequirementId, RequirementState, Resolution, RunId,
+        Status, UserId,
     };
 
     use super::*;
@@ -441,6 +521,32 @@ pub(crate) mod tests {
             duplicate_of: None,
             superseded_by: Vec::new(),
             checklist,
+            follow_ups: Vec::new(),
+        }
+    }
+
+    /// A pending follow-up `draft:<number>` titled `title`, aimed at htui as a `FEAT` (`kind`
+    /// names the prefix; `None` is a draft whose kind was deleted).
+    pub(crate) fn follow_up(number: i64, title: &str, kind: Option<&str>) -> FollowUp {
+        FollowUp {
+            draft: Draft {
+                id: DraftId::new(),
+                number,
+                project_id: ids::PROJECT_HTUI,
+                kind_id: kind.map(|_| ids::KIND_HTUI_FEAT),
+                title: title.to_owned(),
+                body: String::new(),
+                run_id: RunId::new(),
+                step_id: None,
+                status: DraftStatus::Pending,
+                item_id: None,
+                decided_by: None,
+                decided_at: None,
+                reason: None,
+                created_at: at(),
+            },
+            target_slug: "htui".to_owned(),
+            kind_prefix: kind.map(ToOwned::to_owned),
         }
     }
 
@@ -772,6 +878,168 @@ pub(crate) mod tests {
             texts_of_row0(&picked),
             "resolution: concluded",
             "only the proposal is marked"
+        );
+    }
+
+    /// A finished `open` item's checklist with `suspect` citations, `follow_ups` and `children`.
+    fn with_follow_ups(
+        suspect: Vec<ItemCitation>,
+        follow_ups: Vec<FollowUp>,
+        children: Vec<OpenChild>,
+    ) -> Checklist {
+        let preview = preview_of(checklist_of(
+            Status::Open,
+            true,
+            suspect,
+            Vec::new(),
+            children,
+        ));
+        Checklist::new(Preview {
+            follow_ups,
+            ..preview
+        })
+    }
+
+    /// MOD-135 M3 D2, D8: a follow-up row comes after the citations, starts on `leave`, and the
+    /// choice keys flip it; `follow_ups` lists the accepted ones in row order.
+    #[test]
+    fn follow_ups_start_on_leave_and_flip_to_accept() {
+        let first = follow_up(7, "Retry the landing", Some("FEAT"));
+        let second = follow_up(8, "Log the retry", Some("FEAT"));
+        let mut checklist = with_follow_ups(
+            vec![suspect("R-ENT-1", CitationKind::Addresses, 1, 2)],
+            vec![first.clone(), second.clone()],
+            Vec::new(),
+        );
+        assert!(checklist.has_rows());
+        assert!(
+            checklist.follow_ups().is_empty(),
+            "every follow-up starts on leave"
+        );
+        assert_eq!(checklist.accepted_follow_ups(), 0);
+        checklist.on_act(Act::ListDown);
+        checklist.on_act(Act::ListDown);
+        assert_eq!(checklist.cursor, 2, "the first follow-up's row");
+        assert!(checklist.on_act(Act::ChoiceToggle));
+        assert_eq!(checklist.follow_ups(), [first.draft.id]);
+        assert_eq!(checklist.accepted(), 0, "a follow-up row flips no citation");
+        checklist.on_act(Act::ListDown);
+        checklist.on_act(Act::ChoiceToggle);
+        assert_eq!(checklist.follow_ups(), [first.draft.id, second.draft.id]);
+        assert_eq!(checklist.accepted_follow_ups(), 2);
+        checklist.on_act(Act::ListDown);
+        assert_eq!(checklist.cursor, 3, "clamped at the last follow-up");
+        checklist.on_act(Act::ListUp);
+        checklist.on_act(Act::ChoiceNext);
+        assert_eq!(checklist.follow_ups(), [second.draft.id]);
+        assert_eq!(
+            checklist.preview.resolution,
+            Resolution::Done,
+            "a follow-up row's keys leave the resolution"
+        );
+        let rows: Vec<_> = texts(&checklist)
+            .into_iter()
+            .filter(|(_, row)| row.is_some_and(|row| row > 1))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                (
+                    "draft:7: leave \u{b7} htui \u{b7} FEAT \u{b7} Retry the landing".to_owned(),
+                    Some(2)
+                ),
+                (
+                    "draft:8: accept \u{b7} htui \u{b7} FEAT \u{b7} Log the retry".to_owned(),
+                    Some(3)
+                ),
+            ]
+        );
+    }
+
+    /// MOD-135 M3 D2: a follow-up whose kind was deleted is listed, stays on `leave` whatever
+    /// the choice keys do, and carries the store's sentence on a dim line that is not a row.
+    #[test]
+    fn a_follow_up_without_its_kind_cannot_be_accepted() {
+        let gone = follow_up(7, "Retry the landing", None);
+        let mut checklist = with_follow_ups(Vec::new(), vec![gone.clone()], Vec::new());
+        assert!(checklist.has_rows());
+        checklist.on_act(Act::ListDown);
+        assert_eq!(checklist.cursor, 1, "the follow-up's row");
+        for act in [Act::ChoiceToggle, Act::ChoiceNext, Act::ChoicePrev] {
+            assert!(checklist.on_act(act));
+            assert!(checklist.follow_ups().is_empty(), "{act:?}");
+        }
+        let gone_line = format!("  {}", follow_up_has_no_kind(gone.draft.reference()));
+        let texts = texts(&checklist);
+        let at = texts
+            .iter()
+            .position(|(text, _)| *text == gone_line)
+            .unwrap_or_else(|| panic!("the kind-gone line: {texts:?}"));
+        assert_eq!(texts[at].1, None, "the sentence is not a row");
+        assert_eq!(
+            texts[at - 1],
+            (
+                "draft:7: leave \u{b7} htui \u{b7} ? \u{b7} Retry the landing".to_owned(),
+                Some(1)
+            )
+        );
+        assert_eq!(
+            checklist.lines(&Theme::default())[at].0.spans[0].style,
+            Theme::default().dim
+        );
+    }
+
+    /// MOD-135 M3 D8: the follow-ups come after the citations under their heading, a title is
+    /// drawn on one line, and the open children stay last. With follow-ups and no citation,
+    /// no citation heading is drawn.
+    #[test]
+    fn the_lines_list_follow_ups_after_the_citations() {
+        let checklist = with_follow_ups(
+            vec![suspect("R-ENT-1", CitationKind::Addresses, 1, 2)],
+            vec![
+                follow_up(7, "Retry the landing", Some("FEAT")),
+                follow_up(8, "Log\n  the   retry", Some("FIX")),
+            ],
+            vec![child("FEAT-4")],
+        );
+        let lines = texts(&checklist);
+        assert_eq!(
+            lines[lines.len() - 6..],
+            [
+                (SUSPECT_HEAD.to_owned(), None),
+                ("R-ENT-1 addresses v1\u{2192}v2: leave".to_owned(), Some(1)),
+                (FOLLOW_UPS_HEAD.to_owned(), None),
+                (
+                    "draft:7: leave \u{b7} htui \u{b7} FEAT \u{b7} Retry the landing".to_owned(),
+                    Some(2)
+                ),
+                (
+                    "draft:8: leave \u{b7} htui \u{b7} FIX \u{b7} Log the retry".to_owned(),
+                    Some(3)
+                ),
+                ("parent of 1 open child: FEAT-4".to_owned(), None),
+            ]
+        );
+
+        let alone = with_follow_ups(
+            Vec::new(),
+            vec![follow_up(7, "Retry the landing", Some("FEAT"))],
+            Vec::new(),
+        );
+        let lines = texts(&alone);
+        assert!(
+            !lines.iter().any(|(text, _)| text == SUSPECT_HEAD),
+            "no empty citation heading: {lines:?}"
+        );
+        assert_eq!(
+            lines[lines.len() - 2..],
+            [
+                (FOLLOW_UPS_HEAD.to_owned(), None),
+                (
+                    "draft:7: leave \u{b7} htui \u{b7} FEAT \u{b7} Retry the landing".to_owned(),
+                    Some(1)
+                ),
+            ]
         );
     }
 

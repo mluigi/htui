@@ -1083,6 +1083,7 @@ async fn close_out_is_one_transaction_on_postgres() {
             resolution: Resolution::Done,
             names: None,
             reconfirm: Vec::new(),
+            follow_ups: Vec::new(),
         })
         .await;
     let refused = stack.take_status().expect("the close-out was refused");
@@ -1183,6 +1184,7 @@ async fn close_out_is_one_transaction_on_postgres() {
             resolution: Resolution::Done,
             names: None,
             reconfirm: Vec::new(),
+            follow_ups: Vec::new(),
         })
         .await;
     assert_eq!(stack.take_status(), None, "the close-out was accepted");
@@ -1304,6 +1306,7 @@ async fn closes_open_ana_2_as(resolution: Resolution) {
             resolution,
             names: None,
             reconfirm: Vec::new(),
+            follow_ups: Vec::new(),
         })
         .await;
     assert_eq!(stack.take_status(), None, "the close-out was accepted");
@@ -1389,6 +1392,7 @@ async fn a_close_out_reconfirms_on_postgres() {
                 kind: CitationKind::Addresses,
                 version: version + 1,
             }],
+            follow_ups: Vec::new(),
         })
         .await;
     assert_eq!(stack.take_status(), None, "the close-out was accepted");
@@ -1416,6 +1420,7 @@ async fn a_close_out_reconfirms_on_postgres() {
                 kind: CitationKind::Addresses,
                 version: 1,
             }],
+            follow_ups: Vec::new(),
         })
         .await;
     let refused = stack.take_status().expect("the close-out was refused");
