@@ -78,7 +78,12 @@ use htui_core::model::{
     EnvValue, McpServer, McpServerId, McpServerPatch, McpTransport, NewMcpServer,
     mcp_server_patch_refusal, new_mcp_server_refusal,
 };
-use htui_core::model::{MemoryReconfirm, RequirementStamp, SuspectReason, TIMESTAMPTZ_DIGITS};
+use htui_core::model::{
+    MEMORY_SHOWINGS_MAX, MEMORY_SHOWINGS_SCAN_RUNS, MemoryFacts, MemoryShowing,
+};
+use htui_core::model::{
+    MemoryPin, MemoryReconfirm, RequirementStamp, SuspectReason, TIMESTAMPTZ_DIGITS,
+};
 use htui_core::model::{NewRunPlan, PlanAdmission, PlanStatus, PlanToAdmit, RunPlan, RunPlanId};
 use htui_core::prompt::DEFAULT_TEMPLATES;
 use htui_core::prompt::settings::{SettingKey, rung_refusal, validate};
@@ -151,11 +156,12 @@ use htui_core::model::{
 };
 use htui_core::store::traits::{
     MEMORY_ENTRY_HAS_NO_PIN, MEMORY_ENTRY_NOT_ACTIVE, MEMORY_ENTRY_NOT_SUSPECT,
-    MEMORY_ENTRY_TRUSTED, MEMORY_EVIDENCE_OUTSIDE_THE_RUN, MEMORY_NEEDS_A_CAPTURE_STEP,
-    MEMORY_NEEDS_A_REVALIDATE_STEP, MEMORY_NOT_AUTO_RETIRABLE, MEMORY_NOT_MODEL_RETIRABLE,
-    MEMORY_PIN_OUTSIDE_THE_PROJECT, MEMORY_PIN_REFUSED, MEMORY_SUPERSEDE_MOVED,
-    memory_auto_retirable, memory_model_retirable, memory_pin_commit, memory_pin_is_well_formed,
-    run_memory_carried_stamps, run_memory_held_by_a_person, run_memory_stamps,
+    MEMORY_ENTRY_TRUSTED, MEMORY_EVIDENCE_OUTSIDE_THE_RUN, MEMORY_FACTS_PERSON_ONLY,
+    MEMORY_NEEDS_A_CAPTURE_STEP, MEMORY_NEEDS_A_REVALIDATE_STEP, MEMORY_NOT_AUTO_RETIRABLE,
+    MEMORY_NOT_MODEL_RETIRABLE, MEMORY_PIN_OUTSIDE_THE_PROJECT, MEMORY_PIN_REFUSED,
+    MEMORY_SUPERSEDE_MOVED, memory_auto_retirable, memory_fact_keys, memory_model_retirable,
+    memory_pin_commit, memory_pin_is_well_formed, memory_stamp_unknown, run_memory_carried_stamps,
+    run_memory_held_by_a_person, run_memory_stamps,
 };
 
 /// The refusal text for a kind that is unknown or belongs to another project.
@@ -1521,8 +1527,12 @@ struct MemoryEdit {
     suspect_note: Option<String>,
     /// MOD-166 D4: the pin's new commit and box, if any; the entry must be pinned.
     pin_commit: Option<(String, Option<BoxId>)>,
+    /// MOD-166 M3 D3: the pin that replaces the entry's (`Some(None)` clears it), if any.
+    set_pin: Option<Option<MemoryPin>>,
     /// MOD-166 D4: re-stamp the requirement stamps from the rows (a re-confirm).
     restamp_requirements: bool,
+    /// MOD-166 M3 D3: the stamps (a JSONB array) that replace the entry's, if any.
+    set_stamps: Option<Value>,
     /// MOD-166 D4, D5: set the usage baseline to the counters (an amend and a re-confirm: the
     /// text changed, or a person vouched for it).
     rebaseline: bool,
@@ -1582,7 +1592,9 @@ impl MemoryEdit {
             trusted: None,
             suspect_note: None,
             pin_commit: None,
+            set_pin: None,
             restamp_requirements: false,
+            set_stamps: None,
             rebaseline: false,
             gate: MemoryGate::Live,
             author_id: None,
@@ -1743,6 +1755,7 @@ async fn apply_memory_edit(
     id: MemoryEntryId,
     edit: MemoryEdit,
 ) -> core::result::Result<Option<MemoryEntry>, sqlx::Error> {
+    let set_pin = edit.set_pin.as_ref().and_then(Option::as_ref);
     sqlx::query_as!(
         MemoryEntryRow,
         r#"
@@ -1760,9 +1773,13 @@ async fn apply_memory_edit(
                 suspect_since = CASE WHEN $12::boolean THEN $14::timestamptz
                                      ELSE suspect_since END,
                 trusted       = COALESCE($15::boolean, trusted),
-                pin_commit    = CASE WHEN $16::text IS NOT NULL AND pin_commit IS NOT NULL
+                pin_repo_id   = CASE WHEN $22::boolean THEN $23::uuid ELSE pin_repo_id END,
+                pin_commit    = CASE WHEN $22::boolean THEN $24::text
+                                     WHEN $16::text IS NOT NULL AND pin_commit IS NOT NULL
                                      THEN $16::text ELSE pin_commit END,
-                pin_box_id    = CASE WHEN $16::text IS NOT NULL AND pin_commit IS NOT NULL
+                pin_paths     = CASE WHEN $22::boolean THEN $25::text[] ELSE pin_paths END,
+                pin_box_id    = CASE WHEN $22::boolean THEN $26::uuid
+                                     WHEN $16::text IS NOT NULL AND pin_commit IS NOT NULL
                                      THEN $17::uuid ELSE pin_box_id END,
                 requirement_stamps = CASE WHEN $18::boolean THEN COALESCE((
                     SELECT jsonb_agg(jsonb_build_object('requirement_id', r.id, 'key', r.key,
@@ -1770,7 +1787,9 @@ async fn apply_memory_edit(
                       FROM jsonb_array_elements(memory_entry.requirement_stamps)
                            WITH ORDINALITY AS s(stamp, ord)
                       JOIN requirement r ON r.id = (s.stamp->>'requirement_id')::uuid),
-                    '[]'::jsonb) ELSE requirement_stamps END,
+                    '[]'::jsonb)
+                    WHEN $27::jsonb IS NOT NULL THEN $27::jsonb
+                    ELSE requirement_stamps END,
                 baseline_shown = CASE WHEN $20::boolean THEN shown_steps ELSE baseline_shown END,
                 baseline_failed = CASE WHEN $20::boolean THEN shown_failed
                                        ELSE baseline_failed END,
@@ -1851,6 +1870,12 @@ async fn apply_memory_edit(
         edit.touch == MemoryTouch::RunEntry,
         edit.rebaseline,
         edit.suspect_note,
+        edit.set_pin.is_some(),
+        set_pin.and_then(|pin| pin.repo_id).map(RepoId::as_uuid),
+        set_pin.map(|pin| pin.commit.as_str()),
+        set_pin.map(|pin| pin.paths.as_slice()),
+        set_pin.and_then(|pin| pin.box_id).map(BoxId::as_uuid),
+        edit.set_stamps,
     )
     .fetch_optional(&mut *conn)
     .await
@@ -14799,22 +14824,156 @@ impl WriteStore for PgStore {
         revise_memory_entry(&self.pool, id, expected_version, edit, None).await
     }
 
+    /// One transaction (MOD-166 M3 D3): `memory_cas_head`'s three decisions, then a person's
+    /// entry, the pin's shape and repo (`FOR KEY SHARE`, as a capture's), the keys' count and one
+    /// read of the project's requirements that have them, then one statement that replaces the
+    /// pin and the stamps and writes the `facts_set` revision; the author and the box fail its
+    /// foreign keys.
     async fn set_memory_facts(
         &self,
-        _id: MemoryEntryId,
-        _expected_version: i32,
-        _facts: htui_core::model::MemoryFacts,
-        _author_id: UserId,
-        _box_id: Option<BoxId>,
+        id: MemoryEntryId,
+        expected_version: i32,
+        facts: MemoryFacts,
+        author_id: UserId,
+        box_id: Option<BoxId>,
     ) -> Result<MemoryUpdate> {
-        Err(StoreError::Backend("set_memory_facts: not yet".to_owned()))
+        let mut tx = self.pool.begin().await.map_err(map_sqlx)?;
+        let head = match memory_cas_head(&mut tx, id, expected_version, None).await? {
+            Ok(head) => head,
+            Err((head, ancestor)) => return Ok(MemoryUpdate::Diverged { head, ancestor }),
+        };
+        if head.source != MemorySource::Person {
+            return Err(StoreError::Constraint(MEMORY_FACTS_PERSON_ONLY.to_owned()));
+        }
+        let pin = match facts.pin {
+            Some(pin) => {
+                let commit = memory_pin_commit(&pin.commit)
+                    .filter(|_| memory_pin_is_well_formed(&pin))
+                    .ok_or_else(|| StoreError::Constraint(MEMORY_PIN_REFUSED.to_owned()))?
+                    .to_owned();
+                let project = sqlx::query_scalar!(
+                    r#"SELECT project_id AS "project_id: ProjectId" FROM repo WHERE id = $1 FOR KEY SHARE"#,
+                    pin.repo_id.as_uuid(),
+                )
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(map_sqlx)?;
+                if project != Some(head.project_id) {
+                    return Err(StoreError::Constraint(
+                        MEMORY_PIN_OUTSIDE_THE_PROJECT.to_owned(),
+                    ));
+                }
+                Some(MemoryPin {
+                    repo_id: Some(pin.repo_id),
+                    commit,
+                    paths: pin.paths,
+                    box_id,
+                })
+            }
+            None => None,
+        };
+        let keys = memory_fact_keys(&facts.requirement_keys).map_err(StoreError::Constraint)?;
+        let found = sqlx::query_as!(
+            RequirementStamp,
+            r#"
+            SELECT r.id AS "requirement_id: RequirementId", r.key, r.version
+              FROM requirement r
+             WHERE r.project_id = $1 AND r.key = ANY($2::text[])
+            "#,
+            head.project_id.as_uuid(),
+            &keys[..],
+        )
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(map_sqlx)?;
+        let stamps = keys
+            .iter()
+            .map(|key| {
+                found
+                    .iter()
+                    .find(|row| &row.key == key)
+                    .cloned()
+                    .ok_or_else(|| StoreError::Constraint(memory_stamp_unknown(key)))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let stamps = serde_json::to_value(stamps).map_err(|err| {
+            StoreError::Backend(format!("memory stamps did not serialise: {err}"))
+        })?;
+        let edit = MemoryEdit {
+            set_pin: Some(pin),
+            set_stamps: Some(stamps),
+            author_id: Some(author_id),
+            box_id,
+            ..MemoryEdit::untouched("facts_set")
+        };
+        revise_memory_entry_on(&self.pool, tx, id, expected_version, edit, None, None).await
     }
 
-    async fn memory_showings(
-        &self,
-        _id: MemoryEntryId,
-    ) -> Result<Vec<htui_core::model::MemoryShowing>> {
-        Err(StoreError::Backend("memory_showings: not yet".to_owned()))
+    /// One statement (MOD-166 M3 D2): the entry's project's newest `MEMORY_SHOWINGS_SCAN_RUNS`
+    /// runs, each step of theirs whose `trim_record.memory.shown` is an array with an element
+    /// whose `id` is the entry's text (`tally_memory_usage`'s guard), grouped per run, newest
+    /// first, at most `MEMORY_SHOWINGS_MAX`. No index serves `run(project_id, queued_at)`; the
+    /// bound keeps the sort small (plan A12, display only).
+    async fn memory_showings(&self, id: MemoryEntryId) -> Result<Vec<MemoryShowing>> {
+        let scan = i64::try_from(MEMORY_SHOWINGS_SCAN_RUNS)
+            .map_err(|err| StoreError::Backend(format!("scan bound: {err}")))?;
+        let max = i64::try_from(MEMORY_SHOWINGS_MAX)
+            .map_err(|err| StoreError::Backend(format!("row bound: {err}")))?;
+        let rows = sqlx::query!(
+            r#"
+            WITH recent AS (
+                SELECT r.id, r.item_id, r.status, r.queued_at
+                  FROM run r
+                 WHERE r.project_id = (SELECT m.project_id FROM memory_entry m WHERE m.id = $1)
+                 ORDER BY r.queued_at DESC, r.id DESC
+                 LIMIT $2
+            ), shown AS (
+                SELECT s.run_id,
+                       count(*)::int                                     AS steps,
+                       (count(*) FILTER (WHERE s.status = 'failed'))::int AS failed
+                  FROM recent c
+                  JOIN run_step s ON s.run_id = c.id
+                 WHERE EXISTS (
+                       SELECT 1
+                         FROM jsonb_array_elements(
+                              CASE WHEN jsonb_typeof(s.trim_record -> 'memory' -> 'shown') = 'array'
+                                   THEN s.trim_record -> 'memory' -> 'shown'
+                                   ELSE '[]'::jsonb END) AS e(value)
+                        WHERE e.value ->> 'id' = $1::uuid::text)
+                 GROUP BY s.run_id
+            )
+            SELECT c.id        AS "run_id!: RunId",
+                   c.item_id   AS "item_id?: ItemId",
+                   i.key       AS "item_key?",
+                   c.status    AS "status!: RunStatus",
+                   c.queued_at AS "queued_at!",
+                   w.steps     AS "steps!",
+                   w.failed    AS "failed!"
+              FROM shown w
+              JOIN recent c ON c.id = w.run_id
+              LEFT JOIN item i ON i.id = c.item_id
+             ORDER BY c.queued_at DESC, c.id DESC
+             LIMIT $3
+            "#,
+            id.as_uuid(),
+            scan,
+            max,
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_sqlx)?;
+        Ok(rows
+            .into_iter()
+            .map(|row| MemoryShowing {
+                run_id: row.run_id,
+                item_id: row.item_id,
+                item_key: row.item_key,
+                status: row.status,
+                queued_at: row.queued_at,
+                steps: row.steps,
+                failed: row.failed,
+            })
+            .collect())
     }
 }
 
