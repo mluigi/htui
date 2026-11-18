@@ -5,7 +5,7 @@
 -- mint_item SQL, in the acceptance's transaction) and links it to the proposing item, or rejects
 -- it. number is the draft:<n> reference every surface prints; status moves pending -> accepted or
 -- pending -> rejected once, and the CHECKs tie decided_by/decided_at to a decision, item_id to an
--- acceptance and reason to a rejection.
+-- acceptance and reason (at most 1 KiB) to a rejection.
 --
 -- Cascades: a draft goes with its target project and with its proposing run (and step); a
 -- deleted kind leaves it kind_id NULL; a deleted item leaves an accepted draft item_id NULL, as
@@ -37,12 +37,16 @@ CREATE TABLE item_draft (
                                          AND (status = 'pending') = (decided_by IS NULL)),
     CONSTRAINT chk_item_draft_item    CHECK (item_id IS NULL OR status = 'accepted'),
     CONSTRAINT chk_item_draft_reason  CHECK (reason IS NULL OR status = 'rejected'),
+    CONSTRAINT chk_item_draft_reason_size CHECK (reason IS NULL OR octet_length(reason) <= 1024),
     CONSTRAINT chk_item_draft_title   CHECK (btrim(title) <> '' AND octet_length(title) <= 256),
     CONSTRAINT chk_item_draft_body    CHECK (octet_length(body) <= 16384)
 );
 CREATE UNIQUE INDEX uq_item_draft_item ON item_draft (item_id) WHERE item_id IS NOT NULL;
 CREATE INDEX idx_item_draft_run ON item_draft (run_id, number);
 CREATE INDEX idx_item_draft_pending ON item_draft (run_id) WHERE status = 'pending';
+-- The other two cascading foreign keys: deleting a step or a project finds its drafts by index.
+CREATE INDEX idx_item_draft_step ON item_draft (step_id);
+CREATE INDEX idx_item_draft_project ON item_draft (project_id);
 
 COMMENT ON TABLE item_draft IS
     'MOD-112 M5 D1: an item an agent proposed through item_create, which a person accepts '
@@ -72,6 +76,6 @@ COMMENT ON COLUMN item_draft.decided_by IS
 COMMENT ON COLUMN item_draft.decided_at IS
     'MOD-112 M5 D1: when it was decided, by the store clock.';
 COMMENT ON COLUMN item_draft.reason IS
-    'MOD-112 M5 D1: a rejection''s reason, trimmed; NULL otherwise.';
+    'MOD-112 M5 D1: a rejection''s reason, trimmed; at most 1 KiB; NULL otherwise.';
 COMMENT ON COLUMN item_draft.created_at IS
     'MOD-112 M5 D1: when it was proposed, by the store clock (clock_timestamp()).';

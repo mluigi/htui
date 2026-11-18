@@ -14,7 +14,7 @@ use crate::store::draft::draft_reason_refusal;
 use crate::store::error::{Result, StoreError};
 use crate::store::{
     DraftStore, StepFence, already_exists, draft_body_refusal, draft_cap_reached, draft_decided,
-    draft_needs_an_item_run, draft_title_refusal, has_nul, item_kind_not_in_project,
+    draft_needs_an_item_run, draft_title_refusal, item_kind_not_in_project,
 };
 
 impl DraftStore for MemStore {

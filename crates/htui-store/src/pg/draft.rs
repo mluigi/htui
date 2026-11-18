@@ -12,9 +12,10 @@ use htui_core::model::{
     AcceptDraft, AcceptedDraft, DRAFTS_PER_RUN, Draft, DraftId, DraftRef, DraftStatus, ItemId,
     ItemKindId, LinkKind, NewDraft, ProjectId, RunId, Scope, StepId, UserId, WaitingDraft,
 };
+use htui_core::store::draft::draft_reason_refusal;
 use htui_core::store::{
     DraftStore, Result, StepFence, StoreError, draft_body_refusal, draft_cap_reached,
-    draft_decided, draft_needs_an_item_run, draft_title_refusal, has_nul, item_kind_not_in_project,
+    draft_decided, draft_needs_an_item_run, draft_title_refusal, item_kind_not_in_project,
 };
 use uuid::Uuid;
 
@@ -55,6 +56,22 @@ async fn lock_pending(conn: &mut sqlx::PgConnection, id: DraftId) -> Result<Opti
     Ok(row.run_item)
 }
 
+/// The project of kind `id`, read on the caller's transaction; `None` for an unknown kind.
+///
+/// Review R1 M1: never `self.item_kind` on the pool. A draft transaction already holds one
+/// connection (and, proposing, a share lock on the run), so a second acquire per call would let
+/// as many concurrent proposals as the pool has connections wait on each other until the
+/// acquire timeout.
+async fn kind_project(conn: &mut sqlx::PgConnection, id: ItemKindId) -> Result<Option<ProjectId>> {
+    sqlx::query_scalar!(
+        r#"SELECT project_id AS "project_id: ProjectId" FROM item_kind WHERE id = $1"#,
+        id.as_uuid(),
+    )
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(map_sqlx)
+}
+
 impl DraftStore for PgStore {
     async fn propose_draft(&self, fence: StepFence, new: NewDraft) -> Result<Draft> {
         let mut tx = self.pool.begin().await.map_err(map_sqlx)?;
@@ -62,10 +79,9 @@ impl DraftStore for PgStore {
         if scope.item.is_none() {
             return Err(StoreError::Constraint(draft_needs_an_item_run()));
         }
-        if self
-            .item_kind(new.kind_id)
+        if kind_project(&mut tx, new.kind_id)
             .await?
-            .is_none_or(|kind| kind.project_id != new.project_id)
+            .is_none_or(|project| project != new.project_id)
         {
             return Err(StoreError::Constraint(item_kind_not_in_project(
                 new.kind_id,
@@ -284,8 +300,8 @@ impl DraftStore for PgStore {
         let new = accept.item;
         let mut tx = self.pool.begin().await.map_err(map_sqlx)?;
         let proposing = lock_pending(&mut tx, accept.draft).await?;
-        if let Some(kind) = self.item_kind(new.kind_id).await?
-            && kind.project_id != new.project_id
+        if let Some(project) = kind_project(&mut tx, new.kind_id).await?
+            && project != new.project_id
         {
             return Err(StoreError::Constraint(item_kind_not_in_project(
                 new.kind_id,
@@ -336,8 +352,8 @@ impl DraftStore for PgStore {
     }
 
     /// Plan D7, in `MemStore`'s order: the pending check under the draft's row lock, then the
-    /// reason (trimmed, blank as none, no NUL), then the mark; an unknown `by` is the foreign
-    /// key's refusal.
+    /// reason (trimmed, blank as none, refused by [`draft_reason_refusal`]), then the mark; an
+    /// unknown `by` is the foreign key's refusal.
     async fn reject_draft(&self, id: DraftId, by: UserId, reason: Option<String>) -> Result<Draft> {
         let mut tx = self.pool.begin().await.map_err(map_sqlx)?;
         lock_pending(&mut tx, id).await?;
@@ -346,8 +362,8 @@ impl DraftStore for PgStore {
             .map(str::trim)
             .filter(|text| !text.is_empty())
             .map(str::to_owned);
-        if reason.as_ref().is_some_and(|text| text.contains('\0')) {
-            return Err(StoreError::Constraint(has_nul("item_draft.reason")));
+        if let Some(refusal) = reason.as_deref().and_then(draft_reason_refusal) {
+            return Err(StoreError::Constraint(refusal));
         }
         let draft = sqlx::query_as!(
             Draft,
