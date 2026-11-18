@@ -80,6 +80,7 @@ macro_rules! str_enum {
 pub mod activity;
 pub mod agent;
 pub mod box_;
+pub mod closeout;
 pub mod collect;
 pub mod command;
 pub mod document;
@@ -132,6 +133,10 @@ pub use box_::{
     BoxRecord, BoxRow, BoxSettings, BoxTool, DECLARED_TAG_MAX, DEFAULT_MAX_CONCURRENT_ITEMS,
     Executor, OsFamily, ProbedTool, canonical_declared_tags, declared_tags_from_text,
     is_declared_tag,
+};
+pub use closeout::{
+    AcceptedReconfirm, CloseOutAccept, CloseOutChecklist, CloseOutFacts, CloseOutRecord, OpenChild,
+    waits_for_close_out,
 };
 pub use collect::{
     COLLECT_CONFIRM_PATHS, CollectConsent, CollectSettle, CollectState, NewRunCollect,
@@ -282,7 +287,9 @@ pub use target::{
 };
 pub use usage::UsageTotals;
 pub use user::{AppUser, CapabilityTag};
-pub use waiting::{RefusedLanding, WaitingCandidate, WaitingCollect, WaitingPermission};
+pub use waiting::{
+    CloseOutWaiting, RefusedLanding, WaitingCandidate, WaitingCollect, WaitingPermission,
+};
 pub use worker_log::{
     LogShipLevel, NewWorkerLog, WORKER_LOG_TEXT_MAX, WorkerLogLevel, WorkerLogLine,
 };

@@ -44,6 +44,7 @@ use chrono::{DateTime, TimeDelta, Utc};
 use serde_json::Value;
 use uuid::Uuid;
 
+use crate::model::CloseOutAccept;
 use crate::model::StoredCommandLog;
 use crate::model::link::{
     DocumentLink, ItemLink, LinkGraph, ProposeDocumentLink, ProposeLink, WithdrawDocumentLink,
@@ -540,6 +541,14 @@ pub trait WorkerStore: RecorderStore + RelayStore {
         item: ItemId,
         resolution: Resolution,
         names: Option<ItemId>,
+        summary: NewDocument,
+        commits: &[RunStepCommit],
+    ) -> impl Future<Output = Result<Document>> + Send;
+    /// [`WriteStore::close_out_accepted`].
+    fn close_out_accepted(
+        &self,
+        item: ItemId,
+        accept: &CloseOutAccept,
         summary: NewDocument,
         commits: &[RunStepCommit],
     ) -> impl Future<Output = Result<Document>> + Send;
@@ -1315,6 +1324,15 @@ impl WorkerStore for MemStore {
         commits: &[RunStepCommit],
     ) -> Result<Document> {
         WriteStore::close_out(self, item, resolution, names, summary, commits).await
+    }
+    async fn close_out_accepted(
+        &self,
+        item: ItemId,
+        accept: &CloseOutAccept,
+        summary: NewDocument,
+        commits: &[RunStepCommit],
+    ) -> Result<Document> {
+        WriteStore::close_out_accepted(self, item, accept, summary, commits).await
     }
     async fn add_note(&self, note: NewNote) -> Result<Note> {
         WriteStore::add_note(self, note).await

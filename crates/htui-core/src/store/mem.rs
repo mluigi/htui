@@ -29,6 +29,10 @@ use crate::model::link::{
 };
 use crate::model::split_qualified;
 use crate::model::{
+    AcceptedReconfirm, CloseOutAccept, CloseOutChecklist, CloseOutFacts, CloseOutRecord,
+    CloseOutWaiting, OpenChild, waits_for_close_out,
+};
+use crate::model::{
     ActivityClass, ActivityEvent, ActivityKind, ActivityPage, PINNED_LIMIT, activity_text,
     park_kind,
 };
@@ -119,18 +123,18 @@ use crate::store::traits::{
     EXECUTOR_MUST_BE_KNOWN, MAX_PARENT_DEPTH, ParkOutcome, QueueStored, QueueTarget, QueueToken,
     ReadStore, SettingRung, StepFence, StoredSetting, UpdateOutcome, WriteStore, already_exists,
     batch_is_closed, branch_refusal, chat_step_status, check_attachment, citation_key,
-    close_out_names_no_link, close_out_needs_a_link, close_out_needs_a_summary,
-    command_finish_status, command_not_claimable, command_not_queued, document_already_pinned,
-    document_needs_a_step, document_outside_reach, document_ref_label, expected_on_row,
-    failure_disagrees_with_status, finish_run_needs_a_terminal_status, graph_not_usable,
-    invalid_area_code, invalid_prefix, item_has_a_live_run, item_kind_is_held, item_not_in_project,
-    lease_ttl_micros, legal_move, link_key, link_not_proposed_by_run, link_outside_reach,
-    memory_entry_closed, memory_subject_taken, new_persona_refusal, new_skill_refusal,
-    not_a_fanout_candidate, not_a_terminal_status, note_needs_a_step, parent_cycle,
-    parent_too_deep, persona_is_bound, persona_patch_refusal, phase_name_refusal,
+    close_out_landed_refusal, close_out_names_no_link, close_out_needs_a_link,
+    close_out_needs_a_summary, command_finish_status, command_not_claimable, command_not_queued,
+    document_already_pinned, document_needs_a_step, document_outside_reach, document_ref_label,
+    expected_on_row, failure_disagrees_with_status, finish_run_needs_a_terminal_status,
+    graph_not_usable, invalid_area_code, invalid_prefix, item_has_a_live_run, item_kind_is_held,
+    item_not_in_project, lease_ttl_micros, legal_move, link_key, link_not_proposed_by_run,
+    link_outside_reach, memory_entry_closed, memory_subject_taken, new_persona_refusal,
+    new_skill_refusal, not_a_fanout_candidate, not_a_terminal_status, note_needs_a_step,
+    parent_cycle, parent_too_deep, persona_is_bound, persona_patch_refusal, phase_name_refusal,
     project_settings_not_an_object, prompt_template_key, prompt_template_refusal,
-    queue_target_refusal, queue_token_refusal, reaped_note, references_no_row,
-    requirement_withdrawn, resolution_not_closable, row_names_another_phase,
+    queue_target_refusal, queue_token_refusal, reaped_note, reconfirm_saw_another_version,
+    references_no_row, requirement_withdrawn, resolution_not_closable, row_names_another_phase,
     row_names_another_step, run_is_terminal, second_canonical, second_parent, self_link,
     skill_body_refusal, skill_patch_refusal, skill_version_key, startable, step_document_refusal,
     step_is_not_promotable, step_note_refusal, step_slot_is_taken, step_writes_own_item,
@@ -2679,7 +2683,7 @@ impl State {
     /// MOD-69 plan D2: the scope's candidates, grouped and sorted by `WaitingCandidate::assemble`:
     /// an item that is `blocked`, or that owns a run at `awaiting_approval` (MOD-144), or that is
     /// `open` over a `done` latest graph run holding a `refused` record (MOD-133 M2 E4), whose
-    /// refused records ride along.
+    /// refused records ride along, or that waits for its close-out (MOD-135 S1, S2).
     fn waiting_candidates(&self, scope: &Scope) -> Vec<WaitingCandidate> {
         let parked: BTreeSet<ItemId> = self
             .runs
@@ -2688,6 +2692,7 @@ impl State {
             .filter_map(|run| run.item_id)
             .collect();
         let mut refused: Vec<(ItemId, RefusedLanding)> = Vec::new();
+        let mut close_outs: Vec<(ItemId, CloseOutWaiting)> = Vec::new();
         for item in self.items.values() {
             if !scope.contains(item.project_id) || item.status != Status::Open {
                 continue;
@@ -2698,6 +2703,29 @@ impl State {
             else {
                 continue;
             };
+            let records: Vec<&IntegrationRow> = self
+                .integrations
+                .range((run.id, RepoId(Uuid::nil()))..=(run.id, RepoId(Uuid::max())))
+                .map(|(_, record)| record)
+                .collect();
+            if waits_for_close_out(
+                item.status,
+                Some(run.status),
+                self.live_graph_run(item.id).is_some(),
+                records.iter().map(|record| record.row.state),
+            ) {
+                close_outs.push((
+                    item.id,
+                    CloseOutWaiting {
+                        run: run.id,
+                        run_queued_at: run.queued_at,
+                        since: records
+                            .iter()
+                            .map(|record| record.row.updated_at)
+                            .fold(run.updated_at, DateTime::max),
+                    },
+                ));
+            }
             refused.extend(
                 self.integrations
                     .range((run.id, RepoId(Uuid::nil()))..=(run.id, RepoId(Uuid::max())))
@@ -2720,7 +2748,11 @@ impl State {
                     }),
             );
         }
-        let landing: BTreeSet<ItemId> = refused.iter().map(|(item, _)| *item).collect();
+        let landing: BTreeSet<ItemId> = refused
+            .iter()
+            .map(|(item, _)| *item)
+            .chain(close_outs.iter().map(|(item, _)| *item))
+            .collect();
         let items: Vec<Item> = self
             .items
             .values()
@@ -2747,7 +2779,7 @@ impl State {
             .filter(|step| owners.contains(&step.run_id))
             .cloned()
             .collect();
-        WaitingCandidate::assemble(scope, items, runs, steps, refused)
+        WaitingCandidate::assemble(scope, items, runs, steps, refused, close_outs)
     }
 
     /// Mints an item: counter upsert, key assembly and revision 1, all in one lock (§7.1, §4.1).
@@ -9810,16 +9842,17 @@ impl State {
         moved
     }
 
-    /// `R-TUI-9`'s three effects, one closure: everything refusable is decided first.
+    /// `R-TUI-9`'s three effects, one closure: everything refusable is decided first, in
+    /// [`WriteStore::close_out_accepted`]'s guard order (MOD-135 S8).
     fn close_out(
         &mut self,
         item: ItemId,
-        resolution: Resolution,
-        names: Option<ItemId>,
+        accept: &CloseOutAccept,
         summary: NewDocument,
         commits: &[RunStepCommit],
         now: DateTime<Utc>,
     ) -> Result<Document> {
+        let (resolution, names) = (accept.resolution, accept.names);
         let (status, project) = {
             let row = self.require_item(item)?;
             (row.status, row.project_id)
@@ -9858,7 +9891,23 @@ impl State {
                 resolution,
             )));
         }
+        // MOD-135 S4: `closes_from` passed, so `done` and `concluded` stand over a `done` run.
+        if let Some(run) = self.latest_graph_run_of(item).map(|run| run.id)
+            && let Some(why) = close_out_landed_refusal(
+                item,
+                resolution,
+                run,
+                self.integrations
+                    .range((run, RepoId(Uuid::nil()))..=(run, RepoId(Uuid::max())))
+                    .map(|(&(_, repo), record)| (repo, record.row.state)),
+            )
+        {
+            return Err(StoreError::Constraint(why));
+        }
         let link = self.close_out_link(item, project, resolution, names)?;
+        for accepted in &accept.reconfirm {
+            self.check_accepted_reconfirm(item, accepted)?;
+        }
         for row in commits {
             self.check_step_batch(
                 "run_step_commit",
@@ -9876,6 +9925,13 @@ impl State {
         if let Some((from, to, kind)) = link {
             self.upsert_link(from, to, kind, None, now);
         }
+        for accepted in &accept.reconfirm {
+            let row = self
+                .live_citation_mut(item, accepted.requirement, accepted.kind)
+                .expect("check_accepted_reconfirm found it above");
+            row.requirement_version = accepted.version;
+            row.updated_at = now;
+        }
         // Plan D5: the direct write `transition` no longer makes, under the same `now`.
         let row = self
             .items
@@ -9886,6 +9942,99 @@ impl State {
         row.updated_at = now;
         row.closed_at = Some(now);
         Ok(document)
+    }
+
+    /// MOD-135 S8: one accepted re-confirmation, decided before any write, as
+    /// [`State::reconfirm`] decides it (live citation, then withdrawn), then the stale check:
+    /// the requirement's current version must be the one the person saw.
+    fn check_accepted_reconfirm(&self, item: ItemId, accepted: &AcceptedReconfirm) -> Result<()> {
+        let AcceptedReconfirm {
+            requirement,
+            kind,
+            version,
+        } = *accepted;
+        if !self.item_requirements.iter().any(|row| {
+            row.item_id == item
+                && row.requirement_id == requirement
+                && row.kind == kind
+                && row.deleted_at.is_none()
+        }) {
+            return Err(StoreError::NotFound {
+                entity: "item_requirement",
+                id: citation_key(item, requirement, kind),
+            });
+        }
+        // A live citation's requirement exists (`ON DELETE CASCADE`).
+        let Some(head) = self.requirements.get(&requirement) else {
+            return Ok(());
+        };
+        if head.state == RequirementState::Withdrawn
+            && matches!(kind, CitationKind::Addresses | CitationKind::Reserves)
+        {
+            return Err(StoreError::Constraint(withdrawn_requirement_cited(
+                &head.key, kind,
+            )));
+        }
+        if head.version != version {
+            return Err(StoreError::Constraint(reconfirm_saw_another_version(
+                &head.key,
+                kind,
+                version,
+                head.version,
+            )));
+        }
+        Ok(())
+    }
+
+    /// MOD-135 S5: the facts [`CloseOutChecklist::assemble`] derives the checklist from.
+    fn close_out_facts(&self, item: ItemId) -> Result<CloseOutFacts> {
+        let item = self.require_item(item)?.clone();
+        let runs: Vec<Run> = self
+            .runs
+            .values()
+            .filter(|run| run.item_id == Some(item.id))
+            .cloned()
+            .collect();
+        let records = runs
+            .iter()
+            .flat_map(|run| {
+                self.integrations
+                    .range((run.id, RepoId(Uuid::nil()))..=(run.id, RepoId(Uuid::max())))
+                    .filter_map(|(_, record)| {
+                        let repo = self.repos.get(&record.row.repo_id)?;
+                        Some(CloseOutRecord {
+                            record: record.row.clone(),
+                            repo_name: repo.name.clone(),
+                            run_queued_at: run.queued_at,
+                        })
+                    })
+            })
+            .collect();
+        let children = self
+            .links
+            .iter()
+            .filter(|row| {
+                row.deleted_at.is_none()
+                    && row.kind == LinkKind::Parent
+                    && row.to_item_id == item.id
+            })
+            .filter_map(|row| {
+                let child = self.items.get(&row.from_item_id)?;
+                Some(OpenChild {
+                    item: child.id,
+                    project_id: child.project_id,
+                    key: child.key.clone(),
+                    status: child.status,
+                })
+            })
+            .collect();
+        Ok(CloseOutFacts {
+            citations: self.item_citations(item.id),
+            item,
+            runs,
+            records,
+            children,
+        })
     }
 
     /// MOD-150 M2 D2: close-out's link rule, decided before any write. Answers the link a named
@@ -13283,6 +13432,11 @@ impl ReadStore for MemStore {
         Ok(self.read(|state| state.item_citations(item)))
     }
 
+    async fn close_out_checklist(&self, item: ItemId) -> Result<CloseOutChecklist> {
+        self.read(|state| state.close_out_facts(item))
+            .map(CloseOutChecklist::assemble)
+    }
+
     async fn requirement_coverage(&self, requirement: RequirementId) -> Result<Vec<CoverageRow>> {
         Ok(self.read(|state| state.coverage_rows(requirement)))
     }
@@ -14337,8 +14491,20 @@ impl WriteStore for MemStore {
         summary: NewDocument,
         commits: &[RunStepCommit],
     ) -> Result<Document> {
+        let accept = CloseOutAccept::new(resolution, names);
         let now = self.now();
-        self.write(|state| state.close_out(item, resolution, names, summary, commits, now))
+        self.write(|state| state.close_out(item, &accept, summary, commits, now))
+    }
+
+    async fn close_out_accepted(
+        &self,
+        item: ItemId,
+        accept: &CloseOutAccept,
+        summary: NewDocument,
+        commits: &[RunStepCommit],
+    ) -> Result<Document> {
+        let now = self.now();
+        self.write(|state| state.close_out(item, accept, summary, commits, now))
     }
 
     async fn add_note(&self, note: NewNote) -> Result<Note> {
