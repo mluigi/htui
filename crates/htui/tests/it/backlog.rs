@@ -27,14 +27,17 @@ use htui_agent::registry::DriverFactory;
 use htui_core::fixtures::{demo_at, edit_agent, ids};
 use htui_core::model::{
     Agent, AgentBox, AgentId, BatchClose, Billing, CitationKind, Claim, DocumentHead, DocumentId,
-    EXECUTOR_GONE, FOLLOW_UP_QUEUED, FOLLOW_UP_SESSION_ENDED, FollowUpRequest, FollowUpText,
-    GraphSnapshot, Isolation, Item, ItemFilter, ItemId, ItemPatch, NewDocument, NewFollowUp,
-    NewItem, NewRun, NewRunStep, Note, OpenPermission, PermissionId, PermissionStatus, RelayOption,
-    RelayOptionKind, RelaySessionId, Resolution, RunCommandId, RunCommandStatus, RunId, RunMode,
-    RunStatus, RunStep, Scope, SnapshotGraph, SnapshotPhase, SnapshotSettings, Status, StepId,
-    StepRole, StepStatus, Transport, WorkspaceSummary,
+    Draft, DraftId, DraftStatus, EXECUTOR_GONE, FOLLOW_UP_QUEUED, FOLLOW_UP_SESSION_ENDED,
+    FollowUpRequest, FollowUpText, GraphSnapshot, Isolation, Item, ItemFilter, ItemId, ItemPatch,
+    LinkKind, NewDocument, NewDraft, NewFollowUp, NewItem, NewRun, NewRunStep, Note,
+    OpenPermission, PermissionId, PermissionStatus, RelayOption, RelayOptionKind, RelaySessionId,
+    Resolution, RunCommandId, RunCommandStatus, RunId, RunMode, RunStatus, RunStep, Scope,
+    SnapshotGraph, SnapshotPhase, SnapshotSettings, Status, StepId, StepRole, StepStatus,
+    Transport, WorkspaceSummary,
 };
-use htui_core::store::{MAX_LEASE_TTL, MemStore, ReadStore as _, UpdateOutcome, WriteStore as _};
+use htui_core::store::{
+    DraftStore, MAX_LEASE_TTL, MemStore, ReadStore as _, StepFence, UpdateOutcome, WriteStore as _,
+};
 use htui_orch::Clock;
 use htui_orch::fake::{FakeIsolator, FakeVerifier};
 use htui_store::{Backend, CacheStore, DATABASE_UNREACHABLE, PgStore};
@@ -934,8 +937,12 @@ fn assert_dialog_rows_are_clear(frame: &str) {
 /// MOD-135 M2: htui `ANA-1` on the Runs pane over a demo store with a run runtime, its close-out
 /// checklist up (`C`), and the store to read back.
 async fn ana_1_checklist() -> (Harness, MemStore) {
+    ana_1_checklist_over(MemStore::demo()).await
+}
+
+/// [`ana_1_checklist`] over `store`.
+async fn ana_1_checklist_over(store: MemStore) -> (Harness, MemStore) {
     let adapter = FakeAdapter::new();
-    let store = MemStore::demo();
     let mut harness = driving(store.clone(), &adapter).await;
     sub_tab(&mut harness, 1);
     assert!(
@@ -950,6 +957,41 @@ async fn ana_1_checklist() -> (Harness, MemStore) {
         "the demo's suspect citation is a row, on `leave`:\n{frame}"
     );
     (harness, store)
+}
+
+/// MOD-135 M3: [`ana_1_checklist`] with a pending follow-up draft, an htui `FEAT` titled
+/// "Retry the landing" proposed by `ANA-1`'s research step before `C` reads the preview.
+async fn ana_1_checklist_with_draft() -> (Harness, MemStore, Draft) {
+    let store = MemStore::demo();
+    let draft = DraftStore::propose_draft(
+        &store,
+        StepFence::Unleased,
+        NewDraft {
+            id: DraftId::new(),
+            step: ids::STEP_R3_RESEARCH_A,
+            project_id: ids::PROJECT_HTUI,
+            kind_id: ids::KIND_HTUI_FEAT,
+            title: "Retry the landing".to_owned(),
+            body: String::new(),
+        },
+    )
+    .await
+    .expect("the draft is proposed");
+    let (mut harness, store) = ana_1_checklist_over(store).await;
+    let frame = harness.render();
+    assert!(
+        frame.contains(&format!("{}: leave", draft.reference())),
+        "the draft is a follow-up row, on `leave`:\n{frame}"
+    );
+    (harness, store, draft)
+}
+
+/// `draft` as the store holds it now.
+async fn draft_now(store: &MemStore, draft: &Draft) -> Draft {
+    DraftStore::draft(store, draft.id)
+        .await
+        .expect("the memory store never fails")
+        .expect("the draft is never deleted")
 }
 
 /// `ANA-1`'s live citation of `R-ENT-1`: whether it is suspect, and its stamp.
@@ -1001,6 +1043,92 @@ async fn the_close_out_reconfirms_a_suspect_citation() {
         (Status::Closed, Some(Resolution::Done))
     );
     assert_eq!(ent_1_citation(&store).await, (false, 2), "re-stamped at v2");
+}
+
+/// MOD-135 M3 D2, D8: `j` twice (past `R-ENT-1`) to the follow-up, Space to accept it, `y` and
+/// the key typed back: the item closes, the draft is accepted, and its item is minted as
+/// proposed with an `origin` link to `ANA-1`.
+#[tokio::test]
+async fn the_close_out_creates_an_accepted_follow_up() {
+    let (mut harness, store, draft) = ana_1_checklist_with_draft().await;
+    harness.key("j");
+    harness.key("j");
+    harness.key("space");
+    harness.drive().await;
+    let frame = harness.render();
+    assert!(frame.contains("follow-ups:"), "{frame}");
+    assert!(
+        frame.contains(&format!("{}: accept", draft.reference())),
+        "{frame}"
+    );
+    insta::assert_snapshot!("runs_closeout_follow_up", frame);
+    harness.key("y");
+    harness.drive().await;
+    let typed = harness.render();
+    // The modal wraps the summary: `creates 1` ends a line, `follow-up` starts the next.
+    assert!(typed.contains("creates 1"), "{typed}");
+    type_text(&mut harness, "ANA-1");
+    harness.key("enter");
+    harness.drive().await;
+    assert_eq!(harness.app().status, None, "the close-out was accepted");
+    assert_eq!(ana_1_state(&store).await.0, Status::Closed);
+    let decided = draft_now(&store, &draft).await;
+    assert_eq!(decided.status, DraftStatus::Accepted);
+    assert_eq!(
+        decided.decided_by,
+        Some(ids::USER),
+        "the person accepted it"
+    );
+    let minted = decided.item_id.expect("the acceptance names its item");
+    let item = store
+        .item(minted)
+        .await
+        .expect("the memory store never fails")
+        .expect("the follow-up is an item");
+    assert_eq!(item.title, "Retry the landing");
+    assert_eq!(item.project_id, ids::PROJECT_HTUI);
+    assert_eq!(item.kind_id, ids::KIND_HTUI_FEAT);
+    assert!(item.key.starts_with("FEAT-"), "{}", item.key);
+    let links = store
+        .links(minted, 1)
+        .await
+        .expect("the memory store never fails");
+    assert!(
+        links.edges.iter().any(|edge| edge.from_item_id == minted
+            && edge.to_item_id == ids::HTUI_ANA_1
+            && edge.kind == LinkKind::Origin),
+        "{links:?}"
+    );
+}
+
+/// MOD-135 M3 D2 (R-ID-6): a follow-up left on `leave` is not written: the item closes, and the
+/// draft stays pending on the waiting list.
+#[tokio::test]
+async fn a_left_follow_up_stays_pending() {
+    let (mut harness, store, draft) = ana_1_checklist_with_draft().await;
+    harness.key("y");
+    harness.drive().await;
+    let typed = harness.render();
+    assert!(!typed.contains("creates"), "{typed}");
+    type_text(&mut harness, "ANA-1");
+    harness.key("enter");
+    harness.drive().await;
+    assert_eq!(harness.app().status, None, "the close-out was accepted");
+    assert_eq!(ana_1_state(&store).await.0, Status::Closed);
+    assert_eq!(draft_now(&store, &draft).await.status, DraftStatus::Pending);
+    let pending = DraftStore::pending_drafts(
+        &store,
+        &Scope {
+            workspace_id: ids::WORKSPACE_PLATFORM,
+            project_ids: vec![ids::PROJECT_HTUI],
+        },
+    )
+    .await
+    .expect("the memory store never fails");
+    assert!(
+        pending.iter().any(|row| row.draft == draft.reference()),
+        "the waiting list still lists it: {pending:?}"
+    );
 }
 
 /// MOD-135 M2 D4 (R-ID-6): a citation left on `leave` stays suspect after the close-out.

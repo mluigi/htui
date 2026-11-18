@@ -1,0 +1,34 @@
+---
+source: crates/htui/tests/it/backlog.rs
+expression: frame
+---
+Platform   ¹Backlog            2 working · 5 waiting · memory · DESKTOP-HTUI ·  F9  about   F1  keys
+╭─ Backlog (11) ──────────────────────────────────────╮╭─ ANA-1 · Data model, box registry…‹ Runs ›╮
+│ ▾ Platform (0)                                      ││kind   status      box          started    │
+│ ▾ htui (8)                                          ││mode                            finished   │
+│▌ ANA-1    ● done       Data model, box registry and…││graph  ● done      DESKTOP-HTUI 09-02 14:00│
+│  ANA-2    ○ open       Orchestrator step graphs and…││manual                          09-02 17:00│
+│  CLEAN-1  ✗ failed     Drop the legacy markdown exp…││  ╭ Close out ──────────────────────────╮  │
+│  FEAT-1   ◐ running    TUI scaffold                 ││  │ close ANA-1 as done · 1 run · 0     │  │
+│  FEAT-2   ⊘ blocked    Agent driver and chat tab    ││  │ commit rows · summary v2            │  │
+│  FEAT-3   ◌ queued     Postgres store and cache     ││  │ resolution: done (proposed)         │  │
+│  FIX-1    ✓ closed     Terminal left raw after panic││  │ integration: nothing to land        │  │
+│  TOOL-1   ⚠ needs you  CI matrix for the three OSes ││  │ suspect citations:                  │  │
+│ ▾ agy (3)                                           ││  │ R-ENT-1 addresses v1→v2: leave      │  │
+│  ANA-1    ● done       Prompt assembly survey       ││  │ follow-ups:                         │  │
+│  FEAT-1   ○ open       ACP transport upgrade        ││  │▌draft:1: accept · htui · FEAT · Re… │  │
+│  FIX-1    ○ open       Session leak on cancel       ││  ╰ j/k row · ←/→ pick · y next ────────╯  │
+│                                                     ││                                           │
+│                                                     ││                                           │
+│                                                     ││                                           │
+│                                                     ││                                           │
+╰─────────────────────────────────────────────────────╯╰───────────────────────────────────────────╯
+╭─ Activity · all workspaces ──────────────────────────────────────────────────────────────────────╮
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                         No activity yet.                                         │
+│                            events appear as runs start, wait and fail                            │
+│                                                                                                  │
+│                                                                                                  │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────╯

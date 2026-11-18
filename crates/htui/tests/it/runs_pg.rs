@@ -60,13 +60,15 @@ use htui_agent::registry::{DriverFactory, TransportBuilder};
 use htui_core::fixtures::{edit_agent, ids};
 use htui_core::model::{
     AcceptedReconfirm, Agent, AgentBox, AgentId, AnswerOutcome, Billing, BoxEdit, CitationKind,
-    DocumentHead, DocumentId, EventKind, EventRole, FollowUpRequest, FollowUpText, Item, ItemId,
-    ItemPatch, NewDocument, NewFollowUp, NewRepo, PermissionStatus, RepoId, RequirementId,
-    RequirementPatch, Resolution, Run, RunCommandId, RunId, RunMode, RunStatus, RunStep,
-    RunStepCommit, SessionEvent, SnapshotPhase, Status, StepId, StepPermission, StepStatus,
-    Transport, UsageTotals,
+    DocumentHead, DocumentId, Draft, DraftId, DraftStatus, EventKind, EventRole, FollowUpRequest,
+    FollowUpText, Item, ItemId, ItemPatch, LinkKind, NewDocument, NewDraft, NewFollowUp, NewRepo,
+    PermissionStatus, RepoId, RequirementId, RequirementPatch, Resolution, Run, RunCommandId,
+    RunId, RunMode, RunStatus, RunStep, RunStepCommit, SessionEvent, SnapshotPhase, Status, StepId,
+    StepPermission, StepStatus, Transport, UsageTotals,
 };
-use htui_core::store::{CasOutcome, ReadStore as _, StepFence, StoreError, WriteStore as _};
+use htui_core::store::{
+    CasOutcome, DraftStore, ReadStore as _, StepFence, StoreError, WriteStore as _,
+};
 use htui_orch::fake::{FakeIsolator, FakeVerifier};
 use htui_orch::{Command, GateAnswer};
 use htui_store::{Backend, CacheStore, PgStore, testkit};
@@ -1438,6 +1440,110 @@ async fn a_close_out_reconfirms_on_postgres() {
         citation_of(&stack, stale, ids::REQ_ENT_1).await,
         (true, 1),
         "nothing re-stamped"
+    );
+
+    stack.finish().await;
+}
+
+/// A pending htui `FEAT` draft titled `title`, proposed by `ANA-1`'s research step.
+async fn propose_on_ana_1(store: &PgStore, title: &str) -> Draft {
+    DraftStore::propose_draft(
+        store,
+        StepFence::Unleased,
+        NewDraft {
+            id: DraftId::new(),
+            step: ids::STEP_R3_RESEARCH_A,
+            project_id: ids::PROJECT_HTUI,
+            kind_id: ids::KIND_HTUI_FEAT,
+            title: title.to_owned(),
+            body: String::new(),
+        },
+    )
+    .await
+    .expect("the draft is proposed")
+}
+
+/// `draft` as the store holds it now.
+async fn draft_now(store: &PgStore, draft: &Draft) -> Draft {
+    DraftStore::draft(store, draft.id)
+        .await
+        .expect("the draft reads")
+        .expect("the draft is never deleted")
+}
+
+/// MOD-135 M3 D3, D4, D6 on Postgres: `ANA-1`'s run proposed `ok` and `bad`, and `bad` was
+/// rejected. A close-out that accepts both is refused with the store's sentence and writes
+/// nothing: `ANA-1` stays open, no summary is written and `ok` stays pending. Accepting `ok` alone
+/// closes `ANA-1` and mints `ok` with its `origin` link to `ANA-1` in the same write.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_close_out_creates_follow_ups_on_postgres() {
+    let Some(mut stack) = Stack::new(None).await else {
+        return;
+    };
+    let store = stack.db.store.clone();
+    let item = ids::HTUI_ANA_1;
+    let ok = propose_on_ana_1(&store, "Retry the landing").await;
+    let bad = propose_on_ana_1(&store, "Not this one").await;
+    DraftStore::reject_draft(&store, bad.id, ids::USER, None)
+        .await
+        .expect("the reject lands");
+    let summaries = stack.summaries(item).await.len();
+
+    stack
+        .command(Command::CloseOut {
+            item,
+            resolution: Resolution::Done,
+            names: None,
+            reconfirm: vec![],
+            follow_ups: vec![ok.id, bad.id],
+        })
+        .await;
+    let refused = stack.take_status().expect("the close-out was refused");
+    assert_eq!(
+        refused,
+        format!(
+            "close_out: constraint violated: {} is already rejected",
+            bad.reference()
+        )
+    );
+    assert_eq!(stack.item(item).await.status, Status::Open, "still open");
+    assert_eq!(
+        stack.summaries(item).await.len(),
+        summaries,
+        "no summary was written"
+    );
+    assert_eq!(draft_now(&store, &ok).await.status, DraftStatus::Pending);
+
+    stack
+        .command(Command::CloseOut {
+            item,
+            resolution: Resolution::Done,
+            names: None,
+            reconfirm: vec![],
+            follow_ups: vec![ok.id],
+        })
+        .await;
+    assert_eq!(stack.take_status(), None, "the close-out was accepted");
+    assert_eq!(stack.item(item).await.status, Status::Closed);
+    assert_eq!(stack.summaries(item).await.len(), summaries + 1);
+    let accepted = draft_now(&store, &ok).await;
+    assert_eq!(accepted.status, DraftStatus::Accepted);
+    let minted = accepted.item_id.expect("the acceptance names its item");
+    let follow_up = stack.item(minted).await;
+    assert_eq!(follow_up.title, "Retry the landing");
+    assert_eq!(follow_up.project_id, ids::PROJECT_HTUI);
+    assert_eq!(follow_up.kind_id, ids::KIND_HTUI_FEAT);
+    let links = store.links(minted, 1).await.expect("the links read");
+    assert!(
+        links.edges.iter().any(|edge| edge.from_item_id == minted
+            && edge.to_item_id == item
+            && edge.kind == LinkKind::Origin),
+        "{links:?}"
+    );
+    assert_eq!(
+        draft_now(&store, &bad).await.status,
+        DraftStatus::Rejected,
+        "the rejected draft is untouched"
     );
 
     stack.finish().await;
