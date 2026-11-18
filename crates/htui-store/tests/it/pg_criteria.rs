@@ -13461,6 +13461,150 @@ async fn close_out_amend_race(own: bool) {
     db.drop_db().await;
 }
 
+/// MOD-135 R2a: a `close_out_accepted` carrying a re-confirm races a `delete_project` of the
+/// closing item's project. R1a's order holds the accepted requirement `FOR SHARE` before the item
+/// `FOR UPDATE`; the delete holds every item of the project `FOR NO KEY UPDATE`
+/// (`lock_activity_sources`) and then its cascade needs the requirement `FOR UPDATE`. That is a
+/// cycle, and Postgres aborts the close-out (it has waited longest) with `40P01`; the close-out
+/// now re-runs its transaction, so the delete takes everything and the close-out answers
+/// `NotFound` for the item, as it did before R1a.
+///
+/// The interleaving is forced: a third connection holds the project row `FOR KEY SHARE`, so the
+/// delete, past its counts and its item locks, waits at `DELETE FROM project`. The close-out is
+/// started next and comes to wait on the item row, its requirement already share-locked; then the
+/// holder lets go and the cascade reaches the requirement. Both waits are well inside one
+/// `deadlock_timeout`, so the close-out's check is the one that finds the cycle.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_close_out_reconfirm_and_a_project_delete_serialise() {
+    use htui_core::model::{
+        AcceptedReconfirm, CitationKind, CloseOutAccept, RequirementUpdate, Resolution,
+    };
+    use htui_core::store::StoreError;
+
+    let Some(db) = common::demo_db().await else {
+        return;
+    };
+    let racer = PgStore::connect(&db.url, &db.identity)
+        .await
+        .expect("a racing pool")
+        .store;
+    let deleter = PgStore::connect(&db.url, &db.identity)
+        .await
+        .expect("a deleting pool")
+        .store;
+    let amender = db
+        .store
+        .mint_item(race_item(ids::KIND_HTUI_FEAT, "the amender"))
+        .await
+        .expect("mint the amender")
+        .id;
+    let item = db
+        .store
+        .mint_item(race_item(ids::KIND_HTUI_FEAT, "the closing item"))
+        .await
+        .expect("mint the closing item")
+        .id;
+    let run = db
+        .store
+        .create_run(race_run(item))
+        .await
+        .expect("queue a graph run")
+        .id;
+    assert!(
+        db.store
+            .transition_run(run, RunStatus::Queued, RunStatus::Running, Utc::now())
+            .await
+            .expect("start the run"),
+        "the run starts"
+    );
+    db.store
+        .finish_run(run, RunStatus::Done, None, Utc::now())
+        .await
+        .expect("finish the run, so `done` closes the item");
+    let cited = db
+        .store
+        .mint_requirement(
+            ids::AREA_ENT,
+            NewRequirement {
+                id: RequirementId::new(),
+                body: "cited by the closing item".to_owned(),
+                rationale: String::new(),
+                priority: Priority::Must,
+                created_by: ids::USER,
+                box_id: None,
+                refines_id: None,
+            },
+        )
+        .await
+        .expect("mint the cited requirement");
+    db.store
+        .cite(item, cited.id, CitationKind::Addresses, None)
+        .await
+        .expect("cite it");
+    let seen = match race_amend(&db.store, cited.id, cited.version, amender)
+        .await
+        .expect("the amend that makes the citation suspect")
+    {
+        RequirementUpdate::Updated(head) => head.version,
+        other => panic!("the amend diverged: {other:?}"),
+    };
+    let accept = CloseOutAccept {
+        resolution: Resolution::Done,
+        names: None,
+        reconfirm: vec![AcceptedReconfirm {
+            requirement: cited.id,
+            kind: CitationKind::Addresses,
+            version: seen,
+        }],
+    };
+    let summary = race_summary(item, "closed under a project delete".to_owned());
+
+    let mut holder = db.pool.begin().await.expect("begin the lock holder");
+    sqlx::query("SELECT 1 FROM project WHERE id = $1 FOR KEY SHARE")
+        .bind(ids::PROJECT_HTUI.as_uuid())
+        .execute(&mut *holder)
+        .await
+        .expect("hold the project row");
+    let deleting = {
+        let deleter = deleter.clone();
+        tokio::spawn(async move { deleter.delete_project(ids::PROJECT_HTUI).await })
+    };
+    lock_waiters_reach(&db.pool, 1).await;
+    let closing = {
+        let racer = racer.clone();
+        tokio::spawn(async move {
+            racer
+                .close_out_accepted(item, &accept, summary, &[])
+                .await
+                .map(|_| ())
+        })
+    };
+    lock_waiters_reach(&db.pool, 2).await;
+    holder.rollback().await.expect("release the project row");
+
+    let deleted = deleting.await.expect("the delete task completes");
+    let closed = closing.await.expect("the close-out task completes");
+    assert!(deleted.is_ok(), "the delete takes the project: {deleted:?}");
+    match closed {
+        Err(StoreError::NotFound { entity, id }) => {
+            assert_eq!(
+                (entity, id),
+                ("item", item.to_string()),
+                "the close-out finds its item gone"
+            );
+        }
+        other => panic!("the close-out must answer NotFound for the item, got {other:?}"),
+    }
+    assert!(
+        db.store.item(item).await.expect("read the item").is_none(),
+        "the item went with its project"
+    );
+
+    racer.close().await;
+    deleter.close().await;
+    db.drop_db().await;
+}
+
 /// `item`'s close-out summary, by the fixture user.
 fn race_summary(item: ItemId, title: String) -> htui_core::model::NewDocument {
     htui_core::model::NewDocument {
