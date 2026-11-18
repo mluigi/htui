@@ -717,6 +717,9 @@ pub enum WaitingReason {
     /// MOD-133 M2 E4: the item's latest graph run is `done` and the landing of one or more of its
     /// repos was refused: `u` retries it.
     Landing,
+    /// MOD-135 M1: the item is `open`, its latest graph run is `done` and settled (S1), and no
+    /// graph run is live: close it out.
+    CloseOut,
     /// MOD-132 M3 P4: a driven run parked at its `collect` stage: collect its branch home, after
     /// confirming what a repo asks.
     Collect,
@@ -738,6 +741,7 @@ impl WaitingReason {
             Self::Selection => "selection",
             Self::Unblock => "unblock",
             Self::Landing => "landing",
+            Self::CloseOut => "close-out",
             Self::Collect => "collect",
             Self::Interrupted => "interrupted",
             Self::Permission => "permission",
@@ -759,8 +763,8 @@ pub struct WaitingRow {
     /// the prefix, else bare. The overlay and `htui waiting` draw it; `Enter` still reveals by
     /// `item`.
     pub display_key: String,
-    /// The run the row is about; `None` for a Reopen row. A `landing` row's run is the item's
-    /// `done` latest graph run.
+    /// The run the row is about; `None` for a Reopen row. A `landing` or `close-out` row's run is
+    /// the item's `done` latest graph run.
     pub run: Option<RunId>,
     /// The step `Enter` puts the cursor on; `None` focuses the run (or, with no run, nothing).
     pub step: Option<StepId>,
@@ -774,7 +778,8 @@ pub struct WaitingRow {
     /// When the row began waiting, as the store last stamped it (MOD-92 D5): the parked step's
     /// `updated_at` for a gate or a collect, the judge's for a failed judge, the run's for a
     /// selection, an interrupted run and an Unblock row over a run, the item's for a Reopen row,
-    /// the newest refused record's for a landing row, and the request's `created_at` for a
+    /// the newest refused record's for a landing row, the latest of the run's and its records'
+    /// stamps for a close-out row (MOD-135 S2), and the request's `created_at` for a
     /// permission. The store's clock (`set_updated_at()`'s `clock_timestamp()`); a later edit of
     /// that row moves it. The overlay does not show it; `htui waiting --json` does.
     pub since: DateTime<Utc>,
@@ -824,6 +829,8 @@ const FOLLOW_TEXT: &str = "blocked over a parked run: u follows it";
 const RESUME_TEXT: &str = "parked by an interrupted command: u resumes it";
 /// What a landing row's text appends to its refusals: [`UnblockCase::RetryLanding`]'s move.
 const LANDING_HINT: &str = " - u retries the landing";
+/// A `close-out` row's text (MOD-135 S2).
+const CLOSE_OUT_TEXT: &str = "finished: close it out";
 /// An Interrupted row's text when its rest step carries no note (MOD-69 review H1).
 const INTERRUPTED_TEXT: &str = "interrupted";
 /// A `collect` row's step label (MOD-132 M3 P4).
@@ -886,7 +893,9 @@ fn collect_clause(collect: &WaitingCollect) -> String {
 /// guards: `selectable_slots` (`verdicts`' own `select` with no live chat; heads feed only
 /// approve/accept/open, plan D3) decides a slot's `select`, one `unblock_case` per candidate the
 /// item's `u`, step status a gate, and a parked run none of them lists is an Interrupted row
-/// (review H1). `permissions` is `None` offline or when the permission read failed (review L4).
+/// (review H1). A candidate's refused landing is one `landing` row and its close-out one
+/// `close-out` row (MOD-135 S2), each over the item's `done` latest graph run, which no active
+/// run counts. `permissions` is `None` offline or when the permission read failed (review L4).
 /// `active` is `Backend::active_runs` over the same scope. Each row's [`WaitingRow::since`] is the
 /// stamp of the row its reason waits on (MOD-92 D5). `keys` prints each row's
 /// [`WaitingRow::display_key`] (MOD-147 D11).
@@ -1078,6 +1087,19 @@ pub fn waiting(
             ));
         }
 
+        // MOD-135 S2: one row per candidate that waits for its close-out (S1), over its `done`
+        // latest graph run, which is not among `candidate.runs`.
+        if let Some(close) = &candidate.close_out {
+            keyed.push(row(
+                Some((close.run_queued_at, close.run)),
+                None,
+                String::new(),
+                WaitingReason::CloseOut,
+                CLOSE_OUT_TEXT.to_owned(),
+                close.since,
+            ));
+        }
+
         // Review H1: a parked run no rule above lists (the engine's `park_interrupted`, whose
         // `failed` step has no gate outcome and which `u` refuses) still waits on a person, so it
         // is never counted working. The row sits on the cursor's rest step; with no rest step, or
@@ -1155,11 +1177,11 @@ pub fn waiting(
     keyed.sort_by(|(a, a_row), (b, b_row)| a.cmp(b).then_with(|| a_row.text.cmp(&b_row.text)));
     let rows: Vec<WaitingRow> = keyed.into_iter().map(|(_, row)| row).collect();
     // Plan D5, blueprint H-19: a run owning several rows counts once; `saturating_sub` also
-    // absorbs the race between `active_runs` and the candidate read. A `landing` row's run is
-    // `done`, never one of the active runs counted (MOD-133 M2 E4).
+    // absorbs the race between `active_runs` and the candidate read. A `landing` or `close-out`
+    // row's run is `done`, never one of the active runs counted (MOD-133 M2 E4, MOD-135 S2).
     let owning = rows
         .iter()
-        .filter(|row| row.reason != WaitingReason::Landing)
+        .filter(|row| !matches!(row.reason, WaitingReason::Landing | WaitingReason::CloseOut))
         .filter_map(|row| row.run)
         .collect::<BTreeSet<_>>()
         .len();
@@ -1372,11 +1394,12 @@ mod tests {
     use chrono::{DateTime, Duration, Utc};
     use htui_core::fixtures::{demo_at, demo_data, ids};
     use htui_core::model::{
-        BoxId, COLLECT_KEY, COLLECT_POSITION, CollectState, GateOutcome, GraphSnapshot,
-        IntegrateMode, Item, ItemId, ItemState, KeyQualifier, PermissionId, PermissionStatus,
-        ProjectId, RefusedLanding, RelaySessionId, RepoId, Run, RunCollect, RunId, RunMode,
-        RunStatus, RunStep, Scope, Status, StepId, StepPermission, StepRole, StepStatus, TargetId,
-        WaitingCandidate, WaitingCollect, WaitingPermission, latest_graph_run,
+        BoxId, COLLECT_KEY, COLLECT_POSITION, CloseOutWaiting, CollectState, GateOutcome,
+        GraphSnapshot, IntegrateMode, Item, ItemId, ItemState, KeyQualifier, PermissionId,
+        PermissionStatus, ProjectId, RefusedLanding, RelaySessionId, RepoId, Run, RunCollect,
+        RunId, RunMode, RunStatus, RunStep, Scope, Status, StepId, StepPermission, StepRole,
+        StepStatus, TargetId, WaitingCandidate, WaitingCollect, WaitingPermission,
+        latest_graph_run,
     };
     use htui_core::store::{MemStore, ReadStore as _, StoreError, WriteStore as _};
     use htui_orch::conformance::Orchestrate as _;
@@ -1387,10 +1410,10 @@ mod tests {
     use uuid::Uuid;
 
     use super::{
-        COLLECT_LABEL, COLLECT_TEXT, CollectAsk, Enabled, FOLLOW_TEXT, GATE_TEXT, ItemActions,
-        LANDING_HINT, LiveChats, PERMISSION_TEXT, REOPEN_TEXT, RESUME_TEXT, SELECTION_TEXT,
-        WaitingReason, WaitingRow, WaitingView, collect_text, refuse_offline, selectable_slots,
-        unblock_case, verdicts, waiting,
+        CLOSE_OUT_TEXT, COLLECT_LABEL, COLLECT_TEXT, CollectAsk, Enabled, FOLLOW_TEXT, GATE_TEXT,
+        ItemActions, LANDING_HINT, LiveChats, PERMISSION_TEXT, REOPEN_TEXT, RESUME_TEXT,
+        SELECTION_TEXT, WaitingReason, WaitingRow, WaitingView, collect_text, refuse_offline,
+        selectable_slots, unblock_case, verdicts, waiting,
     };
     use std::collections::BTreeSet;
 
@@ -1807,6 +1830,7 @@ mod tests {
             runs,
             refused: Vec::new(),
             collects: Vec::new(),
+            close_out: None,
         }
     }
 
@@ -1877,6 +1901,12 @@ mod tests {
                 .max()
                 .expect("a landing row's candidate holds a refusal");
         }
+        if reason == WaitingReason::CloseOut {
+            return candidate
+                .close_out
+                .expect("a close-out row's candidate holds its close-out")
+                .since;
+        }
         let run = run.map(|id| {
             candidate
                 .runs
@@ -1929,6 +1959,20 @@ mod tests {
             record("api", "main", "non_fast_forward: main moved", 9),
             record("web", "release", "not_on_target: release lacks the work", 8),
         ];
+        candidate
+    }
+
+    /// MOD-135 S2: an `open` item whose latest graph run (`done`, not among its active runs) is
+    /// settled, so it waits for its close-out, since day 2 09:00.
+    fn close_out_waiting() -> WaitingCandidate {
+        let item = item("ANA", 1, ids::PROJECT_HTUI, Status::Open);
+        let done = run(9, &item, RunStatus::Done, Some(snapshot(1)), 1);
+        let mut candidate = candidate(&item, Vec::new());
+        candidate.close_out = Some(CloseOutWaiting {
+            run: done.id,
+            run_queued_at: done.queued_at,
+            since: demo_at(2, 9),
+        });
         candidate
     }
 
@@ -2366,6 +2410,99 @@ mod tests {
             unblock_case(&landing.item, &landing.runs, refused_run(&landing)),
             Ok(UnblockCase::RetryLanding(run))
         );
+    }
+
+    /// MOD-135 S2: a finished, settled item is one `close-out` row over its done latest graph
+    /// run, with no step, since `close.since`. The run is not active, so the row takes nothing
+    /// from the working count.
+    #[test]
+    fn a_finished_settled_item_is_one_close_out_row() {
+        let finished = close_out_waiting();
+        let close = finished
+            .close_out
+            .expect("the fixture waits for its close-out");
+
+        let view = one(&finished);
+        assert_eq!(
+            view.rows,
+            [row(
+                &finished,
+                Some(close.run),
+                None,
+                "",
+                WaitingReason::CloseOut,
+                CLOSE_OUT_TEXT
+            )]
+        );
+        assert_eq!(view.rows[0].since, close.since);
+        assert_eq!(view.rows[0].text, "finished: close it out");
+        assert_eq!(WaitingReason::CloseOut.label(), "close-out");
+        assert_eq!(view.working, 2, "a done run is not a working one");
+    }
+
+    /// MOD-135 S2: a `close-out` row sorts by its run's `(queued_at, id)` exactly where a
+    /// `landing` row over the same done run sorts: before a newer parked run's gate though its
+    /// run id is the higher, and after an earlier item's rows. Neither row's run is counted
+    /// working.
+    #[test]
+    fn a_close_out_row_sorts_by_its_run_like_a_landing_row() {
+        let ana = item("ANA", 1, ids::PROJECT_HTUI, Status::Open);
+        let ana_run = parked(10, &ana, 1, 3);
+        let ana_gate = step(10, &ana_run, (0, 1, 0), StepStatus::AwaitingApproval);
+
+        let feat = item("FEAT", 2, ids::PROJECT_HTUI, Status::Open);
+        // The done run is the older one but takes the higher id: a sort by run id alone fails.
+        let done = run(21, &feat, RunStatus::Done, Some(snapshot(1)), 1);
+        let newer = parked(20, &feat, 1, 2);
+        let newer_gate = step(20, &newer, (0, 1, 0), StepStatus::AwaitingApproval);
+
+        let gated = candidate(&ana, vec![(ana_run.clone(), vec![ana_gate])]);
+        let mut closing = candidate(&feat, vec![(newer.clone(), vec![newer_gate])]);
+        closing.close_out = Some(CloseOutWaiting {
+            run: done.id,
+            run_queued_at: done.queued_at,
+            since: demo_at(2, 9),
+        });
+        let mut landing = candidate(&feat, vec![(newer.clone(), closing.runs[0].1.clone())]);
+        landing.refused = vec![RefusedLanding {
+            run: done.id,
+            repo: RepoId::new(),
+            repo_name: "api".to_owned(),
+            mode: IntegrateMode::Push,
+            target_branch: "main".to_owned(),
+            refusal: "non_fast_forward: main moved".to_owned(),
+            since: demo_at(2, 9),
+            run_queued_at: done.queued_at,
+        }];
+
+        let keys = |last: &WaitingCandidate| {
+            let candidates = [last.clone(), gated.clone()];
+            let view = waiting(
+                &scope(&[ids::PROJECT_HTUI]),
+                2,
+                &candidates,
+                Some(&[]),
+                &KeyQualifier::default(),
+            );
+            assert_parked_runs_own_rows(&candidates, &view);
+            assert_eq!(
+                view.working, 0,
+                "the two parked runs own rows; the done one is not active"
+            );
+            view.rows
+                .into_iter()
+                .map(|row| (row.item_key, row.run, row.reason))
+                .collect::<Vec<_>>()
+        };
+        let expected = |reason| {
+            vec![
+                ("ANA-1".to_owned(), Some(ana_run.id), WaitingReason::Gate),
+                ("FEAT-2".to_owned(), Some(done.id), reason),
+                ("FEAT-2".to_owned(), Some(newer.id), WaitingReason::Gate),
+            ]
+        };
+        assert_eq!(keys(&landing), expected(WaitingReason::Landing));
+        assert_eq!(keys(&closing), expected(WaitingReason::CloseOut));
     }
 
     #[test]
@@ -2862,6 +2999,7 @@ mod tests {
             WaitingReason::Gate
             | WaitingReason::Unblock
             | WaitingReason::Landing
+            | WaitingReason::CloseOut
             | WaitingReason::Collect
             | WaitingReason::Permission => None,
         };
@@ -2891,6 +3029,7 @@ mod tests {
         });
         add("reopen", reopen(), &|_| Parity::NoRunRule);
         add("landing_refused", landing_refused(), &|_| Parity::NoRunRule);
+        add("close_out", close_out_waiting(), &|_| Parity::NoRunRule);
         add(
             "over_a_gate(blocked)",
             over_a_gate(Status::Blocked),
