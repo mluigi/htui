@@ -21,7 +21,7 @@ use htui_agent::auth::{AuthCall, AuthChoice, AuthMethodInfo};
 use htui_agent::driver::{AgentSessionRef, DriverCaps, PermissionAnswer, PermissionRequestId};
 use htui_agent::event::{DriverEnvelope, StopReason};
 use htui_agent::probe::ProbeStatus;
-use htui_core::model::{ACTIVITY_PAGE, ActivityPage};
+use htui_core::model::{ACTIVITY_PAGE, ActivityPage, Executor};
 use htui_core::model::{
     AgentId, AgentSummary, AnswerOutcome, BatchClose, BatchId, BindingChange, BindingKey,
     BindingKind, BoxChoices, BoxEdit, BoxId, BoxInfo, CitationKind, CommandId, CommandPatch,
@@ -3684,9 +3684,10 @@ fn failed_for(request: &StoreRequest, err: &StoreError) -> StoreReply {
 ///   behaviour is `Delay`, not the default `Burst`: a dial that overran its slot - a ten-second
 ///   acquire timeout inside a thirty-second interval, or a laptop that was suspended - must not
 ///   be followed by a queue of catch-up dials fired back to back.
-/// - A **box heartbeat** every `Started::box_heartbeat` ([`connect::BOX_HEARTBEAT`]) while the
-///   backend is `Online`: `PgStore::touch_box` on a spawned task, one at a time, its failure only
-///   logged (MOD-40 plan D7).
+/// - A **box heartbeat** at loop start and every `Started::box_heartbeat`
+///   ([`connect::BOX_HEARTBEAT`]) after it while the backend is `Online`: `PgStore::touch_box` on
+///   a spawned task, one at a time, its failure only logged (MOD-40 plan D7). It stamps
+///   `executor_seen_at` too when the TUI is the box's executor (MOD-43 M3 P3).
 /// - A **hint listener** ([`hints::listen`]) while the backend is `Online` and
 ///   `Started::hints` is set (MOD-43 M2 P7): started where the refresher is, stopped wherever it
 ///   is. Its hints are throttled to one flush per 250 ms window; a flush tells the Runs pane's
@@ -3989,10 +3990,11 @@ pub(crate) fn spawn_with_concepts(
         if backend.writer().is_some() {
             runs.sweep(&backend, &tx);
         }
-        // MOD-40 plan D7 (C4): the box heartbeat's ticker, first beat one period out and `Delay`
-        // on a missed one like the two above, and the beat in flight, if any (blueprint B14).
-        let mut box_beat =
-            tokio::time::interval_at(tokio::time::Instant::now() + box_heartbeat, box_heartbeat);
+        // MOD-40 plan D7 (C4): the box heartbeat's ticker, `Delay` on a missed one like the two
+        // above, and the beat in flight, if any (blueprint B14). MOD-43 M3 P3: the first beat is
+        // at once, so a TUI opened on a `tui` box after a long gap stamps `executor_seen_at`
+        // before its own queued runs could read "no worker" for a whole period.
+        let mut box_beat = tokio::time::interval(box_heartbeat);
         box_beat.set_missed_tick_behavior(MissedTickBehavior::Delay);
         let mut beat: Option<tokio::task::JoinHandle<()>> = None;
         // MOD-147 D1: each workspace's scope row, once a read has named it ([`refresher_projects`]).
@@ -4618,14 +4620,16 @@ async fn in_flight(beat: &mut Option<tokio::task::JoinHandle<()>>) {
     }
 }
 
-/// One box heartbeat (MOD-40 plan D7), on its own task.
+/// One box heartbeat (MOD-40 plan D7), on its own task: `last_seen_at` always, and
+/// `executor_seen_at` when the box's executor is `tui` (MOD-43 M3 P3), the stamp the Runs pane
+/// reads to tell a queued run's live executor from a missing one.
 ///
 /// A failure is logged and nothing else. A lost server is the refresher's to report
 /// ([`lost_the_server`]); a heartbeat that swapped the backend itself would be a second path to
 /// [`go_offline`] racing the first, from a task that does not own the backend (blueprint B14).
 async fn beat_once(pg: PgStore) {
     let id = pg.this_box();
-    match pg.touch_box(id).await {
+    match pg.touch_box(id, &Executor::Tui).await {
         Ok(true) => {}
         Ok(false) => tracing::warn!(box_id = %id, "the box heartbeat found no box row to touch"),
         Err(err) => {
@@ -7346,8 +7350,11 @@ mod tests {
         db.drop_db().await;
     }
 
-    /// MOD-40 plan D7 (C4): an `Online` worker stamps its box's `last_seen_at` every
-    /// `Started::box_heartbeat`, against a real server, and moves no editor's token doing it.
+    /// MOD-40 plan D7 (C4), MOD-43 M3 (P3): an `Online` worker stamps its box's `last_seen_at`
+    /// against a real server, first at loop start (the period here is an hour, so only the
+    /// first beat can land), and moves no editor's token doing it. On a `tui` box (`settings`
+    /// `{}`, the registered row) the TUI is the executor, so the beat also stamps
+    /// `executor_seen_at`; on a `worker` box it does not.
     #[tokio::test(flavor = "multi_thread")]
     async fn the_box_heartbeat_stamps_last_seen_at_while_online() {
         let Some(db) = htui_store::testkit::fresh_db().await else {
@@ -7355,47 +7362,70 @@ mod tests {
         };
         let id = db.store.this_box();
         let seen = || async {
-            sqlx::query_scalar::<_, DateTime<Utc>>("SELECT last_seen_at FROM box WHERE id = $1")
-                .bind(id.as_uuid())
-                .fetch_one(&db.pool)
-                .await
-                .expect("read the registered box row")
+            sqlx::query_as::<_, (DateTime<Utc>, Option<DateTime<Utc>>)>(
+                "SELECT last_seen_at, executor_seen_at FROM box WHERE id = $1",
+            )
+            .bind(id.as_uuid())
+            .fetch_one(&db.pool)
+            .await
+            .expect("read the registered box row")
         };
-        let before = seen().await;
         let root = tempfile::tempdir().expect("temp root");
         let cache = CacheStore::open(root.path(), "heartbeat", 1)
             .await
             .expect("open a throwaway mirror");
 
-        let (req_tx, req_rx) = mpsc::unbounded_channel();
-        let (rep_tx, _rep_rx) = mpsc::unbounded_channel();
-        let mut started = Started::detached(Backend::Online {
-            pg: db.store.clone(),
-            cache: cache.clone(),
-        });
-        started.reconnect = None;
-        started.box_heartbeat = std::time::Duration::from_millis(50);
-        let worker = spawn(started, req_rx, rep_tx);
+        // (settings, whether the TUI's beat stamps `executor_seen_at`)
+        for (settings, stamps) in [
+            (serde_json::json!({}), true),
+            (serde_json::json!({ "executor": "worker" }), false),
+        ] {
+            sqlx::query("UPDATE box SET settings = $2, executor_seen_at = NULL WHERE id = $1")
+                .bind(id.as_uuid())
+                .bind(&settings)
+                .execute(&db.pool)
+                .await
+                .expect("plant the box's executor");
+            let (before, _) = seen().await;
 
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
-        let mut stamped = seen().await;
-        while stamped <= before && tokio::time::Instant::now() < deadline {
-            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-            stamped = seen().await;
+            let (req_tx, req_rx) = mpsc::unbounded_channel();
+            let (rep_tx, _rep_rx) = mpsc::unbounded_channel();
+            let mut started = Started::detached(Backend::Online {
+                pg: db.store.clone(),
+                cache: cache.clone(),
+            });
+            started.reconnect = None;
+            started.box_heartbeat = std::time::Duration::from_secs(3600);
+            let worker = spawn(started, req_rx, rep_tx);
+
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+            let mut stamped = seen().await;
+            while stamped.0 <= before && tokio::time::Instant::now() < deadline {
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                stamped = seen().await;
+            }
+            assert!(
+                stamped.0 > before,
+                "{settings}: the beat at loop start stamped the box: {before} -> {}",
+                stamped.0
+            );
+            assert_eq!(
+                stamped.1.is_some(),
+                stamps,
+                "{settings}: the TUI's beat stamps `executor_seen_at` only on a `tui` box"
+            );
+            let edit_version: i32 =
+                sqlx::query_scalar("SELECT edit_version FROM box WHERE id = $1")
+                    .bind(id.as_uuid())
+                    .fetch_one(&db.pool)
+                    .await
+                    .expect("read the box's editor token");
+            assert_eq!(edit_version, 0, "{settings}: no editor token moved");
+
+            drop(req_tx);
+            worker.await.expect("the worker stops with its channel");
         }
-        assert!(
-            stamped > before,
-            "a beat stamped the box while online: {before} -> {stamped}"
-        );
-        let edit_version: i32 = sqlx::query_scalar("SELECT edit_version FROM box WHERE id = $1")
-            .bind(id.as_uuid())
-            .fetch_one(&db.pool)
-            .await
-            .expect("read the box's editor token");
-        assert_eq!(edit_version, 0, "no editor token moved");
 
-        drop(req_tx);
-        worker.await.expect("the worker stops with its channel");
         cache.close().await;
         db.drop_db().await;
     }

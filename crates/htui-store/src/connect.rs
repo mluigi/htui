@@ -34,7 +34,9 @@ use crate::secret;
 pub const RECONNECT: Duration = Duration::from_secs(30);
 
 /// How often the store worker stamps this box's `last_seen_at` while it is online (MOD-40 plan
-/// D7): [`PgStore::touch_box`] on its own task, first one period after the loop starts.
+/// D7), and `executor_seen_at` when the TUI is the box's executor (MOD-43 M3 P3):
+/// [`PgStore::touch_box`] on its own task, first at once when the loop starts, so a TUI opened on
+/// a `tui` box after a long gap does not read its own queued runs as "no worker" for a period.
 pub const BOX_HEARTBEAT: Duration = Duration::from_secs(60);
 
 /// The cache directory name used when there is no DSN to fingerprint.

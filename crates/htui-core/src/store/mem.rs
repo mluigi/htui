@@ -306,6 +306,14 @@ struct State {
     targets: BTreeMap<TargetId, Target>,
     /// The box this process runs on (`box.toml`), for the top bar.
     this_box: Option<BoxId>,
+    /// `box.executor_seen_at` (MOD-43 M3 P3): the last beat by the process that is the box's
+    /// executor, set by [`MemStore::touch_box`]. Memory never beats in production
+    /// (`Backend::writable()` is `None`), so outside the tests every box reads "never seen".
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "read by WriteStore::liveness (MOD-43 M3 T3)")
+    )]
+    executor_seen: BTreeMap<BoxId, DateTime<Utc>>,
     /// `workspace`.
     workspaces: HashMap<WorkspaceId, Workspace>,
     /// `workspace_project`.
@@ -584,6 +592,7 @@ impl MemStore {
             boxes: data.boxes.into_iter().map(|row| (row.id, row)).collect(),
             targets: BTreeMap::new(),
             this_box: data.this_box,
+            executor_seen: BTreeMap::new(),
             workspaces: data
                 .workspaces
                 .into_iter()
@@ -1902,6 +1911,33 @@ impl MemStore {
                 .get_mut(&id)
                 .map(|row| row.settings[key] = value)
                 .is_some()
+        })
+    }
+
+    /// MOD-43 M3 (P3): the box heartbeat, `PgStore::touch_box`'s rule on this store and every
+    /// clone of it. `last_seen_at` moves to this handle's "now"; `executor_seen_at` moves with it
+    /// only when `role` is the box's executor by `Executor::of`'s reading of a JSON object
+    /// (a missing `executor` key is `tui`; JSON `null`, a number, a non-object blob or another
+    /// case is nobody). `edit_version` and `updated_at` do not move (Postgres's trigger moves
+    /// `updated_at`, which nothing keys on). Whether the row exists.
+    #[cfg(feature = "test-support")]
+    pub fn touch_box(&self, id: BoxId, role: &Executor) -> bool {
+        let now = self.now();
+        self.write(|state| {
+            let Some(row) = state.boxes.get_mut(&id) else {
+                return false;
+            };
+            row.last_seen_at = now;
+            let executes = row.settings.as_object().is_some_and(|map| {
+                map.get(Executor::KEY)
+                    .map_or(*role == Executor::Tui, |value| {
+                        value.as_str() == Some(role.as_str())
+                    })
+            });
+            if executes {
+                state.executor_seen.insert(id, now);
+            }
+            true
         })
     }
 
@@ -15316,6 +15352,68 @@ mod tests {
     use chrono::{SubsecRound as _, TimeDelta, Utc};
     use serde_json::{Value, json};
     use uuid::Uuid;
+
+    /// MOD-43 M3 P3: Memory's heartbeat stamps `executor_seen` by `PgStore::touch_box`'s rule:
+    /// only when the beating role is the box's executor (a missing key is `tui`; JSON `null`, a
+    /// number, another case or a non-object blob is nobody), while `last_seen_at` always moves.
+    /// An unknown box is `false` and stamps nothing.
+    #[test]
+    fn touch_box_stamps_the_executor_only_for_its_own_role() {
+        use crate::model::Executor;
+
+        let at = Utc::now().trunc_subsecs(6) + TimeDelta::days(1);
+        let store = MemStore::demo().with_clock(Arc::new(TestClock::at(at)));
+        let cases = [
+            (json!({}), Executor::Tui, true),
+            (json!({}), Executor::Worker, false),
+            (json!({ "executor": "tui" }), Executor::Tui, true),
+            (json!({ "executor": "worker" }), Executor::Worker, true),
+            (json!({ "executor": "worker" }), Executor::Tui, false),
+            (json!({ "executor": "Worker" }), Executor::Worker, false),
+            (json!({ "executor": null }), Executor::Tui, false),
+            (json!({ "executor": null }), Executor::Worker, false),
+            (json!({ "executor": 7 }), Executor::Tui, false),
+            (json!({ "executor": 7 }), Executor::Worker, false),
+            (json!([]), Executor::Tui, false),
+            (json!([]), Executor::Worker, false),
+        ];
+        for (settings, role, stamped) in cases {
+            let case = format!("{settings} beaten by {role}");
+            let planted = store.write(|state| {
+                state.executor_seen.clear();
+                let row = state.boxes.get_mut(&ids::BOX).expect("the demo box");
+                row.settings = settings;
+                row.last_seen_at -= TimeDelta::days(400);
+                row.last_seen_at
+            });
+            assert!(
+                store.touch_box(ids::BOX, &role),
+                "{case}: the demo box has a row"
+            );
+            let (seen, executor_seen) = store.read(|state| {
+                (
+                    state.boxes[&ids::BOX].last_seen_at,
+                    state.executor_seen.get(&ids::BOX).copied(),
+                )
+            });
+            assert!(seen > planted, "{case}: `last_seen_at` always moves");
+            assert_eq!(seen, at, "{case}: the stamp is this handle's clock");
+            assert_eq!(
+                executor_seen,
+                stamped.then_some(at),
+                "{case}: `executor_seen` is stamped only by the box's own executor"
+            );
+        }
+
+        assert!(
+            !store.touch_box(BoxId::new(), &Executor::Tui),
+            "an unknown box has no row to touch"
+        );
+        assert!(
+            store.read(|state| state.executor_seen.is_empty()),
+            "an unknown box stamps nothing (the last case left no stamp)"
+        );
+    }
 
     /// MOD-43 M2 P3: a `pending` step with no rows answers its status and no rows, and rows
     /// appended out of order (`seq` 0, 2, then 1) read back sorted from the asked `seq`.

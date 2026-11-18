@@ -121,7 +121,10 @@ async fn a_touch_after_the_baseline_is_seen() {
         "the remote box is in the baseline"
     );
     assert!(
-        db.store.touch_box(id).await.expect("touch the box"),
+        db.store
+            .touch_box(id, &Executor::Worker)
+            .await
+            .expect("touch the box"),
         "the touch found the row"
     );
     assert_eq!(verifier.box_seen(id, &baseline, SEEN).await, Ok(()));

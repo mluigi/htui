@@ -2553,9 +2553,11 @@ async fn an_older_quota_leaves_the_row_byte_identical() {
     db.drop_db().await;
 }
 
-/// MOD-40 plan D7 (C4): the box heartbeat stamps `last_seen_at` with the server's clock and
-/// touches nothing else. The rest of the row is read as `jsonb` minus the two columns the beat
-/// and its trigger move, and compared whole.
+/// MOD-40 plan D7 (C4), MOD-43 M3 (P3): the box heartbeat stamps `last_seen_at` with the server's
+/// clock and touches nothing else a person, the probe or registration owns. The registered box's
+/// `settings` is `{}`, a `tui` box, so a `Tui` beat also stamps `executor_seen_at`: the beat moves
+/// three columns (`last_seen_at`, `executor_seen_at`, and `updated_at` through its trigger). The
+/// rest of the row is read as `jsonb` minus those three and compared whole.
 #[tokio::test(flavor = "multi_thread")]
 async fn touch_box_advances_last_seen_at() {
     let Some(db) = common::fresh_db().await else {
@@ -2564,7 +2566,8 @@ async fn touch_box_advances_last_seen_at() {
     let id = db.store.this_box();
     let row = || async {
         let row = sqlx::query(
-            "SELECT last_seen_at, to_jsonb(b) - 'last_seen_at' - 'updated_at' AS rest \
+            "SELECT last_seen_at, \
+                    to_jsonb(b) - 'last_seen_at' - 'updated_at' - 'executor_seen_at' AS rest \
              FROM box b WHERE id = $1",
         )
         .bind(id.as_uuid())
@@ -2584,7 +2587,7 @@ async fn touch_box_advances_last_seen_at() {
 
     assert!(
         db.store
-            .touch_box(id)
+            .touch_box(id, &htui_core::model::Executor::Tui)
             .await
             .expect("the heartbeat reaches the server"),
         "the registered box has a row to touch"
@@ -2607,6 +2610,113 @@ async fn touch_box_advances_last_seen_at() {
     db.drop_db().await;
 }
 
+/// MOD-43 M3 (P3): a beat stamps `executor_seen_at` only when the beating role is the box's
+/// executor by `Executor::of`'s reading (a missing key is `tui`; JSON `null`, a number or a
+/// non-object blob is nobody), and always moves `last_seen_at`.
+#[tokio::test(flavor = "multi_thread")]
+async fn touch_box_stamps_the_executor_only_for_its_own_role() {
+    use htui_core::model::Executor;
+
+    let Some(db) = common::fresh_db().await else {
+        return;
+    };
+    let id = db.store.this_box();
+    let set = |settings: serde_json::Value| {
+        let pool = db.pool.clone();
+        async move {
+            sqlx::query(
+                "UPDATE box SET settings = $2, executor_seen_at = NULL, \
+                        last_seen_at = '2000-01-01T00:00:00Z' WHERE id = $1",
+            )
+            .bind(id.as_uuid())
+            .bind(settings)
+            .execute(&pool)
+            .await
+            .expect("plant the box's settings");
+        }
+    };
+    let read = || async {
+        sqlx::query_as::<_, (DateTime<Utc>, Option<DateTime<Utc>>)>(
+            "SELECT last_seen_at, executor_seen_at FROM box WHERE id = $1",
+        )
+        .bind(id.as_uuid())
+        .fetch_one(&db.pool)
+        .await
+        .expect("read the box's stamps")
+    };
+    let planted: DateTime<Utc> = "2000-01-01T00:00:00Z".parse().expect("a timestamp");
+
+    // (settings, role, executor_seen_at stamped)
+    let cases = [
+        (serde_json::json!({}), Executor::Tui, true),
+        (serde_json::json!({}), Executor::Worker, false),
+        (
+            serde_json::json!({ "executor": "tui" }),
+            Executor::Tui,
+            true,
+        ),
+        (
+            serde_json::json!({ "executor": "worker" }),
+            Executor::Worker,
+            true,
+        ),
+        (
+            serde_json::json!({ "executor": "worker" }),
+            Executor::Tui,
+            false,
+        ),
+        (
+            serde_json::json!({ "executor": "Worker" }),
+            Executor::Worker,
+            false,
+        ),
+        (
+            serde_json::json!({ "executor": null }),
+            Executor::Tui,
+            false,
+        ),
+        (
+            serde_json::json!({ "executor": null }),
+            Executor::Worker,
+            false,
+        ),
+        (serde_json::json!({ "executor": 7 }), Executor::Tui, false),
+        (
+            serde_json::json!({ "executor": 7 }),
+            Executor::Worker,
+            false,
+        ),
+        (serde_json::json!([]), Executor::Tui, false),
+        (serde_json::json!([]), Executor::Worker, false),
+    ];
+    for (settings, role, stamped) in cases {
+        let case = format!("{settings} beaten by {role}");
+        set(settings).await;
+        assert!(
+            db.store
+                .touch_box(id, &role)
+                .await
+                .unwrap_or_else(|err| panic!("{case}: the beat reaches the server: {err}")),
+            "{case}: the registered box has a row to touch"
+        );
+        let (seen, executor_seen) = read().await;
+        assert!(seen > planted, "{case}: `last_seen_at` always moves");
+        assert_eq!(
+            executor_seen.is_some(),
+            stamped,
+            "{case}: `executor_seen_at` is stamped only by the box's own executor"
+        );
+        if let Some(at) = executor_seen {
+            assert!(
+                at > planted,
+                "{case}: the executor's stamp is the server's clock"
+            );
+        }
+    }
+
+    db.drop_db().await;
+}
+
 /// MOD-40 plan D7: a heartbeat for an id with no row answers `false` and inserts nothing.
 #[tokio::test(flavor = "multi_thread")]
 async fn touch_box_on_an_unknown_box_is_false() {
@@ -2617,7 +2727,7 @@ async fn touch_box_on_an_unknown_box_is_false() {
 
     assert!(
         !db.store
-            .touch_box(BoxId::new())
+            .touch_box(BoxId::new(), &htui_core::model::Executor::Worker)
             .await
             .expect("a heartbeat for an unknown id is not an error"),
         "an unknown id has no row to touch"

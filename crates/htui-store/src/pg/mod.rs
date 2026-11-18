@@ -20,7 +20,7 @@ use std::time::Duration;
 
 use chrono::Utc;
 use htui_core::model::agent::seed_rows;
-use htui_core::model::{BoxId, OsFamily, UserId, WorkspaceId};
+use htui_core::model::{BoxId, Executor, OsFamily, UserId, WorkspaceId};
 use htui_core::store::{Result, StoreError};
 use serde_json::Value;
 use sqlx::PgConnection;
@@ -710,27 +710,41 @@ impl PgStore {
         Ok(answer)
     }
 
-    /// The box heartbeat (MOD-40 plan D7, `docs/ANA-16.md` C4): stamps `box.last_seen_at` with the
-    /// server's `clock_timestamp()` and answers whether a row had `id`.
+    /// The box heartbeat (MOD-40 plan D7, `docs/ANA-16.md` C4; MOD-43 M3 P3): stamps
+    /// `box.last_seen_at` with the server's `clock_timestamp()`, and `box.executor_seen_at` too
+    /// when `role` is the box's executor, and answers whether a row had `id`.
     ///
-    /// One column, the only one registration refreshes that no reconnect-free session would
-    /// otherwise move: never `hostname`, the probe columns, the tags, `quirks`, `settings`,
+    /// The executor test is [`Executor::of`]'s reading of `box.settings` (MOD-41 I-1): an object
+    /// whose `executor` key is `role`'s text, a missing key reading as `tui`. JSON `null`, a
+    /// number, another case or a non-object blob is nobody's, so nothing is stamped. The TUI's
+    /// beat passes [`Executor::Tui`] and `htui worker`'s [`Executor::Worker`]; no caller passes
+    /// [`Executor::Other`]. So a TUI open on a `worker` box moves `last_seen_at` only, and the
+    /// box's queued runs do not read as served.
+    ///
+    /// Those two columns and nothing a person, the probe or registration owns: never `hostname`, the probe columns, the tags, `quirks`, `settings`,
     /// `machine_fingerprint` or `edit_version`, so a beat cannot stale an open box editor. The
     /// migration's `BEFORE UPDATE` trigger moves `updated_at` with it (`0001_init.sql:575-580`),
     /// which nothing keys on: the editors' token is `edit_version`, and the mirror re-reads the
     /// own box row whole each pass (MOD-40 blueprint F-21).
     ///
     /// The time is the database's, like [`PgStore::register_box`]'s: a box whose clock is off
-    /// still reports when the server last heard from it. Nothing reads `last_seen_at` yet (PRD out
-    /// of scope: liveness is ANA-2's `DeadWalks`, not this stamp).
+    /// still reports when the server last heard from it. `executor_seen_at` is what the Runs
+    /// pane's liveness read (`WriteStore::liveness`) ages a queued run's executor by;
+    /// `last_seen_at` is the box picker's `seen` age (MOD-43 M1).
     ///
     /// # Errors
     ///
     /// Whatever the driver reports, through [`map_sqlx`].
-    pub async fn touch_box(&self, id: BoxId) -> Result<bool> {
+    pub async fn touch_box(&self, id: BoxId, role: &Executor) -> Result<bool> {
         let touched = sqlx::query!(
-            "UPDATE box SET last_seen_at = clock_timestamp() WHERE id = $1",
+            "UPDATE box SET last_seen_at = clock_timestamp(), \
+                    executor_seen_at = CASE WHEN jsonb_typeof(settings) = 'object' \
+                                             AND COALESCE(settings->'executor', '\"tui\"'::jsonb) \
+                                                 = to_jsonb($2::text) \
+                                            THEN clock_timestamp() ELSE executor_seen_at END \
+              WHERE id = $1",
             id.as_uuid(),
+            role.as_str(),
         )
         .execute(&self.pool)
         .await
