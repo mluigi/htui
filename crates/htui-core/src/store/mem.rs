@@ -190,6 +190,10 @@ impl MemClock {
     }
 }
 
+/// MOD-112 M5: `impl DraftStore for MemStore`, a child module so it reaches `State`'s private
+/// helpers.
+mod draft;
+
 /// The store the TUI runs against in MOD-1: every row in process memory, cloned out under a lock
 /// that is never held across an `.await` (plan D6).
 #[derive(Debug, Clone, Default)]
@@ -495,6 +499,12 @@ struct State {
     /// MOD-159 M1 plan D2: `indexer_lease`, keyed by `collection` (an
     /// [`IndexedCollection::name`]). No fixture loads one.
     indexer_leases: HashMap<String, MemIndexerLease>,
+    /// MOD-112 M5 plan D1: `item_draft`, in number order. Goes with its target project and with
+    /// its run (`ON DELETE CASCADE`); a deleted kind or item leaves it none (`SET NULL`). No
+    /// fixture loads one.
+    drafts: Vec<crate::model::Draft>,
+    /// The last `item_draft.number` handed out, the identity column's counter.
+    draft_numbers: i64,
 }
 
 /// One `activity_event` row: the event the panel reads, and the user it belongs to (plan D5:
@@ -672,6 +682,8 @@ impl MemStore {
             indexer_leases: HashMap::new(),
             integrations: BTreeMap::new(),
             run_collects: BTreeMap::new(),
+            drafts: Vec::new(),
+            draft_numbers: 0,
         };
         Self {
             state: Arc::new(RwLock::new(state)),
@@ -4289,6 +4301,10 @@ impl State {
             )));
         }
         self.kinds.remove(&id);
+        // MOD-112 M5 D1: `item_draft.kind_id ... ON DELETE SET NULL`.
+        for draft in self.drafts.iter_mut().filter(|row| row.kind_id == Some(id)) {
+            draft.kind_id = None;
+        }
         // MOD-127: `toolbox_binding.item_kind_id ... ON DELETE CASCADE`.
         self.skill_bindings
             .retain(|row| row.item_kind_id != Some(id));
@@ -6927,6 +6943,23 @@ impl State {
         // MOD-132 M2 P5: a `run_collect` row goes with its run (`ON DELETE CASCADE`).
         self.run_collects
             .retain(|(run, _), _| !gone.runs.contains(run));
+        // MOD-112 M5 D1: a draft goes with its target project and with its run (both
+        // `ON DELETE CASCADE`); one that survives loses a minted item or a kind that did not
+        // (`SET NULL`).
+        self.drafts
+            .retain(|row| row.project_id != id && !gone.runs.contains(&row.run_id));
+        let kinds = &self.kinds;
+        for row in &mut self.drafts {
+            if row.item_id.is_some_and(|item| gone.items.contains(&item)) {
+                row.item_id = None;
+            }
+            if row
+                .kind_id
+                .is_some_and(|kind| kinds.get(&kind).is_some_and(|k| k.project_id == id))
+            {
+                row.kind_id = None;
+            }
+        }
         self.lease_owners.retain(|id, _| !gone.runs.contains(id));
         // MOD-42 plan D1: both relay tables go with their run (`ON DELETE CASCADE`, F-18).
         self.permissions

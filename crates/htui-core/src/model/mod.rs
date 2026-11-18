@@ -83,6 +83,7 @@ pub mod box_;
 pub mod collect;
 pub mod command;
 pub mod document;
+pub mod draft;
 pub mod env_preset;
 pub mod event;
 pub mod frontmatter;
@@ -145,6 +146,10 @@ pub use command::{
 pub use document::{
     Document, DocumentHead, NewDocument, NewOwnerDocument, OwnerDocument, ResolvedInput,
 };
+pub use draft::{
+    AcceptDraft, AcceptedDraft, DRAFT_BODY_MAX, DRAFT_TITLE_MAX, DRAFTS_PER_RUN, Draft, DraftRef,
+    DraftStatus, NewDraft,
+};
 pub use env_preset::{
     BoundEnvPreset, ENV_PRESET_NAME_MAX, ENV_PRESET_NEEDS_AN_ENTRY, EnvPreset, EnvPresetCandidate,
     EnvPresetPatch, NewEnvPreset, env_preset_patch_refusal, invalid_env_preset_name,
@@ -158,7 +163,7 @@ pub use hierarchy::{
     WorkspacePatch, WorkspaceProject, WorkspaceSummary, project_folder, slug_of, workspace_folder,
 };
 pub use ids::{
-    AgentId, ArtifactLinkId, BatchId, BoxId, CommandId, CommandRunId, DocumentId, EdgeId,
+    AgentId, ArtifactLinkId, BatchId, BoxId, CommandId, CommandRunId, DocumentId, DraftId, EdgeId,
     EnvPresetId, ItemId, ItemKindId, McpServerId, MemoryEntryId, NoteId, PermissionId, PersonaId,
     PhaseId, ProjectId, PromptTemplateId, RelaySessionId, RepoId, RequirementAreaId, RequirementId,
     RunCommandId, RunId, RunPlanId, SkillBindingId, SkillId, StepGraphId, StepId, TargetId, UserId,
@@ -274,7 +279,9 @@ pub use target::{
 };
 pub use usage::UsageTotals;
 pub use user::{AppUser, CapabilityTag};
-pub use waiting::{RefusedLanding, WaitingCandidate, WaitingCollect, WaitingPermission};
+pub use waiting::{
+    RefusedLanding, WaitingCandidate, WaitingCollect, WaitingDraft, WaitingPermission,
+};
 pub use worker_log::{
     LogShipLevel, NewWorkerLog, WORKER_LOG_TEXT_MAX, WorkerLogLevel, WorkerLogLine,
 };
@@ -392,6 +399,12 @@ mod tests {
                 "implements",
             ],
         );
+    }
+
+    /// `0046_item_drafts.sql`'s `chk_item_draft_status` (MOD-112 M5 D1).
+    #[test]
+    fn draft_status_matches_check_list() {
+        check_enum(DraftStatus::ALL, &["pending", "accepted", "rejected"]);
     }
 
     /// `0034_item_artifact_link.sql`'s `chk_item_artifact_link_kind` (MOD-150 M3 D1), and each

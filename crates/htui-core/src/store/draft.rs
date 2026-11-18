@@ -1,0 +1,200 @@
+//! The item draft store (MOD-112 M5, plan D4): one narrow trait beside [`WriteStore`], as
+//! [`IndexerLeaseStore`] is, so the five `WriteStore` implementors do not each grow seven methods
+//! for one online-only table.
+//!
+//! An agent proposes a draft from a step of an item run ([`DraftStore::propose_draft`], fenced
+//! as every step write is); a person accepts it, minting the item in one write
+//! ([`DraftStore::accept_draft`]), or rejects it ([`DraftStore::reject_draft`]). Implementors:
+//! `MemStore` (`mem/draft.rs`), `htui-store`'s `PgStore`, and the TUI's `Writer`. Every method is
+//! declared `fn … -> impl Future<Output = Result<T>> + Send`, and an implementor writes
+//! `async fn`.
+//!
+//! Who reads a draft is closed (plan D8, `R-ID-6`): the proposing run ([`DraftStore::run_drafts`]),
+//! an accepted item's provenance ([`DraftStore::draft_of_item`]) and persons
+//! ([`DraftStore::draft`], [`DraftStore::pending_drafts`]). No `ReadStore` read names the table,
+//! so the offline mirror, the index and the prompt never see one.
+//!
+//! The refusal texts below are shared by both stores, so a refusal reads the same on each.
+//!
+//! [`WriteStore`]: crate::store::WriteStore
+//! [`IndexerLeaseStore`]: crate::store::IndexerLeaseStore
+
+use std::future::Future;
+
+use crate::model::{
+    AcceptDraft, AcceptedDraft, DRAFT_BODY_MAX, DRAFT_TITLE_MAX, DRAFTS_PER_RUN, Draft, DraftId,
+    DraftRef, DraftStatus, ItemId, NewDraft, RunId, Scope, UserId, WaitingDraft,
+};
+use crate::store::StepFence;
+use crate::store::error::Result;
+use crate::store::has_nul;
+
+#[cfg(feature = "test-support")]
+pub mod conformance;
+
+/// `item_draft` rows (MOD-112 M5 plan D1-D8).
+pub trait DraftStore: Send + Sync {
+    /// Writes a pending draft proposed by `new.step` (plan D5), numbered after every draft
+    /// before it and stamped by the store's clock. Checked in order: the step and `fence`, the
+    /// run's item, the kind's project, the title and body, then the run's cap.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::NotFound`](crate::store::StoreError::NotFound) (`run_step`) for an unknown
+    /// step; [`StoreError::Fenced`](crate::store::StoreError::Fenced) when the run does not carry
+    /// `fence`'s lease; [`StoreError::Constraint`](crate::store::StoreError::Constraint) with
+    /// [`draft_needs_an_item_run`], `item_kind_not_in_project`, [`draft_title_refusal`],
+    /// [`draft_body_refusal`] or [`draft_cap_reached`]; whatever the backend reports. A refusal
+    /// writes nothing.
+    fn propose_draft(
+        &self,
+        fence: StepFence,
+        new: NewDraft,
+    ) -> impl Future<Output = Result<Draft>> + Send;
+
+    /// The drafts of `run`, of every status, by number (plan D8). Only the run's own sessions
+    /// read it.
+    ///
+    /// # Errors
+    ///
+    /// Whatever the backend reports.
+    fn run_drafts(&self, run: RunId) -> impl Future<Output = Result<Vec<Draft>>> + Send;
+
+    /// One draft, for the accept form (plan D12); `None` for an unknown id.
+    ///
+    /// # Errors
+    ///
+    /// Whatever the backend reports.
+    fn draft(&self, id: DraftId) -> impl Future<Output = Result<Option<Draft>>> + Send;
+
+    /// The accepted draft that minted `item` (plan D10); `None` for an item no draft minted.
+    ///
+    /// # Errors
+    ///
+    /// Whatever the backend reports.
+    fn draft_of_item(&self, item: ItemId) -> impl Future<Output = Result<Option<Draft>>> + Send;
+
+    /// Every pending draft with a step whose proposing item's project is in `scope`, with its
+    /// slot and target (plan D11), in [`WaitingDraft::sort_canonical`]'s order.
+    ///
+    /// # Errors
+    ///
+    /// Whatever the backend reports.
+    fn pending_drafts(
+        &self,
+        scope: &Scope,
+    ) -> impl Future<Output = Result<Vec<WaitingDraft>>> + Send;
+
+    /// Accepts a pending draft in one write (plan D6): mints `accept.item` as `mint_item` does,
+    /// marks the draft `accepted` by `accept.item.created_by` with the item's id, and links
+    /// `item --origin--> the proposing item` as a person's link.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::NotFound`](crate::store::StoreError::NotFound) (`item_draft`) for an unknown
+    /// draft; [`StoreError::Constraint`](crate::store::StoreError::Constraint) with
+    /// [`draft_decided`] for a decided one, `item_kind_not_in_project` for a kind of another
+    /// project, or whatever `mint_item` refuses; whatever the backend reports. A refusal writes
+    /// nothing: no item, no key number, no link.
+    fn accept_draft(
+        &self,
+        accept: AcceptDraft,
+    ) -> impl Future<Output = Result<AcceptedDraft>> + Send;
+
+    /// Rejects a pending draft (plan D7): `rejected`, by `by`, now, with `reason` trimmed
+    /// (`None` when blank). The draft stays in its run's listing.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::NotFound`](crate::store::StoreError::NotFound) (`item_draft`) for an unknown
+    /// draft; [`StoreError::Constraint`](crate::store::StoreError::Constraint) with
+    /// [`draft_decided`] for a decided one, or for a reason holding a NUL; whatever the backend
+    /// reports.
+    fn reject_draft(
+        &self,
+        id: DraftId,
+        by: UserId,
+        reason: Option<String>,
+    ) -> impl Future<Output = Result<Draft>> + Send;
+}
+
+/// Plan D5: the proposing step's run has no item (a free-standing chat).
+#[must_use]
+pub fn draft_needs_an_item_run() -> String {
+    "a draft is proposed by a step of an item's run".to_owned()
+}
+
+/// Plan D5: the run already proposed [`DRAFTS_PER_RUN`] drafts, of any status.
+#[must_use]
+pub fn draft_cap_reached() -> String {
+    format!("this run has proposed {DRAFTS_PER_RUN} drafts, the most a run may")
+}
+
+/// Plan D6, D7: the draft was already accepted or rejected.
+#[must_use]
+pub fn draft_decided(draft: DraftRef, status: DraftStatus) -> String {
+    format!("{draft} is already {status}")
+}
+
+/// Plan D5: why a draft title may not be stored, judged on the trimmed text: blank, a NUL, or
+/// over [`DRAFT_TITLE_MAX`] bytes. `None` when it may.
+#[must_use]
+pub fn draft_title_refusal(title: &str) -> Option<String> {
+    let title = title.trim();
+    if title.is_empty() {
+        return Some("a draft needs a title".to_owned());
+    }
+    if title.contains('\0') {
+        return Some(has_nul("item_draft.title"));
+    }
+    (title.len() > DRAFT_TITLE_MAX).then(|| {
+        format!(
+            "a draft title is at most {DRAFT_TITLE_MAX} bytes, this one is {}",
+            title.len()
+        )
+    })
+}
+
+/// Plan D5: why a draft body may not be stored: a NUL, or over [`DRAFT_BODY_MAX`] bytes. `None`
+/// when it may; an empty body may.
+#[must_use]
+pub fn draft_body_refusal(body: &str) -> Option<String> {
+    if body.contains('\0') {
+        return Some(has_nul("item_draft.body"));
+    }
+    (body.len() > DRAFT_BODY_MAX).then(|| {
+        format!(
+            "a draft body is at most {DRAFT_BODY_MAX} bytes, this one is {}",
+            body.len()
+        )
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn draft_refusals_read_as_the_plan_words_them() {
+        assert_eq!(
+            draft_cap_reached(),
+            "this run has proposed 20 drafts, the most a run may"
+        );
+        let draft = DraftRef {
+            number: 7,
+            id: DraftId::new(),
+        };
+        assert_eq!(
+            draft_decided(draft, DraftStatus::Accepted),
+            "draft:7 is already accepted"
+        );
+        assert_eq!(draft_title_refusal("  a title  "), None);
+        assert!(draft_title_refusal(" \t ").is_some());
+        assert!(draft_title_refusal("a\0b").is_some());
+        assert_eq!(draft_title_refusal(&"x".repeat(DRAFT_TITLE_MAX)), None);
+        assert!(draft_title_refusal(&"x".repeat(DRAFT_TITLE_MAX + 1)).is_some());
+        assert_eq!(draft_body_refusal(""), None);
+        assert!(draft_body_refusal("a\0b").is_some());
+        assert!(draft_body_refusal(&"x".repeat(DRAFT_BODY_MAX + 1)).is_some());
+    }
+}
