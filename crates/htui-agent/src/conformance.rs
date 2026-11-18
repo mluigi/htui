@@ -929,6 +929,9 @@ impl<S: WriteStore> WriteStore for UsageSpy<'_, S> {
     async fn box_choices(&self, item: ItemId) -> StoreResult<htui_core::model::BoxChoices> {
         self.inner.box_choices(item).await
     }
+    async fn liveness(&self, item: ItemId) -> StoreResult<htui_core::model::LivenessRead> {
+        self.inner.liveness(item).await
+    }
     async fn set_agent_box_quota(
         &self,
         agent_id: AgentId,

@@ -600,6 +600,8 @@ pub const CASES: &[&str] = &[
     // MOD-43 M1: send a run to another box (P1, P2, P4)
     "box_target_binds_one_local_target_per_machine",
     "box_choices_list_machines_with_executor_age_and_missing_tags",
+    // MOD-43 M3: the liveness read (P4)
+    "liveness_reads_leases_stored_events_deadlines_and_windows",
 ];
 
 /// Runs one case by name against an already-loaded store.
@@ -1906,6 +1908,13 @@ async fn run_case_inline<S: WriteStore>(name: &str, store: &S) {
         "box_choices_list_machines_with_executor_age_and_missing_tags" => {
             boxed(
                 box_choices_list_machines_with_executor_age_and_missing_tags,
+                store,
+            )
+            .await;
+        }
+        "liveness_reads_leases_stored_events_deadlines_and_windows" => {
+            boxed(
+                liveness_reads_leases_stored_events_deadlines_and_windows,
                 store,
             )
             .await;
@@ -48392,6 +48401,200 @@ async fn box_choices_list_machines_with_executor_age_and_missing_tags<S: WriteSt
         store.box_choices(ItemId::new()).await,
         "item",
         "an unknown item",
+    );
+}
+
+/// MOD-43 M3 (P4): `liveness` reads an item's `queued` and `running` runs with their lease and the
+/// box each waits for or runs on, a running run's `running` steps with the newest stored event and
+/// the snapshot's phase deadline, and the two windows from their `app_setting` rows. Generic, so
+/// no box beats: this store's box reads `executor_seen_at: None`. A finished run is absent, and an
+/// unknown item answers no run, never `NotFound`.
+async fn liveness_reads_leases_stored_events_deadlines_and_windows<S: WriteStore>(store: &S) {
+    use crate::model::{LivenessWindows, RunEvidence, StepEvidence, WaitBox};
+
+    const CASE: &str = "liveness_reads_leases_stored_events_deadlines_and_windows";
+    let machine = fixture_box_row(store, CASE).await;
+    let item = minted(CASE, store, "is its agent still alive").await;
+    let read = async || store.liveness(item).await.expect(CASE);
+
+    let bare = read().await;
+    assert_eq!(bare.runs, Vec::new(), "{CASE}: no run yet");
+    assert_eq!(
+        bare.windows,
+        LivenessWindows::default(),
+        "{CASE}: unset windows are the defaults"
+    );
+
+    let mut snapshot = run_snapshot();
+    snapshot.phases = vec![crate::model::SnapshotPhase {
+        position: 0,
+        name: "implement".to_owned(),
+        fan_out: 1,
+        gate: Gate::Never,
+        gate_effective: Gate::Never,
+        gate_hard: false,
+        retry_limit: 0,
+        input_kinds: Vec::new(),
+        output_kind: "code".to_owned(),
+        isolation: Isolation::Worktree,
+        command_queue: CommandQueue::Off,
+        verify_command: None,
+        deadline_seconds: Some(600),
+        template: crate::model::SnapshotTemplate {
+            name: "implement".to_owned(),
+            version: 1,
+        },
+        token_budget: None,
+        candidates: Vec::new(),
+        judge: None,
+        persona: None,
+        role: crate::model::NodeRole::Step,
+        palette: false,
+        plan_scope: None,
+        divide: None,
+        mcp: Vec::new(),
+        commands: Vec::new(),
+        env: Vec::new(),
+    }];
+    let run = store
+        .create_run(NewRun {
+            graph_snapshot: snapshot,
+            ..new_run(ids::PROJECT_HTUI, item, Vec::new())
+        })
+        .await
+        .expect(CASE)
+        .id;
+    let waits_on = WaitBox {
+        box_id: ids::BOX,
+        hostname: machine.hostname.clone(),
+        executor: Executor::of(&machine.settings),
+        executor_seen_at: None,
+    };
+    let queued = read().await;
+    assert_eq!(
+        queued.runs,
+        vec![RunEvidence {
+            run,
+            kind: RunKind::Graph,
+            status: RunStatus::Queued,
+            lease_held: false,
+            lease_expires_at: None,
+            waits_on: waits_on.clone(),
+            steps: Vec::new(),
+        }],
+        "{CASE}: the queued run, waiting on this box, never seen (nothing beats in a case)"
+    );
+
+    // Claimed: `running`, its lease held and live by the store's clock. A step that is not
+    // `running` is not evidence.
+    let owner = Uuid::now_v7();
+    let at = seam_clock();
+    assert_eq!(
+        store
+            .claim_run(run, ids::BOX, owner, at, LEASE)
+            .await
+            .expect(CASE),
+        Claim::Admitted,
+        "{CASE}: the run is claimed"
+    );
+    store
+        .create_step(new_run_step(run, 1, 1, 0))
+        .await
+        .expect(CASE);
+    let step = running_step(CASE, store, run, (0, 1, 0), at).await;
+    let running = read().await;
+    let [evidence] = running.runs.as_slice() else {
+        panic!("{CASE}: one run, got {:?}", running.runs);
+    };
+    assert_eq!(
+        (evidence.run, evidence.status, evidence.lease_held),
+        (run, RunStatus::Running, true),
+        "{CASE}: the claimed run is running under a held lease"
+    );
+    let expires = evidence
+        .lease_expires_at
+        .unwrap_or_else(|| panic!("{CASE}: a claim stamps the lease's expiry"));
+    assert!(
+        expires > running.at,
+        "{CASE}: the lease is live at the read: {expires} <= {}",
+        running.at
+    );
+    assert_eq!(
+        evidence.waits_on, waits_on,
+        "{CASE}: it runs on the box that claimed it"
+    );
+    assert_eq!(
+        evidence.steps,
+        vec![StepEvidence {
+            step,
+            started_at: Some(at),
+            last_stored_at: None,
+            deadline_seconds: Some(600),
+            promoted: false,
+        }],
+        "{CASE}: the running step, its phase's deadline, nothing stored yet"
+    );
+
+    // One stored batch: the step's newest stored stamp, read no later than `at`.
+    let before = running.at;
+    assert_eq!(
+        store
+            .append_events(
+                StepFence::Lease(owner),
+                &[chat_event(step, 0), chat_event(step, 1)]
+            )
+            .await
+            .expect(CASE),
+        2,
+        "{CASE}: both rows land"
+    );
+    let stored = read().await;
+    let last = stored.runs[0].steps[0]
+        .last_stored_at
+        .unwrap_or_else(|| panic!("{CASE}: a stored batch stamps the step"));
+    assert!(
+        before <= last && last <= stored.at,
+        "{CASE}: the stamp is the store's clock between the reads: {before} <= {last} <= {}",
+        stored.at
+    );
+
+    // A window written through Settings > Queue is read; the other stays the default.
+    applied(
+        CASE,
+        store
+            .set_queue_setting(
+                QueueTarget::App,
+                QueueSetting::LivenessQuietSeconds,
+                json!(30),
+                QueueToken::Stamp(None),
+            )
+            .await
+            .expect(CASE),
+    );
+    assert_eq!(
+        read().await.windows,
+        LivenessWindows {
+            quiet: TimeDelta::seconds(30),
+            no_worker: LivenessWindows::default().no_worker,
+        },
+        "{CASE}: the quiet window is the stored one, the no-worker window the default"
+    );
+
+    // A finished run is not evidence.
+    store
+        .fail_run(run, "the agent is gone", seam_clock())
+        .await
+        .expect(CASE);
+    assert_eq!(
+        read().await.runs,
+        Vec::new(),
+        "{CASE}: a finished run is absent"
+    );
+
+    assert_eq!(
+        store.liveness(ItemId::new()).await.expect(CASE).runs,
+        Vec::new(),
+        "{CASE}: an unknown item answers no run, never NotFound"
     );
 }
 

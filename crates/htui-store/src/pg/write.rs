@@ -57,9 +57,10 @@ use htui_core::model::{
 };
 use htui_core::model::{ArtifactLinkId, DocumentId};
 use htui_core::model::{
-    AttachedBox, BoxChoice, BoxChoices, BoxKind, DEFAULT_TARGET_KEY, DefaultTarget, NewChildBox,
-    NewTarget, Target, TargetEdit, TargetId, TargetKind, TargetSource, box_target_names,
-    locator_refusal, target_name_refusal,
+    AttachedBox, BoxChoice, BoxChoices, BoxKind, DEFAULT_TARGET_KEY, DefaultTarget, LivenessRead,
+    LivenessWindows, NewChildBox, NewTarget, RunEvidence, StepEvidence, Target, TargetEdit,
+    TargetId, TargetKind, TargetSource, WaitBox, box_target_names, locator_refusal,
+    target_name_refusal,
 };
 use htui_core::model::{
     COLLECT_KEY, CollectConsent, CollectSettle, CollectState, NewRunCollect, PREPARE_KEY,
@@ -4790,6 +4791,109 @@ impl WriteStore for PgStore {
                     missing: row.missing,
                 })
                 .collect(),
+        })
+    }
+
+    /// MOD-43 M3 (P4): one repeatable-read snapshot, `box_choices`' shape. The item's `queued`
+    /// and `running` runs joined to the box each waits for or runs on; the `running` steps of its
+    /// `running` runs, each with the newest `stored_at` among its 64 highest `seq`s (the primary
+    /// key's index; 64 rows cover a held `edit_proposal` written after higher `seq`s) and the
+    /// first snapshot phase at its position's `deadline_seconds`, kept only when a whole number in
+    /// `u32` (a `CASE`, so a string, a fraction or `1e20` is `NULL`, never a cast error, and the
+    /// same reading as [`deadline_of`](htui_core::model::deadline_of)); then `clock_timestamp()`
+    /// and the two windows' rows, read last so `at` is not before any stamp the snapshot shows.
+    async fn liveness(&self, item: ItemId) -> Result<LivenessRead> {
+        let mut tx = begin_repeatable_read(&self.pool).await?;
+        let runs = sqlx::query!(
+            r#"
+            SELECT r.id AS "id: RunId", r.kind AS "kind: RunKind",
+                   r.status AS "status: RunStatus",
+                   r.lease_owner IS NOT NULL AS "lease_held!", r.lease_expires_at,
+                   w.id AS "box_id: BoxId", w.hostname, w.settings, w.executor_seen_at
+              FROM run r JOIN box w ON w.id = COALESCE(r.executing_box_id, r.target_box_id)
+             WHERE r.item_id = $1 AND r.status IN ('queued', 'running')
+             ORDER BY r.queued_at, r.id
+            "#,
+            item.as_uuid(),
+        )
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(map_sqlx)?;
+        let steps = sqlx::query!(
+            r#"
+            SELECT s.run_id AS "run_id: RunId", s.id AS "id: StepId", s.started_at,
+                   s.promoted_at IS NOT NULL AS "promoted!",
+                   (SELECT max(t.stored_at)
+                      FROM (SELECT e.stored_at FROM session_event e
+                             WHERE e.run_step_id = s.id
+                             ORDER BY e.seq DESC LIMIT 64) t) AS last_stored_at,
+                   (SELECT CASE WHEN jsonb_typeof(x.d) IS DISTINCT FROM 'number' THEN NULL
+                                WHEN x.d::numeric BETWEEN 0 AND 4294967295
+                                     AND x.d::numeric = trunc(x.d::numeric)
+                                THEN x.d::numeric::bigint
+                           END
+                      FROM (SELECT CASE WHEN jsonb_typeof(r.graph_snapshot -> 'phases') = 'array'
+                                        THEN jsonb_path_query_first(
+                                                 r.graph_snapshot,
+                                                 'strict $.phases[*] ? (@.position == $p)',
+                                                 jsonb_build_object('p', s.position),
+                                                 true) -> 'deadline_seconds'
+                                   END AS d) x) AS deadline_seconds
+              FROM run_step s JOIN run r ON r.id = s.run_id
+             WHERE r.item_id = $1 AND r.status = 'running' AND s.status = 'running'
+             ORDER BY s.run_id, s.position, s.attempt, s.fanout_index
+            "#,
+            item.as_uuid(),
+        )
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(map_sqlx)?;
+        let head = sqlx::query!(
+            r#"
+            SELECT clock_timestamp() AS "at!",
+                   (SELECT value FROM app_setting WHERE key = $1) AS quiet,
+                   (SELECT value FROM app_setting WHERE key = $2) AS no_worker
+            "#,
+            QueueSetting::LivenessQuietSeconds.as_str(),
+            QueueSetting::LivenessNoWorkerSeconds.as_str(),
+        )
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(map_sqlx)?;
+        tx.commit().await.map_err(map_sqlx)?;
+        let runs = runs
+            .into_iter()
+            .map(|row| RunEvidence {
+                run: row.id,
+                kind: row.kind,
+                status: row.status,
+                lease_held: row.lease_held,
+                lease_expires_at: row.lease_expires_at,
+                waits_on: WaitBox {
+                    box_id: row.box_id,
+                    hostname: row.hostname,
+                    executor: Executor::of(&row.settings),
+                    executor_seen_at: row.executor_seen_at,
+                },
+                steps: steps
+                    .iter()
+                    .filter(|step| step.run_id == row.id)
+                    .map(|step| StepEvidence {
+                        step: step.id,
+                        started_at: step.started_at,
+                        last_stored_at: step.last_stored_at,
+                        deadline_seconds: step
+                            .deadline_seconds
+                            .and_then(|seconds| u32::try_from(seconds).ok()),
+                        promoted: step.promoted,
+                    })
+                    .collect(),
+            })
+            .collect();
+        Ok(LivenessRead {
+            at: head.at,
+            windows: LivenessWindows::from_app(head.quiet.as_ref(), head.no_worker.as_ref()),
+            runs,
         })
     }
 

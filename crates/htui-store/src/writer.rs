@@ -663,6 +663,13 @@ impl WriteStore for Writer {
         }
     }
 
+    async fn liveness(&self, item: ItemId) -> Result<htui_core::model::LivenessRead> {
+        match self {
+            Self::Memory(store) => store.liveness(item).await,
+            Self::Online(pg) => pg.liveness(item).await,
+        }
+    }
+
     async fn start_chat_run(&self, chat: &ChatRunSpec) -> Result<()> {
         match self {
             Self::Memory(store) => store.start_chat_run(chat).await,

@@ -3441,6 +3441,24 @@ pub trait WriteStore: ReadStore {
     /// # Errors
     /// `NotFound { entity: "item" }` for an unknown item, and the backend's own failures.
     async fn box_choices(&self, item: ItemId) -> Result<crate::model::BoxChoices>;
+
+    /// The liveness evidence of `item`'s `queued` and `running` runs (MOD-43 M3, P4), one read:
+    /// each run in `(queued_at, id)` order with its lease (held, expiry) and the box it waits for
+    /// or runs on (`COALESCE(executing_box_id, target_box_id)`: hostname,
+    /// [`Executor::of`](crate::model::Executor::of) its settings, `executor_seen_at`); a
+    /// `running` run's `running` steps in `(position, attempt, fanout_index)` order, each with
+    /// `started_at`, the newest stored stamp among its 64 highest `seq`s, the snapshot's phase
+    /// deadline ([`deadline_of`](crate::model::deadline_of): anything but a whole number in
+    /// `u32` is `None`, never an error) and whether it was promoted; and the two
+    /// [`LivenessWindows`](crate::model::LivenessWindows) from their `app_setting` rows. `at` is
+    /// the database clock read after the rows (`MemStore`'s own), so no stamp the read shows is
+    /// later and no age reads this box's clock.
+    ///
+    /// A display read: an unknown item answers `runs: []`, never `NotFound`.
+    ///
+    /// # Errors
+    /// The backend's own failures.
+    async fn liveness(&self, item: ItemId) -> Result<crate::model::LivenessRead>;
 }
 
 /// The `run_step.status` a terminal [`RunStatus`] closes a chat step with, or `None` when the

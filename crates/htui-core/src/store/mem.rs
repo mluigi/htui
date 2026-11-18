@@ -64,8 +64,9 @@ use crate::model::{
     memory_subject_key, missing_tags_failure, moved_order, overlaps, prompt_summary, scope_of,
 };
 use crate::model::{
-    AttachedBox, BoxChoice, BoxChoices, BoxKind, NewChildBox, NewTarget, Target, TargetEdit,
-    TargetId, TargetKind, box_target_names, locator_refusal, target_name_refusal,
+    AttachedBox, BoxChoice, BoxChoices, BoxKind, LivenessRead, LivenessWindows, NewChildBox,
+    NewTarget, RunEvidence, StepEvidence, Target, TargetEdit, TargetId, TargetKind, WaitBox,
+    box_target_names, deadline_of, locator_refusal, target_name_refusal,
 };
 use crate::model::{
     BoundCommand, BoundEnvPreset, Command, CommandCandidate, CommandId, CommandPatch, EnvPreset,
@@ -309,10 +310,7 @@ struct State {
     /// `box.executor_seen_at` (MOD-43 M3 P3): the last beat by the process that is the box's
     /// executor, set by `MemStore::touch_box` (test-support). Memory never beats in production
     /// (`Backend::writable()` is `None`), so outside the tests every box reads "never seen".
-    #[cfg_attr(
-        not(any(test, feature = "test-support")),
-        expect(dead_code, reason = "read by WriteStore::liveness (MOD-43 M3 T3)")
-    )]
+    /// Read by [`WriteStore::liveness`].
     executor_seen: BTreeMap<BoxId, DateTime<Utc>>,
     /// `workspace`.
     workspaces: HashMap<WorkspaceId, Workspace>,
@@ -471,6 +469,10 @@ struct State {
     follow_up_windows: BTreeMap<StepId, FollowUpWindow>,
     /// `session_event`.
     events: Vec<SessionEvent>,
+    /// `session_event.stored_at` (MOD-43 M3 P4), the newest per step: this handle's clock when
+    /// [`State::append_events`] inserted at least one row of the step. A fixture's rows carry
+    /// none, as rows written before migration 0048 read `NULL`.
+    event_stored: BTreeMap<StepId, DateTime<Utc>>,
     /// `requirement_spec` (ANA-11 §4.4), keyed by its primary key, the project (MOD-38).
     requirement_specs: HashMap<ProjectId, RequirementSpec>,
     /// `requirement_area`.
@@ -654,6 +656,7 @@ impl MemStore {
             follow_up_payloads: BTreeMap::new(),
             follow_up_windows: BTreeMap::new(),
             events: data.events,
+            event_stored: BTreeMap::new(),
             requirement_specs: data
                 .requirement_specs
                 .into_iter()
@@ -2977,7 +2980,16 @@ impl State {
     /// in one statement: a batch naming a step that does not exist must write none of its rows.
     /// Existence first, then the fence (MOD-40 plan D1), lowest step first, both before the first
     /// insert.
-    fn append_events(&mut self, fence: StepFence, events: &[SessionEvent]) -> Result<usize> {
+    ///
+    /// MOD-43 M3 P4: each step the batch inserted at least one row of has its
+    /// [`event_stored`](State::event_stored) stamp moved to `now`, the column default Postgres
+    /// stamps each inserted row with; a row skipped as already stored moves nothing.
+    fn append_events(
+        &mut self,
+        fence: StepFence,
+        events: &[SessionEvent],
+        now: DateTime<Utc>,
+    ) -> Result<usize> {
         for event in events {
             if !self.steps.contains_key(&event.run_step_id) {
                 return Err(StoreError::Constraint(format!(
@@ -3006,6 +3018,7 @@ impl State {
                 continue;
             }
             self.events.push(event.clone());
+            self.event_stored.insert(event.run_step_id, now);
             inserted += 1;
         }
         Ok(inserted)
@@ -12827,6 +12840,77 @@ impl State {
             .collect();
         Ok(BoxChoices { at, boxes })
     }
+
+    /// [`WriteStore::liveness`] (MOD-43 M3, P4), Postgres's three statements over one lock: the
+    /// item's `queued` and `running` runs by `(queued_at, id)`, each joined to the box it waits
+    /// for or runs on (a run whose box is gone is left out, as the inner join leaves it), a
+    /// `running` run's `running` steps by `(position, attempt, fanout_index)` with their
+    /// [`event_stored`](State::event_stored) stamp and [`deadline_of`] their run's snapshot, then
+    /// the two windows. `at` is this handle's clock, read before the lock.
+    fn liveness(&self, item: ItemId, at: DateTime<Utc>) -> LivenessRead {
+        let stored =
+            |key: QueueSetting| self.app_settings.get(key.as_str()).map(|(value, _)| value);
+        let windows = LivenessWindows::from_app(
+            stored(QueueSetting::LivenessQuietSeconds),
+            stored(QueueSetting::LivenessNoWorkerSeconds),
+        );
+        let mut runs: Vec<&Run> = self
+            .runs
+            .values()
+            .filter(|run| {
+                run.item_id == Some(item)
+                    && matches!(run.status, RunStatus::Queued | RunStatus::Running)
+            })
+            .collect();
+        runs.sort_by_key(|run| (run.queued_at, run.id));
+        let runs = runs
+            .into_iter()
+            .filter_map(|run| {
+                let row = self
+                    .boxes
+                    .get(&run.executing_box_id.unwrap_or(run.target_box_id))?;
+                Some(RunEvidence {
+                    run: run.id,
+                    kind: run.kind,
+                    status: run.status,
+                    lease_held: self.lease_owners.contains_key(&run.id),
+                    lease_expires_at: run.lease_expires_at,
+                    waits_on: WaitBox {
+                        box_id: row.id,
+                        hostname: row.hostname.clone(),
+                        executor: Executor::of(&row.settings),
+                        executor_seen_at: self.executor_seen.get(&row.id).copied(),
+                    },
+                    steps: self.running_step_evidence(run),
+                })
+            })
+            .collect();
+        LivenessRead { at, windows, runs }
+    }
+
+    /// The `running` steps of `run` when it is `running` (none otherwise), by
+    /// `(position, attempt, fanout_index)`, as [`State::liveness`] reads them.
+    fn running_step_evidence(&self, run: &Run) -> Vec<StepEvidence> {
+        if run.status != RunStatus::Running {
+            return Vec::new();
+        }
+        let mut steps: Vec<&RunStep> = self
+            .steps
+            .values()
+            .filter(|step| step.run_id == run.id && step.status == StepStatus::Running)
+            .collect();
+        steps.sort_by_key(|step| (step.position, step.attempt, step.fanout_index));
+        steps
+            .into_iter()
+            .map(|step| StepEvidence {
+                step: step.id,
+                started_at: step.started_at,
+                last_stored_at: self.event_stored.get(&step.id).copied(),
+                deadline_seconds: deadline_of(run.graph_snapshot.as_ref(), step.position),
+                promoted: step.promoted_at.is_some(),
+            })
+            .collect()
+    }
 }
 
 impl ReadStore for MemStore {
@@ -13059,7 +13143,8 @@ impl WriteStore for MemStore {
     }
 
     async fn append_events(&self, fence: StepFence, events: &[SessionEvent]) -> Result<usize> {
-        self.write(|state| state.append_events(fence, events))
+        let now = self.now();
+        self.write(|state| state.append_events(fence, events, now))
     }
 
     async fn set_step_usage(
@@ -14485,6 +14570,11 @@ impl WriteStore for MemStore {
         let at = self.now();
         self.read(|state| state.box_choices(user, item, at))
     }
+
+    async fn liveness(&self, item: ItemId) -> Result<LivenessRead> {
+        let at = self.now();
+        Ok(self.read(|state| state.liveness(item, at)))
+    }
 }
 
 /// MOD-159 M1 plan D3: `indexer_lease` in memory, `PgStore`'s rules. Expiry is judged, and
@@ -15413,6 +15503,210 @@ mod tests {
             store.read(|state| state.executor_seen.is_empty()),
             "an unknown box stamps nothing (the last case left no stamp)"
         );
+    }
+
+    /// One `assistant_text` row of `step` at `seq` (MOD-43 M3).
+    fn text_row(step: StepId, seq: i32) -> crate::model::SessionEvent {
+        crate::model::SessionEvent {
+            run_step_id: step,
+            seq,
+            turn: 0,
+            kind: crate::model::EventKind::AssistantText,
+            role: crate::model::EventRole::Agent,
+            tool_call_id: None,
+            payload: json!({ "text": format!("row {seq}") }),
+            raw: None,
+            at: Utc::now().trunc_subsecs(TIMESTAMPTZ_DIGITS),
+        }
+    }
+
+    /// MOD-43 M3 P4: `event_stored` is Postgres's `session_event.stored_at`, stamped with this
+    /// handle's clock for each step a batch inserted at least one row of. A full replay leaves the
+    /// stamp; a batch that replays one step's rows and inserts another's moves only the other.
+    #[tokio::test]
+    async fn event_stored_moves_only_for_a_step_a_batch_inserted_a_row_of() {
+        let at = Utc::now().trunc_subsecs(6) + TimeDelta::days(1);
+        let clock = Arc::new(TestClock::at(at));
+        let store = MemStore::demo().with_clock(clock.clone());
+        let run = store
+            .create_run(graph_run(ids::HTUI_ANA_2, ids::PROJECT_HTUI, Vec::new()))
+            .await
+            .expect("the run is created")
+            .id;
+        let mut steps = Vec::new();
+        for position in [0, 1] {
+            steps.push(
+                store
+                    .create_step(new_step(run, position, 1, 0))
+                    .await
+                    .expect("the step is created")
+                    .id,
+            );
+        }
+        let [first, second] = steps[..] else {
+            unreachable!("two steps")
+        };
+        let stamp = |step: StepId| store.read(|state| state.event_stored.get(&step).copied());
+
+        let append = async |rows: &[crate::model::SessionEvent]| {
+            store
+                .append_events(StepFence::Unleased, rows)
+                .await
+                .expect("the batch lands")
+        };
+        assert_eq!(append(&[text_row(first, 0), text_row(first, 1)]).await, 2);
+        assert_eq!(stamp(first), Some(at), "a batch stamps its step");
+        assert_eq!(stamp(second), None, "a step with no row has no stamp");
+
+        clock.advance(TimeDelta::minutes(1));
+        assert_eq!(append(&[text_row(first, 0), text_row(first, 1)]).await, 0);
+        assert_eq!(
+            stamp(first),
+            Some(at),
+            "a full replay inserted nothing: no move"
+        );
+
+        assert_eq!(append(&[text_row(first, 1), text_row(second, 0)]).await, 1);
+        assert_eq!(
+            (stamp(first), stamp(second)),
+            (Some(at), Some(at + TimeDelta::minutes(1))),
+            "only the step the batch inserted a row of moves"
+        );
+
+        clock.advance(TimeDelta::minutes(1));
+        assert_eq!(append(&[text_row(first, 1), text_row(first, 2)]).await, 1);
+        assert_eq!(
+            stamp(first),
+            Some(at + TimeDelta::minutes(2)),
+            "one new row is enough"
+        );
+    }
+
+    /// MOD-43 M3 P3, P4: `liveness` shows the stamp `MemStore::touch_box` wrote for the box a
+    /// queued run waits on, at this handle's clock; before the beat it reads "never seen".
+    #[tokio::test]
+    async fn liveness_shows_the_executor_stamp_touch_box_wrote() {
+        use crate::model::Executor;
+
+        let at = Utc::now().trunc_subsecs(6) + TimeDelta::days(1);
+        let clock = Arc::new(TestClock::at(at));
+        let store = MemStore::demo().with_clock(clock.clone());
+        store.write(|state| {
+            state
+                .boxes
+                .get_mut(&ids::BOX)
+                .expect("the demo box")
+                .settings = json!({});
+        });
+        let run = store
+            .create_run(graph_run(ids::HTUI_ANA_2, ids::PROJECT_HTUI, Vec::new()))
+            .await
+            .expect("the run is created")
+            .id;
+        let read = store.liveness(ids::HTUI_ANA_2).await.expect("the read");
+        assert_eq!(read.at, at, "`at` is this handle's clock");
+        assert_eq!(
+            read.runs.iter().map(|run| run.run).collect::<Vec<_>>(),
+            vec![run],
+            "the queued run"
+        );
+        assert_eq!(read.runs[0].waits_on.box_id, ids::BOX);
+        assert_eq!(read.runs[0].waits_on.executor, Executor::Tui);
+        assert_eq!(
+            read.runs[0].waits_on.executor_seen_at, None,
+            "never beaten: never seen"
+        );
+
+        clock.advance(TimeDelta::seconds(20));
+        assert!(store.touch_box(ids::BOX, &Executor::Tui), "the box beats");
+        clock.advance(TimeDelta::seconds(5));
+        let read = store.liveness(ids::HTUI_ANA_2).await.expect("the read");
+        assert_eq!(
+            (read.at, read.runs[0].waits_on.executor_seen_at),
+            (
+                at + TimeDelta::seconds(25),
+                Some(at + TimeDelta::seconds(20))
+            ),
+            "the read shows the beat's stamp, as of its own clock"
+        );
+    }
+
+    /// MOD-43 M3 P4, P-FC 2: a running step's deadline is the snapshot phase's whole number in
+    /// `u32`; `1e20`, `1.5`, `-1` and a `phases` that is not an array read no deadline, never an
+    /// error and never rounded.
+    #[tokio::test]
+    async fn liveness_reads_only_a_whole_u32_deadline() {
+        let store = MemStore::demo();
+        let run = store
+            .create_run(graph_run(ids::HTUI_ANA_2, ids::PROJECT_HTUI, Vec::new()))
+            .await
+            .expect("the run is created")
+            .id;
+        assert_eq!(
+            store
+                .claim_run(
+                    run,
+                    ids::BOX,
+                    Uuid::now_v7(),
+                    Utc::now(),
+                    TimeDelta::minutes(5)
+                )
+                .await
+                .expect("the claim"),
+            Claim::Admitted
+        );
+        let step = store
+            .create_step(new_step(run, 2, 1, 0))
+            .await
+            .expect("the step is created")
+            .id;
+        assert!(
+            store
+                .transition_step(step, StepStatus::Pending, StepStatus::Running, Utc::now())
+                .await
+                .expect("the move"),
+            "pending -> running"
+        );
+        let cases = [
+            (
+                json!([{ "position": 2, "deadline_seconds": 600 }]),
+                Some(600),
+            ),
+            (
+                json!([{ "position": 2, "deadline_seconds": 600.0 }]),
+                Some(600),
+            ),
+            (
+                json!([{ "position": 2, "deadline_seconds": 4_294_967_295_u64 }]),
+                Some(u32::MAX),
+            ),
+            (json!([{ "position": 1, "deadline_seconds": 600 }]), None),
+            (json!([{ "position": 2, "deadline_seconds": 1e20 }]), None),
+            (json!([{ "position": 2, "deadline_seconds": 1.5 }]), None),
+            (json!([{ "position": 2, "deadline_seconds": -1 }]), None),
+            (json!([{ "position": 2, "deadline_seconds": "600" }]), None),
+            (json!("oops"), None),
+            (json!({ "position": 2, "deadline_seconds": 600 }), None),
+            (json!([[{ "position": 2, "deadline_seconds": 600 }]]), None),
+            (
+                json!([{ "position": 2, "deadline_seconds": 1.5 },
+                       { "position": 2, "deadline_seconds": 600 }]),
+                None,
+            ),
+        ];
+        for (phases, deadline) in cases {
+            assert!(store.set_run_snapshot(run, json!({ "phases": phases })));
+            let read = store.liveness(ids::HTUI_ANA_2).await.expect("the read");
+            assert_eq!(
+                read.runs[0]
+                    .steps
+                    .iter()
+                    .map(|step| (step.step, step.deadline_seconds))
+                    .collect::<Vec<_>>(),
+                vec![(step, deadline)],
+                "phases {phases}"
+            );
+        }
     }
 
     /// MOD-43 M2 P3: a `pending` step with no rows answers its status and no rows, and rows
