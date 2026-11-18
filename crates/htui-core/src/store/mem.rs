@@ -307,10 +307,10 @@ struct State {
     /// The box this process runs on (`box.toml`), for the top bar.
     this_box: Option<BoxId>,
     /// `box.executor_seen_at` (MOD-43 M3 P3): the last beat by the process that is the box's
-    /// executor, set by [`MemStore::touch_box`]. Memory never beats in production
+    /// executor, set by `MemStore::touch_box` (test-support). Memory never beats in production
     /// (`Backend::writable()` is `None`), so outside the tests every box reads "never seen".
     #[cfg_attr(
-        not(test),
+        not(any(test, feature = "test-support")),
         expect(dead_code, reason = "read by WriteStore::liveness (MOD-43 M3 T3)")
     )]
     executor_seen: BTreeMap<BoxId, DateTime<Utc>>,
