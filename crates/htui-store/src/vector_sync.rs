@@ -364,6 +364,8 @@ impl Held {
                 Owner::Item(id) => held.items.entry(id).or_default().push(point),
                 Owner::Requirement(id) => held.requirements.entry(id).or_default().push(point),
                 Owner::Document(id) => held.documents.entry(id).or_default().push(point),
+                // Grouped by T3 (MOD-112 M3 D10).
+                Owner::Note(_) | Owner::Step(_) => {}
             }
         }
         Ok(held)
