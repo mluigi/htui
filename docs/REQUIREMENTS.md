@@ -361,13 +361,14 @@ conflict. Their verdicts survive only where restated here.
   `reserves` or `verifies` (a test or review item that verifies the requirement). Each citation
   records the requirement version it was made against, and a newer version marks it suspect until
   re-confirmed. Close-out's checklist lists the item's suspect citations; re-confirming one is a
-  person's act, which a coordinator may propose (R-TUI-9). A workspace requirement can be split into project requirements, each refining it, and
-  its coverage derives from theirs: covered when all are, in progress when any is, open otherwise. An
-  agent may propose further splits, as drafts a person accepts. An agent proposes a citation through
-  `requirement_cite` (R-MCP-2), as a draft a person accepts; amending or withdrawing a requirement is
-  a requirement draft (R-ENT-14). Amended 2026-10-15 (`verifies`), 2026-10-17 (UI review,
-  `docs/ui-redesign-findings-2026-10-15.md`) (splits), 2026-10-18 (ANA-36) (`requirement_cite`)
-  and 2026-11-18 (ANA-34 §10.6, applied by MOD-135) (the close-out checklist).
+  person's act, which a coordinator may propose (R-TUI-9). A workspace requirement can be split into
+  project requirements, each refining it, and its coverage derives from theirs: covered when all
+  are, in progress when any is, open otherwise. An agent may propose further splits, as drafts a
+  person accepts. An agent proposes a citation through `requirement_cite` (R-MCP-2), as a draft a
+  person accepts; amending or withdrawing a requirement is a requirement draft (R-ENT-14). Amended
+  2026-10-15 (`verifies`), 2026-10-17 (UI review, `docs/ui-redesign-findings-2026-10-15.md`)
+  (splits), 2026-10-18 (ANA-36) (`requirement_cite`) and 2026-11-18 (ANA-34 §10.6, applied by
+  MOD-135) (the close-out checklist).
 - **R-ENT-16 (must).** Workspace-owned items: a workspace has its own key space and kinds, and owns
   items, documents and requirements that span its member projects, linked to their items by UUID.
   A workspace item has no repos: it plans, decides and splits, and code work goes to child items in
