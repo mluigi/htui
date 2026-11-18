@@ -87,6 +87,8 @@ Code CLI may add keys to its call: an extra key there is ignored.
 | `command_cancel` | `command_run_id` | `{"command_run_id", "status", "exit_code"}` |
 | `command_output_read` | `command_run_id` (optional, default the run's latest), one of `tail_lines` (default 200), `from_line` with `to_line`, or `pattern` with `context` (0 to 20, default 2); `max_bytes` (1 to 65536, default 16384) | `{"command_run_id", "status", "exit_code", "total_lines", "log_truncated", "text", "first_line", "last_line", "capped"}` |
 | `permission_prompt` | `tool_name`, `input`, `tool_use_id` (the Claude Code CLI's contract) | `{"behavior": "allow", "updatedInput": …}` or `{"behavior": "deny", "message": …}` |
+| `item_query` | `text` (optional), `statuses` (optional: `open`, `blocked`, `closed`), `project` (optional, a slug of the workspace: `api`, `@shop`), `limit` (optional, 1 to 50, default 20), `cursor` (optional) | `{"items": [{"key", "title", "state", "project"}…], "total", "next_cursor"}`; `next_cursor` only when more items follow |
+| `item_read` | `key` (optional; the session's item when omitted), `cursor` (optional) | the item, its links, documents, notes and runs ([below](#reads-across-the-workspace)) |
 
 **`box_profile`** describes the box the session runs on. When the project's `box_hostname` switch
 is off, the JSON has no `hostname` key and the text starts at `os:`, exactly like the prompt's
@@ -152,6 +154,9 @@ answers no hits, and the search creates nothing in Qdrant.
 **`permission_prompt`**: see [below](#permission-prompts-for-claude-cli). Claude Code hides this
 tool from the model; only the CLI calls it.
 
+**`item_query`** and **`item_read`** read the items of the session's workspace, not only its
+project: see [Reads across the workspace](#reads-across-the-workspace).
+
 ## Which session gets which tools
 
 A tool a session is not offered is absent from its `tools/list`, and calling it anyway is a
@@ -165,6 +170,7 @@ JSON-RPC error (`-32602`, `unknown tool: <name>`).
 | `search_concepts` | a Qdrant URL is configured (below) |
 | `command_run`, `command_output_read`, `command_start`, `command_wait`, `command_cancel` | the step's command queue is exposed ([below](#when-command_run-is-offered)) |
 | `permission_prompt` | the agent uses the CLI transport (`claude-cli`) |
+| `item_query`, `item_read` | always |
 
 What that gives each kind of session:
 
@@ -172,8 +178,8 @@ What that gives each kind of session:
   `document_write` when its phase names an output kind, and `command_run` when the phase exposes
   the queue. A fan-out judge call writes its verdict document with `document_write` and never gets
   `command_run`.
-- **A fresh chat** has no item: `box_profile` and `search_concepts`, plus `permission_prompt` for
-  `claude-cli`.
+- **A fresh chat** has no item: `box_profile`, `search_concepts`, `item_query` and `item_read`,
+  plus `permission_prompt` for `claude-cli`.
 - **A promoted step's chat** has the step's item, so it also gets `note_add`, `item_status` and
   `item_link`, and `document_write` when the phase's output kind can be read from the run's
   snapshot (a snapshot that does not decode withholds that one tool, never the chat). A chat never
@@ -212,8 +218,10 @@ every call answers `knowledge search unavailable: <cause>`. See
   tails. A text that matches one of htui's credential rules (an API key's prefix, for example) is
   refused as `refused: the text matched credential rule <rule>; nothing was written`; an output
   tail is [withheld](#what-a-call-does) instead. The answer names the rule, never the
-  text. What a tool reads back from htui (`box_profile`'s profile, `search_concepts`' snippets) is
-  returned as stored, unscrubbed.
+  text. `item_query` and `item_read` answers are scrubbed too, every key, title and text in them:
+  a text a credential rule matches is withheld as `[withheld: it matched credential rule <rule>]`
+  and the rest of the answer stands ([below](#reads-across-the-workspace)). `box_profile`'s
+  profile and `search_concepts`' snippets are still returned as stored, unscrubbed.
 - **A token outlives nothing.** It is registered for exactly the session's life and never logged.
   When the session ends (the agent exits, the step settles, the chat ends, htui quits), the token
   is unregistered, and a call on a connection still open answers `session ended`, whether it
@@ -230,6 +238,48 @@ every call answers `knowledge search unavailable: <cause>`. See
   SYSTEM and Administrators. This path is compiled but not yet exercised on Windows (MOD-16). htui
   removes the file and its directory when the session ends. An ACP agent receives the token over its
   stdin instead.
+
+### Reads across the workspace
+
+`item_query` and `item_read` read wider than the tools that write. Their reach is the session's
+project, then its workspace: an engine step reads the workspace its run recorded, and a run that
+recorded none, like every chat, reads every workspace that holds its project. A workspace brings
+its own items (its `@slug` scope row) and its member projects, in their order. The reach is read
+again at each call, so a project that joins or leaves a workspace counts from the next call. The
+writes keep theirs: `note_add`, `item_status` and `document_write` write on the run's item only,
+and `item_link` keeps the reach [above](#the-tools).
+
+- **Keys** read as `item_link`'s do: `FEAT-12` in the session's project, `api:FEAT-12` in project
+  `api`, `@shop:WS-1` for workspace `shop`'s own item. An answer names an item bare in the
+  session's project and qualified elsewhere. A key no item has and a key outside the reach answer
+  the same, `out of scope: <key> is not an item of this workspace`, so a read never tells which
+  keys exist elsewhere; a `project` outside the reach answers
+  `out of scope: project <slug> is not in this workspace`.
+- **`item_query`** lists in the reach's order (project by project, then by prefix and number),
+  20 items a page by default and at most 50. `text` is matched literally, ignoring case, in an
+  item's key, title and body (`%` and `_` are plain characters); it needs no Qdrant, so it works
+  where `search_concepts` is not offered. A title is cut to one line. `next_cursor` fetches the
+  next page; a cursor this tool did not hand out answers `invalid arguments: unknown cursor`.
+- **`item_read`** answers the item's `key`, `project`, `title`, `status`, `state`, `resolution`
+  and `body` (cut at 12 KiB, with `body_truncated: true`); its live `links` both ways
+  (`direction` `out` or `in`, `kind`, and the other end's `key`, `title` and `state`) and its
+  `document_links`; its `documents`, one entry per kind with the latest version, title, version
+  count and author, without the bodies; its `notes`, newest first, at most 10 and 16 KiB of
+  bodies a page (a longer first note is cut, `truncated: true`); and its `runs`,
+  newest first, three a page, each with its steps, their outcomes and their commits (a failure or
+  gate note is cut at 1 KiB). A whole answer stays under 48 KiB. `notes_next` and `runs_next`
+  come only when more follow; passed back as `cursor`, they answer just `key` and the next page.
+- **A link whose other end is outside the reach** is not opened: it carries `stub`, the same
+  one line the prompt shows for such an item, `- <key> - <title> (<state>)`.
+- **Authors**: a note or document written by hand reads `{"by": "person"}`; one an agent's step
+  wrote reads `{"by": "agent", "phase", "attempt", "agent"}` when that step belongs to one of the
+  item's runs, else `{"by": "agent"}`. No person's name is given.
+- **Scrubbed, withheld, not refused.** A credential the scrubber knows is masked. A text it
+  cannot mask (an old note holding an API key) is replaced by
+  `[withheld: it matched credential rule <rule>]`, and the read still answers. Only an answer that
+  is wholly such a text is refused, as `refused: the read matched credential rule <rule>`.
+- Both reads are offered to every session and, like the other tools that run nothing, are
+  pre-approved: under the default `ask` they never prompt.
 
 ## The output instruction in the prompt
 
