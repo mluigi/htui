@@ -44,6 +44,18 @@
 //! newest follow-up takes one line (queued, sent) or up to three (refused: the label and its
 //! reason), from column 2 (MOD-70 D14, blueprint B-7).
 //!
+//! MOD-43 M3: the `RelayView` reply also carries the item's liveness evidence, and each running
+//! step, and each run that has a word of its own, takes a two-line label: the mark and an age,
+//! then the detail. A step reads `◉ working` (an event stored within the quiet window), `◎ quiet`
+//! (alive by its lease but nothing stored lately, or nothing yet), `⚠ waiting on you` (its open
+//! requests and the oldest's tool), `⧗ overdue` (past its phase's deadline, measured from the
+//! walk's own start stamp), or `? unknown` (the lease lapsed, was given back or was never held;
+//! dim when the pane is offline). A queued run reads `◌ queued` while its box's executor checks
+//! in and `⊗ no worker` when it has not within the no-worker window, never has, or is an executor
+//! this build does not know; a running run between steps whose lease is gone reads `? unknown`.
+//! Every age is as of the last read, on the store's clock: it moves when the next reply comes
+//! back (every poll of a live item and every hint), never on a redraw.
+//!
 //! MOD-28: `v` draws the run under the cursor as a flow (`execution_graph.rs`). The flow's selected
 //! node *is* the cursor, so every key above acts the same in both views (ANA-12 invariant 2).
 //! `PageUp`/`PageDown` do nothing there.
@@ -75,6 +87,7 @@ use htui_core::model::{
     RunStatus, RunStepSummary, RunSummary, STAGE_KEYS, StepId, StepOpening, StepPermission,
     StepStatus, TargetSource, ToolCallCount, UsageTotals, missing_tags_in,
 };
+use htui_core::model::{Since, Why};
 use htui_core::seed::LOCAL_TARGET_ID;
 use htui_orch::closeout::Preview;
 use htui_orch::land::short_hash;
@@ -89,7 +102,7 @@ use ratatui::widgets::{Paragraph, Wrap};
 use serde_json::Value;
 
 use self::execution_graph::{ExecutionGraph, by_step, drawable};
-use self::run_on::{Picker, RunOnStage};
+use self::run_on::{Picker, RunOnStage, seen_ago};
 use crate::app::{Action, Ctx, Handled};
 use crate::keys::{Act, Hint, HintSpec, Keys, Stack, views};
 use crate::run_worker::{Enabled, FrameKind, ItemActions, ORCH_NAMES, OrchReply, OrchRequest};
@@ -331,6 +344,10 @@ const DURATION_WIDTH: usize = 5;
 const INDENT: usize = 4;
 /// See [`INDENT`].
 const GATE_WIDTH: usize = 10;
+
+/// MOD-43 M3 P-FC 1: where a liveness label's second line, its detail, starts: two cells in from
+/// its first line at [`INDENT`].
+const DETAIL_INDENT: usize = INDENT + 2;
 
 /// The widest a place column grows ([`place_width`]): the whole of line 2 but the gate, so any
 /// place a real run has (`try 12 · candidate 3` is 20 cells) reads whole; the tail then wraps
@@ -1965,6 +1982,139 @@ fn note_line(step: &RunStepSummary, theme: &Theme) -> Option<Line<'static>> {
     ]))
 }
 
+/// MOD-43 M3 P-FC 1: what an *unknown* says offline, under `? unknown · offline`.
+const OFFLINE_DETAIL: &str = "the database is offline";
+
+/// MOD-43 M3 P8, P-FC 1: a liveness label's two lines. Line 1 at [`INDENT`] is the mark and the
+/// age, `⊗ no worker · 6 min`, in the mark's tone; line 2 at [`DETAIL_INDENT`] is the detail,
+/// dim, cut to the pane with `…`.
+fn liveness_lines(
+    mark: Mark,
+    age: Option<String>,
+    detail: &str,
+    theme: &Theme,
+) -> [Line<'static>; 2] {
+    let head = match age {
+        Some(age) => format!("{} \u{b7} {age}", mark_text(mark)),
+        None => mark_text(mark),
+    };
+    [
+        Line::from(vec![
+            Span::raw(blank(INDENT)),
+            Span::styled(
+                cells::fit(&head, PANE - INDENT),
+                label::tone_style(mark.tone, theme),
+            ),
+        ]),
+        Line::from(vec![
+            Span::raw(blank(DETAIL_INDENT)),
+            Span::styled(cells::fit(detail, PANE - DETAIL_INDENT), theme.dim),
+        ]),
+    ]
+}
+
+/// The age and the detail of an *unknown* (P6 rule 1, P7).
+fn why_parts(why: &Why) -> (Option<String>, String) {
+    match why {
+        Why::GivenBack { ago } => (
+            Some(seen_ago(*ago)),
+            format!("lease given back {} ago", seen_ago(*ago)),
+        ),
+        Why::Lapsed { ago } => (
+            Some(seen_ago(*ago)),
+            format!("lease lapsed {} ago", seen_ago(*ago)),
+        ),
+        Why::NoLease => (None, "no lease held".to_owned()),
+        Why::Offline => (Some("offline".to_owned()), OFFLINE_DETAIL.to_owned()),
+    }
+}
+
+/// MOD-43 M3 P8: a running step's label lines (`◉ working · 12 s` over `last event 12 s ago`).
+fn step_liveness_lines(live: &Liveness, theme: &Theme) -> [Line<'static>; 2] {
+    let (age, detail) = match live {
+        Liveness::Working { ago } | Liveness::Quiet(Since::LastEvent { ago }) => (
+            Some(seen_ago(*ago)),
+            format!("last event {} ago", seen_ago(*ago)),
+        ),
+        Liveness::Quiet(Since::Started { ago }) => (
+            Some(seen_ago(*ago)),
+            format!("no event in {}", seen_ago(*ago)),
+        ),
+        Liveness::Quiet(Since::Nothing) => (None, "no event yet".to_owned()),
+        Liveness::WaitingOnYou { count, tool, ago } => {
+            let requests = plural(*count, "request", "requests");
+            (
+                Some(seen_ago(*ago)),
+                match tool {
+                    Some(tool) => format!("{requests} \u{b7} {tool}"),
+                    None => requests,
+                },
+            )
+        }
+        Liveness::Overdue { past, deadline } => (
+            Some(seen_ago(*past)),
+            format!(
+                "past its {} deadline",
+                seen_ago(chrono::TimeDelta::seconds(i64::from(*deadline)))
+            ),
+        ),
+        Liveness::Unknown(why) => why_parts(why),
+    };
+    liveness_lines(label::liveness(live), age, &detail, theme)
+}
+
+/// MOD-43 M3 P8: a run's own label lines (`⊗ no worker · 6 min` over `worker on build-1 not
+/// seen`). The age is line 1's; an executor this build does not know reads `` unknown `cron` on
+/// build-1 ``.
+fn run_liveness_lines(live: &RunLiveness, theme: &Theme) -> [Line<'static>; 2] {
+    let (age, detail) = match live {
+        RunLiveness::Waiting {
+            host,
+            executor,
+            ago,
+        } => (
+            Some(seen_ago(*ago)),
+            on_host(
+                executor.as_str(),
+                host,
+                &format!("seen {} ago", seen_ago(*ago)),
+            ),
+        ),
+        RunLiveness::NoWorker {
+            host,
+            executor,
+            ago: Some(ago),
+        } => (
+            Some(seen_ago(*ago)),
+            on_host(executor.as_str(), host, "not seen"),
+        ),
+        RunLiveness::NoWorker {
+            host,
+            executor,
+            ago: None,
+        } => (None, on_host(executor.as_str(), host, "never seen")),
+        RunLiveness::UnknownExecutor { host, executor } => {
+            (None, on_host(&format!("unknown `{executor}`"), host, ""))
+        }
+        RunLiveness::Unknown(why) => why_parts(why),
+        RunLiveness::Offline => why_parts(&Why::Offline),
+    };
+    liveness_lines(label::run_liveness(live), age, &detail, theme)
+}
+
+/// `<who> on <host> <what>` (no `what`: `<who> on <host>`), the host cut first (P8) so `who`
+/// and `what` stay whole in a detail line's cells; [`liveness_lines`] then fits the whole.
+fn on_host(who: &str, host: &str, what: &str) -> String {
+    let tail = if what.is_empty() {
+        String::new()
+    } else {
+        format!(" {what}")
+    };
+    let rest = cell_width(who) + cell_width(" on ") + cell_width(&tail);
+    let room = (PANE - DETAIL_INDENT).saturating_sub(rest).max(1);
+    format!("{who} on {}{tail}", cells::clip(host, room))
+}
+
 /// MOD-132 M3 P10: the line under a parked collect step ([`collect_next`]), at the indent and
 /// wrapped to the pane, so [`COLLECT_UNBOUND`] is whole on two; none for any other step.
 fn collect_key_lines(step: &RunStepSummary, keys: &Keys, theme: &Theme) -> Vec<Line<'static>> {
@@ -2727,7 +2877,14 @@ impl RunsTab {
         if self.waiting.contains(&run.id) {
             lines.push(Line::styled(cells::fit(WAITING_LINE, PANE), theme.warning));
         }
+        // MOD-43 M3 P10: the run's label after its header, the cursor step's first of its lines.
+        if let Some(live) = self.labels.runs.get(&run.id) {
+            lines.extend(run_liveness_lines(live, theme));
+        }
         if let Some((_, step)) = self.entry_step() {
+            if let Some(live) = self.labels.steps.get(&step.id) {
+                lines.extend(step_liveness_lines(live, theme));
+            }
             lines.extend(note_line(step, theme));
             lines.extend(collect_key_lines(step, keys, theme));
             lines.extend(opening_lines(step, theme));
@@ -2767,6 +2924,10 @@ impl RunsTab {
             if self.waiting.contains(&run.id) {
                 header.push(Line::styled(cells::fit(WAITING_LINE, PANE), theme.warning));
             }
+            // MOD-43 M3 P10: the run's own label closes its header.
+            if let Some(live) = self.labels.runs.get(&run.id) {
+                header.extend(run_liveness_lines(live, theme));
+            }
             if cursor == Some(Entry::Run { run: at }) {
                 // A run with no step is its own entry (D198); the run grid has no cursor column,
                 // so its kind cell is the selection band instead (MOD-115 M4 E9: legible
@@ -2791,6 +2952,10 @@ impl RunsTab {
                     theme,
                 ));
                 lines.extend(tail_line(step, places, theme));
+                // MOD-43 M3 P10: with the step's own rows, before the requests it summarises.
+                if let Some(live) = self.labels.steps.get(&step.id) {
+                    lines.extend(step_liveness_lines(live, theme));
+                }
                 lines.extend(note_line(step, theme));
                 // MOD-132 M3 P10: a parked collect names the key that answers it.
                 lines.extend(collect_key_lines(step, keys, theme));
@@ -2923,6 +3088,7 @@ mod tests {
         FOLLOW_UP_SESSION_ENDED, GateOutcome, PermissionStatus, ProjectRef, RelaySessionId,
         RunCommandId, Scope, executor_scrub_refusal,
     };
+    use htui_core::model::{LivenessRead, LivenessWindows, RunEvidence, StepEvidence, WaitBox};
     use htui_core::seed::LOCAL_TARGET_NAME;
     use htui_core::store::{MemStore, ReadStore};
     use htui_orch::Rest;
@@ -9727,5 +9893,622 @@ mod tests {
         );
         assert!(asks_for_choices(&shell.emit.take()));
         assert!(pane.captures_input());
+    }
+
+    // -- MOD-43 M3 P10: the liveness lines -------------------------------------------------------
+
+    /// The liveness read's clock: every age below is measured from it.
+    fn live_at() -> chrono::DateTime<chrono::Utc> {
+        demo_at(3, 12)
+    }
+
+    fn secs(n: i64) -> TimeDelta {
+        TimeDelta::seconds(n)
+    }
+
+    /// A copy of `FEAT-1`'s walk under a fresh id with `status`: a running one keeps one step,
+    /// running under a fresh id; a queued one has none.
+    async fn live_run(status: RunStatus) -> RunSummary {
+        let mut run = feat_1_runs().await.remove(0);
+        run.id = RunId::new();
+        run.status = status;
+        run.finished_at = None;
+        run.failure = None;
+        run.steps.truncate(1);
+        if status == RunStatus::Queued {
+            run.steps.clear();
+            run.started_at = None;
+        }
+        for step in &mut run.steps {
+            step.id = StepId::new();
+            step.status = StepStatus::Running;
+            step.gate_outcome = None;
+            step.gate_note = None;
+            step.finished_at = None;
+            step.opening = None;
+        }
+        run
+    }
+
+    /// `run`'s evidence: a live lease (another minute), its box's `worker` seen 20 s ago, and each
+    /// running step started 10 min ago with an event stored 12 s ago.
+    fn evidence(run: &RunSummary) -> RunEvidence {
+        RunEvidence {
+            run: run.id,
+            kind: run.kind,
+            status: run.status,
+            lease_held: true,
+            lease_expires_at: Some(live_at() + secs(60)),
+            waits_on: WaitBox {
+                box_id: run.target_box_id,
+                hostname: run.box_hostname.clone(),
+                executor: Executor::Worker,
+                executor_seen_at: Some(live_at() - secs(20)),
+            },
+            steps: run
+                .steps
+                .iter()
+                .filter(|step| step.status == StepStatus::Running)
+                .map(|step| StepEvidence {
+                    step: step.id,
+                    started_at: Some(live_at() - secs(600)),
+                    last_stored_at: Some(live_at() - secs(12)),
+                    deadline_seconds: None,
+                    promoted: false,
+                })
+                .collect(),
+        }
+    }
+
+    /// A `RelayView` reply for `FEAT-1` with `permissions` and the evidence of `runs`, read at
+    /// [`live_at`] under the default windows.
+    fn live_reply(permissions: Vec<StepPermission>, runs: Vec<RunEvidence>) -> StoreReply {
+        StoreReply::RelayView {
+            item: ids::HTUI_FEAT_1,
+            view: Box::new(RelayView {
+                permissions,
+                cancels: Vec::new(),
+                follow_ups: Vec::new(),
+            }),
+            live: LiveView::Read(Box::new(LivenessRead {
+                at: live_at(),
+                windows: LivenessWindows::default(),
+                runs,
+            })),
+        }
+    }
+
+    /// A `FEAT-1` pane over `runs`, what the reply asked for drained.
+    fn pane_of(shell: &Shell, runs: Vec<RunSummary>) -> RunsTab {
+        let mut pane = RunsTab::new();
+        pane.on_item_change(Some(ids::HTUI_FEAT_1));
+        pane.on_reply(&StoreReply::Runs(runs), &mut shell.ctx());
+        let _ = shell.emit.take();
+        pane
+    }
+
+    /// The list's lines, each trimmed of its padding.
+    fn listed(pane: &RunsTab, shell: &Shell) -> Vec<String> {
+        let (lines, _) = pane.list_lines(&shell.keys, &shell.theme);
+        lines
+            .iter()
+            .map(|line| text(line).trim_end().to_owned())
+            .collect()
+    }
+
+    /// The two lines of the label that starts with `glyph`, at the indent and the detail's.
+    fn label_of(rows: &[String], glyph: &str) -> (String, String) {
+        let at = rows
+            .iter()
+            .position(|row| row.trim_start().starts_with(glyph))
+            .unwrap_or_else(|| panic!("a `{glyph}` label is drawn: {rows:#?}"));
+        assert!(rows[at].starts_with(&blank(INDENT)), "{rows:#?}");
+        assert!(rows[at + 1].starts_with(&blank(DETAIL_INDENT)), "{rows:#?}");
+        (rows[at].trim().to_owned(), rows[at + 1].trim().to_owned())
+    }
+
+    /// A pending request on `step` parked `ago` before the read, with `summary`.
+    fn open_on(run: RunId, step: StepId, summary: &str, ago: i64) -> StepPermission {
+        let mut permission = pending_on(run, step, Some(summary), two_options());
+        permission.created_at = live_at() - secs(ago);
+        permission
+    }
+
+    /// One running step's label, pinned for each of the five (P6), at the indent under the step.
+    #[tokio::test]
+    async fn a_running_step_shows_its_liveness_line() {
+        let shell = Shell::new();
+        let run = live_run(RunStatus::Running).await;
+        let step = run.steps[0].id;
+        let lapsed = || {
+            let mut e = evidence(&run);
+            e.lease_expires_at = Some(live_at() - secs(6 * 60));
+            e
+        };
+        let quiet = || {
+            let mut e = evidence(&run);
+            e.steps[0].last_stored_at = Some(live_at() - secs(4 * 60 + 5));
+            e
+        };
+        let overdue = || {
+            let mut e = evidence(&run);
+            e.steps[0].deadline_seconds = Some(7_200);
+            e.steps[0].started_at = Some(live_at() - secs(7_200 + 12 * 60));
+            e
+        };
+        let cases = [
+            (
+                "working",
+                evidence(&run),
+                Vec::new(),
+                ("◉ working · 12 s", "last event 12 s ago"),
+            ),
+            (
+                "quiet",
+                quiet(),
+                Vec::new(),
+                ("◎ quiet · 4 min", "last event 4 min ago"),
+            ),
+            (
+                "waiting on you",
+                evidence(&run),
+                vec![open_on(run.id, step, "execute: cargo test", 3 * 60)],
+                ("⚠ waiting on you · 3 min", "1 request · execute"),
+            ),
+            (
+                "overdue",
+                overdue(),
+                Vec::new(),
+                ("⧗ overdue · 12 min", "past its 2 h deadline"),
+            ),
+            (
+                "unknown",
+                lapsed(),
+                Vec::new(),
+                ("? unknown · 6 min", "lease lapsed 6 min ago"),
+            ),
+        ];
+        for (name, evidence, permissions, (head, detail)) in cases {
+            let mut pane = pane_of(&shell, vec![run.clone()]);
+            pane.on_reply(&live_reply(permissions, vec![evidence]), &mut shell.ctx());
+            let rows = listed(&pane, &shell);
+            let glyph = head.split(' ').next().expect("a glyph");
+            assert_eq!(
+                label_of(&rows, glyph),
+                (head.to_owned(), detail.to_owned()),
+                "{name}"
+            );
+            // Right after the step's own rows: its two grid lines.
+            let at = rows
+                .iter()
+                .position(|row| row.trim_start().starts_with(glyph))
+                .expect("drawn");
+            let header = run_lines(&pane.runs[0], false, &shell.theme).len();
+            assert_eq!(at, header + 2, "{name}: {rows:#?}");
+        }
+    }
+
+    /// P6 rule 5 and rule 1's other reasons: no stored event, nothing at all, a released lease,
+    /// no lease.
+    #[tokio::test]
+    async fn every_quiet_and_unknown_reason_reads_its_detail() {
+        let shell = Shell::new();
+        let run = live_run(RunStatus::Running).await;
+        let mut started = evidence(&run);
+        started.steps[0].last_stored_at = None;
+        started.steps[0].started_at = Some(live_at() - secs(3 * 60));
+        let mut nothing = started.clone();
+        nothing.steps[0].started_at = None;
+        let mut given_back = evidence(&run);
+        given_back.lease_held = false;
+        given_back.lease_expires_at = Some(live_at() - secs(2 * 60));
+        let mut no_lease = evidence(&run);
+        no_lease.lease_expires_at = None;
+        let cases = [
+            (started, ("◎ quiet · 3 min", "no event in 3 min")),
+            (nothing, ("◎ quiet", "no event yet")),
+            (
+                given_back,
+                ("? unknown · 2 min", "lease given back 2 min ago"),
+            ),
+            (no_lease, ("? unknown", "no lease held")),
+        ];
+        for (evidence, (head, detail)) in cases {
+            let mut pane = pane_of(&shell, vec![run.clone()]);
+            pane.on_reply(&live_reply(Vec::new(), vec![evidence]), &mut shell.ctx());
+            let glyph = head.split(' ').next().expect("a glyph");
+            assert_eq!(
+                label_of(&listed(&pane, &shell), glyph),
+                (head.to_owned(), detail.to_owned())
+            );
+        }
+    }
+
+    /// P7: a queued run whose box's executor has not checked in for six minutes reads
+    /// `no worker` with its box and the age, under the run's header.
+    #[tokio::test]
+    async fn a_queued_run_shows_no_worker_with_its_box_and_age() {
+        let shell = Shell::new();
+        let run = live_run(RunStatus::Queued).await;
+        let host = run.box_hostname.clone();
+        let mut queued = evidence(&run);
+        queued.waits_on.executor_seen_at = Some(live_at() - secs(6 * 60));
+        let mut pane = pane_of(&shell, vec![run.clone()]);
+        pane.on_reply(&live_reply(Vec::new(), vec![queued]), &mut shell.ctx());
+        let rows = listed(&pane, &shell);
+        assert_eq!(
+            label_of(&rows, "⊗"),
+            (
+                "⊗ no worker · 6 min".to_owned(),
+                format!("worker on {host} not seen")
+            )
+        );
+        let header = run_lines(&pane.runs[0], false, &shell.theme).len();
+        assert_eq!(
+            rows.len(),
+            header + 2,
+            "the label closes the run: {rows:#?}"
+        );
+
+        // Seen within the window: queued, with the age.
+        let mut pane = pane_of(&shell, vec![run.clone()]);
+        pane.on_reply(
+            &live_reply(Vec::new(), vec![evidence(&run)]),
+            &mut shell.ctx(),
+        );
+        assert_eq!(
+            label_of(&listed(&pane, &shell), "◌"),
+            (
+                "◌ queued · 20 s".to_owned(),
+                format!("worker on {host} seen 20 s ago")
+            )
+        );
+    }
+
+    /// P7: an executor that never checked in reads `never seen`, with no age.
+    #[tokio::test]
+    async fn a_queued_run_shows_no_worker_with_its_box_and_age_never_seen() {
+        let shell = Shell::new();
+        let run = live_run(RunStatus::Queued).await;
+        let mut queued = evidence(&run);
+        queued.waits_on.executor = Executor::Tui;
+        queued.waits_on.executor_seen_at = None;
+        let mut pane = pane_of(&shell, vec![run.clone()]);
+        pane.on_reply(&live_reply(Vec::new(), vec![queued]), &mut shell.ctx());
+        assert_eq!(
+            label_of(&listed(&pane, &shell), "⊗"),
+            (
+                "⊗ no worker".to_owned(),
+                format!("tui on {} never seen", run.box_hostname)
+            )
+        );
+    }
+
+    /// P7: a box whose executor this build does not know: nothing will take the run.
+    #[tokio::test]
+    async fn a_queued_run_shows_no_worker_with_its_box_and_age_unknown_executor() {
+        let shell = Shell::new();
+        let run = live_run(RunStatus::Queued).await;
+        let mut queued = evidence(&run);
+        queued.waits_on.executor = Executor::Other("cron".to_owned());
+        let mut pane = pane_of(&shell, vec![run.clone()]);
+        pane.on_reply(&live_reply(Vec::new(), vec![queued]), &mut shell.ctx());
+        assert_eq!(
+            label_of(&listed(&pane, &shell), "⊗"),
+            (
+                "⊗ no worker".to_owned(),
+                format!("unknown `cron` on {}", run.box_hostname)
+            )
+        );
+    }
+
+    /// P6 rule 2: the count of the step's open requests, the oldest's tool and its age.
+    #[tokio::test]
+    async fn waiting_on_you_counts_the_steps_open_requests_and_names_the_tool() {
+        let shell = Shell::new();
+        let run = live_run(RunStatus::Running).await;
+        let step = run.steps[0].id;
+        let newer = open_on(run.id, step, "edit: src/lib.rs", 30);
+        let oldest = open_on(run.id, step, "execute: cargo test", 3 * 60 + 40);
+        let elsewhere = open_on(run.id, StepId::new(), "fetch: docs", 10 * 60);
+        let mut pane = pane_of(&shell, vec![run.clone()]);
+        pane.on_reply(
+            &live_reply(vec![newer, oldest, elsewhere], vec![evidence(&run)]),
+            &mut shell.ctx(),
+        );
+        assert_eq!(
+            label_of(&listed(&pane, &shell), "⚠ waiting"),
+            (
+                "⚠ waiting on you · 3 min".to_owned(),
+                "2 requests · execute".to_owned()
+            )
+        );
+    }
+
+    /// P7: offline nothing is read, so every running step reads unknown and every queued run
+    /// too, both dim.
+    #[tokio::test]
+    async fn offline_every_live_run_reads_unknown() {
+        let shell = Shell::new();
+        let running = live_run(RunStatus::Running).await;
+        let queued = live_run(RunStatus::Queued).await;
+        let mut pane = pane_of(&shell, vec![queued, running]);
+        pane.on_reply(
+            &StoreReply::RelayView {
+                item: ids::HTUI_FEAT_1,
+                view: Box::default(),
+                live: LiveView::Offline,
+            },
+            &mut shell.ctx(),
+        );
+        let (lines, _) = pane.list_lines(&shell.keys, &shell.theme);
+        let heads: Vec<&Line<'_>> = lines
+            .iter()
+            .filter(|line| text(line).trim_start().starts_with('?'))
+            .collect();
+        assert_eq!(heads.len(), 2, "the queued run and the running step");
+        for head in heads {
+            assert_eq!(text(head).trim(), "? unknown · offline");
+            assert_eq!(head.spans[1].style, shell.theme.dim, "offline reads dim");
+        }
+        let rows = listed(&pane, &shell);
+        assert_eq!(
+            label_of(&rows, "?").1,
+            "the database is offline",
+            "{rows:#?}"
+        );
+    }
+
+    /// Unread (every helper-built reply before M3): no liveness line, so every existing test
+    /// keeps its text.
+    #[tokio::test]
+    async fn an_unread_view_draws_no_liveness() {
+        let shell = Shell::new();
+        let running = live_run(RunStatus::Running).await;
+        let queued = live_run(RunStatus::Queued).await;
+        let mut pane = pane_of(&shell, vec![queued.clone(), running.clone()]);
+        let before = listed(&pane, &shell);
+        pane.on_reply(
+            &relay(ids::HTUI_FEAT_1, Vec::new(), Vec::new()),
+            &mut shell.ctx(),
+        );
+        assert_eq!(pane.labels, Labels::default());
+        assert_eq!(listed(&pane, &shell), before);
+        for glyph in ["◉", "◎", "⧗", "?", "⊗"] {
+            assert!(
+                before
+                    .iter()
+                    .all(|row| !row.trim_start().starts_with(glyph)),
+                "{before:#?}"
+            );
+        }
+        // An item change forgets the last read.
+        pane.on_reply(
+            &live_reply(Vec::new(), vec![evidence(&queued), evidence(&running)]),
+            &mut shell.ctx(),
+        );
+        assert_eq!(pane.labels.steps.len() + pane.labels.runs.len(), 2);
+        pane.on_item_change(Some(ids::HTUI_ANA_2));
+        assert_eq!(pane.live, LiveView::Unread);
+        assert_eq!(pane.labels, Labels::default());
+    }
+
+    /// The cursor's end counts the step's label lines, so the scroll keeps them in view.
+    #[tokio::test]
+    async fn the_cursor_end_counts_the_liveness_line() {
+        let shell = Shell::new();
+        let run = live_run(RunStatus::Running).await;
+        let mut pane = pane_of(&shell, vec![run.clone()]);
+        assert_eq!(pane.selected_step(), Some(run.steps[0].id));
+        let (_, unread) = pane.list_lines(&shell.keys, &shell.theme);
+        pane.on_reply(
+            &live_reply(Vec::new(), vec![evidence(&run)]),
+            &mut shell.ctx(),
+        );
+        let (lines, end) = pane.list_lines(&shell.keys, &shell.theme);
+        assert_eq!(end, unread + 2, "both label lines");
+        assert_eq!(end, lines.len());
+        assert_eq!(text(&lines[end - 2]).trim(), "◉ working · 12 s");
+    }
+
+    /// P10: the flow's head shows the run's label after its header and the cursor step's label
+    /// first among the step's lines.
+    #[tokio::test]
+    async fn the_flow_head_shows_the_run_and_cursor_step_labels() {
+        let shell = Shell::new();
+        let mut run = live_run(RunStatus::Running).await;
+        run.kind = RunKind::Graph;
+        let mut parked = run.steps[0].clone();
+        parked.id = StepId::new();
+        parked.status = StepStatus::AwaitingApproval;
+        parked.gate_note = Some("needs a second look".to_owned());
+        run.steps.push(parked);
+        let mut pane = pane_of(&shell, vec![run.clone()]);
+        pane.on_key(key(KeyCode::Char('v')), &mut shell.ctx());
+        assert_eq!(pane.view, View::Flow);
+        let mut lapsed = evidence(&run);
+        lapsed.lease_expires_at = Some(live_at() - secs(60));
+        pane.on_reply(&live_reply(Vec::new(), vec![lapsed]), &mut shell.ctx());
+        let head: Vec<String> = pane
+            .flow_head(&pane.runs[0], &shell.keys, &shell.theme)
+            .iter()
+            .map(|line| text(line).trim().to_owned())
+            .collect();
+        let header = run_lines(&pane.runs[0], false, &shell.theme).len();
+        assert_eq!(
+            head[header..],
+            ["? unknown · 1 min", "lease lapsed 1 min ago"],
+            "the cursor step's label: {head:#?}"
+        );
+
+        // A running graph run between steps, its lease gone: the run's own label.
+        let mut between = live_run(RunStatus::Running).await;
+        between.steps.clear();
+        let mut pane = pane_of(&shell, vec![between.clone()]);
+        pane.on_key(key(KeyCode::Char('v')), &mut shell.ctx());
+        let mut gone = evidence(&between);
+        gone.lease_held = false;
+        gone.lease_expires_at = Some(live_at() - secs(2 * 60));
+        pane.on_reply(&live_reply(Vec::new(), vec![gone]), &mut shell.ctx());
+        let head: Vec<String> = pane
+            .flow_head(&pane.runs[0], &shell.keys, &shell.theme)
+            .iter()
+            .map(|line| text(line).trim().to_owned())
+            .collect();
+        let header = run_lines(&pane.runs[0], false, &shell.theme).len();
+        assert_eq!(
+            head[header..],
+            ["? unknown · 2 min", "lease given back 2 min ago"],
+            "{head:#?}"
+        );
+    }
+
+    /// A `Runs` reply relabels from the last view: a step that left `running` loses its line, and
+    /// a queued run that started loses its queued label, before the next view comes back.
+    #[tokio::test]
+    async fn a_runs_reply_relabels_from_the_last_view() {
+        let shell = Shell::new();
+        let running = live_run(RunStatus::Running).await;
+        let queued = live_run(RunStatus::Queued).await;
+        let mut pane = pane_of(&shell, vec![queued.clone(), running.clone()]);
+        pane.on_reply(
+            &live_reply(Vec::new(), vec![evidence(&queued), evidence(&running)]),
+            &mut shell.ctx(),
+        );
+        assert!(pane.labels.steps.contains_key(&running.steps[0].id));
+        assert!(pane.labels.runs.contains_key(&queued.id));
+
+        let mut done = running.clone();
+        done.steps[0].status = StepStatus::Done;
+        let mut started = queued.clone();
+        started.status = RunStatus::Running;
+        pane.on_reply(&StoreReply::Runs(vec![started, done]), &mut shell.ctx());
+        let _ = shell.emit.take();
+        assert_eq!(
+            pane.labels,
+            Labels::default(),
+            "nothing the rows contradict"
+        );
+        let rows = listed(&pane, &shell);
+        assert!(
+            rows.iter()
+                .all(|row| !row.contains("working") && !row.contains("queued ·")),
+            "{rows:#?}"
+        );
+
+        // Back to running: the same view labels it again.
+        pane.on_reply(
+            &StoreReply::Runs(vec![queued.clone(), running.clone()]),
+            &mut shell.ctx(),
+        );
+        assert_eq!(pane.labels.steps.len() + pane.labels.runs.len(), 2);
+    }
+
+    /// Every label line is the pane's width; a 64-character hostname is cut first, so the
+    /// executor and the verdict stay whole, and the glyph and the word are never cut.
+    #[tokio::test]
+    async fn the_liveness_lines_fit_the_pane() {
+        let shell = Shell::new();
+        let host = "h".repeat(64);
+        let mut run = live_run(RunStatus::Queued).await;
+        run.box_hostname.clone_from(&host);
+        let mut queued = evidence(&run);
+        queued.waits_on.executor_seen_at = None;
+        let mut pane = pane_of(&shell, vec![run.clone()]);
+        pane.on_reply(&live_reply(Vec::new(), vec![queued]), &mut shell.ctx());
+        let (lines, _) = pane.list_lines(&shell.keys, &shell.theme);
+        for line in &lines {
+            assert!(cell_width(&text(line)) <= PANE, "{:?}", text(line));
+        }
+        let (head, detail) = label_of(&listed(&pane, &shell), "⊗");
+        assert_eq!(head, "⊗ no worker");
+        assert!(detail.starts_with("worker on hhh"), "{detail}");
+        assert!(detail.ends_with("\u{2026} never seen"), "{detail}");
+        assert_eq!(cell_width(&detail), PANE - DETAIL_INDENT, "{detail}");
+    }
+
+    /// One run per label at fixed evidence: three running steps (working, waiting on you,
+    /// overdue) in one run, a quiet and an unknown one, and two queued runs; the pane's width and
+    /// a wide one.
+    async fn liveness_pane(shell: &Shell) -> RunsTab {
+        let mut busy = live_run(RunStatus::Running).await;
+        let base = busy.steps[0].clone();
+        busy.steps = (0..3)
+            .map(|at| RunStepSummary {
+                id: StepId::new(),
+                attempt: at + 1,
+                ..base.clone()
+            })
+            .collect();
+        let quiet = live_run(RunStatus::Running).await;
+        let lapsed = live_run(RunStatus::Running).await;
+        let waiting = live_run(RunStatus::Queued).await;
+        let mut absent = live_run(RunStatus::Queued).await;
+        absent.box_hostname = "build-box-in-the-basement".to_owned();
+        let mut busy_e = evidence(&busy);
+        busy_e.steps[2].deadline_seconds = Some(7_200);
+        busy_e.steps[2].started_at = Some(live_at() - secs(7_200 + 12 * 60));
+        let mut quiet_e = evidence(&quiet);
+        quiet_e.steps[0].last_stored_at = Some(live_at() - secs(4 * 60));
+        let mut lapsed_e = evidence(&lapsed);
+        lapsed_e.lease_expires_at = Some(live_at() - secs(6 * 60));
+        let mut absent_e = evidence(&absent);
+        absent_e.waits_on.executor_seen_at = Some(live_at() - secs(6 * 60));
+        let permissions = vec![
+            open_on(busy.id, busy.steps[1].id, "execute: cargo test", 3 * 60),
+            open_on(busy.id, busy.steps[1].id, "edit: src/lib.rs", 20),
+        ];
+        let runs = vec![
+            waiting.clone(),
+            absent.clone(),
+            busy.clone(),
+            quiet.clone(),
+            lapsed.clone(),
+        ];
+        let mut pane = pane_of(shell, runs);
+        pane.on_reply(
+            &live_reply(
+                permissions,
+                vec![evidence(&waiting), absent_e, busy_e, quiet_e, lapsed_e],
+            ),
+            &mut shell.ctx(),
+        );
+        pane
+    }
+
+    /// Snapshot: one run per label, at the pane's width and a wide one.
+    #[tokio::test]
+    async fn runs_liveness_list() {
+        let shell = Shell::new();
+        let pane = liveness_pane(&shell).await;
+        insta::assert_snapshot!(
+            "runs_liveness_list",
+            drawn_at(&pane, &shell, PANE_WIDTH, 64).join("\n")
+        );
+        insta::assert_snapshot!(
+            "runs_liveness_list_wide",
+            drawn_at(&pane, &shell, 80, 64).join("\n")
+        );
+    }
+
+    /// Snapshot: offline, a queued run and a running step read unknown.
+    #[tokio::test]
+    async fn runs_liveness_offline() {
+        let shell = Shell::new();
+        let running = live_run(RunStatus::Running).await;
+        let queued = live_run(RunStatus::Queued).await;
+        let mut pane = pane_of(&shell, vec![queued, running]);
+        pane.on_reply(
+            &StoreReply::RelayView {
+                item: ids::HTUI_FEAT_1,
+                view: Box::default(),
+                live: LiveView::Offline,
+            },
+            &mut shell.ctx(),
+        );
+        insta::assert_snapshot!(
+            "runs_liveness_offline",
+            drawn_at(&pane, &shell, PANE_WIDTH, 24).join("\n")
+        );
     }
 }

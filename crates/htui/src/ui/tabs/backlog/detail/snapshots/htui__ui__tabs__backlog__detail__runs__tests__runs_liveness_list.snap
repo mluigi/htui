@@ -1,0 +1,43 @@
+---
+source: crates/htui/src/ui/tabs/backlog/detail/runs.rs
+assertion_line: 10472
+expression: "drawn_at(&pane, &shell, PANE_WIDTH, 64).join(\"\\n\")"
+---
+kind   status      box          started
+mode                            finished
+graph  ◌ queued    DESKTOP-HTUI —
+manual                          —
+    ◌ queued · 20 s
+      worker on DESKTOP-HTUI seen 20 s ago
+graph  ◌ queued    build-box-i… —
+manual                          —
+    ⊗ no worker · 6 min
+      worker on build-box-in-the-… not seen
+graph  ◐ running   DESKTOP-HTUI 09-02 08:00
+manual                          —
+  prd             ◐ running         —     …
+          —          claude/sonnet
+    ◉ working · 12 s
+      last event 12 s ago
+  prd             ◐ running         —     …
+    try 2 —          claude/sonnet
+    ⚠ waiting on you · 3 min
+      2 requests · execute
+    asks: execute: cargo test
+answer   1  Allow once   2  Reject once
+  prd             ◐ running         —     …
+    try 3 —          claude/sonnet
+    ⧗ overdue · 12 min
+      past its 2 h deadline
+graph  ◐ running   DESKTOP-HTUI 09-02 08:00
+manual                          —
+  prd             ◐ running         —     …
+    —          claude/sonnet
+    ◎ quiet · 4 min
+      last event 4 min ago
+graph  ◐ running   DESKTOP-HTUI 09-02 08:00
+manual                          —
+  prd             ◐ running         —     …
+    —          claude/sonnet
+    ? unknown · 6 min
+      lease lapsed 6 min ago
