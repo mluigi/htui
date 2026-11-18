@@ -109,7 +109,7 @@ checkable is the one everybody actually builds with. Keep all three in step when
 | `worker [--pool-size N] [--dsn-stdin] [--log PATH]` | Run this machine's runs with no terminal, so they outlive the TUI: `htui worker`. Needs the box's executor set to `worker` in **Settings › Boxes**; no other option may be given beside it, and `--log` goes after `worker`. See [`docs/htui-worker.md`](docs/htui-worker.md). |
 | `provision <DESTINATION> [--dsn-stdin] [--replace-credential] [--log PATH]` | Install this build as the `htui-worker` service on another Linux machine over `ssh`, with the DSN encrypted there by `systemd-creds`, and set that box's executor to `worker`. See [`docs/htui-worker.md`](docs/htui-worker.md#provisioning-a-remote-box). |
 | `status [--json] [--project SLUG \| --cwd PATH] [--log PATH]` | Print the top bar's facts and exit: the workspace, this machine, and how many runs are working and how many things wait on you. Reads only. See [Scripting htui](#scripting-htui). |
-| `waiting [--json] [--project SLUG \| --cwd PATH] [--log PATH]` | Print what waits on you, as the waiting-on-you list shows it, with how long each has waited, and exit. Reads only. See [Scripting htui](#scripting-htui). |
+| `waiting [--json] [--project SLUG \| --cwd PATH] [--log PATH]` | Print what waits on you, as the waiting-on-you list shows it (agents' item drafts included), with how long each has waited, and exit. Reads only. See [Scripting htui](#scripting-htui). |
 | `--help`, `--version` | Print usage or the version and exit. |
 
 ## Connecting to your database
@@ -205,6 +205,7 @@ press `N` on the Workspaces tab to create one.
 | `Ctrl+PgDn` / `Ctrl+PgUp` | Next / previous tab |
 | `1` … `7` | Go to a tab |
 | `w` | Go to the Workspaces tab (`o` there opens the selected workspace) |
+| `Ctrl+w` | What waits on you: gates, permission requests, blocked items and agents' item drafts; `Enter` opens the row |
 | `?` | Show or hide the key help |
 | `Esc` | Close the open pop-up |
 
@@ -324,6 +325,13 @@ the item cites).
 The row above the status line names the keys of the focused sub-tab, then the list's when they
 fit. `Ctrl+q` opens this box's queue: `j` / `k` move, `J` / `K` reorder, `P` pauses or resumes,
 `Q` dequeues and `Enter` opens the item.
+
+**Item drafts.** An agent never creates an item: it proposes a **draft** (`draft:7`), which waits
+on you as a `draft` row in the waiting-on-you list (`Ctrl+w`), on the item and step that proposed
+it. `Enter` on the row opens the new-item form here, prefilled in the draft's project with its
+kind, title and body; set the rest, then `Ctrl+s` accepts it (the item is created, with an
+`origin` link to the item that proposed it), `Ctrl+r` rejects it, and `Esc` leaves it for later.
+See [drafts](docs/htui-mcp.md#drafts).
 
 **Runs.** The Runs sub-tab lists an item's runs and their steps. Move between steps with `J` / `K`.
 If an action isn't allowed right now, the status line says why and nothing happens.

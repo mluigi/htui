@@ -260,7 +260,9 @@ not in `projects`. With `--project` or `--cwd` the rows cover that one project o
 | `run_id` | uuid or `null` | The run the row is about. `null` for an Unblock row that reopens the item (no run). |
 | `step_id` | uuid or `null` | The step the row is about. `null` when the row is about a whole run, or about no run. |
 | `step` | string or `null` | The step as the Runs pane labels it after its phase: `prd 0.1`, `research 0.1/1` (a fan-out slot), `research 0.1/j` (its judge); `collect branch` for a `collect` row. `null` when there is no step. |
-| `text` | string | The reason's text: the gate note or judge note, the tool a permission asks for, the Unblock sentence, a landing row's refused repos, or a collect row's repo states. |
+| `draft` | string | A `draft` row's draft, by reference: `draft:7`. Absent on every other row. |
+| `draft_id` | uuid | A `draft` row's draft id. Absent on every other row. |
+| `text` | string | The reason's text: the gate note or judge note, the tool a permission asks for, the Unblock sentence, a landing row's refused repos, a collect row's repo states, or a draft row's `draft:7 · <project> · <KIND> · <title>`. |
 | `since` | timestamp | When the row began waiting. See below. |
 | `age_seconds` | integer | Whole seconds from `since` to now, never below 0. |
 
@@ -276,6 +278,7 @@ The `reason` values:
 | `collect` | collect the branch of a run that worked on another box's target; the text names each repo's state (ready to collect, collecting, needs your confirmation with the paths and any rewrite, refused with the reason, collected, nothing to collect), or `waiting to collect its branch` when the states could not be read | the run's `collect` step's `updated_at` |
 | `interrupted` | retry, promote or cancel a run parked by an interrupt | the run's `updated_at` |
 | `permission` | answer an agent's permission request | the request's `created_at` |
+| `draft` | accept or reject an item an agent proposed with `item_create` ([drafts](htui-mcp.md#drafts)); the row is the proposing item and step, and `draft` names the draft | the draft's `created_at` |
 
 **What `since` really is.** It is the last time the store stamped that row, on the database's
 clock. The park itself stamps it, so it is the moment the row began waiting, until something else
@@ -699,7 +702,9 @@ nothing there, and its sentence goes to standard error as `htui: <sentence>`.
   the overlay), step, age (`42s`, `5m`, `3h`, `2d`) and text. No rows prints nothing. The key is
   printed `slug:KEY` (`htui:FEAT-2`, `@platform:WS-1`) when another project of the answer has a
   kind with the same prefix, and bare otherwise, as in the overlay. The key column is as wide as
-  the longest key.
+  the longest key. A `draft` row's key and step are the proposing item's and step's, and its text
+  names the draft, its target project, kind and title (`draft:7 · agy · FEAT · Parse the flag`).
+  The CLI only lists drafts: accept or reject one in the TUI, with `Enter` on its row.
 - **`htui --search-items`** prints one line per hit, as before. No hits, or no index yet, prints a
   note on standard error and exits 0. When some workspaces' collections could not be read, it
   also prints `knowledge search unavailable for workspace(s): <slug>, …` on standard error,

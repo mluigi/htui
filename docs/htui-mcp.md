@@ -93,6 +93,7 @@ Code CLI may add keys to its call: an extra key there is ignored.
 | `requirement_query` | `text` (optional), `states` (optional: `active`, `withdrawn`), `project` (optional, a slug of the workspace), `limit` (optional, 1 to 50, default 20), `cursor` (optional) | `{"requirements": [{"key", "project", "state", "priority", "summary"}…], "total", "next_cursor"}`; `next_cursor` only when more follow |
 | `requirement_read` | `key` | `{"key", "project", "state", "priority", "version", "body", "rationale", "refines", "refinements", "citations", "citations_total"}` ([below](#requirements)) |
 | `transcript_read` | `step` (a step `id` from `item_read`), `cursor` (optional) | `{"step", "phase", "attempt", "fanout", "status", "agent", "events": [{"seq", "turn", "kind", "role", "text", "truncated"}…], "next_cursor"}` ([below](#step-transcripts)) |
+| `item_create` | `title` (at most 256 bytes), `body` (optional, at most 16384 bytes; empty when omitted), `kind` (a kind of the target project by prefix or name, any case: `FEAT`, `feature`), `project` (optional, a slug of the workspace: `api`, `@shop`; the run's own project when omitted) | `{"draft": "draft:7", "draft_id", "project", "kind", "title", "status": "pending"}`: a draft, not an item ([below](#drafts)) |
 
 **`box_profile`** describes the box the session runs on. When the project's `box_hostname` switch
 is off, the JSON has no `hostname` key and the text starts at `os:`, exactly like the prompt's
@@ -201,6 +202,7 @@ JSON-RPC error (`-32602`, `unknown tool: <name>`).
 | `item_query`, `item_read` | always |
 | `document_read`, `requirement_query`, `requirement_read` | always |
 | `transcript_read` | the session has an item |
+| `item_create` | the session has an item |
 
 What that gives each kind of session:
 
@@ -212,7 +214,7 @@ What that gives each kind of session:
   `document_read`, `requirement_query` and `requirement_read`, plus `permission_prompt` for
   `claude-cli`.
 - **A promoted step's chat** has the step's item, so it also gets `note_add`, `item_status`,
-  `item_link` and `transcript_read`, and `document_write` when the phase's output kind can be read from the run's
+  `item_link`, `transcript_read` and `item_create`, and `document_write` when the phase's output kind can be read from the run's
   snapshot (a snapshot that does not decode withholds that one tool, never the chat). A chat never
   gets `command_run`.
 
@@ -439,6 +441,43 @@ through it (`R-PRM-1`). An id that does not parse answers
   page stays under 48 KiB; it is returned oldest first.
   `next_cursor`, `before:<seq>`, comes while older events remain; any other cursor answers
   `invalid arguments: unknown cursor`.
+
+## Drafts
+
+An agent never creates an item. `item_create` proposes one as a **draft**, and a person accepts or
+rejects it in the TUI. A draft is not an item: it has no key, and people and documents name it by
+its reference, `draft:<n>` (`draft:7`), a number that is never reused. A document or note may cite
+`draft:7` as written; htui never rewrites that text once the draft is accepted, so the reference
+keeps pointing at the draft, and the draft at its item.
+
+- **Who reads a draft.** Only the run that proposed it, through `item_read` on the session's own
+  item, and people: the waiting-on-you list, `htui waiting` and the TUI's form. Another run's
+  session never sees a pending draft. No other read, prompt section, index, queue row or
+  scheduler sees it either: `item_query`, the other reads, `search_concepts`, the prompt's
+  upstream summaries and the ready queue read items, and a pending draft is none.
+- **Limits.** A run may propose at most 20 drafts, of every status: the 21st answers
+  `refused: this run has proposed 20 drafts, the most a run may`. A title over 256 bytes answers
+  `refused: title is <n> bytes, the limit is 256`, a body over 16 KiB
+  `refused: body is <n> bytes, the limit is 16384`. Title and body are scrubbed first, and a
+  credential the scrubber cannot mask refuses the call
+  (`refused: the text matched credential rule <rule>; nothing was written`), so a stored draft
+  is always clean. A target outside the workspace answers
+  `out of scope: project <slug> is not in this workspace`, a kind the project lacks
+  `invalid arguments: <slug> has no kind <kind>; its kinds: FEAT (feature), FIX (fix)`.
+- **`item_read` shows the run's drafts.** On the session's own item, the answer carries
+  `drafts`, the drafts this run proposed in number order: each `{"draft": "draft:7", "project",
+  "kind"?, "title", "status", "item"?, "reason"?, "author": {"by": "agent", "step", "phase"}}`,
+  with `item` (the minted item's key) once accepted and `reason` once rejected with one. An item
+  minted from a draft carries `from_draft`, `{"draft": "draft:7", "proposed_by_step"?,
+  "accepted_at"}`, for every reader: the "accepted draft" mark on its author. Neither field
+  rides on a `notes:` or `runs:` page.
+- **Accepting.** A draft waits on the waiting-on-you list as a `draft` row on the proposing item
+  and step. `Enter` on it opens the new-item form in the Backlog, prefilled in the draft's target
+  project with its kind, title and body; priority, tags, paths and graph are the person's to set.
+  `Ctrl+S` accepts it as the form holds it: the item is minted, the draft marked accepted, and
+  the new item gets an `origin` link to the proposing item, all in one write. `Ctrl+R`
+  (`backlog.item.reject_draft`) rejects it; `Esc` leaves it pending. A draft accepted or rejected
+  elsewhere meanwhile refuses the save in the form.
 
 ## The output instruction in the prompt
 
