@@ -38,8 +38,8 @@ use htui_core::model::{
     Document, DocumentId, GraphSnapshot, Isolation, Item, ItemId, ItemState, LandOutcome,
     NewDocument, PartMerge, PartPremerge, PhaseAgent, PhaseId, PremergeReport, ProjectId,
     PromptTemplate, RepoId, RepoPremerge, ResolveScope, ResolvedGraph, Run, RunId, RunStep,
-    RunStepCommit, RunStepTree, SnapshotPhase, StepId, TargetBinding, TargetId, UserId,
-    VerifyOutcome, latest_graph_run,
+    RunStepCommit, RunStepTree, SnapshotPhase, StepGraphId, StepId, TargetBinding, TargetId,
+    UserId, VerifyOutcome, latest_graph_run,
 };
 use htui_core::prompt::DiffBlock;
 use htui_core::secret::SecretSource;
@@ -1821,6 +1821,10 @@ impl GraphSource for MemStore {
         self.resolve_graph(item).await
     }
 
+    async fn resolve_graph_by_id(&self, graph: StepGraphId) -> Result<Option<ResolvedGraph>> {
+        self.resolve_graph_by_id(graph).await
+    }
+
     async fn phase_agents(&self, phase: PhaseId) -> Result<Vec<PhaseAgent>> {
         self.phase_agents(phase).await
     }
@@ -1953,6 +1957,20 @@ impl<'a> FakeGraphSource<'a> {
 impl GraphSource for FakeGraphSource<'_> {
     async fn resolve_graph(&self, item: ItemId) -> Result<Option<ResolvedGraph>> {
         let resolved = GraphSource::resolve_graph(self.store, item).await?;
+        if let Some(graph) = &resolved {
+            let mut names = self
+                .names
+                .lock()
+                .expect("no panic holds the fake source's lock");
+            for row in &graph.phases {
+                names.insert(row.phase.id, row.phase.name.clone());
+            }
+        }
+        Ok(resolved)
+    }
+
+    async fn resolve_graph_by_id(&self, graph: StepGraphId) -> Result<Option<ResolvedGraph>> {
+        let resolved = GraphSource::resolve_graph_by_id(self.store, graph).await?;
         if let Some(graph) = &resolved {
             let mut names = self
                 .names

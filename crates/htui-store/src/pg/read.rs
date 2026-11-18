@@ -45,7 +45,7 @@ use htui_core::model::{
 use htui_core::model::{Command, CommandCandidate, CommandId, resolve_commands};
 use htui_core::model::{
     EdgeId, EdgeKind, EdgePredicate, GraphBody, GraphScope, NodeBody, PhasePart, PlanScope,
-    StepGraphEdge,
+    StepGraphEdge, SubgraphSource,
 };
 use htui_core::model::{EnvPreset, EnvPresetCandidate, EnvPresetId, resolve_env_presets};
 use htui_core::model::{Integration, RefusedLanding, RunLanding};
@@ -2916,6 +2916,23 @@ impl PgStore {
         Ok(resolved)
     }
 
+    /// MOD-143 S8: one graph by id, as [`Self::resolve_graph`] reads it after its graph-id lookup,
+    /// in the same `REPEATABLE READ, READ ONLY` transaction shape. `None` when the graph is gone.
+    ///
+    /// # Errors
+    ///
+    /// Whatever the driver reports, through [`map_sqlx`].
+    pub async fn resolve_graph_by_id(&self, graph: StepGraphId) -> Result<Option<ResolvedGraph>> {
+        let mut tx = self.pool.begin().await.map_err(map_sqlx)?;
+        sqlx::raw_sql("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+            .execute(&mut *tx)
+            .await
+            .map_err(map_sqlx)?;
+        let resolved = Box::pin(resolve_graph_by_id_on(&mut tx, graph)).await?;
+        tx.commit().await.map_err(map_sqlx)?;
+        Ok(resolved)
+    }
+
     /// Every `agent_box` row of one box, in `agent_id` byte order.
     ///
     /// Postgres compares `uuid` as its sixteen bytes, which is `Uuid`'s own `Ord`, so the bare
@@ -3866,6 +3883,8 @@ impl PgStore {
                    deadline_seconds,
                    judge_agent_id       AS "judge_agent_id: AgentId",
                    judge_model,
+                   subgraph_graph_id    AS "subgraph_graph_id: StepGraphId",
+                   subgraph_source      AS "subgraph_source: SubgraphSource",
                    updated_at
               FROM step_graph_phase WHERE id = $1
             "#,
@@ -4730,6 +4749,8 @@ pub(crate) async fn phase_rows_on<'e, E: PgExecutor<'e>>(
                    deadline_seconds,
                    judge_agent_id       AS "judge_agent_id: AgentId",
                    judge_model,
+                   subgraph_graph_id    AS "subgraph_graph_id: StepGraphId",
+                   subgraph_source      AS "subgraph_source: SubgraphSource",
                    updated_at
               FROM step_graph_phase
              WHERE graph_id = $1
@@ -4923,7 +4944,19 @@ pub(crate) async fn resolve_graph_on(
     .flatten() else {
         return Ok(None);
     };
+    Box::pin(resolve_graph_by_id_on(conn, graph_id)).await
+}
 
+/// MOD-143 S8: [`resolve_graph_on`]'s reads after its graph-id lookup, for one graph by id, on a
+/// connection the caller holds in a `REPEATABLE READ` transaction. `None` when the graph is gone.
+///
+/// # Errors
+///
+/// Whatever the driver reports, through [`map_sqlx`].
+pub(crate) async fn resolve_graph_by_id_on(
+    conn: &mut PgConnection,
+    graph_id: StepGraphId,
+) -> Result<Option<ResolvedGraph>> {
     let Some(graph) = step_graph_row_on(&mut *conn, graph_id).await? else {
         return Ok(None);
     };

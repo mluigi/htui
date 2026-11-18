@@ -73,7 +73,9 @@ use htui_core::model::{
     NewEnvPreset, command_patch_refusal, env_preset_patch_refusal, new_command_refusal,
     new_env_preset_refusal,
 };
-use htui_core::model::{EdgeId, GraphBody, GraphScope, PhasePart, PlanScope, Split, StepGraphEdge};
+use htui_core::model::{
+    EdgeId, GraphBody, GraphScope, PhasePart, PlanScope, Split, StepGraphEdge, SubgraphSource,
+};
 use htui_core::model::{
     EnvValue, McpServer, McpServerId, McpServerPatch, McpTransport, NewMcpServer,
     mcp_server_patch_refusal, new_mcp_server_refusal,
@@ -126,9 +128,11 @@ use htui_core::store::{
 };
 use htui_core::store::{
     body_agent_refs, body_persona_refs, default_edges_follow, edge_predicate,
-    graph_body_shape_refusal, graph_body_topology_refusal, graph_body_walk_refusal,
-    graph_name_is_taken, override_outside_project, phase_name_is_taken, phase_position_is_taken,
-    phase_row_refusal, workspace_graph_is_held,
+    graph_body_graph_refs, graph_body_shape_refusal, graph_body_topology_refusal,
+    graph_body_walk_refusal, graph_name_is_taken, override_outside_project, phase_name_is_taken,
+    phase_position_is_taken, phase_row_refusal, subgraph_graph_is_override,
+    subgraph_graph_out_of_scope, subgraph_scope_reaches, workspace_graph_is_held,
+    workspace_graph_is_held_by_graph,
 };
 use htui_core::store::{
     plan_admission_refusal, plan_not_proposed, plan_not_this_planners, planner_already_admitted,
@@ -2970,6 +2974,70 @@ async fn phase_reference_refusal(
     Ok(None)
 }
 
+/// MOD-143 S6: `replace_graph`'s subgraph references (a graph scoped `scope`), in
+/// [`graph_body_graph_refs`] order: the first that names no graph, an override graph, or a graph
+/// `scope` cannot reach ([`subgraph_scope_reaches`]). The referenced graphs are read `FOR SHARE`.
+async fn subgraph_ref_refusal_on(
+    conn: &mut PgConnection,
+    scope: GraphScope,
+    body: &GraphBody,
+) -> Result<Option<String>> {
+    let refs = graph_body_graph_refs(body);
+    if refs.is_empty() {
+        return Ok(None);
+    }
+    let ids: Vec<Uuid> = refs.iter().map(|(_, id)| id.as_uuid()).collect();
+    let rows = sqlx::query!(
+        r#"
+        SELECT id           AS "id: StepGraphId",
+               project_id   AS "project_id: ProjectId",
+               workspace_id AS "workspace_id: WorkspaceId",
+               is_override
+          FROM step_graph WHERE id = ANY($1)
+           FOR SHARE
+        "#,
+        &ids,
+    )
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(map_sqlx)?;
+    let workspaces = match scope {
+        GraphScope::Project(project) => sqlx::query_scalar!(
+            r#"
+            SELECT workspace_id AS "workspace_id: WorkspaceId"
+              FROM workspace_project WHERE project_id = $1
+            "#,
+            project.as_uuid(),
+        )
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(map_sqlx)?,
+        GraphScope::Workspace(_) | GraphScope::Library => Vec::new(),
+    };
+    for (column, child) in refs {
+        let node = body
+            .nodes
+            .iter()
+            .find(|node| node.phase.subgraph_graph_id == Some(child))
+            .map_or("", |node| node.phase.name.as_str());
+        let Some(row) = rows.iter().find(|row| row.id == child) else {
+            return Ok(Some(references_no_row(column, child, "step_graph")));
+        };
+        if row.is_override {
+            return Ok(Some(subgraph_graph_is_override(node, child)));
+        }
+        let Some(child_scope) = GraphScope::from_columns(row.project_id, row.workspace_id) else {
+            return Err(StoreError::Backend(format!(
+                "step_graph `{child}` has both project_id and workspace_id (ck_step_graph_owner)"
+            )));
+        };
+        if !subgraph_scope_reaches(scope, child_scope, &workspaces) {
+            return Ok(Some(subgraph_graph_out_of_scope(node, child)));
+        }
+    }
+    Ok(None)
+}
+
 /// The one `INSERT INTO step_graph_phase ... RETURNING` (MOD-137 blueprint §T2.2), so
 /// `create_phase` and `replace_graph` share the statement and its `.sqlx` entry. `updated_at` is
 /// left to the server. The driver's error comes back raw for the caller's [`phase_fk_refused`].
@@ -2987,9 +3055,10 @@ async fn insert_phase<'e, E: PgExecutor<'e>>(
                                       palette, plan_scope, planner_persona_id,
                                       planner_agent_id, planner_model, integrate_persona_id,
                                       integrate_agent_id, integrate_model, max_parts,
-                                      deadline_seconds, judge_agent_id, judge_model)
+                                      deadline_seconds, judge_agent_id, judge_model,
+                                      subgraph_graph_id, subgraph_source)
         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17,
-                $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30)
+                $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32)
         RETURNING id                   AS "id: PhaseId",
                   graph_id             AS "graph_id: StepGraphId",
                   position,
@@ -3020,6 +3089,8 @@ async fn insert_phase<'e, E: PgExecutor<'e>>(
                   deadline_seconds,
                   judge_agent_id       AS "judge_agent_id: AgentId",
                   judge_model,
+                  subgraph_graph_id    AS "subgraph_graph_id: StepGraphId",
+                  subgraph_source      AS "subgraph_source: SubgraphSource",
                   updated_at
         "#,
         phase.id.as_uuid(),
@@ -3052,6 +3123,8 @@ async fn insert_phase<'e, E: PgExecutor<'e>>(
         phase.deadline_seconds,
         phase.judge_agent_id.map(AgentId::as_uuid),
         phase.judge_model.as_deref(),
+        phase.subgraph_graph_id.map(StepGraphId::as_uuid),
+        phase.subgraph_source.map(SubgraphSource::as_str),
     )
     .fetch_one(executor)
     .await
@@ -3130,7 +3203,7 @@ async fn update_kept_phase(
             palette = $19, plan_scope = $20, planner_persona_id = $21, planner_agent_id = $22,
             planner_model = $23, integrate_persona_id = $24, integrate_agent_id = $25,
             integrate_model = $26, max_parts = $27, deadline_seconds = $28, judge_agent_id = $29,
-            judge_model = $30
+            judge_model = $30, subgraph_graph_id = $31, subgraph_source = $32
          WHERE id = $1 AND graph_id = $2
         "#,
         phase.id.as_uuid(),
@@ -3163,6 +3236,8 @@ async fn update_kept_phase(
         phase.deadline_seconds,
         phase.judge_agent_id.map(AgentId::as_uuid),
         phase.judge_model.as_deref(),
+        phase.subgraph_graph_id.map(StepGraphId::as_uuid),
+        phase.subgraph_source.map(SubgraphSource::as_str),
     )
     .execute(conn)
     .await?;
@@ -6714,6 +6789,8 @@ impl WriteStore for PgStore {
                    deadline_seconds,
                    judge_agent_id       AS "judge_agent_id: AgentId",
                    judge_model,
+                   subgraph_graph_id    AS "subgraph_graph_id: StepGraphId",
+                   subgraph_source      AS "subgraph_source: SubgraphSource",
                    updated_at
               FROM step_graph_phase WHERE id = $1
                FOR UPDATE
@@ -6805,6 +6882,8 @@ impl WriteStore for PgStore {
                       deadline_seconds,
                       judge_agent_id       AS "judge_agent_id: AgentId",
                       judge_model,
+                      subgraph_graph_id    AS "subgraph_graph_id: StepGraphId",
+                      subgraph_source      AS "subgraph_source: SubgraphSource",
                       updated_at
             "#,
             id.as_uuid(),
@@ -7028,6 +7107,11 @@ impl WriteStore for PgStore {
             return Err(StoreError::Constraint(references_no_row(
                 column, id, "agent",
             )));
+        }
+        // MOD-143 S6: each subgraph node's graph, read `FOR SHARE` so it stays while this
+        // transaction lives, then `MemStore`'s three refusals in body order.
+        if let Some(refusal) = Box::pin(subgraph_ref_refusal_on(&mut tx, scope, &body)).await? {
+            return Err(StoreError::Constraint(refusal));
         }
 
         // 6. Topology and the node CHECKs, then MOD-138 D9's shared walk validator.
@@ -15325,6 +15409,39 @@ impl PgStore {
                 &held.graph,
                 &held.holder,
                 &held.project,
+            )));
+        }
+        // MOD-143 S6: nor does `step_graph_phase.subgraph_graph_id` (NO ACTION). A holder graph
+        // that goes with the workspace (its own, or its scope row's) does not hold; `MemStore`'s
+        // sentence and order.
+        let held = sqlx::query!(
+            r#"
+            SELECT h.graph AS "graph!", h.holder AS "holder!", h.owner AS "owner!"
+              FROM (SELECT g.name AS graph, hg.name AS holder,
+                           CASE WHEN hp.id IS NOT NULL THEN 'project `' || hp.slug || '`'
+                                WHEN hw.id IS NOT NULL THEN 'workspace `' || hw.slug || '`'
+                                ELSE 'library' END AS owner
+                      FROM step_graph_phase p
+                      JOIN step_graph g ON g.id = p.subgraph_graph_id
+                      JOIN step_graph hg ON hg.id = p.graph_id
+                      LEFT JOIN project hp ON hp.id = hg.project_id
+                      LEFT JOIN workspace hw ON hw.id = hg.workspace_id
+                     WHERE g.workspace_id = $1
+                       AND hg.workspace_id IS DISTINCT FROM $1
+                       AND hp.owner_workspace_id IS DISTINCT FROM $1) h
+             ORDER BY h.graph COLLATE "C", h.holder COLLATE "C", h.owner COLLATE "C"
+             LIMIT 1
+            "#,
+            id.as_uuid(),
+        )
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_sqlx)?;
+        if let Some(held) = held {
+            return Err(StoreError::Constraint(workspace_graph_is_held_by_graph(
+                &held.graph,
+                &held.holder,
+                &held.owner,
             )));
         }
         // MOD-147 A1: a live run of the scope row refuses; everything else the scope row owns

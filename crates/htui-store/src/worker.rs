@@ -1558,6 +1558,10 @@ impl htui_core::store::WorkerHost for PgStore {
     async fn resolve_graph(&self, item: ItemId) -> Result<Option<ResolvedGraph>> {
         PgStore::resolve_graph(self, item).await
     }
+
+    async fn resolve_graph_by_id(&self, graph: StepGraphId) -> Result<Option<ResolvedGraph>> {
+        PgStore::resolve_graph_by_id(self, graph).await
+    }
     async fn phase_agents(&self, phase: PhaseId) -> Result<Vec<PhaseAgent>> {
         PgStore::phase_agents(self, phase).await
     }
@@ -1675,6 +1679,10 @@ impl htui_core::store::WorkerHost for Backend {
     }
     async fn resolve_graph(&self, item: ItemId) -> Result<Option<ResolvedGraph>> {
         Backend::resolve_graph(self, item).await
+    }
+
+    async fn resolve_graph_by_id(&self, graph: StepGraphId) -> Result<Option<ResolvedGraph>> {
+        Backend::resolve_graph_by_id(self, graph).await
     }
     async fn phase_agents(&self, phase: PhaseId) -> Result<Vec<PhaseAgent>> {
         Backend::phase_agents(self, phase).await

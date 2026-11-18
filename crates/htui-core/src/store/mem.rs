@@ -113,8 +113,8 @@ use crate::store::activity::ActivityStore;
 use crate::store::error::{Result, StoreError};
 use crate::store::graph_rules::{
     body_agent_refs, body_persona_refs, default_edges_follow, edge_predicate,
-    graph_body_shape_refusal, graph_body_topology_refusal, graph_body_walk_refusal,
-    graph_usable_by, phase_row_refusal,
+    graph_body_graph_refs, graph_body_shape_refusal, graph_body_topology_refusal,
+    graph_body_walk_refusal, graph_usable_by, phase_row_refusal, subgraph_scope_reaches,
 };
 use crate::store::index_changes::IndexChangesStore;
 use crate::store::indexer_lease::IndexerLeaseStore;
@@ -164,7 +164,8 @@ use crate::store::traits::{
 };
 use crate::store::traits::{
     graph_name_is_taken, override_outside_project, phase_name_is_taken, phase_position_is_taken,
-    workspace_graph_is_held,
+    subgraph_graph_is_override, subgraph_graph_out_of_scope, workspace_graph_is_held,
+    workspace_graph_is_held_by_graph,
 };
 use crate::store::traits::{
     plan_admission_refusal, plan_not_proposed, plan_not_this_planners, plan_revision_taken,
@@ -1200,6 +1201,15 @@ impl MemStore {
     /// Never; the signature matches `PgStore`'s so `Backend` can dispatch over both.
     pub async fn resolve_graph(&self, item: ItemId) -> Result<Option<ResolvedGraph>> {
         Ok(self.read(|state| state.resolve_graph(item)))
+    }
+
+    /// MOD-143 S8: one graph by id, as [`Self::resolve_graph`] reads it after its graph-id lookup.
+    /// `None` when the graph is gone.
+    ///
+    /// # Errors
+    /// Never; the signature matches `PgStore`'s so `Backend` can dispatch over both.
+    pub async fn resolve_graph_by_id(&self, graph: StepGraphId) -> Result<Option<ResolvedGraph>> {
+        Ok(self.read(|state| state.resolve_graph_by_id(graph)))
     }
 
     /// Every `agent_box` row of one box, in `agent_id` byte order.
@@ -5008,6 +5018,33 @@ impl State {
         })
     }
 
+    /// MOD-143 S6: the first subgraph reference of `body` (a graph scoped `scope`) that names no
+    /// graph, an override graph, or a graph `scope` cannot reach ([`subgraph_scope_reaches`]), in
+    /// [`graph_body_graph_refs`] order; `None` when every one passes.
+    fn subgraph_ref_refusal(&self, scope: GraphScope, body: &GraphBody) -> Option<String> {
+        let workspaces = match scope {
+            GraphScope::Project(project) => self.workspaces_of(project),
+            GraphScope::Workspace(_) | GraphScope::Library => Vec::new(),
+        };
+        graph_body_graph_refs(body)
+            .into_iter()
+            .find_map(|(column, child)| {
+                let node = body
+                    .nodes
+                    .iter()
+                    .find(|node| node.phase.subgraph_graph_id == Some(child))
+                    .map_or("", |node| node.phase.name.as_str());
+                let Some(row) = self.graphs.get(&child) else {
+                    return Some(references_no_row(column, child, "step_graph"));
+                };
+                if row.is_override {
+                    return Some(subgraph_graph_is_override(node, child));
+                }
+                (!subgraph_scope_reaches(scope, row.scope, &workspaces))
+                    .then(|| subgraph_graph_out_of_scope(node, child))
+            })
+    }
+
     /// MOD-137 D10 (blueprint §T3.3): decide every refusal on the body and the state, in the
     /// trait's order, then mutate; `write()` has no rollback, so nothing below the last refusal
     /// can fail.
@@ -5079,6 +5116,9 @@ impl State {
             return Err(StoreError::Constraint(references_no_row(
                 column, agent, "agent",
             )));
+        }
+        if let Some(refusal) = self.subgraph_ref_refusal(scope, &body) {
+            return Err(StoreError::Constraint(refusal));
         }
         if let Some(refusal) = graph_body_topology_refusal(graph, &body) {
             return Err(StoreError::Constraint(refusal));
@@ -6589,6 +6629,57 @@ impl State {
             .map(|(graph, holder, project)| workspace_graph_is_held(&graph, &holder, &project))
     }
 
+    /// MOD-143 S6: the first subgraph node naming one of `graphs` from a graph that does not go
+    /// with workspace `id` (neither its own graphs nor those of its scope row `except`), in (graph
+    /// name bytes, holder graph name bytes, owner bytes) order, as
+    /// [`workspace_graph_is_held_by_graph`]'s sentence; `None` while nothing holds them.
+    /// `PgStore`'s holder query has the same order.
+    fn workspace_graph_subgraph_holder(
+        &self,
+        graphs: &HashSet<StepGraphId>,
+        id: WorkspaceId,
+        except: Option<ProjectId>,
+    ) -> Option<String> {
+        let owner = |scope: GraphScope| match scope {
+            GraphScope::Project(project) => format!(
+                "project `{}`",
+                self.projects
+                    .get(&project)
+                    .map_or_else(|| project.to_string(), |row| row.slug.clone())
+            ),
+            GraphScope::Workspace(workspace) => format!(
+                "workspace `{}`",
+                self.workspaces
+                    .get(&workspace)
+                    .map_or_else(|| workspace.to_string(), |row| row.slug.clone())
+            ),
+            GraphScope::Library => "library".to_owned(),
+        };
+        self.phases
+            .iter()
+            .filter_map(|phase| {
+                let child = phase
+                    .subgraph_graph_id
+                    .filter(|child| graphs.contains(child))?;
+                let holder = self.graphs.get(&phase.graph_id)?;
+                let goes = holder.scope == GraphScope::Workspace(id)
+                    || except.is_some_and(|scope| holder.scope == GraphScope::Project(scope));
+                if goes {
+                    return None;
+                }
+                let name = self.graphs.get(&child)?.name.clone();
+                Some((name, holder.name.clone(), owner(holder.scope)))
+            })
+            .min_by(|left, right| {
+                left.0
+                    .as_bytes()
+                    .cmp(right.0.as_bytes())
+                    .then_with(|| left.1.as_bytes().cmp(right.1.as_bytes()))
+                    .then_with(|| left.2.as_bytes().cmp(right.2.as_bytes()))
+            })
+            .map(|(graph, holder, owner)| workspace_graph_is_held_by_graph(&graph, &holder, &owner))
+    }
+
     /// What a workspace delete reaches: its links and its box paths, and no project (D4); since
     /// MOD-137 D3 also its graphs, their phases and their candidates (no new `DeleteReach` field:
     /// blueprint §4 item 9), and since MOD-127 its own toolbox attachments.
@@ -6918,6 +7009,10 @@ impl State {
         // (Postgres answers `23503`), so a held graph refuses the delete before anything goes.
         // MOD-147 D7: the scope row's own holders go with it, so they do not hold.
         if let Some(held) = self.workspace_graph_holder(&graphs, scope) {
+            return Err(StoreError::Constraint(held));
+        }
+        // MOD-143 S6: nor does `step_graph_phase.subgraph_graph_id` (NO ACTION).
+        if let Some(held) = self.workspace_graph_subgraph_holder(&graphs, id, scope) {
             return Err(StoreError::Constraint(held));
         }
         // MOD-147 A1: a live run of the scope row (`RunStatus::is_active`: queued, running,
@@ -10413,6 +10508,12 @@ impl State {
                 .get(&row.kind_id)
                 .map(|kind| kind.default_graph_id)
         })?;
+        self.resolve_graph_by_id(graph_id)
+    }
+
+    /// MOD-143 S8: one graph by id with its phases, candidates, parts and edges, under one lock:
+    /// [`Self::resolve_graph`]'s body after its graph-id lookup. `None` when the graph is gone.
+    fn resolve_graph_by_id(&self, graph_id: StepGraphId) -> Option<ResolvedGraph> {
         let graph = self.graphs.get(&graph_id)?.clone();
         let mut phases: Vec<&StepGraphPhase> = self
             .phases

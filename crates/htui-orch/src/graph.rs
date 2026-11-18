@@ -89,6 +89,13 @@ pub trait GraphSource: Sync {
     /// The backend's own failures.
     async fn resolve_graph(&self, item: ItemId) -> Result<Option<ResolvedGraph>>;
 
+    /// MOD-143 S8: one graph by id, as [`Self::resolve_graph`] reads it after its graph-id lookup:
+    /// a subgraph node's child graph. `None` when the graph is gone.
+    ///
+    /// # Errors
+    /// The backend's own failures.
+    async fn resolve_graph_by_id(&self, graph: StepGraphId) -> Result<Option<ResolvedGraph>>;
+
     /// Rung 1 of ANA-2 §4.1's candidate chain (`:288`): the phase's `phase_agent` rows in
     /// `position` order.
     ///
@@ -2338,6 +2345,7 @@ async fn snapshot_phase<G: GraphSource>(
         palette: phase.palette,
         plan_scope: phase.plan_scope,
         divide: (phase.split == Split::Divide).then(|| divide_block(phase, &row.parts)),
+        subgraph: None,
         mcp: Vec::new(),
         commands: Vec::new(),
         env: Vec::new(),
@@ -2686,6 +2694,8 @@ question and not a test fix. Decide the version bump first, then paste the new d
         env_fails: bool,
         /// How many times `bound_commands` or `bound_env_presets` was asked.
         toolbox_reads: std::sync::atomic::AtomicUsize,
+        /// MOD-143: edits this source's `resolve_graph` answer, a row neither store would write.
+        tamper: Option<fn(&mut ResolvedGraph)>,
     }
 
     impl<'a> TestSource<'a> {
@@ -2702,6 +2712,7 @@ question and not a test fix. Decide the version bump first, then paste the new d
                 command_fails: false,
                 env_fails: false,
                 toolbox_reads: std::sync::atomic::AtomicUsize::new(0),
+                tamper: None,
             }
         }
 
@@ -2718,6 +2729,7 @@ question and not a test fix. Decide the version bump first, then paste the new d
                 command_fails: false,
                 env_fails: false,
                 toolbox_reads: std::sync::atomic::AtomicUsize::new(0),
+                tamper: None,
             }
         }
     }
@@ -2749,7 +2761,14 @@ question and not a test fix. Decide the version bump first, then paste the new d
                     .await?;
                 assert!(matches!(outcome, CasOutcome::Applied(_)), "{outcome:?}");
             }
+            if let (Some(tamper), Some(graph)) = (self.tamper, graph.as_mut()) {
+                tamper(graph);
+            }
             Ok(graph)
+        }
+
+        async fn resolve_graph_by_id(&self, graph: StepGraphId) -> Result<Option<ResolvedGraph>> {
+            self.store.resolve_graph_by_id(graph).await
         }
 
         async fn phase_agents(&self, phase: PhaseId) -> Result<Vec<PhaseAgent>> {

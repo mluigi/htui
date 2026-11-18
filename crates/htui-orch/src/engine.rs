@@ -5339,6 +5339,11 @@ where
                         NodeRole::Integrate | NodeRole::Step => {
                             self.walk_step(row, snapshot, step, &phase).await
                         }
+                        // MOD-143 T2: a placeholder; T4 walks a subgraph row.
+                        NodeRole::Subgraph => Err(StoreError::Constraint(
+                            "a subgraph node is walked from MOD-143 T4 on".into(),
+                        )
+                        .into()),
                     }
                 }
                 None => Ok(None),
@@ -13017,6 +13022,7 @@ mod tests {
             palette: false,
             plan_scope: None,
             divide: None,
+            subgraph: None,
             mcp: Vec::new(),
             commands: Vec::new(),
             env: Vec::new(),
@@ -13965,6 +13971,7 @@ mod tests {
             palette: false,
             plan_scope: None,
             divide: None,
+            subgraph: None,
             mcp: Vec::new(),
             commands: Vec::new(),
             env: Vec::new(),

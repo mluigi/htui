@@ -18,6 +18,7 @@ use crate::store::traits::{
     palette_phase_has_edges, parts_off_divide, phase_name_is_taken, phase_name_refusal,
     phase_part_key_is_taken, phase_position_is_taken, phase_token_budget_refusal,
     retry_limit_negative, row_names_another_graph, row_names_another_phase, split_fan_out_mismatch,
+    subgraph_half_set, subgraph_names_its_own_graph, subgraph_with_split,
 };
 
 /// D7's node CHECKs on one row: `ck_phase_split_fan_out`, then `ck_phase_divide_columns`, then
@@ -26,8 +27,9 @@ use crate::store::traits::{
 /// `ck_phase_split_fan_out`); then a `token_budget` below 1, which no CHECK refuses but
 /// `set_setting`'s `Phase` rung does ([`phase_token_budget_refusal`], review R1 B-L2); then 0003's
 /// `ck_phase_judge_model` (a `judge_model` with no `judge_agent_id`) and its
-/// `deadline_seconds > 0` CHECK (MOD-141 M2 D2). `None` when the row passes. `create_phase` and
-/// `replace_graph` call it.
+/// `deadline_seconds > 0` CHECK (MOD-141 M2 D2); then 0052's `ck_phase_subgraph_pair`,
+/// `ck_phase_subgraph_split` and `ck_phase_subgraph_not_self` (MOD-143 S6). `None` when the row
+/// passes. `create_phase` and `replace_graph` call it.
 #[must_use]
 pub fn phase_row_refusal(phase: &StepGraphPhase) -> Option<String> {
     if (phase.split == Split::Compete) != (phase.fan_out > 1) {
@@ -62,10 +64,22 @@ pub fn phase_row_refusal(phase: &StepGraphPhase) -> Option<String> {
     if phase.judge_model.is_some() && phase.judge_agent_id.is_none() {
         return Some(judge_model_without_agent(&phase.name));
     }
-    phase
-        .deadline_seconds
-        .filter(|seconds| *seconds < 1)
-        .map(|seconds| deadline_below_one(&phase.name, seconds))
+    if let Some(seconds) = phase.deadline_seconds.filter(|seconds| *seconds < 1) {
+        return Some(deadline_below_one(&phase.name, seconds));
+    }
+    subgraph_row_refusal(phase)
+}
+
+/// MOD-143 S6: 0052's three subgraph CHECKs on one row, in their order.
+fn subgraph_row_refusal(phase: &StepGraphPhase) -> Option<String> {
+    if phase.subgraph_graph_id.is_some() != phase.subgraph_source.is_some() {
+        return Some(subgraph_half_set(&phase.name));
+    }
+    let graph = phase.subgraph_graph_id?;
+    if phase.split != Split::None || phase.palette {
+        return Some(subgraph_with_split(&phase.name, phase.split));
+    }
+    (graph == phase.graph_id).then(|| subgraph_names_its_own_graph(&phase.name))
 }
 
 /// The predicate an edge carries, a JSON `null` read as none (review R1 B-L1): serde reads
@@ -314,6 +328,20 @@ pub fn body_agent_refs(body: &GraphBody) -> Vec<(&'static str, AgentId)> {
         );
     }
     refs
+}
+
+/// MOD-143 S6: per node in body order, its `subgraph_graph_id`, as the `(column, id)`
+/// [`references_no_row`](crate::store::references_no_row) words against `"step_graph"`.
+#[must_use]
+pub fn graph_body_graph_refs(body: &GraphBody) -> Vec<(&'static str, StepGraphId)> {
+    body.nodes
+        .iter()
+        .filter_map(|node| {
+            node.phase
+                .subgraph_graph_id
+                .map(|id| ("step_graph_phase.subgraph_graph_id", id))
+        })
+        .collect()
 }
 
 // ---- MOD-138 D9: the walk validator (blueprint §1.4) ----
@@ -680,14 +708,34 @@ pub fn graph_usable_by(scope: GraphScope, project: ProjectId, workspaces: &[Work
     }
 }
 
+/// MOD-143 S6: whether a subgraph node of a graph scoped `parent` may name a graph scoped
+/// `child`. A project graph reaches what [`graph_usable_by`] allows its project (`workspaces`,
+/// that project's workspaces; unread otherwise); a workspace graph reaches its own workspace's
+/// graphs and the library; a library graph reaches the library.
+#[must_use]
+pub fn subgraph_scope_reaches(
+    parent: GraphScope,
+    child: GraphScope,
+    workspaces: &[WorkspaceId],
+) -> bool {
+    match parent {
+        GraphScope::Project(project) => graph_usable_by(child, project, workspaces),
+        GraphScope::Workspace(owner) => {
+            matches!(child, GraphScope::Library) || child == GraphScope::Workspace(owner)
+        }
+        GraphScope::Library => matches!(child, GraphScope::Library),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use chrono::Utc;
 
     use super::{
         WalkEdge, WalkNode, body_agent_refs, body_persona_refs, default_edges_follow,
-        edge_predicate, forward_mask, graph_body_shape_refusal, graph_body_topology_refusal,
-        graph_body_walk_refusal, graph_usable_by, phase_row_refusal, walk_refusal,
+        edge_predicate, forward_mask, graph_body_graph_refs, graph_body_shape_refusal,
+        graph_body_topology_refusal, graph_body_walk_refusal, graph_usable_by, phase_row_refusal,
+        walk_refusal,
     };
     use crate::model::{
         AgentId, CommandQueue, EdgeId, EdgeKind, EdgePredicate, Gate, GraphBody, GraphScope,
@@ -741,6 +789,8 @@ mod tests {
             deadline_seconds: None,
             judge_agent_id: None,
             judge_model: None,
+            subgraph_graph_id: None,
+            subgraph_source: None,
             updated_at: Utc::now(),
         }
     }
@@ -995,6 +1045,95 @@ mod tests {
         assert_eq!(phase_row_refusal(&row), None);
         row.token_budget = None;
         assert_eq!(phase_row_refusal(&row), None);
+    }
+
+    /// MOD-143 S6: 0052's subgraph CHECKs, each sentence verbatim, after every older rule.
+    #[test]
+    fn subgraph_rows_mirror_the_checks() {
+        use crate::model::SubgraphSource;
+        let child = StepGraphId::new();
+        let mut row = phase(Split::None, 1);
+        row.name = "children".to_owned();
+        row.subgraph_graph_id = Some(child);
+        row.subgraph_source = Some(SubgraphSource::Children);
+        assert_eq!(
+            phase_row_refusal(&row),
+            None,
+            "a whole subgraph node passes"
+        );
+
+        let mut half = row.clone();
+        half.subgraph_source = None;
+        assert_eq!(
+            phase_row_refusal(&half).as_deref(),
+            Some(
+                "phase `children` sets only one of subgraph_graph_id and subgraph_source; a \
+                 subgraph node sets both"
+            )
+        );
+        let mut half = row.clone();
+        half.subgraph_graph_id = None;
+        assert!(
+            phase_row_refusal(&half).is_some(),
+            "the source alone is half set"
+        );
+
+        let mut compete = row.clone();
+        compete.split = Split::Compete;
+        compete.fan_out = 2;
+        assert_eq!(
+            phase_row_refusal(&compete).as_deref(),
+            Some(
+                "subgraph node `children` (split `compete`) splits or is a palette node; a \
+                 subgraph node runs with split `none` and is never a palette node"
+            )
+        );
+        let mut palette = row.clone();
+        palette.palette = true;
+        assert_eq!(
+            phase_row_refusal(&palette).as_deref(),
+            Some(
+                "subgraph node `children` (split `none`) splits or is a palette node; a subgraph \
+                 node runs with split `none` and is never a palette node"
+            )
+        );
+
+        let mut own = row.clone();
+        own.subgraph_graph_id = Some(own.graph_id);
+        assert_eq!(
+            phase_row_refusal(&own).as_deref(),
+            Some(
+                "subgraph node `children` names its own graph; a subgraph node runs another graph"
+            )
+        );
+
+        let mut late = own;
+        late.deadline_seconds = Some(0);
+        assert_eq!(
+            phase_row_refusal(&late),
+            Some(deadline_below_one("children", 0)),
+            "the subgraph CHECKs come last"
+        );
+    }
+
+    /// MOD-143 S6: one `subgraph_graph_id` per subgraph node, in body order.
+    #[test]
+    fn graph_refs_walk_subgraph_nodes_in_body_order() {
+        use crate::model::SubgraphSource;
+        let (_, mut body) = body();
+        assert!(graph_body_graph_refs(&body).is_empty());
+        let (first, second) = (StepGraphId::new(), StepGraphId::new());
+        body.nodes[2].phase.subgraph_graph_id = Some(second);
+        body.nodes[2].phase.subgraph_source = Some(SubgraphSource::Planner);
+        body.nodes[0].phase.subgraph_graph_id = Some(first);
+        body.nodes[0].phase.subgraph_source = Some(SubgraphSource::Children);
+        assert_eq!(
+            graph_body_graph_refs(&body),
+            vec![
+                ("step_graph_phase.subgraph_graph_id", first),
+                ("step_graph_phase.subgraph_graph_id", second),
+            ]
+        );
     }
 
     // ---- graph bodies (§T3.2) ----

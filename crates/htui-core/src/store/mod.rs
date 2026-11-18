@@ -25,8 +25,9 @@ pub use draft::{
 pub use error::{Result, StoreError};
 pub use graph_rules::{
     WalkEdge, WalkNode, body_agent_refs, body_persona_refs, default_edges_follow, edge_predicate,
-    forward_mask, graph_body_shape_refusal, graph_body_topology_refusal, graph_body_walk_refusal,
-    graph_usable_by, phase_row_refusal, walk_refusal,
+    forward_mask, graph_body_graph_refs, graph_body_shape_refusal, graph_body_topology_refusal,
+    graph_body_walk_refusal, graph_usable_by, phase_row_refusal, subgraph_scope_reaches,
+    walk_refusal,
 };
 pub use index_changes::IndexChangesStore;
 pub use indexer_lease::{IndexerLeaseStore, PASS_REQUEST_ATTEMPTS, take_or_request_pass};
@@ -73,10 +74,12 @@ pub use traits::{
     run_workspace_for, scope_row_is_deleted_with_its_workspace, scope_row_joins_no_workspace,
     scope_row_run_workspace, scope_row_slug_is_fixed, second_canonical, second_parent,
     skill_body_refusal, skill_patch_refusal, skill_version_key, split_fan_out_mismatch, startable,
-    step_is_not_promotable, step_not_a_part, step_slot_is_taken, summary_names_another_item,
-    winner_is_not_settled, withdrawn_requirement_cited, workspace_attachment_is_alone,
-    workspace_glob_names_a_repo, workspace_gone, workspace_graph_is_held, workspace_has_live_run,
-    workspace_has_stopped_run, workspace_prefix_taken,
+    step_is_not_promotable, step_not_a_part, step_slot_is_taken, subgraph_graph_is_override,
+    subgraph_graph_out_of_scope, subgraph_half_set, subgraph_names_its_own_graph,
+    subgraph_with_split, summary_names_another_item, winner_is_not_settled,
+    withdrawn_requirement_cited, workspace_attachment_is_alone, workspace_glob_names_a_repo,
+    workspace_gone, workspace_graph_is_held, workspace_graph_is_held_by_graph,
+    workspace_has_live_run, workspace_has_stopped_run, workspace_prefix_taken,
 };
 pub use worker::{RecorderStore, RelayStore, WorkerHost, WorkerStore};
 pub use worker_log::WorkerLogStore;

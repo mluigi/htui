@@ -192,7 +192,7 @@ pub use kind::{
     CommandQueue, EdgeKind, EdgePredicate, Gate, GraphBody, GraphScope, Isolation, ItemKind,
     ItemKindPatch, NewItemKind, NewPromptTemplate, NewStepGraph, NodeBody, PhaseAgent, PhasePart,
     PhasePatch, PlanScope, ProjectSettings, PromptTemplate, ResolvedGraph, ResolvedPhase, Split,
-    StepGraph, StepGraphEdge, StepGraphPatch, StepGraphPhase,
+    StepGraph, StepGraphEdge, StepGraphPatch, StepGraphPhase, SubgraphSource,
 };
 pub use link::{
     ArtifactLinkKind, DocumentLink, DocumentRef, ItemArtifactLink, ItemLink, LinkEdge, LinkGraph,
@@ -270,10 +270,11 @@ pub use run::{
     RunStepSummary, RunStepTree, RunSummary, RuntimeChanges, STAGE_KEYS, SnapshotCandidate,
     SnapshotCapture, SnapshotCaptureModel, SnapshotCommand, SnapshotDivide, SnapshotEdge,
     SnapshotEnvPreset, SnapshotGraph, SnapshotJudge, SnapshotMcpServer, SnapshotPart,
-    SnapshotPhase, SnapshotSeat, SnapshotSettings, SnapshotSource, SnapshotTemplate,
-    SnapshotToolbox, SourceHow, StepOpening, StepOutcome, StepRole, StepStatus, StoredCommandLog,
-    TIMESTAMPTZ_DIGITS, TogglePick, ToolCallCount, VerifyOutcome, default_snapshot_edges,
-    edge_sort_key, latest_graph_run, latest_live_graph_run, prompt_summary, sort_snapshot_edges,
+    SnapshotPhase, SnapshotSeat, SnapshotSettings, SnapshotSource, SnapshotSubgraph,
+    SnapshotTemplate, SnapshotToolbox, SourceHow, StepOpening, StepOutcome, StepRole, StepStatus,
+    StoredCommandLog, TIMESTAMPTZ_DIGITS, TogglePick, ToolCallCount, VerifyOutcome,
+    default_snapshot_edges, edge_sort_key, latest_graph_run, latest_live_graph_run, prompt_summary,
+    sort_snapshot_edges,
 };
 pub use scope::{PromptScope, Scope};
 pub use skill::{
@@ -547,10 +548,16 @@ mod tests {
         );
     }
 
+    /// `0052_subgraph_nodes.sql`'s `ck_phase_subgraph_source` (MOD-143 S6), in its order.
+    #[test]
+    fn subgraph_source_matches_check_list() {
+        check_enum(SubgraphSource::ALL, &["children", "planner"]);
+    }
+
     /// MOD-138 D1: the snapshot v2 vocabularies (JSON only; no `CHECK` backs them).
     #[test]
     fn snapshot_v2_enums_round_trip() {
-        check_enum(NodeRole::ALL, &["step", "planner", "integrate"]);
+        check_enum(NodeRole::ALL, &["step", "planner", "integrate", "subgraph"]);
         check_enum(SourceHow::ALL, &["pin", "kind_default"]);
         check_enum(RuntimeChanges::ALL, &["off", "ask", "automatic"]);
         assert_eq!(NodeRole::default(), NodeRole::Step);

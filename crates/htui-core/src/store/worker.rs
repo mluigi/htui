@@ -888,6 +888,11 @@ pub trait WorkerHost: Clone + Send + Sync + 'static {
         &self,
         item: ItemId,
     ) -> impl Future<Output = Result<Option<ResolvedGraph>>> + Send;
+    /// `Backend::resolve_graph_by_id` (MOD-143 S8).
+    fn resolve_graph_by_id(
+        &self,
+        graph: StepGraphId,
+    ) -> impl Future<Output = Result<Option<ResolvedGraph>>> + Send;
     /// `Backend::phase_agents`.
     fn phase_agents(&self, phase: PhaseId) -> impl Future<Output = Result<Vec<PhaseAgent>>> + Send;
     /// `Backend::prompt_template`.

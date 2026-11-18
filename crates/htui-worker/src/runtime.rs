@@ -5176,6 +5176,13 @@ mod queue_store_errors {
         async fn resolve_graph(&self, item: ItemId) -> Result<Option<ResolvedGraph>> {
             WorkerHost::resolve_graph(&self.inner, item).await
         }
+
+        async fn resolve_graph_by_id(
+            &self,
+            graph: htui_core::model::StepGraphId,
+        ) -> Result<Option<ResolvedGraph>> {
+            WorkerHost::resolve_graph_by_id(&self.inner, graph).await
+        }
         async fn phase_agents(&self, phase: PhaseId) -> Result<Vec<PhaseAgent>> {
             WorkerHost::phase_agents(&self.inner, phase).await
         }

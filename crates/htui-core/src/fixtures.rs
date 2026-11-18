@@ -1580,6 +1580,7 @@ fn demo_graph_snapshot() -> Value {
                 palette: false,
                 plan_scope: None,
                 divide: None,
+                subgraph: None,
                 mcp: Vec::new(),
                 commands: Vec::new(),
                 env: Vec::new(),

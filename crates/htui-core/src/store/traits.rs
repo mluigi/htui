@@ -4845,6 +4845,52 @@ pub fn deadline_below_one(phase: &str, seconds: i32) -> String {
     format!("phase `{phase}` has deadline_seconds {seconds}; a step deadline is at least 1 second")
 }
 
+/// `ck_phase_subgraph_pair` (MOD-143 S6), in words: a subgraph node names its graph and its
+/// source together.
+#[must_use]
+pub fn subgraph_half_set(node: &str) -> String {
+    format!(
+        "phase `{node}` sets only one of subgraph_graph_id and subgraph_source; a subgraph node \
+         sets both"
+    )
+}
+
+/// `ck_phase_subgraph_split` (MOD-143 S6), in words: a subgraph node is split `none` and never a
+/// palette node.
+#[must_use]
+pub fn subgraph_with_split(node: &str, split: Split) -> String {
+    format!(
+        "subgraph node `{node}` (split `{split}`) splits or is a palette node; a subgraph node runs \
+         with split `none` and is never a palette node"
+    )
+}
+
+/// `ck_phase_subgraph_not_self` (MOD-143 S6), in words.
+#[must_use]
+pub fn subgraph_names_its_own_graph(node: &str) -> String {
+    format!("subgraph node `{node}` names its own graph; a subgraph node runs another graph")
+}
+
+/// MOD-143 S6: a subgraph node names an override graph, a per-item clone that is no graph of a
+/// scope (a store check, not a CHECK).
+#[must_use]
+pub fn subgraph_graph_is_override(node: &str, graph: StepGraphId) -> String {
+    format!(
+        "subgraph node `{node}` names override graph `{graph}`; an override graph is a per-item \
+         clone and runs no subgraph"
+    )
+}
+
+/// MOD-143 S6: a subgraph node names a graph its own graph's scope cannot reach: a project graph
+/// reaches its project's, its workspaces' and the library's graphs, a workspace graph its own
+/// workspace's and the library's, and a library graph the library's.
+#[must_use]
+pub fn subgraph_graph_out_of_scope(node: &str, graph: StepGraphId) -> String {
+    format!(
+        "subgraph node `{node}` names step_graph `{graph}`, which its graph's scope cannot reach"
+    )
+}
+
 /// MOD-137 D8: only a `divide` node has `phase_part` rows (a store check, not a CHECK).
 #[must_use]
 pub fn parts_off_divide(phase: &str, split: Split) -> String {
@@ -4899,6 +4945,18 @@ pub fn workspace_graph_is_held(graph: &str, holder: &str, project: &str) -> Stri
     format!(
         "step_graph `{graph}` of this workspace is held by {holder} of project `{project}`; point \
          it at another graph before deleting the workspace"
+    )
+}
+
+/// MOD-143 S6: `delete_workspace` would delete a graph that a subgraph node of graph `holder`
+/// names, where `owner` is the holder graph's own scope (`project <slug>`, `workspace <slug>` or
+/// `library`); `fk_step_graph_phase_subgraph` does not cascade, so the delete is refused before it
+/// writes anything.
+#[must_use]
+pub fn workspace_graph_is_held_by_graph(graph: &str, holder: &str, owner: &str) -> String {
+    format!(
+        "step_graph `{graph}` of this workspace is run by a subgraph node of step_graph `{holder}` \
+         of {owner}; point the node at another graph before deleting the workspace"
     )
 }
 

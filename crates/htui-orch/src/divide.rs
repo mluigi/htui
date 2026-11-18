@@ -19,17 +19,19 @@ use crate::status::{PlanCap, RunFailure, latest_at, may_attempt};
 pub fn divided_name(phase: &SnapshotPhase) -> &str {
     match phase.role {
         NodeRole::Planner => phase.name.strip_suffix(PLAN_SUFFIX).unwrap_or(&phase.name),
-        NodeRole::Step | NodeRole::Integrate => &phase.name,
+        NodeRole::Step | NodeRole::Integrate | NodeRole::Subgraph => &phase.name,
     }
 }
 
-/// The row role a node's `Cursor::Create` writes: Step→Step, Planner→Planner, Integrate→Integrate.
+/// The row role a node's `Cursor::Create` writes: Step→Step, Planner→Planner, Integrate→Integrate,
+/// Subgraph→Subgraph (MOD-143 S8).
 #[must_use]
 pub const fn row_role(node: NodeRole) -> StepRole {
     match node {
         NodeRole::Step => StepRole::Step,
         NodeRole::Planner => StepRole::Planner,
         NodeRole::Integrate => StepRole::Integrate,
+        NodeRole::Subgraph => StepRole::Subgraph,
     }
 }
 
@@ -137,7 +139,8 @@ fn canonical(value: &Value, out: &mut String) {
 /// D8 (ANA-33 §7.8): planned sessions. Step: `fan_out` + 1 for a judged `fan_out > 1`;
 /// Planner: 1 if `divide.planner.agent_id` is set, else 0, plus its parts — `admitting.1` when
 /// `admitting == Some((planner position, n))`, else `divide.default_parts.len()`;
-/// Integrate: 1. Retries and rounds never count.
+/// Integrate: 1. Subgraph: 0, since its child runs are runs of their own (MOD-143 S8). Retries and
+/// rounds never count.
 #[must_use]
 pub fn planned_sessions(phases: &[SnapshotPhase], admitting: Option<(i32, u32)>) -> u32 {
     phases
@@ -162,6 +165,7 @@ pub fn planned_sessions(phases: &[SnapshotPhase], admitting: Option<(i32, u32)>)
                 planner.saturating_add(parts)
             }
             NodeRole::Integrate => 1,
+            NodeRole::Subgraph => 0,
         })
         .fold(0, u32::saturating_add)
 }

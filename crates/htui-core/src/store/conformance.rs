@@ -7832,6 +7832,8 @@ fn new_phase(graph: StepGraphId, position: i32, name: &str) -> StepGraphPhase {
         deadline_seconds: None,
         judge_agent_id: None,
         judge_model: None,
+        subgraph_graph_id: None,
+        subgraph_source: None,
         updated_at: Utc::now(),
     }
 }
@@ -24210,6 +24212,7 @@ async fn a_finished_snapshot_defaults_a_verdict_to_concluded<S: WriteStore>(stor
         palette: false,
         plan_scope: None,
         divide: None,
+        subgraph: None,
         mcp: Vec::new(),
         commands: Vec::new(),
         env: Vec::new(),
@@ -52217,6 +52220,7 @@ async fn liveness_reads_leases_stored_events_deadlines_and_windows<S: WriteStore
         palette: false,
         plan_scope: None,
         divide: None,
+        subgraph: None,
         mcp: Vec::new(),
         commands: Vec::new(),
         env: Vec::new(),

@@ -2,7 +2,7 @@
 
 use htui_core::model::{
     Agent, AgentBox, AgentId, BoundCommand, BoundEnvPreset, BoundMcp, BoundSkill, BoxId, ItemId,
-    PhaseAgent, PhaseId, ProjectId, PromptTemplate, ResolveScope, ResolvedGraph,
+    PhaseAgent, PhaseId, ProjectId, PromptTemplate, ResolveScope, ResolvedGraph, StepGraphId,
 };
 use htui_core::store::Result as StoreResult;
 use htui_orch::GraphSource;
@@ -20,6 +20,10 @@ pub struct HostGraphs<H>(pub H);
 impl<H: htui_core::store::WorkerHost> GraphSource for HostGraphs<H> {
     async fn resolve_graph(&self, item: ItemId) -> StoreResult<Option<ResolvedGraph>> {
         self.0.resolve_graph(item).await
+    }
+
+    async fn resolve_graph_by_id(&self, graph: StepGraphId) -> StoreResult<Option<ResolvedGraph>> {
+        self.0.resolve_graph_by_id(graph).await
     }
 
     async fn phase_agents(&self, phase: PhaseId) -> StoreResult<Vec<PhaseAgent>> {

@@ -329,6 +329,17 @@ str_enum!(
 );
 
 str_enum!(
+    /// `step_graph_phase.subgraph_source` (MOD-143 S6, `ck_phase_subgraph_source`): where a
+    /// subgraph node finds the items its child runs run.
+    SubgraphSource {
+        /// The parent item's open children (`item_children`).
+        Children => "children",
+        /// The items a planner names; stored, and refused at resolve until MOD-140.
+        Planner => "planner",
+    }
+);
+
+str_enum!(
     /// `step_graph_edge.kind` (MOD-137 D6).
     EdgeKind {
         /// Unconditional successor.
@@ -583,6 +594,14 @@ pub struct StepGraphPhase {
     /// (`ck_phase_judge_model`).
     #[serde(default)]
     pub judge_model: Option<String>,
+    /// `step_graph_phase.subgraph_graph_id` (MOD-143 S6): the graph a subgraph node runs for each
+    /// child item; `None` on every other node. Set together with [`Self::subgraph_source`].
+    #[serde(default)]
+    pub subgraph_graph_id: Option<StepGraphId>,
+    /// `step_graph_phase.subgraph_source` (MOD-143 S6): where a subgraph node finds its child
+    /// items; `None` on every other node.
+    #[serde(default)]
+    pub subgraph_source: Option<SubgraphSource>,
     /// `step_graph_phase.updated_at`.
     pub updated_at: DateTime<Utc>,
 }

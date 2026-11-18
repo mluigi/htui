@@ -294,6 +294,8 @@ pub fn phase_row(
         deadline_seconds: None,
         judge_agent_id: None,
         judge_model: None,
+        subgraph_graph_id: None,
+        subgraph_source: None,
         updated_at: now,
     }
 }
