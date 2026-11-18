@@ -77,7 +77,7 @@ use crate::model::{
     EnvValue, McpServer, McpServerId, McpServerPatch, McpTransport, NewMcpServer,
     mcp_server_patch_refusal, new_mcp_server_refusal,
 };
-use crate::model::{IndexChanges, ProjectChanges};
+use crate::model::{IndexChanges, ProjectChanges, StepTranscript, TranscriptKey};
 use crate::model::{IndexedCollection, IndexerLease, LeaseTake, LeaseTurn};
 use crate::model::{
     IntegrateMode, IntegrateSnapshot, Integration, IntegrationState, LandOutcome, RefusedLanding,
@@ -4638,7 +4638,8 @@ async fn take_or_request_pass_takes_a_free_lease_and_asks_a_live_holder<
 /// so [`run_all_index_changes`] builds a fresh store per case. Every `since` is the store's own
 /// [`IndexChangesStore::index_clock`], never the test's clock; a document's `created_at` is its
 /// writer's on both stores, so a document to be listed is stamped a second after `since` and one
-/// to be left out a second before it.
+/// to be left out a second before it; a note's is too (MOD-112 M3). MOD-112 M3's transcript cases
+/// append to the demo's `STEP_PLAN` under [`StepFence::Unleased`]: demo runs carry no lease owner.
 pub const INDEX_CHANGES_CASES: &[&str] = &[
     "index_changes_list_an_item_minted_or_edited_after_since",
     "index_changes_list_an_item_whose_status_moved",
@@ -4647,6 +4648,12 @@ pub const INDEX_CHANGES_CASES: &[&str] = &[
     "index_changes_list_an_owner_document_of_a_project_or_a_scope_row",
     "index_changes_leave_out_rows_before_since_and_projects_not_asked",
     "the_index_clock_brackets_a_write",
+    "index_changes_list_an_item_that_gained_a_note",
+    "index_notes_list_every_note_of_the_projects_items",
+    "index_transcripts_list_item_run_steps_past_the_cursor",
+    "index_transcripts_leave_out_a_chat_without_an_item",
+    "index_transcript_heads_are_each_item_run_steps_last_seq",
+    "index_events_read_the_named_events_in_order",
 ];
 
 /// Runs one [`INDEX_CHANGES_CASES`] case by name against an already-loaded store. Every arm is
@@ -4687,6 +4694,27 @@ async fn run_index_changes_case_inline<S: WriteStore + IndexChangesStore>(name: 
         }
         "the_index_clock_brackets_a_write" => {
             Box::pin(the_index_clock_brackets_a_write(store)).await;
+        }
+        "index_changes_list_an_item_that_gained_a_note" => {
+            Box::pin(index_changes_list_an_item_that_gained_a_note(store)).await;
+        }
+        "index_notes_list_every_note_of_the_projects_items" => {
+            Box::pin(index_notes_list_every_note_of_the_projects_items(store)).await;
+        }
+        "index_transcripts_list_item_run_steps_past_the_cursor" => {
+            Box::pin(index_transcripts_list_item_run_steps_past_the_cursor(store)).await;
+        }
+        "index_transcripts_leave_out_a_chat_without_an_item" => {
+            Box::pin(index_transcripts_leave_out_a_chat_without_an_item(store)).await;
+        }
+        "index_transcript_heads_are_each_item_run_steps_last_seq" => {
+            Box::pin(index_transcript_heads_are_each_item_run_steps_last_seq(
+                store,
+            ))
+            .await;
+        }
+        "index_events_read_the_named_events_in_order" => {
+            Box::pin(index_events_read_the_named_events_in_order(store)).await;
         }
         other => panic!(
             "unknown index changes case `{other}`; INDEX_CHANGES_CASES and run_index_changes_case \
@@ -5137,6 +5165,7 @@ async fn index_changes_leave_out_rows_before_since_and_projects_not_asked<
                 items: [elsewhere.id, agy_before.id].into(),
                 requirements: [elsewhere_requirement.id].into(),
                 owner_documents: [elsewhere_doc.id].into(),
+                ..ProjectChanges::default()
             }
         )]),
         "{CASE}: asked, agy answers; htui still has no entry"
@@ -5158,6 +5187,344 @@ async fn the_index_clock_brackets_a_write<S: WriteStore + IndexChangesStore>(sto
         before <= row.updated_at && row.updated_at <= after,
         "{CASE}: {before} <= {} <= {after}",
         row.updated_at
+    );
+}
+
+/// MOD-112 M3 plan D8: an item that gained a note created after `since` is listed under
+/// `noted_items`, not `items` (a note never moves its item's own points); a note before `since`
+/// is not listed, nor is a project not asked about.
+async fn index_changes_list_an_item_that_gained_a_note<S: WriteStore + IndexChangesStore>(
+    store: &S,
+) {
+    const CASE: &str = "index_changes_list_an_item_that_gained_a_note";
+    let since = index_since(CASE, store).await;
+    for (item, seconds) in [
+        (ids::HTUI_FEAT_1, 1),
+        (ids::HTUI_FEAT_3, -1),
+        (ids::AGY_ANA_1, 1),
+    ] {
+        store
+            .add_note(NewNote {
+                created_at: stamp_from(since, seconds),
+                ..new_note(item, ids::USER, None)
+            })
+            .await
+            .expect(CASE);
+    }
+    let noted = |item: ItemId| ProjectChanges {
+        noted_items: [item].into(),
+        ..ProjectChanges::default()
+    };
+    assert_eq!(
+        index_changes_of(CASE, store, &[ids::PROJECT_HTUI], since).await,
+        index_changes_with([(ids::PROJECT_HTUI, noted(ids::HTUI_FEAT_1))]),
+        "{CASE}: the note after `since` lists its item; the one before does not, nor agy's"
+    );
+    assert_eq!(
+        index_changes_of(CASE, store, &[ids::PROJECT_HTUI, ids::PROJECT_AGY], since).await,
+        index_changes_with([
+            (ids::PROJECT_HTUI, noted(ids::HTUI_FEAT_1)),
+            (ids::PROJECT_AGY, noted(ids::AGY_ANA_1)),
+        ]),
+        "{CASE}: asked, agy's noted item is listed too"
+    );
+}
+
+/// MOD-112 M3 plan D8: `index_notes` answers every note of the project's items in
+/// `(created_at, id)` order, a person's and an agent's (with its step) alike, and no other
+/// project's.
+async fn index_notes_list_every_note_of_the_projects_items<S: WriteStore + IndexChangesStore>(
+    store: &S,
+) {
+    const CASE: &str = "index_notes_list_every_note_of_the_projects_items";
+    let demo = store.index_notes(ids::PROJECT_HTUI).await.expect(CASE);
+    assert_eq!(
+        demo.iter()
+            .map(|note| (note.id, note.via_step_id))
+            .collect::<Vec<_>>(),
+        vec![(ids::NOTE_1, None), (ids::NOTE_2, None)],
+        "{CASE}: the demo's two notes, oldest first, by a person"
+    );
+
+    let since = index_since(CASE, store).await;
+    let agent = store
+        .add_note(NewNote {
+            created_at: stamp_from(since, 1),
+            ..new_note(ids::HTUI_FEAT_1, ids::USER, Some(ids::STEP_PLAN))
+        })
+        .await
+        .expect(CASE);
+    let agy = store
+        .add_note(NewNote {
+            created_at: stamp_from(since, 1),
+            ..new_note(ids::AGY_ANA_1, ids::USER, None)
+        })
+        .await
+        .expect(CASE);
+    let htui = store.index_notes(ids::PROJECT_HTUI).await.expect(CASE);
+    assert_eq!(
+        htui.last(),
+        Some(&agent),
+        "{CASE}: the agent's note round-trips, last"
+    );
+    assert_eq!(htui.len(), 3, "{CASE}: the demo's two and the agent's");
+    assert_eq!(
+        htui.last().and_then(|note| note.via_step_id),
+        Some(ids::STEP_PLAN),
+        "{CASE}: the agent's note keeps its step"
+    );
+    assert_eq!(
+        htui,
+        store.notes(ids::HTUI_FEAT_1).await.expect(CASE),
+        "{CASE}: every htui note is on FEAT-1, so the item's own read answers the same"
+    );
+    assert_eq!(
+        store.index_notes(ids::PROJECT_AGY).await.expect(CASE),
+        vec![agy],
+        "{CASE}: agy's listing holds its own note and none of htui's"
+    );
+}
+
+/// `STEP_PLAN`'s listing: `RUN_1` of `htui` `FEAT-1`, phase `plan`, with `head` and `keys`.
+fn plan_transcript(head: i32, keys: &[(i32, EventKind)]) -> StepTranscript {
+    StepTranscript {
+        project_id: ids::PROJECT_HTUI,
+        item_id: ids::HTUI_FEAT_1,
+        run_id: ids::RUN_1,
+        step_id: ids::STEP_PLAN,
+        phase: "plan".to_owned(),
+        head,
+        events: keys
+            .iter()
+            .map(|&(seq, kind)| TranscriptKey { seq, turn: 0, kind })
+            .collect(),
+    }
+}
+
+/// Appends seq 8 `assistant_text` and seq 9 `tool_result` to `STEP_PLAN`, whose demo log ends
+/// at seq 7; the tool result is the demo's own seq 4 moved, so its payload is a legal one.
+async fn append_plan_tail<S: WriteStore>(case: &str, store: &S) {
+    let log = store
+        .step_events(ids::STEP_PLAN)
+        .await
+        .expect(case)
+        .expect("STEP_PLAN has a cached log");
+    let tool_result = log
+        .iter()
+        .find(|event| event.kind == EventKind::ToolResult)
+        .expect("the demo log holds a tool result");
+    let tail = [
+        chat_event(ids::STEP_PLAN, 8),
+        SessionEvent {
+            seq: 9,
+            ..tool_result.clone()
+        },
+    ];
+    assert_eq!(
+        store
+            .append_events(StepFence::Unleased, &tail)
+            .await
+            .expect(case),
+        2,
+        "{case}: both tail events land"
+    );
+}
+
+/// `projects`' transcripts past `after`, or a panic naming the case.
+async fn transcripts_of<S: IndexChangesStore>(
+    case: &str,
+    store: &S,
+    projects: &[ProjectId],
+    after: &[(StepId, i32)],
+) -> Vec<StepTranscript> {
+    store
+        .index_transcripts(projects, &after.iter().copied().collect())
+        .await
+        .expect(case)
+}
+
+/// MOD-112 M3 plan D6, D8: with an empty cursor every step of an item run with events is listed
+/// with its head and its transcript keys, in step-id order; a step at its head is not; a step
+/// whose new events are partly transcript lists only those; a step whose new events are none of
+/// the four is listed without keys. A project not asked about is not answered.
+async fn index_transcripts_list_item_run_steps_past_the_cursor<
+    S: WriteStore + IndexChangesStore,
+>(
+    store: &S,
+) {
+    const CASE: &str = "index_transcripts_list_item_run_steps_past_the_cursor";
+    use EventKind::{AssistantText, Plan, Prompt};
+
+    // An agy item run's step with one event, so the project filter has something to leave out.
+    let agy_step = new_run_step(ids::RUN_7, 0, 1, 0);
+    let agy_step_id = agy_step.id;
+    store.create_step(agy_step).await.expect(CASE);
+    store
+        .append_events(StepFence::Unleased, &[chat_event(agy_step_id, 0)])
+        .await
+        .expect(CASE);
+    let agy = StepTranscript {
+        project_id: ids::PROJECT_AGY,
+        item_id: ids::AGY_ANA_1,
+        run_id: ids::RUN_7,
+        step_id: agy_step_id,
+        phase: "implement".to_owned(),
+        head: 0,
+        events: vec![TranscriptKey {
+            seq: 0,
+            turn: 0,
+            kind: AssistantText,
+        }],
+    };
+
+    let demo = plan_transcript(7, &[(0, Prompt), (1, AssistantText), (5, Plan)]);
+    assert_eq!(
+        transcripts_of(CASE, store, &[ids::PROJECT_HTUI], &[]).await,
+        vec![demo.clone()],
+        "{CASE}: STEP_PLAN is htui's one step with events; agy's is not asked"
+    );
+    let mut both = vec![demo, agy.clone()];
+    both.sort_by_key(|step| step.step_id);
+    assert_eq!(
+        transcripts_of(CASE, store, &[ids::PROJECT_HTUI, ids::PROJECT_AGY], &[]).await,
+        both,
+        "{CASE}: both projects asked, in step-id order"
+    );
+    assert!(
+        transcripts_of(CASE, store, &[], &[]).await.is_empty(),
+        "{CASE}: no project asked, none answered"
+    );
+    assert!(
+        transcripts_of(CASE, store, &[ids::PROJECT_HTUI], &[(ids::STEP_PLAN, 7)])
+            .await
+            .is_empty(),
+        "{CASE}: a step at its head is not listed"
+    );
+
+    append_plan_tail(CASE, store).await;
+    assert_eq!(
+        transcripts_of(CASE, store, &[ids::PROJECT_HTUI], &[(ids::STEP_PLAN, 7)]).await,
+        vec![plan_transcript(9, &[(8, AssistantText)])],
+        "{CASE}: past seq 7, the new text is a key and the tool result only moves the head"
+    );
+    assert_eq!(
+        transcripts_of(CASE, store, &[ids::PROJECT_HTUI], &[(ids::STEP_PLAN, 8)]).await,
+        vec![plan_transcript(9, &[])],
+        "{CASE}: past seq 8, only the tool result is new, so the step is listed without keys"
+    );
+    assert_eq!(
+        transcripts_of(
+            CASE,
+            store,
+            &[ids::PROJECT_AGY],
+            &[(ids::STEP_PLAN, 9), (agy_step_id, -1)]
+        )
+        .await,
+        vec![agy],
+        "{CASE}: an entry of -1 is the empty cursor's, and a cursor of another project's step \
+         is ignored"
+    );
+}
+
+/// MOD-112 M3 plan D6: a free-standing chat (`run.item_id` NULL) is never listed, whatever it
+/// recorded.
+async fn index_transcripts_leave_out_a_chat_without_an_item<S: WriteStore + IndexChangesStore>(
+    store: &S,
+) {
+    const CASE: &str = "index_transcripts_leave_out_a_chat_without_an_item";
+    let chat = ChatRunSpec::mint(
+        ids::PROJECT_HTUI,
+        ids::BOX,
+        ids::USER,
+        Some(ids::AGENT_CLAUDE),
+        Some("sonnet".to_owned()),
+    );
+    store.start_chat_run(&chat).await.expect(CASE);
+    store
+        .append_events(
+            StepFence::Unleased,
+            &[chat_event(chat.step_id, 0), chat_event(chat.step_id, 1)],
+        )
+        .await
+        .expect(CASE);
+    assert!(
+        transcripts_of(CASE, store, &[ids::PROJECT_HTUI], &[])
+            .await
+            .iter()
+            .all(|step| step.step_id != chat.step_id && step.run_id != chat.run_id),
+        "{CASE}: the chat's step is not listed"
+    );
+    let heads = store
+        .index_transcript_heads(&[ids::PROJECT_HTUI])
+        .await
+        .expect(CASE);
+    assert!(
+        !heads.contains_key(&chat.step_id),
+        "{CASE}: nor has it a head: {heads:?}"
+    );
+}
+
+/// MOD-112 M3 plan D8: a head is the step's last `seq` over every kind; a step without events
+/// has none, and a project not asked about answers none.
+async fn index_transcript_heads_are_each_item_run_steps_last_seq<
+    S: WriteStore + IndexChangesStore,
+>(
+    store: &S,
+) {
+    const CASE: &str = "index_transcript_heads_are_each_item_run_steps_last_seq";
+    let heads = |projects: &'static [ProjectId]| async move {
+        store.index_transcript_heads(projects).await.expect(CASE)
+    };
+    assert_eq!(
+        heads(&[ids::PROJECT_HTUI]).await,
+        std::collections::BTreeMap::from([(ids::STEP_PLAN, 7)]),
+        "{CASE}: STEP_PLAN ends at seq 7 (a `done`); the demo's other steps have no events"
+    );
+    assert!(heads(&[ids::PROJECT_AGY]).await.is_empty(), "{CASE}: agy");
+    assert!(heads(&[]).await.is_empty(), "{CASE}: no project asked");
+    append_plan_tail(CASE, store).await;
+    assert_eq!(
+        heads(&[ids::PROJECT_HTUI, ids::PROJECT_AGY]).await,
+        std::collections::BTreeMap::from([(ids::STEP_PLAN, 9)]),
+        "{CASE}: the tool result at seq 9 is the head, though no transcript kind"
+    );
+}
+
+/// MOD-112 M3 plan D8: `index_events` reads the named events whole, `(step, seq)` ascending,
+/// skips a key with no row and never reads `raw`.
+async fn index_events_read_the_named_events_in_order<S: WriteStore + IndexChangesStore>(store: &S) {
+    const CASE: &str = "index_events_read_the_named_events_in_order";
+    let log = store
+        .step_events(ids::STEP_PLAN)
+        .await
+        .expect(CASE)
+        .expect("STEP_PLAN has a cached log");
+    let expected: Vec<SessionEvent> = [0, 5]
+        .into_iter()
+        .map(|seq| SessionEvent {
+            raw: None,
+            ..log
+                .iter()
+                .find(|event| event.seq == seq)
+                .expect("the demo log has seqs 0 and 5")
+                .clone()
+        })
+        .collect();
+    assert_eq!(
+        store
+            .index_events(&[
+                (ids::STEP_PLAN, 5),
+                (ids::STEP_PLAN, 0),
+                (ids::STEP_PLAN, 99)
+            ])
+            .await
+            .expect(CASE),
+        expected,
+        "{CASE}: seq 0 then 5; 99 has no row"
+    );
+    assert!(
+        store.index_events(&[]).await.expect(CASE).is_empty(),
+        "{CASE}: no key, no event"
     );
 }
 

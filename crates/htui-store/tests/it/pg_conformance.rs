@@ -293,8 +293,8 @@ async fn pg_store_index_changes_conformance() {
 
     assert_eq!(
         conformance::INDEX_CHANGES_CASES.len(),
-        7,
-        "MOD-159 M2's seven change-read cases, as `mem_store.rs` pins them"
+        13,
+        "MOD-159 M2's seven and MOD-112 M3's six change-read cases, as `mem_store.rs` pins them"
     );
     for name in conformance::INDEX_CHANGES_CASES {
         let Some(db) = Box::pin(common::demo_db()).await else {

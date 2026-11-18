@@ -166,7 +166,7 @@ pub use ids::{
 };
 pub use indexer::{
     IndexChanges, IndexCursor, IndexedCollection, IndexerLease, LeaseTake, LeaseTurn,
-    ProjectChanges,
+    ProjectChanges, StepTranscript, TranscriptKey,
 };
 pub use integration::{IntegrateMode, Integration, IntegrationState, LandOutcome, run_branch_name};
 pub use item::{

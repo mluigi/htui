@@ -1,6 +1,6 @@
 //! The knowledge index's collections and the lease that names their one indexer (MOD-159 M1,
 //! plan D1, D3; `0038_indexer_lease.sql`), what changed since a pass (MOD-159 M2, plan D2, D3),
-//! and a pass request (MOD-159 M3, plan D2, D4).
+//! a pass request (MOD-159 M3, plan D2, D4), and notes and transcripts (MOD-112 M3, plan D6, D8).
 //!
 //! Each workspace has its own Qdrant collection and there is one global one
 //! ([`IndexedCollection`]). Exactly one htui process indexes a collection: the holder of its
@@ -12,7 +12,9 @@
 //! Between full reconciles the indexer runs incremental passes: [`IndexCursor`] is where the last
 //! pass of a collection began, on the store's clock, and [`IndexChanges`] is what the store
 //! answers when asked which rows were written since then
-//! ([`IndexChangesStore`](crate::store::IndexChangesStore)).
+//! ([`IndexChangesStore`](crate::store::IndexChangesStore)). An item's notes ride the rows
+//! source ([`ProjectChanges::noted_items`]); a step's transcript has its own cursor, the step's
+//! last `seq` seen, and [`StepTranscript`] is a step whose events moved past it.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -20,7 +22,10 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::model::ids::{BoxId, DocumentId, ItemId, ProjectId, RequirementId, WorkspaceId};
+use crate::model::event::EventKind;
+use crate::model::ids::{
+    BoxId, DocumentId, ItemId, ProjectId, RequirementId, RunId, StepId, WorkspaceId,
+};
 
 /// The prefix of a workspace's collection name; the workspace's UUID follows it in simple form.
 const WORKSPACE_PREFIX: &str = "htui_ws_";
@@ -156,6 +161,36 @@ impl IndexChanges {
     pub fn is_empty(&self) -> bool {
         self.projects.is_empty()
     }
+
+    /// Files each step under its own [`StepTranscript::project_id`], beside that project's rows
+    /// (MOD-112 M3 plan D8): what the job does with
+    /// [`index_transcripts`](crate::store::IndexChangesStore::index_transcripts)'s answer.
+    pub fn add_transcripts(&mut self, steps: Vec<StepTranscript>) {
+        for step in steps {
+            self.projects
+                .entry(step.project_id)
+                .or_default()
+                .transcripts
+                .push(step);
+        }
+    }
+
+    /// Whether a pass has anything to index (MOD-112 M3 plan D8): some project lists a row, or
+    /// some step carries a transcript key. A step listed with no keys (its new events are all
+    /// outside the transcript) moves the cursor but is no work.
+    #[must_use]
+    pub fn has_work(&self) -> bool {
+        self.projects.values().any(|changes| {
+            !changes.items.is_empty()
+                || !changes.requirements.is_empty()
+                || !changes.owner_documents.is_empty()
+                || !changes.noted_items.is_empty()
+                || changes
+                    .transcripts
+                    .iter()
+                    .any(|step| !step.events.is_empty())
+        })
+    }
 }
 
 /// One project's changed rows (MOD-159 M2 plan D3).
@@ -168,6 +203,45 @@ pub struct ProjectChanges {
     pub requirements: BTreeSet<RequirementId>,
     /// The project's owner documents (no item) created after the instant.
     pub owner_documents: BTreeSet<DocumentId>,
+    /// Items of the project that gained a note created after the instant (MOD-112 M3 plan D8).
+    /// A note never moves its item's own points, so a noted item is not in `items` for it.
+    pub noted_items: BTreeSet<ItemId>,
+    /// The project's steps whose transcript moved past the cursor (MOD-112 M3 plan D8): filled by
+    /// the job from [`index_transcripts`](crate::store::IndexChangesStore::index_transcripts)
+    /// through [`IndexChanges::add_transcripts`], never by `index_changes`.
+    pub transcripts: Vec<StepTranscript>,
+}
+
+/// A step of an item run whose events moved past the transcript cursor (MOD-112 M3 plan D6, D8),
+/// as [`index_transcripts`](crate::store::IndexChangesStore::index_transcripts) lists it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StepTranscript {
+    /// `run.project_id`: the project the step's points belong to.
+    pub project_id: ProjectId,
+    /// `run.item_id`: the item whose run it is (a free chat is never listed).
+    pub item_id: ItemId,
+    /// `run_step.run_id`.
+    pub run_id: RunId,
+    /// `run_step.id`.
+    pub step_id: StepId,
+    /// `run_step.phase_name`.
+    pub phase: String,
+    /// The step's last `seq` over every kind: where its cursor moves to.
+    pub head: i32,
+    /// The transcript-kind events past the cursor, `seq` ascending, without text.
+    pub events: Vec<TranscriptKey>,
+}
+
+/// One transcript event of a [`StepTranscript`], named without its text (MOD-112 M3 plan D8);
+/// [`index_events`](crate::store::IndexChangesStore::index_events) reads it whole.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TranscriptKey {
+    /// `session_event.seq`.
+    pub seq: i32,
+    /// `session_event.turn`.
+    pub turn: i32,
+    /// `session_event.kind`: one of [`EventKind::is_transcript`]'s four.
+    pub kind: EventKind,
 }
 
 #[cfg(test)]
@@ -186,6 +260,97 @@ mod tests {
             },
         );
         assert!(!changes.is_empty());
+    }
+
+    /// A listed step of `project` with `keys` transcript events (seqs `0..keys`).
+    fn step_of(project: ProjectId, keys: i32) -> StepTranscript {
+        StepTranscript {
+            project_id: project,
+            item_id: ItemId::new(),
+            run_id: RunId::new(),
+            step_id: StepId::new(),
+            phase: "plan".to_owned(),
+            head: keys + 3,
+            events: (0..keys)
+                .map(|seq| TranscriptKey {
+                    seq,
+                    turn: 0,
+                    kind: EventKind::AssistantText,
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn has_work_is_false_for_steps_with_no_keys_and_true_for_any_row_or_key() {
+        let project = ProjectId::new();
+        assert!(!IndexChanges::default().has_work(), "nothing listed");
+
+        let mut keyless = IndexChanges::default();
+        keyless.add_transcripts(vec![step_of(project, 0), step_of(ProjectId::new(), 0)]);
+        assert!(!keyless.is_empty(), "the steps have entries");
+        assert!(
+            !keyless.has_work(),
+            "steps without keys only move the cursor"
+        );
+
+        let mut keyed = keyless.clone();
+        keyed.add_transcripts(vec![step_of(project, 1)]);
+        assert!(keyed.has_work(), "one key is work");
+
+        let rows: [fn(&mut ProjectChanges); 4] = [
+            |changes| {
+                changes.items.insert(ItemId::new());
+            },
+            |changes| {
+                changes.requirements.insert(RequirementId::new());
+            },
+            |changes| {
+                changes.owner_documents.insert(DocumentId::new());
+            },
+            |changes| {
+                changes.noted_items.insert(ItemId::new());
+            },
+        ];
+        for (index, add) in rows.into_iter().enumerate() {
+            let mut changes = keyless.clone();
+            add(changes.projects.entry(project).or_default());
+            assert!(changes.has_work(), "row set {index} is work");
+        }
+    }
+
+    #[test]
+    fn add_transcripts_files_each_step_under_its_project() {
+        let (htui, agy) = (ProjectId::new(), ProjectId::new());
+        let (first, second, other) = (step_of(htui, 1), step_of(htui, 0), step_of(agy, 2));
+        let mut changes = IndexChanges::default();
+        changes.projects.insert(
+            htui,
+            ProjectChanges {
+                items: BTreeSet::from([ItemId::new()]),
+                ..ProjectChanges::default()
+            },
+        );
+        let items = changes.projects[&htui].items.clone();
+        changes.add_transcripts(vec![first.clone(), other.clone()]);
+        changes.add_transcripts(vec![second.clone()]);
+        assert_eq!(changes.projects.len(), 2);
+        assert_eq!(
+            changes.projects[&htui],
+            ProjectChanges {
+                items,
+                transcripts: vec![first, second],
+                ..ProjectChanges::default()
+            },
+            "htui's steps in the order given, beside its rows"
+        );
+        assert_eq!(
+            changes.projects[&agy],
+            ProjectChanges {
+                transcripts: vec![other],
+                ..ProjectChanges::default()
+            }
+        );
     }
 
     #[test]
