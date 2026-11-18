@@ -648,6 +648,24 @@ struct Held {
     /// Where its last completed pass began, on the store's clock: `None` until a full reconcile
     /// of its workspace completes (not abandoned, no error), and always for the global collection.
     cursor: Option<IndexCursor>,
+    /// The projects `cursor` covers (MOD-112 M3 R1): the scope of the reconcile that set it, less
+    /// each project a later pass found gone. A scope project outside it makes the next due pass a
+    /// full reconcile, since the cursor holds none of its steps' heads.
+    covered: Vec<ProjectId>,
+}
+
+impl Held {
+    /// Whether `scope` has a project the cursor does not cover (MOD-112 M3 R1): `false` without a
+    /// cursor, which reconciles at the interval anyway.
+    fn gained(&self, scope: Option<&Scope>) -> bool {
+        self.cursor.is_some()
+            && scope.is_some_and(|scope| {
+                scope
+                    .project_ids
+                    .iter()
+                    .any(|id| !self.covered.contains(id))
+            })
+    }
 }
 
 impl Held {
@@ -725,7 +743,11 @@ impl JobState {
 /// opened with the key the last reconcile read; a pass that finds nothing to index (nothing, or
 /// only tool calls) opens nothing and still moves the cursor. Its cursor is the store's clock
 /// read before the pass's read and each step's head, kept in this process only, so a restart, a
-/// lost lease or a changed URL (which drops every cursor) reconciles in full first.
+/// lost lease or a changed URL (which drops every cursor) reconciles in full first. A scope that
+/// gained a project since the reconcile that set the cursor makes the next due pass a full
+/// reconcile too (MOD-112 M3 R1), so the new project's items are indexed and its steps' heads
+/// read at once, not its whole transcripts by an incremental pass; a scope that only lost projects
+/// stays incremental (the next reconcile removes their points).
 /// The global collection has nothing to sync yet: it is opened (created), and its holder drops the
 /// legacy collection once per process (D10). Failures are log lines; the next beat or interval is
 /// the retry.
@@ -842,9 +864,19 @@ where
         let requested = scope.is_some() && claim_pass(source, &collection, owner).await;
         let now = tokio::time::Instant::now();
         let last = state.held.get(&collection).cloned();
+        // MOD-112 M3 R1: a project that joined the scope since the last reconcile has no step in
+        // the cursor, so an incremental pass would embed its whole transcripts and none of its
+        // items; its next due pass is a full reconcile instead (one per cycle until one
+        // completes). A scope that only lost projects stays incremental.
+        let gained = last.as_ref().is_some_and(|held| {
+            held.gained(scope.as_ref()) && held.passed.elapsed() >= INCREMENTAL_CYCLE
+        });
+        if gained {
+            tracing::info!(%collection, "concepts index scope gained a project; reconciling");
+        }
         if let Some(held) = last
             .as_ref()
-            .filter(|held| !requested && held.reconciled.elapsed() < every)
+            .filter(|held| !requested && !gained && held.reconciled.elapsed() < every)
         {
             // MOD-159 M2 D9: between reconciles, the rows written since the last pass.
             let (Some(cursor), Some(scope)) = (held.cursor.clone(), scope.as_ref()) else {
@@ -855,6 +887,8 @@ where
             }
             if let Some(held) = state.held.get_mut(&collection) {
                 held.passed = now;
+                // A project gone from the scope is no longer covered: rejoining reconciles.
+                held.covered.retain(|id| scope.project_ids.contains(id));
             }
             let pass = match changes_since(source, scope, &cursor, overlap).await {
                 Ok(pass) => pass,
@@ -915,12 +949,14 @@ where
         } else {
             None
         };
+        let (cursor, covered) = last.map_or((None, Vec::new()), |held| (held.cursor, held.covered));
         state.held.insert(
             collection,
             Held {
                 reconciled: now,
                 passed: now,
-                cursor: last.and_then(|held| held.cursor),
+                cursor,
+                covered,
             },
         );
         if !key_read {
@@ -939,10 +975,14 @@ where
         // MOD-159 M1 R2: a reconcile may outlast the TTL (a first build), so every lease this
         // job holds, this collection's included, is renewed every refresh while it runs.
         let leases: Vec<IndexedCollection> = state.held.keys().copied().collect();
+        let reconciled_projects = scope.as_ref().map(|scope| scope.project_ids.clone());
         let work = reconcile(source, index, &resolved, collection, scope, holder, state);
         let (completed, lost) = while_renewing(source, &leases, holder, times.refresh, work).await;
         if completed && let Some(start) = start {
             pass_done(state, collection, start);
+            if let Some(held) = state.held.get_mut(&collection) {
+                held.covered = reconciled_projects.unwrap_or_default();
+            }
         }
         for collection in lost {
             state.held.remove(&collection);
@@ -2678,6 +2718,7 @@ mod tests {
         use htui_core::model::{
             ChatRunSpec, DocumentId, EventKind, EventRole, IndexCursor, ItemId, NewItem, NewNote,
             NewOwnerDocument, NoteId, RequirementPatch, SessionEvent, StepId, TIMESTAMPTZ_DIGITS,
+            WorkspaceProject,
         };
         use htui_core::store::{StepFence, WriteStore as _};
         use htui_store::vector::{ConceptPoint, IndexedPoint, MemVectorStore, Owner, Subject};
@@ -4065,6 +4106,81 @@ mod tests {
             assert_eq!(elsewhere, every_collection());
             assert_eq!(index.store(PLATFORM).full_syncs(), 2, "reconciled in full");
             assert_eq!(state.held(), every_collection());
+        }
+
+        /// MOD-112 M3 R1 (M1): a project that joins a workspace between beats makes its next due
+        /// pass a full reconcile, so its items are indexed at once and its steps' transcripts are
+        /// read by the reconcile, never filled from seq 0 by an incremental pass.
+        #[tokio::test(start_paused = true)]
+        async fn a_project_joining_the_workspace_reconciles_it_at_the_next_pass() {
+            let read = indexable().await;
+            read.remove_workspace_project(ids::WORKSPACE_PLATFORM, ids::PROJECT_HTUI)
+                .await
+                .expect("the memory store never fails");
+            let (settings, index, owner, mut state) = reconciled(&read).await;
+            let platform = index.store(PLATFORM);
+            assert!(
+                !has_item(&platform, ids::HTUI_FEAT_1),
+                "htui is not Platform's yet"
+            );
+            assert_eq!(head_of(&state, PLATFORM, ids::STEP_PLAN), None);
+            read.upsert_workspace_project(&WorkspaceProject {
+                workspace_id: ids::WORKSPACE_PLATFORM,
+                project_id: ids::PROJECT_HTUI,
+                position: 0,
+            })
+            .await
+            .expect("the memory store never fails");
+            tokio::time::advance(INCREMENTAL_CYCLE).await;
+            index_beat(&read, &settings, &index, owner, &mut state).await;
+            assert_eq!(platform.full_syncs(), 2, "the join reconciled in full");
+            assert!(
+                has_item(&platform, ids::HTUI_FEAT_1),
+                "the new project's items"
+            );
+            assert!(
+                !seqs_of(&platform, ids::STEP_PLAN).is_empty(),
+                "and its transcripts"
+            );
+            assert_eq!(
+                head_of(&state, PLATFORM, ids::STEP_PLAN),
+                Some(7),
+                "the reconcile set the new step's cursor at its head"
+            );
+            let upserted = platform.upserted.load(Ordering::SeqCst);
+            tokio::time::advance(INCREMENTAL_CYCLE).await;
+            index_beat(&read, &settings, &index, owner, &mut state).await;
+            assert_eq!(platform.full_syncs(), 2, "covered now: incremental again");
+            assert_eq!(
+                platform.upserted.load(Ordering::SeqCst),
+                upserted,
+                "no transcript fill after the reconcile"
+            );
+        }
+
+        /// MOD-112 M3 R1 (M1): a scope that only lost a project stays incremental; the project
+        /// rejoining later reconciles again, since passes made without it did not cover it.
+        #[tokio::test(start_paused = true)]
+        async fn a_project_leaving_stays_incremental_and_rejoining_reconciles() {
+            let read = indexable().await;
+            let (settings, index, owner, mut state) = reconciled(&read).await;
+            let platform = index.store(PLATFORM);
+            read.remove_workspace_project(ids::WORKSPACE_PLATFORM, ids::PROJECT_HTUI)
+                .await
+                .expect("the memory store never fails");
+            tokio::time::advance(INCREMENTAL_CYCLE).await;
+            index_beat(&read, &settings, &index, owner, &mut state).await;
+            assert_eq!(platform.full_syncs(), 1, "a loss alone stays incremental");
+            read.upsert_workspace_project(&WorkspaceProject {
+                workspace_id: ids::WORKSPACE_PLATFORM,
+                project_id: ids::PROJECT_HTUI,
+                position: 0,
+            })
+            .await
+            .expect("the memory store never fails");
+            tokio::time::advance(INCREMENTAL_CYCLE).await;
+            index_beat(&read, &settings, &index, owner, &mut state).await;
+            assert_eq!(platform.full_syncs(), 2, "the rejoin reconciled in full");
         }
 
         /// MOD-159 M2 D9: the job wakes for a pass between lease beats, so with the default 40 s
