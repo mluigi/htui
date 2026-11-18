@@ -494,7 +494,17 @@ for now).
   the keyring. It deletes only the superseded points of what it rebuilds (under the same lease check
   as a reconcile); points of a deleted row stay until the next reconcile. A pass that fails is one
   `warn` line and is retried over the same window a cycle later. A process that takes a collection
-  over, restarts, or sees the Qdrant URL change reconciles it in full first, then runs passes.
+  over, restarts, or sees the Qdrant URL change reconciles it in full first, then runs passes. So
+  does a workspace that gained a project since its last reconcile: its next pass is a full
+  reconcile (one `info` line), which indexes the new project's items and starts its transcripts
+  where they are, instead of a pass that would read all of its transcripts and none of its items;
+  that reconcile is retried every 60 seconds until one completes. A workspace that only lost a
+  project keeps its passes; the next reconcile removes that project's points.
+- **Known cost: each pass reads every item run step's last event.** To find the steps with new
+  transcript events, a pass reads the last `seq` of every item run step of the workspace's projects
+  and sends the whole per-step list it remembers along, so its Postgres work grows with the number
+  of runs ever made, not with what changed. Keeping a per-step last `seq` up to date, or reading
+  only steps with recent events, would bound it; that waits for a measurement on a large database.
 - **A pass request is claimed on the next beat and runs a full reconcile at once**, whatever the
   interval says (one `info` line). `Ctrl+R` and `htui --index-items` in another process record one
   on a workspace collection's lease when this process holds it. The holder claims the request

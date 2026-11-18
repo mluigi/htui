@@ -89,6 +89,12 @@ pub trait IndexChangesStore: Send + Sync {
     /// whose new events are all of other kinds is listed with no keys, so its cursor still moves.
     /// An empty `projects` answers empty.
     ///
+    /// The index job's cursor relies on one invariant (MOD-112 M3 R1): a step's events become
+    /// visible in `seq` order, so once a read sees `seq` n no event below n appears later. One
+    /// Recorder writes a step's events and flushes them in order, which holds it. A second writer
+    /// of a step's events must keep it too: an event that becomes visible below a head already
+    /// read is skipped by every pass until the next full reconcile.
+    ///
     /// [`EventKind::is_transcript`]: crate::model::EventKind::is_transcript
     ///
     /// # Errors
