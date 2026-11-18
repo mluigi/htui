@@ -63,7 +63,6 @@ use crate::model::{
     TargetKind, TargetSource, TargetStatus,
 };
 use crate::model::{CAPTURE_KEY, CAPTURE_POSITION, NewOwnerDocument, Project, StepRole};
-use crate::model::{MemoryRevalidation, REVALIDATE_KEY, REVALIDATE_POSITION, SuspectNote};
 use crate::model::{
     COLLECT_KEY, COLLECT_POSITION, CollectConsent, CollectSettle, CollectState, NewRunCollect,
     PREPARE_KEY, PREPARE_POSITION, RequestCollect, RunCollect, collect_column_is_blank,
@@ -91,6 +90,7 @@ use crate::model::{
 use crate::model::{
     MemoryPin, MemoryReconfirm, MemorySuspicion, NewMemoryPin, RequirementStamp, SuspectReason,
 };
+use crate::model::{MemoryRevalidation, REVALIDATE_KEY, REVALIDATE_POSITION, SuspectNote};
 use crate::model::{NewRunPlan, PlanStatus, RunPlan, RunPlanId};
 use crate::model::{PlanAdmission, PlanToAdmit};
 use crate::prompt::TemplateRole;
@@ -1609,7 +1609,11 @@ async fn run_case_inline<S: WriteStore>(name: &str, store: &S) {
             boxed(memory_amend_keeps_a_suspect_entry_suspect, store).await;
         }
         "revalidate_reconfirm_keeps_the_persons_marks_and_rebaselines" => {
-            boxed(revalidate_reconfirm_keeps_the_persons_marks_and_rebaselines, store).await;
+            boxed(
+                revalidate_reconfirm_keeps_the_persons_marks_and_rebaselines,
+                store,
+            )
+            .await;
         }
         "revalidate_reconfirm_moves_the_pin_only_with_a_commit" => {
             boxed(revalidate_reconfirm_moves_the_pin_only_with_a_commit, store).await;
@@ -1618,16 +1622,28 @@ async fn run_case_inline<S: WriteStore>(name: &str, store: &S) {
             boxed(revalidate_retires_a_run_entry_and_refuses_a_persons, store).await;
         }
         "revalidate_decline_keeps_suspect_and_a_person_clears_the_note" => {
-            boxed(revalidate_decline_keeps_suspect_and_a_person_clears_the_note, store).await;
+            boxed(
+                revalidate_decline_keeps_suspect_and_a_person_clears_the_note,
+                store,
+            )
+            .await;
         }
         "revalidate_with_a_stale_version_diverges" => {
             boxed(revalidate_with_a_stale_version_diverges, store).await;
         }
         "revalidate_refuses_a_lost_fence_a_wrong_step_and_a_foreign_entry" => {
-            boxed(revalidate_refuses_a_lost_fence_a_wrong_step_and_a_foreign_entry, store).await;
+            boxed(
+                revalidate_refuses_a_lost_fence_a_wrong_step_and_a_foreign_entry,
+                store,
+            )
+            .await;
         }
         "run_memory_from_a_revalidate_step_supersedes_a_run_entry_only" => {
-            boxed(run_memory_from_a_revalidate_step_supersedes_a_run_entry_only, store).await;
+            boxed(
+                run_memory_from_a_revalidate_step_supersedes_a_run_entry_only,
+                store,
+            )
+            .await;
         }
         "run_memory_carries_the_stamps_it_is_told_to" => {
             boxed(run_memory_carries_the_stamps_it_is_told_to, store).await;
@@ -40876,7 +40892,16 @@ async fn revalidate_reconfirm_keeps_the_persons_marks_and_rebaselines<S: WriteSt
     // Usage: another run's steps showed `plain` twice, once failing, then ended.
     let other = claimed(CASE, store, ids::HTUI_CLEAN_1, b, seam_clock()).await;
     let trim = trim_showing(&[shown_row(plain.id)]);
-    shown_step(CASE, store, b, other, 1, Some(&trim), Some(StepStatus::Done)).await;
+    shown_step(
+        CASE,
+        store,
+        b,
+        other,
+        1,
+        Some(&trim),
+        Some(StepStatus::Done),
+    )
+    .await;
     shown_step(
         CASE,
         store,
@@ -40903,7 +40928,14 @@ async fn revalidate_reconfirm_keeps_the_persons_marks_and_rebaselines<S: WriteSt
             .await
             .expect(CASE),
     );
-    let flagged = flag_entry(CASE, store, &plain, SuspectReason::Requirement, seam_clock()).await;
+    let flagged = flag_entry(
+        CASE,
+        store,
+        &plain,
+        SuspectReason::Requirement,
+        seam_clock(),
+    )
+    .await;
     let flagged_marked = flag_entry(CASE, store, &marked, SuspectReason::Pin, seam_clock()).await;
 
     let done = memory_updated(
@@ -41122,7 +41154,14 @@ async fn revalidate_retires_a_run_entry_and_refuses_a_persons<S: WriteStore>(sto
     let a = Uuid::now_v7();
     let (_, capture, step) = revalidate_step(CASE, store, a).await;
     let plain = run_entry_on(CASE, store, a, capture, "Plain").await;
-    let theirs = memory_create(CASE, store, ids::PROJECT_HTUI, "Theirs", "A person wrote it.").await;
+    let theirs = memory_create(
+        CASE,
+        store,
+        ids::PROJECT_HTUI,
+        "Theirs",
+        "A person wrote it.",
+    )
+    .await;
     let touched = run_entry_on(CASE, store, a, capture, "Touched").await;
     let trusted = run_entry_on(CASE, store, a, capture, "Trusted").await;
     let calm = run_entry_on(CASE, store, a, step, "Calm").await;
@@ -41474,14 +41513,27 @@ async fn revalidate_refuses_a_lost_fence_a_wrong_step_and_a_foreign_entry<S: Wri
         .id;
     let entry = run_entry_on(CASE, store, a, capture, "Fenced").await;
     let flagged = flag_entry(CASE, store, &entry, SuspectReason::Pin, seam_clock()).await;
-    let elsewhere = memory_create(CASE, store, ids::PROJECT_AGY, "Elsewhere", "Another project.").await;
+    let elsewhere = memory_create(
+        CASE,
+        store,
+        ids::PROJECT_AGY,
+        "Elsewhere",
+        "Another project.",
+    )
+    .await;
     let elsewhere = flag_entry(CASE, store, &elsewhere, SuspectReason::Pin, seam_clock()).await;
     let answer = || MemoryRevalidation::Reconfirm { pin_commit: None };
     let before = memory_list(CASE, store, ids::PROJECT_HTUI, None).await;
 
     let unknown = StepId::new();
     let missing = store
-        .revalidate_memory_entry(StepFence::Lease(a), unknown, entry.id, flagged.version, answer())
+        .revalidate_memory_entry(
+            StepFence::Lease(a),
+            unknown,
+            entry.id,
+            flagged.version,
+            answer(),
+        )
         .await;
     assert!(
         matches!(&missing, Err(StoreError::NotFound { entity: "run_step", id }) if *id == unknown.to_string()),
@@ -41496,24 +41548,25 @@ async fn revalidate_refuses_a_lost_fence_a_wrong_step_and_a_foreign_entry<S: Wri
             "{CASE}: {fence:?} is fenced, got {refused:?}"
         );
     }
-    for (wrong, what) in [(capture, "the capture stage"), (ordinary, "an ordinary step")] {
+    for (wrong, what) in [
+        (capture, "the capture stage"),
+        (ordinary, "an ordinary step"),
+    ] {
         let refused = store
-            .revalidate_memory_entry(StepFence::Lease(a), wrong, entry.id, flagged.version, answer())
+            .revalidate_memory_entry(
+                StepFence::Lease(a),
+                wrong,
+                entry.id,
+                flagged.version,
+                answer(),
+            )
             .await;
         assert!(
             refused_by_code(&refused, MEMORY_NEEDS_A_REVALIDATE_STEP),
             "{CASE}: {what} is refused with the code word, got {refused:?}"
         );
     }
-    let foreign = revalidate_entry(
-        store,
-        a,
-        step,
-        elsewhere.id,
-        elsewhere.version,
-        answer(),
-    )
-    .await;
+    let foreign = revalidate_entry(store, a, step, elsewhere.id, elsewhere.version, answer()).await;
     assert!(
         matches!(&foreign, Err(StoreError::NotFound { entity: "memory_entry", id }) if *id == elsewhere.id.to_string()),
         "{CASE}: another project's entry is NotFound, got {foreign:?}"
@@ -41548,7 +41601,14 @@ async fn run_memory_from_a_revalidate_step_supersedes_a_run_entry_only<S: WriteS
     let (run, capture, step) = revalidate_step(CASE, store, a).await;
     let entry = run_entry_on(CASE, store, a, capture, "Flaky test").await;
     let flagged = flag_entry(CASE, store, &entry, SuspectReason::Usage, seam_clock()).await;
-    let theirs = memory_create(CASE, store, ids::PROJECT_HTUI, "Theirs", "A person wrote it.").await;
+    let theirs = memory_create(
+        CASE,
+        store,
+        ids::PROJECT_HTUI,
+        "Theirs",
+        "A person wrote it.",
+    )
+    .await;
     let theirs = flag_entry(CASE, store, &theirs, SuspectReason::Pin, seam_clock()).await;
     let confirmed = run_entry_on(CASE, store, a, capture, "Confirmed").await;
     memory_updated(
@@ -41600,8 +41660,20 @@ async fn run_memory_from_a_revalidate_step_supersedes_a_run_entry_only<S: WriteS
             );
             let provenance = new.provenance.expect("a run's entry");
             assert_eq!(
-                (new.id, new.state, new.source, provenance.run_id, provenance.step_id),
-                (new_id, MemoryState::Active, MemorySource::Run, Some(run), Some(step)),
+                (
+                    new.id,
+                    new.state,
+                    new.source,
+                    provenance.run_id,
+                    provenance.step_id
+                ),
+                (
+                    new_id,
+                    MemoryState::Active,
+                    MemorySource::Run,
+                    Some(run),
+                    Some(step)
+                ),
                 "{CASE}: the new entry is the revalidate row's"
             );
         }

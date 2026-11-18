@@ -52,7 +52,7 @@ use htui_core::model::{
 use htui_core::model::{CollectConsent, CollectSettle, NewRunCollect, RequestCollect, RunCollect};
 use htui_core::model::{EdgeId, GraphBody, PhasePart, StepGraphEdge};
 use htui_core::model::{Integration, LandOutcome};
-use htui_core::model::{MemoryReconfirm, SuspectReason};
+use htui_core::model::{MemoryReconfirm, MemoryRevalidation, SuspectReason};
 use htui_core::prompt::settings::SettingKey;
 use htui_core::store::{
     BindingHome, CasOutcome, DeleteReach, DeleteTarget, MemStore, ParkOutcome, QueueStored,
@@ -2308,6 +2308,27 @@ impl WriteStore for Writer {
             }
             Self::Online(pg) => {
                 pg.reconfirm_memory_entry(id, expected_version, reconfirm)
+                    .await
+            }
+        }
+    }
+
+    async fn revalidate_memory_entry(
+        &self,
+        fence: StepFence,
+        step: StepId,
+        id: MemoryEntryId,
+        expected_version: i32,
+        answer: MemoryRevalidation,
+    ) -> Result<MemoryUpdate> {
+        match self {
+            Self::Memory(store) => {
+                store
+                    .revalidate_memory_entry(fence, step, id, expected_version, answer)
+                    .await
+            }
+            Self::Online(pg) => {
+                pg.revalidate_memory_entry(fence, step, id, expected_version, answer)
                     .await
             }
         }

@@ -145,13 +145,16 @@ use crate::pg::PgStore;
 use crate::pg::read::{StepGraphRow, graph_body_on, graph_edges_on, phase_parts_on, phase_rows_on};
 use crate::pg::rows::{EnvPresetRow, KeyedBindingRow, McpServerRow, MemoryEntryRow, PersonaRow};
 use htui_core::model::{
-    CAPTURE_KEY, MEMORY_RUN_WRITE_CAP, MemoryEvidence, MemorySource, NewRunMemory, RunMemoryWrite,
+    CAPTURE_KEY, MEMORY_RUN_WRITE_CAP, MemoryEvidence, MemoryRevalidation, MemorySource,
+    NewRunMemory, REVALIDATE_KEY, RunMemoryWrite,
 };
 use htui_core::store::traits::{
-    MEMORY_ENTRY_HAS_NO_PIN, MEMORY_ENTRY_NOT_ACTIVE, MEMORY_ENTRY_TRUSTED,
-    MEMORY_EVIDENCE_OUTSIDE_THE_RUN, MEMORY_NEEDS_A_CAPTURE_STEP, MEMORY_NOT_AUTO_RETIRABLE,
-    MEMORY_PIN_OUTSIDE_THE_PROJECT, MEMORY_PIN_REFUSED, memory_auto_retirable, memory_pin_commit,
-    memory_pin_is_well_formed, run_memory_held_by_a_person, run_memory_stamps,
+    MEMORY_ENTRY_HAS_NO_PIN, MEMORY_ENTRY_NOT_ACTIVE, MEMORY_ENTRY_NOT_SUSPECT,
+    MEMORY_ENTRY_TRUSTED, MEMORY_EVIDENCE_OUTSIDE_THE_RUN, MEMORY_NEEDS_A_CAPTURE_STEP,
+    MEMORY_NEEDS_A_REVALIDATE_STEP, MEMORY_NOT_AUTO_RETIRABLE, MEMORY_NOT_MODEL_RETIRABLE,
+    MEMORY_PIN_OUTSIDE_THE_PROJECT, MEMORY_PIN_REFUSED, memory_auto_retirable,
+    memory_model_retirable, memory_pin_commit, memory_pin_is_well_formed,
+    run_memory_carried_stamps, run_memory_held_by_a_person, run_memory_stamps,
 };
 
 /// The refusal text for a kind that is unknown or belongs to another project.
@@ -1496,6 +1499,9 @@ struct MemoryEdit {
     suspect: Option<Option<(SuspectReason, DateTime<Utc>)>>,
     /// MOD-166 D4: `trusted` to set, if any.
     trusted: Option<bool>,
+    /// MOD-166 M2 D4: the entry's `suspect_note` after the edit; every revise but a model's
+    /// decline leaves `None`, which clears it.
+    suspect_note: Option<String>,
     /// MOD-166 D4: the pin's new commit and box, if any; the entry must be pinned.
     pin_commit: Option<(String, Option<BoxId>)>,
     /// MOD-166 D4: re-stamp the requirement stamps from the rows (a re-confirm).
@@ -1533,6 +1539,10 @@ enum MemoryGate {
     Active,
     /// An `active` entry no person trusted (the sweep's usage flag, review L7).
     ActiveUntrusted,
+    /// A `suspect` entry (a model's decline).
+    Suspect,
+    /// A `suspect` entry [`memory_model_retirable`] (a model's retire).
+    SuspectModelRetirable,
     /// [`memory_auto_retirable`] at `at` after `period` (the sweep's auto-retire).
     AutoRetirable {
         period: TimeDelta,
@@ -1553,6 +1563,7 @@ impl MemoryEdit {
             touch: MemoryTouch::Never,
             suspect: None,
             trusted: None,
+            suspect_note: None,
             pin_commit: None,
             restamp_requirements: false,
             rebaseline: false,
@@ -1585,6 +1596,14 @@ impl MemoryEdit {
             }
             MemoryGate::ActiveUntrusted if head.freshness.trusted => {
                 return Some(MEMORY_ENTRY_TRUSTED);
+            }
+            MemoryGate::Suspect | MemoryGate::SuspectModelRetirable
+                if head.state != MemoryState::Suspect =>
+            {
+                return Some(MEMORY_ENTRY_NOT_SUSPECT);
+            }
+            MemoryGate::SuspectModelRetirable if !memory_model_retirable(head) => {
+                return Some(MEMORY_NOT_MODEL_RETIRABLE);
             }
             MemoryGate::AutoRetirable { period, at }
                 if !memory_auto_retirable(head, period, at) =>
@@ -1640,6 +1659,7 @@ async fn memory_cas_head(
                person_touched,
                suspect_reason AS "suspect_reason: SuspectReason",
                suspect_since,
+               suspect_note,
                pin_repo_id   AS "pin_repo_id: RepoId",
                pin_commit,
                pin_paths,
@@ -1734,13 +1754,15 @@ async fn apply_memory_edit(
                 baseline_shown = CASE WHEN $20::boolean THEN shown_steps ELSE baseline_shown END,
                 baseline_failed = CASE WHEN $20::boolean THEN shown_failed
                                        ELSE baseline_failed END,
+                suspect_note  = $21::text,
                 version       = version + 1
              WHERE id = $1
             RETURNING id, project_id, kind, subject, body, state, version, confirmed_at,
                       superseded_by, created_by, created_at, updated_at, source, run_id,
                       step_id, item_id, agent_id, model, commit_hash, evidence, shown_steps,
                       shown_done, shown_failed, trusted, person_touched, suspect_reason,
-                      suspect_since, pin_repo_id, pin_commit, pin_paths, pin_box_id,
+                      suspect_since, suspect_note, pin_repo_id, pin_commit, pin_paths,
+                      pin_box_id,
                       requirement_stamps, baseline_shown, baseline_failed
         ), v AS (
             INSERT INTO memory_entry_revision (entry_id, version, kind, subject, body, state,
@@ -1775,6 +1797,7 @@ async fn apply_memory_edit(
                u.person_touched AS "person_touched!",
                u.suspect_reason AS "suspect_reason?: SuspectReason",
                u.suspect_since AS "suspect_since?",
+               u.suspect_note  AS "suspect_note?",
                u.pin_repo_id   AS "pin_repo_id?: RepoId",
                u.pin_commit    AS "pin_commit?",
                u.pin_paths     AS "pin_paths?",
@@ -1807,6 +1830,7 @@ async fn apply_memory_edit(
         edit.restamp_requirements,
         edit.touch == MemoryTouch::RunEntry,
         edit.rebaseline,
+        edit.suspect_note,
     )
     .fetch_optional(&mut *conn)
     .await
@@ -1832,7 +1856,8 @@ async fn insert_memory_entry(
                       superseded_by, created_by, created_at, updated_at, source, run_id,
                       step_id, item_id, agent_id, model, commit_hash, evidence, shown_steps,
                       shown_done, shown_failed, trusted, person_touched, suspect_reason,
-                      suspect_since, pin_repo_id, pin_commit, pin_paths, pin_box_id,
+                      suspect_since, suspect_note, pin_repo_id, pin_commit, pin_paths,
+                      pin_box_id,
                       requirement_stamps, baseline_shown, baseline_failed
         ), v AS (
             INSERT INTO memory_entry_revision (entry_id, version, kind, subject, body, state,
@@ -1867,6 +1892,7 @@ async fn insert_memory_entry(
                e.person_touched AS "person_touched!",
                e.suspect_reason AS "suspect_reason?: SuspectReason",
                e.suspect_since AS "suspect_since?",
+               e.suspect_note  AS "suspect_note?",
                e.pin_repo_id   AS "pin_repo_id?: RepoId",
                e.pin_commit    AS "pin_commit?",
                e.pin_paths     AS "pin_paths?",
@@ -2011,7 +2037,8 @@ async fn insert_run_memory_entry(
                       superseded_by, created_by, created_at, updated_at, source, run_id,
                       step_id, item_id, agent_id, model, commit_hash, evidence, shown_steps,
                       shown_done, shown_failed, trusted, person_touched, suspect_reason,
-                      suspect_since, pin_repo_id, pin_commit, pin_paths, pin_box_id,
+                      suspect_since, suspect_note, pin_repo_id, pin_commit, pin_paths,
+                      pin_box_id,
                       requirement_stamps, baseline_shown, baseline_failed
         ), v AS (
             INSERT INTO memory_entry_revision (entry_id, version, kind, subject, body, state,
@@ -2046,6 +2073,7 @@ async fn insert_run_memory_entry(
                e.person_touched AS "person_touched!",
                e.suspect_reason AS "suspect_reason?: SuspectReason",
                e.suspect_since AS "suspect_since?",
+               e.suspect_note  AS "suspect_note?",
                e.pin_repo_id   AS "pin_repo_id?: RepoId",
                e.pin_commit    AS "pin_commit?",
                e.pin_paths     AS "pin_paths?",
@@ -14479,7 +14507,12 @@ impl WriteStore for PgStore {
         .map_err(map_sqlx)?;
         let scope = step_scope(&mut tx, step, fence).await?;
         let facts = capture_facts(&mut tx, step).await?;
-        if facts.role != StepRole::Stage || facts.node_key.as_deref() != Some(CAPTURE_KEY) {
+        if facts.role != StepRole::Stage
+            || !matches!(
+                facts.node_key.as_deref(),
+                Some(CAPTURE_KEY | REVALIDATE_KEY)
+            )
+        {
             return Err(StoreError::Constraint(
                 MEMORY_NEEDS_A_CAPTURE_STEP.to_owned(),
             ));
@@ -14536,10 +14569,25 @@ impl WriteStore for PgStore {
             .map_err(map_sqlx)?,
             None => Vec::new(),
         };
-        let stamps =
-            serde_json::to_value(run_memory_stamps(&new.requirements, &cited)).map_err(|err| {
-                StoreError::Backend(format!("memory stamps did not serialise: {err}"))
-            })?;
+        let carry: Vec<Uuid> = new.carry_stamps.iter().map(|id| id.as_uuid()).collect();
+        let carried = sqlx::query_as!(
+            RequirementStamp,
+            r#"
+            SELECT r.id AS "requirement_id: RequirementId", r.key, r.version
+              FROM unnest($1::uuid[]) WITH ORDINALITY AS c(id, ord)
+              JOIN requirement r ON r.id = c.id
+             ORDER BY c.ord
+            "#,
+            &carry,
+        )
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(map_sqlx)?;
+        let stamps = serde_json::to_value(run_memory_carried_stamps(
+            run_memory_stamps(&new.requirements, &cited),
+            &carried,
+        ))
+        .map_err(|err| StoreError::Backend(format!("memory stamps did not serialise: {err}")))?;
         if facts.written >= i64::from(MEMORY_RUN_WRITE_CAP) {
             return Ok(RunMemoryWrite::CapReached {
                 cap: MEMORY_RUN_WRITE_CAP,
@@ -14718,6 +14766,74 @@ impl WriteStore for PgStore {
         revise_memory_entry(&self.pool, id, expected_version, edit, None).await
     }
 
+    /// One transaction (MOD-166 M2 D4): a blank commit refused before anything is read, then
+    /// `step_scope`'s fence (`FOR SHARE` on the step and its run), the revalidate-stage check, the
+    /// entry's project (another project's entry is `NotFound`), then `memory_cas_head`'s three
+    /// decisions, the answer's gate and one statement: the run's lease box on the revision, no
+    /// author, and `person_touched` and `trusted` untouched.
+    async fn revalidate_memory_entry(
+        &self,
+        fence: StepFence,
+        step: StepId,
+        id: MemoryEntryId,
+        expected_version: i32,
+        answer: MemoryRevalidation,
+    ) -> Result<MemoryUpdate> {
+        let pin_commit = match &answer {
+            MemoryRevalidation::Reconfirm {
+                pin_commit: Some(raw),
+            } => Some(
+                memory_pin_commit(raw)
+                    .ok_or_else(|| StoreError::Constraint(MEMORY_PIN_REFUSED.to_owned()))?
+                    .to_owned(),
+            ),
+            _ => None,
+        };
+        let mut tx = self.pool.begin().await.map_err(map_sqlx)?;
+        let scope = step_scope(&mut tx, step, fence).await?;
+        let facts = capture_facts(&mut tx, step).await?;
+        if facts.role != StepRole::Stage || facts.node_key.as_deref() != Some(REVALIDATE_KEY) {
+            return Err(StoreError::Constraint(
+                MEMORY_NEEDS_A_REVALIDATE_STEP.to_owned(),
+            ));
+        }
+        let box_id = facts.lease_box_id;
+        let edit = match answer {
+            MemoryRevalidation::Reconfirm { .. } => MemoryEdit {
+                state: Some(MemoryState::Active),
+                restamp: true,
+                suspect: Some(None),
+                pin_commit: pin_commit.map(|commit| (commit, box_id)),
+                restamp_requirements: true,
+                rebaseline: true,
+                box_id,
+                ..MemoryEdit::untouched("revalidated")
+            },
+            MemoryRevalidation::Retire => MemoryEdit {
+                state: Some(MemoryState::Retired),
+                gate: MemoryGate::SuspectModelRetirable,
+                box_id,
+                ..MemoryEdit::untouched("revalidation_retired")
+            },
+            MemoryRevalidation::Decline { note } => MemoryEdit {
+                suspect_note: Some(note.into_string()),
+                gate: MemoryGate::Suspect,
+                box_id,
+                ..MemoryEdit::untouched("revalidation_declined")
+            },
+        };
+        revise_memory_entry_on(
+            &self.pool,
+            tx,
+            id,
+            expected_version,
+            edit,
+            None,
+            Some(scope.project),
+        )
+        .await
+    }
+
     /// `memory_cas_head`'s three decisions, then one statement: `trusted` as asked,
     /// person-touched, and a `trusted` or `untrusted` revision, whether or not the mark moved.
     async fn set_memory_trusted(
@@ -14751,11 +14867,40 @@ async fn revise_memory_entry(
     edit: MemoryEdit,
     subject: Option<String>,
 ) -> Result<MemoryUpdate> {
-    let mut tx = pool.begin().await.map_err(map_sqlx)?;
+    let tx = pool.begin().await.map_err(map_sqlx)?;
+    revise_memory_entry_on(pool, tx, id, expected_version, edit, subject, None).await
+}
+
+/// [`revise_memory_entry`]'s body on a transaction the caller began (MOD-166 M2: a re-validation
+/// answer takes its fence's locks first). `only_project` `Some` makes an entry of another project
+/// `NotFound`, as if it did not exist, before the compare-and-set reads its history.
+async fn revise_memory_entry_on(
+    pool: &sqlx::PgPool,
+    mut tx: sqlx::Transaction<'static, sqlx::Postgres>,
+    id: MemoryEntryId,
+    expected_version: i32,
+    edit: MemoryEdit,
+    subject: Option<String>,
+    only_project: Option<ProjectId>,
+) -> Result<MemoryUpdate> {
     let head = match memory_cas_head(&mut tx, id, expected_version).await? {
         Ok(head) => head,
-        Err((head, ancestor)) => return Ok(MemoryUpdate::Diverged { head, ancestor }),
+        Err((head, ancestor)) => {
+            if only_project.is_some_and(|project| head.project_id != project) {
+                return Err(StoreError::NotFound {
+                    entity: "memory_entry",
+                    id: id.to_string(),
+                });
+            }
+            return Ok(MemoryUpdate::Diverged { head, ancestor });
+        }
     };
+    if only_project.is_some_and(|project| head.project_id != project) {
+        return Err(StoreError::NotFound {
+            entity: "memory_entry",
+            id: id.to_string(),
+        });
+    }
     if let Some(code) = edit.refusal(&head) {
         return Err(StoreError::Constraint(code.to_owned()));
     }

@@ -150,7 +150,7 @@ async fn migrations_apply_on_a_clean_database() {
         vec![
             1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24,
             25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46,
-            47, 48, 49
+            47, 48, 49, 50
         ],
         "0001_init.sql, MOD-2 milestone 5's 0002_agent_probe.sql, MOD-4 milestone 1's \
          0003_orchestration.sql, MOD-4 milestone 4's 0004_max_agents_per_run_default.sql, \
@@ -173,8 +173,9 @@ async fn migrations_apply_on_a_clean_database() {
          0041_toolbox_binding.sql, MOD-127 M2's 0042_mcp_server.sql, MOD-132 M2's \
          0043_run_collect.sql, MOD-127 M3's 0044_command_env_preset.sql, MOD-132 M3's \
          0045_run_collect_local_tip.sql, MOD-166 M1's 0046_memory_freshness.sql, MOD-43 M1's \
-         0047_box_local_target.sql, MOD-43 M2's 0048_run_hints.sql and MOD-43 M3's \
-         0049_liveness_evidence.sql, in ordinal order"
+         0047_box_local_target.sql, MOD-43 M2's 0048_run_hints.sql, MOD-43 M3's \
+         0049_liveness_evidence.sql and MOD-166 M2's 0050_memory_revalidation.sql, in ordinal \
+         order"
     );
 
     let present: BTreeSet<String> = sqlx::query_scalar(
@@ -1182,8 +1183,9 @@ const MOD166_COLUMN_COMMENTS: &[(&str, &str, &str)] = &[
     (
         "memory_entry_revision",
         "author_id",
-        "MOD-166 Q1: the person who wrote the revision; NULL only on a revision the freshness \
-         sweep wrote (suspect_pin, suspect_requirement, suspect_usage, auto_retired).",
+        "MOD-166 Q1, M2 D4: the person who wrote the revision; NULL only on a revision the \
+         freshness sweep or a re-validation turn wrote (suspect_pin, suspect_requirement, \
+         suspect_usage, auto_retired, revalidated, revalidation_retired, revalidation_declined).",
     ),
     (
         "memory_entry",
@@ -1327,6 +1329,17 @@ const MOD139_TABLE_COMMENT: (&str, &str) = (
      as proposed; admission sets status and base_refs and writes the part rows in one \
      transaction (MOD-139 M2). Mirrored.",
 );
+
+/// The `COMMENT ON COLUMN` text `0050_memory_revalidation.sql` adds (MOD-166 M2 D3), verbatim, for
+/// [`ANA_COLUMN_COMMENTS`]'s reason. Its restatement of `memory_entry_revision.author_id` is in
+/// [`MOD166_COLUMN_COMMENTS`].
+const MOD166_M2_COLUMN_COMMENTS: &[(&str, &str, &str)] = &[(
+    "memory_entry",
+    "suspect_note",
+    "MOD-166 M2 D3: why a re-validation turn declined to act on this suspect entry, 1 to 300 \
+     characters; NULL on every other entry. A noted entry is not offered to the next turn; any \
+     other revise clears the note.",
+)];
 
 /// The `COMMENT ON COLUMN` texts of `0049_liveness_evidence.sql` (MOD-43 M3 P2, P3), verbatim
 /// and in migration order, for [`ANA_COLUMN_COMMENTS`]'s reason.
@@ -1702,6 +1715,7 @@ async fn the_ana_column_comments_are_present_and_verbatim() {
         .chain(MOD139_COLUMN_COMMENTS)
         .chain(MOD164_COLUMN_COMMENTS)
         .chain(MOD166_COLUMN_COMMENTS)
+        .chain(MOD166_M2_COLUMN_COMMENTS)
         .chain(MOD130_COLUMN_COMMENTS)
         .chain(MOD127_COLUMN_COMMENTS)
         .chain(MOD43_M3_COLUMN_COMMENTS)
@@ -1790,6 +1804,7 @@ async fn the_ana_column_comments_are_present_and_verbatim() {
             .chain(MOD139_COLUMN_COMMENTS)
             .chain(MOD164_COLUMN_COMMENTS)
             .chain(MOD166_COLUMN_COMMENTS)
+            .chain(MOD166_M2_COLUMN_COMMENTS)
             .chain(MOD130_COLUMN_COMMENTS)
             .chain(MOD127_COLUMN_COMMENTS)
             .chain(MOD43_M3_COLUMN_COMMENTS)
@@ -1820,6 +1835,7 @@ async fn the_ana_column_comments_are_present_and_verbatim() {
         .chain(MOD139_COLUMN_COMMENTS)
         .chain(MOD164_COLUMN_COMMENTS)
         .chain(MOD166_COLUMN_COMMENTS)
+        .chain(MOD166_M2_COLUMN_COMMENTS)
         .chain(MOD130_COLUMN_COMMENTS)
         .chain(MOD127_COLUMN_COMMENTS)
         .chain(MOD43_M3_COLUMN_COMMENTS)
@@ -4727,8 +4743,8 @@ async fn connect_reports_pending_on_a_bare_database() {
 
     assert_eq!(
         db.migrations_at_connect,
-        MigrationState::Pending(49),
-        "forty-nine embedded migrations, none applied (through MOD-43 M3's 0049_liveness_evidence.sql)"
+        MigrationState::Pending(50),
+        "fifty embedded migrations, none applied (through MOD-166 M2's 0050_memory_revalidation.sql)"
     );
 
     db.drop_db().await;
@@ -4828,8 +4844,8 @@ async fn a_headless_connect_never_migrates() {
     };
     assert_eq!(
         db.migrations_at_connect,
-        MigrationState::Pending(49),
-        "forty-nine embedded migrations, through MOD-43 M3's 0049_liveness_evidence.sql"
+        MigrationState::Pending(50),
+        "fifty embedded migrations, through MOD-166 M2's 0050_memory_revalidation.sql"
     );
 
     let refused = PgStore::connect_headless(&db.url, &db.identity, HEADLESS_WAIT, PoolSize::TUI)
@@ -4837,8 +4853,8 @@ async fn a_headless_connect_never_migrates() {
         .expect_err("a pending schema is refused");
     assert_eq!(
         refused,
-        HeadlessError::MigrationsPending(49),
-        "every one of the forty-nine, through MOD-43 M3's 0049_liveness_evidence.sql, is pending"
+        HeadlessError::MigrationsPending(50),
+        "every one of the fifty, through MOD-166 M2's 0050_memory_revalidation.sql, is pending"
     );
     assert_eq!(
         common::count(&db.pool, "_sqlx_migrations").await,
@@ -4860,8 +4876,8 @@ async fn a_headless_connect_never_migrates() {
         .expect_err("no migrations table is every migration pending");
     assert_eq!(
         refused,
-        HeadlessError::MigrationsPending(49),
-        "every one of the forty-nine, through MOD-43 M3's 0049_liveness_evidence.sql, is pending"
+        HeadlessError::MigrationsPending(50),
+        "every one of the fifty, through MOD-166 M2's 0050_memory_revalidation.sql, is pending"
     );
     let absent: bool = sqlx::query_scalar("SELECT to_regclass('_sqlx_migrations') IS NULL")
         .fetch_one(&db.pool)
@@ -5012,8 +5028,8 @@ async fn applying_migrations_raises_the_target_and_never_lowers_it() {
 
     assert_eq!(
         common::count(&db.pool, "_sqlx_migrations").await,
-        49,
-        "the later applies migrate nothing: the forty-nine embedded migrations (through MOD-43 M3's 0049_liveness_evidence.sql) are applied once"
+        50,
+        "the later applies migrate nothing: the fifty embedded migrations (through MOD-166 M2's 0050_memory_revalidation.sql) are applied once"
     );
 
     db.drop_db().await;
@@ -7438,6 +7454,9 @@ async fn the_0029_step_role_checks_refuse_what_they_name() {
     insert_role_step(pool, run, -3, "stage", None, Some("pick"))
         .await
         .expect("the pick stage at -3 is admitted");
+    insert_role_step(pool, run, -5, "stage", None, Some("revalidate"))
+        .await
+        .expect("the revalidate stage at -5 is admitted (0050)");
     let stored: (String, Option<uuid::Uuid>, Option<String>) = sqlx::query_as(
         "SELECT role, parent_step_id, node_key FROM run_step WHERE run_id = $1 AND position = 71",
     )
@@ -7457,12 +7476,12 @@ async fn the_0029_step_role_checks_refuse_what_they_name() {
 
     for (position, role, parent, key, constraint, what) in [
         (
-            -5,
+            -6,
             "stage",
             None,
             Some("pick"),
             "chk_run_step_stage",
-            "a stage at -5",
+            "a stage at -6",
         ),
         (
             0,
@@ -7716,10 +7735,10 @@ async fn the_0031_checks_refuse_what_they_name() {
         .await
         .expect("pick at -4 is admitted: nothing binds a key to its position");
     assert_refused(
-        insert_role_step(pool, run, -5, "stage", None, Some("capture")).await,
+        insert_role_step(pool, run, -6, "stage", None, Some("capture")).await,
         "23514",
         "chk_run_step_stage",
-        "a capture stage at -5",
+        "a capture stage at -6",
     );
 
     db.drop_db().await;
@@ -10786,7 +10805,8 @@ async fn insert_memory_revision(
 /// only beside them, and a deleted repo or box leaves the commit; `chk_memory_entry_stamps` takes
 /// an array of at most 5 objects, each with a string `requirement_id` and `key` and a number
 /// `version` (review L4); `chk_memory_entry_baseline` holds each baseline within its counter; and
-/// `chk_memory_entry_revision_author` takes a NULL author only for the sweep's four reasons. The
+/// `chk_memory_entry_revision_author` takes a NULL author only for the sweep's four reasons (and,
+/// from 0050, the three a re-validation turn writes). The
 /// two pin columns have partial indexes behind their `ON DELETE SET NULL`.
 #[tokio::test]
 async fn the_0046_memory_freshness_checks_refuse_what_they_name() {
@@ -11015,12 +11035,23 @@ async fn the_0046_memory_freshness_checks_refuse_what_they_name() {
         (3, "suspect_requirement"),
         (4, "suspect_usage"),
         (5, "auto_retired"),
+        (6, "revalidated"),
+        (7, "revalidation_retired"),
+        (8, "revalidation_declined"),
     ] {
         insert_memory_revision(pool, entry, version, None, reason)
             .await
-            .unwrap_or_else(|err| panic!("a sweep's `{reason}` revision has no author: {err}"));
+            .unwrap_or_else(|err| {
+                panic!("a sweep's or a re-validation's `{reason}` revision has no author: {err}")
+            });
     }
-    insert_memory_revision(pool, entry, 6, Some(user), "reconfirmed")
+    assert_refused(
+        insert_memory_revision(pool, entry, 9, None, "revalidation_other").await,
+        "23514",
+        "chk_memory_entry_revision_author",
+        "an authorless revision of a reason 0050 does not name",
+    );
+    insert_memory_revision(pool, entry, 9, Some(user), "reconfirmed")
         .await
         .expect("a person's revision names its author");
 
@@ -11377,6 +11408,80 @@ async fn migration_0048_adds_the_hint_triggers() {
         "session_event's is statement-level AFTER INSERT over a NEW TABLE; the other eight are \
          row-level AFTER INSERT OR UPDATE"
     );
+
+    db.drop_db().await;
+}
+
+/// MOD-166 M2 D3: `0050_memory_revalidation.sql`'s `chk_memory_entry_suspect_note`. A note is set
+/// on a suspect entry only, 1 to 300 characters (counted in characters, not bytes), and leaves
+/// with the suspicion's state: closing the entry while the note stays is refused, closing it
+/// with the note cleared is admitted. A new entry has none.
+#[tokio::test]
+async fn the_0050_suspect_note_check_refuses_what_it_names() {
+    let Some(db) = common::fresh_db().await else {
+        return;
+    };
+    let pool = &db.pool;
+    let user = db.store.this_user().as_uuid();
+    let (project, _) = plant_project_kind(pool, user, "mod166m2").await;
+    let mut conn = pool.acquire().await.expect("acquire");
+    let entry = insert_memory_entry(&mut conn, project, user, "Noted")
+        .await
+        .expect("an entry lands");
+    drop(conn);
+
+    let note: Option<String> =
+        sqlx::query_scalar("SELECT suspect_note FROM memory_entry WHERE id = $1")
+            .bind(entry)
+            .fetch_one(pool)
+            .await
+            .expect("read the new entry");
+    assert_eq!(note, None, "a new entry has no note");
+
+    let update = async |set: &str, note: Option<String>| {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE memory_entry SET {set} WHERE id = $1"
+        )))
+        .bind(entry)
+        .bind(note)
+        .execute(pool)
+        .await
+    };
+    assert_refused(
+        update("suspect_note = $2", Some("why".to_owned())).await,
+        "23514",
+        "chk_memory_entry_suspect_note",
+        "a note on an active entry",
+    );
+    let suspect = "state = 'suspect', suspect_reason = 'pin', suspect_since = now(), \
+                   suspect_note = $2";
+    for (note, what) in [
+        (String::new(), "an empty note"),
+        ("é".repeat(301), "a note of 301 characters"),
+    ] {
+        assert_refused(
+            update(suspect, Some(note)).await,
+            "23514",
+            "chk_memory_entry_suspect_note",
+            what,
+        );
+    }
+    update(suspect, Some("é".repeat(300)))
+        .await
+        .expect("a note of 300 characters on a suspect entry");
+    assert_refused(
+        update(
+            "state = 'retired', suspect_note = $2",
+            Some("kept".to_owned()),
+        )
+        .await,
+        "23514",
+        "chk_memory_entry_suspect_note",
+        "a note kept on a retired entry",
+    );
+    update("state = 'retired', suspect_note = $2", None)
+        .await
+        .expect("a retired entry with its note cleared");
 
     db.drop_db().await;
 }

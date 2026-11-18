@@ -78,9 +78,9 @@ use crate::model::{
     FollowUpRequest, FollowUpSettle, GateOutcome, Item, ItemCitation, ItemFilter, ItemId, ItemKind,
     ItemKindId, ItemKindPatch, ItemPatch, ItemRequirement, ItemRevision, ItemSummary, LinkGraph,
     McpServerId, MemoryEntry, MemoryEntryId, MemoryPatch, MemoryReconfirm, MemoryRevalidation,
-    MemoryRevision, MemorySource, MemoryState, MemorySupersede, MemoryUpdate, NewCommandRun, NewDocument,
-    NewFollowUp, NewItem, NewItemKind, NewMemoryEntry, NewNote, NewOwnerDocument, NewPersona,
-    NewProject, NewPromptTemplate, NewRepo, NewRequirement, NewRequirementArea, NewRun,
+    MemoryRevision, MemorySource, MemoryState, MemorySupersede, MemoryUpdate, NewCommandRun,
+    NewDocument, NewFollowUp, NewItem, NewItemKind, NewMemoryEntry, NewNote, NewOwnerDocument,
+    NewPersona, NewProject, NewPromptTemplate, NewRepo, NewRequirement, NewRequirementArea, NewRun,
     NewRunMemory, NewRunPlan, NewRunStep, NewSkill, NewSkillVersion, NewStepGraph, NewWorkspace,
     Note, OpenPermission, OwnerDocument, PendingStop, PermissionChoice, PermissionId,
     PermissionStatus, Persona, PersonaId, PersonaPatch, PhaseAgent, PhaseId, PhasePatch, Project,
@@ -3349,7 +3349,8 @@ pub trait WriteStore: ReadStore {
     ) -> Result<MemoryUpdate>;
 
     /// A re-validation turn's answer for one entry (MOD-166 M2 D4), one transaction, written by
-    /// the model: no author, the revision on the run's lease box. Decided in this order:
+    /// the model: no author, the revision on the run's lease box. A blank `pin_commit` is
+    /// refused ([`MEMORY_PIN_REFUSED`]) before anything is read. Then, in this order:
     ///
     /// 1. `step` exists and its run carries `fence`'s lease (`NotFound { entity: "run_step" }`,
     ///    then `Fenced { step }`);

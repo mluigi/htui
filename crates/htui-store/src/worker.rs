@@ -30,7 +30,10 @@ use htui_core::model::{
 };
 use htui_core::model::{CollectConsent, CollectSettle, NewRunCollect, RequestCollect, RunCollect};
 use htui_core::model::{Integration, LandOutcome, TargetBinding, TargetId};
-use htui_core::model::{ItemCitation, MemoryEntryId, MemoryUpdate, RequirementId, SuspectReason};
+use htui_core::model::{
+    ItemCitation, MemoryEntryId, MemoryRevalidation, MemoryUpdate, RequirementId,
+    RequirementRevision, SuspectReason,
+};
 use htui_core::store::{ParkOutcome, ReadStore, Result, StepFence, StoreError, WriteStore};
 use serde_json::Value;
 use uuid::Uuid;
@@ -183,6 +186,12 @@ impl htui_core::store::WorkerStore for PgStore {
     }
     async fn run_plans(&self, run: RunId) -> Result<Vec<htui_core::model::RunPlan>> {
         ReadStore::run_plans(self, run).await
+    }
+    async fn requirement_revisions(
+        &self,
+        id: RequirementId,
+    ) -> Result<Option<Vec<RequirementRevision>>> {
+        ReadStore::requirement_revisions(self, id).await
     }
     async fn links(&self, id: ItemId, hops: u8) -> Result<LinkGraph> {
         ReadStore::links(self, id, hops).await
@@ -538,6 +547,16 @@ impl htui_core::store::WorkerStore for PgStore {
         at: DateTime<Utc>,
     ) -> Result<MemoryUpdate> {
         WriteStore::auto_retire_memory(self, id, expected_version, period, box_id, at).await
+    }
+    async fn revalidate_memory_entry(
+        &self,
+        fence: StepFence,
+        step: StepId,
+        id: MemoryEntryId,
+        expected_version: i32,
+        answer: MemoryRevalidation,
+    ) -> Result<MemoryUpdate> {
+        WriteStore::revalidate_memory_entry(self, fence, step, id, expected_version, answer).await
     }
     async fn propose_link(&self, fence: StepFence, link: ProposeLink) -> Result<ItemLink> {
         WriteStore::propose_link(self, fence, link).await
@@ -908,6 +927,12 @@ impl htui_core::store::WorkerStore for Writer {
     async fn run_plans(&self, run: RunId) -> Result<Vec<htui_core::model::RunPlan>> {
         ReadStore::run_plans(self, run).await
     }
+    async fn requirement_revisions(
+        &self,
+        id: RequirementId,
+    ) -> Result<Option<Vec<RequirementRevision>>> {
+        ReadStore::requirement_revisions(self, id).await
+    }
     async fn links(&self, id: ItemId, hops: u8) -> Result<LinkGraph> {
         ReadStore::links(self, id, hops).await
     }
@@ -1262,6 +1287,16 @@ impl htui_core::store::WorkerStore for Writer {
         at: DateTime<Utc>,
     ) -> Result<MemoryUpdate> {
         WriteStore::auto_retire_memory(self, id, expected_version, period, box_id, at).await
+    }
+    async fn revalidate_memory_entry(
+        &self,
+        fence: StepFence,
+        step: StepId,
+        id: MemoryEntryId,
+        expected_version: i32,
+        answer: MemoryRevalidation,
+    ) -> Result<MemoryUpdate> {
+        WriteStore::revalidate_memory_entry(self, fence, step, id, expected_version, answer).await
     }
     async fn propose_link(&self, fence: StepFence, link: ProposeLink) -> Result<ItemLink> {
         WriteStore::propose_link(self, fence, link).await

@@ -1,11 +1,11 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n            SELECT id            AS \"id: MemoryEntryId\",\n                   project_id    AS \"project_id: ProjectId\",\n                   kind          AS \"kind: MemoryKind\",\n                   subject,\n                   body,\n                   state         AS \"state: MemoryState\",\n                   version,\n                   confirmed_at,\n                   superseded_by AS \"superseded_by: MemoryEntryId\",\n                   created_by    AS \"created_by: UserId\",\n                   created_at,\n                   updated_at,\n                   source        AS \"source: MemorySource\",\n                   run_id        AS \"run_id: RunId\",\n                   step_id       AS \"step_id: StepId\",\n                   item_id       AS \"item_id: ItemId\",\n                   agent_id      AS \"agent_id: AgentId\",\n                   model,\n                   commit_hash,\n                   evidence      AS \"evidence: Json<MemoryEvidence>\",\n                   shown_steps,\n                   shown_done,\n                   shown_failed,\n                   trusted,\n                   person_touched,\n                   suspect_reason AS \"suspect_reason: SuspectReason\",\n                   suspect_since,\n                   pin_repo_id   AS \"pin_repo_id: RepoId\",\n                   pin_commit,\n                   pin_paths,\n                   pin_box_id    AS \"pin_box_id: BoxId\",\n                   requirement_stamps AS \"requirement_stamps: Json<Vec<RequirementStamp>>\",\n                   baseline_shown,\n                   baseline_failed\n              FROM memory_entry\n             WHERE project_id = $1\n               AND ($2::text[] IS NULL OR state = ANY($2))\n             ORDER BY updated_at DESC, id\n            ",
+  "query": "\n        WITH e AS (\n            INSERT INTO memory_entry (id, project_id, kind, subject, body, created_by, source,\n                                      run_id, step_id, item_id, agent_id, model, commit_hash,\n                                      evidence, pin_repo_id, pin_commit, pin_paths, pin_box_id,\n                                      requirement_stamps)\n            VALUES ($1, $2, $3, $4, $5, $6, 'run', $7, $8, $9, $10, $11, $12, $13, $15, $16,\n                    $17, CASE WHEN $16::text IS NULL THEN NULL ELSE $14::uuid END, $18)\n            RETURNING id, project_id, kind, subject, body, state, version, confirmed_at,\n                      superseded_by, created_by, created_at, updated_at, source, run_id,\n                      step_id, item_id, agent_id, model, commit_hash, evidence, shown_steps,\n                      shown_done, shown_failed, trusted, person_touched, suspect_reason,\n                      suspect_since, suspect_note, pin_repo_id, pin_commit, pin_paths,\n                      pin_box_id,\n                      requirement_stamps, baseline_shown, baseline_failed\n        ), v AS (\n            INSERT INTO memory_entry_revision (entry_id, version, kind, subject, body, state,\n                                               author_id, box_id, reason)\n            SELECT id, version, kind, subject, body, state, $6, $14, 'created' FROM e\n            RETURNING entry_id\n        )\n        SELECT e.id            AS \"id!: MemoryEntryId\",\n               e.project_id    AS \"project_id!: ProjectId\",\n               e.kind          AS \"kind!: MemoryKind\",\n               e.subject       AS \"subject!\",\n               e.body          AS \"body!\",\n               e.state         AS \"state!: MemoryState\",\n               e.version       AS \"version!\",\n               e.confirmed_at  AS \"confirmed_at!\",\n               e.superseded_by AS \"superseded_by: MemoryEntryId\",\n               e.created_by    AS \"created_by!: UserId\",\n               e.created_at    AS \"created_at!\",\n               e.updated_at    AS \"updated_at!\",\n               e.source        AS \"source!: MemorySource\",\n               e.run_id        AS \"run_id: RunId\",\n               e.step_id       AS \"step_id: StepId\",\n               e.item_id       AS \"item_id: ItemId\",\n               e.agent_id      AS \"agent_id: AgentId\",\n               e.model         AS \"model\",\n               e.commit_hash   AS \"commit_hash\",\n               e.evidence      AS \"evidence: Json<MemoryEvidence>\",\n               e.shown_steps   AS \"shown_steps!\",\n               e.shown_done    AS \"shown_done!\",\n               e.shown_failed  AS \"shown_failed!\",\n               e.trusted       AS \"trusted!\",\n               e.person_touched AS \"person_touched!\",\n               e.suspect_reason AS \"suspect_reason?: SuspectReason\",\n               e.suspect_since AS \"suspect_since?\",\n               e.suspect_note  AS \"suspect_note?\",\n               e.pin_repo_id   AS \"pin_repo_id?: RepoId\",\n               e.pin_commit    AS \"pin_commit?\",\n               e.pin_paths     AS \"pin_paths?\",\n               e.pin_box_id    AS \"pin_box_id?: BoxId\",\n               e.requirement_stamps AS \"requirement_stamps!: Json<Vec<RequirementStamp>>\",\n               e.baseline_shown AS \"baseline_shown!\",\n               e.baseline_failed AS \"baseline_failed!\"\n          FROM e, v\n        ",
   "describe": {
     "columns": [
       {
         "ordinal": 0,
-        "name": "id: MemoryEntryId",
+        "name": "id!: MemoryEntryId",
         "type_info": "Uuid",
         "origin": {
           "Table": {
@@ -16,7 +16,7 @@
       },
       {
         "ordinal": 1,
-        "name": "project_id: ProjectId",
+        "name": "project_id!: ProjectId",
         "type_info": "Uuid",
         "origin": {
           "Table": {
@@ -27,7 +27,7 @@
       },
       {
         "ordinal": 2,
-        "name": "kind: MemoryKind",
+        "name": "kind!: MemoryKind",
         "type_info": "Text",
         "origin": {
           "Table": {
@@ -38,7 +38,7 @@
       },
       {
         "ordinal": 3,
-        "name": "subject",
+        "name": "subject!",
         "type_info": "Text",
         "origin": {
           "Table": {
@@ -49,7 +49,7 @@
       },
       {
         "ordinal": 4,
-        "name": "body",
+        "name": "body!",
         "type_info": "Text",
         "origin": {
           "Table": {
@@ -60,7 +60,7 @@
       },
       {
         "ordinal": 5,
-        "name": "state: MemoryState",
+        "name": "state!: MemoryState",
         "type_info": "Text",
         "origin": {
           "Table": {
@@ -71,7 +71,7 @@
       },
       {
         "ordinal": 6,
-        "name": "version",
+        "name": "version!",
         "type_info": "Int4",
         "origin": {
           "Table": {
@@ -82,7 +82,7 @@
       },
       {
         "ordinal": 7,
-        "name": "confirmed_at",
+        "name": "confirmed_at!",
         "type_info": "Timestamptz",
         "origin": {
           "Table": {
@@ -104,7 +104,7 @@
       },
       {
         "ordinal": 9,
-        "name": "created_by: UserId",
+        "name": "created_by!: UserId",
         "type_info": "Uuid",
         "origin": {
           "Table": {
@@ -115,7 +115,7 @@
       },
       {
         "ordinal": 10,
-        "name": "created_at",
+        "name": "created_at!",
         "type_info": "Timestamptz",
         "origin": {
           "Table": {
@@ -126,7 +126,7 @@
       },
       {
         "ordinal": 11,
-        "name": "updated_at",
+        "name": "updated_at!",
         "type_info": "Timestamptz",
         "origin": {
           "Table": {
@@ -137,7 +137,7 @@
       },
       {
         "ordinal": 12,
-        "name": "source: MemorySource",
+        "name": "source!: MemorySource",
         "type_info": "Text",
         "origin": {
           "Table": {
@@ -225,7 +225,7 @@
       },
       {
         "ordinal": 20,
-        "name": "shown_steps",
+        "name": "shown_steps!",
         "type_info": "Int4",
         "origin": {
           "Table": {
@@ -236,7 +236,7 @@
       },
       {
         "ordinal": 21,
-        "name": "shown_done",
+        "name": "shown_done!",
         "type_info": "Int4",
         "origin": {
           "Table": {
@@ -247,7 +247,7 @@
       },
       {
         "ordinal": 22,
-        "name": "shown_failed",
+        "name": "shown_failed!",
         "type_info": "Int4",
         "origin": {
           "Table": {
@@ -258,7 +258,7 @@
       },
       {
         "ordinal": 23,
-        "name": "trusted",
+        "name": "trusted!",
         "type_info": "Bool",
         "origin": {
           "Table": {
@@ -269,7 +269,7 @@
       },
       {
         "ordinal": 24,
-        "name": "person_touched",
+        "name": "person_touched!",
         "type_info": "Bool",
         "origin": {
           "Table": {
@@ -280,7 +280,7 @@
       },
       {
         "ordinal": 25,
-        "name": "suspect_reason: SuspectReason",
+        "name": "suspect_reason?: SuspectReason",
         "type_info": "Text",
         "origin": {
           "Table": {
@@ -291,7 +291,7 @@
       },
       {
         "ordinal": 26,
-        "name": "suspect_since",
+        "name": "suspect_since?",
         "type_info": "Timestamptz",
         "origin": {
           "Table": {
@@ -302,7 +302,18 @@
       },
       {
         "ordinal": 27,
-        "name": "pin_repo_id: RepoId",
+        "name": "suspect_note?",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "memory_entry",
+            "name": "suspect_note"
+          }
+        }
+      },
+      {
+        "ordinal": 28,
+        "name": "pin_repo_id?: RepoId",
         "type_info": "Uuid",
         "origin": {
           "Table": {
@@ -312,8 +323,8 @@
         }
       },
       {
-        "ordinal": 28,
-        "name": "pin_commit",
+        "ordinal": 29,
+        "name": "pin_commit?",
         "type_info": "Text",
         "origin": {
           "Table": {
@@ -323,8 +334,8 @@
         }
       },
       {
-        "ordinal": 29,
-        "name": "pin_paths",
+        "ordinal": 30,
+        "name": "pin_paths?",
         "type_info": "TextArray",
         "origin": {
           "Table": {
@@ -334,8 +345,8 @@
         }
       },
       {
-        "ordinal": 30,
-        "name": "pin_box_id: BoxId",
+        "ordinal": 31,
+        "name": "pin_box_id?: BoxId",
         "type_info": "Uuid",
         "origin": {
           "Table": {
@@ -345,8 +356,8 @@
         }
       },
       {
-        "ordinal": 31,
-        "name": "requirement_stamps: Json<Vec<RequirementStamp>>",
+        "ordinal": 32,
+        "name": "requirement_stamps!: Json<Vec<RequirementStamp>>",
         "type_info": "Jsonb",
         "origin": {
           "Table": {
@@ -356,8 +367,8 @@
         }
       },
       {
-        "ordinal": 32,
-        "name": "baseline_shown",
+        "ordinal": 33,
+        "name": "baseline_shown!",
         "type_info": "Int4",
         "origin": {
           "Table": {
@@ -367,8 +378,8 @@
         }
       },
       {
-        "ordinal": 33,
-        "name": "baseline_failed",
+        "ordinal": 34,
+        "name": "baseline_failed!",
         "type_info": "Int4",
         "origin": {
           "Table": {
@@ -381,7 +392,23 @@
     "parameters": {
       "Left": [
         "Uuid",
-        "TextArray"
+        "Uuid",
+        "Text",
+        "Text",
+        "Text",
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Text",
+        "Jsonb",
+        "Uuid",
+        "Uuid",
+        "Text",
+        "TextArray",
+        "Jsonb"
       ]
     },
     "nullable": [
@@ -416,10 +443,11 @@
       true,
       true,
       true,
+      true,
       false,
       false,
       false
     ]
   },
-  "hash": "3047b34081ae42ff38b66ab00387cf7f6af26c7a6ba19e3aff51bf2614643df7"
+  "hash": "2171fbb619292f8ecda9112c9fba44a731fcffb5c2639f4d217381e4b7411043"
 }

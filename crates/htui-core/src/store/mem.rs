@@ -11666,10 +11666,7 @@ impl State {
         let (run, item, project) = self.step_scope(step, fence)?;
         let row = self.require_step(step)?;
         if row.role != StepRole::Stage
-            || !matches!(
-                row.node_key.as_deref(),
-                Some(CAPTURE_KEY | REVALIDATE_KEY)
-            )
+            || !matches!(row.node_key.as_deref(), Some(CAPTURE_KEY | REVALIDATE_KEY))
         {
             return Err(StoreError::Constraint(
                 MEMORY_NEEDS_A_CAPTURE_STEP.to_owned(),
@@ -11725,7 +11722,8 @@ impl State {
                 })
             })
             .collect();
-        let stamps = run_memory_carried_stamps(run_memory_stamps(&new.requirements, &cited), &carried);
+        let stamps =
+            run_memory_carried_stamps(run_memory_stamps(&new.requirements, &cited), &carried);
         let written = self
             .memory_entries
             .values()
