@@ -1,17 +1,20 @@
 //! The item draft store (MOD-112 M5, plan D4): one narrow trait beside [`WriteStore`], as
-//! [`IndexerLeaseStore`] is, so the five `WriteStore` implementors do not each grow seven methods
+//! [`IndexerLeaseStore`] is, so the five `WriteStore` implementors do not each grow eight methods
 //! for one online-only table.
 //!
 //! An agent proposes a draft from a step of an item run ([`DraftStore::propose_draft`], fenced
 //! as every step write is); a person accepts it, minting the item in one write
-//! ([`DraftStore::accept_draft`]), or rejects it ([`DraftStore::reject_draft`]). Implementors:
+//! ([`DraftStore::accept_draft`]), or rejects it ([`DraftStore::reject_draft`]). A person closing
+//! the proposing item may accept its pending drafts in the close-out's own write
+//! ([`DraftStore::close_out_with_follow_ups`], MOD-135 M3). Implementors:
 //! `MemStore` (`mem/draft.rs`), `htui-store`'s `PgStore`, and the TUI's `Writer`. Every method is
 //! declared `fn … -> impl Future<Output = Result<T>> + Send`, and an implementor writes
 //! `async fn`.
 //!
 //! Who reads a draft is closed (plan D8, `R-ID-6`): the proposing run ([`DraftStore::run_drafts`]),
-//! an accepted item's provenance ([`DraftStore::draft_of_item`]) and persons
-//! ([`DraftStore::draft`], [`DraftStore::pending_drafts`]). No `ReadStore` read names the table,
+//! an accepted item's provenance ([`DraftStore::draft_of_item`]), persons
+//! ([`DraftStore::draft`], [`DraftStore::pending_drafts`]) and the close-out checklist (a person,
+//! MOD-135 M3, through [`DraftStore::run_drafts`]). No `ReadStore` read names the table,
 //! so the offline mirror, the index and the prompt never see one.
 //!
 //! The refusal texts below are shared by both stores, so a refusal reads the same on each.
@@ -23,8 +26,9 @@ use std::future::Future;
 
 use crate::model::draft::DRAFT_REASON_MAX;
 use crate::model::{
-    AcceptDraft, AcceptedDraft, DRAFT_BODY_MAX, DRAFT_TITLE_MAX, DRAFTS_PER_RUN, Draft, DraftId,
-    DraftRef, DraftStatus, ItemId, NewDraft, RunId, Scope, UserId, WaitingDraft,
+    AcceptDraft, AcceptedDraft, CloseOutAccept, CloseOutFollowUps, CloseOutWritten, DRAFT_BODY_MAX,
+    DRAFT_TITLE_MAX, DRAFTS_PER_RUN, Draft, DraftId, DraftRef, DraftStatus, ItemId, NewDocument,
+    NewDraft, RunId, RunStepCommit, Scope, UserId, WaitingDraft,
 };
 use crate::store::StepFence;
 use crate::store::error::Result;
@@ -53,8 +57,8 @@ pub trait DraftStore: Send + Sync {
         new: NewDraft,
     ) -> impl Future<Output = Result<Draft>> + Send;
 
-    /// The drafts of `run`, of every status, by number (plan D8). Only the run's own sessions
-    /// read it.
+    /// The drafts of `run`, of every status, by number (plan D8). Only the run's own sessions and
+    /// a person's close-out checklist (MOD-135 M3 D1) read it.
     ///
     /// # Errors
     ///
@@ -117,6 +121,38 @@ pub trait DraftStore: Send + Sync {
         by: UserId,
         reason: Option<String>,
     ) -> impl Future<Output = Result<Draft>> + Send;
+
+    /// MOD-135 M3 D3: closes `item` as
+    /// [`WriteStore::close_out_accepted`](crate::store::WriteStore::close_out_accepted) does
+    /// (the close, the summary, the re-confirmations, the commits) and accepts each draft of
+    /// `follow_ups.accepted` in the same write. Each is minted as proposed (its project, kind,
+    /// title and body; priority 0, no tags, no paths, the kind's default graph, no target) under
+    /// the id the map gives it, by `follow_ups.decided_by` from `follow_ups.box_id`; then marked
+    /// `accepted` as [`DraftStore::accept_draft`] marks it; then linked
+    /// `item --origin--> the closing item` as a person's link. With an empty map it writes what
+    /// `close_out_accepted` writes.
+    ///
+    /// Decided in this order (D4), every refusal before any write:
+    /// 1. each accepted draft, in draft-id order: unknown, not pending, proposed by a run of
+    ///    another item, then with no kind;
+    /// 2. the close-out's own guards, in `close_out_accepted`'s order;
+    /// 3. each mint, the mark, then the `origin` link.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::NotFound`](crate::store::StoreError::NotFound) (`item_draft`) for an unknown
+    /// draft; [`StoreError::Constraint`](crate::store::StoreError::Constraint) with
+    /// [`draft_decided`], [`follow_up_of_another_item`] or [`follow_up_has_no_kind`]; every error
+    /// of `close_out_accepted`; whatever `mint_item` refuses; whatever the backend reports. A
+    /// refusal writes nothing: no close, no re-stamp, no item, no key number, no mark, no link.
+    fn close_out_with_follow_ups(
+        &self,
+        item: ItemId,
+        accept: &CloseOutAccept,
+        follow_ups: &CloseOutFollowUps,
+        summary: NewDocument,
+        commits: &[RunStepCommit],
+    ) -> impl Future<Output = Result<CloseOutWritten>> + Send;
 }
 
 /// Plan D5: the proposing step's run has no item (a free-standing chat).
@@ -135,6 +171,19 @@ pub fn draft_cap_reached() -> String {
 #[must_use]
 pub fn draft_decided(draft: DraftRef, status: DraftStatus) -> String {
     format!("{draft} is already {status}")
+}
+
+/// MOD-135 M3 D4: a follow-up accepted on a close-out checklist was proposed by a run of another
+/// item than the one closing.
+#[must_use]
+pub fn follow_up_of_another_item(draft: DraftRef, item: ItemId) -> String {
+    format!("{draft} was not proposed by a run of item `{item}`")
+}
+
+/// MOD-135 M3 D4: a follow-up accepted on a close-out checklist lost its kind to a kind delete.
+#[must_use]
+pub fn follow_up_has_no_kind(draft: DraftRef) -> String {
+    format!("{draft}'s kind was deleted: accept it from the waiting list, which picks another kind")
 }
 
 /// Plan D5: why a draft title may not be stored, judged on the trimmed text: blank, a NUL, or
@@ -205,6 +254,15 @@ mod tests {
         assert_eq!(
             draft_decided(draft, DraftStatus::Accepted),
             "draft:7 is already accepted"
+        );
+        let item = ItemId::new();
+        assert_eq!(
+            follow_up_of_another_item(draft, item),
+            format!("draft:7 was not proposed by a run of item `{item}`")
+        );
+        assert_eq!(
+            follow_up_has_no_kind(draft),
+            "draft:7's kind was deleted: accept it from the waiting list, which picks another kind"
         );
         assert_eq!(draft_title_refusal("  a title  "), None);
         assert!(draft_title_refusal(" \t ").is_some());

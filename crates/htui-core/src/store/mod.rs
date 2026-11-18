@@ -20,7 +20,7 @@ pub mod conformance;
 pub use activity::{ActivityStore, PER_USER_CAP};
 pub use draft::{
     DraftStore, draft_body_refusal, draft_cap_reached, draft_decided, draft_needs_an_item_run,
-    draft_title_refusal,
+    draft_title_refusal, follow_up_has_no_kind, follow_up_of_another_item,
 };
 pub use error::{Result, StoreError};
 pub use graph_rules::{

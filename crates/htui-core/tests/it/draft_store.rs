@@ -12,11 +12,15 @@ async fn draft_cases_pass_on_mem_store() {
 }
 
 #[test]
-fn draft_case_list_is_eleven() {
-    assert_eq!(DRAFT_CASES.len(), 11, "MOD-112 M5's eleven draft cases");
+fn draft_case_list_is_thirteen() {
+    assert_eq!(
+        DRAFT_CASES.len(),
+        13,
+        "MOD-112 M5's eleven draft cases and MOD-135 M3's two"
+    );
     assert_eq!(
         DRAFT_CASES.iter().collect::<BTreeSet<_>>().len(),
         DRAFT_CASES.len(),
-        "MOD-112 M5's eleven draft cases: every name is unique"
+        "MOD-112 M5's eleven draft cases and MOD-135 M3's two: every name is unique"
     );
 }

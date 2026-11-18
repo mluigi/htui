@@ -137,8 +137,8 @@ pub use box_::{
     is_declared_tag,
 };
 pub use closeout::{
-    AcceptedReconfirm, CloseOutAccept, CloseOutChecklist, CloseOutFacts, CloseOutRecord, OpenChild,
-    waits_for_close_out,
+    AcceptedReconfirm, CloseOutAccept, CloseOutChecklist, CloseOutFacts, CloseOutFollowUps,
+    CloseOutRecord, CloseOutWritten, OpenChild, waits_for_close_out,
 };
 pub use collect::{
     COLLECT_CONFIRM_PATHS, CollectConsent, CollectSettle, CollectState, NewRunCollect,

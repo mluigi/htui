@@ -1,20 +1,24 @@
 //! `impl DraftStore for MemStore` (MOD-112 M5, plan D4-D8): each method one `read` or `write`
 //! closure over [`State`], with `PgStore`'s check order and refusal texts. A child module of
-//! `mem.rs`, so it reaches `State`'s private `step_scope`, `mint` and `upsert_link`.
+//! `mem.rs`, so it reaches `State`'s private `step_scope`, `mint`, `close_out` and `upsert_link`.
+
+use std::collections::BTreeSet;
 
 use chrono::{DateTime, Utc};
 
-use super::{MemStore, State};
+use super::{MemStore, State, require_author};
 use crate::model::item_spec::parse_title;
 use crate::model::{
-    AcceptDraft, AcceptedDraft, DRAFTS_PER_RUN, Draft, DraftId, DraftStatus, ItemId, LinkKind,
-    NewDraft, RunId, Scope, UserId, WaitingDraft,
+    AcceptDraft, AcceptedDraft, CloseOutAccept, CloseOutFollowUps, CloseOutWritten, DRAFTS_PER_RUN,
+    Draft, DraftId, DraftStatus, Item, ItemId, LinkKind, NewDocument, NewDraft, NewItem, RunId,
+    RunStepCommit, Scope, UserId, WaitingDraft,
 };
 use crate::store::draft::draft_reason_refusal;
 use crate::store::error::{Result, StoreError};
 use crate::store::{
     DraftStore, StepFence, already_exists, draft_body_refusal, draft_cap_reached, draft_decided,
-    draft_needs_an_item_run, draft_title_refusal, item_kind_not_in_project,
+    draft_needs_an_item_run, draft_title_refusal, follow_up_has_no_kind, follow_up_of_another_item,
+    item_kind_not_in_project,
 };
 
 impl DraftStore for MemStore {
@@ -62,6 +66,20 @@ impl DraftStore for MemStore {
     async fn reject_draft(&self, id: DraftId, by: UserId, reason: Option<String>) -> Result<Draft> {
         let now = self.now();
         self.write(|state| state.reject_draft(id, by, reason, now))
+    }
+
+    async fn close_out_with_follow_ups(
+        &self,
+        item: ItemId,
+        accept: &CloseOutAccept,
+        follow_ups: &CloseOutFollowUps,
+        summary: NewDocument,
+        commits: &[RunStepCommit],
+    ) -> Result<CloseOutWritten> {
+        let now = self.now();
+        self.write(|state| {
+            state.close_out_with_follow_ups(item, accept, follow_ups, summary, commits, now)
+        })
     }
 }
 
@@ -157,6 +175,19 @@ impl State {
         }
         let decider = new.created_by;
         let item = self.mint(new, now)?;
+        Ok(self.mark_accepted(at, item, decider, now))
+    }
+
+    /// The draft at `at` is `accepted` by `by` with the minted `item`, and `item --origin--> the
+    /// proposing item` is linked as a person's link: the writes after the mint, shared by
+    /// [`State::accept_draft`] and [`State::close_out_with_follow_ups`] so both write the same.
+    fn mark_accepted(
+        &mut self,
+        at: usize,
+        item: Item,
+        by: UserId,
+        now: DateTime<Utc>,
+    ) -> AcceptedDraft {
         let proposing = self
             .runs
             .get(&self.drafts[at].run_id)
@@ -164,14 +195,92 @@ impl State {
         let draft = &mut self.drafts[at];
         draft.status = DraftStatus::Accepted;
         draft.item_id = Some(item.id);
-        draft.decided_by = Some(decider);
+        draft.decided_by = Some(by);
         draft.decided_at = Some(now);
         let draft = draft.clone();
         let origin = proposing.map(|to| self.upsert_link(item.id, to, LinkKind::Origin, None, now));
-        Ok(AcceptedDraft {
+        AcceptedDraft {
             item,
             draft,
             origin,
+        }
+    }
+
+    /// MOD-135 M3 D4: every accepted draft is decided first (pending, proposed by a run of
+    /// `item`, with a kind), then the inputs a mint would refuse (an item id repeated or taken, a
+    /// nil decider), then [`State::close_out`] decides its own guards before its first write;
+    /// only then does anything write: the close-out, and each draft's mint, mark and `origin`
+    /// link, in draft-id order. `MemStore::write` has no undo, so nothing may refuse after the
+    /// first write.
+    fn close_out_with_follow_ups(
+        &mut self,
+        item: ItemId,
+        accept: &CloseOutAccept,
+        follow_ups: &CloseOutFollowUps,
+        summary: NewDocument,
+        commits: &[RunStepCommit],
+        now: DateTime<Utc>,
+    ) -> Result<CloseOutWritten> {
+        let mut accepted = Vec::with_capacity(follow_ups.accepted.len());
+        for (&draft, &id) in &follow_ups.accepted {
+            let at = self.pending_draft(draft)?;
+            let row = &self.drafts[at];
+            if self.runs.get(&row.run_id).and_then(|run| run.item_id) != Some(item) {
+                return Err(StoreError::Constraint(follow_up_of_another_item(
+                    row.reference(),
+                    item,
+                )));
+            }
+            if row.kind_id.is_none() {
+                return Err(StoreError::Constraint(follow_up_has_no_kind(
+                    row.reference(),
+                )));
+            }
+            accepted.push((at, id));
+        }
+        // D4's fact-check amendment: what `State::mint` would refuse on the caller's inputs, so
+        // no mint below can refuse after the close-out wrote.
+        let mut minted = BTreeSet::new();
+        for &id in follow_ups.accepted.values() {
+            if !minted.insert(id) || self.items.contains_key(&id) {
+                return Err(StoreError::Constraint(already_exists("item", id)));
+            }
+        }
+        if !accepted.is_empty() {
+            require_author(follow_ups.decided_by, "item.created_by")?;
+        }
+
+        let summary = self.close_out(item, accept, summary, commits, now)?;
+        let mut written = Vec::with_capacity(accepted.len());
+        for (at, id) in accepted {
+            let row = &self.drafts[at];
+            let kind_id = row
+                .kind_id
+                .ok_or_else(|| StoreError::Constraint(follow_up_has_no_kind(row.reference())))?;
+            let new = NewItem {
+                id,
+                project_id: row.project_id,
+                kind_id,
+                title: row.title.clone(),
+                body: row.body.clone(),
+                required_tags: Vec::new(),
+                touched_paths: Vec::new(),
+                priority: 0,
+                step_graph_id: None,
+                target_id: None,
+                created_by: follow_ups.decided_by,
+                box_id: follow_ups.box_id,
+            };
+            // Cannot refuse after the checks above: the kind exists (a kind delete sets the
+            // draft's `kind_id` to none) and is the draft's project's (MOD-112 D5); the id is
+            // fresh and the author is not nil. Still a `Result`, not an `expect`, as MOD-135 R1a
+            // F5 keeps the close-out's lookups, so a moved guard refuses but never panics.
+            let minted = self.mint(new, now)?;
+            written.push(self.mark_accepted(at, minted, follow_ups.decided_by, now));
+        }
+        Ok(CloseOutWritten {
+            summary,
+            follow_ups: written,
         })
     }
 

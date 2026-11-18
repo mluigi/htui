@@ -20,11 +20,16 @@ use crate::model::{
     NewRun, NewRunStep, ProjectId, PromptScope, RunId, RunMode, Scope, SnapshotGraph,
     SnapshotSettings, StepId, StepRole, WaitingDraft,
 };
-use crate::model::{ChatRunSpec, DraftId};
+use crate::model::{
+    AcceptedReconfirm, ChatRunSpec, CitationKind, CloseOutAccept, CloseOutFollowUps, DocumentId,
+    DraftId, NewDocument, Status,
+};
 use crate::store::draft::draft_reason_refusal;
+use crate::store::traits::reconfirm_saw_another_version;
 use crate::store::{
     DraftStore, ReadStore, StepFence, StoreError, WorkerStore, WriteStore, draft_cap_reached,
-    draft_decided, draft_needs_an_item_run, item_kind_not_in_project,
+    draft_decided, draft_needs_an_item_run, follow_up_has_no_kind, follow_up_of_another_item,
+    item_kind_not_in_project,
 };
 
 /// The draft cases (MOD-112 M5 plan D1-D8), in run order. A name never changes.
@@ -32,7 +37,7 @@ use crate::store::{
 /// A list of its own beside `store::conformance`'s, bound to `WriteStore + WorkerStore +
 /// DraftStore`: [`DraftStore`] is a narrow trait only `MemStore`, `PgStore` and `Writer`
 /// implement. Cases write, so [`run_all_drafts`] builds a fresh store per case.
-pub const DRAFT_CASES: [&str; 11] = [
+pub const DRAFT_CASES: [&str; 13] = [
     "propose_draft_is_fenced_on_an_item_runs_step",
     "propose_draft_numbers_drafts_and_checks_kind_and_text",
     "propose_draft_caps_a_run_at_twenty",
@@ -44,6 +49,8 @@ pub const DRAFT_CASES: [&str; 11] = [
     "accept_draft_with_a_kind_of_another_project_writes_nothing",
     "reject_draft_records_who_and_why",
     "deleting_a_project_drops_its_drafts",
+    "close_out_with_follow_ups_mints_the_accepted_with_the_close",
+    "close_out_with_follow_ups_refusals_write_nothing",
 ];
 
 /// Runs one [`DRAFT_CASES`] case by name against an already-loaded store. Every arm is boxed, as
@@ -102,6 +109,15 @@ where
         }
         "deleting_a_project_drops_its_drafts" => {
             Box::pin(deleting_a_project_drops_its_drafts(store)).await;
+        }
+        "close_out_with_follow_ups_mints_the_accepted_with_the_close" => {
+            Box::pin(close_out_with_follow_ups_mints_the_accepted_with_the_close(
+                store,
+            ))
+            .await;
+        }
+        "close_out_with_follow_ups_refusals_write_nothing" => {
+            Box::pin(close_out_with_follow_ups_refusals_write_nothing(store)).await;
         }
         other => panic!("unknown draft case `{other}`; DRAFT_CASES and run_draft_case disagree"),
     }
@@ -1236,5 +1252,435 @@ where
     assert!(
         store.run_drafts(from_agy.run).await.expect(CASE).is_empty(),
         "{CASE}: the agy run lists none"
+    );
+}
+
+// ------------------------------------------------------------------------------------------
+// MOD-135 M3: follow-ups accepted on the close-out checklist
+// ------------------------------------------------------------------------------------------
+
+/// The proposing step of `htui` `ANA-1`'s done run (`RUN_3`), which holds no lease. `ANA-1` is
+/// the demo's finished, landed item with no live run: no case creates a run on it, which would
+/// stop it being finished.
+const ANA_1: Proposer = Proposer {
+    run: ids::RUN_3,
+    step: ids::STEP_R3_RESEARCH_A,
+    fence: StepFence::Unleased,
+};
+
+/// `ANA-1`'s close-out, as its checklist proposes it, re-confirming its suspect `addresses`
+/// citation of ENT-1 at `version` (`None`: the version the checklist shows), and that version.
+async fn ana_1_accept<S>(case: &str, store: &S, version: Option<i32>) -> (CloseOutAccept, i32)
+where
+    S: WriteStore + WorkerStore + DraftStore,
+{
+    let list = WorkerStore::close_out_checklist(store, ids::HTUI_ANA_1)
+        .await
+        .expect(case);
+    let seen = list
+        .suspect
+        .iter()
+        .find(|row| row.requirement.id == ids::REQ_ENT_1 && row.kind == CitationKind::Addresses)
+        .unwrap_or_else(|| panic!("{case}: ANA-1's checklist shows ENT-1 suspect"))
+        .requirement
+        .version;
+    (
+        CloseOutAccept {
+            resolution: list.proposed,
+            names: None,
+            reconfirm: vec![AcceptedReconfirm {
+                requirement: ids::REQ_ENT_1,
+                kind: CitationKind::Addresses,
+                version: version.unwrap_or(seen),
+            }],
+        },
+        seen,
+    )
+}
+
+/// A `summary` document of `ANA-1` by the fixture user.
+fn ana_1_summary() -> NewDocument {
+    NewDocument {
+        id: DocumentId::new(),
+        item_id: ids::HTUI_ANA_1,
+        kind: "summary".to_owned(),
+        title: "summary of ANA-1".to_owned(),
+        body: String::new(),
+        produced_by_step_id: None,
+        created_by: ids::USER,
+        created_at: Utc::now(),
+    }
+}
+
+/// The fixture user's follow-ups from the fixture box, each draft minted as the paired id.
+fn follow_ups(accepted: impl IntoIterator<Item = (DraftId, ItemId)>) -> CloseOutFollowUps {
+    CloseOutFollowUps {
+        accepted: accepted.into_iter().collect(),
+        decided_by: ids::USER,
+        box_id: Some(ids::BOX),
+    }
+}
+
+/// Whether ENT-1's `addresses` citation by `ANA-1` is suspect.
+async fn ent_1_suspect<S>(case: &str, store: &S) -> bool
+where
+    S: WriteStore + WorkerStore + DraftStore,
+{
+    WorkerStore::item_requirements(store, ids::HTUI_ANA_1)
+        .await
+        .expect(case)
+        .iter()
+        .find(|row| row.requirement.id == ids::REQ_ENT_1 && row.kind == CitationKind::Addresses)
+        .unwrap_or_else(|| panic!("{case}: ANA-1 cites ENT-1"))
+        .suspect
+}
+
+/// The number of `summary` documents of `ANA-1`.
+async fn ana_1_summaries<S>(case: &str, store: &S) -> usize
+where
+    S: WriteStore + WorkerStore + DraftStore,
+{
+    WorkerStore::documents(store, ids::HTUI_ANA_1)
+        .await
+        .expect(case)
+        .iter()
+        .filter(|head| head.kind == "summary")
+        .count()
+}
+
+/// `ANA-1`'s status.
+async fn ana_1_status<S>(case: &str, store: &S) -> Status
+where
+    S: WriteStore + WorkerStore + DraftStore,
+{
+    WorkerStore::item(store, ids::HTUI_ANA_1)
+        .await
+        .expect(case)
+        .expect(case)
+        .status
+}
+
+/// MOD-135 M3 D2, D3: the accepted follow-up is minted as proposed, marked, and linked to the
+/// closing item in the close-out's write; the one left stays pending on the waiting list.
+async fn close_out_with_follow_ups_mints_the_accepted_with_the_close<S>(store: &S)
+where
+    S: WriteStore + WorkerStore + DraftStore,
+{
+    const CASE: &str = "close_out_with_follow_ups_mints_the_accepted_with_the_close";
+    let a = proposed(CASE, store, ANA_1, "follow-up a").await;
+    let b = proposed(CASE, store, ANA_1, "follow-up b").await;
+    let (accept, _) = ana_1_accept(CASE, store, None).await;
+    assert!(
+        ent_1_suspect(CASE, store).await,
+        "{CASE}: ENT-1 starts suspect"
+    );
+    let summary = ana_1_summary();
+    let new_id = ItemId::new();
+    let written = store
+        .close_out_with_follow_ups(
+            ids::HTUI_ANA_1,
+            &accept,
+            &follow_ups([(a.id, new_id)]),
+            summary.clone(),
+            &[],
+        )
+        .await
+        .expect(CASE);
+
+    assert_eq!(
+        ana_1_status(CASE, store).await,
+        Status::Closed,
+        "{CASE}: ANA-1 is closed"
+    );
+    assert_eq!(
+        (
+            written.summary.id,
+            written.summary.item_id,
+            written.summary.kind.as_str()
+        ),
+        (summary.id, ids::HTUI_ANA_1, "summary"),
+        "{CASE}: the answer's summary is the new summary document"
+    );
+
+    assert_eq!(
+        written.follow_ups.len(),
+        1,
+        "{CASE}: one follow-up was accepted"
+    );
+    let accepted = &written.follow_ups[0];
+    let item = &accepted.item;
+    assert_eq!(item.id, new_id, "{CASE}: the caller's id is minted");
+    assert_eq!(
+        (
+            item.project_id,
+            item.kind_id,
+            item.title.as_str(),
+            item.body.as_str(),
+            item.priority,
+            item.created_by
+        ),
+        (
+            a.project_id,
+            a.kind_id.expect(CASE),
+            a.title.as_str(),
+            a.body.as_str(),
+            0,
+            ids::USER
+        ),
+        "{CASE}: the item is the draft as proposed, by the person"
+    );
+    assert_eq!(
+        (
+            item.required_tags.is_empty(),
+            item.touched_paths.is_empty(),
+            item.step_graph_id,
+            item.target_id
+        ),
+        (true, true, None, None),
+        "{CASE}: no tags, no paths, the kind's default graph, no target"
+    );
+    assert_eq!(
+        WorkerStore::item(store, new_id).await.expect(CASE).as_ref(),
+        Some(item),
+        "{CASE}: the item is stored"
+    );
+
+    let marked = store.draft(a.id).await.expect(CASE).expect(CASE);
+    assert_eq!(
+        (marked.status, marked.item_id, marked.decided_by),
+        (DraftStatus::Accepted, Some(new_id), Some(ids::USER)),
+        "{CASE}: draft a is accepted, with the item, by the person"
+    );
+    assert!(marked.decided_at.is_some(), "{CASE}: at a time");
+    assert_eq!(
+        accepted.draft, marked,
+        "{CASE}: the answer's mark is stored"
+    );
+
+    let origin = accepted.origin.as_ref().expect(CASE);
+    assert_eq!(
+        (
+            origin.from_item_id,
+            origin.to_item_id,
+            origin.kind,
+            origin.proposed_by_step_id,
+            origin.deleted_at
+        ),
+        (new_id, ids::HTUI_ANA_1, LinkKind::Origin, None, None),
+        "{CASE}: new --origin--> ANA-1, a person's live link"
+    );
+    assert!(
+        WorkerStore::links(store, new_id, 1)
+            .await
+            .expect(CASE)
+            .edges
+            .contains(&LinkEdge {
+                from_item_id: new_id,
+                to_item_id: ids::HTUI_ANA_1,
+                kind: LinkKind::Origin,
+            }),
+        "{CASE}: links lists the origin edge"
+    );
+
+    assert_eq!(
+        store.draft(b.id).await.expect(CASE),
+        Some(b.clone()),
+        "{CASE}: draft b is still pending, unchanged"
+    );
+    assert_eq!(
+        store
+            .pending_drafts(&scope(&[ids::PROJECT_HTUI]))
+            .await
+            .expect(CASE)
+            .iter()
+            .map(|row| row.draft.id)
+            .collect::<Vec<_>>(),
+        vec![b.id],
+        "{CASE}: the waiting list still lists b, though ANA-1 is closed"
+    );
+    assert!(
+        !ent_1_suspect(CASE, store).await,
+        "{CASE}: ENT-1 is re-confirmed in the same write"
+    );
+}
+
+/// MOD-135 M3 D4: every refusal of a close-out with follow-ups writes nothing (no close, no
+/// summary, no re-stamp, no mark, no key number); follow-ups are decided before the close-out's
+/// own guards; an empty map closes as `close_out_accepted` does.
+async fn close_out_with_follow_ups_refusals_write_nothing<S>(store: &S)
+where
+    S: WriteStore + WorkerStore + DraftStore,
+{
+    const CASE: &str = "close_out_with_follow_ups_refusals_write_nothing";
+    let ok = proposed(CASE, store, ANA_1, "a good follow-up").await;
+    let rejected = proposed(CASE, store, ANA_1, "a rejected follow-up").await;
+    let rejected = store
+        .reject_draft(rejected.id, ids::USER, None)
+        .await
+        .expect(CASE);
+    let other = ana_2(CASE, store).await;
+    let theirs = proposed(CASE, store, other, "ANA-2's follow-up").await;
+    let gone = WriteStore::create_item_kind(
+        store,
+        NewItemKind {
+            id: ItemKindId::new(),
+            project_id: ids::PROJECT_HTUI,
+            prefix: "GONE".to_owned(),
+            name: "deleted kind".to_owned(),
+            description: String::new(),
+            default_graph_id: ids::GRAPH_HTUI_ANA,
+            position: 9,
+        },
+    )
+    .await
+    .expect(CASE);
+    let kindless = store
+        .propose_draft(
+            ANA_1.fence,
+            new_draft(ANA_1, ids::PROJECT_HTUI, gone.id, "a kindless follow-up"),
+        )
+        .await
+        .expect(CASE);
+    WriteStore::delete_item_kind(store, gone.id)
+        .await
+        .expect(CASE);
+    let kindless = store.draft(kindless.id).await.expect(CASE).expect(CASE);
+    assert_eq!(kindless.kind_id, None, "{CASE}: the kind delete left none");
+
+    let (good, version) = ana_1_accept(CASE, store, None).await;
+    let (stale, _) = ana_1_accept(CASE, store, Some(version - 1)).await;
+    let key = WorkerStore::item_requirements(store, ids::HTUI_ANA_1)
+        .await
+        .expect(CASE)
+        .into_iter()
+        .find(|row| row.requirement.id == ids::REQ_ENT_1)
+        .expect(CASE)
+        .requirement
+        .key;
+    let drafts = [&ok, &rejected, &theirs, &kindless];
+    let summaries = ana_1_summaries(CASE, store).await;
+    let count = item_count(CASE, store).await;
+    let feat = next_key_number(CASE, store, ids::PROJECT_HTUI, ids::KIND_HTUI_FEAT).await;
+
+    let unknown = DraftId::new();
+    let calls: [(&CloseOutAccept, Vec<DraftId>, &str); 6] = [
+        (&good, vec![ok.id, unknown], "an unknown draft"),
+        (&good, vec![ok.id, rejected.id], "a rejected draft"),
+        (&good, vec![ok.id, theirs.id], "a draft of another item"),
+        (
+            &good,
+            vec![ok.id, kindless.id],
+            "a draft whose kind was deleted",
+        ),
+        (&stale, vec![ok.id], "a stale re-confirmation"),
+        (
+            &stale,
+            vec![ok.id, rejected.id],
+            "a rejected draft and a stale re-confirmation",
+        ),
+    ];
+    for (accept, accepted, why) in calls {
+        let outcome = store
+            .close_out_with_follow_ups(
+                ids::HTUI_ANA_1,
+                accept,
+                &follow_ups(accepted.into_iter().map(|draft| (draft, ItemId::new()))),
+                ana_1_summary(),
+                &[],
+            )
+            .await;
+        match why {
+            "an unknown draft" => assert!(
+                matches!(
+                    &outcome,
+                    Err(StoreError::NotFound {
+                        entity: "item_draft",
+                        id,
+                    }) if *id == unknown.to_string()
+                ),
+                "{CASE}: {why} is NotFound item_draft, got {outcome:?}"
+            ),
+            "a rejected draft" | "a rejected draft and a stale re-confirmation" => assert_refused(
+                CASE,
+                outcome,
+                &draft_decided(rejected.reference(), DraftStatus::Rejected),
+                why,
+            ),
+            "a draft of another item" => assert_refused(
+                CASE,
+                outcome,
+                &follow_up_of_another_item(theirs.reference(), ids::HTUI_ANA_1),
+                why,
+            ),
+            "a draft whose kind was deleted" => assert_refused(
+                CASE,
+                outcome,
+                &follow_up_has_no_kind(kindless.reference()),
+                why,
+            ),
+            _ => assert_refused(
+                CASE,
+                outcome,
+                &reconfirm_saw_another_version(&key, CitationKind::Addresses, version - 1, version),
+                why,
+            ),
+        }
+        assert_eq!(
+            ana_1_status(CASE, store).await,
+            Status::Open,
+            "{CASE}: {why} leaves ANA-1 open"
+        );
+        assert_eq!(
+            ana_1_summaries(CASE, store).await,
+            summaries,
+            "{CASE}: {why} writes no summary"
+        );
+        assert!(
+            ent_1_suspect(CASE, store).await,
+            "{CASE}: {why} re-stamps nothing"
+        );
+        for draft in drafts {
+            assert_eq!(
+                store.draft(draft.id).await.expect(CASE).as_ref(),
+                Some(draft),
+                "{CASE}: {why} leaves {} as it was",
+                draft.reference()
+            );
+        }
+        assert_eq!(
+            item_count(CASE, store).await,
+            count + 1,
+            "{CASE}: {why} mints no item (the one more is the key probe)"
+        );
+    }
+    assert_eq!(
+        next_key_number(CASE, store, ids::PROJECT_HTUI, ids::KIND_HTUI_FEAT).await,
+        feat + 1,
+        "{CASE}: no refusal consumed an htui FEAT key number"
+    );
+
+    let written = store
+        .close_out_with_follow_ups(
+            ids::HTUI_ANA_1,
+            &good,
+            &follow_ups([]),
+            ana_1_summary(),
+            &[],
+        )
+        .await
+        .expect(CASE);
+    assert!(
+        written.follow_ups.is_empty(),
+        "{CASE}: an empty map accepts nothing"
+    );
+    assert_eq!(
+        ana_1_status(CASE, store).await,
+        Status::Closed,
+        "{CASE}: and closes ANA-1"
+    );
+    assert_eq!(
+        store.draft(ok.id).await.expect(CASE),
+        Some(ok.clone()),
+        "{CASE}: the good draft is still pending"
     );
 }

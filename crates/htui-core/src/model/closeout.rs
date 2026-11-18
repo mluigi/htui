@@ -8,10 +8,14 @@
 //! accepted on it, which
 //! [`WriteStore::close_out_accepted`](crate::store::WriteStore::close_out_accepted) writes.
 
+use std::collections::BTreeMap;
+
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::model::ids::{ItemId, ProjectId, RequirementId, RunId};
+use crate::model::document::Document;
+use crate::model::draft::AcceptedDraft;
+use crate::model::ids::{BoxId, DraftId, ItemId, ProjectId, RequirementId, RunId, UserId};
 use crate::model::integration::{Integration, IntegrationState};
 use crate::model::item::{Item, ItemState, Resolution, RunLanding, Status};
 use crate::model::requirement::{CitationKind, ItemCitation};
@@ -60,7 +64,9 @@ pub struct CloseOutFacts {
 
 /// The close-out checklist of one item (MOD-135 M1 S5, S6): what a person reviews before closing
 /// it, as [`ReadStore::close_out_checklist`](crate::store::ReadStore::close_out_checklist)
-/// answers it. Not `#[non_exhaustive]`: M3 adds `follow_ups` with `#[serde(default)]`.
+/// answers it. Not `#[non_exhaustive]`; follow-up drafts stay out of it (MOD-112 D8): the
+/// engine's close-out preview reads them through
+/// [`DraftStore::run_drafts`](crate::store::DraftStore::run_drafts) (MOD-135 M3 D1).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CloseOutChecklist {
     /// `item.id`.
@@ -223,7 +229,8 @@ pub fn waits_for_close_out(
         && latest_records.into_iter().all(IntegrationState::is_settled)
 }
 
-/// What a person accepted on the checklist (S8). M3 adds `follow_ups`.
+/// What a person accepted on the checklist (S8). The accepted follow-up drafts travel beside it,
+/// in [`CloseOutFollowUps`] (MOD-135 M3 D3).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CloseOutAccept {
     /// The resolution chosen.
@@ -246,6 +253,32 @@ impl CloseOutAccept {
             reconfirm: Vec::new(),
         }
     }
+}
+
+/// MOD-135 M3: the follow-up drafts a person accepted on the checklist, minted in the
+/// close-out's write
+/// ([`DraftStore::close_out_with_follow_ups`](crate::store::DraftStore::close_out_with_follow_ups)).
+/// Keyed by draft, so a draft is accepted at most once and the store decides and locks them in id
+/// order.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CloseOutFollowUps {
+    /// Each accepted pending draft, with the id its item is minted as (UUIDv7, the caller's).
+    pub accepted: BTreeMap<DraftId, ItemId>,
+    /// The person accepting: each draft's `decided_by` and each item's `created_by`.
+    pub decided_by: UserId,
+    /// `item_revision.box_id` of each minted item.
+    pub box_id: Option<BoxId>,
+}
+
+/// What
+/// [`DraftStore::close_out_with_follow_ups`](crate::store::DraftStore::close_out_with_follow_ups)
+/// wrote.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CloseOutWritten {
+    /// The `summary` document, as `close_out_accepted` answers it.
+    pub summary: Document,
+    /// Each accepted draft's acceptance, in draft-id order.
+    pub follow_ups: Vec<AcceptedDraft>,
 }
 
 /// One citation re-confirmed on the checklist (S8).
