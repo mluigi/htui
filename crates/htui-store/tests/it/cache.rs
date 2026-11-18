@@ -635,6 +635,8 @@ async fn the_mirror_runs_name_their_target_like_postgres() {
         queued_at: at,
         batch_id: None,
         target,
+        parent_run_id: None,
+        parent_step_id: None,
     };
     // A live run holds its item, so each run is cancelled before the next is queued.
     let queue = |request: NewRun| async {
@@ -845,6 +847,8 @@ async fn the_mirror_lists_waiting_candidates_like_postgres() {
         queued_at: at,
         batch_id: None,
         target: None,
+        parent_run_id: None,
+        parent_step_id: None,
     };
     let new_step = |run: RunId, fanout_index: i32| NewRunStep {
         id: StepId::new(),
@@ -1168,6 +1172,8 @@ async fn the_mirror_derives_item_state_like_postgres() {
         queued_at,
         batch_id: None,
         target: None,
+        parent_run_id: None,
+        parent_step_id: None,
     };
     let (done, cancelled) = (RunId::new(), RunId::new());
     store
@@ -1591,6 +1597,8 @@ async fn a_runs_target_reaches_the_mirror() {
                 target: htui_core::seed::LOCAL_TARGET_ID,
                 source: TargetSource::Project,
             }),
+            parent_run_id: None,
+            parent_step_id: None,
         })
         .await
         .expect("create_run");
@@ -1621,6 +1629,163 @@ async fn a_runs_target_reaches_the_mirror() {
         (mirrored.target_id, mirrored.target_source),
         (pg.target_id, pg.target_source),
         "`run.target_id` and `run.target_source` come off the mirror"
+    );
+
+    teardown(db, &[&cache]).await;
+}
+
+/// MOD-143 T1 (S1, S2, S4): a child run's parent pair (`run.parent_run_id`,
+/// `run.parent_step_id`, the mirror's `0015_subgraph_runs.sql`) round-trips: a `subgraph` step
+/// on `RUN_1`, a child run of ANA-2 under it through `create_run` on Postgres, one pass, and the
+/// mirror's `run(id)` and `runs(item)` answer the Postgres pair. Moved to `waiting`, the child is
+/// still on the top bar and its item reads `running` in both backends.
+#[tokio::test]
+async fn a_child_runs_parent_link_reaches_the_mirror() {
+    use htui_core::model::{
+        GraphSnapshot, Isolation, NewRun, NewRunStep, RunMode, RunStatus, SnapshotGraph,
+        SnapshotSettings,
+    };
+
+    let Some(db) = common::demo_db().await else {
+        return;
+    };
+    let cache = open_cache(&db).await;
+    let step = db
+        .store
+        .create_step(NewRunStep {
+            id: StepId::new(),
+            run_id: ids::RUN_1,
+            position: 50,
+            attempt: 1,
+            fanout_index: 0,
+            phase_name: "children".to_owned(),
+            agent_id: None,
+            model: None,
+            role: StepRole::Subgraph,
+            parent_step_id: None,
+            node_key: None,
+        })
+        .await
+        .expect("a subgraph step on RUN_1")
+        .id;
+    let child = db
+        .store
+        .create_run(NewRun {
+            workspace_id: None,
+            id: RunId::new(),
+            project_id: ids::PROJECT_HTUI,
+            item_id: ids::HTUI_ANA_2,
+            mode: RunMode::Manual,
+            target_box_id: ids::BOX,
+            executing_box_id: None,
+            started_by: ids::USER,
+            graph_snapshot: GraphSnapshot {
+                v: GraphSnapshot::V,
+                graph: SnapshotGraph {
+                    id: ids::GRAPH_HTUI_FEAT,
+                    name: "feature".to_owned(),
+                    is_override: false,
+                    scope: None,
+                    revision: None,
+                },
+                topology: "sha256:cache".to_owned(),
+                mode: RunMode::Manual,
+                phases: Vec::new(),
+                settings: SnapshotSettings {
+                    default_isolation: Isolation::Worktree,
+                    per_token_cap_run: None,
+                    per_token_cap_batch: None,
+                    max_fan_out: 4,
+                    max_agents_per_run: 8,
+                    max_parallel_sessions: SnapshotSettings::DEFAULT_MAX_PARALLEL_SESSIONS,
+                    max_plan_revisions: SnapshotSettings::DEFAULT_MAX_PLAN_REVISIONS,
+                    max_child_runs: SnapshotSettings::DEFAULT_MAX_CHILD_RUNS,
+                    runtime_changes: htui_core::model::RuntimeChanges::Ask,
+                },
+                scope: None,
+                personas: Vec::new(),
+                memory: None,
+                capture: None,
+                source: None,
+                edges: Vec::new(),
+                integrate: std::collections::BTreeMap::new(),
+                toolbox: None,
+            },
+            repo_scope: Vec::new(),
+            queued_at: Utc::now().trunc_subsecs(6),
+            batch_id: None,
+            target: None,
+            parent_run_id: Some(ids::RUN_1),
+            parent_step_id: Some(step),
+        })
+        .await
+        .expect("create_run of a child");
+    run_pass(&db.pool, &cache, &all_projects(), &settings(&db, 20))
+        .await
+        .expect("one pass");
+
+    let mirrored = cache
+        .run(child.id)
+        .await
+        .expect("cache run")
+        .expect("the child is mirrored");
+    assert_eq!(
+        (mirrored.parent_run_id, mirrored.parent_step_id),
+        (Some(ids::RUN_1), Some(step)),
+        "`run.parent_run_id` and `run.parent_step_id` come off the mirror"
+    );
+    assert_eq!(mirrored, child, "the whole row matches Postgres's answer");
+    let summaries = cache.runs(ids::HTUI_ANA_2).await.expect("cache runs");
+    assert_eq!(
+        summaries,
+        db.store.runs(ids::HTUI_ANA_2).await.expect("pg runs"),
+        "the two backends project the Runs list alike"
+    );
+    assert!(
+        summaries.iter().any(|run| run.id == child.id
+            && run.parent_run_id == Some(ids::RUN_1)
+            && run.parent_step_id == Some(step)),
+        "the Runs list carries the pair"
+    );
+
+    sqlx::query("UPDATE run SET status = 'waiting' WHERE id = $1")
+        .bind(child.id.as_uuid())
+        .execute(&db.pool)
+        .await
+        .expect("park the child at a subgraph node");
+    run_pass(&db.pool, &cache, &all_projects(), &settings(&db, 20))
+        .await
+        .expect("a second pass");
+    assert_eq!(
+        cache
+            .run(child.id)
+            .await
+            .expect("cache run")
+            .map(|run| run.status),
+        Some(RunStatus::Waiting),
+        "the mirror holds the waiting status"
+    );
+    let scope = platform_scope().await;
+    let active = cache.active_runs(&scope).await.expect("mirror active_runs");
+    assert_eq!(
+        active,
+        db.store.active_runs(&scope).await.expect("pg active_runs"),
+        "the mirror and Postgres count the top bar's runs alike"
+    );
+    let filter = ItemFilter {
+        states: Some(vec![ItemState::Running]),
+        ..ItemFilter::default()
+    };
+    let running = cache.items(&scope, &filter).await.expect("cache items");
+    assert_eq!(
+        running,
+        db.store.items(&scope, &filter).await.expect("pg items"),
+        "the two backends derive the same `running` items"
+    );
+    assert!(
+        running.iter().any(|item| item.id == ids::HTUI_ANA_2),
+        "an item over a waiting run reads `running` (S2), got {:?}",
+        running.iter().map(|item| item.id).collect::<Vec<_>>()
     );
 
     teardown(db, &[&cache]).await;
@@ -5190,8 +5355,14 @@ async fn a_refresh_mirrors_targets_and_the_level_columns() {
             .await
             .expect("list run's columns");
     assert!(
-        run_columns.ends_with(&["target_id".to_owned(), "target_source".to_owned()]),
-        "run carries target_id and target_source, got {run_columns:?}"
+        run_columns.ends_with(&[
+            "target_id".to_owned(),
+            "target_source".to_owned(),
+            "parent_run_id".to_owned(),
+            "parent_step_id".to_owned(),
+        ]),
+        "run carries target_id and target_source, then cache 0015's parent pair (MOD-143 S4), \
+         got {run_columns:?}"
     );
 
     teardown(db, &[&cache]).await;

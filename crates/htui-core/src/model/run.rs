@@ -53,6 +53,10 @@ str_enum!(
         /// slot, still refuses an overlapping scope (it keeps its trees and branch), has no
         /// `finished_at`, and its item reads `stopped` (MOD-144).
         Stopped => "stopped",
+        /// Parked at a subgraph node while its child runs work (MOD-143 S1): live, holds no slot,
+        /// still refuses an overlapping scope except its own children's (S9), has no
+        /// `finished_at`, and its item reads `running` (S2).
+        Waiting => "waiting",
         /// Finished successfully.
         Done => "done",
         /// Finished unsuccessfully.
@@ -63,14 +67,14 @@ str_enum!(
 );
 
 impl RunStatus {
-    /// Whether the run is **live** (MOD-125 D2): `queued | running | awaiting_approval |
-    /// stopped`. Every live run may still move; the complement is [`RunStatus::is_terminal`]. Not
-    /// the top bar's count, which is [`RunStatus::on_top_bar`].
+    /// Whether the run is **live** (MOD-125 D2, MOD-143 S1): `queued | running |
+    /// awaiting_approval | stopped | waiting`. Every live run may still move; the complement is
+    /// [`RunStatus::is_terminal`]. Not the top bar's count, which is [`RunStatus::on_top_bar`].
     #[must_use]
     pub const fn is_active(self) -> bool {
         matches!(
             self,
-            Self::Queued | Self::Running | Self::AwaitingApproval | Self::Stopped
+            Self::Queued | Self::Running | Self::AwaitingApproval | Self::Stopped | Self::Waiting
         )
     }
 
@@ -94,9 +98,11 @@ impl RunStatus {
                     | Self::Failed
                     | Self::Cancelled
                     | Self::Stopped
+                    | Self::Waiting
             ),
             Self::AwaitingApproval => matches!(to, Self::Running | Self::Failed | Self::Cancelled),
             Self::Stopped => matches!(to, Self::Running | Self::Cancelled | Self::Failed),
+            Self::Waiting => matches!(to, Self::Running | Self::Failed | Self::Cancelled),
             Self::Done | Self::Failed | Self::Cancelled => false,
         }
     }
@@ -339,6 +345,14 @@ pub struct Run {
     pub lease_expires_at: Option<DateTime<Utc>>,
     /// `run.updated_at`.
     pub updated_at: DateTime<Utc>,
+    /// `run.parent_run_id` (MOD-143 S4): the run whose subgraph step this child run runs under;
+    /// `None` on every run that is not a child. Set with [`Run::parent_step_id`].
+    #[serde(default)]
+    pub parent_run_id: Option<RunId>,
+    /// `run.parent_step_id` (MOD-143 S4): the subgraph step of [`Run::parent_run_id`] this child
+    /// run runs under; `None` with it.
+    #[serde(default)]
+    pub parent_step_id: Option<StepId>,
 }
 
 impl Run {
@@ -585,6 +599,14 @@ pub struct NewRun {
     /// names no row or is retired.
     #[serde(default)]
     pub target: Option<ResolvedTarget>,
+    /// `run.parent_run_id` (MOD-143 S4, S5): the parent of a child run; set with
+    /// [`NewRun::parent_step_id`], else the store refuses the half pair.
+    #[serde(default)]
+    pub parent_run_id: Option<RunId>,
+    /// `run.parent_step_id` (MOD-143 S4, S5): the parent run's `subgraph` step this child run
+    /// runs under; at most one child run per `(step, item)`.
+    #[serde(default)]
+    pub parent_step_id: Option<StepId>,
 }
 
 /// Arguments of [`crate::store::WriteStore::create_step`]: a `run_step` inserted at `pending`
@@ -2043,6 +2065,13 @@ pub struct RunSummary {
     pub finished_at: Option<DateTime<Utc>>,
     /// `run.failure`.
     pub failure: Option<String>,
+    /// `run.parent_run_id` (MOD-143 S4): the parent of a child run; `None` on every other run.
+    #[serde(default)]
+    pub parent_run_id: Option<RunId>,
+    /// `run.parent_step_id` (MOD-143 S4): the parent's subgraph step; `None` with
+    /// [`RunSummary::parent_run_id`].
+    #[serde(default)]
+    pub parent_step_id: Option<StepId>,
     /// The run's steps, ordered by `(position, attempt, fanout_index)`.
     pub steps: Vec<RunStepSummary>,
 }
@@ -2108,6 +2137,11 @@ mod tests {
         // M3 dropped `stopped -> failed` from the document's table; the law keeps it, written by
         // nothing (`docs/ANA-2.md`'s M3 amendment): `fail_run` admits a stopped run on both stores.
         (RunStatus::Stopped, RunStatus::Failed),
+        // MOD-143 S1: a run parks at a subgraph node, and wakes, fails or is cancelled from it.
+        (RunStatus::Running, RunStatus::Waiting),
+        (RunStatus::Waiting, RunStatus::Running),
+        (RunStatus::Waiting, RunStatus::Failed),
+        (RunStatus::Waiting, RunStatus::Cancelled),
         // `done`, `failed`, `cancelled` are terminal.
     ];
 
@@ -2349,6 +2383,8 @@ mod tests {
             updated_at: at,
             target_id: None,
             target_source: None,
+            parent_run_id: None,
+            parent_step_id: None,
         };
         assert_eq!(run.driver(), target, "no executing box: the target drives");
         run.executing_box_id = Some(driver);
@@ -2390,6 +2426,8 @@ mod tests {
             updated_at: at(minute),
             target_id: None,
             target_source: None,
+            parent_run_id: None,
+            parent_step_id: None,
         };
         let runs = vec![
             run(1, 1, RunKind::Graph, RunStatus::Done),
@@ -2423,6 +2461,8 @@ mod tests {
                 finished_at: None,
                 failure: None,
                 steps: Vec::new(),
+                parent_run_id: None,
+                parent_step_id: None,
             })
             .collect();
         assert_eq!(latest_graph_run(&summaries).map(|r| r.id), Some(id(3)));
@@ -2460,6 +2500,8 @@ mod tests {
             updated_at: at(minute),
             target_id: None,
             target_source: None,
+            parent_run_id: None,
+            parent_step_id: None,
         };
         for live in RunStatus::ALL.iter().copied().filter(|s| s.is_active()) {
             let runs = vec![
@@ -3855,6 +3897,8 @@ mod tests {
             updated_at: at,
             target_id,
             target_source: None,
+            parent_run_id: None,
+            parent_step_id: None,
         };
         for (target_box, driver, target_id, driven, why) in [
             (

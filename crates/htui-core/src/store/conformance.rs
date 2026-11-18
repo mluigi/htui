@@ -653,6 +653,9 @@ pub const CASES: &[&str] = &[
     "close_out_checklist_reads_records_citations_and_children",
     "close_out_accepted_reconfirms_in_the_same_transaction",
     "close_out_accepted_refusals_write_nothing",
+    "waiting_holds_no_slot_and_still_overlaps",
+    "create_run_records_the_parent_link",
+    "a_waiting_run_is_live_everywhere_a_live_run_is",
 ];
 
 /// Runs one case by name against an already-loaded store.
@@ -2109,6 +2112,15 @@ async fn run_case_inline<S: WriteStore>(name: &str, store: &S) {
         }
         "close_out_accepted_refusals_write_nothing" => {
             boxed(close_out_accepted_refusals_write_nothing, store).await;
+        }
+        "waiting_holds_no_slot_and_still_overlaps" => {
+            boxed(waiting_holds_no_slot_and_still_overlaps, store).await;
+        }
+        "create_run_records_the_parent_link" => {
+            boxed(create_run_records_the_parent_link, store).await;
+        }
+        "a_waiting_run_is_live_everywhere_a_live_run_is" => {
+            boxed(a_waiting_run_is_live_everywhere_a_live_run_is, store).await;
         }
         other => panic!("unknown conformance case `{other}`; CASES and run_case disagree"),
     }
@@ -10035,6 +10047,8 @@ fn new_run(project: ProjectId, item: ItemId, scope: Vec<RepoId>) -> NewRun {
         batch_id: None,
         workspace_id: None,
         target: None,
+        parent_run_id: None,
+        parent_step_id: None,
     }
 }
 
@@ -12565,6 +12579,309 @@ async fn a_stopped_run_holds_no_slot_but_still_overlaps<S: WriteStore>(store: &S
     );
 }
 
+/// MOD-143 S1: a `waiting` run consumes no compute, so it holds no slot, but it keeps its trees,
+/// so it still refuses an overlapping scope, as a `stopped` run does in
+/// `a_stopped_run_holds_no_slot_but_still_overlaps`. It is live: its item admits no second run
+/// and reads `running` (S2).
+async fn waiting_holds_no_slot_and_still_overlaps<S: WriteStore>(store: &S) {
+    const CASE: &str = "waiting_holds_no_slot_and_still_overlaps";
+    let owner = Uuid::now_v7();
+    let at = seam_clock();
+    let version = fixture_box_row(store, CASE).await.edit_version;
+    applied(
+        CASE,
+        store
+            .set_queue_setting(
+                QueueTarget::Box(ids::BOX),
+                QueueSetting::MaxConcurrentItems,
+                json!(1),
+                QueueToken::EditVersion(version),
+            )
+            .await
+            .expect(CASE),
+    );
+    let repo = store
+        .create_repo(new_repo(ids::PROJECT_HTUI, "core", true))
+        .await
+        .expect(CASE)
+        .id;
+    let other_repo = store
+        .create_repo(new_repo(ids::PROJECT_HTUI, "web", false))
+        .await
+        .expect(CASE)
+        .id;
+    let a = store
+        .create_run(new_run(ids::PROJECT_HTUI, ids::HTUI_ANA_2, vec![repo]))
+        .await
+        .expect(CASE)
+        .id;
+    assert_eq!(
+        store
+            .claim_run(a, ids::BOX, owner, at, LEASE)
+            .await
+            .expect(CASE),
+        Claim::Admitted,
+        "{CASE}: A takes the box's one slot"
+    );
+    assert!(
+        store
+            .transition_run(a, RunStatus::Running, RunStatus::Waiting, at)
+            .await
+            .expect(CASE),
+        "{CASE}: A parks at a subgraph node"
+    );
+
+    let overlapping = mint_tagged(CASE, store, "Overlapping", &[]).await;
+    let c = store
+        .create_run(new_run(ids::PROJECT_HTUI, overlapping, vec![repo]))
+        .await
+        .expect(CASE)
+        .id;
+    assert_eq!(
+        store
+            .claim_run(c, ids::BOX, owner, at, LEASE)
+            .await
+            .expect(CASE),
+        Claim::Overlaps {
+            with: a,
+            rule: OverlapRule::NotIsolated
+        },
+        "{CASE}: a waiting run still holds the trees of its repo_scope"
+    );
+    let b = store
+        .create_run(new_run(
+            ids::PROJECT_HTUI,
+            ids::HTUI_CLEAN_1,
+            vec![other_repo],
+        ))
+        .await
+        .expect(CASE)
+        .id;
+    assert_eq!(
+        store
+            .claim_run(b, ids::BOX, owner, at, LEASE)
+            .await
+            .expect(CASE),
+        Claim::Admitted,
+        "{CASE}: but it holds no slot, so a run on another repo takes the box's one slot"
+    );
+
+    let second = new_run(ids::PROJECT_HTUI, ids::HTUI_ANA_2, Vec::new());
+    let second_id = second.id;
+    let refused = store.create_run(second).await;
+    let expected = not_startable(CASE, store, ids::HTUI_ANA_2, ItemState::Running).await;
+    assert!(
+        matches!(&refused, Err(StoreError::Constraint(sentence)) if *sentence == expected),
+        "{CASE}: a waiting run is live, so its item takes no second run, got {refused:?}"
+    );
+    assert_eq!(
+        store.run(second_id).await.expect(CASE),
+        None,
+        "{CASE}: and the refusal wrote no run"
+    );
+    assert_eq!(
+        state_of(CASE, store, ids::HTUI_ANA_2).await,
+        ItemState::Running,
+        "{CASE}: the item over a waiting run reads `running` (S2)"
+    );
+}
+
+/// MOD-143 S4, S5: `create_run` writes a child run's parent pair, and `run` and `runs` read it
+/// back. Each link refusal is a `Constraint` in its sentence and writes no run: a half pair, an
+/// unknown step, a step of another run, a step that is not a `subgraph` step, and a second child
+/// of one `(step, item)`.
+async fn create_run_records_the_parent_link<S: WriteStore>(store: &S) {
+    const CASE: &str = "create_run_records_the_parent_link";
+    let owner = Uuid::now_v7();
+    let at = seam_clock();
+    let (parent, first) = leased_step(CASE, store, owner, at).await;
+    let step = store
+        .create_step(role_step(parent, 1, StepRole::Subgraph, None, None))
+        .await
+        .expect(CASE)
+        .id;
+    let child_item = mint_tagged(CASE, store, "Child", &[]).await;
+    let child = store
+        .create_run(NewRun {
+            parent_run_id: Some(parent),
+            parent_step_id: Some(step),
+            ..new_run(ids::PROJECT_HTUI, child_item, Vec::new())
+        })
+        .await
+        .expect(CASE);
+    assert_eq!(
+        (child.parent_run_id, child.parent_step_id),
+        (Some(parent), Some(step)),
+        "{CASE}: create_run answers the pair it wrote"
+    );
+    assert_eq!(
+        run_row(CASE, store, child.id).await,
+        child,
+        "{CASE}: run() reads the child back, pair included"
+    );
+    let summaries = store.runs(child_item).await.expect(CASE);
+    assert_eq!(
+        summaries
+            .iter()
+            .map(|run| (run.id, run.parent_run_id, run.parent_step_id))
+            .collect::<Vec<_>>(),
+        vec![(child.id, Some(parent), Some(step))],
+        "{CASE}: runs() carries the pair"
+    );
+    let parent_summary = store.runs(ids::HTUI_ANA_2).await.expect(CASE);
+    assert!(
+        parent_summary
+            .iter()
+            .find(|run| run.id == parent)
+            .is_some_and(|run| run.parent_run_id.is_none() && run.parent_step_id.is_none()),
+        "{CASE}: a run that is no child reads no pair"
+    );
+
+    let other = mint_tagged(CASE, store, "Other", &[]).await;
+    let unknown = StepId::new();
+    for (run, link_step, sentence, what) in [
+        (
+            Some(parent),
+            None,
+            crate::store::traits::child_run_half_linked(),
+            "a parent run without its step",
+        ),
+        (
+            None,
+            Some(step),
+            crate::store::traits::child_run_half_linked(),
+            "a parent step without its run",
+        ),
+        (
+            Some(parent),
+            Some(unknown),
+            references_no_row("run.parent_step_id", unknown, "run_step"),
+            "an unknown step",
+        ),
+        (
+            Some(ids::RUN_1),
+            Some(step),
+            crate::store::traits::child_run_step_elsewhere(step, ids::RUN_1),
+            "a step of another run",
+        ),
+        (
+            Some(parent),
+            Some(first),
+            crate::store::traits::child_run_not_subgraph(first),
+            "a step that is not a subgraph step",
+        ),
+    ] {
+        let new = NewRun {
+            parent_run_id: run,
+            parent_step_id: link_step,
+            ..new_run(ids::PROJECT_HTUI, other, Vec::new())
+        };
+        let id = new.id;
+        assert_eq!(
+            store.create_run(new).await,
+            Err(StoreError::Constraint(sentence)),
+            "{CASE}: {what} is refused"
+        );
+        assert_eq!(
+            store.run(id).await.expect(CASE),
+            None,
+            "{CASE}: {what} wrote no run"
+        );
+    }
+
+    // A second child of one `(step, item)`: the first ends, so the item is startable again and
+    // only the link refuses.
+    store
+        .finish_run(child.id, RunStatus::Cancelled, None, at)
+        .await
+        .expect(CASE);
+    let again = NewRun {
+        parent_run_id: Some(parent),
+        parent_step_id: Some(step),
+        ..new_run(ids::PROJECT_HTUI, child_item, Vec::new())
+    };
+    let again_id = again.id;
+    assert_eq!(
+        store.create_run(again).await,
+        Err(StoreError::Constraint(
+            crate::store::traits::child_run_exists(step, child_item)
+        )),
+        "{CASE}: a step runs one child per item"
+    );
+    assert_eq!(
+        store.run(again_id).await.expect(CASE),
+        None,
+        "{CASE}: the duplicate wrote no run"
+    );
+}
+
+/// MOD-143 S1, S3: a `waiting` run is live wherever a live run is counted: its workspace lists it
+/// in `workspace_live_runs`, `workspace_run_counts` counts it as `waiting` (live, and held only
+/// under a stop), and its status is on the top bar (`active_runs`' filter) and active (the whole
+/// of `cancel_enabled`'s rule).
+async fn a_waiting_run_is_live_everywhere_a_live_run_is<S: WriteStore>(store: &S) {
+    const CASE: &str = "a_waiting_run_is_live_everywhere_a_live_run_is";
+    let owner = Uuid::now_v7();
+    let at = seam_clock();
+    let workspace = ids::WORKSPACE_PLATFORM;
+    let run = create_scoped_run(CASE, store, ids::HTUI_CLEAN_1, Some(workspace)).await;
+    assert_eq!(
+        store
+            .claim_run(run, ids::BOX, owner, at, LEASE)
+            .await
+            .expect(CASE),
+        Claim::Admitted,
+        "{CASE}: the run starts"
+    );
+    let before = store
+        .workspace_run_counts()
+        .await
+        .expect(CASE)
+        .into_iter()
+        .find(|row| row.workspace_id == workspace)
+        .unwrap_or_else(|| panic!("{CASE}: the workspace is counted"));
+    assert!(
+        store
+            .transition_run(run, RunStatus::Running, RunStatus::Waiting, at)
+            .await
+            .expect(CASE),
+        "{CASE}: the run parks at a subgraph node"
+    );
+
+    let listed = store.workspace_live_runs(workspace).await.expect(CASE);
+    assert!(
+        listed
+            .iter()
+            .any(|row| row.id == run && row.status == RunStatus::Waiting),
+        "{CASE}: workspace_live_runs lists the waiting run, got {listed:?}"
+    );
+    let after = store
+        .workspace_run_counts()
+        .await
+        .expect(CASE)
+        .into_iter()
+        .find(|row| row.workspace_id == workspace)
+        .unwrap_or_else(|| panic!("{CASE}: the workspace is counted"));
+    assert_eq!(
+        (after.waiting, after.running),
+        (before.waiting + 1, before.running - 1),
+        "{CASE}: the run moved from running to waiting"
+    );
+    assert_eq!(after.live(), before.live(), "{CASE}: and is still live");
+    assert_eq!(
+        after.held(),
+        before.held(),
+        "{CASE}: no stop, so nothing more is held"
+    );
+
+    let row = run_row(CASE, store, run).await;
+    assert!(
+        row.status.is_active() && row.status.on_top_bar(),
+        "{CASE}: a waiting run is cancellable and counts on the top bar"
+    );
+    assert_eq!(row.finished_at, None, "{CASE}: and has not finished");
+}
+
 /// A queued graph run of `item` started from `workspace`, as `new_run` builds it otherwise.
 async fn create_scoped_run<S: WriteStore>(
     case: &str,
@@ -14250,6 +14567,7 @@ async fn workspace_run_counts_tally_every_workspace_and_its_stop<S: WriteStore>(
             awaiting_approval: 1,
             stopped: 1,
             stop,
+            waiting: 0,
         },
         "{CASE}: one run of each unfinished status and the stop row; never the done {done}, \
          the cancelled {cancelled} or the run without a workspace"
@@ -14263,6 +14581,7 @@ async fn workspace_run_counts_tally_every_workspace_and_its_stop<S: WriteStore>(
             awaiting_approval: 0,
             stopped: 0,
             stop: None,
+            waiting: 0,
         },
         "{CASE}: the other workspace counts its own running run, without a stop row"
     );
@@ -23325,6 +23644,10 @@ async fn run_at<S: WriteStore>(
         RunStatus::Stopped => &[
             (RunStatus::Queued, RunStatus::Running),
             (RunStatus::Running, RunStatus::Stopped),
+        ],
+        RunStatus::Waiting => &[
+            (RunStatus::Queued, RunStatus::Running),
+            (RunStatus::Running, RunStatus::Waiting),
         ],
     };
     for &(from, next) in walk {
@@ -44072,6 +44395,10 @@ async fn workspace_delete_refuses_while_a_scope_row_run_is_live<S: WriteStore>(s
             RunStatus::Stopped => &[
                 (RunStatus::Queued, RunStatus::Running),
                 (RunStatus::Running, RunStatus::Stopped),
+            ],
+            RunStatus::Waiting => &[
+                (RunStatus::Queued, RunStatus::Running),
+                (RunStatus::Running, RunStatus::Waiting),
             ],
         };
         for &(from, next) in walk {

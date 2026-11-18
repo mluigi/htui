@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n            SELECT id AS \"id: RunId\", graph_snapshot, repo_scope AS \"repo_scope: Vec<RepoId>\"\n              FROM run\n             WHERE executing_box_id = $1 AND status IN ('running','awaiting_approval','stopped')\n               AND repo_scope && $2::uuid[]\n             ORDER BY queued_at, id\n            ",
+  "query": "\n            SELECT id AS \"id: RunId\", graph_snapshot, repo_scope AS \"repo_scope: Vec<RepoId>\"\n              FROM run\n             WHERE executing_box_id = $1 AND status IN ('running','awaiting_approval','stopped','waiting')\n               AND repo_scope && $2::uuid[]\n             ORDER BY queued_at, id\n            ",
   "describe": {
     "columns": [
       {
@@ -49,5 +49,5 @@
       false
     ]
   },
-  "hash": "e3c530686ccf3a082192659e30370b1cd810829719030dfc3a80715e5c09d4ab"
+  "hash": "409d7f607f8f8d1cb8f59d0b6192ceae23fe2ce6a935823cec47dcdee3a389d1"
 }

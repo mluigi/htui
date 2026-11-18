@@ -1,11 +1,11 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n            SELECT id               AS \"id: RunId\",\n                   project_id       AS \"project_id: ProjectId\",\n                   item_id          AS \"item_id: ItemId\",\n                   workspace_id     AS \"workspace_id: WorkspaceId\",\n                   kind             AS \"kind: RunKind\",\n                   mode             AS \"mode: RunMode\",\n                   status           AS \"status: RunStatus\",\n                   target_box_id    AS \"target_box_id: BoxId\",\n                   target_id        AS \"target_id: TargetId\",\n                   target_source    AS \"target_source: TargetSource\",\n                   executing_box_id AS \"executing_box_id: BoxId\",\n                   graph_snapshot,\n                   started_by       AS \"started_by: UserId\",\n                   queued_at,\n                   started_at,\n                   finished_at,\n                   failure,\n                   repo_scope       AS \"repo_scope: Vec<RepoId>\",\n                   lease_box_id     AS \"lease_box_id: BoxId\",\n                   lease_expires_at,\n                   updated_at\n              FROM run WHERE id = $1\n            ",
+  "query": "SELECT id, project_id, item_id, kind, mode, status, target_box_id, executing_box_id, graph_snapshot, started_by, queued_at, started_at, finished_at, failure, repo_scope, lease_box_id, lease_expires_at, updated_at, workspace_id, target_id, target_source, parent_run_id, parent_step_id FROM run WHERE project_id = $1 AND updated_at > $2 ORDER BY updated_at",
   "describe": {
     "columns": [
       {
         "ordinal": 0,
-        "name": "id: RunId",
+        "name": "id",
         "type_info": "Uuid",
         "origin": {
           "Table": {
@@ -16,7 +16,7 @@
       },
       {
         "ordinal": 1,
-        "name": "project_id: ProjectId",
+        "name": "project_id",
         "type_info": "Uuid",
         "origin": {
           "Table": {
@@ -27,7 +27,7 @@
       },
       {
         "ordinal": 2,
-        "name": "item_id: ItemId",
+        "name": "item_id",
         "type_info": "Uuid",
         "origin": {
           "Table": {
@@ -38,18 +38,7 @@
       },
       {
         "ordinal": 3,
-        "name": "workspace_id: WorkspaceId",
-        "type_info": "Uuid",
-        "origin": {
-          "Table": {
-            "table": "run",
-            "name": "workspace_id"
-          }
-        }
-      },
-      {
-        "ordinal": 4,
-        "name": "kind: RunKind",
+        "name": "kind",
         "type_info": "Text",
         "origin": {
           "Table": {
@@ -59,8 +48,8 @@
         }
       },
       {
-        "ordinal": 5,
-        "name": "mode: RunMode",
+        "ordinal": 4,
+        "name": "mode",
         "type_info": "Text",
         "origin": {
           "Table": {
@@ -70,8 +59,8 @@
         }
       },
       {
-        "ordinal": 6,
-        "name": "status: RunStatus",
+        "ordinal": 5,
+        "name": "status",
         "type_info": "Text",
         "origin": {
           "Table": {
@@ -81,8 +70,8 @@
         }
       },
       {
-        "ordinal": 7,
-        "name": "target_box_id: BoxId",
+        "ordinal": 6,
+        "name": "target_box_id",
         "type_info": "Uuid",
         "origin": {
           "Table": {
@@ -92,30 +81,8 @@
         }
       },
       {
-        "ordinal": 8,
-        "name": "target_id: TargetId",
-        "type_info": "Uuid",
-        "origin": {
-          "Table": {
-            "table": "run",
-            "name": "target_id"
-          }
-        }
-      },
-      {
-        "ordinal": 9,
-        "name": "target_source: TargetSource",
-        "type_info": "Text",
-        "origin": {
-          "Table": {
-            "table": "run",
-            "name": "target_source"
-          }
-        }
-      },
-      {
-        "ordinal": 10,
-        "name": "executing_box_id: BoxId",
+        "ordinal": 7,
+        "name": "executing_box_id",
         "type_info": "Uuid",
         "origin": {
           "Table": {
@@ -125,7 +92,7 @@
         }
       },
       {
-        "ordinal": 11,
+        "ordinal": 8,
         "name": "graph_snapshot",
         "type_info": "Jsonb",
         "origin": {
@@ -136,8 +103,8 @@
         }
       },
       {
-        "ordinal": 12,
-        "name": "started_by: UserId",
+        "ordinal": 9,
+        "name": "started_by",
         "type_info": "Uuid",
         "origin": {
           "Table": {
@@ -147,7 +114,7 @@
         }
       },
       {
-        "ordinal": 13,
+        "ordinal": 10,
         "name": "queued_at",
         "type_info": "Timestamptz",
         "origin": {
@@ -158,7 +125,7 @@
         }
       },
       {
-        "ordinal": 14,
+        "ordinal": 11,
         "name": "started_at",
         "type_info": "Timestamptz",
         "origin": {
@@ -169,7 +136,7 @@
         }
       },
       {
-        "ordinal": 15,
+        "ordinal": 12,
         "name": "finished_at",
         "type_info": "Timestamptz",
         "origin": {
@@ -180,7 +147,7 @@
         }
       },
       {
-        "ordinal": 16,
+        "ordinal": 13,
         "name": "failure",
         "type_info": "Text",
         "origin": {
@@ -191,8 +158,8 @@
         }
       },
       {
-        "ordinal": 17,
-        "name": "repo_scope: Vec<RepoId>",
+        "ordinal": 14,
+        "name": "repo_scope",
         "type_info": "UuidArray",
         "origin": {
           "Table": {
@@ -202,8 +169,8 @@
         }
       },
       {
-        "ordinal": 18,
-        "name": "lease_box_id: BoxId",
+        "ordinal": 15,
+        "name": "lease_box_id",
         "type_info": "Uuid",
         "origin": {
           "Table": {
@@ -213,7 +180,7 @@
         }
       },
       {
-        "ordinal": 19,
+        "ordinal": 16,
         "name": "lease_expires_at",
         "type_info": "Timestamptz",
         "origin": {
@@ -224,7 +191,7 @@
         }
       },
       {
-        "ordinal": 20,
+        "ordinal": 17,
         "name": "updated_at",
         "type_info": "Timestamptz",
         "origin": {
@@ -233,24 +200,77 @@
             "name": "updated_at"
           }
         }
+      },
+      {
+        "ordinal": 18,
+        "name": "workspace_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "run",
+            "name": "workspace_id"
+          }
+        }
+      },
+      {
+        "ordinal": 19,
+        "name": "target_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "run",
+            "name": "target_id"
+          }
+        }
+      },
+      {
+        "ordinal": 20,
+        "name": "target_source",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "run",
+            "name": "target_source"
+          }
+        }
+      },
+      {
+        "ordinal": 21,
+        "name": "parent_run_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "run",
+            "name": "parent_run_id"
+          }
+        }
+      },
+      {
+        "ordinal": 22,
+        "name": "parent_step_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "run",
+            "name": "parent_step_id"
+          }
+        }
       }
     ],
     "parameters": {
       "Left": [
-        "Uuid"
+        "Uuid",
+        "Timestamptz"
       ]
     },
     "nullable": [
       false,
       false,
       true,
-      true,
       false,
       false,
       false,
       false,
-      true,
-      true,
       true,
       true,
       false,
@@ -261,8 +281,13 @@
       false,
       true,
       true,
-      false
+      false,
+      true,
+      true,
+      true,
+      true,
+      true
     ]
   },
-  "hash": "cd2f97ee72aa41511bdfaa8cee6200fa074edd36a9f5ec6295d9675ed0365762"
+  "hash": "1ec3bbfc92923cf72be373f082d3ba7963c5ebeb028fe4007b34238a63805f22"
 }

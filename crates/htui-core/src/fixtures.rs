@@ -1657,6 +1657,8 @@ fn runs() -> Vec<Run> {
         updated_at: demo_at(queued.0, queued.1 + i64::from(status.is_terminal())),
         target_id: None,
         target_source: None,
+        parent_run_id: None,
+        parent_step_id: None,
     };
     vec![
         Run {
@@ -1681,6 +1683,8 @@ fn runs() -> Vec<Run> {
             updated_at: demo_at(1, 12),
             target_id: None,
             target_source: None,
+            parent_run_id: None,
+            parent_step_id: None,
         },
         Run {
             workspace_id: Some(ids::WORKSPACE_PLATFORM),
@@ -1704,6 +1708,8 @@ fn runs() -> Vec<Run> {
             updated_at: demo_at(2, 8),
             target_id: None,
             target_source: None,
+            parent_run_id: None,
+            parent_step_id: None,
         },
         Run {
             workspace_id: Some(ids::WORKSPACE_PLATFORM),
@@ -1727,6 +1733,8 @@ fn runs() -> Vec<Run> {
             updated_at: demo_at(1, 17),
             target_id: None,
             target_source: None,
+            parent_run_id: None,
+            parent_step_id: None,
         },
         graph_run(
             ids::RUN_4,

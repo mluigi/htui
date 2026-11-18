@@ -393,6 +393,8 @@ async fn demo_run(store: &MemStore) -> NewRun {
         batch_id: None,
         workspace_id: None,
         target: None,
+        parent_run_id: None,
+        parent_step_id: None,
     }
 }
 

@@ -1623,7 +1623,8 @@ const fn naming_question(resolution: Resolution) -> &'static str {
 fn run_style(theme: &Theme, status: RunStatus) -> Style {
     match status {
         RunStatus::Queued => theme.base,
-        RunStatus::Running => theme.running,
+        // MOD-143 S2: a waiting run's progress is its children's, so it reads as running.
+        RunStatus::Running | RunStatus::Waiting => theme.running,
         RunStatus::AwaitingApproval => theme.warning,
         // MOD-125: a stopped run waits for a deliberate resume, not an answer, so it is dim.
         RunStatus::Done | RunStatus::Stopped => theme.dim,

@@ -335,6 +335,8 @@ mod tests {
                 queued_at: Utc::now(),
                 batch_id: Some(batch),
                 target: None,
+                parent_run_id: None,
+                parent_step_id: None,
             })
             .await
             .expect("the batch run lands")

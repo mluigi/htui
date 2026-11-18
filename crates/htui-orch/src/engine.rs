@@ -1654,6 +1654,8 @@ where
                 queued_at: now,
                 batch_id: batch,
                 target: Some(chosen),
+                parent_run_id: None,
+                parent_step_id: None,
             })
             .await?;
         Ok(run)
@@ -14749,6 +14751,8 @@ mod tests {
                 queued_at: now,
                 batch_id: None,
                 target: None,
+                parent_run_id: None,
+                parent_step_id: None,
             })
             .await
             .expect("MemStore creates the run");
@@ -18481,6 +18485,8 @@ mod tests {
                 queued_at: harness.orch.clock.now(),
                 batch_id: None,
                 target: None,
+                parent_run_id: None,
+                parent_step_id: None,
             })
             .await
             .expect("MemStore creates the run");
@@ -18590,6 +18596,8 @@ mod tests {
                 queued_at: harness.orch.clock.now(),
                 batch_id: None,
                 target: None,
+                parent_run_id: None,
+                parent_step_id: None,
             })
             .await
             .expect("MemStore creates the run");
@@ -32716,6 +32724,8 @@ mod settle_walk_writes {
                 queued_at: orch.clock.now(),
                 batch_id: None,
                 target: None,
+                parent_run_id: None,
+                parent_step_id: None,
             })
             .await
             .expect("MemStore creates the run");

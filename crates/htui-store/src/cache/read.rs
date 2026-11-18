@@ -274,10 +274,11 @@ const LATEST_OF_I: &str = "(SELECT r.status FROM run r WHERE r.item_id = i.id AN
 const LATEST_ID_OF_I: &str = "(SELECT r.id FROM run r WHERE r.item_id = i.id AND r.kind = 'graph' \
      AND r.status <> 'cancelled' ORDER BY r.queued_at DESC, r.id DESC LIMIT 1)";
 
-/// MOD-135 S1: a live graph run (`queued | running | awaiting_approval | stopped`) of the item
-/// aliased `i`, as the body of an `EXISTS`.
+/// MOD-135 S1: a live graph run (`queued | running | awaiting_approval | stopped | waiting`) of
+/// the item aliased `i`, as the body of an `EXISTS`.
 const LIVE_GRAPH_RUN_OF_I: &str = "SELECT 1 FROM run lv WHERE lv.item_id = i.id \
-     AND lv.kind = 'graph' AND lv.status IN ('queued', 'running', 'awaiting_approval', 'stopped')";
+     AND lv.kind = 'graph' \
+     AND lv.status IN ('queued', 'running', 'awaiting_approval', 'stopped', 'waiting')";
 
 /// MOD-135 S1: a record of the run aliased `lr` that is not settled (`landed | pr_merged |
 /// pr_closed`), as the body of an `EXISTS`.
@@ -324,12 +325,14 @@ fn ready_case() -> String {
 
 /// MOD-144's [`ItemState`](htui_core::model::ItemState) text of the item aliased `i`: `items`'
 /// `CASE` in `pg/read.rs`, over [`LATEST_OF_I`]. MOD-133 M2 E3: a `done` latest run reads
-/// `land_refused` or `landing` by [`landing_case`] ahead of `done`.
+/// `land_refused` or `landing` by [`landing_case`] ahead of `done`. MOD-143 S2: a `waiting` latest
+/// run reads `running`.
 fn state_case() -> String {
     let landing = landing_case();
     format!(
         "CASE WHEN i.status = 'closed' THEN 'closed' WHEN i.status = 'blocked' THEN 'blocked' \
          ELSE COALESCE(CASE {LATEST_OF_I} WHEN 'awaiting_approval' THEN 'needs_you' \
+         WHEN 'waiting' THEN 'running' \
          WHEN 'done' THEN (CASE ({landing}) WHEN 'refused' THEN 'land_refused' \
          WHEN 'pending' THEN 'landing' ELSE 'done' END) \
          ELSE {LATEST_OF_I} END, 'open') END"
@@ -341,7 +344,8 @@ fn state_case() -> String {
 /// is no use to a reader.
 const RUN_SELECT: &str = "id, project_id, item_id, kind, mode, status, target_box_id, \
      executing_box_id, graph_snapshot, started_by, queued_at, started_at, finished_at, failure, \
-     repo_scope, lease_box_id, lease_expires_at, updated_at, workspace_id, target_id, target_source";
+     repo_scope, lease_box_id, lease_expires_at, updated_at, workspace_id, target_id, target_source, \
+     parent_run_id, parent_step_id";
 
 /// One `run` row, every column of [`RUN_SELECT`].
 fn run_of(row: &SqliteRow) -> Result<Run> {
@@ -383,6 +387,15 @@ fn run_of(row: &SqliteRow) -> Result<Run> {
             opt_text(row, "target_id")?.as_deref(),
         )?,
         target_source: get::<Option<TargetSource>>(row, "target_source")?,
+        // MOD-143 S4: the mirror carries both since cache `0015`.
+        parent_run_id: opt_uuid_col::<RunId>(
+            "run.parent_run_id",
+            opt_text(row, "parent_run_id")?.as_deref(),
+        )?,
+        parent_step_id: opt_uuid_col::<StepId>(
+            "run.parent_step_id",
+            opt_text(row, "parent_step_id")?.as_deref(),
+        )?,
     })
 }
 
@@ -845,7 +858,8 @@ impl ReadStore for CacheStore {
             "SELECT r.id, r.item_id, r.project_id, r.kind, r.mode, r.status, r.target_box_id, \
                     r.target_id, r.target_source, t.name AS target_name, \
                     r.executing_box_id, COALESCE(b.hostname, '') AS box_hostname, \
-                    r.queued_at, r.started_at, r.finished_at, r.failure \
+                    r.queued_at, r.started_at, r.finished_at, r.failure, \
+                    r.parent_run_id, r.parent_step_id \
                FROM run r \
                LEFT JOIN box b ON b.id = COALESCE(r.executing_box_id, r.target_box_id) \
                LEFT JOIN target t ON t.id = r.target_id \
@@ -974,6 +988,14 @@ impl ReadStore for CacheStore {
                         .filter(|(owner, _)| owner == run_id)
                         .map(|(_, step)| step.clone())
                         .collect(),
+                    parent_run_id: opt_uuid_col::<RunId>(
+                        "run.parent_run_id",
+                        opt_text(row, "parent_run_id")?.as_deref(),
+                    )?,
+                    parent_step_id: opt_uuid_col::<StepId>(
+                        "run.parent_step_id",
+                        opt_text(row, "parent_step_id")?.as_deref(),
+                    )?,
                 })
             })
             .collect()
@@ -1783,7 +1805,7 @@ impl ReadStore for CacheStore {
         }
         let sql = format!(
             "SELECT {RUN_SELECT} FROM run WHERE item_id IN ({}) \
-               AND status IN ('queued','running','awaiting_approval','stopped')",
+               AND status IN ('queued','running','awaiting_approval','stopped','waiting')",
             placeholders(items.len()),
         );
         let mut query = sqlx::query(AssertSqlSafe(sql));
@@ -2076,7 +2098,7 @@ impl CacheStore {
     }
 
     /// How many runs of the scope are on the top bar's count (`RunStatus::on_top_bar`, MOD-125
-    /// D2: the live runs less `stopped`).
+    /// D2: the live runs less `stopped`; `waiting` counts, MOD-143 S1).
     ///
     /// # Errors
     ///
@@ -2087,7 +2109,7 @@ impl CacheStore {
         }
         let sql = format!(
             "SELECT COUNT(*) AS count FROM run WHERE project_id IN ({}) \
-              AND status IN ('queued','running','awaiting_approval')",
+              AND status IN ('queued','running','awaiting_approval','waiting')",
             placeholders(scope.project_ids.len()),
         );
         let mut query = sqlx::query(AssertSqlSafe(sql));

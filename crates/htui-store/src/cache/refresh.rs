@@ -1279,6 +1279,8 @@ const RUN_COLUMNS: &[&str] = &[
     "workspace_id",
     "target_id",
     "target_source",
+    "parent_run_id",
+    "parent_step_id",
 ];
 
 async fn refresh_run(
@@ -1294,7 +1296,7 @@ async fn refresh_run(
         "SELECT id, project_id, item_id, kind, mode, status, target_box_id, executing_box_id, \
                 graph_snapshot, started_by, queued_at, started_at, finished_at, failure, \
                 repo_scope, lease_box_id, lease_expires_at, updated_at, workspace_id, target_id, \
-                target_source \
+                target_source, parent_run_id, parent_step_id \
            FROM run WHERE project_id = $1 AND updated_at > $2 ORDER BY updated_at",
         project.as_uuid(),
         since,
@@ -1328,6 +1330,8 @@ async fn refresh_run(
             .bind(row.workspace_id.map(|id| id.to_string()))
             .bind(row.target_id.map(|id| id.to_string()))
             .bind(row.target_source.as_deref())
+            .bind(row.parent_run_id.map(|id| id.to_string()))
+            .bind(row.parent_step_id.map(|id| id.to_string()))
             .execute(&mut *tx)
             .await
             .map_err(map_sqlx)?;

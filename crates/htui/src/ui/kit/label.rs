@@ -131,6 +131,8 @@ pub const fn run_status(status: RunStatus) -> Mark {
         RunStatus::Running => RUNNING,
         RunStatus::AwaitingApproval => NEEDS_YOU,
         RunStatus::Stopped => STOPPED,
+        // MOD-143 S15: parked at a subgraph node while its child runs work.
+        RunStatus::Waiting => mark("◔", "waiting", Tone::Running),
         RunStatus::Done => DONE,
         RunStatus::Failed => FAILED,
         RunStatus::Cancelled => CANCELLED,
@@ -758,6 +760,7 @@ mod tests {
                 ("◐", "running", Tone::Running),
                 ("⚠", "needs you", Tone::NeedsYou),
                 ("■", "stopped", Tone::Idle),
+                ("◔", "waiting", Tone::Running),
                 ("●", "done", Tone::Done),
                 ("✗", "failed", Tone::Failed),
                 ("⊘", "cancelled", Tone::Dim),

@@ -1295,6 +1295,8 @@ fn race_run(item: ItemId) -> NewRun {
         queued_at: Utc::now(),
         batch_id: None,
         target: None,
+        parent_run_id: None,
+        parent_step_id: None,
     }
 }
 
@@ -12348,6 +12350,8 @@ fn queue_facts_mem(facts: &QueueFacts) -> htui_core::store::MemStore {
         updated_at: chat_at,
         target_id: None,
         target_source: None,
+        parent_run_id: None,
+        parent_step_id: None,
     });
     htui_core::store::MemStore::from_demo(data)
 }

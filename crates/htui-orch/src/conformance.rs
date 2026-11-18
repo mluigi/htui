@@ -4064,7 +4064,7 @@ async fn cancel_cleans_up_once<H: CaseHarness>(harness: &H) {
             &refused,
             EngineError::RunStatus {
                 status: RunStatus::Cancelled,
-                expected: "queued | running | awaiting_approval | stopped",
+                expected: "queued | running | awaiting_approval | stopped | waiting",
                 ..
             }
         ),
@@ -10381,6 +10381,8 @@ async fn seed_entries<O: Orchestrate>(orch: &O, seeds: &[Seed<'_>]) -> Vec<Memor
             batch_id: None,
             workspace_id: None,
             target: None,
+            parent_run_id: None,
+            parent_step_id: None,
         })
         .await
         .expect("the seed run is created")
@@ -11595,6 +11597,8 @@ async fn another_runs_revalidate_row<O: Orchestrate>(orch: &O) -> (Uuid, StepId)
             batch_id: None,
             workspace_id: None,
             target: None,
+            parent_run_id: None,
+            parent_step_id: None,
         })
         .await
         .expect("the other run is created")

@@ -890,6 +890,8 @@ mod tests {
             finished_at: None,
             failure: None,
             steps,
+            parent_run_id: None,
+            parent_step_id: None,
         }
     }
 

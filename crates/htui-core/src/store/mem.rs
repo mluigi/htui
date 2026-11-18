@@ -160,6 +160,9 @@ use crate::store::traits::{
     target_name_taken, target_retired, target_takes_no_container,
 };
 use crate::store::traits::{
+    child_run_exists, child_run_half_linked, child_run_not_subgraph, child_run_step_elsewhere,
+};
+use crate::store::traits::{
     graph_name_is_taken, override_outside_project, phase_name_is_taken, phase_position_is_taken,
     workspace_graph_is_held,
 };
@@ -2655,6 +2658,8 @@ impl State {
                 started_at: run.started_at,
                 finished_at: run.finished_at,
                 failure: run.failure.clone(),
+                parent_run_id: run.parent_run_id,
+                parent_step_id: run.parent_step_id,
                 steps: self.run_steps(run.id),
             })
             .collect()
@@ -3553,6 +3558,8 @@ impl State {
             updated_at: chat.started_at,
             target_id: None,
             target_source: None,
+            parent_run_id: None,
+            parent_step_id: None,
         });
         self.steps.entry(chat.step_id).or_insert_with(|| RunStep {
             id: chat.step_id,
@@ -7613,6 +7620,41 @@ impl State {
             .collect()
     }
 
+    /// MOD-143 S5: a child run's link: both halves or neither (`chk_run_parent_pair`), a step
+    /// that exists and is a step of `parent_run_id` (`fk_run_parent_step`), a `subgraph` step,
+    /// and no run yet for `(parent_step_id, item_id)` (`uq_run_parent_step_item`).
+    fn child_run_refusal(&self, new: &NewRun) -> Result<()> {
+        match (new.parent_run_id, new.parent_step_id) {
+            (None, None) => Ok(()),
+            (Some(parent), Some(step)) => {
+                let row = self.steps.get(&step).ok_or_else(|| {
+                    StoreError::Constraint(references_no_row(
+                        "run.parent_step_id",
+                        step,
+                        "run_step",
+                    ))
+                })?;
+                if row.run_id != parent {
+                    return Err(StoreError::Constraint(child_run_step_elsewhere(
+                        step, parent,
+                    )));
+                }
+                if row.role != StepRole::Subgraph {
+                    return Err(StoreError::Constraint(child_run_not_subgraph(step)));
+                }
+                if self
+                    .runs
+                    .values()
+                    .any(|run| run.parent_step_id == Some(step) && run.item_id == Some(new.item_id))
+                {
+                    return Err(StoreError::Constraint(child_run_exists(step, new.item_id)));
+                }
+                Ok(())
+            }
+            _ => Err(StoreError::Constraint(child_run_half_linked())),
+        }
+    }
+
     /// The `run` row alone; the item is not written (MOD-144: it reads `queued` from the run).
     /// Refused unless the item is `open` with no live graph run ([`startable`], Δ8), checked in
     /// the same lock as the insert, as `PgStore` checks it under the item's `FOR UPDATE`.
@@ -7684,6 +7726,8 @@ impl State {
         }
         // MOD-130 M2 P8: `PgStore`'s `FOR SHARE` read of the target, in the same place.
         level_target_refusal(&self.targets, "run.target_id", new.target.map(|t| t.target))?;
+        // MOD-143 S5: `PgStore`'s parent-step read, in the same place.
+        self.child_run_refusal(&new)?;
         // MOD-12 D7, H-6: `PgStore`'s `FOR SHARE` read of the batch, in the same place.
         if let Some(batch) = new.batch_id {
             let open = self
@@ -7727,6 +7771,8 @@ impl State {
             updated_at: now,
             target_id: new.target.map(|t| t.target),
             target_source: new.target.map(|t| t.source),
+            parent_run_id: new.parent_run_id,
+            parent_step_id: new.parent_step_id,
         };
         self.runs.insert(row.id, row.clone());
         if let Some(batch) = new.batch_id {
@@ -7801,7 +7847,8 @@ impl State {
         // `awaiting_approval` ones, because a parked run still owns its trees and its unmerged
         // branch" (invariant 6). A `queued` run is in neither, excluded by its status: it may
         // already name its driver in `executing_box_id` (MOD-130 M3 D8), but it has no tree.
-        // A `stopped` run is in the overlap set and not the slot (MOD-125 D2).
+        // A `stopped` run is in the overlap set and not the slot (MOD-125 D2), and so is a
+        // `waiting` one (MOD-143 S1).
         let mut live: Vec<&Run> = self
             .runs
             .values()
@@ -7809,7 +7856,10 @@ impl State {
                 row.executing_box_id == Some(box_id)
                     && matches!(
                         row.status,
-                        RunStatus::Running | RunStatus::AwaitingApproval | RunStatus::Stopped
+                        RunStatus::Running
+                            | RunStatus::AwaitingApproval
+                            | RunStatus::Stopped
+                            | RunStatus::Waiting
                     )
             })
             .collect();
@@ -20345,6 +20395,8 @@ mod tests {
             queued_at: Utc::now(),
             batch_id: None,
             target: None,
+            parent_run_id: None,
+            parent_step_id: None,
         }
     }
 

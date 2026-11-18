@@ -714,6 +714,8 @@ mod tests {
                     batch_id: None,
                     workspace_id: Some(workspace),
                     target: None,
+                    parent_run_id: None,
+                    parent_step_id: None,
                 })
                 .await
                 .expect("create")

@@ -5847,6 +5847,8 @@ mod role_gate {
                 queued_at,
                 batch_id: None,
                 target: None,
+                parent_run_id: None,
+                parent_step_id: None,
             })
             .await
             .expect("the run lands");

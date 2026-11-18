@@ -103,6 +103,9 @@ use htui_core::store::traits::{
     target_user_item, target_user_project,
 };
 use htui_core::store::traits::{
+    child_run_exists, child_run_half_linked, child_run_not_subgraph, child_run_step_elsewhere,
+};
+use htui_core::store::traits::{
     document_already_pinned, document_outside_reach, document_ref_label,
 };
 use htui_core::store::{
@@ -2752,6 +2755,19 @@ fn parent_fk_refused(err: sqlx::Error, parent: Option<StepId>, run: RunId) -> St
 /// MOD-125 M2 D10 (M1 review L-3): `constraint`'s `23503` (`fk_run_workspace`,
 /// `fk_queue_entry_workspace`) in [`workspace_gone`]'s sentence, `MemStore`'s; anything else
 /// through [`map_sqlx`].
+/// MOD-143 S5: `create_run`'s `INSERT` refusals. `uq_run_parent_step_item`'s `23505` (a child
+/// run raced in after the check) is [`child_run_exists`]'s sentence, `MemStore`'s; the rest
+/// through [`workspace_fk_refused`].
+fn create_run_refused(err: sqlx::Error, new: &NewRun) -> StoreError {
+    if let sqlx::Error::Database(db) = &err
+        && db.constraint() == Some("uq_run_parent_step_item")
+        && let Some(step) = new.parent_step_id
+    {
+        return StoreError::Constraint(child_run_exists(step, new.item_id));
+    }
+    workspace_fk_refused(err, "fk_run_workspace")
+}
+
 fn workspace_fk_refused(err: sqlx::Error, constraint: &str) -> StoreError {
     if let sqlx::Error::Database(db) = &err
         && db.constraint() == Some(constraint)
@@ -3747,7 +3763,7 @@ impl WriteStore for PgStore {
             r#"SELECT status AS "status: RunStatus"
                  FROM run
                 WHERE item_id = $1 AND kind = 'graph'
-                  AND status IN ('queued','running','awaiting_approval','stopped')
+                  AND status IN ('queued','running','awaiting_approval','stopped','waiting')
                 ORDER BY queued_at DESC, id DESC
                 LIMIT 1"#,
             note.item_id.as_uuid(),
@@ -9292,7 +9308,7 @@ impl WriteStore for PgStore {
             r#"SELECT status AS "status: RunStatus"
                  FROM run
                 WHERE item_id = $1 AND kind = 'graph'
-                  AND status IN ('queued','running','awaiting_approval','stopped')
+                  AND status IN ('queued','running','awaiting_approval','stopped','waiting')
                 ORDER BY queued_at DESC, id DESC
                 LIMIT 1"#,
             new.item_id.as_uuid(),
@@ -9358,6 +9374,51 @@ impl WriteStore for PgStore {
         // refusals, never a raw SQLSTATE.
         share_level_target(&mut tx, "run.target_id", new.target.map(|t| t.target)).await?;
 
+        // MOD-143 S5: a child run names a subgraph step of its parent run, at most once per item.
+        // The step is read `FOR SHARE`, so it cannot go while the child is written.
+        match (new.parent_run_id, new.parent_step_id) {
+            (None, None) => {}
+            (Some(parent), Some(step)) => {
+                let row = sqlx::query!(
+                    r#"SELECT run_id AS "run_id: RunId",
+                              role   AS "role: StepRole"
+                         FROM run_step WHERE id = $1 FOR SHARE"#,
+                    step.as_uuid(),
+                )
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(map_sqlx)?
+                .ok_or_else(|| {
+                    StoreError::Constraint(references_no_row(
+                        "run.parent_step_id",
+                        step,
+                        "run_step",
+                    ))
+                })?;
+                if row.run_id != parent {
+                    return Err(StoreError::Constraint(child_run_step_elsewhere(
+                        step, parent,
+                    )));
+                }
+                if row.role != StepRole::Subgraph {
+                    return Err(StoreError::Constraint(child_run_not_subgraph(step)));
+                }
+                let exists = sqlx::query_scalar!(
+                    r#"SELECT EXISTS (SELECT 1 FROM run WHERE parent_step_id = $1 AND item_id = $2)
+                           AS "exists!""#,
+                    step.as_uuid(),
+                    new.item_id.as_uuid(),
+                )
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(map_sqlx)?;
+                if exists {
+                    return Err(StoreError::Constraint(child_run_exists(step, new.item_id)));
+                }
+            }
+            _ => return Err(StoreError::Constraint(child_run_half_linked())),
+        }
+
         // MOD-12 D7, H-6: a run joins only an open batch. `FOR SHARE` conflicts with
         // `close_batch`'s UPDATE, so a pause and an admission serialise on the batch row and a run
         // never joins a batch that has already closed. The lock order here is item, then batch;
@@ -9385,9 +9446,10 @@ impl WriteStore for PgStore {
             r#"
             INSERT INTO run (id, project_id, item_id, kind, mode, status, target_box_id,
                              executing_box_id, graph_snapshot, started_by, queued_at, repo_scope,
-                             batch_id, workspace_id, target_id, target_source)
+                             batch_id, workspace_id, target_id, target_source, parent_run_id,
+                             parent_step_id)
             VALUES ($1, $2, $3, 'graph', $4, 'queued', $5, $14, $6, $7, $8, $9::uuid[], $10, $11,
-                    $12, $13)
+                    $12, $13, $15, $16)
             RETURNING id               AS "id: RunId",
                       project_id       AS "project_id: ProjectId",
                       item_id          AS "item_id: ItemId",
@@ -9408,7 +9470,9 @@ impl WriteStore for PgStore {
                       repo_scope       AS "repo_scope: Vec<RepoId>",
                       lease_box_id     AS "lease_box_id: BoxId",
                       lease_expires_at,
-                      updated_at
+                      updated_at,
+                      parent_run_id    AS "parent_run_id: RunId",
+                      parent_step_id   AS "parent_step_id: StepId"
             "#,
             new.id.as_uuid(),
             new.project_id.as_uuid(),
@@ -9425,10 +9489,12 @@ impl WriteStore for PgStore {
             new.target.map(|t| t.source.as_str()),
             // MOD-130 M3 P6: the driving box; a phantom one is the column's foreign key.
             new.executing_box_id.map(BoxId::as_uuid),
+            new.parent_run_id.map(RunId::as_uuid),
+            new.parent_step_id.map(StepId::as_uuid),
         )
         .fetch_one(&mut *tx)
         .await
-        .map_err(|err| workspace_fk_refused(err, "fk_run_workspace"))?;
+        .map_err(|err| create_run_refused(err, &new))?;
 
         tx.commit().await.map_err(map_sqlx)?;
         Ok(run)
@@ -9661,7 +9727,7 @@ impl WriteStore for PgStore {
             r#"
             SELECT id AS "id: RunId", graph_snapshot, repo_scope AS "repo_scope: Vec<RepoId>"
               FROM run
-             WHERE executing_box_id = $1 AND status IN ('running','awaiting_approval','stopped')
+             WHERE executing_box_id = $1 AND status IN ('running','awaiting_approval','stopped','waiting')
                AND repo_scope && $2::uuid[]
              ORDER BY queued_at, id
             "#,
@@ -9971,7 +10037,9 @@ impl WriteStore for PgStore {
                        repo_scope       AS "repo_scope: Vec<RepoId>",
                        lease_box_id     AS "lease_box_id: BoxId",
                        lease_expires_at,
-                       updated_at
+                       updated_at,
+                       parent_run_id    AS "parent_run_id: RunId",
+                       parent_step_id   AS "parent_step_id: StepId"
                   FROM swept
                  ORDER BY queued_at, id
                 "#,
@@ -10241,10 +10309,12 @@ impl WriteStore for PgStore {
                    repo_scope       AS "repo_scope: Vec<RepoId>",
                    lease_box_id     AS "lease_box_id: BoxId",
                    lease_expires_at,
-                   updated_at
+                   updated_at,
+                   parent_run_id    AS "parent_run_id: RunId",
+                   parent_step_id   AS "parent_step_id: StepId"
               FROM run
              WHERE workspace_id = $1
-               AND status IN ('queued', 'running', 'awaiting_approval', 'stopped')
+               AND status IN ('queued', 'running', 'awaiting_approval', 'stopped', 'waiting')
              ORDER BY queued_at, id
             "#,
             workspace.as_uuid(),
@@ -10270,12 +10340,13 @@ impl WriteStore for PgStore {
                    COUNT(r.id) FILTER (WHERE r.status = 'running')           AS "running!",
                    COUNT(r.id) FILTER (WHERE r.status = 'awaiting_approval') AS "awaiting_approval!",
                    COUNT(r.id) FILTER (WHERE r.status = 'stopped')           AS "stopped!",
+                   COUNT(r.id) FILTER (WHERE r.status = 'waiting')           AS "waiting!",
                    s.mode         AS "mode?: StopMode",
                    s.requested_by AS "requested_by?: UserId",
                    s.requested_at AS "requested_at?"
               FROM workspace w
               LEFT JOIN run r ON r.workspace_id = w.id
-                             AND r.status IN ('queued', 'running', 'awaiting_approval', 'stopped')
+                             AND r.status IN ('queued', 'running', 'awaiting_approval', 'stopped', 'waiting')
               LEFT JOIN workspace_stop s ON s.workspace_id = w.id
              GROUP BY w.id, s.workspace_id
              ORDER BY w.id
@@ -10308,6 +10379,7 @@ impl WriteStore for PgStore {
                     running: count(row.running, "running")?,
                     awaiting_approval: count(row.awaiting_approval, "awaiting_approval")?,
                     stopped: count(row.stopped, "stopped")?,
+                    waiting: count(row.waiting, "waiting")?,
                     stop,
                 })
             })
@@ -12118,7 +12190,7 @@ impl WriteStore for PgStore {
         let moved = sqlx::query!(
             "UPDATE run SET status = 'failed', failure = $2, \
                             finished_at = COALESCE(finished_at, $3) \
-              WHERE id = $1 AND status IN ('queued','running','awaiting_approval','stopped')",
+              WHERE id = $1 AND status IN ('queued','running','awaiting_approval','stopped','waiting')",
             run.as_uuid(),
             failure,
             at,
@@ -15264,7 +15336,7 @@ impl PgStore {
             SELECT count(*) AS "live!"
               FROM run r JOIN project p ON p.id = r.project_id
              WHERE p.owner_workspace_id = $1
-               AND r.status IN ('queued', 'running', 'awaiting_approval', 'stopped')
+               AND r.status IN ('queued', 'running', 'awaiting_approval', 'stopped', 'waiting')
             "#,
             id.as_uuid(),
         )
@@ -15512,7 +15584,7 @@ impl PgStore {
             SELECT id     AS "id: RunId",
                    status AS "status: RunStatus"
               FROM run
-             WHERE item_id = $1 AND status IN ('queued','running','awaiting_approval','stopped')
+             WHERE item_id = $1 AND status IN ('queued','running','awaiting_approval','stopped','waiting')
              ORDER BY queued_at, id
              LIMIT 1
             "#,
@@ -16143,7 +16215,7 @@ impl PgStore {
                AND NOT EXISTS (
                        SELECT 1 FROM run r
                         WHERE r.batch_id = b.id
-                          AND r.status IN ('queued', 'running', 'awaiting_approval', 'stopped'))
+                          AND r.status IN ('queued', 'running', 'awaiting_approval', 'stopped', 'waiting'))
                AND NOT EXISTS (
                        SELECT 1 FROM queue_entry e
                         WHERE e.box_id = b.box_id

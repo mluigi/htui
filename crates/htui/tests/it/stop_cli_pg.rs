@@ -124,6 +124,8 @@ async fn stopped_on_the_box(db: &testkit::TestDb) -> RunId {
             batch_id: None,
             workspace_id: Some(ids::WORKSPACE_GRAPHICS),
             target: None,
+            parent_run_id: None,
+            parent_step_id: None,
         })
         .await
         .expect("create")

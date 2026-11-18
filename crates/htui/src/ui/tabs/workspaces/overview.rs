@@ -384,6 +384,7 @@ mod tests {
             awaiting_approval: 0,
             stopped,
             stop,
+            waiting: 0,
         }
     }
 

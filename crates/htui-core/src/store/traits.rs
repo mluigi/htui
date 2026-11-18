@@ -3684,7 +3684,8 @@ pub fn chat_step_status(status: RunStatus) -> Option<StepStatus> {
         RunStatus::Queued
         | RunStatus::Running
         | RunStatus::AwaitingApproval
-        | RunStatus::Stopped => None,
+        | RunStatus::Stopped
+        | RunStatus::Waiting => None,
     }
 }
 
@@ -3749,12 +3750,14 @@ pub fn legal_move<T: TransitionLaw>(from: T, to: T) -> Result<()> {
     }
 }
 
-/// MOD-144 Δ2: a live graph run (`RunStatus::is_active`), the set `uq_run_item_live` indexes.
-pub const LIVE_RUN_STATUSES: [RunStatus; 4] = [
+/// MOD-144 Δ2: a live graph run (`RunStatus::is_active`), the set `uq_run_item_live` indexes
+/// (`waiting` since MOD-143 S1).
+pub const LIVE_RUN_STATUSES: [RunStatus; 5] = [
     RunStatus::Queued,
     RunStatus::Running,
     RunStatus::AwaitingApproval,
     RunStatus::Stopped,
+    RunStatus::Waiting,
 ];
 
 /// MOD-144 Δ8: `create_run`'s check under the item lock, shared with `start_enabled` and
@@ -3835,6 +3838,35 @@ pub fn graph_not_usable(graph: StepGraphId, project: ProjectId) -> String {
 #[must_use]
 pub fn item_not_in_project(item: ItemId, project: ProjectId) -> String {
     format!("item {item} is not in project {project}")
+}
+
+/// MOD-143 S5: `create_run` refuses a child run that names only one of `run.parent_run_id` and
+/// `run.parent_step_id` (`chk_run_parent_pair`), in the sentence both stores give it.
+#[must_use]
+pub fn child_run_half_linked() -> String {
+    "a child run names both run.parent_run_id and run.parent_step_id, or neither".to_owned()
+}
+
+/// MOD-143 S5: `create_run` refuses a child run whose `parent_step_id` is not a step of its
+/// `parent_run_id` (`fk_run_parent_step`), in the sentence both stores give it.
+#[must_use]
+pub fn child_run_step_elsewhere(step: StepId, run: RunId) -> String {
+    format!("run_step `{step}` is not a step of run `{run}`: a child run names its parent's step")
+}
+
+/// MOD-143 S5: `create_run` refuses a child run whose parent step is not a `subgraph` step, in
+/// the sentence both stores give it.
+#[must_use]
+pub fn child_run_not_subgraph(step: StepId) -> String {
+    format!("run_step `{step}` is not a subgraph step: only a subgraph step runs child runs")
+}
+
+/// MOD-143 S5: `create_run` refuses a second child run for one `(parent_step_id, item_id)`
+/// (`uq_run_parent_step_item`), in the sentence both stores give it. The engine reads this
+/// refusal as a race it lost and skips the child (S12).
+#[must_use]
+pub fn child_run_exists(step: StepId, item: ItemId) -> String {
+    format!("subgraph step `{step}` already runs a child run for item `{item}`")
 }
 
 /// D11: `judge` and `handoff` are template roles (ANA-5 §4.6), not phase names — a project cannot

@@ -463,6 +463,7 @@ mod tests {
                 "running",
                 "awaiting_approval",
                 "stopped",
+                "waiting",
                 "done",
                 "failed",
                 "cancelled",
@@ -737,7 +738,7 @@ mod tests {
     }
 
     /// MOD-125 D2: `is_active` is the live set, `on_top_bar` the top bar's count (the live set
-    /// less `stopped`).
+    /// less `stopped`). MOD-143 S1: `waiting` is live and on the top bar.
     #[test]
     fn run_status_liveness_and_the_top_bar_rule() {
         for status in RunStatus::ALL {
@@ -749,6 +750,7 @@ mod tests {
                         | RunStatus::Running
                         | RunStatus::AwaitingApproval
                         | RunStatus::Stopped
+                        | RunStatus::Waiting
                 ),
                 "{status} liveness"
             );
@@ -756,7 +758,10 @@ mod tests {
                 status.on_top_bar(),
                 matches!(
                     status,
-                    RunStatus::Queued | RunStatus::Running | RunStatus::AwaitingApproval
+                    RunStatus::Queued
+                        | RunStatus::Running
+                        | RunStatus::AwaitingApproval
+                        | RunStatus::Waiting
                 ),
                 "{status} on the top bar"
             );

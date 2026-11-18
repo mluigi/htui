@@ -79,15 +79,21 @@ use htui_core::model::{MemoryEvidence, MemorySource};
 /// `live_runs_literal_matches_run_status` is what keeps it honest against
 /// [`RunStatus::is_active`](htui_core::model::RunStatus::is_active).
 #[cfg(test)]
-const LIVE_RUN_STATUSES: [&str; 4] = ["queued", "running", "awaiting_approval", "stopped"];
+const LIVE_RUN_STATUSES: [&str; 5] = [
+    "queued",
+    "running",
+    "awaiting_approval",
+    "stopped",
+    "waiting",
+];
 
 /// The `status IN (...)` list `active_runs` spells out: the top bar's count, the live runs less
-/// `stopped` (MOD-125 D2).
+/// `stopped` (MOD-125 D2); `waiting` counts (MOD-143 S1).
 ///
 /// Test-only, like [`LIVE_RUN_STATUSES`]: `top_bar_runs_literal_matches_run_status` keeps it
 /// honest against [`RunStatus::on_top_bar`](htui_core::model::RunStatus::on_top_bar).
 #[cfg(test)]
-const TOP_BAR_RUN_STATUSES: [&str; 3] = ["queued", "running", "awaiting_approval"];
+const TOP_BAR_RUN_STATUSES: [&str; 4] = ["queued", "running", "awaiting_approval", "waiting"];
 
 /// The `Uuid`s of a scope's projects, in scope order (blueprint H.17).
 fn project_uuids(scope: &Scope) -> Vec<Uuid> {
@@ -208,6 +214,7 @@ impl ReadStore for PgStore {
                         WHEN i.status = 'blocked' THEN 'blocked'
                         WHEN lr.status IS NULL    THEN 'open'
                         WHEN lr.status = 'awaiting_approval' THEN 'needs_you'
+                        WHEN lr.status = 'waiting' THEN 'running'
                         WHEN lr.status = 'done' AND ll.landing = 'refused' THEN 'land_refused'
                         WHEN lr.status = 'done' AND ll.landing = 'pending' THEN 'landing'
                         ELSE lr.status END) = ANY($7))
@@ -459,7 +466,9 @@ impl ReadStore for PgStore {
                    r.queued_at,
                    r.started_at,
                    r.finished_at,
-                   r.failure
+                   r.failure,
+                   r.parent_run_id    AS "parent_run_id: RunId",
+                   r.parent_step_id   AS "parent_step_id: StepId"
               FROM run r
               LEFT JOIN box b ON b.id = COALESCE(r.executing_box_id, r.target_box_id)
               LEFT JOIN target t ON t.id = r.target_id
@@ -901,7 +910,9 @@ impl ReadStore for PgStore {
                    repo_scope       AS "repo_scope: Vec<RepoId>",
                    lease_box_id     AS "lease_box_id: BoxId",
                    lease_expires_at,
-                   updated_at
+                   updated_at,
+                   parent_run_id    AS "parent_run_id: RunId",
+                   parent_step_id   AS "parent_step_id: StepId"
               FROM run WHERE id = $1
             "#,
             id.as_uuid(),
@@ -1751,7 +1762,7 @@ impl ReadStore for PgStore {
                         AND NOT EXISTS (
                             SELECT 1 FROM run lv
                              WHERE lv.item_id = i.id AND lv.kind = 'graph'
-                               AND lv.status IN ('queued','running','awaiting_approval','stopped'))
+                               AND lv.status IN ('queued','running','awaiting_approval','stopped','waiting'))
                         AND EXISTS (
                             SELECT 1 FROM (SELECT r.id, r.status FROM run r
                                             WHERE r.item_id = i.id AND r.kind = 'graph'
@@ -1797,10 +1808,12 @@ impl ReadStore for PgStore {
                    repo_scope       AS "repo_scope: Vec<RepoId>",
                    lease_box_id     AS "lease_box_id: BoxId",
                    lease_expires_at,
-                   updated_at
+                   updated_at,
+                   parent_run_id    AS "parent_run_id: RunId",
+                   parent_step_id   AS "parent_step_id: StepId"
               FROM run
              WHERE item_id = ANY($1)
-               AND status IN ('queued','running','awaiting_approval','stopped')
+               AND status IN ('queued','running','awaiting_approval','stopped','waiting')
             "#,
             &item_ids[..],
         )
@@ -1922,7 +1935,7 @@ impl ReadStore for PgStore {
                AND NOT EXISTS (
                    SELECT 1 FROM run lv
                     WHERE lv.item_id = i.id AND lv.kind = 'graph'
-                      AND lv.status IN ('queued','running','awaiting_approval','stopped'))
+                      AND lv.status IN ('queued','running','awaiting_approval','stopped','waiting'))
                AND NOT EXISTS (
                    SELECT 1 FROM integration g
                     WHERE g.run_id = lr.id
@@ -1983,7 +1996,9 @@ impl ReadStore for PgStore {
                    repo_scope       AS "repo_scope: Vec<RepoId>",
                    lease_box_id     AS "lease_box_id: BoxId",
                    lease_expires_at,
-                   updated_at
+                   updated_at,
+                   parent_run_id    AS "parent_run_id: RunId",
+                   parent_step_id   AS "parent_step_id: StepId"
               FROM run
              WHERE item_id = $1
             "#,
@@ -2190,7 +2205,7 @@ impl PgStore {
             r#"
             SELECT COUNT(*) AS "count!" FROM run
              WHERE project_id = ANY($1)
-               AND status IN ('queued','running','awaiting_approval')
+               AND status IN ('queued','running','awaiting_approval','waiting')
             "#,
             &projects[..],
         )
@@ -3663,9 +3678,11 @@ impl PgStore {
                    repo_scope       AS "repo_scope: Vec<RepoId>",
                    lease_box_id     AS "lease_box_id: BoxId",
                    lease_expires_at,
-                   updated_at
+                   updated_at,
+                   parent_run_id    AS "parent_run_id: RunId",
+                   parent_step_id   AS "parent_step_id: StepId"
               FROM run
-             WHERE status IN ('queued','running','awaiting_approval','stopped')
+             WHERE status IN ('queued','running','awaiting_approval','stopped','waiting')
                AND repo_scope && $1::uuid[]
              ORDER BY queued_at, id
             "#,
@@ -5153,14 +5170,15 @@ mod tests {
 
     /// `items`' `states` `CASE` (MOD-144, B1; MOD-133 M2 E2), transcribed arm by arm: the stored
     /// status's text, then the latest graph run's text (`NULL` → `open`, `awaiting_approval` →
-    /// `needs_you`, `done` over a `refused` landing → `land_refused`, over a `pending` one →
-    /// `landing`).
+    /// `needs_you`, `waiting` → `running` (MOD-143 S2), `done` over a `refused` landing →
+    /// `land_refused`, over a `pending` one → `landing`).
     fn item_state_case(status: &str, latest: Option<&str>, landing: Option<&str>) -> String {
         match (status, latest, landing) {
             ("closed", _, _) => "closed",
             ("blocked", _, _) => "blocked",
             (_, None, _) => "open",
             (_, Some("awaiting_approval"), _) => "needs_you",
+            (_, Some("waiting"), _) => "running",
             (_, Some("done"), Some("refused")) => "land_refused",
             (_, Some("done"), Some("pending")) => "landing",
             (_, Some(run), _) => run,
@@ -5199,8 +5217,8 @@ mod tests {
         }
         assert_eq!(
             rows,
-            3 * 7 * 3,
-            "every status over no run and the six non-cancelled ones, each over no landing, \
+            3 * 8 * 3,
+            "every status over no run and the seven non-cancelled ones, each over no landing, \
              `pending` and `refused`"
         );
     }
