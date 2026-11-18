@@ -5,6 +5,7 @@
 **Complexity**: Large (6 tasks, ~30 files; one serial lane)
 **Routing**: plan path (PRD gate passed in M1), `/handoff-run` 2026-11-18, sandbox `hr/MOD-166`. Models all inherit.
 **Status**: fact-checked 2026-11-18 (13 claims: 8 confirmed, 3 partly, 2 falsified; amended A1-A9 below).
+**Outcome (2026-11-18)**: built (T1-T6, `ca166acb`..`b29bbf5e`); `rust-reviewer` in two areas (3 Medium, 6 Low), applied in fix round R1a/R1b (`3a861b94`..`ec443c3d`), plus A10. Gate 10,214/10,216: the known `cache::` flake, and the R1b count pin fixed after it. Deferred low: R1b's two amend-window engine cases do not pin the window; the store conformance does.
 
 ## Summary
 At the end of a run, after MOD-164's capture, the engine runs one more internal stage row, `revalidate`, on
@@ -122,6 +123,11 @@ person's is, because trust is a person's call.
   registered in the case-name lists and dispatches of `htui-core/src/store/conformance.rs` (~:455, ~:1542) and
   `htui-orch/src/conformance.rs` (~:1221, ~:1646); T2 and T4 each have that registration step. T4's
   `htui-orch/tests/it/**` glob is narrowed to the harness runners it adds (T3 owns `gix_isolator.rs`).
+- **A10 (review, fix round R1b).** An offered entry the model leaves unanswered, after a turn that settled, is declined with
+  the note "not judged by the re-validation turn". An entry too large for the pack alone is declined with "too large to
+  re-validate". With D3's note rule, the oldest suspects can no longer hold every turn. The pin moves only for a
+  pin-suspect entry whose whole diff the model saw and whose every path exists at the head (E1/E6). An amend is
+  compare-and-set through `NewRunMemory.supersedes` (`MEMORY_SUPERSEDE_MOVED`).
 
 ## Patterns to Mirror
 | Category | Source | Pattern |
