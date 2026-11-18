@@ -463,8 +463,9 @@ pub(crate) fn token_run_start(text: &str, at: usize) -> usize {
 }
 
 /// Where the token run `at` (a char boundary of `text`) falls inside ends, the text's end at the
-/// most: `at` when it falls inside none ([`mid_token`]). Every byte from `at` to the answer is
-/// ASCII, so it is a char boundary (MOD-112 M3 R1: the text a credential check of a cut reads).
+/// most: `at` when it falls inside none (no token byte on one side). Every byte from `at` to the
+/// answer is ASCII, so it is a char boundary (MOD-112 M3 R1: the text a credential check of a cut
+/// reads).
 #[must_use]
 pub fn token_run_end(text: &str, at: usize) -> usize {
     if !mid_token(text, at) {
@@ -478,10 +479,10 @@ pub fn token_run_end(text: &str, at: usize) -> usize {
 
 /// Where a cut of `text` at `end` (a char boundary) keeps nothing of the token run it lands in
 /// that could be a credential: `end` outside a run, else the run's start when it is at most
-/// [`TOKEN_BACK_OFF`] bytes back or when the whole run (both sides of `end`) holds a credential
-/// by the pattern rules (MOD-112 M3 R1: a JWT has no length bound), else [`TOKEN_BACK_OFF`] bytes
-/// back. Every byte past the answer is ASCII, so it is a char boundary. Shared by `htui-store`'s
-/// index cut.
+/// `TOKEN_BACK_OFF` (256) bytes back or when the whole run (both sides of `end`) holds a
+/// credential by the pattern rules (MOD-112 M3 R1: a JWT has no length bound), else
+/// `TOKEN_BACK_OFF` bytes back. Every byte past the answer is ASCII, so it is a char boundary.
+/// Shared by `htui-store`'s index cut.
 #[must_use]
 pub fn token_safe_end(text: &str, end: usize) -> usize {
     let start = token_run_start(text, end);
