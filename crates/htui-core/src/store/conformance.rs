@@ -88,7 +88,9 @@ use crate::model::{ItemState, latest_graph_run};
 use crate::model::{
     LogShipLevel, NewWorkerLog, WORKER_LOG_TEXT_MAX, WorkerLogLevel, WorkerLogLine,
 };
-use crate::model::{MEMORY_SHOWINGS_MAX, MEMORY_SHOWINGS_SCAN_RUNS, MemoryFacts, MemoryShowing};
+use crate::model::{
+    MEMORY_SHOWINGS_MAX, MEMORY_SHOWINGS_SCAN_RUNS, MemoryFacts, MemoryPinChange, MemoryShowing,
+};
 use crate::model::{
     MemoryPin, MemoryReconfirm, MemorySuspicion, NewMemoryPin, RequirementStamp, SuspectReason,
 };
@@ -494,6 +496,8 @@ pub const CASES: &[&str] = &[
     // MOD-166 M3 T1: a person's facts and an entry's showings (plan D2, D3)
     "memory_set_facts_replaces_the_pin_and_stamps",
     "memory_set_facts_refuses_in_order",
+    // MOD-166 M3 R1a F1: a person's facts can keep the pin
+    "memory_set_facts_keep_leaves_the_pin",
     "memory_showings_list_the_runs_that_showed_an_entry",
     "memory_showings_stop_at_ten_rows_and_two_hundred_runs",
     // MOD-144: the item status reduction (ANA-35 §7.1, plan "The rules")
@@ -1620,6 +1624,9 @@ async fn run_case_inline<S: WriteStore>(name: &str, store: &S) {
         }
         "memory_set_facts_refuses_in_order" => {
             boxed(memory_set_facts_refuses_in_order, store).await;
+        }
+        "memory_set_facts_keep_leaves_the_pin" => {
+            boxed(memory_set_facts_keep_leaves_the_pin, store).await;
         }
         "memory_showings_list_the_runs_that_showed_an_entry" => {
             boxed(memory_showings_list_the_runs_that_showed_an_entry, store).await;
@@ -41086,7 +41093,7 @@ async fn set_facts<S: WriteStore>(
     store: &S,
     entry: MemoryEntryId,
     version: i32,
-    pin: Option<NewMemoryPin>,
+    pin: MemoryPinChange,
     keys: &[&str],
     box_id: Option<BoxId>,
 ) -> Result<MemoryUpdate, StoreError> {
@@ -41118,7 +41125,8 @@ fn person_pin(repo: RepoId, paths: &[&str]) -> NewMemoryPin {
 /// key and version; a withdrawn requirement stamps, and a key another project shares names the
 /// entry's project's), `version + 1` and a `facts_set` revision by the person. The state, the
 /// suspicion, the text, `confirmed_at`, the usage baseline and the marks stay; the suspect note
-/// clears. A second write replaces rather than merges, and `None` with no keys clears both.
+/// clears. Blank keys are dropped. A second write replaces rather than merges, and
+/// `MemoryPinChange::Clear` with no keys clears both.
 async fn memory_set_facts_replaces_the_pin_and_stamps<S: WriteStore>(store: &S) {
     const CASE: &str = "memory_set_facts_replaces_the_pin_and_stamps";
     let repo = freshness_repo(CASE, store, ids::PROJECT_HTUI, "core").await;
@@ -41217,8 +41225,8 @@ async fn memory_set_facts_replaces_the_pin_and_stamps<S: WriteStore>(store: &S) 
             store,
             entry.id,
             declined.version,
-            Some(pin),
-            &[&spaced, &ent_2.key, &sto_1.key, &ent_1.key],
+            MemoryPinChange::Set(pin),
+            &[&spaced, "", &ent_2.key, "  ", &sto_1.key, &ent_1.key, "\t"],
             Some(ids::BOX),
         )
         .await
@@ -41277,7 +41285,7 @@ async fn memory_set_facts_replaces_the_pin_and_stamps<S: WriteStore>(store: &S) 
             store,
             entry.id,
             set.version,
-            Some(person_pin(repo, &["Cargo.toml"])),
+            MemoryPinChange::Set(person_pin(repo, &["Cargo.toml"])),
             &[&ent_1.key],
             None,
         )
@@ -41305,9 +41313,16 @@ async fn memory_set_facts_replaces_the_pin_and_stamps<S: WriteStore>(store: &S) 
 
     let cleared = memory_updated(
         CASE,
-        set_facts(store, entry.id, replaced.version, None, &[], None)
-            .await
-            .expect(CASE),
+        set_facts(
+            store,
+            entry.id,
+            replaced.version,
+            MemoryPinChange::Clear,
+            &[],
+            None,
+        )
+        .await
+        .expect(CASE),
     );
     assert_eq!(
         (
@@ -41332,6 +41347,150 @@ async fn memory_set_facts_replaces_the_pin_and_stamps<S: WriteStore>(store: &S) 
         newest_revision(CASE, store, entry.id).await,
         ("facts_set".to_owned(), Some(ids::USER), None),
         "{CASE}: clearing writes a `facts_set` revision too"
+    );
+}
+
+/// MOD-166 M3 R1a F1: `MemoryPinChange::Keep` leaves the pin's repo, commit, paths **and box**
+/// exactly as stored while the stamps are replaced, `version + 1` and a `facts_set` revision, on a
+/// pinned entry and on an unpinned one (which stays unpinned). The kept pin is not looked at: a
+/// write on another box keeps the pin's box.
+async fn memory_set_facts_keep_leaves_the_pin<S: WriteStore>(store: &S) {
+    const CASE: &str = "memory_set_facts_keep_leaves_the_pin";
+    let repo = freshness_repo(CASE, store, ids::PROJECT_HTUI, "core").await;
+    let ent_1 = requirement_row(CASE, store, ids::REQ_ENT_1).await;
+    let sto_1 = requirement_row(CASE, store, ids::REQ_STO_1).await;
+    let stamp = |row: &Requirement| RequirementStamp {
+        requirement_id: row.id,
+        key: row.key.clone(),
+        version: row.version,
+    };
+
+    let entry = memory_create(
+        CASE,
+        store,
+        ids::PROJECT_HTUI,
+        "Pinned",
+        "A person pinned it.",
+    )
+    .await;
+    let pinned = memory_updated(
+        CASE,
+        set_facts(
+            store,
+            entry.id,
+            entry.version,
+            MemoryPinChange::Set(person_pin(repo, &["src/lib.rs", "docs/a.md"])),
+            &[&ent_1.key],
+            Some(ids::BOX),
+        )
+        .await
+        .expect(CASE),
+    );
+    let pin = MemoryPin {
+        repo_id: Some(repo),
+        commit: PIN_COMMIT.to_owned(),
+        paths: vec!["src/lib.rs".to_owned(), "docs/a.md".to_owned()],
+        box_id: Some(ids::BOX),
+    };
+    assert_eq!(
+        pinned.freshness.pin.as_ref(),
+        Some(&pin),
+        "{CASE}: the entry is pinned on the fixture box"
+    );
+    for (n, keys) in [&[sto_1.key.as_str()][..], &[][..]].into_iter().enumerate() {
+        let head = memory_list(CASE, store, ids::PROJECT_HTUI, None)
+            .await
+            .into_iter()
+            .find(|row| row.id == entry.id)
+            .unwrap_or_else(|| panic!("{CASE}: the entry is listed"));
+        let kept = memory_updated(
+            CASE,
+            set_facts(
+                store,
+                entry.id,
+                head.version,
+                MemoryPinChange::Keep,
+                keys,
+                None,
+            )
+            .await
+            .expect(CASE),
+        );
+        let stamps = if n == 0 {
+            vec![stamp(&sto_1)]
+        } else {
+            Vec::new()
+        };
+        assert_eq!(
+            kept,
+            MemoryEntry {
+                version: head.version + 1,
+                updated_at: kept.updated_at,
+                freshness: MemoryFreshness {
+                    stamps,
+                    ..head.freshness.clone()
+                },
+                ..head.clone()
+            },
+            "{CASE}: write {n} keeps the pin (box included) and replaces the stamps"
+        );
+        assert_eq!(
+            kept.freshness.pin.as_ref(),
+            Some(&pin),
+            "{CASE}: write {n} on no box keeps the pin's box"
+        );
+        assert_eq!(
+            newest_revision(CASE, store, entry.id).await,
+            ("facts_set".to_owned(), Some(ids::USER), None),
+            "{CASE}: write {n} is a `facts_set` revision"
+        );
+        assert_eq!(
+            memory_list(CASE, store, ids::PROJECT_HTUI, None)
+                .await
+                .into_iter()
+                .find(|row| row.id == entry.id),
+            Some(kept),
+            "{CASE}: write {n} reads back as returned"
+        );
+    }
+
+    let bare = memory_create(CASE, store, ids::PROJECT_HTUI, "Bare", "Never pinned.").await;
+    let kept = memory_updated(
+        CASE,
+        set_facts(
+            store,
+            bare.id,
+            bare.version,
+            MemoryPinChange::Keep,
+            &[&ent_1.key],
+            Some(ids::BOX),
+        )
+        .await
+        .expect(CASE),
+    );
+    assert_eq!(
+        kept,
+        MemoryEntry {
+            version: bare.version + 1,
+            updated_at: kept.updated_at,
+            freshness: MemoryFreshness {
+                stamps: vec![stamp(&ent_1)],
+                ..bare.freshness.clone()
+            },
+            ..bare.clone()
+        },
+        "{CASE}: an unpinned entry kept stays unpinned; the stamps are set"
+    );
+    assert_eq!(
+        (
+            kept.freshness.pin,
+            newest_revision(CASE, store, bare.id).await
+        ),
+        (
+            None,
+            ("facts_set".to_owned(), Some(ids::USER), Some(ids::BOX))
+        ),
+        "{CASE}: no pin appears, and the write is a `facts_set` revision"
     );
 }
 
@@ -41360,7 +41519,7 @@ async fn memory_set_facts_refuses_in_order<S: WriteStore>(store: &S) {
         "A person wrote it.",
     )
     .await;
-    let good = || Some(person_pin(repo, &["src/lib.rs"]));
+    let good = || MemoryPinChange::Set(person_pin(repo, &["src/lib.rs"]));
 
     let ghost = MemoryEntryId::new();
     assert_eq!(
@@ -41384,7 +41543,7 @@ async fn memory_set_facts_refuses_in_order<S: WriteStore>(store: &S) {
             store,
             entry.id,
             1,
-            Some(person_pin(repo, &[])),
+            MemoryPinChange::Set(person_pin(repo, &[])),
             &["R-NOPE-9"],
             None
         )
@@ -41402,8 +41561,12 @@ async fn memory_set_facts_refuses_in_order<S: WriteStore>(store: &S) {
     let (_, _, step) = capture_step(CASE, store, a).await;
     let run_entry = run_entry_on(CASE, store, a, step, "Run facts").await;
     for (pin, keys) in [
-        (None, &[][..]),
-        (Some(person_pin(repo, &[])), &["R-NOPE-9"][..]),
+        (MemoryPinChange::Keep, &[][..]),
+        (MemoryPinChange::Clear, &[][..]),
+        (
+            MemoryPinChange::Set(person_pin(repo, &[])),
+            &["R-NOPE-9"][..],
+        ),
     ] {
         let refused = set_facts(store, run_entry.id, run_entry.version, pin, keys, None).await;
         assert!(
@@ -41419,7 +41582,15 @@ async fn memory_set_facts_refuses_in_order<S: WriteStore>(store: &S) {
             .expect(CASE),
     );
     assert_eq!(
-        set_facts(store, run_entry.id, retired.version, None, &[], None).await,
+        set_facts(
+            store,
+            run_entry.id,
+            retired.version,
+            MemoryPinChange::Clear,
+            &[],
+            None
+        )
+        .await,
         Err(StoreError::Constraint(memory_entry_closed(
             run_entry.id,
             MemoryState::Retired
@@ -41441,7 +41612,7 @@ async fn memory_set_facts_refuses_in_order<S: WriteStore>(store: &S) {
             store,
             entry.id,
             at,
-            Some(person_pin(elsewhere, paths)),
+            MemoryPinChange::Set(person_pin(elsewhere, paths)),
             &["R-NOPE-9"],
             None,
         )
@@ -41453,7 +41624,7 @@ async fn memory_set_facts_refuses_in_order<S: WriteStore>(store: &S) {
     }
     let mut blank = person_pin(repo, &["src/lib.rs"]);
     blank.commit = "  ".to_owned();
-    let refused = set_facts(store, entry.id, at, Some(blank), &[], None).await;
+    let refused = set_facts(store, entry.id, at, MemoryPinChange::Set(blank), &[], None).await;
     assert!(
         refused_by_code(&refused, MEMORY_PIN_REFUSED),
         "{CASE}: a blank commit is refused, got {refused:?}"
@@ -41463,7 +41634,7 @@ async fn memory_set_facts_refuses_in_order<S: WriteStore>(store: &S) {
             store,
             entry.id,
             at,
-            Some(person_pin(outside, &["src/lib.rs"])),
+            MemoryPinChange::Set(person_pin(outside, &["src/lib.rs"])),
             &six,
             None,
         )
@@ -41508,6 +41679,17 @@ async fn memory_set_facts_refuses_in_order<S: WriteStore>(store: &S) {
         .await,
         Err(StoreError::Constraint(memory_stamp_unknown("R-NOPE-8"))),
         "{CASE}: the first unknown key is named, trimmed"
+    );
+    assert_eq!(
+        set_facts(store, entry.id, at, good(), &["", "  ", "R-NOPE-7"], None).await,
+        Err(StoreError::Constraint(memory_stamp_unknown("R-NOPE-7"))),
+        "{CASE}: a blank key is dropped, never named as unknown"
+    );
+    let blanks_and_five = ["", "a", " ", "b", "c", "\t", "d", "e", ""];
+    assert_eq!(
+        set_facts(store, entry.id, at, good(), &blanks_and_five, None).await,
+        Err(StoreError::Constraint(memory_stamp_unknown("a"))),
+        "{CASE}: blank keys do not count towards the five"
     );
     assert_eq!(
         set_facts(store, entry.id, at, good(), &[&agy_only.key], None).await,
@@ -41577,10 +41759,28 @@ async fn showing_run<S: WriteStore>(
     steps: &[(Option<Value>, StepStatus)],
     to: RunStatus,
 ) -> RunId {
+    showing_run_of(case, store, ids::HTUI_ANA_2, queued_at, steps, to).await
+}
+
+/// [`showing_run`] for a run of `item`, in `item`'s project (MOD-166 M3 R1a L5).
+async fn showing_run_of<S: WriteStore>(
+    case: &str,
+    store: &S,
+    item: ItemId,
+    queued_at: DateTime<Utc>,
+    steps: &[(Option<Value>, StepStatus)],
+    to: RunStatus,
+) -> RunId {
+    let project = store
+        .item(item)
+        .await
+        .expect(case)
+        .unwrap_or_else(|| panic!("{case}: the fixture item exists"))
+        .project_id;
     let run = store
         .create_run(NewRun {
             queued_at,
-            ..new_run(ids::PROJECT_HTUI, ids::HTUI_ANA_2, Vec::new())
+            ..new_run(project, item, Vec::new())
         })
         .await
         .expect(case)
@@ -41634,7 +41834,9 @@ async fn showing_runs<S: WriteStore>(case: &str, store: &S, id: MemoryEntryId) -
 /// MOD-166 M3 D2: an entry's showings are the runs one of whose steps' prompt records lists it,
 /// one row per run, newest first, with how many of the run's steps showed it and how many of
 /// those failed. A step listing it twice counts once; a `shown` that is not an array, a step
-/// with no record and another entry's id count nothing; an unknown entry answers nothing.
+/// with no record and another entry's id count nothing; an unknown entry answers nothing. A run
+/// with no item (a chat) answers no item; another project's run that lists the entry is not
+/// counted; two runs queued at the same instant answer in `id DESC` order (R1a L5).
 async fn memory_showings_list_the_runs_that_showed_an_entry<S: WriteStore>(store: &S) {
     const CASE: &str = "memory_showings_list_the_runs_that_showed_an_entry";
     let entry = memory_create(CASE, store, ids::PROJECT_HTUI, "Shown", "Shown in prompts.").await;
@@ -41720,6 +41922,79 @@ async fn memory_showings_list_the_runs_that_showed_an_entry<S: WriteStore>(store
         ],
         "{CASE}: the two runs that showed it, newest first, with their steps and failures"
     );
+
+    // Another project's run whose step lists the entry: not the entry's project's, not counted.
+    let shown_once = || Some(trim_showing(&[shown_row(entry.id)]));
+    showing_run_of(
+        CASE,
+        store,
+        ids::AGY_ANA_1,
+        base + TimeDelta::minutes(3),
+        &[(shown_once(), StepStatus::Done)],
+        RunStatus::Done,
+    )
+    .await;
+    // A chat: a run with no item.
+    let chat = ChatRunSpec {
+        started_at: base + TimeDelta::minutes(4),
+        ..ChatRunSpec::mint(
+            ids::PROJECT_HTUI,
+            ids::BOX,
+            ids::USER,
+            Some(ids::AGENT_CLAUDE),
+            None,
+        )
+    };
+    store.start_chat_run(&chat).await.expect(CASE);
+    store
+        .set_step_prompt(
+            StepFence::Unleased,
+            chat.step_id,
+            "sha256:shown",
+            &trim_showing(&[shown_row(entry.id)]),
+        )
+        .await
+        .expect(CASE);
+    store
+        .finish_chat_run(chat.run_id, chat.step_id, RunStatus::Done, seam_clock())
+        .await
+        .expect(CASE);
+    // Two runs queued at the same instant: `id DESC` breaks the tie, in both stores.
+    let tied_at = base + TimeDelta::minutes(5);
+    let mut tied = Vec::new();
+    for _ in 0..2 {
+        tied.push(
+            showing_run(
+                CASE,
+                store,
+                tied_at,
+                &[(shown_once(), StepStatus::Done)],
+                RunStatus::Done,
+            )
+            .await,
+        );
+    }
+    tied.sort_by(|a, b| b.cmp(a));
+    assert_eq!(
+        store.memory_showings(entry.id).await.expect(CASE),
+        vec![
+            row(tied[0], RunStatus::Done, tied_at, 1, 0),
+            row(tied[1], RunStatus::Done, tied_at, 1, 0),
+            MemoryShowing {
+                run_id: chat.run_id,
+                item_id: None,
+                item_key: None,
+                status: RunStatus::Done,
+                queued_at: base + TimeDelta::minutes(4),
+                steps: 1,
+                failed: 0,
+            },
+            row(newer, RunStatus::Failed, base + TimeDelta::minutes(1), 1, 0),
+            row(older, RunStatus::Done, base, 2, 1),
+        ],
+        "{CASE}: the tie by id, newest first; the chat with no item; the other project's run left \
+         out"
+    );
     assert_eq!(
         store.memory_showings(other.id).await.expect(CASE),
         vec![
@@ -41738,6 +42013,19 @@ async fn memory_showings_stop_at_ten_rows_and_two_hundred_runs<S: WriteStore>(st
     let entry = memory_create(CASE, store, ids::PROJECT_HTUI, "Shown", "Shown in prompts.").await;
     let trim = trim_showing(&[shown_row(entry.id)]);
     let base = seam_clock() - TimeDelta::days(1);
+    // The counts below hold only if every run of the project the case did not write is older
+    // than the case's first run, so none stands in the newest two hundred.
+    let fixture_newest = crate::fixtures::demo_data()
+        .runs
+        .into_iter()
+        .filter(|run| run.project_id == ids::PROJECT_HTUI)
+        .map(|run| run.queued_at)
+        .max();
+    assert!(
+        fixture_newest.is_some_and(|newest| newest < base),
+        "{CASE}: precondition: every fixture run of the project is queued before {base}, got \
+         {fixture_newest:?}"
+    );
     let mut shown = Vec::new();
     for n in 0..=i64::try_from(MEMORY_SHOWINGS_MAX).expect(CASE) {
         shown.push(

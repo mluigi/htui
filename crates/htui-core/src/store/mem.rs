@@ -101,7 +101,9 @@ use crate::model::{
 use crate::model::{IntegrateMode, IntegrateSnapshot, Integration, IntegrationState, LandOutcome};
 use crate::model::{ItemState, latest_graph_run, latest_live_graph_run};
 use crate::model::{LogShipLevel, NewWorkerLog, WorkerLogLine};
-use crate::model::{MEMORY_SHOWINGS_MAX, MEMORY_SHOWINGS_SCAN_RUNS, MemoryFacts, MemoryShowing};
+use crate::model::{
+    MEMORY_SHOWINGS_MAX, MEMORY_SHOWINGS_SCAN_RUNS, MemoryFacts, MemoryPinChange, MemoryShowing,
+};
 use crate::model::{MemoryPin, MemoryReconfirm, MemorySuspicion, RequirementStamp, SuspectReason};
 use crate::model::{NewOwnerDocument, NewRunPlan, OwnerDocument, PlanStatus, RunPlan, StepRole};
 use crate::model::{PlanAdmission, PlanToAdmit};
@@ -11562,16 +11564,17 @@ impl MemoryEdit {
         }
     }
 
-    /// A person's facts (MOD-166 M3 D3): the pin and the stamps replaced, already checked and
-    /// resolved; nothing else moves but the note, which clears.
+    /// A person's facts (MOD-166 M3 D3): the pin replaced (`Some(None)` clears it, `None` keeps
+    /// it as stored, box included) and the stamps replaced, already checked and resolved; nothing
+    /// else moves but the note, which clears.
     fn facts(
-        pin: Option<MemoryPin>,
+        pin: Option<Option<MemoryPin>>,
         stamps: Vec<RequirementStamp>,
         author_id: UserId,
         box_id: Option<BoxId>,
     ) -> Self {
         Self {
-            set_pin: Some(pin),
+            set_pin: pin,
             set_stamps: Some(stamps),
             author_id: Some(author_id),
             box_id,
@@ -11927,8 +11930,9 @@ impl State {
     }
 
     /// [`WriteStore::set_memory_facts`] (MOD-166 M3 D3): the compare-and-set, then a person's
-    /// entry, the pin's shape and repo, the keys' count and each key's requirement in the entry's
-    /// project, then [`revise_memory_entry`](Self::revise_memory_entry)'s author and box.
+    /// entry, a set pin's shape and repo (a kept or cleared pin checks nothing), the keys' count
+    /// and each key's requirement in the entry's project, then
+    /// [`revise_memory_entry`](Self::revise_memory_entry)'s author and box.
     fn set_memory_facts(
         &mut self,
         id: MemoryEntryId,
@@ -11946,7 +11950,9 @@ impl State {
             return Err(StoreError::Constraint(MEMORY_FACTS_PERSON_ONLY.to_owned()));
         }
         let pin = match facts.pin {
-            Some(pin) => {
+            MemoryPinChange::Keep => None,
+            MemoryPinChange::Clear => Some(None),
+            MemoryPinChange::Set(pin) => {
                 let commit = memory_pin_commit(&pin.commit)
                     .filter(|_| memory_pin_is_well_formed(&pin))
                     .ok_or_else(|| StoreError::Constraint(MEMORY_PIN_REFUSED.to_owned()))?
@@ -11960,14 +11966,13 @@ impl State {
                         MEMORY_PIN_OUTSIDE_THE_PROJECT.to_owned(),
                     ));
                 }
-                Some(MemoryPin {
+                Some(Some(MemoryPin {
                     repo_id: Some(pin.repo_id),
                     commit,
                     paths: pin.paths,
                     box_id,
-                })
+                }))
             }
-            None => None,
         };
         let stamps = memory_fact_keys(&facts.requirement_keys)
             .map_err(StoreError::Constraint)?

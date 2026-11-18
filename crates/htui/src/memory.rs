@@ -30,9 +30,9 @@
 use std::path::PathBuf;
 
 use htui_core::model::{
-    BoxId, MemoryEntry, MemoryEntryId, MemoryFacts, MemoryPatch, MemoryPin, MemoryReconfirm,
-    MemoryRevision, MemoryShowing, MemoryState, MemorySupersede, MemoryUpdate, NewMemoryEntry,
-    NewMemoryPin, ProjectId, Repo, RepoId, memory_subject_key, normalise_pin_path,
+    BoxId, MemoryEntry, MemoryEntryId, MemoryFacts, MemoryPatch, MemoryPin, MemoryPinChange,
+    MemoryReconfirm, MemoryRevision, MemoryShowing, MemoryState, MemorySupersede, MemoryUpdate,
+    NewMemoryEntry, NewMemoryPin, ProjectId, Repo, RepoId, memory_subject_key, normalise_pin_path,
 };
 use htui_core::store::{ReadStore as _, Result, StoreError, WriteStore as _};
 use htui_orch::isolate::git;
@@ -464,7 +464,9 @@ pub async fn serve(backend: &Backend, request: &StoreRequest) -> Result<StoreRep
             let me = backend.this_user().await?;
             let here = backend.box_info().await?.map(|row| row.box_id);
             let facts = MemoryFacts {
-                pin: person_pin(&writer, *project, here, paths).await?,
+                pin: person_pin(&writer, *project, here, paths)
+                    .await?
+                    .map_or(MemoryPinChange::Clear, MemoryPinChange::Set),
                 requirement_keys: keys.clone(),
             };
             match writer
@@ -756,8 +758,9 @@ mod tests {
     use htui_core::fixtures::ids;
     use htui_core::model::{
         CAPTURE_KEY, MemoryBody, MemoryCitation, MemoryEntry, MemoryEntryId, MemoryEvidence,
-        MemoryFacts, MemoryKind, MemoryState, MemorySubject, NewMemoryPin, NewRepo, NewRunMemory,
-        NewRunStep, ProjectId, Repo, RepoBoxPath, RepoId, RunMemoryWrite, StepId, StepRole,
+        MemoryFacts, MemoryKind, MemoryPinChange, MemoryState, MemorySubject, NewMemoryPin,
+        NewRepo, NewRunMemory, NewRunStep, ProjectId, Repo, RepoBoxPath, RepoId, RunMemoryWrite,
+        StepId, StepRole,
     };
     use htui_core::scrub::MinimalScrubber;
     use htui_core::store::{
@@ -924,7 +927,7 @@ mod tests {
         paths: &[&str],
     ) -> MemoryEntry {
         let facts = MemoryFacts {
-            pin: Some(NewMemoryPin {
+            pin: MemoryPinChange::Set(NewMemoryPin {
                 repo_id: repo.id,
                 commit: commit.to_owned(),
                 paths: paths.iter().map(|path| (*path).to_owned()).collect(),

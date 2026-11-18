@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n            SELECT r.id AS \"requirement_id: RequirementId\", r.key, r.version\n              FROM requirement r\n             WHERE r.project_id = $1 AND r.key = ANY($2::text[])\n            ",
+  "query": "\n            SELECT r.id AS \"requirement_id: RequirementId\", r.key, r.version\n              FROM requirement r\n             WHERE r.project_id = $1 AND r.key = ANY($2::text[])\n             ORDER BY r.id\n               FOR SHARE\n            ",
   "describe": {
     "columns": [
       {
@@ -49,5 +49,5 @@
       false
     ]
   },
-  "hash": "234af74790b3740a4d73d88cd2138a220ccae295e389d0d1080a9d443e6051e6"
+  "hash": "655c95de5abad39e19a3cbb72f98d3b6334505dc116c740709514f3a826635fc"
 }

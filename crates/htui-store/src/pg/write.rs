@@ -79,7 +79,7 @@ use htui_core::model::{
     mcp_server_patch_refusal, new_mcp_server_refusal,
 };
 use htui_core::model::{
-    MEMORY_SHOWINGS_MAX, MEMORY_SHOWINGS_SCAN_RUNS, MemoryFacts, MemoryShowing,
+    MEMORY_SHOWINGS_MAX, MEMORY_SHOWINGS_SCAN_RUNS, MemoryFacts, MemoryPinChange, MemoryShowing,
 };
 use htui_core::model::{
     MemoryPin, MemoryReconfirm, RequirementStamp, SuspectReason, TIMESTAMPTZ_DIGITS,
@@ -14825,10 +14825,14 @@ impl WriteStore for PgStore {
     }
 
     /// One transaction (MOD-166 M3 D3): `memory_cas_head`'s three decisions, then a person's
-    /// entry, the pin's shape and repo (`FOR KEY SHARE`, as a capture's), the keys' count and one
-    /// read of the project's requirements that have them, then one statement that replaces the
-    /// pin and the stamps and writes the `facts_set` revision; the author and the box fail its
+    /// entry, a set pin's shape and repo (`FOR KEY SHARE`, as a capture's; a kept or cleared pin
+    /// checks nothing), the keys' count and one read of the project's requirements that have them
+    /// (`FOR SHARE`, in id order), then one statement that replaces the stamps, sets or clears the
+    /// pin unless it is kept, and writes the `facts_set` revision; the author and the box fail its
     /// foreign keys.
+    ///
+    /// Lock order (R1a L1): the pin's repo before the entry, as a project delete's cascade takes
+    /// them (repo, then the entry's `pin_repo_id SET NULL`); read first, judged after the head.
     async fn set_memory_facts(
         &self,
         id: MemoryEntryId,
@@ -14838,6 +14842,16 @@ impl WriteStore for PgStore {
         box_id: Option<BoxId>,
     ) -> Result<MemoryUpdate> {
         let mut tx = self.pool.begin().await.map_err(map_sqlx)?;
+        let pin_project = match &facts.pin {
+            MemoryPinChange::Set(pin) => sqlx::query_scalar!(
+                r#"SELECT project_id AS "project_id: ProjectId" FROM repo WHERE id = $1 FOR KEY SHARE"#,
+                pin.repo_id.as_uuid(),
+            )
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(map_sqlx)?,
+            MemoryPinChange::Keep | MemoryPinChange::Clear => None,
+        };
         let head = match memory_cas_head(&mut tx, id, expected_version, None).await? {
             Ok(head) => head,
             Err((head, ancestor)) => return Ok(MemoryUpdate::Diverged { head, ancestor }),
@@ -14846,31 +14860,25 @@ impl WriteStore for PgStore {
             return Err(StoreError::Constraint(MEMORY_FACTS_PERSON_ONLY.to_owned()));
         }
         let pin = match facts.pin {
-            Some(pin) => {
+            MemoryPinChange::Keep => None,
+            MemoryPinChange::Clear => Some(None),
+            MemoryPinChange::Set(pin) => {
                 let commit = memory_pin_commit(&pin.commit)
                     .filter(|_| memory_pin_is_well_formed(&pin))
                     .ok_or_else(|| StoreError::Constraint(MEMORY_PIN_REFUSED.to_owned()))?
                     .to_owned();
-                let project = sqlx::query_scalar!(
-                    r#"SELECT project_id AS "project_id: ProjectId" FROM repo WHERE id = $1 FOR KEY SHARE"#,
-                    pin.repo_id.as_uuid(),
-                )
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(map_sqlx)?;
-                if project != Some(head.project_id) {
+                if pin_project != Some(head.project_id) {
                     return Err(StoreError::Constraint(
                         MEMORY_PIN_OUTSIDE_THE_PROJECT.to_owned(),
                     ));
                 }
-                Some(MemoryPin {
+                Some(Some(MemoryPin {
                     repo_id: Some(pin.repo_id),
                     commit,
                     paths: pin.paths,
                     box_id,
-                })
+                }))
             }
-            None => None,
         };
         let keys = memory_fact_keys(&facts.requirement_keys).map_err(StoreError::Constraint)?;
         let found = sqlx::query_as!(
@@ -14879,6 +14887,8 @@ impl WriteStore for PgStore {
             SELECT r.id AS "requirement_id: RequirementId", r.key, r.version
               FROM requirement r
              WHERE r.project_id = $1 AND r.key = ANY($2::text[])
+             ORDER BY r.id
+               FOR SHARE
             "#,
             head.project_id.as_uuid(),
             &keys[..],
@@ -14900,7 +14910,7 @@ impl WriteStore for PgStore {
             StoreError::Backend(format!("memory stamps did not serialise: {err}"))
         })?;
         let edit = MemoryEdit {
-            set_pin: Some(pin),
+            set_pin: pin,
             set_stamps: Some(stamps),
             author_id: Some(author_id),
             box_id,

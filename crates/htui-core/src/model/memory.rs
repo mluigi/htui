@@ -142,7 +142,7 @@ pub struct SnapshotMemoryEntry {
     pub subject: String,
     /// The body, rendered verbatim (LF-normalised).
     pub body: String,
-    /// Who wrote it; `trust` derives from it.
+    /// Who wrote it; `trust` derives from it unless `trusted`.
     pub source: MemorySource,
     /// MOD-166 M3 D1: a person marked the entry trusted ([`MemoryFreshness::trusted`]) when the
     /// run froze it, so `trust` renders `person-trusted`. Left out of the JSON when `false`, so an
@@ -571,14 +571,29 @@ pub struct MemoryReconfirm {
     pub box_id: Option<BoxId>,
 }
 
+/// What [`WriteStore::set_memory_facts`](crate::store::WriteStore::set_memory_facts) does to
+/// the entry's pin (MOD-166 M3 D3, review R1a F1).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum MemoryPinChange {
+    /// The pin stays exactly as stored: its repo, commit, paths and box. Nothing about it is
+    /// checked, so a person who edits only the keys never moves their pin (no "false fresh" pin).
+    #[default]
+    Keep,
+    /// The pin is cleared.
+    Clear,
+    /// The pin is replaced; the store checks its shape and repo and stamps its box from the
+    /// call's `box_id`.
+    Set(NewMemoryPin),
+}
+
 /// Arguments of
 /// [`WriteStore::set_memory_facts`](crate::store::WriteStore::set_memory_facts) (MOD-166 M3
-/// D3): a person's pin and requirement keys for their entry. Both **replace** what the entry
-/// holds: `pin: None` clears the pin, an empty `requirement_keys` clears the stamps.
+/// D3): a person's pin and requirement keys for their entry. The keys **replace** what the entry
+/// holds (an empty `requirement_keys` clears the stamps); the pin moves as `pin` says.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MemoryFacts {
-    /// The pin; the store stamps its box from the call's `box_id`.
-    pub pin: Option<NewMemoryPin>,
+    /// What happens to the pin: kept, cleared, or replaced.
+    pub pin: MemoryPinChange,
     /// The requirement keys (`R-<AREA>-<N>`) of the entry's project the entry rests on; the
     /// store trims them, drops repeats in order, and stamps each at the requirement's current
     /// id, key and version.
