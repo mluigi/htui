@@ -1,10 +1,15 @@
 //! MOD-11 T7: `search_concepts` through `McpHost::client` (blueprint §10, §2.10, §2.11; plan
 //! I-1, I-7, R-STO-8).
 //!
+//! MOD-112 M4 T2: the search reaches the session's workspace (M4 plan D1-D4, D6-D12;
+//! `R-MCP-1`, `R-ID-6`): the reach's projects and workspaces, `project` narrowing within it,
+//! keys qualified by the reach, note and transcript hits with their author, every leaf scrubbed,
+//! and the workspaces whose collection failed named.
+//!
 //! The concept index is a [`ConceptSearch`] double that records every query it is asked and
 //! answers what the case scripted. The host is `McpHost<Backend>` over a `MemStore::demo()`
-//! (blueprint B-1): the tool never touches the store, but a session needs a writable backend to
-//! open. The scope is built here, never from tool arguments (I-1).
+//! (blueprint B-1): workspace `Platform` holds `htui` and `agy`, `Graphics` holds
+//! `vulkan-tutorials`. The scope is built here, never from tool arguments (I-1).
 
 use std::future::Future;
 use std::pin::Pin;
@@ -12,11 +17,17 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use htui_core::fixtures::ids;
-use htui_core::model::{ItemId, ProjectId, RunId, Status, StepId, Transport};
+use htui_core::model::{
+    EventKind, EventRole, ItemId, ProjectId, RunId, Status, StepId, Transport, WorkspaceId,
+    WorkspaceProject,
+};
 use htui_core::prompt::render::HostnameLine;
-use htui_core::store::{MemStore, StepFence};
+use htui_core::scrub::MinimalScrubber;
+use htui_core::store::{MemStore, StepFence, WriteStore};
 use htui_mcp::protocol::CallResult;
-use htui_mcp::search::{ConceptHit, ConceptQuery, ConceptSearch, ConceptType, OwnerKind};
+use htui_mcp::search::{
+    ConceptAbout, ConceptAnswer, ConceptHit, ConceptQuery, ConceptSearch, ConceptType, OwnerKind,
+};
 use htui_mcp::{ENV_TOKEN, McpClient, McpHost};
 use htui_orch::tools::{ToolHost, ToolLease, ToolScope};
 use htui_store::Backend;
@@ -32,13 +43,13 @@ struct Recording {
     /// Every query asked, in order.
     queries: Mutex<Vec<ConceptQuery>>,
     /// What every search answers.
-    answer: Result<Vec<ConceptHit>, String>,
+    answer: Result<ConceptAnswer, String>,
     /// MOD-160 D5: whether a session opened now is offered the tool.
     offered: AtomicBool,
 }
 
 impl Recording {
-    fn answering(answer: Result<Vec<ConceptHit>, String>) -> Arc<Self> {
+    fn answering(answer: Result<ConceptAnswer, String>) -> Arc<Self> {
         Arc::new(Self {
             queries: Mutex::new(Vec::new()),
             answer,
@@ -46,12 +57,20 @@ impl Recording {
         })
     }
 
+    /// Answers `hits`, every workspace read.
+    fn hits(hits: Vec<ConceptHit>) -> Arc<Self> {
+        Self::answering(Ok(ConceptAnswer {
+            hits,
+            unavailable: Vec::new(),
+        }))
+    }
+
     fn set_offered(&self, offered: bool) {
         self.offered.store(offered, Ordering::SeqCst);
     }
 
     fn empty() -> Arc<Self> {
-        Self::answering(Ok(Vec::new()))
+        Self::hits(Vec::new())
     }
 
     fn queries(&self) -> Vec<ConceptQuery> {
@@ -66,7 +85,7 @@ impl ConceptSearch for Recording {
     fn search(
         &self,
         query: ConceptQuery,
-    ) -> Pin<Box<dyn Future<Output = Result<Vec<ConceptHit>, String>> + Send + '_>> {
+    ) -> Pin<Box<dyn Future<Output = Result<ConceptAnswer, String>> + Send + '_>> {
         self.queries
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -80,13 +99,14 @@ impl ConceptSearch for Recording {
     }
 }
 
-/// A phase step's scope in `project`: an item, a kind, a lease.
-fn phase_scope(project: ProjectId) -> ToolScope {
+/// A phase step's scope in `project`, its run's recorded workspace `workspace`: an item, a kind,
+/// a lease. The run and the step need not exist for a search.
+fn step_scope(project: ProjectId, workspace: Option<WorkspaceId>) -> ToolScope {
     ToolScope {
         run_id: RunId::new(),
         step_id: StepId::new(),
         project_id: project,
-        workspace_id: None,
+        workspace_id: workspace,
         item_id: Some(ItemId::new()),
         box_id: ids::BOX,
         user: ids::USER,
@@ -101,23 +121,39 @@ fn phase_scope(project: ProjectId) -> ToolScope {
     }
 }
 
-/// A fresh chat's scope (OQ-8): no item, no kind, no lease.
+/// An `htui` step whose run recorded workspace `Platform`.
+fn htui_step() -> ToolScope {
+    step_scope(ids::PROJECT_HTUI, Some(ids::WORKSPACE_PLATFORM))
+}
+
+/// An `agy` step whose run recorded workspace `Platform`.
+fn agy_step() -> ToolScope {
+    step_scope(ids::PROJECT_AGY, Some(ids::WORKSPACE_PLATFORM))
+}
+
+/// A fresh chat's scope (OQ-8): no item, no kind, no lease, no workspace.
 fn fresh_chat_scope() -> ToolScope {
     ToolScope {
+        workspace_id: None,
         item_id: None,
         output_kind: None,
         fence: StepFence::Unleased,
-        ..phase_scope(ids::PROJECT_HTUI)
+        ..htui_step()
+    }
+}
+
+/// A host over `store`, with `search` attached when given.
+fn host_on(store: &MemStore, search: Option<Arc<Recording>>) -> McpHost<Backend> {
+    let host = McpHost::new(Backend::memory(store.clone())).expect("a host");
+    match search {
+        Some(search) => host.with_search(search),
+        None => host,
     }
 }
 
 /// A host over the demo store, with `search` attached when given.
 fn host(search: Option<Arc<Recording>>) -> McpHost<Backend> {
-    let host = McpHost::new(Backend::memory(MemStore::demo())).expect("a host");
-    match search {
-        Some(search) => host.with_search(search),
-        None => host,
-    }
+    host_on(&MemStore::demo(), search)
 }
 
 /// A live session on `scope` and its initialised client. The host and the lease must outlive the
@@ -143,16 +179,43 @@ fn refused(result: &CallResult) -> &str {
     &result.text
 }
 
-fn requirement_hit() -> ConceptHit {
+/// `search_concepts`' answer to `args`.
+async fn search(client: &mut McpClient, args: Value) -> CallResult {
+    client.call("search_concepts", args).await.expect("a call")
+}
+
+/// A hit of `point_type`, owned as `owner_kind`, in `project`, keyed `key`; no optional field.
+fn hit(
+    point_type: ConceptType,
+    owner_kind: OwnerKind,
+    project: ProjectId,
+    key: &str,
+) -> ConceptHit {
     ConceptHit {
-        point_type: ConceptType::Requirement,
-        owner_kind: OwnerKind::Requirement,
-        key: "R-STO-8".to_owned(),
+        point_type,
+        owner_kind,
+        key: key.to_owned(),
         document_kind: None,
         resolution: None,
+        state: None,
+        score: 1.0,
+        snippet: format!("{key} snippet"),
+        project_id: project,
+        about: None,
+    }
+}
+
+fn requirement_hit() -> ConceptHit {
+    ConceptHit {
         state: Some("active".to_owned()),
         score: 0.5,
         snippet: "A search is always scoped.".to_owned(),
+        ..hit(
+            ConceptType::Requirement,
+            OwnerKind::Requirement,
+            ids::PROJECT_HTUI,
+            "R-STO-8",
+        )
     }
 }
 
@@ -160,65 +223,69 @@ fn requirement_hit() -> ConceptHit {
 // Cases
 // ---------------------------------------------------------------------------------------------
 
+/// D1: the projects are the reach's (home first, then the workspace's scope row and members),
+/// the collections its workspaces'; neither comes from the arguments (I-1).
 #[tokio::test]
-async fn search_is_scoped_to_the_scopes_project() {
+async fn a_search_reaches_the_sessions_workspace() {
     let index = Recording::empty();
     let host = host(Some(Arc::clone(&index)));
-    let project = ProjectId::new();
-    let (_lease, mut client) = open(&host, phase_scope(project)).await;
+    let (_lease, mut client) = open(&host, agy_step()).await;
 
-    let answer = ok(&client
-        .call("search_concepts", json!({"query": "scoped search"}))
-        .await
-        .expect("a call"));
+    let answer = ok(&search(&mut client, json!({"query": "scoped search"})).await);
     assert_eq!(answer, json!({"hits": []}));
 
-    let narrowed = ok(&client
-        .call(
-            "search_concepts",
-            json!({
-                "query": "decisions",
-                "types": ["item", "document"],
-                "statuses": ["closed"],
-                "limit": 3
-            }),
-        )
-        .await
-        .expect("a call"));
+    let narrowed = ok(&search(
+        &mut client,
+        json!({
+            "query": "decisions",
+            "types": ["item", "document"],
+            "statuses": ["closed"],
+            "limit": 3
+        }),
+    )
+    .await);
     assert_eq!(narrowed, json!({"hits": []}));
 
+    let reach = vec![
+        ids::PROJECT_AGY,
+        ids::PROJECT_SCOPE_PLATFORM,
+        ids::PROJECT_HTUI,
+    ];
     assert_eq!(
         index.queries(),
         [
             ConceptQuery {
                 text: "scoped search".to_owned(),
-                project,
+                projects: reach.clone(),
+                workspaces: vec![ids::WORKSPACE_PLATFORM],
                 types: Vec::new(),
                 statuses: Vec::new(),
                 limit: 10,
             },
             ConceptQuery {
                 text: "decisions".to_owned(),
-                project,
+                projects: reach,
+                workspaces: vec![ids::WORKSPACE_PLATFORM],
                 types: vec![ConceptType::Item, ConceptType::Document],
                 statuses: vec![Status::Closed],
                 limit: 3,
             },
         ],
-        "the project is the scope's, the limit defaults to ten"
+        "the reach is the scope's, the limit defaults to ten"
     );
 
-    // I-1: the project never comes from the arguments.
-    for naming in [
-        json!({"query": "x", "project": ids::PROJECT_HTUI}),
-        json!({"query": "x", "projects": [ids::PROJECT_HTUI]}),
+    // I-1: the projects and the run never come from the arguments.
+    for (naming, field) in [
+        (
+            json!({"query": "x", "projects": [ids::PROJECT_HTUI]}),
+            "projects",
+        ),
+        (json!({"query": "x", "run_id": RunId::new()}), "run_id"),
+        (json!({"query": "x", "workspace": "platform"}), "workspace"),
     ] {
-        let answer = client
-            .call("search_concepts", naming)
-            .await
-            .expect("a call");
+        let answer = search(&mut client, naming).await;
         assert!(
-            refused(&answer).starts_with("invalid arguments: unknown field `project"),
+            refused(&answer).starts_with(&format!("invalid arguments: unknown field `{field}`")),
             "{}",
             answer.text
         );
@@ -226,26 +293,339 @@ async fn search_is_scoped_to_the_scopes_project() {
     assert_eq!(index.queries().len(), 2, "a refused call never searches");
 }
 
+/// D1: a run with no recorded workspace searches every workspace of its project; with one, only
+/// it.
+#[tokio::test]
+async fn a_run_with_no_workspace_searches_every_workspace_of_its_project() {
+    let store = MemStore::demo();
+    store
+        .upsert_workspace_project(&WorkspaceProject {
+            workspace_id: ids::WORKSPACE_GRAPHICS,
+            project_id: ids::PROJECT_HTUI,
+            position: 9,
+        })
+        .await
+        .expect("htui joins Graphics");
+    let index = Recording::empty();
+    let host = host_on(&store, Some(Arc::clone(&index)));
+
+    let (_every, mut every) = open(&host, step_scope(ids::PROJECT_HTUI, None)).await;
+    ok(&search(&mut every, json!({"query": "x"})).await);
+    let (_one, mut one) = open(&host, htui_step()).await;
+    ok(&search(&mut one, json!({"query": "x"})).await);
+
+    let queries = index.queries();
+    let mut workspaces = queries[0].workspaces.clone();
+    workspaces.sort_unstable();
+    let mut both = vec![ids::WORKSPACE_PLATFORM, ids::WORKSPACE_GRAPHICS];
+    both.sort_unstable();
+    assert_eq!(workspaces, both);
+    assert_eq!(queries[0].projects[0], ids::PROJECT_HTUI, "home first");
+    for project in [
+        ids::PROJECT_VULKAN,
+        ids::PROJECT_SCOPE_GRAPHICS,
+        ids::PROJECT_AGY,
+        ids::PROJECT_SCOPE_PLATFORM,
+    ] {
+        assert!(
+            queries[0].projects.contains(&project),
+            "{:?}",
+            queries[0].projects
+        );
+    }
+
+    assert_eq!(queries[1].workspaces, [ids::WORKSPACE_PLATFORM]);
+    assert_eq!(
+        queries[1].projects,
+        [
+            ids::PROJECT_HTUI,
+            ids::PROJECT_SCOPE_PLATFORM,
+            ids::PROJECT_AGY
+        ]
+    );
+}
+
+/// D3: `project` narrows the projects to one slug of the reach and keeps its workspaces; a slug
+/// outside it is refused, and the refused call never searches.
+#[tokio::test]
+async fn project_narrows_within_the_reach_and_refuses_outside() {
+    let index = Recording::empty();
+    let host = host(Some(Arc::clone(&index)));
+    let (_lease, mut client) = open(&host, agy_step()).await;
+
+    ok(&search(&mut client, json!({"query": "x", "project": "htui"})).await);
+    ok(&search(&mut client, json!({"query": "x", "project": "@platform"})).await);
+    let queries = index.queries();
+    assert_eq!(queries[0].projects, [ids::PROJECT_HTUI]);
+    assert_eq!(queries[0].workspaces, [ids::WORKSPACE_PLATFORM]);
+    assert_eq!(queries[1].projects, [ids::PROJECT_SCOPE_PLATFORM]);
+    assert_eq!(queries[1].workspaces, [ids::WORKSPACE_PLATFORM]);
+
+    let answer = search(
+        &mut client,
+        json!({"query": "x", "project": "vulkan-tutorials"}),
+    )
+    .await;
+    assert_eq!(
+        refused(&answer),
+        "out of scope: project vulkan-tutorials is not in this workspace"
+    );
+    assert_eq!(index.queries().len(), 2, "a refused call never searches");
+}
+
+/// D7: a hit carries its project's slug and a key qualified by the reach (bare at home); an owner
+/// document keeps its slug as its key, and a hit outside the reach is dropped.
+#[tokio::test]
+async fn hits_carry_their_project_and_a_canonical_key() {
+    let index = Recording::hits(vec![
+        hit(
+            ConceptType::Item,
+            OwnerKind::Item,
+            ids::PROJECT_HTUI,
+            "FEAT-1",
+        ),
+        hit(
+            ConceptType::Item,
+            OwnerKind::Item,
+            ids::PROJECT_AGY,
+            "FEAT-2",
+        ),
+        ConceptHit {
+            document_kind: Some("goals".to_owned()),
+            ..hit(
+                ConceptType::Document,
+                OwnerKind::Project,
+                ids::PROJECT_AGY,
+                "agy",
+            )
+        },
+        ConceptHit {
+            document_kind: Some("goals".to_owned()),
+            ..hit(
+                ConceptType::Document,
+                OwnerKind::Project,
+                ids::PROJECT_HTUI,
+                "htui",
+            )
+        },
+        hit(
+            ConceptType::Item,
+            OwnerKind::Item,
+            ids::PROJECT_VULKAN,
+            "FEAT-1",
+        ),
+    ]);
+    let host = host(Some(index));
+    let (_lease, mut client) = open(&host, agy_step()).await;
+
+    let answer = ok(&search(&mut client, json!({"query": "x"})).await);
+    assert_eq!(
+        answer,
+        json!({"hits": [
+            {
+                "point_type": "item",
+                "owner_kind": "item",
+                "key": "htui:FEAT-1",
+                "project": "htui",
+                "score": 1.0,
+                "snippet": "FEAT-1 snippet"
+            },
+            {
+                "point_type": "item",
+                "owner_kind": "item",
+                "key": "FEAT-2",
+                "project": "agy",
+                "score": 1.0,
+                "snippet": "FEAT-2 snippet"
+            },
+            {
+                "point_type": "document",
+                "owner_kind": "project",
+                "key": "agy",
+                "project": "agy",
+                "document_kind": "goals",
+                "score": 1.0,
+                "snippet": "agy snippet"
+            },
+            {
+                "point_type": "document",
+                "owner_kind": "project",
+                "key": "htui",
+                "project": "htui",
+                "document_kind": "goals",
+                "score": 1.0,
+                "snippet": "htui snippet"
+            }
+        ]})
+    );
+}
+
+/// D7, `R-ID-6`: a note hit says who wrote it, a transcript hit which event of which step it is
+/// and who wrote that; all of them are owned by their item.
+#[tokio::test]
+async fn note_and_transcript_hits_mark_their_author() {
+    let (run, step, by_step) = (RunId::new(), StepId::new(), StepId::new());
+    let note = |by_step| ConceptHit {
+        about: Some(ConceptAbout::Note { by_step }),
+        ..hit(
+            ConceptType::Note,
+            OwnerKind::Item,
+            ids::PROJECT_HTUI,
+            "FEAT-1",
+        )
+    };
+    let event = |seq, kind, role| ConceptHit {
+        about: Some(ConceptAbout::Transcript {
+            run,
+            step,
+            phase: "implement".to_owned(),
+            seq,
+            kind,
+            role,
+        }),
+        ..hit(
+            ConceptType::Transcript,
+            OwnerKind::Item,
+            ids::PROJECT_HTUI,
+            "FEAT-1",
+        )
+    };
+    let index = Recording::hits(vec![
+        note(None),
+        note(Some(by_step)),
+        event(3, EventKind::AssistantText, EventRole::Agent),
+        event(0, EventKind::Prompt, EventRole::Htui),
+    ]);
+    let host = host(Some(index));
+    let (_lease, mut client) = open(&host, htui_step()).await;
+
+    let answer = ok(&search(&mut client, json!({"query": "x"})).await);
+    let transcript = |seq: i32, kind: &str, role: &str| {
+        json!({
+            "point_type": "transcript",
+            "owner_kind": "item",
+            "key": "FEAT-1",
+            "project": "htui",
+            "run_id": run,
+            "step_id": step,
+            "phase": "implement",
+            "seq": seq,
+            "event_kind": kind,
+            "role": role,
+            "score": 1.0,
+            "snippet": "FEAT-1 snippet"
+        })
+    };
+    let note = |by: &str| {
+        json!({
+            "point_type": "note",
+            "owner_kind": "item",
+            "key": "FEAT-1",
+            "project": "htui",
+            "author": {"by": by},
+            "score": 1.0,
+            "snippet": "FEAT-1 snippet"
+        })
+    };
+    assert_eq!(
+        answer,
+        json!({"hits": [
+            note("person"),
+            note("agent"),
+            transcript(3, "assistant_text", "agent"),
+            transcript(0, "prompt", "htui"),
+        ]})
+    );
+}
+
+/// D9: every leaf is scrubbed, failing closed: a known secret is masked, a leaf a credential rule
+/// still matches is withheld by rule, and the other hits stand.
+#[tokio::test]
+async fn every_snippet_is_scrubbed_failing_closed() {
+    const SECRET: &str = "hunter2-secret";
+    let credential = format!("sk-ant-api03-{}", "Q7".repeat(20));
+    let snippet = |snippet: String, key: &str| ConceptHit {
+        snippet,
+        ..hit(ConceptType::Item, OwnerKind::Item, ids::PROJECT_HTUI, key)
+    };
+    let index = Recording::hits(vec![
+        snippet(format!("the password is {SECRET}"), "FEAT-1"),
+        snippet(format!("export KEY={credential}"), "FEAT-2"),
+        snippet("plain words".to_owned(), "FEAT-3"),
+    ]);
+    let host = host(Some(index)).with_scrubber(Arc::new(MinimalScrubber::new([SECRET.to_owned()])));
+    let (_lease, mut client) = open(&host, htui_step()).await;
+
+    let answer = ok(&search(&mut client, json!({"query": "x"})).await);
+    let snippets: Vec<&str> = answer["hits"]
+        .as_array()
+        .expect("hits")
+        .iter()
+        .map(|hit| hit["snippet"].as_str().expect("a snippet"))
+        .collect();
+    assert_eq!(
+        snippets,
+        [
+            "the password is [REDACTED]",
+            "[withheld: it matched credential rule anthropic_api_key]",
+            "plain words",
+        ]
+    );
+    assert!(!answer.to_string().contains(SECRET), "{answer}");
+    assert!(!answer.to_string().contains(&credential), "{answer}");
+}
+
+/// D10: a workspace whose collection failed while another answered is named by its scope row's
+/// slug (by its id when the reach has no slug for it); none failed omits the key.
+#[tokio::test]
+async fn a_workspace_whose_index_failed_is_named() {
+    let index = Recording::answering(Ok(ConceptAnswer {
+        hits: vec![hit(
+            ConceptType::Item,
+            OwnerKind::Item,
+            ids::PROJECT_VULKAN,
+            "FEAT-1",
+        )],
+        unavailable: vec![ids::WORKSPACE_GRAPHICS, ids::WORKSPACE_PLATFORM],
+    }));
+    let graphics = host(Some(index));
+    let (_lease, mut client) = open(
+        &graphics,
+        step_scope(ids::PROJECT_VULKAN, Some(ids::WORKSPACE_GRAPHICS)),
+    )
+    .await;
+    let answer = ok(&search(&mut client, json!({"query": "x"})).await);
+    assert_eq!(
+        answer["unavailable"],
+        json!(["@graphics", ids::WORKSPACE_PLATFORM.to_string()])
+    );
+    assert_eq!(answer["hits"][0]["key"], "FEAT-1");
+
+    let every = host(Some(Recording::empty()));
+    let (_lease, mut client) = open(&every, htui_step()).await;
+    let answer = ok(&search(&mut client, json!({"query": "x"})).await);
+    assert_eq!(answer, json!({"hits": []}), "no unavailable key");
+}
+
 #[tokio::test]
 async fn requirement_hits_carry_owner_kind_requirement() {
     let document = ConceptHit {
-        point_type: ConceptType::Document,
-        owner_kind: OwnerKind::Item,
-        key: "HTUI-12".to_owned(),
         document_kind: Some("plan".to_owned()),
         resolution: Some("done".to_owned()),
-        state: None,
         score: 2.0,
         snippet: "The plan.".to_owned(),
+        ..hit(
+            ConceptType::Document,
+            OwnerKind::Item,
+            ids::PROJECT_HTUI,
+            "HTUI-12",
+        )
     };
-    let index = Recording::answering(Ok(vec![document, requirement_hit()]));
+    let index = Recording::hits(vec![document, requirement_hit()]);
     let host = host(Some(index));
-    let (_lease, mut client) = open(&host, phase_scope(ids::PROJECT_HTUI)).await;
+    let (_lease, mut client) = open(&host, htui_step()).await;
 
-    let answer = ok(&client
-        .call("search_concepts", json!({"query": "scoped"}))
-        .await
-        .expect("a call"));
+    let answer = ok(&search(&mut client, json!({"query": "scoped"})).await);
     assert_eq!(
         answer,
         json!({"hits": [
@@ -253,6 +633,7 @@ async fn requirement_hits_carry_owner_kind_requirement() {
                 "point_type": "document",
                 "owner_kind": "item",
                 "key": "HTUI-12",
+                "project": "htui",
                 "document_kind": "plan",
                 "resolution": "done",
                 "score": 2.0,
@@ -262,6 +643,7 @@ async fn requirement_hits_carry_owner_kind_requirement() {
                 "point_type": "requirement",
                 "owner_kind": "requirement",
                 "key": "R-STO-8",
+                "project": "htui",
                 "state": "active",
                 "score": 0.5,
                 "snippet": "A search is always scoped."
@@ -274,29 +656,28 @@ async fn requirement_hits_carry_owner_kind_requirement() {
 #[tokio::test]
 async fn a_project_document_hit_carries_owner_kind_project() {
     let goals = ConceptHit {
-        point_type: ConceptType::Document,
-        owner_kind: OwnerKind::Project,
-        key: "htui".to_owned(),
         document_kind: Some("goals".to_owned()),
-        resolution: None,
-        state: None,
         score: 1.5,
         snippet: "htui Goals (goals)".to_owned(),
+        ..hit(
+            ConceptType::Document,
+            OwnerKind::Project,
+            ids::PROJECT_HTUI,
+            "htui",
+        )
     };
-    let index = Recording::answering(Ok(vec![goals]));
+    let index = Recording::hits(vec![goals]);
     let host = host(Some(index));
-    let (_lease, mut client) = open(&host, phase_scope(ids::PROJECT_HTUI)).await;
+    let (_lease, mut client) = open(&host, htui_step()).await;
 
-    let answer = ok(&client
-        .call("search_concepts", json!({"query": "goals"}))
-        .await
-        .expect("a call"));
+    let answer = ok(&search(&mut client, json!({"query": "goals"})).await);
     assert_eq!(
         answer,
         json!({"hits": [{
             "point_type": "document",
             "owner_kind": "project",
             "key": "htui",
+            "project": "htui",
             "document_kind": "goals",
             "score": 1.5,
             "snippet": "htui Goals (goals)"
@@ -309,12 +690,9 @@ async fn an_unavailable_index_is_is_error_with_its_cause() {
     let cause = "Qdrant is unreachable at http://qdrant:6334";
     let index = Recording::answering(Err(cause.to_owned()));
     let host = host(Some(Arc::clone(&index)));
-    let (_lease, mut client) = open(&host, phase_scope(ids::PROJECT_HTUI)).await;
+    let (_lease, mut client) = open(&host, htui_step()).await;
 
-    let answer = client
-        .call("search_concepts", json!({"query": "anything"}))
-        .await
-        .expect("a call");
+    let answer = search(&mut client, json!({"query": "anything"})).await;
     assert_eq!(
         refused(&answer),
         format!("knowledge search unavailable: {cause}")
@@ -329,7 +707,7 @@ async fn a_search_not_offered_at_open_is_not_advertised_and_a_call_is_unknown() 
     let index = Recording::empty();
     index.set_offered(false);
     let host = host(Some(Arc::clone(&index)));
-    for scope in [phase_scope(ids::PROJECT_HTUI), fresh_chat_scope()] {
+    for scope in [htui_step(), fresh_chat_scope()] {
         let (lease, mut client) = open(&host, scope).await;
         assert!(
             !lease.tools.iter().any(|name| name == "search_concepts"),
@@ -361,19 +739,16 @@ async fn the_offer_is_read_per_session() {
     let index = Recording::empty();
     index.set_offered(false);
     let host = host(Some(Arc::clone(&index)));
-    let (_before, mut unoffered) = open(&host, phase_scope(ids::PROJECT_HTUI)).await;
+    let (_before, mut unoffered) = open(&host, htui_step()).await;
 
     index.set_offered(true);
-    let (_after, mut offered) = open(&host, phase_scope(ids::PROJECT_HTUI)).await;
+    let (_after, mut offered) = open(&host, htui_step()).await;
     let names = offered.tool_names().await.expect("tools/list");
     assert!(
         names.iter().any(|name| name == "search_concepts"),
         "{names:?}"
     );
-    ok(&offered
-        .call("search_concepts", json!({"query": "anything"}))
-        .await
-        .expect("a call"));
+    ok(&search(&mut offered, json!({"query": "anything"})).await);
 
     let names = unoffered.tool_names().await.expect("tools/list");
     assert!(
@@ -394,24 +769,20 @@ async fn the_offer_is_read_per_session() {
 async fn unknown_types_are_refused() {
     let index = Recording::empty();
     let host = host(Some(Arc::clone(&index)));
-    let (_lease, mut client) = open(&host, phase_scope(ids::PROJECT_HTUI)).await;
+    let (_lease, mut client) = open(&host, htui_step()).await;
 
-    let answer = client
-        .call(
-            "search_concepts",
-            json!({"query": "anything", "types": ["item", "note"]}),
-        )
-        .await
-        .expect("a call");
-    assert_eq!(refused(&answer), "invalid arguments: unknown type note");
+    let answer = search(
+        &mut client,
+        json!({"query": "anything", "types": ["item", "code"]}),
+    )
+    .await;
+    assert_eq!(refused(&answer), "invalid arguments: unknown type code");
 
-    let answer = client
-        .call(
-            "search_concepts",
-            json!({"query": "anything", "statuses": ["shipped"]}),
-        )
-        .await
-        .expect("a call");
+    let answer = search(
+        &mut client,
+        json!({"query": "anything", "statuses": ["shipped"]}),
+    )
+    .await;
     assert!(
         refused(&answer).starts_with("invalid arguments: unknown variant `shipped`"),
         "{}",
@@ -419,13 +790,14 @@ async fn unknown_types_are_refused() {
     );
     assert!(index.queries().is_empty(), "a refused call never searches");
 
-    ok(&client
-        .call(
-            "search_concepts",
-            json!({"query": "anything", "types": ["item", "document", "requirement"]}),
-        )
-        .await
-        .expect("a call"));
+    ok(&search(
+        &mut client,
+        json!({
+            "query": "anything",
+            "types": ["item", "document", "requirement", "note", "transcript"]
+        }),
+    )
+    .await);
     assert_eq!(
         index.queries()[0].types,
         ConceptType::ALL,
@@ -437,13 +809,10 @@ async fn unknown_types_are_refused() {
 async fn a_limit_above_twenty_is_refused() {
     let index = Recording::empty();
     let host = host(Some(Arc::clone(&index)));
-    let (_lease, mut client) = open(&host, phase_scope(ids::PROJECT_HTUI)).await;
+    let (_lease, mut client) = open(&host, htui_step()).await;
 
     for limit in [21, 0] {
-        let answer = client
-            .call("search_concepts", json!({"query": "x", "limit": limit}))
-            .await
-            .expect("a call");
+        let answer = search(&mut client, json!({"query": "x", "limit": limit})).await;
         assert_eq!(
             refused(&answer),
             format!("invalid arguments: limit {limit} is outside 1..=20")
@@ -452,10 +821,7 @@ async fn a_limit_above_twenty_is_refused() {
     assert!(index.queries().is_empty(), "a refused call never searches");
 
     for limit in [1, 20] {
-        ok(&client
-            .call("search_concepts", json!({"query": "x", "limit": limit}))
-            .await
-            .expect("a call"));
+        ok(&search(&mut client, json!({"query": "x", "limit": limit})).await);
     }
     let limits: Vec<u64> = index.queries().iter().map(|q| q.limit).collect();
     assert_eq!(limits, [1, 20]);
@@ -464,17 +830,14 @@ async fn a_limit_above_twenty_is_refused() {
 #[tokio::test]
 async fn search_concepts_is_not_advertised_without_a_search_handle() {
     let host = host(None);
-    for scope in [phase_scope(ids::PROJECT_HTUI), fresh_chat_scope()] {
+    for scope in [htui_step(), fresh_chat_scope()] {
         let (_lease, mut client) = open(&host, scope).await;
         let names = client.tool_names().await.expect("tools/list");
         assert!(
             !names.iter().any(|name| name == "search_concepts"),
             "{names:?}"
         );
-        let answer = client
-            .call("search_concepts", json!({"query": "anything"}))
-            .await
-            .expect("a call");
+        let answer = search(&mut client, json!({"query": "anything"})).await;
         assert_eq!(refused(&answer), "unknown tool: search_concepts");
     }
 }
@@ -484,7 +847,7 @@ async fn search_concepts_is_not_advertised_without_a_search_handle() {
 #[tokio::test]
 async fn item_status_offers_exactly_the_three_statuses() {
     let host = host(Some(Recording::empty()));
-    let (_lease, mut client) = open(&host, phase_scope(ids::PROJECT_HTUI)).await;
+    let (_lease, mut client) = open(&host, htui_step()).await;
 
     let listed = client
         .request("tools/list", json!({}))
@@ -518,13 +881,11 @@ async fn item_status_offers_exactly_the_three_statuses() {
         three
     );
 
-    let answer = client
-        .call(
-            "search_concepts",
-            json!({"query": "anything", "statuses": ["done"]}),
-        )
-        .await
-        .expect("a call");
+    let answer = search(
+        &mut client,
+        json!({"query": "anything", "statuses": ["done"]}),
+    )
+    .await;
     assert!(
         refused(&answer).starts_with("invalid arguments: unknown variant `done`"),
         "{}",

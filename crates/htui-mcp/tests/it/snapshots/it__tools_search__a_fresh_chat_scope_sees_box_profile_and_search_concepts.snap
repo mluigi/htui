@@ -1,5 +1,5 @@
 ---
-source: crates/htui-mcp/tests/tools_search.rs
+source: crates/htui-mcp/tests/it/tools_search.rs
 expression: "serde_json::to_string_pretty(&listed[\"result\"][\"tools\"]).expect(\"serialises\")"
 ---
 [
@@ -14,7 +14,7 @@ expression: "serde_json::to_string_pretty(&listed[\"result\"][\"tools\"]).expect
   },
   {
     "name": "search_concepts",
-    "description": "Searches this project's items, documents and requirements by meaning.",
+    "description": "Searches this session's workspace (its projects and the workspace's own items) by meaning: items, documents, requirements, notes and run transcripts; `project` narrows to one project.",
     "inputSchema": {
       "type": "object",
       "additionalProperties": false,
@@ -33,7 +33,9 @@ expression: "serde_json::to_string_pretty(&listed[\"result\"][\"tools\"]).expect
             "enum": [
               "item",
               "document",
-              "requirement"
+              "requirement",
+              "note",
+              "transcript"
             ]
           },
           "description": "Point types to keep; every type when omitted.",
@@ -52,7 +54,15 @@ expression: "serde_json::to_string_pretty(&listed[\"result\"][\"tools\"]).expect
               "closed"
             ]
           },
-          "description": "Item statuses to keep; every status when omitted; any status leaves requirements out.",
+          "description": "Item statuses to keep; every status when omitted; any status keeps only items and their documents.",
+          "default": null
+        },
+        "project": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "One project of this workspace by slug: `api`, or `@shop` for workspace `shop`'s own items.",
           "default": null
         },
         "limit": {
