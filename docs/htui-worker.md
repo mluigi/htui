@@ -176,8 +176,9 @@ Under a running step:
 Under a queued run:
 
 - **`◌ queued · 20 s`**, `worker on <host> seen 20 s ago`: the box's executor (`worker`, or `tui`
-  when a TUI on that box executes) checked in within the no-worker window, so it claims the run at
-  its next poll.
+  when a TUI on that box executes) checked in within the no-worker window, so something is there
+  to pick the run up when it is admitted: its slots, budget, tags and workspace stops still apply,
+  so a live executor can still leave it queued.
 - **`⊗ no worker · 6 min`**, `worker on <host> not seen`: it has not checked in within the window,
   or **`⊗ no worker`**, `never seen`: it never has. Start the worker on that box (or a TUI, for a
   `tui` box), or send the run elsewhere. ``unknown `<value>` on <host>``: the box's executor is a
@@ -194,8 +195,11 @@ time to live; 10 to 86 400 s) and **no worker after** (default 150 s, two missed
 
 **The ages** are the database's clock, as of the pane's last read: every 4 seconds while the item
 has a live run, and on every notification (see [The TUI on a worker box](#the-tui-on-a-worker-box)).
-They do not move between reads, and no machine's own clock enters them, the walking box's
-included. `crates/htui/tests/it/liveness_pg.rs` pins the labels against a real Postgres.
+They do not move between reads. Most stamps they measure from are the database's own, so the
+walking box's clock does not enter them, with one exception: **`⧗ overdue`** and
+**`◎ quiet · no event in …`** measure from the step's start (`run_step.started_at`), which the
+walking box stamps, so that box's clock skew shows in those two ages.
+`crates/htui/tests/it/liveness_pg.rs` pins the labels against a real Postgres.
 
 ## Who executes on a box: the executor setting
 
@@ -537,9 +541,9 @@ TUI to apply the migration, then start the workers. An older binary started afte
 refuses the database anyway ("schema is newer than this htui").
 
 The [liveness labels](#is-it-working) need `0048_liveness_evidence.sql`. A worker already running
-when a TUI applies it keeps walking, but an older binary never records the executor's check-in, so
-its box's queued runs read `⊗ no worker`, `never seen`, until that worker is restarted on the
-upgraded binary. Events stored before the migration read as no stored event.
+when a TUI applies it keeps walking, but no older `htui` that executes on a box (a worker, or a TUI
+on a `tui` box) ever records the executor's check-in, so that box's queued runs read
+`⊗ no worker`, `never seen`, until it is restarted on the upgraded binary. Events stored before the migration read as no stored event.
 
 ## Where the DSN comes from
 
