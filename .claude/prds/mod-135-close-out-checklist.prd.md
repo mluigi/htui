@@ -80,12 +80,14 @@ transaction; `done`/`concluded` require landed work; auto mode never closes.
 |---|---|---|---|---|
 | 1 | Close-out law and the `CloseOut` row | Finished, settled items appear on the waiting-on-you list as `CloseOut`; close-out refuses `done`/`concluded` over unlanded work; a deterministic checklist read is available from every store; auto mode stops at the row | complete | `.claude/plans/mod-135-m1-close-out-law-and-row.plan.md` |
 | 2 | The checklist in the TUI | Opening a `CloseOut` row (or close-out from the Runs pane) shows the checklist: integration outcomes, proposed resolution, suspect citations with re-confirm/leave, open-children flag; one typed-key confirmation closes and re-confirms atomically; `R-TUI-9`/`R-ENT-15` text updated | complete | `.claude/plans/mod-135-m2-checklist-in-the-tui.plan.md` |
-| 3 | Follow-up drafts | The checklist lists follow-up item drafts from MOD-112's draft store; accepted ones are created as items in the close-out transaction | blocked on `hr/MOD-112` merge | — |
+| 3 | Follow-up drafts | The checklist lists follow-up item drafts from MOD-112's draft store; accepted ones are created as items in the close-out transaction | in-progress | `.claude/plans/mod-135-m3-follow-up-drafts.plan.md` |
 
 ## Open Questions
 
-- [ ] M3: the shape of MOD-112's draft store (kinds, ownership, how a draft is tied to an item) - read once
-  `hr/MOD-112` is on main.
+- [x] M3: the shape of MOD-112's draft store - answered from code (2026-11-18, M3 plan): one online-only,
+  unmirrored `item_draft` table; a draft belongs to its proposing run (the item is the run's item); `DraftStore`
+  (a `WorkerStore` supertrait) accepts in one transaction (mint, mark accepted, a person's `origin` link). M3 adds
+  `DraftStore::close_out_with_follow_ups` and leaves `CloseOutChecklist`/`CloseOutAccept` unchanged (MOD-112 D8).
 
 ## Risks
 
