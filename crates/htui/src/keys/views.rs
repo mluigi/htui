@@ -1114,11 +1114,14 @@ pub const RUNS_BROWSE: Stack<'static> = Stack::new(&[
     GLOBAL,
 ]);
 
-/// Backlog > Runs, the close-out warning (its resolution is a choice).
+/// Backlog > Runs, the close-out checklist: a choice and a list (MOD-135 M2), [`RUNS_PICK`]'s
+/// shape with the choice: `j`/`k` move between the resolution and the suspect citations, the
+/// choice keys pick the resolution or flip a citation.
 pub const RUNS_CONFIRM: Stack<'static> = Stack::new(&[
     Layer::view(Context::BacklogRuns, &[]),
     CHOICE,
     CONFIRM,
+    LIST,
     MODAL,
 ]);
 
@@ -1539,12 +1542,14 @@ mod tests {
     /// Act sites beside [`VIEWS`] (MOD-67 M6 D7): files that handle a view stack's acts without
     /// naming a stack (`ChatTop`/`ChatBottom` are named only in the transcript), the directory
     /// picker, whose host names its stack, the kit's pane scroll (MOD-115 M4 T0), and the Runs
-    /// pane's run-on picker, whose host names its stack (MOD-43 M1 P11).
+    /// pane's run-on picker (MOD-43 M1 P11) and close-out checklist (MOD-135 M2 D4), whose host
+    /// names their stacks.
     const ACT_SITES: &[(&str, &str)] = &[
         source!("ui/tabs/chat/transcript.rs"),
         source!("ui/path_picker.rs"),
         source!("ui/kit/scroll.rs"),
         source!("ui/tabs/backlog/detail/runs/run_on.rs"),
+        source!("ui/tabs/backlog/detail/runs/checklist.rs"),
     ];
 
     /// The Settings tab: it switches sections for every section's browse stack.
@@ -1560,6 +1565,9 @@ mod tests {
     const PATH_PICKER_RS: &str = "ui/path_picker.rs";
     /// The run-on picker (MOD-43 M1 P11): it moves its cursor for the Runs pane that hosts it.
     const RUN_ON_RS: &str = "ui/tabs/backlog/detail/runs/run_on.rs";
+    /// The close-out checklist (MOD-135 M2 D4): it moves its cursor for the Runs pane that hosts
+    /// it.
+    const CHECKLIST_RS: &str = "ui/tabs/backlog/detail/runs/checklist.rs";
     /// The kit's pane scroll (MOD-115 M4 T0): `Scroll::apply` handles the `pane` scroll acts of
     /// the Body sub-tab, which hands them over without naming them.
     const SCROLL_RS: &str = "ui/kit/scroll.rs";
@@ -1746,6 +1754,7 @@ mod tests {
         ("CHAT_REPLAY", &[TRANSCRIPT_RS]),
         ("HIERARCHY_PICKER", &[PATH_PICKER_RS]),
         ("RUNS_PICK", &[RUN_ON_RS]),
+        ("RUNS_CONFIRM", &[CHECKLIST_RS]),
     ];
 
     /// `source`'s production code: up to its test module, its comment lines dropped, so a name
@@ -2114,6 +2123,8 @@ mod tests {
         assert_eq!(resolve(RUNS_BROWSE, "j"), [Act::ListDown]);
         assert_eq!(resolve(RUNS_CONFIRM, "y"), [Act::ConfirmYes]);
         assert_eq!(resolve(RUNS_CONFIRM, "esc"), [Act::ConfirmNo]);
+        assert_eq!(resolve(RUNS_CONFIRM, "j"), [Act::ListDown]);
+        assert_eq!(resolve(RUNS_CONFIRM, "k"), [Act::ListUp]);
         assert_eq!(resolve(RUNS_CONFIRM, "alt-y"), []);
         assert_eq!(resolve(RUNS_CONFIRM, "q"), []);
         assert!(!RUNS_CONFIRM.passes(chord("y")));

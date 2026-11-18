@@ -2666,6 +2666,7 @@ pub(crate) mod tests {
                 item: ids::HTUI_FEAT_2,
                 resolution: Resolution::Withdrawn,
                 names: None,
+                reconfirm: Vec::new(),
             },
         ] {
             let fixture = Fixture::new().await;
@@ -3219,6 +3220,7 @@ pub(crate) mod tests {
                 item: ids::HTUI_ANA_2,
                 resolution: Resolution::Done,
                 names: None,
+                reconfirm: Vec::new(),
             }),
             OrchRequest::CloseOutPreview {
                 item: ids::HTUI_ANA_2,

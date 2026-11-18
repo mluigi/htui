@@ -866,6 +866,7 @@ mod tests {
             [
                 "Choice: Left/h previous option · Right/l next option · Space toggle",
                 "Confirm: y yes · n/Esc no",
+                "List: j/Down down · k/Up up",
                 "Global: Ctrl+c quit · F1 help · F9 about",
             ]
         );
@@ -940,6 +941,7 @@ mod tests {
             [
                 "Choice: Left/h previous option · Right/l next option",
                 "Confirm: Space yes · n/Esc no",
+                "List: j/Down down · k/Up up",
                 "Global: Ctrl+c quit · F1 help · F9 about",
             ]
         );
