@@ -4389,6 +4389,78 @@ mod tests {
         insta::assert_snapshot!("the_flow_names_the_stages", drawn.join("\n"));
     }
 
+    /// [`staged_run`] with a `revalidate` row after its `capture` row, the store's order (by
+    /// position): `status` and `note` are the new row's (MOD-166 M2 T5).
+    async fn revalidated_run(status: StepStatus, note: Option<&str>) -> RunSummary {
+        let run = staged_run().await;
+        let base = run.steps[0].clone();
+        let mut row = stage_step(&base, REVALIDATE_POSITION, status);
+        row.gate_note = note.map(str::to_owned);
+        let mut steps = vec![row];
+        steps.extend(run.steps.iter().cloned());
+        RunSummary { steps, ..run }
+    }
+
+    /// MOD-166 M2 T5: the list names the re-validation row `revalidate` and draws it last, after
+    /// `capture`, whether it is done or was skipped; snapshots.
+    #[tokio::test]
+    async fn the_list_names_the_revalidate_row_after_capture() {
+        for (name, status, note) in [
+            ("done", StepStatus::Done, None),
+            (
+                "skipped",
+                StepStatus::Done,
+                Some("skipped: no light model configured"),
+            ),
+        ] {
+            let shell = Shell::new();
+            let run = revalidated_run(status, note).await;
+            let pane = pane_over(&shell, run);
+            let titles: Vec<String> = pane.runs[0]
+                .steps
+                .iter()
+                .map(|step| step_title(step, Some(STAGED_TARGET)))
+                .collect();
+            let mut expected = staged_titles().await;
+            expected.push("revalidate".to_owned());
+            assert_eq!(titles, expected, "{name}");
+            let drawn = drawn_at(&pane, &shell, PANE_WIDTH, 26);
+            let at = |title: &str| {
+                drawn
+                    .iter()
+                    .position(|row| row.contains(title))
+                    .unwrap_or_else(|| panic!("{title} is drawn ({name}): {drawn:#?}"))
+            };
+            assert!(at("capture") < at("revalidate"), "{name}: {drawn:#?}");
+            insta::assert_snapshot!(
+                format!("the_list_names_the_revalidate_row_{name}"),
+                drawn.join("\n")
+            );
+        }
+    }
+
+    /// MOD-166 M2 T5: the flow draws `revalidate` after `capture`, under its key.
+    #[tokio::test]
+    async fn the_flow_draws_the_revalidate_row_after_capture() {
+        let shell = Shell::new();
+        let mut pane = pane_over(&shell, revalidated_run(StepStatus::Done, None).await);
+        pane.on_key(key(KeyCode::Char('v')), &mut shell.ctx());
+        assert_eq!(pane.view, View::Flow);
+        let drawn = drawn_at(&pane, &shell, PANE_WIDTH, 90);
+        let at = |title: &str| {
+            drawn
+                .iter()
+                .position(|row| row.contains(title))
+                .unwrap_or_else(|| panic!("{title} is drawn: {drawn:#?}"))
+        };
+        assert!(at("collect branch") < at("capture"), "{drawn:#?}");
+        assert!(at("capture") < at("revalidate"), "{drawn:#?}");
+        insta::assert_snapshot!(
+            "the_flow_draws_the_revalidate_row_after_capture",
+            drawn.join("\n")
+        );
+    }
+
     /// MOD-132 M3 P7: a prepare whose target has no name reads `prepare`; every stage reads its
     /// title and a node its phase.
     #[tokio::test]
@@ -4407,6 +4479,9 @@ mod tests {
         );
         assert_eq!(step_title(at(COLLECT_POSITION), None), "collect branch");
         assert_eq!(step_title(at(CAPTURE_POSITION), None), "capture");
+        let base = at(CAPTURE_POSITION);
+        let revalidate = stage_step(base, REVALIDATE_POSITION, StepStatus::Pending);
+        assert_eq!(step_title(&revalidate, None), "revalidate");
         let pick = RunStepSummary {
             position: -3,
             ..at(PREPARE_POSITION).clone()
