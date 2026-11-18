@@ -76,3 +76,132 @@ pub struct SessionEvent {
     /// `session_event.at`: capture time on the executing box.
     pub at: DateTime<Utc>,
 }
+
+impl EventKind {
+    /// Whether this kind belongs to a transcript: exactly ANA-37 §7.2's indexed four, `prompt`,
+    /// `follow_up`, `assistant_text` and `plan` (MOD-112 M2 D10). `transcript_read`'s tail keeps
+    /// these and M3's indexer reads the same, so the tail and search agree; the rest (thoughts,
+    /// tool traffic, permissions, usage, errors) is the bulky and secret-prone part.
+    ///
+    /// An exhaustive `match`: a new kind is decided here deliberately.
+    #[must_use]
+    pub const fn is_transcript(self) -> bool {
+        match self {
+            Self::Prompt | Self::FollowUp | Self::AssistantText | Self::Plan => true,
+            Self::Thought
+            | Self::ToolCall
+            | Self::ToolResult
+            | Self::EditProposal
+            | Self::PermissionRequest
+            | Self::PermissionAnswer
+            | Self::Usage
+            | Self::Error
+            | Self::Done
+            | Self::Other => false,
+        }
+    }
+}
+
+impl SessionEvent {
+    /// The transcript text of this event (MOD-112 M2 D10, ANA-37 §7.2; M3's indexer reads the
+    /// same): `payload.text` for `prompt`, `follow_up` and `assistant_text` (§4.3), a `plan`'s
+    /// `entries` as one `[<status>] <content>` line each, and `None` for every other kind or a
+    /// payload missing them.
+    #[must_use]
+    pub fn transcript_text(&self) -> Option<String> {
+        match self.kind {
+            EventKind::Prompt | EventKind::FollowUp | EventKind::AssistantText => {
+                self.payload.get("text")?.as_str().map(ToOwned::to_owned)
+            }
+            EventKind::Plan => {
+                let lines: Vec<String> = self
+                    .payload
+                    .get("entries")?
+                    .as_array()?
+                    .iter()
+                    .map(|entry| {
+                        let field =
+                            |key: &str| entry.get(key).and_then(Value::as_str).unwrap_or("");
+                        format!("[{}] {}", field("status"), field("content"))
+                    })
+                    .collect();
+                Some(lines.join("\n"))
+            }
+            _ => None,
+        }
+    }
+}
+
+#[cfg(all(test, feature = "test-support"))]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+    use crate::fixtures::{demo_data, ids};
+
+    #[test]
+    fn is_transcript_is_the_four_indexed_kinds() {
+        let transcript: Vec<EventKind> = EventKind::ALL
+            .iter()
+            .copied()
+            .filter(|kind| kind.is_transcript())
+            .collect();
+        assert_eq!(
+            transcript,
+            [
+                EventKind::Prompt,
+                EventKind::FollowUp,
+                EventKind::AssistantText,
+                EventKind::Plan,
+            ]
+        );
+    }
+
+    #[test]
+    fn transcript_text_reads_text_and_renders_plan_entries() {
+        let events = demo_data().events;
+        let of = |kind: EventKind| {
+            events
+                .iter()
+                .find(|event| event.run_step_id == ids::STEP_PLAN && event.kind == kind)
+                .unwrap_or_else(|| panic!("the fixture holds a `{kind}` event"))
+        };
+        assert_eq!(
+            of(EventKind::Plan).transcript_text().as_deref(),
+            Some(
+                "[completed] Split the crates\n\
+                 [in_progress] Fix the store seam\n\
+                 [pending] Snapshot the shell"
+            )
+        );
+        assert_eq!(
+            of(EventKind::Prompt).transcript_text().as_deref(),
+            Some("Plan the TUI scaffold against the store seam.")
+        );
+        assert_eq!(
+            of(EventKind::AssistantText).transcript_text().as_deref(),
+            Some("Reading the PRD and the ANA-9 seam.")
+        );
+        assert_eq!(of(EventKind::ToolResult).transcript_text(), None);
+        assert_eq!(
+            of(EventKind::Thought).transcript_text(),
+            None,
+            "a thought carries `text` yet is not transcript"
+        );
+
+        let mut bare = of(EventKind::AssistantText).clone();
+        bare.payload = json!({ "chunks": 2 });
+        assert_eq!(bare.transcript_text(), None, "no `text`, no transcript");
+        let mut follow_up = bare.clone();
+        follow_up.kind = EventKind::FollowUp;
+        follow_up.payload = json!({ "text": "And the cache?" });
+        assert_eq!(
+            follow_up.transcript_text().as_deref(),
+            Some("And the cache?")
+        );
+        let mut plan = bare;
+        plan.kind = EventKind::Plan;
+        plan.payload = json!({ "steps": [] });
+        assert_eq!(plan.transcript_text(), None, "a plan without `entries`");
+    }
+}
