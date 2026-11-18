@@ -2,6 +2,7 @@
 
 > One line per resolved item, newest first. Write-ups live at
 > `docs/decisions/<prefix>/<prefix>-N.md`. Format per `.claude/rules/workflow-docs.md`.
+- **[MOD-166](docs/decisions/mod/mod-166.md)** - Memory freshness sweep, pins and re-validation (done, 2026-11-18)
 - **[MOD-43](docs/decisions/mod/mod-43.md)** - Remote dispatch in the TUI (done, 2026-11-18)
 - **[MOD-112](docs/decisions/mod/mod-112.md)** - Agent context over MCP: read tools, item drafts, wider search (done, 2026-11-18)
 - **[MOD-179](docs/decisions/mod/mod-179.md)** - Installer for Toolbox tools through box tool managers (done, 2026-11-17)

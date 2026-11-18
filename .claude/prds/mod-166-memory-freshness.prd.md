@@ -115,7 +115,7 @@ retired within the auto-retire period, with no model deciding that an entry is s
 |---|---|---|---|---|
 | 1 | Freshness facts and sweep | Entries carry requirement stamps and path pins. A sweep flags stale or failing entries suspect (held back from prompts) and auto-retires unresolved ones after the period. Trusted and person entries keep their exemptions. | complete | `.claude/plans/mod-166-m1-freshness.plan.md` |
 | 2 | Re-validation turn | The project's next run ends with a recorded re-validation step. It re-confirms, amends or retires suspect entries from an htui-built evidence pack, only re-confirms person entries, and never changes the run's outcome. | complete | `.claude/plans/mod-166-m2-revalidation.plan.md` |
-| 3 | Visibility | The Memory pane explains every entry (provenance, evidence, pin, stamps, suspect reason, usage, runs shown in). A person can re-confirm, trust, untrust, and pin or stamp their own entries. | in-progress | `.claude/plans/mod-166-m3-visibility.plan.md` |
+| 3 | Visibility | The Memory pane explains every entry (provenance, evidence, pin, stamps, suspect reason, usage, runs shown in). A person can re-confirm, trust, untrust, and pin or stamp their own entries. | complete | `.claude/plans/mod-166-m3-visibility.plan.md` |
 
 ## Open Questions
 Answered at the PRD gate (maintainer, 2026-11-17):
@@ -163,4 +163,4 @@ Still open (for `/plan`):
 | Migration renumber at collect (parallel branches) | High | Low | Known procedure: renumber at merge and move the count pins. |
 
 ---
-*Status: DRAFT — requirements only. Implementation planning pending via /plan.*
+*Status: complete — all three milestones built (2026-11-18); write-up `docs/decisions/mod/mod-166.md`.*

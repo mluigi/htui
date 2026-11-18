@@ -6,6 +6,8 @@
 **Routing**: plan path on the PRD (PRD gate passed in M1), `/handoff-run` 2026-11-18, sandbox `hr/MOD-166`. Models all inherit.
 **Status**: fact-checked 2026-11-18 (23 claims: 15 confirmed, 8 partly or carrying a hazard; amended A1-A12 below, binding on the tasks).
 
+**Outcome (2026-11-18)**: built (T1-T5, `cea2e137`..`6ba8e907`); `rust-reviewer` in two areas (area A: 6 Low; area B: 2 Medium, Lows), applied in fix round R1a/R1b (`53666445`..`73f45f5f`, `MemoryPinChange::Keep` added to D3). Final gate 10,514/10,515 (the known `cache::` flake), slow sweep green.
+
 ## Summary
 The Settings › Hierarchy › Memory pane (`htui/src/ui/tabs/settings/memory.rs`) learns what M1 and M2 store. The list
 shows each suspect entry's reason and a trusted mark. `Enter` opens a detail view ("why is this here"): provenance,
