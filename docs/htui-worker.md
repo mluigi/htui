@@ -528,9 +528,10 @@ for now).
   then, on the same workspace, takes the lease back as its own. Another workspace's lease lapses
   within the time-to-live, or is let go when the TUI quits. Quitting the TUI lets a press's lease
   go (it waits at most 1 second for that, beside the index job's stop).
-- **MCP `search_concepts`** reads every workspace's collection; one that fails (a stale
-  collection, or one another embedder wrote) is skipped and logged while the others answer. The
-  search fails only when no workspace collection answered.
+- **MCP `search_concepts`** reads the collections of the session's workspace (its run's, or every
+  workspace of its project) and the global one; one that fails (a stale collection, or one another
+  embedder wrote) is skipped, logged and named in the answer's `unavailable` while the others
+  answer. The search fails only when no workspace collection answered.
 
 - **The Qdrant URL is one setting for the whole database**, the `app_setting` `qdrant_url` that
   **Settings › Qdrant** and `htui --set-qdrant-url` write, so every box indexes into the same

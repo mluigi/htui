@@ -80,7 +80,7 @@ Code CLI may add keys to its call: an extra key there is ignored.
 | `note_add` | `body`, at most 16384 bytes | `{"note_id"}` |
 | `item_status` | `status`, `reason`, `resolution` (optional, only with `closed`) | `{"note_id"}` |
 | `item_link` | `op` (`add` or `remove`), `to` (an item key: `FEAT-12` in this project, `api:FEAT-12` in another project of its workspaces, `@shop:WS-1` for a workspace's own item), `kind` | `{"from", "to", "kind", "live"}`; `to` is canonical: bare in this project, `slug:KEY` elsewhere |
-| `search_concepts` | `query`, `types` (optional), `statuses` (optional), `limit` (optional, 1 to 20, default 10) | `{"hits": […]}` |
+| `search_concepts` | `query`, `project` (optional), `types` (optional), `statuses` (optional), `limit` (optional, 1 to 20, default 10) | `{"hits": […], "unavailable"?: […]}` |
 | `command_run` | `class` (`build`, `test` or `run`), `command`, `cwd` (optional), `timeout_secs` (optional, 1 to 1800, default 1800), `repo` (optional) | `{"exit_code", "status", "output", "truncated", "command_run_id"}` |
 | `command_start` | as `command_run` | `{"command_run_id", "status": "queued"}`, at once |
 | `command_wait` | `command_run_id`, `deadline` (RFC 3339, at most 300 s away), `pattern` (optional), `after_line` (optional, default 0) | `{"status", "exit_code", "matched", "line_no", "line", "tail", "next_line", "total_lines", "deadline_reached"}` |
@@ -137,20 +137,42 @@ print the id of an item outside it. That covers a second `remove` of a link this
 and has already withdrawn. `live` says whether the link is in force after the call.
 
 **`search_concepts`** searches the concepts index (see the README's
-[Search](../README.md#search)) within the session's project only. `types` keeps `item`,
-`document` or `requirement` points (an unknown name answers `invalid arguments: unknown type
-<name>`); `statuses` keeps items in those statuses, and naming any status leaves requirements out.
-A hit carries `point_type`, `owner_kind` (`item`, `requirement` or `project`), `key`, `score`,
-`snippet`, and when they apply `document_kind`, `resolution` (a closed item's) and `state` (a
-requirement's). A `project` hit is a section of one of the project's own documents (not an
-item's), and its `key` is the project's slug; such a hit has no status, so naming any status leaves
-it out too. The
-`snippet` is the start of the indexed text as stored (whitespace folded, control characters
-dropped, at most 280 characters), not scrubbed. It looks nothing else up. A search that cannot
-answer (Qdrant down or refusing the key, an index written by another embedding model, the model
-failing to load) answers `knowledge search unavailable: <cause>`. A project that was never indexed
-answers no hits, and the search creates nothing in Qdrant. Notes and run transcripts are indexed
-for people's searches but not returned by `search_concepts` yet.
+[Search](../README.md#search)) across the session's reach, the same as the reads'
+([Reads across the workspace](#reads-across-the-workspace)): the session's project, then the
+member projects and the `@slug` scope row of its run's workspace (of every workspace that holds
+its project, for a run that recorded none and for a chat), read again at each call. It searches
+those workspaces' collections and the global one. `project` narrows the search to one project of the
+reach by slug (`api`, or `@shop` for workspace `shop`'s own items); a project outside it answers
+`out of scope: project <slug> is not in this workspace`.
+
+- **`types`** keeps `item`, `document`, `requirement`, `note` or `transcript` points, all five when
+  omitted (an unknown name answers `invalid arguments: unknown type <name>`). **`statuses`** keeps
+  items in those statuses and their documents: naming any status leaves requirements, project
+  documents, notes and transcripts out.
+- **A hit** carries `point_type`, `owner_kind` (`item`, `requirement` or `project`), `key`,
+  `project` (the slug of the hit's project), `score` and `snippet`, and when they apply
+  `document_kind`, `resolution` (a closed item's) and `state` (a requirement's). `key` is
+  canonical as in the reads: bare in the session's project, `api:FEAT-12` elsewhere. A `project`
+  hit is a section of one of the project's own documents (not an item's), and its `key` is the
+  project's slug. A `note` hit's `author` is `{"by":"person"}` or `{"by":"agent"}`, as
+  `item_read`'s notes mark it. A `transcript` hit, one event of a step's transcript, carries
+  `run_id`, `step_id`, `phase`, `seq`, `event_kind` and `role`, `transcript_read`'s author mark:
+  `htui` on a prompt or follow-up, `agent` on agent text or a plan. A hit is what the index
+  holds: the search looks nothing else up.
+- **Following a hit up.** `item_read` reads the `key` of any hit, the note's phase, attempt and
+  agent included. `transcript_read` reads a hit's `step_id` only when the step is one of the
+  session's own item; another item's transcript stays a snippet (`R-PRM-1`).
+- **Snippets** are the start of the indexed text (whitespace folded, control characters dropped,
+  at most 280 characters), and the whole answer is scrubbed as the reads' answers are, failing
+  closed: a text a credential rule matches is withheld as
+  `[withheld: it matched credential rule <rule>]`.
+- **`unavailable`** names, by its `@slug`, each workspace whose collection failed (a stale one, or
+  one another embedder wrote) while another answered; it is absent when every collection
+  answered.
+
+A search that cannot answer at all (Qdrant down or refusing the key, an index written by another
+embedding model, the model failing to load) answers `knowledge search unavailable: <cause>`. A
+project that was never indexed answers no hits, and the search creates nothing in Qdrant.
 
 **`command_run`**: see [below](#command_run-and-the-command-queue); **`command_output_read`**:
 [Command logs](#command-logs-command_output_read); **`command_start`**, **`command_wait`** and
@@ -238,8 +260,9 @@ every call answers `knowledge search unavailable: <cause>`. See
   `refused: the answer grew past the read budget after scrubbing; narrow the read`. A text a
   read cuts to a cap never ends inside a run of credential characters (`A-Z`, `a-z`, `0-9`, `_`,
   `.`, `-`): the cut moves back to the run's start, at most 256 bytes, so no credential's first
-  characters are left behind. `box_profile`'s
-  profile and `search_concepts`' snippets are still returned as stored, unscrubbed.
+  characters are left behind. `search_concepts`'
+  answer is scrubbed the same way; only `box_profile`'s profile is returned as stored,
+  unscrubbed.
 - **A token outlives nothing.** It is registered for exactly the session's life and never logged.
   When the session ends (the agent exits, the step settles, the chat ends, htui quits), the token
   is unregistered, and a call on a connection still open answers `session ended`, whether it
