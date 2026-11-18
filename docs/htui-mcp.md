@@ -89,6 +89,10 @@ Code CLI may add keys to its call: an extra key there is ignored.
 | `permission_prompt` | `tool_name`, `input`, `tool_use_id` (the Claude Code CLI's contract) | `{"behavior": "allow", "updatedInput": …}` or `{"behavior": "deny", "message": …}` |
 | `item_query` | `text` (optional), `statuses` (optional: `open`, `blocked`, `closed`), `project` (optional, a slug of the workspace: `api`, `@shop`), `limit` (optional, 1 to 50, default 20), `cursor` (optional) | `{"items": [{"key", "title", "state", "project"}…], "total", "next_cursor"}`; `next_cursor` only when more items follow |
 | `item_read` | `key` (optional; the session's item when omitted), `cursor` (optional) | the item, its links, documents, notes and runs ([below](#reads-across-the-workspace)) |
+| `document_read` | `owner` (optional: an item key, or a slug of the workspace for that project's own documents; the session's item when omitted), `kind` (optional), `version` (optional, at least 1; the latest when omitted), `section` (optional, an outline `id`), `cursor` (optional) | without `kind`, `{"owner", "documents": […]}`; with it, `{"owner", "kind", "version", "latest", "title", "author", "bytes", "outline": [{"id", "level", "title", "bytes"}…], "body"}`; with `section` or `cursor`, `{"owner", "kind", "version", "section", "title", "text", "next_cursor"}` ([below](#documents)) |
+| `requirement_query` | `text` (optional), `states` (optional: `active`, `withdrawn`), `project` (optional, a slug of the workspace), `limit` (optional, 1 to 50, default 20), `cursor` (optional) | `{"requirements": [{"key", "project", "state", "priority", "summary"}…], "total", "next_cursor"}`; `next_cursor` only when more follow |
+| `requirement_read` | `key` | `{"key", "project", "state", "priority", "version", "body", "rationale", "refines", "refinements", "citations", "citations_total"}` ([below](#requirements)) |
+| `transcript_read` | `step` (a step `id` from `item_read`), `cursor` (optional) | `{"step", "phase", "attempt", "fanout", "status", "agent", "events": [{"seq", "turn", "kind", "role", "text", "truncated"}…], "next_cursor"}` ([below](#step-transcripts)) |
 
 **`box_profile`** describes the box the session runs on. When the project's `box_hostname` switch
 is off, the JSON has no `hostname` key and the text starts at `os:`, exactly like the prompt's
@@ -154,7 +158,8 @@ answers no hits, and the search creates nothing in Qdrant.
 **`permission_prompt`**: see [below](#permission-prompts-for-claude-cli). Claude Code hides this
 tool from the model; only the CLI calls it.
 
-**`item_query`** and **`item_read`** read the items of the session's workspace, not only its
+**`item_query`**, **`item_read`**, **`document_read`**, **`requirement_query`**,
+**`requirement_read`** and **`transcript_read`** read the session's workspace, not only its
 project: see [Reads across the workspace](#reads-across-the-workspace).
 
 ## Which session gets which tools
@@ -171,6 +176,8 @@ JSON-RPC error (`-32602`, `unknown tool: <name>`).
 | `command_run`, `command_output_read`, `command_start`, `command_wait`, `command_cancel` | the step's command queue is exposed ([below](#when-command_run-is-offered)) |
 | `permission_prompt` | the agent uses the CLI transport (`claude-cli`) |
 | `item_query`, `item_read` | always |
+| `document_read`, `requirement_query`, `requirement_read` | always |
+| `transcript_read` | the session has an item |
 
 What that gives each kind of session:
 
@@ -178,10 +185,11 @@ What that gives each kind of session:
   `document_write` when its phase names an output kind, and `command_run` when the phase exposes
   the queue. A fan-out judge call writes its verdict document with `document_write` and never gets
   `command_run`.
-- **A fresh chat** has no item: `box_profile`, `search_concepts`, `item_query` and `item_read`,
-  plus `permission_prompt` for `claude-cli`.
-- **A promoted step's chat** has the step's item, so it also gets `note_add`, `item_status` and
-  `item_link`, and `document_write` when the phase's output kind can be read from the run's
+- **A fresh chat** has no item: `box_profile`, `search_concepts`, `item_query`, `item_read`,
+  `document_read`, `requirement_query` and `requirement_read`, plus `permission_prompt` for
+  `claude-cli`.
+- **A promoted step's chat** has the step's item, so it also gets `note_add`, `item_status`,
+  `item_link` and `transcript_read`, and `document_write` when the phase's output kind can be read from the run's
   snapshot (a snapshot that does not decode withholds that one tool, never the chat). A chat never
   gets `command_run`.
 
@@ -218,7 +226,9 @@ every call answers `knowledge search unavailable: <cause>`. See
   tails. A text that matches one of htui's credential rules (an API key's prefix, for example) is
   refused as `refused: the text matched credential rule <rule>; nothing was written`; an output
   tail is [withheld](#what-a-call-does) instead. The answer names the rule, never the
-  text. `item_query` and `item_read` answers are scrubbed too, every key, title and text in them:
+  text. The answers of the reads (`item_query`, `item_read`, `document_read`,
+  `requirement_query`, `requirement_read` and `transcript_read`) are scrubbed too, every key,
+  title and text in them:
   a text a credential rule matches is withheld as `[withheld: it matched credential rule <rule>]`
   and the rest of the answer stands ([below](#reads-across-the-workspace)). `box_profile`'s
   profile and `search_concepts`' snippets are still returned as stored, unscrubbed.
@@ -241,7 +251,8 @@ every call answers `knowledge search unavailable: <cause>`. See
 
 ### Reads across the workspace
 
-`item_query` and `item_read` read wider than the tools that write. Their reach is the session's
+The reads (`item_query`, `item_read`, `document_read`, `requirement_query`, `requirement_read`
+and `transcript_read`) read wider than the tools that write. Their reach is the session's
 project, then its workspace: an engine step reads the workspace its run recorded, and a run that
 recorded none, like every chat, reads every workspace that holds its project. A workspace brings
 its own items (its `@slug` scope row) and its member projects, in their order. The reach is read
@@ -266,7 +277,8 @@ and `item_link` keeps the reach [above](#the-tools).
   `document_links`; its `documents`, one entry per kind with the latest version, title, version
   count and author, without the bodies; its `notes`, newest first, at most 10 and 16 KiB of
   bodies a page (a longer first note is cut, `truncated: true`); and its `runs`,
-  newest first, three a page, each with its steps, their outcomes and their commits (a failure or
+  newest first, three a page, each with its steps (each with the `id` that
+  [`transcript_read`](#step-transcripts) takes), their outcomes and their commits (a failure or
   gate note is cut at 1 KiB). A whole answer stays under 48 KiB. `notes_next` and `runs_next`
   come only when more follow; passed back as `cursor`, they answer just `key` and the next page.
 - **A link whose other end is outside the reach** is not opened: it carries `stub`, the same
@@ -278,8 +290,88 @@ and `item_link` keeps the reach [above](#the-tools).
   cannot mask (an old note holding an API key) is replaced by
   `[withheld: it matched credential rule <rule>]`, and the read still answers. Only an answer that
   is wholly such a text is refused, as `refused: the read matched credential rule <rule>`.
-- Both reads are offered to every session and, like the other tools that run nothing, are
-  pre-approved: under the default `ask` they never prompt.
+- The reads are offered to every session (`transcript_read` only to one with an item) and,
+  like the other tools that run nothing, are pre-approved: under the default `ask` they never
+  prompt.
+
+#### Documents
+
+`document_read` reads an item's documents and a project's own documents (a workspace's goals, for
+example), by the `owner`, `doc_kind` and `version` that `item_read`'s `document_links` print, so a
+link is followed by passing those back (`doc_kind` as `kind`).
+
+- **The owner** is an item key, read as `item_read`'s are, or a slug of the reach (`api`,
+  `@shop`), which names that project's own documents; omitted, it is the session's item, and a
+  session with none answers `invalid arguments: name an owner`. Anything else, an item or project
+  outside the reach included, answers
+  `out of scope: <owner> is not an item or project of this workspace`.
+- **Without `kind`** the answer lists the owner's kinds, `{"owner", "documents": […]}`, one entry
+  per kind with its latest version, title, version count and author, as `item_read`'s
+  `documents`. It is the only listing of a project's own documents. A kind the owner lacks
+  answers `invalid arguments: <owner> has no <kind> document; its kinds: a, b` (or `; it has
+  none`).
+- **With `kind`** it reads the latest version, or `version`; a version the kind lacks answers
+  `invalid arguments: <owner>'s <kind> has versions 1 to <n>`. The answer is the version's
+  `outline`: one entry per ATX heading (`#` to `######`, not inside a fenced code block; setext
+  headings are not headings here), with an `id`, its `level`, its `title` and its size in `bytes`.
+  An `id` is the heading's slug, GitHub's anchor rule: lowercased, letters, digits, `-` and `_`
+  kept, each run of spaces one `-`, anything else dropped, cut at 64 bytes; a heading with nothing
+  left is `section`, and a repeated id gets `-1`, `-2` and so on in document order. Text before
+  the first heading, unless blank, is the section `_top`, titled with the document's title; the id
+  is reserved, so a heading titled `_top` reads `_top-1`. At most 150 entries are listed (`outline_truncated: true` when more exist). A
+  body of at most 8 KiB comes inline as `body`.
+- **`section`** names an outline `id`; a section holds its heading's line and everything up to the
+  next heading of the same or a higher level, so its subsections too. An id the version lacks
+  answers `invalid arguments: <owner>'s <kind> v<n> has no section <id>`. A page holds at most
+  16 KiB of the section, cut at a line end where it can; `next_cursor` comes while the section goes
+  on. The cursor names its version, so the pages of one section all come from the version the
+  first page read, even after a newer version is written. With `cursor`, pass `owner` and `kind`
+  again, but not `section` or `version` (`invalid arguments: a cursor carries its section and
+  version`).
+
+#### Requirements
+
+`requirement_query` lists and `requirement_read` reads the requirements of the reach.
+
+- **Keys**: a bare `R-ENT-1` is a requirement of the session's project; a bare `W-ORCH-1` is the
+  workspace's, looked up in the session's own project when that is a workspace's scope row, else
+  in every workspace of the reach. When two workspaces both hold it the read answers
+  `invalid arguments: W-ORCH-1 is in several workspaces; name it as @a:W-ORCH-1 or @b:W-ORCH-1`.
+  `slug:KEY` names it in that project or workspace of the reach. A key that is not `R-…` or `W-…`
+  answers `invalid arguments: <key> is not a requirement key`; a key no requirement of the reach
+  has, and one outside it, both answer
+  `out of scope: <key> is not a requirement of this workspace`.
+- **`requirement_query`** lists the reach project by project, each by area and then key, a
+  refinement right after its parent, 20 a page by default and at most 50. `text` is matched literally, ignoring case, in a
+  requirement's key or body (a requirement has no title; its rationale is not searched); it needs
+  no Qdrant. Withdrawn requirements are listed, marked by their `state`, unless `states` leaves
+  them out. `summary` is the body's first line.
+- **`requirement_read`** answers the requirement's text (`body` and `rationale`, each cut at
+  8 KiB with `body_truncated` or `rationale_truncated`), the requirement it `refines`, those
+  refining it (`refinements`, at most 50) and its live `citations`, at most 80, with
+  `citations_total` counting them all. A citation carries its `kind` as stored (`addresses`,
+  `amends`, `reserves`, `withdraws` today, and any kind the store gains later), the citing item's
+  `key`, `title`, `state` and `resolution`, the `stamped_version` it was made at and `suspect`, true
+  when the requirement changed since. Anything outside the reach shows no text: a parent or
+  refinement there reads as its qualified key and state, a citing item there as its `stub` line.
+
+#### Step transcripts
+
+`transcript_read` reads what was said in one step of the session's own item: `step` is a step `id`
+from `item_read`'s runs. A step of any other item, or an id no step has, answers
+`out of scope: step <id> is not a step of this item`; another item's transcript is never read
+through it (`R-PRM-1`). An id that does not parse answers
+`invalid arguments: step is not a step id`. A fresh chat has no item and is not offered the tool.
+
+- **Four kinds only**: `prompt`, `follow_up`, `assistant_text` and `plan` (a plan reads as one
+  `[<status>] <content>` line per entry). Thoughts, tool calls and their results, edit proposals,
+  permission requests, usage and errors are left out: they are the bulky part and where secrets
+  turn up, and they are not what knowledge search indexes either.
+- **`role`** says who wrote each event: `htui` (the prompt htui sent), `user` or `agent`.
+- **Newest last.** A page walks back from the newest event and takes at most 20 events and 24 KiB
+  of text, each event cut at 8 KiB (`truncated: true`); it is returned oldest first.
+  `next_cursor`, `before:<seq>`, comes while older events remain; any other cursor answers
+  `invalid arguments: unknown cursor`.
 
 ## The output instruction in the prompt
 
