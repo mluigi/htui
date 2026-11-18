@@ -35,6 +35,7 @@ use htui_core::model::{
     WaitingPermission, WorkspaceId, WorkspacePatch, WorkspaceRunCounts, WorkspaceStop,
     WorkspaceSummary,
 };
+use htui_core::model::{Draft, DraftId, DraftRef};
 use htui_core::model::{
     LogShipLevel, MemoryBody, MemoryEntry, MemoryEntryId, MemoryKind, MemorySubject, OwnerDocument,
     QueueMove, QueueOverview, QueueSetting, WorkerLogLine,
@@ -1531,6 +1532,30 @@ pub enum StoreRequest {
         /// `DivergenceResolution` (milestone 3 D6).
         reason: EditReason,
     },
+    /// MOD-112 M5 D12: the read that opens the item form on a pending draft; answered with
+    /// [`StoreReply::DraftForm`]. Refused offline before anything is read, as `ItemForm` is.
+    DraftForm {
+        /// The draft.
+        draft: DraftId,
+    },
+    /// MOD-112 M5 D12: a person accepts a pending draft as `spec` in `project`, checked as
+    /// `MintItem` is, minted, marked and linked in one write; the worker fills the id, the
+    /// author and the box. Answered with [`StoreReply::ItemWritten`], as a mint.
+    AcceptDraft {
+        /// The pending draft.
+        draft: DraftId,
+        /// The project the item is minted in, which the person may have changed.
+        project: ProjectId,
+        /// The spec columns as the person edited them; `body` and `touched_paths` print as
+        /// lengths (E6).
+        spec: ItemSpec,
+    },
+    /// MOD-112 M5 D12: a person rejects a pending draft, with no reason. Answered with
+    /// [`StoreReply::DraftRejected`].
+    RejectDraft {
+        /// The pending draft.
+        draft: DraftId,
+    },
     /// MOD-13 milestone 5 D1-D3: the read that opens the Notes compose area; answered with
     /// [`StoreReply::NoteForm`]. Refused offline before anything is read (D2).
     NoteForm {
@@ -1827,10 +1852,14 @@ impl StoreRequest {
             Self::AmendMemoryEntry { .. } => "amend_memory_entry",
             Self::RetireMemoryEntry { .. } => "retire_memory_entry",
             Self::SupersedeMemoryEntry { .. } => "supersede_memory_entry",
-            // The three of `item_writes::REQUEST_NAMES`, in that order (MOD-13 milestone 2).
+            // The six of `item_writes::REQUEST_NAMES`, in that order (MOD-13 milestone 2,
+            // MOD-112 M5 D12).
             Self::ItemForm { .. } => "item_form",
             Self::MintItem { .. } => "mint_item",
             Self::EditItem { .. } => "edit_item",
+            Self::DraftForm { .. } => "draft_form",
+            Self::AcceptDraft { .. } => "accept_draft",
+            Self::RejectDraft { .. } => "reject_draft",
             // The four of `hand_written::REQUEST_NAMES`, in that order (MOD-13 milestone 5 D1).
             Self::NoteForm { .. } => "note_form",
             Self::AddNote { .. } => "add_note",
@@ -2410,6 +2439,20 @@ pub enum StoreReply {
     /// An edit that missed its version: nothing was written; both sides and the fresh catalogue
     /// (milestone 3 D7).
     ItemDiverged(Box<ItemDivergence>),
+    /// Answer to [`StoreRequest::DraftForm`] (MOD-112 M5 D12): the pending draft and its target
+    /// project's catalogue, read as [`StoreReply::ItemForm`]'s. Boxed: a whole draft and a
+    /// catalogue.
+    DraftForm {
+        /// The draft, pending when read.
+        draft: Box<Draft>,
+        /// The target project's catalogue, with no item.
+        context: Box<ItemFormContext>,
+    },
+    /// A reject that applied (self-naming, MOD-112 M5 D12): the form closes on this alone.
+    DraftRejected {
+        /// The rejected draft.
+        draft: DraftRef,
+    },
     /// Answer to [`StoreRequest::NoteForm`]: the item exists and the store takes a write.
     NoteForm {
         /// The item.
@@ -3229,12 +3272,15 @@ async fn try_serve(backend: &Backend, request: &StoreRequest) -> StoreResult<Sto
         | StoreRequest::AmendMemoryEntry { .. }
         | StoreRequest::RetireMemoryEntry { .. }
         | StoreRequest::SupersedeMemoryEntry { .. } => memory::serve(backend, request).await?,
-        // The three item requests, or-ed for the reason the arms above are: a guard does not
+        // The six item requests, or-ed for the reason the arms above are: a guard does not
         // count towards exhaustivity in a wildcard-free `match` (MOD-15 M3 plan F-12, MOD-13
-        // milestone 2 D1).
+        // milestone 2 D1, MOD-112 M5 D12).
         StoreRequest::ItemForm { .. }
         | StoreRequest::MintItem { .. }
-        | StoreRequest::EditItem { .. } => item_writes::serve(backend, request).await?,
+        | StoreRequest::EditItem { .. }
+        | StoreRequest::DraftForm { .. }
+        | StoreRequest::AcceptDraft { .. }
+        | StoreRequest::RejectDraft { .. } => item_writes::serve(backend, request).await?,
         // The four hand-written requests, or-ed for the reason the arms above are (MOD-13
         // milestone 5 D1).
         StoreRequest::NoteForm { .. }
@@ -8296,7 +8342,7 @@ mod tests {
             &store,
             htui_core::store::StepFence::Unleased,
             htui_core::model::NewDraft {
-                id: htui_core::model::DraftId::new(),
+                id: DraftId::new(),
                 project_id: ids::PROJECT_AGY,
                 kind_id: ids::KIND_AGY_FEAT,
                 title: "Split the parser".to_owned(),
@@ -8328,7 +8374,7 @@ mod tests {
                 run: Some(ids::RUN_4),
                 step: Some(step),
                 step_label: "prd 0.1".into(),
-                reason: WaitingReason::Draft(htui_core::model::DraftRef {
+                reason: WaitingReason::Draft(DraftRef {
                     number: draft.number,
                     id: draft.id,
                 }),
