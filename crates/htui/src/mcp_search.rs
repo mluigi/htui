@@ -426,12 +426,14 @@ mod tests {
 
     /// MOD-112 M3 D13: notes and transcripts stay out of an agent's search until M4 maps them
     /// (and scrubs their snippets): the query never asks for them, and a hit of either maps to
-    /// nothing.
+    /// nothing. The note and the transcript match the query more strongly than the item, and one
+    /// hit is asked for (M3 R1 L1): only the default type filter keeps that one hit an item.
     #[tokio::test]
     async fn notes_and_transcripts_are_not_returned_to_agents_yet() {
         use htui_core::model::{EventKind, EventRole, NoteId, RunId, StepId};
         use htui_store::vector::{Hit, HitAbout, Owner, PointType};
 
+        const STRONGER: &str = "transcript note words";
         let project = ProjectId::new();
         let item_id = ItemId::new();
         let (step, run) = (StepId::new(), RunId::new());
@@ -441,7 +443,7 @@ mod tests {
             project_id: project,
             updated_at: at(),
             document: None,
-            text: format!("HTUI-1 {WORDS}"),
+            text: format!("{WORDS} {STRONGER}"),
         };
         let search = seeded(vec![
             item(project, "HTUI-1", None),
@@ -465,7 +467,11 @@ mod tests {
         ])
         .await;
         let hits = search
-            .search(query(project))
+            .search(ConceptQuery {
+                text: format!("{WORDS} {STRONGER}"),
+                limit: 1,
+                ..query(project)
+            })
             .await
             .expect("the fake answers");
         assert_eq!(hits.len(), 1, "{hits:?}");
