@@ -22,6 +22,17 @@ pub const HINT_WINDOW: Duration = Duration::from_millis(250);
 /// listener (MOD-43 M2 P8): the backstop for a hint the listener never heard.
 pub const FOLLOW_POLL: Duration = Duration::from_secs(2);
 
+/// How long a follower keeps reading from a `seq` gap that opened while it followed before it
+/// abandons the gap (MOD-43 M2 R1b): `next` moves past it, so a wake reads only the rows after.
+///
+/// A gap usually fills within seconds: a tool call's row is held back until its outcome lands.
+/// One that never fills is real (D77): a process that died mid-tool-call lost the held
+/// `edit_proposal`, and `Recorder::continuing` resumes at `max(seq) + 1`. Read from forever, such
+/// a gap would make every wake (the [`FOLLOW_POLL`] backstop and every hint flush) re-read the
+/// rest of the step's log, inline in the store worker's loop. A row that lands after its gap was
+/// abandoned is not shown; reopening the replay reads it.
+pub const GAP_PATIENCE: Duration = Duration::from_secs(10 * 60);
+
 /// Whether a step in `status` is followed (MOD-43 M2 P4): while it is `pending` or `running`.
 ///
 /// Every other status ends the follow. `awaiting_approval` and `stopped` can sit for days, and
@@ -147,61 +158,83 @@ pub struct Follower {
     pub step: StepId,
     /// Its run, once a read has said which.
     pub run: Option<RunId>,
-    /// The first `seq` the replay lacks.
+    /// The first `seq` the replay lacks and a wake reads from.
     pub next: i32,
-    /// The `seq`s already sent past a gap, re-read until the gap fills but never sent again.
-    pub above: BTreeSet<i32>,
+    /// The `seq`s already sent past a gap, each with when it was first read: re-read until the gap
+    /// fills, never sent again. A gap has been open since the earliest row read past it, and is
+    /// abandoned once that is [`GAP_PATIENCE`] ago.
+    pub above: BTreeMap<i32, Instant>,
     /// The status the last frame reported, `None` before the first and after a listener
     /// (re)connect: the next read then always sends (MOD-43 M2 P-FC 2).
     pub status: Option<StepStatus>,
 }
 
 impl Follower {
-    /// A follower of `step` whose replay opened with `events`: `next` is their contiguous end
-    /// from 0, and the rows past a gap count as sent.
+    /// A follower of `step` whose replay opened with `events`: `next` is one past their highest
+    /// `seq`, 0 when there is none.
+    ///
+    /// A gap in the opening read is taken as permanent (MOD-43 M2 R1b, D77): whatever was going
+    /// to fill it has had the step's whole life to land, and reading from it would re-read every
+    /// row past it on every wake. A row that lands in it later is not shown.
     #[must_use]
     pub fn new(seq: Seq, step: StepId, events: &[SessionEvent]) -> Self {
-        let mut follower = Self {
+        let next = events
+            .iter()
+            .map(|row| row.seq)
+            .max()
+            .map_or(0, |highest| highest.saturating_add(1));
+        Self {
             seq,
             step,
             run: None,
-            next: 0,
-            above: BTreeSet::new(),
+            next,
+            above: BTreeMap::new(),
             status: None,
-        };
-        follower.mark(events.iter().map(|row| row.seq));
-        follower
+        }
     }
 
-    /// The rows of `rows` not yet sent, in `seq` order; `next` advances over the contiguous run
-    /// and `above` keeps what lies past a gap.
-    pub fn take(&mut self, rows: Vec<SessionEvent>) -> Vec<SessionEvent> {
+    /// The rows of `rows` not yet sent, read at `now`, in `seq` order; `next` advances over the
+    /// contiguous run, `above` keeps what lies past a gap, and a gap open for [`GAP_PATIENCE`] is
+    /// abandoned.
+    pub fn take(&mut self, rows: Vec<SessionEvent>, now: Instant) -> Vec<SessionEvent> {
         let mut fresh: Vec<SessionEvent> = rows
             .into_iter()
-            .filter(|row| row.seq >= self.next && !self.above.contains(&row.seq))
+            .filter(|row| row.seq >= self.next && !self.above.contains_key(&row.seq))
             .collect();
         fresh.sort_by_key(|row| row.seq);
         fresh.dedup_by_key(|row| row.seq);
-        self.mark(fresh.iter().map(|row| row.seq));
+        for row in &fresh {
+            self.above.insert(row.seq, now);
+        }
+        self.settle(now);
         fresh
     }
 
-    /// Counts `seqs` as sent.
-    fn mark(&mut self, seqs: impl IntoIterator<Item = i32>) {
-        self.above
-            .extend(seqs.into_iter().filter(|seq| *seq >= self.next));
-        while self.above.remove(&self.next) {
-            self.next += 1;
+    /// Advances `next` over the contiguous rows held, and past each gap that has been open for
+    /// [`GAP_PATIENCE`] at `now`. Every `seq` left in `above` is past a gap at `next`.
+    fn settle(&mut self, now: Instant) {
+        loop {
+            while self.above.remove(&self.next).is_some() {
+                self.next = self.next.saturating_add(1);
+            }
+            let Some(opened) = self.above.values().min().copied() else {
+                return;
+            };
+            if now.saturating_duration_since(opened) < GAP_PATIENCE {
+                return;
+            }
+            // Abandoned: on from the first row past the gap, which the next round takes.
+            if let Some(first) = self.above.keys().next().copied() {
+                self.next = first;
+            }
         }
-        let next = self.next;
-        self.above.retain(|seq| *seq >= next);
     }
 
-    /// One read of the step: the frame to send, as its rows and whether the follow goes on, or
-    /// `None` when no row is new and the status did not move.
-    pub fn answer(&mut self, tail: StepTail) -> Option<(Vec<SessionEvent>, bool)> {
+    /// One read of the step at `now`: the frame to send, as its rows and whether the follow goes
+    /// on, or `None` when no row is new and the status did not move.
+    pub fn answer(&mut self, tail: StepTail, now: Instant) -> Option<(Vec<SessionEvent>, bool)> {
         self.run = Some(tail.run);
-        let events = self.take(tail.events);
+        let events = self.take(tail.events, now);
         let live = is_followed(tail.status);
         let moved = self.status != Some(tail.status);
         self.status = Some(tail.status);
@@ -262,7 +295,8 @@ impl Followers {
     }
 
     /// Ends every follow: one `(origin, seq, step)` per follower, each owed a last frame, and
-    /// none left. The server is being left (`go_offline`, `SetDsn`, the shutdown).
+    /// none left. The server is being left (`SetDsn`, the shutdown); `go_offline` parks the
+    /// followers instead (MOD-43 M2 R1b).
     pub fn end_all(&mut self) -> Vec<(Origin, Seq, StepId)> {
         self.by_origin
             .drain()
@@ -413,11 +447,16 @@ mod tests {
         );
     }
 
+    fn held(follower: &Follower) -> Vec<i32> {
+        follower.above.keys().copied().collect()
+    }
+
     #[test]
     fn take_advances_over_a_contiguous_run() {
+        let t0 = Instant::now();
         let mut follower = Follower::new(1, step(1), &[row(0), row(1)]);
         assert_eq!(follower.next, 2);
-        let sent = follower.take(vec![row(1), row(2), row(3)]);
+        let sent = follower.take(vec![row(1), row(2), row(3)], t0);
         assert_eq!(
             seqs(&sent),
             vec![2, 3],
@@ -425,32 +464,98 @@ mod tests {
         );
         assert_eq!(follower.next, 4);
         assert!(follower.above.is_empty());
-        assert!(follower.take(vec![row(2), row(3)]).is_empty());
+        assert!(follower.take(vec![row(2), row(3)], t0).is_empty());
     }
 
+    /// R1b finding 1: a gap that opens while following is read from, every wake, until it fills
+    /// inside [`GAP_PATIENCE`].
     #[test]
-    fn take_holds_a_gap_and_fills_it_late() {
+    fn a_gap_opened_while_following_is_read_from_until_it_fills() {
+        let t0 = Instant::now();
         let mut follower = Follower::new(1, step(1), &[]);
         assert_eq!(follower.next, 0);
         assert_eq!(
-            seqs(&follower.take((0..5).map(row).collect())),
+            seqs(&follower.take((0..5).map(row).collect(), t0)),
             vec![0, 1, 2, 3, 4]
         );
         assert_eq!(follower.next, 5);
-        assert_eq!(seqs(&follower.take(vec![row(6)])), vec![6]);
+        assert_eq!(seqs(&follower.take(vec![row(6)], t0)), vec![6]);
         assert_eq!(follower.next, 5, "the gap holds `next`");
-        assert_eq!(follower.above, BTreeSet::from([6]));
-        // The next read starts at the gap and meets 6 again: only 5 is new.
-        assert_eq!(seqs(&follower.take(vec![row(5), row(6)])), vec![5]);
+        assert_eq!(held(&follower), vec![6]);
+        // Wakes inside the patience read from the gap and meet 6 again, never sending it twice.
+        assert!(
+            follower
+                .take(vec![row(6)], t0 + GAP_PATIENCE / 2)
+                .is_empty()
+        );
+        assert_eq!(follower.next, 5, "a young gap is still read from");
+        // The late row fills it just before the patience runs out: only 5 is new.
+        let late = t0 + GAP_PATIENCE - ms(1);
+        assert_eq!(seqs(&follower.take(vec![row(5), row(6)], late)), vec![5]);
         assert_eq!(follower.next, 7);
         assert!(follower.above.is_empty(), "pruned below `next`");
     }
 
+    /// R1b finding 1: a gap in the opening read is taken as permanent (D77: a process that died
+    /// mid-tool-call lost the held row, and its successor resumed past it): the follower starts
+    /// past the highest row the replay holds, and a row that lands in the hole is not shown.
     #[test]
-    fn a_replay_opened_past_a_gap_counts_its_rows_as_sent() {
-        let follower = Follower::new(1, step(1), &[row(0), row(2)]);
+    fn an_opening_read_with_a_hole_starts_past_it() {
+        let t0 = Instant::now();
+        let mut follower = Follower::new(1, step(1), &[row(0), row(2)]);
+        assert_eq!(follower.next, 3);
+        assert!(follower.above.is_empty(), "nothing is held past a gap");
+        assert_eq!(
+            seqs(&follower.take(vec![row(1), row(3)], t0)),
+            vec![3],
+            "the hole is not read from"
+        );
+        assert_eq!(follower.next, 4);
+    }
+
+    /// R1b finding 1: a gap that stays open for [`GAP_PATIENCE`] is abandoned: `next` moves past
+    /// it, so later wakes read only the rows after it, and a row that lands in it then is not
+    /// shown. A second gap keeps its own clock, from the first row read past it.
+    #[test]
+    fn an_unfilled_gap_is_abandoned_after_its_patience() {
+        let tail = |events: Vec<SessionEvent>| StepTail {
+            run: run(1),
+            status: StepStatus::Running,
+            events,
+        };
+        let t0 = Instant::now();
+        let mut follower = Follower::new(1, step(1), &[row(0)]);
         assert_eq!(follower.next, 1);
-        assert_eq!(follower.above, BTreeSet::from([2]));
+        let first = follower.answer(tail(vec![row(2)]), t0).expect("sends");
+        assert_eq!(seqs(&first.0), vec![2]);
+        let t1 = t0 + ms(10);
+        let second = follower
+            .answer(tail(vec![row(2), row(4)]), t1)
+            .expect("sends");
+        assert_eq!(seqs(&second.0), vec![4]);
+        assert_eq!((follower.next, held(&follower)), (1, vec![2, 4]));
+
+        // The first gap ran out of patience: abandoned, and `next` runs on through 2 to the
+        // second gap, which opened when 4 was read.
+        assert_eq!(
+            follower.answer(tail(vec![row(2), row(4)]), t0 + GAP_PATIENCE),
+            None,
+            "nothing new"
+        );
+        assert_eq!((follower.next, held(&follower)), (3, vec![4]));
+
+        // The second runs out too: later wakes read from past every row held.
+        assert_eq!(follower.answer(tail(vec![row(4)]), t1 + GAP_PATIENCE), None);
+        assert_eq!(follower.next, 5);
+        assert!(follower.above.is_empty());
+
+        // A row landing in an abandoned gap is not shown; a new one is.
+        let later = t1 + GAP_PATIENCE + ms(10);
+        let third = follower
+            .answer(tail(vec![row(1), row(3), row(5)]), later)
+            .expect("sends");
+        assert_eq!(seqs(&third.0), vec![5]);
+        assert_eq!(follower.next, 6);
     }
 
     #[test]
@@ -471,20 +576,21 @@ mod tests {
             status,
             events,
         };
+        let t0 = Instant::now();
         let mut follower = Follower::new(1, step(1), &[row(0)]);
         assert_eq!(
-            follower.answer(tail(StepStatus::Running, vec![])),
+            follower.answer(tail(StepStatus::Running, vec![]), t0),
             Some((vec![], true)),
             "the first wake always sends (P-FC 2)"
         );
         assert_eq!(follower.run, Some(run(1)));
-        assert_eq!(follower.answer(tail(StepStatus::Running, vec![])), None);
+        assert_eq!(follower.answer(tail(StepStatus::Running, vec![]), t0), None);
         assert_eq!(
-            follower.answer(tail(StepStatus::Running, vec![row(1)])),
+            follower.answer(tail(StepStatus::Running, vec![row(1)]), t0),
             Some((vec![row(1)], true))
         );
         assert_eq!(
-            follower.answer(tail(StepStatus::Done, vec![row(1)])),
+            follower.answer(tail(StepStatus::Done, vec![row(1)]), t0),
             Some((vec![], false)),
             "a rested step ends the follow"
         );

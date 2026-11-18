@@ -3693,7 +3693,9 @@ fn failed_for(request: &StoreRequest, err: &StoreError) -> StoreReply {
 ///   subscribers which items moved and re-reads every followed step it names.
 /// - **Followers** (P8): a [`StoreRequest::StepEvents`] answered from a server follows the step
 ///   while it is `pending` or `running`, sending its new rows as [`StoreReply::StepTail`] at the
-///   request's address, on a hint and every two seconds besides.
+///   request's address, on a hint and every two seconds besides. Going offline parks them (no
+///   reads, the replay still `following`); the next `Online` or listener `Listening` catches
+///   each one up. A follow ends when its step rests, at `SetDsn` and at the shutdown (R1b).
 ///
 /// `started` is the bundle [`connect::start`] hands back; `Started::detached` is the `--demo` and
 /// test form, whose event channel is never written and whose ticker is disarmed, so the worker
@@ -4072,6 +4074,10 @@ pub(crate) fn spawn_with_concepts(
                                                 &mut backend, pg, &mut refresher, &mut health,
                                                 &mut listener, &projects, settings,
                                             ).await;
+                                            // MOD-43 M2 R1b: so do the parked followers.
+                                            catch_up(
+                                                &backend, &mut followers, &mut follow_poll, &tx,
+                                            ).await;
                                             // MOD-7 D11: the registration probe, then D190's sweep.
                                             runtime.on_online(&backend, &tx);
                                             runs.sweep(&backend, &tx);
@@ -4344,11 +4350,11 @@ pub(crate) fn spawn_with_concepts(
                             // the refresher's arm preempts, and `go_offline` aborts the
                             // refresher, so a loss a read notices first leaves the walks on
                             // the pre-M4 path: the heartbeat fence, then adoption.
+                            // MOD-43 M2 R1b: the followers park, as on the refresher's notice.
                             if let Some(err) = lost_the_store(&served) {
                                 let _ = go_offline(
                                     &mut backend, &mut refresher, &mut health, &mut listener, err,
                                 );
-                                end_follows(&mut followers, &tx);
                             }
                             // MOD-160 D5 (blueprint P-2): a URL write or clear, whatever it
                             // answered (a stale or refused one says the row may have moved), has
@@ -4374,6 +4380,13 @@ pub(crate) fn spawn_with_concepts(
                             let follower = Follower::new(envelope.seq, *step, rows);
                             Some((envelope.origin.clone(), follower))
                         }
+                        // MOD-43 M2 R1b: a replay read from the mirror is not followed, and it
+                        // replaces the one this origin had open, which a parked follower must not
+                        // outlive.
+                        (StoreRequest::StepEvents(_), _) => {
+                            followers.remove(&envelope.origin);
+                            None
+                        }
                         _ => None,
                     };
                     let answer = ReplyEnvelope { seq: envelope.seq, origin: envelope.origin, reply };
@@ -4383,6 +4396,9 @@ pub(crate) fn spawn_with_concepts(
                     if let Some((origin, follower)) = follow {
                         followers.start(origin.clone(), follower);
                         wake(&backend, &mut followers, &[origin], &tx).await;
+                        // MOD-43 M2 R1b: that read is the poll's; a tick the arm missed while
+                        // nothing was followed must not fire a second one at once.
+                        follow_poll.reset();
                     }
                 }
 
@@ -4394,11 +4410,7 @@ pub(crate) fn spawn_with_concepts(
                         Heard::Listening => {
                             lost = None;
                             runs.hint_every_subscriber();
-                            followers.forget_states();
-                            if backend.writable().is_some() {
-                                let origins = followers.origins();
-                                wake(&backend, &mut followers, &origins, &tx).await;
-                            }
+                            catch_up(&backend, &mut followers, &mut follow_poll, &tx).await;
                         }
                         Heard::Hint(hint) => {
                             if let Some(batch) = gate.heard(hint, tokio::time::Instant::now()) {
@@ -4458,6 +4470,8 @@ pub(crate) fn spawn_with_concepts(
                             &projects, settings,
                         )
                         .await;
+                        // MOD-43 M2 R1b: the followers parked by the loss catch up.
+                        catch_up(&backend, &mut followers, &mut follow_poll, &tx).await;
                         last_attempt = Some(Attempt { at: Utc::now(), outcome: AttemptOutcome::Online });
                         tracing::info!(label = backend.label(), "store online");
                         // MOD-7 D11: the registration probe decides on its own task.
@@ -4525,7 +4539,10 @@ pub(crate) fn spawn_with_concepts(
                     if go_offline(&mut backend, &mut refresher, &mut health, &mut listener, &err) {
                         runs.preempt_walks();
                     }
-                    end_follows(&mut followers, &tx);
+                    // MOD-43 M2 R1b: every follower parks: no wake reads while there is no
+                    // writable backend, and its replay keeps saying `following`. The `Online`
+                    // that follows catches each one up; a blip (`PoolTimedOut` with the server
+                    // up) must not turn every live replay read-only for good.
                 }
 
                 _ = ticker.tick(),
@@ -4873,7 +4890,7 @@ async fn wake(
         };
         let (step, seq) = (follower.step, follower.seq);
         let (events, live) = match backend.step_tail(step, follower.next).await {
-            Ok(Some(tail)) => match follower.answer(tail) {
+            Ok(Some(tail)) => match follower.answer(tail, tokio::time::Instant::now()) {
                 Some(frame) => frame,
                 None => continue,
             },
@@ -4898,7 +4915,26 @@ async fn wake(
     }
 }
 
-/// Ends every follow with its last frame, `live: false` (MOD-43 M2 P8): the server is being left.
+/// Every follower re-reads its step and sends (MOD-43 M2 P-FC 2, R1b): the backend came back
+/// online or the listener (re)connected, so whatever moved meanwhile was not heard, and a
+/// follower parked while offline catches up. Nothing while no backend is writable. The poll
+/// restarts from this read, which is the one it would have made.
+async fn catch_up(
+    backend: &Backend,
+    followers: &mut Followers,
+    follow_poll: &mut tokio::time::Interval,
+    tx: &mpsc::UnboundedSender<ReplyEnvelope>,
+) {
+    followers.forget_states();
+    if backend.writable().is_some() && !followers.is_empty() {
+        let origins = followers.origins();
+        wake(backend, followers, &origins, tx).await;
+        follow_poll.reset();
+    }
+}
+
+/// Ends every follow with its last frame, `live: false` (MOD-43 M2 P8): the server is being left
+/// (`SetDsn`, the shutdown). Going offline parks the followers instead (R1b).
 fn end_follows(followers: &mut Followers, tx: &mpsc::UnboundedSender<ReplyEnvelope>) {
     for (origin, seq, step_id) in followers.end_all() {
         let _ = tx.send(ReplyEnvelope {
@@ -5287,6 +5323,231 @@ mod tests {
         }
         drop(req_tx);
         worker.await.expect("the worker stops with its channel");
+    }
+
+    /// MOD-43 M2 R1b (finding 4): a lost server parks the followers instead of ending them, and
+    /// the `Online` that follows catches each one up.
+    ///
+    /// Over a demo database whose `RUN_2` another box holds (a lease an hour out, so the fake
+    /// runtime's sweep never adopts it) with its one step `running`. The loop opens the replay,
+    /// then the backend is swapped for a server nothing listens on (`ConnEvent::Online` over a
+    /// lazy pool), and a read that meets it drops the backend to the mirror. No `StepTail` comes
+    /// meanwhile, least of all a `live: false` one. A row lands on the real server, and the
+    /// `Online` back to it sends the replay that row before the loop answers anything after it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_lost_server_parks_its_followers_and_the_next_online_catches_them_up() {
+        use htui_agent::registry::DriverFactory;
+        use htui_core::model::{EventKind, EventRole, SessionEvent};
+        use htui_core::store::StepFence;
+        use htui_orch::fake::{FakeIsolator, FakeVerifier};
+
+        const PATIENCE: std::time::Duration = std::time::Duration::from_secs(20);
+        let step = ids::STEP_R2_PRD;
+        let replay = Origin::Tab(crate::ui::tabs::chat::ChatTab::ID);
+
+        let Some(db) = htui_store::testkit::demo_db().await else {
+            return;
+        };
+        let _keyring = htui_store::testkit::mock_keyring().await;
+        // Box B, which holds the run.
+        let b_root = tempfile::tempdir().expect("a throwaway config root");
+        let b_identity = htui_store::identity::load_or_mint(b_root.path()).expect("mint box.toml");
+        let b = PgStore::connect(&db.url, &b_identity)
+            .await
+            .expect("the second client connects")
+            .store;
+        let owner = uuid::Uuid::new_v4();
+        sqlx::query(
+            "UPDATE run SET status = 'running', executing_box_id = $2, lease_box_id = $2, \
+                            lease_owner = $3, lease_expires_at = now() + interval '1 hour', \
+                            started_at = COALESCE(started_at, now()) \
+              WHERE id = $1",
+        )
+        .bind(ids::RUN_2.as_uuid())
+        .bind(b.this_box().as_uuid())
+        .bind(owner)
+        .execute(&db.pool)
+        .await
+        .expect("B holds the run");
+        sqlx::query(
+            "UPDATE run_step SET status = 'running', started_at = COALESCE(started_at, now()) \
+              WHERE id = $1",
+        )
+        .bind(step.as_uuid())
+        .execute(&db.pool)
+        .await
+        .expect("the step runs on B");
+
+        let root = tempfile::tempdir().expect("temp root");
+        let cache = CacheStore::open(root.path(), "follow-park", PgStore::schema_version())
+            .await
+            .expect("open a throwaway mirror");
+        let (req_tx, req_rx) = mpsc::unbounded_channel();
+        let (rep_tx, mut rep_rx) = mpsc::unbounded_channel();
+        let mut started = Started::detached(Backend::Online {
+            pg: db.store.clone(),
+            cache: cache.clone(),
+        });
+        started.reconnect = None;
+        let events_tx = started.events_tx.clone();
+        let runs = RunRuntime::with_parts(
+            Arc::new(FakeIsolator::new()),
+            Arc::new(FakeVerifier::new()),
+            DriverFactory::new(),
+        );
+        let worker = spawn_with_runtimes(
+            started,
+            req_rx,
+            rep_tx,
+            AgentRuntime::new(DriverFactory::new()),
+            runs,
+        );
+
+        // Sends `request` at a new `seq`; its reply, and every other reply that came first.
+        let mut next_seq = 0;
+        let mut ask = async |origin: Origin, request: StoreRequest| {
+            next_seq += 1;
+            let seq = next_seq;
+            req_tx
+                .send(RequestEnvelope {
+                    seq,
+                    origin: origin.clone(),
+                    request,
+                })
+                .expect("the worker is alive");
+            let mut before = Vec::new();
+            loop {
+                let reply = tokio::time::timeout(PATIENCE, rep_rx.recv())
+                    .await
+                    .expect("the worker answers in time")
+                    .expect("the worker is alive");
+                if reply.seq == seq && reply.origin == origin {
+                    return (seq, reply.reply, before);
+                }
+                before.push(reply);
+            }
+        };
+        let tails = |replies: &[ReplyEnvelope], seq: u64| -> Vec<(Vec<i32>, bool)> {
+            replies
+                .iter()
+                .filter(|reply| reply.seq == seq && reply.origin == replay)
+                .filter_map(|reply| match &reply.reply {
+                    StoreReply::StepTail {
+                        step_id,
+                        events,
+                        live,
+                    } if *step_id == step => {
+                        Some((events.iter().map(|row| row.seq).collect(), *live))
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
+
+        // The replay opens and the follow's first tail answers it (P-FC 2).
+        let (replay_seq, opened, _) = ask(replay.clone(), StoreRequest::StepEvents(step)).await;
+        assert!(
+            matches!(opened, StoreReply::StepEvents { step_id, .. } if step_id == step),
+            "{opened:?}"
+        );
+        let (_, _, seen) = ask(Origin::App, StoreRequest::StoreState).await;
+        assert_eq!(tails(&seen, replay_seq), vec![(vec![], true)]);
+
+        // The server goes: `Online` over one nothing listens on, then a read that meets it.
+        let identity = Identity {
+            box_id: BoxId::new(),
+            hostname: "HTUI-TEST".to_owned(),
+        };
+        let gone = PgStore::lazy(
+            "postgres://nobody:nothing@127.0.0.1:1/none",
+            &identity,
+            std::time::Duration::from_millis(250),
+        )
+        .expect("a lazy pool opens no socket");
+        events_tx
+            .send((connect::LAUNCH_GENERATION, ConnEvent::Online(gone)))
+            .await
+            .expect("the worker is alive");
+        let mut meanwhile = Vec::new();
+        let deadline = tokio::time::Instant::now() + PATIENCE;
+        loop {
+            let (_, _, seen) = ask(Origin::App, StoreRequest::Workspaces).await;
+            meanwhile.extend(seen);
+            let (_, state, seen) = ask(Origin::App, StoreRequest::StoreState).await;
+            meanwhile.extend(seen);
+            let StoreReply::StoreState { label, .. } = state else {
+                panic!("wrong reply variant: {state:?}")
+            };
+            if label.starts_with("offline") {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the backend never went offline: {label}"
+            );
+        }
+        // A backstop period and a half offline: the follower is parked, not ended or read.
+        tokio::time::sleep(FOLLOW_POLL + FOLLOW_POLL / 2).await;
+        let (_, _, seen) = ask(Origin::App, StoreRequest::StoreState).await;
+        meanwhile.extend(seen);
+        assert!(
+            tails(&meanwhile, replay_seq).iter().all(|(_, live)| *live),
+            "going offline ends no follow: {meanwhile:?}"
+        );
+
+        // B writes a row while A is away, and A comes back to the real server.
+        let row = SessionEvent {
+            run_step_id: step,
+            seq: 0,
+            turn: 0,
+            kind: EventKind::AssistantText,
+            role: EventRole::Agent,
+            tool_call_id: None,
+            payload: serde_json::json!({ "text": "while you were away" }),
+            raw: None,
+            at: Utc::now(),
+        };
+        assert_eq!(
+            b.append_events(StepFence::Lease(owner), &[row])
+                .await
+                .expect("B's fenced append lands"),
+            1
+        );
+        events_tx
+            .send((
+                connect::LAUNCH_GENERATION,
+                ConnEvent::Online(db.store.clone()),
+            ))
+            .await
+            .expect("the worker is alive");
+        // `select!` picks at random between the event and a request: ask until the event was
+        // taken. Its arm catches the followers up inline, so the tail precedes that answer.
+        let mut back = Vec::new();
+        loop {
+            let (_, state, seen) = ask(Origin::App, StoreRequest::StoreState).await;
+            back.extend(seen);
+            let StoreReply::StoreState { label, .. } = state else {
+                panic!("wrong reply variant: {state:?}")
+            };
+            if label == "online" {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline + PATIENCE,
+                "the backend never came back: {label}"
+            );
+        }
+        assert_eq!(
+            tails(&back, replay_seq),
+            vec![(vec![0], true)],
+            "the parked follower catches up at the `Online`: {back:?}"
+        );
+
+        drop(req_tx);
+        worker.await.expect("the worker stops with its channel");
+        cache.close().await;
+        b.close().await;
+        db.drop_db().await;
     }
 
     /// MOD-158 D6, blueprint P-2: the loop publishes the store it serves at the top of every
