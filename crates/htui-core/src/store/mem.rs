@@ -9925,10 +9925,10 @@ impl State {
         if let Some((from, to, kind)) = link {
             self.upsert_link(from, to, kind, None, now);
         }
+        // MOD-135 R1a (review F5): the lookups' own `Result`s, not `expect`, so a guard moved
+        // below a write could refuse but never panic under the store lock.
         for accepted in &accept.reconfirm {
-            let row = self
-                .live_citation_mut(item, accepted.requirement, accepted.kind)
-                .expect("check_accepted_reconfirm found it above");
+            let row = self.live_citation_mut(item, accepted.requirement, accepted.kind)?;
             row.requirement_version = accepted.version;
             row.updated_at = now;
         }
@@ -9936,7 +9936,10 @@ impl State {
         let row = self
             .items
             .get_mut(&item)
-            .expect("require_item found it above");
+            .ok_or_else(|| StoreError::NotFound {
+                entity: "item",
+                id: item.to_string(),
+            })?;
         row.status = Status::Closed;
         row.resolution = Some(resolution);
         row.updated_at = now;

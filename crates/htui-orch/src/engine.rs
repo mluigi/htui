@@ -3189,9 +3189,10 @@ where
     /// `reconfirm` at the version the person saw (MOD-135 M2 D2). No run lease is involved: the
     /// store re-checks a live run, the item's status, `Resolution::closes_from`, the landed work
     /// and each accepted citation inside that transaction (its S8 guard order), so a run started
-    /// since, a landing moved since or a requirement amended since (`reconfirm_saw_another_version`)
-    /// is refused there with nothing written. The commit rows already exist, so none are passed. The guard admits an open or blocked item; `default_for` reads the latest
-    /// graph run (MOD-144); `resolution` is the one the Runs pane's picker sent.
+    /// since, a landing moved since or a requirement amended since
+    /// (`reconfirm_saw_another_version`) is refused there with nothing written. The commit rows
+    /// already exist, so none are passed. The guard admits an open or blocked item; `default_for`
+    /// reads the latest graph run (MOD-144); `resolution` is the one the Runs pane's picker sent.
     ///
     /// MOD-150 M2 D7: `names`, the key the person typed (`slug:KEY` accepted), is resolved in the
     /// item's project after the guard, and its id handed to the store, which decides whether the
