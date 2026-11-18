@@ -1434,6 +1434,35 @@ impl<S: WriteStore> WriteStore for UsageSpy<'_, S> {
     ) -> StoreResult<bool> {
         self.inner.cancel_stopped_run(run, box_id, at).await
     }
+    async fn item_children(&self, parent: ItemId) -> StoreResult<Vec<ItemSummary>> {
+        self.inner.item_children(parent).await
+    }
+    async fn child_runs(&self, parent: RunId) -> StoreResult<Vec<Run>> {
+        self.inner.child_runs(parent).await
+    }
+    async fn wait_run(&self, run: RunId, owner: Uuid) -> StoreResult<bool> {
+        self.inner.wait_run(run, owner).await
+    }
+    async fn pending_wakes(&self, box_id: BoxId) -> StoreResult<Vec<RunId>> {
+        self.inner.pending_wakes(box_id).await
+    }
+    async fn wake_run(
+        &self,
+        run: RunId,
+        box_id: BoxId,
+        owner: Uuid,
+        ttl: TimeDelta,
+    ) -> StoreResult<Claim> {
+        self.inner.wake_run(run, box_id, owner, ttl).await
+    }
+    async fn cancel_waiting_run(
+        &self,
+        run: RunId,
+        box_id: Option<BoxId>,
+        at: DateTime<Utc>,
+    ) -> StoreResult<bool> {
+        self.inner.cancel_waiting_run(run, box_id, at).await
+    }
     async fn create_step(&self, new: NewRunStep) -> StoreResult<RunStep> {
         self.inner.create_step(new).await
     }

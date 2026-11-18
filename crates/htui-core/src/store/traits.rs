@@ -1777,6 +1777,10 @@ pub trait WriteStore: ReadStore {
     /// part: a parked run consumes no compute and so holds no slot, but it still owns its trees
     /// and its unmerged branch and so still refuses an overlapping scope (§4.7, invariant 6).
     ///
+    /// MOD-143 S9: the overlap comparison skips the run whose id is the candidate's
+    /// `parent_run_id`, so a `waiting` parent never refuses its own child. Siblings, and every
+    /// other run, still overlap.
+    ///
     /// # Errors
     /// [`StoreError::Constraint`](crate::store::StoreError::Constraint) for a `ttl` outside
     /// [`lease_ttl_micros`]'s range, before anything is read;
@@ -1997,6 +2001,83 @@ pub trait WriteStore: ReadStore {
     /// # Errors
     /// [`StoreError::NotFound`](crate::store::StoreError::NotFound) `{ entity: "run" }`, read first.
     async fn cancel_stopped_run(
+        &self,
+        run: RunId,
+        box_id: Option<BoxId>,
+        at: DateTime<Utc>,
+    ) -> Result<bool>;
+
+    // ---- MOD-143 T3: the wait of a subgraph node -----------------------------------------------
+
+    /// MOD-143 T3 (S11): the items whose live `parent` link points at `parent` (`kind = 'parent'
+    /// AND deleted_at IS NULL`), each as [`ReadStore::items`] projects it (`latest_run_status` and
+    /// `latest_run_landing` filled), in `item.id` order. An unknown `parent` answers `Ok(vec![])`.
+    ///
+    /// # Errors
+    /// The backend's own failures only.
+    async fn item_children(&self, parent: ItemId) -> Result<Vec<ItemSummary>>;
+
+    /// MOD-143 T3 (S12): every run whose `parent_run_id` is `parent`, whole rows as
+    /// [`ReadStore::run`] reads them, a terminal one included, in `(queued_at, id)` order. Empty
+    /// for an unknown run.
+    ///
+    /// # Errors
+    /// The backend's own failures only.
+    async fn child_runs(&self, parent: RunId) -> Result<Vec<Run>>;
+
+    /// MOD-143 T3 (S1, S12): a compare-and-set `running -> waiting` on a run whose `lease_owner`
+    /// is `owner`. In the same statement the lease is released as
+    /// [`release_lease`](WriteStore::release_lease) releases it (`lease_owner = NULL`,
+    /// `lease_expires_at = <store now>`, `lease_box_id` and `executing_box_id` kept). No step
+    /// moves: the subgraph step stays `running`. `Ok(false)`, nothing written, when the run is not
+    /// `running`, is not `owner`'s, or has a `pending` cancel, decided under the run's lock as in
+    /// [`stop_run`](WriteStore::stop_run).
+    ///
+    /// # Errors
+    /// [`StoreError::NotFound`](crate::store::StoreError::NotFound) `{ entity: "run" }`, read first.
+    async fn wait_run(&self, run: RunId, owner: Uuid) -> Result<bool>;
+
+    /// MOD-143 T3 (S13): the runs `box_id` owes a wake: `status = 'waiting' AND executing_box_id =
+    /// box_id`, with no child (`parent_run_id = run`) in a live status, and no `workspace_stop`
+    /// row for the run's `workspace_id`, in `(queued_at, id)` order. Served by
+    /// `idx_run_waiting_box` (`0052_subgraph_nodes.sql`).
+    ///
+    /// # Errors
+    /// The backend's own failures only.
+    async fn pending_wakes(&self, box_id: BoxId) -> Result<Vec<RunId>>;
+
+    /// MOD-143 T3 (S12): wakes a `waiting` run, one transaction in this order. A `ttl` out of range
+    /// is `Constraint` before any read; then `NotFound` for the run, then for the box. Then
+    /// [`Claim::NotClaimable`] unless the run is `waiting`, `executing_box_id = box_id`, no child is
+    /// live and no cancel of it is `pending`; then [`Claim::WorkspaceStopped`] while its workspace
+    /// has a stop row; then [`Claim::SlotFull`] by [`claim_run`](WriteStore::claim_run)'s count and
+    /// limit rule. Every one of those writes nothing. Then [`Claim::Admitted`]: `waiting ->
+    /// running`, with the lease as [`take_lease`](WriteStore::take_lease) writes it
+    /// (`lease_owner = owner`, `lease_box_id = box_id`, `lease_expires_at = <store now> + ttl`). No
+    /// overlap check: the run kept its trees. On Postgres the run is locked first, then the box,
+    /// then the stop row `FOR SHARE`, as [`resume_run`](WriteStore::resume_run).
+    ///
+    /// # Errors
+    /// [`StoreError::Constraint`](crate::store::StoreError::Constraint) for a `ttl` out of range;
+    /// [`StoreError::NotFound`](crate::store::StoreError::NotFound) for an unknown run (`"run"`)
+    /// or box (`"box"`), the run looked up first.
+    async fn wake_run(
+        &self,
+        run: RunId,
+        box_id: BoxId,
+        owner: Uuid,
+        ttl: TimeDelta,
+    ) -> Result<Claim>;
+
+    /// MOD-143 T3 (S12): [`cancel_stopped_run`](WriteStore::cancel_stopped_run)'s contract with
+    /// `waiting` in place of `stopped`: one compare-and-set `waiting -> cancelled`, lease-less,
+    /// with every step that is not terminal (the running subgraph step included), the run's
+    /// pending follow-ups and windows, and its pending cancel. `Ok(false)`, nothing written, when
+    /// the run is not `waiting` or executes elsewhere.
+    ///
+    /// # Errors
+    /// [`StoreError::NotFound`](crate::store::StoreError::NotFound) `{ entity: "run" }`, read first.
+    async fn cancel_waiting_run(
         &self,
         run: RunId,
         box_id: Option<BoxId>,
@@ -2816,9 +2897,10 @@ pub trait WriteStore: ReadStore {
     /// `(issued_at, id)` order: runs whose
     /// `lease_owner = owner`; runs executing on `box_id` whose lease is free or expired by the
     /// store's clock and whose status is `running` or `awaiting_approval`; runs executing on
-    /// `box_id` that are `stopped` (MOD-125 M3 D6: no lease, so the box applies them); and runs
-    /// executing on `box_id` that are already terminal (the caller refuses those with their
-    /// status).
+    /// `box_id` that are `stopped` (MOD-125 M3 D6: no lease, so the box applies them) or
+    /// `waiting` (MOD-143 T3, the same reason, applied by
+    /// [`cancel_waiting_run`](WriteStore::cancel_waiting_run)); and runs executing on `box_id`
+    /// that are already terminal (the caller refuses those with their status).
     ///
     /// # Errors
     /// The backend's own failures only.
