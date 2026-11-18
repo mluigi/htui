@@ -60,6 +60,10 @@ const PATIENCE: Duration = Duration::from_secs(20);
 /// (250 ms) and a catch-up's way through the loop.
 const QUIET: Duration = Duration::from_millis(400);
 
+/// The pause before each timed write of a sampled metric: past the hint throttle's window
+/// (250 ms), so the write's hint flushes on the leading edge.
+const SPACING: Duration = Duration::from_millis(300);
+
 /// The origin a Runs pane subscribes from.
 const RUNS: Origin = Origin::Tab(TabId("runs"));
 /// The origin a replay opens from.
@@ -144,14 +148,18 @@ impl World {
     }
 
     /// The pid of A's listener connection, once it has run `LISTEN` (P-FC 4: after a reconnect
-    /// the text ends in `;`).
+    /// the text ends in `;`). A reconnect (`other_than` names the old pid) ends with the
+    /// `SELECT 1` that drove it (M2-R1a), so its last query is that one; the first listener's is
+    /// `LISTEN` alone.
     async fn listener_pid(&self, other_than: Option<i32>) -> i32 {
         let deadline = Instant::now() + PATIENCE;
         loop {
             let pids: Vec<i32> = sqlx::query_scalar(
                 "SELECT pid FROM pg_stat_activity \
-                  WHERE datname = current_database() AND query LIKE 'LISTEN \"htui_hint\"%'",
+                  WHERE datname = current_database() \
+                    AND (query LIKE 'LISTEN \"htui_hint\"%' OR ($1 AND query = 'SELECT 1'))",
             )
+            .bind(other_than.is_some())
             .fetch_all(&self.db.pool)
             .await
             .expect("pg_stat_activity reads");
@@ -388,8 +396,9 @@ async fn a_remote_event_wakes_the_runs_pane_within_a_second() {
     world.finish().await;
 }
 
-/// P7: B's `run_step` update is a rows-changed hint, a `Hinted` frame naming the run within a
-/// second.
+/// P7: each of B's `run_step` updates is a rows-changed hint, a `Hinted` frame naming the run,
+/// p95 within a second and none past five (R1b: a single sample bounded at one second was a
+/// flake waiting to happen).
 #[tokio::test(flavor = "multi_thread")]
 async fn a_remote_status_change_re_reads_the_runs() {
     let Some(world) = World::new().await else {
@@ -400,25 +409,35 @@ async fn a_remote_status_change_re_reads_the_runs() {
     world.listener_pid(None).await;
     lp.drain().await;
 
-    world
-        .b
-        .set_step_usage(
-            StepFence::Lease(world.owner),
-            STEP,
-            json!({ "input_tokens": 1 }),
-            None,
-        )
-        .await
-        .expect("B writes its step's usage");
-    let sent = Instant::now();
-    lp.wait_for("a Hinted frame for the run", AT_MOST, |reply| {
-        matches!(&reply.reply, StoreReply::RunStream(frame)
-            if frame.item == ITEM && frame.run == Some(RUN) && matches!(frame.kind, FrameKind::Hinted))
-        .then_some(())
-    })
-    .await;
-    let took = sent.elapsed();
-    assert!(took <= WITHIN, "the Hinted frame took {took:?}");
+    let mut samples = Vec::new();
+    for n in 0..SAMPLES {
+        // Past the throttle's window (250 ms), so each write is a leading edge, and whatever the
+        // last one caused is gone before the next is timed.
+        tokio::time::sleep(SPACING).await;
+        while lp.replies.try_recv().is_ok() {}
+        world
+            .b
+            .set_step_usage(
+                StepFence::Lease(world.owner),
+                STEP,
+                json!({ "input_tokens": n + 1 }),
+                None,
+            )
+            .await
+            .expect("B writes its step's usage");
+        let sent = Instant::now();
+        lp.wait_for("a Hinted frame for the run", AT_MOST, |reply| {
+            matches!(&reply.reply, StoreReply::RunStream(frame)
+                if frame.item == ITEM && frame.run == Some(RUN) && matches!(frame.kind, FrameKind::Hinted))
+            .then_some(())
+        })
+        .await;
+        samples.push(sent.elapsed());
+    }
+    let p95 = p95(&samples);
+    assert!(p95 <= WITHIN, "p95 {p95:?} over {WITHIN:?}: {samples:?}");
+    let worst = samples.iter().max().copied().unwrap_or_default();
+    assert!(worst <= AT_MOST, "a sample took {worst:?}: {samples:?}");
 
     lp.finish().await;
     world.finish().await;
