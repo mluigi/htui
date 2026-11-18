@@ -38,6 +38,8 @@ tokio      = { workspace = true, features = ["test-util", "rt-multi-thread"] }
 sqlx       = { workspace = true }
 # CLEAN-11: a capture layer, to pin the level `note_batch_stop` and `note_bad_cap` log at.
 tracing-subscriber = { workspace = true }
+# The live agy case builds a real throwaway repository and scratch root (agy_live).
+tempfile   = "3"
 
 [lints]
 workspace = true
