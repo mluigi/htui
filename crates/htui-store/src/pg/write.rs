@@ -15523,6 +15523,27 @@ impl PgStore {
             Err(err) if is_serialization_failure(&err) => return Ok(None),
             Err(err) => return Err(map_sqlx(err)),
         }
+        // MOD-143 S6: a subgraph node of a graph that goes with the workspace (its own, or its
+        // scope row's) lets go of its graph first: in one cascade, `fk_step_graph_phase_subgraph`'s
+        // NO ACTION check can fire on a graph before the cascade has reached the node naming it.
+        match sqlx::query!(
+            r#"
+            UPDATE step_graph_phase SET subgraph_graph_id = NULL, subgraph_source = NULL
+             WHERE subgraph_graph_id IS NOT NULL
+               AND graph_id IN (SELECT g.id FROM step_graph g
+                                 WHERE g.workspace_id = $1
+                                    OR g.project_id IN (SELECT p.id FROM project p
+                                                         WHERE p.owner_workspace_id = $1))
+            "#,
+            id.as_uuid(),
+        )
+        .execute(&mut *tx)
+        .await
+        {
+            Ok(_) => {}
+            Err(err) if is_serialization_failure(&err) => return Ok(None),
+            Err(err) => return Err(map_sqlx(err)),
+        }
         if let Some(scope) = scope_row_id(&mut *tx, id).await? {
             release_repo_references(&mut tx, scope).await?;
             // MOD-147 D7: the scope row goes first. Its kinds and items may hold the workspace's
@@ -15583,6 +15604,24 @@ impl PgStore {
             });
         };
         release_repo_references(&mut tx, id).await?;
+        // MOD-143 S6: a subgraph node of the project's graphs lets go of its graph first, so the
+        // cascade that takes both graphs never meets `fk_step_graph_phase_subgraph`'s NO ACTION
+        // check before it reaches the node.
+        match sqlx::query!(
+            r#"
+            UPDATE step_graph_phase SET subgraph_graph_id = NULL, subgraph_source = NULL
+             WHERE subgraph_graph_id IS NOT NULL
+               AND graph_id IN (SELECT g.id FROM step_graph g WHERE g.project_id = $1)
+            "#,
+            id.as_uuid(),
+        )
+        .execute(&mut *tx)
+        .await
+        {
+            Ok(_) => {}
+            Err(err) if is_serialization_failure(&err) => return Ok(None),
+            Err(err) => return Err(map_sqlx(err)),
+        }
         // MOD-122 M3 review R1 L1: the event sources first, so the delete waits for a transition
         // rather than holding the project its deferred trigger needs at commit.
         match lock_activity_sources(&mut tx, &[id.as_uuid()], None).await {

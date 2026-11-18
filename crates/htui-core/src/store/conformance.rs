@@ -139,7 +139,9 @@ use crate::store::traits::{
 use crate::store::traits::{
     back_asks_you_beside_another_asks_you, branch_is_not_an_object_of_booleans,
     forward_edges_form_a_cycle, graph_not_usable, if_predicate_outside_the_closed_set,
-    loop_edge_runs_forward, workspace_graph_is_held,
+    loop_edge_runs_forward, subgraph_graph_is_override, subgraph_graph_out_of_scope,
+    subgraph_half_set, subgraph_names_its_own_graph, subgraph_with_split, workspace_graph_is_held,
+    workspace_graph_is_held_by_graph,
 };
 use crate::store::traits::{
     binding_has_no_globs, binding_has_no_versions, binding_never_globs, negative_position,
@@ -656,6 +658,10 @@ pub const CASES: &[&str] = &[
     "waiting_holds_no_slot_and_still_overlaps",
     "create_run_records_the_parent_link",
     "a_waiting_run_is_live_everywhere_a_live_run_is",
+    // MOD-143 T2: the stored subgraph node (S6)
+    "replace_graph_stores_a_subgraph_node",
+    "replace_graph_refuses_a_bad_subgraph_node",
+    "delete_workspace_refuses_a_graph_a_subgraph_node_holds",
 ];
 
 /// Runs one case by name against an already-loaded store.
@@ -2121,6 +2127,19 @@ async fn run_case_inline<S: WriteStore>(name: &str, store: &S) {
         }
         "a_waiting_run_is_live_everywhere_a_live_run_is" => {
             boxed(a_waiting_run_is_live_everywhere_a_live_run_is, store).await;
+        }
+        "replace_graph_stores_a_subgraph_node" => {
+            boxed(replace_graph_stores_a_subgraph_node, store).await;
+        }
+        "replace_graph_refuses_a_bad_subgraph_node" => {
+            boxed(replace_graph_refuses_a_bad_subgraph_node, store).await;
+        }
+        "delete_workspace_refuses_a_graph_a_subgraph_node_holds" => {
+            boxed(
+                delete_workspace_refuses_a_graph_a_subgraph_node_holds,
+                store,
+            )
+            .await;
         }
         other => panic!("unknown conformance case `{other}`; CASES and run_case disagree"),
     }
@@ -53884,4 +53903,385 @@ mod tests {
             run_workspace_read_case(name, &MemStore::demo()).await;
         }
     }
+}
+
+/// MOD-143 S6: a subgraph node's two columns round-trip through `replace_graph` on a kept node (the
+/// in-place `UPDATE`) and on a new one (the shared insert), read back by `graph_body`; a kept node
+/// then clears both.
+async fn replace_graph_stores_a_subgraph_node<S: WriteStore>(store: &S) {
+    const CASE: &str = "replace_graph_stores_a_subgraph_node";
+    let (child, _) = scratch_graph(CASE, store, "sg-store-child", &["implement"]).await;
+    let (graph, phases) =
+        scratch_graph(CASE, store, "sg-store-parent", &["plan", "children"]).await;
+    let mut body = body_now(CASE, store, graph).await;
+    body.nodes[1].phase.subgraph_graph_id = Some(child);
+    body.nodes[1].phase.subgraph_source = Some(crate::model::SubgraphSource::Children);
+    let mut planned = new_phase(graph, 2, "planned");
+    planned.subgraph_graph_id = Some(child);
+    planned.subgraph_source = Some(crate::model::SubgraphSource::Planner);
+    let planned_id = planned.id;
+    body.nodes.push(bare_node(planned));
+    body.edges = vec![
+        graph_edge(graph, phases[0].id, phases[1].id, EdgeKind::Next),
+        graph_edge(graph, phases[1].id, planned_id, EdgeKind::Next),
+    ];
+    let answer = applied(
+        CASE,
+        store
+            .replace_graph(graph, body.graph.revision, body.clone())
+            .await
+            .expect(CASE),
+    );
+    for (got, want) in answer.nodes.iter().zip(&body.nodes) {
+        let want = StepGraphPhase {
+            updated_at: got.phase.updated_at,
+            ..want.phase.clone()
+        };
+        assert_eq!(
+            got.phase, want,
+            "{CASE}: `{}` round-trips its subgraph columns",
+            want.name
+        );
+    }
+    assert_eq!(
+        body_now(CASE, store, graph).await,
+        answer,
+        "{CASE}: graph_body reads the same"
+    );
+
+    let mut cleared = answer.clone();
+    cleared.nodes[1].phase.subgraph_graph_id = None;
+    cleared.nodes[1].phase.subgraph_source = None;
+    let stored = applied(
+        CASE,
+        store
+            .replace_graph(graph, answer.graph.revision, cleared)
+            .await
+            .expect(CASE),
+    );
+    assert_eq!(
+        (
+            stored.nodes[1].phase.subgraph_graph_id,
+            stored.nodes[1].phase.subgraph_source
+        ),
+        (None, None),
+        "{CASE}: a kept node clears both columns"
+    );
+    assert_eq!(
+        stored.nodes[2].phase.subgraph_source,
+        Some(crate::model::SubgraphSource::Planner),
+        "{CASE}: `planner` is stored (MOD-140 runs it)"
+    );
+
+    // `fk_step_graph_phase_subgraph` is NO ACTION: a project delete that takes both graphs passes.
+    store.delete_project(ids::PROJECT_HTUI).await.expect(CASE);
+    for gone in [graph, child] {
+        assert!(
+            store.graph_body(gone).await.expect(CASE).is_none(),
+            "{CASE}: graph {gone} went with its project"
+        );
+    }
+}
+
+/// MOD-143 S6: `replace_graph` refuses a bad subgraph node, each in the one sentence both stores
+/// give, and writes nothing: half set, split `compete`, a palette node, its own graph, an unknown
+/// graph, an override graph, and a graph the parent's scope cannot reach (a workspace graph naming
+/// another workspace's, a project graph naming another project's).
+async fn replace_graph_refuses_a_bad_subgraph_node<S: WriteStore>(store: &S) {
+    const CASE: &str = "replace_graph_refuses_a_bad_subgraph_node";
+    let (child, _) = scratch_graph(CASE, store, "sg-bad-child", &["implement"]).await;
+    let (graph, _) = scratch_graph(CASE, store, "sg-bad-parent", &["plan", "children"]).await;
+    let before = body_now(CASE, store, graph).await;
+    let refused = |edit: &dyn Fn(&mut StepGraphPhase)| {
+        let mut body = before.clone();
+        edit(&mut body.nodes[1].phase);
+        body
+    };
+    let whole = |phase: &mut StepGraphPhase| {
+        phase.subgraph_graph_id = Some(child);
+        phase.subgraph_source = Some(crate::model::SubgraphSource::Children);
+    };
+
+    let half = refused(&|phase| phase.subgraph_graph_id = Some(child));
+    constraint_exactly(
+        CASE,
+        store
+            .replace_graph(graph, before.graph.revision, half)
+            .await,
+        &subgraph_half_set("children"),
+        "a graph and no source",
+    );
+    let half = refused(&|phase| {
+        phase.subgraph_source = Some(crate::model::SubgraphSource::Children);
+    });
+    constraint_exactly(
+        CASE,
+        store
+            .replace_graph(graph, before.graph.revision, half)
+            .await,
+        &subgraph_half_set("children"),
+        "a source and no graph",
+    );
+    let compete = refused(&|phase| {
+        whole(phase);
+        phase.split = Split::Compete;
+        phase.fan_out = 2;
+    });
+    constraint_exactly(
+        CASE,
+        store
+            .replace_graph(graph, before.graph.revision, compete)
+            .await,
+        &subgraph_with_split("children", Split::Compete),
+        "split compete",
+    );
+    let mut palette = refused(&|phase| {
+        whole(phase);
+        phase.palette = true;
+    });
+    palette.edges.clear();
+    constraint_exactly(
+        CASE,
+        store
+            .replace_graph(graph, before.graph.revision, palette)
+            .await,
+        &subgraph_with_split("children", Split::None),
+        "a palette node",
+    );
+    let own = refused(&|phase| {
+        whole(phase);
+        phase.subgraph_graph_id = Some(phase.graph_id);
+    });
+    constraint_exactly(
+        CASE,
+        store.replace_graph(graph, before.graph.revision, own).await,
+        &subgraph_names_its_own_graph("children"),
+        "its own graph",
+    );
+    let unknown_id = StepGraphId::new();
+    let mut unknown = before.clone();
+    whole(&mut unknown.nodes[1].phase);
+    unknown.nodes[1].phase.subgraph_graph_id = Some(unknown_id);
+    constraint_exactly(
+        CASE,
+        store
+            .replace_graph(graph, before.graph.revision, unknown)
+            .await,
+        &references_no_row(
+            "step_graph_phase.subgraph_graph_id",
+            unknown_id,
+            "step_graph",
+        ),
+        "an unknown graph",
+    );
+    let clone = store
+        .create_step_graph(scoped_graph(
+            GraphScope::Project(ids::PROJECT_HTUI),
+            "sg-bad-override",
+            true,
+        ))
+        .await
+        .expect(CASE);
+    let mut overridden = before.clone();
+    whole(&mut overridden.nodes[1].phase);
+    overridden.nodes[1].phase.subgraph_graph_id = Some(clone.id);
+    constraint_exactly(
+        CASE,
+        store
+            .replace_graph(graph, before.graph.revision, overridden)
+            .await,
+        &subgraph_graph_is_override("children", clone.id),
+        "an override graph",
+    );
+    let elsewhere = store
+        .create_step_graph(scoped_graph(
+            GraphScope::Project(ids::PROJECT_AGY),
+            "sg-bad-elsewhere",
+            false,
+        ))
+        .await
+        .expect(CASE);
+    let mut foreign = before.clone();
+    whole(&mut foreign.nodes[1].phase);
+    foreign.nodes[1].phase.subgraph_graph_id = Some(elsewhere.id);
+    constraint_exactly(
+        CASE,
+        store
+            .replace_graph(graph, before.graph.revision, foreign)
+            .await,
+        &subgraph_graph_out_of_scope("children", elsewhere.id),
+        "another project's graph",
+    );
+    assert_eq!(
+        body_now(CASE, store, graph).await,
+        before,
+        "{CASE}: nothing was written"
+    );
+
+    // A workspace graph reaches its own workspace's graphs and the library, never another
+    // workspace's, even one its project is linked to.
+    let ours = linked_workspace(CASE, store, "sg-bad-ours", ids::PROJECT_HTUI).await;
+    let theirs = linked_workspace(CASE, store, "sg-bad-theirs", ids::PROJECT_HTUI).await;
+    let holder = store
+        .create_step_graph(scoped_graph(
+            GraphScope::Workspace(ours),
+            "sg-bad-holder",
+            false,
+        ))
+        .await
+        .expect(CASE);
+    store
+        .create_phase(&new_phase(holder.id, 0, "children"))
+        .await
+        .expect(CASE);
+    let target = store
+        .create_step_graph(scoped_graph(
+            GraphScope::Workspace(theirs),
+            "sg-bad-target",
+            false,
+        ))
+        .await
+        .expect(CASE);
+    let held = body_now(CASE, store, holder.id).await;
+    let mut across = held.clone();
+    whole(&mut across.nodes[0].phase);
+    across.nodes[0].phase.subgraph_graph_id = Some(target.id);
+    constraint_exactly(
+        CASE,
+        store
+            .replace_graph(holder.id, held.graph.revision, across)
+            .await,
+        &subgraph_graph_out_of_scope("children", target.id),
+        "another workspace's graph",
+    );
+    let mut project = held.clone();
+    whole(&mut project.nodes[0].phase);
+    constraint_exactly(
+        CASE,
+        store
+            .replace_graph(holder.id, held.graph.revision, project)
+            .await,
+        &subgraph_graph_out_of_scope("children", child),
+        "a project's graph from a workspace graph",
+    );
+    let library = store
+        .create_step_graph(scoped_graph(GraphScope::Library, "sg-bad-library", false))
+        .await
+        .expect(CASE);
+    let mut reachable = held.clone();
+    whole(&mut reachable.nodes[0].phase);
+    reachable.nodes[0].phase.subgraph_graph_id = Some(library.id);
+    applied(
+        CASE,
+        store
+            .replace_graph(holder.id, held.graph.revision, reachable)
+            .await
+            .expect(CASE),
+    );
+}
+
+/// MOD-143 S6: `delete_workspace` refuses while a subgraph node of a graph that stays names one of
+/// its graphs (`fk_step_graph_phase_subgraph` does not cascade), naming the holder graph and its
+/// owner, and deletes nothing; a holder graph of the workspace itself goes with it and does not
+/// hold.
+async fn delete_workspace_refuses_a_graph_a_subgraph_node_holds<S: WriteStore>(store: &S) {
+    const CASE: &str = "delete_workspace_refuses_a_graph_a_subgraph_node_holds";
+    let workspace = linked_workspace(CASE, store, "sg-held-ws", ids::PROJECT_HTUI).await;
+    let held = store
+        .create_step_graph(scoped_graph(
+            GraphScope::Workspace(workspace),
+            "sg-held-flow",
+            false,
+        ))
+        .await
+        .expect(CASE);
+    store
+        .create_phase(&new_phase(held.id, 0, "plan"))
+        .await
+        .expect(CASE);
+    let inner = store
+        .create_step_graph(scoped_graph(
+            GraphScope::Workspace(workspace),
+            "sg-held-inner",
+            false,
+        ))
+        .await
+        .expect(CASE);
+    store
+        .create_phase(&new_phase(inner.id, 0, "children"))
+        .await
+        .expect(CASE);
+    let mut body = body_now(CASE, store, inner.id).await;
+    body.nodes[0].phase.subgraph_graph_id = Some(held.id);
+    body.nodes[0].phase.subgraph_source = Some(crate::model::SubgraphSource::Children);
+    applied(
+        CASE,
+        store
+            .replace_graph(inner.id, body.graph.revision, body)
+            .await
+            .expect(CASE),
+    );
+    let (holder, _) = scratch_graph(CASE, store, "sg-holder", &["children"]).await;
+    let mut body = body_now(CASE, store, holder).await;
+    body.nodes[0].phase.subgraph_graph_id = Some(held.id);
+    body.nodes[0].phase.subgraph_source = Some(crate::model::SubgraphSource::Children);
+    let holding = applied(
+        CASE,
+        store
+            .replace_graph(holder, body.graph.revision, body)
+            .await
+            .expect(CASE),
+    );
+    let slug = store
+        .project(ids::PROJECT_HTUI)
+        .await
+        .expect(CASE)
+        .unwrap_or_else(|| panic!("{CASE}: the fixture project"))
+        .slug;
+    let reach = store
+        .delete_reach(DeleteTarget::Workspace(workspace))
+        .await
+        .expect(CASE);
+
+    assert_eq!(
+        store.delete_workspace(workspace).await,
+        Err(StoreError::Constraint(workspace_graph_is_held_by_graph(
+            "sg-held-flow",
+            "sg-holder",
+            &format!("project `{slug}`"),
+        ))),
+        "{CASE}: a project graph's subgraph node holds the graph"
+    );
+    assert_eq!(
+        store
+            .delete_reach(DeleteTarget::Workspace(workspace))
+            .await
+            .expect(CASE),
+        reach,
+        "{CASE}: nothing was deleted"
+    );
+    assert!(
+        store.graph_body(held.id).await.expect(CASE).is_some(),
+        "{CASE}: the graph is still there"
+    );
+
+    let mut released = holding.clone();
+    released.nodes[0].phase.subgraph_graph_id = None;
+    released.nodes[0].phase.subgraph_source = None;
+    applied(
+        CASE,
+        store
+            .replace_graph(holder, holding.graph.revision, released)
+            .await
+            .expect(CASE),
+    );
+    store.delete_workspace(workspace).await.expect(CASE);
+    assert!(
+        store.graph_body(held.id).await.expect(CASE).is_none(),
+        "{CASE}: the graph went with its workspace, its in-workspace holder too"
+    );
+    assert!(
+        store.graph_body(inner.id).await.expect(CASE).is_none(),
+        "{CASE}: the in-workspace holder went too"
+    );
 }

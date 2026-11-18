@@ -74,7 +74,7 @@ async fn demo_store_loads_the_fixture() {
     );
     assert_eq!(
         conformance::CASES.len(),
-        435,
+        438,
         "B.9's fifteen cases, MOD-2's five store-seam cases (plan D3), milestone 7's two quota \
          cases (plans D67 and D74), milestone 9's `set_step_prompt`, MOD-15 milestone 1's \
          twelve, one per entity group (plan D12), milestone 2's seed case (plan D7), MOD-4 \
@@ -160,7 +160,9 @@ async fn demo_store_loads_the_fixture() {
          verbs and a carried stamp (D3-D5, A2), and MOD-166 M2 R1a's two for an amend's \
          compare-and-set (D3, D5), and MOD-135 M1's five for the close-out row, the landed-work \
          law, the checklist and the accepted close-out (S1-S8), and MOD-143 T1's three for the \
-         waiting run's slot, overlap and liveness and a child run's parent link (S1, S3-S5)"
+         waiting run's slot, overlap and liveness and a child run's parent link (S1, S3-S5), and \
+         MOD-143 T2's three for the stored subgraph node, its refusals and its hold on a \
+         workspace's graph (S6)"
     );
     assert_eq!(
         conformance::READ_CASES.len(),
