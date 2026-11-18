@@ -3,17 +3,17 @@ source: crates/htui/tests/queue_settings.rs
 expression: "bench.render_section(&section, 100)"
 ---
  project vulkan-tutorials
-   run cap         unbounded
-▌  batch cap       1.5
-                   USD · now unbounded
+   run cap          unbounded
+▌  batch cap        1.5
+                    USD · now unbounded
  all boxes
-   min budget      none
-   max concurrent  2 (default)
-   window          not set · stored, not enforced
+   min budget       none
+   max concurrent   2 (default)
+   window           not set · stored, not enforced
+   quiet after      120 s (default)
+   no worker after  150 s (default)
  this box (DESKTOP-HTUI)
-   max concurrent  2
-
-
+   max concurrent   2
 
 
 

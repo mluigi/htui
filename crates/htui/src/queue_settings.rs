@@ -27,7 +27,7 @@ use crate::store_worker::{StoreReply, StoreRequest};
 /// `PartialEq` only: [`Project`] derives no `Eq`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct QueueSettingsSnapshot {
-    /// [`QueueSetting::APP_KEYS`], in that order: always three entries.
+    /// [`QueueSetting::APP_KEYS`], in that order: always five entries.
     pub app: Vec<QueueAppEntry>,
     /// Each scope project that still names a row, in scope order.
     pub projects: Vec<QueueProjectEntry>,
