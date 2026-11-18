@@ -1,6 +1,11 @@
 -- 0047_run_hints.sql - MOD-43 milestone 2 (plan P1). Forward-only (R-STO-5).
 -- Depends on 0001_init.sql (run, run_step, session_event), 0011_permission_relay.sql
--- (step_permission, run_command) and 0017_follow_up.sql (follow_up_window).
+-- (step_permission, run_command), 0017_follow_up.sql (follow_up_window), 0029_divided_fanout.sql
+-- (run_plan), 0039_integration.sql (integration) and 0043_run_collect.sql (run_collect).
+--
+-- History: the M2 fix round (R1a) added run_collect, integration and run_plan to the row
+-- triggers in place, before this migration left its branch; a scratch database that applied the
+-- earlier text fails sqlx's checksum and is re-created.
 --
 -- A box follows a run another box executes by listening on channel htui_hint: every write to a
 -- run's rows sends a short hint naming what moved, and the listener re-reads it. A hint carries
@@ -8,8 +13,9 @@
 -- ASCII and space-separated, with no JSON, at most about 112 bytes (Postgres allows 8000):
 --
 --   e <item> <run> <step>   rows of session_event landed for <step>
---   r <item> <run>          a row of run, run_step, step_permission, run_command or
---                           follow_up_window of <run> was inserted or updated
+--   r <item> <run>          a row of run, run_step, step_permission, run_command,
+--                           follow_up_window, run_collect, integration or run_plan of <run>
+--                           was inserted or updated
 --
 -- <item> is '-' when run.item_id is NULL (a free-standing chat). A notification is sent at
 -- commit and Postgres folds identical payloads within one transaction, so two updates of one run
@@ -56,7 +62,8 @@ CREATE TRIGGER trg_session_event_hint AFTER INSERT ON session_event
     FOR EACH STATEMENT EXECUTE FUNCTION htui_hint_events();
 
 DO $$ DECLARE t text; BEGIN
-  FOREACH t IN ARRAY ARRAY['run','run_step','step_permission','run_command','follow_up_window']
+  FOREACH t IN ARRAY ARRAY['run','run_step','step_permission','run_command','follow_up_window',
+                           'run_collect','integration','run_plan']
   LOOP EXECUTE format('CREATE TRIGGER trg_%s_hint AFTER INSERT OR UPDATE ON %I
                        FOR EACH ROW EXECUTE FUNCTION htui_hint_row()', t, t);
   END LOOP; END $$;

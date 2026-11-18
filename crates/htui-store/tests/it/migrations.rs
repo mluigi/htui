@@ -10764,8 +10764,8 @@ async fn migration_0046_lets_each_box_hold_one_local_target() {
     db.drop_db().await;
 }
 
-/// MOD-43 M2 (P1): `0047_run_hints.sql` over a v46 schema. Six triggers notify `htui_hint`:
-/// `trg_session_event_hint` once per statement over its `NEW TABLE` transition, and the five on
+/// MOD-43 M2 (P1, R1a): `0047_run_hints.sql` over a v46 schema. Nine triggers notify `htui_hint`:
+/// `trg_session_event_hint` once per statement over its `NEW TABLE` transition, and the eight on
 /// the run's other rows once per inserted or updated row, after the write.
 #[tokio::test]
 async fn migration_0047_adds_the_hint_triggers() {
@@ -10813,8 +10813,11 @@ async fn migration_0047_adds_the_hint_triggers() {
         triggers().await,
         vec![
             row("follow_up_window"),
+            row("integration"),
+            row("run_collect"),
             row("run_command"),
             row("run"),
+            row("run_plan"),
             row("run_step"),
             (
                 "session_event".to_owned(),
@@ -10825,7 +10828,7 @@ async fn migration_0047_adds_the_hint_triggers() {
             ),
             row("step_permission"),
         ],
-        "session_event's is statement-level AFTER INSERT over a NEW TABLE; the other five are \
+        "session_event's is statement-level AFTER INSERT over a NEW TABLE; the other eight are \
          row-level AFTER INSERT OR UPDATE"
     );
 

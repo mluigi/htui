@@ -4807,7 +4807,11 @@ impl HintSlot {
         if self.enabled
             && let Some(pg) = backend.writable()
         {
-            self.task = Some(tokio::spawn(hints::listen(pg.clone(), self.tx.clone())));
+            self.task = Some(tokio::spawn(hints::listen(
+                pg.clone(),
+                self.tx.clone(),
+                hints::HINT_PROBE,
+            )));
         }
     }
 

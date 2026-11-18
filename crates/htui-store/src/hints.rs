@@ -10,7 +10,7 @@
 use std::time::Duration;
 
 use htui_core::model::{ItemId, RunId, StepId};
-use htui_core::store::Result;
+use htui_core::store::{Result, StoreError};
 use sqlx::postgres::{PgListener, PgPoolOptions};
 use tokio::sync::mpsc;
 use uuid::Uuid;
@@ -23,6 +23,16 @@ pub const HINT_CHANNEL: &str = "htui_hint";
 
 /// How long [`listen`] waits after a failed connect or receive before it connects again.
 pub const HINT_RETRY: Duration = Duration::from_secs(5);
+
+/// How long a [`HintListener`] waits on a quiet connection before it probes it with `SELECT 1`.
+///
+/// A connection dropped by a NAT, a VPN or a laptop's sleep sends no FIN or RST, so without a
+/// probe the wait would never end and the hearer would never catch up.
+pub const HINT_PROBE: Duration = Duration::from_secs(30);
+
+/// The longest a probe may take before the connection counts as lost; a probe interval below it
+/// bounds it instead.
+pub const HINT_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// One notification on [`HINT_CHANNEL`], parsed.
 ///
@@ -39,8 +49,9 @@ pub enum Hint {
         /// The step the rows belong to.
         step: StepId,
     },
-    /// A row of `run`, `run_step`, `step_permission`, `run_command` or `follow_up_window` of
-    /// `run` was inserted or updated (payload `r <item> <run>`).
+    /// A row of `run`, `run_step`, `step_permission`, `run_command`, `follow_up_window`,
+    /// `run_collect`, `integration` or `run_plan` of `run` was inserted or updated (payload
+    /// `r <item> <run>`).
     Rows {
         /// The run's item, `None` for a free-standing chat.
         item: Option<ItemId>,
@@ -88,27 +99,31 @@ pub enum Heard {
     Listening,
     /// One hint.
     Hint(Hint),
-    /// The listener lost its connection and could not get one back: the sentence says why.
-    /// [`listen`] tries again after [`HINT_RETRY`].
+    /// The listener lost its connection and could not get one back, or its probe had no answer:
+    /// the sentence says why. [`listen`] tries again after [`HINT_RETRY`].
     Lost(String),
 }
 
 /// A `LISTEN` on [`HINT_CHANNEL`] over a dedicated connection.
 ///
 /// The connection comes from a pool of its own, of at most one connection, so the store's pool
-/// is never touched: a TUI holds its pool's connections plus this one.
+/// is never touched: a TUI holds its pool's connections plus this one. A connection quiet for a
+/// probe interval is probed (see [`HINT_PROBE`]).
 #[derive(Debug)]
 pub struct HintListener {
     listener: PgListener,
+    probe: Duration,
 }
 
 impl HintListener {
-    /// Connects to `store`'s server with `store`'s options and listens on [`HINT_CHANNEL`].
+    /// Connects to `store`'s server with `store`'s options and listens on [`HINT_CHANNEL`],
+    /// probing the connection after every `probe` without a message ([`HINT_PROBE`] in
+    /// production).
     ///
     /// # Errors
     ///
     /// The connect's or the `LISTEN`'s error, mapped as every store error is.
-    pub async fn connect(store: &PgStore) -> Result<Self> {
+    pub async fn connect(store: &PgStore, probe: Duration) -> Result<Self> {
         let pool = PgPoolOptions::new()
             .max_connections(1)
             .min_connections(0)
@@ -118,21 +133,29 @@ impl HintListener {
             .connect_lazy_with((*store.pool().connect_options()).clone());
         let mut listener = PgListener::connect_with(&pool).await.map_err(map_sqlx)?;
         listener.listen(HINT_CHANNEL).await.map_err(map_sqlx)?;
-        Ok(Self { listener })
+        Ok(Self { listener, probe })
     }
 
     /// Waits for the next hint.
     ///
     /// A payload that does not parse is logged at `debug` and skipped. A lost connection that
     /// was re-established, `LISTEN` included, answers [`Heard::Listening`]: hints sent in between
-    /// are lost.
+    /// are lost. After a probe interval with nothing heard it runs `SELECT 1` on the connection
+    /// and waits again once that answers.
     ///
     /// # Errors
     ///
-    /// When the connection is lost and no new one could be made, or the server answers an error.
+    /// When the connection is lost and no new one could be made, the server answers an error, or
+    /// the probe fails or has no answer within [`HINT_PROBE_TIMEOUT`] (or the probe interval, if
+    /// shorter): a connection dropped without a FIN is only noticed that way.
     pub async fn next(&mut self) -> Result<Heard> {
         loop {
-            match self.listener.try_recv().await.map_err(map_sqlx)? {
+            let Ok(received) = tokio::time::timeout(self.probe, self.listener.try_recv()).await
+            else {
+                self.probe().await?;
+                continue;
+            };
+            match received.map_err(map_sqlx)? {
                 None => return Ok(Heard::Listening),
                 Some(notification) => match Hint::parse(notification.payload()) {
                     Some(hint) => return Ok(Heard::Hint(hint)),
@@ -144,16 +167,30 @@ impl HintListener {
             }
         }
     }
+
+    /// Runs `SELECT 1` on the listening connection within [`HINT_PROBE_TIMEOUT`] or the probe
+    /// interval, whichever is shorter. A notification that arrives meanwhile is buffered, and
+    /// the next [`HintListener::next`] returns it.
+    async fn probe(&mut self) -> Result<()> {
+        let within = HINT_PROBE_TIMEOUT.min(self.probe);
+        let probe = sqlx::query("SELECT 1").execute(&mut self.listener);
+        match tokio::time::timeout(within, probe).await {
+            Ok(answered) => answered.map(drop).map_err(map_sqlx),
+            Err(_) => Err(StoreError::Unreachable(format!(
+                "the listening connection did not answer a probe within {within:?}"
+            ))),
+        }
+    }
 }
 
-/// The listener task: connects, sends [`Heard::Listening`], then forwards every
-/// [`HintListener::next`].
+/// The listener task: connects with `probe` as [`HintListener::connect`] does, sends
+/// [`Heard::Listening`], then forwards every [`HintListener::next`].
 ///
-/// On an error it sends [`Heard::Lost`], waits [`HINT_RETRY`] and connects again, so it never
-/// ends on its own. It ends when `tx`'s receiver is dropped.
-pub async fn listen(store: PgStore, tx: mpsc::UnboundedSender<Heard>) {
+/// On an error, a failed probe included, it sends [`Heard::Lost`], waits [`HINT_RETRY`] and
+/// connects again, so it never ends on its own. It ends when `tx`'s receiver is dropped.
+pub async fn listen(store: PgStore, tx: mpsc::UnboundedSender<Heard>, probe: Duration) {
     loop {
-        let error = match HintListener::connect(&store).await {
+        let error = match HintListener::connect(&store, probe).await {
             Ok(mut listener) => {
                 if tx.send(Heard::Listening).is_err() {
                     return;
