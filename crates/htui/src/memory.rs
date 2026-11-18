@@ -25,7 +25,8 @@
 //! `htui_orch::isolate::git`'s `gix` reads, run off the runtime. A re-confirm moves a pin to that
 //! head only when the head still holds every pinned path ([`PinMove`]); a person's pin goes to the
 //! repo whose head holds the most of the paths (a tie: the primary, then id order, the capture's
-//! rule) and is refused, naming the missing paths, unless that repo holds all of them.
+//! rule) and is refused, naming the missing paths, unless that repo holds all of them. A person's
+//! save whose paths are the pin's own, in any order, keeps the pin and reads no repo.
 
 use std::path::PathBuf;
 
@@ -101,13 +102,21 @@ pub const PINS_NEED_A_REPO: &str = "pins need a git repo; this project has none"
 /// D5: a person's pin where no repo of the project is checked out on this box.
 pub const NO_CHECKOUT_HERE: &str = "no repo of this project is checked out on this box";
 
-/// D5: a person's pin whose chosen repo's head lacks `missing`; nothing was written.
+/// D5: a person's pin whose chosen repo's head lacks `missing`; nothing was written. `unread`
+/// names the repos checked out here that could not be read or have no head: they might hold the
+/// missing paths.
 #[must_use]
-pub fn not_at_head(repo: &str, branch: &str, missing: &[String]) -> String {
-    format!(
-        "not at {repo} {branch} head: {}; nothing was written",
-        missing.join(", ")
-    )
+pub fn not_at_head(repo: &str, branch: &str, missing: &[String], unread: &[String]) -> String {
+    let missing = missing.join(", ");
+    if unread.is_empty() {
+        format!("not at {repo} {branch} head: {missing}; nothing was written")
+    } else {
+        format!(
+            "not at {repo} {branch} head: {missing}; {} could not be read here and might hold \
+             them; nothing was written",
+            unread.join(", ")
+        )
+    }
 }
 
 /// D5: a person's pin where the only checkouts here have no head on their default branch.
@@ -128,6 +137,9 @@ pub fn unreadable_here(repo: &str, error: &str) -> String {
 pub enum PinMove {
     /// The pin's commit moved to its repo's head on this box, which holds every pinned path.
     Moved,
+    /// The pin's commit already was its repo's head on this box, which holds every pinned path:
+    /// nothing moved.
+    Unchanged,
     /// The re-confirm landed and the pin stayed where it was, so the sweep may flag the entry
     /// again.
     Kept {
@@ -463,10 +475,21 @@ pub async fn serve(backend: &Backend, request: &StoreRequest) -> Result<StoreRep
             let writer = write_access(backend)?;
             let me = backend.this_user().await?;
             let here = backend.box_info().await?.map(|row| row.box_id);
+            let paths = pin_paths(paths);
+            // Review M2: the pin's own paths, in any order, keep it where it is (a key-only edit
+            // moves no pin and reads no repo); a stale `expected` is refused by the write.
+            let held = entry(backend, *project, *id)
+                .await?
+                .and_then(|row| row.freshness.pin);
+            let pin = if paths.is_empty() {
+                MemoryPinChange::Clear
+            } else if held.is_some_and(|pin| same_paths(&pin.paths, &paths)) {
+                MemoryPinChange::Keep
+            } else {
+                MemoryPinChange::Set(person_pin(&writer, *project, here, paths).await?)
+            };
             let facts = MemoryFacts {
-                pin: person_pin(&writer, *project, here, paths)
-                    .await?
-                    .map_or(MemoryPinChange::Clear, MemoryPinChange::Set),
+                pin,
                 requirement_keys: keys.clone(),
             };
             match writer
@@ -588,6 +611,10 @@ async fn pin_move(
         return kept(PIN_NOT_CHECKED_OUT);
     };
     match head_holding(path, repo.default_branch, pin.paths.clone()).await {
+        // Review L7: a pin already at the head is not "moved" to the same commit.
+        Ok(Some(head)) if head.held.len() == pin.paths.len() && head.commit == pin.commit => {
+            Ok((PinMove::Unchanged, None))
+        }
         Ok(Some(head)) if head.held.len() == pin.paths.len() => {
             Ok((PinMove::Moved, Some(head.commit)))
         }
@@ -600,10 +627,28 @@ async fn pin_move(
     }
 }
 
-/// D5: a person's pin over `raw` paths, or `None` for no paths (which clears the pin). Every
-/// project repo with a checkout here is read; the pin goes to the repo whose head holds the most
-/// of the paths (a tie: the primary, then id order, the capture's `pin_of` rule), and is refused
-/// unless that repo holds every one.
+/// D5: `raw` paths normalised, in the order given, without repeats. A path that does not
+/// normalise is passed on as typed: the store refuses it.
+fn pin_paths(raw: &[String]) -> Vec<String> {
+    let mut paths: Vec<String> = Vec::new();
+    for raw in raw {
+        let path = normalise_pin_path(raw).unwrap_or_else(|| raw.clone());
+        if !paths.contains(&path) {
+            paths.push(path);
+        }
+    }
+    paths
+}
+
+/// Whether `a` and `b` hold the same paths, in any order (neither holds a repeat).
+fn same_paths(a: &[String], b: &[String]) -> bool {
+    a.len() == b.len() && a.iter().all(|path| b.contains(path))
+}
+
+/// D5: a person's pin over `paths` (normalised, at least one). Every project repo with a
+/// checkout here is read; the pin goes to the repo whose head holds the most of the paths (a tie:
+/// the primary, then id order, the capture's `pin_of` rule), and is refused unless that repo
+/// holds every one.
 ///
 /// # Errors
 /// [`StoreError::Constraint`] with [`PINS_NEED_A_REPO`], [`NO_CHECKOUT_HERE`],
@@ -612,19 +657,8 @@ async fn person_pin(
     writer: &Writer,
     project: ProjectId,
     here: Option<BoxId>,
-    raw: &[String],
-) -> Result<Option<NewMemoryPin>> {
-    let mut paths: Vec<String> = Vec::new();
-    for raw in raw {
-        // A path that does not normalise is passed on as typed: the store refuses it.
-        let path = normalise_pin_path(raw).unwrap_or_else(|| raw.clone());
-        if !paths.contains(&path) {
-            paths.push(path);
-        }
-    }
-    if paths.is_empty() {
-        return Ok(None);
-    }
+    paths: Vec<String>,
+) -> Result<NewMemoryPin> {
     let mut repos = writer.repos(project).await?;
     if repos.is_empty() {
         return Err(StoreError::Constraint(PINS_NEED_A_REPO.to_owned()));
@@ -632,6 +666,8 @@ async fn person_pin(
     repos.sort_by_key(|repo| (!repo.is_primary, repo.id));
     let mut best: Option<(Repo, Head)> = None;
     let mut problem: Option<String> = None;
+    // Review L6: the repos read here without an answer, named when a path is missing.
+    let mut unread: Vec<String> = Vec::new();
     for repo in repos {
         let Some(path) = checkout(writer, repo.id, here).await? else {
             continue;
@@ -647,9 +683,11 @@ async fn person_pin(
             }
             Ok(None) => {
                 problem.get_or_insert_with(|| no_head_here(&repo.name, &repo.default_branch));
+                unread.push(repo.name);
             }
             Err(err) => {
                 problem.get_or_insert_with(|| unreadable_here(&repo.name, &err));
+                unread.push(repo.name);
             }
         }
     }
@@ -668,13 +706,14 @@ async fn person_pin(
             &repo.name,
             &repo.default_branch,
             &missing,
+            &unread,
         )));
     }
-    Ok(Some(NewMemoryPin {
+    Ok(NewMemoryPin {
         repo_id: repo.id,
         commit: head.commit,
         paths,
-    }))
+    })
 }
 
 /// The writer, or the refusal every memory write answers offline, before anything is sent.
@@ -750,17 +789,18 @@ async fn clash(
 #[cfg(test)]
 mod tests {
     use super::{
-        DETAIL_NAME, MemoryWrite, NO_CHECKOUT_HERE, PIN_PATH_GONE, PINS_NEED_A_REPO, PinMove,
-        READ_NAME, REQUEST_NAMES, WRITE_NAMES, is_write, not_at_head, serve, states,
+        DETAIL_NAME, MemoryWrite, NO_CHECKOUT_HERE, PIN_NO_HEAD, PIN_NOT_CHECKED_OUT,
+        PIN_PATH_GONE, PIN_REPO_GONE, PINS_NEED_A_REPO, PinMove, READ_NAME, REQUEST_NAMES,
+        WRITE_NAMES, is_write, not_at_head, pin_move, serve, states,
     };
     use crate::store_worker::{self, StoreReply, StoreRequest};
     use chrono::Utc;
     use htui_core::fixtures::ids;
     use htui_core::model::{
-        CAPTURE_KEY, MemoryBody, MemoryCitation, MemoryEntry, MemoryEntryId, MemoryEvidence,
-        MemoryFacts, MemoryKind, MemoryPinChange, MemoryState, MemorySubject, NewMemoryPin,
-        NewRepo, NewRunMemory, NewRunStep, ProjectId, Repo, RepoBoxPath, RepoId, RunMemoryWrite,
-        StepId, StepRole,
+        BoxId, CAPTURE_KEY, MemoryBody, MemoryCitation, MemoryEntry, MemoryEntryId, MemoryEvidence,
+        MemoryFacts, MemoryKind, MemoryPin, MemoryPinChange, MemoryState, MemorySubject,
+        NewMemoryPin, NewRepo, NewRunMemory, NewRunStep, ProjectId, Repo, RepoBoxPath, RepoId,
+        RunMemoryWrite, StepId, StepRole,
     };
     use htui_core::scrub::MinimalScrubber;
     use htui_core::store::{
@@ -918,13 +958,25 @@ mod tests {
             .expect("the entry is listed")
     }
 
-    /// Pins `entry` to `repo` at `commit` over `paths`, through the store.
+    /// Pins `entry` to `repo` at `commit` over `paths`, through the store, from the demo box.
     async fn pin(
         store: &MemStore,
         entry: &MemoryEntry,
         repo: &Repo,
         commit: &str,
         paths: &[&str],
+    ) -> MemoryEntry {
+        pin_from(store, entry, repo, commit, paths, Some(ids::BOX)).await
+    }
+
+    /// As [`pin`], from box `from`.
+    async fn pin_from(
+        store: &MemStore,
+        entry: &MemoryEntry,
+        repo: &Repo,
+        commit: &str,
+        paths: &[&str],
+        from: Option<BoxId>,
     ) -> MemoryEntry {
         let facts = MemoryFacts {
             pin: MemoryPinChange::Set(NewMemoryPin {
@@ -935,7 +987,7 @@ mod tests {
             requirement_keys: Vec::new(),
         };
         match store
-            .set_memory_facts(entry.id, entry.version, facts, ids::USER, Some(ids::BOX))
+            .set_memory_facts(entry.id, entry.version, facts, ids::USER, from)
             .await
             .expect("the pin lands")
         {
@@ -1712,7 +1764,8 @@ mod tests {
             not_at_head(
                 "core",
                 &repo.default_branch,
-                &["nope".to_owned(), "gone/x".to_owned()]
+                &["nope".to_owned(), "gone/x".to_owned()],
+                &[]
             )
         );
         assert!(refusal.contains("nope, gone/x"), "{refusal}");
@@ -1783,5 +1836,244 @@ mod tests {
             }
         }
         assert_eq!(stored(&backend, alpha.id).await.version, 2);
+    }
+
+    /// A repo of `htui` named `name` on branch `branch`, its checkout on the demo box at `dir`,
+    /// or nowhere for `None`.
+    async fn repo_at(store: &MemStore, name: &str, branch: &str, dir: Option<&TempDir>) -> Repo {
+        let repo = store
+            .create_repo(NewRepo {
+                id: RepoId::new(),
+                project_id: ids::PROJECT_HTUI,
+                name: name.to_owned(),
+                remote_url: None,
+                default_branch: branch.to_owned(),
+                is_primary: false,
+            })
+            .await
+            .expect("the repo lands");
+        if let Some(dir) = dir {
+            store
+                .upsert_repo_box_path(&RepoBoxPath {
+                    repo_id: repo.id,
+                    box_id: ids::BOX,
+                    local_path: dir.path().display().to_string(),
+                    updated_at: Utc::now(),
+                })
+                .await
+                .expect("the checkout lands");
+        }
+        repo
+    }
+
+    /// The key of the demo's `REQ_STO_1`, a requirement of `htui`.
+    async fn demo_key(store: &MemStore) -> String {
+        store
+            .requirement(ids::REQ_STO_1)
+            .await
+            .expect("the requirement reads")
+            .expect("the demo holds it")
+            .key
+    }
+
+    /// A commit of 40 hex digits no repository holds.
+    const ELSEWHERE: &str = "0123456789abcdef0123456789abcdef01234567";
+
+    /// Review M2: a key-only edit sends the pin's paths back (in any order, as typed): the pin
+    /// keeps its commit and its box, and no repo is read; changed paths still re-pin at the head.
+    #[tokio::test]
+    async fn a_key_only_edit_keeps_the_pin_and_changed_paths_repin() {
+        let (store, backend) = seeded();
+        let (dir, repo) = checkout(&store, "core", true).await;
+        commit_file(dir.path(), "g", "two\n", "two");
+        let first = head_of(&dir, &repo);
+        let alpha = created(&backend, "Alpha").await;
+        let alpha = pin_from(&store, &alpha, &repo, &first, &["f", "g"], None).await;
+        commit_file(dir.path(), "h", "three\n", "three");
+        let head = head_of(&dir, &repo);
+        assert_ne!(head, first);
+        let key = demo_key(&store).await;
+
+        let written = landed(
+            &backend,
+            &facts(alpha.id, alpha.version, &["./g", "f"], &[key.as_str()]),
+        )
+        .await;
+
+        assert_eq!(written, MemoryWrite::FactsSet { id: alpha.id });
+        let row = stored(&backend, alpha.id).await;
+        let held = row.freshness.pin.clone().expect("still pinned");
+        assert_eq!(held.commit, first, "the pin did not move to the head");
+        assert_eq!(held.box_id, None, "nor to this box");
+        assert_eq!(held.paths, ["f", "g"]);
+        assert_eq!(
+            row.freshness
+                .stamps
+                .iter()
+                .map(|stamp| stamp.key.as_str())
+                .collect::<Vec<_>>(),
+            [key.as_str()]
+        );
+
+        let written = landed(
+            &backend,
+            &facts(row.id, row.version, &["f", "g", "h"], &[key.as_str()]),
+        )
+        .await;
+
+        assert_eq!(written, MemoryWrite::FactsSet { id: alpha.id });
+        let held = stored(&backend, alpha.id)
+            .await
+            .freshness
+            .pin
+            .expect("pinned");
+        assert_eq!(held.commit, head, "changed paths re-pin at the head");
+        assert_eq!(held.box_id, Some(ids::BOX));
+        assert_eq!(held.paths, ["f", "g", "h"]);
+    }
+
+    /// Review M2: a key-only edit lands where no repo of the project is checked out.
+    #[tokio::test]
+    async fn a_key_only_edit_lands_off_checkout() {
+        let (store, backend) = seeded();
+        let repo = repo_at(&store, "elsewhere", "main", None).await;
+        let alpha = created(&backend, "Alpha").await;
+        let alpha = pin(&store, &alpha, &repo, ELSEWHERE, &["f"]).await;
+        let key = demo_key(&store).await;
+
+        let written = landed(
+            &backend,
+            &facts(alpha.id, alpha.version, &["f"], &[key.as_str()]),
+        )
+        .await;
+
+        assert_eq!(written, MemoryWrite::FactsSet { id: alpha.id });
+        let row = stored(&backend, alpha.id).await;
+        assert_eq!(row.version, alpha.version + 1);
+        let held = row.freshness.pin.expect("still pinned");
+        assert_eq!(
+            (held.repo_id, held.commit.as_str()),
+            (Some(repo.id), ELSEWHERE)
+        );
+        assert_eq!(
+            refused(&backend, &facts(row.id, row.version, &["f", "g"], &[])).await,
+            NO_CHECKOUT_HERE,
+            "changed paths still need a checkout"
+        );
+    }
+
+    /// D5: a re-confirm keeps a pin whose repo is gone, not checked out here, or has no head on
+    /// its branch, and says which.
+    #[tokio::test]
+    async fn reconfirm_keeps_a_pin_it_cannot_read_and_says_why() {
+        let (store, backend) = seeded();
+        let writer = backend.writer().expect("the demo writes");
+        let gone = MemoryPin {
+            repo_id: None,
+            commit: ELSEWHERE.to_owned(),
+            paths: vec!["f".to_owned()],
+            box_id: None,
+        };
+        let moved = pin_move(&writer, ids::PROJECT_HTUI, Some(ids::BOX), &gone)
+            .await
+            .expect("the move reads");
+        assert_eq!(moved, (PinMove::Kept { why: PIN_REPO_GONE }, None));
+
+        let away = repo_at(&store, "away", "main", None).await;
+        let dir = tempfile::tempdir().expect("a checkout directory");
+        repo_with_one_commit(dir.path());
+        let headless = repo_at(&store, "headless", "no-such-branch", Some(&dir)).await;
+        for (repo, why) in [(away, PIN_NOT_CHECKED_OUT), (headless, PIN_NO_HEAD)] {
+            let alpha = created(&backend, &format!("Entry {}", repo.name)).await;
+            let alpha = pin(&store, &alpha, &repo, ELSEWHERE, &["f"]).await;
+
+            let kept = landed(&backend, &reconfirm(alpha.id, alpha.version)).await;
+
+            assert_eq!(
+                kept,
+                MemoryWrite::Reconfirmed {
+                    id: alpha.id,
+                    pin: PinMove::Kept { why }
+                },
+                "{}",
+                repo.name
+            );
+            let row = stored(&backend, alpha.id).await;
+            assert_eq!(row.version, alpha.version + 1, "the re-confirm landed");
+            assert_eq!(row.freshness.pin.expect("pinned").commit, ELSEWHERE);
+        }
+    }
+
+    /// Review L7: a pin already at the head is re-confirmed as unchanged, not "moved".
+    #[tokio::test]
+    async fn reconfirm_of_a_pin_at_the_head_answers_unchanged() {
+        let (store, backend) = seeded();
+        let (dir, repo) = checkout(&store, "core", true).await;
+        let head = head_of(&dir, &repo);
+        let alpha = created(&backend, "Alpha").await;
+        let alpha = pin(&store, &alpha, &repo, &head, &["f"]).await;
+
+        let written = landed(&backend, &reconfirm(alpha.id, alpha.version)).await;
+
+        assert_eq!(
+            written,
+            MemoryWrite::Reconfirmed {
+                id: alpha.id,
+                pin: PinMove::Unchanged
+            }
+        );
+        let row = stored(&backend, alpha.id).await;
+        assert_eq!(row.version, alpha.version + 1);
+        assert_eq!(row.freshness.pin.expect("pinned").commit, head);
+    }
+
+    /// D5: when two repos' heads hold as many of the paths, the primary wins over id order.
+    #[tokio::test]
+    async fn a_tie_pins_the_primary() {
+        let (store, backend) = seeded();
+        let (_other_dir, other) = checkout(&store, "aaa-other", false).await;
+        let (dir, primary) = checkout(&store, "zzz-primary", true).await;
+        assert!(other.id < primary.id, "id order alone would pick the other");
+        let alpha = created(&backend, "Alpha").await;
+
+        landed(&backend, &facts(alpha.id, alpha.version, &["f"], &[])).await;
+
+        let held = stored(&backend, alpha.id)
+            .await
+            .freshness
+            .pin
+            .expect("pinned");
+        assert_eq!(held.repo_id, Some(primary.id));
+        assert_eq!(held.commit, head_of(&dir, &primary));
+    }
+
+    /// Review L6: a refusal for a missing path also names the repos that could not be read, as
+    /// they might hold it.
+    #[tokio::test]
+    async fn a_missing_path_refusal_names_the_repos_not_read() {
+        let (store, backend) = seeded();
+        let (_dir, repo) = checkout(&store, "core", true).await;
+        let dir = tempfile::tempdir().expect("a checkout directory");
+        repo_with_one_commit(dir.path());
+        repo_at(&store, "headless", "no-such-branch", Some(&dir)).await;
+        let alpha = created(&backend, "Alpha").await;
+
+        let refusal = refused(
+            &backend,
+            &facts(alpha.id, alpha.version, &["f", "nope"], &[]),
+        )
+        .await;
+
+        assert_eq!(
+            refusal,
+            not_at_head(
+                "core",
+                &repo.default_branch,
+                &["nope".to_owned()],
+                &["headless".to_owned()]
+            )
+        );
+        assert!(refusal.contains("headless"), "{refusal}");
+        assert!(refusal.ends_with("nothing was written"), "{refusal}");
     }
 }

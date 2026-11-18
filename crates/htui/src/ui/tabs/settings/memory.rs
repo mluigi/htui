@@ -1576,7 +1576,7 @@ impl MemoryPane {
                     }
                 }
                 PinMove::Kept { why } => said.push_str(&format!("{DOT}pin kept: {why}")),
-                PinMove::Unpinned => {}
+                PinMove::Unchanged | PinMove::Unpinned => {}
             }
         }
         said
