@@ -301,8 +301,8 @@ async fn pg_store_index_changes_conformance() {
 
     assert_eq!(
         conformance::INDEX_CHANGES_CASES.len(),
-        7,
-        "MOD-159 M2's seven change-read cases, as `mem_store.rs` pins them"
+        13,
+        "MOD-159 M2's seven and MOD-112 M3's six change-read cases, as `mem_store.rs` pins them"
     );
     for name in conformance::INDEX_CHANGES_CASES {
         let Some(db) = Box::pin(common::demo_db()).await else {
@@ -310,6 +310,27 @@ async fn pg_store_index_changes_conformance() {
         };
         println!("index changes case {name}");
         conformance::run_index_changes_case(name, &db.store).await;
+        db.drop_db().await;
+    }
+}
+
+/// MOD-112 M1-M2's workspace read suite (`WORKSPACE_READ_CASES`, M1 plan D2-D5, M2 D2) run
+/// against `PgStore`, one database per case: every case writes.
+#[tokio::test]
+async fn pg_store_workspace_read_conformance() {
+    use htui_core::store::conformance;
+
+    assert_eq!(
+        conformance::WORKSPACE_READ_CASES.len(),
+        7,
+        "MOD-112 M1-M2's seven workspace-read cases"
+    );
+    for name in conformance::WORKSPACE_READ_CASES {
+        let Some(db) = Box::pin(common::demo_db()).await else {
+            return; // `common` printed the skip line already (plan D13).
+        };
+        println!("workspace read case {name}");
+        conformance::run_workspace_read_case(name, &db.store).await;
         db.drop_db().await;
     }
 }

@@ -1,0 +1,35 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            SELECT s.id AS \"step_id!\", h.head AS \"head!\"\n              FROM run r\n              JOIN run_step s ON s.run_id = r.id\n             CROSS JOIN LATERAL (\n                   SELECT max(e.seq) AS head FROM session_event e WHERE e.run_step_id = s.id\n             ) h\n             WHERE r.project_id = ANY($1) AND r.item_id IS NOT NULL AND h.head IS NOT NULL\n            ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "step_id!",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "run_step",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "head!",
+        "type_info": "Int4",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "UuidArray"
+      ]
+    },
+    "nullable": [
+      false,
+      null
+    ]
+  },
+  "hash": "f0852a73a83cad500802758459ff3cbc4c8367033184a0d1a853b5b8da94eb12"
+}

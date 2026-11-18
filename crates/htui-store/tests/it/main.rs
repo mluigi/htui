@@ -10,6 +10,7 @@ mod mcp_servers;
 mod migrations;
 mod pg_conformance;
 mod pg_criteria;
+mod pg_drafts;
 mod prompt_template_cas;
 mod qdrant_live;
 mod qdrant_url_pg;

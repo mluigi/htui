@@ -43,6 +43,7 @@ fn scope(cwd: &Path, exposed: bool) -> ToolScope {
         run_id: ids::RUN_2,
         step_id: ids::STEP_R2_PRD,
         project_id: ids::PROJECT_HTUI,
+        workspace_id: None,
         item_id: None,
         box_id: ids::BOX,
         user: ids::USER,
@@ -858,7 +859,17 @@ async fn command_run_is_not_advertised_when_exposure_is_off() {
     let store = MemStore::demo();
     let host = host(&store);
     let (_off, mut off) = open(&host, scope(dir.path(), false)).await;
-    assert_eq!(off.tool_names().await.expect("tools/list"), ["box_profile"]);
+    assert_eq!(
+        off.tool_names().await.expect("tools/list"),
+        [
+            "box_profile",
+            "item_query",
+            "item_read",
+            "document_read",
+            "requirement_query",
+            "requirement_read",
+        ]
+    );
     let answer = off
         .call("command_run", json!({"class": "run", "command": "true"}))
         .await
@@ -876,6 +887,11 @@ async fn command_run_is_not_advertised_when_exposure_is_off() {
             "command_start",
             "command_wait",
             "command_cancel",
+            "item_query",
+            "item_read",
+            "document_read",
+            "requirement_query",
+            "requirement_read",
         ]
     );
 }

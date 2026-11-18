@@ -11,17 +11,35 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use futures::future::BoxFuture;
 use htui::concepts::{self, JobIndex, JobState};
-use htui::concepts_worker::{KeySource, QdrantSource};
+use htui::concepts_worker::{
+    ConceptIndex, DeleteGuardDyn, KeySource, QdrantSource, SearchIn, merge_hits,
+};
+use htui::mcp_search::McpSearch;
 use htui_core::fixtures::ids;
-use htui_core::model::{IndexedCollection, ItemId, NewItem};
+use htui_core::model::{
+    EventKind, EventRole, IndexedCollection, ItemId, NewItem, NewNote, NoteId, RunId, Scope,
+    SessionEvent, StepId, Transport, WorkspaceId,
+};
+use htui_core::prompt::render::HostnameLine;
 use htui_core::qdrant::QdrantUrl;
-use htui_core::store::{IndexerLeaseStore as _, ReadStore as _, WriteStore as _};
+use htui_core::store::{
+    IndexerLeaseStore as _, MemStore, ReadStore as _, StepFence, WriteStore as _,
+};
+use htui_mcp::protocol::CallResult;
+use htui_mcp::{ENV_TOKEN, McpHost};
+use htui_orch::tools::{ToolHost as _, ToolScope};
+use htui_store::Backend;
 use htui_store::embed::{DENSE_DIM, HashEmbedder};
 use htui_store::qdrant_settings::QdrantSettings;
 use htui_store::secret::QdrantEnv;
 use htui_store::testkit;
-use htui_store::vector::{self, LEGACY_COLLECTION, QdrantStore, SearchQuery, VectorStore as _};
+use htui_store::vector::{
+    self, Hit, LEGACY_COLLECTION, PointType, QdrantStore, SearchQuery, VectorStore as _,
+};
+use htui_store::vector_sync::{Indexer, SyncReport, Unguarded};
+use serde_json::{Value, json};
 
 const ENV_URL: &str = "HTUI_TEST_QDRANT_URL";
 
@@ -377,4 +395,252 @@ async fn the_global_holder_drops_the_legacy_collection_once() {
 
     index.drop_all(&qdrant).await;
     db.drop_db().await;
+}
+
+/// MOD-112 M4's live index: `SearchIn::Workspaces` mapped to this case's prefixed workspace
+/// collections that exist, each searched and the lists merged as the real index merges them;
+/// every `within` asked is recorded. Nothing is synced through it: the case syncs the stores
+/// itself.
+struct LiveIndex {
+    stores: Vec<(WorkspaceId, Arc<QdrantStore<HashEmbedder>>)>,
+    within: Mutex<Vec<SearchIn>>,
+}
+
+impl ConceptIndex for LiveIndex {
+    fn search(
+        &self,
+        within: SearchIn,
+        query: SearchQuery,
+    ) -> BoxFuture<'_, Result<Vec<Hit>, String>> {
+        self.within
+            .lock()
+            .expect("not poisoned")
+            .push(within.clone());
+        Box::pin(async move {
+            let mut lists = Vec::new();
+            for (workspace, store) in &self.stores {
+                let read = match &within {
+                    SearchIn::Workspaces(workspaces) => workspaces.contains(workspace),
+                    SearchIn::Everywhere => true,
+                };
+                if read {
+                    lists.push(store.search(&query).await.map_err(|err| err.to_string())?);
+                }
+            }
+            Ok(merge_hits(lists, query.limit))
+        })
+    }
+
+    fn sync(
+        &self,
+        _: Backend,
+        _: IndexedCollection,
+        _: Scope,
+        _: Box<dyn DeleteGuardDyn>,
+    ) -> BoxFuture<'_, Result<SyncReport, String>> {
+        Box::pin(async { Ok(SyncReport::default()) })
+    }
+}
+
+/// An `agy` phase step's scope, its run's recorded workspace Platform.
+fn agy_step() -> ToolScope {
+    ToolScope {
+        run_id: RunId::new(),
+        step_id: StepId::new(),
+        project_id: ids::PROJECT_AGY,
+        workspace_id: Some(ids::WORKSPACE_PLATFORM),
+        item_id: Some(ItemId::new()),
+        box_id: ids::BOX,
+        user: ids::USER,
+        fence: StepFence::Lease(uuid::Uuid::new_v4()),
+        output_kind: Some("plan".to_owned()),
+        hostname: HostnameLine::Omitted,
+        command_queue: false,
+        cwd: std::env::temp_dir(),
+        extra_dirs: Vec::new(),
+        transport: Transport::Acp,
+        toolbox_writes: false,
+    }
+}
+
+/// A note on `item` with `body`, through `via_step` when given.
+fn note(item: ItemId, body: &str, via_step: Option<StepId>) -> NewNote {
+    NewNote {
+        id: NoteId::new(),
+        item_id: item,
+        body: body.to_owned(),
+        created_by: ids::USER,
+        box_id: Some(ids::BOX),
+        via_step_id: via_step,
+        created_at: chrono::Utc::now(),
+    }
+}
+
+/// MOD-112 M4 (D1, D7, D8; `R-MCP-1`, `R-STO-8`): an agent's `search_concepts` over real Qdrant
+/// collections finds a member project's notes and transcript events, each with its author and a
+/// key qualified by the reach, in its session's workspace alone: the Graphics collection holds a
+/// matching note, and the search never reads it.
+#[tokio::test]
+async fn an_agent_search_finds_a_member_projects_note_and_transcript_and_nothing_outside_its_reach()
+{
+    let Some((_turn, url)) = test_qdrant().await else {
+        return;
+    };
+    let qdrant = QdrantSettings::new(QdrantUrl::parse(&url).expect("URL"), None);
+    let store = MemStore::demo();
+    let event = SessionEvent {
+        run_step_id: ids::STEP_PLAN,
+        seq: 8,
+        turn: 0,
+        kind: EventKind::AssistantText,
+        role: EventRole::Agent,
+        tool_call_id: None,
+        payload: json!({ "text": "Quokka telemetry reconciled under the lease." }),
+        raw: None,
+        at: chrono::Utc::now(),
+    };
+    store
+        .append_events(StepFence::Unleased, &[event])
+        .await
+        .expect("append");
+    store
+        .add_note(note(
+            ids::HTUI_FEAT_1,
+            "Quokka telemetry for the platform",
+            Some(ids::STEP_PLAN),
+        ))
+        .await
+        .expect("the htui note");
+    store
+        .add_note(note(
+            ids::VULKAN_FEAT_1,
+            "Quokka telemetry for the shader cache",
+            None,
+        ))
+        .await
+        .expect("the vulkan note");
+
+    let prefix = format!("htui_test_{}_", uuid::Uuid::now_v7().simple());
+    let mut stores = Vec::new();
+    for scope in [
+        Scope {
+            workspace_id: ids::WORKSPACE_PLATFORM,
+            project_ids: vec![
+                ids::PROJECT_HTUI,
+                ids::PROJECT_AGY,
+                ids::PROJECT_SCOPE_PLATFORM,
+            ],
+        },
+        Scope {
+            workspace_id: ids::WORKSPACE_GRAPHICS,
+            project_ids: vec![ids::PROJECT_VULKAN, ids::PROJECT_SCOPE_GRAPHICS],
+        },
+    ] {
+        let name = format!(
+            "{prefix}{}",
+            IndexedCollection::Workspace(scope.workspace_id)
+        );
+        let collection = testkit::qdrant_connect_to(&qdrant, HashEmbedder::new(DENSE_DIM), &name)
+            .await
+            .expect("Qdrant answers");
+        Indexer::sync(&store, &scope, &collection, &Unguarded)
+            .await
+            .expect("sync");
+        stores.push((scope.workspace_id, Arc::new(collection)));
+    }
+    let graphics = Arc::clone(&stores[1].1);
+    let live = Arc::new(LiveIndex {
+        stores: stores.clone(),
+        within: Mutex::new(Vec::new()),
+    });
+    let host = McpHost::new(Backend::memory(store.clone()))
+        .expect("a host")
+        .with_search(Arc::new(McpSearch::new(Arc::clone(&live) as _)));
+    let lease = host.open(agy_step()).expect("a lease");
+    let mut client = host
+        .client(&lease.spec.env[ENV_TOKEN])
+        .expect("a live session");
+    client.initialize().await.expect("initialize");
+    let mut search = async |args: Value| -> CallResult {
+        client.call("search_concepts", args).await.expect("a call")
+    };
+
+    let snapshot = search(json!({"query": "Snapshot sizes fixed", "limit": 20})).await;
+    let quokka = search(json!({"query": "Quokka telemetry", "limit": 20})).await;
+    let vulkan = search(json!({"query": "Quokka telemetry", "project": "vulkan-tutorials"})).await;
+    let items = search(json!({"query": "Quokka telemetry", "types": ["item"], "limit": 20})).await;
+    let within = live.within.lock().expect("not poisoned").clone();
+    let direct = graphics
+        .search(&SearchQuery {
+            text: "Quokka telemetry".to_owned(),
+            projects: vec![ids::PROJECT_VULKAN],
+            types: Vec::new(),
+            statuses: Vec::new(),
+            resolutions: Vec::new(),
+            limit: 20,
+        })
+        .await
+        .expect("search");
+    for (_, collection) in &stores {
+        collection.drop_collection().await.expect("drop");
+    }
+
+    let hits = |result: &CallResult| -> Vec<Value> {
+        assert!(!result.is_error, "{}", result.text);
+        let answer: Value = serde_json::from_str(&result.text).expect("JSON");
+        answer["hits"].as_array().expect("hits").clone()
+    };
+    let snapshot = hits(&snapshot);
+    assert!(
+        snapshot.iter().any(|hit| hit["point_type"] == "note"
+            && hit["key"] == "htui:FEAT-1"
+            && hit["project"] == "htui"
+            && hit["author"] == json!({"by": "person"})),
+        "the demo's NOTE_2: {snapshot:#?}"
+    );
+    let quokka = hits(&quokka);
+    assert!(
+        quokka.iter().any(|hit| hit["point_type"] == "transcript"
+            && hit["step_id"] == json!(ids::STEP_PLAN)
+            && hit["seq"] == 8
+            && hit["role"] == "agent"
+            && hit["key"] == "htui:FEAT-1"),
+        "the plan step's event: {quokka:#?}"
+    );
+    assert!(
+        quokka.iter().any(|hit| hit["point_type"] == "note"
+            && hit["key"] == "htui:FEAT-1"
+            && hit["author"] == json!({"by": "agent"})),
+        "the htui note an agent wrote: {quokka:#?}"
+    );
+    assert!(
+        quokka
+            .iter()
+            .all(|hit| hit["project"] != "vulkan-tutorials"),
+        "nothing outside the reach: {quokka:#?}"
+    );
+    assert_eq!(
+        within,
+        vec![SearchIn::Workspaces(vec![ids::WORKSPACE_PLATFORM]); 3],
+        "every search read the session's workspace alone"
+    );
+    assert!(
+        direct
+            .iter()
+            .any(|hit| hit.point_type == PointType::Note && hit.project_id == ids::PROJECT_VULKAN),
+        "Graphics' collection holds the vulkan note, so its absence is the scope's: {direct:?}"
+    );
+    assert!(vulkan.is_error, "{}", vulkan.text);
+    assert_eq!(
+        vulkan.text,
+        "out of scope: project vulkan-tutorials is not in this workspace"
+    );
+    let items = hits(&items);
+    assert!(
+        items
+            .iter()
+            .all(|hit| hit["point_type"] != "note" && hit["point_type"] != "transcript"),
+        "{items:#?}"
+    );
+    drop(lease);
 }

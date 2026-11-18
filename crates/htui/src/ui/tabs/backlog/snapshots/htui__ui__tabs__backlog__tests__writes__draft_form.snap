@@ -1,0 +1,25 @@
+---
+source: crates/htui/src/ui/tabs/backlog/tests/writes.rs
+expression: frame
+---
+╭─ Backlog (11) ──────────────────────────────────────╮╭─ Draft draft:1 · agy ─────────────────────╮
+│ ▾ htui (8)                                          ││ project    ‹ agy ›                        │
+│▌ ANA-1    ● done       Data model, box registry and…││ kind       ‹ FIX bug ›                    │
+│  ANA-2    ○ open       Orchestrator step graphs and…││▌title      Parse the flag                 │
+│  CLEAN-1  ✗ failed     Drop the legacy markdown exp…││ priority   0                              │
+│  FEAT-1   ◐ running    TUI scaffold                 ││ tags                                      │
+│  FEAT-2   ⊘ blocked    Agent driver and chat tab    ││ graph      ‹ kind default ›               │
+│  FEAT-3   ◌ queued     Postgres store and cache     ││ paths (one per line)                      │
+│  FIX-1    ✓ closed     Terminal left raw after panic││                                           │
+│  TOOL-1   ⚠ needs you  CI matrix for the three OSes ││                                           │
+│ ▾ agy (3)                                           ││                                           │
+│  ANA-1    ● done       Prompt assembly survey       ││ body                                      │
+│  FEAT-1   ○ open       ACP transport upgrade        ││ The `--flag` value is dropped.            │
+│  FIX-1    ○ open       Session leak on cancel       ││                                           │
+│                                                     ││                                           │
+│                                                     ││                                           │
+│                                                     ││                                           │
+│                                                     ││                                           │
+│                                                     ││                                           │
+│                                                     ││                                           │
+╰─────────────────────────────────────────────────────╯╰─Ctrl+s accept · Ctrl+r reject · Esc later─╯

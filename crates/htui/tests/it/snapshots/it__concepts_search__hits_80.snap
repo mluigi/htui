@@ -19,11 +19,11 @@ Platform   ¹Workspaces  ²Backlog  ³Skills  ⁴Requirements   2 waiting ·  F1
 │ │ ANA-1      verdict document           strong ANA-1 Verdict: Postgres wi… │ │
 │ │ FEAT-1     item                       fair   FEAT-1 TUI scaffold Stand … │ │
 │ │ ANA-1      research document          fair   ANA-1 Research: store topo… │ │
-│ │                                                                          │r│
-│ │                                                                          │ │
+│ │ FEAT-1     prompt (plan)              fair   Plan the TUI scaffold agai… │r│
+│ │ FEAT-1     plan (plan)                fair   [completed] Split the crat… │ │
 │ │                                                                          │ │
 ╰─│                                                                          │─╯
-╭─│6 hits                                                                    │─╮
+╭─│8 hits                                                                    │─╮
 │ │                                                                          │ │
 │ ╰ Enter search/open · ↑/↓ move · Ctrl+d decisions · Ctrl+p scope · Ctrl+r… ╯ │
 │                                                                              │

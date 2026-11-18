@@ -1,0 +1,50 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            SELECT w.id AS \"workspace_id!: WorkspaceId\",\n                   m.project_id AS \"project_id?: ProjectId\",\n                   m.slug AS \"slug?\",\n                   m.position AS \"position?\"\n              FROM workspace w\n              LEFT JOIN (SELECT p.owner_workspace_id AS workspace_id, p.id AS project_id, p.slug,\n                                NULL::integer AS position\n                           FROM project p\n                          WHERE p.owner_workspace_id IS NOT NULL\n                         UNION ALL\n                         SELECT wp.workspace_id, wp.project_id, p.slug, wp.position\n                           FROM workspace_project wp\n                           JOIN project p ON p.id = wp.project_id) m\n                ON m.workspace_id = w.id\n             WHERE ($2::uuid IS NOT NULL AND w.id = $2)\n                OR ($2::uuid IS NULL\n                    AND (w.id IN (SELECT wp.workspace_id FROM workspace_project wp\n                                   WHERE wp.project_id = $1)\n                         OR w.id = (SELECT p.owner_workspace_id FROM project p\n                                     WHERE p.id = $1)))\n            ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "workspace_id!: WorkspaceId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "workspace",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "project_id?: ProjectId",
+        "type_info": "Uuid",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 2,
+        "name": "slug?",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 3,
+        "name": "position?",
+        "type_info": "Int4",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      true,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "ebd885d91f13d63b000fd5c47a8ae4fbe627f21f8ce9d9481866637e99f42889"
+}

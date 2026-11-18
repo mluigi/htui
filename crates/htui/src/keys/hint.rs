@@ -18,6 +18,12 @@ use super::{Act, Context, KeyChord, Keys, SHADOWING, Stack};
 /// always written it.
 const SEP: &str = " · ";
 
+/// View acts their view admits in every mode but acts on only in some (review R1 L4a), so the `?`
+/// box asks `offered` before it lists one, as it does a `Global` or `Layout` row:
+/// `backlog.item.reject_draft` rejects on a draft's item form alone (MOD-112 M5 D12), and a
+/// new-item or edit form, which declines it, does not list it.
+pub const SITUATIONAL: &[Act] = &[Act::DraftReject];
+
 /// Where a continuation row of a packed [`HelpLine`] starts.
 const INDENT: &str = "  ";
 
@@ -269,7 +275,8 @@ impl Keys {
     /// version-1 file's kept row steps aside from there (`stepped_aside`, MOD-115 M2 RV4);
     /// rows sharing a help label merge, and a row with no admitted chord drops. `offered` is
     /// consulted for `Global` and `Layout` rows only (the shell's: a layout key acts only on a
-    /// tab with a list and a detail, MOD-115 M2 D2). Every global layer of the stack renders as **one**
+    /// tab with a list and a detail, MOD-115 M2 D2), and for a [`SITUATIONAL`] act (the view's,
+    /// which acts only in some of its modes). Every global layer of the stack renders as **one**
     /// `Global:` line at the last global layer's place (MOD-67 M4 PA-2): quit first (its admitted
     /// chords, none when no global layer admits `Quit`), then the rows
     /// in layer order, an act listed under the first global layer that offers it. A layer that
@@ -300,7 +307,8 @@ impl Keys {
                     continue; // shadowed by a narrower layer
                 }
                 here.push(row.act);
-                if matches!(row.context, Context::Global | Context::Layout)
+                if (matches!(row.context, Context::Global | Context::Layout)
+                    || SITUATIONAL.contains(&row.act))
                     && row.act != Act::Quit
                     && !offered(row.act)
                 {
@@ -890,12 +898,20 @@ mod tests {
         assert_eq!(
             texts(keys.help_lines(views::ITEM_FORM, bare)),
             [
-                "Item: Tab/Down next field · Shift+Tab/Up previous field",
+                // MOD-112 M5 D12: the form's reject, a draft's only: listed when offered.
+                "Item: Ctrl+r reject draft · Tab/Down next field · Shift+Tab/Up previous field",
                 FIELD_LINE,
                 "Choice: Left/h previous option · Right/l next option",
                 "Form: Ctrl+s save · Ctrl+e $EDITOR",
                 "Global: Ctrl+c quit · F1 help · F9 about",
             ]
+        );
+        // Review R1 L4a: a new-item or edit form does not offer the reject, so it goes.
+        assert_eq!(
+            texts(keys.help_lines(views::ITEM_FORM, |act| {
+                act != Act::DraftReject && bare(act)
+            }))[0],
+            "Item: Tab/Down next field · Shift+Tab/Up previous field"
         );
         assert_eq!(
             texts(keys.help_lines(views::ATTACH_FORM, bare)),

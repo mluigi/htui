@@ -350,11 +350,12 @@ next_field = ["tab", "down"]    # next field
 prev_field = ["backtab", "up"]  # previous field
 
 [backlog.item]
-theirs      = ["t", "T"]          # theirs wins
-mine        = ["m", "M"]          # mine wins
-switch_diff = ["tab", "backtab"]  # body/paths
-next_field  = ["tab", "down"]     # next field
-prev_field  = ["backtab", "up"]   # previous field
+theirs       = ["t", "T"]          # theirs wins
+mine         = ["m", "M"]          # mine wins
+switch_diff  = ["tab", "backtab"]  # body/paths
+reject_draft = ["ctrl-r"]          # reject draft
+next_field   = ["tab", "down"]     # next field
+prev_field   = ["backtab", "up"]   # previous field
 
 [chat]
 compose    = ["i", "enter"]  # compose

@@ -1,11 +1,14 @@
-//! The tool table (MOD-11 blueprint §2.10): thirteen tools, fixed here once (MOD-127 M3 D11
-//! adds `toolbox_add`).
+//! The tool table (MOD-11 blueprint §2.10): twenty tools, fixed here once (MOD-127 M3 D11
+//! adds `toolbox_add`; MOD-112 M1 D11 appends the workspace reads `item_query` and `item_read`;
+//! MOD-112 M2 appends `document_read`, `requirement_query`, `requirement_read` and
+//! `transcript_read`; MOD-112 M5 appends `item_create`).
 //!
 //! [`ALL`]'s order is `tools/list`'s order and a pin. Each file exports a [`ToolDef`] named `DEF`
 //! and an `async fn call`; a tool's owning task replaces both in its own file and never edits this
 //! one. A tool whose `advertised` answers `false` for a scope is absent from that session's
 //! `tools/list` and refused by `tools/call` (I-7).
 
+use htui_core::reads::{self, ReadRefusal};
 use htui_core::scrub::Scrubber;
 use htui_core::store::StoreError;
 use htui_orch::tools::ToolScope;
@@ -20,12 +23,19 @@ mod command;
 mod command_async;
 mod command_log;
 mod document;
+mod document_read;
+mod item_create;
+mod item_query;
+mod item_read;
 mod link;
 mod note;
 mod permission;
+mod requirement_query;
+mod requirement_read;
 mod search;
 mod status;
 mod toolbox;
+mod transcript_read;
 
 /// One tool: its name, its one-sentence description, its argument schema and when it is offered.
 pub(crate) struct ToolDef {
@@ -47,7 +57,7 @@ pub(crate) struct HostCaps {
 }
 
 /// Table order is `tools/list` order and a pin.
-pub(crate) const ALL: [&ToolDef; 13] = [
+pub(crate) const ALL: [&ToolDef; 20] = [
     &box_profile::DEF,
     &document::DEF,
     &note::DEF,
@@ -61,6 +71,13 @@ pub(crate) const ALL: [&ToolDef; 13] = [
     &command_async::CANCEL,
     &permission::DEF,
     &toolbox::DEF,
+    &item_query::DEF,
+    &item_read::DEF,
+    &document_read::DEF,
+    &requirement_query::DEF,
+    &requirement_read::DEF,
+    &transcript_read::DEF,
+    &item_create::DEF,
 ];
 
 /// What a call sees: its session (scope, store, fence), the host it reads through, and the
@@ -101,6 +118,16 @@ pub(crate) async fn dispatch<H: htui_core::store::WorkerHost>(
         "command_cancel" => command_async::cancel_call(ctx, args).await,
         "permission_prompt" => permission::call(ctx, args).await,
         "toolbox_add" => toolbox::call(ctx, args).await,
+        // MOD-112 D15: boxed, as `item_read` awaits several store reads.
+        "item_query" => Box::pin(item_query::call(ctx, args)).await,
+        "item_read" => Box::pin(item_read::call(ctx, args)).await,
+        // MOD-112 M2 D11: boxed as M1's reads are.
+        "document_read" => Box::pin(document_read::call(ctx, args)).await,
+        "requirement_query" => Box::pin(requirement_query::call(ctx, args)).await,
+        "requirement_read" => Box::pin(requirement_read::call(ctx, args)).await,
+        "transcript_read" => Box::pin(transcript_read::call(ctx, args)).await,
+        // MOD-112 M5 D9: boxed as the reads are (ANA-36 rule 15).
+        "item_create" => Box::pin(item_create::call(ctx, args)).await,
         other => Err(ToolError(format!("unknown tool: {other}"))),
     }
 }
@@ -137,6 +164,104 @@ pub(crate) fn scrubbed(s: &dyn Scrubber, text: String) -> Result<String, ToolErr
     }
 }
 
+/// A read's refusal as the agent reads it (MOD-112 D12): `out of scope: `, `invalid arguments: `
+/// or, through [`store_error`], `store unavailable: `.
+pub(crate) fn read_refusal(refusal: ReadRefusal) -> ToolError {
+    match refusal {
+        ReadRefusal::Store(err) => store_error(err),
+        other @ (ReadRefusal::OutOfScope(_) | ReadRefusal::Invalid(_)) => {
+            ToolError(other.to_string())
+        }
+    }
+}
+
+/// A read's answer as JSON, scrubbed leaf by leaf (MOD-112 D10): a leaf the scrubber cannot mask
+/// is withheld by rule and the read still answers; only a match on the whole answer refuses it.
+/// A withheld leaf can be longer than the text it replaces, so the answer is fitted to
+/// [`reads::READ_BUDGET`] again after the scrub ([`fit_scrubbed`]).
+pub(crate) fn scrubbed_read<T: serde::Serialize>(s: &dyn Scrubber, answer: &T) -> ToolResult {
+    let mut value = serde_json::to_value(answer)
+        .map_err(|err| ToolError(format!("refused: the read did not serialise: {err}")))?;
+    reads::scrub_read(s, &mut value).map_err(|unmasked| {
+        ToolError(format!(
+            "refused: the read matched credential rule {}",
+            unmasked.rule
+        ))
+    })?;
+    fit_scrubbed(&mut value)?;
+    Ok(value)
+}
+
+/// The refusal of a scrubbed answer still past the budget with no list left to shed.
+const GREW_PAST_BUDGET: &str =
+    "refused: the answer grew past the read budget after scrubbing; narrow the read";
+
+/// Brings a scrubbed answer back within [`reads::READ_BUDGET`] (MOD-112 M2 R1 L-1): while it is
+/// over, entries go from the end of its longest array (by serialised bytes, at any depth) and
+/// the answer is marked `"truncated": true`. With no entry left to shed, it is refused.
+fn fit_scrubbed(value: &mut Value) -> Result<(), ToolError> {
+    if json_len(value) <= reads::READ_BUDGET {
+        return Ok(());
+    }
+    if let Value::Object(fields) = value {
+        fields.insert("truncated".to_owned(), Value::Bool(true));
+    }
+    loop {
+        let over = json_len(value).saturating_sub(reads::READ_BUDGET);
+        if over == 0 {
+            return Ok(());
+        }
+        let mut longest = None;
+        longest_array(value, &mut String::new(), &mut longest);
+        let Some(list) = longest
+            .and_then(|(_, path)| value.pointer_mut(&path))
+            .and_then(Value::as_array_mut)
+        else {
+            return Err(ToolError(GREW_PAST_BUDGET.to_owned()));
+        };
+        let mut gone = 0;
+        while gone < over {
+            let Some(last) = list.pop() else { break };
+            // The entry and the comma before it.
+            gone += json_len(&last) + 1;
+        }
+    }
+}
+
+/// The bytes `value` serialises to.
+fn json_len(value: &Value) -> usize {
+    serde_json::to_vec(value).map_or(usize::MAX, |bytes| bytes.len())
+}
+
+/// Records in `best` the JSON pointer of the non-empty array under `value` (at `path`) that
+/// serialises longest, with its length.
+fn longest_array(value: &Value, path: &mut String, best: &mut Option<(usize, String)>) {
+    let mark = path.len();
+    match value {
+        Value::Array(items) => {
+            let bytes = json_len(value);
+            if !items.is_empty() && best.as_ref().is_none_or(|(most, _)| bytes > *most) {
+                *best = Some((bytes, path.clone()));
+            }
+            for (index, item) in items.iter().enumerate() {
+                path.push('/');
+                path.push_str(&index.to_string());
+                longest_array(item, path, best);
+                path.truncate(mark);
+            }
+        }
+        Value::Object(fields) => {
+            for (key, item) in fields {
+                path.push('/');
+                path.push_str(&key.replace('~', "~0").replace('/', "~1"));
+                longest_array(item, path, best);
+                path.truncate(mark);
+            }
+        }
+        _ => {}
+    }
+}
+
 /// A store failure as the agent reads it.
 pub(crate) fn store_error(err: StoreError) -> ToolError {
     ToolError(match err {
@@ -158,7 +283,14 @@ mod tests {
     use htui_core::scrub::MinimalScrubber;
     use htui_core::store::StoreError;
 
-    use super::{ALL, ToolError, scrubbed, store_error};
+    use htui_core::reads::ReadRefusal;
+    use serde_json::json;
+
+    use htui_core::reads::READ_BUDGET;
+
+    use super::{
+        ALL, GREW_PAST_BUDGET, ToolError, read_refusal, scrubbed, scrubbed_read, store_error,
+    };
 
     #[test]
     fn the_table_is_the_pinned_order() {
@@ -179,6 +311,13 @@ mod tests {
                 "command_cancel",
                 "permission_prompt",
                 "toolbox_add",
+                "item_query",
+                "item_read",
+                "document_read",
+                "requirement_query",
+                "requirement_read",
+                "transcript_read",
+                "item_create",
             ]
         );
     }
@@ -224,5 +363,102 @@ mod tests {
             "{refused:?}"
         );
         assert!(!refused.0.contains(leaked));
+    }
+
+    /// MOD-112 D12: a read's refusals keep their prefixes; a store failure reads as `store_error`.
+    #[test]
+    fn read_refusals_read_with_their_prefixes() {
+        assert_eq!(
+            read_refusal(ReadRefusal::OutOfScope(
+                "x:FEAT-1 is not an item of this workspace".to_owned()
+            )),
+            ToolError("out of scope: x:FEAT-1 is not an item of this workspace".to_owned())
+        );
+        assert_eq!(
+            read_refusal(ReadRefusal::Invalid("unknown cursor".to_owned())),
+            ToolError("invalid arguments: unknown cursor".to_owned())
+        );
+        assert_eq!(
+            read_refusal(ReadRefusal::Store(StoreError::Unreachable(
+                "down".to_owned()
+            ))),
+            ToolError("store unavailable: down".to_owned())
+        );
+    }
+
+    /// MOD-112 D10: a read withholds the leaf a credential survives in and refuses only when the
+    /// whole answer is that leaf, naming the rule, never the text.
+    #[test]
+    fn a_read_withholds_a_leaf_and_refuses_only_a_whole_match() {
+        let scrubber = MinimalScrubber::new([]);
+        let leaked = "sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123456789";
+        assert_eq!(
+            scrubbed_read(&scrubber, &json!({"key": "FEAT-1", "body": leaked})),
+            Ok(json!({
+                "key": "FEAT-1",
+                "body": "[withheld: it matched credential rule anthropic_api_key]",
+            }))
+        );
+        let refused = scrubbed_read(&scrubber, &leaked).expect_err("the whole answer");
+        assert_eq!(
+            refused,
+            ToolError("refused: the read matched credential rule anthropic_api_key".to_owned())
+        );
+    }
+
+    /// MOD-112 M2 R1 L-1: an answer at the budget whose leaves are withheld grows; the longest
+    /// array sheds its tail and the answer says `truncated`; with no array, it is refused.
+    #[test]
+    fn a_read_that_grew_past_the_budget_by_scrubbing_is_fitted_again() {
+        let scrubber = MinimalScrubber::new([]);
+        let leaked = "sk-ant-abcdefghijklmnopqrstuvwxyz";
+        let len = |value: &serde_json::Value| serde_json::to_vec(value).expect("json").len();
+        let at_budget = |mut answer: serde_json::Value| {
+            let room = READ_BUDGET - len(&answer);
+            answer["pad"] = json!("x".repeat(room));
+            assert_eq!(len(&answer), READ_BUDGET);
+            answer
+        };
+
+        let clean = at_budget(json!({"key": "FEAT-1", "items": vec!["a"; 100], "pad": ""}));
+        assert_eq!(
+            scrubbed_read(&scrubber, &clean),
+            Ok(clean.clone()),
+            "within: untouched"
+        );
+
+        let answer = at_budget(json!({
+            "key": "FEAT-1",
+            "notes": ["a short note"],
+            "items": vec![leaked; 100],
+            "pad": "",
+        }));
+        let fitted = scrubbed_read(&scrubber, &answer).expect("fitted, not refused");
+        assert!(len(&fitted) <= READ_BUDGET, "{}", len(&fitted));
+        assert_eq!(fitted["truncated"], true);
+        assert_eq!(fitted["key"], "FEAT-1");
+        assert_eq!(
+            fitted["notes"],
+            json!(["a short note"]),
+            "only the longest array sheds"
+        );
+        let items = fitted["items"].as_array().expect("items");
+        assert!(!items.is_empty() && items.len() < 100, "{}", items.len());
+        assert!(
+            items
+                .iter()
+                .all(|item| item == "[withheld: it matched credential rule anthropic_api_key]")
+        );
+
+        let mut fields = serde_json::Map::new();
+        for n in 0..100 {
+            fields.insert(format!("leaf{n:03}"), json!(leaked));
+        }
+        fields.insert("pad".to_owned(), json!(""));
+        let flat = at_budget(serde_json::Value::Object(fields));
+        assert_eq!(
+            scrubbed_read(&scrubber, &flat),
+            Err(ToolError(GREW_PAST_BUDGET.to_owned()))
+        );
     }
 }

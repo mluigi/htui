@@ -3,9 +3,10 @@
 //!
 //! One collection holds every project (ANA-20 §3.4); the tenant is `project_id`, and a point's
 //! `type` says what it indexes: an item, a section of one of its documents, a requirement
-//! (MOD-50), or a section of a project's or a workspace's own document (MOD-147 M4). Postgres
-//! stays the source of truth (`R-STO-1`): every point can be rebuilt from an
-//! item, document or requirement row, and [`crate::vector_sync::Indexer`] is what keeps the two in
+//! (MOD-50), or a section of a project's or a workspace's own document (MOD-147 M4), and an
+//! item's notes and its runs' transcript events (MOD-112 M3). Postgres stays the source of truth
+//! (`R-STO-1`): every point can be rebuilt from an item, document, requirement, note or session
+//! event row, and [`crate::vector_sync::Indexer`] is what keeps the two in
 //! step. Qdrant errors are [`StoreError::Backend`], never [`StoreError::Unreachable`], so
 //! nothing that reads the latter as "Postgres went away" can mistake a down vector store for it.
 use crate::bm25::{self, SparseVector};
@@ -13,8 +14,8 @@ use crate::embed::{DenseEmbedder, EmbedderIdentity};
 use crate::qdrant_settings::QdrantSettings;
 use chrono::{DateTime, Utc};
 use htui_core::model::{
-    DocumentId, IndexedCollection, ItemId, ItemKindId, Priority, ProjectId, RequirementId,
-    RequirementState, Resolution, Status,
+    DocumentId, EventKind, EventRole, IndexedCollection, ItemId, ItemKindId, NoteId, Priority,
+    ProjectId, RequirementId, RequirementState, Resolution, RunId, Status, StepId,
 };
 use htui_core::store::StoreError;
 use qdrant_client::qdrant::{
@@ -50,10 +51,10 @@ pub const EMBEDDER_KEY: &str = "embedder";
 /// The collection metadata key the payload layout's version is stored under (MOD-144 Decision B).
 pub const PAYLOAD_SCHEMA_KEY: &str = "payload_schema";
 /// The payload layout this htui writes. 2: MOD-144's three-value `status`. 3: MOD-147 M4's
-/// owner-document points. Bump it with any change to what a point's payload means; a collection
-/// stamped with an older one (or none) is dropped, recreated and refilled by the next
-/// `Indexer::sync`; one stamped with a newer one is refused.
-pub const PAYLOAD_SCHEMA: u64 = 3;
+/// owner-document points. 4: MOD-112 M3's note and transcript points. Bump it with any change to
+/// what a point's payload means; a collection stamped with an older one (or none) is dropped,
+/// recreated and refilled by the next `Indexer::sync`; one stamped with a newer one is refused.
+pub const PAYLOAD_SCHEMA: u64 = 4;
 /// How the message of every refusal of an existing collection begins, before `: ` and what is
 /// wrong with which collection and how to rebuild it (MOD-68 D8, review L3). The one spelling
 /// [`is_embedder_mismatch`] reads.
@@ -92,6 +93,15 @@ const AREA_CODE: &str = "area_code";
 const PRIORITY: &str = "priority";
 const STATE: &str = "state";
 const VERSION: &str = "version";
+const NOTE_ID: &str = "note_id";
+const VIA_STEP_ID: &str = "via_step_id";
+const RUN_ID: &str = "run_id";
+const STEP_ID: &str = "step_id";
+const PHASE: &str = "phase";
+const SEQ: &str = "seq";
+const TURN: &str = "turn";
+const EVENT_KIND: &str = "event_kind";
+const ROLE: &str = "role";
 
 /// What a point indexes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -103,6 +113,11 @@ pub enum PointType {
     Document,
     /// A requirement's key, body and rationale (MOD-50).
     Requirement,
+    /// One section of an item's note (MOD-112 M3 D1).
+    Note,
+    /// One section of a transcript event of an item's run step: a prompt, a follow-up, agent
+    /// text, or a turn's newest plan (MOD-112 M3 D1).
+    Transcript,
 }
 
 impl PointType {
@@ -113,6 +128,8 @@ impl PointType {
             Self::Item => "item",
             Self::Document => "document",
             Self::Requirement => "requirement",
+            Self::Note => "note",
+            Self::Transcript => "transcript",
         }
     }
 
@@ -121,6 +138,8 @@ impl PointType {
             "item" => Some(Self::Item),
             "document" => Some(Self::Document),
             "requirement" => Some(Self::Requirement),
+            "note" => Some(Self::Note),
+            "transcript" => Some(Self::Transcript),
             _ => None,
         }
     }
@@ -161,6 +180,41 @@ pub enum Subject {
         /// `document.id`.
         id: DocumentId,
     },
+    /// One section of an item's note (MOD-112 M3 D1): no status, resolution, state or version,
+    /// so a status or resolution filter leaves it out.
+    Note {
+        /// `item_note.id`.
+        id: NoteId,
+        /// `item_note.item_id`.
+        item: ItemId,
+        /// `item_note.via_step_id`: `Some` for an agent step's note (`note_add`), `None` for a
+        /// person's (`R-ID-6`).
+        by_step: Option<StepId>,
+        /// Section number within the note, from 0.
+        chunk: u32,
+    },
+    /// One section of a transcript event of an item's run step (MOD-112 M3 D1): no status,
+    /// resolution, state or version either.
+    Transcript {
+        /// `run.item_id`.
+        item: ItemId,
+        /// `run.id`.
+        run: RunId,
+        /// `run_step.id`.
+        step: StepId,
+        /// `run_step.phase_name`.
+        phase: String,
+        /// `session_event.seq`.
+        seq: i32,
+        /// `session_event.turn`.
+        turn: i32,
+        /// `session_event.kind`: one of the four transcript kinds.
+        kind: EventKind,
+        /// `session_event.role`.
+        role: EventRole,
+        /// Section number within the event's text, from 0; always 0 on a plan.
+        chunk: u32,
+    },
 }
 
 impl Subject {
@@ -171,43 +225,100 @@ impl Subject {
             Self::Item { id, .. } => Owner::Item(*id),
             Self::Requirement { id, .. } => Owner::Requirement(*id),
             Self::OwnerDocument { id } => Owner::Document(*id),
+            Self::Note { id, .. } => Owner::Note(*id),
+            Self::Transcript { step, .. } => Owner::Step(*step),
         }
     }
 
-    /// The item's status; `None` for a requirement and an owner document.
+    /// The item's status; `None` for a requirement, an owner document, a note and a transcript.
     #[must_use]
     pub const fn status(&self) -> Option<Status> {
         match self {
             Self::Item { status, .. } => Some(*status),
-            Self::Requirement { .. } | Self::OwnerDocument { .. } => None,
+            Self::Requirement { .. }
+            | Self::OwnerDocument { .. }
+            | Self::Note { .. }
+            | Self::Transcript { .. } => None,
         }
     }
 
-    /// The item's resolution; `None` for an item that is not closed, a requirement and an owner
-    /// document.
+    /// The item's resolution; `None` for an item that is not closed, a requirement, an owner
+    /// document, a note and a transcript.
     #[must_use]
     pub const fn resolution(&self) -> Option<Resolution> {
         match self {
             Self::Item { resolution, .. } => *resolution,
-            Self::Requirement { .. } | Self::OwnerDocument { .. } => None,
+            Self::Requirement { .. }
+            | Self::OwnerDocument { .. }
+            | Self::Note { .. }
+            | Self::Transcript { .. } => None,
         }
     }
 
-    /// The requirement's state; `None` for an item and an owner document.
+    /// The requirement's state; `None` for every other subject.
     #[must_use]
     pub const fn state(&self) -> Option<RequirementState> {
         match self {
             Self::Requirement { state, .. } => Some(*state),
-            Self::Item { .. } | Self::OwnerDocument { .. } => None,
+            Self::Item { .. }
+            | Self::OwnerDocument { .. }
+            | Self::Note { .. }
+            | Self::Transcript { .. } => None,
         }
     }
 
-    /// The requirement's version; `None` for an item and an owner document.
+    /// The requirement's version; `None` for every other subject.
     #[must_use]
     pub const fn version(&self) -> Option<i32> {
         match self {
             Self::Requirement { version, .. } => Some(*version),
-            Self::Item { .. } | Self::OwnerDocument { .. } => None,
+            Self::Item { .. }
+            | Self::OwnerDocument { .. }
+            | Self::Note { .. }
+            | Self::Transcript { .. } => None,
+        }
+    }
+
+    /// The event's `seq`, on a transcript; `None` for every other subject.
+    #[must_use]
+    pub const fn seq(&self) -> Option<i32> {
+        match self {
+            Self::Transcript { seq, .. } => Some(*seq),
+            Self::Item { .. }
+            | Self::Requirement { .. }
+            | Self::OwnerDocument { .. }
+            | Self::Note { .. } => None,
+        }
+    }
+
+    /// What a hit of this subject says about its note or event (MOD-112 M3 D1); `None` for an
+    /// item, a requirement and an owner document.
+    #[must_use]
+    pub fn about(&self) -> Option<HitAbout> {
+        match self {
+            Self::Note { item, by_step, .. } => Some(HitAbout::Note {
+                item: *item,
+                by_step: *by_step,
+            }),
+            Self::Transcript {
+                item,
+                run,
+                step,
+                phase,
+                seq,
+                kind,
+                role,
+                ..
+            } => Some(HitAbout::Transcript {
+                item: *item,
+                run: *run,
+                step: *step,
+                phase: phase.clone(),
+                seq: *seq,
+                kind: *kind,
+                role: *role,
+            }),
+            Self::Item { .. } | Self::Requirement { .. } | Self::OwnerDocument { .. } => None,
         }
     }
 }
@@ -222,15 +333,21 @@ pub enum Owner {
     /// A project's or a workspace's own document (MOD-147 M4 D1, ANA-35 §7.5): it belongs to no
     /// item, so the document is its own owner.
     Document(DocumentId),
+    /// A note: its points belong to the note, never to its item, so rebuilding an item never
+    /// dooms them (MOD-112 M3 D1).
+    Note(NoteId),
+    /// A run step: a transcript's points belong to the step, so the indexer groups, confirms and
+    /// deletes them per step (MOD-112 M3 D1).
+    Step(StepId),
 }
 
 impl Owner {
-    /// The item, when the owner is one.
+    /// The item, when the owner is one; `None` for a note's and a step's points too.
     #[must_use]
     pub const fn item(self) -> Option<ItemId> {
         match self {
             Self::Item(id) => Some(id),
-            Self::Requirement(_) | Self::Document(_) => None,
+            Self::Requirement(_) | Self::Document(_) | Self::Note(_) | Self::Step(_) => None,
         }
     }
 
@@ -239,7 +356,7 @@ impl Owner {
     pub const fn requirement(self) -> Option<RequirementId> {
         match self {
             Self::Requirement(id) => Some(id),
-            Self::Item(_) | Self::Document(_) => None,
+            Self::Item(_) | Self::Document(_) | Self::Note(_) | Self::Step(_) => None,
         }
     }
 
@@ -248,7 +365,7 @@ impl Owner {
     pub const fn document(self) -> Option<DocumentId> {
         match self {
             Self::Document(id) => Some(id),
-            Self::Item(_) | Self::Requirement(_) => None,
+            Self::Item(_) | Self::Requirement(_) | Self::Note(_) | Self::Step(_) => None,
         }
     }
 }
@@ -269,7 +386,7 @@ pub struct DocumentRef {
 /// One point to write: the text to embed plus what the payload says about it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ConceptPoint {
-    /// The item, requirement or owner document the point was built from.
+    /// The item, requirement, owner document, note or transcript event the point was built from.
     pub subject: Subject,
     /// The item's or the requirement's key, e.g. `MOD-34` or `R-STO-8`; on an owner document,
     /// the owning project's slug, e.g. `htui` or `@platform` (MOD-147 M4 D4).
@@ -286,12 +403,14 @@ pub struct ConceptPoint {
 }
 
 impl ConceptPoint {
-    /// What the point indexes: a requirement, a document section (an item's or an owner's), or an
-    /// item.
+    /// What the point indexes: a requirement, a document section (an item's or an owner's), an
+    /// item, a note section or a transcript event section.
     #[must_use]
     pub const fn point_type(&self) -> PointType {
         match (&self.subject, &self.document) {
             (Subject::Requirement { .. }, _) => PointType::Requirement,
+            (Subject::Note { .. }, _) => PointType::Note,
+            (Subject::Transcript { .. }, _) => PointType::Transcript,
             (Subject::Item { .. }, Some(_)) | (Subject::OwnerDocument { .. }, _) => {
                 PointType::Document
             }
@@ -302,11 +421,29 @@ impl ConceptPoint {
     /// The point's ID: the item's UUID for an item point; for a document section, a UUID (version
     /// 8) derived from SHA-256 of the document ID and section number, the same derivation for an
     /// item's document and an owner document (MOD-147 M4 D1); for a requirement, one derived the
-    /// same way from its ID. All stable forever.
+    /// same way from its ID; for a note section, [`note_point_id`]; for a transcript event's
+    /// section, [`event_point_id`], or [`plan_point_id`] for a plan, one per turn (MOD-112 M3 D2).
+    /// All stable forever.
     #[must_use]
     pub fn id(&self) -> Uuid {
         match (&self.subject, &self.document) {
             (Subject::Requirement { id, .. }, _) => requirement_point_id(*id),
+            (Subject::Note { id, chunk, .. }, _) => note_point_id(*id, *chunk),
+            (
+                Subject::Transcript {
+                    step,
+                    turn,
+                    kind: EventKind::Plan,
+                    ..
+                },
+                _,
+            ) => plan_point_id(*step, *turn),
+            (
+                Subject::Transcript {
+                    step, seq, chunk, ..
+                },
+                _,
+            ) => event_point_id(*step, *seq, *chunk),
             (Subject::Item { .. } | Subject::OwnerDocument { .. }, Some(doc)) => {
                 document_point_id(doc.id, doc.chunk)
             }
@@ -341,14 +478,54 @@ pub fn requirement_point_id(id: RequirementId) -> Uuid {
     uuid::Builder::from_custom_bytes(bytes).into_uuid()
 }
 
+/// The ID of section `chunk` of note `id` (MOD-112 M3 D2): its own prefix, so it never meets a
+/// document's, a requirement's or an item's.
+#[must_use]
+pub fn note_point_id(id: NoteId, chunk: u32) -> Uuid {
+    let mut hasher = Sha256::new();
+    hasher.update(b"htui-concepts/note\0");
+    hasher.update(id.0.as_bytes());
+    hasher.update(chunk.to_le_bytes());
+    let digest = hasher.finalize();
+    let bytes: [u8; 16] = digest[..16].try_into().expect("16 bytes");
+    uuid::Builder::from_custom_bytes(bytes).into_uuid()
+}
+
+/// The ID of section `chunk` of event `seq` of step `step`, any transcript kind but a plan
+/// (MOD-112 M3 D2).
+#[must_use]
+pub fn event_point_id(step: StepId, seq: i32, chunk: u32) -> Uuid {
+    let mut hasher = Sha256::new();
+    hasher.update(b"htui-concepts/event\0");
+    hasher.update(step.0.as_bytes());
+    hasher.update(seq.to_le_bytes());
+    hasher.update(chunk.to_le_bytes());
+    let digest = hasher.finalize();
+    let bytes: [u8; 16] = digest[..16].try_into().expect("16 bytes");
+    uuid::Builder::from_custom_bytes(bytes).into_uuid()
+}
+
+/// The ID of turn `turn`'s plan in step `step` (MOD-112 M3 D2, D4): keyed by the turn, not the
+/// `seq`, so a turn's newest plan overwrites its older ones.
+#[must_use]
+pub fn plan_point_id(step: StepId, turn: i32) -> Uuid {
+    let mut hasher = Sha256::new();
+    hasher.update(b"htui-concepts/plan\0");
+    hasher.update(step.0.as_bytes());
+    hasher.update(turn.to_le_bytes());
+    let digest = hasher.finalize();
+    let bytes: [u8; 16] = digest[..16].try_into().expect("16 bytes");
+    uuid::Builder::from_custom_bytes(bytes).into_uuid()
+}
+
 /// What the index holds for one point, as the indexer needs it to decide what changed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IndexedPoint {
     /// Point ID.
     pub id: Uuid,
-    /// Item, document section or requirement.
+    /// Item, document section, requirement, note section or transcript event section.
     pub point_type: PointType,
-    /// The item, requirement or owner document it belongs to.
+    /// The item, requirement, owner document, note or step it belongs to.
     pub owner: Owner,
     /// The row's `updated_at` when the point was built.
     pub updated_at: DateTime<Utc>,
@@ -360,6 +537,9 @@ pub struct IndexedPoint {
     pub version: Option<i32>,
     /// Set on document points.
     pub document_id: Option<DocumentId>,
+    /// The event's `seq`, on transcript points (MOD-112 M3 D1): for a plan, which update of its
+    /// turn the point holds.
+    pub seq: Option<i32>,
 }
 
 /// A search.
@@ -395,13 +575,46 @@ pub enum SearchArms {
     Sparse,
 }
 
+/// What a note or transcript hit says about its row, so a surface can reveal and label it without
+/// a store read (MOD-112 M3 D1).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum HitAbout {
+    /// A note of `item`.
+    Note {
+        /// The note's item.
+        item: ItemId,
+        /// The agent step the note came through; `None` for a person's note.
+        by_step: Option<StepId>,
+    },
+    /// A transcript event of `item`'s run `run`, step `step`.
+    Transcript {
+        /// The run's item.
+        item: ItemId,
+        /// The run.
+        run: RunId,
+        /// The step.
+        step: StepId,
+        /// The step's phase name.
+        phase: String,
+        /// The event's `seq`.
+        seq: i32,
+        /// The event's kind.
+        kind: EventKind,
+        /// The event's role.
+        role: EventRole,
+    },
+}
+
 /// One search result.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Hit {
-    /// Item, document section or requirement.
+    /// Item, document section, requirement, note section or transcript event section.
     pub point_type: PointType,
-    /// The item, the requirement, or the owner document itself (MOD-147 M4).
+    /// The item, the requirement, the owner document itself (MOD-147 M4), the note or the step
+    /// (MOD-112 M3).
     pub owner: Owner,
+    /// The point's project (MOD-112 M4 D5): an agent search qualifies keys by it.
+    pub project_id: ProjectId,
     /// The item's or the requirement's key; the owning project's slug on an owner document.
     pub key: String,
     /// The document and its kind, on document hits.
@@ -414,6 +627,9 @@ pub struct Hit {
     pub score: f32,
     /// The start of the indexed text.
     pub snippet: String,
+    /// The note's or the event's row, on note and transcript hits; `None` on item, document and
+    /// requirement hits.
+    pub about: Option<HitAbout>,
 }
 
 /// The index seam. [`QdrantStore`] is the production one; `MemVectorStore` (test-support) is a
@@ -426,6 +642,24 @@ pub trait VectorStore {
     async fn delete(&self, ids: Vec<Uuid>) -> Result<(), StoreError>;
     /// Every point of one project.
     async fn indexed(&self, project: ProjectId) -> Result<Vec<IndexedPoint>, StoreError>;
+    /// The points of one project of the given types; none for an empty list (MOD-112 M3 D10).
+    /// The default filters [`VectorStore::indexed`]; [`QdrantStore`] filters in Qdrant, so the
+    /// indexer's per-cycle read leaves the transcripts out without reading them.
+    async fn indexed_of(
+        &self,
+        project: ProjectId,
+        types: &[PointType],
+    ) -> Result<Vec<IndexedPoint>, StoreError> {
+        if types.is_empty() {
+            return Ok(Vec::new());
+        }
+        Ok(self
+            .indexed(project)
+            .await?
+            .into_iter()
+            .filter(|p| types.contains(&p.point_type))
+            .collect())
+    }
     /// Hybrid search.
     async fn search(&self, query: &SearchQuery) -> Result<Vec<Hit>, StoreError>;
 }
@@ -657,6 +891,44 @@ fn payload(point: &ConceptPoint) -> HashMap<String, Value> {
             p.insert(STATE.to_owned(), Value::from(state.as_str()));
             p.insert(VERSION.to_owned(), Value::from(i64::from(*version)));
         }
+        // MOD-112 M3 D3: the note and its item, the step an agent's note came through (absent on
+        // a person's), and the section; no status or resolution, so either filter leaves it out.
+        Subject::Note {
+            id,
+            item,
+            by_step,
+            chunk,
+        } => {
+            p.insert(ITEM_ID.to_owned(), Value::from(item.0.to_string()));
+            p.insert(NOTE_ID.to_owned(), Value::from(id.0.to_string()));
+            if let Some(step) = by_step {
+                p.insert(VIA_STEP_ID.to_owned(), Value::from(step.0.to_string()));
+            }
+            p.insert(CHUNK.to_owned(), Value::from(i64::from(*chunk)));
+        }
+        // MOD-112 M3 D3: where the event sits (item, run, step, phase, seq, turn) and what it is;
+        // no status or resolution either.
+        Subject::Transcript {
+            item,
+            run,
+            step,
+            phase,
+            seq,
+            turn,
+            kind,
+            role,
+            chunk,
+        } => {
+            p.insert(ITEM_ID.to_owned(), Value::from(item.0.to_string()));
+            p.insert(RUN_ID.to_owned(), Value::from(run.0.to_string()));
+            p.insert(STEP_ID.to_owned(), Value::from(step.0.to_string()));
+            p.insert(PHASE.to_owned(), Value::from(phase.clone()));
+            p.insert(SEQ.to_owned(), Value::from(i64::from(*seq)));
+            p.insert(TURN.to_owned(), Value::from(i64::from(*turn)));
+            p.insert(EVENT_KIND.to_owned(), Value::from(kind.as_str()));
+            p.insert(ROLE.to_owned(), Value::from(role.as_str()));
+            p.insert(CHUNK.to_owned(), Value::from(i64::from(*chunk)));
+        }
     }
     p
 }
@@ -685,8 +957,9 @@ fn point_uuid(id: Option<&PointId>) -> Option<Uuid> {
 }
 
 /// The owner a payload names, by its type: a requirement point names a requirement, an item point
-/// an item, and a document point its item when it has an `item_id`, else the document itself
-/// (MOD-147 M4 D2: a project's or a workspace's own document).
+/// an item, a document point its item when it has an `item_id`, else the document itself
+/// (MOD-147 M4 D2: a project's or a workspace's own document), a note point its note and a
+/// transcript point its step (MOD-112 M3 D1).
 fn owner_of(point_type: PointType, payload: &HashMap<String, Value>) -> Option<Owner> {
     Some(match point_type {
         PointType::Requirement => {
@@ -698,7 +971,35 @@ fn owner_of(point_type: PointType, payload: &HashMap<String, Value>) -> Option<O
             None if payload.contains_key(ITEM_ID) => return None,
             None => Owner::Document(DocumentId(uuid_of(payload, DOCUMENT_ID)?)),
         },
+        PointType::Note => Owner::Note(NoteId(uuid_of(payload, NOTE_ID)?)),
+        PointType::Transcript => Owner::Step(StepId(uuid_of(payload, STEP_ID)?)),
     })
+}
+
+fn integer_of(payload: &HashMap<String, Value>, key: &str) -> Option<i32> {
+    i32::try_from(payload.get(key)?.as_integer()?).ok()
+}
+
+/// What a note or transcript payload says about its row; `None` for every other type, and for a
+/// note or transcript payload missing a key it always writes.
+fn about_of(point_type: PointType, payload: &HashMap<String, Value>) -> Option<HitAbout> {
+    let item = ItemId(uuid_of(payload, ITEM_ID)?);
+    match point_type {
+        PointType::Note => Some(HitAbout::Note {
+            item,
+            by_step: uuid_of(payload, VIA_STEP_ID).map(StepId),
+        }),
+        PointType::Transcript => Some(HitAbout::Transcript {
+            item,
+            run: RunId(uuid_of(payload, RUN_ID)?),
+            step: StepId(uuid_of(payload, STEP_ID)?),
+            phase: text_of(payload, PHASE)?.to_owned(),
+            seq: integer_of(payload, SEQ)?,
+            kind: parsed(payload, EVENT_KIND)?,
+            role: parsed(payload, ROLE)?,
+        }),
+        PointType::Item | PointType::Document | PointType::Requirement => None,
+    }
 }
 
 fn parsed<T: FromStr>(payload: &HashMap<String, Value>, key: &str) -> Option<T> {
@@ -709,13 +1010,16 @@ fn indexed_point(id: Option<&PointId>, payload: &HashMap<String, Value>) -> Opti
     let point_type = PointType::parse(text_of(payload, TYPE)?)?;
     let owner = owner_of(point_type, payload)?;
     // An item's points carry its status; an owner document has none (MOD-147 M4 D2).
+    // Notes and transcripts have neither (MOD-112 M3 D1).
     let (status, version) = match owner {
-        Owner::Requirement(_) => (
-            None,
-            Some(i32::try_from(payload.get(VERSION)?.as_integer()?).ok()?),
-        ),
+        Owner::Requirement(_) => (None, Some(integer_of(payload, VERSION)?)),
         Owner::Item(_) => (Some(parsed(payload, STATUS)?), None),
-        Owner::Document(_) => (None, None),
+        Owner::Document(_) | Owner::Note(_) | Owner::Step(_) => (None, None),
+    };
+    // A transcript point always carries its event's `seq` (MOD-112 M3 D1).
+    let seq = match point_type {
+        PointType::Transcript => Some(integer_of(payload, SEQ)?),
+        PointType::Item | PointType::Document | PointType::Requirement | PointType::Note => None,
     };
     Some(IndexedPoint {
         id: point_uuid(id)?,
@@ -727,6 +1031,7 @@ fn indexed_point(id: Option<&PointId>, payload: &HashMap<String, Value>) -> Opti
         status,
         version,
         document_id: uuid_of(payload, DOCUMENT_ID).map(DocumentId),
+        seq,
     })
 }
 
@@ -736,15 +1041,21 @@ fn hit(payload: &HashMap<String, Value>, score: f32) -> Option<Hit> {
         _ => None,
     };
     let point_type = PointType::parse(text_of(payload, TYPE)?)?;
+    let about = match point_type {
+        PointType::Note | PointType::Transcript => Some(about_of(point_type, payload)?),
+        PointType::Item | PointType::Document | PointType::Requirement => None,
+    };
     Some(Hit {
         point_type,
         owner: owner_of(point_type, payload)?,
+        project_id: uuid_of(payload, PROJECT_ID).map(ProjectId)?,
         key: text_of(payload, KEY)?.to_owned(),
         document,
         resolution: parsed(payload, RESOLUTION),
         state: parsed(payload, STATE),
         score,
         snippet: text_of(payload, SNIPPET).unwrap_or_default().to_owned(),
+        about,
     })
 }
 
@@ -1514,7 +1825,44 @@ impl<E: DenseEmbedder> VectorStore for QdrantStore<E> {
     }
 
     async fn indexed(&self, project: ProjectId) -> Result<Vec<IndexedPoint>, StoreError> {
-        let filter = Filter::must([Condition::matches(PROJECT_ID, project.0.to_string())]);
+        self.scroll_indexed(Filter::must([Condition::matches(
+            PROJECT_ID,
+            project.0.to_string(),
+        )]))
+        .await
+    }
+
+    /// MOD-112 M3 D10: filtered in Qdrant by project and type, so the points left out are never
+    /// read.
+    async fn indexed_of(
+        &self,
+        project: ProjectId,
+        types: &[PointType],
+    ) -> Result<Vec<IndexedPoint>, StoreError> {
+        if types.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.scroll_indexed(Filter::must([
+            Condition::matches(PROJECT_ID, project.0.to_string()),
+            Condition::matches(
+                TYPE,
+                types
+                    .iter()
+                    .map(|t| t.as_str().to_owned())
+                    .collect::<Vec<_>>(),
+            ),
+        ]))
+        .await
+    }
+
+    async fn search(&self, query: &SearchQuery) -> Result<Vec<Hit>, StoreError> {
+        self.search_arms(query, SearchArms::Hybrid).await
+    }
+}
+
+impl<E> QdrantStore<E> {
+    /// Every point `filter` matches, as the indexer reads it, a page of 1024 at a time.
+    async fn scroll_indexed(&self, filter: Filter) -> Result<Vec<IndexedPoint>, StoreError> {
         let mut out = Vec::new();
         let mut offset: Option<PointId> = None;
         loop {
@@ -1542,10 +1890,6 @@ impl<E: DenseEmbedder> VectorStore for QdrantStore<E> {
             }
         }
         Ok(out)
-    }
-
-    async fn search(&self, query: &SearchQuery) -> Result<Vec<Hit>, StoreError> {
-        self.search_arms(query, SearchArms::Hybrid).await
     }
 }
 
@@ -1619,6 +1963,7 @@ impl VectorStore for MemVectorStore {
                 status: p.subject.status(),
                 version: p.subject.version(),
                 document_id: p.document.as_ref().map(|d| d.id),
+                seq: p.subject.seq(),
             })
             .collect())
     }
@@ -1652,12 +1997,14 @@ impl VectorStore for MemVectorStore {
                 (score > 0.0).then(|| Hit {
                     point_type: p.point_type(),
                     owner: p.subject.owner(),
+                    project_id: p.project_id,
                     key: p.key.clone(),
                     document: p.document.as_ref().map(|d| (d.id, d.kind.clone())),
                     resolution: p.subject.resolution(),
                     state: p.subject.state(),
                     score,
                     snippet: snippet(&p.text),
+                    about: p.subject.about(),
                 })
             })
             .collect();
@@ -1779,9 +2126,370 @@ mod tests {
             requirement(RequirementState::Active).point_type(),
             PointType::Requirement
         );
-        for t in [PointType::Item, PointType::Document, PointType::Requirement] {
+        assert_eq!(note(None, 0).point_type(), PointType::Note);
+        assert_eq!(
+            transcript(EventKind::AssistantText, 4, 1, 0).point_type(),
+            PointType::Transcript
+        );
+        // MOD-112 M3 D1: a stray document reference never turns either into a document point.
+        let odd = ConceptPoint {
+            document: Some(doc(0)),
+            ..note(None, 0)
+        };
+        assert_eq!(odd.point_type(), PointType::Note);
+        for t in [
+            PointType::Item,
+            PointType::Document,
+            PointType::Requirement,
+            PointType::Note,
+            PointType::Transcript,
+        ] {
             assert_eq!(PointType::parse(t.as_str()), Some(t));
         }
+        assert_eq!(PointType::Note.as_str(), "note");
+        assert_eq!(PointType::Transcript.as_str(), "transcript");
+    }
+
+    const NOTE: NoteId = NoteId(Uuid::from_u128(7));
+    const STEP: StepId = StepId(Uuid::from_u128(8));
+    const RUN: RunId = RunId(Uuid::from_u128(9));
+    const AGENT_STEP: StepId = StepId(Uuid::from_u128(10));
+
+    /// A note of item 1, by a person (`by_step: None`) or an agent step.
+    fn note(by_step: Option<StepId>, chunk: u32) -> ConceptPoint {
+        ConceptPoint {
+            subject: Subject::Note {
+                id: NOTE,
+                item: ItemId(Uuid::from_u128(1)),
+                by_step,
+                chunk,
+            },
+            key: "MOD-34".into(),
+            project_id: ProjectId(Uuid::from_u128(2)),
+            updated_at: at(),
+            document: None,
+            text: "qdrant flakes under load, retry the create".into(),
+        }
+    }
+
+    /// A transcript event of item 1's step [`STEP`] in the `implement` phase.
+    fn transcript(kind: EventKind, seq: i32, turn: i32, chunk: u32) -> ConceptPoint {
+        ConceptPoint {
+            subject: Subject::Transcript {
+                item: ItemId(Uuid::from_u128(1)),
+                run: RUN,
+                step: STEP,
+                phase: "implement".into(),
+                seq,
+                turn,
+                kind,
+                role: EventRole::Agent,
+                chunk,
+            },
+            key: "MOD-34".into(),
+            project_id: ProjectId(Uuid::from_u128(2)),
+            updated_at: at(),
+            document: None,
+            text: "reading the qdrant seam before the change".into(),
+        }
+    }
+
+    /// MOD-112 M3 D1/D3: a note's and a transcript's payloads read back with their own owners,
+    /// `seq` and what a hit needs to reveal them; neither carries a status or a resolution.
+    #[test]
+    fn note_and_transcript_payloads_round_trip_to_an_indexed_point_and_a_hit() {
+        let item = ItemId(Uuid::from_u128(1));
+        // A person's note.
+        let p = note(None, 2);
+        let payload = payload(&p);
+        assert_eq!(text_of(&payload, TYPE), Some("note"));
+        assert_eq!(
+            text_of(&payload, NOTE_ID),
+            Some(NOTE.0.to_string().as_str())
+        );
+        assert_eq!(
+            text_of(&payload, ITEM_ID),
+            Some(item.0.to_string().as_str())
+        );
+        assert_eq!(payload.get(CHUNK).and_then(Value::as_integer), Some(2));
+        for absent in [
+            VIA_STEP_ID,
+            STATUS,
+            RESOLUTION,
+            STATE,
+            VERSION,
+            KIND_ID,
+            DOCUMENT_ID,
+        ] {
+            assert!(!payload.contains_key(absent), "{absent} is absent");
+        }
+        let point_id = PointId::from(p.id().to_string());
+        let indexed = indexed_point(Some(&point_id), &payload).unwrap();
+        assert_eq!(indexed.id, p.id());
+        assert_eq!(indexed.point_type, PointType::Note);
+        assert_eq!(indexed.owner, Owner::Note(NOTE));
+        assert_eq!(indexed.updated_at, at());
+        assert_eq!(indexed.status, None);
+        assert_eq!(indexed.version, None);
+        assert_eq!(indexed.document_id, None);
+        assert_eq!(indexed.seq, None);
+        let h = hit(&payload, 0.5).unwrap();
+        assert_eq!(h.point_type, PointType::Note);
+        assert_eq!(h.owner, Owner::Note(NOTE));
+        assert_eq!(h.key, "MOD-34");
+        assert_eq!(h.project_id, p.project_id);
+        assert_eq!(h.document, None);
+        assert_eq!(h.resolution, None);
+        assert_eq!(h.state, None);
+        assert_eq!(
+            h.about,
+            Some(HitAbout::Note {
+                item,
+                by_step: None
+            })
+        );
+        // An agent's note names the step it came through.
+        let payload_agent = super::payload(&note(Some(AGENT_STEP), 0));
+        assert_eq!(
+            text_of(&payload_agent, VIA_STEP_ID),
+            Some(AGENT_STEP.0.to_string().as_str())
+        );
+        assert_eq!(
+            hit(&payload_agent, 0.5).unwrap().about,
+            Some(HitAbout::Note {
+                item,
+                by_step: Some(AGENT_STEP)
+            })
+        );
+
+        // A transcript event.
+        let t = transcript(EventKind::FollowUp, 12, 3, 1);
+        let payload = super::payload(&t);
+        assert_eq!(text_of(&payload, TYPE), Some("transcript"));
+        assert_eq!(
+            text_of(&payload, ITEM_ID),
+            Some(item.0.to_string().as_str())
+        );
+        assert_eq!(text_of(&payload, RUN_ID), Some(RUN.0.to_string().as_str()));
+        assert_eq!(
+            text_of(&payload, STEP_ID),
+            Some(STEP.0.to_string().as_str())
+        );
+        assert_eq!(text_of(&payload, PHASE), Some("implement"));
+        assert_eq!(payload.get(SEQ).and_then(Value::as_integer), Some(12));
+        assert_eq!(payload.get(TURN).and_then(Value::as_integer), Some(3));
+        assert_eq!(text_of(&payload, EVENT_KIND), Some("follow_up"));
+        assert_eq!(text_of(&payload, ROLE), Some("agent"));
+        assert_eq!(payload.get(CHUNK).and_then(Value::as_integer), Some(1));
+        for absent in [STATUS, RESOLUTION, STATE, VERSION, NOTE_ID, DOCUMENT_ID] {
+            assert!(!payload.contains_key(absent), "{absent} is absent");
+        }
+        let point_id = PointId::from(t.id().to_string());
+        let indexed = indexed_point(Some(&point_id), &payload).unwrap();
+        assert_eq!(indexed.id, t.id());
+        assert_eq!(indexed.point_type, PointType::Transcript);
+        assert_eq!(indexed.owner, Owner::Step(STEP));
+        assert_eq!(indexed.status, None);
+        assert_eq!(indexed.version, None);
+        assert_eq!(indexed.document_id, None);
+        assert_eq!(indexed.seq, Some(12));
+        let h = hit(&payload, 0.5).unwrap();
+        assert_eq!(h.point_type, PointType::Transcript);
+        assert_eq!(h.owner, Owner::Step(STEP));
+        assert_eq!(h.project_id, t.project_id);
+        assert_eq!(h.resolution, None);
+        assert_eq!(h.state, None);
+        assert_eq!(
+            h.about,
+            Some(HitAbout::Transcript {
+                item,
+                run: RUN,
+                step: STEP,
+                phase: "implement".into(),
+                seq: 12,
+                kind: EventKind::FollowUp,
+                role: EventRole::Agent,
+            })
+        );
+        // Item, document and requirement hits carry no `about`.
+        assert_eq!(hit(&super::payload(&point(None)), 0.5).unwrap().about, None);
+        assert_eq!(
+            hit(&super::payload(&owner_doc(0)), 0.5).unwrap().about,
+            None
+        );
+        assert_eq!(
+            hit(&super::payload(&requirement(RequirementState::Active)), 0.5)
+                .unwrap()
+                .about,
+            None
+        );
+        // Neither owner is an item, a requirement or a document.
+        for owner in [Owner::Note(NOTE), Owner::Step(STEP)] {
+            assert_eq!(owner.item(), None);
+            assert_eq!(owner.requirement(), None);
+            assert_eq!(owner.document(), None);
+        }
+        for subject in [note(None, 0).subject, t.subject] {
+            assert_eq!(subject.status(), None);
+            assert_eq!(subject.resolution(), None);
+            assert_eq!(subject.state(), None);
+            assert_eq!(subject.version(), None);
+        }
+    }
+
+    /// MOD-112 M3 D2: the three derivations are stable, keyed as documented, and never meet an
+    /// item, document or requirement point built from the same UUID.
+    #[test]
+    fn note_event_and_plan_point_ids_are_stable_distinct_and_never_another_kinds() {
+        let n = note(None, 0).id();
+        assert_eq!(n, note(Some(AGENT_STEP), 0).id(), "the author is not keyed");
+        assert_eq!(n, note_point_id(NOTE, 0));
+        assert_ne!(n, note(None, 1).id());
+        assert_eq!(n.get_version_num(), 8);
+
+        let e = transcript(EventKind::AssistantText, 4, 1, 0).id();
+        assert_eq!(e, event_point_id(STEP, 4, 0));
+        assert_eq!(e, transcript(EventKind::AssistantText, 4, 1, 0).id());
+        assert_ne!(e, transcript(EventKind::AssistantText, 5, 1, 0).id());
+        assert_ne!(e, transcript(EventKind::AssistantText, 4, 1, 1).id());
+        assert_eq!(e.get_version_num(), 8);
+
+        // A plan's ID is its turn's, whatever update (`seq`) it holds.
+        let plan = transcript(EventKind::Plan, 4, 1, 0).id();
+        assert_eq!(plan, plan_point_id(STEP, 1));
+        assert_eq!(plan, transcript(EventKind::Plan, 9, 1, 0).id());
+        assert_ne!(plan, transcript(EventKind::Plan, 4, 2, 0).id());
+        assert_ne!(plan, e);
+        assert_eq!(plan.get_version_num(), 8);
+
+        // Never another kind's ID from the same UUID.
+        let u = Uuid::from_u128(77);
+        let ours = [
+            note_point_id(NoteId(u), 0),
+            event_point_id(StepId(u), 0, 0),
+            plan_point_id(StepId(u), 0),
+        ];
+        let theirs = [
+            u,
+            document_point_id(DocumentId(u), 0),
+            requirement_point_id(RequirementId(u)),
+        ];
+        for a in ours {
+            for b in theirs {
+                assert_ne!(a, b);
+            }
+        }
+        assert_ne!(ours[0], ours[1]);
+        assert_ne!(ours[0], ours[2]);
+        assert_ne!(ours[1], ours[2]);
+    }
+
+    /// MOD-112 M3 D1: neither type carries a status or a resolution, so either filter leaves
+    /// both out; a type filter keeps them.
+    #[tokio::test]
+    async fn mem_store_filters_leave_out_notes_and_transcripts_under_status_or_resolution() {
+        let store = MemVectorStore::new();
+        store
+            .upsert(vec![
+                point(None),
+                open_item(),
+                note(Some(AGENT_STEP), 0),
+                transcript(EventKind::AssistantText, 4, 1, 0),
+            ])
+            .await
+            .unwrap();
+        let ours = |hits: &[Hit]| {
+            hits.iter()
+                .filter(|h| matches!(h.owner, Owner::Note(_) | Owner::Step(_)))
+                .count()
+        };
+        let all = store.search(&scoped("qdrant")).await.unwrap();
+        assert_eq!(ours(&all), 2, "{all:?}");
+        let about = all
+            .iter()
+            .find(|h| h.owner == Owner::Step(STEP))
+            .and_then(|h| h.about.clone());
+        assert!(
+            matches!(about, Some(HitAbout::Transcript { seq: 4, .. })),
+            "{about:?}"
+        );
+        let statuses = SearchQuery {
+            statuses: vec![Status::Closed, Status::Open],
+            ..scoped("qdrant")
+        };
+        let hits = store.search(&statuses).await.unwrap();
+        assert_eq!(ours(&hits), 0, "{hits:?}");
+        let resolutions = SearchQuery {
+            resolutions: vec![Resolution::Rejected, Resolution::Done],
+            ..scoped("qdrant")
+        };
+        let hits = store.search(&resolutions).await.unwrap();
+        assert_eq!(ours(&hits), 0, "{hits:?}");
+        let notes = SearchQuery {
+            types: vec![PointType::Note],
+            ..scoped("qdrant")
+        };
+        let hits = store.search(&notes).await.unwrap();
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        assert_eq!(hits[0].owner, Owner::Note(NOTE));
+    }
+
+    /// MOD-112 M3 D10: `indexed_of` keeps the named types only (here the default body, over the
+    /// fake's `indexed`), with `seq` on transcript points.
+    #[tokio::test]
+    async fn indexed_of_keeps_only_the_named_types() {
+        let store = MemVectorStore::new();
+        let project = ProjectId(Uuid::from_u128(2));
+        store
+            .upsert(vec![
+                point(None),
+                point(Some(doc(0))),
+                requirement(RequirementState::Active),
+                note(None, 0),
+                transcript(EventKind::Prompt, 0, 0, 0),
+                transcript(EventKind::Plan, 3, 0, 0),
+            ])
+            .await
+            .unwrap();
+        let types = |points: Vec<IndexedPoint>| {
+            let mut t: Vec<&str> = points.iter().map(|p| p.point_type.as_str()).collect();
+            t.sort_unstable();
+            t
+        };
+        assert_eq!(types(store.indexed(project).await.unwrap()).len(), 6);
+        assert_eq!(
+            types(
+                store
+                    .indexed_of(
+                        project,
+                        &[
+                            PointType::Item,
+                            PointType::Document,
+                            PointType::Requirement,
+                            PointType::Note
+                        ]
+                    )
+                    .await
+                    .unwrap()
+            ),
+            ["document", "item", "note", "requirement"]
+        );
+        let transcripts = store
+            .indexed_of(project, &[PointType::Transcript])
+            .await
+            .unwrap();
+        let mut seqs: Vec<Option<i32>> = transcripts.iter().map(|p| p.seq).collect();
+        seqs.sort_unstable();
+        assert_eq!(seqs, [Some(0), Some(3)]);
+        assert!(transcripts.iter().all(|p| p.owner == Owner::Step(STEP)));
+        assert!(store.indexed_of(project, &[]).await.unwrap().is_empty());
+        assert!(
+            store
+                .indexed_of(ProjectId(Uuid::from_u128(99)), &[PointType::Note])
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]
@@ -1831,6 +2539,7 @@ mod tests {
         assert_eq!(indexed.owner, Owner::Item(ItemId(Uuid::from_u128(1))));
         let h = hit(&payload, 0.5).unwrap();
         assert_eq!(h.key, "MOD-34");
+        assert_eq!(h.project_id, p.project_id);
         assert_eq!(
             h.document,
             Some((DocumentId(Uuid::from_u128(4)), "summary".into()))
@@ -1925,6 +2634,40 @@ mod tests {
             ..q
         };
         assert!(store.search(&other).await.unwrap().is_empty());
+    }
+
+    /// MOD-112 M4 D5: a search naming two projects answers each hit with its own point's project.
+    #[tokio::test]
+    async fn mem_store_hits_carry_their_points_project() {
+        let store = MemVectorStore::new();
+        let other = ProjectId(Uuid::from_u128(9));
+        let theirs = ConceptPoint {
+            subject: Subject::Item {
+                id: ItemId(Uuid::from_u128(8)),
+                kind_id: ItemKindId(Uuid::from_u128(3)),
+                status: Status::Open,
+                resolution: None,
+            },
+            key: "FEAT-1".into(),
+            project_id: other,
+            text: "FEAT-1 qdrant search elsewhere".into(),
+            ..point(None)
+        };
+        store.upsert(vec![point(None), theirs]).await.unwrap();
+        let q = SearchQuery {
+            projects: vec![ProjectId(Uuid::from_u128(2)), other],
+            ..scoped("qdrant")
+        };
+        let hits = store.search(&q).await.unwrap();
+        assert_eq!(hits.len(), 2, "{hits:?}");
+        for h in &hits {
+            let expected = match h.key.as_str() {
+                "MOD-34" => ProjectId(Uuid::from_u128(2)),
+                "FEAT-1" => other,
+                key => panic!("unexpected hit {key}"),
+            };
+            assert_eq!(h.project_id, expected, "{}", h.key);
+        }
     }
 
     #[tokio::test]
@@ -2028,6 +2771,7 @@ mod tests {
         assert_eq!(h.point_type, PointType::Document);
         assert_eq!(h.owner, Owner::Document(id));
         assert_eq!(h.key, "@platform");
+        assert_eq!(h.project_id, p.project_id);
         assert_eq!(h.document, Some((id, "goals".into())));
         assert_eq!(h.resolution, None);
         assert_eq!(h.state, None);

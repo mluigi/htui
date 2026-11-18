@@ -4,6 +4,7 @@
 //! and `CacheStore`, and this crate must stay free of `sqlx` (MOD-6 plan D1).
 
 mod activity;
+pub mod draft;
 pub mod error;
 pub mod graph_rules;
 mod index_changes;
@@ -17,6 +18,10 @@ mod worker_log;
 pub mod conformance;
 
 pub use activity::{ActivityStore, PER_USER_CAP};
+pub use draft::{
+    DraftStore, draft_body_refusal, draft_cap_reached, draft_decided, draft_needs_an_item_run,
+    draft_title_refusal,
+};
 pub use error::{Result, StoreError};
 pub use graph_rules::{
     WalkEdge, WalkNode, body_agent_refs, body_persona_refs, default_edges_follow, edge_predicate,

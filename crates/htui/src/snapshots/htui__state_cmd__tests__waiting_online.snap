@@ -129,6 +129,21 @@ expression: pretty(&answer)
       "text": "Bash: cargo test",
       "since": "2026-09-03T23:58:27Z",
       "age_seconds": 93
+    },
+    {
+      "reason": "draft",
+      "item_key": "MOD-12",
+      "project": "htui",
+      "qualified_key": "htui:MOD-12",
+      "item_id": "00000000-0000-0000-0000-000000000109",
+      "run_id": "00000000-0000-0000-0000-000000000209",
+      "step_id": "00000000-0000-0000-0000-000000000309",
+      "step": "implement 0.1",
+      "draft": "draft:1",
+      "draft_id": "00000000-0000-0000-0000-000000000000",
+      "text": "draft:1 · agy · FEAT · Split the parser",
+      "since": "2026-09-03T08:00:00Z",
+      "age_seconds": 57600
     }
   ]
 }

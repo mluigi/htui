@@ -88,11 +88,23 @@ pub const NO_BOX_IDENTITY: &str = "knowledge index unavailable: this box has no 
 /// both cases.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SearchIn {
-    /// These workspaces' collections, plus the global one: the TUI's and the CLI's searches.
+    /// These workspaces' collections, plus the global one: the TUI's and the CLI's searches, and
+    /// MCP `search_concepts` (its reach's workspaces).
     Workspaces(Vec<WorkspaceId>),
-    /// Every workspace collection the index holds, plus the global one: MCP `search_concepts`,
-    /// whose project filter alone decides what it sees.
+    /// Every workspace collection the index holds, plus the global one (no production caller
+    /// since MOD-112 M4).
     Everywhere,
+}
+
+/// A search's answer with the workspaces it could not read (MOD-112 M4 D10): the hits of every
+/// collection that answered, and each workspace whose collection failed while another workspace's
+/// answered. The global collection is never named.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Searched {
+    /// The merged hits, as [`ConceptIndex::search`] answers them.
+    pub hits: Vec<Hit>,
+    /// The workspaces whose collection failed, in first-failure order, each once.
+    pub unavailable: Vec<WorkspaceId>,
 }
 
 /// D9: several collections' hits as one list: best score first, a hit two collections hold (a
@@ -109,6 +121,8 @@ pub fn merge_hits(lists: Vec<Vec<Hit>>, limit: u64) -> Vec<Hit> {
             hit.owner,
             hit.document.clone(),
             hit.snippet.clone(),
+            // MOD-112 M3 D12: two events of one step can share a snippet.
+            hit.about.clone(),
         ))
     });
     hits.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
@@ -119,11 +133,12 @@ pub fn merge_hits(lists: Vec<Vec<Hit>>, limit: u64) -> Vec<Hit> {
 /// collection that failed (a stale one, another embedder's) is logged and skipped while another
 /// answers, so one bad `htui_ws_*` does not fail every search. A failure is the answer only when
 /// no workspace collection answered: the global one, empty on most boxes, never stands in for a
-/// workspace (`concepts::combine`'s rule for the CLI).
+/// workspace (`concepts::combine`'s rule for the CLI). When one answered, each failed workspace
+/// collection is named in [`Searched::unavailable`] (MOD-112 M4 D10); the global one never is.
 fn partial_answer(
     answers: Vec<(String, Result<Vec<Hit>, String>)>,
     limit: u64,
-) -> Result<Vec<Hit>, String> {
+) -> Result<Searched, String> {
     let mut lists = Vec::with_capacity(answers.len());
     let mut failed = Vec::new();
     let mut a_workspace_answered = false;
@@ -142,10 +157,19 @@ fn partial_answer(
     if !a_workspace_answered && let Some((_, first)) = failed.first() {
         return Err(first.clone());
     }
+    let mut unavailable = Vec::new();
     for (collection, err) in failed {
         tracing::warn!(collection, %err, "concepts search skipped a collection that failed");
+        if let Some(IndexedCollection::Workspace(ws)) = IndexedCollection::parse(&collection)
+            && !unavailable.contains(&ws)
+        {
+            unavailable.push(ws);
+        }
     }
-    Ok(merge_hits(lists, limit))
+    Ok(Searched {
+        hits: merge_hits(lists, limit),
+        unavailable,
+    })
 }
 
 /// [`DeleteGuard`] made object-safe for [`ConceptIndex::sync`] (MOD-159 M1 plan D6): asked
@@ -205,6 +229,22 @@ pub trait ConceptIndex: Send + Sync {
         within: SearchIn,
         query: SearchQuery,
     ) -> BoxFuture<'_, Result<Vec<Hit>, String>>;
+    /// [`ConceptIndex::search`] with the workspaces whose collection failed while another
+    /// workspace's answered (MOD-112 M4 D10): a failure is the answer only when no workspace
+    /// collection answered, and the global collection is never named. The default is `search`'s
+    /// hits with none named; an index that reads several collections overrides it.
+    fn search_partial(
+        &self,
+        within: SearchIn,
+        query: SearchQuery,
+    ) -> BoxFuture<'_, Result<Searched, String>> {
+        Box::pin(self.search(within, query).map(|answer| {
+            answer.map(|hits| Searched {
+                hits,
+                unavailable: Vec::new(),
+            })
+        }))
+    }
     /// `Indexer::sync` of every project of `scope` into `collection`, reading through `backend`,
     /// asking `guard` before each delete batch (D6). Takes no lease: the caller holds it.
     fn sync(
@@ -975,7 +1015,7 @@ impl QdrantIndex {
         settings: &QdrantSettings,
         names: &[String],
         query: &SearchQuery,
-    ) -> Result<Vec<Hit>, String> {
+    ) -> Result<Searched, String> {
         let mut answers = Vec::with_capacity(names.len());
         for name in names {
             let store = match self.connections.get(name, settings, Made::ReadOnly) {
@@ -1038,6 +1078,17 @@ impl ConceptIndex for QdrantIndex {
         within: SearchIn,
         query: SearchQuery,
     ) -> BoxFuture<'_, Result<Vec<Hit>, String>> {
+        Box::pin(
+            self.search_partial(within, query)
+                .map(|answer| answer.map(|searched| searched.hits)),
+        )
+    }
+
+    fn search_partial(
+        &self,
+        within: SearchIn,
+        query: SearchQuery,
+    ) -> BoxFuture<'_, Result<Searched, String>> {
         Box::pin(async move {
             let settings = self.settings().await?;
             let mut names: Vec<String> = match within {
@@ -1352,6 +1403,17 @@ impl ConceptIndex for MemIndex {
         within: SearchIn,
         query: SearchQuery,
     ) -> BoxFuture<'_, Result<Vec<Hit>, String>> {
+        Box::pin(
+            self.search_partial(within, query)
+                .map(|answer| answer.map(|searched| searched.hits)),
+        )
+    }
+
+    fn search_partial(
+        &self,
+        within: SearchIn,
+        query: SearchQuery,
+    ) -> BoxFuture<'_, Result<Searched, String>> {
         Box::pin(async move {
             self.pause().await?;
             let mut names: Vec<String> = match within {
@@ -3387,7 +3449,7 @@ mod tests {
             )
             .await
             .expect("an empty index is not a failure");
-        assert!(hits.is_empty(), "{hits:?}");
+        assert_eq!(hits, Searched::default());
         let found = ExistingCollection::find_in(&settings(&url, None), &fresh)
             .await
             .expect("Qdrant answers");
@@ -3851,13 +3913,51 @@ mod tests {
         Hit {
             point_type: PointType::Item,
             owner: Owner::Item(htui_core::model::ItemId::new()),
+            project_id: htui_core::model::ProjectId::default(),
             key: project_key.to_owned(),
             document: None,
             resolution: None,
             state: None,
             score,
             snippet: snippet.to_owned(),
+            about: None,
         }
+    }
+
+    /// MOD-112 M3 D12: two events of one step with the same snippet are two hits; the same event
+    /// from two collections is still one.
+    #[test]
+    fn merge_keeps_two_events_with_one_snippet_apart() {
+        use htui_core::model::{EventKind, EventRole, ItemId, RunId, StepId};
+        use htui_store::vector::HitAbout;
+
+        let (item, run, step) = (ItemId::new(), RunId::new(), StepId::new());
+        let event = |seq: i32, score: f32| Hit {
+            point_type: PointType::Transcript,
+            owner: Owner::Step(step),
+            about: Some(HitAbout::Transcript {
+                item,
+                run,
+                step,
+                phase: "implement".to_owned(),
+                seq,
+                kind: EventKind::FollowUp,
+                role: EventRole::User,
+            }),
+            ..hit("HTUI-1", "go on", score)
+        };
+        let merged = merge_hits(
+            vec![vec![event(3, 0.9), event(5, 0.8)], vec![event(3, 0.7)]],
+            10,
+        );
+        let seqs: Vec<i32> = merged
+            .iter()
+            .filter_map(|h| match &h.about {
+                Some(HitAbout::Transcript { seq, .. }) => Some(*seq),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(seqs, [3, 5]);
     }
 
     /// D9: hits merge best first, a hit two collections hold is kept once (its best), and the
@@ -4448,6 +4548,122 @@ mod tests {
             every.search(SearchIn::Everywhere, query).await.is_err(),
             "every workspace collection failed"
         );
+    }
+
+    /// MOD-112 M4 D10: a partial answer names each failed workspace collection, in first-failure
+    /// order and once; the global collection is never named. A failure is the answer only when no
+    /// workspace collection answered.
+    #[tokio::test]
+    async fn search_partial_names_a_failing_workspace_and_never_the_global_one() {
+        use htui_core::model::ProjectId;
+        const WORDS: &str = "lighthouse beacon";
+        let (ws_a, ws_b) = (WorkspaceId::new(), WorkspaceId::new());
+        let (pa, pb) = (ProjectId::new(), ProjectId::new());
+        let seed = |index: MemIndex| async move {
+            for (collection, project, key) in [
+                (IndexedCollection::Workspace(ws_a), pa, "A-1"),
+                (IndexedCollection::Workspace(ws_b), pb, "B-1"),
+                (IndexedCollection::Global, pa, "G-1"),
+            ] {
+                index
+                    .store(&collection)
+                    .upsert(vec![point(project, key, WORDS)])
+                    .await
+                    .expect("the fake upserts");
+            }
+            index
+        };
+        let query = concepts::query(WORDS, vec![pa, pb], false, 10);
+        let keys = |hits: &[Hit]| {
+            let mut keys: Vec<String> = hits.iter().map(|h| h.key.clone()).collect();
+            keys.sort_unstable();
+            keys
+        };
+
+        let a_fails = seed(MemIndex::new().failing_in(&IndexedCollection::Workspace(ws_a))).await;
+        let b_alone = a_fails
+            .search(SearchIn::Workspaces(vec![ws_b]), query.clone())
+            .await
+            .expect("b answers");
+        let named = a_fails
+            .search_partial(SearchIn::Workspaces(vec![ws_a, ws_b, ws_a]), query.clone())
+            .await
+            .expect("b answers");
+        assert_eq!(named.hits, b_alone, "b's hits and the global one's");
+        assert_eq!(keys(&named.hits), ["B-1", "G-1"]);
+        assert_eq!(named.unavailable, [ws_a], "named once");
+        let everywhere = a_fails
+            .search_partial(SearchIn::Everywhere, query.clone())
+            .await
+            .expect("b answers");
+        assert_eq!(keys(&everywhere.hits), ["B-1", "G-1"]);
+        assert_eq!(everywhere.unavailable, [ws_a]);
+
+        let global_fails = seed(MemIndex::new().failing_in(&IndexedCollection::Global)).await;
+        let answered = global_fails
+            .search_partial(SearchIn::Workspaces(vec![ws_a, ws_b]), query.clone())
+            .await
+            .expect("the workspaces answer");
+        assert_eq!(keys(&answered.hits), ["A-1", "B-1"]);
+        assert_eq!(
+            answered.unavailable,
+            [],
+            "the global collection is never named"
+        );
+
+        let every = seed(
+            MemIndex::new()
+                .failing_in(&IndexedCollection::Workspace(ws_b))
+                .failing_in(&IndexedCollection::Workspace(ws_a)),
+        )
+        .await;
+        let err = every
+            .search_partial(SearchIn::Workspaces(vec![ws_a, ws_b]), query)
+            .await
+            .expect_err("every workspace collection failed");
+        assert_eq!(
+            err,
+            format!(
+                "qdrant: {}: planted failure",
+                IndexedCollection::Workspace(ws_a).name()
+            ),
+            "the first cause"
+        );
+    }
+
+    /// MOD-112 M4 D10: `search` is `search_partial`'s hits, for named workspaces and everywhere.
+    #[tokio::test]
+    async fn search_is_search_partials_hits() {
+        use htui_core::model::ProjectId;
+        const WORDS: &str = "lighthouse beacon";
+        let (ws_a, ws_b) = (WorkspaceId::new(), WorkspaceId::new());
+        let (pa, pb) = (ProjectId::new(), ProjectId::new());
+        let index = MemIndex::new().failing_in(&IndexedCollection::Workspace(ws_b));
+        for (collection, project, key) in [
+            (IndexedCollection::Workspace(ws_a), pa, "A-1"),
+            (IndexedCollection::Workspace(ws_b), pb, "B-1"),
+            (IndexedCollection::Global, pa, "G-1"),
+        ] {
+            index
+                .store(&collection)
+                .upsert(vec![point(project, key, WORDS)])
+                .await
+                .expect("the fake upserts");
+        }
+        let query = concepts::query(WORDS, vec![pa, pb], false, 10);
+        for within in [SearchIn::Workspaces(vec![ws_a, ws_b]), SearchIn::Everywhere] {
+            let hits = index
+                .search(within.clone(), query.clone())
+                .await
+                .expect("a answers");
+            let partial = index
+                .search_partial(within.clone(), query.clone())
+                .await
+                .expect("a answers");
+            assert!(!hits.is_empty(), "{within:?}");
+            assert_eq!(hits, partial.hits, "{within:?}");
+            assert_eq!(partial.unavailable, [ws_b], "{within:?}");
+        }
     }
 
     /// MOD-159 M1 R2 (plan D8): the TUI's index job starts when a writable store is published,

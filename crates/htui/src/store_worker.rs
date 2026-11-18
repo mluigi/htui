@@ -35,6 +35,7 @@ use htui_core::model::{
     TIMESTAMPTZ_DIGITS, ToolCallCount, WaitingPermission, WorkspaceId, WorkspacePatch,
     WorkspaceRunCounts, WorkspaceStop, WorkspaceSummary,
 };
+use htui_core::model::{Draft, DraftId, DraftRef};
 use htui_core::model::{
     LogShipLevel, MemoryBody, MemoryEntry, MemoryEntryId, MemoryKind, MemorySubject, OwnerDocument,
     QueueMove, QueueOverview, QueueSetting, WorkerLogLine,
@@ -1542,6 +1543,30 @@ pub enum StoreRequest {
         /// `DivergenceResolution` (milestone 3 D6).
         reason: EditReason,
     },
+    /// MOD-112 M5 D12: the read that opens the item form on a pending draft; answered with
+    /// [`StoreReply::DraftForm`]. Refused offline before anything is read, as `ItemForm` is.
+    DraftForm {
+        /// The draft.
+        draft: DraftId,
+    },
+    /// MOD-112 M5 D12: a person accepts a pending draft as `spec` in `project`, checked as
+    /// `MintItem` is, minted, marked and linked in one write; the worker fills the id, the
+    /// author and the box. Answered with [`StoreReply::ItemWritten`], as a mint.
+    AcceptDraft {
+        /// The pending draft.
+        draft: DraftId,
+        /// The project the item is minted in, which the person may have changed.
+        project: ProjectId,
+        /// The spec columns as the person edited them; `body` and `touched_paths` print as
+        /// lengths (E6).
+        spec: ItemSpec,
+    },
+    /// MOD-112 M5 D12: a person rejects a pending draft, with no reason. Answered with
+    /// [`StoreReply::DraftRejected`].
+    RejectDraft {
+        /// The pending draft.
+        draft: DraftId,
+    },
     /// MOD-13 milestone 5 D1-D3: the read that opens the Notes compose area; answered with
     /// [`StoreReply::NoteForm`]. Refused offline before anything is read (D2).
     NoteForm {
@@ -1840,10 +1865,14 @@ impl StoreRequest {
             Self::AmendMemoryEntry { .. } => "amend_memory_entry",
             Self::RetireMemoryEntry { .. } => "retire_memory_entry",
             Self::SupersedeMemoryEntry { .. } => "supersede_memory_entry",
-            // The three of `item_writes::REQUEST_NAMES`, in that order (MOD-13 milestone 2).
+            // The six of `item_writes::REQUEST_NAMES`, in that order (MOD-13 milestone 2,
+            // MOD-112 M5 D12).
             Self::ItemForm { .. } => "item_form",
             Self::MintItem { .. } => "mint_item",
             Self::EditItem { .. } => "edit_item",
+            Self::DraftForm { .. } => "draft_form",
+            Self::AcceptDraft { .. } => "accept_draft",
+            Self::RejectDraft { .. } => "reject_draft",
             // The four of `hand_written::REQUEST_NAMES`, in that order (MOD-13 milestone 5 D1).
             Self::NoteForm { .. } => "note_form",
             Self::AddNote { .. } => "add_note",
@@ -2458,6 +2487,24 @@ pub enum StoreReply {
     /// An edit that missed its version: nothing was written; both sides and the fresh catalogue
     /// (milestone 3 D7).
     ItemDiverged(Box<ItemDivergence>),
+    /// Answer to [`StoreRequest::DraftForm`] (MOD-112 M5 D12): the pending draft and its target
+    /// project's catalogue, read as [`StoreReply::ItemForm`]'s. Boxed: a whole draft and a
+    /// catalogue.
+    DraftForm {
+        /// The draft, pending when read. Its `Debug` prints lengths, never the text (review R1
+        /// L3).
+        draft: Box<Draft>,
+        /// The target project's catalogue, with no item.
+        context: Box<ItemFormContext>,
+        /// The target project's slug, which the form's title and picker name even when the
+        /// scope lacks the project (review R1 L4b); `?` when the project row is gone.
+        target: String,
+    },
+    /// A reject that applied (self-naming, MOD-112 M5 D12): the form closes on this alone.
+    DraftRejected {
+        /// The rejected draft.
+        draft: DraftRef,
+    },
     /// Answer to [`StoreRequest::NoteForm`]: the item exists and the store takes a write.
     NoteForm {
         /// The item.
@@ -2870,6 +2917,22 @@ pub(crate) fn permissions_or_unknown(
     }
 }
 
+/// MOD-112 M5 D11: the pending drafts, or none when their read fails for any reason but
+/// [`StoreError::Unreachable`], which propagates: [`permissions_or_unknown`]'s rule, so a broken
+/// draft read costs the list its draft rows, not the whole reply. Also `htui waiting --json`'s.
+pub(crate) fn drafts_or_none(
+    read: StoreResult<Vec<htui_core::model::WaitingDraft>>,
+) -> StoreResult<Vec<htui_core::model::WaitingDraft>> {
+    match read {
+        Ok(drafts) => Ok(drafts),
+        Err(err @ StoreError::Unreachable(_)) => Err(err),
+        Err(err) => {
+            tracing::warn!(%err, "the waiting list's draft read failed; listing none");
+            Ok(Vec::new())
+        }
+    }
+}
+
 /// [`StoreRequest::Waiting`]. MOD-69 plan D1, D4, D6: one candidate read, plus the open
 /// permissions online; the classification is the engine's own guards (`htui_worker::waiting`). An
 /// `Unreachable` from either read propagates, so `go_offline` still drops the backend (blueprint
@@ -2897,6 +2960,13 @@ pub(crate) async fn serve_waiting(
         Some(writer) => permissions_or_unknown(read_permissions(writer, &read).await)?,
         None => None,
     };
+    // MOD-112 M5 D11: `item_draft` is not mirrored, so offline lists no drafts.
+    let drafts = match &writer {
+        Some(writer) => {
+            drafts_or_none(htui_core::store::DraftStore::pending_drafts(writer, &read).await)?
+        }
+        None => Vec::new(),
+    };
     Ok(StoreReply::Waiting {
         // MOD-147 D10: the asked scope, not the widened one: the top bar keeps a reply only for
         // the scope it asked about (`app/update.rs`).
@@ -2905,7 +2975,14 @@ pub(crate) async fn serve_waiting(
         // read online, which the overlay must not call offline.
         view: WaitingView {
             offline: writer.is_none(),
-            ..htui_worker::waiting(&read, active, &candidates, permissions.as_deref(), &keys)
+            ..htui_worker::waiting(
+                &read,
+                active,
+                &candidates,
+                permissions.as_deref(),
+                &drafts,
+                &keys,
+            )
         },
     })
 }
@@ -3249,12 +3326,15 @@ async fn try_serve(backend: &Backend, request: &StoreRequest) -> StoreResult<Sto
         | StoreRequest::AmendMemoryEntry { .. }
         | StoreRequest::RetireMemoryEntry { .. }
         | StoreRequest::SupersedeMemoryEntry { .. } => memory::serve(backend, request).await?,
-        // The three item requests, or-ed for the reason the arms above are: a guard does not
+        // The six item requests, or-ed for the reason the arms above are: a guard does not
         // count towards exhaustivity in a wildcard-free `match` (MOD-15 M3 plan F-12, MOD-13
-        // milestone 2 D1).
+        // milestone 2 D1, MOD-112 M5 D12).
         StoreRequest::ItemForm { .. }
         | StoreRequest::MintItem { .. }
-        | StoreRequest::EditItem { .. } => item_writes::serve(backend, request).await?,
+        | StoreRequest::EditItem { .. }
+        | StoreRequest::DraftForm { .. }
+        | StoreRequest::AcceptDraft { .. }
+        | StoreRequest::RejectDraft { .. } => item_writes::serve(backend, request).await?,
         // The four hand-written requests, or-ed for the reason the arms above are (MOD-13
         // milestone 5 D1).
         StoreRequest::NoteForm { .. }
@@ -9045,6 +9125,78 @@ mod tests {
         }
     }
 
+    /// MOD-112 M5 D11: with a writer the list reads the scope's pending drafts, one `draft` row
+    /// each on its proposing item and step, which leaves its run working. Offline there is no
+    /// draft read at all (the mirror has no `item_draft`, plan D8); review R1 L9 dropped the
+    /// offline half, which passed over an empty mirror whatever it read.
+    #[tokio::test]
+    async fn serve_waiting_lists_a_pending_draft() {
+        let store = MemStore::demo();
+        // `RUN_4` (`htui` FEAT-1, running, no lease) gains the step that proposes.
+        let step = store
+            .create_step(htui_core::model::NewRunStep {
+                id: StepId::new(),
+                run_id: ids::RUN_4,
+                position: 0,
+                attempt: 1,
+                fanout_index: 0,
+                phase_name: "prd".to_owned(),
+                agent_id: Some(ids::AGENT_CLAUDE),
+                model: Some("opus".to_owned()),
+                role: htui_core::model::StepRole::Step,
+                parent_step_id: None,
+                node_key: None,
+            })
+            .await
+            .expect("create_step")
+            .id;
+        let draft = htui_core::store::DraftStore::propose_draft(
+            &store,
+            htui_core::store::StepFence::Unleased,
+            htui_core::model::NewDraft {
+                id: DraftId::new(),
+                project_id: ids::PROJECT_AGY,
+                kind_id: ids::KIND_AGY_FEAT,
+                title: "Split the parser".to_owned(),
+                body: String::new(),
+                step,
+            },
+        )
+        .await
+        .expect("the draft lands");
+        let backend = Backend::memory(store);
+        let scope = platform_scope(&backend).await;
+        let StoreReply::Waiting { view, .. } =
+            serve(&backend, &StoreRequest::Waiting { scope }).await
+        else {
+            panic!("wrong reply variant")
+        };
+        let drafted: Vec<&WaitingRow> = view
+            .rows
+            .iter()
+            .filter(|row| matches!(row.reason, WaitingReason::Draft(_)))
+            .collect();
+        assert_eq!(
+            drafted,
+            [&WaitingRow {
+                item: ids::HTUI_FEAT_1,
+                item_key: "FEAT-1".into(),
+                project: ids::PROJECT_HTUI,
+                display_key: "htui:FEAT-1".into(),
+                run: Some(ids::RUN_4),
+                step: Some(step),
+                step_label: "prd 0.1".into(),
+                reason: WaitingReason::Draft(DraftRef {
+                    number: draft.number,
+                    id: draft.id,
+                }),
+                text: format!("draft:{} · agy · FEAT · Split the parser", draft.number),
+                since: draft.created_at,
+            }]
+        );
+        assert_eq!(view.working, 2, "the proposing run is still working");
+    }
+
     /// MOD-69 review R2 (L4): the `Waiting` arm itself, over a backend with a writer whose
     /// permission read fails. Anything but `Unreachable` still answers the candidate rows with the
     /// permissions unknown (and not offline); `Unreachable` fails the reply, so `go_offline` fires.
@@ -9622,6 +9774,7 @@ mod tests {
             run_id: htui_core::model::RunId::new(),
             step_id: StepId::new(),
             project_id: ids::PROJECT_HTUI,
+            workspace_id: None,
             item_id: None,
             box_id: ids::BOX,
             user: ids::USER,

@@ -11,8 +11,9 @@
 use htui_core::fixtures::ids;
 use htui_core::model::document::GOALS_KIND;
 use htui_core::model::{
-    DocumentId, IndexedCollection, ItemFilter, NewOwnerDocument, RequirementFilter,
-    RequirementState, Resolution, Scope, Status, WorkspaceId,
+    DocumentId, EventKind, EventRole, IndexedCollection, ItemFilter, ItemId, NewOwnerDocument,
+    NoteId, RequirementFilter, RequirementState, Resolution, RunId, Scope, Status, StepId,
+    WorkspaceId,
 };
 use htui_core::store::StoreError;
 use htui_core::store::{MemStore, ReadStore as _, WriteStore as _};
@@ -20,9 +21,10 @@ use htui_store::embed::{DENSE_DIM, DenseEmbedder, EmbedderIdentity, HashEmbedder
 use htui_store::qdrant_settings::QdrantSettings;
 use htui_store::testkit::{QdrantTurn, qdrant_turn};
 use htui_store::vector::{
-    DENSE, EMBEDDER_KEY, ExistingCollection, Hit, Owner, PAYLOAD_SCHEMA, PAYLOAD_SCHEMA_KEY,
-    PointType, Probe, QdrantStore, SPARSE, SearchArms, SearchQuery, VectorStore as _,
-    drop_collection_named, is_embedder_mismatch, probe_with, workspace_collections,
+    ConceptPoint, DENSE, EMBEDDER_KEY, ExistingCollection, Hit, HitAbout, Owner, PAYLOAD_SCHEMA,
+    PAYLOAD_SCHEMA_KEY, PointType, Probe, QdrantStore, SPARSE, SearchArms, SearchQuery, Subject,
+    VectorStore as _, drop_collection_named, is_embedder_mismatch, probe_with,
+    workspace_collections,
 };
 use htui_store::vector_sync::{Indexer, Unguarded, workspace_search_scope};
 use qdrant_client::Qdrant;
@@ -1418,4 +1420,215 @@ async fn live_qdrant_workspace_collections_lists_only_workspace_collections() {
     assert!(listed.windows(2).all(|w| w[0].name() < w[1].name()));
     assert!(dropped.expect("drop by name"), "it existed");
     assert!(!dropped_again.expect("drop by name"), "it is gone");
+}
+
+// MOD-112 M3 D1/D10: note and transcript points through a real Qdrant.
+
+#[tokio::test]
+async fn notes_and_transcripts_round_trip_through_qdrant_and_indexed_of_filters_by_type() {
+    let Some((_turn, store)) = throwaway().await else {
+        return;
+    };
+    let note = NoteId(uuid::Uuid::now_v7());
+    let step = StepId(uuid::Uuid::now_v7());
+    let run = RunId(uuid::Uuid::now_v7());
+    let item = ItemId(uuid::Uuid::now_v7());
+    let at = chrono::DateTime::parse_from_rfc3339("2026-11-18T10:00:00Z")
+        .expect("timestamp")
+        .with_timezone(&chrono::Utc);
+    let point = |subject: Subject, text: &str| ConceptPoint {
+        subject,
+        key: "MOD-34".into(),
+        project_id: ids::PROJECT_HTUI,
+        updated_at: at,
+        document: None,
+        text: text.into(),
+    };
+    store
+        .upsert(vec![
+            point(
+                Subject::Note {
+                    id: note,
+                    item,
+                    by_step: Some(step),
+                    chunk: 0,
+                },
+                "qdrant flakes under load, retry the create",
+            ),
+            point(
+                Subject::Transcript {
+                    item,
+                    run,
+                    step,
+                    phase: "implement".into(),
+                    seq: 7,
+                    turn: 1,
+                    kind: EventKind::AssistantText,
+                    role: EventRole::Agent,
+                    chunk: 0,
+                },
+                "reading the qdrant seam before the change",
+            ),
+        ])
+        .await
+        .expect("upsert");
+
+    let mut indexed = store.indexed(ids::PROJECT_HTUI).await.expect("indexed");
+    indexed.sort_by_key(|p| p.point_type.as_str());
+    let owners: Vec<(Owner, Option<i32>)> = indexed.iter().map(|p| (p.owner, p.seq)).collect();
+    assert_eq!(
+        owners,
+        [(Owner::Note(note), None), (Owner::Step(step), Some(7))]
+    );
+    assert!(
+        indexed
+            .iter()
+            .all(|p| p.status.is_none() && p.version.is_none())
+    );
+
+    let notes = store
+        .indexed_of(ids::PROJECT_HTUI, &[PointType::Note])
+        .await
+        .expect("indexed_of");
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert_eq!(notes[0].owner, Owner::Note(note));
+    let rows = store
+        .indexed_of(
+            ids::PROJECT_HTUI,
+            &[
+                PointType::Item,
+                PointType::Document,
+                PointType::Requirement,
+                PointType::Note,
+            ],
+        )
+        .await
+        .expect("indexed_of");
+    assert_eq!(rows.len(), 1, "the transcript is left out: {rows:?}");
+    assert!(
+        store
+            .indexed_of(ids::PROJECT_AGY, &[PointType::Note])
+            .await
+            .expect("indexed_of")
+            .is_empty()
+    );
+
+    let hits = store.search(&query("qdrant")).await.expect("search");
+    let about: Vec<Option<HitAbout>> = hits
+        .iter()
+        .filter(|h| matches!(h.owner, Owner::Note(_) | Owner::Step(_)))
+        .map(|h| h.about.clone())
+        .collect();
+    assert!(
+        about.contains(&Some(HitAbout::Note {
+            item,
+            by_step: Some(step)
+        })),
+        "{hits:?}"
+    );
+    assert!(
+        about.contains(&Some(HitAbout::Transcript {
+            item,
+            run,
+            step,
+            phase: "implement".into(),
+            seq: 7,
+            kind: EventKind::AssistantText,
+            role: EventRole::Agent,
+        })),
+        "{hits:?}"
+    );
+    let decisions = SearchQuery {
+        resolutions: vec![
+            Resolution::Done,
+            Resolution::Concluded,
+            Resolution::Rejected,
+        ],
+        ..query("qdrant")
+    };
+    let hits = store.search(&decisions).await.expect("search");
+    assert!(
+        hits.iter()
+            .all(|h| !matches!(h.owner, Owner::Note(_) | Owner::Step(_))),
+        "{hits:?}"
+    );
+    store.drop_collection().await.expect("drop");
+}
+
+/// MOD-112 M3 D10: `Indexer::sync` writes the demo's notes and an item run's events into Qdrant,
+/// and a search finds each by its own words, with what it says about its row; a decisions
+/// search finds neither.
+#[tokio::test]
+async fn a_note_and_a_transcript_event_are_found_after_a_sync() {
+    let Some((_turn, store)) = throwaway().await else {
+        return;
+    };
+    let read = MemStore::demo();
+    let event = htui_core::model::SessionEvent {
+        run_step_id: ids::STEP_PLAN,
+        seq: 8,
+        turn: 0,
+        kind: EventKind::AssistantText,
+        role: EventRole::Agent,
+        tool_call_id: None,
+        payload: serde_json::json!({ "text": "Quokka telemetry reconciled under the lease." }),
+        raw: None,
+        at: chrono::Utc::now(),
+    };
+    read.append_events(htui_core::store::StepFence::Unleased, &[event])
+        .await
+        .expect("append");
+    Indexer::sync(&read, &scope(), &store, &Unguarded)
+        .await
+        .expect("sync");
+
+    let wide = |text: &str| SearchQuery {
+        limit: 20,
+        ..query(text)
+    };
+    let hits = store
+        .search(&wide("Snapshot sizes fixed"))
+        .await
+        .expect("search");
+    assert!(
+        hits.iter().any(|h| h.point_type == PointType::Note
+            && h.owner == Owner::Note(ids::NOTE_2)
+            && h.about
+                == Some(HitAbout::Note {
+                    item: ids::HTUI_FEAT_1,
+                    by_step: None,
+                })),
+        "{hits:?}"
+    );
+    let hits = store
+        .search(&wide("Quokka telemetry"))
+        .await
+        .expect("search");
+    assert!(
+        hits.iter().any(|h| h.point_type == PointType::Transcript
+            && h.owner == Owner::Step(ids::STEP_PLAN)
+            && matches!(
+                &h.about,
+                Some(HitAbout::Transcript { step, seq: 8, .. }) if *step == ids::STEP_PLAN
+            )),
+        "{hits:?}"
+    );
+
+    for text in ["Snapshot sizes fixed", "Quokka telemetry"] {
+        let decisions = SearchQuery {
+            resolutions: vec![
+                Resolution::Done,
+                Resolution::Concluded,
+                Resolution::Rejected,
+            ],
+            ..wide(text)
+        };
+        let hits = store.search(&decisions).await.expect("search");
+        assert!(
+            hits.iter()
+                .all(|h| !matches!(h.owner, Owner::Note(_) | Owner::Step(_))),
+            "{hits:?}"
+        );
+    }
+    store.drop_collection().await.expect("drop");
 }

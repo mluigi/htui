@@ -29,11 +29,11 @@ use htui::concepts::{self, SearchContext, SearchOptions};
 use htui::state_cmd::{self, Answer, Context, Outcome, StateExit, Verb};
 use htui_core::fixtures::ids;
 use htui_core::model::{
-    BoxId, GraphSnapshot, IndexedCollection, ItemFilter, ItemId, KeyQualifier, NewItem, NewRepo,
-    NewRun, NewRunStep, RepoBoxPath, RepoId, RunId, RunMode, Scope, StepId,
+    BoxId, DraftId, GraphSnapshot, IndexedCollection, ItemFilter, ItemId, KeyQualifier, NewDraft,
+    NewItem, NewRepo, NewRun, NewRunStep, RepoBoxPath, RepoId, RunId, RunMode, Scope, StepId,
 };
 use htui_core::qdrant::QdrantUrl;
-use htui_core::store::{ReadStore as _, WriteStore as _};
+use htui_core::store::{DraftStore, ReadStore as _, StepFence, WriteStore as _};
 use htui_store::embed::{DENSE_DIM, HashEmbedder};
 use htui_store::qdrant_settings::QdrantSettings;
 use htui_store::secret::QdrantEnv;
@@ -207,6 +207,21 @@ async fn waiting_matches_the_tuis_classifier() {
         return;
     };
     seed_gate(&db).await;
+    // MOD-112 M5 D11: the parked step proposed a draft into `agy`; a fixed id keeps the snapshot.
+    let draft = DraftStore::propose_draft(
+        &db.store,
+        StepFence::Unleased,
+        NewDraft {
+            id: DraftId::from_uuid(uuid::Uuid::from_u128(0xd1)),
+            project_id: ids::PROJECT_AGY,
+            kind_id: ids::KIND_AGY_FEAT,
+            title: "Split the parser".to_owned(),
+            body: String::new(),
+            step: ids::STEP_R2_PRD,
+        },
+    )
+    .await
+    .expect("the draft lands");
     let identity = fixture_identity();
     let run = ran(
         Verb::Waiting,
@@ -244,12 +259,16 @@ async fn waiting_matches_the_tuis_classifier() {
         .open_permissions(&scope)
         .await
         .expect("permissions");
+    let drafts = DraftStore::pending_drafts(&db.store, &scope)
+        .await
+        .expect("drafts");
     // Its parity compares no key text, so the qualifier is the empty one.
     let view = htui_worker::waiting(
         &scope,
         active,
         &candidates,
         Some(&permissions),
+        &drafts,
         &KeyQualifier::default(),
     );
     let Outcome::Waiting(body) = &run.answer.outcome else {
@@ -297,6 +316,25 @@ async fn waiting_matches_the_tuis_classifier() {
             .await
             .expect("the step's stamp");
     assert_eq!(gate.since, rfc3339(stamp));
+    let proposed = body
+        .rows
+        .iter()
+        .find(|row| row.reason == state_cmd::ReasonDoc::Draft)
+        .expect("the pending draft is a row");
+    assert_eq!(
+        (
+            proposed.step_id,
+            proposed.draft.as_deref(),
+            proposed.draft_id,
+            proposed.text.as_str()
+        ),
+        (
+            Some(ids::STEP_R2_PRD),
+            Some(format!("draft:{}", draft.number).as_str()),
+            Some(draft.id),
+            format!("draft:{} · agy · FEAT · Split the parser", draft.number).as_str()
+        )
+    );
     insta::with_settings!({ filters => vec![STAMP, AGE] }, {
         insta::assert_snapshot!("waiting_project_htui", run.pretty());
     });

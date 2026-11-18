@@ -18,6 +18,7 @@ use htui_agent::prompt_bridge::PromptPort;
 use htui_core::model::{
     BoxId, EnvValue, ItemId, McpPick, McpTransport, ProjectId, RunId, SERVER_NAME,
     SnapshotEnvPreset, SnapshotMcpServer, SnapshotToolbox, StepId, TogglePick, Transport, UserId,
+    WorkspaceId,
 };
 use htui_core::prompt::render::HostnameLine;
 use htui_core::prompt::{
@@ -36,6 +37,10 @@ pub struct ToolScope {
     pub step_id: StepId,
     /// The run's project: the only project an item key resolves in.
     pub project_id: ProjectId,
+    /// MOD-112 M1 D1: the workspace the run was queued from (`run.workspace_id`); `None` for a
+    /// run with none recorded and for every chat, whose reads then span every workspace of
+    /// `project_id`. Reads only: no write tool reads it.
+    pub workspace_id: Option<WorkspaceId>,
     /// `run.item_id`; `None` for a fresh chat (OQ-8).
     pub item_id: Option<ItemId>,
     /// The box the session runs on: `box_profile`'s subject.
@@ -845,6 +850,7 @@ mod tests {
             run_id: ids::RUN_2,
             step_id: ids::STEP_R2_PRD,
             project_id: ids::PROJECT_HTUI,
+            workspace_id: None,
             item_id: None,
             box_id: ids::BOX,
             user: ids::USER,

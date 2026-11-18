@@ -2399,6 +2399,80 @@ impl WriteStore for Writer {
     }
 }
 
+/// MOD-112 M5 plan D4: the draft store, each method forwarded to its arm by path, as the
+/// worker traits' `read_reach` is.
+impl htui_core::store::DraftStore for Writer {
+    async fn propose_draft(
+        &self,
+        fence: StepFence,
+        new: htui_core::model::NewDraft,
+    ) -> Result<htui_core::model::Draft> {
+        match self {
+            Self::Memory(store) => {
+                htui_core::store::DraftStore::propose_draft(store, fence, new).await
+            }
+            Self::Online(pg) => htui_core::store::DraftStore::propose_draft(pg, fence, new).await,
+        }
+    }
+
+    async fn run_drafts(&self, run: RunId) -> Result<Vec<htui_core::model::Draft>> {
+        match self {
+            Self::Memory(store) => htui_core::store::DraftStore::run_drafts(store, run).await,
+            Self::Online(pg) => htui_core::store::DraftStore::run_drafts(pg, run).await,
+        }
+    }
+
+    async fn draft(
+        &self,
+        id: htui_core::model::DraftId,
+    ) -> Result<Option<htui_core::model::Draft>> {
+        match self {
+            Self::Memory(store) => htui_core::store::DraftStore::draft(store, id).await,
+            Self::Online(pg) => htui_core::store::DraftStore::draft(pg, id).await,
+        }
+    }
+
+    async fn draft_of_item(&self, item: ItemId) -> Result<Option<htui_core::model::Draft>> {
+        match self {
+            Self::Memory(store) => htui_core::store::DraftStore::draft_of_item(store, item).await,
+            Self::Online(pg) => htui_core::store::DraftStore::draft_of_item(pg, item).await,
+        }
+    }
+
+    async fn pending_drafts(&self, scope: &Scope) -> Result<Vec<htui_core::model::WaitingDraft>> {
+        match self {
+            Self::Memory(store) => htui_core::store::DraftStore::pending_drafts(store, scope).await,
+            Self::Online(pg) => htui_core::store::DraftStore::pending_drafts(pg, scope).await,
+        }
+    }
+
+    async fn accept_draft(
+        &self,
+        accept: htui_core::model::AcceptDraft,
+    ) -> Result<htui_core::model::AcceptedDraft> {
+        match self {
+            Self::Memory(store) => htui_core::store::DraftStore::accept_draft(store, accept).await,
+            Self::Online(pg) => htui_core::store::DraftStore::accept_draft(pg, accept).await,
+        }
+    }
+
+    async fn reject_draft(
+        &self,
+        id: htui_core::model::DraftId,
+        by: UserId,
+        reason: Option<String>,
+    ) -> Result<htui_core::model::Draft> {
+        match self {
+            Self::Memory(store) => {
+                htui_core::store::DraftStore::reject_draft(store, id, by, reason).await
+            }
+            Self::Online(pg) => {
+                htui_core::store::DraftStore::reject_draft(pg, id, by, reason).await
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

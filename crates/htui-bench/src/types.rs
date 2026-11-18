@@ -361,12 +361,14 @@ mod tests {
         Hit {
             point_type: PointType::Item,
             owner: Owner::Item(ItemId::default()),
+            project_id: ProjectId::default(),
             key: key.to_owned(),
             document: None,
             resolution,
             state: None,
             score,
             snippet: format!("{key} snippet"),
+            about: None,
         }
     }
 

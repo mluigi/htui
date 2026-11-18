@@ -137,7 +137,8 @@ impl App {
                 let key = match &target {
                     RevealTarget::Item { key, .. }
                     | RevealTarget::Step { key, .. }
-                    | RevealTarget::Requirement { key, .. } => key.clone(),
+                    | RevealTarget::Requirement { key, .. }
+                    | RevealTarget::Draft { key, .. } => key.clone(),
                 };
                 let said = format!("opened workspace {} for {key}", workspace.name);
                 self.update(Action::SetScope { workspace });

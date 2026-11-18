@@ -48,6 +48,21 @@ expression: run.pretty()
       "age_seconds": "[age]"
     },
     {
+      "reason": "draft",
+      "item_key": "FEAT-3",
+      "project": "htui",
+      "qualified_key": "htui:FEAT-3",
+      "item_id": "01a06490-d344-7000-8000-000000000804",
+      "run_id": "01a06490-e2e1-7000-8000-000000000c01",
+      "step_id": "01a06490-e6cc-7000-8000-000000000d04",
+      "step": "prd 0.1",
+      "draft": "draft:1",
+      "draft_id": "00000000-0000-0000-0000-0000000000d1",
+      "text": "draft:1 · agy · FEAT · Split the parser",
+      "since": "[timestamp]",
+      "age_seconds": "[age]"
+    },
+    {
       "reason": "unblock",
       "item_key": "TOOL-1",
       "project": "htui",

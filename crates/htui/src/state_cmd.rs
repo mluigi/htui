@@ -13,12 +13,12 @@ use std::time::Duration;
 
 use chrono::{DateTime, SecondsFormat, Utc};
 use htui_core::model::{
-    BoxId, ItemId, KeyQualifier, ProjectId, ProjectRef, RunId, Scope, StepId, WorkspaceId,
+    BoxId, DraftId, ItemId, KeyQualifier, ProjectId, ProjectRef, RunId, Scope, StepId, WorkspaceId,
     WorkspaceSummary,
 };
-use htui_core::store::{ReadStore as _, StoreError, WriteStore as _};
+use htui_core::store::{DraftStore, ReadStore as _, StoreError, WriteStore as _};
 use htui_store::pg::CONNECT_TIMEOUT;
-use htui_store::vector::Hit;
+use htui_store::vector::{Hit, HitAbout};
 use htui_store::{HeadlessError, Identity, PgStore, identity, secret};
 use htui_worker::{WaitingReason, WaitingRow, WaitingView};
 use serde::Serialize;
@@ -211,7 +211,17 @@ async fn answer_online(
     let permissions =
         crate::store_worker::permissions_or_unknown(pg.open_permissions(&scope).await)
             .map_err(read)?;
-    let view = htui_worker::waiting(&scope, active, &candidates, permissions.as_deref(), &keys);
+    // MOD-112 M5 D11: the pending drafts, softened as the permissions are.
+    let drafts = crate::store_worker::drafts_or_none(DraftStore::pending_drafts(pg, &scope).await)
+        .map_err(read)?;
+    let view = htui_worker::waiting(
+        &scope,
+        active,
+        &candidates,
+        permissions.as_deref(),
+        &drafts,
+        &keys,
+    );
     Ok(match verb {
         Verb::Status => {
             let this_box = match ctx.identity {
@@ -837,6 +847,8 @@ pub enum ReasonDoc {
     Interrupted,
     /// An open permission request.
     Permission,
+    /// A pending draft an agent proposed (MOD-112 M5 D11); the row names it in `draft`.
+    Draft,
 }
 
 impl From<WaitingReason> for ReasonDoc {
@@ -851,6 +863,7 @@ impl From<WaitingReason> for ReasonDoc {
             WaitingReason::Collect => Self::Collect,
             WaitingReason::Interrupted => Self::Interrupted,
             WaitingReason::Permission => Self::Permission,
+            WaitingReason::Draft(_) => Self::Draft,
         }
     }
 }
@@ -867,6 +880,7 @@ impl ReasonDoc {
             Self::Collect => WaitingReason::Collect.label(),
             Self::Interrupted => WaitingReason::Interrupted.label(),
             Self::Permission => WaitingReason::Permission.label(),
+            Self::Draft => "draft",
         }
     }
 }
@@ -895,6 +909,12 @@ pub struct WaitingRowDoc {
     pub step_id: Option<StepId>,
     /// The step as the Runs pane reads it (`prd 0.1`); `null` when there is none.
     pub step: Option<String>,
+    /// A `draft` row's reference, `draft:7` (MOD-112 M5 D11); absent on every other row.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub draft: Option<String>,
+    /// A `draft` row's draft id; absent on every other row.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub draft_id: Option<DraftId>,
     /// The reason's text.
     pub text: String,
     /// When the row began waiting, RFC 3339 UTC, whole seconds (A-11).
@@ -929,7 +949,7 @@ pub struct SearchDoc {
 pub struct HitDoc {
     /// The item's or requirement's key.
     pub key: String,
-    /// `item`, `document` or `requirement`.
+    /// `item`, `document`, `requirement`, `note` or `transcript`.
     pub place: &'static str,
     /// The document's kind, on document hits.
     pub document_kind: Option<String>,
@@ -937,6 +957,13 @@ pub struct HitDoc {
     pub resolution: Option<&'static str>,
     /// A requirement's state.
     pub requirement_state: Option<&'static str>,
+    /// Who wrote it (MOD-112 M3 D12): a note's author, `person` or `agent`; a transcript event's
+    /// role, `user`, `agent` or `htui`.
+    pub by: Option<&'static str>,
+    /// A transcript event's step phase.
+    pub phase: Option<String>,
+    /// A transcript event's kind: `prompt`, `follow_up`, `assistant_text` or `plan`.
+    pub event_kind: Option<&'static str>,
     /// Fused rank score, comparable within one search.
     pub score: f32,
     /// The start of the indexed text.
@@ -945,12 +972,28 @@ pub struct HitDoc {
 
 impl From<&Hit> for HitDoc {
     fn from(hit: &Hit) -> Self {
+        let (by, phase, event_kind) = match &hit.about {
+            Some(HitAbout::Note { by_step, .. }) => {
+                (Some(concepts::note_author(*by_step)), None, None)
+            }
+            Some(HitAbout::Transcript {
+                phase, kind, role, ..
+            }) => (
+                Some(role.as_str()),
+                Some(phase.clone()),
+                Some(kind.as_str()),
+            ),
+            None => (None, None, None),
+        };
         Self {
             key: hit.key.clone(),
             place: hit.point_type.as_str(),
             document_kind: hit.document.as_ref().map(|(_, kind)| kind.clone()),
             resolution: hit.resolution.map(|resolution| resolution.as_str()),
             requirement_state: hit.state.map(|state| state.as_str()),
+            by,
+            phase,
+            event_kind,
             score: hit.score,
             snippet: hit.snippet.clone(),
         }
@@ -1209,6 +1252,10 @@ fn waiting_body(
 }
 
 fn row_doc(row: &WaitingRow, now: DateTime<Utc>, keys: &KeyQualifier) -> WaitingRowDoc {
+    let draft = match row.reason {
+        WaitingReason::Draft(draft) => Some(draft),
+        _ => None,
+    };
     WaitingRowDoc {
         reason: row.reason.into(),
         item_key: row.item_key.clone(),
@@ -1219,6 +1266,8 @@ fn row_doc(row: &WaitingRow, now: DateTime<Utc>, keys: &KeyQualifier) -> Waiting
         run_id: row.run,
         step_id: row.step,
         step: (!row.step_label.is_empty()).then(|| row.step_label.clone()),
+        draft: draft.map(|draft| draft.to_string()),
+        draft_id: draft.map(|draft| draft.id),
         text: row.text.clone(),
         since: rfc3339(row.since),
         age_seconds: age_seconds(now, row.since),
@@ -1276,7 +1325,7 @@ fn human_waiting(body: &WaitingBody) -> String {
 mod tests {
     use super::*;
     use htui_core::fixtures::demo_at;
-    use htui_core::model::{DocumentId, Resolution};
+    use htui_core::model::{DocumentId, DraftRef, Resolution};
     use htui_store::vector::{EMBEDDER_MISMATCH, Owner, PointType, QDRANT_REFUSED};
     use uuid::Uuid;
 
@@ -1293,7 +1342,13 @@ mod tests {
         }
     }
 
-    const EVERY_REASON: [WaitingReason; 8] = [
+    /// `draft:1`, the draft row's reference.
+    const DRAFT_1: DraftRef = DraftRef {
+        number: 1,
+        id: DraftId::from_uuid(Uuid::nil()),
+    };
+
+    const EVERY_REASON: [WaitingReason; 9] = [
         WaitingReason::Gate,
         WaitingReason::JudgeFailed,
         WaitingReason::Selection,
@@ -1302,6 +1357,7 @@ mod tests {
         WaitingReason::Collect,
         WaitingReason::Interrupted,
         WaitingReason::Permission,
+        WaitingReason::Draft(DRAFT_1),
     ];
 
     fn now() -> DateTime<Utc> {
@@ -1369,7 +1425,7 @@ mod tests {
 
     /// One row per reason, a Reopen row among them; the `collect` row third, so `status_answer`'s
     /// first two rows stay the gate and the failed judge.
-    fn eight_rows() -> Vec<WaitingRow> {
+    fn nine_rows() -> Vec<WaitingRow> {
         vec![
             row(
                 1,
@@ -1444,6 +1500,15 @@ mod tests {
                 "Bash: cargo test",
                 demo_at(2, 23) + chrono::Duration::seconds(3_507),
             ),
+            row(
+                9,
+                "MOD-12",
+                WaitingReason::Draft(DRAFT_1),
+                true,
+                "implement 0.1",
+                "draft:1 · agy · FEAT · Split the parser",
+                demo_at(2, 8),
+            ),
         ]
     }
 
@@ -1459,7 +1524,7 @@ mod tests {
     fn status_answer() -> Answer {
         let workspaces = [workspace()];
         let target = first_workspace(&workspaces);
-        let rows = eight_rows().into_iter().take(2).collect();
+        let rows = nine_rows().into_iter().take(2).collect();
         let this_box = BoxDoc {
             id: BoxId::from_uuid(Uuid::from_u128(0xb0)),
             hostname: "desk".into(),
@@ -1496,12 +1561,14 @@ mod tests {
         Hit {
             point_type,
             owner: Owner::Item(ItemId(Uuid::nil())),
+            project_id: ProjectId::default(),
             key: "ANA-11".into(),
             document: document.map(|kind| (DocumentId(Uuid::nil()), kind.to_owned())),
             resolution: None,
             state: None,
             score: 0.5,
             snippet: "a decision is a closed item".into(),
+            about: None,
         }
     }
 
@@ -1550,7 +1617,7 @@ mod tests {
         let target = first_workspace(&workspaces);
         let answer = Answer {
             kind: Kind::Waiting,
-            outcome: Outcome::Waiting(waiting_body(&target, &view(eight_rows()), now(), &keys())),
+            outcome: Outcome::Waiting(waiting_body(&target, &view(nine_rows()), now(), &keys())),
         };
         insta::assert_snapshot!("waiting_online", pretty(&answer));
     }
@@ -1565,6 +1632,25 @@ mod tests {
             );
             assert_eq!(ReasonDoc::from(reason).label(), reason.label());
         }
+    }
+
+    /// MOD-112 M5 D11: a draft row names its draft by reference and row id; every other row
+    /// carries neither key.
+    #[test]
+    fn waiting_json_names_the_draft() {
+        let rows = nine_rows();
+        let draft = rows
+            .iter()
+            .find(|row| matches!(row.reason, WaitingReason::Draft(_)))
+            .expect("a draft row");
+        let doc = serde_json::to_value(row_doc(draft, now(), &keys())).expect("serialises");
+        assert_eq!(doc["reason"], "draft");
+        assert_eq!(doc["draft"], "draft:1");
+        assert_eq!(doc["draft_id"], Uuid::nil().to_string());
+
+        let gate = serde_json::to_value(row_doc(&rows[0], now(), &keys())).expect("serialises");
+        assert!(gate.get("draft").is_none(), "{gate}");
+        assert!(gate.get("draft_id").is_none(), "{gate}");
     }
 
     #[test]
@@ -1633,6 +1719,63 @@ mod tests {
                  in Settings > Qdrant"
             ))))
         );
+    }
+
+    /// MOD-112 M3 D12: a note hit names its author in `by`; a transcript hit the event's role,
+    /// its step's phase and its kind. Each is `null` on the other hits.
+    #[test]
+    fn search_json_carries_by_phase_and_event_kind() {
+        use htui_core::model::{EventKind, EventRole, NoteId};
+        use htui_store::vector::HitAbout;
+        use serde_json::{Value::Null, json};
+
+        let note = |by_step: Option<StepId>| Hit {
+            owner: Owner::Note(NoteId(Uuid::nil())),
+            about: Some(HitAbout::Note {
+                item: ItemId(Uuid::nil()),
+                by_step,
+            }),
+            ..hit(PointType::Note, None)
+        };
+        let transcript = Hit {
+            owner: Owner::Step(StepId(Uuid::nil())),
+            about: Some(HitAbout::Transcript {
+                item: ItemId(Uuid::nil()),
+                run: RunId(Uuid::nil()),
+                step: StepId(Uuid::nil()),
+                phase: "implement".into(),
+                seq: 4,
+                kind: EventKind::AssistantText,
+                role: EventRole::Agent,
+            }),
+            ..hit(PointType::Transcript, None)
+        };
+        let doc = |hit: &Hit| serde_json::to_value(HitDoc::from(hit)).expect("serialises");
+        let fields = |value: &serde_json::Value| {
+            ["place", "by", "phase", "event_kind"].map(|field| value[field].clone())
+        };
+        assert_eq!(
+            fields(&doc(&note(None))),
+            [json!("note"), json!("person"), Null, Null]
+        );
+        assert_eq!(
+            fields(&doc(&note(Some(StepId(Uuid::nil()))))),
+            [json!("note"), json!("agent"), Null, Null]
+        );
+        assert_eq!(
+            fields(&doc(&transcript)),
+            [
+                json!("transcript"),
+                json!("agent"),
+                json!("implement"),
+                json!("assistant_text")
+            ]
+        );
+        let item = doc(&hit(PointType::Item, None));
+        assert_eq!(fields(&item), [json!("item"), Null, Null, Null]);
+        for field in ["by", "phase", "event_kind"] {
+            assert!(item.get(field).is_some(), "`{field}` prints as null");
+        }
     }
 
     #[test]

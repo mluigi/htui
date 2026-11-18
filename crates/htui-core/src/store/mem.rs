@@ -91,7 +91,9 @@ use crate::model::{EdgeId, GraphBody, GraphScope, NodeBody, PhasePart, StepGraph
 use crate::model::{
     EnvPresetCandidate, env_preset_patch_refusal, new_env_preset_refusal, resolve_env_presets,
 };
-use crate::model::{IndexChanges, IndexedCollection, IndexerLease, LeaseTake};
+use crate::model::{
+    IndexChanges, IndexedCollection, IndexerLease, LeaseTake, StepTranscript, TranscriptKey,
+};
 use crate::model::{IntegrateMode, IntegrateSnapshot, Integration, IntegrationState, LandOutcome};
 use crate::model::{ItemState, latest_graph_run, latest_live_graph_run};
 use crate::model::{LogShipLevel, NewWorkerLog, WorkerLogLine};
@@ -193,6 +195,10 @@ impl MemClock {
         self.0.as_ref().map_or_else(Utc::now, |clock| clock.now())
     }
 }
+
+/// MOD-112 M5: `impl DraftStore for MemStore`, a child module so it reaches `State`'s private
+/// helpers.
+mod draft;
 
 /// The store the TUI runs against in MOD-1: every row in process memory, cloned out under a lock
 /// that is never held across an `.await` (plan D6).
@@ -512,6 +518,12 @@ struct State {
     /// MOD-159 M1 plan D2: `indexer_lease`, keyed by `collection` (an
     /// [`IndexedCollection::name`]). No fixture loads one.
     indexer_leases: HashMap<String, MemIndexerLease>,
+    /// MOD-112 M5 plan D1: `item_draft`, in number order. Goes with its target project and with
+    /// its run (`ON DELETE CASCADE`); a deleted kind or item leaves it none (`SET NULL`). No
+    /// fixture loads one.
+    drafts: Vec<crate::model::Draft>,
+    /// The last `item_draft.number` handed out, the identity column's counter.
+    draft_numbers: i64,
 }
 
 /// One `activity_event` row: the event the panel reads, and the user it belongs to (plan D5:
@@ -691,6 +703,8 @@ impl MemStore {
             indexer_leases: HashMap::new(),
             integrations: BTreeMap::new(),
             run_collects: BTreeMap::new(),
+            drafts: Vec::new(),
+            draft_numbers: 0,
         };
         Self {
             state: Arc::new(RwLock::new(state)),
@@ -1734,6 +1748,45 @@ impl MemStore {
                 .run_batches
                 .get(&run)
                 .map(|batch| (*batch, state.batch_spend(*batch)))
+        }))
+    }
+
+    /// MOD-112 M1 D2: [`WorkerStore::read_reach`](crate::store::WorkerStore::read_reach) over
+    /// the state's workspaces, scope rows and `workspace_project` rows.
+    ///
+    /// # Errors
+    /// [`StoreError::NotFound`] (`entity: "project"`) when no project has the id `home`.
+    pub async fn read_reach(
+        &self,
+        home: ProjectId,
+        workspace: Option<WorkspaceId>,
+    ) -> Result<crate::model::ReadReach> {
+        self.read(|state| state.read_reach(home, workspace))
+    }
+
+    /// MOD-112 M1 D3, D4: [`WorkerStore::item_text_matches`](crate::store::WorkerStore::item_text_matches):
+    /// the items of `projects` whose key, title or body holds `needle`, Unicode case-folded.
+    ///
+    /// # Errors
+    /// Never; the signature matches `PgStore`'s.
+    pub async fn item_text_matches(
+        &self,
+        projects: &[ProjectId],
+        needle: &str,
+    ) -> Result<Vec<ItemId>> {
+        let needle = needle.to_lowercase();
+        Ok(self.read(|state| {
+            state
+                .items
+                .values()
+                .filter(|item| projects.contains(&item.project_id))
+                .filter(|item| {
+                    item.key.to_lowercase().contains(&needle)
+                        || item.title.to_lowercase().contains(&needle)
+                        || item.body.to_lowercase().contains(&needle)
+                })
+                .map(|item| item.id)
+                .collect()
         }))
     }
 
@@ -4327,6 +4380,10 @@ impl State {
             )));
         }
         self.kinds.remove(&id);
+        // MOD-112 M5 D1: `item_draft.kind_id ... ON DELETE SET NULL`.
+        for draft in self.drafts.iter_mut().filter(|row| row.kind_id == Some(id)) {
+            draft.kind_id = None;
+        }
         // MOD-127: `toolbox_binding.item_kind_id ... ON DELETE CASCADE`.
         self.skill_bindings
             .retain(|row| row.item_kind_id != Some(id));
@@ -6965,6 +7022,23 @@ impl State {
         // MOD-132 M2 P5: a `run_collect` row goes with its run (`ON DELETE CASCADE`).
         self.run_collects
             .retain(|(run, _), _| !gone.runs.contains(run));
+        // MOD-112 M5 D1: a draft goes with its target project and with its run (both
+        // `ON DELETE CASCADE`); one that survives loses a minted item or a kind that did not
+        // (`SET NULL`).
+        self.drafts
+            .retain(|row| row.project_id != id && !gone.runs.contains(&row.run_id));
+        let kinds = &self.kinds;
+        for row in &mut self.drafts {
+            if row.item_id.is_some_and(|item| gone.items.contains(&item)) {
+                row.item_id = None;
+            }
+            if row
+                .kind_id
+                .is_some_and(|kind| kinds.get(&kind).is_some_and(|k| k.project_id == id))
+            {
+                row.kind_id = None;
+            }
+        }
         self.lease_owners.retain(|id, _| !gone.runs.contains(id));
         // MOD-42 plan D1: both relay tables go with their run (`ON DELETE CASCADE`, F-18).
         self.permissions
@@ -9238,6 +9312,58 @@ impl State {
                 .then(left.version.cmp(&right.version))
         });
         rows
+    }
+
+    /// MOD-112 M1 D2: [`MemStore::read_reach`]. The spanned workspaces are the recorded one
+    /// when it exists, else [`State::workspaces_of`] `home`; [`ReadReach::assemble`] orders them.
+    ///
+    /// [`ReadReach::assemble`]: crate::model::ReadReach::assemble
+    fn read_reach(
+        &self,
+        home: ProjectId,
+        workspace: Option<WorkspaceId>,
+    ) -> Result<crate::model::ReadReach> {
+        let reach_project = |row: &Project| crate::model::ReachProject {
+            id: row.id,
+            slug: row.slug.clone(),
+        };
+        let home_row = self
+            .projects
+            .get(&home)
+            .ok_or_else(|| StoreError::NotFound {
+                entity: "project",
+                id: home.to_string(),
+            })?;
+        let spanned: Vec<WorkspaceId> = match workspace {
+            Some(workspace) => vec![workspace],
+            None => self.workspaces_of(home),
+        }
+        .into_iter()
+        .filter(|workspace| self.workspaces.contains_key(workspace))
+        .collect();
+        let mut rows = Vec::new();
+        for workspace in &spanned {
+            if let Some(row) = self
+                .scope_row_of(*workspace)
+                .and_then(|id| self.projects.get(&id))
+            {
+                rows.push((*workspace, None, reach_project(row)));
+            }
+            for member in self
+                .workspace_projects
+                .iter()
+                .filter(|member| member.workspace_id == *workspace)
+            {
+                if let Some(row) = self.projects.get(&member.project_id) {
+                    rows.push((*workspace, Some(member.position), reach_project(row)));
+                }
+            }
+        }
+        Ok(crate::model::ReadReach::assemble(
+            reach_project(home_row),
+            spanned,
+            rows,
+        ))
     }
 
     /// MOD-147 D1: the workspace's scope row, the one project it owns.
@@ -15036,6 +15162,31 @@ impl IndexChangesStore for MemStore {
         let asked: HashSet<ProjectId> = projects.iter().copied().collect();
         Ok(self.read(|state| state.index_changes(&asked, since)))
     }
+
+    async fn index_notes(&self, project: ProjectId) -> Result<Vec<Note>> {
+        Ok(self.read(|state| state.index_notes(project)))
+    }
+
+    async fn index_transcript_heads(
+        &self,
+        projects: &[ProjectId],
+    ) -> Result<BTreeMap<StepId, i32>> {
+        let asked: HashSet<ProjectId> = projects.iter().copied().collect();
+        Ok(self.read(|state| state.index_transcript_heads(&asked)))
+    }
+
+    async fn index_transcripts(
+        &self,
+        projects: &[ProjectId],
+        after: &BTreeMap<StepId, i32>,
+    ) -> Result<Vec<StepTranscript>> {
+        let asked: HashSet<ProjectId> = projects.iter().copied().collect();
+        Ok(self.read(|state| state.index_transcripts(&asked, after)))
+    }
+
+    async fn index_events(&self, keys: &[(StepId, i32)]) -> Result<Vec<SessionEvent>> {
+        Ok(self.read(|state| state.index_events(keys)))
+    }
 }
 
 impl State {
@@ -15084,7 +15235,140 @@ impl State {
                     .insert(document.id);
             }
         }
+        // MOD-112 M3 plan D8's fifth arm: an item that gained a note, under its current project.
+        for note in &self.notes {
+            if note.created_at <= since {
+                continue;
+            }
+            if let Some(item) = self.items.get(&note.item_id)
+                && asked.contains(&item.project_id)
+            {
+                projects
+                    .entry(item.project_id)
+                    .or_default()
+                    .noted_items
+                    .insert(item.id);
+            }
+        }
         changes
+    }
+
+    /// [`MemStore::index_notes`]'s body: the notes of `project`'s items, `(created_at, id)`
+    /// ascending, as `PgStore` orders them.
+    fn index_notes(&self, project: ProjectId) -> Vec<Note> {
+        let mut notes: Vec<Note> = self
+            .notes
+            .iter()
+            .filter(|note| {
+                self.items
+                    .get(&note.item_id)
+                    .is_some_and(|item| item.project_id == project)
+            })
+            .cloned()
+            .collect();
+        notes.sort_by_key(|note| (note.created_at, note.id));
+        notes
+    }
+
+    /// The steps of the item runs of `asked` (MOD-112 M3 plan D6): every run with an item,
+    /// whatever its status or kind, and each of its steps with that run.
+    fn item_run_steps<'a>(
+        &'a self,
+        asked: &'a HashSet<ProjectId>,
+    ) -> impl Iterator<Item = (&'a Run, ItemId, &'a RunStep)> + 'a {
+        self.runs
+            .values()
+            .filter(|run| asked.contains(&run.project_id))
+            .filter_map(|run| run.item_id.map(|item| (run, item)))
+            .flat_map(|(run, item)| {
+                self.steps
+                    .values()
+                    .filter(move |step| step.run_id == run.id)
+                    .map(move |step| (run, item, step))
+            })
+    }
+
+    /// Each step's last `seq` over every kind, for the steps that have events.
+    fn event_heads(&self) -> HashMap<StepId, i32> {
+        let mut heads: HashMap<StepId, i32> = HashMap::new();
+        for event in &self.events {
+            heads
+                .entry(event.run_step_id)
+                .and_modify(|head| *head = (*head).max(event.seq))
+                .or_insert(event.seq);
+        }
+        heads
+    }
+
+    /// [`MemStore::index_transcript_heads`]'s body.
+    fn index_transcript_heads(&self, asked: &HashSet<ProjectId>) -> BTreeMap<StepId, i32> {
+        let heads = self.event_heads();
+        self.item_run_steps(asked)
+            .filter_map(|(_, _, step)| heads.get(&step.id).map(|head| (step.id, *head)))
+            .collect()
+    }
+
+    /// [`MemStore::index_transcripts`]'s body: the steps past `after`, in `StepId` order, each
+    /// with its transcript keys past its cursor, `seq` ascending.
+    fn index_transcripts(
+        &self,
+        asked: &HashSet<ProjectId>,
+        after: &BTreeMap<StepId, i32>,
+    ) -> Vec<StepTranscript> {
+        let heads = self.event_heads();
+        let mut listed: BTreeMap<StepId, StepTranscript> = BTreeMap::new();
+        for (run, item, step) in self.item_run_steps(asked) {
+            let Some(&head) = heads.get(&step.id) else {
+                continue;
+            };
+            let seen = after.get(&step.id).copied().unwrap_or(-1);
+            if head <= seen {
+                continue;
+            }
+            let mut events: Vec<TranscriptKey> = self
+                .events
+                .iter()
+                .filter(|event| {
+                    event.run_step_id == step.id && event.seq > seen && event.kind.is_transcript()
+                })
+                .map(|event| TranscriptKey {
+                    seq: event.seq,
+                    turn: event.turn,
+                    kind: event.kind,
+                })
+                .collect();
+            events.sort_by_key(|key| key.seq);
+            listed.insert(
+                step.id,
+                StepTranscript {
+                    project_id: run.project_id,
+                    item_id: item,
+                    run_id: run.id,
+                    step_id: step.id,
+                    phase: step.phase_name.clone(),
+                    head,
+                    events,
+                },
+            );
+        }
+        listed.into_values().collect()
+    }
+
+    /// [`MemStore::index_events`]'s body: the named rows, `(step, seq)` ascending, `raw` left
+    /// out; a key with no row is skipped.
+    fn index_events(&self, keys: &[(StepId, i32)]) -> Vec<SessionEvent> {
+        let wanted: HashSet<(StepId, i32)> = keys.iter().copied().collect();
+        let mut events: Vec<SessionEvent> = self
+            .events
+            .iter()
+            .filter(|event| wanted.contains(&(event.run_step_id, event.seq)))
+            .map(|event| SessionEvent {
+                raw: None,
+                ..event.clone()
+            })
+            .collect();
+        events.sort_by_key(|event| (event.run_step_id, event.seq));
+        events
     }
 }
 

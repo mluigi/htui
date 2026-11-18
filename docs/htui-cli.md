@@ -260,7 +260,9 @@ not in `projects`. With `--project` or `--cwd` the rows cover that one project o
 | `run_id` | uuid or `null` | The run the row is about. `null` for an Unblock row that reopens the item (no run). |
 | `step_id` | uuid or `null` | The step the row is about. `null` when the row is about a whole run, or about no run. |
 | `step` | string or `null` | The step as the Runs pane labels it after its phase: `prd 0.1`, `research 0.1/1` (a fan-out slot), `research 0.1/j` (its judge); `collect branch` for a `collect` row. `null` when there is no step. |
-| `text` | string | The reason's text: the gate note or judge note, the tool a permission asks for, the Unblock sentence, a landing row's refused repos, or a collect row's repo states. |
+| `draft` | string | A `draft` row's draft, by reference: `draft:7`. Absent on every other row. |
+| `draft_id` | uuid | A `draft` row's draft id. Absent on every other row. |
+| `text` | string | The reason's text: the gate note or judge note, the tool a permission asks for, the Unblock sentence, a landing row's refused repos, a collect row's repo states, or a draft row's `draft:7 · <project> · <KIND> · <title>`. |
 | `since` | timestamp | When the row began waiting. See below. |
 | `age_seconds` | integer | Whole seconds from `since` to now, never below 0. |
 
@@ -276,6 +278,7 @@ The `reason` values:
 | `collect` | collect the branch of a run that worked on another box's target; the text names each repo's state (ready to collect, collecting, needs your confirmation with the paths and any rewrite, refused with the reason, collected, nothing to collect), or `waiting to collect its branch` when the states could not be read | the run's `collect` step's `updated_at` |
 | `interrupted` | retry, promote or cancel a run parked by an interrupt | the run's `updated_at` |
 | `permission` | answer an agent's permission request | the request's `created_at` |
+| `draft` | accept or reject an item an agent proposed with `item_create` ([drafts](htui-mcp.md#drafts)); the row is the proposing item and step, and `draft` names the draft | the draft's `created_at` |
 
 **What `since` really is.** It is the last time the store stamped that row, on the database's
 clock. The park itself stamps it, so it is the moment the row began waiting, until something else
@@ -305,6 +308,9 @@ off by the difference; an age that would be negative is reported as `0`.
       "document_kind": null,
       "resolution": null,
       "requirement_state": null,
+      "by": null,
+      "phase": null,
+      "event_kind": null,
       "score": 0.731,
       "snippet": "a decision is a closed item"
     },
@@ -314,8 +320,35 @@ off by the difference; an age that would be negative is reported as `0`.
       "document_kind": "prd",
       "resolution": "done",
       "requirement_state": null,
+      "by": null,
+      "phase": null,
+      "event_kind": null,
       "score": 0.5,
       "snippet": "the concepts index"
+    },
+    {
+      "key": "MOD-34",
+      "place": "note",
+      "document_kind": null,
+      "resolution": null,
+      "requirement_state": null,
+      "by": "person",
+      "phase": null,
+      "event_kind": null,
+      "score": 0.42,
+      "snippet": "closed items keep their notes"
+    },
+    {
+      "key": "ANA-11",
+      "place": "transcript",
+      "document_kind": null,
+      "resolution": null,
+      "requirement_state": null,
+      "by": "agent",
+      "phase": "implement",
+      "event_kind": "assistant_text",
+      "score": 0.4,
+      "snippet": "Closed items stay searchable as decisions."
     }
   ]
 }
@@ -340,10 +373,13 @@ off by the difference; an age that would be negative is reported as `0`.
 | `decisions` | boolean | Whether `--decisions` was given. |
 | `hits` | array | Present for `online` and `empty` only. The best hits first. |
 | `hits[].key` | string | The item's or requirement's key, or the owning project's slug on a project or workspace document (`@platform` for the `platform` workspace's own). |
-| `hits[].place` | string | What matched: `"item"`, `"document"` (one of the item's documents, or a project's or a workspace's own document) or `"requirement"`. |
+| `hits[].place` | string | What matched: `"item"`, `"document"` (one of the item's documents, or a project's or a workspace's own document), `"requirement"`, `"note"` (one of the item's notes) or `"transcript"` (a prompt, follow-up, agent text or plan of one of the item's runs). |
 | `hits[].document_kind` | string or `null` | The document's kind, such as `prd`, on a document hit; otherwise `null`. |
 | `hits[].resolution` | string or `null` | How the item closed (`done`, `concluded`, `rejected`, `withdrawn`, `superseded`, `duplicate`), on an item or document hit of a closed item; otherwise `null`. |
 | `hits[].requirement_state` | string or `null` | `active` or `withdrawn`, on a requirement hit; otherwise `null`. |
+| `hits[].by` | string or `null` | Who wrote it: on a note hit, `person` or `agent` (the note came through an agent step); on a transcript hit, the event's role, `user`, `agent` or `htui`; otherwise `null`. |
+| `hits[].phase` | string or `null` | The run step's phase, such as `implement`, on a transcript hit; otherwise `null`. |
+| `hits[].event_kind` | string or `null` | `prompt`, `follow_up`, `assistant_text` or `plan`, on a transcript hit; otherwise `null`. |
 | `hits[].score` | number | The fused rank score. Compare scores within one search only. |
 | `hits[].snippet` | string | The start of the indexed text, whitespace folded and control characters removed. |
 | `error` | object | Present for `offline`, `refused` and `error` only: `code` and `message`, as in [Failure documents](#failure-documents). |
@@ -666,7 +702,9 @@ nothing there, and its sentence goes to standard error as `htui: <sentence>`.
   the overlay), step, age (`42s`, `5m`, `3h`, `2d`) and text. No rows prints nothing. The key is
   printed `slug:KEY` (`htui:FEAT-2`, `@platform:WS-1`) when another project of the answer has a
   kind with the same prefix, and bare otherwise, as in the overlay. The key column is as wide as
-  the longest key.
+  the longest key. A `draft` row's key and step are the proposing item's and step's, and its text
+  names the draft, its target project, kind and title (`draft:7 · agy · FEAT · Parse the flag`).
+  The CLI only lists drafts: accept or reject one in the TUI, with `Enter` on its row.
 - **`htui --search-items`** prints one line per hit, as before. No hits, or no index yet, prints a
   note on standard error and exits 0. When some workspaces' collections could not be read, it
   also prints `knowledge search unavailable for workspace(s): <slug>, …` on standard error,

@@ -637,25 +637,41 @@ for now).
   read is one `warn` line until its error changes; the worker then lets go of every lease it holds,
   so a process with a key takes the indexing over, and takes none, nor reads the key, until the
   interval below has passed.
-- **A collection it holds is reconciled once when it is taken, then every
-  `concepts_sync_minutes` minutes.** That is an `app_setting` key holding a positive whole number,
-  read again every beat; without it, or with any other value, the interval is 15 minutes. The
-  reconcile renews the lease before it deletes anything from a project's points. While one
-  collection reconciles (the first build of a large workspace takes minutes), every lease the
-  process holds, that collection's included, is still renewed every beat interval, so none lapses
-  behind it. If another process has taken a lease meanwhile (this one stalled past the lease's
-  time-to-live), it stops there, deletes nothing, and leaves the collection to the new holder.
-- **Between reconciles, every 60 seconds, it indexes what was written since its last pass** of
-  that collection: new and edited items, items with a new document version, amended requirements
-  and new project documents. It reads them a little further back than its last pass, by the
+- **A collection it holds is reconciled once when it is taken, then every `concepts_sync_minutes`
+  minutes.** That is an `app_setting` key holding a positive whole number, read again every beat;
+  without it, or with any other value, the interval is 15 minutes. Besides items, requirements and
+  documents, the reconcile indexes item notes and the transcripts of item runs (prompts, follow-ups,
+  agent text and plans; never tool calls, tool output or edits, and never a free chat), the
+  transcripts after every project's items. The first reconcile after the upgrade that added them
+  indexes every transcript at once, so it takes longer than the ones after it. The reconcile renews
+  the lease before it deletes anything from a project's points. While one collection reconciles (the
+  first build of a large workspace takes minutes), every lease the process holds, that collection's
+  included, is still renewed every beat interval, so none lapses behind it. If another process has
+  taken a lease meanwhile (this one stalled past the lease's time-to-live), it stops there, deletes
+  nothing, and leaves the collection to the new holder.
+- **Between reconciles, every 60 seconds, it indexes what was written since its last pass** of that
+  collection: new and edited items, items with a new document version, amended requirements, new
+  project documents and new notes. It reads them a little further back than its last pass, by the
   `cache_overlap_seconds` `app_setting` (300 seconds by default, the cache refresh's own), so a
-  write committed late is still caught; anything older is left to the next reconcile. A pass with
-  nothing to index opens nothing. A pass reads no API key: it reuses the one the last reconcile
-  read, so the 60-second cycle never touches the keyring. It deletes only the superseded points of
-  what it rebuilds (under the same lease check as a reconcile); points of a deleted row stay until
-  the next reconcile. A pass that fails is one `warn` line and is retried over the same window a
-  cycle later. A process that takes a collection over, restarts, or sees the Qdrant URL change
-  reconciles it in full first, then runs passes.
+  write committed late is still caught; anything older is left to the next reconcile. It also
+  indexes each item run step's new transcript events: the process remembers, per step, the last
+  event it read, and a pass reads the events past it. A pass with nothing to index opens nothing; a
+  step whose new events are only tool calls moves its last read event on and opens nothing. A pass
+  reads no API key: it reuses the one the last reconcile read, so the 60-second cycle never touches
+  the keyring. It deletes only the superseded points of what it rebuilds (under the same lease check
+  as a reconcile); points of a deleted row stay until the next reconcile. A pass that fails is one
+  `warn` line and is retried over the same window a cycle later. A process that takes a collection
+  over, restarts, or sees the Qdrant URL change reconciles it in full first, then runs passes. So
+  does a workspace that gained a project since its last reconcile: its next pass is a full
+  reconcile (one `info` line), which indexes the new project's items and starts its transcripts
+  where they are, instead of a pass that would read all of its transcripts and none of its items;
+  that reconcile is retried every 60 seconds until one completes. A workspace that only lost a
+  project keeps its passes; the next reconcile removes that project's points.
+- **Known cost: each pass reads every item run step's last event.** To find the steps with new
+  transcript events, a pass reads the last `seq` of every item run step of the workspace's projects
+  and sends the whole per-step list it remembers along, so its Postgres work grows with the number
+  of runs ever made, not with what changed. Keeping a per-step last `seq` up to date, or reading
+  only steps with recent events, would bound it; that waits for a measurement on a large database.
 - **A pass request is claimed on the next beat and runs a full reconcile at once**, whatever the
   interval says (one `info` line). `Ctrl+R` and `htui --index-items` in another process record one
   on a workspace collection's lease when this process holds it. The holder claims the request
@@ -679,9 +695,10 @@ for now).
   then, on the same workspace, takes the lease back as its own. Another workspace's lease lapses
   within the time-to-live, or is let go when the TUI quits. Quitting the TUI lets a press's lease
   go (it waits at most 1 second for that, beside the index job's stop).
-- **MCP `search_concepts`** reads every workspace's collection; one that fails (a stale
-  collection, or one another embedder wrote) is skipped and logged while the others answer. The
-  search fails only when no workspace collection answered.
+- **MCP `search_concepts`** reads the collections of the session's workspace (its run's, or every
+  workspace of its project) and the global one; one that fails (a stale collection, or one another
+  embedder wrote) is skipped, logged and named in the answer's `unavailable` while the others
+  answer. The search fails only when no workspace collection answered.
 
 - **The Qdrant URL is one setting for the whole database**, the `app_setting` `qdrant_url` that
   **Settings › Qdrant** and `htui --set-qdrant-url` write, so every box indexes into the same

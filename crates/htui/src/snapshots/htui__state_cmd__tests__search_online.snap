@@ -16,6 +16,9 @@ expression: "pretty(&search(IndexAnswer::Hits(two_hits())))"
       "document_kind": null,
       "resolution": null,
       "requirement_state": null,
+      "by": null,
+      "phase": null,
+      "event_kind": null,
       "score": 0.731,
       "snippet": "a decision is a closed item"
     },
@@ -25,6 +28,9 @@ expression: "pretty(&search(IndexAnswer::Hits(two_hits())))"
       "document_kind": "prd",
       "resolution": "done",
       "requirement_state": null,
+      "by": null,
+      "phase": null,
+      "event_kind": null,
       "score": 0.5,
       "snippet": "the concepts index"
     }

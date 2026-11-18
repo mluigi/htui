@@ -143,4 +143,6 @@ id_newtype!(
     CommandId,
     /// `env_preset.id` (MOD-127 M3 D4): one environment preset of the global toolbox.
     EnvPresetId,
+    /// `item_draft.id` (MOD-112 M5 D2).
+    DraftId,
 );

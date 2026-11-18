@@ -19,11 +19,11 @@ Platform   ¹Workspaces  ²Backlog  ³Skills  ⁴Requirements  ⁵Settings  ⁶C
 │ │ ANA-1      verdict document           strong ANA-1 Verdict: Postgres with a per-box cache (… │ │
 │ │ FEAT-1     item                       fair   FEAT-1 TUI scaffold Stand up the terminal appl… │ │
 │ │ ANA-1      research document          fair   ANA-1 Research: store topology (agy) (research… │ │
-│ │                                                                                              │ │
-│ │                                                                                              │ │
+│ │ FEAT-1     prompt (plan)              fair   Plan the TUI scaffold against the store seam.   │ │
+│ │ FEAT-1     plan (plan)                fair   [completed] Split the crates [in_progress] Fix… │ │
 │ │                                                                                              │ │
 ╰─│                                                                                              │─╯
-╭─│6 hits                                                                                        │─╮
+╭─│8 hits                                                                                        │─╮
 │ │                                                                                              │ │
 │ ╰ Enter search/open · ↑/↓ move · Ctrl+d decisions · Ctrl+p scope · Ctrl+r index · Esc close ───╯ │
 │                                                                                                  │

@@ -2,8 +2,10 @@
 //! `ConceptIndex` to `htui_mcp::search::ConceptSearch`.
 //!
 //! `htui-mcp` has no `htui-store` dependency, so it speaks its own plain types; [`McpSearch`]
-//! maps them to `SearchQuery` and back from `Hit` by hand. The query is scoped to the one project
-//! the tool names (the session's, I-1) and never asks for resolutions. [`production`] searches the
+//! maps them to `SearchQuery` and back from `Hit` by hand. The query is scoped to the session's
+//! read reach by the tool (I-1, MOD-112 M4 D1): its projects, searched in its workspaces'
+//! collections and the global one, never asking for resolutions. A query naming no type asks
+//! for the five an agent may search, notes and transcripts included. [`production`] searches the
 //! process-wide index the TUI's concepts runtime searches too ([`shared_index`], H-26).
 //!
 //! [`shared_index`]: crate::concepts_worker::shared_index
@@ -12,8 +14,10 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
-use htui_mcp::search::{ConceptHit, ConceptQuery, ConceptSearch, ConceptType, OwnerKind};
-use htui_store::vector::{Hit, Owner, PointType, SearchQuery};
+use htui_mcp::search::{
+    ConceptAbout, ConceptAnswer, ConceptHit, ConceptQuery, ConceptSearch, ConceptType, OwnerKind,
+};
+use htui_store::vector::{Hit, HitAbout, Owner, PointType, SearchQuery};
 
 use crate::concepts_worker::{ConceptIndex, SearchIn, shared_index};
 
@@ -35,23 +39,32 @@ impl core::fmt::Debug for McpSearch {
 }
 
 impl ConceptSearch for McpSearch {
+    /// MOD-112 M4 D1, D10: the query's projects in its workspaces' collections and the global
+    /// one, through [`ConceptIndex::search_partial`], so a workspace whose collection failed
+    /// while another answered is named rather than failing the search.
     fn search(
         &self,
         query: ConceptQuery,
-    ) -> Pin<Box<dyn Future<Output = Result<Vec<ConceptHit>, String>> + Send + '_>> {
+    ) -> Pin<Box<dyn Future<Output = Result<ConceptAnswer, String>> + Send + '_>> {
+        let within = SearchIn::Workspaces(query.workspaces);
         let query = SearchQuery {
             text: query.text,
-            projects: vec![query.project],
-            types: query.types.into_iter().map(point_type).collect(),
+            projects: query.projects,
+            types: if query.types.is_empty() {
+                AGENT_TYPES.to_vec()
+            } else {
+                query.types.into_iter().map(point_type).collect()
+            },
             statuses: query.statuses,
             resolutions: Vec::new(),
             limit: query.limit,
         };
-        // MOD-159 M1 D9: a session knows no workspace (MOD-112 (4)), so every collection is
-        // searched; the session's project filter alone decides what it sees.
         Box::pin(async move {
-            let hits = self.0.search(SearchIn::Everywhere, query).await?;
-            Ok(hits.into_iter().map(concept_hit).collect())
+            let searched = self.0.search_partial(within, query).await?;
+            Ok(ConceptAnswer {
+                hits: searched.hits.into_iter().filter_map(concept_hit).collect(),
+                unavailable: searched.unavailable,
+            })
         })
     }
 
@@ -60,35 +73,91 @@ impl ConceptSearch for McpSearch {
     }
 }
 
+/// What an agent's search asks for when the tool names no type (MOD-112 M4 D4): exactly these
+/// five, never "every type", so a later point type joins agent search by a deliberate edit.
+const AGENT_TYPES: [PointType; 5] = [
+    PointType::Item,
+    PointType::Document,
+    PointType::Requirement,
+    PointType::Note,
+    PointType::Transcript,
+];
+
 /// The index's name for a tool's type.
 const fn point_type(t: ConceptType) -> PointType {
     match t {
         ConceptType::Item => PointType::Item,
         ConceptType::Document => PointType::Document,
         ConceptType::Requirement => PointType::Requirement,
+        ConceptType::Note => PointType::Note,
+        ConceptType::Transcript => PointType::Transcript,
     }
 }
 
-/// A hit as the tool returns it: field by field, nothing looked up.
-fn concept_hit(hit: Hit) -> ConceptHit {
-    ConceptHit {
-        point_type: match hit.point_type {
-            PointType::Item => ConceptType::Item,
-            PointType::Document => ConceptType::Document,
-            PointType::Requirement => ConceptType::Requirement,
-        },
-        owner_kind: match hit.owner {
-            Owner::Item(_) => OwnerKind::Item,
-            Owner::Requirement(_) => OwnerKind::Requirement,
-            // MOD-147 M4 D11: a project's own document; its key is the project's slug.
-            Owner::Document(_) => OwnerKind::Project,
-        },
+/// A hit as the tool receives it: field by field, nothing looked up (MOD-112 M4 D6). A note or a
+/// transcript hit is owned by its item. `None` on a type, owner and about that do not agree,
+/// as a defensive arm: a note needs a note owner and a note about, a transcript a step owner and
+/// a transcript about, and an item, document or requirement hit no about.
+fn concept_hit(hit: Hit) -> Option<ConceptHit> {
+    let (point_type, owner_kind, about) = match (hit.point_type, hit.owner, hit.about) {
+        (PointType::Note, Owner::Note(_), Some(HitAbout::Note { by_step, .. })) => (
+            ConceptType::Note,
+            OwnerKind::Item,
+            Some(ConceptAbout::Note { by_step }),
+        ),
+        (
+            PointType::Transcript,
+            Owner::Step(_),
+            Some(HitAbout::Transcript {
+                run,
+                step,
+                phase,
+                seq,
+                kind,
+                role,
+                ..
+            }),
+        ) => (
+            ConceptType::Transcript,
+            OwnerKind::Item,
+            Some(ConceptAbout::Transcript {
+                run,
+                step,
+                phase,
+                seq,
+                kind,
+                role,
+            }),
+        ),
+        (PointType::Item, owner, None) => (ConceptType::Item, plain_owner(owner)?, None),
+        (PointType::Document, owner, None) => (ConceptType::Document, plain_owner(owner)?, None),
+        (PointType::Requirement, owner, None) => {
+            (ConceptType::Requirement, plain_owner(owner)?, None)
+        }
+        _ => return None,
+    };
+    Some(ConceptHit {
+        point_type,
+        owner_kind,
         key: hit.key,
         document_kind: hit.document.map(|(_, kind)| kind),
         resolution: hit.resolution.map(|r| r.as_str().to_owned()),
         state: hit.state.map(|s| s.as_str().to_owned()),
         score: hit.score,
         snippet: hit.snippet,
+        project_id: hit.project_id,
+        about,
+    })
+}
+
+/// The owner kind of an item, document or requirement hit; `None` for a note or a step owner.
+const fn plain_owner(owner: Owner) -> Option<OwnerKind> {
+    match owner {
+        Owner::Item(_) => Some(OwnerKind::Item),
+        Owner::Requirement(_) => Some(OwnerKind::Requirement),
+        // MOD-147 M4 D11: a project's own document; its key is the project's slug.
+        Owner::Document(_) => Some(OwnerKind::Project),
+        Owner::Note(_) | Owner::Step(_) => None,
     }
 }
 
@@ -108,11 +177,16 @@ mod tests {
 
     use chrono::{DateTime, Utc};
     use htui_core::model::{
-        DocumentId, IndexedCollection, ItemId, ItemKindId, Priority, ProjectId, RequirementId,
-        RequirementState, Resolution, Status, WorkspaceId,
+        DocumentId, EventKind, EventRole, IndexedCollection, ItemId, ItemKindId, NoteId, Priority,
+        ProjectId, RequirementId, RequirementState, Resolution, RunId, Status, StepId, WorkspaceId,
     };
-    use htui_mcp::search::{ConceptHit, ConceptQuery, ConceptSearch, ConceptType, OwnerKind};
-    use htui_store::vector::{ConceptPoint, DocumentRef, Subject, VectorStore as _};
+    use htui_mcp::search::{
+        ConceptAbout, ConceptAnswer, ConceptHit, ConceptQuery, ConceptSearch, ConceptType,
+        OwnerKind,
+    };
+    use htui_store::vector::{
+        ConceptPoint, DocumentRef, Hit, HitAbout, Owner, PointType, Subject, VectorStore as _,
+    };
 
     use super::{McpSearch, production};
     use crate::concepts_worker::MemIndex;
@@ -196,169 +270,255 @@ mod tests {
         }
     }
 
-    async fn seeded(points: Vec<ConceptPoint>) -> McpSearch {
-        let index = MemIndex::new();
+    /// A point of item `key` of `project` about `subject` (a note or a transcript event).
+    fn about(project: ProjectId, key: &str, subject: Subject) -> ConceptPoint {
+        ConceptPoint {
+            subject,
+            key: key.to_owned(),
+            project_id: project,
+            updated_at: at(),
+            document: None,
+            text: format!("{key} {WORDS}"),
+        }
+    }
+
+    /// A transcript event point's subject: `kind` by `role` at `seq` of `step` of `run`.
+    fn event(
+        item: ItemId,
+        (run, step): (RunId, StepId),
+        seq: i32,
+        kind: EventKind,
+        role: EventRole,
+    ) -> Subject {
+        Subject::Transcript {
+            item,
+            run,
+            step,
+            phase: "implement".to_owned(),
+            seq,
+            turn: 1,
+            kind,
+            role,
+            chunk: 0,
+        }
+    }
+
+    /// One workspace's collection holding `points`, behind the adapter, and the workspace.
+    async fn seeded(points: Vec<ConceptPoint>) -> (McpSearch, WorkspaceId) {
+        let (index, workspace) = (MemIndex::new(), WorkspaceId::new());
         index
-            .store(&IndexedCollection::Workspace(WorkspaceId::new()))
+            .store(&IndexedCollection::Workspace(workspace))
             .upsert(points)
             .await
             .expect("the fake upserts");
-        McpSearch::new(Arc::new(index))
+        (McpSearch::new(Arc::new(index)), workspace)
     }
 
-    fn query(project: ProjectId) -> ConceptQuery {
+    fn query(projects: &[ProjectId], workspace: WorkspaceId) -> ConceptQuery {
         ConceptQuery {
             text: WORDS.to_owned(),
-            project,
+            projects: projects.to_vec(),
+            workspaces: vec![workspace],
             types: Vec::new(),
             statuses: Vec::new(),
             limit: 20,
         }
     }
 
+    /// The answer's hits, the fake having named no workspace.
+    async fn hits(search: &McpSearch, query: ConceptQuery) -> Vec<ConceptHit> {
+        let answer = search.search(query).await.expect("the fake answers");
+        assert!(answer.unavailable.is_empty(), "{answer:?}");
+        answer.hits
+    }
+
+    fn sorted_keys(hits: &[ConceptHit]) -> Vec<&str> {
+        let mut keys: Vec<&str> = hits.iter().map(|hit| hit.key.as_str()).collect();
+        keys.sort_unstable();
+        keys
+    }
+
     #[tokio::test]
-    async fn a_hit_in_another_project_is_never_returned() {
-        let (ours, theirs) = (ProjectId::new(), ProjectId::new());
-        let search = seeded(vec![
+    async fn a_hit_outside_the_queried_projects_is_never_returned() {
+        let (ours, also, theirs) = (ProjectId::new(), ProjectId::new(), ProjectId::new());
+        let (search, workspace) = seeded(vec![
             item(ours, "OURS-1", None),
             requirement(ours, "R-OURS-1"),
+            item(also, "ALSO-1", None),
             item(theirs, "THEIRS-1", None),
             document(theirs, "THEIRS-1", "plan"),
             requirement(theirs, "R-THEIRS-1"),
         ])
         .await;
 
-        let hits = search.search(query(ours)).await.expect("the fake answers");
-        let mut keys: Vec<&str> = hits.iter().map(|hit| hit.key.as_str()).collect();
-        keys.sort_unstable();
-        assert_eq!(keys, ["OURS-1", "R-OURS-1"]);
+        let found = hits(&search, query(&[ours, also], workspace)).await;
+        assert_eq!(sorted_keys(&found), ["ALSO-1", "OURS-1", "R-OURS-1"]);
 
-        let hits = search
-            .search(query(theirs))
-            .await
-            .expect("the fake answers");
-        assert_eq!(hits.len(), 3);
+        let found = hits(&search, query(&[theirs], workspace)).await;
+        assert_eq!(found.len(), 3);
         assert!(
-            hits.iter().all(|hit| hit.key.contains("THEIRS")),
-            "{hits:?}"
+            found.iter().all(|hit| hit.key.contains("THEIRS")),
+            "{found:?}"
         );
     }
 
     #[tokio::test]
     async fn hits_map_every_field_by_hand() {
         let project = ProjectId::new();
-        let search = seeded(vec![
+        let (item_id, run, step, by_step) =
+            (ItemId::new(), RunId::new(), StepId::new(), StepId::new());
+        let (search, workspace) = seeded(vec![
             item(project, "HTUI-1", Some(Resolution::Done)),
             document(project, "HTUI-2", "plan"),
             requirement(project, "R-STO-8"),
             owner_document(project, "htui", "goals"),
+            about(
+                project,
+                "HTUI-3",
+                Subject::Note {
+                    id: NoteId::new(),
+                    item: item_id,
+                    by_step: Some(by_step),
+                    chunk: 0,
+                },
+            ),
+            about(
+                project,
+                "HTUI-4",
+                event(
+                    item_id,
+                    (run, step),
+                    3,
+                    EventKind::AssistantText,
+                    EventRole::Agent,
+                ),
+            ),
         ])
         .await;
 
-        let mut hits = search
-            .search(query(project))
-            .await
-            .expect("the fake answers");
-        hits.sort_by(|a, b| a.key.cmp(&b.key));
+        let mut found = hits(&search, query(&[project], workspace)).await;
+        found.sort_by(|a, b| a.key.cmp(&b.key));
         let score = |key: &str| {
-            hits.iter()
+            found
+                .iter()
                 .find(|hit| hit.key == key)
                 .map(|hit| hit.score)
                 .expect("a hit")
         };
+        let plain = |point_type, owner_kind, key: &str| ConceptHit {
+            point_type,
+            owner_kind,
+            key: key.to_owned(),
+            document_kind: None,
+            resolution: None,
+            state: None,
+            score: score(key),
+            snippet: format!("{key} {WORDS}"),
+            project_id: project,
+            about: None,
+        };
         assert_eq!(
-            hits,
+            found,
             [
                 ConceptHit {
-                    point_type: ConceptType::Item,
-                    owner_kind: OwnerKind::Item,
-                    key: "HTUI-1".to_owned(),
-                    document_kind: None,
                     resolution: Some("done".to_owned()),
-                    state: None,
-                    score: score("HTUI-1"),
-                    snippet: format!("HTUI-1 {WORDS}"),
+                    ..plain(ConceptType::Item, OwnerKind::Item, "HTUI-1")
                 },
                 ConceptHit {
-                    point_type: ConceptType::Document,
-                    owner_kind: OwnerKind::Item,
-                    key: "HTUI-2".to_owned(),
                     document_kind: Some("plan".to_owned()),
-                    resolution: None,
-                    state: None,
-                    score: score("HTUI-2"),
-                    snippet: format!("HTUI-2 {WORDS}"),
+                    ..plain(ConceptType::Document, OwnerKind::Item, "HTUI-2")
+                },
+                // MOD-112 M4 D6: a note hit is its item's, with who wrote it.
+                ConceptHit {
+                    about: Some(ConceptAbout::Note {
+                        by_step: Some(by_step)
+                    }),
+                    ..plain(ConceptType::Note, OwnerKind::Item, "HTUI-3")
+                },
+                // A transcript hit is its item's, with the event's row.
+                ConceptHit {
+                    about: Some(ConceptAbout::Transcript {
+                        run,
+                        step,
+                        phase: "implement".to_owned(),
+                        seq: 3,
+                        kind: EventKind::AssistantText,
+                        role: EventRole::Agent,
+                    }),
+                    ..plain(ConceptType::Transcript, OwnerKind::Item, "HTUI-4")
                 },
                 ConceptHit {
-                    point_type: ConceptType::Requirement,
-                    owner_kind: OwnerKind::Requirement,
-                    key: "R-STO-8".to_owned(),
-                    document_kind: None,
-                    resolution: None,
                     state: Some("active".to_owned()),
-                    score: score("R-STO-8"),
-                    snippet: format!("R-STO-8 {WORDS}"),
+                    ..plain(ConceptType::Requirement, OwnerKind::Requirement, "R-STO-8")
                 },
                 // MOD-147 M4 D11: the project's own document.
                 ConceptHit {
-                    point_type: ConceptType::Document,
-                    owner_kind: OwnerKind::Project,
-                    key: "htui".to_owned(),
                     document_kind: Some("goals".to_owned()),
-                    resolution: None,
-                    state: None,
-                    score: score("htui"),
-                    snippet: format!("htui {WORDS}"),
+                    ..plain(ConceptType::Document, OwnerKind::Project, "htui")
                 },
             ]
         );
-        assert!(hits.iter().all(|hit| hit.score > 0.0), "{hits:?}");
+        assert!(found.iter().all(|hit| hit.score > 0.0), "{found:?}");
 
         // The query's types, statuses and limit reach the index.
-        let requirements = search
-            .search(ConceptQuery {
+        let requirements = hits(
+            &search,
+            ConceptQuery {
                 types: vec![ConceptType::Requirement],
-                ..query(project)
-            })
-            .await
-            .expect("the fake answers");
-        assert_eq!(requirements.len(), 1);
-        assert_eq!(requirements[0].key, "R-STO-8");
-        let closed = search
-            .search(ConceptQuery {
+                ..query(&[project], workspace)
+            },
+        )
+        .await;
+        assert_eq!(sorted_keys(&requirements), ["R-STO-8"]);
+        let notes = hits(
+            &search,
+            ConceptQuery {
+                types: vec![ConceptType::Note, ConceptType::Transcript],
+                ..query(&[project], workspace)
+            },
+        )
+        .await;
+        assert_eq!(sorted_keys(&notes), ["HTUI-3", "HTUI-4"]);
+        let closed = hits(
+            &search,
+            ConceptQuery {
                 statuses: vec![Status::Closed],
-                ..query(project)
-            })
-            .await
-            .expect("the fake answers");
-        assert_eq!(closed.len(), 1);
-        assert_eq!(closed[0].key, "HTUI-1");
-        let one = search
-            .search(ConceptQuery {
+                ..query(&[project], workspace)
+            },
+        )
+        .await;
+        assert_eq!(sorted_keys(&closed), ["HTUI-1"]);
+        let one = hits(
+            &search,
+            ConceptQuery {
                 limit: 1,
-                ..query(project)
-            })
-            .await
-            .expect("the fake answers");
+                ..query(&[project], workspace)
+            },
+        )
+        .await;
         assert_eq!(one.len(), 1);
     }
 
-    /// MOD-159 M1 D9: a session knows no workspace, so its search reads every workspace's
-    /// collection and the global one, and the session's project filter alone decides.
+    /// MOD-112 M4 D1: a search reads the named workspaces' collections and the global one, never
+    /// another workspace's.
     #[tokio::test]
-    async fn a_session_search_reads_every_collection_through_its_project_filter() {
-        let (ours, theirs) = (ProjectId::new(), ProjectId::new());
+    async fn the_search_reads_the_named_workspaces_and_the_global_collection() {
+        let project = ProjectId::new();
+        let (a, b) = (WorkspaceId::new(), WorkspaceId::new());
         let index = MemIndex::new();
         for (collection, points) in [
             (
-                IndexedCollection::Workspace(WorkspaceId::new()),
-                vec![item(ours, "OURS-1", None), item(theirs, "THEIRS-1", None)],
+                IndexedCollection::Workspace(a),
+                vec![item(project, "A-1", None)],
             ),
             (
-                IndexedCollection::Workspace(WorkspaceId::new()),
-                vec![requirement(ours, "R-OURS-1")],
+                IndexedCollection::Workspace(b),
+                vec![item(project, "B-1", None)],
             ),
-            (IndexedCollection::Global, vec![item(ours, "OURS-2", None)]),
+            (
+                IndexedCollection::Global,
+                vec![item(project, "GLOBAL-1", None)],
+            ),
         ] {
             index
                 .store(&collection)
@@ -368,18 +528,54 @@ mod tests {
         }
         let search = McpSearch::new(Arc::new(index));
 
-        let hits = search.search(query(ours)).await.expect("the fake answers");
-        let mut keys: Vec<&str> = hits.iter().map(|hit| hit.key.as_str()).collect();
-        keys.sort_unstable();
-        assert_eq!(keys, ["OURS-1", "OURS-2", "R-OURS-1"]);
+        let found = hits(&search, query(&[project], a)).await;
+        assert_eq!(sorted_keys(&found), ["A-1", "GLOBAL-1"]);
+        let found = hits(
+            &search,
+            ConceptQuery {
+                workspaces: vec![a, b],
+                ..query(&[project], a)
+            },
+        )
+        .await;
+        assert_eq!(sorted_keys(&found), ["A-1", "B-1", "GLOBAL-1"]);
+    }
+
+    /// MOD-112 M4 D10: a workspace whose collection failed while another answered is named, and
+    /// the others' hits stand.
+    #[tokio::test]
+    async fn a_failing_workspace_is_named_unavailable() {
+        let project = ProjectId::new();
+        let (a, b) = (WorkspaceId::new(), WorkspaceId::new());
+        let index = MemIndex::new().failing_in(&IndexedCollection::Workspace(b));
+        for (workspace, key) in [(a, "A-1"), (b, "B-1")] {
+            index
+                .store(&IndexedCollection::Workspace(workspace))
+                .upsert(vec![item(project, key, None)])
+                .await
+                .expect("the fake upserts");
+        }
+        let search = McpSearch::new(Arc::new(index));
+
+        let answer = search
+            .search(ConceptQuery {
+                workspaces: vec![a, b],
+                ..query(&[project], a)
+            })
+            .await
+            .expect("a partial answer");
+        assert_eq!(answer.unavailable, [b]);
+        assert_eq!(sorted_keys(&answer.hits), ["A-1"]);
     }
 
     #[tokio::test]
     async fn an_index_failure_is_its_cause() {
         let search = McpSearch::new(Arc::new(MemIndex::new().failing("qdrant: query: refused")));
         assert_eq!(
-            search.search(query(ProjectId::new())).await,
-            Err("qdrant: query: refused".to_owned())
+            search
+                .search(query(&[ProjectId::new()], WorkspaceId::new()))
+                .await,
+            Err::<ConceptAnswer, _>("qdrant: query: refused".to_owned())
         );
     }
 
@@ -391,7 +587,7 @@ mod tests {
             &self,
             _: crate::concepts_worker::SearchIn,
             _: htui_store::vector::SearchQuery,
-        ) -> futures::future::BoxFuture<'_, Result<Vec<htui_store::vector::Hit>, String>> {
+        ) -> futures::future::BoxFuture<'_, Result<Vec<Hit>, String>> {
             Box::pin(async { Ok(Vec::new()) })
         }
         fn sync(
@@ -407,6 +603,108 @@ mod tests {
         fn offered(&self) -> bool {
             false
         }
+    }
+
+    /// MOD-112 M4 D4: a query naming no type asks for all five, notes and transcripts included.
+    /// The note and the transcript match the query more strongly than the item, so only they come
+    /// back when two hits are asked for. A hit whose type, owner and about disagree maps to
+    /// nothing (D6's defensive arm).
+    #[tokio::test]
+    async fn a_query_naming_no_type_finds_notes_and_transcripts() {
+        const STRONGER: &str = "transcript note words";
+        let project = ProjectId::new();
+        let item_id = ItemId::new();
+        let (step, run) = (StepId::new(), RunId::new());
+        let stronger = |subject| ConceptPoint {
+            text: format!("{WORDS} {STRONGER}"),
+            ..about(project, "HTUI-1", subject)
+        };
+        let (search, workspace) = seeded(vec![
+            item(project, "HTUI-1", None),
+            stronger(Subject::Note {
+                id: NoteId::new(),
+                item: item_id,
+                by_step: None,
+                chunk: 0,
+            }),
+            stronger(event(
+                item_id,
+                (run, step),
+                0,
+                EventKind::Prompt,
+                EventRole::Htui,
+            )),
+        ])
+        .await;
+        let found = hits(
+            &search,
+            ConceptQuery {
+                text: format!("{WORDS} {STRONGER}"),
+                limit: 2,
+                ..query(&[project], workspace)
+            },
+        )
+        .await;
+        let mut types: Vec<&str> = found.iter().map(|hit| hit.point_type.as_str()).collect();
+        types.sort_unstable();
+        assert_eq!(types, ["note", "transcript"], "{found:?}");
+
+        let hit = |point_type, owner, about| Hit {
+            point_type,
+            owner,
+            project_id: project,
+            key: "HTUI-1".to_owned(),
+            document: None,
+            resolution: None,
+            state: None,
+            score: 1.0,
+            snippet: WORDS.to_owned(),
+            about,
+        };
+        let note = HitAbout::Note {
+            item: item_id,
+            by_step: None,
+        };
+        let transcript = HitAbout::Transcript {
+            item: item_id,
+            run,
+            step,
+            phase: "implement".to_owned(),
+            seq: 0,
+            kind: EventKind::Prompt,
+            role: EventRole::Htui,
+        };
+        let note_owner = Owner::Note(NoteId::new());
+        assert!(super::concept_hit(hit(PointType::Note, note_owner, Some(note.clone()))).is_some());
+        assert!(
+            super::concept_hit(hit(
+                PointType::Transcript,
+                Owner::Step(step),
+                Some(transcript.clone())
+            ))
+            .is_some()
+        );
+        for (point_type, owner, about) in [
+            // A note or a transcript under the other's owner or about, or with none.
+            (PointType::Note, Owner::Step(step), Some(note.clone())),
+            (PointType::Note, note_owner, Some(transcript.clone())),
+            (PointType::Note, note_owner, None),
+            (PointType::Transcript, note_owner, Some(transcript.clone())),
+            (PointType::Transcript, Owner::Step(step), Some(note.clone())),
+            (PointType::Transcript, Owner::Step(step), None),
+            // Either owner, or an about, under another type.
+            (PointType::Item, Owner::Step(step), None),
+            (PointType::Document, note_owner, Some(note.clone())),
+            (PointType::Item, Owner::Item(item_id), Some(note)),
+            (PointType::Requirement, note_owner, None),
+        ] {
+            assert_eq!(
+                super::concept_hit(hit(point_type, owner, about.clone())),
+                None,
+                "{point_type:?} {owner:?} {about:?}"
+            );
+        }
+        assert!(super::concept_hit(hit(PointType::Item, Owner::Item(item_id), None)).is_some());
     }
 
     /// MOD-160 D5: the adapter offers the tool exactly when its index does.

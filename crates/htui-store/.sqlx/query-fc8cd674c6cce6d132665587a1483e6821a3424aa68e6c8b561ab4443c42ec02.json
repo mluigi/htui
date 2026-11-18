@@ -1,0 +1,190 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO item_draft (id, project_id, kind_id, title, body, run_id, step_id)\n               VALUES ($1, $2, $3, $4, $5, $6, $7)\n               RETURNING id         AS \"id: DraftId\",\n                         number,\n                         project_id AS \"project_id: ProjectId\",\n                         kind_id    AS \"kind_id: ItemKindId\",\n                         title,\n                         body,\n                         run_id     AS \"run_id: RunId\",\n                         step_id    AS \"step_id: StepId\",\n                         status     AS \"status: DraftStatus\",\n                         item_id    AS \"item_id: ItemId\",\n                         decided_by AS \"decided_by: UserId\",\n                         decided_at,\n                         reason,\n                         created_at",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id: DraftId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "item_draft",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "number",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "item_draft",
+            "name": "number"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "project_id: ProjectId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "item_draft",
+            "name": "project_id"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "kind_id: ItemKindId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "item_draft",
+            "name": "kind_id"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "title",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "item_draft",
+            "name": "title"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "body",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "item_draft",
+            "name": "body"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "run_id: RunId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "item_draft",
+            "name": "run_id"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "step_id: StepId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "item_draft",
+            "name": "step_id"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "status: DraftStatus",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "item_draft",
+            "name": "status"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "item_id: ItemId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "item_draft",
+            "name": "item_id"
+          }
+        }
+      },
+      {
+        "ordinal": 10,
+        "name": "decided_by: UserId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "item_draft",
+            "name": "decided_by"
+          }
+        }
+      },
+      {
+        "ordinal": 11,
+        "name": "decided_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "item_draft",
+            "name": "decided_at"
+          }
+        }
+      },
+      {
+        "ordinal": 12,
+        "name": "reason",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "item_draft",
+            "name": "reason"
+          }
+        }
+      },
+      {
+        "ordinal": 13,
+        "name": "created_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "item_draft",
+            "name": "created_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Text",
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      true,
+      false,
+      false,
+      false,
+      true,
+      false,
+      true,
+      true,
+      true,
+      true,
+      false
+    ]
+  },
+  "hash": "fc8cd674c6cce6d132665587a1483e6821a3424aa68e6c8b561ab4443c42ec02"
+}

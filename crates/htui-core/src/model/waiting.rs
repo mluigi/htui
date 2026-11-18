@@ -9,7 +9,8 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::model::collect::RunCollect;
-use crate::model::ids::{ItemId, ProjectId, RepoId, RunId};
+use crate::model::draft::DraftRef;
+use crate::model::ids::{ItemId, ProjectId, RepoId, RunId, StepId};
 use crate::model::integration::IntegrateMode;
 use crate::model::item::Item;
 use crate::model::relay::StepPermission;
@@ -200,6 +201,56 @@ impl WaitingPermission {
     /// backend.
     pub fn sort_canonical(rows: &mut [Self]) {
         rows.sort_by_key(|row| (row.permission.created_at, row.permission.id));
+    }
+}
+
+/// One row of [`crate::store::DraftStore::pending_drafts`] (MOD-112 M5 D11): a pending draft
+/// proposed by a step of an item run in scope, with what the `draft` waiting row words, sorts and
+/// labels it by. The row is the **proposing** item's and step's; the target rides in the text.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WaitingDraft {
+    /// `run.item_id` of the proposing run.
+    pub item: ItemId,
+    /// `item.project_id` of the proposing item.
+    pub project: ProjectId,
+    /// `item.key`, e.g. `FEAT-1`.
+    pub item_key: String,
+    /// `item.key_prefix`.
+    pub key_prefix: String,
+    /// `item.key_number`.
+    pub key_number: i32,
+    /// `item_draft.run_id`.
+    pub run_id: RunId,
+    /// `run.queued_at`.
+    pub run_queued_at: DateTime<Utc>,
+    /// `item_draft.step_id`.
+    pub step_id: StepId,
+    /// `run_step.position`.
+    pub step_position: i32,
+    /// `run_step.attempt`.
+    pub step_attempt: i32,
+    /// `run_step.fanout_index` (`-1` = the slot's judge).
+    pub step_fanout_index: i32,
+    /// Whether the step's slot is fanned out, by [`WaitingPermission::step_fanned`]'s rule.
+    pub step_fanned: bool,
+    /// `run_step.phase_name`.
+    pub phase_name: String,
+    /// The draft's reference.
+    pub draft: DraftRef,
+    /// `project.slug` of the draft's target project.
+    pub target_slug: String,
+    /// `item_kind.prefix` of the proposed kind; `None` once that kind is deleted.
+    pub kind_prefix: Option<String>,
+    /// `item_draft.title`.
+    pub title: String,
+    /// `item_draft.created_at`: the row's `since`.
+    pub created_at: DateTime<Utc>,
+}
+
+impl WaitingDraft {
+    /// `(created_at, number)`, applied in Rust on every backend.
+    pub fn sort_canonical(rows: &mut [Self]) {
+        rows.sort_by_key(|row| (row.created_at, row.draft.number));
     }
 }
 

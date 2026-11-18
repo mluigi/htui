@@ -12,6 +12,235 @@ expression: "serde_json::to_string_pretty(&Value::Object(lists)).expect(\"serial
         "additionalProperties": false,
         "title": "BoxProfileArgs"
       }
+    },
+    {
+      "name": "item_query",
+      "description": "Lists items of this session's workspace (its projects and the workspace's own items) by status, project or literal text in a key, title or body; works without knowledge search.",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "text": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Literal text, matched case-insensitively in an item's key, title or body.",
+            "default": null
+          },
+          "statuses": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string",
+              "enum": [
+                "open",
+                "blocked",
+                "closed"
+              ]
+            },
+            "description": "Item statuses to keep; every status when omitted.",
+            "default": null
+          },
+          "project": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "One project of this workspace by slug: `api`, or `@shop` for workspace `shop`'s own items.",
+            "default": null
+          },
+          "limit": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "uint64",
+            "minimum": 1,
+            "description": "At most this many items, 1 to 50; 20 when omitted.",
+            "maximum": 50,
+            "default": null
+          },
+          "cursor": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The previous answer's `next_cursor`, for the next page.",
+            "default": null
+          }
+        },
+        "title": "QueryArgs"
+      }
+    },
+    {
+      "name": "item_read",
+      "description": "Reads one item of this session's workspace by key (this step's item when omitted): body, links both ways with their states, documents by kind, notes and runs with their authors; pages with `cursor`.",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "key": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The item's key: `FEAT-12` in this project, `api:FEAT-12` in project `api`, or `@shop:WS-1` for workspace `shop`'s own item; this step's item when omitted.",
+            "default": null
+          },
+          "cursor": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A previous answer's `notes_next` or `runs_next`, for the notes or runs after it.",
+            "default": null
+          }
+        },
+        "title": "ReadArgs"
+      }
+    },
+    {
+      "name": "document_read",
+      "description": "Reads a document of this session's workspace (an item's, or a project's own by its slug): without `section` its outline of headings, then one section by id, paged with `cursor`.",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "owner": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Whose document: an item key (`FEAT-12`, `api:FEAT-12`, `@shop:WS-1`) or a project's slug (`api`, `@shop`) for its own documents; this step's item when omitted.",
+            "default": null
+          },
+          "kind": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The document kind (`plan`, `prd`, ...); the owner's kinds are listed when omitted.",
+            "default": null
+          },
+          "version": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "The version to read; the latest when omitted.",
+            "minimum": 1,
+            "default": null
+          },
+          "section": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A section `id` from the outline, to read that section; the outline when omitted.",
+            "default": null
+          },
+          "cursor": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A previous page's `next_cursor`, for the rest of its section in the same version.",
+            "default": null
+          },
+          "outline_from": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A cut outline's `outline_next`, with the same `version`: the outline goes on after that section.",
+            "default": null
+          }
+        },
+        "title": "ReadArgs"
+      }
+    },
+    {
+      "name": "requirement_query",
+      "description": "Lists requirements of this session's workspace by state, project or literal text in a key or body; works without knowledge search.",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "text": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Literal text, matched case-insensitively in a requirement's key or body.",
+            "default": null
+          },
+          "states": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string",
+              "enum": [
+                "active",
+                "withdrawn"
+              ]
+            },
+            "description": "Requirement states to keep; both when omitted.",
+            "default": null
+          },
+          "project": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "One project of this workspace by slug: `api`, or `@shop` for workspace `shop`'s own requirements.",
+            "default": null
+          },
+          "limit": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "uint64",
+            "minimum": 1,
+            "description": "At most this many requirements, 1 to 50; 20 when omitted.",
+            "maximum": 50,
+            "default": null
+          },
+          "cursor": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The previous answer's `next_cursor`, for the next page.",
+            "default": null
+          }
+        },
+        "title": "QueryArgs"
+      }
+    },
+    {
+      "name": "requirement_read",
+      "description": "Reads one requirement by key: its text, parent and refinements, and every item citing it with the citation's kind.",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "key": {
+            "type": "string",
+            "description": "The requirement's key: `R-ENT-1` in this project, `W-ORCH-1` in this workspace, or `api:R-ENT-1` and `@shop:W-ORCH-1` by project."
+          }
+        },
+        "required": [
+          "key"
+        ],
+        "title": "ReadArgs"
+      }
     }
   ],
   "promoted chat": [
@@ -186,6 +415,297 @@ expression: "serde_json::to_string_pretty(&Value::Object(lists)).expect(\"serial
         ],
         "title": "LinkArgs"
       }
+    },
+    {
+      "name": "item_query",
+      "description": "Lists items of this session's workspace (its projects and the workspace's own items) by status, project or literal text in a key, title or body; works without knowledge search.",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "text": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Literal text, matched case-insensitively in an item's key, title or body.",
+            "default": null
+          },
+          "statuses": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string",
+              "enum": [
+                "open",
+                "blocked",
+                "closed"
+              ]
+            },
+            "description": "Item statuses to keep; every status when omitted.",
+            "default": null
+          },
+          "project": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "One project of this workspace by slug: `api`, or `@shop` for workspace `shop`'s own items.",
+            "default": null
+          },
+          "limit": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "uint64",
+            "minimum": 1,
+            "description": "At most this many items, 1 to 50; 20 when omitted.",
+            "maximum": 50,
+            "default": null
+          },
+          "cursor": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The previous answer's `next_cursor`, for the next page.",
+            "default": null
+          }
+        },
+        "title": "QueryArgs"
+      }
+    },
+    {
+      "name": "item_read",
+      "description": "Reads one item of this session's workspace by key (this step's item when omitted): body, links both ways with their states, documents by kind, notes and runs with their authors; pages with `cursor`.",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "key": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The item's key: `FEAT-12` in this project, `api:FEAT-12` in project `api`, or `@shop:WS-1` for workspace `shop`'s own item; this step's item when omitted.",
+            "default": null
+          },
+          "cursor": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A previous answer's `notes_next` or `runs_next`, for the notes or runs after it.",
+            "default": null
+          }
+        },
+        "title": "ReadArgs"
+      }
+    },
+    {
+      "name": "document_read",
+      "description": "Reads a document of this session's workspace (an item's, or a project's own by its slug): without `section` its outline of headings, then one section by id, paged with `cursor`.",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "owner": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Whose document: an item key (`FEAT-12`, `api:FEAT-12`, `@shop:WS-1`) or a project's slug (`api`, `@shop`) for its own documents; this step's item when omitted.",
+            "default": null
+          },
+          "kind": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The document kind (`plan`, `prd`, ...); the owner's kinds are listed when omitted.",
+            "default": null
+          },
+          "version": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "The version to read; the latest when omitted.",
+            "minimum": 1,
+            "default": null
+          },
+          "section": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A section `id` from the outline, to read that section; the outline when omitted.",
+            "default": null
+          },
+          "cursor": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A previous page's `next_cursor`, for the rest of its section in the same version.",
+            "default": null
+          },
+          "outline_from": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A cut outline's `outline_next`, with the same `version`: the outline goes on after that section.",
+            "default": null
+          }
+        },
+        "title": "ReadArgs"
+      }
+    },
+    {
+      "name": "requirement_query",
+      "description": "Lists requirements of this session's workspace by state, project or literal text in a key or body; works without knowledge search.",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "text": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Literal text, matched case-insensitively in a requirement's key or body.",
+            "default": null
+          },
+          "states": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string",
+              "enum": [
+                "active",
+                "withdrawn"
+              ]
+            },
+            "description": "Requirement states to keep; both when omitted.",
+            "default": null
+          },
+          "project": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "One project of this workspace by slug: `api`, or `@shop` for workspace `shop`'s own requirements.",
+            "default": null
+          },
+          "limit": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "uint64",
+            "minimum": 1,
+            "description": "At most this many requirements, 1 to 50; 20 when omitted.",
+            "maximum": 50,
+            "default": null
+          },
+          "cursor": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The previous answer's `next_cursor`, for the next page.",
+            "default": null
+          }
+        },
+        "title": "QueryArgs"
+      }
+    },
+    {
+      "name": "requirement_read",
+      "description": "Reads one requirement by key: its text, parent and refinements, and every item citing it with the citation's kind.",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "key": {
+            "type": "string",
+            "description": "The requirement's key: `R-ENT-1` in this project, `W-ORCH-1` in this workspace, or `api:R-ENT-1` and `@shop:W-ORCH-1` by project."
+          }
+        },
+        "required": [
+          "key"
+        ],
+        "title": "ReadArgs"
+      }
+    },
+    {
+      "name": "transcript_read",
+      "description": "Reads the newest prompt, follow-up, reply and plan events of one step of this session's item (a step `id` from `item_read`), older ones with `cursor`.",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "step": {
+            "type": "string",
+            "description": "A step `id` of this item's runs, as `item_read` lists them."
+          },
+          "cursor": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The previous answer's `next_cursor`, for the older events.",
+            "default": null
+          }
+        },
+        "required": [
+          "step"
+        ],
+        "title": "ReadArgs"
+      }
+    },
+    {
+      "name": "item_create",
+      "description": "Proposes a new item as a draft a person accepts or rejects; answers the draft's `draft:<n>` reference, which documents and notes may cite.",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "title": {
+            "type": "string",
+            "description": "The proposed item's title, at most 256 bytes."
+          },
+          "body": {
+            "type": "string",
+            "description": "The proposed item's body, at most 16384 bytes; empty when omitted.",
+            "default": ""
+          },
+          "kind": {
+            "type": "string",
+            "description": "The item kind, by prefix (`FEAT`) or name (`feature`), in any case; one of the target project's kinds."
+          },
+          "project": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The target project of this workspace by slug: `api`, or `@shop` for workspace `shop`'s own items; this run's project when omitted.",
+            "default": null
+          }
+        },
+        "required": [
+          "title",
+          "kind"
+        ],
+        "title": "CreateArgs"
+      }
     }
   ],
   "phase step": [
@@ -359,6 +879,297 @@ expression: "serde_json::to_string_pretty(&Value::Object(lists)).expect(\"serial
           "kind"
         ],
         "title": "LinkArgs"
+      }
+    },
+    {
+      "name": "item_query",
+      "description": "Lists items of this session's workspace (its projects and the workspace's own items) by status, project or literal text in a key, title or body; works without knowledge search.",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "text": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Literal text, matched case-insensitively in an item's key, title or body.",
+            "default": null
+          },
+          "statuses": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string",
+              "enum": [
+                "open",
+                "blocked",
+                "closed"
+              ]
+            },
+            "description": "Item statuses to keep; every status when omitted.",
+            "default": null
+          },
+          "project": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "One project of this workspace by slug: `api`, or `@shop` for workspace `shop`'s own items.",
+            "default": null
+          },
+          "limit": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "uint64",
+            "minimum": 1,
+            "description": "At most this many items, 1 to 50; 20 when omitted.",
+            "maximum": 50,
+            "default": null
+          },
+          "cursor": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The previous answer's `next_cursor`, for the next page.",
+            "default": null
+          }
+        },
+        "title": "QueryArgs"
+      }
+    },
+    {
+      "name": "item_read",
+      "description": "Reads one item of this session's workspace by key (this step's item when omitted): body, links both ways with their states, documents by kind, notes and runs with their authors; pages with `cursor`.",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "key": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The item's key: `FEAT-12` in this project, `api:FEAT-12` in project `api`, or `@shop:WS-1` for workspace `shop`'s own item; this step's item when omitted.",
+            "default": null
+          },
+          "cursor": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A previous answer's `notes_next` or `runs_next`, for the notes or runs after it.",
+            "default": null
+          }
+        },
+        "title": "ReadArgs"
+      }
+    },
+    {
+      "name": "document_read",
+      "description": "Reads a document of this session's workspace (an item's, or a project's own by its slug): without `section` its outline of headings, then one section by id, paged with `cursor`.",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "owner": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Whose document: an item key (`FEAT-12`, `api:FEAT-12`, `@shop:WS-1`) or a project's slug (`api`, `@shop`) for its own documents; this step's item when omitted.",
+            "default": null
+          },
+          "kind": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The document kind (`plan`, `prd`, ...); the owner's kinds are listed when omitted.",
+            "default": null
+          },
+          "version": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "The version to read; the latest when omitted.",
+            "minimum": 1,
+            "default": null
+          },
+          "section": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A section `id` from the outline, to read that section; the outline when omitted.",
+            "default": null
+          },
+          "cursor": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A previous page's `next_cursor`, for the rest of its section in the same version.",
+            "default": null
+          },
+          "outline_from": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A cut outline's `outline_next`, with the same `version`: the outline goes on after that section.",
+            "default": null
+          }
+        },
+        "title": "ReadArgs"
+      }
+    },
+    {
+      "name": "requirement_query",
+      "description": "Lists requirements of this session's workspace by state, project or literal text in a key or body; works without knowledge search.",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "text": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Literal text, matched case-insensitively in a requirement's key or body.",
+            "default": null
+          },
+          "states": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string",
+              "enum": [
+                "active",
+                "withdrawn"
+              ]
+            },
+            "description": "Requirement states to keep; both when omitted.",
+            "default": null
+          },
+          "project": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "One project of this workspace by slug: `api`, or `@shop` for workspace `shop`'s own requirements.",
+            "default": null
+          },
+          "limit": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "uint64",
+            "minimum": 1,
+            "description": "At most this many requirements, 1 to 50; 20 when omitted.",
+            "maximum": 50,
+            "default": null
+          },
+          "cursor": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The previous answer's `next_cursor`, for the next page.",
+            "default": null
+          }
+        },
+        "title": "QueryArgs"
+      }
+    },
+    {
+      "name": "requirement_read",
+      "description": "Reads one requirement by key: its text, parent and refinements, and every item citing it with the citation's kind.",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "key": {
+            "type": "string",
+            "description": "The requirement's key: `R-ENT-1` in this project, `W-ORCH-1` in this workspace, or `api:R-ENT-1` and `@shop:W-ORCH-1` by project."
+          }
+        },
+        "required": [
+          "key"
+        ],
+        "title": "ReadArgs"
+      }
+    },
+    {
+      "name": "transcript_read",
+      "description": "Reads the newest prompt, follow-up, reply and plan events of one step of this session's item (a step `id` from `item_read`), older ones with `cursor`.",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "step": {
+            "type": "string",
+            "description": "A step `id` of this item's runs, as `item_read` lists them."
+          },
+          "cursor": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The previous answer's `next_cursor`, for the older events.",
+            "default": null
+          }
+        },
+        "required": [
+          "step"
+        ],
+        "title": "ReadArgs"
+      }
+    },
+    {
+      "name": "item_create",
+      "description": "Proposes a new item as a draft a person accepts or rejects; answers the draft's `draft:<n>` reference, which documents and notes may cite.",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "title": {
+            "type": "string",
+            "description": "The proposed item's title, at most 256 bytes."
+          },
+          "body": {
+            "type": "string",
+            "description": "The proposed item's body, at most 16384 bytes; empty when omitted.",
+            "default": ""
+          },
+          "kind": {
+            "type": "string",
+            "description": "The item kind, by prefix (`FEAT`) or name (`feature`), in any case; one of the target project's kinds."
+          },
+          "project": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The target project of this workspace by slug: `api`, or `@shop` for workspace `shop`'s own items; this run's project when omitted.",
+            "default": null
+          }
+        },
+        "required": [
+          "title",
+          "kind"
+        ],
+        "title": "CreateArgs"
       }
     }
   ],
@@ -560,6 +1371,297 @@ expression: "serde_json::to_string_pretty(&Value::Object(lists)).expect(\"serial
           "tool_name",
           "input"
         ]
+      }
+    },
+    {
+      "name": "item_query",
+      "description": "Lists items of this session's workspace (its projects and the workspace's own items) by status, project or literal text in a key, title or body; works without knowledge search.",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "text": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Literal text, matched case-insensitively in an item's key, title or body.",
+            "default": null
+          },
+          "statuses": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string",
+              "enum": [
+                "open",
+                "blocked",
+                "closed"
+              ]
+            },
+            "description": "Item statuses to keep; every status when omitted.",
+            "default": null
+          },
+          "project": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "One project of this workspace by slug: `api`, or `@shop` for workspace `shop`'s own items.",
+            "default": null
+          },
+          "limit": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "uint64",
+            "minimum": 1,
+            "description": "At most this many items, 1 to 50; 20 when omitted.",
+            "maximum": 50,
+            "default": null
+          },
+          "cursor": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The previous answer's `next_cursor`, for the next page.",
+            "default": null
+          }
+        },
+        "title": "QueryArgs"
+      }
+    },
+    {
+      "name": "item_read",
+      "description": "Reads one item of this session's workspace by key (this step's item when omitted): body, links both ways with their states, documents by kind, notes and runs with their authors; pages with `cursor`.",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "key": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The item's key: `FEAT-12` in this project, `api:FEAT-12` in project `api`, or `@shop:WS-1` for workspace `shop`'s own item; this step's item when omitted.",
+            "default": null
+          },
+          "cursor": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A previous answer's `notes_next` or `runs_next`, for the notes or runs after it.",
+            "default": null
+          }
+        },
+        "title": "ReadArgs"
+      }
+    },
+    {
+      "name": "document_read",
+      "description": "Reads a document of this session's workspace (an item's, or a project's own by its slug): without `section` its outline of headings, then one section by id, paged with `cursor`.",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "owner": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Whose document: an item key (`FEAT-12`, `api:FEAT-12`, `@shop:WS-1`) or a project's slug (`api`, `@shop`) for its own documents; this step's item when omitted.",
+            "default": null
+          },
+          "kind": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The document kind (`plan`, `prd`, ...); the owner's kinds are listed when omitted.",
+            "default": null
+          },
+          "version": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "The version to read; the latest when omitted.",
+            "minimum": 1,
+            "default": null
+          },
+          "section": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A section `id` from the outline, to read that section; the outline when omitted.",
+            "default": null
+          },
+          "cursor": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A previous page's `next_cursor`, for the rest of its section in the same version.",
+            "default": null
+          },
+          "outline_from": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A cut outline's `outline_next`, with the same `version`: the outline goes on after that section.",
+            "default": null
+          }
+        },
+        "title": "ReadArgs"
+      }
+    },
+    {
+      "name": "requirement_query",
+      "description": "Lists requirements of this session's workspace by state, project or literal text in a key or body; works without knowledge search.",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "text": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Literal text, matched case-insensitively in a requirement's key or body.",
+            "default": null
+          },
+          "states": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string",
+              "enum": [
+                "active",
+                "withdrawn"
+              ]
+            },
+            "description": "Requirement states to keep; both when omitted.",
+            "default": null
+          },
+          "project": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "One project of this workspace by slug: `api`, or `@shop` for workspace `shop`'s own requirements.",
+            "default": null
+          },
+          "limit": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "uint64",
+            "minimum": 1,
+            "description": "At most this many requirements, 1 to 50; 20 when omitted.",
+            "maximum": 50,
+            "default": null
+          },
+          "cursor": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The previous answer's `next_cursor`, for the next page.",
+            "default": null
+          }
+        },
+        "title": "QueryArgs"
+      }
+    },
+    {
+      "name": "requirement_read",
+      "description": "Reads one requirement by key: its text, parent and refinements, and every item citing it with the citation's kind.",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "key": {
+            "type": "string",
+            "description": "The requirement's key: `R-ENT-1` in this project, `W-ORCH-1` in this workspace, or `api:R-ENT-1` and `@shop:W-ORCH-1` by project."
+          }
+        },
+        "required": [
+          "key"
+        ],
+        "title": "ReadArgs"
+      }
+    },
+    {
+      "name": "transcript_read",
+      "description": "Reads the newest prompt, follow-up, reply and plan events of one step of this session's item (a step `id` from `item_read`), older ones with `cursor`.",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "step": {
+            "type": "string",
+            "description": "A step `id` of this item's runs, as `item_read` lists them."
+          },
+          "cursor": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The previous answer's `next_cursor`, for the older events.",
+            "default": null
+          }
+        },
+        "required": [
+          "step"
+        ],
+        "title": "ReadArgs"
+      }
+    },
+    {
+      "name": "item_create",
+      "description": "Proposes a new item as a draft a person accepts or rejects; answers the draft's `draft:<n>` reference, which documents and notes may cite.",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "title": {
+            "type": "string",
+            "description": "The proposed item's title, at most 256 bytes."
+          },
+          "body": {
+            "type": "string",
+            "description": "The proposed item's body, at most 16384 bytes; empty when omitted.",
+            "default": ""
+          },
+          "kind": {
+            "type": "string",
+            "description": "The item kind, by prefix (`FEAT`) or name (`feature`), in any case; one of the target project's kinds."
+          },
+          "project": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The target project of this workspace by slug: `api`, or `@shop` for workspace `shop`'s own items; this run's project when omitted.",
+            "default": null
+          }
+        },
+        "required": [
+          "title",
+          "kind"
+        ],
+        "title": "CreateArgs"
       }
     }
   ]

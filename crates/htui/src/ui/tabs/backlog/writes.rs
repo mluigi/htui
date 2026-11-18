@@ -1,7 +1,9 @@
 //! The Backlog's writes (MOD-115 M4 T1): the filter form's apply, and the item form's opening,
-//! saves and their answers (applied, diverged, failed).
+//! saves and their answers (applied, diverged, failed). MOD-112 M5 D12: the same form opened on
+//! a pending draft, accepted or rejected.
 
-use htui_core::model::ItemId;
+use htui_core::model::{Draft, DraftId, DraftRef, DraftStatus, ItemId};
+use htui_core::store::{StoreError, draft_decided};
 
 use crate::app::{Action, Ctx, Handled, RevealTarget};
 use crate::item_writes::{self, ItemDivergence, ItemFormContext, ItemWrite};
@@ -72,7 +74,7 @@ impl BacklogTab {
         let Some((project, kind)) = target else {
             return;
         };
-        self.opening = Some(Opening {
+        self.opening = Some(Opening::Item {
             project,
             item: None,
             kind,
@@ -89,7 +91,7 @@ impl BacklogTab {
         let Some((project, id)) = self.item().map(|item| (item.project_id, item.id)) else {
             return;
         };
-        self.opening = Some(Opening {
+        self.opening = Some(Opening::Item {
             project,
             item: Some(id),
             kind: None,
@@ -98,6 +100,69 @@ impl BacklogTab {
             project,
             item: Some(id),
         });
+    }
+
+    /// MOD-112 M5 D12: a draft reveal reads the draft's form; its reply opens it
+    /// ([`on_draft_form`](Self::on_draft_form)).
+    pub(super) fn open_draft(&mut self, draft: DraftId, ctx: &Ctx<'_>) {
+        self.opening = Some(Opening::Draft(draft));
+        ctx.request(StoreRequest::DraftForm { draft });
+    }
+
+    /// MOD-112 M5 D12: a `DraftForm` reply opens the new-item form prefilled from the draft in its
+    /// target project, only when it answers the read the reveal sent and nothing captures
+    /// meanwhile (as [`on_item_form`](Self::on_item_form)). A target that is the workspace's
+    /// scope row picks from that row alone (MOD-147 M3 D5).
+    pub(super) fn on_draft_form(
+        &mut self,
+        draft: &Draft,
+        context: &ItemFormContext,
+        target: &str,
+        ctx: &Ctx<'_>,
+    ) {
+        if self.opening != Some(Opening::Draft(draft.id)) {
+            return;
+        }
+        self.opening = None;
+        if self.item_form.is_some() || self.form.is_some() || self.detail.captures_input() {
+            return;
+        }
+        let scope_row = self
+            .scope_row
+            .as_ref()
+            .filter(|row| row.project_id == context.project);
+        let projects = scope_row.map_or(ctx.projects, std::slice::from_ref);
+        self.item_form = Some(ItemForm::open_draft(
+            context.clone(),
+            projects,
+            draft,
+            target,
+        ));
+    }
+
+    /// MOD-112 M5 D12: an applied reject closes the form rejecting it, says so on the status
+    /// line, and re-reads the waiting list so the row goes (self-naming: a reply for another
+    /// draft, or with no form rejecting, is dropped).
+    pub(super) fn on_draft_rejected(&mut self, draft: DraftRef, ctx: &Ctx<'_>) {
+        let rejecting = self.item_form.as_ref().is_some_and(|form| {
+            form.busy() == Some(Busy::Rejecting) && form.draft().map(|r| r.id) == Some(draft.id)
+        });
+        if !rejecting {
+            return;
+        }
+        self.item_form = None;
+        ctx.emit(Action::Error(format!("{draft} rejected")));
+        Self::reread_waiting(ctx);
+    }
+
+    /// MOD-112 M5 D12: after a draft is decided, one `Waiting` read for the scope, whose reply
+    /// the top bar and the waiting list take whatever its address, so the row goes at once.
+    fn reread_waiting(ctx: &Ctx<'_>) {
+        if !ctx.scope.is_empty() {
+            ctx.request(StoreRequest::Waiting {
+                scope: ctx.scope.clone(),
+            });
+        }
     }
 
     /// A key while the item form is open (D8, A7).
@@ -138,12 +203,19 @@ impl BacklogTab {
             }
             return;
         }
-        let Some(opening) = self.opening.take() else {
+        // A draft's read waits for its own reply (MOD-112 M5 D12).
+        let Some(Opening::Item {
+            project,
+            item: opened,
+            kind,
+        }) = self.opening
+        else {
             return;
         };
-        let answers = opening.project == context.project
-            && opening.item == context.item.as_ref().map(|item| item.id);
-        let moved = opening.item.is_some() && opening.item != self.selected_item();
+        self.opening = None;
+        let answers =
+            project == context.project && opened == context.item.as_ref().map(|item| item.id);
+        let moved = opened.is_some() && opened != self.selected_item();
         if !answers || moved || self.form.is_some() || self.detail.captures_input() {
             return;
         }
@@ -153,10 +225,10 @@ impl BacklogTab {
         let scope_row = self
             .scope_row
             .as_ref()
-            .filter(|row| row.project_id == opening.project);
+            .filter(|row| row.project_id == project);
         let projects = scope_row.map_or(ctx.projects, std::slice::from_ref);
-        self.item_form = match opening.item {
-            None => Some(ItemForm::open_new(context.clone(), projects, opening.kind)),
+        self.item_form = match opened {
+            None => Some(ItemForm::open_new(context.clone(), projects, kind)),
             Some(_) => ItemForm::open_edit(context.clone()),
         };
     }
@@ -183,7 +255,12 @@ impl BacklogTab {
                 ctx.request(self.filter.to_request(ctx.scope));
             }
             ItemWrite::Minted { key } if form.busy() == Some(Busy::Minting) => {
+                // MOD-112 M5 D12: an accepted draft answers as a mint; its waiting row goes.
+                let accepted = form.draft().is_some();
                 self.item_form = None;
+                if accepted {
+                    Self::reread_waiting(ctx);
+                }
                 Tab::reveal(
                     self,
                     &RevealTarget::Item {
@@ -224,17 +301,50 @@ impl BacklogTab {
     /// report, so the hedge is what the status line keeps. Nothing is re-read: the item would be
     /// the old scope's, so the hedge promises no re-read and no Ctrl+S, and names that scope. A
     /// refused mint stays silent there, `App`'s report says it all.
+    ///
+    /// Review R1 L4c: an accept or a reject refused because the draft was decided or deleted
+    /// elsewhere closes the draft's form with a notice and re-reads the waiting list, so the form
+    /// is not left open to be refused again.
     pub(super) fn on_item_failed(&mut self, request: &str, message: &str, ctx: &Ctx<'_>) {
         let busy = self.item_form.as_ref().and_then(ItemForm::busy);
+        let deciding = matches!(
+            (request, busy),
+            (item_writes::ACCEPT_NAME, Some(Busy::Minting))
+                | (item_writes::REJECT_NAME, Some(Busy::Rejecting))
+        );
+        if deciding
+            && let Some(notice) = self
+                .item_form
+                .as_ref()
+                .and_then(ItemForm::draft)
+                .and_then(|draft| decided_elsewhere(message, draft))
+        {
+            self.item_form = None;
+            ctx.emit(Action::Error(notice));
+            Self::reread_waiting(ctx);
+            return;
+        }
         match (request, busy) {
             (item_writes::FORM_NAME, Some(Busy::Reloading(_))) => {
                 if let Some(form) = self.item_form.as_mut() {
                     form.settle(Some(message.to_owned()));
                 }
             }
-            (item_writes::FORM_NAME, _) => self.opening = None,
-            (item_writes::MINT_NAME, Some(Busy::Minting)) => {
-                let refused = item_writes::mint_refused(message);
+            (item_writes::FORM_NAME, _) => {
+                if matches!(self.opening, Some(Opening::Item { .. })) {
+                    self.opening = None;
+                }
+            }
+            // MOD-112 M5 D12: a refused draft form opens nothing.
+            (item_writes::DRAFT_FORM_NAME, _) => {
+                if matches!(self.opening, Some(Opening::Draft(_))) {
+                    self.opening = None;
+                }
+            }
+            // A draft's accept is a mint: refused (a decided draft included) in the notice, else
+            // hedged as one.
+            (item_writes::MINT_NAME | item_writes::ACCEPT_NAME, Some(Busy::Minting)) => {
+                let refused = refused_write(request, message);
                 if let Some(form) = self.item_form.as_mut() {
                     form.settle(Some(if refused {
                         message.to_owned()
@@ -249,10 +359,17 @@ impl BacklogTab {
                     self.apply(BacklogFilter::default(), ctx);
                 }
             }
-            (item_writes::MINT_NAME, _) if !item_writes::mint_refused(message) => {
+            (item_writes::MINT_NAME | item_writes::ACCEPT_NAME, _)
+                if !refused_write(request, message) =>
+            {
                 ctx.emit(Action::Error(mint_may_have_landed_in_the_old_scope(
                     message,
                 )));
+            }
+            (item_writes::REJECT_NAME, Some(Busy::Rejecting)) => {
+                if let Some(form) = self.item_form.as_mut() {
+                    form.settle(Some(message.to_owned()));
+                }
             }
             (item_writes::EDIT_NAME, Some(Busy::Editing)) => {
                 if let Some(form) = self.item_form.as_mut() {
@@ -261,5 +378,37 @@ impl BacklogTab {
             }
             _ => {}
         }
+    }
+}
+
+/// Review R1 L4c: the status line's notice when `message`, a draft accept's or reject's
+/// `Failed` as the worker renders it, says `draft` is no longer pending (decided, or gone with its
+/// run or project); `None` for any other refusal, which the form's notice keeps.
+fn decided_elsewhere(message: &str, draft: DraftRef) -> Option<String> {
+    let decided = [DraftStatus::Accepted, DraftStatus::Rejected]
+        .into_iter()
+        .map(|status| draft_decided(draft, status))
+        .find(|said| StoreError::Constraint(said.clone()).to_string() == message);
+    let gone = StoreError::NotFound {
+        entity: "item_draft",
+        id: draft.id.to_string(),
+    }
+    .to_string()
+        == message;
+    match (decided, gone) {
+        (Some(said), _) => Some(format!("{said}; its form is closed")),
+        (None, true) => Some(format!("{draft} is gone; its form is closed")),
+        (None, false) => None,
+    }
+}
+
+/// Whether a failed mint (`request` [`item_writes::MINT_NAME`]) or draft accept
+/// ([`item_writes::ACCEPT_NAME`], MOD-112 M5 D12) was refused before anything was written,
+/// each by its own test.
+fn refused_write(request: &str, message: &str) -> bool {
+    if request == item_writes::ACCEPT_NAME {
+        item_writes::accept_refused(message)
+    } else {
+        item_writes::mint_refused(message)
     }
 }

@@ -32,7 +32,11 @@
 //! `settle_collect`; MOD-127 M3 the four toolbox creates `toolbox_add` makes (`create_command`,
 //! `create_env_preset`, `create_mcp_server`, `create_skill`); [`RelayStore`] is nine (MOD-42
 //! plan D2, MOD-70
-//! plan D4).
+//! plan D4). MOD-112 M1 (plan D3) adds the reads `items`, `read_reach` and
+//! `item_text_matches`, the agent's workspace reads; MOD-112 M2 (plan D2) the reads
+//! `requirements`, `requirement`, `requirement_coverage`, `requirement_refinements` and
+//! `owner_documents`. MOD-112 M5 (plan D4) makes [`DraftStore`] a supertrait, so the MCP
+//! tools' `S: WorkerStore` and the TUI's `Writer` reach the drafts with no new bound.
 //! `WorkerHost` is `writer` plus 20 reads (blueprint F-5); MOD-41 T7 adds the 22nd,
 //! `queued_runs_on_box`; MOD-12 M1 adds seven (plan D3, D5, D6), the 29th `close_drained_batch`;
 //! MOD-12 M2 adds two (`batch_spend`, `project_settings`), 31.
@@ -45,6 +49,7 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use crate::model::StoredCommandLog;
+use crate::model::SuspectReason;
 use crate::model::link::{
     DocumentLink, ItemLink, LinkGraph, ProposeDocumentLink, ProposeLink, WithdrawDocumentLink,
     WithdrawLink,
@@ -65,11 +70,13 @@ use crate::model::{
     UserId, WorkspaceId, WorkspaceStop, WorkspaceSummary,
 };
 use crate::model::{CollectConsent, CollectSettle, NewRunCollect, RequestCollect, RunCollect};
+use crate::model::{CoverageRow, OwnerDocument, Requirement, RequirementFilter, RequirementId};
 use crate::model::{
     EnvPreset, McpServer, NewCommand, NewEnvPreset, NewMcpServer, NewSkill, Skill, SkillVersion,
 };
 use crate::model::{Integration, LandOutcome, TargetBinding, TargetId};
-use crate::model::{RequirementId, SuspectReason};
+use crate::model::{ItemFilter, ReadReach};
+use crate::store::draft::DraftStore;
 use crate::store::error::{Result, StoreError};
 use crate::store::mem::MemStore;
 use crate::store::traits::{ParkOutcome, ReadStore, StepFence, WriteStore};
@@ -170,8 +177,14 @@ pub trait RelayStore: Send + Sync {
 /// `create_step_graph`, `replace_graph`, `skill_bindings`, `skills`, `skill_versions`,
 /// `set_skill_binding`, `update_item`) are deliberately absent: it has no production caller and
 /// keeps its [`WriteStore`] bound.
-pub trait WorkerStore: RecorderStore + RelayStore {
-    // -- 18 ReadStore reads
+pub trait WorkerStore: RecorderStore + RelayStore + DraftStore {
+    // -- 24 ReadStore reads
+    /// [`ReadStore::items`] (MOD-112 M1 D3): the agent's `item_query` lists its reach.
+    fn items(
+        &self,
+        scope: &Scope,
+        filter: &ItemFilter,
+    ) -> impl Future<Output = Result<Vec<ItemSummary>>> + Send;
     /// [`ReadStore::item`].
     fn item(&self, id: ItemId) -> impl Future<Output = Result<Option<Item>>> + Send;
     /// [`ReadStore::documents`].
@@ -236,6 +249,36 @@ pub trait WorkerStore: RecorderStore + RelayStore {
         &self,
         item: ItemId,
     ) -> impl Future<Output = Result<Vec<ItemCitation>>> + Send;
+    /// [`ReadStore::requirements`] (MOD-112 M2 D2): `requirement_query` lists a reach's
+    /// requirements.
+    fn requirements(
+        &self,
+        project: ProjectId,
+        filter: &RequirementFilter,
+    ) -> impl Future<Output = Result<Vec<Requirement>>> + Send;
+    /// [`ReadStore::requirement`] (MOD-112 M2 D2): `requirement_read` reads one requirement.
+    fn requirement(
+        &self,
+        id: RequirementId,
+    ) -> impl Future<Output = Result<Option<Requirement>>> + Send;
+    /// [`ReadStore::requirement_coverage`] (MOD-112 M2 D2): `requirement_read` lists the
+    /// requirement's citations.
+    fn requirement_coverage(
+        &self,
+        requirement: RequirementId,
+    ) -> impl Future<Output = Result<Vec<CoverageRow>>> + Send;
+    /// [`ReadStore::requirement_refinements`] (MOD-112 M2 D2): `requirement_read` lists the
+    /// requirements that refine it.
+    fn requirement_refinements(
+        &self,
+        id: RequirementId,
+    ) -> impl Future<Output = Result<Vec<Requirement>>> + Send;
+    /// [`ReadStore::owner_documents`] (MOD-112 M2 D2): `document_read` reads a project's or a
+    /// scope row's own documents.
+    fn owner_documents(
+        &self,
+        project: ProjectId,
+    ) -> impl Future<Output = Result<Vec<OwnerDocument>>> + Send;
 
     // -- 8 WriteStore reads
     /// [`WriteStore::repos`].
@@ -744,6 +787,32 @@ pub trait WorkerStore: RecorderStore + RelayStore {
         &self,
         new: NewSkill,
     ) -> impl Future<Output = Result<(Skill, SkillVersion)>> + Send;
+
+    // -- MOD-112 M1 (plan D3): the workspace reads
+    /// The projects a session of `home` may read (plan D2): `home`, then each workspace's scope
+    /// row and its members by `workspace_project.position`, each project once. `Some(ws)` spans
+    /// that workspace alone, or none when no workspace has the id (a deleted workspace narrows the
+    /// reach to `home`, never widens it); `None` spans every workspace of `home` (its
+    /// `workspace_project` rows and, for a scope row, its own workspace), none for a project in
+    /// none.
+    ///
+    /// # Errors
+    /// [`StoreError::NotFound`] (`entity: "project"`) when no project has the id `home`.
+    fn read_reach(
+        &self,
+        home: ProjectId,
+        workspace: Option<WorkspaceId>,
+    ) -> impl Future<Output = Result<ReadReach>> + Send;
+    /// The items of `projects` whose key, title or body holds `needle` as a literal,
+    /// case-insensitive substring (`%` and `_` are plain characters); an empty `needle` matches
+    /// every item, empty `projects` none, and an unknown project adds nothing; unordered. Case
+    /// folds as [`ItemFilter::text`] does: Unicode in `MemStore`, the database's locale in
+    /// Postgres.
+    fn item_text_matches(
+        &self,
+        projects: &[ProjectId],
+        needle: &str,
+    ) -> impl Future<Output = Result<Vec<ItemId>>> + Send;
 }
 
 /// The supervisor's source (plan D4): the process's store and every read the runtime makes.
@@ -969,6 +1038,9 @@ impl RelayStore for MemStore {
 }
 
 impl WorkerStore for MemStore {
+    async fn items(&self, scope: &Scope, filter: &ItemFilter) -> Result<Vec<ItemSummary>> {
+        ReadStore::items(self, scope, filter).await
+    }
     async fn item(&self, id: ItemId) -> Result<Option<Item>> {
         ReadStore::item(self, id).await
     }
@@ -1036,6 +1108,25 @@ impl WorkerStore for MemStore {
     }
     async fn item_requirements(&self, item: ItemId) -> Result<Vec<ItemCitation>> {
         ReadStore::item_requirements(self, item).await
+    }
+    async fn requirements(
+        &self,
+        project: ProjectId,
+        filter: &RequirementFilter,
+    ) -> Result<Vec<Requirement>> {
+        ReadStore::requirements(self, project, filter).await
+    }
+    async fn requirement(&self, id: RequirementId) -> Result<Option<Requirement>> {
+        ReadStore::requirement(self, id).await
+    }
+    async fn requirement_coverage(&self, requirement: RequirementId) -> Result<Vec<CoverageRow>> {
+        ReadStore::requirement_coverage(self, requirement).await
+    }
+    async fn requirement_refinements(&self, id: RequirementId) -> Result<Vec<Requirement>> {
+        ReadStore::requirement_refinements(self, id).await
+    }
+    async fn owner_documents(&self, project: ProjectId) -> Result<Vec<OwnerDocument>> {
+        ReadStore::owner_documents(self, project).await
     }
     async fn repos(&self, project: ProjectId) -> Result<Vec<Repo>> {
         WriteStore::repos(self, project).await
@@ -1493,6 +1584,16 @@ impl WorkerStore for MemStore {
     }
     async fn create_skill(&self, new: NewSkill) -> Result<(Skill, SkillVersion)> {
         WriteStore::create_skill(self, new).await
+    }
+    async fn read_reach(
+        &self,
+        home: ProjectId,
+        workspace: Option<WorkspaceId>,
+    ) -> Result<ReadReach> {
+        MemStore::read_reach(self, home, workspace).await
+    }
+    async fn item_text_matches(&self, projects: &[ProjectId], needle: &str) -> Result<Vec<ItemId>> {
+        MemStore::item_text_matches(self, projects, needle).await
     }
 }
 

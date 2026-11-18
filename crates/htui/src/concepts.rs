@@ -24,8 +24,9 @@
 //! [`IndexJob`] runs [`index_job`] in `htui worker` and in the TUI while it is online. Every beat
 //! (the run lease's refresh) it resolves the Qdrant URL, takes or renews the lease of every
 //! collection, and reconciles each one it holds at start and then every [`sync_interval`].
-//! Between reconciles (MOD-159 M2) it indexes, every [`INCREMENTAL_CYCLE`], only the rows written
-//! since its last pass of that collection, pulled back by [`overlap_window`].
+//! Between reconciles (MOD-159 M2) it indexes, every [`INCREMENTAL_CYCLE`], only the rows and
+//! notes written since its last pass of that collection, pulled back by [`overlap_window`], and
+//! the item runs' transcript events past each step's last read one (MOD-112 M3).
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -34,8 +35,8 @@ use std::time::Duration;
 use anyhow::{Context as _, bail};
 use chrono::{DateTime, TimeDelta, Utc};
 use htui_core::model::{
-    BoxId, IndexChanges, IndexCursor, IndexedCollection, IndexerLease, LeaseTake, LeaseTurn,
-    ProjectId, RequirementState, Resolution, Scope,
+    BoxId, EventKind, IndexChanges, IndexCursor, IndexedCollection, IndexerLease, LeaseTake,
+    LeaseTurn, ProjectId, RequirementState, Resolution, Scope, StepId,
 };
 use htui_core::store::{
     IndexChangesStore, IndexerLeaseStore, MemStore, ReadStore, StoreError, take_or_request_pass,
@@ -48,8 +49,9 @@ use htui_store::pg::{CONNECT_TIMEOUT, PoolSize};
 use htui_store::qdrant_settings::QdrantSettings;
 use htui_store::secret::QdrantEnv;
 use htui_store::vector::{
-    self, EMBEDDER_MISMATCH, ExistingCollection, Hit, LEGACY_COLLECTION, PointType, QdrantStore,
-    SearchQuery, VectorStore, is_embedder_mismatch, is_qdrant_refused, is_query_embed_failure,
+    self, EMBEDDER_MISMATCH, ExistingCollection, Hit, HitAbout, LEGACY_COLLECTION, PointType,
+    QdrantStore, SearchQuery, VectorStore, is_embedder_mismatch, is_qdrant_refused,
+    is_query_embed_failure,
 };
 use htui_store::vector_sync::{DeleteGuard, Indexer, SyncReport, workspace_search_scope};
 use htui_store::{HeadlessError, Identity, PgStore, identity, secret};
@@ -405,7 +407,7 @@ pub async fn index_under_leases<S, I>(
     note: &mut impl FnMut(String),
 ) -> anyhow::Result<SyncReport>
 where
-    S: ReadStore + IndexerLeaseStore,
+    S: ReadStore + IndexChangesStore + IndexerLeaseStore,
     I: JobIndex,
 {
     let mut report = SyncReport::default();
@@ -637,7 +639,7 @@ impl JobIndex for QdrantIndex {
 }
 
 /// One collection the index job holds (MOD-159 M2 plan D8).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct Held {
     /// When its last full reconcile started (M1's value).
     reconciled: tokio::time::Instant,
@@ -646,12 +648,30 @@ struct Held {
     /// Where its last completed pass began, on the store's clock: `None` until a full reconcile
     /// of its workspace completes (not abandoned, no error), and always for the global collection.
     cursor: Option<IndexCursor>,
+    /// The projects `cursor` covers (MOD-112 M3 R1): the scope of the reconcile that set it, less
+    /// each project a later pass found gone. A scope project outside it makes the next due pass a
+    /// full reconcile, since the cursor holds none of its steps' heads.
+    covered: Vec<ProjectId>,
+}
+
+impl Held {
+    /// Whether `scope` has a project the cursor does not cover (MOD-112 M3 R1): `false` without a
+    /// cursor, which reconciles at the interval anyway.
+    fn gained(&self, scope: Option<&Scope>) -> bool {
+        self.cursor.is_some()
+            && scope.is_some_and(|scope| {
+                scope
+                    .project_ids
+                    .iter()
+                    .any(|id| !self.covered.contains(id))
+            })
+    }
 }
 
 impl Held {
     /// When its next incremental pass is due, from now: `None` without a cursor.
     fn incremental_in(&self) -> Option<Duration> {
-        self.cursor?;
+        self.cursor.as_ref()?;
         Some(INCREMENTAL_CYCLE.saturating_sub(self.passed.elapsed()))
     }
 }
@@ -713,12 +733,21 @@ impl JobState {
 /// reconciles every lease the job holds is renewed each refresh. A key that cannot be read lets
 /// every lease the job holds go, so a box with a key takes the indexing over, and the job takes
 /// no lease, and reads no key, until [`sync_interval`] has passed since.
+/// A reconcile indexes the scope's items, requirements, documents and notes, then its item runs'
+/// transcripts (MOD-112 M3); before it begins the store's clock and every item-run step's head
+/// are read, the cursor it sets once completed.
 /// Between reconciles (MOD-159 M2 D9), a workspace collection whose last reconcile completed is
-/// passed over every [`INCREMENTAL_CYCLE`]: the rows its scope's projects had written since its
-/// cursor less [`overlap_window`] are rebuilt with [`Indexer::sync_changes`] under the lease,
-/// opened with the key the last reconcile read; a pass that finds nothing opens nothing. Its
-/// cursor is the store's clock read before the pass's read, kept in this process only, so a
-/// restart, a lost lease or a changed URL (which drops every cursor) reconciles in full first.
+/// passed over every [`INCREMENTAL_CYCLE`]: the rows and notes its scope's projects had written
+/// since its cursor less [`overlap_window`], and the transcript events of each item-run step past
+/// its cursor's head (MOD-112 M3 D11), are indexed with [`Indexer::sync_changes`] under the lease,
+/// opened with the key the last reconcile read; a pass that finds nothing to index (nothing, or
+/// only tool calls) opens nothing and still moves the cursor. Its cursor is the store's clock
+/// read before the pass's read and each step's head, kept in this process only, so a restart, a
+/// lost lease or a changed URL (which drops every cursor) reconciles in full first. A scope that
+/// gained a project since the reconcile that set the cursor makes the next due pass a full
+/// reconcile too (MOD-112 M3 R1), so the new project's items are indexed and its steps' heads
+/// read at once, not its whole transcripts by an incremental pass; a scope that only lost projects
+/// stays incremental (the next reconcile removes their points).
 /// The global collection has nothing to sync yet: it is opened (created), and its holder drops the
 /// legacy collection once per process (D10). Failures are log lines; the next beat or interval is
 /// the retry.
@@ -834,10 +863,23 @@ where
         // during it re-stamps the cleared column and is claimed at the next beat.
         let requested = scope.is_some() && claim_pass(source, &collection, owner).await;
         let now = tokio::time::Instant::now();
-        let last = state.held.get(&collection).copied();
-        if let Some(held) = last.filter(|held| !requested && held.reconciled.elapsed() < every) {
+        let last = state.held.get(&collection).cloned();
+        // MOD-112 M3 R1: a project that joined the scope since the last reconcile has no step in
+        // the cursor, so an incremental pass would embed its whole transcripts and none of its
+        // items; its next due pass is a full reconcile instead (one per cycle until one
+        // completes). A scope that only lost projects stays incremental.
+        let gained = last.as_ref().is_some_and(|held| {
+            held.gained(scope.as_ref()) && held.passed.elapsed() >= INCREMENTAL_CYCLE
+        });
+        if gained {
+            tracing::info!(%collection, "concepts index scope gained a project; reconciling");
+        }
+        if let Some(held) = last
+            .as_ref()
+            .filter(|held| !requested && !gained && held.reconciled.elapsed() < every)
+        {
             // MOD-159 M2 D9: between reconciles, the rows written since the last pass.
-            let (Some(cursor), Some(scope)) = (held.cursor, scope.as_ref()) else {
+            let (Some(cursor), Some(scope)) = (held.cursor.clone(), scope.as_ref()) else {
                 continue;
             };
             if held.passed.elapsed() < INCREMENTAL_CYCLE {
@@ -845,17 +887,21 @@ where
             }
             if let Some(held) = state.held.get_mut(&collection) {
                 held.passed = now;
+                // A project gone from the scope is no longer covered: rejoining reconciles.
+                held.covered.retain(|id| scope.project_ids.contains(id));
             }
-            let pass = match changes_since(source, scope, cursor, overlap).await {
+            let pass = match changes_since(source, scope, &cursor, overlap).await {
                 Ok(pass) => pass,
                 Err(err) => {
                     pass_failed(state, collection, &err);
                     continue;
                 }
             };
-            if pass.changes.is_empty() {
-                // Nothing written: nothing opened, no key, no model, no Qdrant call.
-                pass_done(state, collection, pass.as_of);
+            if !pass.changes.has_work() {
+                // Nothing written, or only events outside the transcript (a step running tool
+                // calls, MOD-112 M3 D11): the cursor moves; nothing opened, no key, no model, no
+                // Qdrant call.
+                pass_done(state, collection, pass.next);
                 continue;
             }
             if state.keyed.is_none() {
@@ -875,12 +921,27 @@ where
             continue;
         }
         // MOD-159 M2 D9: the cursor a completed reconcile sets is the store's clock before it
-        // read anything, so a row written during the reconcile is the next pass's.
-        let as_of = if scope.is_some() {
-            match source.index_clock().await {
-                Ok(as_of) => Some(as_of),
+        // read anything, so a row written during the reconcile is the next pass's. MOD-112 M3
+        // D11: each item-run step's head is read after the clock, before the reconcile; an event
+        // appended between the two reads is read once more by the next pass, as a row in the
+        // overlap is.
+        let start = if let Some(scope) = scope.as_ref() {
+            let as_of = match source.index_clock().await {
+                Ok(as_of) => as_of,
                 Err(err) => {
                     tracing::warn!(%err, %collection, "concepts index clock unread; next beat");
+                    state.held.remove(&collection);
+                    continue;
+                }
+            };
+            match source.index_transcript_heads(&scope.project_ids).await {
+                Ok(heads) => Some(IndexCursor::with_heads(as_of, heads)),
+                Err(err) => {
+                    tracing::warn!(
+                        %err,
+                        %collection,
+                        "concepts index transcript heads unread; next beat"
+                    );
                     state.held.remove(&collection);
                     continue;
                 }
@@ -888,12 +949,14 @@ where
         } else {
             None
         };
+        let (cursor, covered) = last.map_or((None, Vec::new()), |held| (held.cursor, held.covered));
         state.held.insert(
             collection,
             Held {
                 reconciled: now,
                 passed: now,
-                cursor: last.and_then(|held| held.cursor),
+                cursor,
+                covered,
             },
         );
         if !key_read {
@@ -912,10 +975,14 @@ where
         // MOD-159 M1 R2: a reconcile may outlast the TTL (a first build), so every lease this
         // job holds, this collection's included, is renewed every refresh while it runs.
         let leases: Vec<IndexedCollection> = state.held.keys().copied().collect();
+        let reconciled_projects = scope.as_ref().map(|scope| scope.project_ids.clone());
         let work = reconcile(source, index, &resolved, collection, scope, holder, state);
         let (completed, lost) = while_renewing(source, &leases, holder, times.refresh, work).await;
-        if completed && let Some(as_of) = as_of {
-            pass_done(state, collection, as_of);
+        if completed && let Some(start) = start {
+            pass_done(state, collection, start);
+            if let Some(held) = state.held.get_mut(&collection) {
+                held.covered = reconciled_projects.unwrap_or_default();
+            }
         }
         for collection in lost {
             state.held.remove(&collection);
@@ -1041,9 +1108,11 @@ async fn while_renewing<L: IndexerLeaseStore, T>(
     }
 }
 
-/// [`index_beat`]'s work on one held, due collection. Answers whether a workspace's sync
-/// completed, not abandoned (MOD-159 M2 C43): only then does its cursor move. A failed open, a
-/// failed sync, an abandon and the global collection (nothing to sync) answer `false`.
+/// [`index_beat`]'s work on one held, due collection: a workspace's full sync, its items,
+/// requirements, documents and notes and then its item runs' transcripts (MOD-112 M3). Answers
+/// whether that sync completed, not abandoned (MOD-159 M2 C43): only then does its cursor move.
+/// A failed open, a failed sync, an abandon and the global collection (nothing to sync) answer
+/// `false`.
 async fn reconcile<S, I>(
     source: &S,
     index: &I,
@@ -1123,18 +1192,21 @@ where
 
 /// What one incremental pass reads before it writes (MOD-159 M2 plan D9).
 struct Pass {
-    /// The store's clock before the change read: the collection's next cursor.
-    as_of: DateTime<Utc>,
-    /// The rows written since the cursor, less the overlap.
+    /// The collection's cursor once the pass completes: `rows` at the store's clock before the
+    /// change read, each listed step at its head (MOD-112 M3 D11).
+    next: IndexCursor,
+    /// The rows written since the cursor, less the overlap, and the steps whose events moved
+    /// past it.
     changes: IndexChanges,
 }
 
-/// The rows of `scope` written since `cursor`, pulled back by `overlap` (MOD-159 M2 plan D5), and
-/// the store's clock read before them.
+/// The rows of `scope` written since `cursor`, pulled back by `overlap` (MOD-159 M2 plan D5),
+/// notes included, the item-run steps whose events moved past `cursor`'s heads (MOD-112 M3 D11),
+/// and the cursor a completed pass moves to: the store's clock read before them.
 async fn changes_since<S: IndexChangesStore>(
     source: &S,
     scope: &Scope,
-    cursor: IndexCursor,
+    cursor: &IndexCursor,
     overlap: Duration,
 ) -> Result<Pass, StoreError> {
     let as_of = source.index_clock().await?;
@@ -1143,15 +1215,22 @@ async fn changes_since<S: IndexChangesStore>(
         .rows
         .checked_sub_signed(back)
         .unwrap_or(DateTime::<Utc>::MIN_UTC);
-    let changes = source.index_changes(&scope.project_ids, since).await?;
-    Ok(Pass { as_of, changes })
+    let mut changes = source.index_changes(&scope.project_ids, since).await?;
+    changes.add_transcripts(
+        source
+            .index_transcripts(&scope.project_ids, &cursor.transcripts)
+            .await?,
+    );
+    let next = cursor.advanced(as_of, &changes);
+    Ok(Pass { next, changes })
 }
 
-/// [`index_beat`]'s incremental pass of one held collection with changes (MOD-159 M2 plan D9):
-/// opened with [`JobState::keyed`], then [`Indexer::sync_changes`] under the lease. Success moves
-/// the cursor to `pass.as_of`; an abandon forgets the collection, as a reconcile's does; a failed
-/// open or sync keeps the cursor, so the next cycle reads the same window again, and is a `warn`
-/// line once per collection, `debug` after, until a pass succeeds.
+/// [`index_beat`]'s incremental pass of one held collection with work (MOD-159 M2 plan D9): its
+/// changed rows and notes, and its steps' new transcript events (MOD-112 M3 D11), opened with
+/// [`JobState::keyed`], then [`Indexer::sync_changes`] under the lease. Success moves the cursor
+/// to `pass.next`; an abandon forgets the collection, as a reconcile's does; a failed open or sync
+/// keeps the whole cursor, so the next cycle reads the same window and the same steps again, and
+/// is a `warn` line once per collection, `debug` after, until a pass succeeds.
 async fn incremental<S, I>(
     source: &S,
     index: &I,
@@ -1192,7 +1271,7 @@ async fn incremental<S, I>(
         }
         Ok(report) => {
             tracing::debug!(?report, %collection, "concepts index pass done");
-            pass_done(state, collection, pass.as_of);
+            pass_done(state, collection, pass.next);
         }
         Err(err) => {
             index.forget(Some(&store));
@@ -1201,11 +1280,11 @@ async fn incremental<S, I>(
     }
 }
 
-/// A completed pass of `collection`, full or incremental, that began at `as_of`: its cursor
-/// moves there, and a failed pass logged before may be logged again.
-fn pass_done(state: &mut JobState, collection: IndexedCollection, as_of: DateTime<Utc>) {
+/// A completed pass of `collection`, full or incremental: its cursor moves to `cursor` (where the
+/// pass began, and the step heads it read), and a failed pass logged before may be logged again.
+fn pass_done(state: &mut JobState, collection: IndexedCollection, cursor: IndexCursor) {
     if let Some(held) = state.held.get_mut(&collection) {
-        held.cursor = Some(IndexCursor::at(as_of));
+        held.cursor = Some(cursor);
     }
     state.incremental_failed.remove(&collection);
 }
@@ -1746,16 +1825,56 @@ fn index_refusal(err: StoreError) -> IndexAnswer {
     }
 }
 
+/// Where `hit` matched, before a closed item's resolution or a withdrawn requirement's state:
+/// `item`, `<kind> document`, `requirement`, a note's author (`note (person)`, `note (agent)`) or
+/// a transcript event's kind and its step's phase (`agent text (implement)`, MOD-112 M3 D12). The
+/// CLI's [`format_hit`] and the overlay's row both word it here, so the two cannot drift; each
+/// strips control characters from it, since a phase and a document kind are stored text.
+#[must_use]
+pub fn place_word(hit: &Hit) -> String {
+    match (hit.point_type, &hit.about) {
+        (PointType::Item, _) => "item".to_owned(),
+        (PointType::Document, _) => hit.document.as_ref().map_or_else(
+            || "document".to_owned(),
+            |(_, kind)| format!("{kind} document"),
+        ),
+        (PointType::Requirement, _) => "requirement".to_owned(),
+        (PointType::Note, Some(HitAbout::Note { by_step, .. })) => {
+            format!("note ({})", note_author(*by_step))
+        }
+        (PointType::Transcript, Some(HitAbout::Transcript { kind, phase, .. })) => {
+            format!("{} ({phase})", event_word(*kind))
+        }
+        // A hit without its row, which no index writes: the bare type.
+        (PointType::Note | PointType::Transcript, _) => hit.point_type.as_str().to_owned(),
+    }
+}
+
+/// A note's author as the surfaces say it (MOD-112 M3 D12): `agent` when the note came through an
+/// agent step, else `person`. `--search-items --json` prints the same word in `by`.
+#[must_use]
+pub const fn note_author(by_step: Option<StepId>) -> &'static str {
+    if by_step.is_some() { "agent" } else { "person" }
+}
+
+/// A transcript event's kind as a place word (MOD-112 M3 D12). Only the four indexed kinds
+/// (`EventKind::is_transcript`) reach a hit; any other prints its stored name.
+const fn event_word(kind: EventKind) -> &'static str {
+    match kind {
+        EventKind::Prompt => "prompt",
+        EventKind::FollowUp => "follow-up",
+        EventKind::AssistantText => "agent text",
+        EventKind::Plan => "plan",
+        other => other.as_str(),
+    }
+}
+
 /// One result line: key, where it matched, score and snippet. Where it matched names a closed
 /// item's resolution and a withdrawn requirement (MOD-50 D227): `--decisions` lists `rejected`
 /// next to `done`, and a rejected decision must not read as an adopted one.
 #[must_use]
 pub fn format_hit(hit: &Hit) -> String {
-    let place = match (&hit.point_type, &hit.document) {
-        (PointType::Document, Some((_, kind))) => format!("{kind} document"),
-        (PointType::Requirement, _) => "requirement".to_owned(),
-        _ => "item".to_owned(),
-    };
+    let place = place_word(hit);
     let place = match (hit.resolution, hit.state) {
         (Some(resolution), _) => format!("{place} ({resolution})"),
         (None, Some(RequirementState::Withdrawn)) => format!("{place} (withdrawn)"),
@@ -1800,12 +1919,14 @@ mod tests {
         Hit {
             point_type,
             owner: Owner::Item(ItemId(Uuid::nil())),
+            project_id: ProjectId::default(),
             key: "ANA-11".into(),
             document: document.map(|kind| (DocumentId(Uuid::nil()), kind.to_owned())),
             resolution: None,
             state: None,
             score: 0.5,
             snippet: "a decision is a closed item".into(),
+            about: None,
         }
     }
 
@@ -1932,6 +2053,58 @@ mod tests {
             ..active
         };
         assert!(format_hit(&withdrawn).contains("requirement (withdrawn)"));
+    }
+
+    /// MOD-112 M3 D12: a note says who wrote it, a transcript event its kind and its step's phase;
+    /// neither has a resolution or a state, so no suffix follows.
+    #[test]
+    fn notes_and_transcripts_print_their_author_and_phase() {
+        use htui_core::model::{EventKind, EventRole, NoteId, RunId, StepId};
+        use htui_store::vector::HitAbout;
+
+        let note = |by_step: Option<StepId>| Hit {
+            point_type: PointType::Note,
+            owner: Owner::Note(NoteId(Uuid::nil())),
+            key: "FEAT-1".into(),
+            about: Some(HitAbout::Note {
+                item: ItemId(Uuid::nil()),
+                by_step,
+            }),
+            ..hit(PointType::Note, None)
+        };
+        let event = |kind: EventKind, phase: &str| Hit {
+            point_type: PointType::Transcript,
+            owner: Owner::Step(StepId(Uuid::nil())),
+            key: "FEAT-1".into(),
+            about: Some(HitAbout::Transcript {
+                item: ItemId(Uuid::nil()),
+                run: RunId(Uuid::nil()),
+                step: StepId(Uuid::nil()),
+                phase: phase.to_owned(),
+                seq: 3,
+                kind,
+                role: EventRole::Agent,
+            }),
+            ..hit(PointType::Transcript, None)
+        };
+        let cases = [
+            (note(None), "note (person)"),
+            (note(Some(StepId(Uuid::nil()))), "note (agent)"),
+            (
+                event(EventKind::AssistantText, "implement"),
+                "agent text (implement)",
+            ),
+            (event(EventKind::Prompt, "plan"), "prompt (plan)"),
+            (event(EventKind::FollowUp, "chat"), "follow-up (chat)"),
+            (event(EventKind::Plan, "review"), "plan (review)"),
+        ];
+        for (hit, place) in cases {
+            assert_eq!(place_word(&hit), place, "{hit:?}");
+            let line = format_hit(&hit);
+            assert!(line.starts_with("FEAT-1"), "{line}");
+            assert!(line.contains(&format!(" {place} ")), "{line}");
+            assert!(!line.contains(" item "), "{line}");
+        }
     }
 
     #[test]
@@ -2544,11 +2717,12 @@ mod tests {
         use htui_core::fixtures::ids;
         use htui_core::model::document::GOALS_KIND;
         use htui_core::model::{
-            DocumentId, IndexCursor, ItemId, NewItem, NewOwnerDocument, RequirementPatch,
-            TIMESTAMPTZ_DIGITS,
+            ChatRunSpec, DocumentId, EventKind, EventRole, IndexCursor, ItemId, NewItem, NewNote,
+            NewOwnerDocument, NoteId, RequirementPatch, SessionEvent, StepId, TIMESTAMPTZ_DIGITS,
+            WorkspaceProject,
         };
-        use htui_core::store::WriteStore as _;
-        use htui_store::vector::{ConceptPoint, IndexedPoint, MemVectorStore, Subject};
+        use htui_core::store::{StepFence, WriteStore as _};
+        use htui_store::vector::{ConceptPoint, IndexedPoint, MemVectorStore, Owner, Subject};
         use serde_json::json;
         use std::sync::Mutex;
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -2611,6 +2785,8 @@ mod tests {
             /// an incremental pass (MOD-159 M2) only a changed one, and no test changes agy.
             agy: AtomicUsize,
             fail: AtomicUsize,
+            /// The points written by upserts that succeeded (MOD-112 M3 D11).
+            upserted: AtomicUsize,
             takeover: Mutex<Option<Takeover>>,
             /// How long its next read of the htui project sleeps (a sync longer than the TTL).
             pause: Mutex<Option<Duration>>,
@@ -2642,6 +2818,7 @@ mod tests {
                         "qdrant: upsert: planted failure".into(),
                     ));
                 }
+                self.upserted.fetch_add(points.len(), Ordering::SeqCst);
                 self.inner.upsert(points).await
             }
 
@@ -3391,7 +3568,10 @@ mod tests {
 
         /// `collection`'s cursor in `state`.
         fn cursor_of(state: &JobState, collection: IndexedCollection) -> Option<IndexCursor> {
-            state.held.get(&collection).and_then(|held| held.cursor)
+            state
+                .held
+                .get(&collection)
+                .and_then(|held| held.cursor.clone())
         }
 
         /// One job over `read` and a fresh index, its first beat (every collection reconciled)
@@ -3630,6 +3810,259 @@ mod tests {
             assert_eq!(platform.full_syncs(), 1, "no full sync for it");
         }
 
+        /// The seqs of `step`'s points in `store`.
+        fn seqs_of(store: &Counting, step: StepId) -> Vec<i32> {
+            let mut seqs: Vec<i32> = store
+                .inner
+                .points()
+                .iter()
+                .filter(|p| p.subject.owner() == Owner::Step(step))
+                .filter_map(|p| p.subject.seq())
+                .collect();
+            seqs.sort_unstable();
+            seqs
+        }
+
+        /// An event of `kind` at `seq` of `step`, turn 0, stamped by `read`'s clock, appended.
+        async fn append_event(
+            read: &MemStore,
+            step: StepId,
+            seq: i32,
+            kind: EventKind,
+            text: &str,
+        ) {
+            let at = read
+                .index_clock()
+                .await
+                .expect("the memory store never fails");
+            let event = SessionEvent {
+                run_step_id: step,
+                seq,
+                turn: 0,
+                kind,
+                role: EventRole::Agent,
+                tool_call_id: (kind == EventKind::ToolResult).then(|| "call-1".to_owned()),
+                payload: json!({ "text": text }),
+                raw: None,
+                at,
+            };
+            let written = read
+                .append_events(StepFence::Unleased, &[event])
+                .await
+                .expect("the memory store never fails");
+            assert_eq!(written, 1);
+        }
+
+        /// `collection`'s transcript cursor at `step`.
+        fn head_of(state: &JobState, collection: IndexedCollection, step: StepId) -> Option<i32> {
+            cursor_of(state, collection).and_then(|cursor| cursor.transcripts.get(&step).copied())
+        }
+
+        /// MOD-112 M3 D11: a completed reconcile sets each item-run step's cursor at the head
+        /// read before it began, so the next pass reads none of the events it indexed.
+        #[tokio::test(start_paused = true)]
+        async fn the_reconcile_starts_each_steps_transcript_cursor_at_its_head() {
+            let read = indexable().await;
+            let (settings, index, owner, mut state) = reconciled(&read).await;
+            let cursor = cursor_of(&state, PLATFORM).expect("reconciled");
+            assert_eq!(cursor.transcripts[&ids::STEP_PLAN], 7);
+            assert_eq!(
+                cursor.transcripts,
+                BTreeMap::from([(ids::STEP_PLAN, 7)]),
+                "STEP_PLAN is the demo's one step with events"
+            );
+            assert!(
+                !seqs_of(&index.store(PLATFORM), ids::STEP_PLAN).is_empty(),
+                "the reconcile indexed its transcript"
+            );
+            let opened = index.opened();
+            tokio::time::advance(INCREMENTAL_CYCLE).await;
+            index_beat(&read, &settings, &index, owner, &mut state).await;
+            assert_eq!(index.opened(), opened, "the next pass reads nothing again");
+        }
+
+        /// MOD-112 M3 D11: a note added after the reconcile is indexed by the next incremental
+        /// pass, with no second full sync.
+        #[tokio::test(start_paused = true)]
+        async fn a_note_added_after_the_reconcile_is_indexed_within_one_cycle() {
+            let read = indexable().await;
+            let (settings, index, owner, mut state) = reconciled(&read).await;
+            let platform = index.store(PLATFORM);
+            tokio::time::advance(Duration::from_secs(1)).await;
+            let created_at = read
+                .index_clock()
+                .await
+                .expect("the memory store never fails");
+            let note = read
+                .add_note(NewNote {
+                    id: NoteId::new(),
+                    item_id: ids::HTUI_FEAT_1,
+                    body: "A note about the incremental cycle.".into(),
+                    created_by: ids::USER,
+                    box_id: Some(ids::BOX),
+                    via_step_id: None,
+                    created_at,
+                })
+                .await
+                .expect("the memory store never fails");
+            tokio::time::advance(INCREMENTAL_CYCLE - Duration::from_secs(1)).await;
+            index_beat(&read, &settings, &index, owner, &mut state).await;
+            assert!(
+                platform
+                    .inner
+                    .points()
+                    .iter()
+                    .any(|p| matches!(p.subject, Subject::Note { id, .. } if id == note.id)),
+                "indexed within one cycle"
+            );
+            assert_eq!(platform.full_syncs(), 1, "no second full sync");
+        }
+
+        /// MOD-112 M3 D11: an event appended to an item run's step after the reconcile is
+        /// indexed by the next pass, and the cycle after, with nothing new, writes nothing.
+        #[tokio::test(start_paused = true)]
+        async fn a_transcript_event_appended_after_the_reconcile_is_indexed_within_one_cycle_and_once()
+         {
+            let read = indexable().await;
+            let (settings, index, owner, mut state) = reconciled(&read).await;
+            let platform = index.store(PLATFORM);
+            assert!(!seqs_of(&platform, ids::STEP_PLAN).contains(&8));
+            append_event(
+                &read,
+                ids::STEP_PLAN,
+                8,
+                EventKind::AssistantText,
+                "New agent text about the transcript cursor.",
+            )
+            .await;
+            tokio::time::advance(INCREMENTAL_CYCLE).await;
+            index_beat(&read, &settings, &index, owner, &mut state).await;
+            assert!(
+                seqs_of(&platform, ids::STEP_PLAN).contains(&8),
+                "indexed within one cycle: {:?}",
+                seqs_of(&platform, ids::STEP_PLAN)
+            );
+            assert_eq!(head_of(&state, PLATFORM, ids::STEP_PLAN), Some(8));
+            assert_eq!(platform.full_syncs(), 1, "no second full sync");
+            let (upserted, opened) = (platform.upserted.load(Ordering::SeqCst), index.opened());
+            tokio::time::advance(INCREMENTAL_CYCLE).await;
+            index_beat(&read, &settings, &index, owner, &mut state).await;
+            assert_eq!(
+                platform.upserted.load(Ordering::SeqCst),
+                upserted,
+                "indexed once"
+            );
+            assert_eq!(index.opened(), opened, "nothing new, nothing opened");
+        }
+
+        /// MOD-112 M3 D11: a step that only ran tool calls since the last pass moves its cursor
+        /// and opens no Qdrant.
+        #[tokio::test(start_paused = true)]
+        async fn tool_events_alone_move_the_cursor_and_open_nothing() {
+            let read = indexable().await;
+            let (settings, index, owner, mut state) = reconciled(&read).await;
+            let opened = index.opened();
+            let rows = cursor_of(&state, PLATFORM).expect("reconciled").rows;
+            append_event(
+                &read,
+                ids::STEP_PLAN,
+                8,
+                EventKind::ToolResult,
+                "tool output",
+            )
+            .await;
+            tokio::time::advance(INCREMENTAL_CYCLE).await;
+            index_beat(&read, &settings, &index, owner, &mut state).await;
+            assert_eq!(index.opened(), opened, "nothing opened");
+            assert_eq!(head_of(&state, PLATFORM, ids::STEP_PLAN), Some(8));
+            assert!(
+                cursor_of(&state, PLATFORM).expect("held").rows > rows,
+                "the rows source moved too"
+            );
+            assert!(!seqs_of(&index.store(PLATFORM), ids::STEP_PLAN).contains(&8));
+        }
+
+        /// MOD-112 M3 D11: a failed pass keeps the whole cursor, transcripts included, so the
+        /// next cycle reads the same steps again and indexes the event.
+        #[tokio::test(start_paused = true)]
+        async fn a_failed_incremental_pass_keeps_the_transcript_cursor() {
+            let read = indexable().await;
+            let (settings, index, owner, mut state) = reconciled(&read).await;
+            let platform = index.store(PLATFORM);
+            let cursor = cursor_of(&state, PLATFORM).expect("reconciled");
+            append_event(
+                &read,
+                ids::STEP_PLAN,
+                8,
+                EventKind::AssistantText,
+                "Agent text written before a failure.",
+            )
+            .await;
+            platform.fail.store(1, Ordering::SeqCst);
+            tokio::time::advance(INCREMENTAL_CYCLE).await;
+            index_beat(&read, &settings, &index, owner, &mut state).await;
+            assert!(
+                !seqs_of(&platform, ids::STEP_PLAN).contains(&8),
+                "the upsert failed"
+            );
+            assert_eq!(
+                cursor_of(&state, PLATFORM),
+                Some(cursor),
+                "the cursor is kept"
+            );
+            tokio::time::advance(INCREMENTAL_CYCLE).await;
+            index_beat(&read, &settings, &index, owner, &mut state).await;
+            assert!(seqs_of(&platform, ids::STEP_PLAN).contains(&8), "retried");
+            assert_eq!(head_of(&state, PLATFORM, ids::STEP_PLAN), Some(8));
+            assert_eq!(platform.full_syncs(), 1, "no full sync for it");
+        }
+
+        /// MOD-112 M3 D11: a free chat's step is never in a cursor and its events are never
+        /// indexed, by the reconcile or by a pass.
+        #[tokio::test(start_paused = true)]
+        async fn a_free_chats_events_are_never_indexed_by_the_job() {
+            let read = indexable().await;
+            let chat = ChatRunSpec::mint(
+                ids::PROJECT_HTUI,
+                ids::BOX,
+                ids::USER,
+                Some(ids::AGENT_CLAUDE),
+                Some("sonnet".to_owned()),
+            );
+            read.start_chat_run(&chat)
+                .await
+                .expect("the memory store never fails");
+            append_event(
+                &read,
+                chat.step_id,
+                0,
+                EventKind::AssistantText,
+                "a chat before",
+            )
+            .await;
+            let (settings, index, owner, mut state) = reconciled(&read).await;
+            assert_eq!(head_of(&state, PLATFORM, chat.step_id), None);
+            let opened = index.opened();
+            append_event(
+                &read,
+                chat.step_id,
+                1,
+                EventKind::AssistantText,
+                "a chat after",
+            )
+            .await;
+            tokio::time::advance(INCREMENTAL_CYCLE).await;
+            index_beat(&read, &settings, &index, owner, &mut state).await;
+            assert_eq!(index.opened(), opened, "nothing to index");
+            assert_eq!(head_of(&state, PLATFORM, chat.step_id), None);
+            for collection in every_collection() {
+                assert!(
+                    seqs_of(&index.store(collection), chat.step_id).is_empty(),
+                    "{collection}"
+                );
+            }
+        }
+
         /// MOD-159 M2 D1: the cursor is the process's; a job that takes a collection over
         /// reconciles it in full first.
         #[tokio::test(start_paused = true)]
@@ -3674,6 +4107,81 @@ mod tests {
             assert_eq!(elsewhere, every_collection());
             assert_eq!(index.store(PLATFORM).full_syncs(), 2, "reconciled in full");
             assert_eq!(state.held(), every_collection());
+        }
+
+        /// MOD-112 M3 R1 (M1): a project that joins a workspace between beats makes its next due
+        /// pass a full reconcile, so its items are indexed at once and its steps' transcripts are
+        /// read by the reconcile, never filled from seq 0 by an incremental pass.
+        #[tokio::test(start_paused = true)]
+        async fn a_project_joining_the_workspace_reconciles_it_at_the_next_pass() {
+            let read = indexable().await;
+            read.remove_workspace_project(ids::WORKSPACE_PLATFORM, ids::PROJECT_HTUI)
+                .await
+                .expect("the memory store never fails");
+            let (settings, index, owner, mut state) = reconciled(&read).await;
+            let platform = index.store(PLATFORM);
+            assert!(
+                !has_item(&platform, ids::HTUI_FEAT_1),
+                "htui is not Platform's yet"
+            );
+            assert_eq!(head_of(&state, PLATFORM, ids::STEP_PLAN), None);
+            read.upsert_workspace_project(&WorkspaceProject {
+                workspace_id: ids::WORKSPACE_PLATFORM,
+                project_id: ids::PROJECT_HTUI,
+                position: 0,
+            })
+            .await
+            .expect("the memory store never fails");
+            tokio::time::advance(INCREMENTAL_CYCLE).await;
+            index_beat(&read, &settings, &index, owner, &mut state).await;
+            assert_eq!(platform.full_syncs(), 2, "the join reconciled in full");
+            assert!(
+                has_item(&platform, ids::HTUI_FEAT_1),
+                "the new project's items"
+            );
+            assert!(
+                !seqs_of(&platform, ids::STEP_PLAN).is_empty(),
+                "and its transcripts"
+            );
+            assert_eq!(
+                head_of(&state, PLATFORM, ids::STEP_PLAN),
+                Some(7),
+                "the reconcile set the new step's cursor at its head"
+            );
+            let upserted = platform.upserted.load(Ordering::SeqCst);
+            tokio::time::advance(INCREMENTAL_CYCLE).await;
+            index_beat(&read, &settings, &index, owner, &mut state).await;
+            assert_eq!(platform.full_syncs(), 2, "covered now: incremental again");
+            assert_eq!(
+                platform.upserted.load(Ordering::SeqCst),
+                upserted,
+                "no transcript fill after the reconcile"
+            );
+        }
+
+        /// MOD-112 M3 R1 (M1): a scope that only lost a project stays incremental; the project
+        /// rejoining later reconciles again, since passes made without it did not cover it.
+        #[tokio::test(start_paused = true)]
+        async fn a_project_leaving_stays_incremental_and_rejoining_reconciles() {
+            let read = indexable().await;
+            let (settings, index, owner, mut state) = reconciled(&read).await;
+            let platform = index.store(PLATFORM);
+            read.remove_workspace_project(ids::WORKSPACE_PLATFORM, ids::PROJECT_HTUI)
+                .await
+                .expect("the memory store never fails");
+            tokio::time::advance(INCREMENTAL_CYCLE).await;
+            index_beat(&read, &settings, &index, owner, &mut state).await;
+            assert_eq!(platform.full_syncs(), 1, "a loss alone stays incremental");
+            read.upsert_workspace_project(&WorkspaceProject {
+                workspace_id: ids::WORKSPACE_PLATFORM,
+                project_id: ids::PROJECT_HTUI,
+                position: 0,
+            })
+            .await
+            .expect("the memory store never fails");
+            tokio::time::advance(INCREMENTAL_CYCLE).await;
+            index_beat(&read, &settings, &index, owner, &mut state).await;
+            assert_eq!(platform.full_syncs(), 2, "the rejoin reconciled in full");
         }
 
         /// MOD-159 M2 D9: the job wakes for a pass between lease beats, so with the default 40 s

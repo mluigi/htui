@@ -25,6 +25,10 @@
 //! Milestone 5: Notes and Docs write through their own compose areas. An `$EDITOR` outcome goes to
 //! the item form when one is open, else to the active sub-tab.
 //!
+//! MOD-112 M5 D12: a draft reveal (the waiting list's `Enter` on a `draft` row) reads the draft's
+//! form and opens the new-item form prefilled in its target project; a save accepts the draft, the
+//! reject key rejects it, and either re-reads the waiting list.
+//!
 //! Keys resolve through the focused pane's stack (MOD-67 M5): a project header folds on `Enter`
 //! first, then the active sub-tab takes its own acts, then the tab answers `list.*`, the sub-tab
 //! cycling, `backlog.*` and `common.edit`, including the replay miss (D6).
@@ -43,7 +47,7 @@ mod writes;
 use std::cell::Cell;
 
 use htui_core::model::{
-    ItemId, ItemKindId, ItemSummary, ProjectId, ProjectRef, RunId, Scope, StepId,
+    DraftId, ItemId, ItemKindId, ItemSummary, ProjectId, ProjectRef, RunId, Scope, StepId,
 };
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
@@ -183,6 +187,7 @@ pub struct BacklogTab {
     item_form: Option<ItemForm>,
     /// Blueprint E8: the `ItemForm` read `N`/`e` is waiting on; a reply opens a form only when it
     /// answers this.
+    /// MOD-112 M5 D12: or the `DraftForm` read a draft reveal is waiting on.
     opening: Option<Opening>,
     /// MOD-12 D9: the toggle the pending `QueueState` read decides. That read's answer takes
     /// it, so one intent is at most one write (review NIT-intent).
@@ -198,14 +203,20 @@ pub struct BacklogTab {
 
 /// What `N` or `e` asked for, so only the answer to it opens a form (blueprint E8): a tab's
 /// staleness entry survives a scope change, so a late reply could otherwise open on the old one.
+/// MOD-112 M5 D12: or which draft a draft reveal asked for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Opening {
-    /// The project the read went out for.
-    project: ProjectId,
-    /// The edited item; `None` for `N`.
-    item: Option<ItemId>,
-    /// `N`'s kind hint: the selected item's kind (§9 decision 4).
-    kind: Option<ItemKindId>,
+enum Opening {
+    /// `N`'s or `e`'s `ItemForm` read.
+    Item {
+        /// The project the read went out for.
+        project: ProjectId,
+        /// The edited item; `None` for `N`.
+        item: Option<ItemId>,
+        /// `N`'s kind hint: the selected item's kind (§9 decision 4).
+        kind: Option<ItemKindId>,
+    },
+    /// A draft reveal's `DraftForm` read (MOD-112 M5 D12).
+    Draft(DraftId),
 }
 
 impl Default for BacklogTab {
@@ -495,6 +506,17 @@ impl Tab for BacklogTab {
         Some(self.detail.key_stack())
     }
 
+    /// Review R1 L4a: `backlog.item.reject_draft` acts on the item form only while it is open on
+    /// a draft (and no filter form sits over it), so the `?` box lists it there alone.
+    fn offers(&self, act: Act) -> bool {
+        act == Act::DraftReject
+            && self.form.is_none()
+            && self
+                .item_form
+                .as_ref()
+                .is_some_and(|form| form.draft().is_some())
+    }
+
     /// The active pane's stack, whatever form is open (MOD-115 review): what the about panel
     /// labels the tab's actions through.
     fn browse_stack(&self) -> Stack<'static> {
@@ -560,6 +582,15 @@ impl Tab for BacklogTab {
                 return self.on_item_written(*item, outcome, ctx);
             }
             StoreReply::ItemDiverged(divergence) => return self.on_item_diverged(divergence),
+            // MOD-112 M5 D12: a draft's form opens and its reject lands like the form's writes.
+            StoreReply::DraftForm {
+                draft,
+                context,
+                target,
+            } => {
+                return self.on_draft_form(draft, context, target, ctx);
+            }
+            StoreReply::DraftRejected { draft } => return self.on_draft_rejected(*draft, ctx),
             StoreReply::Failed { request, message } if item_writes::is_item_request(request) => {
                 return self.on_item_failed(request, message, ctx);
             }
@@ -808,6 +839,16 @@ impl Tab for BacklogTab {
                 step,
             } => (*item, key, Some((*run, *step))),
             RevealTarget::Requirement { .. } => return false,
+            // MOD-112 M5 D12: a draft is no row; it opens the item form, refused as any reveal
+            // is while a field holds typed text.
+            RevealTarget::Draft { draft, .. } => {
+                if self.form.is_some() || self.item_form.is_some() || self.detail.captures_input() {
+                    ctx.emit(Action::Error(CLOSE_THE_FIELD_FIRST.to_owned()));
+                } else {
+                    self.open_draft(draft.id, ctx);
+                }
+                return true;
+            }
         };
         // A half-typed note or reject reason would be lost by the move (`go` resets the sub-tabs),
         // and so would a half-edited filter or a half-typed item.

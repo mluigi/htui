@@ -14,6 +14,7 @@ pub mod freshness;
 pub mod model;
 pub mod prompt;
 pub mod qdrant;
+pub mod reads;
 pub mod root_path;
 pub mod scrub;
 pub mod secret;

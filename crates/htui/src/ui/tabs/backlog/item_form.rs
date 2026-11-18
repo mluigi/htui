@@ -25,13 +25,18 @@
 //! - **The new form's project picker re-reads that project's catalogue** (blueprint E7): kinds,
 //!   graphs and repos are per project. Keys are swallowed until the reply re-targets the form.
 //!
+//! - **A draft opens as a prefilled new-item form** (MOD-112 M5 D12): [`ItemForm::open_draft`]
+//!   fills kind, title and body from a pending draft in its target project. Ctrl+S accepts it
+//!   (`AcceptDraft`, checked and answered as a mint), `backlog.item.reject_draft` (Ctrl+R)
+//!   rejects it, and `Esc` leaves it pending.
+//!
 //! Redaction (blueprint E10): the form's `Debug` prints lengths, never the body or the paths.
 
 use crossterm::event::KeyEvent;
 use htui_core::model::item_spec::{self, NOTHING_TO_SAVE};
 use htui_core::model::{
-    EditReason, ItemId, ItemKindId, ItemSpec, ProjectId, ProjectRef, SpecChanges, SpecError,
-    StepGraphId,
+    Draft, DraftRef, EditReason, ItemId, ItemKindId, ItemSpec, ProjectId, ProjectRef, SpecChanges,
+    SpecError, StepGraphId,
 };
 use ratatui::Frame;
 use ratatui::layout::Rect;
@@ -78,6 +83,15 @@ pub const HINT_AREA: HintSpec = &[
     Hint::One(Act::FormExternalEditor, "$EDITOR"),
     Hint::One(Act::FormSave, "save"),
     Hint::Text("Esc cancel"),
+];
+
+/// The shell's hint row on a draft's form (MOD-112 M5 D12), on every field: the save accepts,
+/// `backlog.item.reject_draft` rejects, `Esc` leaves the draft pending (`Ctrl+s accept · Ctrl+r
+/// reject · Esc later` under the defaults; an unbound key drops out).
+pub const HINT_DRAFT: HintSpec = &[
+    Hint::One(Act::FormSave, "accept"),
+    Hint::One(Act::DraftReject, "reject"),
+    Hint::Text("Esc later"),
 ];
 
 /// The refusal of a save in a project without item kinds: an item needs one.
@@ -130,10 +144,13 @@ const ORDER: [Field; 8] = [
 pub enum Busy {
     /// The project picker moved to this project; its catalogue is being read (E7).
     Reloading(ProjectId),
-    /// A `MintItem` is in flight.
+    /// A `MintItem` is in flight, or a draft's `AcceptDraft` (MOD-112 M5 D12), which answers
+    /// as a mint.
     Minting,
     /// An `EditItem` is in flight.
     Editing,
+    /// A draft's `RejectDraft` is in flight (MOD-112 M5 D12).
+    Rejecting,
 }
 
 /// What one key did to the form, for the tab to act on.
@@ -195,6 +212,9 @@ pub struct ItemForm {
     /// The field handed to `$EDITOR` (milestone 4 D3) until its outcome comes back. A field, never
     /// text, so `Debug` may print it.
     external: Option<Field>,
+    /// MOD-112 M5 D12: the pending draft this new-item form is open on; a save accepts it and
+    /// `backlog.item.reject_draft` rejects it. Kept across a project reload.
+    draft: Option<DraftRef>,
 }
 
 /// The widgets' texts right after open.
@@ -246,6 +266,7 @@ impl core::fmt::Debug for ItemForm {
                 &self.resolving.as_ref().map(Divergence::head_version),
             )
             .field("external", &self.external)
+            .field("draft", &self.draft)
             .finish_non_exhaustive()
     }
 }
@@ -322,6 +343,47 @@ impl ItemForm {
             .or_else(|| context.kinds.first().map(|first| first.id));
         let texts = Texts::blank();
         Self::build(context, projects.to_vec(), kind, None, &texts, &texts)
+    }
+
+    /// MOD-112 M5 D12: the new-item form on a pending `draft`, whose target catalogue `context`
+    /// is. The picker holds `projects` (scope order) with the target first, named `target` (its
+    /// slug, review R1 L4b), when they lack it, the target selected; kind = the draft's when the
+    /// catalogue holds it, else the first; title and body the draft's; priority `0`, tags, paths
+    /// and graph blank (a person's to set). Focus Title.
+    #[must_use]
+    pub fn open_draft(
+        context: ItemFormContext,
+        projects: &[ProjectRef],
+        draft: &Draft,
+        target: &str,
+    ) -> Self {
+        let kind = draft
+            .kind_id
+            .filter(|proposed| context.kinds.iter().any(|known| known.id == *proposed))
+            .or_else(|| context.kinds.first().map(|first| first.id));
+        let texts = Texts {
+            title: draft.title.clone(),
+            body: draft.body.clone(),
+            ..Texts::blank()
+        };
+        let mut picker = Vec::with_capacity(projects.len() + 1);
+        if !projects
+            .iter()
+            .any(|known| known.project_id == context.project)
+        {
+            // Outside the scope's projects (a draft for a project the scope lost): the picker
+            // still names it, by the slug the read answered, and offers the scope's after it.
+            picker.push(ProjectRef {
+                project_id: context.project,
+                slug: target.to_owned(),
+                name: String::new(),
+                position: -1,
+            });
+        }
+        picker.extend_from_slice(projects);
+        let mut form = Self::build(context, picker, kind, None, &texts, &texts);
+        form.draft = Some(draft.reference());
+        form
     }
 
     /// `e`: every widget from the item's stored spec, through `tags_text`/`paths_text`, focus
@@ -420,6 +482,7 @@ impl ItemForm {
             reason: EditReason::Edited,
             resolving: None,
             external: None,
+            draft: None,
         }
     }
 
@@ -436,6 +499,12 @@ impl ItemForm {
     #[must_use]
     pub const fn busy(&self) -> Option<Busy> {
         self.busy
+    }
+
+    /// The draft the form is open on (MOD-112 M5 D12); `None` on a plain new or edit form.
+    #[must_use]
+    pub const fn draft(&self) -> Option<DraftRef> {
+        self.draft
     }
 
     /// The edited item's id; `None` on a new form.
@@ -624,9 +693,12 @@ impl ItemForm {
         let chord = pressed;
         let acts = keys.actions(stack, chord);
         if self.busy.is_some() {
-            let swallowed = acts
-                .iter()
-                .any(|act| matches!(act, Act::FormSave | Act::FormExternalEditor));
+            let swallowed = acts.iter().any(|act| {
+                matches!(
+                    act,
+                    Act::FormSave | Act::FormExternalEditor | Act::DraftReject
+                )
+            });
             return if !swallowed && stack.passes(chord) {
                 ItemFormOutcome::Pass
             } else {
@@ -674,6 +746,17 @@ impl ItemForm {
                 Act::FormSave => return self.save(),
                 // Milestone 4 D1: Body or Paths hand out; any other field swallows it.
                 Act::FormExternalEditor => return self.hand_off(),
+                // MOD-112 M5 D12: a draft's form rejects it; any other form declines the act.
+                Act::DraftReject => match self.draft {
+                    Some(draft) => {
+                        self.busy = Some(Busy::Rejecting);
+                        self.notice = None;
+                        return ItemFormOutcome::Save(StoreRequest::RejectDraft {
+                            draft: draft.id,
+                        });
+                    }
+                    None => continue,
+                },
                 Act::FormNextField => self.move_focus(true),
                 Act::FormPrevField => self.move_focus(false),
                 _ => continue,
@@ -841,13 +924,17 @@ impl ItemForm {
         match &self.context.item {
             None => {
                 let spec = item_spec::check_spec(&spec, &ctx).map_err(|err| err.to_string())?;
-                Ok((
-                    StoreRequest::MintItem {
-                        project: self.context.project,
+                let project = self.context.project;
+                // MOD-112 M5 D12: a draft's form accepts it as the form now holds it.
+                let request = match self.draft {
+                    Some(draft) => StoreRequest::AcceptDraft {
+                        draft: draft.id,
+                        project,
                         spec,
                     },
-                    Busy::Minting,
-                ))
+                    None => StoreRequest::MintItem { project, spec },
+                };
+                Ok((request, Busy::Minting))
             }
             Some(item) => {
                 let changes = SpecChanges::between(&ItemSpec::of(item), &spec);
@@ -1030,7 +1117,8 @@ impl ItemForm {
 
 impl ItemForm {
     /// The focused field's keys for the shell's hint row (MOD-67 M5 D9, M6 T2), through
-    /// [`views::ITEM_FORM`]: the pickers', the one-line fields' or the text areas'.
+    /// [`views::ITEM_FORM`]: the pickers', the one-line fields' or the text areas'. On a draft's
+    /// form (MOD-112 M5 D12) [`HINT_DRAFT`] on every field: what the person decides.
     #[must_use]
     pub fn key_hint(&self, keys: &Keys) -> String {
         let spec = match self.focus {
@@ -1038,17 +1126,24 @@ impl ItemForm {
             Field::Title | Field::Priority | Field::Tags => HINT_TEXT,
             Field::Paths | Field::Body => HINT_AREA,
         };
+        let spec = if self.draft.is_some() {
+            HINT_DRAFT
+        } else {
+            spec
+        };
         keys.hint(views::ITEM_FORM, spec)
     }
 }
 
 /// The item form's pane title (MOD-115 M4 D-9): `Edit ANA-1 (v1)` for an edit, `New item ·
-/// {slug}` for a new item. The Backlog draws the pane it titles, in the detail's place.
+/// {slug}` for a new item, `Draft draft:7 · {slug}` on a draft (MOD-112 M5 D12). The Backlog
+/// draws the pane it titles, in the detail's place.
 #[must_use]
 pub fn title(form: &ItemForm) -> String {
-    match &form.context.item {
-        Some(item) => format!("Edit {} (v{})", item.key, item.version),
-        None => format!("New item \u{b7} {}", form.slug(form.context.project)),
+    match (&form.context.item, form.draft) {
+        (Some(item), _) => format!("Edit {} (v{})", item.key, item.version),
+        (None, Some(draft)) => format!("Draft {draft} \u{b7} {}", form.slug(form.context.project)),
+        (None, None) => format!("New item \u{b7} {}", form.slug(form.context.project)),
     }
 }
 
@@ -1933,7 +2028,7 @@ mod tests {
     fn the_hints_fit_the_detail_pane() {
         let (width, height) = DEFAULT_SIZE;
         let room = panes(chrome(Rect::new(0, 0, width, height)).body)[1].width - 2;
-        for spec in [HINT_TEXT, HINT_PICK, HINT_AREA] {
+        for spec in [HINT_TEXT, HINT_PICK, HINT_AREA, HINT_DRAFT] {
             let hint = rendered(spec);
             let hint = hint.as_str();
             assert!(
@@ -2242,7 +2337,7 @@ mod tests {
             form.key_hint(&keys),
             "F4 $EDITOR \u{b7} F2 save \u{b7} Esc cancel"
         );
-        for spec in [HINT_TEXT, HINT_PICK, HINT_AREA] {
+        for spec in [HINT_TEXT, HINT_PICK, HINT_AREA, HINT_DRAFT] {
             for hint in spec {
                 if let Hint::Text(text) = hint {
                     assert!(text.starts_with("Esc "), "{text:?} names a key");

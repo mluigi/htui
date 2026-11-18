@@ -2,7 +2,7 @@
 //! edit of the seven `version`-covered spec columns (ANA-9 §4.2). The [`crate::requirements`]
 //! shape: one module, one [`serve`], one or-arm in [`crate::store_worker`].
 //!
-//! **Offline is refused here, and that is the gate** (D2). All three requests take
+//! **Offline is refused here, and that is the gate** (D2). All six requests take
 //! [`Backend::writer`] before they read anything, and answer `Unreachable(DATABASE_UNREACHABLE)`
 //! without one, the form's read included, so an offline box never opens a form. The Backlog has no
 //! `writable` flag of its own; no view can get past a refusal the worker gives.
@@ -27,6 +27,12 @@
 //! §10.1): a COMMIT whose answer was lost comes back as `Failed`, and a retry would mint a second
 //! item. [`mint_refused`] tells the tab which `Failed`s were given before the insert.
 //!
+//! **A draft is accepted as a mint** (MOD-112 M5 D12): `DraftForm` opens the same form on a
+//! pending draft's target catalogue, `AcceptDraft` is checked as `MintItem` and answers the same
+//! [`StoreReply::ItemWritten`], and its `Failed` is hedged the same way through
+//! [`accept_refused`], which also knows a decided or unknown draft. `RejectDraft` answers
+//! [`StoreReply::DraftRejected`].
+//!
 //! Redaction (A9, blueprint E6): `body` and `touched_paths` travel in
 //! [`ItemSpec`](htui_core::model::ItemSpec) and [`SpecChanges`](htui_core::model::SpecChanges),
 //! whose hand-written `Debug` prints their lengths only. No request carries a `NewItem` or an
@@ -38,17 +44,28 @@
 
 use htui_core::model::item_spec::{self, NOTHING_TO_SAVE, SpecContext};
 use htui_core::model::{
-    Item, ItemId, ItemKind, ItemRevision, ProjectId, Repo, SpecError, StepGraph,
+    AcceptDraft, Draft, DraftId, DraftStatus, Item, ItemId, ItemKind, ItemRevision, ProjectId,
+    Repo, SpecError, StepGraph,
 };
-use htui_core::store::{ReadStore as _, Result, StoreError, UpdateOutcome, WriteStore as _};
+use htui_core::store::{
+    DraftStore as _, ReadStore as _, Result, StoreError, UpdateOutcome, WriteStore as _,
+    draft_decided,
+};
 use htui_store::{Backend, DATABASE_UNREACHABLE, Writer};
 
 use crate::catalogue::WorkspaceNames;
 use crate::store_worker::{StoreReply, StoreRequest};
 
-/// The three requests, in [`StoreRequest::name`] order. One list, so a name changed in one place
+/// The six requests, in [`StoreRequest::name`] order. One list, so a name changed in one place
 /// and not the other fails `request_names_match_the_name_arms`.
-pub const REQUEST_NAMES: [&str; 3] = ["item_form", "mint_item", "edit_item"];
+pub const REQUEST_NAMES: [&str; 6] = [
+    "item_form",
+    "mint_item",
+    "edit_item",
+    "draft_form",
+    "accept_draft",
+    "reject_draft",
+];
 
 /// The read that opens the form; its `Failed` opens nothing.
 pub const FORM_NAME: &str = REQUEST_NAMES[0];
@@ -59,7 +76,18 @@ pub const MINT_NAME: &str = REQUEST_NAMES[1];
 /// The edit.
 pub const EDIT_NAME: &str = REQUEST_NAMES[2];
 
-/// Whether `name` is one of this module's three requests.
+/// MOD-112 M5 D12: the read that opens the form on a draft; its `Failed` opens nothing.
+pub const DRAFT_FORM_NAME: &str = REQUEST_NAMES[3];
+
+/// MOD-112 M5 D12: the accept, a mint: its `Failed` is hedged unless [`accept_refused`] says it
+/// is a refusal.
+pub const ACCEPT_NAME: &str = REQUEST_NAMES[4];
+
+/// MOD-112 M5 D12: the reject.
+pub const REJECT_NAME: &str = REQUEST_NAMES[5];
+
+/// Whether `name` is one of this module's six requests: the item form's three and the draft
+/// form's three (MOD-112 M5 D12), so all their failures reach the Backlog's form.
 #[must_use]
 pub fn is_item_request(name: &str) -> bool {
     REQUEST_NAMES.contains(&name)
@@ -225,16 +253,32 @@ pub fn mint_refused(message: &str) -> bool {
     message == offline().to_string() || message.starts_with(&constraint)
 }
 
+/// MOD-112 M5 D12: whether `message`, an accept's `Failed` as the worker renders it, is a refusal
+/// given before anything was written: every [`mint_refused`] refusal (a spec refusal, offline, a
+/// store `Constraint` such as a decided draft), and an unknown draft, which the store's pending
+/// check reports before it mints. Anything else may follow a COMMIT whose answer was lost, and
+/// the item may have landed.
+#[must_use]
+pub fn accept_refused(message: &str) -> bool {
+    mint_refused(message) || message.starts_with(&format!("{DRAFT_ENTITY} `"))
+}
+
+/// The entity an unknown draft's `NotFound` names, as both stores do.
+const DRAFT_ENTITY: &str = "item_draft";
+
 /// Serves one item request, off the UI task.
 ///
 /// `ItemForm` answers [`StoreReply::ItemForm`]; an applied mint or edit answers
 /// [`StoreReply::ItemWritten`]; an edit that missed its version answers
-/// [`StoreReply::ItemDiverged`] and wrote nothing.
+/// [`StoreReply::ItemDiverged`] and wrote nothing. MOD-112 M5 D12: `DraftForm` answers
+/// [`StoreReply::DraftForm`], an applied accept [`StoreReply::ItemWritten`] as a mint, and a
+/// reject [`StoreReply::DraftRejected`].
 ///
 /// # Errors
-/// Offline: `Unreachable(DATABASE_UNREACHABLE)` for all three, before anything is read (D2).
-/// `Constraint` for a spec refusal (`SpecError` through `Display`), `NOTHING_TO_SAVE`, or a
-/// cross-project edit read. `NotFound` for an unknown item. `Backend` for a non-item request.
+/// Offline: `Unreachable(DATABASE_UNREACHABLE)` for all six, before anything is read (D2).
+/// `Constraint` for a spec refusal (`SpecError` through `Display`), `NOTHING_TO_SAVE`, a
+/// cross-project edit read, or a decided draft. `NotFound` for an unknown item or draft.
+/// `Backend` for a non-item request.
 pub async fn serve(backend: &Backend, request: &StoreRequest) -> Result<StoreReply> {
     match request {
         StoreRequest::ItemForm { project, item } => {
@@ -310,6 +354,54 @@ pub async fn serve(backend: &Backend, request: &StoreRequest) -> Result<StoreRep
                 }
             }
         }
+        StoreRequest::DraftForm { draft } => {
+            let writer = write_access(backend)?;
+            let draft = pending(&writer, *draft).await?;
+            let mut context = catalogue(&writer, draft.project_id).await?;
+            named(&writer, &mut context).await;
+            // Review R1 L4b: the form names the target even outside the TUI's scope.
+            let target = writer
+                .project(draft.project_id)
+                .await?
+                .map_or_else(|| "?".to_owned(), |project| project.slug);
+            Ok(StoreReply::DraftForm {
+                draft: Box::new(draft),
+                context: Box::new(context),
+                target,
+            })
+        }
+        StoreRequest::AcceptDraft {
+            draft,
+            project,
+            spec,
+        } => {
+            let writer = write_access(backend)?;
+            let context = catalogue(&writer, *project).await?;
+            let spec = item_spec::check_spec(spec, &context.spec_context()).map_err(refused)?;
+            let me = backend.this_user().await?;
+            let box_id = backend.box_info().await?.map(|row| row.box_id);
+            // The store checks the draft is pending under its row lock, in the same write.
+            let accepted = writer
+                .accept_draft(AcceptDraft {
+                    draft: *draft,
+                    item: spec.into_new_item(ItemId::new(), *project, me, box_id),
+                })
+                .await?;
+            Ok(StoreReply::ItemWritten {
+                item: accepted.item.id,
+                outcome: ItemWrite::Minted {
+                    key: accepted.item.key,
+                },
+            })
+        }
+        StoreRequest::RejectDraft { draft } => {
+            let writer = write_access(backend)?;
+            let me = backend.this_user().await?;
+            let rejected = writer.reject_draft(*draft, me, None).await?;
+            Ok(StoreReply::DraftRejected {
+                draft: rejected.reference(),
+            })
+        }
         other => Err(StoreError::Backend(format!(
             "not an item request: {}",
             other.name()
@@ -338,6 +430,25 @@ async fn existing(writer: &Writer, id: ItemId) -> Result<Item> {
         entity: "item",
         id: id.to_string(),
     })
+}
+
+/// MOD-112 M5 D12: the draft, pending; `NotFound { entity: "item_draft" }` for an unknown one,
+/// the store's [`draft_decided`] refusal for an accepted or rejected one.
+async fn pending(writer: &Writer, id: DraftId) -> Result<Draft> {
+    let draft = writer
+        .draft(id)
+        .await?
+        .ok_or_else(|| StoreError::NotFound {
+            entity: DRAFT_ENTITY,
+            id: id.to_string(),
+        })?;
+    if draft.status != DraftStatus::Pending {
+        return Err(StoreError::Constraint(draft_decided(
+            draft.reference(),
+            draft.status,
+        )));
+    }
+    Ok(draft)
 }
 
 /// One project's catalogue, with no item: kinds, the non-override graphs it may use (A3, MOD-138
@@ -390,18 +501,23 @@ async fn item_graph(
 #[cfg(test)]
 mod tests {
     use super::{
-        EDIT_NAME, FORM_NAME, ItemDivergence, ItemFormContext, ItemWrite, MINT_NAME, REQUEST_NAMES,
-        is_item_request, item_not_in_project, mint_refused, serve,
+        ACCEPT_NAME, DRAFT_FORM_NAME, EDIT_NAME, FORM_NAME, ItemDivergence, ItemFormContext,
+        ItemWrite, MINT_NAME, REJECT_NAME, REQUEST_NAMES, accept_refused, is_item_request,
+        item_not_in_project, mint_refused, serve,
     };
     use crate::catalogue::{WorkspaceName, WorkspaceNames};
     use crate::store_worker::{self, StoreReply, StoreRequest};
     use htui_core::fixtures::ids;
     use htui_core::model::item_spec::NOTHING_TO_SAVE;
     use htui_core::model::{
-        EditReason, GraphScope, Item, ItemId, ItemPatch, ItemRevision, ItemSpec, NewRepo,
-        NewStepGraph, ProjectId, RepoId, SpecChanges, StepGraph, StepGraphId, WorkspaceProject,
+        Draft, DraftId, DraftStatus, EditReason, GraphScope, Item, ItemId, ItemPatch, ItemRevision,
+        ItemSpec, LinkEdge, LinkKind, NewDraft, NewRepo, NewStepGraph, ProjectId, RepoId,
+        SpecChanges, StepGraph, StepGraphId, WorkspaceProject,
     };
-    use htui_core::store::{MemStore, ReadStore as _, StoreError, UpdateOutcome, WriteStore as _};
+    use htui_core::store::{
+        DraftStore as _, MemStore, ReadStore as _, StepFence, StoreError, UpdateOutcome,
+        WriteStore as _, draft_decided,
+    };
     use htui_store::{Backend, CacheStore, DATABASE_UNREACHABLE};
 
     /// The demo store and a backend over it; clones share state.
@@ -503,6 +619,43 @@ mod tests {
         }
     }
 
+    /// MOD-112 M5 D12: the accept of `draft` as `spec` in `project`.
+    fn accept(draft: DraftId, project: ProjectId, spec: ItemSpec) -> StoreRequest {
+        StoreRequest::AcceptDraft {
+            draft,
+            project,
+            spec,
+        }
+    }
+
+    /// A pending draft of `htui` `FEAT` titled `title`, proposed by the fixture's `plan` step
+    /// of `RUN_1` (`htui` `FEAT-1`).
+    async fn proposed(store: &MemStore, title: &str) -> Draft {
+        store
+            .propose_draft(
+                StepFence::Unleased,
+                NewDraft {
+                    id: DraftId::new(),
+                    project_id: ids::PROJECT_HTUI,
+                    kind_id: ids::KIND_HTUI_FEAT,
+                    title: title.to_owned(),
+                    body: format!("why {title}"),
+                    step: ids::STEP_PLAN,
+                },
+            )
+            .await
+            .expect("the draft is proposed")
+    }
+
+    /// The draft as the store holds it now.
+    async fn draft_row(store: &MemStore, id: DraftId) -> Draft {
+        store
+            .draft(id)
+            .await
+            .expect("read")
+            .expect("the draft exists")
+    }
+
     fn retitle(title: &str) -> SpecChanges {
         SpecChanges {
             title: Some(title.to_owned()),
@@ -519,10 +672,27 @@ mod tests {
             },
             mint(spec("New")),
             edit(1, retitle("New")),
+            StoreRequest::DraftForm {
+                draft: DraftId::new(),
+            },
+            accept(DraftId::new(), ids::PROJECT_HTUI, spec("New")),
+            StoreRequest::RejectDraft {
+                draft: DraftId::new(),
+            },
         ];
         let names: Vec<&str> = samples.iter().map(StoreRequest::name).collect();
         assert_eq!(names, REQUEST_NAMES);
-        assert_eq!([FORM_NAME, MINT_NAME, EDIT_NAME], REQUEST_NAMES);
+        assert_eq!(
+            [
+                FORM_NAME,
+                MINT_NAME,
+                EDIT_NAME,
+                DRAFT_FORM_NAME,
+                ACCEPT_NAME,
+                REJECT_NAME
+            ],
+            REQUEST_NAMES
+        );
         for name in REQUEST_NAMES {
             assert!(is_item_request(name), "{name}");
         }
@@ -1130,6 +1300,13 @@ mod tests {
             },
             mint(spec("New")),
             edit(1, retitle("New")),
+            StoreRequest::DraftForm {
+                draft: DraftId::new(),
+            },
+            accept(DraftId::new(), ids::PROJECT_HTUI, spec("New")),
+            StoreRequest::RejectDraft {
+                draft: DraftId::new(),
+            },
         ];
         for request in &requests {
             assert_eq!(
@@ -1279,6 +1456,319 @@ mod tests {
             },
         ] {
             assert!(!mint_refused(&failure.to_string()), "{failure}");
+        }
+    }
+
+    /// MOD-112 M5 D12: the three draft requests are item requests, served by [`serve`] through
+    /// the worker's or-arm, and their failures reach the Backlog's form.
+    #[tokio::test]
+    async fn the_draft_requests_are_item_requests() {
+        for name in [DRAFT_FORM_NAME, ACCEPT_NAME, REJECT_NAME] {
+            assert!(is_item_request(name), "{name}");
+        }
+        assert_eq!(
+            [DRAFT_FORM_NAME, ACCEPT_NAME, REJECT_NAME],
+            ["draft_form", "accept_draft", "reject_draft"]
+        );
+        assert!(!is_item_request("drafts") && !is_item_request("item_create"));
+
+        let (store, backend) = demo();
+        let draft = proposed(&store, "Through the worker").await;
+        let reply =
+            store_worker::serve(&backend, &StoreRequest::DraftForm { draft: draft.id }).await;
+        assert!(
+            matches!(reply, StoreReply::DraftForm { .. }),
+            "the worker routes the draft form to item_writes: {reply:?}"
+        );
+        let reply =
+            store_worker::serve(&backend, &StoreRequest::RejectDraft { draft: draft.id }).await;
+        assert!(
+            matches!(reply, StoreReply::DraftRejected { draft: r } if r == draft.reference()),
+            "the worker routes the reject to item_writes: {reply:?}"
+        );
+    }
+
+    /// D12: the draft as proposed and its target project's catalogue, named as the item form's.
+    #[tokio::test]
+    async fn draft_form_answers_the_draft_and_its_target_catalogue() {
+        let (store, backend) = demo();
+        with_repos(&store).await;
+        let draft = proposed(&store, "Open me").await;
+
+        let answer = serve(&backend, &StoreRequest::DraftForm { draft: draft.id })
+            .await
+            .expect("the draft form reads");
+
+        let StoreReply::DraftForm {
+            draft: answered,
+            context,
+            target,
+        } = answer
+        else {
+            panic!("a draft form answers DraftForm, not {answer:?}")
+        };
+        assert_eq!(*answered, draft);
+        assert_eq!(target, "htui", "review R1 L4b: the target's slug");
+        assert_eq!(answered.status, DraftStatus::Pending);
+        assert_eq!(*context, form(&backend, draft.project_id, None).await);
+        assert_eq!(context.project, ids::PROJECT_HTUI);
+        assert_eq!(context.item, None);
+        assert_eq!(context.repos.len(), 2);
+        assert!(
+            context
+                .kinds
+                .iter()
+                .any(|kind| kind.id == ids::KIND_HTUI_FEAT)
+        );
+    }
+
+    /// D12: an accepted or rejected draft opens no form, an unknown one is not found, and
+    /// offline refuses before anything is read.
+    #[tokio::test]
+    async fn draft_form_refuses_a_decided_draft_and_offline() {
+        let (store, backend) = demo();
+        let draft = proposed(&store, "Decided").await;
+        store
+            .reject_draft(draft.id, ids::USER, None)
+            .await
+            .expect("the draft is rejected");
+
+        assert_eq!(
+            serve(&backend, &StoreRequest::DraftForm { draft: draft.id })
+                .await
+                .err(),
+            Some(StoreError::Constraint(draft_decided(
+                draft.reference(),
+                DraftStatus::Rejected
+            )))
+        );
+        let unknown = DraftId::new();
+        assert_eq!(
+            serve(&backend, &StoreRequest::DraftForm { draft: unknown })
+                .await
+                .err(),
+            Some(StoreError::NotFound {
+                entity: "item_draft",
+                id: unknown.to_string(),
+            })
+        );
+
+        let root = tempfile::tempdir().expect("temp root");
+        let cache = CacheStore::open(root.path(), "item-writes-draft-offline", 1)
+            .await
+            .expect("open a throwaway mirror");
+        let offline = Backend::Offline { cache, since: None };
+        assert_eq!(
+            serve(&offline, &StoreRequest::DraftForm { draft: draft.id })
+                .await
+                .err(),
+            Some(StoreError::Unreachable(DATABASE_UNREACHABLE.to_owned()))
+        );
+    }
+
+    /// D12: the accept mints the person's spec in the project the form chose (not the draft's
+    /// target), answers as a mint does, marks the draft accepted with the item, and links the
+    /// new item to the proposing one.
+    #[tokio::test]
+    async fn accept_draft_mints_in_the_chosen_project_and_marks_it() {
+        let (store, backend) = demo();
+        let draft = proposed(&store, "Proposed").await;
+        let before = store.item_count();
+        let edited = ItemSpec {
+            kind_id: ids::KIND_AGY_FIX,
+            ..spec("  As edited  ")
+        };
+
+        let answer = serve(&backend, &accept(draft.id, ids::PROJECT_AGY, edited))
+            .await
+            .expect("the accept applies");
+
+        let StoreReply::ItemWritten { item, outcome } = answer else {
+            panic!("an accept answers ItemWritten, not {answer:?}")
+        };
+        let minted = row(&store, item).await;
+        assert_eq!(
+            outcome,
+            ItemWrite::Minted {
+                key: minted.key.clone()
+            }
+        );
+        assert!(minted.key.starts_with("FIX-"), "{}", minted.key);
+        assert_eq!(minted.project_id, ids::PROJECT_AGY);
+        assert_eq!(minted.kind_id, ids::KIND_AGY_FIX);
+        assert_eq!(minted.title, "As edited");
+        assert_eq!(minted.created_by, ids::USER);
+        assert_eq!(minted.version, 1);
+        assert_eq!(store.item_count(), before + 1);
+
+        let marked = draft_row(&store, draft.id).await;
+        assert_eq!(marked.status, DraftStatus::Accepted);
+        assert_eq!(marked.item_id, Some(item));
+        assert_eq!(marked.decided_by, Some(ids::USER));
+
+        let graph = store.links(item, 1).await.expect("links");
+        assert!(
+            graph.edges.contains(&LinkEdge {
+                from_item_id: item,
+                to_item_id: ids::HTUI_FEAT_1,
+                kind: LinkKind::Origin,
+            }),
+            "new --origin--> the proposing item: {:?}",
+            graph.edges
+        );
+    }
+
+    /// D12: the spec is checked against the chosen project's catalogue before the accept, with
+    /// the mint's sentence; the draft stays pending and nothing is minted. A decided draft's
+    /// refusal is the store's.
+    #[tokio::test]
+    async fn accept_draft_checks_the_spec_first() {
+        let (store, backend) = demo();
+        let draft = proposed(&store, "Proposed").await;
+        let before = store.item_count();
+
+        let mint_says = serve(&backend, &mint(spec("  ")))
+            .await
+            .expect_err("a blank mint is refused");
+        let refusal = serve(&backend, &accept(draft.id, ids::PROJECT_HTUI, spec("  ")))
+            .await
+            .expect_err("a blank accept is refused");
+        assert!(matches!(refusal, StoreError::Constraint(_)), "{refusal:?}");
+        assert_eq!(refusal, mint_says);
+        assert_eq!(store.item_count(), before);
+        assert_eq!(
+            draft_row(&store, draft.id).await.status,
+            DraftStatus::Pending
+        );
+
+        // A kind of another project is the validator's refusal too.
+        let elsewhere = serve(
+            &backend,
+            &accept(
+                draft.id,
+                ids::PROJECT_HTUI,
+                ItemSpec {
+                    kind_id: ids::KIND_AGY_FIX,
+                    ..spec("Wrong kind")
+                },
+            ),
+        )
+        .await
+        .expect_err("a kind of another project is refused");
+        assert!(
+            matches!(elsewhere, StoreError::Constraint(_)),
+            "{elsewhere:?}"
+        );
+        assert_eq!(store.item_count(), before);
+
+        store
+            .reject_draft(draft.id, ids::USER, None)
+            .await
+            .expect("the draft is rejected");
+        assert_eq!(
+            serve(&backend, &accept(draft.id, ids::PROJECT_HTUI, spec("Late")))
+                .await
+                .err(),
+            Some(StoreError::Constraint(draft_decided(
+                draft.reference(),
+                DraftStatus::Rejected
+            )))
+        );
+        assert_eq!(store.item_count(), before);
+    }
+
+    /// D12: a reject is this user's, with no reason, and answers the draft's reference.
+    #[tokio::test]
+    async fn reject_draft_answers_the_reference() {
+        let (store, backend) = demo();
+        let draft = proposed(&store, "Not wanted").await;
+
+        let answer = serve(&backend, &StoreRequest::RejectDraft { draft: draft.id })
+            .await
+            .expect("the reject applies");
+
+        assert!(
+            matches!(answer, StoreReply::DraftRejected { draft: r } if r == draft.reference()),
+            "{answer:?}"
+        );
+        let marked = draft_row(&store, draft.id).await;
+        assert_eq!(marked.status, DraftStatus::Rejected);
+        assert_eq!(marked.decided_by, Some(ids::USER));
+        assert_eq!(marked.reason, None);
+        assert_eq!(
+            serve(&backend, &StoreRequest::RejectDraft { draft: draft.id })
+                .await
+                .err(),
+            Some(StoreError::Constraint(draft_decided(
+                draft.reference(),
+                DraftStatus::Rejected
+            )))
+        );
+    }
+
+    /// D12, as §10.1 for a mint: an accept refused before its write (a spec refusal, a decided
+    /// or unknown draft, offline) is told from a failure that may follow a lost COMMIT.
+    #[tokio::test]
+    async fn accept_refused_tells_a_refusal_from_a_store_failure() {
+        let (store, backend) = demo();
+        let decided = proposed(&store, "Decided").await;
+        store
+            .reject_draft(decided.id, ids::USER, None)
+            .await
+            .expect("the draft is rejected");
+        let pending = proposed(&store, "Pending").await;
+        let root = tempfile::tempdir().expect("temp root");
+        let cache = CacheStore::open(root.path(), "item-writes-accept-refused", 1)
+            .await
+            .expect("open a throwaway mirror");
+        let offline = Backend::Offline { cache, since: None };
+        let refusals = [
+            (
+                "a spec refusal",
+                &backend,
+                accept(pending.id, ids::PROJECT_HTUI, spec("  ")),
+            ),
+            (
+                "a decided draft",
+                &backend,
+                accept(decided.id, ids::PROJECT_HTUI, spec("New")),
+            ),
+            (
+                "an unknown draft",
+                &backend,
+                accept(DraftId::new(), ids::PROJECT_HTUI, spec("New")),
+            ),
+            (
+                "offline",
+                &offline,
+                accept(pending.id, ids::PROJECT_HTUI, spec("New")),
+            ),
+        ];
+        for (why, backend, request) in refusals {
+            let StoreReply::Failed {
+                request: name,
+                message,
+            } = store_worker::serve(backend, &request).await
+            else {
+                panic!("{why}: the accept is refused")
+            };
+            assert_eq!(name, ACCEPT_NAME, "{why}");
+            assert!(accept_refused(&message), "{why}: {message}");
+        }
+        assert_eq!(
+            draft_row(&store, pending.id).await.status,
+            DraftStatus::Pending
+        );
+
+        for failure in [
+            StoreError::Backend("connection reset by peer".to_owned()),
+            StoreError::Unreachable("connection reset".to_owned()),
+            StoreError::NotFound {
+                entity: "item",
+                id: "x".to_owned(),
+            },
+        ] {
+            assert!(!accept_refused(&failure.to_string()), "{failure}");
         }
     }
 }

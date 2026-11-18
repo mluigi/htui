@@ -11212,6 +11212,8 @@ where
             run_id: run.id,
             step_id: step.id,
             project_id: run.project_id,
+            // MOD-112 M1 D1: the reach the read tools resolve per call.
+            workspace_id: run.workspace_id,
             item_id: run.item_id,
             box_id: self.parts.box_id,
             user: self.parts.user,
@@ -28307,7 +28309,24 @@ mod tests {
             let host = Arc::new(FakeToolHost::default());
             let harness = hosted(&host);
             harness.free_feat_3().await;
-            let (run, _) = started(&harness, ids::HTUI_FEAT_3).await;
+            // MOD-112 M1 D1: a run queued from a workspace, so the scope's copy is observable.
+            let run = match harness
+                .dispatch(Command::StartRun {
+                    item: ids::HTUI_FEAT_3,
+                    mode: RunMode::Manual,
+                    repo_scope: None,
+                    workspace: Some(ids::WORKSPACE_PLATFORM),
+                    on: None,
+                })
+                .await
+            {
+                Ok(CommandOutcome::Started { run, .. }) => run,
+                other => panic!("`StartRun` answers `Started`: {other:?}"),
+            };
+            assert_eq!(
+                harness.orch.run(run).await.workspace_id,
+                Some(ids::WORKSPACE_PLATFORM)
+            );
             let step = step_at(&harness.orch, run, 0, 0).await;
             let spec = harness
                 .orch
@@ -28333,6 +28352,7 @@ mod tests {
                     run_id: run,
                     step_id: step.id,
                     project_id: project.id,
+                    workspace_id: Some(ids::WORKSPACE_PLATFORM),
                     item_id: Some(ids::HTUI_FEAT_3),
                     box_id: harness.orch.box_id(),
                     user: harness.orch.user(),
