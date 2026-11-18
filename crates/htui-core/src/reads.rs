@@ -23,6 +23,10 @@ use crate::prompt::render::{one_line_title, stub_line};
 use crate::scrub::{Scrubber, Unmasked};
 use crate::store::{StoreError, WorkerStore};
 
+pub mod document;
+pub mod requirement;
+pub mod transcript;
+
 /// `item_query`'s page size when the caller names none.
 pub const ITEM_QUERY_LIMIT_DEFAULT: u8 = 20;
 /// `item_query`'s largest page size.
@@ -298,6 +302,8 @@ pub struct RunView {
 /// One step of a [`RunView`].
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct StepView {
+    /// `run_step.id`: what `transcript_read` names a step by (MOD-112 M2 D10).
+    pub id: StepId,
     /// `run_step.phase_name`.
     pub phase: String,
     /// `run_step.attempt`.
@@ -345,6 +351,22 @@ fn out_of_scope(key: &str) -> ReadRefusal {
 /// The refusal of a cursor this read did not hand out.
 fn unknown_cursor() -> ReadRefusal {
     ReadRefusal::Invalid("unknown cursor".to_owned())
+}
+
+/// The offset a `q:<offset>` cursor names: `None` is the first page (MOD-112 M2 D3).
+///
+/// # Errors
+///
+/// [`ReadRefusal::Invalid`] (`unknown cursor`) for anything but `q:` and ASCII digits.
+fn offset_cursor(cursor: Option<&str>) -> Result<usize, ReadRefusal> {
+    match cursor {
+        None => Ok(0),
+        Some(cursor) => cursor
+            .strip_prefix("q:")
+            .filter(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+            .and_then(|digits| digits.parse::<usize>().ok())
+            .ok_or_else(unknown_cursor),
+    }
 }
 
 /// `text` cut to at most `max` bytes on a char boundary, and whether it was cut.
@@ -400,14 +422,7 @@ pub async fn item_query<S: WorkerStore>(
             "limit is 1 to {ITEM_QUERY_LIMIT_MAX}"
         )));
     }
-    let offset = match query.cursor.as_deref() {
-        None => 0,
-        Some(cursor) => cursor
-            .strip_prefix("q:")
-            .filter(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
-            .and_then(|digits| digits.parse::<usize>().ok())
-            .ok_or_else(unknown_cursor)?,
-    };
+    let offset = offset_cursor(query.cursor.as_deref())?;
     let projects = match query.project.as_deref() {
         None => reach.project_ids(),
         Some(slug) => match reach.projects.iter().find(|known| known.slug == slug) {
@@ -646,6 +661,7 @@ async fn runs_page<S: WorkerStore>(
                 })
                 .collect();
             steps.push(StepView {
+                id: step.id,
                 phase: step.phase_name.clone(),
                 attempt: step.attempt,
                 fanout: step.fanout_index,
@@ -1215,6 +1231,35 @@ mod tests {
             })
         );
         assert_eq!(documents[1]["author"], json!({"by": "person"}));
+    }
+
+    #[tokio::test]
+    async fn item_read_names_each_step_by_id() {
+        let store = MemStore::demo();
+        let reach = reach(&store, ids::PROJECT_HTUI, None).await;
+        let feat = whole(
+            item_read(&store, &reach, ids::HTUI_FEAT_1, None)
+                .await
+                .expect("htui FEAT-1"),
+        );
+        let json = serde_json::to_value(&feat).expect("json");
+        let plan_steps: Vec<&Value> = json["runs"]
+            .as_array()
+            .expect("runs")
+            .iter()
+            .flat_map(|run| run["steps"].as_array().expect("steps"))
+            .filter(|step| step["phase"] == "plan")
+            .collect();
+        assert_eq!(
+            plan_steps.len(),
+            1,
+            "FEAT-1's one plan step: {plan_steps:?}"
+        );
+        assert_eq!(
+            plan_steps[0]["id"],
+            serde_json::to_value(ids::STEP_PLAN).expect("a step id"),
+            "the step's id is what transcript_read names it by"
+        );
     }
 
     #[tokio::test]
