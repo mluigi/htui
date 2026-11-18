@@ -128,21 +128,58 @@ pub enum LeaseTurn {
     Held(IndexerLease),
 }
 
-/// Where a collection's last completed pass began (MOD-159 M2 plan D2): the store-clock instant
-/// read before that pass read the changes, kept in process. One field per change source; a later
-/// source (MOD-112's transcripts) adds its own beside `rows`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Where a collection's last completed pass began (MOD-159 M2 plan D2), kept in process: one
+/// field per change source. `rows` is the store-clock instant read before that pass read the
+/// changes; `transcripts` is, per step, the last event `seq` a pass read.
+///
+/// MOD-112 M3 D11 replaces MOD-159's reserved single pair (`Option<(StepId, i64)>`) with a
+/// per-step map: step ids are random, so no one `(step, seq)` orders many steps' events.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IndexCursor {
-    /// The store's clock when the last pass began: items, requirements and documents written
-    /// after it (less the overlap) are the next pass's.
+    /// The store's clock when the last pass began: items, requirements, documents and notes
+    /// written after it (less the overlap) are the next pass's.
     pub rows: DateTime<Utc>,
+    /// Each item-run step's head (its last `seq` over every kind) as the last pass read it: its
+    /// events past it are the next pass's. A step absent has had none read.
+    pub transcripts: BTreeMap<StepId, i32>,
 }
 
 impl IndexCursor {
-    /// A cursor whose rows source stands at `rows`.
+    /// A cursor whose rows source stands at `rows`, no step read.
     #[must_use]
     pub const fn at(rows: DateTime<Utc>) -> Self {
-        Self { rows }
+        Self {
+            rows,
+            transcripts: BTreeMap::new(),
+        }
+    }
+
+    /// A cursor whose rows source stands at `rows` and each step of `heads` at its head: what a
+    /// full reconcile sets from the heads it read before it began (MOD-112 M3 D11).
+    #[must_use]
+    pub const fn with_heads(rows: DateTime<Utc>, heads: BTreeMap<StepId, i32>) -> Self {
+        Self {
+            rows,
+            transcripts: heads,
+        }
+    }
+
+    /// This cursor after a pass that began at `as_of` and read `changes` (MOD-112 M3 D11): `rows`
+    /// moves to `as_of`, and each step `changes` lists moves to its head; other steps stay.
+    #[must_use]
+    pub fn advanced(&self, as_of: DateTime<Utc>, changes: &IndexChanges) -> Self {
+        let mut transcripts = self.transcripts.clone();
+        for step in changes
+            .projects
+            .values()
+            .flat_map(|project| &project.transcripts)
+        {
+            transcripts.insert(step.step_id, step.head);
+        }
+        Self {
+            rows: as_of,
+            transcripts,
+        }
     }
 }
 
@@ -317,6 +354,48 @@ mod tests {
             add(changes.projects.entry(project).or_default());
             assert!(changes.has_work(), "row set {index} is work");
         }
+    }
+
+    #[test]
+    fn advanced_moves_rows_and_each_listed_steps_head() {
+        let (htui, agy) = (ProjectId::new(), ProjectId::new());
+        let (moved, keyless, new) = (step_of(htui, 2), step_of(agy, 0), step_of(htui, 1));
+        let kept = StepId::new();
+        let start = DateTime::<Utc>::MIN_UTC;
+        let cursor = IndexCursor::with_heads(
+            start,
+            BTreeMap::from([(moved.step_id, 1), (keyless.step_id, 0), (kept, 9)]),
+        );
+        assert_eq!(IndexCursor::at(start).transcripts, BTreeMap::new());
+
+        let as_of = Utc::now();
+        let mut changes = IndexChanges::default();
+        changes.add_transcripts(vec![moved.clone(), keyless.clone(), new.clone()]);
+        let next = cursor.advanced(as_of, &changes);
+        assert_eq!(
+            next,
+            IndexCursor::with_heads(
+                as_of,
+                BTreeMap::from([
+                    (moved.step_id, moved.head),
+                    (keyless.step_id, keyless.head),
+                    (new.step_id, new.head),
+                    (kept, 9),
+                ]),
+            ),
+            "rows at as_of, every listed step at its head (keys or none), the rest kept"
+        );
+        assert_eq!(
+            cursor.transcripts[&kept], 9,
+            "the cursor itself is unchanged"
+        );
+
+        let idle = cursor.advanced(as_of, &IndexChanges::default());
+        assert_eq!(idle.rows, as_of);
+        assert_eq!(
+            idle.transcripts, cursor.transcripts,
+            "nothing listed, no step moves"
+        );
     }
 
     #[test]
