@@ -2443,10 +2443,14 @@ pub enum StoreReply {
     /// project's catalogue, read as [`StoreReply::ItemForm`]'s. Boxed: a whole draft and a
     /// catalogue.
     DraftForm {
-        /// The draft, pending when read.
+        /// The draft, pending when read. Its `Debug` prints lengths, never the text (review R1
+        /// L3).
         draft: Box<Draft>,
         /// The target project's catalogue, with no item.
         context: Box<ItemFormContext>,
+        /// The target project's slug, which the form's title and picker name even when the
+        /// scope lacks the project (review R1 L4b); `?` when the project row is gone.
+        target: String,
     },
     /// A reject that applied (self-naming, MOD-112 M5 D12): the form closes on this alone.
     DraftRejected {
@@ -8315,8 +8319,9 @@ mod tests {
     }
 
     /// MOD-112 M5 D11: with a writer the list reads the scope's pending drafts, one `draft` row
-    /// each on its proposing item and step, which leaves its run working; offline, where drafts
-    /// are not mirrored, it lists none.
+    /// each on its proposing item and step, which leaves its run working. Offline there is no
+    /// draft read at all (the mirror has no `item_draft`, plan D8); review R1 L9 dropped the
+    /// offline half, which passed over an empty mirror whatever it read.
     #[tokio::test]
     async fn serve_waiting_lists_a_pending_draft() {
         let store = MemStore::demo();
@@ -8383,34 +8388,6 @@ mod tests {
             }]
         );
         assert_eq!(view.working, 2, "the proposing run is still working");
-
-        // Offline: no writer, so no draft read.
-        let _keyring = htui_store::testkit::mock_keyring().await;
-        let root = tempfile::tempdir().expect("temp root");
-        let cache = CacheStore::open(root.path(), "worker-waiting-drafts-offline", 1)
-            .await
-            .expect("open a throwaway mirror");
-        let offline = Backend::Offline {
-            cache,
-            since: Some(Utc::now()),
-        };
-        let scope = Scope {
-            workspace_id: ids::WORKSPACE_PLATFORM,
-            project_ids: vec![ids::PROJECT_HTUI],
-        };
-        let Ok(StoreReply::Waiting { view, .. }) =
-            try_serve(&offline, &StoreRequest::Waiting { scope }).await
-        else {
-            panic!("an offline waiting read is a view")
-        };
-        assert!(
-            !view
-                .rows
-                .iter()
-                .any(|row| matches!(row.reason, WaitingReason::Draft(_))),
-            "offline lists no draft: {:?}",
-            view.rows
-        );
     }
 
     /// MOD-69 review R2 (L4): the `Waiting` arm itself, over a backend with a writer whose

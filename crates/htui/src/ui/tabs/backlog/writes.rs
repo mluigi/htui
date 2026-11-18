@@ -2,7 +2,8 @@
 //! saves and their answers (applied, diverged, failed). MOD-112 M5 D12: the same form opened on
 //! a pending draft, accepted or rejected.
 
-use htui_core::model::{Draft, DraftId, DraftRef, ItemId};
+use htui_core::model::{Draft, DraftId, DraftRef, DraftStatus, ItemId};
+use htui_core::store::{StoreError, draft_decided};
 
 use crate::app::{Action, Ctx, Handled, RevealTarget};
 use crate::item_writes::{self, ItemDivergence, ItemFormContext, ItemWrite};
@@ -116,6 +117,7 @@ impl BacklogTab {
         &mut self,
         draft: &Draft,
         context: &ItemFormContext,
+        target: &str,
         ctx: &Ctx<'_>,
     ) {
         if self.opening != Some(Opening::Draft(draft.id)) {
@@ -130,7 +132,12 @@ impl BacklogTab {
             .as_ref()
             .filter(|row| row.project_id == context.project);
         let projects = scope_row.map_or(ctx.projects, std::slice::from_ref);
-        self.item_form = Some(ItemForm::open_draft(context.clone(), projects, draft));
+        self.item_form = Some(ItemForm::open_draft(
+            context.clone(),
+            projects,
+            draft,
+            target,
+        ));
     }
 
     /// MOD-112 M5 D12: an applied reject closes the form rejecting it, says so on the status
@@ -294,8 +301,29 @@ impl BacklogTab {
     /// report, so the hedge is what the status line keeps. Nothing is re-read: the item would be
     /// the old scope's, so the hedge promises no re-read and no Ctrl+S, and names that scope. A
     /// refused mint stays silent there, `App`'s report says it all.
+    ///
+    /// Review R1 L4c: an accept or a reject refused because the draft was decided or deleted
+    /// elsewhere closes the draft's form with a notice and re-reads the waiting list, so the form
+    /// is not left open to be refused again.
     pub(super) fn on_item_failed(&mut self, request: &str, message: &str, ctx: &Ctx<'_>) {
         let busy = self.item_form.as_ref().and_then(ItemForm::busy);
+        let deciding = matches!(
+            (request, busy),
+            (item_writes::ACCEPT_NAME, Some(Busy::Minting))
+                | (item_writes::REJECT_NAME, Some(Busy::Rejecting))
+        );
+        if deciding
+            && let Some(notice) = self
+                .item_form
+                .as_ref()
+                .and_then(ItemForm::draft)
+                .and_then(|draft| decided_elsewhere(message, draft))
+        {
+            self.item_form = None;
+            ctx.emit(Action::Error(notice));
+            Self::reread_waiting(ctx);
+            return;
+        }
         match (request, busy) {
             (item_writes::FORM_NAME, Some(Busy::Reloading(_))) => {
                 if let Some(form) = self.item_form.as_mut() {
@@ -350,6 +378,27 @@ impl BacklogTab {
             }
             _ => {}
         }
+    }
+}
+
+/// Review R1 L4c: the status line's notice when `message`, a draft accept's or reject's
+/// `Failed` as the worker renders it, says `draft` is no longer pending (decided, or gone with its
+/// run or project); `None` for any other refusal, which the form's notice keeps.
+fn decided_elsewhere(message: &str, draft: DraftRef) -> Option<String> {
+    let decided = [DraftStatus::Accepted, DraftStatus::Rejected]
+        .into_iter()
+        .map(|status| draft_decided(draft, status))
+        .find(|said| StoreError::Constraint(said.clone()).to_string() == message);
+    let gone = StoreError::NotFound {
+        entity: "item_draft",
+        id: draft.id.to_string(),
+    }
+    .to_string()
+        == message;
+    match (decided, gone) {
+        (Some(said), _) => Some(format!("{said}; its form is closed")),
+        (None, true) => Some(format!("{draft} is gone; its form is closed")),
+        (None, false) => None,
     }
 }
 

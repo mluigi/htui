@@ -359,9 +359,15 @@ pub async fn serve(backend: &Backend, request: &StoreRequest) -> Result<StoreRep
             let draft = pending(&writer, *draft).await?;
             let mut context = catalogue(&writer, draft.project_id).await?;
             named(&writer, &mut context).await;
+            // Review R1 L4b: the form names the target even outside the TUI's scope.
+            let target = writer
+                .project(draft.project_id)
+                .await?
+                .map_or_else(|| "?".to_owned(), |project| project.slug);
             Ok(StoreReply::DraftForm {
                 draft: Box::new(draft),
                 context: Box::new(context),
+                target,
             })
         }
         StoreRequest::AcceptDraft {
@@ -1496,11 +1502,13 @@ mod tests {
         let StoreReply::DraftForm {
             draft: answered,
             context,
+            target,
         } = answer
         else {
             panic!("a draft form answers DraftForm, not {answer:?}")
         };
         assert_eq!(*answered, draft);
+        assert_eq!(target, "htui", "review R1 L4b: the target's slug");
         assert_eq!(answered.status, DraftStatus::Pending);
         assert_eq!(*context, form(&backend, draft.project_id, None).await);
         assert_eq!(context.project, ids::PROJECT_HTUI);

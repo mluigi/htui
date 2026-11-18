@@ -1009,7 +1009,8 @@ impl App {
 
     /// Whether `act` does something here (the `?` box's `offered`): the shell maps it, and a pane
     /// or layout key only on a tab with a list and a detail (MOD-115 M2 D2, D3: on a single-pane
-    /// tab they do nothing, so the box does not list them).
+    /// tab they do nothing, so the box does not list them); an act the shell does not map, when
+    /// the active tab offers it in its current mode (`Tab::offers`, review R1 L4a).
     pub(super) fn offers(&self, act: Act) -> bool {
         match self.action_for(act) {
             Some(Action::Pane(_) | Action::Layout(_)) => self
@@ -1017,7 +1018,7 @@ impl App {
                 .active()
                 .is_some_and(|tab| matches!(tab.panes(), Panes::ListDetail(_))),
             Some(_) => true,
-            None => false,
+            None => self.tabs.active().is_some_and(|tab| tab.offers(act)),
         }
     }
 

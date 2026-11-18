@@ -346,12 +346,17 @@ impl ItemForm {
     }
 
     /// MOD-112 M5 D12: the new-item form on a pending `draft`, whose target catalogue `context`
-    /// is. The picker holds `projects` (scope order) with the target first when they lack it, the
-    /// target selected; kind = the draft's when the catalogue holds it, else the first; title and
-    /// body the draft's; priority `0`, tags, paths and graph blank (a person's to set). Focus
-    /// Title.
+    /// is. The picker holds `projects` (scope order) with the target first, named `target` (its
+    /// slug, review R1 L4b), when they lack it, the target selected; kind = the draft's when the
+    /// catalogue holds it, else the first; title and body the draft's; priority `0`, tags, paths
+    /// and graph blank (a person's to set). Focus Title.
     #[must_use]
-    pub fn open_draft(context: ItemFormContext, projects: &[ProjectRef], draft: &Draft) -> Self {
+    pub fn open_draft(
+        context: ItemFormContext,
+        projects: &[ProjectRef],
+        draft: &Draft,
+        target: &str,
+    ) -> Self {
         let kind = draft
             .kind_id
             .filter(|proposed| context.kinds.iter().any(|known| known.id == *proposed))
@@ -367,10 +372,10 @@ impl ItemForm {
             .any(|known| known.project_id == context.project)
         {
             // Outside the scope's projects (a draft for a project the scope lost): the picker
-            // still names it, as `?` (`slug`), and offers the scope's after it.
+            // still names it, by the slug the read answered, and offers the scope's after it.
             picker.push(ProjectRef {
                 project_id: context.project,
-                slug: "?".to_owned(),
+                slug: target.to_owned(),
                 name: String::new(),
                 position: -1,
             });

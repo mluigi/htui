@@ -83,6 +83,12 @@ pub trait Tab {
     fn key_stack(&self) -> Option<Stack<'static>> {
         None
     }
+    /// Whether a [`SITUATIONAL`](crate::keys::hint::SITUATIONAL) act of this tab's current
+    /// stack acts in its current mode, so the `?` box lists it (review R1 L4a). Defaulted to
+    /// `false`: no other tab's stack holds one.
+    fn offers(&self, _act: crate::keys::Act) -> bool {
+        false
+    }
     /// The stack of this tab's browse mode, the one the about panel labels its actions through
     /// (MOD-115 review): the tab's main actions are its browse keys, and a form, a composer or a
     /// filter being open must not blank them. Defaulted to the tab's current

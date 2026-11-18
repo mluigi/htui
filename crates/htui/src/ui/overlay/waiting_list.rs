@@ -141,7 +141,14 @@ impl WaitingList {
                 item: row.item,
                 key: draft.to_string(),
             },
-            _ => RevealTarget::Step {
+            WaitingReason::Gate
+            | WaitingReason::JudgeFailed
+            | WaitingReason::Selection
+            | WaitingReason::Unblock
+            | WaitingReason::Landing
+            | WaitingReason::Collect
+            | WaitingReason::Interrupted
+            | WaitingReason::Permission => RevealTarget::Step {
                 item: row.item,
                 key: row.item_key.clone(),
                 run: row.run,

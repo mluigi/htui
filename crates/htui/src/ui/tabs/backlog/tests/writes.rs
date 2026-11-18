@@ -1244,6 +1244,8 @@ async fn the_reject_key_sends_reject_draft_only_in_draft_mode() {
         .map(|form| form.key_hint(&bench.keys))
         .unwrap_or_default();
     assert!(!hint.contains("reject"), "{hint}");
+    // Review R1 L4a: nor does the `?` box list it there.
+    assert!(!Tab::offers(&new, Act::DraftReject));
 
     let draft = agy_draft(&store).await;
     let mut tab = bench.tab();
@@ -1254,6 +1256,7 @@ async fn the_reject_key_sends_reject_draft_only_in_draft_mode() {
         .map(|form| form.key_hint(&bench.keys))
         .unwrap_or_default();
     assert_eq!(hint, "Ctrl+s accept \u{b7} Ctrl+r reject \u{b7} Esc later");
+    assert!(Tab::offers(&tab, Act::DraftReject), "the `?` box lists it");
     assert_eq!(tab.on_key(ctrl('r'), &mut bench.ctx()), Handled::Consumed);
     let requests = sent(&bench);
     let [request @ StoreRequest::RejectDraft { draft: id }] = requests.as_slice() else {
@@ -1328,10 +1331,10 @@ async fn esc_leaves_the_draft_pending() {
     );
 }
 
-/// D12: an accept of a draft decided meanwhile is refused; the refusal lands in the form's
-/// notice, the text stays and nothing is re-read.
+/// D12, review R1 L4c: an accept of a draft decided meanwhile is refused; the form closes, the
+/// status line says why, and the waiting list is read again, so the row goes.
 #[tokio::test]
-async fn a_refused_accept_shows_in_the_form() {
+async fn an_accept_of_a_draft_decided_elsewhere_closes_the_form() {
     use htui_core::fixtures::ids;
     use htui_core::store::DraftStore as _;
     let bench = Bench::new().await;
@@ -1355,8 +1358,183 @@ async fn a_refused_accept_shows_in_the_form() {
     assert_eq!(*name, item_writes::ACCEPT_NAME);
     assert!(item_writes::accept_refused(message), "{message}");
     tab.on_reply(&reply, &mut bench.ctx());
+    assert!(tab.item_form.is_none(), "the form closes");
+    assert_decided_elsewhere(&bench.actions(), &bench, "draft:1 is already rejected");
+}
+
+/// The tab's own actions after a decided-elsewhere refusal: the notice, then one waiting read.
+fn assert_decided_elsewhere(actions: &[Action], bench: &Bench, said: &str) {
+    let notice = format!("{said}; its form is closed");
+    assert!(
+        actions
+            .iter()
+            .any(|action| matches!(action, Action::Error(text) if *text == notice)),
+        "the notice `{notice}`: {actions:?}"
+    );
+    let waiting = actions
+        .iter()
+        .filter(|action| {
+            matches!(
+                action,
+                Action::Store(StoreRequest::Waiting { scope }) if *scope == bench.scope
+            )
+        })
+        .count();
+    assert_eq!(waiting, 1, "one waiting re-read: {actions:?}");
+}
+
+/// Review R1 L4c, L9: a reject of a draft accepted meanwhile is refused; the form closes with a
+/// notice and the waiting list is read again, as for an accept.
+#[tokio::test]
+async fn a_reject_of_a_draft_decided_elsewhere_closes_the_form() {
+    use htui_core::fixtures::ids;
+    use htui_core::model::{AcceptDraft, ItemId, NewItem};
+    use htui_core::store::DraftStore as _;
+    let bench = Bench::new().await;
+    let store = MemStore::demo();
+    let draft = agy_draft(&store).await;
+    let mut tab = bench.tab();
+    draft_opened(&mut tab, &bench, &store, &draft).await;
+    store
+        .accept_draft(AcceptDraft {
+            draft: draft.id,
+            item: NewItem {
+                id: ItemId::new(),
+                project_id: ids::PROJECT_AGY,
+                kind_id: ids::KIND_AGY_FIX,
+                title: "accepted elsewhere".to_owned(),
+                body: String::new(),
+                required_tags: Vec::new(),
+                touched_paths: Vec::new(),
+                priority: 0,
+                step_graph_id: None,
+                target_id: None,
+                created_by: ids::USER,
+                box_id: None,
+            },
+        })
+        .await
+        .expect("decided elsewhere");
+    assert_eq!(tab.on_key(ctrl('r'), &mut bench.ctx()), Handled::Consumed);
+    let requests = sent(&bench);
+    let [request @ StoreRequest::RejectDraft { .. }] = requests.as_slice() else {
+        panic!("one reject: {requests:?}")
+    };
+    let reply = served(&store, request).await;
+    assert!(
+        matches!(&reply, StoreReply::Failed { request, .. } if *request == item_writes::REJECT_NAME),
+        "{reply:?}"
+    );
+    tab.on_reply(&reply, &mut bench.ctx());
+    assert!(tab.item_form.is_none(), "the form closes");
+    assert_decided_elsewhere(&bench.actions(), &bench, "draft:1 is already accepted");
+}
+
+/// Review R1 L9: a reject refused for any other reason (here the store is unreachable) settles
+/// in the form's notice; the form stays open to try again and nothing is re-read.
+#[tokio::test]
+async fn a_reject_refused_otherwise_stays_in_the_form() {
+    let bench = Bench::new().await;
+    let store = MemStore::demo();
+    let draft = agy_draft(&store).await;
+    let mut tab = bench.tab();
+    draft_opened(&mut tab, &bench, &store, &draft).await;
+    assert_eq!(tab.on_key(ctrl('r'), &mut bench.ctx()), Handled::Consumed);
+    sent(&bench);
+    let message = "store unreachable: connection reset".to_owned();
+    tab.on_reply(
+        &StoreReply::Failed {
+            request: item_writes::REJECT_NAME,
+            message: message.clone(),
+        },
+        &mut bench.ctx(),
+    );
     assert_eq!(notice(&tab).as_deref(), Some(message.as_str()));
     let form = tab.item_form.as_ref().expect("the form stays open");
     assert_eq!(form.busy(), None, "settled");
     assert!(sent(&bench).is_empty(), "a refusal re-reads nothing");
+}
+
+/// Review R1 L9: `Esc` while a reject is in flight is swallowed, so the reply still finds its
+/// form and closes it; a `DraftRejected` that finds no rejecting form (the form was left with
+/// `Esc` before any reject) is dropped.
+#[tokio::test]
+async fn a_draft_rejected_reply_after_esc() {
+    let bench = Bench::new().await;
+    let store = MemStore::demo();
+    let draft = agy_draft(&store).await;
+    let mut tab = bench.tab();
+    draft_opened(&mut tab, &bench, &store, &draft).await;
+    assert_eq!(tab.on_key(ctrl('r'), &mut bench.ctx()), Handled::Consumed);
+    let requests = sent(&bench);
+    let [request @ StoreRequest::RejectDraft { .. }] = requests.as_slice() else {
+        panic!("one reject: {requests:?}")
+    };
+    assert_eq!(press(&mut tab, &bench, KeyCode::Esc), Handled::Consumed);
+    assert_eq!(
+        tab.item_form.as_ref().and_then(ItemForm::busy),
+        Some(Busy::Rejecting),
+        "Esc is swallowed while the reject is in flight"
+    );
+    let reply = served(&store, request).await;
+    tab.on_reply(&reply, &mut bench.ctx());
+    assert!(tab.item_form.is_none(), "the reply closes the form");
+    bench.actions();
+
+    let other = agy_draft(&store).await;
+    let mut left = bench.tab();
+    draft_opened(&mut left, &bench, &store, &other).await;
+    assert_eq!(press(&mut left, &bench, KeyCode::Esc), Handled::Consumed);
+    assert!(left.item_form.is_none(), "Esc leaves the form");
+    bench.actions();
+    left.on_reply(
+        &StoreReply::DraftRejected {
+            draft: other.reference(),
+        },
+        &mut bench.ctx(),
+    );
+    assert!(left.item_form.is_none());
+    assert!(
+        bench.actions().is_empty(),
+        "a reply with no form is dropped"
+    );
+}
+
+/// Review R1 L4b: a draft whose target is outside the TUI's scope titles the form by the target
+/// slug the read answered, and the picker names it so.
+#[tokio::test]
+async fn a_draft_outside_the_scope_names_its_target() {
+    use htui_core::fixtures::ids;
+    use htui_core::model::{DraftId, NewDraft};
+    use htui_core::store::{DraftStore as _, StepFence};
+    let bench = Bench::new().await;
+    let store = MemStore::demo();
+    let draft = store
+        .propose_draft(
+            StepFence::Unleased,
+            NewDraft {
+                id: DraftId::new(),
+                project_id: ids::PROJECT_VULKAN,
+                kind_id: ids::KIND_VULKAN_FEAT,
+                title: "Outside".to_owned(),
+                body: String::new(),
+                step: ids::STEP_PLAN,
+            },
+        )
+        .await
+        .expect("the draft is proposed");
+    assert!(
+        bench
+            .projects
+            .iter()
+            .all(|known| known.project_id != ids::PROJECT_VULKAN),
+        "the bench's scope lacks the target"
+    );
+    let mut tab = bench.tab();
+    draft_opened(&mut tab, &bench, &store, &draft).await;
+    let form = tab.item_form.as_ref().expect("the form is open");
+    assert_eq!(
+        item_form::title(form),
+        format!("Draft {} \u{b7} vulkan-tutorials", draft.reference())
+    );
 }

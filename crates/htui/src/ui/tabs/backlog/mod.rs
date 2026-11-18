@@ -504,6 +504,17 @@ impl Tab for BacklogTab {
         Some(self.detail.key_stack())
     }
 
+    /// Review R1 L4a: `backlog.item.reject_draft` acts on the item form only while it is open on
+    /// a draft (and no filter form sits over it), so the `?` box lists it there alone.
+    fn offers(&self, act: Act) -> bool {
+        act == Act::DraftReject
+            && self.form.is_none()
+            && self
+                .item_form
+                .as_ref()
+                .is_some_and(|form| form.draft().is_some())
+    }
+
     /// The active pane's stack, whatever form is open (MOD-115 review): what the about panel
     /// labels the tab's actions through.
     fn browse_stack(&self) -> Stack<'static> {
@@ -570,8 +581,12 @@ impl Tab for BacklogTab {
             }
             StoreReply::ItemDiverged(divergence) => return self.on_item_diverged(divergence),
             // MOD-112 M5 D12: a draft's form opens and its reject lands like the form's writes.
-            StoreReply::DraftForm { draft, context } => {
-                return self.on_draft_form(draft, context, ctx);
+            StoreReply::DraftForm {
+                draft,
+                context,
+                target,
+            } => {
+                return self.on_draft_form(draft, context, target, ctx);
             }
             StoreReply::DraftRejected { draft } => return self.on_draft_rejected(*draft, ctx),
             StoreReply::Failed { request, message } if item_writes::is_item_request(request) => {
