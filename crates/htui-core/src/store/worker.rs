@@ -12,14 +12,15 @@
 //! [`WriteStore`] method of the same name by path (UFCS): this module defines the new traits, so
 //! both families are in scope here and a method-call body would be ambiguous.
 //!
-//! `WorkerStore` is 102 methods, in the sections its declaration marks: 18 [`ReadStore`] reads
+//! `WorkerStore` is 104 methods, in the sections its declaration marks: 19 [`ReadStore`] reads
 //! (MOD-163 D12 adds `memory_entries`, MOD-139 M1 `run_plans`, MOD-150 M2 `links`, MOD-166 M1
-//! `item_requirements`); 8 [`WriteStore`] reads (MOD-166 M1 adds `requirement_versions`); 46
+//! `item_requirements`, MOD-166 M2 `requirement_revisions`); 8 [`WriteStore`] reads (MOD-166 M1 adds `requirement_versions`); 46
 //! run, step and lease methods, four of them reads (`pending_resumes`, `pending_collects`,
 //! `integrations`, `run_collects`; MOD-139 M1 adds `insert_run_plan`, MOD-139 M2 `admit_plan`
 //! and `abandon_plans`); `write_document`; MOD-42's 4 command methods (`pending_stops` among
 //! them); MOD-11's 11 agent writes and lookups (`item_by_key`, `lease_holds`; MOD-164 adds
-//! `write_run_memory`, MOD-166 M1 `flag_memory_suspect` and `auto_retire_memory`); 10 beside
+//! `write_run_memory`, MOD-166 M1 `flag_memory_suspect` and `auto_retire_memory`, MOD-166 M2
+//! `revalidate_memory_entry`); 10 beside
 //! the command queue (plan D14: its 7 methods, MOD-12 M2's `run_batch_spend`, MOD-130 M2's
 //! `scope_project` and `target_binding`); and MOD-127 M3's 4 toolbox creates. History:
 //! MOD-125 M1 adds `workspace_stop` and `stop_run`, MOD-125 M2 the read
@@ -53,8 +54,8 @@ use crate::model::{
     AgentBox, AgentId, AgentSummary, BatchId, BoundCommand, BoundEnvPreset, BoundMcp, BoundSkill,
     BoxId, BoxInfo, BoxProfile, BoxRow, CancelRequest, Claim, CommandLog, CommandRun, CommandRunId,
     CommandRunStatus, Document, DocumentHead, DocumentId, FollowUpSettle, GateOutcome, Item,
-    ItemCitation, ItemId, ItemKind, ItemSummary, MemoryEntry, MemoryEntryId, MemoryState,
-    MemoryUpdate, NewCommandRun, NewDocument, NewNote, NewRun, NewRunMemory, NewRunPlan,
+    ItemCitation, ItemId, ItemKind, ItemSummary, MemoryEntry, MemoryEntryId, MemoryRevalidation,
+    MemoryState, MemoryUpdate, NewCommandRun, NewDocument, NewNote, NewRun, NewRunMemory, NewRunPlan,
     NewRunStep, Note, OpenPermission, PendingStop, PermissionChoice, PermissionId,
     PermissionStatus, PhaseAgent, PhaseId, PlanAdmission, Project, ProjectId, PromptScope,
     PromptTemplate, QueueBatch, QueueEntry, QueuedFollowUp, RelaySessionId, Repo, RepoBoxPath,
@@ -69,7 +70,7 @@ use crate::model::{
     EnvPreset, McpServer, NewCommand, NewEnvPreset, NewMcpServer, NewSkill, Skill, SkillVersion,
 };
 use crate::model::{Integration, LandOutcome, TargetBinding, TargetId};
-use crate::model::{RequirementId, SuspectReason};
+use crate::model::{RequirementId, RequirementRevision, SuspectReason};
 use crate::store::error::{Result, StoreError};
 use crate::store::mem::MemStore;
 use crate::store::traits::{ParkOutcome, ReadStore, StepFence, WriteStore};
@@ -236,6 +237,13 @@ pub trait WorkerStore: RecorderStore + RelayStore {
         &self,
         item: ItemId,
     ) -> impl Future<Output = Result<Vec<ItemCitation>>> + Send;
+
+    /// [`ReadStore::requirement_revisions`]: MOD-166 M2's re-validation pack puts the stamped
+    /// body of a requirement beside its current one; `None` = not cached.
+    fn requirement_revisions(
+        &self,
+        id: RequirementId,
+    ) -> impl Future<Output = Result<Option<Vec<RequirementRevision>>>> + Send;
 
     // -- 8 WriteStore reads
     /// [`WriteStore::repos`].
@@ -611,6 +619,15 @@ pub trait WorkerStore: RecorderStore + RelayStore {
         period: TimeDelta,
         box_id: Option<BoxId>,
         at: DateTime<Utc>,
+    ) -> impl Future<Output = Result<MemoryUpdate>> + Send;
+    /// [`WriteStore::revalidate_memory_entry`] (MOD-166 M2 D4): the re-validation turn's answer.
+    fn revalidate_memory_entry(
+        &self,
+        fence: StepFence,
+        step: StepId,
+        id: MemoryEntryId,
+        expected_version: i32,
+        answer: MemoryRevalidation,
     ) -> impl Future<Output = Result<MemoryUpdate>> + Send;
     /// [`WriteStore::propose_link`].
     fn propose_link(
@@ -1031,6 +1048,12 @@ impl WorkerStore for MemStore {
     async fn run_plans(&self, run: RunId) -> Result<Vec<RunPlan>> {
         ReadStore::run_plans(self, run).await
     }
+    async fn requirement_revisions(
+        &self,
+        id: RequirementId,
+    ) -> Result<Option<Vec<RequirementRevision>>> {
+        ReadStore::requirement_revisions(self, id).await
+    }
     async fn links(&self, id: ItemId, hops: u8) -> Result<LinkGraph> {
         ReadStore::links(self, id, hops).await
     }
@@ -1377,6 +1400,16 @@ impl WorkerStore for MemStore {
         at: DateTime<Utc>,
     ) -> Result<MemoryUpdate> {
         WriteStore::auto_retire_memory(self, id, expected_version, period, box_id, at).await
+    }
+    async fn revalidate_memory_entry(
+        &self,
+        fence: StepFence,
+        step: StepId,
+        id: MemoryEntryId,
+        expected_version: i32,
+        answer: MemoryRevalidation,
+    ) -> Result<MemoryUpdate> {
+        WriteStore::revalidate_memory_entry(self, fence, step, id, expected_version, answer).await
     }
     async fn propose_link(&self, fence: StepFence, link: ProposeLink) -> Result<ItemLink> {
         WriteStore::propose_link(self, fence, link).await

@@ -523,6 +523,11 @@ pub struct NewRunMemory {
     /// The requirement keys the capture names (MOD-166 D4 step 3b). The store keeps those the
     /// run's item cites and stamps them at their current version; the rest are dropped.
     pub requirements: Vec<String>,
+    /// MOD-166 M2 A2: requirements whose current stamp the entry keeps whether or not the run's
+    /// item cites them, an amend's old stamps (the item the re-validation runs for need not cite
+    /// what the old entry rested on). The store looks each up (one that no longer exists is
+    /// dropped) and appends it after the cited stamps; empty for a capture.
+    pub carry_stamps: Vec<RequirementId>,
 }
 
 /// Arguments of

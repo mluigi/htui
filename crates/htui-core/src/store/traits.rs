@@ -77,8 +77,8 @@ use crate::model::{
     CommandRunStatus, CoverageRow, CoverageState, Document, DocumentHead, DocumentId,
     FollowUpRequest, FollowUpSettle, GateOutcome, Item, ItemCitation, ItemFilter, ItemId, ItemKind,
     ItemKindId, ItemKindPatch, ItemPatch, ItemRequirement, ItemRevision, ItemSummary, LinkGraph,
-    McpServerId, MemoryEntry, MemoryEntryId, MemoryPatch, MemoryReconfirm, MemoryRevision,
-    MemorySource, MemoryState, MemorySupersede, MemoryUpdate, NewCommandRun, NewDocument,
+    McpServerId, MemoryEntry, MemoryEntryId, MemoryPatch, MemoryReconfirm, MemoryRevalidation,
+    MemoryRevision, MemorySource, MemoryState, MemorySupersede, MemoryUpdate, NewCommandRun, NewDocument,
     NewFollowUp, NewItem, NewItemKind, NewMemoryEntry, NewNote, NewOwnerDocument, NewPersona,
     NewProject, NewPromptTemplate, NewRepo, NewRequirement, NewRequirementArea, NewRun,
     NewRunMemory, NewRunPlan, NewRunStep, NewSkill, NewSkillVersion, NewStepGraph, NewWorkspace,
@@ -3227,6 +3227,9 @@ pub trait WriteStore: ReadStore {
     /// 3. `new.evidence` cites at least one step, and every cited step is a step of `step`'s run,
     ///    else `Constraint(`[`MEMORY_EVIDENCE_OUTSIDE_THE_RUN`]`)`;
     ///
+    ///    (MOD-166 M2 D5: the step is a `capture` or a `revalidate` stage; the refusal's code
+    ///    word is the same.)
+    ///
     ///    a. (MOD-166 D4) with `new.pin` set ([`memory_pin_is_well_formed`]): a non-blank commit,
     ///    stored trimmed, and 1 to [`MEMORY_PIN_PATHS_MAX`](crate::model::MEMORY_PIN_PATHS_MAX)
     ///    distinct paths, each one
@@ -3239,7 +3242,9 @@ pub trait WriteStore: ReadStore {
     ///    (`item_requirement.deleted_at IS NULL`), each stamped at the requirement's current
     ///    version, in the order `new` names them, the first of a repeated key, at most
     ///    [`MEMORY_STAMPS_MAX`](crate::model::MEMORY_STAMPS_MAX). An uncited key, and a key two
-    ///    cited requirements share, is dropped silently;
+    ///    cited requirements share, is dropped silently. Then (MOD-166 M2 A2) `new.carry_stamps`,
+    ///    each requirement that still exists at its current key and version, cited or not, joins
+    ///    them ([`run_memory_carried_stamps`]);
     /// 4. [`MEMORY_RUN_WRITE_CAP`](crate::model::MEMORY_RUN_WRITE_CAP) entries already name
     ///    `step` (every state): [`RunMemoryWrite::CapReached`], nothing written;
     /// 5. the live entry of the run's project whose subject folds to `new.subject`'s:
@@ -3341,6 +3346,44 @@ pub trait WriteStore: ReadStore {
         id: MemoryEntryId,
         expected_version: i32,
         reconfirm: MemoryReconfirm,
+    ) -> Result<MemoryUpdate>;
+
+    /// A re-validation turn's answer for one entry (MOD-166 M2 D4), one transaction, written by
+    /// the model: no author, the revision on the run's lease box. Decided in this order:
+    ///
+    /// 1. `step` exists and its run carries `fence`'s lease (`NotFound { entity: "run_step" }`,
+    ///    then `Fenced { step }`);
+    /// 2. the step is a `stage` row keyed `revalidate`, else
+    ///    `Constraint(`[`MEMORY_NEEDS_A_REVALIDATE_STEP`]`)`;
+    /// 3. the entry exists and is the run's project's (`NotFound { entity: "memory_entry" }`),
+    ///    the compare-and-set on `expected_version` (`Diverged`), and a live head
+    ///    ([`memory_entry_closed`]);
+    /// 4. the answer's own rule:
+    ///    [`Reconfirm`](MemoryRevalidation::Reconfirm) takes an `active` or `suspect` head, as
+    ///    [`reconfirm_memory_entry`](WriteStore::reconfirm_memory_entry) does: `active`, the
+    ///    suspicion and note cleared, the stamps re-stamped, the baseline set to the counters,
+    ///    `confirmed_at` = now, the pin's commit (trimmed, a blank one is
+    ///    [`MEMORY_PIN_REFUSED`], one for an unpinned entry [`MEMORY_ENTRY_HAS_NO_PIN`]) and box
+    ///    moved when `pin_commit` is `Some`, a revision `revalidated`; `person_touched` and
+    ///    `trusted` stay as they were.
+    ///    [`Retire`](MemoryRevalidation::Retire) takes a `suspect` head
+    ///    ([`MEMORY_ENTRY_NOT_SUSPECT`]) that [`memory_model_retirable`] ([`MEMORY_NOT_MODEL_RETIRABLE`]):
+    ///    `retired`, the suspicion kept, a revision `revalidation_retired`.
+    ///    [`Decline`](MemoryRevalidation::Decline) takes a `suspect` head
+    ///    ([`MEMORY_ENTRY_NOT_SUSPECT`]) and keeps it `suspect`, sets the note, `version + 1`
+    ///    and a revision `revalidation_declined`.
+    ///
+    /// Every other revise of an entry clears its `suspect_note`.
+    ///
+    /// # Errors
+    /// The refusals above, and the backend's own failures.
+    async fn revalidate_memory_entry(
+        &self,
+        fence: StepFence,
+        step: StepId,
+        id: MemoryEntryId,
+        expected_version: i32,
+        answer: MemoryRevalidation,
     ) -> Result<MemoryUpdate>;
 
     /// A person marks an entry trusted or not (MOD-166 D4): compare-and-set, `trusted` set,
@@ -5035,8 +5078,23 @@ pub fn memory_entry_closed(id: MemoryEntryId, state: MemoryState) -> String {
 }
 
 /// MOD-164 D4: [`WriteStore::write_run_memory`] writes for a run's capture stage only (`role =
-/// stage`, `node_key = capture`). A stable code word, so the engine can tell it apart.
+/// stage`, `node_key = capture`); MOD-166 M2 D5 admits the revalidate stage (`node_key =
+/// revalidate`) too, and the code word, a stable one so the engine can tell it apart, is kept
+/// as it was.
 pub const MEMORY_NEEDS_A_CAPTURE_STEP: &str = "memory_needs_a_capture_step";
+
+/// MOD-166 M2 D4: [`WriteStore::revalidate_memory_entry`] answers for a run's revalidate stage
+/// only (`role = stage`, `node_key = revalidate`). A stable code word.
+pub const MEMORY_NEEDS_A_REVALIDATE_STEP: &str = "memory_needs_a_revalidate_step";
+
+/// MOD-166 M2 D4: [`WriteStore::revalidate_memory_entry`] retires, or declines, a `suspect`
+/// entry only. A stable code word.
+pub const MEMORY_ENTRY_NOT_SUSPECT: &str = "memory_entry_not_suspect";
+
+/// MOD-166 M2 D4 (D3's person rule, plan addition D4): [`WriteStore::revalidate_memory_entry`]
+/// never retires a person's entry, a person-touched one or a trusted one, since that is a
+/// person's call ([`memory_model_retirable`]). A stable code word.
+pub const MEMORY_NOT_MODEL_RETIRABLE: &str = "memory_not_model_retirable";
 
 /// MOD-164 D4 (review L4): a run's entry rests on quotes of its own run.
 /// [`WriteStore::write_run_memory`] refuses an empty `evidence.citations` and a citation whose
@@ -5109,6 +5167,39 @@ pub fn memory_auto_retirable(head: &MemoryEntry, period: TimeDelta, at: DateTime
                 .checked_add_signed(period)
                 .is_some_and(|due| due <= at)
         })
+}
+
+/// MOD-166 M2 D4: whether a re-validation turn may retire `head`: a `run`-written entry no person
+/// touched or trusted. (A trust mark touches the entry, but the rule names both.) Shared so the
+/// two stores cannot disagree.
+#[must_use]
+pub fn memory_model_retirable(head: &MemoryEntry) -> bool {
+    head.source == MemorySource::Run && !head.freshness.person_touched && !head.freshness.trusted
+}
+
+/// MOD-166 M2 A2: `stamps` ([`run_memory_stamps`]'s) followed by `carried`, the requirements an
+/// amended entry rested on, each at its current key and version, in the order the capture named
+/// them. A carried stamp whose requirement or key `stamps` already holds, and a repeat, are
+/// dropped, and at most [`MEMORY_STAMPS_MAX`](crate::model::MEMORY_STAMPS_MAX) are kept. Shared so
+/// the two stores cannot disagree.
+#[must_use]
+pub fn run_memory_carried_stamps(
+    mut stamps: Vec<crate::model::RequirementStamp>,
+    carried: &[crate::model::RequirementStamp],
+) -> Vec<crate::model::RequirementStamp> {
+    for stamp in carried {
+        if stamps.len() >= crate::model::MEMORY_STAMPS_MAX {
+            break;
+        }
+        if stamps
+            .iter()
+            .any(|kept| kept.requirement_id == stamp.requirement_id || kept.key == stamp.key)
+        {
+            continue;
+        }
+        stamps.push(stamp.clone());
+    }
+    stamps
 }
 
 /// MOD-166 D4 step 3b: the stamps a run's entry carries. `requested` are the capture's keys,
