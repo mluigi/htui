@@ -2756,9 +2756,6 @@ fn parent_fk_refused(err: sqlx::Error, parent: Option<StepId>, run: RunId) -> St
     map_sqlx(err)
 }
 
-/// MOD-125 M2 D10 (M1 review L-3): `constraint`'s `23503` (`fk_run_workspace`,
-/// `fk_queue_entry_workspace`) in [`workspace_gone`]'s sentence, `MemStore`'s; anything else
-/// through [`map_sqlx`].
 /// MOD-143 S5: `create_run`'s `INSERT` refusals. `uq_run_parent_step_item`'s `23505` (a child
 /// run raced in after the check) is [`child_run_exists`]'s sentence, `MemStore`'s; the rest
 /// through [`workspace_fk_refused`].
@@ -2772,6 +2769,9 @@ fn create_run_refused(err: sqlx::Error, new: &NewRun) -> StoreError {
     workspace_fk_refused(err, "fk_run_workspace")
 }
 
+/// MOD-125 M2 D10 (M1 review L-3): `constraint`'s `23503` (`fk_run_workspace`,
+/// `fk_queue_entry_workspace`) in [`workspace_gone`]'s sentence, `MemStore`'s; anything else
+/// through [`map_sqlx`].
 fn workspace_fk_refused(err: sqlx::Error, constraint: &str) -> StoreError {
     if let sqlx::Error::Database(db) = &err
         && db.constraint() == Some(constraint)
@@ -12584,14 +12584,14 @@ impl WriteStore for PgStore {
         Ok(ParkOutcome::Parked)
     }
 
-    /// §4.3's failure row: `queued | running | awaiting_approval | stopped -> failed`, with the reason and
-    /// the caller's instant.
+    /// §4.3's failure row: `queued | running | awaiting_approval | stopped | waiting -> failed`,
+    /// with the reason and the caller's instant.
     ///
     /// `finished_at` is `COALESCE`d rather than assigned, so a run that already stamped a finish
     /// (a `cancelled` racing a `failed` is not possible under the law, but a re-`finish` is) keeps
     /// the first instant. `failure` is assigned: the newest reason is the one the pane shows.
     ///
-    /// The four statuses in the `WHERE` are exactly [`RunStatus::can_move_to`]'s `-> Failed`
+    /// The five statuses in the `WHERE` are exactly [`RunStatus::can_move_to`]'s `-> Failed`
     /// column, so the compare-and-set *is* the law, and like
     /// [`supersede_step`](WriteStore::supersede_step) the follow-up read fetches the **status**
     /// rather than a bare `SELECT 1`: it is what [`illegal_move`] names in the sentence.

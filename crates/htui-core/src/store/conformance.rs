@@ -54522,7 +54522,8 @@ async fn replace_graph_stores_a_subgraph_node<S: WriteStore>(store: &S) {
         "{CASE}: `planner` is stored (MOD-140 runs it)"
     );
 
-    // `fk_step_graph_phase_subgraph` is NO ACTION: a project delete that takes both graphs passes.
+    // `CONSTRAINT fk_step_graph_phase_subgraph` is NO ACTION: a project delete that takes both
+    // graphs passes.
     store.delete_project(ids::PROJECT_HTUI).await.expect(CASE);
     for gone in [graph, child] {
         assert!(
@@ -54730,9 +54731,9 @@ async fn replace_graph_refuses_a_bad_subgraph_node<S: WriteStore>(store: &S) {
 }
 
 /// MOD-143 S6: `delete_workspace` refuses while a subgraph node of a graph that stays names one of
-/// its graphs (`fk_step_graph_phase_subgraph` does not cascade), naming the holder graph and its
-/// owner, and deletes nothing; a holder graph of the workspace itself goes with it and does not
-/// hold.
+/// its graphs (`CONSTRAINT fk_step_graph_phase_subgraph` does not cascade), naming the holder
+/// graph and its owner, and deletes nothing; a holder graph of the workspace itself goes with it
+/// and does not hold.
 async fn delete_workspace_refuses_a_graph_a_subgraph_node_holds<S: WriteStore>(store: &S) {
     const CASE: &str = "delete_workspace_refuses_a_graph_a_subgraph_node_holds";
     let workspace = linked_workspace(CASE, store, "sg-held-ws", ids::PROJECT_HTUI).await;
