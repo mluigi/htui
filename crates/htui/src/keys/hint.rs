@@ -890,7 +890,8 @@ mod tests {
         assert_eq!(
             texts(keys.help_lines(views::ITEM_FORM, bare)),
             [
-                "Item: Tab/Down next field · Shift+Tab/Up previous field",
+                // MOD-112 M5 D12: the form's reject, a draft's only.
+                "Item: Ctrl+r reject draft · Tab/Down next field · Shift+Tab/Up previous field",
                 FIELD_LINE,
                 "Choice: Left/h previous option · Right/l next option",
                 "Form: Ctrl+s save · Ctrl+e $EDITOR",

@@ -1280,9 +1280,10 @@ pub const BACKLOG_FILTER: Stack<'static> = Stack::new(&[
     MODAL,
 ]);
 
-/// The Backlog's item form (also while it saves).
+/// The Backlog's item form (also while it saves). `backlog.item.reject_draft` is the form's on a
+/// draft (MOD-112 M5 D12); a new-item or edit form declines it.
 pub const ITEM_FORM: Stack<'static> = Stack::new(&[
-    Layer::view(Context::BacklogItem, &[]),
+    Layer::view(Context::BacklogItem, &[Act::DraftReject]),
     FIELD,
     PICK,
     FORM,
@@ -1774,6 +1775,25 @@ mod tests {
 
     fn resolve(stack: Stack<'_>, spec: &str) -> Vec<Act> {
         Keys::compiled().actions(stack, chord(spec))
+    }
+
+    /// MOD-112 M5 D12: the item form's reject is `ctrl-r` by default, and a `keys.toml`
+    /// rebinding moves it.
+    #[test]
+    fn reject_draft_is_configurable() {
+        assert_eq!(resolve(ITEM_FORM, "ctrl-r"), [Act::DraftReject]);
+        let rebound =
+            crate::keys::load_str("version = 2\n[backlog.item]\nreject_draft = [\"ctrl-j\"]\n")
+                .expect("the file loads");
+        assert_eq!(
+            rebound.actions(ITEM_FORM, chord("ctrl-j")),
+            [Act::DraftReject]
+        );
+        assert_eq!(rebound.actions(ITEM_FORM, chord("ctrl-r")), []);
+        assert_eq!(
+            rebound.label(ITEM_FORM, Act::DraftReject).as_deref(),
+            Some("Ctrl+j")
+        );
     }
 
     /// MOD-115 M2 T6 (blueprint D-15): `MODAL` admits neither the pane keys (B2) nor the tab

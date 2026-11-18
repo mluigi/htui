@@ -984,6 +984,8 @@ pub enum Act {
     LinksClose,
     /// `settings.kinds.editor`: open the graph editor on the row's graph (MOD-141 D3).
     KindsEditor,
+    /// `backlog.item.reject_draft`: reject the draft the item form is open on (MOD-112 M5 D12).
+    DraftReject,
 }
 
 impl Act {
@@ -2404,6 +2406,14 @@ pub static CATALOGUE: &[ActionSpec] = &[
         &["tab", "backtab"],
         "body/paths",
     ),
+    // MOD-112 M5 D12: item_form.rs, the form open on a draft; offered while its fields capture.
+    capture_row(
+        Act::DraftReject,
+        BacklogItem,
+        "reject_draft",
+        &["ctrl-r"],
+        "reject draft",
+    ),
     // [chat]
     // chat/mod.rs:598.
     row(
@@ -3198,6 +3208,7 @@ mod tests {
         Act::BoxesTools,
         Act::BoxesInstall,
         Act::BoxesCancel,
+        Act::DraftReject,
     ];
 
     /// `act`'s index in [`ALL`]. No wildcard arm: a new variant fails to compile here until it is
@@ -3465,6 +3476,7 @@ mod tests {
             Act::BoxesTools => 258,
             Act::BoxesInstall => 259,
             Act::BoxesCancel => 260,
+            Act::DraftReject => 261,
         }
     }
 
@@ -3509,7 +3521,8 @@ mod tests {
         // slot, 256.
         // MOD-132 M3 P8: `backlog.runs.collect`, 258.
         // MOD-179 M2: `settings.boxes.tools`, `install` and `cancel`, 261.
-        assert_eq!(CATALOGUE.len(), 261);
+        // MOD-112 M5 D12: `backlog.item.reject_draft`, 262.
+        assert_eq!(CATALOGUE.len(), 262);
         let acts: HashSet<Act> = CATALOGUE.iter().map(|row| row.act).collect();
         assert_eq!(acts.len(), CATALOGUE.len(), "an act has two rows");
         for row in CATALOGUE {
@@ -4016,6 +4029,8 @@ mod tests {
                 Act::FieldLineDown,
                 Act::FieldPageUp,
                 Act::FieldPageDown,
+                // MOD-112 M5 D12: the item form's reject, offered while its fields capture.
+                Act::DraftReject,
             ])
         );
     }

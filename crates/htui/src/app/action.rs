@@ -3,7 +3,7 @@
 //! A view never mutates the shell: it emits an [`Action`] through
 //! [`Ctx::emit`](crate::app::Ctx::emit) and `App::update` is the single place that applies it.
 
-use htui_core::model::{ItemId, RequirementId, RunId, StepId, WorkspaceSummary};
+use htui_core::model::{DraftRef, ItemId, RequirementId, RunId, StepId, WorkspaceSummary};
 
 use crate::editor::ExternalEdit;
 use crate::store_worker::{ReplyEnvelope, StoreRequest};
@@ -191,6 +191,16 @@ pub enum RevealTarget {
         /// Its key, e.g. `R-STO-8`.
         key: String,
     },
+    /// MOD-112 M5 D12: a pending draft, opened by the Backlog as the new-item form prefilled in
+    /// the draft's target project, where a person accepts or rejects it.
+    Draft {
+        /// The draft.
+        draft: DraftRef,
+        /// The proposing item: the waiting row's.
+        item: ItemId,
+        /// The draft's reference, `draft:7`.
+        key: String,
+    },
 }
 
 impl RevealTarget {
@@ -198,7 +208,7 @@ impl RevealTarget {
     #[must_use]
     pub const fn kind(&self) -> RevealKind {
         match self {
-            Self::Item { .. } | Self::Step { .. } => RevealKind::Item,
+            Self::Item { .. } | Self::Step { .. } | Self::Draft { .. } => RevealKind::Item,
             Self::Requirement { .. } => RevealKind::Requirement,
         }
     }
@@ -207,7 +217,10 @@ impl RevealTarget {
     #[must_use]
     pub fn key(&self) -> &str {
         match self {
-            Self::Item { key, .. } | Self::Step { key, .. } | Self::Requirement { key, .. } => key,
+            Self::Item { key, .. }
+            | Self::Step { key, .. }
+            | Self::Requirement { key, .. }
+            | Self::Draft { key, .. } => key,
         }
     }
 }
@@ -259,5 +272,22 @@ mod tests {
         };
         assert_eq!(reopen.kind(), RevealKind::Item);
         assert_eq!(reopen.key(), "FEAT-2");
+    }
+
+    /// MOD-112 M5 D12: a draft reveal is routed to the Backlog, as an item's is, and its key is
+    /// the draft's reference.
+    #[test]
+    fn a_draft_target_routes_as_an_item_and_keys_by_its_reference() {
+        let draft = DraftRef {
+            number: 7,
+            id: htui_core::model::DraftId::new(),
+        };
+        let target = RevealTarget::Draft {
+            draft,
+            item: ItemId::new(),
+            key: draft.to_string(),
+        };
+        assert_eq!(target.kind(), RevealKind::Item);
+        assert_eq!(target.key(), "draft:7");
     }
 }

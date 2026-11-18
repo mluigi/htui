@@ -1,7 +1,8 @@
 //! The waiting-on-you list (MOD-69 plan D6, D7; `R-TUI-11`): every row of the shell's last
 //! `Waiting` reply, read straight from `ctx.top_bar.waiting`, so the list holds nothing but its
 //! cursor and refreshes on every tick with no request of its own. `Enter` reveals the row's step;
-//! the Runs pane stays the one place that answers (PRD scope).
+//! the Runs pane stays the one place that answers (PRD scope). A `draft` row's `Enter` reveals the
+//! draft instead, which the Backlog opens as a prefilled item form (MOD-112 M5 D12).
 //!
 //! Drawn on the MOD-115 kit: [`Modal`] is the frame, `kit::list` the rows (the `▌` gutter and the
 //! selection band mark the cursor), `kit::empty` the empty state, and the key hint sits on the
@@ -133,12 +134,21 @@ impl WaitingList {
             return;
         };
         ctx.emit(Action::Overlay(OverlayAction::Close));
-        ctx.emit(Action::Reveal(RevealTarget::Step {
-            item: row.item,
-            key: row.item_key.clone(),
-            run: row.run,
-            step: row.step,
-        }));
+        // MOD-112 M5 D12: a draft row opens the Backlog's form on the draft, not its step.
+        let target = match row.reason {
+            WaitingReason::Draft(draft) => RevealTarget::Draft {
+                draft,
+                item: row.item,
+                key: draft.to_string(),
+            },
+            _ => RevealTarget::Step {
+                item: row.item,
+                key: row.item_key.clone(),
+                run: row.run,
+                step: row.step,
+            },
+        };
+        ctx.emit(Action::Reveal(target));
     }
 
     /// The note lines under the list: the reading line before the first reply, and the offline
@@ -228,7 +238,17 @@ fn step_text(row: &WaitingRow) -> &str {
 /// The text a row shows: its own, and (MOD-132 M3 P10) on a `collect` row the key that answers
 /// it, ` - <key> collects it` through the Runs pane's browse stack, so a rebound key is the one
 /// named, or ` - ` and where to bind one.
+///
+/// MOD-112 M5 D12: a `draft` row names the list's own open key, ` - <key>: accept or reject`,
+/// since `Enter` there opens the draft's form; nothing when that key is unbound.
 fn shown_text<'a>(row: &'a WaitingRow, keys: &Keys) -> Cow<'a, str> {
+    if let WaitingReason::Draft(_) = row.reason {
+        return keys
+            .label(views::WAITING_LIST, Act::WaitingOpen)
+            .map_or(Cow::Borrowed(&row.text), |key| {
+                Cow::Owned(format!("{} - {key}: accept or reject", row.text))
+            });
+    }
     if row.reason != WaitingReason::Collect {
         return Cow::Borrowed(&row.text);
     }
@@ -396,7 +416,7 @@ mod tests {
     use chrono::DateTime;
     use crossterm::event::{KeyCode, KeyModifiers};
     use htui_core::fixtures::ids;
-    use htui_core::model::{ItemId, ProjectRef, RunId, StepId, WorkspaceId};
+    use htui_core::model::{DraftId, DraftRef, ItemId, ProjectRef, RunId, StepId, WorkspaceId};
     use htui_worker::WaitingReason;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
@@ -931,6 +951,81 @@ mod tests {
         let mut list = WaitingList::new();
         assert_eq!(bench.code(&mut list, KeyCode::Enter), Handled::Consumed);
         assert_closes_then_reveals(&bench.emit.take(), &ws);
+    }
+
+    /// A draft `item_create` proposed from `key`'s plan step (MOD-112 M5 D11).
+    fn draft(key: &str, item: ItemId, number: i64) -> WaitingRow {
+        let draft = DraftRef {
+            number,
+            id: DraftId::new(),
+        };
+        WaitingRow {
+            reason: WaitingReason::Draft(draft),
+            text: format!("{draft} \u{b7} agy \u{b7} FEAT \u{b7} Parse the flag"),
+            ..gate(key, item)
+        }
+    }
+
+    /// MOD-112 M5 D12: `Enter` on a draft row closes the list and reveals the draft, keyed by
+    /// its reference, for the Backlog's prefilled form.
+    #[test]
+    fn enter_on_a_draft_row_reveals_the_draft() {
+        let row = draft("ANA-2", ids::HTUI_ANA_2, 7);
+        let WaitingReason::Draft(proposed) = row.reason else {
+            panic!("a draft row")
+        };
+        let bench = Bench::over(Some(view(vec![row.clone()])));
+        let mut list = WaitingList::new();
+        assert_eq!(bench.code(&mut list, KeyCode::Enter), Handled::Consumed);
+        match bench.emit.take().as_slice() {
+            [
+                Action::Overlay(OverlayAction::Close),
+                Action::Reveal(target),
+            ] => {
+                assert_eq!(
+                    *target,
+                    RevealTarget::Draft {
+                        draft: proposed,
+                        item: row.item,
+                        key: "draft:7".to_owned(),
+                    }
+                );
+                assert_eq!(target.key(), "draft:7");
+            }
+            other => panic!("expected Close then Reveal: {other:?}"),
+        }
+    }
+
+    /// D12: a permission row beside a draft still reveals its step.
+    #[test]
+    fn enter_on_a_permission_row_still_reveals_its_step() {
+        let rows = vec![
+            permission("ANA-2", ids::HTUI_ANA_2),
+            draft("ANA-2", ids::HTUI_ANA_2, 1),
+        ];
+        let bench = Bench::over(Some(view(rows.clone())));
+        let mut list = WaitingList::new();
+        assert_eq!(bench.code(&mut list, KeyCode::Enter), Handled::Consumed);
+        assert_closes_then_reveals(&bench.emit.take(), &rows[0]);
+    }
+
+    /// D12: a draft row says what `Enter` does with it, through the list's own stack, and only
+    /// a draft row says it.
+    #[test]
+    fn a_draft_row_names_the_open_key() {
+        let row = draft("ANA-2", ids::HTUI_ANA_2, 7);
+        assert_eq!(
+            shown_text(&row, Keys::compiled()),
+            "draft:7 \u{b7} agy \u{b7} FEAT \u{b7} Parse the flag - Enter: accept or reject"
+        );
+        let unbound = crate::keys::load_str("version = 2\n[waiting]\nopen = []\n").expect("loads");
+        assert_eq!(
+            shown_text(&row, &unbound),
+            "draft:7 \u{b7} agy \u{b7} FEAT \u{b7} Parse the flag",
+            "an unbound open key is not named"
+        );
+        let gate = gate("ANA-2", ids::HTUI_ANA_2);
+        assert_eq!(shown_text(&gate, Keys::compiled()), "gate");
     }
 
     /// MOD-147 D11: the key column draws each row's display key, widened to the longest.
