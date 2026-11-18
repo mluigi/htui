@@ -25,14 +25,22 @@ pub struct Classified<'c> {
     pub blocked: Vec<&'c ItemSummary>,
     /// The children whose latest graph run is live (and is not one of this step's).
     pub busy: Vec<&'c ItemSummary>,
+    /// MOD-143 R1 F1: the children rule 2 skipped whose run under an earlier attempt of this node
+    /// ended `done`. Nothing is created for them and they count toward no cap, but they keep
+    /// [`RunFailure::SubgraphNoChildren`] away: a node re-entered after its children finished (a
+    /// loop back through it, or a retry once the person closed every failed child) settles
+    /// `done` rather than refusing.
+    pub done_before: Vec<ItemId>,
 }
 
 /// MOD-143 S11: every child of `children` (the parent item's, in `item_children` order) sorted
-/// against `existing` (the parent run's child runs), `step` (the subgraph row) and `project` (the
-/// parent run's), first rule wins:
+/// against `existing` (the parent run's child runs), `step` (the subgraph row), `earlier` (the
+/// run's earlier subgraph rows at this node's position) and `project` (the parent run's), first
+/// rule wins:
 /// 1. it already has a run under `step` → `existing` (a closed or finished child included: its
 ///    run is the node's, and the outcome reads it);
-/// 2. `closed`, or its state is finished (`done`, `landing`, `landing refused`) → skipped;
+/// 2. `closed`, or its state is finished (`done`, `landing`, `landing refused`) → skipped, and
+///    also `done_before` when a run of it under one of `earlier` ended `done` (R1 F1);
 /// 3. another project → `elsewhere`;
 /// 4. `blocked` → `blocked`;
 /// 5. its latest graph run is live → `busy`;
@@ -44,6 +52,7 @@ pub fn classify<'c>(
     children: &'c [ItemSummary],
     existing: &[Run],
     step: StepId,
+    earlier: &[StepId],
     project: ProjectId,
 ) -> Classified<'c> {
     let under: Vec<ItemId> = existing
@@ -58,6 +67,14 @@ pub fn classify<'c>(
             continue;
         }
         if child.status == Status::Closed || child.state().is_finished() {
+            let done_before = existing.iter().any(|run| {
+                run.item_id == Some(child.id)
+                    && run.status == RunStatus::Done
+                    && run.parent_step_id.is_some_and(|at| earlier.contains(&at))
+            });
+            if done_before {
+                out.done_before.push(child.id);
+            }
             continue;
         }
         let list = if child.project_id != project {
@@ -82,7 +99,7 @@ pub fn classify<'c>(
 /// MOD-143 S11: the refusal of subgraph node `node` over `classified`, in this order:
 /// [`RunFailure::SubgraphChildElsewhere`], [`RunFailure::SubgraphChildrenBlocked`],
 /// [`RunFailure::SubgraphChildrenBusy`] (each listing every key), then
-/// [`RunFailure::SubgraphNoChildren`] when `existing + create == 0`, then
+/// [`RunFailure::SubgraphNoChildren`] when `existing + create + done_before == 0`, then
 /// [`RunFailure::SubgraphOverCap`] when `existing + create > max_child_runs`. `None` admits.
 #[must_use]
 pub fn refusal(node: &str, classified: &Classified<'_>, max_child_runs: u32) -> Option<RunFailure> {
@@ -111,7 +128,7 @@ pub fn refusal(node: &str, classified: &Classified<'_>, max_child_runs: u32) -> 
         });
     }
     let children = classified.existing.len() + classified.create.len();
-    if children == 0 {
+    if children + classified.done_before.len() == 0 {
         return Some(RunFailure::SubgraphNoChildren {
             node: node.to_owned(),
         });
@@ -229,7 +246,7 @@ mod tests {
             run_of(children[10].id, Some(StepId::new()), RunStatus::Failed),
             run_of(children[9].id, None, RunStatus::Failed),
         ];
-        let sorted = classify(&children, &existing, step, ids::PROJECT_HTUI);
+        let sorted = classify(&children, &existing, step, &[], ids::PROJECT_HTUI);
         let keys = |list: &[&ItemSummary]| list.iter().map(|c| c.key.clone()).collect::<Vec<_>>();
         assert_eq!(sorted.existing, [children[0].id, unlinked]);
         assert_eq!(keys(&sorted.elsewhere), ["FAR", "FAR-BLOCKED"]);
@@ -255,7 +272,7 @@ mod tests {
         let refused = |children: Vec<ItemSummary>, max: u32| {
             refusal(
                 "kids",
-                &classify(&children, &[], step, ids::PROJECT_HTUI),
+                &classify(&children, &[], step, &[], ids::PROJECT_HTUI),
                 max,
             )
         };
@@ -301,7 +318,7 @@ mod tests {
         // An existing child counts toward the cap and keeps `no_children` away.
         let ran = [run_of(open.id, Some(step), RunStatus::Done)];
         let only = [open];
-        let sorted = classify(&only, &ran, step, ids::PROJECT_HTUI);
+        let sorted = classify(&only, &ran, step, &[], ids::PROJECT_HTUI);
         assert_eq!(refusal("kids", &sorted, 1), None);
         assert_eq!(
             refusal("kids", &sorted, 0),
@@ -309,6 +326,36 @@ mod tests {
                 node: node(),
                 children: 1,
                 max: 0,
+            })
+        );
+    }
+
+    /// R1 F1: a finished child whose run under an earlier attempt ended `done` is `done_before`,
+    /// and keeps `no_children` away; one whose earlier run failed, or ran under another node, is
+    /// not. Nothing is created for either, and neither counts toward the cap.
+    #[test]
+    fn a_child_done_under_an_earlier_attempt_keeps_no_children_away() {
+        let (step, before, other) = (StepId::new(), StepId::new(), StepId::new());
+        let done = child("DONE", Status::Open, Some(RunStatus::Done));
+        let shut = child("SHUT", Status::Closed, Some(RunStatus::Failed));
+        let elsewhere = child("ELSEWHERE", Status::Open, Some(RunStatus::Done));
+        let children = [done.clone(), shut.clone(), elsewhere.clone()];
+        let runs = [
+            run_of(done.id, Some(before), RunStatus::Done),
+            run_of(shut.id, Some(before), RunStatus::Failed),
+            run_of(elsewhere.id, Some(other), RunStatus::Done),
+        ];
+        let sorted = classify(&children, &runs, step, &[before], ids::PROJECT_HTUI);
+        assert_eq!(sorted.done_before, [done.id]);
+        assert!(sorted.existing.is_empty() && sorted.create.is_empty());
+        assert_eq!(refusal("kids", &sorted, 0), None, "settles, at any cap");
+
+        let sorted = classify(&children[1..], &runs, step, &[before], ids::PROJECT_HTUI);
+        assert!(sorted.done_before.is_empty());
+        assert_eq!(
+            refusal("kids", &sorted, 8),
+            Some(RunFailure::SubgraphNoChildren {
+                node: "kids".to_owned()
             })
         );
     }

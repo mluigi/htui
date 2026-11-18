@@ -3338,7 +3338,7 @@ where
     /// MOD-143 S12: [`Self::cancel_stopped`] of a run read `waiting`, over the store's
     /// [`cancel_waiting_run`](htui_core::store::WorkerStore::cancel_waiting_run): a waiting run
     /// holds no lease either, and its subgraph step is cancelled with the run. Its live child runs
-    /// are cancelled first ([`Self::cancel_live_children`]).
+    /// are cancelled once its own CAS has ([`Self::cancel_live_children`]).
     async fn cancel_waiting(&self, row: &Run) -> Result<CommandOutcome, EngineError> {
         self.cancel_lease_less(row).await
     }
@@ -3387,9 +3387,10 @@ where
     }
 
     /// [`Self::cancel_stopped`]'s and [`Self::cancel_waiting`]'s one body, over the store CAS of
-    /// `row.status` (`stopped` or, MOD-143 S12, `waiting`). Before the CAS, a run on this box or
-    /// on none has its live child runs cancelled ([`Self::cancel_live_children`]; a stopped run
-    /// with children was waiting at a subgraph node when its workspace stopped it).
+    /// `row.status` (`stopped` or, MOD-143 S12, `waiting`). After a successful CAS, the run's
+    /// live child runs are cancelled ([`Self::cancel_live_children`]; a stopped run with children
+    /// was waiting at a subgraph node when its workspace stopped it); a refused CAS cascades
+    /// nothing (R1 F6).
     async fn cancel_lease_less(&self, row: &Run) -> Result<CommandOutcome, EngineError> {
         let parked = row.status;
         let position = self.resting(row).await?.position;
@@ -3407,7 +3408,6 @@ where
             Some(box_id) if box_id == self.parts.box_id => Some(box_id),
             Some(_) => return Err(on_another_box(row.id)),
         };
-        Box::pin(self.cancel_live_children(row.id)).await?;
         let now = self.now();
         let cancelled = if parked == RunStatus::Waiting {
             self.parts.store.cancel_waiting_run(row.id, on, now).await?
@@ -3423,6 +3423,7 @@ where
             }
             return self.cancel_leased(&row).await;
         }
+        Box::pin(self.cancel_live_children(row.id)).await?;
         if on.is_some() {
             self.cleanup_walk(row.id).await?;
         }
@@ -3626,7 +3627,20 @@ where
     {
         let times = self.lease_times();
         let (store, owner) = (self.parts.store, self.parts.owner);
-        let beat = recover::heartbeat(|ttl| store.refresh_lease(run, owner, ttl), until, times);
+        let beat = async move {
+            let beat =
+                recover::heartbeat(|ttl| store.refresh_lease(run, owner, ttl), until, times).await;
+            // MOD-143 R1 F5: the walk's own `wait_the_run` releases the lease in `wait_run`, so a
+            // refresh queued behind that write answers `false`. A run read `waiting` is that park,
+            // not a taken lease: the beat goes quiet, and the walk that wrote it ends on its own
+            // (`Left` below). A stranger's writes would still fence the walk there.
+            if beat == Heartbeat::Abandoned
+                && matches!(store.run(run).await, Ok(Some(row)) if row.status == RunStatus::Waiting)
+            {
+                std::future::pending::<()>().await;
+            }
+            beat
+        };
         // Both boxed: `select` needs `Unpin`, and dropping `select`'s output does not drop a
         // stack-pinned walk (blueprint H-11). A boxed one goes when its box does.
         match futures::future::select(Box::pin(walk), Box::pin(beat)).await {
@@ -5793,11 +5807,15 @@ where
     /// MOD-143 S11, S12: one pass over a subgraph row (`Cursor::Children`).
     /// 1. A `pending` or `stopped` row moves to `running`.
     /// 2. The parent item's children are classified ([`crate::subgraph::classify`]) against the
-    ///    run's child runs, and refused in S11's order ([`crate::subgraph::refusal`]).
+    ///    run's child runs and the node's earlier rows, and refused in S11's order
+    ///    ([`crate::subgraph::refusal`]). A re-entry with nothing to create whose earlier rows'
+    ///    children ended `done` is no refusal: it reads no run under the row, so 5 settles it
+    ///    `done` (R1 F1).
     /// 3. Every missing child's `NewRun` is built before any is written
     ///    ([`graph::child_run`]); a child that cannot be built refuses the node
-    ///    ([`RunFailure::SubgraphChildRefused`]). Then each is created; a `child_run_exists`
-    ///    refusal is a race this walk lost and is skipped, any other `Constraint` refuses the node.
+    ///    ([`RunFailure::SubgraphChildRefused`]). Then each is created; a refusal of an item that
+    ///    now has a run under the row is a race this walk lost and is skipped, any other
+    ///    `Constraint` refuses the node ([`Self::create_children`]).
     /// 4. A refusal fails the row with its sentence (`interrupt_step`), then blocks the item and
     ///    fails the run ([`Self::block_and_fail`]): `Rest { Failed }`.
     /// 5. The step's child runs are read again ([`crate::subgraph::outcome`]): any live is
@@ -5830,7 +5848,23 @@ where
         let item = Self::item_of(row)?;
         let children = self.parts.store.item_children(item).await?;
         let runs = self.parts.store.child_runs(run).await?;
-        let classified = crate::subgraph::classify(&children, &runs, step.id, row.project_id);
+        // MOD-143 R1 F1: the node's earlier rows, whose `done` children keep a re-entry (a loop
+        // back through the node, a retry) from reading as a node with no children.
+        let earlier: Vec<StepId> = self
+            .parts
+            .store
+            .run_steps(run)
+            .await?
+            .into_iter()
+            .filter(|row| {
+                row.role == StepRole::Subgraph
+                    && row.position == phase.position
+                    && row.id != step.id
+            })
+            .map(|row| row.id)
+            .collect();
+        let classified =
+            crate::subgraph::classify(&children, &runs, step.id, &earlier, row.project_id);
         let mut refused =
             crate::subgraph::refusal(&phase.name, &classified, snapshot.settings.max_child_runs);
         if refused.is_none() {
@@ -5951,9 +5985,12 @@ where
         }
     }
 
-    /// MOD-143 S12: `built` created in order. A `child_run_exists` refusal is a race another walk
-    /// of this node won, and is skipped; any other `Constraint` is the node's refusal, which the
-    /// caller writes (the children created before it are cancelled with the run, `end_run`).
+    /// MOD-143 S12: `built` created in order. A race another walk of this node won is skipped:
+    /// a `child_run_exists` refusal, or (R1 F4) any `Constraint` on an item the step's child runs,
+    /// read again, now hold (`create_run` checks the item startable before the parent link, so
+    /// the winner's live run reads as "not startable" first). Any other `Constraint` is the
+    /// node's refusal, which the caller writes (the children created before it are cancelled
+    /// with the run, `end_run`).
     async fn create_children(
         &self,
         phase: &SnapshotPhase,
@@ -5967,6 +6004,18 @@ where
                 Err(StoreError::Constraint(sentence))
                     if sentence == htui_core::store::traits::child_run_exists(step.id, item) => {}
                 Err(StoreError::Constraint(reason)) => {
+                    let raced = self
+                        .parts
+                        .store
+                        .child_runs(step.run_id)
+                        .await?
+                        .iter()
+                        .any(|run| {
+                            run.parent_step_id == Some(step.id) && run.item_id == Some(item)
+                        });
+                    if raced {
+                        continue;
+                    }
                     return Ok(Some(RunFailure::SubgraphChildRefused {
                         node: phase.name.clone(),
                         item: key,
@@ -15645,6 +15694,53 @@ mod tests {
             !harness.orch.dead_walks.contains(run),
             "plan D140: an abandoned walk's lease is the stranger's, so it is never a dead walk"
         );
+    }
+
+    /// MOD-143 R1 F5: the walk's own `wait_run` (`running -> waiting`, the lease released) makes
+    /// the heartbeat's next refresh answer `false`. That is the walk's park, not a taken lease:
+    /// the walk ends with its own answer, no guard is released, and the run stays `waiting`.
+    #[tokio::test(start_paused = true)]
+    async fn a_refresh_refused_after_the_walks_own_wait_does_not_abandon() {
+        let harness = Harness::new().await;
+        let (run, _) = started(&harness).await;
+        let now = harness.orch.clock.now();
+        let times = crate::recover::LeaseTimes::from_app(&BTreeMap::new());
+        let store = &harness.orch.store;
+        let owner = harness.orch.owner();
+        assert!(
+            store
+                .transition_run(run, RunStatus::AwaitingApproval, RunStatus::Running, now)
+                .await
+                .expect("MemStore takes the move")
+        );
+        assert!(
+            store
+                .take_lease(run, ids::BOX, owner, times.ttl)
+                .await
+                .expect("MemStore takes the lease")
+        );
+        harness_engine!(harness.orch, engine);
+
+        let walk = async {
+            assert!(
+                store
+                    .wait_run(run, owner)
+                    .await
+                    .expect("MemStore takes the wait"),
+                "the walk's lease is its own"
+            );
+            // Long enough for the heartbeat to refresh after the wait, and be refused.
+            tokio::time::sleep(times.refresh * 3).await;
+            Ok::<_, EngineError>(7)
+        };
+        let walked = engine
+            .walk_leased(run, engine.fresh_until(), walk)
+            .await
+            .expect("the walk's own wait is no abandon");
+        assert_eq!(walked, 7);
+        assert_eq!(harness.orch.isolator.releases(), 0, "no guard is released");
+        assert_eq!(harness.orch.run(run).await.status, RunStatus::Waiting);
+        assert!(!harness.orch.dead_walks.contains(run));
     }
 
     /// MOD-40 review: a walk whose run another process adopted **mid-session** is refused by the
@@ -32597,6 +32693,8 @@ mod tests {
             side: bool,
             /// A `fails` edge `kids → plan`, `loop_limit = 1`.
             fails_to_plan: bool,
+            /// A `fails` edge `review → plan`, `loop_limit = 1`: a loop back through `kids`.
+            review_fails_to_plan: bool,
             /// `kids`' `retry_limit`.
             kids_retry: i32,
             /// The run's workspace.
@@ -32614,6 +32712,7 @@ mod tests {
                     runs: Vec::new(),
                     side: false,
                     fails_to_plan: false,
+                    review_fails_to_plan: false,
                     kids_retry: 0,
                     workspace: None,
                     kids: |_| {},
@@ -32758,6 +32857,9 @@ mod tests {
             }
             if shape.fails_to_plan {
                 edges.push(edge(umbrella_graph, kids.id, plan.id, EdgeKind::Fails));
+            }
+            if shape.review_fails_to_plan {
+                edges.push(edge(umbrella_graph, review.id, plan.id, EdgeKind::Fails));
             }
             data.phases.extend([build, plan, kids, review]);
             data.edges.extend(edges);
@@ -33129,6 +33231,126 @@ mod tests {
                 Some("children_failed: subgraph node `kids`: `KID-3` did not finish done")
             );
             assert_eq!(one_run_per_item(&f, run).await.len(), 3);
+        }
+
+        /// MOD-143 R1 F1: a `fails` edge `review → plan` loops back through `kids` after every
+        /// child ended `done`. The new `kids` row has nothing to create and no run of its own, but
+        /// its earlier attempt's children all ended `done`: it settles `done`, no child run is
+        /// written, and the walk goes on to `review`.
+        #[tokio::test]
+        async fn re_entering_a_finished_subgraph_node_settles_it_done() {
+            let f = family(Shape {
+                review_fails_to_plan: true,
+                ..Shape::default()
+            })
+            .await;
+            let (run, _) = start(&f).await;
+            walk_children(&f, run).await;
+            let orch = &f.harness.orch;
+            orch.script("review", 1, ScriptedStep::failing(StopReason::Refusal));
+            let woken = wake(&f, run).await.expect("every child is done");
+            assert_eq!(woken.run, RunStatus::Done, "{woken:?}");
+            let steps = orch.steps(run).await;
+            assert!(
+                steps
+                    .iter()
+                    .any(|step| step.phase_name == "review" && step.attempt == 2),
+                "the loop ran `review` again: {steps:?}"
+            );
+            let again = kids_step(&f, run).await;
+            assert_eq!((again.attempt, again.status), (2, StepStatus::Done));
+            let runs = one_run_per_item(&f, run).await;
+            assert_eq!(runs.len(), 3, "nothing ran again: {runs:?}");
+            assert!(
+                runs.iter()
+                    .all(|child| child.parent_step_id != Some(again.id))
+            );
+            assert_ne!(
+                orch.item(f.umbrella).await.status,
+                Status::Blocked,
+                "the umbrella is not blocked"
+            );
+        }
+
+        /// MOD-143 R1 F1: `retry_limit 1`, one child fails, and the person closes it before the
+        /// wake. The retry has nothing to create, and the earlier attempt's other children ended
+        /// `done`: the retry settles `done`, and the walk goes on to `review`.
+        #[tokio::test]
+        async fn a_retry_after_every_failed_child_was_closed_settles_done() {
+            let f = family(Shape {
+                kids_retry: 1,
+                ..Shape::default()
+            })
+            .await;
+            let (run, _) = start(&f).await;
+            let orch = &f.harness.orch;
+            orch.script("build", 1, ScriptedStep::failing(StopReason::Refusal));
+            claim(&f, child_of(&f, run, f.kids[1]).await.id)
+                .await
+                .expect("the child walks");
+            orch.script("build", 1, ScriptedStep::done_with_output("built"));
+            walk_children(&f, run).await;
+            f.harness
+                .dispatch(Command::CloseOut {
+                    item: f.kids[1],
+                    resolution: htui_core::model::Resolution::Withdrawn,
+                    names: None,
+                    reconfirm: Vec::new(),
+                })
+                .await
+                .expect("the failed child closes");
+            let woken = wake(&f, run).await.expect("every child ended");
+            assert_eq!(woken.run, RunStatus::Done, "{woken:?}");
+            let retry = kids_step(&f, run).await;
+            assert_eq!((retry.attempt, retry.status), (2, StepStatus::Done));
+            assert_eq!(one_run_per_item(&f, run).await.len(), 3);
+        }
+
+        /// MOD-143 R1 F4: a child run created under the step after the classify (another walk of
+        /// the node won the race) makes `create_run` refuse the item as not startable, which is
+        /// checked before the parent link. The engine reads the step's child runs again and
+        /// skips the item rather than refusing the node.
+        #[tokio::test]
+        async fn a_child_run_raced_in_under_the_step_is_skipped() {
+            let f = family(Shape::default()).await;
+            let (run, step) = died_after_plan(&f, Some(StepStatus::Running)).await;
+            let step = step.expect("the row was created");
+            let parent = f.harness.orch.run(run).await;
+            let snapshot = crate::command::snapshot_of(&parent).expect("the snapshot decodes");
+            let phase = snapshot
+                .phases
+                .iter()
+                .find(|phase| phase.subgraph.is_some())
+                .expect("the node froze its child graph");
+            let frozen = &phase.subgraph.as_ref().expect("a subgraph node").graph;
+            let row = f
+                .harness
+                .orch
+                .steps(run)
+                .await
+                .into_iter()
+                .find(|row| row.id == step)
+                .expect("the step is the run's");
+            let item = f.harness.orch.item(f.kids[0]).await;
+            let built = crate::graph::child_run(
+                store(&f),
+                frozen,
+                &parent,
+                &row,
+                &item,
+                f.harness.orch.clock.now(),
+            )
+            .await
+            .expect("the child run builds");
+            let won = created_by_hand(&f, run, step, f.kids[0]).await;
+            harness_engine!(f.harness.orch, engine);
+            let refused = engine
+                .create_children(phase, &row, vec![(item.key.clone(), built)])
+                .await
+                .expect("no store error");
+            assert_eq!(refused, None, "the raced-in child is skipped");
+            assert_eq!(child_of(&f, run, f.kids[0]).await.id, won);
+            assert_eq!(one_run_per_item(&f, run).await.len(), 1);
         }
 
         /// A refusal: the run fails with `failure` at the node, the item is blocked with the
