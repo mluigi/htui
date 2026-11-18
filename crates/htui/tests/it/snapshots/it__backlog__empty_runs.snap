@@ -2,7 +2,7 @@
 source: crates/htui/tests/it/backlog.rs
 expression: frame
 ---
-Platform   ¹Backlog    2 working · 2 waiting · memory · DESKTOP-HTUI ·  F9  about   ?  keys · ⌫ back
+Platform   ¹Backlog    2 working · 4 waiting · memory · DESKTOP-HTUI ·  F9  about   ?  keys · ⌫ back
 ╭─ Backlog (11) ──────────────────────────────────────╮╭─ ANA-2 · Orchestrator step graphs…‹ Runs ›╮
 │ ▾ Platform (0)                                      ││                                           │
 │ ▾ htui (8)                                          ││                                           │

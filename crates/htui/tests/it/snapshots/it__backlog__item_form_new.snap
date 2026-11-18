@@ -2,7 +2,7 @@
 source: crates/htui/tests/it/backlog.rs
 expression: frame
 ---
-Platform   ¹Backlog            2 working · 2 waiting · memory · DESKTOP-HTUI ·  F9  about   F1  keys
+Platform   ¹Backlog            2 working · 4 waiting · memory · DESKTOP-HTUI ·  F9  about   F1  keys
 ╭─ Backlog (11) ──────────────────────────────────────╮╭─ New item · htui ─────────────────────────╮
 │ ▾ Platform (0)                                      ││ project    ‹ htui ›                       │
 │ ▾ htui (8)                                          ││ kind       ‹ ANA analysis ›               │

@@ -1,5 +1,5 @@
 ---
-source: crates/htui/tests/state_cli_pg.rs
+source: crates/htui/tests/it/state_cli_pg.rs
 expression: run.pretty()
 ---
 {
@@ -21,6 +21,19 @@ expression: run.pretty()
   "working": 1,
   "permissions_known": true,
   "rows": [
+    {
+      "reason": "close_out",
+      "item_key": "ANA-1",
+      "project": "htui",
+      "qualified_key": "htui:ANA-1",
+      "item_id": "01a06490-d340-7000-8000-000000000800",
+      "run_id": "01a06490-e2e2-7000-8000-000000000c02",
+      "step_id": null,
+      "step": null,
+      "text": "finished: close it out",
+      "since": "[timestamp]",
+      "age_seconds": "[age]"
+    },
     {
       "reason": "unblock",
       "item_key": "FEAT-2",

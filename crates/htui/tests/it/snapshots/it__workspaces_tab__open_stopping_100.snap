@@ -2,7 +2,7 @@
 source: crates/htui/tests/it/workspaces_tab.rs
 expression: frame
 ---
-Platform   ¹Workspaces          2 working · 2 waiting · memory · DESKTOP-HTUI ·  F9  about   ?  keys
+Platform   ¹Workspaces          2 working · 4 waiting · memory · DESKTOP-HTUI ·  F9  about   ?  keys
 ╭─ Workspaces ───────────────────────────────────╮╭─ Platform ─────────────────────────── overview ╮
 │ ▾ Graphics  ○ stopped · 1 held                 ││● open · 1 running · stopping…                  │
 │     overview                                   ││                                                │
@@ -26,9 +26,9 @@ Platform   ¹Workspaces          2 working · 2 waiting · memory · DESKTOP-HTU
 │                                                ││                                                │
 │                                                ││Projects                                        │
 │                                                ││htui  no repos yet                              │
-│                                                ││  8 items · 1 running · 2 waiting               │
+│                                                ││  8 items · 1 running · 3 waiting               │
 │                                                ││agy   no repos yet                              │
-│                                                ││  3 items · 0 running · 0 waiting               │
+│                                                ││  3 items · 0 running · 1 waiting               │
 │                                                ││                                                │
 │                                                ││                                                │
 ╰─o open · s force stop · r resume · N new …─────╯╰────────────────────────────────────────────────╯

@@ -341,8 +341,8 @@ async fn the_top_bar_counts_working_and_waiting() {
 
     let mut harness = platform(&store).await;
     // MOD-144's demo: RUN_2 (FEAT-3) and RUN_4 (FEAT-1) work; FEAT-2 (blocked) and TOOL-1 (its
-    // parked RUN_5) wait.
-    assert_eq!(top_bar(&mut harness), "2 working · 2 waiting · memory");
+    // parked RUN_5) wait, and so do MOD-135 S11's `htui` and `agy` ANA-1 (their close-out).
+    assert_eq!(top_bar(&mut harness), "2 working · 4 waiting · memory");
 }
 
 /// Plan D5: the parked run moves from working to waiting, and the list grows by its gate row.
@@ -352,7 +352,7 @@ async fn a_park_shows_on_the_next_refresh_tick() {
     let mut harness = platform(&store).await;
     park_ana_2(&store).await;
     refresh(&mut harness).await;
-    assert_eq!(top_bar(&mut harness), "2 working · 3 waiting · memory");
+    assert_eq!(top_bar(&mut harness), "2 working · 5 waiting · memory");
     assert_eq!(harness.app().status, None);
 }
 
@@ -378,6 +378,9 @@ async fn the_open_list_follows_a_park_without_reopening() {
     let store = MemStore::demo();
     let mut harness = platform(&store).await;
     harness.key("ctrl-w");
+    // MOD-135 S11: `htui:ANA-1`'s close-out row is first; highlight the `FEAT-2` row below it,
+    // which the park's `ANA-2` row sorts above.
+    harness.key("j");
     let before = harness.render();
     // MOD-147 D11: Platform's members are seeded alike, so every key prints qualified.
     assert!(before.contains("\u{258c} htui:FEAT-2"), "{before}");
@@ -401,6 +404,8 @@ async fn enter_opens_the_rows_step_in_the_runs_pane() {
     refresh(&mut harness).await;
 
     harness.key("ctrl-w");
+    // MOD-135 S11: `htui:ANA-1`'s close-out row sorts first; the gate row is the second.
+    harness.key("j");
     harness.key("enter");
     harness.drive_to_end().await;
     assert!(harness.app().overlays.is_empty());
@@ -478,7 +483,7 @@ async fn a_workspace_items_gate_is_listed_first() {
     let mut harness = platform(&store).await;
     park_ws_1(&store).await;
     refresh(&mut harness).await;
-    assert_eq!(top_bar(&mut harness), "2 working · 3 waiting · memory");
+    assert_eq!(top_bar(&mut harness), "2 working · 5 waiting · memory");
 
     harness.key("ctrl-w");
     let frame = harness.render();

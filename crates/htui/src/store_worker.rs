@@ -5850,7 +5850,9 @@ mod tests {
     /// MOD-69 plan D6, blueprint H-5, MOD-144: over the demo's Platform scope three runs are
     /// active: `RUN_2` (FEAT-3, queued) and `RUN_4` (FEAT-1, running) own no row, and `RUN_5`
     /// (TOOL-1, needs you, parked with no step) owns TOOL-1's resume row. `htui` FEAT-2 (blocked,
-    /// no run) is the Reopen row. Each row is since its item's or run's last change (MOD-92 D5).
+    /// no run) is the Reopen row. MOD-135 S11: `htui` ANA-1 (`RUN_3`) and `agy` ANA-1 (`RUN_7`),
+    /// open over a `done` run with no record, are `close-out` rows over their done runs, which
+    /// are not active. Each row is since its item's or run's last change (MOD-92 D5).
     #[tokio::test]
     async fn serve_waiting_reads_the_demo_platform() {
         let feat_2 = demo_data()
@@ -5863,6 +5865,26 @@ mod tests {
             .into_iter()
             .find(|run| run.id == ids::RUN_5)
             .expect("the demo holds RUN_5");
+        let done_at = |id| {
+            demo_data()
+                .runs
+                .into_iter()
+                .find(|run| run.id == id)
+                .expect("the demo holds the done run")
+                .updated_at
+        };
+        let close_out = |item, project, display_key: &str, run| WaitingRow {
+            item,
+            item_key: "ANA-1".into(),
+            project,
+            display_key: display_key.into(),
+            run: Some(run),
+            step: None,
+            step_label: String::new(),
+            reason: WaitingReason::CloseOut,
+            text: "finished: close it out".into(),
+            since: done_at(run),
+        };
         let backend = demo();
         let scope = platform_scope(&backend).await;
         assert_eq!(
@@ -5890,6 +5912,7 @@ mod tests {
         assert_eq!(
             view.rows,
             vec![
+                close_out(ids::HTUI_ANA_1, ids::PROJECT_HTUI, "htui:ANA-1", ids::RUN_3),
                 WaitingRow {
                     item: ids::HTUI_FEAT_2,
                     item_key: "FEAT-2".into(),
@@ -5914,7 +5937,8 @@ mod tests {
                     reason: WaitingReason::Unblock,
                     text: "parked by an interrupted command: u resumes it".into(),
                     since: tool_1_run.updated_at,
-                }
+                },
+                close_out(ids::AGY_ANA_1, ids::PROJECT_AGY, "agy:ANA-1", ids::RUN_7),
             ]
         );
     }
@@ -6052,7 +6076,18 @@ mod tests {
             .iter()
             .map(|row| row.display_key.as_str())
             .collect();
-        assert_eq!(keys, ["WS-1", "htui:FEAT-2", "htui:TOOL-1"]);
+        // MOD-135 S11: the demo's `ANA-1`s (htui `RUN_3`, agy `RUN_7`, both `done`) wait for
+        // their close-out.
+        assert_eq!(
+            keys,
+            [
+                "WS-1",
+                "htui:ANA-1",
+                "htui:FEAT-2",
+                "htui:TOOL-1",
+                "agy:ANA-1"
+            ]
+        );
         assert_eq!(view.working, 2, "the parked WS run owns its row");
     }
 
