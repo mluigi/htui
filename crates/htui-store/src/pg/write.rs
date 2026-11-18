@@ -12654,8 +12654,12 @@ impl WriteStore for PgStore {
     /// the MOD-150 link rule, each accepted citation in the order given, then the commit steps.
     /// Each citation is read as [`reconfirm`](WriteStore::reconfirm) reads it, the requirement
     /// `FOR SHARE`, so a concurrent amend's `FOR UPDATE` either waits for this commit or commits
-    /// first and this answers [`reconfirm_saw_another_version`]. Writes, in order: the document,
-    /// the commits, the link, the re-stamps (each to the version the person saw) and the item.
+    /// first and this answers [`reconfirm_saw_another_version`]. Those share locks are taken in id
+    /// order **before** the item row (MOD-135 R1a): an amend decided by this very item holds the
+    /// requirement `FOR UPDATE` and then takes `FOR KEY SHARE` on the item for its inserts' foreign
+    /// keys, so the item-first order deadlocked against it (`40P01`). Writes, in order: the
+    /// document, the commits, the link, the re-stamps (each to the version the person saw) and the
+    /// item.
     ///
     /// # Errors
     ///
@@ -12694,6 +12698,27 @@ impl WriteStore for PgStore {
                 format!("item_link:duplicates:{item}"),
             ))
             .await?;
+        }
+
+        // MOD-135 R1a (review F1): the accepted requirements are share-locked, in id order,
+        // before the item row. `revise_requirement` (amend, withdraw) locks its requirement
+        // `FOR UPDATE` and then, inserting its revision and citation, takes `FOR KEY SHARE` on the
+        // deciding item; when that item is this one, holding it `FOR UPDATE` while waiting here
+        // closed a cycle (`40P01`). Nothing is refused here: an unknown id locks no row, and the
+        // guards below still decide each citation in the order given, under these same locks.
+        let reconfirmed: Vec<Uuid> = accept
+            .reconfirm
+            .iter()
+            .map(|accepted| accepted.requirement.as_uuid())
+            .collect();
+        if !reconfirmed.is_empty() {
+            sqlx::query!(
+                "SELECT id FROM requirement WHERE id = ANY($1) ORDER BY id FOR SHARE",
+                &reconfirmed[..],
+            )
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(map_sqlx)?;
         }
 
         // Review L1: with a name, the two item rows are locked in id order, the closing one
@@ -12818,7 +12843,8 @@ impl WriteStore for PgStore {
         .await?;
 
         // MOD-135 S8: each accepted citation, in the order given, as `reconfirm` decides it (live,
-        // then withdrawn), then the stale check against the version the person saw.
+        // then withdrawn), then the stale check against the version the person saw. The
+        // requirement is already share-locked (R1a, above); `FOR SHARE OF r` re-takes that lock.
         for accepted in &accept.reconfirm {
             let kind = accepted.kind;
             let cited = sqlx::query!(

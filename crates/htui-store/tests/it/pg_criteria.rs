@@ -13178,8 +13178,8 @@ async fn race_amend(
 
 /// MOD-135 M1 S8: a `close_out_accepted` re-confirming citation `C` at the version `v` the
 /// checklist showed races an `amend_requirement` of `C`'s requirement. The close-out reads the
-/// requirement `FOR SHARE` under its item lock and the amend takes it `FOR UPDATE`, so the two
-/// serialise and neither deadlocks (`40P01`): either the close-out commits first (the item
+/// requirement `FOR SHARE` (before its item lock, R1a) and the amend takes it `FOR UPDATE`, so
+/// the two serialise and neither deadlocks (`40P01`): either the close-out commits first (the item
 /// closed, `C` stamped `v`, and suspect again once the amend lands at `v + 1`), or the amend does
 /// and the close-out answers `reconfirm_saw_another_version` with nothing written. Twenty-four
 /// rounds, each on a fresh item over a `done` graph run and a fresh requirement amended once (so
@@ -13189,6 +13189,23 @@ async fn race_amend(
 /// round 1. The other rounds release the pair together by a barrier, the amend up to 0.9 ms late.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_close_out_reconfirm_and_an_amend_serialise() {
+    close_out_amend_race(false).await;
+}
+
+/// MOD-135 R1a (review F1): [`a_close_out_reconfirm_and_an_amend_serialise`] with the racing amend
+/// decided by **the item being closed**. The amend locks the requirement `FOR UPDATE` and then its
+/// revision's and citation's foreign keys take `FOR KEY SHARE` on that item; a close-out that held
+/// the item `FOR UPDATE` while it waited on the requirement closed a cycle (`40P01`) whenever the
+/// amend reached the requirement first. The close-out now share-locks its requirements before the
+/// item, so the same two outcomes, in the same forced orders, hold here too.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_close_out_reconfirm_and_its_own_amend_serialise() {
+    close_out_amend_race(true).await;
+}
+
+/// The race of [`a_close_out_reconfirm_and_an_amend_serialise`]; with `own`, the racing amend is
+/// decided by the item the close-out closes rather than by a separate amender.
+async fn close_out_amend_race(own: bool) {
     use htui_core::model::{
         AcceptedReconfirm, CitationKind, CloseOutAccept, RequirementUpdate, Resolution,
     };
@@ -13316,6 +13333,7 @@ async fn a_close_out_reconfirm_and_an_amend_serialise() {
                 })
             }
         };
+        let decider = if own { item } else { amender };
         let spawn_amend = {
             let (pool, start) = (pools[1].clone(), std::sync::Arc::clone(&start));
             move || {
@@ -13326,7 +13344,7 @@ async fn a_close_out_reconfirm_and_an_amend_serialise() {
                     while std::time::Instant::now() < until {
                         std::hint::spin_loop();
                     }
-                    race_amend(&pool, cited.id, seen, amender).await
+                    race_amend(&pool, cited.id, seen, decider).await
                 })
             }
         };
