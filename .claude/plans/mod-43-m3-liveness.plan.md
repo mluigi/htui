@@ -291,6 +291,28 @@ Every brief carries this section.
   header (P7). Any snapshot over Memory with a running step and stored events renders a wall-clock age: such a test
   injects a clock (`MemStore::with_clock`, as `store_worker.rs:6677`) or asserts the label word only.
 
+- **P-FC — fact-check decisions (orchestrator, 2026-11-18; binding, they override task text where they differ).**
+  1. **Two lines per label.** The Runs pane leaves 39 cells after the indent, so a liveness label is two lines:
+     line 1 `<glyph> <word> · <age>` (e.g. `⊗ no worker · 6 min`, `⚠ waiting on you · 3 min`, `⧗ overdue · 12 min`,
+     `· quiet · 2 min`, `? unknown · offline`), line 2 the detail, indented, cut to the width with `…` (`box <host> not
+     seen since …` / `never seen`, `2 requests · execute`, `past its 2 h deadline`). Snapshot tests pin both lines at
+     the pane's real width (43) and one wide width.
+  2. **The deadline read is total.** The SQL deadline lookup accepts only whole numbers in `0..=4294967295` (a filter
+     on the JSON/number value); anything else is `None` on both stores, never an error and never rounded. `pg_criteria`
+     cases for `1e20`, `1.5` and `-1` pin it; the Memory unit test pins the same three.
+  3. **T2's check adds** `test(/^follow_pg::/) or test(/^runs_pg::/)` to its htui nextest filter (the TUI beat now
+     writes the box row at loop start in every online store-worker test).
+  4. **Upgrades.** T5 also edits `docs/htui-worker.md` "Upgrading": after the database reaches 48, a worker binary
+     from before it never stamps `executor_seen_at`, so its box's queued runs read `no worker · never seen` until the
+     worker binary is upgraded too.
+  5. **Fresh provisioning** reads `never seen` for up to one beat (60 s) after `htui provision` flips the executor:
+     accepted, documented in T5's doc edit beside the provisioning text.
+  6. **Memory parity.** Memory's `touch_box` stamps `executor_seen_at` by the same rule as Postgres, so a `--demo`
+     TUI that is its own box's executor reads its own queued runs as seen once its first beat lands; the demo snapshot
+     shows that, not a warning.
+  7. `Executor::Other` is never passed to `touch_box` (only `Tui` and `Worker` are); the plan's "never matches"
+     sentence is replaced by that statement.
+
 ## Patterns to mirror
 
 | Category | Source | Pattern |
