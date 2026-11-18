@@ -23,7 +23,7 @@
 use crossterm::event::KeyEvent;
 use htui_core::model::{IndexerLease, ProjectId, ProjectRef, RequirementState, Scope, WorkspaceId};
 use htui_core::qdrant::KNOWLEDGE_SEARCH_UNAVAILABLE;
-use htui_store::vector::{Hit, HitAbout, Owner, PointType, QUERY_EMBED_FAILED, SearchQuery};
+use htui_store::vector::{Hit, HitAbout, Owner, QUERY_EMBED_FAILED, SearchQuery};
 use htui_store::vector_sync::SyncReport;
 use ratatui::Frame;
 use ratatui::layout::Rect;
@@ -659,16 +659,14 @@ pub fn score_word(score: f32, best: f32) -> &'static str {
     }
 }
 
-/// One hit as the overlay lists it (MOD-115 M4 D-19): the key, where it matched (a closed item's
-/// resolution and a withdrawn requirement named, MOD-50 D227), the score as a word against
-/// `best` ([`score_word`]), then the snippet. The CLI's `concepts::format_hit` prints the number.
+/// One hit as the overlay lists it (MOD-115 M4 D-19): the key, where it matched
+/// ([`concepts::place_word`]: a note's author and a transcript event's phase, MOD-112 M3 D12; a
+/// closed item's resolution and a withdrawn requirement named, MOD-50 D227), the score as a word
+/// against `best` ([`score_word`]), then the snippet. The CLI's `concepts::format_hit` prints the
+/// number.
 #[must_use]
 pub fn hit_row(hit: &Hit, best: f32) -> String {
-    let place = match (&hit.point_type, &hit.document) {
-        (PointType::Document, Some((_, kind))) => format!("{kind} document"),
-        (PointType::Requirement, _) => "requirement".to_owned(),
-        _ => "item".to_owned(),
-    };
+    let place = concepts::place_word(hit);
     let place = match (hit.resolution, hit.state) {
         (Some(resolution), _) => format!("{place} ({})", label::resolution(resolution)),
         (None, Some(RequirementState::Withdrawn)) => format!("{place} (withdrawn)"),
@@ -2245,6 +2243,49 @@ mod tests {
         };
         assert!(hit_row(&document, 2.0).starts_with("FEAT-1     verdict document"));
         assert!(hit_row(&document, 2.0).contains(" fair "));
+    }
+
+    /// MOD-112 M3 D12: a note's row says who wrote it, a transcript event's its kind and its
+    /// step's phase, worded as the CLI's `format_hit` words them (`concepts::place_word`).
+    #[test]
+    fn a_hit_row_names_a_notes_author_and_a_transcripts_phase() {
+        use htui_core::model::{EventKind, EventRole, NoteId, RunId, StepId};
+
+        let row = |place: &str| {
+            format!(
+                "{:<10} {:<26} {:<6} {}",
+                "FEAT-1", place, "best", "FEAT-1 TUI scaffold"
+            )
+        };
+        let note = Hit {
+            point_type: PointType::Note,
+            owner: Owner::Note(NoteId::new()),
+            about: Some(HitAbout::Note {
+                item: ids::HTUI_FEAT_1,
+                by_step: Some(StepId::new()),
+            }),
+            ..item_hit()
+        };
+        assert_eq!(hit_row(&note, 2.0), row("note (agent)"));
+        assert_eq!(concepts::place_word(&note), "note (agent)");
+
+        let step = StepId::new();
+        let transcript = Hit {
+            point_type: PointType::Transcript,
+            owner: Owner::Step(step),
+            about: Some(HitAbout::Transcript {
+                item: ids::HTUI_FEAT_1,
+                run: RunId::new(),
+                step,
+                phase: "implement".to_owned(),
+                seq: 4,
+                kind: EventKind::AssistantText,
+                role: EventRole::Agent,
+            }),
+            ..item_hit()
+        };
+        assert_eq!(hit_row(&transcript, 2.0), row("agent text (implement)"));
+        assert_eq!(concepts::place_word(&transcript), "agent text (implement)");
     }
 
     /// MOD-115 M4 E6 (MOD-83): the index run's report counts in words.

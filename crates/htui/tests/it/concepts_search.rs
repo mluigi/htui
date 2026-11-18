@@ -710,3 +710,144 @@ async fn a_workspace_goals_document_is_indexed_found_and_opened_from_settings() 
     assert!(frame.contains(OWNER_DOCUMENT), "{frame}");
     assert_eq!(harness.app().status, None);
 }
+
+// ---- MOD-112 M3 D12: notes and run transcripts ---------------------------------------------
+
+/// The Runs pane's cursor line: the detail pane's row that starts with the pane's `▸` (the
+/// `tests/reveal.rs` reading).
+fn runs_cursor_line(frame: &str) -> String {
+    let rows: Vec<&str> = frame
+        .lines()
+        .filter_map(|line| {
+            line.split_once("\u{2502}\u{2502}")
+                .map(|(_, detail)| detail)
+        })
+        .filter(|detail| detail.starts_with('\u{25b8}'))
+        .collect();
+    match rows.as_slice() {
+        [row] => (*row).to_owned(),
+        _ => panic!("expected one cursor line in the detail pane, got {rows:?}:\n{frame}"),
+    }
+}
+
+/// `htui` FEAT-1's person note "Snapshot sizes fixed at 100x30." lists as `note (person)` under
+/// its item's key; `Enter` selects the item in the Backlog.
+#[tokio::test]
+async fn a_note_is_found_and_enter_reveals_its_item() {
+    const QUERY: &str = "snapshot sizes fixed";
+    let index = seeded().await;
+    let mut harness = open(Some(Arc::clone(&index))).await;
+    harness.key("4");
+    harness.drive_to_end().await;
+    search(&mut harness, QUERY).await;
+    let hits = expected(&index, QUERY, platform_scope().await.1.project_ids, false).await;
+    let frame = harness.render();
+    let row = hits
+        .iter()
+        .find(|hit| hit.point_type == PointType::Note)
+        .map(|hit| clip(&hit_row(hit, best(&hits)), HIT_CELLS))
+        .unwrap_or_else(|| panic!("no note among {hits:?}"));
+    assert!(row.starts_with("FEAT-1     note (person) "), "{row}");
+    assert!(
+        frame.contains(&row),
+        "`{row}` is not in the frame:\n{frame}"
+    );
+    let hit = cursor_to(&mut harness, &hits, |hit| hit.point_type == PointType::Note);
+    assert_eq!(hit.key, "FEAT-1");
+
+    harness.key("enter");
+    harness.drive_to_end().await;
+    assert!(harness.app().overlays.is_empty());
+    assert_eq!(harness.app().tabs.active_id(), Some(BacklogTab::ID));
+    let frame = harness.render();
+    assert!(on_item(&frame, "FEAT-1"), "{frame}");
+    assert_eq!(harness.app().status, None);
+}
+
+/// `STEP_PLAN`'s prompt "Plan the TUI scaffold against the store seam." lists as
+/// `prompt (plan)`; `Enter` opens FEAT-1 on its Runs sub-tab with the cursor on that step.
+#[tokio::test]
+async fn a_transcript_event_is_found_and_enter_opens_its_step() {
+    const QUERY: &str = "scaffold seam";
+    let index = seeded().await;
+    let mut harness = open(Some(Arc::clone(&index))).await;
+    search(&mut harness, QUERY).await;
+    let hits = expected(&index, QUERY, platform_scope().await.1.project_ids, false).await;
+    let prompt = |hit: &Hit| {
+        hit.point_type == PointType::Transcript && hit.snippet.starts_with("Plan the TUI scaffold")
+    };
+    let row = hits
+        .iter()
+        .find(|hit| prompt(hit))
+        .map(|hit| clip(&hit_row(hit, best(&hits)), HIT_CELLS))
+        .unwrap_or_else(|| panic!("no prompt among {hits:?}"));
+    assert!(row.starts_with("FEAT-1     prompt (plan) "), "{row}");
+    let frame = harness.render();
+    assert!(
+        frame.contains(&row),
+        "`{row}` is not in the frame:\n{frame}"
+    );
+    insta::assert_snapshot!("transcript_hit", frame);
+    let hit = cursor_to(&mut harness, &hits, prompt);
+    assert_eq!(hit.owner, Owner::Step(ids::STEP_PLAN), "{hit:?}");
+
+    harness.key("enter");
+    harness.drive_to_end().await;
+    assert!(harness.app().overlays.is_empty());
+    assert_eq!(harness.app().tabs.active_id(), Some(BacklogTab::ID));
+    let frame = harness.render();
+    assert!(on_item(&frame, "FEAT-1"), "{frame}");
+    assert!(
+        frame.contains("\u{2502}kind   status      box"),
+        "the Runs sub-tab is open: {frame}"
+    );
+    let line = runs_cursor_line(&frame);
+    assert!(line.contains("plan"), "{line}\n{frame}");
+    for other in ["prd", "implement", "review"] {
+        assert!(!line.contains(other), "{line}\n{frame}");
+    }
+    assert_eq!(harness.app().status, None);
+}
+
+/// The decisions toggle lists closed items and their documents only (D1): a query that finds a
+/// note and a transcript event with it off finds neither with it on.
+#[tokio::test]
+async fn decisions_leave_out_notes_and_transcripts() {
+    const QUERY: &str = "snapshot sizes fixed scaffold seam";
+    let index = seeded().await;
+    let projects = platform_scope().await.1.project_ids;
+    let open_hits = expected(&index, QUERY, projects.clone(), false).await;
+    for kind in [PointType::Note, PointType::Transcript] {
+        assert!(
+            open_hits.iter().any(|hit| hit.point_type == kind),
+            "{kind:?} without decisions: {open_hits:?}"
+        );
+    }
+
+    let mut harness = open(Some(Arc::clone(&index))).await;
+    harness.key("ctrl-f");
+    harness.key("ctrl-d");
+    type_text(&mut harness, QUERY);
+    harness.key("enter");
+    harness.drive_to_end().await;
+    let hits = expected(&index, QUERY, projects, true).await;
+    assert!(
+        hits.iter()
+            .all(|hit| !matches!(hit.point_type, PointType::Note | PointType::Transcript)),
+        "{hits:?}"
+    );
+    let frame = harness.render();
+    assert!(frame.contains("decisions on"), "{frame}");
+    for word in [
+        "note (",
+        "prompt (",
+        "plan (",
+        "agent text (",
+        "follow-up (",
+    ] {
+        assert!(
+            !frame.contains(word),
+            "`{word}` with decisions on:\n{frame}"
+        );
+    }
+}

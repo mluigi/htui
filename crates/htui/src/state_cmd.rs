@@ -18,7 +18,7 @@ use htui_core::model::{
 };
 use htui_core::store::{ReadStore as _, StoreError, WriteStore as _};
 use htui_store::pg::CONNECT_TIMEOUT;
-use htui_store::vector::Hit;
+use htui_store::vector::{Hit, HitAbout};
 use htui_store::{HeadlessError, Identity, PgStore, identity, secret};
 use htui_worker::{WaitingReason, WaitingRow, WaitingView};
 use serde::Serialize;
@@ -929,7 +929,7 @@ pub struct SearchDoc {
 pub struct HitDoc {
     /// The item's or requirement's key.
     pub key: String,
-    /// `item`, `document` or `requirement`.
+    /// `item`, `document`, `requirement`, `note` or `transcript`.
     pub place: &'static str,
     /// The document's kind, on document hits.
     pub document_kind: Option<String>,
@@ -937,6 +937,13 @@ pub struct HitDoc {
     pub resolution: Option<&'static str>,
     /// A requirement's state.
     pub requirement_state: Option<&'static str>,
+    /// Who wrote it (MOD-112 M3 D12): a note's author, `person` or `agent`; a transcript event's
+    /// role, `user`, `agent` or `htui`.
+    pub by: Option<&'static str>,
+    /// A transcript event's step phase.
+    pub phase: Option<String>,
+    /// A transcript event's kind: `prompt`, `follow_up`, `assistant_text` or `plan`.
+    pub event_kind: Option<&'static str>,
     /// Fused rank score, comparable within one search.
     pub score: f32,
     /// The start of the indexed text.
@@ -945,12 +952,28 @@ pub struct HitDoc {
 
 impl From<&Hit> for HitDoc {
     fn from(hit: &Hit) -> Self {
+        let (by, phase, event_kind) = match &hit.about {
+            Some(HitAbout::Note { by_step, .. }) => {
+                (Some(concepts::note_author(*by_step)), None, None)
+            }
+            Some(HitAbout::Transcript {
+                phase, kind, role, ..
+            }) => (
+                Some(role.as_str()),
+                Some(phase.clone()),
+                Some(kind.as_str()),
+            ),
+            None => (None, None, None),
+        };
         Self {
             key: hit.key.clone(),
             place: hit.point_type.as_str(),
             document_kind: hit.document.as_ref().map(|(_, kind)| kind.clone()),
             resolution: hit.resolution.map(|resolution| resolution.as_str()),
             requirement_state: hit.state.map(|state| state.as_str()),
+            by,
+            phase,
+            event_kind,
             score: hit.score,
             snippet: hit.snippet.clone(),
         }
@@ -1634,6 +1657,63 @@ mod tests {
                  in Settings > Qdrant"
             ))))
         );
+    }
+
+    /// MOD-112 M3 D12: a note hit names its author in `by`; a transcript hit the event's role,
+    /// its step's phase and its kind. Each is `null` on the other hits.
+    #[test]
+    fn search_json_carries_by_phase_and_event_kind() {
+        use htui_core::model::{EventKind, EventRole, NoteId};
+        use htui_store::vector::HitAbout;
+        use serde_json::{Value::Null, json};
+
+        let note = |by_step: Option<StepId>| Hit {
+            owner: Owner::Note(NoteId(Uuid::nil())),
+            about: Some(HitAbout::Note {
+                item: ItemId(Uuid::nil()),
+                by_step,
+            }),
+            ..hit(PointType::Note, None)
+        };
+        let transcript = Hit {
+            owner: Owner::Step(StepId(Uuid::nil())),
+            about: Some(HitAbout::Transcript {
+                item: ItemId(Uuid::nil()),
+                run: RunId(Uuid::nil()),
+                step: StepId(Uuid::nil()),
+                phase: "implement".into(),
+                seq: 4,
+                kind: EventKind::AssistantText,
+                role: EventRole::Agent,
+            }),
+            ..hit(PointType::Transcript, None)
+        };
+        let doc = |hit: &Hit| serde_json::to_value(HitDoc::from(hit)).expect("serialises");
+        let fields = |value: &serde_json::Value| {
+            ["place", "by", "phase", "event_kind"].map(|field| value[field].clone())
+        };
+        assert_eq!(
+            fields(&doc(&note(None))),
+            [json!("note"), json!("person"), Null, Null]
+        );
+        assert_eq!(
+            fields(&doc(&note(Some(StepId(Uuid::nil()))))),
+            [json!("note"), json!("agent"), Null, Null]
+        );
+        assert_eq!(
+            fields(&doc(&transcript)),
+            [
+                json!("transcript"),
+                json!("agent"),
+                json!("implement"),
+                json!("assistant_text")
+            ]
+        );
+        let item = doc(&hit(PointType::Item, None));
+        assert_eq!(fields(&item), [json!("item"), Null, Null, Null]);
+        for field in ["by", "phase", "event_kind"] {
+            assert!(item.get(field).is_some(), "`{field}` prints as null");
+        }
     }
 
     #[test]

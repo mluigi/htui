@@ -35,8 +35,8 @@ use std::time::Duration;
 use anyhow::{Context as _, bail};
 use chrono::{DateTime, TimeDelta, Utc};
 use htui_core::model::{
-    BoxId, IndexChanges, IndexCursor, IndexedCollection, IndexerLease, LeaseTake, LeaseTurn,
-    ProjectId, RequirementState, Resolution, Scope,
+    BoxId, EventKind, IndexChanges, IndexCursor, IndexedCollection, IndexerLease, LeaseTake,
+    LeaseTurn, ProjectId, RequirementState, Resolution, Scope, StepId,
 };
 use htui_core::store::{
     IndexChangesStore, IndexerLeaseStore, MemStore, ReadStore, StoreError, take_or_request_pass,
@@ -49,8 +49,9 @@ use htui_store::pg::{CONNECT_TIMEOUT, PoolSize};
 use htui_store::qdrant_settings::QdrantSettings;
 use htui_store::secret::QdrantEnv;
 use htui_store::vector::{
-    self, EMBEDDER_MISMATCH, ExistingCollection, Hit, LEGACY_COLLECTION, PointType, QdrantStore,
-    SearchQuery, VectorStore, is_embedder_mismatch, is_qdrant_refused, is_query_embed_failure,
+    self, EMBEDDER_MISMATCH, ExistingCollection, Hit, HitAbout, LEGACY_COLLECTION, PointType,
+    QdrantStore, SearchQuery, VectorStore, is_embedder_mismatch, is_qdrant_refused,
+    is_query_embed_failure,
 };
 use htui_store::vector_sync::{DeleteGuard, Indexer, SyncReport, workspace_search_scope};
 use htui_store::{HeadlessError, Identity, PgStore, identity, secret};
@@ -1784,16 +1785,56 @@ fn index_refusal(err: StoreError) -> IndexAnswer {
     }
 }
 
+/// Where `hit` matched, before a closed item's resolution or a withdrawn requirement's state:
+/// `item`, `<kind> document`, `requirement`, a note's author (`note (person)`, `note (agent)`) or
+/// a transcript event's kind and its step's phase (`agent text (implement)`, MOD-112 M3 D12). The
+/// CLI's [`format_hit`] and the overlay's row both word it here, so the two cannot drift; each
+/// strips control characters from it, since a phase and a document kind are stored text.
+#[must_use]
+pub fn place_word(hit: &Hit) -> String {
+    match (hit.point_type, &hit.about) {
+        (PointType::Item, _) => "item".to_owned(),
+        (PointType::Document, _) => hit.document.as_ref().map_or_else(
+            || "document".to_owned(),
+            |(_, kind)| format!("{kind} document"),
+        ),
+        (PointType::Requirement, _) => "requirement".to_owned(),
+        (PointType::Note, Some(HitAbout::Note { by_step, .. })) => {
+            format!("note ({})", note_author(*by_step))
+        }
+        (PointType::Transcript, Some(HitAbout::Transcript { kind, phase, .. })) => {
+            format!("{} ({phase})", event_word(*kind))
+        }
+        // A hit without its row, which no index writes: the bare type.
+        (PointType::Note | PointType::Transcript, _) => hit.point_type.as_str().to_owned(),
+    }
+}
+
+/// A note's author as the surfaces say it (MOD-112 M3 D12): `agent` when the note came through an
+/// agent step, else `person`. `--search-items --json` prints the same word in `by`.
+#[must_use]
+pub const fn note_author(by_step: Option<StepId>) -> &'static str {
+    if by_step.is_some() { "agent" } else { "person" }
+}
+
+/// A transcript event's kind as a place word (MOD-112 M3 D12). Only the four indexed kinds
+/// (`EventKind::is_transcript`) reach a hit; any other prints its stored name.
+const fn event_word(kind: EventKind) -> &'static str {
+    match kind {
+        EventKind::Prompt => "prompt",
+        EventKind::FollowUp => "follow-up",
+        EventKind::AssistantText => "agent text",
+        EventKind::Plan => "plan",
+        other => other.as_str(),
+    }
+}
+
 /// One result line: key, where it matched, score and snippet. Where it matched names a closed
 /// item's resolution and a withdrawn requirement (MOD-50 D227): `--decisions` lists `rejected`
 /// next to `done`, and a rejected decision must not read as an adopted one.
 #[must_use]
 pub fn format_hit(hit: &Hit) -> String {
-    let place = match (&hit.point_type, &hit.document) {
-        (PointType::Document, Some((_, kind))) => format!("{kind} document"),
-        (PointType::Requirement, _) => "requirement".to_owned(),
-        _ => "item".to_owned(),
-    };
+    let place = place_word(hit);
     let place = match (hit.resolution, hit.state) {
         (Some(resolution), _) => format!("{place} ({resolution})"),
         (None, Some(RequirementState::Withdrawn)) => format!("{place} (withdrawn)"),
@@ -1971,6 +2012,58 @@ mod tests {
             ..active
         };
         assert!(format_hit(&withdrawn).contains("requirement (withdrawn)"));
+    }
+
+    /// MOD-112 M3 D12: a note says who wrote it, a transcript event its kind and its step's phase;
+    /// neither has a resolution or a state, so no suffix follows.
+    #[test]
+    fn notes_and_transcripts_print_their_author_and_phase() {
+        use htui_core::model::{EventKind, EventRole, NoteId, RunId, StepId};
+        use htui_store::vector::HitAbout;
+
+        let note = |by_step: Option<StepId>| Hit {
+            point_type: PointType::Note,
+            owner: Owner::Note(NoteId(Uuid::nil())),
+            key: "FEAT-1".into(),
+            about: Some(HitAbout::Note {
+                item: ItemId(Uuid::nil()),
+                by_step,
+            }),
+            ..hit(PointType::Note, None)
+        };
+        let event = |kind: EventKind, phase: &str| Hit {
+            point_type: PointType::Transcript,
+            owner: Owner::Step(StepId(Uuid::nil())),
+            key: "FEAT-1".into(),
+            about: Some(HitAbout::Transcript {
+                item: ItemId(Uuid::nil()),
+                run: RunId(Uuid::nil()),
+                step: StepId(Uuid::nil()),
+                phase: phase.to_owned(),
+                seq: 3,
+                kind,
+                role: EventRole::Agent,
+            }),
+            ..hit(PointType::Transcript, None)
+        };
+        let cases = [
+            (note(None), "note (person)"),
+            (note(Some(StepId(Uuid::nil()))), "note (agent)"),
+            (
+                event(EventKind::AssistantText, "implement"),
+                "agent text (implement)",
+            ),
+            (event(EventKind::Prompt, "plan"), "prompt (plan)"),
+            (event(EventKind::FollowUp, "chat"), "follow-up (chat)"),
+            (event(EventKind::Plan, "review"), "plan (review)"),
+        ];
+        for (hit, place) in cases {
+            assert_eq!(place_word(&hit), place, "{hit:?}");
+            let line = format_hit(&hit);
+            assert!(line.starts_with("FEAT-1"), "{line}");
+            assert!(line.contains(&format!(" {place} ")), "{line}");
+            assert!(!line.contains(" item "), "{line}");
+        }
     }
 
     #[test]

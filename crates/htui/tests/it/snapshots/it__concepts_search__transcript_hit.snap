@@ -1,0 +1,34 @@
+---
+source: crates/htui/tests/it/concepts_search.rs
+expression: frame
+---
+Platform   ¹Workspaces  ²Backlog  ³Skills  ⁴Requirements  ⁵Settings  ⁶Chat     2 waiting ·  F1  keys
+╭─ Backlog (11) ──────────────────────────────────────╮╭─ ANA-1 · Data model, box registry … Body ›╮
+│ ▾ Platform (0)                                      ││Data model, box registry and sync topology │
+│ ▾ htui (8)                                          ││● done · no tags · priority 0 · version 1  │
+│▌ ANA-1    ● done       Data model, box registry and…││                                           │
+│  ANA-2    ○ open       Orchestrator step graphs and…││The store seam is the one interface every  │
+│  CLEAN-1  ✗ failed     Drop the legacy markdown exp…││other module reaches through, so it is     │
+│ ╭ Search concepts ─────────────────────────────────────────────────────────────────────────────╮ │
+│ │scope all projects · decisions off                                                            │ │
+│ │query scaffold seam                                                                           │a│
+│ │                                                                                              │ │
+│ │▌FEAT-1     item                       best   FEAT-1 TUI scaffold Stand up the terminal appl… │ │
+│ │ FEAT-1     prompt (plan)              best   Plan the TUI scaffold against the store seam.   │ │
+│ │ ANA-1      item                       fair   ANA-1 Data model, box registry and sync topolo… │ │
+│ │ FEAT-1     plan (plan)                fair   [completed] Split the crates [in_progress] Fix… │ │
+│ │ FEAT-1     prd document               fair   FEAT-1 PRD: TUI scaffold (prd) # PRD: TUI scaf… │ │
+│ │ FEAT-1     agent text (plan)          fair   Reading the PRD and the ANA-9 seam.             │ │
+│ │ FEAT-1     plan document              fair   FEAT-1 Plan: TUI scaffold (revised) (plan) # P… │ │
+│ │                                                                                              │ │
+│ │                                                                                              │ │
+╰─│                                                                                              │─╯
+╭─│7 hits                                                                                        │─╮
+│ │                                                                                              │ │
+│ ╰ Enter search/open · ↑/↓ move · Ctrl+d decisions · Ctrl+p scope · Ctrl+r index · Esc close ───╯ │
+│                                                                                                  │
+│                                         No activity yet.                                         │
+│                            events appear as runs start, wait and fail                            │
+│                                                                                                  │
+│                                                                                                  │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
