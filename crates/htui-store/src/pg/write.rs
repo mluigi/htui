@@ -3580,6 +3580,123 @@ impl PgStore {
     }
 }
 
+/// `claim_run`'s slot rule (§4.7), which `wake_run` shares (MOD-143 T3): the box's
+/// `max_concurrent_items` (its own setting, else the app row, else the default) against its
+/// `running` runs alone. `Some(SlotFull)` when no slot is free. Read inside the caller's
+/// transaction, after it locked the box row.
+async fn slot_full(
+    conn: &mut PgConnection,
+    box_id: BoxId,
+    settings: Value,
+) -> Result<Option<Claim>> {
+    let limit = match serde_json::from_value::<BoxSettings>(settings)
+        .ok()
+        .and_then(|settings| settings.max_concurrent_items)
+    {
+        Some(limit) => limit,
+        None => {
+            sqlx::query_scalar!("SELECT value FROM app_setting WHERE key = 'max_concurrent_items'")
+                .fetch_optional(&mut *conn)
+                .await
+                .map_err(map_sqlx)?
+                .and_then(|value| value.as_u64())
+                .and_then(|value| u32::try_from(value).ok())
+                .unwrap_or(DEFAULT_MAX_CONCURRENT_ITEMS)
+        }
+    };
+    let running = sqlx::query_scalar!(
+        "SELECT COUNT(*) FROM run WHERE executing_box_id = $1 AND status = 'running'",
+        box_id.as_uuid(),
+    )
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(map_sqlx)?
+    .unwrap_or(0);
+    let running = rows(running);
+    Ok((running >= u64::from(limit)).then_some(Claim::SlotFull { running, limit }))
+}
+
+/// MOD-125 M3 D2, D6 and MOD-143 T3: the compare-and-set `from -> cancelled` of a parked,
+/// lease-less run (`stopped` or `waiting`) that [`WriteStore::cancel_stopped_run`] and
+/// [`WriteStore::cancel_waiting_run`] share, in one `READ COMMITTED` transaction in `stop_run`'s
+/// order: an unlocked read decides `NotFound` and the early exit; the run's unsettled steps are
+/// locked `FOR NO KEY UPDATE` before the run; the run is re-checked under its own lock (a racing
+/// `resume_run` or `wake_run` that committed first is seen as `running`, and answers `false`);
+/// then the steps and the run move, the run's pending cancel is applied, its open windows close
+/// and its pending follow-ups are refused with
+/// [`FOLLOW_UP_RUN_CANCELLED`](htui_core::model::FOLLOW_UP_RUN_CANCELLED).
+///
+/// # Errors
+///
+/// [`StoreError::NotFound`] `{ entity: "run" }`, read first.
+async fn cancel_parked_run(
+    pool: &sqlx::PgPool,
+    run: RunId,
+    from: RunStatus,
+    box_id: Option<BoxId>,
+    at: DateTime<Utc>,
+) -> Result<bool> {
+    let mut tx = super::relay::begin_read_committed(pool).await?;
+    let seen = sqlx::query!(
+        r#"SELECT status AS "status: RunStatus", executing_box_id AS "executing_box_id: BoxId" FROM run WHERE id = $1"#,
+        run.as_uuid(),
+    )
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(map_sqlx)?
+    .ok_or_else(|| StoreError::NotFound {
+        entity: "run",
+        id: run.to_string(),
+    })?;
+    if seen.status != from || seen.executing_box_id != box_id {
+        return Ok(false);
+    }
+
+    let steps = sqlx::query_scalar!(
+        r#"SELECT id AS "id: StepId" FROM run_step
+            WHERE run_id = $1 AND status NOT IN ('done', 'cancelled', 'superseded')
+            ORDER BY id FOR NO KEY UPDATE"#,
+        run.as_uuid(),
+    )
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(map_sqlx)?;
+
+    let locked = sqlx::query!(
+        r#"SELECT status AS "status: RunStatus", executing_box_id AS "executing_box_id: BoxId" FROM run WHERE id = $1 FOR NO KEY UPDATE"#,
+        run.as_uuid(),
+    )
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(map_sqlx)?;
+    if locked.status != from || locked.executing_box_id != box_id {
+        return Ok(false);
+    }
+
+    let steps: Vec<Uuid> = steps.into_iter().map(|id| id.as_uuid()).collect();
+    sqlx::query!(
+        "UPDATE run_step SET status = 'cancelled', finished_at = COALESCE(finished_at, $2) \
+          WHERE id = ANY($1::uuid[]) AND status NOT IN ('done', 'cancelled', 'superseded')",
+        &steps,
+        at,
+    )
+    .execute(&mut *tx)
+    .await
+    .map_err(map_sqlx)?;
+    sqlx::query!(
+        "UPDATE run SET status = 'cancelled', finished_at = COALESCE(finished_at, $2) \
+          WHERE id = $1",
+        run.as_uuid(),
+        at,
+    )
+    .execute(&mut *tx)
+    .await
+    .map_err(map_sqlx)?;
+    super::relay::close_cancelled_run_relay(&mut tx, run).await?;
+    tx.commit().await.map_err(map_sqlx)?;
+    Ok(true)
+}
+
 impl WriteStore for PgStore {
     /// Mints an item: counter upsert, key assembly and revision 1 in one statement (ANA-9 §7.1).
     ///
@@ -9649,7 +9766,8 @@ impl WriteStore for PgStore {
                    executing_box_id AS "executing_box_id: BoxId",
                    workspace_id     AS "workspace_id: WorkspaceId",
                    repo_scope     AS "repo_scope: Vec<RepoId>",
-                   graph_snapshot
+                   graph_snapshot,
+                   parent_run_id  AS "parent_run_id: RunId"
               FROM run WHERE id = $1 FOR UPDATE
             "#,
             run.as_uuid(),
@@ -9769,33 +9887,8 @@ impl WriteStore for PgStore {
             return Ok(Claim::MissingTags { missing });
         }
 
-        let limit = match serde_json::from_value::<BoxSettings>(settings)
-            .ok()
-            .and_then(|settings| settings.max_concurrent_items)
-        {
-            Some(limit) => limit,
-            None => sqlx::query_scalar!(
-                "SELECT value FROM app_setting WHERE key = 'max_concurrent_items'"
-            )
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(map_sqlx)?
-            .and_then(|value| value.as_u64())
-            .and_then(|value| u32::try_from(value).ok())
-            .unwrap_or(DEFAULT_MAX_CONCURRENT_ITEMS),
-        };
-
-        let running = sqlx::query_scalar!(
-            "SELECT COUNT(*) FROM run WHERE executing_box_id = $1 AND status = 'running'",
-            box_id.as_uuid(),
-        )
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(map_sqlx)?
-        .unwrap_or(0);
-        let running = rows(running);
-        if running >= u64::from(limit) {
-            return Ok(Claim::SlotFull { running, limit });
+        if let Some(full) = slot_full(&mut tx, box_id, settings).await? {
+            return Ok(full);
         }
 
         let scope: Vec<Uuid> = claimed
@@ -9825,13 +9918,18 @@ impl WriteStore for PgStore {
             claimed.graph_snapshot.as_ref().unwrap_or(&Value::Null),
             &claimed.repo_scope,
         );
-        if let Some(verdict) = live.iter().find_map(|row| {
-            let theirs = scope_of(
-                row.graph_snapshot.as_ref().unwrap_or(&Value::Null),
-                &row.repo_scope,
-            );
-            overlaps(&mine, &theirs).map(|rule| Claim::Overlaps { with: row.id, rule })
-        }) {
+        // MOD-143 S9: a waiting parent never refuses its own child.
+        if let Some(verdict) = live
+            .iter()
+            .filter(|row| Some(row.id) != claimed.parent_run_id)
+            .find_map(|row| {
+                let theirs = scope_of(
+                    row.graph_snapshot.as_ref().unwrap_or(&Value::Null),
+                    &row.repo_scope,
+                );
+                overlaps(&mine, &theirs).map(|rule| Claim::Overlaps { with: row.id, rule })
+            })
+        {
             return Ok(verdict);
         }
 
@@ -10717,9 +10815,120 @@ impl WriteStore for PgStore {
         box_id: Option<BoxId>,
         at: DateTime<Utc>,
     ) -> Result<bool> {
+        cancel_parked_run(&self.pool, run, RunStatus::Stopped, box_id, at).await
+    }
+
+    /// MOD-143 T3: the live `parent` links into `parent` (`close_out_checklist`'s join), each
+    /// child projected as [`ReadStore::items`](htui_core::store::ReadStore::items) projects it
+    /// (`lr` its latest non-cancelled graph run, `ll` that run's landing), by `item.id`. Read on
+    /// the pool.
+    ///
+    /// # Errors
+    ///
+    /// The backend's own failures only.
+    async fn item_children(&self, parent: ItemId) -> Result<Vec<htui_core::model::ItemSummary>> {
+        sqlx::query_as!(
+            htui_core::model::ItemSummary,
+            r#"
+            SELECT i.id            AS "id: ItemId",
+                   i.project_id    AS "project_id: ProjectId",
+                   i.kind_id       AS "kind_id: htui_core::model::ItemKindId",
+                   i.key           AS "key!",
+                   i.key_prefix,
+                   i.key_number,
+                   i.title,
+                   i.status        AS "status: htui_core::model::Status",
+                   i.priority,
+                   i.required_tags,
+                   i.updated_at,
+                   i.touched_paths,
+                   lr.status       AS "latest_run_status?: htui_core::model::RunStatus",
+                   ll.landing      AS "latest_run_landing?: htui_core::model::RunLanding"
+              FROM item_link l
+              JOIN item i ON i.id = l.from_item_id
+              LEFT JOIN LATERAL (
+                    SELECT r.id, r.status FROM run r
+                     WHERE r.item_id = i.id AND r.kind = 'graph' AND r.status <> 'cancelled'
+                     ORDER BY r.queued_at DESC, r.id DESC
+                     LIMIT 1
+                   ) lr ON true
+              LEFT JOIN LATERAL (
+                    SELECT CASE WHEN EXISTS (SELECT 1 FROM integration g
+                                              WHERE g.run_id = lr.id AND g.state = 'refused')
+                                THEN 'refused'
+                                WHEN EXISTS (SELECT 1 FROM integration g
+                                              WHERE g.run_id = lr.id
+                                                AND g.state NOT IN ('landed', 'pr_merged'))
+                                THEN 'pending' END AS landing
+                   ) ll ON true
+             WHERE l.to_item_id = $1 AND l.kind = 'parent' AND l.deleted_at IS NULL
+             ORDER BY i.id
+            "#,
+            parent.as_uuid(),
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_sqlx)
+    }
+
+    /// MOD-143 T3: every run whose `parent_run_id` is `parent`, whole rows as
+    /// [`ReadStore::run`](htui_core::store::ReadStore::run) reads them, in `(queued_at, id)`
+    /// order, served by `idx_run_parent_run` (`0052_subgraph_nodes.sql`). Read on the pool.
+    ///
+    /// # Errors
+    ///
+    /// The backend's own failures only.
+    async fn child_runs(&self, parent: RunId) -> Result<Vec<Run>> {
+        sqlx::query_as!(
+            Run,
+            r#"
+            SELECT id               AS "id: RunId",
+                   project_id       AS "project_id: ProjectId",
+                   item_id          AS "item_id: ItemId",
+                   workspace_id     AS "workspace_id: WorkspaceId",
+                   kind             AS "kind: RunKind",
+                   mode             AS "mode: RunMode",
+                   status           AS "status: RunStatus",
+                   target_box_id    AS "target_box_id: BoxId",
+                   target_id        AS "target_id: TargetId",
+                   target_source    AS "target_source: TargetSource",
+                   executing_box_id AS "executing_box_id: BoxId",
+                   graph_snapshot,
+                   started_by       AS "started_by: UserId",
+                   queued_at,
+                   started_at,
+                   finished_at,
+                   failure,
+                   repo_scope       AS "repo_scope: Vec<RepoId>",
+                   lease_box_id     AS "lease_box_id: BoxId",
+                   lease_expires_at,
+                   updated_at,
+                   parent_run_id    AS "parent_run_id: RunId",
+                   parent_step_id   AS "parent_step_id: StepId"
+              FROM run
+             WHERE parent_run_id = $1
+             ORDER BY queued_at, id
+            "#,
+            parent.as_uuid(),
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_sqlx)
+    }
+
+    /// MOD-143 T3: the compare-and-set `running -> waiting` in one `READ COMMITTED` transaction.
+    /// The run is locked `FOR NO KEY UPDATE` first (no step moves, so no step lock comes before
+    /// it); `request_cancel` share-locks the run, so the pending-cancel read after the lock sees a
+    /// cancel that committed while this waited (the cancel wins, as in `stop_run`). The lease is
+    /// released as [`WriteStore::release_lease`] releases it.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::NotFound`] `{ entity: "run" }`, read first.
+    async fn wait_run(&self, run: RunId, owner: Uuid) -> Result<bool> {
         let mut tx = super::relay::begin_read_committed(&self.pool).await?;
-        let seen = sqlx::query!(
-            r#"SELECT status AS "status: RunStatus", executing_box_id AS "executing_box_id: BoxId" FROM run WHERE id = $1"#,
+        let locked = sqlx::query!(
+            r#"SELECT status AS "status: RunStatus", lease_owner AS "lease_owner?" FROM run WHERE id = $1 FOR NO KEY UPDATE"#,
             run.as_uuid(),
         )
         .fetch_optional(&mut *tx)
@@ -10729,53 +10938,174 @@ impl WriteStore for PgStore {
             entity: "run",
             id: run.to_string(),
         })?;
-        if seen.status != RunStatus::Stopped || seen.executing_box_id != box_id {
+        // An early return drops `tx`, which rolls back: nothing was written.
+        if locked.status != RunStatus::Running || locked.lease_owner != Some(owner) {
             return Ok(false);
         }
-
-        let steps = sqlx::query_scalar!(
-            r#"SELECT id AS "id: StepId" FROM run_step
-                WHERE run_id = $1 AND status NOT IN ('done', 'cancelled', 'superseded')
-                ORDER BY id FOR NO KEY UPDATE"#,
-            run.as_uuid(),
-        )
-        .fetch_all(&mut *tx)
-        .await
-        .map_err(map_sqlx)?;
-
-        let locked = sqlx::query!(
-            r#"SELECT status AS "status: RunStatus", executing_box_id AS "executing_box_id: BoxId" FROM run WHERE id = $1 FOR NO KEY UPDATE"#,
+        let cancel_pending = sqlx::query_scalar!(
+            r#"SELECT EXISTS (SELECT 1 FROM run_command
+                               WHERE run_id = $1 AND kind = 'cancel' AND status = 'pending')
+                      AS "pending!""#,
             run.as_uuid(),
         )
         .fetch_one(&mut *tx)
         .await
         .map_err(map_sqlx)?;
-        if locked.status != RunStatus::Stopped || locked.executing_box_id != box_id {
+        if cancel_pending {
             return Ok(false);
         }
-
-        let steps: Vec<Uuid> = steps.into_iter().map(|id| id.as_uuid()).collect();
         sqlx::query!(
-            "UPDATE run_step SET status = 'cancelled', finished_at = COALESCE(finished_at, $2) \
-              WHERE id = ANY($1::uuid[]) AND status NOT IN ('done', 'cancelled', 'superseded')",
-            &steps,
-            at,
-        )
-        .execute(&mut *tx)
-        .await
-        .map_err(map_sqlx)?;
-        sqlx::query!(
-            "UPDATE run SET status = 'cancelled', finished_at = COALESCE(finished_at, $2) \
-              WHERE id = $1",
+            "UPDATE run SET status = 'waiting', lease_owner = NULL, lease_expires_at = clock_timestamp() WHERE id = $1",
             run.as_uuid(),
-            at,
         )
         .execute(&mut *tx)
         .await
         .map_err(map_sqlx)?;
-        super::relay::close_cancelled_run_relay(&mut tx, run).await?;
         tx.commit().await.map_err(map_sqlx)?;
         Ok(true)
+    }
+
+    /// MOD-143 T3: the box's waiting runs with no live child and no `workspace_stop` row for
+    /// their workspace (`NOT EXISTS` over a `NULL` workspace matches nothing, so a run without
+    /// one passes), in `(queued_at, id)` order. Served by `idx_run_waiting_box`
+    /// (`0052_subgraph_nodes.sql`), partial on `status = 'waiting'` and keyed on
+    /// `executing_box_id`; the child probe by `idx_run_parent_run`. Read on the pool.
+    ///
+    /// # Errors
+    ///
+    /// The backend's own failures only.
+    async fn pending_wakes(&self, box_id: BoxId) -> Result<Vec<RunId>> {
+        sqlx::query_scalar!(
+            r#"
+            SELECT r.id AS "id: RunId"
+              FROM run r
+             WHERE r.status = 'waiting' AND r.executing_box_id = $1
+               AND NOT EXISTS (SELECT 1 FROM run c
+                                WHERE c.parent_run_id = r.id
+                                  AND c.status NOT IN ('done', 'failed', 'cancelled'))
+               AND NOT EXISTS (SELECT 1 FROM workspace_stop ws
+                                WHERE ws.workspace_id = r.workspace_id)
+             ORDER BY r.queued_at, r.id
+            "#,
+            box_id.as_uuid(),
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_sqlx)
+    }
+
+    /// MOD-143 T3: the wake's admission in one `READ COMMITTED` transaction: the run `FOR NO KEY
+    /// UPDATE`, then the box `FOR UPDATE` (as `claim_run` locks it, so two wakes, or a wake and a
+    /// claim, of one box count its slots one after the other), then the claimability reads (the
+    /// live-child probe and the pending cancel), then the stop row `FOR SHARE` (as `resume_run`),
+    /// then `claim_run`'s slot rule. Only `Admitted` writes: `waiting -> running` with the lease
+    /// as `take_lease` writes it.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Constraint`] for a TTL out of range, before anything is read;
+    /// [`StoreError::NotFound`] for an unknown run (`"run"`), then box (`"box"`).
+    async fn wake_run(
+        &self,
+        run: RunId,
+        box_id: BoxId,
+        owner: Uuid,
+        ttl: TimeDelta,
+    ) -> Result<Claim> {
+        let ttl = lease_ttl_micros(ttl)?;
+        let mut tx = super::relay::begin_read_committed(&self.pool).await?;
+        let locked = sqlx::query!(
+            r#"SELECT status           AS "status: RunStatus",
+                      executing_box_id AS "executing_box_id: BoxId",
+                      workspace_id     AS "workspace_id: WorkspaceId"
+                 FROM run WHERE id = $1 FOR NO KEY UPDATE"#,
+            run.as_uuid(),
+        )
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_sqlx)?
+        .ok_or_else(|| StoreError::NotFound {
+            entity: "run",
+            id: run.to_string(),
+        })?;
+        let settings = sqlx::query_scalar!(
+            "SELECT settings FROM box WHERE id = $1 FOR UPDATE",
+            box_id.as_uuid(),
+        )
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_sqlx)?
+        .ok_or_else(|| StoreError::NotFound {
+            entity: "box",
+            id: box_id.to_string(),
+        })?;
+        // An early return drops `tx`, which rolls back: nothing was written.
+        if locked.status != RunStatus::Waiting || locked.executing_box_id != Some(box_id) {
+            return Ok(Claim::NotClaimable);
+        }
+        let blocked = sqlx::query!(
+            r#"SELECT EXISTS (SELECT 1 FROM run
+                               WHERE parent_run_id = $1
+                                 AND status NOT IN ('done', 'failed', 'cancelled'))
+                      AS "child_live!",
+                      EXISTS (SELECT 1 FROM run_command
+                               WHERE run_id = $1 AND kind = 'cancel' AND status = 'pending')
+                      AS "cancel_pending!""#,
+            run.as_uuid(),
+        )
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(map_sqlx)?;
+        if blocked.child_live || blocked.cancel_pending {
+            return Ok(Claim::NotClaimable);
+        }
+        if let Some(workspace) = locked.workspace_id {
+            let stopped = sqlx::query_scalar!(
+                r#"SELECT 1 AS "one!" FROM workspace_stop WHERE workspace_id = $1 FOR SHARE"#,
+                workspace.as_uuid(),
+            )
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(map_sqlx)?
+            .is_some();
+            if stopped {
+                return Ok(Claim::WorkspaceStopped { workspace });
+            }
+        }
+        if let Some(full) = slot_full(&mut tx, box_id, settings).await? {
+            return Ok(full);
+        }
+        sqlx::query!(
+            "UPDATE run \
+                SET status           = 'running', \
+                    lease_owner      = $2, \
+                    lease_box_id     = $3, \
+                    lease_expires_at = clock_timestamp() + $4::bigint * interval '1 microsecond' \
+              WHERE id = $1",
+            run.as_uuid(),
+            owner,
+            box_id.as_uuid(),
+            ttl,
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx)?;
+        tx.commit().await.map_err(map_sqlx)?;
+        Ok(Claim::Admitted)
+    }
+
+    /// MOD-143 T3: [`WriteStore::cancel_stopped_run`]'s body over `waiting` (`cancel_parked_run`).
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::NotFound`] `{ entity: "run" }`, read first.
+    async fn cancel_waiting_run(
+        &self,
+        run: RunId,
+        box_id: Option<BoxId>,
+        at: DateTime<Utc>,
+    ) -> Result<bool> {
+        cancel_parked_run(&self.pool, run, RunStatus::Waiting, box_id, at).await
     }
 
     /// MOD-125 M2 D1: starts from `workspace_stop` (one row per stopped workspace) and joins

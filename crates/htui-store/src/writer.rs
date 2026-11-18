@@ -1455,6 +1455,59 @@ impl WriteStore for Writer {
         }
     }
 
+    async fn item_children(&self, parent: ItemId) -> Result<Vec<ItemSummary>> {
+        match self {
+            Self::Memory(store) => store.item_children(parent).await,
+            Self::Online(pg) => pg.item_children(parent).await,
+        }
+    }
+
+    async fn child_runs(&self, parent: RunId) -> Result<Vec<Run>> {
+        match self {
+            Self::Memory(store) => store.child_runs(parent).await,
+            Self::Online(pg) => pg.child_runs(parent).await,
+        }
+    }
+
+    async fn wait_run(&self, run: RunId, owner: Uuid) -> Result<bool> {
+        match self {
+            Self::Memory(store) => store.wait_run(run, owner).await,
+            Self::Online(pg) => pg.wait_run(run, owner).await,
+        }
+    }
+
+    async fn pending_wakes(&self, box_id: BoxId) -> Result<Vec<RunId>> {
+        match self {
+            Self::Memory(store) => store.pending_wakes(box_id).await,
+            Self::Online(pg) => pg.pending_wakes(box_id).await,
+        }
+    }
+
+    async fn wake_run(
+        &self,
+        run: RunId,
+        box_id: BoxId,
+        owner: Uuid,
+        ttl: TimeDelta,
+    ) -> Result<Claim> {
+        match self {
+            Self::Memory(store) => store.wake_run(run, box_id, owner, ttl).await,
+            Self::Online(pg) => pg.wake_run(run, box_id, owner, ttl).await,
+        }
+    }
+
+    async fn cancel_waiting_run(
+        &self,
+        run: RunId,
+        box_id: Option<BoxId>,
+        at: DateTime<Utc>,
+    ) -> Result<bool> {
+        match self {
+            Self::Memory(store) => store.cancel_waiting_run(run, box_id, at).await,
+            Self::Online(pg) => pg.cancel_waiting_run(run, box_id, at).await,
+        }
+    }
+
     async fn create_step(&self, new: NewRunStep) -> Result<RunStep> {
         match self {
             Self::Memory(store) => store.create_step(new).await,

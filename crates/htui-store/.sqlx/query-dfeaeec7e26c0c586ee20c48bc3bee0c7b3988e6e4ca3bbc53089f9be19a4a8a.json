@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id AS \"id: StepId\" FROM run_step\n                WHERE run_id = $1 AND status NOT IN ('done', 'cancelled', 'superseded')\n                ORDER BY id FOR NO KEY UPDATE",
+  "query": "SELECT id AS \"id: StepId\" FROM run_step\n            WHERE run_id = $1 AND status NOT IN ('done', 'cancelled', 'superseded')\n            ORDER BY id FOR NO KEY UPDATE",
   "describe": {
     "columns": [
       {
@@ -24,5 +24,5 @@
       false
     ]
   },
-  "hash": "c10b6e124dad1c8c57eeb5bcc7cb0022b78fd1d890eb8b7ce75c94d5d59efc0c"
+  "hash": "dfeaeec7e26c0c586ee20c48bc3bee0c7b3988e6e4ca3bbc53089f9be19a4a8a"
 }

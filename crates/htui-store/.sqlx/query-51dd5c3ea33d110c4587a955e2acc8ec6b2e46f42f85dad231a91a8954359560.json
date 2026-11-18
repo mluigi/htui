@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            SELECT r.id AS \"id: RunId\"\n              FROM run r\n             WHERE r.status = 'waiting' AND r.executing_box_id = $1\n               AND NOT EXISTS (SELECT 1 FROM run c\n                                WHERE c.parent_run_id = r.id\n                                  AND c.status NOT IN ('done', 'failed', 'cancelled'))\n               AND NOT EXISTS (SELECT 1 FROM workspace_stop ws\n                                WHERE ws.workspace_id = r.workspace_id)\n             ORDER BY r.queued_at, r.id\n            ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id: RunId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "run",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "51dd5c3ea33d110c4587a955e2acc8ec6b2e46f42f85dad231a91a8954359560"
+}

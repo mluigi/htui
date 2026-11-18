@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n            SELECT status           AS \"status: RunStatus\",\n                   target_box_id    AS \"target_box_id: BoxId\",\n                   executing_box_id AS \"executing_box_id: BoxId\",\n                   workspace_id     AS \"workspace_id: WorkspaceId\",\n                   repo_scope     AS \"repo_scope: Vec<RepoId>\",\n                   graph_snapshot\n              FROM run WHERE id = $1 FOR UPDATE\n            ",
+  "query": "\n            SELECT status           AS \"status: RunStatus\",\n                   target_box_id    AS \"target_box_id: BoxId\",\n                   executing_box_id AS \"executing_box_id: BoxId\",\n                   workspace_id     AS \"workspace_id: WorkspaceId\",\n                   repo_scope     AS \"repo_scope: Vec<RepoId>\",\n                   graph_snapshot,\n                   parent_run_id  AS \"parent_run_id: RunId\"\n              FROM run WHERE id = $1 FOR UPDATE\n            ",
   "describe": {
     "columns": [
       {
@@ -68,6 +68,17 @@
             "name": "graph_snapshot"
           }
         }
+      },
+      {
+        "ordinal": 6,
+        "name": "parent_run_id: RunId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "run",
+            "name": "parent_run_id"
+          }
+        }
       }
     ],
     "parameters": {
@@ -81,8 +92,9 @@
       true,
       true,
       false,
+      true,
       true
     ]
   },
-  "hash": "34bd91b15ff779e116ad1eb793de3efc666c57101839ba5b65f5e22c6d6370b2"
+  "hash": "8089a2e5f03a47c0f7778fa0331c58b78ceccdefdc77da81daa638a50c87784a"
 }
