@@ -26,8 +26,8 @@ use core::cell::Cell;
 
 use crossterm::event::KeyEvent;
 use htui_core::model::{
-    MemoryBody, MemoryEntry, MemoryEntryId, MemoryKind, MemorySubject, ProjectId,
-    memory_subject_key,
+    MemoryBody, MemoryEntry, MemoryEntryId, MemoryKind, MemorySource, MemoryState, MemorySubject,
+    ProjectId, memory_subject_key,
 };
 use htui_core::scrub::MinimalScrubber;
 use ratatui::Frame;
@@ -37,7 +37,7 @@ use ratatui::widgets::Paragraph;
 
 use crate::app::{Ctx, Handled};
 use crate::keys::{Act, Hint, HintSpec, Keys, Stack, views};
-use crate::memory::{MemoryWrite, READ_NAME, is_write};
+use crate::memory::{MemoryWrite, PinMove, READ_NAME, is_write};
 use crate::store_worker::{StoreReply, StoreRequest};
 use crate::ui::cells::cell_width;
 use crate::ui::kit::empty::{self, NextStep};
@@ -74,6 +74,10 @@ pub const UNCHANGED: &str = "nothing changed; nothing was written";
 /// A stale answer whose entry is no longer live: the edit has nothing to land on.
 pub const CLOSED_ELSEWHERE: &str = "retired or replaced elsewhere; nothing was written";
 
+/// MOD-166 M3 D4: the pin and keys key on a run's entry, refused in place; nothing is sent.
+pub const RUN_ENTRY_FACTS: &str =
+    "a run's entry keeps the pin and keys its run wrote: re-confirm or trust it";
+
 /// The opening of a refused read, drawn `{UNAVAILABLE}: {message}`.
 pub const UNAVAILABLE: &str = "memory unavailable";
 
@@ -102,13 +106,17 @@ fn quoted(subject: &str) -> String {
 }
 
 /// The Browse keys over a readable list with rows: `j/k select · n new · e edit · b body · d
-/// retire · a all · Esc back` with the default keys.
+/// retire · Enter why · c re-confirm · t trust · p pin · a all · Esc back` with the default keys.
 pub const HINT_BROWSE: HintSpec = &[
     Hint::Pair(Act::ListDown, Act::ListUp, "select"),
     Hint::One(Act::New, "new"),
     Hint::One(Act::Edit, "edit"),
     Hint::One(Act::MemoryBody, "body"),
     Hint::One(Act::Delete, "retire"),
+    Hint::One(Act::MemoryDetail, "why"),
+    Hint::One(Act::MemoryReconfirm, "re-confirm"),
+    Hint::One(Act::MemoryTrust, "trust"),
+    Hint::One(Act::MemoryFacts, "pin"),
     Hint::One(Act::MemoryAll, "all"),
     Hint::One(Act::Back, "back"),
 ];
@@ -170,6 +178,9 @@ const DOT: &str = " \u{b7} ";
 
 /// The widest the list's subject column grows, in cells.
 const SUBJECT_COLUMN: usize = 48;
+
+/// How many characters of a commit a sentence names.
+const COMMIT_SHOWN: usize = 12;
 
 /// What one key did to the pane: handled (or passed) inside it, or the pane asks its host to close
 /// it.
@@ -619,7 +630,14 @@ impl MemoryPane {
                     self.notice = None;
                     ctx.request(self.read_request());
                 }
-                Act::New | Act::Edit | Act::MemoryBody | Act::Delete => self.open_write(act),
+                Act::New
+                | Act::Edit
+                | Act::MemoryBody
+                | Act::Delete
+                | Act::MemoryReconfirm
+                | Act::MemoryTrust
+                | Act::MemoryFacts => self.open_write(act, ctx),
+                Act::MemoryDetail => self.open_detail(),
                 _ => continue,
             }
             return PaneKey::Handled(Handled::Consumed);
@@ -627,9 +645,23 @@ impl MemoryPane {
         PaneKey::Handled(modal_rest(stack, chord))
     }
 
+    /// `Enter` in Browse (MOD-166 M3 D9, D11): refused in place as a write is, offline, before
+    /// the read or while a write is in flight; any state's entry has a detail. The detail view
+    /// itself is MOD-166 M3 T5's.
+    fn open_detail(&mut self) {
+        if let Some(why) = self.write_refusal() {
+            self.notice = Some(Notice::Error(why));
+            return;
+        }
+        if self.selected().is_none() {
+            self.notice = Some(Notice::Error(NO_ROW.to_owned()));
+        }
+    }
+
     /// One of Browse's writing keys: refused in place (nothing sent) offline, before the read, or
-    /// while a write is in flight.
-    fn open_write(&mut self, act: Act) {
+    /// while a write is in flight. Re-confirm and trust send at once under the row's version
+    /// (MOD-166 M3 D4); the pin and keys are a person's entry's only.
+    fn open_write(&mut self, act: Act, ctx: &Ctx<'_>) {
         if let Some(why) = self.write_refusal() {
             self.notice = Some(Notice::Error(why));
             return;
@@ -651,7 +683,38 @@ impl MemoryPane {
             )));
             return;
         }
+        let (project, all, id, expected) = (self.project, self.all, row.id, row.version);
         let mode = match act {
+            Act::MemoryReconfirm => {
+                let request = StoreRequest::ReconfirmMemoryEntry {
+                    project,
+                    all,
+                    id,
+                    expected,
+                };
+                self.notice = None;
+                self.send(request, ctx);
+                return;
+            }
+            Act::MemoryTrust => {
+                let request = StoreRequest::SetMemoryTrusted {
+                    project,
+                    all,
+                    id,
+                    expected,
+                    trusted: !row.freshness.trusted,
+                };
+                self.notice = None;
+                self.send(request, ctx);
+                return;
+            }
+            Act::MemoryFacts => {
+                if row.source != MemorySource::Person {
+                    self.notice = Some(Notice::Error(RUN_ENTRY_FACTS.to_owned()));
+                }
+                // A person's entry's form is MOD-166 M3 T5's.
+                return;
+            }
             Act::Edit => Mode::Editing(EntryForm::amend(row)),
             Act::MemoryBody => match MemorySubject::new(&row.subject, &scrubber()) {
                 Ok(subject) => Mode::Body(BodyEditor::of(row, subject)),
@@ -1052,12 +1115,12 @@ impl MemoryPane {
                         self.offline = false;
                         self.refused = None;
                         self.reselect(Some(written.entry()));
-                        self.notice = Some(Notice::Info(self.landed(*written, asked)));
+                        self.notice = Some(Notice::Info(self.landed(*written, asked, true)));
                     }
                     Err(why) => {
                         self.notice = Some(Notice::Error(format!(
                             "{}{DOT}the list was not re-read: {why}",
-                            self.landed(*written, asked)
+                            self.landed(*written, asked, false)
                         )));
                     }
                 }
@@ -1111,12 +1174,12 @@ impl MemoryPane {
         }
     }
 
-    /// What a landed write says; `asked` is the retire question's subject.
-    fn landed(&self, written: MemoryWrite, asked: Option<String>) -> String {
-        let subject = self
-            .rows()
-            .iter()
-            .find(|entry| entry.id == written.entry())
+    /// What a landed write says; `asked` is the retire question's subject. A re-confirm adds what
+    /// became of the pin (MOD-166 M3 D5): the commit it moved to is the re-read entry's, so with
+    /// no re-read (`reread` false) the sentence names none.
+    fn landed(&self, written: MemoryWrite, asked: Option<String>, reread: bool) -> String {
+        let row = self.rows().iter().find(|entry| entry.id == written.entry());
+        let subject = row
             .map(|entry| entry.subject.clone())
             .or(asked)
             .map(|subject| quoted(&subject));
@@ -1129,10 +1192,28 @@ impl MemoryPane {
             MemoryWrite::Trusted { trusted: false, .. } => "untrusted",
             MemoryWrite::FactsSet { .. } => "saved",
         };
-        match subject {
+        let mut said = match subject {
             Some(subject) => format!("{verb} `{subject}`"),
             None => verb.to_owned(),
+        };
+        if let MemoryWrite::Reconfirmed { pin, .. } = written {
+            match pin {
+                PinMove::Moved => {
+                    let commit = row
+                        .filter(|_| reread)
+                        .and_then(|entry| entry.freshness.pin.as_ref())
+                        .map(|pin| pin.commit.chars().take(COMMIT_SHOWN).collect::<String>());
+                    said.push_str(DOT);
+                    match commit {
+                        Some(commit) => said.push_str(&format!("pin moved to {commit}")),
+                        None => said.push_str("pin moved"),
+                    }
+                }
+                PinMove::Kept { why } => said.push_str(&format!("{DOT}pin kept: {why}")),
+                PinMove::Unpinned => {}
+            }
         }
+        said
     }
 
     /// A missed version: an open editor of `head` keeps its text and takes the head's version
@@ -1314,7 +1395,7 @@ impl MemoryPane {
                 kind: RowKind::Item,
             });
             if index == self.cursor {
-                for line in wrapped(&entry.body, width.saturating_sub(4).max(1)) {
+                for line in note_lines(entry, width.saturating_sub(4).max(1)) {
                     rows.push(list::Row {
                         line: Line::styled(format!("    {line}"), theme.dim),
                         kind: RowKind::Note,
@@ -1398,20 +1479,55 @@ fn rebase(target: &mut Target, head: &MemoryEntry) {
     }
 }
 
-/// One list row: `{kind:<8} {subject:<column}  {state:<10}  {source:<6}  {confirmed_at:%Y-%m-%d}`
-/// (D20; MOD-164 D12 adds the source, `person` or `run`), the subject padded in display cells;
+/// One list row: `{kind:<8} {subject:<column}  {state:<20}  {source:<6}
+/// {confirmed_at:%Y-%m-%d}{trusted}` (D20; MOD-164 D12 adds the source, `person` or `run`;
+/// MOD-166 M3 D8 the suspicion's reason and `  trusted`), the subject padded in display cells;
 /// one wider than `column` pushes its own row's tail only.
 fn row_line(entry: &MemoryEntry, column: usize) -> String {
     let pad = column.saturating_sub(cell_width(&entry.subject));
     format!(
-        "{:<8} {}{}  {:<10}  {:<6}  {}",
+        "{:<8} {}{}  {:<20}  {:<6}  {}{}",
         entry.kind.as_str(),
         entry.subject,
         " ".repeat(pad),
-        entry.state.as_str(),
+        state_text(entry),
         entry.source.as_str(),
-        entry.confirmed_at.format("%Y-%m-%d")
+        entry.confirmed_at.format("%Y-%m-%d"),
+        if entry.freshness.trusted {
+            "  trusted"
+        } else {
+            ""
+        }
     )
+}
+
+/// The list's state column (MOD-166 M3 D8): `active`, `superseded`, `retired`, or
+/// `suspect: <reason>` (`suspect` alone when no reason was read).
+fn state_text(entry: &MemoryEntry) -> String {
+    match (entry.state, &entry.freshness.suspect) {
+        (MemoryState::Suspect, Some(suspicion)) => {
+            format!("suspect: {}", suspicion.reason.as_str())
+        }
+        (state, _) => state.as_str().to_owned(),
+    }
+}
+
+/// The cursor row's notes, wrapped to `width` (MOD-166 M3 D8): the body, then for a suspect
+/// entry `suspect since <date>` and, when a re-validation turn left one, `note: <note>`.
+fn note_lines(entry: &MemoryEntry, width: usize) -> Vec<String> {
+    let mut lines = wrapped(&entry.body, width);
+    if entry.state == MemoryState::Suspect {
+        if let Some(suspicion) = &entry.freshness.suspect {
+            lines.extend(wrapped(
+                &format!("suspect since {}", suspicion.since.format("%Y-%m-%d")),
+                width,
+            ));
+        }
+        if let Some(note) = &entry.freshness.suspect_note {
+            lines.extend(wrapped(&format!("note: {note}"), width));
+        }
+    }
+    lines
 }
 
 /// The body editor's lines: its header, then the area.

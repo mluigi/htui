@@ -6,18 +6,19 @@
 use chrono::{DateTime, TimeZone as _, Utc};
 use htui::app::Action;
 use htui::keys::{load_str, views};
-use htui::memory::{MemoryWrite, READ_NAME};
+use htui::memory::{MemoryWrite, PIN_PATH_GONE, PinMove, READ_NAME};
 use htui::store_worker::{StoreReply, StoreRequest, serve};
 use htui::testkit::{Harness, SectionBench};
 use htui::ui::tabs::settings::hierarchy::PICK_A_PROJECT;
 use htui::ui::tabs::settings::memory::{
-    CLASH_QUESTION, CLASH_QUESTION_AMEND, CLOSED_ELSEWHERE, MEMORY_NEEDS_THE_DATABASE, UNAVAILABLE,
-    UNCHANGED,
+    CLASH_QUESTION, CLASH_QUESTION_AMEND, CLOSED_ELSEWHERE, MEMORY_NEEDS_THE_DATABASE,
+    RUN_ENTRY_FACTS, UNAVAILABLE, UNCHANGED,
 };
 use htui::ui::tabs::settings::{AgentsSection, HierarchySection, SettingsSection, SettingsTab};
 use htui_core::fixtures::ids;
 use htui_core::model::{
-    MemoryEntry, MemoryEntryId, MemoryKind, MemorySource, MemoryState, ProjectId, RunProvenance,
+    MemoryEntry, MemoryEntryId, MemoryKind, MemoryPin, MemorySource, MemoryState, MemorySuspicion,
+    ProjectId, RunProvenance, SuspectReason,
 };
 use htui_core::store::{MemStore, ReadStore as _};
 use htui_store::Backend;
@@ -61,9 +62,10 @@ fn entry(
     }
 }
 
-/// The live list, newest first: an active gotcha at version 2, an active decision, a suspect fact.
+/// The live list, newest first: an active gotcha at version 2 a person trusted, an active
+/// decision, and a fact the sweep doubted on the 4th for its pin, with a turn's note.
 fn live() -> Vec<MemoryEntry> {
-    vec![
+    let mut rows = vec![
         entry(
             1,
             MemoryKind::Gotcha,
@@ -91,7 +93,14 @@ fn live() -> Vec<MemoryEntry> {
             1,
             3,
         ),
-    ]
+    ];
+    rows[0].freshness.trusted = true;
+    rows[2].freshness.suspect = Some(MemorySuspicion {
+        reason: SuspectReason::Pin,
+        since: at(4),
+    });
+    rows[2].freshness.suspect_note = Some("the shaders moved but the rule holds".to_owned());
+    rows
 }
 
 /// Every state: the live list plus a retired and a superseded entry.
@@ -317,12 +326,18 @@ async fn the_source_column_names_a_person_or_a_run() {
     let (bench, section) = opened(Some(entries)).await;
     let shown = frame(&bench, &section);
     assert!(
-        shown.contains("active      person  2026-11-07"),
+        shown.contains("active                person  2026-11-07  trusted"),
         "a person's entry says person after its state: {shown}"
     );
+    let run_row = shown
+        .lines()
+        .find(|line| line.contains("Error crates"))
+        .unwrap_or_default();
     assert!(
-        shown.contains("active      run     2026-11-05"),
-        "a run's entry says run after its state: {shown}"
+        run_row
+            .trim_end()
+            .ends_with("active                run     2026-11-05"),
+        "a run's entry says run after its state, and an untrusted one no mark: {shown}"
     );
     insta::assert_snapshot!("source", shown);
 }
@@ -1226,4 +1241,298 @@ async fn the_pane_renders_at_width_40() {
     narrow(&bench, &section);
     let (bench, section) = opened(None).await;
     narrow(&bench, &section);
+}
+
+/// MOD-166 M3 D8: the cursor row's notes keep the body, then for a suspect entry since when and
+/// the re-validation turn's note.
+#[tokio::test]
+async fn the_cursor_notes_of_a_suspect_entry_say_since_when_and_the_note() {
+    let (bench, mut section) = opened(Some(live())).await;
+    let first = frame(&bench, &section);
+    assert!(!shows(&first, "suspect since"), "{first}");
+
+    keys(&bench, &mut section, &["j", "j"]);
+
+    let shown = frame(&bench, &section);
+    assert!(cursor_row(&shown).contains("suspect: pin"), "{shown}");
+    let body = shown
+        .find("Shaders live under assets/shaders.")
+        .expect("the body");
+    let since = shown.find("suspect since 2026-11-04").expect("since");
+    let note = shown
+        .find("note: the shaders moved but the rule holds")
+        .expect("the note");
+    assert!(body < since && since < note, "{shown}");
+}
+
+/// `entries` with `live()[0]` pinned at `commit`.
+fn pinned_at(commit: &str) -> Vec<MemoryEntry> {
+    let mut rows = live();
+    rows[0].version = 3;
+    rows[0].freshness.pin = Some(MemoryPin {
+        repo_id: None,
+        commit: commit.to_owned(),
+        paths: vec!["build.rs".to_owned()],
+        box_id: None,
+    });
+    rows
+}
+
+/// MOD-166 M3 D4, D5: `c` re-confirms the cursor row under its version, and the landed notice
+/// says what happened to the pin.
+#[tokio::test]
+async fn c_reconfirms_under_the_rows_version_and_says_where_the_pin_went() {
+    let (bench, mut section) = opened(Some(live())).await;
+
+    bench.key(&mut section, "c");
+
+    let sent = requests(&bench);
+    assert!(
+        matches!(
+            sent.as_slice(),
+            [StoreRequest::ReconfirmMemoryEntry { project, all: false, id, expected: 2 }]
+                if *project == ids::PROJECT_VULKAN && *id == live()[0].id
+        ),
+        "{sent:?}"
+    );
+    let commit = "0123456789abcdef0123456789abcdef01234567";
+    bench.reply(
+        &mut section,
+        &StoreReply::MemoryWritten {
+            project: ids::PROJECT_VULKAN,
+            written: MemoryWrite::Reconfirmed {
+                id: live()[0].id,
+                pin: PinMove::Moved,
+            },
+            entries: Ok(pinned_at(commit)),
+        },
+    );
+    let shown = frame(&bench, &section);
+    assert!(
+        shows(
+            &shown,
+            "re-confirmed `Build cache` \u{b7} pin moved to 0123456789ab"
+        ),
+        "{shown}"
+    );
+    assert!(!shows(&shown, "0123456789abc"), "12 characters: {shown}");
+
+    for (pin, said) in [
+        (
+            PinMove::Kept { why: PIN_PATH_GONE },
+            format!("re-confirmed `Build cache` \u{b7} pin kept: {PIN_PATH_GONE}"),
+        ),
+        (PinMove::Unpinned, "re-confirmed `Build cache`".to_owned()),
+    ] {
+        bench.key(&mut section, "c");
+        let sent = requests(&bench);
+        assert!(
+            matches!(
+                sent.as_slice(),
+                [StoreRequest::ReconfirmMemoryEntry { expected: 3, .. }]
+            ),
+            "the re-read version: {sent:?}"
+        );
+        bench.reply(
+            &mut section,
+            &StoreReply::MemoryWritten {
+                project: ids::PROJECT_VULKAN,
+                written: MemoryWrite::Reconfirmed {
+                    id: live()[0].id,
+                    pin,
+                },
+                entries: Ok(pinned_at(commit)),
+            },
+        );
+        let shown = frame(&bench, &section);
+        assert!(shows(&shown, &said), "{pin:?}: {shown}");
+        if pin == PinMove::Unpinned {
+            assert!(!shows(&shown, "`Build cache` \u{b7} pin"), "{shown}");
+        }
+    }
+}
+
+/// A landed re-confirm whose re-read failed has no new commit to name.
+#[tokio::test]
+async fn a_moved_pin_without_a_reread_names_no_commit() {
+    let (bench, mut section) = opened(Some(pinned_at("feedfacefeedfacefeed"))).await;
+    bench.key(&mut section, "c");
+    let _ = bench.drained();
+
+    bench.reply(
+        &mut section,
+        &StoreReply::MemoryWritten {
+            project: ids::PROJECT_VULKAN,
+            written: MemoryWrite::Reconfirmed {
+                id: live()[0].id,
+                pin: PinMove::Moved,
+            },
+            entries: Err("pool closed".to_owned()),
+        },
+    );
+
+    let shown = frame(&bench, &section);
+    assert!(
+        shows(
+            &shown,
+            "re-confirmed `Build cache` \u{b7} pin moved \u{b7} the list was not re-read: pool closed"
+        ),
+        "{shown}"
+    );
+    assert!(!shows(&shown, "feedface"), "{shown}");
+}
+
+/// MOD-166 M3 D4: `t` flips the cursor row's trust mark under its version.
+#[tokio::test]
+async fn t_flips_the_trust_mark_under_the_rows_version() {
+    let (bench, mut section) = opened(Some(live())).await;
+
+    bench.key(&mut section, "t");
+
+    let sent = requests(&bench);
+    assert!(
+        matches!(
+            sent.as_slice(),
+            [StoreRequest::SetMemoryTrusted { project, all: false, id, expected: 2, trusted: false }]
+                if *project == ids::PROJECT_VULKAN && *id == live()[0].id
+        ),
+        "a trusted row is untrusted: {sent:?}"
+    );
+    let mut fresh = live();
+    fresh[0].freshness.trusted = false;
+    bench.reply(
+        &mut section,
+        &StoreReply::MemoryWritten {
+            project: ids::PROJECT_VULKAN,
+            written: MemoryWrite::Trusted {
+                id: live()[0].id,
+                trusted: false,
+            },
+            entries: Ok(fresh.clone()),
+        },
+    );
+    assert!(shows(&frame(&bench, &section), "untrusted `Build cache`"));
+
+    keys(&bench, &mut section, &["j", "t"]);
+
+    let sent = requests(&bench);
+    assert!(
+        matches!(
+            sent.as_slice(),
+            [StoreRequest::SetMemoryTrusted { id, expected: 1, trusted: true, .. }]
+                if *id == live()[1].id
+        ),
+        "an untrusted row is trusted: {sent:?}"
+    );
+    fresh[1].freshness.trusted = true;
+    bench.reply(
+        &mut section,
+        &StoreReply::MemoryWritten {
+            project: ids::PROJECT_VULKAN,
+            written: MemoryWrite::Trusted {
+                id: live()[1].id,
+                trusted: true,
+            },
+            entries: Ok(fresh),
+        },
+    );
+    let shown = frame(&bench, &section);
+    assert!(shows(&shown, "trusted `Error crates`"), "{shown}");
+    assert!(!shows(&shown, "untrusted `Error crates`"), "{shown}");
+}
+
+/// MOD-166 M3 D11: offline, the new keys are refused in place, as edit and retire are.
+#[tokio::test]
+async fn the_entry_keys_are_refused_offline() {
+    let (bench, mut section) = opened(None).await;
+
+    for chord in ["enter", "c", "t", "p"] {
+        bench.key(&mut section, chord);
+        assert!(requests(&bench).is_empty(), "{chord} sends nothing");
+        assert_eq!(section.key_stack(), Some(views::MEMORY_BROWSE), "{chord}");
+    }
+    assert!(shows(&frame(&bench, &section), MEMORY_NEEDS_THE_DATABASE));
+}
+
+/// MOD-166 M3 D11: one write at a time; a second key over a write in flight says what it waits
+/// on and sends nothing.
+#[tokio::test]
+async fn the_entry_keys_wait_for_a_write_in_flight() {
+    let (bench, mut section) = opened(Some(live())).await;
+    bench.key(&mut section, "c");
+    assert_eq!(requests(&bench).len(), 1);
+
+    for chord in ["t", "c", "p", "enter"] {
+        bench.key(&mut section, chord);
+        assert!(requests(&bench).is_empty(), "{chord} sends nothing");
+        let shown = frame(&bench, &section);
+        assert!(shows(&shown, "still re-confirming the entry"), "{shown}");
+    }
+
+    bench.reply(
+        &mut section,
+        &StoreReply::Failed {
+            request: "reconfirm_memory_entry",
+            message: "connection closed".to_owned(),
+        },
+    );
+    bench.key(&mut section, "t");
+    assert!(
+        matches!(
+            requests(&bench).as_slice(),
+            [StoreRequest::SetMemoryTrusted { .. }]
+        ),
+        "free again"
+    );
+}
+
+/// MOD-166 M3 D4: re-confirm and trust write a live entry only; a closed one is refused in place.
+#[tokio::test]
+async fn the_entry_writes_refuse_a_closed_entry() {
+    let (bench, mut section) = opened(Some(every())).await;
+    keys(&bench, &mut section, &["j", "j", "j"]);
+
+    for chord in ["c", "t", "p"] {
+        bench.key(&mut section, chord);
+        assert!(requests(&bench).is_empty(), "{chord} sends nothing");
+        let shown = frame(&bench, &section);
+        assert!(
+            shows(
+                &shown,
+                "`Flaky test` is retired: only a live entry is written"
+            ),
+            "{chord}: {shown}"
+        );
+    }
+}
+
+/// MOD-166 M3 D4: a run's entry keeps the pin and keys its run wrote; `p` says so in place.
+#[tokio::test]
+async fn p_on_a_run_entry_is_refused_in_place() {
+    let mut entries = live();
+    entries[0] = by_run(entries[0].clone());
+    let (bench, mut section) = opened(Some(entries)).await;
+
+    bench.key(&mut section, "p");
+
+    assert!(requests(&bench).is_empty());
+    assert_eq!(section.key_stack(), Some(views::MEMORY_BROWSE));
+    let shown = frame(&bench, &section);
+    assert!(shows(&shown, RUN_ENTRY_FACTS), "{shown}");
+    assert_eq!(
+        RUN_ENTRY_FACTS,
+        "a run's entry keeps the pin and keys its run wrote: re-confirm or trust it"
+    );
+}
+
+/// MOD-166 M3 D7: the list's hint names the new keys from the keys in force.
+#[tokio::test]
+async fn the_browse_hint_names_the_entry_keys() {
+    let (bench, section) = opened(Some(live())).await;
+
+    let hint = bench.key_hint(&section);
+
+    for part in ["Enter why", "c re-confirm", "t trust", "p pin"] {
+        assert!(hint.contains(part), "{part}: {hint}");
+    }
 }
