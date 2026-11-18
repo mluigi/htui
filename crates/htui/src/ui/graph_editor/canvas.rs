@@ -23,7 +23,7 @@ use ratatui::style::Style;
 use ratatui::widgets::Widget as _;
 use serde_json::Value;
 
-use super::forward_edges;
+use super::{KnownGraph, forward_edges};
 use crate::ui::Theme;
 use crate::ui::cells;
 use crate::ui::kit::label;
@@ -331,9 +331,15 @@ struct StepNode {
 }
 
 impl StepNode {
-    /// The node of `node`, its candidates named from `agents`; a `warned` one is titled
-    /// `! {name}` (MOD-141 M2 D12).
-    fn new(node: &NodeBody, agents: &[AgentSummary], theme: &Theme, warned: bool) -> Self {
+    /// The node of `node`, its candidates named from `agents` and its child graph from `graphs`;
+    /// a `warned` one is titled `! {name}` (MOD-141 M2 D12).
+    fn new(
+        node: &NodeBody,
+        agents: &[AgentSummary],
+        graphs: &[KnownGraph],
+        theme: &Theme,
+        warned: bool,
+    ) -> Self {
         let title = if warned {
             format!("! {}", node.phase.name)
         } else {
@@ -341,7 +347,7 @@ impl StepNode {
         };
         Self {
             title,
-            lines: node_lines(node, agents),
+            lines: node_lines(node, agents, graphs),
             palette: node.phase.palette,
             theme: *theme,
         }
@@ -386,9 +392,10 @@ impl NodeContent for StepNode {
 }
 
 /// D7: a node's three lines: the template (and its pinned version), the gate (hard, retries),
-/// then the first of split, palette and the first candidate agent that applies. A divide's
-/// badge counts its default parts (MOD-141 M2 D12).
-fn node_lines(node: &NodeBody, agents: &[AgentSummary]) -> [String; 3] {
+/// then the first of subgraph, split, palette and the first candidate agent that applies. A
+/// divide's badge counts its default parts (MOD-141 M2 D12); a subgraph node's names its child
+/// graph and its source (MOD-143 T5).
+fn node_lines(node: &NodeBody, agents: &[AgentSummary], graphs: &[KnownGraph]) -> [String; 3] {
     let phase = &node.phase;
     let template = match phase.template_version {
         Some(version) => format!("template {} v{version}", phase.template_name),
@@ -402,6 +409,7 @@ fn node_lines(node: &NodeBody, agents: &[AgentSummary]) -> [String; 3] {
         gate.push_str(&format!(" \u{b7} retries {}", phase.retry_limit));
     }
     let who = match phase.split {
+        _ if phase.subgraph_graph_id.is_some() => subgraph_line(node, graphs),
         Split::Divide => format!(
             "divide \u{b7} {}",
             label::plural(node.parts.len(), "part", "parts")
@@ -411,6 +419,23 @@ fn node_lines(node: &NodeBody, agents: &[AgentSummary]) -> [String; 3] {
         Split::None => candidate_line(node, agents),
     };
     [template, gate, who]
+}
+
+/// MOD-143 T5 (F3): `subgraph · {graph} · {source}`; the graph by its name in `graphs`, else the
+/// first 8 characters of its id.
+fn subgraph_line(node: &NodeBody, graphs: &[KnownGraph]) -> String {
+    let phase = &node.phase;
+    let Some(child) = phase.subgraph_graph_id else {
+        return "subgraph".to_owned();
+    };
+    let name = graphs.iter().find(|graph| graph.id == child).map_or_else(
+        || child.to_string().chars().take(8).collect(),
+        |graph| graph.name.clone(),
+    );
+    match phase.subgraph_source {
+        Some(source) => format!("subgraph \u{b7} {name} \u{b7} {source}"),
+        None => format!("subgraph \u{b7} {name}"),
+    }
 }
 
 /// D7: the first candidate agent as `{name} · {model}`, ` +{k}` for the others; the name from
@@ -475,6 +500,7 @@ fn flow_node(
     at: (f64, f64),
     selected: bool,
     agents: &[AgentSummary],
+    graphs: &[KnownGraph],
     theme: &Theme,
     warned: bool,
 ) -> Node<StepNode> {
@@ -483,7 +509,7 @@ fn flow_node(
         node.phase.id.to_string(),
         at,
         (NODE_W, NODE_H),
-        StepNode::new(node, agents, theme, warned),
+        StepNode::new(node, agents, graphs, theme, warned),
     )
     .with_selected(selected)
     .with_draggable(false)
@@ -753,6 +779,8 @@ pub(crate) struct Canvas {
     pan: Option<(u16, u16)>,
     /// MOD-141 M2 D12: the steps drawn with `!` before their name ([`Canvas::set_warned`]).
     warned: HashSet<PhaseId>,
+    /// MOD-143 T5: the graphs a subgraph node's child is named from ([`Canvas::set_graphs`]).
+    graphs: Vec<KnownGraph>,
 }
 
 impl Default for Canvas {
@@ -781,6 +809,7 @@ impl Canvas {
             drawn: None,
             pan: None,
             warned: HashSet::new(),
+            graphs: Vec::new(),
         }
     }
 
@@ -788,6 +817,12 @@ impl Canvas {
     /// from the next [`Canvas::sync`] on.
     pub(crate) fn set_warned(&mut self, warned: HashSet<PhaseId>) {
         self.warned = warned;
+    }
+
+    /// MOD-143 T5: the graphs a subgraph node's child graph is named from, from the next
+    /// [`sync`](Self::sync) on.
+    pub(crate) fn set_graphs(&mut self, graphs: Vec<KnownGraph>) {
+        self.graphs = graphs;
     }
 
     /// Rebuilds the flow from `body` with `selected` selected (baked into the node builder:
@@ -820,6 +855,7 @@ impl Canvas {
                     *at,
                     selected == Some(*id),
                     agents,
+                    &self.graphs,
                     theme,
                     self.warned.contains(id),
                 ))
@@ -1537,7 +1573,7 @@ mod tests {
     // --- the flow ---
 
     use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
-    use htui_core::model::{AgentSummary, PhaseAgent, PhasePart, Split};
+    use htui_core::model::{AgentSummary, PhaseAgent, PhasePart, Split, SubgraphSource};
     use ratatui::buffer::Buffer;
 
     /// A canvas synced to `body`, `selected` selected, no agents.
@@ -2069,7 +2105,7 @@ mod tests {
                 model: "sonnet".to_owned(),
             },
         ];
-        let lines = node_lines(&node, &[]);
+        let lines = node_lines(&node, &[], &[]);
         assert_eq!(lines[0], "template review v2");
         assert_eq!(lines[1], "gate always \u{b7} hard \u{b7} retries 3");
         let short: String = agent.to_string().chars().take(8).collect();
@@ -2078,14 +2114,14 @@ mod tests {
         node.phase.retry_limit = 0;
         node.phase.gate_hard = false;
         node.phase.template_version = None;
-        let lines = node_lines(&node, &[]);
+        let lines = node_lines(&node, &[], &[]);
         assert_eq!(lines[..2], ["template review", "gate always"]);
         assert_eq!(lines[2], "any agent");
         node.phase.palette = true;
-        assert_eq!(node_lines(&node, &[])[2], "palette");
+        assert_eq!(node_lines(&node, &[], &[])[2], "palette");
         node.phase.split = Split::Compete;
         node.phase.fan_out = 3;
-        assert_eq!(node_lines(&node, &[])[2], "compete \u{d7}3");
+        assert_eq!(node_lines(&node, &[], &[])[2], "compete \u{d7}3");
     }
 
     /// Default part `key` of step `phase` at `position`, titled `key`, nothing else set.
@@ -2111,10 +2147,10 @@ mod tests {
         let mut divide = node(StepGraphId::new(), 0, "verdict");
         divide.phase.split = Split::Divide;
         let id = divide.phase.id;
-        let mut badges = vec![node_lines(&divide, &[])[2].clone()];
+        let mut badges = vec![node_lines(&divide, &[], &[])[2].clone()];
         for (position, key) in [(0, "ui"), (1, "store")] {
             divide.parts.push(part(id, position, key));
-            badges.push(node_lines(&divide, &[])[2].clone());
+            badges.push(node_lines(&divide, &[], &[])[2].clone());
         }
         assert_eq!(
             badges,
@@ -2132,11 +2168,11 @@ mod tests {
         let mut compete = node(StepGraphId::new(), 0, "review");
         compete.phase.split = Split::Compete;
         compete.phase.fan_out = 3;
-        assert_eq!(node_lines(&compete, &[])[2], "compete \u{d7}3");
+        assert_eq!(node_lines(&compete, &[], &[])[2], "compete \u{d7}3");
 
         let mut palette = node(StepGraphId::new(), 0, "triage");
         palette.phase.palette = true;
-        assert_eq!(node_lines(&palette, &[])[2], "palette");
+        assert_eq!(node_lines(&palette, &[], &[])[2], "palette");
     }
 
     /// MOD-141 M2 D11, D12: a warned step is titled `! {name}` from the next sync on, and only
@@ -2167,6 +2203,52 @@ mod tests {
         assert!(cleared.contains("\u{2500} research "), "{cleared}");
     }
 
+    /// MOD-143 T5 (F3): a subgraph node's third line names its child graph and its source: by
+    /// name once the editor's graph list holds it, else by the first 8 characters of its id; a
+    /// synced canvas draws it.
+    #[tokio::test]
+    async fn a_subgraph_node_names_its_graph() {
+        let child = StepGraphId::new();
+        let mut node = node(StepGraphId::new(), 0, "children");
+        node.phase.subgraph_graph_id = Some(child);
+        node.phase.subgraph_source = Some(SubgraphSource::Children);
+        let short: String = child.to_string().chars().take(8).collect();
+        assert_eq!(
+            node_lines(&node, &[], &[])[2],
+            format!("subgraph \u{b7} {short} \u{b7} children")
+        );
+        let known = [KnownGraph {
+            id: child,
+            name: "feature".to_owned(),
+            holds_subgraph: Some(false),
+        }];
+        assert_eq!(
+            node_lines(&node, &[], &known)[2],
+            "subgraph \u{b7} feature \u{b7} children"
+        );
+        node.phase.subgraph_source = Some(SubgraphSource::Planner);
+        assert_eq!(
+            node_lines(&node, &[], &known)[2],
+            "subgraph \u{b7} feature \u{b7} planner"
+        );
+
+        let mut body = demo(ids::GRAPH_VULKAN_ANA).await;
+        let research = id_of(&body, "research");
+        let at = body
+            .nodes
+            .iter_mut()
+            .find(|node| node.phase.id == research)
+            .expect("research");
+        at.phase.subgraph_graph_id = Some(child);
+        at.phase.subgraph_source = Some(SubgraphSource::Children);
+        let mut canvas = Canvas::new();
+        canvas.set_graphs(known.to_vec());
+        canvas.sync(&body, None, &[], &Theme::default());
+        let drawn = rows(&draw(&mut canvas)).join("\n");
+        // The node's 22-cell interior clips the source.
+        assert!(drawn.contains("subgraph \u{b7} feature"), "{drawn}");
+    }
+
     #[tokio::test]
     async fn node_lines_name_a_known_agent() {
         let agents = demo_agents().await;
@@ -2179,7 +2261,7 @@ mod tests {
             model: "opus".to_owned(),
         }];
         assert_eq!(
-            node_lines(&node, &agents)[2],
+            node_lines(&node, &agents, &[])[2],
             format!("{} \u{b7} opus", known.agent.name)
         );
     }

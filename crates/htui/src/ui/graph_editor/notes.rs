@@ -2,15 +2,21 @@
 //! `htui_orch::graph::resolve`'s own sentences and order. A warning beside the form and a `!` on
 //! the canvas, never a refused save. Pure: no keys, no store.
 
-use htui_core::model::{Isolation, NodeBody, PLAN_SUFFIX, PhasePart, PlanScope, Split};
+use htui_core::model::{
+    Isolation, NodeBody, PLAN_SUFFIX, PhasePart, PlanScope, Split, SubgraphSource,
+};
 use htui_orch::divide::owned_path_refusal;
 use htui_orch::graph::{NotRunnable, ResolveError};
 use htui_orch::status::{PlanCap, RunFailure};
 
+use super::KnownGraph;
+
 /// MOD-141 M2 D11 (M-4): every sentence `htui_orch::graph::resolve` would refuse a run of `node`
 /// with today, each the `ResolveError` resolve raises, in resolve's order; empty when none.
 /// `max_fan_out` is `RunBounds::max_fan_out` once the editor's settings read answered; `None`
-/// skips the two checks that need it. Known limits: `max_agents_per_run` needs the whole graph;
+/// skips the two checks that need it. `graphs` is the scope's catalogue (MOD-143 T5): a subgraph
+/// node's child graph nests only when it names that graph with its body. Known limits:
+/// `max_agents_per_run` needs the whole graph;
 /// the project's default isolation (a `LocalFanOut` through it), its templates (the `NoTemplate`
 /// of a step with no pinned version) and candidate rungs are not visible here; and the
 /// graph-wide checks (`FanOutEdge`, `LocalConcurrent`, and the `ReviewFanOut` of a step that
@@ -18,7 +24,11 @@ use htui_orch::status::{PlanCap, RunFailure};
 ///
 /// Resolve stops at its first refusal; this lists every check that fails (C11), each in the
 /// sentence resolve would give were it the first.
-pub(crate) fn notes(node: &NodeBody, max_fan_out: Option<u32>) -> Vec<String> {
+pub(crate) fn notes(
+    node: &NodeBody,
+    max_fan_out: Option<u32>,
+    graphs: &[KnownGraph],
+) -> Vec<String> {
     let phase = &node.phase;
     let name = &phase.name;
     let divide = phase.split == Split::Divide;
@@ -54,6 +64,10 @@ pub(crate) fn notes(node: &NodeBody, max_fan_out: Option<u32>) -> Vec<String> {
     if divide && !matches!(phase.plan_scope, None | Some(PlanScope::Parts)) {
         notes.push(not_yet(name.clone(), NotRunnable::PlanScope));
     }
+    // MOD-143 S8: its subgraph guard, before its palette arm; the validator refuses both at save.
+    if phase.subgraph_graph_id.is_some() && (phase.split != Split::None || phase.palette) {
+        notes.push(not_yet(name.clone(), NotRunnable::SubgraphSplit));
+    }
     // Its palette arm names the first palette phase of the expanded graph instead, so a divide
     // step's palette is its planner's, `N:plan`.
     if phase.palette {
@@ -87,6 +101,19 @@ pub(crate) fn notes(node: &NodeBody, max_fan_out: Option<u32>) -> Vec<String> {
             }
             .to_string()
         }));
+    }
+    // MOD-143 S8: `freeze_subgraphs`, once the rest resolved: a planner source, then a child
+    // graph that holds a subgraph node (depth 1).
+    if let Some(child) = phase.subgraph_graph_id {
+        if phase.subgraph_source == Some(SubgraphSource::Planner) {
+            notes.push(not_yet(name.clone(), NotRunnable::SubgraphPlanner));
+        }
+        if graphs
+            .iter()
+            .any(|graph| graph.id == child && graph.holds_subgraph == Some(true))
+        {
+            notes.push(not_yet(name.clone(), NotRunnable::NestedSubgraph));
+        }
     }
     notes
 }
@@ -169,7 +196,7 @@ mod tests {
     use htui_core::fixtures::ids;
     use htui_core::model::{
         AgentId, GraphBody, Isolation, NodeBody, PersonaId, PhaseAgent, PhaseId, PhasePart,
-        PlanScope, RunMode, Split, StepGraphId,
+        PlanScope, RunMode, Split, StepGraphId, SubgraphSource,
     };
     use htui_core::seed::{PhaseSeed, phase_row};
     use htui_core::store::{CasOutcome, MemStore, ReadStore as _, WriteStore as _};
@@ -178,6 +205,7 @@ mod tests {
     use htui_orch::status::{PlanCap, RunFailure};
 
     use super::notes;
+    use crate::ui::graph_editor::KnownGraph;
 
     /// A plain step named `name`: the seed's row, its name everywhere.
     fn step(name: &str) -> NodeBody {
@@ -267,7 +295,7 @@ mod tests {
         for node in [&plain, &compete, &parts] {
             for max_fan_out in [None, Some(4)] {
                 assert_eq!(
-                    notes(node, max_fan_out),
+                    notes(node, max_fan_out, &[]),
                     Vec::<String>::new(),
                     "{} under {max_fan_out:?}",
                     node.phase.name
@@ -280,7 +308,7 @@ mod tests {
     fn a_planner_agent_is_noted_first() {
         let mut node = divide("implement", &[]);
         node.phase.planner_agent_id = Some(AgentId::new());
-        let notes = notes(&node, Some(4));
+        let notes = notes(&node, Some(4), &[]);
         assert_eq!(
             notes,
             vec![
@@ -309,7 +337,7 @@ mod tests {
         node.phase.max_parts = Some(1);
         node.phase.isolation = Some(Isolation::Local);
         assert_eq!(
-            notes(&node, Some(1)),
+            notes(&node, Some(1), &[]),
             vec![not_yet("implement", NotRunnable::NoParts)],
             "no part checks run on no parts: never `EmptyPlan`"
         );
@@ -356,6 +384,82 @@ mod tests {
         );
     }
 
+    /// MOD-143 S8: a subgraph node `name` running the children of `child`, from `source`.
+    fn subgraph(name: &str, child: StepGraphId, source: SubgraphSource) -> NodeBody {
+        let mut node = step(name);
+        node.phase.subgraph_graph_id = Some(child);
+        node.phase.subgraph_source = Some(source);
+        node
+    }
+
+    /// MOD-143 T5 (S8): `freeze_subgraphs`' refusals reach the node they name, as the divide
+    /// ones do: a planner source, then a child graph known to hold a subgraph node; and
+    /// `not_yet_runnable`'s guard on a subgraph node that splits or is a palette node.
+    #[test]
+    fn a_planner_sourced_subgraph_node_is_noted() {
+        let child = StepGraphId::new();
+        let mut node = subgraph("fan", child, SubgraphSource::Planner);
+        assert_eq!(
+            notes_of(&node),
+            vec![not_yet("fan", NotRunnable::SubgraphPlanner)]
+        );
+        node.phase.subgraph_source = Some(SubgraphSource::Children);
+        assert_eq!(notes_of(&node), Vec::<String>::new());
+
+        // Nesting is known only once the catalogue holds the child's body.
+        let known = |holds_subgraph| {
+            [KnownGraph {
+                id: child,
+                name: "inner".to_owned(),
+                holds_subgraph,
+            }]
+        };
+        assert_eq!(
+            notes(&node, None, &known(Some(true))),
+            vec![not_yet("fan", NotRunnable::NestedSubgraph)]
+        );
+        for unknown in [None, Some(false)] {
+            assert_eq!(
+                notes(&node, None, &known(unknown)),
+                Vec::<String>::new(),
+                "{unknown:?}"
+            );
+        }
+        let other = [KnownGraph {
+            id: StepGraphId::new(),
+            ..known(Some(true))[0].clone()
+        }];
+        assert_eq!(notes(&node, None, &other), Vec::<String>::new());
+
+        node.phase.subgraph_source = Some(SubgraphSource::Planner);
+        assert_eq!(
+            notes(&node, None, &known(Some(true))),
+            vec![
+                not_yet("fan", NotRunnable::SubgraphPlanner),
+                not_yet("fan", NotRunnable::NestedSubgraph),
+            ],
+            "every failing check, in resolve's order"
+        );
+
+        // The guard, before the palette arm.
+        let mut palette = subgraph("fan", child, SubgraphSource::Children);
+        palette.phase.palette = true;
+        assert_eq!(
+            notes_of(&palette),
+            vec![
+                not_yet("fan", NotRunnable::SubgraphSplit),
+                not_yet("fan", NotRunnable::Palette),
+            ]
+        );
+        let mut compete = subgraph("fan", child, SubgraphSource::Children);
+        compete.phase.split = Split::Compete;
+        compete.phase.fan_out = 2;
+        assert_eq!(
+            notes_of(&compete),
+            vec![not_yet("fan", NotRunnable::SubgraphSplit)]
+        );
+    }
+
     /// `snapshot_phase` refuses a fanned-out step under its own `local` as each phase is built,
     /// before every other check.
     #[test]
@@ -365,7 +469,7 @@ mod tests {
         node.phase.fan_out = 3;
         node.phase.isolation = Some(Isolation::Local);
         assert_eq!(
-            notes(&node, Some(2)),
+            notes(&node, Some(2), &[]),
             vec![
                 ResolveError::LocalFanOut {
                     phase: "draft".to_owned(),
@@ -434,7 +538,7 @@ mod tests {
         node.phase.split = Split::Compete;
         node.phase.fan_out = 5;
         assert_eq!(
-            notes(&node, Some(4)),
+            notes(&node, Some(4), &[]),
             vec![
                 ResolveError::FanOutCap {
                     phase: "draft".to_owned(),
@@ -444,7 +548,11 @@ mod tests {
                 .to_string()
             ]
         );
-        assert_eq!(notes(&node, Some(5)), Vec::<String>::new(), "at the cap");
+        assert_eq!(
+            notes(&node, Some(5), &[]),
+            Vec::<String>::new(),
+            "at the cap"
+        );
     }
 
     /// 6a-6d, each tripped once by one divide node, in admission's order: `local` with more
@@ -472,7 +580,7 @@ mod tests {
             node: name(),
             parts: 3,
         };
-        let notes = notes(&node, Some(2));
+        let notes = notes(&node, Some(2), &[]);
         assert_eq!(
             notes,
             vec![
@@ -575,7 +683,7 @@ mod tests {
             )
         };
         assert_eq!(
-            notes(&node, Some(4)),
+            notes(&node, Some(4), &[]),
             vec![
                 not_yet("implement", NotRunnable::PlannerAgent),
                 not_yet("implement", NotRunnable::PlanScope),
@@ -593,10 +701,10 @@ mod tests {
         let mut compete = step("draft");
         compete.phase.split = Split::Compete;
         compete.phase.fan_out = 9;
-        assert_eq!(notes(&compete, None), Vec::<String>::new());
+        assert_eq!(notes(&compete, None, &[]), Vec::<String>::new());
 
         let mut node = divide("implement", &["a", "b", "c"]);
-        assert_eq!(notes(&node, None), Vec::<String>::new());
+        assert_eq!(notes(&node, None, &[]), Vec::<String>::new());
         let over_fan_out = refused(
             "implement",
             RunFailure::PlanOverCaps {
@@ -606,12 +714,12 @@ mod tests {
                 max: 2,
             },
         );
-        assert_eq!(notes(&node, Some(2)), vec![over_fan_out]);
+        assert_eq!(notes(&node, Some(2), &[]), vec![over_fan_out]);
 
         // `max_parts` is the node's own, so it is judged either way.
         node.phase.max_parts = Some(2);
         assert_eq!(
-            notes(&node, None),
+            notes(&node, None, &[]),
             vec![refused(
                 "implement",
                 RunFailure::PlanOverCaps {
@@ -721,7 +829,7 @@ mod tests {
         assert_eq!(refusal, None, "the seeded feature graph resolves");
         for node in &body.nodes {
             assert_eq!(
-                notes(node, None),
+                notes(node, None, &[]),
                 Vec::<String>::new(),
                 "{}",
                 node.phase.name
@@ -777,7 +885,7 @@ mod tests {
             )
         );
         assert_eq!(
-            notes(node_named(&body, "implement"), Some(4)),
+            notes(node_named(&body, "implement"), Some(4), &[]),
             Vec::<String>::new()
         );
     }
@@ -788,7 +896,7 @@ mod tests {
         let (refusal, body) = resolved_feature(edit).await;
         let refusal = refusal.unwrap_or_else(|| panic!("`{name}` is refused"));
         assert_eq!(
-            notes(node_named(&body, name), None).first(),
+            notes(node_named(&body, name), None, &[]).first(),
             Some(&refusal),
             "`{name}`"
         );
@@ -796,6 +904,6 @@ mod tests {
 
     /// `notes` under a generous `max_fan_out`, so the caps stay quiet.
     fn notes_of(node: &NodeBody) -> Vec<String> {
-        notes(node, Some(8))
+        notes(node, Some(8), &[])
     }
 }

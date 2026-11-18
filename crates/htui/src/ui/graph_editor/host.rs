@@ -134,6 +134,10 @@ impl GraphEditorHost {
             }
             StoreReply::Catalogue(snapshot) => {
                 self.set_personas(&snapshot.personas);
+                // MOD-143 T5: the graphs a subgraph node is named by.
+                if let State::Open(editor) = &mut self.state {
+                    editor.set_graphs(snapshot);
+                }
                 true
             }
             _ => match &mut self.state {
