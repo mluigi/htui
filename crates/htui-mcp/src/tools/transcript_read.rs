@@ -44,7 +44,7 @@ pub(crate) async fn call<H: WorkerHost>(ctx: Ctx<'_, H>, arguments: Value) -> To
     // Advertised only with an item; answered defensively all the same.
     let Some(item) = session.scope.item_id else {
         return Err(ToolError(
-            "invalid arguments: this session has no item".to_owned(),
+            "out of scope: this session has no item".to_owned(),
         ));
     };
     let page = transcript::transcript_read(&session.store, item, &step, cursor.as_deref())

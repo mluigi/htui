@@ -210,6 +210,14 @@ expression: "serde_json::to_string_pretty(&listed[\"result\"][\"tools\"]).expect
           ],
           "description": "A previous page's `next_cursor`, for the rest of its section in the same version.",
           "default": null
+        },
+        "outline_from": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "A cut outline's `outline_next`, with the same `version`: the outline goes on after that section.",
+          "default": null
         }
       },
       "title": "ReadArgs"

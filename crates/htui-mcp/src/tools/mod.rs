@@ -173,6 +173,8 @@ pub(crate) fn read_refusal(refusal: ReadRefusal) -> ToolError {
 
 /// A read's answer as JSON, scrubbed leaf by leaf (MOD-112 D10): a leaf the scrubber cannot mask
 /// is withheld by rule and the read still answers; only a match on the whole answer refuses it.
+/// A withheld leaf can be longer than the text it replaces, so the answer is fitted to
+/// [`reads::READ_BUDGET`] again after the scrub ([`fit_scrubbed`]).
 pub(crate) fn scrubbed_read<T: serde::Serialize>(s: &dyn Scrubber, answer: &T) -> ToolResult {
     let mut value = serde_json::to_value(answer)
         .map_err(|err| ToolError(format!("refused: the read did not serialise: {err}")))?;
@@ -182,7 +184,78 @@ pub(crate) fn scrubbed_read<T: serde::Serialize>(s: &dyn Scrubber, answer: &T) -
             unmasked.rule
         ))
     })?;
+    fit_scrubbed(&mut value)?;
     Ok(value)
+}
+
+/// The refusal of a scrubbed answer still past the budget with no list left to shed.
+const GREW_PAST_BUDGET: &str =
+    "refused: the answer grew past the read budget after scrubbing; narrow the read";
+
+/// Brings a scrubbed answer back within [`reads::READ_BUDGET`] (MOD-112 M2 R1 L-1): while it is
+/// over, entries go from the end of its longest array (by serialised bytes, at any depth) and
+/// the answer is marked `"truncated": true`. With no entry left to shed, it is refused.
+fn fit_scrubbed(value: &mut Value) -> Result<(), ToolError> {
+    if json_len(value) <= reads::READ_BUDGET {
+        return Ok(());
+    }
+    if let Value::Object(fields) = value {
+        fields.insert("truncated".to_owned(), Value::Bool(true));
+    }
+    loop {
+        let over = json_len(value).saturating_sub(reads::READ_BUDGET);
+        if over == 0 {
+            return Ok(());
+        }
+        let mut longest = None;
+        longest_array(value, &mut String::new(), &mut longest);
+        let Some(list) = longest
+            .and_then(|(_, path)| value.pointer_mut(&path))
+            .and_then(Value::as_array_mut)
+        else {
+            return Err(ToolError(GREW_PAST_BUDGET.to_owned()));
+        };
+        let mut gone = 0;
+        while gone < over {
+            let Some(last) = list.pop() else { break };
+            // The entry and the comma before it.
+            gone += json_len(&last) + 1;
+        }
+    }
+}
+
+/// The bytes `value` serialises to.
+fn json_len(value: &Value) -> usize {
+    serde_json::to_vec(value).map_or(usize::MAX, |bytes| bytes.len())
+}
+
+/// Records in `best` the JSON pointer of the non-empty array under `value` (at `path`) that
+/// serialises longest, with its length.
+fn longest_array(value: &Value, path: &mut String, best: &mut Option<(usize, String)>) {
+    let mark = path.len();
+    match value {
+        Value::Array(items) => {
+            let bytes = json_len(value);
+            if !items.is_empty() && best.as_ref().is_none_or(|(most, _)| bytes > *most) {
+                *best = Some((bytes, path.clone()));
+            }
+            for (index, item) in items.iter().enumerate() {
+                path.push('/');
+                path.push_str(&index.to_string());
+                longest_array(item, path, best);
+                path.truncate(mark);
+            }
+        }
+        Value::Object(fields) => {
+            for (key, item) in fields {
+                path.push('/');
+                path.push_str(&key.replace('~', "~0").replace('/', "~1"));
+                longest_array(item, path, best);
+                path.truncate(mark);
+            }
+        }
+        _ => {}
+    }
 }
 
 /// A store failure as the agent reads it.
@@ -209,7 +282,11 @@ mod tests {
     use htui_core::reads::ReadRefusal;
     use serde_json::json;
 
-    use super::{ALL, ToolError, read_refusal, scrubbed, scrubbed_read, store_error};
+    use htui_core::reads::READ_BUDGET;
+
+    use super::{
+        ALL, GREW_PAST_BUDGET, ToolError, read_refusal, scrubbed, scrubbed_read, store_error,
+    };
 
     #[test]
     fn the_table_is_the_pinned_order() {
@@ -321,6 +398,62 @@ mod tests {
         assert_eq!(
             refused,
             ToolError("refused: the read matched credential rule anthropic_api_key".to_owned())
+        );
+    }
+
+    /// MOD-112 M2 R1 L-1: an answer at the budget whose leaves are withheld grows; the longest
+    /// array sheds its tail and the answer says `truncated`; with no array, it is refused.
+    #[test]
+    fn a_read_that_grew_past_the_budget_by_scrubbing_is_fitted_again() {
+        let scrubber = MinimalScrubber::new([]);
+        let leaked = "sk-ant-abcdefghijklmnopqrstuvwxyz";
+        let len = |value: &serde_json::Value| serde_json::to_vec(value).expect("json").len();
+        let at_budget = |mut answer: serde_json::Value| {
+            let room = READ_BUDGET - len(&answer);
+            answer["pad"] = json!("x".repeat(room));
+            assert_eq!(len(&answer), READ_BUDGET);
+            answer
+        };
+
+        let clean = at_budget(json!({"key": "FEAT-1", "items": vec!["a"; 100], "pad": ""}));
+        assert_eq!(
+            scrubbed_read(&scrubber, &clean),
+            Ok(clean.clone()),
+            "within: untouched"
+        );
+
+        let answer = at_budget(json!({
+            "key": "FEAT-1",
+            "notes": ["a short note"],
+            "items": vec![leaked; 100],
+            "pad": "",
+        }));
+        let fitted = scrubbed_read(&scrubber, &answer).expect("fitted, not refused");
+        assert!(len(&fitted) <= READ_BUDGET, "{}", len(&fitted));
+        assert_eq!(fitted["truncated"], true);
+        assert_eq!(fitted["key"], "FEAT-1");
+        assert_eq!(
+            fitted["notes"],
+            json!(["a short note"]),
+            "only the longest array sheds"
+        );
+        let items = fitted["items"].as_array().expect("items");
+        assert!(!items.is_empty() && items.len() < 100, "{}", items.len());
+        assert!(
+            items
+                .iter()
+                .all(|item| item == "[withheld: it matched credential rule anthropic_api_key]")
+        );
+
+        let mut fields = serde_json::Map::new();
+        for n in 0..100 {
+            fields.insert(format!("leaf{n:03}"), json!(leaked));
+        }
+        fields.insert("pad".to_owned(), json!(""));
+        let flat = at_budget(serde_json::Value::Object(fields));
+        assert_eq!(
+            scrubbed_read(&scrubber, &flat),
+            Err(ToolError(GREW_PAST_BUDGET.to_owned()))
         );
     }
 }

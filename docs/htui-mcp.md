@@ -89,7 +89,7 @@ Code CLI may add keys to its call: an extra key there is ignored.
 | `permission_prompt` | `tool_name`, `input`, `tool_use_id` (the Claude Code CLI's contract) | `{"behavior": "allow", "updatedInput": …}` or `{"behavior": "deny", "message": …}` |
 | `item_query` | `text` (optional), `statuses` (optional: `open`, `blocked`, `closed`), `project` (optional, a slug of the workspace: `api`, `@shop`), `limit` (optional, 1 to 50, default 20), `cursor` (optional) | `{"items": [{"key", "title", "state", "project"}…], "total", "next_cursor"}`; `next_cursor` only when more items follow |
 | `item_read` | `key` (optional; the session's item when omitted), `cursor` (optional) | the item, its links, documents, notes and runs ([below](#reads-across-the-workspace)) |
-| `document_read` | `owner` (optional: an item key, or a slug of the workspace for that project's own documents; the session's item when omitted), `kind` (optional), `version` (optional, at least 1; the latest when omitted), `section` (optional, an outline `id`), `cursor` (optional) | without `kind`, `{"owner", "documents": […]}`; with it, `{"owner", "kind", "version", "latest", "title", "author", "bytes", "outline": [{"id", "level", "title", "bytes"}…], "body"}`; with `section` or `cursor`, `{"owner", "kind", "version", "section", "title", "text", "next_cursor"}` ([below](#documents)) |
+| `document_read` | `owner` (optional: an item key, or a slug of the workspace for that project's own documents; the session's item when omitted), `kind` (optional), `version` (optional, at least 1; the latest when omitted), `section` (optional, an outline `id`), `cursor` (optional), `outline_from` (optional, an outline `id`) | without `kind`, `{"owner", "documents": […], "kinds_truncated"}`; with it, `{"owner", "kind", "version", "latest", "title", "author", "bytes", "outline": [{"id", "level", "title", "bytes"}…], "outline_truncated", "outline_next", "body"}`; with `section` or `cursor`, `{"owner", "kind", "version", "section", "title", "text", "next_cursor"}` ([below](#documents)) |
 | `requirement_query` | `text` (optional), `states` (optional: `active`, `withdrawn`), `project` (optional, a slug of the workspace), `limit` (optional, 1 to 50, default 20), `cursor` (optional) | `{"requirements": [{"key", "project", "state", "priority", "summary"}…], "total", "next_cursor"}`; `next_cursor` only when more follow |
 | `requirement_read` | `key` | `{"key", "project", "state", "priority", "version", "body", "rationale", "refines", "refinements", "citations", "citations_total"}` ([below](#requirements)) |
 | `transcript_read` | `step` (a step `id` from `item_read`), `cursor` (optional) | `{"step", "phase", "attempt", "fanout", "status", "agent", "events": [{"seq", "turn", "kind", "role", "text", "truncated"}…], "next_cursor"}` ([below](#step-transcripts)) |
@@ -230,7 +230,14 @@ every call answers `knowledge search unavailable: <cause>`. See
   `requirement_query`, `requirement_read` and `transcript_read`) are scrubbed too, every key,
   title and text in them:
   a text a credential rule matches is withheld as `[withheld: it matched credential rule <rule>]`
-  and the rest of the answer stands ([below](#reads-across-the-workspace)). `box_profile`'s
+  and the rest of the answer stands ([below](#reads-across-the-workspace)). A withheld text can be
+  longer than what it replaced, so an answer is measured again after the scrub: past 48 KiB its
+  longest list loses entries from the end and the answer carries `truncated: true`; with no list
+  left to shorten it answers
+  `refused: the answer grew past the read budget after scrubbing; narrow the read`. A text a
+  read cuts to a cap never ends inside a run of credential characters (`A-Z`, `a-z`, `0-9`, `_`,
+  `.`, `-`): the cut moves back to the run's start, at most 256 bytes, so no credential's first
+  characters are left behind. `box_profile`'s
   profile and `search_concepts`' snippets are still returned as stored, unscrubbed.
 - **A token outlives nothing.** It is registered for exactly the session's life and never logged.
   When the session ends (the agent exits, the step settles, the chat ends, htui quits), the token
@@ -318,25 +325,42 @@ link is followed by passing those back (`doc_kind` as `kind`).
   outside the reach included, answers
   `out of scope: <owner> is not an item or project of this workspace`.
 - **Without `kind`** the answer lists the owner's kinds, `{"owner", "documents": […]}`, one entry
-  per kind with its latest version, title, version count and author, as `item_read`'s
-  `documents`. It is the only listing of a project's own documents. A kind the owner lacks
-  answers `invalid arguments: <owner> has no <kind> document; its kinds: a, b` (or `; it has
-  none`).
+  per kind with its latest version, title (on one line, cut at 100 bytes), version count and
+  author, as `item_read`'s `documents`. It is the only listing of a project's own documents. A
+  list past 48 KiB loses kinds from the end, with `kinds_truncated: true`. `version`, `section`,
+  `cursor` or `outline_from` without `kind` answers `invalid arguments: name a kind`. A kind the
+  owner lacks answers `invalid arguments: <owner> has no <kind> document; its kinds: a, b` (or
+  `; it has none`).
 - **With `kind`** it reads the latest version, or `version`; a version the kind lacks answers
   `invalid arguments: <owner>'s <kind> has versions 1 to <n>`. The answer is the version's
-  `outline`: one entry per ATX heading (`#` to `######`, not inside a fenced code block; setext
-  headings are not headings here), with an `id`, its `level`, its `title` and its size in `bytes`.
-  An `id` is the heading's slug, GitHub's anchor rule: lowercased, letters, digits, `-` and `_`
-  kept, each run of spaces one `-`, anything else dropped, cut at 64 bytes; a heading with nothing
-  left is `section`, and a repeated id gets `-1`, `-2` and so on in document order. Text before
-  the first heading, unless blank, is the section `_top`, titled with the document's title; the id
-  is reserved, so a heading titled `_top` reads `_top-1`. At most 150 entries are listed (`outline_truncated: true` when more exist). A
-  body of at most 8 KiB comes inline as `body`.
+  `outline`, under the version's `title` (on one line, cut at 100 bytes): one entry per ATX
+  heading (`#` to `######` followed by a space, a tab or the line end, not inside a fenced code
+  block; setext headings are not headings here), with an `id`, its `level`, its `title` and its
+  size in `bytes`. Fences follow CommonMark: a fence closes on a run of its character at least as
+  long as the opening one with nothing but blanks after it, and three backticks followed by an
+  info string that holds a backtick open no fence. An `id` is the heading's slug, GitHub's anchor
+  rule: lowercased, letters, digits, `-` and `_` kept, anything else dropped, then each space one
+  `-`, never collapsed (`Tasks & Risks` is `tasks--risks`), cut at 64 bytes; a heading with
+  nothing left is `section`, and a repeated id gets `-1`, `-2` and so on in document order. Text
+  before the first heading, unless blank, is the section `_top`, titled with the document's
+  title; the id is reserved, so a heading titled `_top` reads `_top-1`. At most 150 entries are
+  listed, fewer when the answer would pass 48 KiB; a cut outline carries
+  `outline_truncated: true` and `outline_next`, its last entry's id, and passing that back as
+  `outline_from` (with the same `version`) lists the sections after it. An `outline_from` the
+  version lacks answers `invalid arguments: <owner>'s <kind> v<n> has no section <id>`, and one
+  given with `section` or `cursor` answers
+  `invalid arguments: outline_from goes on with an outline, not a section`. A body of at most
+  8 KiB comes inline as `body`.
 - **`section`** names an outline `id`; a section holds its heading's line and everything up to the
   next heading of the same or a higher level, so its subsections too. An id the version lacks
   answers `invalid arguments: <owner>'s <kind> v<n> has no section <id>`. A page holds at most
-  16 KiB of the section, cut at a line end where it can; `next_cursor` comes while the section goes
-  on. The cursor names its version, so the pages of one section all come from the version the
+  16 KiB of the section, cut at a line end where it can, else after the last character that
+  cannot be part of a credential (one outside `A-Z`, `a-z`, `0-9`, `_`, `.` and `-`), so a
+  credential is not split between two pages; `next_cursor` comes while the section goes on. A
+  line of credential characters only is cut where the page ends, and a page is withheld whole
+  (`text` reads `[withheld: it matched credential rule <rule>]`, `known_secret` for one of the
+  session's secrets) when a credential or a secret runs across its edge with the page before or
+  after it. The cursor names its version, so the pages of one section all come from the version the
   first page read, even after a newer version is written. With `cursor`, pass `owner` and `kind`
   again, but not `section` or `version` (`invalid arguments: a cursor carries its section and
   version`).
@@ -354,18 +378,20 @@ link is followed by passing those back (`doc_kind` as `kind`).
   has, and one outside it, both answer
   `out of scope: <key> is not a requirement of this workspace`.
 - **`requirement_query`** lists the reach project by project, each by area and then key, a
-  refinement right after its parent, 20 a page by default and at most 50. `text` is matched literally, ignoring case, in a
-  requirement's key or body (a requirement has no title; its rationale is not searched); it needs
-  no Qdrant. Withdrawn requirements are listed, marked by their `state`, unless `states` leaves
-  them out. `summary` is the body's first line. `text`, `limit` and `cursor` are refused and
-  paged as `item_query`'s are.
+  refinement right after its parent, 20 a page by default and at most 50. `text` is matched
+  literally, ignoring case, in a requirement's key or body (a requirement has no title; its
+  rationale is not searched); it needs no Qdrant. Withdrawn requirements are listed, marked by
+  their `state`, unless `states` leaves them out. `summary` is the body on one line (line breaks
+  and runs of spaces read as one space), cut at 100 bytes with `...`. `text`, `limit` and
+  `cursor` are refused and paged as `item_query`'s are.
 - **`requirement_read`** answers the requirement's text (`body` and `rationale`, each cut at
   8 KiB as JSON writes it, with `body_truncated` or `rationale_truncated`), the requirement it
   `refines`, those refining it (`refinements`, at most 50, `refinements_truncated: true` when more
   exist) and its live `citations`, at most 80, with `citations_total` counting them all. The answer
   stays under 48 KiB: past it, citations are shed from the end first (`citations_total` still
-  counts them all), then refinements (`refinements_truncated: true`). A citation carries its `kind` as stored (`addresses`,
-  `amends`, `reserves`, `withdraws` today, and any kind the store gains later), the citing item's
+  counts them all), then refinements (`refinements_truncated: true`). A citation carries its
+  `kind` as stored (`addresses`, `amends`, `reserves`, `withdraws` today, and any kind the store
+  gains later), the citing item's
   `key`, `title`, `state` and `resolution`, the `stamped_version` it was made at and `suspect`, true
   when the requirement changed since. Anything outside the reach shows no text: a parent or
   refinement there reads as its qualified key and state, a citing item there as its `stub` line.
@@ -373,7 +399,8 @@ link is followed by passing those back (`doc_kind` as `kind`).
 #### Step transcripts
 
 `transcript_read` reads what was said in one step of the session's own item: `step` is a step `id`
-from `item_read`'s runs. A step of any other item, or an id no step has, answers
+from `item_read`'s runs, a step of this item's runs whichever workspace the run was queued from.
+A step of any other item, or an id no step has, answers
 `out of scope: step <id> is not a step of this item`; another item's transcript is never read
 through it (`R-PRM-1`). An id that does not parse answers
 `invalid arguments: step is not a step id`. A fresh chat has no item and is not offered the tool.

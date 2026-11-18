@@ -7,10 +7,13 @@
 //! followed by passing them back. Without `kind` the owner's kinds are listed; with one, a
 //! version (the latest when omitted) reads as its outline of headings, the body inline when
 //! short; `section` names one heading's section, read in pages behind a cursor that pins its
-//! version. [`htui_core::reads::document::document_read`] assembles the answer; it is scrubbed
-//! leaf by leaf (plan D11).
+//! version; an outline cut at its cap names `outline_next`, which `outline_from` takes to go on.
+//! [`htui_core::reads::document::document_read`] assembles the answer; a page is withheld when a
+//! secret runs across its edge with a neighbouring page
+//! ([`htui_core::reads::document::SectionPage::withhold_split_secrets`]), and the answer is
+//! scrubbed leaf by leaf (plan D11).
 
-use htui_core::reads::document::{self, DocumentQuery};
+use htui_core::reads::document::{self, DocumentQuery, DocumentRead};
 use htui_core::store::{WorkerHost, WorkerStore};
 use serde_json::Value;
 
@@ -50,6 +53,12 @@ struct ReadArgs {
     )]
     #[serde(default)]
     cursor: Option<String>,
+    #[schemars(
+        description = "A cut outline's `outline_next`, with the same `version`: the outline goes \
+                       on after that section."
+    )]
+    #[serde(default)]
+    outline_from: Option<String>,
 }
 
 /// Advertised to every session (plan D1): a fresh chat names an owner.
@@ -62,9 +71,10 @@ pub(crate) const DEF: ToolDef = ToolDef {
     advertised: |_, _| true,
 };
 
-/// The owner's kinds (`{"owner", "documents"}`), a version's outline (`owner`, `kind`,
-/// `version`, `latest`, `title`, `author`, `bytes`, `outline`, `body`?) or a page of a section
-/// (`owner`, `kind`, `version`, `section`, `title`, `text`, `next_cursor`?).
+/// The owner's kinds (`{"owner", "documents", "kinds_truncated"?}`), a version's outline
+/// (`owner`, `kind`, `version`, `latest`, `title`, `author`, `bytes`, `outline`,
+/// `outline_truncated`?, `outline_next`?, `body`?) or a page of a section (`owner`, `kind`,
+/// `version`, `section`, `title`, `text`, `next_cursor`?).
 pub(crate) async fn call<H: WorkerHost>(ctx: Ctx<'_, H>, arguments: Value) -> ToolResult {
     let ReadArgs {
         owner,
@@ -72,6 +82,7 @@ pub(crate) async fn call<H: WorkerHost>(ctx: Ctx<'_, H>, arguments: Value) -> To
         version,
         section,
         cursor,
+        outline_from,
     } = args(arguments)?;
     let session = ctx.session;
     let scope = &session.scope;
@@ -85,9 +96,13 @@ pub(crate) async fn call<H: WorkerHost>(ctx: Ctx<'_, H>, arguments: Value) -> To
         version,
         section,
         cursor,
+        outline_from,
     };
-    let read = document::document_read(store, &reach, scope.item_id, &query)
+    let mut read = document::document_read(store, &reach, scope.item_id, &query)
         .await
         .map_err(read_refusal)?;
+    if let DocumentRead::Page(page) = &mut read {
+        page.withhold_split_secrets(session.scrubber.as_ref());
+    }
     scrubbed_read(session.scrubber.as_ref(), &read)
 }

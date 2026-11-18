@@ -15,6 +15,7 @@ use htui_agent::driver::PermissionPolicy;
 use htui_agent::event::PermissionOptionKind;
 use htui_core::fixtures::ids;
 use htui_core::model::GraphSnapshot;
+use htui_core::model::link::{ArtifactLinkKind, DocumentRef, ProposeDocumentLink};
 use htui_core::model::{
     Claim, DocumentId, Isolation, ItemId, NewDocument, NewItem, NewNote, NewOwnerDocument,
     NewRequirement, NewRequirementArea, NewRun, NewRunStep, NoteId, Priority, ProjectId,
@@ -824,6 +825,63 @@ async fn document_read_follows_a_document_link_and_pages_a_section() {
     assert_eq!(goals["owner"], "@platform");
     assert_eq!(goals["body"], "# Platform goals\n\nShip it.\n");
     assert_eq!(goals["author"], json!({"by": "person"}));
+
+    // R1 L-2: `outline_from` goes on after the section it names.
+    let rest = ok(&call(
+        &mut client,
+        "document_read",
+        json!({"kind": "spec", "version": 1, "outline_from": "spec"}),
+    )
+    .await);
+    assert_eq!(rest["outline"].as_array().map(Vec::len), Some(1), "{rest}");
+    assert_eq!(rest["outline"][0]["id"], "long");
+}
+
+/// R1 L-8: an `item_read` `document_links` entry is followed by passing its `owner`, `doc_kind`
+/// and `version` back to `document_read`.
+#[tokio::test]
+async fn document_read_follows_an_item_read_document_link() {
+    let store = MemStore::demo();
+    let body = "# Agy spec\n\nThe spec.\n";
+    item_document(&store, ids::AGY_FEAT_1, "spec", body.to_owned()).await;
+    store
+        .propose_document_link(
+            StepFence::Unleased,
+            ProposeDocumentLink {
+                from: ids::HTUI_FEAT_1,
+                kind: ArtifactLinkKind::Relates,
+                to: DocumentRef {
+                    owner: "agy:FEAT-1".to_owned(),
+                    kind: "spec".to_owned(),
+                    version: None,
+                },
+                step: ids::STEP_PLAN,
+            },
+        )
+        .await
+        .expect("a document link");
+    let host = host(&store);
+    let (_lease, mut client) = open(&host, platform_step()).await;
+
+    let item = ok(&call(&mut client, "item_read", json!({})).await);
+    let link = item["document_links"]
+        .as_array()
+        .expect("document links")
+        .iter()
+        .find(|link| link["doc_kind"] == "spec")
+        .unwrap_or_else(|| panic!("the spec link: {item}"))
+        .clone();
+    assert_eq!(link["owner"], "agy:FEAT-1");
+    let followed = json!({
+        "owner": link["owner"],
+        "kind": link["doc_kind"],
+        "version": link["version"],
+    });
+    let outline = ok(&call(&mut client, "document_read", followed).await);
+    assert_eq!(outline["owner"], "agy:FEAT-1");
+    assert_eq!(outline["kind"], "spec");
+    assert_eq!(outline["version"], link["version"]);
+    assert_eq!(outline["body"], body);
 }
 
 /// M2 D4: an owner outside the reach reads as a missing one; a fresh chat names an owner.
@@ -1022,6 +1080,62 @@ async fn a_credential_in_a_document_section_is_withheld_not_refused() {
     assert_eq!(page["section"], "notes", "the rest of the read stands");
 }
 
+/// Every page's text of FEAT-1's `kind` section `section`, read by cursor through the tool.
+async fn page_texts(client: &mut McpClient, kind: &str, section: &str) -> Vec<String> {
+    let mut texts = Vec::new();
+    let mut args = json!({"kind": kind, "section": section});
+    loop {
+        let result = call(client, "document_read", args).await;
+        let page = ok(&result);
+        texts.push(page["text"].as_str().expect("a page's text").to_owned());
+        match page.get("next_cursor").and_then(Value::as_str) {
+            Some(cursor) => args = json!({"kind": kind, "cursor": cursor}),
+            None => return texts,
+        }
+    }
+}
+
+/// R1 M-1: a credential that a 16 KiB page window would cut is never returned in clear: on a
+/// line with spaces the page ends before it and the next page withholds it whole; on a line of
+/// token bytes only both pages at the edge are withheld.
+#[tokio::test]
+async fn a_credential_across_a_page_edge_is_never_returned_in_clear() {
+    let store = MemStore::demo();
+    let window = 16 * 1024;
+    let key = format!("sk-ant-api03-{}", "Q7".repeat(20));
+    let mut spaced = "word ".repeat(window / 5);
+    spaced.truncate(window - 20 - "# Key\n".len() - 1);
+    spaced.push(' ');
+    item_document(
+        &store,
+        ids::HTUI_FEAT_1,
+        "spaced",
+        format!("# Key\n{spaced}{key} tail\n"),
+    )
+    .await;
+    let dense = "a".repeat(window - 20 - 1);
+    item_document(
+        &store,
+        ids::HTUI_FEAT_1,
+        "dense",
+        format!("# Key\n{dense}.{key}aaaa\n"),
+    )
+    .await;
+    let host = host(&store);
+    let (_lease, mut client) = open(&host, platform_step()).await;
+
+    let withheld = "[withheld: it matched credential rule anthropic_api_key]";
+    let spaced = page_texts(&mut client, "spaced", "key").await;
+    assert_eq!(spaced.len(), 2);
+    assert!(spaced[0].ends_with(' ') && !spaced[0].contains("sk-"));
+    assert_eq!(spaced[1], withheld);
+    let dense = page_texts(&mut client, "dense", "key").await;
+    assert_eq!(dense, ["# Key\n", withheld, withheld]);
+    for text in spaced.iter().chain(&dense) {
+        assert!(!text.contains("Q7"), "{text}");
+    }
+}
+
 /// M2 D4, D8, D10: arguments the M2 reads cannot take are `invalid arguments`.
 #[tokio::test]
 async fn the_m2_reads_refuse_bad_arguments() {
@@ -1057,6 +1171,17 @@ async fn the_m2_reads_refuse_bad_arguments() {
         refused(&call(&mut step, "document_read", json!({"kind": "spec"})).await),
         "invalid arguments: FEAT-1 has no spec document; its kinds: plan, prd"
     );
+    for args in [
+        json!({"version": 1}),
+        json!({"section": "plan"}),
+        json!({"outline_from": "plan"}),
+    ] {
+        assert_eq!(
+            refused(&call(&mut step, "document_read", args.clone()).await),
+            "invalid arguments: name a kind",
+            "{args}"
+        );
+    }
     assert_eq!(
         refused(&call(&mut step, "requirement_query", json!({"text": "  "})).await),
         "invalid arguments: text is empty"
