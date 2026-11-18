@@ -740,6 +740,7 @@ pub(crate) mod tests {
                 "requirement_query",
                 "requirement_read",
                 "transcript_read",
+                "item_create",
             ]
         );
     }

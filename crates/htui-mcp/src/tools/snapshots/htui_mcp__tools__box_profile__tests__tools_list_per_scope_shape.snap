@@ -670,6 +670,42 @@ expression: "serde_json::to_string_pretty(&Value::Object(lists)).expect(\"serial
         ],
         "title": "ReadArgs"
       }
+    },
+    {
+      "name": "item_create",
+      "description": "Proposes a new item as a draft a person accepts or rejects; answers the draft's `draft:<n>` reference, which documents and notes may cite.",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "title": {
+            "type": "string",
+            "description": "The proposed item's title, at most 256 bytes."
+          },
+          "body": {
+            "type": "string",
+            "description": "The proposed item's body, at most 16384 bytes; empty when omitted.",
+            "default": ""
+          },
+          "kind": {
+            "type": "string",
+            "description": "The item kind, by prefix (`FEAT`) or name (`feature`), in any case; one of the target project's kinds."
+          },
+          "project": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The target project of this workspace by slug: `api`, or `@shop` for workspace `shop`'s own items; this run's project when omitted.",
+            "default": null
+          }
+        },
+        "required": [
+          "title",
+          "kind"
+        ],
+        "title": "CreateArgs"
+      }
     }
   ],
   "phase step": [
@@ -1098,6 +1134,42 @@ expression: "serde_json::to_string_pretty(&Value::Object(lists)).expect(\"serial
           "step"
         ],
         "title": "ReadArgs"
+      }
+    },
+    {
+      "name": "item_create",
+      "description": "Proposes a new item as a draft a person accepts or rejects; answers the draft's `draft:<n>` reference, which documents and notes may cite.",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "title": {
+            "type": "string",
+            "description": "The proposed item's title, at most 256 bytes."
+          },
+          "body": {
+            "type": "string",
+            "description": "The proposed item's body, at most 16384 bytes; empty when omitted.",
+            "default": ""
+          },
+          "kind": {
+            "type": "string",
+            "description": "The item kind, by prefix (`FEAT`) or name (`feature`), in any case; one of the target project's kinds."
+          },
+          "project": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The target project of this workspace by slug: `api`, or `@shop` for workspace `shop`'s own items; this run's project when omitted.",
+            "default": null
+          }
+        },
+        "required": [
+          "title",
+          "kind"
+        ],
+        "title": "CreateArgs"
       }
     }
   ],
@@ -1554,6 +1626,42 @@ expression: "serde_json::to_string_pretty(&Value::Object(lists)).expect(\"serial
           "step"
         ],
         "title": "ReadArgs"
+      }
+    },
+    {
+      "name": "item_create",
+      "description": "Proposes a new item as a draft a person accepts or rejects; answers the draft's `draft:<n>` reference, which documents and notes may cite.",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "title": {
+            "type": "string",
+            "description": "The proposed item's title, at most 256 bytes."
+          },
+          "body": {
+            "type": "string",
+            "description": "The proposed item's body, at most 16384 bytes; empty when omitted.",
+            "default": ""
+          },
+          "kind": {
+            "type": "string",
+            "description": "The item kind, by prefix (`FEAT`) or name (`feature`), in any case; one of the target project's kinds."
+          },
+          "project": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The target project of this workspace by slug: `api`, or `@shop` for workspace `shop`'s own items; this run's project when omitted.",
+            "default": null
+          }
+        },
+        "required": [
+          "title",
+          "kind"
+        ],
+        "title": "CreateArgs"
       }
     }
   ]

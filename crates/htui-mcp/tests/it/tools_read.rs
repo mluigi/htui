@@ -613,7 +613,8 @@ async fn bad_arguments_are_refused() {
 }
 
 /// D11, M2 D1: the reads are offered to every session, last in the table, `transcript_read`
-/// only with an item, and every one is pre-approved under `ask`.
+/// only with an item (and after it M5's `item_create`), and every one is pre-approved under
+/// `ask`.
 #[tokio::test]
 async fn the_reads_are_listed_everywhere_and_pre_approved() {
     let store = MemStore::demo();
@@ -627,7 +628,10 @@ async fn the_reads_are_listed_everywhere_and_pre_approved() {
     ];
     for (scope, expected) in [
         (fresh_chat_scope(), reads.to_vec()),
-        (platform_step(), [&reads[..], &["transcript_read"]].concat()),
+        (
+            platform_step(),
+            [&reads[..], &["transcript_read", "item_create"]].concat(),
+        ),
     ] {
         let (lease, mut client) = open(&host, scope).await;
         let names = client.tool_names().await.expect("tools/list");

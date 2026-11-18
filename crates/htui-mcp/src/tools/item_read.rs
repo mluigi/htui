@@ -6,7 +6,9 @@
 //! (`out of scope`, plan D6), and a link whose other end is outside the reach is the prompt's
 //! stub line (`R-PRM-2`). [`htui_core::reads::item_read`] assembles the answer: the item, its
 //! links both ways, documents by kind, notes and runs with their authors (`R-ID-6`), each list
-//! capped and paged with `cursor`. The whole answer is scrubbed leaf by leaf (plan D10).
+//! capped and paged with `cursor`. The whole answer is scrubbed leaf by leaf (plan D10). On the
+//! session's own item it also lists the drafts its run proposed
+//! ([`htui_core::reads::item_read_for`], MOD-112 M5 D10).
 
 use htui_core::reads;
 use htui_core::store::{WorkerHost, WorkerStore};
@@ -48,8 +50,9 @@ pub(crate) const DEF: ToolDef = ToolDef {
 };
 
 /// The whole item (`key`, `project`, `title`, `status`, `state`, `resolution`, `body`, `links`,
-/// `document_links`, `documents`, `notes`, `runs` and their `*_next` cursors), or with `cursor`
-/// only `key` and the page of notes or runs after it.
+/// `document_links`, `documents`, `notes`, `runs` and their `*_next` cursors; the session's run's
+/// `drafts` on its own item, and `from_draft` on an item a draft minted), or with `cursor` only
+/// `key` and the page of notes or runs after it.
 pub(crate) async fn call<H: WorkerHost>(ctx: Ctx<'_, H>, arguments: Value) -> ToolResult {
     let ReadArgs { key, cursor } = args(arguments)?;
     let session = ctx.session;
@@ -70,7 +73,9 @@ pub(crate) async fn call<H: WorkerHost>(ctx: Ctx<'_, H>, arguments: Value) -> To
             return Err(ToolError("invalid arguments: name a key".to_owned()));
         }
     };
-    let read = reads::item_read(store, &reach, item, cursor.as_deref())
+    // MOD-112 M5 D10: the run's drafts only on the session's own item, never by argument.
+    let own = (Some(item) == scope.item_id).then_some(scope.run_id);
+    let read = reads::item_read_for(store, &reach, item, cursor.as_deref(), own)
         .await
         .map_err(read_refusal)?;
     scrubbed_read(session.scrubber.as_ref(), &read)

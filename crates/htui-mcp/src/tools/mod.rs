@@ -1,7 +1,7 @@
-//! The tool table (MOD-11 blueprint §2.10): nineteen tools, fixed here once (MOD-127 M3 D11
+//! The tool table (MOD-11 blueprint §2.10): twenty tools, fixed here once (MOD-127 M3 D11
 //! adds `toolbox_add`; MOD-112 M1 D11 appends the workspace reads `item_query` and `item_read`;
 //! MOD-112 M2 appends `document_read`, `requirement_query`, `requirement_read` and
-//! `transcript_read`).
+//! `transcript_read`; MOD-112 M5 appends `item_create`).
 //!
 //! [`ALL`]'s order is `tools/list`'s order and a pin. Each file exports a [`ToolDef`] named `DEF`
 //! and an `async fn call`; a tool's owning task replaces both in its own file and never edits this
@@ -24,6 +24,7 @@ mod command_async;
 mod command_log;
 mod document;
 mod document_read;
+mod item_create;
 mod item_query;
 mod item_read;
 mod link;
@@ -56,7 +57,7 @@ pub(crate) struct HostCaps {
 }
 
 /// Table order is `tools/list` order and a pin.
-pub(crate) const ALL: [&ToolDef; 19] = [
+pub(crate) const ALL: [&ToolDef; 20] = [
     &box_profile::DEF,
     &document::DEF,
     &note::DEF,
@@ -76,6 +77,7 @@ pub(crate) const ALL: [&ToolDef; 19] = [
     &requirement_query::DEF,
     &requirement_read::DEF,
     &transcript_read::DEF,
+    &item_create::DEF,
 ];
 
 /// What a call sees: its session (scope, store, fence), the host it reads through, and the
@@ -124,6 +126,8 @@ pub(crate) async fn dispatch<H: htui_core::store::WorkerHost>(
         "requirement_query" => Box::pin(requirement_query::call(ctx, args)).await,
         "requirement_read" => Box::pin(requirement_read::call(ctx, args)).await,
         "transcript_read" => Box::pin(transcript_read::call(ctx, args)).await,
+        // MOD-112 M5 D9: boxed as the reads are (ANA-36 rule 15).
+        "item_create" => Box::pin(item_create::call(ctx, args)).await,
         other => Err(ToolError(format!("unknown tool: {other}"))),
     }
 }
@@ -313,6 +317,7 @@ mod tests {
                 "requirement_query",
                 "requirement_read",
                 "transcript_read",
+                "item_create",
             ]
         );
     }
