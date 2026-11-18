@@ -15,13 +15,13 @@ use serde_json::Value;
 
 use crate::model::link::{ArtifactLinkKind, LinkGraph, LinkKind};
 use crate::model::{
-    DocumentHead, GateOutcome, Item, ItemFilter, ItemId, ItemState, Note, ReadReach, Repo,
-    Resolution, RunKind, RunMode, RunStatus, RunStepSummary, RunSummary, Status, StepId,
-    StepStatus, VerifyOutcome,
+    DocumentHead, Draft, DraftStatus, GateOutcome, Item, ItemFilter, ItemId, ItemKind, ItemState,
+    Note, ProjectId, ReadReach, Repo, Resolution, RunId, RunKind, RunMode, RunStatus,
+    RunStepSummary, RunSummary, Status, StepId, StepStatus, VerifyOutcome,
 };
 use crate::prompt::render::{one_line_title, stub_line};
 use crate::scrub::{Scrubber, Unmasked};
-use crate::store::{StoreError, WorkerStore};
+use crate::store::{DraftStore, StoreError, WorkerStore};
 
 pub mod document;
 pub mod requirement;
@@ -164,6 +164,50 @@ pub struct ItemView {
     /// The cursor of the next runs page, when there is one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub runs_next: Option<String>,
+    /// The drafts the reading session's own run proposed, by number (MOD-112 M5 D10); empty,
+    /// and absent, for any other reader.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub drafts: Vec<DraftView>,
+    /// The accepted draft that minted the item, for every reader (MOD-112 M5 D10, ANA-36 §7.4
+    /// rule 3).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub from_draft: Option<FromDraftView>,
+}
+
+/// One draft of the reading session's own run (MOD-112 M5 D10).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct DraftView {
+    /// The draft's reference, `draft:7`.
+    pub draft: String,
+    /// The target project's slug: the reach's, else the store's.
+    pub project: String,
+    /// The proposed kind's prefix; absent once the kind is deleted.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    /// `item_draft.title`.
+    pub title: String,
+    /// `item_draft.status`.
+    pub status: DraftStatus,
+    /// The minted item's canonical key, once accepted; `slug:KEY` outside the reach.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub item: Option<String>,
+    /// The rejection's reason.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// The proposing step, as a note's author reads (`R-ID-6`).
+    pub author: Author,
+}
+
+/// The accepted draft an item was minted from (MOD-112 M5 D10).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct FromDraftView {
+    /// The draft's reference, `draft:7`.
+    pub draft: String,
+    /// The step that proposed it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub proposed_by_step: Option<StepId>,
+    /// When a person accepted it.
+    pub accepted_at: DateTime<Utc>,
 }
 
 /// One more page of an item's notes.
@@ -674,7 +718,8 @@ pub async fn item_query<S: WorkerStore>(
 
 /// The item `item` of the reach (plan D8): whole without a cursor, else the page of notes
 /// (`notes:<NoteId>`) or runs (`runs:<RunId>`) after the entry the cursor names, each within
-/// [`READ_BUDGET`]. The caller resolves the key first ([`resolve_key`]).
+/// [`READ_BUDGET`]. The caller resolves the key first ([`resolve_key`]). [`item_read_for`] with
+/// no run of the reader's own: no drafts are listed.
 ///
 /// # Errors
 /// [`ReadRefusal::OutOfScope`] when no item has the id or it is outside the reach;
@@ -686,6 +731,23 @@ pub async fn item_read<S: WorkerStore>(
     item: ItemId,
     cursor: Option<&str>,
 ) -> Result<ItemRead, ReadRefusal> {
+    item_read_for(store, reach, item, cursor, None).await
+}
+
+/// [`item_read`] by a session of `own_run` (MOD-112 M5 D10): the whole item also lists that
+/// run's drafts ([`ItemView::drafts`]). `own_run` is the session's run, never an argument, and
+/// the caller passes it only when `item` is the session's item, so no other run's session sees
+/// a pending draft. Cursor pages carry no drafts.
+///
+/// # Errors
+/// As [`item_read`].
+pub async fn item_read_for<S: WorkerStore>(
+    store: &S,
+    reach: &ReadReach,
+    item: ItemId,
+    cursor: Option<&str>,
+    own_run: Option<RunId>,
+) -> Result<ItemRead, ReadRefusal> {
     let Some(row) = store.item(item).await? else {
         return Err(out_of_scope(&item.to_string()));
     };
@@ -694,7 +756,7 @@ pub async fn item_read<S: WorkerStore>(
     };
     let key = reach.canonical_key(row.project_id, slug, &row.key);
     match cursor {
-        None => whole_item(store, reach, row, key, slug.to_owned()).await,
+        None => whole_item(store, reach, row, key, slug.to_owned(), own_run).await,
         Some(cursor) => {
             if let Some(after) = cursor.strip_prefix("notes:") {
                 let runs = store.runs(item).await?;
@@ -734,13 +796,14 @@ pub async fn item_read<S: WorkerStore>(
     }
 }
 
-/// [`item_read`] without a cursor.
+/// [`item_read_for`] without a cursor.
 async fn whole_item<S: WorkerStore>(
     store: &S,
     reach: &ReadReach,
     item: Item,
     key: String,
     project: String,
+    own_run: Option<RunId>,
 ) -> Result<ItemRead, ReadRefusal> {
     let graph = store.links(item.id, 1).await?;
     let documents = store.documents(item.id).await?;
@@ -754,6 +817,19 @@ async fn whole_item<S: WorkerStore>(
         .map_or_else(|| ItemState::of(item.status, None), |root| root.state());
     let (body, body_truncated) = cut(&item.body, ITEM_BODY_BYTES);
     let (notes, notes_next) = notes_page(&all_notes, 0, &steps);
+    let drafts = match own_run {
+        Some(run) => draft_views(store, reach, run, &steps).await?,
+        None => Vec::new(),
+    };
+    let from_draft = DraftStore::draft_of_item(store, item.id)
+        .await?
+        .and_then(|draft| {
+            Some(FromDraftView {
+                draft: draft.reference().to_string(),
+                proposed_by_step: draft.step_id,
+                accepted_at: draft.decided_at?,
+            })
+        });
     let (runs, runs_next) = runs_page(store, &runs, 0, &repos).await?;
     let mut view = ItemView {
         key,
@@ -775,9 +851,88 @@ async fn whole_item<S: WorkerStore>(
         notes_next,
         runs,
         runs_next,
+        drafts,
+        from_draft,
     };
     fit_item(&mut view, &all_notes);
     Ok(ItemRead::Whole(view))
+}
+
+/// The drafts of `run`, by number, each with its target's slug and kind prefix, its minted item's
+/// key and its proposing step as author (MOD-112 M5 D10).
+async fn draft_views<S: WorkerStore>(
+    store: &S,
+    reach: &ReadReach,
+    run: RunId,
+    steps: &HashMap<StepId, &RunStepSummary>,
+) -> Result<Vec<DraftView>, ReadRefusal> {
+    let drafts: Vec<Draft> = DraftStore::run_drafts(store, run).await?;
+    let mut kinds: HashMap<ProjectId, Vec<ItemKind>> = HashMap::new();
+    let mut slugs: HashMap<ProjectId, String> = HashMap::new();
+    let mut views = Vec::with_capacity(drafts.len());
+    for draft in drafts {
+        if !kinds.contains_key(&draft.project_id) {
+            let known = store.item_kinds(draft.project_id).await?;
+            kinds.insert(draft.project_id, known);
+        }
+        let kind = draft.kind_id.and_then(|id| {
+            kinds
+                .get(&draft.project_id)
+                .and_then(|known| known.iter().find(|kind| kind.id == id))
+                .map(|kind| kind.prefix.clone())
+        });
+        let project = slug_of(store, reach, &mut slugs, draft.project_id).await?;
+        let item = match draft.item_id {
+            Some(id) => match store.item(id).await? {
+                Some(item) => {
+                    let slug = slug_of(store, reach, &mut slugs, item.project_id).await?;
+                    Some(reach.canonical_key(item.project_id, &slug, &item.key))
+                }
+                None => None,
+            },
+            None => None,
+        };
+        let author = match draft.step_id {
+            Some(step) => author(Some(step), steps),
+            None => Author::Agent {
+                phase: None,
+                attempt: None,
+                agent: None,
+            },
+        };
+        views.push(DraftView {
+            draft: draft.reference().to_string(),
+            project,
+            kind,
+            title: draft.title,
+            status: draft.status,
+            item,
+            reason: draft.reason,
+            author,
+        });
+    }
+    Ok(views)
+}
+
+/// The slug of `project`: the reach's (a scope row's is `@ws`), else the store's, else its id;
+/// remembered in `slugs`.
+async fn slug_of<S: WorkerStore>(
+    store: &S,
+    reach: &ReadReach,
+    slugs: &mut HashMap<ProjectId, String>,
+    project: ProjectId,
+) -> Result<String, ReadRefusal> {
+    if let Some(slug) = reach.slug(project) {
+        return Ok(slug.to_owned());
+    }
+    if let Some(slug) = slugs.get(&project) {
+        return Ok(slug.clone());
+    }
+    let slug = WorkerStore::project(store, project)
+        .await?
+        .map_or_else(|| project.to_string(), |known| known.slug);
+    slugs.insert(project, slug.clone());
+    Ok(slug)
 }
 
 /// Every step of `runs`, by id: what an author is looked up in.
@@ -1059,8 +1214,9 @@ mod tests {
     use crate::fixtures::{demo_at, demo_data, ids};
     use crate::model::link::{DocumentRef, ProposeDocumentLink, ProposeLink};
     use crate::model::{
-        Claim, DocumentId, GraphSnapshot, NewDocument, NewItem, NewNote, NewRun, NewRunStep,
-        NoteId, ProjectId, RunId, StepRole, WorkspaceId, WorkspaceProject,
+        AcceptDraft, Claim, DocumentId, Draft, DraftId, GraphSnapshot, NewDocument, NewDraft,
+        NewItem, NewNote, NewRun, NewRunStep, NoteId, ProjectId, RunId, StepRole, WorkspaceId,
+        WorkspaceProject,
     };
     use crate::scrub::{MinimalScrubber, REDACTED};
     use crate::store::{MemStore, StepFence, WriteStore};
@@ -2069,5 +2225,239 @@ mod tests {
         let refusal = scrub_read(&scrubber, &mut whole).expect_err("the whole document");
         assert_eq!(refusal.path, "");
         assert_eq!(refusal.rule, "anthropic_api_key");
+    }
+
+    /// A draft titled `title` of `kind` in `project`, proposed by `step`.
+    fn new_draft(
+        project_id: ProjectId,
+        kind_id: crate::model::ItemKindId,
+        title: &str,
+        step: StepId,
+    ) -> NewDraft {
+        NewDraft {
+            id: DraftId::new(),
+            project_id,
+            kind_id,
+            title: title.to_owned(),
+            body: "why it is needed".to_owned(),
+            step,
+        }
+    }
+
+    /// Proposes `new` under `fence`.
+    async fn propose(store: &MemStore, fence: StepFence, new: NewDraft) -> Draft {
+        DraftStore::propose_draft(store, fence, new)
+            .await
+            .expect("a draft")
+    }
+
+    /// Accepts `draft` as an item of its own project and kind, by hand.
+    async fn accept(store: &MemStore, draft: &Draft) -> Item {
+        let kind = draft.kind_id.expect("the draft's kind");
+        DraftStore::accept_draft(
+            store,
+            AcceptDraft {
+                draft: draft.id,
+                item: NewItem {
+                    title: draft.title.clone(),
+                    ..new_item(draft.project_id, kind, "")
+                },
+            },
+        )
+        .await
+        .expect("accepted")
+        .item
+    }
+
+    /// MOD-112 M5 D10: `item_read_for` with the session's run lists that run's drafts, by number,
+    /// of every status; another run's are never listed, and without a run (`item_read`) none.
+    /// Two runs of one item (the demo's `FEAT-1` holds a live run, so a fresh `FEAT`): run A
+    /// proposes and fails, then run B proposes.
+    #[tokio::test]
+    async fn item_read_lists_the_own_runs_drafts_only() {
+        let store = MemStore::demo();
+        let feat =
+            WriteStore::mint_item(&store, new_item(ids::PROJECT_HTUI, ids::KIND_HTUI_FEAT, ""))
+                .await
+                .expect("an item");
+        let (a, fence_a) = leased_steps(&store, feat.id, 1).await;
+        let accepted = propose(
+            &store,
+            fence_a,
+            new_draft(ids::PROJECT_HTUI, ids::KIND_HTUI_FEAT, "accept me", a[0]),
+        )
+        .await;
+        let rejected = propose(
+            &store,
+            fence_a,
+            new_draft(ids::PROJECT_AGY, ids::KIND_AGY_FIX, "reject me", a[0]),
+        )
+        .await;
+        let pending = propose(
+            &store,
+            fence_a,
+            new_draft(ids::PROJECT_HTUI, ids::KIND_HTUI_FIX, "leave me", a[0]),
+        )
+        .await;
+        let far = propose(
+            &store,
+            fence_a,
+            new_draft(ids::PROJECT_VULKAN, ids::KIND_VULKAN_FEAT, "far away", a[0]),
+        )
+        .await;
+        WriteStore::fail_run(&store, accepted.run_id, "ended", Utc::now())
+            .await
+            .expect("run A ends");
+        let (b, fence_b) = leased_steps(&store, feat.id, 1).await;
+        let other = propose(
+            &store,
+            fence_b,
+            new_draft(ids::PROJECT_HTUI, ids::KIND_HTUI_FEAT, "run b's", b[0]),
+        )
+        .await;
+        assert_eq!(accepted.run_id, far.run_id);
+        assert_ne!(accepted.run_id, other.run_id);
+        let minted = accept(&store, &accepted).await;
+        let far_item = accept(&store, &far).await;
+        DraftStore::reject_draft(&store, rejected.id, ids::USER, Some("not now".to_owned()))
+            .await
+            .expect("rejected");
+
+        let reach = reach(&store, ids::PROJECT_HTUI, Some(ids::WORKSPACE_PLATFORM)).await;
+        let own = whole(
+            item_read_for(&store, &reach, feat.id, None, Some(accepted.run_id))
+                .await
+                .expect("the item"),
+        );
+        let author = json!({"by": "agent", "phase": "implement", "attempt": 1, "agent": "claude"});
+        assert_eq!(
+            serde_json::to_value(&own).expect("json")["drafts"],
+            json!([
+                {"draft": accepted.reference().to_string(), "project": "htui", "kind": "FEAT",
+                 "title": "accept me", "status": "accepted", "item": minted.key,
+                 "author": author},
+                {"draft": rejected.reference().to_string(), "project": "agy", "kind": "FIX",
+                 "title": "reject me", "status": "rejected", "reason": "not now",
+                 "author": author},
+                {"draft": pending.reference().to_string(), "project": "htui", "kind": "FIX",
+                 "title": "leave me", "status": "pending", "author": author},
+                {"draft": far.reference().to_string(), "project": "vulkan-tutorials",
+                 "kind": "FEAT", "title": "far away", "status": "accepted",
+                 "item": format!("vulkan-tutorials:{}", far_item.key), "author": author},
+            ])
+        );
+
+        let theirs = whole(
+            item_read_for(&store, &reach, feat.id, None, Some(other.run_id))
+                .await
+                .expect("the item"),
+        );
+        let titles: Vec<&str> = theirs.drafts.iter().map(|d| d.title.as_str()).collect();
+        assert_eq!(titles, ["run b's"], "another run's drafts are not listed");
+
+        let plain = whole(
+            item_read(&store, &reach, feat.id, None)
+                .await
+                .expect("the item"),
+        );
+        assert!(plain.drafts.is_empty());
+        let json = serde_json::to_value(&plain).expect("json");
+        assert!(json.get("drafts").is_none(), "absent when empty: {json}");
+        assert!(json.get("from_draft").is_none(), "minted by hand");
+    }
+
+    /// MOD-112 M5 D10 (ANA-36 §7.4 rule 3): an item an accepted draft minted carries
+    /// `from_draft` for every reader, with no run of its own.
+    #[tokio::test]
+    async fn an_accepted_item_carries_from_draft() {
+        let store = MemStore::demo();
+        let (steps, fence) = leased_steps(&store, ids::HTUI_ANA_2, 1).await;
+        let draft = propose(
+            &store,
+            fence,
+            new_draft(
+                ids::PROJECT_AGY,
+                ids::KIND_AGY_FEAT,
+                "from a draft",
+                steps[0],
+            ),
+        )
+        .await;
+        let minted = accept(&store, &draft).await;
+        let decided = DraftStore::draft(&store, draft.id)
+            .await
+            .expect("a read")
+            .expect("the draft");
+
+        let reach = reach(&store, ids::PROJECT_HTUI, Some(ids::WORKSPACE_PLATFORM)).await;
+        let view = whole(
+            item_read(&store, &reach, minted.id, None)
+                .await
+                .expect("the minted item"),
+        );
+        assert_eq!(
+            view.from_draft,
+            Some(FromDraftView {
+                draft: draft.reference().to_string(),
+                proposed_by_step: Some(steps[0]),
+                accepted_at: decided.decided_at.expect("decided"),
+            })
+        );
+        let json = serde_json::to_value(&view).expect("json");
+        assert_eq!(
+            json["from_draft"]["draft"],
+            draft.reference().to_string(),
+            "{json}"
+        );
+        assert_eq!(
+            json["from_draft"]["proposed_by_step"],
+            serde_json::to_value(steps[0]).expect("a step id")
+        );
+        assert!(json.get("drafts").is_none(), "{json}");
+    }
+
+    /// MOD-112 M5 D10: a run's 20 drafts with 256-byte titles fit beside an item already at the
+    /// read budget; nothing new is shed.
+    #[tokio::test]
+    async fn item_read_with_twenty_drafts_stays_within_the_read_budget() {
+        let store = MemStore::demo();
+        let item = WriteStore::mint_item(
+            &store,
+            new_item(
+                ids::PROJECT_HTUI,
+                ids::KIND_HTUI_FEAT,
+                &"b".repeat(20 * 1024),
+            ),
+        )
+        .await
+        .expect("an item");
+        for n in 0..30 {
+            WriteStore::add_note(&store, new_note(item.id, "n".repeat(4 * 1024), n))
+                .await
+                .expect("a note");
+        }
+        let (steps, fence) = leased_steps(&store, item.id, 1).await;
+        let title = format!("{}w", "word ".repeat(51));
+        assert_eq!(title.len(), crate::model::DRAFT_TITLE_MAX);
+        let mut run = None;
+        for _ in 0..crate::model::DRAFTS_PER_RUN {
+            let draft = propose(
+                &store,
+                fence,
+                new_draft(ids::PROJECT_HTUI, ids::KIND_HTUI_FEAT, &title, steps[0]),
+            )
+            .await;
+            run = Some(draft.run_id);
+        }
+        let reach = reach(&store, ids::PROJECT_HTUI, None).await;
+        let view = whole(
+            item_read_for(&store, &reach, item.id, None, run)
+                .await
+                .expect("whole"),
+        );
+        assert_eq!(view.drafts.len(), crate::model::DRAFTS_PER_RUN);
+        assert!(view.drafts.iter().all(|draft| draft.title == title));
+        let bytes = serde_json::to_vec(&view).expect("json").len();
+        assert!(bytes <= READ_BUDGET, "{bytes} bytes");
     }
 }
