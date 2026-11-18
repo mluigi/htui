@@ -952,7 +952,8 @@ mod tests {
             step: None,
             step_label: String::new(),
             reason: WaitingReason::CloseOut,
-            text: "work finished: close it out".to_owned(),
+            // `htui_worker`'s private `CLOSE_OUT_TEXT`, the text a close-out row carries.
+            text: "finished: close it out".to_owned(),
             ..gate("ANA-1", ids::HTUI_ANA_1)
         };
         let rows = vec![close_out, gate("ANA-2", ids::HTUI_ANA_2)];
