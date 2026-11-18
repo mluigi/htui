@@ -53,8 +53,7 @@ with open children flagged); one typed-key confirmation that closes and writes t
 transaction; `done`/`concluded` require landed work; auto mode never closes.
 
 **Out of scope**
-- Follow-up item drafts and the draft store - M3, on MOD-112's `item_create` draft store once `hr/MOD-112` is merged
-  (maintainer decision 2026-11-18). M3 stays open on the HANDOFF line until then.
+- Follow-up item drafts - M3 (complete), on MOD-112's `item_create` draft store (maintainer decision 2026-11-18).
 - A coordinator agent's proposals (resolution with rationale, amend proposals for citations) - MOD-136.
 - A typed status request as the proposed resolution - MOD-154 (blocked on this item).
 - "Amend" for a suspect citation: amending a requirement is a requirement draft (`R-ENT-14`), proposed by MOD-136's
@@ -80,7 +79,7 @@ transaction; `done`/`concluded` require landed work; auto mode never closes.
 |---|---|---|---|---|
 | 1 | Close-out law and the `CloseOut` row | Finished, settled items appear on the waiting-on-you list as `CloseOut`; close-out refuses `done`/`concluded` over unlanded work; a deterministic checklist read is available from every store; auto mode stops at the row | complete | `.claude/plans/mod-135-m1-close-out-law-and-row.plan.md` |
 | 2 | The checklist in the TUI | Opening a `CloseOut` row (or close-out from the Runs pane) shows the checklist: integration outcomes, proposed resolution, suspect citations with re-confirm/leave, open-children flag; one typed-key confirmation closes and re-confirms atomically; `R-TUI-9`/`R-ENT-15` text updated | complete | `.claude/plans/mod-135-m2-checklist-in-the-tui.plan.md` |
-| 3 | Follow-up drafts | The checklist lists follow-up item drafts from MOD-112's draft store; accepted ones are created as items in the close-out transaction | in-progress | `.claude/plans/mod-135-m3-follow-up-drafts.plan.md` |
+| 3 | Follow-up drafts | The checklist lists follow-up item drafts from MOD-112's draft store; accepted ones are created as items in the close-out transaction | complete | `.claude/plans/mod-135-m3-follow-up-drafts.plan.md` |
 
 ## Open Questions
 
@@ -99,4 +98,4 @@ transaction; `done`/`concluded` require landed work; auto mode never closes.
 | Close-out + re-confirm atomicity across stores | M | M | one store write taking the accepted checklist, tested for rollback |
 
 ---
-*Status: M1-M2 complete on hr/MOD-135 (2026-11-18); M3 waits on MOD-112's draft store.*
+*Status: M1-M3 complete on hr/MOD-135 (2026-11-18); write-up `docs/decisions/mod/mod-135.md`.*
