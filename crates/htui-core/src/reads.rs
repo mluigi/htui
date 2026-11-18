@@ -418,16 +418,48 @@ pub(crate) fn json_text_len(text: &str) -> usize {
 }
 
 /// `text` cut on a char boundary to at most `max` bytes as JSON writes it ([`json_text_len`]),
-/// and whether it was cut.
+/// and whether it was cut. A cut inside a token run backs off per [`token_safe_end`], so the
+/// dropped tail never leaves a credential's first characters behind (MOD-112 M2 R1).
 fn cut(text: &str, max: usize) -> (String, bool) {
     let mut used = 0;
     for (at, c) in text.char_indices() {
         used += json_char_len(c);
         if used > max {
-            return (text[..at].to_owned(), true);
+            return (text[..token_safe_end(text, at)].to_owned(), true);
         }
     }
     (text.to_owned(), false)
+}
+
+/// The bytes a cut inside a token run backs off at most, and the bytes on each side of a
+/// `document_read` page edge checked for a split credential: past every pattern rule's shortest
+/// match, so a credential cut short of matching is always inside it.
+pub(crate) const TOKEN_BACK_OFF: usize = 256;
+
+/// Whether `byte` can be part of a credential: `[A-Za-z0-9_.-]`, every pattern rule's charset
+/// (`scrub::PATTERN_RULES`).
+pub(crate) const fn is_token_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'-')
+}
+
+/// Whether `at` (a char boundary of `text`) falls inside a token run: a token byte on each side.
+pub(crate) fn mid_token(text: &str, at: usize) -> bool {
+    let bytes = text.as_bytes();
+    at > 0 && at < bytes.len() && is_token_byte(bytes[at - 1]) && is_token_byte(bytes[at])
+}
+
+/// Where a cut of `text` at `end` (a char boundary) keeps nothing of the token run it lands in:
+/// `end` outside a run, else the run's start, but at most [`TOKEN_BACK_OFF`] bytes back. Every
+/// byte past the answer is ASCII, so it is a char boundary.
+pub(crate) fn token_safe_end(text: &str, end: usize) -> usize {
+    if !mid_token(text, end) {
+        return end;
+    }
+    let floor = end.saturating_sub(TOKEN_BACK_OFF);
+    text.as_bytes()[floor..end]
+        .iter()
+        .rposition(|byte| !is_token_byte(*byte))
+        .map_or(floor, |at| floor + at + 1)
 }
 
 /// The bytes `answer` serialises to; one that cannot serialise counts as past any budget.
@@ -1645,7 +1677,11 @@ mod tests {
         );
         assert_eq!(view.notes.len(), 1);
         assert!(view.notes[0].truncated);
-        assert_eq!(view.notes[0].body.len(), NOTES_BYTES);
+        assert_eq!(
+            view.notes[0].body.len(),
+            NOTES_BYTES - TOKEN_BACK_OFF,
+            "one token run: the cut backs off"
+        );
         assert!(!view.body_truncated);
         let json = serde_json::to_value(&view).expect("json");
         assert!(json.get("body_truncated").is_none(), "absent when not cut");
@@ -1672,6 +1708,33 @@ mod tests {
             "a control char is 6"
         );
         assert_eq!(cut("é\"", 4), ("é\"".to_owned(), false));
+    }
+
+    /// MOD-112 M2 R1 M-1: a cut inside a token run drops the run's head too, so no credential's
+    /// first characters stay behind; a run longer than the back-off loses only the back-off.
+    #[test]
+    fn cut_backs_out_of_a_token_run() {
+        let key = "sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123456789";
+        let text = format!("the key is {key} and more");
+        for max in 12..text.find(" and").expect("and") {
+            let (kept, was_cut) = cut(&text, max);
+            assert!(was_cut);
+            assert_eq!(kept, "the key is ", "cut at {max}");
+        }
+        assert_eq!(cut(&text, 10), ("the key is".to_owned(), true));
+        assert_eq!(cut("é-abc", 4), ("é".to_owned(), true), "a multibyte stop");
+        assert_eq!(cut("abcdef", 3), (String::new(), true), "one run: nothing");
+
+        let run = "x".repeat(2 * TOKEN_BACK_OFF);
+        let (kept, was_cut) = cut(&run, TOKEN_BACK_OFF + 10);
+        assert!(was_cut);
+        assert_eq!(kept.len(), 10, "at most TOKEN_BACK_OFF bytes back");
+        assert_eq!(
+            token_safe_end(&run, run.len()),
+            run.len(),
+            "the end is no cut"
+        );
+        assert_eq!(token_safe_end("ab cd", 2), 2, "a space after: not in a run");
     }
 
     #[tokio::test]

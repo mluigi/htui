@@ -127,7 +127,17 @@ impl SessionEvent {
                     .collect();
                 Some(lines.join("\n"))
             }
-            _ => None,
+            // Listed, not `_`: a new kind is decided here deliberately, as in `is_transcript`.
+            EventKind::Thought
+            | EventKind::ToolCall
+            | EventKind::ToolResult
+            | EventKind::EditProposal
+            | EventKind::PermissionRequest
+            | EventKind::PermissionAnswer
+            | EventKind::Usage
+            | EventKind::Error
+            | EventKind::Done
+            | EventKind::Other => None,
         }
     }
 }

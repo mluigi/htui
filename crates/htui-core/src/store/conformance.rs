@@ -48540,6 +48540,22 @@ where
         read,
         "{CASE}: requirement_refinements"
     );
+    // MOD-112 M2 R1 L-8: the forward checked on a non-empty answer too.
+    let child = store
+        .mint_requirement(ids::AREA_ENT, refining("Split one.", Some(ids::REQ_ENT_1)))
+        .await
+        .expect(CASE);
+    let read = ReadStore::requirement_refinements(store, ids::REQ_ENT_1)
+        .await
+        .expect(CASE);
+    assert_eq!(read, vec![child], "{CASE}: R-ENT-1's one refinement");
+    assert_eq!(
+        crate::store::WorkerStore::requirement_refinements(store, ids::REQ_ENT_1)
+            .await
+            .expect(CASE),
+        read,
+        "{CASE}: requirement_refinements of a refined requirement"
+    );
 
     store
         .write_owner_document(new_owner_document(ids::PROJECT_SCOPE_PLATFORM, "goals"))

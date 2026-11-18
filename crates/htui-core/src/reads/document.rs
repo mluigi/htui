@@ -10,10 +10,12 @@
 use std::collections::{BTreeMap, HashMap};
 
 use serde::Serialize;
+use serde_json::Value;
 
-use super::{Author, DocumentKindView, ReadRefusal};
+use super::{Author, DocumentKindView, ReadRefusal, TOKEN_BACK_OFF, is_token_byte, mid_token};
 use crate::model::{DocumentId, ItemId, ProjectId, ReadReach, StepId};
 use crate::prompt::render::one_line_title;
+use crate::scrub::Scrubber;
 use crate::store::WorkerStore;
 
 /// The largest body `document_read` returns inline with its outline (D6).
@@ -52,6 +54,8 @@ pub struct DocumentQuery {
     pub section: Option<String>,
     /// The `next_cursor` of a page: it carries the section and the version.
     pub cursor: Option<String>,
+    /// An outline's `outline_next`: the outline continues after this section id.
+    pub outline_from: Option<String>,
 }
 
 /// What `document_read` answers.
@@ -73,6 +77,9 @@ pub struct DocumentKinds {
     pub owner: String,
     /// One entry per kind, for its latest version.
     pub documents: Vec<DocumentKindView>,
+    /// Whether `documents` was cut to the read budget.
+    #[serde(skip_serializing_if = "core::ops::Not::not")]
+    pub kinds_truncated: bool,
 }
 
 /// One version of a document as its outline, and its body when short (D6).
@@ -86,7 +93,7 @@ pub struct DocumentOutline {
     pub version: i32,
     /// The latest version of the kind.
     pub latest: i32,
-    /// `document.title`.
+    /// `document.title` on one line, cut at 256 bytes.
     pub title: String,
     /// Who wrote the version.
     pub author: Author,
@@ -97,6 +104,10 @@ pub struct DocumentOutline {
     /// Whether `outline` was cut.
     #[serde(skip_serializing_if = "core::ops::Not::not")]
     pub outline_truncated: bool,
+    /// When `outline` was cut, its last entry's id: passed back as `outline_from` (with the
+    /// same `version`), the outline goes on after it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub outline_next: Option<String>,
     /// The whole body, when at most [`DOCUMENT_INLINE_BYTES`].
     #[serde(skip_serializing_if = "Option::is_none")]
     pub body: Option<String>,
@@ -133,6 +144,81 @@ pub struct SectionPage {
     /// The cursor of the next page, when the section goes on.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub next_cursor: Option<String>,
+    /// The text around each edge where the page meets a neighbouring page, for
+    /// [`SectionPage::withhold_split_secrets`]; never serialised.
+    #[serde(skip)]
+    edges: Vec<Edge>,
+}
+
+/// The text around one edge of a [`SectionPage`]: up to [`TOKEN_BACK_OFF`] bytes on each side.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Edge {
+    /// The section's text around the edge.
+    context: String,
+    /// The edge's offset in `context`.
+    at: usize,
+}
+
+/// The rule a page is withheld by when a known secret runs across one of its edges: the
+/// scrubber masks it whole, and neither page alone holds all of it.
+const SPLIT_SECRET_RULE: &str = "known_secret";
+
+impl Edge {
+    /// The edge of `span` at `at` (a char boundary inside it).
+    fn around(span: &str, at: usize) -> Self {
+        let start = floor_boundary(span, at.saturating_sub(TOKEN_BACK_OFF));
+        let mut end = (at + TOKEN_BACK_OFF).min(span.len());
+        while !span.is_char_boundary(end) {
+            end += 1;
+        }
+        Self {
+            context: span[start..end].to_owned(),
+            at: at - start,
+        }
+    }
+
+    /// The rule of a secret that runs across the edge, which neither side alone would show
+    /// (R1 M-1): the scrubber refuses or masks the context differently from its two sides. When
+    /// a side alone is refused too, the edge counts only inside a token run, where a credential
+    /// could cross it.
+    fn split_secret(&self, scrubber: &dyn Scrubber) -> Option<&'static str> {
+        let scrub = |text: &str| {
+            let mut value = Value::String(text.to_owned());
+            scrubber
+                .scrub(&mut value)
+                .map_err(|unmasked| unmasked.rule)?;
+            Ok::<_, &'static str>(match value {
+                Value::String(text) => text,
+                other => other.to_string(),
+            })
+        };
+        let whole = scrub(&self.context);
+        let before = scrub(&self.context[..self.at]);
+        let after = scrub(&self.context[self.at..]);
+        match (whole, before, after) {
+            (Ok(whole), Ok(before), Ok(after)) => {
+                (whole != before + &after).then_some(SPLIT_SECRET_RULE)
+            }
+            (Err(rule), Ok(_), Ok(_)) => Some(rule),
+            (Err(rule), _, _) => mid_token(&self.context, self.at).then_some(rule),
+            (Ok(_), _, _) => None,
+        }
+    }
+}
+
+impl SectionPage {
+    /// Withholds `text` when a credential or a known secret runs across an edge with the page
+    /// before or after it (MOD-112 M2 R1 M-1): each page alone is clean, yet the two would show
+    /// it. The tool calls this with the session's scrubber before it scrubs the answer.
+    pub fn withhold_split_secrets(&mut self, scrubber: &dyn Scrubber) {
+        if let Some(rule) = self
+            .edges
+            .iter()
+            .find_map(|edge| edge.split_secret(scrubber))
+        {
+            self.text = super::withheld(rule);
+        }
+    }
 }
 
 /// The id of the section before a document's first heading. Always reserved, so a heading's id
@@ -154,8 +240,10 @@ const OUTLINE_SLACK: usize = 1024;
 
 /// The sections of `body` (D5), in document order, `_top` titled `title`.
 ///
-/// A heading is an ATX heading (at most 3 leading spaces, 1 to 6 `#`, then a space or the line
-/// end) outside a fenced code block; setext headings are not recognised. A section runs from its
+/// A heading is an ATX heading (at most 3 leading spaces, 1 to 6 `#`, then a space, a tab or the
+/// line end) outside a fenced code block (CommonMark's: a backtick fence's info string holds no
+/// backtick, and a fence closes on a run at least as long followed by blanks only); setext
+/// headings are not recognised. A section runs from its
 /// heading's line to the next heading of the same or a higher level, or the end. The text before
 /// the first heading is `_top` when it is not blank.
 #[must_use]
@@ -219,19 +307,27 @@ fn headings(body: &str) -> Vec<Heading> {
             continue;
         }
         let rest = &line[lead..];
+        // CommonMark: a fence closes on a run of its character at least as long, then blanks.
         if let Some((mark, length)) = fence {
-            if run(rest, mark) >= length {
+            let closing = run(rest, mark);
+            if closing >= length && rest[closing..].trim_matches([' ', '\t']).is_empty() {
                 fence = None;
             }
             continue;
         }
+        // A backtick fence's info string holds no backtick; a line that breaks it is no fence.
         if let Some(mark) = b"`~".iter().copied().find(|mark| run(rest, *mark) >= 3) {
-            fence = Some((mark, run(rest, mark)));
+            let length = run(rest, mark);
+            if mark == b'~' || !rest[length..].contains('`') {
+                fence = Some((mark, length));
+            }
             continue;
         }
         let hashes = run(rest, b'#');
         let level = u8::try_from(hashes).unwrap_or(u8::MAX);
-        if (1..=6).contains(&level) && matches!(rest.as_bytes().get(hashes), None | Some(b' ')) {
+        if (1..=6).contains(&level)
+            && matches!(rest.as_bytes().get(hashes), None | Some(b' ' | b'\t'))
+        {
             found.push(Heading {
                 start: at,
                 level,
@@ -259,15 +355,16 @@ fn heading_title(text: &str) -> String {
     }
 }
 
-/// A heading's id (D5): lowercased, alphanumerics, `-` and `_` kept, each whitespace run one
-/// `-`, the rest dropped, cut at [`ID_BYTES`]; `section` when nothing is left.
+/// A heading's id (D5), GitHub's anchor rule: lowercased, alphanumerics, `-` and `_` kept, the
+/// rest of the punctuation dropped, then each whitespace character one `-`, never collapsed
+/// (`Tasks & Risks` is `tasks--risks`); cut at [`ID_BYTES`]; `section` when nothing is left.
 fn slug(title: &str) -> String {
-    let kept: String = title
+    let mut id: String = title
         .to_lowercase()
         .chars()
         .filter(|c| c.is_alphanumeric() || matches!(c, '-' | '_') || c.is_whitespace())
+        .map(|c| if c.is_whitespace() { '-' } else { c })
         .collect();
-    let mut id = kept.split_whitespace().collect::<Vec<_>>().join("-");
     id.truncate(floor_boundary(&id, ID_BYTES));
     if id.is_empty() {
         "section".to_owned()
@@ -488,7 +585,7 @@ async fn kinds<S: WorkerStore>(
         .map(|((count, row), author)| DocumentKindView {
             kind: row.kind.clone(),
             latest_version: row.version,
-            title: row.title.clone(),
+            title: short_title(&row.title),
             versions: count,
             author,
         })
@@ -496,8 +593,9 @@ async fn kinds<S: WorkerStore>(
 }
 
 /// The page of `span` from `offset` (D6): at most [`SECTION_PAGE_BYTES`], cut at the window's
-/// last `\n` when that lies past half the window, else on a char boundary; a window that
-/// serialises past [`PAGE_JSON_BYTES`] halves until it does not.
+/// last `\n` when that lies past half the window, else after its last byte no credential holds
+/// (R1 M-1), else on a char boundary; a window that serialises past [`PAGE_JSON_BYTES`] halves
+/// until it does not.
 fn page(span: &str, offset: usize) -> &str {
     let rest = &span[offset..];
     let mut window = SECTION_PAGE_BYTES;
@@ -519,7 +617,13 @@ fn window_of(rest: &str, window: usize) -> &str {
     let cut = &rest[..end];
     match cut.rfind('\n') {
         Some(newline) if newline > window / 2 => &rest[..=newline],
-        _ => cut,
+        _ if !mid_token(rest, end) => cut,
+        // Every byte after the last non-token one is ASCII: the cut is a char boundary. A
+        // window of token bytes only is cut where it is: the tool checks that edge.
+        _ => match cut.bytes().rposition(|byte| !is_token_byte(byte)) {
+            Some(stop) => &rest[..=stop],
+            None => cut,
+        },
     }
 }
 
@@ -540,16 +644,32 @@ pub async fn document_read<S: WorkerStore>(
     if query.cursor.is_some() && (query.section.is_some() || query.version.is_some()) {
         return Err(invalid("a cursor carries its section and version"));
     }
+    if query.outline_from.is_some() && (query.section.is_some() || query.cursor.is_some()) {
+        return Err(invalid(
+            "outline_from goes on with an outline, not a section",
+        ));
+    }
     let owner = resolve_owner(store, reach, session_item, query.owner.as_deref()).await?;
     let versions = versions(store, owner.of).await?;
     let Some(kind) = query.kind.as_deref() else {
-        if query.version.is_some() || query.section.is_some() || query.cursor.is_some() {
+        if query.version.is_some()
+            || query.section.is_some()
+            || query.cursor.is_some()
+            || query.outline_from.is_some()
+        {
             return Err(invalid("name a kind"));
         }
-        return Ok(DocumentRead::Kinds(DocumentKinds {
+        let mut answer = DocumentKinds {
             documents: kinds(store, owner.of, &versions).await?,
             owner: owner.name,
-        }));
+            kinds_truncated: false,
+        };
+        super::fit(&mut answer, |answer, over| {
+            let shed = super::shed_tail(&mut answer.documents, 0, over);
+            answer.kinds_truncated |= shed;
+            shed
+        });
+        return Ok(DocumentRead::Kinds(answer));
     };
     let of_kind: Vec<&Version> = versions.iter().filter(|row| row.kind == kind).collect();
     let Some(latest) = of_kind.iter().map(|row| row.version).max() else {
@@ -598,12 +718,33 @@ pub async fn document_read<S: WorkerStore>(
         .map(|cursor| cursor.section.as_str())
         .or(query.section.as_deref())
     else {
+        let from = match query.outline_from.as_deref() {
+            None => 0,
+            Some(from) => {
+                sections
+                    .iter()
+                    .position(|section| section.id == from)
+                    .ok_or_else(|| {
+                        invalid(format!(
+                            "{}'s {kind} v{} has no section {from}",
+                            owner.name, row.version
+                        ))
+                    })?
+                    + 1
+            }
+        };
         let author = authors(store, owner.of, &[row.step])
             .await?
             .pop()
             .unwrap_or(Author::Person);
         return Ok(DocumentRead::Outline(outline_answer(
-            owner.name, kind, row, latest, author, body, &sections,
+            owner.name,
+            kind,
+            row,
+            latest,
+            author,
+            body,
+            &sections[from..],
         )));
     };
     let Some(section) = sections.iter().find(|section| section.id == wanted) else {
@@ -622,6 +763,11 @@ pub async fn document_read<S: WorkerStore>(
     }
     let text = page(span, offset);
     let next = offset + text.len();
+    let edges = [offset, next]
+        .into_iter()
+        .filter(|at| (1..span.len()).contains(at))
+        .map(|at| Edge::around(span, at))
+        .collect();
     Ok(DocumentRead::Page(SectionPage {
         owner: owner.name,
         kind: kind.to_owned(),
@@ -631,12 +777,14 @@ pub async fn document_read<S: WorkerStore>(
         text: text.to_owned(),
         next_cursor: (next < span.len())
             .then(|| format!("s:{}:{next}:{}", row.version, section.id)),
+        edges,
     }))
 }
 
-/// A version's outline answer (D6): at most [`OUTLINE_MAX`] entries, fewer when the answer would
-/// pass [`super::READ_BUDGET`]; the body inline when at most [`DOCUMENT_INLINE_BYTES`] (and it
-/// does not escape past [`INLINE_JSON_BYTES`]).
+/// A version's outline answer (D6) from `sections` on: at most [`OUTLINE_MAX`] entries, fewer
+/// when the answer would pass [`super::READ_BUDGET`], the last one's id as `outline_next` when
+/// cut; the body inline when at most [`DOCUMENT_INLINE_BYTES`] (and it does not escape past
+/// [`INLINE_JSON_BYTES`]).
 fn outline_answer(
     owner: String,
     kind: &str,
@@ -653,11 +801,12 @@ fn outline_answer(
         kind: kind.to_owned(),
         version: row.version,
         latest,
-        title: row.title.clone(),
+        title: short_title(&row.title),
         author,
         bytes,
         outline: Vec::new(),
         outline_truncated: false,
+        outline_next: None,
         body: inline.then_some(body),
     };
     let mut room = super::READ_BUDGET.saturating_sub(json_len(&answer) + OUTLINE_SLACK);
@@ -672,6 +821,7 @@ fn outline_answer(
         let cost = json_len(&entry) + 1;
         if answer.outline.len() == OUTLINE_MAX || cost > room {
             answer.outline_truncated = true;
+            answer.outline_next = answer.outline.last().map(|entry| entry.id.clone());
             break;
         }
         room -= cost;
@@ -686,6 +836,7 @@ mod tests {
     use crate::fixtures::{demo_at, ids};
     use crate::model::{NewDocument, NewOwnerDocument, ProjectId, WorkspaceId};
     use crate::reads::READ_BUDGET;
+    use crate::scrub::MinimalScrubber;
     use crate::store::{MemStore, WriteStore};
 
     async fn reach(store: &MemStore, home: ProjectId, ws: Option<WorkspaceId>) -> ReadReach {
@@ -830,9 +981,9 @@ mod tests {
         assert_eq!(
             ids,
             [
-                "tasks-risks",
-                "tasks-risks-1",
-                "überblick-größe",
+                "tasks--risks",
+                "tasks--risks-1",
+                "überblick--größe",
                 "section",
                 cut.as_str(),
                 "mixed_case-id",
@@ -927,6 +1078,7 @@ mod tests {
                     bytes: body.len(),
                 }],
                 outline_truncated: false,
+                outline_next: None,
                 body: Some(body.to_owned()),
             }
         );
@@ -1008,6 +1160,7 @@ mod tests {
                     versions: 1,
                     author: Author::Person,
                 }],
+                kinds_truncated: false,
             }
         );
         let outline = outline_of(read(&store, &query("agy", Some("goals"))).await);
@@ -1264,5 +1417,279 @@ mod tests {
         assert_eq!(joined, escaped);
         let escaped_outline = outline_of(read(&store, &query("FEAT-2", Some("escaped"))).await);
         assert!(json_len(&escaped_outline) <= READ_BUDGET);
+    }
+
+    async fn write_titled(store: &MemStore, kind: &str, title: String, body: String) {
+        WriteStore::write_document(
+            store,
+            NewDocument {
+                id: DocumentId::new(),
+                item_id: ids::HTUI_FEAT_2,
+                kind: kind.to_owned(),
+                title,
+                body,
+                produced_by_step_id: None,
+                created_by: ids::USER,
+                created_at: demo_at(6, 0),
+            },
+        )
+        .await
+        .expect("an item document");
+    }
+
+    /// Every page of FEAT-2's `kind` section `section`, by cursor.
+    async fn pages(store: &MemStore, kind: &str, section: &str) -> Vec<SectionPage> {
+        let mut pages: Vec<SectionPage> = Vec::new();
+        loop {
+            let cursor = pages.last().and_then(|page| page.next_cursor.clone());
+            if !pages.is_empty() && cursor.is_none() {
+                return pages;
+            }
+            let query = DocumentQuery {
+                section: cursor.is_none().then(|| section.to_owned()),
+                cursor,
+                ..query("FEAT-2", Some(kind))
+            };
+            pages.push(page_of(read(store, &query).await));
+        }
+    }
+
+    fn joined(pages: &[SectionPage]) -> String {
+        pages.iter().map(|page| page.text.as_str()).collect()
+    }
+
+    /// R1 L-3: CommonMark's fences: a close needs a run at least as long and blanks after it; a
+    /// backtick in a backtick fence's info string makes no fence; a tab after `#` is a heading.
+    #[test]
+    fn fences_follow_commonmark_and_a_tab_opens_a_heading() {
+        let body = "```rust\n# fenced\n``` not a close\n# still fenced\n````\n# After\n\
+                    ``` `inline` ```\n# Inline\n~~~ info `ok`\n# tilde\n~~~\n\
+                    ~~~~\n~~~\n# in tilde\n~~~~  \n#\tTabbed\n";
+        assert_eq!(
+            heads(&outline(body, "Doc")),
+            [
+                ("_top", 0, "Doc"),
+                ("after", 1, "After"),
+                ("inline", 1, "Inline"),
+                ("tabbed", 1, "Tabbed"),
+            ]
+        );
+    }
+
+    /// R1 M-2: a 60 KiB title is cut to one line on the outline and the kinds; a kinds list past
+    /// the budget is cut and marked.
+    #[tokio::test]
+    async fn titles_are_capped_and_the_kinds_list_fits_the_read_budget() {
+        let store = MemStore::demo();
+        let huge = "T".repeat(60 * 1024);
+        write_titled(&store, "huge", huge, "# Huge\n\nshort\n".to_owned()).await;
+        let outline = outline_of(read(&store, &query("FEAT-2", Some("huge"))).await);
+        assert!(
+            outline.title.len() <= TITLE_BYTES,
+            "{}",
+            outline.title.len()
+        );
+        assert!(json_len(&outline) <= READ_BUDGET, "{}", json_len(&outline));
+        let kinds = |read: DocumentRead| match read {
+            DocumentRead::Kinds(kinds) => kinds,
+            other => panic!("expected the kinds, got {other:?}"),
+        };
+        let listed = kinds(read(&store, &query("FEAT-2", None)).await);
+        let entry = listed
+            .documents
+            .iter()
+            .find(|view| view.kind == "huge")
+            .expect("the huge kind");
+        assert!(entry.title.len() <= TITLE_BYTES, "{}", entry.title.len());
+        assert!(!listed.kinds_truncated);
+        assert!(json_len(&listed) <= READ_BUDGET, "{}", json_len(&listed));
+
+        // Titles that escape at six bytes a byte: 200 kinds pass the budget.
+        for n in 0..200 {
+            write_titled(
+                &store,
+                &format!("k{n:03}"),
+                "\u{1}".repeat(1024),
+                "x\n".to_owned(),
+            )
+            .await;
+        }
+        let listed = kinds(read(&store, &query("FEAT-2", None)).await);
+        assert!(listed.kinds_truncated);
+        assert!(listed.documents.len() < 200, "{}", listed.documents.len());
+        assert!(json_len(&listed) <= READ_BUDGET, "{}", json_len(&listed));
+        let json = serde_json::to_value(&listed).expect("serialises");
+        assert_eq!(json["kinds_truncated"], true);
+    }
+
+    /// R1 L-2: `outline_next` names the last entry of a cut outline; `outline_from` goes on after
+    /// it, until every section was listed.
+    #[tokio::test]
+    async fn outline_from_reads_the_sections_past_the_outline_cap() {
+        let store = MemStore::demo();
+        let body: String = (0..400).map(|n| format!("## Heading {n:03}\n")).collect();
+        write_item_document(&store, ids::HTUI_FEAT_2, "many", body).await;
+        let many = || query("FEAT-2", Some("many"));
+        let mut ids = Vec::new();
+        let mut from = None;
+        let mut reads = 0;
+        loop {
+            let outline = outline_of(
+                read(
+                    &store,
+                    &DocumentQuery {
+                        outline_from: from.clone(),
+                        ..many()
+                    },
+                )
+                .await,
+            );
+            reads += 1;
+            ids.extend(outline.outline.iter().map(|entry| entry.id.clone()));
+            assert_eq!(outline.outline_truncated, outline.outline_next.is_some());
+            assert_eq!(
+                outline.outline_next.as_ref(),
+                outline.outline_truncated.then(|| ids.last()).flatten(),
+            );
+            from = outline.outline_next;
+            if from.is_none() {
+                break;
+            }
+        }
+        assert_eq!(reads, 3);
+        let every: Vec<String> = (0..400).map(|n| format!("heading-{n:03}")).collect();
+        assert_eq!(ids, every);
+
+        for (query, text) in [
+            (
+                DocumentQuery {
+                    outline_from: Some("nope".to_owned()),
+                    ..many()
+                },
+                "invalid arguments: FEAT-2's many v1 has no section nope",
+            ),
+            (
+                DocumentQuery {
+                    outline_from: Some("heading-001".to_owned()),
+                    section: Some("heading-001".to_owned()),
+                    ..many()
+                },
+                "invalid arguments: outline_from goes on with an outline, not a section",
+            ),
+            (
+                DocumentQuery {
+                    outline_from: Some("heading-001".to_owned()),
+                    ..query("FEAT-2", None)
+                },
+                "invalid arguments: name a kind",
+            ),
+        ] {
+            assert_eq!(refused(&store, &query).await, text, "{query:?}");
+        }
+    }
+
+    /// R1 L-8: entries whose titles escape fill the budget before [`OUTLINE_MAX`].
+    #[tokio::test]
+    async fn an_outline_is_cut_by_the_budget_before_its_cap() {
+        let store = MemStore::demo();
+        let body: String = (0..120)
+            .map(|n| format!("## {n:03} {}\n", "\u{1}".repeat(300)))
+            .collect();
+        write_item_document(&store, ids::HTUI_FEAT_2, "quotes", body).await;
+        let outline = outline_of(read(&store, &query("FEAT-2", Some("quotes"))).await);
+        assert!(outline.outline_truncated);
+        assert!(outline.outline.len() < 120, "{}", outline.outline.len());
+        assert_eq!(
+            outline.outline_next.as_deref(),
+            outline.outline.last().map(|entry| entry.id.as_str())
+        );
+        assert!(json_len(&outline) <= READ_BUDGET, "{}", json_len(&outline));
+    }
+
+    /// R1 M-1: a long line pages after its last byte no credential holds, so a credential that
+    /// would cross the edge starts the next page whole.
+    #[tokio::test]
+    async fn a_page_backs_off_to_a_byte_no_credential_holds() {
+        let store = MemStore::demo();
+        let key = format!("sk-ant-api03-{}", "Q7".repeat(20));
+        // The key starts 20 bytes before the first page's window ends.
+        let mut filler = "word ".repeat(SECTION_PAGE_BYTES / 5);
+        filler.truncate(SECTION_PAGE_BYTES - 20 - "# Key\n".len() - 1);
+        filler.push(' ');
+        let body = format!("# Key\n{filler}{key} tail\n");
+        write_item_document(&store, ids::HTUI_FEAT_2, "spaced", body.clone()).await;
+        let pages = pages(&store, "spaced", "key").await;
+        assert_eq!(joined(&pages), body);
+        assert!(pages[0].text.ends_with(' '));
+        assert!(!pages[0].text.contains("sk-"), "no part of the key");
+        assert!(pages[1].text.starts_with(&key));
+    }
+
+    /// R1 M-1: a line of token bytes only is cut inside a credential; the edge check withholds
+    /// both pages at that edge, and the rest stand.
+    #[tokio::test]
+    async fn a_credential_across_a_page_edge_is_withheld_on_both_sides() {
+        let store = MemStore::demo();
+        let key = format!("sk-ant-api03-{}", "Q7".repeat(20));
+        // The heading's newline ends the first page; the key starts 20 bytes before the second
+        // page's window ends.
+        let filler = "a".repeat(SECTION_PAGE_BYTES - 20 - 1);
+        let body = format!("# Key\n{filler}.{key}aaaa\n");
+        write_item_document(&store, ids::HTUI_FEAT_2, "dense", body.clone()).await;
+        let mut pages = pages(&store, "dense", "key").await;
+        assert_eq!(joined(&pages), body);
+        assert_eq!(pages.len(), 3);
+        assert!(
+            pages[1].text.contains("sk-ant-api03-"),
+            "the cut is in the key"
+        );
+
+        let scrubber = MinimalScrubber::new([]);
+        for page in &mut pages {
+            page.withhold_split_secrets(&scrubber);
+        }
+        assert_eq!(pages[0].text, "# Key\n");
+        let withheld = "[withheld: it matched credential rule anthropic_api_key]";
+        assert_eq!(
+            (pages[1].text.as_str(), pages[2].text.as_str()),
+            (withheld, withheld)
+        );
+        assert!(pages.iter().all(|page| !page.text.contains("Q7")));
+        assert!(pages[1].next_cursor.is_some(), "the paging stands");
+    }
+
+    /// R1 M-1: a known secret the back-off splits at its space is withheld on both pages.
+    #[tokio::test]
+    async fn a_known_secret_across_a_page_edge_is_withheld() {
+        let store = MemStore::demo();
+        let secret = "open sesame phrase";
+        // `open se|same`: the window ends inside `sesame`, the cut backs off to its space.
+        let mut filler = "word ".repeat(SECTION_PAGE_BYTES / 5);
+        filler.truncate(SECTION_PAGE_BYTES - 7 - "# K\n".len() - 1);
+        filler.push(' ');
+        let body = format!("# K\n{filler}{secret} tail\n");
+        write_item_document(&store, ids::HTUI_FEAT_2, "phrase", body.clone()).await;
+        let mut split = pages(&store, "phrase", "k").await;
+        assert_eq!(joined(&split), body);
+        assert!(split[0].text.ends_with("open "));
+        assert!(split[1].text.starts_with("sesame"));
+        let mut again = split.clone();
+
+        let scrubber = MinimalScrubber::new([secret.to_owned()]);
+        for page in &mut split {
+            page.withhold_split_secrets(&scrubber);
+        }
+        let withheld = "[withheld: it matched credential rule known_secret]";
+        assert_eq!(
+            (split[0].text.as_str(), split[1].text.as_str()),
+            (withheld, withheld)
+        );
+
+        let clean = MinimalScrubber::new(["not in the text".to_owned()]);
+        again[0].withhold_split_secrets(&clean);
+        assert!(
+            again[0].text.ends_with("open "),
+            "no secret: the page stands"
+        );
     }
 }

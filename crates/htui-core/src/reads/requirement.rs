@@ -1028,8 +1028,10 @@ mod tests {
             .await
             .expect("the long requirement");
         assert!(view.body_truncated && view.rationale_truncated);
-        assert_eq!(view.body.len(), REQUIREMENT_TEXT_BYTES);
-        assert_eq!(view.rationale.len(), REQUIREMENT_TEXT_BYTES);
+        // 8192 bytes land inside a `text`: the cut backs out of it (R1 M-1).
+        assert_eq!(view.body.len(), REQUIREMENT_TEXT_BYTES - 3);
+        assert!(long.starts_with(&view.body) && view.body.ends_with("requirement "));
+        assert_eq!(view.rationale, view.body);
         assert_eq!(view.refinements.len(), REFINEMENTS_MAX);
         assert_eq!(view.citations.len(), CITATIONS_MAX);
         assert_eq!(view.citations_total, 120);

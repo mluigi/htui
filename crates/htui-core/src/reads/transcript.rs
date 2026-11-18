@@ -159,7 +159,7 @@ mod tests {
 
     use super::*;
     use crate::fixtures::ids;
-    use crate::reads::{READ_BUDGET, json_text_len};
+    use crate::reads::{READ_BUDGET, TOKEN_BACK_OFF, json_text_len};
     use crate::store::{MemStore, RecorderStore, StepFence};
 
     /// A run of `ANA-2` claimed by a fresh owner, with `steps` `implement` steps by `claude`
@@ -335,9 +335,9 @@ mod tests {
         loop {
             let page = read(&store, ids::HTUI_ANA_2, step, cursor.as_deref()).await;
             assert!(
-                page.events
-                    .iter()
-                    .all(|event| event.truncated && event.text.len() == TRANSCRIPT_EVENT_BYTES)
+                page.events.iter().all(|event| event.truncated
+                    && event.text.len() == TRANSCRIPT_EVENT_BYTES - TOKEN_BACK_OFF),
+                "one token run: the cut backs off (R1 M-1)"
             );
             let bytes = serde_json::to_vec(&page)
                 .expect("the page serialises")
