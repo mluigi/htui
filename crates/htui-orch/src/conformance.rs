@@ -22885,7 +22885,7 @@ mod tests {
         assert_eq!(sorted.len(), CASES.len(), "case names are the suite's API");
         assert_eq!(
             CASES.len(),
-            307,
+            314,
             "18 + 5 + 13 + 6 + 10 + 18 + 2 + 1 + 1 + 1 + 11 + 1 + 5 + 1 + 1 + 6 + 3 + 5 + 1 + 6 + 3 + 9 + 13 + 17 + 2 + 1 + 10 + 1 + 2 + 1 + 5 + 1 + 6 + 13 + 9 + 6 + 14 + 2 + 4 + 10 + 3 + 2 + 12 + 3 + 1 + 16 + 3 + 4 + 4: eighteen before milestone 4 (six ANA-2 §12 criteria, four §4.2 \
              contract lines, the `finish_run` seam, the three gate-table cells only an edited \
              gate reaches, plan D5's intermediate position, milestone 3's two verify outcomes \
@@ -23008,7 +23008,10 @@ mod tests {
              written unpinned) 295, and MOD-166 M2 T4's twelve re-validation cases (plan D1-D10: a pin-suspect \
              entry re-confirmed, an amend superseding, a person's and a trusted entry kept suspect, no row \
              without a suspect entry, no light model, a malformed answer, a cancelled run, a cancel and a \
-             crash during the turn, a diverged write, a declined entry not offered again) 307"
+             crash during the turn, a diverged write, a declined entry not offered again) 307, and MOD-166 M2 \
+             R1b's seven (a pin kept unless its whole diff was shown, a pack-cut diff, a path gone at \
+             the head, an amend over a retired and over a re-confirmed entry, an unanswered and a too \
+             large entry declined) 314"
         );
     }
 
