@@ -3502,7 +3502,14 @@ mod tests {
             (web, "web".to_owned(), vec!["FEAT".to_owned()]),
         ]);
 
-        let view = waiting(&scope(&[api, web]), 1, &candidates, Some(&perms), &[], &keys);
+        let view = waiting(
+            &scope(&[api, web]),
+            1,
+            &candidates,
+            Some(&perms),
+            &[],
+            &keys,
+        );
 
         let shown: Vec<(ProjectId, &str, &str, WaitingReason)> = view
             .rows

@@ -2822,6 +2822,22 @@ pub(crate) fn permissions_or_unknown(
     }
 }
 
+/// MOD-112 M5 D11: the pending drafts, or none when their read fails for any reason but
+/// [`StoreError::Unreachable`], which propagates: [`permissions_or_unknown`]'s rule, so a broken
+/// draft read costs the list its draft rows, not the whole reply. Also `htui waiting --json`'s.
+pub(crate) fn drafts_or_none(
+    read: StoreResult<Vec<htui_core::model::WaitingDraft>>,
+) -> StoreResult<Vec<htui_core::model::WaitingDraft>> {
+    match read {
+        Ok(drafts) => Ok(drafts),
+        Err(err @ StoreError::Unreachable(_)) => Err(err),
+        Err(err) => {
+            tracing::warn!(%err, "the waiting list's draft read failed; listing none");
+            Ok(Vec::new())
+        }
+    }
+}
+
 /// [`StoreRequest::Waiting`]. MOD-69 plan D1, D4, D6: one candidate read, plus the open
 /// permissions online; the classification is the engine's own guards (`htui_worker::waiting`). An
 /// `Unreachable` from either read propagates, so `go_offline` still drops the backend (blueprint
@@ -2849,6 +2865,13 @@ pub(crate) async fn serve_waiting(
         Some(writer) => permissions_or_unknown(read_permissions(writer, &read).await)?,
         None => None,
     };
+    // MOD-112 M5 D11: `item_draft` is not mirrored, so offline lists no drafts.
+    let drafts = match &writer {
+        Some(writer) => {
+            drafts_or_none(htui_core::store::DraftStore::pending_drafts(writer, &read).await)?
+        }
+        None => Vec::new(),
+    };
     Ok(StoreReply::Waiting {
         // MOD-147 D10: the asked scope, not the widened one: the top bar keeps a reply only for
         // the scope it asked about (`app/update.rs`).
@@ -2857,7 +2880,14 @@ pub(crate) async fn serve_waiting(
         // read online, which the overlay must not call offline.
         view: WaitingView {
             offline: writer.is_none(),
-            ..htui_worker::waiting(&read, active, &candidates, permissions.as_deref(), &keys)
+            ..htui_worker::waiting(
+                &read,
+                active,
+                &candidates,
+                permissions.as_deref(),
+                &drafts,
+                &keys,
+            )
         },
     })
 }
@@ -8236,6 +8266,105 @@ mod tests {
             }
             other => panic!("an offline waiting read is a view: {other:?}"),
         }
+    }
+
+    /// MOD-112 M5 D11: with a writer the list reads the scope's pending drafts, one `draft` row
+    /// each on its proposing item and step, which leaves its run working; offline, where drafts
+    /// are not mirrored, it lists none.
+    #[tokio::test]
+    async fn serve_waiting_lists_a_pending_draft() {
+        let store = MemStore::demo();
+        // `RUN_4` (`htui` FEAT-1, running, no lease) gains the step that proposes.
+        let step = store
+            .create_step(htui_core::model::NewRunStep {
+                id: StepId::new(),
+                run_id: ids::RUN_4,
+                position: 0,
+                attempt: 1,
+                fanout_index: 0,
+                phase_name: "prd".to_owned(),
+                agent_id: Some(ids::AGENT_CLAUDE),
+                model: Some("opus".to_owned()),
+                role: htui_core::model::StepRole::Step,
+                parent_step_id: None,
+                node_key: None,
+            })
+            .await
+            .expect("create_step")
+            .id;
+        let draft = htui_core::store::DraftStore::propose_draft(
+            &store,
+            htui_core::store::StepFence::Unleased,
+            htui_core::model::NewDraft {
+                id: htui_core::model::DraftId::new(),
+                project_id: ids::PROJECT_AGY,
+                kind_id: ids::KIND_AGY_FEAT,
+                title: "Split the parser".to_owned(),
+                body: String::new(),
+                step,
+            },
+        )
+        .await
+        .expect("the draft lands");
+        let backend = Backend::memory(store);
+        let scope = platform_scope(&backend).await;
+        let StoreReply::Waiting { view, .. } =
+            serve(&backend, &StoreRequest::Waiting { scope }).await
+        else {
+            panic!("wrong reply variant")
+        };
+        let drafted: Vec<&WaitingRow> = view
+            .rows
+            .iter()
+            .filter(|row| matches!(row.reason, WaitingReason::Draft(_)))
+            .collect();
+        assert_eq!(
+            drafted,
+            [&WaitingRow {
+                item: ids::HTUI_FEAT_1,
+                item_key: "FEAT-1".into(),
+                project: ids::PROJECT_HTUI,
+                display_key: "htui:FEAT-1".into(),
+                run: Some(ids::RUN_4),
+                step: Some(step),
+                step_label: "prd 0.1".into(),
+                reason: WaitingReason::Draft(htui_core::model::DraftRef {
+                    number: draft.number,
+                    id: draft.id,
+                }),
+                text: format!("draft:{} · agy · FEAT · Split the parser", draft.number),
+                since: draft.created_at,
+            }]
+        );
+        assert_eq!(view.working, 2, "the proposing run is still working");
+
+        // Offline: no writer, so no draft read.
+        let _keyring = htui_store::testkit::mock_keyring().await;
+        let root = tempfile::tempdir().expect("temp root");
+        let cache = CacheStore::open(root.path(), "worker-waiting-drafts-offline", 1)
+            .await
+            .expect("open a throwaway mirror");
+        let offline = Backend::Offline {
+            cache,
+            since: Some(Utc::now()),
+        };
+        let scope = Scope {
+            workspace_id: ids::WORKSPACE_PLATFORM,
+            project_ids: vec![ids::PROJECT_HTUI],
+        };
+        let Ok(StoreReply::Waiting { view, .. }) =
+            try_serve(&offline, &StoreRequest::Waiting { scope }).await
+        else {
+            panic!("an offline waiting read is a view")
+        };
+        assert!(
+            !view
+                .rows
+                .iter()
+                .any(|row| matches!(row.reason, WaitingReason::Draft(_))),
+            "offline lists no draft: {:?}",
+            view.rows
+        );
     }
 
     /// MOD-69 review R2 (L4): the `Waiting` arm itself, over a backend with a writer whose
