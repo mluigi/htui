@@ -958,6 +958,8 @@ pub const CASES: &[&str] = &[
     "auto_mode_skips_soft_gates",
     "auto_mode_parks_at_a_hard_gate",
     "a_manual_snapshot_keeps_its_gates",
+    // MOD-135 M1 (S9): an auto run that ends `done` leaves its item open at the close-out row.
+    "auto_mode_stops_at_the_close_out_row",
     // MOD-12 M2 (plan D5, D6; PRD metric "batch spend overshoot"): a batch at its cap starts no
     // attempt, a batch run's session is cut at the batch's remainder, a manual run reads no batch
     // figure, and the run cap spans steps.
@@ -1818,6 +1820,9 @@ fn auto_mode_case<'a, H: CaseHarness>(
         "auto_mode_skips_soft_gates" => Box::pin(auto_mode_skips_soft_gates(harness)),
         "auto_mode_parks_at_a_hard_gate" => Box::pin(auto_mode_parks_at_a_hard_gate(harness)),
         "a_manual_snapshot_keeps_its_gates" => Box::pin(a_manual_snapshot_keeps_its_gates(harness)),
+        "auto_mode_stops_at_the_close_out_row" => {
+            Box::pin(auto_mode_stops_at_the_close_out_row(harness))
+        }
         _ => return None,
     })
 }
@@ -2069,6 +2074,7 @@ async fn a_stopped_run_holds_its_item<H: CaseHarness>(harness: &H) {
             item: ids::HTUI_FEAT_3,
             resolution: Resolution::Withdrawn,
             names: None,
+            reconfirm: Vec::new(),
         })
         .await
         .expect_err("a live run");
@@ -2136,6 +2142,7 @@ async fn a_rework_run_on_a_finished_item_is_admitted<H: CaseHarness>(harness: &H
             item: ids::HTUI_FEAT_3,
             resolution: Resolution::Done,
             names: None,
+            reconfirm: Vec::new(),
         })
         .await
         .expect("a finished item closes `done`");
@@ -7613,6 +7620,7 @@ async fn close_out_writes_one_summary_and_closes_the_item<H: CaseHarness>(harnes
             item: ids::HTUI_FEAT_3,
             resolution: Resolution::Done,
             names: None,
+            reconfirm: Vec::new(),
         })
         .await
         .expect("a done item with no live run");
@@ -7673,6 +7681,7 @@ async fn close_out_is_refused_while_a_run_is_live<H: CaseHarness>(harness: &H) {
             item: ids::HTUI_FEAT_3,
             resolution: Resolution::Done,
             names: None,
+            reconfirm: Vec::new(),
         })
         .await
         .expect_err("a live run");
@@ -7700,6 +7709,7 @@ async fn close_out_records_the_named_canonical<H: CaseHarness>(harness: &H) {
         item: ids::HTUI_ANA_2,
         resolution: Resolution::Duplicate,
         names: names.map(str::to_owned),
+        reconfirm: Vec::new(),
     };
     let refused = orch
         .dispatch(close(None))
@@ -12166,6 +12176,42 @@ async fn auto_mode_skips_soft_gates<H: CaseHarness>(harness: &H) {
             .map(|position| (position, StepStatus::Done, Some(GateOutcome::Skipped)))
             .collect::<Vec<_>>(),
         "`never` passes each step `running -> done` with `gate_outcome = 'skipped'`"
+    );
+    assert_eq!(state_of(&orch, ids::HTUI_FEAT_3).await, ItemState::Done);
+}
+
+/// MOD-135 M1 S9 (PRD D1): auto mode never closes an item. An auto run with no hard gate walks to
+/// `done`, and its item stays `open` with no resolution: it waits at the `close-out` row, which
+/// names that run, for a person's close-out.
+async fn auto_mode_stops_at_the_close_out_row<H: CaseHarness>(harness: &H) {
+    let orch = harness.fresh();
+    feat_3_gated(&orch, Gate::Always, |phase| phase.gate_hard = false).await;
+
+    let (run, rest) = start_in(&orch, ids::HTUI_FEAT_3, RunMode::Auto).await;
+    assert_eq!(rest.run, RunStatus::Done, "the auto run walks to `done`");
+
+    let item = item_of(&orch, ids::HTUI_FEAT_3).await;
+    assert_eq!(
+        (item.status, item.resolution, item.closed_at),
+        (Status::Open, None, None),
+        "auto mode never closes the item"
+    );
+    let candidates = orch
+        .store()
+        .waiting_candidates(&Scope {
+            workspace_id: ids::WORKSPACE_PLATFORM,
+            project_ids: vec![ids::PROJECT_HTUI],
+        })
+        .await
+        .expect("MemStore never fails a read");
+    let candidate = candidates
+        .iter()
+        .find(|candidate| candidate.item.id == ids::HTUI_FEAT_3)
+        .expect("the finished item is a waiting candidate");
+    assert_eq!(
+        candidate.close_out.map(|close_out| close_out.run),
+        Some(run),
+        "the close-out row names the auto run"
     );
     assert_eq!(state_of(&orch, ids::HTUI_FEAT_3).await, ItemState::Done);
 }
@@ -22885,7 +22931,7 @@ mod tests {
         assert_eq!(sorted.len(), CASES.len(), "case names are the suite's API");
         assert_eq!(
             CASES.len(),
-            314,
+            315,
             "18 + 5 + 13 + 6 + 10 + 18 + 2 + 1 + 1 + 1 + 11 + 1 + 5 + 1 + 1 + 6 + 3 + 5 + 1 + 6 + 3 + 9 + 13 + 17 + 2 + 1 + 10 + 1 + 2 + 1 + 5 + 1 + 6 + 13 + 9 + 6 + 14 + 2 + 4 + 10 + 3 + 2 + 12 + 3 + 1 + 16 + 3 + 4 + 4: eighteen before milestone 4 (six ANA-2 §12 criteria, four §4.2 \
              contract lines, the `finish_run` seam, the three gate-table cells only an edited \
              gate reaches, plan D5's intermediate position, milestone 3's two verify outcomes \
@@ -23011,7 +23057,7 @@ mod tests {
              crash during the turn, a diverged write, a declined entry not offered again) 307, and MOD-166 M2 \
              R1b's seven (a pin kept unless its whole diff was shown, a pack-cut diff, a path gone at \
              the head, an amend over a retired and over a re-confirmed entry, an unanswered and a too \
-             large entry declined) 314"
+             large entry declined) 314, and MOD-135 M1's auto-mode close-out stop 315"
         );
     }
 

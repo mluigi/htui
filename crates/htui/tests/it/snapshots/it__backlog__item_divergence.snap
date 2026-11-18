@@ -1,8 +1,8 @@
 ---
-source: crates/htui/tests/backlog.rs
+source: crates/htui/tests/it/backlog.rs
 expression: frame
 ---
-Platform   ¹Backlog            2 working · 2 waiting · memory · DESKTOP-HTUI ·  F9  about   F1  keys
+Platform   ¹Backlog            2 working · 4 waiting · memory · DESKTOP-HTUI ·  F9  about   F1  keys
 ╭─ ANA-1  v1 → theirs v2 ──────────────────────────────────────────────────────────────────────────╮
 │field     state     ancestor v1               theirs v2                 mine                      │
 │title     conflict  Data model, box registry  Theirs                    Data model, box registry  │

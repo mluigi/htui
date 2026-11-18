@@ -96,9 +96,10 @@ use crate::model::{
     WaitingPermission, Workspace, WorkspaceBoxPath, WorkspaceId, WorkspacePatch, WorkspaceProject,
     WorkspaceRunCounts, WorkspaceStop,
 };
+use crate::model::{CloseOutAccept, CloseOutChecklist};
 use crate::model::{CollectConsent, CollectSettle, NewRunCollect, RequestCollect, RunCollect};
 use crate::model::{EdgeId, EdgeKind, GraphBody, GraphScope, PhasePart, Split, StepGraphEdge};
-use crate::model::{Integration, LandOutcome};
+use crate::model::{Integration, IntegrationState, LandOutcome};
 use crate::model::{PLAN_SUFFIX, STAGE_KEYS, StepRole};
 use crate::model::{PlanAdmission, PlanStatus, PlanToAdmit, RunPlanId};
 use crate::prompt::settings::{Rungs, SettingKey, validate};
@@ -323,6 +324,22 @@ pub trait ReadStore: Send + Sync {
     /// The backend's own failures only.
     async fn requirement_coverage(&self, requirement: RequirementId) -> Result<Vec<CoverageRow>>;
 
+    /// MOD-135 M1 S5: the item's close-out checklist. Each backend gathers a
+    /// [`CloseOutFacts`](crate::model::CloseOutFacts) (the item, every run of it, every
+    /// integration record of those runs with its repo's name, its own
+    /// [`item_requirements`](Self::item_requirements) answer, and every live `parent` link into
+    /// the item with the child's status), then answers
+    /// [`CloseOutChecklist::assemble`](crate::model::CloseOutChecklist::assemble) over it. A
+    /// closed item still answers, with `closable` empty.
+    ///
+    /// A display read: its statements need not share a snapshot. On `ReadStore` because `item`,
+    /// `item_link`, `run`, `integration`, `repo` and the requirement tables are mirrored.
+    ///
+    /// # Errors
+    /// [`StoreError::NotFound`](crate::store::StoreError::NotFound) `{ entity: "item" }` for an
+    /// unknown item; the backend's own failures.
+    async fn close_out_checklist(&self, item: ItemId) -> Result<CloseOutChecklist>;
+
     /// MOD-149 D7: every requirement whose `refines_id` is `id`, nested children and cross-owner
     /// refinements alike, from any project, in [`requirements`](Self::requirements)' list order
     /// then `id`; empty for an unknown id. On the mirror, only rows of mirrored projects.
@@ -352,8 +369,12 @@ pub trait ReadStore: Send + Sync {
 
     /// The scope's candidates for the waiting-on-you list (MOD-69 plan D2): every item of a scope
     /// project that is `blocked`, **or** owns a run at `awaiting_approval` (MOD-144: a park never
-    /// moves the item, so run status is the anchor), each with its live runs (`queued | running |
-    /// awaiting_approval | stopped`) and each such run's steps. A finished
+    /// moves the item, so run status is the anchor), **or** is `open` over a `done` latest graph
+    /// run holding a `refused` record (MOD-133 M2 E4, with those records), **or** waits for its
+    /// close-out (MOD-135 S1, [`waits_for_close_out`](crate::model::waits_for_close_out): `open`,
+    /// latest graph run `done`, no live graph run, every record of that run settled; with its
+    /// [`CloseOutWaiting`](crate::model::CloseOutWaiting)), each with its live runs (`queued |
+    /// running | awaiting_approval | stopped`) and each such run's steps. A finished
     /// run of a candidate is not carried; a chat run (no item) never is. In
     /// [`WaitingCandidate::sort_canonical`](crate::model::WaitingCandidate::sort_canonical) order.
     /// Empty for an empty scope.
@@ -2520,7 +2541,11 @@ pub trait WriteStore: ReadStore {
     /// finished)`, not [`legal_move`]: `finished` is the item's latest non-cancelled graph run
     /// being `done` (ANA-35 §7.1, PD18). Refused while any run of the item is `queued | running |
     /// awaiting_approval | stopped`. Guard order: NotFound, live run, summary kind, summary item,
-    /// `closes_from`, commit steps.
+    /// `closes_from`, landed work (MOD-135 S4, [`close_out_landed_refusal`]), the MOD-150 link
+    /// rule, commit steps.
+    ///
+    /// It is [`close_out_accepted`](WriteStore::close_out_accepted) with no re-confirmations
+    /// ([`CloseOutAccept::new`](crate::model::CloseOutAccept::new)).
     ///
     /// # Errors
     /// Its own refusals, plus - because it performs their work - every refusal of
@@ -2531,7 +2556,9 @@ pub trait WriteStore: ReadStore {
     /// [`StoreError::Constraint`](crate::store::StoreError::Constraint) when a run of the item is
     /// `queued | running | awaiting_approval | stopped`, when `summary.kind != "summary"`, when
     /// `summary.item_id != item`, when `!resolution.closes_from(status, finished)`
-    /// ([`resolution_not_closable`], naming the item's [`ItemState`]), when a commit row names an
+    /// ([`resolution_not_closable`], naming the item's [`ItemState`]), when `done` or `concluded`
+    /// would close over a record of the latest graph run that is not landed
+    /// ([`close_out_needs_landed_work`]), when a commit row names an
     /// unknown repo, or when the summary
     /// duplicates a document id or names an unknown `created_by` / `produced_by_step_id`. Any
     /// refusal writes nothing: every one of these is decided before the first write.
@@ -2552,6 +2579,31 @@ pub trait WriteStore: ReadStore {
         item: ItemId,
         resolution: Resolution,
         names: Option<ItemId>,
+        summary: NewDocument,
+        commits: &[RunStepCommit],
+    ) -> Result<Document>;
+
+    /// MOD-135 M1 S8: the close-out a person accepted on the checklist
+    /// ([`close_out_checklist`](ReadStore::close_out_checklist)): [`close_out`](Self::close_out)
+    /// with `accept.resolution` and `accept.names`, plus every citation in `accept.reconfirm`
+    /// re-stamped at the version the person saw, in the same transaction.
+    ///
+    /// Guard order, every guard before any write: `NotFound` item; live run; summary kind;
+    /// summary item; `closes_from`; landed work (S4, [`close_out_needs_landed_work`]); the MOD-150
+    /// link rule; then each accepted citation in the order given: no live citation
+    /// (`NotFound { entity: "item_requirement" }`, [`citation_key`]), then an `addresses` or
+    /// `reserves` citation of a withdrawn requirement ([`withdrawn_requirement_cited`]), then a
+    /// requirement whose current version is not the one seen
+    /// ([`reconfirm_saw_another_version`]); then the commit steps. Writes, in order: the
+    /// document, the commits, the link, the re-stamps, and the item set `closed`.
+    ///
+    /// # Errors
+    /// Every error of [`close_out`](Self::close_out), plus the three citation refusals above.
+    /// Any refusal writes nothing.
+    async fn close_out_accepted(
+        &self,
+        item: ItemId,
+        accept: &CloseOutAccept,
         summary: NewDocument,
         commits: &[RunStepCommit],
     ) -> Result<Document>;
@@ -4948,6 +5000,64 @@ pub fn resolution_not_closable(item: ItemId, state: ItemState, resolution: Resol
     format!(
         "item {item} is `{}`; it cannot close as `{resolution}` (ANA-11 §4.2)",
         state.word()
+    )
+}
+
+/// MOD-135 S4 (PRD D2): `done` or `concluded` would close the item while records of its latest
+/// graph run `run` are not landed; `unlanded` lists each `(repo id, state)`, sorted by repo id.
+#[must_use]
+pub fn close_out_needs_landed_work(
+    item: ItemId,
+    resolution: Resolution,
+    run: RunId,
+    unlanded: &[(RepoId, IntegrationState)],
+) -> String {
+    let records = unlanded
+        .iter()
+        .map(|(repo, state)| format!("`{repo}` {state}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "item {item} closes as `{resolution}` only once its work has landed: run {run} has \
+         {records} (R-TUI-9)"
+    )
+}
+
+/// MOD-135 S4: the close-out law every store asks right after
+/// [`Resolution::closes_from`] and before the MOD-150 link rule. `None` unless
+/// [`Resolution::needs_landed_work`] and some record of `run` (the item's latest graph run) is
+/// not [`IntegrationState::is_landed`]; then [`close_out_needs_landed_work`]'s sentence, its
+/// records sorted by repo id. A run with no records (`local`) passes.
+#[must_use]
+pub fn close_out_landed_refusal(
+    item: ItemId,
+    resolution: Resolution,
+    run: RunId,
+    records: impl IntoIterator<Item = (RepoId, IntegrationState)>,
+) -> Option<String> {
+    if !resolution.needs_landed_work() {
+        return None;
+    }
+    let mut unlanded: Vec<(RepoId, IntegrationState)> = records
+        .into_iter()
+        .filter(|(_, state)| !state.is_landed())
+        .collect();
+    if unlanded.is_empty() {
+        return None;
+    }
+    unlanded.sort_by_key(|(repo, _)| *repo);
+    Some(close_out_needs_landed_work(
+        item, resolution, run, &unlanded,
+    ))
+}
+
+/// MOD-135 S8 (R-ENT-15): a close-out re-confirmed a citation at the version the person saw, but
+/// the requirement has moved on since.
+#[must_use]
+pub fn reconfirm_saw_another_version(key: &str, kind: CitationKind, seen: i32, now: i32) -> String {
+    format!(
+        "requirement {key} is at version {now}; the close-out accepted its `{kind}` citation at \
+         version {seen}: read the checklist again (R-ENT-15)"
     )
 }
 

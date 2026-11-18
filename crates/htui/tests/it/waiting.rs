@@ -9,19 +9,26 @@
 //! FEAT-2, blocked with no run: Reopen) and one active run (`RUN_2`, queued), blueprint H-5.
 #![cfg(feature = "testkit")]
 
+use std::sync::Arc;
+
 use chrono::{DateTime, TimeDelta, TimeZone as _, Utc};
 use htui::agent_worker::AgentRuntime;
 use htui::app::{Action, register_all};
+use htui::run_worker::RunRuntime;
 use htui::testkit::Harness;
 use htui::ui::overlay::WaitingList;
 use htui::ui::tabs::BacklogTab;
 use htui_agent::registry::DriverFactory;
-use htui_core::fixtures::ids;
+use htui_core::fixtures::{demo_at, ids};
 use htui_core::model::{
     Claim, GraphSnapshot, ItemId, NewItem, NewRun, NewRunStep, OpenPermission, PermissionId,
-    RelayOption, RelayOptionKind, RelaySessionId, RunId, RunMode, StepId, StepRole, StepStatus,
+    RelayOption, RelayOptionKind, RelaySessionId, RunId, RunMode, Status, StepId, StepRole,
+    StepStatus,
 };
 use htui_core::store::{MemStore, ParkOutcome, ReadStore as _, StepFence, WriteStore as _};
+use htui_orch::Clock;
+use htui_orch::fake::{FakeIsolator, FakeVerifier};
+use htui_worker::WaitingReason;
 use uuid::Uuid;
 
 /// Whether the Backlog's detail pane is on `key` (MOD-115 M4 B1): its title on the rounded
@@ -36,8 +43,14 @@ const GRAPHICS: &str = "0 working · 0 waiting · memory";
 
 /// The demo shell over `store`, settled in its startup workspace (Graphics).
 async fn graphics(store: &MemStore) -> Harness {
-    let mut harness =
-        Harness::over(store.clone()).with_agent_runtime(AgentRuntime::new(DriverFactory::new()));
+    settled(
+        Harness::over(store.clone()).with_agent_runtime(AgentRuntime::new(DriverFactory::new())),
+    )
+    .await
+}
+
+/// `harness` with every tab registered, settled in its startup workspace (Graphics).
+async fn settled(mut harness: Harness) -> Harness {
     register_all(harness.app());
     harness.drive_to_end().await;
     assert_eq!(harness.app().top_bar.workspace, "Graphics");
@@ -46,7 +59,36 @@ async fn graphics(store: &MemStore) -> Harness {
 
 /// The demo shell over `store`, moved to Platform, on the Backlog, everything served.
 async fn platform(store: &MemStore) -> Harness {
-    let mut harness = graphics(store).await;
+    to_platform(graphics(store).await).await
+}
+
+/// The one instant the engine writes in these cases, so a close-out's timestamps are byte-stable.
+#[derive(Debug)]
+struct Fixed;
+
+impl Clock for Fixed {
+    fn now(&self) -> DateTime<Utc> {
+        demo_at(23, 9)
+    }
+}
+
+/// [`platform`] with a run runtime (the `tests/backlog.rs` `driving` one), so the Runs pane's
+/// `Orch` requests are served: a close-out's preview and its command.
+async fn platform_driving(store: &MemStore) -> Harness {
+    let runtime = RunRuntime::with_parts(
+        Arc::new(FakeIsolator::new()),
+        Arc::new(FakeVerifier::new()),
+        DriverFactory::new(),
+    )
+    .with_clock(Arc::new(Fixed));
+    let harness = Harness::over(store.clone())
+        .with_agent_runtime(AgentRuntime::new(DriverFactory::new()))
+        .with_run_runtime(runtime);
+    to_platform(settled(harness).await).await
+}
+
+/// `harness` moved from Graphics to Platform, on the Backlog, everything served.
+async fn to_platform(mut harness: Harness) -> Harness {
     harness.key("w");
     harness.drive_to_end().await;
     // MOD-116 M1: the Workspaces tab lists Graphics, its overview, Vulkan Tutorials, then
@@ -341,8 +383,8 @@ async fn the_top_bar_counts_working_and_waiting() {
 
     let mut harness = platform(&store).await;
     // MOD-144's demo: RUN_2 (FEAT-3) and RUN_4 (FEAT-1) work; FEAT-2 (blocked) and TOOL-1 (its
-    // parked RUN_5) wait.
-    assert_eq!(top_bar(&mut harness), "2 working · 2 waiting · memory");
+    // parked RUN_5) wait, and so do MOD-135 S11's `htui` and `agy` ANA-1 (their close-out).
+    assert_eq!(top_bar(&mut harness), "2 working · 4 waiting · memory");
 }
 
 /// Plan D5: the parked run moves from working to waiting, and the list grows by its gate row.
@@ -352,7 +394,7 @@ async fn a_park_shows_on_the_next_refresh_tick() {
     let mut harness = platform(&store).await;
     park_ana_2(&store).await;
     refresh(&mut harness).await;
-    assert_eq!(top_bar(&mut harness), "2 working · 3 waiting · memory");
+    assert_eq!(top_bar(&mut harness), "2 working · 5 waiting · memory");
     assert_eq!(harness.app().status, None);
 }
 
@@ -378,6 +420,9 @@ async fn the_open_list_follows_a_park_without_reopening() {
     let store = MemStore::demo();
     let mut harness = platform(&store).await;
     harness.key("ctrl-w");
+    // MOD-135 S11: `htui:ANA-1`'s close-out row is first; highlight the `FEAT-2` row below it,
+    // which the park's `ANA-2` row sorts above.
+    harness.key("j");
     let before = harness.render();
     // MOD-147 D11: Platform's members are seeded alike, so every key prints qualified.
     assert!(before.contains("\u{258c} htui:FEAT-2"), "{before}");
@@ -401,6 +446,8 @@ async fn enter_opens_the_rows_step_in_the_runs_pane() {
     refresh(&mut harness).await;
 
     harness.key("ctrl-w");
+    // MOD-135 S11: `htui:ANA-1`'s close-out row sorts first; the gate row is the second.
+    harness.key("j");
     harness.key("enter");
     harness.drive_to_end().await;
     assert!(harness.app().overlays.is_empty());
@@ -412,6 +459,80 @@ async fn enter_opens_the_rows_step_in_the_runs_pane() {
     assert!(line.contains("plan"), "{line}\n{frame}");
     assert!(!line.contains("prd"), "{line}\n{frame}");
     assert_eq!(harness.app().status, None);
+}
+
+/// MOD-135 M2 D7: `Enter` on a `close-out` row closes the list and opens the item's close-out
+/// checklist on its Runs pane; `y` and the key typed back close the item, and the next refresh
+/// lists its row no more.
+#[tokio::test]
+async fn enter_on_a_close_out_row_opens_its_checklist() {
+    let store = MemStore::demo();
+    let mut harness = platform_driving(&store).await;
+    harness.key("ctrl-w");
+    // The cursor onto `htui:ANA-1`'s row, found by its key wherever it sorts.
+    let mut frame = harness.render();
+    let row = row_at(&frame, "htui:ANA-1");
+    let mut moves = 0;
+    while !frame
+        .lines()
+        .nth(row)
+        .unwrap_or_default()
+        .contains('\u{258c}')
+    {
+        assert!(moves < 8, "the cursor reaches `htui:ANA-1`:\n{frame}");
+        harness.key("j");
+        moves += 1;
+        frame = harness.render();
+    }
+    let line = frame.lines().nth(row).unwrap_or_default();
+    assert!(line.contains("close-out"), "{line}\n{frame}");
+
+    harness.key("enter");
+    harness.drive_to_end().await;
+    assert!(harness.app().overlays.is_empty(), "the list closed");
+    assert_eq!(harness.app().tabs.active_id(), Some(BacklogTab::ID));
+    let frame = harness.render();
+    assert!(on_item(&frame, "ANA-1"), "{frame}");
+    assert!(
+        frame.contains("\u{256d} Close out"),
+        "the checklist:\n{frame}"
+    );
+    assert!(frame.contains("close ANA-1"), "{frame}");
+    assert!(
+        frame.contains("R-ENT-1 addresses v1\u{2192}v2: leave"),
+        "the suspect citation is a row, on `leave`:\n{frame}"
+    );
+    assert_eq!(harness.app().status, None);
+    insta::assert_snapshot!("close_out_row_opens_its_checklist", frame);
+
+    harness.key("y");
+    for key in ["A", "N", "A", "-", "1"] {
+        harness.key(key);
+    }
+    harness.key("enter");
+    harness.drive_to_end().await;
+    assert_eq!(harness.app().status, None, "the close-out was accepted");
+    let item = store
+        .item(ids::HTUI_ANA_1)
+        .await
+        .expect("the memory store never fails")
+        .expect("the demo holds ANA-1");
+    assert_eq!(item.status, Status::Closed, "ANA-1 is closed");
+
+    refresh(&mut harness).await;
+    let rows = &harness
+        .app()
+        .top_bar
+        .waiting
+        .as_ref()
+        .expect("a Waiting reply")
+        .rows;
+    assert!(
+        !rows
+            .iter()
+            .any(|row| row.item == ids::HTUI_ANA_1 && row.reason == WaitingReason::CloseOut),
+        "its close-out row is gone: {rows:?}"
+    );
 }
 
 #[tokio::test]
@@ -478,7 +599,7 @@ async fn a_workspace_items_gate_is_listed_first() {
     let mut harness = platform(&store).await;
     park_ws_1(&store).await;
     refresh(&mut harness).await;
-    assert_eq!(top_bar(&mut harness), "2 working · 3 waiting · memory");
+    assert_eq!(top_bar(&mut harness), "2 working · 5 waiting · memory");
 
     harness.key("ctrl-w");
     let frame = harness.render();

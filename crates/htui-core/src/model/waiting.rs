@@ -20,8 +20,11 @@ use crate::model::scope::Scope;
 /// One item of [`crate::store::ReadStore::waiting_candidates`] (MOD-69 plan D2): an item in scope
 /// that is `blocked`, or that owns a run at `awaiting_approval` (MOD-144), or (MOD-133 M2 E4)
 /// that is `open` with a latest graph run that is `done` and holds a `refused` integration record,
-/// with its **active** runs (`RunStatus::is_active`: `queued | running | awaiting_approval |
-/// stopped`), each such run's steps, and that latest run's refused records.
+/// or (MOD-135 S1) that waits to be closed out
+/// ([`waits_for_close_out`](crate::model::waits_for_close_out): `open`, its latest graph run
+/// `done`, no live graph run, and every record of that run settled), with its **active** runs
+/// (`RunStatus::is_active`: `queued | running | awaiting_approval | stopped`), each such run's
+/// steps, that latest run's refused records, and its close-out.
 ///
 /// Derives no `Eq`: `Item`, `Run` and `RunStep` derive none (they hold `serde_json::Value`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -44,6 +47,24 @@ pub struct WaitingCandidate {
     /// only an online caller fills it (`htui_worker::collect_facts`).
     #[serde(default)]
     pub collects: Vec<WaitingCollect>,
+    /// MOD-135 S2: the item's close-out, when it waits for one
+    /// ([`waits_for_close_out`](crate::model::waits_for_close_out)); `None` for every other
+    /// candidate. The done run is not among `runs` (it is not active), so it names it.
+    #[serde(default)]
+    pub close_out: Option<CloseOutWaiting>,
+}
+
+/// MOD-135 S2: the `close-out` waiting row's facts: the item's latest graph run is `done`, it has
+/// no live graph run, and every record of that run is settled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CloseOutWaiting {
+    /// The item's latest graph run, `done`.
+    pub run: RunId,
+    /// `run.queued_at` of that run.
+    pub run_queued_at: DateTime<Utc>,
+    /// The latest of the run's `updated_at` and every one of its records' `updated_at`: when the
+    /// item last moved toward its close-out.
+    pub since: DateTime<Utc>,
 }
 
 /// MOD-132 M3 P5: one `run_collect` row of a candidate's run parked at `collect`, with the name
@@ -79,11 +100,12 @@ pub struct RefusedLanding {
 }
 
 impl WaitingCandidate {
-    /// Groups four flat reads into candidates and sorts them ([`Self::sort_canonical`]): every
-    /// backend reads items, runs, steps and refused records separately and calls this, so the
-    /// grouping and the order cannot differ between them (blueprint A-8). A run whose item is not
-    /// in `items`, a step whose run is not in `runs`, and a refused record whose item is not in
-    /// `items` is dropped; an item with no run keeps `runs: []`, one with no refusal `refused: []`.
+    /// Groups five flat reads into candidates and sorts them ([`Self::sort_canonical`]): every
+    /// backend reads items, runs, steps, refused records and close-outs separately and calls this,
+    /// so the grouping and the order cannot differ between them (blueprint A-8). A run whose item
+    /// is not in `items`, a step whose run is not in `runs`, and a refused record or a close-out
+    /// whose item is not in `items` is dropped; an item with no run keeps `runs: []`, one with no
+    /// refusal `refused: []`, one with no close-out `close_out: None`.
     #[must_use]
     pub fn assemble(
         scope: &Scope,
@@ -91,6 +113,7 @@ impl WaitingCandidate {
         runs: Vec<Run>,
         steps: Vec<RunStep>,
         refused: Vec<(ItemId, RefusedLanding)>,
+        close_outs: Vec<(ItemId, CloseOutWaiting)>,
     ) -> Vec<Self> {
         let mut steps_of: BTreeMap<RunId, Vec<RunStep>> = BTreeMap::new();
         for step in steps {
@@ -106,16 +129,19 @@ impl WaitingCandidate {
         for (item, record) in refused {
             refused_of.entry(item).or_default().push(record);
         }
+        let mut close_out_of: BTreeMap<ItemId, CloseOutWaiting> = close_outs.into_iter().collect();
         let mut rows: Vec<Self> = items
             .into_iter()
             .map(|item| {
                 let runs = runs_of.remove(&item.id).unwrap_or_default();
                 let refused = refused_of.remove(&item.id).unwrap_or_default();
+                let close_out = close_out_of.remove(&item.id);
                 Self {
                     item,
                     runs,
                     refused,
                     collects: Vec::new(),
+                    close_out,
                 }
             })
             .collect();
@@ -338,6 +364,15 @@ mod tests {
         let done = run_id(5);
         let (web, api) = (refused(done, "web", t), refused(done, "api", t));
         let orphan_refusal = refused(run_id(6), "lost", t);
+        let closing = CloseOutWaiting {
+            run: run_id(7),
+            run_queued_at: t,
+            since: t + Duration::hours(2),
+        };
+        let orphan_close_out = CloseOutWaiting {
+            run: run_id(8),
+            ..closing
+        };
 
         let rows = WaitingCandidate::assemble(
             &scope(vec![project]),
@@ -355,6 +390,7 @@ mod tests {
                 (c.id, orphan_refusal),
                 (a.id, api.clone()),
             ],
+            vec![(c.id, orphan_close_out), (b.id, closing)],
         );
 
         assert_eq!(
@@ -365,12 +401,14 @@ mod tests {
                     runs: vec![(a_new, new_steps), (a_old, vec![old_step])],
                     refused: vec![api, web],
                     collects: vec![],
+                    close_out: None,
                 },
                 WaitingCandidate {
                     item: b,
                     runs: vec![],
                     refused: vec![],
                     collects: vec![],
+                    close_out: Some(closing),
                 },
             ],
         );
@@ -403,6 +441,7 @@ mod tests {
             runs: vec![],
             refused: vec![],
             collects: vec![],
+            close_out: None,
         })
         .collect();
         if let Some(row) = rows.iter_mut().find(|row| row.item.title == "runs") {

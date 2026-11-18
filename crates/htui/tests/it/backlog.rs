@@ -931,6 +931,152 @@ fn assert_dialog_rows_are_clear(frame: &str) {
     }
 }
 
+/// MOD-135 M2: htui `ANA-1` on the Runs pane over a demo store with a run runtime, its close-out
+/// checklist up (`C`), and the store to read back.
+async fn ana_1_checklist() -> (Harness, MemStore) {
+    let adapter = FakeAdapter::new();
+    let store = MemStore::demo();
+    let mut harness = driving(store.clone(), &adapter).await;
+    sub_tab(&mut harness, 1);
+    assert!(
+        on_item(&harness.render(), "ANA-1"),
+        "the arrival row is htui `ANA-1`"
+    );
+    harness.key("C");
+    harness.drive().await;
+    let frame = harness.render();
+    assert!(
+        frame.contains("R-ENT-1 addresses v1\u{2192}v2: leave"),
+        "the demo's suspect citation is a row, on `leave`:\n{frame}"
+    );
+    (harness, store)
+}
+
+/// `ANA-1`'s live citation of `R-ENT-1`: whether it is suspect, and its stamp.
+async fn ent_1_citation(store: &MemStore) -> (bool, i32) {
+    let citations = store
+        .item_requirements(ids::HTUI_ANA_1)
+        .await
+        .expect("the memory store never fails");
+    let citation = citations
+        .iter()
+        .find(|citation| citation.requirement.id == ids::REQ_ENT_1)
+        .expect("ANA-1 cites R-ENT-1");
+    (citation.suspect, citation.requirement_version)
+}
+
+/// `ANA-1`'s status and resolution now.
+async fn ana_1_state(store: &MemStore) -> (Status, Option<Resolution>) {
+    let item = store
+        .item(ids::HTUI_ANA_1)
+        .await
+        .expect("the memory store never fails")
+        .expect("the fixture holds ANA-1");
+    (item.status, item.resolution)
+}
+
+/// MOD-135 M2 D5: `j` to the citation, Space to re-confirm it, `y` and the key typed back: the
+/// item closes and the citation is re-stamped in the same write.
+#[tokio::test]
+async fn the_close_out_reconfirms_a_suspect_citation() {
+    let (mut harness, store) = ana_1_checklist().await;
+    harness.key("j");
+    harness.key("space");
+    harness.drive().await;
+    let frame = harness.render();
+    assert!(
+        frame.contains("R-ENT-1 addresses v1\u{2192}v2: re-confirm"),
+        "{frame}"
+    );
+    harness.key("y");
+    harness.drive().await;
+    let typed = harness.render();
+    assert!(typed.contains("re-confirms 1 citation"), "{typed}");
+    type_text(&mut harness, "ANA-1");
+    harness.key("enter");
+    harness.drive().await;
+    assert_eq!(harness.app().status, None, "the close-out was accepted");
+    assert_eq!(
+        ana_1_state(&store).await,
+        (Status::Closed, Some(Resolution::Done))
+    );
+    assert_eq!(ent_1_citation(&store).await, (false, 2), "re-stamped at v2");
+}
+
+/// MOD-135 M2 D4 (R-ID-6): a citation left on `leave` stays suspect after the close-out.
+#[tokio::test]
+async fn a_left_citation_stays_suspect() {
+    let (mut harness, store) = ana_1_checklist().await;
+    harness.key("y");
+    type_text(&mut harness, "ANA-1");
+    harness.key("enter");
+    harness.drive().await;
+    assert_eq!(harness.app().status, None, "the close-out was accepted");
+    assert_eq!(ana_1_state(&store).await.0, Status::Closed);
+    assert_eq!(ent_1_citation(&store).await, (true, 1), "still suspect");
+}
+
+/// MOD-135 M2 D6: the requirement is amended after the checklist was read, so the version the
+/// person re-confirmed is stale: the close-out is refused with the store's sentence, the item
+/// stays open and no summary is written.
+#[tokio::test]
+async fn a_stale_reconfirm_refuses_and_writes_nothing() {
+    let (mut harness, store) = ana_1_checklist().await;
+    let summaries = |heads: Vec<DocumentHead>| {
+        heads
+            .into_iter()
+            .filter(|head| head.kind == "summary")
+            .count()
+    };
+    let before = summaries(store.documents(ids::HTUI_ANA_1).await.expect("reads"));
+    store
+        .amend_requirement(
+            ids::REQ_ENT_1,
+            2,
+            htui_core::model::RequirementPatch {
+                body: Some("v3".to_owned()),
+                rationale: None,
+                priority: None,
+                author_id: ids::USER,
+                box_id: Some(ids::BOX),
+                reason: "amended".to_owned(),
+            },
+            ids::HTUI_ANA_2,
+        )
+        .await
+        .expect("the amend lands");
+    harness.key("j");
+    harness.key("space");
+    harness.key("y");
+    type_text(&mut harness, "ANA-1");
+    harness.key("enter");
+    harness.drive().await;
+    let status = harness.app().status.clone().unwrap_or_default();
+    assert!(
+        status.starts_with("close_out: constraint violated: requirement R-ENT-1 is at version"),
+        "{status}"
+    );
+    assert_eq!(
+        ana_1_state(&store).await,
+        (Status::Open, None),
+        "still open"
+    );
+    assert_eq!(
+        summaries(store.documents(ids::HTUI_ANA_1).await.expect("reads")),
+        before,
+        "no summary was written"
+    );
+    assert_eq!(
+        ent_1_citation(&store).await,
+        (true, 1),
+        "nothing re-stamped"
+    );
+    assert!(
+        !harness.render().contains("Close out"),
+        "the refusal closes the close-out"
+    );
+}
+
 /// MOD-39 plan P13 through the whole tab: the engine's preview starts an `open` item's picker on
 /// `withdrawn`; `l`/`→` and `h`/`←`, which cycle the sub-tabs elsewhere, reach the Runs pane's
 /// picker while it captures input; and the key typed back closes the item with the resolution

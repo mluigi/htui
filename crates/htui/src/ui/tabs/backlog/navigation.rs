@@ -160,6 +160,14 @@ impl BacklogTab {
             ctx.request(StoreRequest::Runs(id));
         }
     }
+
+    /// MOD-135 M2 D7: opens the Runs sub-tab and asks it for the selected item's close-out
+    /// checklist, as a `close-out` waiting row reveals it. The item change has already reset the
+    /// pane, so the hook runs on a pane in `Browse`.
+    pub(super) fn open_close_out(&mut self, ctx: &Ctx<'_>) {
+        self.detail.select_id(RunsTab::ID);
+        self.detail.close_out(RunsTab::ID, ctx);
+    }
 }
 
 /// The [`Selection`] a [`TabLoc`] cursor written by [`BacklogTab`]'s `location` names, with an
@@ -173,5 +181,155 @@ pub(super) fn parse_cursor(cursor: &str) -> Option<(Selection, String)> {
         )),
         (PROJECT_CURSOR, id) => Some((Selection::Project(id.parse().ok()?), String::new())),
         _ => None,
+    }
+}
+
+/// MOD-135 M2 D7: a `close-out` reveal selects the item, opens its Runs sub-tab and asks the
+/// engine for the close-out preview, now or on the next `Items` reply.
+#[cfg(test)]
+mod close_out_reveal {
+    use crossterm::event::{KeyCode, KeyEvent};
+    use htui_core::fixtures::ids;
+    use htui_core::model::{ItemFilter, ItemSummary, ProjectRef, Scope};
+    use htui_core::store::{MemStore, ReadStore as _};
+
+    use super::*;
+    use crate::app::{Action, Emit, RevealTarget, TopBarState};
+    use crate::keys::Keys;
+    use crate::run_worker::OrchRequest;
+    use crate::store_worker::{Origin, StoreReply};
+    use crate::ui::Theme;
+    use crate::ui::tabs::registry::{CLOSE_THE_FIELD_FIRST, Tab as _};
+
+    /// The Platform fixture a `Ctx` borrows from.
+    struct Bench {
+        scope: Scope,
+        projects: Vec<ProjectRef>,
+        items: Vec<ItemSummary>,
+        top_bar: TopBarState,
+        keys: Keys,
+        theme: Theme,
+        emit: Emit,
+    }
+
+    impl Bench {
+        async fn new() -> Self {
+            let store = MemStore::demo();
+            let workspace = store
+                .workspaces()
+                .await
+                .expect("the memory store never fails")
+                .into_iter()
+                .find(|workspace| workspace.slug == "platform")
+                .expect("the demo holds `platform`");
+            let scope = Scope::from_workspace(&workspace);
+            let projects = store.projects(&scope).await.expect("the projects");
+            let items = store
+                .items(&scope, &ItemFilter::default())
+                .await
+                .expect("the items");
+            Self {
+                scope,
+                projects,
+                items,
+                top_bar: TopBarState::default(),
+                keys: Keys::compiled().clone(),
+                theme: Theme::default(),
+                emit: Emit::default(),
+            }
+        }
+
+        fn ctx(&self) -> Ctx<'_> {
+            Ctx::new(
+                &self.scope,
+                &self.projects,
+                &self.top_bar,
+                &self.keys,
+                &self.theme,
+                Origin::Tab(BacklogTab::ID),
+                &self.emit,
+            )
+        }
+    }
+
+    /// htui `ANA-1`'s close-out, as its waiting row reveals it.
+    fn ana_1() -> RevealTarget {
+        RevealTarget::CloseOut {
+            item: ids::HTUI_ANA_1,
+            key: "ANA-1".to_owned(),
+        }
+    }
+
+    /// The close-out previews among `actions`, by item.
+    fn previews(actions: &[Action]) -> Vec<ItemId> {
+        actions
+            .iter()
+            .filter_map(|action| match action {
+                Action::Store(StoreRequest::Orch(OrchRequest::CloseOutPreview { item })) => {
+                    Some(*item)
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_close_out_reveal_opens_the_runs_checklist() {
+        let bench = Bench::new().await;
+        let mut tab = BacklogTab {
+            items: bench.items.clone(),
+            ..BacklogTab::new()
+        };
+        assert!(tab.reveal(&ana_1(), &mut bench.ctx()));
+        assert_eq!(tab.selected, Some(Selection::Item(ids::HTUI_ANA_1)));
+        assert_eq!(tab.detail.active_id(), Some(RunsTab::ID));
+        assert_eq!(tab.pending_reveal, None);
+        let actions = bench.emit.take();
+        assert_eq!(previews(&actions), [ids::HTUI_ANA_1], "{actions:?}");
+    }
+
+    /// The item is not loaded: the reveal waits for the next `Items` reply, then opens the
+    /// checklist on it.
+    #[tokio::test]
+    async fn a_pending_close_out_reveal_opens_the_checklist_on_the_next_list() {
+        let bench = Bench::new().await;
+        let mut tab = BacklogTab::new();
+        assert!(tab.reveal(&ana_1(), &mut bench.ctx()));
+        assert!(tab.pending_reveal.is_some(), "the next list decides");
+        let actions = bench.emit.take();
+        assert!(previews(&actions).is_empty(), "{actions:?}");
+
+        let reply = StoreReply::Items {
+            items: bench.items.clone(),
+            scope_row: None,
+        };
+        tab.on_reply(&reply, &mut bench.ctx());
+        assert_eq!(tab.selected, Some(Selection::Item(ids::HTUI_ANA_1)));
+        assert_eq!(tab.detail.active_id(), Some(RunsTab::ID));
+        assert_eq!(tab.pending_reveal, None);
+        let actions = bench.emit.take();
+        assert_eq!(previews(&actions), [ids::HTUI_ANA_1], "{actions:?}");
+    }
+
+    /// A reveal would drop the half-edited filter: it asks to close it first and opens nothing.
+    #[tokio::test]
+    async fn a_close_out_reveal_while_a_field_captures_opens_nothing() {
+        let bench = Bench::new().await;
+        let mut tab = BacklogTab {
+            items: bench.items.clone(),
+            ..BacklogTab::new()
+        };
+        tab.on_key(KeyEvent::from(KeyCode::Char('f')), &mut bench.ctx());
+        assert!(tab.form.is_some(), "`f` opened the filter");
+        let _ = bench.emit.take();
+        assert!(tab.reveal(&ana_1(), &mut bench.ctx()));
+        let actions = bench.emit.take();
+        assert!(
+            matches!(actions.as_slice(), [Action::Error(sentence)] if sentence == CLOSE_THE_FIELD_FIRST),
+            "{actions:?}"
+        );
+        assert_eq!(tab.selected, None, "the cursor did not move");
+        assert_ne!(tab.detail.active_id(), Some(RunsTab::ID));
+        assert!(tab.pending_reveal.is_none());
     }
 }

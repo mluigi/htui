@@ -134,12 +134,7 @@ impl App {
                     self.status = Some(refusal);
                     return;
                 }
-                let key = match &target {
-                    RevealTarget::Item { key, .. }
-                    | RevealTarget::Step { key, .. }
-                    | RevealTarget::Requirement { key, .. }
-                    | RevealTarget::Draft { key, .. } => key.clone(),
-                };
+                let key = target.key().to_owned();
                 let said = format!("opened workspace {} for {key}", workspace.name);
                 self.update(Action::SetScope { workspace });
                 self.reveal_from_activity(target);

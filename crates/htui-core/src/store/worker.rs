@@ -12,9 +12,9 @@
 //! [`WriteStore`] method of the same name by path (UFCS): this module defines the new traits, so
 //! both families are in scope here and a method-call body would be ambiguous.
 //!
-//! `WorkerStore` is 104 methods, in the sections its declaration marks: 19 [`ReadStore`] reads
+//! `WorkerStore` is 105 methods, in the sections its declaration marks: 19 [`ReadStore`] reads
 //! (MOD-163 D12 adds `memory_entries`, MOD-139 M1 `run_plans`, MOD-150 M2 `links`, MOD-166 M1
-//! `item_requirements`, MOD-166 M2 `requirement_revisions`); 8 [`WriteStore`] reads (MOD-166 M1 adds `requirement_versions`); 46
+//! `item_requirements`, MOD-166 M2 `requirement_revisions`, MOD-135 M2 `close_out_checklist`); 8 [`WriteStore`] reads (MOD-166 M1 adds `requirement_versions`); 46
 //! run, step and lease methods, four of them reads (`pending_resumes`, `pending_collects`,
 //! `integrations`, `run_collects`; MOD-139 M1 adds `insert_run_plan`, MOD-139 M2 `admit_plan`
 //! and `abandon_plans`); `write_document`; MOD-42's 4 command methods (`pending_stops` among
@@ -49,6 +49,7 @@ use chrono::{DateTime, TimeDelta, Utc};
 use serde_json::Value;
 use uuid::Uuid;
 
+use crate::model::RequirementRevision;
 use crate::model::StoredCommandLog;
 use crate::model::SuspectReason;
 use crate::model::link::{
@@ -64,12 +65,13 @@ use crate::model::{
     NewRunPlan, NewRunStep, Note, OpenPermission, PendingStop, PermissionChoice, PermissionId,
     PermissionStatus, PhaseAgent, PhaseId, PlanAdmission, Project, ProjectId, PromptScope,
     PromptTemplate, QueueBatch, QueueEntry, QueuedFollowUp, RelaySessionId, Repo, RepoBoxPath,
-    RepoId, Resolution, ResolveScope, ResolvedGraph, ResolvedInput, Run, RunCommand, RunCommandId,
+    RepoId, ResolveScope, ResolvedGraph, ResolvedInput, Run, RunCommand, RunCommandId,
     RunCommandStatus, RunId, RunMemoryWrite, RunPlan, RunStatus, RunStep, RunStepCommit,
     RunStepTree, RunSummary, Scope, SessionEvent, SettleOutcome, Status, StepGraphId,
     StepGraphPhase, StepId, StepOpening, StepOutcome, StepPermission, StepStatus, UpstreamEntry,
     UserId, WorkspaceId, WorkspaceStop, WorkspaceSummary,
 };
+use crate::model::{CloseOutAccept, CloseOutChecklist};
 use crate::model::{CollectConsent, CollectSettle, NewRunCollect, RequestCollect, RunCollect};
 use crate::model::{CoverageRow, OwnerDocument, Requirement, RequirementFilter, RequirementId};
 use crate::model::{
@@ -78,7 +80,6 @@ use crate::model::{
 use crate::model::{Integration, LandOutcome, TargetBinding, TargetId};
 use crate::model::{ItemFilter, ReadReach};
 use crate::store::draft::DraftStore;
-use crate::model::RequirementRevision;
 use crate::store::error::{Result, StoreError};
 use crate::store::mem::MemStore;
 use crate::store::traits::{ParkOutcome, ReadStore, StepFence, WriteStore};
@@ -180,7 +181,7 @@ pub trait RelayStore: Send + Sync {
 /// `set_skill_binding`, `update_item`) are deliberately absent: it has no production caller and
 /// keeps its [`WriteStore`] bound.
 pub trait WorkerStore: RecorderStore + RelayStore + DraftStore {
-    // -- 24 ReadStore reads
+    // -- 25 ReadStore reads
     /// [`ReadStore::items`] (MOD-112 M1 D3): the agent's `item_query` lists its reach.
     fn items(
         &self,
@@ -288,6 +289,12 @@ pub trait WorkerStore: RecorderStore + RelayStore + DraftStore {
         &self,
         id: RequirementId,
     ) -> impl Future<Output = Result<Option<Vec<RequirementRevision>>>> + Send;
+    /// [`ReadStore::close_out_checklist`]: MOD-135 M2's close-out preview reads the checklist
+    /// (D1).
+    fn close_out_checklist(
+        &self,
+        item: ItemId,
+    ) -> impl Future<Output = Result<CloseOutChecklist>> + Send;
 
     // -- 8 WriteStore reads
     /// [`WriteStore::repos`].
@@ -586,12 +593,11 @@ pub trait WorkerStore: RecorderStore + RelayStore + DraftStore {
         outcome: &CollectSettle,
         at: DateTime<Utc>,
     ) -> impl Future<Output = Result<bool>> + Send;
-    /// [`WriteStore::close_out`].
-    fn close_out(
+    /// [`WriteStore::close_out_accepted`]: the engine's close-out (MOD-135 M2 D2).
+    fn close_out_accepted(
         &self,
         item: ItemId,
-        resolution: Resolution,
-        names: Option<ItemId>,
+        accept: &CloseOutAccept,
         summary: NewDocument,
         commits: &[RunStepCommit],
     ) -> impl Future<Output = Result<Document>> + Send;
@@ -1152,6 +1158,9 @@ impl WorkerStore for MemStore {
     async fn owner_documents(&self, project: ProjectId) -> Result<Vec<OwnerDocument>> {
         ReadStore::owner_documents(self, project).await
     }
+    async fn close_out_checklist(&self, item: ItemId) -> Result<CloseOutChecklist> {
+        ReadStore::close_out_checklist(self, item).await
+    }
     async fn repos(&self, project: ProjectId) -> Result<Vec<Repo>> {
         WriteStore::repos(self, project).await
     }
@@ -1421,15 +1430,14 @@ impl WorkerStore for MemStore {
     ) -> Result<bool> {
         WriteStore::settle_collect(self, fence, run, repo, outcome, at).await
     }
-    async fn close_out(
+    async fn close_out_accepted(
         &self,
         item: ItemId,
-        resolution: Resolution,
-        names: Option<ItemId>,
+        accept: &CloseOutAccept,
         summary: NewDocument,
         commits: &[RunStepCommit],
     ) -> Result<Document> {
-        WriteStore::close_out(self, item, resolution, names, summary, commits).await
+        WriteStore::close_out_accepted(self, item, accept, summary, commits).await
     }
     async fn add_note(&self, note: NewNote) -> Result<Note> {
         WriteStore::add_note(self, note).await

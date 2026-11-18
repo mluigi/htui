@@ -109,6 +109,11 @@ amended 2026-11-17 by maintainer decision on ANA-39 (`docs/ANA-39.md` §7.10, §
 Serena and Graphify optional; Headroom a compression part, not a reader; a step waits for the person
 when the reader is missing), R-NF-2 amended in place (code-context daemons may outlive a session,
 never a system service unasked), R-AGT-10 amended in place (also installs the code-context tools).
+amended 2026-11-18 by maintainer decision on ANA-34 (`docs/ANA-34.md` §8 Q11, §10.1, §10.6), applied
+by MOD-135 — R-TUI-9 replaced by ANA-34's final text (close-out ends an item over a checklist a person
+confirms; auto mode never closes; `done` needs landed work; integration is not close-out) and
+R-ENT-15 amended in place (the close-out checklist lists suspect citations; re-confirming one is a
+person's act).
 **Governed by:** `.claude/rules/workflow-docs.md`
 
 This file is the product requirements for `htui`. It sits above every `ANA-N` analysis and every
@@ -355,12 +360,15 @@ conflict. Their verdicts survive only where restated here.
 - **R-ENT-15 (must).** Items cite requirements with kind `addresses`, `amends`, `withdraws`,
   `reserves` or `verifies` (a test or review item that verifies the requirement). Each citation
   records the requirement version it was made against, and a newer version marks it suspect until
-  re-confirmed. A workspace requirement can be split into project requirements, each refining it, and
-  its coverage derives from theirs: covered when all are, in progress when any is, open otherwise. An
-  agent may propose further splits, as drafts a person accepts. An agent proposes a citation through
-  `requirement_cite` (R-MCP-2), as a draft a person accepts; amending or withdrawing a requirement is
-  a requirement draft (R-ENT-14). Amended 2026-10-15 (`verifies`), 2026-10-17 (UI review,
-  `docs/ui-redesign-findings-2026-10-15.md`) (splits) and 2026-10-18 (ANA-36) (`requirement_cite`).
+  re-confirmed. Close-out's checklist lists the item's suspect citations; re-confirming one is a
+  person's act, which a coordinator may propose (R-TUI-9). A workspace requirement can be split into
+  project requirements, each refining it, and its coverage derives from theirs: covered when all
+  are, in progress when any is, open otherwise. An agent may propose further splits, as drafts a
+  person accepts. An agent proposes a citation through `requirement_cite` (R-MCP-2), as a draft a
+  person accepts; amending or withdrawing a requirement is a requirement draft (R-ENT-14). Amended
+  2026-10-15 (`verifies`), 2026-10-17 (UI review, `docs/ui-redesign-findings-2026-10-15.md`)
+  (splits), 2026-10-18 (ANA-36) (`requirement_cite`) and 2026-11-18 (ANA-34 §10.6, applied by
+  MOD-135) (the close-out checklist).
 - **R-ENT-16 (must).** Workspace-owned items: a workspace has its own key space and kinds, and owns
   items, documents and requirements that span its member projects, linked to their items by UUID.
   A workspace item has no repos: it plans, decides and splits, and code work goes to child items in
@@ -786,10 +794,18 @@ conflict. Their verdicts survive only where restated here.
   edits on its row with its help beneath; arrows change a choice or a toggle, saved at once. Amended
   2026-10-15, 2026-10-17 (UI review, `docs/ui-redesign-findings-2026-10-15.md`), 2026-10-19 (ANA-37) and
   2026-10-20 (one Qdrant for the database; ANA-38, memory).
-- **R-TUI-9 (must).** Close-out writes the final summary document, sets status, records commit
-  hashes from the run. No markdown files are produced. The coordinator (R-ORCH-14) runs close-out
-  and its checklist — follow-up items, re-confirming suspect citations, choosing the resolution —
-  and the merge, push or pull request; ANA-34 settles the split. Amended 2026-10-15.
+- **R-TUI-9 (must).** Close-out ends an item. In one transaction, refused while any run of the item
+  is active, it writes the final summary document (the commit hashes from the item's runs and the
+  outcome of their integration: the merge commit, the pushed commit, or the pull request and its
+  state), sets the item `closed` and records its resolution. No markdown files are produced. The
+  project's coordinator (R-ORCH-14) prepares the close-out checklist once the item's runs are
+  finished and their work has been integrated or refused: a proposed resolution, follow-up items as
+  drafts, and every suspect citation (R-ENT-15) with a proposal to re-confirm or amend it. A person
+  works through the checklist and confirms the close-out; nothing on it is written until the person
+  accepts it (R-ID-6), and auto mode never closes an item. Resolution `done` requires the work to
+  have landed as the project configures. Integration itself (merge, push or pull request) is not
+  part of close-out: it is the coordinator's deterministic action when each run completes
+  (R-ORCH-14). Amended 2026-10-15; final text by ANA-34, applied 2026-11-18 by MOD-135.
 - **R-TUI-10 (must).** Every key is bound to a named action and, but for `Esc`, can be rebound; a
   printable character typed into a text field is text, not a binding. The default bindings ship in
   `htui`. A user overrides them in the Settings tab; the overrides are stored in Postgres per user

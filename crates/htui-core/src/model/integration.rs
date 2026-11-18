@@ -106,6 +106,16 @@ impl IntegrationState {
     pub const fn is_landed(self) -> bool {
         matches!(self, Self::Landed | Self::PrMerged)
     }
+
+    /// MOD-135 S1 (PRD D1): whether the record is out of the way of the item's close-out: neither
+    /// `pending` nor `pr_open` (still moving) nor `refused` (MOD-133's `landing` row holds it):
+    /// [`Self::Landed`], [`Self::PrMerged`] or [`Self::PrClosed`]. Settled is not landed: a
+    /// `pr_closed` record lets the `close-out` row appear, and the close-out law then refuses
+    /// `done` over it ([`Resolution::needs_landed_work`](crate::model::Resolution::needs_landed_work)).
+    #[must_use]
+    pub const fn is_settled(self) -> bool {
+        matches!(self, Self::Landed | Self::PrMerged | Self::PrClosed)
+    }
 }
 
 /// A row of `integration` (MOD-133 D5): one finished run's landing in one repo.
@@ -318,7 +328,8 @@ mod tests {
         }
     }
 
-    /// MOD-133 D1: the wire names, and `is_landed` is `landed | pr_merged`.
+    /// MOD-133 D1: the wire names, and `is_landed` is `landed | pr_merged`; MOD-135 S1:
+    /// `is_settled` is `landed | pr_merged | pr_closed`.
     #[test]
     fn wire_names_and_is_landed() {
         assert_eq!(
@@ -331,15 +342,15 @@ mod tests {
         assert_eq!(
             IntegrationState::ALL
                 .iter()
-                .map(|state| (state.as_str(), state.is_landed()))
+                .map(|state| (state.as_str(), state.is_landed(), state.is_settled()))
                 .collect::<Vec<_>>(),
             [
-                ("pending", false),
-                ("landed", true),
-                ("pr_open", false),
-                ("pr_merged", true),
-                ("pr_closed", false),
-                ("refused", false),
+                ("pending", false, false),
+                ("landed", true, true),
+                ("pr_open", false, false),
+                ("pr_merged", true, true),
+                ("pr_closed", false, true),
+                ("refused", false, false),
             ]
         );
     }

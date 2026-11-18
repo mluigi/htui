@@ -841,6 +841,8 @@ pub enum ReasonDoc {
     Unblock,
     /// A finished run whose landing was refused; `u` retries it (MOD-133 M2 E4).
     Landing,
+    /// A finished, settled item awaiting its close-out (MOD-135 M1).
+    CloseOut,
     /// A driven run parked at its `collect` stage: collect its branch (MOD-132 M3).
     Collect,
     /// A run parked by an interrupt.
@@ -860,6 +862,7 @@ impl From<WaitingReason> for ReasonDoc {
             WaitingReason::Selection => Self::Selection,
             WaitingReason::Unblock => Self::Unblock,
             WaitingReason::Landing => Self::Landing,
+            WaitingReason::CloseOut => Self::CloseOut,
             WaitingReason::Collect => Self::Collect,
             WaitingReason::Interrupted => Self::Interrupted,
             WaitingReason::Permission => Self::Permission,
@@ -877,6 +880,7 @@ impl ReasonDoc {
             Self::Selection => WaitingReason::Selection.label(),
             Self::Unblock => WaitingReason::Unblock.label(),
             Self::Landing => WaitingReason::Landing.label(),
+            Self::CloseOut => WaitingReason::CloseOut.label(),
             Self::Collect => WaitingReason::Collect.label(),
             Self::Interrupted => WaitingReason::Interrupted.label(),
             Self::Permission => WaitingReason::Permission.label(),
@@ -1348,12 +1352,13 @@ mod tests {
         id: DraftId::from_uuid(Uuid::nil()),
     };
 
-    const EVERY_REASON: [WaitingReason; 9] = [
+    const EVERY_REASON: [WaitingReason; 10] = [
         WaitingReason::Gate,
         WaitingReason::JudgeFailed,
         WaitingReason::Selection,
         WaitingReason::Unblock,
         WaitingReason::Landing,
+        WaitingReason::CloseOut,
         WaitingReason::Collect,
         WaitingReason::Interrupted,
         WaitingReason::Permission,
@@ -1481,6 +1486,15 @@ mod tests {
                 "",
                 "`htui` (push to main): non_fast_forward: main moved - u retries the landing",
                 demo_at(2, 4),
+            ),
+            row(
+                9,
+                "MOD-12",
+                WaitingReason::CloseOut,
+                true,
+                "",
+                "finished: close it out",
+                demo_at(2, 2),
             ),
             row(
                 5,
@@ -1619,6 +1633,16 @@ mod tests {
             kind: Kind::Waiting,
             outcome: Outcome::Waiting(waiting_body(&target, &view(nine_rows()), now(), &keys())),
         };
+        let json: serde_json::Value =
+            serde_json::from_str(&pretty(&answer)).expect("the answer is JSON");
+        let close_out = json["rows"]
+            .as_array()
+            .expect("rows")
+            .iter()
+            .find(|row| row["item_key"] == "MOD-12")
+            .expect("the close-out row");
+        assert_eq!(close_out["reason"], "close_out");
+        assert_eq!(close_out["text"], "finished: close it out");
         insta::assert_snapshot!("waiting_online", pretty(&answer));
     }
 
@@ -1627,7 +1651,7 @@ mod tests {
         for reason in EVERY_REASON {
             assert_eq!(
                 serde_json::to_value(ReasonDoc::from(reason)).expect("serialises"),
-                serde_json::Value::String(reason.label().replace(' ', "_")),
+                serde_json::Value::String(reason.label().replace([' ', '-'], "_")),
                 "{reason:?}"
             );
             assert_eq!(ReasonDoc::from(reason).label(), reason.label());

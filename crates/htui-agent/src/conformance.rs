@@ -740,6 +740,12 @@ impl<S: WriteStore> ReadStore for UsageSpy<'_, S> {
     async fn item_requirements(&self, item: ItemId) -> StoreResult<Vec<ItemCitation>> {
         self.inner.item_requirements(item).await
     }
+    async fn close_out_checklist(
+        &self,
+        item: ItemId,
+    ) -> StoreResult<htui_core::model::CloseOutChecklist> {
+        self.inner.close_out_checklist(item).await
+    }
     async fn requirement_coverage(
         &self,
         requirement: RequirementId,
@@ -1649,6 +1655,17 @@ impl<S: WriteStore> WriteStore for UsageSpy<'_, S> {
     ) -> StoreResult<Document> {
         self.inner
             .close_out(item, resolution, names, summary, commits)
+            .await
+    }
+    async fn close_out_accepted(
+        &self,
+        item: ItemId,
+        accept: &htui_core::model::CloseOutAccept,
+        summary: NewDocument,
+        commits: &[RunStepCommit],
+    ) -> StoreResult<Document> {
+        self.inner
+            .close_out_accepted(item, accept, summary, commits)
             .await
     }
     async fn add_note(&self, note: NewNote) -> StoreResult<Note> {

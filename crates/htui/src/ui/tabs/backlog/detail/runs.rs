@@ -10,9 +10,10 @@
 //! `candidate 1`, `judge`; MOD-115 M4 E10), the gate, the prompt figure and the agent/model.
 //! Statuses, kinds, modes and gate outcomes read through `kit::label`.
 //!
-//! The close-out's two stages and the cancel question are kit questions over the pane's content
-//! (`kit::modal::Ask`, MOD-115 M4 C7), their keys on the modal's border; the rejection note and
-//! the follow-up stay field rows under the list.
+//! The close-out's naming and typed stages and the cancel question are kit questions over the
+//! pane's content (`kit::modal::Ask`, MOD-115 M4 C7), their keys on the modal's border; the
+//! close-out's checklist is a kit modal drawn as the run-on picker is (`checklist.rs`, MOD-135
+//! M2 D4); the rejection note and the follow-up stay field rows under the list.
 //!
 //! The pane is also where a run is driven (MOD-4 plan D166-D168). Each action key reads its
 //! verdict from the `RunActions` answer, which the worker computes with the engine's own guards
@@ -31,7 +32,7 @@
 //! | `T` | run | a retry of the run's cleanup |
 //! | `u` / `R` | item | `Unblock` / `StartRun` |
 //! | `O` | item | `StartRun` on a box picked from a list (MOD-43 M1, `run_on.rs`) |
-//! | `C` | item | close-out: the counts, a picked resolution, a `y`, the key typed back (D167) |
+//! | `C` | item | close-out: the checklist (resolution, re-confirms), a `y`, the key typed back (D167, MOD-135 M2) |
 //! | `1`-`9` | step with a pending request | `AnswerPermission` with that option (MOD-42 D14) |
 //! | `i` | running engine step | a typed follow-up (`FollowUp`, MOD-70 D14) |
 //! | `v` | pane | the list or the flow view of the cursor's run (MOD-28 D1, D8) |
@@ -68,10 +69,17 @@
 //! cursor there, a drag on empty canvas pans, and the wheel zooms at the pointer. Every other view
 //! and every modal leaves the terminal's own text selection alone.
 //!
-//! At the close-out's counts `←`/`→` (and `h`/`l`) pick the resolution among the legal ones for
-//! the item's status and whether its latest graph run finished (`Resolution::closes_from`,
-//! MOD-144), starting on `Resolution::default_for` (MOD-39 plan P13).
+//! The close-out's checklist (MOD-135 M2 D4, `checklist.rs`) shows the counts, the resolution,
+//! the integration records, the suspect citations and the open children. On its resolution row
+//! `←`/`→` (and `h`/`l`) pick the resolution among `checklist.closable`, the ones the close-out
+//! law allows for the item's status, whether its latest graph run finished and whether that
+//! run's work landed (`Resolution::closes_from`, MOD-144, MOD-135), starting on the checklist's
+//! proposal (MOD-39 plan P13). `j`/`k` move to a suspect citation, where the same keys flip it
+//! between `leave` (every citation's start) and `re-confirm`; the typed key sends the
+//! re-confirmations with the close-out. A `close-out` waiting row opens the same checklist
+//! through [`DetailTab::close_out`] (D7).
 
+mod checklist;
 mod execution_graph;
 mod run_on;
 
@@ -102,6 +110,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Paragraph, Wrap};
 use serde_json::Value;
 
+use self::checklist::{CHECKLIST_HINT, Checklist};
 use self::execution_graph::{ExecutionGraph, by_step, drawable};
 use self::run_on::{Picker, RunOnStage, seen_ago};
 use crate::app::{Action, Ctx, Handled};
@@ -239,6 +248,13 @@ const CANCEL_TITLE: &str = "Cancel run";
 /// See [`CANCEL_TITLE`].
 const CANCEL_QUESTION: &str = "cancel this run?";
 
+/// MOD-135 R1b F2: why a close-out waiting row did not open the checklist over a typed note or
+/// follow-up, which the pane keeps.
+const CLOSE_OUT_AFTER_TYPING: &str = "finish or drop the typed text, then close the item out";
+/// MOD-135 R1b F2: why it did not open while the run-on offer's unblock is on its way, whose
+/// answer starts the run.
+const CLOSE_OUT_AFTER_START: &str = "a run is starting on the chosen box; close the item out after";
+
 /// The cancel question's hint (MOD-67 M5): `y cancel it · n keep it` under the defaults.
 const CONFIRM_CANCEL_HINT: HintSpec = &[
     Hint::One(Act::ConfirmYes, "cancel it"),
@@ -248,10 +264,11 @@ const CONFIRM_CANCEL_HINT: HintSpec = &[
 /// What the close-out says while it counts.
 const COUNTING_HINT: HintSpec = &[Hint::Text("counting what the close-out writes\u{2026}")];
 
-/// The close-out warning's hint: the resolution's `choice.prev`/`next`, then its answers
-/// (`←/→ resolution · y next · n cancel` under the defaults; MOD-115 M2 RV1 H2: the keys in
-/// force). `next`, not `continue`: on the question's border at the pane's 43 columns the hint has
-/// 35 cells, and the typed stage is what `y` goes on to (MOD-115 M4 C7).
+/// The close-out checklist's hint with no suspect citation: the resolution's
+/// `choice.prev`/`next`, then its answers (`←/→ resolution · y next · n cancel` under the
+/// defaults; MOD-115 M2 RV1 H2: the keys in force). `next`, not `continue`: on the modal's border
+/// at the pane's 43 columns the hint has 35 cells, and the typed stage is what `y` goes on to
+/// (MOD-115 M4 C7).
 const WARN_HINT: HintSpec = &[
     Hint::Glyphs(Act::ChoicePrev, Act::ChoiceNext, "resolution"),
     Hint::One(Act::ConfirmYes, "next"),
@@ -535,7 +552,7 @@ enum Mode {
         /// What the `collect` verdict asked at `b`, one question per repo.
         ask: CollectAsk,
     },
-    /// `C`: the two-stage close-out confirmation (MOD-4 plan D167).
+    /// `C`: the close-out's checklist, then its typed confirmation (MOD-4 plan D167, MOD-135 M2).
     CloseOut(CloseOutStage),
     /// The read-only body view of a step's output document (MOD-4 plan D173).
     Artifact {
@@ -558,22 +575,23 @@ enum Mode {
 enum CloseOutStage {
     /// `CloseOutPreview` is on its way.
     Counting,
-    /// The counts are shown; `←`/`→` pick the resolution in `Preview::resolution` (MOD-39 plan
-    /// P13) and `y` goes on to the naming stage when the resolution needs a link none stands
-    /// for, else to the typed stage, which sends it.
-    Warn(Preview),
+    /// The checklist is shown (MOD-135 M2 D4); `←`/`→` pick the resolution in
+    /// `Preview::resolution` (MOD-39 plan P13) or flip a citation, and `y` goes on to the naming
+    /// stage when the resolution needs a link none stands for, else to the typed stage, which
+    /// sends it.
+    Checklist(Box<Checklist>),
     /// MOD-150 M2 D8: `duplicate` with no live canonical, or `superseded` with no live
     /// supersessor: the key of the item it links to has to be typed first.
     Naming {
-        /// The counts, and the resolution that needs the link.
-        preview: Preview,
+        /// The checklist, and the resolution that needs the link.
+        checklist: Box<Checklist>,
         /// What was typed.
         field: TextField,
     },
     /// The item key has to be typed back.
     Typed {
-        /// The counts, and the key to match.
-        preview: Preview,
+        /// The checklist, and the key to match.
+        checklist: Box<Checklist>,
         /// The item named in the naming stage, which `CloseOut` sends; `None` when no naming
         /// stage was asked.
         names: Option<String>,
@@ -893,8 +911,8 @@ impl RunsTab {
         }
     }
 
-    /// The close-out's transitions on an `Orch` answer (D167): the counts move `Counting` to
-    /// `Warn`, and `ClosedOut` ends an in-flight close-out. MOD-43 M1 P12: the offer's
+    /// The close-out's transitions on an `Orch` answer (D167): the preview moves `Counting` to
+    /// `Checklist` (MOD-135 M2), and `ClosedOut` ends an in-flight close-out. MOD-43 M1 P12: the offer's
     /// `Unblocked` (`Reopen`) starts the run on the box it chose; any other case ends it.
     fn on_orch(&mut self, reply: &OrchReply, ctx: &Ctx<'_>) {
         match (reply, &self.mode) {
@@ -909,7 +927,8 @@ impl RunsTab {
                 }
             }
             (OrchReply::CloseOutPreview(preview), Mode::CloseOut(CloseOutStage::Counting)) => {
-                self.mode = Mode::CloseOut(CloseOutStage::Warn((**preview).clone()));
+                let checklist = Checklist::new((**preview).clone());
+                self.mode = Mode::CloseOut(CloseOutStage::Checklist(Box::new(checklist)));
             }
             (OrchReply::Done(outcome), Mode::CloseOut(CloseOutStage::InFlight))
                 if matches!(**outcome, CommandOutcome::ClosedOut { .. }) =>
@@ -933,7 +952,7 @@ impl RunsTab {
                 | CloseOutStage::InFlight,
             ) => views::CAPTURE,
             Mode::ConfirmCancel { .. } | Mode::ConfirmCollect { .. } => views::RUNS_CANCEL,
-            Mode::CloseOut(CloseOutStage::Warn(_)) => views::RUNS_CONFIRM,
+            Mode::CloseOut(CloseOutStage::Checklist(_)) => views::RUNS_CONFIRM,
             Mode::CloseOut(CloseOutStage::Counting) => views::RUNS_COUNTING,
             Mode::Artifact { .. } => views::RUNS_ARTIFACT,
             Mode::RunOn(_) => views::RUNS_PICK,
@@ -1358,15 +1377,11 @@ fn follow_up_key(
     }
 }
 
-/// ANA-11 §4.2 under MOD-144's law, through `Resolution::closes_from(status, finished)`:
-/// `Resolution::ALL` in declaration order, filtered by the preview's status and whether the item's
-/// latest graph run finished (MOD-39 plan P13). The store stays the authority.
+/// The resolutions the picker offers: the checklist's `closable` (MOD-135 M2 D4), ANA-11 §4.2
+/// under MOD-144's law and the landed-work law, in `Resolution::ALL` order (MOD-39 plan P13).
+/// The store stays the authority.
 fn resolutions(preview: &Preview) -> Vec<Resolution> {
-    Resolution::ALL
-        .iter()
-        .copied()
-        .filter(|resolution| resolution.closes_from(preview.status, preview.finished))
-        .collect()
+    preview.checklist.closable.clone()
 }
 
 /// The next (`forward`) or previous legal resolution after the preview's, wrapping; the first
@@ -1389,10 +1404,11 @@ fn cycle(preview: &Preview, forward: bool) -> Resolution {
 /// A key in [`Mode::CloseOut`], stage by stage (D167), through the stage's `stack`: the mode it
 /// leaves the pane in, and whether the key was used.
 ///
-/// Counting and warning leave on `confirm.no` (`n`/`Esc`), the warning goes on with
-/// `confirm.yes` (`y`); the warning's `choice.prev`/`next` (`←`/`→`, `h`/`l`) pick the
-/// resolution, and `choice.toggle` (Space) steps forward (MOD-39 plan P13, MOD-115 M2 D7); the
-/// naming stage (MOD-150 M2 D8) and the typed stage leave on `Esc` only, because `n` is a letter
+/// Counting and the checklist leave on `confirm.no` (`n`/`Esc`), the checklist goes on with
+/// `confirm.yes` (`y`); every other act of the checklist's is [`Checklist::on_act`]'s: the list
+/// keys move between its rows, and `choice.prev`/`next` (`←`/`→`, `h`/`l`) and `choice.toggle`
+/// (Space, a step forward) pick the resolution or flip a citation (MOD-39 plan P13, MOD-115 M2
+/// D7, MOD-135 M2 D4); the naming stage (MOD-150 M2 D8) and the typed stage leave on `Esc` only, because `n` is a letter
 /// there; in flight, every key waits for the answer. A key no stage used is `modal_rest`'s.
 fn close_out_key(
     item: ItemId,
@@ -1407,37 +1423,40 @@ fn close_out_key(
             Some(Act::ConfirmNo) => return (Mode::Browse, Handled::Consumed),
             _ => (CloseOutStage::Counting, modal_rest(stack, chord)),
         },
-        CloseOutStage::Warn(mut preview) => match ctx.keys().actions(stack, chord).first() {
-            // `choice.toggle` (Space) steps forward, as the `?` box's `Space toggle` says.
-            Some(&act @ (Act::ChoiceNext | Act::ChoicePrev | Act::ChoiceToggle)) => {
-                let forward = act != Act::ChoicePrev;
-                preview.resolution = cycle(&preview, forward);
-                (CloseOutStage::Warn(preview), Handled::Consumed)
-            }
-            Some(Act::ConfirmYes) if needs_a_name(&preview) => (
+        CloseOutStage::Checklist(mut checklist) => match ctx.keys().actions(stack, chord).first() {
+            Some(Act::ConfirmYes) if needs_a_name(&checklist.preview) => (
                 CloseOutStage::Naming {
-                    preview,
+                    checklist,
                     field: TextField::new(),
                 },
                 Handled::Consumed,
             ),
             Some(Act::ConfirmYes) => (
                 CloseOutStage::Typed {
-                    preview,
+                    checklist,
                     names: None,
                     field: TextField::new(),
                 },
                 Handled::Consumed,
             ),
             Some(Act::ConfirmNo) => return (Mode::Browse, Handled::Consumed),
-            _ => (CloseOutStage::Warn(preview), modal_rest(stack, chord)),
+            Some(&act) if checklist.on_act(act) => {
+                (CloseOutStage::Checklist(checklist), Handled::Consumed)
+            }
+            _ => (
+                CloseOutStage::Checklist(checklist),
+                modal_rest(stack, chord),
+            ),
         },
-        CloseOutStage::Naming { preview, mut field } => match field.on_key(key) {
+        CloseOutStage::Naming {
+            checklist,
+            mut field,
+        } => match field.on_key(key) {
             FieldOutcome::Submit => match field.text().map(str::trim).filter(|t| !t.is_empty()) {
                 Some(name) => (
                     CloseOutStage::Typed {
                         names: Some(name.to_owned()),
-                        preview,
+                        checklist,
                         field: TextField::new(),
                     },
                     Handled::Consumed,
@@ -1445,26 +1464,33 @@ fn close_out_key(
                 None => {
                     field.clear();
                     ctx.emit(Action::Error(NAME_NEEDED.to_owned()));
-                    (CloseOutStage::Naming { preview, field }, Handled::Consumed)
+                    (
+                        CloseOutStage::Naming { checklist, field },
+                        Handled::Consumed,
+                    )
                 }
             },
             FieldOutcome::Cancel => return (Mode::Browse, Handled::Consumed),
-            FieldOutcome::Consumed => (CloseOutStage::Naming { preview, field }, Handled::Consumed),
+            FieldOutcome::Consumed => (
+                CloseOutStage::Naming { checklist, field },
+                Handled::Consumed,
+            ),
             FieldOutcome::Pass => (
-                CloseOutStage::Naming { preview, field },
+                CloseOutStage::Naming { checklist, field },
                 modal_rest(stack, chord),
             ),
         },
         CloseOutStage::Typed {
-            preview,
+            checklist,
             names,
             mut field,
         } => match field.on_key(key) {
-            FieldOutcome::Submit if field.text() == Some(preview.key.as_str()) => {
+            FieldOutcome::Submit if field.text() == Some(checklist.preview.key.as_str()) => {
                 ctx.request(command(Command::CloseOut {
                     item,
-                    resolution: preview.resolution,
+                    resolution: checklist.preview.resolution,
                     names,
+                    reconfirm: checklist.reconfirm(),
                 }));
                 (CloseOutStage::InFlight, Handled::Consumed)
             }
@@ -1473,7 +1499,7 @@ fn close_out_key(
                 ctx.emit(Action::Error(NOT_THE_KEY.to_owned()));
                 (
                     CloseOutStage::Typed {
-                        preview,
+                        checklist,
                         names,
                         field,
                     },
@@ -1483,7 +1509,7 @@ fn close_out_key(
             FieldOutcome::Cancel => return (Mode::Browse, Handled::Consumed),
             FieldOutcome::Consumed => (
                 CloseOutStage::Typed {
-                    preview,
+                    checklist,
                     names,
                     field,
                 },
@@ -1491,7 +1517,7 @@ fn close_out_key(
             ),
             FieldOutcome::Pass => (
                 CloseOutStage::Typed {
-                    preview,
+                    checklist,
                     names,
                     field,
                 },
@@ -1547,8 +1573,10 @@ fn needs_a_name(preview: &Preview) -> bool {
 /// The close-out's summary (D167, MOD-115 M4 E10): the item, the resolution's word, the runs and
 /// commit rows counted with [`plural`], and the summary version it writes. A `duplicate` or
 /// `superseded` close-out then names its link (MOD-150 M2 D8): the live one, else `names`, the
-/// item typed at the naming stage; any other resolution names none.
-fn close_out_summary(preview: &Preview, names: Option<&str>) -> String {
+/// item typed at the naming stage; any other resolution names none. MOD-135 M2 D5: `reconfirms`
+/// citations set to re-confirm add ` · re-confirms <n citation(s)>`; none adds nothing, so a
+/// close-out without re-confirmations reads as before.
+fn close_out_summary(preview: &Preview, names: Option<&str>, reconfirms: usize) -> String {
     let link = match preview.resolution {
         Resolution::Duplicate => preview
             .duplicate_of
@@ -1562,8 +1590,16 @@ fn close_out_summary(preview: &Preview, names: Option<&str>) -> String {
         Resolution::Superseded => names.map(|key| format!(" \u{b7} superseded by {key}")),
         _ => None,
     };
+    let reconfirms = if reconfirms > 0 {
+        format!(
+            " \u{b7} re-confirms {}",
+            plural(reconfirms, "citation", "citations")
+        )
+    } else {
+        String::new()
+    };
     format!(
-        "close {} as {} \u{b7} {} \u{b7} {} \u{b7} summary v{}{}",
+        "close {} as {} \u{b7} {} \u{b7} {} \u{b7} summary v{}{}{reconfirms}",
         preview.key,
         label::resolution(preview.resolution),
         plural(preview.runs, "run", "runs"),
@@ -2387,6 +2423,36 @@ impl DetailTab for RunsTab {
         self.pending_focus = None; // MOD-69 plan D8
     }
 
+    /// MOD-135 M2 D7: a `close-out` waiting row opens the close-out as `C` does, minus the
+    /// `RunActions` verdict, which may not have loaded yet: the engine's preview guard answers,
+    /// and a refusal puts its sentence on the status line.
+    ///
+    /// MOD-135 R1b F2: over an item already selected the pane may be in another mode. One that
+    /// sends nothing on leaving (the artifact view, the run-on picker while it loads or picks,
+    /// the cancel and collect questions) is left, as a fresh reveal leaves it. One that holds
+    /// typed text, or the run-on offer's unblock whose answer starts the run, is kept, and the
+    /// status line says why. A close-out already up, at any stage, is what was asked for.
+    fn close_out(&mut self, ctx: &Ctx<'_>) {
+        let Some(item) = self.item else {
+            return;
+        };
+        let kept = match &self.mode {
+            Mode::CloseOut(_) => return,
+            Mode::RejectNote { .. } | Mode::FollowUp { .. } => CLOSE_OUT_AFTER_TYPING,
+            Mode::RunOn(RunOnStage::Unblocking { .. }) => CLOSE_OUT_AFTER_START,
+            Mode::Browse
+            | Mode::Artifact { .. }
+            | Mode::ConfirmCancel { .. }
+            | Mode::ConfirmCollect { .. }
+            | Mode::RunOn(RunOnStage::Loading { .. } | RunOnStage::Picking(_)) => {
+                ctx.request(StoreRequest::Orch(OrchRequest::CloseOutPreview { item }));
+                self.mode = Mode::CloseOut(CloseOutStage::Counting);
+                return;
+            }
+        };
+        ctx.emit(Action::Error(kept.to_owned()));
+    }
+
     fn focus(&mut self, run: Option<RunId>, step: Option<StepId>, ctx: &Ctx<'_>) {
         self.pending_focus = Some((run, step));
         // The item was already selected (`go` short-circuited): the rows are loaded, and a target
@@ -2756,8 +2822,14 @@ impl DetailTab for RunsTab {
     /// selected, nor while a question is up, whose modal carries its keys (MOD-115 M4 C7).
     fn key_hint(&self, keys: &Keys, theme: &Theme) -> Option<Line<'static>> {
         self.item?;
-        // MOD-43 M1 P11: the run-on picker's keys are on its border, as a question's are.
-        if self.question(keys).is_some() || matches!(self.mode, Mode::RunOn(_)) {
+        // MOD-43 M1 P11, MOD-135 M2 D4: the run-on picker's and the checklist's keys are on
+        // their border, as a question's are.
+        if self.question(keys).is_some()
+            || matches!(
+                self.mode,
+                Mode::RunOn(_) | Mode::CloseOut(CloseOutStage::Checklist(_))
+            )
+        {
             return None;
         }
         let hint = keys.hint(self.stack(), self.hint_spec());
@@ -2801,6 +2873,11 @@ impl DetailTab for RunsTab {
         if let Mode::RunOn(stage) = &self.mode {
             let hint = ctx.keys().hint(self.stack(), self.hint_spec());
             let content = stage.render(frame, area, &hint, ctx);
+            clear_beside(frame, area, content);
+        }
+        if let Mode::CloseOut(CloseOutStage::Checklist(checklist)) = &self.mode {
+            let hint = ctx.keys().hint(self.stack(), self.hint_spec());
+            let content = checklist.render(frame, area, &hint, ctx);
             clear_beside(frame, area, content);
         }
     }
@@ -3039,35 +3116,31 @@ impl RunsTab {
         }
     }
 
-    /// What the pane asks in a kit modal (MOD-115 M4 C7): the close-out's warning and typed
-    /// stages, and the cancel question; `None` in every other mode. Its keys go on the modal's
+    /// What the pane asks in a kit modal (MOD-115 M4 C7): the close-out's naming and typed
+    /// stages, and the cancel question (the checklist is drawn as the run-on picker is, MOD-135
+    /// M2 D4); `None` in every other mode. Its keys go on the modal's
     /// border, through `keys` and the mode's stack, so the pane draws none while it is up.
     fn question(&self, keys: &Keys) -> Option<Question<'_>> {
         let (title, lines, input) = match &self.mode {
             Mode::ConfirmCancel { .. } => (CANCEL_TITLE, vec![CANCEL_QUESTION.to_owned()], None),
             Mode::ConfirmCollect { ask, .. } => (COLLECT_QUESTION_TITLE, collect_lines(ask), None),
-            Mode::CloseOut(CloseOutStage::Warn(preview)) => (
-                CLOSE_OUT_TITLE,
-                vec![close_out_summary(preview, None)],
-                None,
-            ),
-            Mode::CloseOut(CloseOutStage::Naming { preview, field }) => (
+            Mode::CloseOut(CloseOutStage::Naming { checklist, field }) => (
                 CLOSE_OUT_TITLE,
                 vec![
-                    close_out_summary(preview, None),
-                    naming_question(preview.resolution).to_owned(),
+                    close_out_summary(&checklist.preview, None, checklist.accepted()),
+                    naming_question(checklist.preview.resolution).to_owned(),
                 ],
                 Some(field),
             ),
             Mode::CloseOut(CloseOutStage::Typed {
-                preview,
+                checklist,
                 names,
                 field,
             }) => (
                 CLOSE_OUT_TITLE,
                 vec![
-                    close_out_summary(preview, names.as_deref()),
-                    format!("type {} to close it:", preview.key),
+                    close_out_summary(&checklist.preview, names.as_deref(), checklist.accepted()),
+                    format!("type {} to close it:", checklist.preview.key),
                 ],
                 Some(field),
             ),
@@ -3097,7 +3170,10 @@ impl RunsTab {
             Mode::ConfirmCancel { .. } => CONFIRM_CANCEL_HINT,
             Mode::ConfirmCollect { .. } => CONFIRM_COLLECT_HINT,
             Mode::CloseOut(CloseOutStage::Counting) => COUNTING_HINT,
-            Mode::CloseOut(CloseOutStage::Warn(_)) => WARN_HINT,
+            Mode::CloseOut(CloseOutStage::Checklist(checklist)) if checklist.has_rows() => {
+                CHECKLIST_HINT
+            }
+            Mode::CloseOut(CloseOutStage::Checklist(_)) => WARN_HINT,
             Mode::CloseOut(CloseOutStage::Naming { .. }) => NAMING_HINT,
             Mode::CloseOut(CloseOutStage::Typed { .. }) => TYPED_HINT,
             Mode::CloseOut(CloseOutStage::InFlight) => IN_FLIGHT_HINT,
@@ -5206,7 +5282,8 @@ mod tests {
 
     /// The footer the pane draws under its list, then its keys (the pane's hints since MOD-67 M6
     /// T2), as text: what the pane's last rows read before M6. A question (MOD-115 M4 C7) reads
-    /// as its lines, its prompt and what is typed, then the keys on its modal's border.
+    /// as its lines, its prompt and what is typed, then the keys on its modal's border; the
+    /// close-out checklist (MOD-135 M2 D4) as its lines, then the keys on its border.
     fn footer(pane: &RunsTab) -> Vec<String> {
         let theme = Theme::default();
         let mut rows: Vec<String> = pane
@@ -5214,6 +5291,11 @@ mod tests {
             .iter()
             .map(|line| text(line).trim_end().to_owned())
             .collect();
+        if let Mode::CloseOut(CloseOutStage::Checklist(checklist)) = &pane.mode {
+            rows.extend(checklist.lines(&theme).iter().map(|(line, _)| text(line)));
+            rows.push(Keys::compiled().hint(pane.stack(), pane.hint_spec()));
+            return rows;
+        }
         match pane.question(Keys::compiled()) {
             Some(question) => {
                 rows.extend(question.lines.iter().cloned());
@@ -5330,20 +5412,21 @@ mod tests {
     }
 
     /// The first confirmation's figures for `FEAT-1`, an `open` item whose latest graph run
-    /// finished `done`.
+    /// finished `done`, with no record, citation or child: its checklist proposes `done`.
     fn preview() -> Preview {
-        Preview {
-            key: "FEAT-1".to_owned(),
-            title: "TUI scaffold".to_owned(),
-            status: Status::Open,
-            finished: true,
-            resolution: Resolution::Done,
-            runs: 1,
-            rows: 3,
-            version: 2,
-            duplicate_of: None,
-            superseded_by: Vec::new(),
-        }
+        preview_at(Status::Open, true)
+    }
+
+    /// [`preview`] for an item at `status` whose latest graph run did (`finished`) or did not
+    /// finish: the checklist's law decides its proposal and what closes it (MOD-135 M2 D1).
+    fn preview_at(status: Status, finished: bool) -> Preview {
+        checklist::tests::preview_of(checklist::tests::checklist_of(
+            status,
+            finished,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        ))
     }
 
     /// `C` on an allowed pane, then [`preview`]'s answer: the pane at the warning.
@@ -5386,6 +5469,8 @@ mod tests {
             footer(&pane),
             [
                 "close FEAT-1 as done · 1 run · 3 commit rows · summary v2",
+                "resolution: done (proposed)",
+                "integration: nothing to land",
                 "←/→ resolution · y next · n cancel"
             ]
         );
@@ -5433,12 +5518,8 @@ mod tests {
     #[tokio::test]
     async fn the_close_out_warn_names_the_resolution() {
         let shell = Shell::new();
-        let unfinished = Preview {
-            status: Status::Open,
-            finished: false,
-            resolution: Resolution::Withdrawn,
-            ..preview()
-        };
+        let unfinished = preview_at(Status::Open, false);
+        assert_eq!(unfinished.resolution, Resolution::Withdrawn);
         let mut pane = warned_with(&shell, unfinished).await;
         assert_eq!(
             footer(&pane)[0],
@@ -5455,15 +5536,16 @@ mod tests {
                 item: ids::HTUI_FEAT_1,
                 resolution: Resolution::Withdrawn,
                 names: None,
+                reconfirm: Vec::new(),
             }]
         );
     }
 
-    /// The resolution the warning stage has picked.
+    /// The resolution the checklist has picked.
     fn picked(pane: &RunsTab) -> Resolution {
         match &pane.mode {
-            Mode::CloseOut(CloseOutStage::Warn(preview)) => preview.resolution,
-            other => panic!("not at the warning: {other:?}"),
+            Mode::CloseOut(CloseOutStage::Checklist(checklist)) => checklist.preview.resolution,
+            other => panic!("not at the checklist: {other:?}"),
         }
     }
 
@@ -5523,12 +5605,8 @@ mod tests {
     #[tokio::test]
     async fn a_blocked_preview_offers_the_four_non_success_resolutions() {
         let shell = Shell::new();
-        let blocked = Preview {
-            status: Status::Blocked,
-            finished: false,
-            resolution: Resolution::Withdrawn,
-            ..preview()
-        };
+        let blocked = preview_at(Status::Blocked, false);
+        assert_eq!(blocked.resolution, Resolution::Withdrawn);
         let mut pane = warned_with(&shell, blocked.clone()).await;
         assert_eq!(
             walk(&mut pane, &shell, KeyCode::Char('l'), 4),
@@ -5555,17 +5633,13 @@ mod tests {
     /// starts on `withdrawn`.
     #[tokio::test]
     async fn a_blocked_finished_preview_offers_the_four_non_done() {
-        let blocked = Preview {
-            status: Status::Blocked,
-            finished: true,
-            resolution: Resolution::default_for(Status::Blocked, Some("")),
-            ..preview()
-        };
+        let blocked = preview_at(Status::Blocked, true);
+        assert_eq!(
+            blocked.resolution,
+            Resolution::default_for(Status::Blocked, Some(""))
+        );
         assert_eq!(blocked.resolution, Resolution::Withdrawn);
-        let unfinished = Preview {
-            finished: false,
-            ..blocked.clone()
-        };
+        let unfinished = preview_at(Status::Blocked, false);
         assert_eq!(resolutions(&blocked), resolutions(&unfinished));
         assert!(
             !resolutions(&blocked).contains(&Resolution::Done)
@@ -5602,20 +5676,10 @@ mod tests {
             Resolution::default_for(Status::Open, None),
             Resolution::Withdrawn
         );
-        let open = Preview {
-            status: Status::Open,
-            finished: false,
-            resolution: Resolution::Withdrawn,
-            ..preview()
-        };
-        let blocked = Preview {
-            status: Status::Blocked,
-            ..open.clone()
-        };
-        let closed = Preview {
-            status: Status::Closed,
-            ..open.clone()
-        };
+        let open = preview_at(Status::Open, false);
+        assert_eq!(open.resolution, Resolution::Withdrawn);
+        let blocked = preview_at(Status::Blocked, false);
+        let closed = preview_at(Status::Closed, false);
         assert_eq!(resolutions(&open), resolutions(&blocked));
         assert!(resolutions(&closed).is_empty());
         let done = Preview {
@@ -5658,6 +5722,7 @@ mod tests {
                 item: ids::HTUI_FEAT_1,
                 resolution: Resolution::Rejected,
                 names: None,
+                reconfirm: Vec::new(),
             }]
         );
     }
@@ -5708,6 +5773,7 @@ mod tests {
                 item: ids::HTUI_FEAT_1,
                 resolution: Resolution::Duplicate,
                 names: Some("FIX-17".to_owned()),
+                reconfirm: Vec::new(),
             }]
         );
     }
@@ -5742,6 +5808,7 @@ mod tests {
                 item: ids::HTUI_FEAT_1,
                 resolution: Resolution::Duplicate,
                 names: None,
+                reconfirm: Vec::new(),
             }]
         );
     }
@@ -5806,6 +5873,7 @@ mod tests {
                 item: ids::HTUI_FEAT_1,
                 resolution: Resolution::Superseded,
                 names: Some("agy:FIX-1".to_owned()),
+                reconfirm: Vec::new(),
             }]
         );
 
@@ -5839,6 +5907,7 @@ mod tests {
                 item: ids::HTUI_FEAT_1,
                 resolution: Resolution::Superseded,
                 names: None,
+                reconfirm: Vec::new(),
             }]
         );
     }
@@ -5861,7 +5930,7 @@ mod tests {
         let shell = Shell::new();
         let mut pane = warned(&shell).await;
         assert!(
-            footer(&pane)[1].contains("←/→ resolution"),
+            footer(&pane)[3].contains("←/→ resolution"),
             "{:?}",
             footer(&pane)
         );
@@ -5870,9 +5939,272 @@ mod tests {
             footer(&pane),
             [
                 "close FEAT-1 as rejected · 1 run · 3 commit rows · summary v2",
+                "resolution: rejected",
+                "integration: nothing to land",
                 "←/→ resolution · y next · n cancel"
             ]
         );
+    }
+
+    /// [`preview`] with one suspect citation: `R-ENT-1` addresses, stamped at v1, now at v2.
+    fn cited() -> Preview {
+        checklist::tests::preview_of(checklist::tests::checklist_of(
+            Status::Open,
+            true,
+            vec![checklist::tests::suspect(
+                "R-ENT-1",
+                htui_core::model::CitationKind::Addresses,
+                1,
+                2,
+            )],
+            Vec::new(),
+            Vec::new(),
+        ))
+    }
+
+    /// MOD-135 M2 D5: `j` to the citation, Space to re-confirm it, `y`, the key and `Enter`: the
+    /// close-out carries the re-confirmation at the version the checklist showed, and the typed
+    /// stage's summary counts it.
+    #[tokio::test]
+    async fn the_typed_key_sends_the_accepted_reconfirmations() {
+        let shell = Shell::new();
+        let preview = cited();
+        let requirement = preview.checklist.suspect[0].requirement.id;
+        let mut pane = warned_with(&shell, preview).await;
+        for code in [KeyCode::Char('j'), KeyCode::Char(' ')] {
+            assert_eq!(pane.on_key(key(code), &mut shell.ctx()), Handled::Consumed);
+        }
+        assert_eq!(
+            footer(&pane)[4],
+            "R-ENT-1 addresses v1\u{2192}v2: re-confirm",
+            "{:?}",
+            footer(&pane)
+        );
+        assert_eq!(
+            picked(&pane),
+            Resolution::Done,
+            "the citation row leaves the pick"
+        );
+        pane.on_key(key(KeyCode::Char('y')), &mut shell.ctx());
+        assert_eq!(
+            footer(&pane)[0],
+            "close FEAT-1 as done \u{b7} 1 run \u{b7} 3 commit rows \u{b7} summary v2 \u{b7} \
+             re-confirms 1 citation"
+        );
+        type_text(&mut pane, &shell, "FEAT-1");
+        pane.on_key(key(KeyCode::Enter), &mut shell.ctx());
+        let emitted = shell.emit.take();
+        assert_eq!(
+            emitted.iter().filter_map(sent_command).collect::<Vec<_>>(),
+            [&Command::CloseOut {
+                item: ids::HTUI_FEAT_1,
+                resolution: Resolution::Done,
+                names: None,
+                reconfirm: vec![htui_core::model::AcceptedReconfirm {
+                    requirement,
+                    kind: htui_core::model::CitationKind::Addresses,
+                    version: 2,
+                }],
+            }]
+        );
+
+        // Left on `leave`, the citation is not sent, and the summary reads as before.
+        let mut pane = warned_with(&shell, cited()).await;
+        pane.on_key(key(KeyCode::Char('y')), &mut shell.ctx());
+        assert_eq!(
+            footer(&pane)[0],
+            "close FEAT-1 as done \u{b7} 1 run \u{b7} 3 commit rows \u{b7} summary v2"
+        );
+        type_text(&mut pane, &shell, "FEAT-1");
+        pane.on_key(key(KeyCode::Enter), &mut shell.ctx());
+        assert!(
+            matches!(
+                shell.emit.take().iter().filter_map(sent_command).collect::<Vec<_>>().as_slice(),
+                [Command::CloseOut { reconfirm, .. }] if reconfirm.is_empty()
+            ),
+            "nothing is re-confirmed unless pressed (R-ID-6)"
+        );
+    }
+
+    /// MOD-135 M2 D7: the hook opens the close-out with no `RunActions` loaded: it asks for the
+    /// preview and counts, and the engine's guard is what answers.
+    #[tokio::test]
+    async fn the_close_out_hook_opens_the_checklist_without_a_verdict() {
+        let shell = Shell::new();
+        let mut pane = pane(&shell).await;
+        let _ = shell.emit.take();
+        assert!(pane.actions.is_none(), "no verdict has arrived");
+        pane.close_out(&shell.ctx());
+        let emitted = shell.emit.take();
+        assert!(
+            matches!(emitted.as_slice(),
+                [Action::Store(StoreRequest::Orch(OrchRequest::CloseOutPreview { item }))]
+                    if *item == ids::HTUI_FEAT_1),
+            "{emitted:?}"
+        );
+        assert_eq!(pane.stack(), views::RUNS_COUNTING);
+        pane.on_reply(
+            &StoreReply::Orch(OrchReply::CloseOutPreview(Box::new(cited()))),
+            &mut shell.ctx(),
+        );
+        assert_eq!(pane.stack(), views::RUNS_CONFIRM, "the checklist is up");
+
+        // A second ask while a close-out is up changes nothing.
+        let _ = shell.emit.take();
+        pane.close_out(&shell.ctx());
+        assert!(shell.emit.is_empty());
+        assert_eq!(pane.stack(), views::RUNS_CONFIRM);
+
+        // With no item there is nothing to close.
+        let mut empty = RunsTab::new();
+        empty.close_out(&shell.ctx());
+        assert!(shell.emit.is_empty() && !empty.captures_input());
+    }
+
+    /// MOD-135 R1b F2: the hook over an already-selected item leaves a transient mode (the
+    /// artifact view, the run-on picker while it loads or picks, the cancel and collect questions)
+    /// and opens the checklist, as a fresh reveal does.
+    #[tokio::test]
+    async fn the_close_out_hook_leaves_a_transient_mode_for_the_checklist() {
+        let shell = Shell::new();
+        let picker =
+            || Picker::new(None, None, &run_on_choices(&[])).expect("the fixture lists boxes");
+        let transient: Vec<(&str, Mode)> = vec![
+            (
+                "artifact",
+                Mode::Artifact {
+                    id: DocumentId::default(),
+                    doc: None,
+                    scroll: Scroll::default(),
+                    width: Cell::new(0),
+                },
+            ),
+            (
+                "run-on loading",
+                Mode::RunOn(RunOnStage::Loading { offer: None }),
+            ),
+            ("run-on picking", Mode::RunOn(RunOnStage::Picking(picker()))),
+            ("cancel question", Mode::ConfirmCancel { run: ids::RUN_1 }),
+            (
+                "collect question",
+                Mode::ConfirmCollect {
+                    run: ids::RUN_1,
+                    ask: CollectAsk::default(),
+                },
+            ),
+        ];
+        for (name, mode) in transient {
+            let mut pane = pane(&shell).await;
+            pane.mode = mode;
+            pane.close_out(&shell.ctx());
+            let emitted = shell.emit.take();
+            assert!(
+                matches!(emitted.as_slice(),
+                    [Action::Store(StoreRequest::Orch(OrchRequest::CloseOutPreview { item }))]
+                        if *item == ids::HTUI_FEAT_1),
+                "{name}: {emitted:?}"
+            );
+            assert_eq!(pane.stack(), views::RUNS_COUNTING, "{name}");
+            pane.on_reply(
+                &StoreReply::Orch(OrchReply::CloseOutPreview(Box::new(cited()))),
+                &mut shell.ctx(),
+            );
+            assert_eq!(
+                pane.stack(),
+                views::RUNS_CONFIRM,
+                "{name}: the checklist is up"
+            );
+        }
+    }
+
+    /// MOD-135 R1b F2: the hook keeps a mode that holds typed text or an action on its way, and
+    /// the status line says why the checklist did not open; nothing is asked for.
+    #[tokio::test]
+    async fn the_close_out_hook_keeps_typed_text_and_says_so() {
+        let shell = Shell::new();
+        let kept: Vec<(&str, Mode, &str)> = vec![
+            (
+                "rejection note",
+                Mode::RejectNote {
+                    run: ids::RUN_1,
+                    step: ids::STEP_PLAN,
+                    field: TextField::new(),
+                },
+                CLOSE_OUT_AFTER_TYPING,
+            ),
+            (
+                "follow-up",
+                Mode::FollowUp {
+                    step: ids::STEP_PLAN,
+                    field: TextField::new(),
+                },
+                CLOSE_OUT_AFTER_TYPING,
+            ),
+            (
+                "unblocking",
+                Mode::RunOn(RunOnStage::Unblocking {
+                    on: BoxId::default(),
+                    host: "ODD-BOX".to_owned(),
+                }),
+                CLOSE_OUT_AFTER_START,
+            ),
+        ];
+        for (name, mode, sentence) in kept {
+            let mut pane = pane(&shell).await;
+            pane.mode = mode;
+            let stack = pane.stack();
+            pane.close_out(&shell.ctx());
+            let emitted = shell.emit.take();
+            assert!(
+                matches!(emitted.as_slice(), [Action::Error(said)] if said == sentence),
+                "{name}: {emitted:?}"
+            );
+            assert_eq!(pane.stack(), stack, "{name}: the mode is kept");
+        }
+
+        // A close-out already up, at any stage, is the close-out: nothing to say or ask.
+        let closing: Vec<(&str, Mode)> = vec![
+            ("counting", Mode::CloseOut(CloseOutStage::Counting)),
+            (
+                "typed",
+                Mode::CloseOut(CloseOutStage::Typed {
+                    checklist: Box::new(Checklist::new(cited())),
+                    names: None,
+                    field: TextField::new(),
+                }),
+            ),
+            ("in flight", Mode::CloseOut(CloseOutStage::InFlight)),
+        ];
+        for (name, mode) in closing {
+            let mut pane = pane(&shell).await;
+            pane.mode = mode;
+            let stack = pane.stack();
+            pane.close_out(&shell.ctx());
+            assert!(shell.emit.take().is_empty(), "{name}");
+            assert_eq!(pane.stack(), stack, "{name}");
+        }
+    }
+
+    /// MOD-135 M2 D4: the checklist's border names the row keys only when there are rows to move
+    /// to, and the pane's own hint row is empty while it is up.
+    #[tokio::test]
+    async fn the_hint_lists_rows_only_with_citations() {
+        let shell = Shell::new();
+        let pane = warned(&shell).await;
+        assert_eq!(
+            Keys::compiled().hint(pane.stack(), pane.hint_spec()),
+            "\u{2190}/\u{2192} resolution \u{b7} y next \u{b7} n cancel"
+        );
+        assert!(pane.key_hint(Keys::compiled(), &shell.theme).is_none());
+        let pane = warned_with(&shell, cited()).await;
+        let hint = Keys::compiled().hint(pane.stack(), pane.hint_spec());
+        assert_eq!(hint, "j/k row \u{b7} \u{2190}/\u{2192} pick \u{b7} y next");
+        assert_eq!(cell_width(&hint), 27, "it fits the border at 43 columns");
+        assert!(pane.key_hint(Keys::compiled(), &shell.theme).is_none());
+        let rows = drawn_at(&pane, &shell, PANE_WIDTH, 20);
+        let (inside, border) = asked(&rows, "Close out");
+        assert!(border.contains(&hint), "{rows:#?}");
+        assert!(inside.contains("R-ENT-1 addresses"), "{rows:#?}");
     }
 
     /// D167: the typed stage wants the item's key exactly; a wrong key clears the field, `n` is a
@@ -5911,6 +6243,7 @@ mod tests {
                 item: ids::HTUI_FEAT_1,
                 resolution: Resolution::Done,
                 names: None,
+                reconfirm: Vec::new(),
             }]
         );
         for swallowed in [KeyCode::Esc, KeyCode::Char('y'), KeyCode::Enter] {
@@ -7728,8 +8061,8 @@ mod tests {
         assert!(
             matches!(
                 &pane.mode,
-                Mode::CloseOut(CloseOutStage::Typed { preview, .. })
-                    if preview.resolution == resolution
+                Mode::CloseOut(CloseOutStage::Typed { checklist, .. })
+                    if checklist.preview.resolution == resolution
             ),
             "Space nexts: {:?}",
             pane.mode
@@ -8999,7 +9332,7 @@ mod tests {
     #[test]
     fn the_close_out_summary_counts_in_words() {
         assert_eq!(
-            close_out_summary(&preview(), None),
+            close_out_summary(&preview(), None, 0),
             "close FEAT-1 as done \u{b7} 1 run \u{b7} 3 commit rows \u{b7} summary v2"
         );
         let other = Preview {
@@ -9009,7 +9342,7 @@ mod tests {
             ..preview()
         };
         assert_eq!(
-            close_out_summary(&other, None),
+            close_out_summary(&other, None, 0),
             "close FEAT-1 as duplicate \u{b7} 2 runs \u{b7} 1 commit row \u{b7} summary v2"
         );
         // MOD-150 M2 D8: the standing canonical wins over a typed name; other resolutions name
@@ -9019,12 +9352,12 @@ mod tests {
             ..other.clone()
         };
         assert_eq!(
-            close_out_summary(&standing, Some("FIX-17")),
+            close_out_summary(&standing, Some("FIX-17"), 0),
             "close FEAT-1 as duplicate \u{b7} 2 runs \u{b7} 1 commit row \u{b7} summary v2 \
              \u{b7} duplicate of agy:FIX-1"
         );
         assert_eq!(
-            close_out_summary(&other, Some("FIX-17")),
+            close_out_summary(&other, Some("FIX-17"), 0),
             "close FEAT-1 as duplicate \u{b7} 2 runs \u{b7} 1 commit row \u{b7} summary v2 \
              \u{b7} duplicate of FIX-17"
         );
@@ -9034,8 +9367,8 @@ mod tests {
             ..preview()
         };
         assert_eq!(
-            close_out_summary(&done, None),
-            close_out_summary(&preview(), None)
+            close_out_summary(&done, None, 0),
+            close_out_summary(&preview(), None, 0)
         );
     }
 

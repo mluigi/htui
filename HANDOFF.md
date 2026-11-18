@@ -495,9 +495,22 @@ items it follows are done.
   follow-ups come from `item_create` drafts.
   MOD-161 (from ANA-37) shows related items beside its follow-up drafts, a later consumer of the draft store.
   **MOD-112 built the draft store (2026-11-18, `docs/decisions/mod/mod-112.md`):** `item_draft` (migration
-  `0046`, on `hr/MOD-112`), `DraftStore` (propose, run drafts, pending, accept in one transaction with an `origin`
+  `0046`), `DraftStore` (propose, run drafts, pending, accept in one transaction with an `origin`
   link, reject), a nullable proposer step for follow-ups the core writes, and acceptance from the waiting-on-you
   list (`WaitingReason::Draft`, the prefilled new-item form). Reuse it for follow-up drafts; do not add a second store.
+  **Phases 1-2 landed (hr/MOD-135, 2026-11-18; PRD `.claude/prds/mod-135-close-out-checklist.prd.md`):** M1
+  (`b85cfb1f..3b1bdca6`, no migration): a `CloseOut` waiting row for an open item whose latest graph run is `done`,
+  with no live run and every record of that run `landed`, `pr_merged` or `pr_closed` (a `refused` one keeps MOD-133's
+  `Landing` row); `done`/`concluded` refused over unlanded work in Postgres, the mirror, MemStore and the engine
+  pre-check; `ReadStore::close_out_checklist` and `WriteStore::close_out_accepted` (close and accepted re-confirmations
+  in one transaction); auto mode pinned never to close. M2 (`0cd28fae..ff8f1a85`): the checklist overlay in the Runs
+  pane (closable-only resolution picker on the proposal, suspect citations re-confirm or leave, open-children flag,
+  typed-key confirmation), `Enter` on a `close-out` waiting row opens it, `WorkerStore::close_out` removed, `R-TUI-9`
+  and `R-ENT-15` take ANA-34 §10.1/§10.6. Review fixes `1dc60d99..4950340b` (requirement locks before the item
+  against an amend by the same item; a retry against a project delete; reveal from any Runs mode); three narrower
+  deadlock windows against a concurrent project delete stay as known lows (named at `close_out_accepted_once`).
+  **Remaining: M3**, follow-up drafts on MOD-112's `item_create` draft store (`hr/MOD-112` is merged now). MOD-154 and
+  MOD-136 can build on the M1-M2 seams.
 - [ ] **MOD-136 - Coordinator turns and the workspace scope** (from ANA-34, `docs/ANA-34.md` §7.1,
   §7.2, §7.7). `R-ORCH-14`, `R-TUI-6`, `R-MCP-2`, `R-ID-6`, `R-ENT-14`. A run kind `coordinator` and
   workspace-owned runs; a `ToolScope` and a `WaitingRow` variant without an item; coordinator MCP tools

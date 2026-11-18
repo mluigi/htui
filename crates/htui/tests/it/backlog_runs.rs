@@ -148,9 +148,10 @@ async fn the_flow_at_80_columns() {
     insta::assert_snapshot!("flow_80", frame);
 }
 
-/// C7 end to end: `C` on `ANA-1` (done, no live run) asks in a kit question drawn inside the
-/// detail pane, over the run list; its keys are on the question's border and the detail pane's
-/// own bottom border carries none while it is up. `n` answers and the hints come back.
+/// C7 end to end: `C` on `ANA-1` (done, no live run) shows its checklist in a kit modal drawn
+/// inside the detail pane, over the run list; its keys are on the modal's border (the row keys
+/// too: `ANA-1` has a suspect citation, MOD-135 M2 D4) and the detail pane's own bottom border
+/// carries none while it is up. `n` answers and the hints come back.
 #[tokio::test]
 async fn the_close_out_asks_inside_the_detail_pane() {
     let mut harness = driving().await;
@@ -172,12 +173,12 @@ async fn the_close_out_asks_inside_the_detail_pane() {
         "inside the detail pane, right of the list:\n{frame}"
     );
     assert!(
-        frame.contains("\u{2570} \u{2190}/\u{2192} resolution \u{b7} y next \u{b7} n cancel "),
-        "the question's keys, whole, on its border:\n{frame}"
+        frame.contains("\u{2570} j/k row \u{b7} \u{2190}/\u{2192} pick \u{b7} y next "),
+        "the checklist's keys, whole, on its border:\n{frame}"
     );
     let bottom = lines.last().expect("a frame has rows");
     assert!(
-        !bottom.contains("y next") && !bottom.contains("resolution"),
+        !bottom.contains("y next") && !bottom.contains("pick"),
         "the pane draws no hint under the question:\n{frame}"
     );
     assert!(

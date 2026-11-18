@@ -7,9 +7,9 @@
 
 use chrono::{DateTime, Utc};
 use htui_core::model::{
-    DocumentHead, DocumentId, IntegrateMode, Integration, IntegrationState, Item, ItemId,
-    LinkGraph, LinkKind, NewDocument, Repo, RepoId, Resolution, RunId, RunStepCommit, RunSummary,
-    Status, StepId, UserId, run_branch_name,
+    CloseOutChecklist, DocumentHead, DocumentId, IntegrateMode, Integration, IntegrationState,
+    Item, ItemId, LinkGraph, LinkKind, NewDocument, Repo, RepoId, Resolution, RunId, RunStepCommit,
+    RunSummary, Status, StepId, UserId, run_branch_name,
 };
 
 use crate::infer::redact_remote;
@@ -19,7 +19,7 @@ use crate::land::short_hash;
 const KIND: &str = "summary";
 
 /// What the first confirmation shows (plan D167).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Preview {
     /// `item.key`: the text the second confirmation asks to be typed back.
     pub key: String,
@@ -28,10 +28,10 @@ pub struct Preview {
     /// `item.status` now: `open` or `blocked`.
     pub status: Status,
     /// Whether the item's latest graph run finished `done` (MOD-144): the second input of
-    /// `Resolution::closes_from`.
+    /// `Resolution::closes_from`; `checklist.finished`.
     pub finished: bool,
-    /// The resolution the confirmation starts on: `close_out_enabled`'s answer. The Runs pane
-    /// may send another that `closes_from(status, finished)` (MOD-39 plan P13).
+    /// The resolution the confirmation starts on: `checklist.proposed`, landed-aware (MOD-135 M2
+    /// D1). The Runs pane may send another of `checklist.closable` (MOD-39 plan P13).
     pub resolution: Resolution,
     /// Runs of the item the summary lists.
     pub runs: usize,
@@ -45,19 +45,23 @@ pub struct Preview {
     /// MOD-150 M2 D7: the items with a live `supersedes` link to this one, labelled as
     /// [`Self::duplicate_of`] is, sorted.
     pub superseded_by: Vec<String>,
+    /// MOD-135 M2 D1: the item's close-out checklist
+    /// ([`ReadStore::close_out_checklist`](htui_core::store::ReadStore::close_out_checklist)),
+    /// read with the preview so the Runs pane's checklist and this confirmation are one reply.
+    pub checklist: CloseOutChecklist,
 }
 
 /// The first confirmation's figures, counted over exactly what [`summary`] would write.
 ///
 /// `version` reads only `heads` of this item whose kind is `summary`; `resolution` and `finished`
-/// are the caller's, carried through so the confirmation and the command name the same one.
+/// are `checklist.proposed` and `checklist.finished` (MOD-135 M2 D1), and the checklist rides
+/// along whole.
 /// `links` is the item's one-hop link graph: its live `duplicates` edge from the item and its
 /// live `supersedes` edges to it are the standing close-out links (MOD-150 M2 D7).
 #[must_use]
 pub fn preview(
     item: &Item,
-    resolution: Resolution,
-    finished: bool,
+    checklist: CloseOutChecklist,
     runs: &[RunSummary],
     commits: &[(StepId, Vec<RunStepCommit>)],
     heads: &[DocumentHead],
@@ -73,8 +77,8 @@ pub fn preview(
         key: item.key.clone(),
         title: item.title.clone(),
         status: item.status,
-        finished,
-        resolution,
+        finished: checklist.finished,
+        resolution: checklist.proposed,
         runs: runs.len(),
         rows: rows(runs, commits, &[]).len(),
         version,
@@ -93,6 +97,7 @@ pub fn preview(
             by.sort();
             by
         },
+        checklist,
     }
 }
 
@@ -219,21 +224,7 @@ fn integration_section(
         "\n## Integration\n\n| repo | run | mode | target | outcome |\n|---|---|---|---|---|\n",
     );
     for (_, repo, _, record) in rows {
-        let outcome = match (record.state, record.mode, record.landed_hash.as_deref()) {
-            (IntegrationState::Pending, IntegrateMode::PullRequest, Some(hash)) => format!(
-                "pushed `{}` at {}; pull request not opened (MOD-134)",
-                run_branch_name(item_key).unwrap_or_else(|_| format!("htui/item/{item_key}")),
-                short_hash(hash)
-            ),
-            (IntegrationState::Landed, ..) => format!(
-                "landed {}",
-                record.landed_hash.as_deref().map_or("?", short_hash)
-            ),
-            (IntegrationState::Refused, ..) => {
-                format!("refused: {}", record.refusal.as_deref().unwrap_or_default())
-            }
-            (other, ..) => other.as_str().to_owned(),
-        };
+        let outcome = integration_outcome(record, item_key);
         body.push_str(&format!(
             "| {} | {} | {} | {} | {} |\n",
             cell(&repo),
@@ -246,6 +237,29 @@ fn integration_section(
             )),
             cell(&outcome),
         ));
+    }
+}
+
+/// MOD-135 M2 D3: the one wording of an integration record's outcome, the summary's `outcome`
+/// cell and the checklist's: `landed <short hash>`, `refused: <reason>`, a `pull_request` record
+/// pushed but not opened as `` pushed `htui/item/<item_key>` at <short>; pull request not opened
+/// (MOD-134) ``, else the state's wire name (`pending`, `pr_open`, …).
+#[must_use]
+pub fn integration_outcome(record: &Integration, item_key: &str) -> String {
+    match (record.state, record.mode, record.landed_hash.as_deref()) {
+        (IntegrationState::Pending, IntegrateMode::PullRequest, Some(hash)) => format!(
+            "pushed `{}` at {}; pull request not opened (MOD-134)",
+            run_branch_name(item_key).unwrap_or_else(|_| format!("htui/item/{item_key}")),
+            short_hash(hash)
+        ),
+        (IntegrationState::Landed, ..) => format!(
+            "landed {}",
+            record.landed_hash.as_deref().map_or("?", short_hash)
+        ),
+        (IntegrationState::Refused, ..) => {
+            format!("refused: {}", record.refusal.as_deref().unwrap_or_default())
+        }
+        (other, ..) => other.as_str().to_owned(),
     }
 }
 
@@ -336,9 +350,10 @@ mod tests {
     use super::*;
     use chrono::TimeZone as _;
     use htui_core::model::{
-        BoxId, IntegrationState, ItemKindId, LinkEdge, LinkNode, ProjectId, RunKind, RunMode,
-        RunStatus, RunStepSummary, StepStatus,
+        BoxId, CloseOutChecklist, CloseOutFacts, CloseOutRecord, IntegrationState, ItemKindId,
+        LinkEdge, LinkNode, ProjectId, RunKind, RunMode, RunStatus, RunStepSummary, StepStatus,
     };
+    use serde_json::json;
     use uuid::Uuid;
 
     fn at(day: u32, hour: u32) -> DateTime<Utc> {
@@ -533,6 +548,90 @@ mod tests {
             created_at: at(2, 12),
             updated_at: at(2, 12),
         }
+    }
+
+    /// [`item`]'s close-out checklist: no run with `None`, else one graph run `run_id(9)` of a
+    /// `code` last phase at `status`, with one record per state in repo `n + 1`.
+    fn checklist(latest: Option<(RunStatus, &[IntegrationState])>) -> CloseOutChecklist {
+        let mut runs = Vec::new();
+        let mut records = Vec::new();
+        if let Some((status, states)) = latest {
+            let mut run = htui_core::fixtures::demo_data().runs.remove(0);
+            run.id = run_id(9);
+            run.item_id = Some(item().id);
+            run.project_id = project();
+            run.kind = RunKind::Graph;
+            run.status = status;
+            run.queued_at = at(2, 10);
+            run.graph_snapshot =
+                Some(json!({ "phases": [{ "position": 0, "output_kind": "code" }] }));
+            records = (1..)
+                .zip(states)
+                .map(|(n, &state)| CloseOutRecord {
+                    record: record(9, n, state),
+                    repo_name: format!("repo-{n}"),
+                    run_queued_at: run.queued_at,
+                })
+                .collect();
+            runs.push(run);
+        }
+        CloseOutChecklist::assemble(CloseOutFacts {
+            item: item(),
+            runs,
+            records,
+            citations: Vec::new(),
+            children: Vec::new(),
+        })
+    }
+
+    /// MOD-135 M2 D1: the preview starts on the checklist's landed-aware proposal: a done run
+    /// whose record is still `pending` proposes `withdrawn`, and neither success resolution is
+    /// closable.
+    #[test]
+    fn the_preview_starts_on_the_checklists_proposal() {
+        let checklist = checklist(Some((RunStatus::Done, &[IntegrationState::Pending])));
+        let shown = preview(&item(), checklist.clone(), &[], &[], &[], &unlinked());
+        assert_eq!(
+            (shown.resolution, shown.finished),
+            (Resolution::Withdrawn, true)
+        );
+        assert!(
+            !shown.checklist.closable.contains(&Resolution::Done)
+                && !shown.checklist.closable.contains(&Resolution::Concluded),
+            "{:?}",
+            shown.checklist.closable
+        );
+        assert_eq!(shown.checklist, checklist);
+    }
+
+    /// MOD-135 M2 D3: one wording of an integration outcome, the summary's and the checklist's.
+    #[test]
+    fn integration_outcome_words_each_state() {
+        let pushed = Integration {
+            mode: IntegrateMode::PullRequest,
+            landed_hash: Some("fedcba9876543210fedcba9876543210fedcba98".to_owned()),
+            ..record(1, 1, IntegrationState::Pending)
+        };
+        let outcomes: Vec<String> = [
+            record(1, 1, IntegrationState::Landed),
+            record(1, 1, IntegrationState::Refused),
+            record(1, 1, IntegrationState::Pending),
+            pushed,
+            record(1, 1, IntegrationState::PrOpen),
+        ]
+        .iter()
+        .map(|record| integration_outcome(record, "FEAT-1"))
+        .collect();
+        assert_eq!(
+            outcomes,
+            [
+                "landed 0123456",
+                "refused: non_fast_forward: main on the remote has moved",
+                "pending",
+                "pushed `htui/item/FEAT-1` at fedcba9; pull request not opened (MOD-134)",
+                "pr_open",
+            ]
+        );
     }
 
     /// MOD-133 D11: the integration section follows the run lines, one row per record, oldest
@@ -931,15 +1030,8 @@ mod tests {
         let repos = [repo(1, "htui"), repo(2, "docs")];
         let doc = write(&runs, &commits, &repos);
 
-        let first = preview(
-            &item(),
-            Resolution::Done,
-            true,
-            &runs,
-            &commits,
-            &[],
-            &unlinked(),
-        );
+        let done = checklist(Some((RunStatus::Done, &[])));
+        let first = preview(&item(), done.clone(), &runs, &commits, &[], &unlinked());
         assert_eq!(
             first,
             Preview {
@@ -953,6 +1045,7 @@ mod tests {
                 version: 1,
                 duplicate_of: None,
                 superseded_by: Vec::new(),
+                checklist: done.clone(),
             }
         );
         assert_eq!(first.rows, 2);
@@ -960,16 +1053,7 @@ mod tests {
         // Another kind's versions are not the summary's.
         let heads = [head(1, "summary"), head(2, "summary"), head(7, "plan")];
         assert_eq!(
-            preview(
-                &item(),
-                Resolution::Done,
-                true,
-                &runs,
-                &commits,
-                &heads,
-                &unlinked()
-            )
-            .version,
+            preview(&item(), done, &runs, &commits, &heads, &unlinked()).version,
             3
         );
     }
@@ -1039,7 +1123,7 @@ mod tests {
             ],
             documents: vec![],
         };
-        let shown = preview(&item(), Resolution::Duplicate, false, &[], &[], &[], &graph);
+        let shown = preview(&item(), checklist(None), &[], &[], &[], &graph);
         assert_eq!(
             (shown.duplicate_of.as_deref(), shown.superseded_by),
             (
@@ -1049,15 +1133,7 @@ mod tests {
             "the canonical outside the project is qualified; the supersessors sort"
         );
         assert_eq!(
-            preview(
-                &item(),
-                Resolution::Withdrawn,
-                false,
-                &[],
-                &[],
-                &[],
-                &unlinked()
-            ),
+            preview(&item(), checklist(None), &[], &[], &[], &unlinked()),
             Preview {
                 key: "FEAT-1".to_owned(),
                 title: "Close me".to_owned(),
@@ -1069,6 +1145,7 @@ mod tests {
                 version: 1,
                 duplicate_of: None,
                 superseded_by: Vec::new(),
+                checklist: checklist(None),
             },
             "no link stands"
         );

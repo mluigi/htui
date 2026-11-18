@@ -24,6 +24,7 @@
 use std::collections::BTreeMap;
 
 use chrono::{DateTime, TimeDelta, Utc};
+use htui_core::model::CloseOutChecklist;
 use htui_core::model::{
     AgentBox, AgentSummary, BatchClose, BatchId, BoundCommand, BoundEnvPreset, BoundMcp,
     BoundSkill, BoxId, BoxInfo, BoxProfile, BoxRow, CoverageRow, Document, DocumentHead,
@@ -1529,6 +1530,14 @@ impl ReadStore for Backend {
             Self::Memory(store) => store.waiting_candidates(scope).await,
             Self::Online { pg, .. } => pg.waiting_candidates(scope).await,
             Self::Offline { cache, .. } => cache.waiting_candidates(scope).await,
+        }
+    }
+
+    async fn close_out_checklist(&self, item: ItemId) -> Result<CloseOutChecklist> {
+        match self {
+            Self::Memory(store) => store.close_out_checklist(item).await,
+            Self::Online { pg, .. } => pg.close_out_checklist(item).await,
+            Self::Offline { cache, .. } => cache.close_out_checklist(item).await,
         }
     }
 }

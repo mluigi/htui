@@ -26,10 +26,10 @@ use std::path::PathBuf;
 
 use htui_agent::driver::AgentSessionRef;
 use htui_core::model::{
-    AgentId, BoxId, COLLECT_KEY, Claim, CollectConsent, DocumentId, GraphSnapshot, Item, ItemId,
-    ItemState, RepoId, Resolution, Run, RunFacts, RunId, RunMode, RunStatus, RunStep,
-    SnapshotPhase, Status, StepId, StepRole, StepStatus, WorkspaceId, latest_graph_run,
-    latest_live_graph_run,
+    AcceptedReconfirm, AgentId, BoxId, COLLECT_KEY, Claim, CollectConsent, DocumentId,
+    GraphSnapshot, Item, ItemId, ItemState, RepoId, Resolution, Run, RunFacts, RunId, RunMode,
+    RunStatus, RunStep, SnapshotPhase, Status, StepId, StepRole, StepStatus, WorkspaceId,
+    latest_graph_run, latest_live_graph_run,
 };
 use htui_core::prompt::AssembleError;
 use htui_core::store::StoreError;
@@ -137,9 +137,10 @@ pub enum Command {
         item: ItemId,
     },
     /// `R-TUI-9`'s close-out (plan D167): one `summary` document and the item `closed` as
-    /// `resolution` (MOD-38 PRD D2). The engine builds the summary; the caller names the item
-    /// and the resolution: the Runs pane's picker starts on the one [`close_out_enabled`]
-    /// answers and sends the one picked (MOD-39 plan P13).
+    /// `resolution` (MOD-38 PRD D2), with the re-confirmed citations re-stamped in the same
+    /// transaction (MOD-135 M2 D2). The engine builds the summary; the caller names the item, the
+    /// resolution and what it accepted on the checklist: the Runs pane's picker starts on the
+    /// checklist's proposal and sends the one picked (MOD-39 plan P13, MOD-135 M2 D1).
     CloseOut {
         /// The item to close.
         item: ItemId,
@@ -148,8 +149,12 @@ pub enum Command {
         /// MOD-150 M2 D7 (R-ENT-9): the key of the item a `duplicate` close-out duplicates or a
         /// `superseded` one is superseded by, as the person typed it; a qualified `slug:KEY` is
         /// accepted. The engine resolves it in the item's project and the store records the link
-        /// (`WorkerStore::close_out`'s `names`); `None` names no item.
+        /// (`WorkerStore::close_out_accepted`'s `accept.names`); `None` names no item.
         names: Option<String>,
+        /// The suspect citations the person re-confirmed on the checklist, each at the version
+        /// shown; written in the close-out's transaction (`WorkerStore::close_out_accepted`,
+        /// MOD-135 M2 D2).
+        reconfirm: Vec<AcceptedReconfirm>,
     },
     /// MOD-132 M2 P10: a person's collect of a driven run waiting at its `collect` stage. Every
     /// repo of the run still to collect is requested, with its consent out of `consents`, and the
@@ -1506,7 +1511,9 @@ pub fn unblock_enabled(
 /// finish, and [`Command::CloseOut`] sends the one picked; the store stays the authority on it.
 ///
 /// Answers that resolution and whether the latest graph run finished `done`, the `finished` that
-/// [`closeout::preview`](crate::closeout::preview) and `closes_from` read, computed once here.
+/// `closes_from` reads, computed once here. Since MOD-135 M2 D1 the preview starts on the
+/// checklist's landed-aware proposal instead ([`closeout::preview`](crate::closeout::preview));
+/// this resolution still greys the Runs pane's `C`.
 ///
 /// # Errors
 /// [`EngineError::RunStatus`] naming the first live run, then [`EngineError::NotClosable`] for a

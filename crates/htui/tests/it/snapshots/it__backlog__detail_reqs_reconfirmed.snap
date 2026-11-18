@@ -2,7 +2,7 @@
 source: crates/htui/tests/it/backlog.rs
 expression: frame
 ---
-Platform   ¹Backlog    2 working · 2 waiting · memory · DESKTOP-HTUI ·  F9  about   ?  keys · ⌫ back
+Platform   ¹Backlog    2 working · 4 waiting · memory · DESKTOP-HTUI ·  F9  about   ?  keys · ⌫ back
 ╭─ Backlog (11) ──────────────────────────────────────╮╭─ ANA-1 · Data model, box registry …‹ Reqs ╮
 │ ▾ Platform (0)                                      ││▌ R-ENT-1 addresses v2                     │
 │ ▾ htui (8)                                          ││▌ Every item has a stable key of the form …│

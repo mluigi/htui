@@ -2,21 +2,21 @@
 source: crates/htui/tests/it/backlog.rs
 expression: warn
 ---
-Platform   ¹Backlog            2 working · 2 waiting · memory · DESKTOP-HTUI ·  F9  about   F1  keys
+Platform   ¹Backlog            2 working · 4 waiting · memory · DESKTOP-HTUI ·  F9  about   F1  keys
 ╭─ Backlog (11) ──────────────────────────────────────╮╭─ ANA-1 · Data model, box registry…‹ Runs ›╮
 │ ▾ Platform (0)                                      ││kind   status      box          started    │
 │ ▾ htui (8)                                          ││mode                            finished   │
 │▌ ANA-1    ● done       Data model, box registry and…││graph  ● done      DESKTOP-HTUI 09-02 14:00│
 │  ANA-2    ○ open       Orchestrator step graphs and…││manual                          09-02 17:00│
 │  CLEAN-1  ✗ failed     Drop the legacy markdown exp…││▸ research        ● done            —  1h00│
-│  FEAT-1   ◐ running    TUI scaffold                 ││    candidate 1 approved✓  claude/opus     │
-│  FEAT-2   ⊘ blocked    Agent driver and chat tab    ││  research        ↷ superseded      —  2h00│
-│  FEAT-3   ◌ queued     Postgres store and cache     ││  ╭ Close out ──────────────────────────╮  │
-│  FIX-1    ✓ closed     Terminal left raw after panic││  │close ANA-1 as done · 1 run · 0      │  │
-│  TOOL-1   ⚠ needs you  CI matrix for the three OSes ││  │commit rows · summary v2             │  │
-│ ▾ agy (3)                                           ││  ╰ ←/→ resolution · y next · n cancel ─╯  │
-│  ANA-1    ● done       Prompt assembly survey       ││                                           │
-│  FEAT-1   ○ open       ACP transport upgrade        ││                                           │
+│  FEAT-1   ◐ running    TUI scaffold                 ││  ╭ Close out ──────────────────────────╮  │
+│  FEAT-2   ⊘ blocked    Agent driver and chat tab    ││  │ close ANA-1 as done · 1 run · 0     │  │
+│  FEAT-3   ◌ queued     Postgres store and cache     ││  │ commit rows · summary v2            │  │
+│  FIX-1    ✓ closed     Terminal left raw after panic││  │▌resolution: done (proposed)         │  │
+│  TOOL-1   ⚠ needs you  CI matrix for the three OSes ││  │ integration: nothing to land        │  │
+│ ▾ agy (3)                                           ││  │ suspect citations:                  │  │
+│  ANA-1    ● done       Prompt assembly survey       ││  │ R-ENT-1 addresses v1→v2: leave      │  │
+│  FEAT-1   ○ open       ACP transport upgrade        ││  ╰ j/k row · ←/→ pick · y next ────────╯  │
 │  FIX-1    ○ open       Session leak on cancel       ││                                           │
 │                                                     ││                                           │
 │                                                     ││                                           │

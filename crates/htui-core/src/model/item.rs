@@ -117,8 +117,10 @@ impl ItemState {
     }
 
     /// Finished: the latest graph run is `done`, landed or not (`done`, `landing`, `landing
-    /// refused`). Whether `done` also requires landed is the close-out law's, MOD-135's; both
-    /// stores' `close_out` read `latest == done`, so close-out does not move with the landing.
+    /// refused`). Whether `done` also requires landed is a separate rule (MOD-135 S4): every
+    /// store's `close_out` reads `latest == done` for [`Resolution::closes_from`], then refuses
+    /// `done` and `concluded` while a record of that run is not landed
+    /// ([`Resolution::needs_landed_work`]).
     #[must_use]
     pub const fn is_finished(self) -> bool {
         matches!(self, Self::Done | Self::Landing | Self::LandRefused)
@@ -208,6 +210,16 @@ impl Resolution {
             (Status::Open, Some(_)) => Self::Done,
             (Status::Open, None) | (Status::Blocked | Status::Closed, _) => Self::Withdrawn,
         }
+    }
+
+    /// MOD-135 S4 (PRD D2): whether this resolution closes an item only once the work of its
+    /// latest graph run has landed: `done` and `concluded`. Every store refuses either one while a
+    /// record of that run is not [`IntegrationState::is_landed`]
+    /// ([`close_out_landed_refusal`](crate::store::traits::close_out_landed_refusal)); a run with no
+    /// records (`local`) passes.
+    #[must_use]
+    pub const fn needs_landed_work(self) -> bool {
+        matches!(self, Self::Done | Self::Concluded)
     }
 }
 
@@ -737,6 +749,17 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// MOD-135 S4: `done` and `concluded` need landed work; the other four do not.
+    #[test]
+    fn needs_landed_work_is_done_and_concluded() {
+        let needing: Vec<Resolution> = Resolution::ALL
+            .iter()
+            .copied()
+            .filter(|resolution| resolution.needs_landed_work())
+            .collect();
+        assert_eq!(needing, [Resolution::Done, Resolution::Concluded]);
     }
 
     #[test]

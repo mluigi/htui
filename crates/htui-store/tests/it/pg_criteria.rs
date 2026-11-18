@@ -13133,6 +13133,478 @@ async fn cancelled_run_step(db: &common::TestDb, item: ItemId) -> StepId {
     step
 }
 
+/// Waits, polling from `pool`, until `n` backends of this database wait on a heavyweight lock
+/// (a row lock's transaction or tuple lock included).
+async fn lock_waiters_reach(pool: &PgPool, n: i64) {
+    for _ in 0..400 {
+        let waiting: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_stat_activity \
+              WHERE datname = current_database() AND wait_event_type = 'Lock'",
+        )
+        .fetch_one(pool)
+        .await
+        .expect("read pg_stat_activity");
+        if waiting >= n {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    panic!("{n} backends never came to wait on a lock");
+}
+
+/// One `amend_requirement` of `id` from `expected`, decided by `amender`.
+async fn race_amend(
+    store: &PgStore,
+    id: RequirementId,
+    expected: i32,
+    amender: ItemId,
+) -> htui_core::store::Result<htui_core::model::RequirementUpdate> {
+    store
+        .amend_requirement(
+            id,
+            expected,
+            htui_core::model::RequirementPatch {
+                body: Some(format!("amended from {expected}")),
+                rationale: None,
+                priority: None,
+                author_id: ids::USER,
+                box_id: None,
+                reason: "amended".to_owned(),
+            },
+            amender,
+        )
+        .await
+}
+
+/// MOD-135 M1 S8: a `close_out_accepted` re-confirming citation `C` at the version `v` the
+/// checklist showed races an `amend_requirement` of `C`'s requirement. The close-out reads the
+/// requirement `FOR SHARE` (before its item lock, R1a) and the amend takes it `FOR UPDATE`, so
+/// the two serialise and neither deadlocks (`40P01`): either the close-out commits first (the item
+/// closed, `C` stamped `v`, and suspect again once the amend lands at `v + 1`), or the amend does
+/// and the close-out answers `reconfirm_saw_another_version` with nothing written. Twenty-four
+/// rounds, each on a fresh item over a `done` graph run and a fresh requirement amended once (so
+/// `C` is suspect at `v = 2`). Rounds 0 and 1 fix the order: a third connection holds the
+/// requirement row `FOR UPDATE` while the first racer and then the second queue on it, and
+/// Postgres grants the row in queue order on release, so the close-out wins round 0 and the amend
+/// round 1. The other rounds release the pair together by a barrier, the amend up to 0.9 ms late.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_close_out_reconfirm_and_an_amend_serialise() {
+    close_out_amend_race(false).await;
+}
+
+/// MOD-135 R1a (review F1): [`a_close_out_reconfirm_and_an_amend_serialise`] with the racing amend
+/// decided by **the item being closed**. The amend locks the requirement `FOR UPDATE` and then its
+/// revision's and citation's foreign keys take `FOR KEY SHARE` on that item; a close-out that held
+/// the item `FOR UPDATE` while it waited on the requirement closed a cycle (`40P01`) whenever the
+/// amend reached the requirement first. The close-out now share-locks its requirements before the
+/// item, so the same two outcomes, in the same forced orders, hold here too.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_close_out_reconfirm_and_its_own_amend_serialise() {
+    close_out_amend_race(true).await;
+}
+
+/// The race of [`a_close_out_reconfirm_and_an_amend_serialise`]; with `own`, the racing amend is
+/// decided by the item the close-out closes rather than by a separate amender.
+async fn close_out_amend_race(own: bool) {
+    use htui_core::model::{
+        AcceptedReconfirm, CitationKind, CloseOutAccept, RequirementUpdate, Resolution,
+    };
+    use htui_core::store::StoreError;
+    use htui_core::store::traits::reconfirm_saw_another_version;
+
+    let Some(db) = common::demo_db().await else {
+        return;
+    };
+    let mut pools = Vec::new();
+    for _ in 0..2 {
+        pools.push(
+            PgStore::connect(&db.url, &db.identity)
+                .await
+                .expect("a racing pool")
+                .store,
+        );
+    }
+    let amender = db
+        .store
+        .mint_item(race_item(ids::KIND_HTUI_FEAT, "the amender"))
+        .await
+        .expect("mint the amender")
+        .id;
+    let mut wins = [0_u32; 2];
+
+    for round in 0_u64..24 {
+        let item = db
+            .store
+            .mint_item(race_item(ids::KIND_HTUI_FEAT, &format!("round {round}")))
+            .await
+            .expect("mint a race item")
+            .id;
+        let run = db
+            .store
+            .create_run(race_run(item))
+            .await
+            .expect("queue a graph run")
+            .id;
+        assert!(
+            db.store
+                .transition_run(run, RunStatus::Queued, RunStatus::Running, Utc::now())
+                .await
+                .expect("start the run"),
+            "round {round}: the run starts"
+        );
+        db.store
+            .finish_run(run, RunStatus::Done, None, Utc::now())
+            .await
+            .expect("finish the run, so `done` closes the item");
+        let cited = db
+            .store
+            .mint_requirement(
+                ids::AREA_ENT,
+                NewRequirement {
+                    id: RequirementId::new(),
+                    body: format!("round {round}"),
+                    rationale: String::new(),
+                    priority: Priority::Must,
+                    created_by: ids::USER,
+                    box_id: None,
+                    refines_id: None,
+                },
+            )
+            .await
+            .expect("mint the cited requirement");
+        db.store
+            .cite(item, cited.id, CitationKind::Addresses, None)
+            .await
+            .expect("cite it");
+        let seen = match race_amend(&db.store, cited.id, cited.version, amender)
+            .await
+            .expect("the first amend")
+        {
+            RequirementUpdate::Updated(head) => head.version,
+            other => panic!("round {round}: the first amend diverged: {other:?}"),
+        };
+        let accept = CloseOutAccept {
+            resolution: Resolution::Done,
+            names: None,
+            reconfirm: vec![AcceptedReconfirm {
+                requirement: cited.id,
+                kind: CitationKind::Addresses,
+                version: seen,
+            }],
+        };
+        let summary = race_summary(item, format!("round {round} summary"));
+
+        // Round 0: the close-out queues first; round 1: the amend does.
+        let forced = match round {
+            0 => Some(true),
+            1 => Some(false),
+            _ => None,
+        };
+        let holder = match forced {
+            Some(_) => {
+                let mut holder = db.pool.begin().await.expect("begin the lock holder");
+                sqlx::query("SELECT 1 FROM requirement WHERE id = $1 FOR UPDATE")
+                    .bind(cited.id.as_uuid())
+                    .execute(&mut *holder)
+                    .await
+                    .expect("hold the requirement row");
+                Some(holder)
+            }
+            None => None,
+        };
+        let start = std::sync::Arc::new(tokio::sync::Barrier::new(if forced.is_some() {
+            1
+        } else {
+            2
+        }));
+        let lag = if forced.is_some() {
+            std::time::Duration::ZERO
+        } else {
+            std::time::Duration::from_micros(round % 10 * 100)
+        };
+        let spawn_close = {
+            let (pool, start) = (pools[0].clone(), std::sync::Arc::clone(&start));
+            move || {
+                tokio::spawn(async move {
+                    start.wait().await;
+                    pool.close_out_accepted(item, &accept, summary, &[])
+                        .await
+                        .map(|_| ())
+                })
+            }
+        };
+        let decider = if own { item } else { amender };
+        let spawn_amend = {
+            let (pool, start) = (pools[1].clone(), std::sync::Arc::clone(&start));
+            move || {
+                tokio::spawn(async move {
+                    start.wait().await;
+                    // A spin, not `tokio::time::sleep`: the timer's millisecond grain overshoots.
+                    let until = std::time::Instant::now() + lag;
+                    while std::time::Instant::now() < until {
+                        std::hint::spin_loop();
+                    }
+                    race_amend(&pool, cited.id, seen, decider).await
+                })
+            }
+        };
+        let (close, amend) = match forced {
+            None => (spawn_close(), spawn_amend()),
+            Some(true) => {
+                let close = spawn_close();
+                lock_waiters_reach(&db.pool, 1).await;
+                let amend = spawn_amend();
+                lock_waiters_reach(&db.pool, 2).await;
+                (close, amend)
+            }
+            Some(false) => {
+                let amend = spawn_amend();
+                lock_waiters_reach(&db.pool, 1).await;
+                let close = spawn_close();
+                lock_waiters_reach(&db.pool, 2).await;
+                (close, amend)
+            }
+        };
+        if let Some(holder) = holder {
+            holder.commit().await.expect("release the requirement row");
+        }
+        let closed = close.await.expect("the close-out task completes");
+        let amended = amend.await.expect("the amend task completes");
+        match &amended {
+            Ok(RequirementUpdate::Updated(head)) => assert_eq!(
+                head.version,
+                seen + 1,
+                "round {round}: the amend lands at v + 1"
+            ),
+            other => panic!("round {round}: the amend must land, got {other:?}"),
+        }
+
+        let row = db
+            .store
+            .item(item)
+            .await
+            .expect("read the item")
+            .expect("the item exists");
+        let citation = db
+            .store
+            .item_requirements(item)
+            .await
+            .expect("read the citations")
+            .into_iter()
+            .find(|row| row.requirement.id == cited.id)
+            .expect("the citation is live");
+        let summaries: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM document WHERE item_id = $1 AND kind = 'summary'",
+        )
+        .bind(item.as_uuid())
+        .fetch_one(&db.pool)
+        .await
+        .expect("count the item's summaries");
+        let close_won = match &closed {
+            Ok(()) => {
+                assert_eq!(
+                    (row.status, row.resolution),
+                    (Status::Closed, Some(Resolution::Done)),
+                    "round {round}: the close-out closed the item"
+                );
+                assert_eq!(
+                    (citation.requirement_version, citation.suspect),
+                    (seen, true),
+                    "round {round}: stamped at v, and suspect again after the amend"
+                );
+                assert_eq!(summaries, 1, "round {round}: the summary is written");
+                wins[0] += 1;
+                true
+            }
+            Err(StoreError::Constraint(sentence)) => {
+                assert_eq!(
+                    *sentence,
+                    reconfirm_saw_another_version(
+                        &cited.key,
+                        CitationKind::Addresses,
+                        seen,
+                        seen + 1
+                    ),
+                    "round {round}: the close-out lost to the amend"
+                );
+                assert_eq!(
+                    (row.status, row.resolution),
+                    (Status::Open, None),
+                    "round {round}: a refused close-out leaves the item open"
+                );
+                assert_eq!(
+                    (citation.requirement_version, citation.suspect),
+                    (cited.version, true),
+                    "round {round}: and the stamp as it was"
+                );
+                assert_eq!(summaries, 0, "round {round}: and no summary");
+                wins[1] += 1;
+                false
+            }
+            Err(other) => panic!("round {round}: the close-out failed otherwise: {other:?}"),
+        };
+        if let Some(close_first) = forced {
+            assert_eq!(
+                close_won, close_first,
+                "round {round}: the racer that queued first on the row wins"
+            );
+        }
+    }
+    assert!(
+        wins.iter().all(|won| *won > 0),
+        "both orders were seen: {wins:?}"
+    );
+
+    for pool in pools {
+        pool.close().await;
+    }
+    db.drop_db().await;
+}
+
+/// MOD-135 R2a: a `close_out_accepted` carrying a re-confirm races a `delete_project` of the
+/// closing item's project. R1a's order holds the accepted requirement `FOR SHARE` before the item
+/// `FOR UPDATE`; the delete holds every item of the project `FOR NO KEY UPDATE`
+/// (`lock_activity_sources`) and then its cascade needs the requirement `FOR UPDATE`. That is a
+/// cycle, and Postgres aborts the close-out (it has waited longest) with `40P01`; the close-out
+/// now re-runs its transaction, so the delete takes everything and the close-out answers
+/// `NotFound` for the item, as it did before R1a.
+///
+/// The interleaving is forced: a third connection holds the project row `FOR KEY SHARE`, so the
+/// delete, past its counts and its item locks, waits at `DELETE FROM project`. The close-out is
+/// started next and comes to wait on the item row, its requirement already share-locked; then the
+/// holder lets go and the cascade reaches the requirement. Both waits are well inside one
+/// `deadlock_timeout`, so the close-out's check is the one that finds the cycle.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_close_out_reconfirm_and_a_project_delete_serialise() {
+    use htui_core::model::{
+        AcceptedReconfirm, CitationKind, CloseOutAccept, RequirementUpdate, Resolution,
+    };
+    use htui_core::store::StoreError;
+
+    let Some(db) = common::demo_db().await else {
+        return;
+    };
+    let racer = PgStore::connect(&db.url, &db.identity)
+        .await
+        .expect("a racing pool")
+        .store;
+    let deleter = PgStore::connect(&db.url, &db.identity)
+        .await
+        .expect("a deleting pool")
+        .store;
+    let amender = db
+        .store
+        .mint_item(race_item(ids::KIND_HTUI_FEAT, "the amender"))
+        .await
+        .expect("mint the amender")
+        .id;
+    let item = db
+        .store
+        .mint_item(race_item(ids::KIND_HTUI_FEAT, "the closing item"))
+        .await
+        .expect("mint the closing item")
+        .id;
+    let run = db
+        .store
+        .create_run(race_run(item))
+        .await
+        .expect("queue a graph run")
+        .id;
+    assert!(
+        db.store
+            .transition_run(run, RunStatus::Queued, RunStatus::Running, Utc::now())
+            .await
+            .expect("start the run"),
+        "the run starts"
+    );
+    db.store
+        .finish_run(run, RunStatus::Done, None, Utc::now())
+        .await
+        .expect("finish the run, so `done` closes the item");
+    let cited = db
+        .store
+        .mint_requirement(
+            ids::AREA_ENT,
+            NewRequirement {
+                id: RequirementId::new(),
+                body: "cited by the closing item".to_owned(),
+                rationale: String::new(),
+                priority: Priority::Must,
+                created_by: ids::USER,
+                box_id: None,
+                refines_id: None,
+            },
+        )
+        .await
+        .expect("mint the cited requirement");
+    db.store
+        .cite(item, cited.id, CitationKind::Addresses, None)
+        .await
+        .expect("cite it");
+    let seen = match race_amend(&db.store, cited.id, cited.version, amender)
+        .await
+        .expect("the amend that makes the citation suspect")
+    {
+        RequirementUpdate::Updated(head) => head.version,
+        other => panic!("the amend diverged: {other:?}"),
+    };
+    let accept = CloseOutAccept {
+        resolution: Resolution::Done,
+        names: None,
+        reconfirm: vec![AcceptedReconfirm {
+            requirement: cited.id,
+            kind: CitationKind::Addresses,
+            version: seen,
+        }],
+    };
+    let summary = race_summary(item, "closed under a project delete".to_owned());
+
+    let mut holder = db.pool.begin().await.expect("begin the lock holder");
+    sqlx::query("SELECT 1 FROM project WHERE id = $1 FOR KEY SHARE")
+        .bind(ids::PROJECT_HTUI.as_uuid())
+        .execute(&mut *holder)
+        .await
+        .expect("hold the project row");
+    let deleting = {
+        let deleter = deleter.clone();
+        tokio::spawn(async move { deleter.delete_project(ids::PROJECT_HTUI).await })
+    };
+    lock_waiters_reach(&db.pool, 1).await;
+    let closing = {
+        let racer = racer.clone();
+        tokio::spawn(async move {
+            racer
+                .close_out_accepted(item, &accept, summary, &[])
+                .await
+                .map(|_| ())
+        })
+    };
+    lock_waiters_reach(&db.pool, 2).await;
+    holder.rollback().await.expect("release the project row");
+
+    let deleted = deleting.await.expect("the delete task completes");
+    let closed = closing.await.expect("the close-out task completes");
+    assert!(deleted.is_ok(), "the delete takes the project: {deleted:?}");
+    match closed {
+        Err(StoreError::NotFound { entity, id }) => {
+            assert_eq!(
+                (entity, id),
+                ("item", item.to_string()),
+                "the close-out finds its item gone"
+            );
+        }
+        other => panic!("the close-out must answer NotFound for the item, got {other:?}"),
+    }
+    assert!(
+        db.store.item(item).await.expect("read the item").is_none(),
+        "the item went with its project"
+    );
+
+    racer.close().await;
+    deleter.close().await;
+    db.drop_db().await;
+}
+
 /// `item`'s close-out summary, by the fixture user.
 fn race_summary(item: ItemId, title: String) -> htui_core::model::NewDocument {
     htui_core::model::NewDocument {

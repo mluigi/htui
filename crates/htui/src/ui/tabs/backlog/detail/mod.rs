@@ -147,6 +147,10 @@ pub trait DetailTab {
     /// `on_item_change`'s reset.
     fn focus(&mut self, _run: Option<RunId>, _step: Option<StepId>, _ctx: &Ctx<'_>) {}
 
+    /// MOD-135 M2 D7: a `close-out` waiting row asks the pane to open its close-out; only
+    /// [`RunsTab`] answers. Called after the item change, as [`focus`](DetailTab::focus) is.
+    fn close_out(&mut self, _ctx: &Ctx<'_>) {}
+
     /// The stack of this sub-tab's current mode (MOD-67 M5 D4): what the Backlog tab resolves
     /// keys through and what the status line and `?` box show while it is the active pane. The
     /// default is Body's browse stack, [`views::BACKLOG_BODY`]: the pane's own verbs none, the
@@ -263,6 +267,14 @@ impl DetailRegistry {
     pub fn focus(&mut self, id: DetailId, run: Option<RunId>, step: Option<StepId>, ctx: &Ctx<'_>) {
         if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id() == id) {
             tab.focus(run, step, ctx);
+        }
+    }
+
+    /// Asks the sub-tab registered under `id` to open its close-out (MOD-135 M2 D7); nothing when
+    /// nothing is registered under it.
+    pub fn close_out(&mut self, id: DetailId, ctx: &Ctx<'_>) {
+        if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id() == id) {
+            tab.close_out(ctx);
         }
     }
 

@@ -2,7 +2,7 @@
 source: crates/htui/tests/it/waiting.rs
 expression: frame
 ---
-Platform   ¹Workspaces  ²Backlog  ³Skills  ⁴Requirements  ⁵Settings  ⁶Chat      4 waiting ·  ?  keys
+Platform   ¹Workspaces  ²Backlog  ³Skills  ⁴Requirements  ⁵Settings  ⁶Chat      6 waiting ·  ?  keys
 ╭─ Backlog (11) ──────────────────────────────────────╮╭─ ANA-1 · Data model, box registry … Body ›╮
 │ ▾ Platform (0)                                      ││Data model, box registry and sync topology │
 │ ▾ htui (8)                                          ││● done · no tags · priority 0 · version 1  │
@@ -13,14 +13,14 @@ Platform   ¹Workspaces  ²Backlog  ³Skills  ⁴Requirements  ⁵Settings  ⁶C
 │  FEAT-2   ⊘ blocked    Agent driver and chat tab    ││                                           │
 │  FEAT-3   ◌ queued     Postgres store and cache     ││Postgres holds the truth; every box keeps a│
 │  FIX-1    ✓ closed     Terminal left raw after panic││read-only cache it refreshes on connect.   │
-│  TOOL-1   ⚠ needs you  CI matrix for the three OSes ││Writes are compare-and-set on a version    │
-│ ▾ agy╭ Waiting on you ────────────────────────────────────────────────────────────────────╮inst  │
-│  ANA-│▌ htui:ANA-2   plan 1.1  gate        gate                                           │tly   │
+│  TOOL╭ Waiting on you ────────────────────────────────────────────────────────────────────╮on    │
+│ ▾ agy│▌ htui:ANA-1   —         close-out   finished: close it out                         │inst  │
+│  ANA-│  htui:ANA-2   plan 1.1  gate        gate                                           │tly   │
 │  FEAT│  htui:ANA-2   plan 1.1  permission  edit: src/lib.rs                               │      │
 │  FIX-│  htui:FEAT-2  —         unblock     blocked, no active run: u reopens it           │      │
 │      │  htui:TOOL-1  —         unblock     parked by an interrupted command: u resumes it │ct    │
-│      ╰ j/k move · Enter open · Esc close ─────────────────────────────────────────────────╯pless │
-│                                                     ││and lets the legacy importer align the     │
+│      │  agy:ANA-1    —         close-out   finished: close it out                         │pless │
+│      ╰ j/k move · Enter open · Esc close ─────────────────────────────────────────────────╯e     │
 │                                                     ││counter above the numbers it brings in.    │
 ╰─────────────────────────────────────────────────────╯╰───────────────────────────────────────────╯
 ╭─ Activity · ⚠ 2 needs you · all workspaces ──────────────────────────────────────────────────────╮
