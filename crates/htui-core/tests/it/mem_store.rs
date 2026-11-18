@@ -62,7 +62,7 @@ async fn demo_store_loads_the_fixture() {
     );
     assert_eq!(
         conformance::CASES.len(),
-        417,
+        422,
         "B.9's fifteen cases, MOD-2's five store-seam cases (plan D3), milestone 7's two quota \
          cases (plans D67 and D74), milestone 9's `set_step_prompt`, MOD-15 milestone 1's \
          twelve, one per entity group (plan D12), milestone 2's seed case (plan D7), MOD-4 \
@@ -144,15 +144,17 @@ async fn demo_store_loads_the_fixture() {
          order of bindings sharing an id, and MOD-166 M1 T1's one for an entry's empty freshness \
          (D1-D3), and MOD-166 M1 T2's fourteen for the freshness verbs, pins and stamps (D3, D4), and \
          MOD-166 M1 F1's four for the store review's fixes (D3-D5), and MOD-43 M1's two for a \
-         machine's local target and the box choices (P1, P2, P4), and MOD-43 M3's liveness read (P4)"
+         machine's local target and the box choices (P1, P2, P4), and MOD-43 M3's liveness read (P4), \
+         and MOD-135 M1's five for the close-out row, the landed-work law, the checklist and the \
+         accepted close-out (S1-S8)"
     );
     assert_eq!(
         conformance::READ_CASES.len(),
-        16,
+        17,
         "milestone 9's four `ReadStore` additions, the upstream walk taking three cases (D96), \
          MOD-4 milestone 1's three for ANA-2 §8's mirrored reads (plan D12), MOD-38's five \
-         requirement reads (plan D12), MOD-72's tool-call counts (plan D2), and MOD-43 M2's \
-         step tail"
+         requirement reads (plan D12), MOD-72's tool-call counts (plan D2), MOD-43 M2's \
+         step tail, and MOD-135 M1's close-out rows and checklists of the fixture (S1-S6)"
     );
     assert_eq!(
         conformance::WORKER_LOG_CASES.len(),

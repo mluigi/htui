@@ -19,6 +19,7 @@ use crate::model::{
     ACTIVITY_PAGE, ActivityClass, ActivityEvent, ActivityKind, ActivityPage, TEXT_MAX_CHARS,
     park_kind,
 };
+use crate::model::{AcceptedReconfirm, CloseOutAccept, CloseOutWaiting};
 use crate::model::{
     Activation, Agent, AgentBox, AgentId, AnswerOutcome, AnswerRefusal, Attachment, Billing,
     BindingChange, BindingKey, BindingRef, BoxEdit, BoxId, BoxProbe, BoxRow, CancelRequest,
@@ -142,6 +143,7 @@ use crate::store::traits::{
     binding_has_no_globs, binding_has_no_versions, binding_never_globs, negative_position,
 };
 use crate::store::traits::{close_out_names_no_link, close_out_needs_a_link};
+use crate::store::traits::{close_out_needs_landed_work, reconfirm_saw_another_version};
 use crate::store::traits::{deadline_below_one, judge_model_without_agent};
 use crate::store::traits::{
     divide_columns_off_divide, edge_endpoint_outside_graph, edge_predicate_mismatch,
@@ -631,6 +633,12 @@ pub const CASES: &[&str] = &[
     "box_choices_list_machines_with_executor_age_and_missing_tags",
     // MOD-43 M3: the liveness read (P4)
     "liveness_reads_leases_stored_events_deadlines_and_windows",
+    // MOD-135 M1: the close-out law and the `close-out` waiting row (S1-S8)
+    "close_out_waits_for_a_finished_settled_item",
+    "close_out_refuses_done_over_unlanded_work",
+    "close_out_checklist_reads_records_citations_and_children",
+    "close_out_accepted_reconfirms_in_the_same_transaction",
+    "close_out_accepted_refusals_write_nothing",
 ];
 
 /// Runs one case by name against an already-loaded store.
@@ -2019,6 +2027,25 @@ async fn run_case_inline<S: WriteStore>(name: &str, store: &S) {
             )
             .await;
         }
+        "close_out_waits_for_a_finished_settled_item" => {
+            boxed(close_out_waits_for_a_finished_settled_item, store).await;
+        }
+        "close_out_refuses_done_over_unlanded_work" => {
+            boxed(close_out_refuses_done_over_unlanded_work, store).await;
+        }
+        "close_out_checklist_reads_records_citations_and_children" => {
+            boxed(
+                close_out_checklist_reads_records_citations_and_children,
+                store,
+            )
+            .await;
+        }
+        "close_out_accepted_reconfirms_in_the_same_transaction" => {
+            boxed(close_out_accepted_reconfirms_in_the_same_transaction, store).await;
+        }
+        "close_out_accepted_refusals_write_nothing" => {
+            boxed(close_out_accepted_refusals_write_nothing, store).await;
+        }
         other => panic!("unknown conformance case `{other}`; CASES and run_case disagree"),
     }
 }
@@ -2047,7 +2074,7 @@ where
 ///
 /// A second list beside [`CASES`] rather than a relaxed bound on [`run_case`]: eleven of the
 /// twenty-three cases above call [`WriteStore`] methods, so `run_case` cannot be generalised to
-/// [`ReadStore`] without splitting every one of them. These sixteen are written against `ReadStore`
+/// [`ReadStore`] without splitting every one of them. These seventeen are written against `ReadStore`
 /// alone, which is what lets the **mirror** be a target — `CacheStore` implements `ReadStore` and
 /// not `WriteStore`, so before this list there was no way to assert that an offline read and an
 /// online one agree beyond comparing them pairwise in `htui-store`'s own tests.
@@ -2072,6 +2099,7 @@ pub const READ_CASES: &[&str] = &[
     "requirement_revisions_or_not_cached",
     "tool_call_counts_read_back",
     "step_tail_reads_from_a_seq",
+    "close_out_rows_and_checklists_of_the_fixture",
 ];
 
 /// Runs one [`READ_CASES`] case by name against an already-loaded store.
@@ -2105,6 +2133,9 @@ pub async fn run_read_case<S: ReadStore>(name: &str, store: &S) {
         "requirement_revisions_or_not_cached" => requirement_revisions_or_not_cached(store).await,
         "tool_call_counts_read_back" => tool_call_counts_read_back(store).await,
         "step_tail_reads_from_a_seq" => step_tail_reads_from_a_seq(store).await,
+        "close_out_rows_and_checklists_of_the_fixture" => {
+            close_out_rows_and_checklists_of_the_fixture(store).await;
+        }
         other => panic!("unknown read case `{other}`; READ_CASES and run_read_case disagree"),
     }
 }
@@ -23126,7 +23157,8 @@ async fn a_rework_run_holds_dependents_until_cancelled<S: WriteStore>(store: &S)
 }
 
 /// MOD-144 (plan "Waiting-on-you"): a candidate is `blocked`, or owns a run at
-/// `awaiting_approval`; an `open` item over a finished run is not one, nor is a resumed park.
+/// `awaiting_approval`; a resumed park is not one. MOD-135 S1: an `open` item over a finished run
+/// is one only for its close-out, with no runs.
 async fn waiting_candidates_follow_blocked_items_and_parked_runs<S: WriteStore>(store: &S) {
     const CASE: &str = "waiting_candidates_follow_blocked_items_and_parked_runs";
     let at = seam_clock();
@@ -23145,12 +23177,15 @@ async fn waiting_candidates_follow_blocked_items_and_parked_runs<S: WriteStore>(
     let listed = |rows: Vec<WaitingCandidate>| -> Vec<ItemId> {
         rows.into_iter().map(|row| row.item.id).collect()
     };
-    let rows = listed(
-        store
-            .waiting_candidates(&platform_scope())
-            .await
-            .expect(CASE),
-    );
+    let candidates = store
+        .waiting_candidates(&platform_scope())
+        .await
+        .expect(CASE);
+    let finished_row = candidates
+        .iter()
+        .find(|row| row.item.id == finished)
+        .map(|row| (row.runs.is_empty(), row.close_out.is_some()));
+    let rows = listed(candidates);
     assert!(
         rows.contains(&parked),
         "{CASE}: an open item over a park is listed"
@@ -23159,9 +23194,10 @@ async fn waiting_candidates_follow_blocked_items_and_parked_runs<S: WriteStore>(
         rows.contains(&blocked),
         "{CASE}: a blocked item without a run is listed"
     );
-    assert!(
-        !rows.contains(&finished),
-        "{CASE}: an open item over a finished run is not"
+    assert_eq!(
+        finished_row,
+        Some((true, true)),
+        "{CASE}: an open item over a finished run is listed for its close-out alone (MOD-135 S1)"
     );
 
     assert!(
@@ -26515,14 +26551,22 @@ async fn waiting_candidates_hold_an_open_item_over_a_refused_landing<S: WriteSto
         candidate.runs.is_empty(),
         "{CASE}: its runs are the active ones, and the done run is not active"
     );
+    assert!(
+        !candidates.iter().any(|row| row.item.id == pending),
+        "{CASE}: not a candidate: only pending records"
+    );
+    // MOD-135 S1: a settled latest run makes the item a candidate for its close-out alone.
     for (item, why) in [
-        (pending, "only pending records"),
         (landed, "every record landed"),
         (older, "the refusal belongs to an older run"),
     ] {
+        let row = candidates
+            .iter()
+            .find(|row| row.item.id == item)
+            .unwrap_or_else(|| panic!("{CASE}: {why}: listed for its close-out"));
         assert!(
-            !candidates.iter().any(|row| row.item.id == item),
-            "{CASE}: not a candidate: {why}"
+            row.refused.is_empty() && row.close_out.is_some(),
+            "{CASE}: {why}: no refusal, a close-out"
         );
     }
     let blocked_row = candidates
@@ -29666,6 +29710,8 @@ async fn waiting_candidates_hold_every_park_and_nothing_else<S: WriteStore>(stor
     let rows = store.waiting_candidates(&platform).await.expect(CASE);
     assert_eq!(rows, before_chat, "{CASE}: a chat run changes nothing");
     let expected: CandidateShape = vec![
+        // MOD-135 S11: the fixture's two open items over a `done` run wait for their close-out.
+        (ids::HTUI_ANA_1, Status::Open, vec![]),
         (ids::HTUI_FEAT_2, Status::Blocked, vec![]),
         (
             gate,
@@ -29747,6 +29793,7 @@ async fn waiting_candidates_hold_every_park_and_nothing_else<S: WriteStore>(stor
             Status::Open,
             vec![(ids::RUN_5, RunStatus::AwaitingApproval, vec![])],
         ),
+        (ids::AGY_ANA_1, Status::Open, vec![]),
     ];
     assert_eq!(
         shape_of(&rows),
@@ -50312,6 +50359,841 @@ async fn liveness_reads_leases_stored_events_deadlines_and_windows<S: WriteStore
         Vec::new(),
         "{CASE}: an unknown item answers no run, never NotFound"
     );
+}
+
+// ---- MOD-135 M1: the close-out law and the `close-out` waiting row (S1-S8) -----------------
+//
+// An item waits for its close-out when it is `open`, its latest graph run is `done`, it has no
+// live graph run and every record of that run is settled (S1); `done` and `concluded` close only
+// over landed work (S4); the checklist reads what a person reviews (S5, S6); and the accepted
+// close-out re-stamps the citations it re-confirmed in the same write (S8).
+
+/// MOD-135: whether the item holds a `summary` document.
+async fn has_summary<S: ReadStore>(case: &str, store: &S, item: ItemId) -> bool {
+    store
+        .documents(item)
+        .await
+        .expect(case)
+        .iter()
+        .any(|head| head.kind == "summary")
+}
+
+/// MOD-135 S2: the close-out `run` should carry: its `queued_at`, and the latest of its
+/// `updated_at` and its records' `updated_at`, as the store holds them now.
+async fn expected_close_out<S: WriteStore>(case: &str, store: &S, run: RunId) -> CloseOutWaiting {
+    let row = run_row(case, store, run).await;
+    let since = store
+        .integrations(run)
+        .await
+        .expect(case)
+        .iter()
+        .map(|record| record.updated_at)
+        .fold(row.updated_at, DateTime::max);
+    CloseOutWaiting {
+        run,
+        run_queued_at: row.queued_at,
+        since,
+    }
+}
+
+/// MOD-135 S1, S2: the `close-out` row's law over fresh items of `htui`. A `local` done run and a
+/// landed one carry their close-out; a pending or refused record, a block and a queued rework do
+/// not. Another workspace's scope sees none of them, and each checklist's `waiting` agrees.
+async fn close_out_waits_for_a_finished_settled_item<S: WriteStore>(store: &S) {
+    const CASE: &str = "close_out_waits_for_a_finished_settled_item";
+    let owner = Uuid::now_v7();
+    let repo = integration_repo(CASE, store, "close-out-row").await;
+    let push = [(&repo, IntegrateMode::Push)];
+    let changed = [repo.id];
+
+    let local = minted(CASE, store, "local done").await;
+    let local_run = integrated_run(
+        CASE,
+        store,
+        local,
+        &[],
+        &changed,
+        &[],
+        owner,
+        RunStatus::Done,
+    )
+    .await;
+    let landed = minted(CASE, store, "landed").await;
+    let landed_run = integrated_run(
+        CASE,
+        store,
+        landed,
+        &push,
+        &changed,
+        &[],
+        owner,
+        RunStatus::Done,
+    )
+    .await;
+    settle_landing(CASE, store, landed_run, repo.id, owner, &landing_landed()).await;
+    let pending = minted(CASE, store, "pending").await;
+    integrated_run(
+        CASE,
+        store,
+        pending,
+        &push,
+        &changed,
+        &[],
+        owner,
+        RunStatus::Done,
+    )
+    .await;
+    let refused = minted(CASE, store, "refused").await;
+    let refused_run = integrated_run(
+        CASE,
+        store,
+        refused,
+        &push,
+        &changed,
+        &[],
+        owner,
+        RunStatus::Done,
+    )
+    .await;
+    settle_landing(
+        CASE,
+        store,
+        refused_run,
+        repo.id,
+        owner,
+        &landing_refusal("main"),
+    )
+    .await;
+    let blocked = minted(CASE, store, "blocked").await;
+    integrated_run(
+        CASE,
+        store,
+        blocked,
+        &[],
+        &changed,
+        &[],
+        owner,
+        RunStatus::Done,
+    )
+    .await;
+    assert!(
+        store
+            .transition(blocked, Status::Open, Status::Blocked)
+            .await
+            .expect(CASE),
+        "{CASE}: open -> blocked"
+    );
+    let reworked = minted(CASE, store, "reworked").await;
+    integrated_run(
+        CASE,
+        store,
+        reworked,
+        &[],
+        &changed,
+        &[],
+        owner,
+        RunStatus::Done,
+    )
+    .await;
+    store
+        .create_run(new_run(ids::PROJECT_HTUI, reworked, Vec::new()))
+        .await
+        .expect(CASE);
+
+    let candidates = store
+        .waiting_candidates(&platform_scope())
+        .await
+        .expect(CASE);
+    let close_out_of = |item: ItemId| {
+        candidates
+            .iter()
+            .find(|row| row.item.id == item)
+            .and_then(|row| row.close_out)
+    };
+    assert_eq!(
+        close_out_of(local),
+        Some(expected_close_out(CASE, store, local_run).await),
+        "{CASE}: a `local` done run (no records) waits for its close-out"
+    );
+    let expected = expected_close_out(CASE, store, landed_run).await;
+    assert_eq!(
+        close_out_of(landed),
+        Some(expected),
+        "{CASE}: a landed run waits for its close-out, since its latest move"
+    );
+    assert!(
+        expected.since >= run_row(CASE, store, landed_run).await.updated_at,
+        "{CASE}: `since` is never before the run's own move"
+    );
+    for (item, why) in [
+        (pending, "a pending record is not settled"),
+        (refused, "a refused record keeps the `landing` row"),
+        (blocked, "a blocked item waits for its unblock"),
+        (reworked, "a queued rework is a live graph run"),
+    ] {
+        assert_eq!(close_out_of(item), None, "{CASE}: {why}");
+    }
+    let refused_row = candidates
+        .iter()
+        .find(|row| row.item.id == refused)
+        .unwrap_or_else(|| panic!("{CASE}: the refused item is a candidate"));
+    assert_eq!(
+        refused_row
+            .refused
+            .iter()
+            .map(|row| (row.run, row.repo))
+            .collect::<Vec<_>>(),
+        [(refused_run, repo.id)],
+        "{CASE}: and keeps its refused list"
+    );
+    assert!(
+        candidates.iter().any(|row| row.item.id == blocked),
+        "{CASE}: the blocked item is a candidate for its block"
+    );
+
+    let graphics = Scope {
+        workspace_id: ids::WORKSPACE_GRAPHICS,
+        project_ids: vec![ids::PROJECT_VULKAN],
+    };
+    let mine = [local, landed, pending, refused, blocked, reworked];
+    assert!(
+        !store
+            .waiting_candidates(&graphics)
+            .await
+            .expect(CASE)
+            .iter()
+            .any(|row| mine.contains(&row.item.id)),
+        "{CASE}: another workspace's scope sees none of them"
+    );
+    for item in mine {
+        assert_eq!(
+            store.close_out_checklist(item).await.expect(CASE).waiting,
+            close_out_of(item).is_some(),
+            "{CASE}: the checklist's `waiting` of {item} agrees with the row"
+        );
+    }
+}
+
+/// MOD-135 S4: `done` and `concluded` close only over landed work. Over a pending or a refused
+/// record either one is refused naming the records, and nothing is written; `withdrawn` closes
+/// over the refusal, and once the record lands `done` closes. The law runs before the link rule.
+async fn close_out_refuses_done_over_unlanded_work<S: WriteStore>(store: &S) {
+    const CASE: &str = "close_out_refuses_done_over_unlanded_work";
+    let owner = Uuid::now_v7();
+    let repo = integration_repo(CASE, store, "close-out-law").await;
+    let push = [(&repo, IntegrateMode::Push)];
+    let changed = [repo.id];
+
+    let pending = minted(CASE, store, "pending").await;
+    let pending_run = integrated_run(
+        CASE,
+        store,
+        pending,
+        &push,
+        &changed,
+        &[],
+        owner,
+        RunStatus::Done,
+    )
+    .await;
+    let refused = minted(CASE, store, "refused").await;
+    let refused_run = integrated_run(
+        CASE,
+        store,
+        refused,
+        &push,
+        &changed,
+        &[],
+        owner,
+        RunStatus::Done,
+    )
+    .await;
+    settle_landing(
+        CASE,
+        store,
+        refused_run,
+        repo.id,
+        owner,
+        &landing_refusal("main"),
+    )
+    .await;
+
+    for (item, run, state) in [
+        (pending, pending_run, IntegrationState::Pending),
+        (refused, refused_run, IntegrationState::Refused),
+    ] {
+        for resolution in [Resolution::Done, Resolution::Concluded] {
+            let outcome = store
+                .close_out(
+                    item,
+                    resolution,
+                    None,
+                    new_document(item, "summary", None),
+                    &[],
+                )
+                .await;
+            let StoreError::Constraint(sentence) = outcome.expect_err(&format!(
+                "{CASE}: `{resolution}` over a {state} record is refused"
+            )) else {
+                panic!("{CASE}: the landed-work law is Constraint")
+            };
+            assert_eq!(
+                sentence,
+                close_out_needs_landed_work(item, resolution, run, &[(repo.id, state)]),
+                "{CASE}: `{resolution}` over a {state} record"
+            );
+            assert_eq!(
+                item_row(CASE, store, item).await.status,
+                Status::Open,
+                "{CASE}: the refusal left the item open"
+            );
+            assert!(
+                !has_summary(CASE, store, item).await,
+                "{CASE}: and wrote no summary"
+            );
+        }
+    }
+
+    // Law before link: a name on `done` over unlanded work answers the law, not the link rule.
+    let named = store
+        .close_out(
+            pending,
+            Resolution::Done,
+            Some(ids::HTUI_ANA_2),
+            new_document(pending, "summary", None),
+            &[],
+        )
+        .await;
+    assert!(
+        matches!(&named, Err(StoreError::Constraint(sentence))
+        if *sentence == close_out_needs_landed_work(
+            pending,
+            Resolution::Done,
+            pending_run,
+            &[(repo.id, IntegrationState::Pending)],
+        )),
+        "{CASE}: the landed-work law runs before the link rule, got {named:?}"
+    );
+
+    store
+        .close_out(
+            refused,
+            Resolution::Withdrawn,
+            None,
+            new_document(refused, "summary", None),
+            &[],
+        )
+        .await
+        .expect(CASE);
+    let closed = item_row(CASE, store, refused).await;
+    assert_eq!(
+        (closed.status, closed.resolution),
+        (Status::Closed, Some(Resolution::Withdrawn)),
+        "{CASE}: `withdrawn` needs no landed work"
+    );
+
+    settle_landing(CASE, store, pending_run, repo.id, owner, &landing_landed()).await;
+    store
+        .close_out(
+            pending,
+            Resolution::Done,
+            None,
+            new_document(pending, "summary", None),
+            &[],
+        )
+        .await
+        .expect(CASE);
+    let closed = item_row(CASE, store, pending).await;
+    assert_eq!(
+        (closed.status, closed.resolution),
+        (Status::Closed, Some(Resolution::Done)),
+        "{CASE}: once the record lands, `done` closes"
+    );
+    assert!(
+        has_summary(CASE, store, pending).await,
+        "{CASE}: with its summary"
+    );
+}
+
+/// MOD-135: a fresh `htui` requirement in area `ENT`, cited by `item` as `addresses` and then
+/// amended to v2 by `amender`, so the citation is suspect.
+async fn suspect_citation<S: WriteStore>(
+    case: &str,
+    store: &S,
+    item: ItemId,
+    amender: ItemId,
+    body: &str,
+) -> RequirementId {
+    let requirement = store
+        .mint_requirement(ids::AREA_ENT, new_requirement(body))
+        .await
+        .expect(case)
+        .id;
+    store
+        .cite(item, requirement, CitationKind::Addresses, None)
+        .await
+        .expect(case);
+    requirement_updated(
+        case,
+        store
+            .amend_requirement(requirement, 1, body_patch("amended"), amender)
+            .await
+            .expect(case),
+    );
+    requirement
+}
+
+/// MOD-135 S5, S6: the checklist reads every run's records with their repo names in run then
+/// repo-name order, the suspect citations alone, and the open children of live `parent` links.
+async fn close_out_checklist_reads_records_citations_and_children<S: WriteStore>(store: &S) {
+    const CASE: &str = "close_out_checklist_reads_records_citations_and_children";
+    let owner = Uuid::now_v7();
+    let web = integration_repo(CASE, store, "web-checklist").await;
+    let api = integration_repo(CASE, store, "api-checklist").await;
+    let both = [(&web, IntegrateMode::Push), (&api, IntegrateMode::Push)];
+    let changed = [web.id, api.id];
+
+    let item = minted(CASE, store, "checklist").await;
+    let amender = minted(CASE, store, "amender").await;
+    let first = integrated_run(
+        CASE,
+        store,
+        item,
+        &both,
+        &changed,
+        &[],
+        owner,
+        RunStatus::Done,
+    )
+    .await;
+    settle_landing(CASE, store, first, web.id, owner, &landing_refusal("main")).await;
+    let second = integrated_run(
+        CASE,
+        store,
+        item,
+        &both,
+        &changed,
+        &[],
+        owner,
+        RunStatus::Done,
+    )
+    .await;
+    for repo in changed {
+        settle_landing(CASE, store, second, repo, owner, &landing_landed()).await;
+    }
+
+    let suspect = suspect_citation(CASE, store, item, amender, "Suspect.").await;
+    let fresh = store
+        .mint_requirement(ids::AREA_ENT, new_requirement("Fresh."))
+        .await
+        .expect(CASE)
+        .id;
+    store
+        .cite(item, fresh, CitationKind::Addresses, None)
+        .await
+        .expect(CASE);
+
+    let mut children = Vec::new();
+    for title in ["open child", "closed child", "withdrawn child"] {
+        let child = minted(CASE, store, title).await;
+        let (run, step) = agent_step(CASE, store, ids::PROJECT_HTUI, child, None).await;
+        propose_unleased(store, child, LinkKind::Parent, item, step)
+            .await
+            .expect(CASE);
+        children.push((child, run, step));
+    }
+    let [
+        (open_child, _, _),
+        (closed_child, closed_run, _),
+        (gone_child, _, gone_step),
+    ] = children[..]
+    else {
+        unreachable!("{CASE}: three children")
+    };
+    store
+        .finish_run(closed_run, RunStatus::Cancelled, None, seam_clock())
+        .await
+        .expect(CASE);
+    store
+        .close_out(
+            closed_child,
+            Resolution::Withdrawn,
+            None,
+            new_document(closed_child, "summary", None),
+            &[],
+        )
+        .await
+        .expect(CASE);
+    withdraw_unleased(CASE, store, gone_child, LinkKind::Parent, item, gone_step).await;
+
+    let list = store.close_out_checklist(item).await.expect(CASE);
+    let (first_at, second_at) = (
+        run_row(CASE, store, first).await.queued_at,
+        run_row(CASE, store, second).await.queued_at,
+    );
+    let mut expected: Vec<(RunId, String, IntegrationState)> = vec![
+        (first, api.name.clone(), IntegrationState::Pending),
+        (first, web.name.clone(), IntegrationState::Refused),
+        (second, api.name.clone(), IntegrationState::Landed),
+        (second, web.name.clone(), IntegrationState::Landed),
+    ];
+    if (second_at, second) < (first_at, first) {
+        expected.rotate_left(2);
+    }
+    assert_eq!(
+        list.records
+            .iter()
+            .map(|row| (row.record.run_id, row.repo_name.clone(), row.record.state))
+            .collect::<Vec<_>>(),
+        expected,
+        "{CASE}: every run's records, by run then repo name"
+    );
+    assert!(
+        list.records.iter().all(|row| row.run_queued_at
+            == if row.record.run_id == first {
+                first_at
+            } else {
+                second_at
+            }),
+        "{CASE}: each record carries its run's `queued_at`"
+    );
+    assert_eq!(
+        list.latest_run,
+        Some(second),
+        "{CASE}: the latest graph run"
+    );
+    assert!(
+        list.finished && list.landed && list.waiting,
+        "{CASE}: the latest run landed, so the item waits for its close-out"
+    );
+    assert_eq!(
+        list.suspect,
+        vec![citation(CASE, store, suspect, CitationKind::Addresses, 1).await],
+        "{CASE}: the suspect citation alone"
+    );
+    assert_eq!(
+        list.open_children
+            .iter()
+            .map(|child| (child.item, child.status))
+            .collect::<Vec<_>>(),
+        [(open_child, Status::Open)],
+        "{CASE}: only the open child of a live `parent` link"
+    );
+    assert!(list.has_open_children(), "{CASE}: an open child");
+
+    let unknown = store.close_out_checklist(ItemId::new()).await;
+    assert!(
+        matches!(unknown, Err(StoreError::NotFound { entity: "item", .. })),
+        "{CASE}: an unknown item is NotFound, got {unknown:?}"
+    );
+}
+
+/// MOD-135: an open item of `htui` over a `local` done run, with two suspect citations, and its
+/// checklist. Answers `(item, [requirement; 2])`.
+async fn finished_with_two_suspects<S: WriteStore>(
+    case: &str,
+    store: &S,
+) -> (ItemId, [RequirementId; 2]) {
+    let item = minted(case, store, "accepted").await;
+    let amender = minted(case, store, "amender").await;
+    integrated_run(
+        case,
+        store,
+        item,
+        &[],
+        &[],
+        &[],
+        Uuid::now_v7(),
+        RunStatus::Done,
+    )
+    .await;
+    let one = suspect_citation(case, store, item, amender, "One.").await;
+    let two = suspect_citation(case, store, item, amender, "Two.").await;
+    (item, [one, two])
+}
+
+/// MOD-135: `(requirement, stamp)` of each of the item's live citations, in the store's order.
+async fn stamps_of<S: ReadStore>(case: &str, store: &S, item: ItemId) -> Vec<(RequirementId, i32)> {
+    store
+        .item_requirements(item)
+        .await
+        .expect(case)
+        .iter()
+        .map(|row| (row.requirement.id, row.requirement_version))
+        .collect()
+}
+
+/// MOD-135 S8: accepting one of two suspect citations at the version the checklist showed
+/// closes the item, writes the summary and re-stamps that citation alone.
+async fn close_out_accepted_reconfirms_in_the_same_transaction<S: WriteStore>(store: &S) {
+    const CASE: &str = "close_out_accepted_reconfirms_in_the_same_transaction";
+    let (item, [one, two]) = finished_with_two_suspects(CASE, store).await;
+    let list = store.close_out_checklist(item).await.expect(CASE);
+    let seen = list
+        .suspect
+        .iter()
+        .find(|row| row.requirement.id == one)
+        .unwrap_or_else(|| panic!("{CASE}: the checklist shows the suspect citation"));
+    assert_eq!(list.suspect.len(), 2, "{CASE}: both citations are suspect");
+    let accept = CloseOutAccept {
+        resolution: list.proposed,
+        names: None,
+        reconfirm: vec![AcceptedReconfirm {
+            requirement: one,
+            kind: seen.kind,
+            version: seen.requirement.version,
+        }],
+    };
+    assert_eq!(accept.resolution, Resolution::Done, "{CASE}: proposed");
+
+    store
+        .close_out_accepted(item, &accept, new_document(item, "summary", None), &[])
+        .await
+        .expect(CASE);
+
+    let closed = item_row(CASE, store, item).await;
+    assert_eq!(
+        (closed.status, closed.resolution),
+        (Status::Closed, Some(Resolution::Done)),
+        "{CASE}: the item is closed"
+    );
+    assert!(
+        has_summary(CASE, store, item).await,
+        "{CASE}: the summary is written"
+    );
+    let citations = store.item_requirements(item).await.expect(CASE);
+    let suspect_of = |requirement: RequirementId| {
+        citations
+            .iter()
+            .find(|row| row.requirement.id == requirement)
+            .map(|row| row.suspect)
+    };
+    assert_eq!(
+        suspect_of(one),
+        Some(false),
+        "{CASE}: the accepted citation is no longer suspect"
+    );
+    assert_eq!(
+        suspect_of(two),
+        Some(true),
+        "{CASE}: the other one stays suspect"
+    );
+}
+
+/// MOD-135 S8: each refusal of the accepted close-out leaves the item open, every stamp as it
+/// was and no summary: a stale version, an unknown citation, an `addresses` citation of a
+/// withdrawn requirement, and a later guard (a commit row naming an unknown step).
+async fn close_out_accepted_refusals_write_nothing<S: WriteStore>(store: &S) {
+    const CASE: &str = "close_out_accepted_refusals_write_nothing";
+    let (item, [one, two]) = finished_with_two_suspects(CASE, store).await;
+    let withdrawn_by = minted(CASE, store, "withdrawer").await;
+    requirement_updated(
+        CASE,
+        store
+            .withdraw_requirement(two, 2, withdrawn_by, ids::USER, Some(ids::BOX))
+            .await
+            .expect(CASE),
+    );
+    let one_row = requirement_row(CASE, store, one).await;
+    let two_row = requirement_row(CASE, store, two).await;
+    let stamps = stamps_of(CASE, store, item).await;
+    let accepted = |requirement: RequirementId, kind: CitationKind, version: i32| CloseOutAccept {
+        resolution: Resolution::Done,
+        names: None,
+        reconfirm: vec![AcceptedReconfirm {
+            requirement,
+            kind,
+            version,
+        }],
+    };
+    let good = accepted(one, CitationKind::Addresses, one_row.version);
+    let repo = integration_repo(CASE, store, "accepted-commits").await;
+    let unknown_step = [RunStepCommit {
+        run_step_id: StepId::new(),
+        repo_id: repo.id,
+        before_hash: "0000000000000000000000000000000000000000".to_owned(),
+        after_hash: None,
+    }];
+
+    let cases: [(CloseOutAccept, &[RunStepCommit], &str); 4] = [
+        (
+            accepted(one, CitationKind::Addresses, one_row.version - 1),
+            &[],
+            "a stale version",
+        ),
+        (
+            accepted(one, CitationKind::Reserves, one_row.version),
+            &[],
+            "an unknown citation",
+        ),
+        (
+            accepted(two, CitationKind::Addresses, two_row.version),
+            &[],
+            "a withdrawn requirement",
+        ),
+        (good, &unknown_step, "a later guard"),
+    ];
+    for (accept, commits, why) in cases {
+        let outcome = store
+            .close_out_accepted(item, &accept, new_document(item, "summary", None), commits)
+            .await;
+        match why {
+            "a stale version" => assert!(
+                matches!(&outcome, Err(StoreError::Constraint(sentence))
+                if *sentence == reconfirm_saw_another_version(
+                    &one_row.key,
+                    CitationKind::Addresses,
+                    one_row.version - 1,
+                    one_row.version,
+                )),
+                "{CASE}: {why}, got {outcome:?}"
+            ),
+            "an unknown citation" => assert!(
+                is_missing_citation(&outcome, item, one, CitationKind::Reserves),
+                "{CASE}: {why}, got {outcome:?}"
+            ),
+            "a withdrawn requirement" => assert!(
+                matches!(&outcome, Err(StoreError::Constraint(sentence))
+                if *sentence == withdrawn_requirement_cited(
+                    &two_row.key,
+                    CitationKind::Addresses,
+                )),
+                "{CASE}: {why}, got {outcome:?}"
+            ),
+            _ => assert!(
+                matches!(
+                    &outcome,
+                    Err(StoreError::NotFound {
+                        entity: "run_step",
+                        ..
+                    })
+                ),
+                "{CASE}: {why}, got {outcome:?}"
+            ),
+        }
+        assert_eq!(
+            item_row(CASE, store, item).await.status,
+            Status::Open,
+            "{CASE}: {why} leaves the item open"
+        );
+        assert_eq!(
+            stamps_of(CASE, store, item).await,
+            stamps,
+            "{CASE}: {why} re-stamps nothing"
+        );
+        assert!(
+            !has_summary(CASE, store, item).await,
+            "{CASE}: {why} writes no summary"
+        );
+    }
+}
+
+/// MOD-135 S1, S2, S5, S6 over the fixture: `htui` `ANA-1` (`RUN_3`) and `agy` `ANA-1`
+/// (`RUN_7`) are open over a `done` run with no records, so they alone carry a close-out; the
+/// checklists of `ANA-1`, of `FEAT-1` (a live rework run) and of the closed `FIX-1`.
+async fn close_out_rows_and_checklists_of_the_fixture<S: ReadStore>(store: &S) {
+    const CASE: &str = "close_out_rows_and_checklists_of_the_fixture";
+    let runs = crate::fixtures::demo_data().runs;
+    let fixture_run = |id: RunId| {
+        runs.iter()
+            .find(|run| run.id == id)
+            .unwrap_or_else(|| panic!("{CASE}: run {id} is a fixture row"))
+    };
+    let (run_3, run_7) = (fixture_run(ids::RUN_3), fixture_run(ids::RUN_7));
+    assert_eq!(
+        (run_3.updated_at, run_7.updated_at),
+        (
+            crate::fixtures::demo_at(1, 17),
+            crate::fixtures::demo_at(1, 21)
+        ),
+        "{CASE}: fixture precondition"
+    );
+
+    let close_outs: Vec<(ItemId, CloseOutWaiting)> = store
+        .waiting_candidates(&platform_scope())
+        .await
+        .expect(CASE)
+        .iter()
+        .filter_map(|row| row.close_out.map(|close_out| (row.item.id, close_out)))
+        .collect();
+    assert_eq!(
+        close_outs,
+        [
+            (
+                ids::HTUI_ANA_1,
+                CloseOutWaiting {
+                    run: ids::RUN_3,
+                    run_queued_at: run_3.queued_at,
+                    since: crate::fixtures::demo_at(1, 17),
+                },
+            ),
+            (
+                ids::AGY_ANA_1,
+                CloseOutWaiting {
+                    run: ids::RUN_7,
+                    run_queued_at: run_7.queued_at,
+                    since: crate::fixtures::demo_at(1, 21),
+                },
+            ),
+        ],
+        "{CASE}: the two open items over a `done` run, and no other"
+    );
+
+    let list = store
+        .close_out_checklist(ids::HTUI_ANA_1)
+        .await
+        .expect(CASE);
+    assert!(
+        list.waiting && list.finished && list.landed,
+        "{CASE}: ANA-1 is finished, landed (no records) and waiting"
+    );
+    assert_eq!(
+        (list.latest_run, list.live_run),
+        (Some(ids::RUN_3), None),
+        "{CASE}: ANA-1's latest run"
+    );
+    assert_eq!(list.records, Vec::new(), "{CASE}: RUN_3 wrote no records");
+    assert_eq!(
+        list.suspect,
+        vec![fixture_citation(ids::REQ_ENT_1, CitationKind::Addresses, 1)],
+        "{CASE}: the fixture's suspect citation"
+    );
+    assert_eq!(list.open_children, Vec::new(), "{CASE}: no children");
+    let kind = run_3
+        .graph_snapshot
+        .as_ref()
+        .and_then(GraphSnapshot::last_output_kind)
+        .unwrap_or_default();
+    assert_eq!(
+        list.proposed,
+        Resolution::default_for(Status::Open, Some(&kind)),
+        "{CASE}: the proposal reads RUN_3's last phase"
+    );
+    assert_eq!(
+        list.closable,
+        Resolution::ALL,
+        "{CASE}: everything closes ANA-1"
+    );
+
+    let feat = store
+        .close_out_checklist(ids::HTUI_FEAT_1)
+        .await
+        .expect(CASE);
+    assert_eq!(
+        feat.live_run,
+        Some(ids::RUN_4),
+        "{CASE}: FEAT-1's rework run"
+    );
+    assert!(
+        feat.closable.is_empty() && !feat.waiting,
+        "{CASE}: nothing closes FEAT-1 over its live run"
+    );
+    let fix = store
+        .close_out_checklist(ids::HTUI_FIX_1)
+        .await
+        .expect(CASE);
+    assert_eq!(fix.status, Status::Closed, "{CASE}: FIX-1 is closed");
+    assert!(fix.closable.is_empty(), "{CASE}: nothing closes it again");
 }
 
 #[cfg(test)]
