@@ -14,7 +14,9 @@
 use std::sync::Once;
 use std::time::Duration;
 
-use reqwest::header::{ACCEPT, CACHE_CONTROL, CONTENT_LENGTH, ETAG, HeaderMap, IF_NONE_MATCH};
+use reqwest::header::{
+    ACCEPT, CACHE_CONTROL, CONTENT_LENGTH, ETAG, HeaderMap, IF_NONE_MATCH, LINK, WWW_AUTHENTICATE,
+};
 
 use super::{InstallConfig, InstallError};
 
@@ -158,6 +160,44 @@ impl HttpClient {
         read_bounded(&mut response, url).await
     }
 
+    /// `GET url` on the short client for an OCI registry read (plan MOD-117 D7): a tag list
+    /// page or an anonymous token.
+    ///
+    /// Any status answers, because the caller reads a `401`'s challenge and a page's `Link`
+    /// header itself. `bearer`, when given, is sent as `Authorization: Bearer <token>` and
+    /// `accept` as the `Accept` header; nothing else is added. The body is bounded by
+    /// [`REGISTRY_MAX_BYTES`] as [`get_small`](Self::get_small)'s is.
+    ///
+    /// # Errors
+    ///
+    /// [`HttpError`] for a refused connection, a timeout, or a body larger than this client will
+    /// hold.
+    pub(crate) async fn get_oci(
+        &self,
+        url: &str,
+        bearer: Option<&str>,
+        accept: Option<&str>,
+    ) -> Result<OciResponse, HttpError> {
+        let mut request = self.short.get(url);
+        if let Some(token) = bearer {
+            request = request.bearer_auth(token);
+        }
+        if let Some(accept) = accept {
+            request = request.header(ACCEPT, accept);
+        }
+        let mut response = request.send().await.map_err(HttpError::from_reqwest)?;
+        let status = response.status().as_u16();
+        let www_authenticate = header_text(response.headers(), &WWW_AUTHENTICATE);
+        let link = header_text(response.headers(), &LINK);
+        let body = read_bounded(&mut response, url).await?;
+        Ok(OciResponse {
+            status,
+            www_authenticate,
+            link,
+            body,
+        })
+    }
+
     /// `HEAD url` on the short client, redirects followed by the default policy.
     ///
     /// Answers even for a non-2xx status: the pre-flight treats "the archive URL does not answer"
@@ -252,6 +292,19 @@ pub(crate) enum RegistryFetch {
         /// `cache-control: max-age`, when the CDN sent one.
         max_age: Option<Duration>,
     },
+}
+
+/// What an OCI registry `GET` answered (plan MOD-117 D7), whatever its status.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct OciResponse {
+    /// The final status after redirects.
+    pub(crate) status: u16,
+    /// `WWW-Authenticate`, the token challenge of a `401`.
+    pub(crate) www_authenticate: Option<String>,
+    /// `Link`, which names the next page of a tag list.
+    pub(crate) link: Option<String>,
+    /// The body, bounded by [`REGISTRY_MAX_BYTES`].
+    pub(crate) body: Vec<u8>,
 }
 
 /// What a `HEAD` of the archive URL answered.

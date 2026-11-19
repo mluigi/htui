@@ -6,6 +6,7 @@ mod agy_live;
 mod auth;
 mod auth_live;
 mod box_probe;
+mod catalogue_fetch;
 mod child_probe;
 mod cli_conformance;
 mod cli_driver;

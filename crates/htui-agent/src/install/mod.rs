@@ -30,6 +30,7 @@ use crate::error::DriverError;
 use crate::probe::{INSTALL_ROOT_VAR, ProbeContext, ProbeEnv, ProbeOutcome, ProbeStatus, Tier2};
 
 pub mod archive;
+pub mod component_catalogue;
 pub mod fetch;
 pub mod http;
 pub mod layout;
@@ -127,6 +128,9 @@ pub struct InstallConfig {
     pub pypi_base: String,
     /// [`COMMAND_TIMEOUT`]: the bound on one package-manager command.
     pub command_timeout: Duration,
+    /// Registry API host → base URL for the component catalogue's tag reads (plan MOD-117 D7,
+    /// D12): `http://127.0.0.1:<port>` under test. A host not listed is `https://<host>`.
+    pub registry_hosts: BTreeMap<String, String>,
 }
 
 impl Default for InstallConfig {
@@ -144,6 +148,7 @@ impl Default for InstallConfig {
             github_api_base: GITHUB_API_BASE.to_owned(),
             pypi_base: PYPI_BASE.to_owned(),
             command_timeout: COMMAND_TIMEOUT,
+            registry_hosts: BTreeMap::new(),
         }
     }
 }
