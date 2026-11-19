@@ -360,6 +360,22 @@ items it follows are done.
   **From MOD-43 (2026-11-18, `docs/decisions/mod/mod-43.md`, M1 Q2):** auto mode's pre-enqueue tag filter
   (`ready_items`) still reads this box's tags, so an item cascaded to another machine's `local` target whose tags only
   that machine has is never admitted here; switch it with the other pre-enqueue filters.
+  **Phase 1 and 2 landed, review fix round open (`hr/MOD-44`, 2026-11-19; PRD
+  `.claude/prds/mod-44-container-execution.prd.md`, D1-D4):** M1 container channel and box (`52f9daa8`..`995331da`:
+  migration `0053_target_image_digest`, cache `0016`, `record_target_probe`, `DockerChannel`, per-run `DockerHost`,
+  `htui child-probe`, `TargetOps::{open,release,held}`, `sweep_run_hosts`; gate green 10,669/10,669) and M2 agents in
+  the container (`ef3fb806`..`3f50f3c8`: launch decorator, relay mount, `ChannelIsolator` incl. in-place/divided,
+  snapshots for excerpts, `command_run` in the container, `docker` runnable on Linux, production wiring; gate
+  10,777/10,778, the one failure `cache::the_spawned_refresher_passes_and_follows_the_scope`, to confirm as the load
+  flake). **Resume with `.claude/plans/mod-44-m1-m2-review.md`:** the reviewer blocked on 4 highs (docker failure
+  classification, an empty-scope driven run running on this box, promote-to-chat on a driven step, the sweep deleting
+  another server's runs) plus 12 mediums; one fix round, the missing `htui-agent` `docker_live` agent cases, a gate,
+  then collect. M3 (Settings › Targets, tag filters, docs) is planned and fact-checked for its own session:
+  `.claude/plans/mod-44-m3-a-person-can-start-one.plan.md`. Filed from it: MOD-184 (Windows), MOD-185 (agent install).
+  Owed on the host: the `docker_live` suites (`--run-ignored only -E 'test(/^docker_live::/)'`). Parallel runs at
+  collect: MOD-117 fills MOD-132's prepare components slot, which M1/M2 changed (`engine/target.rs`,
+  `target/ops.rs`); MOD-118 and M2 T10 both touch the Workspaces tab (`workspace_setup.rs`, `workspaces_manage`
+  snapshots); renumber migration 0053/cache 0016 and the key-catalogue pin if they moved.
 - [ ] **MOD-46 - Live streaming via `NOTIFY` (optional)** (from ANA-16, §8 item 7). `R-HIS-1`,
   `R-NF-3`. Transient `NOTIFY` deltas under 8000 bytes between recorder flushes, droppable, superseded
   by durable `session_event` rows. Start only if 16 KiB flush bursts prove unusable; replaced by
