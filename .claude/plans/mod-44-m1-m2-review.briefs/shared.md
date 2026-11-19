@@ -34,8 +34,10 @@ brief lists your findings verbatim. Line numbers are from the review and may hav
 ## Environment
 
 - Host: Ubuntu, docker present. The worktree is `/home/mluigi/projects/htui-wt/MOD-44` (not Gortex-indexed:
-  native Read/Grep/Edit, never a Gortex edit tool). Test DSNs come from the symlinked `.env` (cargo picks them up
-  via the test harness; if a test needs them in the environment, `set -a; . ./.env; set +a`). No `psql` on the host:
+  native Read/Grep/Edit, never a Gortex edit tool). **Test DSNs are NOT in your environment**: nothing loads the
+  symlinked `.env` for you, and without `HTUI_TEST_DATABASE_URL` every Postgres suite returns early and passes
+  having tested nothing. Prefix every cargo test command with `set -a; . ./.env; set +a;` (in the same shell
+  command), and prefix cargo with `env -u RUSTUP_TOOLCHAIN` so the repo's pinned 1.98.1 is used. No `psql` on the host:
   `docker exec -i htui-postgres-test psql -U postgres`.
 - Docker-live tests: `cargo nextest run -p htui-agent --all-features --run-ignored only -E 'test(/^docker_live::/)'`
   (they are `#[ignore]`d; they need the local docker daemon, which is running).
