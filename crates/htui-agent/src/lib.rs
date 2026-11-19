@@ -110,6 +110,7 @@ pub mod cli;
 #[cfg(feature = "test-support")]
 pub mod conformance;
 pub mod contained;
+pub mod docker;
 pub mod driver;
 pub mod error;
 pub mod event;

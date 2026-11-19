@@ -1,0 +1,153 @@
+//! Docker targets (MOD-44): a run's clone lives in a container on this box, reached through the
+//! docker CLI.
+//!
+//! - [`cli::DockerCli`] runs the `docker` client under the shared target-channel supervision and
+//!   tells docker's own failures from a command's answer ([`cli::classify`]).
+//! - [`channel::DockerChannel`] is the [`TargetChannel`](crate::target_channel::TargetChannel)
+//!   into one container: every exec runs under a wrapper that lets a deadline kill the command's
+//!   whole process group inside the container.
+//! - `testkit` (feature `test-support`, Unix) is a fake docker CLI for tests without a daemon.
+//!
+//! Every name htui gives a container or a volume is derived ([`run_name`], [`home_volume`],
+//! [`probe_name`]), and every one carries the labels below, so nothing is stored to find them
+//! again and a sweep never touches what another box, or a person, made.
+
+use htui_core::model::{RunId, TargetId};
+
+pub mod channel;
+pub mod cli;
+#[cfg(all(feature = "test-support", unix))]
+pub mod testkit;
+
+/// Where a run's volume is mounted, and every exec's working directory: a relative
+/// `htui-runs/<run>/<repo>` resolves to `/htui/htui-runs/<run>/<repo>`.
+pub const RUN_ROOT: &str = "/htui";
+
+/// `HOME` inside a container: the target's home volume, where logins live.
+pub const HOME_DIR: &str = "/home/htui";
+
+/// Where this box's `htui` is bind-mounted, read-only, in a run or probe container.
+pub const HELPER_PATH: &str = "/opt/htui/bin/htui";
+
+/// The label naming the box that made a container or volume (its `BoxId`).
+pub const LABEL_BOX: &str = "htui.box";
+/// The label saying what a container or volume is for: [`ROLE_RUN`], [`ROLE_PROBE`] or
+/// [`ROLE_HOME`].
+pub const LABEL_ROLE: &str = "htui.role";
+/// The label naming the run a run container or volume belongs to.
+pub const LABEL_RUN: &str = "htui.run";
+/// The label naming the target a container or volume belongs to.
+pub const LABEL_TARGET: &str = "htui.target";
+
+/// [`LABEL_ROLE`] of a run container and its volume.
+pub const ROLE_RUN: &str = "run";
+/// [`LABEL_ROLE`] of a probe container.
+pub const ROLE_PROBE: &str = "probe";
+/// [`LABEL_ROLE`] of a target's home volume.
+pub const ROLE_HOME: &str = "home";
+
+/// The run container's name, which is also its volume's: `htui-run-<run>`.
+#[must_use]
+pub fn run_name(run: RunId) -> String {
+    format!("htui-run-{run}")
+}
+
+/// The target's home volume: `htui-home-<target>`.
+#[must_use]
+pub fn home_volume(target: TargetId) -> String {
+    format!("htui-home-{target}")
+}
+
+/// The target's probe container: `htui-probe-<target>`.
+#[must_use]
+pub fn probe_name(target: TargetId) -> String {
+    format!("htui-probe-{target}")
+}
+
+/// No usable docker CLI on this box; `detail` says what was tried.
+#[must_use]
+pub fn no_docker_cli(detail: &str) -> String {
+    format!(
+        "no usable docker CLI on this box ({detail}): htui drives containers through the docker \
+         CLI, and podman alone is not driven"
+    )
+}
+
+/// The docker daemon did not answer; `line` is docker's own (escaped) line.
+#[must_use]
+pub fn docker_unreachable(line: &str) -> String {
+    format!("the docker daemon cannot be reached from this box: {line}")
+}
+
+/// `container` does not exist (any more).
+#[must_use]
+pub fn container_gone(container: &str) -> String {
+    format!("container {container} does not exist: it was removed, or never created")
+}
+
+/// `container` exists but is not running (exited, created or paused).
+#[must_use]
+pub fn container_stopped(container: &str) -> String {
+    format!("container {container} is not running")
+}
+
+/// `program` is not on the `PATH` inside `container`.
+#[must_use]
+pub fn program_not_found(program: &str, container: &str) -> String {
+    format!("{program} is not installed in container {container} (not found on its PATH)")
+}
+
+/// `docker <verb>` failed; `line` is the first line docker said, escaped.
+#[must_use]
+pub fn docker_failed(verb: &str, line: &str) -> String {
+    format!("docker {verb} failed: {line}")
+}
+
+/// `text` with every control character (C0, DEL, C1) and the two Unicode line separators
+/// written as `\u{..}`, so docker's stderr can neither move a terminal's cursor nor start a line
+/// of its own in a sentence a person reads. A copy of `htui_orch`'s `target::util::escape_controls`,
+/// which this crate cannot depend on.
+pub(crate) fn escape_controls(text: &str) -> String {
+    use std::fmt::Write as _;
+
+    let mut escaped = String::with_capacity(text.len());
+    for c in text.chars() {
+        if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') {
+            let _ = write!(escaped, "\\u{{{:x}}}", u32::from(c));
+        } else {
+            escaped.push(c);
+        }
+    }
+    escaped
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_are_derived_from_the_ids() {
+        let run = RunId::from_uuid(uuid::Uuid::from_u128(1));
+        let target = TargetId::from_uuid(uuid::Uuid::from_u128(2));
+        assert_eq!(
+            run_name(run),
+            "htui-run-00000000-0000-0000-0000-000000000001"
+        );
+        assert_eq!(
+            home_volume(target),
+            "htui-home-00000000-0000-0000-0000-000000000002"
+        );
+        assert_eq!(
+            probe_name(target),
+            "htui-probe-00000000-0000-0000-0000-000000000002"
+        );
+    }
+
+    #[test]
+    fn controls_are_escaped() {
+        assert_eq!(
+            escape_controls("a\x1b[2Jb\nc\u{2028}"),
+            "a\\u{1b}[2Jb\\u{a}c\\u{2028}"
+        );
+    }
+}
