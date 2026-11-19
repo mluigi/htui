@@ -248,7 +248,7 @@ pub(crate) fn changed_elsewhere(retry: Option<&str>) -> String {
 }
 
 /// What the pane says with no section registered (only a test registers none; `register_all`
-/// registers twelve).
+/// registers thirteen).
 const NO_SECTIONS: &str = "No settings sections in this build.";
 /// The next step of [`NO_SECTIONS`].
 const NO_SECTIONS_NEXT: &str = "Install a build of htui that registers them.";

@@ -13,8 +13,10 @@
 //! form on the source row and the kind form on a kind (one-container kinds edit every field,
 //! a kind of several containers its name, versions, default version and tag pattern only), `d`
 //! asks before deleting a person's kind; a bundled kind is never deleted. A save runs the
-//! store's own rule ([`ComponentKindSpec::refusal`]) first, so a refused spec is never sent; an
+//! store's own rule ([`refusal`]) first, so a refused spec is never sent; an
 //! edit carries the `updated_at` its form opened on, and a spent token reloads the form.
+//!
+//! [`refusal`]: htui_core::model::ComponentKindSpec::refusal
 
 use core::cell::Cell;
 
