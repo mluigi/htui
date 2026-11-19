@@ -873,6 +873,21 @@ items it follows are done.
   published there, a real-registry update (Docker Hub, ghcr, mcr, gcr; floci images and tags), the merged-tree
   Postgres gate. M2 (components, compose, env files, sub-tab, wizard) and M3 (start/stop, passwords, Infisical
   writes, run env, prepare stage) open.
+  **M2 in progress, stopped by the maintainer (hr/MOD-117, 2026-11-19):** plan
+  `.claude/plans/mod-117-m2-components-compose.plan.md` (fact-checked, architect deltas folded; maintainer: one env
+  file per project `.htui/<word>.env`, URL host `127.0.0.1`), briefs in `….briefs/`. Built: T1 model, `ComponentStore`
+  and MemStore (`9b66cf71`..`9a5f1be9`, verifier passed), T2 compose/env generators and port picker (`ffad274a`,
+  verifier passed), T3 migration 0054, PgStore, Writer (`e85e9be8`, `bb489c4e`; htui-store `it` 541/542, only the known
+  `cache::the_spawned_refresher_passes_and_follows_the_scope` flake), T4 worker requests and `.htui/` files
+  (`0def7d3b`), T5 sub-tabs and the components sub-tab (`deca1836`..`346ba53f`), T6 wizard kit and add-component
+  wizard (`0c93e23c`, `11a1a874`; tests and snapshots in WIP `a34e6d37`, unchecked). **To finish M2:** run T6's brief
+  Check block and read the four new `it__workspaces_wizard__*` snapshots and the moved `chooser_100` one; run the gate;
+  then the review gate (`rust-reviewer`, range `dadd09ba..HEAD`, split by area if over ~5,000 lines) with the carried
+  low: `compose.rs:532` `env_file_names` can still give two projects one file name (a plain word equal to another's
+  `<word>-<id8>`); one fix round; the M2 phase note. **M3** next: its plan
+  `.claude/plans/mod-117-m3-start-stop-runs.plan.md` is a draft written against the M2 plan, not fact-checked; the
+  maintainer's answers (components start at the walk top and in the prepare stage; every step of a run gets the
+  component env) are recorded at its top.
 - [ ] **MOD-118 - Requirements in Workspaces: nesting, splits, graph** (from the UI redesign review,
   `docs/ui-redesign-findings-2026-10-15.md` §4.1 Requirements). `R-ENT-14`, `R-ENT-15`, `R-TUI-14`, `R-TUI-17`, `R-ID-6`.
   Requirements move from their own tab into Workspaces, per workspace and per project: a tree with
