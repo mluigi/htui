@@ -2281,6 +2281,7 @@ pub struct FakeToolHost {
     advertised: Mutex<Vec<String>>,
     relay: Mutex<Option<String>>,
     relayed: Mutex<Vec<RelayedCall>>,
+    shells: Mutex<Vec<bool>>,
 }
 
 /// MOD-44 M2 P24: one [`ToolHost::relayed`] call the [`FakeToolHost`] saw.
@@ -2316,6 +2317,19 @@ impl FakeToolHost {
     #[must_use]
     pub fn relayed_calls(&self) -> Vec<RelayedCall> {
         self.relayed
+            .lock()
+            .expect("no panic holds the fake tool host's lock")
+            .clone()
+    }
+
+    /// MOD-44 P29a: for every lease [`ToolHost::open_placed`] lent, in order, whether it was
+    /// given a shell.
+    ///
+    /// # Panics
+    /// When a lock is poisoned, which no case does.
+    #[must_use]
+    pub fn placed_shells(&self) -> Vec<bool> {
+        self.shells
             .lock()
             .expect("no panic holds the fake tool host's lock")
             .clone()
@@ -2437,6 +2451,20 @@ impl ToolHost for FakeToolHost {
             live.fetch_sub(1, Ordering::SeqCst);
         })
         .with_tools(advertised))
+    }
+
+    /// MOD-44 P29a: [`open`](ToolHost::open), recording whether a shell was given.
+    fn open_placed(
+        &self,
+        scope: ToolScope,
+        shell: Option<Arc<dyn crate::verify::CommandShell>>,
+    ) -> std::result::Result<ToolLease, ToolHostError> {
+        let lease = self.open(scope)?;
+        self.shells
+            .lock()
+            .expect("no panic holds the fake tool host's lock")
+            .push(shell.is_some());
+        Ok(lease)
     }
 
     fn close(&self) {
@@ -6544,5 +6572,64 @@ mod tests {
                 address: "/opt/htui/mcp.sock".to_owned(),
             }]
         );
+    }
+
+    /// MOD-44 P29a: the fake tool host records, per placed lease, whether a shell was given.
+    #[test]
+    fn the_fake_tool_host_records_whether_a_lease_was_placed() {
+        use std::sync::Arc;
+
+        use htui_agent::error::DriverError;
+
+        use super::FakeToolHost;
+        use crate::tools::ToolHost as _;
+        use crate::verify::PlacedShell;
+
+        #[derive(Debug)]
+        struct Nowhere;
+
+        impl htui_agent::placement::LaunchDecorator for Nowhere {
+            fn describe(&self) -> String {
+                "nowhere".to_owned()
+            }
+
+            fn wrap(
+                &self,
+                _: &htui_agent::launch::ResolvedLaunch,
+                _: &std::path::Path,
+                _: bool,
+            ) -> htui_agent::Result<htui_agent::placement::Wrapped> {
+                Err(DriverError::Spawn("nowhere".to_owned()))
+            }
+        }
+
+        let scope = crate::tools::ToolScope {
+            run_id: htui_core::model::RunId::new(),
+            step_id: StepId::new(),
+            project_id: ids::PROJECT_HTUI,
+            workspace_id: None,
+            item_id: None,
+            box_id: ids::BOX,
+            user: ids::USER,
+            fence: htui_core::store::StepFence::Unleased,
+            output_kind: None,
+            hostname: htui_core::prompt::render::HostnameLine::Omitted,
+            command_queue: true,
+            cwd: std::env::temp_dir(),
+            extra_dirs: Vec::new(),
+            transport: htui_core::model::Transport::Acp,
+            toolbox_writes: false,
+        };
+        let host = FakeToolHost::default();
+        let _local = host.open_placed(scope.clone(), None).expect("a lease");
+        let _placed = host
+            .open_placed(
+                scope.clone(),
+                Some(Arc::new(PlacedShell::new(Arc::new(Nowhere)))),
+            )
+            .expect("a lease");
+        let _plain = host.open(scope).expect("a lease");
+        assert_eq!(host.placed_shells(), [false, true]);
+        assert_eq!(host.opened().len(), 3);
     }
 }
