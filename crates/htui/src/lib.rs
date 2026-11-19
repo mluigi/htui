@@ -14,6 +14,7 @@ pub mod agent_worker;
 pub mod app;
 pub mod box_settings;
 pub mod catalogue;
+pub mod child_probe_cmd;
 pub mod claude_emit;
 pub mod cli;
 pub mod concepts;
@@ -115,6 +116,11 @@ pub async fn run(args: cli::Args) -> anyhow::Result<()> {
         // MOD-11 D6, blueprint H-24: first, before any subscriber or print. Stdout is the
         // protocol, so nothing here logs; `main` prints a failure on stderr.
         return mcp_cmd::run().await.map_err(anyhow::Error::from);
+    }
+    if matches!(args.command, Some(cli::Command::ChildProbe)) {
+        // MOD-44 P13: beside `mcp`, before any subscriber, for the same reason: stdout is the
+        // report. It writes no log file and touches no keyring, store or cache.
+        return child_probe_cmd::run().await.map_err(anyhow::Error::from);
     }
     if let Some(cli::Command::Worker(worker)) = args.command.clone() {
         // The worker installs its own subscriber (stderr without `--log`), MOD-41 plan D14.

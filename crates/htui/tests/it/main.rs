@@ -17,6 +17,7 @@ mod chat_live_agy;
 mod chat_live_cli;
 mod chat_offline;
 mod chat_usage_pg;
+mod child_probe_cmd;
 mod claude_plugin;
 mod concepts_search;
 mod connection;
