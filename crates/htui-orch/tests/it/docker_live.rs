@@ -18,18 +18,38 @@
 //! container binds is a stand-in that is never run. The graph's steps commit nothing (decision B),
 //! so a case commits in the clone itself, through the run's channel into the container. A guard
 //! removes every container and volume labelled with the case's target, even when the case fails.
+//!
+//! MOD-44 M2 T11: [`Fixture::with_sessions`] gives the host [`SessionMounts`] (a relay socket of
+//! this box, bound by a listener the fixture holds, through a [`FakeToolHost`]) and the engine a
+//! [`Live`] agent. A placed session's launch is wrapped by its place's decorator and the docker
+//! client this box would spawn is run for real, as an adapter would: [`Agent::Commit`] writes
+//! and commits one file in each repository under the session's directory in the container,
+//! [`Agent::Hang`] runs a `sleep` there until the walk is cancelled. The cases run a whole run
+//! with a `worktree` and a `local` phase, check who owns the run volume's files, cancel a run
+//! mid-session, and make a run's container again under a changed relay.
 #![cfg(target_os = "linux")]
 
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
+use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::process::{Command as Process, Output, Stdio};
-use std::sync::{Arc, LazyLock};
-use std::time::Duration;
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use htui_agent::docker::cli::DockerCli;
-use htui_agent::docker::container::{DockerHost, HostUser};
-use htui_agent::docker::{LABEL_RUN, LABEL_TARGET, home_volume, run_name};
+use htui_agent::docker::container::{DockerHost, HostUser, RELAY_SOCKET, SessionMounts};
+use htui_agent::docker::{
+    HELPER_PATH, LABEL_RELAY, LABEL_RUN, LABEL_TARGET, RUN_ROOT, home_volume, run_name,
+};
+use htui_agent::driver::{
+    AgentDriver, AgentSession, AgentSessionRef, DriverCaps, DriverFuture, McpServerSpec,
+    PermissionAnswer, PermissionRequestId, SessionSpec,
+};
+use htui_agent::error::DriverError;
+use htui_agent::event::DriverEnvelope;
+use htui_agent::launch::{ResolvedLaunch, Spawned, StopSignal};
+use htui_agent::record::{Control, Signal, control_channel};
 use htui_agent::target_channel::{ExecSpec, StdinFrom, StdoutTo, TargetChannel as _};
 use htui_core::fixtures::ids;
 use htui_core::model::{
@@ -41,18 +61,20 @@ use htui_core::model::{
 };
 use htui_core::scrub::MinimalScrubber;
 use htui_core::store::{CasOutcome, MemStore, ReadStore as _, WriteStore as _};
-use htui_orch::command::{Command, CommandOutcome};
+use htui_orch::command::{Command, CommandOutcome, EngineError};
 use htui_orch::engine::target::CollectReport;
 use htui_orch::engine::{DeadWalks, Engine, EngineParts, FirstCandidate, SessionKey};
-use htui_orch::fake::{FakeOrchestrator, ScriptedStep};
+use htui_orch::fake::{FAKE_ADDR_ENV, FakeOrchestrator, FakeToolHost, ScriptedStep};
 use htui_orch::isolate::Clock as _;
 use htui_orch::isolate::git::Cli;
 use htui_orch::isolate::git::testkit::repo_with_one_commit;
 use htui_orch::isolate::{GixIsolator, IsolatorConfig, RepoCheckout};
 use htui_orch::secrets::RunSecrets;
 use htui_orch::skip_without_git;
-use htui_orch::target::docker::docker_targets;
+use htui_orch::target::docker::{docker_targets, relay_source};
 use htui_orch::target::ops::{ChannelTargets, run_branch, target_dir};
+use htui_orch::target::snapshot::snapshots_dir;
+use htui_orch::tools::{ToolHost, ToolHostError, ToolLease, ToolScope};
 use htui_orch::verify::{ShellVerifier, VERIFY_CLASS};
 
 use crate::write_executable::write_executable;
@@ -147,15 +169,28 @@ fn image_id(program: &Path, image: &str) -> String {
     docker_ok(program, &inspect)
 }
 
-/// An `Engine` over `$fix`'s store, graphs and driver, the production isolator and verifier,
-/// and the docker [`ChannelTargets`], bound to `$engine` while `$body` is evaluated
-/// (`target_docker`'s `with_engine`).
+/// An `Engine` over `$fix`'s store, graphs and the [`Live`] agent, the production isolator and
+/// verifier, its tool host and its control, and the docker [`ChannelTargets`], bound to
+/// `$engine` while `$body` is evaluated (`target_docker`'s `with_engine`).
 macro_rules! with_engine {
     ($fix:expr, |$engine:ident| $body:expr) => {{
         let fix: &Fixture = $fix;
         let graphs = fix.orch.graphs();
-        let driver =
-            |_candidate: &SnapshotCandidate, key: &SessionKey<'_>| fix.orch.driver_for_key(key);
+        let driver = |_candidate: &SnapshotCandidate, key: &SessionKey<'_>| {
+            Box::new(Live {
+                inner: fix.orch.driver_for_key(key),
+                // A part's phase reads `<node>/<part>`: the label names a file.
+                label: (key.fanout_index >= 0).then(|| {
+                    format!("{}-{}-{}", key.phase, key.attempt, key.fanout_index)
+                        .replace(|c: char| !c.is_ascii_alphanumeric() && c != '-', "_")
+                }),
+                agent: fix.agent,
+                program: fix.program.clone(),
+                sessions: Arc::clone(&fix.sessions),
+                hung: Arc::clone(&fix.hung),
+            }) as Box<dyn AgentDriver>
+        };
+        let control = |_run: RunId| fix.control.clone();
         let scrubber = MinimalScrubber::new([]);
         let secrets = RunSecrets::none();
         let dead_walks = DeadWalks::new();
@@ -182,7 +217,7 @@ macro_rules! with_engine {
             sink: &fix.orch,
             driver: &driver,
             policy: &htui_orch::ask_policy,
-            control: &htui_orch::never_cancelled,
+            control: &control,
             scrubber: &scrubber,
             secrets: &secrets,
             app,
@@ -192,7 +227,10 @@ macro_rules! with_engine {
             dead_walks: &dead_walks,
             user: fix.orch.user(),
             tails: htui_orch::Tails::Walk,
-            tools: None,
+            tools: fix
+                .tools
+                .as_ref()
+                .map(|tools| Arc::clone(tools) as Arc<dyn ToolHost>),
             targets: Some(&fix.targets),
         });
         $body
@@ -219,10 +257,70 @@ struct Fixture {
     verifier: ShellVerifier,
     targets: ChannelTargets,
     git: Cli,
+    /// The temporary directory, canonical.
+    root: PathBuf,
+    /// The targets' scratch directory on this box: the snapshots are under it.
+    scratch: PathBuf,
+    /// The engine's tool host with [`SessionMounts`] (MOD-44 M2); `None` is M1's fixture.
+    tools: Option<Arc<Tools>>,
+    /// The relay sockets the tool host answers, bound so docker can mount them.
+    _relays: Vec<UnixListener>,
+    /// What a placed session does.
+    agent: Agent,
+    /// The sessions the [`Live`] agent started, in order.
+    sessions: Arc<Mutex<Vec<Session>>>,
+    /// What the [`Agent::Hang`] session saw of its cancel.
+    hung: Arc<Mutex<Hung>>,
+    /// The walks' signal: [`Signal::Cancel`] stops them.
+    signal: tokio::sync::watch::Sender<Signal>,
+    control: Control,
+}
+
+/// The relay socket the fixture's tool host answers first: `<tmp>/mcp/s`.
+const RELAY_ONE: &str = "mcp/s";
+
+/// The relay socket [`Fixture::set_relay`] moves it to: `<tmp>/mcp2/s`.
+const RELAY_TWO: &str = "mcp2/s";
+
+/// Every phase in `worktree` isolation.
+fn all_worktree(phase: &mut StepGraphPhase) {
+    phase.isolation = Some(Isolation::Worktree);
+}
+
+/// The phases at an odd position in `local` isolation, the others in `worktree`.
+fn worktree_and_local(phase: &mut StepGraphPhase) {
+    phase.isolation = Some(if phase.position % 2 == 1 {
+        Isolation::Local
+    } else {
+        Isolation::Worktree
+    });
 }
 
 impl Fixture {
+    /// M1's fixture: no [`SessionMounts`], so the run's sessions run on this box.
     async fn new(git: &Cli, program: PathBuf) -> Self {
+        Self::build(git, program, None, all_worktree).await
+    }
+
+    /// The fixture whose host has [`SessionMounts`] (MOD-44 M2): the relay over a
+    /// [`FakeToolHost`] answering `<tmp>/`[`RELAY_ONE`], a socket the fixture binds, and the run
+    /// directories under `<tmp>/sessions`. A placed session is `agent`'s; `phases` edits each
+    /// phase of `FEAT-3`'s graph.
+    async fn with_sessions(
+        git: &Cli,
+        program: PathBuf,
+        agent: Agent,
+        phases: fn(&mut StepGraphPhase),
+    ) -> Self {
+        Self::build(git, program, Some(agent), phases).await
+    }
+
+    async fn build(
+        git: &Cli,
+        program: PathBuf,
+        sessions: Option<Agent>,
+        phases: fn(&mut StepGraphPhase),
+    ) -> Self {
         let orch = FakeOrchestrator::demo();
         orch.store
             .finish_run(ids::RUN_2, RunStatus::Cancelled, None, orch.clock.now())
@@ -283,7 +381,7 @@ impl Fixture {
             .await
             .expect("both ids name rows");
         repoint(&orch.store, ids::HTUI_FEAT_3, |phase| {
-            phase.isolation = Some(Isolation::Worktree);
+            phases(phase);
             phase.gate = Gate::Never;
         })
         .await;
@@ -356,18 +454,35 @@ impl Fixture {
             Arc::new(MinimalScrubber::new([])),
             Arc::new(htui_orch::isolate::SystemClock),
         );
-        let host = Arc::new(DockerHost::new(
+        let mut host = DockerHost::new(
             DockerCli::at(&program),
             orch.box_id(),
             HostUser::current().expect("linux"),
             helper,
-        ));
+        );
+        let mut relays = Vec::new();
+        let tools = sessions.map(|_| {
+            for socket in [RELAY_ONE, RELAY_TWO] {
+                let socket = root.join(socket);
+                std::fs::create_dir_all(socket.parent().expect("a parent")).expect("a directory");
+                relays.push(UnixListener::bind(&socket).expect("the relay socket binds"));
+            }
+            Arc::new(Tools::new(&root.join(RELAY_ONE).to_string_lossy()))
+        });
+        if let Some(tools) = &tools {
+            host = host.with_sessions(SessionMounts {
+                relay: Some(relay_source(Arc::clone(tools) as Arc<dyn ToolHost>)),
+                run_dirs: root.join("sessions"),
+            });
+        }
+        let host = Arc::new(host);
         let targets = docker_targets(
             Arc::clone(&host),
             git.clone(),
             BTreeMap::from([(core, path.clone())]),
-            scratch,
+            scratch.clone(),
         );
+        let (signal, control) = control_channel();
         Self {
             orch,
             _dir: dir,
@@ -381,7 +496,112 @@ impl Fixture {
             verifier,
             targets,
             git: git.clone(),
+            root,
+            scratch,
+            tools,
+            _relays: relays,
+            agent: sessions.unwrap_or(Agent::Commit),
+            sessions: Arc::new(Mutex::new(Vec::new())),
+            hung: Arc::new(Mutex::new(Hung::default())),
+            signal,
+            control,
         }
+    }
+
+    /// The tool host's relay address from now on: `<tmp>/`[`RELAY_TWO`].
+    fn set_relay(&self) -> String {
+        let tools = self.tools.as_ref().expect("a fixture with sessions");
+        let address = self.root.join(RELAY_TWO).to_string_lossy().into_owned();
+        *tools.current.lock().unwrap_or_else(PoisonError::into_inner) =
+            Arc::new(FakeToolHost::default().with_relay_address(&address));
+        address
+    }
+
+    /// The sessions the agent started, in order.
+    fn sessions(&self) -> Vec<Session> {
+        self.sessions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// `run`'s directory on this box, which its container mounts at `RUN_DIR`.
+    fn run_dir(&self, run: RunId) -> PathBuf {
+        self.root.join("sessions").join(run_name(run))
+    }
+
+    /// The clone of `core` in the run's container, absolute.
+    fn clone_there(&self, run: RunId) -> PathBuf {
+        Path::new(RUN_ROOT).join(target_dir(run, self.core))
+    }
+
+    /// `docker container inspect -f <format>` of the run's container, which must exist.
+    fn inspect(&self, run: RunId, format: &str) -> String {
+        docker_ok(
+            &self.program,
+            &["container", "inspect", "-f", format, &run_name(run)],
+        )
+    }
+
+    /// Every `run_step_tree` path of the run's agent steps.
+    async fn tree_paths(&self, run: RunId) -> Vec<PathBuf> {
+        let mut paths = Vec::new();
+        for step in self.orch.steps(run).await {
+            if step.role == StepRole::Stage {
+                continue;
+            }
+            for tree in self
+                .orch
+                .store
+                .step_trees(step.id)
+                .await
+                .expect("MemStore never fails a read")
+            {
+                paths.push(PathBuf::from(tree.path));
+            }
+        }
+        paths
+    }
+
+    /// The `(repo, source)` of every excerpt root the run's prompts recorded.
+    async fn excerpt_roots(&self, run: RunId) -> Vec<(String, String)> {
+        let mut roots = Vec::new();
+        for step in self.orch.steps(run).await {
+            let Some(record) = step.trim_record else {
+                continue;
+            };
+            let Some(listed) = record["excerpts"]["roots"].as_array() else {
+                continue;
+            };
+            roots.extend(listed.iter().map(|root| {
+                (
+                    root["repo"].as_str().unwrap_or_default().to_owned(),
+                    root["source"].as_str().unwrap_or_default().to_owned(),
+                )
+            }));
+        }
+        roots
+    }
+
+    /// Waits until the [`Agent::Hang`] session's `sleep` runs in `run`'s container, then cancels
+    /// every walk; whether it was seen running. The cancel is sent even when it was not, so the
+    /// walk never hangs the case.
+    async fn cancel_once_running(&self, run: RunId) -> bool {
+        let needle = lock(&self.hung).needle.clone();
+        let deadline = tokio::time::Instant::now() + HANG_LIMIT;
+        let mut seen = false;
+        while tokio::time::Instant::now() < deadline {
+            if processes_inside(&self.program, &run_name(run), &needle)
+                .await
+                .is_ok_and(|found| !found.is_empty())
+            {
+                seen = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        self.signal.send_replace(Signal::Cancel { grace: GRACE });
+        seen
     }
 
     /// `FEAT-3` enqueued on the driven target and claimed, parked at collect: prepare made the
@@ -771,4 +991,691 @@ async fn cancelling_a_parked_run_leaves_no_container() {
         &["ps", "-aq", "--filter", &format!("label={LABEL_RUN}={run}")],
     );
     assert_eq!(left, "", "no container of the run is left");
+}
+
+// -- MOD-44 M2 T11: agents in the container ------------------------------------------------------
+
+/// How long a case waits for the hanging session's `sleep` to show in the container: prepare
+/// makes the container and seeds the clone first.
+const HANG_LIMIT: Duration = Duration::from_secs(180);
+
+/// The grace a cancel gives the hanging session before its tree is killed.
+const GRACE: Duration = Duration::from_secs(10);
+
+/// How long the processes of a killed group may take to leave `/proc`.
+const SETTLE: Duration = Duration::from_secs(10);
+
+/// What [`Agent::Commit`] runs in a session's directory in the container: `$1` the label, one
+/// file `<label>.txt` written and committed in the directory when it is a repository, else in
+/// each repository directly under it; each one's directory printed.
+const COMMIT_SCRIPT: &str = r#"l=$1
+if [ -e .git ]; then set -- .; else set -- *; fi
+for d in "$@"; do
+  [ -e "$d/.git" ] || continue
+  printf '%s\n' "$l" >"$d/$l.txt" || exit 1
+  git -C "$d" add -- . || exit 1
+  git -C "$d" -c user.name=Agent -c user.email=agent@localhost -c commit.gpgsign=false commit --quiet -m "$l" || exit 1
+  echo "$d"
+done"#;
+
+/// Every process's command line in a container, one per line, its arguments joined by spaces.
+const LIST_SCRIPT: &str =
+    r#"for f in /proc/[0-9]*/cmdline; do tr '\000' ' ' <"$f" 2>/dev/null; echo; done"#;
+
+/// What a placed session's agent does in the container.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Agent {
+    /// [`COMMIT_SCRIPT`] with the session's label (a judge call, with none, runs `true`), then
+    /// the scripted session plays.
+    Commit,
+    /// `sleep` until the walk is cancelled: a session that never ends on its own.
+    Hang,
+}
+
+/// The engine's tool host, a [`FakeToolHost`] that [`Fixture::set_relay`] swaps for one with
+/// another relay address (`target_docker`'s).
+#[derive(Debug)]
+struct Tools {
+    current: Mutex<Arc<FakeToolHost>>,
+}
+
+impl Tools {
+    fn new(address: &str) -> Self {
+        Self {
+            current: Mutex::new(Arc::new(
+                FakeToolHost::default().with_relay_address(address),
+            )),
+        }
+    }
+
+    /// The host serving now.
+    fn host(&self) -> Arc<FakeToolHost> {
+        Arc::clone(&self.current.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+}
+
+impl ToolHost for Tools {
+    fn open(&self, scope: ToolScope) -> Result<ToolLease, ToolHostError> {
+        self.host().open(scope)
+    }
+
+    fn open_placed(
+        &self,
+        scope: ToolScope,
+        shell: Option<Arc<dyn htui_orch::verify::CommandShell>>,
+    ) -> Result<ToolLease, ToolHostError> {
+        self.host().open_placed(scope, shell)
+    }
+
+    fn close(&self) {
+        self.host().close();
+    }
+
+    fn relay_address(&self) -> Result<Option<String>, ToolHostError> {
+        self.host().relay_address()
+    }
+
+    fn relayed(&self, spec: &McpServerSpec, binary: &str, address: &str) -> McpServerSpec {
+        self.host().relayed(spec, binary, address)
+    }
+}
+
+/// What the [`Live`] agent saw of one session.
+#[derive(Debug, Clone)]
+struct Session {
+    /// The session's label; `None` for a judge call.
+    label: Option<String>,
+    /// The place's decorator, described; `None` for a session on this box.
+    place: Option<String>,
+    /// The session's working directory, as the agent sees it.
+    cwd: PathBuf,
+    /// htui's own server, as the spec carries it.
+    own: Option<McpServerSpec>,
+    /// The repositories [`COMMIT_SCRIPT`] committed in, relative to `cwd`.
+    committed: Vec<String>,
+}
+
+/// What the [`Agent::Hang`] session saw of its cancel.
+#[derive(Debug, Default)]
+struct Hung {
+    /// How long its `sleep` asks for: unique to the case, so its command line is too.
+    secs: u64,
+    /// `sleep <secs>`: in the wrapper's, the `sleep`'s and the client's command lines.
+    needle: String,
+    /// The docker client's pid on this box.
+    client: Option<u32>,
+    /// Whether the client exited within the grace, after the interrupt alone.
+    interrupted: Option<bool>,
+    /// The container's processes still holding [`Self::needle`] after the kill; `Err` when they
+    /// could not be listed.
+    left_inside: Option<Result<Vec<String>, String>>,
+}
+
+/// `lock`'s guard, a poisoned lock read through.
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The agent as an adapter carries it: a placed session's launch is wrapped by its place's
+/// decorator and the docker client this box would spawn runs for real (see [`Agent`]). A session
+/// on this box is the scripted one alone.
+#[derive(Debug)]
+struct Live {
+    inner: Box<dyn AgentDriver>,
+    label: Option<String>,
+    agent: Agent,
+    /// The docker CLI, for the hanging session's own look into the container.
+    program: PathBuf,
+    sessions: Arc<Mutex<Vec<Session>>>,
+    hung: Arc<Mutex<Hung>>,
+}
+
+impl AgentDriver for Live {
+    fn name(&self) -> &str {
+        self.inner.name()
+    }
+
+    fn caps(&self) -> DriverCaps {
+        self.inner.caps()
+    }
+
+    fn start<'a>(
+        &'a self,
+        spec: SessionSpec,
+        prompt: String,
+    ) -> DriverFuture<'a, Box<dyn AgentSession>> {
+        Box::pin(async move {
+            let mut seen = Session {
+                label: self.label.clone(),
+                place: None,
+                cwd: spec.cwd.clone(),
+                own: spec.mcp.first().cloned(),
+                committed: Vec::new(),
+            };
+            let Some(place) = &spec.place else {
+                lock(&self.sessions).push(seen);
+                return self.inner.start(spec, prompt).await;
+            };
+            let described = place.decorator.describe();
+            let container = described
+                .strip_prefix("container ")
+                .expect("a docker place describes its container")
+                .to_owned();
+            seen.place = Some(described);
+            match self.agent {
+                Agent::Commit => {
+                    let launch = match &self.label {
+                        Some(label) => launch(
+                            "sh",
+                            &["-c", COMMIT_SCRIPT, "htui-live-agent", label.as_str()],
+                        ),
+                        None => launch("true", &[]),
+                    };
+                    let wrapped = place
+                        .decorator
+                        .wrap(&launch, &spec.cwd, true)
+                        .expect("the launch is carried into the container");
+                    let out = tokio::process::Command::new(&wrapped.local.command)
+                        .args(&wrapped.local.args)
+                        .envs(&wrapped.local.env)
+                        .current_dir(&wrapped.local_cwd)
+                        .stdin(Stdio::null())
+                        .output()
+                        .await
+                        .expect("the docker client runs");
+                    assert!(
+                        out.status.success(),
+                        "the session's exec in {}: {}: {}",
+                        spec.cwd.display(),
+                        out.status,
+                        String::from_utf8_lossy(&out.stderr)
+                    );
+                    seen.committed = String::from_utf8_lossy(&out.stdout)
+                        .lines()
+                        .map(str::to_owned)
+                        .collect();
+                    lock(&self.sessions).push(seen);
+                    self.inner.start(spec, prompt).await
+                }
+                Agent::Hang => {
+                    let (secs, needle) = {
+                        let hung = lock(&self.hung);
+                        (hung.secs, hung.needle.clone())
+                    };
+                    let wrapped = place
+                        .decorator
+                        .wrap(&launch("sleep", &[&secs.to_string()]), &spec.cwd, true)
+                        .expect("the launch is carried into the container");
+                    let spawned = htui_agent::launch::spawn(&wrapped.local, &wrapped.local_cwd)
+                        .await
+                        .expect("the docker client spawns")
+                        .with_remote(Arc::clone(&wrapped.remote));
+                    lock(&self.hung).client = spawned.pid();
+                    lock(&self.sessions).push(seen);
+                    Ok(Box::new(Hanging {
+                        spawned,
+                        program: self.program.clone(),
+                        container,
+                        needle,
+                        hung: Arc::clone(&self.hung),
+                        ended: false,
+                    }) as Box<dyn AgentSession>)
+                }
+            }
+        })
+    }
+}
+
+/// A launch of `command` with `args` and no environment of its own.
+fn launch(command: &str, args: &[&str]) -> ResolvedLaunch {
+    ResolvedLaunch {
+        command: command.to_owned(),
+        args: args.iter().map(|arg| (*arg).to_owned()).collect(),
+        env: BTreeMap::new(),
+        env_remove: Vec::new(),
+    }
+}
+
+/// The [`Agent::Hang`] session: no event until it is cancelled. Its cancel is an adapter's:
+/// the interrupt first, the tree killed after the grace; then it lists what is left of its
+/// `sleep` in the container, before the run's end removes the container.
+#[derive(Debug)]
+struct Hanging {
+    spawned: Spawned,
+    program: PathBuf,
+    container: String,
+    needle: String,
+    hung: Arc<Mutex<Hung>>,
+    ended: bool,
+}
+
+impl AgentSession for Hanging {
+    fn session_ref(&self) -> Option<&AgentSessionRef> {
+        None
+    }
+
+    fn next_event<'a>(&'a mut self) -> DriverFuture<'a, Option<DriverEnvelope>> {
+        Box::pin(async move {
+            if self.ended {
+                return Ok(None);
+            }
+            std::future::pending().await
+        })
+    }
+
+    fn send_follow_up<'a>(&'a mut self, _text: String) -> DriverFuture<'a, ()> {
+        Box::pin(async { Err(DriverError::Closed) })
+    }
+
+    fn answer_permission<'a>(
+        &'a mut self,
+        _request_id: PermissionRequestId,
+        _answer: PermissionAnswer,
+    ) -> DriverFuture<'a, ()> {
+        Box::pin(async { Err(DriverError::Closed) })
+    }
+
+    fn cancel<'a>(&'a mut self, grace: Duration) -> DriverFuture<'a, ()> {
+        Box::pin(async move {
+            let _ = self.spawned.signal(StopSignal::Interrupt);
+            let interrupted = matches!(
+                tokio::time::timeout(grace, self.spawned.wait()).await,
+                Ok(Ok(_))
+            );
+            let _ = self.spawned.kill_tree().await;
+            let left = settled_inside(&self.program, &self.container, &self.needle).await;
+            let mut hung = lock(&self.hung);
+            hung.interrupted = Some(interrupted);
+            hung.left_inside = Some(left);
+            drop(hung);
+            self.ended = true;
+            Ok(())
+        })
+    }
+}
+
+/// The command lines in `container` that hold `needle`.
+async fn processes_inside(
+    program: &Path,
+    container: &str,
+    needle: &str,
+) -> Result<Vec<String>, String> {
+    let out = tokio::process::Command::new(program)
+        .args(["exec", container, "sh", "-c", LIST_SCRIPT])
+        .stdin(Stdio::null())
+        .output()
+        .await
+        .map_err(|err| format!("docker exec did not run: {err}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "docker exec failed ({}): {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter(|line| line.contains(needle))
+        .map(str::to_owned)
+        .collect())
+}
+
+/// [`processes_inside`], polled for [`SETTLE`] until none is left: a killed group leaves
+/// `/proc` once its parent reaps it.
+async fn settled_inside(
+    program: &Path,
+    container: &str,
+    needle: &str,
+) -> Result<Vec<String>, String> {
+    let deadline = tokio::time::Instant::now() + SETTLE;
+    loop {
+        let left = processes_inside(program, container, needle).await;
+        if left.as_ref().is_ok_and(Vec::is_empty) || tokio::time::Instant::now() >= deadline {
+            return left;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+/// The command lines on this box that hold `needle`: the docker client's, and, under a docker
+/// whose containers share this box's kernel, the container's processes as this box sees them.
+fn processes_here(needle: &str) -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    entries
+        .filter_map(Result::ok)
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.bytes().all(|b| b.is_ascii_digit()))
+        })
+        .filter_map(|entry| std::fs::read(entry.path().join("cmdline")).ok())
+        .map(|bytes| {
+            let line: Vec<u8> = bytes
+                .into_iter()
+                .map(|b| if b == 0 { b' ' } else { b })
+                .collect();
+            String::from_utf8_lossy(&line).into_owned()
+        })
+        .filter(|line| line.contains(needle))
+        .collect()
+}
+
+/// A `sleep` length no other process on this box asks for: a day and a few seconds more.
+fn unique_secs() -> u64 {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| u64::from(since.subsec_nanos()));
+    86_400 + nanos % 100_000
+}
+
+/// MOD-44 M2: a whole run on a host with [`SessionMounts`], one phase in `worktree` and the next
+/// in `local`. Every session runs in the container with htui's server relayed, and its agent
+/// commits through the decorator: in a tree under the run's steps for a `worktree` phase, in the
+/// clone itself for a `local` one. The prompts' excerpts are read from snapshots copied to this
+/// box. Collect brings the work home, the run is `done`, and its end removes the container, the
+/// volume, the run's directory and its snapshots.
+#[tokio::test]
+#[ignore = "needs a docker daemon; run on a host with docker"]
+async fn a_run_with_sessions_commits_through_the_decorator_and_comes_home() {
+    let _turn = ONE_AT_A_TIME.lock().await;
+    let Some(git) = skip_without_git!() else {
+        return;
+    };
+    let Some(program) =
+        docker_or_skip("a_run_with_sessions_commits_through_the_decorator_and_comes_home")
+    else {
+        return;
+    };
+    let fix = Fixture::with_sessions(&git, program, Agent::Commit, worktree_and_local).await;
+    let before = fix.checkout_state().await;
+    let run = fix.start().await;
+    let name = run_name(run);
+
+    // The container: the relay labelled with this box's socket.
+    let socket = fix.root.join(RELAY_ONE).to_string_lossy().into_owned();
+    assert_eq!(
+        fix.inspect(
+            run,
+            &format!("{{{{index .Config.Labels \"{LABEL_RELAY}\"}}}}")
+        ),
+        socket
+    );
+
+    // Every session ran in the container with htui's server relayed.
+    let sessions = fix.sessions();
+    assert!(sessions.len() >= 2, "two sessions or more: {sessions:?}");
+    for session in &sessions {
+        assert_eq!(
+            session.place.as_deref(),
+            Some(format!("container {name}").as_str()),
+            "{session:?}"
+        );
+        assert!(session.cwd.starts_with(RUN_ROOT), "{session:?}");
+        let own = session.own.as_ref().expect("htui's own server");
+        assert_eq!(
+            (
+                own.command.as_str(),
+                own.env.get(FAKE_ADDR_ENV).map(String::as_str)
+            ),
+            (HELPER_PATH, Some(RELAY_SOCKET)),
+            "{session:?}"
+        );
+    }
+
+    // A `worktree` phase worked in a tree under the run's steps, a `local` one in the clone.
+    let clone = fix.clone_there(run);
+    let steps = Path::new(RUN_ROOT).join(format!("htui-runs/{run}/steps"));
+    let trees = fix.tree_paths(run).await;
+    assert!(
+        trees.iter().any(|tree| tree.starts_with(&steps)),
+        "a worktree phase's tree: {trees:?}"
+    );
+    assert!(
+        trees.contains(&clone),
+        "a local phase's tree is the clone: {trees:?}"
+    );
+    let labels: Vec<String> = sessions
+        .iter()
+        .filter(|session| !session.committed.is_empty())
+        .filter_map(|session| session.label.clone())
+        .collect();
+    assert!(
+        labels.len() >= 2,
+        "two phases or more committed: {labels:?}"
+    );
+    let subjects = fix
+        .sh_in(
+            run,
+            "git -C \"$1\" log --format=%s \"$2\"",
+            &[&clone.to_string_lossy(), &run_branch(run)],
+        )
+        .await;
+    for label in &labels {
+        assert!(
+            subjects.lines().any(|subject| subject == label),
+            "{label} on the run branch: {subjects}"
+        );
+    }
+
+    // The excerpts were read from snapshots of the trees, copied to this box.
+    let roots = fix.excerpt_roots(run).await;
+    let core: Vec<&(String, String)> = roots.iter().filter(|(repo, _)| repo == REPO_NAME).collect();
+    assert!(
+        !core.is_empty(),
+        "the prompts recorded core's roots: {roots:?}"
+    );
+    assert!(
+        core.iter().all(|(_, source)| source != "no_path"),
+        "every root of core was copied: {roots:?}"
+    );
+    let snapshots = snapshots_dir(&fix.scratch, run);
+    assert!(
+        std::fs::read_dir(&snapshots).is_ok_and(|mut entries| entries.next().is_some()),
+        "{} holds the snapshots",
+        snapshots.display()
+    );
+
+    // Nothing in this box's checkout changed before collect.
+    assert_eq!(fix.checkout_state().await, before);
+
+    let report = fix.collect(run).await;
+    assert_eq!(report.rest.run, RunStatus::Done, "{report:?}");
+    assert_eq!(fix.orch.run(run).await.status, RunStatus::Done);
+    assert_eq!(fix.collect_row(run).await.state, CollectState::Collected);
+    let files = git_out(
+        &fix.git,
+        &fix.path,
+        &["ls-tree", "--name-only", LOCAL_BRANCH],
+    )
+    .await;
+    for label in &labels {
+        assert!(
+            files.lines().any(|file| file == format!("{label}.txt")),
+            "{label} came home: {files}"
+        );
+    }
+
+    // The run's end: no container, no run volume, no run directory, no snapshots.
+    assert_eq!(fix.status(run), None, "the container is gone");
+    assert!(!fix.has_volume(&name), "the run volume is gone");
+    assert!(!fix.run_dir(run).exists(), "the run's directory is gone");
+    assert!(!snapshots.exists(), "the run's snapshots are gone");
+    assert!(fix.has_volume(&home_volume(fix.target)));
+    assert_eq!(fix.host.held_runs().await.expect("held"), Vec::new());
+}
+
+/// MOD-44 P3, P8: every file of the run volume, the clone the seed made and the files and
+/// commits the sessions made, is owned by this box's user and group.
+#[tokio::test]
+#[ignore = "needs a docker daemon; run on a host with docker"]
+async fn the_run_volumes_files_are_owned_by_this_boxs_user() {
+    let _turn = ONE_AT_A_TIME.lock().await;
+    let Some(git) = skip_without_git!() else {
+        return;
+    };
+    let Some(program) = docker_or_skip("the_run_volumes_files_are_owned_by_this_boxs_user") else {
+        return;
+    };
+    let fix = Fixture::with_sessions(&git, program, Agent::Commit, all_worktree).await;
+    let run = fix.start().await;
+    let user = HostUser::current().expect("linux");
+    let (uid, gid) = (user.uid.to_string(), user.gid.to_string());
+
+    let others = fix
+        .sh_in(
+            run,
+            "find \"$1\" -mindepth 1 \\( ! -uid \"$2\" -o ! -gid \"$3\" \\) -print",
+            &[RUN_ROOT, &uid, &gid],
+        )
+        .await;
+    assert_eq!(others, "", "files of another owner in the run volume");
+    let mine = fix
+        .sh_in(
+            run,
+            "find \"$1\" -mindepth 1 -uid \"$2\" -print | wc -l",
+            &[RUN_ROOT, &uid],
+        )
+        .await;
+    assert!(
+        mine.parse::<u64>().is_ok_and(|count| count > 0),
+        "the volume holds the clone: {mine}"
+    );
+    let clone = fix.clone_there(run);
+    let owner = fix
+        .sh_in(run, "stat -c '%u:%g' \"$1\"", &[&clone.to_string_lossy()])
+        .await;
+    assert_eq!(owner, format!("{uid}:{gid}"));
+
+    let report = fix.collect(run).await;
+    assert_eq!(report.rest.run, RunStatus::Done, "{report:?}");
+}
+
+/// MOD-44 P20: a run cancelled while its session's agent runs in the container. The session's
+/// cancel interrupts the agent and kills its tree, inside the container through the remote
+/// stop and here through the client; then nothing of the agent is left in the container or on
+/// this box, and the run's cancel removes the container and its volume.
+#[tokio::test]
+#[ignore = "needs a docker daemon; run on a host with docker"]
+async fn a_cancel_mid_session_leaves_no_process_there_or_here() {
+    let _turn = ONE_AT_A_TIME.lock().await;
+    let Some(git) = skip_without_git!() else {
+        return;
+    };
+    let Some(program) = docker_or_skip("a_cancel_mid_session_leaves_no_process_there_or_here")
+    else {
+        return;
+    };
+    let fix = Fixture::with_sessions(&git, program, Agent::Hang, all_worktree).await;
+    let secs = unique_secs();
+    {
+        let mut hung = lock(&fix.hung);
+        hung.secs = secs;
+        hung.needle = format!("sleep {secs}");
+    }
+    let needle = lock(&fix.hung).needle.clone();
+    let run = fix
+        .orch
+        .enqueue_driven(ids::HTUI_FEAT_3)
+        .await
+        .expect("the driven target is runnable in tests");
+    let name = run_name(run);
+
+    let (claimed, seen) = tokio::join!(
+        async { with_engine!(&fix, |engine| engine.claim(run).await) },
+        fix.cancel_once_running(run)
+    );
+    assert!(seen, "the agent ran in the container before the cancel");
+    assert!(
+        matches!(claimed, Err(EngineError::Cancelled { run: stopped }) if stopped == run),
+        "the walk answers `Cancelled`: {claimed:?}"
+    );
+
+    let (client, interrupted, left) = {
+        let hung = lock(&fix.hung);
+        (hung.client, hung.interrupted, hung.left_inside.clone())
+    };
+    eprintln!("the interrupt alone ended the client: {interrupted:?}");
+    assert_eq!(
+        left,
+        Some(Ok(Vec::new())),
+        "nothing of the agent is left in the container"
+    );
+    let client = client.expect("the client had a pid");
+    assert!(
+        !Path::new(&format!("/proc/{client}")).exists(),
+        "the docker client is gone"
+    );
+    assert_eq!(processes_here(&needle), Vec::<String>::new());
+
+    let outcome = with_engine!(&fix, |engine| engine
+        .dispatch(Command::CancelRun { run })
+        .await)
+    .expect("the cancel takes the released lease");
+    assert!(
+        matches!(outcome, CommandOutcome::Cancelled { .. }),
+        "{outcome:?}"
+    );
+    assert_eq!(fix.orch.run(run).await.status, RunStatus::Cancelled);
+    assert_eq!(fix.status(run), None, "the container is gone");
+    assert!(!fix.has_volume(&name), "the run volume is gone");
+    assert_eq!(processes_here(&needle), Vec::<String>::new());
+}
+
+/// MOD-44 P24: a relay that moved under a parked run makes its container again: a new
+/// container, labelled with the new socket, whose run volume still holds the clone with the
+/// work committed in it; collect brings that work home.
+#[tokio::test]
+#[ignore = "needs a docker daemon; run on a host with docker"]
+async fn a_recreated_container_keeps_the_clone() {
+    let _turn = ONE_AT_A_TIME.lock().await;
+    let Some(git) = skip_without_git!() else {
+        return;
+    };
+    let Some(program) = docker_or_skip("a_recreated_container_keeps_the_clone") else {
+        return;
+    };
+    let fix = Fixture::with_sessions(&git, program, Agent::Commit, all_worktree).await;
+    let run = fix.start().await;
+    let name = run_name(run);
+    let first = fix.inspect(run, "{{.Id}}");
+    let tip = fix.commit_in_clone(run).await;
+
+    let socket = fix.set_relay();
+    let binding = htui_core::store::WorkerStore::target_binding(&fix.orch.store, fix.target)
+        .await
+        .expect("MemStore never fails a read")
+        .expect("the target is there");
+    fix.host
+        .ensure_run(&binding, run)
+        .await
+        .expect("the container is made again");
+    let second = fix.inspect(run, "{{.Id}}");
+    assert_ne!(first, second, "a new container");
+    assert_eq!(
+        fix.inspect(
+            run,
+            &format!("{{{{index .Config.Labels \"{LABEL_RELAY}\"}}}}")
+        ),
+        socket
+    );
+    assert_eq!(fix.status(run).as_deref(), Some("running"));
+    assert_eq!(
+        fix.sh_in(
+            run,
+            "git -C \"$1\" rev-parse HEAD",
+            &[&target_dir(run, fix.core)]
+        )
+        .await,
+        tip,
+        "the clone survived in the volume"
+    );
+
+    let report = fix.collect(run).await;
+    assert_eq!(report.rest.run, RunStatus::Done, "{report:?}");
+    assert_eq!(fix.local(LOCAL_BRANCH).await, Some(tip));
+    assert_eq!(fix.status(run), None, "the container is gone");
+    assert!(!fix.has_volume(&name), "the run volume is gone");
 }
