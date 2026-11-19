@@ -1704,6 +1704,62 @@ mod placed_tests {
         );
     }
 
+    /// MOD-44 R1 A-H1 over the fake docker CLI: a `command_run` that prints docker's own
+    /// messages is the command's answer, and docker's failure before the command started (one no
+    /// pattern knows) is a spawn failure naming the container, not an exit code.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_lookalike_is_the_commands_and_dockers_own_failure_is_not() {
+        use htui_agent::docker::cli::DockerCli;
+        use htui_agent::docker::launch::DockerLauncher;
+        use htui_agent::docker::testkit::FakeDocker;
+
+        const CTR: &str = "htui-run-placed";
+        let scratch = tempfile::tempdir().expect("a scratch dir");
+        let fake = FakeDocker::new(scratch.path().join("docker"));
+        fake.set_status(CTR, "running");
+        let launcher = DockerLauncher::new(DockerCli::at(fake.program()), CTR.to_owned(), None);
+        let shell = PlacedShell::new(Arc::new(launcher));
+        let run = |command: &'static str| {
+            shell.run(
+                command,
+                Path::new("/htui"),
+                Duration::from_secs(30),
+                never(),
+                &|_| {},
+            )
+        };
+
+        let ran = run(
+            "echo 'Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the \
+             docker daemon running?' >&2; echo 'Error: postgres is not running' >&2; exit 1",
+        )
+        .await;
+        assert_eq!(
+            (ran.exit_code, ran.ended),
+            (Some(1), ShellEnd::Exited),
+            "{:?}",
+            ran.output
+        );
+        assert!(ran.output.contains("Cannot connect"), "{:?}", ran.output);
+        assert!(!ran.output.contains("htui-exec"), "{:?}", ran.output);
+
+        fake.fail_next(
+            "exec",
+            1,
+            "Error response from daemon: Container 3f2a9c is restarting, wait until the \
+             container is running\n",
+        );
+        let ran = run("true").await;
+        assert_eq!(
+            (ran.exit_code, ran.ended),
+            (None, ShellEnd::SpawnFailed),
+            "{:?}",
+            ran.output
+        );
+        assert!(ran.output.contains(CTR), "{:?}", ran.output);
+    }
+
     /// P29a: `is_dir` is one exec on the target: a directory is, a file and a missing path are not.
     #[tokio::test]
     async fn is_dir_asks_the_target() {

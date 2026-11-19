@@ -12,7 +12,9 @@
 //! - `helper`: an optional executable that stands in for [`HELPER_PATH`](super::HELPER_PATH);
 //! - `calls.log`: every call's arguments, `\x1f` between them and `\x1e` after the last;
 //! - `<name>/`: a container's filesystem. `exec -w <dir>` runs in `<root>/<name><dir>`, with
-//!   `HOME` at `<root>/<name>/home/htui` and `TMPDIR` at `<root>/<name>/tmp`. Its volumes'
+//!   `HOME` at `<root>/<name>/home/htui` and `TMPDIR` at `<root>/<name>/tmp`; the wrappers' pid
+//!   files (`/tmp/htui-exec-…`, written in any argument) are `<root>/<name>/tmp/htui-exec-…`, so
+//!   each container keeps its own whatever `TMPDIR` an exec is given. Its volumes'
 //!   contents live there too. `rm` removes the directory with the container, after moving out
 //!   each volume no other container mounts to `vdata/<volume>`; `run -d` moves it back in and
 //!   `volume rm` deletes it, so a container made again over a kept volume finds its contents
@@ -20,8 +22,8 @@
 //! - `run -d --mount type=bind,src=S,dst=D` makes `<root>/<name>D` a symlink to `S`.
 //! - `exec -e NAME` (MOD-44 P35): an exec given any `-e` runs under `env -i` with `HOME`,
 //!   `TMPDIR`, `PATH` and the named variables read from the fake's own environment (a name `sh`
-//!   cannot read is not passed); `-e NAME=VALUE` sets the value. Without `-e` the exec inherits
-//!   the fake's environment.
+//!   cannot read is not passed; a named `HOME` or `TMPDIR` is the client's, as docker's is);
+//!   `-e NAME=VALUE` sets the value. Without `-e` the exec inherits the fake's environment.
 //!
 //! It implements `run -d`, `start`, `rm`, `container inspect`, `image inspect`, `pull`,
 //! `volume create|rm|ls`, `ps` and `exec`, answering docker's own messages for a missing or
@@ -43,6 +45,8 @@ US=$(printf '\037')
 RS=$(printf '\036')
 NL='
 '
+# The wrappers' fixed pid directory and name prefix inside a container (see `exec`).
+PIDS=/tmp/htui-exec-
 
 rec=
 first=1
@@ -370,12 +374,13 @@ cmd_exec() {
   for a do
     shift
     [ "$a" = /opt/htui/bin/htui ] && a=$root/helper
+    case $a in
+      *"$PIDS"*) a=$(printf '%s\n' "$a" | sed "s|$PIDS|$base$PIDS|g") ;;
+    esac
     set -- "$@" "$a"
   done
-  HOME=$base/home/htui
-  TMPDIR=$base/tmp
-  export HOME TMPDIR
   set -- setsid -w "$@"
+  # The named values are the client's own, read before HOME and TMPDIR are the container's.
   if [ -n "$envs" ]; then
     while IFS= read -r e; do
       case $e in
@@ -386,6 +391,11 @@ cmd_exec() {
     done <<EOF
 $envs
 EOF
+  fi
+  HOME=$base/home/htui
+  TMPDIR=$base/tmp
+  export HOME TMPDIR
+  if [ -n "$envs" ]; then
     set -- env -i "HOME=$HOME" "TMPDIR=$TMPDIR" "PATH=$PATH" "$@"
   fi
   if [ -n "$stdin" ]; then

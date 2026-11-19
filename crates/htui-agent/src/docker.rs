@@ -21,6 +21,19 @@
 
 use htui_core::model::{RunId, TargetId};
 
+/// The tail every exec wrapper shares ([`channel::EXEC_WRAPPER`],
+/// [`launch::SESSION_WRAPPER`]), once `$p` names the pid file and `$@` is the command: the
+/// program's lookup (127 with `htui-exec: <prog>: not found`), the pid recorded, a kill that came
+/// first honoured (137, the command never runs: MOD-44 R1 A-L1), then [`cli::STARTED`] on stderr
+/// (MOD-44 R1 A-H1), the command, and its exit passed through.
+macro_rules! wrapper_tail {
+    () => {
+        r#"command -v "$1" >/dev/null 2>&1 || { printf 'htui-exec: %s: not found\n' "$1" >&2; exit 127; }
+echo $$ >"$p"; if [ -e "$p.killed" ]; then rm -f "$p" "$p.killed"; exit 137; fi
+echo 'htui-exec: started' >&2; "$@"; s=$?; rm -f "$p"; exit $s"#
+    };
+}
+
 pub mod channel;
 pub mod cli;
 pub mod container;
@@ -123,6 +136,19 @@ pub fn env_name_refused(name: &str) -> String {
     format!(
         "the environment variable name \"{}\" cannot be passed into a container: a name is not \
          empty and holds no `=` or NUL",
+        escape_controls(name)
+    )
+}
+
+/// `name` is one the `docker` client on this box reads for its own configuration (`HOME` or a
+/// `DOCKER_` name), so a launch's environment would reconfigure the client (which daemon,
+/// context or credentials) rather than reach the container (MOD-44 R1 A-M3). The name is
+/// escaped.
+#[must_use]
+pub fn env_name_reserved(name: &str) -> String {
+    format!(
+        "the environment variable {} cannot be passed into a container: the docker client on \
+         this box reads it for its own configuration (HOME and every DOCKER_ name)",
         escape_controls(name)
     )
 }

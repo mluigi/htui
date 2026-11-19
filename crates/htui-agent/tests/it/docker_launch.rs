@@ -14,7 +14,7 @@ use htui_agent::docker::channel::{KILL_SCRIPT, SIGNAL_SCRIPT};
 use htui_agent::docker::cli::DockerCli;
 use htui_agent::docker::launch::{DockerLauncher, SESSION_WRAPPER};
 use htui_agent::docker::testkit::FakeDocker;
-use htui_agent::docker::{RUN_ROOT, container_gone, env_name_refused};
+use htui_agent::docker::{RUN_ROOT, container_gone, env_name_refused, env_name_reserved};
 use htui_agent::error::DriverError;
 use htui_agent::launch::{ResolvedLaunch, Spawned, StopSignal, spawn};
 use htui_agent::placement::{LaunchDecorator, Wrapped};
@@ -304,11 +304,129 @@ fn the_launcher_describes_its_container_and_classifies_dockers_failures() {
         ),
         Some(container_gone(CTR))
     );
+    // MOD-44 R1 A-H1: past the wrapper's started line, every line is the process's own.
     assert_eq!(
-        launcher.classify(Some(3), "the agent's own failure\n"),
+        launcher.classify(
+            Some(1),
+            "htui-exec: started\nCannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?\n"
+        ),
+        None
+    );
+    assert_eq!(
+        launcher.classify(Some(3), "htui-exec: started\nthe agent's own failure\n"),
         None
     );
     assert_eq!(launcher.classify(Some(0), ""), None);
+    // Without it the exec never started, so a line no pattern knows is docker's too.
+    assert!(
+        launcher
+            .classify(
+                Some(1),
+                "Error response from daemon: Container 3f2a9c is restarting\n"
+            )
+            .is_some_and(|said| said.contains(CTR))
+    );
+}
+
+/// MOD-44 R1 A-H1: a placed command that prints docker's own message on its stderr and exits 1
+/// is classified as its own: the client's stderr starts with the wrapper's started line.
+#[tokio::test]
+async fn a_commands_lookalike_on_stderr_is_not_dockers_failure() {
+    let rig = Rig::new();
+    let launcher = rig.launcher();
+    let wrapped = launcher
+        .wrap(
+            &sh(
+                "echo 'Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?' >&2; exit 1",
+                &[],
+                &[],
+            ),
+            Path::new(RUN_ROOT),
+            false,
+        )
+        .expect("wrap");
+    let mut spawned = spawn(&wrapped.local, &wrapped.local_cwd)
+        .await
+        .expect("spawn")
+        .with_remote(wrapped.remote);
+    let status = spawned.wait().await.expect("wait");
+    let _ = spawned.read_stdout_to_end().await;
+    let stderr = spawned.stderr_tail().join("\n");
+    assert_eq!(status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("Cannot connect"), "{stderr}");
+    assert_eq!(launcher.classify(status.code(), &stderr), None, "{stderr}");
+}
+
+/// MOD-44 R1 A-M3: a launch name the local docker client reads for its own configuration is
+/// refused, so a launch's environment cannot point the client at another daemon.
+#[test]
+fn a_name_the_docker_client_reads_is_refused() {
+    let rig = Rig::new();
+    for name in [
+        "DOCKER_HOST",
+        "DOCKER_CONTEXT",
+        "DOCKER_CONFIG",
+        "DOCKER_TLS_VERIFY",
+        "DOCKER_CERT_PATH",
+        "HOME",
+    ] {
+        let launch = launch("agent", &[], &[("HTUI_FINE", "1"), (name, "x")], &[]);
+        match rig.launcher().wrap(&launch, Path::new(RUN_ROOT), true) {
+            Err(DriverError::Spawn(said)) => assert_eq!(said, env_name_reserved(name)),
+            other => panic!("{name}: expected a spawn error, got {other:?}"),
+        }
+    }
+    assert!(rig.fake.calls().is_empty(), "{:?}", rig.fake.calls());
+}
+
+/// MOD-44 R1 A-L2: a name to unset that is no shell identifier is skipped, and the wrapper
+/// goes on to the command.
+#[tokio::test]
+async fn an_unset_name_that_is_no_identifier_is_skipped() {
+    let rig = Rig::new();
+    let (mut spawned, _) = rig
+        .spawn(
+            &sh(
+                r#"printf '%s' "${HTUI_T3_GONE-unset}""#,
+                &[("HTUI_T3_GONE", "x")],
+                &["NOT-AN-ID", "HTUI_T3_GONE", "", "9LIVES"],
+            ),
+            false,
+        )
+        .await;
+    let out = spawned.read_stdout_to_end().await.expect("stdout");
+    let status = spawned.wait().await.expect("wait");
+    assert!(status.success(), "{status:?}: {:?}", spawned.stderr_tail());
+    assert_eq!(out, "unset");
+}
+
+/// MOD-44 R1 A-M4: a session given its own `TMPDIR` is still killed: the pid file's place does
+/// not follow the exec's environment.
+#[tokio::test]
+async fn a_session_with_its_own_tmpdir_is_still_killed() {
+    let rig = Rig::new();
+    let elsewhere = rig.scratch.path().join("elsewhere");
+    std::fs::create_dir_all(&elsewhere).expect("elsewhere");
+    let elsewhere = elsewhere.to_str().expect("utf-8").to_owned();
+    let (mut spawned, token) = rig
+        .spawn(&sh("sleep 1000", &[("TMPDIR", &elsewhere)], &[]), true)
+        .await;
+    let inner = rig.inner_pid(&token).await;
+
+    spawned.kill_tree().await.expect("kill");
+    let _ = spawned.wait().await;
+    let deadline = tokio::time::Instant::now() + WINDOW;
+    loop {
+        let left = running_in_group(inner);
+        if left.is_empty() {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "group {inner} still runs {left:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 }
 
 // ---------------------------------------------------------------------------------------------

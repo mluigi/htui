@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use htui_agent::docker::channel::{
-    DockerChannel, DockerExec, EXEC_WRAPPER, KILL_SCRIPT, KILL_TIMEOUT,
+    DockerChannel, DockerExec, EXEC_WRAPPER, KILL_SCRIPT, KILL_TIMEOUT, kill_argv,
 };
 use htui_agent::docker::cli::DockerCli;
 use htui_agent::docker::testkit::FakeDocker;
@@ -272,6 +272,65 @@ async fn a_command_runs_in_the_mapped_run_root_and_its_answers_pass_through() {
     assert_eq!(out.code, Some(1), "{out:?}");
 }
 
+/// MOD-44 R1 A-H1: a command that prints docker's own messages (a `docker ps` with no daemon
+/// inside the container, a script's `Error: … is not running`) exits with its own code, and the
+/// wrapper's started line never reaches the answer.
+#[tokio::test]
+async fn a_commands_lookalike_of_dockers_messages_is_its_answer() {
+    let rig = Rig::new();
+    for said in [
+        "Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?",
+        "Error: postgres is not running",
+        "Error response from daemon: No such container: htui-run-test",
+        "Error response from daemon: Container 3f2a9c is paused, unpause the container before exec",
+    ] {
+        let script = format!("printf '%s\\n' '{said}' >&2; exit 1");
+        let out = rig
+            .run(&spec(&["sh", "-c", &script]))
+            .await
+            .unwrap_or_else(|err| panic!("{said}: the command's answer, got {err:?}"));
+        assert_eq!(out.code, Some(1), "{out:?}");
+        assert_eq!(out.stderr, format!("{said}\n"), "{out:?}");
+    }
+    // 127 with the wrapper's own words, from the command, is the command's too.
+    let out = rig
+        .run(&spec(&[
+            "sh",
+            "-c",
+            "echo 'htui-exec: git: not found' >&2; exit 127",
+        ]))
+        .await
+        .expect("the command's answer");
+    assert_eq!(out.code, Some(127), "{out:?}");
+}
+
+/// MOD-44 R1 A-H1: docker's own failure before the command started is an error, a message the
+/// classifier has no pattern for included.
+#[tokio::test]
+async fn dockers_failure_before_the_command_started_is_an_error() {
+    let rig = Rig::new();
+    rig.fake.fail_next(
+        "exec",
+        1,
+        "Error response from daemon: Container 3f2a9c is restarting, wait until the container is running\n",
+    );
+    match rig.run(&spec(&["git", "--version"])).await {
+        Err(ChannelError::Unreachable(said)) => assert!(said.contains(CTR), "{said}"),
+        other => panic!("expected Unreachable, got {other:?}"),
+    }
+    rig.fake.fail_next(
+        "exec",
+        1,
+        "Error response from daemon: something docker never said before\n",
+    );
+    match rig.run(&spec(&["git", "--version"])).await {
+        Err(ChannelError::Spawn(said)) => {
+            assert!(said.contains("something docker never said"), "{said}");
+        }
+        other => panic!("expected Spawn, got {other:?}"),
+    }
+}
+
 #[tokio::test]
 async fn the_helper_path_reaches_the_fakes_helper() {
     let rig = Rig::new();
@@ -419,6 +478,91 @@ async fn the_deadline_kills_the_whole_group_inside_the_container() {
     assert_gone(&pid_file).await;
     let group = std::fs::read_to_string(&group_file).expect("the group was written");
     assert_group_gone(group.trim()).await;
+}
+
+/// MOD-44 R1 A-M1: an exec whose future is dropped mid-command (a cancelled step) kills the
+/// command's group inside the container, not only the local client.
+#[tokio::test]
+async fn a_dropped_exec_kills_the_group_inside_the_container() {
+    let rig = Rig::new();
+    let pid_file = rig.scratch().join("pid");
+    let script = format!(
+        "sleep 300 & echo $! > '{pid}.tmp'; mv '{pid}.tmp' '{pid}'; sleep 300",
+        pid = pid_file.display()
+    );
+    let sleeper = spec(&["sh", "-c", &script]);
+    {
+        let exec = rig.run(&sleeper);
+        tokio::pin!(exec);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !pid_file.exists() {
+            assert!(Instant::now() < deadline, "the command never started");
+            tokio::select! {
+                out = &mut exec => panic!("the sleeper ended: {out:?}"),
+                () = tokio::time::sleep(Duration::from_millis(20)) => {}
+            }
+        }
+    }
+    let token = rig.last_token();
+    let deadline = Instant::now() + KILL_TIMEOUT;
+    while !rig.killed(&token) {
+        assert!(
+            Instant::now() < deadline,
+            "no kill exec: {:?}",
+            rig.fake.calls()
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_gone(&pid_file).await;
+}
+
+/// MOD-44 R1 A-L1: a kill that lands before the wrapper recorded its pid stops the command
+/// from starting at all.
+#[tokio::test]
+async fn a_kill_before_the_command_started_keeps_it_from_starting() {
+    let rig = Rig::new();
+    let kill = std::process::Command::new(rig.fake.program())
+        .args(kill_argv(CTR, "early"))
+        .output()
+        .expect("the kill exec");
+    assert!(kill.status.success(), "{kill:?}");
+
+    let exec = DockerExec {
+        container: CTR,
+        workdir: RUN_ROOT,
+        user: None,
+        env_names: &[],
+        stdin: false,
+        wrapper: EXEC_WRAPPER,
+        name: "htui-exec",
+    };
+    let command = ["sh", "-c", "echo ran > ran.txt"].map(str::to_owned);
+    let out = std::process::Command::new(rig.fake.program())
+        .args(exec.argv("early", &command))
+        .output()
+        .expect("the exec");
+    assert_eq!(out.status.code(), Some(137), "{out:?}");
+    assert!(
+        !rig.fake.container_dir(CTR).join("htui/ran.txt").exists(),
+        "the killed command never ran"
+    );
+    assert!(!rig.pid_file("early").exists(), "no pid file is left");
+}
+
+/// The M1 `KILL_SCRIPT` race: a pid file that is empty (or vanishes) between the check and the
+/// read is a command not running, never `kill` handed an empty group.
+#[tokio::test]
+async fn an_empty_pid_file_is_no_group_to_kill() {
+    let rig = Rig::new();
+    let tmp = rig.fake.container_dir(CTR).join("tmp");
+    std::fs::create_dir_all(&tmp).expect("tmp");
+    std::fs::write(rig.pid_file("empty"), "").expect("an empty pid file");
+    let kill = std::process::Command::new(rig.fake.program())
+        .args(kill_argv(CTR, "empty"))
+        .output()
+        .expect("the kill exec");
+    assert!(kill.status.success(), "{kill:?}");
+    assert!(kill.stderr.is_empty(), "{kill:?}");
 }
 
 #[tokio::test]

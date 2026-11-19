@@ -12,7 +12,7 @@ use super::{
 use crate::launch::ToolProbe;
 use crate::probe::ProbeEnv;
 use crate::target_channel::supervise::{Sink, open_stdin, spawn_supervised, supervise};
-use crate::target_channel::{ChannelError, ExecOutput, ExecSpec, StdinFrom, StdoutTo};
+use crate::target_channel::{ChannelError, ExecOutput, ExecSpec, OUTPUT_TAIL, StdinFrom, StdoutTo};
 
 /// How the docker client says it reached no daemon, after an optional `docker: `.
 const DAEMON_DOWN: [&str; 3] = [
@@ -145,7 +145,7 @@ impl DockerCli {
 ///   docker API`: [`ChannelError::Unreachable`] ([`docker_unreachable`]);
 /// - `Error response from daemon: No such container: <name>` or `Error: No such container:
 ///   <name>` with exit 1: [`ChannelError::Unreachable`] ([`container_gone`]);
-/// - a daemon error that says the container `is not running` or `is paused`:
+/// - a daemon error that says the container `is not running`, `is paused` or `is restarting`:
 ///   [`ChannelError::Unreachable`] ([`container_stopped`]);
 /// - exit 126 or 127 with `OCI runtime exec failed` (no `sh` in the image, or no working
 ///   directory): [`ChannelError::Spawn`] ([`docker_failed`]);
@@ -186,7 +186,10 @@ pub fn classify(code: Option<i32>, stderr: &str, container: &str) -> Option<Chan
                 name.trim(),
             ))));
         }
-        if said.contains(" is not running") || said.contains(" is paused") {
+        if said.contains(" is not running")
+            || said.contains(" is paused")
+            || said.contains(" is restarting")
+        {
             let name = said
                 .split_once(' ')
                 .map_or(said, |(_, rest)| rest)
@@ -215,10 +218,68 @@ pub fn classify(code: Option<i32>, stderr: &str, container: &str) -> Option<Chan
     None
 }
 
+/// The line every exec wrapper writes on stderr once the exec has started and just before the
+/// command runs (MOD-44 R1 A-H1): before it, stderr is docker's (or the wrapper's own `not found`);
+/// after it, the command's.
+pub const STARTED: &str = "htui-exec: started";
+
+/// Whether `stderr`, a wrapped exec's, says the command started: it holds [`STARTED`], or it is
+/// a full tail (`OUTPUT_TAIL` bytes), whose front a command's own output pushed out.
+fn started(stderr: &str) -> bool {
+    stderr.len() >= OUTPUT_TAIL || stderr.lines().any(|line| line.trim_end() == STARTED)
+}
+
+/// `stderr`, a wrapped exec's, without its first [`STARTED`] line, and whether it held one.
+#[must_use]
+pub fn strip_started(stderr: &str) -> (bool, String) {
+    let mut found = false;
+    let kept = stderr
+        .split_inclusive('\n')
+        .filter(|line| {
+            let marker = !found && line.trim_end() == STARTED;
+            found |= marker;
+            !marker
+        })
+        .collect();
+    (found, kept)
+}
+
+/// Docker's own failure in the exit of an exec through a wrapper ([`EXEC_WRAPPER`] or a session's),
+/// or `None` for the command's answer (MOD-44 R1 A-H1).
+///
+/// The wrapper says [`STARTED`] before the command runs, so:
+///
+/// - with it (or a full tail), every line is the command's, however much it reads like docker's
+///   (a `docker ps` inside the container with no daemon there, a script's `Error: postgres is not
+///   running`): `None`;
+/// - without it the exec never started, so a non-zero exit with something said is docker's: what
+///   [`classify`] names, else [`ChannelError::Spawn`] with [`docker_failed`] and docker's first
+///   line. Nothing said at all leaves the exit as it is (a kill that came first is 137).
+///
+/// [`EXEC_WRAPPER`]: super::channel::EXEC_WRAPPER
+#[must_use]
+pub fn classify_exec(code: Option<i32>, stderr: &str, container: &str) -> Option<ChannelError> {
+    let code = code.filter(|code| *code != 0)?;
+    if started(stderr) {
+        return None;
+    }
+    if let Some(err) = classify(Some(code), stderr, container) {
+        return Some(err);
+    }
+    let line = stderr
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())?;
+    Some(ChannelError::Spawn(docker_failed(
+        &format!("exec in container {container}"),
+        &escape_controls(line),
+    )))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::classify;
-    use crate::target_channel::ChannelError;
+    use super::{classify, classify_exec, strip_started};
+    use crate::target_channel::{ChannelError, OUTPUT_TAIL};
 
     const CTR: &str = "htui-run-x";
 
@@ -280,6 +341,7 @@ mod tests {
         for stderr in [
             "Error response from daemon: container 3f2a9c is not running\n",
             "Error response from daemon: Container 3f2a9c is paused, unpause the container before exec\n",
+            "Error response from daemon: Container 3f2a9c is restarting, wait until the container is running\n",
         ] {
             let said = unreachable(1, stderr);
             assert_eq!(said, "container htui-run-x is not running");
@@ -314,6 +376,94 @@ mod tests {
             said.contains("git is not installed in container htui-run-x"),
             "{said}"
         );
+    }
+
+    fn exec_unreachable(code: i32, stderr: &str) -> String {
+        match classify_exec(Some(code), stderr, CTR) {
+            Some(ChannelError::Unreachable(said)) => said,
+            other => panic!("{stderr:?}: expected Unreachable, got {other:?}"),
+        }
+    }
+
+    /// MOD-44 R1 A-H1: once the wrapper said it started, every line is the command's, however
+    /// much it looks like docker's.
+    #[test]
+    fn a_started_exec_is_the_commands_answer_whatever_it_says() {
+        for stderr in [
+            "htui-exec: started\nCannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?\n",
+            "htui-exec: started\nError: postgres is not running\n",
+            "htui-exec: started\nError response from daemon: No such container: htui-run-x\n",
+            "htui-exec: started\nhtui-exec: git: not found\n",
+            // A docker client warning before the marker does not hide it.
+            "WARNING: Error loading config file\nhtui-exec: started\nError: x is paused\n",
+        ] {
+            assert!(
+                classify_exec(Some(1), stderr, CTR).is_none(),
+                "{stderr:?} is the command's"
+            );
+            assert!(
+                classify_exec(Some(127), stderr, CTR).is_none(),
+                "{stderr:?} is the command's"
+            );
+        }
+        // A full tail lost the marker off its front: the command wrote it.
+        let flood = format!(
+            "{}\nCannot connect to the Docker daemon\n",
+            "x".repeat(OUTPUT_TAIL)
+        );
+        let tail = &flood[flood.len() - OUTPUT_TAIL..];
+        assert!(classify_exec(Some(1), tail, CTR).is_none());
+    }
+
+    /// MOD-44 R1 A-H1: without the marker the exec never started, so the stderr is docker's,
+    /// a message `classify` has no pattern for included.
+    #[test]
+    fn an_exec_that_never_started_is_dockers_failure() {
+        let said = exec_unreachable(
+            1,
+            "Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?\n",
+        );
+        assert!(said.contains("docker daemon cannot be reached"), "{said}");
+        assert_eq!(
+            exec_unreachable(
+                1,
+                "Error response from daemon: Container 3f2a9c is restarting, wait until the container is running\n"
+            ),
+            "container htui-run-x is not running"
+        );
+        match classify_exec(
+            Some(1),
+            "Error response from daemon: something docker never said before\n",
+            CTR,
+        ) {
+            Some(ChannelError::Spawn(said)) => {
+                assert!(said.contains("htui-run-x"), "{said}");
+                assert!(said.contains("something docker never said"), "{said}");
+            }
+            other => panic!("expected Spawn, got {other:?}"),
+        }
+        match classify_exec(Some(127), "htui-exec: git: not found\n", CTR) {
+            Some(ChannelError::Spawn(said)) => assert!(said.contains("git"), "{said}"),
+            other => panic!("expected Spawn, got {other:?}"),
+        }
+        // Nothing said and nothing started: the exit is all there is.
+        assert!(classify_exec(Some(137), "", CTR).is_none());
+        assert!(classify_exec(Some(0), "Error: x\n", CTR).is_none());
+        assert!(classify_exec(None, "Error: x\n", CTR).is_none());
+    }
+
+    #[test]
+    fn the_started_line_is_stripped_once() {
+        assert_eq!(
+            strip_started("htui-exec: started\nsaid\n"),
+            (true, "said\n".to_owned())
+        );
+        assert_eq!(
+            strip_started("warn\nhtui-exec: started\nhtui-exec: started\n"),
+            (true, "warn\nhtui-exec: started\n".to_owned())
+        );
+        assert_eq!(strip_started("htui-exec: started"), (true, String::new()));
+        assert_eq!(strip_started("said\n"), (false, "said\n".to_owned()));
     }
 
     #[test]

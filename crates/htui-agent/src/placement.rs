@@ -176,16 +176,44 @@ pub mod testkit {
     use crate::error::{DriverError, Result};
     use crate::launch::{RemoteStop, ResolvedLaunch, StopSignal};
 
-    /// The wrapper every [`Hop`] launch runs under: plan P21's session wrapper. `$0` is
+    /// The wrapper every [`Hop`] launch runs under: plan P21's session wrapper itself
+    /// ([`SESSION_WRAPPER`](crate::docker::launch::SESSION_WRAPPER), MOD-44 R1 A-L4). `$0` is
     /// `htui-session`, `$1` the token, `$2` how many names follow to unset, then the command.
     ///
-    /// It unsets the names, answers 127 when the program is not found, records its pid in
-    /// `${TMPDIR:-/tmp}/htui-exec-<token>.pid` (the file the docker channel's `KILL_SCRIPT`
-    /// reads), runs the command and passes its exit through.
-    pub const WRAPPER: &str = r#"t=$1; k=$2; shift 2; while [ "$k" -gt 0 ]; do unset "$1"; shift; k=$((k-1)); done
-p="${TMPDIR:-/tmp}/htui-exec-$t.pid"
-command -v "$1" >/dev/null 2>&1 || { printf 'htui-exec: %s: not found\n' "$1" >&2; exit 127; }
-echo $$ >"$p"; "$@"; s=$?; rm -f "$p"; exit $s"#;
+    /// A hop runs it with its pid files in a directory of its own instead of `/tmp`, as the fake
+    /// docker maps them into each container.
+    pub const WRAPPER: &str = crate::docker::launch::SESSION_WRAPPER;
+
+    /// The wrappers' fixed pid file prefix inside a container.
+    const PID_PREFIX: &str = "/tmp/htui-exec-";
+
+    /// A hop's directory for its wrappers' pid files (and the kill marks), removed with the last
+    /// hop or remote holding it.
+    #[derive(Debug)]
+    struct PidDir(PathBuf);
+
+    impl PidDir {
+        fn new() -> Self {
+            let dir = std::env::temp_dir().join(format!("htui-hop-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).expect("create the hop's pid directory");
+            Self(dir)
+        }
+
+        /// `script` with the fixed pid file prefix moved into this directory.
+        fn script(&self, script: &str) -> String {
+            script.replace(PID_PREFIX, &format!("{}/htui-exec-", self.0.display()))
+        }
+
+        fn pid_file(&self, token: &str) -> PathBuf {
+            self.0.join(format!("htui-exec-{token}.pid"))
+        }
+    }
+
+    impl Drop for PidDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
 
     /// One [`Hop::wrap`] call, as the decorator was handed it.
     #[derive(Debug, Clone)]
@@ -214,9 +242,19 @@ echo $$ >"$p"; "$@"; s=$?; rm -f "$p"; exit $s"#;
     /// Its remote records every `signal` and `kill`. A `signal` is **only** recorded: real signal
     /// delivery is the live docker suite's. A `kill` is a real group kill through the docker
     /// channel's `KILL_SCRIPT`.
-    #[derive(Debug, Default)]
+    #[derive(Debug)]
     pub struct Hop {
         calls: Arc<Mutex<Calls>>,
+        pids: Arc<PidDir>,
+    }
+
+    impl Default for Hop {
+        fn default() -> Self {
+            Self {
+                calls: Arc::default(),
+                pids: Arc::new(PidDir::new()),
+            }
+        }
     }
 
     impl Hop {
@@ -252,20 +290,12 @@ echo $$ >"$p"; "$@"; s=$?; rm -f "$p"; exit $s"#;
         #[must_use]
         pub fn inner_pid(&self) -> Option<u32> {
             let token = self.calls().wraps.last()?.token.clone();
-            std::fs::read_to_string(pid_file(&token))
+            std::fs::read_to_string(self.pids.pid_file(&token))
                 .ok()?
                 .trim()
                 .parse()
                 .ok()
         }
-    }
-
-    /// `${TMPDIR:-/tmp}/htui-exec-<token>.pid`, as the wrapper names it.
-    fn pid_file(token: &str) -> PathBuf {
-        let dir = std::env::var_os("TMPDIR")
-            .filter(|dir| !dir.is_empty())
-            .map_or_else(|| PathBuf::from("/tmp"), PathBuf::from);
-        dir.join(format!("htui-exec-{token}.pid"))
     }
 
     impl LaunchDecorator for Hop {
@@ -275,10 +305,11 @@ echo $$ >"$p"; "$@"; s=$?; rm -f "$p"; exit $s"#;
 
         fn wrap(&self, launch: &ResolvedLaunch, cwd: &Path, stdin: bool) -> Result<Wrapped> {
             let token = uuid::Uuid::new_v4().to_string();
+            let wrapper = self.pids.script(WRAPPER);
             let script = if stdin {
-                WRAPPER.to_owned()
+                wrapper
             } else {
-                format!("exec </dev/null\n{WRAPPER}")
+                format!("exec </dev/null\n{wrapper}")
             };
             let mut args: Vec<String> = ["-w", "sh", "-c", &script, "htui-session", &token]
                 .map(str::to_owned)
@@ -304,6 +335,7 @@ echo $$ >"$p"; "$@"; s=$?; rm -f "$p"; exit $s"#;
                 remote: Arc::new(HopRemote {
                     token,
                     calls: Arc::clone(&self.calls),
+                    pids: Arc::clone(&self.pids),
                 }),
             })
         }
@@ -314,6 +346,7 @@ echo $$ >"$p"; "$@"; s=$?; rm -f "$p"; exit $s"#;
     struct HopRemote {
         token: String,
         calls: Arc<Mutex<Calls>>,
+        pids: Arc<PidDir>,
     }
 
     impl RemoteStop for HopRemote {
@@ -334,7 +367,9 @@ echo $$ >"$p"; "$@"; s=$?; rm -f "$p"; exit $s"#;
             Box::pin(async move {
                 let mut command = tokio::process::Command::new("sh");
                 command
-                    .args(["-c", crate::docker::channel::KILL_SCRIPT, "htui-kill"])
+                    .arg("-c")
+                    .arg(self.pids.script(crate::docker::channel::KILL_SCRIPT))
+                    .arg("htui-kill")
                     .arg(&self.token)
                     .stdin(std::process::Stdio::null())
                     .kill_on_drop(true);
