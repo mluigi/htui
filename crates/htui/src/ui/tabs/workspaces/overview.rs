@@ -6,7 +6,9 @@
 //! MOD-116 M2: the open workspace's state carries its stop (D7), and a workspace's overview lists
 //! its runs and what a stop or a resume does to each (D5).
 
-use htui_core::model::{WorkspaceLifecycle, WorkspaceRunCounts};
+use htui_core::model::{
+    ProjectId, ProjectUse, WorkspaceComponents, WorkspaceLifecycle, WorkspaceRunCounts,
+};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 
@@ -18,6 +20,7 @@ use crate::ui::kit::label::{self, plural};
 use crate::ui::kit::text::wrapped;
 use crate::workspaces::{ProjectOverview, WorkspaceOverview};
 
+use super::components::{image_tag, use_cell};
 use super::question::{fate_in_overview, run_lines};
 
 /// The label column of a `label  value` line: the widest label, `folder on this box`, and two.
@@ -31,6 +34,57 @@ const NOT_ON_THIS_BOX: &str = "not on this box";
 
 /// A project with no repo.
 const NO_REPOS: &str = "no repos yet";
+
+/// MOD-117 M2 D13: the workspace overview's components line with no component.
+pub(super) const NO_COMPONENTS_LINE: &str = "none \u{b7} add one on the components sub-tab";
+
+/// MOD-117 M2 D13: the project overview's components line when it uses none.
+pub(super) const USES_NO_COMPONENT: &str = "none";
+
+/// MOD-117 M2 D13: the workspace overview's `components` value: each component by name with its
+/// first container's `image:tag` and first host port (`db postgres:18 :5432 · cache redis:8
+/// :6379`), or how to add one.
+fn workspace_components(set: &WorkspaceComponents, theme: &Theme) -> (String, Style) {
+    let mut rows: Vec<_> = set.components.iter().collect();
+    if rows.is_empty() {
+        return (NO_COMPONENTS_LINE.to_owned(), theme.dim);
+    }
+    rows.sort_by(|a, b| a.name.cmp(&b.name));
+    let words: Vec<String> = rows
+        .iter()
+        .map(|component| {
+            let port = component
+                .ports
+                .first()
+                .map_or_else(String::new, |port| format!(" :{}", port.host));
+            format!("{} {}{port}", component.name, image_tag(component))
+        })
+        .collect();
+    (words.join(" \u{b7} "), theme.base)
+}
+
+/// MOD-117 M2 D13: the project overview's `components` value: each component the project uses,
+/// by name, with its use (`db workspace's :5432 · cache own :6380`).
+fn project_components(
+    set: &WorkspaceComponents,
+    project: ProjectId,
+    theme: &Theme,
+) -> (String, Style) {
+    let mut rows: Vec<_> = set
+        .components
+        .iter()
+        .filter(|component| set.use_of(component.id, project) != ProjectUse::Unused)
+        .collect();
+    if rows.is_empty() {
+        return (USES_NO_COMPONENT.to_owned(), theme.dim);
+    }
+    rows.sort_by(|a, b| a.name.cmp(&b.name));
+    let words: Vec<String> = rows
+        .iter()
+        .map(|component| format!("{} {}", component.name, use_cell(set, component, project)))
+        .collect();
+    (words.join(" \u{b7} "), theme.base)
+}
 
 /// The mark and its counts: `● open · 2 running`, the counts in the dim role. MOD-116 M2 D7: an
 /// open workspace whose `counts` row has a stop row says so after them, dim: ` · stopping…` while
@@ -171,6 +225,8 @@ pub fn workspace_lines(
         (held.to_string(), theme.base)
     };
     lines.extend(labelled("held runs", &held, style, width, theme));
+    let (components, style) = workspace_components(&overview.components, theme);
+    lines.extend(labelled("components", &components, style, width, theme));
     if current {
         lines.push(Line::default());
         lines.extend(runs_lines(&overview.report, width, theme));
@@ -297,6 +353,8 @@ pub fn project_lines(
             width,
         ));
     }
+    let (components, style) = project_components(&overview.components, entry.project.id, theme);
+    lines.extend(labelled("components", &components, style, width, theme));
 
     let description = &entry.project.description;
     if !description.trim().is_empty() {

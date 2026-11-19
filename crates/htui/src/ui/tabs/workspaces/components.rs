@@ -1,0 +1,1505 @@
+//! The Workspaces tab's components sub-tab (MOD-117 M2 D13): a workspace's components as a table,
+//! with the compose file the rows generate under it; on a project row, the components the project
+//! sees, how it uses each, and the selected one's variables.
+//!
+//! [`ComponentsView`] holds one [`ComponentsRead`] per workspace, read through
+//! [`StoreRequest::WorkspaceComponents`] (one in flight at a time) when the tab activates, when the
+//! cursor moves onto another workspace and after a switch to this sub-tab; a
+//! [`StoreReply::ComponentsChanged`] replaces it. What a request did to the workspace's `.htui/`
+//! files is told on the status line, a read's only when it wrote or removed one (D11).
+//!
+//! `J`/`K` (and, with the detail focused, the list motions) move the component cursor; `u` on a
+//! project row cycles its use of a workspace component (workspace's → own → not used), `d` asks
+//! before removing a component. Offline the sub-tab says it is unavailable: neither table is
+//! mirrored (D5).
+
+use core::cell::Cell;
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+
+use crossterm::event::KeyEvent;
+use htui_core::compose::{self, COMPOSE_FILE, HTUI_DIR};
+use htui_core::model::{
+    Component, ComponentId, ProjectId, ProjectUse, UseChoice, WorkspaceComponents, WorkspaceId,
+};
+use ratatui::Frame;
+use ratatui::layout::Rect;
+use ratatui::text::{Line, Span};
+
+use crate::app::{Action, Ctx, Handled};
+use crate::components::{ComponentsRead, REQUEST_NAMES};
+use crate::keys::{Act, Hint, HintSpec, views};
+use crate::store_worker::{StoreReply, StoreRequest};
+use crate::ui::Theme;
+use crate::ui::cells;
+use crate::ui::kit::empty::{self, NextStep};
+use crate::ui::kit::list::selection_band;
+use crate::ui::kit::modal::{Ask, modal_rest};
+use crate::ui::kit::scroll::{Scroll, Step};
+
+use super::forms::shown;
+
+/// [`StoreRequest::WorkspaceComponents`]'s name.
+pub(super) const WORKSPACE_COMPONENTS: &str = REQUEST_NAMES[0];
+
+/// [`StoreRequest::ProposeComponentPorts`]'s name.
+pub(super) const PROPOSE_COMPONENT_PORTS: &str = REQUEST_NAMES[1];
+
+/// [`StoreRequest::AddComponent`]'s name.
+pub(super) const ADD_COMPONENT: &str = REQUEST_NAMES[2];
+
+/// [`StoreRequest::RemoveComponent`]'s name.
+pub(super) const REMOVE_COMPONENT: &str = REQUEST_NAMES[3];
+
+/// [`StoreRequest::SetComponentUse`]'s name.
+pub(super) const SET_COMPONENT_USE: &str = REQUEST_NAMES[4];
+
+/// A told box's title.
+pub(super) const TITLE: &str = "Components";
+
+/// The remove question's title.
+pub(super) const REMOVE_TITLE: &str = "Remove component";
+
+/// Offline (D5): neither `component` nor `component_use` is mirrored.
+pub(super) const UNAVAILABLE: &str = "components are unavailable offline";
+
+/// Offline's next step.
+pub(super) const UNAVAILABLE_NEXT: &str = "they are read once the database answers";
+
+/// While the read is out.
+pub(super) const READING: &str = "reading the components";
+
+/// The reading state's next step.
+pub(super) const READING_NEXT: &str = "they appear once the store answers";
+
+/// A refused read, before the store's message.
+pub(super) const REFUSED: &str = "the components need the database";
+
+/// A refused read's next step.
+pub(super) const REFUSED_NEXT: &str = "they are read again when you come back to this tab";
+
+/// A workspace with no component.
+pub(super) const NO_COMPONENTS: &str = "no components yet";
+
+/// A project that sees no component.
+pub(super) const NO_PROJECT_COMPONENTS: &str = "no components in this workspace yet";
+
+/// `u` on a project-only component (D13).
+pub(super) const ONLY_THIS_PROJECT: &str = "only this project uses it";
+
+/// `d` on a workspace component at project level (D13).
+pub(super) const REMOVE_ON_WORKSPACE: &str = "remove it on the workspace's components";
+
+/// `u` at workspace level: a use is a project's.
+pub(super) const USE_ON_A_PROJECT: &str = "select a project row to set how it uses a component";
+
+/// The status column until M3 runs the components.
+pub(super) const NO_STATUS: &str = "\u{2014}";
+
+/// A workspace component no project uses.
+pub(super) const UNUSED: &str = "none";
+
+/// The use column of a project-only component (D13).
+pub(super) const ONLY_HERE: &str = "only this project";
+
+/// The env section of a component the project does not use.
+pub(super) const NO_VARIABLES: &str = "not used: no variables";
+
+/// The env section of a used component that gives no variable.
+pub(super) const NONE_GIVEN: &str = "it gives no variables";
+
+/// The compose path's line with no folder for the workspace.
+pub(super) const NO_FOLDER: &str = "this workspace has no folder on this box";
+
+/// The workspace table's header.
+const WORKSPACE_HEADER: [&str; 7] = [
+    "name",
+    "type",
+    "kind",
+    "image:tag",
+    "port",
+    "status",
+    "used by",
+];
+
+/// The project table's header.
+const PROJECT_HEADER: [&str; 3] = ["name", "kind", "use"];
+
+/// The cells between two columns.
+const GAP: &str = "  ";
+
+/// The remove question's keys (D13).
+const REMOVE_HINT: HintSpec = &[
+    Hint::One(Act::ConfirmYes, "remove"),
+    Hint::One(Act::ConfirmNo, "cancel"),
+];
+
+/// A told box's one answer.
+const TOLD_HINT: HintSpec = &[Hint::One(Act::ConfirmNo, "close")];
+
+/// The widest the question's content grows.
+const QUESTION_WIDTH: u16 = 72;
+
+/// The hint row of the components sub-tab on a workspace's rows.
+pub(super) const HINT_WORKSPACE: HintSpec = &[
+    Hint::Pair(
+        Act::WorkspacesNextComponent,
+        Act::WorkspacesPrevComponent,
+        "component",
+    ),
+    Hint::One(Act::Delete, "remove"),
+    Hint::Pair(Act::PaneNextSubtab, Act::PanePrevSubtab, "sub-tab"),
+    Hint::Pair(Act::ListDown, Act::ListUp, "move"),
+];
+
+/// The hint row of the components sub-tab on a project row.
+pub(super) const HINT_PROJECT: HintSpec = &[
+    Hint::One(Act::WorkspacesUse, "use"),
+    Hint::Pair(
+        Act::WorkspacesNextComponent,
+        Act::WorkspacesPrevComponent,
+        "component",
+    ),
+    Hint::One(Act::Delete, "remove"),
+    Hint::Pair(Act::PaneNextSubtab, Act::PanePrevSubtab, "sub-tab"),
+    Hint::Pair(Act::ListDown, Act::ListUp, "move"),
+];
+
+/// Which rows the sub-tab shows: a workspace's (its group or `overview` row) or a project's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Level {
+    /// The workspace's components, then the project-only ones.
+    Workspace(WorkspaceId),
+    /// The workspace components and the project's own, with its use of each.
+    Project(WorkspaceId, ProjectId),
+}
+
+impl Level {
+    /// The workspace the rows are of.
+    pub(super) const fn workspace(self) -> WorkspaceId {
+        match self {
+            Self::Workspace(id) | Self::Project(id, _) => id,
+        }
+    }
+}
+
+/// What the view holds for one workspace.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Held {
+    /// The last read or write's rows.
+    Read(Box<ComponentsRead>),
+    /// The read was refused, with the store's message.
+    Refused(String),
+}
+
+/// The remove question, or a told box (D13).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Question {
+    /// Remove the component `id`, named `name`, from the workspace `workspace` (its slug).
+    Remove {
+        /// The row.
+        id: ComponentId,
+        /// Its name.
+        name: String,
+        /// Its workspace's slug.
+        workspace: String,
+    },
+    /// Nothing to ask: why, with one answer that closes it.
+    Told(String),
+}
+
+/// What the sub-tab draws in the detail pane.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) enum Body {
+    /// The table and what is under it.
+    Lines(Vec<Line<'static>>),
+    /// Nothing to show yet, and the next step.
+    Empty(&'static str, &'static str),
+    /// A refused read, and the next step.
+    Failed(String, &'static str),
+}
+
+/// The components sub-tab (D13).
+#[derive(Debug, Default)]
+pub(super) struct ComponentsView {
+    /// The last read or write per workspace.
+    held: HashMap<WorkspaceId, Held>,
+    /// The workspace whose read is out; one at a time.
+    in_flight: Option<WorkspaceId>,
+    /// The workspaces read since the last [`mark_stale`](Self::mark_stale) (asked, so the one in
+    /// flight too): [`read_if_due`](Self::read_if_due) reads any other.
+    fresh: HashSet<WorkspaceId>,
+    /// The selected component's index in the level's rows.
+    cursor: usize,
+    /// The pane's scroll.
+    scroll: Scroll,
+    /// The lines as last drawn, so a scroll is clamped to them.
+    rows: Cell<usize>,
+    /// The question or told box over the tab; it holds the keys while up.
+    question: Option<Question>,
+}
+
+impl ComponentsView {
+    /// The next read goes out whatever is held: an activation, a switch to this sub-tab, a cursor
+    /// moved onto another workspace (D13).
+    pub(super) fn mark_stale(&mut self) {
+        // The read in flight is as fresh as the mark: a second switch while it is out asks
+        // nothing more (D13: one read in flight).
+        let in_flight = self.in_flight;
+        self.fresh.retain(|workspace| Some(*workspace) == in_flight);
+    }
+
+    /// Back to the first component and the top: another row was selected.
+    pub(super) const fn reset(&mut self) {
+        self.cursor = 0;
+        self.scroll.reset();
+    }
+
+    /// Asks for `workspace`'s components when none is out, the store is online, and they were not
+    /// asked for since the last [`mark_stale`](Self::mark_stale).
+    pub(super) fn read_if_due(&mut self, workspace: WorkspaceId, ctx: &Ctx<'_>) {
+        if self.in_flight.is_some() || ctx.top_bar.offline() || self.fresh.contains(&workspace) {
+            return;
+        }
+        self.fresh.insert(workspace);
+        self.in_flight = Some(workspace);
+        ctx.request(StoreRequest::WorkspaceComponents(workspace));
+    }
+
+    /// The rows held for `workspace`, if read.
+    fn set_of(&self, workspace: WorkspaceId) -> Option<&ComponentsRead> {
+        match self.held.get(&workspace) {
+            Some(Held::Read(read)) => Some(read),
+            _ => None,
+        }
+    }
+
+    /// The components `level` lists, in table order.
+    fn components(&self, level: Level) -> Vec<&Component> {
+        self.set_of(level.workspace())
+            .map(|read| rows_of(&read.set, level))
+            .unwrap_or_default()
+    }
+
+    /// The selected component, if any.
+    fn selected(&self, level: Level) -> Option<&Component> {
+        let rows = self.components(level);
+        let at = self.cursor.min(rows.len().saturating_sub(1));
+        rows.get(at).copied()
+    }
+
+    /// Whether a question or a told box is up.
+    pub(super) const fn has_question(&self) -> bool {
+        self.question.is_some()
+    }
+
+    /// Puts up a told box.
+    fn tell(&mut self, text: impl Into<String>) {
+        self.question = Some(Question::Told(text.into()));
+    }
+
+    /// One act of [`views::WORKSPACES_COMPONENTS`] on `level`; whether it was taken. A list
+    /// motion is taken only with the detail focused (`Step::by_focus`); the tab moves its own
+    /// cursor otherwise.
+    pub(super) fn on_act(&mut self, act: Act, level: Level, ctx: &Ctx<'_>) -> bool {
+        let len = self.components(level).len();
+        if Step::by_focus(act, ctx.focus(), |step| {
+            self.step(step.delta(), len);
+            Handled::Consumed
+        }) {
+            return true;
+        }
+        match act {
+            Act::WorkspacesNextComponent => self.step(1, len),
+            Act::WorkspacesPrevComponent => self.step(-1, len),
+            Act::PanePageDown | Act::PanePageUp => {
+                let _ = self.scroll.apply(act, self.rows.get());
+            }
+            Act::WorkspacesUse => self.cycle_use(level, ctx),
+            Act::Delete => self.ask_remove(level),
+            _ => return false,
+        }
+        true
+    }
+
+    /// Moves the component cursor by `delta`, clamped to the `len` rows.
+    fn step(&mut self, delta: isize, len: usize) {
+        let last = len.saturating_sub(1);
+        self.cursor = self.cursor.min(last).saturating_add_signed(delta).min(last);
+    }
+
+    /// `u` (D13): on a project row, the selected workspace component's next use is sent; a
+    /// project-only one, or a workspace row, is told.
+    fn cycle_use(&mut self, level: Level, ctx: &Ctx<'_>) {
+        let Level::Project(workspace, project) = level else {
+            self.tell(USE_ON_A_PROJECT);
+            return;
+        };
+        let Some(read) = self.set_of(workspace) else {
+            return;
+        };
+        let Some(component) = self.selected(level) else {
+            return;
+        };
+        if component.project_id.is_some() {
+            self.tell(ONLY_THIS_PROJECT);
+            return;
+        }
+        let to = read.set.use_of(component.id, project).choice().next();
+        ctx.request(StoreRequest::SetComponentUse {
+            component: component.id,
+            project,
+            to,
+        });
+    }
+
+    /// `d` (D13): asks before removing the selected component; at project level a workspace
+    /// component is told where it is removed.
+    fn ask_remove(&mut self, level: Level) {
+        let Some(read) = self.set_of(level.workspace()) else {
+            return;
+        };
+        let Some(component) = self.selected(level) else {
+            return;
+        };
+        if matches!(level, Level::Project(..)) && component.project_id.is_none() {
+            self.tell(REMOVE_ON_WORKSPACE);
+            return;
+        }
+        self.question = Some(Question::Remove {
+            id: component.id,
+            name: component.name.clone(),
+            workspace: read.set.workspace_slug.clone(),
+        });
+    }
+
+    /// A key while the question is up, through [`views::WORKSPACES_CONFIRM`]: `confirm.yes`
+    /// sends the remove and closes it (a told box just closes), `confirm.no` closes it, every
+    /// other chord is `modal_rest`'s.
+    pub(super) fn question_key(&mut self, key: KeyEvent, ctx: &Ctx<'_>) -> Handled {
+        let Some(question) = self.question.take() else {
+            return Handled::Pass;
+        };
+        let stack = views::WORKSPACES_CONFIRM;
+        let chord = ctx.pressed(&key);
+        match (ctx.keys().actions(stack, chord).first().copied(), question) {
+            (Some(Act::ConfirmYes), Question::Remove { id, .. }) => {
+                ctx.request(StoreRequest::RemoveComponent { id });
+            }
+            (Some(Act::ConfirmYes | Act::ConfirmNo), _) => {}
+            (_, question) => {
+                self.question = Some(question);
+                return modal_rest(stack, chord);
+            }
+        }
+        Handled::Consumed
+    }
+
+    /// The question or told box over `area`, its keys on its border.
+    pub(super) fn render_question(&self, frame: &mut Frame<'_>, area: Rect, ctx: &Ctx<'_>) {
+        let Some(question) = &self.question else {
+            return;
+        };
+        let (title, text, spec) = match question {
+            Question::Remove {
+                name, workspace, ..
+            } => (REMOVE_TITLE, remove_text(name, workspace), REMOVE_HINT),
+            Question::Told(text) => (TITLE, text.clone(), TOLD_HINT),
+        };
+        let hint = ctx.keys().hint(views::WORKSPACES_CONFIRM, spec);
+        let _ = Ask::new(title)
+            .width(QUESTION_WIDTH)
+            .hint(&hint)
+            .line(Line::styled(text, ctx.theme.base))
+            .render(frame, area, ctx.theme);
+    }
+
+    /// A component reply (D12, D13); whether a write changed the rows (the tab's overview is
+    /// read again then). A read's files outcome is told only when it wrote or removed a file, a
+    /// write's always (D11); a refused write is told in the box.
+    pub(super) fn on_reply(
+        &mut self,
+        reply: &StoreReply,
+        home: Option<&Path>,
+        ctx: &Ctx<'_>,
+    ) -> bool {
+        match reply {
+            StoreReply::WorkspaceComponents(read) => {
+                let workspace = read.set.workspace_id;
+                if self.in_flight == Some(workspace) {
+                    self.in_flight = None;
+                }
+                if read.files.changed() {
+                    ctx.emit(Action::Error(read.files.told(home)));
+                }
+                self.held.insert(workspace, Held::Read(read.clone()));
+                false
+            }
+            StoreReply::ComponentsChanged(change) => {
+                let read = &change.read;
+                ctx.emit(Action::Error(read.files.told(home)));
+                self.held
+                    .insert(read.set.workspace_id, Held::Read(Box::new(read.clone())));
+                true
+            }
+            StoreReply::Failed { request, message } => {
+                match *request {
+                    WORKSPACE_COMPONENTS => {
+                        if let Some(workspace) = self.in_flight.take() {
+                            self.held.insert(workspace, Held::Refused(message.clone()));
+                        }
+                    }
+                    REMOVE_COMPONENT => {
+                        self.tell(format!("The component was not removed: {message}"));
+                    }
+                    SET_COMPONENT_USE => {
+                        self.tell(format!("The use was not set: {message}"));
+                    }
+                    ADD_COMPONENT => {
+                        self.tell(format!("The component was not added: {message}"));
+                    }
+                    PROPOSE_COMPONENT_PORTS => {
+                        self.tell(format!("No ports could be proposed: {message}"));
+                    }
+                    _ => {}
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+
+    /// The hint row's keys on `level`.
+    pub(super) const fn hint(level: Level) -> HintSpec {
+        match level {
+            Level::Workspace(_) => HINT_WORKSPACE,
+            Level::Project(..) => HINT_PROJECT,
+        }
+    }
+
+    /// What the sub-tab shows on `level`, `width` cells wide; paths under `home` from `~`.
+    pub(super) fn body(
+        &self,
+        level: Level,
+        offline: bool,
+        width: usize,
+        theme: &Theme,
+        home: Option<&Path>,
+    ) -> Body {
+        if offline {
+            return Body::Empty(UNAVAILABLE, UNAVAILABLE_NEXT);
+        }
+        let read = match self.held.get(&level.workspace()) {
+            None => return Body::Empty(READING, READING_NEXT),
+            Some(Held::Refused(message)) => {
+                return Body::Failed(format!("{REFUSED}: {message}"), REFUSED_NEXT);
+            }
+            Some(Held::Read(read)) => read,
+        };
+        let rows = rows_of(&read.set, level);
+        let at = self.cursor.min(rows.len().saturating_sub(1));
+        let lines = match level {
+            Level::Workspace(_) => workspace_lines(read, &rows, at, width, theme, home),
+            Level::Project(_, project) => {
+                project_lines(&read.set, project, &rows, at, width, theme)
+            }
+        };
+        Body::Lines(lines)
+    }
+
+    /// Draws the body in `inner`; the lines drawn and the offset, for the pane's scrollbar.
+    pub(super) fn render(
+        &self,
+        frame: &mut Frame<'_>,
+        inner: Rect,
+        level: Level,
+        ctx: &Ctx<'_>,
+        home: Option<&Path>,
+    ) -> (usize, usize) {
+        let theme = ctx.theme;
+        let width = usize::from(inner.width);
+        match self.body(level, ctx.top_bar.offline(), width, theme, home) {
+            Body::Empty(what, next) => {
+                self.rows.set(0);
+                empty::render(frame, inner, what, NextStep(next), theme);
+                (0, 0)
+            }
+            Body::Failed(what, next) => {
+                self.rows.set(0);
+                empty::render_failed(frame, inner, &what, NextStep(next), theme);
+                (0, 0)
+            }
+            Body::Lines(lines) => {
+                let total = lines.len();
+                self.rows.set(total);
+                let offset = self.scroll.skip().min(total.saturating_sub(1));
+                frame.render_widget(
+                    ratatui::widgets::Paragraph::new(lines)
+                        .scroll((u16::try_from(offset).unwrap_or(u16::MAX), 0)),
+                    inner,
+                );
+                (total, offset)
+            }
+        }
+    }
+}
+
+/// The remove question's sentence.
+fn remove_text(name: &str, workspace: &str) -> String {
+    format!(
+        "Remove `{name}` from {workspace}? Its services leave {HTUI_DIR}/{COMPOSE_FILE} and its \
+         variables the env files; nothing else is touched."
+    )
+}
+
+/// The components `level` lists: the workspace's then the project-only ones at workspace level;
+/// the workspace's then the project's own at project level; each part by name.
+fn rows_of(set: &WorkspaceComponents, level: Level) -> Vec<&Component> {
+    let mut shared: Vec<&Component> = set
+        .components
+        .iter()
+        .filter(|row| row.project_id.is_none())
+        .collect();
+    let mut only: Vec<&Component> = set
+        .components
+        .iter()
+        .filter(|row| match (level, row.project_id) {
+            (_, None) => false,
+            (Level::Workspace(_), Some(_)) => true,
+            (Level::Project(_, project), Some(owner)) => owner == project,
+        })
+        .collect();
+    shared.sort_by(|a, b| a.name.cmp(&b.name));
+    only.sort_by(|a, b| a.name.cmp(&b.name));
+    shared.extend(only);
+    shared
+}
+
+/// `first`, then ` +n` for the `rest` more.
+fn plus(first: String, rest: usize) -> String {
+    if rest == 0 {
+        first
+    } else {
+        format!("{first} +{rest}")
+    }
+}
+
+/// The first chosen container's `image:tag`, `+n` for more containers (D13).
+pub(super) fn image_tag(component: &Component) -> String {
+    let image = component
+        .containers
+        .first()
+        .and_then(|key| {
+            component
+                .spec
+                .containers
+                .iter()
+                .find(|container| &container.key == key)
+        })
+        .map_or("?", |container| container.image.as_str());
+    plus(
+        format!("{image}:{}", component.version),
+        component.containers.len().saturating_sub(1),
+    )
+}
+
+/// The first host port, `+n` for more (D13).
+fn port_cell(component: &Component) -> String {
+    component.ports.first().map_or_else(
+        || NO_STATUS.to_owned(),
+        |port| plus(port.host.to_string(), component.ports.len() - 1),
+    )
+}
+
+/// The `used by` cell (D13): `only <project>` for a project-only component, else the projects on
+/// the workspace's instance, then `own: <project>` for each own instance.
+fn used_by(set: &WorkspaceComponents, component: &Component) -> String {
+    if let Some(owner) = component.project_id {
+        let slug = set
+            .projects
+            .iter()
+            .find(|project| project.id == owner)
+            .map_or("?", |project| project.slug.as_str());
+        return format!("only {slug}");
+    }
+    let users = set.used_by(component.id);
+    if users.is_empty() {
+        return UNUSED.to_owned();
+    }
+    let mut words: Vec<String> = users
+        .iter()
+        .filter(|(_, choice)| *choice == UseChoice::Workspace)
+        .map(|(project, _)| project.slug.clone())
+        .collect();
+    words.extend(
+        users
+            .iter()
+            .filter(|(_, choice)| *choice == UseChoice::Own)
+            .map(|(project, _)| format!("own: {}", project.slug)),
+    );
+    words.join(", ")
+}
+
+/// The `use` cell of a project's row (D13): `workspace's :5432`, `own :5433`, `not used`, or
+/// `only this project`.
+pub(super) fn use_cell(
+    set: &WorkspaceComponents,
+    component: &Component,
+    project: ProjectId,
+) -> String {
+    if component.project_id.is_some() {
+        return ONLY_HERE.to_owned();
+    }
+    let first = |ports: &[htui_core::model::ComponentPort]| {
+        ports
+            .first()
+            .map_or_else(String::new, |port| format!(" :{}", port.host))
+    };
+    match set.use_of(component.id, project) {
+        ProjectUse::Workspace => format!(
+            "{}{}",
+            UseChoice::Workspace.label(),
+            first(&component.ports)
+        ),
+        ProjectUse::Own(ports) => format!("{}{}", UseChoice::Own.label(), first(&ports)),
+        ProjectUse::Unused => UseChoice::Unused.label().to_owned(),
+    }
+}
+
+/// A table: the dim header, then one line per row, the `selected` one in the selection band.
+fn table(
+    header: &[&str],
+    rows: &[Vec<String>],
+    selected: usize,
+    width: usize,
+    theme: &Theme,
+) -> Vec<Line<'static>> {
+    let mut widths: Vec<usize> = header.iter().map(|cell| cells::cell_width(cell)).collect();
+    for row in rows {
+        for (column, cell) in row.iter().enumerate() {
+            widths[column] = widths[column].max(cells::cell_width(cell));
+        }
+    }
+    let joined = |row: &[String]| {
+        let last = row.len().saturating_sub(1);
+        row.iter()
+            .enumerate()
+            .map(|(column, cell)| {
+                if column == last {
+                    cell.clone()
+                } else {
+                    format!("{}{GAP}", cells::fit(cell, widths[column]))
+                }
+            })
+            .collect::<String>()
+    };
+    let header: Vec<String> = header.iter().map(|cell| (*cell).to_owned()).collect();
+    let mut lines = vec![Line::styled(joined(&header), theme.dim)];
+    for (at, row) in rows.iter().enumerate() {
+        let line = Line::styled(joined(row), theme.base);
+        lines.push(if at == selected {
+            selection_band(line, u16::try_from(width).unwrap_or(u16::MAX), theme)
+        } else {
+            line
+        });
+    }
+    lines
+}
+
+/// A rule across `width` with `title` in it: `── title ──────`.
+fn rule(title: &str, width: usize, theme: &Theme) -> Line<'static> {
+    let lead = format!("\u{2500}\u{2500} {title} ");
+    let rest = width.saturating_sub(cells::cell_width(&lead));
+    Line::styled(format!("{lead}{}", "\u{2500}".repeat(rest)), theme.dim)
+}
+
+/// The workspace level (D13): the table, then under a rule the compose file's path and the text
+/// the held rows generate (an `Err` in the error colour).
+fn workspace_lines(
+    read: &ComponentsRead,
+    rows: &[&Component],
+    selected: usize,
+    width: usize,
+    theme: &Theme,
+    home: Option<&Path>,
+) -> Vec<Line<'static>> {
+    let set = &read.set;
+    if rows.is_empty() {
+        return vec![Line::styled(NO_COMPONENTS, theme.dim)];
+    }
+    let cells: Vec<Vec<String>> = rows
+        .iter()
+        .map(|component| {
+            vec![
+                component.name.clone(),
+                component.spec.component_type.label().to_owned(),
+                component.kind_slug.clone(),
+                image_tag(component),
+                port_cell(component),
+                NO_STATUS.to_owned(),
+                used_by(set, component),
+            ]
+        })
+        .collect();
+    let mut lines = table(&WORKSPACE_HEADER, &cells, selected, width, theme);
+    lines.push(Line::default());
+    lines.push(rule(&format!("{HTUI_DIR}/{COMPOSE_FILE}"), width, theme));
+    let path = read.folder.as_ref().map_or_else(
+        || NO_FOLDER.to_owned(),
+        |folder| shown(&folder.join(HTUI_DIR).join(COMPOSE_FILE), home),
+    );
+    lines.push(Line::styled(path, theme.dim));
+    match compose::compose_file(set) {
+        Ok(Some(text)) => {
+            lines.extend(
+                text.lines()
+                    .map(|line| Line::styled(line.to_owned(), theme.base)),
+            );
+        }
+        Ok(None) => {}
+        Err(sentence) => lines.push(Line::styled(sentence, theme.error)),
+    }
+    lines
+}
+
+/// The project level (D13): the table, then under a rule the selected component's variables
+/// for the project, a name another component gives first in the error colour.
+fn project_lines(
+    set: &WorkspaceComponents,
+    project: ProjectId,
+    rows: &[&Component],
+    selected: usize,
+    width: usize,
+    theme: &Theme,
+) -> Vec<Line<'static>> {
+    if rows.is_empty() {
+        return vec![Line::styled(NO_PROJECT_COMPONENTS, theme.dim)];
+    }
+    let cells: Vec<Vec<String>> = rows
+        .iter()
+        .map(|component| {
+            vec![
+                component.name.clone(),
+                component.kind_slug.clone(),
+                use_cell(set, component, project),
+            ]
+        })
+        .collect();
+    let mut lines = table(&PROJECT_HEADER, &cells, selected, width, theme);
+    let Some(component) = rows.get(selected) else {
+        return lines;
+    };
+    let slug = set
+        .projects
+        .iter()
+        .find(|each| each.id == project)
+        .map_or("this project", |each| each.slug.as_str());
+    lines.push(Line::default());
+    lines.push(rule(
+        &format!("env of `{}` for {slug}", component.name),
+        width,
+        theme,
+    ));
+    if set.use_of(component.id, project) == ProjectUse::Unused {
+        lines.push(Line::styled(NO_VARIABLES, theme.dim));
+        return lines;
+    }
+    let vars = compose::component_env(set, component.id, project);
+    if vars.is_empty() {
+        lines.push(Line::styled(NONE_GIVEN, theme.dim));
+    }
+    let clashes = compose::project_env(set, project).clashes;
+    for (name, value) in vars {
+        let clash = clashes
+            .iter()
+            .find(|clash| clash.name == name && clash.dropped == component.name);
+        lines.push(match clash {
+            Some(clash) => Line::from(vec![
+                Span::styled(format!("{name}={value}"), theme.error),
+                Span::styled(
+                    format!("  dropped: `{}` gives {name} first", clash.kept),
+                    theme.error,
+                ),
+            ]),
+            None => Line::styled(format!("{name}={value}"), theme.base),
+        });
+    }
+    lines
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use chrono::{DateTime, Utc};
+    use htui_core::compose::default_ports;
+    use htui_core::model::component_kind::bundled;
+    use htui_core::model::{
+        COMPONENT_SPEC_FORMAT, ComponentKindId, ComponentPort, ComponentProject, ComponentUseRow,
+        Scope,
+    };
+    use uuid::Uuid;
+
+    use super::*;
+    use crate::app::{Emit, TopBarState};
+    use crate::components::{ComponentsChange, FilesOutcome};
+    use crate::keys::{KeyChord, Keys};
+    use crate::store_worker::Origin;
+    use crate::ui::shell::PaneId;
+    use crate::ui::tabs::WorkspacesTab;
+
+    const WORKSPACE: u128 = 0x0190_0000_0000_7000_8000_0000_3f9a_2c41;
+    const HTUI: u128 = 0x0190_0000_0000_7000_8000_0000_0000_0101;
+    const AGY: u128 = 0x0190_0000_0000_7000_8000_0000_0000_0102;
+
+    fn workspace() -> WorkspaceId {
+        WorkspaceId::from_uuid(Uuid::from_u128(WORKSPACE))
+    }
+
+    fn htui() -> ProjectId {
+        ProjectId::from_uuid(Uuid::from_u128(HTUI))
+    }
+
+    fn agy() -> ProjectId {
+        ProjectId::from_uuid(Uuid::from_u128(AGY))
+    }
+
+    fn t0() -> DateTime<Utc> {
+        DateTime::from_timestamp(1_800_000_000, 0).expect("a valid instant")
+    }
+
+    /// `name` made from the bundled `slug` running `containers`, on the kind's host ports moved by
+    /// `by`, project-only when `project` is set; its id ends in `n`.
+    fn component(
+        n: u128,
+        slug: &str,
+        name: &str,
+        containers: &[&str],
+        by: u16,
+        project: Option<ProjectId>,
+    ) -> Component {
+        let spec = bundled()
+            .kinds
+            .iter()
+            .find(|(each, _)| each == slug)
+            .map(|(_, spec)| spec.clone())
+            .unwrap_or_else(|| panic!("`{slug}` is bundled"));
+        let containers: Vec<String> = containers.iter().map(|key| (*key).to_owned()).collect();
+        let ports = default_ports(&spec, &containers)
+            .into_iter()
+            .map(|port| ComponentPort {
+                host: port.host + by,
+                ..port
+            })
+            .collect();
+        Component {
+            id: ComponentId::from_uuid(Uuid::from_u128(
+                0x0190_0000_0000_7000_8000_0000_0000_0200 + n,
+            )),
+            workspace_id: workspace(),
+            project_id: project,
+            name: name.to_owned(),
+            kind_id: ComponentKindId::from_uuid(Uuid::from_u128(
+                0x0190_0000_0000_7000_8000_0000_0000_0300 + n,
+            )),
+            kind_slug: slug.to_owned(),
+            ports,
+            services: spec
+                .services
+                .as_ref()
+                .map(|services| services.defaults.clone())
+                .unwrap_or_default(),
+            version: spec.default_version.clone(),
+            spec,
+            spec_format: COMPONENT_SPEC_FORMAT,
+            containers,
+            created_at: t0(),
+            updated_at: t0(),
+        }
+    }
+
+    /// Platform with `htui` and `agy`: `db` (postgres) on the workspace's instance for both,
+    /// `cache` (redis) with agy on its own instance, `cloud` (floci, AWS and the console) used by
+    /// nobody but htui, and `search` (meilisearch) agy's alone.
+    fn set() -> WorkspaceComponents {
+        let cache = component(2, "redis", "cache", &["main"], 0, None);
+        let cloud = component(3, "floci", "cloud", &["aws", "ui"], 0, None);
+        let own = cache
+            .ports
+            .iter()
+            .map(|port| ComponentPort {
+                host: port.host + 1,
+                ..port.clone()
+            })
+            .collect();
+        let uses = vec![
+            ComponentUseRow {
+                component_id: cache.id,
+                project_id: agy(),
+                use_: ProjectUse::Own(own),
+                instance: Some("agy".to_owned()),
+                updated_at: t0(),
+            },
+            ComponentUseRow {
+                component_id: cloud.id,
+                project_id: agy(),
+                use_: ProjectUse::Unused,
+                instance: None,
+                updated_at: t0(),
+            },
+        ];
+        WorkspaceComponents {
+            workspace_id: workspace(),
+            workspace_slug: "platform".to_owned(),
+            projects: vec![
+                ComponentProject {
+                    id: htui(),
+                    slug: "htui".to_owned(),
+                    name: "htui".to_owned(),
+                    bound: false,
+                },
+                ComponentProject {
+                    id: agy(),
+                    slug: "agy".to_owned(),
+                    name: "agy".to_owned(),
+                    bound: false,
+                },
+            ],
+            components: vec![
+                cache,
+                cloud,
+                component(1, "postgres", "db", &["main"], 0, None),
+                component(4, "meilisearch", "search", &["main"], 0, Some(agy())),
+            ],
+            uses,
+        }
+    }
+
+    fn read(set: WorkspaceComponents, files: FilesOutcome) -> ComponentsRead {
+        ComponentsRead {
+            set,
+            folder: Some(PathBuf::from("/home/u/workspaces/platform")),
+            files,
+        }
+    }
+
+    fn untouched() -> FilesOutcome {
+        FilesOutcome::Written {
+            written: Vec::new(),
+            removed: Vec::new(),
+            kept_foreign: Vec::new(),
+        }
+    }
+
+    /// `requests` as [`Bench::sent`] writes them.
+    fn want(requests: &[StoreRequest]) -> String {
+        format!("{requests:?}")
+    }
+
+    /// What a [`Ctx`] borrows, owned.
+    struct Bench {
+        scope: Scope,
+        top_bar: TopBarState,
+        keys: Keys,
+        theme: Theme,
+        emit: Emit,
+    }
+
+    impl Bench {
+        fn new() -> Self {
+            Self {
+                scope: Scope {
+                    workspace_id: workspace(),
+                    project_ids: vec![htui(), agy()],
+                },
+                top_bar: TopBarState::default(),
+                keys: Keys::compiled().clone(),
+                theme: Theme::default(),
+                emit: Emit::default(),
+            }
+        }
+
+        fn ctx(&self, focus: PaneId) -> Ctx<'_> {
+            Ctx::new(
+                &self.scope,
+                &[],
+                &self.top_bar,
+                &self.keys,
+                &self.theme,
+                Origin::Tab(WorkspacesTab::ID),
+                &self.emit,
+            )
+            .with_focus(focus)
+        }
+
+        /// `chord` through [`views::WORKSPACES_COMPONENTS`] (or the question's stack while one is
+        /// up), as the tab hands it on, with `focus`.
+        fn press(&self, view: &mut ComponentsView, level: Level, chord: &str, focus: PaneId) {
+            let parsed = KeyChord::parse(chord).expect("a chord");
+            let ctx = self.ctx(focus);
+            if view.has_question() {
+                let _ = view.question_key(parsed.to_event(), &ctx);
+                return;
+            }
+            for act in ctx.keys().actions(views::WORKSPACES_COMPONENTS, parsed) {
+                if view.on_act(act, level, &ctx) {
+                    return;
+                }
+            }
+        }
+
+        /// The requests sent since the last drain, as their `Debug` (`StoreRequest` has no
+        /// `PartialEq`).
+        fn sent(&self) -> String {
+            format!("{:?}", self.requests())
+        }
+
+        fn requests(&self) -> Vec<StoreRequest> {
+            self.emit
+                .take()
+                .into_iter()
+                .filter_map(|action| match action {
+                    Action::Store(request) => Some(request),
+                    _ => None,
+                })
+                .collect()
+        }
+
+        fn errors(&self) -> Vec<String> {
+            self.emit
+                .take()
+                .into_iter()
+                .filter_map(|action| match action {
+                    Action::Error(text) => Some(text),
+                    _ => None,
+                })
+                .collect()
+        }
+    }
+
+    /// A view holding `set` for the workspace.
+    fn holding(set: WorkspaceComponents) -> (Bench, ComponentsView) {
+        let bench = Bench::new();
+        let mut view = ComponentsView::default();
+        let _ = view.on_reply(
+            &StoreReply::WorkspaceComponents(Box::new(read(set, untouched()))),
+            None,
+            &bench.ctx(PaneId::List),
+        );
+        let _ = bench.emit.take();
+        (bench, view)
+    }
+
+    /// The body's lines as text, trailing blanks cut.
+    fn text(view: &ComponentsView, level: Level) -> Vec<String> {
+        match view.body(
+            level,
+            false,
+            100,
+            &Theme::default(),
+            Some(Path::new("/home/u")),
+        ) {
+            Body::Lines(lines) => lines
+                .iter()
+                .map(|line| line.to_string().trim_end().to_owned())
+                .collect(),
+            other => panic!("no lines: {other:?}"),
+        }
+    }
+
+    /// The first word of every table row (the header's `name` first).
+    fn names(lines: &[String]) -> Vec<String> {
+        lines
+            .iter()
+            .take_while(|line| !line.is_empty())
+            .map(|line| {
+                line.split_whitespace()
+                    .next()
+                    .unwrap_or_default()
+                    .to_owned()
+            })
+            .collect()
+    }
+
+    fn row<'l>(lines: &'l [String], name: &str) -> &'l str {
+        lines
+            .iter()
+            .find(|line| line.starts_with(&format!("{name} ")))
+            .unwrap_or_else(|| panic!("no row `{name}`: {lines:#?}"))
+    }
+
+    #[test]
+    fn the_table_lists_workspace_then_project_only_components() {
+        let (_bench, view) = holding(set());
+        let lines = text(&view, Level::Workspace(workspace()));
+        assert_eq!(
+            names(&lines),
+            ["name", "cache", "cloud", "db", "search"],
+            "{lines:#?}"
+        );
+        assert!(
+            lines[0].contains("type") && lines[0].contains("used by"),
+            "{lines:#?}"
+        );
+        assert!(row(&lines, "search").ends_with("only agy"), "{lines:#?}");
+        assert!(row(&lines, "db").contains("database"), "{lines:#?}");
+        assert!(row(&lines, "db").contains(NO_STATUS), "{lines:#?}");
+    }
+
+    #[test]
+    fn ports_and_images_show_plus_n_for_more() {
+        let (_bench, view) = holding(set());
+        let lines = text(&view, Level::Workspace(workspace()));
+        let cloud = row(&lines, "cloud");
+        assert!(cloud.contains("floci/floci:latest +1"), "{cloud}");
+        let cloud_ports = &set().components[1].ports;
+        assert!(
+            cloud_ports.len() > 1,
+            "floci's two containers publish ports"
+        );
+        assert!(
+            cloud.contains(&format!(
+                "{} +{}",
+                cloud_ports[0].host,
+                cloud_ports.len() - 1
+            )),
+            "{cloud}"
+        );
+        let db = row(&lines, "db");
+        assert!(db.contains("postgres:18 "), "{db}");
+        assert!(db.contains(" 5432 "), "{db}");
+        assert!(!db.contains("5432 +"), "{db}");
+    }
+
+    #[test]
+    fn used_by_names_workspace_and_own_users() {
+        let (_bench, view) = holding(set());
+        let lines = text(&view, Level::Workspace(workspace()));
+        assert!(row(&lines, "db").ends_with("htui, agy"), "{lines:#?}");
+        assert!(
+            row(&lines, "cache").ends_with("htui, own: agy"),
+            "{lines:#?}"
+        );
+        assert!(row(&lines, "cloud").ends_with(" htui"), "{lines:#?}");
+    }
+
+    #[test]
+    fn the_compose_under_the_table_is_the_generated_text() {
+        let (_bench, view) = holding(set());
+        let lines = text(&view, Level::Workspace(workspace()));
+        let rule = lines
+            .iter()
+            .position(|line| line.starts_with("\u{2500}\u{2500} .htui/docker-compose.yml"))
+            .expect("a rule names the file");
+        assert_eq!(
+            lines[rule + 1],
+            "~/workspaces/platform/.htui/docker-compose.yml"
+        );
+        let generated = compose::compose_file(&set())
+            .expect("no clash")
+            .expect("a component");
+        let under: Vec<&str> = lines[rule + 2..].iter().map(String::as_str).collect();
+        let want: Vec<&str> = generated.lines().map(str::trim_end).collect();
+        assert_eq!(under, want);
+    }
+
+    #[test]
+    fn project_rows_show_use_and_the_selected_env() {
+        let (bench, mut view) = holding(set());
+        let level = Level::Project(workspace(), agy());
+        let lines = text(&view, level);
+        assert_eq!(names(&lines), ["name", "cache", "cloud", "db", "search"]);
+        assert!(row(&lines, "cache").ends_with("own :6380"), "{lines:#?}");
+        assert!(row(&lines, "cloud").ends_with("not used"), "{lines:#?}");
+        assert!(
+            row(&lines, "db").ends_with("workspace's :5432"),
+            "{lines:#?}"
+        );
+        assert!(row(&lines, "search").ends_with(ONLY_HERE), "{lines:#?}");
+        // The cursor is on `cache`: its env for agy, on agy's own port.
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("env of `cache` for agy")),
+            "{lines:#?}"
+        );
+        let env = compose::component_env(&set(), set().components[0].id, agy());
+        assert!(!env.is_empty());
+        for (name, value) in &env {
+            assert!(
+                lines.contains(&format!("{name}={value}")),
+                "{name}: {lines:#?}"
+            );
+        }
+        assert!(
+            env.iter().any(|(_, value)| value.contains("6380")),
+            "{env:?}"
+        );
+        // Down to `cloud`, which agy does not use.
+        bench.press(&mut view, level, "J", PaneId::List);
+        let lines = text(&view, level);
+        assert!(lines.contains(&NO_VARIABLES.to_owned()), "{lines:#?}");
+        // htui on the workspace's `db`.
+        let lines = text(&view, Level::Project(workspace(), htui()));
+        assert_eq!(
+            names(&lines),
+            ["name", "cache", "cloud", "db"],
+            "{lines:#?}"
+        );
+    }
+
+    #[test]
+    fn u_sends_the_next_use() {
+        let (bench, mut view) = holding(set());
+        let level = Level::Project(workspace(), agy());
+        // `cache` is agy's own: next is not used.
+        bench.press(&mut view, level, "u", PaneId::List);
+        let cache = set().components[0].id;
+        assert_eq!(
+            bench.sent(),
+            want(&[StoreRequest::SetComponentUse {
+                component: cache,
+                project: agy(),
+                to: UseChoice::Unused,
+            }])
+        );
+        // `db` (third) is on the workspace's: next is own.
+        bench.press(&mut view, level, "J", PaneId::List);
+        bench.press(&mut view, level, "J", PaneId::List);
+        bench.press(&mut view, level, "u", PaneId::List);
+        assert_eq!(
+            bench.sent(),
+            want(&[StoreRequest::SetComponentUse {
+                component: set().components[2].id,
+                project: agy(),
+                to: UseChoice::Own,
+            }])
+        );
+        // `cloud` is unused by agy: next is the workspace's.
+        bench.press(&mut view, level, "K", PaneId::List);
+        bench.press(&mut view, level, "u", PaneId::List);
+        assert_eq!(
+            bench.sent(),
+            want(&[StoreRequest::SetComponentUse {
+                component: set().components[1].id,
+                project: agy(),
+                to: UseChoice::Workspace,
+            }])
+        );
+        assert!(!view.has_question());
+    }
+
+    #[test]
+    fn u_on_a_project_only_row_tells_and_sends_nothing() {
+        let (bench, mut view) = holding(set());
+        let level = Level::Project(workspace(), agy());
+        for _ in 0..3 {
+            bench.press(&mut view, level, "J", PaneId::List);
+        }
+        bench.press(&mut view, level, "u", PaneId::List);
+        assert!(bench.requests().is_empty());
+        assert_eq!(
+            view.question,
+            Some(Question::Told(ONLY_THIS_PROJECT.to_owned()))
+        );
+        // The told box closes on `n`.
+        bench.press(&mut view, level, "n", PaneId::List);
+        assert!(!view.has_question());
+        // At workspace level `u` says where a use is set.
+        bench.press(&mut view, Level::Workspace(workspace()), "u", PaneId::List);
+        assert!(bench.requests().is_empty());
+        assert_eq!(
+            view.question,
+            Some(Question::Told(USE_ON_A_PROJECT.to_owned()))
+        );
+    }
+
+    #[test]
+    fn d_asks_then_sends_remove() {
+        let (bench, mut view) = holding(set());
+        let level = Level::Workspace(workspace());
+        bench.press(&mut view, level, "J", PaneId::List);
+        bench.press(&mut view, level, "d", PaneId::List);
+        assert!(
+            bench.requests().is_empty(),
+            "nothing goes before the answer"
+        );
+        assert!(matches!(
+            &view.question,
+            Some(Question::Remove { name, workspace, .. }) if name == "cloud" && workspace == "platform"
+        ));
+        // `n` closes it, nothing sent.
+        bench.press(&mut view, level, "n", PaneId::List);
+        assert!(bench.requests().is_empty());
+        assert!(!view.has_question());
+        // `d` then `y` sends it.
+        bench.press(&mut view, level, "d", PaneId::List);
+        bench.press(&mut view, level, "y", PaneId::List);
+        assert_eq!(
+            bench.sent(),
+            want(&[StoreRequest::RemoveComponent {
+                id: set().components[1].id
+            }])
+        );
+        assert!(!view.has_question());
+        // A project's own component is removed at project level too.
+        let level = Level::Project(workspace(), agy());
+        for _ in 0..3 {
+            bench.press(&mut view, level, "J", PaneId::List);
+        }
+        bench.press(&mut view, level, "d", PaneId::List);
+        bench.press(&mut view, level, "enter", PaneId::List);
+        assert_eq!(
+            bench.sent(),
+            want(&[StoreRequest::RemoveComponent {
+                id: set().components[3].id
+            }])
+        );
+    }
+
+    #[test]
+    fn d_on_a_workspace_component_at_project_level_tells() {
+        let (bench, mut view) = holding(set());
+        let level = Level::Project(workspace(), agy());
+        bench.press(&mut view, level, "d", PaneId::List);
+        assert_eq!(
+            view.question,
+            Some(Question::Told(REMOVE_ON_WORKSPACE.to_owned()))
+        );
+        bench.press(&mut view, level, "y", PaneId::List);
+        assert!(bench.requests().is_empty());
+        assert!(!view.has_question());
+    }
+
+    #[test]
+    fn j_k_move_the_component_cursor_when_the_detail_is_focused() {
+        let (bench, mut view) = holding(set());
+        let level = Level::Workspace(workspace());
+        // The list focused: `j` is the tab's, the component cursor stays.
+        let ctx = bench.ctx(PaneId::List);
+        assert!(!view.on_act(Act::ListDown, level, &ctx));
+        assert_eq!(view.cursor, 0);
+        // The detail focused: `j`/`k`/`G`/`g` move it, clamped.
+        bench.press(&mut view, level, "j", PaneId::Detail);
+        assert_eq!(view.cursor, 1);
+        bench.press(&mut view, level, "G", PaneId::Detail);
+        assert_eq!(view.cursor, 3);
+        bench.press(&mut view, level, "j", PaneId::Detail);
+        assert_eq!(view.cursor, 3);
+        bench.press(&mut view, level, "k", PaneId::Detail);
+        assert_eq!(view.cursor, 2);
+        bench.press(&mut view, level, "g", PaneId::Detail);
+        assert_eq!(view.cursor, 0);
+        // `J`/`K` whatever the focus.
+        bench.press(&mut view, level, "J", PaneId::List);
+        assert_eq!(view.cursor, 1);
+        bench.press(&mut view, level, "K", PaneId::List);
+        assert_eq!(view.cursor, 0);
+        bench.press(&mut view, level, "K", PaneId::List);
+        assert_eq!(view.cursor, 0);
+    }
+
+    #[test]
+    fn a_changed_reply_replaces_the_held_rows_and_tells_the_files() {
+        let (bench, mut view) = holding(set());
+        let mut fewer = set();
+        fewer.components.retain(|row| row.name != "cloud");
+        fewer.uses.retain(|row| row.use_ != ProjectUse::Unused);
+        let files = FilesOutcome::Written {
+            written: vec![
+                PathBuf::from("/home/u/workspaces/platform/.htui/docker-compose.yml"),
+                PathBuf::from("/home/u/workspaces/platform/.htui/agy.env"),
+            ],
+            removed: Vec::new(),
+            kept_foreign: Vec::new(),
+        };
+        let changed = view.on_reply(
+            &StoreReply::ComponentsChanged(Box::new(ComponentsChange {
+                read: read(fewer, files),
+                landed: None,
+            })),
+            Some(Path::new("/home/u")),
+            &bench.ctx(PaneId::List),
+        );
+        assert!(changed, "a write moves the overview too");
+        assert_eq!(bench.errors(), ["wrote .htui/docker-compose.yml, agy.env"]);
+        let lines = text(&view, Level::Workspace(workspace()));
+        assert_eq!(names(&lines), ["name", "cache", "db", "search"]);
+        // A write that changed no file is told too.
+        let _ = view.on_reply(
+            &StoreReply::ComponentsChanged(Box::new(ComponentsChange {
+                read: read(set(), untouched()),
+                landed: None,
+            })),
+            None,
+            &bench.ctx(PaneId::List),
+        );
+        assert_eq!(bench.errors(), [".htui/ is up to date"]);
+    }
+
+    #[test]
+    fn a_read_tells_the_files_only_when_it_changed_them() {
+        let bench = Bench::new();
+        let mut view = ComponentsView::default();
+        let ctx = bench.ctx(PaneId::List);
+        view.mark_stale();
+        view.read_if_due(workspace(), &ctx);
+        assert_eq!(
+            bench.sent(),
+            want(&[StoreRequest::WorkspaceComponents(workspace())])
+        );
+        // One read at a time.
+        view.mark_stale();
+        view.read_if_due(workspace(), &ctx);
+        assert!(bench.requests().is_empty());
+        let changed = view.on_reply(
+            &StoreReply::WorkspaceComponents(Box::new(read(set(), untouched()))),
+            None,
+            &ctx,
+        );
+        assert!(!changed);
+        assert!(bench.errors().is_empty(), "nothing written, nothing told");
+        let removed = FilesOutcome::Written {
+            written: Vec::new(),
+            removed: vec![PathBuf::from("/srv/.htui/web.env")],
+            kept_foreign: Vec::new(),
+        };
+        let _ = view.on_reply(
+            &StoreReply::WorkspaceComponents(Box::new(read(set(), removed))),
+            None,
+            &ctx,
+        );
+        assert_eq!(bench.errors(), ["removed .htui/web.env"]);
+        // Held and not stale: no read.
+        view.read_if_due(workspace(), &ctx);
+        assert!(bench.requests().is_empty());
+    }
+
+    #[test]
+    fn offline_says_unavailable() {
+        let mut bench = Bench::new();
+        bench.top_bar.store = "offline \u{b7} 3m".to_owned();
+        let mut view = ComponentsView::default();
+        view.mark_stale();
+        view.read_if_due(workspace(), &bench.ctx(PaneId::List));
+        assert!(bench.requests().is_empty(), "offline nothing is read");
+        let body = view.body(
+            Level::Workspace(workspace()),
+            true,
+            80,
+            &Theme::default(),
+            None,
+        );
+        assert_eq!(body, Body::Empty(UNAVAILABLE, UNAVAILABLE_NEXT));
+        // Even with rows held from before.
+        let (_bench, view) = holding(set());
+        let body = view.body(
+            Level::Project(workspace(), agy()),
+            true,
+            80,
+            &Theme::default(),
+            None,
+        );
+        assert_eq!(body, Body::Empty(UNAVAILABLE, UNAVAILABLE_NEXT));
+    }
+}

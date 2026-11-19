@@ -1503,8 +1503,9 @@ quit = ["x", "shift-a"]
             one(
                 2,
                 "[workspaces] close: no such action; [workspaces] has open, stop, resume, new, \
-                 target, and may override down, up, top, bottom, fold, scroll_down, scroll_up, \
-                 page_down, page_up, yes, no, next_field, prev_field, edit, delete"
+                 target, next_component, prev_component, use, and may override down, up, top, \
+                 bottom, fold, scroll_down, scroll_up, page_down, page_up, next_subtab, \
+                 prev_subtab, yes, no, next_field, prev_field, edit, delete"
             )
         );
         assert_eq!(

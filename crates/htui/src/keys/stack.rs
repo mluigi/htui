@@ -421,6 +421,8 @@ pub static DECLARED: &[(&str, Stack<'static>)] = &[
         "in the Catalogue delete question",
         views::COMPONENT_CATALOGUE_DELETE,
     ),
+    // MOD-117 M2 D15: the Workspaces tab's components sub-tab, appended likewise.
+    ("in Workspaces > Components", views::WORKSPACES_COMPONENTS),
 ];
 
 impl Keys {
@@ -524,7 +526,8 @@ mod tests {
         // MOD-43 M1 P11: the run-on picker, 117.
         // MOD-166 M3 D7: the memory entry detail and its pin and keys form, 119.
         // MOD-117 M1 D14: Settings › Catalogue's browse, form and delete question, 122.
-        assert_eq!(DECLARED.len(), 122);
+        // MOD-117 M2 D15: the Workspaces tab's components sub-tab, 123.
+        assert_eq!(DECLARED.len(), 123);
         assert_eq!(
             DECLARED[119],
             ("in Settings > Catalogue", views::COMPONENT_CATALOGUE_BROWSE)
@@ -605,9 +608,10 @@ mod tests {
             messages,
             [
                 r#"[global] help = "h": "h" is already settings.prev_section (default) in Settings"#,
+                // MOD-117 M2 D13: the Workspaces tab's sub-tab switch, first declared of the
+                // Backlog's and its.
+                r#"[global] help = "h": "h" is already pane.prev_subtab (default) in Workspaces"#,
                 r#"[global] help = "h": "h" is already skills.prev_view (default) in Skills > Library"#,
-                // MOD-67 M5: and the Backlog's sub-tab cycling.
-                r#"[global] help = "h": "h" is already pane.prev_subtab (default) in Backlog > Body"#,
             ]
         );
     }

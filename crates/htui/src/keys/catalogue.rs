@@ -632,6 +632,15 @@ pub enum Act {
     WorkspacesNew,
     /// `workspaces.target`: set the selected row's workspace's default target (MOD-116 M3 D9).
     WorkspacesTarget,
+    /// `workspaces.next_component`: the next component on the Workspaces tab's components
+    /// sub-tab (MOD-117 M2 D13).
+    WorkspacesNextComponent,
+    /// `workspaces.prev_component`: the previous component on the components sub-tab (MOD-117 M2
+    /// D13).
+    WorkspacesPrevComponent,
+    /// `workspaces.use`: cycle how the selected project uses the selected workspace component,
+    /// workspace's → own → not used (MOD-117 M2 D13).
+    WorkspacesUse,
     /// `waiting.open`: open the selected waiting step.
     WaitingOpen,
     /// `skills.switch_view`: the next of the Skills tab's views (Skills, Templates, MCP servers,
@@ -1934,6 +1943,23 @@ pub static CATALOGUE: &[ActionSpec] = &[
         &["T"],
         "default target",
     ),
+    // MOD-117 M2 D15: ui/tabs/workspaces/components.rs: on_act, the components sub-tab's
+    // cursor and a project's use.
+    row(
+        Act::WorkspacesNextComponent,
+        Workspaces,
+        "next_component",
+        &["J"],
+        "next component",
+    ),
+    row(
+        Act::WorkspacesPrevComponent,
+        Workspaces,
+        "prev_component",
+        &["K"],
+        "previous component",
+    ),
+    row(Act::WorkspacesUse, Workspaces, "use", &["u"], "cycle use"),
     // [waiting]
     // waiting_list.rs:284.
     row(Act::WaitingOpen, Waiting, "open", &["enter"], "open step"),
@@ -3284,6 +3310,9 @@ mod tests {
         Act::MemoryTrust,
         Act::MemoryFacts,
         Act::CatalogueUpdate,
+        Act::WorkspacesNextComponent,
+        Act::WorkspacesPrevComponent,
+        Act::WorkspacesUse,
     ];
 
     /// `act`'s index in [`ALL`]. No wildcard arm: a new variant fails to compile here until it is
@@ -3558,6 +3587,9 @@ mod tests {
             Act::MemoryTrust => 265,
             Act::MemoryFacts => 266,
             Act::CatalogueUpdate => 267,
+            Act::WorkspacesNextComponent => 268,
+            Act::WorkspacesPrevComponent => 269,
+            Act::WorkspacesUse => 270,
         }
     }
 
@@ -3581,6 +3613,32 @@ mod tests {
         assert_eq!(update.context, Context::SettingsCatalogue);
         assert_eq!(update.name, "update");
         assert_eq!(update.defaults, ["U"]);
+    }
+
+    /// MOD-117 M2 D15: the components sub-tab's `u` cycles a project's use, in `[workspaces]`.
+    #[test]
+    fn workspaces_use_is_u() {
+        let use_ = Act::WorkspacesUse.spec().expect("use has a row");
+        assert_eq!(use_.context, Context::Workspaces);
+        assert_eq!(use_.name, "use");
+        assert_eq!(use_.defaults, ["u"]);
+    }
+
+    /// MOD-117 M2 D15: `J`/`K` move the components sub-tab's cursor, in `[workspaces]`.
+    #[test]
+    fn workspaces_component_cursor_is_shift_j_and_k() {
+        let next = Act::WorkspacesNextComponent
+            .spec()
+            .expect("next_component has a row");
+        assert_eq!(next.context, Context::Workspaces);
+        assert_eq!(next.name, "next_component");
+        assert_eq!(next.defaults, ["J"]);
+        let prev = Act::WorkspacesPrevComponent
+            .spec()
+            .expect("prev_component has a row");
+        assert_eq!(prev.context, Context::Workspaces);
+        assert_eq!(prev.name, "prev_component");
+        assert_eq!(prev.defaults, ["K"]);
     }
 
     #[test]
@@ -3615,7 +3673,8 @@ mod tests {
         // MOD-112 M5 D12: `backlog.item.reject_draft`, 263.
         // MOD-166 M3 D7: `settings.memory.detail`, `reconfirm`, `trust` and `pin`, 267.
         // MOD-117 M1 D14: `settings.catalogue.update`, 268.
-        assert_eq!(CATALOGUE.len(), 268);
+        // MOD-117 M2 D15: `workspaces.next_component`, `prev_component` and `use`, 271.
+        assert_eq!(CATALOGUE.len(), 271);
         let acts: HashSet<Act> = CATALOGUE.iter().map(|row| row.act).collect();
         assert_eq!(acts.len(), CATALOGUE.len(), "an act has two rows");
         for row in CATALOGUE {

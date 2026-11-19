@@ -25,6 +25,7 @@ use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Utc};
 use crossterm::event::KeyEvent;
+use htui_core::compose::{COMPOSE_FILE, HTUI_DIR};
 use htui_core::model::{
     WORKSPACES_DIR, Workspace, WorkspaceId, WorkspacePatch, project_folder, slug_of,
     workspace_folder,
@@ -55,9 +56,12 @@ const FOLDER_NOTE: &str = "created now; an existing folder is used as it is";
 /// The workspace preview's `projects/` line.
 const PROJECTS_NOTE: &str = "projects cloned from a URL or started here";
 
-/// The workspace preview's components line.
-const COMPONENTS_NOTE: &str =
-    "the compose and env files land here once components arrive (MOD-117)";
+/// The workspace preview's compose file line (MOD-117 M2 D11).
+const COMPOSE_NOTE: &str = "the components, generated";
+
+/// The workspace preview's env files line (MOD-117 M2 D11): a project bound to a secret
+/// provider gets none.
+const ENV_NOTE: &str = "ports and URLs of projects without Infisical, no secrets";
 
 /// The workspace preview's last line (PRD Q4).
 const STARTS_STOPPED: &str = "A new workspace starts stopped.";
@@ -401,7 +405,10 @@ impl WorkspaceForm {
             lines.push(format!("  {FOLDER_NOTE}"));
             lines.push(format!("  {}/", htui_core::model::PROJECTS_DIR));
             lines.push(format!("    {PROJECTS_NOTE}"));
-            lines.push(COMPONENTS_NOTE.to_owned());
+            lines.push(format!("  {HTUI_DIR}/{COMPOSE_FILE}"));
+            lines.push(format!("    {COMPOSE_NOTE}"));
+            lines.push(format!("  {HTUI_DIR}/<project>.env"));
+            lines.push(format!("    {ENV_NOTE}"));
         } else {
             lines.push(TYPE_A_FOLDER.to_owned());
         }

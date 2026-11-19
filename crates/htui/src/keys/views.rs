@@ -1414,7 +1414,8 @@ pub const LOGS_BROWSE: Stack<'static> = Stack::new(&[
 
 /// The Workspaces tab (MOD-116 M1 D10): its own verbs (open, MOD-116 M2 D6's stop and resume,
 /// M3 D1's new, D9's default target), M3 D14's common edit and delete, every list act (the moves
-/// and the fold), the pane scroll, then the layout and history layers of a list + detail tab.
+/// and the fold), every pane act (the scroll and, MOD-117 M2 D13, the sub-tabs), then the layout
+/// and history layers of a list + detail tab.
 pub const WORKSPACES_BROWSE: Stack<'static> = Stack::new(&[
     Layer::view(
         Context::Workspaces,
@@ -1428,7 +1429,7 @@ pub const WORKSPACES_BROWSE: Stack<'static> = Stack::new(&[
     ),
     Layer::only(Context::Common, &[Act::Edit, Act::Delete]),
     LIST_ALL,
-    PANE_SCROLL,
+    PANE,
     LAYOUT,
     HISTORY,
     GLOBAL,
@@ -1448,6 +1449,31 @@ pub const WORKSPACES_FORM: Stack<'static> = Stack::new(&[
     PICK,
     FORM_FIELDS,
     MODAL,
+]);
+
+/// The Workspaces tab's components sub-tab (MOD-117 M2 D13, D15): the browse verbs, a project's
+/// use and the component cursor (`J`/`K`, so the pane only pages and switches sub-tabs), the
+/// common delete (remove a component), every list act, then the layout and history layers.
+pub const WORKSPACES_COMPONENTS: Stack<'static> = Stack::new(&[
+    Layer::view(
+        Context::Workspaces,
+        &[
+            Act::WorkspacesOpen,
+            Act::WorkspacesStop,
+            Act::WorkspacesResume,
+            Act::WorkspacesNew,
+            Act::WorkspacesTarget,
+            Act::WorkspacesUse,
+            Act::WorkspacesNextComponent,
+            Act::WorkspacesPrevComponent,
+        ],
+    ),
+    Layer::only(Context::Common, &[Act::Delete]),
+    PANE_PAGE,
+    LIST_ALL,
+    LAYOUT,
+    HISTORY,
+    GLOBAL,
 ]);
 
 /// The shell's activity panel while it holds the keys (MOD-122 M3 D10): its own verbs, the
@@ -1593,6 +1619,7 @@ mod tests {
         source!("ui/tabs/workspaces/chooser.rs"),
         source!("ui/tabs/workspaces/forms.rs"),
         source!("ui/tabs/workspaces/delete.rs"),
+        source!("ui/tabs/workspaces/components.rs"),
         source!("ui/shell/activity.rs"),
     ];
 
@@ -1628,6 +1655,9 @@ mod tests {
     /// The kit's pane scroll (MOD-115 M4 T0): `Scroll::apply` handles the `pane` scroll acts of
     /// the Body sub-tab, which hands them over without naming them.
     const SCROLL_RS: &str = "ui/kit/scroll.rs";
+    /// The Workspaces tab's components sub-tab (MOD-117 M2 D13): the tab names
+    /// [`WORKSPACES_COMPONENTS`] and hands its cursor, use and remove acts to it.
+    const WORKSPACES_COMPONENTS_RS: &str = "ui/tabs/workspaces/components.rs";
 
     /// MOD-115 M2 Task 0: acts a view stack offers whose sites a later task writes: the leave
     /// dialog's (Task 4), the choice, answer and Requirements priority keys (Task 5, the former
@@ -1774,6 +1804,7 @@ mod tests {
         WORKSPACES_CONFIRM,
         WORKSPACES_PICK,
         WORKSPACES_FORM,
+        WORKSPACES_COMPONENTS,
         ACTIVITY_BROWSE,
         QUEUE_OVERLAY,
         HIERARCHY_PICKER,
@@ -1818,6 +1849,7 @@ mod tests {
         ("HIERARCHY_PICKER", &[PATH_PICKER_RS]),
         ("RUNS_PICK", &[RUN_ON_RS]),
         ("RUNS_CONFIRM", &[CHECKLIST_RS]),
+        ("WORKSPACES_COMPONENTS", &[WORKSPACES_COMPONENTS_RS]),
     ];
 
     /// `source`'s production code: up to its test module, its comment lines dropped, so a name
@@ -2368,6 +2400,28 @@ mod tests {
         // MOD-116 M3 D14 (T4): `e` edits, `d` deletes, `T` sets the default target.
         assert_eq!(resolve(WORKSPACES_BROWSE, "e"), [Act::Edit]);
         assert_eq!(resolve(WORKSPACES_BROWSE, "d"), [Act::Delete]);
+        // MOD-117 M2 D13, D15: `l`/`h` switch the detail's sub-tabs on any row; on the
+        // components sub-tab `u` cycles a project's use, `J`/`K` move the component cursor,
+        // `d` removes, `enter` still folds and the pane only pages.
+        assert_eq!(resolve(WORKSPACES_BROWSE, "l"), [Act::PaneNextSubtab]);
+        assert_eq!(resolve(WORKSPACES_BROWSE, "h"), [Act::PanePrevSubtab]);
+        assert_eq!(resolve(WORKSPACES_BROWSE, "]"), [Act::PaneNextSubtab]);
+        assert_eq!(resolve(WORKSPACES_BROWSE, "u"), []);
+        assert_eq!(resolve(WORKSPACES_COMPONENTS, "u"), [Act::WorkspacesUse]);
+        assert_eq!(
+            resolve(WORKSPACES_COMPONENTS, "J"),
+            [Act::WorkspacesNextComponent]
+        );
+        assert_eq!(
+            resolve(WORKSPACES_COMPONENTS, "K"),
+            [Act::WorkspacesPrevComponent]
+        );
+        assert_eq!(resolve(WORKSPACES_COMPONENTS, "d"), [Act::Delete]);
+        assert_eq!(resolve(WORKSPACES_COMPONENTS, "e"), []);
+        assert_eq!(resolve(WORKSPACES_COMPONENTS, "enter"), [Act::ListFold]);
+        assert_eq!(resolve(WORKSPACES_COMPONENTS, "l"), [Act::PaneNextSubtab]);
+        assert_eq!(resolve(WORKSPACES_COMPONENTS, "pgdn"), [Act::PanePageDown]);
+        assert_eq!(resolve(WORKSPACES_COMPONENTS, "j"), [Act::ListDown]);
         assert_eq!(resolve(WORKSPACES_BROWSE, "T"), [Act::WorkspacesTarget]);
         assert_eq!(resolve(WORKSPACES_PICK, "j"), [Act::ListDown]);
         assert_eq!(resolve(WORKSPACES_PICK, "k"), [Act::ListUp]);
@@ -2681,7 +2735,8 @@ mod tests {
         // MOD-43 M1 P11: the run-on picker's, 110.
         // MOD-166 M3 D7: the memory entry detail's and its pin and keys form's, 112.
         // MOD-117 M1 D14: Settings › Catalogue's browse, form and delete question, 115.
-        assert_eq!(views.len(), 115);
+        // MOD-117 M2 D15: the Workspaces tab's components sub-tab, 116.
+        assert_eq!(views.len(), 116);
         for &&(phrase, stack) in &views {
             let first = stack.layers()[0];
             assert!(first.inherits(), "{phrase}: layer 0 is not a view layer");
