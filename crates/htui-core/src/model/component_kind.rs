@@ -613,6 +613,19 @@ impl KindEntry {
     }
 }
 
+/// Whether a string or an object key anywhere in `value` holds a real NUL character (the JSON
+/// text's escape `\u0000` is no NUL: a person may write those six characters).
+fn holds_nul(value: &Value) -> bool {
+    match value {
+        Value::String(text) => text.contains('\0'),
+        Value::Array(items) => items.iter().any(holds_nul),
+        Value::Object(map) => map
+            .iter()
+            .any(|(key, value)| key.contains('\0') || holds_nul(value)),
+        Value::Null | Value::Bool(_) | Value::Number(_) => false,
+    }
+}
+
 impl ComponentKindSpec {
     /// Why this spec may not be stored under `slug` (plan D2), the first rule it breaks; `None`
     /// when it may. The file, both stores and the form all ask this.
@@ -622,8 +635,7 @@ impl ComponentKindSpec {
     }
 
     fn check(&self, slug: &str) -> Result<(), String> {
-        let has_nul_inside =
-            serde_json::to_string(self).map_or(true, |json| json.contains("\\u0000"));
+        let has_nul_inside = serde_json::to_value(self).map_or(true, |value| holds_nul(&value));
         if slug.contains('\0') || has_nul_inside {
             return Err(has_nul("component_kind.spec"));
         }
@@ -943,10 +955,11 @@ pub fn parse_catalogue(text: &str) -> Result<ComponentCatalogue, String> {
         if !seen.insert(slug.clone()) {
             return Err(format!("kind `{slug}` appears twice"));
         }
-        sort_versions(&mut spec.versions);
+        // Refused before the sort, which drops a repeated version (plan D2: no duplicates).
         if let Some(refusal) = spec.refusal(&slug) {
             return Err(format!("kind `{slug}`: {refusal}"));
         }
+        sort_versions(&mut spec.versions);
         kinds.push((slug, spec));
     }
     Ok(ComponentCatalogue {
@@ -1231,7 +1244,8 @@ fn tags_for(
 struct Rewritten {
     spec: ComponentKindSpec,
     base: ComponentKindSpec,
-    /// Conflicted (rule 5): the person's spec is kept whole and gains no tags.
+    /// Conflicted (rule 5): the row is kept as is, spec and `base` alike; it gains no tags and
+    /// is never rewritten, so the conflict is reported again on every update until resolved.
     frozen: bool,
 }
 
@@ -1291,11 +1305,15 @@ pub fn merge(
                 }
                 _ => {
                     outcome.conflicted.push(slug.clone());
-                    Rewritten {
-                        spec: row.spec.clone(),
-                        base: new_base,
-                        frozen: true,
-                    }
+                    rewritten.insert(
+                        index,
+                        Rewritten {
+                            spec: row.spec.clone(),
+                            base: base.clone(),
+                            frozen: true,
+                        },
+                    );
+                    continue;
                 }
             };
             if entry.spec != row.spec || Some(&entry.base) != row.base.as_ref() {
@@ -1342,7 +1360,7 @@ pub fn merge(
     let mut updates = Vec::new();
     for (index, entry) in rewritten {
         let row = &current[index];
-        if entry.spec == row.spec && Some(&entry.base) == row.base.as_ref() {
+        if entry.frozen || (entry.spec == row.spec && Some(&entry.base) == row.base.as_ref()) {
             continue;
         }
         if entry.spec != row.spec && entry.spec.refusal(&row.slug).is_some() {
@@ -1657,6 +1675,17 @@ image = "two"
         .unwrap_err();
         assert!(error.starts_with("kind `two`: "), "{error}");
         assert!(error.contains("default version `2`"), "{error}");
+    }
+
+    #[test]
+    fn a_catalogue_refuses_a_repeated_version() {
+        let error = parse_catalogue(&two_kinds("", "").replace(
+            "name = \"Two\"\nversions = [\"1\"]\ndefault_version = \"1\"",
+            "name = \"Two\"\nversions = [\"18\", \"18\", \"17\"]\ndefault_version = \"18\"",
+        ))
+        .unwrap_err();
+        assert!(error.starts_with("kind `two`: "), "{error}");
+        assert!(error.contains("`18` is listed twice"), "{error}");
     }
 
     #[test]
@@ -2024,6 +2053,21 @@ image = "two"
     }
 
     #[test]
+    fn only_a_real_nul_is_refused() {
+        let pg = kind("postgres");
+        let nul = Some(has_nul("component_kind.spec"));
+        let literal = with(&pg, |s| s.description = "a \\u0000 b".into());
+        assert_eq!(literal.description, r"a \u0000 b");
+        assert_eq!(literal.refusal("postgres"), None);
+        let real = with(&pg, |s| s.description = "a \0 b".into());
+        assert_eq!(real.refusal("postgres"), nul);
+        let in_a_key = with(&pg, |s| {
+            s.containers[0].env.insert("X\0".into(), "v".into());
+        });
+        assert_eq!(in_a_key.refusal("postgres"), nul);
+    }
+
+    #[test]
     fn image_refs_parse() {
         let image = |registry: &str, api_host: &str, repository: &str| ImageRef {
             registry: registry.to_owned(),
@@ -2310,7 +2354,8 @@ image = "two"
         assert_eq!(plan.outcome.updated, ["postgres"]);
         assert!(plan.outcome.conflicted.is_empty());
 
-        // Edited, the merge failing `refusal`: the person's spec kept whole, base the file's.
+        // Edited, the merge failing `refusal`: the row kept as is (no rewrite), reported
+        // conflicted and never updated.
         let edited = with(&pg, |s| {
             s.password.as_mut().unwrap().project_var = Some("DB_PASS".into());
         });
@@ -2333,11 +2378,16 @@ image = "two"
         );
         assert_eq!(plan.outcome.conflicted, ["postgres"]);
         assert!(plan.outcome.kept_edited.is_empty());
-        let [rewrite] = plan.updates.as_slice() else {
-            panic!("one rewrite: {:?}", plan.updates)
-        };
-        assert_eq!(rewrite.spec, edited);
-        assert_eq!(rewrite.base, file);
+        assert!(
+            plan.outcome.updated.is_empty(),
+            "{:?}",
+            plan.outcome.updated
+        );
+        assert!(
+            plan.updates.is_empty(),
+            "a conflict writes no row: {:?}",
+            plan.updates
+        );
 
         // A bundled kind the file lacks is kept and reported.
         let current = [bundled_row("postgres"), bundled_row("elasticmq")];
@@ -2415,5 +2465,66 @@ image = "two"
         );
         assert_eq!(plan.outcome.updated, ["postgres"]);
         assert_eq!(plan.outcome.file_skipped, None);
+    }
+
+    /// `rows` after a store writes `plan`'s rewrites (the plans here insert nothing).
+    fn written(rows: &[ComponentKind], plan: &CataloguePlan) -> Vec<ComponentKind> {
+        rows.iter()
+            .map(|row| {
+                let mut row = row.clone();
+                if let Some(rewrite) = plan.updates.iter().find(|rewrite| rewrite.id == row.id) {
+                    row.edited = rewrite.spec != rewrite.base;
+                    row.spec = rewrite.spec.clone();
+                    row.base = Some(rewrite.base.clone());
+                }
+                row
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_conflict_writes_nothing_and_is_reported_until_resolved() {
+        let pg = kind("postgres");
+        let edited = with(&pg, |s| {
+            s.password.as_mut().unwrap().project_var = Some("DB_PASS".into());
+        });
+        let file = with(&pg, |s| {
+            s.description = "From revision 2.".into();
+            s.containers[0].project_env.push(EnvTemplate {
+                name: "DB_PASS".into(),
+                value: "{host}".into(),
+            });
+        });
+        let r2 = update(2, vec![("postgres", file.clone())], &[]);
+        let mut rows = vec![row(
+            "postgres",
+            KindOrigin::Bundled,
+            edited.clone(),
+            Some(pg.clone()),
+        )];
+        let before = rows.clone();
+        let mut stored = state(1);
+        for apply in 1..=2 {
+            let plan = merged(&rows, Some(&stored), &r2);
+            assert_eq!(plan.outcome.conflicted, ["postgres"], "apply {apply}");
+            assert!(plan.outcome.updated.is_empty(), "apply {apply}");
+            assert!(plan.outcome.kept_edited.is_empty(), "apply {apply}");
+            assert!(plan.updates.is_empty(), "apply {apply}: {:?}", plan.updates);
+            rows = written(&rows, &plan);
+            assert_eq!(rows, before, "apply {apply}: the row is as it was");
+            stored.revision = plan.revision;
+        }
+
+        // The person undoes the edit (spec == base): the next apply takes the file's changes.
+        rows[0].spec = pg.clone();
+        rows[0].edited = false;
+        let plan = merged(&rows, Some(&stored), &r2);
+        assert!(plan.outcome.conflicted.is_empty());
+        assert_eq!(plan.outcome.updated, ["postgres"]);
+        let [rewrite] = plan.updates.as_slice() else {
+            panic!("one rewrite: {:?}", plan.updates)
+        };
+        assert_eq!(rewrite.spec, file);
+        assert_eq!(rewrite.base, file);
     }
 }
