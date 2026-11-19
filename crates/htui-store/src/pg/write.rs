@@ -5551,7 +5551,7 @@ impl WriteStore for PgStore {
 
     /// MOD-44 M1 T1 (P12): one transaction. The target row is locked `FOR UPDATE` before its
     /// refusals, which are decided in code before any write; a `Probed` then runs
-    /// [`write_box_probe`], the body `record_box_probe` shares, and writes `os_family` and `arch`
+    /// `write_box_probe`, the body `record_box_probe` shares, and writes `os_family` and `arch`
     /// on the bound box. A refusal, `write_box_probe`'s included, drops the transaction. The
     /// target's `updated_at` moves through its `BEFORE UPDATE` trigger.
     async fn record_target_probe(&self, probe: &TargetProbe) -> Result<Target> {
