@@ -340,6 +340,16 @@ impl ReadStore for Writer {
         }
     }
 
+    async fn project_requirement_coverage(
+        &self,
+        project: ProjectId,
+    ) -> Result<Vec<(RequirementId, CoverageRow)>> {
+        match self {
+            Self::Memory(store) => store.project_requirement_coverage(project).await,
+            Self::Online(pg) => pg.project_requirement_coverage(project).await,
+        }
+    }
+
     async fn requirement_refinements(&self, id: RequirementId) -> Result<Vec<Requirement>> {
         match self {
             Self::Memory(store) => store.requirement_refinements(id).await,

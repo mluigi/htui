@@ -1637,6 +1637,97 @@ impl ReadStore for PgStore {
             .collect())
     }
 
+    /// MOD-118 M1 D2: every live citation of every requirement of `project` in one statement:
+    /// [`requirement_coverage`](ReadStore::requirement_coverage)'s select list with the
+    /// requirement's id, ordered by [`requirements`](ReadStore::requirements)' list order then
+    /// the per-requirement order. `uq_requirement_key` leads with `project_id`, so it serves the
+    /// project filter.
+    async fn project_requirement_coverage(
+        &self,
+        project: ProjectId,
+    ) -> Result<Vec<(RequirementId, CoverageRow)>> {
+        let rows = sqlx::query!(
+            r#"
+            SELECT r.id                   AS "requirement_id!: RequirementId",
+                   i.id                   AS "id!: ItemId",
+                   i.project_id           AS "project_id!: ProjectId",
+                   i.kind_id              AS "kind_id!: ItemKindId",
+                   i.key                  AS "key!",
+                   i.key_prefix           AS "key_prefix!",
+                   i.key_number           AS "key_number!",
+                   i.title                AS "title!",
+                   i.status               AS "status!: Status",
+                   i.priority             AS "priority!",
+                   i.required_tags        AS "required_tags!",
+                   i.updated_at           AS "updated_at!",
+                   i.touched_paths        AS "touched_paths!",
+                   i.resolution           AS "resolution?: Resolution",
+                   ir.kind                AS "kind!: CitationKind",
+                   ir.requirement_version AS "requirement_version!",
+                   r.version > ir.requirement_version AS "suspect!",
+                   lr.status              AS "latest_run_status?: RunStatus",
+                   CASE WHEN EXISTS (SELECT 1 FROM integration g
+                                        WHERE g.run_id = lr.id AND g.state = 'refused')
+                             THEN 'refused'
+                        WHEN EXISTS (SELECT 1 FROM integration g
+                                      WHERE g.run_id = lr.id
+                                        AND g.state NOT IN ('landed', 'pr_merged'))
+                             THEN 'pending' END
+                                          AS "latest_run_landing?: RunLanding"
+              FROM item_requirement ir
+              JOIN requirement r ON r.id = ir.requirement_id
+              JOIN item i        ON i.id = ir.item_id
+              LEFT JOIN LATERAL (
+                    SELECT gr.id, gr.status FROM run gr
+                     WHERE gr.item_id = i.id AND gr.kind = 'graph' AND gr.status <> 'cancelled'
+                     ORDER BY gr.queued_at DESC, gr.id DESC
+                     LIMIT 1
+                   ) lr ON true
+             WHERE r.project_id = $1 AND ir.deleted_at IS NULL
+             ORDER BY r.area_code COLLATE "C",
+                      string_to_array(split_part(r.key, '-', 3), '.')::int[],
+                      r.key COLLATE "C",
+                      r.id,
+                      i.key_prefix COLLATE "C", i.key_number, i.id, ir.kind COLLATE "C"
+            "#,
+            project.as_uuid(),
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_sqlx)?;
+
+        Ok(rows
+            .into_iter()
+            .map(|row| {
+                (
+                    row.requirement_id,
+                    CoverageRow {
+                        item: ItemSummary {
+                            id: row.id,
+                            project_id: row.project_id,
+                            kind_id: row.kind_id,
+                            key: row.key,
+                            key_prefix: row.key_prefix,
+                            key_number: row.key_number,
+                            title: row.title,
+                            status: row.status,
+                            priority: row.priority,
+                            required_tags: row.required_tags,
+                            updated_at: row.updated_at,
+                            touched_paths: row.touched_paths,
+                            latest_run_status: row.latest_run_status,
+                            latest_run_landing: row.latest_run_landing,
+                        },
+                        kind: row.kind,
+                        resolution: row.resolution,
+                        requirement_version: row.requirement_version,
+                        suspect: row.suspect,
+                    },
+                )
+            })
+            .collect())
+    }
+
     /// MOD-149 D7: every requirement refining `id`, nested or across owners, from any project,
     /// in [`requirements`](ReadStore::requirements)' list order then `id`. `uq_requirement_child`
     /// leads with `refines_id`, so it serves the lookup.

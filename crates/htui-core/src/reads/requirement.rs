@@ -679,11 +679,16 @@ mod tests {
                 "R-ENT-2",
                 "R-ENT-3",
                 "R-STO-1",
-                "@platform:W-ORCH-1"
+                "@platform:W-ORCH-1",
+                "@platform:W-PLT-1",
+                "@platform:W-PLT-1.1",
+                "agy:R-DRV-1",
+                "agy:R-DRV-1.1",
+                "agy:R-DRV-1.2",
             ],
-            "htui in list order, then the platform scope row; agy has none"
+            "htui in list order, then the platform scope row, then agy; a child after its parent"
         );
-        assert_eq!(all.total, 5);
+        assert_eq!(all.total, 10);
         assert_eq!(all.next_cursor, None);
         assert_eq!(
             serde_json::to_value(&all.requirements[2]).expect("a row serialises"),
@@ -701,7 +706,7 @@ mod tests {
             .await
             .expect("page 1");
         assert_eq!(first.requirements, all.requirements[..2]);
-        assert_eq!(first.total, 5);
+        assert_eq!(first.total, 10);
         assert_eq!(first.next_cursor.as_deref(), Some("q:2"));
         let second = requirement_query(
             &store,
@@ -719,13 +724,13 @@ mod tests {
             &store,
             &reach,
             &RequirementQuery {
-                cursor: second.next_cursor,
+                cursor: Some("q:8".to_owned()),
                 ..query(2)
             },
         )
         .await
-        .expect("page 3");
-        assert_eq!(last.requirements, all.requirements[4..]);
+        .expect("the last page");
+        assert_eq!(last.requirements, all.requirements[8..]);
         assert_eq!(last.next_cursor, None);
     }
 
@@ -766,11 +771,34 @@ mod tests {
         let all = requirement_query(&store, &reach, &query(ITEM_QUERY_LIMIT_DEFAULT))
             .await
             .expect("every requirement");
-        assert_eq!(keys(&all), ["R-ENT-1", "R-ENT-2", "R-STO-1"]);
+        assert_eq!(
+            keys(&all),
+            [
+                "R-ENT-1",
+                "R-ENT-2",
+                "R-STO-1",
+                "@platform:W-PLT-1",
+                "@platform:W-PLT-1.1",
+                "agy:R-DRV-1",
+                "agy:R-DRV-1.1",
+                "agy:R-DRV-1.2",
+            ]
+        );
         let withdrawn = serde_json::to_value(&all.requirements[1]).expect("a row serialises");
         assert_eq!(withdrawn["state"], "withdrawn");
         for (states, expected) in [
-            (vec![RequirementState::Active], vec!["R-ENT-1", "R-STO-1"]),
+            (
+                vec![RequirementState::Active],
+                vec![
+                    "R-ENT-1",
+                    "R-STO-1",
+                    "@platform:W-PLT-1",
+                    "@platform:W-PLT-1.1",
+                    "agy:R-DRV-1",
+                    "agy:R-DRV-1.1",
+                    "agy:R-DRV-1.2",
+                ],
+            ),
             (vec![RequirementState::Withdrawn], vec!["R-ENT-2"]),
         ] {
             let page = requirement_query(
@@ -793,9 +821,16 @@ mod tests {
         tree(&store).await;
         let reach = platform(&store).await;
         for (slug, expected) in [
-            ("@platform", vec!["@platform:W-ORCH-1"]),
+            (
+                "@platform",
+                vec![
+                    "@platform:W-ORCH-1",
+                    "@platform:W-PLT-1",
+                    "@platform:W-PLT-1.1",
+                ],
+            ),
             ("htui", vec!["R-ENT-1", "R-ENT-2", "R-ENT-3", "R-STO-1"]),
-            ("agy", vec![]),
+            ("agy", vec!["agy:R-DRV-1", "agy:R-DRV-1.1", "agy:R-DRV-1.2"]),
         ] {
             let page = requirement_query(
                 &store,

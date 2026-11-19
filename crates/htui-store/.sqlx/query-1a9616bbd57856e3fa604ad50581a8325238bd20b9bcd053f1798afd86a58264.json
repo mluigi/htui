@@ -1,0 +1,234 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            SELECT r.id                   AS \"requirement_id!: RequirementId\",\n                   i.id                   AS \"id!: ItemId\",\n                   i.project_id           AS \"project_id!: ProjectId\",\n                   i.kind_id              AS \"kind_id!: ItemKindId\",\n                   i.key                  AS \"key!\",\n                   i.key_prefix           AS \"key_prefix!\",\n                   i.key_number           AS \"key_number!\",\n                   i.title                AS \"title!\",\n                   i.status               AS \"status!: Status\",\n                   i.priority             AS \"priority!\",\n                   i.required_tags        AS \"required_tags!\",\n                   i.updated_at           AS \"updated_at!\",\n                   i.touched_paths        AS \"touched_paths!\",\n                   i.resolution           AS \"resolution?: Resolution\",\n                   ir.kind                AS \"kind!: CitationKind\",\n                   ir.requirement_version AS \"requirement_version!\",\n                   r.version > ir.requirement_version AS \"suspect!\",\n                   lr.status              AS \"latest_run_status?: RunStatus\",\n                   CASE WHEN EXISTS (SELECT 1 FROM integration g\n                                        WHERE g.run_id = lr.id AND g.state = 'refused')\n                             THEN 'refused'\n                        WHEN EXISTS (SELECT 1 FROM integration g\n                                      WHERE g.run_id = lr.id\n                                        AND g.state NOT IN ('landed', 'pr_merged'))\n                             THEN 'pending' END\n                                          AS \"latest_run_landing?: RunLanding\"\n              FROM item_requirement ir\n              JOIN requirement r ON r.id = ir.requirement_id\n              JOIN item i        ON i.id = ir.item_id\n              LEFT JOIN LATERAL (\n                    SELECT gr.id, gr.status FROM run gr\n                     WHERE gr.item_id = i.id AND gr.kind = 'graph' AND gr.status <> 'cancelled'\n                     ORDER BY gr.queued_at DESC, gr.id DESC\n                     LIMIT 1\n                   ) lr ON true\n             WHERE r.project_id = $1 AND ir.deleted_at IS NULL\n             ORDER BY r.area_code COLLATE \"C\",\n                      string_to_array(split_part(r.key, '-', 3), '.')::int[],\n                      r.key COLLATE \"C\",\n                      r.id,\n                      i.key_prefix COLLATE \"C\", i.key_number, i.id, ir.kind COLLATE \"C\"\n            ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "requirement_id!: RequirementId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "requirement",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "id!: ItemId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "item",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "project_id!: ProjectId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "item",
+            "name": "project_id"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "kind_id!: ItemKindId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "item",
+            "name": "kind_id"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "key!",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "item",
+            "name": "key"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "key_prefix!",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "item",
+            "name": "key_prefix"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "key_number!",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "item",
+            "name": "key_number"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "title!",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "item",
+            "name": "title"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "status!: Status",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "item",
+            "name": "status"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "priority!",
+        "type_info": "Int2",
+        "origin": {
+          "Table": {
+            "table": "item",
+            "name": "priority"
+          }
+        }
+      },
+      {
+        "ordinal": 10,
+        "name": "required_tags!",
+        "type_info": "TextArray",
+        "origin": {
+          "Table": {
+            "table": "item",
+            "name": "required_tags"
+          }
+        }
+      },
+      {
+        "ordinal": 11,
+        "name": "updated_at!",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "item",
+            "name": "updated_at"
+          }
+        }
+      },
+      {
+        "ordinal": 12,
+        "name": "touched_paths!",
+        "type_info": "TextArray",
+        "origin": {
+          "Table": {
+            "table": "item",
+            "name": "touched_paths"
+          }
+        }
+      },
+      {
+        "ordinal": 13,
+        "name": "resolution?: Resolution",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "item",
+            "name": "resolution"
+          }
+        }
+      },
+      {
+        "ordinal": 14,
+        "name": "kind!: CitationKind",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "item_requirement",
+            "name": "kind"
+          }
+        }
+      },
+      {
+        "ordinal": 15,
+        "name": "requirement_version!",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "item_requirement",
+            "name": "requirement_version"
+          }
+        }
+      },
+      {
+        "ordinal": 16,
+        "name": "suspect!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 17,
+        "name": "latest_run_status?: RunStatus",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "run",
+            "name": "status"
+          }
+        }
+      },
+      {
+        "ordinal": 18,
+        "name": "latest_run_landing?: RunLanding",
+        "type_info": "Text",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      true,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+      false,
+      false,
+      null,
+      false,
+      null
+    ]
+  },
+  "hash": "1a9616bbd57856e3fa604ad50581a8325238bd20b9bcd053f1798afd86a58264"
+}

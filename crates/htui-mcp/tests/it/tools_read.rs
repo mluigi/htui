@@ -972,7 +972,17 @@ async fn requirements_read_across_the_workspace_with_every_citation_kind() {
     let all = ok(&call(&mut htui, "requirement_query", json!({"limit": 50})).await);
     assert_eq!(
         requirement_keys(&all),
-        ["R-ENT-1", "R-ENT-2", "R-STO-1", "@platform:W-ORCH-1"]
+        [
+            "R-ENT-1",
+            "R-ENT-2",
+            "R-STO-1",
+            "@platform:W-ORCH-1",
+            "@platform:W-PLT-1",
+            "@platform:W-PLT-1.1",
+            "agy:R-DRV-1",
+            "agy:R-DRV-1.1",
+            "agy:R-DRV-1.2",
+        ]
     );
 }
 

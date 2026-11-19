@@ -170,11 +170,12 @@ async fn demo_store_loads_the_fixture() {
     );
     assert_eq!(
         conformance::READ_CASES.len(),
-        17,
+        18,
         "milestone 9's four `ReadStore` additions, the upstream walk taking three cases (D96), \
          MOD-4 milestone 1's three for ANA-2 §8's mirrored reads (plan D12), MOD-38's five \
          requirement reads (plan D12), MOD-72's tool-call counts (plan D2), MOD-43 M2's \
-         step tail, and MOD-135 M1's close-out rows and checklists of the fixture (S1-S6)"
+         step tail, MOD-135 M1's close-out rows and checklists of the fixture (S1-S6), and \
+         MOD-118 M1's batch coverage read against the walk (D2, D3)"
     );
     assert_eq!(
         conformance::WORKER_LOG_CASES.len(),
