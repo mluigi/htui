@@ -3521,13 +3521,15 @@ async fn a_rebound_picker_key_opens_a_directory() {
     assert!(frame.contains("o open \u{b7} u up"), "{frame}");
 }
 
-/// MOD-67 M6 D4, MOD-116 M3 D17: `[workspaces] new = "W"`: with no workspace the rows pane and
-/// the refusal both name `W` on the Workspaces tab; neither `W` nor `N` opens anything here.
+/// MOD-67 M6 D4, MOD-116 M3 D17: `[workspaces] new = "Z"`: with no workspace the rows pane and
+/// the refusal both name `Z` on the Workspaces tab; neither `Z` nor `N` opens anything here.
+/// (MOD-118 M1 T4: `Z`, since `W` is `requirements.withdraw` on the Workspaces tab's
+/// requirements sub-tab, whose stack holds `workspaces.new` too.)
 #[tokio::test]
 async fn a_rebound_workspaces_new_key_is_the_one_the_empty_tree_names() {
     let bench = SectionBench::new()
         .await
-        .with_keys(keys_from("[workspaces]\nnew = \"W\"\n"));
+        .with_keys(keys_from("[workspaces]\nnew = \"Z\"\n"));
     let mut section = homed();
     bench.reply(&mut section, &StoreReply::Hierarchy(None));
     let _ = bench.drained();
@@ -3535,19 +3537,19 @@ async fn a_rebound_workspaces_new_key_is_the_one_the_empty_tree_names() {
     bench.key(&mut section, "e");
     let frame = bench.render_section(&section, 100);
     assert!(
-        frame.contains("no workspace \u{2014} `W` on the Workspaces tab creates one"),
-        "the refusal names `W`: {frame}"
+        frame.contains("no workspace \u{2014} `Z` on the Workspaces tab creates one"),
+        "the refusal names `Z`: {frame}"
     );
     assert_eq!(
         frame
-            .matches("`W` on the Workspaces tab creates one")
+            .matches("`Z` on the Workspaces tab creates one")
             .count(),
         2,
-        "the rows pane's next step and the refusal name `W`: {frame}"
+        "the rows pane's next step and the refusal name `Z`: {frame}"
     );
     assert!(!frame.contains("`N`"), "{frame}");
 
-    for key in ["N", "W"] {
+    for key in ["N", "Z"] {
         assert_eq!(bench.key(&mut section, key), Handled::Pass, "{key}");
         assert!(!section.captures_input(), "`{key}` opens nothing here");
         assert!(bench.drained().is_empty(), "`{key}` asks nothing");
