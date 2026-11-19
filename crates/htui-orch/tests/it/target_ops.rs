@@ -18,7 +18,7 @@ use htui_core::model::{
 use htui_orch::fake::{FakeIsolator, FakeTargets, FakeVerifier};
 use htui_orch::isolate::git::testkit::repo_with_one_commit;
 use htui_orch::isolate::git::{Cli, SCRUBBED_ENV, branch_target};
-use htui_orch::isolate::{IsolateError, Isolator as _};
+use htui_orch::isolate::IsolateError;
 use htui_orch::skip_without_git;
 use htui_orch::target::collect::{CollectOutcome, CollectRefusal, Consent};
 use htui_orch::target::isolate::clone_missing;
