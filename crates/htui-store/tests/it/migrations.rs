@@ -22,7 +22,7 @@ use sqlx::Row as _;
 /// The `connect_timeout` every headless connect here passes.
 const HEADLESS_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// The 67 tables, in creation order: blueprint B.1's 32, then the one `0003_orchestration.sql`
+/// The 69 tables, in creation order: blueprint B.1's 32, then the one `0003_orchestration.sql`
 /// adds (`run_step_tree`, ANA-2 §9), then the six of `0006_requirements.sql` (ANA-11 §5), then
 /// the two of `0011_permission_relay.sql` (MOD-42 plan D1), then the one of `0012_persona.sql`
 /// (MOD-26 plan D1), then the two of `0016_auto_queue.sql` (MOD-12 plan D1, D2), then the one of
@@ -41,7 +41,8 @@ const HEADLESS_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 /// `mcp_server`, `0043_run_collect.sql` (MOD-132 M2) adds `run_collect`, and
 /// `0044_command_env_preset.sql` (MOD-127 M3) adds `command` and `env_preset`, and
 /// `0050_item_drafts.sql` (MOD-112 M5) adds `item_draft`, and `0054_component_catalogue.sql`
-/// (MOD-117 M1) adds `component_kind` and `component_catalogue`.
+/// (MOD-117 M1) adds `component_kind` and `component_catalogue`, and
+/// `0055_workspace_components.sql` (MOD-117 M2) adds `component` and `component_use`.
 const TABLES: &[&str] = &[
     "app_user",
     "capability_tag",
@@ -134,6 +135,9 @@ const TABLES: &[&str] = &[
     // 0054_component_catalogue.sql (MOD-117 M1)
     "component_kind",
     "component_catalogue",
+    // 0055_workspace_components.sql (MOD-117 M2)
+    "component",
+    "component_use",
 ];
 
 #[tokio::test]
@@ -157,7 +161,7 @@ async fn migrations_apply_on_a_clean_database() {
         vec![
             1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24,
             25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46,
-            47, 48, 49, 50, 51, 52, 53, 54
+            47, 48, 49, 50, 51, 52, 53, 54, 55
         ],
         "0001_init.sql, MOD-2 milestone 5's 0002_agent_probe.sql, MOD-4 milestone 1's \
          0003_orchestration.sql, MOD-4 milestone 4's 0004_max_agents_per_run_default.sql, \
@@ -183,7 +187,8 @@ async fn migrations_apply_on_a_clean_database() {
          0047_box_local_target.sql, MOD-43 M2's 0048_run_hints.sql, MOD-43 M3's \
          0049_liveness_evidence.sql, MOD-112 M5's 0050_item_drafts.sql, MOD-166 M2's \
          0051_memory_revalidation.sql, MOD-143 T1's 0052_subgraph_nodes.sql, MOD-44 M1's \
-         0053_target_image_digest.sql and MOD-117 M1's 0054_component_catalogue.sql, in ordinal order"
+         0053_target_image_digest.sql, MOD-117 M1's 0054_component_catalogue.sql and MOD-117 M2's \
+         0055_workspace_components.sql, in ordinal order"
     );
 
     let present: BTreeSet<String> = sqlx::query_scalar(
@@ -201,7 +206,7 @@ async fn migrations_apply_on_a_clean_database() {
     }
     assert_eq!(
         TABLES.len(),
-        67,
+        69,
         "blueprint B.1 lists 32 tables (ANA-9 §3's prose count of 30 is wrong, H.1), \
          0003_orchestration.sql adds run_step_tree, 0006_requirements.sql adds ANA-11 §5's six, \
          MOD-42's 0011_permission_relay.sql adds step_permission and run_command, MOD-26's \
@@ -220,13 +225,14 @@ async fn migrations_apply_on_a_clean_database() {
          and MOD-132 M2's 0043_run_collect.sql adds run_collect \
          and MOD-127 M3's 0044_command_env_preset.sql adds command and env_preset \
          and MOD-112 M5's 0050_item_drafts.sql adds item_draft \
-         and MOD-117 M1's 0054_component_catalogue.sql adds component_kind and component_catalogue"
+         and MOD-117 M1's 0054_component_catalogue.sql adds component_kind and component_catalogue \
+         and MOD-117 M2's 0055_workspace_components.sql adds component and component_use"
     );
     // `_sqlx_migrations` is the only extra table sqlx adds.
     assert_eq!(
         present.len(),
         TABLES.len() + 1,
-        "the migrations create the 67 tables of B.1 as amended by ANA-2 §9, ANA-11 §5, \
+        "the migrations create the 69 tables of B.1 as amended by ANA-2 §9, ANA-11 §5, \
          MOD-42's 0011_permission_relay.sql, MOD-26's 0012_persona.sql and MOD-12's 0016_auto_queue.sql (queue_batch, queue_entry) and MOD-70's \
          0017_follow_up.sql and MOD-125's 0019_stop_runs.sql and MOD-137's 0020_step_graph_v2.sql \
          and MOD-146's 0021_project_type.sql (project_type) and MOD-163's 0022_memory.sql \
@@ -241,7 +247,8 @@ async fn migrations_apply_on_a_clean_database() {
          and MOD-132 M2's 0043_run_collect.sql (run_collect) and MOD-127 M3's \
          0044_command_env_preset.sql (command, env_preset) and MOD-112 M5's \
          0050_item_drafts.sql (item_draft) and MOD-117 M1's 0054_component_catalogue.sql \
-         (component_kind, component_catalogue) and nothing else, \
+         (component_kind, component_catalogue) and MOD-117 M2's \
+         0055_workspace_components.sql (component, component_use) and nothing else, \
          got {present:?}"
     );
 
@@ -4801,8 +4808,8 @@ async fn connect_reports_pending_on_a_bare_database() {
 
     assert_eq!(
         db.migrations_at_connect,
-        MigrationState::Pending(54),
-        "fifty-four embedded migrations, none applied (through MOD-117 M1's 0054_component_catalogue.sql)"
+        MigrationState::Pending(55),
+        "fifty-five embedded migrations, none applied (through MOD-117 M2's 0055_workspace_components.sql)"
     );
 
     db.drop_db().await;
@@ -4902,8 +4909,8 @@ async fn a_headless_connect_never_migrates() {
     };
     assert_eq!(
         db.migrations_at_connect,
-        MigrationState::Pending(54),
-        "fifty-four embedded migrations, through MOD-117 M1's 0054_component_catalogue.sql"
+        MigrationState::Pending(55),
+        "fifty-five embedded migrations, through MOD-117 M2's 0055_workspace_components.sql"
     );
 
     let refused = PgStore::connect_headless(&db.url, &db.identity, HEADLESS_WAIT, PoolSize::TUI)
@@ -4911,8 +4918,8 @@ async fn a_headless_connect_never_migrates() {
         .expect_err("a pending schema is refused");
     assert_eq!(
         refused,
-        HeadlessError::MigrationsPending(54),
-        "every one of the fifty-four, through MOD-117 M1's 0054_component_catalogue.sql, is pending"
+        HeadlessError::MigrationsPending(55),
+        "every one of the fifty-five, through MOD-117 M2's 0055_workspace_components.sql, is pending"
     );
     assert_eq!(
         common::count(&db.pool, "_sqlx_migrations").await,
@@ -4934,8 +4941,8 @@ async fn a_headless_connect_never_migrates() {
         .expect_err("no migrations table is every migration pending");
     assert_eq!(
         refused,
-        HeadlessError::MigrationsPending(54),
-        "every one of the fifty-four, through MOD-117 M1's 0054_component_catalogue.sql, is pending"
+        HeadlessError::MigrationsPending(55),
+        "every one of the fifty-five, through MOD-117 M2's 0055_workspace_components.sql, is pending"
     );
     let absent: bool = sqlx::query_scalar("SELECT to_regclass('_sqlx_migrations') IS NULL")
         .fetch_one(&db.pool)
@@ -5086,8 +5093,8 @@ async fn applying_migrations_raises_the_target_and_never_lowers_it() {
 
     assert_eq!(
         common::count(&db.pool, "_sqlx_migrations").await,
-        54,
-        "the later applies migrate nothing: the fifty-four embedded migrations (through MOD-117 M1's 0054_component_catalogue.sql) are applied once"
+        55,
+        "the later applies migrate nothing: the fifty-five embedded migrations (through MOD-117 M2's 0055_workspace_components.sql) are applied once"
     );
 
     db.drop_db().await;
@@ -12574,6 +12581,346 @@ async fn migration_0054_creates_the_component_catalogue() {
             .map(|code| code.into_owned());
         assert_eq!(got.as_deref(), Some(code), "{what} is refused with {code}");
     }
+
+    db.drop_db().await;
+}
+
+/// MOD-117 M2 (plan D4): `0055_workspace_components.sql` over a v54 schema. A workspace's
+/// component, a project-only one and an own and a none use are admitted; each rule refuses the
+/// row that breaks it (`23514` for a CHECK, `23503` for a foreign key); a kind in use cannot be
+/// deleted (`23001`, `ON DELETE RESTRICT` on Postgres 18); an unlink, a project delete and a
+/// workspace delete drop the rows they strand.
+#[tokio::test]
+#[expect(clippy::too_many_lines, reason = "one row per rule")]
+async fn migration_0055_creates_workspace_components() {
+    let Some(db) = common::bare_db().await else {
+        return;
+    };
+    MIGRATOR
+        .run_to(54, &db.pool)
+        .await
+        .expect("apply 0001 through 0054");
+    let pool = &db.pool;
+    MIGRATOR.run_to(55, pool).await.expect("apply 0055");
+
+    let user = insert_user(pool, "mod117").await;
+    let platform = insert_workspace(pool, user, "platform").await;
+    let graphics = insert_workspace(pool, user, "graphics").await;
+    let htui = insert_project(pool, user, "htui").await;
+    let agy = insert_project(pool, user, "agy").await;
+    let vulkan = insert_project(pool, user, "vulkan").await;
+    link_project(pool, platform, htui).await;
+    link_project(pool, platform, agy).await;
+    link_project(pool, graphics, vulkan).await;
+    let kind = uuid::Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO component_kind (id, slug, component_type, origin, spec, spec_format) \
+         VALUES ($1, 'mine', 'database', 'user', '{\"name\": \"Mine\"}', 1)",
+    )
+    .bind(kind)
+    .execute(pool)
+    .await
+    .expect("insert a kind");
+
+    let code_of = |err: &sqlx::Error| {
+        err.as_database_error()
+            .and_then(|e| e.code())
+            .map(|code| code.into_owned())
+    };
+    let component = async |workspace: uuid::Uuid,
+                           project: Option<uuid::Uuid>,
+                           name: &str,
+                           containers: Vec<&str>,
+                           ports: serde_json::Value| {
+        let id = uuid::Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO component \
+                 (id, workspace_id, project_id, name, kind_id, spec, spec_format, version, \
+                  containers, ports) \
+             VALUES ($1, $2, $3, $4, $5, '{\"name\": \"Mine\"}', 1, '18', $6, $7)",
+        )
+        .bind(id)
+        .bind(workspace)
+        .bind(project)
+        .bind(name)
+        .bind(kind)
+        .bind(containers)
+        .bind(ports)
+        .execute(pool)
+        .await
+        .map(|_| id)
+    };
+    let ports = json!([{ "container": "main", "port": "db", "host": 5432 }]);
+    let db_row = component(platform, None, "db", vec!["main"], ports.clone())
+        .await
+        .expect("a workspace's component is admitted");
+    component(platform, Some(agy), "only", vec!["main"], ports.clone())
+        .await
+        .expect("a member project's own component is admitted");
+    let bus = component(graphics, None, "bus", vec!["main"], ports.clone())
+        .await
+        .expect("another workspace's component is admitted");
+
+    let use_row = async |component: uuid::Uuid,
+                         workspace: uuid::Uuid,
+                         project: uuid::Uuid,
+                         mode: &str,
+                         ports: Option<serde_json::Value>,
+                         instance: Option<&str>| {
+        sqlx::query(
+            "INSERT INTO component_use \
+                 (component_id, workspace_id, project_id, mode, ports, instance) \
+             VALUES ($1, $2, $3, $4, $5, $6)",
+        )
+        .bind(component)
+        .bind(workspace)
+        .bind(project)
+        .bind(mode)
+        .bind(ports)
+        .bind(instance)
+        .execute(pool)
+        .await
+    };
+    use_row(
+        db_row,
+        platform,
+        agy,
+        "own",
+        Some(ports.clone()),
+        Some("agy"),
+    )
+    .await
+    .expect("an own use is admitted");
+    use_row(db_row, platform, htui, "none", None, None)
+        .await
+        .expect("a none use is admitted");
+
+    for (name, containers, ports, constraint, what) in [
+        (
+            "Db",
+            vec!["main"],
+            ports.clone(),
+            "chk_component_name",
+            "a name outside the pattern",
+        ),
+        (
+            "empty",
+            Vec::new(),
+            ports.clone(),
+            "chk_component_containers",
+            "no container",
+        ),
+        (
+            "object",
+            vec!["main"],
+            json!({ "host": 5432 }),
+            "chk_component_ports",
+            "ports that are not an array",
+        ),
+    ] {
+        let err = component(platform, None, name, containers, ports)
+            .await
+            .expect_err(what);
+        assert_eq!(code_of(&err).as_deref(), Some("23514"), "{what}");
+        assert_refused_by(err, constraint, what);
+    }
+    let err = component(platform, Some(vulkan), "stray", vec!["main"], ports.clone())
+        .await
+        .expect_err("a project outside the workspace");
+    assert_eq!(code_of(&err).as_deref(), Some("23503"));
+    assert_refused_by(err, "fk_component_member", "a non-member project");
+    let err = component(platform, None, "db", vec!["main"], ports.clone())
+        .await
+        .expect_err("a taken name");
+    assert_eq!(code_of(&err).as_deref(), Some("23505"), "a taken name");
+    for (bad_version, what) in [
+        ("-18", "a version starting with a dash"),
+        ("", "no version"),
+    ] {
+        let err = sqlx::query(
+            "INSERT INTO component \
+                 (id, workspace_id, name, kind_id, spec, spec_format, version, containers, ports) \
+             VALUES ($1, $2, 'v', $3, '{}', 1, $4, '{main}', '[]')",
+        )
+        .bind(uuid::Uuid::now_v7())
+        .bind(platform)
+        .bind(kind)
+        .bind(bad_version)
+        .execute(pool)
+        .await
+        .expect_err(what);
+        assert_eq!(code_of(&err).as_deref(), Some("23514"), "{what}");
+        assert_refused_by(err, "chk_component_version", what);
+    }
+    for (spec, format, constraint, what) in [
+        (
+            json!(["no"]),
+            1_i16,
+            "chk_component_spec",
+            "a spec that is not an object",
+        ),
+        (json!({}), 0, "chk_component_format", "spec_format 0"),
+    ] {
+        let err = sqlx::query(
+            "INSERT INTO component \
+                 (id, workspace_id, name, kind_id, spec, spec_format, version, containers, ports) \
+             VALUES ($1, $2, 's', $3, $4, $5, '18', '{main}', '[]')",
+        )
+        .bind(uuid::Uuid::now_v7())
+        .bind(platform)
+        .bind(kind)
+        .bind(spec)
+        .bind(format)
+        .execute(pool)
+        .await
+        .expect_err(what);
+        assert_eq!(code_of(&err).as_deref(), Some("23514"), "{what}");
+        assert_refused_by(err, constraint, what);
+    }
+
+    for (mode, ports, instance, constraint, what) in [
+        (
+            "own",
+            None,
+            Some("htui"),
+            "chk_component_use_ports",
+            "own without ports",
+        ),
+        (
+            "none",
+            Some(ports.clone()),
+            None,
+            "chk_component_use_ports",
+            "none with ports",
+        ),
+        (
+            "own",
+            Some(ports.clone()),
+            None,
+            "chk_component_use_instance",
+            "own without an instance",
+        ),
+        (
+            "none",
+            None,
+            Some("htui"),
+            "chk_component_use_instance",
+            "none with an instance",
+        ),
+        (
+            "own",
+            Some(ports.clone()),
+            Some("Htui"),
+            "chk_component_use_instance_word",
+            "an instance outside the pattern",
+        ),
+        (
+            "own",
+            Some(ports.clone()),
+            Some("abcdefghijklmnopq"),
+            "chk_component_use_instance_word",
+            "an instance of 17 characters",
+        ),
+        (
+            "shared",
+            None,
+            None,
+            "chk_component_use_mode",
+            "an unknown mode",
+        ),
+    ] {
+        sqlx::query("DELETE FROM component_use WHERE component_id = $1 AND project_id = $2")
+            .bind(db_row)
+            .bind(htui)
+            .execute(pool)
+            .await
+            .expect("clear htui's use");
+        let err = use_row(db_row, platform, htui, mode, ports, instance)
+            .await
+            .expect_err(what);
+        assert_eq!(code_of(&err).as_deref(), Some("23514"), "{what}");
+        assert_refused_by(err, constraint, what);
+    }
+    let err = use_row(bus, platform, htui, "none", None, None)
+        .await
+        .expect_err("a use whose workspace differs from its component's");
+    assert_eq!(code_of(&err).as_deref(), Some("23503"));
+    assert_refused_by(
+        err,
+        "fk_component_use_component",
+        "a use whose workspace differs from its component's",
+    );
+    let err = use_row(db_row, platform, vulkan, "none", None, None)
+        .await
+        .expect_err("a use by a non-member project");
+    assert_eq!(code_of(&err).as_deref(), Some("23503"));
+    assert_refused_by(err, "fk_component_use_member", "a non-member project's use");
+    use_row(db_row, platform, htui, "none", None, None)
+        .await
+        .expect("htui's use again");
+
+    let err = sqlx::query("DELETE FROM component_kind WHERE id = $1")
+        .bind(kind)
+        .execute(pool)
+        .await
+        .expect_err("a kind in use");
+    assert_eq!(
+        code_of(&err).as_deref(),
+        Some("23001"),
+        "ON DELETE RESTRICT on Postgres 18"
+    );
+
+    sqlx::query("DELETE FROM workspace_project WHERE workspace_id = $1 AND project_id = $2")
+        .bind(platform)
+        .bind(agy)
+        .execute(pool)
+        .await
+        .expect("unlink agy");
+    let left: Vec<String> = sqlx::query_scalar("SELECT name FROM component ORDER BY name")
+        .fetch_all(pool)
+        .await
+        .expect("read the names");
+    assert_eq!(
+        left,
+        ["bus", "db"],
+        "the unlink dropped agy's own component"
+    );
+    let users: Vec<uuid::Uuid> = sqlx::query_scalar("SELECT project_id FROM component_use")
+        .fetch_all(pool)
+        .await
+        .expect("read the uses");
+    assert_eq!(users, [htui], "the unlink dropped agy's use, htui's stays");
+
+    sqlx::query("DELETE FROM project WHERE id = $1")
+        .bind(htui)
+        .execute(pool)
+        .await
+        .expect("delete htui");
+    assert_eq!(
+        common::count(pool, "component_use").await,
+        0,
+        "a project delete drops its uses"
+    );
+    sqlx::query("DELETE FROM workspace WHERE id = $1")
+        .bind(platform)
+        .execute(pool)
+        .await
+        .expect("delete platform");
+    let left: Vec<String> = sqlx::query_scalar("SELECT name FROM component ORDER BY name")
+        .fetch_all(pool)
+        .await
+        .expect("read the names");
+    assert_eq!(left, ["bus"], "a workspace delete drops its components");
+    sqlx::query("DELETE FROM component WHERE id = $1")
+        .bind(bus)
+        .execute(pool)
+        .await
+        .expect("remove the last component");
+    sqlx::query("DELETE FROM component_kind WHERE id = $1")
+        .bind(kind)
+        .execute(pool)
+        .await
+        .expect("a kind no component holds is deleted");
 
     db.drop_db().await;
 }
