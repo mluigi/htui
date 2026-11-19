@@ -7,7 +7,10 @@
 //!   into one container: every exec runs under a wrapper that lets a deadline kill the command's
 //!   whole process group inside the container.
 //! - [`container::DockerHost`] creates, starts, finds and removes a run's container and its
-//!   volumes on this box.
+//!   volumes on this box, and with [`container::SessionMounts`] mounts the MCP relay and the run's
+//!   directory into it for the run's sessions.
+//! - [`launch::DockerLauncher`] carries a session's launch into a run's container as one
+//!   `docker exec`, and stops it there.
 //! - [`probe::probe_target`] probes a docker target from this box: this box's `htui` runs
 //!   `child-probe` inside the target's image, and [`probe::record_probe`] writes what it found.
 //! - `testkit` (feature `test-support`, Unix) is a fake docker CLI for tests without a daemon.
@@ -21,6 +24,7 @@ use htui_core::model::{RunId, TargetId};
 pub mod channel;
 pub mod cli;
 pub mod container;
+pub mod launch;
 pub mod probe;
 #[cfg(all(feature = "test-support", unix))]
 pub mod testkit;
@@ -44,6 +48,9 @@ pub const LABEL_ROLE: &str = "htui.role";
 pub const LABEL_RUN: &str = "htui.run";
 /// The label naming the target a container or volume belongs to.
 pub const LABEL_TARGET: &str = "htui.target";
+/// The label naming the socket on this box a run container's MCP relay mount is bound to
+/// (MOD-44 P24): a container whose label differs is made again.
+pub const LABEL_RELAY: &str = "htui.relay";
 
 /// [`LABEL_ROLE`] of a run container and its volume.
 pub const ROLE_RUN: &str = "run";
@@ -107,6 +114,28 @@ pub fn program_not_found(program: &str, container: &str) -> String {
 #[must_use]
 pub fn docker_failed(verb: &str, line: &str) -> String {
     format!("docker {verb} failed: {line}")
+}
+
+/// `name` cannot be passed into a container as `-e NAME` (MOD-44 P21): it is empty, or holds a
+/// `=` or a NUL. The name is escaped.
+#[must_use]
+pub fn env_name_refused(name: &str) -> String {
+    format!(
+        "the environment variable name \"{}\" cannot be passed into a container: a name is not \
+         empty and holds no `=` or NUL",
+        escape_controls(name)
+    )
+}
+
+/// `dir`, a run's directory on this box that its container mounts, exists but is not private
+/// (MOD-44 P24): it is not a directory of this user's with mode `0700`.
+#[must_use]
+pub fn run_dir_not_private(dir: &std::path::Path) -> String {
+    format!(
+        "the run directory {} is not private: htui needs it to be a directory of its own user \
+         with mode 0700, since it holds a session's MCP config; remove it and run the step again",
+        escape_controls(&dir.display().to_string())
+    )
 }
 
 /// This build runs docker targets on Linux only (MOD-44 D3): a container's user is this box's

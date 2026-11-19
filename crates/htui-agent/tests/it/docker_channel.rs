@@ -113,6 +113,8 @@ fn the_exec_argv_is_pinned() {
         user: None,
         env_names: &[],
         stdin: false,
+        wrapper: EXEC_WRAPPER,
+        name: "htui-exec",
     };
     let want: Vec<String> = [
         "exec",
@@ -140,6 +142,8 @@ fn the_exec_argv_is_pinned() {
         user: Some("1000:1000"),
         env_names: &names,
         stdin: true,
+        wrapper: EXEC_WRAPPER,
+        name: "htui-exec",
     };
     let argv = full.argv("tok", &command);
     assert_eq!(

@@ -4,12 +4,14 @@
 //! <argv…>`, with no `--` after the container (docker would run it as the command). The wrapper
 //! records its pid under the token, so a deadline or the stdout cap can kill the command's whole
 //! process group inside the container with a second exec, [`KILL_SCRIPT`]: killing the local
-//! `docker` client alone leaves the command running in the container.
+//! `docker` client alone leaves the command running in the container. A session's launch
+//! (MOD-44 P21) shares the pid file, so [`KILL_SCRIPT`] and [`SIGNAL_SCRIPT`] reach it too.
 
 use std::time::Duration;
 
 use super::cli::{DockerCli, classify};
 use super::escape_controls;
+use crate::launch::StopSignal;
 use crate::target_channel::{
     ChannelError, ChannelFuture, ExecOutput, ExecSpec, StdinFrom, StdoutTo, TargetChannel,
 };
@@ -33,12 +35,58 @@ pub const KILL_SCRIPT: &str = r#"p="${TMPDIR:-/tmp}/htui-exec-$1.pid"
 [ -f "$p" ] || exit 0
 kill -s KILL -- -"$(cat "$p")"; s=$?; rm -f "$p"; exit $s"#;
 
+/// The `sh -c` script of the signal exec (MOD-44 P21): `$0` is `htui-signal`, `$1` the token,
+/// `$2` the signal's name (`INT`, `TERM`). It signals the group [`EXEC_WRAPPER`] (or a session's
+/// wrapper) recorded; with no pid file the command already ended, and it answers 0.
+pub const SIGNAL_SCRIPT: &str = r#"p="${TMPDIR:-/tmp}/htui-exec-$1.pid"
+[ -f "$p" ] || exit 0
+kill -s "$2" -- -"$(cat "$p")""#;
+
+/// `exec <container> sh -c <KILL_SCRIPT> htui-kill <token>`: docker's arguments for the kill of
+/// the group recorded under `token`.
+#[must_use]
+pub fn kill_argv(container: &str, token: &str) -> Vec<String> {
+    [
+        "exec",
+        container,
+        "sh",
+        "-c",
+        KILL_SCRIPT,
+        "htui-kill",
+        token,
+    ]
+    .map(str::to_owned)
+    .into()
+}
+
+/// `exec <container> sh -c <SIGNAL_SCRIPT> htui-signal <token> <INT|TERM>`: docker's arguments
+/// for sending `signal` to the group recorded under `token`.
+#[must_use]
+pub fn signal_argv(container: &str, token: &str, signal: StopSignal) -> Vec<String> {
+    let name = match signal {
+        StopSignal::Interrupt => "INT",
+        StopSignal::Terminate => "TERM",
+    };
+    [
+        "exec",
+        container,
+        "sh",
+        "-c",
+        SIGNAL_SCRIPT,
+        "htui-signal",
+        token,
+        name,
+    ]
+    .map(str::to_owned)
+    .into()
+}
+
 /// How long the kill exec may take; past it the kill is abandoned with a warning, and removing
 /// the container at the run's end is the backstop.
 pub const KILL_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The parts of one `docker exec` argv, from one builder, so every exec (the channel's, the
-/// root `chown`, a later launch with `-e NAME`) is shaped alike.
+/// root `chown`, a session's launch with `-e NAME`) is shaped alike.
 #[derive(Debug, Clone, Copy)]
 pub struct DockerExec<'a> {
     /// The container's name.
@@ -52,11 +100,16 @@ pub struct DockerExec<'a> {
     /// `-i`: the command reads stdin. Given only for a [`StdinFrom::File`]; without it the
     /// command reads end of file at once.
     pub stdin: bool,
+    /// The `sh -c` script the command runs under: [`EXEC_WRAPPER`] for the channel, the session
+    /// wrapper for a launch (MOD-44 P21).
+    pub wrapper: &'a str,
+    /// The wrapper's `$0`: `htui-exec` for the channel, `htui-session` for a launch.
+    pub name: &'a str,
 }
 
 impl DockerExec<'_> {
-    /// `exec [-i] -w <workdir> [-u <user>] [-e NAME…] <container> sh -c <EXEC_WRAPPER> htui-exec
-    /// <token> <command…>`: docker's arguments, without the program.
+    /// `exec [-i] -w <workdir> [-u <user>] [-e NAME…] <container> sh -c <wrapper> <name> <token>
+    /// <command…>`: docker's arguments, without the program.
     #[must_use]
     pub fn argv(&self, token: &str, command: &[String]) -> Vec<String> {
         let mut argv = vec!["exec".to_owned()];
@@ -71,7 +124,7 @@ impl DockerExec<'_> {
             argv.extend(["-e".to_owned(), name.clone()]);
         }
         argv.extend(
-            [self.container, "sh", "-c", EXEC_WRAPPER, "htui-exec", token].map(str::to_owned),
+            [self.container, "sh", "-c", self.wrapper, self.name, token].map(str::to_owned),
         );
         argv.extend(command.iter().cloned());
         argv
@@ -116,6 +169,8 @@ impl DockerChannel {
             user: None,
             env_names: &[],
             stdin: matches!(spec.stdin, StdinFrom::File { .. }),
+            wrapper: EXEC_WRAPPER,
+            name: "htui-exec",
         };
         let docker = ExecSpec {
             verb: spec.verb,
@@ -144,39 +199,51 @@ impl DockerChannel {
 
     /// The kill exec of plan P5, best effort: a failure is a warning.
     async fn kill(&self, verb: &'static str, token: &str) {
-        let spec = ExecSpec {
-            verb: "kill",
-            argv: [
-                "exec",
-                self.container.as_str(),
-                "sh",
-                "-c",
-                KILL_SCRIPT,
-                "htui-kill",
-                token,
-            ]
-            .map(str::to_owned)
-            .into(),
-            stdin: StdinFrom::Null,
-            stdout: StdoutTo::Tail,
-            timeout: KILL_TIMEOUT,
-        };
-        match self.cli.run_spec(&spec).await {
-            Ok(out) if out.ok() => {}
-            Ok(out) => tracing::warn!(
-                container = %self.container,
-                verb,
-                code = ?out.code,
-                stderr = %escape_controls(out.stderr.trim()),
-                "the kill inside the container failed; removing the container is the backstop"
-            ),
-            Err(error) => tracing::warn!(
-                container = %self.container,
-                verb,
-                %error,
-                "the kill inside the container did not run; removing the container is the backstop"
-            ),
-        }
+        stop_exec(
+            &self.cli,
+            &self.container,
+            verb,
+            "kill",
+            kill_argv(&self.container, token),
+        )
+        .await;
+    }
+}
+
+/// One stop exec (a kill or a signal) into `container` under [`KILL_TIMEOUT`], best effort: a
+/// failure is a warning naming `verb` (what was stopped) and `what` (`kill`, `signal`), because
+/// removing the container at the run's end is the backstop.
+pub(super) async fn stop_exec(
+    cli: &DockerCli,
+    container: &str,
+    verb: &str,
+    what: &'static str,
+    argv: Vec<String>,
+) {
+    let spec = ExecSpec {
+        verb: what,
+        argv,
+        stdin: StdinFrom::Null,
+        stdout: StdoutTo::Tail,
+        timeout: KILL_TIMEOUT,
+    };
+    match cli.run_spec(&spec).await {
+        Ok(out) if out.ok() => {}
+        Ok(out) => tracing::warn!(
+            container = %container,
+            verb,
+            what,
+            code = ?out.code,
+            stderr = %escape_controls(out.stderr.trim()),
+            "the stop inside the container failed; removing the container is the backstop"
+        ),
+        Err(error) => tracing::warn!(
+            container = %container,
+            verb,
+            what,
+            %error,
+            "the stop inside the container did not run; removing the container is the backstop"
+        ),
     }
 }
 

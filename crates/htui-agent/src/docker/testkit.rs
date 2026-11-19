@@ -2,8 +2,10 @@
 //!
 //! [`FAKE_DOCKER`] is a POSIX `sh` script that keeps its state in the directory it lives in:
 //!
-//! - `containers/<name>`: `status <status>`, `image <image>` and `label <key>=<value>` lines;
+//! - `containers/<name>`: `status <status>`, `image <image>`, `label <key>=<value>` and
+//!   `volume <volume> <path>` lines;
 //! - `volumes/<name>`: `label <key>=<value>` lines;
+//! - `vdata/<name>`: the contents of a volume no container mounts (see `rm` below);
 //! - `images/<ref>` and `pullable/<ref>`: the image ID (`/` in a ref written `%2F`, `%` `%25`);
 //! - `fail/<subcommand>`: a one-shot failure, its exit code on the first line and its stderr
 //!   after; `<subcommand>` is the first argument (`exec`) or the first two (`container inspect`);
@@ -11,7 +13,15 @@
 //! - `calls.log`: every call's arguments, `\x1f` between them and `\x1e` after the last;
 //! - `<name>/`: a container's filesystem. `exec -w <dir>` runs in `<root>/<name><dir>`, with
 //!   `HOME` at `<root>/<name>/home/htui` and `TMPDIR` at `<root>/<name>/tmp`. Its volumes'
-//!   contents live there too, so `rm` removes the directory with the container.
+//!   contents live there too. `rm` removes the directory with the container, after moving out
+//!   each volume no other container mounts to `vdata/<volume>`; `run -d` moves it back in and
+//!   `volume rm` deletes it, so a container made again over a kept volume finds its contents
+//!   (MOD-44 P24), and a removed run leaves nothing behind.
+//! - `run -d --mount type=bind,src=S,dst=D` makes `<root>/<name>D` a symlink to `S`.
+//! - `exec -e NAME` (MOD-44 P35): an exec given any `-e` runs under `env -i` with `HOME`,
+//!   `TMPDIR`, `PATH` and the named variables read from the fake's own environment (a name `sh`
+//!   cannot read is not passed); `-e NAME=VALUE` sets the value. Without `-e` the exec inherits
+//!   the fake's environment.
 //!
 //! It implements `run -d`, `start`, `rm`, `container inspect`, `image inspect`, `pull`,
 //! `volume create|rm|ls`, `ps` and `exec`, answering docker's own messages for a missing or
@@ -50,6 +60,25 @@ set_status() {
   sed "s/^status .*/status $2/" "$f" >"$f.tmp.$$" && mv "$f.tmp.$$" "$f"
 }
 label_of() { awk -v p="label $2=" 'index($0, p) == 1 { print substr($0, length(p) + 1); exit }' "$1"; }
+msrc() { printf '%s' "$1" | tr ',' '\n' | sed -n 's/^src=//p; s/^source=//p'; }
+mdst() { printf '%s' "$1" | tr ',' '\n' | sed -n 's/^dst=//p; s/^destination=//p; s/^target=//p'; }
+# keep_volumes NAME FILE: moves each volume of container NAME that no other container mounts out
+# of its filesystem, to vdata/<volume>, before the container is removed.
+keep_volumes() {
+  sed -n 's/^volume //p' "$2" | while IFS=' ' read -r vol dst; do
+    [ -d "$root/$1$dst" ] || continue
+    shared=
+    for g in "$root/containers"/*; do
+      [ -f "$g" ] && [ "$g" != "$2" ] || continue
+      case $g in *.tmp.*) continue ;; esac
+      grep -q "^volume $vol " "$g" && shared=1
+    done
+    [ -z "$shared" ] || continue
+    mkdir -p "$root/vdata"
+    rm -rf "${root:?}/vdata/$vol"
+    mv "$root/$1$dst" "$root/vdata/$vol"
+  done
+}
 no_such_container() {
   printf 'Error response from daemon: No such container: %s\n' "$1" >&2
   exit 1
@@ -154,15 +183,26 @@ cmd_run() {
     echo "status running"
     echo "image $image"
     printf '%s' "$labels" | while IFS= read -r l; do [ -n "$l" ] && echo "label $l"; done
+    printf '%s' "$mounts" | while IFS= read -r m; do
+      case $m in type=volume,*) echo "volume $(msrc "$m") $(mdst "$m")" ;; esac
+    done
   } >"$f.tmp.$$" && mv "$f.tmp.$$" "$f"
   mkdir -p "$root/$name"
   printf '%s' "$mounts" | while IFS= read -r m; do
+    src=$(msrc "$m")
+    dst=$(mdst "$m")
     case $m in
       type=volume,*)
-        src=$(printf '%s' "$m" | tr ',' '\n' | sed -n 's/^src=//p; s/^source=//p')
-        dst=$(printf '%s' "$m" | tr ',' '\n' | sed -n 's/^dst=//p; s/^destination=//p; s/^target=//p')
         [ -f "$root/volumes/$src" ] || : >"$root/volumes/$src"
-        mkdir -p "$root/$name$dst" ;;
+        if [ -d "$root/vdata/$src" ] && [ ! -e "$root/$name$dst" ]; then
+          mkdir -p "$(dirname "$root/$name$dst")"
+          mv "$root/vdata/$src" "$root/$name$dst"
+        else
+          mkdir -p "$root/$name$dst"
+        fi ;;
+      type=bind,*)
+        mkdir -p "$(dirname "$root/$name$dst")"
+        ln -sfn "$src" "$root/$name$dst" ;;
     esac
   done
   cid "$name"
@@ -188,6 +228,7 @@ cmd_rm() {
   for n do
     f=$(cfile "$n")
     if [ -f "$f" ]; then
+      keep_volumes "$n" "$f"
       rm -f "$f"
       rm -rf "${root:?}/$n"
       printf '%s\n' "$n"
@@ -262,6 +303,7 @@ cmd_volume() {
       for n do
         if [ -f "$root/volumes/$n" ]; then
           rm -f "$root/volumes/$n"
+          rm -rf "${root:?}/vdata/$n"
           printf '%s\n' "$n"
         elif [ -z "$force" ]; then
           printf 'Error response from daemon: get %s: no such volume\n' "$n" >&2
@@ -296,13 +338,14 @@ cmd_ps() {
 }
 
 cmd_exec() {
-  stdin=; dir=
+  stdin=; dir=; envs=
   while [ $# -gt 0 ]; do
     case $1 in
       -i|--interactive|-it|-ti) stdin=1; shift ;;
       -t|--tty|-d|--detach|--privileged) shift ;;
       -w|--workdir) dir=$2; shift 2 ;;
-      -u|--user|-e|--env|--env-file) shift 2 ;;
+      -e|--env) envs=$envs$2$NL; shift 2 ;;
+      -u|--user|--env-file) shift 2 ;;
       -*) printf 'unknown flag: %s\n' "$1" >&2; exit 125 ;;
       *) break ;;
     esac
@@ -332,10 +375,23 @@ cmd_exec() {
   HOME=$base/home/htui
   TMPDIR=$base/tmp
   export HOME TMPDIR
-  if [ -n "$stdin" ]; then
-    exec setsid -w "$@"
+  set -- setsid -w "$@"
+  if [ -n "$envs" ]; then
+    while IFS= read -r e; do
+      case $e in
+        *=*) set -- "$e" "$@" ;;
+        ''|[0-9]*|*[!A-Za-z0-9_]*) ;;
+        *) if eval "[ \"\${$e+set}\" = set ]"; then eval "set -- \"$e=\${$e}\" \"\$@\""; fi ;;
+      esac
+    done <<EOF
+$envs
+EOF
+    set -- env -i "HOME=$HOME" "TMPDIR=$TMPDIR" "PATH=$PATH" "$@"
   fi
-  exec setsid -w "$@" </dev/null
+  if [ -n "$stdin" ]; then
+    exec "$@"
+  fi
+  exec "$@" </dev/null
 }
 
 [ $# -gt 0 ] || { echo 'usage: docker COMMAND' >&2; exit 1; }
@@ -380,7 +436,14 @@ impl FakeDocker {
     #[must_use]
     pub fn new(dir: impl Into<PathBuf>) -> Self {
         let root: PathBuf = dir.into();
-        for sub in ["containers", "volumes", "images", "pullable", "fail"] {
+        for sub in [
+            "containers",
+            "volumes",
+            "vdata",
+            "images",
+            "pullable",
+            "fail",
+        ] {
             std::fs::create_dir_all(root.join(sub)).expect("create the fake docker's state");
         }
         write_executable::write_executable(&root.join("docker"), FAKE_DOCKER);
