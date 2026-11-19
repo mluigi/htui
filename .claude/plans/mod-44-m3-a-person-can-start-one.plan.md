@@ -262,7 +262,7 @@ Every brief carries this section.
     <status>: runs there are refused until it is ready (<why>)`. That is the warning before the person relies on
     it, and the row note was the warning before the save. A `local` target is always ready, so the existing
     `target_picker_100` snapshot does not move.
-  - `TargetKind::Docker.owner()` (`target.rs:380`) answers the Windows follow-up's ID (bookkeeping B1) on every
+  - `TargetKind::Docker.owner()` (`target.rs:380`) answers `"MOD-184"`, the Windows follow-up (bookkeeping B1, done: MOD-184 filed `bc1effa7`) on every
     build: it is read only where `docker` is not runnable. macOS shares it until a macOS item is filed (D3). The
     per-OS pin M2 T10 writes in `every_kind_but_local_is_planned_in_this_build` moves with it.
 - **P46 — the pre-enqueue filters, per item, on the item's target box.**
@@ -852,7 +852,7 @@ bash scripts/gate.sh   # main thread, once for the lane
 
 ## Close-out bookkeeping (main thread, not a task)
 
-- **B1 — before T6: file the Windows follow-up** with `/handoff-add` (D3).
+- **B1 — done 2026-11-19: MOD-184 filed (`bc1effa7`); MOD-185 (agent install, M1 Q-1) filed with it.** (D3).
   - Title: "Windows container targets".
   - A Windows host's relay is a named pipe a Linux container cannot open, so it needs a relay over the exec stream or
     a TCP loopback with the token, plus a Linux build of the helper.
