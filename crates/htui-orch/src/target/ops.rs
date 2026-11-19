@@ -36,6 +36,7 @@ use crate::target::isolate::ChannelIsolator;
 use crate::target::seed::{
     PrepareRefusal, RUNS_DIR, SeedRequest, Seeded, adopt_own, clear_unfinished, seed,
 };
+use crate::target::snapshot::{ChannelSnapshots, snapshots_dir};
 use crate::target::verify::ChannelVerifier;
 use crate::verify::Verifier;
 
@@ -353,12 +354,12 @@ impl ChannelTargets {
                 repos.to_vec(),
             )),
             verifier: Arc::new(ChannelVerifier::new(
-                channel,
-                root,
+                Arc::clone(&channel),
+                root.clone(),
                 Arc::clone(&self.scrubber),
                 Arc::clone(&self.clock),
             )),
-            snapshots: Arc::new(NoSnapshots),
+            snapshots: Arc::new(ChannelSnapshots::new(channel, run, root, &self.scratch)),
             session: self.host.as_ref().and_then(|host| host.session(run)),
         };
         places.insert(run, place.clone());
@@ -454,13 +455,24 @@ impl TargetOps for ChannelTargets {
         }
     }
 
-    /// Drops `run`'s place first, whatever the host answers: the run is over on this box.
+    /// Drops `run`'s place and removes its snapshots (`<scratch>/snapshots/<run>`, P29b) first,
+    /// whatever the host answers: the run is over on this box. A snapshot directory that cannot
+    /// be removed is warned about, never the answer: the target's place still goes.
     fn release<'a>(&'a self, run: RunId) -> OpsFuture<'a, Result<(), String>> {
         self.places_held().remove(&run);
-        match &self.host {
-            Some(host) => host.release(run),
-            None => Box::pin(std::future::ready(Ok(()))),
-        }
+        let snapshots = snapshots_dir(&self.scratch, run);
+        let host = self.host.as_ref().map(|host| host.release(run));
+        Box::pin(async move {
+            if let Err(err) = tokio::fs::remove_dir_all(&snapshots).await
+                && err.kind() != std::io::ErrorKind::NotFound
+            {
+                tracing::warn!(dir = %snapshots.display(), %err, "a run's snapshots could not be removed");
+            }
+            match host {
+                Some(release) => release.await,
+                None => Ok(()),
+            }
+        })
     }
 
     fn held<'a>(&'a self) -> OpsFuture<'a, Result<Vec<RunId>, String>> {

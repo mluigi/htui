@@ -15,6 +15,8 @@
 //! MOD-44 M2 adds the run's place on its target ([`ops::RunPlace`], plan P28): [`isolate`]'s
 //! [`isolate::ChannelIsolator`] makes and reads a driven run's step trees in its clone (P26), and
 //! [`verify`]'s [`verify::ChannelVerifier`] runs its verify commands there (P27).
+//! [`snapshot`]'s [`snapshot::ChannelSnapshots`] copies its committed trees to this box for
+//! excerpts (P29b).
 
 pub mod bundle;
 pub mod collect;
@@ -22,5 +24,6 @@ pub mod docker;
 pub mod isolate;
 pub mod ops;
 pub mod seed;
+pub mod snapshot;
 mod util;
 pub mod verify;
