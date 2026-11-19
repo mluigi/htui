@@ -9,7 +9,7 @@
 //! model already restricts (service names, environment names). Literal values have each `$`
 //! doubled, so compose interpolates only the generated `${<SERVICE>_PASSWORD}` references.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 
 use crate::model::component::{
@@ -505,29 +505,45 @@ fn env_value(value: &str) -> String {
 }
 
 /// Each member project's env file name (plan D11): `<word>.env` after [`compose_word`] of its
-/// slug, and `<word>-<last 8 hex of its id>.env` for every project whose word another shares.
-/// Every member is named, with or without variables, so a name does not move when one is added.
+/// slug, with `-<last 8 hex of its id>` appended to any colliding stem repeatedly until every
+/// name is unique (falling back to the full id if colliding projects share those 8 digits). Every
+/// member is named, with or without variables, so a name does not move when one is added.
 #[must_use]
 pub fn env_file_names(set: &WorkspaceComponents) -> BTreeMap<ProjectId, String> {
-    let words: Vec<(ProjectId, String)> = set
+    let mut stems: BTreeMap<ProjectId, String> = set
         .projects
         .iter()
         .map(|project| (project.id, compose_word(&project.slug)))
         .collect();
-    let mut counts: HashMap<&str, usize> = HashMap::new();
-    for (_, word) in &words {
-        *counts.entry(word.as_str()).or_default() += 1;
+    loop {
+        let mut by_stem: HashMap<String, Vec<ProjectId>> = HashMap::new();
+        for (&id, stem) in &stems {
+            by_stem.entry(stem.clone()).or_default().push(id);
+        }
+        let mut changed = false;
+        for (stem, ids) in by_stem {
+            if ids.len() <= 1 {
+                continue;
+            }
+            changed = true;
+            let mut seen_id8 = HashSet::new();
+            let id8_unique = ids.iter().all(|id| seen_id8.insert(id8(id.as_uuid())));
+            for id in ids {
+                let suffix = if id8_unique {
+                    id8(id.as_uuid())
+                } else {
+                    id.as_uuid().simple().to_string()
+                };
+                stems.insert(id, format!("{stem}-{suffix}"));
+            }
+        }
+        if !changed {
+            break;
+        }
     }
-    words
-        .iter()
-        .map(|(id, word)| {
-            let name = if counts[word.as_str()] > 1 {
-                format!("{word}-{}.env", id8(id.as_uuid()))
-            } else {
-                format!("{word}.env")
-            };
-            (*id, name)
-        })
+    stems
+        .into_iter()
+        .map(|(id, stem)| (id, format!("{stem}.env")))
         .collect()
 }
 

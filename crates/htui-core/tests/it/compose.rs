@@ -261,6 +261,44 @@ fn colliding_project_words_get_distinct_env_files() {
     assert_eq!(names[&rows.projects[2].id], "web-app-00000103.env");
 }
 
+/// A slug that is itself another project's suffixed name (`agy-<last 8 hex of Agy's id>`) still
+/// gets a file of its own: repeats are suffixed again until every name is unique.
+#[test]
+fn a_slug_shaped_like_a_suffixed_name_gets_its_own_env_file() {
+    let rows = set(
+        vec![
+            project(HTUI, "agy", false),
+            project(AGY, "Agy", false),
+            project(WEB, "agy-00000102", true),
+        ],
+        Vec::new(),
+        Vec::new(),
+    );
+    let names = env_file_names(&rows);
+    assert_eq!(names.len(), 3);
+    let distinct: std::collections::BTreeSet<&String> = names.values().collect();
+    assert_eq!(distinct.len(), 3, "{names:?}");
+    assert_eq!(names[&rows.projects[0].id], "agy-00000101.env");
+    assert_eq!(names[&rows.projects[1].id], "agy-00000102-00000102.env");
+    assert_eq!(names[&rows.projects[2].id], "agy-00000102-00000103.env");
+
+    // Even if two distinct projects happen to share their last 8 hex digits, every project still
+    // receives a distinct file name and the function terminates.
+    let same_tail_a = 0x0190_0000_0000_7000_8000_0001_0000_0102;
+    let same_tail_b = 0x0190_0000_0000_7000_8000_0002_0000_0102;
+    let rows = set(
+        vec![
+            project(same_tail_a, "agy", false),
+            project(same_tail_b, "Agy", false),
+        ],
+        Vec::new(),
+        Vec::new(),
+    );
+    let names = env_file_names(&rows);
+    let distinct: std::collections::BTreeSet<&String> = names.values().collect();
+    assert_eq!(distinct.len(), 2, "{names:?}");
+}
+
 /// `DATABASE_URL` of `db` (postgres), plus a `WHERE` of `{workspace}/{project}`, for the only
 /// project, `project` of workspace `workspace`.
 fn database_url_of(project_slug: &str, workspace: &str) -> (String, String) {
