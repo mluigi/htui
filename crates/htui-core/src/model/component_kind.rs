@@ -230,9 +230,9 @@ pub enum Placeholder {
     Host,
     /// `{port}` (`None`: the container's first port) or `{port.<name>}`.
     Port(Option<String>),
-    /// `{project}`: the project's slug.
+    /// `{project}`: [`compose_word`](super::compose_word) of the project's slug (plan D9).
     Project,
-    /// `{workspace}`: the workspace's slug.
+    /// `{workspace}`: [`compose_word`](super::compose_word) of the workspace's slug.
     Workspace,
     /// `{component}`: the component's name.
     Component,

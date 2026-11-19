@@ -102,7 +102,7 @@ component env as a non-secret layer beneath R-SEC-2's map, with the passwords ma
   (add, remove, use) and by Settings › Secrets after `SecretScopeWritten` (a binding change). Unbound projects get
   M2's `.htui/<word>.env` files *(M2 D11)*; nothing else is written for them. No sync on reads (network).
 - **D8 — The run env layer** (Q3). `instance::run_env(set, project)` = `compose::project_env(set, project).vars`
-  *(M2 D9)* minus any name starting `HTUI_` (`RESERVED_PREFIX`, dropped and logged). The engine's walk binds
+  *(M2 D9, amended after review K-M1: `{project}` and `{workspace}` render as `compose_word(slug)`)* minus any name starting `HTUI_` (`RESERVED_PREFIX`, dropped and logged). The engine's walk binds
   `ComponentLayer { vars, secrets }` on `RunSecrets` once (`bind_components`); `component_env()` = vars, then the
   password `project_var`s over them. Session env precedence (low → high): component vars < component passwords <
   R-SEC-2's resolved map (`env_for`, **unchanged**) < Toolbox presets (`env_plan.apply`); a clash is warned once by
@@ -679,6 +679,7 @@ None blocks M3; each proceeds on its recommendation, named so the maintainer can
   project per run, its own ports (PRD out of scope). `BringUp` already carries the set, the folder row and the
   instances.
 - `DeleteReach` still does not count components (M2 OQ4); the retire's told line names what was removed.
+- **Database creation (M2 K-M1 amendment):** M3 creates no per-project databases inside Postgres/MySQL; any future database creation must use `compose_word(slug)` (not the raw slug) to match `project_env`'s `{project}`.
 
 ## Verified claims
 

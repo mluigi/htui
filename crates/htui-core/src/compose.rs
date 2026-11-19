@@ -376,13 +376,15 @@ fn share(
         ProjectUse::Own(ports) => ports.as_slice(),
         ProjectUse::Unused => return Vec::new(),
     };
+    let project_word = compose_word(&project.slug);
+    let workspace_word = compose_word(&set.workspace_slug);
     let mut vars = Vec::new();
     for container in chosen(&component.spec, &component.containers) {
         let context = Context {
             container,
             ports,
-            project: &project.slug,
-            workspace: &set.workspace_slug,
+            project: &project_word,
+            workspace: &workspace_word,
             component: &component.name,
             version: &component.version,
         };
@@ -409,7 +411,10 @@ fn chosen<'s>(
 struct Context<'a> {
     container: &'a KindContainer,
     ports: &'a [ComponentPort],
+    /// [`compose_word`] of the project's slug (plan D9): only `[a-z0-9-]`, so a slug's spaces or
+    /// URL syntax (`?`, `#`, `/`, `@`) cannot break or reshape a URL.
     project: &'a str,
+    /// [`compose_word`] of the workspace's slug, as `project`.
     workspace: &'a str,
     component: &'a str,
     version: &'a str,

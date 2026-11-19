@@ -155,6 +155,7 @@ Not here (M3): start/stop, status, docker, passwords, Infisical, run env, prepar
   <p>, no secrets; edits are overwritten.` (`<ws>`, `<p>` as `serde_json::to_string` of the slugs, never raw), then
   `NAME=value`; a value outside `[A-Za-z0-9_./:@%+=,-]*` is double-quoted with `\`, `"`, `$` and `` ` ``
   backslash-escaped and a newline written as `\n`.
+  **Amended after review (2026-11-20, K-M1):** `{project}` and `{workspace}` render as `compose_word(slug)` (only `[a-z0-9-]`) in every template; M3's database creation must use the same word.
 - **D10 — Ports.** Pure (`compose`): `default_ports(spec, containers)` (each chosen container's ports, host = the kind's
   `KindPort.host`); `pick_ports(wanted, taken, is_free)`: the smallest shift `k` in `0..=1000` with every `host + k` ≤
   65535, not in `taken` and `is_free`; all ports move together (floci's five, minio's two); `shift_ports(ports, first)`:

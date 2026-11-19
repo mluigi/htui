@@ -260,3 +260,47 @@ fn colliding_project_words_get_distinct_env_files() {
     assert_eq!(names[&rows.projects[1].id], "web-app-00000102.env");
     assert_eq!(names[&rows.projects[2].id], "web-app-00000103.env");
 }
+
+/// `DATABASE_URL` of `db` (postgres), plus a `WHERE` of `{workspace}/{project}`, for the only
+/// project, `project` of workspace `workspace`.
+fn database_url_of(project_slug: &str, workspace: &str) -> (String, String) {
+    let htui = project(HTUI, project_slug, false);
+    let mut db = component(1, "postgres", "db", "18", &["main"], 0);
+    db.spec.containers[0]
+        .project_env
+        .push(htui_core::model::component_kind::EnvTemplate {
+            name: "WHERE".to_owned(),
+            value: "{workspace}/{project}".to_owned(),
+        });
+    let mut rows = set(vec![htui], vec![db], Vec::new());
+    rows.workspace_slug = workspace.to_owned();
+    let vars = project_env(&rows, rows.projects[0].id).vars;
+    let value = |wanted: &str| {
+        vars.iter()
+            .find(|(name, _)| name == wanted)
+            .map(|(_, value)| value.clone())
+            .unwrap_or_else(|| panic!("{wanted} in {vars:?}"))
+    };
+    (value("DATABASE_URL"), value("WHERE"))
+}
+
+/// `{project}` and `{workspace}` render as the slug's compose word (plan D9, amended after review):
+/// only `[a-z0-9-]` (at most 16 characters), so a slug with a space or URL syntax cannot break or
+/// reshape a URL.
+#[test]
+fn project_and_workspace_render_as_their_compose_word() {
+    assert_eq!(
+        database_url_of("Vulkan Tutorials", "Platform Team"),
+        (
+            "postgres://postgres@127.0.0.1:5432/vulkan-tutorials".to_owned(),
+            "platform-team/vulkan-tutorials".to_owned()
+        )
+    );
+    assert_eq!(
+        database_url_of("x?sslmode=disable", "a/b@c#d"),
+        (
+            "postgres://postgres@127.0.0.1:5432/x-sslmode-disabl".to_owned(),
+            "a-b-c-d/x-sslmode-disabl".to_owned()
+        )
+    );
+}
