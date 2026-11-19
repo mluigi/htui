@@ -80,6 +80,10 @@ pub(crate) struct RunRow {
     pub(crate) finished_at: Option<DateTime<Utc>>,
     /// `run.failure`.
     pub(crate) failure: Option<String>,
+    /// `run.parent_run_id` (MOD-143 S4).
+    pub(crate) parent_run_id: Option<RunId>,
+    /// `run.parent_step_id` (MOD-143 S4).
+    pub(crate) parent_step_id: Option<StepId>,
 }
 
 impl RunRow {
@@ -102,6 +106,8 @@ impl RunRow {
             started_at: self.started_at,
             finished_at: self.finished_at,
             failure: self.failure,
+            parent_run_id: self.parent_run_id,
+            parent_step_id: self.parent_step_id,
             steps,
         }
     }

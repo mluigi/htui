@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE run SET status = 'waiting', lease_owner = NULL, lease_expires_at = clock_timestamp() WHERE id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "443fc58edb2580e1578f5b9cd65ce2b13527515cfb203e505926f5ad1aebaced"
+}

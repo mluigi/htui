@@ -1526,6 +1526,8 @@ async fn a_run_with_no_steps_says_so_in_the_flow() {
             queued_at: demo_at(2, 8),
             batch_id: None,
             target: None,
+            parent_run_id: None,
+            parent_step_id: None,
         })
         .await
         .expect("the run is queued");
@@ -3984,6 +3986,8 @@ async fn pausing_names_the_runs_still_running() {
                 queued_at: demo_at(2, 8),
                 batch_id: Some(batch.id),
                 target: None,
+                parent_run_id: None,
+                parent_step_id: None,
             })
             .await
             .expect("the run is admitted under the batch");

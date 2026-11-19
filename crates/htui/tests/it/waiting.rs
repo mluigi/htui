@@ -174,6 +174,8 @@ async fn park_ana_2_leased(store: &MemStore, ttl: TimeDelta) -> (RunId, StepId, 
             queued_at: at,
             batch_id: None,
             target: None,
+            parent_run_id: None,
+            parent_step_id: None,
         })
         .await
         .expect("create_run")
@@ -275,6 +277,8 @@ async fn park_ws_1(store: &MemStore) {
             queued_at: at,
             batch_id: None,
             target: None,
+            parent_run_id: None,
+            parent_step_id: None,
         })
         .await
         .expect("create_run")

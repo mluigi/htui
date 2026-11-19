@@ -73,7 +73,10 @@ use htui_core::model::{
     NewEnvPreset, command_patch_refusal, env_preset_patch_refusal, new_command_refusal,
     new_env_preset_refusal,
 };
-use htui_core::model::{EdgeId, GraphBody, GraphScope, PhasePart, PlanScope, Split, StepGraphEdge};
+use htui_core::model::{
+    EdgeId, GraphBody, GraphScope, NodeBody, PhasePart, PlanScope, Split, StepGraphEdge,
+    SubgraphSource,
+};
 use htui_core::model::{
     EnvValue, McpServer, McpServerId, McpServerPatch, McpTransport, NewMcpServer,
     mcp_server_patch_refusal, new_mcp_server_refusal,
@@ -108,6 +111,9 @@ use htui_core::store::traits::{
     target_user_item, target_user_project,
 };
 use htui_core::store::traits::{
+    child_run_exists, child_run_half_linked, child_run_not_subgraph, child_run_step_elsewhere,
+};
+use htui_core::store::traits::{
     document_already_pinned, document_outside_reach, document_ref_label,
 };
 use htui_core::store::{
@@ -128,9 +134,11 @@ use htui_core::store::{
 };
 use htui_core::store::{
     body_agent_refs, body_persona_refs, default_edges_follow, edge_predicate,
-    graph_body_shape_refusal, graph_body_topology_refusal, graph_body_walk_refusal,
-    graph_name_is_taken, override_outside_project, phase_name_is_taken, phase_position_is_taken,
-    phase_row_refusal, workspace_graph_is_held,
+    graph_body_graph_refs, graph_body_shape_refusal, graph_body_topology_refusal,
+    graph_body_walk_refusal, graph_name_is_taken, override_outside_project, phase_name_is_taken,
+    phase_position_is_taken, phase_row_refusal, subgraph_graph_is_override,
+    subgraph_graph_out_of_scope, subgraph_scope_reaches, workspace_graph_is_held,
+    workspace_graph_is_held_by_graph,
 };
 use htui_core::store::{
     plan_admission_refusal, plan_not_proposed, plan_not_this_planners, planner_already_admitted,
@@ -148,7 +156,9 @@ use uuid::Uuid;
 
 use crate::error::map_sqlx;
 use crate::pg::PgStore;
-use crate::pg::read::{StepGraphRow, graph_body_on, graph_edges_on, phase_parts_on, phase_rows_on};
+use crate::pg::read::{
+    StepGraphRow, graph_body_on, graph_edges_on, phase_parts_on, phase_rows_on, step_graph_row_on,
+};
 use crate::pg::rows::{EnvPresetRow, KeyedBindingRow, McpServerRow, MemoryEntryRow, PersonaRow};
 use htui_core::model::{
     CAPTURE_KEY, MEMORY_RUN_WRITE_CAP, MemoryEvidence, MemoryRevalidation, MemorySource,
@@ -2699,9 +2709,10 @@ fn persona_insert_refused(err: sqlx::Error, new: &NewPersona) -> StoreError {
     }
 }
 
-/// MOD-26 D5, MOD-137 D7, MOD-141 M2 D2: a phase row's six foreign keys
+/// MOD-26 D5, MOD-137 D7, MOD-141 M2 D2, MOD-143 R1 F3: a phase row's seven foreign keys
 /// (`fk_step_graph_phase_persona`, the four divide columns' and the judge's; 0003 left the
-/// judge's unnamed: Postgres's own `<table>_<column>_fkey`) in `MemStore`'s sentence (every other
+/// judge's unnamed: Postgres's own `<table>_<column>_fkey`; and the subgraph graph's) in
+/// `MemStore`'s sentence (every other
 /// `23xxx` stays raw, `error.rs`);
 /// anything else through [`map_sqlx`]. Sound only because the writer decided the position and
 /// name clashes before the statement (blueprint §T2.2): the deferrable uniques are checked after
@@ -2709,7 +2720,7 @@ fn persona_insert_refused(err: sqlx::Error, new: &NewPersona) -> StoreError {
 /// for a row deleted after [`phase_reference_refusal`]'s pre-read; `update_phase`'s one column
 /// (`persona_id`) has no rival reference to order against.
 fn phase_fk_refused(err: sqlx::Error, phase: &StepGraphPhase) -> StoreError {
-    let refs: [(&str, &str, Option<Uuid>, &str); 6] = [
+    let refs: [(&str, &str, Option<Uuid>, &str); 7] = [
         (
             "fk_step_graph_phase_persona",
             "step_graph_phase.persona_id",
@@ -2746,6 +2757,12 @@ fn phase_fk_refused(err: sqlx::Error, phase: &StepGraphPhase) -> StoreError {
             phase.judge_agent_id.map(AgentId::as_uuid),
             "agent",
         ),
+        (
+            "fk_step_graph_phase_subgraph",
+            "step_graph_phase.subgraph_graph_id",
+            phase.subgraph_graph_id.map(StepGraphId::as_uuid),
+            "step_graph",
+        ),
     ];
     if let sqlx::Error::Database(db) = &err
         && let Some((_, column, Some(id), table)) = refs
@@ -2772,6 +2789,19 @@ fn parent_fk_refused(err: sqlx::Error, parent: Option<StepId>, run: RunId) -> St
         ));
     }
     map_sqlx(err)
+}
+
+/// MOD-143 S5: `create_run`'s `INSERT` refusals. `uq_run_parent_step_item`'s `23505` (a child
+/// run raced in after the check) is [`child_run_exists`]'s sentence, `MemStore`'s; the rest
+/// through [`workspace_fk_refused`].
+fn create_run_refused(err: sqlx::Error, new: &NewRun) -> StoreError {
+    if let sqlx::Error::Database(db) = &err
+        && db.constraint() == Some("uq_run_parent_step_item")
+        && let Some(step) = new.parent_step_id
+    {
+        return StoreError::Constraint(child_run_exists(step, new.item_id));
+    }
+    workspace_fk_refused(err, "fk_run_workspace")
 }
 
 /// MOD-125 M2 D10 (M1 review L-3): `constraint`'s `23503` (`fk_run_workspace`,
@@ -2979,6 +3009,70 @@ async fn phase_reference_refusal(
     Ok(None)
 }
 
+/// MOD-143 S6: `replace_graph`'s subgraph references (a graph scoped `scope`), in
+/// [`graph_body_graph_refs`] order: the first that names no graph, an override graph, or a graph
+/// `scope` cannot reach ([`subgraph_scope_reaches`]). The referenced graphs are read `FOR SHARE`.
+async fn subgraph_ref_refusal_on(
+    conn: &mut PgConnection,
+    scope: GraphScope,
+    body: &GraphBody,
+) -> Result<Option<String>> {
+    let refs = graph_body_graph_refs(body);
+    if refs.is_empty() {
+        return Ok(None);
+    }
+    let ids: Vec<Uuid> = refs.iter().map(|(_, id)| id.as_uuid()).collect();
+    let rows = sqlx::query!(
+        r#"
+        SELECT id           AS "id: StepGraphId",
+               project_id   AS "project_id: ProjectId",
+               workspace_id AS "workspace_id: WorkspaceId",
+               is_override
+          FROM step_graph WHERE id = ANY($1)
+           FOR SHARE
+        "#,
+        &ids,
+    )
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(map_sqlx)?;
+    let workspaces = match scope {
+        GraphScope::Project(project) => sqlx::query_scalar!(
+            r#"
+            SELECT workspace_id AS "workspace_id: WorkspaceId"
+              FROM workspace_project WHERE project_id = $1
+            "#,
+            project.as_uuid(),
+        )
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(map_sqlx)?,
+        GraphScope::Workspace(_) | GraphScope::Library => Vec::new(),
+    };
+    for (column, child) in refs {
+        let node = body
+            .nodes
+            .iter()
+            .find(|node| node.phase.subgraph_graph_id == Some(child))
+            .map_or("", |node| node.phase.name.as_str());
+        let Some(row) = rows.iter().find(|row| row.id == child) else {
+            return Ok(Some(references_no_row(column, child, "step_graph")));
+        };
+        if row.is_override {
+            return Ok(Some(subgraph_graph_is_override(node, child)));
+        }
+        let Some(child_scope) = GraphScope::from_columns(row.project_id, row.workspace_id) else {
+            return Err(StoreError::Backend(format!(
+                "step_graph `{child}` has both project_id and workspace_id (ck_step_graph_owner)"
+            )));
+        };
+        if !subgraph_scope_reaches(scope, child_scope, &workspaces) {
+            return Ok(Some(subgraph_graph_out_of_scope(node, child)));
+        }
+    }
+    Ok(None)
+}
+
 /// The one `INSERT INTO step_graph_phase ... RETURNING` (MOD-137 blueprint §T2.2), so
 /// `create_phase` and `replace_graph` share the statement and its `.sqlx` entry. `updated_at` is
 /// left to the server. The driver's error comes back raw for the caller's [`phase_fk_refused`].
@@ -2996,9 +3090,10 @@ async fn insert_phase<'e, E: PgExecutor<'e>>(
                                       palette, plan_scope, planner_persona_id,
                                       planner_agent_id, planner_model, integrate_persona_id,
                                       integrate_agent_id, integrate_model, max_parts,
-                                      deadline_seconds, judge_agent_id, judge_model)
+                                      deadline_seconds, judge_agent_id, judge_model,
+                                      subgraph_graph_id, subgraph_source)
         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17,
-                $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30)
+                $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32)
         RETURNING id                   AS "id: PhaseId",
                   graph_id             AS "graph_id: StepGraphId",
                   position,
@@ -3029,6 +3124,8 @@ async fn insert_phase<'e, E: PgExecutor<'e>>(
                   deadline_seconds,
                   judge_agent_id       AS "judge_agent_id: AgentId",
                   judge_model,
+                  subgraph_graph_id    AS "subgraph_graph_id: StepGraphId",
+                  subgraph_source      AS "subgraph_source: SubgraphSource",
                   updated_at
         "#,
         phase.id.as_uuid(),
@@ -3061,6 +3158,8 @@ async fn insert_phase<'e, E: PgExecutor<'e>>(
         phase.deadline_seconds,
         phase.judge_agent_id.map(AgentId::as_uuid),
         phase.judge_model.as_deref(),
+        phase.subgraph_graph_id.map(StepGraphId::as_uuid),
+        phase.subgraph_source.map(SubgraphSource::as_str),
     )
     .fetch_one(executor)
     .await
@@ -3139,7 +3238,7 @@ async fn update_kept_phase(
             palette = $19, plan_scope = $20, planner_persona_id = $21, planner_agent_id = $22,
             planner_model = $23, integrate_persona_id = $24, integrate_agent_id = $25,
             integrate_model = $26, max_parts = $27, deadline_seconds = $28, judge_agent_id = $29,
-            judge_model = $30
+            judge_model = $30, subgraph_graph_id = $31, subgraph_source = $32
          WHERE id = $1 AND graph_id = $2
         "#,
         phase.id.as_uuid(),
@@ -3172,6 +3271,8 @@ async fn update_kept_phase(
         phase.deadline_seconds,
         phase.judge_agent_id.map(AgentId::as_uuid),
         phase.judge_model.as_deref(),
+        phase.subgraph_graph_id.map(StepGraphId::as_uuid),
+        phase.subgraph_source.map(SubgraphSource::as_str),
     )
     .execute(conn)
     .await?;
@@ -3514,6 +3615,123 @@ impl PgStore {
     }
 }
 
+/// `claim_run`'s slot rule (§4.7), which `wake_run` shares (MOD-143 T3): the box's
+/// `max_concurrent_items` (its own setting, else the app row, else the default) against its
+/// `running` runs alone. `Some(SlotFull)` when no slot is free. Read inside the caller's
+/// transaction, after it locked the box row.
+async fn slot_full(
+    conn: &mut PgConnection,
+    box_id: BoxId,
+    settings: Value,
+) -> Result<Option<Claim>> {
+    let limit = match serde_json::from_value::<BoxSettings>(settings)
+        .ok()
+        .and_then(|settings| settings.max_concurrent_items)
+    {
+        Some(limit) => limit,
+        None => {
+            sqlx::query_scalar!("SELECT value FROM app_setting WHERE key = 'max_concurrent_items'")
+                .fetch_optional(&mut *conn)
+                .await
+                .map_err(map_sqlx)?
+                .and_then(|value| value.as_u64())
+                .and_then(|value| u32::try_from(value).ok())
+                .unwrap_or(DEFAULT_MAX_CONCURRENT_ITEMS)
+        }
+    };
+    let running = sqlx::query_scalar!(
+        "SELECT COUNT(*) FROM run WHERE executing_box_id = $1 AND status = 'running'",
+        box_id.as_uuid(),
+    )
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(map_sqlx)?
+    .unwrap_or(0);
+    let running = rows(running);
+    Ok((running >= u64::from(limit)).then_some(Claim::SlotFull { running, limit }))
+}
+
+/// MOD-125 M3 D2, D6 and MOD-143 T3: the compare-and-set `from -> cancelled` of a parked,
+/// lease-less run (`stopped` or `waiting`) that [`WriteStore::cancel_stopped_run`] and
+/// [`WriteStore::cancel_waiting_run`] share, in one `READ COMMITTED` transaction in `stop_run`'s
+/// order: an unlocked read decides `NotFound` and the early exit; the run's unsettled steps are
+/// locked `FOR NO KEY UPDATE` before the run; the run is re-checked under its own lock (a racing
+/// `resume_run` or `wake_run` that committed first is seen as `running`, and answers `false`);
+/// then the steps and the run move, the run's pending cancel is applied, its open windows close
+/// and its pending follow-ups are refused with
+/// [`FOLLOW_UP_RUN_CANCELLED`](htui_core::model::FOLLOW_UP_RUN_CANCELLED).
+///
+/// # Errors
+///
+/// [`StoreError::NotFound`] `{ entity: "run" }`, read first.
+async fn cancel_parked_run(
+    pool: &sqlx::PgPool,
+    run: RunId,
+    from: RunStatus,
+    box_id: Option<BoxId>,
+    at: DateTime<Utc>,
+) -> Result<bool> {
+    let mut tx = super::relay::begin_read_committed(pool).await?;
+    let seen = sqlx::query!(
+        r#"SELECT status AS "status: RunStatus", executing_box_id AS "executing_box_id: BoxId" FROM run WHERE id = $1"#,
+        run.as_uuid(),
+    )
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(map_sqlx)?
+    .ok_or_else(|| StoreError::NotFound {
+        entity: "run",
+        id: run.to_string(),
+    })?;
+    if seen.status != from || seen.executing_box_id != box_id {
+        return Ok(false);
+    }
+
+    let steps = sqlx::query_scalar!(
+        r#"SELECT id AS "id: StepId" FROM run_step
+            WHERE run_id = $1 AND status NOT IN ('done', 'cancelled', 'superseded')
+            ORDER BY id FOR NO KEY UPDATE"#,
+        run.as_uuid(),
+    )
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(map_sqlx)?;
+
+    let locked = sqlx::query!(
+        r#"SELECT status AS "status: RunStatus", executing_box_id AS "executing_box_id: BoxId" FROM run WHERE id = $1 FOR NO KEY UPDATE"#,
+        run.as_uuid(),
+    )
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(map_sqlx)?;
+    if locked.status != from || locked.executing_box_id != box_id {
+        return Ok(false);
+    }
+
+    let steps: Vec<Uuid> = steps.into_iter().map(|id| id.as_uuid()).collect();
+    sqlx::query!(
+        "UPDATE run_step SET status = 'cancelled', finished_at = COALESCE(finished_at, $2) \
+          WHERE id = ANY($1::uuid[]) AND status NOT IN ('done', 'cancelled', 'superseded')",
+        &steps,
+        at,
+    )
+    .execute(&mut *tx)
+    .await
+    .map_err(map_sqlx)?;
+    sqlx::query!(
+        "UPDATE run SET status = 'cancelled', finished_at = COALESCE(finished_at, $2) \
+          WHERE id = $1",
+        run.as_uuid(),
+        at,
+    )
+    .execute(&mut *tx)
+    .await
+    .map_err(map_sqlx)?;
+    super::relay::close_cancelled_run_relay(&mut tx, run).await?;
+    tx.commit().await.map_err(map_sqlx)?;
+    Ok(true)
+}
+
 impl WriteStore for PgStore {
     /// Mints an item: counter upsert, key assembly and revision 1 in one statement (ANA-9 §7.1).
     ///
@@ -3772,7 +3990,7 @@ impl WriteStore for PgStore {
             r#"SELECT status AS "status: RunStatus"
                  FROM run
                 WHERE item_id = $1 AND kind = 'graph'
-                  AND status IN ('queued','running','awaiting_approval','stopped')
+                  AND status IN ('queued','running','awaiting_approval','stopped','waiting')
                 ORDER BY queued_at DESC, id DESC
                 LIMIT 1"#,
             note.item_id.as_uuid(),
@@ -6555,7 +6773,9 @@ impl WriteStore for PgStore {
     /// `phase_reference_refusal`'s pre-read and worded
     /// `references_no_row("step_graph_phase.<column>", id, "persona" | "agent")` (MOD-26 D5); a
     /// row deleted after that read is the six FKs' `23503`, mapped to the same words by
-    /// `phase_fk_refused`.
+    /// `phase_fk_refused`; then (MOD-143 R1 F3) the subgraph reference, read by
+    /// `subgraph_ref_refusal_on` as `replace_graph` reads it, `FOR SHARE`; the seventh FK's
+    /// entry in `phase_fk_refused` is a backstop in the same words.
     async fn create_phase(&self, phase: &StepGraphPhase) -> Result<StepGraphPhase> {
         if let Some(refusal) = phase_name_refusal(&phase.name) {
             return Err(StoreError::Constraint(refusal));
@@ -6586,6 +6806,25 @@ impl WriteStore for PgStore {
         }
         if let Some(refusal) = phase_reference_refusal(&mut tx, phase).await? {
             return Err(StoreError::Constraint(refusal));
+        }
+        // MOD-143 R1 F3: `replace_graph`'s subgraph-reference rule on the one new node, after the
+        // agents as there; the bump holds the graph row, so its scope is the one written under.
+        if phase.subgraph_graph_id.is_some()
+            && let Some(graph) = step_graph_row_on(&mut *tx, phase.graph_id).await?
+        {
+            let scope = graph.scope;
+            let body = GraphBody {
+                graph,
+                nodes: vec![NodeBody {
+                    phase: phase.clone(),
+                    agents: Vec::new(),
+                    parts: Vec::new(),
+                }],
+                edges: Vec::new(),
+            };
+            if let Some(refusal) = Box::pin(subgraph_ref_refusal_on(&mut tx, scope, &body)).await? {
+                return Err(StoreError::Constraint(refusal));
+            }
         }
         // MOD-138 D7: the graph's shape under the bump's lock, then the edges follow the insert.
         let (before, before_edges) = Box::pin(graph_shape_on(&mut tx, phase.graph_id)).await?;
@@ -6723,6 +6962,8 @@ impl WriteStore for PgStore {
                    deadline_seconds,
                    judge_agent_id       AS "judge_agent_id: AgentId",
                    judge_model,
+                   subgraph_graph_id    AS "subgraph_graph_id: StepGraphId",
+                   subgraph_source      AS "subgraph_source: SubgraphSource",
                    updated_at
               FROM step_graph_phase WHERE id = $1
                FOR UPDATE
@@ -6814,6 +7055,8 @@ impl WriteStore for PgStore {
                       deadline_seconds,
                       judge_agent_id       AS "judge_agent_id: AgentId",
                       judge_model,
+                      subgraph_graph_id    AS "subgraph_graph_id: StepGraphId",
+                      subgraph_source      AS "subgraph_source: SubgraphSource",
                       updated_at
             "#,
             id.as_uuid(),
@@ -7037,6 +7280,11 @@ impl WriteStore for PgStore {
             return Err(StoreError::Constraint(references_no_row(
                 column, id, "agent",
             )));
+        }
+        // MOD-143 S6: each subgraph node's graph, read `FOR SHARE` so it stays while this
+        // transaction lives, then `MemStore`'s three refusals in body order.
+        if let Some(refusal) = Box::pin(subgraph_ref_refusal_on(&mut tx, scope, &body)).await? {
+            return Err(StoreError::Constraint(refusal));
         }
 
         // 6. Topology and the node CHECKs, then MOD-138 D9's shared walk validator.
@@ -9317,7 +9565,7 @@ impl WriteStore for PgStore {
             r#"SELECT status AS "status: RunStatus"
                  FROM run
                 WHERE item_id = $1 AND kind = 'graph'
-                  AND status IN ('queued','running','awaiting_approval','stopped')
+                  AND status IN ('queued','running','awaiting_approval','stopped','waiting')
                 ORDER BY queued_at DESC, id DESC
                 LIMIT 1"#,
             new.item_id.as_uuid(),
@@ -9383,6 +9631,51 @@ impl WriteStore for PgStore {
         // refusals, never a raw SQLSTATE.
         share_level_target(&mut tx, "run.target_id", new.target.map(|t| t.target)).await?;
 
+        // MOD-143 S5: a child run names a subgraph step of its parent run, at most once per item.
+        // The step is read `FOR SHARE`, so it cannot go while the child is written.
+        match (new.parent_run_id, new.parent_step_id) {
+            (None, None) => {}
+            (Some(parent), Some(step)) => {
+                let row = sqlx::query!(
+                    r#"SELECT run_id AS "run_id: RunId",
+                              role   AS "role: StepRole"
+                         FROM run_step WHERE id = $1 FOR SHARE"#,
+                    step.as_uuid(),
+                )
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(map_sqlx)?
+                .ok_or_else(|| {
+                    StoreError::Constraint(references_no_row(
+                        "run.parent_step_id",
+                        step,
+                        "run_step",
+                    ))
+                })?;
+                if row.run_id != parent {
+                    return Err(StoreError::Constraint(child_run_step_elsewhere(
+                        step, parent,
+                    )));
+                }
+                if row.role != StepRole::Subgraph {
+                    return Err(StoreError::Constraint(child_run_not_subgraph(step)));
+                }
+                let exists = sqlx::query_scalar!(
+                    r#"SELECT EXISTS (SELECT 1 FROM run WHERE parent_step_id = $1 AND item_id = $2)
+                           AS "exists!""#,
+                    step.as_uuid(),
+                    new.item_id.as_uuid(),
+                )
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(map_sqlx)?;
+                if exists {
+                    return Err(StoreError::Constraint(child_run_exists(step, new.item_id)));
+                }
+            }
+            _ => return Err(StoreError::Constraint(child_run_half_linked())),
+        }
+
         // MOD-12 D7, H-6: a run joins only an open batch. `FOR SHARE` conflicts with
         // `close_batch`'s UPDATE, so a pause and an admission serialise on the batch row and a run
         // never joins a batch that has already closed. The lock order here is item, then batch;
@@ -9410,9 +9703,10 @@ impl WriteStore for PgStore {
             r#"
             INSERT INTO run (id, project_id, item_id, kind, mode, status, target_box_id,
                              executing_box_id, graph_snapshot, started_by, queued_at, repo_scope,
-                             batch_id, workspace_id, target_id, target_source)
+                             batch_id, workspace_id, target_id, target_source, parent_run_id,
+                             parent_step_id)
             VALUES ($1, $2, $3, 'graph', $4, 'queued', $5, $14, $6, $7, $8, $9::uuid[], $10, $11,
-                    $12, $13)
+                    $12, $13, $15, $16)
             RETURNING id               AS "id: RunId",
                       project_id       AS "project_id: ProjectId",
                       item_id          AS "item_id: ItemId",
@@ -9433,7 +9727,9 @@ impl WriteStore for PgStore {
                       repo_scope       AS "repo_scope: Vec<RepoId>",
                       lease_box_id     AS "lease_box_id: BoxId",
                       lease_expires_at,
-                      updated_at
+                      updated_at,
+                      parent_run_id    AS "parent_run_id: RunId",
+                      parent_step_id   AS "parent_step_id: StepId"
             "#,
             new.id.as_uuid(),
             new.project_id.as_uuid(),
@@ -9450,10 +9746,12 @@ impl WriteStore for PgStore {
             new.target.map(|t| t.source.as_str()),
             // MOD-130 M3 P6: the driving box; a phantom one is the column's foreign key.
             new.executing_box_id.map(BoxId::as_uuid),
+            new.parent_run_id.map(RunId::as_uuid),
+            new.parent_step_id.map(StepId::as_uuid),
         )
         .fetch_one(&mut *tx)
         .await
-        .map_err(|err| workspace_fk_refused(err, "fk_run_workspace"))?;
+        .map_err(|err| create_run_refused(err, &new))?;
 
         tx.commit().await.map_err(map_sqlx)?;
         Ok(run)
@@ -9524,7 +9822,8 @@ impl WriteStore for PgStore {
                    executing_box_id AS "executing_box_id: BoxId",
                    workspace_id     AS "workspace_id: WorkspaceId",
                    repo_scope     AS "repo_scope: Vec<RepoId>",
-                   graph_snapshot
+                   graph_snapshot,
+                   parent_run_id  AS "parent_run_id: RunId"
               FROM run WHERE id = $1 FOR UPDATE
             "#,
             run.as_uuid(),
@@ -9644,33 +9943,8 @@ impl WriteStore for PgStore {
             return Ok(Claim::MissingTags { missing });
         }
 
-        let limit = match serde_json::from_value::<BoxSettings>(settings)
-            .ok()
-            .and_then(|settings| settings.max_concurrent_items)
-        {
-            Some(limit) => limit,
-            None => sqlx::query_scalar!(
-                "SELECT value FROM app_setting WHERE key = 'max_concurrent_items'"
-            )
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(map_sqlx)?
-            .and_then(|value| value.as_u64())
-            .and_then(|value| u32::try_from(value).ok())
-            .unwrap_or(DEFAULT_MAX_CONCURRENT_ITEMS),
-        };
-
-        let running = sqlx::query_scalar!(
-            "SELECT COUNT(*) FROM run WHERE executing_box_id = $1 AND status = 'running'",
-            box_id.as_uuid(),
-        )
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(map_sqlx)?
-        .unwrap_or(0);
-        let running = rows(running);
-        if running >= u64::from(limit) {
-            return Ok(Claim::SlotFull { running, limit });
+        if let Some(full) = slot_full(&mut tx, box_id, settings).await? {
+            return Ok(full);
         }
 
         let scope: Vec<Uuid> = claimed
@@ -9686,7 +9960,7 @@ impl WriteStore for PgStore {
             r#"
             SELECT id AS "id: RunId", graph_snapshot, repo_scope AS "repo_scope: Vec<RepoId>"
               FROM run
-             WHERE executing_box_id = $1 AND status IN ('running','awaiting_approval','stopped')
+             WHERE executing_box_id = $1 AND status IN ('running','awaiting_approval','stopped','waiting')
                AND repo_scope && $2::uuid[]
              ORDER BY queued_at, id
             "#,
@@ -9700,13 +9974,18 @@ impl WriteStore for PgStore {
             claimed.graph_snapshot.as_ref().unwrap_or(&Value::Null),
             &claimed.repo_scope,
         );
-        if let Some(verdict) = live.iter().find_map(|row| {
-            let theirs = scope_of(
-                row.graph_snapshot.as_ref().unwrap_or(&Value::Null),
-                &row.repo_scope,
-            );
-            overlaps(&mine, &theirs).map(|rule| Claim::Overlaps { with: row.id, rule })
-        }) {
+        // MOD-143 S9: a waiting parent never refuses its own child.
+        if let Some(verdict) = live
+            .iter()
+            .filter(|row| Some(row.id) != claimed.parent_run_id)
+            .find_map(|row| {
+                let theirs = scope_of(
+                    row.graph_snapshot.as_ref().unwrap_or(&Value::Null),
+                    &row.repo_scope,
+                );
+                overlaps(&mine, &theirs).map(|rule| Claim::Overlaps { with: row.id, rule })
+            })
+        {
             return Ok(verdict);
         }
 
@@ -9996,7 +10275,9 @@ impl WriteStore for PgStore {
                        repo_scope       AS "repo_scope: Vec<RepoId>",
                        lease_box_id     AS "lease_box_id: BoxId",
                        lease_expires_at,
-                       updated_at
+                       updated_at,
+                       parent_run_id    AS "parent_run_id: RunId",
+                       parent_step_id   AS "parent_step_id: StepId"
                   FROM swept
                  ORDER BY queued_at, id
                 "#,
@@ -10266,10 +10547,12 @@ impl WriteStore for PgStore {
                    repo_scope       AS "repo_scope: Vec<RepoId>",
                    lease_box_id     AS "lease_box_id: BoxId",
                    lease_expires_at,
-                   updated_at
+                   updated_at,
+                   parent_run_id    AS "parent_run_id: RunId",
+                   parent_step_id   AS "parent_step_id: StepId"
               FROM run
              WHERE workspace_id = $1
-               AND status IN ('queued', 'running', 'awaiting_approval', 'stopped')
+               AND status IN ('queued', 'running', 'awaiting_approval', 'stopped', 'waiting')
              ORDER BY queued_at, id
             "#,
             workspace.as_uuid(),
@@ -10295,12 +10578,13 @@ impl WriteStore for PgStore {
                    COUNT(r.id) FILTER (WHERE r.status = 'running')           AS "running!",
                    COUNT(r.id) FILTER (WHERE r.status = 'awaiting_approval') AS "awaiting_approval!",
                    COUNT(r.id) FILTER (WHERE r.status = 'stopped')           AS "stopped!",
+                   COUNT(r.id) FILTER (WHERE r.status = 'waiting')           AS "waiting!",
                    s.mode         AS "mode?: StopMode",
                    s.requested_by AS "requested_by?: UserId",
                    s.requested_at AS "requested_at?"
               FROM workspace w
               LEFT JOIN run r ON r.workspace_id = w.id
-                             AND r.status IN ('queued', 'running', 'awaiting_approval', 'stopped')
+                             AND r.status IN ('queued', 'running', 'awaiting_approval', 'stopped', 'waiting')
               LEFT JOIN workspace_stop s ON s.workspace_id = w.id
              GROUP BY w.id, s.workspace_id
              ORDER BY w.id
@@ -10333,6 +10617,7 @@ impl WriteStore for PgStore {
                     running: count(row.running, "running")?,
                     awaiting_approval: count(row.awaiting_approval, "awaiting_approval")?,
                     stopped: count(row.stopped, "stopped")?,
+                    waiting: count(row.waiting, "waiting")?,
                     stop,
                 })
             })
@@ -10586,9 +10871,120 @@ impl WriteStore for PgStore {
         box_id: Option<BoxId>,
         at: DateTime<Utc>,
     ) -> Result<bool> {
+        cancel_parked_run(&self.pool, run, RunStatus::Stopped, box_id, at).await
+    }
+
+    /// MOD-143 T3: the live `parent` links into `parent` (`close_out_checklist`'s join), each
+    /// child projected as [`ReadStore::items`](htui_core::store::ReadStore::items) projects it
+    /// (`lr` its latest non-cancelled graph run, `ll` that run's landing), by `item.id`. Read on
+    /// the pool.
+    ///
+    /// # Errors
+    ///
+    /// The backend's own failures only.
+    async fn item_children(&self, parent: ItemId) -> Result<Vec<htui_core::model::ItemSummary>> {
+        sqlx::query_as!(
+            htui_core::model::ItemSummary,
+            r#"
+            SELECT i.id            AS "id: ItemId",
+                   i.project_id    AS "project_id: ProjectId",
+                   i.kind_id       AS "kind_id: htui_core::model::ItemKindId",
+                   i.key           AS "key!",
+                   i.key_prefix,
+                   i.key_number,
+                   i.title,
+                   i.status        AS "status: htui_core::model::Status",
+                   i.priority,
+                   i.required_tags,
+                   i.updated_at,
+                   i.touched_paths,
+                   lr.status       AS "latest_run_status?: htui_core::model::RunStatus",
+                   ll.landing      AS "latest_run_landing?: htui_core::model::RunLanding"
+              FROM item_link l
+              JOIN item i ON i.id = l.from_item_id
+              LEFT JOIN LATERAL (
+                    SELECT r.id, r.status FROM run r
+                     WHERE r.item_id = i.id AND r.kind = 'graph' AND r.status <> 'cancelled'
+                     ORDER BY r.queued_at DESC, r.id DESC
+                     LIMIT 1
+                   ) lr ON true
+              LEFT JOIN LATERAL (
+                    SELECT CASE WHEN EXISTS (SELECT 1 FROM integration g
+                                              WHERE g.run_id = lr.id AND g.state = 'refused')
+                                THEN 'refused'
+                                WHEN EXISTS (SELECT 1 FROM integration g
+                                              WHERE g.run_id = lr.id
+                                                AND g.state NOT IN ('landed', 'pr_merged'))
+                                THEN 'pending' END AS landing
+                   ) ll ON true
+             WHERE l.to_item_id = $1 AND l.kind = 'parent' AND l.deleted_at IS NULL
+             ORDER BY i.id
+            "#,
+            parent.as_uuid(),
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_sqlx)
+    }
+
+    /// MOD-143 T3: every run whose `parent_run_id` is `parent`, whole rows as
+    /// [`ReadStore::run`](htui_core::store::ReadStore::run) reads them, in `(queued_at, id)`
+    /// order, served by `idx_run_parent_run` (`0052_subgraph_nodes.sql`). Read on the pool.
+    ///
+    /// # Errors
+    ///
+    /// The backend's own failures only.
+    async fn child_runs(&self, parent: RunId) -> Result<Vec<Run>> {
+        sqlx::query_as!(
+            Run,
+            r#"
+            SELECT id               AS "id: RunId",
+                   project_id       AS "project_id: ProjectId",
+                   item_id          AS "item_id: ItemId",
+                   workspace_id     AS "workspace_id: WorkspaceId",
+                   kind             AS "kind: RunKind",
+                   mode             AS "mode: RunMode",
+                   status           AS "status: RunStatus",
+                   target_box_id    AS "target_box_id: BoxId",
+                   target_id        AS "target_id: TargetId",
+                   target_source    AS "target_source: TargetSource",
+                   executing_box_id AS "executing_box_id: BoxId",
+                   graph_snapshot,
+                   started_by       AS "started_by: UserId",
+                   queued_at,
+                   started_at,
+                   finished_at,
+                   failure,
+                   repo_scope       AS "repo_scope: Vec<RepoId>",
+                   lease_box_id     AS "lease_box_id: BoxId",
+                   lease_expires_at,
+                   updated_at,
+                   parent_run_id    AS "parent_run_id: RunId",
+                   parent_step_id   AS "parent_step_id: StepId"
+              FROM run
+             WHERE parent_run_id = $1
+             ORDER BY queued_at, id
+            "#,
+            parent.as_uuid(),
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_sqlx)
+    }
+
+    /// MOD-143 T3: the compare-and-set `running -> waiting` in one `READ COMMITTED` transaction.
+    /// The run is locked `FOR NO KEY UPDATE` first (no step moves, so no step lock comes before
+    /// it); `request_cancel` share-locks the run, so the pending-cancel read after the lock sees a
+    /// cancel that committed while this waited (the cancel wins, as in `stop_run`). The lease is
+    /// released as [`WriteStore::release_lease`] releases it.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::NotFound`] `{ entity: "run" }`, read first.
+    async fn wait_run(&self, run: RunId, owner: Uuid) -> Result<bool> {
         let mut tx = super::relay::begin_read_committed(&self.pool).await?;
-        let seen = sqlx::query!(
-            r#"SELECT status AS "status: RunStatus", executing_box_id AS "executing_box_id: BoxId" FROM run WHERE id = $1"#,
+        let locked = sqlx::query!(
+            r#"SELECT status AS "status: RunStatus", lease_owner AS "lease_owner?" FROM run WHERE id = $1 FOR NO KEY UPDATE"#,
             run.as_uuid(),
         )
         .fetch_optional(&mut *tx)
@@ -10598,53 +10994,174 @@ impl WriteStore for PgStore {
             entity: "run",
             id: run.to_string(),
         })?;
-        if seen.status != RunStatus::Stopped || seen.executing_box_id != box_id {
+        // An early return drops `tx`, which rolls back: nothing was written.
+        if locked.status != RunStatus::Running || locked.lease_owner != Some(owner) {
             return Ok(false);
         }
-
-        let steps = sqlx::query_scalar!(
-            r#"SELECT id AS "id: StepId" FROM run_step
-                WHERE run_id = $1 AND status NOT IN ('done', 'cancelled', 'superseded')
-                ORDER BY id FOR NO KEY UPDATE"#,
-            run.as_uuid(),
-        )
-        .fetch_all(&mut *tx)
-        .await
-        .map_err(map_sqlx)?;
-
-        let locked = sqlx::query!(
-            r#"SELECT status AS "status: RunStatus", executing_box_id AS "executing_box_id: BoxId" FROM run WHERE id = $1 FOR NO KEY UPDATE"#,
+        let cancel_pending = sqlx::query_scalar!(
+            r#"SELECT EXISTS (SELECT 1 FROM run_command
+                               WHERE run_id = $1 AND kind = 'cancel' AND status = 'pending')
+                      AS "pending!""#,
             run.as_uuid(),
         )
         .fetch_one(&mut *tx)
         .await
         .map_err(map_sqlx)?;
-        if locked.status != RunStatus::Stopped || locked.executing_box_id != box_id {
+        if cancel_pending {
             return Ok(false);
         }
-
-        let steps: Vec<Uuid> = steps.into_iter().map(|id| id.as_uuid()).collect();
         sqlx::query!(
-            "UPDATE run_step SET status = 'cancelled', finished_at = COALESCE(finished_at, $2) \
-              WHERE id = ANY($1::uuid[]) AND status NOT IN ('done', 'cancelled', 'superseded')",
-            &steps,
-            at,
-        )
-        .execute(&mut *tx)
-        .await
-        .map_err(map_sqlx)?;
-        sqlx::query!(
-            "UPDATE run SET status = 'cancelled', finished_at = COALESCE(finished_at, $2) \
-              WHERE id = $1",
+            "UPDATE run SET status = 'waiting', lease_owner = NULL, lease_expires_at = clock_timestamp() WHERE id = $1",
             run.as_uuid(),
-            at,
         )
         .execute(&mut *tx)
         .await
         .map_err(map_sqlx)?;
-        super::relay::close_cancelled_run_relay(&mut tx, run).await?;
         tx.commit().await.map_err(map_sqlx)?;
         Ok(true)
+    }
+
+    /// MOD-143 T3: the box's waiting runs with no live child and no `workspace_stop` row for
+    /// their workspace (`NOT EXISTS` over a `NULL` workspace matches nothing, so a run without
+    /// one passes), in `(queued_at, id)` order. Served by `idx_run_waiting_box`
+    /// (`0052_subgraph_nodes.sql`), partial on `status = 'waiting'` and keyed on
+    /// `executing_box_id`; the child probe by `idx_run_parent_run`. Read on the pool.
+    ///
+    /// # Errors
+    ///
+    /// The backend's own failures only.
+    async fn pending_wakes(&self, box_id: BoxId) -> Result<Vec<RunId>> {
+        sqlx::query_scalar!(
+            r#"
+            SELECT r.id AS "id: RunId"
+              FROM run r
+             WHERE r.status = 'waiting' AND r.executing_box_id = $1
+               AND NOT EXISTS (SELECT 1 FROM run c
+                                WHERE c.parent_run_id = r.id
+                                  AND c.status NOT IN ('done', 'failed', 'cancelled'))
+               AND NOT EXISTS (SELECT 1 FROM workspace_stop ws
+                                WHERE ws.workspace_id = r.workspace_id)
+             ORDER BY r.queued_at, r.id
+            "#,
+            box_id.as_uuid(),
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_sqlx)
+    }
+
+    /// MOD-143 T3: the wake's admission in one `READ COMMITTED` transaction: the run `FOR NO KEY
+    /// UPDATE`, then the box `FOR UPDATE` (as `claim_run` locks it, so two wakes, or a wake and a
+    /// claim, of one box count its slots one after the other), then the claimability reads (the
+    /// live-child probe and the pending cancel), then the stop row `FOR SHARE` (as `resume_run`),
+    /// then `claim_run`'s slot rule. Only `Admitted` writes: `waiting -> running` with the lease
+    /// as `take_lease` writes it.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Constraint`] for a TTL out of range, before anything is read;
+    /// [`StoreError::NotFound`] for an unknown run (`"run"`), then box (`"box"`).
+    async fn wake_run(
+        &self,
+        run: RunId,
+        box_id: BoxId,
+        owner: Uuid,
+        ttl: TimeDelta,
+    ) -> Result<Claim> {
+        let ttl = lease_ttl_micros(ttl)?;
+        let mut tx = super::relay::begin_read_committed(&self.pool).await?;
+        let locked = sqlx::query!(
+            r#"SELECT status           AS "status: RunStatus",
+                      executing_box_id AS "executing_box_id: BoxId",
+                      workspace_id     AS "workspace_id: WorkspaceId"
+                 FROM run WHERE id = $1 FOR NO KEY UPDATE"#,
+            run.as_uuid(),
+        )
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_sqlx)?
+        .ok_or_else(|| StoreError::NotFound {
+            entity: "run",
+            id: run.to_string(),
+        })?;
+        let settings = sqlx::query_scalar!(
+            "SELECT settings FROM box WHERE id = $1 FOR UPDATE",
+            box_id.as_uuid(),
+        )
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_sqlx)?
+        .ok_or_else(|| StoreError::NotFound {
+            entity: "box",
+            id: box_id.to_string(),
+        })?;
+        // An early return drops `tx`, which rolls back: nothing was written.
+        if locked.status != RunStatus::Waiting || locked.executing_box_id != Some(box_id) {
+            return Ok(Claim::NotClaimable);
+        }
+        let blocked = sqlx::query!(
+            r#"SELECT EXISTS (SELECT 1 FROM run
+                               WHERE parent_run_id = $1
+                                 AND status NOT IN ('done', 'failed', 'cancelled'))
+                      AS "child_live!",
+                      EXISTS (SELECT 1 FROM run_command
+                               WHERE run_id = $1 AND kind = 'cancel' AND status = 'pending')
+                      AS "cancel_pending!""#,
+            run.as_uuid(),
+        )
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(map_sqlx)?;
+        if blocked.child_live || blocked.cancel_pending {
+            return Ok(Claim::NotClaimable);
+        }
+        if let Some(workspace) = locked.workspace_id {
+            let stopped = sqlx::query_scalar!(
+                r#"SELECT 1 AS "one!" FROM workspace_stop WHERE workspace_id = $1 FOR SHARE"#,
+                workspace.as_uuid(),
+            )
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(map_sqlx)?
+            .is_some();
+            if stopped {
+                return Ok(Claim::WorkspaceStopped { workspace });
+            }
+        }
+        if let Some(full) = slot_full(&mut tx, box_id, settings).await? {
+            return Ok(full);
+        }
+        sqlx::query!(
+            "UPDATE run \
+                SET status           = 'running', \
+                    lease_owner      = $2, \
+                    lease_box_id     = $3, \
+                    lease_expires_at = clock_timestamp() + $4::bigint * interval '1 microsecond' \
+              WHERE id = $1",
+            run.as_uuid(),
+            owner,
+            box_id.as_uuid(),
+            ttl,
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx)?;
+        tx.commit().await.map_err(map_sqlx)?;
+        Ok(Claim::Admitted)
+    }
+
+    /// MOD-143 T3: [`WriteStore::cancel_stopped_run`]'s body over `waiting` (`cancel_parked_run`).
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::NotFound`] `{ entity: "run" }`, read first.
+    async fn cancel_waiting_run(
+        &self,
+        run: RunId,
+        box_id: Option<BoxId>,
+        at: DateTime<Utc>,
+    ) -> Result<bool> {
+        cancel_parked_run(&self.pool, run, RunStatus::Waiting, box_id, at).await
     }
 
     /// MOD-125 M2 D1: starts from `workspace_stop` (one row per stopped workspace) and joins
@@ -12123,14 +12640,14 @@ impl WriteStore for PgStore {
         Ok(ParkOutcome::Parked)
     }
 
-    /// §4.3's failure row: `queued | running | awaiting_approval | stopped -> failed`, with the reason and
-    /// the caller's instant.
+    /// §4.3's failure row: `queued | running | awaiting_approval | stopped | waiting -> failed`,
+    /// with the reason and the caller's instant.
     ///
     /// `finished_at` is `COALESCE`d rather than assigned, so a run that already stamped a finish
     /// (a `cancelled` racing a `failed` is not possible under the law, but a re-`finish` is) keeps
     /// the first instant. `failure` is assigned: the newest reason is the one the pane shows.
     ///
-    /// The four statuses in the `WHERE` are exactly [`RunStatus::can_move_to`]'s `-> Failed`
+    /// The five statuses in the `WHERE` are exactly [`RunStatus::can_move_to`]'s `-> Failed`
     /// column, so the compare-and-set *is* the law, and like
     /// [`supersede_step`](WriteStore::supersede_step) the follow-up read fetches the **status**
     /// rather than a bare `SELECT 1`: it is what [`illegal_move`] names in the sentence.
@@ -12143,7 +12660,7 @@ impl WriteStore for PgStore {
         let moved = sqlx::query!(
             "UPDATE run SET status = 'failed', failure = $2, \
                             finished_at = COALESCE(finished_at, $3) \
-              WHERE id = $1 AND status IN ('queued','running','awaiting_approval','stopped')",
+              WHERE id = $1 AND status IN ('queued','running','awaiting_approval','stopped','waiting')",
             run.as_uuid(),
             failure,
             at,
@@ -15442,6 +15959,39 @@ impl PgStore {
                 &held.project,
             )));
         }
+        // MOD-143 S6: nor does `step_graph_phase.subgraph_graph_id` (NO ACTION). A holder graph
+        // that goes with the workspace (its own, or its scope row's) does not hold; `MemStore`'s
+        // sentence and order.
+        let held = sqlx::query!(
+            r#"
+            SELECT h.graph AS "graph!", h.holder AS "holder!", h.owner AS "owner!"
+              FROM (SELECT g.name AS graph, hg.name AS holder,
+                           CASE WHEN hp.id IS NOT NULL THEN 'project `' || hp.slug || '`'
+                                WHEN hw.id IS NOT NULL THEN 'workspace `' || hw.slug || '`'
+                                ELSE 'library' END AS owner
+                      FROM step_graph_phase p
+                      JOIN step_graph g ON g.id = p.subgraph_graph_id
+                      JOIN step_graph hg ON hg.id = p.graph_id
+                      LEFT JOIN project hp ON hp.id = hg.project_id
+                      LEFT JOIN workspace hw ON hw.id = hg.workspace_id
+                     WHERE g.workspace_id = $1
+                       AND hg.workspace_id IS DISTINCT FROM $1
+                       AND hp.owner_workspace_id IS DISTINCT FROM $1) h
+             ORDER BY h.graph COLLATE "C", h.holder COLLATE "C", h.owner COLLATE "C"
+             LIMIT 1
+            "#,
+            id.as_uuid(),
+        )
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_sqlx)?;
+        if let Some(held) = held {
+            return Err(StoreError::Constraint(workspace_graph_is_held_by_graph(
+                &held.graph,
+                &held.holder,
+                &held.owner,
+            )));
+        }
         // MOD-147 A1: a live run of the scope row refuses; everything else the scope row owns
         // cascades with the workspace (`fk_project_owner_workspace`), counted in `reach`. The
         // `status IN (...)` is the live set (`RunStatus::is_active`, read.rs `LIVE_RUN_STATUSES`,
@@ -15451,7 +16001,7 @@ impl PgStore {
             SELECT count(*) AS "live!"
               FROM run r JOIN project p ON p.id = r.project_id
              WHERE p.owner_workspace_id = $1
-               AND r.status IN ('queued', 'running', 'awaiting_approval', 'stopped')
+               AND r.status IN ('queued', 'running', 'awaiting_approval', 'stopped', 'waiting')
             "#,
             id.as_uuid(),
         )
@@ -15521,6 +16071,27 @@ impl PgStore {
             Err(err) if is_serialization_failure(&err) => return Ok(None),
             Err(err) => return Err(map_sqlx(err)),
         }
+        // MOD-143 S6: a subgraph node of a graph that goes with the workspace (its own, or its
+        // scope row's) lets go of its graph first: in one cascade, `fk_step_graph_phase_subgraph`'s
+        // NO ACTION check can fire on a graph before the cascade has reached the node naming it.
+        match sqlx::query!(
+            r#"
+            UPDATE step_graph_phase SET subgraph_graph_id = NULL, subgraph_source = NULL
+             WHERE subgraph_graph_id IS NOT NULL
+               AND graph_id IN (SELECT g.id FROM step_graph g
+                                 WHERE g.workspace_id = $1
+                                    OR g.project_id IN (SELECT p.id FROM project p
+                                                         WHERE p.owner_workspace_id = $1))
+            "#,
+            id.as_uuid(),
+        )
+        .execute(&mut *tx)
+        .await
+        {
+            Ok(_) => {}
+            Err(err) if is_serialization_failure(&err) => return Ok(None),
+            Err(err) => return Err(map_sqlx(err)),
+        }
         if let Some(scope) = scope_row_id(&mut *tx, id).await? {
             release_repo_references(&mut tx, scope).await?;
             // MOD-147 D7: the scope row goes first. Its kinds and items may hold the workspace's
@@ -15581,6 +16152,24 @@ impl PgStore {
             });
         };
         release_repo_references(&mut tx, id).await?;
+        // MOD-143 S6: a subgraph node of the project's graphs lets go of its graph first, so the
+        // cascade that takes both graphs never meets `fk_step_graph_phase_subgraph`'s NO ACTION
+        // check before it reaches the node.
+        match sqlx::query!(
+            r#"
+            UPDATE step_graph_phase SET subgraph_graph_id = NULL, subgraph_source = NULL
+             WHERE subgraph_graph_id IS NOT NULL
+               AND graph_id IN (SELECT g.id FROM step_graph g WHERE g.project_id = $1)
+            "#,
+            id.as_uuid(),
+        )
+        .execute(&mut *tx)
+        .await
+        {
+            Ok(_) => {}
+            Err(err) if is_serialization_failure(&err) => return Ok(None),
+            Err(err) => return Err(map_sqlx(err)),
+        }
         // MOD-122 M3 review R1 L1: the event sources first, so the delete waits for a transition
         // rather than holding the project its deferred trigger needs at commit.
         match lock_activity_sources(&mut tx, &[id.as_uuid()], None).await {
@@ -15728,7 +16317,7 @@ impl PgStore {
             SELECT id     AS "id: RunId",
                    status AS "status: RunStatus"
               FROM run
-             WHERE item_id = $1 AND status IN ('queued','running','awaiting_approval','stopped')
+             WHERE item_id = $1 AND status IN ('queued','running','awaiting_approval','stopped','waiting')
              ORDER BY queued_at, id
              LIMIT 1
             "#,
@@ -16358,7 +16947,7 @@ impl PgStore {
                AND NOT EXISTS (
                        SELECT 1 FROM run r
                         WHERE r.batch_id = b.id
-                          AND r.status IN ('queued', 'running', 'awaiting_approval', 'stopped'))
+                          AND r.status IN ('queued', 'running', 'awaiting_approval', 'stopped', 'waiting'))
                AND NOT EXISTS (
                        SELECT 1 FROM queue_entry e
                         WHERE e.box_id = b.box_id

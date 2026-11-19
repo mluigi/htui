@@ -193,6 +193,8 @@ async fn park_ana_2(store: &MemStore) -> (RunId, StepId) {
             queued_at: at,
             batch_id: None,
             target: None,
+            parent_run_id: None,
+            parent_step_id: None,
         })
         .await
         .expect("create_run")

@@ -285,6 +285,9 @@ struct Shared<P: ReplySink> {
     /// MOD-125 M3 D8: the runs a resume task of this process walks, so a later poll that still
     /// lists one (its `stopped -> running` CAS not yet taken) spawns no second task of it.
     resuming: StdMutex<HashSet<RunId>>,
+    /// MOD-143 S13: the runs a wake task of this process walks, [`Self::resuming`]'s twin for a
+    /// `waiting` run whose `waiting -> running` CAS is not yet taken.
+    waking: StdMutex<HashSet<RunId>>,
     /// MOD-24 D3 (B5): the live chats the last command poll was handed; the sweep's own cancels
     /// honour them as the poll does (D212). Always empty for the worker.
     last_live: StdMutex<LiveChats>,
@@ -773,6 +776,38 @@ impl<P: ReplySink> Shared<P> {
             shared: Arc::clone(self),
             run,
         })
+    }
+}
+
+impl<P: ReplySink> Shared<P> {
+    /// MOD-143 S13: `run` claimed for one wake task until the guard drops; `None` while a wake
+    /// task of this process has it ([`Self::resume_turn`]'s shape).
+    fn wake_turn(self: &Arc<Self>, run: RunId) -> Option<WakeInFlight<P>> {
+        let inserted = self
+            .waking
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(run);
+        inserted.then(|| WakeInFlight {
+            shared: Arc::clone(self),
+            run,
+        })
+    }
+}
+
+/// MOD-143 S13: removes `run` from [`Shared::waking`] however its wake task ends.
+struct WakeInFlight<P: ReplySink> {
+    shared: Arc<Shared<P>>,
+    run: RunId,
+}
+
+impl<P: ReplySink> Drop for WakeInFlight<P> {
+    fn drop(&mut self) {
+        self.shared
+            .waking
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.run);
     }
 }
 
@@ -1493,6 +1528,7 @@ impl<H: htui_core::store::WorkerHost, P: ReplySink> RunRuntime<H, P> {
                 applying: StdMutex::default(),
                 stopping: StdMutex::default(),
                 resuming: StdMutex::default(),
+                waking: StdMutex::default(),
                 last_live: StdMutex::default(),
                 applied: Notify::new(),
                 cancel_grace: CANCEL_GRACE,
@@ -2214,6 +2250,8 @@ fn spawn_sweep<H: htui_core::store::WorkerHost, P: ReplySink>(
 /// runs, a sweep is asked for now rather than at the next tick (the lease period, 120 s, on a
 /// TUI box). Only a task whose run is read to be at rest (not `queued`, not `running`) asks, so
 /// a refused claim, which leaves its run `queued`, never loops; nothing without the claim scan.
+/// MOD-143 S13: a run that rested `waiting` asks whatever the batch, so its queued child runs are
+/// claimed now.
 async fn wake_on_rest<H: htui_core::store::WorkerHost, P: ReplySink>(ctx: &TaskCtx<H, P>) {
     if !ctx.shared.claim_scan {
         return;
@@ -2230,6 +2268,15 @@ async fn wake_on_rest<H: htui_core::store::WorkerHost, P: ReplySink>(ctx: &TaskC
             | None,
         )
         | Err(_) => return,
+        // MOD-143 S13: a parent that rested `waiting` just queued its child runs; the sweep
+        // claims them now, batch or not, rather than at the next tick.
+        Ok(Some(Run {
+            status: RunStatus::Waiting,
+            ..
+        })) => {
+            spawn_sweep(&ctx.shared, &ctx.host, &ctx.sink);
+            return;
+        }
         Ok(Some(_)) => {}
     }
     let Ok(box_id) = registered_box(&ctx.host).await else {
@@ -3428,7 +3475,9 @@ async fn on_run<H: htui_core::store::WorkerHost, P: ReplySink>(
 /// with a cancel that read it `queued` — a live lease elsewhere on this box, or a run executing
 /// (or parked) rather than queued or terminal. MOD-125 M3 D6: a `stopped` run counts too, since
 /// the engine answers `stopped` only for a run stopped on another box, whose cancel is that box's
-/// to apply through the durable row.
+/// to apply through the durable row. MOD-143 S13: a `waiting` run counts for the same reason (the
+/// engine answers `waiting` only for a run waiting on another box), and so does the `LeaseHeld` or
+/// `running` a wake that won the race leaves.
 fn lost_to_a_claim(err: &EngineError) -> bool {
     match err {
         EngineError::LeaseHeld { .. } => true,
@@ -3662,10 +3711,11 @@ async fn cancel_run<H: htui_core::store::WorkerHost, P: ReplySink>(
     // queued or terminal again keeps today's rowless refusal. MOD-125 M3 D6: a `stopped` run takes
     // the rowless path too, so one stopped on no box or on this one is cancelled at once; one
     // stopped on another box is the engine's "on another box" answer, a lost race here, so the
-    // durable row is written and left to that box (step 4).
+    // durable row is written and left to that box (step 4). MOD-143 S13: a `waiting` run likewise.
     let row = if existing.is_none()
         && (row.status == RunStatus::Queued
             || row.status == RunStatus::Stopped
+            || row.status == RunStatus::Waiting
             || row.status.is_terminal())
     {
         let queued = Box::pin(on_run_unless_claimed(
@@ -3780,7 +3830,8 @@ async fn cancel_run<H: htui_core::store::WorkerHost, P: ReplySink>(
 /// (B-5), runs as an internal cancel on a supervised task of its own; every pending workspace
 /// stop (`pending_stops(owner)`, MOD-125 M2 D4) runs as [`stop_walk`] on a task of its own; and,
 /// when this process's role executes on the box, every stopped run the box owes a resume
-/// (`pending_resumes(box)`, MOD-125 M3 D8) runs as [`resume_walk`] on a task of its own.
+/// (`pending_resumes(box)`, MOD-125 M3 D8) runs as [`resume_walk`] on a task of its own, and every
+/// waiting run whose children have finished (`pending_wakes(box)`, MOD-143 S13) as [`wake_walk`].
 async fn poll_once<H: htui_core::store::WorkerHost, P: ReplySink>(
     ctx: TaskCtx<H, P>,
     live: LiveChats,
@@ -3885,6 +3936,29 @@ async fn poll_once<H: htui_core::store::WorkerHost, P: ReplySink>(
         let task = ctx.unaddressed("resume_run");
         spawn_supervised(task.clone(), async move {
             resume_walk(task, run, in_flight).await;
+        });
+    }
+    // MOD-143 S13: the wakes, after the resumes and by the same role: every waiting run of this
+    // box whose children are all finished. A run with a pending cancel is left to it, and one
+    // walking in this process, or whose wake task is in flight, is not woken twice. A failed read
+    // is warned, and the collects below still run.
+    let wakes = match htui_core::store::WorkerStore::pending_wakes(&writer, box_id).await {
+        Ok(wakes) => wakes,
+        Err(err) => {
+            tracing::warn!(%err, "reading the pending wakes failed");
+            Vec::new()
+        }
+    };
+    for run in wakes {
+        if cancelling.contains(&run) || ctx.shared.walks.is_live(run) {
+            continue;
+        }
+        let Some(in_flight) = ctx.shared.wake_turn(run) else {
+            continue;
+        };
+        let task = ctx.unaddressed("wake_run");
+        spawn_supervised(task.clone(), async move {
+            wake_walk(task, run, in_flight).await;
         });
     }
     // MOD-132 M2 P10: the collects a person asked of the runs this box drives, by the same role.
@@ -4016,6 +4090,39 @@ async fn resume_walk<H: htui_core::store::WorkerHost, P: ReplySink>(
     let driver = |candidate: &SnapshotCandidate, _key: &SessionKey<'_>| kit.driver(candidate);
     let engine = kit.engine(&driver);
     match walked(&walk, engine.resume_stopped(run)).await {
+        // MOD-42 B-3: a walk that stopped on its control was preempted, gracefully.
+        None | Some(Err(EngineError::Cancelled { .. })) => {
+            engine.abandoned(run).await;
+            ctx.refuse(PREEMPTED.to_owned());
+        }
+        Some(Ok(None)) => {}
+        Some(Ok(Some(rest))) => ctx.publish(Some(run), FrameKind::Rested(rest)),
+        Some(Err(err)) => ctx.refuse(err.to_string()),
+    }
+    drop(guard);
+}
+
+/// MOD-143 S13: one waiting run's wake, [`resume_walk`]'s shape over `Engine::wake_waiting`: its
+/// `waiting -> running` CAS takes the lease, and the run walks to rest. A refused CAS (a child
+/// still live, a cancel pending, the workspace stopped, the box full, or another wake won) writes
+/// nothing and publishes nothing.
+async fn wake_walk<H: htui_core::store::WorkerHost, P: ReplySink>(
+    ctx: TaskCtx<H, P>,
+    run: RunId,
+    _in_flight: WakeInFlight<P>,
+) {
+    ctx.tag(run).await;
+    let walk = ctx.shared.walks.child(run);
+    let Some(guard) = ctx.shared.lock_unless_cancelled(run, &walk).await else {
+        return;
+    };
+    let kit = match Kit::read(&ctx.shared, &ctx.host, false).await {
+        Ok(kit) => kit,
+        Err(message) => return ctx.refuse(message),
+    };
+    let driver = |candidate: &SnapshotCandidate, _key: &SessionKey<'_>| kit.driver(candidate);
+    let engine = kit.engine(&driver);
+    match walked(&walk, Box::pin(engine.wake_waiting(run))).await {
         // MOD-42 B-3: a walk that stopped on its control was preempted, gracefully.
         None | Some(Err(EngineError::Cancelled { .. })) => {
             engine.abandoned(run).await;
@@ -5176,6 +5283,13 @@ mod queue_store_errors {
         async fn resolve_graph(&self, item: ItemId) -> Result<Option<ResolvedGraph>> {
             WorkerHost::resolve_graph(&self.inner, item).await
         }
+
+        async fn resolve_graph_by_id(
+            &self,
+            graph: htui_core::model::StepGraphId,
+        ) -> Result<Option<ResolvedGraph>> {
+            WorkerHost::resolve_graph_by_id(&self.inner, graph).await
+        }
         async fn phase_agents(&self, phase: PhaseId) -> Result<Vec<PhaseAgent>> {
             WorkerHost::phase_agents(&self.inner, phase).await
         }
@@ -5847,6 +5961,8 @@ mod role_gate {
                 queued_at,
                 batch_id: None,
                 target: None,
+                parent_run_id: None,
+                parent_step_id: None,
             })
             .await
             .expect("the run lands");

@@ -1163,8 +1163,9 @@ fn unselected(
 
 /// §6.2's "Enabled when" for `cancel run` (plan D45): the run has not finished.
 ///
-/// The four live statuses: `queued`, `running`, `awaiting_approval` and `stopped`.
-/// `RunStatus::can_move_to` admits `cancelled` from all four of [`RunStatus::is_active`]'s
+/// The five live statuses: `queued`, `running`, `awaiting_approval`, `stopped` and `waiting`
+/// (MOD-143 S1). `RunStatus::can_move_to` admits `cancelled` from all five of
+/// [`RunStatus::is_active`]'s
 /// statuses (`crates/htui-core/src/model/run.rs`), so the guard is stated against the table
 /// rather than against a list. A `stopped` run's cancel is the way out of every stopped run
 /// (MOD-125 M3 D6): the engine applies it on its executing box or on none
@@ -1190,7 +1191,7 @@ pub fn cancel_enabled(run: &Run) -> Result<(), EngineError> {
     Err(EngineError::RunStatus {
         run: run.id,
         status: run.status,
-        expected: "queued | running | awaiting_approval | stopped",
+        expected: "queued | running | awaiting_approval | stopped | waiting",
     })
 }
 
@@ -2238,12 +2239,14 @@ mod tests {
             .find(|row| row.id == ids::RUN_1)
             .expect("the fixture holds RUN_1");
 
-        // MOD-125 M3 D6: `stopped` too, the way out of every stopped run.
+        // MOD-125 M3 D6: `stopped` too, the way out of every stopped run; MOD-143 S12: and
+        // `waiting`, the way out of a run parked at a subgraph node.
         for status in [
             RunStatus::Queued,
             RunStatus::Running,
             RunStatus::AwaitingApproval,
             RunStatus::Stopped,
+            RunStatus::Waiting,
         ] {
             run.status = status;
             assert!(
@@ -2265,7 +2268,7 @@ mod tests {
                     &refused,
                     EngineError::RunStatus {
                         status: got,
-                        expected: "queued | running | awaiting_approval | stopped",
+                        expected: "queued | running | awaiting_approval | stopped | waiting",
                         ..
                     } if *got == status
                 ),
@@ -3207,6 +3210,8 @@ mod tests {
                 finished_at: None,
                 failure: None,
                 steps: Vec::new(),
+                parent_run_id: None,
+                parent_step_id: None,
             }
         };
         assert!(start_enabled(&item, &[summary(RunStatus::Done)]).is_ok());

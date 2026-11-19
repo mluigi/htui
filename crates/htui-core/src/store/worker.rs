@@ -12,12 +12,13 @@
 //! [`WriteStore`] method of the same name by path (UFCS): this module defines the new traits, so
 //! both families are in scope here and a method-call body would be ambiguous.
 //!
-//! `WorkerStore` is 105 methods, in the sections its declaration marks: 19 [`ReadStore`] reads
+//! `WorkerStore` is 111 methods, in the sections its declaration marks: 19 [`ReadStore`] reads
 //! (MOD-163 D12 adds `memory_entries`, MOD-139 M1 `run_plans`, MOD-150 M2 `links`, MOD-166 M1
-//! `item_requirements`, MOD-166 M2 `requirement_revisions`, MOD-135 M2 `close_out_checklist`); 8 [`WriteStore`] reads (MOD-166 M1 adds `requirement_versions`); 46
-//! run, step and lease methods, four of them reads (`pending_resumes`, `pending_collects`,
+//! `item_requirements`, MOD-166 M2 `requirement_revisions`, MOD-135 M2 `close_out_checklist`); 8 [`WriteStore`] reads (MOD-166 M1 adds `requirement_versions`); 52
+//! run, step and lease methods, seven of them reads (`pending_resumes`, `pending_collects`,
 //! `integrations`, `run_collects`; MOD-139 M1 adds `insert_run_plan`, MOD-139 M2 `admit_plan`
-//! and `abandon_plans`); `write_document`; MOD-42's 4 command methods (`pending_stops` among
+//! and `abandon_plans`; MOD-143 T3 the reads `item_children`, `child_runs` and `pending_wakes`
+//! and the writes `wait_run`, `wake_run` and `cancel_waiting_run`); `write_document`; MOD-42's 4 command methods (`pending_stops` among
 //! them); MOD-11's 11 agent writes and lookups (`item_by_key`, `lease_holds`; MOD-164 adds
 //! `write_run_memory`, MOD-166 M1 `flag_memory_suspect` and `auto_retire_memory`, MOD-166 M2
 //! `revalidate_memory_entry`); 10 beside
@@ -329,8 +330,9 @@ pub trait WorkerStore: RecorderStore + RelayStore + DraftStore {
         ids: &[RequirementId],
     ) -> impl Future<Output = Result<BTreeMap<RequirementId, i32>>> + Send;
 
-    // -- 47 run, step and lease methods: 42 writes and 5 reads (`pending_resumes`,
-    // `pending_collects`, `integrations`, `run_collects`, `box_target`)
+    // -- 53 run, step and lease methods: 45 writes and 8 reads (`pending_resumes`,
+    // `pending_collects`, `integrations`, `run_collects`, `box_target`, and MOD-143 T3's
+    // `item_children`, `child_runs`, `pending_wakes`)
     /// [`WriteStore::transition`].
     fn transition(
         &self,
@@ -405,6 +407,32 @@ pub trait WorkerStore: RecorderStore + RelayStore + DraftStore {
     ) -> impl Future<Output = Result<bool>> + Send;
     /// [`WriteStore::cancel_stopped_run`].
     fn cancel_stopped_run(
+        &self,
+        run: RunId,
+        box_id: Option<BoxId>,
+        at: DateTime<Utc>,
+    ) -> impl Future<Output = Result<bool>> + Send;
+    /// [`WriteStore::item_children`] (MOD-143 T3): a subgraph node's eligibility read (S11).
+    fn item_children(
+        &self,
+        parent: ItemId,
+    ) -> impl Future<Output = Result<Vec<ItemSummary>>> + Send;
+    /// [`WriteStore::child_runs`] (MOD-143 T3): a subgraph node's children and the cascade (S12).
+    fn child_runs(&self, parent: RunId) -> impl Future<Output = Result<Vec<Run>>> + Send;
+    /// [`WriteStore::wait_run`] (MOD-143 T3): parks a run at its subgraph node (S12).
+    fn wait_run(&self, run: RunId, owner: Uuid) -> impl Future<Output = Result<bool>> + Send;
+    /// [`WriteStore::pending_wakes`] (MOD-143 T3): the poll's wake arm (S13).
+    fn pending_wakes(&self, box_id: BoxId) -> impl Future<Output = Result<Vec<RunId>>> + Send;
+    /// [`WriteStore::wake_run`] (MOD-143 T3): the wake's admission (S12).
+    fn wake_run(
+        &self,
+        run: RunId,
+        box_id: BoxId,
+        owner: Uuid,
+        ttl: TimeDelta,
+    ) -> impl Future<Output = Result<Claim>> + Send;
+    /// [`WriteStore::cancel_waiting_run`] (MOD-143 T3): a waiting run's lease-less cancel (S12).
+    fn cancel_waiting_run(
         &self,
         run: RunId,
         box_id: Option<BoxId>,
@@ -888,6 +916,11 @@ pub trait WorkerHost: Clone + Send + Sync + 'static {
         &self,
         item: ItemId,
     ) -> impl Future<Output = Result<Option<ResolvedGraph>>> + Send;
+    /// `Backend::resolve_graph_by_id` (MOD-143 S8).
+    fn resolve_graph_by_id(
+        &self,
+        graph: StepGraphId,
+    ) -> impl Future<Output = Result<Option<ResolvedGraph>>> + Send;
     /// `Backend::phase_agents`.
     fn phase_agents(&self, phase: PhaseId) -> impl Future<Output = Result<Vec<PhaseAgent>>> + Send;
     /// `Backend::prompt_template`.
@@ -1262,6 +1295,35 @@ impl WorkerStore for MemStore {
         at: DateTime<Utc>,
     ) -> Result<bool> {
         WriteStore::cancel_stopped_run(self, run, box_id, at).await
+    }
+    async fn item_children(&self, parent: ItemId) -> Result<Vec<ItemSummary>> {
+        WriteStore::item_children(self, parent).await
+    }
+    async fn child_runs(&self, parent: RunId) -> Result<Vec<Run>> {
+        WriteStore::child_runs(self, parent).await
+    }
+    async fn wait_run(&self, run: RunId, owner: Uuid) -> Result<bool> {
+        WriteStore::wait_run(self, run, owner).await
+    }
+    async fn pending_wakes(&self, box_id: BoxId) -> Result<Vec<RunId>> {
+        WriteStore::pending_wakes(self, box_id).await
+    }
+    async fn wake_run(
+        &self,
+        run: RunId,
+        box_id: BoxId,
+        owner: Uuid,
+        ttl: TimeDelta,
+    ) -> Result<Claim> {
+        WriteStore::wake_run(self, run, box_id, owner, ttl).await
+    }
+    async fn cancel_waiting_run(
+        &self,
+        run: RunId,
+        box_id: Option<BoxId>,
+        at: DateTime<Utc>,
+    ) -> Result<bool> {
+        WriteStore::cancel_waiting_run(self, run, box_id, at).await
     }
     async fn record_opening(&self, step: StepId, opening: StepOpening) -> Result<()> {
         WriteStore::record_opening(self, step, opening).await

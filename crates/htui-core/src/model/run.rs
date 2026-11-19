@@ -15,6 +15,7 @@ use crate::model::ids::{
 use crate::model::integration::IntegrateMode;
 use crate::model::kind::{
     CommandQueue, EdgeKind, EdgePredicate, Gate, GraphScope, Isolation, PlanScope, Split,
+    SubgraphSource,
 };
 use crate::model::mcp::{EnvValue, McpServer, McpTransport};
 use crate::model::skill::BindingLevel;
@@ -53,6 +54,10 @@ str_enum!(
         /// slot, still refuses an overlapping scope (it keeps its trees and branch), has no
         /// `finished_at`, and its item reads `stopped` (MOD-144).
         Stopped => "stopped",
+        /// Parked at a subgraph node while its child runs work (MOD-143 S1): live, holds no slot,
+        /// still refuses an overlapping scope except its own children's (S9), has no
+        /// `finished_at`, and its item reads `running` (S2).
+        Waiting => "waiting",
         /// Finished successfully.
         Done => "done",
         /// Finished unsuccessfully.
@@ -63,14 +68,14 @@ str_enum!(
 );
 
 impl RunStatus {
-    /// Whether the run is **live** (MOD-125 D2): `queued | running | awaiting_approval |
-    /// stopped`. Every live run may still move; the complement is [`RunStatus::is_terminal`]. Not
-    /// the top bar's count, which is [`RunStatus::on_top_bar`].
+    /// Whether the run is **live** (MOD-125 D2, MOD-143 S1): `queued | running |
+    /// awaiting_approval | stopped | waiting`. Every live run may still move; the complement is
+    /// [`RunStatus::is_terminal`]. Not the top bar's count, which is [`RunStatus::on_top_bar`].
     #[must_use]
     pub const fn is_active(self) -> bool {
         matches!(
             self,
-            Self::Queued | Self::Running | Self::AwaitingApproval | Self::Stopped
+            Self::Queued | Self::Running | Self::AwaitingApproval | Self::Stopped | Self::Waiting
         )
     }
 
@@ -94,9 +99,11 @@ impl RunStatus {
                     | Self::Failed
                     | Self::Cancelled
                     | Self::Stopped
+                    | Self::Waiting
             ),
             Self::AwaitingApproval => matches!(to, Self::Running | Self::Failed | Self::Cancelled),
             Self::Stopped => matches!(to, Self::Running | Self::Cancelled | Self::Failed),
+            Self::Waiting => matches!(to, Self::Running | Self::Failed | Self::Cancelled),
             Self::Done | Self::Failed | Self::Cancelled => false,
         }
     }
@@ -339,6 +346,14 @@ pub struct Run {
     pub lease_expires_at: Option<DateTime<Utc>>,
     /// `run.updated_at`.
     pub updated_at: DateTime<Utc>,
+    /// `run.parent_run_id` (MOD-143 S4): the run whose subgraph step this child run runs under;
+    /// `None` on every run that is not a child. Set with [`Run::parent_step_id`].
+    #[serde(default)]
+    pub parent_run_id: Option<RunId>,
+    /// `run.parent_step_id` (MOD-143 S4): the subgraph step of [`Run::parent_run_id`] this child
+    /// run runs under; `None` with it.
+    #[serde(default)]
+    pub parent_step_id: Option<StepId>,
 }
 
 impl Run {
@@ -585,6 +600,14 @@ pub struct NewRun {
     /// names no row or is retired.
     #[serde(default)]
     pub target: Option<ResolvedTarget>,
+    /// `run.parent_run_id` (MOD-143 S4, S5): the parent of a child run; set with
+    /// [`NewRun::parent_step_id`], else the store refuses the half pair.
+    #[serde(default)]
+    pub parent_run_id: Option<RunId>,
+    /// `run.parent_step_id` (MOD-143 S4, S5): the parent run's `subgraph` step this child run
+    /// runs under; at most one child run per `(step, item)`.
+    #[serde(default)]
+    pub parent_step_id: Option<StepId>,
 }
 
 /// Arguments of [`crate::store::WriteStore::create_step`]: a `run_step` inserted at `pending`
@@ -1079,6 +1102,48 @@ impl GraphSnapshot {
         highest(&|_| true)
     }
 
+    /// MOD-143 S7: this snapshot as its parent's digest reads it, when it is the child graph of a
+    /// subgraph node. Keeps `v`, `topology`, `mode`, `phases` (their toolbox picks stripped, as
+    /// `graph::topology` strips them), `edges`, and `graph` with only its `id`, `name` and
+    /// `is_override`; empties every other envelope field and writes
+    /// [`SnapshotSettings::digest_blank`], so the child's envelope stays outside its parent's
+    /// digest as it is outside its own.
+    #[must_use]
+    pub fn digest_view(&self) -> Self {
+        Self {
+            v: self.v,
+            graph: SnapshotGraph {
+                id: self.graph.id,
+                name: self.graph.name.clone(),
+                is_override: self.graph.is_override,
+                scope: None,
+                revision: None,
+            },
+            source: None,
+            topology: self.topology.clone(),
+            mode: self.mode,
+            phases: self
+                .phases
+                .iter()
+                .cloned()
+                .map(|mut phase| {
+                    phase.mcp.clear();
+                    phase.commands.clear();
+                    phase.env.clear();
+                    phase
+                })
+                .collect(),
+            edges: self.edges.clone(),
+            settings: SnapshotSettings::digest_blank(),
+            scope: None,
+            personas: Vec::new(),
+            memory: None,
+            capture: None,
+            integrate: BTreeMap::new(),
+            toolbox: None,
+        }
+    }
+
     /// MOD-26 D12, I-4: the frozen persona `phase` names. `Ok(None)` for a persona-less phase;
     /// `Err` is [`PersonaNotInSnapshot`](crate::model::persona::PersonaNotInSnapshot) when the
     /// snapshot does not carry the name.
@@ -1225,6 +1290,11 @@ pub struct SnapshotPhase {
     /// MOD-138 D11: `Some` exactly on a node whose stored `split` is `divide`; absent otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub divide: Option<SnapshotDivide>,
+    /// MOD-143 S7: the child graph a subgraph node runs, frozen at `StartRun`; `Some` exactly on
+    /// a `role: subgraph` node of a resolved snapshot, absent otherwise, so every other node keeps
+    /// its bytes. Hashed by `topology` through [`GraphSnapshot::digest_view`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subgraph: Option<SnapshotSubgraph>,
     /// MOD-127 M2 D6: the MCP servers this node resolved at `StartRun`, indexing
     /// [`GraphSnapshot::toolbox`]; a judge shares its phase's picks, and a divided node's planner
     /// and integrate rows carry the node's. **Not** hashed by `graph::topology` (editing a server
@@ -1254,6 +1324,17 @@ impl SnapshotPhase {
             Split::for_fan_out(self.fan_out)
         }
     }
+}
+
+/// MOD-143 S7: [`SnapshotPhase::subgraph`], the child graph a subgraph node runs per child item,
+/// and where its children come from.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SnapshotSubgraph {
+    /// The child graph, resolved for the parent's item with `scope: None` and no `integrate`:
+    /// both are recomputed per child run (S10).
+    pub graph: Box<GraphSnapshot>,
+    /// `step_graph_phase.subgraph_source`.
+    pub source: SubgraphSource,
 }
 
 /// `skip_serializing_if` for a `bool` that is absent when `false`.
@@ -1347,10 +1428,28 @@ impl SnapshotSettings {
     const fn default_max_child_runs() -> u32 {
         Self::DEFAULT_MAX_CHILD_RUNS
     }
+
+    /// MOD-143 S7: the constant settings [`GraphSnapshot::digest_view`] writes, the code
+    /// defaults: a child graph's settings stay outside its parent's digest, as a graph's own
+    /// settings stay outside its own.
+    #[must_use]
+    pub const fn digest_blank() -> Self {
+        Self {
+            default_isolation: Isolation::Worktree,
+            per_token_cap_run: None,
+            per_token_cap_batch: None,
+            max_fan_out: 4,
+            max_agents_per_run: 8,
+            max_parallel_sessions: Self::DEFAULT_MAX_PARALLEL_SESSIONS,
+            max_plan_revisions: Self::DEFAULT_MAX_PLAN_REVISIONS,
+            max_child_runs: Self::DEFAULT_MAX_CHILD_RUNS,
+            runtime_changes: RuntimeChanges::Ask,
+        }
+    }
 }
 
 str_enum!(
-    /// MOD-138 D1 (ANA-33 §7.2): what a frozen node is. `subgraph` is MOD-143's, added there.
+    /// MOD-138 D1 (ANA-33 §7.2): what a frozen node is.
     #[derive(Default)]
     NodeRole {
         /// An ordinary step; every v1 node.
@@ -1360,6 +1459,9 @@ str_enum!(
         Planner => "planner",
         /// `<name>` of an expanded `divide` node (D11).
         Integrate => "integrate",
+        /// A subgraph node (MOD-143 S7): runs [`SnapshotPhase::subgraph`] once per child item; no
+        /// session of its own.
+        Subgraph => "subgraph",
     }
 );
 
@@ -2043,6 +2145,13 @@ pub struct RunSummary {
     pub finished_at: Option<DateTime<Utc>>,
     /// `run.failure`.
     pub failure: Option<String>,
+    /// `run.parent_run_id` (MOD-143 S4): the parent of a child run; `None` on every other run.
+    #[serde(default)]
+    pub parent_run_id: Option<RunId>,
+    /// `run.parent_step_id` (MOD-143 S4): the parent's subgraph step; `None` with
+    /// [`RunSummary::parent_run_id`].
+    #[serde(default)]
+    pub parent_step_id: Option<StepId>,
     /// The run's steps, ordered by `(position, attempt, fanout_index)`.
     pub steps: Vec<RunStepSummary>,
 }
@@ -2108,6 +2217,11 @@ mod tests {
         // M3 dropped `stopped -> failed` from the document's table; the law keeps it, written by
         // nothing (`docs/ANA-2.md`'s M3 amendment): `fail_run` admits a stopped run on both stores.
         (RunStatus::Stopped, RunStatus::Failed),
+        // MOD-143 S1: a run parks at a subgraph node, and wakes, fails or is cancelled from it.
+        (RunStatus::Running, RunStatus::Waiting),
+        (RunStatus::Waiting, RunStatus::Running),
+        (RunStatus::Waiting, RunStatus::Failed),
+        (RunStatus::Waiting, RunStatus::Cancelled),
         // `done`, `failed`, `cancelled` are terminal.
     ];
 
@@ -2349,6 +2463,8 @@ mod tests {
             updated_at: at,
             target_id: None,
             target_source: None,
+            parent_run_id: None,
+            parent_step_id: None,
         };
         assert_eq!(run.driver(), target, "no executing box: the target drives");
         run.executing_box_id = Some(driver);
@@ -2390,6 +2506,8 @@ mod tests {
             updated_at: at(minute),
             target_id: None,
             target_source: None,
+            parent_run_id: None,
+            parent_step_id: None,
         };
         let runs = vec![
             run(1, 1, RunKind::Graph, RunStatus::Done),
@@ -2423,6 +2541,8 @@ mod tests {
                 finished_at: None,
                 failure: None,
                 steps: Vec::new(),
+                parent_run_id: None,
+                parent_step_id: None,
             })
             .collect();
         assert_eq!(latest_graph_run(&summaries).map(|r| r.id), Some(id(3)));
@@ -2460,6 +2580,8 @@ mod tests {
             updated_at: at(minute),
             target_id: None,
             target_source: None,
+            parent_run_id: None,
+            parent_step_id: None,
         };
         for live in RunStatus::ALL.iter().copied().filter(|s| s.is_active()) {
             let runs = vec![
@@ -2614,6 +2736,7 @@ mod tests {
             palette: false,
             plan_scope: None,
             divide: None,
+            subgraph: None,
             mcp: Vec::new(),
             commands: Vec::new(),
             env: Vec::new(),
@@ -3267,6 +3390,71 @@ mod tests {
         assert!(text.ends_with("\"judge\":null}"), "{text}");
     }
 
+    /// MOD-143 S7: a node with no subgraph block writes no `subgraph` key, so every v1 and v2
+    /// snapshot keeps its bytes and its digest.
+    #[test]
+    fn a_step_phase_serialises_without_subgraph() {
+        let text = serde_json::to_string(&snapshot_phase(None)).expect("encodes");
+        assert!(!text.contains("\"subgraph\""), "{text}");
+        assert!(text.ends_with("\"judge\":null}"), "{text}");
+        let planner = super::SnapshotPhase {
+            role: super::NodeRole::Planner,
+            divide: Some(divide_block()),
+            ..snapshot_phase(None)
+        };
+        let text = serde_json::to_string(&planner).expect("encodes");
+        assert!(!text.contains("\"subgraph\""), "{text}");
+        let back: super::SnapshotPhase = serde_json::from_str(&text).expect("decodes");
+        assert_eq!(back.subgraph, None);
+    }
+
+    /// MOD-143 S7: a subgraph node carries its role and its frozen child graph, and round-trips.
+    #[test]
+    fn a_subgraph_phase_round_trips() {
+        let child = graph_snapshot(vec![phase_at("implement", 0, 1)], Vec::new());
+        let phase = super::SnapshotPhase {
+            role: super::NodeRole::Subgraph,
+            subgraph: Some(super::SnapshotSubgraph {
+                graph: Box::new(child),
+                source: crate::model::kind::SubgraphSource::Children,
+            }),
+            ..snapshot_phase(None)
+        };
+        let value = serde_json::to_value(&phase).expect("encodes");
+        assert_eq!(value["role"], json!("subgraph"));
+        assert_eq!(value["subgraph"]["source"], json!("children"));
+        assert_eq!(
+            value["subgraph"]["graph"]["phases"][0]["name"],
+            json!("implement")
+        );
+        let back: super::SnapshotPhase = serde_json::from_value(value).expect("decodes");
+        assert_eq!(back, phase, "encode then decode is the identity");
+    }
+
+    /// MOD-143 S7: the digest view keeps the topology-bearing fields and blanks the envelope.
+    #[test]
+    fn digest_view_keeps_the_topology_and_blanks_the_envelope() {
+        use crate::model::kind::GraphScope;
+        let mut child = graph_snapshot(vec![phase_at("implement", 0, 1)], Vec::new());
+        child.graph.scope = Some(GraphScope::Library);
+        child.graph.revision = Some(9);
+        child.settings.max_parallel_sessions = 1;
+        child.phases[0].mcp.push(super::McpPick {
+            server: 0,
+            level: crate::model::skill::BindingLevel::Project,
+            active: true,
+        });
+        let view = child.digest_view();
+        assert_eq!(view.graph.id, child.graph.id);
+        assert_eq!(view.graph.name, child.graph.name);
+        assert_eq!(view.graph.scope, None);
+        assert_eq!(view.graph.revision, None);
+        assert_eq!(view.settings, super::SnapshotSettings::digest_blank());
+        assert!(view.phases[0].mcp.is_empty(), "picks are stripped");
+        assert_eq!(view.phases[0].name, "implement");
+        assert_eq!(view.topology, child.topology);
+    }
+
     #[test]
     fn a_planner_phase_carries_its_role_and_divide() {
         use crate::model::kind::PlanScope;
@@ -3856,6 +4044,8 @@ mod tests {
             updated_at: at,
             target_id,
             target_source: None,
+            parent_run_id: None,
+            parent_step_id: None,
         };
         for (target_box, driver, target_id, driven, why) in [
             (

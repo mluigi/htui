@@ -387,6 +387,8 @@ async fn park_a_workspace_gate(db: &testkit::TestDb) -> String {
             batch_id: None,
             workspace_id: Some(ids::WORKSPACE_PLATFORM),
             target: None,
+            parent_run_id: None,
+            parent_step_id: None,
         })
         .await
         .expect("a run on the WS item");

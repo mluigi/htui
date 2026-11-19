@@ -1232,6 +1232,99 @@ async fn lease_times_are_the_databases() {
     db.drop_db().await;
 }
 
+/// MOD-143 T3: `wake_run` counts the box's slots under the box row's lock, as `claim_run` does.
+/// The box has one slot and two `waiting` runs (a waiting run holds none, so both were claimed
+/// one after the other); woken at once from two pools, exactly one is `Admitted` and the other
+/// is `SlotFull` and stays `waiting`.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_concurrent_wakes_take_one_slot() {
+    let Some(db) = common::demo_db().await else {
+        return;
+    };
+    sqlx::query!(
+        r#"UPDATE box SET settings = '{"max_concurrent_items": 1}'::jsonb WHERE id = $1"#,
+        ids::BOX.as_uuid(),
+    )
+    .execute(&db.pool)
+    .await
+    .expect("narrow the box to one slot");
+
+    let owner = uuid::Uuid::now_v7();
+    let ttl = TimeDelta::minutes(5);
+    let mut waiting = Vec::new();
+    for item in [ids::HTUI_ANA_2, ids::HTUI_CLEAN_1] {
+        let run = db
+            .store
+            .create_run(race_run(item))
+            .await
+            .expect("queue a graph run")
+            .id;
+        assert_eq!(
+            db.store
+                .claim_run(run, ids::BOX, owner, Utc::now(), ttl)
+                .await
+                .expect("the claim must not fail"),
+            Claim::Admitted,
+            "the run takes the one slot"
+        );
+        assert!(
+            db.store
+                .wait_run(run, owner)
+                .await
+                .expect("wait_run must not fail"),
+            "the run waits, and frees the slot"
+        );
+        waiting.push(run);
+    }
+    let [first, second] = waiting[..] else {
+        panic!("two runs wait")
+    };
+
+    let other = PgStore::connect(&db.url, &db.identity)
+        .await
+        .expect("second pool")
+        .store;
+    let (one, two) = tokio::join!(
+        db.store
+            .wake_run(first, ids::BOX, uuid::Uuid::now_v7(), ttl),
+        other.wake_run(second, ids::BOX, uuid::Uuid::now_v7(), ttl),
+    );
+    let one = one.expect("the first wake must not fail");
+    let two = two.expect("the second wake must not fail");
+    assert_eq!(
+        usize::from(one.is_admitted()) + usize::from(two.is_admitted()),
+        1,
+        "exactly one wake may take the one slot, got ({one}, {two})"
+    );
+    let refusal = if one.is_admitted() { &two } else { &one };
+    assert_eq!(
+        refusal,
+        &Claim::SlotFull {
+            running: 1,
+            limit: 1
+        },
+        "the loser counted the winner's run against the one slot"
+    );
+    assert_eq!(
+        count_running_on_box(&db.pool, ids::BOX).await,
+        1,
+        "the box that was allowed one concurrent run holds one"
+    );
+    let loser = if one.is_admitted() { second } else { first };
+    assert_eq!(
+        db.store
+            .run(loser)
+            .await
+            .expect("read must not fail")
+            .expect("the loser still exists")
+            .status,
+        RunStatus::Waiting,
+        "the refused wake left its run waiting"
+    );
+
+    db.drop_db().await;
+}
+
 /// The `running` runs of one box, counted straight from the table so the assertion does not rest
 /// on the reader under test.
 async fn count_running_on_box(pool: &PgPool, box_id: BoxId) -> i64 {
@@ -1295,6 +1388,8 @@ fn race_run(item: ItemId) -> NewRun {
         queued_at: Utc::now(),
         batch_id: None,
         target: None,
+        parent_run_id: None,
+        parent_step_id: None,
     }
 }
 
@@ -12348,6 +12443,8 @@ fn queue_facts_mem(facts: &QueueFacts) -> htui_core::store::MemStore {
         updated_at: chat_at,
         target_id: None,
         target_source: None,
+        parent_run_id: None,
+        parent_step_id: None,
     });
     htui_core::store::MemStore::from_demo(data)
 }

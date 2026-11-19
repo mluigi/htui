@@ -11,7 +11,9 @@
 
 use std::collections::BTreeMap;
 
-use htui_core::model::{Isolation, Item, Repo, RepoId, RepoScope, RunScope, SnapshotPhase};
+use htui_core::model::{
+    Isolation, Item, NodeRole, Repo, RepoId, RepoScope, RunScope, SnapshotPhase,
+};
 use htui_core::prompt::excerpt::PathPrefix;
 
 use crate::graph::ResolveError;
@@ -86,13 +88,16 @@ pub fn resolve(
         }
     };
 
-    // The snapshot's phases are not per repo, so one pair of flags holds for every repo.
-    let isolated = phases
-        .iter()
-        .all(|phase| matches!(phase.isolation, Isolation::Worktree | Isolation::Copy));
-    let local = phases
-        .iter()
-        .any(|phase| phase.isolation == Isolation::Local);
+    // The snapshot's phases are not per repo, so one pair of flags holds for every repo. A subgraph
+    // node runs no session and holds no tree (MOD-143 S8), so its isolation is no input.
+    let sessions = || {
+        phases
+            .iter()
+            .filter(|phase| phase.role != NodeRole::Subgraph)
+    };
+    let isolated =
+        sessions().all(|phase| matches!(phase.isolation, Isolation::Worktree | Isolation::Copy));
+    let local = sessions().any(|phase| phase.isolation == Isolation::Local);
 
     let mut prefixes: BTreeMap<RepoId, Vec<String>> = BTreeMap::new();
     for (repo, prefix) in entries {

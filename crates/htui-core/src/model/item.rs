@@ -94,7 +94,9 @@ impl ItemState {
             (Status::Blocked, _, _) => Self::Blocked,
             (Status::Open, Some(RunStatus::AwaitingApproval), _) => Self::NeedsYou,
             (Status::Open, Some(RunStatus::Failed), _) => Self::Failed,
-            (Status::Open, Some(RunStatus::Running), _) => Self::Running,
+            // MOD-143 S2: a waiting run's progress is its children's; the item is neither parked
+            // for a person nor halted.
+            (Status::Open, Some(RunStatus::Running | RunStatus::Waiting), _) => Self::Running,
             (Status::Open, Some(RunStatus::Stopped), _) => Self::Stopped,
             (Status::Open, Some(RunStatus::Queued), _) => Self::Queued,
             (Status::Open, Some(RunStatus::Done), Some(RunLanding::Refused)) => Self::LandRefused,
@@ -492,7 +494,8 @@ mod tests {
     ];
 
     /// ANA-35 §7.1's display table plus Decision A (`stopped`), one row per `(status, latest
-    /// graph run)`: 3 × (1 + 7) = 24 rows.
+    /// graph run)`, and MOD-143 S2's `waiting` (an open item reads `running`): 3 × (1 + 8) = 27
+    /// rows.
     const DERIVATION: &[(Status, Option<RunStatus>, ItemState)] = &[
         (Status::Open, None, ItemState::Open),
         (Status::Open, Some(RunStatus::Queued), ItemState::Queued),
@@ -503,6 +506,7 @@ mod tests {
             ItemState::NeedsYou,
         ),
         (Status::Open, Some(RunStatus::Stopped), ItemState::Stopped),
+        (Status::Open, Some(RunStatus::Waiting), ItemState::Running),
         (Status::Open, Some(RunStatus::Done), ItemState::Done),
         (Status::Open, Some(RunStatus::Failed), ItemState::Failed),
         (Status::Open, Some(RunStatus::Cancelled), ItemState::Open),
@@ -523,6 +527,11 @@ mod tests {
             Some(RunStatus::Stopped),
             ItemState::Blocked,
         ),
+        (
+            Status::Blocked,
+            Some(RunStatus::Waiting),
+            ItemState::Blocked,
+        ),
         (Status::Blocked, Some(RunStatus::Done), ItemState::Blocked),
         (Status::Blocked, Some(RunStatus::Failed), ItemState::Blocked),
         (
@@ -539,6 +548,7 @@ mod tests {
             ItemState::Closed,
         ),
         (Status::Closed, Some(RunStatus::Stopped), ItemState::Closed),
+        (Status::Closed, Some(RunStatus::Waiting), ItemState::Closed),
         (Status::Closed, Some(RunStatus::Done), ItemState::Closed),
         (Status::Closed, Some(RunStatus::Failed), ItemState::Closed),
         (
@@ -550,7 +560,7 @@ mod tests {
 
     #[test]
     fn item_state_of_reads_status_then_latest_run() {
-        assert_eq!(DERIVATION.len(), 24);
+        assert_eq!(DERIVATION.len(), 27);
         for &status in Status::ALL {
             let latest = core::iter::once(None).chain(RunStatus::ALL.iter().copied().map(Some));
             for run in latest {

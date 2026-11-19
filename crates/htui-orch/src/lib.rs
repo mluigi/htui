@@ -32,7 +32,9 @@
 //! collecting its work as a git bundle; M1 lands the bundle header parser, the seed of a
 //! target's clone and the collect of its run branch. MOD-166 adds [`freshness`], the memory
 //! freshness sweep's runner: the pure judge's verdicts on each project's entries, written
-//! compare-and-set, with git read through a [`freshness::PinProbe`].
+//! compare-and-set, with git read through a [`freshness::PinProbe`]. MOD-143 adds [`subgraph`],
+//! a subgraph node's pure rules: which child items it runs, the refusal it names, and the outcome
+//! of its child runs.
 //!
 //! [`walk`]: mod@walk
 #![warn(missing_docs)]
@@ -60,6 +62,7 @@ mod schedule;
 pub mod secrets;
 pub mod select;
 pub mod status;
+pub mod subgraph;
 pub mod target;
 pub mod tools;
 pub mod verify;

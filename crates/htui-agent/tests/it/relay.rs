@@ -156,6 +156,8 @@ async fn leased_at(run: RunId, step: StepId) -> Leased {
             queued_at: at(),
             batch_id: None,
             target: None,
+            parent_run_id: None,
+            parent_step_id: None,
         })
         .await
         .expect("the run is created");

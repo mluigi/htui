@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            UPDATE step_graph_phase SET subgraph_graph_id = NULL, subgraph_source = NULL\n             WHERE subgraph_graph_id IS NOT NULL\n               AND graph_id IN (SELECT g.id FROM step_graph g WHERE g.project_id = $1)\n            ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "e15ea3f85ce9f604dc3bbbb60024ae432957f5a497cb3b9af5e6ab5de17cc16b"
+}

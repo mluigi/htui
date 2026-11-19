@@ -1,0 +1,420 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            UPDATE step_graph_phase SET\n                name          = COALESCE($3, name),\n                position      = COALESCE($4, position),\n                template_name = COALESCE($5, template_name),\n                gate_hard     = COALESCE($6, gate_hard),\n                input_kinds   = COALESCE($7, input_kinds),\n                persona_id    = CASE WHEN $8::bool THEN $9::uuid ELSE persona_id END\n             WHERE id = $1 AND updated_at = $2\n            RETURNING id                   AS \"id: PhaseId\",\n                      graph_id             AS \"graph_id: StepGraphId\",\n                      position,\n                      name,\n                      fan_out,\n                      gate                 AS \"gate: htui_core::model::Gate\",\n                      gate_hard,\n                      retry_limit,\n                      input_kinds,\n                      output_kind,\n                      isolation            AS \"isolation: Isolation\",\n                      command_queue        AS \"command_queue: htui_core::model::CommandQueue\",\n                      verify_command,\n                      template_name,\n                      template_version,\n                      token_budget,\n                      persona_id           AS \"persona_id: PersonaId\",\n                      split                AS \"split: Split\",\n                      palette,\n                      plan_scope           AS \"plan_scope: PlanScope\",\n                      planner_persona_id   AS \"planner_persona_id: PersonaId\",\n                      planner_agent_id     AS \"planner_agent_id: AgentId\",\n                      planner_model,\n                      integrate_persona_id AS \"integrate_persona_id: PersonaId\",\n                      integrate_agent_id   AS \"integrate_agent_id: AgentId\",\n                      integrate_model,\n                      max_parts,\n                      deadline_seconds,\n                      judge_agent_id       AS \"judge_agent_id: AgentId\",\n                      judge_model,\n                      subgraph_graph_id    AS \"subgraph_graph_id: StepGraphId\",\n                      subgraph_source      AS \"subgraph_source: SubgraphSource\",\n                      updated_at\n            ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id: PhaseId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "step_graph_phase",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "graph_id: StepGraphId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "step_graph_phase",
+            "name": "graph_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "position",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "step_graph_phase",
+            "name": "position"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "name",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "step_graph_phase",
+            "name": "name"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "fan_out",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "step_graph_phase",
+            "name": "fan_out"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "gate: htui_core::model::Gate",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "step_graph_phase",
+            "name": "gate"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "gate_hard",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "step_graph_phase",
+            "name": "gate_hard"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "retry_limit",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "step_graph_phase",
+            "name": "retry_limit"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "input_kinds",
+        "type_info": "TextArray",
+        "origin": {
+          "Table": {
+            "table": "step_graph_phase",
+            "name": "input_kinds"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "output_kind",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "step_graph_phase",
+            "name": "output_kind"
+          }
+        }
+      },
+      {
+        "ordinal": 10,
+        "name": "isolation: Isolation",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "step_graph_phase",
+            "name": "isolation"
+          }
+        }
+      },
+      {
+        "ordinal": 11,
+        "name": "command_queue: htui_core::model::CommandQueue",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "step_graph_phase",
+            "name": "command_queue"
+          }
+        }
+      },
+      {
+        "ordinal": 12,
+        "name": "verify_command",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "step_graph_phase",
+            "name": "verify_command"
+          }
+        }
+      },
+      {
+        "ordinal": 13,
+        "name": "template_name",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "step_graph_phase",
+            "name": "template_name"
+          }
+        }
+      },
+      {
+        "ordinal": 14,
+        "name": "template_version",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "step_graph_phase",
+            "name": "template_version"
+          }
+        }
+      },
+      {
+        "ordinal": 15,
+        "name": "token_budget",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "step_graph_phase",
+            "name": "token_budget"
+          }
+        }
+      },
+      {
+        "ordinal": 16,
+        "name": "persona_id: PersonaId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "step_graph_phase",
+            "name": "persona_id"
+          }
+        }
+      },
+      {
+        "ordinal": 17,
+        "name": "split: Split",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "step_graph_phase",
+            "name": "split"
+          }
+        }
+      },
+      {
+        "ordinal": 18,
+        "name": "palette",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "step_graph_phase",
+            "name": "palette"
+          }
+        }
+      },
+      {
+        "ordinal": 19,
+        "name": "plan_scope: PlanScope",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "step_graph_phase",
+            "name": "plan_scope"
+          }
+        }
+      },
+      {
+        "ordinal": 20,
+        "name": "planner_persona_id: PersonaId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "step_graph_phase",
+            "name": "planner_persona_id"
+          }
+        }
+      },
+      {
+        "ordinal": 21,
+        "name": "planner_agent_id: AgentId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "step_graph_phase",
+            "name": "planner_agent_id"
+          }
+        }
+      },
+      {
+        "ordinal": 22,
+        "name": "planner_model",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "step_graph_phase",
+            "name": "planner_model"
+          }
+        }
+      },
+      {
+        "ordinal": 23,
+        "name": "integrate_persona_id: PersonaId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "step_graph_phase",
+            "name": "integrate_persona_id"
+          }
+        }
+      },
+      {
+        "ordinal": 24,
+        "name": "integrate_agent_id: AgentId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "step_graph_phase",
+            "name": "integrate_agent_id"
+          }
+        }
+      },
+      {
+        "ordinal": 25,
+        "name": "integrate_model",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "step_graph_phase",
+            "name": "integrate_model"
+          }
+        }
+      },
+      {
+        "ordinal": 26,
+        "name": "max_parts",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "step_graph_phase",
+            "name": "max_parts"
+          }
+        }
+      },
+      {
+        "ordinal": 27,
+        "name": "deadline_seconds",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "step_graph_phase",
+            "name": "deadline_seconds"
+          }
+        }
+      },
+      {
+        "ordinal": 28,
+        "name": "judge_agent_id: AgentId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "step_graph_phase",
+            "name": "judge_agent_id"
+          }
+        }
+      },
+      {
+        "ordinal": 29,
+        "name": "judge_model",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "step_graph_phase",
+            "name": "judge_model"
+          }
+        }
+      },
+      {
+        "ordinal": 30,
+        "name": "subgraph_graph_id: StepGraphId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "step_graph_phase",
+            "name": "subgraph_graph_id"
+          }
+        }
+      },
+      {
+        "ordinal": 31,
+        "name": "subgraph_source: SubgraphSource",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "step_graph_phase",
+            "name": "subgraph_source"
+          }
+        }
+      },
+      {
+        "ordinal": 32,
+        "name": "updated_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "step_graph_phase",
+            "name": "updated_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Timestamptz",
+        "Text",
+        "Int4",
+        "Text",
+        "Bool",
+        "TextArray",
+        "Bool",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+      false,
+      true,
+      false,
+      true,
+      true,
+      true,
+      false,
+      false,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      false
+    ]
+  },
+  "hash": "09d99f21ac2eea79bcb6cb317471ab54da85f155cbc71a5a5be7c2b51f178063"
+}

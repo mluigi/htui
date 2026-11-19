@@ -116,8 +116,8 @@ use crate::store::activity::ActivityStore;
 use crate::store::error::{Result, StoreError};
 use crate::store::graph_rules::{
     body_agent_refs, body_persona_refs, default_edges_follow, edge_predicate,
-    graph_body_shape_refusal, graph_body_topology_refusal, graph_body_walk_refusal,
-    graph_usable_by, phase_row_refusal,
+    graph_body_graph_refs, graph_body_shape_refusal, graph_body_topology_refusal,
+    graph_body_walk_refusal, graph_usable_by, phase_row_refusal, subgraph_scope_reaches,
 };
 use crate::store::index_changes::IndexChangesStore;
 use crate::store::indexer_lease::IndexerLeaseStore;
@@ -164,8 +164,12 @@ use crate::store::traits::{
     target_name_taken, target_retired, target_takes_no_container,
 };
 use crate::store::traits::{
+    child_run_exists, child_run_half_linked, child_run_not_subgraph, child_run_step_elsewhere,
+};
+use crate::store::traits::{
     graph_name_is_taken, override_outside_project, phase_name_is_taken, phase_position_is_taken,
-    workspace_graph_is_held,
+    subgraph_graph_is_override, subgraph_graph_out_of_scope, workspace_graph_is_held,
+    workspace_graph_is_held_by_graph,
 };
 use crate::store::traits::{
     plan_admission_refusal, plan_not_proposed, plan_not_this_planners, plan_revision_taken,
@@ -1201,6 +1205,15 @@ impl MemStore {
     /// Never; the signature matches `PgStore`'s so `Backend` can dispatch over both.
     pub async fn resolve_graph(&self, item: ItemId) -> Result<Option<ResolvedGraph>> {
         Ok(self.read(|state| state.resolve_graph(item)))
+    }
+
+    /// MOD-143 S8: one graph by id, as [`Self::resolve_graph`] reads it after its graph-id lookup.
+    /// `None` when the graph is gone.
+    ///
+    /// # Errors
+    /// Never; the signature matches `PgStore`'s so `Backend` can dispatch over both.
+    pub async fn resolve_graph_by_id(&self, graph: StepGraphId) -> Result<Option<ResolvedGraph>> {
+        Ok(self.read(|state| state.resolve_graph_by_id(graph)))
     }
 
     /// Every `agent_box` row of one box, in `agent_id` byte order.
@@ -2659,6 +2672,8 @@ impl State {
                 started_at: run.started_at,
                 finished_at: run.finished_at,
                 failure: run.failure.clone(),
+                parent_run_id: run.parent_run_id,
+                parent_step_id: run.parent_step_id,
                 steps: self.run_steps(run.id),
             })
             .collect()
@@ -3557,6 +3572,8 @@ impl State {
             updated_at: chat.started_at,
             target_id: None,
             target_source: None,
+            parent_run_id: None,
+            parent_step_id: None,
         });
         self.steps.entry(chat.step_id).or_insert_with(|| RunStep {
             id: chat.step_id,
@@ -4773,6 +4790,23 @@ impl State {
                 )));
             }
         }
+        // MOD-143 R1 F3: `replace_graph`'s subgraph-reference rule, after the agents as there.
+        if phase.subgraph_graph_id.is_some()
+            && let Some(graph) = self.graphs.get(&phase.graph_id)
+        {
+            let body = GraphBody {
+                graph: graph.clone(),
+                nodes: vec![NodeBody {
+                    phase: phase.clone(),
+                    agents: Vec::new(),
+                    parts: Vec::new(),
+                }],
+                edges: Vec::new(),
+            };
+            if let Some(refusal) = self.subgraph_ref_refusal(graph.scope, &body) {
+                return Err(StoreError::Constraint(refusal));
+            }
+        }
         let before = self.phase_rows(phase.graph_id);
         let before_edges = self.graph_edge_rows(phase.graph_id);
         let mut row = phase.clone();
@@ -5005,6 +5039,33 @@ impl State {
         })
     }
 
+    /// MOD-143 S6: the first subgraph reference of `body` (a graph scoped `scope`) that names no
+    /// graph, an override graph, or a graph `scope` cannot reach ([`subgraph_scope_reaches`]), in
+    /// [`graph_body_graph_refs`] order; `None` when every one passes.
+    fn subgraph_ref_refusal(&self, scope: GraphScope, body: &GraphBody) -> Option<String> {
+        let workspaces = match scope {
+            GraphScope::Project(project) => self.workspaces_of(project),
+            GraphScope::Workspace(_) | GraphScope::Library => Vec::new(),
+        };
+        graph_body_graph_refs(body)
+            .into_iter()
+            .find_map(|(column, child)| {
+                let node = body
+                    .nodes
+                    .iter()
+                    .find(|node| node.phase.subgraph_graph_id == Some(child))
+                    .map_or("", |node| node.phase.name.as_str());
+                let Some(row) = self.graphs.get(&child) else {
+                    return Some(references_no_row(column, child, "step_graph"));
+                };
+                if row.is_override {
+                    return Some(subgraph_graph_is_override(node, child));
+                }
+                (!subgraph_scope_reaches(scope, row.scope, &workspaces))
+                    .then(|| subgraph_graph_out_of_scope(node, child))
+            })
+    }
+
     /// MOD-137 D10 (blueprint §T3.3): decide every refusal on the body and the state, in the
     /// trait's order, then mutate; `write()` has no rollback, so nothing below the last refusal
     /// can fail.
@@ -5076,6 +5137,9 @@ impl State {
             return Err(StoreError::Constraint(references_no_row(
                 column, agent, "agent",
             )));
+        }
+        if let Some(refusal) = self.subgraph_ref_refusal(scope, &body) {
+            return Err(StoreError::Constraint(refusal));
         }
         if let Some(refusal) = graph_body_topology_refusal(graph, &body) {
             return Err(StoreError::Constraint(refusal));
@@ -6586,6 +6650,57 @@ impl State {
             .map(|(graph, holder, project)| workspace_graph_is_held(&graph, &holder, &project))
     }
 
+    /// MOD-143 S6: the first subgraph node naming one of `graphs` from a graph that does not go
+    /// with workspace `id` (neither its own graphs nor those of its scope row `except`), in (graph
+    /// name bytes, holder graph name bytes, owner bytes) order, as
+    /// [`workspace_graph_is_held_by_graph`]'s sentence; `None` while nothing holds them.
+    /// `PgStore`'s holder query has the same order.
+    fn workspace_graph_subgraph_holder(
+        &self,
+        graphs: &HashSet<StepGraphId>,
+        id: WorkspaceId,
+        except: Option<ProjectId>,
+    ) -> Option<String> {
+        let owner = |scope: GraphScope| match scope {
+            GraphScope::Project(project) => format!(
+                "project `{}`",
+                self.projects
+                    .get(&project)
+                    .map_or_else(|| project.to_string(), |row| row.slug.clone())
+            ),
+            GraphScope::Workspace(workspace) => format!(
+                "workspace `{}`",
+                self.workspaces
+                    .get(&workspace)
+                    .map_or_else(|| workspace.to_string(), |row| row.slug.clone())
+            ),
+            GraphScope::Library => "library".to_owned(),
+        };
+        self.phases
+            .iter()
+            .filter_map(|phase| {
+                let child = phase
+                    .subgraph_graph_id
+                    .filter(|child| graphs.contains(child))?;
+                let holder = self.graphs.get(&phase.graph_id)?;
+                let goes = holder.scope == GraphScope::Workspace(id)
+                    || except.is_some_and(|scope| holder.scope == GraphScope::Project(scope));
+                if goes {
+                    return None;
+                }
+                let name = self.graphs.get(&child)?.name.clone();
+                Some((name, holder.name.clone(), owner(holder.scope)))
+            })
+            .min_by(|left, right| {
+                left.0
+                    .as_bytes()
+                    .cmp(right.0.as_bytes())
+                    .then_with(|| left.1.as_bytes().cmp(right.1.as_bytes()))
+                    .then_with(|| left.2.as_bytes().cmp(right.2.as_bytes()))
+            })
+            .map(|(graph, holder, owner)| workspace_graph_is_held_by_graph(&graph, &holder, &owner))
+    }
+
     /// What a workspace delete reaches: its links and its box paths, and no project (D4); since
     /// MOD-137 D3 also its graphs, their phases and their candidates (no new `DeleteReach` field:
     /// blueprint §4 item 9), and since MOD-127 its own toolbox attachments.
@@ -6915,6 +7030,10 @@ impl State {
         // (Postgres answers `23503`), so a held graph refuses the delete before anything goes.
         // MOD-147 D7: the scope row's own holders go with it, so they do not hold.
         if let Some(held) = self.workspace_graph_holder(&graphs, scope) {
+            return Err(StoreError::Constraint(held));
+        }
+        // MOD-143 S6: nor does `step_graph_phase.subgraph_graph_id` (NO ACTION).
+        if let Some(held) = self.workspace_graph_subgraph_holder(&graphs, id, scope) {
             return Err(StoreError::Constraint(held));
         }
         // MOD-147 A1: a live run of the scope row (`RunStatus::is_active`: queued, running,
@@ -7617,6 +7736,41 @@ impl State {
             .collect()
     }
 
+    /// MOD-143 S5: a child run's link: both halves or neither (`chk_run_parent_pair`), a step
+    /// that exists and is a step of `parent_run_id` (`fk_run_parent_step`), a `subgraph` step,
+    /// and no run yet for `(parent_step_id, item_id)` (`uq_run_parent_step_item`).
+    fn child_run_refusal(&self, new: &NewRun) -> Result<()> {
+        match (new.parent_run_id, new.parent_step_id) {
+            (None, None) => Ok(()),
+            (Some(parent), Some(step)) => {
+                let row = self.steps.get(&step).ok_or_else(|| {
+                    StoreError::Constraint(references_no_row(
+                        "run.parent_step_id",
+                        step,
+                        "run_step",
+                    ))
+                })?;
+                if row.run_id != parent {
+                    return Err(StoreError::Constraint(child_run_step_elsewhere(
+                        step, parent,
+                    )));
+                }
+                if row.role != StepRole::Subgraph {
+                    return Err(StoreError::Constraint(child_run_not_subgraph(step)));
+                }
+                if self
+                    .runs
+                    .values()
+                    .any(|run| run.parent_step_id == Some(step) && run.item_id == Some(new.item_id))
+                {
+                    return Err(StoreError::Constraint(child_run_exists(step, new.item_id)));
+                }
+                Ok(())
+            }
+            _ => Err(StoreError::Constraint(child_run_half_linked())),
+        }
+    }
+
     /// The `run` row alone; the item is not written (MOD-144: it reads `queued` from the run).
     /// Refused unless the item is `open` with no live graph run ([`startable`], Δ8), checked in
     /// the same lock as the insert, as `PgStore` checks it under the item's `FOR UPDATE`.
@@ -7688,6 +7842,8 @@ impl State {
         }
         // MOD-130 M2 P8: `PgStore`'s `FOR SHARE` read of the target, in the same place.
         level_target_refusal(&self.targets, "run.target_id", new.target.map(|t| t.target))?;
+        // MOD-143 S5: `PgStore`'s parent-step read, in the same place.
+        self.child_run_refusal(&new)?;
         // MOD-12 D7, H-6: `PgStore`'s `FOR SHARE` read of the batch, in the same place.
         if let Some(batch) = new.batch_id {
             let open = self
@@ -7731,6 +7887,8 @@ impl State {
             updated_at: now,
             target_id: new.target.map(|t| t.target),
             target_source: new.target.map(|t| t.source),
+            parent_run_id: new.parent_run_id,
+            parent_step_id: new.parent_step_id,
         };
         self.runs.insert(row.id, row.clone());
         if let Some(batch) = new.batch_id {
@@ -7805,7 +7963,8 @@ impl State {
         // `awaiting_approval` ones, because a parked run still owns its trees and its unmerged
         // branch" (invariant 6). A `queued` run is in neither, excluded by its status: it may
         // already name its driver in `executing_box_id` (MOD-130 M3 D8), but it has no tree.
-        // A `stopped` run is in the overlap set and not the slot (MOD-125 D2).
+        // A `stopped` run is in the overlap set and not the slot (MOD-125 D2), and so is a
+        // `waiting` one (MOD-143 S1).
         let mut live: Vec<&Run> = self
             .runs
             .values()
@@ -7813,7 +7972,10 @@ impl State {
                 row.executing_box_id == Some(box_id)
                     && matches!(
                         row.status,
-                        RunStatus::Running | RunStatus::AwaitingApproval | RunStatus::Stopped
+                        RunStatus::Running
+                            | RunStatus::AwaitingApproval
+                            | RunStatus::Stopped
+                            | RunStatus::Waiting
                     )
             })
             .collect();
@@ -7838,12 +8000,15 @@ impl State {
             )
         };
         let mine = scope(&claimed);
+        // MOD-143 S9: a waiting parent never refuses its own child.
         if let Some(verdict) = live
             .iter()
             .filter(|row| {
-                row.repo_scope
-                    .iter()
-                    .any(|repo| claimed.repo_scope.contains(repo))
+                Some(row.id) != claimed.parent_run_id
+                    && row
+                        .repo_scope
+                        .iter()
+                        .any(|repo| claimed.repo_scope.contains(repo))
             })
             .find_map(|row| {
                 overlaps(&mine, &scope(row)).map(|rule| Claim::Overlaps { with: row.id, rule })
@@ -8070,17 +8235,20 @@ impl State {
         })
     }
 
-    /// MOD-125 M3 D2, D6: the compare-and-set `stopped -> cancelled`, with the run's unsettled
-    /// steps, its pending follow-ups and windows, and its pending cancel; `false` writes nothing.
-    fn cancel_stopped_run(
+    /// MOD-125 M3 D2, D6 and MOD-143 T3: the compare-and-set `from -> cancelled` of a parked,
+    /// lease-less run (`stopped` or `waiting`), with the run's unsettled steps, its pending
+    /// follow-ups and windows, and its pending cancel; `false` writes nothing. The one body
+    /// [`WriteStore::cancel_stopped_run`] and [`WriteStore::cancel_waiting_run`] share.
+    fn cancel_parked_run(
         &mut self,
         run: RunId,
+        from: RunStatus,
         box_id: Option<BoxId>,
         at: DateTime<Utc>,
         now: DateTime<Utc>,
     ) -> Result<bool> {
         let row = self.require_run(run)?;
-        if row.status != RunStatus::Stopped || row.executing_box_id != box_id {
+        if row.status != from || row.executing_box_id != box_id {
             return Ok(false);
         }
         if let Some(row) = self.runs.get_mut(&run) {
@@ -8097,7 +8265,7 @@ impl State {
             step.finished_at = step.finished_at.or(Some(at));
             step.updated_at = now;
         }
-        // `close_dropped_follow_ups` writes for a lease owner only, and a stopped run has none.
+        // `close_dropped_follow_ups` writes for a lease owner only, and a parked run has none.
         for window in self.follow_up_windows.values_mut() {
             if window.run_id == run && window.closed_at.is_none() {
                 window.closed_at = Some(now);
@@ -8114,6 +8282,133 @@ impl State {
             command.resolved_at = Some(now);
         }
         Ok(true)
+    }
+
+    /// MOD-143 T3: whether a child of `run` (`parent_run_id = run`) is in a live status.
+    fn child_live(&self, run: RunId) -> bool {
+        self.runs
+            .values()
+            .any(|row| row.parent_run_id == Some(run) && !row.status.is_terminal())
+    }
+
+    /// MOD-143 T3: [`WriteStore::item_children`]: the live `parent` links into `parent`, each
+    /// child as `items()` projects it, by item id.
+    fn item_children(&self, parent: ItemId) -> Vec<ItemSummary> {
+        let mut rows: Vec<ItemSummary> = self
+            .links
+            .iter()
+            .filter(|row| {
+                row.deleted_at.is_none() && row.kind == LinkKind::Parent && row.to_item_id == parent
+            })
+            .filter_map(|row| self.items.get(&row.from_item_id))
+            .map(|child| self.summary_of(child))
+            .collect();
+        rows.sort_unstable_by_key(|row| row.id);
+        rows
+    }
+
+    /// MOD-143 T3: [`WriteStore::child_runs`]: every run of `parent`'s, by `(queued_at, id)`.
+    fn child_runs(&self, parent: RunId) -> Vec<Run> {
+        let mut rows: Vec<Run> = self
+            .runs
+            .values()
+            .filter(|row| row.parent_run_id == Some(parent))
+            .cloned()
+            .collect();
+        rows.sort_unstable_by_key(|row| (row.queued_at, row.id));
+        rows
+    }
+
+    /// MOD-143 T3: the compare-and-set `running -> waiting` on the owner's lease, which it
+    /// releases as [`State::release_lease`] does; no step moves. `false` writes nothing, as it
+    /// does while a cancel of the run is pending.
+    fn wait_run(&mut self, run: RunId, owner: Uuid, now: DateTime<Utc>) -> Result<bool> {
+        let status = self.require_run(run)?.status;
+        if self.lease_owners.get(&run) != Some(&owner)
+            || status != RunStatus::Running
+            || self.cancel_pending(run)
+        {
+            return Ok(false);
+        }
+        self.lease_owners.remove(&run);
+        if let Some(row) = self.runs.get_mut(&run) {
+            row.status = RunStatus::Waiting;
+            row.lease_expires_at = Some(now);
+            row.updated_at = now;
+        }
+        Ok(true)
+    }
+
+    /// MOD-143 T3: [`WriteStore::pending_wakes`]: the box's waiting runs with no live child and no
+    /// stop record for their workspace, by `(queued_at, id)`.
+    fn pending_wakes(&self, box_id: BoxId) -> Vec<RunId> {
+        let mut rows: Vec<(DateTime<Utc>, RunId)> = self
+            .runs
+            .values()
+            .filter(|row| {
+                row.status == RunStatus::Waiting
+                    && row.executing_box_id == Some(box_id)
+                    && !self.child_live(row.id)
+                    && row
+                        .workspace_id
+                        .is_none_or(|workspace| !self.workspace_stops.contains_key(&workspace))
+            })
+            .map(|row| (row.queued_at, row.id))
+            .collect();
+        rows.sort_unstable();
+        rows.into_iter().map(|(_, run)| run).collect()
+    }
+
+    /// MOD-143 T3: the admission `waiting -> running` that takes the lease, decided in
+    /// [`WriteStore::wake_run`]'s order; every answer but `Admitted` writes nothing.
+    fn wake_run(
+        &mut self,
+        run: RunId,
+        box_id: BoxId,
+        owner: Uuid,
+        ttl: TimeDelta,
+        now: DateTime<Utc>,
+    ) -> Result<Claim> {
+        let row = self.require_run(run)?.clone();
+        if !self.boxes.contains_key(&box_id) {
+            return Err(StoreError::NotFound {
+                entity: "box",
+                id: box_id.to_string(),
+            });
+        }
+        if row.status != RunStatus::Waiting
+            || row.executing_box_id != Some(box_id)
+            || self.child_live(run)
+            || self.cancel_pending(run)
+        {
+            return Ok(Claim::NotClaimable);
+        }
+        if let Some(workspace) = row.workspace_id
+            && self.workspace_stops.contains_key(&workspace)
+        {
+            return Ok(Claim::WorkspaceStopped { workspace });
+        }
+        // `claim_run`'s slot rule: `running` alone counts.
+        let running = rows(
+            self.runs
+                .values()
+                .filter(|row| {
+                    row.executing_box_id == Some(box_id) && row.status == RunStatus::Running
+                })
+                .count(),
+        );
+        let limit = self.max_concurrent_items(box_id);
+        if running >= u64::from(limit) {
+            return Ok(Claim::SlotFull { running, limit });
+        }
+        self.lease_owners.insert(run, owner);
+        if let Some(row) = self.runs.get_mut(&run) {
+            row.status = RunStatus::Running;
+            row.lease_box_id = Some(box_id);
+            row.lease_expires_at = Some(now + ttl);
+            row.updated_at = now;
+        }
+        Ok(Claim::Admitted)
     }
 
     /// MOD-125 D6, D7: every `running` step of `run` moves to `stopped`.
@@ -10367,6 +10662,12 @@ impl State {
                 .get(&row.kind_id)
                 .map(|kind| kind.default_graph_id)
         })?;
+        self.resolve_graph_by_id(graph_id)
+    }
+
+    /// MOD-143 S8: one graph by id with its phases, candidates, parts and edges, under one lock:
+    /// [`Self::resolve_graph`]'s body after its graph-id lookup. `None` when the graph is gone.
+    fn resolve_graph_by_id(&self, graph_id: StepGraphId) -> Option<ResolvedGraph> {
         let graph = self.graphs.get(&graph_id)?.clone();
         let mut phases: Vec<&StepGraphPhase> = self
             .phases
@@ -12736,7 +13037,8 @@ impl State {
             row.executing_box_id == Some(box_id)
                 && (row.status.is_terminal()
                     // MOD-125 M3 D6: a stopped run holds no lease; its box applies the cancel.
-                    || row.status == RunStatus::Stopped
+                    // MOD-143 T3: so does a waiting one.
+                    || matches!(row.status, RunStatus::Stopped | RunStatus::Waiting)
                     || (matches!(row.status, RunStatus::Running | RunStatus::AwaitingApproval)
                         && (!self.lease_owners.contains_key(&run)
                             || row.lease_expires_at.is_none_or(|expiry| expiry <= now))))
@@ -14649,7 +14951,46 @@ impl WriteStore for MemStore {
         at: DateTime<Utc>,
     ) -> Result<bool> {
         let now = self.now();
-        self.write(|state| state.cancel_stopped_run(run, box_id, at, now))
+        self.write(|state| state.cancel_parked_run(run, RunStatus::Stopped, box_id, at, now))
+    }
+
+    async fn item_children(&self, parent: ItemId) -> Result<Vec<ItemSummary>> {
+        Ok(self.read(|state| state.item_children(parent)))
+    }
+
+    async fn child_runs(&self, parent: RunId) -> Result<Vec<Run>> {
+        Ok(self.read(|state| state.child_runs(parent)))
+    }
+
+    async fn wait_run(&self, run: RunId, owner: Uuid) -> Result<bool> {
+        let now = self.now();
+        self.write(|state| state.wait_run(run, owner, now))
+    }
+
+    async fn pending_wakes(&self, box_id: BoxId) -> Result<Vec<RunId>> {
+        Ok(self.read(|state| state.pending_wakes(box_id)))
+    }
+
+    async fn wake_run(
+        &self,
+        run: RunId,
+        box_id: BoxId,
+        owner: Uuid,
+        ttl: TimeDelta,
+    ) -> Result<Claim> {
+        let ttl = TimeDelta::microseconds(lease_ttl_micros(ttl)?);
+        let now = self.now();
+        self.write(|state| state.wake_run(run, box_id, owner, ttl, now))
+    }
+
+    async fn cancel_waiting_run(
+        &self,
+        run: RunId,
+        box_id: Option<BoxId>,
+        at: DateTime<Utc>,
+    ) -> Result<bool> {
+        let now = self.now();
+        self.write(|state| state.cancel_parked_run(run, RunStatus::Waiting, box_id, at, now))
     }
 
     async fn create_step(&self, new: NewRunStep) -> Result<RunStep> {
@@ -20520,6 +20861,8 @@ mod tests {
             queued_at: Utc::now(),
             batch_id: None,
             target: None,
+            parent_run_id: None,
+            parent_step_id: None,
         }
     }
 

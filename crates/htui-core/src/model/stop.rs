@@ -95,6 +95,9 @@ pub struct WorkspaceRunCounts {
     pub awaiting_approval: u32,
     /// Its `stopped` runs (MOD-125 D1): live, resumable, holding no slot.
     pub stopped: u32,
+    /// Its `waiting` runs (MOD-143 S3): parked at a subgraph node, holding no slot; a stop never
+    /// moves one, as it never moves a parked run.
+    pub waiting: u32,
     /// Its `workspace_stop` row, if any.
     pub stop: Option<WorkspaceStop>,
 }
@@ -112,6 +115,7 @@ impl WorkspaceRunCounts {
             running: 0,
             awaiting_approval: 0,
             stopped: 0,
+            waiting: 0,
             stop,
         };
         for status in statuses {
@@ -120,6 +124,7 @@ impl WorkspaceRunCounts {
                 RunStatus::Running => &mut counts.running,
                 RunStatus::AwaitingApproval => &mut counts.awaiting_approval,
                 RunStatus::Stopped => &mut counts.stopped,
+                RunStatus::Waiting => &mut counts.waiting,
                 RunStatus::Done | RunStatus::Failed | RunStatus::Cancelled => continue,
             };
             *slot = slot.saturating_add(1);
@@ -127,21 +132,25 @@ impl WorkspaceRunCounts {
         counts
     }
 
-    /// `queued + running + awaiting_approval` (D2's `live`; `stopped` excluded).
+    /// `queued + running + awaiting_approval + waiting` (D2's `live`, MOD-143 S3; `stopped`
+    /// excluded).
     #[must_use]
     pub const fn live(&self) -> u32 {
         self.queued
             .saturating_add(self.running)
             .saturating_add(self.awaiting_approval)
+            .saturating_add(self.waiting)
     }
 
-    /// D2's `held`: `stopped`, plus `queued + awaiting_approval` while a stop row exists.
+    /// D2's `held`: `stopped`, plus `queued + awaiting_approval + waiting` while a stop row exists
+    /// (MOD-143 S3).
     #[must_use]
     pub const fn held(&self) -> u32 {
         if self.stop.is_some() {
             self.stopped
                 .saturating_add(self.queued)
                 .saturating_add(self.awaiting_approval)
+                .saturating_add(self.waiting)
         } else {
             self.stopped
         }
@@ -341,6 +350,7 @@ mod tests {
             running,
             awaiting_approval,
             stopped,
+            waiting: 0,
             stop,
         }
     }
@@ -469,11 +479,12 @@ mod tests {
                 running: 1,
                 awaiting_approval: 1,
                 stopped: 1,
+                waiting: 1,
                 stop: None,
             },
             "done, failed and cancelled count nowhere"
         );
-        assert_eq!(tallied.live(), 3, "stopped is not live");
+        assert_eq!(tallied.live(), 4, "stopped is not live; waiting is");
         assert_eq!(
             tallied.held(),
             1,
@@ -492,17 +503,19 @@ mod tests {
                 RunStatus::AwaitingApproval,
                 RunStatus::Running,
                 RunStatus::Stopped,
+                RunStatus::Waiting,
                 RunStatus::Done,
             ],
             Some(stop.clone()),
         );
         assert_eq!(under_stop.queued, 2);
+        assert_eq!(under_stop.waiting, 1);
         assert_eq!(under_stop.stop, Some(stop));
-        assert_eq!(under_stop.live(), 4);
+        assert_eq!(under_stop.live(), 5);
         assert_eq!(
             under_stop.held(),
-            4,
-            "stopped + queued + parked under a stop"
+            5,
+            "stopped + queued + parked + waiting under a stop"
         );
         assert_eq!(
             WorkspaceRunCounts::tally(workspace, [], None),
@@ -518,6 +531,7 @@ mod tests {
             running: 0,
             awaiting_approval: 0,
             stopped: 0,
+            waiting: 0,
             stop: None,
         }
     }

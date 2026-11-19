@@ -573,7 +573,8 @@ pub(super) async fn close_cancelled_run_relay(
 
 /// [`WriteStore::pending_commands`](htui_core::store::WriteStore::pending_commands) (B-4):
 /// **cancels only** (MOD-70 D5, I-9); a follow-up is read by the walk that owns its step. The
-/// box branch lists a `stopped` run's cancel too (MOD-125 M3 D6): it holds no lease.
+/// box branch lists a `stopped` run's cancel too (MOD-125 M3 D6): it holds no lease; and so a
+/// `waiting` run's (MOD-143 T3).
 pub(super) async fn pending_commands(
     store: &PgStore,
     owner: Uuid,
@@ -594,7 +595,7 @@ pub(super) async fn pending_commands(
             WHERE c.status = 'pending' AND c.kind = 'cancel'
               AND (r.lease_owner = $1
                    OR (r.executing_box_id = $2
-                       AND (r.status IN ('done', 'failed', 'cancelled', 'stopped')
+                       AND (r.status IN ('done', 'failed', 'cancelled', 'stopped', 'waiting')
                             OR (r.status IN ('running', 'awaiting_approval')
                                 AND (r.lease_owner IS NULL OR r.lease_expires_at IS NULL
                                      OR r.lease_expires_at <= clock_timestamp())))))

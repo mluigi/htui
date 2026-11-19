@@ -1420,7 +1420,8 @@ pub(super) mod tests {
     use crossterm::event::{KeyCode, KeyModifiers};
     use htui_core::fixtures::ids;
     use htui_core::model::{
-        GraphScope, ProjectId, PromptTemplate, PromptTemplateId, StepGraph, StepGraphId, UserId,
+        GraphScope, ProjectId, PromptTemplate, PromptTemplateId, StepGraph, StepGraphId,
+        SubgraphSource, UserId,
     };
     use htui_core::seed::{KINDS, phase_row};
     use ratatui::style::Color;
@@ -1806,6 +1807,24 @@ pub(super) mod tests {
         want.phase.input_kinds = vec!["plan".to_owned()];
         want.phase.output_kind = "dig".to_owned();
         want.agents = vec![candidate(&base, 0, ids::AGENT_CLAUDE, "opus")];
+        assert_eq!(node, want);
+    }
+
+    /// MOD-143 T5 (F3): the form edits no subgraph column, so a build keeps both as the node
+    /// opened with them.
+    #[test]
+    fn build_keeps_the_subgraph_columns() {
+        let lookups = lookups();
+        let mut base = research();
+        base.phase.subgraph_graph_id = Some(StepGraphId::new());
+        base.phase.subgraph_source = Some(SubgraphSource::Planner);
+        let mut form = edit(&base);
+        set_text(&mut form, NAME, "dig");
+        let node = form.build(&base, &lookups).expect("a valid form");
+        assert_eq!(node.phase.subgraph_graph_id, base.phase.subgraph_graph_id);
+        assert_eq!(node.phase.subgraph_source, Some(SubgraphSource::Planner));
+        let mut want = base.clone();
+        want.phase.name = "dig".to_owned();
         assert_eq!(node, want);
     }
 

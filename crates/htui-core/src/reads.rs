@@ -1322,6 +1322,8 @@ mod tests {
                 queued_at: Utc::now(),
                 batch_id: None,
                 target: None,
+                parent_run_id: None,
+                parent_step_id: None,
             },
         )
         .await

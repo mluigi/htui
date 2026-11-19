@@ -126,6 +126,7 @@ fn capture_phase(model: &SnapshotCaptureModel) -> SnapshotPhase {
         palette: false,
         plan_scope: None,
         divide: None,
+        subgraph: None,
         mcp: Vec::new(),
         commands: Vec::new(),
         env: Vec::new(),

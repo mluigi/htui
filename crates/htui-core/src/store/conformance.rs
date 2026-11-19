@@ -145,7 +145,9 @@ use crate::store::traits::{
 use crate::store::traits::{
     back_asks_you_beside_another_asks_you, branch_is_not_an_object_of_booleans,
     forward_edges_form_a_cycle, graph_not_usable, if_predicate_outside_the_closed_set,
-    loop_edge_runs_forward, workspace_graph_is_held,
+    loop_edge_runs_forward, subgraph_graph_is_override, subgraph_graph_out_of_scope,
+    subgraph_half_set, subgraph_names_its_own_graph, subgraph_with_split, workspace_graph_is_held,
+    workspace_graph_is_held_by_graph,
 };
 use crate::store::traits::{
     binding_has_no_globs, binding_has_no_versions, binding_never_globs, negative_position,
@@ -666,6 +668,25 @@ pub const CASES: &[&str] = &[
     "close_out_checklist_reads_records_citations_and_children",
     "close_out_accepted_reconfirms_in_the_same_transaction",
     "close_out_accepted_refusals_write_nothing",
+    "waiting_holds_no_slot_and_still_overlaps",
+    "create_run_records_the_parent_link",
+    "a_waiting_run_is_live_everywhere_a_live_run_is",
+    // MOD-143 T2: the stored subgraph node (S6)
+    "replace_graph_stores_a_subgraph_node",
+    "replace_graph_refuses_a_bad_subgraph_node",
+    "delete_workspace_refuses_a_graph_a_subgraph_node_holds",
+    // MOD-143 R1 F3: `create_phase` checks a subgraph reference as `replace_graph` does
+    "create_phase_refuses_a_bad_subgraph_reference",
+    // MOD-143 T3: the store operations of the wait (S9, the T3 rows)
+    "item_children_lists_the_live_parent_links",
+    "child_runs_lists_a_parent_runs_children",
+    "wait_run_releases_the_lease_and_keeps_the_box",
+    "wait_run_refuses_another_owner_a_non_running_run_or_a_pending_cancel",
+    "pending_wakes_lists_a_waiting_run_once_every_child_is_terminal",
+    "wake_run_admits_under_the_slot",
+    "claim_run_lets_a_child_past_its_waiting_parent",
+    "cancel_waiting_run_cancels_its_steps",
+    "pending_commands_lists_a_waiting_runs_cancel",
 ];
 
 /// Runs one case by name against an already-loaded store.
@@ -2137,6 +2158,66 @@ async fn run_case_inline<S: WriteStore>(name: &str, store: &S) {
         }
         "close_out_accepted_refusals_write_nothing" => {
             boxed(close_out_accepted_refusals_write_nothing, store).await;
+        }
+        "waiting_holds_no_slot_and_still_overlaps" => {
+            boxed(waiting_holds_no_slot_and_still_overlaps, store).await;
+        }
+        "create_run_records_the_parent_link" => {
+            boxed(create_run_records_the_parent_link, store).await;
+        }
+        "a_waiting_run_is_live_everywhere_a_live_run_is" => {
+            boxed(a_waiting_run_is_live_everywhere_a_live_run_is, store).await;
+        }
+        "replace_graph_stores_a_subgraph_node" => {
+            boxed(replace_graph_stores_a_subgraph_node, store).await;
+        }
+        "replace_graph_refuses_a_bad_subgraph_node" => {
+            boxed(replace_graph_refuses_a_bad_subgraph_node, store).await;
+        }
+        "delete_workspace_refuses_a_graph_a_subgraph_node_holds" => {
+            boxed(
+                delete_workspace_refuses_a_graph_a_subgraph_node_holds,
+                store,
+            )
+            .await;
+        }
+        "create_phase_refuses_a_bad_subgraph_reference" => {
+            boxed(create_phase_refuses_a_bad_subgraph_reference, store).await;
+        }
+        "item_children_lists_the_live_parent_links" => {
+            boxed(item_children_lists_the_live_parent_links, store).await;
+        }
+        "child_runs_lists_a_parent_runs_children" => {
+            boxed(child_runs_lists_a_parent_runs_children, store).await;
+        }
+        "wait_run_releases_the_lease_and_keeps_the_box" => {
+            boxed(wait_run_releases_the_lease_and_keeps_the_box, store).await;
+        }
+        "wait_run_refuses_another_owner_a_non_running_run_or_a_pending_cancel" => {
+            boxed(
+                wait_run_refuses_another_owner_a_non_running_run_or_a_pending_cancel,
+                store,
+            )
+            .await;
+        }
+        "pending_wakes_lists_a_waiting_run_once_every_child_is_terminal" => {
+            boxed(
+                pending_wakes_lists_a_waiting_run_once_every_child_is_terminal,
+                store,
+            )
+            .await;
+        }
+        "wake_run_admits_under_the_slot" => {
+            boxed(wake_run_admits_under_the_slot, store).await;
+        }
+        "claim_run_lets_a_child_past_its_waiting_parent" => {
+            boxed(claim_run_lets_a_child_past_its_waiting_parent, store).await;
+        }
+        "cancel_waiting_run_cancels_its_steps" => {
+            boxed(cancel_waiting_run_cancels_its_steps, store).await;
+        }
+        "pending_commands_lists_a_waiting_runs_cancel" => {
+            boxed(pending_commands_lists_a_waiting_runs_cancel, store).await;
         }
         other => panic!("unknown conformance case `{other}`; CASES and run_case disagree"),
     }
@@ -7848,6 +7929,8 @@ fn new_phase(graph: StepGraphId, position: i32, name: &str) -> StepGraphPhase {
         deadline_seconds: None,
         judge_agent_id: None,
         judge_model: None,
+        subgraph_graph_id: None,
+        subgraph_source: None,
         updated_at: Utc::now(),
     }
 }
@@ -10063,6 +10146,8 @@ fn new_run(project: ProjectId, item: ItemId, scope: Vec<RepoId>) -> NewRun {
         batch_id: None,
         workspace_id: None,
         target: None,
+        parent_run_id: None,
+        parent_step_id: None,
     }
 }
 
@@ -12593,6 +12678,1055 @@ async fn a_stopped_run_holds_no_slot_but_still_overlaps<S: WriteStore>(store: &S
     );
 }
 
+/// MOD-143 S1: a `waiting` run consumes no compute, so it holds no slot, but it keeps its trees,
+/// so it still refuses an overlapping scope, as a `stopped` run does in
+/// `a_stopped_run_holds_no_slot_but_still_overlaps`. It is live: its item admits no second run
+/// and reads `running` (S2).
+async fn waiting_holds_no_slot_and_still_overlaps<S: WriteStore>(store: &S) {
+    const CASE: &str = "waiting_holds_no_slot_and_still_overlaps";
+    let owner = Uuid::now_v7();
+    let at = seam_clock();
+    let version = fixture_box_row(store, CASE).await.edit_version;
+    applied(
+        CASE,
+        store
+            .set_queue_setting(
+                QueueTarget::Box(ids::BOX),
+                QueueSetting::MaxConcurrentItems,
+                json!(1),
+                QueueToken::EditVersion(version),
+            )
+            .await
+            .expect(CASE),
+    );
+    let repo = store
+        .create_repo(new_repo(ids::PROJECT_HTUI, "core", true))
+        .await
+        .expect(CASE)
+        .id;
+    let other_repo = store
+        .create_repo(new_repo(ids::PROJECT_HTUI, "web", false))
+        .await
+        .expect(CASE)
+        .id;
+    let a = store
+        .create_run(new_run(ids::PROJECT_HTUI, ids::HTUI_ANA_2, vec![repo]))
+        .await
+        .expect(CASE)
+        .id;
+    assert_eq!(
+        store
+            .claim_run(a, ids::BOX, owner, at, LEASE)
+            .await
+            .expect(CASE),
+        Claim::Admitted,
+        "{CASE}: A takes the box's one slot"
+    );
+    assert!(
+        store
+            .transition_run(a, RunStatus::Running, RunStatus::Waiting, at)
+            .await
+            .expect(CASE),
+        "{CASE}: A parks at a subgraph node"
+    );
+
+    let overlapping = mint_tagged(CASE, store, "Overlapping", &[]).await;
+    let c = store
+        .create_run(new_run(ids::PROJECT_HTUI, overlapping, vec![repo]))
+        .await
+        .expect(CASE)
+        .id;
+    assert_eq!(
+        store
+            .claim_run(c, ids::BOX, owner, at, LEASE)
+            .await
+            .expect(CASE),
+        Claim::Overlaps {
+            with: a,
+            rule: OverlapRule::NotIsolated
+        },
+        "{CASE}: a waiting run still holds the trees of its repo_scope"
+    );
+    let b = store
+        .create_run(new_run(
+            ids::PROJECT_HTUI,
+            ids::HTUI_CLEAN_1,
+            vec![other_repo],
+        ))
+        .await
+        .expect(CASE)
+        .id;
+    assert_eq!(
+        store
+            .claim_run(b, ids::BOX, owner, at, LEASE)
+            .await
+            .expect(CASE),
+        Claim::Admitted,
+        "{CASE}: but it holds no slot, so a run on another repo takes the box's one slot"
+    );
+
+    let second = new_run(ids::PROJECT_HTUI, ids::HTUI_ANA_2, Vec::new());
+    let second_id = second.id;
+    let refused = store.create_run(second).await;
+    let expected = not_startable(CASE, store, ids::HTUI_ANA_2, ItemState::Running).await;
+    assert!(
+        matches!(&refused, Err(StoreError::Constraint(sentence)) if *sentence == expected),
+        "{CASE}: a waiting run is live, so its item takes no second run, got {refused:?}"
+    );
+    assert_eq!(
+        store.run(second_id).await.expect(CASE),
+        None,
+        "{CASE}: and the refusal wrote no run"
+    );
+    assert_eq!(
+        state_of(CASE, store, ids::HTUI_ANA_2).await,
+        ItemState::Running,
+        "{CASE}: the item over a waiting run reads `running` (S2)"
+    );
+}
+
+/// MOD-143 S4, S5: `create_run` writes a child run's parent pair, and `run` and `runs` read it
+/// back. Each link refusal is a `Constraint` in its sentence and writes no run: a half pair, an
+/// unknown step, a step of another run, a step that is not a `subgraph` step, and a second child
+/// of one `(step, item)`.
+async fn create_run_records_the_parent_link<S: WriteStore>(store: &S) {
+    const CASE: &str = "create_run_records_the_parent_link";
+    let owner = Uuid::now_v7();
+    let at = seam_clock();
+    let (parent, first) = leased_step(CASE, store, owner, at).await;
+    let step = store
+        .create_step(role_step(parent, 1, StepRole::Subgraph, None, None))
+        .await
+        .expect(CASE)
+        .id;
+    let child_item = mint_tagged(CASE, store, "Child", &[]).await;
+    let child = store
+        .create_run(NewRun {
+            parent_run_id: Some(parent),
+            parent_step_id: Some(step),
+            ..new_run(ids::PROJECT_HTUI, child_item, Vec::new())
+        })
+        .await
+        .expect(CASE);
+    assert_eq!(
+        (child.parent_run_id, child.parent_step_id),
+        (Some(parent), Some(step)),
+        "{CASE}: create_run answers the pair it wrote"
+    );
+    assert_eq!(
+        run_row(CASE, store, child.id).await,
+        child,
+        "{CASE}: run() reads the child back, pair included"
+    );
+    let summaries = store.runs(child_item).await.expect(CASE);
+    assert_eq!(
+        summaries
+            .iter()
+            .map(|run| (run.id, run.parent_run_id, run.parent_step_id))
+            .collect::<Vec<_>>(),
+        vec![(child.id, Some(parent), Some(step))],
+        "{CASE}: runs() carries the pair"
+    );
+    let parent_summary = store.runs(ids::HTUI_ANA_2).await.expect(CASE);
+    assert!(
+        parent_summary
+            .iter()
+            .find(|run| run.id == parent)
+            .is_some_and(|run| run.parent_run_id.is_none() && run.parent_step_id.is_none()),
+        "{CASE}: a run that is no child reads no pair"
+    );
+
+    let other = mint_tagged(CASE, store, "Other", &[]).await;
+    let unknown = StepId::new();
+    for (run, link_step, sentence, what) in [
+        (
+            Some(parent),
+            None,
+            crate::store::traits::child_run_half_linked(),
+            "a parent run without its step",
+        ),
+        (
+            None,
+            Some(step),
+            crate::store::traits::child_run_half_linked(),
+            "a parent step without its run",
+        ),
+        (
+            Some(parent),
+            Some(unknown),
+            references_no_row("run.parent_step_id", unknown, "run_step"),
+            "an unknown step",
+        ),
+        (
+            Some(ids::RUN_1),
+            Some(step),
+            crate::store::traits::child_run_step_elsewhere(step, ids::RUN_1),
+            "a step of another run",
+        ),
+        (
+            Some(parent),
+            Some(first),
+            crate::store::traits::child_run_not_subgraph(first),
+            "a step that is not a subgraph step",
+        ),
+    ] {
+        let new = NewRun {
+            parent_run_id: run,
+            parent_step_id: link_step,
+            ..new_run(ids::PROJECT_HTUI, other, Vec::new())
+        };
+        let id = new.id;
+        assert_eq!(
+            store.create_run(new).await,
+            Err(StoreError::Constraint(sentence)),
+            "{CASE}: {what} is refused"
+        );
+        assert_eq!(
+            store.run(id).await.expect(CASE),
+            None,
+            "{CASE}: {what} wrote no run"
+        );
+    }
+
+    // A second child of one `(step, item)`: the first ends, so the item is startable again and
+    // only the link refuses.
+    store
+        .finish_run(child.id, RunStatus::Cancelled, None, at)
+        .await
+        .expect(CASE);
+    let again = NewRun {
+        parent_run_id: Some(parent),
+        parent_step_id: Some(step),
+        ..new_run(ids::PROJECT_HTUI, child_item, Vec::new())
+    };
+    let again_id = again.id;
+    assert_eq!(
+        store.create_run(again).await,
+        Err(StoreError::Constraint(
+            crate::store::traits::child_run_exists(step, child_item)
+        )),
+        "{CASE}: a step runs one child per item"
+    );
+    assert_eq!(
+        store.run(again_id).await.expect(CASE),
+        None,
+        "{CASE}: the duplicate wrote no run"
+    );
+}
+
+/// MOD-143 S1, S3: a `waiting` run is live wherever a live run is counted: its workspace lists it
+/// in `workspace_live_runs`, `workspace_run_counts` counts it as `waiting` (live, and held only
+/// under a stop), and its status is on the top bar (`active_runs`' filter) and active (the whole
+/// of `cancel_enabled`'s rule).
+async fn a_waiting_run_is_live_everywhere_a_live_run_is<S: WriteStore>(store: &S) {
+    const CASE: &str = "a_waiting_run_is_live_everywhere_a_live_run_is";
+    let owner = Uuid::now_v7();
+    let at = seam_clock();
+    let workspace = ids::WORKSPACE_PLATFORM;
+    let run = create_scoped_run(CASE, store, ids::HTUI_CLEAN_1, Some(workspace)).await;
+    assert_eq!(
+        store
+            .claim_run(run, ids::BOX, owner, at, LEASE)
+            .await
+            .expect(CASE),
+        Claim::Admitted,
+        "{CASE}: the run starts"
+    );
+    let before = store
+        .workspace_run_counts()
+        .await
+        .expect(CASE)
+        .into_iter()
+        .find(|row| row.workspace_id == workspace)
+        .unwrap_or_else(|| panic!("{CASE}: the workspace is counted"));
+    assert!(
+        store
+            .transition_run(run, RunStatus::Running, RunStatus::Waiting, at)
+            .await
+            .expect(CASE),
+        "{CASE}: the run parks at a subgraph node"
+    );
+
+    let listed = store.workspace_live_runs(workspace).await.expect(CASE);
+    assert!(
+        listed
+            .iter()
+            .any(|row| row.id == run && row.status == RunStatus::Waiting),
+        "{CASE}: workspace_live_runs lists the waiting run, got {listed:?}"
+    );
+    let after = store
+        .workspace_run_counts()
+        .await
+        .expect(CASE)
+        .into_iter()
+        .find(|row| row.workspace_id == workspace)
+        .unwrap_or_else(|| panic!("{CASE}: the workspace is counted"));
+    assert_eq!(
+        (after.waiting, after.running),
+        (before.waiting + 1, before.running - 1),
+        "{CASE}: the run moved from running to waiting"
+    );
+    assert_eq!(after.live(), before.live(), "{CASE}: and is still live");
+    assert_eq!(
+        after.held(),
+        before.held(),
+        "{CASE}: no stop, so nothing more is held"
+    );
+
+    let row = run_row(CASE, store, run).await;
+    assert!(
+        row.status.is_active() && row.status.on_top_bar(),
+        "{CASE}: a waiting run is cancellable and counts on the top bar"
+    );
+    assert_eq!(row.finished_at, None, "{CASE}: and has not finished");
+}
+
+// ------------------------------------------------------------------------------------------
+// MOD-143 T3: the store operations of the wait. `item_children` and `child_runs` read a parent's
+// children, `wait_run` parks a run at its subgraph node, `pending_wakes` and `wake_run` wake it
+// once every child is terminal, `cancel_waiting_run` cancels it lease-less, `claim_run` lets a
+// child past its waiting parent (S9), and `pending_commands` lists a waiting run's cancel.
+// ------------------------------------------------------------------------------------------
+
+/// MOD-143 T3: a running `subgraph` step of `run` at position 1.
+async fn subgraph_step<S: WriteStore>(case: &str, store: &S, run: RunId) -> StepId {
+    let step = store
+        .create_step(role_step(run, 1, StepRole::Subgraph, None, None))
+        .await
+        .expect(case)
+        .id;
+    assert!(
+        store
+            .transition_step(step, StepStatus::Pending, StepStatus::Running, seam_clock())
+            .await
+            .expect(case),
+        "{case}: the subgraph step runs"
+    );
+    step
+}
+
+/// MOD-143 T3: a fresh item's run from `workspace` over `scope`, claimed by `owner`, with a
+/// running `subgraph` step, then parked `waiting` by [`WriteStore::wait_run`].
+async fn waiting_parent<S: WriteStore>(
+    case: &str,
+    store: &S,
+    owner: Uuid,
+    workspace: Option<WorkspaceId>,
+    scope: Vec<RepoId>,
+) -> (RunId, StepId) {
+    let item = minted(case, store, "subgraph parent").await;
+    let run = store
+        .create_run(NewRun {
+            workspace_id: workspace,
+            ..new_run(ids::PROJECT_HTUI, item, scope)
+        })
+        .await
+        .expect(case)
+        .id;
+    assert_eq!(
+        store
+            .claim_run(run, ids::BOX, owner, seam_clock(), LEASE)
+            .await
+            .expect(case),
+        Claim::Admitted,
+        "{case}: the parent run is claimed"
+    );
+    let step = subgraph_step(case, store, run).await;
+    assert!(
+        store.wait_run(run, owner).await.expect(case),
+        "{case}: the parent waits on its children"
+    );
+    (run, step)
+}
+
+/// MOD-143 T3: a queued child run of a fresh item under `parent`'s subgraph `step`.
+async fn child_run_of<S: WriteStore>(
+    case: &str,
+    store: &S,
+    parent: RunId,
+    step: StepId,
+    scope: Vec<RepoId>,
+) -> RunId {
+    let item = minted(case, store, "subgraph child").await;
+    store
+        .create_run(NewRun {
+            parent_run_id: Some(parent),
+            parent_step_id: Some(step),
+            ..new_run(ids::PROJECT_HTUI, item, scope)
+        })
+        .await
+        .expect(case)
+        .id
+}
+
+/// MOD-143 T3: `item_children` lists the items whose live `parent` link points at the item, each
+/// as `items()` projects it, by item id. A tombstoned link is left out, and a child's `state()`
+/// reads its latest run. An unknown item, or one without children, answers none.
+async fn item_children_lists_the_live_parent_links<S: WriteStore>(store: &S) {
+    const CASE: &str = "item_children_lists_the_live_parent_links";
+    let parent = minted(CASE, store, "subgraph parent").await;
+    let mut linked = Vec::new();
+    for title in ["queued child", "cancelled child", "withdrawn child"] {
+        let child = minted(CASE, store, title).await;
+        let (run, step) = agent_step(CASE, store, ids::PROJECT_HTUI, child, None).await;
+        propose_unleased(store, child, LinkKind::Parent, parent, step)
+            .await
+            .expect(CASE);
+        linked.push((child, run, step));
+    }
+    let [
+        (queued_child, _, _),
+        (cancelled_child, cancelled_run, _),
+        (gone_child, _, gone_step),
+    ] = linked[..]
+    else {
+        unreachable!("{CASE}: three children")
+    };
+    store
+        .finish_run(cancelled_run, RunStatus::Cancelled, None, seam_clock())
+        .await
+        .expect(CASE);
+    withdraw_unleased(CASE, store, gone_child, LinkKind::Parent, parent, gone_step).await;
+    minted(CASE, store, "unlinked item").await;
+
+    let children = store.item_children(parent).await.expect(CASE);
+    let mut expected = vec![queued_child, cancelled_child];
+    expected.sort_unstable();
+    assert_eq!(
+        children.iter().map(|child| child.id).collect::<Vec<_>>(),
+        expected,
+        "{CASE}: the live parent links' children, by item id; the tombstoned one is left out"
+    );
+    let listed = store
+        .items(&platform_scope(), &ItemFilter::default())
+        .await
+        .expect(CASE);
+    for child in &children {
+        let row = listed
+            .iter()
+            .find(|row| row.id == child.id)
+            .unwrap_or_else(|| panic!("{CASE}: items() lists the child {}", child.id));
+        assert_eq!(child, row, "{CASE}: each child as items() projects it");
+    }
+    let state = |id: ItemId| {
+        children
+            .iter()
+            .find(|child| child.id == id)
+            .map(ItemSummary::state)
+    };
+    assert_eq!(
+        state(queued_child),
+        Some(ItemState::Queued),
+        "{CASE}: a child reads its queued latest run"
+    );
+    assert_eq!(
+        state(cancelled_child),
+        Some(ItemState::Open),
+        "{CASE}: a cancelled run is skipped, as items() skips it"
+    );
+    assert_eq!(
+        store.item_children(ItemId::new()).await.expect(CASE),
+        Vec::new(),
+        "{CASE}: an unknown parent has no children"
+    );
+    assert_eq!(
+        store.item_children(queued_child).await.expect(CASE),
+        Vec::new(),
+        "{CASE}: an item no link points at has no children"
+    );
+}
+
+/// MOD-143 T3: `child_runs` answers every run whose `parent_run_id` is the run, whole rows, in
+/// `(queued_at, id)` order, a terminal child included. A run without children answers none.
+async fn child_runs_lists_a_parent_runs_children<S: WriteStore>(store: &S) {
+    const CASE: &str = "child_runs_lists_a_parent_runs_children";
+    let owner = Uuid::now_v7();
+    let (parent, step) = waiting_parent(CASE, store, owner, None, Vec::new()).await;
+    let first = child_run_of(CASE, store, parent, step, Vec::new()).await;
+    let second = child_run_of(CASE, store, parent, step, Vec::new()).await;
+    store
+        .finish_run(second, RunStatus::Cancelled, None, seam_clock())
+        .await
+        .expect(CASE);
+    let mut expected = Vec::new();
+    for run in [first, second] {
+        expected.push(run_row(CASE, store, run).await);
+    }
+    expected.sort_unstable_by_key(|run| (run.queued_at, run.id));
+    assert_eq!(
+        store.child_runs(parent).await.expect(CASE),
+        expected,
+        "{CASE}: both children, whole rows, in (queued_at, id) order"
+    );
+    assert_eq!(
+        store.child_runs(first).await.expect(CASE),
+        Vec::new(),
+        "{CASE}: a child has no children"
+    );
+    assert_eq!(
+        store.child_runs(RunId::new()).await.expect(CASE),
+        Vec::new(),
+        "{CASE}: an unknown run has none"
+    );
+}
+
+/// MOD-143 T3: `wait_run` moves the owner's `running` run to `waiting` and releases its lease as
+/// `release_lease` does, keeping `executing_box_id` and `lease_box_id`. No step moves: the
+/// subgraph step stays `running`. The item reads `running` (S2).
+async fn wait_run_releases_the_lease_and_keeps_the_box<S: WriteStore>(store: &S) {
+    const CASE: &str = "wait_run_releases_the_lease_and_keeps_the_box";
+    let owner = Uuid::now_v7();
+    let item = minted(CASE, store, "waits").await;
+    let run = claimed_in(CASE, store, item, None, owner).await;
+    let step = subgraph_step(CASE, store, run).await;
+    store
+        .create_step(new_run_step(run, 2, 1, 0))
+        .await
+        .expect(CASE);
+    let steps_before = store.run_steps(run).await.expect(CASE);
+
+    assert!(
+        store.wait_run(run, owner).await.expect(CASE),
+        "{CASE}: the owner parks its running run"
+    );
+    let waiting = run_row(CASE, store, run).await;
+    assert_eq!(
+        (waiting.status, waiting.finished_at),
+        (RunStatus::Waiting, None),
+        "{CASE}: the run waits, and has not finished"
+    );
+    assert_eq!(
+        (waiting.executing_box_id, waiting.lease_box_id),
+        (Some(ids::BOX), Some(ids::BOX)),
+        "{CASE}: the executing box and the lease's box are kept"
+    );
+    assert_leased_for(
+        CASE,
+        &waiting,
+        TimeDelta::zero(),
+        "the lease is released at the store's now",
+    );
+    assert!(
+        !store.refresh_lease(run, owner, LEASE).await.expect(CASE),
+        "{CASE}: the owner is cleared, so its heartbeat matches no row"
+    );
+    assert_eq!(
+        store.run_steps(run).await.expect(CASE),
+        steps_before,
+        "{CASE}: no step moves"
+    );
+    assert_eq!(
+        step_row(CASE, store, run, step).await.status,
+        StepStatus::Running,
+        "{CASE}: the subgraph step stays running"
+    );
+    assert_eq!(
+        state_of(CASE, store, item).await,
+        ItemState::Running,
+        "{CASE}: the item over a waiting run reads `running` (S2)"
+    );
+}
+
+/// MOD-143 T3: `wait_run` answers `false` and writes nothing for another owner, a run that is not
+/// `running`, and a run with a pending cancel (the cancel wins, as in `stop_run`). An unknown run
+/// is `NotFound`.
+async fn wait_run_refuses_another_owner_a_non_running_run_or_a_pending_cancel<S: WriteStore>(
+    store: &S,
+) {
+    const CASE: &str = "wait_run_refuses_another_owner_a_non_running_run_or_a_pending_cancel";
+    let (owner, stranger) = (Uuid::now_v7(), Uuid::now_v7());
+    let unknown = RunId::new();
+    assert_eq!(
+        store.wait_run(unknown, owner).await,
+        Err(StoreError::NotFound {
+            entity: "run",
+            id: unknown.to_string(),
+        }),
+        "{CASE}: an unknown run is NotFound"
+    );
+
+    let item = minted(CASE, store, "refused wait").await;
+    let run = claimed_in(CASE, store, item, None, owner).await;
+    subgraph_step(CASE, store, run).await;
+    let running = run_row(CASE, store, run).await;
+    let refused = async |what: &str, run: RunId, owner: Uuid| {
+        let before = run_row(CASE, store, run).await;
+        assert!(
+            !store.wait_run(run, owner).await.expect(CASE),
+            "{CASE}: {what}: refused"
+        );
+        assert_eq!(
+            run_row(CASE, store, run).await,
+            before,
+            "{CASE}: {what}: and nothing is written"
+        );
+    };
+    refused("another owner", run, stranger).await;
+    let queued_item = minted(CASE, store, "queued").await;
+    let queued = create_scoped_run(CASE, store, queued_item, None).await;
+    refused("a queued run", queued, owner).await;
+
+    let CancelRequest::Inserted(cancel) = cancel_of(CASE, store, run).await else {
+        panic!("{CASE}: the running run's cancel writes its row");
+    };
+    refused("a pending cancel", run, owner).await;
+    assert_eq!(
+        run_row(CASE, store, run).await,
+        running,
+        "{CASE}: the run is still running"
+    );
+    assert!(
+        store
+            .resolve_command(cancel, RunCommandStatus::Refused, Some("test".to_owned()))
+            .await
+            .expect(CASE),
+        "{CASE}: the cancel is resolved"
+    );
+    assert!(
+        store.wait_run(run, owner).await.expect(CASE),
+        "{CASE}: the owner's wait now goes through"
+    );
+    refused("a waiting run", run, owner).await;
+}
+
+/// MOD-143 T3: `pending_wakes(box)` lists a `waiting` run executing on the box once every child
+/// is terminal and its workspace has no stop row, in `(queued_at, id)` order. A live child hides
+/// it, a stop row hides it, and another box does not list it.
+async fn pending_wakes_lists_a_waiting_run_once_every_child_is_terminal<S: WriteStore>(store: &S) {
+    const CASE: &str = "pending_wakes_lists_a_waiting_run_once_every_child_is_terminal";
+    let owner = Uuid::now_v7();
+    let at = seam_clock();
+    let workspace = fresh_workspace(CASE, store, "wakes").await;
+    let (parent, step) = waiting_parent(CASE, store, owner, Some(workspace), Vec::new()).await;
+    let first = child_run_of(CASE, store, parent, step, Vec::new()).await;
+    let second = child_run_of(CASE, store, parent, step, Vec::new()).await;
+    let (lone, _) = waiting_parent(CASE, store, owner, None, Vec::new()).await;
+    let wakes = async || {
+        store
+            .pending_wakes(ids::BOX)
+            .await
+            .expect(CASE)
+            .into_iter()
+            .filter(|run| [parent, lone].contains(run))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        wakes().await,
+        vec![lone],
+        "{CASE}: a live child hides its parent; a waiting run without children is listed"
+    );
+    store
+        .finish_run(first, RunStatus::Cancelled, None, at)
+        .await
+        .expect(CASE);
+    assert_eq!(
+        wakes().await,
+        vec![lone],
+        "{CASE}: one live child still hides it"
+    );
+    store
+        .finish_run(second, RunStatus::Cancelled, None, at)
+        .await
+        .expect(CASE);
+    let mut both = vec![
+        (run_row(CASE, store, parent).await.queued_at, parent),
+        (run_row(CASE, store, lone).await.queued_at, lone),
+    ];
+    both.sort_unstable();
+    let both: Vec<RunId> = both.into_iter().map(|(_, run)| run).collect();
+    assert_eq!(
+        wakes().await,
+        both,
+        "{CASE}: every child terminal, the parent is listed, in (queued_at, id) order"
+    );
+    store
+        .stop_workspace(workspace, StopMode::Graceful, ids::USER, at)
+        .await
+        .expect(CASE);
+    assert_eq!(wakes().await, vec![lone], "{CASE}: a stop row hides it");
+    assert!(
+        store.resume_workspace(workspace).await.expect(CASE),
+        "{CASE}: the workspace resumes"
+    );
+    assert_eq!(wakes().await, both, "{CASE}: and it is listed again");
+    assert_eq!(
+        store.pending_wakes(BoxId::new()).await.expect(CASE),
+        Vec::new(),
+        "{CASE}: another box lists none of them"
+    );
+}
+
+/// MOD-143 T3: `wake_run` is one admission. A TTL out of range is `Constraint`, then an unknown
+/// run, then an unknown box, is `NotFound`. `NotClaimable` for a live child, another box or a
+/// pending cancel; then `WorkspaceStopped`, which writes nothing; then `SlotFull`, which leaves the
+/// run `waiting`; then `Admitted`: `running`, the lease taken as `take_lease` takes it.
+async fn wake_run_admits_under_the_slot<S: WriteStore>(store: &S) {
+    const CASE: &str = "wake_run_admits_under_the_slot";
+    let (owner, waker) = (Uuid::now_v7(), Uuid::now_v7());
+    let at = seam_clock();
+    for ttl in [
+        TimeDelta::microseconds(-1),
+        MAX_LEASE_TTL + TimeDelta::microseconds(1),
+    ] {
+        let answer = store.wake_run(RunId::new(), ids::BOX, waker, ttl).await;
+        assert!(
+            matches!(answer, Err(StoreError::Constraint(_))),
+            "{CASE}: a TTL out of range is Constraint before any read, got {answer:?}"
+        );
+    }
+    let unknown = RunId::new();
+    assert_eq!(
+        store.wake_run(unknown, ids::BOX, waker, LEASE).await,
+        Err(StoreError::NotFound {
+            entity: "run",
+            id: unknown.to_string(),
+        }),
+        "{CASE}: an unknown run is NotFound"
+    );
+
+    let workspace = fresh_workspace(CASE, store, "woken").await;
+    let (run, step) = waiting_parent(CASE, store, owner, Some(workspace), Vec::new()).await;
+    let nowhere = BoxId::new();
+    assert_eq!(
+        store.wake_run(run, nowhere, waker, LEASE).await,
+        Err(StoreError::NotFound {
+            entity: "box",
+            id: nowhere.to_string(),
+        }),
+        "{CASE}: an unknown box is NotFound"
+    );
+    let child = child_run_of(CASE, store, run, step, Vec::new()).await;
+    let waiting = run_row(CASE, store, run).await;
+    let refused = async |what: &str, box_id: BoxId, expected: Claim| {
+        assert_eq!(
+            store.wake_run(run, box_id, waker, LEASE).await.expect(CASE),
+            expected,
+            "{CASE}: {what}"
+        );
+        assert_eq!(
+            run_row(CASE, store, run).await,
+            waiting,
+            "{CASE}: {what}: nothing is written"
+        );
+    };
+    refused("a live child", ids::BOX, Claim::NotClaimable).await;
+    store
+        .finish_run(child, RunStatus::Cancelled, None, at)
+        .await
+        .expect(CASE);
+    let (elsewhere, _) = driven_child_box(CASE, store, "wake-elsewhere").await;
+    refused("another box", elsewhere, Claim::NotClaimable).await;
+    let CancelRequest::Inserted(cancel) = cancel_of(CASE, store, run).await else {
+        panic!("{CASE}: the waiting run's cancel writes its row");
+    };
+    refused("a pending cancel", ids::BOX, Claim::NotClaimable).await;
+    assert!(
+        store
+            .resolve_command(cancel, RunCommandStatus::Refused, Some("test".to_owned()))
+            .await
+            .expect(CASE),
+        "{CASE}: the cancel is resolved"
+    );
+
+    store
+        .stop_workspace(workspace, StopMode::Graceful, ids::USER, at)
+        .await
+        .expect(CASE);
+    refused(
+        "a stopped workspace",
+        ids::BOX,
+        Claim::WorkspaceStopped { workspace },
+    )
+    .await;
+    assert!(
+        store.resume_workspace(workspace).await.expect(CASE),
+        "{CASE}: the workspace resumes"
+    );
+
+    let version = fixture_box_row(store, CASE).await.edit_version;
+    applied(
+        CASE,
+        store
+            .set_queue_setting(
+                QueueTarget::Box(ids::BOX),
+                QueueSetting::MaxConcurrentItems,
+                json!(1),
+                QueueToken::EditVersion(version),
+            )
+            .await
+            .expect(CASE),
+    );
+    let filler_item = minted(CASE, store, "filler").await;
+    let filler = claimed_in(CASE, store, filler_item, None, owner).await;
+    refused(
+        "the box's one slot is taken",
+        ids::BOX,
+        Claim::SlotFull {
+            running: 1,
+            limit: 1,
+        },
+    )
+    .await;
+    assert!(
+        store.stop_run(filler, owner).await.expect(CASE),
+        "{CASE}: the filler stops and frees the slot"
+    );
+
+    assert_eq!(
+        store
+            .wake_run(run, ids::BOX, waker, LEASE)
+            .await
+            .expect(CASE),
+        Claim::Admitted,
+        "{CASE}: the run wakes"
+    );
+    let woken = run_row(CASE, store, run).await;
+    assert_eq!(
+        (woken.status, woken.executing_box_id, woken.lease_box_id),
+        (RunStatus::Running, Some(ids::BOX), Some(ids::BOX)),
+        "{CASE}: running on its box, the lease taken there"
+    );
+    assert_leased_for(CASE, &woken, LEASE, "the woken run");
+    assert!(
+        store.refresh_lease(run, waker, LEASE).await.expect(CASE),
+        "{CASE}: the waker holds the lease"
+    );
+    assert!(
+        !store.refresh_lease(run, owner, LEASE).await.expect(CASE),
+        "{CASE}: the first owner holds nothing"
+    );
+    assert_eq!(
+        store
+            .wake_run(run, ids::BOX, Uuid::now_v7(), LEASE)
+            .await
+            .expect(CASE),
+        Claim::NotClaimable,
+        "{CASE}: a second wake finds the run running"
+    );
+}
+
+/// MOD-143 S9: `claim_run`'s overlap skips the run named by the candidate's `parent_run_id`, so
+/// a child sharing its waiting parent's whole-repo scope is admitted. Every other run still
+/// overlaps: a run that is no child of it, and a second child against its running sibling.
+async fn claim_run_lets_a_child_past_its_waiting_parent<S: WriteStore>(store: &S) {
+    const CASE: &str = "claim_run_lets_a_child_past_its_waiting_parent";
+    let owner = Uuid::now_v7();
+    let at = seam_clock();
+    let repo = store
+        .create_repo(new_repo(ids::PROJECT_HTUI, "subgraph-core", true))
+        .await
+        .expect(CASE)
+        .id;
+    let (parent, step) = waiting_parent(CASE, store, owner, None, vec![repo]).await;
+    let first = child_run_of(CASE, store, parent, step, vec![repo]).await;
+    assert_eq!(
+        store
+            .claim_run(first, ids::BOX, owner, at, LEASE)
+            .await
+            .expect(CASE),
+        Claim::Admitted,
+        "{CASE}: the child is admitted past its waiting parent"
+    );
+
+    let stranger_item = minted(CASE, store, "no child").await;
+    let stranger = store
+        .create_run(new_run(ids::PROJECT_HTUI, stranger_item, vec![repo]))
+        .await
+        .expect(CASE)
+        .id;
+    let answer = store
+        .claim_run(stranger, ids::BOX, owner, at, LEASE)
+        .await
+        .expect(CASE);
+    assert!(
+        matches!(answer, Claim::Overlaps { with, .. } if with == parent),
+        "{CASE}: a run that is no child overlaps the waiting parent, got {answer:?}"
+    );
+
+    let second = child_run_of(CASE, store, parent, step, vec![repo]).await;
+    let answer = store
+        .claim_run(second, ids::BOX, owner, at, LEASE)
+        .await
+        .expect(CASE);
+    assert!(
+        matches!(answer, Claim::Overlaps { with, .. } if with == first),
+        "{CASE}: a second child overlaps its running sibling, got {answer:?}"
+    );
+}
+
+/// MOD-143 T3: `cancel_waiting_run` is `cancel_stopped_run`'s contract over `waiting`: the run and
+/// every unsettled step (the running subgraph step included) move to `cancelled` at the caller's
+/// clock, and a pending cancel is applied. It refuses a run that is not `waiting` (a stopped one
+/// included) and another box, writing nothing; `cancel_stopped_run` refuses a waiting run.
+async fn cancel_waiting_run_cancels_its_steps<S: WriteStore>(store: &S) {
+    const CASE: &str = "cancel_waiting_run_cancels_its_steps";
+    let owner = Uuid::now_v7();
+    let at = seam_clock();
+    let when = at + TimeDelta::minutes(1);
+    let unknown = RunId::new();
+    for box_id in [Some(ids::BOX), None] {
+        assert_eq!(
+            store.cancel_waiting_run(unknown, box_id, when).await,
+            Err(StoreError::NotFound {
+                entity: "run",
+                id: unknown.to_string(),
+            }),
+            "{CASE}: an unknown run is NotFound"
+        );
+    }
+
+    let item = minted(CASE, store, "cancelled while waiting").await;
+    let run = claimed_in(CASE, store, item, None, owner).await;
+    let done = done_step(CASE, store, run, (0, 1, 0), at).await;
+    let step = subgraph_step(CASE, store, run).await;
+    assert!(
+        !store
+            .cancel_waiting_run(run, Some(ids::BOX), when)
+            .await
+            .expect(CASE),
+        "{CASE}: a running run is refused"
+    );
+    assert!(
+        store.wait_run(run, owner).await.expect(CASE),
+        "{CASE}: the run waits"
+    );
+    let CancelRequest::Inserted(cancel) = cancel_of(CASE, store, run).await else {
+        panic!("{CASE}: the waiting run's cancel writes its row");
+    };
+    let waiting = run_row(CASE, store, run).await;
+    for (box_id, what) in [
+        (Some(BoxId::new()), "another box"),
+        (None, "no box, for a run that executes on one"),
+    ] {
+        assert!(
+            !store
+                .cancel_waiting_run(run, box_id, when)
+                .await
+                .expect(CASE),
+            "{CASE}: {what} is refused"
+        );
+        assert_eq!(
+            run_row(CASE, store, run).await,
+            waiting,
+            "{CASE}: {what}: nothing is written"
+        );
+    }
+    assert!(
+        !store
+            .cancel_stopped_run(run, Some(ids::BOX), when)
+            .await
+            .expect(CASE),
+        "{CASE}: cancel_stopped_run refuses a waiting run"
+    );
+    assert_eq!(
+        run_row(CASE, store, run).await,
+        waiting,
+        "{CASE}: and writes nothing"
+    );
+
+    assert!(
+        store
+            .cancel_waiting_run(run, Some(ids::BOX), when)
+            .await
+            .expect(CASE),
+        "{CASE}: the box cancels its waiting run"
+    );
+    let cancelled = run_row(CASE, store, run).await;
+    assert_eq!(
+        (
+            cancelled.status,
+            cancelled.finished_at,
+            cancelled.failure.as_deref()
+        ),
+        (RunStatus::Cancelled, Some(when), None),
+        "{CASE}: cancelled at the caller's clock, no failure"
+    );
+    let subgraph = step_row(CASE, store, run, step).await;
+    assert_eq!(
+        (subgraph.status, subgraph.finished_at),
+        (StepStatus::Cancelled, Some(when)),
+        "{CASE}: the running subgraph step is cancelled at the caller's clock"
+    );
+    assert_eq!(
+        step_row(CASE, store, run, done).await.status,
+        StepStatus::Done,
+        "{CASE}: the done step keeps its status"
+    );
+    assert!(
+        !store
+            .resolve_command(cancel, RunCommandStatus::Refused, Some("test".to_owned()))
+            .await
+            .expect(CASE),
+        "{CASE}: the pending cancel row was applied with the run"
+    );
+    assert!(
+        !store
+            .cancel_waiting_run(run, Some(ids::BOX), when)
+            .await
+            .expect(CASE),
+        "{CASE}: a second cancel finds the run cancelled"
+    );
+
+    let stopped_item = minted(CASE, store, "stopped").await;
+    let stopped = claimed_in(CASE, store, stopped_item, None, owner).await;
+    assert!(
+        store.stop_run(stopped, owner).await.expect(CASE),
+        "{CASE}: a second run stops"
+    );
+    let before = run_row(CASE, store, stopped).await;
+    assert!(
+        !store
+            .cancel_waiting_run(stopped, Some(ids::BOX), when)
+            .await
+            .expect(CASE),
+        "{CASE}: a stopped run is not waiting"
+    );
+    assert_eq!(
+        run_row(CASE, store, stopped).await,
+        before,
+        "{CASE}: and is left as it was"
+    );
+}
+
+/// MOD-143 T3: a waiting run holds no lease, so the box branch of `pending_commands` lists its
+/// cancel, whoever polls the box it executes on, and another box's poll does not. The box applies
+/// it with [`WriteStore::cancel_waiting_run`].
+async fn pending_commands_lists_a_waiting_runs_cancel<S: WriteStore>(store: &S) {
+    const CASE: &str = "pending_commands_lists_a_waiting_runs_cancel";
+    let owner = Uuid::now_v7();
+    let (run, _) = waiting_parent(CASE, store, owner, None, Vec::new()).await;
+    let CancelRequest::Inserted(listed) = cancel_of(CASE, store, run).await else {
+        panic!("{CASE}: a waiting run's cancel writes its row");
+    };
+    assert_eq!(
+        run_row(CASE, store, run).await.status,
+        RunStatus::Waiting,
+        "{CASE}: the request moves nothing"
+    );
+    assert_eq!(
+        pending_ids(CASE, store, Uuid::now_v7(), ids::BOX).await,
+        vec![listed],
+        "{CASE}: the box's poll lists the waiting run's cancel, whoever polls"
+    );
+    assert!(
+        pending_ids(CASE, store, owner, BoxId::new())
+            .await
+            .is_empty(),
+        "{CASE}: another box's poll does not"
+    );
+    assert!(
+        store
+            .cancel_waiting_run(run, Some(ids::BOX), seam_clock())
+            .await
+            .expect(CASE),
+        "{CASE}: the box applies it"
+    );
+    assert!(
+        pending_ids(CASE, store, owner, ids::BOX).await.is_empty(),
+        "{CASE}: and the cancel is no longer pending"
+    );
+}
+
 /// A queued graph run of `item` started from `workspace`, as `new_run` builds it otherwise.
 async fn create_scoped_run<S: WriteStore>(
     case: &str,
@@ -14278,6 +15412,7 @@ async fn workspace_run_counts_tally_every_workspace_and_its_stop<S: WriteStore>(
             awaiting_approval: 1,
             stopped: 1,
             stop,
+            waiting: 0,
         },
         "{CASE}: one run of each unfinished status and the stop row; never the done {done}, \
          the cancelled {cancelled} or the run without a workspace"
@@ -14291,6 +15426,7 @@ async fn workspace_run_counts_tally_every_workspace_and_its_stop<S: WriteStore>(
             awaiting_approval: 0,
             stopped: 0,
             stop: None,
+            waiting: 0,
         },
         "{CASE}: the other workspace counts its own running run, without a stop row"
     );
@@ -23354,6 +24490,10 @@ async fn run_at<S: WriteStore>(
             (RunStatus::Queued, RunStatus::Running),
             (RunStatus::Running, RunStatus::Stopped),
         ],
+        RunStatus::Waiting => &[
+            (RunStatus::Queued, RunStatus::Running),
+            (RunStatus::Running, RunStatus::Waiting),
+        ],
     };
     for &(from, next) in walk {
         assert!(
@@ -23915,6 +25055,7 @@ async fn a_finished_snapshot_defaults_a_verdict_to_concluded<S: WriteStore>(stor
         palette: false,
         plan_scope: None,
         divide: None,
+        subgraph: None,
         mcp: Vec::new(),
         commands: Vec::new(),
         env: Vec::new(),
@@ -45089,6 +46230,10 @@ async fn workspace_delete_refuses_while_a_scope_row_run_is_live<S: WriteStore>(s
                 (RunStatus::Queued, RunStatus::Running),
                 (RunStatus::Running, RunStatus::Stopped),
             ],
+            RunStatus::Waiting => &[
+                (RunStatus::Queued, RunStatus::Running),
+                (RunStatus::Running, RunStatus::Waiting),
+            ],
         };
         for &(from, next) in walk {
             assert!(
@@ -52906,6 +54051,7 @@ async fn liveness_reads_leases_stored_events_deadlines_and_windows<S: WriteStore
         palette: false,
         plan_scope: None,
         divide: None,
+        subgraph: None,
         mcp: Vec::new(),
         commands: Vec::new(),
         env: Vec::new(),
@@ -54327,6 +55473,483 @@ async fn close_out_rows_and_checklists_of_the_fixture<S: ReadStore>(store: &S) {
         .expect(CASE);
     assert_eq!(fix.status, Status::Closed, "{CASE}: FIX-1 is closed");
     assert!(fix.closable.is_empty(), "{CASE}: nothing closes it again");
+}
+
+/// MOD-143 S6: a subgraph node's two columns round-trip through `replace_graph` on a kept node (the
+/// in-place `UPDATE`) and on a new one (the shared insert), read back by `graph_body`; a kept node
+/// then clears both.
+async fn replace_graph_stores_a_subgraph_node<S: WriteStore>(store: &S) {
+    const CASE: &str = "replace_graph_stores_a_subgraph_node";
+    let (child, _) = scratch_graph(CASE, store, "sg-store-child", &["implement"]).await;
+    let (graph, phases) =
+        scratch_graph(CASE, store, "sg-store-parent", &["plan", "children"]).await;
+    let mut body = body_now(CASE, store, graph).await;
+    body.nodes[1].phase.subgraph_graph_id = Some(child);
+    body.nodes[1].phase.subgraph_source = Some(crate::model::SubgraphSource::Children);
+    let mut planned = new_phase(graph, 2, "planned");
+    planned.subgraph_graph_id = Some(child);
+    planned.subgraph_source = Some(crate::model::SubgraphSource::Planner);
+    let planned_id = planned.id;
+    body.nodes.push(bare_node(planned));
+    body.edges = vec![
+        graph_edge(graph, phases[0].id, phases[1].id, EdgeKind::Next),
+        graph_edge(graph, phases[1].id, planned_id, EdgeKind::Next),
+    ];
+    let answer = applied(
+        CASE,
+        store
+            .replace_graph(graph, body.graph.revision, body.clone())
+            .await
+            .expect(CASE),
+    );
+    for (got, want) in answer.nodes.iter().zip(&body.nodes) {
+        let want = StepGraphPhase {
+            updated_at: got.phase.updated_at,
+            ..want.phase.clone()
+        };
+        assert_eq!(
+            got.phase, want,
+            "{CASE}: `{}` round-trips its subgraph columns",
+            want.name
+        );
+    }
+    assert_eq!(
+        body_now(CASE, store, graph).await,
+        answer,
+        "{CASE}: graph_body reads the same"
+    );
+
+    let mut cleared = answer.clone();
+    cleared.nodes[1].phase.subgraph_graph_id = None;
+    cleared.nodes[1].phase.subgraph_source = None;
+    let stored = applied(
+        CASE,
+        store
+            .replace_graph(graph, answer.graph.revision, cleared)
+            .await
+            .expect(CASE),
+    );
+    assert_eq!(
+        (
+            stored.nodes[1].phase.subgraph_graph_id,
+            stored.nodes[1].phase.subgraph_source
+        ),
+        (None, None),
+        "{CASE}: a kept node clears both columns"
+    );
+    assert_eq!(
+        stored.nodes[2].phase.subgraph_source,
+        Some(crate::model::SubgraphSource::Planner),
+        "{CASE}: `planner` is stored (MOD-140 runs it)"
+    );
+
+    // `CONSTRAINT fk_step_graph_phase_subgraph` is NO ACTION: a project delete that takes both
+    // graphs passes.
+    store.delete_project(ids::PROJECT_HTUI).await.expect(CASE);
+    for gone in [graph, child] {
+        assert!(
+            store.graph_body(gone).await.expect(CASE).is_none(),
+            "{CASE}: graph {gone} went with its project"
+        );
+    }
+}
+
+/// MOD-143 S6: `replace_graph` refuses a bad subgraph node, each in the one sentence both stores
+/// give, and writes nothing: half set, split `compete`, a palette node, its own graph, an unknown
+/// graph, an override graph, and a graph the parent's scope cannot reach (a workspace graph naming
+/// another workspace's, a project graph naming another project's).
+async fn replace_graph_refuses_a_bad_subgraph_node<S: WriteStore>(store: &S) {
+    const CASE: &str = "replace_graph_refuses_a_bad_subgraph_node";
+    let (child, _) = scratch_graph(CASE, store, "sg-bad-child", &["implement"]).await;
+    let (graph, _) = scratch_graph(CASE, store, "sg-bad-parent", &["plan", "children"]).await;
+    let before = body_now(CASE, store, graph).await;
+    let refused = |edit: &dyn Fn(&mut StepGraphPhase)| {
+        let mut body = before.clone();
+        edit(&mut body.nodes[1].phase);
+        body
+    };
+    let whole = |phase: &mut StepGraphPhase| {
+        phase.subgraph_graph_id = Some(child);
+        phase.subgraph_source = Some(crate::model::SubgraphSource::Children);
+    };
+
+    let half = refused(&|phase| phase.subgraph_graph_id = Some(child));
+    constraint_exactly(
+        CASE,
+        store
+            .replace_graph(graph, before.graph.revision, half)
+            .await,
+        &subgraph_half_set("children"),
+        "a graph and no source",
+    );
+    let half = refused(&|phase| {
+        phase.subgraph_source = Some(crate::model::SubgraphSource::Children);
+    });
+    constraint_exactly(
+        CASE,
+        store
+            .replace_graph(graph, before.graph.revision, half)
+            .await,
+        &subgraph_half_set("children"),
+        "a source and no graph",
+    );
+    let compete = refused(&|phase| {
+        whole(phase);
+        phase.split = Split::Compete;
+        phase.fan_out = 2;
+    });
+    constraint_exactly(
+        CASE,
+        store
+            .replace_graph(graph, before.graph.revision, compete)
+            .await,
+        &subgraph_with_split("children", Split::Compete),
+        "split compete",
+    );
+    let mut palette = refused(&|phase| {
+        whole(phase);
+        phase.palette = true;
+    });
+    palette.edges.clear();
+    constraint_exactly(
+        CASE,
+        store
+            .replace_graph(graph, before.graph.revision, palette)
+            .await,
+        &subgraph_with_split("children", Split::None),
+        "a palette node",
+    );
+    let own = refused(&|phase| {
+        whole(phase);
+        phase.subgraph_graph_id = Some(phase.graph_id);
+    });
+    constraint_exactly(
+        CASE,
+        store.replace_graph(graph, before.graph.revision, own).await,
+        &subgraph_names_its_own_graph("children"),
+        "its own graph",
+    );
+    let unknown_id = StepGraphId::new();
+    let mut unknown = before.clone();
+    whole(&mut unknown.nodes[1].phase);
+    unknown.nodes[1].phase.subgraph_graph_id = Some(unknown_id);
+    constraint_exactly(
+        CASE,
+        store
+            .replace_graph(graph, before.graph.revision, unknown)
+            .await,
+        &references_no_row(
+            "step_graph_phase.subgraph_graph_id",
+            unknown_id,
+            "step_graph",
+        ),
+        "an unknown graph",
+    );
+    let clone = store
+        .create_step_graph(scoped_graph(
+            GraphScope::Project(ids::PROJECT_HTUI),
+            "sg-bad-override",
+            true,
+        ))
+        .await
+        .expect(CASE);
+    let mut overridden = before.clone();
+    whole(&mut overridden.nodes[1].phase);
+    overridden.nodes[1].phase.subgraph_graph_id = Some(clone.id);
+    constraint_exactly(
+        CASE,
+        store
+            .replace_graph(graph, before.graph.revision, overridden)
+            .await,
+        &subgraph_graph_is_override("children", clone.id),
+        "an override graph",
+    );
+    let elsewhere = store
+        .create_step_graph(scoped_graph(
+            GraphScope::Project(ids::PROJECT_AGY),
+            "sg-bad-elsewhere",
+            false,
+        ))
+        .await
+        .expect(CASE);
+    let mut foreign = before.clone();
+    whole(&mut foreign.nodes[1].phase);
+    foreign.nodes[1].phase.subgraph_graph_id = Some(elsewhere.id);
+    constraint_exactly(
+        CASE,
+        store
+            .replace_graph(graph, before.graph.revision, foreign)
+            .await,
+        &subgraph_graph_out_of_scope("children", elsewhere.id),
+        "another project's graph",
+    );
+    assert_eq!(
+        body_now(CASE, store, graph).await,
+        before,
+        "{CASE}: nothing was written"
+    );
+
+    // A workspace graph reaches its own workspace's graphs and the library, never another
+    // workspace's, even one its project is linked to.
+    let ours = linked_workspace(CASE, store, "sg-bad-ours", ids::PROJECT_HTUI).await;
+    let theirs = linked_workspace(CASE, store, "sg-bad-theirs", ids::PROJECT_HTUI).await;
+    let holder = store
+        .create_step_graph(scoped_graph(
+            GraphScope::Workspace(ours),
+            "sg-bad-holder",
+            false,
+        ))
+        .await
+        .expect(CASE);
+    store
+        .create_phase(&new_phase(holder.id, 0, "children"))
+        .await
+        .expect(CASE);
+    let target = store
+        .create_step_graph(scoped_graph(
+            GraphScope::Workspace(theirs),
+            "sg-bad-target",
+            false,
+        ))
+        .await
+        .expect(CASE);
+    let held = body_now(CASE, store, holder.id).await;
+    let mut across = held.clone();
+    whole(&mut across.nodes[0].phase);
+    across.nodes[0].phase.subgraph_graph_id = Some(target.id);
+    constraint_exactly(
+        CASE,
+        store
+            .replace_graph(holder.id, held.graph.revision, across)
+            .await,
+        &subgraph_graph_out_of_scope("children", target.id),
+        "another workspace's graph",
+    );
+    let mut project = held.clone();
+    whole(&mut project.nodes[0].phase);
+    constraint_exactly(
+        CASE,
+        store
+            .replace_graph(holder.id, held.graph.revision, project)
+            .await,
+        &subgraph_graph_out_of_scope("children", child),
+        "a project's graph from a workspace graph",
+    );
+    let library = store
+        .create_step_graph(scoped_graph(GraphScope::Library, "sg-bad-library", false))
+        .await
+        .expect(CASE);
+    let mut reachable = held.clone();
+    whole(&mut reachable.nodes[0].phase);
+    reachable.nodes[0].phase.subgraph_graph_id = Some(library.id);
+    applied(
+        CASE,
+        store
+            .replace_graph(holder.id, held.graph.revision, reachable)
+            .await
+            .expect(CASE),
+    );
+}
+
+/// MOD-143 R1 F3: `create_phase` runs `replace_graph`'s subgraph-reference rule on the new row,
+/// in the same sentences and order: an unknown graph, an override graph, then a graph the parent's
+/// scope cannot reach (a project graph naming another project's, a workspace graph naming another
+/// workspace's). A refusal writes nothing; a reachable graph (the library's) is taken.
+async fn create_phase_refuses_a_bad_subgraph_reference<S: WriteStore>(store: &S) {
+    const CASE: &str = "create_phase_refuses_a_bad_subgraph_reference";
+    let (graph, _) = scratch_graph(CASE, store, "sg-new-parent", &["plan"]).await;
+    let before = body_now(CASE, store, graph).await;
+    let node = |parent: StepGraphId, position: i32, child: StepGraphId| {
+        let mut phase = new_phase(parent, position, "children");
+        phase.subgraph_graph_id = Some(child);
+        phase.subgraph_source = Some(crate::model::SubgraphSource::Children);
+        phase
+    };
+
+    let unknown = StepGraphId::new();
+    constraint_exactly(
+        CASE,
+        store.create_phase(&node(graph, 1, unknown)).await,
+        &references_no_row("step_graph_phase.subgraph_graph_id", unknown, "step_graph"),
+        "an unknown graph",
+    );
+    let clone = store
+        .create_step_graph(scoped_graph(
+            GraphScope::Project(ids::PROJECT_HTUI),
+            "sg-new-override",
+            true,
+        ))
+        .await
+        .expect(CASE);
+    constraint_exactly(
+        CASE,
+        store.create_phase(&node(graph, 1, clone.id)).await,
+        &subgraph_graph_is_override("children", clone.id),
+        "an override graph",
+    );
+    let elsewhere = store
+        .create_step_graph(scoped_graph(
+            GraphScope::Project(ids::PROJECT_AGY),
+            "sg-new-elsewhere",
+            false,
+        ))
+        .await
+        .expect(CASE);
+    constraint_exactly(
+        CASE,
+        store.create_phase(&node(graph, 1, elsewhere.id)).await,
+        &subgraph_graph_out_of_scope("children", elsewhere.id),
+        "another project's graph",
+    );
+    assert_eq!(
+        body_now(CASE, store, graph).await,
+        before,
+        "{CASE}: nothing was written"
+    );
+
+    let ours = linked_workspace(CASE, store, "sg-new-ours", ids::PROJECT_HTUI).await;
+    let theirs = linked_workspace(CASE, store, "sg-new-theirs", ids::PROJECT_HTUI).await;
+    let holder = store
+        .create_step_graph(scoped_graph(
+            GraphScope::Workspace(ours),
+            "sg-new-holder",
+            false,
+        ))
+        .await
+        .expect(CASE);
+    let target = store
+        .create_step_graph(scoped_graph(
+            GraphScope::Workspace(theirs),
+            "sg-new-target",
+            false,
+        ))
+        .await
+        .expect(CASE);
+    constraint_exactly(
+        CASE,
+        store.create_phase(&node(holder.id, 0, target.id)).await,
+        &subgraph_graph_out_of_scope("children", target.id),
+        "another workspace's graph",
+    );
+    let library = store
+        .create_step_graph(scoped_graph(GraphScope::Library, "sg-new-library", false))
+        .await
+        .expect(CASE);
+    let taken = store
+        .create_phase(&node(holder.id, 0, library.id))
+        .await
+        .expect(CASE);
+    assert_eq!(
+        taken.subgraph_graph_id,
+        Some(library.id),
+        "{CASE}: a library graph is in reach of a workspace graph"
+    );
+}
+
+/// MOD-143 S6: `delete_workspace` refuses while a subgraph node of a graph that stays names one of
+/// its graphs (`CONSTRAINT fk_step_graph_phase_subgraph` does not cascade), naming the holder
+/// graph and its owner, and deletes nothing; a holder graph of the workspace itself goes with it
+/// and does not hold.
+async fn delete_workspace_refuses_a_graph_a_subgraph_node_holds<S: WriteStore>(store: &S) {
+    const CASE: &str = "delete_workspace_refuses_a_graph_a_subgraph_node_holds";
+    let workspace = linked_workspace(CASE, store, "sg-held-ws", ids::PROJECT_HTUI).await;
+    let held = store
+        .create_step_graph(scoped_graph(
+            GraphScope::Workspace(workspace),
+            "sg-held-flow",
+            false,
+        ))
+        .await
+        .expect(CASE);
+    store
+        .create_phase(&new_phase(held.id, 0, "plan"))
+        .await
+        .expect(CASE);
+    let inner = store
+        .create_step_graph(scoped_graph(
+            GraphScope::Workspace(workspace),
+            "sg-held-inner",
+            false,
+        ))
+        .await
+        .expect(CASE);
+    store
+        .create_phase(&new_phase(inner.id, 0, "children"))
+        .await
+        .expect(CASE);
+    let mut body = body_now(CASE, store, inner.id).await;
+    body.nodes[0].phase.subgraph_graph_id = Some(held.id);
+    body.nodes[0].phase.subgraph_source = Some(crate::model::SubgraphSource::Children);
+    applied(
+        CASE,
+        store
+            .replace_graph(inner.id, body.graph.revision, body)
+            .await
+            .expect(CASE),
+    );
+    let (holder, _) = scratch_graph(CASE, store, "sg-holder", &["children"]).await;
+    let mut body = body_now(CASE, store, holder).await;
+    body.nodes[0].phase.subgraph_graph_id = Some(held.id);
+    body.nodes[0].phase.subgraph_source = Some(crate::model::SubgraphSource::Children);
+    let holding = applied(
+        CASE,
+        store
+            .replace_graph(holder, body.graph.revision, body)
+            .await
+            .expect(CASE),
+    );
+    let slug = store
+        .project(ids::PROJECT_HTUI)
+        .await
+        .expect(CASE)
+        .unwrap_or_else(|| panic!("{CASE}: the fixture project"))
+        .slug;
+    let reach = store
+        .delete_reach(DeleteTarget::Workspace(workspace))
+        .await
+        .expect(CASE);
+
+    assert_eq!(
+        store.delete_workspace(workspace).await,
+        Err(StoreError::Constraint(workspace_graph_is_held_by_graph(
+            "sg-held-flow",
+            "sg-holder",
+            &format!("project `{slug}`"),
+        ))),
+        "{CASE}: a project graph's subgraph node holds the graph"
+    );
+    assert_eq!(
+        store
+            .delete_reach(DeleteTarget::Workspace(workspace))
+            .await
+            .expect(CASE),
+        reach,
+        "{CASE}: nothing was deleted"
+    );
+    assert!(
+        store.graph_body(held.id).await.expect(CASE).is_some(),
+        "{CASE}: the graph is still there"
+    );
+
+    let mut released = holding.clone();
+    released.nodes[0].phase.subgraph_graph_id = None;
+    released.nodes[0].phase.subgraph_source = None;
+    applied(
+        CASE,
+        store
+            .replace_graph(holder, holding.graph.revision, released)
+            .await
+            .expect(CASE),
+    );
+    store.delete_workspace(workspace).await.expect(CASE);
+    assert!(
+        store.graph_body(held.id).await.expect(CASE).is_none(),
+        "{CASE}: the graph went with its workspace, its in-workspace holder too"
+    );
+    assert!(
+        store.graph_body(inner.id).await.expect(CASE).is_none(),
+        "{CASE}: the in-workspace holder went too"
+    );
 }
 
 #[cfg(test)]

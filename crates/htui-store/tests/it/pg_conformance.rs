@@ -98,15 +98,19 @@ use htui_store::testkit as common;
 /// and MOD-166 M2 T2's eight re-validation cases (D3-D5, A2) make it 425,
 /// and MOD-166 M2 R1a's two amend compare-and-set cases (D3, D5) make it 427,
 /// and MOD-135 M1's five close-out cases (S1, S4, S5, S8) make it 432; MOD-166 M3 T1's four
-/// facts and showings cases make it 436, and MOD-166 M3 R1a's kept-pin case (F1) makes it 437.
-const EXPECTED_CASES: usize = 437;
+/// facts and showings cases make it 436, and MOD-166 M3 R1a's kept-pin case (F1) makes it 437,
+/// and MOD-143 T1's three waiting-run and parent-link cases (S1, S3-S5) make it 440,
+/// and MOD-143 T2's three stored-subgraph-node cases (S6) make it 443,
+/// and MOD-143 T3's nine store operations of the wait (S9, the T3 rows) make it 452,
+/// and MOD-143 R1's `create_phase` subgraph-reference case (F3) makes it 453.
+const EXPECTED_CASES: usize = 453;
 
 #[test]
 fn case_list_matches_mem_store() {
     assert_eq!(
         htui_core::store::conformance::CASES.len(),
         EXPECTED_CASES,
-        "every conformance case must run against PgStore too (437 since MOD-166 M3 R1a's kept-pin case, 436 since MOD-166 M3 T1's four facts and showings cases, 432 since MOD-135 M1's five close-out cases, 427 since MOD-166 M2 R1a's two amend compare-and-set cases, 425 since MOD-166 M2 T2's eight re-validation cases, 417 since MOD-78's `lease_holds` \
+        "every conformance case must run against PgStore too (453 since MOD-143 R1's `create_phase` subgraph-reference case, 452 since MOD-143 T3's nine store operations of the wait, 443 since MOD-143 T2's three stored-subgraph-node cases, 440 since MOD-143 T1's three waiting-run and parent-link cases, 437 since MOD-166 M3 R1a's kept-pin case, 436 since MOD-166 M3 T1's four facts and showings cases, 432 since MOD-135 M1's five close-out cases, 427 since MOD-166 M2 R1a's two amend compare-and-set cases, 425 since MOD-166 M2 T2's eight re-validation cases, 417 since MOD-78's `lease_holds` \
          case, MOD-10 M4's secret-column case, MOD-12 M2's five queue-setting cases and \
          MOD-125 M1's run-workspace and four stop-verb and four claim-gate cases and its \
          settlement and deleted-workspace cases, MOD-137's eighteen graph v2 cases and its \
@@ -1013,6 +1017,8 @@ async fn claim_run_holds_the_target_box_against_a_re_probe() {
         queued_at: at,
         batch_id: None,
         target,
+        parent_run_id: None,
+        parent_step_id: None,
     };
     let driven = pg
         .create_run(new_run(

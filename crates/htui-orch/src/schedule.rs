@@ -236,8 +236,10 @@ fn candidate(
         Cursor::Select { .. } => (u32::from(phase.judge.is_some()), true),
         // MOD-139 M2 D4: a divided node's parts round, weighed at the parts it runs at once.
         Cursor::Parts { .. } => (crate::divide::parts_width(snapshot, steps, phase), true),
+        // MOD-143 S12: a subgraph node starts no session and works in no tree of the run.
         Cursor::Decide { .. }
         | Cursor::Loop { .. }
+        | Cursor::Children { .. }
         | Cursor::Rest {
             status: StepStatus::Failed,
             ..
@@ -795,6 +797,52 @@ mod tests {
             ),
             PassPlan::Wait,
             "`b` in flight is unfinished"
+        );
+    }
+
+    /// MOD-143 S12: a `Children` cursor weighs 0, touches no tree, and never waits on the
+    /// producers of its node's inputs (rule (e)): it starts no session and reads no input.
+    #[test]
+    fn a_children_cursor_weighs_nothing_and_never_waits_on_inputs() {
+        let mut snapshot = diamond();
+        for phase in &mut snapshot.phases {
+            phase.isolation = Isolation::Worktree;
+        }
+        snapshot.phases[2].role = htui_core::model::NodeRole::Subgraph;
+        snapshot.phases[2].input_kinds = vec!["b".into()];
+        snapshot.settings.max_parallel_sessions = 1;
+        let a = done(&snapshot, "a");
+        let mut kids = row(&snapshot, "c", 1, StepStatus::Running);
+        kids.role = StepRole::Subgraph;
+        let steps = [a, kids.clone()];
+        let children = Cursor::Children { step: kids.id };
+        let PassPlan::Admit(admitted) = plan_pass(
+            &snapshot,
+            &steps,
+            RunStatus::Running,
+            &[create(1), children.clone()],
+            &BTreeMap::new(),
+        ) else {
+            panic!("both are admitted");
+        };
+        assert_eq!(
+            admitted,
+            [
+                (create(1), 1, flight(1, false, false)),
+                (children.clone(), 2, flight(0, false, false)),
+            ],
+            "weight 0 fits beside a full cap, and `b`'s kind is not waited on"
+        );
+        assert_eq!(
+            plan_pass(
+                &snapshot,
+                &steps,
+                RunStatus::Running,
+                std::slice::from_ref(&children),
+                &[(1, flight(1, true, false))].into_iter().collect(),
+            ),
+            PassPlan::Admit(vec![(children, 2, flight(0, false, false))]),
+            "`b` in flight holds nothing back"
         );
     }
 

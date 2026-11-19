@@ -1080,6 +1080,7 @@ mod tests {
             awaiting_approval: parked,
             stopped: 0,
             stop: stop.map(|mode| stop_row(workspace, mode)),
+            waiting: 0,
         }
     }
 

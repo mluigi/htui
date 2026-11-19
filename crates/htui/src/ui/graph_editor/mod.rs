@@ -52,7 +52,7 @@ use self::links::Links;
 use self::node_form::{FormKeys, ListFocus, NodeForm, NodeRow, NodeTarget, PartOpen};
 use self::part_form::{PartForm, PartRow};
 use crate::app::{Ctx, Handled};
-use crate::catalogue::{EditorSettings, PersonaSummary};
+use crate::catalogue::{CatalogueSnapshot, EditorSettings, PersonaSummary};
 use crate::keys::{Act, Hint, HintSpec, Keys, Stack, views};
 use crate::store_worker::{StoreReply, StoreRequest};
 use crate::templates::TemplatesSnapshot;
@@ -77,6 +77,51 @@ pub(crate) struct Lookups {
     /// The templates the graph's scope may use, every version; `None` until
     /// `StoreReply::Templates` arrived.
     pub(crate) templates: Option<Vec<PromptTemplate>>,
+}
+
+/// MOD-143 T5 (F3): a graph a subgraph node may name, as the scope's catalogue holds it: the
+/// canvas names a node's child graph by it, and the notes judge its nesting by it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct KnownGraph {
+    /// `step_graph.id`.
+    pub(crate) id: StepGraphId,
+    /// `step_graph.name`.
+    pub(crate) name: String,
+    /// Whether a node of it names a subgraph graph; `None` when the catalogue holds its row
+    /// without its body (a workspace or library graph).
+    pub(crate) holds_subgraph: Option<bool>,
+}
+
+/// MOD-143 T5: every graph `catalogue` holds, each once in its first place: per project its own
+/// graphs (with their bodies), then its shared and kept rows.
+fn known_graphs(catalogue: &CatalogueSnapshot) -> Vec<KnownGraph> {
+    let mut known: Vec<KnownGraph> = Vec::new();
+    for project in &catalogue.projects {
+        let own = project.graphs.iter().map(|body| KnownGraph {
+            id: body.graph.id,
+            name: body.graph.name.clone(),
+            holds_subgraph: Some(
+                body.nodes
+                    .iter()
+                    .any(|node| node.phase.subgraph_graph_id.is_some()),
+            ),
+        });
+        let rows = project
+            .shared
+            .iter()
+            .chain(&project.kept)
+            .map(|row| KnownGraph {
+                id: row.id,
+                name: row.name.clone(),
+                holds_subgraph: None,
+            });
+        for graph in own.chain(rows) {
+            if !known.iter().any(|seen| seen.id == graph.id) {
+                known.push(graph);
+            }
+        }
+    }
+    known
 }
 
 /// One link's editable part (D9): what the edge form yields and what `model` writes.
@@ -155,6 +200,9 @@ pub(crate) fn step_name(body: &GraphBody, id: PhaseId) -> Option<&str> {
 pub(crate) const STALE_RELOADED: &str = "changed elsewhere, reloaded; undo history cleared";
 /// An edit, delete, connect or links key with no step selected.
 pub(crate) const NO_STEP_SELECTED: &str = "no step is selected";
+/// MOD-143 T5 (F3): the edit key on a subgraph node, whose form is a follow-up MOD.
+pub(crate) const SUBGRAPH_FORM: &str =
+    "a subgraph node is edited through the store for now; its form is a follow-up";
 /// What a connect left with `close` says.
 pub(crate) const NOT_CONNECTED: &str = "not connected";
 /// What connecting from a palette step says: a palette step takes no link (D7).
@@ -473,6 +521,9 @@ pub struct GraphEditor {
     /// The run limits and the compete switch (M2 D6, C8); `None` until the settings read
     /// answered, which reads as the switch off and the limits not read.
     settings: Option<EditorSettings>,
+    /// MOD-143 T5: the graphs the scope's last catalogue held ([`GraphEditor::set_graphs`]);
+    /// empty until one arrived.
+    graphs: Vec<KnownGraph>,
     /// The canvas; rataflow draws through `&mut`, so `render(&self)` borrows it.
     canvas: RefCell<Canvas>,
     /// The body, the selection or the lookups changed since the canvas last synced.
@@ -521,6 +572,7 @@ impl GraphEditor {
                 templates: None,
             },
             settings: None,
+            graphs: Vec::new(),
             canvas: RefCell::new(Canvas::new()),
             resync: Cell::new(true),
             canvas_area: Cell::new(None),
@@ -546,7 +598,8 @@ impl GraphEditor {
     }
 
     /// Opens the step form on the selected step (`e` on a phase row, D14); with none selected,
-    /// says so. Refused while a write is in flight: its reply would close the form.
+    /// says so. Refused while a write is in flight: its reply would close the form. MOD-143 T5
+    /// (F3): a subgraph node opens no form, and says so (`SUBGRAPH_FORM`).
     pub fn open_node_form(&mut self) {
         if self.busy() {
             self.refuse(history::IN_FLIGHT);
@@ -559,6 +612,10 @@ impl GraphEditor {
             self.refuse(NO_STEP_SELECTED);
             return;
         };
+        if node.phase.subgraph_graph_id.is_some() {
+            self.notice = Some(Notice::Info(SUBGRAPH_FORM.to_owned()));
+            return;
+        }
         let form = NodeForm::new(node, NodeTarget::Edit(node.phase.id), self.compete());
         self.mode = Mode::NodeForm(Box::new(NodeEditing {
             form,
@@ -587,6 +644,14 @@ impl GraphEditor {
     /// The persona registry changed (every catalogue the host adopts).
     pub fn set_personas(&mut self, personas: &[PersonaSummary]) {
         personas.clone_into(&mut self.lookups.personas);
+    }
+
+    /// MOD-143 T5: the scope's catalogue arrived (a save's re-read, or one the host adopts): the
+    /// graphs a subgraph node is named and judged by.
+    pub fn set_graphs(&mut self, catalogue: &CatalogueSnapshot) {
+        self.graphs = known_graphs(catalogue);
+        self.canvas.get_mut().set_graphs(self.graphs.clone());
+        self.resync.set(true);
     }
 
     /// Whether a write is in flight.
@@ -739,6 +804,13 @@ impl GraphEditor {
     /// Every reply the host receives; the editor takes its own: its write's answer, and the
     /// agents, templates and settings it reads.
     pub fn on_reply(&mut self, reply: &StoreReply, ctx: &mut Ctx<'_>) {
+        if let StoreReply::GraphReplaced {
+            catalogue: Some(catalogue),
+            ..
+        } = reply
+        {
+            self.set_graphs(catalogue);
+        }
         match reply {
             StoreReply::GraphReplaced { outcome, .. } => match outcome {
                 CasOutcome::Applied(body) if body.graph.id == self.graph() && self.busy() => {
@@ -929,7 +1001,7 @@ impl GraphEditor {
             .unwrap_or_else(|_| editing.base.clone());
         let width = usize::from(width.saturating_sub(2)).max(1);
         let mut lines = Vec::new();
-        for note in notes::notes(&node, self.max_fan_out()) {
+        for note in notes::notes(&node, self.max_fan_out(), &self.graphs) {
             for (at, line) in wrapped(&note, width).iter().enumerate() {
                 let lead = if at == 0 { "! " } else { "  " };
                 lines.push(notice(&format!("{lead}{line}"), Tone::Error, theme));
@@ -983,7 +1055,7 @@ impl GraphEditor {
                 .body
                 .nodes
                 .iter()
-                .filter(|node| !notes::notes(node, max_fan_out).is_empty())
+                .filter(|node| !notes::notes(node, max_fan_out, &self.graphs).is_empty())
                 .map(|node| node.phase.id)
                 .collect();
             let mut canvas = self.canvas.borrow_mut();
@@ -1592,6 +1664,7 @@ mod tests {
 
     use super::*;
     use crossterm::event::{KeyModifiers, MouseButton};
+    use htui_core::model::SubgraphSource;
 
     use super::part_form::PartTarget;
     use crate::app::{Action, Emit, TopBarState};
@@ -1850,7 +1923,7 @@ mod tests {
     fn applied(body: GraphBody) -> StoreReply {
         StoreReply::GraphReplaced {
             outcome: CasOutcome::Applied(Box::new(body)),
-            catalogue: Some(Box::new(crate::catalogue::CatalogueSnapshot {
+            catalogue: Some(Box::new(CatalogueSnapshot {
                 projects: Vec::new(),
                 personas: Vec::new(),
             })),
@@ -1860,7 +1933,7 @@ mod tests {
     fn stale(body: GraphBody) -> StoreReply {
         StoreReply::GraphReplaced {
             outcome: CasOutcome::Stale(Box::new(body)),
-            catalogue: Some(Box::new(crate::catalogue::CatalogueSnapshot {
+            catalogue: Some(Box::new(CatalogueSnapshot {
                 projects: Vec::new(),
                 personas: Vec::new(),
             })),
@@ -2917,7 +2990,7 @@ mod tests {
     async fn a_noted_step_is_marked_and_its_form_lists_the_notes() {
         let bench = Bench::new().await;
         let body = divided(&[]);
-        let expected = notes::notes(&body.nodes[0], None);
+        let expected = notes::notes(&body.nodes[0], None, &[]);
         assert!(!expected.is_empty(), "a part-less divide step cannot run");
         let (mut editor, _) = GraphEditor::open(body, Vec::new(), &bench.scope);
         let screen = bench.render(&editor);
@@ -3121,6 +3194,77 @@ mod tests {
         bench.keys(&mut editor, &["tab"; FIRST_PART_ROW + 1]);
         bench.key(&mut editor, "alt-e");
         insta::assert_snapshot!(bench.render(&editor));
+    }
+
+    /// MOD-143 T5 (F3): a subgraph node is edited through the store for now: `e` on it shows a
+    /// status line and opens no form, and a save of another step writes it back unchanged.
+    #[tokio::test]
+    async fn the_form_does_not_open_on_a_subgraph_node() {
+        let bench = Bench::new().await;
+        let mut body = flow(0, GraphScope::Library, 0);
+        let plan = &mut body.nodes[1].phase;
+        plan.subgraph_graph_id = Some(graph_id(9));
+        plan.subgraph_source = Some(SubgraphSource::Children);
+        let subgraph = body.nodes[1].clone();
+        let (mut editor, _) = GraphEditor::open(body, Vec::new(), &bench.scope);
+
+        editor.select(phase(2));
+        bench.key(&mut editor, "e");
+        assert_eq!(editor.stack(), views::GRAPH_EDITOR, "no form opens");
+        assert_eq!(notice_text(&editor), Some(SUBGRAPH_FORM));
+        assert!(bench.requests().is_empty(), "nothing is written");
+        editor.open_node_form();
+        assert_eq!(editor.stack(), views::GRAPH_EDITOR);
+
+        // Another step's save round-trips the subgraph node.
+        editor.select(phase(1));
+        bench.key(&mut editor, "e");
+        assert_eq!(editor.stack(), views::GRAPH_EDITOR_NODE_FORM);
+        bench.key(&mut editor, "enter");
+        let (_, _, sent, _) = bench.write();
+        assert_eq!(sent.nodes[1], subgraph);
+    }
+
+    /// MOD-143 T5: the scope's catalogue after a save names the graphs a subgraph node may run:
+    /// each project's own (whose body says whether it holds a subgraph node), then the shared
+    /// and kept rows, each once.
+    #[tokio::test]
+    async fn a_saved_catalogue_names_the_known_graphs() {
+        let bench = Bench::new().await;
+        let mut editor = library(&bench, 0);
+        assert!(editor.graphs.is_empty(), "none before a catalogue");
+        bench.key(&mut editor, "e");
+        bench.key(&mut editor, "enter");
+        let (_, _, sent, _) = bench.write();
+        let backend = Backend::memory(MemStore::demo());
+        let StoreReply::Catalogue(catalogue) =
+            served(&backend, &StoreRequest::Catalogue(bench.scope.clone())).await
+        else {
+            panic!("the demo catalogue reads");
+        };
+        let reply = StoreReply::GraphReplaced {
+            outcome: CasOutcome::Applied(Box::new(stored(sent))),
+            catalogue: Some(catalogue.clone()),
+        };
+        bench.reply(&mut editor, &reply);
+        let own = catalogue
+            .projects
+            .iter()
+            .flat_map(|project| &project.graphs)
+            .next()
+            .expect("the demo has a project graph");
+        let known = editor
+            .graphs
+            .iter()
+            .find(|graph| graph.id == own.graph.id)
+            .expect("a project's own graph is known");
+        assert_eq!(known.name, own.graph.name);
+        assert_eq!(known.holds_subgraph, Some(false));
+        let mut ids: Vec<StepGraphId> = editor.graphs.iter().map(|graph| graph.id).collect();
+        let count = ids.len();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), count, "each graph once");
     }
 
     /// M2 D11, D12: a part-less divide step's form with its notes, its canvas node marked.

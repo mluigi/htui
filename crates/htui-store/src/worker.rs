@@ -327,6 +327,35 @@ impl htui_core::store::WorkerStore for PgStore {
     ) -> Result<bool> {
         WriteStore::cancel_stopped_run(self, run, box_id, at).await
     }
+    async fn item_children(&self, parent: ItemId) -> Result<Vec<ItemSummary>> {
+        WriteStore::item_children(self, parent).await
+    }
+    async fn child_runs(&self, parent: RunId) -> Result<Vec<Run>> {
+        WriteStore::child_runs(self, parent).await
+    }
+    async fn wait_run(&self, run: RunId, owner: Uuid) -> Result<bool> {
+        WriteStore::wait_run(self, run, owner).await
+    }
+    async fn pending_wakes(&self, box_id: BoxId) -> Result<Vec<RunId>> {
+        WriteStore::pending_wakes(self, box_id).await
+    }
+    async fn wake_run(
+        &self,
+        run: RunId,
+        box_id: BoxId,
+        owner: Uuid,
+        ttl: TimeDelta,
+    ) -> Result<Claim> {
+        WriteStore::wake_run(self, run, box_id, owner, ttl).await
+    }
+    async fn cancel_waiting_run(
+        &self,
+        run: RunId,
+        box_id: Option<BoxId>,
+        at: DateTime<Utc>,
+    ) -> Result<bool> {
+        WriteStore::cancel_waiting_run(self, run, box_id, at).await
+    }
     async fn record_opening(&self, step: StepId, opening: StepOpening) -> Result<()> {
         WriteStore::record_opening(self, step, opening).await
     }
@@ -1101,6 +1130,35 @@ impl htui_core::store::WorkerStore for Writer {
     ) -> Result<bool> {
         WriteStore::cancel_stopped_run(self, run, box_id, at).await
     }
+    async fn item_children(&self, parent: ItemId) -> Result<Vec<ItemSummary>> {
+        WriteStore::item_children(self, parent).await
+    }
+    async fn child_runs(&self, parent: RunId) -> Result<Vec<Run>> {
+        WriteStore::child_runs(self, parent).await
+    }
+    async fn wait_run(&self, run: RunId, owner: Uuid) -> Result<bool> {
+        WriteStore::wait_run(self, run, owner).await
+    }
+    async fn pending_wakes(&self, box_id: BoxId) -> Result<Vec<RunId>> {
+        WriteStore::pending_wakes(self, box_id).await
+    }
+    async fn wake_run(
+        &self,
+        run: RunId,
+        box_id: BoxId,
+        owner: Uuid,
+        ttl: TimeDelta,
+    ) -> Result<Claim> {
+        WriteStore::wake_run(self, run, box_id, owner, ttl).await
+    }
+    async fn cancel_waiting_run(
+        &self,
+        run: RunId,
+        box_id: Option<BoxId>,
+        at: DateTime<Utc>,
+    ) -> Result<bool> {
+        WriteStore::cancel_waiting_run(self, run, box_id, at).await
+    }
     async fn record_opening(&self, step: StepId, opening: StepOpening) -> Result<()> {
         WriteStore::record_opening(self, step, opening).await
     }
@@ -1558,6 +1616,10 @@ impl htui_core::store::WorkerHost for PgStore {
     async fn resolve_graph(&self, item: ItemId) -> Result<Option<ResolvedGraph>> {
         PgStore::resolve_graph(self, item).await
     }
+
+    async fn resolve_graph_by_id(&self, graph: StepGraphId) -> Result<Option<ResolvedGraph>> {
+        PgStore::resolve_graph_by_id(self, graph).await
+    }
     async fn phase_agents(&self, phase: PhaseId) -> Result<Vec<PhaseAgent>> {
         PgStore::phase_agents(self, phase).await
     }
@@ -1675,6 +1737,10 @@ impl htui_core::store::WorkerHost for Backend {
     }
     async fn resolve_graph(&self, item: ItemId) -> Result<Option<ResolvedGraph>> {
         Backend::resolve_graph(self, item).await
+    }
+
+    async fn resolve_graph_by_id(&self, graph: StepGraphId) -> Result<Option<ResolvedGraph>> {
+        Backend::resolve_graph_by_id(self, graph).await
     }
     async fn phase_agents(&self, phase: PhaseId) -> Result<Vec<PhaseAgent>> {
         Backend::phase_agents(self, phase).await

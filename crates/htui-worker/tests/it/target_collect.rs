@@ -188,6 +188,8 @@ impl Harness {
                     target: row.target_id.expect("a driven run names its target"),
                     source: row.target_source.expect("and where it came from"),
                 }),
+                parent_run_id: None,
+                parent_step_id: None,
             })
             .await
             .expect("the run is created")

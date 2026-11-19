@@ -341,22 +341,22 @@ pub enum Escalation {
 /// MOD-12 M3 D5: what one entry is doing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EntryState {
-    /// A `queued` or `running` run driven by this box; its work may run on a child box (MOD-130
-    /// M3, D8).
+    /// A `queued`, `running` or `waiting` (MOD-143 S1) run driven by this box; its work may run on
+    /// a child box (MOD-130 M3, D8).
     Running {
         /// The run.
         run: RunId,
-        /// `Queued` (admitted, not claimed yet) or `Running`.
+        /// `Queued` (admitted, not claimed yet), `Running` or `Waiting`.
         status: RunStatus,
     },
-    /// A `queued` or `running` run driven by another box (MOD-130 M3, D8). The sentence names that
-    /// driver, never the box the work targets (MOD-130 M4, P3).
+    /// A `queued`, `running` or `waiting` run driven by another box (MOD-130 M3, D8). The sentence
+    /// names that driver, never the box the work targets (MOD-130 M4, P3).
     Elsewhere {
         /// The run.
         run: RunId,
         /// The driving box's hostname (MOD-130 M3, P5).
         hostname: Option<String>,
-        /// `Queued` or `Running`.
+        /// `Queued`, `Running` or `Waiting`.
         status: RunStatus,
     },
     /// Ready and admissible: the runner admits it at the next free slot.
@@ -454,9 +454,9 @@ pub struct QueueOverview {
 
 /// MOD-12 M3 D5: what `row` is doing on box `here`, given `live`. First match wins:
 ///
-/// 1. a `queued`/`running` latest run driven by this box is [`EntryState::Running`], 2. one
-///    driven by another box is [`EntryState::Elsewhere`] (MOD-130 M3, D8: the driver is
-///    [`QueueRunFact::driver_box_id`]); a live run beats everything below;
+/// 1. a `queued`/`running`/`waiting` (MOD-143 S1) latest run driven by this box is
+///    [`EntryState::Running`], 2. one driven by another box is [`EntryState::Elsewhere`] (MOD-130
+///    M3, D8: the driver is [`QueueRunFact::driver_box_id`]); a live run beats everything below;
 /// 3. an item whose state is `failed` (MOD-144: latest graph run `failed`) is
 ///    [`Escalation::Failed`];
 /// 4. a `blocked` item whose latest run is parked is [`Escalation::ReviewLoopExhausted`] (any
@@ -479,9 +479,12 @@ pub struct QueueOverview {
 pub fn classify_entry(row: &QueueRow, here: BoxId, live: &LiveFacts) -> EntryState {
     let item = row.entry.item_id;
     let latest = row.latest_run.as_ref();
-    if let Some(run) =
-        latest.filter(|run| matches!(run.status, RunStatus::Queued | RunStatus::Running))
-    {
+    if let Some(run) = latest.filter(|run| {
+        matches!(
+            run.status,
+            RunStatus::Queued | RunStatus::Running | RunStatus::Waiting
+        )
+    }) {
         return if run.driver_box_id == here {
             EntryState::Running {
                 run: run.id,
@@ -995,7 +998,7 @@ mod tests {
     fn a_run_driven_here_on_a_child_box_is_running_here() {
         let child = BoxId::from_uuid(uuid::Uuid::from_u128(3));
         let item = row(Status::Open, Some(RunStatus::Running));
-        for status in [RunStatus::Queued, RunStatus::Running] {
+        for status in [RunStatus::Queued, RunStatus::Running, RunStatus::Waiting] {
             let mut item = item.clone();
             let driven = QueueRunFact {
                 target_box_id: child,

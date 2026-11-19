@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE run SET status = 'failed', failure = $2, finished_at = COALESCE(finished_at, $3) WHERE id = $1 AND status IN ('queued','running','awaiting_approval','stopped','waiting')",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Timestamptz"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "2b19e45b328939ac716317092d51b5dbf3bb63e20eab51929fcf0e4a2e22c61f"
+}

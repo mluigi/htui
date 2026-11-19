@@ -1133,7 +1133,12 @@ pub trait WriteStore: ReadStore {
     /// any phase holds ([`already_exists`]); then `persona_id`,
     /// `planner_persona_id`, `integrate_persona_id`, `planner_agent_id`, `integrate_agent_id`,
     /// `judge_agent_id` naming no row, in that order and worded
-    /// `references_no_row("step_graph_phase.<column>", id, "persona" | "agent")` (MOD-26 D5).
+    /// `references_no_row("step_graph_phase.<column>", id, "persona" | "agent")` (MOD-26 D5);
+    /// then (MOD-143 R1 F3) a `subgraph_graph_id` refused as
+    /// [`replace_graph`](Self::replace_graph) refuses it, in the same sentences: a graph that
+    /// names no row (`references_no_row("step_graph_phase.subgraph_graph_id", id, "step_graph")`),
+    /// an override graph ([`subgraph_graph_is_override`]), then a graph the phase's graph's scope
+    /// cannot reach ([`subgraph_graph_out_of_scope`]).
     async fn create_phase(&self, phase: &StepGraphPhase) -> Result<StepGraphPhase>;
 
     /// Inserts `agents` as `phase`'s candidate rows, all or nothing; an empty slice writes nothing
@@ -1777,6 +1782,10 @@ pub trait WriteStore: ReadStore {
     /// part: a parked run consumes no compute and so holds no slot, but it still owns its trees
     /// and its unmerged branch and so still refuses an overlapping scope (§4.7, invariant 6).
     ///
+    /// MOD-143 S9: the overlap comparison skips the run whose id is the candidate's
+    /// `parent_run_id`, so a `waiting` parent never refuses its own child. Siblings, and every
+    /// other run, still overlap.
+    ///
     /// # Errors
     /// [`StoreError::Constraint`](crate::store::StoreError::Constraint) for a `ttl` outside
     /// [`lease_ttl_micros`]'s range, before anything is read;
@@ -1997,6 +2006,83 @@ pub trait WriteStore: ReadStore {
     /// # Errors
     /// [`StoreError::NotFound`](crate::store::StoreError::NotFound) `{ entity: "run" }`, read first.
     async fn cancel_stopped_run(
+        &self,
+        run: RunId,
+        box_id: Option<BoxId>,
+        at: DateTime<Utc>,
+    ) -> Result<bool>;
+
+    // ---- MOD-143 T3: the wait of a subgraph node -----------------------------------------------
+
+    /// MOD-143 T3 (S11): the items whose live `parent` link points at `parent` (`kind = 'parent'
+    /// AND deleted_at IS NULL`), each as [`ReadStore::items`] projects it (`latest_run_status` and
+    /// `latest_run_landing` filled), in `item.id` order. An unknown `parent` answers `Ok(vec![])`.
+    ///
+    /// # Errors
+    /// The backend's own failures only.
+    async fn item_children(&self, parent: ItemId) -> Result<Vec<ItemSummary>>;
+
+    /// MOD-143 T3 (S12): every run whose `parent_run_id` is `parent`, whole rows as
+    /// [`ReadStore::run`] reads them, a terminal one included, in `(queued_at, id)` order. Empty
+    /// for an unknown run.
+    ///
+    /// # Errors
+    /// The backend's own failures only.
+    async fn child_runs(&self, parent: RunId) -> Result<Vec<Run>>;
+
+    /// MOD-143 T3 (S1, S12): a compare-and-set `running -> waiting` on a run whose `lease_owner`
+    /// is `owner`. In the same statement the lease is released as
+    /// [`release_lease`](WriteStore::release_lease) releases it (`lease_owner = NULL`,
+    /// `lease_expires_at = <store now>`, `lease_box_id` and `executing_box_id` kept). No step
+    /// moves: the subgraph step stays `running`. `Ok(false)`, nothing written, when the run is not
+    /// `running`, is not `owner`'s, or has a `pending` cancel, decided under the run's lock as in
+    /// [`stop_run`](WriteStore::stop_run).
+    ///
+    /// # Errors
+    /// [`StoreError::NotFound`](crate::store::StoreError::NotFound) `{ entity: "run" }`, read first.
+    async fn wait_run(&self, run: RunId, owner: Uuid) -> Result<bool>;
+
+    /// MOD-143 T3 (S13): the runs `box_id` owes a wake: `status = 'waiting' AND executing_box_id =
+    /// box_id`, with no child (`parent_run_id = run`) in a live status, and no `workspace_stop`
+    /// row for the run's `workspace_id`, in `(queued_at, id)` order. Served by
+    /// `idx_run_waiting_box` (`0052_subgraph_nodes.sql`).
+    ///
+    /// # Errors
+    /// The backend's own failures only.
+    async fn pending_wakes(&self, box_id: BoxId) -> Result<Vec<RunId>>;
+
+    /// MOD-143 T3 (S12): wakes a `waiting` run, one transaction in this order. A `ttl` out of range
+    /// is `Constraint` before any read; then `NotFound` for the run, then for the box. Then
+    /// [`Claim::NotClaimable`] unless the run is `waiting`, `executing_box_id = box_id`, no child is
+    /// live and no cancel of it is `pending`; then [`Claim::WorkspaceStopped`] while its workspace
+    /// has a stop row; then [`Claim::SlotFull`] by [`claim_run`](WriteStore::claim_run)'s count and
+    /// limit rule. Every one of those writes nothing. Then [`Claim::Admitted`]: `waiting ->
+    /// running`, with the lease as [`take_lease`](WriteStore::take_lease) writes it
+    /// (`lease_owner = owner`, `lease_box_id = box_id`, `lease_expires_at = <store now> + ttl`). No
+    /// overlap check: the run kept its trees. On Postgres the run is locked first, then the box,
+    /// then the stop row `FOR SHARE`, as [`resume_run`](WriteStore::resume_run).
+    ///
+    /// # Errors
+    /// [`StoreError::Constraint`](crate::store::StoreError::Constraint) for a `ttl` out of range;
+    /// [`StoreError::NotFound`](crate::store::StoreError::NotFound) for an unknown run (`"run"`)
+    /// or box (`"box"`), the run looked up first.
+    async fn wake_run(
+        &self,
+        run: RunId,
+        box_id: BoxId,
+        owner: Uuid,
+        ttl: TimeDelta,
+    ) -> Result<Claim>;
+
+    /// MOD-143 T3 (S12): [`cancel_stopped_run`](WriteStore::cancel_stopped_run)'s contract with
+    /// `waiting` in place of `stopped`: one compare-and-set `waiting -> cancelled`, lease-less,
+    /// with every step that is not terminal (the running subgraph step included), the run's
+    /// pending follow-ups and windows, and its pending cancel. `Ok(false)`, nothing written, when
+    /// the run is not `waiting` or executes elsewhere.
+    ///
+    /// # Errors
+    /// [`StoreError::NotFound`](crate::store::StoreError::NotFound) `{ entity: "run" }`, read first.
+    async fn cancel_waiting_run(
         &self,
         run: RunId,
         box_id: Option<BoxId>,
@@ -2816,9 +2902,10 @@ pub trait WriteStore: ReadStore {
     /// `(issued_at, id)` order: runs whose
     /// `lease_owner = owner`; runs executing on `box_id` whose lease is free or expired by the
     /// store's clock and whose status is `running` or `awaiting_approval`; runs executing on
-    /// `box_id` that are `stopped` (MOD-125 M3 D6: no lease, so the box applies them); and runs
-    /// executing on `box_id` that are already terminal (the caller refuses those with their
-    /// status).
+    /// `box_id` that are `stopped` (MOD-125 M3 D6: no lease, so the box applies them) or
+    /// `waiting` (MOD-143 T3, the same reason, applied by
+    /// [`cancel_waiting_run`](WriteStore::cancel_waiting_run)); and runs executing on `box_id`
+    /// that are already terminal (the caller refuses those with their status).
     ///
     /// # Errors
     /// The backend's own failures only.
@@ -3734,7 +3821,8 @@ pub fn chat_step_status(status: RunStatus) -> Option<StepStatus> {
         RunStatus::Queued
         | RunStatus::Running
         | RunStatus::AwaitingApproval
-        | RunStatus::Stopped => None,
+        | RunStatus::Stopped
+        | RunStatus::Waiting => None,
     }
 }
 
@@ -3799,12 +3887,14 @@ pub fn legal_move<T: TransitionLaw>(from: T, to: T) -> Result<()> {
     }
 }
 
-/// MOD-144 Δ2: a live graph run (`RunStatus::is_active`), the set `uq_run_item_live` indexes.
-pub const LIVE_RUN_STATUSES: [RunStatus; 4] = [
+/// MOD-144 Δ2: a live graph run (`RunStatus::is_active`), the set `uq_run_item_live` indexes
+/// (`waiting` since MOD-143 S1).
+pub const LIVE_RUN_STATUSES: [RunStatus; 5] = [
     RunStatus::Queued,
     RunStatus::Running,
     RunStatus::AwaitingApproval,
     RunStatus::Stopped,
+    RunStatus::Waiting,
 ];
 
 /// MOD-144 Δ8: `create_run`'s check under the item lock, shared with `start_enabled` and
@@ -3885,6 +3975,35 @@ pub fn graph_not_usable(graph: StepGraphId, project: ProjectId) -> String {
 #[must_use]
 pub fn item_not_in_project(item: ItemId, project: ProjectId) -> String {
     format!("item {item} is not in project {project}")
+}
+
+/// MOD-143 S5: `create_run` refuses a child run that names only one of `run.parent_run_id` and
+/// `run.parent_step_id` (`chk_run_parent_pair`), in the sentence both stores give it.
+#[must_use]
+pub fn child_run_half_linked() -> String {
+    "a child run names both run.parent_run_id and run.parent_step_id, or neither".to_owned()
+}
+
+/// MOD-143 S5: `create_run` refuses a child run whose `parent_step_id` is not a step of its
+/// `parent_run_id` (`fk_run_parent_step`), in the sentence both stores give it.
+#[must_use]
+pub fn child_run_step_elsewhere(step: StepId, run: RunId) -> String {
+    format!("run_step `{step}` is not a step of run `{run}`: a child run names its parent's step")
+}
+
+/// MOD-143 S5: `create_run` refuses a child run whose parent step is not a `subgraph` step, in
+/// the sentence both stores give it.
+#[must_use]
+pub fn child_run_not_subgraph(step: StepId) -> String {
+    format!("run_step `{step}` is not a subgraph step: only a subgraph step runs child runs")
+}
+
+/// MOD-143 S5: `create_run` refuses a second child run for one `(parent_step_id, item_id)`
+/// (`uq_run_parent_step_item`), in the sentence both stores give it. The engine reads this
+/// refusal as a race it lost and skips the child (S12).
+#[must_use]
+pub fn child_run_exists(step: StepId, item: ItemId) -> String {
+    format!("subgraph step `{step}` already runs a child run for item `{item}`")
 }
 
 /// D11: `judge` and `handoff` are template roles (ANA-5 §4.6), not phase names — a project cannot
@@ -4863,6 +4982,52 @@ pub fn deadline_below_one(phase: &str, seconds: i32) -> String {
     format!("phase `{phase}` has deadline_seconds {seconds}; a step deadline is at least 1 second")
 }
 
+/// `ck_phase_subgraph_pair` (MOD-143 S6), in words: a subgraph node names its graph and its
+/// source together.
+#[must_use]
+pub fn subgraph_half_set(node: &str) -> String {
+    format!(
+        "phase `{node}` sets only one of subgraph_graph_id and subgraph_source; a subgraph node \
+         sets both"
+    )
+}
+
+/// `ck_phase_subgraph_split` (MOD-143 S6), in words: a subgraph node is split `none` and never a
+/// palette node.
+#[must_use]
+pub fn subgraph_with_split(node: &str, split: Split) -> String {
+    format!(
+        "subgraph node `{node}` (split `{split}`) splits or is a palette node; a subgraph node runs \
+         with split `none` and is never a palette node"
+    )
+}
+
+/// `ck_phase_subgraph_not_self` (MOD-143 S6), in words.
+#[must_use]
+pub fn subgraph_names_its_own_graph(node: &str) -> String {
+    format!("subgraph node `{node}` names its own graph; a subgraph node runs another graph")
+}
+
+/// MOD-143 S6: a subgraph node names an override graph, a per-item clone that is no graph of a
+/// scope (a store check, not a CHECK).
+#[must_use]
+pub fn subgraph_graph_is_override(node: &str, graph: StepGraphId) -> String {
+    format!(
+        "subgraph node `{node}` names override graph `{graph}`; an override graph is a per-item \
+         clone and runs no subgraph"
+    )
+}
+
+/// MOD-143 S6: a subgraph node names a graph its own graph's scope cannot reach: a project graph
+/// reaches its project's, its workspaces' and the library's graphs, a workspace graph its own
+/// workspace's and the library's, and a library graph the library's.
+#[must_use]
+pub fn subgraph_graph_out_of_scope(node: &str, graph: StepGraphId) -> String {
+    format!(
+        "subgraph node `{node}` names step_graph `{graph}`, which its graph's scope cannot reach"
+    )
+}
+
 /// MOD-137 D8: only a `divide` node has `phase_part` rows (a store check, not a CHECK).
 #[must_use]
 pub fn parts_off_divide(phase: &str, split: Split) -> String {
@@ -4917,6 +5082,18 @@ pub fn workspace_graph_is_held(graph: &str, holder: &str, project: &str) -> Stri
     format!(
         "step_graph `{graph}` of this workspace is held by {holder} of project `{project}`; point \
          it at another graph before deleting the workspace"
+    )
+}
+
+/// MOD-143 S6: `delete_workspace` would delete a graph that a subgraph node of graph `holder`
+/// names, where `owner` is the holder graph's own scope (`project <slug>`, `workspace <slug>` or
+/// `library`); `fk_step_graph_phase_subgraph` does not cascade, so the delete is refused before it
+/// writes anything.
+#[must_use]
+pub fn workspace_graph_is_held_by_graph(graph: &str, holder: &str, owner: &str) -> String {
+    format!(
+        "step_graph `{graph}` of this workspace is run by a subgraph node of step_graph `{holder}` \
+         of {owner}; point the node at another graph before deleting the workspace"
     )
 }
 

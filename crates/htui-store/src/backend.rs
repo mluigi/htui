@@ -622,6 +622,20 @@ impl Backend {
         }
     }
 
+    /// MOD-143 S8: one graph by id, as [`Self::resolve_graph`] reads it after its graph-id lookup.
+    ///
+    /// # Errors
+    ///
+    /// Whatever the arm's store reports; offline, [`StoreError::Unreachable`] with
+    /// [`DATABASE_UNREACHABLE`].
+    pub async fn resolve_graph_by_id(&self, graph: StepGraphId) -> Result<Option<ResolvedGraph>> {
+        match self {
+            Self::Memory(store) => store.resolve_graph_by_id(graph).await,
+            Self::Online { pg, .. } => pg.resolve_graph_by_id(graph).await,
+            Self::Offline { .. } => Err(orchestration_offline()),
+        }
+    }
+
     /// Every `agent_box` row of one box, in `agent_id` byte order.
     ///
     /// # Errors
