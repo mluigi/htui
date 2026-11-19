@@ -3,16 +3,14 @@ source: crates/htui/tests/it/workspaces_tab.rs
 expression: frame
 ---
 Graphics   ¹Workspaces          0 working · 0 waiting · memory · DESKTOP-HTUI ·  F9  about   ?  keys
-╭─ Workspaces ───────────────────────────────────╮╭─ Graphics ─────────────── overview  components ╮
+╭─ Workspaces ───────────────────────────────────╮╭─ Graphics ───────────── overview  requirements ╮
 │▌▾ Graphics  ● open                             ││● open                                          │
 │     overview                                   ││                                                │
 │     Vulkan Tutorials                           ││folder on this box  /srv/graphics               │
 │ ▾ Platform  ◐ background · 1 running           ││default target      inherits the Settings       │
 │     overview                                   ││                    default (this box)          │
 │     htui                                       ││held runs           1                           │
-│     agy                                        ││components          none · add one on the       │
-│                                                ││                    components sub-tab          │
-│                                                ││                                                │
+│     agy                                        ││                                                │
 │                                                ││Runs                                            │
 │                                                ││FEAT-1  stopped, no box                         │
 │                                                ││  cannot be resumed: cancel it from the Runs    │
@@ -31,4 +29,6 @@ Graphics   ¹Workspaces          0 working · 0 waiting · memory · DESKTOP-HTU
 │                                                ││                                                │
 │                                                ││                                                │
 │                                                ││                                                │
-╰─o open · N new · j/k move · Enter fold─────────╯╰────────────────────────────────────────────────╯
+│                                                ││                                                │
+│                                                ││                                                │
+╰─o open · N new · j/k move · Enter fold …───────╯╰────────────────────────────────────────────────╯

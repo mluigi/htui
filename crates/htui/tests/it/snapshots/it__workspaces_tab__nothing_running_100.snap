@@ -3,29 +3,29 @@ source: crates/htui/tests/it/workspaces_tab.rs
 expression: frame
 ---
 Graphics   ¹Workspaces         0 working · 0 waiting · memory · DESKTOP-HTUI ·  F9  about   F1  keys
-╭─ Workspaces ───────────────────────────────────╮╭─ Graphics ─────────────── overview  components ╮
+╭─ Workspaces ───────────────────────────────────╮╭─ Graphics ───────────── overview  requirements ╮
 │▌▾ Graphics  ● open                             ││● open                                          │
 │     overview                                   ││                                                │
 │     Vulkan Tutorials                           ││folder on this box  /srv/graphics               │
 │ ▾ Platform  ◐ background · 1 running           ││default target      inherits the Settings       │
 │     overview                                   ││                    default (this box)          │
 │     htui                                       ││held runs           1                           │
-│     agy                                        ││components          none · add one on the       │
-│                                                ││                    components sub-tab          │
-│                                                ││                                                │
+│     agy                                        ││                                                │
 │                                                ││Runs                                            │
 │                                                ││FEAT-1  stopped, no box                         │
 │                                                ││  cannot be resumed: cancel it from the Runs    │
-│                                 ╭ Stop runs ────────────────────╮                                │
-│                                 │Nothing is running in Graphics │                                │
-│                                 ╰ n close ──────────────────────╯ments                           │
+│                                                ││  pane                                          │
 │                                                ││                                                │
-│                                                ││Goals                                           │
+│                                 ╭ Stop runs ────────────────────╮ments                           │
+│                                 │Nothing is running in Graphics │                                │
+│                                 ╰ n close ──────────────────────╯                                │
 │                                                ││no goals yet                                    │
 │                                                ││                                                │
 │                                                ││Projects                                        │
 │                                                ││Vulkan Tutorials  no repos yet                  │
 │                                                ││  2 items · 0 running · 0 waiting               │
+│                                                ││                                                │
+│                                                ││                                                │
 │                                                ││                                                │
 │                                                ││                                                │
 │                                                ││                                                │

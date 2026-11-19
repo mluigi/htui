@@ -14,12 +14,14 @@
 use std::sync::{Arc, Mutex};
 
 use chrono::Utc;
-use htui::app::Action;
+use htui::agent_worker::AgentRuntime;
+use htui::app::{Action, register_all};
 use htui::keys::KeyChord;
 use htui::store_worker::StoreReply;
 use htui::testkit::{Harness, SectionBench};
 use htui::ui::state_file::UiStore;
 use htui::ui::tabs::{Tab as _, WorkspacesTab};
+use htui_agent::registry::DriverFactory;
 use htui_core::fixtures::ids;
 use htui_core::model::{
     DocumentId, NewOwnerDocument, NewProject, NewRepo, NewWorkspace, ProjectId, RepoBoxPath,
@@ -258,17 +260,103 @@ async fn a_project_row_shows_its_repos_description_and_item_counts() {
     insta::assert_snapshot!("project_100", frame);
 }
 
-/// D8: the detail pane carries its sub-tab chips, `overview` and (MOD-117 M2 D13)
-/// `components`; MOD-118 adds its own.
+/// D8, MOD-117 M2 D13, MOD-118 M1 D6: the detail pane carries all three sub-tab chips,
+/// `overview`, `components`, and `requirements`.
 #[tokio::test]
-async fn the_detail_carries_the_overview_and_components_chips() {
+async fn the_detail_carries_the_overview_components_and_requirements_chips() {
     let mut harness = open_over(demo().await, 100, 30).await;
     let frame = harness.render();
     let border = row_with(&frame, "\u{2500} Graphics");
-    assert!(border.contains("overview  components"), "{border}");
-    for other in ["requirements", "memory"] {
+    assert!(
+        border.contains("overview  components  requirements"),
+        "{border}"
+    );
+    for other in ["backlog", "memory"] {
         assert!(!border.contains(other), "{other}: {border}");
     }
+}
+
+/// MOD-118 M1 D5, D6: `l` switches the detail to the requirements sub-tab (its reading state
+/// until T4 reads it), `h` back to the overview, and `h` on the overview wraps to the
+/// requirements.
+#[tokio::test]
+async fn l_and_h_switch_the_detail_sub_tab_both_ways() {
+    let mut harness = open_over(demo().await, 100, 30).await;
+    assert!(harness.render().contains("folder on this box"));
+
+    harness.key("l");
+    harness.settle().await;
+    let frame = harness.render();
+    assert!(frame.contains("no requirements read yet"), "{frame}");
+    assert!(!frame.contains("folder on this box"), "{frame}");
+    insta::assert_snapshot!("sub_tab_requirements_100", frame);
+
+    harness.key("h");
+    harness.settle().await;
+    let frame = harness.render();
+    assert!(frame.contains("folder on this box"), "{frame}");
+    assert!(!frame.contains("no requirements read yet"), "{frame}");
+
+    harness.key("h");
+    harness.settle().await;
+    let frame = harness.render();
+    assert!(frame.contains("no requirements read yet"), "wraps: {frame}");
+}
+
+/// MOD-118 M1 D6: the sub-tab is the tab's, not the row's: moving the cursor onto another
+/// workspace keeps it.
+#[tokio::test]
+async fn the_sub_tab_stays_when_the_cursor_moves_to_another_workspace() {
+    let mut harness = open_over(demo().await, 100, 30).await;
+    harness.key("l");
+    harness.settle().await;
+    assert!(harness.render().contains("no requirements read yet"));
+    onto_platform(&mut harness).await;
+    let frame = harness.render();
+    assert!(
+        row_with(&frame, "\u{2500} Platform").contains("requirements"),
+        "{frame}"
+    );
+    assert!(frame.contains("no requirements read yet"), "{frame}");
+    assert!(!frame.contains("folder on this box"), "{frame}");
+}
+
+/// The registered shell over the demo, settled into its startup workspace, as
+/// `tests/it/integration.rs` builds it.
+async fn registered_shell() -> Harness {
+    let mut harness = Harness::demo().with_agent_runtime(AgentRuntime::new(DriverFactory::new()));
+    register_all(harness.app());
+    harness.drive_to_end().await;
+    harness
+}
+
+/// MOD-118 M1 D6: a sub-tab switch is a history place: the header's back chip names the
+/// overview (` · list` while the list is focused), and `backspace` lands on it again.
+#[tokio::test]
+async fn a_sub_tab_switch_is_a_history_place() {
+    let mut harness = registered_shell().await;
+    harness.resize(220, 30);
+    harness.key("1");
+    harness.drive_to_end().await;
+    assert_eq!(harness.app().tabs.active_id(), Some(WorkspacesTab::ID));
+    assert!(harness.render().contains("folder on this box"));
+
+    harness.key("l");
+    harness.drive_to_end().await;
+    let frame = harness.render();
+    assert!(frame.contains("no requirements read yet"), "{frame}");
+    let header = frame.lines().next().unwrap_or_default().to_owned();
+    assert!(
+        header.contains("back to Workspaces \u{203a} overview \u{b7} list"),
+        "{header}"
+    );
+
+    harness.key("backspace");
+    harness.drive_to_end().await;
+    let frame = harness.render();
+    assert_eq!(harness.app().tabs.active_id(), Some(WorkspacesTab::ID));
+    assert!(frame.contains("folder on this box"), "{frame}");
+    assert!(!frame.contains("no requirements read yet"), "{frame}");
 }
 
 /// D9: `o` opens the selected workspace through the shell's `SetScope`; the one left behind

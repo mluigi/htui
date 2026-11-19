@@ -3,26 +3,24 @@ source: crates/htui/tests/it/workspaces_tab.rs
 expression: frame
 ---
 Graphics   ¹Workspaces         0 working · 0 waiting · memory · DESKTOP-HTUI ·  F9  about   F1  keys
-╭─ Workspaces ───────────────────────────────────╮╭─ Platform ─────────────── overview  components ╮
+╭─ Workspaces ───────────────────────────────────╮╭─ Platform ───────────── overview  requirements ╮
 │ ▾ Graphics  ● open                             ││◌ stopping…                                     │
 │     overview                                   ││                                                │
 │     Vulkan Tutorials                           ││folder on this box  /srv/platform               │
 │▌▾ Platform  ◌ stopping…                        ││default target      inherits the Settings       │
 │     overview                                   ││                    default (this box)          │
 │     htui                                       ││held runs           2                           │
-│     agy                                        ││components          none · add one on the       │
-│                                                ││                    components sub-tab          │
-│                                                ││                                                │
+│     agy                                        ││                                                │
 │                                                ││Runs                                            │
+│                                                ││FEAT-3  queued                                  │
+│                                                ││  starts when the workspace is resumed          │
 │            ╭ Stop the runs in Platform now? ─────────────────────────────────────────╮           │
-│            │Every step still running is killed mid-turn and redoes its turn on       │d          │
+│            │Every step still running is killed mid-turn and redoes its turn on       │           │
 │            │resume.                                                                  │           │
-│            │                                                                         │           │
+│            │                                                                         │ed         │
 │            │FEAT-1  running                                                          │           │
-│            │  stops now                                                              │ed         │
+│            │  stops now                                                              │           │
 │            ╰ y stop · n keep the graceful stop ──────────────────────────────────────╯           │
-│                                                ││The agent platform and its driver               │
-│                                                ││                                                │
 │                                                ││Goals                                           │
 │                                                ││no goals yet                                    │
 │                                                ││                                                │
@@ -31,4 +29,6 @@ Graphics   ¹Workspaces         0 working · 0 waiting · memory · DESKTOP-HTUI
 │                                                ││  8 items · 1 running · 3 waiting               │
 │                                                ││agy   no repos yet                              │
 │                                                ││  3 items · 0 running · 1 waiting               │
+│                                                ││                                                │
+│                                                ││                                                │
 ╰────────────────────────────────────────────────╯╰────────────────────────────────────────────────╯
