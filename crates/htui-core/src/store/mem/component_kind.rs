@@ -178,6 +178,14 @@ impl State {
         if self.component_kinds.values().any(|row| row.slug == slug) {
             return Err(StoreError::Constraint(component_kind_slug_taken(&slug)));
         }
+        if self.component_kinds.contains_key(&id) {
+            // PgStore's primary key violation, as `map_sqlx` words it.
+            return Err(StoreError::Constraint(
+                "component_kind_pkey: duplicate key value violates unique constraint \
+                 \"component_kind_pkey\""
+                    .to_owned(),
+            ));
+        }
         sort_versions(&mut spec.versions);
         let row = ComponentKind {
             id,
@@ -261,7 +269,7 @@ impl State {
 mod tests {
     use super::*;
     use crate::model::component_kind::bundled;
-    use crate::model::{CatalogueSource, ComponentCatalogue};
+    use crate::model::{CatalogueSource, ComponentCatalogue, EnvTemplate};
 
     #[tokio::test]
     async fn an_unseeded_store_refuses_the_catalogue_url() {
@@ -363,6 +371,82 @@ mod tests {
                 .map(|state| state.revision),
             Some(bundled().revision)
         );
+    }
+
+    async fn seeded_postgres(store: &MemStore) -> ComponentKind {
+        store
+            .component_kinds()
+            .await
+            .expect("component_kinds")
+            .into_iter()
+            .find(|row| row.slug == "postgres")
+            .expect("seeded")
+    }
+
+    #[tokio::test]
+    async fn adding_with_an_id_in_use_is_refused() {
+        let store = MemStore::demo();
+        let before = store.component_kinds().await.expect("component_kinds");
+        let postgres = seeded_postgres(&store).await;
+        let mut spec = postgres.spec.clone();
+        spec.name = "Mine".to_owned();
+        let refused = store
+            .add_component_kind(NewComponentKind {
+                id: postgres.id,
+                slug: "mine".to_owned(),
+                spec,
+            })
+            .await;
+        assert!(
+            matches!(refused, Err(StoreError::Constraint(_))),
+            "{refused:?}"
+        );
+        assert_eq!(
+            store.component_kinds().await.expect("component_kinds"),
+            before
+        );
+    }
+
+    #[tokio::test]
+    async fn a_conflicted_kind_is_left_as_it_is() {
+        let store = MemStore::demo();
+        let postgres = seeded_postgres(&store).await;
+        let mut edited = postgres.spec.clone();
+        edited
+            .password
+            .as_mut()
+            .expect("postgres has a password")
+            .project_var = Some("DB_PASS".to_owned());
+        let CasOutcome::Applied(row) = store
+            .edit_component_kind(postgres.id, postgres.updated_at, edited)
+            .await
+            .expect("edit_component_kind")
+        else {
+            panic!("the token is fresh");
+        };
+        let mut file = bundled().clone();
+        file.revision += 1;
+        let (slug, spec) = &mut file.kinds[0];
+        assert_eq!(slug, "postgres");
+        spec.description = "From the next revision.".to_owned();
+        spec.containers[0].project_env.push(EnvTemplate {
+            name: "DB_PASS".to_owned(),
+            value: "{host}".to_owned(),
+        });
+        for apply in 1..=2 {
+            let outcome = store
+                .apply_component_catalogue(ComponentCatalogueUpdate {
+                    file: file.clone(),
+                    source: CatalogueSource::Published,
+                    tags: std::collections::BTreeMap::new(),
+                })
+                .await
+                .expect("apply_component_catalogue");
+            assert_eq!(outcome.conflicted, ["postgres"], "apply {apply}");
+            assert!(outcome.updated.is_empty(), "apply {apply}");
+            assert!(outcome.kept_edited.is_empty(), "apply {apply}");
+            assert_eq!(seeded_postgres(&store).await, row, "apply {apply}: the row is unchanged");
+        }
     }
 
     #[test]

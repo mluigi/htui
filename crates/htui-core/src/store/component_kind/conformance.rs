@@ -481,6 +481,23 @@ async fn adding_refuses_a_taken_slug_and_an_invalid_spec<S: ComponentKindStore>(
         Err(StoreError::Constraint(refusal)),
         "{case}"
     );
+    let postgres = kind(store, "postgres").await;
+    let id_taken = store
+        .add_component_kind(NewComponentKind {
+            id: postgres.id,
+            slug: "kafka".to_owned(),
+            spec: kafka_spec(ComponentType::CustomImage),
+        })
+        .await;
+    assert!(
+        matches!(id_taken, Err(StoreError::Constraint(_))),
+        "{case}: an id in use is refused: {id_taken:?}"
+    );
+    assert_eq!(
+        kind(store, "postgres").await,
+        postgres,
+        "{case}: the row holding the id is untouched"
+    );
     assert_eq!(
         kinds(store).await.len(),
         count,
