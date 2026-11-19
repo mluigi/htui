@@ -9,9 +9,12 @@
 //!
 //! M2 adds [`ops`], the seam the engine prepares and collects a driven run through:
 //! [`ops::TargetOps`], with [`ops::ChannelTargets`] as its real implementation.
+//!
+//! MOD-44 M1 adds [`docker`]: [`ops::ChannelTargets`] over a docker host, a container per run.
 
 pub mod bundle;
 pub mod collect;
+pub mod docker;
 pub mod ops;
 pub mod seed;
 mod util;
