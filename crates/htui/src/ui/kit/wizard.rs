@@ -131,6 +131,35 @@ impl<S: WizardStep> Wizard<S> {
         }
         Line::from(spans)
     }
+
+    /// The crumb line folded to `width` cells: whole crumbs on each line, a separator ending
+    /// the line it follows, so a narrow pane still shows every step and the current one. A
+    /// crumb wider than `width` gets a line of its own (the host clips it).
+    #[must_use]
+    pub fn crumb_lines(&self, theme: &Theme, accent: Style, width: u16) -> Vec<Line<'static>> {
+        let width = usize::from(width);
+        let mut lines = Vec::new();
+        let mut spans: Vec<Span<'static>> = Vec::new();
+        let mut used = 0;
+        for span in self.crumbs(theme, accent).spans {
+            let cells = span.width();
+            if span.content != SEPARATOR && !spans.is_empty() && used + cells > width {
+                if let Some(last) = spans.last_mut()
+                    && last.content == SEPARATOR
+                {
+                    last.content = SEPARATOR.trim_end().into();
+                }
+                lines.push(Line::from(core::mem::take(&mut spans)));
+                used = 0;
+            }
+            used += cells;
+            spans.push(span);
+        }
+        if !spans.is_empty() {
+            lines.push(Line::from(spans));
+        }
+        lines
+    }
 }
 
 #[cfg(test)]
@@ -237,5 +266,39 @@ mod tests {
             styled,
             [("one", theme.dim), ("two", accent), ("three", theme.base)]
         );
+    }
+
+    #[test]
+    fn crumbs_fold_at_a_separator_when_narrow() {
+        let theme = Theme::default();
+        let accent = Style::default().fg(Color::Magenta);
+        let mut wizard = Wizard::new(vec![Step::One, Step::Two, Step::Three, Step::Four]);
+        for _ in 0..3 {
+            let _ = wizard.advance();
+        }
+        let text = |width: u16| -> Vec<String> {
+            wizard
+                .crumb_lines(&theme, accent, width)
+                .iter()
+                .map(|line| line.to_string().trim_end().to_owned())
+                .collect()
+        };
+        // Wide enough: the one line `crumbs` draws.
+        assert_eq!(text(40), ["one \u{203a} two \u{203a} three \u{203a} four"]);
+        // Narrow: whole crumbs on each line, the separator ending the earlier one, so the
+        // current crumb (the last) still shows.
+        assert_eq!(
+            text(16),
+            ["one \u{203a} two \u{203a}", "three \u{203a} four"]
+        );
+        let folded = wizard.crumb_lines(&theme, accent, 16);
+        assert!(folded.iter().all(|line| line.width() <= 16));
+        assert_eq!(
+            folded[1].spans.last().map(|span| span.style),
+            Some(accent),
+            "the current crumb keeps its accent"
+        );
+        // A crumb wider than the line still gets a line of its own.
+        assert_eq!(text(3).len(), 4);
     }
 }

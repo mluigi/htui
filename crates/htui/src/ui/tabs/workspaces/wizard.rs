@@ -31,6 +31,7 @@ use htui_core::store::{
 };
 use ratatui::Frame;
 use ratatui::layout::Rect;
+use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use similar::{ChangeTag, TextDiff};
@@ -864,14 +865,15 @@ impl ComponentWizard {
         self.kind_at = self.kind_at.min(len.saturating_sub(1));
     }
 
-    /// The top line (D14): the catalogue's age and `U`, or the update's report.
-    fn top_line(&self, ctx: &Ctx<'_>) -> Line<'static> {
+    /// The top line (D14): the catalogue's age and `U`, or the update's report, wrapped to
+    /// `width`.
+    fn top_lines(&self, width: u16, ctx: &Ctx<'_>) -> Vec<Line<'static>> {
         let theme = ctx.theme;
         match (&self.report, self.updating) {
-            (_, true) => Line::styled(UPDATING, theme.dim),
-            (Some(Report::Ran(line)), false) => Line::styled(line.clone(), theme.dim),
+            (_, true) => sentence(UPDATING, width, theme.dim),
+            (Some(Report::Ran(line)), false) => sentence(line, width, theme.dim),
             (Some(Report::Failed(why)), false) => {
-                Line::styled(format!("the update failed: {why}"), theme.error)
+                sentence(&format!("the update failed: {why}"), width, theme.error)
             }
             (None, false) => {
                 let age = self.state.as_ref().map_or_else(
@@ -887,18 +889,18 @@ impl ComponentWizard {
                     spans.push(Span::styled(label, theme.key));
                     spans.push(Span::styled(" update", theme.dim));
                 }
-                Line::from(spans)
+                vec![ellipsize(Line::from(spans), width)]
             }
         }
     }
 
-    /// The top line, the crumbs and a blank: drawn above every step.
-    fn header(&self, ctx: &Ctx<'_>) -> Vec<Line<'static>> {
-        vec![
-            self.top_line(ctx),
-            self.wizard.crumbs(ctx.theme, ctx.accent()),
-            Line::default(),
-        ]
+    /// The top line, the crumbs (folded when the pane is narrow) and a blank: drawn above every
+    /// step.
+    fn header(&self, width: u16, ctx: &Ctx<'_>) -> Vec<Line<'static>> {
+        let mut lines = self.top_lines(width, ctx);
+        lines.extend(self.wizard.crumb_lines(ctx.theme, ctx.accent(), width));
+        lines.push(Line::default());
+        lines
     }
 
     /// One row of a pick or toggle step, banded when selected.
@@ -916,30 +918,33 @@ impl ComponentWizard {
         match &self.catalogue {
             Catalogue::Reading => return vec![Line::styled(READING, theme.dim)],
             Catalogue::Unavailable(message) => {
-                return vec![Line::styled(
-                    format!("{NEEDS_THE_DATABASE}: {message}"),
+                return sentence(
+                    &format!("{NEEDS_THE_DATABASE}: {message}"),
+                    width,
                     theme.error,
-                )];
+                );
             }
             Catalogue::Read(_) => {}
         }
         match self.step() {
-            Step::Type => ComponentType::ALL
-                .iter()
-                .enumerate()
-                .map(|(at, ty)| {
+            Step::Type => {
+                let mut lines = Vec::new();
+                for (at, ty) in ComponentType::ALL.iter().enumerate() {
                     let count = self.kinds_of(*ty).len();
-                    let text = if count == 0 {
-                        Line::styled(
-                            format!("{} (0) \u{b7} {NO_KIND_YET}", ty.label()),
-                            theme.dim,
-                        )
-                    } else {
-                        Line::styled(format!("{} ({count})", ty.label()), theme.base)
-                    };
-                    Self::row(text, at == self.type_at, width, theme)
-                })
-                .collect(),
+                    let style = if count == 0 { theme.dim } else { theme.base };
+                    let text = Line::styled(format!("{} ({count})", ty.label()), style);
+                    lines.push(Self::row(text, at == self.type_at, width, theme));
+                    if count == 0 {
+                        // Under the row, indented, whole: what to do about an empty type.
+                        lines.extend(
+                            wrapped(NO_KIND_YET, usize::from(width.saturating_sub(2)).max(1))
+                                .into_iter()
+                                .map(|line| Line::styled(format!("  {line}"), theme.dim)),
+                        );
+                    }
+                }
+                lines
+            }
             Step::Kind => {
                 let kinds = self.kinds_of(self.component_type());
                 let mut lines = vec![Line::styled(self.component_type().label(), theme.title)];
@@ -977,7 +982,7 @@ impl ComponentWizard {
             }
             Step::Services | Step::Clouds => self.toggle_lines(width, theme),
             Step::NamePort => self.name_port_lines(width, ctx),
-            Step::Preview => self.preview_body(theme),
+            Step::Preview => self.preview_body(width, theme),
         }
     }
 
@@ -1066,7 +1071,7 @@ impl ComponentWizard {
 
     /// The compose file the rows would generate with the candidate, diffed against the file
     /// they generate now: `+` on each new line.
-    fn preview_body(&self, theme: &Theme) -> Vec<Line<'static>> {
+    fn preview_body(&self, width: u16, theme: &Theme) -> Vec<Line<'static>> {
         let mut lines = vec![Line::styled(
             format!("{HTUI_DIR}/{COMPOSE_FILE}"),
             theme.title,
@@ -1089,7 +1094,7 @@ impl ComponentWizard {
                 ));
             }
             Ok(None) => {}
-            Err(why) => lines.push(Line::styled(why, theme.error)),
+            Err(why) => lines.extend(sentence(&why, width, theme.error)),
         }
         if self.sending {
             lines.push(Line::default());
@@ -1100,18 +1105,15 @@ impl ComponentWizard {
 
     /// The step's refusal, wrapped to `width`; none without one.
     fn error_lines(&self, width: u16, theme: &Theme) -> Vec<Line<'static>> {
-        self.error.as_deref().map_or_else(Vec::new, |why| {
-            wrapped(why, usize::from(width).max(1))
-                .into_iter()
-                .map(|line| Line::styled(line, theme.error))
-                .collect()
-        })
+        self.error
+            .as_deref()
+            .map_or_else(Vec::new, |why| sentence(why, width, theme.error))
     }
 
     /// Every line the wizard draws, top to bottom (the tests' reading of a frame).
     #[cfg(test)]
     fn lines(&self, width: u16, ctx: &Ctx<'_>) -> Vec<Line<'static>> {
-        let mut lines = self.header(ctx);
+        let mut lines = self.header(width, ctx);
         lines.extend(self.body(width, ctx));
         lines.extend(self.error_lines(width, ctx.theme));
         lines
@@ -1123,7 +1125,7 @@ impl ComponentWizard {
         let theme = ctx.theme;
         let inner = Pane::inner(area);
         let header: Vec<Line<'static>> = self
-            .header(ctx)
+            .header(inner.width, ctx)
             .into_iter()
             .map(|line| ellipsize(line, inner.width))
             .collect();
@@ -1193,6 +1195,14 @@ impl ComponentWizard {
             None => format!("Add component to {}", set.workspace_slug),
         }
     }
+}
+
+/// `text` wrapped to `width` cells, each line in `style`.
+fn sentence(text: &str, width: u16, style: Style) -> Vec<Line<'static>> {
+    wrapped(text, usize::from(width).max(1))
+        .into_iter()
+        .map(|line| Line::styled(line, style))
+        .collect()
 }
 
 /// The steps for `kind` (D14): services for a kind with a services spec, clouds for one of
@@ -1654,6 +1664,62 @@ mod tests {
             bench.key(&mut wizard, "U"),
             WizardOutcome::Send(StoreRequest::UpdateComponentCatalogue)
         ));
+    }
+
+    #[tokio::test]
+    async fn a_narrow_pane_wraps_the_sentences_and_folds_the_crumbs() {
+        let store = MemStore::demo();
+        let bench = Bench::new().await;
+        let ctx = bench.ctx();
+        let at = |wizard: &ComponentWizard, width: u16| -> Vec<String> {
+            let lines = wizard.lines(width, &ctx);
+            assert!(
+                lines.iter().all(|line| line.width() <= usize::from(width)),
+                "{lines:#?}"
+            );
+            lines
+                .iter()
+                .map(|line| line.to_string().trim().to_owned())
+                .collect()
+        };
+        // The empty type's note on a line of its own, whole, in the pane's 48 cells at 100 x 30.
+        let mut wizard = opened(&store, None).await;
+        let text = at(&wizard, 48);
+        assert!(
+            text.iter().any(|line| line == "custom image (0)"),
+            "{text:#?}"
+        );
+        assert!(text.iter().any(|line| line == NO_KIND_YET), "{text:#?}");
+        // floci's plan is the longest: every crumb shows, folded at a separator.
+        to_kind(&bench, &mut wizard, &store, "floci").await;
+        let text = at(&wizard, 48).join(" ");
+        assert!(
+            text.contains("clouds \u{203a} name & port \u{203a} preview"),
+            "{text}"
+        );
+        // Offline: the whole sentence, wrapped.
+        let (mut wizard, _) = ComponentWizard::new(platform(&store).await, None);
+        let _ = wizard.on_reply(&StoreReply::Failed {
+            request: READ_NAME,
+            message: "the database is unreachable from this box right now".to_owned(),
+        });
+        let text = at(&wizard, 30).join(" ");
+        assert!(
+            text.contains("the database is unreachable from this box right now"),
+            "{text}"
+        );
+        // A failed update: the whole sentence, wrapped.
+        let mut wizard = opened(&store, None).await;
+        let _ = bench.key(&mut wizard, "U");
+        let _ = wizard.on_reply(&StoreReply::Failed {
+            request: UPDATE_NAME,
+            message: "the catalogue source answered 503 Service Unavailable".to_owned(),
+        });
+        let text = at(&wizard, 30).join(" ");
+        assert!(
+            text.contains("the catalogue source answered 503 Service Unavailable"),
+            "{text}"
+        );
     }
 
     /// Postgres through to the preview, then its `y`: the add it sends.

@@ -5,14 +5,14 @@ expression: frame
 Graphics   ¹Workspaces         0 working · 0 waiting · memory · DESKTOP-HTUI ·  F9  about   F1  keys
 ╭─ Workspaces ───────────────────────────────────╮╭─ Add component to platform ────────────────────╮
 │ ▾ Graphics  ● open                             ││catalogue updated today · U update              │
-│     overview                                   ││type › kind › version › clouds › name & port › …│
-│     Vulkan Tutorials                           ││                                                │
-│▌▾ Platform  ◐ background · 1 running           ││[x] AWS · floci/floci · :4566 · EC2, ECS, EKS, …│
-│     overview                                   ││[ ] Azure · floci/floci-az · :4577 · Blob, Queu…│
-│     htui                                       ││[ ] GCP · floci/floci-gcp · :4588 · Cloud Stora…│
-│     agy                                        ││[ ] Oracle Cloud · floci/floci-oci · :4599 · Id…│
+│     overview                                   ││type › kind › version › clouds › name & port ›  │
+│     Vulkan Tutorials                           ││preview                                         │
+│▌▾ Platform  ◐ background · 1 running           ││                                                │
+│     overview                                   ││[x] AWS · floci/floci · :4566 · EC2, ECS, EKS, …│
+│     htui                                       ││[ ] Azure · floci/floci-az · :4577 · Blob, Queu…│
+│     agy                                        ││[ ] GCP · floci/floci-gcp · :4588 · Cloud Stora…│
+│                                                ││[ ] Oracle Cloud · floci/floci-oci · :4599 · Id…│
 │                                                ││[x] Console · floci/floci-ui · :4500 · web cons…│
-│                                                ││                                                │
 │                                                ││                                                │
 │                                                ││                                                │
 │                                                ││                                                │
