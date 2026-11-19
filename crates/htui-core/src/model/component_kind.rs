@@ -175,7 +175,7 @@ pub struct KindContainer {
     /// The ports it listens on.
     #[serde(default)]
     pub ports: Vec<KindPort>,
-    /// An absolute path inside the container kept on a named volume.
+    /// An absolute path inside the container kept on a named volume, without `:` or `,`.
     #[serde(default)]
     pub volume: Option<String>,
     /// Whether it mounts the docker socket.
@@ -796,10 +796,13 @@ impl ComponentKindSpec {
                     return Err(format!("host port {} is used twice in the kind", port.host));
                 }
             }
-            if let Some(volume) = &container.volume
-                && !volume.starts_with('/')
-            {
-                return Err(format!("the volume `{volume}` is not an absolute path"));
+            if let Some(volume) = &container.volume {
+                if !volume.starts_with('/') {
+                    return Err(format!("the volume `{volume}` is not an absolute path"));
+                }
+                if volume.contains([':', ',']) {
+                    return Err(format!("the volume `{volume}` cannot contain `:` or `,`"));
+                }
             }
             for name in container.env.keys() {
                 env_name(name)?;
@@ -1888,6 +1891,18 @@ image = "two"
                 "postgres",
                 with(&pg, |s| s.containers[0].volume = Some("data".into())),
                 "absolute",
+            ),
+            (
+                "volume with colon",
+                "postgres",
+                with(&pg, |s| s.containers[0].volume = Some("/data:ro".into())),
+                "`:` or `,`",
+            ),
+            (
+                "volume with comma",
+                "postgres",
+                with(&pg, |s| s.containers[0].volume = Some("/data,ro".into())),
+                "`:` or `,`",
             ),
             (
                 "bad env name",
