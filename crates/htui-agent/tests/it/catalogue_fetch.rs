@@ -16,6 +16,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use htui_agent::install::component_catalogue::{
     published_catalogue, registry_tags, update_component_catalogue,
@@ -26,7 +27,7 @@ use htui_core::model::ids::ComponentKindId;
 use htui_core::model::{
     CatalogueSource, CatalogueSourceUsed, ImageRef, NewComponentKind, PUBLISHED_CATALOGUE_URL,
 };
-use htui_core::store::{ComponentKindStore, MemStore};
+use htui_core::store::{CasOutcome, ComponentKindStore, MemStore};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
@@ -46,6 +47,8 @@ struct Route {
     /// `(token, challenge)`: without `authorization: Bearer <token>` the route answers `401`
     /// with `www-authenticate: <challenge>` instead.
     bearer: Option<(String, String)>,
+    /// Holds the connection open and never answers.
+    silent: bool,
 }
 
 impl Route {
@@ -67,6 +70,14 @@ impl Route {
     fn status(status: u16) -> Self {
         Self {
             status,
+            ..Self::default()
+        }
+    }
+
+    /// A route that reads the request and never answers.
+    fn silent() -> Self {
+        Self {
+            silent: true,
             ..Self::default()
         }
     }
@@ -204,6 +215,11 @@ impl Fixture {
             let _ = stream.write_all(NOT_FOUND).await;
             return;
         };
+        if route.silent {
+            let _open = stream;
+            std::future::pending::<()>().await;
+            return;
+        }
         if let Some((token, challenge)) = route.bearer.take()
             && authorization.as_deref() != Some(format!("Bearer {token}").as_str())
         {
@@ -277,6 +293,11 @@ fn installer_for(hosts: &[&str], base: &str) -> Installer {
 /// An installer that sends every API host of the bundled catalogue, and [`TEST_REGISTRY`], to
 /// `base`, so no update case leaves the loopback.
 fn offline_installer(base: &str) -> Installer {
+    offline_installer_with(base, InstallConfig::default())
+}
+
+/// [`offline_installer`] over `config`'s other fields.
+fn offline_installer_with(base: &str, config: InstallConfig) -> Installer {
     let mut hosts: Vec<String> = bundled()
         .kinds
         .iter()
@@ -288,8 +309,23 @@ fn offline_installer(base: &str) -> Installer {
         })
         .collect();
     hosts.push(TEST_REGISTRY.to_owned());
-    let hosts: Vec<&str> = hosts.iter().map(String::as_str).collect();
-    installer_for(&hosts, base)
+    let registry_hosts = hosts
+        .into_iter()
+        .map(|host| (host, base.to_owned()))
+        .collect();
+    Installer::new(InstallConfig {
+        registry_hosts,
+        ..config
+    })
+    .expect("the installer builds")
+}
+
+/// The bundled file at `revision`, with postgres's image moved to `image`.
+fn published_with_postgres_image(revision: u32, image: &str) -> String {
+    let from = "image = \"postgres\"\n";
+    let text = published_text(revision, "");
+    assert_eq!(text.matches(from).count(), 1, "the bundled postgres image");
+    text.replacen(from, &format!("image = \"{image}\"\n"), 1)
 }
 
 /// The tag list route of `repository`.
@@ -868,4 +904,156 @@ async fn user_kinds_are_never_queried() {
     );
     assert!(!report.outcome.versions_added.contains_key("mine"));
     assert!(report.tag_failures.iter().all(|(slug, _)| slug != "mine"));
+}
+
+#[tokio::test]
+async fn a_skipped_fallback_reads_tags_for_the_stored_image() {
+    let fixture = Fixture::start().await;
+    let revision = bundled().revision + 1;
+    let moved = format!("{TEST_REGISTRY}/acme/pg");
+    fixture.route(
+        "/components.toml",
+        Route::ok(published_with_postgres_image(revision, &moved)),
+    );
+    let installer = offline_installer(&fixture.base());
+    let store = store_with_url(&fixture.url("/components.toml")).await;
+    update_component_catalogue(&installer, &store)
+        .await
+        .expect("the published file applies");
+
+    // The URL now fails, so the bundled file (older than the stored revision) is skipped and
+    // postgres keeps the published image: its tags are that image's, not the bundled one's.
+    fixture.route("/components.toml", Route::status(404));
+    fixture.route(&tags_target("acme/pg"), tag_list("acme/pg", &["30"]));
+    fixture.route(
+        &tags_target("library/postgres"),
+        tag_list("library/postgres", &["31"]),
+    );
+    let report = update_component_catalogue(&installer, &store)
+        .await
+        .expect("the update applies");
+
+    assert!(
+        matches!(report.used, CatalogueSourceUsed::Bundled { .. }),
+        "{:?}",
+        report.used
+    );
+    assert_eq!(
+        report.outcome.file_skipped,
+        Some((bundled().revision, revision))
+    );
+    assert_eq!(
+        report.outcome.versions_added.get("postgres"),
+        Some(&vec!["30".to_owned()])
+    );
+    let kinds = store.component_kinds().await.expect("the kinds read");
+    let postgres = kinds
+        .iter()
+        .find(|kind| kind.slug == "postgres")
+        .expect("postgres");
+    assert_eq!(postgres.spec.containers[0].image, moved);
+    assert!(!postgres.spec.versions.contains(&"31".to_owned()));
+}
+
+#[tokio::test]
+async fn an_edited_kind_reads_tags_for_the_image_the_file_moves_it_to() {
+    let fixture = Fixture::start().await;
+    let revision = bundled().revision + 1;
+    let moved = format!("{TEST_REGISTRY}/acme/pg");
+    fixture.route(
+        "/components.toml",
+        Route::ok(published_with_postgres_image(revision, &moved)),
+    );
+    fixture.route(&tags_target("acme/pg"), tag_list("acme/pg", &["30"]));
+    fixture.route(
+        &tags_target("library/postgres"),
+        tag_list("library/postgres", &["31"]),
+    );
+    let installer = offline_installer(&fixture.base());
+    let store = store_with_url(&fixture.url("/components.toml")).await;
+    let kinds = store.component_kinds().await.expect("the kinds read");
+    let postgres = kinds
+        .iter()
+        .find(|kind| kind.slug == "postgres")
+        .expect("postgres");
+    let mut spec = postgres.spec.clone();
+    spec.name = "My PostgreSQL".to_owned();
+    let edited = store
+        .edit_component_kind(postgres.id, postgres.updated_at, spec)
+        .await
+        .expect("the edit applies");
+    assert!(matches!(edited, CasOutcome::Applied(_)), "{edited:?}");
+
+    let report = update_component_catalogue(&installer, &store)
+        .await
+        .expect("the update applies");
+
+    assert!(
+        report.outcome.kept_edited.contains_key("postgres"),
+        "{:?}",
+        report.outcome
+    );
+    assert_eq!(
+        report.outcome.versions_added.get("postgres"),
+        Some(&vec!["30".to_owned()])
+    );
+    let kinds = store.component_kinds().await.expect("the kinds read");
+    let postgres = kinds
+        .iter()
+        .find(|kind| kind.slug == "postgres")
+        .expect("postgres");
+    assert_eq!(postgres.spec.name, "My PostgreSQL");
+    assert_eq!(postgres.spec.containers[0].image, moved);
+    assert!(!postgres.spec.versions.contains(&"31".to_owned()));
+}
+
+#[tokio::test]
+async fn tag_reads_stop_at_the_deadline_and_name_what_never_answered() {
+    let fixture = Fixture::start().await;
+    let revision = bundled().revision + 1;
+    let extra = format!(
+        "{}{}",
+        test_kind("acme-ok", "acme/ok"),
+        test_kind("acme-slow", "acme/slow")
+    );
+    fixture.route(
+        "/components.toml",
+        Route::ok(published_text(revision, &extra)),
+    );
+    fixture.route(&tags_target("acme/ok"), tag_list("acme/ok", &["3"]));
+    fixture.route(&tags_target("acme/slow"), Route::silent());
+    let installer = offline_installer_with(
+        &fixture.base(),
+        InstallConfig {
+            catalogue_tags_deadline: Duration::from_millis(500),
+            ..InstallConfig::default()
+        },
+    );
+    let store = store_with_url(&fixture.url("/components.toml")).await;
+
+    let started = Instant::now();
+    let report = update_component_catalogue(&installer, &store)
+        .await
+        .expect("the update applies");
+
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "the deadline bounds the tag phase: {:?}",
+        started.elapsed()
+    );
+    assert!(
+        report.tag_failures.contains(&(
+            "acme-slow".to_owned(),
+            format!("{TEST_REGISTRY}/acme/slow: no answer within 0.5 s")
+        )),
+        "{:?}",
+        report.tag_failures
+    );
+    assert_eq!(
+        report.outcome.versions_added.get("acme-ok"),
+        Some(&vec!["3".to_owned()])
+    );
+    let mut added = report.outcome.added.clone();
+    added.sort();
+    assert_eq!(added, ["acme-ok", "acme-slow"]);
 }

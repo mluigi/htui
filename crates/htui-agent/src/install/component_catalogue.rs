@@ -9,12 +9,14 @@
 //! pages).
 
 use std::collections::BTreeMap;
+use std::task::Poll;
 
-use htui_core::model::component_kind::bundled;
+use htui_core::model::component_kind::{bundled, merge};
+use htui_core::model::ids::ComponentKindId;
 use htui_core::model::{
-    COMPONENT_SPEC_FORMAT, CatalogueSource, CatalogueSourceUsed, CatalogueUpdateReport,
-    ComponentCatalogue, ComponentCatalogueUpdate, ComponentKindSpec, ImageRef, KindOrigin,
-    PUBLISHED_CATALOGUE_URL, parse_catalogue,
+    COMPONENT_SPEC_FORMAT, CataloguePlan, CatalogueSource, CatalogueSourceUsed,
+    CatalogueUpdateReport, ComponentCatalogue, ComponentCatalogueUpdate, ComponentKind,
+    ComponentKindSpec, ImageRef, KindOrigin, PUBLISHED_CATALOGUE_URL, parse_catalogue,
 };
 use htui_core::store::{ComponentKindStore, StoreError};
 use url::Url;
@@ -23,6 +25,9 @@ use super::Installer;
 
 /// The most tag list pages one image's read asks for (plan D7): the first and nine `next` links.
 const MAX_TAG_PAGES: usize = 10;
+
+/// The most images an update reads at once (plan D7).
+const TAG_READS_AT_ONCE: usize = 4;
 
 /// What a tag list request asks for.
 const TAG_LIST_ACCEPT: &str = "application/json";
@@ -122,6 +127,12 @@ pub async fn registry_tags(installer: &Installer, image: &ImageRef) -> Result<Ve
 /// bundled kind with a `tag_pattern`, each failure kept beside its slug; then one
 /// [`apply_component_catalogue`](ComponentKindStore::apply_component_catalogue).
 ///
+/// The tags are read for the spec the apply writes: a dry [`merge`] with no tags says what each
+/// kind becomes (the file's spec, a field-wise merge of an edited one, or the stored spec when
+/// the file is skipped), and a conflicted kind, which the apply leaves as it is, is not read.
+/// At most [`TAG_READS_AT_ONCE`] images are read at once, under one
+/// [`catalogue_tags_deadline`](super::InstallConfig::catalogue_tags_deadline) for them all.
+///
 /// # Errors
 ///
 /// Whatever the store reports. A file or a registry that cannot be read is in the report, never
@@ -138,50 +149,17 @@ pub async fn update_component_catalogue<S: ComponentKindStore>(
     let (file, source, used) = choose_file(installer, url).await;
 
     let current = store.component_kinds().await?;
-    let mut queried: BTreeMap<String, ComponentKindSpec> = BTreeMap::new();
-    for row in &current {
-        if row.origin != KindOrigin::Bundled || row.spec_format > COMPONENT_SPEC_FORMAT {
-            continue;
-        }
-        let file_spec = file
-            .kinds
-            .iter()
-            .find(|(slug, _)| *slug == row.slug)
-            .map(|(_, spec)| spec);
-        // An untouched kind is about to become the file's, so its image is the file's; an
-        // edited one keeps the person's.
-        let spec = match file_spec {
-            Some(spec) if !row.edited => spec,
-            _ => &row.spec,
-        };
-        queried.insert(row.slug.clone(), spec.clone());
-    }
-    for (slug, spec) in &file.kinds {
-        if !current.iter().any(|row| row.slug == *slug) {
-            queried.insert(slug.clone(), spec.clone());
-        }
-    }
-
-    let mut tags = BTreeMap::new();
-    let mut tag_failures = Vec::new();
-    for (slug, spec) in queried {
-        if spec.tag_pattern.is_none() {
-            continue;
-        }
-        let Some(container) = spec.containers.first() else {
-            continue;
-        };
-        let read = match ImageRef::parse(&container.image) {
-            Ok(image) => registry_tags(installer, &image).await,
-            Err(error) => Err(error),
-        };
-        match read {
-            Ok(read) => {
-                tags.insert(slug, read);
-            }
-            Err(error) => tag_failures.push((slug, error)),
-        }
-    }
+    let dry = merge(
+        &current,
+        state.as_ref(),
+        &ComponentCatalogueUpdate {
+            file: file.clone(),
+            source,
+            tags: BTreeMap::new(),
+        },
+        ComponentKindId::new,
+    );
+    let (tags, tag_failures) = read_tags(installer, queried_specs(&current, &dry)).await;
 
     let outcome = store
         .apply_component_catalogue(ComponentCatalogueUpdate { file, source, tags })
@@ -191,6 +169,112 @@ pub async fn update_component_catalogue<S: ComponentKindStore>(
         outcome,
         tag_failures,
     })
+}
+
+/// The spec each kind is about to have, by slug, for the kinds whose tags an update reads: every
+/// bundled kind a newer htui did not write and the merge did not leave conflicted, each with its
+/// rewrite or insert in `plan`, else its stored spec.
+fn queried_specs(
+    current: &[ComponentKind],
+    plan: &CataloguePlan,
+) -> BTreeMap<String, ComponentKindSpec> {
+    let conflicted = |slug: &str| plan.outcome.conflicted.iter().any(|each| each == slug);
+    let mut queried = BTreeMap::new();
+    for row in current {
+        if row.origin != KindOrigin::Bundled
+            || row.spec_format > COMPONENT_SPEC_FORMAT
+            || conflicted(&row.slug)
+        {
+            continue;
+        }
+        let spec = plan
+            .updates
+            .iter()
+            .find(|update| update.id == row.id)
+            .map_or(&row.spec, |update| &update.spec);
+        queried.insert(row.slug.clone(), spec.clone());
+    }
+    for insert in &plan.inserts {
+        queried.insert(insert.slug.clone(), insert.spec.clone());
+    }
+    queried
+}
+
+/// The registry tags of each spec with a `tag_pattern`, by slug, and `(slug, why)` for each read
+/// that failed: at most [`TAG_READS_AT_ONCE`] at once, and any not done by the installer's
+/// [`catalogue_tags_deadline`](super::InstallConfig::catalogue_tags_deadline) a failure
+/// `<image>: no answer within <n> s`.
+async fn read_tags(
+    installer: &Installer,
+    specs: BTreeMap<String, ComponentKindSpec>,
+) -> (BTreeMap<String, Vec<String>>, Vec<(String, String)>) {
+    let mut tags = BTreeMap::new();
+    let mut failures = BTreeMap::new();
+    let mut waiting = Vec::new();
+    for (slug, spec) in specs {
+        if spec.tag_pattern.is_none() {
+            continue;
+        }
+        let Some(container) = spec.containers.first() else {
+            continue;
+        };
+        match ImageRef::parse(&container.image) {
+            Ok(image) => waiting.push((
+                slug,
+                image_name(&image),
+                Box::pin(read_image(installer, image)),
+            )),
+            Err(error) => {
+                failures.insert(slug, error);
+            }
+        }
+    }
+
+    let deadline = installer.config().catalogue_tags_deadline;
+    let mut waiting = waiting.into_iter();
+    let mut running = Vec::new();
+    let sleep = tokio::time::sleep(deadline);
+    tokio::pin!(sleep);
+    std::future::poll_fn(|cx| {
+        loop {
+            while running.len() < TAG_READS_AT_ONCE {
+                let Some(read) = waiting.next() else { break };
+                running.push(read);
+            }
+            if running.is_empty() {
+                return Poll::Ready(());
+            }
+            let before = running.len();
+            running.retain_mut(|(slug, _, read)| match read.as_mut().poll(cx) {
+                Poll::Ready(Ok(read)) => {
+                    tags.insert(slug.clone(), read);
+                    false
+                }
+                Poll::Ready(Err(error)) => {
+                    failures.insert(slug.clone(), error);
+                    false
+                }
+                Poll::Pending => true,
+            });
+            if running.len() == before {
+                break;
+            }
+        }
+        sleep.as_mut().poll(cx)
+    })
+    .await;
+    for (slug, name, _) in running.into_iter().chain(waiting) {
+        failures.insert(
+            slug,
+            format!("{name}: no answer within {} s", deadline.as_secs_f64()),
+        );
+    }
+    (tags, failures.into_iter().collect())
+}
+
+/// One image's tags, owning the image so every read is the same future type.
+async fn read_image(installer: &Installer, image: ImageRef) -> Result<Vec<String>, String> {
+    registry_tags(installer, &image).await
 }
 
 /// The file an update applies, where it came from, and what the report says about it.
