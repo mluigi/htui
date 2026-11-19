@@ -524,7 +524,7 @@ mod tests {
     use super::*;
     use crate::keys::{Context, views};
     use crate::ui::tabs::settings::{AgentsSection, SettingsTab};
-    use crate::ui::tabs::{BacklogTab, ChatTab, RequirementsTab, SkillsTab};
+    use crate::ui::tabs::{BacklogTab, ChatTab, SkillsTab, WorkspacesTab};
     use htui_core::model::{ItemId, ProjectId};
     use htui_worker::{WaitingReason, WaitingRow, WaitingView};
     use ratatui::Terminal;
@@ -554,12 +554,12 @@ mod tests {
         }
     }
 
-    /// The five real tabs in `register_all` order, with the one at `active` selected.
+    /// Five real tabs in `register_all` order (Logs left out), with the one at `active` selected.
     fn five_tabs(active: usize) -> TabRegistry {
         let mut registry = TabRegistry::new();
+        registry.register(Box::new(WorkspacesTab::new()));
         registry.register(Box::new(BacklogTab::new()));
         registry.register(Box::new(SkillsTab::new()));
-        registry.register(Box::new(RequirementsTab::new()));
         registry.register(Box::new(SettingsTab::with_sections(vec![Box::new(
             AgentsSection::new(),
         )])));
@@ -751,7 +751,7 @@ mod tests {
     }
 
     /// Tab titles of the five real tabs, in `register_all` order.
-    const FIVE: [&str; 5] = ["Backlog", "Skills", "Requirements", "Settings", "Chat"];
+    const FIVE: [&str; 5] = ["Workspaces", "Backlog", "Skills", "Settings", "Chat"];
 
     /// MOD-115 review: at 60, 80, 100 and 120 cells, with the five real tabs and an 8-char
     /// workspace, the active chip is drawn whichever tab is active, and `? keys` stays.
@@ -801,7 +801,7 @@ mod tests {
         let (buffer, hits) = draw_five(60, 4);
         let text = line(&buffer);
         let ids: Vec<&str> = hits.tabs.iter().map(|(id, _)| id.0).collect();
-        assert_eq!(ids, ["settings", "chat"], "{text}");
+        assert_eq!(ids, ["skills", "settings", "chat"], "{text}");
         assert!(text.contains("\u{2075}Chat"), "{text}");
         assert!(!text.contains("Backlog"), "{text}");
         assert!(text.contains("0 waiting"), "{text}");
@@ -810,30 +810,26 @@ mod tests {
     /// The inactive chips farthest from the active one go first; of two as far, the later one goes first.
     #[test]
     fn the_farthest_inactive_chips_are_dropped_first() {
-        // Settings (index 3) active at 70 cells: Requirements and Chat, its neighbours, stay.
-        let (buffer, hits) = draw_five(70, 3);
+        // Settings (index 3) active at 62 cells: Skills and Chat, its neighbours, stay; Backlog
+        // and Workspaces, farther, go.
+        let (buffer, hits) = draw_five(62, 3);
         let ids: Vec<&str> = hits.tabs.iter().map(|(id, _)| id.0).collect();
-        assert_eq!(
-            ids,
-            ["requirements", "settings", "chat"],
-            "{}",
-            line(&buffer)
-        );
+        assert_eq!(ids, ["skills", "settings", "chat"], "{}", line(&buffer));
     }
 
     /// Too narrow for the whole active chip, its label is cut with an ellipsis instead of the
     /// chip being dropped.
     #[test]
     fn a_too_wide_active_chip_is_clipped_with_an_ellipsis() {
-        // " ³Requirements " is 15 cells; the workspace floor 4 and a gap of 2 leave 8 in 14.
-        let (buffer, hits) = draw_five(14, 2);
+        // " ¹Workspaces " is 13 cells; the workspace floor 4 and a gap of 2 leave 8 in 14.
+        let (buffer, hits) = draw_five(14, 0);
         let text = line(&buffer);
         assert_eq!(hits.tabs.len(), 1, "{text}");
         let (id, rect) = hits.tabs[0];
-        assert_eq!(id, TabId("requirements"));
+        assert_eq!(id, TabId("workspaces"));
         assert!(rect.right() <= 14, "{rect:?}");
         assert!(text.contains('\u{2026}'), "{text}");
-        assert!(text.contains("\u{b3}"), "{text}");
+        assert!(text.contains("\u{b9}"), "{text}");
         assert!(text.starts_with("Pla\u{2026}"), "{text}");
     }
 

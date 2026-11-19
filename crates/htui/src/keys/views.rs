@@ -1057,34 +1057,6 @@ pub const HELP_PROPOSAL: Stack<'static> = Stack::new(&[
     MODAL,
 ]);
 
-/// Requirements, browsing the tree.
-pub const REQUIREMENTS_BROWSE: Stack<'static> = Stack::new(&[
-    Layer::view(
-        Context::Requirements,
-        &[
-            Act::RequirementsNewArea,
-            Act::RequirementsAmend,
-            Act::RequirementsWithdraw,
-            Act::RequirementsFilter,
-        ],
-    ),
-    Layer::only(Context::Common, &[Act::New, Act::Reload, Act::Back]),
-    Layer::only(
-        Context::List,
-        &[
-            Act::ListDown,
-            Act::ListUp,
-            Act::ListTop,
-            Act::ListBottom,
-            Act::ListFold,
-        ],
-    ),
-    PANE_SCROLL,
-    LAYOUT,
-    HISTORY,
-    GLOBAL,
-]);
-
 /// Requirements, the requirement form (mint and amend).
 pub const REQUIREMENTS_FORM: Stack<'static> = Stack::new(&[
     Layer::view(
@@ -1662,7 +1634,6 @@ mod tests {
         source!("ui/tabs/skills/templates.rs"),
         source!("ui/tabs/skills/attach.rs"),
         source!("ui/tabs/skills/agent_help.rs"),
-        source!("ui/tabs/requirements/mod.rs"),
         source!("ui/tabs/workspaces/requirements/mod.rs"),
         source!("ui/tabs/workspaces/requirements/forms.rs"),
         source!("ui/tabs/backlog/mod.rs"),
@@ -1835,7 +1806,6 @@ mod tests {
         HELP_ASKING,
         HELP_WAITING,
         HELP_PROPOSAL,
-        REQUIREMENTS_BROWSE,
         REQUIREMENTS_FORM,
         AREA_FORM,
         REQUIREMENTS_WITHDRAW,
@@ -2277,9 +2247,7 @@ mod tests {
         assert_eq!(resolve(HELP_PROPOSAL, "y"), [Act::SkillsHelpAccept]);
         assert_eq!(resolve(HELP_PROPOSAL, "esc"), [Act::ConfirmNo]);
         assert_eq!(resolve(HELP_WAITING, "esc"), [Act::SkillsHelpCancel]);
-        assert_eq!(resolve(REQUIREMENTS_BROWSE, "/"), [Act::RequirementsFilter]);
-        assert_eq!(resolve(REQUIREMENTS_BROWSE, "enter"), [Act::ListFold]);
-        assert_eq!(resolve(REQUIREMENTS_BROWSE, "ctrl-j"), []);
+        assert_eq!(resolve(WORKSPACES_REQUIREMENTS, "ctrl-j"), []);
         assert_eq!(
             resolve(REQUIREMENTS_FORM, "down"),
             [Act::FormNextField, Act::FieldLineDown]
@@ -2298,7 +2266,10 @@ mod tests {
         );
         assert_eq!(resolve(LIBRARY_BROWSE, "z"), [Act::LayoutZoom]);
         assert_eq!(resolve(LIBRARY_BROWSE, "backspace"), [Act::HistoryBack]);
-        assert_eq!(resolve(REQUIREMENTS_BROWSE, "f2"), [Act::LayoutToggleList]);
+        assert_eq!(
+            resolve(WORKSPACES_REQUIREMENTS, "f2"),
+            [Act::LayoutToggleList]
+        );
         assert_eq!(resolve(REQUIREMENTS_FORM, "q"), []);
         assert_eq!(resolve(REQUIREMENTS_WITHDRAW, "tab"), []);
         assert_eq!(resolve(REQUIREMENTS_WITHDRAW, "ctrl-s"), [Act::FormSave]);
@@ -2886,8 +2857,9 @@ mod tests {
         // MOD-117 M1 D14: Settings › Catalogue's browse, form and delete question, 115.
         // MOD-117 M2 D15: the Workspaces tab's components sub-tab, 116.
         // MOD-117 M2 D15 (T6): the add-component wizard's pick, toggle and preview stacks, 119.
-        // MOD-118 M1 D11: the Workspaces requirements sub-tab's, 120.
-        assert_eq!(views.len(), 120);
+        // MOD-118 M1 D11: the Workspaces requirements sub-tab's, 120; T5: the Requirements
+        // tab's browse stack went with the tab, 119.
+        assert_eq!(views.len(), 119);
         for &&(phrase, stack) in &views {
             let first = stack.layers()[0];
             assert!(first.inherits(), "{phrase}: layer 0 is not a view layer");

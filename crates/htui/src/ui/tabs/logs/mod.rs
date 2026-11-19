@@ -1207,8 +1207,8 @@ mod tests {
         let buffer = harness.app().logging.buffer().clone();
         push_lines(&buffer, 0..3);
 
-        // Logs is tab 7 since MOD-116 M1 D11 put Workspaces first.
-        harness.key("7");
+        // Logs is tab 6 since MOD-118 M1 D14 removed the Requirements tab.
+        harness.key("6");
         let frame = harness.render();
 
         assert!(

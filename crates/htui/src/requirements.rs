@@ -1,6 +1,7 @@
-//! The requirements behind the Requirements tab and the item detail's Reqs sub-tab (MOD-39 plan
-//! P1): one snapshot read per scope, one detail read per requirement, one citation read per item,
-//! and the seven writes, the [`crate::templates`] shape.
+//! The requirements behind the Workspaces tab's requirements sub-tab (the Requirements tab's,
+//! MOD-118 M1) and the item detail's Reqs sub-tab (MOD-39 plan P1): one snapshot read per scope,
+//! one detail read per requirement, one citation read per item, and the seven writes, the
+//! [`crate::templates`] shape.
 //!
 //! One read per event and never one per keystroke, one reply out. Every write re-reads rather than
 //! handing the view the row its outcome carries: a tab write that applied answers

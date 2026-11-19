@@ -1565,9 +1565,7 @@ impl RequirementsView {
             return Vec::new();
         };
         match (&self.detail, &self.detail_error) {
-            (Some(detail), _) if detail.requirement.id == id => {
-                detail::lines(detail, width, false, theme)
-            }
+            (Some(detail), _) if detail.requirement.id == id => detail::lines(detail, width, theme),
             (_, Some(error)) => vec![Line::styled(error.clone(), theme.error)],
             _ => {
                 let key = snapshot.requirement(id).map_or("", |row| row.key.as_str());
@@ -2287,6 +2285,78 @@ pub(crate) mod tests {
             assert_eq!(view.notice, Some(Notice::Error(message.clone())));
             assert!(requests(&bench.emit.take()).is_empty(), "{message}");
         }
+    }
+
+    /// MOD-59 D5 (ported from the removed tab, MOD-118 M1 T5): a mint whose re-read failed has
+    /// landed all the same. The form closes, the notice says it landed and that the tree is the
+    /// one held, and nothing more is read: no re-check of the mint, and no detail of a row the
+    /// tree does not hold yet.
+    #[tokio::test]
+    async fn a_mint_whose_reread_failed_lands_and_reads_nothing_more() {
+        let (snapshot, bench) = bench().await;
+        let mut view = bench.view(snapshot);
+        mint(&bench, &mut view, "Twice is too many.");
+        let before = view.snapshot.clone();
+        bench.reply(
+            &mut view,
+            &StoreReply::RequirementWritten {
+                snapshot: Err("store unreachable: gone".to_owned()),
+                outcome: RequirementWrite::Minted {
+                    id: RequirementId::new(),
+                    key: "R-ENT-1.1".to_owned(),
+                },
+            },
+        );
+        assert_eq!(view.busy, None);
+        assert!(matches!(view.mode, Mode::Browse), "the form closed");
+        assert!(
+            matches!(&view.notice, Some(Notice::Error(text))
+                if text.starts_with("minted R-ENT-1.1 \u{2014} the re-read failed")
+                    && text.ends_with("store unreachable: gone")),
+            "{:?}",
+            view.notice
+        );
+        let sent = bench.emit.take();
+        assert!(requests(&sent).is_empty(), "nothing is read: {sent:?}");
+        assert_eq!(view.snapshot, before, "the held tree stays drawn");
+        assert_eq!(view.unavailable, None, "a tree was held");
+    }
+
+    /// MOD-115 M2 D7 (ported from the removed tab, MOD-118 M1 T5): the area form has no priority
+    /// and no choice field, so its stack has neither layer: its `?` box lists only keys that act
+    /// there, and `m`, `l` and `Space` are text in its code field.
+    #[tokio::test]
+    async fn the_area_form_box_lists_only_keys_that_act() {
+        let (snapshot, bench) = bench().await;
+        let mut view = bench.view(snapshot);
+        bench.key(&mut view, KeyCode::Char('a'));
+        let stack = view.key_stack();
+        assert_eq!(stack, views::AREA_FORM);
+        let lines: Vec<String> = bench
+            .keys
+            .help_lines(stack, |_| false)
+            .iter()
+            .map(|line| line.text())
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                "Requirements: Tab/Down next field \u{b7} Shift+Tab/Up previous field",
+                "Text field: Enter submit \u{b7} Esc cancel \u{b7} Left cursor left \u{b7} Right \
+                 cursor right \u{b7} Home line start \u{b7} End line end \u{b7} Backspace \
+                 delete back \u{b7} Del delete forward \u{b7} Up line up \u{b7} Down line down \
+                 \u{b7} PgUp page up \u{b7} PgDn page down",
+                "Form: Ctrl+s save",
+                "Global: Ctrl+c quit",
+            ]
+        );
+        for code in [KeyCode::Char('m'), KeyCode::Char('l'), KeyCode::Char(' ')] {
+            assert_eq!(bench.key(&mut view, code), Handled::Consumed, "{code:?}");
+        }
+        let Mode::NewArea(form) = &view.mode else {
+            panic!("the area form is still open");
+        };
+        assert_eq!(form.code.text().unwrap_or_default(), "ml ");
     }
 
     /// An amend form kept open over a head withdrawn elsewhere refuses its save here.

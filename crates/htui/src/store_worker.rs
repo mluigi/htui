@@ -2621,8 +2621,8 @@ pub enum StoreReply {
     /// its text and retries only by hand.
     RequirementsStale(Box<RequirementsSnapshot>),
     /// The answer to every tab write that applied (MOD-59 D1): the scope re-read after it, and
-    /// what the write did. Self-naming: the Requirements tab lands a write on this variant alone,
-    /// and a plain [`StoreReply::Requirements`] never closes its form.
+    /// what the write did. Self-naming: the requirements sub-tab lands a write on this variant
+    /// alone, and a plain [`StoreReply::Requirements`] never closes its form.
     RequirementWritten {
         /// The requirements as they are now; or, when only the re-read failed, its `StoreError`
         /// rendered through `Display`. The write landed either way (D5).

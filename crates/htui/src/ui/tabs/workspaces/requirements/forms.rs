@@ -1,5 +1,6 @@
-//! The Requirements tab's forms (MOD-39 plan P11): a new area, a new or amended requirement, and a
-//! withdraw that ends with the requirement's key typed back, the close-out pattern.
+//! The requirements sub-tab's forms (MOD-39 plan P11, the Requirements tab's moved): a new area,
+//! a new or amended requirement, and a withdraw that ends with the requirement's key typed back,
+//! the close-out pattern.
 //!
 //! `TextField` carries the one-line fields (area code and title, the deciding item's key) and
 //! `TextArea`, reused as it is, the body and the rationale. `TextArea` breaks the line on `Enter`,
