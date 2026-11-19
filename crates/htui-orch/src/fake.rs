@@ -6497,14 +6497,15 @@ mod tests {
             None,
             "the target is ready to drive from here"
         );
-        assert!(
+        assert_eq!(
             htui_core::model::run_start_refusal(
                 &binding,
                 ids::BOX,
                 htui_core::model::RUNNABLE_KINDS
             )
-            .is_some(),
-            "D1: no production build runs it"
+            .is_none(),
+            cfg!(target_os = "linux"),
+            "MOD-44 P34: a Linux build runs it, no other build does"
         );
 
         let restarted = orch.restarted();

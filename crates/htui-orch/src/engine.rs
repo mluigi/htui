@@ -578,9 +578,9 @@ where
     pub tails: Tails,
     /// MOD-11 D4: htui's MCP host; `None` keeps `mcp: Vec::new()` exactly.
     pub tools: Option<Arc<dyn crate::tools::ToolHost>>,
-    /// MOD-132 M2 P3: how a driven run's target is prepared and collected. `None` in every
-    /// production engine, since no kind is runnable in M2 (D1): a driven run is then refused at
-    /// prepare with [`no_target_ops`](crate::target::ops::no_target_ops).
+    /// MOD-132 M2 P3: how a driven run's target is prepared and collected. A worker's engines
+    /// carry its docker targets (MOD-44 P32), or the ones a test injects; `None` refuses a driven
+    /// run at prepare with [`no_target_ops`](crate::target::ops::no_target_ops).
     pub targets: Option<&'a dyn crate::target::ops::TargetOps>,
 }
 
@@ -631,8 +631,9 @@ where
     /// MOD-138 M3 D3 (blueprint A5): the walks [`Engine::run_to_rest`] has open, by run.
     walks: WalkScopes,
     /// MOD-130 M3 P7: the target kinds `enqueue` lets a run start on,
-    /// [`RUNNABLE_KINDS`](htui_core::model::RUNNABLE_KINDS) in production. Engine tests widen it
-    /// through `with_runnable_kinds` to start a run on a child-box target.
+    /// [`RUNNABLE_KINDS`](htui_core::model::RUNNABLE_KINDS) in production (`local`, and `docker`
+    /// on Linux, MOD-44 P34). Engine tests widen it through `with_runnable_kinds` to start a run
+    /// on a target of a kind this build does not run yet.
     runnable: &'static [htui_core::model::TargetKind],
     /// MOD-44 P28: each run's place as [`Engine::place_of`] read it, `None` for a run worked on
     /// this box; dropped when the run's place is released. A `std` lock, never held across an
@@ -22335,7 +22336,8 @@ mod tests {
     }
 
     /// MOD-130 M3 P2: the target refusal precedes the tag check and rung 4. An item that lacks a
-    /// tag and has no candidate, at a docker target this build cannot run, is refused for the
+    /// tag and has no candidate, at an ssh target this build cannot run (`docker` runs on Linux since
+    /// MOD-44 P34), is refused for the
     /// target, with the target's sentence as its one note.
     #[tokio::test]
     async fn a_target_refusal_comes_before_the_tags_and_rung_four() {
@@ -22343,18 +22345,18 @@ mod tests {
         harness.free_feat_3().await;
         harness.orch.without_candidates("prd");
         require_tags(&harness, ids::HTUI_FEAT_3, &["vulkan"]).await;
-        let docker = harness
+        let ssh = harness
             .orch
             .store
             .create_target(htui_core::model::NewTarget {
                 id: htui_core::model::TargetId::new(),
-                name: "dev docker".to_owned(),
-                kind: htui_core::model::TargetKind::Docker,
-                locator: serde_json::json!({}),
+                name: "dev ssh".to_owned(),
+                kind: htui_core::model::TargetKind::Ssh,
+                locator: serde_json::json!({"host": "build"}),
             })
             .await
             .expect("the target is created");
-        set_project_target(&harness, ids::PROJECT_HTUI, Some(docker.id)).await;
+        set_project_target(&harness, ids::PROJECT_HTUI, Some(ssh.id)).await;
         let notes_before = harness
             .orch
             .store
@@ -22367,13 +22369,13 @@ mod tests {
         let refused = engine
             .enqueue(ids::HTUI_FEAT_3, RunMode::Manual, None, None)
             .await
-            .expect_err("this build runs only local");
+            .expect_err("this build does not run ssh");
         assert!(
             matches!(
                 &refused,
                 EngineError::TargetRefused {
                     item,
-                    refusal: htui_core::model::TargetRefusal::NotRunnable { owner: "MOD-44", .. },
+                    refusal: htui_core::model::TargetRefusal::NotRunnable { owner: "MOD-131", .. },
                     ..
                 } if *item == ids::HTUI_FEAT_3
             ),
@@ -22392,30 +22394,30 @@ mod tests {
         assert_eq!(
             added,
             vec![
-                "target dev docker is docker, which this build cannot run yet; MOD-44 brings it; \
+                "target dev ssh is ssh, which this build cannot run yet; MOD-131 brings it; \
                  chosen by its project"
             ]
         );
     }
 
-    /// MOD-130 M2 D1, P10: a docker target at the project level resolves, but the run cannot
+    /// MOD-130 M2 D1, P10: an ssh target at the project level resolves, but the run cannot
     /// start on it. No run row is written; the item is `blocked` with the refusal's sentence.
     #[tokio::test]
     async fn enqueue_refuses_a_target_this_build_cannot_run() {
         let harness = Harness::new().await;
         harness.free_feat_3().await;
-        let docker = harness
+        let ssh = harness
             .orch
             .store
             .create_target(htui_core::model::NewTarget {
                 id: htui_core::model::TargetId::new(),
-                name: "dev docker".to_owned(),
-                kind: htui_core::model::TargetKind::Docker,
-                locator: serde_json::json!({}),
+                name: "dev ssh".to_owned(),
+                kind: htui_core::model::TargetKind::Ssh,
+                locator: serde_json::json!({"host": "build"}),
             })
             .await
             .expect("the target is created");
-        set_project_target(&harness, ids::PROJECT_HTUI, Some(docker.id)).await;
+        set_project_target(&harness, ids::PROJECT_HTUI, Some(ssh.id)).await;
         let runs_before = harness
             .orch
             .store
@@ -22435,16 +22437,16 @@ mod tests {
         let refused = engine
             .enqueue(ids::HTUI_FEAT_3, RunMode::Manual, None, None)
             .await
-            .expect_err("this build runs only local");
+            .expect_err("this build does not run ssh");
         // R1 F1: the note names the level that chose the target.
-        let sentence = "target dev docker is docker, which this build cannot run yet; MOD-44 \
+        let sentence = "target dev ssh is ssh, which this build cannot run yet; MOD-131 \
                         brings it; chosen by its project";
         assert!(
             matches!(
                 &refused,
                 EngineError::TargetRefused {
                     item,
-                    refusal: htui_core::model::TargetRefusal::NotRunnable { owner: "MOD-44", .. },
+                    refusal: htui_core::model::TargetRefusal::NotRunnable { owner: "MOD-131", .. },
                     level: htui_core::model::TargetSource::Project,
                 } if *item == ids::HTUI_FEAT_3
             ),
@@ -22507,9 +22509,9 @@ mod tests {
             .refuse_target(
                 &item,
                 htui_core::model::TargetRefusal::NotRunnable {
-                    name: "dev docker".to_owned(),
-                    kind: htui_core::model::TargetKind::Docker,
-                    owner: "MOD-44",
+                    name: "dev ssh".to_owned(),
+                    kind: htui_core::model::TargetKind::Ssh,
+                    owner: "MOD-131",
                 },
                 htui_core::model::TargetSource::Item,
                 false,
