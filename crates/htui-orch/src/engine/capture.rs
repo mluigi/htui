@@ -380,9 +380,12 @@ where
         phase: &SnapshotPhase,
         prompt: &AssembledPrompt,
     ) -> Result<Result<String, String>, EngineError> {
+        // MOD-44 P28 (T8 review): `drive_once` places every session of a driven run, this one
+        // too, so its cwd comes from the run's place, as the judge's does.
         let prepared = self
-            .parts
-            .isolator
+            .place_of(run)
+            .await?
+            .trees
             .prepare(run.id, row.id, &[], Isolation::Local, None)
             .await?;
         let trim = prompt

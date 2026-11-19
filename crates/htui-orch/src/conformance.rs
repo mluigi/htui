@@ -23908,15 +23908,30 @@ async fn a_placed_runs_env_files_and_capture_pins_go_through_its_place<H: CaseHa
     assert!(orch.isolator().env_file_requests().is_empty());
     let report = request_and_collect(&orch, run, &[]).await;
     assert_eq!(report.rest.run, RunStatus::Done);
-    assert_eq!(
-        capture_row(&steps_of(&orch, run).await).status,
-        StepStatus::Done
-    );
+    let capture = capture_row(&steps_of(&orch, run).await);
+    assert_eq!(capture.status, StepStatus::Done);
     assert!(
         !parts.isolator.paths_at_requests().is_empty(),
         "the capture's pin paths were read in the place"
     );
     assert!(orch.isolator().paths_at_requests().is_empty());
+    // Review (T8 repair): the capture's own session is placed, so its tree is prepared in the
+    // place and its cwd is the place's, never a directory on this box.
+    assert!(
+        parts
+            .isolator
+            .call_log()
+            .contains(&IsolatorCall::Prepare(capture.id)),
+        "the capture row was prepared in the place"
+    );
+    assert_eq!(prepares_of(&orch, capture.id), 0, "nothing prepared here");
+    let spec = spec_of(&orch, &session(htui_core::model::CAPTURE_KEY, 0));
+    assert!(spec.place.is_some(), "the capture session is placed");
+    assert_eq!(
+        spec.cwd,
+        std::path::PathBuf::from(PLACE_TREES),
+        "the place's cwd"
+    );
 }
 
 /// MOD-44 Q-3: a `copy` phase on a placed run works as a worktree, and the item is told once per
