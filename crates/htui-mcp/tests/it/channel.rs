@@ -296,3 +296,62 @@ async fn close_removes_the_socket_and_its_directory() {
     assert!(closed(&mut open).await, "an open connection ends");
     drop(lease);
 }
+
+/// MOD-44 M2 P24: the relay address binds the listener on first use and is the one `address()`
+/// reports from then on; asking again binds nothing new.
+#[tokio::test]
+async fn relay_address_binds_on_first_use_and_equals_address() {
+    let host = host();
+    assert_eq!(
+        host.address(),
+        None,
+        "nothing is bound before the first use"
+    );
+
+    let relay = host
+        .relay_address()
+        .expect("the listener binds")
+        .expect("this host has a listener");
+
+    let bound = host.address().expect("bound by the relay address");
+    assert_eq!(relay, bound.as_str());
+    assert!(socket_path(&bound).exists(), "the socket file is there");
+    assert_eq!(
+        host.relay_address().expect("still bound").as_deref(),
+        Some(bound.as_str()),
+        "one listener"
+    );
+    let lease = host.open(scope(Transport::Acp)).expect("a lease");
+    assert_eq!(
+        lease.spec.env[ENV_ADDR], relay,
+        "a lease names the same socket"
+    );
+    drop(lease);
+    host.close();
+}
+
+/// MOD-44 M2 P24: `relayed` swaps the binary and the address an agent on a target reaches, and
+/// nothing else: the name, the arguments and the token are the lease's.
+#[tokio::test]
+async fn relayed_replaces_the_command_and_the_address_only() {
+    let host = host();
+    let lease = host.open(scope(Transport::Acp)).expect("a lease");
+
+    let relayed = host.relayed(&lease.spec, "/opt/htui/bin/htui", "/opt/htui/mcp.sock");
+
+    assert_eq!(relayed.command, "/opt/htui/bin/htui");
+    assert_eq!(relayed.env[ENV_ADDR], "/opt/htui/mcp.sock");
+    assert_eq!(
+        relayed.env[ENV_TOKEN], lease.spec.env[ENV_TOKEN],
+        "the token is kept"
+    );
+    let mut expected = lease.spec.clone();
+    expected.command = "/opt/htui/bin/htui".to_owned();
+    expected
+        .env
+        .insert(ENV_ADDR.to_owned(), "/opt/htui/mcp.sock".to_owned());
+    assert_eq!(relayed, expected, "nothing else moves");
+    assert_eq!(relayed.name, "htui");
+    drop(lease);
+    host.close();
+}

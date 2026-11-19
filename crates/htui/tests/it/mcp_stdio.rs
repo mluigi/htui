@@ -351,3 +351,44 @@ async fn the_host_ending_the_session_ends_the_relay_with_stdin_still_open() {
     drop(stdin);
     drop(lease);
 }
+
+/// MOD-44 M2 P24: the spec `relayed` answers, started as an agent on a target starts it, reaches
+/// the host. The host lends a binary that does not exist; the relayed spec names the real one and
+/// the real socket (what the container's mount maps), keeping the lease's token.
+#[tokio::test]
+async fn a_relayed_spec_reaches_the_host_and_answers_tools_list() {
+    let host = McpHost::new(Backend::memory(MemStore::demo()))
+        .expect("a host")
+        .with_binary(PathBuf::from("/nonexistent/htui"));
+    let lease = host.open(scope()).expect("a lease");
+    let address = host
+        .relay_address()
+        .expect("the listener is bound")
+        .expect("the host has a listener");
+
+    let spec = host.relayed(&lease.spec, HTUI, &address);
+    assert_eq!(spec.env[ENV_TOKEN], lease.spec.env[ENV_TOKEN]);
+    let relayed = ToolLease::new(spec, None, || {});
+    let mut child = relay_for(&relayed);
+    let mut stdout = BufReader::new(child.stdout.take().expect("stdout is piped")).lines();
+    let mut seen = Vec::new();
+
+    let list = exchange(
+        &mut child,
+        &mut stdout,
+        &mut seen,
+        json!({"jsonrpc": "2.0", "id": 0, "method": "tools/list"}),
+    )
+    .await;
+    let names: Vec<&str> = list["result"]["tools"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{list}"))
+        .iter()
+        .filter_map(|tool| tool["name"].as_str())
+        .collect();
+    assert!(names.contains(&"box_profile"), "{names:?}");
+
+    let (status, _, stderr) = finish(child).await;
+    assert_eq!(status.code(), Some(0), "{status}; stderr: {stderr}");
+    drop(lease);
+}

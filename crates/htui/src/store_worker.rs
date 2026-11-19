@@ -4026,6 +4026,19 @@ impl htui_orch::tools::ToolHost for SharedToolHost {
     }
 
     fn close(&self) {}
+
+    fn relay_address(&self) -> Result<Option<String>, htui_orch::tools::ToolHostError> {
+        self.0.relay_address()
+    }
+
+    fn relayed(
+        &self,
+        spec: &htui_agent::driver::McpServerSpec,
+        binary: &str,
+        address: &str,
+    ) -> htui_agent::driver::McpServerSpec {
+        self.0.relayed(spec, binary, address)
+    }
 }
 
 /// The steps a chat of this process is live on (blueprint D206): the runtime's chats whose
@@ -9951,6 +9964,37 @@ mod tests {
             "the chat's session outlives the run runtime's shutdown"
         );
         drop(chat);
+        host.close();
+    }
+
+    /// MOD-44 M2 P24: the run runtime's view forwards the relay address and the relayed spec to
+    /// the host it shares, so a run on a target reaches the same listener the chats use.
+    #[tokio::test]
+    async fn the_shared_tool_host_forwards_the_relay_seam() {
+        use htui_orch::tools::ToolHost as _;
+
+        let host = Arc::new(htui_mcp::McpHost::new(demo()).expect("a tool host"));
+        let shared = SharedToolHost(Arc::clone(&host));
+
+        let address = shared
+            .relay_address()
+            .expect("the listener binds")
+            .expect("the host has a listener");
+        assert_eq!(
+            Some(address.as_str()),
+            host.address().as_ref().map(htui_mcp::Address::as_str),
+            "the shared view bound the host's own listener"
+        );
+
+        let lease = shared.open(tool_scope()).expect("a lease");
+        let relayed = shared.relayed(&lease.spec, "/opt/htui/bin/htui", "/opt/htui/mcp.sock");
+        assert_eq!(
+            relayed,
+            host.relayed(&lease.spec, "/opt/htui/bin/htui", "/opt/htui/mcp.sock"),
+            "the host's own rewrite"
+        );
+        assert_ne!(relayed, lease.spec, "the forward is not the default body");
+        drop(lease);
         host.close();
     }
 

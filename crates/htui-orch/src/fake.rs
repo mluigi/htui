@@ -2279,9 +2279,48 @@ pub struct FakeToolHost {
     closed: AtomicBool,
     portless: AtomicBool,
     advertised: Mutex<Vec<String>>,
+    relay: Mutex<Option<String>>,
+    relayed: Mutex<Vec<RelayedCall>>,
+}
+
+/// MOD-44 M2 P24: one [`ToolHost::relayed`] call the [`FakeToolHost`] saw.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RelayedCall {
+    /// The spec's server name.
+    pub server: String,
+    /// The binary the agent on the target starts.
+    pub binary: String,
+    /// The address it dials.
+    pub address: String,
 }
 
 impl FakeToolHost {
+    /// MOD-44 M2 P24: [`ToolHost::relay_address`] answers `address` from now on (`None` until
+    /// then, as a host with no listener).
+    ///
+    /// # Panics
+    /// When a lock is poisoned, which no case does.
+    #[must_use]
+    pub fn with_relay_address(self, address: &str) -> Self {
+        *self
+            .relay
+            .lock()
+            .expect("no panic holds the fake tool host's lock") = Some(address.to_owned());
+        self
+    }
+
+    /// MOD-44 M2 P24: every [`ToolHost::relayed`] call, in order.
+    ///
+    /// # Panics
+    /// When a lock is poisoned, which no case does.
+    #[must_use]
+    pub fn relayed_calls(&self) -> Vec<RelayedCall> {
+        self.relayed
+            .lock()
+            .expect("no panic holds the fake tool host's lock")
+            .clone()
+    }
+
     /// Every scope `open` was asked for, in order (refused ones excluded).
     ///
     /// # Panics
@@ -2402,6 +2441,33 @@ impl ToolHost for FakeToolHost {
 
     fn close(&self) {
         self.closed.store(true, Ordering::SeqCst);
+    }
+
+    fn relay_address(&self) -> std::result::Result<Option<String>, ToolHostError> {
+        Ok(self
+            .relay
+            .lock()
+            .expect("no panic holds the fake tool host's lock")
+            .clone())
+    }
+
+    /// Records the call and rewrites the spec as `McpHost` does: the command and
+    /// [`FAKE_ADDR_ENV`], nothing else.
+    fn relayed(&self, spec: &McpServerSpec, binary: &str, address: &str) -> McpServerSpec {
+        self.relayed
+            .lock()
+            .expect("no panic holds the fake tool host's lock")
+            .push(RelayedCall {
+                server: spec.name.clone(),
+                binary: binary.to_owned(),
+                address: address.to_owned(),
+            });
+        let mut relayed = spec.clone();
+        relayed.command = binary.to_owned();
+        relayed
+            .env
+            .insert(FAKE_ADDR_ENV.to_owned(), address.to_owned());
+        relayed
     }
 }
 
@@ -6379,5 +6445,55 @@ mod tests {
         assert_eq!(row.executing_box_id, Some(ids::BOX), "this box drives it");
         assert_eq!(row.target_id, Some(target));
         assert!(row.is_driven(), "{row:?}");
+    }
+
+    /// MOD-44 M2 P24: the fake tool host answers no relay address until one is scripted, and
+    /// records every `relayed` while rewriting the spec as `McpHost` does.
+    #[test]
+    fn the_fake_tool_host_records_relayed_and_rewrites_the_spec() {
+        use crate::tools::ToolHost as _;
+
+        use super::{FAKE_ADDR_ENV, FAKE_TOKEN_ENV, FakeToolHost, RelayedCall};
+
+        assert_eq!(FakeToolHost::default().relay_address(), Ok(None));
+        let host = FakeToolHost::default().with_relay_address("/fake/htui-mcp/s");
+        assert_eq!(
+            host.relay_address(),
+            Ok(Some("/fake/htui-mcp/s".to_owned()))
+        );
+
+        let lease = host
+            .open(crate::tools::ToolScope {
+                run_id: htui_core::model::RunId::new(),
+                step_id: StepId::new(),
+                project_id: ids::PROJECT_HTUI,
+                workspace_id: None,
+                item_id: None,
+                box_id: ids::BOX,
+                user: ids::USER,
+                fence: htui_core::store::StepFence::Unleased,
+                output_kind: None,
+                hostname: htui_core::prompt::render::HostnameLine::Omitted,
+                command_queue: false,
+                cwd: std::env::temp_dir(),
+                extra_dirs: Vec::new(),
+                transport: htui_core::model::Transport::Acp,
+                toolbox_writes: false,
+            })
+            .expect("a lease");
+        let relayed = host.relayed(&lease.spec, "/opt/htui/bin/htui", "/opt/htui/mcp.sock");
+
+        assert_eq!(relayed.command, "/opt/htui/bin/htui");
+        assert_eq!(relayed.env[FAKE_ADDR_ENV], "/opt/htui/mcp.sock");
+        assert_eq!(relayed.env[FAKE_TOKEN_ENV], lease.spec.env[FAKE_TOKEN_ENV]);
+        assert_eq!(relayed.name, lease.spec.name);
+        assert_eq!(
+            host.relayed_calls(),
+            [RelayedCall {
+                server: "htui".to_owned(),
+                binary: "/opt/htui/bin/htui".to_owned(),
+                address: "/opt/htui/mcp.sock".to_owned(),
+            }]
+        );
     }
 }

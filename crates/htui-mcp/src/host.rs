@@ -476,6 +476,25 @@ impl<H: htui_core::store::WorkerHost> ToolHost for McpHost<H> {
             served.session.cancel.cancel();
         }
     }
+
+    /// MOD-44 M2 P24: the listener's socket, bound on first use, which a run on a container
+    /// target mounts as its relay. Sessions there are told apart by token, as here.
+    fn relay_address(&self) -> Result<Option<String>, ToolHostError> {
+        self.listener_address()
+            .map(|address| Some(address.as_str().to_owned()))
+    }
+
+    /// MOD-44 M2 P24: the command and [`ENV_ADDR`] become `binary` and `address`; the name, the
+    /// arguments and [`ENV_TOKEN`] stay the lease's. A spec this host did not lend (no
+    /// [`ENV_ADDR`]) comes back unchanged.
+    fn relayed(&self, spec: &McpServerSpec, binary: &str, address: &str) -> McpServerSpec {
+        let mut relayed = spec.clone();
+        if let Some(addr) = relayed.env.get_mut(ENV_ADDR) {
+            address.clone_into(addr);
+            binary.clone_into(&mut relayed.command);
+        }
+        relayed
+    }
 }
 
 /// The client half [`McpHost::client`] returns.
