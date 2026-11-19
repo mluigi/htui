@@ -212,6 +212,8 @@ impl MemClock {
     }
 }
 
+/// MOD-117 M1: `impl ComponentKindStore for MemStore`, a child module so it reaches `State`.
+mod component_kind;
 /// MOD-112 M5: `impl DraftStore for MemStore`, a child module so it reaches `State`'s private
 /// helpers.
 mod draft;
@@ -551,6 +553,11 @@ struct State {
     drafts: Vec<crate::model::Draft>,
     /// The last `item_draft.number` handed out, the identity column's counter.
     draft_numbers: i64,
+    /// MOD-117 M1 plan D4: `component_kind`, by id. Global; `MemStore::from_demo` applies the
+    /// bundled catalogue, as `PgStore::bootstrap` seeds it (plan D10).
+    component_kinds: BTreeMap<crate::model::ComponentKindId, crate::model::ComponentKind>,
+    /// MOD-117 M1 plan D4: the singleton `component_catalogue` row; `None` before any apply.
+    component_catalogue: Option<crate::model::ComponentCatalogueState>,
 }
 
 /// One `activity_event` row: the event the panel reads, and the user it belongs to (plan D5:
@@ -732,14 +739,18 @@ impl MemStore {
             run_collects: BTreeMap::new(),
             drafts: Vec::new(),
             draft_numbers: 0,
+            component_kinds: BTreeMap::new(),
+            component_catalogue: None,
         };
-        Self {
+        let store = Self {
             state: Arc::new(RwLock::new(state)),
             #[cfg(feature = "test-support")]
             faults: Arc::default(),
             clock: MemClock::default(),
             server_id: MemServerId::default(),
-        }
+        };
+        store.apply_bundled_component_catalogue();
+        store
     }
 
     /// Stable short identifier of this in-memory store instance.

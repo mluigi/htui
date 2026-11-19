@@ -1,4 +1,5 @@
 mod capture;
+mod component_kind_store;
 mod draft_store;
 mod freshness;
 mod mem_store;

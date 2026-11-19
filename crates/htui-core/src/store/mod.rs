@@ -4,6 +4,7 @@
 //! and `CacheStore`, and this crate must stay free of `sqlx` (MOD-6 plan D1).
 
 mod activity;
+pub mod component_kind;
 pub mod draft;
 pub mod error;
 pub mod graph_rules;
@@ -18,6 +19,10 @@ mod worker_log;
 pub mod conformance;
 
 pub use activity::{ActivityStore, PER_USER_CAP};
+pub use component_kind::{
+    ComponentKindStore, component_catalogue_not_seeded, component_kind_from_newer_htui,
+    component_kind_is_bundled, component_kind_slug_taken,
+};
 pub use draft::{
     DraftStore, draft_body_refusal, draft_cap_reached, draft_decided, draft_needs_an_item_run,
     draft_title_refusal, follow_up_has_no_kind, follow_up_of_another_item,

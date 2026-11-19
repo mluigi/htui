@@ -1359,6 +1359,7 @@ pub fn merge(
     }
     let mut new_rows = Vec::new();
     for (slug, mut spec) in inserts {
+        sort_versions(&mut spec.versions);
         let added = tags_for(&slug, &spec, &update.tags);
         if !added.is_empty() {
             spec.versions = union_versions(&spec.versions, &added);
@@ -2192,6 +2193,18 @@ image = "two"
             (1, CatalogueSource::Published)
         );
         assert_eq!(plan.outcome.file_skipped, None);
+
+        // An inserted kind's versions are stored newest first, whatever the file's order.
+        let plan = merged(
+            &[],
+            None,
+            &update(
+                1,
+                vec![("redis", with(&kind("redis"), |s| s.versions.reverse()))],
+                &[],
+            ),
+        );
+        assert_eq!(plan.inserts[0].spec.versions, ["8", "7"]);
 
         // A new slug is added; an unchanged kind writes nothing.
         let current = [bundled_row("postgres")];
