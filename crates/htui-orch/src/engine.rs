@@ -24536,6 +24536,8 @@ mod tests {
                 queued_at: harness.orch.clock.now(),
                 batch_id: None,
                 target: None,
+                parent_run_id: None,
+                parent_step_id: None,
             })
             .await
             .expect("MemStore creates the run");
@@ -33623,6 +33625,7 @@ mod tests {
                     resolution: htui_core::model::Resolution::Withdrawn,
                     names: None,
                     reconfirm: Vec::new(),
+                    follow_ups: Vec::new(),
                 })
                 .await
                 .expect("the failed child closes");
