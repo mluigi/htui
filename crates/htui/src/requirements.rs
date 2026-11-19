@@ -115,7 +115,8 @@ pub struct RequirementsSnapshot {
     /// requirement in `requirement_coverage`'s order; a requirement with none has no key.
     pub coverage: HashMap<RequirementId, Vec<CoverageRow>>,
     /// The coverage of every requirement held and every `outside` one, derived over the held set
-    /// ([`CoverageState::of_set`], D3); never the store walk.
+    /// and any refiner of a scope-row requirement no entry holds (R1 F7), so a held row's equals
+    /// the store walk ([`CoverageState::of_set`], D3); never the walk itself.
     pub states: HashMap<RequirementId, CoverageState>,
     /// The parents named by a held row's `refines_id` that no entry holds (another workspace's
     /// `W-`), one read each, in the order first named.
@@ -399,8 +400,10 @@ pub fn requirement_of_another_project(key: &str, project: &str) -> String {
 /// One read of the scope (MOD-118 M1 D1): this user, the workspace's scope row, then for the
 /// scope row and each id of `scope.project_ids`, in that order, the spec, the areas, every
 /// requirement and one batch of their citations (D2); then one read per `outside` parent and two
-/// for its owner (its project, the workspace list), normally none. N reads on purpose, per event and never per keystroke, and
-/// never one per requirement. Coverage is derived here, over the rows held (D3).
+/// for its owner (its project, the workspace list), normally none; then the refinements of each
+/// scope-row requirement, to find a refiner no entry holds (R1 F7, normally none). N reads on
+/// purpose, per event and never per keystroke, and never one per member requirement. Coverage
+/// is derived here, over the rows held and any such refiner (D3).
 ///
 /// # Errors
 /// Whatever the backend reports.
@@ -462,7 +465,22 @@ pub async fn snapshot(backend: &Backend, scope: &Scope) -> Result<RequirementsSn
         }
         outside.push(row);
     }
-    let states = CoverageState::of_set(held.iter().copied().chain(&outside), &coverage);
+    let beyond = refiners_beyond(backend, workspace.as_ref(), &held).await?;
+    let states = if beyond.is_empty() {
+        CoverageState::of_set(held.iter().copied().chain(&outside), &coverage)
+    } else {
+        let mut citations = coverage.clone();
+        for (row, rows) in &beyond {
+            citations.insert(row.id, rows.clone());
+        }
+        CoverageState::of_set(
+            held.iter()
+                .copied()
+                .chain(&outside)
+                .chain(beyond.iter().map(|(row, _)| row)),
+            &citations,
+        )
+    };
     Ok(RequirementsSnapshot {
         workspace_id: scope.workspace_id,
         workspace,
@@ -473,6 +491,36 @@ pub async fn snapshot(backend: &Backend, scope: &Scope) -> Result<RequirementsSn
         outside_owners,
         writable: backend.writer().is_some(),
     })
+}
+
+/// R1 F7: the refiners of the scope row's requirements that no entry holds (a project that
+/// refined a `W-` requirement and has since left the workspace), each with its own refinements
+/// below it and every one's live citations, so [`CoverageState::of_set`] over the held rows and
+/// these equals the store walk. One `requirement_refinements` read per scope-row requirement, and
+/// two more per refiner found (normally none). They decide states only; nothing draws them.
+async fn refiners_beyond(
+    backend: &Backend,
+    workspace: Option<&ProjectRequirements>,
+    held: &[&Requirement],
+) -> Result<Vec<(Requirement, Vec<CoverageRow>)>> {
+    let mut beyond: Vec<(Requirement, Vec<CoverageRow>)> = Vec::new();
+    let mut queue: Vec<RequirementId> = workspace
+        .iter()
+        .flat_map(|entry| entry.requirements.iter().map(|row| row.id))
+        .collect();
+    while let Some(id) = queue.pop() {
+        for row in backend.requirement_refinements(id).await? {
+            if held.iter().any(|seen| seen.id == row.id)
+                || beyond.iter().any(|(seen, _)| seen.id == row.id)
+            {
+                continue;
+            }
+            let citations = backend.requirement_coverage(row.id).await?;
+            queue.push(row.id);
+            beyond.push((row, citations));
+        }
+    }
+    Ok(beyond)
 }
 
 /// One entry of the snapshot: `project`'s spec, areas and every requirement.
@@ -1382,6 +1430,42 @@ mod tests {
                 "{id}"
             );
         }
+    }
+
+    /// R1 F7: a scope-row requirement refined by a project no longer in the workspace (agy leaves
+    /// Platform after `R-DRV-1` split `W-PLT-1`) still reads as the store walk does: the refiner
+    /// is read for the states though no entry holds it, and is drawn nowhere.
+    #[tokio::test]
+    async fn a_refiner_outside_the_workspace_still_decides_the_state() {
+        let mut data = fixtures::demo_data();
+        data.workspace_projects.retain(|row| {
+            !(row.workspace_id == ids::WORKSPACE_PLATFORM && row.project_id == ids::PROJECT_AGY)
+        });
+        let backend = Backend::memory(MemStore::from_demo(data));
+        let scope = platform_scope(&backend).await;
+        assert_eq!(scope.project_ids, [ids::PROJECT_HTUI], "agy left Platform");
+
+        let snapshot = read(&backend, &scope).await;
+
+        assert_eq!(snapshot.owner_of(ids::REQ_DRV_1), None, "agy is not held");
+        assert!(snapshot.outside.is_empty(), "{:?}", snapshot.outside);
+        let held: Vec<RequirementId> = snapshot
+            .workspace
+            .iter()
+            .chain(&snapshot.projects)
+            .flat_map(|entry| entry.requirements.iter().map(|row| row.id))
+            .collect();
+        assert!(held.contains(&ids::REQ_PLT_1), "{held:?}");
+        for id in held {
+            let walk = requirement_coverage_state(&backend, id)
+                .await
+                .expect("the walk");
+            assert_eq!(snapshot.states.get(&id), Some(&walk), "{id}");
+        }
+        assert_eq!(
+            snapshot.states.get(&ids::REQ_PLT_1),
+            Some(&CoverageState::InProgress)
+        );
     }
 
     /// MOD-118 M1 D1, D13: a held row refining another workspace's `W-` holds that parent in
