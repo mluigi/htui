@@ -136,6 +136,32 @@ async fn mint_amend_and_a_stale_amend_on_postgres() {
     assert_eq!(minted.priority, Priority::Later);
     assert_eq!(minted.created_by, stack.db.store.this_user());
 
+    // R1 F10 (MOD-118 M1 D12): a nested mint under `R-DRV-1` continues its child counter, which
+    // the fixture left at 2.
+    let nested = StoreRequest::MintRequirement {
+        scope: scope.clone(),
+        project: ids::PROJECT_AGY,
+        area: ids::AREA_DRV,
+        body: RequirementText::new("A third way to halt."),
+        rationale: RequirementText::new(""),
+        priority: Priority::Must,
+        refines: Some(ids::REQ_DRV_1),
+    };
+    let snapshot = applied(store_worker::serve(backend, &nested).await);
+    let child = snapshot
+        .project(ids::PROJECT_AGY)
+        .expect("agy is in the snapshot")
+        .requirements
+        .iter()
+        .find(|row| row.refines_id == Some(ids::REQ_DRV_1) && row.key == "R-DRV-1.3")
+        .unwrap_or_else(|| {
+            panic!(
+                "the nested mint continues R-DRV-1's counter: {:?}",
+                versions(&snapshot, ids::PROJECT_AGY)
+            )
+        });
+    assert_eq!(child.child_number, Some(3));
+
     let snapshot = applied(store_worker::serve(backend, &amend(&scope, 2)).await);
     assert!(
         versions(&snapshot, ids::PROJECT_HTUI).contains(&("R-ENT-1".to_owned(), 3)),

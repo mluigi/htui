@@ -9,9 +9,9 @@ Graphics   ¹Workspaces           0 waiting · offline · 0s ·  F9  about   ?  
 │     Vulkan Tutorials                 ││mirror, which may miss other projects'│
 │▌▾ Platform                           ││splits                                │
 │     overview                         ││ ▾ PLT Platform (2)                   │
-│     htui                             ││▌  ○ W-PLT-1  A run can be stopped an…│
+│     htui                             ││▌  ◐ W-PLT-1  A run can be stopped an…│
 │     agy                              ││   split into                         │
-│                                      ││   ⇢ ○ R-DRV-1 agy  The driver halts …│
+│                                      ││   ⇢ ◐ R-DRV-1 agy  The driver halts …│
 │                                      ││   └─ ○ W-PLT-1.1  An interrupted run…│
 │                                      ││      nobody covers it yet            │
 │                                      ││                                      │

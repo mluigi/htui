@@ -394,8 +394,9 @@ async fn a_requirement_of_no_workspace_here_says_so() {
 }
 
 /// The demo's requirement areas and requirements in the mirror's tables (`0004`, `0012`: TEXT
-/// uuids, microsecond stamps); `seed_mirror` writes neither. No citation: offline every
-/// requirement reads open.
+/// uuids, microsecond stamps); `seed_mirror` writes neither. One citation (R1 F10), with its
+/// item: `FIX-1` addresses `R-DRV-1.1` at v1, so a mirror batch read that lost it would turn the glyphs of
+/// `R-DRV-1.1`, its parent and `W-PLT-1` it splits from back to open.
 async fn seed_mirror_requirements(cache: &CacheStore) {
     let demo = fixtures::demo_data();
     for area in &demo.requirement_areas {
@@ -441,6 +442,44 @@ async fn seed_mirror_requirements(cache: &CacheStore) {
         .await
         .expect("a mirror requirement row");
     }
+    // The citing item: `seed_mirror` writes no item (a cursor-driven table).
+    let fix = demo
+        .items
+        .iter()
+        .find(|item| item.id == ids::AGY_FIX_1)
+        .expect("the demo's FIX-1");
+    sqlx::query(
+        "INSERT INTO item (id, project_id, kind_id, key_prefix, key_number, key, title, status, \
+                           created_by, created_at, updated_at) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(fix.id.to_string())
+    .bind(fix.project_id.to_string())
+    .bind(fix.kind_id.to_string())
+    .bind(&fix.key_prefix)
+    .bind(i64::from(fix.key_number))
+    .bind(&fix.key)
+    .bind(&fix.title)
+    .bind(fix.status.as_str())
+    .bind(fix.created_by.to_string())
+    .bind(fix.created_at.timestamp_micros())
+    .bind(fix.updated_at.timestamp_micros())
+    .execute(cache.pool())
+    .await
+    .expect("a mirror item row");
+    let cited = fixtures::demo_at(3, 5).timestamp_micros();
+    sqlx::query(
+        "INSERT INTO item_requirement (item_id, requirement_id, kind, requirement_version, \
+                                       proposed_by_step_id, created_at, updated_at) \
+         VALUES (?, ?, 'addresses', 1, NULL, ?, ?)",
+    )
+    .bind(ids::AGY_FIX_1.to_string())
+    .bind(ids::REQ_DRV_1_1.to_string())
+    .bind(cited)
+    .bind(cited)
+    .execute(cache.pool())
+    .await
+    .expect("a mirror citation row");
 }
 
 /// D4: offline the glyphs are still drawn, dim, and the legend says the coverage is the
@@ -460,6 +499,18 @@ async fn offline_the_coverage_is_marked_from_the_mirror() {
         .await
         .expect("the mirror is seeded");
     seed_mirror_requirements(&cache).await;
+    let batch = cache
+        .project_requirement_coverage(ids::PROJECT_AGY)
+        .await
+        .expect("the mirror's batch read");
+    assert_eq!(
+        batch
+            .iter()
+            .map(|(id, row)| (*id, row.item.key.as_str()))
+            .collect::<Vec<_>>(),
+        [(ids::REQ_DRV_1_1, "FIX-1")],
+        "the mirror's batch read finds the citation"
+    );
     let mut harness = Harness::over_backend(Backend::Offline {
         cache,
         since: Some(Utc::now()),
@@ -480,10 +531,10 @@ async fn offline_the_coverage_is_marked_from_the_mirror() {
         "{frame}"
     );
     assert!(
-        frame.contains("\u{25cb} W-PLT-1"),
-        "the glyphs stay: {frame}"
+        frame.contains("\u{25d0} W-PLT-1"),
+        "the glyphs stay, from the mirror's citation: {frame}"
     );
-    assert!(frame.contains("\u{21e2} \u{25cb} R-DRV-1"), "{frame}");
+    assert!(frame.contains("\u{21e2} \u{25d0} R-DRV-1"), "{frame}");
     insta::assert_snapshot!("offline_80", frame);
 }
 
