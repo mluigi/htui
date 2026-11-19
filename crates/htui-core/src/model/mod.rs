@@ -83,6 +83,7 @@ pub mod box_;
 pub mod closeout;
 pub mod collect;
 pub mod command;
+pub mod component;
 pub mod component_kind;
 pub mod document;
 pub mod draft;
@@ -151,6 +152,11 @@ pub use command::{
     NewCommand, command_body_refusal, command_patch_refusal, invalid_command_name,
     new_command_refusal, resolve_commands, validate_command_name,
 };
+pub use component::{
+    COMPONENT_NAME_MAX, Component, ComponentPort, ComponentProject, ComponentUseRow, NewComponent,
+    ProjectUse, UseChoice, WorkspaceComponents, compose_word, instance_services, password_var,
+    service_name,
+};
 pub use component_kind::{
     COMPONENT_SPEC_FORMAT, CatalogueMergeOutcome, CataloguePlan, CatalogueSource,
     CatalogueSourceUsed, CatalogueUpdateReport, ComponentCatalogue, ComponentCatalogueState,
@@ -179,7 +185,8 @@ pub use hierarchy::{
     WorkspacePatch, WorkspaceProject, WorkspaceSummary, project_folder, slug_of, workspace_folder,
 };
 pub use ids::{
-    AgentId, ArtifactLinkId, BatchId, BoxId, CommandId, CommandRunId, ComponentKindId, DocumentId,
+    AgentId, ArtifactLinkId, BatchId, BoxId, CommandId, CommandRunId, ComponentId, ComponentKindId,
+    DocumentId,
     DraftId, EdgeId, EnvPresetId, ItemId, ItemKindId, McpServerId, MemoryEntryId, NoteId,
     PermissionId, PersonaId, PhaseId, ProjectId, PromptTemplateId, RelaySessionId, RepoId,
     RequirementAreaId, RequirementId, RunCommandId, RunId, RunPlanId, SkillBindingId, SkillId,

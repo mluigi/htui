@@ -147,4 +147,6 @@ id_newtype!(
     DraftId,
     /// `component_kind.id` (MOD-117 M1 D4): one kind of the component catalogue.
     ComponentKindId,
+    /// `component.id` (MOD-117 M2 D3): one component of a workspace.
+    ComponentId,
 );

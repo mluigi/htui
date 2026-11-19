@@ -50,6 +50,13 @@ static SLUG: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[a-z0-9][a-z0-9-]{0,39}$").expect("a valid pattern"));
 static TAG_WORD: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$").expect("a valid pattern"));
+
+/// Whether `word` is a docker tag word (plan D2's version rule), for MOD-117 M2's component
+/// version (M2 plan D3).
+pub(crate) fn is_tag_word(word: &str) -> bool {
+    TAG_WORD.is_match(word)
+}
+
 static CONTAINER_KEY: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[a-z0-9-]{1,16}$").expect("a valid pattern"));
 static ENV_NAME: LazyLock<Regex> =
