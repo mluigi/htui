@@ -11564,7 +11564,14 @@ where
         // fails the step as a spawn failure, before anything is read or spawned for it.
         let place = self.place_of(run).await?;
         Box::pin(self.open_for_session(run, &place)).await?;
-        let target_session = place.there.as_ref().and_then(|there| there.session.clone());
+        // R1 O-M2: read again for each session, so a relay the first read could not bind is
+        // tried again rather than kept missing for the run's life.
+        let target_session = place.there.as_ref().and_then(|there| {
+            self.parts.targets.map_or_else(
+                || there.session.clone(),
+                |targets| targets.session(run.id, there),
+            )
+        });
         // MOD-10 D12: the walk's secrets, resolved by this live path's entry (blueprint A-1) and
         // read from the cell here; a provider-less project's env stays empty.
         let mut env = self

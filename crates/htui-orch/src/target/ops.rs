@@ -174,6 +174,28 @@ pub trait TargetOps: Send + Sync + fmt::Debug {
         run: RunId,
         repos: &'a [PlaceRepo],
     ) -> OpsFuture<'a, Result<Option<RunPlace>, String>>;
+
+    /// MOD-44 R1 O-M1, O-L2: [`place`](Self::place) for a best-effort release (guards, cleanup):
+    /// the place `run` holds when there is one, else one made for this call alone, kept by nobody
+    /// and with no session, since a release spawns nothing. A later [`place`](Self::place) over
+    /// the run's whole scope never answers a place made here. The default is
+    /// [`place`](Self::place).
+    fn place_held<'a>(
+        &'a self,
+        binding: &'a TargetBinding,
+        run: RunId,
+        repos: &'a [PlaceRepo],
+    ) -> OpsFuture<'a, Result<Option<RunPlace>, String>> {
+        self.place(binding, run, repos)
+    }
+
+    /// MOD-44 R1 O-M2: what `run`'s next session on `place` is given, read before each session,
+    /// so a relay that could not be bound when the place was made is tried again. The default is
+    /// the place's own.
+    fn session(&self, run: RunId, place: &RunPlace) -> Option<TargetSession> {
+        let _ = run;
+        place.session.clone()
+    }
 }
 
 /// MOD-44 P10: what a transport with per-run state adds to [`ChannelTargets`] (MOD-44's
@@ -333,7 +355,7 @@ impl ChannelTargets {
         self.places.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// P28: `run`'s cached place, or a new one over the run's channel and run root.
+    /// P28: `run`'s cached place, or a new one over the run's channel and run root, kept.
     fn place_of(
         &self,
         binding: &TargetBinding,
@@ -344,9 +366,36 @@ impl ChannelTargets {
         if let Some(place) = places.get(&run) {
             return Ok(place.clone());
         }
+        let session = self.host.as_ref().and_then(|host| host.session(run));
+        let place = self.make_place(binding, run, repos, session)?;
+        places.insert(run, place.clone());
+        Ok(place)
+    }
+
+    /// R1 O-M1, O-L2: `run`'s cached place, or a new one with no session that is not kept.
+    fn place_held_of(
+        &self,
+        binding: &TargetBinding,
+        run: RunId,
+        repos: &[PlaceRepo],
+    ) -> Result<RunPlace, String> {
+        if let Some(place) = self.places_held().get(&run) {
+            return Ok(place.clone());
+        }
+        self.make_place(binding, run, repos, None)
+    }
+
+    /// A new place for `run` over its channel and run root, with `session`.
+    fn make_place(
+        &self,
+        binding: &TargetBinding,
+        run: RunId,
+        repos: &[PlaceRepo],
+        session: Option<TargetSession>,
+    ) -> Result<RunPlace, String> {
         let channel = (self.channels)(binding, run).map_err(|err| err.to_string())?;
         let root = (self.root)(binding);
-        let place = RunPlace {
+        Ok(RunPlace {
             isolator: Arc::new(ChannelIsolator::new(
                 Arc::clone(&channel),
                 run,
@@ -360,10 +409,8 @@ impl ChannelTargets {
                 Arc::clone(&self.clock),
             )),
             snapshots: Arc::new(ChannelSnapshots::new(channel, run, root, &self.scratch)),
-            session: self.host.as_ref().and_then(|host| host.session(run)),
-        };
-        places.insert(run, place.clone());
-        Ok(place)
+            session,
+        })
     }
 
     async fn prepare_with(
@@ -493,5 +540,24 @@ impl TargetOps for ChannelTargets {
         Box::pin(std::future::ready(
             self.place_of(binding, run, repos).map(Some),
         ))
+    }
+
+    /// The held place, else one kept by nobody whose session the host is never asked for (no
+    /// relay is bound for a release).
+    fn place_held<'a>(
+        &'a self,
+        binding: &'a TargetBinding,
+        run: RunId,
+        repos: &'a [PlaceRepo],
+    ) -> OpsFuture<'a, Result<Option<RunPlace>, String>> {
+        Box::pin(std::future::ready(
+            self.place_held_of(binding, run, repos).map(Some),
+        ))
+    }
+
+    /// The host's answer now (none without a host), whatever the place was made with.
+    fn session(&self, run: RunId, place: &RunPlace) -> Option<TargetSession> {
+        let _ = place;
+        self.host.as_ref().and_then(|host| host.session(run))
     }
 }

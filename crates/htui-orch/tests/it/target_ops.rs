@@ -3,21 +3,25 @@
 //!
 //! Every case opens with [`skip_without_git`] and passes on a box without one.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Output;
 use std::sync::{Arc, Mutex};
 
+use htui_agent::placement::TargetSession;
 use htui_agent::target_channel::{
     Canned, ChannelError, STAND_IN_MARKER, StandInChannel, TargetChannel,
 };
-use htui_core::model::{RepoId, RunId, Target, TargetBinding, TargetId, TargetKind};
+use htui_core::model::{
+    Isolation, RepoId, RunId, StepId, Target, TargetBinding, TargetId, TargetKind,
+};
 use htui_orch::fake::{FakeIsolator, FakeTargets, FakeVerifier};
-use htui_orch::isolate::IsolateError;
 use htui_orch::isolate::git::testkit::repo_with_one_commit;
 use htui_orch::isolate::git::{Cli, SCRUBBED_ENV, branch_target};
+use htui_orch::isolate::{IsolateError, Isolator as _};
 use htui_orch::skip_without_git;
 use htui_orch::target::collect::{CollectOutcome, CollectRefusal, Consent};
+use htui_orch::target::isolate::clone_missing;
 use htui_orch::target::ops::{
     ChannelTargets, CollectRepo, NoSnapshots, OpsFuture, PlaceRepo, PrepareRepo, RunHost, RunPlace,
     TargetOps, no_checkout_here, run_branch, target_dir,
@@ -720,6 +724,7 @@ enum HostSaw {
     Open(TargetId, RunId),
     Release(RunId),
     Held,
+    Session(RunId),
 }
 
 /// A [`RunHost`] that records every call and answers from its fields.
@@ -728,6 +733,8 @@ struct RecordingHost {
     saw: Mutex<Vec<HostSaw>>,
     open: Option<String>,
     held: Vec<RunId>,
+    /// The sessions `session` answers, first to last; `None` once they run out.
+    sessions: Mutex<VecDeque<TargetSession>>,
 }
 
 impl RecordingHost {
@@ -759,6 +766,14 @@ impl RunHost for RecordingHost {
     fn held<'a>(&'a self) -> OpsFuture<'a, Result<Vec<RunId>, String>> {
         self.record(HostSaw::Held);
         Box::pin(std::future::ready(Ok(self.held.clone())))
+    }
+
+    fn session(&self, run: RunId) -> Option<TargetSession> {
+        self.record(HostSaw::Session(run));
+        self.sessions
+            .lock()
+            .expect("no panic holds the lock")
+            .pop_front()
     }
 }
 
@@ -928,6 +943,147 @@ async fn target_ops_place_is_cached_per_run_and_dropped_at_release() {
     assert!(
         first.snapshots.snapshot("htui-runs").await.is_err(),
         "no snapshots before T6"
+    );
+}
+
+/// MOD-44 R1 O-M1, O-L2: `place_held` (a release path's) answers the run's place when it holds
+/// one, else one made for the call and kept by nobody, with no session: a later `place` over the
+/// run's whole scope is made afresh and knows every repo, and no release asks the host for a
+/// session (which binds the relay).
+#[tokio::test]
+async fn target_ops_place_held_is_kept_by_nobody_and_asks_for_no_session() {
+    let Some(cli) = skip_without_git!() else {
+        return;
+    };
+    let world = world();
+    let host = Arc::new(RecordingHost::default());
+    let targets = world
+        .targets(&cli)
+        .with_host(Arc::clone(&host) as Arc<dyn RunHost>);
+    let binding = binding();
+    let other = RepoId::new();
+    let one = [PlaceRepo {
+        repo: world.repo,
+        name: "core".to_owned(),
+        clone: world.dir(),
+    }];
+    let both = [
+        one[0].clone(),
+        PlaceRepo {
+            repo: other,
+            name: "docs".to_owned(),
+            clone: target_dir(world.run, other),
+        },
+    ];
+
+    let held = targets
+        .place_held(&binding, world.run, &one)
+        .await
+        .expect("a place")
+        .expect("a channel target is never on this box");
+    assert!(held.session.is_none(), "a release spawns nothing");
+    assert_eq!(host.saw(), [], "no session was asked for");
+    let step = StepId::new();
+    let refused = held
+        .isolator
+        .prepare(world.run, step, &[other], Isolation::Worktree, None)
+        .await
+        .expect_err("the held place knows one repo");
+    assert!(
+        matches!(&refused, IsolateError::Refused(why) if *why == clone_missing(other)),
+        "{refused:?}"
+    );
+
+    let placed = targets
+        .place(&binding, world.run, &both)
+        .await
+        .expect("a place")
+        .expect("a place");
+    assert!(
+        !Arc::ptr_eq(&held.isolator, &placed.isolator),
+        "the held place was kept by nobody"
+    );
+    let answer = placed
+        .isolator
+        .prepare(world.run, step, &[other], Isolation::Worktree, None)
+        .await;
+    assert!(
+        !matches!(&answer, Err(IsolateError::Refused(why)) if *why == clone_missing(other)),
+        "the run's place knows both repos: {answer:?}"
+    );
+    let again = targets
+        .place_held(&binding, world.run, &one)
+        .await
+        .expect("a place")
+        .expect("a place");
+    assert!(
+        Arc::ptr_eq(&placed.isolator, &again.isolator),
+        "a held place is the run's"
+    );
+    assert_eq!(
+        host.saw(),
+        [HostSaw::Session(world.run)],
+        "only `place` asked for a session"
+    );
+}
+
+/// MOD-44 R1 O-M2: a run's session is read again before each of its sessions, so a relay the
+/// host could not bind when the place was made is there for a later session.
+#[cfg(unix)]
+#[tokio::test]
+async fn target_ops_session_is_read_again_before_each_session() {
+    use htui_agent::placement::RelayView;
+    use htui_agent::placement::testkit::Hop;
+
+    let Some(cli) = skip_without_git!() else {
+        return;
+    };
+    let world = world();
+    let session = |relay: bool| TargetSession {
+        decorator: Hop::new(),
+        mcp_dir: None,
+        relay: relay.then(|| RelayView {
+            binary: "/htui/helper".to_owned(),
+            address: "/htui/relay.sock".to_owned(),
+        }),
+    };
+    let host = Arc::new(RecordingHost {
+        sessions: Mutex::new(VecDeque::from([session(false), session(true)])),
+        ..RecordingHost::default()
+    });
+    let targets = world
+        .targets(&cli)
+        .with_host(Arc::clone(&host) as Arc<dyn RunHost>);
+    let place = targets
+        .place(&binding(), world.run, &[])
+        .await
+        .expect("a place")
+        .expect("a place");
+    assert!(
+        place
+            .session
+            .as_ref()
+            .expect("the host gives one")
+            .relay
+            .is_none(),
+        "the relay was not open when the place was made"
+    );
+    let next = targets
+        .session(world.run, &place)
+        .expect("the host gives one");
+    assert!(next.relay.is_some(), "read again, the relay is there");
+    assert_eq!(
+        host.saw(),
+        [HostSaw::Session(world.run), HostSaw::Session(world.run)]
+    );
+
+    // `FakeTargets` answers the place's own.
+    let fake = FakeTargets::new();
+    assert!(
+        fake.session(world.run, &place)
+            .expect("the place's")
+            .relay
+            .is_none()
     );
 }
 

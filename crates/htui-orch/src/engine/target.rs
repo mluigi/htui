@@ -1226,7 +1226,8 @@ where
     }
 
     /// The place a best-effort release of `run` works on (guards, cleanup): the cached place,
-    /// else the targets' answer **without an open**, kept by nobody, else this box's. A failure
+    /// else the targets' [`TargetOps::place_held`] **without an open**, kept by nobody, else
+    /// this box's. A failure
     /// is warned and answers this box's: a release never raises, and a run's container is never
     /// started again only to drop its guards.
     pub(super) fn place_held(&self, run: RunId) -> impl Future<Output = Place<'a, I, V>> + '_ {
@@ -1254,7 +1255,9 @@ where
             else {
                 return Ok(None);
             };
-            Box::pin(targets.place(&binding, run, &repos))
+            // R1 O-M1, O-L2: kept by nobody, so a place read mid-prepare or after release is
+            // never the one the run's next walk gets, and no relay is bound for it.
+            Box::pin(targets.place_held(&binding, run, &repos))
                 .await
                 .map_err(|why| EngineError::Isolate(IsolateError::Refused(why)))
         };
