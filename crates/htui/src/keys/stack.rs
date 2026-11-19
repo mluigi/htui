@@ -636,8 +636,8 @@ mod tests {
             messages,
             [
                 r#"[global] help = "h": "h" is already settings.prev_section (default) in Settings"#,
-                // MOD-117 M2 D13: the Workspaces tab's sub-tab switch, first declared of the
-                // Backlog's and its.
+                // MOD-67 M5 / MOD-117 M2 D13 / MOD-118 M1 D5: sub-tab cycling, named at its first
+                // declared stack (the Workspaces tab's, before the Backlog's).
                 r#"[global] help = "h": "h" is already pane.prev_subtab (default) in Workspaces"#,
                 r#"[global] help = "h": "h" is already skills.prev_view (default) in Skills > Library"#,
             ]

@@ -766,6 +766,7 @@ mod tests {
                  · N new workspace, project or component · T default target",
                 "Common: e edit · d delete",
                 "List: j/Down down · k/Up up · g/Home top · G/End bottom · Enter fold",
+                // MOD-117 M2 D13 / MOD-118 M1 D5: the Workspaces sub-tab cycle (Pane's keys).
                 "Pane: J scroll down · K scroll up · PgDn page down · PgUp page up \
                  · l/]/Shift+Right next sub-tab · h/[/Shift+Left previous sub-tab",
                 "Layout: p next layout · P previous layout · > wider list · < narrower list \

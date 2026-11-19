@@ -1414,8 +1414,8 @@ pub const LOGS_BROWSE: Stack<'static> = Stack::new(&[
 
 /// The Workspaces tab (MOD-116 M1 D10): its own verbs (open, MOD-116 M2 D6's stop and resume,
 /// M3 D1's new, D9's default target), M3 D14's common edit and delete, every list act (the moves
-/// and the fold), every pane act (the scroll and, MOD-117 M2 D13, the sub-tabs), then the layout
-/// and history layers of a list + detail tab.
+/// and the fold), every pane act (the scroll and MOD-117 M2 D13 / MOD-118 M1 D5's sub-tab cycle),
+/// then the layout and history layers of a list + detail tab.
 pub const WORKSPACES_BROWSE: Stack<'static> = Stack::new(&[
     Layer::view(
         Context::Workspaces,
@@ -2411,6 +2411,11 @@ mod tests {
         assert_eq!(resolve(WORKSPACES_BROWSE, "enter"), [Act::ListFold]);
         assert_eq!(resolve(WORKSPACES_BROWSE, "G"), [Act::ListBottom]);
         assert_eq!(resolve(WORKSPACES_BROWSE, "J"), [Act::PaneScrollDown]);
+        // MOD-118 M1 D5: the detail's sub-tabs cycle on the Backlog's `[pane]` keys.
+        assert_eq!(resolve(WORKSPACES_BROWSE, "l"), [Act::PaneNextSubtab]);
+        assert_eq!(resolve(WORKSPACES_BROWSE, "]"), [Act::PaneNextSubtab]);
+        assert_eq!(resolve(WORKSPACES_BROWSE, "h"), [Act::PanePrevSubtab]);
+        assert_eq!(resolve(WORKSPACES_BROWSE, "["), [Act::PanePrevSubtab]);
         assert_eq!(resolve(WORKSPACES_BROWSE, "w"), [Act::Workspaces]);
         assert_eq!(resolve(WORKSPACES_BROWSE, "backspace"), [Act::HistoryBack]);
         // MOD-116 M2 D6: `s` stops, `r` resumes; the question answers `y`/`enter` and `n`/`esc`,
