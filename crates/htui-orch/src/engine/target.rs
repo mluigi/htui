@@ -12,6 +12,7 @@
 //! [`TargetOps::prepare`]: crate::target::ops::TargetOps::prepare
 
 use std::collections::BTreeMap;
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -1152,10 +1153,24 @@ where
     /// # Errors
     /// The store's own; a gone target, a refused place or a refused open is
     /// [`EngineError::Isolate`] of [`IsolateError::Refused`].
-    pub(super) async fn place_of(&self, run: &Run) -> Result<Place<'a, I, V>, EngineError> {
-        if let Some(place) = self.place_cached(run.id) {
-            return Ok(place);
+    ///
+    /// A cached place answers without a read; the read is boxed, so the walk's frames hold only
+    /// the box (the debug stack, MOD-10 M3).
+    pub(super) fn place_of<'s>(
+        &'s self,
+        run: &'s Run,
+    ) -> impl Future<Output = Result<Place<'a, I, V>, EngineError>> + 's {
+        let cached = self.place_cached(run.id);
+        async move {
+            match cached {
+                Some(place) => Ok(place),
+                None => Box::pin(self.place_read(run)).await,
+            }
         }
+    }
+
+    /// [`Self::place_of`] past its cache.
+    async fn place_read(&self, run: &Run) -> Result<Place<'a, I, V>, EngineError> {
         let Some(targets) = self.parts.targets.filter(|_| run.is_driven()) else {
             self.places_held().insert(run.id, None);
             return Ok(self.place_from(None));
@@ -1186,22 +1201,41 @@ where
     ///
     /// # Errors
     /// As [`Self::place_of`].
-    pub(super) async fn place_for(&self, run: RunId) -> Result<Place<'a, I, V>, EngineError> {
-        if let Some(place) = self.place_cached(run) {
-            return Ok(place);
+    pub(super) fn place_for(
+        &self,
+        run: RunId,
+    ) -> impl Future<Output = Result<Place<'a, I, V>, EngineError>> + '_ {
+        let cached = self.place_cached(run);
+        async move {
+            match cached {
+                Some(place) => Ok(place),
+                None => {
+                    Box::pin(async {
+                        let row = self.run(run).await?;
+                        self.place_read(&row).await
+                    })
+                    .await
+                }
+            }
         }
-        let row = self.run(run).await?;
-        self.place_of(&row).await
     }
 
     /// The place a best-effort release of `run` works on (guards, cleanup): the cached place,
     /// else the targets' answer **without an open**, kept by nobody, else this box's. A failure
     /// is warned and answers this box's: a release never raises, and a run's container is never
     /// started again only to drop its guards.
-    pub(super) async fn place_held(&self, run: RunId) -> Place<'a, I, V> {
-        if let Some(place) = self.place_cached(run) {
-            return place;
+    pub(super) fn place_held(&self, run: RunId) -> impl Future<Output = Place<'a, I, V>> + '_ {
+        let cached = self.place_cached(run);
+        async move {
+            match cached {
+                Some(place) => place,
+                None => Box::pin(self.place_held_read(run)).await,
+            }
         }
+    }
+
+    /// [`Self::place_held`] past its cache.
+    async fn place_held_read(&self, run: RunId) -> Place<'a, I, V> {
         let Some(targets) = self.parts.targets else {
             return self.place_from(None);
         };
