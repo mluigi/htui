@@ -4,20 +4,29 @@
 //! starts it again when it stopped, finds the runs this box still holds containers or volumes for
 //! and removes them. Every name is derived and every container and volume carries this box's
 //! labels, so nothing is stored to find them again.
+//!
+//! With [`SessionMounts`] (MOD-44 plan P24) a run's container also mounts this box's MCP relay
+//! socket at [`RELAY_SOCKET`] and the run's own private directory at [`RUN_DIR`], and
+//! [`DockerHost::session`] answers what the run's sessions need: the [`DockerLauncher`], that
+//! directory, and how the relay is reached.
 
 use std::collections::BTreeSet;
+use std::fmt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use htui_core::model::{BoxId, RunId, Target, TargetBinding, TargetId};
 
 use super::channel::DockerChannel;
 use super::cli::{DockerCli, classify};
+use super::launch::DockerLauncher;
 use super::{
-    HELPER_PATH, HOME_DIR, LABEL_BOX, LABEL_ROLE, LABEL_RUN, LABEL_TARGET, ROLE_HOME, ROLE_RUN,
-    RUN_ROOT, docker_failed, escape_controls, home_volume, image_gone, never_probed, no_image,
-    run_name,
+    HELPER_PATH, HOME_DIR, LABEL_BOX, LABEL_RELAY, LABEL_ROLE, LABEL_RUN, LABEL_TARGET, ROLE_HOME,
+    ROLE_RUN, RUN_ROOT, docker_failed, escape_controls, home_volume, image_gone, never_probed,
+    no_image, run_name,
 };
+use crate::placement::{MountedDir, RelayView, TargetSession};
 use crate::target_channel::{ExecOutput, ExecSpec, StdinFrom, StdoutTo};
 
 /// How long one docker call of [`DockerHost`] may take. Nothing it runs pulls (`--pull never`),
@@ -27,6 +36,39 @@ pub const DOCKER_TIMEOUT: Duration = Duration::from_secs(120);
 /// What a run container's entrypoint, `sleep`, waits: the largest a 32-bit `sleep` takes, in
 /// seconds, which both coreutils and busybox read.
 pub const SLEEP_FOREVER: &str = "2147483647";
+
+/// Where this box's MCP relay socket is bound in a run container (MOD-44 P24): the **file**, not
+/// its directory, so a container sees no other run's files.
+pub const RELAY_SOCKET: &str = "/opt/htui/mcp.sock";
+
+// A Unix socket path, `sun_path`, holds at most 107 bytes and a NUL.
+const _: () = assert!(RELAY_SOCKET.len() < 108);
+
+/// Where a run's own directory on this box is bound in its container (MOD-44 P24): a CLI
+/// session's MCP config file is written there on this box and named there in the container.
+pub const RUN_DIR: &str = "/opt/htui/run";
+
+/// This box's relay socket, bound on first use: `Ok(None)` when this box has no relay.
+pub type RelaySource = Arc<dyn Fn() -> Result<Option<String>, String> + Send + Sync>;
+
+/// What a [`DockerHost`] mounts into a run's container for the run's sessions (MOD-44 P24).
+#[derive(Clone)]
+pub struct SessionMounts {
+    /// This box's MCP relay socket; `None` for a host with no relay.
+    pub relay: Option<RelaySource>,
+    /// The directory on this box under which each run's own directory, `htui-run-<run>`, is
+    /// made (mode `0700`) and bound at [`RUN_DIR`].
+    pub run_dirs: PathBuf,
+}
+
+impl fmt::Debug for SessionMounts {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SessionMounts")
+            .field("relay", &self.relay.as_ref().map(|_| "<source>"))
+            .field("run_dirs", &self.run_dirs)
+            .finish()
+    }
+}
 
 /// The user a container runs as: this box's own UID and GID (plan P8).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -110,7 +152,8 @@ pub struct ContainerSpec {
     pub image: String,
     /// Named volumes: `(volume, path in the container)`.
     pub volumes: Vec<(String, String)>,
-    /// Bind mounts. A run's holds the helper only; M2 adds its relay directory (plan P18).
+    /// Bind mounts. A run's holds the helper, and with [`SessionMounts`] the relay socket and the
+    /// run's directory (plan P18, MOD-44 P24).
     pub binds: Vec<Bind>,
     /// The container's working directory.
     pub workdir: String,
@@ -133,6 +176,7 @@ pub struct DockerHost {
     box_id: BoxId,
     user: HostUser,
     helper: PathBuf,
+    sessions: Option<SessionMounts>,
 }
 
 impl DockerHost {
@@ -145,7 +189,68 @@ impl DockerHost {
             box_id,
             user,
             helper,
+            sessions: None,
         }
+    }
+
+    /// This host, mounting `mounts` into every run container it makes (MOD-44 P24): the relay
+    /// socket at [`RELAY_SOCKET`] and the run's directory at [`RUN_DIR`], with the
+    /// [`LABEL_RELAY`] label. Without it, every argv and call sequence is M1's.
+    #[must_use]
+    pub fn with_sessions(mut self, mounts: SessionMounts) -> Self {
+        self.sessions = Some(mounts);
+        self
+    }
+
+    /// What `run`'s sessions are given (MOD-44 P24): the [`DockerLauncher`] into its container,
+    /// its directory, and the relay view when this box has a relay. `None` without
+    /// [`with_sessions`](Self::with_sessions).
+    #[must_use]
+    pub fn session(&self, run: RunId) -> Option<TargetSession> {
+        let sessions = self.sessions.as_ref()?;
+        let here = sessions.run_dirs.join(run_name(run));
+        let relay = match self.relay_socket() {
+            Ok(Some(_)) => Some(RelayView {
+                binary: HELPER_PATH.to_owned(),
+                address: RELAY_SOCKET.to_owned(),
+            }),
+            Ok(None) => None,
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    %run,
+                    "the MCP relay is not open; the run's sessions have none"
+                );
+                None
+            }
+        };
+        Some(TargetSession {
+            decorator: Arc::new(DockerLauncher::new(
+                self.cli.clone(),
+                run_name(run),
+                Some(here.clone()),
+            )),
+            mcp_dir: Some(MountedDir {
+                here,
+                there: PathBuf::from(RUN_DIR),
+            }),
+            relay,
+        })
+    }
+
+    /// The relay socket on this box, from [`SessionMounts::relay`]; `None` without one.
+    fn relay_socket(&self) -> Result<Option<String>, String> {
+        match self.sessions.as_ref().and_then(|s| s.relay.as_ref()) {
+            Some(source) => source(),
+            None => Ok(None),
+        }
+    }
+
+    /// `run`'s directory on this box, with [`with_sessions`](Self::with_sessions).
+    fn run_dir(&self, run: RunId) -> Option<PathBuf> {
+        self.sessions
+            .as_ref()
+            .map(|sessions| sessions.run_dirs.join(run_name(run)))
     }
 
     /// The docker CLI.
@@ -179,11 +284,13 @@ impl DockerHost {
     }
 
     /// `run`'s container on `binding`'s target (plan P3): the run volume at [`RUN_ROOT`], the
-    /// target's home volume at [`HOME_DIR`], the helper, from the probed digest.
+    /// target's home volume at [`HOME_DIR`], the helper, from the probed digest. With
+    /// [`SessionMounts`] (MOD-44 P24) also the relay socket at [`RELAY_SOCKET`] (labelled
+    /// [`LABEL_RELAY`]) when this box has one, and the run's directory at [`RUN_DIR`], read-only.
     ///
     /// # Errors
     /// [`no_image`] when the locator names no image; [`never_probed`] when the target has no
-    /// digest.
+    /// digest; the relay source's failure.
     pub fn run_spec(&self, binding: &TargetBinding, run: RunId) -> Result<ContainerSpec, String> {
         let target = &binding.target;
         DockerLocator::of(target)?;
@@ -192,18 +299,35 @@ impl DockerHost {
             .clone()
             .ok_or_else(|| never_probed(&target.name))?;
         let name = run_name(run);
+        let mut labels = self.run_labels(target.id, run);
+        let mut binds = vec![Bind {
+            source: self.helper.clone(),
+            target: HELPER_PATH.to_owned(),
+            read_only: true,
+        }];
+        if let Some(socket) = self.relay_socket()? {
+            binds.push(Bind {
+                source: PathBuf::from(&socket),
+                target: RELAY_SOCKET.to_owned(),
+                read_only: false,
+            });
+            labels.push((LABEL_RELAY.to_owned(), socket));
+        }
+        if let Some(dir) = self.run_dir(run) {
+            binds.push(Bind {
+                source: dir,
+                target: RUN_DIR.to_owned(),
+                read_only: true,
+            });
+        }
         Ok(ContainerSpec {
-            labels: self.run_labels(target.id, run),
+            labels,
             image: digest,
             volumes: vec![
                 (name.clone(), RUN_ROOT.to_owned()),
                 (home_volume(target.id), HOME_DIR.to_owned()),
             ],
-            binds: vec![Bind {
-                source: self.helper.clone(),
-                target: HELPER_PATH.to_owned(),
-                read_only: true,
-            }],
+            binds,
             workdir: RUN_ROOT.to_owned(),
             name,
         })
@@ -278,13 +402,26 @@ impl DockerHost {
     /// created after its image, its run volume and the target's home volume are checked. A name
     /// conflict on create, from a racing creator, is inspected once more.
     ///
+    /// With [`SessionMounts`] (MOD-44 P24) the run's directory is made first (mode `0700`), and
+    /// with a relay source an existing container is inspected once more: one whose
+    /// [`LABEL_RELAY`] is not this box's socket is removed (the container only; its volume keeps
+    /// the clone) and made again.
+    ///
     /// # Errors
-    /// What [`run_spec`](Self::run_spec) refuses; [`image_gone`] when the digest is no longer on
-    /// this box; docker's failure, as a sentence.
+    /// What [`run_spec`](Self::run_spec) refuses;
+    /// [`run_dir_not_private`](super::run_dir_not_private) when the run's directory exists and is
+    /// not private; [`image_gone`] when the digest is no longer on this box; docker's failure, as
+    /// a sentence.
     pub async fn ensure_run(&self, binding: &TargetBinding, run: RunId) -> Result<(), String> {
         let spec = self.run_spec(binding, run)?;
+        if let Some(dir) = self.run_dir(run) {
+            make_private_dir(&dir)?;
+        }
         if let Some(status) = self.status(&spec.name).await? {
-            return self.use_existing(&spec.name, &status).await;
+            if self.relay_matches(&spec).await? {
+                return self.use_existing(&spec.name, &status).await;
+            }
+            self.remove_container(&spec.name).await?;
         }
         let target = &binding.target;
         self.check_image(target, &spec.image).await?;
@@ -299,18 +436,14 @@ impl DockerHost {
         }
     }
 
-    /// Removes `run`'s container (`rm -f`), then its volume. Either already gone counts as done.
+    /// Removes `run`'s container (`rm -f`), then its volume, then (with [`SessionMounts`]) its
+    /// directory on this box. Any already gone counts as done.
     ///
     /// # Errors
-    /// Docker's failure, as a sentence.
+    /// Docker's failure, as a sentence; the directory's removal failure.
     pub async fn remove_run(&self, run: RunId) -> Result<(), String> {
         let name = run_name(run);
-        let out = self
-            .call("rm", vec!["rm".to_owned(), "-f".to_owned(), name.clone()])
-            .await?;
-        if !out.ok() && !says_no_such(&out.stderr, "container") {
-            return Err(failure("rm", &out, &name));
-        }
+        self.remove_container(&name).await?;
         let out = self
             .call(
                 "volume rm",
@@ -320,7 +453,63 @@ impl DockerHost {
         if !out.ok() && !says_no_such(&out.stderr, "volume") {
             return Err(failure("volume rm", &out, ""));
         }
+        if let Some(dir) = self.run_dir(run) {
+            match std::fs::remove_dir_all(&dir) {
+                Ok(()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => {
+                    return Err(format!(
+                        "the run directory {} could not be removed: {err}",
+                        escape_controls(&dir.display().to_string())
+                    ));
+                }
+            }
+        }
         Ok(())
+    }
+
+    /// `rm -f <name>`; a container already gone counts as done.
+    async fn remove_container(&self, name: &str) -> Result<(), String> {
+        let out = self
+            .call(
+                "rm",
+                vec!["rm".to_owned(), "-f".to_owned(), name.to_owned()],
+            )
+            .await?;
+        if !out.ok() && !says_no_such(&out.stderr, "container") {
+            return Err(failure("rm", &out, name));
+        }
+        Ok(())
+    }
+
+    /// Whether the existing container `spec.name` mounts the relay `spec` would (MOD-44 P24): its
+    /// [`LABEL_RELAY`] is `spec`'s, both absent counting as equal. Without a relay source nothing
+    /// is inspected and it matches. A container gone meanwhile does not match.
+    async fn relay_matches(&self, spec: &ContainerSpec) -> Result<bool, String> {
+        if self
+            .sessions
+            .as_ref()
+            .is_none_or(|sessions| sessions.relay.is_none())
+        {
+            return Ok(true);
+        }
+        let want = spec
+            .labels
+            .iter()
+            .find(|(key, _)| key == LABEL_RELAY)
+            .map_or("", |(_, value)| value.as_str());
+        let format = format!("{{{{index .Config.Labels \"{LABEL_RELAY}\"}}}}");
+        let argv = ["container", "inspect", "-f", &format, &spec.name].map(str::to_owned);
+        let out = self.call("inspect", argv.into()).await?;
+        if out.ok() {
+            let have = out.stdout.trim();
+            let have = if have == "<no value>" { "" } else { have };
+            return Ok(have == want);
+        }
+        if says_no_such(&out.stderr, "container") {
+            return Ok(false);
+        }
+        Err(failure("container inspect", &out, &spec.name))
     }
 
     /// The runs this box holds a run container or run volume for, sorted: the union of the
@@ -476,6 +665,54 @@ impl DockerHost {
     }
 }
 
+/// Makes `dir` with mode `0700`, its parents as needed; an existing `dir` must be a directory
+/// (not a link) of this process's user that no one else may enter (MOD-44 P24).
+fn make_private_dir(dir: &Path) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _};
+
+        let shown = |path: &Path| escape_controls(&path.display().to_string());
+        if let Some(parent) = dir.parent() {
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(parent)
+                .map_err(|err| {
+                    format!(
+                        "the run directories {} could not be made: {err}",
+                        shown(parent)
+                    )
+                })?;
+        }
+        match std::fs::DirBuilder::new().mode(0o700).create(dir) {
+            Ok(()) => return Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(err) => {
+                return Err(format!(
+                    "the run directory {} could not be made: {err}",
+                    shown(dir)
+                ));
+            }
+        }
+        let meta = std::fs::symlink_metadata(dir)
+            .map_err(|err| format!("the run directory {} cannot be read: {err}", shown(dir)))?;
+        let private = meta.file_type().is_dir()
+            && meta.uid() == rustix::process::geteuid().as_raw()
+            && meta.mode() & 0o077 == 0;
+        if private {
+            Ok(())
+        } else {
+            Err(super::run_dir_not_private(dir))
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+        Err(super::not_linux())
+    }
+}
+
 /// The text a person runs to log in to an agent inside `target`'s image (plan P14): a throwaway
 /// container as `user`, with the target's home volume at [`HOME_DIR`], where logins persist.
 /// The image **reference** is used, not the digest: it reads better and the volume is what
@@ -566,6 +803,32 @@ mod tests {
         let user = HostUser::current().expect("linux");
         assert_eq!(user.uid, rustix::process::getuid().as_raw());
         assert_eq!(user.gid, rustix::process::getgid().as_raw());
+    }
+
+    #[test]
+    fn the_relay_socket_fits_a_unix_socket_path() {
+        assert!(RELAY_SOCKET.len() < 108);
+        assert!(RELAY_SOCKET.starts_with('/') && RUN_DIR.starts_with('/'));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_private_dir_is_made_and_a_link_is_refused() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let tmp = tempfile::tempdir().expect("tmp");
+        let dir = tmp.path().join("runs").join("htui-run-x");
+        make_private_dir(&dir).expect("made");
+        make_private_dir(&dir).expect("again");
+        let mode = std::fs::metadata(&dir).expect("meta").permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
+
+        let link = tmp.path().join("runs").join("htui-run-y");
+        std::os::unix::fs::symlink(&dir, &link).expect("link");
+        assert_eq!(
+            make_private_dir(&link),
+            Err(crate::docker::run_dir_not_private(&link))
+        );
     }
 
     #[test]

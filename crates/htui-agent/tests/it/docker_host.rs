@@ -1,22 +1,25 @@
-//! MOD-44 M1 T3: the run container (`htui_agent::docker::container::DockerHost`), driven over
-//! the fake docker CLI.
+//! MOD-44 M1 T3, M2 T3: the run container (`htui_agent::docker::container::DockerHost`) and its
+//! session mounts, driven over the fake docker CLI.
 //!
 //! Every case pins the docker calls `DockerHost` makes, read back from the fake's call log, and
 //! the state the fake keeps (containers, volumes and their labels).
 #![cfg(all(feature = "test-support", target_os = "linux"))]
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use chrono::Utc;
 use htui_agent::docker::cli::DockerCli;
 use htui_agent::docker::container::{
-    Bind, ContainerSpec, DockerHost, DockerLocator, HostUser, login_command,
+    Bind, ContainerSpec, DockerHost, DockerLocator, HostUser, RELAY_SOCKET, RUN_DIR, RelaySource,
+    SessionMounts, login_command,
 };
 use htui_agent::docker::testkit::FakeDocker;
 use htui_agent::docker::{
     HELPER_PATH, RUN_ROOT, docker_unreachable, home_volume, image_gone, never_probed, no_image,
-    run_name,
+    run_dir_not_private, run_name,
 };
+use htui_agent::placement::{MountedDir, RelayView};
 use htui_core::model::{BoxId, RunId, Target, TargetBinding, TargetId, TargetKind};
 use serde_json::json;
 use uuid::Uuid;
@@ -597,4 +600,373 @@ async fn the_channel_runs_in_the_run_container_at_the_run_root() {
         htui_agent::target_channel::TargetChannel::describe(&channel),
         format!("container {}", run_name(run))
     );
+}
+
+// ---------------------------------------------------------------------------------------------
+// MOD-44 M2 T3 (plan P24): the session mounts
+// ---------------------------------------------------------------------------------------------
+
+/// What `with_sessions` takes on this rig: the relay answering `socket` (none when `None`), and
+/// the run directories under the scratch directory.
+fn mounts(rig: &Rig, socket: Option<&str>) -> SessionMounts {
+    let socket = socket.map(str::to_owned);
+    let relay: RelaySource = Arc::new(move || Ok(socket.clone()));
+    SessionMounts {
+        relay: Some(relay),
+        run_dirs: rig.run_dirs(),
+    }
+}
+
+impl Rig {
+    fn run_dirs(&self) -> PathBuf {
+        self._scratch.path().join("runs")
+    }
+
+    fn run_dir(&self, run: RunId) -> PathBuf {
+        self.run_dirs().join(run_name(run))
+    }
+
+    fn session_host(&self, socket: Option<&str>) -> DockerHost {
+        self.host().with_sessions(mounts(self, socket))
+    }
+
+    fn socket(&self, name: &str) -> String {
+        self._scratch
+            .path()
+            .join(name)
+            .to_str()
+            .expect("utf-8")
+            .to_owned()
+    }
+}
+
+fn relay_inspect(name: &str) -> Vec<String> {
+    strings(&[
+        "container",
+        "inspect",
+        "-f",
+        "{{index .Config.Labels \"htui.relay\"}}",
+        name,
+    ])
+}
+
+/// `argv` without the `pairs` (each two adjacent arguments), which must all be in it.
+fn without_pairs(argv: &[String], pairs: &[[String; 2]]) -> Vec<String> {
+    let mut left = argv.to_vec();
+    for pair in pairs {
+        let at = left
+            .windows(2)
+            .position(|window| window == pair)
+            .unwrap_or_else(|| panic!("{pair:?} is not in {argv:?}"));
+        left.drain(at..at + 2);
+    }
+    left
+}
+
+#[tokio::test]
+async fn with_sessions_the_create_carries_both_binds_and_the_label() {
+    let rig = Rig::new();
+    let run = run_id(1);
+    let name = run_name(run);
+    let socket = rig.socket("relay.sock");
+    let host = rig.session_host(Some(&socket));
+
+    let spec = host.run_spec(&probed(), run).expect("spec");
+    let mut labels = run_labels(box_a(), run);
+    labels.push(("htui.relay".to_owned(), socket.clone()));
+    assert_eq!(spec.labels, labels);
+    assert_eq!(
+        spec.binds,
+        vec![
+            Bind {
+                source: rig.helper.clone(),
+                target: HELPER_PATH.to_owned(),
+                read_only: true,
+            },
+            Bind {
+                source: PathBuf::from(&socket),
+                target: RELAY_SOCKET.to_owned(),
+                read_only: false,
+            },
+            Bind {
+                source: rig.run_dir(run),
+                target: RUN_DIR.to_owned(),
+                read_only: true,
+            },
+        ]
+    );
+
+    host.ensure_run(&probed(), run).await.expect("ensure");
+
+    let calls = rig.fake.calls();
+    let create = calls
+        .iter()
+        .find(|call| call.first().map(String::as_str) == Some("run"))
+        .expect("a run -d");
+    let added = [
+        ["--label".to_owned(), format!("htui.relay={socket}")],
+        [
+            "--mount".to_owned(),
+            format!("type=bind,src={socket},dst=/opt/htui/mcp.sock"),
+        ],
+        [
+            "--mount".to_owned(),
+            format!(
+                "type=bind,src={},dst=/opt/htui/run,readonly",
+                rig.run_dir(run).display()
+            ),
+        ],
+    ];
+    assert_eq!(
+        without_pairs(create, &added),
+        pinned_create(run, &rig.helper),
+        "nothing but the two binds and the label is added"
+    );
+    // A fresh container is inspected once: there is no label to compare yet.
+    assert_eq!(calls[0], inspect(&name));
+    assert!(!calls.contains(&relay_inspect(&name)), "{calls:?}");
+    // The fake mounts a bind as a symlink in the container's filesystem.
+    assert_eq!(
+        std::fs::read_link(rig.fake.container_dir(&name).join("opt/htui/run")).expect("link"),
+        rig.run_dir(run)
+    );
+}
+
+#[tokio::test]
+async fn without_sessions_there_is_no_session_and_no_run_directory() {
+    let rig = Rig::new();
+    let run = run_id(1);
+    let host = rig.host();
+    assert!(host.session(run).is_none());
+
+    host.ensure_run(&probed(), run).await.expect("ensure");
+    let create = rig
+        .fake
+        .calls()
+        .into_iter()
+        .find(|call| call.first().map(String::as_str) == Some("run"))
+        .expect("a run -d");
+    assert_eq!(create, pinned_create(run, &rig.helper));
+    assert!(!rig.run_dirs().exists());
+}
+
+#[tokio::test]
+async fn a_matching_relay_label_costs_one_more_inspect() {
+    let rig = Rig::new();
+    let run = run_id(1);
+    let name = run_name(run);
+    let host = rig.session_host(Some(&rig.socket("relay.sock")));
+    host.ensure_run(&probed(), run).await.expect("ensure");
+    let before = rig.fake.calls().len();
+
+    host.ensure_run(&probed(), run).await.expect("again");
+
+    assert_eq!(
+        rig.fake.calls()[before..].to_vec(),
+        vec![inspect(&name), relay_inspect(&name)]
+    );
+}
+
+#[tokio::test]
+async fn a_relay_label_mismatch_recreates_the_container_only() {
+    let rig = Rig::new();
+    let run = run_id(1);
+    let name = run_name(run);
+    rig.session_host(Some(&rig.socket("old.sock")))
+        .ensure_run(&probed(), run)
+        .await
+        .expect("ensure");
+    let clone = rig.fake.container_dir(&name).join("htui/htui-runs/repo");
+    std::fs::create_dir_all(&clone).expect("a clone");
+    std::fs::write(clone.join("HEAD"), "ref: refs/heads/main\n").expect("its HEAD");
+    let before = rig.fake.calls().len();
+
+    let socket = rig.socket("new.sock");
+    rig.session_host(Some(&socket))
+        .ensure_run(&probed(), run)
+        .await
+        .expect("recreate");
+
+    let calls = rig.fake.calls()[before..].to_vec();
+    assert_eq!(
+        calls[..3],
+        [
+            inspect(&name),
+            relay_inspect(&name),
+            strings(&["rm", "-f", &name])
+        ]
+    );
+    assert!(
+        !calls
+            .iter()
+            .any(|call| call.first().map(String::as_str) == Some("volume")
+                && call.get(1).map(String::as_str) == Some("rm")),
+        "the volume is kept: {calls:?}"
+    );
+    assert!(
+        calls
+            .iter()
+            .any(|call| call.first().map(String::as_str) == Some("run")),
+        "the container is created again: {calls:?}"
+    );
+    assert_eq!(rig.fake.status(&name).as_deref(), Some("running"));
+    assert!(
+        rig.fake
+            .labels(&name)
+            .contains(&("htui.relay".to_owned(), socket.clone()))
+    );
+    assert!(rig.fake.volumes().contains(&name));
+    assert_eq!(
+        std::fs::read_to_string(clone.join("HEAD")).expect("the clone survives"),
+        "ref: refs/heads/main\n"
+    );
+}
+
+#[tokio::test]
+async fn a_container_made_without_sessions_is_recreated_with_them() {
+    let rig = Rig::new();
+    let run = run_id(1);
+    let name = run_name(run);
+    rig.host().ensure_run(&probed(), run).await.expect("ensure");
+    let before = rig.fake.calls().len();
+
+    rig.session_host(Some(&rig.socket("relay.sock")))
+        .ensure_run(&probed(), run)
+        .await
+        .expect("recreate");
+
+    assert_eq!(
+        rig.fake.calls()[before..before + 3].to_vec(),
+        vec![
+            inspect(&name),
+            relay_inspect(&name),
+            strings(&["rm", "-f", &name])
+        ]
+    );
+}
+
+#[tokio::test]
+async fn the_run_directory_is_private_and_removed_with_the_run() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let rig = Rig::new();
+    let run = run_id(1);
+    let host = rig.session_host(Some(&rig.socket("relay.sock")));
+    host.ensure_run(&probed(), run).await.expect("ensure");
+    let dir = rig.run_dir(run);
+    let mode = std::fs::metadata(&dir).expect("made").permissions().mode();
+    assert_eq!(mode & 0o777, 0o700, "{mode:o}");
+
+    std::fs::write(dir.join("mcp.json"), "{}").expect("a config file");
+    host.remove_run(run).await.expect("remove");
+    assert!(!dir.exists());
+    host.remove_run(run).await.expect("again");
+}
+
+#[tokio::test]
+async fn a_run_directory_that_is_not_private_is_refused_before_any_call() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let rig = Rig::new();
+    let run = run_id(1);
+    let dir = rig.run_dir(run);
+    std::fs::create_dir_all(&dir).expect("made");
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+
+    let err = rig
+        .session_host(Some(&rig.socket("relay.sock")))
+        .ensure_run(&probed(), run)
+        .await
+        .expect_err("not private");
+    assert_eq!(err, run_dir_not_private(&dir));
+    assert!(rig.fake.calls().is_empty(), "{:?}", rig.fake.calls());
+}
+
+#[tokio::test]
+async fn a_relay_that_fails_to_open_fails_the_run_before_any_call() {
+    let rig = Rig::new();
+    let relay: RelaySource = Arc::new(|| Err("the relay could not bind".to_owned()));
+    let host = rig.host().with_sessions(SessionMounts {
+        relay: Some(relay),
+        run_dirs: rig.run_dirs(),
+    });
+    let err = host
+        .ensure_run(&probed(), run_id(1))
+        .await
+        .expect_err("no relay");
+    assert!(err.contains("the relay could not bind"), "{err}");
+    assert!(rig.fake.calls().is_empty(), "{:?}", rig.fake.calls());
+}
+
+#[test]
+fn the_session_is_the_decorator_the_mounted_directory_and_the_relay() {
+    let rig = Rig::new();
+    let run = run_id(1);
+    let session = rig
+        .session_host(Some(&rig.socket("relay.sock")))
+        .session(run)
+        .expect("a session");
+    assert_eq!(
+        session.decorator.describe(),
+        format!("container {}", run_name(run))
+    );
+    assert_eq!(
+        session.mcp_dir,
+        Some(MountedDir {
+            here: rig.run_dir(run),
+            there: PathBuf::from(RUN_DIR),
+        })
+    );
+    assert_eq!(
+        session.relay,
+        Some(RelayView {
+            binary: HELPER_PATH.to_owned(),
+            address: RELAY_SOCKET.to_owned(),
+        })
+    );
+    // The client runs in the run's directory on this box.
+    let launch = htui_agent::launch::ResolvedLaunch {
+        command: "agent".to_owned(),
+        args: Vec::new(),
+        env: std::collections::BTreeMap::new(),
+        env_remove: Vec::new(),
+    };
+    let wrapped = session
+        .decorator
+        .wrap(&launch, Path::new(RUN_ROOT), true)
+        .expect("wrap");
+    assert_eq!(wrapped.local_cwd, rig.run_dir(run));
+    assert!(wrapped.local.args.contains(&run_name(run)));
+}
+
+#[tokio::test]
+async fn a_host_without_a_relay_mounts_the_run_directory_only() {
+    let rig = Rig::new();
+    let run = run_id(1);
+    let name = run_name(run);
+    let host = rig.session_host(None);
+    let session = host.session(run).expect("a session");
+    assert_eq!(session.relay, None);
+    assert!(session.mcp_dir.is_some());
+
+    let spec = host.run_spec(&probed(), run).expect("spec");
+    assert_eq!(spec.labels, run_labels(box_a(), run));
+    assert_eq!(
+        spec.binds
+            .iter()
+            .map(|bind| bind.target.as_str())
+            .collect::<Vec<_>>(),
+        vec![HELPER_PATH, RUN_DIR]
+    );
+
+    // No relay field at all: no label inspect either.
+    let host = rig.host().with_sessions(SessionMounts {
+        relay: None,
+        run_dirs: rig.run_dirs(),
+    });
+    assert_eq!(host.session(run).expect("a session").relay, None);
+    host.ensure_run(&probed(), run).await.expect("ensure");
+    let before = rig.fake.calls().len();
+    host.ensure_run(&probed(), run).await.expect("again");
+    assert_eq!(rig.fake.calls()[before..].to_vec(), vec![inspect(&name)]);
 }
