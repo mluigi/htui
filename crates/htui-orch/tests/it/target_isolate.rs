@@ -997,6 +997,35 @@ mod target_verify {
         );
     }
 
+    /// MOD-44 R1 O-L1: a command of its own that exits 125 with no output (or writes the marker
+    /// after `exec 2>&1`) in a tree that is there fails: only the script's own marker on the
+    /// unmerged stderr says the tree is gone.
+    #[tokio::test]
+    async fn a_silent_125_from_the_command_fails() {
+        let here = here();
+        let report = here
+            .verifier
+            .run(request(&here, "exit 125", None))
+            .await
+            .expect("a command was named");
+        assert_eq!(report.outcome, VerifyOutcome::Fail, "{report:?}");
+        assert_eq!(report.exit_code, Some(125));
+        assert_eq!(report.output, "");
+
+        let spoofed = here
+            .verifier
+            .run(request(
+                &here,
+                "printf '%s\\n' 'htui-verify: tree-gone' >&2; exit 125",
+                None,
+            ))
+            .await
+            .expect("a command was named");
+        assert_eq!(spoofed.outcome, VerifyOutcome::Fail, "{spoofed:?}");
+        assert_eq!(spoofed.exit_code, Some(125));
+        assert_eq!(spoofed.output, "htui-verify: tree-gone\n");
+    }
+
     #[tokio::test]
     async fn a_timeout_and_a_spent_deadline_are_unavailable() {
         let here = here();

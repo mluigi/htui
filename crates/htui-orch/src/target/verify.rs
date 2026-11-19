@@ -25,15 +25,20 @@ use crate::verify::{
     no_primary_tree,
 };
 
-/// The script every verify runs: into the tree (125 when it is gone), stderr onto stdout, then
-/// the command. `$1` is the tree, `$2` the command, so neither is ever re-quoted.
-const SCRIPT: &str = r#"cd -- "$1" || exit 125; exec 2>&1; eval "$2""#;
+/// The script every verify runs: into the tree (printing [`TREE_GONE_MARKER`] on stderr and
+/// exiting 125 when it is gone), stderr onto stdout, then the command. `$1` is the tree, `$2` the
+/// command, so neither is ever re-quoted.
+const SCRIPT: &str = r#"cd -- "$1" 2>/dev/null || { printf '%s\n' 'htui-verify: tree-gone' >&2; exit 125; }; exec 2>&1; eval "$2""#;
 
 /// `$0` of [`SCRIPT`], which a shell names its own errors by.
 const ARGV0: &str = "htui-verify";
 
 /// The exit [`SCRIPT`] answers when the tree is gone.
 const TREE_GONE_EXIT: i32 = 125;
+
+/// MOD-44 R1 O-L1: the marker [`SCRIPT`] writes to stderr before `exec 2>&1` when `cd` fails, so
+/// a command of its own exiting 125 with no output fails instead of passing as a gone tree.
+const TREE_GONE_MARKER: &str = "htui-verify: tree-gone";
 
 /// The channel's timeout for a request with no deadline: a channel always takes one.
 const NO_DEADLINE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
@@ -161,13 +166,21 @@ impl ChannelVerifier {
                     started_at,
                     out.stdout_bytes,
                 ),
-                Some(TREE_GONE_EXIT) if out.stdout_bytes == 0 => self.report(
-                    VerifyOutcome::Unavailable,
-                    None,
-                    tree_gone(&cwd),
-                    started_at,
-                    0,
-                ),
+                Some(TREE_GONE_EXIT)
+                    if out.stdout_bytes == 0
+                        && out
+                            .stderr
+                            .lines()
+                            .any(|line| line.trim() == TREE_GONE_MARKER) =>
+                {
+                    self.report(
+                        VerifyOutcome::Unavailable,
+                        None,
+                        tree_gone(&cwd),
+                        started_at,
+                        0,
+                    )
+                }
                 Some(code) => self.report(
                     VerifyOutcome::Fail,
                     Some(code),
