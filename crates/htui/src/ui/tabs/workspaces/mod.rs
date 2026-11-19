@@ -77,7 +77,7 @@ mod question;
 pub(crate) mod requirements;
 mod wizard;
 
-pub use requirements::{lives_in_workspace, not_in_these_requirements};
+pub use requirements::not_in_these_requirements;
 
 use std::borrow::Cow;
 use std::collections::BTreeSet;
@@ -2680,8 +2680,11 @@ impl Tab for WorkspacesTab {
     }
 
     /// MOD-118 M1 D13: a requirement lands on the requirements sub-tab: in the held snapshot's
-    /// entry when it holds it, else the open workspace's snapshot is read and decides. An open
-    /// form, the tab's or the sub-tab's, keeps its text and says why nothing moved.
+    /// entry when it holds it (R1 F1: the cursor goes there first, wherever it moved since the
+    /// read), in its owner's workspace when the snapshot has it as an `outside` parent (R1 F6:
+    /// the list's cursor moves, nothing is opened), else the open workspace's snapshot is read
+    /// and decides. An open form, the tab's or the sub-tab's, keeps its text and says why nothing
+    /// moved.
     fn reveal(&mut self, target: &RevealTarget, ctx: &mut Ctx<'_>) -> bool {
         let RevealTarget::Requirement { id, key } = target else {
             return false;
@@ -2698,13 +2701,25 @@ impl Tab for WorkspacesTab {
             self.scroll.reset();
             self.components.reset();
         }
-        if !self.requirements.holds_requirement(*id) {
-            // Not held: the open workspace's snapshot decides it on arrival.
-            let open = ctx.scope.workspace_id;
-            if self.summary(open).is_some() {
-                self.user_placed = true;
-                self.select(Entry::Workspace(open));
+        let entry = match (
+            self.requirements.held_owner(*id),
+            self.requirements.workspace(),
+        ) {
+            (Some(Owner::Workspace), Some(workspace)) => Entry::Workspace(workspace),
+            (Some(Owner::Project(project)), Some(workspace)) => Entry::Project(workspace, project),
+            // Not held: its owner's workspace, else the open one, decides it on arrival.
+            _ => Entry::Workspace(
+                self.requirements
+                    .outside_workspace(*id)
+                    .unwrap_or(ctx.scope.workspace_id),
+            ),
+        };
+        if self.holds(entry) {
+            if !matches!(entry, Entry::Workspace(_)) {
+                self.folded.remove(&entry.workspace());
             }
+            self.user_placed = true;
+            self.select(entry);
         }
         self.sync_requirements(false, ctx);
         if let Revealed::Landed(owner) = self.requirements.reveal(*id, key, ctx) {

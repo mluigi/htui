@@ -243,6 +243,64 @@ async fn enter_on_a_from_row_lands_on_the_workspace_requirement() {
     assert!(detail_of(&frame, "W-PLT-1"), "{frame}");
 }
 
+/// R1 F6 (maintainer, 2026-11-19): `Enter` on an `↑` row whose parent lives in another workspace
+/// moves the list's cursor to that workspace's row, keeps the requirements sub-tab and lands on
+/// the parent there; nothing is opened. `backspace` returns to the `↑` row (a history place).
+/// `agy` is moved to Graphics, so its `R-DRV-1` comes from Platform's `W-PLT-1`.
+#[tokio::test]
+async fn enter_on_an_outside_parent_lands_on_it_in_its_workspace() {
+    let mut data = fixtures::demo_data();
+    for row in &mut data.workspace_projects {
+        if row.project_id == ids::PROJECT_AGY {
+            row.workspace_id = ids::WORKSPACE_GRAPHICS;
+        }
+    }
+    let mut harness = Harness::over(MemStore::from_demo(data))
+        .size(120, 40)
+        .with_agent_runtime(AgentRuntime::new(DriverFactory::new()));
+    register_all(harness.app());
+    harness.drive_to_end().await;
+    harness.key("1");
+    harness.drive_to_end().await;
+    let open = harness.app().top_bar.workspace.clone();
+    // Graphics, its overview, Vulkan Tutorials, then agy.
+    harness.key("g");
+    for _ in 0..3 {
+        harness.key("j");
+    }
+    harness.key("l");
+    harness.drive_to_end().await;
+    let _ = harness.render();
+    harness.key("tab");
+    harness.key("j");
+    harness.drive_to_end().await;
+    let before = harness.render();
+    assert!(list_cursor(&before).contains("agy"), "{before}");
+    assert!(
+        tree_cursor(&before).contains("\u{2191} from W-PLT-1"),
+        "on the outside parent: {before}"
+    );
+
+    harness.key("enter");
+    harness.drive_to_end().await;
+    let frame = harness.render();
+    assert!(list_cursor(&frame).contains("Platform"), "{frame}");
+    assert!(tree_cursor(&frame).contains("W-PLT-1  "), "{frame}");
+    assert!(detail_of(&frame, "W-PLT-1"), "{frame}");
+    assert!(!frame.contains("lives in workspace"), "no notice: {frame}");
+    assert_eq!(harness.app().top_bar.workspace, open, "nothing is opened");
+    assert_eq!(harness.app().tabs.active_id(), Some(WorkspacesTab::ID));
+
+    harness.key("backspace");
+    harness.drive_to_end().await;
+    let frame = harness.render();
+    assert!(list_cursor(&frame).contains("agy"), "{frame}");
+    assert!(
+        tree_cursor(&frame).contains("\u{2191} from W-PLT-1"),
+        "back on the outside parent: {frame}"
+    );
+}
+
 /// D9: `Enter` on a `↳` row opens the citing item in the Backlog; `backspace` comes back to the
 /// row.
 #[tokio::test]
@@ -292,6 +350,34 @@ async fn a_revealed_requirement_puts_the_cursor_on_it() {
         "its detail: {frame}"
     );
     assert_eq!(harness.app().status, None);
+}
+
+/// R1 F1: the held snapshot is Platform's, read on the requirements sub-tab; back on the overview
+/// the cursor moves to Graphics, and a reveal of `R-DRV-1` (held) lands on it in Platform's `agy`
+/// rather than reading Graphics and missing it.
+#[tokio::test]
+async fn a_reveal_after_moving_on_the_overview_lands_on_the_held_requirement() {
+    let mut harness = on_platform(MemStore::demo(), 120, 40).await;
+    harness.key("l");
+    harness.drive_to_end().await;
+    harness.key("h");
+    harness.drive_to_end().await;
+    // Platform, Vulkan Tutorials, Graphics' overview, then Graphics.
+    for _ in 0..3 {
+        harness.key("k");
+    }
+    harness.drive_to_end().await;
+    assert!(list_cursor(&harness.render()).contains("Graphics"));
+
+    reveal(&mut harness, ids::REQ_DRV_1, "R-DRV-1").await;
+    let frame = harness.render();
+    assert!(
+        !frame.contains(&not_in_these_requirements("R-DRV-1")),
+        "no miss: {frame}"
+    );
+    assert!(list_cursor(&frame).contains("agy"), "{frame}");
+    assert!(tree_cursor(&frame).contains("R-DRV-1  "), "{frame}");
+    assert!(detail_of(&frame, "R-DRV-1"), "{frame}");
 }
 
 /// D13: a requirement no entry of the open workspace holds is said on the sub-tab.

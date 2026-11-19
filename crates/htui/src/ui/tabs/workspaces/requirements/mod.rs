@@ -17,9 +17,9 @@
 //!
 //! `Enter` ([`Act::RequirementsOpen`], D9) goes where a link row points: a `↳` row reveals its
 //! item in the Backlog, a `⇢` or `↑` row the other requirement, which the shell records as a
-//! history place; an `↑` parent of another workspace says which one owns it instead (D13). On an
-//! area or a requirement with children it folds; elsewhere it declines and the stack's fold
-//! follows.
+//! history place; an `↑` parent of another workspace is landed on in that workspace's entry, the
+//! list's cursor moved there and nothing opened (R1 F6). On an area or a requirement with children
+//! it folds; elsewhere it declines and the stack's fold follows.
 
 pub(crate) mod detail;
 pub(crate) mod forms;
@@ -189,16 +189,6 @@ fn requirement_changed_elsewhere(head: i32, save: Option<&str>) -> String {
 #[must_use]
 pub fn not_in_these_requirements(key: &str) -> String {
     format!("{key} is not in this workspace's requirements")
-}
-
-/// D13 (maintainer, 2026-11-19): `Enter` on an `↑` parent of another workspace names its owner;
-/// `open` is `workspaces.open`'s key, the clause gone with none bound.
-#[must_use]
-pub fn lives_in_workspace(key: &str, workspace: &str, open: Option<&str>) -> String {
-    match open {
-        Some(open) => format!("{key} lives in workspace {workspace} \u{b7} {open} opens it"),
-        None => format!("{key} lives in workspace {workspace}"),
-    }
 }
 
 /// What the keys are doing.
@@ -448,8 +438,8 @@ impl RequirementsView {
         Handled::Consumed
     }
 
-    /// D9: `Enter` on a link row goes where it points; on an area or a requirement with children
-    /// it folds; else it declines.
+    /// D9: `Enter` on a link row goes where it points (a reveal, which the shell records as a
+    /// history place); on an area or a requirement with children it folds; else it declines.
     fn open(&mut self, ctx: &Ctx<'_>) -> Handled {
         let Some(snapshot) = &self.snapshot else {
             return Handled::Pass;
@@ -474,24 +464,7 @@ impl RequirementsView {
                     key: row.item.key.clone(),
                 }),
             Some(Row::Split { child, .. }) => reveal(child),
-            Some(Row::From { parent, .. })
-                if snapshot.outside.iter().any(|row| row.id == parent) =>
-            {
-                let key = snapshot
-                    .requirement(parent)
-                    .map_or_else(String::new, |row| row.key.clone());
-                let text = match snapshot.outside_owners.get(&parent) {
-                    Some((_, name)) => {
-                        let open = ctx
-                            .keys()
-                            .label(views::WORKSPACES_REQUIREMENTS, Act::WorkspacesOpen);
-                        lives_in_workspace(&key, name, open.as_deref())
-                    }
-                    None => not_in_these_requirements(&key),
-                };
-                self.notice = Some(Notice::Info(text));
-                return Handled::Consumed;
-            }
+            // R1 F6: an outside parent too; the tab lands on it in its owner's workspace.
             Some(Row::From { parent, .. }) => reveal(parent),
             Some(Row::Area(_) | Row::Requirement(_)) | None => return self.fold(),
         };
@@ -968,13 +941,6 @@ impl RequirementsView {
         self.detail_error = None;
     }
 
-    /// Whether the held read holds requirement `id` in an entry (not as an `outside` parent).
-    fn holds(&self, id: RequirementId) -> bool {
-        self.snapshot
-            .as_ref()
-            .is_some_and(|snapshot| snapshot.owner_of(id).is_some())
-    }
-
     /// Makes `row` visible: unfolds its area and its requirement's ancestors, and drops a filter
     /// that would hide it.
     fn unhide(&mut self, row: Row) {
@@ -1255,13 +1221,27 @@ impl RequirementsView {
             return Revealed::Landed(owner);
         }
         self.pending_reveal = Some((id, key.to_owned()));
-        self.read(ctx);
+        // R1 F9: with no snapshot and no refusal, `show`'s read of this workspace is still out.
+        if self.snapshot.is_some() || self.unavailable.is_some() {
+            self.read(ctx);
+        }
         Revealed::Asked
     }
 
-    /// Whether the held read holds `id` in an entry.
-    pub(crate) fn holds_requirement(&self, id: RequirementId) -> bool {
-        self.holds(id)
+    /// R1 F1: the entry of the held read that holds `id` (never an `outside` parent).
+    pub(crate) fn held_owner(&self, id: RequirementId) -> Option<Owner> {
+        self.snapshot
+            .as_ref()
+            .and_then(|snapshot| tree::owner_of(snapshot, id))
+    }
+
+    /// R1 F6: the workspace owning `id` when the held read has it as an `outside` parent.
+    pub(crate) fn outside_workspace(&self, id: RequirementId) -> Option<WorkspaceId> {
+        self.snapshot
+            .as_ref()
+            .filter(|snapshot| snapshot.owner_of(id).is_none())
+            .and_then(|snapshot| snapshot.outside_owners.get(&id))
+            .map(|(workspace, _)| *workspace)
     }
 
     /// Whether a form is open, with the notice saying why a reveal did not move.
@@ -1577,10 +1557,7 @@ impl RequirementsView {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use super::{
-        HINT_WRITES, Mode, Notice, Owner, RequirementsView, Revealed, Row, SAVING,
-        lives_in_workspace,
-    };
+    use super::{HINT_WRITES, Mode, Notice, Owner, RequirementsView, Revealed, Row, SAVING};
     use crate::app::{Action, Ctx, Emit, Handled, RevealTarget, TopBarState};
     use crate::keys::{Keys, views};
     use crate::requirements::{
@@ -2561,10 +2538,11 @@ pub(crate) mod tests {
         assert!(bench.emit.take().is_empty(), "a fold sends nothing");
     }
 
-    /// D13 (maintainer, 2026-11-19): `Enter` on an `↑` parent of another workspace neither jumps
-    /// nor opens it: it names the key and the workspace that owns it.
+    /// R1 F6 (maintainer, 2026-11-19): `Enter` on an `↑` parent of another workspace emits its
+    /// reveal, as on any `↑` row, with no notice: the tab lands on it in its owner's workspace
+    /// (`workspaces_requirements::enter_on_an_outside_parent_lands_on_it_in_its_workspace`).
     #[tokio::test]
-    async fn enter_on_an_outside_parent_names_its_workspace() {
+    async fn enter_on_an_outside_parent_emits_its_reveal() {
         let (mut snapshot, bench) = bench().await;
         // W-PLT-1 as another workspace's: no entry holds it, `outside` does.
         let scope_row = snapshot.workspace.take().expect("Platform's scope row");
@@ -2585,20 +2563,22 @@ pub(crate) mod tests {
             child: ids::REQ_DRV_1,
             parent: ids::REQ_PLT_1,
         });
+        assert_eq!(view.held_owner(ids::REQ_PLT_1), None);
+        assert_eq!(
+            view.outside_workspace(ids::REQ_PLT_1),
+            Some(ids::WORKSPACE_GRAPHICS)
+        );
         assert_eq!(bench.key(&mut view, KeyCode::Enter), Handled::Consumed);
-        assert!(bench.emit.take().is_empty(), "no jump");
-        assert_eq!(
-            view.notice,
-            Some(Notice::Info(lives_in_workspace(
-                "W-PLT-1",
-                "Graphics",
-                Some("o")
-            )))
+        let actions = bench.emit.take();
+        assert!(
+            matches!(
+                actions.as_slice(),
+                [Action::Reveal(RevealTarget::Requirement { id, key })]
+                    if *id == ids::REQ_PLT_1 && key == "W-PLT-1"
+            ),
+            "{actions:?}"
         );
-        assert_eq!(
-            lives_in_workspace("W-PLT-1", "Graphics", Some("o")),
-            "W-PLT-1 lives in workspace Graphics \u{b7} o opens it"
-        );
+        assert_eq!(view.notice, None);
     }
 
     /// D10: the row cursor restores onto a view moved since, its requirement's detail read; a
@@ -2672,6 +2652,32 @@ pub(crate) mod tests {
             Revealed::Refused
         );
         assert!(matches!(view.mode, Mode::Requirement(_)), "the form stays");
+    }
+
+    /// R1 F9: a reveal into a workspace whose read is still out (no snapshot, no refusal) waits
+    /// for that read and sends no second one; after a refused read it reads again.
+    #[tokio::test]
+    async fn a_reveal_into_an_unread_workspace_reads_once() {
+        let (snapshot, bench) = bench().await;
+        let mut view = bench.view(snapshot);
+        view.snapshot = None;
+        assert_eq!(
+            view.reveal(ids::REQ_DRV_1, "R-DRV-1", &bench.ctx()),
+            Revealed::Asked
+        );
+        assert!(bench.emit.take().is_empty(), "the read out decides it");
+        view.unavailable = Some("gone".to_owned());
+        assert_eq!(
+            view.reveal(ids::REQ_DRV_1, "R-DRV-1", &bench.ctx()),
+            Revealed::Asked
+        );
+        assert!(
+            matches!(
+                requests(&bench.emit.take()).as_slice(),
+                [StoreRequest::Requirements(_)]
+            ),
+            "a refused read is read again"
+        );
     }
 
     /// The filter's hint names a rebound submit key.
