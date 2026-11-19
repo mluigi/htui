@@ -186,9 +186,8 @@ pub use hierarchy::{
 };
 pub use ids::{
     AgentId, ArtifactLinkId, BatchId, BoxId, CommandId, CommandRunId, ComponentId, ComponentKindId,
-    DocumentId,
-    DraftId, EdgeId, EnvPresetId, ItemId, ItemKindId, McpServerId, MemoryEntryId, NoteId,
-    PermissionId, PersonaId, PhaseId, ProjectId, PromptTemplateId, RelaySessionId, RepoId,
+    DocumentId, DraftId, EdgeId, EnvPresetId, ItemId, ItemKindId, McpServerId, MemoryEntryId,
+    NoteId, PermissionId, PersonaId, PhaseId, ProjectId, PromptTemplateId, RelaySessionId, RepoId,
     RequirementAreaId, RequirementId, RunCommandId, RunId, RunPlanId, SkillBindingId, SkillId,
     StepGraphId, StepId, TargetId, UserId, WorkspaceId,
 };
