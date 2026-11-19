@@ -5,6 +5,7 @@
 //! write impls on top of what this module builds.
 
 mod activity;
+mod component;
 mod component_kind;
 #[cfg(feature = "demo")]
 mod demo;

@@ -2722,6 +2722,64 @@ impl htui_core::store::ComponentKindStore for Writer {
     }
 }
 
+/// MOD-117 M2 plan D5: the workspace components store, each method forwarded to its arm by path,
+/// as the component catalogue's are.
+impl htui_core::store::ComponentStore for Writer {
+    async fn workspace_components(
+        &self,
+        workspace: WorkspaceId,
+    ) -> Result<htui_core::model::WorkspaceComponents> {
+        use htui_core::store::ComponentStore as S;
+        match self {
+            Self::Memory(store) => S::workspace_components(store, workspace).await,
+            Self::Online(pg) => S::workspace_components(pg, workspace).await,
+        }
+    }
+
+    async fn component_host_ports(&self) -> Result<Vec<(u16, String)>> {
+        use htui_core::store::ComponentStore as S;
+        match self {
+            Self::Memory(store) => S::component_host_ports(store).await,
+            Self::Online(pg) => S::component_host_ports(pg).await,
+        }
+    }
+
+    async fn add_component(
+        &self,
+        new: htui_core::model::NewComponent,
+    ) -> Result<htui_core::model::Component> {
+        use htui_core::store::ComponentStore as S;
+        match self {
+            Self::Memory(store) => S::add_component(store, new).await,
+            Self::Online(pg) => S::add_component(pg, new).await,
+        }
+    }
+
+    async fn remove_component(
+        &self,
+        id: htui_core::model::ComponentId,
+    ) -> Result<htui_core::model::WorkspaceComponents> {
+        use htui_core::store::ComponentStore as S;
+        match self {
+            Self::Memory(store) => S::remove_component(store, id).await,
+            Self::Online(pg) => S::remove_component(pg, id).await,
+        }
+    }
+
+    async fn set_component_use(
+        &self,
+        component: htui_core::model::ComponentId,
+        project: ProjectId,
+        use_: htui_core::model::ProjectUse,
+    ) -> Result<htui_core::model::WorkspaceComponents> {
+        use htui_core::store::ComponentStore as S;
+        match self {
+            Self::Memory(store) => S::set_component_use(store, component, project, use_).await,
+            Self::Online(pg) => S::set_component_use(pg, component, project, use_).await,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

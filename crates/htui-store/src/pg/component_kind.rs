@@ -20,15 +20,20 @@ use htui_core::model::{
 };
 use htui_core::store::{
     CasOutcome, ComponentKindStore, Result, StoreError, component_catalogue_not_seeded,
-    component_kind_from_newer_htui, component_kind_is_bundled, component_kind_slug_taken,
+    component_kind_from_newer_htui, component_kind_in_use, component_kind_is_bundled,
+    component_kind_slug_taken,
 };
 use sqlx::types::Json;
 
 use super::PgStore;
+use super::component::component_kind_users_on;
 use crate::error::map_sqlx;
 
 /// The slug's unique constraint in `0054_component_catalogue.sql`.
 const SLUG_UNIQUE: &str = "uq_component_kind_slug";
+
+/// The SQLSTATE Postgres 18 answers for `component.kind_id`'s `ON DELETE RESTRICT`.
+const RESTRICT: &str = "23001";
 
 /// A `component_kind` row as selected.
 struct KindRow {
@@ -137,7 +142,7 @@ async fn kinds_on(conn: &mut sqlx::PgConnection) -> Result<Vec<ComponentKind>> {
 }
 
 /// The kind `id`, or `None`.
-async fn kind_on(
+pub(super) async fn kind_on(
     conn: &mut sqlx::PgConnection,
     id: ComponentKindId,
 ) -> Result<Option<ComponentKind>> {
@@ -400,28 +405,44 @@ impl ComponentKindStore for PgStore {
         }
     }
 
+    /// Plan D11's order, then MOD-117 M2 plan D6's: `NotFound`, a bundled kind, a kind
+    /// components were made from (by workspace slug, then name), then the delete. An add that
+    /// lands between the read and the delete trips `ON DELETE RESTRICT` (`23001` on Postgres 18):
+    /// the users are read again and refused alike.
     async fn delete_component_kind(&self, id: ComponentKindId) -> Result<()> {
         let mut conn = self.pool.acquire().await.map_err(map_sqlx)?;
-        // Twice at most: a person's row with this id that appears between the delete and the
-        // read is deleted on the second pass.
+        let row = kind_on(&mut conn, id).await?.ok_or_else(|| not_found(id))?;
+        if row.origin == KindOrigin::Bundled {
+            return Err(StoreError::Constraint(component_kind_is_bundled(&row.slug)));
+        }
+        let mut restricted = None;
+        // Twice at most: a component added between the users' read and the delete is named on
+        // the second pass.
         for _ in 0..2 {
-            let deleted = sqlx::query!(
+            let users = component_kind_users_on(&mut conn, id).await?;
+            if !users.is_empty() {
+                return Err(StoreError::Constraint(component_kind_in_use(
+                    &row.slug, &users,
+                )));
+            }
+            match sqlx::query!(
                 "DELETE FROM component_kind WHERE id = $1 AND origin = 'user'",
                 id.as_uuid(),
             )
             .execute(&mut *conn)
             .await
-            .map_err(map_sqlx)?
-            .rows_affected();
-            if deleted > 0 {
-                return Ok(());
-            }
-            let row = kind_on(&mut conn, id).await?.ok_or_else(|| not_found(id))?;
-            if row.origin == KindOrigin::Bundled {
-                return Err(StoreError::Constraint(component_kind_is_bundled(&row.slug)));
+            {
+                Ok(done) if done.rows_affected() > 0 => return Ok(()),
+                Ok(_) => return Err(not_found(id)),
+                Err(sqlx::Error::Database(db)) if db.code().as_deref() == Some(RESTRICT) => {
+                    restricted = Some(sqlx::Error::Database(db));
+                }
+                Err(err) => return Err(map_sqlx(err)),
             }
         }
-        Err(not_found(id))
+        Err(map_sqlx(restricted.expect(
+            "each pass returns or records a restrict violation",
+        )))
     }
 
     async fn set_component_catalogue_url(
