@@ -18,9 +18,10 @@ use htui_agent::driver::{AgentDriver, AgentSession, DriverCaps, DriverFuture, Se
 use htui_agent::target_channel::{StandInChannel, TargetChannel};
 use htui_core::fixtures::ids;
 use htui_core::model::{
-    COLLECT_KEY, COLLECT_POSITION, Gate, GraphBody, IntegrateMode, Isolation, ItemId, ItemPatch,
-    NewRepo, NewStepGraph, PhaseId, RepoBoxPath, RepoId, RunId, RunStatus, RunStep,
-    SnapshotCandidate, Split, StepGraphId, StepGraphPhase, StepRole, StepStatus,
+    COLLECT_KEY, COLLECT_POSITION, EdgeId, EdgeKind, Gate, GraphBody, IntegrateMode, Isolation,
+    Item, ItemId, ItemLink, ItemPatch, LinkKind, NewRepo, NewStepGraph, PhaseId, RepoBoxPath,
+    RepoId, RunId, RunStatus, RunStep, SnapshotCandidate, Split, Status, StepGraph, StepGraphEdge,
+    StepGraphId, StepGraphPhase, StepRole, StepStatus, SubgraphSource,
 };
 use htui_core::scrub::MinimalScrubber;
 use htui_core::store::{CasOutcome, MemStore, ReadStore as _, WriteStore as _};
@@ -844,4 +845,184 @@ async fn set_judge(store: &MemStore) {
         .unwrap_or_else(|| serde_json::json!({}));
     settings["judge_agent_id"] = serde_json::json!(ids::AGENT_AGY);
     store.set_project_settings(ids::PROJECT_HTUI, settings);
+}
+
+/// `FEAT-3` as an umbrella over one open child `FEAT-77`: `plan`, then `kids` (a subgraph node
+/// running each child on the `per-child` graph's one `build` phase), then `review`. Answers the
+/// demo harness over that store and the child's id.
+fn umbrella() -> (FakeOrchestrator, ItemId) {
+    let mut orch = FakeOrchestrator::demo();
+    let mut data = htui_core::fixtures::demo_data();
+    let feature = data
+        .graphs
+        .iter()
+        .find(|graph| graph.id == ids::GRAPH_HTUI_FEAT)
+        .expect("the fixture holds the feature graph")
+        .clone();
+    let (child_graph, umbrella_graph) = (StepGraphId::new(), StepGraphId::new());
+    for (id, name) in [(child_graph, "per-child"), (umbrella_graph, "umbrella")] {
+        data.graphs.push(StepGraph {
+            id,
+            name: name.to_owned(),
+            ..feature.clone()
+        });
+    }
+    let like = |from: &str, graph: StepGraphId, position: i32, name: &str| {
+        let template = data
+            .phases
+            .iter()
+            .find(|phase| phase.graph_id == ids::GRAPH_HTUI_FEAT && phase.name == from)
+            .expect("the feature graph has the phase")
+            .clone();
+        StepGraphPhase {
+            id: PhaseId::new(),
+            graph_id: graph,
+            position,
+            name: name.to_owned(),
+            gate: Gate::Never,
+            input_kinds: Vec::new(),
+            retry_limit: 0,
+            fan_out: 1,
+            split: Split::None,
+            palette: false,
+            isolation: Some(Isolation::Worktree),
+            subgraph_graph_id: None,
+            subgraph_source: None,
+            ..template
+        }
+    };
+    let build = like("implement", child_graph, 0, "build");
+    let plan = like("plan", umbrella_graph, 0, "plan");
+    let kids = StepGraphPhase {
+        output_kind: "kids".to_owned(),
+        subgraph_graph_id: Some(child_graph),
+        subgraph_source: Some(SubgraphSource::Children),
+        ..like("review", umbrella_graph, 1, "kids")
+    };
+    let review = like("review", umbrella_graph, 2, "review");
+    let edge = |from: PhaseId, to: PhaseId| StepGraphEdge {
+        id: EdgeId::new(),
+        graph_id: umbrella_graph,
+        from,
+        to,
+        kind: EdgeKind::Next,
+        predicate: None,
+        loop_limit: None,
+    };
+    data.edges
+        .extend([edge(plan.id, kids.id), edge(kids.id, review.id)]);
+    data.phases.extend([build, plan, kids, review]);
+
+    let feat_3 = data
+        .items
+        .iter_mut()
+        .find(|item| item.id == ids::HTUI_FEAT_3)
+        .expect("the fixture holds FEAT-3");
+    feat_3.step_graph_id = Some(umbrella_graph);
+    let child = Item {
+        id: ItemId::new(),
+        key: "FEAT-77".to_owned(),
+        key_prefix: "FEAT".to_owned(),
+        key_number: 77,
+        title: "FEAT-77".to_owned(),
+        status: Status::Open,
+        touched_paths: Vec::new(),
+        step_graph_id: None,
+        closed_at: None,
+        resolution: None,
+        ..feat_3.clone()
+    };
+    let at = htui_orch::engine::truncated(chrono::Utc::now());
+    data.links.push(ItemLink {
+        from_item_id: child.id,
+        to_item_id: ids::HTUI_FEAT_3,
+        kind: LinkKind::Parent,
+        proposed_by_step_id: None,
+        created_at: at,
+        updated_at: at,
+        deleted_at: None,
+    });
+    let kid = child.id;
+    data.items.push(child);
+    orch.store = MemStore::from_demo(data).with_clock(Arc::new(orch.clock.clone()));
+    (orch, kid)
+}
+
+/// A subgraph node of a driven run: its child run is driven on the same target, prepares and
+/// works in a clone of its own, and parks at its own collect; the parent's node waits until the
+/// child is collected, then the parent walks on to its own collect.
+#[tokio::test]
+async fn target_steps_a_subgraph_childs_run_is_driven_on_the_same_target() {
+    let Some(git) = skip_without_git!() else {
+        return;
+    };
+    let (orch, kid) = umbrella();
+    let fix = Fixture::over(&git, orch, ids::HTUI_FEAT_3, |_| {}).await;
+    let (parent, rest) = fix.start_item(ids::HTUI_FEAT_3).await;
+    assert_eq!(rest, RunStatus::Waiting, "the parent waits on its child");
+    let parent_row = fix.orch.run(parent).await;
+
+    let children = fix
+        .orch
+        .store
+        .child_runs(parent)
+        .await
+        .expect("MemStore never fails a read");
+    let [child] = children.as_slice() else {
+        panic!("one child run: {children:?}");
+    };
+    assert_eq!(child.item_id, Some(kid));
+    assert!(child.is_driven(), "{child:?}");
+    assert_eq!(
+        (child.target_id, child.executing_box_id, child.target_box_id),
+        (
+            parent_row.target_id,
+            parent_row.executing_box_id,
+            parent_row.target_box_id
+        ),
+        "the child runs on the parent's target, driven from the same box"
+    );
+
+    assert_eq!(fix.claim(child.id).await, RunStatus::AwaitingApproval);
+    assert_eq!(
+        fix.stage(child.id, COLLECT_KEY).await,
+        Some((COLLECT_POSITION, StepStatus::AwaitingApproval)),
+        "the child parks at its own collect"
+    );
+    let clone = fix.clone_dir(child.id);
+    assert_ne!(clone, fix.clone_dir(parent), "a clone of its own");
+    let subjects = fix.subjects(child.id, &run_branch(child.id)).await;
+    assert!(
+        subjects.contains(&"build-1-0".to_owned()),
+        "the child's step committed in its clone: {subjects:?}"
+    );
+    fix.untouched_here(child.id).await;
+
+    // Not collected yet: the parent's node still waits.
+    let woken =
+        with_engine!(&fix, |engine| engine.wake_waiting(parent).await).expect("the wake walks");
+    assert!(
+        woken
+            .as_ref()
+            .is_none_or(|rest| rest.run == RunStatus::Waiting),
+        "{woken:?}"
+    );
+    assert_eq!(fix.orch.run(parent).await.status, RunStatus::Waiting);
+
+    let report = fix.collect(child.id).await;
+    assert_eq!(report.rest.run, RunStatus::Done, "{report:?}");
+    let woken =
+        with_engine!(&fix, |engine| engine.wake_waiting(parent).await).expect("the wake walks");
+    assert_eq!(
+        woken.map(|rest| rest.run),
+        Some(RunStatus::AwaitingApproval),
+        "the parent walks on to its own collect"
+    );
+    assert_eq!(
+        fix.stage(parent, COLLECT_KEY).await,
+        Some((COLLECT_POSITION, StepStatus::AwaitingApproval))
+    );
+    for path in fix.tree_paths(parent).await {
+        assert!(path.starts_with(&fix.home), "{}", path.display());
+    }
 }
