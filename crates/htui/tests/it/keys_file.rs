@@ -186,7 +186,7 @@ mod binary {
             [Act::ConfirmYes]
         );
         assert_eq!(
-            first(views::REQUIREMENTS_BROWSE, "m"),
+            first(views::WORKSPACES_REQUIREMENTS, "m"),
             Some(Act::RequirementsAmend)
         );
         assert_eq!(

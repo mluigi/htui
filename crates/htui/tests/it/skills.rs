@@ -1126,8 +1126,8 @@ async fn tab_and_digits_still_switch_tabs_with_a_draft_open() {
     harness.key("ctrl-pgdn");
     assert_eq!(
         harness.app().tabs.active_id().map(|id| id.0),
-        Some("requirements"),
-        "`Ctrl+PgDn` passes to the shell, and Requirements follows Skills"
+        Some("settings"),
+        "`Ctrl+PgDn` passes to the shell, and Settings follows Skills (MOD-118 M1 D14)"
     );
     harness.key("3");
     harness.settle().await;
@@ -1143,8 +1143,8 @@ async fn the_strip_text_is_unchanged() {
     let frame = harness.render();
     assert!(
         frame.contains(
-            " \u{b9}Workspaces  \u{b2}Backlog  \u{b3}Skills  \u{2074}Requirements  \u{2075}Settings  \
-             \u{2076}Chat"
+            " \u{b9}Workspaces  \u{b2}Backlog  \u{b3}Skills  \u{2074}Settings  \u{2075}Chat  \
+             \u{2076}Logs"
         ),
         "{frame}"
     );

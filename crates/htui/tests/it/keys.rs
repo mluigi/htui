@@ -567,17 +567,17 @@ async fn a_capturing_skills_view_keeps_tab_and_offers_no_switch() {
     harness.key("l");
     let frame = harness.render();
     assert!(frame.contains("lYou are running"), "`l` is typed: {frame}");
-    let skills_then_requirements = |harness: &mut Harness| {
+    let skills_then_settings = |harness: &mut Harness| {
         harness.key("ctrl-pgdn");
         assert_eq!(
             harness.app().tabs.active_id().map(|id| id.0),
-            Some("requirements"),
+            Some("settings"),
             "`Ctrl+PgDn` passes to the shell"
         );
         harness.key("3");
         assert_eq!(harness.app().tabs.active_id(), Some(SkillsTab::ID));
     };
-    skills_then_requirements(&mut harness);
+    skills_then_settings(&mut harness);
     harness.drive_to_end().await;
     let frame = harness.render();
     assert!(
@@ -593,7 +593,7 @@ async fn a_capturing_skills_view_keeps_tab_and_offers_no_switch() {
         frame.contains("ask     l"),
         "`l` is typed into the request: {frame}"
     );
-    skills_then_requirements(&mut harness);
+    skills_then_settings(&mut harness);
     harness.drive_to_end().await;
     let frame = harness.render();
     assert!(frame.contains("ask     l"), "the help survived: {frame}");
@@ -797,7 +797,15 @@ async fn open_text_area_editor(editor: TextAreaEditor, keys: Option<&str>) -> Ha
             }
             harness.key("o");
             harness.settle().await;
-            harness.key("4");
+            // MOD-118 M1 T5: the requirements sub-tab (`l`), `htui` two rows down, its tree
+            // focused; `n` on its first area row mints top-level.
+            harness.key("l");
+            for _ in 0..2 {
+                harness.key("j");
+            }
+            harness.settle().await;
+            let _ = harness.render();
+            harness.key("tab");
             harness.settle().await;
             harness.key("n");
         }

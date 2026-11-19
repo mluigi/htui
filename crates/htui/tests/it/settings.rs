@@ -1002,7 +1002,9 @@ async fn a_bracketed_paste_with_nothing_capturing_input_does_nothing() {
             Box::new(AgentsSection::new()),
             Box::new(CapturingProbe::default()),
         ])))
-        .with_tab(Box::new(htui::ui::tabs::RequirementsTab::new()));
+        // MOD-118 M1 T5: the Backlog in the Requirements tab's place, a second tab for the
+        // pasted `2` and a `/` filter of its own.
+        .with_tab(Box::new(htui::ui::tabs::BacklogTab::new()));
     harness.settle().await;
     let before = harness.render();
 

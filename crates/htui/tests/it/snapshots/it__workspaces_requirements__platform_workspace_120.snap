@@ -2,7 +2,7 @@
 source: crates/htui/tests/it/workspaces_requirements.rs
 expression: frame
 ---
-Platform   ¹Workspaces  ²Backlog  ³Skills  ⁴Requirements  ⁵Settings  ⁶Chat  ⁷Logs       4 waiting ·  F9  about   ?  keys
+Platform   ¹Workspaces  ²Backlog  ³Skills  ⁴Settings  ⁵Chat  ⁶Logs             4 waiting · memory ·  F9  about   ?  keys
 ╭─ Workspaces ─────────────────────────────────────────────╮╭─ Platform ─────────────────────── overview  requirements ╮
 │ ▾ Graphics  ○ stopped · 1 held                           ││● covered · ◐ in progress · ○ open                        │
 │     overview                                             ││ ▾ PLT Platform (2)                                       │

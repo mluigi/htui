@@ -1002,8 +1002,8 @@ async fn tab_and_digits_while_editing() {
     harness.key("ctrl-pgdn");
     assert_eq!(
         harness.app().tabs.active_id().map(|id| id.0),
-        Some("requirements"),
-        "`Ctrl+PgDn` passes to the shell, and Requirements follows Skills"
+        Some("settings"),
+        "`Ctrl+PgDn` passes to the shell, and Settings follows Skills (MOD-118 M1 D14)"
     );
     harness.key("3");
     harness.settle().await;
@@ -1254,14 +1254,14 @@ async fn a_rebound_save_saves_a_templates_draft() {
 #[tokio::test]
 async fn tab_leaves_the_name_prompt_and_the_agent_help_with_the_draft() {
     let (mut harness, _) = open_with_agent(Script::default()).await;
-    let requirements = |harness: &mut Harness| harness.app().tabs.active_id().map(|id| id.0);
+    let settings = |harness: &mut Harness| harness.app().tabs.active_id().map(|id| id.0);
 
     harness.key("n");
     type_text(&mut harness, "tri");
     harness.key("ctrl-pgdn");
     assert_eq!(
-        requirements(&mut harness),
-        Some("requirements"),
+        settings(&mut harness),
+        Some("settings"),
         "the prompt passes `Ctrl+PgDn`"
     );
     harness.key("3");
@@ -1282,8 +1282,8 @@ async fn tab_leaves_the_name_prompt_and_the_agent_help_with_the_draft() {
     type_text(&mut harness, "short");
     harness.key("ctrl-pgdn");
     assert_eq!(
-        requirements(&mut harness),
-        Some("requirements"),
+        settings(&mut harness),
+        Some("settings"),
         "the help passes `Ctrl+PgDn`"
     );
     harness.key("3");
@@ -1306,8 +1306,8 @@ async fn the_strip_text_is_unchanged() {
     let frame = harness.render();
     assert!(
         frame.contains(
-            " \u{b9}Workspaces  \u{b2}Backlog  \u{b3}Skills  \u{2074}Requirements  \u{2075}Settings  \
-             \u{2076}Chat"
+            " \u{b9}Workspaces  \u{b2}Backlog  \u{b3}Skills  \u{2074}Settings  \u{2075}Chat  \
+             \u{2076}Logs"
         ),
         "{frame}"
     );

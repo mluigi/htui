@@ -1,0 +1,44 @@
+---
+source: crates/htui/tests/it/workspaces_requirements.rs
+expression: frame
+---
+Platform   ¹Workspaces  ²Backlog  ³Skills  ⁴Settings  ⁵Chat  ⁶Logs             4 waiting · memory ·  F9  about   ?  keys
+╭─ Workspaces ─────────────────────────────────────────────╮╭─ htui ─────────────────────────── overview  requirements ╮
+│ ▾ Graphics  ○ stopped · 1 held                           ││● covered · ◐ in progress · ○ open                        │
+│     overview                                             ││ ▾ ENT Entity model (2)                                   │
+│     Vulkan Tutorials                                     ││   ◐ R-ENT-1  Every item has a stable key of the form PRE…│
+│ ▾ Platform  ● open · 1 running                           ││   ↳ ● ANA-1  Data model, box registry and sync topology  │
+│     overview                                             ││   ↳ ○ ANA-2  Orchestrator step graphs and gates · amends │
+│▌    htui                                                 ││▌  withdrawn R-ENT-2  An item may carry a free-for…  later│
+│     agy                                                  ││   ↳ ○ ANA-2  Orchestrator step graphs and ga… · withdraws│
+│                                                          ││ ▾ STO Storage (1)                                        │
+│                                                          ││   ● R-STO-1  Postgres is the source of truth; the cache …│
+│                                                          ││   ↳ ◐ FEAT-1  TUI scaffold                               │
+│                                                          ││   ↳ ✓ FIX-1  Terminal left raw after panic               │
+│                                                          ││                                                          │
+│                                                          ││                                                          │
+│                                                          ││                                                          │
+│                                                          ││                                                          │
+│                                                          ││                                                          │
+│                                                          ││                                                          │
+│                                                          ││                                                          │
+│                                                          ││                                                          │
+│                                                          ││                                                          │
+│                                                          ││                                                          │
+│                                                          ││                                                          │
+│                                                          ││─ R-ENT-2 ────────────────────────────────────────────────│
+│                                                          ││An item may carry a free-form priority.                   │
+│                                                          ││                                                          │
+│                                                          ││later · ✕ withdrawn · v2                                  │
+│                                                          ││                                                          │
+│                                                          ││Revisions                                                 │
+│                                                          ││v1   created                MM-DD hh:mm                   │
+│                                                          ││v2   withdrawn by ANA-2     MM-DD hh:mm                   │
+│                                                          ││                                                          │
+│                                                          ││                                                          │
+│                                                          ││                                                          │
+│                                                          ││                                                          │
+│                                                          ││                                                          │
+│                                                          ││                                                          │
+│                                                          ││ withdrew R-ENT-2                                         │
+╰──────────────────────────────────────────────────────────╯╰─a area · n new · e amend · W withdraw · Enter go to …────╯

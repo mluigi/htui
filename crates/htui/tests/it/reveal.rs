@@ -3,11 +3,10 @@
 //! requirement lands on the Workspaces tab's requirements sub-tab (MOD-118 M1 D13).
 //!
 //! The Harness enters the Graphics workspace at startup; TOOL-1 and every requirement are on
-//! Platform's `htui`, so each case moves there first (the `tests/requirements.rs` walk). The agent
-//! runtime is installed because a Backlog selection sends a `PromptPreview`, which `settle` would
-//! answer `Failed` onto the status line. A selection is read from the detail pane's title,
-//! `┌ KEY ` on the Backlog and `╭─ KEY ` on the Requirements tab, which draws kit panes since
-//! MOD-115 M3. `R-STO-1`, not `R-ENT-1`, which the Requirements tab lands on by itself.
+//! Platform's `htui`, so each case moves there first. The agent runtime is installed because a
+//! Backlog selection sends a `PromptPreview`, which `settle` would answer `Failed` onto the
+//! status line. A selection is read from the detail pane's title, `┌ KEY ` on the Backlog and
+//! the detail's title rule `─ KEY ─` on the requirements sub-tab.
 #![cfg(feature = "testkit")]
 
 use htui::agent_worker::AgentRuntime;
@@ -16,7 +15,7 @@ use htui::testkit::Harness;
 use htui::ui::tabs::backlog::not_in_this_backlog;
 use htui::ui::tabs::registry::CLOSE_THE_FIELD_FIRST;
 use htui::ui::tabs::workspaces::not_in_these_requirements;
-use htui::ui::tabs::{BacklogTab, RequirementsTab, WorkspacesTab};
+use htui::ui::tabs::{BacklogTab, WorkspacesTab};
 use htui_agent::registry::DriverFactory;
 use htui_core::fixtures::ids;
 use htui_core::model::{ItemId, RequirementId};
@@ -138,9 +137,9 @@ fn type_text(harness: &mut Harness, text: &str) {
 #[tokio::test]
 async fn revealing_a_loaded_item_focuses_the_backlog_and_selects_it() {
     let mut harness = platform().await;
-    harness.key("4");
+    harness.key("1");
     harness.drive_to_end().await;
-    assert_eq!(harness.app().tabs.active_id(), Some(RequirementsTab::ID));
+    assert_eq!(harness.app().tabs.active_id(), Some(WorkspacesTab::ID));
 
     reveal(&mut harness, tool_1()).await;
     assert_eq!(harness.app().tabs.active_id(), Some(BacklogTab::ID));

@@ -651,10 +651,10 @@ async fn a_ten_row_frame_drops_the_about_panel() {
     }
 }
 
-/// The demo shell with `keys` installed (the defaults when `None`), moved to the Platform
-/// workspace and on the Requirements tab, as `tests/requirements.rs` opens it.
+/// The demo shell with `keys` installed (the defaults when `None`), on the Workspaces tab's
+/// requirements sub-tab with `htui`'s tree focused (MOD-118 M1 T5: the Requirements tab is gone).
 async fn requirements_shell(keys: Option<&str>) -> Harness {
-    use htui::ui::tabs::RequirementsTab;
+    use htui::ui::tabs::WorkspacesTab;
 
     let mut harness = Harness::over(MemStore::demo());
     if let Some(file) = keys {
@@ -662,18 +662,24 @@ async fn requirements_shell(keys: Option<&str>) -> Harness {
     }
     register_all(harness.app());
     harness.settle().await;
-    // MOD-116 M1: `w`, the cursor onto Platform's row (Graphics, overview, Vulkan Tutorials,
-    // Platform), `o`; Requirements is tab 4.
-    harness.key("w");
+    // MOD-116 M1: `1`, the cursor onto Platform's row (Graphics, overview, Vulkan Tutorials,
+    // Platform); MOD-118 M1: `l` the requirements sub-tab, two rows down to `htui`, `tab` into
+    // its tree.
+    harness.key("1");
     harness.settle().await;
+    assert_eq!(harness.app().tabs.active_id(), Some(WorkspacesTab::ID));
     for _ in 0..3 {
         harness.key("j");
     }
-    harness.key("o");
+    harness.key("l");
+    for _ in 0..2 {
+        harness.key("j");
+    }
     harness.settle().await;
-    harness.key("4");
+    // The shell steps the focus over the panes the tab claimed in the last frame.
+    let _ = harness.render();
+    harness.key("tab");
     harness.settle().await;
-    assert_eq!(harness.app().tabs.active_id(), Some(RequirementsTab::ID));
     harness
 }
 
@@ -694,7 +700,7 @@ fn captures(harness: &mut Harness) -> bool {
 }
 
 /// MOD-115 M2 D7 (blueprint §3), T6R finding 3: the shell's `[field]` translation, end to end on
-/// a real capturing screen (the Requirements filter). With `field.submit` and
+/// a real capturing screen (the requirements sub-tab's filter). With `field.submit` and
 /// `field.delete_back` rebound, the rebound chords edit and submit the filter exactly as the
 /// canonical `Backspace` and `Enter` do with the defaults; `Esc` still cancels with
 /// `field.cancel` moved to another chord (MD7), and so does that chord.

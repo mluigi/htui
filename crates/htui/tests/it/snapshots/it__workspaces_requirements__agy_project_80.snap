@@ -2,7 +2,7 @@
 source: crates/htui/tests/it/workspaces_requirements.rs
 expression: narrow.render()
 ---
-Platform   ¹Workspaces  ²Backlog  ³Skills  ⁴Requirements    4 waiting ·  ?  keys
+Platform   ¹Workspaces  ²Backlog  ³Skills  ⁴Settings        4 waiting ·  ?  keys
 ╭─ Workspaces ─────────────────────────╮╭─ agy ──────── overview  requirements ╮
 │ ▾ Graphics  ○ stopped · 1 held       ││● covered · ◐ in progress · ○ open    │
 │     overview                         ││ ▾ DRV Driver (3)                     │

@@ -1,13 +1,15 @@
-//! MOD-39 T3: the Requirements tab's writes land on **Postgres**.
+//! MOD-39 T3: the requirements writes land on **Postgres** (the Requirements tab's, now the
+//! Workspaces tab's requirements sub-tab's: MOD-118 M1 T5 moved the file).
 //!
-//! `tests/requirements.rs` proves the tab over a `MemStore`. What only this file can prove is that
-//! the requests the tab sends are ones `PgStore` answers the same way: a mint continues the area's
-//! counter, an amend at the head writes the next version, an amend at an older one answers
-//! `RequirementsStale` and writes nothing, the first gated write claims a project with no spec, and
-//! a user who does not own a spec is refused (MOD-39 PRD D1, plan P5, blueprint §4.6).
+//! `workspaces_requirements.rs` proves the sub-tab over a `MemStore`. What only this file can
+//! prove is that the requests the sub-tab sends are ones `PgStore` answers the same way: a mint
+//! continues the area's counter, an amend at the head writes the next version, an amend at an
+//! older one answers `RequirementsStale` and writes nothing, the first gated write claims a
+//! project with no spec, and a user who does not own a spec is refused (MOD-39 PRD D1, plan P5,
+//! blueprint §4.6).
 //!
 //! No harness: `store_worker::serve` over `Backend::Online { pg, cache }` is what the worker task
-//! runs, and the tab's key handling is `requirements.rs`' concern. The case prints
+//! runs, and the sub-tab's key handling is `workspaces_requirements.rs`' concern. The case prints
 //! `testkit::SKIP` and returns with `HTUI_TEST_DATABASE_URL` unset, and panics instead when `CI`
 //! is set, like every other Postgres-backed suite.
 #![cfg(feature = "testkit")]
@@ -69,7 +71,7 @@ impl Stack {
     }
 }
 
-/// The snapshot a tab write answered with, re-read after it applied (MOD-59 D1); panics on
+/// The snapshot a sub-tab write answered with, re-read after it applied (MOD-59 D1); panics on
 /// anything else.
 fn applied(reply: StoreReply) -> RequirementsSnapshot {
     match reply {

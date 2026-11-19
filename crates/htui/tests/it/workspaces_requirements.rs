@@ -7,19 +7,33 @@
 //! opens Platform from the Workspaces tab (`1`, three rows down, `o`), so the Backlog a `↳` row
 //! reveals into is Platform's, then switches the detail to the requirements sub-tab (`l`) and
 //! focuses it (`tab`): the tree takes `j`/`k` and `Enter` there.
+//!
+//! The writes the removed Requirements tab pinned on `htui` (MOD-39 T3: the gate's refusal
+//! words, a mint, an amend, a withdraw and a new area landing, a stale amend keeping its form) are
+//! pinned here on the sub-tab since MOD-118 M1 T5. A direct write goes into the same `MemStore`
+//! through a clone (`MemStore` shares its state across clones). `MemStore` stamps a write with the
+//! wall clock, so a frame that shows a revision written here goes through [`STAMP_FILTER`] before
+//! it is compared.
 #![cfg(feature = "testkit")]
 
-use chrono::Utc;
+use chrono::{TimeDelta, Utc};
 use htui::agent_worker::AgentRuntime;
 use htui::app::{Action, RevealTarget, register_all};
+use htui::requirements::not_the_maintainer;
 use htui::testkit::Harness;
 use htui::ui::tabs::workspaces::not_in_these_requirements;
 use htui::ui::tabs::{BacklogTab, WorkspacesTab};
 use htui_agent::registry::DriverFactory;
-use htui_core::fixtures::ids;
-use htui_core::model::{RequirementFilter, RequirementId, RequirementState};
-use htui_core::store::{MemStore, ReadStore as _};
+use htui_core::fixtures::{self, ids};
+use htui_core::model::{
+    AppUser, Priority, Requirement, RequirementFilter, RequirementId, RequirementPatch,
+    RequirementState, RequirementUpdate, UserId,
+};
+use htui_core::store::{MemStore, ReadStore as _, WriteStore as _};
 use htui_store::{Backend, CacheStore, PgStore};
+
+/// The detail's `%m-%d %H:%M` stamps: a revision written by a case carries today's.
+const STAMP_FILTER: (&str, &str) = (r"\d{2}-\d{2} \d{2}:\d{2}", "MM-DD hh:mm");
 
 /// The registered shell over `store`, `width` x `height`, with Platform open and the Workspaces
 /// tab's cursor on its group row, the overview sub-tab shown and the list focused.
@@ -297,7 +311,7 @@ async fn a_requirement_of_no_workspace_here_says_so() {
 /// uuids, microsecond stamps); `seed_mirror` writes neither. No citation: offline every
 /// requirement reads open.
 async fn seed_mirror_requirements(cache: &CacheStore) {
-    let demo = htui_core::fixtures::demo_data();
+    let demo = fixtures::demo_data();
     for area in &demo.requirement_areas {
         sqlx::query(
             "INSERT INTO requirement_area (id, project_id, code, title, description, position, \
@@ -356,7 +370,7 @@ async fn offline_the_coverage_is_marked_from_the_mirror() {
     )
     .await
     .expect("a fresh mirror");
-    htui_store::testkit::seed_mirror(&cache, &htui_core::fixtures::demo_data())
+    htui_store::testkit::seed_mirror(&cache, &fixtures::demo_data())
         .await
         .expect("the mirror is seeded");
     seed_mirror_requirements(&cache).await;
@@ -476,4 +490,257 @@ async fn the_filter_narrows_the_tree() {
     assert!(frame.contains("R-DRV-1 "), "its ancestor stays: {frame}");
     assert!(!frame.contains("R-DRV-1.2"), "{frame}");
     insta::assert_snapshot!("filter_80", frame);
+}
+
+// ---- MOD-118 M1 T5: the removed tab's write cases, on the sub-tab ----------------------------
+
+/// `htui`'s tree over `store`, 120 x 40.
+async fn htui_tree(store: MemStore) -> Harness {
+    requirements_of(store, 120, 40, 2).await
+}
+
+/// The demo with a second user created a day before the fixture's, so `MemStore::this_user` (the
+/// earliest row) is the stranger and `htui`'s spec owner is not.
+fn stranger_first() -> MemStore {
+    let mut data = fixtures::demo_data();
+    let at = fixtures::demo_at(0, 0) - TimeDelta::days(1);
+    data.users.push(AppUser {
+        id: UserId::new(),
+        name: "stranger".to_owned(),
+        email: None,
+        created_at: at,
+        updated_at: at,
+    });
+    MemStore::from_demo(data)
+}
+
+/// Every requirement of `htui`, every state.
+async fn htui_requirements(store: &MemStore) -> Vec<Requirement> {
+    store
+        .requirements(ids::PROJECT_HTUI, &RequirementFilter::default())
+        .await
+        .expect("the memory store never fails")
+}
+
+/// `htui`'s requirement `key` in `store`.
+async fn htui_requirement(store: &MemStore, key: &str) -> Requirement {
+    htui_requirements(store)
+        .await
+        .into_iter()
+        .find(|row| row.key == key)
+        .unwrap_or_else(|| panic!("{key} is in the store"))
+}
+
+/// MOD-39 PRD D1 on the sub-tab: a write key where this user does not own the spec is answered
+/// with the gate's words on the header, no form opens and nothing is written.
+#[tokio::test]
+async fn a_non_maintainer_is_answered_and_nothing_is_written() {
+    let store = stranger_first();
+    let before = htui_requirements(&store).await;
+    let mut harness = htui_tree(store.clone()).await;
+    harness.key("n");
+    harness.drive_to_end().await;
+    let frame = harness.render();
+    let header = frame.lines().next().unwrap_or_default();
+    assert!(header.contains(&not_the_maintainer("htui")), "{frame}");
+    assert!(
+        !frame.contains("New requirement"),
+        "no form opened: {frame}"
+    );
+    assert_eq!(
+        htui_requirements(&store).await,
+        before,
+        "nothing was written"
+    );
+    insta::assert_snapshot!("read_only", frame);
+}
+
+/// `n` on an area row mints the area's next key; the minted row is selected.
+#[tokio::test]
+async fn n_on_an_area_mints_the_next_key_in_it() {
+    let store = MemStore::demo();
+    let mut harness = htui_tree(store.clone()).await;
+    harness.key("g");
+    harness.drive_to_end().await;
+    assert!(tree_cursor(&harness.render()).contains("ENT"));
+    harness.key("n");
+    let frame = harness.render();
+    assert!(frame.contains("New requirement in ENT"), "{frame}");
+    type_text(&mut harness, "Every item has a title.");
+    harness.key("tab");
+    type_text(&mut harness, "Titles are what people read.");
+    harness.key("ctrl-s");
+    harness.drive_to_end().await;
+    let frame = harness.render();
+    assert!(frame.contains("minted R-ENT-3"), "{frame}");
+    assert!(
+        detail_of(&frame, "R-ENT-3"),
+        "the minted row is selected: {frame}"
+    );
+    let minted = htui_requirement(&store, "R-ENT-3").await;
+    assert_eq!(minted.body, "Every item has a title.");
+    assert_eq!(minted.rationale, "Titles are what people read.");
+    assert_eq!(minted.priority, Priority::Must);
+    assert_eq!(minted.refines_id, None);
+    insta::with_settings!({ filters => vec![STAMP_FILTER] }, {
+        insta::assert_snapshot!("minted", frame);
+    });
+}
+
+/// `e` amends the selected requirement with a deciding item; the detail shows the new version.
+#[tokio::test]
+async fn e_amends_with_a_deciding_item() {
+    let store = MemStore::demo();
+    let mut harness = htui_tree(store.clone()).await;
+    select(&mut harness, "R-ENT-1").await;
+    harness.key("e");
+    assert!(
+        harness.render().contains("Amend R-ENT-1 (v2)"),
+        "{}",
+        harness.render()
+    );
+    harness.key("end");
+    type_text(&mut harness, " Keys never change.");
+    for _ in 0..3 {
+        harness.key("tab");
+    }
+    type_text(&mut harness, "ANA-2");
+    harness.key("enter");
+    harness.drive_to_end().await;
+    let frame = harness.render();
+    assert!(frame.contains("amended R-ENT-1 to v3"), "{frame}");
+    assert!(
+        frame.contains("must \u{b7} \u{25cf} active \u{b7} v3"),
+        "{frame}"
+    );
+    let amended = htui_requirement(&store, "R-ENT-1").await;
+    assert_eq!(amended.version, 3);
+    assert_eq!(
+        amended.body,
+        "Every item has a stable key of the form PREFIX-N. Keys never change."
+    );
+    insta::with_settings!({ filters => vec![STAMP_FILTER] }, {
+        insta::assert_snapshot!("amended", frame);
+    });
+}
+
+/// `W` withdraws once the requirement's key is typed back; a wrong key is refused and the
+/// withdrawn row stays listed.
+#[tokio::test]
+async fn shift_w_withdraws_after_the_key_is_typed_back() {
+    let store = MemStore::demo();
+    let mut harness = htui_tree(store.clone()).await;
+    select(&mut harness, "R-ENT-2").await;
+    harness.key("W");
+    assert!(harness.render().contains("Withdraw R-ENT-2"));
+    type_text(&mut harness, "ANA-2");
+    harness.key("enter");
+    type_text(&mut harness, "R-ENT-1");
+    harness.key("enter");
+    harness.drive_to_end().await;
+    let frame = harness.render();
+    assert!(
+        frame.contains("that is not the requirement's key"),
+        "{frame}"
+    );
+    type_text(&mut harness, "R-ENT-2");
+    harness.key("enter");
+    harness.drive_to_end().await;
+    let frame = harness.render();
+    assert!(frame.contains("withdrew R-ENT-2"), "{frame}");
+    assert!(
+        frame.contains("withdrawn R-ENT-2"),
+        "a withdrawn row stays listed: {frame}"
+    );
+    assert!(
+        frame.contains("later \u{b7} \u{2715} withdrawn \u{b7} v2"),
+        "{frame}"
+    );
+    assert_eq!(
+        htui_requirement(&store, "R-ENT-2").await.state,
+        RequirementState::Withdrawn
+    );
+    insta::with_settings!({ filters => vec![STAMP_FILTER] }, {
+        insta::assert_snapshot!("withdrawn", frame);
+    });
+}
+
+/// `a` adds an area after the project's last; its row is selected, empty.
+#[tokio::test]
+async fn a_creates_an_area() {
+    let store = MemStore::demo();
+    let mut harness = htui_tree(store.clone()).await;
+    harness.key("a");
+    assert!(harness.render().contains("New area in htui"));
+    type_text(&mut harness, "UI");
+    harness.key("tab");
+    type_text(&mut harness, "User interface");
+    harness.key("enter");
+    harness.drive_to_end().await;
+    let frame = harness.render();
+    assert!(frame.contains("added area UI"), "{frame}");
+    assert!(
+        tree_cursor(&frame).contains("UI User interface (0)"),
+        "{frame}"
+    );
+    let areas = store
+        .requirement_areas(ids::PROJECT_HTUI)
+        .await
+        .expect("the memory store never fails");
+    assert!(
+        areas
+            .iter()
+            .any(|area| area.code == "UI" && area.position == 2),
+        "{areas:?}"
+    );
+    insta::assert_snapshot!("new_area", frame);
+}
+
+/// MOD-39 review: an amend another session overtook answers stale; the form stays open at the
+/// new head with its text, and a second save lands on it.
+#[tokio::test]
+async fn a_stale_amend_keeps_the_form() {
+    let store = MemStore::demo();
+    let mut harness = htui_tree(store.clone()).await;
+    select(&mut harness, "R-ENT-1").await;
+    harness.key("e");
+    harness.key("end");
+    type_text(&mut harness, " Mine.");
+    for _ in 0..3 {
+        harness.key("tab");
+    }
+    type_text(&mut harness, "ANA-2");
+
+    // Someone else amends R-ENT-1 while the form is open.
+    let patch = RequirementPatch {
+        body: Some("Theirs.".to_owned()),
+        rationale: None,
+        priority: None,
+        author_id: ids::USER,
+        box_id: None,
+        reason: "amended".to_owned(),
+    };
+    let update = store
+        .amend_requirement(ids::REQ_ENT_1, 2, patch, ids::HTUI_ANA_2)
+        .await
+        .expect("the direct amend applies");
+    assert!(matches!(update, RequirementUpdate::Updated(_)));
+
+    harness.key("ctrl-s");
+    harness.drive_to_end().await;
+    let frame = harness.render();
+    assert!(frame.contains("now v3"), "{frame}");
+    assert!(
+        frame.contains("Amend R-ENT-1 (v3)"),
+        "the form stays open: {frame}"
+    );
+    assert!(frame.contains("Mine."), "the text is kept: {frame}");
+
+    harness.key("ctrl-s");
+    harness.drive_to_end().await;
+    let frame = harness.render();
+    assert!(frame.contains("amended R-ENT-1 to v4"), "{frame}");
+    let head = htui_requirement(&store, "R-ENT-1").await;
+    assert_eq!(head.version, 4);
+    assert!(head.body.ends_with("Mine."), "{}", head.body);
 }

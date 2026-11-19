@@ -2,7 +2,7 @@
 source: crates/htui/tests/it/waiting.rs
 expression: frame
 ---
-Platform   ¹Workspaces  ²Backlog  ³Skills  ⁴Requirements  ⁵Settings  ⁶Chat     4 waiting ·  F1  keys
+Platform   ¹Workspaces  ²Backlog  ³Skills  ⁴Settings  ⁵Chat  ⁶Logs             4 waiting ·  F1  keys
 ╭─ Backlog (11) ──────────────────────────────────────╮╭─ ANA-1 · Data model, box registry…‹ Runs ›╮
 │ ▾ Platform (0)                                      ││kind   status      box          started    │
 │ ▾ htui (8)                                          ││mode                            finished   │

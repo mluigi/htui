@@ -41,16 +41,16 @@ async fn the_demo_shell_starts_inside_the_first_workspace_on_the_backlog_tab() {
     );
     assert_eq!(
         harness.app().tabs.len(),
-        7,
-        "Workspaces, Backlog, Skills, Requirements, Settings, Chat and Logs, in that order \
-         (MOD-2 milestone 3 registered Chat, MOD-39 plan T3 put Requirements third, MOD-122 D4 \
-         put Logs last, MOD-116 M1 D11 put Workspaces first)"
+        6,
+        "Workspaces, Backlog, Skills, Settings, Chat and Logs, in that order (MOD-2 milestone 3 \
+         registered Chat, MOD-122 D4 put Logs last, MOD-116 M1 D11 put Workspaces first, MOD-118 \
+         M1 D14 removed the Requirements tab)"
     );
     assert!(
         harness.app().overlays.is_empty(),
         "the startup workspace was entered from the first reply, so no overlay was ever opened"
     );
-    // At 100 columns the seven tab chips and `? keys` leave no room for the working count and the
+    // At 100 columns the six tab chips and `? keys` leave no room for the working count and the
     // store, so the header is read at 160 and the snapshot below keeps the 100-column frame.
     harness.resize(160, 30);
     let header = top_bar(&harness.render());
@@ -60,15 +60,13 @@ async fn the_demo_shell_starts_inside_the_first_workspace_on_the_backlog_tab() {
         "the header reads the startup scope: {header}"
     );
     assert!(
-        frame.contains(
-            " \u{b9}Workspaces  \u{b2}Backlog  \u{b3}Skills  \u{2074}Requirements  \u{2075}Settings"
-        ),
+        frame.contains(" \u{b9}Workspaces  \u{b2}Backlog  \u{b3}Skills  \u{2074}Settings"),
         "the tab chips are in registration order: {frame}"
     );
-    // MOD-122 D4: Logs registers last; MOD-116 M1 D11 moved every digit up by one.
+    // MOD-122 D4: Logs registers last; MOD-118 M1 D14 moved Settings, Chat and Logs down by one.
     assert!(
-        header.contains("\u{2076}Chat  \u{2077}Logs"),
-        "Chat takes 6 and Logs 7: {header}"
+        header.contains("\u{2075}Chat  \u{2076}Logs"),
+        "Chat takes 5 and Logs 6: {header}"
     );
     assert!(
         harness.app().keys_line().contains("w workspaces"),
@@ -99,6 +97,32 @@ async fn the_backlog_tab_shows_the_scope_and_the_digits_reach_the_other_tabs() {
         Some("backlog"),
         "`2` is the Backlog tab now that Workspaces is registered first"
     );
+}
+
+/// MOD-118 M1 D14: the Requirements tab is gone (its tree is the Workspaces tab's requirements
+/// sub-tab), so the strip is six chips and Settings is `4`, Chat `5` and Logs `6`.
+#[tokio::test]
+async fn the_tab_strip_has_no_requirements_tab_and_settings_is_four() {
+    let mut harness = demo_shell().await;
+    harness.resize(160, 30);
+    let header = top_bar(&harness.render());
+    assert!(
+        header.contains(
+            "\u{b9}Workspaces  \u{b2}Backlog  \u{b3}Skills  \u{2074}Settings  \u{2075}Chat  \
+             \u{2076}Logs"
+        ),
+        "{header}"
+    );
+    assert!(!header.contains("Requirements"), "{header}");
+    for (digit, id) in [("4", "settings"), ("5", "chat"), ("6", "logs")] {
+        harness.key(digit);
+        harness.drive_to_end().await;
+        assert_eq!(
+            harness.app().tabs.active_id().map(|id| id.0),
+            Some(id),
+            "`{digit}`"
+        );
+    }
 }
 
 /// MOD-116 M1 D11: the Workspaces tab is tab `1` and the Backlog tab `2`.

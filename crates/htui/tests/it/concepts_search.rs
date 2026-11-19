@@ -204,7 +204,7 @@ async fn ctrl_f_opens_the_search_from_every_tab() {
     }
 
     // F7: with the Chat composer open, the chord is still the shell's.
-    harness.key("6");
+    harness.key("5");
     harness.drive_to_end().await;
     assert_eq!(harness.app().tabs.active_id(), Some(ChatTab::ID));
     harness.key("i");

@@ -2,7 +2,7 @@
 source: crates/htui/tests/it/skills.rs
 expression: frame
 ---
-Graphics   ¹Workspaces  ²Backlog  ³Skills  ⁴Requirements  ⁵Settings  ⁶Chat      0 waiting ·  ?  keys
+Graphics   ¹Workspaces  ²Backlog  ³Skills  ⁴Settings  ⁵Chat  ⁶Logs              0 waiting ·  ?  keys
 ╭──────‹ Commands  Env presets ╮╭─ build ──────────────────────────────────────────────────────────╮
 │▌  build             2 entries││the build settings                                                │
 │   docs              2 entries││                                                                  │
