@@ -5,7 +5,7 @@
 //! adapters stay what they are. A [`SessionSpec`](crate::driver::SessionSpec) whose `place` is set
 //! hands the launch it resolved to the place's [`LaunchDecorator`], which answers what this box
 //! spawns instead ([`Wrapped::local`]) and how the process on the target is stopped
-//! ([`Wrapped::remote`], attached to the [`Spawned`](crate::launch::Spawned) with
+//! ([`Wrapped::remote`], attached to the [`Spawned`] with
 //! [`with_remote`](crate::launch::Spawned::with_remote)).
 //!
 //! The launch itself is the one recorded for the agent **on the target** (D58's row rules over the
