@@ -1,0 +1,287 @@
+# The component catalogue (MOD-117): the kinds of workspace component htui knows, compiled into
+# every build (`htui_core::model::component_kind::bundled`) and published from `main` on the
+# public mirror, where Settings › Catalogue › update reads it.
+#
+# `format` is the shape of an entry (`COMPONENT_SPEC_FORMAT`): a build refuses a file whose format
+# is newer than its own. `revision` is bumped on every change: a database already holding this
+# revision or a later one keeps its kinds, and only the registry tags are refreshed.
+#
+# Each `[[kind]]` is keyed by its `slug`. `versions` are docker tags, newest first; a
+# `tag_pattern` lets an update offer the newest `max_versions` registry tags matching it. Images
+# carry no tag: the chosen version is the tag. `project_env` values are templates over `{host}`,
+# `{port}` (the container's first port), `{port.<name>}`, `{project}`, `{workspace}`,
+# `{component}` and `{version}`; a password never appears in one, it reaches the project through
+# the secret layer under `password.project_var`.
+#
+# Version lists are illustrative, except floci's (its images, ports and tags were checked against
+# the floci-io GitHub org).
+
+format = 1
+revision = 1
+
+[[kind]]
+slug = "postgres"
+type = "database"
+name = "PostgreSQL"
+description = "The PostgreSQL relational database."
+versions = ["18", "17", "16"]
+default_version = "18"
+tag_pattern = '^\d+$'
+max_versions = 10
+password = { container_var = "POSTGRES_PASSWORD", project_var = "PGPASSWORD" }
+
+[[kind.container]]
+key = "main"
+label = "PostgreSQL"
+image = "postgres"
+volume = "/var/lib/postgresql"
+env = { POSTGRES_USER = "postgres" }
+port = [{ name = "db", container = 5432, host = 5432 }]
+project_env = [{ name = "DATABASE_URL", value = "postgres://postgres@{host}:{port}/{project}" }]
+healthcheck = { test = ["pg_isready", "-U", "postgres"], interval_s = 5, retries = 10 }
+
+[[kind]]
+slug = "mysql"
+type = "database"
+name = "MySQL"
+description = "The MySQL relational database."
+versions = ["9.4", "8.4"]
+default_version = "8.4"
+tag_pattern = '^\d+\.\d+$'
+max_versions = 10
+password = { container_var = "MYSQL_ROOT_PASSWORD", project_var = "MYSQL_PWD" }
+
+[[kind.container]]
+key = "main"
+label = "MySQL"
+image = "mysql"
+volume = "/var/lib/mysql"
+port = [{ name = "db", container = 3306, host = 3306 }]
+project_env = [{ name = "DATABASE_URL", value = "mysql://root@{host}:{port}/{project}" }]
+healthcheck = { test = ["mysqladmin", "ping", "-h", "127.0.0.1"], interval_s = 5, retries = 10 }
+
+[[kind]]
+slug = "redis"
+type = "cache"
+name = "Redis"
+description = "The Redis in-memory key-value store."
+versions = ["8", "7"]
+default_version = "8"
+tag_pattern = '^\d+$'
+max_versions = 10
+
+[[kind.container]]
+key = "main"
+label = "Redis"
+image = "redis"
+volume = "/data"
+port = [{ name = "redis", container = 6379, host = 6379 }]
+project_env = [{ name = "REDIS_URL", value = "redis://{host}:{port}" }]
+healthcheck = { test = ["redis-cli", "ping"], interval_s = 5, retries = 10 }
+
+[[kind]]
+slug = "valkey"
+type = "cache"
+name = "Valkey"
+description = "Valkey, the open-source fork of Redis."
+versions = ["8"]
+default_version = "8"
+tag_pattern = '^\d+$'
+max_versions = 10
+
+[[kind.container]]
+key = "main"
+label = "Valkey"
+image = "valkey/valkey"
+volume = "/data"
+port = [{ name = "redis", container = 6379, host = 6379 }]
+project_env = [{ name = "REDIS_URL", value = "redis://{host}:{port}" }]
+healthcheck = { test = ["valkey-cli", "ping"], interval_s = 5, retries = 10 }
+
+[[kind]]
+slug = "rabbitmq"
+type = "queue"
+name = "RabbitMQ"
+description = "The RabbitMQ message broker."
+versions = ["4"]
+default_version = "4"
+tag_pattern = '^\d+$'
+max_versions = 10
+password = { container_var = "RABBITMQ_DEFAULT_PASS" }
+
+[[kind.container]]
+key = "main"
+label = "RabbitMQ"
+image = "rabbitmq"
+volume = "/var/lib/rabbitmq"
+port = [{ name = "amqp", container = 5672, host = 5672 }]
+project_env = [{ name = "AMQP_URL", value = "amqp://guest@{host}:{port}" }]
+healthcheck = { test = ["rabbitmq-diagnostics", "-q", "ping"], interval_s = 5, retries = 10 }
+
+[[kind]]
+slug = "elasticmq"
+type = "queue"
+name = "ElasticMQ"
+description = "An in-memory message queue with an Amazon SQS-compatible interface."
+versions = ["latest"]
+default_version = "latest"
+
+[[kind.container]]
+key = "main"
+label = "ElasticMQ"
+image = "softwaremill/elasticmq-native"
+port = [{ name = "sqs", container = 9324, host = 9324 }]
+project_env = [{ name = "SQS_ENDPOINT_URL", value = "http://{host}:{port}" }]
+
+[[kind]]
+slug = "localstack"
+type = "cloud_emulator"
+name = "LocalStack"
+description = "A local emulator of AWS services; choose the services it starts."
+versions = ["latest"]
+default_version = "latest"
+tag_pattern = '^\d+\.\d+$'
+max_versions = 10
+services = { env_var = "SERVICES", options = ["s3", "sqs", "sns", "dynamodb", "lambda", "kinesis", "secretsmanager"], defaults = ["s3", "sqs"] }
+
+[[kind.container]]
+key = "main"
+label = "LocalStack"
+image = "localstack/localstack"
+volume = "/var/lib/localstack"
+port = [{ name = "edge", container = 4566, host = 4566 }]
+project_env = [{ name = "AWS_ENDPOINT_URL", value = "http://{host}:{port}" }]
+
+[[kind]]
+slug = "azurite"
+type = "cloud_emulator"
+name = "Azurite"
+description = "A local emulator of Azure Storage: blobs, queues and tables."
+versions = ["latest"]
+default_version = "latest"
+tag_pattern = '^\d+\.\d+\.\d+$'
+max_versions = 10
+
+[[kind.container]]
+key = "main"
+label = "Azurite"
+image = "mcr.microsoft.com/azure-storage/azurite"
+volume = "/data"
+port = [
+  { name = "blob", container = 10000, host = 10000 },
+  { name = "queue", container = 10001, host = 10001 },
+  { name = "table", container = 10002, host = 10002 },
+]
+project_env = [{ name = "AZURE_STORAGE_BLOB_URL", value = "http://{host}:{port.blob}/devstoreaccount1" }]
+
+[[kind]]
+slug = "gcp-pubsub"
+type = "cloud_emulator"
+name = "GCP Pub/Sub emulator"
+description = "The Google Cloud Pub/Sub emulator from the Google Cloud CLI."
+versions = ["emulators"]
+default_version = "emulators"
+tag_pattern = '^\d+\.\d+\.\d+-emulators$'
+max_versions = 10
+
+[[kind.container]]
+key = "main"
+label = "Pub/Sub"
+image = "gcr.io/google.com/cloudsdktool/google-cloud-cli"
+command = ["gcloud", "beta", "emulators", "pubsub", "start", "--host-port=0.0.0.0:8085"]
+port = [{ name = "pubsub", container = 8085, host = 8085 }]
+project_env = [{ name = "PUBSUB_EMULATOR_HOST", value = "{host}:{port}" }]
+
+[[kind]]
+slug = "minio"
+type = "object_storage"
+name = "MinIO"
+description = "S3-compatible object storage, with a web console."
+versions = ["latest"]
+default_version = "latest"
+password = { container_var = "MINIO_ROOT_PASSWORD" }
+
+[[kind.container]]
+key = "main"
+label = "MinIO"
+image = "minio/minio"
+volume = "/data"
+command = ["server", "/data", "--console-address", ":9001"]
+port = [
+  { name = "api", container = 9000, host = 9000 },
+  { name = "console", container = 9001, host = 9001 },
+]
+project_env = [{ name = "S3_ENDPOINT_URL", value = "http://{host}:{port}" }]
+
+[[kind]]
+slug = "meilisearch"
+type = "search"
+name = "Meilisearch"
+description = "The Meilisearch search engine."
+versions = ["v1.15"]
+default_version = "v1.15"
+tag_pattern = '^v\d+\.\d+$'
+max_versions = 10
+password = { container_var = "MEILI_MASTER_KEY" }
+
+[[kind.container]]
+key = "main"
+label = "Meilisearch"
+image = "getmeili/meilisearch"
+volume = "/meili_data"
+port = [{ name = "http", container = 7700, host = 7700 }]
+project_env = [{ name = "MEILI_URL", value = "http://{host}:{port}" }]
+
+[[kind]]
+slug = "floci"
+type = "cloud_emulator"
+name = "floci"
+description = "A family of cloud emulators, one container per cloud, every service of it always on; choose the clouds."
+versions = ["latest", "nightly"]
+default_version = "latest"
+
+[[kind.container]]
+key = "aws"
+label = "AWS"
+image = "floci/floci"
+default_on = true
+serves = ["EC2", "ECS", "EKS", "Lambda", "RDS", "S3", "DynamoDB", "SQS", "SNS", "IAM", "KMS", "Step Functions", "CloudFormation"]
+port = [{ name = "aws", container = 4566, host = 4566 }]
+project_env = [{ name = "AWS_ENDPOINT_URL", value = "http://{host}:{port}" }]
+
+[[kind.container]]
+key = "az"
+label = "Azure"
+image = "floci/floci-az"
+default_on = false
+docker_socket = true
+serves = ["Blob", "Queue", "Table", "Cosmos DB", "Functions", "Key Vault", "Event Hubs", "Azure SQL", "AKS"]
+port = [{ name = "az", container = 4577, host = 4577 }]
+project_env = [{ name = "AZURE_ENDPOINT_URL", value = "http://{host}:{port}" }]
+
+[[kind.container]]
+key = "gcp"
+label = "GCP"
+image = "floci/floci-gcp"
+default_on = false
+serves = ["Cloud Storage", "Pub/Sub", "Firestore", "Datastore", "Secret Manager", "IAM", "Managed Kafka"]
+port = [{ name = "gcp", container = 4588, host = 4588 }]
+project_env = [{ name = "GCP_ENDPOINT_URL", value = "http://{host}:{port}" }]
+
+[[kind.container]]
+key = "oci"
+label = "Oracle Cloud"
+image = "floci/floci-oci"
+default_on = false
+serves = ["Identity", "Object Storage", "Queue", "Streaming", "Vault + KMS", "Secrets", "Functions"]
+port = [{ name = "oci", container = 4599, host = 4599 }]
+project_env = [{ name = "OCI_ENDPOINT_URL", value = "http://{host}:{port}" }]
+
+[[kind.container]]
+key = "ui"
+label = "Console"
+image = "floci/floci-ui"
+default_on = true
+serves = ["web console for all four clouds"]
+port = [{ name = "ui", container = 4500, host = 4500 }]
+project_env = [{ name = "FLOCI_CONSOLE_URL", value = "http://{host}:{port}" }]

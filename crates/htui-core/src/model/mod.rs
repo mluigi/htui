@@ -83,6 +83,7 @@ pub mod box_;
 pub mod closeout;
 pub mod collect;
 pub mod command;
+pub mod component_kind;
 pub mod document;
 pub mod draft;
 pub mod env_preset;
@@ -150,6 +151,14 @@ pub use command::{
     NewCommand, command_body_refusal, command_patch_refusal, invalid_command_name,
     new_command_refusal, resolve_commands, validate_command_name,
 };
+pub use component_kind::{
+    COMPONENT_SPEC_FORMAT, CatalogueMergeOutcome, CataloguePlan, CatalogueSource,
+    CatalogueSourceUsed, CatalogueUpdateReport, ComponentCatalogue, ComponentCatalogueState,
+    ComponentCatalogueUpdate, ComponentKind, ComponentKindSpec, ComponentType, EnvTemplate,
+    ImageRef, KindContainer, KindHealthcheck, KindOrigin, KindPort, KindRewrite, NewComponentKind,
+    PUBLISHED_CATALOGUE_URL, PasswordSpec, Placeholder, ServicesSpec, catalogue_url_refusal,
+    parse_catalogue, select_tags, sort_versions, template_placeholders, version_order,
+};
 pub use document::{
     Document, DocumentHead, NewDocument, NewOwnerDocument, OwnerDocument, ResolvedInput,
 };
@@ -170,11 +179,11 @@ pub use hierarchy::{
     WorkspacePatch, WorkspaceProject, WorkspaceSummary, project_folder, slug_of, workspace_folder,
 };
 pub use ids::{
-    AgentId, ArtifactLinkId, BatchId, BoxId, CommandId, CommandRunId, DocumentId, DraftId, EdgeId,
-    EnvPresetId, ItemId, ItemKindId, McpServerId, MemoryEntryId, NoteId, PermissionId, PersonaId,
-    PhaseId, ProjectId, PromptTemplateId, RelaySessionId, RepoId, RequirementAreaId, RequirementId,
-    RunCommandId, RunId, RunPlanId, SkillBindingId, SkillId, StepGraphId, StepId, TargetId, UserId,
-    WorkspaceId,
+    AgentId, ArtifactLinkId, BatchId, BoxId, CommandId, CommandRunId, ComponentKindId, DocumentId,
+    DraftId, EdgeId, EnvPresetId, ItemId, ItemKindId, McpServerId, MemoryEntryId, NoteId,
+    PermissionId, PersonaId, PhaseId, ProjectId, PromptTemplateId, RelaySessionId, RepoId,
+    RequirementAreaId, RequirementId, RunCommandId, RunId, RunPlanId, SkillBindingId, SkillId,
+    StepGraphId, StepId, TargetId, UserId, WorkspaceId,
 };
 pub use indexer::{
     IndexChanges, IndexCursor, IndexedCollection, IndexerLease, LeaseTake, LeaseTurn,

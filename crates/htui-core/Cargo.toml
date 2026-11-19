@@ -26,6 +26,9 @@ regex      = { workspace = true }
 # MOD-10 D3: `MachineIdentity` holds both halves in `Zeroizing`, and `ResolvedSecrets` wipes its
 # values on drop. Already locked (1.9.0, workspace `Cargo.toml:78`); adds no compiled crate.
 zeroize    = { workspace = true }
+# MOD-117 M1 D2: the bundled component catalogue `catalogue/components.toml`. Already locked
+# (1.1.5, workspace `Cargo.toml`); adds no compiled crate.
+toml       = { workspace = true }
 sqlx       = { version = "0.9.0", default-features = false, features = [
                "derive", "postgres", "sqlite", "uuid"], optional = true }
 

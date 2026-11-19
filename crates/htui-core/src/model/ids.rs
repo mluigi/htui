@@ -145,4 +145,6 @@ id_newtype!(
     EnvPresetId,
     /// `item_draft.id` (MOD-112 M5 D2).
     DraftId,
+    /// `component_kind.id` (MOD-117 M1 D4): one kind of the component catalogue.
+    ComponentKindId,
 );
