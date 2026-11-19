@@ -2309,7 +2309,7 @@ fn nested_requirements() -> Vec<Requirement> {
             ids::AREA_PLT,
             "PLT",
             Place::Child(ids::REQ_PLT_1, "W-PLT-1", 1),
-            "A stopped run says where it stopped.",
+            "An interrupted run says where it halted.",
             demo_at(2, 14),
         ),
         (
@@ -2318,7 +2318,7 @@ fn nested_requirements() -> Vec<Requirement> {
             ids::AREA_DRV,
             "DRV",
             Place::Top(1, Some(ids::REQ_PLT_1)),
-            "The driver stops and resumes an agent session on request.",
+            "The driver halts and resumes a session on request.",
             demo_at(2, 15),
         ),
         (
@@ -2327,7 +2327,7 @@ fn nested_requirements() -> Vec<Requirement> {
             ids::AREA_DRV,
             "DRV",
             Place::Child(ids::REQ_DRV_1, "R-DRV-1", 1),
-            "A stop request ends the session within five seconds.",
+            "A halt request ends the session within five seconds.",
             demo_at(2, 16),
         ),
         (

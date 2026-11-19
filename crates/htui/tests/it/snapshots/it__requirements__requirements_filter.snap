@@ -4,7 +4,7 @@ expression: frame
 ---
 Platform   ¹Workspaces  ²Backlog  ³Skills  ⁴Requirements  ⁵Settings  ⁶Chat      4 waiting ·  ?  keys
 ╭─ Requirements (1) ────────────────────────╮╭─ R-STO-1 ───────────────────────────────────────────╮
-│ / STO                               1 of 3││Postgres is the source of truth; the cache is a      │
+│ / STO                               1 of 6││Postgres is the source of truth; the cache is a      │
 │ ▾ htui (1)                                ││read-only mirror.                                    │
 │   ▾ STO Storage (1)                       ││                                                     │
 │▌    R-STO-1  must   Postgres is the sourc…││must · ● active · v1                                 │

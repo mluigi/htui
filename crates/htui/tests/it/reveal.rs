@@ -196,13 +196,13 @@ async fn revealing_a_requirement_the_filter_hides_clears_the_filter() {
     harness.key("enter");
     harness.drive_to_end().await;
     let filtered = harness.render();
-    // MOD-115 M3 D6: the applied filter is the tree's band, ` / priority  1 of 3`.
+    // MOD-115 M3 D6: the applied filter is the tree's band, ` / priority  1 of 6`.
     assert!(filtered.contains(" / priority "), "{filtered}");
     assert!(!filtered.contains("R-STO-1"), "{filtered}");
 
     reveal(&mut harness, r_sto_1()).await;
     let frame = harness.render();
-    assert!(frame.contains(" Requirements (3) \u{2500}"), "{frame}");
+    assert!(frame.contains(" Requirements (6) \u{2500}"), "{frame}");
     // The band's ` / priority`; the hints have their own `/ filter` (MOD-67 M4).
     assert!(!frame.contains("/ priority"), "the filter is gone: {frame}");
     assert!(titled(&frame, "R-STO-1"), "{frame}");

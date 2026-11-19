@@ -179,8 +179,8 @@ async fn the_first_write_claims_agy_and_a_non_owner_is_refused_on_postgres() {
     let create = StoreRequest::CreateRequirementArea {
         scope: scope.clone(),
         project: ids::PROJECT_AGY,
-        code: "DRV".to_owned(),
-        title: "Driver".to_owned(),
+        code: "API".to_owned(),
+        title: "Interface".to_owned(),
     };
     let snapshot = applied(store_worker::serve(backend, &create).await);
     let agy = snapshot
@@ -193,7 +193,8 @@ async fn the_first_write_claims_agy_and_a_non_owner_is_refused_on_postgres() {
             .iter()
             .map(|area| (area.code.as_str(), area.position))
             .collect::<Vec<_>>(),
-        vec![("DRV", 0)]
+        vec![("DRV", 0), ("API", 1)],
+        "after the fixture's DRV (MOD-118 M1 D15)"
     );
 
     // `htui`'s spec moves to another user: this one is now read-only there.

@@ -1058,7 +1058,7 @@ async fn a_filter_typed_with_the_tree_hidden_keeps_columns_panes_whole() {
         band.chars()
             .take(column)
             .collect::<String>()
-            .ends_with("1 of 3\u{2502}"),
+            .ends_with("1 of 6\u{2502}"),
         "the band ends at the tree's own right border:\n{frame}"
     );
     assert!(
@@ -1124,7 +1124,7 @@ async fn the_filter_band_while_typing() {
     type_text(&mut harness, "STO");
     let frame = harness.render();
     assert!(band(&frame).starts_with("\u{2502}\u{258c}/ STO"), "{frame}");
-    assert!(band(&frame).contains("1 of 3"), "{frame}");
+    assert!(band(&frame).contains("1 of 6"), "{frame}");
     assert_eq!(hint(&frame), "Enter apply \u{b7} Esc clear", "{frame}");
     insta::assert_snapshot!("requirements_filter_typing", frame);
 }

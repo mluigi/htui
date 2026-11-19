@@ -1087,7 +1087,12 @@ mod tests {
 
         let agy = snapshot.project(ids::PROJECT_AGY).expect("agy");
         assert_eq!(agy.spec, None);
-        assert!(agy.areas.is_empty() && agy.requirements.is_empty());
+        let codes: Vec<&str> = agy.areas.iter().map(|a| a.code.as_str()).collect();
+        assert_eq!(codes, ["DRV"], "agy's split of W-PLT-1 (MOD-118 M1 D15)");
+        assert_eq!(
+            keys(&snapshot, ids::PROJECT_AGY),
+            ["R-DRV-1", "R-DRV-1.1", "R-DRV-1.2"]
+        );
         assert!(agy.maintainer, "a project with no spec is anyone's");
 
         let other = Scope {
@@ -1158,14 +1163,15 @@ mod tests {
         assert_eq!(spec.owner_id, ids::USER, "owned by this user");
         assert_eq!(spec.preamble, "");
         assert!(agy.maintainer);
-        let [area] = agy.areas.as_slice() else {
-            panic!("one area, got {:?}", agy.areas)
+        let [drv, area] = agy.areas.as_slice() else {
+            panic!("DRV and the new area, got {:?}", agy.areas)
         };
+        assert_eq!(drv.id, ids::AREA_DRV, "the fixture's area stays first");
         assert_eq!(
             (area.code.as_str(), area.title.as_str()),
             ("API", "Interface")
         );
-        assert_eq!(area.position, 0, "the first area of a project");
+        assert_eq!(area.position, 1, "after agy's DRV (MOD-118 M1 D15)");
         assert_eq!(area.id, id, "the outcome names the area written");
 
         let second = serve(

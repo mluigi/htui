@@ -3,18 +3,18 @@ source: crates/htui/tests/it/requirements.rs
 expression: frame
 ---
 Platform   ¹Workspaces  ²Backlog  ³Skills  ⁴Requirements  ⁵Settings  ⁶Chat      4 waiting ·  ?  keys
-╭─ Requirements (3) ────────────────────────╮╭─ R-ENT-2 ───────────────────────────────────────────╮
+╭─ Requirements (6) ────────────────────────╮╭─ R-ENT-2 ───────────────────────────────────────────╮
 │ ▾ htui (3)                                ││An item may carry a free-form priority.              │
 │   ▾ ENT Entity model (2)                  ││                                                     │
-│     R-ENT-1  must   Every item has a stab…││later · ✕ withdrawn · v2                             │
-│▌  ✕ R-ENT-2  later  An item may carry a f…││                                                     │
+│     R-ENT-1    must   Every item has a st…││later · ✕ withdrawn · v2                             │
+│▌  ✕ R-ENT-2    later  An item may carry a…││                                                     │
 │   ▾ STO Storage (1)                       ││Coverage                                             │
-│     R-STO-1  must   Postgres is the sourc…││ANA-2  withdraws v2  ○ open  —                       │
-│ ▾ agy (0)                                 ││                                                     │
-│   no areas                                ││Revisions                                            │
-│                                           ││v1   created                MM-DD hh:mm              │
-│                                           ││v2   withdrawn by ANA-2     MM-DD hh:mm              │
-│                                           ││                                                     │
+│     R-STO-1    must   Postgres is the sou…││ANA-2  withdraws v2  ○ open  —                       │
+│ ▾ agy (3)                                 ││                                                     │
+│   ▾ DRV Driver (3)                        ││Revisions                                            │
+│     R-DRV-1    must   The driver halts an…││v1   created                MM-DD hh:mm              │
+│     R-DRV-1.1  must   A halt request ends…││v2   withdrawn by ANA-2     MM-DD hh:mm              │
+│     R-DRV-1.2  must   A resumed session c…││                                                     │
 │                                           ││                                                     │
 │                                           ││                                                     │
 │                                           ││                                                     │

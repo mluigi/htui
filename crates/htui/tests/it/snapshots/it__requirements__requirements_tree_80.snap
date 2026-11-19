@@ -3,18 +3,18 @@ source: crates/htui/tests/it/requirements.rs
 expression: frame
 ---
 Platform   ²Backlog  ³Skills  ⁴Requirements  ⁵Settings      4 waiting ·  ?  keys
-╭─ Requirements (3) ───────────────╮╭─ R-ENT-1 ────────────────────────────────╮
+╭─ Requirements (6) ───────────────╮╭─ R-ENT-1 ────────────────────────────────╮
 │ ▾ htui (3)                       ││Every item has a stable key of the form   │
 │   ▾ ENT Entity model (2)         ││PREFIX-N.                                 │
-│▌    R-ENT-1  must   Every item h…││                                          │
-│     R-ENT-2  later  An item may …││rationale: Keys are what people type.     │
+│▌    R-ENT-1    must   Every item…││                                          │
+│     R-ENT-2    later  An item ma…││rationale: Keys are what people type.     │
 │   ▾ STO Storage (1)              ││must · ● active · v2                      │
-│     R-STO-1  must   Postgres is …││                                          │
-│ ▾ agy (0)                        ││Coverage                                  │
-│   no areas                       ││ANA-1  addresses v1  ! suspect  ● done  — │
-│                                  ││ANA-2  amends    v2             ○ open  — │
-│                                  ││                                          │
-│                                  ││Revisions                                 │
+│     R-STO-1    must   Postgres i…││                                          │
+│ ▾ agy (3)                        ││Coverage                                  │
+│   ▾ DRV Driver (3)               ││ANA-1  addresses v1  ! suspect  ● done  — │
+│     R-DRV-1    must   The driver…││ANA-2  amends    v2             ○ open  — │
+│     R-DRV-1.1  must   A halt req…││                                          │
+│     R-DRV-1.2  must   A resumed …││Revisions                                 │
 │                                  ││v1   created                09-03 10:00   │
 │                                  ││v2   amended   by ANA-2     09-05 10:00   │
 │                                  ││                                          │

@@ -1620,7 +1620,9 @@ mod tests {
     use ratatui::layout::{Constraint, Layout, Rect};
     use ratatui::style::Style;
 
-    /// The demo's Platform snapshot, its projects (`htui`, `agy`) and its scope.
+    /// The demo's Platform snapshot, its projects (`htui`, `agy`) and its scope. `agy`'s
+    /// requirement rows (MOD-118 M1 D15's split) are dropped, so these pins keep a project with
+    /// no areas; the integration snapshots draw them.
     pub(in crate::ui::tabs::requirements) async fn platform()
     -> (RequirementsSnapshot, Vec<ProjectRef>, Scope) {
         let store = MemStore::demo();
@@ -1633,9 +1635,15 @@ mod tests {
             .expect("the demo holds `platform`");
         let scope = Scope::from_workspace(&workspace);
         let projects = store.projects(&scope).await.expect("the projects");
-        let snapshot = requirements::snapshot(&Backend::memory(store), &scope)
+        let mut snapshot = requirements::snapshot(&Backend::memory(store), &scope)
             .await
             .expect("the demo's requirements");
+        for entry in &mut snapshot.projects {
+            if entry.project_id == ids::PROJECT_AGY {
+                entry.areas.clear();
+                entry.requirements.clear();
+            }
+        }
         (snapshot, projects, scope)
     }
 

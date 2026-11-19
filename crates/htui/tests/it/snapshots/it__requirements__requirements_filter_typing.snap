@@ -4,7 +4,7 @@ expression: frame
 ---
 Platform   ¹Workspaces  ²Backlog  ³Skills  ⁴Requirements  ⁵Settings  ⁶Chat     4 waiting ·  F1  keys
 ╭─ Requirements (1) ────────────────────────╮╭─ R-ENT-1 ───────────────────────────────────────────╮
-│▌/ STO                               1 of 3││Every item has a stable key of the form PREFIX-N.    │
+│▌/ STO                               1 of 6││Every item has a stable key of the form PREFIX-N.    │
 │ ▾ htui (1)                                ││                                                     │
 │   ▾ STO Storage (1)                       ││rationale: Keys are what people type.                │
 │     R-STO-1  must   Postgres is the sourc…││must · ● active · v2                                 │

@@ -57,6 +57,12 @@ const PANIC: &str = "terminal raw panic";
 const PLATFORM: IndexedCollection = IndexedCollection::Workspace(ids::WORKSPACE_PLATFORM);
 
 /// The demo store and its Platform scope.
+/// What the app's re-index syncs: the Platform scope widened by its scope row, which holds
+/// `W-PLT-1` and `W-PLT-1.1` (MOD-118 M1 D15), so a report counts them too.
+fn indexed(scope: &Scope) -> Scope {
+    scope.with_scope_row(ids::PROJECT_SCOPE_PLATFORM)
+}
+
 async fn platform_scope() -> (Backend, Scope) {
     let backend = Backend::memory(MemStore::demo());
     let StoreReply::Workspaces(workspaces) =
@@ -465,7 +471,9 @@ async fn ctrl_r_reindexes_and_prints_the_report_line() {
     harness.drive_to_end().await;
 
     let (backend, scope) = platform_scope().await;
-    let report = MemIndex::new().seed(&PLATFORM, &backend, &scope).await;
+    let report = MemIndex::new()
+        .seed(&PLATFORM, &backend, &indexed(&scope))
+        .await;
     let frame = harness.render();
     // The line is wider than the box, which clips it like every other row.
     assert!(
@@ -505,7 +513,9 @@ async fn a_reply_to_a_closed_search_is_not_shown_by_a_reopened_one() {
     harness.drive_to_end().await;
 
     let (backend, scope) = platform_scope().await;
-    let report = MemIndex::new().seed(&PLATFORM, &backend, &scope).await;
+    let report = MemIndex::new()
+        .seed(&PLATFORM, &backend, &indexed(&scope))
+        .await;
     let frame = harness.render();
     assert!(search_is_open(&mut harness));
     assert!(frame.contains(&idle(Some("Enter"))), "{frame}");
@@ -593,7 +603,11 @@ async fn a_rebound_reindex_acts_and_the_old_chord_is_inert() {
 
     let (backend, scope) = platform_scope().await;
     let report = clip(
-        &index_report(&MemIndex::new().seed(&PLATFORM, &backend, &scope).await),
+        &index_report(
+            &MemIndex::new()
+                .seed(&PLATFORM, &backend, &indexed(&scope))
+                .await,
+        ),
         INNER_CELLS,
     );
 
