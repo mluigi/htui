@@ -3096,6 +3096,7 @@ dependencies = [
  "process-wrap",
  "regex",
  "reqwest",
+ "rustix",
  "rustls",
  "semver",
  "serde",

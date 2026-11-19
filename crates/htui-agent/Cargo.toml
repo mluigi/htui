@@ -68,6 +68,11 @@ uuid                  = { workspace = true, features = ["v4"] }
 # only, set at the workspace).
 sysinfo               = { workspace = true }
 
+[target.'cfg(unix)'.dependencies]
+# MOD-44 P8: a docker target's container runs as this box's UID and GID (`process` is set at the
+# workspace).
+rustix = { workspace = true }
+
 [target.'cfg(windows)'.dependencies]
 windows = { workspace = true }
 

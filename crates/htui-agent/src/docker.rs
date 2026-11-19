@@ -6,6 +6,8 @@
 //! - [`channel::DockerChannel`] is the [`TargetChannel`](crate::target_channel::TargetChannel)
 //!   into one container: every exec runs under a wrapper that lets a deadline kill the command's
 //!   whole process group inside the container.
+//! - [`container::DockerHost`] creates, starts, finds and removes a run's container and its
+//!   volumes on this box.
 //! - `testkit` (feature `test-support`, Unix) is a fake docker CLI for tests without a daemon.
 //!
 //! Every name htui gives a container or a volume is derived ([`run_name`], [`home_volume`],
@@ -16,6 +18,7 @@ use htui_core::model::{RunId, TargetId};
 
 pub mod channel;
 pub mod cli;
+pub mod container;
 #[cfg(all(feature = "test-support", unix))]
 pub mod testkit;
 
@@ -101,6 +104,36 @@ pub fn program_not_found(program: &str, container: &str) -> String {
 #[must_use]
 pub fn docker_failed(verb: &str, line: &str) -> String {
     format!("docker {verb} failed: {line}")
+}
+
+/// This build runs docker targets on Linux only (MOD-44 D3): a container's user is this box's
+/// UID and GID, which only a Linux daemon maps onto the files of a volume.
+#[must_use]
+pub fn not_linux() -> String {
+    "docker targets run on Linux only: htui runs a container as this box's UID and GID, which \
+     only a Linux docker host maps onto a volume's files"
+        .to_owned()
+}
+
+/// `target`'s locator names no image: it needs `{"image": "<reference>"}`.
+#[must_use]
+pub fn no_image(target: &str) -> String {
+    format!("target {target} names no image: its locator needs {{\"image\": \"<reference>\"}}")
+}
+
+/// `target` has no image digest yet: it was never probed.
+#[must_use]
+pub fn never_probed(target: &str) -> String {
+    format!("target {target} has never been probed: probe it so htui knows which image a run uses")
+}
+
+/// The image `target` was probed in (`image`, id `digest`) is no longer on this box.
+#[must_use]
+pub fn image_gone(target: &str, image: &str, digest: &str) -> String {
+    format!(
+        "the image target {target} was probed in ({image}, {digest}) is no longer on this box: \
+         probe target {target} again"
+    )
 }
 
 /// `text` with every control character (C0, DEL, C1) and the two Unicode line separators
