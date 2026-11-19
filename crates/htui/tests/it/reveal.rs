@@ -1,5 +1,6 @@
 //! `Action::Reveal` (MOD-64 D235), through a `Harness` over the demo world: the shell focuses the
-//! tab registered for the target's kind and the tab selects it, now or when its list lands.
+//! tab registered for the target's kind and the tab selects it, now or when its list lands. A
+//! requirement lands on the Workspaces tab's requirements sub-tab (MOD-118 M1 D13).
 //!
 //! The Harness enters the Graphics workspace at startup; TOOL-1 and every requirement are on
 //! Platform's `htui`, so each case moves there first (the `tests/requirements.rs` walk). The agent
@@ -14,8 +15,8 @@ use htui::app::{Action, RevealTarget, register_all};
 use htui::testkit::Harness;
 use htui::ui::tabs::backlog::not_in_this_backlog;
 use htui::ui::tabs::registry::CLOSE_THE_FIELD_FIRST;
-use htui::ui::tabs::requirements::not_in_these_requirements;
-use htui::ui::tabs::{BacklogTab, RequirementsTab};
+use htui::ui::tabs::workspaces::not_in_these_requirements;
+use htui::ui::tabs::{BacklogTab, RequirementsTab, WorkspacesTab};
 use htui_agent::registry::DriverFactory;
 use htui_core::fixtures::ids;
 use htui_core::model::{ItemId, RequirementId};
@@ -79,19 +80,49 @@ fn titled(frame: &str, key: &str) -> bool {
         || frame.contains(&format!("\u{256d}\u{2500} {key} "))
 }
 
-/// The Requirements tab's notice: the rows under the content's bottom border, joined (the
-/// `tests/requirements.rs` reading; MOD-115 drew the hints onto that border).
-fn notice(frame: &str) -> String {
-    let lines: Vec<&str> = frame.lines().collect();
-    let bottom = lines
-        .iter()
-        .rposition(|line| line.starts_with(['\u{2514}', '\u{2570}']))
-        .unwrap_or_else(|| panic!("no bottom border:\n{frame}"));
-    lines[bottom + 1..]
-        .iter()
-        .map(|line| line.trim())
+/// Whether the requirements sub-tab's detail is the requirement `key`'s: the title rule over it,
+/// `─ KEY ─` (MOD-118 M1 D7).
+fn detail_of(frame: &str, key: &str) -> bool {
+    frame.contains(&format!("\u{2500} {key} \u{2500}"))
+}
+
+/// The detail pane's text, its rows joined by a space: a sentence the pane wrapped reads whole.
+fn detail_text(frame: &str) -> String {
+    frame
+        .lines()
+        .filter_map(|line| {
+            line.split_once("\u{2502}\u{2502}")
+                .map(|(_, detail)| detail)
+        })
+        .map(|detail| detail.trim_end_matches('\u{2502}').trim())
+        .filter(|detail| !detail.is_empty())
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+/// MOD-118 M1 D13: the Workspaces tab is in front on its requirements sub-tab, its chips drawn.
+fn on_the_requirements_sub_tab(harness: &mut Harness) -> String {
+    assert_eq!(harness.app().tabs.active_id(), Some(WorkspacesTab::ID));
+    let frame = harness.render();
+    assert!(
+        frame.contains("\u{25cf} covered \u{b7} \u{25d0} in progress"),
+        "the requirements sub-tab's legend: {frame}"
+    );
+    frame
+}
+
+/// The shell on the Workspaces tab's requirements sub-tab, Platform's group row selected and
+/// the tree focused.
+async fn requirements_sub_tab(harness: &mut Harness) {
+    harness.key("1");
+    harness.drive_to_end().await;
+    harness.key("l");
+    harness.drive_to_end().await;
+    // The shell steps the focus over the panes the tab claimed in the last frame.
+    let _ = harness.render();
+    harness.key("tab");
+    harness.drive_to_end().await;
+    let _ = on_the_requirements_sub_tab(harness);
 }
 
 /// Types `text` one key at a time: a space is `space`.
@@ -176,43 +207,44 @@ async fn revealing_an_unknown_item_says_so_and_keeps_the_cursor() {
 async fn revealing_a_requirement_focuses_the_requirements_tab_and_opens_it() {
     let mut harness = platform().await;
     reveal(&mut harness, r_sto_1()).await;
-    assert_eq!(harness.app().tabs.active_id(), Some(RequirementsTab::ID));
-    let frame = harness.render();
-    assert!(titled(&frame, "R-STO-1"), "{frame}");
+    let frame = on_the_requirements_sub_tab(&mut harness);
+    assert!(detail_of(&frame, "R-STO-1"), "{frame}");
     assert!(
         frame.contains("Postgres is the source of truth;"),
         "the detail body, not the truncated tree row: {frame}"
     );
-    assert!(!frame.contains("select a requirement"), "{frame}");
 }
 
 #[tokio::test]
 async fn revealing_a_requirement_the_filter_hides_clears_the_filter() {
     let mut harness = platform().await;
-    harness.key("4");
-    harness.drive_to_end().await;
+    requirements_sub_tab(&mut harness).await;
     harness.key("/");
-    type_text(&mut harness, "priority");
+    type_text(&mut harness, "resumed");
     harness.key("enter");
     harness.drive_to_end().await;
     let filtered = harness.render();
-    // MOD-115 M3 D6: the applied filter is the tree's band, ` / priority  1 of 6`.
-    assert!(filtered.contains(" / priority "), "{filtered}");
-    assert!(!filtered.contains("R-STO-1"), "{filtered}");
+    // MOD-115 M3 D6: the applied filter is the tree's band.
+    assert!(filtered.contains(" / resumed "), "{filtered}");
+    assert!(!filtered.contains("W-PLT-1.1"), "{filtered}");
 
-    reveal(&mut harness, r_sto_1()).await;
-    let frame = harness.render();
-    assert!(frame.contains(" Requirements (6) \u{2500}"), "{frame}");
-    // The band's ` / priority`; the hints have their own `/ filter` (MOD-67 M4).
-    assert!(!frame.contains("/ priority"), "the filter is gone: {frame}");
-    assert!(titled(&frame, "R-STO-1"), "{frame}");
+    reveal(
+        &mut harness,
+        RevealTarget::Requirement {
+            id: ids::REQ_PLT_1_1,
+            key: "W-PLT-1.1".to_owned(),
+        },
+    )
+    .await;
+    let frame = on_the_requirements_sub_tab(&mut harness);
+    assert!(!frame.contains("/ resumed"), "the filter is gone: {frame}");
+    assert!(detail_of(&frame, "W-PLT-1.1"), "{frame}");
 }
 
 #[tokio::test]
 async fn revealing_an_unknown_requirement_says_so_on_the_tab() {
     let mut harness = platform().await;
-    harness.key("4");
-    harness.drive_to_end().await;
+    requirements_sub_tab(&mut harness).await;
 
     reveal(
         &mut harness,
@@ -222,31 +254,34 @@ async fn revealing_an_unknown_requirement_says_so_on_the_tab() {
         },
     )
     .await;
-    let frame = harness.render();
+    let frame = on_the_requirements_sub_tab(&mut harness);
     assert!(
-        notice(&frame).contains(&not_in_these_requirements("R-NOPE-1")),
+        detail_text(&frame).contains(&not_in_these_requirements("R-NOPE-1")),
         "{frame}"
     );
-    assert!(titled(&frame, "R-ENT-1"), "the cursor stays: {frame}");
+    assert!(detail_of(&frame, "W-PLT-1"), "the cursor stays: {frame}");
 }
 
 #[tokio::test]
 async fn a_reveal_over_an_open_form_keeps_the_form() {
     let mut harness = platform().await;
-    harness.key("4");
-    harness.drive_to_end().await;
-    // Up from R-ENT-1 onto its area, ENT.
+    requirements_sub_tab(&mut harness).await;
+    // Up from W-PLT-1 onto its area, PLT.
     harness.key("k");
     harness.drive_to_end().await;
     harness.key("n");
     type_text(&mut harness, "Keys are short.");
     let open = harness.render();
-    assert!(open.contains(" New requirement in ENT "), "{open}");
+    assert!(open.contains(" New requirement in PLT "), "{open}");
 
     reveal(&mut harness, r_sto_1()).await;
     let frame = harness.render();
-    assert!(notice(&frame).contains(CLOSE_THE_FIELD_FIRST), "{frame}");
-    assert!(frame.contains(" New requirement in ENT "), "{frame}");
+    assert_eq!(harness.app().tabs.active_id(), Some(WorkspacesTab::ID));
+    assert!(
+        detail_text(&frame).contains(CLOSE_THE_FIELD_FIRST),
+        "{frame}"
+    );
+    assert!(frame.contains(" New requirement in PLT "), "{frame}");
     assert!(
         frame.contains("Keys are short."),
         "the text is kept: {frame}"

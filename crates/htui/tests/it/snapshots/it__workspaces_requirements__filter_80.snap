@@ -1,0 +1,44 @@
+---
+source: crates/htui/tests/it/workspaces_requirements.rs
+expression: frame
+---
+Platform   ¹Workspaces  ²Backlog  ³Skills  ⁴Requirements    4 waiting ·  ?  keys
+╭─ Workspaces ─────────────────────────╮╭─ agy ──────── overview  requirements ╮
+│ ▾ Graphics  ○ stopped · 1 held       ││● covered · ◐ in progress · ○ open    │
+│     overview                         ││ / halt request                 2 of 3│
+│     Vulkan Tutorials                 ││ ▾ DRV Driver (2)                     │
+│ ▾ Platform  ● open · 1 running       ││▌  ◐ R-DRV-1  The driver halts and re…│
+│     overview                         ││   ↑ from W-PLT-1  A run can be stopp…│
+│     htui                             ││   └─ ◐ R-DRV-1.1  A halt request end…│
+│▌    agy                              ││      ↳ ○ FIX-1  Session leak on canc…│
+│                                      ││                                      │
+│                                      ││                                      │
+│                                      ││                                      │
+│                                      ││                                      │
+│                                      ││                                      │
+│                                      ││                                      │
+│                                      ││                                      │
+│                                      ││                                      │
+│                                      ││                                      │
+│                                      ││                                      │
+│                                      ││                                      │
+│                                      ││                                      │
+│                                      ││                                      │
+│                                      ││                                      │
+│                                      ││                                      │
+│                                      ││                                      │
+│                                      ││─ R-DRV-1 ────────────────────────────│
+│                                      ││The driver halts and resumes a session│
+│                                      ││on request.                           │
+│                                      ││                                      │
+│                                      ││must · ● active · v1                  │
+│                                      ││                                      │
+│                                      ││Revisions                             │
+│                                      ││v1   created                09-03 15:0│
+│                                      ││                                      │
+│                                      ││                                      │
+│                                      ││                                      │
+│                                      ││                                      │
+│                                      ││                                      │
+│                                      ││                                      │
+╰──────────────────────────────────────╯╰─a area · n new · e amend …───────────╯

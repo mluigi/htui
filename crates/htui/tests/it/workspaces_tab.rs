@@ -276,18 +276,22 @@ async fn the_detail_carries_the_overview_components_and_requirements_chips() {
     }
 }
 
-/// MOD-118 M1 D5, D6: `l` switches the detail to the requirements sub-tab (its reading state
-/// until T4 reads it), `h` back to the overview, and `h` on the overview wraps to the
-/// requirements.
+/// The requirements sub-tab's legend (MOD-118 M1 D7), drawn once its snapshot is read.
+const LEGEND: &str = "\u{25cf} covered \u{b7} \u{25d0} in progress \u{b7} \u{25cb} open";
+
+/// MOD-118 M1 D5, D6: `l` switches the detail to the requirements sub-tab (T4: Platform's
+/// tree), `h` back to the overview, and `h` on the overview wraps to the requirements.
 #[tokio::test]
 async fn l_and_h_switch_the_detail_sub_tab_both_ways() {
     let mut harness = open_over(demo().await, 100, 30).await;
+    onto_platform(&mut harness).await;
     assert!(harness.render().contains("folder on this box"));
 
     harness.key("l");
     harness.settle().await;
     let frame = harness.render();
-    assert!(frame.contains("no requirements read yet"), "{frame}");
+    assert!(frame.contains(LEGEND), "{frame}");
+    assert!(frame.contains("W-PLT-1"), "{frame}");
     assert!(!frame.contains("folder on this box"), "{frame}");
     insta::assert_snapshot!("sub_tab_requirements_100", frame);
 
@@ -295,12 +299,12 @@ async fn l_and_h_switch_the_detail_sub_tab_both_ways() {
     harness.settle().await;
     let frame = harness.render();
     assert!(frame.contains("folder on this box"), "{frame}");
-    assert!(!frame.contains("no requirements read yet"), "{frame}");
+    assert!(!frame.contains(LEGEND), "{frame}");
 
     harness.key("h");
     harness.settle().await;
     let frame = harness.render();
-    assert!(frame.contains("no requirements read yet"), "wraps: {frame}");
+    assert!(frame.contains(LEGEND), "wraps: {frame}");
 }
 
 /// MOD-118 M1 D6: the sub-tab is the tab's, not the row's: moving the cursor onto another
@@ -310,14 +314,14 @@ async fn the_sub_tab_stays_when_the_cursor_moves_to_another_workspace() {
     let mut harness = open_over(demo().await, 100, 30).await;
     harness.key("l");
     harness.settle().await;
-    assert!(harness.render().contains("no requirements read yet"));
+    assert!(harness.render().contains(LEGEND));
     onto_platform(&mut harness).await;
     let frame = harness.render();
     assert!(
         row_with(&frame, "\u{2500} Platform").contains("requirements"),
         "{frame}"
     );
-    assert!(frame.contains("no requirements read yet"), "{frame}");
+    assert!(frame.contains("W-PLT-1"), "Platform's tree: {frame}");
     assert!(!frame.contains("folder on this box"), "{frame}");
 }
 
@@ -344,7 +348,7 @@ async fn a_sub_tab_switch_is_a_history_place() {
     harness.key("l");
     harness.drive_to_end().await;
     let frame = harness.render();
-    assert!(frame.contains("no requirements read yet"), "{frame}");
+    assert!(frame.contains(LEGEND), "{frame}");
     let header = frame.lines().next().unwrap_or_default().to_owned();
     assert!(
         header.contains("back to Workspaces \u{203a} overview \u{b7} list"),
@@ -356,7 +360,7 @@ async fn a_sub_tab_switch_is_a_history_place() {
     let frame = harness.render();
     assert_eq!(harness.app().tabs.active_id(), Some(WorkspacesTab::ID));
     assert!(frame.contains("folder on this box"), "{frame}");
-    assert!(!frame.contains("no requirements read yet"), "{frame}");
+    assert!(!frame.contains(LEGEND), "{frame}");
 }
 
 /// D9: `o` opens the selected workspace through the shell's `SetScope`; the one left behind

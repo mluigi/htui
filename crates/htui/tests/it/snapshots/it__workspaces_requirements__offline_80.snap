@@ -1,0 +1,34 @@
+---
+source: crates/htui/tests/it/workspaces_requirements.rs
+expression: frame
+---
+Graphics   ¹Workspaces           0 waiting · offline · 0s ·  F9  about   ?  keys
+╭─ Workspaces ─────────────────────────╮╭─ Platform ─── overview  requirements ╮
+│ ▾ Graphics  ● open                   ││● covered · ◐ in progress · ○ open    │
+│     overview                         ││offline: coverage from this box's     │
+│     Vulkan Tutorials                 ││mirror, which may miss other projects'│
+│▌▾ Platform                           ││splits                                │
+│     overview                         ││ ▾ PLT Platform (2)                   │
+│     htui                             ││▌  ○ W-PLT-1  A run can be stopped an…│
+│     agy                              ││   split into                         │
+│                                      ││   ⇢ ○ R-DRV-1 agy  The driver halts …│
+│                                      ││   └─ ○ W-PLT-1.1  An interrupted run…│
+│                                      ││      nobody covers it yet            │
+│                                      ││                                      │
+│                                      ││                                      │
+│                                      ││                                      │
+│                                      ││                                      │
+│                                      ││                                      │
+│                                      ││                                      │
+│                                      ││                                      │
+│                                      ││                                      │
+│                                      ││─ W-PLT-1 ────────────────────────────│
+│                                      ││A run can be stopped and resumed from │
+│                                      ││any screen.                           │
+│                                      ││                                      │
+│                                      ││must · ● active · v1                  │
+│                                      ││                                      │
+│                                      ││Revisions                             │
+│                                      ││revisions need the database · Settings│
+│                                      ││› Connection                          │
+╰─a area · n new · e amend …───────────╯╰──────────────────────────────────────╯

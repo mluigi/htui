@@ -2495,6 +2495,11 @@ mod tests {
         assert_eq!(resolve(WORKSPACES_REQUIREMENTS, "j"), [Act::ListDown]);
         assert_eq!(resolve(WORKSPACES_REQUIREMENTS, "esc"), [Act::Back]);
         assert_eq!(resolve(WORKSPACES_REQUIREMENTS, "d"), []);
+        assert_eq!(resolve(WORKSPACES_REQUIREMENTS, "tab"), [Act::NextPane]);
+        assert_eq!(
+            resolve(WORKSPACES_REQUIREMENTS, "backspace"),
+            [Act::HistoryBack]
+        );
         assert_eq!(resolve(WORKSPACES_BROWSE, "s"), [Act::WorkspacesStop]);
         assert_eq!(resolve(WORKSPACES_BROWSE, "r"), [Act::WorkspacesResume]);
         assert_eq!(resolve(WORKSPACES_CONFIRM, "y"), [Act::ConfirmYes]);

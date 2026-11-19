@@ -21,7 +21,7 @@ use htui::ui::overlay::ConceptsSearch;
 use htui::ui::overlay::concepts_search::{
     INDEXING, LOADING, OWNER_DOCUMENT, changed, hit_row, idle, index_report, unavailable_status,
 };
-use htui::ui::tabs::{BacklogTab, ChatTab, RequirementsTab};
+use htui::ui::tabs::{BacklogTab, ChatTab, WorkspacesTab};
 use htui_agent::registry::DriverFactory;
 use htui_core::fixtures::ids;
 use htui_core::model::document::GOALS_KIND;
@@ -304,6 +304,7 @@ async fn enter_on_a_document_hit_reveals_its_owner_item() {
 
 #[tokio::test]
 async fn enter_on_a_requirement_hit_opens_it_in_the_requirements_tab() {
+    // MOD-118 M1 D13: the Workspaces tab's requirements sub-tab.
     let index = seeded().await;
     let mut harness = open(Some(Arc::clone(&index))).await;
     search(&mut harness, MIXED).await;
@@ -315,14 +316,13 @@ async fn enter_on_a_requirement_hit_opens_it_in_the_requirements_tab() {
     harness.key("enter");
     harness.drive_to_end().await;
     assert!(harness.app().overlays.is_empty());
-    assert_eq!(harness.app().tabs.active_id(), Some(RequirementsTab::ID));
+    assert_eq!(harness.app().tabs.active_id(), Some(WorkspacesTab::ID));
     let frame = harness.render();
-    // MOD-115 M3 L-req: the Requirements detail is a kit pane, titled `╭─ KEY `.
+    // The sub-tab's detail under the tree is titled by a rule, `─ KEY ─`.
     assert!(
-        frame.contains(&format!("\u{256d}\u{2500} {} ", hit.key)),
+        frame.contains(&format!("\u{2500} {} \u{2500}", hit.key)),
         "{frame}"
     );
-    assert!(!frame.contains("select a requirement"), "{frame}");
 }
 
 #[tokio::test]
