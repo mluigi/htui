@@ -23,24 +23,44 @@
 //!
 //! Every case uses a target of its own, and a guard removes its probe container and home volume
 //! even when the case fails.
+//!
+//! MOD-44 M2 T11: a run's container made with [`SessionMounts`] binds this box's relay socket at
+//! [`RELAY_SOCKET`]. An agent stand-in, carried into it by the session's decorator, starts this
+//! build's `htui mcp` from the relayed spec and lists htui's tools through the socket; against a
+//! relay of another `RELAY_VERSION` the helper exits 3. A second guard removes the run's
+//! container and volume.
 #![cfg(all(feature = "testkit", target_os = "linux"))]
 
+use std::collections::BTreeMap;
+use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::LazyLock;
+use std::process::{Command, ExitStatus, Stdio};
+use std::sync::{Arc, LazyLock};
+use std::time::Duration;
 
 use chrono::Utc;
 use htui_agent::docker::cli::DockerCli;
-use htui_agent::docker::container::{DockerHost, HostUser};
+use htui_agent::docker::container::{DockerHost, HostUser, RELAY_SOCKET, SessionMounts};
 use htui_agent::docker::probe::{ProbeRequest, probe_target, record_probe};
-use htui_agent::docker::{helper_cannot_run, home_volume, probe_name};
+use htui_agent::docker::{
+    HELPER_PATH, RUN_ROOT, helper_cannot_run, home_volume, probe_name, run_name,
+};
+use htui_agent::launch::ResolvedLaunch;
 use htui_core::fixtures::ids;
 use htui_core::model::{
-    BoxId, BoxProbe, BoxRow, NewChildBox, NewTarget, OsFamily, TargetBinding, TargetId, TargetKind,
-    TargetStatus,
+    BoxId, BoxProbe, BoxRow, NewChildBox, NewTarget, OsFamily, RunId, StepId, TargetBinding,
+    TargetId, TargetKind, TargetStatus, Transport,
 };
-use htui_core::store::{MemStore, WriteStore};
-use serde_json::json;
+use htui_core::prompt::render::HostnameLine;
+use htui_core::store::{MemStore, StepFence, WorkerStore as _, WriteStore};
+use htui_mcp::channel::{HandshakeLine, HandshakeReply};
+use htui_mcp::{ENV_ADDR, ENV_TOKEN, McpHost, RELAY_VERSION, Refusal, Token};
+use htui_orch::target::docker::relay_source;
+use htui_orch::tools::{ToolHost, ToolScope};
+use htui_store::Backend;
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
+use tokio::process::{Child, ChildStdout, Command as TokioCommand};
 
 /// One case at a time under `cargo test`: the cases share the daemon.
 static ONE_AT_A_TIME: LazyLock<tokio::sync::Mutex<()>> =
@@ -323,4 +343,315 @@ async fn a_musl_image_fails_with_helper_cannot_run() {
         "{err}"
     );
     assert!(!has_container(&rig.program, &probe_name(rig.target)));
+}
+
+// -- MOD-44 M2 T11: an agent in the container reaches this box's relay -------------------------
+
+/// The budget of one exchange with `htui mcp` in the container, and of its exit.
+const RELAY_BUDGET: Duration = Duration::from_secs(60);
+
+/// A scope for the relay's one session (`mcp_stdio`'s).
+fn scope() -> ToolScope {
+    ToolScope {
+        run_id: RunId::new(),
+        step_id: StepId::new(),
+        project_id: ids::PROJECT_HTUI,
+        workspace_id: None,
+        item_id: None,
+        box_id: ids::BOX,
+        user: ids::USER,
+        fence: StepFence::Unleased,
+        output_kind: None,
+        hostname: HostnameLine::Omitted,
+        command_queue: false,
+        cwd: std::env::temp_dir(),
+        extra_dirs: Vec::new(),
+        transport: Transport::Acp,
+        toolbox_writes: false,
+    }
+}
+
+/// Removes a run's container and its volume, even when the case fails. Declared after the
+/// [`Rig`], so it is dropped first: the container holds the home volume the rig removes.
+struct RunGuard {
+    program: PathBuf,
+    run: RunId,
+}
+
+impl Drop for RunGuard {
+    fn drop(&mut self) {
+        let name = run_name(self.run);
+        for args in [
+            &["rm", "-f", name.as_str()][..],
+            &["volume", "rm", "-f", name.as_str()],
+        ] {
+            let _ = Command::new(&self.program)
+                .args(args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+    }
+}
+
+impl Rig {
+    /// The target probed into the live image through this build's `htui`, and recorded: its
+    /// binding, which now carries the image's digest.
+    async fn probed_binding(&self, host: &DockerHost) -> TargetBinding {
+        let agents = self.agents().await;
+        let outcome = probe_target(host, &self.request(agents.clone())).await;
+        record_probe(
+            &self.store,
+            host,
+            &self.binding,
+            &agents,
+            &outcome,
+            Utc::now(),
+        )
+        .await
+        .expect("recorded");
+        outcome.expect("the probe succeeds");
+        self.store
+            .target_binding(self.target)
+            .await
+            .expect("MemStore never fails a read")
+            .expect("the target is there")
+    }
+}
+
+/// `launch`, carried into `run`'s container by its session's decorator (MOD-44 P21) at
+/// [`RUN_ROOT`], spawned on this box as an adapter would: the client's values in its environment,
+/// htui's own names never.
+fn spawn_in(host: &DockerHost, run: RunId, launch: &ResolvedLaunch) -> (Child, Vec<String>) {
+    let session = host.session(run).expect("a host with sessions");
+    let wrapped = session
+        .decorator
+        .wrap(launch, Path::new(RUN_ROOT), true)
+        .expect("the launch is carried into the container");
+    let mut command = TokioCommand::new(&wrapped.local.command);
+    command
+        .args(&wrapped.local.args)
+        .envs(&wrapped.local.env)
+        .current_dir(&wrapped.local_cwd)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    for name in htui_core::secret::HTUI_OWN_ENV {
+        command.env_remove(name);
+    }
+    let child = command.spawn().expect("the docker client spawns");
+    (child, wrapped.local.args)
+}
+
+/// One request in, its response out, within [`RELAY_BUDGET`].
+async fn exchange(
+    child: &mut Child,
+    stdout: &mut Lines<BufReader<ChildStdout>>,
+    request: Value,
+) -> Value {
+    let stdin = child.stdin.as_mut().expect("stdin is piped");
+    stdin
+        .write_all(format!("{request}\n").as_bytes())
+        .await
+        .expect("write");
+    stdin.flush().await.expect("flush");
+    let line = tokio::time::timeout(RELAY_BUDGET, stdout.next_line())
+        .await
+        .expect("an answer in time")
+        .expect("read")
+        .expect("a line before EOF");
+    let answer: Value = serde_json::from_str(&line).expect("a JSON line");
+    assert_eq!(answer["id"], request["id"], "{answer}");
+    answer
+}
+
+/// Closes stdin and waits for the client: its exit status and its whole stderr.
+async fn finish(mut child: Child) -> (ExitStatus, String) {
+    drop(child.stdin.take());
+    let output = tokio::time::timeout(RELAY_BUDGET, child.wait_with_output())
+        .await
+        .expect("the client exits in time")
+        .expect("wait");
+    (
+        output.status,
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    )
+}
+
+/// MOD-44 P24: an agent stand-in in a run's container starts `/opt/htui/bin/htui mcp` from the
+/// relayed spec, through the session's decorator, and lists htui's tools over
+/// `/opt/htui/mcp.sock`, this box's listener socket bound into the container. The token rides in
+/// the client's environment, never on its argv.
+#[tokio::test]
+#[ignore = "needs a docker daemon; run on a host with docker"]
+async fn an_agent_in_the_container_lists_the_tools_through_the_relay() {
+    let _turn = ONE_AT_A_TIME.lock().await;
+    let Some(program) =
+        docker_or_skip("an_agent_in_the_container_lists_the_tools_through_the_relay")
+    else {
+        return;
+    };
+    let rig = Rig::new(program, image_from(IMAGE_VAR, DEFAULT_IMAGE)).await;
+    let tools = Arc::new(
+        McpHost::new(Backend::memory(MemStore::demo()))
+            .expect("a host")
+            .with_binary(PathBuf::from(HTUI)),
+    );
+    let host = rig.host().with_sessions(SessionMounts {
+        relay: Some(relay_source(Arc::clone(&tools) as Arc<dyn ToolHost>)),
+        run_dirs: rig.scratch.path().join("sessions"),
+    });
+    let binding = rig.probed_binding(&host).await;
+    let run = RunId::new();
+    let _guard = RunGuard {
+        program: rig.program.clone(),
+        run,
+    };
+    host.ensure_run(&binding, run)
+        .await
+        .expect("the run's container is made");
+    let session = host.session(run).expect("a host with sessions");
+    let relay = session.relay.expect("the relay is mounted");
+    assert_eq!(
+        (relay.binary.as_str(), relay.address.as_str()),
+        (HELPER_PATH, RELAY_SOCKET)
+    );
+
+    let lease = tools.open(scope()).expect("a lease");
+    let spec = tools.relayed(&lease.spec, &relay.binary, &relay.address);
+    assert_eq!(spec.command, HELPER_PATH);
+    assert_eq!(spec.args, ["mcp"]);
+    assert_eq!(
+        spec.env.get(ENV_ADDR).map(String::as_str),
+        Some(RELAY_SOCKET)
+    );
+    let token = spec.env[ENV_TOKEN].clone();
+    assert_eq!(token, lease.spec.env[ENV_TOKEN], "the token is the lease's");
+
+    let launch = ResolvedLaunch {
+        command: spec.command.clone(),
+        args: spec.args.clone(),
+        env: spec.env.clone(),
+        env_remove: Vec::new(),
+    };
+    let (mut child, argv) = spawn_in(&host, run, &launch);
+    assert!(
+        argv.iter().all(|arg| !arg.contains(&token)),
+        "the token is never an argument: {argv:?}"
+    );
+    let mut stdout = BufReader::new(child.stdout.take().expect("stdout is piped")).lines();
+    let init = exchange(
+        &mut child,
+        &mut stdout,
+        json!({"jsonrpc": "2.0", "id": 0, "method": "initialize",
+               "params": {"protocolVersion": "2025-11-25", "capabilities": {},
+                          "clientInfo": {"name": "docker_live"}}}),
+    )
+    .await;
+    assert_eq!(init["result"]["serverInfo"]["name"], "htui", "{init}");
+    let list = exchange(
+        &mut child,
+        &mut stdout,
+        json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}),
+    )
+    .await;
+    let names: Vec<&str> = list["result"]["tools"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{list}"))
+        .iter()
+        .filter_map(|tool| tool["name"].as_str())
+        .collect();
+    assert!(names.contains(&"box_profile"), "{names:?}");
+    drop(stdout);
+    let (status, stderr) = finish(child).await;
+    assert_eq!(status.code(), Some(0), "{status}; stderr: {stderr}");
+
+    drop(lease);
+    host.remove_run(run).await.expect("the run is removed");
+    assert!(!has_container(&rig.program, &run_name(run)));
+}
+
+/// MOD-11 B-12 across the mount: a relay on this box whose `RELAY_VERSION` is not the helper's
+/// refuses the handshake, and `htui mcp` in the container exits 3 with the reason on stderr. The
+/// relay is a stand-in that answers the version refusal an older or newer htui would.
+#[tokio::test]
+#[ignore = "needs a docker daemon; run on a host with docker"]
+async fn a_mismatched_relay_version_exits_3_in_the_container() {
+    let _turn = ONE_AT_A_TIME.lock().await;
+    let Some(program) = docker_or_skip("a_mismatched_relay_version_exits_3_in_the_container")
+    else {
+        return;
+    };
+    let rig = Rig::new(program, image_from(IMAGE_VAR, DEFAULT_IMAGE)).await;
+    let socket_dir = rig.scratch.path().join("relay");
+    std::fs::create_dir_all(&socket_dir).expect("a directory");
+    let socket = socket_dir.join("s");
+    let listener = UnixListener::bind(&socket).expect("the stand-in relay binds");
+    let other = "0.0.0+relay.0".to_owned();
+    let answer = other.clone();
+    let stand_in = std::thread::spawn(move || {
+        let (stream, _) = listener.accept().expect("the helper connects");
+        let mut reader = std::io::BufReader::new(stream.try_clone().expect("a second handle"));
+        let mut line = String::new();
+        std::io::BufRead::read_line(&mut reader, &mut line).expect("the handshake line");
+        let hello: HandshakeLine = serde_json::from_str(&line).expect("a handshake");
+        let reply = HandshakeReply {
+            ok: false,
+            reason: Some(
+                Refusal::Version {
+                    host: answer,
+                    relay: hello.version.clone(),
+                }
+                .to_string(),
+            ),
+        };
+        let mut bytes = serde_json::to_vec(&reply).expect("the reply serialises");
+        bytes.push(b'\n');
+        std::io::Write::write_all(&mut &stream, &bytes).expect("the reply is written");
+        hello
+    });
+    let path = socket.to_string_lossy().into_owned();
+    let host = rig.host().with_sessions(SessionMounts {
+        relay: Some(Arc::new(move || Ok(Some(path.clone())))),
+        run_dirs: rig.scratch.path().join("sessions"),
+    });
+    let binding = rig.probed_binding(&host).await;
+    let run = RunId::new();
+    let _guard = RunGuard {
+        program: rig.program.clone(),
+        run,
+    };
+    host.ensure_run(&binding, run)
+        .await
+        .expect("the run's container is made");
+
+    let token = Token::mint();
+    let launch = ResolvedLaunch {
+        command: HELPER_PATH.to_owned(),
+        args: vec!["mcp".to_owned()],
+        env: BTreeMap::from([
+            (ENV_ADDR.to_owned(), RELAY_SOCKET.to_owned()),
+            (ENV_TOKEN.to_owned(), token.as_str().to_owned()),
+        ]),
+        env_remove: Vec::new(),
+    };
+    let (child, _) = spawn_in(&host, run, &launch);
+    let (status, stderr) = finish(child).await;
+    assert_eq!(status.code(), Some(3), "{status}; stderr: {stderr}");
+    assert!(stderr.contains("version mismatch"), "{stderr}");
+    assert!(
+        stderr.contains(&other),
+        "the host's version is named: {stderr}"
+    );
+    assert!(
+        !stderr.contains(token.as_str()),
+        "stderr never names the token"
+    );
+    let hello = stand_in.join().expect("the stand-in relay answered");
+    assert_eq!(hello.version, RELAY_VERSION, "the helper is this build");
+    assert_eq!(hello.token, token.as_str());
+
+    host.remove_run(run).await.expect("the run is removed");
 }
