@@ -61,7 +61,8 @@ use htui_core::model::{
 };
 use htui_core::store::{
     CasOutcome, ReadStore as _, Result, StoreError, WriteStore as _, already_exists,
-    invalid_area_code, requirement_withdrawn,
+    invalid_area_code, requirement_child_area, requirement_refines_outside_reach,
+    requirement_withdrawn,
 };
 use htui_store::{Backend, DATABASE_UNREACHABLE, Writer};
 use std::collections::HashMap;
@@ -340,15 +341,33 @@ pub fn not_the_maintainer(project: &str) -> String {
 /// names). Each is rendered from the error `serve` builds, so the two cannot drift apart. Anything
 /// else may follow a COMMIT whose answer was lost, and the tab keeps hedging it. That includes a
 /// read failed on the way to the insert, whose sentence is the insert's own.
+///
+/// R1 F5: a nested mint (`parent`: the key and area code of the requirement it refines) is also
+/// refused before the insert for a parent out of reach, an area other than the parent's, or a
+/// withdrawn parent (MOD-149 D4).
 #[must_use]
-pub fn mint_refused(message: &str, project: &str, area: RequirementAreaId) -> bool {
+pub fn mint_refused(
+    message: &str,
+    project: &str,
+    area: RequirementAreaId,
+    parent: Option<(&str, &str)>,
+) -> bool {
+    let nested = parent.into_iter().flat_map(|(key, code)| {
+        [
+            requirement_refines_outside_reach(key),
+            requirement_child_area(key, code),
+            requirement_withdrawn(key),
+        ]
+        .map(StoreError::Constraint)
+    });
     [
         offline(),
         blank_body(),
         area_not_found(area),
         StoreError::Constraint(not_the_maintainer(project)),
     ]
-    .iter()
+    .into_iter()
+    .chain(nested)
     .any(|refusal| refusal.to_string() == message)
 }
 
@@ -2478,7 +2497,7 @@ mod tests {
                 "agy"
             };
             assert!(
-                mint_refused(&message, slug, ids::AREA_ENT),
+                mint_refused(&message, slug, ids::AREA_ENT, None),
                 "{why}: {message}"
             );
         }
@@ -2486,13 +2505,72 @@ mod tests {
         assert!(!mint_refused(
             "store unreachable: connection reset",
             "htui",
-            ids::AREA_ENT
+            ids::AREA_ENT,
+            None
         ));
         let theirs = StoreError::Constraint(not_the_maintainer("agy")).to_string();
         assert!(
-            !mint_refused(&theirs, "htui", ids::AREA_ENT),
+            !mint_refused(&theirs, "htui", ids::AREA_ENT, None),
             "another project's gate"
         );
+    }
+
+    /// R1 F5 (MOD-149 D4): the three refusals a nested mint gets before its insert, a parent out
+    /// of reach, a child in another area than its parent's and a withdrawn parent, are refusals
+    /// too, named by the parent the form nests under; another parent's are not.
+    #[tokio::test]
+    async fn mint_refused_knows_a_nested_mint_s_refusals() {
+        let backend = demo();
+        let scope = platform_scope(&backend).await;
+        let mut data = fixtures::demo_data();
+        for row in &mut data.requirements {
+            if row.id == ids::REQ_ENT_2 {
+                row.state = RequirementState::Withdrawn;
+            }
+        }
+        let withdrawn = Backend::memory(MemStore::from_demo(data));
+        let cases = [
+            (
+                "a parent out of reach",
+                &backend,
+                ids::AREA_ENT,
+                ids::REQ_DRV_1,
+                ("R-DRV-1", "DRV"),
+            ),
+            (
+                "another area than the parent's",
+                &backend,
+                ids::AREA_STO,
+                ids::REQ_ENT_1,
+                ("R-ENT-1", "ENT"),
+            ),
+            (
+                "a withdrawn parent",
+                &withdrawn,
+                ids::AREA_ENT,
+                ids::REQ_ENT_2,
+                ("R-ENT-2", "ENT"),
+            ),
+        ];
+        for (why, backend, area, parent, named) in cases {
+            let request = mint_under(&scope, ids::PROJECT_HTUI, area, parent);
+            let StoreReply::Failed { message, .. } = store_worker::serve(backend, &request).await
+            else {
+                panic!("{why}: the mint is refused")
+            };
+            assert!(
+                mint_refused(&message, "htui", area, Some(named)),
+                "{why}: {message}"
+            );
+            assert!(
+                !mint_refused(&message, "htui", area, Some(("R-STO-1", "STO"))),
+                "{why}: another parent's"
+            );
+            assert!(
+                !mint_refused(&message, "htui", area, None),
+                "{why}: top-level"
+            );
+        }
     }
 
     #[tokio::test]

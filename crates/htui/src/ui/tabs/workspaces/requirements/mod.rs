@@ -489,7 +489,7 @@ impl RequirementsView {
     }
 
     /// `a`, `n`, `e` or `W`, checked in order: a write in flight; offline; not the maintainer;
-    /// a withdrawn requirement for an amend or withdraw. None of these sends anything. `a` needs
+    /// a withdrawn requirement for a nested mint (R1 F5), an amend or a withdraw. None of these sends anything. `a` needs
     /// no row; `n` on an area mints top-level in it and on a requirement (or a link row under
     /// one) nests under it (D12); `e` and `W` act on the row's requirement.
     fn write_key(&mut self, act: Act, ctx: &Ctx<'_>) {
@@ -530,6 +530,11 @@ impl RequirementsView {
                 let Some(parent) = row.anchor().and_then(|id| snapshot.requirement(id)) else {
                     return;
                 };
+                // R1 F5: nothing nests under a withdrawn requirement, as `e` and `W` refuse it.
+                if parent.state == RequirementState::Withdrawn {
+                    ctx.emit(Action::Error(requirement_withdrawn(&parent.key)));
+                    return;
+                }
                 Mode::Requirement(RequirementForm::mint_under(
                     project,
                     parent.area_id,
@@ -985,16 +990,26 @@ impl RequirementsView {
         }
     }
 
-    /// Whether a mint's `Failed` is a refusal the worker gave before the insert.
+    /// Whether a mint's `Failed` is a refusal the worker gave before the insert (R1 F5: a nested
+    /// mint's named by its parent's key and area code).
     fn mint_refused(&self, message: &str) -> bool {
         let Mode::Requirement(RequirementForm {
-            target: FormTarget::Mint { project, area, .. },
+            target:
+                FormTarget::Mint {
+                    project,
+                    area,
+                    code,
+                    refines,
+                },
             ..
         }) = &self.mode
         else {
             return false;
         };
-        mint_refused(message, &self.label(*project), *area)
+        let parent = refines
+            .as_ref()
+            .map(|(_, key)| (key.as_str(), code.as_str()));
+        mint_refused(message, &self.label(*project), *area, parent)
     }
 
     /// A `RequirementsStale` over the write in flight (the old tab's `stale`).
@@ -2678,6 +2693,67 @@ pub(crate) mod tests {
             ),
             "a refused read is read again"
         );
+    }
+
+    /// MOD-59 re-review L2 (the Requirements tab's, ported): a mint refused before its insert is
+    /// a plain refusal: the message as the store gave it, the draft kept, no re-read. R1 F5: so
+    /// are a nested mint's three refusals (MOD-149 D4), named by the parent it nests under.
+    #[tokio::test]
+    async fn a_mint_refused_before_its_insert_is_a_plain_refusal() {
+        use htui_core::store::{requirement_child_area, requirement_refines_outside_reach};
+        let (snapshot, bench) = bench().await;
+        let top = [
+            StoreError::Unreachable(DATABASE_UNREACHABLE.to_owned()),
+            StoreError::Constraint(not_the_maintainer("htui")),
+            StoreError::Constraint(requirements::BLANK_BODY.to_owned()),
+            StoreError::NotFound {
+                entity: "requirement_area",
+                id: ids::AREA_ENT.to_string(),
+            },
+        ]
+        .map(|refusal| (None, refusal));
+        let nested = [
+            requirement_refines_outside_reach("R-DRV-1"),
+            requirement_child_area("R-DRV-1", "DRV"),
+            requirement_withdrawn("R-DRV-1"),
+        ]
+        .map(|refusal| (Some(ids::REQ_DRV_1), StoreError::Constraint(refusal)));
+        for (parent, refusal) in top.into_iter().chain(nested) {
+            let message = refusal.to_string();
+            let mut view = bench.view(snapshot.clone());
+            if let Some(parent) = parent {
+                view.owner = Some(Owner::Project(ids::PROJECT_AGY));
+                view.selected = Some(Row::Requirement(parent));
+            } else {
+                view.selected = Some(Row::Area(ids::AREA_ENT));
+            }
+            let name = mint(&bench, &mut view, "Never written.");
+            bench.reply(
+                &mut view,
+                &StoreReply::Failed {
+                    request: name,
+                    message: message.clone(),
+                },
+            );
+            assert_eq!(view.busy, None, "{message}");
+            assert_eq!(view.notice, Some(Notice::Error(message.clone())));
+            assert_eq!(draft(&view), Some("Never written."), "{message}");
+            let sent = bench.emit.take();
+            assert!(requests(&sent).is_empty(), "{message}: {sent:?}");
+        }
+    }
+
+    /// R1 F5: `n` on a withdrawn requirement is refused here, as `e` and `W` are: nothing nests
+    /// under it and nothing is sent.
+    #[tokio::test]
+    async fn n_on_a_withdrawn_requirement_is_refused_here() {
+        let (snapshot, bench) = bench().await;
+        let mut view = bench.view(with_ent_1(snapshot, 2, RequirementState::Withdrawn));
+        bench.key(&mut view, KeyCode::Char('n'));
+        let sent = bench.emit.take();
+        assert_eq!(errors(&sent), [requirement_withdrawn("R-ENT-1").as_str()]);
+        assert!(requests(&sent).is_empty(), "{sent:?}");
+        assert!(matches!(view.mode, Mode::Browse), "no form opened");
     }
 
     /// The filter's hint names a rebound submit key.
