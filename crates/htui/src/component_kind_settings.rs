@@ -48,11 +48,11 @@ pub async fn serve(backend: &Backend, request: &StoreRequest) -> StoreResult<Sto
     let written = match request {
         StoreRequest::ComponentKinds => return read(&writer).await,
         StoreRequest::AddComponentKind { new } => writer
-            .add_component_kind(new.clone())
+            .add_component_kind((**new).clone())
             .await
             .map(|row| StoreReply::ComponentKindSaved(Box::new(row))),
         StoreRequest::EditComponentKind { id, expected, spec } => writer
-            .edit_component_kind(*id, *expected, spec.clone())
+            .edit_component_kind(*id, *expected, (**spec).clone())
             .await
             .map(|outcome| match outcome {
                 CasOutcome::Applied(row) => StoreReply::ComponentKindSaved(Box::new(row)),
@@ -198,9 +198,12 @@ mod tests {
         let id = new.id;
 
         let row = saved(
-            serve(&backend, &StoreRequest::AddComponentKind { new })
-                .await
-                .expect("the add is served"),
+            serve(
+                &backend,
+                &StoreRequest::AddComponentKind { new: Box::new(new) },
+            )
+            .await
+            .expect("the add is served"),
         );
 
         assert_eq!((row.id, row.slug.as_str()), (id, "my-postgres"));
@@ -219,9 +222,12 @@ mod tests {
         let before = catalogue(&backend).await.0;
         let new = new_kind(&backend, "postgres").await;
 
-        let reply = serve(&backend, &StoreRequest::AddComponentKind { new })
-            .await
-            .expect("served");
+        let reply = serve(
+            &backend,
+            &StoreRequest::AddComponentKind { new: Box::new(new) },
+        )
+        .await
+        .expect("served");
 
         assert_eq!(
             failed(reply, "add_component_kind"),
@@ -243,7 +249,7 @@ mod tests {
                 &StoreRequest::EditComponentKind {
                     id: before.id,
                     expected: before.updated_at,
-                    spec,
+                    spec: Box::new(spec),
                 },
             )
             .await
@@ -272,7 +278,7 @@ mod tests {
             &StoreRequest::EditComponentKind {
                 id: before.id,
                 expected: before.updated_at - Duration::seconds(1),
-                spec,
+                spec: Box::new(spec),
             },
         )
         .await
@@ -298,7 +304,7 @@ mod tests {
             &StoreRequest::EditComponentKind {
                 id: before.id,
                 expected: before.updated_at,
-                spec,
+                spec: Box::new(spec),
             },
         )
         .await
@@ -313,9 +319,12 @@ mod tests {
         let backend = demo();
         let new = new_kind(&backend, "my-postgres").await;
         let id = new.id;
-        serve(&backend, &StoreRequest::AddComponentKind { new })
-            .await
-            .expect("the add is served");
+        serve(
+            &backend,
+            &StoreRequest::AddComponentKind { new: Box::new(new) },
+        )
+        .await
+        .expect("the add is served");
 
         let reply = serve(&backend, &StoreRequest::DeleteComponentKind { id })
             .await
@@ -410,12 +419,12 @@ mod tests {
         for request in [
             StoreRequest::ComponentKinds,
             StoreRequest::AddComponentKind {
-                new: new_kind(&demo, "my-postgres").await,
+                new: Box::new(new_kind(&demo, "my-postgres").await),
             },
             StoreRequest::EditComponentKind {
                 id: postgres.id,
                 expected: postgres.updated_at,
-                spec: postgres.spec.clone(),
+                spec: Box::new(postgres.spec.clone()),
             },
             StoreRequest::DeleteComponentKind { id: postgres.id },
             StoreRequest::SetComponentCatalogueUrl { url: None },
@@ -446,7 +455,7 @@ mod tests {
         let requests = [
             StoreRequest::ComponentKinds,
             StoreRequest::AddComponentKind {
-                new: NewComponentKind {
+                new: Box::new(NewComponentKind {
                     id,
                     slug: String::new(),
                     spec: htui_core::model::component_kind::bundled()
@@ -455,14 +464,16 @@ mod tests {
                         .expect("the bundled file has kinds")
                         .1
                         .clone(),
-                },
+                }),
             },
             StoreRequest::EditComponentKind {
                 id,
                 expected: chrono::Utc::now(),
-                spec: htui_core::model::component_kind::bundled().kinds[0]
-                    .1
-                    .clone(),
+                spec: Box::new(
+                    htui_core::model::component_kind::bundled().kinds[0]
+                        .1
+                        .clone(),
+                ),
             },
             StoreRequest::DeleteComponentKind { id },
             StoreRequest::SetComponentCatalogueUrl { url: None },

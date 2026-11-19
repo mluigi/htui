@@ -503,8 +503,8 @@ pub enum StoreRequest {
     /// Answered with [`StoreReply::ComponentKindSaved`], or [`StoreReply::Failed`] carrying the
     /// store's sentence byte for byte (B-11).
     AddComponentKind {
-        /// The kind to insert; checked again by the store.
-        new: NewComponentKind,
+        /// The kind to insert; checked again by the store. Boxed: a spec is large.
+        new: Box<NewComponentKind>,
     },
     /// Replace one kind's spec under compare-and-set on `updated_at` (D11); never its slug.
     /// Answered with [`StoreReply::ComponentKindSaved`], [`StoreReply::ComponentKindStale`] for a
@@ -514,8 +514,8 @@ pub enum StoreRequest {
         id: ComponentKindId,
         /// `updated_at` as a catalogue reply answered it, never a built one (MOD-40 F-17).
         expected: DateTime<Utc>,
-        /// The whole spec as the form left it.
-        spec: ComponentKindSpec,
+        /// The whole spec as the form left it. Boxed: a spec is large.
+        spec: Box<ComponentKindSpec>,
     },
     /// Delete one person's kind (D11). Answered with [`StoreReply::ComponentKindDeleted`], or
     /// `Failed` carrying the store's sentence (a bundled kind, D11).
@@ -8456,11 +8456,11 @@ mod tests {
             (StoreRequest::ComponentKinds, "component_kinds"),
             (
                 StoreRequest::AddComponentKind {
-                    new: NewComponentKind {
+                    new: Box::new(NewComponentKind {
                         id: kind,
                         slug: "mine".to_owned(),
                         spec: spec.clone(),
-                    },
+                    }),
                 },
                 "add_component_kind",
             ),
@@ -8468,7 +8468,7 @@ mod tests {
                 StoreRequest::EditComponentKind {
                     id: kind,
                     expected: Utc::now(),
-                    spec,
+                    spec: Box::new(spec),
                 },
                 "edit_component_kind",
             ),
