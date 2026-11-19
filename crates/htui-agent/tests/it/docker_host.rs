@@ -386,6 +386,45 @@ async fn a_failed_create_is_dockers_line() {
     assert!(err.contains("boom\\u{1b}[2J"), "{err}");
 }
 
+/// MOD-44 R1 A-M2: a root `chown` that fails removes the container it was for (its volume keeps
+/// the clone), so the next `ensure_run` makes it again and chowns it, instead of reusing a
+/// container whose volumes stay root's.
+#[tokio::test]
+async fn a_failed_chown_removes_the_container_and_the_next_ensure_makes_it_again() {
+    let rig = Rig::new();
+    let run = run_id(1);
+    let name = run_name(run);
+    rig.fake.fail_next(
+        "exec",
+        1,
+        "chown: changing ownership of '/htui': Operation not permitted\n",
+    );
+
+    let err = rig
+        .host()
+        .ensure_run(&probed(), run)
+        .await
+        .expect_err("the chown fails");
+    assert!(err.contains("chown"), "{err}");
+    assert_eq!(rig.fake.status(&name), None, "the container is gone");
+    assert!(
+        rig.fake.volumes().contains(&name),
+        "the run volume is kept: {:?}",
+        rig.fake.volumes()
+    );
+    let made = rig.fake.calls().len();
+
+    rig.host().ensure_run(&probed(), run).await.expect("again");
+    let calls = rig.fake.calls();
+    assert_eq!(rig.fake.status(&name).as_deref(), Some("running"));
+    assert_eq!(
+        calls.last().map(|call| call[..4].to_vec()),
+        Some(strings(&["exec", "-u", "0:0", &name])),
+        "the new container is chowned: {:?}",
+        &calls[made..]
+    );
+}
+
 #[tokio::test]
 async fn remove_run_is_idempotent() {
     let rig = Rig::new();

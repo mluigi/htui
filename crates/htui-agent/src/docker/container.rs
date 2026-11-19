@@ -555,6 +555,10 @@ impl DockerHost {
     /// `run -d` for `spec`, then the one root exec that hands the volume roots to this box's
     /// user (a new named volume is mounted root-owned). A name already in use is
     /// [`Started::NameInUse`], for the caller to inspect.
+    ///
+    /// A `chown` that fails (or cannot run) removes the container again (`rm -f`; its volumes
+    /// stay): left running, the next [`ensure_run`](Self::ensure_run) would use it with volumes
+    /// that stay root's for good (MOD-44 R1 A-M2).
     pub(crate) async fn start_container(&self, spec: &ContainerSpec) -> Result<Started, String> {
         let out = self.call("run", self.create_argv(spec)).await?;
         if !out.ok() {
@@ -569,11 +573,20 @@ impl DockerHost {
             .map(str::to_owned)
             .to_vec();
         argv.extend(spec.volumes.iter().map(|(_, at)| at.clone()));
-        let out = self.call("exec chown", argv).await?;
-        if !out.ok() {
-            return Err(failure("exec chown", &out, &spec.name));
+        let failed = match self.call("exec chown", argv).await {
+            Ok(out) if out.ok() => return Ok(Started::Made),
+            Ok(out) => failure("exec chown", &out, &spec.name),
+            Err(err) => err,
+        };
+        if let Err(error) = self.remove_container(&spec.name).await {
+            tracing::warn!(
+                container = %spec.name,
+                %error,
+                "a container whose volumes could not be handed to this box's user was not \
+                 removed; the next ensure of its run may use it"
+            );
         }
-        Ok(Started::Made)
+        Err(failed)
     }
 
     fn run_labels(&self, target: TargetId, run: RunId) -> Vec<(String, String)> {
