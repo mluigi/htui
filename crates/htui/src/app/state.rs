@@ -598,6 +598,9 @@ pub struct App {
     pub(super) recording: bool,
     /// MOD-115 M2 §8: set by `history.back`/`forward`, so the move itself is not recorded.
     pub(super) history_move: bool,
+    /// MOD-118 M1 D9: set by `reveal`, taken by `recorded`, which then records with
+    /// `History::jump`: every jump is a place (R-TUI-13), a cursor-only one too.
+    pub(super) jumped: bool,
     /// MOD-115 M2 §7: the seam being dragged, from its `Down` to its `Up`.
     pub(super) drag: Option<SeamDrag>,
     /// MOD-74 D1, MOD-115 M2 MD8: the tab whose own gesture holds the mouse (its
@@ -680,6 +683,7 @@ impl App {
             history: History::default(),
             recording: false,
             history_move: false,
+            jumped: false,
             drag: None,
             mouse_view: None,
         }
@@ -743,21 +747,29 @@ impl App {
 
     /// Runs `step` and records the move it made (MOD-115 M2 D5): when the coarse place changed,
     /// the place left goes on the history. Nested calls (the `update`s a key drains) only run,
-    /// and a `history.back`/`forward` is not recorded.
+    /// and a `history.back`/`forward` is not recorded. A step that revealed (MOD-118 M1 D9)
+    /// records with [`History::jump`]: any change of place, the cursor's too, is one.
     pub(super) fn recorded(&mut self, step: impl FnOnce(&mut Self)) {
         if self.recording {
             step(self);
             return;
         }
         self.recording = true;
+        // A reveal made outside a recorded step leaves no flag behind for this one.
+        self.jumped = false;
         let before = self.here();
         step(self);
         self.recording = false;
+        let jumped = std::mem::take(&mut self.jumped);
         if std::mem::take(&mut self.history_move) {
             return;
         }
         if let (Some(before), Some(after)) = (before, self.here()) {
-            self.history.record(before, &after);
+            if jumped {
+                self.history.jump(before, &after);
+            } else {
+                self.history.record(before, &after);
+            }
         }
     }
 
