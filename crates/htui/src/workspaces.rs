@@ -7,8 +7,8 @@
 //! its stop row, as [`WorkspaceRunCounts`]), the default target its scope row names or inherits,
 //! and per project the items by state, the running runs and the rows waiting on a person (the
 //! rows the header's `⚠ n waiting` counts), and its stop report ([`stop_report::report`], MOD-116
-//! M2 D5). Offline there is no writer and the read is refused with `DATABASE_UNREACHABLE`:
-//! `workspace_stop` is not mirrored.
+//! M2 D5), and its components (MOD-117 M2 D13). Offline there is no writer and the read is
+//! refused with `DATABASE_UNREACHABLE`: neither `workspace_stop` nor `component` is mirrored.
 //!
 //! MOD-116 M2 D4: [`serve`] also answers the two writes, [`StoreRequest::StopWorkspaces`] and
 //! [`StoreRequest::ResumeWorkspace`], through the writer as this user at the worker's clock, each
@@ -23,10 +23,11 @@ use std::path::{Path, PathBuf};
 use chrono::Utc;
 use htui_core::model::document::GOALS_KIND;
 use htui_core::model::{
-    ItemFilter, ItemState, ProjectId, RunStatus, Scope, WorkspaceId, WorkspaceRunCounts,
+    ItemFilter, ItemState, ProjectId, RunStatus, Scope, WorkspaceComponents, WorkspaceId,
+    WorkspaceRunCounts,
 };
 use htui_core::seed;
-use htui_core::store::{ReadStore, Result, StoreError, WriteStore};
+use htui_core::store::{ComponentStore as _, ReadStore, Result, StoreError, WriteStore};
 use htui_store::{Backend, DATABASE_UNREACHABLE, Writer};
 
 use crate::hierarchy::{self, HierarchySnapshot};
@@ -53,6 +54,9 @@ pub struct WorkspaceOverview {
     /// MOD-116 M2 D5: the workspace's stop report (`stop_report::report`), its live steps' agents
     /// named.
     pub report: Report,
+    /// MOD-117 M2 D13: the workspace's components, their uses and its member projects, as the
+    /// components sub-tab and the overview's component lines read them.
+    pub components: WorkspaceComponents,
 }
 
 /// Where a workspace's runs go by default (D7): the target its scope row names, or the Settings
@@ -284,6 +288,7 @@ async fn overview(
             waiting: waiting.iter().filter(|row| row.project == project).count(),
         })
         .collect();
+    let components = writer.workspace_components(workspace).await?;
 
     Ok(Some(WorkspaceOverview {
         tree,
@@ -293,6 +298,7 @@ async fn overview(
         default_target,
         projects,
         report,
+        components,
     }))
 }
 
@@ -634,6 +640,70 @@ mod tests {
                 .collect::<Vec<_>>(),
             [(ids::RUN_8, RunResume::NoBox)]
         );
+    }
+
+    /// MOD-117 M2 D13: the overview carries the workspace's components as the store reads them:
+    /// none in the demo, then the one added.
+    #[tokio::test]
+    async fn the_overview_carries_the_workspace_components() {
+        use htui_core::model::{ComponentId, ComponentPort, NewComponent};
+        use htui_core::store::{ComponentKindStore as _, ComponentStore as _};
+
+        let backend = Backend::memory(MemStore::demo());
+        let home = tempfile::tempdir().expect("a throwaway home");
+        let before = overview_of(&backend, ids::WORKSPACE_PLATFORM, home.path())
+            .await
+            .expect("Platform exists");
+        assert!(before.components.components.is_empty());
+        assert_eq!(before.components.workspace_id, ids::WORKSPACE_PLATFORM);
+        assert_eq!(
+            before
+                .components
+                .projects
+                .iter()
+                .map(|project| project.id)
+                .collect::<Vec<_>>(),
+            [ids::PROJECT_HTUI, ids::PROJECT_AGY]
+        );
+
+        let writer = backend.writer().expect("a memory backend writes");
+        let kind = writer
+            .component_kinds()
+            .await
+            .expect("a memory read")
+            .into_iter()
+            .find(|kind| kind.slug == "postgres")
+            .expect("postgres is bundled");
+        writer
+            .add_component(NewComponent {
+                id: ComponentId::new(),
+                workspace_id: ids::WORKSPACE_PLATFORM,
+                project_id: None,
+                name: "db".to_owned(),
+                kind_id: kind.id,
+                version: "18".to_owned(),
+                containers: vec!["main".to_owned()],
+                services: Vec::new(),
+                ports: vec![ComponentPort {
+                    container: "main".to_owned(),
+                    port: "db".to_owned(),
+                    host: 5432,
+                }],
+            })
+            .await
+            .expect("the component is added");
+
+        let after = overview_of(&backend, ids::WORKSPACE_PLATFORM, home.path())
+            .await
+            .expect("Platform exists");
+        assert_eq!(
+            after.components,
+            writer
+                .workspace_components(ids::WORKSPACE_PLATFORM)
+                .await
+                .expect("a memory read")
+        );
+        assert_eq!(after.components.components[0].name, "db");
     }
 
     /// The stop row of `workspace`, read through the writer.

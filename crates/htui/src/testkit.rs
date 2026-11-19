@@ -10,6 +10,7 @@
 //! than a failing test.
 
 use std::collections::VecDeque;
+use std::path::Path;
 use std::time::Duration;
 
 use htui_core::model::{ProjectRef, Scope, StepId};
@@ -24,6 +25,7 @@ use tokio::sync::mpsc::{self, UnboundedReceiver};
 
 use crate::agent_worker::{AgentRuntime, ChatTask, Served};
 use crate::app::{Action, App, Ctx, Emit, Handled, TopBarState};
+use crate::components;
 use crate::concepts_worker::{ConceptsRuntime, ConceptsServed};
 use crate::keys::{KeyChord, Keys};
 use crate::run_worker::{RunRuntime, RunServed, TuiRuns as _};
@@ -36,6 +38,21 @@ use crate::ui::tabs::settings::{SettingsSection, SettingsTab};
 
 /// Default snapshot size (plan risk row: snapshots are flaky across terminal sizes).
 pub(crate) const DEFAULT_SIZE: (u16, u16) = (100, 30);
+
+/// Whether `request` is one of the five component requests (`components::REQUEST_NAMES`), which
+/// the harness serves under its own throwaway home (MOD-117 M2 D11).
+fn is_component(request: &StoreRequest) -> bool {
+    components::REQUEST_NAMES.contains(&request.name())
+}
+
+/// A component request served under `home`, an error answered as `store_worker::serve` answers
+/// it.
+async fn components_under(backend: &Backend, request: &StoreRequest, home: &Path) -> StoreReply {
+    match components::serve_with_home(backend, request, Some(home)).await {
+        Ok(reply) => reply,
+        Err(err) => store_worker::failed_for(request, &err),
+    }
+}
 
 /// How many "serve everything queued" rounds [`Harness::settle`] may take.
 const SETTLE_ROUNDS: usize = 32;
@@ -88,6 +105,9 @@ pub struct Harness {
     qdrant_env: QdrantEnv,
     /// While [`Harness::settle_refusing`] runs: the request name it refuses and the message.
     refusing: Option<(&'static str, String)>,
+    /// The home directory the component requests are served under (MOD-117 M2 D11): a
+    /// throwaway one, so a test never writes `.htui/` files under the real `~/workspaces`.
+    home: tempfile::TempDir,
 }
 
 impl core::fmt::Debug for Harness {
@@ -158,7 +178,15 @@ impl Harness {
             pending: VecDeque::new(),
             qdrant_env: QdrantEnv::default(),
             refusing: None,
+            home: tempfile::tempdir().expect("the harness makes a throwaway home"),
         }
+    }
+
+    /// The throwaway home the component requests are served under: a workspace with no folder
+    /// row lives at `<home>/workspaces/<slug>`, which a test makes to have its `.htui/` written.
+    #[must_use]
+    pub fn home(&self) -> &Path {
+        self.home.path()
     }
 
     /// Installs the chat runtime the chat requests are served by.
@@ -429,6 +457,9 @@ impl Harness {
                             None => store_worker::serve(&self.backend, &envelope.request).await,
                         }
                     }
+                    (request, _) if is_component(request) => {
+                        components_under(&self.backend, request, self.home.path()).await
+                    }
                     (request, _) => {
                         store_worker::serve_with_qdrant_env(&self.backend, request, &self.qdrant_env)
                             .await
@@ -649,6 +680,9 @@ impl Harness {
                     migrations_pending: *migrations_pending,
                     below_target: None,
                 }
+            }
+            (request, ..) if is_component(request) => {
+                components_under(&self.backend, request, self.home.path()).await
             }
             (request, ..) => {
                 store_worker::serve_with_qdrant_env(&self.backend, request, &self.qdrant_env).await

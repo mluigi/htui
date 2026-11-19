@@ -1,0 +1,1336 @@
+//! A workspace's components (MOD-117 M2, plan D10-D12): the five requests the store loop serves
+//! through the writer, and the files they become in the workspace's folder.
+//!
+//! - [`serve`] answers [`StoreRequest::WorkspaceComponents`] (the read),
+//!   [`StoreRequest::ProposeComponentPorts`], [`StoreRequest::AddComponent`],
+//!   [`StoreRequest::RemoveComponent`] and [`StoreRequest::SetComponentUse`]. Neither
+//!   `component` nor `component_use` is mirrored (plan D5), so offline every request is
+//!   `Unreachable(DATABASE_UNREACHABLE)` before any read or disk step. A store refusal is
+//!   `Failed` carrying its sentence byte for byte (B-11).
+//! - [`write_files`] (D11) writes `<folder>/.htui/docker-compose.yml` and one env file per member
+//!   project without a secret binding that gets a variable, after every component write and on
+//!   every read (boxes share one database, so a read heals a `.htui/` another box left stale).
+//!   Equal bytes are not written again; a write goes through a temp file in `.htui/` and a
+//!   rename. Only `docker-compose.yml` and `*.env` whose first line carries
+//!   [`GENERATED_MARK`] are ever replaced or removed; any other file is left alone. A missing
+//!   workspace folder is never made. All disk work runs under `spawn_blocking` (`R-NF-3`).
+//! - D10: a port is "free" when no stored component or own instance holds it, anywhere, and,
+//!   when the workspace's folder is on this box, when nothing on this box is bound to it (a bind
+//!   on `0.0.0.0` or `127.0.0.1` is refused). The probe is advisory: the store re-checks the
+//!   stored ports on every write.
+
+use std::collections::BTreeSet;
+use std::io::{self, Read as _, Write as _};
+use std::net::{Ipv4Addr, TcpListener};
+use std::path::{Path, PathBuf};
+
+use htui_core::compose::{
+    COMPOSE_FILE, GENERATED_MARK, HTUI_DIR, compose_file, env_file_names, env_file_text,
+    pick_ports, project_env,
+};
+use htui_core::model::{
+    BoxId, COMPONENT_SPEC_FORMAT, ComponentId, ComponentPort, ProjectId, ProjectUse, UseChoice,
+    WorkspaceComponents, WorkspaceId,
+};
+use htui_core::store::{ComponentStore as _, Result, StoreError};
+use htui_store::{Backend, DATABASE_UNREACHABLE, Writer};
+
+use crate::hierarchy;
+use crate::store_worker::{StoreReply, StoreRequest};
+
+/// The five request names, in [`StoreRequest`] order (MOD-117 M2 D12). `StoreRequest::name`'s
+/// arms spell the same five, and `store_worker`'s `name_arms_are_stable` pins them together.
+pub const REQUEST_NAMES: [&str; 5] = [
+    "workspace_components",
+    "propose_component_ports",
+    "add_component",
+    "remove_component",
+    "set_component_use",
+];
+
+/// A workspace's components as the components sub-tab holds them (D12, D13): the rows, this
+/// box's folder for the workspace, and what the request did to its `.htui/` files.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ComponentsRead {
+    /// The components, their uses and the member projects.
+    pub set: WorkspaceComponents,
+    /// This box's folder for the workspace ([`hierarchy::workspace_root`]); `None` with no row
+    /// and no home.
+    pub folder: Option<PathBuf>,
+    /// What the `.htui/` files became.
+    pub files: FilesOutcome,
+}
+
+/// A component write applied (D12): the workspace's components re-read after it, with the
+/// files outcome inside.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ComponentsChange {
+    /// The rows after the write, and the files.
+    pub read: ComponentsRead,
+    /// The new row of an add; `None` for a remove or a use.
+    pub landed: Option<ComponentId>,
+}
+
+/// What [`write_files`] did to a workspace's `.htui/` (D11).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FilesOutcome {
+    /// The files are as the rows want them, apart from `kept_foreign`.
+    Written {
+        /// The files written, in write order (the compose file, then each project's).
+        written: Vec<PathBuf>,
+        /// The generated files no longer wanted, removed, by name.
+        removed: Vec<PathBuf>,
+        /// `docker-compose.yml` or `*.env` files htui did not write (no mark), left as they are
+        /// where htui would have written or removed them, by name.
+        kept_foreign: Vec<PathBuf>,
+    },
+    /// The workspace's folder is not on this box (`Some`), or it has none at all (`None`: no
+    /// folder row and no home). Nothing is written and the folder is never made.
+    NoFolder(Option<PathBuf>),
+    /// This component's spec is from a newer htui: nothing is written.
+    NewerHtui(String),
+    /// Nothing more could be written: the sentence says why.
+    Failed(String),
+}
+
+impl FilesOutcome {
+    /// The status line (D13): "wrote .htui/docker-compose.yml, agy.env", "folder
+    /// ~/workspaces/x is not on this box"; a path under `home` is written from `~`.
+    #[must_use]
+    pub fn told(&self, home: Option<&Path>) -> String {
+        match self {
+            Self::Written {
+                written,
+                removed,
+                kept_foreign,
+            } => {
+                let mut parts = Vec::new();
+                for (verb, paths) in [("wrote", written), ("removed", removed)] {
+                    if !paths.is_empty() {
+                        parts.push(format!("{verb} {HTUI_DIR}/{}", file_names(paths)));
+                    }
+                }
+                if !kept_foreign.is_empty() {
+                    let as_is = if kept_foreign.len() == 1 {
+                        "it is"
+                    } else {
+                        "they are"
+                    };
+                    parts.push(format!(
+                        "left {HTUI_DIR}/{} as {as_is}: not written by htui",
+                        file_names(kept_foreign)
+                    ));
+                }
+                if parts.is_empty() {
+                    format!("{HTUI_DIR}/ is up to date")
+                } else {
+                    parts.join("; ")
+                }
+            }
+            Self::NoFolder(Some(folder)) => {
+                format!("folder {} is not on this box", shown(folder, home))
+            }
+            Self::NoFolder(None) => {
+                "this workspace has no folder on this box: no .htui/ files written".to_owned()
+            }
+            Self::NewerHtui(name) => format!(
+                "component `{name}` was added by a newer htui: {HTUI_DIR}/ files left as they are"
+            ),
+            Self::Failed(sentence) => format!("{HTUI_DIR}/ files not written: {sentence}"),
+        }
+    }
+
+    /// Whether a file was written or removed: a read tells its outcome only then (D11, D13).
+    #[must_use]
+    pub fn changed(&self) -> bool {
+        matches!(
+            self,
+            Self::Written { written, removed, .. } if !written.is_empty() || !removed.is_empty()
+        )
+    }
+}
+
+/// The file names of `paths`, joined by `, `.
+fn file_names(paths: &[PathBuf]) -> String {
+    paths
+        .iter()
+        .map(|path| {
+            path.file_name().map_or_else(
+                || path.display().to_string(),
+                |name| name.to_string_lossy().into_owned(),
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// `path` as a person reads it: from `~` when it lies under `home`.
+fn shown(path: &Path, home: Option<&Path>) -> String {
+    match home.and_then(|home| path.strip_prefix(home).ok()) {
+        Some(rest) if rest.as_os_str().is_empty() => "~".to_owned(),
+        Some(rest) => format!("~/{}", rest.display()),
+        None => path.display().to_string(),
+    }
+}
+
+/// Serves the five component requests (D12) with this user's home directory.
+///
+/// # Errors
+/// [`StoreError::Unreachable`] offline (before any read or disk step), whatever the store
+/// reports but a `Constraint` (which is `Ok(Failed)`), and [`StoreError::Backend`] for a request
+/// that is not one of [`REQUEST_NAMES`].
+pub async fn serve(backend: &Backend, request: &StoreRequest) -> Result<StoreReply> {
+    serve_with_home(backend, request, dirs::home_dir().as_deref()).await
+}
+
+/// [`serve`] with the home directory a test chooses, so no test writes under the real
+/// `~/workspaces`: a workspace with no folder row lives at `<home>/workspaces/<slug>`.
+///
+/// # Errors
+/// As [`serve`].
+pub async fn serve_with_home(
+    backend: &Backend,
+    request: &StoreRequest,
+    home: Option<&Path>,
+) -> Result<StoreReply> {
+    if !REQUEST_NAMES.contains(&request.name()) {
+        return Err(StoreError::Backend(format!(
+            "`{}` is not a components request",
+            request.name()
+        )));
+    }
+    let writer = backend
+        .writer()
+        .ok_or_else(|| StoreError::Unreachable(DATABASE_UNREACHABLE.to_owned()))?;
+    let this_box = backend.box_info().await?.map(|info| info.box_id);
+    let served = Served {
+        backend,
+        writer: &writer,
+        this_box,
+        home,
+    };
+    let reply = match request {
+        StoreRequest::WorkspaceComponents(workspace) => served
+            .read(*workspace)
+            .await
+            .map(|read| StoreReply::WorkspaceComponents(Box::new(read))),
+        StoreRequest::ProposeComponentPorts { workspace, wanted } => {
+            served.propose(*workspace, wanted).await
+        }
+        StoreRequest::AddComponent { new } => served.add(request, new).await,
+        StoreRequest::RemoveComponent { id } => match writer.remove_component(*id).await {
+            Ok(set) => served.changed(set, None).await,
+            Err(err) => Err(err),
+        },
+        StoreRequest::SetComponentUse {
+            component,
+            project,
+            to,
+        } => served.set_use(request, *component, *project, *to).await,
+        other => Err(StoreError::Backend(format!(
+            "`{}` is not a components request",
+            other.name()
+        ))),
+    };
+    match reply {
+        Err(StoreError::Constraint(sentence)) => Ok(refused(request, sentence)),
+        other => other,
+    }
+}
+
+/// A refusal as the sub-tab and the wizard show it (B-11): `Failed` carrying the sentence itself.
+fn refused(request: &StoreRequest, sentence: String) -> StoreReply {
+    StoreReply::Failed {
+        request: request.name(),
+        message: sentence,
+    }
+}
+
+/// One request's context: the backend, its writer, this box and the home.
+struct Served<'a> {
+    backend: &'a Backend,
+    writer: &'a Writer,
+    this_box: Option<BoxId>,
+    home: Option<&'a Path>,
+}
+
+impl Served<'_> {
+    /// This box's folder for `workspace`; `None` with no row and no home, or for a workspace
+    /// that does not exist.
+    async fn folder(&self, workspace: WorkspaceId) -> Result<Option<PathBuf>> {
+        Ok(hierarchy::snapshot(self.writer, workspace, self.this_box)
+            .await?
+            .and_then(|tree| hierarchy::workspace_root(&tree, self.home)))
+    }
+
+    /// `workspace`'s components read, then its files written (D11).
+    async fn read(&self, workspace: WorkspaceId) -> Result<ComponentsRead> {
+        let set = self.writer.workspace_components(workspace).await?;
+        self.finish(set).await
+    }
+
+    /// `set`, this box's folder for its workspace, and the files written from it.
+    async fn finish(&self, set: WorkspaceComponents) -> Result<ComponentsRead> {
+        let folder = self.folder(set.workspace_id).await?;
+        let files = write_set(&set, folder.as_deref(), self.home).await;
+        Ok(ComponentsRead { set, folder, files })
+    }
+
+    /// A write's answer: `set` (the rows after it) finished, and the row it added.
+    async fn changed(
+        &self,
+        set: WorkspaceComponents,
+        landed: Option<ComponentId>,
+    ) -> Result<StoreReply> {
+        let read = self.finish(set).await?;
+        Ok(StoreReply::ComponentsChanged(Box::new(ComponentsChange {
+            read,
+            landed,
+        })))
+    }
+
+    /// D10: `wanted` moved past every stored host port and, with the folder on this box, every
+    /// port bound here.
+    async fn propose(
+        &self,
+        workspace: WorkspaceId,
+        wanted: &[ComponentPort],
+    ) -> Result<StoreReply> {
+        let probed = here(self.folder(workspace).await?).await;
+        Ok(match self.pick(wanted, probed).await? {
+            Ok(ports) => StoreReply::ComponentPortsProposed { ports, probed },
+            Err(sentence) => StoreReply::Failed {
+                request: REQUEST_NAMES[1],
+                message: sentence,
+            },
+        })
+    }
+
+    /// [`pick_ports`] over every stored host port, probing this box when `probed`.
+    async fn pick(
+        &self,
+        wanted: &[ComponentPort],
+        probed: bool,
+    ) -> Result<std::result::Result<Vec<ComponentPort>, String>> {
+        let taken: BTreeSet<u16> = self
+            .writer
+            .component_host_ports()
+            .await?
+            .into_iter()
+            .map(|(port, _)| port)
+            .collect();
+        let wanted = wanted.to_vec();
+        blocking(move || pick_ports(&wanted, &taken, |port| !probed || !bound(port))).await
+    }
+
+    /// D12: the ports probed on this box (when the folder is here), the store's write, then the
+    /// files.
+    async fn add(
+        &self,
+        request: &StoreRequest,
+        new: &htui_core::model::NewComponent,
+    ) -> Result<StoreReply> {
+        if here(self.folder(new.workspace_id).await?).await {
+            let hosts: Vec<u16> = new.ports.iter().map(|port| port.host).collect();
+            if let Some(port) =
+                blocking(move || hosts.into_iter().find(|host| bound(*host))).await?
+            {
+                return Ok(refused(
+                    request,
+                    format!("port {port} is in use on this box"),
+                ));
+            }
+        }
+        let row = self.writer.add_component(new.clone()).await?;
+        let set = self.writer.workspace_components(row.workspace_id).await?;
+        self.changed(set, Some(row.id)).await
+    }
+
+    /// D12: an own instance's ports are picked here (D10) from the component's; then the store's
+    /// write, then the files.
+    async fn set_use(
+        &self,
+        request: &StoreRequest,
+        component: ComponentId,
+        project: ProjectId,
+        to: UseChoice,
+    ) -> Result<StoreReply> {
+        let use_ = match to {
+            UseChoice::Workspace => ProjectUse::Workspace,
+            UseChoice::Unused => ProjectUse::Unused,
+            UseChoice::Own => match self.find(component, project).await? {
+                // Unknown, or not of a workspace the project is in: the store says which, in its
+                // own words, before it reads the ports.
+                None => ProjectUse::Own(Vec::new()),
+                Some((workspace, ports)) => {
+                    let probed = here(self.folder(workspace).await?).await;
+                    match self.pick(&ports, probed).await? {
+                        Ok(ports) => ProjectUse::Own(ports),
+                        Err(sentence) => return Ok(refused(request, sentence)),
+                    }
+                }
+            },
+        };
+        let set = self
+            .writer
+            .set_component_use(component, project, use_)
+            .await?;
+        self.changed(set, None).await
+    }
+
+    /// `component`'s workspace and ports, looked for in the workspaces `project` is in.
+    async fn find(
+        &self,
+        component: ComponentId,
+        project: ProjectId,
+    ) -> Result<Option<(WorkspaceId, Vec<ComponentPort>)>> {
+        let workspaces = self.backend.workspaces().await?;
+        for summary in workspaces.iter().filter(|summary| {
+            summary
+                .projects
+                .iter()
+                .any(|each| each.project_id == project)
+        }) {
+            let set = self
+                .writer
+                .workspace_components(summary.workspace_id)
+                .await?;
+            if let Some(row) = set.components.iter().find(|row| row.id == component) {
+                return Ok(Some((summary.workspace_id, row.ports.clone())));
+            }
+        }
+        Ok(None)
+    }
+}
+
+/// Whether `folder` is a directory on this box (D10: only then do the components run here).
+async fn here(folder: Option<PathBuf>) -> bool {
+    match folder {
+        Some(folder) => tokio::fs::metadata(folder)
+            .await
+            .is_ok_and(|meta| meta.is_dir()),
+        None => false,
+    }
+}
+
+/// `work` under `spawn_blocking` (`R-NF-3`); a panic or a cancel is a `Backend` error.
+async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Result<T> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(|err| StoreError::Backend(format!("the components' disk task failed: {err}")))
+}
+
+/// D10: whether something on this box holds `port`: a bind on `0.0.0.0:port` or on
+/// `127.0.0.1:port` is refused. Blocking (a few syscalls): call it under `spawn_blocking`.
+fn bound(port: u16) -> bool {
+    [Ipv4Addr::UNSPECIFIED, Ipv4Addr::LOCALHOST]
+        .into_iter()
+        .any(|ip| TcpListener::bind((ip, port)).is_err())
+}
+
+/// Writes `workspace`'s `.htui/` files from the rows as they are now (D11), in this box's folder
+/// for it: the compose file, and one env file per member project without a secret binding that
+/// gets a variable. Callers pass `backend.box_info()`'s id, as the overview does.
+///
+/// # Errors
+/// [`StoreError::NotFound`] (`workspace`) for an unknown workspace, and whatever the store
+/// reports. A disk failure is not an error: it is [`FilesOutcome::Failed`].
+pub async fn write_files(
+    writer: &Writer,
+    workspace: WorkspaceId,
+    this_box: Option<BoxId>,
+    home: Option<&Path>,
+) -> Result<FilesOutcome> {
+    let set = writer.workspace_components(workspace).await?;
+    let folder = hierarchy::snapshot(writer, workspace, this_box)
+        .await?
+        .and_then(|tree| hierarchy::workspace_root(&tree, home));
+    Ok(write_set(&set, folder.as_deref(), home).await)
+}
+
+/// D11 over rows already read: nothing is written for a component from a newer htui or a
+/// compose file the rows cannot make; else the files are generated and written under
+/// `spawn_blocking`.
+async fn write_set(
+    set: &WorkspaceComponents,
+    folder: Option<&Path>,
+    home: Option<&Path>,
+) -> FilesOutcome {
+    let Some(folder) = folder else {
+        return FilesOutcome::NoFolder(None);
+    };
+    if let Some(newer) = set
+        .components
+        .iter()
+        .find(|component| component.spec_format > COMPONENT_SPEC_FORMAT)
+    {
+        return FilesOutcome::NewerHtui(newer.name.clone());
+    }
+    let compose = match compose_file(set) {
+        Ok(compose) => compose,
+        Err(sentence) => return FilesOutcome::Failed(sentence),
+    };
+    let mut wanted: Vec<(String, String)> = compose
+        .map(|text| (COMPOSE_FILE.to_owned(), text))
+        .into_iter()
+        .collect();
+    let names = env_file_names(set);
+    for project in set.projects.iter().filter(|project| !project.bound) {
+        let env = project_env(set, project.id);
+        if env.vars.is_empty() {
+            continue;
+        }
+        if let Some(name) = names.get(&project.id) {
+            wanted.push((name.clone(), env_file_text(&set.workspace_slug, &env)));
+        }
+    }
+    let folder = folder.to_path_buf();
+    let home = home.map(Path::to_path_buf);
+    match blocking(move || on_disk(&folder, &wanted, home.as_deref())).await {
+        Ok(outcome) => outcome,
+        Err(err) => FilesOutcome::Failed(err.to_string()),
+    }
+}
+
+/// Whether `name` is one htui may write or remove in `.htui/` (D11).
+fn generated_name(name: &str) -> bool {
+    name == COMPOSE_FILE || name.ends_with(".env")
+}
+
+/// Whether the file at `path` starts with [`GENERATED_MARK`].
+fn marked(path: &Path) -> io::Result<bool> {
+    let mut head = Vec::with_capacity(GENERATED_MARK.len());
+    std::fs::File::open(path)?
+        .take(GENERATED_MARK.len() as u64)
+        .read_to_end(&mut head)?;
+    Ok(head == GENERATED_MARK.as_bytes())
+}
+
+/// D11's disk steps, blocking: `wanted` (name, bytes) written into `<folder>/.htui`, generated
+/// files no longer wanted removed.
+fn on_disk(folder: &Path, wanted: &[(String, String)], home: Option<&Path>) -> FilesOutcome {
+    let failed = |what: &str, path: &Path, err: &io::Error| {
+        FilesOutcome::Failed(format!("{what} {}: {err}", shown(path, home)))
+    };
+    match std::fs::metadata(folder) {
+        Ok(meta) if meta.is_dir() => {}
+        Ok(_) => return FilesOutcome::NoFolder(Some(folder.to_path_buf())),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            return FilesOutcome::NoFolder(Some(folder.to_path_buf()));
+        }
+        Err(err) => return failed("cannot read", folder, &err),
+    }
+    let dir = folder.join(HTUI_DIR);
+    match std::fs::metadata(&dir) {
+        Ok(meta) if meta.is_dir() => {}
+        Ok(_) => {
+            return FilesOutcome::Failed(format!("{} is not a directory", shown(&dir, home)));
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            if wanted.is_empty() {
+                return FilesOutcome::Written {
+                    written: Vec::new(),
+                    removed: Vec::new(),
+                    kept_foreign: Vec::new(),
+                };
+            }
+            if let Err(err) = std::fs::create_dir(&dir) {
+                return failed("cannot make", &dir, &err);
+            }
+        }
+        Err(err) => return failed("cannot read", &dir, &err),
+    }
+
+    let mut written = Vec::new();
+    let mut kept_foreign = Vec::new();
+    for (name, text) in wanted {
+        let path = dir.join(name);
+        match std::fs::read(&path) {
+            Ok(bytes) if bytes == text.as_bytes() => continue,
+            Ok(bytes) if !bytes.starts_with(GENERATED_MARK.as_bytes()) => {
+                kept_foreign.push(path);
+                continue;
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return failed("cannot read", &path, &err),
+        }
+        if let Err(err) = replace(&dir, &path, text) {
+            return failed("cannot write", &path, &err);
+        }
+        written.push(path);
+    }
+
+    let entries = match std::fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(err) => return failed("cannot list", &dir, &err),
+    };
+    let mut stale = Vec::new();
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(err) => return failed("cannot list", &dir, &err),
+        };
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with(".tmp")
+            || !generated_name(&name)
+            || wanted.iter().any(|(each, _)| *each == name)
+        {
+            continue;
+        }
+        stale.push((name, entry.file_type().is_ok_and(|kind| kind.is_file())));
+    }
+    stale.sort();
+    let mut removed = Vec::new();
+    for (name, is_file) in stale {
+        let path = dir.join(&name);
+        if !is_file || !marked(&path).unwrap_or(false) {
+            kept_foreign.push(path);
+            continue;
+        }
+        match std::fs::remove_file(&path) {
+            Ok(()) => removed.push(path),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return failed("cannot remove", &path, &err),
+        }
+    }
+    kept_foreign.sort();
+    FilesOutcome::Written {
+        written,
+        removed,
+        kept_foreign,
+    }
+}
+
+/// `text` into `path` through a temp file in `dir` (named `.tmp…`, which the sweep skips) and a
+/// rename: a reader never sees half a file.
+fn replace(dir: &Path, path: &Path, text: &str) -> io::Result<()> {
+    let mut temp = tempfile::NamedTempFile::new_in(dir)?;
+    temp.write_all(text.as_bytes())?;
+    temp.as_file().sync_all()?;
+    temp.persist(path).map_err(|err| err.error)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::{Ipv4Addr, TcpListener};
+    use std::path::{Path, PathBuf};
+    use std::time::{Duration, SystemTime};
+
+    use htui_core::compose::{
+        COMPOSE_FILE, HTUI_DIR, compose_file, default_ports, env_file_text, project_env,
+        shift_ports,
+    };
+    use htui_core::fixtures::ids;
+    use htui_core::model::{
+        COMPONENT_SPEC_FORMAT, ComponentId, ComponentKind, ComponentPort, NewComponent, ProjectUse,
+        UseChoice, WorkspaceId,
+    };
+    use htui_core::secret::SecretScope;
+    use htui_core::store::{
+        ComponentKindStore as _, MemStore, ReadStore as _, StoreError, component_name_taken,
+    };
+    use htui_store::{Backend, CacheStore, DATABASE_UNREACHABLE};
+
+    use super::{
+        ComponentsChange, ComponentsRead, FilesOutcome, REQUEST_NAMES, bound, serve_with_home,
+        write_set,
+    };
+    use crate::store_worker::{self, StoreReply, StoreRequest};
+
+    /// The demo store and a throwaway home holding `workspaces/platform`, Platform's folder on
+    /// this box (it has no folder row, so the slug's default).
+    struct Bench {
+        backend: Backend,
+        home: tempfile::TempDir,
+    }
+
+    impl Bench {
+        fn new() -> Self {
+            let home = tempfile::tempdir().expect("a throwaway home");
+            std::fs::create_dir_all(home.path().join("workspaces").join("platform"))
+                .expect("Platform's folder");
+            Self {
+                backend: Backend::memory(MemStore::demo()),
+                home,
+            }
+        }
+
+        fn folder(&self) -> PathBuf {
+            self.home.path().join("workspaces").join("platform")
+        }
+
+        fn htui(&self) -> PathBuf {
+            self.folder().join(HTUI_DIR)
+        }
+
+        fn file(&self, name: &str) -> PathBuf {
+            self.htui().join(name)
+        }
+
+        async fn serve(&self, request: StoreRequest) -> Result<StoreReply, StoreError> {
+            serve_with_home(&self.backend, &request, Some(self.home.path())).await
+        }
+
+        async fn kind(&self, slug: &str) -> ComponentKind {
+            self.backend
+                .writer()
+                .expect("a memory backend writes")
+                .component_kinds()
+                .await
+                .expect("a memory read")
+                .into_iter()
+                .find(|kind| kind.slug == slug)
+                .unwrap_or_else(|| panic!("`{slug}` is in the demo catalogue"))
+        }
+
+        /// `name`, a `slug` component of `workspace`, on its kind's ports moved past every port
+        /// stored or bound here (the worker's own proposal).
+        async fn new_in(&self, workspace: WorkspaceId, slug: &str, name: &str) -> NewComponent {
+            let kind = self.kind(slug).await;
+            let containers = vec![kind.spec.containers[0].key.clone()];
+            // From a port the kernel just handed out, not the kind's: parallel cases (and
+            // nextest's processes) each probe their own ports, so one case's probe bind never
+            // reads as another's port in use.
+            let wanted = shift_ports(&default_ports(&kind.spec, &containers), ephemeral())
+                .expect("an ephemeral port leaves room");
+            let ports = match self
+                .serve(StoreRequest::ProposeComponentPorts { workspace, wanted })
+                .await
+            {
+                Ok(StoreReply::ComponentPortsProposed { ports, .. }) => ports,
+                other => panic!("the proposal answered {other:?}"),
+            };
+            NewComponent {
+                id: ComponentId::new(),
+                workspace_id: workspace,
+                project_id: None,
+                name: name.to_owned(),
+                kind_id: kind.id,
+                version: kind.spec.default_version.clone(),
+                containers,
+                services: Vec::new(),
+                ports,
+            }
+        }
+
+        async fn component(&self, slug: &str, name: &str) -> NewComponent {
+            self.new_in(ids::WORKSPACE_PLATFORM, slug, name).await
+        }
+
+        async fn add(&self, new: NewComponent) -> ComponentsChange {
+            changed(
+                self.serve(StoreRequest::AddComponent { new: Box::new(new) })
+                    .await,
+            )
+        }
+
+        async fn read(&self) -> ComponentsRead {
+            match self
+                .serve(StoreRequest::WorkspaceComponents(ids::WORKSPACE_PLATFORM))
+                .await
+            {
+                Ok(StoreReply::WorkspaceComponents(read)) => *read,
+                other => panic!("the read answered {other:?}"),
+            }
+        }
+
+        async fn propose(&self, host: u16) -> (Vec<ComponentPort>, bool) {
+            let wanted = vec![port(host)];
+            match self
+                .serve(StoreRequest::ProposeComponentPorts {
+                    workspace: ids::WORKSPACE_PLATFORM,
+                    wanted,
+                })
+                .await
+            {
+                Ok(StoreReply::ComponentPortsProposed { ports, probed }) => (ports, probed),
+                other => panic!("the proposal answered {other:?}"),
+            }
+        }
+    }
+
+    /// A port nothing on this box held a moment ago.
+    fn ephemeral() -> u16 {
+        TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .and_then(|listener| listener.local_addr())
+            .expect("the kernel hands out a port")
+            .port()
+    }
+
+    fn port(host: u16) -> ComponentPort {
+        ComponentPort {
+            container: "main".to_owned(),
+            port: "db".to_owned(),
+            host,
+        }
+    }
+
+    #[track_caller]
+    fn changed(reply: Result<StoreReply, StoreError>) -> ComponentsChange {
+        match reply {
+            Ok(StoreReply::ComponentsChanged(change)) => *change,
+            other => panic!("expected `ComponentsChanged`, not {other:?}"),
+        }
+    }
+
+    #[track_caller]
+    fn failed(reply: Result<StoreReply, StoreError>, name: &str) -> String {
+        match reply {
+            Ok(StoreReply::Failed { request, message }) => {
+                assert_eq!(request, name);
+                assert!(!message.contains("constraint violated"), "{message}");
+                message
+            }
+            other => panic!("expected `Failed` for {name}, not {other:?}"),
+        }
+    }
+
+    fn text(path: &Path) -> String {
+        std::fs::read_to_string(path)
+            .unwrap_or_else(|err| panic!("{} reads: {err}", path.display()))
+    }
+
+    #[track_caller]
+    fn written(outcome: &FilesOutcome) -> (Vec<PathBuf>, Vec<PathBuf>, Vec<PathBuf>) {
+        match outcome {
+            FilesOutcome::Written {
+                written,
+                removed,
+                kept_foreign,
+            } => (written.clone(), removed.clone(), kept_foreign.clone()),
+            other => panic!("expected the files written, not {other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_names_are_the_five_requests() {
+        assert_eq!(
+            REQUEST_NAMES,
+            [
+                "workspace_components",
+                "propose_component_ports",
+                "add_component",
+                "remove_component",
+                "set_component_use",
+            ]
+        );
+    }
+
+    /// D11: the compose file and one env file per unbound member project, the bytes the
+    /// generators give; the status line names them.
+    #[tokio::test]
+    async fn add_writes_the_compose_and_each_unbound_projects_env() {
+        let bench = Bench::new();
+        let new = bench.component("postgres", "db").await;
+        let id = new.id;
+        let change = bench.add(new).await;
+
+        assert_eq!(change.landed, Some(id));
+        let set = &change.read.set;
+        assert_eq!(set.components.len(), 1);
+        assert_eq!(change.read.folder, Some(bench.folder()));
+        assert_eq!(
+            text(&bench.file(COMPOSE_FILE)),
+            compose_file(set).expect("no clash").expect("a component")
+        );
+        for (project, name) in [
+            (ids::PROJECT_HTUI, "htui.env"),
+            (ids::PROJECT_AGY, "agy.env"),
+        ] {
+            let env = project_env(set, project);
+            assert!(!env.vars.is_empty(), "{env:?}");
+            assert_eq!(
+                text(&bench.file(name)),
+                env_file_text(&set.workspace_slug, &env)
+            );
+        }
+        let (files, removed, foreign) = written(&change.read.files);
+        assert_eq!(
+            files,
+            [
+                bench.file(COMPOSE_FILE),
+                bench.file("htui.env"),
+                bench.file("agy.env")
+            ]
+        );
+        assert!(removed.is_empty() && foreign.is_empty());
+        assert!(change.read.files.changed());
+        assert_eq!(
+            change.read.files.told(Some(bench.home.path())),
+            "wrote .htui/docker-compose.yml, htui.env, agy.env"
+        );
+        let names: Vec<String> = std::fs::read_dir(bench.htui())
+            .expect("`.htui` reads")
+            .map(|entry| {
+                entry
+                    .expect("an entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        assert!(
+            names.iter().all(|name| !name.starts_with(".tmp")),
+            "no temp file is left: {names:?}"
+        );
+    }
+
+    /// D11: a project with a secret binding gets its env through the secret layer, never a file;
+    /// one it had before the binding is removed by the next read.
+    #[tokio::test]
+    async fn a_bound_project_gets_no_env_file() {
+        let bench = Bench::new();
+        bench.add(bench.component("postgres", "db").await).await;
+        assert!(bench.file("agy.env").exists());
+
+        let writer = bench.backend.writer().expect("a memory backend writes");
+        let token = writer
+            .project(ids::PROJECT_AGY)
+            .await
+            .expect("a memory read")
+            .expect("the demo has agy")
+            .updated_at;
+        let reply = store_worker::serve(
+            &bench.backend,
+            &StoreRequest::SetProjectSecretScope {
+                id: ids::PROJECT_AGY,
+                expected: token,
+                scope: Some(SecretScope::new("p-agy", "dev", "/app").expect("a valid scope")),
+            },
+        )
+        .await;
+        assert!(
+            !matches!(reply, StoreReply::Failed { .. }),
+            "the binding is written: {reply:?}"
+        );
+
+        let read = bench.read().await;
+        assert!(
+            read.set
+                .projects
+                .iter()
+                .any(|p| p.id == ids::PROJECT_AGY && p.bound)
+        );
+        let (_, removed, _) = written(&read.files);
+        assert_eq!(removed, [bench.file("agy.env")]);
+        assert!(!bench.file("agy.env").exists());
+        assert!(bench.file("htui.env").exists());
+        assert_eq!(
+            read.files.told(Some(bench.home.path())),
+            "removed .htui/agy.env"
+        );
+
+        // A second component writes no env file for agy either.
+        let change = bench.add(bench.component("redis", "cache").await).await;
+        assert!(!bench.file("agy.env").exists());
+        let (files, ..) = written(&change.read.files);
+        assert!(!files.contains(&bench.file("agy.env")), "{files:?}");
+    }
+
+    /// D11: equal bytes are not written again: the file keeps its mtime and the read tells
+    /// nothing.
+    #[tokio::test]
+    async fn an_unchanged_file_is_not_rewritten() {
+        let bench = Bench::new();
+        bench.add(bench.component("postgres", "db").await).await;
+        let old = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+        let names = [COMPOSE_FILE, "htui.env", "agy.env"];
+        let before: Vec<String> = names.iter().map(|name| text(&bench.file(name))).collect();
+        for name in names {
+            std::fs::File::options()
+                .write(true)
+                .open(bench.file(name))
+                .expect("the file opens")
+                .set_modified(old)
+                .expect("the mtime is set");
+        }
+
+        let read = bench.read().await;
+
+        assert_eq!(written(&read.files), (Vec::new(), Vec::new(), Vec::new()));
+        assert!(!read.files.changed());
+        for (name, bytes) in names.iter().zip(before) {
+            let path = bench.file(name);
+            assert_eq!(text(&path), bytes);
+            assert_eq!(
+                std::fs::metadata(&path)
+                    .expect("the file stats")
+                    .modified()
+                    .expect("an mtime"),
+                old,
+                "{name}"
+            );
+        }
+    }
+
+    /// D11: with no component left, the generated files go; `.htui` itself stays.
+    #[tokio::test]
+    async fn removing_the_last_component_removes_the_generated_files() {
+        let bench = Bench::new();
+        let new = bench.component("postgres", "db").await;
+        let id = new.id;
+        bench.add(new).await;
+
+        let change = changed(bench.serve(StoreRequest::RemoveComponent { id }).await);
+
+        assert_eq!(change.landed, None);
+        assert!(change.read.set.components.is_empty());
+        let (files, mut removed, foreign) = written(&change.read.files);
+        removed.sort();
+        let mut expected = vec![
+            bench.file(COMPOSE_FILE),
+            bench.file("htui.env"),
+            bench.file("agy.env"),
+        ];
+        expected.sort();
+        assert_eq!(
+            (files, removed, foreign),
+            (Vec::new(), expected, Vec::new())
+        );
+        for name in [COMPOSE_FILE, "htui.env", "agy.env"] {
+            assert!(!bench.file(name).exists(), "{name}");
+        }
+        assert!(bench.htui().is_dir());
+    }
+
+    /// D11: only `docker-compose.yml` and `*.env` carrying the mark are removed; a person's file
+    /// of those names is told and kept (never overwritten); a marked file of another name and a
+    /// temp file are never touched.
+    #[tokio::test]
+    async fn a_file_without_the_mark_is_never_removed() {
+        let bench = Bench::new();
+        std::fs::create_dir_all(bench.htui()).expect("`.htui`");
+        let mine = "services: {}\n";
+        std::fs::write(bench.file(COMPOSE_FILE), mine).expect("a person's compose file");
+        std::fs::write(bench.file("notes.env"), "A=1\n").expect("a person's env file");
+        std::fs::write(bench.file("notes.txt"), "# Generated by htui: no\n").expect("a note");
+        std::fs::write(bench.file(".tmp1234"), "# Generated by htui: half\n").expect("a temp");
+        std::fs::write(bench.file("old.env"), "# Generated by htui: old\nA=1\n").expect("old");
+
+        let new = bench.component("postgres", "db").await;
+        let id = new.id;
+        let change = bench.add(new).await;
+        let (files, removed, mut foreign) = written(&change.read.files);
+        foreign.sort();
+        assert_eq!(files, [bench.file("htui.env"), bench.file("agy.env")]);
+        assert_eq!(removed, [bench.file("old.env")]);
+        assert_eq!(foreign, [bench.file(COMPOSE_FILE), bench.file("notes.env")]);
+        assert_eq!(text(&bench.file(COMPOSE_FILE)), mine, "never overwritten");
+        assert_eq!(
+            change.read.files.told(Some(bench.home.path())),
+            "wrote .htui/htui.env, agy.env; removed .htui/old.env; left \
+             .htui/docker-compose.yml, notes.env as they are: not written by htui"
+        );
+
+        let change = changed(bench.serve(StoreRequest::RemoveComponent { id }).await);
+        let (_, _, mut foreign) = written(&change.read.files);
+        foreign.sort();
+        assert_eq!(foreign, [bench.file(COMPOSE_FILE), bench.file("notes.env")]);
+        for name in [COMPOSE_FILE, "notes.env", "notes.txt", ".tmp1234"] {
+            assert!(bench.file(name).exists(), "{name} is kept");
+        }
+        assert_eq!(text(&bench.file(COMPOSE_FILE)), mine);
+    }
+
+    /// D11: boxes share one database, so a read heals the files another box left stale.
+    #[tokio::test]
+    async fn a_read_rewrites_files_another_box_left_stale() {
+        let bench = Bench::new();
+        let change = bench.add(bench.component("postgres", "db").await).await;
+        let compose = compose_file(&change.read.set)
+            .expect("no clash")
+            .expect("a component");
+        std::fs::write(bench.file(COMPOSE_FILE), "# Generated by htui: stale\n").expect("stale");
+        std::fs::remove_file(bench.file("htui.env")).expect("gone");
+
+        let read = bench.read().await;
+
+        assert!(read.files.changed());
+        let (files, removed, _) = written(&read.files);
+        assert_eq!(files, [bench.file(COMPOSE_FILE), bench.file("htui.env")]);
+        assert!(removed.is_empty());
+        assert_eq!(text(&bench.file(COMPOSE_FILE)), compose);
+        assert!(bench.file("htui.env").exists());
+    }
+
+    /// D11: a component whose spec this build cannot read is never rendered: nothing is written.
+    #[tokio::test]
+    async fn a_component_from_a_newer_htui_writes_nothing() {
+        let bench = Bench::new();
+        let change = bench.add(bench.component("postgres", "db").await).await;
+        let before = text(&bench.file(COMPOSE_FILE));
+        std::fs::remove_file(bench.file("htui.env")).expect("gone");
+
+        let mut set = change.read.set;
+        set.components[0].spec_format = COMPONENT_SPEC_FORMAT + 1;
+        set.components[0].version = "17".to_owned();
+        let outcome = write_set(&set, Some(&bench.folder()), Some(bench.home.path())).await;
+
+        assert_eq!(outcome, FilesOutcome::NewerHtui("db".to_owned()));
+        assert!(!outcome.changed());
+        assert_eq!(text(&bench.file(COMPOSE_FILE)), before);
+        assert!(!bench.file("htui.env").exists());
+        let told = outcome.told(Some(bench.home.path()));
+        assert!(
+            told.contains("`db`") && told.contains("newer htui"),
+            "{told}"
+        );
+    }
+
+    /// D11: a workspace folder that is not on this box is never made; the store write stands.
+    #[tokio::test]
+    async fn a_missing_folder_is_told_and_the_store_write_stands() {
+        let bench = Bench::new();
+        let new = bench.component("postgres", "db").await;
+        std::fs::remove_dir(bench.folder()).expect("the folder goes");
+
+        let change = bench.add(new).await;
+
+        assert_eq!(
+            change.read.files,
+            FilesOutcome::NoFolder(Some(bench.folder()))
+        );
+        assert_eq!(change.read.set.components.len(), 1, "the write stands");
+        assert!(!bench.folder().exists(), "never made");
+        assert_eq!(
+            change.read.files.told(Some(bench.home.path())),
+            "folder ~/workspaces/platform is not on this box"
+        );
+
+        // Without a home there is no default folder at all.
+        let outcome = write_set(&change.read.set, None, None).await;
+        assert_eq!(outcome, FilesOutcome::NoFolder(None));
+        assert!(!outcome.told(None).is_empty());
+    }
+
+    /// D11: `.htui` that is a file is told and left alone; the store write stands.
+    #[tokio::test]
+    async fn a_dotfile_htui_that_is_a_file_is_told() {
+        let bench = Bench::new();
+        std::fs::write(bench.htui(), "mine\n").expect("a file named .htui");
+
+        let change = bench.add(bench.component("postgres", "db").await).await;
+
+        let FilesOutcome::Failed(sentence) = &change.read.files else {
+            panic!("expected a failure, got {:?}", change.read.files);
+        };
+        assert!(
+            sentence.contains("~/workspaces/platform/.htui is not a directory"),
+            "{sentence}"
+        );
+        assert_eq!(change.read.set.components.len(), 1, "the write stands");
+        assert_eq!(text(&bench.htui()), "mine\n");
+    }
+
+    #[tokio::test]
+    async fn propose_skips_a_port_bound_on_this_box() {
+        let bench = Bench::new();
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("a local listener");
+        let taken = listener.local_addr().expect("its address").port();
+        assert!(bound(taken));
+
+        let (ports, probed) = bench.propose(taken).await;
+
+        assert!(probed);
+        assert_eq!(ports.len(), 1);
+        assert!(ports[0].host > taken, "{ports:?} moves past {taken}");
+    }
+
+    #[tokio::test]
+    async fn a_wildcard_listener_counts_as_bound() {
+        let bench = Bench::new();
+        let listener = TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0)).expect("a wildcard listener");
+        let taken = listener.local_addr().expect("its address").port();
+        assert!(bound(taken));
+
+        let (ports, _) = bench.propose(taken).await;
+
+        assert!(ports[0].host > taken, "{ports:?} moves past {taken}");
+    }
+
+    /// D10: without the folder on this box the components do not run here: only the stored
+    /// ports count.
+    #[tokio::test]
+    async fn propose_ignores_local_binds_without_a_folder() {
+        let bench = Bench::new();
+        std::fs::remove_dir(bench.folder()).expect("the folder goes");
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("a local listener");
+        let taken = listener.local_addr().expect("its address").port();
+
+        let (ports, probed) = bench.propose(taken).await;
+
+        assert!(!probed);
+        assert_eq!(ports, [port(taken)]);
+    }
+
+    /// D10: a port stored in any workspace is taken, whichever box runs it.
+    #[tokio::test]
+    async fn propose_skips_ports_of_other_workspaces() {
+        let bench = Bench::new();
+        let new = bench
+            .new_in(ids::WORKSPACE_GRAPHICS, "postgres", "db")
+            .await;
+        let stored = new.ports[0].host;
+        bench.add(new).await;
+
+        let (ports, _) = bench.propose(stored).await;
+
+        assert!(ports[0].host > stored, "{ports:?} moves past {stored}");
+    }
+
+    /// D10: an own instance gets the component's ports moved past every stored one, and the
+    /// project's env file follows it.
+    #[tokio::test]
+    async fn own_use_gets_free_ports_and_rewrites_the_env() {
+        let bench = Bench::new();
+        let new = bench.component("postgres", "db").await;
+        let (id, first) = (new.id, new.ports[0].host);
+        bench.add(new).await;
+
+        let change = changed(
+            bench
+                .serve(StoreRequest::SetComponentUse {
+                    component: id,
+                    project: ids::PROJECT_AGY,
+                    to: UseChoice::Own,
+                })
+                .await,
+        );
+
+        let set = &change.read.set;
+        let ProjectUse::Own(ports) = set.use_of(id, ids::PROJECT_AGY) else {
+            panic!("agy's use is own: {:?}", set.uses);
+        };
+        assert!(ports[0].host > first, "{ports:?} moves past {first}");
+        let env = text(&bench.file("agy.env"));
+        assert!(
+            env.contains(&format!("127.0.0.1:{}/", ports[0].host)),
+            "{env}"
+        );
+        assert!(text(&bench.file(COMPOSE_FILE)).contains("db-agy:"));
+        let (files, ..) = written(&change.read.files);
+        assert_eq!(files, [bench.file(COMPOSE_FILE), bench.file("agy.env")]);
+
+        // Back to the workspace's instance: the env follows again.
+        let change = changed(
+            bench
+                .serve(StoreRequest::SetComponentUse {
+                    component: id,
+                    project: ids::PROJECT_AGY,
+                    to: UseChoice::Workspace,
+                })
+                .await,
+        );
+        assert_eq!(
+            change.read.set.use_of(id, ids::PROJECT_AGY),
+            ProjectUse::Workspace
+        );
+        assert!(text(&bench.file("agy.env")).contains(&format!("127.0.0.1:{first}/")));
+    }
+
+    /// D10: the add probes its ports on this box first, and refuses in a sentence.
+    #[tokio::test]
+    async fn adding_on_a_bound_port_is_refused_in_a_sentence() {
+        let bench = Bench::new();
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("a local listener");
+        let taken = listener.local_addr().expect("its address").port();
+        let mut new = bench.component("postgres", "db").await;
+        new.ports[0].host = taken;
+
+        let message = failed(
+            bench
+                .serve(StoreRequest::AddComponent { new: Box::new(new) })
+                .await,
+            "add_component",
+        );
+
+        assert_eq!(message, format!("port {taken} is in use on this box"));
+        assert!(bench.read().await.set.components.is_empty());
+        assert!(!bench.file(COMPOSE_FILE).exists());
+    }
+
+    /// The store's refusal is the sentence, byte for byte (B-11).
+    #[tokio::test]
+    async fn a_constraint_answers_failed_with_its_sentence() {
+        let bench = Bench::new();
+        bench.add(bench.component("postgres", "db").await).await;
+        let again = bench.component("redis", "db").await;
+
+        let message = failed(
+            bench
+                .serve(StoreRequest::AddComponent {
+                    new: Box::new(again),
+                })
+                .await,
+            "add_component",
+        );
+
+        assert_eq!(message, component_name_taken("db"));
+    }
+
+    /// D5, D12: offline there is no writer; every request is refused before any read or disk
+    /// step.
+    #[tokio::test]
+    async fn offline_every_request_is_unreachable_before_any_disk_step() {
+        let root = tempfile::tempdir().expect("temp root");
+        let cache = CacheStore::open(root.path(), "components-offline", 1)
+            .await
+            .expect("open a throwaway mirror");
+        let backend = Backend::Offline { cache, since: None };
+        let home = tempfile::tempdir().expect("a throwaway home");
+        let folder = home.path().join("workspaces").join("platform");
+        std::fs::create_dir_all(&folder).expect("Platform's folder");
+        let id = ComponentId::new();
+        let requests = [
+            StoreRequest::WorkspaceComponents(ids::WORKSPACE_PLATFORM),
+            StoreRequest::ProposeComponentPorts {
+                workspace: ids::WORKSPACE_PLATFORM,
+                wanted: vec![port(5432)],
+            },
+            StoreRequest::AddComponent {
+                new: Box::new(NewComponent {
+                    id,
+                    workspace_id: ids::WORKSPACE_PLATFORM,
+                    project_id: None,
+                    name: "db".to_owned(),
+                    kind_id: htui_core::model::ComponentKindId::new(),
+                    version: "18".to_owned(),
+                    containers: vec!["main".to_owned()],
+                    services: Vec::new(),
+                    ports: vec![port(5432)],
+                }),
+            },
+            StoreRequest::RemoveComponent { id },
+            StoreRequest::SetComponentUse {
+                component: id,
+                project: ids::PROJECT_AGY,
+                to: UseChoice::Own,
+            },
+        ];
+        assert_eq!(
+            requests.iter().map(StoreRequest::name).collect::<Vec<_>>(),
+            REQUEST_NAMES
+        );
+        for request in &requests {
+            match serve_with_home(&backend, request, Some(home.path())).await {
+                Err(StoreError::Unreachable(message)) => {
+                    assert_eq!(message, DATABASE_UNREACHABLE, "{}", request.name());
+                }
+                other => panic!("{} answered {other:?}", request.name()),
+            }
+        }
+        assert!(!folder.join(HTUI_DIR).exists(), "no disk step");
+    }
+
+    /// Another request is refused by name.
+    #[tokio::test]
+    async fn another_request_is_refused_by_name() {
+        let bench = Bench::new();
+        match bench.serve(StoreRequest::ProjectTypes).await {
+            Err(StoreError::Backend(message)) => assert!(message.contains("project_types")),
+            other => panic!("answered {other:?}"),
+        }
+    }
+}

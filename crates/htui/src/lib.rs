@@ -18,6 +18,7 @@ pub mod child_probe_cmd;
 pub mod claude_emit;
 pub mod cli;
 pub mod component_kind_settings;
+pub mod components;
 pub mod concepts;
 pub mod concepts_worker;
 pub mod connection;
