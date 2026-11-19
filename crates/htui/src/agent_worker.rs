@@ -80,6 +80,7 @@ use tokio::task::{AbortHandle, JoinHandle};
 use tokio_util::sync::CancellationToken;
 
 use crate::agent_settings::{AgentWrite, LITERAL_LAUNCH, SET_TOOL_PATHS, parse_tool_path};
+use crate::component_kind_settings;
 use crate::secrets_settings::{
     CHECK_SECRET_PROVIDER, CHECK_SECRET_SCOPE, NO_PROVIDER_TO_CHECK, NO_SOURCE_TO_CHECK,
     SecretCheck,
@@ -642,6 +643,11 @@ pub struct AgentRuntime {
     /// through in its own task; `None` refuses those chats (`secrets_refused`) and leaves the rest
     /// untouched.
     secrets: Option<Arc<dyn SecretSource>>,
+    /// MOD-117 M1 D12: raised while a [`StoreRequest::UpdateComponentCatalogue`] task runs, so a
+    /// second is refused with [`CATALOGUE_UPDATE_RUNNING`]. The task holds a
+    /// [`CatalogueUpdateRunning`] that lowers it when the task ends, panics or is aborted, before
+    /// any answer goes out.
+    catalogue_update: Arc<AtomicBool>,
 }
 
 impl core::fmt::Debug for AgentRuntime {
@@ -769,6 +775,10 @@ impl Background {
     }
 }
 
+/// What a second [`StoreRequest::UpdateComponentCatalogue`] is refused with while one runs
+/// (MOD-117 M1 D12).
+pub const CATALOGUE_UPDATE_RUNNING: &str = "an update is already running";
+
 /// What `claim_is_free` and `ProbeAgents` refuse with while a `SetToolPaths` write runs (MOD-66
 /// B5): its own sentence, naming the write and the row, where the generic
 /// [`BOX_WRITE_RUNNING`] names a probe (F-7).
@@ -806,6 +816,7 @@ impl AgentRuntime {
             #[cfg(test)]
             session_env: BTreeMap::new(),
             secrets: None,
+            catalogue_update: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -1629,6 +1640,12 @@ impl AgentRuntime {
                 match self.tool_versions(replies, addr, *refresh) {
                     Ok(served) => served,
                     Err(err) => Served::Reply(failed(TOOL_VERSIONS, &err)),
+                }
+            }
+            StoreRequest::UpdateComponentCatalogue => {
+                match self.catalogue_update(backend, replies, addr) {
+                    Ok(served) => served,
+                    Err(err) => Served::Reply(failed(component_kind_settings::UPDATE_NAME, &err)),
                 }
             }
             StoreRequest::AuthStart { agent_id } => {
@@ -2599,6 +2616,43 @@ impl AgentRuntime {
         for row in lock_tool_latest(&self.tool_latest).values_mut() {
             row.read_at -= by;
         }
+    }
+
+    /// The [`StoreRequest::UpdateComponentCatalogue`] path (MOD-117 M1 D12): `htui_agent`'s
+    /// update over the writer, in a task of its own, one at a time.
+    ///
+    /// Refused, before anything is spawned, without an installer (the registries the tags are
+    /// read from), offline (neither table is mirrored), and while another update runs. The task
+    /// is a [`Background::reading`]: it reads the network and writes the component catalogue,
+    /// never `agent_box`, so it neither takes nor consults the install claim. It answers once:
+    /// its report, the store's sentence, or [`catalogue_update_failed`] if it panics.
+    fn catalogue_update(
+        &mut self,
+        backend: &Backend,
+        replies: &mpsc::UnboundedSender<ReplyEnvelope>,
+        addr: ReplyAddr,
+    ) -> Result<Served, StoreError> {
+        let config = self.install_config()?;
+        let writer = backend
+            .writer()
+            .ok_or_else(|| StoreError::Unreachable(htui_store::DATABASE_UNREACHABLE.to_owned()))?;
+        if self.catalogue_update.swap(true, Ordering::AcqRel) {
+            return Ok(Served::Reply(StoreReply::Failed {
+                request: component_kind_settings::UPDATE_NAME,
+                message: CATALOGUE_UPDATE_RUNNING.to_owned(),
+            }));
+        }
+        let running = CatalogueUpdateRunning(Arc::clone(&self.catalogue_update));
+
+        let frames = Frames::new(replies.clone(), addr);
+        let answer = frames.answer(catalogue_update_failed);
+        self.background
+            .push(Background::reading(tokio::spawn(answering(
+                "catalogue update",
+                run_catalogue_update(config, writer, frames, running),
+                Some(answer),
+            ))));
+        Ok(Served::Deferred)
     }
 
     /// Where this runtime would install from, or the refusal that says it cannot.
@@ -4396,6 +4450,51 @@ impl core::fmt::Debug for ToolVersionsArgs {
     }
 }
 
+/// Lowers [`AgentRuntime`]'s catalogue update flag when dropped (MOD-117 M1 D12): when the task
+/// that holds it ends, panics (`answering` drops the task before its last word) or is aborted.
+struct CatalogueUpdateRunning(Arc<AtomicBool>);
+
+impl Drop for CatalogueUpdateRunning {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+/// The catalogue update, in its own task (MOD-117 M1 D12): T3's
+/// [`update_component_catalogue`](htui_agent::install::component_catalogue::update_component_catalogue)
+/// over `writer`, answered once at the request's address. A store `Constraint` is its sentence,
+/// bare (B-11). The flag is lowered before the answer, so an update the answer prompts is
+/// accepted.
+async fn run_catalogue_update(
+    config: InstallConfig,
+    writer: Writer,
+    frames: Frames,
+    running: CatalogueUpdateRunning,
+) {
+    let reply = match Installer::new(config) {
+        Ok(installer) => {
+            match htui_agent::install::component_catalogue::update_component_catalogue(
+                &installer, &writer,
+            )
+            .await
+            {
+                Ok(report) => StoreReply::ComponentCatalogueUpdated(Box::new(report)),
+                Err(StoreError::Constraint(sentence)) => StoreReply::Failed {
+                    request: component_kind_settings::UPDATE_NAME,
+                    message: sentence,
+                },
+                Err(err) => failed(component_kind_settings::UPDATE_NAME, &err),
+            }
+        }
+        Err(err) => StoreReply::Failed {
+            request: component_kind_settings::UPDATE_NAME,
+            message: err.to_string(),
+        },
+    };
+    drop(running);
+    frames.to_stream(reply);
+}
+
 /// The latest-version read, in its own task (MOD-179 M2-D2): one read per key of `read`,
 /// concurrently, each stored in the cache, then one [`StoreReply::ToolVersions`] for every
 /// request that no longer waits on any read (review L1).
@@ -5400,6 +5499,15 @@ fn provider_check_failed(message: String) -> Vec<StoreReply> {
 fn tool_versions_failed(message: String) -> Vec<StoreReply> {
     vec![StoreReply::Failed {
         request: TOOL_VERSIONS,
+        message,
+    }]
+}
+
+/// A panicked catalogue update's last word (MOD-117 M1 D12): the `update_component_catalogue`
+/// failure that ends the Catalogue section's `busy`.
+fn catalogue_update_failed(message: String) -> Vec<StoreReply> {
+    vec![StoreReply::Failed {
+        request: component_kind_settings::UPDATE_NAME,
         message,
     }]
 }
@@ -13119,6 +13227,134 @@ pub(crate) mod tests {
         })
         .await
         .expect("the pre-flight task ends after its frame");
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // MOD-117 M1 T4: the component catalogue update (plan D12)
+    // -----------------------------------------------------------------------------------------
+
+    /// A runtime whose catalogue tag reads go to `base` for every registry the bundled file
+    /// names, and whose published file is never fetched (the demo store sets no URL).
+    fn catalogue_runtime(base: &str) -> AgentRuntime {
+        let registry_hosts = ["registry-1.docker.io", "mcr.microsoft.com", "gcr.io"]
+            .into_iter()
+            .map(|host| (host.to_owned(), base.to_owned()))
+            .collect();
+        AgentRuntime::new(DriverFactory::new()).with_installer(InstallConfig {
+            registry_hosts,
+            ..InstallConfig::new(base.to_owned(), None)
+        })
+    }
+
+    /// Serves an `UpdateComponentCatalogue` at `seq`.
+    async fn catalogue_update_at(
+        runtime: &mut AgentRuntime,
+        backend: &Backend,
+        tx: &mpsc::UnboundedSender<ReplyEnvelope>,
+        seq: Seq,
+    ) -> Served {
+        runtime
+            .serve(
+                backend,
+                tx,
+                &envelope(seq, StoreRequest::UpdateComponentCatalogue),
+            )
+            .await
+    }
+
+    /// D12: one update at a time. The first stalls on a registry that accepts and never answers;
+    /// the second is refused at once, by name, and spawns nothing.
+    #[tokio::test]
+    async fn a_second_update_while_one_runs_is_refused() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("an ephemeral loopback port");
+        let base = format!(
+            "http://{}",
+            listener.local_addr().expect("the bound address")
+        );
+        let silent = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                held.push(stream);
+            }
+        });
+        let backend = Backend::memory(MemStore::demo());
+        let mut runtime = catalogue_runtime(&base);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+
+        let first = catalogue_update_at(&mut runtime, &backend, &tx, 1).await;
+        assert!(
+            matches!(first, Served::Deferred),
+            "an update answers from its own task: {first:?}"
+        );
+        let running = runtime.background_len();
+
+        match catalogue_update_at(&mut runtime, &backend, &tx, 2).await {
+            Served::Reply(StoreReply::Failed { request, message }) => {
+                assert_eq!(request, "update_component_catalogue");
+                assert_eq!(message, CATALOGUE_UPDATE_RUNNING);
+            }
+            other => panic!("a second update is refused: {other:?}"),
+        }
+        assert_eq!(
+            runtime.background_len(),
+            running,
+            "nothing more was spawned"
+        );
+        assert!(rx.try_recv().is_err(), "the first is still reading");
+
+        runtime.shutdown(Duration::from_millis(0)).await;
+        silent.abort();
+    }
+
+    /// D12: an update answers its own request exactly once, with the report; the tag reads that
+    /// failed (nothing listens at the registry) are in it, not a failed request. The flag is down
+    /// by the time the answer arrives, so the next update is accepted.
+    #[tokio::test]
+    async fn the_update_answers_once() {
+        let backend = Backend::memory(MemStore::demo());
+        let mut runtime = catalogue_runtime("http://127.0.0.1:1");
+        let (tx, mut rx) = mpsc::unbounded_channel();
+
+        let served = catalogue_update_at(&mut runtime, &backend, &tx, 1).await;
+        assert!(matches!(served, Served::Deferred), "{served:?}");
+        let reply = next_reply(&mut rx, Duration::from_secs(30)).await;
+        assert_eq!(reply.seq, 1, "the update answers its own request");
+        match reply.reply {
+            StoreReply::ComponentCatalogueUpdated(report) => assert!(
+                !report.tag_failures.is_empty(),
+                "an unreachable registry is a tag failure: {report:?}"
+            ),
+            other => panic!("an update answers with its report: {other:?}"),
+        }
+
+        runtime.finish_background(Duration::from_secs(5)).await;
+        assert!(rx.try_recv().is_err(), "an update answers exactly once");
+
+        let again = catalogue_update_at(&mut runtime, &backend, &tx, 2).await;
+        assert!(
+            matches!(again, Served::Deferred),
+            "the next update is accepted: {again:?}"
+        );
+        assert_eq!(next_reply(&mut rx, Duration::from_secs(30)).await.seq, 2);
+    }
+
+    /// D12: a runtime with no installer refuses the update, as it refuses `ToolVersions`.
+    #[tokio::test]
+    async fn the_update_without_an_installer_is_refused() {
+        let backend = Backend::memory(MemStore::demo());
+        let mut runtime = AgentRuntime::new(DriverFactory::new());
+        let (tx, _rx) = mpsc::unbounded_channel();
+
+        match catalogue_update_at(&mut runtime, &backend, &tx, 1).await {
+            Served::Reply(StoreReply::Failed { request, message }) => {
+                assert_eq!(request, "update_component_catalogue");
+                assert!(message.contains("no installer"), "{message}");
+            }
+            other => panic!("no installer refuses the update: {other:?}"),
+        }
+        assert_eq!(runtime.background_len(), 0);
     }
 
     // -----------------------------------------------------------------------------------------

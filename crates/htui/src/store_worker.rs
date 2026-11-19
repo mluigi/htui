@@ -8447,6 +8447,46 @@ mod tests {
     #[test]
     fn name_arms_are_stable() {
         assert_eq!(StoreRequest::ProjectTypes.name(), "project_types");
+        // MOD-117 M1: the six component catalogue requests.
+        let kind = ComponentKindId::new();
+        let spec = htui_core::model::component_kind::bundled().kinds[0]
+            .1
+            .clone();
+        for (request, name) in [
+            (StoreRequest::ComponentKinds, "component_kinds"),
+            (
+                StoreRequest::AddComponentKind {
+                    new: NewComponentKind {
+                        id: kind,
+                        slug: "mine".to_owned(),
+                        spec: spec.clone(),
+                    },
+                },
+                "add_component_kind",
+            ),
+            (
+                StoreRequest::EditComponentKind {
+                    id: kind,
+                    expected: Utc::now(),
+                    spec,
+                },
+                "edit_component_kind",
+            ),
+            (
+                StoreRequest::DeleteComponentKind { id: kind },
+                "delete_component_kind",
+            ),
+            (
+                StoreRequest::SetComponentCatalogueUrl { url: None },
+                "set_component_catalogue_url",
+            ),
+            (
+                StoreRequest::UpdateComponentCatalogue,
+                "update_component_catalogue",
+            ),
+        ] {
+            assert_eq!(request.name(), name);
+        }
         // MOD-116 M3 D15: the five of `workspace_setup::REQUEST_NAMES`, in that order.
         let setup = [
             StoreRequest::NewWorkspace {
@@ -9045,6 +9085,19 @@ mod tests {
                 }
                 other => panic!("a login with no runtime is refused, not served: {other:?}"),
             }
+        }
+    }
+
+    /// MOD-117 M1 D12: the catalogue update reads the network from the runtime's own task, so a
+    /// shell with no runtime refuses it by name, once, rather than serving it from the loop.
+    #[tokio::test]
+    async fn try_serve_without_a_runtime_refuses_the_update_by_name() {
+        match serve(&demo(), &StoreRequest::UpdateComponentCatalogue).await {
+            StoreReply::Failed { request, message } => {
+                assert_eq!(request, "update_component_catalogue");
+                assert_eq!(message, "no agent runtime in this build");
+            }
+            other => panic!("an update with no runtime is refused, not served: {other:?}"),
         }
     }
 
