@@ -10,7 +10,8 @@
 //! - `helper`: an optional executable that stands in for [`HELPER_PATH`](super::HELPER_PATH);
 //! - `calls.log`: every call's arguments, `\x1f` between them and `\x1e` after the last;
 //! - `<name>/`: a container's filesystem. `exec -w <dir>` runs in `<root>/<name><dir>`, with
-//!   `HOME` at `<root>/<name>/home/htui` and `TMPDIR` at `<root>/<name>/tmp`.
+//!   `HOME` at `<root>/<name>/home/htui` and `TMPDIR` at `<root>/<name>/tmp`. Its volumes'
+//!   contents live there too, so `rm` removes the directory with the container.
 //!
 //! It implements `run -d`, `start`, `rm`, `container inspect`, `image inspect`, `pull`,
 //! `volume create|rm|ls`, `ps` and `exec`, answering docker's own messages for a missing or
@@ -188,6 +189,7 @@ cmd_rm() {
     f=$(cfile "$n")
     if [ -f "$f" ]; then
       rm -f "$f"
+      rm -rf "${root:?}/$n"
       printf '%s\n' "$n"
     elif [ -z "$force" ]; then
       no_such_container "$n"
