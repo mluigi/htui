@@ -52,6 +52,10 @@ pub(crate) const SPLIT_INTO: &str = "split into";
 /// The note under a requirement nothing covers, splits or nests under.
 pub(crate) const NOBODY_COVERS: &str = "nobody covers it yet";
 
+/// R1 F2 (R-ENT-15): the tail of a `↳` row whose citation names an older version than the
+/// requirement's: the requirement changed since the item cited it.
+pub(crate) const SUSPECT: &str = "! suspect";
+
 /// Beside a `↑ from` parent that no entry of this workspace holds.
 pub(crate) const ANOTHER_WORKSPACE: &str = "(another workspace)";
 
@@ -732,14 +736,18 @@ fn draw(
             spans.push(Span::raw(" "));
             spans.push(Span::styled(citation.item.key.clone(), theme.key));
             spans.push(Span::raw("  "));
-            let tail = if citation.kind == CitationKind::Addresses {
-                Vec::new()
-            } else {
-                vec![Span::styled(
+            let mut tail = Vec::new();
+            if citation.kind != CitationKind::Addresses {
+                tail.push(Span::styled(
                     format!(" \u{b7} {}", citation.kind.as_str()),
                     theme.dim,
-                )]
-            };
+                ));
+            }
+            // R1 F2: after the kind, so the title gives way before it.
+            if citation.suspect {
+                tail.push(Span::raw("  "));
+                tail.push(Span::styled(SUSPECT, theme.error));
+            }
             (citation.item.title.clone(), theme.base, tail)
         }
         What::Nobody => {
@@ -768,10 +776,13 @@ mod tests {
     use htui_store::Backend;
     use ratatui::text::Line;
 
-    use super::{Fold, Look, Owner, Row, glyph, lines, rows};
+    use super::{Fold, Look, Owner, Row, SUSPECT, glyph, lines, rows};
     use crate::requirements::RequirementsSnapshot;
     use crate::ui::Theme;
+    use crate::ui::cells::cell_width;
     use crate::ui::tabs::workspaces::requirements::tests::platform;
+    use htui_core::model::RequirementAreaId;
+    use uuid::Uuid;
 
     /// `agy` for every project: the slug a `⇢` row names.
     fn slug(project: htui_core::model::ProjectId) -> String {
@@ -1144,5 +1155,147 @@ mod tests {
         );
         snapshot.writable = false;
         assert_eq!(glyph_style(&snapshot), theme.dim);
+    }
+
+    /// The tree's lines for `owner` at `width` cells, nothing folded, `slugs` naming `⇢` rows.
+    fn drawn_at(
+        snapshot: &RequirementsSnapshot,
+        owner: Owner,
+        width: usize,
+        slugs: &dyn Fn(htui_core::model::ProjectId) -> String,
+    ) -> Vec<Line<'static>> {
+        let look = Look {
+            owner,
+            fold: &Fold::default(),
+            filter: "",
+            cursor: None,
+            slugs,
+            width,
+        };
+        lines(snapshot, &look, &Theme::default())
+            .0
+            .into_iter()
+            .map(|row| row.line)
+            .collect()
+    }
+
+    /// A line's width in cells, as the terminal draws it.
+    fn line_width(line: &Line<'_>) -> usize {
+        line.spans
+            .iter()
+            .map(|span| cell_width(&span.content))
+            .sum()
+    }
+
+    /// R1 F2 (R-ENT-15): a `↳` row whose citation an amend has since moved past says so, in the
+    /// error colour, after the kind: `ANA-1` cites R-ENT-1 at v1 and R-ENT-1 is at v2. The title
+    /// gives way first, so the marker survives a narrow pane.
+    #[tokio::test]
+    async fn a_suspect_citation_says_so_after_its_title() {
+        let (snapshot, ..) = platform().await;
+        let theme = Theme::default();
+        let htui = Owner::Project(ids::PROJECT_HTUI);
+        let wide = texts(&snapshot, htui, &Fold::default(), "");
+        assert!(find(&wide, "ANA-1").ends_with(SUSPECT), "{wide:#?}");
+        assert!(
+            !find(&wide, "ANA-2").contains(SUSPECT),
+            "a current citation is not suspect: {wide:#?}"
+        );
+        for width in [40, 30] {
+            let narrow = drawn_at(&snapshot, htui, width, &slug);
+            let line = narrow
+                .iter()
+                .find(|line| text(line).contains("ANA-1"))
+                .expect("ANA-1's row");
+            assert!(text(line).ends_with(SUSPECT), "{:?} at {width}", text(line));
+            assert!(line_width(line) <= width, "{:?} at {width}", text(line));
+            let marker = line
+                .spans
+                .iter()
+                .find(|span| span.content.contains("suspect"))
+                .expect("the marker's span");
+            assert_eq!(marker.style, theme.error);
+        }
+    }
+
+    /// The Requirements tab's, on the sub-tab's `⇢` rows: a wide project slug is clipped by
+    /// cells, never by chars, and the row keeps its key.
+    #[tokio::test]
+    async fn a_wide_project_name_is_clipped_by_cells() {
+        let (snapshot, ..) = platform().await;
+        let wide = |_: htui_core::model::ProjectId| "\u{6f22}\u{5b57}".repeat(6);
+        let lines = drawn_at(&snapshot, Owner::Workspace, 24, &wide);
+        let split = lines
+            .iter()
+            .find(|line| text(line).contains("\u{21e2}"))
+            .expect("the split row");
+        assert!(line_width(split) <= 24, "{:?}", text(split));
+        assert!(text(split).contains("R-DRV-1"), "{:?}", text(split));
+        assert!(text(split).contains('\u{2026}'), "{:?}", text(split));
+    }
+
+    /// Every row kind (an area header, an empty area, a requirement with a wide body, `↑ from`,
+    /// `split into`, `⇢` with a wide slug, `↳` with its kind and suspect marker, `nobody covers`,
+    /// a withdrawn row) at every width a pane can be, in every owner's tree.
+    #[tokio::test]
+    async fn no_tree_line_is_wider_than_the_pane_at_any_width() {
+        let (mut snapshot, ..) = platform().await;
+        for entry in snapshot
+            .projects
+            .iter_mut()
+            .filter(|entry| entry.project_id == ids::PROJECT_HTUI)
+        {
+            let mut empty = entry.areas[0].clone();
+            empty.id = RequirementAreaId::from_uuid(Uuid::from_u128(0x60));
+            empty.code = "EMPTY".to_owned();
+            empty.title = "\u{7a7a}".repeat(10);
+            entry.areas.push(empty);
+            for row in &mut entry.requirements {
+                if row.id == ids::REQ_ENT_1 {
+                    row.body = "\u{6587}".repeat(30);
+                }
+                if row.id == ids::REQ_ENT_2 {
+                    row.state = RequirementState::Withdrawn;
+                }
+            }
+        }
+        let wide = |_: htui_core::model::ProjectId| "\u{6f22}\u{5b57}".repeat(6);
+        let owners = [
+            Owner::Workspace,
+            Owner::Project(ids::PROJECT_HTUI),
+            Owner::Project(ids::PROJECT_AGY),
+        ];
+        let all: Vec<String> = owners
+            .iter()
+            .flat_map(|&owner| drawn_at(&snapshot, owner, 200, &wide))
+            .map(|line| text(&line))
+            .collect();
+        for needle in [
+            "EMPTY",
+            "\u{6587}",
+            "\u{2191} from",
+            "split into",
+            "\u{21e2}",
+            "amends",
+            SUSPECT,
+            "nobody covers",
+            "withdrawn",
+        ] {
+            assert!(
+                all.iter().any(|text| text.contains(needle)),
+                "the fixture draws {needle:?}: {all:#?}"
+            );
+        }
+        for owner in owners {
+            for width in 1..=60 {
+                for line in &drawn_at(&snapshot, owner, width, &wide) {
+                    assert!(
+                        line_width(line) <= width,
+                        "{:?} at {width} in {owner:?}",
+                        text(line)
+                    );
+                }
+            }
+        }
     }
 }

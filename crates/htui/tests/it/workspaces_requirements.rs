@@ -641,6 +641,20 @@ async fn a_non_maintainer_is_answered_and_nothing_is_written() {
     insta::assert_snapshot!("read_only", frame);
 }
 
+/// R1 F2, the PRD metric "ANA-1's citation shows a suspect marker" on a standard 80x24 terminal:
+/// `R-ENT-1` is at v2 and `ANA-1` cites v1, so its `↳` row ends with the marker; the title gives
+/// way first.
+#[tokio::test]
+async fn the_suspect_marker_fits_an_80_column_terminal() {
+    let mut harness = requirements_of(MemStore::demo(), 80, 24, 2).await;
+    let frame = harness.render();
+    let row = frame
+        .lines()
+        .find(|line| line.contains("ANA-1"))
+        .unwrap_or_else(|| panic!("ANA-1's citation is drawn:\n{frame}"));
+    assert!(row.contains("! suspect"), "{frame}");
+}
+
 /// `n` on an area row mints the area's next key; the minted row is selected.
 #[tokio::test]
 async fn n_on_an_area_mints_the_next_key_in_it() {

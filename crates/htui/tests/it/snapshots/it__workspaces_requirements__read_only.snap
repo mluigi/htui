@@ -7,7 +7,7 @@ Platform   ¹Workspaces     only the owner of htui's requirements can add areas 
 │ ▾ Graphics  ○ stopped · 1 held                           ││● covered · ◐ in progress · ○ open                        │
 │     overview                                             ││ ▾ ENT Entity model (2)                                   │
 │     Vulkan Tutorials                                     ││▌  ◐ R-ENT-1  Every item has a stable key of the form PRE…│
-│ ▾ Platform  ● open · 1 running                           ││   ↳ ● ANA-1  Data model, box registry and sync topology  │
+│ ▾ Platform  ● open · 1 running                           ││   ↳ ● ANA-1  Data model, box registry and syn…  ! suspect│
 │     overview                                             ││   ↳ ○ ANA-2  Orchestrator step graphs and gates · amends │
 │▌    htui                                                 ││   ○ R-ENT-2  An item may carry a free-form priori…  later│
 │     agy                                                  ││   nobody covers it yet                                   │
