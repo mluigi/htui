@@ -863,6 +863,16 @@ items it follows are done.
   (`Engine::prepare_stage`, `crates/htui-orch/src/engine/target.rs`) seeds each repo's clone on the target and has no
   components step. This item starts an item's components on the target there, after the seeds and before the stage
   passes, through the same `TargetChannel` (`R-ENT-17`, `R-SEC-5`).
+  **Phase 1 landed (hr/MOD-117, 2026-11-19):** PRD `.claude/prds/mod-117-workspace-components.prd.md` (gate:
+  Infisical writes added here, passwords in Infisical else the OS keyring, run sessions get a non-secret component
+  env layer, catalogue URL configurable); M1 catalogue (`d7937514`..`22549467`): bundled `catalogue/components.toml`
+  (format 1, 12 kinds incl. floci's five), migration 0053 (`component_kind`, `component_catalogue`), the
+  `ComponentKindStore` trait on MemStore/PgStore/Writer, seed at connect, the field-wise merge, registry tag reads in
+  `htui-agent` (`install/component_catalogue.rs`), Settings › Catalogue (`U` update, `n`/`e`/`d`). Owed on the
+  host: `PUBLISHED_CATALOGUE_URL` is `None` until the GitHub mirror's owner/repo is filled in and the file
+  published there, a real-registry update (Docker Hub, ghcr, mcr, gcr; floci images and tags), the merged-tree
+  Postgres gate. M2 (components, compose, env files, sub-tab, wizard) and M3 (start/stop, passwords, Infisical
+  writes, run env, prepare stage) open.
 - [ ] **MOD-118 - Requirements in Workspaces: nesting, splits, graph** (from the UI redesign review,
   `docs/ui-redesign-findings-2026-10-15.md` §4.1 Requirements). `R-ENT-14`, `R-ENT-15`, `R-TUI-14`, `R-TUI-17`, `R-ID-6`.
   Requirements move from their own tab into Workspaces, per workspace and per project: a tree with
