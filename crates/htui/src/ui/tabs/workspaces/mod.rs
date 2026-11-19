@@ -2470,11 +2470,14 @@ impl Tab for WorkspacesTab {
     fn render(&self, frame: &mut Frame<'_>, area: Rect, ctx: &Ctx<'_>) {
         let areas = ctx.split(area, WORKSPACES_LAYOUT);
         // MOD-118 M1: the requirements sub-tab's form holds the keys as the tab's own forms do,
-        // drawn in the detail pane (or over the list when the layout hides the detail).
-        let view_form = self.subtab == SubTab::Requirements
+        // drawn in the detail pane (or over the list when the layout hides the detail). R1 F4:
+        // so does its filter, whose band and tree are drawn over the list when the detail is
+        // hidden, so what is typed is on screen.
+        let view_capture = self.subtab == SubTab::Requirements
             && matches!(self.mode, Mode::Browse)
             && self.question.is_none()
-            && self.requirements.form_open();
+            && self.requirements.captures();
+        let view_form = view_capture && self.requirements.form_open();
         let form = self.mode.has_form() || view_form;
         let detail = !areas.detail.is_empty();
         // R1b B1: a form holds the keys, so its pane is drawn as the focused one and carries
@@ -2501,7 +2504,7 @@ impl Tab for WorkspacesTab {
             )
         };
         if let Some(list) = areas.list.filter(|rect| !rect.is_empty()) {
-            if view_form && !detail {
+            if view_capture && !detail {
                 self.render_detail(frame, list, list_focus, hints.as_ref(), ctx);
             } else if form && !detail {
                 self.render_form(frame, list, list_focus, hints.as_ref(), ctx);

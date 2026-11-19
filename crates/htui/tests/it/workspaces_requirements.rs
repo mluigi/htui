@@ -844,3 +844,265 @@ async fn a_stale_amend_keeps_the_form() {
     assert_eq!(head.version, 4);
     assert!(head.body.ends_with("Mine."), "{}", head.body);
 }
+
+// ---- R1 F4: the removed tab's key, zoom and focus cases, on the sub-tab ----------------------
+
+/// `htui`'s tree over the demo with `file` as the keys file.
+async fn htui_tree_with_keys(file: &str) -> Harness {
+    let keys = htui::keys::load_str(file).expect("the keys load");
+    let mut harness = Harness::over(MemStore::demo())
+        .size(120, 40)
+        .with_keys(keys)
+        .with_agent_runtime(AgentRuntime::new(DriverFactory::new()));
+    register_all(harness.app());
+    harness.drive_to_end().await;
+    harness.key("1");
+    harness.drive_to_end().await;
+    for _ in 0..3 {
+        harness.key("j");
+    }
+    harness.key("o");
+    harness.drive_to_end().await;
+    harness.key("l");
+    for _ in 0..2 {
+        harness.key("j");
+    }
+    harness.drive_to_end().await;
+    let _ = harness.render();
+    harness.key("tab");
+    harness.drive_to_end().await;
+    harness
+}
+
+/// The panes after `keys`, a frame drawn before the first and after each as the app draws one,
+/// so the shell's focus cycle reads the panes on screen.
+async fn after(harness: &mut Harness, keys: &[&str]) -> String {
+    harness.render();
+    for key in keys {
+        harness.key(key);
+        harness.drive_to_end().await;
+        harness.render();
+    }
+    harness.render()
+}
+
+/// MOD-67 M4 (the Requirements tab's, ported): `[requirements] amend = "E"` moves the amend to
+/// `E`; `e` opens nothing and the hint names the new chord.
+#[tokio::test]
+async fn a_rebound_amend_amends_and_e_is_inert() {
+    let mut harness = htui_tree_with_keys("version = 1\n[requirements]\namend = \"E\"\n").await;
+    let frame = harness.render();
+    assert!(frame.contains("E amend"), "{frame}");
+    assert!(!frame.contains("e amend"), "{frame}");
+    harness.key("e");
+    assert!(
+        !harness.render().contains("Amend R-ENT-1"),
+        "`e` opens nothing: {}",
+        harness.render()
+    );
+    harness.key("E");
+    let frame = harness.render();
+    assert!(frame.contains("Amend R-ENT-1 (v2)"), "{frame}");
+}
+
+/// MOD-67 M4 (the Requirements tab's, ported): a rebound `form.save` saves a mint, the form's
+/// hint names it, and `ctrl-s` no longer saves.
+#[tokio::test]
+async fn a_rebound_save_saves_a_requirements_draft() {
+    let mut harness = htui_tree_with_keys("version = 1\n[form]\nsave = \"f2\"\n").await;
+    harness.key("g");
+    harness.key("n");
+    type_text(&mut harness, "Every item has a title.");
+    let frame = harness.render();
+    assert!(frame.contains("F2 save"), "{frame}");
+    harness.key("ctrl-s");
+    assert_eq!(harness.queued(), 0, "`ctrl-s` sends nothing");
+    assert!(
+        harness.render().contains("Every item has a title."),
+        "the draft is kept"
+    );
+    harness.key("f2");
+    harness.drive_to_end().await;
+    assert!(harness.render().contains("minted R-ENT-3"));
+}
+
+/// MOD-67 M4 (the Requirements tab's, ported): `F1` opens the `?` box over a form and closes it;
+/// the form keeps its text.
+#[tokio::test]
+async fn f1_opens_help_from_a_form_and_the_form_stays() {
+    let mut harness = htui_tree(MemStore::demo()).await;
+    harness.key("g");
+    harness.key("n");
+    type_text(&mut harness, "hello");
+    harness.key("f1");
+    assert!(harness.app().help_visible, "`F1` opens the box");
+    let frame = harness.render();
+    assert!(frame.contains("Requirements: "), "{frame}");
+    assert!(frame.contains("Form: "), "{frame}");
+    harness.key("f1");
+    assert!(!harness.app().help_visible, "`F1` closes it");
+    let frame = harness.render();
+    assert!(frame.contains("New requirement in ENT"), "{frame}");
+    assert!(frame.contains("hello"), "{frame}");
+}
+
+/// MOD-67 M4 (the Requirements tab's, ported): while a write is in flight the form swallows
+/// plain keys and `form.save` says the write is in flight, sending nothing more.
+#[tokio::test]
+async fn a_write_in_flight_swallows_keys_but_save_says_so() {
+    let mut harness = htui_tree(MemStore::demo()).await;
+    harness.key("g");
+    harness.key("n");
+    type_text(&mut harness, "Body");
+    harness.key("ctrl-s");
+    assert_eq!(harness.queued(), 1, "the mint is in flight");
+    harness.key("x");
+    let frame = harness.render();
+    assert!(!frame.contains("Bodyx"), "`x` was swallowed: {frame}");
+    harness.key("ctrl-s");
+    let frame = harness.render();
+    assert!(frame.contains("is still in flight"), "{frame}");
+    assert_eq!(harness.queued(), 1, "nothing more was sent");
+}
+
+/// MOD-115 M2 §7 (the Requirements tab's, ported): a form takes every key, so it is on screen
+/// whichever pane is zoomed. With the list zoomed (the tree hidden), `a` draws the new-area form
+/// over the list.
+#[tokio::test]
+async fn a_form_opened_with_the_list_zoomed_is_on_screen() {
+    let mut harness = htui_tree(MemStore::demo()).await;
+    let zoomed = after(&mut harness, &["tab", "z"]).await;
+    assert!(!zoomed.contains("R-ENT-2"), "the tree is hidden:\n{zoomed}");
+    let frame = after(&mut harness, &["a"]).await;
+    assert!(
+        frame.contains("New area in htui"),
+        "the form is drawn:\n{frame}"
+    );
+}
+
+/// R1 F4, MOD-115 M3 RV3 (the Requirements tab's, ported): with the list zoomed the tree is
+/// hidden, and `/` draws it over the list while the filter is typed, the band and the tree on
+/// screen and following it; applied, the tree is hidden again.
+#[tokio::test]
+async fn a_filter_typed_with_the_tree_hidden_is_on_screen() {
+    let mut harness = htui_tree(MemStore::demo()).await;
+    let zoomed = after(&mut harness, &["tab", "z"]).await;
+    assert!(!zoomed.contains("R-ENT-2"), "the tree is hidden:\n{zoomed}");
+    let frame = after(&mut harness, &["/", "S", "T", "O"]).await;
+    assert!(
+        frame.contains("/ STO"),
+        "the band shows the filter typed:\n{frame}"
+    );
+    assert!(
+        frame.contains("R-STO-1") && !frame.contains("R-ENT-2"),
+        "the tree follows it:\n{frame}"
+    );
+    assert!(
+        frame.contains("Enter apply"),
+        "the filter's hints:\n{frame}"
+    );
+    let frame = after(&mut harness, &["enter"]).await;
+    assert!(
+        !frame.contains("R-STO-1"),
+        "applied, the tree is hidden again:\n{frame}"
+    );
+}
+
+/// A left click on the activity pane's first row inside its border, which focuses it whatever
+/// holds the keys; a frame drawn after it.
+async fn click_activity(harness: &mut Harness) {
+    use crossterm::event::{MouseButton, MouseEventKind};
+    let frame = harness.render();
+    let row = frame
+        .lines()
+        .position(|line| line.contains("\u{2500} Activity \u{b7}"))
+        .unwrap_or_else(|| panic!("the activity pane:\n{frame}"));
+    let row = u16::try_from(row + 1).expect("on screen");
+    harness.mouse(MouseEventKind::Down(MouseButton::Left), 4, row);
+    harness.mouse(MouseEventKind::Up(MouseButton::Left), 4, row);
+    harness.drive_to_end().await;
+    harness.render();
+}
+
+/// MOD-115 M2 §7 (the Requirements tab's, ported): the new-area form stays on screen when a
+/// click moves the focus to the activity pane, and `Esc` still closes it there.
+#[tokio::test]
+async fn a_form_stays_on_screen_when_a_click_focuses_the_activity_pane() {
+    let mut harness = htui_tree(MemStore::demo()).await;
+    let opened = after(&mut harness, &["p", "a"]).await;
+    assert!(
+        opened.contains("New area in htui"),
+        "the form is open:\n{opened}"
+    );
+    click_activity(&mut harness).await;
+    let frame = harness.render();
+    assert!(
+        frame.contains("New area in htui") && frame.contains("\u{2500} Activity \u{b7}"),
+        "the form is drawn beside the activity pane:\n{frame}"
+    );
+    let closed = after(&mut harness, &["esc"]).await;
+    assert!(
+        !closed.contains("New area in htui"),
+        "the form took `Esc`:\n{closed}"
+    );
+}
+
+/// MOD-115 M2 §7, RV3 (the Requirements tab's, ported): the tree a filter narrows follows what
+/// is typed while the activity pane has the focus.
+#[tokio::test]
+async fn the_tree_follows_the_filter_while_the_activity_pane_has_the_focus() {
+    let mut harness = htui_tree(MemStore::demo()).await;
+    after(&mut harness, &["p", "/"]).await;
+    click_activity(&mut harness).await;
+    let frame = harness.render();
+    assert!(
+        frame.contains("R-ENT-2") && frame.contains("\u{2500} Activity \u{b7}"),
+        "the tree is drawn beside the activity pane:\n{frame}"
+    );
+    type_text(&mut harness, "STO");
+    harness.drive_to_end().await;
+    let frame = harness.render();
+    assert!(
+        frame.contains("R-STO-1") && !frame.contains("R-ENT-2"),
+        "and it follows the filter typed:\n{frame}"
+    );
+}
+
+/// MOD-115 M3 RV3 (the Requirements tab's, ported): with `field.line_down` on `ctrl-n` the
+/// shell hands the filter's field the canonical `Down`, which a one-line field passes on;
+/// `ctrl-n` is that row's alone, so nothing else moves and the filter still takes what is typed.
+#[tokio::test]
+async fn a_rebound_field_chord_in_the_filter_is_only_that_row_s() {
+    let mut harness = htui_tree_with_keys("version = 2\n[field]\nline_down = [\"ctrl-n\"]\n").await;
+    let typed = after(&mut harness, &["/", "S", "T", "O"]).await;
+    assert!(typed.contains("/ STO"), "the filter is typed: {typed}");
+    harness.key("ctrl-n");
+    harness.drive_to_end().await;
+    assert_eq!(
+        harness.render(),
+        typed,
+        "`ctrl-n` is `field.line_down`'s alone: nothing else moved"
+    );
+    harness.key("1");
+    harness.drive_to_end().await;
+    let frame = harness.render();
+    assert!(
+        frame.contains("/ STO1"),
+        "the filter is still open: {frame}"
+    );
+}
+
+/// MOD-67 M4 (the Requirements tab's, ported): the filter's stack offers no `form.save`, so
+/// `ctrl-s` there sends nothing and types nothing.
+#[tokio::test]
+async fn ctrl_s_on_the_filter_saves_nothing_and_types_nothing() {
+    let mut harness = htui_tree(MemStore::demo()).await;
+    harness.key("/");
+    type_text(&mut harness, "ST");
+    harness.key("ctrl-s");
+    assert_eq!(harness.queued(), 0, "nothing was sent");
+    let frame = harness.render();
+    assert!(frame.contains("/ ST"), "{frame}");
+    assert!(!frame.contains("/ STs"), "{frame}");
+    assert!(frame.contains("Enter apply \u{b7} Esc clear"), "{frame}");
+}
