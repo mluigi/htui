@@ -1376,6 +1376,7 @@ impl AgentRuntime {
             resume,
             budget_micros: project_caps.run_micros,
             prompt: lease.as_ref().and_then(|lease| lease.prompt.clone()),
+            place: None,
         };
 
         let (commands_tx, commands_rx) = mpsc::unbounded_channel();
@@ -2951,6 +2952,7 @@ impl AgentRuntime {
             // there — two reads of the setting would be two chances to convert it differently.
             budget_micros: project_caps.run_micros,
             prompt: lease.as_ref().and_then(|lease| lease.prompt.clone()),
+            place: None,
         };
 
         let (commands_tx, commands_rx) = mpsc::unbounded_channel();
@@ -9826,6 +9828,7 @@ pub(crate) mod tests {
             resume: Some(session_ref.clone()),
             budget_micros: None,
             prompt: None,
+            place: None,
         };
         let (tx, mut rx) = mpsc::unbounded_channel();
         let (_commands_tx, commands) = mpsc::unbounded_channel();

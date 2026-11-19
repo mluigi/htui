@@ -121,6 +121,7 @@ pub mod install;
 pub mod launch;
 pub mod permission;
 pub mod persona;
+pub mod placement;
 pub mod private_dir;
 pub mod probe;
 pub mod prompt_bridge;
@@ -180,10 +181,11 @@ pub use install::tool::{
 pub use launch::{
     AcpSettings, AgentLaunch, AgentSettings, CliSettings, ClientCapabilities, CredentialProbe,
     Discovery, FallbackCommand, Install, InstallSource, PlatformGlob, QuotaSettings, QuotaSource,
-    ResolvedLaunch, SessionSettings, Spawned, StopSignal, ToolMap, ToolProbe, UsageScope,
-    UsageSettings, VersionProbe, resolve, spawn,
+    RemoteStop, ResolvedLaunch, SessionSettings, Spawned, StopSignal, ToolMap, ToolProbe,
+    UsageScope, UsageSettings, VersionProbe, resolve, spawn,
 };
 pub use permission::{PolicyAnswer, PolicyStage, evaluate as evaluate_permission};
+pub use placement::{LaunchDecorator, MountedDir, RelayView, SessionPlace, TargetSession, Wrapped};
 pub use probe::{
     CredentialTier, INSTALL_ROOT_VAR, ProbeContext, ProbeEnv, ProbeOutcome, ProbeSnapshot,
     ProbeSource, ProbeStatus, SpawnTier2, Tier2, ToolReport, ToolResolution, default_install_root,

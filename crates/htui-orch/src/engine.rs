@@ -11624,6 +11624,7 @@ where
             // MOD-12 M2 D6: the recorder's cap, so the two read one number (D83).
             budget_micros: recorder.run_cap().map(|cap| cap.micros),
             prompt: lease.as_ref().and_then(|lease| lease.prompt.clone()),
+            place: None,
         };
         // MOD-37 M4 (review L3): `deadline` was fixed before the start, so the start counts
         // against it; the start itself is not under it - a hung start is bounded by the driver's

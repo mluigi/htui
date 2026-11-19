@@ -25,6 +25,7 @@ mod install_live;
 mod isolation_live;
 mod launch;
 mod loopback;
+mod placement;
 mod probe;
 mod probe_live;
 mod recorder;

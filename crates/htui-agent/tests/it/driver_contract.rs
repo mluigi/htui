@@ -158,6 +158,7 @@ fn spec() -> SessionSpec {
         // value it could have dropped silently (plan D90).
         budget_micros: Some(300),
         prompt: None,
+        place: None,
     }
 }
 

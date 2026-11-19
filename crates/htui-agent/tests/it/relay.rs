@@ -242,6 +242,7 @@ fn spec(step: StepId) -> SessionSpec {
         resume: None,
         budget_micros: None,
         prompt: None,
+        place: None,
     }
 }
 
