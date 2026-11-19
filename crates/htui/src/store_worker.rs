@@ -1473,6 +1473,9 @@ pub enum StoreRequest {
         rationale: RequirementText,
         /// The priority.
         priority: Priority,
+        /// MOD-118 M1 D12: the requirement it nests under (`NewRequirement::refines_id`); `None`
+        /// mints top-level in `area`.
+        refines: Option<RequirementId>,
     },
     /// `amend_requirement` at `expected_version`, gated; `deciding` is the typed item key (plan
     /// P6). Answered with [`StoreReply::RequirementWritten`] when it applied (MOD-59),

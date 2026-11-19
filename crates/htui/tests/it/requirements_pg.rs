@@ -120,6 +120,7 @@ async fn mint_amend_and_a_stale_amend_on_postgres() {
         body: RequirementText::new("Every item has a title."),
         rationale: RequirementText::new("Titles are what people read."),
         priority: Priority::Later,
+        refines: None,
     };
     let snapshot = applied(store_worker::serve(backend, &mint).await);
     let minted = snapshot
@@ -226,6 +227,7 @@ async fn the_first_write_claims_agy_and_a_non_owner_is_refused_on_postgres() {
         body: RequirementText::new("Refused."),
         rationale: RequirementText::new(""),
         priority: Priority::Must,
+        refines: None,
     };
     match store_worker::serve(backend, &mint).await {
         StoreReply::Failed { request, message } => {

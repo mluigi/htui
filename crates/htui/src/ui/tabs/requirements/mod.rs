@@ -700,6 +700,7 @@ impl RequirementsTab {
                         body: RequirementText::new(body),
                         rationale,
                         priority,
+                        refines: None,
                     },
                     FormTarget::Amend {
                         id,
