@@ -19,6 +19,7 @@ mod chat_offline;
 mod chat_usage_pg;
 mod child_probe_cmd;
 mod claude_plugin;
+mod component_catalogue;
 mod concepts_search;
 mod connection;
 mod docker_live;

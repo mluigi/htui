@@ -15,6 +15,8 @@
 
 pub mod agents;
 pub mod boxes;
+/// The component catalogue section (MOD-117 M1 D13).
+pub mod component_catalogue;
 pub mod connection;
 pub mod hierarchy;
 pub mod kinds;
@@ -54,6 +56,7 @@ use crossterm::event::{KeyEvent, MouseEvent};
 
 pub use agents::AgentsSection;
 pub use boxes::BoxesSection;
+pub use component_catalogue::ComponentCatalogueSection;
 pub use connection::ConnectionSection;
 pub use hierarchy::HierarchySection;
 pub use kinds::KindsSection;

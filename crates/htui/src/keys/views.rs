@@ -752,6 +752,29 @@ pub const LOGGING_BROWSE: Stack<'static> = Stack::new(&[
     GLOBAL,
 ]);
 
+/// Settings › Catalogue, browsing (MOD-117 M1 D14): `U` updates the catalogue; `n`, `e` and `d`
+/// are the common ones, as in Settings › Personas.
+pub const COMPONENT_CATALOGUE_BROWSE: Stack<'static> = Stack::new(&[
+    Layer::view(Context::SettingsCatalogue, &[Act::CatalogueUpdate]),
+    SETTINGS,
+    Layer::only(Context::Common, &[Act::New, Act::Edit, Act::Delete]),
+    LIST,
+    HISTORY,
+    GLOBAL,
+]);
+
+/// Settings › Catalogue, the kind form and the URL form (MOD-117 M1 D13).
+pub const COMPONENT_CATALOGUE_FORM: Stack<'static> = Stack::new(&[
+    Layer::view(Context::SettingsCatalogue, &[]),
+    FIELD,
+    FORM_FIELDS,
+    MODAL,
+]);
+
+/// Settings › Catalogue, the delete question (asking and in flight).
+pub const COMPONENT_CATALOGUE_DELETE: Stack<'static> =
+    Stack::new(&[Layer::view(Context::SettingsCatalogue, &[]), CONFIRM, MODAL]);
+
 /// The concepts search overlay: its query field captures, so `?` is text and `F1` is help.
 pub const CONCEPTS_QUERY: Stack<'static> = Stack::new(&[
     Layer::view(
@@ -1534,6 +1557,7 @@ mod tests {
         source!("ui/tabs/settings/queue.rs"),
         source!("ui/tabs/settings/project_types.rs"),
         source!("ui/tabs/settings/logging.rs"),
+        source!("ui/tabs/settings/component_catalogue.rs"),
         source!("ui/tabs/settings/secrets.rs"),
         source!("ui/overlay/abort_confirm.rs"),
         source!("ui/overlay/concepts_search.rs"),
@@ -1688,6 +1712,9 @@ mod tests {
         QUEUE_BROWSE,
         PROJECT_TYPES_BROWSE,
         LOGGING_BROWSE,
+        COMPONENT_CATALOGUE_BROWSE,
+        COMPONENT_CATALOGUE_FORM,
+        COMPONENT_CATALOGUE_DELETE,
         CONCEPTS_QUERY,
         MIGRATION,
         ABORT_CONFIRM,
@@ -1773,6 +1800,7 @@ mod tests {
         ("QUEUE_BROWSE", &[SETTINGS_TAB_RS]),
         ("PROJECT_TYPES_BROWSE", &[SETTINGS_TAB_RS]),
         ("LOGGING_BROWSE", &[SETTINGS_TAB_RS]),
+        ("COMPONENT_CATALOGUE_BROWSE", &[SETTINGS_TAB_RS]),
         ("LIBRARY_BROWSE", &[SKILLS_TAB_RS]),
         ("LIBRARY_REPORT", &[SKILLS_TAB_RS]),
         ("MCP_BROWSE", &[SKILLS_TAB_RS]),
@@ -2543,6 +2571,7 @@ mod tests {
                 "PERSONAS_FORM",
                 "PERSONAS_EDITOR",
                 "SECRETS_FORM",
+                "COMPONENT_CATALOGUE_FORM",
                 "CONCEPTS_QUERY",
                 "LIBRARY_PROMPT",
                 "LIBRARY_INFO",
@@ -2651,7 +2680,8 @@ mod tests {
         // MOD-179 M2: the Boxes code tools list and its install question, 109.
         // MOD-43 M1 P11: the run-on picker's, 110.
         // MOD-166 M3 D7: the memory entry detail's and its pin and keys form's, 112.
-        assert_eq!(views.len(), 112);
+        // MOD-117 M1 D14: Settings › Catalogue's browse, form and delete question, 115.
+        assert_eq!(views.len(), 115);
         for &&(phrase, stack) in &views {
             let first = stack.layers()[0];
             assert!(first.inherits(), "{phrase}: layer 0 is not a view layer");
