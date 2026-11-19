@@ -81,6 +81,7 @@ mod workspaces_components;
 mod workspaces_create;
 mod workspaces_manage;
 mod workspaces_tab;
+mod workspaces_wizard;
 #[path = "../../../../tests/rust/write_executable.rs"]
 mod write_executable;
 

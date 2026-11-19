@@ -42,10 +42,11 @@ use crate::keys::{Act, Hint, HintSpec, Stack, views};
 use crate::store_worker::{StoreReply, StoreRequest};
 use crate::ui::kit::chips::key_line;
 use crate::ui::kit::form::{Field, Form, Value};
-use crate::ui::kit::list::selection_band;
+use crate::ui::kit::list::{ellipsize, selection_band};
 use crate::ui::kit::modal::modal_rest;
 use crate::ui::kit::pane::{Focus, Pane};
 use crate::ui::kit::scroll::Scroll;
+use crate::ui::kit::text::wrapped;
 use crate::ui::kit::wizard::{Moved, Wizard, WizardStep};
 use crate::ui::tabs::settings::component_catalogue::report_line;
 use crate::ui::{FieldOutcome, TextField, Theme};
@@ -905,7 +906,7 @@ impl ComponentWizard {
         if selected {
             selection_band(text, width, theme)
         } else {
-            text
+            ellipsize(text, width)
         }
     }
 
@@ -1055,9 +1056,11 @@ impl ComponentWizard {
                 None => "",
             }
         };
-        if !checked.is_empty() {
-            lines.push(Line::styled(checked, theme.dim));
-        }
+        lines.extend(
+            wrapped(checked, usize::from(width).max(1))
+                .into_iter()
+                .map(|line| Line::styled(line, theme.dim)),
+        );
         lines
     }
 
@@ -1095,11 +1098,14 @@ impl ComponentWizard {
         lines
     }
 
-    /// The error line, if the step has a refusal.
-    fn error_line(&self, theme: &Theme) -> Option<Line<'static>> {
-        self.error
-            .as_ref()
-            .map(|why| Line::styled(why.clone(), theme.error))
+    /// The step's refusal, wrapped to `width`; none without one.
+    fn error_lines(&self, width: u16, theme: &Theme) -> Vec<Line<'static>> {
+        self.error.as_deref().map_or_else(Vec::new, |why| {
+            wrapped(why, usize::from(width).max(1))
+                .into_iter()
+                .map(|line| Line::styled(line, theme.error))
+                .collect()
+        })
     }
 
     /// Every line the wizard draws, top to bottom (the tests' reading of a frame).
@@ -1107,7 +1113,7 @@ impl ComponentWizard {
     fn lines(&self, width: u16, ctx: &Ctx<'_>) -> Vec<Line<'static>> {
         let mut lines = self.header(ctx);
         lines.extend(self.body(width, ctx));
-        lines.extend(self.error_line(ctx.theme));
+        lines.extend(self.error_lines(width, ctx.theme));
         lines
     }
 
@@ -1116,12 +1122,18 @@ impl ComponentWizard {
     pub(super) fn render(&self, frame: &mut Frame<'_>, area: Rect, focus: Focus, ctx: &Ctx<'_>) {
         let theme = ctx.theme;
         let inner = Pane::inner(area);
-        let header = self.header(ctx);
-        let error = self.error_line(theme);
+        let header: Vec<Line<'static>> = self
+            .header(ctx)
+            .into_iter()
+            .map(|line| ellipsize(line, inner.width))
+            .collect();
+        let error = self.error_lines(inner.width, theme);
         let top = u16::try_from(header.len())
             .unwrap_or(u16::MAX)
             .min(inner.height);
-        let bottom = u16::from(error.is_some()).min(inner.height - top);
+        let bottom = u16::try_from(error.len())
+            .unwrap_or(u16::MAX)
+            .min(inner.height - top);
         let body_area = Rect {
             y: inner.y + top,
             height: inner.height - top - bottom,
@@ -1146,7 +1158,7 @@ impl ComponentWizard {
             Paragraph::new(body).scroll((u16::try_from(offset).unwrap_or(u16::MAX), 0)),
             body_area,
         );
-        if let Some(error) = error {
+        if !error.is_empty() {
             frame.render_widget(
                 Paragraph::new(error),
                 Rect {
@@ -1581,7 +1593,10 @@ mod tests {
         assert_eq!(wizard.step(), Step::NamePort);
         let why = wizard.error.clone().expect("refused");
         assert!(why.contains("is not a component name"), "{why}");
-        assert!(bench.text(&wizard).iter().any(|line| *line == why));
+        assert!(
+            bench.text(&wizard).join(" ").contains(&why),
+            "on its error line"
+        );
         // A name already taken in the workspace.
         wizard.name = TextField::with_text("db");
         let _ = bench.key(&mut wizard, "enter");

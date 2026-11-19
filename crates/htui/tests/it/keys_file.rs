@@ -404,17 +404,18 @@ mod binary {
         assert!(
             stdout.contains(
                 "[workspaces]\n\
-                 open           = [\"o\"]              # open workspace\n\
-                 stop           = [\"s\"]              # stop runs\n\
-                 resume         = [\"r\"]              # resume runs\n\
-                 new            = [\"N\"]              # new workspace or project\n\
-                 target         = [\"T\"]              # default target\n\
-                 next_component = [\"J\"]              # next component\n\
-                 prev_component = [\"K\"]              # previous component\n\
-                 use            = [\"u\"]              # cycle use\n\
-                 yes            = [\"y\", \"enter\"]     # yes\n\
-                 next_field     = [\"tab\", \"down\"]    # next field\n\
-                 prev_field     = [\"backtab\", \"up\"]  # previous field\n"
+                 open             = [\"o\"]              # open workspace\n\
+                 stop             = [\"s\"]              # stop runs\n\
+                 resume           = [\"r\"]              # resume runs\n\
+                 new              = [\"N\"]              # new workspace or project\n\
+                 target           = [\"T\"]              # default target\n\
+                 next_component   = [\"J\"]              # next component\n\
+                 prev_component   = [\"K\"]              # previous component\n\
+                 use              = [\"u\"]              # cycle use\n\
+                 update_catalogue = [\"U\"]              # update catalogue\n\
+                 yes              = [\"y\", \"enter\"]     # yes\n\
+                 next_field       = [\"tab\", \"down\"]    # next field\n\
+                 prev_field       = [\"backtab\", \"up\"]  # previous field\n"
             ),
             "[workspaces] is at its default: {stdout}"
         );
@@ -454,7 +455,7 @@ mod binary {
             "the [global] change is applied: {stdout}"
         );
         assert!(
-            stdout.contains("new            = [\"N\"]              # new workspace or project\n"),
+            stdout.contains("new              = [\"N\"]              # new workspace or project\n"),
             "[workspaces] new is at its default: {stdout}"
         );
         assert!(!stdout.contains("new_workspace"), "{stdout}");

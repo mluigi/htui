@@ -15,10 +15,10 @@ Graphics   ¹Workspaces         0 working · 0 waiting · memory · DESKTOP-HTUI
 │                                                ││                                                │
 │                                                ││Runs                                            │
 │                                                ││FEAT-1  stopped, no box                         │
-│                                                ││  cannot be resumed: cancel it from the Runs    │
-│                              ╭ New ────────────────────────────────╮                             │
+│                              ╭ New ────────────────────────────────╮: cancel it from the Runs    │
 │                              │▌workspace                           │                             │
-│                              │ project in Graphics                 │ts                           │
+│                              │ project in Graphics                 │                             │
+│                              │ component in Graphics               │ts                           │
 │                              ╰ j/k move · y choose · n close ──────╯                             │
 │                                                ││Goals                                           │
 │                                                ││no goals yet                                    │
