@@ -110,8 +110,9 @@ wizard) and M3 (start/stop, passwords, run env) are not here; the kinds carry wh
      changed); `base` = the written spec.
   5. Bundled, **edited** → field-wise over the top-level JSON keys of `spec`, `base` and the file's spec: a key with
      `spec == base` takes the file's value, else keeps the user's; `versions` always the union. The result must pass
-     `refusal`, else the user's spec is kept whole and the slug reported **conflicted**. `base` = the file's spec
-     (with the written `versions`) either way. **kept_edited**: slug → the fields kept.
+     `refusal`, else the slug is reported **conflicted**: keep base and the row unchanged (no rewrite,
+     `updated_at` unmoved, no tags, never **updated**); reported conflicted until resolved (R1a). On a merge that
+     passes, `base` = the file's spec (with the written `versions`). **kept_edited**: slug → the fields kept.
   6. A bundled row the file lacks → kept, **unpublished** (OQ2). A row whose `spec_format` is above
      `COMPONENT_SPEC_FORMAT` → untouched by every rule, reported **newer_format**.
   7. **Tags**: every bundled kind (edited or not) with a `tag_pattern` gains, from the newest `max_versions`
