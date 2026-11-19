@@ -115,11 +115,12 @@ const HINT_WRITES: HintSpec = &[
     Hint::One(Act::RequirementsWithdraw, "withdraw"),
 ];
 
-/// The hint row's words after the write keys.
+/// The hint row's words after the write keys; R1 F12: the sub-tab cycle last, as the overview's.
 const HINT_MOVE: HintSpec = &[
     Hint::One(Act::RequirementsOpen, "go to"),
     Hint::One(Act::RequirementsFilter, "filter"),
     Hint::Pair(Act::ListDown, Act::ListUp, "move"),
+    Hint::Pair(Act::PanePrevSubtab, Act::PaneNextSubtab, "sub-tab"),
 ];
 
 /// The hint row while the filter is open.
@@ -3012,7 +3013,7 @@ pub(crate) mod tests {
             .to_string();
         assert_eq!(
             line,
-            "a area \u{b7} n new \u{b7} e amend \u{b7} W withdraw \u{b7} Enter go to \u{b7} / filter \u{b7} j/k move"
+            "a area \u{b7} n new \u{b7} e amend \u{b7} W withdraw \u{b7} Enter go to \u{b7} / filter \u{b7} j/k move \u{b7} h/l sub-tab"
         );
     }
 

@@ -27,8 +27,8 @@
 //! other six reads, and each write answers a fresh [`ItemCitations`], which lands by content (the
 //! item it is for), never by which request it answers (MOD-39 blueprint F-16). One write is in
 //! flight at a time, and offline every write key answers `DATABASE_UNREACHABLE` without a request
-//! (blueprint F-6); the hint row greys the write words then, as the Requirements tab does (PRD
-//! Constraints, plan P10). While the picker or a question is open the pane captures every key its
+//! (blueprint F-6); the hint row greys the write words then, as the Workspaces tab's requirements
+//! sub-tab does (PRD Constraints, plan P10). While the picker or a question is open the pane captures every key its
 //! mode's stack does not pass: a `CONTROL` or `ALT` chord or a function key goes on to the shell,
 //! so `ctrl-c` quits and `F1` opens help (MOD-67 M5 D7, M3's modal rule).
 //!

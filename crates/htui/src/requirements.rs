@@ -57,7 +57,7 @@ use htui_core::model::{
     CitationKind, CoverageRow, CoverageState, ItemCitation, ItemFilter, ItemId, NewRequirement,
     NewRequirementArea, ProjectId, Requirement, RequirementArea, RequirementAreaId,
     RequirementFilter, RequirementId, RequirementPatch, RequirementRevision, RequirementSpec,
-    RequirementState, RequirementUpdate, Scope, UserId, WorkspaceId,
+    RequirementState, RequirementUpdate, Scope, UserId, WorkspaceId, WorkspaceSummary,
 };
 use htui_core::store::{
     CasOutcome, ReadStore as _, Result, StoreError, WriteStore as _, already_exists,
@@ -399,8 +399,8 @@ pub fn requirement_of_another_project(key: &str, project: &str) -> String {
 
 /// One read of the scope (MOD-118 M1 D1): this user, the workspace's scope row, then for the
 /// scope row and each id of `scope.project_ids`, in that order, the spec, the areas, every
-/// requirement and one batch of their citations (D2); then one read per `outside` parent and two
-/// for its owner (its project, the workspace list), normally none; then the refinements of each
+/// requirement and one batch of their citations (D2); then one read per `outside` parent and one
+/// for its owner's project, and the workspace list once, normally none; then the refinements of each
 /// scope-row requirement, to find a refiner no entry holds (R1 F7, normally none). N reads on
 /// purpose, per event and never per keystroke, and never one per member requirement. Coverage
 /// is derived here, over the rows held and any such refiner (D3).
@@ -452,6 +452,8 @@ pub async fn snapshot(backend: &Backend, scope: &Scope) -> Result<RequirementsSn
     let mut outside: Vec<Requirement> = Vec::new();
     let mut outside_owners = HashMap::new();
     let mut asked: Vec<RequirementId> = Vec::new();
+    // R1 F12: the workspace list, read once for every outside parent's owner.
+    let mut listed: Option<Vec<WorkspaceSummary>> = None;
     for parent in held.iter().filter_map(|row| row.refines_id) {
         if asked.contains(&parent) || held.iter().any(|row| row.id == parent) {
             continue;
@@ -460,7 +462,7 @@ pub async fn snapshot(backend: &Backend, scope: &Scope) -> Result<RequirementsSn
         let Some(row) = backend.requirement(parent).await? else {
             continue;
         };
-        if let Some(owner) = owner_workspace(backend, row.project_id).await? {
+        if let Some(owner) = owner_workspace(backend, row.project_id, &mut listed).await? {
             outside_owners.insert(row.id, owner);
         }
         outside.push(row);
@@ -543,10 +545,12 @@ async fn entry(
 }
 
 /// The workspace owning `project` when it is a scope row, id and name; `None` for a plain
-/// project, or a project or workspace row the store no longer holds.
+/// project, or a project or workspace row the store no longer holds. `listed` is the workspace
+/// list, read on the first call that needs it and kept for the rest of the snapshot (R1 F12).
 async fn owner_workspace(
     backend: &Backend,
     project: ProjectId,
+    listed: &mut Option<Vec<WorkspaceSummary>>,
 ) -> Result<Option<(WorkspaceId, String)>> {
     let Some(owner) = backend
         .project(project)
@@ -557,12 +561,14 @@ async fn owner_workspace(
     };
     // `Backend` reads no single workspace (`WriteStore::workspace` is the writer's, and an
     // offline box has none); the list is one read too, and it is the one the tab lists.
-    Ok(backend
-        .workspaces()
-        .await?
-        .into_iter()
+    let workspaces = match listed {
+        Some(workspaces) => workspaces,
+        None => listed.insert(backend.workspaces().await?),
+    };
+    Ok(workspaces
+        .iter()
         .find(|row| row.workspace_id == owner)
-        .map(|row| (owner, row.name)))
+        .map(|row| (owner, row.name.clone())))
 }
 
 /// One requirement with its coverage and revisions (plan P7).
