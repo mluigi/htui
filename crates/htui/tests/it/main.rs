@@ -77,6 +77,7 @@ mod waiting;
 mod worker_crash_pg;
 mod worker_log_pg;
 mod worker_pg;
+mod workspaces_components;
 mod workspaces_create;
 mod workspaces_manage;
 mod workspaces_tab;

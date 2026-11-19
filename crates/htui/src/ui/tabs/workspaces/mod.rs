@@ -51,8 +51,8 @@
 //! projects are edited (D12).
 //!
 //! MOD-117 M2 D13: the detail pane has two sub-tabs, `overview` and `components`, switched by
-//! `l`/`h` (`]`/`[`) on any row ([`SubTab`]). The components sub-tab is
-//! [`components::ComponentsView`]: a workspace's components and the compose file they generate,
+//! `l`/`h` (`]`/`[`) on any row. The components sub-tab (`components::ComponentsView`) shows a
+//! workspace's components and the compose file they generate,
 //! or on a project row its use of each and the selected one's variables, through
 //! [`views::WORKSPACES_COMPONENTS`]. The overview carries a `components` line.
 

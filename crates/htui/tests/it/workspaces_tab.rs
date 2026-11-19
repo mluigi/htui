@@ -258,14 +258,15 @@ async fn a_project_row_shows_its_repos_description_and_item_counts() {
     insta::assert_snapshot!("project_100", frame);
 }
 
-/// D8: the detail pane carries one sub-tab chip, `overview`; MOD-117 and MOD-118 add theirs.
+/// D8: the detail pane carries its sub-tab chips, `overview` and (MOD-117 M2 D13)
+/// `components`; MOD-118 adds its own.
 #[tokio::test]
-async fn the_detail_carries_the_overview_chip_only() {
+async fn the_detail_carries_the_overview_and_components_chips() {
     let mut harness = open_over(demo().await, 100, 30).await;
     let frame = harness.render();
     let border = row_with(&frame, "\u{2500} Graphics");
-    assert!(border.contains("overview"), "{border}");
-    for other in ["components", "requirements", "memory"] {
+    assert!(border.contains("overview  components"), "{border}");
+    for other in ["requirements", "memory"] {
         assert!(!border.contains(other), "{other}: {border}");
     }
 }

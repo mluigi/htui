@@ -3,14 +3,16 @@ source: crates/htui/tests/it/workspaces_tab.rs
 expression: frame
 ---
 Graphics   ¹Workspaces          0 working · 0 waiting · memory · DESKTOP-HTUI ·  F9  about   ?  keys
-╭─ Workspaces ───────────────────────────────────╮╭─ Graphics ─────────────────────────── overview ╮
+╭─ Workspaces ───────────────────────────────────╮╭─ Graphics ─────────────── overview  components ╮
 │▌▾ Graphics  ● open                             ││● open                                          │
 │     overview                                   ││                                                │
 │     Vulkan Tutorials                           ││folder on this box  /srv/graphics               │
 │ ▾ Platform  ◐ background · 1 running           ││default target      inherits the Settings       │
 │     overview                                   ││                    default (this box)          │
 │     htui                                       ││held runs           1                           │
-│     agy                                        ││                                                │
+│     agy                                        ││components          none · add one on the       │
+│                                                ││                    components sub-tab          │
+│                                                ││                                                │
 │                                                ││Runs                                            │
 │                                                ││FEAT-1  stopped, no box                         │
 │                                                ││  cannot be resumed: cancel it from the Runs    │
@@ -24,8 +26,6 @@ Graphics   ¹Workspaces          0 working · 0 waiting · memory · DESKTOP-HTU
 │                                                ││Projects                                        │
 │                                                ││Vulkan Tutorials  no repos yet                  │
 │                                                ││  2 items · 0 running · 0 waiting               │
-│                                                ││                                                │
-│                                                ││                                                │
 │                                                ││                                                │
 │                                                ││                                                │
 │                                                ││                                                │
