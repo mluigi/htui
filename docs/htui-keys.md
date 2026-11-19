@@ -163,6 +163,9 @@ prev_field = ["backtab", "up"]  # previous field
 [settings.queue]
 edit = ["e", "enter"]  # edit
 
+[settings.catalogue]
+update = ["U"]  # update
+
 [settings.memory]
 body          = ["b"]              # edit body
 all           = ["a"]              # all states
