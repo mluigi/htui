@@ -654,10 +654,11 @@ mod tests {
             messages,
             [
                 r#"[global] help = "h": "h" is already settings.prev_section (default) in Settings"#,
-                // MOD-67 M5 / MOD-117 M2 D13 / MOD-118 M1 D5: sub-tab cycling, named at its first
-                // declared stack (the Workspaces tab's, before the Backlog's).
-                r#"[global] help = "h": "h" is already pane.prev_subtab (default) in Workspaces"#,
                 r#"[global] help = "h": "h" is already skills.prev_view (default) in Skills > Library"#,
+                // MOD-67 M5: and the Backlog's sub-tab cycling. Workspaces' sub-tab cycling
+                // (MOD-117 M2 D13, MOD-118 M1 D5) met `global.help` only after sub-tabs arrived, so
+                // it is not reported there (R1 F3, `MERGED`).
+                r#"[global] help = "h": "h" is already pane.prev_subtab (default) in Backlog > Body"#,
             ]
         );
     }

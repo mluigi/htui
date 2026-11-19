@@ -1408,10 +1408,12 @@ pub const WORKSPACES_BROWSE: Stack<'static> = Stack::new(&[
 ]);
 
 /// The Workspaces tab's requirements sub-tab (MOD-118 M1 D11): the tree's verbs first (`Enter`
-/// goes to what a link row names, then `a`, `e`, `W`, `/`), the workspace verbs the overview
-/// sub-tab has but its edit and delete (`e` amends here, `d` is unbound), `n` and `Esc`, then
+/// goes to what a link row names, then `a`, `e`, `W`, `/`), `n` and `Esc`, then the workspace
+/// verbs the overview sub-tab has but its edit and delete (`e` amends here, `d` is unbound), then
 /// the list, pane, layout, history and global layers of [`WORKSPACES_BROWSE`]. No `reload`: its
 /// `r` is `workspaces.resume`'s, and the sub-tab re-reads on activation and on an entry change.
+/// The sub-tab's own layers come before the workspace verbs (R1 F3): where a key file gives one
+/// of each the same chord, the sub-tab's act keeps it here ([`MERGED`]).
 pub const WORKSPACES_REQUIREMENTS: Stack<'static> = Stack::new(&[
     Layer::view(
         Context::Requirements,
@@ -1423,6 +1425,7 @@ pub const WORKSPACES_REQUIREMENTS: Stack<'static> = Stack::new(&[
             Act::RequirementsFilter,
         ],
     ),
+    Layer::only(Context::Common, &[Act::New, Act::Back]),
     Layer::only(
         Context::Workspaces,
         &[
@@ -1433,13 +1436,100 @@ pub const WORKSPACES_REQUIREMENTS: Stack<'static> = Stack::new(&[
             Act::WorkspacesTarget,
         ],
     ),
-    Layer::only(Context::Common, &[Act::New, Act::Back]),
     LIST_ALL,
     PANE,
     LAYOUT,
     HISTORY,
     GLOBAL,
 ]);
+
+/// MOD-118 M1 R1 F3: [`WORKSPACES_BROWSE`] before MOD-118 M1 (`aa8396a1`): the pane scroll, no
+/// sub-tab cycle.
+const WORKSPACES_BROWSE_BEFORE_M1: Stack<'static> = Stack::new(&[
+    Layer::view(
+        Context::Workspaces,
+        &[
+            Act::WorkspacesOpen,
+            Act::WorkspacesStop,
+            Act::WorkspacesResume,
+            Act::WorkspacesNew,
+            Act::WorkspacesTarget,
+        ],
+    ),
+    Layer::only(Context::Common, &[Act::Edit, Act::Delete]),
+    LIST_ALL,
+    PANE_SCROLL,
+    LAYOUT,
+    HISTORY,
+    GLOBAL,
+]);
+
+/// MOD-118 M1 R1 F3: the Requirements tab's browse stack (`aa8396a1`), gone with the tab in T5.
+const REQUIREMENTS_BROWSE_BEFORE_M1: Stack<'static> = Stack::new(&[
+    Layer::view(
+        Context::Requirements,
+        &[
+            Act::RequirementsNewArea,
+            Act::RequirementsAmend,
+            Act::RequirementsWithdraw,
+            Act::RequirementsFilter,
+        ],
+    ),
+    Layer::only(Context::Common, &[Act::New, Act::Reload, Act::Back]),
+    Layer::only(
+        Context::List,
+        &[
+            Act::ListDown,
+            Act::ListUp,
+            Act::ListTop,
+            Act::ListBottom,
+            Act::ListFold,
+        ],
+    ),
+    PANE_SCROLL,
+    LAYOUT,
+    HISTORY,
+    GLOBAL,
+]);
+
+/// MOD-117 M2 D13 / MOD-118 M1 R1 F3: [`WORKSPACES_COMPONENTS`] without sub-tab cycling, so a key
+/// file from before Workspaces sub-tabs that binds `[workspaces]` acts to sub-tab keys still loads.
+const WORKSPACES_COMPONENTS_WITHOUT_SUBTABS: Stack<'static> = Stack::new(&[
+    Layer::view(
+        Context::Workspaces,
+        &[
+            Act::WorkspacesOpen,
+            Act::WorkspacesStop,
+            Act::WorkspacesResume,
+            Act::WorkspacesNew,
+            Act::WorkspacesTarget,
+            Act::WorkspacesUse,
+            Act::WorkspacesNextComponent,
+            Act::WorkspacesPrevComponent,
+        ],
+    ),
+    Layer::only(Context::Common, &[Act::Delete]),
+    PAGES,
+    LIST_ALL,
+    LAYOUT,
+    HISTORY,
+    GLOBAL,
+]);
+
+/// MOD-118 M1 R1 F3: the stacks MOD-118 M1 (and MOD-117 M2's Workspaces sub-tab strip) built out of
+/// older ones, each with the stacks it replaced. Two acts that none of those offered together
+/// never met in a key file that loaded before M1, so the validator lets them share a chord the
+/// file gave either when they sit in different layers: the narrower keeps it (the sub-tab's own
+/// verb over a workspace verb, a view verb over the pane's sub-tab cycle), and such a file still
+/// loads. Acts that met before, or share a layer, are checked as everywhere else.
+pub static MERGED: &[(Stack<'static>, &[Stack<'static>])] = &[
+    (WORKSPACES_BROWSE, &[WORKSPACES_BROWSE_BEFORE_M1]),
+    (WORKSPACES_COMPONENTS, &[WORKSPACES_COMPONENTS_WITHOUT_SUBTABS]),
+    (
+        WORKSPACES_REQUIREMENTS,
+        &[REQUIREMENTS_BROWSE_BEFORE_M1, WORKSPACES_BROWSE_BEFORE_M1],
+    ),
+];
 
 /// The Workspaces tab's chooser (MOD-116 M3 D1, D14): `j`/`k` move, `y` (or `Enter`, the
 /// `[workspaces]` view default) chooses, `n`/`Esc` closes.

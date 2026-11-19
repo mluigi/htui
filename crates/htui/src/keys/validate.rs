@@ -20,7 +20,7 @@
 
 use super::load::must_keep;
 use super::stack::WHILE_EDITING;
-use super::views::M2_LAYERS;
+use super::views::{M2_LAYERS, MERGED};
 use super::{
     Act, CATALOGUE, Context, DECLARED, ESC, KeyChord, KeyFileError, Keys, Lost, Row, SHADOWING,
     STATE_GUARDED, Stack, V1_DEFAULTS, quote,
@@ -460,7 +460,10 @@ fn check(
                     let shadowed = shadowing.contains(&(first.act, second.act))
                         && !added(first, chord)
                         && !added(second, chord);
-                    if !shadowed && !met_in_m2(keys, stack, second.act) {
+                    if !shadowed
+                        && !met_in_m2(keys, stack, second.act)
+                        && !met_in_merge(keys, stack, first, second, chord)
+                    {
                         check.report(first, second, chord, phrase, Some(stack));
                     }
                 }
@@ -527,6 +530,32 @@ fn met_in_m2(keys: &Keys, stack: Stack<'_>, act: Act) -> bool {
         && before_m2(act)
         && resolve_at(keys, stack, act)
             .is_some_and(|(index, _)| M2_LAYERS.contains(&stack.layers()[index]))
+}
+
+/// MOD-118 M1 R1 F3: whether `first` and `second` meet in `stack` only since MOD-118 M1 built it
+/// out of older stacks ([`MERGED`]): none of those offered both, and `first` sits in a
+/// narrower layer than `second`, and the file gave `chord` to one of them (two defaults are
+/// [`SHADOWING`]'s or [`STATE_GUARDED`]'s to allow). The resolver hands the chord to `first`
+/// (the requirements sub-tab's own verb, or the view's), so a key file that loaded before M1
+/// still loads.
+fn met_in_merge(keys: &Keys, stack: Stack<'_>, first: &Row, second: &Row, chord: KeyChord) -> bool {
+    let Some(&(_, before)) = MERGED.iter().find(|(merged, _)| *merged == stack) else {
+        return false;
+    };
+    if !added(first, chord) && !added(second, chord) {
+        return false;
+    }
+    let (first, second) = (first.act, second.act);
+    let (Some((narrower, _)), Some((wider, _))) = (
+        resolve_at(keys, stack, first),
+        resolve_at(keys, stack, second),
+    ) else {
+        return false;
+    };
+    narrower < wider
+        && !before.iter().any(|&old| {
+            resolve_at(keys, old, first).is_some() && resolve_at(keys, old, second).is_some()
+        })
 }
 
 /// The layer index and row of `act` as `stack` sees it: [`Keys::resolve_row`], with the index.
