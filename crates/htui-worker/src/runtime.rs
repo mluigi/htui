@@ -12,8 +12,10 @@ use std::time::Duration;
 
 use chrono::{DateTime, TimeDelta, Utc};
 use htui_agent::AgentSettings;
+use htui_agent::docker::cli::DockerCli;
 use htui_agent::driver::{AgentDriver, PermissionPolicy};
 use htui_agent::error::DriverError;
+use htui_agent::probe::ProbeEnv;
 use htui_agent::record::{Control, Signal};
 use htui_agent::registry::DriverFactory;
 use htui_core::freshness::MEMORY_SWEEP_EVERY;
@@ -32,6 +34,7 @@ use htui_orch::freshness::{
 };
 use htui_orch::isolate::git::Cli;
 use htui_orch::kill_point::{KillPoint, Site};
+use htui_orch::target::docker::{DockerProgram, ProductionTargets, production_targets};
 use htui_orch::target::ops::TargetOps;
 use htui_orch::tools::ToolHost;
 use htui_orch::{
@@ -168,6 +171,17 @@ fn backs_off(err: &EngineError) -> bool {
 /// The `copy_max_total_bytes` a box with no `app_setting` for it copies up to: 20 GiB.
 const DEFAULT_COPY_MAX_TOTAL_BYTES: u64 = 20 * 1024 * 1024 * 1024;
 
+/// MOD-44 P32: the directory under `identity::config_root()` the production docker targets keep
+/// their scratch in (bundles, quarantines, snapshots, each run's own directory).
+const TARGETS_DIR: &str = "targets";
+
+/// MOD-44 P32: `docker` on this process's `PATH`, the production docker targets' CLI unless
+/// [`RunRuntime::with_docker_cli`] gave one.
+fn on_path() -> DockerProgram {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| std::env::temp_dir());
+    DockerProgram::OnPath(ProbeEnv::host(cwd).without_versions())
+}
+
 /// The isolator and verifier every engine of this process borrows (D156): injected, or built at
 /// the first command from the box's repos.
 enum Parts {
@@ -204,6 +218,9 @@ struct Built {
     repos: Option<BTreeMap<RepoId, RepoCheckout>>,
     isolator: Option<Arc<dyn Isolator>>,
     verifier: Option<Arc<dyn Verifier>>,
+    /// MOD-44 P32: this box's docker targets, built beside [`Self::isolator`] from the same repos
+    /// and box ([`production_targets`]); `None` while an injected [`Shared::targets`] stands.
+    targets: Option<Arc<dyn TargetOps>>,
     /// MOD-76 D4 (R-55): the stored `command_limits` [`Self::verifier`] was built from (`None`
     /// inside: no key).
     limits: Option<Box<StoredLimits>>,
@@ -211,6 +228,14 @@ struct Built {
 
 /// The raw `command_limits` layers: the box row's value, then the app setting's.
 type StoredLimits = (Option<Value>, Option<Value>);
+
+/// What [`Shared::singletons`] answers: the isolator, the verifier, and the production docker
+/// targets ([`Built::targets`]; `None` for injected parts, or while injected targets stand).
+type Singletons = (
+    Arc<dyn Isolator>,
+    Arc<dyn Verifier>,
+    Option<Arc<dyn TargetOps>>,
+);
 
 /// Everything the runtime's tasks share. `P` is where the runtime's answers go (MOD-41 plan D7).
 struct Shared<P: ReplySink> {
@@ -227,8 +252,12 @@ struct Shared<P: ReplySink> {
     /// [`RunRuntime::shutdown`] (B-19).
     tools: Option<Arc<dyn ToolHost>>,
     /// MOD-132 M2 P3: the target operations every engine of this runtime prepares and collects a
-    /// driven run through; `None`, the production value, refuses a driven run at prepare.
+    /// driven run through, injected ([`RunRuntime::with_targets`]); `None`, the production value,
+    /// uses the docker targets the production parts build (MOD-44 P32, [`Built::targets`]).
     targets: Option<Arc<dyn TargetOps>>,
+    /// MOD-44 P32: where the production docker targets find the docker CLI;
+    /// `None`, the production value, looks for `docker` on this process's `PATH`.
+    docker: Option<DockerProgram>,
     /// MOD-10 D15: the process's secret source, handed to every `Kit`'s `RunSecrets`; `None`
     /// refuses provider projects (`secrets_refused`) and leaves the rest untouched.
     secrets: Option<Arc<dyn SecretSource>>,
@@ -299,6 +328,9 @@ struct Shared<P: ReplySink> {
     /// MOD-166 D8: one memory freshness sweep at a time, on a task of its own, so a slow git
     /// never holds the next tick.
     memory_sweeping: AtomicBool,
+    /// MOD-44 P33: one run-host sweep at a time ([`run_host_sweep`]), on a task of its own, so a
+    /// slow docker never holds the next tick.
+    run_host_sweeping: AtomicBool,
     /// MOD-166 D8: when the last memory sweep started, and the pins it found unchanged
     /// ([`PinMemo`]).
     memory_sweep: StdMutex<(Option<tokio::time::Instant>, PinMemo)>,
@@ -528,15 +560,21 @@ impl<P: ReplySink> Shared<P> {
     /// and rebuilds the verifier when they changed and no walk is live; while one is, the cached
     /// verifier stays and nothing is refused (MOD-76 D4, R-55). A repo-map rebuild reads
     /// `copy_max_total_bytes` afresh.
+    ///
+    /// MOD-44 P32: a repo-map rebuild also builds this box's docker targets from the same repos
+    /// and box ([`production_targets`]), unless [`RunRuntime::with_targets`] injected some. Their
+    /// scratch is `identity::config_root()/targets`, or `targets` beside the scratch root
+    /// [`RunRuntime::with_scratch_root`] gave. A box that cannot run docker targets gets ones
+    /// that answer why ([`UnreachableTargets`](htui_orch::target::docker::UnreachableTargets)).
     async fn singletons<H: htui_core::store::WorkerHost>(
         &self,
         host: &H,
         writer: &H::Store,
         start_run: bool,
-    ) -> Result<(Arc<dyn Isolator>, Arc<dyn Verifier>), String> {
+    ) -> Result<Singletons, String> {
         let (scratch_root, built) = match &self.parts {
             Parts::Injected { isolator, verifier } => {
-                return Ok((Arc::clone(isolator), Arc::clone(verifier)));
+                return Ok((Arc::clone(isolator), Arc::clone(verifier), None));
             }
             Parts::Production {
                 scratch_root,
@@ -553,7 +591,11 @@ impl<P: ReplySink> Shared<P> {
             };
         }
         if !start_run && let (Some(isolator), Some(verifier)) = (&built.isolator, &built.verifier) {
-            return Ok((Arc::clone(isolator), Arc::clone(verifier)));
+            return Ok((
+                Arc::clone(isolator),
+                Arc::clone(verifier),
+                built.targets.clone(),
+            ));
         }
         let box_id = registered_box(host).await.map_err(|err| err.to_string())?;
         let repos = repo_map(host, writer, box_id)
@@ -565,12 +607,20 @@ impl<P: ReplySink> Shared<P> {
                 return Err(REPOS_MOVED.to_owned());
             }
             let app = host.app_settings().await.map_err(|err| err.to_string())?;
-            let scratch_root = match scratch_root {
-                Some(root) => root.clone(),
-                None => identity::config_root()
-                    .map_err(|err| err.to_string())?
-                    .join("trees"),
+            let (scratch_root, targets_scratch) = match scratch_root {
+                Some(root) => (
+                    root.clone(),
+                    root.parent().unwrap_or(root).join(TARGETS_DIR),
+                ),
+                None => {
+                    let config = identity::config_root().map_err(|err| err.to_string())?;
+                    (config.join("trees"), config.join(TARGETS_DIR))
+                }
             };
+            let checkouts = repos
+                .iter()
+                .map(|(id, repo)| (*id, repo.local_path.clone()))
+                .collect();
             let config = IsolatorConfig {
                 repos: repos.clone(),
                 scratch_root,
@@ -589,7 +639,22 @@ impl<P: ReplySink> Shared<P> {
                 .await
                 .map_err(|err| format!("the isolator could not be built: {err}"))?
                 .map_err(|err| err.to_string())?;
+            // MOD-44 P32: before anything is assigned too, for the same reason.
+            let targets = match &self.targets {
+                Some(_) => None,
+                None => Some(
+                    production_targets(ProductionTargets {
+                        box_id,
+                        checkouts,
+                        scratch: targets_scratch,
+                        tools: self.tools.clone(),
+                        docker: self.docker.clone().unwrap_or_else(on_path),
+                    })
+                    .await,
+                ),
+            };
             built.isolator = Some(Arc::new(isolator));
+            built.targets = targets;
             built.repos = Some(repos);
             // MOD-41 review R-1: the verifier is rebuilt at the same point, from the
             // `command_limits` read below (MOD-76 D4).
@@ -616,9 +681,30 @@ impl<P: ReplySink> Shared<P> {
             self.verifier_builds.fetch_add(1, Ordering::SeqCst);
         }
         match (&built.isolator, &built.verifier) {
-            (Some(isolator), Some(verifier)) => Ok((Arc::clone(isolator), Arc::clone(verifier))),
+            (Some(isolator), Some(verifier)) => Ok((
+                Arc::clone(isolator),
+                Arc::clone(verifier),
+                built.targets.clone(),
+            )),
             _ => Err("the run runtime has no isolator".to_owned()),
         }
+    }
+
+    /// MOD-44 P33: the target operations the run-host sweep lists: the injected ones, else the
+    /// production docker targets this server's parts already built. Builds nothing: a process
+    /// whose parts are not built yet holds no run's place from them.
+    async fn swept_targets(&self) -> Option<Arc<dyn TargetOps>> {
+        if let Some(targets) = &self.targets {
+            return Some(Arc::clone(targets));
+        }
+        let Parts::Production { built, .. } = &self.parts else {
+            return None;
+        };
+        let built = built.lock().await;
+        if built.server != self.server.load(Ordering::SeqCst) {
+            return None;
+        }
+        built.targets.clone()
     }
 
     /// Whether a walk of this process is live.
@@ -1275,7 +1361,7 @@ impl<H: htui_core::store::WorkerHost> Kit<H> {
         let tails = shared.role.tails(&executor);
         // MOD-41 review R-6: a command whose tail is handed back walks nothing here, so it never
         // rebuilds the isolator (nor is refused with `REPOS_MOVED`).
-        let (isolator, verifier) = shared
+        let (isolator, verifier, built_targets) = shared
             .singletons(host, &writer, start_run && tails == Tails::Walk)
             .await?;
         let user = host.this_user().await.map_err(sentence)?;
@@ -1323,7 +1409,8 @@ impl<H: htui_core::store::WorkerHost> Kit<H> {
             policy,
             control: Box::new(move |run| walks.control(run)),
             tools: shared.tools.clone(),
-            targets: shared.targets.clone(),
+            // MOD-44 P32: injected targets win over the production docker ones.
+            targets: shared.targets.clone().or(built_targets),
         })
     }
 
@@ -1501,6 +1588,7 @@ impl<H: htui_core::store::WorkerHost, P: ReplySink> RunRuntime<H, P> {
                 author: None,
                 tools: None,
                 targets: None,
+                docker: None,
                 secrets: None,
                 owner: Uuid::now_v7(),
                 dead_walks: Arc::new(DeadWalks::new()),
@@ -1533,6 +1621,7 @@ impl<H: htui_core::store::WorkerHost, P: ReplySink> RunRuntime<H, P> {
                 applied: Notify::new(),
                 cancel_grace: CANCEL_GRACE,
                 memory_sweeping: AtomicBool::new(false),
+                run_host_sweeping: AtomicBool::new(false),
                 memory_sweep: StdMutex::new((None, PinMemo::new())),
                 memory_sweep_every: MEMORY_SWEEP_EVERY,
                 pin_probe: None,
@@ -1736,13 +1825,36 @@ impl<H: htui_core::store::WorkerHost, P: ReplySink> RunRuntime<H, P> {
     }
 
     /// MOD-132 M2 P3: a runtime whose engines prepare and collect a driven run through `targets`
-    /// (a test's `FakeTargets`). Production builds none, so no run is driven yet (D1).
+    /// (a test's `FakeTargets`), instead of the docker targets the production parts build
+    /// (MOD-44 P32), which are then never built.
     ///
     /// # Panics
     /// When called after the runtime has served.
     #[must_use]
     pub fn with_targets(mut self, targets: Arc<dyn TargetOps>) -> Self {
         self.configure().targets = Some(targets);
+        self
+    }
+
+    /// MOD-44 P32: a runtime whose production docker targets run `cli` (a test's fake, or a
+    /// docker that is not on the `PATH`) instead of looking for `docker` on the `PATH`.
+    ///
+    /// # Panics
+    /// When called after the runtime has served.
+    #[must_use]
+    pub fn with_docker_cli(self, cli: DockerCli) -> Self {
+        self.with_docker_program(DockerProgram::At(cli))
+    }
+
+    /// MOD-44 P32: a runtime whose production docker targets find the docker CLI as `program`
+    /// says: [`with_docker_cli`](Self::with_docker_cli)'s, or a lookup on another environment's
+    /// `PATH` (a test's box with no docker).
+    ///
+    /// # Panics
+    /// When called after the runtime has served.
+    #[must_use]
+    pub fn with_docker_program(mut self, program: DockerProgram) -> Self {
+        self.configure().docker = Some(program);
         self
     }
 
@@ -2421,6 +2533,8 @@ async fn reclaim<H: htui_core::store::WorkerHost, P: ReplySink>(
 /// lands this box's pending integration records (MOD-133 D10, [`land`]): after the claims (F2
 /// M1), so a remote that does not answer delays no admission and no claim. After it, the memory
 /// freshness arm (MOD-166 D8, [`memory_sweep`]) starts its own task when its period is due.
+/// Right after the adoption, the run-host arm (MOD-44 P33, [`run_host_sweep`]) starts its own
+/// task, which removes the places on this box's targets of the runs that ended.
 async fn sweep_once<H: htui_core::store::WorkerHost, P: ReplySink>(ctx: TaskCtx<H, P>) {
     let host = &ctx.host;
     if !ctx.shared.sweep_fixed
@@ -2471,6 +2585,8 @@ async fn sweep_once<H: htui_core::store::WorkerHost, P: ReplySink>(ctx: TaskCtx<
     {
         adopt(&ctx).await;
     }
+    // MOD-44 P33: on a task of its own, so a slow docker holds neither the claims nor the tick.
+    run_host_sweep(&ctx);
     if claims {
         // MOD-12 D6: admission first, under the same guard, so the claim scan below claims and
         // walks what it created; there is no second admission path.
@@ -2483,6 +2599,68 @@ async fn sweep_once<H: htui_core::store::WorkerHost, P: ReplySink>(ctx: TaskCtx<
     // MOD-166 D8: on a task of its own, whatever `memory_capture` says (existing entries still
     // reach prompts).
     memory_sweep(&ctx, box_id);
+}
+
+/// MOD-44 P33: the sweep's run-host arm, once per sweep of the box's executing process (I-1 is
+/// `sweep_once`'s early return). When no run-host sweep is running, it starts one on a tracked
+/// task of its own, so a slow docker never holds the next tick: the target operations this
+/// process has (injected, or the production docker targets its parts already built; none built
+/// here, [`Shared::swept_targets`]) list the runs whose place they hold, and an engine releases
+/// each one whose run is gone or terminal ([`Engine::sweep_run_hosts`]). A failure is logged, and
+/// the next sweep tries again.
+fn run_host_sweep<H: htui_core::store::WorkerHost, P: ReplySink>(ctx: &TaskCtx<H, P>) {
+    let shared = &ctx.shared;
+    if ctx.host.writer().is_none()
+        || shared.walks.closed()
+        || shared
+            .run_host_sweeping
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+    {
+        return;
+    }
+    let ctx = TaskCtx {
+        shared: Arc::clone(shared),
+        host: ctx.host.clone(),
+        sink: ctx.sink.clone(),
+        addr: None,
+        name: "run-host sweep",
+        tag: Arc::default(),
+    };
+    /// Frees the one-run-host-sweep-at-a-time claim however the task ends, an abort before its
+    /// first poll included: it is built before the spawn and moved in.
+    struct Swept<P: ReplySink>(Arc<Shared<P>>);
+    impl<P: ReplySink> Drop for Swept<P> {
+        fn drop(&mut self) {
+            self.0.run_host_sweeping.store(false, Ordering::SeqCst);
+        }
+    }
+    let swept = Swept(Arc::clone(&ctx.shared));
+    let tag = Arc::clone(&ctx.tag);
+    let handle = tokio::spawn(async move {
+        let _swept = swept;
+        if ctx.shared.swept_targets().await.is_none() {
+            return;
+        }
+        let kit = match Kit::read(&ctx.shared, &ctx.host, false).await {
+            Ok(kit) => kit,
+            Err(message) => {
+                tracing::debug!(%message, "the run-host sweep could not build its engine");
+                return;
+            }
+        };
+        let driver = |candidate: &SnapshotCandidate, _key: &SessionKey<'_>| kit.driver(candidate);
+        let engine = kit.engine(&driver);
+        match Box::pin(engine.sweep_run_hosts()).await {
+            Ok(released) if released.is_empty() => {}
+            Ok(released) => tracing::info!(
+                released = released.len(),
+                "the sweep removed the places of runs that ended"
+            ),
+            Err(err) => tracing::warn!(%err, "the run-host sweep failed"),
+        }
+    });
+    shared.track(tag, handle);
 }
 
 /// MOD-166 D8: the sweep's memory freshness arm, once per sweep of the box's executing process
@@ -6429,11 +6607,12 @@ mod role_gate {
         backend: &Backend,
     ) -> (Arc<dyn Isolator>, Arc<dyn htui_orch::Verifier>) {
         let writer = htui_core::store::WorkerHost::writer(backend).expect("the backend writes");
-        runtime
+        let (isolator, verifier, _) = runtime
             .shared
             .singletons(backend, &writer, false)
             .await
-            .expect("the parts are built")
+            .expect("the parts are built");
+        (isolator, verifier)
     }
 
     /// MOD-41 review R-1 (blueprint D202, R-39): while a walk of the worker is live, a sweep that
@@ -6615,7 +6794,7 @@ mod role_gate {
         set_limits(&store, json!({ "verify": 2 })).await;
         tick(&mut runtime, &backend, &sink).await;
         let writer = htui_core::store::WorkerHost::writer(&backend).expect("the backend writes");
-        let (still, kept) = runtime
+        let (still, kept, _) = runtime
             .shared
             .singletons(&backend, &writer, true)
             .await
