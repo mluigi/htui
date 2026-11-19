@@ -56,6 +56,13 @@ are `#[ignore]`d `docker_live` cases owed on the host (T11).
 
 PRD open question settled here: how the token reaches the relay (P25).
 
+## Decisions after review
+
+- **O-H2 (2026-11-19 review, R1): promote-to-chat is refused on a driven run.** A chat opens on this box,
+  and a driven run's trees and tools are in its place on the target. `command::promote_enabled` answers
+  `EngineError::PromoteDriven` for a driven run, whose sentence says the step ran in its run's container and a
+  chat with it is not supported yet. Carrying the place into the chat is M3's.
+
 ## Summary
 
 1. **A launch decorator per session, carried by the spec.**
