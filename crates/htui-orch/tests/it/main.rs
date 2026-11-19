@@ -1,3 +1,4 @@
+mod docker_live;
 mod fake_conformance;
 mod fixtures;
 mod git_setup;

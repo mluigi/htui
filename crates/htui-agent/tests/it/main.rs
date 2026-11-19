@@ -14,6 +14,7 @@ mod cli_map;
 mod contained_spawn;
 mod docker_channel;
 mod docker_host;
+mod docker_live;
 mod docker_probe;
 mod driver_contract;
 mod estimator_live;
