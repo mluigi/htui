@@ -217,7 +217,7 @@ impl Fixture {
         let stand_in = home.clone();
         let run_root = home.clone();
         let targets = ChannelTargets::new(
-            Box::new(move |_| {
+            Box::new(move |_, _| {
                 let channel = StandInChannel::new(&stand_in);
                 let channel = if answers.load(Ordering::SeqCst) {
                     channel

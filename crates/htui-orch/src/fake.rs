@@ -2585,6 +2585,39 @@ pub enum TargetCall {
     },
 }
 
+/// One lifecycle call of [`FakeTargets`], as [`FakeTargets::lifecycle`] records it (MOD-44 P10).
+/// Kept apart from [`TargetCall`], so every exact [`FakeTargets::calls`] assertion holds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HostCall {
+    /// `open` of the run's place on the target.
+    Open {
+        /// `binding.target.id`.
+        target: TargetId,
+        /// The run.
+        run: RunId,
+        /// [`FakeTargets::calls`]`.len()` when it was made: `0` is before the first prepare.
+        after_calls: usize,
+    },
+    /// `release` of the run's place.
+    Release {
+        /// The run.
+        run: RunId,
+    },
+}
+
+/// What [`FakeTargets`]' lifecycle answers next (MOD-44 P10).
+#[derive(Debug, Default)]
+struct HostScript {
+    /// One-shot refusals of the next `open`s, FIFO.
+    open: VecDeque<String>,
+    /// One-shot refusals of the next `release`s, FIFO.
+    release: VecDeque<String>,
+    /// One-shot refusals of the next `held`s, FIFO.
+    held_refusals: VecDeque<String>,
+    /// What `held` answers: every opened or [`FakeTargets::hold`] run not released since.
+    held: Vec<RunId>,
+}
+
 /// One repo's script in [`FakeTargets`].
 #[derive(Debug, Clone, Default)]
 struct TargetScript {
@@ -2601,10 +2634,15 @@ struct TargetScript {
 /// branch at [`tip_of`](Self::tip_of): a driven run's happy path. A scripted refusal is
 /// [`ChannelError::Unreachable`](htui_agent::target_channel::ChannelError::Unreachable) of the
 /// reason, so its sentence is the reason exactly.
+///
+/// MOD-44 P10: `open`, `release` and `held` are logged apart, in [`lifecycle`](Self::lifecycle).
+/// Unscripted, `open` and `release` answer `Ok`; an opened run is held until released.
 #[derive(Debug, Default)]
 pub struct FakeTargets {
     scripts: Mutex<BTreeMap<RepoId, TargetScript>>,
     calls: Mutex<Vec<TargetCall>>,
+    host: Mutex<HostScript>,
+    lifecycle: Mutex<Vec<HostCall>>,
 }
 
 impl FakeTargets {
@@ -2681,6 +2719,112 @@ impl FakeTargets {
             .lock()
             .expect("no panic holds the fake targets' lock")
             .clone()
+    }
+
+    /// Every lifecycle call so far, in order (MOD-44 P10).
+    ///
+    /// # Panics
+    /// When a lock is poisoned, which no case does.
+    #[must_use]
+    pub fn lifecycle(&self) -> Vec<HostCall> {
+        self.lifecycle
+            .lock()
+            .expect("no panic holds the fake targets' lock")
+            .clone()
+    }
+
+    /// The runs `lifecycle` released, in order, refused or not.
+    #[must_use]
+    pub fn released(&self) -> Vec<RunId> {
+        self.lifecycle()
+            .into_iter()
+            .filter_map(|call| match call {
+                HostCall::Release { run } => Some(run),
+                HostCall::Open { .. } => None,
+            })
+            .collect()
+    }
+
+    fn host(&self) -> std::sync::MutexGuard<'_, HostScript> {
+        self.host
+            .lock()
+            .expect("no panic holds the fake targets' lock")
+    }
+
+    /// The next `open` is refused with `reason` as its sentence; the one after answers again.
+    ///
+    /// # Panics
+    /// When a lock is poisoned, which no case does.
+    pub fn refuse_open(&self, reason: &str) {
+        self.host().open.push_back(reason.to_owned());
+    }
+
+    /// The next `release` is refused with `reason`; the run stays held.
+    ///
+    /// # Panics
+    /// When a lock is poisoned, which no case does.
+    pub fn refuse_release(&self, reason: &str) {
+        self.host().release.push_back(reason.to_owned());
+    }
+
+    /// `run` is held, as if a place were left for it: `held` answers it until it is released.
+    ///
+    /// # Panics
+    /// When a lock is poisoned, which no case does.
+    pub fn hold(&self, run: RunId) {
+        let mut host = self.host();
+        if !host.held.contains(&run) {
+            host.held.push(run);
+        }
+    }
+
+    /// The next `held` is refused with `reason`.
+    ///
+    /// # Panics
+    /// When a lock is poisoned, which no case does.
+    pub fn refuse_held(&self, reason: &str) {
+        self.host().held_refusals.push_back(reason.to_owned());
+    }
+
+    fn answer_open(&self, binding: &TargetBinding, run: RunId) -> std::result::Result<(), String> {
+        let after_calls = self.calls().len();
+        self.lifecycle
+            .lock()
+            .expect("no panic holds the fake targets' lock")
+            .push(HostCall::Open {
+                target: binding.target.id,
+                run,
+                after_calls,
+            });
+        let mut host = self.host();
+        if let Some(reason) = host.open.pop_front() {
+            return Err(reason);
+        }
+        if !host.held.contains(&run) {
+            host.held.push(run);
+        }
+        Ok(())
+    }
+
+    fn answer_release(&self, run: RunId) -> std::result::Result<(), String> {
+        self.lifecycle
+            .lock()
+            .expect("no panic holds the fake targets' lock")
+            .push(HostCall::Release { run });
+        let mut host = self.host();
+        if let Some(reason) = host.release.pop_front() {
+            return Err(reason);
+        }
+        host.held.retain(|held| *held != run);
+        Ok(())
+    }
+
+    fn answer_held(&self) -> std::result::Result<Vec<RunId>, String> {
+        let mut host = self.host();
+        match host.held_refusals.pop_front() {
+            Some(reason) => Err(reason),
+            None => Ok(host.held.clone()),
+        }
     }
 
     fn log(&self, call: TargetCall) {
@@ -2766,6 +2910,22 @@ impl TargetOps for FakeTargets {
         req: &'a CollectRepo,
     ) -> OpsFuture<'a, std::result::Result<CollectOutcome, CollectRefusal>> {
         Box::pin(std::future::ready(self.answer_collect(binding, req)))
+    }
+
+    fn open<'a>(
+        &'a self,
+        binding: &'a TargetBinding,
+        run: RunId,
+    ) -> OpsFuture<'a, std::result::Result<(), String>> {
+        Box::pin(std::future::ready(self.answer_open(binding, run)))
+    }
+
+    fn release<'a>(&'a self, run: RunId) -> OpsFuture<'a, std::result::Result<(), String>> {
+        Box::pin(std::future::ready(self.answer_release(run)))
+    }
+
+    fn held<'a>(&'a self) -> OpsFuture<'a, std::result::Result<Vec<RunId>, String>> {
+        Box::pin(std::future::ready(self.answer_held()))
     }
 }
 
@@ -5859,8 +6019,14 @@ mod tests {
         }
     }
 
+    /// The run every request of these unit tests is for.
+    fn req_run() -> htui_core::model::RunId {
+        htui_core::model::RunId::from_uuid(uuid::Uuid::from_u128(0x44))
+    }
+
     fn prepare_req(repo: RepoId) -> crate::target::ops::PrepareRepo {
         crate::target::ops::PrepareRepo {
+            run: req_run(),
             repo,
             base_branch: "main".to_owned(),
             remote_url: None,
@@ -5871,6 +6037,7 @@ mod tests {
 
     fn collect_req(repo: RepoId) -> crate::target::ops::CollectRepo {
         crate::target::ops::CollectRepo {
+            run: req_run(),
             repo,
             target_dir: format!("htui-runs/run/{repo}"),
             run_branch: "htui/run/run".to_owned(),
@@ -5936,6 +6103,108 @@ mod tests {
             targets.clone_path(&binding, "htui-runs/a/b"),
             std::path::PathBuf::from(format!("/fake/targets/{target}/htui-runs/a/b"))
         );
+    }
+
+    /// MOD-44 P10: lifecycle calls are logged apart from `calls`, an open with the number of
+    /// calls before it; an opened or held run is held until released.
+    #[tokio::test]
+    async fn fake_targets_log_the_lifecycle_apart_and_hold_opened_runs() {
+        use crate::target::ops::TargetOps as _;
+
+        let targets = super::FakeTargets::new();
+        let target = htui_core::model::TargetId::new();
+        let binding = binding_for(target);
+        let repo = RepoId::new();
+        let run = req_run();
+        let left = htui_core::model::RunId::new();
+
+        targets
+            .open(&binding, run)
+            .await
+            .expect("an unscripted open answers");
+        targets
+            .prepare(&binding, &prepare_req(repo))
+            .await
+            .expect("an unscripted prepare seeds");
+        targets
+            .open(&binding, run)
+            .await
+            .expect("open is idempotent");
+        targets.hold(left);
+        assert_eq!(targets.held().await, Ok(vec![run, left]));
+        targets
+            .release(run)
+            .await
+            .expect("an unscripted release answers");
+        assert_eq!(targets.held().await, Ok(vec![left]));
+        assert_eq!(
+            targets.lifecycle(),
+            [
+                super::HostCall::Open {
+                    target,
+                    run,
+                    after_calls: 0,
+                },
+                super::HostCall::Open {
+                    target,
+                    run,
+                    after_calls: 1,
+                },
+                super::HostCall::Release { run },
+            ]
+        );
+        assert_eq!(targets.released(), [run]);
+        assert_eq!(
+            targets.calls(),
+            [super::TargetCall::Prepare {
+                target,
+                req: prepare_req(repo),
+            }],
+            "the lifecycle never reaches `calls`"
+        );
+    }
+
+    /// MOD-44 P10: each scripted refusal answers the next call of its verb once; a refused
+    /// release keeps the run held, a refused open does not hold it.
+    #[tokio::test]
+    async fn fake_targets_lifecycle_refusals_are_one_shot() {
+        use crate::target::ops::TargetOps as _;
+
+        let targets = super::FakeTargets::new();
+        let binding = binding_for(htui_core::model::TargetId::new());
+        let run = req_run();
+
+        targets.refuse_open("the container would not start");
+        assert_eq!(
+            targets.open(&binding, run).await,
+            Err("the container would not start".to_owned())
+        );
+        assert_eq!(
+            targets.held().await,
+            Ok(Vec::new()),
+            "a refused open holds nothing"
+        );
+        assert_eq!(targets.open(&binding, run).await, Ok(()));
+
+        targets.refuse_release("docker is unreachable");
+        assert_eq!(
+            targets.release(run).await,
+            Err("docker is unreachable".to_owned())
+        );
+        assert_eq!(
+            targets.held().await,
+            Ok(vec![run]),
+            "a refused release keeps it"
+        );
+
+        targets.refuse_held("docker is unreachable");
+        assert_eq!(
+            targets.held().await,
+            Err("docker is unreachable".to_owned())
+        );
+        assert_eq!(targets.release(run).await, Ok(()));
+        assert_eq!(targets.held().await, Ok(Vec::new()));
+        assert_eq!(targets.released(), [run, run]);
     }
 
     /// MOD-132 M2 P3: a prepare script holds for every call of its repo and no other; collects

@@ -277,6 +277,11 @@ where
             let failure = prepare_refused(&binding.target.name, &no_target_ops());
             return self.prepare_refusal(&row, stage, &failure).await.map(Some);
         };
+        // MOD-44 P11: the run's place on the target exists and runs before anything is seeded.
+        if let Err(why) = Box::pin(targets.open(&binding, run)).await {
+            let failure = prepare_refused(&binding.target.name, &why);
+            return self.prepare_refusal(&row, stage, &failure).await.map(Some);
+        }
         let repos = self.parts.store.repos(row.project_id).await?;
         let prepared = self.parts.store.run_collects(run).await?;
         // R1 F5: a crash between `record_prepared` and the upsert left a prepared repo the
@@ -340,6 +345,7 @@ where
     ) -> Result<Result<(), String>, EngineError> {
         let dir = target_dir(run.id, repo.id);
         let request = PrepareRepo {
+            run: run.id,
             repo: repo.id,
             base_branch: repo.default_branch.clone(),
             remote_url: repo.remote_url.clone(),
@@ -406,11 +412,57 @@ where
         self.parts.store.interrupt_step(stage, failure, now).await?;
         self.end_run(run.id, RunStatus::Failed, Some(failure), now)
             .await?;
+        // MOD-44 P11: a refused prepare never reaches `cleanup_now`, so its place goes here.
+        self.release_run_host(run.id).await;
         Ok(Rest {
             run: RunStatus::Failed,
             position: None,
             failure: None,
         })
+    }
+
+    /// MOD-44 P11: `run`'s place on its target removed, best-effort: a refusal is logged, and
+    /// the sweep ([`Self::sweep_run_hosts`]) retries it. Nothing without target operations.
+    pub(super) async fn release_run_host(&self, run: RunId) {
+        let Some(targets) = self.parts.targets else {
+            return;
+        };
+        if let Err(why) = Box::pin(targets.release(run)).await {
+            tracing::warn!(%run, %why, "releasing the run's place on its target failed; the sweep retries it");
+        }
+    }
+
+    /// MOD-44 P11: releases every place [`TargetOps::held`] answers whose run is gone or
+    /// terminal, and answers those runs. A live run's place is kept, so a run reset to `queued`
+    /// reuses it at its next prepare. A `held` error is logged and answers an empty list.
+    ///
+    /// # Errors
+    /// The store's own.
+    pub async fn sweep_run_hosts(&self) -> Result<Vec<RunId>, EngineError> {
+        let Some(targets) = self.parts.targets else {
+            return Ok(Vec::new());
+        };
+        let held = match Box::pin(targets.held()).await {
+            Ok(held) => held,
+            Err(why) => {
+                tracing::warn!(%why, "listing the runs' places on this box's targets failed; nothing is released");
+                return Ok(Vec::new());
+            }
+        };
+        let mut released = Vec::new();
+        for run in held {
+            let gone = self
+                .parts
+                .store
+                .run(run)
+                .await?
+                .is_none_or(|row| row.status.is_terminal());
+            if gone {
+                self.release_run_host(run).await;
+                released.push(run);
+            }
+        }
+        Ok(released)
     }
 
     /// P4: the branch collect moves on this box: `htui/item/<key>`, else `htui/run/<run>` when
@@ -671,6 +723,12 @@ where
         // An unreadable `collect_confirm_paths` refuses every requested repo: nothing is
         // collected under a rule the project did not say.
         let confirm = collect_confirm_paths(&project.settings);
+        // MOD-44 P11: one open before the first collect; a refusal settles every requested repo
+        // `refused` with its sentence, so the run stays parked and can be collected again.
+        let opened = match (&binding, self.parts.targets) {
+            (Some(binding), Some(targets)) => Box::pin(targets.open(binding, run)).await,
+            _ => Ok(()),
+        };
         for collect in self.parts.store.run_collects(run).await? {
             if collect.state != CollectState::Requested {
                 continue;
@@ -680,6 +738,9 @@ where
                 (Err(reason), ..) => CollectSettle::Refused {
                     reason: reason.clone(),
                 },
+                (_, Some(_), Some(_)) if opened.is_err() => CollectSettle::Refused {
+                    reason: opened.clone().err().unwrap_or_default(),
+                },
                 (_, None, _) => CollectSettle::Refused {
                     reason: target_gone(),
                 },
@@ -688,6 +749,7 @@ where
                 },
                 (Ok(extra), Some(binding), Some(targets)) => {
                     let request = CollectRepo {
+                        run,
                         repo: collect.repo_id,
                         target_dir: collect.target_dir.clone(),
                         run_branch: collect.run_branch.clone(),
@@ -807,4 +869,22 @@ where
             failure: None,
         })
     }
+}
+
+/// [`Engine::sweep_run_hosts`] over a `FakeOrchestrator`'s parts (MOD-44 P11), as
+/// [`collect_run_fake`](super::collect_run_fake) builds its engine.
+///
+/// # Errors
+/// As [`Engine::sweep_run_hosts`].
+#[cfg(feature = "test-support")]
+pub async fn sweep_run_hosts_fake(
+    orch: &crate::fake::FakeOrchestrator,
+) -> Result<Vec<RunId>, EngineError> {
+    let graphs = orch.graphs();
+    let driver = |_candidate: &htui_core::model::SnapshotCandidate, key: &super::SessionKey<'_>| {
+        orch.driver_for_key(key)
+    };
+    let scrubber = crate::secrets::RunSecrets::new(orch.secret_source());
+    let engine = Engine::new(super::fake_parts(orch, &graphs, &driver, &scrubber).await?);
+    engine.sweep_run_hosts().await
 }

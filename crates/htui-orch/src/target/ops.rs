@@ -35,6 +35,8 @@ pub type OpsFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 /// One repo to seed on a target at prepare (P6).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PrepareRepo {
+    /// The run the clone is for (MOD-44 P10).
+    pub run: RunId,
     /// The repo.
     pub repo: RepoId,
     /// The branch of this box's checkout the clone starts from: `repo.default_branch` (D4).
@@ -50,6 +52,8 @@ pub struct PrepareRepo {
 /// One repo to collect from a target (P9).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CollectRepo {
+    /// The run the clone was prepared for (MOD-44 P10).
+    pub run: RunId,
     /// The repo.
     pub repo: RepoId,
     /// The clone's directory, as prepared.
@@ -85,6 +89,39 @@ pub trait TargetOps: Send + Sync + fmt::Debug {
         binding: &'a TargetBinding,
         req: &'a CollectRepo,
     ) -> OpsFuture<'a, Result<CollectOutcome, CollectRefusal>>;
+
+    /// MOD-44 P10: makes `run`'s place on the target exist and run; idempotent. `Err` is the
+    /// sentence.
+    fn open<'a>(
+        &'a self,
+        binding: &'a TargetBinding,
+        run: RunId,
+    ) -> OpsFuture<'a, Result<(), String>>;
+
+    /// MOD-44 P10: removes `run`'s place on the target; idempotent, an absent one is `Ok`. It
+    /// takes only the run, so a retired or deleted target still has its place removed.
+    fn release<'a>(&'a self, run: RunId) -> OpsFuture<'a, Result<(), String>>;
+
+    /// MOD-44 P10: the runs whose place this box's targets still hold (the sweep's input).
+    fn held<'a>(&'a self) -> OpsFuture<'a, Result<Vec<RunId>, String>>;
+}
+
+/// MOD-44 P10: what a transport with per-run state adds to [`ChannelTargets`] (MOD-44's
+/// container). The three methods are [`TargetOps::open`], [`TargetOps::release`] and
+/// [`TargetOps::held`], which [`ChannelTargets`] forwards here.
+pub trait RunHost: Send + Sync + fmt::Debug {
+    /// Makes `run`'s place on the target exist and run; idempotent. `Err` is the sentence.
+    fn open<'a>(
+        &'a self,
+        binding: &'a TargetBinding,
+        run: RunId,
+    ) -> OpsFuture<'a, Result<(), String>>;
+
+    /// Removes `run`'s place; idempotent, an absent one is `Ok`.
+    fn release<'a>(&'a self, run: RunId) -> OpsFuture<'a, Result<(), String>>;
+
+    /// The runs whose place this host still holds.
+    fn held<'a>(&'a self) -> OpsFuture<'a, Result<Vec<RunId>, String>>;
 }
 
 /// P4: the clone's directory for `repo` in `run`, relative to the target's run root:
@@ -115,9 +152,11 @@ pub fn no_target_ops() -> String {
     "this engine cannot reach a run's target: it was built without target operations".to_owned()
 }
 
-/// Makes the channel to a target from its binding.
-pub type ChannelFactory =
-    Box<dyn Fn(&TargetBinding) -> Result<Arc<dyn TargetChannel>, ChannelError> + Send + Sync>;
+/// Makes the channel to a target from its binding, for the run the request is for (MOD-44
+/// P10: a container per run).
+pub type ChannelFactory = Box<
+    dyn Fn(&TargetBinding, RunId) -> Result<Arc<dyn TargetChannel>, ChannelError> + Send + Sync,
+>;
 
 /// Answers a target's run root on this box's view of the target box (P4).
 type RunRoot = Box<dyn Fn(&TargetBinding) -> PathBuf + Send + Sync>;
@@ -130,6 +169,7 @@ pub struct ChannelTargets {
     scratch: PathBuf,
     cap: u64,
     root: RunRoot,
+    host: Option<Arc<dyn RunHost>>,
 }
 
 impl fmt::Debug for ChannelTargets {
@@ -139,6 +179,7 @@ impl fmt::Debug for ChannelTargets {
             .field("checkouts", &self.checkouts)
             .field("scratch", &self.scratch)
             .field("cap", &self.cap)
+            .field("host", &self.host)
             .finish_non_exhaustive()
     }
 }
@@ -164,7 +205,17 @@ impl ChannelTargets {
             scratch,
             cap: COLLECT_CAP,
             root: Box::new(run_root),
+            host: None,
         }
+    }
+
+    /// MOD-44 P10: these targets with `host`, which [`TargetOps::open`], [`TargetOps::release`]
+    /// and [`TargetOps::held`] forward to. Without one, `open` and `release` are `Ok` and `held`
+    /// is empty: the stand-in has no per-run state.
+    #[must_use]
+    pub fn with_host(mut self, host: Arc<dyn RunHost>) -> Self {
+        self.host = Some(host);
+        self
     }
 
     /// The most bytes a collect bundle may hold.
@@ -188,7 +239,7 @@ impl ChannelTargets {
         req: &PrepareRepo,
     ) -> Result<Seeded, PrepareRefusal> {
         let checkout = self.checkout(req.repo)?;
-        let channel = (self.channels)(binding)?;
+        let channel = (self.channels)(binding, req.run)?;
         let seed_req = SeedRequest {
             repo: checkout.to_path_buf(),
             base_ref: format!("refs/heads/{}", req.base_branch),
@@ -223,7 +274,7 @@ impl ChannelTargets {
         req: &CollectRepo,
     ) -> Result<CollectOutcome, CollectRefusal> {
         let checkout = self.checkout(req.repo)?;
-        let channel = (self.channels)(binding)?;
+        let channel = (self.channels)(binding, req.run)?;
         let collect_req = CollectRequest {
             repo: checkout.to_path_buf(),
             target_dir: req.target_dir.clone(),
@@ -258,5 +309,30 @@ impl TargetOps for ChannelTargets {
         req: &'a CollectRepo,
     ) -> OpsFuture<'a, Result<CollectOutcome, CollectRefusal>> {
         Box::pin(self.collect_with(binding, req))
+    }
+
+    fn open<'a>(
+        &'a self,
+        binding: &'a TargetBinding,
+        run: RunId,
+    ) -> OpsFuture<'a, Result<(), String>> {
+        match &self.host {
+            Some(host) => host.open(binding, run),
+            None => Box::pin(std::future::ready(Ok(()))),
+        }
+    }
+
+    fn release<'a>(&'a self, run: RunId) -> OpsFuture<'a, Result<(), String>> {
+        match &self.host {
+            Some(host) => host.release(run),
+            None => Box::pin(std::future::ready(Ok(()))),
+        }
+    }
+
+    fn held<'a>(&'a self) -> OpsFuture<'a, Result<Vec<RunId>, String>> {
+        match &self.host {
+            Some(host) => host.held(),
+            None => Box::pin(std::future::ready(Ok(Vec::new()))),
+        }
     }
 }

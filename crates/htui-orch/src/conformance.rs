@@ -55,7 +55,7 @@ use crate::command::{
 use crate::engine::target::CollectReport;
 use crate::engine::{Adopted, Next, Resume, SessionKey, Tails};
 use crate::fake::{
-    FakeIsolator, FakeOrchestrator, FakeTargets, FakeVerifier, IsolatorCall, RESTART_GAP,
+    FakeIsolator, FakeOrchestrator, FakeTargets, FakeVerifier, HostCall, IsolatorCall, RESTART_GAP,
     ScriptedStep, SessionHold, TargetCall, TestClock, rewrite_as_v1,
 };
 use crate::isolate::{ChangedPaths, Clock as _};
@@ -325,6 +325,12 @@ pub trait Orchestrate {
     /// # Errors
     /// As `Engine::collect_run`.
     async fn collect_run(&self, run: RunId) -> Result<CollectReport, EngineError>;
+
+    /// MOD-44 P11: `Engine::sweep_run_hosts`.
+    ///
+    /// # Errors
+    /// As `Engine::sweep_run_hosts`.
+    async fn sweep_run_hosts(&self) -> Result<Vec<RunId>, EngineError>;
 }
 
 impl Orchestrate for FakeOrchestrator {
@@ -507,6 +513,10 @@ impl Orchestrate for FakeOrchestrator {
 
     async fn collect_run(&self, run: RunId) -> Result<CollectReport, EngineError> {
         Box::pin(crate::engine::collect_run_fake(self, run)).await
+    }
+
+    async fn sweep_run_hosts(&self) -> Result<Vec<RunId>, EngineError> {
+        Box::pin(crate::engine::target::sweep_run_hosts_fake(self)).await
     }
 }
 
@@ -1217,6 +1227,20 @@ pub const CASES: &[&str] = &[
     "a_running_run_over_a_settled_prepare_row_ends_on_recovery",
     "a_driven_pull_request_run_makes_no_run_branches_call",
     "a_prepared_repo_without_its_checkout_path_is_registered_again",
+    // MOD-44 M1 T6 (plan P10, P11): a driven run's place on its target opened before its first
+    // prepare and its first collect, released at every end (done, a refused open, a refused
+    // prepare, a cancel, a step's failure), never for a local run, a refused open at collect
+    // keeping the run parked, the sweep of held places, and a refused release logged.
+    "a_driven_run_opens_its_target_before_its_first_prepare",
+    "collecting_every_repo_releases_the_driven_run_once",
+    "a_refused_open_fails_the_driven_run_at_prepare",
+    "a_refused_prepare_releases_the_driven_run",
+    "cancelling_a_parked_driven_run_releases_it",
+    "a_driven_run_failed_by_a_step_releases_it",
+    "a_refused_open_at_collect_keeps_the_run_parked",
+    "a_local_run_never_opens_or_releases",
+    "the_run_host_sweep_releases_ended_and_unknown_runs",
+    "a_refused_release_leaves_the_rest_unchanged",
     // MOD-166 M1 T5: a capture's pin and stamps (blueprint D6, D7): paths pinned at the run's
     // newest commit, missing paths dropped and no pin when none survive, only the item's cited
     // keys stamped, and no pin without a commit.
@@ -21489,6 +21513,36 @@ fn driven_case<'a, H: CaseHarness>(
         "a_prepared_repo_without_its_checkout_path_is_registered_again" => {
             Box::pin(a_prepared_repo_without_its_checkout_path_is_registered_again(harness))
         }
+        "a_driven_run_opens_its_target_before_its_first_prepare" => Box::pin(
+            a_driven_run_opens_its_target_before_its_first_prepare(harness),
+        ),
+        "collecting_every_repo_releases_the_driven_run_once" => {
+            Box::pin(collecting_every_repo_releases_the_driven_run_once(harness))
+        }
+        "a_refused_open_fails_the_driven_run_at_prepare" => {
+            Box::pin(a_refused_open_fails_the_driven_run_at_prepare(harness))
+        }
+        "a_refused_prepare_releases_the_driven_run" => {
+            Box::pin(a_refused_prepare_releases_the_driven_run(harness))
+        }
+        "cancelling_a_parked_driven_run_releases_it" => {
+            Box::pin(cancelling_a_parked_driven_run_releases_it(harness))
+        }
+        "a_driven_run_failed_by_a_step_releases_it" => {
+            Box::pin(a_driven_run_failed_by_a_step_releases_it(harness))
+        }
+        "a_refused_open_at_collect_keeps_the_run_parked" => {
+            Box::pin(a_refused_open_at_collect_keeps_the_run_parked(harness))
+        }
+        "a_local_run_never_opens_or_releases" => {
+            Box::pin(a_local_run_never_opens_or_releases(harness))
+        }
+        "the_run_host_sweep_releases_ended_and_unknown_runs" => {
+            Box::pin(the_run_host_sweep_releases_ended_and_unknown_runs(harness))
+        }
+        "a_refused_release_leaves_the_rest_unchanged" => {
+            Box::pin(a_refused_release_leaves_the_rest_unchanged(harness))
+        }
         _ => return None,
     })
 }
@@ -21787,6 +21841,7 @@ async fn a_driven_run_prepares_each_repo_before_its_first_step<H: CaseHarness>(h
             (
                 target,
                 crate::target::ops::PrepareRepo {
+                    run,
                     repo,
                     base_branch: "main".to_owned(),
                     remote_url: remote.map(str::to_owned),
@@ -22775,6 +22830,259 @@ async fn a_prepared_repo_without_its_checkout_path_is_registered_again<H: CaseHa
     }
 }
 
+/// MOD-44 P11: the runs the targets were asked to hold, now (`TargetOps::held`).
+async fn held_runs<O: Orchestrate>(orch: &O) -> Vec<RunId> {
+    crate::target::ops::TargetOps::held(orch.targets())
+        .await
+        .expect("an unscripted `held` answers")
+}
+
+/// MOD-44 P11: a driven run opens its target once per walk, before its first prepare, and its
+/// place is kept while it is parked at collect.
+async fn a_driven_run_opens_its_target_before_its_first_prepare<H: CaseHarness>(harness: &H) {
+    let orch = harness.fresh();
+    let (run, _, _) = parked_driven(&orch).await;
+    let (_, target) = orch.driven().await;
+    assert_eq!(
+        orch.targets().lifecycle(),
+        [HostCall::Open {
+            target,
+            run,
+            after_calls: 0,
+        }],
+        "one open before the first prepare, no release while parked"
+    );
+    assert_eq!(prepared_repos(&orch).len(), 2);
+    assert_eq!(held_runs(&orch).await, [run]);
+}
+
+/// MOD-44 P11: collect opens again before its first collect call, and the run ending `done`
+/// releases its place exactly once.
+async fn collecting_every_repo_releases_the_driven_run_once<H: CaseHarness>(harness: &H) {
+    let orch = harness.fresh();
+    let (run, _, _) = parked_driven(&orch).await;
+    let (_, target) = orch.driven().await;
+    let report = request_and_collect(&orch, run, &[]).await;
+    assert_eq!(report.rest.run, RunStatus::Done);
+    assert_eq!(
+        orch.targets().lifecycle(),
+        [
+            HostCall::Open {
+                target,
+                run,
+                after_calls: 0,
+            },
+            HostCall::Open {
+                target,
+                run,
+                after_calls: 2,
+            },
+            HostCall::Release { run },
+        ]
+    );
+    assert!(held_runs(&orch).await.is_empty());
+}
+
+/// MOD-44 P11: a refused open fails the run at prepare with `prepare_refused(target, why)`; no
+/// repo is seeded, and the run's place is released.
+async fn a_refused_open_fails_the_driven_run_at_prepare<H: CaseHarness>(harness: &H) {
+    let orch = harness.fresh();
+    let (run, _, _) = driven_feat_3(&orch).await;
+    let (_, target) = orch.driven().await;
+    orch.targets().refuse_open(UNREACHABLE);
+    let rest = claimed_rest(&orch, run).await;
+    assert_eq!(rest.run, RunStatus::Failed);
+    let row = run_of(&orch, run).await;
+    let failure = crate::engine::target::prepare_refused("driven docker", UNREACHABLE);
+    assert_eq!(
+        (row.status, row.failure.as_deref()),
+        (RunStatus::Failed, Some(failure.as_str()))
+    );
+    let steps = steps_of(&orch, run).await;
+    assert_eq!(
+        stage_row(&steps, PREPARE_KEY).gate_note.as_deref(),
+        Some(failure.as_str())
+    );
+    assert!(prepared_repos(&orch).is_empty(), "no prepare call was made");
+    assert!(collects_of(&orch, run).await.is_empty());
+    assert_eq!(
+        orch.targets().lifecycle(),
+        [
+            HostCall::Open {
+                target,
+                run,
+                after_calls: 0,
+            },
+            HostCall::Release { run },
+        ]
+    );
+}
+
+/// MOD-44 P11: a refused prepare fails the run and releases its place once.
+async fn a_refused_prepare_releases_the_driven_run<H: CaseHarness>(harness: &H) {
+    let orch = harness.fresh();
+    let (run, _, local) = driven_feat_3(&orch).await;
+    orch.targets()
+        .refuse_prepare(local, "no space left on the target");
+    assert_eq!(claimed_rest(&orch, run).await.run, RunStatus::Failed);
+    assert_eq!(orch.targets().released(), [run]);
+    assert!(held_runs(&orch).await.is_empty());
+}
+
+/// MOD-44 P11: cancelling a parked driven run releases its place once.
+async fn cancelling_a_parked_driven_run_releases_it<H: CaseHarness>(harness: &H) {
+    let orch = harness.fresh();
+    let (run, _, _) = parked_driven(&orch).await;
+    let outcome = orch
+        .dispatch(Command::CancelRun { run })
+        .await
+        .expect("a parked run is cancellable");
+    assert!(
+        matches!(outcome, CommandOutcome::Cancelled { .. }),
+        "{outcome:?}"
+    );
+    assert_eq!(run_of(&orch, run).await.status, RunStatus::Cancelled);
+    assert_eq!(orch.targets().released(), [run]);
+    assert!(held_runs(&orch).await.is_empty());
+}
+
+/// MOD-44 P11: a driven run a step's failure ends releases its place once (D2: an uncollected
+/// clone goes with it).
+async fn a_driven_run_failed_by_a_step_releases_it<H: CaseHarness>(harness: &H) {
+    let orch = harness.fresh();
+    feat_3_gated(&orch, Gate::Never, |_| {}).await;
+    driven_repos(&orch).await;
+    set_input_kinds(&orch, ids::HTUI_FEAT_3, 0, &["spec"]).await;
+    let run = orch
+        .enqueue_driven(ids::HTUI_FEAT_3)
+        .await
+        .expect("the driven target is runnable in tests");
+    let rest = claimed_rest(&orch, run).await;
+    assert_eq!(
+        (rest.run, rest.failure),
+        (
+            RunStatus::Failed,
+            Some(RunFailure::MissingInput("spec".to_owned()))
+        )
+    );
+    assert_eq!(prepared_repos(&orch).len(), 2, "prepare ran first");
+    assert_eq!(orch.targets().released(), [run]);
+    assert!(held_runs(&orch).await.is_empty());
+}
+
+/// MOD-44 P11: collect opens before its first collect call; a refused open settles every
+/// requested repo `refused` with its sentence and collects nothing, the run stays parked and its
+/// place held, and a retry with the open answering collects.
+async fn a_refused_open_at_collect_keeps_the_run_parked<H: CaseHarness>(harness: &H) {
+    let orch = harness.fresh();
+    let (run, push, local) = parked_driven(&orch).await;
+    let (_, target) = orch.driven().await;
+    orch.targets().refuse_open(UNREACHABLE);
+    let report = request_and_collect(&orch, run, &[]).await;
+    assert_eq!(report.rest.run, RunStatus::AwaitingApproval);
+    assert_eq!(run_of(&orch, run).await.status, RunStatus::AwaitingApproval);
+    for repo in [push, local] {
+        let row = collect_of(&orch, run, repo).await;
+        assert_eq!(
+            (row.state, row.refusal.as_deref()),
+            (CollectState::Refused, Some(UNREACHABLE))
+        );
+    }
+    assert!(
+        collect_requests(&orch).is_empty(),
+        "no collect call was made"
+    );
+    assert_eq!(
+        orch.targets().lifecycle(),
+        [
+            HostCall::Open {
+                target,
+                run,
+                after_calls: 0,
+            },
+            HostCall::Open {
+                target,
+                run,
+                after_calls: 2,
+            },
+        ],
+        "nothing is released while the run is parked"
+    );
+    assert_eq!(held_runs(&orch).await, [run]);
+
+    let report = request_and_collect(&orch, run, &[]).await;
+    assert_eq!(report.rest.run, RunStatus::Done);
+    assert_eq!(collect_requests(&orch).len(), 2);
+    assert_eq!(orch.targets().released(), [run]);
+}
+
+/// MOD-44 P11: a local run never opens or releases a target.
+async fn a_local_run_never_opens_or_releases<H: CaseHarness>(harness: &H) {
+    let orch = harness.fresh();
+    feat_3_gated(&orch, Gate::Never, |_| {}).await;
+    driven_repos(&orch).await;
+    let (run, rest) = start(&orch, ids::HTUI_FEAT_3).await;
+    assert_eq!(rest.run, RunStatus::Done);
+    assert!(!run_of(&orch, run).await.is_driven());
+    assert!(orch.targets().lifecycle().is_empty());
+}
+
+/// MOD-44 P11: the sweep releases every held place whose run ended (`RUN_1` is `done`) or is
+/// unknown, answers those runs, and keeps a parked driven run's; a `held` error releases nothing
+/// and answers empty.
+async fn the_run_host_sweep_releases_ended_and_unknown_runs<H: CaseHarness>(harness: &H) {
+    let orch = harness.fresh();
+    let (parked, _, _) = parked_driven(&orch).await;
+    let unknown = RunId::new();
+    assert_eq!(run_of(&orch, ids::RUN_1).await.status, RunStatus::Done);
+    orch.targets().hold(ids::RUN_1);
+    orch.targets().hold(unknown);
+    assert_eq!(held_runs(&orch).await, [parked, ids::RUN_1, unknown]);
+
+    orch.targets().refuse_held(UNREACHABLE);
+    assert_eq!(
+        orch.sweep_run_hosts()
+            .await
+            .expect("a `held` error is logged"),
+        Vec::<RunId>::new()
+    );
+    assert!(orch.targets().released().is_empty(), "nothing released");
+
+    assert_eq!(
+        orch.sweep_run_hosts().await.expect("the sweep answers"),
+        [ids::RUN_1, unknown]
+    );
+    assert_eq!(orch.targets().released(), [ids::RUN_1, unknown]);
+    assert_eq!(
+        held_runs(&orch).await,
+        [parked],
+        "a live run keeps its place"
+    );
+    assert_eq!(
+        run_of(&orch, parked).await.status,
+        RunStatus::AwaitingApproval
+    );
+}
+
+/// MOD-44 P11: a refused release is logged and the run's rest is unchanged; its place stays
+/// held, so the sweep releases it.
+async fn a_refused_release_leaves_the_rest_unchanged<H: CaseHarness>(harness: &H) {
+    let orch = harness.fresh();
+    let (run, _, _) = parked_driven(&orch).await;
+    orch.targets().refuse_release(UNREACHABLE);
+    let report = request_and_collect(&orch, run, &[]).await;
+    assert_eq!(report.rest.run, RunStatus::Done);
+    assert_eq!(run_of(&orch, run).await.status, RunStatus::Done);
+    assert_eq!(orch.targets().released(), [run]);
+    assert_eq!(held_runs(&orch).await, [run], "the refused release kept it");
+
+    assert_eq!(
+        orch.sweep_run_hosts().await.expect("the sweep answers"),
+        [run]
+    );
+    assert!(held_runs(&orch).await.is_empty());
+}
+
 /// MOD-132 M2 P9: a cancel of a parked driven run cancels its `collect` row; its `run_collect`
 /// rows stay as they were.
 async fn cancelling_a_parked_driven_run_cancels_its_collect_row<H: CaseHarness>(harness: &H) {
@@ -22940,8 +23248,8 @@ mod tests {
         assert_eq!(sorted.len(), CASES.len(), "case names are the suite's API");
         assert_eq!(
             CASES.len(),
-            315,
-            "18 + 5 + 13 + 6 + 10 + 18 + 2 + 1 + 1 + 1 + 11 + 1 + 5 + 1 + 1 + 6 + 3 + 5 + 1 + 6 + 3 + 9 + 13 + 17 + 2 + 1 + 10 + 1 + 2 + 1 + 5 + 1 + 6 + 13 + 9 + 6 + 14 + 2 + 4 + 10 + 3 + 2 + 12 + 3 + 1 + 16 + 3 + 4 + 4: eighteen before milestone 4 (six ANA-2 §12 criteria, four §4.2 \
+            325,
+            "18 + 5 + 13 + 6 + 10 + 18 + 2 + 1 + 1 + 1 + 11 + 1 + 5 + 1 + 1 + 6 + 3 + 5 + 1 + 6 + 3 + 9 + 13 + 17 + 2 + 1 + 10 + 1 + 2 + 1 + 5 + 1 + 6 + 13 + 9 + 6 + 14 + 2 + 4 + 10 + 3 + 2 + 12 + 3 + 1 + 16 + 3 + 4 + 4 + 10: eighteen before milestone 4 (six ANA-2 §12 criteria, four §4.2 \
              contract lines, the `finish_run` seam, the three gate-table cells only an edited \
              gate reaches, plan D5's intermediate position, milestone 3's two verify outcomes \
              and `CancelRun`), milestone 4's five stage-1 cases (the `allowed_warning` \
@@ -23066,7 +23374,10 @@ mod tests {
              crash during the turn, a diverged write, a declined entry not offered again) 307, and MOD-166 M2 \
              R1b's seven (a pin kept unless its whole diff was shown, a pack-cut diff, a path gone at \
              the head, an amend over a retired and over a re-confirmed entry, an unanswered and a too \
-             large entry declined) 314, and MOD-135 M1's auto-mode close-out stop 315"
+             large entry declined) 314, and MOD-135 M1's auto-mode close-out stop 315, and \
+             MOD-44 M1 T6's ten run-host cases (plan P10, P11: an open before the first prepare, \
+             a release at done, a refused open, a refused prepare, a cancel, a step's failure, a \
+             refused open at collect, a local run, the sweep, a refused release) 325"
         );
     }
 

@@ -10429,6 +10429,14 @@ where
                 "run-terminal cleanup failed; no sweep retries a terminal run's cleanup (milestone 6)"
             );
         }
+        // MOD-44 P11: a driven run that ended gives its place on the target back. Every terminal
+        // path of the engine reaches here; only an engine with target operations pays the read.
+        if self.parts.targets.is_some() {
+            let row = self.run(run).await?;
+            if row.is_driven() && row.status.is_terminal() {
+                self.release_run_host(run).await;
+            }
+        }
         Ok(())
     }
 

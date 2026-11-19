@@ -6,7 +6,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Output;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use htui_agent::target_channel::{
     Canned, ChannelError, STAND_IN_MARKER, StandInChannel, TargetChannel,
@@ -18,7 +18,8 @@ use htui_orch::isolate::git::{Cli, SCRUBBED_ENV, branch_target};
 use htui_orch::skip_without_git;
 use htui_orch::target::collect::{CollectOutcome, CollectRefusal, Consent};
 use htui_orch::target::ops::{
-    ChannelTargets, CollectRepo, PrepareRepo, TargetOps, no_checkout_here, run_branch, target_dir,
+    ChannelTargets, CollectRepo, OpsFuture, PrepareRepo, RunHost, TargetOps, no_checkout_here,
+    run_branch, target_dir,
 };
 use htui_orch::target::seed::{
     PrepareRefusal, SeedRequest, Seeded, clear_unfinished, not_under_runs, seed,
@@ -93,7 +94,7 @@ impl World {
         let channel: Arc<dyn TargetChannel> = Arc::new(channel);
         let home = self.home.clone();
         ChannelTargets::new(
-            Box::new(move |_| Ok(Arc::clone(&channel))),
+            Box::new(move |_, _| Ok(Arc::clone(&channel))),
             cli.clone(),
             BTreeMap::from([(self.repo, self.host.clone())]),
             self.scratch.clone(),
@@ -118,6 +119,7 @@ impl World {
 
     fn prepare_request(&self) -> PrepareRepo {
         PrepareRepo {
+            run: self.run,
             repo: self.repo,
             base_branch: self.base_branch(),
             remote_url: None,
@@ -128,6 +130,7 @@ impl World {
 
     fn collect_request(&self) -> CollectRepo {
         CollectRepo {
+            run: self.run,
             repo: self.repo,
             target_dir: self.dir(),
             run_branch: run_branch(self.run),
@@ -293,7 +296,7 @@ async fn target_ops_a_channel_the_factory_cannot_make_is_the_refusal() {
     };
     let world = world();
     let targets = ChannelTargets::new(
-        Box::new(|binding: &TargetBinding| {
+        Box::new(|binding: &TargetBinding, _| {
             Err(ChannelError::Unreachable(format!(
                 "{} is gone",
                 binding.target.name
@@ -708,4 +711,159 @@ async fn target_ops_with_cap_bounds_the_collect_bundle() {
         "{refusal:?}"
     );
     assert_eq!(world.local(), None);
+}
+
+/// MOD-44 P10: one call a [`RecordingHost`] saw.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum HostSaw {
+    Open(TargetId, RunId),
+    Release(RunId),
+    Held,
+}
+
+/// A [`RunHost`] that records every call and answers from its fields.
+#[derive(Debug, Default)]
+struct RecordingHost {
+    saw: Mutex<Vec<HostSaw>>,
+    open: Option<String>,
+    held: Vec<RunId>,
+}
+
+impl RecordingHost {
+    fn saw(&self) -> Vec<HostSaw> {
+        self.saw.lock().expect("no panic holds the lock").clone()
+    }
+
+    fn record(&self, call: HostSaw) {
+        self.saw.lock().expect("no panic holds the lock").push(call);
+    }
+}
+
+impl RunHost for RecordingHost {
+    fn open<'a>(
+        &'a self,
+        binding: &'a TargetBinding,
+        run: RunId,
+    ) -> OpsFuture<'a, Result<(), String>> {
+        self.record(HostSaw::Open(binding.target.id, run));
+        let answer = self.open.clone().map_or(Ok(()), Err);
+        Box::pin(std::future::ready(answer))
+    }
+
+    fn release<'a>(&'a self, run: RunId) -> OpsFuture<'a, Result<(), String>> {
+        self.record(HostSaw::Release(run));
+        Box::pin(std::future::ready(Ok(())))
+    }
+
+    fn held<'a>(&'a self) -> OpsFuture<'a, Result<Vec<RunId>, String>> {
+        self.record(HostSaw::Held);
+        Box::pin(std::future::ready(Ok(self.held.clone())))
+    }
+}
+
+/// [`ChannelTargets`] whose factory never makes a channel: the lifecycle reaches no target.
+fn no_channel_targets(world: &World, cli: &Cli) -> ChannelTargets {
+    ChannelTargets::new(
+        Box::new(|_, _| Err(ChannelError::Unreachable("no channel here".to_owned()))),
+        cli.clone(),
+        BTreeMap::from([(world.repo, world.host.clone())]),
+        world.scratch.clone(),
+        |_| PathBuf::from("/nowhere"),
+    )
+}
+
+/// MOD-44 P10: with a host, `open`, `release` and `held` are forwarded with the binding and the
+/// run, and the host's answers are theirs.
+#[tokio::test]
+async fn target_ops_with_a_host_forwards_open_release_and_held() {
+    let Some(cli) = skip_without_git!() else {
+        return;
+    };
+    let world = world();
+    let other = RunId::new();
+    let host = Arc::new(RecordingHost {
+        held: vec![world.run, other],
+        ..RecordingHost::default()
+    });
+    let targets = no_channel_targets(&world, &cli).with_host(Arc::clone(&host) as Arc<dyn RunHost>);
+    let binding = binding();
+
+    targets
+        .open(&binding, world.run)
+        .await
+        .expect("the host opens");
+    targets.release(other).await.expect("the host releases");
+    assert_eq!(
+        targets.held().await.expect("the host answers"),
+        [world.run, other]
+    );
+    assert_eq!(
+        host.saw(),
+        [
+            HostSaw::Open(binding.target.id, world.run),
+            HostSaw::Release(other),
+            HostSaw::Held,
+        ]
+    );
+
+    let refusing = Arc::new(RecordingHost {
+        open: Some("the container would not start".to_owned()),
+        ..RecordingHost::default()
+    });
+    let targets = no_channel_targets(&world, &cli).with_host(refusing as Arc<dyn RunHost>);
+    assert_eq!(
+        targets.open(&binding, world.run).await,
+        Err("the container would not start".to_owned()),
+        "the host's refusal is the sentence"
+    );
+}
+
+/// MOD-44 P10: without a host, `open` and `release` are `Ok` and `held` is empty (the stand-in's
+/// behaviour).
+#[tokio::test]
+async fn target_ops_without_a_host_open_and_release_are_no_ops() {
+    let Some(cli) = skip_without_git!() else {
+        return;
+    };
+    let world = world();
+    let targets = no_channel_targets(&world, &cli);
+    assert_eq!(targets.open(&binding(), world.run).await, Ok(()));
+    assert_eq!(targets.release(world.run).await, Ok(()));
+    assert_eq!(targets.held().await, Ok(Vec::new()));
+}
+
+/// MOD-44 P10: the factory is handed the request's run, at prepare and at collect.
+#[tokio::test]
+async fn target_ops_the_factory_receives_the_requests_run() {
+    let Some(cli) = skip_without_git!() else {
+        return;
+    };
+    let world = world();
+    let seen: Arc<Mutex<Vec<RunId>>> = Arc::default();
+    let record = Arc::clone(&seen);
+    let targets = ChannelTargets::new(
+        Box::new(move |_, run| {
+            record.lock().expect("no panic holds the lock").push(run);
+            Err(ChannelError::Unreachable("no channel here".to_owned()))
+        }),
+        cli.clone(),
+        BTreeMap::from([(world.repo, world.host.clone())]),
+        world.scratch.clone(),
+        |_| PathBuf::from("/nowhere"),
+    );
+    let mut prepare = world.prepare_request();
+    let other = RunId::new();
+    prepare.run = other;
+    targets
+        .prepare(&binding(), &prepare)
+        .await
+        .expect_err("no channel");
+    targets
+        .collect(&binding(), &world.collect_request())
+        .await
+        .expect_err("no channel");
+    assert_eq!(
+        *seen.lock().expect("no panic holds the lock"),
+        [other, world.run]
+    );
 }
