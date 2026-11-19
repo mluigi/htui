@@ -10,7 +10,7 @@
 pure coverage derivation, the first nested demo fixture; the requirements snapshot widened; a shell change so a jump
 inside one place is a history entry; the Requirements tab moved into a Workspaces sub-tab and removed, so every tab
 digit after it moves down by one: about 41 snapshot files move and 10 go)
-**Status**: DRAFT (not fact-checked; see "Verified claims")
+**Status**: FACT-CHECKED 2026-11-19 (every claim has a verdict; see "Verified claims"; OQ2 open)
 
 ## Summary
 
@@ -71,7 +71,8 @@ show all of it. The graph (`v`) is M2, the modal and splits-as-one-transaction M
 - **D6 — Sub-tab state.** `enum SubTab { Overview, Requirements }` in `ui/tabs/workspaces/mod.rs`, ids
   `"overview"`/`"requirements"` (the chip words), one per tab (kept across cursor moves, as the spike's `t.subtab`).
   `location` always reports `subtab: Some(id)`, `subtab_title: Some(id.to_owned())`, so a switch is a history place
-  (coarse place changes) and the header's back chip reads `Workspaces › overview`. `restore` takes the sub-tab back.
+  (coarse place changes) and the header's back chip reads `Workspaces › overview` (`App::here` appends ` · list`
+  while the list is focused: `Workspaces › overview · list`). `restore` takes the sub-tab back.
   MOD-117 adds `Components` between the two at collect.
 - **D7 — What the requirements sub-tab shows.** A `Workspace` or `Overview` entry: the workspace's scope-row tree
   (`snapshot.workspace`); a `Project` entry: that project's tree. Inside the detail pane: a legend line (`● covered ·
@@ -95,7 +96,8 @@ show all of it. The graph (`v`) is M2, the modal and splits-as-one-transaction M
   `Action::Reveal(RevealTarget::Requirement { id, key })` of the other requirement; on a requirement with children or
   an area → fold; else not taken (the stack's `list.fold` follows, folding the workspace group when the list pane
   is focused). **The shell records a reveal that moves the location at all** (R-TUI-13: "every jump"): `App::reveal`
-  sets a `jumped` flag that `App::recorded` reads, and then calls a new `History::jump(before, &after)` that pushes
+  sets a `jumped` flag that `App::recorded` takes (cleared before `step` runs as well, so no stale flag survives a
+  reveal made outside a recorded step), and then calls a new `History::jump(before, &after)` that pushes
   `before` when the full place differs (tab, pane or `TabLoc`), not only the coarse one. Back from the jumped-to row
   therefore lands on the `⇢`/`↑` row. (The Backlog graph's `Enter` re-root, already an `Action::Reveal`, becomes a
   history place too, as R-TUI-13 asks.)
@@ -107,7 +109,7 @@ show all of it. The graph (`v`) is M2, the modal and splits-as-one-transaction M
 - **D11 — Keys on the sub-tab** (every key a catalogue row). New stack `views::WORKSPACES_REQUIREMENTS`:
   `Layer::view(Context::Requirements, [RequirementsOpen, RequirementsNewArea, RequirementsAmend,
   RequirementsWithdraw, RequirementsFilter])`, `Layer::only(Context::Workspaces, [WorkspacesOpen, WorkspacesStop,
-  WorkspacesResume, WorkspacesNew, WorkspacesTarget])`, `Layer::only(Context::Common, [New, Reload, Back])`,
+  WorkspacesResume, WorkspacesNew, WorkspacesTarget])`, `Layer::only(Context::Common, [New, Back])`,
   `LIST_ALL`, `PANE`, `LAYOUT`, `HISTORY`, `GLOBAL`. So on this sub-tab `e` amends and `d` is unbound (the
   workspace's edit and delete stay on the overview sub-tab, OQ1); forms keep `REQUIREMENTS_FORM`, `AREA_FORM`,
   `REQUIREMENTS_WITHDRAW`. The `[requirements]` table keeps its name and rows, so a user `keys.toml` naming it keeps
@@ -115,6 +117,13 @@ show all of it. The graph (`v`) is M2, the modal and splits-as-one-transaction M
   (`Step::by_focus`'s split). Slot plan as MOD-116 M1 D10: T4 appends the act, its row and a `DECLARED` entry ("in
   Workspaces › requirements"); T5 deletes `REQUIREMENTS_BROWSE` and its `DECLARED` entry ("in Requirements",
   `stack.rs:298`) and moves the new entry into that slot.
+  **Validator (fact-check):** `validate::check`'s stack pass refuses two default candidates for one chord in a
+  `DECLARED` stack unless the pair is on `STATE_GUARDED` or `SHADOWING` (`keys/validate.rs:385-470`;
+  `the_compiled_defaults_validate` pins it). So: `enter` resolves `[RequirementsOpen, ListFold]` and T4 adds
+  `(Act::RequirementsOpen, Act::ListFold)` to `STATE_GUARDED` (`catalogue.rs:2852`, the view declines on a row it
+  does not open, as `(ListFold, BacklogReplay)`); and `common.reload` is **not** in the stack, because its `r`
+  (`catalogue.rs:1339`) would collide with `workspaces.resume`'s `r` (`:1897-1901`), two acts that both always
+  act (OQ2). `r` resumes on both sub-tabs; the sub-tab re-reads on activation and on entry change.
 - **D12 — The field form stays (M3 replaces it) and nests cheaply.** `n` on an area row mints top-level in it; `n` on
   a requirement row mints a nested child (`refines` = that row, area = its area, the form title names the parent).
   `StoreRequest::MintRequirement` gains `refines: Option<RequirementId>`, passed to `NewRequirement.refines_id`
@@ -126,7 +135,9 @@ show all of it. The graph (`v`) is M2, the modal and splits-as-one-transaction M
   `Entry::Workspace`, member → `Entry::Project`), its ancestors unfolded, the cursor on it, its detail read; else
   remember it, select the open workspace's row and read its snapshot, then decide on arrival; not there → the old
   tab's miss sentence on the sub-tab (`tests/it/reveal.rs` `revealing_an_unknown_requirement_says_so_on_the_tab`).
-  An open form keeps its text and says `CLOSE_THE_FIELD_FIRST`, as the old tab does.
+  An open form keeps its text and says `CLOSE_THE_FIELD_FIRST`, as the old tab does. An `outside` parent (another
+  workspace's `W-`, the `↑ … (another workspace)` row) is in no entry of any snapshot this rule reads unless that
+  workspace is the open one, so in M1 its `Enter` ends in the miss sentence (accepted; M2's graph may do better).
 - **D14 — Removing the tab moves the digits.** Requirements is tab 4 today (`app/mod.rs:77`): after T5 Settings is
   `4`, Chat `5`, Logs `6`. `Act::tab_index` follows registration order; every test pressing `5`-`7` over
   `register_all` presses one less.
@@ -137,7 +148,20 @@ show all of it. The graph (`v`) is M2, the modal and splits-as-one-transaction M
   `htui` and `vulkan-tutorials` are untouched (their snapshots, delete counts and Reqs pickers do not move).
   Expected coverage: `R-DRV-1.1` in progress, `R-DRV-1.2` open, `R-DRV-1` in progress, `W-PLT-1.1` open, `W-PLT-1`
   in progress. `DemoData.requirement_child_counter: HashMap<RequirementId, i32>` = `{W-PLT-1: 1, R-DRV-1: 2}`; the
-  Postgres loader inserts requirements parents first and the child counters after them.
+  Postgres loader inserts requirements parents first (`fk_requirement_refines`, migration 0035) and the child
+  counters after them (`requirement_child_counter.parent_id` references `requirement`).
+  **Known pins the fixture moves (fact-check, all T2's):** `store/conformance.rs` read case
+  `requirement_spec_and_areas_read_back` (`:29827` compares htui's areas with **all** `data.requirement_areas`;
+  `:29831-29834` "agy has no areas") and `requirements_filter_by_area_state_priority_and_text` (`:29919-29925`
+  "agy has none"); the `CASES` case `requirement_area_create_checks_the_code` (`:25554`; `:25636-25640` asserts agy's
+  areas are exactly the three it creates, so `DRV` breaks it: compare without the fixture's areas, or create in
+  `vulkan-tutorials`); the `READ_CASES` doc "These seventeen" (`:2250`); `fixtures.rs`
+  `requirement_counters_sit_above_every_minted_number` (`:2530`, it `expect`s a `number` on every row);
+  `htui-core/src/reads/requirement.rs:668-688` `requirement_query_lists_the_reach_in_list_order_and_pages` (Platform
+  reach keys and `total`); `htui-mcp/tests/it/tools_read.rs:975` (the same list over MCP); `htui-store`
+  `migrations.rs` `load_demo_round_trips_a_count_per_table` (`:5845`, `expected: [(&str, usize); 27]`); the old
+  tab's Platform snapshots. Delete reports do **not** move: the pinned ones are `vulkan-tutorials`' and a fresh
+  `scratch` workspace's, and `hierarchy.rs`' reach tests are synthetic.
 - **D16 — Snapshots are reviewed, never blindly accepted** (MOD-116 M1 D13). A task that moves snapshots runs
   `cargo insta test -p htui --all-features` then `cargo insta pending-snapshots` and reads every `.snap.new` against
   what the task says should move; the tab-removal task also runs the whole suite with `INSTA_UPDATE=no cargo test
@@ -168,8 +192,13 @@ Order **T1 → T2 → T3 → T4 → T5**, one serial lane. **T2 is the foundatio
 T3-T5 build on it. T1 is independent of T2 and small on purpose, so it can be cherry-picked ahead of MOD-117. Every
 task leaves `cargo check --workspace --all-targets --all-features` green and runs only its own checks (never the
 workspace gate). Integration tests are modules of each crate's `it` binary: run with `--all-features`. Grep every test
-log for `SIGABRT`. File sets intersect only where listed: T1/T4/T5 share `workspaces/mod.rs` and `keys/views.rs`;
-T3/T4/T5 share `requirements.rs`/`app/*`; serial order makes that safe.
+log for `SIGABRT`. File-set intersections (fact-checked; serial order makes each safe, the later task building on
+the earlier one's state): T1∩T4 `workspaces/mod.rs`, `keys/views.rs`, `it__workspaces_tab__sub_tab_requirements_100`;
+T1∩T5 `keys/views.rs` and the `it__workspaces_*` strip snapshots; T2∩T5 the `it__requirements__*` snapshots (T2
+moves four, T5 deletes all ten); T3∩T4 `ui/tabs/requirements/mod.rs`; T3∩T5 `ui/tabs/requirements/mod.rs`,
+`tests/it/requirements_pg.rs`; T4∩T5 `app/mod.rs`, `keys/{views,stack,catalogue}.rs`, `docs/htui-keys.md`,
+`tests/it/{main,reveal,concepts_search}.rs`, `ui/tabs/requirements/mod.rs`, `workspaces/requirements/detail.rs`;
+T1∩T2, T1∩T3, T2∩T3, T2∩T4: none (T2 touches `requirements.rs` only if a unit pin over the demo moves).
 
 ### T1: Sub-tab switching in the Workspaces tab (small, separate)
 
@@ -195,7 +224,8 @@ T3/T4/T5 share `requirements.rs`/`app/*`; serial order makes that safe.
 - **Behaviour**: `on_key` (browse) takes `Act::PaneNextSubtab`/`PanePrevSubtab` (reset the detail scroll);
   `render_detail` draws `.sub_tabs(SUB_TABS, self.subtab.index())` and, on `Requirements`, the kit empty state
   `no requirements read yet` / `NextStep("they appear once the store answers")` (T4 keeps exactly these words as its
-  reading state, so this snapshot does not move then); `location` per D6 (cursor unchanged); `restore` sets the
+  reading state; T1's snapshot is taken after the harness settles, so in T4 it shows the tree instead and moves,
+  which T4 lists); `location` per D6 (cursor unchanged); `restore` sets the
   sub-tab from `loc.subtab` (unknown id → refuse, as an unknown cursor does). Every browse hint spec
   (`HINT_IDLE`, `HINT_STOP`, `HINT_FORCE`, `HINT_RESUME`) gains `Hint::Pair(Act::PanePrevSubtab,
   Act::PaneNextSubtab, "sub-tab")` last (first to go when the pane is narrow). `WORKSPACES_BROWSE`: `PANE_SCROLL` →
@@ -209,12 +239,15 @@ T3/T4/T5 share `requirements.rs`/`app/*`; serial order makes that safe.
     after `l`; `h` back to overview; `h` from overview wraps to requirements);
     `the_sub_tab_stays_when_the_cursor_moves_to_another_workspace`; `a_sub_tab_switch_is_a_history_place` (over
     `register_all` as `tests/it/integration.rs` builds it: `1`, `l`, `backspace` lands on overview; the header's back
-    chip named `Workspaces › overview` before the `backspace`).
-- **Snapshots**: new `sub_tab_requirements_100`; existing `it__workspaces_*` files may change in the hint row only
-  (the `h/l sub-tab` pair where it fits) and any back chip naming Workspaces gains `› overview`; nothing else.
+    chip contains `Workspaces › overview` before the `backspace`, ` · list` after it while the list is focused).
+- **Snapshots**: new `sub_tab_requirements_100`. Existing frames that draw the Workspaces detail pane change in
+  (a) its top border: the chip strip (today `── overview ╮` at the border's right, e.g.
+  `it__workspaces_tab__overview_100.snap` line 2) gains `requirements`, so **every** such frame moves there (about
+  21 `it__workspaces_*` files, plus any other test's frame on tab `1`); (b) the hint row (the `h/l sub-tab` pair
+  where it fits, focused pane only); (c) a back chip naming Workspaces gains `› overview`. Nothing else.
 - **Check**:
   ```bash
-  cargo test -p htui --all-features --lib -- ui::tabs::workspaces:: keys::views::
+  cargo test -p htui --all-features --lib -- ui::tabs::workspaces:: keys::
   env -u HTUI_TEST_QDRANT_URL cargo nextest run -p htui --all-features -E 'binary(it) and (test(/^workspaces_/) or test(/^shell::/) or test(/^integration::/) or test(/^keys/) or test(/^no_hardcoded_keys::/))'
   cargo insta test -p htui --all-features; cargo insta pending-snapshots   # D16: hint rows and back chips only
   cargo clippy -p htui --all-targets --all-features -- -D warnings
@@ -228,25 +261,29 @@ T3/T4/T5 share `requirements.rs`/`app/*`; serial order makes that safe.
   - `crates/htui-core/src/model/requirement.rs` (`CoverageState::of_set`, unit tests)
   - `crates/htui-core/src/store/traits.rs` (trait method beside `requirement_coverage` `:325`)
   - `crates/htui-core/src/store/mem.rs` (impl beside `:14155`; `from_demo` `:702` loads the child counters)
-  - `crates/htui-core/src/store/conformance.rs` (read case, `READ_CASES` `:2258`, `run_read_case` arm)
-  - `crates/htui-core/src/fixtures.rs` (ids, `DemoData` field, rows, counters, revisions, citation, unit tests)
+  - `crates/htui-core/src/store/conformance.rs` (read case, `READ_CASES` `:2258` and its "These seventeen" doc
+    `:2250`, `run_read_case` arm; and D15's known pins: `requirement_spec_and_areas_read_back` `:29800`,
+    `requirements_filter_by_area_state_priority_and_text` `:29840`, `requirement_area_create_checks_the_code`
+    `:25554`)
+  - `crates/htui-core/src/fixtures.rs` (ids, `DemoData` field, rows, counters, revisions, citation, unit tests;
+    `requirement_counters_sit_above_every_minted_number` `:2530` skips nested rows)
+  - `crates/htui-core/src/reads/requirement.rs` (unit test `:668` pins the Platform reach's keys and `total`)
   - `crates/htui-core/tests/it/mem_store.rs` (`READ_CASES.len()` 17 → 18 and its message, `:171`)
   - `crates/htui-store/src/pg/read.rs` (beside `:1565`), `crates/htui-store/src/cache/read.rs` (beside `:1695`),
     `crates/htui-store/src/backend.rs` (beside `:1518`), `crates/htui-store/src/writer.rs` (beside `:327`),
     `crates/htui-store/src/vector_sync.rs` (`Unlisted`, beside `:2229`), `crates/htui-store/src/pg/demo.rs`
     (`:567-680`: parents first, child counters), `crates/htui-store/.sqlx/query-<hash>.json` (CREATE, two: the
     batch read and the child-counter insert)
-  - `crates/htui-store/tests/it/migrations.rs` (`load_demo_round_trips_a_count_per_table` `:5877-5935` counts
-    `requirement_child_counter`), and any other htui-store pin the fixture moves (D16-style: read each failure)
+  - `crates/htui-store/tests/it/migrations.rs` (`load_demo_round_trips_a_count_per_table` `:5845`: its `tables`
+    list `:5853-5881` and `expected: [(&str, usize); 27]` → 28 gain `requirement_child_counter`), and any other
+    htui-store pin the fixture moves (D16-style: read each failure)
   - `crates/htui-agent/src/conformance.rs` (`UsageSpy` beside `:749`), `crates/htui-agent/tests/it/recorder.rs`
     (`SpyStore` beside `:438`)
   - `crates/htui/tests/it/workspaces_create.rs` (`no_workspace` `:77`) and `workspaces_manage.rs` (`only_workspace`
     `:535`): they clear the requirement rows of a fixture without workspaces; clear the child counters too
   - htui snapshots and pins the fixture moves (expected: the old tab's `it__requirements__requirements_{tree,tree_80,
-    filter,filter_typing}` gain `agy`'s `DRV` rows; Settings › Hierarchy / Workspaces delete reports of `agy` and of
-    Platform's scope row count the new rows; `crates/htui/src/hierarchy.rs` tests near `:1168`/`:1271` if they read
-    the demo); MCP `requirement_query`/`requirement_read` tests over the demo (`crates/htui-mcp/tests/it/`) if they
-    count requirements
+    filter,filter_typing}` gain `agy`'s `DRV` rows; no delete report moves, D15); `crates/htui-mcp/tests/it/
+    tools_read.rs:975` (the Platform reach's requirement keys gain `R-DRV-*` and `@platform:W-PLT-*`)
 - **Types and signatures**:
   ```rust
   // htui_core::model::requirement
@@ -284,26 +321,37 @@ T3/T4/T5 share `requirements.rs`/`app/*`; serial order makes that safe.
     `of_set_reads_a_row_without_citations_as_open`.
   - `fixtures.rs`: `child_counters_sit_at_every_parent_s_highest_child`; `the_nested_rows_obey_mint_s_reach_rules`
     (a child shares its parent's project and area; `R-DRV-1` is top-level in a member project of the workspace whose
-    scope row holds `W-PLT-1`); `requirement_counters_sit_above_every_minted_number` still passes (nested rows have
-    no `number`).
+    scope row holds `W-PLT-1`); `requirement_counters_sit_above_every_minted_number` (`:2530`) **fails as written**
+    (it `expect`s `number` on every row, "every fixture requirement is top-level"): it checks top-level rows only,
+    and the new child-counter test covers nested ones.
   - Read case `project_coverage_agrees_with_the_walk_over_the_fixture` (`READ_CASES` last): for every project the
     store answers (htui, agy, vulkan-tutorials, both scope rows), the batch grouped by requirement equals
     `requirement_coverage(id)` for each of `requirements(project, default)`; `CoverageState::of_set` over all of
     their rows and the batch equals `requirement_coverage_state(store, id)` for every row; on a store that holds the
     Platform scope row, D15's five expected states. Runs on MemStore, PgStore and the mirror through the existing
-    `run_all_reads` bindings.
+    `run_all_reads` bindings. The mirror's binding (`htui-store/tests/it/cache.rs:3087`
+    `the_mirror_passes_the_read_cases`) refreshes `all_projects()` = htui, agy, vulkan-tutorials (`:34`), so there
+    the scope rows read empty and the five-state check is skipped; the case decides "holds the Platform scope row"
+    by `requirements(PROJECT_SCOPE_PLATFORM)` being non-empty, never by store type.
   - `pg/demo.rs`'s round trip: `load_demo_round_trips_a_count_per_table` counts `requirement_child_counter` (2).
-- **`.sqlx`**: the scratch-DB recipe of MOD-116 M1 T1 (`docs/hr-sandbox.md:227-236`): `DATABASE_URL=
-  postgres://postgres@localhost:5439/htui_sqlx`, `cargo sqlx migrate run --source migrations`, `cargo sqlx prepare
-  -- --all-targets --all-features` from `crates/htui-store`; commit only the two new `query-*.json`. Run `EXPLAIN` of
-  the batch query on the scratch DB and put its shape in the commit message.
+- **`.sqlx`**: `.cargo/config.toml` sets `SQLX_OFFLINE=true`, so the new `query!`s do not compile until their
+  entries exist: write the SQL, then prepare, then `cargo check`. The scratch-DB recipe (`docs/hr-sandbox.md:225-236`;
+  `htui_sqlx` does not exist yet in this sandbox): `psql -h localhost -p 5439 -U postgres -c "CREATE DATABASE
+  htui_sqlx;"`, then from `crates/htui-store` with `DATABASE_URL=postgres://postgres@localhost:5439/htui_sqlx`:
+  `cargo sqlx migrate run --source migrations`, `cargo sqlx prepare -- --all-targets --all-features`; commit only the
+  two new `query-*.json` (the loader's plain `INSERT INTO requirement_child_counter (parent_id, last_value) VALUES
+  ($1, $2)` is not byte-identical to the mint's upsert at `pg/write.rs:13574`, so it needs its own). Run `EXPLAIN` of
+  the batch query on the scratch DB and put its shape in the commit message (fact-check probe on PG 18, empty DB:
+  `uq_requirement_key` index scan on `project_id`, `idx_item_requirement_req`, `uq_item_id_project`, the run
+  LATERAL on `idx_run_item`, one top `Sort`).
 - **Check**:
   ```bash
-  cargo test -p htui-core --all-features --lib -- model::requirement:: fixtures::
+  cargo test -p htui-core --all-features --lib          # whole lib: model::requirement::, fixtures::, reads::requirement::
   env -u HTUI_TEST_QDRANT_URL cargo nextest run -p htui-core --all-features -E 'binary(it)'
   cargo nextest run -p htui-store --all-features -E 'binary(it)'
   env -u HTUI_TEST_QDRANT_URL cargo nextest run -p htui-agent --all-features -E 'binary(it) and test(/^recorder::/)'
   env -u HTUI_TEST_QDRANT_URL cargo nextest run -p htui-mcp --all-features -E 'binary(it)'
+  env -u HTUI_TEST_QDRANT_URL cargo nextest run -p htui-orch -p htui-worker --all-features   # demo readers (orch's capture reads item_requirements)
   cargo test -p htui --all-features --lib
   env -u HTUI_TEST_QDRANT_URL cargo nextest run -p htui --all-features -E 'binary(it)'
   cargo insta test -p htui --all-features; cargo insta pending-snapshots   # D16: agy/Platform requirement rows only
@@ -317,8 +365,10 @@ T3/T4/T5 share `requirements.rs`/`app/*`; serial order makes that safe.
 
 - **Files**: `crates/htui/src/requirements.rs` (snapshot fields, `snapshot`, `MintRequirement` arm, unit tests);
   `crates/htui/src/store_worker.rs` (`MintRequirement` gains `refines`, `:1374`); `crates/htui/src/ui/tabs/
-  requirements/mod.rs` (its `MintRequirement` literal: `refines: None`); every other `MintRequirement { .. }`
-  literal (tests in `tests/it/requirements.rs`, `requirements_pg.rs`, `store_worker.rs`: compile-driven);
+  requirements/mod.rs` (its `MintRequirement` literal `:696`: `refines: None`); every other `MintRequirement`
+  construction or full destructuring (fact-checked: `requirements.rs:541` (the arm), `:1013` and `:1882` (unit
+  tests), `tests/it/requirements_pg.rs:116`, `:221`; none in `tests/it/requirements.rs` or `store_worker.rs`'s
+  tests, whose matches are `{ .. }`);
   `crates/htui/src/ui/shell/history.rs` (`History::jump`, tests); `crates/htui/src/app/state.rs` (`jumped` flag,
   `recorded`); `crates/htui/src/app/update.rs` (`reveal` sets it; tests).
 - **Types and signatures**:
@@ -347,6 +397,11 @@ T3/T4/T5 share `requirements.rs`/`app/*`; serial order makes that safe.
   /// MOD-118 M1 D9: set by `reveal`, taken by `recorded`, which then records with `History::jump`.
   pub(super) jumped: bool,
   ```
+  `recorded` (`app/state.rs:747`): the outer call clears `jumped` before `step`, keeps the `history_move` early
+  return first, then `if take(jumped) { history.jump(before, &after) } else { history.record(before, &after) }`;
+  nested calls (`recording` set) only run `step`, as today. `RequirementsSnapshot` is built only in `snapshot`
+  (`requirements.rs:356`), so the new fields break no other literal; `CoverageRow`/`CoverageState` derive
+  `PartialEq`, as its `#[derive(PartialEq)]` needs.
   `snapshot`: `scope_project(scope.workspace_id)` (nil workspace → none, as `scope_row_ref`); the scope row's entry as
   each member's; `coverage` from `project_requirement_coverage` per entry, grouped; `states =
   CoverageState::of_set(all held rows ∪ outside, &coverage)`; `outside` = one `requirement(id)` per distinct
@@ -380,22 +435,39 @@ T3/T4/T5 share `requirements.rs`/`app/*`; serial order makes that safe.
   - CREATE `crates/htui/src/ui/tabs/workspaces/requirements/mod.rs` (`RequirementsView`), `.../requirements/tree.rs`
     (from `ui/tabs/requirements/tree.rs`, extended per D8)
   - MOVE (`git mv`) `crates/htui/src/ui/tabs/requirements/forms.rs` and `detail.rs` to
-    `crates/htui/src/ui/tabs/workspaces/requirements/`; `detail.rs` drops its coverage section (D7);
-    `crates/htui/src/ui/tabs/requirements/mod.rs` imports them from there (`pub(crate) mod forms; pub(crate) mod
-    detail;` in the new module) until T5
-  - `crates/htui/src/ui/tabs/workspaces/mod.rs` (`mod requirements;`, routing, `key_stack`, `absorbs_failure`
+    `crates/htui/src/ui/tabs/workspaces/requirements/`; `detail.rs` gains a `coverage: bool` argument (the old tab
+    passes `true`, the sub-tab `false`, D7) so the old tab and its snapshots do not move before T5 deletes the
+    section and the argument; `crates/htui/src/ui/tabs/requirements/mod.rs` imports them from there (`pub(crate) mod
+    forms; pub(crate) mod detail;` in the new module) until T5
+  - `crates/htui/src/ui/tabs/workspaces/mod.rs` (`pub(crate) mod requirements;` — a private `mod` would hide
+    `forms`/`detail` from the old tab — routing, `key_stack`, `absorbs_failure`
     `"requirements"`/`"requirement_detail"`/the four writes, `location`/`restore` per D10, `reveal` per D13, reads on
     switch/activation/entry change)
-  - `crates/htui/src/keys/catalogue.rs` (`Act::RequirementsOpen` appended to `Act`, the tests' `ALL`, `position`
-    (one more than the highest), its row after `RequirementsFilter`'s (`:2087`) with the `since` of the other
-    appended rows), `crates/htui/src/keys/views.rs` (`WORKSPACES_REQUIREMENTS`, its stack-list entry, resolve tests),
-    `crates/htui/src/keys/stack.rs` (`DECLARED` appended, `DECLARED.len()` 119 → 120 `:519`), `docs/htui-keys.md`
-    (regenerated: `cargo run -q -p htui -- --default-keys --print-keys`)
-  - `crates/htui/src/app/mod.rs` (`reveal_tabs`: `Requirement` → `WorkspacesTab::ID`, `:157`), `crates/htui/src/app/
-    action.rs` (`RevealKind::Requirement` doc)
+  - `crates/htui/src/keys/catalogue.rs`: `Act::RequirementsOpen` appended to `Act`, the tests' `ALL` (`:2997`) and
+    `position` (`:3268`; `=> 267`, one more than `MemoryFacts => 266`); its row after `RequirementsFilter`'s
+    (`:2087`) with **no** `.since(..)` (version 1: `every_m2_row_is_since_2` `:3650` allows `since: 2` only inside
+    M2's block); `CATALOGUE.len()` 267 → 268 (`:3586`); `STATE_GUARDED` gains `(Act::RequirementsOpen,
+    Act::ListFold)` (D11)
+  - `crates/htui/src/keys/views.rs`: `WORKSPACES_REQUIREMENTS` (D11, `common ∩ {new, back}`), its stack-list
+    entry (`VIEW_STACKS` `:1638`), resolve tests; the test module's `VIEWS` sources (`:1552-1553`: the `include_str!` of
+    `ui/tabs/requirements/forms.rs` stops compiling after the move: point it at
+    `ui/tabs/workspaces/requirements/forms.rs` and add `ui/tabs/workspaces/requirements/mod.rs`), `HOSTED`
+    (`:2473-2476`: `(workspaces/requirements/forms.rs, workspaces/requirements/mod.rs)`), `DELEGATES` (`:1759`:
+    `("WORKSPACES_REQUIREMENTS", &["ui/tabs/workspaces/mod.rs"])`, since `every_act_is_offered_by_a_stack_and_
+    handled_by_a_view` wants `Act::WorkspacesOpen` etc. named in a file naming the stack or a delegate), and
+    `every_view_layer_comes_first_and_every_modal_stack_ends_modal`'s `views.len()` 112 → 113
+  - `crates/htui/src/keys/stack.rs` (`DECLARED` appended, `DECLARED.len()` 119 → 120 `:519`), `docs/htui-keys.md`
+    (its toml block regenerated from `cargo run -q -p htui -- --default-keys --print-keys`;
+    `keys_file::reference_page` pins it)
+  - `crates/htui/src/app/mod.rs` (`reveal_tabs`: `Requirement` → `WorkspacesTab::ID`, `:156`; its doc item 6
+    `:54-55`), `crates/htui/src/app/action.rs` (`RevealKind::Requirement` doc `:243`)
   - `crates/htui/tests/it/workspaces_requirements.rs` (CREATE), `crates/htui/tests/it/main.rs` (`mod
-    workspaces_requirements;`), `crates/htui/tests/it/reveal.rs` (requirement reveals land on Workspaces),
-    `crates/htui/tests/it/snapshots/it__workspaces_requirements__*.snap` (CREATE), `it__reveal__*` that move
+    workspaces_requirements;`), `crates/htui/tests/it/reveal.rs` (requirement reveals land on Workspaces:
+    `:176`, `:190`, `:212`, `:234`), `crates/htui/tests/it/concepts_search.rs`
+    (`enter_on_a_requirement_hit_opens_it_in_the_requirements_tab` `:300-312` asserts `RequirementsTab::ID`),
+    `crates/htui/tests/it/snapshots/it__workspaces_requirements__*.snap` (CREATE), `it__reveal__*` that move,
+    `it__workspaces_tab__sub_tab_requirements_100` (T1's, now the Platform tree)
+  - `crates/htui/src/ui/tabs/settings/memory.rs:65` (a doc comment naming `ui/tabs/requirements/detail.rs`)
 - **Types and signatures**:
   ```rust
   // ui/tabs/workspaces/requirements/tree.rs (pure; no Ctx)
@@ -431,8 +503,8 @@ T3/T4/T5 share `requirements.rs`/`app/*`; serial order makes that safe.
   list/detail split for D7's vertical split. `n` per D12 (`refines` from the row). Write keys answer as before
   (gate from `ProjectRequirements.maintainer` of the owner's entry, `writable`). `WorkspacesTab` holds
   `requirements: RequirementsView`; with `SubTab::Requirements` it routes `on_key` (after its own question/mode
-  handling), the detail render, `key_stack`, and reads the snapshot for the cursor's workspace when it changes,
-  on activation and on `Reload`.
+  handling), the detail render, `key_stack`, and reads the snapshot for the cursor's workspace when it changes and
+  on activation (no `Reload` on this stack, D11/OQ2).
 - **Tests first**:
   - `tree.rs` unit (snapshot from `requirements::snapshot` over `MemStore::demo()`, Platform):
     `the_workspace_view_nests_children_and_lists_its_splits` (area `PLT`; `W-PLT-1` `◐`, `split into`, `⇢ ◐ R-DRV-1
@@ -448,7 +520,9 @@ T3/T4/T5 share `requirements.rs`/`app/*`; serial order makes that safe.
     `n_on_a_requirement_row_opens_a_nested_form`, `enter_on_each_link_row_emits_its_reveal`,
     `enter_on_a_requirement_with_children_folds_it`.
   - `views.rs`: `resolve(WORKSPACES_REQUIREMENTS, "enter") == [RequirementsOpen, ListFold]`, `"e"` → `[Amend]`,
-    `"W"`, `"a"`, `"/"`, `"n"` → `[New]`, `"l"` → `[PaneNextSubtab]`, `"o"` → `[WorkspacesOpen]`, `"d"` → `[]`.
+    `"W"`, `"a"`, `"/"`, `"n"` → `[New]`, `"l"` → `[PaneNextSubtab]`, `"o"` → `[WorkspacesOpen]`, `"r"` →
+    `[WorkspacesResume]`, `"d"` → `[]`; `validate::tests::the_compiled_defaults_validate` stays green (it fails on
+    a missing `STATE_GUARDED` pair or a `Reload` in the stack).
   - `tests/it/workspaces_requirements.rs` (harness over `register_all`, as `tests/it/reveal.rs` builds it; `1`,
     `l`, focus the detail): `the_workspace_s_requirements_show_nesting_splits_and_coverage` (snapshot
     `platform_workspace_120`); `a_project_s_requirements_show_where_they_come_from` (snapshot `agy_project_120`,
@@ -465,7 +539,7 @@ T3/T4/T5 share `requirements.rs`/`app/*`; serial order makes that safe.
   ```bash
   cargo test -p htui --all-features --lib -- ui::tabs::workspaces:: ui::tabs::requirements:: keys::
   env -u HTUI_TEST_QDRANT_URL cargo nextest run -p htui --all-features -E 'binary(it) and (test(/^workspaces_/) or test(/^reveal::/) or test(/^requirements/) or test(/^keys/) or test(/^no_hardcoded_keys::/) or test(/^concepts_search::/))'
-  cargo insta test -p htui --all-features; cargo insta pending-snapshots   # new it__workspaces_requirements__*, moved reveal ones only
+  cargo insta test -p htui --all-features; cargo insta pending-snapshots   # new it__workspaces_requirements__*, moved reveal ones, sub_tab_requirements_100 only
   cargo clippy -p htui --all-targets --all-features -- -D warnings
   cargo clippy -p htui -- -D warnings
   cargo fmt -p htui --check
@@ -478,10 +552,20 @@ T3/T4/T5 share `requirements.rs`/`app/*`; serial order makes that safe.
     mod.rs` (its `pub mod`/`pub use`); `crates/htui/src/app/mod.rs` (`register_all` `:77`, its doc list, digit
     comments: Logs is `6`)
   - `crates/htui/src/ui/about.rs` (`REQUIREMENTS` and the `"requirements"` arm `:119`, the about test's list)
-  - `crates/htui/src/keys/views.rs` (delete `REQUIREMENTS_BROWSE` `:1038` and its list entry and resolve lines
-    `:2155-2157`, `:2176`), `crates/htui/src/keys/stack.rs` (D11's slot move: `DECLARED` back to 119),
-    `crates/htui/src/keys/catalogue.rs` (comments naming the tab's file lines), `docs/htui-keys.md` if
-    `keys_file::reference_page` says so
+  - `crates/htui/src/keys/views.rs` (delete `REQUIREMENTS_BROWSE` `:1038` and its `VIEW_STACKS` entry and resolve
+    lines `:2155-2157`, `:2176`; the `VIEWS` source `ui/tabs/requirements/mod.rs` (`:1552`); `views.len()` 113 →
+    112), `crates/htui/src/keys/stack.rs` (D11's slot move: `DECLARED` back to 119),
+    `crates/htui/src/keys/catalogue.rs` (comments naming the tab's file lines; `CATALOGUE.len()` stays 268: the
+    `[requirements]` rows stay), `docs/htui-keys.md` if `keys_file::reference_page` says so
+  - `crates/htui/src/ui/tabs/workspaces/requirements/detail.rs` (T4's `coverage` argument and the coverage
+    section go, with their unit tests)
+  - other `RequirementsTab` users (fact-checked): `crates/htui/src/ui/header.rs` tests (`five_tabs` `:557-566`
+    registers it; `the_farthest_inactive_chips_are_dropped_first` `:818` and `a_too_wide_active_chip_is_clipped_
+    with_an_ellipsis` `:826-836` pin its id and the ` ³Requirements ` width: re-pick another tab and re-derive the
+    widths); `crates/htui/tests/it/shell.rs` `requirements_shell` (`:656-680`, `4` then `RequirementsTab::ID`) and
+    its two tests (`:702`, `:749`: a rebound `[field]` key on the requirement form: re-home on the sub-tab's form,
+    `1`, Platform, `l`, `tab`, `n`); `crates/htui/tests/it/settings.rs:1005` (a bracketed-paste harness adds the
+    tab: use another); the imports in `tests/it/{reveal,concepts_search}.rs`
   - tests: `crates/htui/tests/it/requirements.rs` and `requirements_pg.rs` (DELETE, after porting each case that is
     not already in `workspaces_requirements.rs`: the gate and read-only words, mint/amend/withdraw landing, stale
     amend, the mint hedge, the area form; the Postgres ones into a new `workspaces_requirements_pg.rs`),
@@ -490,7 +574,9 @@ T3/T4/T5 share `requirements.rs`/`app/*`; serial order makes that safe.
     `tab_index`, confirmed per harness), the `integration.rs` strip asserts (`tabs.len()` 7 → 6)
   - snapshots: the 10 `it__requirements__requirements_*` deleted (their ported equivalents created as
     `it__workspaces_requirements__{amended,minted,new_area,read_only,withdrawn}`); about 41 full-strip files moved
-  - docs naming the tab: `README.md` tab table and digits, `docs/htui-editor.md` digit range (as MOD-116 M1 T4)
+  - docs naming the tab: `README.md` (`:185` "seven tabs … `1` to `7`", the tab table row `:192`, `:206` "`1` …
+    `7`", the `### Requirements` section `:397` moves under Workspaces), `docs/htui-editor.md:160` (`1` … `7`)
+    (as MOD-116 M1 T4)
 - **Behaviour**: nothing new; the tab, its stack and about text go; `RevealKind::Requirement`'s doc names the
   Workspaces sub-tab. The `requirements` theme accent stays (a theme file naming it keeps loading).
 - **Tests first**: `integration.rs` `the_tab_strip_has_no_requirements_tab_and_settings_is_four` (strip
@@ -540,6 +626,7 @@ to the `⇢` row; on `↳ FIX-1`, `Enter` opens it in the Backlog; `ctrl-f` for 
 | Moving 1600 lines of old unit tests loses one | Medium | T4 lists the kept subjects; T5 deletes only after a port list is checked against the old file's test names |
 | The batch query plans badly on a large `item_requirement` | Low | `EXPLAIN` in T2's commit; host check owed |
 | A user `keys.toml` with `[requirements]` breaks | Low | the context and rows stay (D11) |
+| The new stack trips the key validator or the views tests | High (found by the fact-check) | D11's `STATE_GUARDED` pair and no `Reload`; T4's `VIEWS`/`HOSTED`/`DELEGATES`/count edits; T4 runs `keys::` |
 
 ## Acceptance
 
@@ -566,49 +653,104 @@ to the `⇢` row; on `↳ FIX-1`, `Enter` opens it in the Backlog; `ctrl-f` for 
   (the old tab's key) and leaves `d` unbound, so editing or deleting the workspace itself needs the overview
   sub-tab. **Recommendation: as D11** (the key acts on what the pane shows; the old tab's muscle memory survives).
   The alternative keeps `e`/`d` workspace-wide and gives amend another key.
+- **OQ2 — `r` on the requirements sub-tab (raised by the fact-check).** The old tab's `common.reload` (`r`) and
+  `workspaces.resume` (`r`) cannot share a declared stack (the validator refuses two always-acting candidates).
+  **Recommendation: as D11 as amended** (`r` resumes on both sub-tabs, no manual reload: the sub-tab re-reads on
+  activation and entry change, and every write re-reads). The alternatives drop `workspaces.resume` from the sub-tab
+  (resume only from overview) or give reload a sub-tab-only key.
 
 ## Verified claims
 
-Not yet fact-checked: every verdict is `unverified`.
+Fact-checked 2026-11-19 against `eec66aa9` (hr/MOD-118). Verdicts: `verified`, `amended` (fact slightly off; the
+claim and every place relying on it fixed), `falsified` (the plan's approach rested on it; plan amended around it).
+Counts (65 rows): 48 verified, 13 amended, 4 falsified (all four amended around).
 
 | Claim | Verdict | Evidence |
 |---|---|---|
-| `SUB_TABS = &["overview"]` at `workspaces/mod.rs:252`; drawn `.sub_tabs(SUB_TABS, 0)` at `:1077`; no sub-tab state | unverified | |
-| `Entry` cursor strings `workspace:`/`overview:`/`project:<ws>:<id>` (`workspaces/mod.rs:288-336`); `location` reports `subtab` none today (`:2131-2137`) | unverified | |
-| `WorkspacesTab::on_key` loops `ctx.keys().actions(views::WORKSPACES_BROWSE, chord)` and `continue`s on acts it does not take (`:1759-1795`) | unverified | |
-| `Pane::sub_tabs(&'a [&'a str], usize)` at `kit/pane.rs:110` | unverified | |
-| `TabLoc { subtab: Option<&'static str>, subtab_title: Option<String>, cursor: Option<String> }` (`ui/shell/mod.rs:161`) | unverified | |
-| `History::record` pushes only on a coarse change (`history.rs:51-57`); `App::recorded` wraps a dispatch (`state.rs:748-763`); `App::reveal` records nothing itself (`update.rs:519-537`) | unverified | |
-| `pane.next_subtab` `["l", "]", "shift-right"]`, `pane.prev_subtab` `["h", "[", "shift-left"]` (`catalogue.rs:1261-1278`); Backlog cycles with them (`backlog/mod.rs:463`) | unverified | |
-| `WORKSPACES_BROWSE` (`views.rs:1395`) = Workspaces view layer, `Common` edit/delete, `LIST_ALL`, `PANE_SCROLL`, `LAYOUT`, `HISTORY`, `GLOBAL`; `PANE = Layer::all(Context::Pane)` | unverified | |
-| No act of `WORKSPACES_BROWSE` binds `h`, `l`, `[`, `]` or the shift arrows | unverified | |
-| `[requirements]` rows `a`, `e`, `W`, `/`, `m`, `l` (`catalogue.rs:2060-2109`); `REQUIREMENTS_BROWSE`/`_FORM`/`AREA_FORM`/`_WITHDRAW` at `views.rs:1038-1096` | unverified | |
-| `DECLARED` holds `("in Requirements", REQUIREMENTS_BROWSE)` at `stack.rs:298`; `DECLARED.len()` pinned 119 at `:519` | unverified | |
-| `Act::WorkspacesTarget => 256` is the highest `position` | unverified | |
-| `RevealTarget::Requirement { id, key }` (`action.rs:167-196`); `RevealKind::Requirement` routed to `RequirementsTab::ID` in `register_all` (`app/mod.rs:154-157`) | unverified | |
-| `register_all` registers Workspaces, Backlog, Skills, Requirements, Settings, Chat, Logs in that order (`app/mod.rs:72-103`) | unverified | |
-| `RequirementsSnapshot { projects, writable }`, `ProjectRequirements { project_id, spec, areas, requirements, maintainer }`, `is_for` compares project ids only (`requirements.rs:98-153`, struct at `:100`) | unverified | |
-| `snapshot` reads spec, areas, requirements per `scope.project_ids` (`requirements.rs:333-363`); `MintRequirement` sends `refines_id: None` (`:574`) | unverified | |
-| `deciding_item` looks the key up in the requirement's own project (`requirements.rs:795`); the store's `amend_requirement` does not require it to be the same project (`traits.rs:2761-2776`) | unverified | |
-| `Backend::scope_project(ws)` answers `Option<ProjectId>`; `scope_row_ref` uses it (`store_worker.rs:3750-3766`) | unverified | |
-| Scope rows may hold items (MOD-147: `serve_items` lists the scope row first) | unverified | |
-| `requirement_coverage` is implemented by MemStore, PgStore, CacheStore, Backend, Writer, UsageSpy, SpyStore, `Unlisted` (8 `ReadStore` impls); `worker.rs`'s are `WorkerStore`'s | unverified | |
-| Pg `requirement_coverage` uses `query!` with `ir.deleted_at IS NULL` (`pg/read.rs:1565-1636`); the mirror's is dynamic SQL (`cache/read.rs:1695`) | unverified | |
-| `requirement_refinements`' Pg ordering `area_code COLLATE "C", string_to_array(split_part(key,'-',3),'.')::int[], key, id` (`pg/read.rs:1641-1667`) | unverified | |
-| `requirement_coverage_state` walks active refinements iteratively (`traits.rs:5352-5388`); only conformance tests call it | unverified | |
-| `CoverageState::of_citations`/`of_splits` (`model/requirement.rs:247`, `:271`) | unverified | |
-| `READ_CASES` has 17 entries (`conformance.rs:2258`), pinned at `mem_store.rs:171`; `CASES` is 453 (`mem_store.rs:76`) and does not move | unverified | |
-| `READ_CASES` run on MemStore, PgStore and the mirror through existing bindings | unverified | |
-| Demo: Platform holds `htui`, `agy`; Graphics `vulkan-tutorials`; scope rows `PROJECT_SCOPE_PLATFORM`/`_GRAPHICS` (`workspace_projects` and `SCOPE_SPECS`, `fixtures.rs:732-785`) | unverified | |
-| Demo requirements: `htui` only, `R-ENT-1`, `R-ENT-2`, `R-STO-1`, areas `ENT`/`STO`, every `refines_id: None` (`fixtures.rs:2116-2207`); `demo_ids!` classes `REQUIREMENT_AREA` 0-1, `REQUIREMENT` 0-2 (`:367-376`) | unverified | |
-| `ids::AGY_FIX_1` is `agy` `FIX-1`, open (`fixtures.rs:271-272`, item spec `n: 10`) | unverified | |
-| `DemoData` has `requirement_key_counter` and no child counter (`fixtures.rs:441-442`); `MemStore::from_demo` sets `requirement_child_counter: HashMap::new()` (`mem.rs:702`) | unverified | |
-| The Pg demo loader inserts requirements in plain order and only key counters (`pg/demo.rs:604-638`) | unverified | |
-| `load_demo_round_trips_a_count_per_table` (`migrations.rs:5877-5935`) counts per table | unverified | |
-| `workspaces_create.rs:77` and `workspaces_manage.rs:535` clear `requirement_key_counter` on a hand-built fixture | unverified | |
-| The old tab: `ui/tabs/requirements/{mod.rs (3230), tree.rs, detail.rs, forms.rs}`; `location`/`restore`/`reveal` at `:1527-1599`; unit tests `:1602-3230` | unverified | |
-| 10 `it__requirements__requirements_*` snapshots; 51 snapshot files draw a strip naming Requirements | unverified | |
-| `tests/it/reveal.rs` reveals `R-STO-1` and pins the unknown-requirement sentence (`:67`, `:219`) | unverified | |
-| `about_for` has a `"requirements"` arm (`about.rs:119`); the theme keys an accent by `"requirements"` (`theme.rs:248`) | unverified | |
-| A stack may resolve one chord to several acts, tried in order by the view | unverified | |
-| Scratch-DB recipe at `docs/hr-sandbox.md:227-236` | unverified | |
+| `SUB_TABS = &["overview"]` at `workspaces/mod.rs:252`; drawn `.sub_tabs(SUB_TABS, 0)` at `:1077`; no sub-tab state | verified | both lines as cited; no `subtab` field in `WorkspacesTab` (`:457`) |
+| `Entry` cursor strings `workspace:`/`overview:`/`project:<ws>:<id>` (`workspaces/mod.rs:288-336`); `location` reports `subtab` none today (`:2131-2137`) | verified | `Entry::cursor`/`parse` `:314-334` (`split_once(':')`, so D10's `\|` must be split first); `location` `:2130-2136` sets only `cursor` |
+| `WorkspacesTab::on_key` loops `ctx.keys().actions(views::WORKSPACES_BROWSE, chord)` and `continue`s on acts it does not take (`:1759-1795`) | verified | `:1759-1796`, `_ => continue` |
+| `Pane::sub_tabs(&'a [&'a str], usize)` at `kit/pane.rs:110` | verified | `pub fn sub_tabs(mut self, titles: &'a [&'a str], active: usize)` |
+| `TabLoc { subtab: Option<&'static str>, subtab_title: Option<String>, cursor: Option<String> }` (`ui/shell/mod.rs:161`) | verified | `:161-169` |
+| `History::record` pushes only on a coarse change (`history.rs:51-57`); `App::recorded` wraps a dispatch (`state.rs:748-763`); `App::reveal` records nothing itself (`update.rs:519-537`) | verified | `coarse()` = (tab, subtab, pane) `:34-36`; `recorded` `state.rs:747-763`; `reveal` `update.rs:519-537`, called from `apply` inside `update`'s `recorded` (`:43`, `:67`) |
+| `pane.next_subtab` `["l", "]", "shift-right"]`, `pane.prev_subtab` `["h", "[", "shift-left"]` (`catalogue.rs:1261-1278`); Backlog cycles with them (`backlog/mod.rs:463`) | verified | rows `:1262-1278`, `.since(2)`; `backlog/mod.rs:463-464` |
+| `WORKSPACES_BROWSE` (`views.rs:1395`) = Workspaces view layer, `Common` edit/delete, `LIST_ALL`, `PANE_SCROLL`, `LAYOUT`, `HISTORY`, `GLOBAL`; `PANE = Layer::all(Context::Pane)` | verified | `:1395-1412`; `PANE` `:136`; `PANE_SCROLL` (4 scroll acts) `:92` |
+| No act of `WORKSPACES_BROWSE` binds `h`, `l`, `[`, `]` or the shift arrows | verified | catalogue defaults of List/Common/Workspaces/Layout/History/Global rows: none of those chords |
+| `[requirements]` rows `a`, `e`, `W`, `/`, `m`, `l` (`catalogue.rs:2060-2109`); `REQUIREMENTS_BROWSE`/`_FORM`/`AREA_FORM`/`_WITHDRAW` at `views.rs:1038-1096` | verified | rows `:2060-2108`; stacks `:1038`, `:1066`, `:1082`, `:1090` |
+| `DECLARED` holds `("in Requirements", REQUIREMENTS_BROWSE)` at `stack.rs:298`; `DECLARED.len()` pinned 119 at `:519` | verified | both lines as cited |
+| `Act::WorkspacesTarget => 256` is the highest `position` | amended | highest is `MemoryFacts => 266` (`catalogue.rs:3538`); T4 now says `RequirementsOpen => 267` |
+| `RevealTarget::Requirement { id, key }` (`action.rs:167-196`); `RevealKind::Requirement` routed to `RequirementsTab::ID` in `register_all` (`app/mod.rs:154-157`) | verified | enum `:167-205`; `reveal_tabs` `:154-157` |
+| `register_all` registers Workspaces, Backlog, Skills, Requirements, Settings, Chat, Logs in that order (`app/mod.rs:72-103`) | verified | `:73-101`; Requirements `:77` |
+| `RequirementsSnapshot { projects, writable }`, `ProjectRequirements { project_id, spec, areas, requirements, maintainer }`, `is_for` compares project ids only (`requirements.rs:98-153`, struct at `:100`) | verified | `:100-124`; `is_for` `:130-135` |
+| `snapshot` reads spec, areas, requirements per `scope.project_ids` (`requirements.rs:333-363`); `MintRequirement` sends `refines_id: None` (`:574`) | verified | `snapshot` `:333-360`; `:574` |
+| `deciding_item` looks the key up in the requirement's own project (`requirements.rs:795`); the store's `amend_requirement` does not require it to be the same project (`traits.rs:2761-2776`) | verified | `deciding_item` `:795-826` builds `Scope { project_ids: vec![project] }`; trait doc `:2761-2776` lists no such refusal |
+| `Backend::scope_project(ws)` answers `Option<ProjectId>`; `scope_row_ref` uses it (`store_worker.rs:3750-3766`) | verified | trait `traits.rs:426`; `Backend` `backend.rs:1467`; `scope_row_ref` `:3750-3766` (nil workspace → `None`) |
+| Scope rows may hold items (MOD-147: `serve_items` lists the scope row first) | verified | `serve_items` `store_worker.rs:3721-3745` reads `scope.with_scope_row(row)` |
+| `requirement_coverage` is implemented by MemStore, PgStore, CacheStore, Backend, Writer, UsageSpy, SpyStore, `Unlisted` (8 `ReadStore` impls); `worker.rs`'s are `WorkerStore`'s | verified | `git grep 'impl.*ReadStore for'`: exactly those 8; `htui-core/src/store/worker.rs:270,1185` and `htui-store/src/worker.rs:216,1019` forward through `ReadStore::` (WorkerStore) |
+| Pg `requirement_coverage` uses `query!` with `ir.deleted_at IS NULL` (`pg/read.rs:1565-1636`); the mirror's is dynamic SQL (`cache/read.rs:1695`) | verified | Pg `:1565-1636`; mirror `sqlx::query(AssertSqlSafe(format!(..)))` `:1695-1727`, SQLite `?` bind, no `.sqlx` |
+| `requirement_refinements`' Pg ordering `area_code COLLATE "C", string_to_array(split_part(key,'-',3),'.')::int[], key, id` (`pg/read.rs:1641-1667`) | verified | `:1641-1673` (ORDER BY `:1663-1666`); `requirements` uses the same first three keys `:1212-1214` |
+| `requirement_coverage_state` walks active refinements iteratively (`traits.rs:5352-5388`); only conformance tests call it | verified | `:5352-5386`; callers only in `store/conformance.rs` (12 hits); re-exported `store/mod.rs:71` |
+| `CoverageState::of_citations`/`of_splits` (`model/requirement.rs:247`, `:271`) | verified | both as cited; `CoverageState` derives `Copy, PartialEq, Eq` `:224` |
+| `READ_CASES` has 17 entries (`conformance.rs:2258`), pinned at `mem_store.rs:171`; `CASES` is 453 (`mem_store.rs:76`) and does not move | verified | 17 names `:2258-2276`; pins `mem_store.rs:171-172`, `:76-77`; also the doc "These seventeen" `:2250` (T2 now edits it) |
+| `READ_CASES` run on MemStore, PgStore and the mirror through existing bindings | amended | true (`mem_store.rs`, `pg_conformance.rs:213`, `cache.rs` `the_mirror_passes_the_read_cases`), but the mirror refreshes only htui/agy/vulkan (`cache.rs:34-36`): no scope-row rows there; T2's case gates the five-state check on data, not store type |
+| Demo: Platform holds `htui`, `agy`; Graphics `vulkan-tutorials`; scope rows `PROJECT_SCOPE_PLATFORM`/`_GRAPHICS` (`workspace_projects` and `SCOPE_SPECS`, `fixtures.rs:732-785`) | verified | `workspace_projects` `:733-751`; `SCOPE_SPECS` `:772-785`; ids `:207`, `:209` |
+| Demo requirements: `htui` only, `R-ENT-1`, `R-ENT-2`, `R-STO-1`, areas `ENT`/`STO`, every `refines_id: None` (`fixtures.rs:2116-2207`); `demo_ids!` classes `REQUIREMENT_AREA` 0-1, `REQUIREMENT` 0-2 (`:367-376`) | verified | rows `:2120-2246` (`project_id: ids::PROJECT_HTUI` fixed in the closures, so T2 restructures them per project); ids `:367-377` |
+| `ids::AGY_FIX_1` is `agy` `FIX-1`, open (`fixtures.rs:271-272`, item spec `n: 10`) | amended | `:275-276`, `(class::ITEM, 10)`; open per `:2632` |
+| `DemoData` has `requirement_key_counter` and no child counter (`fixtures.rs:441-442`); `MemStore::from_demo` sets `requirement_child_counter: HashMap::new()` (`mem.rs:702`) | verified | both as cited |
+| The Pg demo loader inserts requirements in plain order and only key counters (`pg/demo.rs:604-638`) | verified | key counters `:602-614`, requirements `:616-641` (already writes `refines_id`, `child_number`) |
+| `load_demo_round_trips_a_count_per_table` (`migrations.rs:5877-5935`) counts per table | amended | fn at `:5845` (`:5877` is its `requirement_key_counter` entry); `expected: [(&str, usize); 27]` → 28; T2 re-anchored |
+| `workspaces_create.rs:77` and `workspaces_manage.rs:535` clear `requirement_key_counter` on a hand-built fixture | verified | `no_workspace` `:61-80`, `only_workspace` `:519-538` |
+| The old tab: `ui/tabs/requirements/{mod.rs (3230), tree.rs, detail.rs, forms.rs}`; `location`/`restore`/`reveal` at `:1527-1599`; unit tests `:1602-3230` | verified | 3230/776/514/757 lines; `:1527`, `:1550`, `:1575`; `mod tests` `:1602` |
+| 10 `it__requirements__requirements_*` snapshots; 51 snapshot files draw a strip naming Requirements | verified | `ls`: 10; 51 files name `Requirements`, 41 outside `it__requirements__` |
+| `tests/it/reveal.rs` reveals `R-STO-1` and pins the unknown-requirement sentence (`:67`, `:219`) | verified | `r_sto_1` `:66-71`; `revealing_an_unknown_requirement_says_so_on_the_tab` `:212` |
+| `about_for` has a `"requirements"` arm (`about.rs:119`); the theme keys an accent by `"requirements"` (`theme.rs:248`) | verified | both as cited; about test `TABS: [&str; 7]` `:171-179` |
+| A stack may resolve one chord to several acts, tried in order by the view | amended | `Keys::actions` `stack.rs:432` returns all, narrowest first; **but** in a `DECLARED` stack `validate::check` (`validate.rs:385-470`) refuses two default candidates unless `STATE_GUARDED`/`SHADOWING` lists the pair: D11 now adds `(RequirementsOpen, ListFold)` |
+| Scratch-DB recipe at `docs/hr-sandbox.md:227-236` | amended | `:225-236`; `htui_sqlx` does not exist in this sandbox (`pg_database` lists only `postgres`/templates): T2 now creates it |
+| **Unlisted, found by the fact-check** | | |
+| D11's stack validates as written | falsified | `common.reload` `r` (`catalogue.rs:1339`) and `workspaces.resume` `r` (`:1897-1901`) are two candidates for `r`, not allowed by any list; D11 amended (no `Reload`, OQ2) |
+| `requirement_counters_sit_above_every_minted_number` still passes with nested rows | falsified | `fixtures.rs:2530-2552` does `requirement.number.expect("every fixture requirement is top-level")`; T2 amended to check top-level rows only |
+| T1's existing `it__workspaces_*` snapshots change only in the hint row and back chip | falsified | the chip strip is on the detail pane's top border (`it__workspaces_tab__overview_100.snap` line 2 `── overview ╮`), so every frame of that pane moves; T1 amended |
+| T1's `sub_tab_requirements_100` does not move in T4 | falsified | T1's harness settles after `l`; in T4 the read answers and the tree replaces the reading state; T4 now lists it |
+| T4 can `git mv` `forms.rs` with only the module tree changing | amended | `keys/views.rs` test module `include_str!`s `ui/tabs/requirements/{mod,forms}.rs` (`:1552-1553`) and `HOSTED` names them (`:2473-2476`); T4 lists both edits |
+| `mod requirements;` in `workspaces/mod.rs` lets the old tab import `forms`/`detail` | amended | a private module is invisible to `ui::tabs::requirements`; T4 says `pub(crate) mod requirements;` |
+| `detail.rs` can drop its coverage section in T4 | amended | the old tab still renders `detail.rs` until T5 (its snapshots and unit tests would move in T4); T4 adds a `coverage: bool` argument, T5 removes it |
+| `every_act_is_offered_by_a_stack_and_handled_by_a_view` passes for the new stack | amended | `views.rs` test: each act of a `VIEW_STACKS` stack must be named in a file naming the stack or a `DELEGATES` path (`:1759`); `Act::Workspaces*` live in `workspaces/mod.rs`, so T4 adds a `DELEGATES` entry |
+| Pins moved by a new act/stack: `CATALOGUE.len()` 267, declared view stacks 112, `DECLARED` 119 | verified | `catalogue.rs:3586`; `views.rs` `every_view_layer_comes_first…` `assert_eq!(views.len(), 112)`; `stack.rs:519`; T4/T5 list each |
+| A row appended after M2 has no `.since(..)` | verified | `every_m2_row_is_since_2` (`catalogue.rs:3650`): `since == 2` exactly for M2's block `NextPane..=RequirementsPriorityLater` |
+| `.sqlx` offline: a new `query!` needs a prepared entry before it compiles | verified | `.cargo/config.toml` `[env] SQLX_OFFLINE = "true"` |
+| The batch query is valid SQL on PG 18 | verified | probe: scratch DB `mod118_probe` (dropped), 52 migrations, `PREPARE`/`EXPLAIN EXECUTE` of D2's statement: plan via `uq_requirement_key`, `idx_item_requirement_req`, `uq_item_id_project`, `idx_run_item` |
+| The loader's child-counter insert needs its own `.sqlx` entry | verified | only the mint's upsert names the table (`pg/write.rs:13574`, `.sqlx/query-0e65…`, `query-c0f2…`); FK `parent_id → requirement ON DELETE CASCADE` (migration 0035 `:45-48`) |
+| Parents must precede children in the Pg loader | verified | `fk_requirement_refines REFERENCES requirement(id)` (0035), not deferrable |
+| D15's expected coverage states | verified | `of_citations` (`requirement.rs:247-266`): open `FIX-1` (`status != Closed`) → in progress; `of_splits` (`:271-291`): {in progress, open} → in progress |
+| `Requirement::top_level_key(scope_row, code, n)` / `child_key(parent_key, n)` exist | verified | `model/requirement.rs:157`, `:164` |
+| An `htui` mint refining `R-DRV-1` is refused with the reach sentence first | verified | `MemStore` mint: `!nested && !refinement_reaches` → `requirement_refines_outside_reach` before the area and withdrawn checks (`mem.rs:10990-11015`) |
+| `MintRequirement` literals live in `tests/it/requirements.rs` and `store_worker.rs` tests | amended | they are at `requirements.rs:541,1013,1882`, `ui/tabs/requirements/mod.rs:696`, `tests/it/requirements_pg.rs:116,221`; T3 re-listed |
+| The fixture moves conformance pins in `htui-core` | verified | `conformance.rs` `requirement_spec_and_areas_read_back` (`:29800`, "agy has no areas" `:29833`, `areas == data.requirement_areas` `:29827`), `requirements_filter_…` ("agy has none" `:29924`), `requirement_area_create_checks_the_code` (`:25554`); D15/T2 list them |
+| The fixture moves the Platform reach's requirement lists | verified | `htui-core/src/reads/requirement.rs:668` (keys, `total` 5) and `htui-mcp/tests/it/tools_read.rs:975`; T2's lib check widened to the whole `htui-core` lib |
+| Delete reports and `hierarchy.rs` tests move with the fixture | amended | pinned reports are `vulkan-tutorials`' (`it__hierarchy__delete_warn.snap`) and a `scratch` workspace's; `hierarchy.rs:1162`, `:1270` are synthetic `DeleteReach`es; T2/D15 no longer expect them to move |
+| `App::here`'s label is `title › subtab` | amended | `state.rs:718-742` appends ` · list`/` · activity` by focus; D6/T1 say so |
+| `Scope::from_workspace(&WorkspaceSummary)` and a `Requirements(Scope)` read answer the scope sent | verified | `model/scope.rs:21`; `requirements.rs:485` serves the request's scope |
+| `RequirementsSnapshot` is built in one place | verified | only `requirements.rs:356`; `CoverageRow` derives `PartialEq` (`requirement.rs:399`) |
+| `keys_file::reference_page` pins `docs/htui-keys.md`'s toml block | verified | `tests/it/keys_file.rs:817-840`; `--default-keys`/`--print-keys` exist (`cli.rs:595-606`) |
+| Other `RequirementsTab` users T5 must rewrite | verified | `ui/header.rs:527,562` (`five_tabs`), `:818`, `:833`; `tests/it/shell.rs:656-680`; `tests/it/settings.rs:1005`; `tests/it/concepts_search.rs:24,312` (T4: route); README `:185,:192,:206,:397`; `docs/htui-editor.md:160` |
+
+### Task independence and brief size
+
+Touched files per task (as amended): **T1** `workspaces/mod.rs`, `keys/views.rs`, `tests/it/workspaces_tab.rs`,
+Workspaces-pane snapshots. **T2** `htui-core` `model/requirement.rs`, `store/{traits,mem,conformance}.rs`,
+`fixtures.rs`, `reads/requirement.rs`, `tests/it/mem_store.rs`; `htui-store` `pg/{read,demo}.rs`, `cache/read.rs`,
+`backend.rs`, `writer.rs`, `vector_sync.rs`, `.sqlx/` (2), `tests/it/migrations.rs`; `htui-agent` `conformance.rs`,
+`tests/it/recorder.rs`; `htui-mcp` `tests/it/tools_read.rs`; `htui` `tests/it/workspaces_{create,manage}.rs`, four
+`it__requirements__*` snapshots. **T3** `htui` `requirements.rs`, `store_worker.rs`, `ui/tabs/requirements/mod.rs`,
+`tests/it/requirements_pg.rs`, `ui/shell/history.rs`, `app/{state,update}.rs`. **T4** the new
+`workspaces/requirements/{mod,tree,forms,detail}.rs`, `ui/tabs/requirements/mod.rs`, `workspaces/mod.rs`,
+`keys/{catalogue,views,stack}.rs`, `docs/htui-keys.md`, `app/{mod,action}.rs`, `settings/memory.rs`,
+`tests/it/{workspaces_requirements,main,reveal,concepts_search}.rs`, snapshots. **T5** the old tab (deleted),
+`ui/tabs/mod.rs`, `app/mod.rs`, `ui/about.rs`, `ui/header.rs`, `keys/{views,stack,catalogue}.rs`,
+`workspaces/requirements/detail.rs`, `tests/it/{requirements,requirements_pg,workspaces_requirements_pg,main,
+integration,shell,settings,reveal,concepts_search}.rs` and every digit-pressing test, `README.md`,
+`docs/htui-editor.md`, snapshots. Intersections are listed under "Tasks"; none is unannounced now.
+
+Brief size (task section + D1-D17's 142 lines): T1 ≈ 197, T2 ≈ 248, T3 ≈ 210, T4 ≈ 258, T5 ≈ 195 lines: each
+cuts under ~300 (T4 and T2 closest; a brief may drop D17 and the decisions its task does not touch). T4 is the
+largest task by far (moving ~1600 lines of tests), though its brief fits.
