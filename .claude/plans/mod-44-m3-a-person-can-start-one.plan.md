@@ -771,6 +771,7 @@ The `Act` catalogue moves from 267 to 271.
 
 | Claim | Verdict | Evidence |
 |---|---|---|
+| M2's names exist as M3 uses them (main thread, after M2's lane, 2026-11-19) | true | `place_of`/`binding_of` `engine/target.rs:1159`/`:1110`; `ToolScope` `tools.rs:33`; `open_tools` `engine.rs:11918`; `with_docker_cli` `runtime.rs:1845`; `ProductionTargets` `target/docker.rs:107`; `login_hints` `docker/probe.rs:446`; `login_command` `docker/container.rs:721`; `RUNNABLE_KINDS` `[Local, Docker]` on Linux `model/target.rs:54` |
 | A docker target and its box are two store calls; `attach_child_box` is idempotent and transactional on Postgres | true | `crates/htui-core/src/store/traits.rs:3613`, `:3654` |
 | `retire_target` is CAS on `updated_at` and refuses `target_in_use`; `delete_target` refuses one with runs | true | `traits.rs:3769`, `:3786` |
 | Box hostnames are not unique | true | `crates/htui-store/migrations/0005_box_identity.sql:15` |
