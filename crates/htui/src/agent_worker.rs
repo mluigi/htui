@@ -13233,12 +13233,19 @@ pub(crate) mod tests {
     // MOD-117 M1 T4: the component catalogue update (plan D12)
     // -----------------------------------------------------------------------------------------
 
-    /// A runtime whose catalogue tag reads go to `base` for every registry the bundled file
-    /// names, and whose published file is never fetched (the demo store sets no URL).
+    /// A runtime whose catalogue tag reads go to `base` for every registry API host the bundled
+    /// file's images name (read from the file, so a new registry there stays offline here), and
+    /// whose published file is never fetched (the demo store sets no URL).
     fn catalogue_runtime(base: &str) -> AgentRuntime {
-        let registry_hosts = ["registry-1.docker.io", "mcr.microsoft.com", "gcr.io"]
-            .into_iter()
-            .map(|host| (host.to_owned(), base.to_owned()))
+        let registry_hosts = htui_core::model::component_kind::bundled()
+            .kinds
+            .iter()
+            .flat_map(|(_, spec)| spec.containers.iter())
+            .map(|container| {
+                let image = htui_core::model::ImageRef::parse(&container.image)
+                    .expect("a bundled image parses");
+                (image.api_host, base.to_owned())
+            })
             .collect();
         AgentRuntime::new(DriverFactory::new()).with_installer(InstallConfig {
             registry_hosts,
