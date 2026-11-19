@@ -49,8 +49,13 @@ str_enum!(
     }
 );
 
-/// The kinds this build can run (MOD-130 M1, D1). MOD-44, MOD-131 and MOD-47 extend it.
-pub const RUNNABLE_KINDS: &[TargetKind] = &[TargetKind::Local];
+/// The kinds this build can run (MOD-130 M1, D1): `local`, and on Linux `docker` (MOD-44 P34,
+/// whose containers are Linux ones run through a Unix-socket relay). MOD-131 and MOD-47 extend it.
+pub const RUNNABLE_KINDS: &[TargetKind] = if cfg!(target_os = "linux") {
+    &[TargetKind::Local, TargetKind::Docker]
+} else {
+    &[TargetKind::Local]
+};
 
 /// The `app_setting` key of the Settings default target (MOD-130 M1, D3): its value is a target
 /// id; an absent row means the local target.
@@ -752,22 +757,30 @@ mod tests {
         }
     }
 
-    /// D1: in this build only `local` runs, so every other kind reads `planned` whatever its box.
+    /// D1, MOD-44 P34: in this build `local` runs, and `docker` on Linux; every other kind reads
+    /// `planned` whatever its box. A runnable `docker` reads by D4: `unprepared` with no bound
+    /// box, `ready` once bound to a box with docker.
     #[test]
-    fn every_kind_but_local_is_planned_in_this_build() {
-        assert_eq!(RUNNABLE_KINDS, &[TargetKind::Local]);
+    fn every_kind_but_local_and_linux_docker_is_planned_in_this_build() {
+        let docker_runs = cfg!(target_os = "linux");
+        if docker_runs {
+            assert_eq!(RUNNABLE_KINDS, &[TargetKind::Local, TargetKind::Docker]);
+        } else {
+            assert_eq!(RUNNABLE_KINDS, &[TargetKind::Local]);
+        }
         let host = a_box(&["docker"], &[]);
         for &kind in TargetKind::ALL {
             let mut row = target(kind);
             row.probed_at = Some(at());
-            let want = if kind == TargetKind::Local {
-                TargetStatus::Ready
-            } else {
-                TargetStatus::Planned
+            let runs = kind == TargetKind::Local || (kind == TargetKind::Docker && docker_runs);
+            let (unbound, bound) = match kind {
+                TargetKind::Local => (TargetStatus::Ready, TargetStatus::Ready),
+                _ if runs => (TargetStatus::Unprepared, TargetStatus::Ready),
+                _ => (TargetStatus::Planned, TargetStatus::Planned),
             };
-            assert_eq!(row.status(None, None), want, "{kind}");
-            assert_eq!(row.status(Some(&host), Some(&host)), want, "{kind}");
-            assert_eq!(kind.runnable(), kind == TargetKind::Local, "{kind}");
+            assert_eq!(row.status(None, None), unbound, "{kind}");
+            assert_eq!(row.status(Some(&host), Some(&host)), bound, "{kind}");
+            assert_eq!(kind.runnable(), runs, "{kind}");
         }
         assert_eq!(TargetKind::Local.owner(), None);
         assert_eq!(TargetKind::Docker.owner(), Some("MOD-44"));
@@ -1107,13 +1120,22 @@ mod tests {
             })
         );
 
-        // Not runnable names the item that brings the kind.
-        for (kind, owner) in [
-            (TargetKind::Docker, "MOD-44"),
-            (TargetKind::Ssh, "MOD-131"),
-            (TargetKind::SshDocker, "MOD-131"),
-            (TargetKind::Enrolled, "MOD-47"),
-        ] {
+        // Not runnable names the item that brings the kind; `docker` runs on Linux (MOD-44 P34).
+        let planned: &[(TargetKind, &str)] = if cfg!(target_os = "linux") {
+            &[
+                (TargetKind::Ssh, "MOD-131"),
+                (TargetKind::SshDocker, "MOD-131"),
+                (TargetKind::Enrolled, "MOD-47"),
+            ]
+        } else {
+            &[
+                (TargetKind::Docker, "MOD-44"),
+                (TargetKind::Ssh, "MOD-131"),
+                (TargetKind::SshDocker, "MOD-131"),
+                (TargetKind::Enrolled, "MOD-47"),
+            ]
+        };
+        for &(kind, owner) in planned {
             let row = target(kind);
             assert_eq!(
                 run_start_refusal(
