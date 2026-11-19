@@ -61,8 +61,13 @@ pub const HINT_BROWSE: HintSpec = &[
 /// The keys while the catalogue is unavailable: none (Personas' rule).
 pub const HINT_UNAVAILABLE: HintSpec = &[];
 
-/// The keys while an update runs: the list still moves.
-pub const HINT_UPDATING: HintSpec = &[Hint::Pair(Act::ListDown, Act::ListUp, "select")];
+/// The Browse keys while an update runs: all but `U`, which waits for its answer.
+pub const HINT_UPDATING: HintSpec = &[
+    Hint::Pair(Act::ListDown, Act::ListUp, "select"),
+    Hint::One(Act::New, "new"),
+    Hint::One(Act::Edit, "edit"),
+    Hint::One(Act::Delete, "delete"),
+];
 
 /// The forms' keys: `Tab/Shift+Tab field · Enter save · Esc cancel` with the compiled keys.
 pub const HINT_FORM: HintSpec = &[
@@ -106,9 +111,6 @@ pub const USER: &str = "user";
 
 /// While the update runs, on the notice row.
 pub const UPDATING: &str = "updating the catalogue\u{2026}";
-
-/// `n`, `e` or `d` while the update runs.
-pub const STILL_UPDATING: &str = "still updating the catalogue \u{2014} wait for its answer";
 
 /// `d` on the source row.
 pub const NO_KIND: &str = "no component kind is selected";
@@ -195,6 +197,9 @@ pub struct ComponentCatalogueSection {
     cursor: usize,
     /// What the section is doing.
     mode: Mode,
+    /// `U`'s update is in flight: a second waits for its answer; the rest of the section works
+    /// (an edit's compare-and-set covers the race).
+    updating: bool,
     /// The write in flight, by request name; one at a time.
     busy: Option<&'static str>,
     /// The last outcome, on the notice row.
@@ -227,8 +232,6 @@ enum Mode {
         /// Whether `y` was pressed.
         sent: bool,
     },
-    /// `U`: the update is in flight.
-    Updating,
 }
 
 /// One line on the notice row.
@@ -368,13 +371,13 @@ impl ComponentCatalogueSection {
     /// The stack of the current mode: the only place a mode maps to its keys.
     fn stack(&self) -> Stack<'static> {
         match &self.mode {
-            Mode::Browsing | Mode::Updating => views::COMPONENT_CATALOGUE_BROWSE,
+            Mode::Browsing => views::COMPONENT_CATALOGUE_BROWSE,
             Mode::Form(_) => views::COMPONENT_CATALOGUE_FORM,
             Mode::Deleting { .. } => views::COMPONENT_CATALOGUE_DELETE,
         }
     }
 
-    /// One key in Browse or while updating, through `COMPONENT_CATALOGUE_BROWSE`.
+    /// One key in Browse, through `COMPONENT_CATALOGUE_BROWSE`.
     fn on_browse_key(&mut self, key: KeyEvent, ctx: &Ctx<'_>) -> Handled {
         let chord = ctx.pressed(&key);
         for act in ctx.keys().actions(views::COMPONENT_CATALOGUE_BROWSE, chord) {
@@ -396,10 +399,10 @@ impl ComponentCatalogueSection {
 
     /// `U`: one update at a time; a second is ignored until the first answers.
     fn update(&mut self, ctx: &Ctx<'_>) {
-        if self.unavailable.is_some() || matches!(self.mode, Mode::Updating) {
+        if self.unavailable.is_some() || self.updating {
             return;
         }
-        self.mode = Mode::Updating;
+        self.updating = true;
         self.notice = Some(Notice::Info(UPDATING.to_owned()));
         ctx.request(StoreRequest::UpdateComponentCatalogue);
     }
@@ -407,10 +410,6 @@ impl ComponentCatalogueSection {
     /// `n`, `e` or `d` in Browse.
     fn open(&mut self, act: Act, keys: &Keys) {
         if self.unavailable.is_some() || !self.read {
-            return;
-        }
-        if matches!(self.mode, Mode::Updating) {
-            self.notice = Some(Notice::Error(STILL_UPDATING.to_owned()));
             return;
         }
         if let Some(busy) = self.busy {
@@ -718,10 +717,13 @@ impl ComponentCatalogueSection {
         lines
     }
 
-    /// The notice row's lines, wrapped.
+    /// The notice row's lines, wrapped: the last outcome, else [`UPDATING`] while the update runs.
     fn notice_lines(&self, width: u16, theme: &Theme) -> Vec<Line<'static>> {
-        let Some(said) = &self.notice else {
-            return Vec::new();
+        let updating = Notice::Info(UPDATING.to_owned());
+        let said = match &self.notice {
+            Some(said) => said,
+            None if self.updating => &updating,
+            None => return Vec::new(),
         };
         let tone = match said {
             Notice::Error(_) => Tone::Error,
@@ -737,8 +739,8 @@ impl ComponentCatalogueSection {
     fn hint_spec(&self) -> HintSpec {
         match &self.mode {
             Mode::Browsing if self.unavailable.is_some() || !self.read => HINT_UNAVAILABLE,
+            Mode::Browsing if self.updating => HINT_UPDATING,
             Mode::Browsing => HINT_BROWSE,
-            Mode::Updating => HINT_UPDATING,
             Mode::Form(_) => HINT_FORM,
             Mode::Deleting { .. } => HINT_DELETING,
         }
@@ -1123,6 +1125,12 @@ fn report_line(report: &CatalogueUpdateReport) -> String {
     if !outcome.shadowed.is_empty() {
         parts.push(format!("yours kept: {}", outcome.shadowed.join(", ")));
     }
+    if !outcome.unpublished.is_empty() {
+        parts.push(format!(
+            "no longer published: {}",
+            outcome.unpublished.join(", ")
+        ));
+    }
     if !outcome.newer_format.is_empty() {
         parts.push(format!(
             "from a newer htui: {}",
@@ -1277,13 +1285,13 @@ impl SettingsSection for ComponentCatalogueSection {
                 }
                 Handled::Consumed
             }
-            Mode::Browsing | Mode::Deleting { .. } | Mode::Updating => Handled::Pass,
+            Mode::Browsing | Mode::Deleting { .. } => Handled::Pass,
         }
     }
 
     fn on_key(&mut self, key: KeyEvent, ctx: &mut Ctx<'_>) -> Handled {
         match self.mode {
-            Mode::Browsing | Mode::Updating => self.on_browse_key(key, ctx),
+            Mode::Browsing => self.on_browse_key(key, ctx),
             Mode::Form(_) => self.on_form_key(key, ctx),
             Mode::Deleting { .. } => self.on_delete_key(key, ctx),
         }
@@ -1309,10 +1317,14 @@ impl SettingsSection for ComponentCatalogueSection {
                 ctx.request(StoreRequest::ComponentKinds);
             }
             StoreReply::ComponentCatalogueUpdated(report) => {
-                if matches!(self.mode, Mode::Updating) {
-                    self.mode = Mode::Browsing;
+                self.updating = false;
+                if self
+                    .notice
+                    .as_ref()
+                    .is_some_and(|said| said.text() == UPDATING)
+                {
+                    self.notice = None;
                 }
-                self.notice = None;
                 self.last_report = Some((**report).clone());
                 self.report_survives_read = true;
                 ctx.request(StoreRequest::ComponentKinds);
@@ -1325,9 +1337,7 @@ impl SettingsSection for ComponentCatalogueSection {
                 self.clamp();
             }
             StoreReply::Failed { request, message } if *request == UPDATE_NAME => {
-                if matches!(self.mode, Mode::Updating) {
-                    self.mode = Mode::Browsing;
-                }
+                self.updating = false;
                 self.notice = Some(Notice::Error(message.clone()));
                 ctx.request(StoreRequest::ComponentKinds);
             }
@@ -1622,6 +1632,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn n_e_and_d_work_while_an_update_runs() {
+        let (bench, mut section, kinds) = bench().await;
+        bench.key(&mut section, "U");
+        assert_eq!(requests(&bench).len(), 1);
+
+        bench.key(&mut section, "n");
+        assert!(section.captures_input(), "`n` opens the form");
+        bench.key(&mut section, "esc");
+        assert!(!section.captures_input());
+        assert!(
+            flat(&bench, &section).contains(UPDATING),
+            "the update still runs: {}",
+            flat(&bench, &section)
+        );
+        select(&bench, &mut section, &kinds, "postgres");
+        bench.key(&mut section, "d");
+        assert!(
+            flat(&bench, &section).contains(&component_kind_is_bundled("postgres")),
+            "`d` answers as it does in Browse: {}",
+            flat(&bench, &section)
+        );
+        bench.key(&mut section, "U");
+        assert!(requests(&bench).is_empty(), "`U` still waits");
+
+        // The answer lands under an open form and leaves it open.
+        bench.key(&mut section, "e");
+        assert!(section.captures_input(), "`e` opens the form");
+        bench.reply(
+            &mut section,
+            &StoreReply::ComponentCatalogueUpdated(Box::new(report())),
+        );
+        assert!(section.captures_input(), "the form stays open");
+        let sent = requests(&bench);
+        assert!(
+            matches!(sent.as_slice(), [StoreRequest::ComponentKinds]),
+            "{sent:?}"
+        );
+        bench.key(&mut section, "esc");
+        bench.key(&mut section, "U");
+        assert_eq!(requests(&bench).len(), 1, "the update answered: `U` sends");
+    }
+
+    #[tokio::test]
     async fn the_report_line_counts_and_names_failures() {
         assert_eq!(
             report_line(&report()),
@@ -1638,6 +1691,14 @@ mod tests {
             report_line(&bundled).ends_with("bundled file: no published URL set"),
             "{}",
             report_line(&bundled)
+        );
+        let mut gone = report();
+        gone.outcome.unpublished = vec!["old".to_owned(), "older".to_owned()];
+        gone.tag_failures.clear();
+        assert_eq!(
+            report_line(&gone),
+            "added 2 \u{b7} updated 3 \u{b7} 14 versions \u{b7} kept 1 edited \u{b7} no longer \
+             published: old, older"
         );
 
         // Under the source row until the read after the one the update asks for.
