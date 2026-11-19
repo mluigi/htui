@@ -28,7 +28,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use htui_agent::target_channel::{
     ExecOutput, ExecSpec, OUTPUT_TAIL, StdinFrom, StdoutTo, TargetChannel,
@@ -223,7 +223,7 @@ impl ChannelIsolator {
     /// `repo`'s lock in `locks`; the `std` lock is dropped before the caller awaits the `tokio`
     /// one.
     fn lock_of(locks: &Locks, repo: RepoId) -> Arc<tokio::sync::Mutex<()>> {
-        let mut locks = locks.lock().expect("no panic holds the isolator's locks");
+        let mut locks = locks.lock().unwrap_or_else(PoisonError::into_inner);
         Arc::clone(locks.entry(repo).or_default())
     }
 
@@ -241,7 +241,7 @@ impl ChannelIsolator {
             let guard = Self::lock_of(&self.guards, repo).lock_owned().await;
             self.held
                 .lock()
-                .expect("no panic holds the isolator's held guards")
+                .unwrap_or_else(PoisonError::into_inner)
                 .entry((run, step))
                 .or_default()
                 .push(guard);
@@ -250,10 +250,7 @@ impl ChannelIsolator {
 
     /// Drops what `keep` rejects, outside the `std` lock.
     fn release_where(&self, keep: impl Fn(&(RunId, StepId)) -> bool) {
-        let mut held = self
-            .held
-            .lock()
-            .expect("no panic holds the isolator's held guards");
+        let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
         let mut released = Vec::new();
         held.retain(|key, guards| {
             if keep(key) {
@@ -2242,5 +2239,49 @@ mod tests {
             env_name("./sub/.env.local", &dot, &excludes).as_deref(),
             Some("sub/.env.local")
         );
+    }
+
+    #[tokio::test]
+    async fn target_lock_and_held_recover_from_poison() {
+        use std::sync::Arc;
+
+        use htui_agent::target_channel::{
+            ChannelError, ChannelFuture, ExecOutput, ExecSpec, TargetChannel,
+        };
+
+        #[derive(Debug)]
+        struct UnusedChannel;
+        impl TargetChannel for UnusedChannel {
+            fn describe(&self) -> String {
+                "unused".to_owned()
+            }
+            fn exec<'a>(&'a self, _spec: &'a ExecSpec) -> ChannelFuture<'a, ExecOutput> {
+                Box::pin(std::future::ready(Err(ChannelError::Unreachable(
+                    "unused".to_owned(),
+                ))))
+            }
+        }
+
+        let isolator = Arc::new(super::ChannelIsolator::new(
+            Arc::new(UnusedChannel),
+            super::RunId::new(),
+            std::path::PathBuf::from("/htui"),
+            Vec::new(),
+        ));
+        let poison = Arc::clone(&isolator);
+        let _ = std::thread::spawn(move || {
+            let _g = poison.guards.lock().expect("unpoisoned");
+            let _h = poison.held.lock().expect("unpoisoned");
+            panic!("poison both mutexes");
+        })
+        .join();
+        assert!(isolator.guards.is_poisoned());
+        assert!(isolator.held.is_poisoned());
+
+        let run = super::RunId::new();
+        let step = super::StepId::new();
+        let repo = super::RepoId::new();
+        isolator.acquire(run, step, vec![repo]).await;
+        isolator.release_step(step);
     }
 }
