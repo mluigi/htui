@@ -10,7 +10,7 @@
 pure coverage derivation, the first nested demo fixture; the requirements snapshot widened; a shell change so a jump
 inside one place is a history entry; the Requirements tab moved into a Workspaces sub-tab and removed, so every tab
 digit after it moves down by one: about 41 snapshot files move and 10 go)
-**Status**: FACT-CHECKED 2026-11-19 (every claim has a verdict; see "Verified claims"; OQ2 open)
+**Status**: FACT-CHECKED 2026-11-19 (every claim has a verdict; see "Verified claims"; OQ1, OQ2 and the D13 outside-parent rule decided by the maintainer 2026-11-19)
 
 ## Summary
 
@@ -137,7 +137,11 @@ show all of it. The graph (`v`) is M2, the modal and splits-as-one-transaction M
   tab's miss sentence on the sub-tab (`tests/it/reveal.rs` `revealing_an_unknown_requirement_says_so_on_the_tab`).
   An open form keeps its text and says `CLOSE_THE_FIELD_FIRST`, as the old tab does. An `outside` parent (another
   workspace's `W-`, the `↑ … (another workspace)` row) is in no entry of any snapshot this rule reads unless that
-  workspace is the open one, so in M1 its `Enter` ends in the miss sentence (accepted; M2's graph may do better).
+  workspace is the open one. **Maintainer, 2026-11-19:** its `Enter` does not jump and does not open the other
+  workspace; it shows a one-line notice naming the key and the workspace that owns it, e.g.
+  `W-PLT-1 lives in workspace Platform · o opens it` (the owner is the parent's scope row's `owner_workspace_id`,
+  carried in the snapshot's `outside_owners`, T3). Test:
+  `enter_on_an_outside_parent_names_its_workspace` (T4).
 - **D14 — Removing the tab moves the digits.** Requirements is tab 4 today (`app/mod.rs:77`): after T5 Settings is
   `4`, Chat `5`, Logs `6`. `Act::tab_index` follows registration order; every test pressing `5`-`7` over
   `register_all` presses one less.
@@ -379,6 +383,8 @@ T1∩T2, T1∩T3, T2∩T3, T2∩T4: none (T2 touches `requirements.rs` only if a
   pub coverage: HashMap<RequirementId, Vec<CoverageRow>>,
   pub states: HashMap<RequirementId, CoverageState>,
   pub outside: Vec<Requirement>,
+  /// D13 (maintainer, 2026-11-19): the workspace owning each `outside` parent, named, for the T4 notice.
+  pub outside_owners: HashMap<RequirementId, (WorkspaceId, String)>,
   impl RequirementsSnapshot {
       pub fn is_for(&self, scope: &Scope) -> bool;              // + workspace_id
       pub fn requirement(&self, id: RequirementId) -> Option<&Requirement>;   // + workspace and outside
@@ -405,14 +411,17 @@ T1∩T2, T1∩T3, T2∩T3, T2∩T4: none (T2 touches `requirements.rs` only if a
   `snapshot`: `scope_project(scope.workspace_id)` (nil workspace → none, as `scope_row_ref`); the scope row's entry as
   each member's; `coverage` from `project_requirement_coverage` per entry, grouped; `states =
   CoverageState::of_set(all held rows ∪ outside, &coverage)`; `outside` = one `requirement(id)` per distinct
-  `refines_id` not held. The `MintRequirement` arm sends `refines_id: *refines`.
+  `refines_id` not held; `outside_owners[parent.id]` = `project(parent.project_id)`'s `owner_workspace_id` and that
+  `workspace(id)`'s name (`ReadStore::project` `traits.rs:207`, `workspace` `traits.rs:892`; two reads per outside
+  parent, normally none; a parent whose project has no owner workspace gets no entry). The `MintRequirement` arm sends `refines_id: *refines`.
 - **Tests first**:
   - `requirements.rs` unit (over `Backend::memory(MemStore::demo())`, Platform's scope):
     `the_snapshot_holds_the_workspace_requirements_beside_its_projects` (`workspace` holds `W-PLT-1`, `W-PLT-1.1`;
     `projects` still `[htui, agy]`); `the_snapshot_s_states_are_the_store_walk_s` (every held id: `states[id] ==
     requirement_coverage_state(&backend, id)`, `coverage[id] == requirement_coverage(id)`);
     `a_parent_of_another_workspace_is_held_outside` (a second workspace with its own scope row and `W-` requirement,
-    `agy` joined to it, an `agy` requirement minted refining that `W-`: Platform's snapshot holds it in `outside`);
+    `agy` joined to it, an `agy` requirement minted refining that `W-`: Platform's snapshot holds it in `outside`, and
+    `outside_owners` names the second workspace);
     `is_for_tells_two_empty_workspaces_apart`; `a_mint_with_refines_nests_under_it` (`refines: Some(REQ_DRV_1)` →
     `RequirementWrite::Minted { key: "R-DRV-1.3", .. }`); `a_mint_out_of_reach_is_the_store_s_refusal` (an `htui`
     mint refining `R-DRV-1` → `Failed` with `requirement_refines_outside_reach`'s sentence).
@@ -649,11 +658,11 @@ to the `⇢` row; on `↳ FIX-1`, `Enter` opens it in the Backlog; `ctrl-f` for 
 
 ## Open questions
 
-- **OQ1 — `e` and `d` on the requirements sub-tab.** D11 makes `e` amend the requirement under the cursor there
+- **OQ1 — `e` and `d` on the requirements sub-tab. Decided (maintainer, 2026-11-19): as D11.** D11 makes `e` amend the requirement under the cursor there
   (the old tab's key) and leaves `d` unbound, so editing or deleting the workspace itself needs the overview
   sub-tab. **Recommendation: as D11** (the key acts on what the pane shows; the old tab's muscle memory survives).
   The alternative keeps `e`/`d` workspace-wide and gives amend another key.
-- **OQ2 — `r` on the requirements sub-tab (raised by the fact-check).** The old tab's `common.reload` (`r`) and
+- **OQ2 — `r` on the requirements sub-tab (raised by the fact-check). Decided (maintainer, 2026-11-19): as D11 as amended, no manual reload.** The old tab's `common.reload` (`r`) and
   `workspaces.resume` (`r`) cannot share a declared stack (the validator refuses two always-acting candidates).
   **Recommendation: as D11 as amended** (`r` resumes on both sub-tabs, no manual reload: the sub-tab re-reads on
   activation and entry change, and every write re-reads). The alternatives drop `workspaces.resume` from the sub-tab
