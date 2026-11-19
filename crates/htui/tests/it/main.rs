@@ -21,6 +21,7 @@ mod child_probe_cmd;
 mod claude_plugin;
 mod concepts_search;
 mod connection;
+mod docker_probe;
 mod editor_pane;
 mod follow_pg;
 mod graph_editor;
