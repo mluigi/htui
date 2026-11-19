@@ -10,7 +10,7 @@ script (P16); the real-docker tests are `#[ignore]`d `docker_live` modules owed 
 
 ## Open questions
 
-- **Q-1 (maintainer) — agents installed from the ACP registry cannot be installed into a docker target.** The
+- **Q-1 (maintainer, answered 2026-11-19: accepted as recommended; the follow-up is filed at close-out) — agents installed from the ACP registry cannot be installed into a docker target.** The
   agent installer (`InstallSource::AcpRegistry`, the only source, `crates/htui-agent/src/install/plan.rs:75`) and
   MOD-179's `archive` tool route both download and unpack **on this box's disk** under an install root the
   container never sees, and the target's home volume is not a host path htui may write (D4: htui never reads it).
