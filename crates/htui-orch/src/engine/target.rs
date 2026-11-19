@@ -253,11 +253,15 @@ where
                         .unwrap_or_else(prepare_failed_unnoted);
                     self.end_run(run, RunStatus::Failed, Some(&failure), self.now())
                         .await?;
+                    // MOD-44 R1 (lane M1 T6): an ending here never reaches `cleanup_now`
+                    // either, so its place goes as a refusal's does.
+                    self.release_run_host(run).await;
                     return Ok(Some(self.resting(&self.run(run).await?).await?));
                 }
                 StepStatus::Cancelled => {
                     self.end_run(run, RunStatus::Cancelled, None, self.now())
                         .await?;
+                    self.release_run_host(run).await;
                     return Ok(Some(self.resting(&self.run(run).await?).await?));
                 }
                 StepStatus::AwaitingApproval | StepStatus::Superseded => {
@@ -1148,7 +1152,8 @@ where
     /// an engine with no target operations, is this box's with no read. A driven run reads its
     /// binding and `run_collect` rows, asks the targets for its place over the clones, opens it
     /// when there is one, and the answer is kept for the engine's life (until the run's place is
-    /// released). A driven run with no clone yet (before its prepare) is this box's, uncached.
+    /// released). A driven run with no clone yet, before its prepare is done, is this box's,
+    /// uncached; after it, a run with no repo is the target's over no clone (R1 O-H1).
     ///
     /// # Errors
     /// The store's own; a gone target, a refused place or a refused open is
@@ -1264,10 +1269,21 @@ where
 
     /// `run`'s clones as [`PlaceRepo`]s, from its `run_collect` rows with the repos' names;
     /// `None` before its prepare recorded any.
+    ///
+    /// MOD-44 R1 O-H1: a run whose scope holds no repo never records one, so with no row its
+    /// prepare stage row decides: once it is `done` the place is the target's, over no clone
+    /// (empty), and only before that is it `None`.
     async fn place_repos(&self, run: &Run) -> Result<Option<Vec<PlaceRepo>>, EngineError> {
         let collects = self.parts.store.run_collects(run.id).await?;
         if collects.is_empty() {
-            return Ok(None);
+            let prepared = self
+                .parts
+                .store
+                .run_steps(run.id)
+                .await?
+                .iter()
+                .any(|step| is_stage(step, PREPARE_KEY) && step.status == StepStatus::Done);
+            return Ok(prepared.then(Vec::new));
         }
         let repos = self.parts.store.repos(run.project_id).await?;
         Ok(Some(

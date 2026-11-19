@@ -1277,6 +1277,9 @@ pub const CASES: &[&str] = &[
     "a_placed_runs_excerpts_read_snapshots",
     "a_placed_runs_env_files_and_capture_pins_go_through_its_place",
     "a_copy_phase_on_a_placed_run_notes_it_once",
+    // MOD-44 R1 O-H1: a driven run whose scope holds no repo works on its place once its prepare
+    // is done, never on this box.
+    "a_driven_run_with_no_repos_works_on_its_place",
     // MOD-166 M1 T5: a capture's pin and stamps (blueprint D6, D7): paths pinned at the run's
     // newest commit, missing paths dropped and no pin when none survive, only the item's cited
     // keys stamped, and no pin without a commit.
@@ -22734,6 +22737,12 @@ async fn a_running_run_over_a_settled_prepare_row_ends_on_recovery<H: CaseHarnes
             prepared_repos(&other).is_empty(),
             "cancelled {cancelled}: nothing more was seeded"
         );
+        // MOD-44 R1 (lane M1 T6): the run that ends here releases its place, as a refusal does.
+        assert_eq!(
+            other.targets().released(),
+            [run],
+            "cancelled {cancelled}: the place is released"
+        );
     }
 }
 
@@ -23502,6 +23511,9 @@ fn placed_case<'a, H: CaseHarness>(
         "a_copy_phase_on_a_placed_run_notes_it_once" => {
             Box::pin(a_copy_phase_on_a_placed_run_notes_it_once(harness))
         }
+        "a_driven_run_with_no_repos_works_on_its_place" => {
+            Box::pin(a_driven_run_with_no_repos_works_on_its_place(harness))
+        }
         _ => return None,
     })
 }
@@ -23964,6 +23976,42 @@ async fn a_copy_phase_on_a_placed_run_notes_it_once<H: CaseHarness>(harness: &H)
     );
 }
 
+/// MOD-44 R1 O-H1: a driven run whose scope holds no repo has no `run_collect` row, and once its
+/// prepare is done it still works on its place: every step is prepared there, none here.
+async fn a_driven_run_with_no_repos_works_on_its_place<H: CaseHarness>(harness: &H) {
+    let parts = PlaceParts::new();
+    let orch = harness.fresh().placed(parts.place());
+    feat_3_gated(&orch, Gate::Never, |_| {}).await;
+    let run = orch
+        .enqueue_driven(ids::HTUI_FEAT_3)
+        .await
+        .expect("the driven target is runnable in tests");
+    assert!(
+        run_of(&orch, run).await.repo_scope.is_empty(),
+        "the demo project holds no repo"
+    );
+    let rest = claimed_rest(&orch, run).await;
+    assert!(
+        collects_of(&orch, run).await.is_empty(),
+        "no repo is seeded"
+    );
+    let steps = agent_steps(&orch, run).await;
+    assert!(!steps.is_empty(), "the run walked a step: {rest:?}");
+    let placed = parts.isolator.call_log();
+    for step in &steps {
+        assert!(
+            placed.contains(&IsolatorCall::Prepare(step.id)),
+            "step {} was prepared in the place: {placed:?}",
+            step.id
+        );
+    }
+    assert_eq!(
+        orch.isolator().call_log(),
+        [],
+        "none reached this box's isolator"
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::{CASES, CaseHarness, FakeOrchestrator, run_all};
@@ -23988,8 +24036,8 @@ mod tests {
         assert_eq!(sorted.len(), CASES.len(), "case names are the suite's API");
         assert_eq!(
             CASES.len(),
-            336,
-            "18 + 5 + 13 + 6 + 10 + 18 + 2 + 1 + 1 + 1 + 11 + 1 + 5 + 1 + 1 + 6 + 3 + 5 + 1 + 6 + 3 + 9 + 13 + 17 + 2 + 1 + 10 + 1 + 2 + 1 + 5 + 1 + 6 + 13 + 9 + 6 + 14 + 2 + 4 + 10 + 3 + 2 + 12 + 3 + 1 + 16 + 3 + 4 + 4 + 10 + 11: eighteen before milestone 4 (six ANA-2 §12 criteria, four §4.2 \
+            337,
+            "18 + 5 + 13 + 6 + 10 + 18 + 2 + 1 + 1 + 1 + 11 + 1 + 5 + 1 + 1 + 6 + 3 + 5 + 1 + 6 + 3 + 9 + 13 + 17 + 2 + 1 + 10 + 1 + 2 + 1 + 5 + 1 + 6 + 13 + 9 + 6 + 14 + 2 + 4 + 10 + 3 + 2 + 12 + 3 + 1 + 16 + 3 + 4 + 4 + 10 + 11 + 1: eighteen before milestone 4 (six ANA-2 §12 criteria, four §4.2 \
              contract lines, the `finish_run` seam, the three gate-table cells only an edited \
              gate reaches, plan D5's intermediate position, milestone 3's two verify outcomes \
              and `CancelRun`), milestone 4's five stage-1 cases (the `allowed_warning` \
@@ -24121,7 +24169,8 @@ mod tests {
              M2 T8's eleven placed-run cases (plan P28, P29, P31: tree calls in the place only, a \
              local run beside it here, verify there, the recorded launch relayed, no launch, an \
              open before each session, a refused place, the placed shell, snapshot excerpts, \
-             env files and pins there, a `copy` phase noted once) 336"
+             env files and pins there, a `copy` phase noted once) 336, and MOD-44 R1's driven \
+             run with no repo on its place (O-H1) 337"
         );
     }
 
