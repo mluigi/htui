@@ -906,6 +906,31 @@ items it follows are done.
   `refines_id`, `requirement_coverage_state`, not authoritative offline; seed fixtures cannot hold nested rows yet).
   ANA-36 §7.2 adds design input: `requirement_propose` (amends, withdraws) and `draft_update` as the
   modal chats' tools, validated in the write tool with typed refusals.
+  **Phase 1 landed (hr/MOD-118, 2026-11-19, `45071426..499a8368`):** routed PRD
+  (`.claude/prds/mod-118-requirements-in-workspaces.prd.md`, four milestones; gate: talk it through and `draft_update` go
+  to MOD-119, a basic rataflow graph here). M1 (`.claude/plans/mod-118-m1-requirements-subtab.plan.md`): Workspaces
+  sub-tabs (`h`/`l`/`[`/`]`); the requirements sub-tab per workspace (`W-`) and per project, a nested tree with
+  coverage glyphs (`ReadStore::project_requirement_coverage` on every store, `CoverageState::of_set`), `↳` covering
+  items (`! suspect` marked), "split into ⇢" and "↑ from" rows, Enter jumps as history steps (`History::jump`; a jump to
+  another workspace's parent moves the cursor, never opens); the Requirements tab removed (Settings is now tab 4); the
+  demo fixture holds nested and split rows (`W-PLT-1`, `R-DRV-1`, child counters). A keys.toml that loaded before
+  still loads (`views::MERGED`, validator `met_in_merge`). Review R1 applied (F0-F10, F12); lows left: the sub-tab hint
+  and the re-read notice name the cycle key by default chord, not `reachable_chord`; `restore` sends an extra
+  `RequirementDetail`; the mirror's batch read is two statements. Also fixed `0dbe3be8`: htui-orch's lib tests had
+  not compiled since the MOD-143 merge. Drafted, not yet fact-checked: M2 graph, M3 modal and batch mint, M4
+  `requirement_propose` drafts (`.claude/plans/mod-118-m{2,3,4}-*.plan.md`, maintainer decisions recorded; M4 runs
+  after M3). **Stopped by the maintainer on 2026-11-19 while MOD-44 and MOD-117 run in parallel.** The post-R1 gate
+  was cut short in its test step. fmt, both clippy runs, doc, postgres and qdrant had passed. The only test failing both tries was the known
+  `cache::the_spawned_refresher_passes_and_follows_the_scope` load flake. Re-run it in full first.
+  **To finish:**
+  1. `/handoff-run MOD-118` resumes at M2.
+  2. Collect MOD-117 and MOD-44 first, or rebase on them. MOD-117 adds a components sub-tab to the same strip
+     (`ui/tabs/workspaces/mod.rs` `SubTab`, `keys/views.rs` stacks, `views::MERGED`). The M2-M4 plans pin key-catalogue
+     counts (catalogue 268, `DECLARED` 120) and M4 takes migration `0053`; MOD-44 may take migrations first.
+  3. Fact-check each plan against that tree before its lane: M2 (graph), then M3 (modal; batch mint is the
+     foundation), then M4 (drafts, reviewed through M3's modal and M1's forms; keep or drop split parts).
+  4. Each milestone gets its gate, the reviewer and one fix round.
+  Owed on the host: collect, the merged-tree Postgres gate.
 - [ ] **MOD-119 - Backlog redesign: list options, new-item modal, run setup** (from the UI redesign
   review, `docs/ui-redesign-findings-2026-10-15.md` §4.2, §4.2a). `R-TUI-2`, `R-TUI-3`, `R-TUI-17`, `R-ORCH-15`, `R-ORCH-1`. IDE
   proportions (list about 24%); `h` shows or hides done items, `g` cycles grouping (project, kind,
@@ -922,6 +947,9 @@ items it follows are done.
   and fit the Runs grid (43 cells) to the 34-cell detail at 80 columns.
   ANA-36 §7.2 adds design input: `draft_update` as the new-item modal chat's tool, validated in the write
   tool.
+  **From MOD-118 (PRD gate Q1, 2026-11-19):** talk it through and `draft_update` serve requirements too; MOD-118 M3
+  builds the shared describe → rewrite → review modal (`ui/kit/compose.rs`, one saved size) with a `Tab` slot this
+  item fills.
 - [ ] **MOD-120 - Graphs redesign: item, run and template graphs** (from the UI redesign review,
   `docs/ui-redesign-findings-2026-10-15.md` §5). `R-TUI-4`, `R-TUI-5`, `R-TUI-7`, `R-TUI-14`. All graphs on rataflow: zoom 1
   centred on what matters, keyboard and mouse pan and zoom, dotted background, nodes movable by drag

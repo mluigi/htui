@@ -10,7 +10,7 @@
 pure coverage derivation, the first nested demo fixture; the requirements snapshot widened; a shell change so a jump
 inside one place is a history entry; the Requirements tab moved into a Workspaces sub-tab and removed, so every tab
 digit after it moves down by one: about 41 snapshot files move and 10 go)
-**Status**: FACT-CHECKED 2026-11-19 (every claim has a verdict; see "Verified claims"; OQ1, OQ2 and the D13 outside-parent rule decided by the maintainer 2026-11-19)
+**Status**: COMPLETE 2026-11-19 (built `45071426..dea1465f`, T5 `907c9410..4aaafb20`, review R1 `6e3f8af3..499a8368`); FACT-CHECKED 2026-11-19 (every claim has a verdict; see "Verified claims"; OQ1, OQ2 and the D13 outside-parent rule decided by the maintainer 2026-11-19)
 
 ## Summary
 
