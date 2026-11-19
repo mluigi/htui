@@ -15,44 +15,39 @@
   Also refresh "Parallel runs" below: drop the closed ID and promote what it unblocked.
 - Every item cites the requirement IDs it addresses (`R-NF-4`).
 
-**Current status (2026-11-18):** **MOD-135 is done** (`docs/decisions/mod/mod-135.md`; M1-M2 merged on main, M3 on
-`hr/MOD-135`, to collect): a finished, settled item shows a `close-out` row on the waiting-on-you list (auto mode never
+**Current status (2026-11-18):** **MOD-135 is done** (`docs/decisions/mod/mod-135.md`; merged on main): a finished, settled item shows a `close-out` row on the waiting-on-you list (auto mode never
 closes); its checklist shows the integration outcomes, the proposed resolution (`done`/`concluded` only over landed
 work), suspect citations to re-confirm, open children, and the pending follow-up drafts its runs proposed; one typed
 key closes, re-confirms and mints the accepted follow-ups in one transaction (`DraftStore::close_out_with_follow_ups`).
 PgStore's `accept_draft` now locks the proposing item before minting (a sibling-draft deadlock). No migration. Owed on
-the host: `scripts/hr collect MOD-135`, the merged-tree Postgres gate. MOD-136 and MOD-154 are no longer blocked.
+the host: the merged-tree Postgres gate. MOD-136 and MOD-154 are no longer blocked.
 
-**Current status (2026-11-18):** **MOD-166 is done** (`docs/decisions/mod/mod-166.md`; M1 and M2 merged on main, M3
-on `hr/MOD-166`, to collect): project memory checks itself. A sweep flags entries whose pinned paths or stamped
+**Current status (2026-11-18):** **MOD-166 is done** (`docs/decisions/mod/mod-166.md`; merged on main): project memory checks itself. A sweep flags entries whose pinned paths or stamped
 requirements moved, or whose prompts mostly failed. Those entries are held back from prompts, re-validated by the
 light model at the next run's end, and auto-retired after 14 days if unresolved. Settings > Hierarchy > Memory shows
 why each entry is there. A person can re-confirm (`c`), trust (`t`) and pin paths and keys on their own entries (`p`).
-No new migration in M3. Owed on the host: `scripts/hr collect MOD-166` and the merged-tree Postgres gate.
+No new migration in M3. Owed on the host: the merged-tree Postgres gate.
 
-**Current status (2026-11-18):** **MOD-143 is done** (`docs/decisions/mod/mod-143.md`; all three milestones on
-`hr/MOD-143`, to collect): a step graph node may name a child graph, and a run over an umbrella item then starts one
+**Current status (2026-11-18):** **MOD-143 is done** (`docs/decisions/mod/mod-143.md`; merged on main): a step graph node may name a child graph, and a run over an umbrella item then starts one
 ordinary child run per open `parent`-link child (normal claim, own close-out, capped by `max_child_runs`), waits in
 the new `waiting` run status without a per-box slot, and resumes slot-checked when every child is terminal: all done
 -> the node is done, a failed child fails it. Depth 1; the `planner` item source waits for MOD-140; the editor shows
 the node read-only (form: MOD-183). Migration `0052_subgraph_nodes`, cache `0015_subgraph_runs`; `CASES` 448. Owed on
-the host: `scripts/hr collect MOD-143`, the merged-tree Postgres gate and a real umbrella-item run.
+the host: the merged-tree Postgres gate and a real umbrella-item run.
 
-**Current status (2026-11-18):** **MOD-112 is done** (`docs/decisions/mod/mod-112.md`; all five milestones on
-`hr/MOD-112`, to collect): agents read past their prompt across their workspace reach (`item_query`, `item_read`,
+**Current status (2026-11-18):** **MOD-112 is done** (`docs/decisions/mod/mod-112.md`; merged on main): agents read past their prompt across their workspace reach (`item_query`, `item_read`,
 `document_read`, `requirement_query`, `requirement_read`, `transcript_read`; writes stay run-scoped; every answer
 scrubbed and under 48 KiB); notes and item-run transcripts are indexed (payload schema 4) and found by `Ctrl+F`,
 `--search-items` and `search_concepts`, which now searches the session's workspace; `item_create` stores a draft only
 its run sees, accepted or rejected from the waiting-on-you list. Migration `0050_item_drafts`. Owed on the host:
-`scripts/hr collect MOD-112`, the merged-tree Postgres gate, a real agent session and M3's transcript-volume
+the merged-tree Postgres gate, a real agent session and M3's transcript-volume
 measurement. MOD-167 is no longer blocked; MOD-135 reuses the draft store.
 
-**Current status (2026-11-17):** **MOD-179 is done** (`docs/decisions/mod/mod-179.md`; M1 merged on main, M2 on
-`hr/MOD-179`, to collect): Settings > Boxes lists this box's code-context tools (Gortex, Serena, Graphify, Headroom)
+**Current status (2026-11-17):** **MOD-179 is done** (`docs/decisions/mod/mod-179.md`; merged on main): Settings > Boxes lists this box's code-context tools (Gortex, Serena, Graphify, Headroom)
 with installed and latest versions, and `c`/`i`/`x` list, install or update, and cancel through the agent
 installer's consent pane; routes are the box's own managers (brew cask, scoop bucket, mise, `uv tool`) or the
 checksummed release archive, from the seed `crates/htui-agent/src/install/tool/tools.json` keyed by name. No
-migration. Owed on the host: `scripts/hr collect MOD-179`, the merged-tree Postgres gate, a Windows build (manager
+migration. Owed on the host: the merged-tree Postgres gate, a Windows build (manager
 `JobObject` kill, archive hard-link/copy) and scoop's `bucket add` on an existing bucket. MOD-105 can reuse the
 routes; MOD-128 moves to wave 1.
 
@@ -66,14 +61,14 @@ routes; MOD-128 moves to wave 1.
 - Gortex serves an htui worktree from its cwd, and its `ask` uses an LLM only when a provider is configured.
 - The agy deny channel is owed on the host. MOD-178 is no longer blocked on it.
 
-**Current status (2026-11-18):** **MOD-43 is done** (`docs/decisions/mod/mod-43.md`; all three milestones on `hr/MOD-43`, to collect):
+**Current status (2026-11-18):** **MOD-43 is done** (`docs/decisions/mod/mod-43.md`; merged on main):
 `O` in the Runs pane starts a run on another machine, picked from a list with each box's executor, last-seen age and
 what it lacks; the run waits `queued` for that box's `htui worker` (or its TUI). A run refused for missing tags offers
 the boxes that have them. The Runs pane follows remote progress by Postgres `NOTIFY` hints (about 1 s; the poll is
 every 4 s) and a live step's replay follows too. Each running step and queued run shows a liveness label on the
 database clock (`working`, `quiet`, `waiting on you`, `overdue`, `unknown`, `no worker`), with windows in Settings ›
 Queue. Migrations `0047_box_local_target`, `0048_run_hints`, `0049_liveness_evidence`; `CASES` 417. Owed on the host:
-`scripts/hr collect MOD-43` (the three migrations are already renumbered to 0047-0049 after MOD-166's 0046), the merged-tree Postgres gate, a
+the merged-tree Postgres gate, a
 two-machine run and the Windows build. Filed MOD-182 (a worker-only box's checkouts).
 
 **Current status (2026-11-17):** **ANA-39 is concluded** (`docs/decisions/ana/ana-39.md`, `docs/ANA-39.md`; merged on
