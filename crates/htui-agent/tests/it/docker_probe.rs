@@ -417,6 +417,39 @@ async fn a_probe_issues_the_pinned_sequence_and_answers_the_report() {
     );
 }
 
+/// MOD-44 R1 A-L5: the probe's input file, which carries the launch environments' values, is
+/// readable by this user only while the probe runs.
+#[tokio::test]
+async fn the_probes_input_file_is_private() {
+    let rig = Rig::new();
+    let bound = Bound::new().await;
+    let want = report(bound.child(), &["git"], Vec::new());
+    let out = rig.scratch.path().join("report.out");
+    std::fs::write(
+        &out,
+        serde_json::to_string(&want).expect("the report serialises"),
+    )
+    .expect("write the canned output");
+    let mode = rig.scratch.path().join("mode");
+    rig.fake.helper(&format!(
+        "#!/bin/sh\ncase $1 in\n  --version) echo 'htui 9.9.9' ;;\n  child-probe) cat >/dev/null; \
+         stat -c %a '{scratch}'/child-probe-*.in.json >'{mode}'; cat '{out}' ;;\n  *) exit 2 ;;\nesac\n",
+        scratch = rig.scratch.path().join("probe").display(),
+        mode = mode.display(),
+        out = out.display()
+    ));
+
+    probe_target(&rig.host(), &rig.request(&bound, Vec::new()))
+        .await
+        .expect("the probe succeeds");
+    assert_eq!(
+        std::fs::read_to_string(&mode)
+            .expect("the helper saw the input")
+            .trim(),
+        "600"
+    );
+}
+
 #[tokio::test]
 async fn an_absent_image_is_pulled_and_inspected_again() {
     let rig = Rig::new();

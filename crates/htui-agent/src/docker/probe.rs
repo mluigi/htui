@@ -291,7 +291,7 @@ async fn child_probe(
     ]);
     let (input_path, output_path) = (&files.0[0], &files.0[1]);
     let json = serde_json::to_vec(&input).map_err(|err| format!("the probe's input: {err}"))?;
-    std::fs::write(input_path, json).map_err(scratch_error)?;
+    write_private(input_path, &json).map_err(scratch_error)?;
 
     let spec = ExecSpec {
         verb: "htui child-probe",
@@ -395,7 +395,7 @@ pub async fn record_probe<S: WriteStore + ?Sized>(
     if let Some(error) = &report.spec_error {
         tracing::warn!(
             target = %target.name,
-            %error,
+            error = %escape_controls(error),
             "the probe inside the container refused the stored spec overlay and used the seed"
         );
     }
@@ -555,6 +555,19 @@ async fn remove_logged(cli: &DockerCli, name: &str) {
             "the probe container was not removed; the next probe of the target removes it"
         );
     }
+}
+
+/// Writes `bytes` to the new file `path`, readable by this user only (mode `0600` on Unix): the
+/// probe's input carries the launch environments' values (MOD-44 R1 A-L5). An existing file is
+/// refused rather than reused.
+fn write_private(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options.open(path)?.write_all(bytes)
 }
 
 /// Scratch files removed when dropped.
