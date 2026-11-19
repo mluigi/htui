@@ -9,25 +9,35 @@
 //! [`ChannelTargets`] maps each request to M1's [`seed`] or [`collect`] through a channel its
 //! factory makes from the target's binding. Names on the target are P4's: [`target_dir`] relative to the target's run root, and
 //! [`run_branch`] for the clone's branch.
+//!
+//! MOD-44 M2 P28 adds [`TargetOps::place`]: a driven run's [`RunPlace`], the isolator, verifier
+//! and snapshots the engine routes the run's tree and verify work through, and the session a
+//! [`RunHost`] gives its agents. [`ChannelTargets`] keeps one per run until
+//! [`TargetOps::release`].
 
 use std::collections::BTreeMap;
 use std::fmt;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
+use htui_agent::placement::TargetSession;
 use htui_agent::target_channel::{ChannelError, TargetChannel};
 use htui_core::model::{RepoId, RunId, TargetBinding};
+use htui_core::scrub::{MinimalScrubber, Scrubber};
 
-use crate::isolate::IsolateError;
 use crate::isolate::git::Cli;
+use crate::isolate::{Clock, IsolateError, Isolator, SystemClock};
 use crate::target::collect::{
     COLLECT_CAP, CollectOutcome, CollectRefusal, CollectRequest, Consent, collect,
 };
+use crate::target::isolate::ChannelIsolator;
 use crate::target::seed::{
     PrepareRefusal, RUNS_DIR, SeedRequest, Seeded, adopt_own, clear_unfinished, seed,
 };
+use crate::target::verify::ChannelVerifier;
+use crate::verify::Verifier;
 
 /// The future a [`TargetOps`] returns: boxed, so the trait stays dyn-compatible.
 pub type OpsFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -70,6 +80,56 @@ pub struct CollectRepo {
     pub consent: Option<Consent>,
 }
 
+/// One repo of a driven run's place (MOD-44 P26): the repo, its name, and its clone on the
+/// target.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlaceRepo {
+    /// The repo.
+    pub repo: RepoId,
+    /// `repo.name`: the directory a step's tree of the repo takes.
+    pub name: String,
+    /// The clone's directory, relative to the target's run root: `run_collect.target_dir`
+    /// (`htui-runs/<run>/<repo>`).
+    pub clone: String,
+}
+
+/// MOD-44 P29b: a private copy on this box of a target's committed tree, for excerpts.
+pub trait TreeSnapshots: Send + Sync + fmt::Debug {
+    /// A private copy on this box of `dir`'s (target-absolute) committed tree at `HEAD`, or why
+    /// not.
+    fn snapshot<'a>(&'a self, dir: &'a str) -> OpsFuture<'a, Result<PathBuf, String>>;
+}
+
+/// The [`TreeSnapshots`] that copies nothing: every snapshot is refused with
+/// [`no_snapshots`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NoSnapshots;
+
+impl TreeSnapshots for NoSnapshots {
+    fn snapshot<'a>(&'a self, dir: &'a str) -> OpsFuture<'a, Result<PathBuf, String>> {
+        Box::pin(std::future::ready(Err(no_snapshots(dir))))
+    }
+}
+
+/// [`NoSnapshots`]' refusal.
+#[must_use]
+pub fn no_snapshots(dir: &str) -> String {
+    format!("{dir} cannot be copied from the target: this place takes no snapshots")
+}
+
+/// MOD-44 P28: where a driven run's trees, verify commands and sessions live.
+#[derive(Debug, Clone)]
+pub struct RunPlace {
+    /// The run's trees, in its clones on the target.
+    pub isolator: Arc<dyn Isolator>,
+    /// The run's verify commands, in its trees on the target.
+    pub verifier: Arc<dyn Verifier>,
+    /// Copies on this box of the target's committed trees, for excerpts.
+    pub snapshots: Arc<dyn TreeSnapshots>,
+    /// What the target gives the run's sessions; `None` runs them on this box.
+    pub session: Option<TargetSession>,
+}
+
 /// How the engine reaches a driven run's target (MOD-132 M2 P3).
 pub trait TargetOps: Send + Sync + fmt::Debug {
     /// Where `dir` (relative to the target's run root) is, as the target box's checkout path
@@ -104,6 +164,15 @@ pub trait TargetOps: Send + Sync + fmt::Debug {
 
     /// MOD-44 P10: the runs whose place this box's targets still hold (the sweep's input).
     fn held<'a>(&'a self) -> OpsFuture<'a, Result<Vec<RunId>, String>>;
+
+    /// MOD-44 P28: `run`'s place on the target, over `repos`' clones; `None` when the run's
+    /// trees and sessions are on this box. `Err` is the sentence.
+    fn place<'a>(
+        &'a self,
+        binding: &'a TargetBinding,
+        run: RunId,
+        repos: &'a [PlaceRepo],
+    ) -> OpsFuture<'a, Result<Option<RunPlace>, String>>;
 }
 
 /// MOD-44 P10: what a transport with per-run state adds to [`ChannelTargets`] (MOD-44's
@@ -122,6 +191,12 @@ pub trait RunHost: Send + Sync + fmt::Debug {
 
     /// The runs whose place this host still holds.
     fn held<'a>(&'a self) -> OpsFuture<'a, Result<Vec<RunId>, String>>;
+
+    /// MOD-44 P28: what `run`'s sessions are given on the target; `None` runs them on this box.
+    fn session(&self, run: RunId) -> Option<TargetSession> {
+        let _ = run;
+        None
+    }
 }
 
 /// P4: the clone's directory for `repo` in `run`, relative to the target's run root:
@@ -170,6 +245,11 @@ pub struct ChannelTargets {
     cap: u64,
     root: RunRoot,
     host: Option<Arc<dyn RunHost>>,
+    /// P28: each run's place, made at its first [`TargetOps::place`] and dropped at its
+    /// [`TargetOps::release`], so a run's isolator lives as long as the process holds the run.
+    places: Mutex<BTreeMap<RunId, RunPlace>>,
+    scrubber: Arc<dyn Scrubber>,
+    clock: Arc<dyn Clock>,
 }
 
 impl fmt::Debug for ChannelTargets {
@@ -180,6 +260,7 @@ impl fmt::Debug for ChannelTargets {
             .field("scratch", &self.scratch)
             .field("cap", &self.cap)
             .field("host", &self.host)
+            .field("places", &self.places_held().len())
             .finish_non_exhaustive()
     }
 }
@@ -206,7 +287,20 @@ impl ChannelTargets {
             cap: COLLECT_CAP,
             root: Box::new(run_root),
             host: None,
+            places: Mutex::default(),
+            scrubber: Arc::new(MinimalScrubber::new([])),
+            clock: Arc::new(SystemClock),
         }
+    }
+
+    /// MOD-44 P27: these targets with the scrubber that masks a verify's output on a place's
+    /// [`ChannelVerifier`] and the clock that stamps it; without, nothing is masked (the engine
+    /// masks the run's secrets again) and the clock is the system's.
+    #[must_use]
+    pub fn with_verify(mut self, scrubber: Arc<dyn Scrubber>, clock: Arc<dyn Clock>) -> Self {
+        self.scrubber = scrubber;
+        self.clock = clock;
+        self
     }
 
     /// MOD-44 P10: these targets with `host`, which [`TargetOps::open`], [`TargetOps::release`]
@@ -231,6 +325,44 @@ impl ChannelTargets {
             .get(&repo)
             .map(PathBuf::as_path)
             .ok_or_else(|| IsolateError::Refused(no_checkout_here(repo)))
+    }
+
+    /// The places held now, poison or not: a place is a set of handles, never half-written.
+    fn places_held(&self) -> std::sync::MutexGuard<'_, BTreeMap<RunId, RunPlace>> {
+        self.places.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// P28: `run`'s cached place, or a new one over the run's channel and run root.
+    fn place_of(
+        &self,
+        binding: &TargetBinding,
+        run: RunId,
+        repos: &[PlaceRepo],
+    ) -> Result<RunPlace, String> {
+        let mut places = self.places_held();
+        if let Some(place) = places.get(&run) {
+            return Ok(place.clone());
+        }
+        let channel = (self.channels)(binding, run).map_err(|err| err.to_string())?;
+        let root = (self.root)(binding);
+        let place = RunPlace {
+            isolator: Arc::new(ChannelIsolator::new(
+                Arc::clone(&channel),
+                run,
+                root.clone(),
+                repos.to_vec(),
+            )),
+            verifier: Arc::new(ChannelVerifier::new(
+                channel,
+                root,
+                Arc::clone(&self.scrubber),
+                Arc::clone(&self.clock),
+            )),
+            snapshots: Arc::new(NoSnapshots),
+            session: self.host.as_ref().and_then(|host| host.session(run)),
+        };
+        places.insert(run, place.clone());
+        Ok(place)
     }
 
     async fn prepare_with(
@@ -322,7 +454,9 @@ impl TargetOps for ChannelTargets {
         }
     }
 
+    /// Drops `run`'s place first, whatever the host answers: the run is over on this box.
     fn release<'a>(&'a self, run: RunId) -> OpsFuture<'a, Result<(), String>> {
+        self.places_held().remove(&run);
         match &self.host {
             Some(host) => host.release(run),
             None => Box::pin(std::future::ready(Ok(()))),
@@ -334,5 +468,18 @@ impl TargetOps for ChannelTargets {
             Some(host) => host.held(),
             None => Box::pin(std::future::ready(Ok(Vec::new()))),
         }
+    }
+
+    /// Always `Some`, the stand-in's included: its sessions run on this box with no decorator
+    /// (the host gives none), because its paths are this box's.
+    fn place<'a>(
+        &'a self,
+        binding: &'a TargetBinding,
+        run: RunId,
+        repos: &'a [PlaceRepo],
+    ) -> OpsFuture<'a, Result<Option<RunPlace>, String>> {
+        Box::pin(std::future::ready(
+            self.place_of(binding, run, repos).map(Some),
+        ))
     }
 }

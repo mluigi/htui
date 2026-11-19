@@ -3029,7 +3029,7 @@ fn merge_walk(
 }
 
 /// D25's merge message for `step`: what names a merge commit as that step's reconcile.
-fn reconcile_message(step: StepId) -> String {
+pub(crate) fn reconcile_message(step: StepId) -> String {
     format!("htui: reconcile {step}")
 }
 

@@ -72,7 +72,7 @@ use crate::isolate::{
     PartTip, PinView, Prepared, PreparedTree, ResetReport, RunBranches,
 };
 use crate::target::collect::{CollectOutcome, CollectRefusal};
-use crate::target::ops::{CollectRepo, OpsFuture, PrepareRepo, TargetOps};
+use crate::target::ops::{CollectRepo, OpsFuture, PlaceRepo, PrepareRepo, RunPlace, TargetOps};
 use crate::target::seed::{PrepareRefusal, Seeded};
 use crate::tools::{ToolHost, ToolHostError, ToolLease, ToolScope};
 use crate::verify::{Verifier, VerifierFuture, VerifyReport, VerifyRequest};
@@ -2703,12 +2703,17 @@ struct TargetScript {
 ///
 /// MOD-44 P10: `open`, `release` and `held` are logged apart, in [`lifecycle`](Self::lifecycle).
 /// Unscripted, `open` and `release` answer `Ok`; an opened run is held until released.
+///
+/// MOD-44 P28: `place` answers `None` (the run's trees and sessions are on this box), so
+/// MOD-132's and M1's cases keep their meaning, unless [`with_place`](Self::with_place) gives it
+/// one.
 #[derive(Debug, Default)]
 pub struct FakeTargets {
     scripts: Mutex<BTreeMap<RepoId, TargetScript>>,
     calls: Mutex<Vec<TargetCall>>,
     host: Mutex<HostScript>,
     lifecycle: Mutex<Vec<HostCall>>,
+    place: Option<RunPlace>,
 }
 
 impl FakeTargets {
@@ -2716,6 +2721,13 @@ impl FakeTargets {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// This fake answering `place` for every run with `place`.
+    #[must_use]
+    pub fn with_place(mut self, place: RunPlace) -> Self {
+        self.place = Some(place);
+        self
     }
 
     /// The base an unscripted `prepare` of `repo` seeds at: 40 hex, fixed per repo.
@@ -2992,6 +3004,16 @@ impl TargetOps for FakeTargets {
 
     fn held<'a>(&'a self) -> OpsFuture<'a, std::result::Result<Vec<RunId>, String>> {
         Box::pin(std::future::ready(self.answer_held()))
+    }
+
+    /// `None`, or the [`with_place`](Self::with_place) place.
+    fn place<'a>(
+        &'a self,
+        _binding: &'a TargetBinding,
+        _run: RunId,
+        _repos: &'a [PlaceRepo],
+    ) -> OpsFuture<'a, std::result::Result<Option<RunPlace>, String>> {
+        Box::pin(std::future::ready(Ok(self.place.clone())))
     }
 }
 
@@ -6112,6 +6134,33 @@ mod tests {
             extra_confirm_paths: Vec::new(),
             consent: None,
         }
+    }
+
+    /// MOD-44 P28: the fake is on this box unless a case gives it a place.
+    #[tokio::test]
+    async fn fake_targets_place_is_none_unless_given_one() {
+        use std::sync::Arc;
+
+        use crate::target::ops::{NoSnapshots, TargetOps as _};
+
+        let binding = binding_for(htui_core::model::TargetId::new());
+        let run = htui_core::model::RunId::new();
+        let targets = super::FakeTargets::new();
+        assert!(matches!(targets.place(&binding, run, &[]).await, Ok(None)));
+        let place = super::RunPlace {
+            isolator: Arc::new(FakeIsolator::new()),
+            verifier: Arc::new(super::FakeVerifier::new()),
+            snapshots: Arc::new(NoSnapshots),
+            session: None,
+        };
+        let targets = targets.with_place(place.clone());
+        let given = targets
+            .place(&binding, run, &[])
+            .await
+            .expect("the fake answers")
+            .expect("the given place");
+        assert!(Arc::ptr_eq(&given.isolator, &place.isolator));
+        assert!(targets.calls().is_empty(), "a place is no target call");
     }
 
     /// MOD-132 M2 P3: unscripted, a prepare seeds at the repo's fixed base and a collect creates

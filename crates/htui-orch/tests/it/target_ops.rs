@@ -12,14 +12,15 @@ use htui_agent::target_channel::{
     Canned, ChannelError, STAND_IN_MARKER, StandInChannel, TargetChannel,
 };
 use htui_core::model::{RepoId, RunId, Target, TargetBinding, TargetId, TargetKind};
+use htui_orch::fake::{FakeIsolator, FakeTargets, FakeVerifier};
 use htui_orch::isolate::IsolateError;
 use htui_orch::isolate::git::testkit::repo_with_one_commit;
 use htui_orch::isolate::git::{Cli, SCRUBBED_ENV, branch_target};
 use htui_orch::skip_without_git;
 use htui_orch::target::collect::{CollectOutcome, CollectRefusal, Consent};
 use htui_orch::target::ops::{
-    ChannelTargets, CollectRepo, OpsFuture, PrepareRepo, RunHost, TargetOps, no_checkout_here,
-    run_branch, target_dir,
+    ChannelTargets, CollectRepo, NoSnapshots, OpsFuture, PlaceRepo, PrepareRepo, RunHost, RunPlace,
+    TargetOps, no_checkout_here, run_branch, target_dir,
 };
 use htui_orch::target::seed::{
     PrepareRefusal, SeedRequest, Seeded, clear_unfinished, not_under_runs, seed,
@@ -866,4 +867,110 @@ async fn target_ops_the_factory_receives_the_requests_run() {
         *seen.lock().expect("no panic holds the lock"),
         [other, world.run]
     );
+}
+
+/// MOD-44 P28: `ChannelTargets::place` answers one place per run, the same until `release`
+/// drops it, the stand-in's included; a host's `session` rides along.
+#[tokio::test]
+async fn target_ops_place_is_cached_per_run_and_dropped_at_release() {
+    let Some(cli) = skip_without_git!() else {
+        return;
+    };
+    let world = world();
+    let host = Arc::new(RecordingHost::default());
+    let targets = world
+        .targets(&cli)
+        .with_host(Arc::clone(&host) as Arc<dyn RunHost>);
+    let binding = binding();
+    let repos = [PlaceRepo {
+        repo: world.repo,
+        name: "core".to_owned(),
+        clone: world.dir(),
+    }];
+
+    let first = targets
+        .place(&binding, world.run, &repos)
+        .await
+        .expect("a place")
+        .expect("a channel target is never on this box");
+    let again = targets
+        .place(&binding, world.run, &repos)
+        .await
+        .expect("a place")
+        .expect("a place");
+    assert!(
+        Arc::ptr_eq(&first.isolator, &again.isolator),
+        "cached per run"
+    );
+    assert!(Arc::ptr_eq(&first.verifier, &again.verifier));
+    assert!(first.session.is_none(), "the recording host has no session");
+
+    let other = targets
+        .place(&binding, RunId::new(), &repos)
+        .await
+        .expect("a place")
+        .expect("a place");
+    assert!(
+        !Arc::ptr_eq(&first.isolator, &other.isolator),
+        "one per run"
+    );
+
+    targets.release(world.run).await.expect("released");
+    let after = targets
+        .place(&binding, world.run, &repos)
+        .await
+        .expect("a place")
+        .expect("a place");
+    assert!(
+        !Arc::ptr_eq(&first.isolator, &after.isolator),
+        "release drops the run's place"
+    );
+    assert!(
+        first.snapshots.snapshot("htui-runs").await.is_err(),
+        "no snapshots before T6"
+    );
+}
+
+/// MOD-44 P28: a channel the factory cannot make is the place's sentence.
+#[tokio::test]
+async fn target_ops_place_without_a_channel_is_the_sentence() {
+    let Some(cli) = skip_without_git!() else {
+        return;
+    };
+    let world = world();
+    let targets = no_channel_targets(&world, &cli);
+    assert_eq!(
+        targets
+            .place(&binding(), world.run, &[])
+            .await
+            .expect_err("no channel"),
+        "no channel here"
+    );
+}
+
+/// MOD-44 P28: `FakeTargets` is on this box unless a case gives it a place.
+#[tokio::test]
+async fn target_ops_fake_targets_place_is_none_unless_given_one() {
+    let targets = FakeTargets::new();
+    let run = RunId::new();
+    assert!(
+        targets
+            .place(&binding(), run, &[])
+            .await
+            .expect("the fake answers")
+            .is_none()
+    );
+    let place = RunPlace {
+        isolator: Arc::new(FakeIsolator::new()),
+        verifier: Arc::new(FakeVerifier::new()),
+        snapshots: Arc::new(NoSnapshots),
+        session: None,
+    };
+    let targets = targets.with_place(place.clone());
+    let given = targets
+        .place(&binding(), run, &[])
+        .await
+        .expect("the fake answers")
+        .expect("the given place");
+    assert!(Arc::ptr_eq(&given.isolator, &place.isolator));
 }
