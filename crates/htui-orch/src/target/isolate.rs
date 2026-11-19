@@ -16,30 +16,42 @@
 //! on `htui/<step>`, and its base is recorded in the clone as `refs/htui-base/<step>`; the
 //! session's cwd is `htui-runs/<run>/steps/<step>`.
 //!
-//! **What is not here yet.** The in-place modes (`local`, `shared_serialized`) and integrate's
-//! `premerge`/`unmerged` answer [`not_on_target`]; `pin_view`, `run_branches` and `land` never
-//! reach a run's isolator (they stay on this box), so they answer `None` or [`not_on_target`].
+//! **In place (P26b).** `local` and `shared_serialized` work in the run's clone itself: the row's
+//! path is the clone and the steps commit on `htui/run/<run>`, which is the run's private primary
+//! checkout. `shared_serialized` holds a per-repo guard from its `prepare` to its `capture`, which
+//! covers the run's own concurrent steps (fan-out siblings, divided parts): nothing else shares
+//! the clone. Integrate's `premerge`/`unmerged` are `real.rs`'s over the channel.
+//!
+//! `pin_view`, `run_branches` and `land` never reach a run's isolator (they stay on this box), so
+//! they answer `None` or [`not_on_target`].
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use htui_agent::target_channel::{
     ExecOutput, ExecSpec, OUTPUT_TAIL, StdinFrom, StdoutTo, TargetChannel,
 };
 use htui_core::model::{
-    Isolation, LandOutcome, PremergeReport, RepoId, RunId, RunStepCommit, RunStepTree, StepId,
+    Isolation, LandOutcome, PartMerge, PartPremerge, PremergeReport, RepoId, RepoPremerge, RunId,
+    RunStepCommit, RunStepTree, StepId,
 };
 use htui_core::prompt::DiffBlock;
+use tokio::sync::OwnedMutexGuard;
 
 use super::ops::PlaceRepo;
 use super::seed::{RUNS_DIR, target_git_failed};
 use super::util::{escape_controls, git_in, last_stderr_line};
 use crate::isolate::copy::{DEFAULT_COPY_EXCLUDE, Exclude};
 use crate::isolate::env_files::{self, EnvFiles, SCAN_CAP};
-use crate::isolate::git::{DIFF_CAP, VERB_TIMEOUT, merge_conflict, reconcile_message};
-use crate::isolate::real::{dirty_primary_tree, no_slot_base, primary_moved, submodules_refused};
+use crate::isolate::git::{
+    DIFF_CAP, VERB_TIMEOUT, merge_conflict, premerge_message, reconcile_message,
+};
+use crate::isolate::real::{
+    committed_tip, dirty_primary_tree, dirty_tree_not_reset, label_conflict, local_cannot_fan_out,
+    local_moved, moved_while_stopped, no_slot_base, part_way, primary_moved, submodules_refused,
+};
 use crate::isolate::{
     ChangedPaths, FanoutSlot, IsolateError, Isolator, IsolatorFuture, LandRequest, PartTip,
     PinView, Prepared, PreparedTree, ResetReport, RunBranches,
@@ -135,6 +147,19 @@ fn base_ref(step: StepId) -> String {
     format!("refs/htui-base/{step}")
 }
 
+/// One `tokio` mutex per repo, minted on first use and never removed (`real.rs`'s `Guards` and
+/// `AdminLocks`, keyed by the repo alone: the isolator is one run's).
+type Locks = Mutex<BTreeMap<RepoId, Arc<tokio::sync::Mutex<()>>>>;
+
+/// The guards a `shared_serialized` step holds from its `prepare` to its `capture` (A-1).
+type Held = Mutex<BTreeMap<(RunId, StepId), Vec<OwnedMutexGuard<()>>>>;
+
+/// What one `merge --no-ff` did: the merge commit, or the conflicted paths after `--abort`.
+enum Merge {
+    Merged(String),
+    Conflicted(Vec<String>),
+}
+
 /// MOD-9 D119: one committed row's range, as `real.rs`'s `range_of` chooses it.
 #[derive(Debug)]
 struct Range {
@@ -151,8 +176,13 @@ pub struct ChannelIsolator {
     root: PathBuf,
     repos: BTreeMap<RepoId, PlaceRepo>,
     copy_exclude: Vec<String>,
-    /// D70's admin lock, one for the run's clones: worktree adds and merges never interleave.
-    admin: tokio::sync::Mutex<()>,
+    /// D70's admin lock per clone: worktree adds and removals and merges into the clone never
+    /// interleave.
+    admin: Locks,
+    /// D43's guard per clone, which a `shared_serialized` step holds from `prepare` to `capture`.
+    guards: Locks,
+    /// The guards each step holds; [`release`](Isolator::release) drops the run's.
+    held: Held,
 }
 
 impl fmt::Debug for ChannelIsolator {
@@ -184,8 +214,67 @@ impl ChannelIsolator {
             root,
             repos: repos.into_iter().map(|repo| (repo.repo, repo)).collect(),
             copy_exclude: Vec::new(),
-            admin: tokio::sync::Mutex::new(()),
+            admin: Mutex::default(),
+            guards: Mutex::default(),
+            held: Mutex::default(),
         }
+    }
+
+    /// `repo`'s lock in `locks`; the `std` lock is dropped before the caller awaits the `tokio`
+    /// one.
+    fn lock_of(locks: &Locks, repo: RepoId) -> Arc<tokio::sync::Mutex<()>> {
+        let mut locks = locks.lock().expect("no panic holds the isolator's locks");
+        Arc::clone(locks.entry(repo).or_default())
+    }
+
+    /// D70's admin lock for `repo`, awaited.
+    async fn admin_guard(&self, repo: RepoId) -> OwnedMutexGuard<()> {
+        Self::lock_of(&self.admin, repo).lock_owned().await
+    }
+
+    /// D43's guard for every repo of `repos`, in `RepoId` order (no two steps wait on each other),
+    /// held for `(run, step)`.
+    async fn acquire(&self, run: RunId, step: StepId, mut repos: Vec<RepoId>) {
+        repos.sort_unstable();
+        repos.dedup();
+        for repo in repos {
+            let guard = Self::lock_of(&self.guards, repo).lock_owned().await;
+            self.held
+                .lock()
+                .expect("no panic holds the isolator's held guards")
+                .entry((run, step))
+                .or_default()
+                .push(guard);
+        }
+    }
+
+    /// Drops what `keep` rejects, outside the `std` lock.
+    fn release_where(&self, keep: impl Fn(&(RunId, StepId)) -> bool) {
+        let mut held = self
+            .held
+            .lock()
+            .expect("no panic holds the isolator's held guards");
+        let mut released = Vec::new();
+        held.retain(|key, guards| {
+            if keep(key) {
+                true
+            } else {
+                released.append(guards);
+                false
+            }
+        });
+        drop(held);
+        drop(released);
+    }
+
+    /// Drops every guard `step` holds; one that holds none is not an error.
+    fn release_step(&self, step: StepId) {
+        self.release_where(|(_, held)| *held != step);
+    }
+
+    /// Drops every guard any step of `run` holds.
+    fn release_run(&self, run: RunId) {
+        self.release_where(|(held, _)| *held != run);
     }
 
     /// The project's `copy_exclude`, which the env-file scan prunes as `GixIsolator`'s does.
@@ -470,19 +559,41 @@ impl ChannelIsolator {
         isolation: Isolation,
         slot: Option<FanoutSlot<'_>>,
     ) -> Result<Prepared, IsolateError> {
-        match isolation {
-            Isolation::Local | Isolation::SharedSerialized => {
-                return Err(IsolateError::Refused(not_on_target(&format!(
-                    "{isolation:?} isolation"
-                ))));
-            }
-            Isolation::Copy => tracing::info!(%step, "{}", copy_ran_as_worktree()),
-            Isolation::Worktree => {}
+        if isolation == Isolation::Copy {
+            tracing::info!(%step, "{}", copy_ran_as_worktree());
         }
         let places = scope
             .iter()
             .map(|repo| self.clone_of(*repo))
             .collect::<Result<Vec<_>, _>>()?;
+        let steps = self.make_steps_dir(step).await?;
+
+        let mut trees = Vec::with_capacity(places.len());
+        for place in places {
+            let admin = self.admin_guard(place.repo).await;
+            let (tree, base) = self.worktree_at(run, step, place, slot).await?;
+            drop(admin);
+            trees.push(PreparedTree {
+                tree: RunStepTree {
+                    run_step_id: step,
+                    repo_id: place.repo,
+                    mode: Isolation::Worktree,
+                    path: self.root.join(&tree).to_string_lossy().into_owned(),
+                    base_ref: base.clone(),
+                    dirty: false,
+                },
+                before_hash: base,
+            });
+        }
+        Ok(Prepared {
+            trees,
+            cwd: self.root.join(steps),
+            extra_dirs: Vec::new(),
+        })
+    }
+
+    /// `mkdir -p` of the step's session directory; its run-root-relative path.
+    async fn make_steps_dir(&self, step: StepId) -> Result<String, IsolateError> {
         let steps = self.steps_dir(step);
         let made = self
             .exec(
@@ -501,28 +612,7 @@ impl ChannelIsolator {
                 escape_controls(&last_stderr_line(&made))
             )));
         }
-
-        let _admin = self.admin.lock().await;
-        let mut trees = Vec::with_capacity(places.len());
-        for place in places {
-            let (tree, base) = self.worktree_at(run, step, place, slot).await?;
-            trees.push(PreparedTree {
-                tree: RunStepTree {
-                    run_step_id: step,
-                    repo_id: place.repo,
-                    mode: Isolation::Worktree,
-                    path: self.root.join(&tree).to_string_lossy().into_owned(),
-                    base_ref: base.clone(),
-                    dirty: false,
-                },
-                before_hash: base,
-            });
-        }
-        Ok(Prepared {
-            trees,
-            cwd: self.root.join(steps),
-            extra_dirs: Vec::new(),
-        })
+        Ok(steps)
     }
 
     /// `capture` of one worktree row: its tip, the label of a gone tree, D27's litter removal.
@@ -548,7 +638,7 @@ impl ChannelIsolator {
             .git_ok("status", &rel, &["status", "--porcelain"])
             .await?;
         if status.is_empty() {
-            let _admin = self.admin.lock().await;
+            let _admin = self.admin_guard(tree.repo_id).await;
             self.git_ok(
                 "worktree remove",
                 &clone,
@@ -803,7 +893,7 @@ impl ChannelIsolator {
         else {
             return Ok(None);
         };
-        let _admin = self.admin.lock().await;
+        let _admin = self.admin_guard(tree.repo_id).await;
         let head = self.head(&clone).await?;
         if head != tree.base_ref
             && let Some(merge) = self
@@ -829,30 +919,45 @@ impl ChannelIsolator {
             return Err(IsolateError::Refused(primary_moved(&head)));
         }
 
-        let message = reconcile_message(winner);
+        match self
+            .merge_no_ff(&clone, &reconcile_message(winner), &head, &tip)
+            .await?
+        {
+            Merge::Merged(merge) => Ok(Some(merge)),
+            Merge::Conflicted(paths) => Err(IsolateError::Refused(merge_conflict(&paths))),
+        }
+    }
+
+    /// D25's merge over the channel: `merge --no-ff --no-edit -m <message> <tip>` in `dir`, onto
+    /// `head`, as htui and with no hook, its post-condition the parents `[head, tip]`. A conflict
+    /// is aborted and answers its paths; any other failure is a `Git` error, the half-merge
+    /// aborted first.
+    async fn merge_no_ff(
+        &self,
+        dir: &str,
+        message: &str,
+        head: &str,
+        tip: &str,
+    ) -> Result<Merge, IsolateError> {
         let mut args: Vec<&str> = NO_HOOKS.iter().chain(&COMMIT_CONFIG).copied().collect();
-        args.extend(["merge", "--no-ff", "--no-edit", "-m", &message, &tip]);
+        args.extend(["merge", "--no-ff", "--no-edit", "-m", message, tip]);
         let argv = IDENTITY_ARGV
             .iter()
             .map(|arg| (*arg).to_owned())
-            .chain(git_in(&clone, &args))
+            .chain(git_in(dir, &args))
             .collect();
         let merged = self.exec("merge", argv).await?;
         if merged.ok() {
             let read = self
-                .git_ok(
-                    "rev-parse",
-                    &clone,
-                    &["rev-parse", "HEAD", "HEAD^1", "HEAD^2"],
-                )
+                .git_ok("rev-parse", dir, &["rev-parse", "HEAD", "HEAD^1", "HEAD^2"])
                 .await?;
             let ids: Vec<&str> = read.lines().map(str::trim).collect();
             return match ids.as_slice() {
                 [merge, first, second] if *first == head && *second == tip => {
-                    Ok(Some((*merge).to_owned()))
+                    Ok(Merge::Merged((*merge).to_owned()))
                 }
                 _ => Err(IsolateError::Git(format!(
-                    "merge in {clone} on the target broke its post-condition: the merge \
+                    "merge in {dir} on the target broke its post-condition: the merge \
                      commit's parents are not [HEAD, after_hash]"
                 ))),
             };
@@ -863,7 +968,7 @@ impl ChannelIsolator {
             let out = self
                 .git(
                     "diff",
-                    &clone,
+                    dir,
                     &["diff", "--name-only", "-z", "--diff-filter=U"],
                 )
                 .await?;
@@ -876,23 +981,23 @@ impl ChannelIsolator {
             Vec::new()
         };
         let aborted = self
-            .git("merge --abort", &clone, &["merge", "--abort"])
+            .git("merge --abort", dir, &["merge", "--abort"])
             .await?;
         if !aborted.ok() && !aborted.stderr.contains("There is no merge to abort") {
             return Err(IsolateError::Git(target_git_failed(
                 "merge --abort",
-                &clone,
+                dir,
                 &last_stderr_line(&aborted),
             )));
         }
         if conflicted.is_empty() {
             return Err(IsolateError::Git(target_git_failed(
                 "merge",
-                &clone,
+                dir,
                 &last_stderr_line(&merged),
             )));
         }
-        Err(IsolateError::Refused(merge_conflict(&conflicted)))
+        Ok(Merge::Conflicted(conflicted))
     }
 
     /// The pruned names: the project's `copy_exclude`, or [`DEFAULT_COPY_EXCLUDE`].
@@ -1011,16 +1116,686 @@ impl ChannelIsolator {
             .collect())
     }
 
-    /// The refusal of a row this isolator does not handle yet: the in-place modes (T5).
-    fn refuse_in_place(trees: &[RunStepTree], verb: &str) -> Result<(), IsolateError> {
-        if trees
-            .iter()
-            .any(|tree| matches!(tree.mode, Isolation::Local | Isolation::SharedSerialized))
-        {
-            return Err(IsolateError::Refused(not_on_target(verb)));
+    /// Whether `dir`'s index or tracked files differ from its `HEAD`: `git::is_dirty`'s predicate,
+    /// untracked files excluded.
+    async fn is_dirty(&self, dir: &str) -> Result<bool, IsolateError> {
+        let status = self
+            .git_ok(
+                "status",
+                dir,
+                &["status", "--porcelain", "--untracked-files=no"],
+            )
+            .await?;
+        Ok(!status.is_empty())
+    }
+
+    /// Plan D121 over the channel (`git::untracked_paths_base_tracks`): whether `dir` holds an
+    /// untracked, not-ignored file at a path `base` tracks, or below a path it tracks as a file,
+    /// which `reset --hard <base>` would write over. A list cut at the output cap answers `true`.
+    async fn untracked_base_tracks(&self, dir: &str, base: &str) -> Result<bool, IsolateError> {
+        let out = self
+            .git(
+                "ls-files",
+                dir,
+                &["ls-files", "-z", "--others", "--exclude-standard"],
+            )
+            .await?;
+        if !out.ok() {
+            return Err(IsolateError::Git(target_git_failed(
+                "ls-files",
+                dir,
+                &last_stderr_line(&out),
+            )));
+        }
+        if out.stdout_bytes > OUTPUT_TAIL as u64 {
+            return Ok(true);
+        }
+        let untracked = nul_names(&out.stdout, false);
+        if untracked.is_empty() {
+            return Ok(false);
+        }
+        let mut prefixes = BTreeSet::new();
+        for path in &untracked {
+            let parts: Vec<&str> = path.split('/').collect();
+            for depth in 1..=parts.len() {
+                prefixes.insert(parts[..depth].join("/"));
+            }
+        }
+        let mut args = vec!["--literal-pathspecs", "ls-tree", "-t", "-z", base, "--"];
+        args.extend(prefixes.iter().map(String::as_str));
+        let out = self.git("ls-tree", dir, &args).await?;
+        if !out.ok() {
+            return Err(IsolateError::Git(target_git_failed(
+                "ls-tree",
+                dir,
+                &last_stderr_line(&out),
+            )));
+        }
+        // `<mode> <type> <object>\t<name>`: whether each listed name is a tree.
+        let listed: BTreeMap<&str, bool> = out
+            .stdout
+            .split('\0')
+            .filter_map(|entry| {
+                let (meta, name) = entry.split_once('\t')?;
+                Some((name, meta.split(' ').nth(1) == Some("tree")))
+            })
+            .collect();
+        for path in &untracked {
+            let parts: Vec<&str> = path.split('/').collect();
+            for depth in 1..=parts.len() {
+                let Some(is_tree) = listed.get(parts[..depth].join("/").as_str()) else {
+                    break;
+                };
+                if depth == parts.len() || !is_tree {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    /// D137: `dirty_tree_not_reset` when `dir` holds an untracked file `target` would overwrite.
+    async fn refuse_untracked_under(
+        &self,
+        dir: &str,
+        path: &Path,
+        target: &str,
+    ) -> Result<(), IsolateError> {
+        if self.untracked_base_tracks(dir, target).await? {
+            return Err(IsolateError::Refused(dirty_tree_not_reset(path)));
         }
         Ok(())
     }
+
+    /// `git <args>…` in `dir` as htui (identity, no hook, no signing): a verb that writes a ref
+    /// log or a commit. Exit 0 required.
+    async fn git_as_htui(
+        &self,
+        verb: &'static str,
+        dir: &str,
+        args: &[&str],
+    ) -> Result<(), IsolateError> {
+        let mut all: Vec<&str> = NO_HOOKS.iter().chain(&COMMIT_CONFIG).copied().collect();
+        all.extend(args);
+        let argv = IDENTITY_ARGV
+            .iter()
+            .map(|arg| (*arg).to_owned())
+            .chain(git_in(dir, &all))
+            .collect();
+        let out = self.exec(verb, argv).await?;
+        if out.ok() {
+            return Ok(());
+        }
+        Err(IsolateError::Git(target_git_failed(
+            verb,
+            dir,
+            &last_stderr_line(&out),
+        )))
+    }
+
+    /// `reset --hard <target>` in `dir`, with `Cli::reset_hard`'s post-condition: `HEAD` at the
+    /// target and the tree clean.
+    async fn reset_hard(&self, dir: &str, target: &str) -> Result<(), IsolateError> {
+        self.git_as_htui("reset --hard", dir, &["reset", "--hard", "--quiet", target])
+            .await?;
+        if self.head(dir).await? != target || self.is_dirty(dir).await? {
+            return Err(IsolateError::Git(format!(
+                "reset --hard in {dir} on the target broke its post-condition: it left a tree \
+                 that is not at the target or not clean"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Where `htui/<step>` points in `dir`, or `None` when the step never labelled it.
+    async fn label_of(&self, dir: &str, step: StepId) -> Result<Option<String>, IsolateError> {
+        self.rev(dir, &format!("refs/heads/{}", label(step))).await
+    }
+
+    /// D26's label, `git::create_branch` over the channel: `htui/<step>` made at `target`; one
+    /// already there is tolerated (a `capture` that runs twice) and one elsewhere is a `Git`
+    /// error.
+    async fn create_label(
+        &self,
+        dir: &str,
+        step: StepId,
+        target: &str,
+    ) -> Result<(), IsolateError> {
+        let name = format!("refs/heads/{}", label(step));
+        match self.label_of(dir, step).await? {
+            Some(at) if at == target => return Ok(()),
+            Some(at) => {
+                return Err(IsolateError::Git(format!(
+                    "cannot create {name} in {dir} on the target: it names {at}"
+                )));
+            }
+            None => {}
+        }
+        self.git_as_htui(
+            "update-ref",
+            dir,
+            &["update-ref", "-m", "htui: label", &name, target, ""],
+        )
+        .await
+    }
+
+    /// `git::labels_between` over the channel: the steps whose `htui/<s>` label lies on the
+    /// first-parent line of `base..head` in `dir`, a `worktree` step's unmoved branch point
+    /// excepted (MOD-125 M3 F1), and the run branch never counted.
+    async fn labels_between(
+        &self,
+        dir: &str,
+        base: &str,
+        head: &str,
+    ) -> Result<Vec<String>, IsolateError> {
+        if base == head {
+            return Ok(Vec::new());
+        }
+        let hidden = format!("^{base}");
+        let line = self
+            .git_ok(
+                "rev-list",
+                dir,
+                &["rev-list", "--first-parent", head, &hidden, "--"],
+            )
+            .await?;
+        let range: BTreeSet<&str> = line.lines().map(str::trim).collect();
+        let refs = self
+            .git_ok(
+                "for-each-ref",
+                dir,
+                &[
+                    "for-each-ref",
+                    "--format=%(objectname) %(refname)",
+                    "refs/heads/htui/",
+                ],
+            )
+            .await?;
+        let mut labels = Vec::new();
+        for entry in refs.lines() {
+            let Some((target, name)) = entry.trim().split_once(' ') else {
+                continue;
+            };
+            // A step's label is `htui/<step>`; the clone's own checkout, `htui/run/<run>`, is
+            // on every line and is no step's.
+            let Some(step) = name
+                .strip_prefix("refs/heads/htui/")
+                .filter(|step| !step.contains('/'))
+            else {
+                continue;
+            };
+            if range.contains(target) && !self.unmoved_branch_point(dir, name, target).await? {
+                labels.push(step.to_owned());
+            }
+        }
+        labels.sort();
+        Ok(labels)
+    }
+
+    /// `git.rs`'s `unmoved_branch_point`: the branch's newest reflog line is the `branch: Created
+    /// from` one `worktree add -b` wrote, and it still points there. No reflog is not one.
+    async fn unmoved_branch_point(
+        &self,
+        dir: &str,
+        name: &str,
+        target: &str,
+    ) -> Result<bool, IsolateError> {
+        let out = self
+            .git(
+                "log",
+                dir,
+                &[
+                    "log",
+                    "--walk-reflogs",
+                    "-n1",
+                    "--format=%H %gs",
+                    name,
+                    "--",
+                ],
+            )
+            .await?;
+        if !out.ok() {
+            return Ok(false);
+        }
+        Ok(out
+            .stdout
+            .trim()
+            .split_once(' ')
+            .is_some_and(|(at, subject)| {
+                at == target && subject.starts_with("branch: Created from")
+            }))
+    }
+
+    /// `real.rs`'s `prepare_in_place` over the channel (plan D24, D29): the clone is the tree.
+    /// `shared_serialized` takes D43's guard first, and a slot resets each clone to the group
+    /// base (D56, D72); `local` refuses a slot and, on a target, a dirty clone (P26b).
+    async fn prepare_in_place(
+        &self,
+        run: RunId,
+        step: StepId,
+        scope: &[RepoId],
+        mode: Isolation,
+        slot: Option<FanoutSlot<'_>>,
+    ) -> Result<Prepared, IsolateError> {
+        let places = scope
+            .iter()
+            .map(|repo| self.clone_of(*repo))
+            .collect::<Result<Vec<_>, _>>()?;
+        if mode == Isolation::SharedSerialized {
+            self.acquire(run, step, scope.to_vec()).await;
+        }
+        if let Some(slot) = slot {
+            if mode == Isolation::Local {
+                return Err(IsolateError::Refused(local_cannot_fan_out()));
+            }
+            self.reset_to_slot_base(&places, slot).await?;
+        }
+
+        let mut trees = Vec::with_capacity(places.len());
+        for place in &places {
+            let before = match slot {
+                Some(slot) => slot_base(slot, place)?,
+                None => self.head(&place.clone).await?,
+            };
+            let dirty = self.is_dirty(&place.clone).await?;
+            if dirty && mode == Isolation::Local {
+                return Err(IsolateError::Refused(dirty_primary_tree()));
+            }
+            trees.push(PreparedTree {
+                tree: RunStepTree {
+                    run_step_id: step,
+                    repo_id: place.repo,
+                    mode,
+                    path: self.root.join(&place.clone).to_string_lossy().into_owned(),
+                    base_ref: before.clone(),
+                    dirty,
+                },
+                before_hash: before,
+            });
+        }
+
+        // D28: the session runs in the first clone of the scope; every other one is an extra
+        // directory beside it.
+        let cwd = match places.first() {
+            Some(place) => self.root.join(&place.clone),
+            None => self.root.join(self.make_steps_dir(step).await?),
+        };
+        let extra_dirs = trees
+            .iter()
+            .map(|prepared| PathBuf::from(&prepared.tree.path))
+            .filter(|path| !path.starts_with(&cwd))
+            .collect();
+        Ok(Prepared {
+            trees,
+            cwd,
+            extra_dirs,
+        })
+    }
+
+    /// `real.rs`'s `reset_to_slot_base`: every clone's dirtiness read before any is reset, then
+    /// each clean clone off the base `reset --hard` to it.
+    async fn reset_to_slot_base(
+        &self,
+        places: &[&PlaceRepo],
+        slot: FanoutSlot<'_>,
+    ) -> Result<(), IsolateError> {
+        let mut targets = Vec::with_capacity(places.len());
+        for place in places {
+            let base = slot_base(slot, place)?;
+            let path = self.root.join(&place.clone);
+            if self.is_dirty(&place.clone).await? {
+                return Err(IsolateError::Refused(dirty_tree_not_reset(&path)));
+            }
+            if self.head(&place.clone).await? == base {
+                continue;
+            }
+            self.refuse_untracked_under(&place.clone, &path, &base)
+                .await?;
+            targets.push((place, base));
+        }
+        for (place, base) in targets {
+            self.reset_hard(&place.clone, &base).await?;
+        }
+        Ok(())
+    }
+
+    /// `real.rs`'s `capture_in_place`: the clone's `HEAD`, and D26's label for the serialised
+    /// mode.
+    async fn capture_in_place(
+        &self,
+        step: StepId,
+        tree: &RunStepTree,
+    ) -> Result<Option<String>, IsolateError> {
+        let clone = self.clone_of(tree.repo_id)?.clone.clone();
+        let after = self.head(&clone).await?;
+        if after == tree.base_ref {
+            return Ok(None);
+        }
+        if tree.mode == Isolation::SharedSerialized {
+            self.create_label(&clone, step, &after).await?;
+        }
+        Ok(Some(after))
+    }
+
+    async fn capture_rows(
+        &self,
+        step: StepId,
+        trees: &[RunStepTree],
+    ) -> Result<Vec<RunStepCommit>, IsolateError> {
+        let mut commits = Vec::with_capacity(trees.len());
+        for tree in trees {
+            let after = match tree.mode {
+                Isolation::Local | Isolation::SharedSerialized => {
+                    self.capture_in_place(step, tree).await?
+                }
+                Isolation::Worktree | Isolation::Copy => self.capture_worktree(step, tree).await?,
+            };
+            commits.push(RunStepCommit {
+                run_step_id: step,
+                repo_id: tree.repo_id,
+                before_hash: tree.base_ref.clone(),
+                after_hash: after,
+            });
+        }
+        Ok(commits)
+    }
+
+    /// `real.rs`'s `reconcile_in_place`: `local` is the identity; `shared_serialized` answers its
+    /// label, and with siblings puts a clean clone a sibling left back at the winner's label.
+    async fn reconcile_in_place(
+        &self,
+        step: StepId,
+        tree: &RunStepTree,
+        siblings: &[StepId],
+    ) -> Result<Option<String>, IsolateError> {
+        let clone = self.clone_of(tree.repo_id)?.clone.clone();
+        let head = self.head(&clone).await?;
+        if tree.mode == Isolation::Local {
+            return Ok((head != tree.base_ref).then_some(head));
+        }
+        let label = self.label_of(&clone, step).await?;
+        let target = label.clone().unwrap_or_else(|| tree.base_ref.clone());
+        if head == target {
+            return Ok((head != tree.base_ref).then_some(head));
+        }
+        if siblings.is_empty() {
+            return Err(IsolateError::Refused(primary_moved(&head)));
+        }
+        if self.is_dirty(&clone).await? {
+            return Err(IsolateError::Refused(dirty_primary_tree()));
+        }
+        let mut left_by_us = head == tree.base_ref;
+        for sibling in siblings {
+            if left_by_us {
+                break;
+            }
+            left_by_us = self.label_of(&clone, *sibling).await?.as_deref() == Some(&*head);
+        }
+        if !left_by_us {
+            return Err(IsolateError::Refused(primary_moved(&head)));
+        }
+        let path = self.root.join(&clone);
+        self.refuse_untracked_under(&clone, &path, &target).await?;
+        self.reset_hard(&clone, &target).await?;
+        Ok(label.filter(|label| *label != tree.base_ref))
+    }
+
+    /// `real.rs`'s `premerge_repo` over the channel: every part in plan order.
+    async fn premerge_repo(
+        &self,
+        tree: &RunStepTree,
+        parts: &[PartTip],
+    ) -> Result<RepoPremerge, IsolateError> {
+        let place = self.clone_of(tree.repo_id)?;
+        let in_place = matches!(tree.mode, Isolation::Local | Isolation::SharedSerialized);
+        let dir = if in_place {
+            place.clone.clone()
+        } else {
+            self.rel(Path::new(&tree.path))?
+        };
+        let mut stopped = false;
+        let mut entries = Vec::with_capacity(parts.len());
+        for part in parts {
+            let tip = committed_tip(part, tree.repo_id).map(|(_, tip)| tip);
+            let merge = match &tip {
+                None => PartMerge::NoCommits,
+                Some(_) if stopped => PartMerge::NotAttempted,
+                Some(tip) => {
+                    let merge = self
+                        .premerge_part(tree.repo_id, in_place, &dir, part.step, tip)
+                        .await?;
+                    stopped = matches!(merge, PartMerge::Conflicted { .. });
+                    merge
+                }
+            };
+            entries.push(PartPremerge {
+                step: part.step,
+                key: part.key.clone(),
+                tip,
+                merge,
+            });
+        }
+        Ok(RepoPremerge {
+            repo_id: tree.repo_id,
+            name: place.name.clone(),
+            head: self.head(&dir).await?,
+            parts: entries,
+        })
+    }
+
+    /// `real.rs`'s `premerge_part`: `Contained` when `tip` is already an ancestor of `dir`'s
+    /// `HEAD`, else a `--no-ff` merge onto it; an in-place tree holds the clone's admin lock from
+    /// the `HEAD` read through the merge's post-condition (D70, D136).
+    async fn premerge_part(
+        &self,
+        repo: RepoId,
+        in_place: bool,
+        dir: &str,
+        part: StepId,
+        tip: &str,
+    ) -> Result<PartMerge, IsolateError> {
+        let _admin = if in_place {
+            Some(self.admin_guard(repo).await)
+        } else {
+            None
+        };
+        let head = self.head(dir).await?;
+        if self.is_ancestor(dir, tip, &head).await? {
+            return Ok(PartMerge::Contained);
+        }
+        Ok(
+            match self
+                .merge_no_ff(dir, &premerge_message(part), &head, tip)
+                .await?
+            {
+                Merge::Merged(commit) => PartMerge::Merged { commit },
+                Merge::Conflicted(paths) => PartMerge::Conflicted { paths },
+            },
+        )
+    }
+
+    /// `Cli::name_only` over the channel: `before..after`'s names, and whether the list was cut
+    /// at [`DIFF_CAP`].
+    async fn name_only(
+        &self,
+        dir: &str,
+        before: &str,
+        after: &str,
+    ) -> Result<(Vec<String>, bool), IsolateError> {
+        let out = self
+            .git(
+                "diff",
+                dir,
+                &[
+                    "diff",
+                    "--no-color",
+                    "--name-only",
+                    "-z",
+                    "--no-renames",
+                    "--no-ext-diff",
+                    "--no-textconv",
+                    before,
+                    after,
+                    "--",
+                ],
+            )
+            .await?;
+        if !out.ok() {
+            return Err(IsolateError::Git(target_git_failed(
+                "diff",
+                dir,
+                &last_stderr_line(&out),
+            )));
+        }
+        let cut = out.stdout_bytes > OUTPUT_TAIL as u64;
+        Ok((
+            nul_names(&out.stdout, cut),
+            out.stdout_bytes > DIFF_CAP as u64,
+        ))
+    }
+
+    /// `real.rs`'s `unmerged_in` over the clone, which holds every tree's objects: a part fails
+    /// when its tip is not an ancestor of the head's descendant, or when its own paths miss
+    /// `<part before>..<descendant>`'s; an empty or cut own list, or a cut merged one, exempts
+    /// the path half (P-6).
+    async fn unmerged_in(
+        &self,
+        head: &RunStepCommit,
+        parts: &[PartTip],
+        failing: &mut BTreeSet<StepId>,
+    ) -> Result<(), IsolateError> {
+        let descendant = head
+            .after_hash
+            .clone()
+            .unwrap_or_else(|| head.before_hash.clone());
+        let clone = self.clone_of(head.repo_id)?.clone.clone();
+        for part in parts {
+            let Some((commit, tip)) = committed_tip(part, head.repo_id) else {
+                continue;
+            };
+            if !self.is_ancestor(&clone, &tip, &descendant).await? {
+                failing.insert(part.step);
+                continue;
+            }
+            let (own, cut) = self.name_only(&clone, &commit.before_hash, &tip).await?;
+            if own.is_empty() || cut {
+                continue;
+            }
+            let (merged, cut) = self
+                .name_only(&clone, &commit.before_hash, &descendant)
+                .await?;
+            if cut {
+                continue;
+            }
+            let merged: BTreeSet<&str> = merged.iter().map(String::as_str).collect();
+            if !own.iter().any(|path| merged.contains(path.as_str())) {
+                failing.insert(part.step);
+            }
+        }
+        Ok(())
+    }
+
+    /// `real.rs`'s `reset`: every in-place row checked before any is written (D114); a moved
+    /// `shared_serialized` row is labelled and `reset --hard` to its base, a moved `local` one
+    /// refused (A-6). `worktree` rows are skipped unread (OQ-8).
+    async fn reset_rows(
+        &self,
+        step: StepId,
+        trees: &[RunStepTree],
+    ) -> Result<ResetReport, IsolateError> {
+        let name = label(step);
+        let mut report = ResetReport::default();
+        let mut planned = Vec::new();
+        for tree in trees {
+            if !matches!(tree.mode, Isolation::SharedSerialized | Isolation::Local) {
+                continue;
+            }
+            let path = PathBuf::from(&tree.path);
+            let clone = self.clone_of(tree.repo_id)?.clone.clone();
+            if self.is_dirty(&clone).await? {
+                report
+                    .refused
+                    .push((tree.repo_id, dirty_tree_not_reset(&path)));
+                continue;
+            }
+            let head = self.head(&clone).await?;
+            if head == tree.base_ref {
+                continue;
+            }
+            if tree.mode == Isolation::Local {
+                report
+                    .refused
+                    .push((tree.repo_id, local_moved(&path, &head, &tree.base_ref)));
+                continue;
+            }
+            if self.untracked_base_tracks(&clone, &tree.base_ref).await? {
+                report
+                    .refused
+                    .push((tree.repo_id, dirty_tree_not_reset(&path)));
+                continue;
+            }
+            match self.label_of(&clone, step).await? {
+                Some(target) if target != head => report
+                    .refused
+                    .push((tree.repo_id, label_conflict(&name, &target, &head))),
+                found => planned.push((tree, clone, path, head, found.is_none())),
+            }
+        }
+        if !report.refused.is_empty() || planned.is_empty() {
+            return Ok(report);
+        }
+
+        // D138: what a later row's failure must still say was moved.
+        let mut done = Vec::new();
+        for (tree, clone, path, head, create) in planned {
+            if create {
+                self.create_label(&clone, step, &head)
+                    .await
+                    .map_err(|err| part_way(err, &done))?;
+            }
+            report.labelled.push((tree.repo_id, head.clone()));
+            self.reset_hard(&clone, &tree.base_ref)
+                .await
+                .map_err(|err| part_way(err, &done))?;
+            done.push((tree.repo_id, path, head, tree.base_ref.clone()));
+        }
+        Ok(report)
+    }
+
+    /// `real.rs`'s `refuse_moved`: each `shared_serialized` row of a stopped step is where the
+    /// step left it: `HEAD` descends from `base_ref`, and no other step's label lies on the
+    /// first-parent line of `base_ref..HEAD`.
+    async fn refuse_moved(&self, step: StepId, rows: &[&RunStepTree]) -> Result<(), IsolateError> {
+        let own = step.to_string();
+        for tree in rows {
+            let clone = self.clone_of(tree.repo_id)?.clone.clone();
+            let head = self.head(&clone).await?;
+            let mut moved = !self.is_ancestor(&clone, &tree.base_ref, &head).await?;
+            if !moved {
+                moved = self
+                    .labels_between(&clone, &tree.base_ref, &head)
+                    .await?
+                    .iter()
+                    .any(|label| *label != own);
+            }
+            if moved {
+                return Err(IsolateError::Refused(moved_while_stopped(
+                    Path::new(&tree.path),
+                    &head,
+                    &tree.base_ref,
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The slot's base for `place`'s repo (D54(a)), or `no_slot_base`.
+fn slot_base(slot: FanoutSlot<'_>, place: &PlaceRepo) -> Result<String, IsolateError> {
+    slot.base
+        .get(&place.repo)
+        .cloned()
+        .ok_or_else(|| IsolateError::Refused(no_slot_base(&place.name)))
 }
 
 /// D54(c): each repository's text under a `# repo <name>` line (`real.rs`'s helper).
@@ -1121,26 +1896,35 @@ impl Isolator for ChannelIsolator {
         isolation: Isolation,
         slot: Option<FanoutSlot<'a>>,
     ) -> IsolatorFuture<'a, Prepared> {
-        Box::pin(self.prepare_trees(run, step, scope, isolation, slot))
+        Box::pin(async move {
+            match isolation {
+                Isolation::Local | Isolation::SharedSerialized => {
+                    let prepared = self
+                        .prepare_in_place(run, step, scope, isolation, slot)
+                        .await;
+                    if prepared.is_err() {
+                        // No row names a refused prepare, so no capture would release its guard.
+                        self.release_step(step);
+                    }
+                    prepared
+                }
+                Isolation::Worktree | Isolation::Copy => {
+                    self.prepare_trees(run, step, scope, isolation, slot).await
+                }
+            }
+        })
     }
 
+    /// A-1: a `shared_serialized` step's guard is released here, on the error path too.
     fn capture<'a>(
         &'a self,
         step: StepId,
         trees: &'a [RunStepTree],
     ) -> IsolatorFuture<'a, Vec<RunStepCommit>> {
         Box::pin(async move {
-            Self::refuse_in_place(trees, "capture in place")?;
-            let mut commits = Vec::with_capacity(trees.len());
-            for tree in trees {
-                commits.push(RunStepCommit {
-                    run_step_id: step,
-                    repo_id: tree.repo_id,
-                    before_hash: tree.base_ref.clone(),
-                    after_hash: self.capture_worktree(step, tree).await?,
-                });
-            }
-            Ok(commits)
+            let captured = self.capture_rows(step, trees).await;
+            self.release_step(step);
+            captured
         })
     }
 
@@ -1234,82 +2018,124 @@ impl Isolator for ChannelIsolator {
         &'a self,
         winner: StepId,
         trees: &'a [RunStepTree],
-        _siblings: &'a [StepId],
+        siblings: &'a [StepId],
         onto: Option<RunBranches<'a>>,
     ) -> IsolatorFuture<'a, Vec<RunStepCommit>> {
         Box::pin(async move {
             if onto.is_some() {
                 return Err(IsolateError::Refused(not_on_target("reconcile_onto")));
             }
-            Self::refuse_in_place(trees, "reconcile in place")?;
             let mut commits = Vec::with_capacity(trees.len());
             for tree in trees {
+                let after = match tree.mode {
+                    Isolation::Local | Isolation::SharedSerialized => {
+                        self.reconcile_in_place(winner, tree, siblings).await?
+                    }
+                    Isolation::Worktree | Isolation::Copy => {
+                        self.reconcile_worktree(winner, tree).await?
+                    }
+                };
                 commits.push(RunStepCommit {
                     run_step_id: winner,
                     repo_id: tree.repo_id,
                     before_hash: tree.base_ref.clone(),
-                    after_hash: self.reconcile_worktree(winner, tree).await?,
+                    after_hash: after,
                 });
             }
             Ok(commits)
         })
     }
 
+    /// MOD-139 M3 D3: one entry per tree row, every part in plan order.
     fn premerge<'a>(
         &'a self,
         _step: StepId,
-        _trees: &'a [RunStepTree],
-        _parts: &'a [PartTip],
+        trees: &'a [RunStepTree],
+        parts: &'a [PartTip],
     ) -> IsolatorFuture<'a, PremergeReport> {
-        Box::pin(std::future::ready(Err(IsolateError::Refused(
-            not_on_target("premerge"),
-        ))))
+        Box::pin(async move {
+            let mut repos = Vec::with_capacity(trees.len());
+            for tree in trees {
+                repos.push(self.premerge_repo(tree, parts).await?);
+            }
+            Ok(PremergeReport { repos })
+        })
     }
 
+    /// MOD-139 M3 D6: the parts no head holds, in plan order.
     fn unmerged<'a>(
         &'a self,
         _step: StepId,
         _trees: &'a [RunStepTree],
-        _heads: &'a [RunStepCommit],
-        _parts: &'a [PartTip],
+        heads: &'a [RunStepCommit],
+        parts: &'a [PartTip],
     ) -> IsolatorFuture<'a, Vec<StepId>> {
-        Box::pin(std::future::ready(Err(IsolateError::Refused(
-            not_on_target("unmerged"),
-        ))))
+        Box::pin(async move {
+            let mut failing = BTreeSet::new();
+            for head in heads {
+                self.unmerged_in(head, parts, &mut failing).await?;
+            }
+            Ok(parts
+                .iter()
+                .map(|part| part.step)
+                .filter(|step| failing.contains(step))
+                .collect())
+        })
     }
 
-    /// `Ok`: the run's `release` removes the container and its volume next.
-    fn cleanup<'a>(&'a self, _run: RunId, _trees: &'a [RunStepTree]) -> IsolatorFuture<'a, ()> {
-        Box::pin(std::future::ready(Ok(())))
+    /// D43's guards of the run are released; the run's `release` removes the container and its
+    /// volume next.
+    fn cleanup<'a>(&'a self, run: RunId, _trees: &'a [RunStepTree]) -> IsolatorFuture<'a, ()> {
+        Box::pin(async move {
+            self.release_run(run);
+            Ok(())
+        })
     }
 
-    /// OQ-8: `worktree` rows are never touched; the in-place rows are not the target's yet.
+    /// D92, D114, D121: every in-place row checked before any is written; `worktree` rows are
+    /// never touched (OQ-8).
     fn reset<'a>(
         &'a self,
-        _step: StepId,
+        step: StepId,
         trees: &'a [RunStepTree],
     ) -> IsolatorFuture<'a, ResetReport> {
-        Box::pin(std::future::ready(
-            Self::refuse_in_place(trees, "reset in place").map(|()| ResetReport::default()),
-        ))
+        Box::pin(self.reset_rows(step, trees))
     }
 
-    /// No guard is held for a `worktree` row.
-    fn release<'a>(&'a self, _run: RunId) -> IsolatorFuture<'a, ()> {
-        Box::pin(std::future::ready(Ok(())))
+    /// D99: the run's guards dropped; no tree is touched.
+    fn release<'a>(&'a self, run: RunId) -> IsolatorFuture<'a, ()> {
+        Box::pin(async move {
+            self.release_run(run);
+            Ok(())
+        })
     }
 
-    /// No guard is held for a `worktree` row; the in-place rows are not the target's yet.
+    /// MOD-125 M3 D5a: the guard for the `shared_serialized` rows, then `refuse_moved` under it;
+    /// a refusal or a failed read releases what the call took. Other rows are not read.
     fn reacquire<'a>(
         &'a self,
-        _run: RunId,
-        _step: StepId,
+        run: RunId,
+        step: StepId,
         trees: &'a [RunStepTree],
     ) -> IsolatorFuture<'a, ()> {
-        Box::pin(std::future::ready(Self::refuse_in_place(
-            trees,
-            "reacquire in place",
-        )))
+        Box::pin(async move {
+            let shared: Vec<&RunStepTree> = trees
+                .iter()
+                .filter(|tree| tree.mode == Isolation::SharedSerialized)
+                .collect();
+            if shared.is_empty() {
+                return Ok(());
+            }
+            // A step reacquired while it still holds its guard must not wait on itself.
+            self.release_step(step);
+            self.acquire(run, step, shared.iter().map(|tree| tree.repo_id).collect())
+                .await;
+            let checked = self.refuse_moved(step, &shared).await;
+            if checked.is_err() {
+                self.release_step(step);
+            }
+            checked
+        })
     }
 
     /// Never reaches a run's isolator: a landing is pushed from this box.

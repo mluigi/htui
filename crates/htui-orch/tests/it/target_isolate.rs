@@ -737,7 +737,7 @@ async fn target_isolate_paths_at_answers_held_paths_in_request_order() {
 }
 
 /// P26: `base` reads each clone's `HEAD`; a repo with no clone and a tree outside the root are
-/// refused, and the in-place modes are not the target's.
+/// refused.
 #[tokio::test]
 async fn target_isolate_base_and_the_refusals() {
     let Some(cli) = skip_without_git!() else {
@@ -791,18 +791,6 @@ async fn target_isolate_base_and_the_refusals() {
             if *why == not_under_root(Path::new("/elsewhere/core"))),
         "{refused:?}"
     );
-
-    let refused = isolator
-        .prepare(
-            world.run,
-            StepId::new(),
-            &[world.repo],
-            Isolation::Local,
-            None,
-        )
-        .await
-        .expect_err("in place is not the target's yet");
-    assert!(matches!(refused, IsolateError::Refused(_)), "{refused:?}");
 
     let empty = isolator
         .prepare(world.run, StepId::new(), &[], Isolation::Worktree, None)
@@ -967,5 +955,750 @@ mod target_verify {
         assert!(report.truncated);
         assert!(report.output.len() <= OUTPUT_TAIL);
         assert!(report.output.ends_with("123456789\n"));
+    }
+}
+
+// MOD-44 M2 T5 (plan P26b): the in-place modes and the divided integrate in the run's clone.
+
+mod in_place {
+    use std::collections::BTreeMap;
+    use std::path::Path;
+    use std::time::Duration;
+
+    use htui_core::model::{
+        Isolation, PartMerge, PartPremerge, RepoPremerge, RunStepCommit, RunStepTree, StepId,
+    };
+    use htui_orch::isolate::real::{
+        dirty_primary_tree, dirty_tree_not_reset, local_cannot_fan_out, local_moved,
+        moved_while_stopped,
+    };
+    use htui_orch::isolate::{FanoutSlot, IsolateError, Isolator, PartTip, ResetReport};
+    use htui_orch::skip_without_git;
+    use htui_orch::target::isolate::ChannelIsolator;
+    use htui_orch::target::ops::run_branch;
+
+    use super::{NAME, World, rows, world};
+
+    /// Long enough to see a prepare is waiting; never a deadline anything races.
+    const WAITS: Duration = Duration::from_millis(300);
+    /// A bound on what must finish, so a lost release fails rather than hangs.
+    const FINISHES: Duration = Duration::from_secs(60);
+
+    fn slot(index: i32, base: &BTreeMap<htui_core::model::RepoId, String>) -> FanoutSlot<'_> {
+        FanoutSlot {
+            index,
+            width: 2,
+            base,
+        }
+    }
+
+    impl World {
+        /// A `worktree` part from the run's base: `files` committed (none: no commit), captured.
+        async fn part(
+            &self,
+            isolator: &ChannelIsolator,
+            key: &str,
+            files: &[(&str, &str)],
+        ) -> PartTip {
+            let step = StepId::new();
+            let base = BTreeMap::from([(self.repo, self.base.clone())]);
+            let made = self
+                .prepare(isolator, step, Isolation::Worktree, Some(slot(0, &base)))
+                .await;
+            if !files.is_empty() {
+                self.commit(&self.step_dir(step).join(NAME), files, key);
+            }
+            self.captured_part(isolator, key, step, rows(&made)).await
+        }
+
+        async fn captured_part(
+            &self,
+            isolator: &ChannelIsolator,
+            key: &str,
+            step: StepId,
+            trees: Vec<RunStepTree>,
+        ) -> PartTip {
+            let commits = isolator.capture(step, &trees).await.expect("captured");
+            PartTip {
+                step,
+                key: key.to_owned(),
+                trees,
+                commits,
+            }
+        }
+
+        fn head(&self, dir: &Path) -> String {
+            self.git(dir, &["rev-parse", "HEAD"])
+        }
+
+        fn label(&self, step: StepId) -> Option<String> {
+            let out = Self::oracle_git(
+                &self.oracle_home,
+                &self.clone_dir(),
+                &[
+                    "rev-parse",
+                    "--verify",
+                    "--quiet",
+                    &format!("refs/heads/htui/{step}"),
+                ],
+            );
+            out.status.success().then(|| {
+                String::from_utf8(out.stdout)
+                    .expect("utf-8")
+                    .trim()
+                    .to_owned()
+            })
+        }
+
+        fn mid_merge(&self, dir: &Path) -> bool {
+            Path::new(&self.git(dir, &["rev-parse", "--absolute-git-dir"]))
+                .join("MERGE_HEAD")
+                .exists()
+        }
+
+        /// `git merge` as a session would run it, `extra` before the tip.
+        fn merge(&self, dir: &Path, extra: &[&str], tip: &str) -> String {
+            let mut args = vec![
+                "-c",
+                "user.name=Agent",
+                "-c",
+                "user.email=agent@localhost",
+                "merge",
+                "--quiet",
+                "--no-ff",
+                "--no-edit",
+            ];
+            args.extend(extra);
+            args.push(tip);
+            self.git(dir, &args);
+            self.head(dir)
+        }
+    }
+
+    fn refused(err: &IsolateError, want: &str) -> bool {
+        matches!(err, IsolateError::Refused(why) if why == want)
+    }
+
+    fn tip(part: &PartTip) -> String {
+        part.commits[0]
+            .after_hash
+            .clone()
+            .expect("the part committed")
+    }
+
+    /// P26b: a `local` tree is the clone itself; a step's commit lands on the run branch and
+    /// `capture` answers it; reconcile is the identity; a dirty clone and a slot are refused.
+    #[tokio::test]
+    async fn target_isolate_local_works_in_the_clone_on_the_run_branch() {
+        let Some(cli) = skip_without_git!() else {
+            return;
+        };
+        let world = world(&cli).await;
+        let isolator = world.isolator();
+        let clone = world.clone_dir();
+        let step = StepId::new();
+
+        let prepared = world.prepare(&isolator, step, Isolation::Local, None).await;
+        assert_eq!(prepared.cwd, clone);
+        assert!(prepared.extra_dirs.is_empty());
+        assert_eq!(prepared.trees.len(), 1);
+        assert_eq!(prepared.trees[0].before_hash, world.base);
+        assert_eq!(
+            prepared.trees[0].tree,
+            RunStepTree {
+                run_step_id: step,
+                repo_id: world.repo,
+                mode: Isolation::Local,
+                path: clone.to_string_lossy().into_owned(),
+                base_ref: world.base.clone(),
+                dirty: false,
+            }
+        );
+
+        let tip = world.commit(&clone, &[("a", "work\n")], "the step's work");
+        assert_eq!(
+            world.git(&clone, &["symbolic-ref", "HEAD"]),
+            format!("refs/heads/{}", run_branch(world.run)),
+            "the step committed on the run branch"
+        );
+        let captured = isolator
+            .capture(step, &rows(&prepared))
+            .await
+            .expect("capture reads the clone");
+        assert_eq!(
+            captured,
+            [RunStepCommit {
+                run_step_id: step,
+                repo_id: world.repo,
+                before_hash: world.base.clone(),
+                after_hash: Some(tip.clone()),
+            }]
+        );
+        assert_eq!(world.label(step), None, "local writes no label");
+        let reconciled = isolator
+            .reconcile_onto(step, &rows(&prepared), &[], None)
+            .await
+            .expect("reconcile in place");
+        assert_eq!(reconciled, captured, "reconcile in place is the identity");
+        assert_eq!(world.head(&clone), tip);
+
+        std::fs::write(clone.join("f"), "edited\n").expect("the file is written");
+        let err = isolator
+            .prepare(
+                world.run,
+                StepId::new(),
+                &[world.repo],
+                Isolation::Local,
+                None,
+            )
+            .await
+            .expect_err("a dirty clone");
+        assert!(refused(&err, &dirty_primary_tree()), "{err:?}");
+
+        let base = BTreeMap::from([(world.repo, world.base.clone())]);
+        let err = isolator
+            .prepare(
+                world.run,
+                StepId::new(),
+                &[world.repo],
+                Isolation::Local,
+                Some(slot(0, &base)),
+            )
+            .await
+            .expect_err("local never fans out");
+        assert!(refused(&err, &local_cannot_fan_out()), "{err:?}");
+    }
+
+    /// P26b, D43, A-1: a `shared_serialized` step holds the clone from its prepare to its capture,
+    /// so a sibling's prepare waits; capture labels the step's work.
+    #[tokio::test]
+    async fn target_isolate_shared_serialized_holds_the_clone_from_prepare_to_capture() {
+        let Some(cli) = skip_without_git!() else {
+            return;
+        };
+        let world = world(&cli).await;
+        let isolator = world.isolator();
+        let clone = world.clone_dir();
+
+        let first = StepId::new();
+        let held = world
+            .prepare(&isolator, first, Isolation::SharedSerialized, None)
+            .await;
+        assert_eq!(held.cwd, clone);
+        assert_eq!(held.trees[0].tree.mode, Isolation::SharedSerialized);
+        assert_eq!(held.trees[0].tree.path, clone.to_string_lossy());
+
+        let second = StepId::new();
+        let scope = [world.repo];
+        let mut waiting =
+            isolator.prepare(world.run, second, &scope, Isolation::SharedSerialized, None);
+        assert!(
+            tokio::time::timeout(WAITS, &mut waiting).await.is_err(),
+            "the sibling waits for the first's capture"
+        );
+
+        let tip = world.commit(&clone, &[("a", "one\n")], "the first's work");
+        let captured = isolator
+            .capture(first, &rows(&held))
+            .await
+            .expect("capture reads the clone");
+        assert_eq!(captured[0].after_hash.as_deref(), Some(tip.as_str()));
+        assert_eq!(
+            world.label(first).as_deref(),
+            Some(tip.as_str()),
+            "D26's label"
+        );
+        let again = isolator
+            .capture(first, &rows(&held))
+            .await
+            .expect("a second capture tolerates its own label");
+        assert_eq!(again, captured);
+
+        let next = tokio::time::timeout(FINISHES, waiting)
+            .await
+            .expect("the capture released the clone")
+            .expect("the sibling is prepared");
+        assert_eq!(next.trees[0].before_hash, tip);
+        let idle = isolator
+            .capture(second, &rows(&next))
+            .await
+            .expect("capture reads the clone");
+        assert_eq!(idle[0].after_hash, None);
+        assert_eq!(world.label(second), None);
+    }
+
+    /// D56, D72: a slot resets a clean clone to the group base, the earlier sibling's work kept
+    /// under its label; a dirty clone is refused untouched, and the refusal releases the guard.
+    #[tokio::test]
+    async fn target_isolate_shared_serialized_slot_resets_to_the_base_and_refuses_a_dirty_clone() {
+        let Some(cli) = skip_without_git!() else {
+            return;
+        };
+        let world = world(&cli).await;
+        let isolator = world.isolator();
+        let clone = world.clone_dir();
+        let base = BTreeMap::from([(world.repo, world.base.clone())]);
+
+        let first = StepId::new();
+        let made = world
+            .prepare(
+                &isolator,
+                first,
+                Isolation::SharedSerialized,
+                Some(slot(0, &base)),
+            )
+            .await;
+        let tip = world.commit(&clone, &[("a", "one\n")], "the first's work");
+        isolator
+            .capture(first, &rows(&made))
+            .await
+            .expect("captured");
+
+        let second = StepId::new();
+        let made = world
+            .prepare(
+                &isolator,
+                second,
+                Isolation::SharedSerialized,
+                Some(slot(1, &base)),
+            )
+            .await;
+        assert_eq!(made.trees[0].before_hash, world.base);
+        assert!(!made.trees[0].tree.dirty);
+        assert_eq!(world.head(&clone), world.base, "the slot reset the clone");
+        assert_eq!(world.git(&clone, &["status", "--porcelain"]), "");
+        assert_eq!(world.label(first).as_deref(), Some(tip.as_str()));
+        isolator
+            .capture(second, &rows(&made))
+            .await
+            .expect("captured");
+
+        world.commit(&clone, &[("b", "moved\n")], "a sibling's work");
+        std::fs::write(clone.join("f"), "edited\n").expect("the file is written");
+        let err = isolator
+            .prepare(
+                world.run,
+                StepId::new(),
+                &[world.repo],
+                Isolation::SharedSerialized,
+                Some(slot(0, &base)),
+            )
+            .await
+            .expect_err("a dirty clone is not reset");
+        assert!(refused(&err, &dirty_tree_not_reset(&clone)), "{err:?}");
+        assert_eq!(
+            std::fs::read_to_string(clone.join("f")).expect("the file reads"),
+            "edited\n"
+        );
+        assert_ne!(world.head(&clone), world.base, "nothing was reset");
+
+        world.git(&clone, &["checkout", "--", "f"]);
+        let after = tokio::time::timeout(
+            FINISHES,
+            isolator.prepare(
+                world.run,
+                StepId::new(),
+                &[world.repo],
+                Isolation::SharedSerialized,
+                None,
+            ),
+        )
+        .await
+        .expect("the refused prepare released its guard")
+        .expect("prepared");
+        assert_eq!(after.trees.len(), 1);
+    }
+
+    /// D92, D114, D121: `reset` refuses a dirty row, refuses a moved `local` row and then touches
+    /// no row at all, and otherwise labels a moved `shared_serialized` row and resets it.
+    #[tokio::test]
+    async fn target_isolate_reset_labels_and_resets_a_moved_row_all_or_nothing() {
+        let Some(cli) = skip_without_git!() else {
+            return;
+        };
+        let world = world(&cli).await;
+        let isolator = world.isolator();
+        let clone = world.clone_dir();
+        let step = StepId::new();
+        let made = world
+            .prepare(&isolator, step, Isolation::SharedSerialized, None)
+            .await;
+        let shared = rows(&made);
+        let tip = world.commit(&clone, &[("a", "one\n")], "the step's work");
+
+        std::fs::write(clone.join("f"), "edited\n").expect("the file is written");
+        let report = isolator.reset(step, &shared).await.expect("a report");
+        assert_eq!(
+            report,
+            ResetReport {
+                labelled: Vec::new(),
+                refused: vec![(world.repo, dirty_tree_not_reset(&clone))],
+            }
+        );
+        assert_eq!(world.head(&clone), tip);
+        world.git(&clone, &["checkout", "--", "f"]);
+
+        let mut both = shared.clone();
+        both.push(RunStepTree {
+            mode: Isolation::Local,
+            ..shared[0].clone()
+        });
+        let report = isolator.reset(step, &both).await.expect("a report");
+        assert_eq!(
+            report,
+            ResetReport {
+                labelled: Vec::new(),
+                refused: vec![(world.repo, local_moved(&clone, &tip, &world.base))],
+            }
+        );
+        assert_eq!(world.head(&clone), tip, "one refusal touches no row");
+        assert_eq!(world.label(step), None);
+
+        let report = isolator.reset(step, &shared).await.expect("a report");
+        assert_eq!(
+            report,
+            ResetReport {
+                labelled: vec![(world.repo, tip.clone())],
+                refused: Vec::new(),
+            }
+        );
+        assert_eq!(world.head(&clone), world.base);
+        assert_eq!(world.label(step).as_deref(), Some(tip.as_str()));
+        assert_eq!(world.git(&clone, &["status", "--porcelain"]), "");
+        let report = isolator.reset(step, &shared).await.expect("a report");
+        assert_eq!(report, ResetReport::default(), "a row at its base is left");
+    }
+
+    /// MOD-125 M3 D5a: `reacquire` admits the step's own commits and holds the clone again; a
+    /// clone another step's label moved while it was stopped is refused, and released.
+    #[tokio::test]
+    async fn target_isolate_reacquire_refuses_a_clone_that_moved_while_stopped() {
+        let Some(cli) = skip_without_git!() else {
+            return;
+        };
+        let world = world(&cli).await;
+        let isolator = world.isolator();
+        let clone = world.clone_dir();
+        let step = StepId::new();
+        let made = world
+            .prepare(&isolator, step, Isolation::SharedSerialized, None)
+            .await;
+        let trees = rows(&made);
+        world.commit(&clone, &[("a", "one\n")], "the step's own work");
+        isolator.release(world.run).await.expect("released");
+        // A `worktree` step's branch point on the line is no walk of the clone (MOD-125 M3 F1).
+        let branched = StepId::new();
+        let made = world
+            .prepare(&isolator, branched, Isolation::Worktree, None)
+            .await;
+        isolator
+            .capture(branched, &rows(&made))
+            .await
+            .expect("captured");
+        assert!(world.label(branched).is_some(), "the branch point stays");
+
+        isolator
+            .reacquire(world.run, step, &trees)
+            .await
+            .expect("the step's own commits and a branch point are admitted");
+        let scope = [world.repo];
+        let mut waiting = isolator.prepare(
+            world.run,
+            StepId::new(),
+            &scope,
+            Isolation::SharedSerialized,
+            None,
+        );
+        assert!(
+            tokio::time::timeout(WAITS, &mut waiting).await.is_err(),
+            "reacquire holds the clone"
+        );
+        drop(waiting);
+        isolator.release(world.run).await.expect("released");
+
+        let other = StepId::new();
+        let foreign = world.commit(&clone, &[("b", "other\n")], "another walk");
+        world.git(
+            &clone,
+            &[
+                "update-ref",
+                "-m",
+                "htui: label",
+                &format!("refs/heads/htui/{other}"),
+                &foreign,
+            ],
+        );
+        let err = isolator
+            .reacquire(world.run, step, &trees)
+            .await
+            .expect_err("another step moved the clone");
+        assert!(
+            refused(&err, &moved_while_stopped(&clone, &foreign, &world.base)),
+            "{err:?}"
+        );
+        tokio::time::timeout(
+            FINISHES,
+            isolator.prepare(
+                world.run,
+                StepId::new(),
+                &[world.repo],
+                Isolation::SharedSerialized,
+                None,
+            ),
+        )
+        .await
+        .expect("the refusal released the clone")
+        .expect("prepared");
+    }
+
+    /// MOD-139 M3 D3 on the target: each part in plan order is `Merged`, `NoCommits` or
+    /// `Contained`; the first conflict is aborted and every later committed part of the repo is
+    /// `NotAttempted`.
+    #[tokio::test]
+    async fn target_isolate_premerge_merges_in_plan_order_and_stops_at_the_first_conflict() {
+        let Some(cli) = skip_without_git!() else {
+            return;
+        };
+        let world = world(&cli).await;
+        let isolator = world.isolator();
+
+        let merged = world
+            .part(&isolator, "a", &[("f", "one\n"), ("a", "a\n")])
+            .await;
+        let empty = world.part(&isolator, "b", &[]).await;
+        // A part whose tip an earlier merge already took in.
+        let contained_step = StepId::new();
+        let contained = PartTip {
+            step: contained_step,
+            key: "c".to_owned(),
+            trees: Vec::new(),
+            commits: vec![RunStepCommit {
+                run_step_id: contained_step,
+                ..merged.commits[0].clone()
+            }],
+        };
+        let conflicting = world.part(&isolator, "d", &[("f", "two\n")]).await;
+        let later = world.part(&isolator, "e", &[("e", "e\n")]).await;
+        let last_empty = world.part(&isolator, "g", &[]).await;
+        let parts = [
+            merged.clone(),
+            empty.clone(),
+            contained.clone(),
+            conflicting.clone(),
+            later.clone(),
+            last_empty.clone(),
+        ];
+
+        let integrate = StepId::new();
+        let base = BTreeMap::from([(world.repo, world.base.clone())]);
+        let made = world
+            .prepare(
+                &isolator,
+                integrate,
+                Isolation::Worktree,
+                Some(slot(0, &base)),
+            )
+            .await;
+        let tree = world.step_dir(integrate).join(NAME);
+        let report = isolator
+            .premerge(integrate, &rows(&made), &parts)
+            .await
+            .expect("the pre-merge runs");
+
+        let head = world.head(&tree);
+        assert_eq!(
+            world.git(&tree, &["log", "-1", "--format=%P|%s|%an <%ae>"]),
+            format!(
+                "{} {}|htui: premerge {}|htui <htui@localhost>",
+                world.base,
+                tip(&merged),
+                merged.step
+            )
+        );
+        let entry = |part: &PartTip, tip: Option<String>, merge: PartMerge| PartPremerge {
+            step: part.step,
+            key: part.key.clone(),
+            tip,
+            merge,
+        };
+        assert_eq!(
+            report.repos,
+            [RepoPremerge {
+                repo_id: world.repo,
+                name: NAME.to_owned(),
+                head: head.clone(),
+                parts: vec![
+                    entry(
+                        &merged,
+                        Some(tip(&merged)),
+                        PartMerge::Merged {
+                            commit: head.clone()
+                        }
+                    ),
+                    entry(&empty, None, PartMerge::NoCommits),
+                    entry(&contained, Some(tip(&merged)), PartMerge::Contained),
+                    entry(
+                        &conflicting,
+                        Some(tip(&conflicting)),
+                        PartMerge::Conflicted {
+                            paths: vec!["f".to_owned()]
+                        }
+                    ),
+                    entry(&later, Some(tip(&later)), PartMerge::NotAttempted),
+                    entry(&last_empty, None, PartMerge::NoCommits),
+                ],
+            }]
+        );
+        assert!(!world.mid_merge(&tree), "the conflict is aborted");
+        assert_eq!(world.git(&tree, &["status", "--porcelain"]), "");
+    }
+
+    /// MOD-139 M3 D3: an in-place integrate's pre-merge merges into the clone itself.
+    #[tokio::test]
+    async fn target_isolate_premerge_in_place_merges_into_the_clone() {
+        let Some(cli) = skip_without_git!() else {
+            return;
+        };
+        let world = world(&cli).await;
+        let isolator = world.isolator();
+        let clone = world.clone_dir();
+        let part = world.part(&isolator, "a", &[("a", "a\n")]).await;
+
+        let integrate = StepId::new();
+        let made = world
+            .prepare(&isolator, integrate, Isolation::Local, None)
+            .await;
+        let report = isolator
+            .premerge(integrate, &rows(&made), std::slice::from_ref(&part))
+            .await
+            .expect("the pre-merge runs");
+        let head = world.head(&clone);
+        assert_eq!(
+            world.git(&clone, &["log", "-1", "--format=%P"]),
+            format!("{} {}", world.base, tip(&part))
+        );
+        assert_eq!(report.repos.len(), 1);
+        assert_eq!(report.repos[0].head, head);
+        assert_eq!(
+            report.repos[0].parts[0].merge,
+            PartMerge::Merged { commit: head }
+        );
+        assert!(
+            isolator
+                .premerge(integrate, &[], std::slice::from_ref(&part))
+                .await
+                .expect("no tree, no work")
+                .repos
+                .is_empty()
+        );
+    }
+
+    /// MOD-139 M3 D6 on the target: a part whose tip integrate's head does not hold, and one whose
+    /// paths the integrate's range lost, are named in plan order; a part with no paths, or with
+    /// more names than `DIFF_CAP` holds, is exempt from the path half.
+    #[tokio::test]
+    async fn target_isolate_unmerged_names_lost_parts_and_exempts_the_cut() {
+        let Some(cli) = skip_without_git!() else {
+            return;
+        };
+        let world = world(&cli).await;
+        let isolator = world.isolator();
+        let base = BTreeMap::from([(world.repo, world.base.clone())]);
+
+        let kept = world.part(&isolator, "kept", &[("p1", "one\n")]).await;
+        let lost = world.part(&isolator, "lost", &[("p2", "two\n")]).await;
+        let absent = world.part(&isolator, "absent", &[("p3", "three\n")]).await;
+        let nothing = world.part(&isolator, "nothing", &[]).await;
+
+        // A part with no paths: an empty commit.
+        let pathless = StepId::new();
+        let made = world
+            .prepare(
+                &isolator,
+                pathless,
+                Isolation::Worktree,
+                Some(slot(0, &base)),
+            )
+            .await;
+        let dir = world.step_dir(pathless).join(NAME);
+        world.git(
+            &dir,
+            &[
+                "-c",
+                "user.name=Agent",
+                "-c",
+                "user.email=agent@localhost",
+                "commit",
+                "--quiet",
+                "--allow-empty",
+                "-m",
+                "nothing",
+            ],
+        );
+        let pathless = world
+            .captured_part(&isolator, "pathless", pathless, rows(&made))
+            .await;
+
+        // A part whose own name list is longer than `DIFF_CAP`.
+        let wide = StepId::new();
+        let made = world
+            .prepare(&isolator, wide, Isolation::Worktree, Some(slot(0, &base)))
+            .await;
+        let dir = world.step_dir(wide).join(NAME);
+        let many = dir.join("many");
+        std::fs::create_dir_all(&many).expect("a directory");
+        for index in 0..800 {
+            std::fs::write(many.join(format!("{}-{index:04}", "n".repeat(90))), "x\n")
+                .expect("the file is written");
+        }
+        world.git(&dir, &["add", "--", "many"]);
+        world.git(
+            &dir,
+            &[
+                "-c",
+                "user.name=Agent",
+                "-c",
+                "user.email=agent@localhost",
+                "commit",
+                "--quiet",
+                "-m",
+                "wide",
+            ],
+        );
+        let wide = world
+            .captured_part(&isolator, "wide", wide, rows(&made))
+            .await;
+
+        let integrate = StepId::new();
+        let made = world
+            .prepare(
+                &isolator,
+                integrate,
+                Isolation::Worktree,
+                Some(slot(0, &base)),
+            )
+            .await;
+        let tree = world.step_dir(integrate).join(NAME);
+        world.merge(&tree, &[], &tip(&kept));
+        for part in [&lost, &pathless, &wide] {
+            world.merge(&tree, &["-s", "ours"], &tip(part));
+        }
+        let trees = rows(&made);
+        let heads = isolator.capture(integrate, &trees).await.expect("captured");
+        let parts = [kept, lost.clone(), absent.clone(), nothing, pathless, wide];
+
+        let failing = isolator
+            .unmerged(integrate, &trees, &heads, &parts)
+            .await
+            .expect("the post-check runs");
+        assert_eq!(failing, [lost.step, absent.step]);
+
+        assert!(
+            isolator
+                .unmerged(integrate, &trees, &[], &parts)
+                .await
+                .expect("no head, no check")
+                .is_empty()
+        );
     }
 }
