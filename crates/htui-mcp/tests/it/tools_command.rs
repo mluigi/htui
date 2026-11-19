@@ -13,6 +13,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use chrono::{TimeDelta, Utc};
+use htui_agent::placement::LaunchDecorator;
+use htui_agent::placement::testkit::Hop;
 use htui_core::clock::TestClock;
 use htui_core::fixtures::ids;
 use htui_core::model::{
@@ -25,6 +27,7 @@ use htui_mcp::channel::{Address, Token};
 use htui_mcp::protocol::CallResult;
 use htui_mcp::{ENV_ADDR, ENV_TOKEN, McpClient, McpHost, RELAY_VERSION};
 use htui_orch::tools::{ToolHost, ToolLease, ToolScope};
+use htui_orch::verify::{CommandShell, PlacedShell};
 use htui_store::Backend;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -1149,4 +1152,232 @@ async fn repo_refusals_name_the_choices_and_queue_nothing() {
         escaping.text
     );
     assert!(rows(&store).await.is_empty(), "no refusal queued a row");
+}
+
+// -- MOD-44 P29a: a session whose commands run somewhere else ---------------------------------
+
+/// A live session on `scope` whose `command_run` goes through a [`PlacedShell`] over `hop`, and
+/// its initialised in-process client.
+async fn open_placed(
+    host: &McpHost<Backend>,
+    scope: ToolScope,
+    hop: &Arc<Hop>,
+) -> (ToolLease, McpClient) {
+    let shell: Arc<dyn CommandShell> =
+        Arc::new(PlacedShell::new(Arc::clone(hop) as Arc<dyn LaunchDecorator>));
+    let lease = host.open_placed(scope, Some(shell)).expect("a lease");
+    let mut client = host
+        .client(&lease.spec.env[ENV_TOKEN])
+        .expect("a live session");
+    client.initialize().await.expect("initialize");
+    (lease, client)
+}
+
+/// An RFC 3339 deadline `seconds` from now.
+fn deadline(seconds: i64) -> String {
+    (Utc::now() + TimeDelta::seconds(seconds)).to_rfc3339()
+}
+
+/// P29a: a placed `command_run` runs through the shell in the mapped directory (the session's
+/// `cwd` joined with the asked one), and its row and log are written as for a local call.
+#[tokio::test]
+async fn a_placed_command_runs_through_its_shell_and_keeps_its_row_and_log() {
+    let dir = tempfile::tempdir().expect("a scratch cwd");
+    std::fs::create_dir(dir.path().join("sub")).expect("a subdirectory");
+    let store = MemStore::demo();
+    let host = host(&store);
+    let hop = Hop::new();
+    let (_lease, mut client) = open_placed(&host, scope(dir.path(), true), &hop).await;
+
+    let answer = ok(&client
+        .call(
+            "command_run",
+            json!({"class": "build", "command": "echo hello; echo oops >&2; pwd -P; exit 2", "cwd": "sub"}),
+        )
+        .await
+        .expect("the call"));
+    assert_eq!(answer["exit_code"], json!(2), "{answer}");
+    assert_eq!(answer["status"], json!("done"));
+    let output = answer["output"].as_str().expect("output");
+    let sub = dir.path().join("sub");
+    let here = sub.canonicalize().expect("canonical");
+    assert!(
+        output.contains("hello\n")
+            && output.contains("oops\n")
+            && output.contains(here.to_str().expect("utf-8")),
+        "{output}"
+    );
+    let runs: Vec<_> = hop
+        .wraps()
+        .into_iter()
+        .filter(|wrap| wrap.launch.command == "sh")
+        .collect();
+    assert_eq!(runs.len(), 1, "the command went through the shell");
+    assert_eq!(runs[0].cwd, sub, "in the mapped directory");
+    assert!(runs[0].launch.env.is_empty(), "with no environment (P22)");
+
+    let id = answer["command_run_id"].as_str().expect("the row's id");
+    let stored = row(&store, id).await;
+    assert_eq!(
+        (
+            stored.status,
+            stored.exit_code,
+            stored.box_id,
+            stored.cwd.as_str()
+        ),
+        (
+            CommandRunStatus::Done,
+            Some(2),
+            ids::BOX,
+            sub.to_str().expect("utf-8")
+        )
+    );
+    assert_eq!(stored.output.as_deref(), Some(output));
+    let log = ok(&client
+        .call("command_output_read", json!({"command_run_id": id}))
+        .await
+        .expect("the call"));
+    assert_eq!(log["status"], json!("done"), "{log}");
+    assert_eq!(log["text"], json!(output));
+}
+
+/// P29a: a placed `command_start` streams into the live log `command_output_read` reads while
+/// it runs, and `command_cancel` kills the group there.
+#[tokio::test]
+async fn a_placed_start_is_read_live_and_cancel_kills_the_remote_group() {
+    const PATTERN: &str = "sleep 30.7321";
+    let dir = tempfile::tempdir().expect("a scratch cwd");
+    let store = MemStore::demo();
+    let host = host(&store);
+    let hop = Hop::new();
+    let (_lease, mut client) = open_placed(&host, scope(dir.path(), true), &hop).await;
+
+    let started = ok(&client
+        .call(
+            "command_start",
+            json!({"class": "build", "command": format!("echo one; echo ready-7321; {PATTERN}")}),
+        )
+        .await
+        .expect("the call"));
+    let id = started["command_run_id"].as_str().expect("the row's id");
+    let seen = ok(&client
+        .call(
+            "command_wait",
+            json!({"command_run_id": id, "deadline": deadline(30), "pattern": "^ready-\\d+$"}),
+        )
+        .await
+        .expect("the call"));
+    assert_eq!(seen["matched"], json!(true), "{seen}");
+    let live = ok(&client
+        .call("command_output_read", json!({"command_run_id": id}))
+        .await
+        .expect("the call"));
+    assert_eq!(live["status"], json!("running"), "{live}");
+    assert_eq!(live["text"], json!("one\nready-7321\n"));
+    until_alive(PATTERN).await;
+
+    let kills = hop.kills();
+    let answer = ok(&client
+        .call("command_cancel", json!({"command_run_id": id}))
+        .await
+        .expect("the call"));
+    assert_eq!(answer["status"], json!("cancelled"), "{answer}");
+    assert!(hop.kills() > kills, "the cancel killed the remote group");
+    until_gone(PATTERN).await;
+    assert_eq!(row(&store, id).await.status, CommandRunStatus::Cancelled);
+}
+
+/// P29a: a placed `command_run`'s timeout kills the group there, a background `sleep` too.
+#[tokio::test]
+async fn a_placed_timeout_kills_the_remote_group() {
+    const PATTERN: &str = "sleep 30.7322";
+    let dir = tempfile::tempdir().expect("a scratch cwd");
+    let store = MemStore::demo();
+    let host = host(&store);
+    let hop = Hop::new();
+    let (_lease, mut client) = open_placed(&host, scope(dir.path(), true), &hop).await;
+
+    let answer = ok(&client
+        .call(
+            "command_run",
+            json!({"class": "test", "command": format!("{PATTERN} & {PATTERN}"), "timeout_secs": 1}),
+        )
+        .await
+        .expect("the call"));
+    assert_eq!(answer["status"], json!("failed"), "{answer}");
+    assert_eq!(answer["exit_code"], json!(null));
+    assert!(hop.kills() >= 1, "the remote group was killed");
+    until_gone(PATTERN).await;
+}
+
+/// P29a: a `cwd` that is not a directory there is refused with the local refusal's text, after
+/// one `is_dir` exec and before any row.
+#[tokio::test]
+async fn a_placed_cwd_that_is_not_a_directory_there_is_refused() {
+    let dir = tempfile::tempdir().expect("a scratch cwd");
+    let store = MemStore::demo();
+    let host = host(&store);
+    let hop = Hop::new();
+    let (_lease, mut client) = open_placed(&host, scope(dir.path(), true), &hop).await;
+
+    for tool in ["command_run", "command_start"] {
+        let answer = client
+            .call(
+                tool,
+                json!({"class": "run", "command": "true", "cwd": "missing"}),
+            )
+            .await
+            .expect("the call");
+        assert_eq!(
+            refused(&answer),
+            "refused: cwd `missing` is not a directory under the session's directory",
+            "{tool}"
+        );
+    }
+    let asked: Vec<_> = hop.wraps();
+    assert_eq!(asked.len(), 2, "one `is_dir` exec per call, no command");
+    assert!(
+        asked
+            .iter()
+            .all(|wrap| wrap.launch.command == "test" && wrap.cwd == dir.path().join("missing")),
+        "{asked:?}"
+    );
+    assert!(rows(&store).await.is_empty(), "nothing was queued");
+}
+
+/// P29a: a session opened with no shell runs here, as `open` does.
+#[tokio::test]
+async fn a_session_with_no_shell_runs_here() {
+    let dir = tempfile::tempdir().expect("a scratch cwd");
+    std::fs::create_dir(dir.path().join("sub")).expect("a subdirectory");
+    let store = MemStore::demo();
+    let host = host(&store);
+    let lease = host
+        .open_placed(scope(dir.path(), true), None)
+        .expect("a lease");
+    let mut client = host
+        .client(&lease.spec.env[ENV_TOKEN])
+        .expect("a live session");
+    client.initialize().await.expect("initialize");
+
+    let missing = client
+        .call(
+            "command_run",
+            json!({"class": "run", "command": "true", "cwd": "missing"}),
+        )
+        .await
+        .expect("the call");
+    assert_eq!(
+        refused(&missing),
+        "refused: cwd `missing` is not a directory under the session's directory"
+    );
+    let answer = ok(&client
+        .call(
+            "command_run",
+            json!({"class": "run", "command": "pwd -P", "cwd": "sub"}),
+        )
+        .await
+        .expect("the call"));
+    let sub = dir.path().join("sub").canonicalize().expect("canonical");
+    assert_eq!(answer["output"], json!(format!("{}\n", sub.display())));
 }

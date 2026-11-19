@@ -30,7 +30,7 @@ use tokio::sync::{Notify, watch};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-use super::command::{Checked, CommandArgs, Runner, Watch, check, class_limit, tick};
+use super::command::{Checked, CommandArgs, Runner, Watch, check, class_limit, confirm_dir, tick};
 use super::command_log::{
     LogBuffer, Mode, ScrubbedLog, SharedLog, compile, cut_head, scrub, slice, withheld,
 };
@@ -349,6 +349,7 @@ pub(crate) async fn start_call<H: htui_core::store::WorkerHost>(
 ) -> ToolResult {
     let session = ctx.session;
     let checked = check(args(arguments)?, &session.scope, session.scrubber.as_ref())?;
+    confirm_dir(&checked, session.shell.as_deref()).await?;
     let limit = class_limit(&ctx.host, &session.scope, checked.class()).await?;
     let id = start(session, checked, limit).await?;
     Ok(json!({"command_run_id": id, "status": "queued"}))
@@ -766,6 +767,7 @@ mod tests {
             caps: HostCaps { search: false },
             command_slot: Arc::new(tokio::sync::Semaphore::new(1)),
             commands: LiveCommands::default(),
+            shell: None,
         }
     }
 

@@ -6,7 +6,8 @@
 //! step on the session's box. [`Runner::run`] then asks for admission every
 //! [`COMMAND_ADMIT_POLL`] under the class limit D15 resolves per call, ticking
 //! progress (B-11; a tick never waits long on a client that does not read); runs through
-//! [`run_shell_with`] in the session's directory, its merged output streamed into a
+//! [`run_shell_with`] in the session's directory (or through the session's [`CommandShell`] when
+//! it runs elsewhere, MOD-44 P29a), its merged output streamed into a
 //! [`LogBuffer`] that is scrubbed and stored as the row's log before the row ends (MOD-152 D4),
 //! beating the claim every [`COMMAND_HEARTBEAT`] (a
 //! beat that answers `false` kills the child: the row was reaped or cancelled); scrubs the tail,
@@ -35,7 +36,7 @@ use htui_core::scrub::Scrubber;
 use htui_core::store::traits::COMMAND_HEARTBEAT;
 use htui_core::store::{StepFence, StoreError};
 use htui_orch::tools::{ExtraDirRefusal, ToolScope};
-use htui_orch::verify::{ShellEnd, ShellRun, run_shell_with};
+use htui_orch::verify::{CommandShell, ShellEnd, ShellRun, run_shell_with};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -180,6 +181,8 @@ pub(crate) struct Checked {
     stored_command: String,
     /// The directory it runs in.
     dir: PathBuf,
+    /// The `cwd` the call asked for, which [`confirm_dir`] checks is a directory.
+    asked_cwd: Option<String>,
     /// Seconds before it is killed, 1 to [`MAX_TIMEOUT_SECS`].
     timeout: u64,
 }
@@ -227,6 +230,7 @@ pub(crate) fn check(
         Some(name) => scope.extra_dir(name).map_err(repo_refusal)?,
     };
     let dir = directory(base, cwd.as_deref())?;
+    let asked_cwd = cwd;
     let timeout = timeout_secs.unwrap_or(MAX_TIMEOUT_SECS);
     if !(1..=MAX_TIMEOUT_SECS).contains(&timeout) {
         return Err(ToolError(format!(
@@ -241,8 +245,32 @@ pub(crate) fn check(
         command,
         stored_command,
         dir,
+        asked_cwd,
         timeout,
     })
+}
+
+/// OQ-7, MOD-44 P29a: refuses an asked `cwd` that is not a directory where the command runs: here,
+/// or through the session's `shell` (a run's container). The refusal reads the same either way.
+/// Called after [`check`] and before anything is queued.
+pub(crate) async fn confirm_dir(
+    checked: &Checked,
+    shell: Option<&dyn CommandShell>,
+) -> Result<(), ToolError> {
+    let Some(cwd) = checked.asked_cwd.as_deref() else {
+        return Ok(());
+    };
+    let there = match shell {
+        None => checked.dir.is_dir(),
+        Some(shell) => shell.is_dir(&checked.dir).await,
+    };
+    if there {
+        Ok(())
+    } else {
+        Err(ToolError(format!(
+            "refused: cwd `{cwd}` is not a directory under the session's directory"
+        )))
+    }
 }
 
 /// MOD-152 D11: why a `repo` named no directory, as the one-line refusal.
@@ -271,6 +299,7 @@ pub(crate) async fn call<H: htui_core::store::WorkerHost>(
 ) -> ToolResult {
     let session = ctx.session;
     let checked = check(args(arguments)?, &session.scope, session.scrubber.as_ref())?;
+    confirm_dir(&checked, session.shell.as_deref()).await?;
     // MOD-11 R1 L3: one call per session past this point, held until the call ends or is dropped.
     let _slot = Arc::clone(&session.command_slot)
         .try_acquire_owned()
@@ -353,6 +382,8 @@ pub(crate) struct Runner<S> {
     clock: Arc<dyn Clock>,
     /// The class limit admission asks under.
     limit: u32,
+    /// MOD-44 P29a: where the command runs when not here; `None` is [`run_shell_with`].
+    shell: Option<Arc<dyn CommandShell>>,
 }
 
 impl<S: htui_core::store::WorkerStore + Clone + Send + Sync + 'static> Runner<S> {
@@ -366,6 +397,7 @@ impl<S: htui_core::store::WorkerStore + Clone + Send + Sync + 'static> Runner<S>
             scrubber: Arc::clone(&session.scrubber),
             clock: Arc::clone(&session.clock),
             limit,
+            shell: session.shell.clone(),
         }
     }
 
@@ -383,6 +415,7 @@ impl<S: htui_core::store::WorkerStore + Clone + Send + Sync + 'static> Runner<S>
             command,
             stored_command,
             dir,
+            asked_cwd: _,
             timeout,
         } = checked;
         let store = &self.store;
@@ -480,7 +513,15 @@ impl<S: htui_core::store::WorkerStore + Clone + Send + Sync + 'static> Runner<S>
                 watch.wrote();
             }
         };
-        let ran = run_shell_with(&command, &dir, Duration::from_secs(timeout), beats, &sink).await;
+        let budget = Duration::from_secs(timeout);
+        let ran = match &self.shell {
+            Some(shell) => {
+                shell
+                    .run(&command, &dir, budget, Box::pin(beats), &sink)
+                    .await
+            }
+            None => run_shell_with(&command, &dir, budget, beats, &sink).await,
+        };
 
         let (status, exit_code) = match ran.ended {
             ShellEnd::Exited => (CommandRunStatus::Done, ran.exit_code),
@@ -682,7 +723,8 @@ fn class_limits(
     resolve_command_limits(stored, app)
 }
 
-/// OQ-7: the session's directory, or a relative path under it that exists, with no `..`.
+/// OQ-7: the session's directory, or a relative path under it with no `..` ([`confirm_dir`]
+/// checks it is a directory where the command runs).
 fn directory(base: &Path, cwd: Option<&str>) -> Result<PathBuf, ToolError> {
     let Some(cwd) = cwd else {
         return Ok(base.to_path_buf());
@@ -698,13 +740,7 @@ fn directory(base: &Path, cwd: Option<&str>) -> Result<PathBuf, ToolError> {
              without `..`"
         )));
     }
-    let joined = base.join(relative);
-    if !joined.is_dir() {
-        return Err(ToolError(format!(
-            "refused: cwd `{cwd}` is not a directory under the session's directory"
-        )));
-    }
-    Ok(joined)
+    Ok(base.join(relative))
 }
 
 /// The output as stored and answered: the reason a killed command ended, the truncation marker

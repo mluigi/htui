@@ -4025,6 +4025,14 @@ impl htui_orch::tools::ToolHost for SharedToolHost {
         self.0.open(scope)
     }
 
+    fn open_placed(
+        &self,
+        scope: htui_orch::tools::ToolScope,
+        shell: Option<Arc<dyn htui_orch::verify::CommandShell>>,
+    ) -> Result<htui_orch::tools::ToolLease, htui_orch::tools::ToolHostError> {
+        self.0.open_placed(scope, shell)
+    }
+
     fn close(&self) {}
 
     fn relay_address(&self) -> Result<Option<String>, htui_orch::tools::ToolHostError> {
@@ -9994,6 +10002,76 @@ mod tests {
             "the host's own rewrite"
         );
         assert_ne!(relayed, lease.spec, "the forward is not the default body");
+        drop(lease);
+        host.close();
+    }
+
+    /// MOD-44 P29a: the run runtime's view forwards `open_placed`, so a placed session's
+    /// `command_run` goes through the shell it was given.
+    #[tokio::test]
+    async fn the_shared_tool_host_forwards_open_placed() {
+        use htui_orch::tools::ToolHost as _;
+
+        /// A shell that runs nothing and says where it was asked to.
+        #[derive(Debug)]
+        struct Elsewhere;
+
+        impl htui_orch::verify::CommandShell for Elsewhere {
+            fn run<'a>(
+                &'a self,
+                command: &'a str,
+                _: &'a std::path::Path,
+                _: std::time::Duration,
+                _: std::pin::Pin<Box<dyn Future<Output = ()> + Send + 'a>>,
+                sink: &'a (dyn Fn(&[u8]) + Send + Sync),
+            ) -> std::pin::Pin<Box<dyn Future<Output = htui_orch::verify::ShellRun> + Send + 'a>>
+            {
+                Box::pin(async move {
+                    let said = format!("elsewhere: {command}\n");
+                    sink(said.as_bytes());
+                    htui_orch::verify::ShellRun {
+                        exit_code: Some(0),
+                        output: said,
+                        truncated: false,
+                        ended: htui_orch::verify::ShellEnd::Exited,
+                    }
+                })
+            }
+
+            fn is_dir<'a>(
+                &'a self,
+                _: &'a std::path::Path,
+            ) -> std::pin::Pin<Box<dyn Future<Output = bool> + Send + 'a>> {
+                Box::pin(async { true })
+            }
+        }
+
+        let host = Arc::new(htui_mcp::McpHost::new(demo()).expect("a tool host"));
+        let shared = SharedToolHost(Arc::clone(&host));
+        let scope = htui_orch::tools::ToolScope {
+            run_id: ids::RUN_2,
+            step_id: ids::STEP_R2_PRD,
+            command_queue: true,
+            ..tool_scope()
+        };
+        let lease = shared
+            .open_placed(scope, Some(Arc::new(Elsewhere)))
+            .expect("a lease");
+        let mut client = host
+            .client(&lease.spec.env[htui_mcp::ENV_TOKEN])
+            .expect("a live session");
+        client.initialize().await.expect("initialize");
+
+        let answer = client
+            .call(
+                "command_run",
+                serde_json::json!({"class": "run", "command": "true", "cwd": "only-there"}),
+            )
+            .await
+            .expect("the call");
+        assert!(!answer.is_error, "{}", answer.text);
+        let answer: Value = serde_json::from_str(&answer.text).expect("JSON");
+        assert_eq!(answer["output"], serde_json::json!("elsewhere: true\n"));
         drop(lease);
         host.close();
     }
