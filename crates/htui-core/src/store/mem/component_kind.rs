@@ -445,7 +445,11 @@ mod tests {
             assert_eq!(outcome.conflicted, ["postgres"], "apply {apply}");
             assert!(outcome.updated.is_empty(), "apply {apply}");
             assert!(outcome.kept_edited.is_empty(), "apply {apply}");
-            assert_eq!(seeded_postgres(&store).await, row, "apply {apply}: the row is unchanged");
+            assert_eq!(
+                seeded_postgres(&store).await,
+                row,
+                "apply {apply}: the row is unchanged"
+            );
         }
     }
 
