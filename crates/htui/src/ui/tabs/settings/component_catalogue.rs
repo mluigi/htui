@@ -206,9 +206,12 @@ pub struct ComponentCatalogueSection {
     notice: Option<Notice>,
     /// The last update's report, under the source row.
     last_report: Option<CatalogueUpdateReport>,
-    /// The read the update asked for is still to come: it keeps the report; the read after it
-    /// drops it.
-    report_survives_read: bool,
+    /// The `ComponentKinds` replies this section's own requests still owe: its reads, and a URL
+    /// save's (answered by a read). Replies arrive in request order.
+    reads_owed: usize,
+    /// The reads still to come that keep the update's report (MOD-117 M2 T6): the ones owed when
+    /// the update answered, then the read it asks for; once they are in, the next read drops it.
+    report_reads: usize,
     /// A kind just saved: the next read puts the cursor on it.
     follow: Option<ComponentKindId>,
     /// The list's `(lines, first line drawn)` as of the last render, for the pane's scrollbar.
@@ -365,7 +368,17 @@ impl ComponentCatalogueSection {
     /// Sends one write and holds the guard until its answer.
     fn send(&mut self, request: StoreRequest, ctx: &Ctx<'_>) {
         self.busy = Some(request.name());
+        if matches!(request, StoreRequest::SetComponentCatalogueUrl { .. }) {
+            // Its answer is a read.
+            self.reads_owed += 1;
+        }
         ctx.request(request);
+    }
+
+    /// Asks for the kinds again, counting the read owed.
+    fn read_again(&mut self, ctx: &Ctx<'_>) {
+        self.reads_owed += 1;
+        ctx.request(StoreRequest::ComponentKinds);
     }
 
     /// The stack of the current mode: the only place a mode maps to its keys.
@@ -543,8 +556,10 @@ impl ComponentCatalogueSection {
         self.state = state.cloned();
         self.read = true;
         self.unavailable = None;
-        if core::mem::take(&mut self.report_survives_read) {
-            // The read the update asked for: the report stays.
+        self.reads_owed = self.reads_owed.saturating_sub(1);
+        if self.report_reads > 0 {
+            // A read owed when the update answered, or the update's own: the report stays.
+            self.report_reads -= 1;
         } else {
             self.last_report = None;
         }
@@ -579,7 +594,7 @@ impl ComponentCatalogueSection {
         self.follow = Some(row.id);
         self.mode = Mode::Browsing;
         self.notice = Some(Notice::Info(format!("saved `{}`", row.slug)));
-        ctx.request(StoreRequest::ComponentKinds);
+        self.read_again(ctx);
     }
 
     /// An edit's token was spent: the open form reloads the kind as it is now and says so.
@@ -1108,7 +1123,7 @@ fn source_line(state: Option<&ComponentCatalogueState>, now: DateTime<Utc>) -> S
 
 /// An update's report on one line (D13): `added 2 · updated 3 · 14 versions · kept 1 edited ·
 /// failed: floci (…)`, with what else it did where it did anything.
-fn report_line(report: &CatalogueUpdateReport) -> String {
+pub(crate) fn report_line(report: &CatalogueUpdateReport) -> String {
     let outcome = &report.outcome;
     let versions: usize = outcome.versions_added.values().map(Vec::len).sum();
     let mut parts = vec![
@@ -1314,7 +1329,7 @@ impl SettingsSection for ComponentCatalogueSection {
                 }
                 self.kinds.retain(|kind| kind.id != *id);
                 self.clamp();
-                ctx.request(StoreRequest::ComponentKinds);
+                self.read_again(ctx);
             }
             StoreReply::ComponentCatalogueUpdated(report) => {
                 self.updating = false;
@@ -1326,10 +1341,13 @@ impl SettingsSection for ComponentCatalogueSection {
                     self.notice = None;
                 }
                 self.last_report = Some((**report).clone());
-                self.report_survives_read = true;
-                ctx.request(StoreRequest::ComponentKinds);
+                // The reads owed now land before the update's own, and keep the report too.
+                self.report_reads = self.reads_owed + 1;
+                self.read_again(ctx);
             }
             StoreReply::Failed { request, message } if *request == READ_NAME => {
+                self.reads_owed = self.reads_owed.saturating_sub(1);
+                self.report_reads = self.report_reads.saturating_sub(1);
                 self.kinds.clear();
                 self.state = None;
                 self.read = true;
@@ -1339,13 +1357,17 @@ impl SettingsSection for ComponentCatalogueSection {
             StoreReply::Failed { request, message } if *request == UPDATE_NAME => {
                 self.updating = false;
                 self.notice = Some(Notice::Error(message.clone()));
-                ctx.request(StoreRequest::ComponentKinds);
+                self.read_again(ctx);
             }
             StoreReply::Failed { request, message }
                 if REQUEST_NAMES[1..5].contains(request) && self.busy == Some(*request) =>
             {
                 // The store's sentence, bare (B-11); a form stays open over its text, the delete
-                // question closes.
+                // question closes. A refused URL save owes no read.
+                if *request == REQUEST_NAMES[4] {
+                    self.reads_owed = self.reads_owed.saturating_sub(1);
+                    self.report_reads = self.report_reads.saturating_sub(1);
+                }
                 self.busy = None;
                 self.follow = None;
                 if matches!(self.mode, Mode::Deleting { .. }) {
@@ -1713,6 +1735,50 @@ mod tests {
         bench.reply(&mut section, &read);
         let shown = lines(&bench, &section);
         assert!(shown[1].trim().starts_with("added 2"), "{shown:#?}");
+        bench.reply(&mut section, &read);
+        let shown = lines(&bench, &section);
+        assert_eq!(shown[1], "database", "the next read drops it: {shown:#?}");
+    }
+
+    /// MOD-117 M2 T6: a read another request asked for (the URL form's save, answered by a
+    /// read) lands between the update's answer and the read the update asks for: the report
+    /// stays through both, and only the read after the update's own drops it.
+    #[tokio::test]
+    async fn the_report_lives_until_the_updates_own_read() {
+        let (bench, mut section, kinds) = bench().await;
+        let (_, state) = demo().await;
+        bench.key(&mut section, "U");
+        assert_eq!(requests(&bench).len(), 1);
+        // The source row's `e`: the URL form, saved while the update runs.
+        bench.key(&mut section, "e");
+        assert!(
+            section.captures_input(),
+            "`e` on the source row opens the URL form"
+        );
+        type_text(&bench, &mut section, "https://example.test/components.toml");
+        bench.key(&mut section, "enter");
+        let sent = requests(&bench);
+        assert!(
+            matches!(
+                sent.as_slice(),
+                [StoreRequest::SetComponentCatalogueUrl { .. }]
+            ),
+            "{sent:?}"
+        );
+        bench.reply(
+            &mut section,
+            &StoreReply::ComponentCatalogueUpdated(Box::new(report())),
+        );
+        let read = StoreReply::ComponentKinds { kinds, state };
+        // The URL save's answer: a read the update did not ask for.
+        bench.reply(&mut section, &read);
+        let shown = lines(&bench, &section);
+        assert!(shown[1].trim().starts_with("added 2"), "{shown:#?}");
+        // The update's own read keeps it too.
+        bench.reply(&mut section, &read);
+        let shown = lines(&bench, &section);
+        assert!(shown[1].trim().starts_with("added 2"), "{shown:#?}");
+        // The next one drops it.
         bench.reply(&mut section, &read);
         let shown = lines(&bench, &section);
         assert_eq!(shown[1], "database", "the next read drops it: {shown:#?}");
