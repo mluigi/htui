@@ -10,7 +10,8 @@ use std::process::Output;
 use std::sync::{Arc, Mutex};
 
 use htui_agent::target_channel::{
-    ChannelFuture, ExecOutput, ExecSpec, STAND_IN_MARKER, StandInChannel, TargetChannel,
+    ChannelError, ChannelFuture, ExecOutput, ExecSpec, STAND_IN_MARKER, StandInChannel,
+    TargetChannel,
 };
 use htui_core::model::{
     Isolation, RepoId, RunId, RunStepCommit, RunStepTree, StepId, Target, TargetBinding, TargetId,
@@ -47,6 +48,32 @@ impl TargetChannel for Recording {
             .expect("no panic holds the lock")
             .push(spec.argv.clone());
         self.inner.exec(spec)
+    }
+}
+
+/// MOD-44 R1 O-M3: a channel that runs an argv containing `lose` on the target, then loses its
+/// answer (a dropped connection after the command ran); every other exec is the stand-in's.
+#[derive(Debug)]
+struct LosesAfter {
+    inner: StandInChannel,
+    lose: &'static str,
+}
+
+impl TargetChannel for LosesAfter {
+    fn describe(&self) -> String {
+        self.inner.describe()
+    }
+
+    fn exec<'a>(&'a self, spec: &'a ExecSpec) -> ChannelFuture<'a, ExecOutput> {
+        if !spec.argv.iter().any(|arg| arg == self.lose) {
+            return self.inner.exec(spec);
+        }
+        Box::pin(async move {
+            let _ran = self.inner.exec(spec).await;
+            Err(ChannelError::Unreachable(
+                "the target stopped answering".to_owned(),
+            ))
+        })
     }
 }
 
@@ -533,6 +560,66 @@ async fn target_isolate_reconcile_merges_into_the_run_branch_without_hooks() {
         matches!(&refused, IsolateError::Refused(why) if *why == not_on_target("reconcile_onto")),
         "{refused:?}"
     );
+}
+
+/// MOD-44 R1 O-M3: a conflicting merge whose answer the channel lost leaves no half-merge in the
+/// clone: it is aborted, best-effort, before the channel's error is answered.
+#[tokio::test]
+async fn target_isolate_a_merge_the_channel_lost_is_aborted() {
+    let Some(cli) = skip_without_git!() else {
+        return;
+    };
+    let world = world(&cli).await;
+    let isolator = world.isolator();
+    let clone = world.clone_dir();
+    let first = StepId::new();
+    let prepared = world
+        .prepare(&isolator, first, Isolation::Worktree, None)
+        .await;
+    world.commit(&world.step_dir(first).join(NAME), &[("f", "one\n")], "one");
+    isolator
+        .reconcile_onto(first, &rows(&prepared), &[], None)
+        .await
+        .expect("the winner merges");
+    let merge = world.git(&clone, &["rev-parse", "HEAD"]);
+    let second = StepId::new();
+    let base = BTreeMap::from([(world.repo, world.base.clone())]);
+    let slot = FanoutSlot {
+        index: 1,
+        width: 2,
+        base: &base,
+    };
+    let other = world
+        .prepare(&isolator, second, Isolation::Worktree, Some(slot))
+        .await;
+    world.commit(&world.step_dir(second).join(NAME), &[("f", "two\n")], "two");
+
+    for lose in ["--no-ff", "--diff-filter=U"] {
+        let lossy = ChannelIsolator::new(
+            Arc::new(LosesAfter {
+                inner: StandInChannel::new(&world.home),
+                lose,
+            }) as Arc<dyn TargetChannel>,
+            world.run,
+            world.home.clone(),
+            vec![world.place()],
+        );
+        let refused = lossy
+            .reconcile_onto(second, &rows(&other), &[], None)
+            .await
+            .expect_err("the merge's answer was lost");
+        assert!(
+            matches!(&refused, IsolateError::Git(why) if why.contains("the target stopped answering")),
+            "the channel's error is the answer ({lose}): {refused:?}"
+        );
+        let git_dir = PathBuf::from(world.git(&clone, &["rev-parse", "--absolute-git-dir"]));
+        assert!(
+            !git_dir.join("MERGE_HEAD").exists(),
+            "the merge is aborted ({lose})"
+        );
+        assert_eq!(world.git(&clone, &["rev-parse", "HEAD"]), merge);
+        assert_eq!(world.git(&clone, &["status", "--porcelain"]), "");
+    }
 }
 
 /// P26: `diff` and `changed_paths` read what `GixIsolator`'s read over the same commits: a step's
@@ -1551,6 +1638,59 @@ mod in_place {
         );
         assert!(!world.mid_merge(&tree), "the conflict is aborted");
         assert_eq!(world.git(&tree, &["status", "--porcelain"]), "");
+    }
+
+    /// MOD-44 R1 O-M3: a conflicting `premerge_part` merge whose answer the channel lost leaves no
+    /// half-merge in the worktree: it is aborted, best-effort, before the error is answered.
+    #[tokio::test]
+    async fn target_isolate_premerge_a_merge_the_channel_lost_is_aborted() {
+        let Some(cli) = skip_without_git!() else {
+            return;
+        };
+        let world = world(&cli).await;
+        let isolator = world.isolator();
+        let first = world.part(&isolator, "a", &[("f", "one\n")]).await;
+        let second = world.part(&isolator, "b", &[("f", "two\n")]).await;
+
+        let integrate = StepId::new();
+        let base = BTreeMap::from([(world.repo, world.base.clone())]);
+        let made = world
+            .prepare(
+                &isolator,
+                integrate,
+                Isolation::Worktree,
+                Some(slot(0, &base)),
+            )
+            .await;
+        let tree = world.step_dir(integrate).join(NAME);
+        isolator
+            .premerge(integrate, &rows(&made), std::slice::from_ref(&first))
+            .await
+            .expect("the first part merges");
+        let head = world.head(&tree);
+
+        for lose in ["--no-ff", "--diff-filter=U"] {
+            let lossy = ChannelIsolator::new(
+                std::sync::Arc::new(super::LosesAfter {
+                    inner: htui_agent::target_channel::StandInChannel::new(&world.home),
+                    lose,
+                }) as std::sync::Arc<dyn htui_agent::target_channel::TargetChannel>,
+                world.run,
+                world.home.clone(),
+                vec![world.place()],
+            );
+            let refused = lossy
+                .premerge(integrate, &rows(&made), std::slice::from_ref(&second))
+                .await
+                .expect_err("the merge's answer was lost");
+            assert!(
+                matches!(&refused, IsolateError::Git(why) if why.contains("the target stopped answering")),
+                "the channel's error is the answer ({lose}): {refused:?}"
+            );
+            assert!(!world.mid_merge(&tree), "the merge is aborted ({lose})");
+            assert_eq!(world.head(&tree), head);
+            assert_eq!(world.git(&tree, &["status", "--porcelain"]), "");
+        }
     }
 
     /// MOD-139 M3 D3: an in-place integrate's pre-merge merges into the clone itself.

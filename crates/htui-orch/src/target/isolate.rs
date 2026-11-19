@@ -946,7 +946,15 @@ impl ChannelIsolator {
             .map(|arg| (*arg).to_owned())
             .chain(git_in(dir, &args))
             .collect();
-        let merged = self.exec("merge", argv).await?;
+        // R1 O-M3: a channel error may come after the merge ran on the target, so a half-merge
+        // is aborted, best-effort, before the error is answered: no `MERGE_HEAD` is left behind.
+        let merged = match self.exec("merge", argv).await {
+            Ok(merged) => merged,
+            Err(err) => {
+                self.abort_merge_quietly(dir).await;
+                return Err(err);
+            }
+        };
         if merged.ok() {
             let read = self
                 .git_ok("rev-parse", dir, &["rev-parse", "HEAD", "HEAD^1", "HEAD^2"])
@@ -965,13 +973,20 @@ impl ChannelIsolator {
 
         // Read the conflicted paths before `--abort` throws the stage entries away.
         let conflicted = if merged.code == Some(1) {
-            let out = self
+            let out = match self
                 .git(
                     "diff",
                     dir,
                     &["diff", "--name-only", "-z", "--diff-filter=U"],
                 )
-                .await?;
+                .await
+            {
+                Ok(out) => out,
+                Err(err) => {
+                    self.abort_merge_quietly(dir).await;
+                    return Err(err);
+                }
+            };
             if out.ok() {
                 nul_names(&out.stdout, false)
             } else {
@@ -998,6 +1013,20 @@ impl ChannelIsolator {
             )));
         }
         Ok(Merge::Conflicted(conflicted))
+    }
+
+    /// R1 O-M3: `merge --abort` in `dir` after a channel error, whatever it answers: there may be
+    /// no merge to abort, and the error being answered says what went wrong.
+    async fn abort_merge_quietly(&self, dir: &str) {
+        match self.git("merge --abort", dir, &["merge", "--abort"]).await {
+            Ok(out) if out.ok() || out.stderr.contains("There is no merge to abort") => {}
+            Ok(out) => {
+                tracing::warn!(dir, stderr = %last_stderr_line(&out), "a merge the channel interrupted could not be aborted");
+            }
+            Err(err) => {
+                tracing::warn!(dir, %err, "a merge the channel interrupted could not be aborted");
+            }
+        }
     }
 
     /// The pruned names: the project's `copy_exclude`, or [`DEFAULT_COPY_EXCLUDE`].
