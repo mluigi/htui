@@ -8,6 +8,8 @@
 //!   whole process group inside the container.
 //! - [`container::DockerHost`] creates, starts, finds and removes a run's container and its
 //!   volumes on this box.
+//! - [`probe::probe_target`] probes a docker target from this box: this box's `htui` runs
+//!   `child-probe` inside the target's image, and [`probe::record_probe`] writes what it found.
 //! - `testkit` (feature `test-support`, Unix) is a fake docker CLI for tests without a daemon.
 //!
 //! Every name htui gives a container or a volume is derived ([`run_name`], [`home_volume`],
@@ -19,6 +21,7 @@ use htui_core::model::{RunId, TargetId};
 pub mod channel;
 pub mod cli;
 pub mod container;
+pub mod probe;
 #[cfg(all(feature = "test-support", unix))]
 pub mod testkit;
 
@@ -134,6 +137,28 @@ pub fn image_gone(target: &str, image: &str, digest: &str) -> String {
         "the image target {target} was probed in ({image}, {digest}) is no longer on this box: \
          probe target {target} again"
     )
+}
+
+/// This box's `htui`, mounted in `image`, did not run there; `line` is its last (escaped) line.
+/// A helper built against another libc than the image's fails this way.
+#[must_use]
+pub fn helper_cannot_run(image: &str, line: &str) -> String {
+    format!(
+        "this box's htui cannot run inside image {image}: {line}; the image needs a libc this \
+         build runs on"
+    )
+}
+
+/// The probe found no `git` in `image`, which every run's prepare needs.
+#[must_use]
+pub fn image_lacks_git(image: &str) -> String {
+    format!("image {image} has no git on its PATH: a run prepares its clone with git")
+}
+
+/// What `htui child-probe` printed could not be read as its report; `why` says how.
+#[must_use]
+pub fn probe_output_unreadable(why: &str) -> String {
+    format!("the probe inside the container answered no readable report: {why}")
 }
 
 /// `text` with every control character (C0, DEL, C1) and the two Unicode line separators

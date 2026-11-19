@@ -160,6 +160,18 @@ impl DockerHost {
         self.user
     }
 
+    /// The box whose containers and volumes this host makes and finds ([`LABEL_BOX`]).
+    #[must_use]
+    pub fn box_id(&self) -> BoxId {
+        self.box_id
+    }
+
+    /// This box's `htui`, bound read-only at [`HELPER_PATH`] in every container.
+    #[must_use]
+    pub fn helper(&self) -> &Path {
+        &self.helper
+    }
+
     /// The channel into `run`'s container, every exec at [`RUN_ROOT`].
     #[must_use]
     pub fn channel(&self, run: RunId) -> DockerChannel {
@@ -520,7 +532,7 @@ fn first_line(stderr: &str) -> &str {
 
 /// Whether docker's first line says no such `what` exists (`No such container: x`, `No such
 /// image: x`, `get x: no such volume`).
-fn says_no_such(stderr: &str, what: &str) -> bool {
+pub(super) fn says_no_such(stderr: &str, what: &str) -> bool {
     first_line(stderr)
         .to_ascii_lowercase()
         .contains(&format!("no such {what}"))
@@ -528,7 +540,7 @@ fn says_no_such(stderr: &str, what: &str) -> bool {
 
 /// A failed docker call as a sentence: docker's own failure when [`classify`] names one,
 /// else [`docker_failed`] with its first line (or its exit), escaped.
-fn failure(verb: &str, out: &ExecOutput, container: &str) -> String {
+pub(super) fn failure(verb: &str, out: &ExecOutput, container: &str) -> String {
     if let Some(err) = classify(out.code, &out.stderr, container) {
         return err.to_string();
     }

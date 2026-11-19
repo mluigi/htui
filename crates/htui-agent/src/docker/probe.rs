@@ -1,0 +1,597 @@
+//! The probe of a docker target from this box (MOD-44 plan P4, P12, P13, P14).
+//!
+//! [`probe_target`] starts a probe container from the target's image with this box's `htui`
+//! mounted at [`HELPER_PATH`], runs `htui child-probe` in it and reads its
+//! [`ChildProbeReport`]; [`record_probe`] writes what it found. The probe container is removed on
+//! every path, a cancelled probe included.
+
+use std::path::PathBuf;
+use std::time::Duration;
+
+use chrono::{DateTime, Utc};
+use htui_core::model::{
+    Agent, AgentBox, AgentId, BoxId, OsFamily, Target, TargetBinding, TargetProbe,
+    TargetProbeOutcome, image_digest_well_formed, target_not_bound,
+};
+use htui_core::store::{StoreError, WriteStore};
+
+use super::channel::DockerChannel;
+use super::cli::DockerCli;
+use super::container::{
+    Bind, ContainerSpec, DOCKER_TIMEOUT, DockerHost, DockerLocator, Started, failure,
+    login_command, says_no_such,
+};
+use super::{
+    HELPER_PATH, HOME_DIR, LABEL_BOX, LABEL_ROLE, LABEL_TARGET, ROLE_PROBE, docker_failed,
+    escape_controls, helper_cannot_run, home_volume, image_lacks_git, not_linux, probe_name,
+    probe_output_unreadable,
+};
+use crate::box_probe::child::{
+    CHILD_PROBE_PROTOCOL, ChildAgentOutcome, ChildProbeInput, ChildProbeReport,
+};
+use crate::probe::ProbeStatus;
+use crate::target_channel::{
+    ChannelError, ExecOutput, ExecSpec, StdinFrom, StdoutTo, TargetChannel,
+};
+
+/// How long `htui child-probe` may run inside the probe container (plan P13).
+pub const PROBE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+
+/// How long pulling an image that is absent from this box may take (plan P4).
+pub const PULL_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+
+/// The most bytes `htui child-probe` may print (plan P13).
+pub const PROBE_OUTPUT_CAP: u64 = 4 * 1024 * 1024;
+
+/// The tool every run's prepare needs in the image (plan P13 step 7).
+const GIT: &str = "git";
+
+/// What one probe of a docker target needs.
+#[derive(Debug, Clone)]
+pub struct ProbeRequest<'a> {
+    /// The target, bound to its container box.
+    pub binding: &'a TargetBinding,
+    /// The stored `box_probe_spec` overlay, if any.
+    pub spec_overlay: Option<serde_json::Value>,
+    /// The enabled registry rows.
+    pub agents: Vec<Agent>,
+    /// The container box's existing `agent_box` rows.
+    pub existing: Vec<AgentBox>,
+    /// A directory on this box for the child's input and output files; created when absent.
+    pub scratch: PathBuf,
+    /// What the child stamps every row and the box probe with.
+    pub now: DateTime<Utc>,
+}
+
+/// A probe that answered: the image it ran in and the child's report.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ChildProbe {
+    /// The image ID the probe ran in: `sha256:` and 64 hex (plan P4).
+    pub image_digest: String,
+    /// What `htui child-probe` printed.
+    pub report: ChildProbeReport,
+}
+
+/// An agent the probe found installed in the image but not logged in, and how a person logs it
+/// in (plan P14).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoginHint {
+    /// The agent.
+    pub agent: AgentId,
+    /// Its registry name, quoted to a person.
+    pub agent_name: String,
+    /// The command that opens a shell in the image over the target's home volume.
+    pub command: String,
+}
+
+/// What [`record_probe`] wrote.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TargetProbeSummary {
+    /// The target as written.
+    pub target: Target,
+    /// How many `agent_box` rows were written on the container box.
+    pub agents_written: usize,
+    /// The agents to log in, from the rows written.
+    pub login: Vec<LoginHint>,
+}
+
+/// Probes `req.binding`'s target from this box (plan P13) under [`PROBE_TIMEOUT`].
+///
+/// # Errors
+/// The sentence of the step that failed; see [`probe_target_within`].
+pub async fn probe_target(host: &DockerHost, req: &ProbeRequest<'_>) -> Result<ChildProbe, String> {
+    probe_target_within(host, req, PROBE_TIMEOUT).await
+}
+
+/// [`probe_target`] with `timeout` for `htui child-probe`, in plan P13's order:
+///
+/// 1. the image ID (`image inspect`), after a `pull` only when the image is absent here;
+/// 2. the target's home volume;
+/// 3. `rm -f` of a leftover probe container;
+/// 4. the probe container, as a run's is made but without a run volume, working in [`HOME_DIR`],
+///    and its root `chown`;
+/// 5. `htui --version` through the helper, which shows a helper that cannot run in the image;
+/// 6. `htui child-probe`, its input from a scratch file and its report to another;
+/// 7. a report whose tools lack `git` is refused;
+/// 8. `rm -f` of the probe container, on every path once a docker call was made. A probe whose
+///    future is dropped removes it from a spawned task.
+///
+/// # Errors
+/// [`target_not_bound`] or [`no_image`](super::no_image) before any docker call;
+/// [`helper_cannot_run`], [`image_lacks_git`], [`probe_output_unreadable`],
+/// [`not_linux`] for a report of another OS, docker's own failures and the channel's, as
+/// sentences.
+pub async fn probe_target_within(
+    host: &DockerHost,
+    req: &ProbeRequest<'_>,
+    timeout: Duration,
+) -> Result<ChildProbe, String> {
+    let target = &req.binding.target;
+    let child = target
+        .box_id
+        .ok_or_else(|| target_not_bound(&target.name))?;
+    let image = DockerLocator::of(target)?.image;
+    let name = probe_name(target.id);
+    let removal = Removal {
+        cli: host.cli().clone(),
+        name: name.clone(),
+        armed: true,
+    };
+    let result = probe_in(host, req, child, &image, &name, timeout).await;
+    removal.remove().await;
+    result
+}
+
+/// Steps 1 to 7 of [`probe_target_within`].
+async fn probe_in(
+    host: &DockerHost,
+    req: &ProbeRequest<'_>,
+    child: BoxId,
+    image: &str,
+    name: &str,
+    timeout: Duration,
+) -> Result<ChildProbe, String> {
+    let target = &req.binding.target;
+    let digest = image_id(host.cli(), image).await?;
+    host.ensure_home(target.id).await?;
+    remove_container(host.cli(), name).await?;
+    let spec = ContainerSpec {
+        name: name.to_owned(),
+        labels: vec![
+            (LABEL_BOX.to_owned(), host.box_id().to_string()),
+            (LABEL_ROLE.to_owned(), ROLE_PROBE.to_owned()),
+            (LABEL_TARGET.to_owned(), target.id.to_string()),
+        ],
+        image: digest.clone(),
+        volumes: vec![(home_volume(target.id), HOME_DIR.to_owned())],
+        binds: vec![Bind {
+            source: host.helper().to_path_buf(),
+            target: HELPER_PATH.to_owned(),
+            read_only: true,
+        }],
+        workdir: HOME_DIR.to_owned(),
+    };
+    if let Started::NameInUse(err) = host.start_container(&spec).await? {
+        return Err(err);
+    }
+
+    let channel = DockerChannel::new(host.cli().clone(), name.to_owned(), HOME_DIR.to_owned());
+    helper_runs(&channel, image).await?;
+    let report = child_probe(&channel, req, child, timeout).await?;
+    check_report(&report, child, image)?;
+    Ok(ChildProbe {
+        image_digest: digest,
+        report,
+    })
+}
+
+/// `image`'s ID, pulling it first only when it is absent from this box (plan P4).
+async fn image_id(cli: &DockerCli, image: &str) -> Result<String, String> {
+    let id = match inspect_image(cli, image).await? {
+        Some(id) => id,
+        None => {
+            let argv = vec!["pull".to_owned(), image.to_owned()];
+            let out = call(cli, "pull", argv, PULL_TIMEOUT).await?;
+            if !out.ok() {
+                return Err(failure("pull", &out, ""));
+            }
+            inspect_image(cli, image).await?.ok_or_else(|| {
+                docker_failed(
+                    "image inspect",
+                    &format!(
+                        "no image {} on this box after it was pulled",
+                        escape_controls(image)
+                    ),
+                )
+            })?
+        }
+    };
+    if image_digest_well_formed(&id) {
+        Ok(id)
+    } else {
+        Err(docker_failed(
+            "image inspect",
+            &format!(
+                "the image ID {} is not sha256: and 64 lowercase hex",
+                escape_controls(&id)
+            ),
+        ))
+    }
+}
+
+/// `image inspect --format {{.Id}} <image>`: `None` when no such image is here.
+async fn inspect_image(cli: &DockerCli, image: &str) -> Result<Option<String>, String> {
+    let argv = ["image", "inspect", "--format", "{{.Id}}", image].map(str::to_owned);
+    let out = call(cli, "image inspect", argv.into(), DOCKER_TIMEOUT).await?;
+    if out.ok() {
+        return Ok(Some(out.stdout.trim().to_owned()));
+    }
+    if says_no_such(&out.stderr, "image") {
+        return Ok(None);
+    }
+    Err(failure("image inspect", &out, ""))
+}
+
+/// `rm -f <name>`; a container that is already gone counts as removed.
+async fn remove_container(cli: &DockerCli, name: &str) -> Result<(), String> {
+    let argv = vec!["rm".to_owned(), "-f".to_owned(), name.to_owned()];
+    let out = call(cli, "rm", argv, DOCKER_TIMEOUT).await?;
+    if out.ok() || says_no_such(&out.stderr, "container") {
+        Ok(())
+    } else {
+        Err(failure("rm", &out, name))
+    }
+}
+
+/// Step 5: `htui --version` inside the container. A helper the image's loader cannot start
+/// (another libc) fails here with its own last line.
+async fn helper_runs(channel: &DockerChannel, image: &str) -> Result<(), String> {
+    let spec = ExecSpec {
+        verb: "htui --version",
+        argv: vec![HELPER_PATH.to_owned(), "--version".to_owned()],
+        stdin: StdinFrom::Null,
+        stdout: StdoutTo::Tail,
+        timeout: DOCKER_TIMEOUT,
+    };
+    match channel.exec(&spec).await {
+        Ok(out) if out.ok() => Ok(()),
+        Ok(out) => Err(helper_cannot_run(image, &last_line(&out))),
+        Err(ChannelError::Spawn(said)) => Err(helper_cannot_run(image, &said)),
+        Err(err) => Err(err.to_string()),
+    }
+}
+
+/// Step 6: `htui child-probe` with its input from a scratch file and its report to another,
+/// both removed after.
+async fn child_probe(
+    channel: &DockerChannel,
+    req: &ProbeRequest<'_>,
+    child: BoxId,
+    timeout: Duration,
+) -> Result<ChildProbeReport, String> {
+    let input = ChildProbeInput {
+        protocol: CHILD_PROBE_PROTOCOL,
+        box_id: child,
+        spec_overlay: req.spec_overlay.clone(),
+        agents: req.agents.clone(),
+        existing: req.existing.clone(),
+        now: req.now,
+    };
+    let scratch_error = |err: std::io::Error| {
+        format!(
+            "the probe's scratch directory {} on this box: {err}",
+            req.scratch.display()
+        )
+    };
+    std::fs::create_dir_all(&req.scratch).map_err(scratch_error)?;
+    let stem = uuid::Uuid::new_v4();
+    let files = ScratchFiles(vec![
+        req.scratch.join(format!("child-probe-{stem}.in.json")),
+        req.scratch.join(format!("child-probe-{stem}.out.json")),
+    ]);
+    let (input_path, output_path) = (&files.0[0], &files.0[1]);
+    let json = serde_json::to_vec(&input).map_err(|err| format!("the probe's input: {err}"))?;
+    std::fs::write(input_path, json).map_err(scratch_error)?;
+
+    let spec = ExecSpec {
+        verb: "htui child-probe",
+        argv: vec![HELPER_PATH.to_owned(), "child-probe".to_owned()],
+        stdin: StdinFrom::File {
+            path: input_path.clone(),
+            offset: 0,
+        },
+        stdout: StdoutTo::File {
+            path: output_path.clone(),
+            cap: PROBE_OUTPUT_CAP,
+        },
+        timeout,
+    };
+    let out = channel.exec(&spec).await.map_err(|err| err.to_string())?;
+    if !out.ok() {
+        return Err(probe_output_unreadable(&format!(
+            "htui child-probe ended with {}",
+            last_line(&out)
+        )));
+    }
+    let bytes = std::fs::read(output_path).map_err(|err| {
+        probe_output_unreadable(&format!("its output file cannot be read: {err}"))
+    })?;
+    parse_report(&bytes)
+}
+
+/// The child's stdout as its report.
+fn parse_report(bytes: &[u8]) -> Result<ChildProbeReport, String> {
+    if bytes.iter().all(u8::is_ascii_whitespace) {
+        return Err(probe_output_unreadable("it printed nothing"));
+    }
+    serde_json::from_slice(bytes)
+        .map_err(|err| probe_output_unreadable(&escape_controls(&err.to_string())))
+}
+
+/// Refuses a report of another protocol, another OS (MOD-44 D3), another box, or one whose tools
+/// lack `git` (plan P13 step 7).
+fn check_report(report: &ChildProbeReport, child: BoxId, image: &str) -> Result<(), String> {
+    if report.protocol != CHILD_PROBE_PROTOCOL {
+        return Err(probe_output_unreadable(&format!(
+            "it speaks protocol {}, and this build protocol {CHILD_PROBE_PROTOCOL}",
+            report.protocol
+        )));
+    }
+    if report.os_family != OsFamily::Linux {
+        return Err(format!(
+            "{} (the probe in image {image} reports {})",
+            not_linux(),
+            report.os_family
+        ));
+    }
+    if report.probe.box_id != child {
+        return Err(probe_output_unreadable(&format!(
+            "it reports box {}, and the target's box is {child}",
+            report.probe.box_id
+        )));
+    }
+    if !report.probe.tools.iter().any(|tool| tool.name == GIT) {
+        return Err(image_lacks_git(image));
+    }
+    Ok(())
+}
+
+/// Writes one probe of `binding`'s target (plan P13): every `Row` of a good probe with
+/// `upsert_agent_box` first, then [`WriteStore::record_target_probe`], so a target that reads
+/// ready already has its agent rows. A failure writes `Failed` with its sentence and no row.
+///
+/// # Errors
+/// The store's, from the first write that fails.
+pub async fn record_probe<S: WriteStore + ?Sized>(
+    store: &S,
+    host: &DockerHost,
+    binding: &TargetBinding,
+    agents: &[Agent],
+    outcome: &Result<ChildProbe, String>,
+    at: DateTime<Utc>,
+) -> Result<TargetProbeSummary, StoreError> {
+    let target = &binding.target;
+    let probe = match outcome {
+        Ok(probe) => probe,
+        Err(error) => {
+            let written = store
+                .record_target_probe(&TargetProbe {
+                    target: target.id,
+                    at,
+                    outcome: TargetProbeOutcome::Failed {
+                        error: error.clone(),
+                    },
+                })
+                .await?;
+            return Ok(TargetProbeSummary {
+                target: written,
+                agents_written: 0,
+                login: Vec::new(),
+            });
+        }
+    };
+
+    let report = &probe.report;
+    if let Some(error) = &report.spec_error {
+        tracing::warn!(
+            target = %target.name,
+            %error,
+            "the probe inside the container refused the stored spec overlay and used the seed"
+        );
+    }
+    let mut rows = Vec::new();
+    for agent in &report.agents {
+        match agent {
+            ChildAgentOutcome::Row(row) if Some(row.box_id) == target.box_id => {
+                store.upsert_agent_box(row).await?;
+                rows.push(row.clone());
+            }
+            ChildAgentOutcome::Row(row) => tracing::warn!(
+                target = %target.name,
+                agent = %row.agent_id,
+                box_id = %row.box_id,
+                "the probe inside the container reported a row of another box; it is not written"
+            ),
+            ChildAgentOutcome::Kept { agent, reason } => tracing::info!(
+                target = %target.name,
+                %agent,
+                reason = %escape_controls(reason),
+                "the probe inside the container left a row alone"
+            ),
+        }
+    }
+    let written = store
+        .record_target_probe(&TargetProbe {
+            target: target.id,
+            at,
+            outcome: TargetProbeOutcome::Probed {
+                child: report.probe.clone(),
+                os_family: report.os_family,
+                arch: report.arch.clone(),
+                image_digest: probe.image_digest.clone(),
+            },
+        })
+        .await?;
+    Ok(TargetProbeSummary {
+        target: written,
+        agents_written: rows.len(),
+        login: login_hints(host, binding, &rows, agents),
+    })
+}
+
+/// One [`LoginHint`] per row of `rows` whose probe says `unauthenticated` and whose agent is in
+/// `agents`, each with [`login_command`] for `binding`'s target. Empty when the locator names no
+/// image.
+#[must_use]
+pub fn login_hints(
+    host: &DockerHost,
+    binding: &TargetBinding,
+    rows: &[AgentBox],
+    agents: &[Agent],
+) -> Vec<LoginHint> {
+    let Ok(locator) = DockerLocator::of(&binding.target) else {
+        return Vec::new();
+    };
+    let command = login_command(
+        host.cli().program(),
+        host.user(),
+        binding.target.id,
+        &locator.image,
+    );
+    rows.iter()
+        .filter(|row| unauthenticated(row))
+        .filter_map(|row| agents.iter().find(|agent| agent.id == row.agent_id))
+        .map(|agent| LoginHint {
+            agent: agent.id,
+            agent_name: agent.name.clone(),
+            command: command.clone(),
+        })
+        .collect()
+}
+
+/// Whether `row`'s snapshot says nobody is logged in.
+fn unauthenticated(row: &AgentBox) -> bool {
+    row.probe
+        .as_ref()
+        .and_then(|probe| probe.get("status"))
+        .and_then(serde_json::Value::as_str)
+        == Some(ProbeStatus::Unauthenticated.as_str())
+}
+
+/// `docker <argv…>` under `timeout`, unclassified.
+async fn call(
+    cli: &DockerCli,
+    verb: &'static str,
+    argv: Vec<String>,
+    timeout: Duration,
+) -> Result<ExecOutput, String> {
+    let spec = ExecSpec {
+        verb,
+        argv,
+        stdin: StdinFrom::Null,
+        stdout: StdoutTo::Tail,
+        timeout,
+    };
+    cli.run_spec(&spec).await.map_err(|err| err.to_string())
+}
+
+/// The last non-empty stderr line, escaped; or how the command ended when it said nothing.
+fn last_line(out: &ExecOutput) -> String {
+    match out
+        .stderr
+        .lines()
+        .map(str::trim)
+        .rfind(|line| !line.is_empty())
+    {
+        Some(line) => escape_controls(line),
+        None => match out.code {
+            Some(code) => format!("exit {code}"),
+            None => "ended by a signal".to_owned(),
+        },
+    }
+}
+
+/// The probe container's removal (plan P13 step 8): [`Removal::remove`] awaits it, and a guard
+/// dropped without it, by a cancelled probe, removes the container from a spawned task.
+struct Removal {
+    cli: DockerCli,
+    name: String,
+    armed: bool,
+}
+
+impl Removal {
+    async fn remove(mut self) {
+        self.armed = false;
+        remove_logged(&self.cli, &self.name).await;
+    }
+}
+
+impl Drop for Removal {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let (cli, name) = (self.cli.clone(), std::mem::take(&mut self.name));
+        if tokio::runtime::Handle::try_current().is_ok() {
+            drop(crate::contained::spawn(async move {
+                remove_logged(&cli, &name).await;
+            }));
+        } else {
+            tracing::warn!(
+                container = %name,
+                "a cancelled probe outside a runtime could not remove its container; the next \
+                 probe of the target removes it"
+            );
+        }
+    }
+}
+
+/// [`remove_container`], best effort: a failure is a warning.
+async fn remove_logged(cli: &DockerCli, name: &str) {
+    if let Err(error) = remove_container(cli, name).await {
+        tracing::warn!(
+            container = %name,
+            %error,
+            "the probe container was not removed; the next probe of the target removes it"
+        );
+    }
+}
+
+/// Scratch files removed when dropped.
+struct ScratchFiles(Vec<PathBuf>);
+
+impl Drop for ScratchFiles {
+    fn drop(&mut self) {
+        for path in &self.0 {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_output_is_unreadable() {
+        assert_eq!(
+            parse_report(b" \n").expect_err("empty"),
+            probe_output_unreadable("it printed nothing")
+        );
+    }
+
+    #[test]
+    fn the_last_line_falls_back_to_the_exit() {
+        let out = ExecOutput {
+            code: Some(3),
+            stderr: "first\nlast\x1b\n\n".to_owned(),
+            ..ExecOutput::default()
+        };
+        assert_eq!(last_line(&out), "last\\u{1b}");
+        let out = ExecOutput {
+            code: Some(3),
+            ..ExecOutput::default()
+        };
+        assert_eq!(last_line(&out), "exit 3");
+    }
+}
