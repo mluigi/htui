@@ -13,13 +13,15 @@
 //! Since nothing but files and directories is ever written, no entry can reach outside the copy.
 //!
 //! **The cache.** A copy is unpacked beside its key and renamed into place when whole, so a crash
-//! or a refusal leaves no half copy under the key. [`ChannelTargets`](super::ops::ChannelTargets)'
-//! `release` removes the run's directory ([`snapshots_dir`]).
+//! or a refusal leaves no half copy under the key. Each run keeps its [`KEPT_SNAPSHOTS`] most
+//! recently used copies and drops older ones once a new copy is in place;
+//! [`ChannelTargets`](super::ops::ChannelTargets)' `release` removes the run's directory
+//! ([`snapshots_dir`]).
 //!
 //! **What it misses.** The copy is the committed `HEAD`: an in-place step's uncommitted edits are
 //! not in it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
@@ -37,6 +39,9 @@ use crate::isolate::git::{TRANSFER_TIMEOUT, VERB_TIMEOUT};
 /// The most bytes one snapshot's archive may hold: 256 MiB.
 pub const SNAPSHOT_CAP: u64 = 256 * 1024 * 1024;
 
+/// MOD-44 R1 O-M4: how many copies a run keeps, the most recently used.
+pub const KEPT_SNAPSHOTS: usize = 4;
+
 /// The directory on this box that holds `run`'s snapshots: `<scratch>/snapshots/<run>`.
 #[must_use]
 pub fn snapshots_dir(scratch: &Path, run: RunId) -> PathBuf {
@@ -51,15 +56,23 @@ pub fn snapshot_failed(dir: &str, why: &str) -> String {
     format!("the committed tree of {dir} could not be copied to this box: {why}")
 }
 
+/// Per-run snapshot coordination: per-commit creation locks and LRU order.
+#[derive(Default)]
+struct CacheState {
+    /// One lock per commit, so concurrent callers at one commit (a fan-out's candidates) make
+    /// one archive between them.
+    making: BTreeMap<String, Arc<tokio::sync::Mutex<()>>>,
+    /// Cached commits in least-recently-used to most-recently-used order.
+    recent: VecDeque<String>,
+}
+
 /// [`TreeSnapshots`] over one run's [`TargetChannel`] (P29b).
 pub struct ChannelSnapshots {
     channel: Arc<dyn TargetChannel>,
     root: PathBuf,
     dir: PathBuf,
     cap: u64,
-    /// One lock per commit, so concurrent callers at one commit (a fan-out's candidates) make
-    /// one archive between them.
-    making: Mutex<BTreeMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    state: Mutex<CacheState>,
 }
 
 impl fmt::Debug for ChannelSnapshots {
@@ -79,12 +92,17 @@ impl ChannelSnapshots {
     /// [`snapshots_dir`]`(scratch, run)`. The cap is [`SNAPSHOT_CAP`].
     #[must_use]
     pub fn new(channel: Arc<dyn TargetChannel>, run: RunId, root: PathBuf, scratch: &Path) -> Self {
+        let dir = snapshots_dir(scratch, run);
+        let state = CacheState {
+            making: BTreeMap::new(),
+            recent: existing_snapshots(&dir),
+        };
         Self {
             channel,
             root,
-            dir: snapshots_dir(scratch, run),
+            dir,
             cap: SNAPSHOT_CAP,
-            making: Mutex::default(),
+            state: Mutex::new(state),
         }
     }
 
@@ -97,8 +115,53 @@ impl ChannelSnapshots {
 
     /// The lock of `commit`'s copy.
     fn lock_of(&self, commit: &str) -> Arc<tokio::sync::Mutex<()>> {
-        let mut making = self.making.lock().unwrap_or_else(PoisonError::into_inner);
-        Arc::clone(making.entry(commit.to_owned()).or_default())
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        Arc::clone(state.making.entry(commit.to_owned()).or_default())
+    }
+
+    /// Records a hit or newly placed copy for `commit` and returns any older commits evicted past
+    /// [`KEPT_SNAPSHOTS`].
+    fn record_use(&self, commit: &str) -> Vec<String> {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(pos) = state.recent.iter().position(|entry| entry == commit) {
+            state.recent.remove(pos);
+        }
+        state.recent.push_back(commit.to_owned());
+        let mut evicted = Vec::new();
+        while state.recent.len() > KEPT_SNAPSHOTS {
+            if let Some(victim) = state.recent.pop_front() {
+                evicted.push(victim);
+            }
+        }
+        evicted
+    }
+
+    /// Whether `commit` is still in the kept LRU set.
+    fn is_recent(&self, commit: &str) -> bool {
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.recent.iter().any(|entry| entry == commit)
+    }
+
+    /// Best-effort removal of evicted snapshot directories, synchronized per commit so a
+    /// concurrent caller that just re-used `victim` never loses its directory.
+    async fn evict(&self, victims: &[String]) {
+        for victim in victims {
+            let lock = self.lock_of(victim);
+            let _held = lock.lock().await;
+            if self.is_recent(victim) {
+                continue;
+            }
+            let path = self.dir.join(victim);
+            if let Err(err) = tokio::fs::remove_dir_all(&path).await
+                && err.kind() != std::io::ErrorKind::NotFound
+            {
+                tracing::warn!(
+                    dir = %path.display(),
+                    %err,
+                    "an older snapshot could not be removed"
+                );
+            }
+        }
     }
 
     async fn exec(
@@ -153,56 +216,83 @@ impl ChannelSnapshots {
         }
 
         let lock = self.lock_of(&commit);
-        let _held = lock.lock().await;
+        let held = lock.lock().await;
         let key = self.dir.join(&commit);
-        if tokio::fs::metadata(&key)
+        let cached = tokio::fs::metadata(&key)
             .await
-            .is_ok_and(|meta| meta.is_dir())
-        {
-            return Ok(key);
-        }
-        make_private_dir(&self.dir, true)
-            .map_err(|err| snapshot_failed(dir, &format!("{}: {err}", self.dir.display())))?;
-        let tag = uuid::Uuid::now_v7().simple();
-        let scratch = Quarantine::with_dir(
-            self.dir.join(format!(".{commit}.{tag}.tar")),
-            self.dir.join(format!(".{commit}.{tag}")),
-        );
-        let out = self
-            .exec(
-                dir,
-                "git archive",
-                git_in(&rel, &["archive", "--format=tar", &commit]),
-                StdoutTo::File {
-                    path: scratch.path().to_path_buf(),
-                    cap: self.cap,
-                },
-                TRANSFER_TIMEOUT,
-            )
-            .await?;
-        if !out.ok() {
-            return Err(snapshot_failed(
-                dir,
-                &format!(
-                    "git archive failed: {}",
-                    escape_controls(&last_stderr_line(&out))
-                ),
-            ));
-        }
+            .is_ok_and(|meta| meta.is_dir());
+        if !cached {
+            make_private_dir(&self.dir, true)
+                .map_err(|err| snapshot_failed(dir, &format!("{}: {err}", self.dir.display())))?;
+            let tag = uuid::Uuid::now_v7().simple();
+            let scratch = Quarantine::with_dir(
+                self.dir.join(format!(".{commit}.{tag}.tar")),
+                self.dir.join(format!(".{commit}.{tag}")),
+            );
+            let out = self
+                .exec(
+                    dir,
+                    "git archive",
+                    git_in(&rel, &["archive", "--format=tar", &commit]),
+                    StdoutTo::File {
+                        path: scratch.path().to_path_buf(),
+                        cap: self.cap,
+                    },
+                    TRANSFER_TIMEOUT,
+                )
+                .await?;
+            if !out.ok() {
+                return Err(snapshot_failed(
+                    dir,
+                    &format!(
+                        "git archive failed: {}",
+                        escape_controls(&last_stderr_line(&out))
+                    ),
+                ));
+            }
 
-        let tar = scratch.path().to_path_buf();
-        let Some(hold) = scratch.dir_hold() else {
-            return Err(snapshot_failed(dir, "the unpack has no directory"));
-        };
-        let done = key.clone();
-        let made = tokio::task::spawn_blocking(move || unpack_into_place(&tar, &hold, &done))
-            .await
-            .map_err(|err| format!("the unpack did not finish: {err}"))
-            .and_then(|made| made);
-        drop(scratch);
-        made.map_err(|why| snapshot_failed(dir, &why))?;
+            let tar = scratch.path().to_path_buf();
+            let Some(hold) = scratch.dir_hold() else {
+                return Err(snapshot_failed(dir, "the unpack has no directory"));
+            };
+            let done = key.clone();
+            let made = tokio::task::spawn_blocking(move || unpack_into_place(&tar, &hold, &done))
+                .await
+                .map_err(|err| format!("the unpack did not finish: {err}"))
+                .and_then(|made| made);
+            drop(scratch);
+            made.map_err(|why| snapshot_failed(dir, &why))?;
+        }
+        let victims = self.record_use(&commit);
+        drop(held);
+        self.evict(&victims).await;
         Ok(key)
     }
+}
+
+/// Lists existing commit snapshot directories under `dir`, oldest first.
+fn existing_snapshots(dir: &Path) -> VecDeque<String> {
+    let Ok(read) = std::fs::read_dir(dir) else {
+        return VecDeque::new();
+    };
+    let mut entries: Vec<(std::time::SystemTime, String)> = read
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            let name = entry.file_name().into_string().ok()?;
+            if !is_full_hash(&name) {
+                return None;
+            }
+            let meta = entry.metadata().ok()?;
+            if !meta.is_dir() {
+                return None;
+            }
+            let modified = meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+            Some((modified, name))
+        })
+        .collect();
+    entries
+        .sort_by(|(at_a, name_a), (at_b, name_b)| at_a.cmp(at_b).then_with(|| name_a.cmp(name_b)));
+    entries.into_iter().map(|(_, name)| name).collect()
 }
 
 impl TreeSnapshots for ChannelSnapshots {

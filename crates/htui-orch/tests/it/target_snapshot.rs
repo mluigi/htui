@@ -16,7 +16,9 @@ use htui_orch::isolate::git::SCRUBBED_ENV;
 use htui_orch::skip_without_git;
 use htui_orch::target::isolate::not_under_root;
 use htui_orch::target::ops::{ChannelTargets, PlaceRepo, TargetOps, TreeSnapshots, target_dir};
-use htui_orch::target::snapshot::{ChannelSnapshots, SNAPSHOT_CAP, snapshot_failed, snapshots_dir};
+use htui_orch::target::snapshot::{
+    ChannelSnapshots, KEPT_SNAPSHOTS, SNAPSHOT_CAP, snapshot_failed, snapshots_dir,
+};
 
 /// A channel that records every argv it runs, then hands the spec to the stand-in.
 #[derive(Debug)]
@@ -389,6 +391,92 @@ async fn target_snapshot_moved_head_makes_a_new_snapshot() {
     let mut keys = vec![one, two];
     keys.sort();
     assert_eq!(world.run_entries(), keys);
+}
+
+/// MOD-44 R1 O-M4: a run keeps its [`KEPT_SNAPSHOTS`] most recently used copies; a new copy
+/// drops the least recently used past that, and a copy used again is kept.
+#[tokio::test]
+async fn target_snapshot_keeps_the_runs_most_recently_used_copies() {
+    let Some(_cli) = skip_without_git!() else {
+        return;
+    };
+    let world = world();
+    let channel = world.channel();
+    let snapshots = world.snapshots(&channel);
+    let first = world.commit(&[("f.txt", "0\n")], "0");
+    let kept = snapshots.snapshot(&world.clone_arg()).await.expect("0");
+    let mut commits = vec![first.clone()];
+    for at in 1..=KEPT_SNAPSHOTS {
+        commits.push(world.commit(&[("f.txt", &format!("{at}\n"))], &at.to_string()));
+        snapshots
+            .snapshot(&world.clone_arg())
+            .await
+            .expect("a snapshot");
+        // The first copy is used again before each new one but the last, so it stays the most
+        // recently used but one until then.
+        if at < KEPT_SNAPSHOTS {
+            world.git(&world.clone_dir(), &["checkout", "--quiet", &first]);
+            let again = snapshots.snapshot(&world.clone_arg()).await.expect("again");
+            assert_eq!(again, kept, "a kept copy is answered");
+            world.git(&world.clone_dir(), &["checkout", "--quiet", "-"]);
+        }
+    }
+    assert_eq!(
+        channel.archives(),
+        KEPT_SNAPSHOTS + 1,
+        "the first copy was never made twice"
+    );
+    // Made last: the copy at commit 1 was the least recently used.
+    let mut expect: Vec<String> = commits
+        .iter()
+        .enumerate()
+        .filter(|(at, _)| *at != 1)
+        .map(|(_, commit)| commit.clone())
+        .collect();
+    expect.sort();
+    assert_eq!(world.run_entries(), expect);
+    assert!(kept.is_dir(), "{}", kept.display());
+
+    // A failed archive never evicts any of the run's kept copies.
+    let big = world.commit(&[("big.txt", &"x".repeat(64 * 1024))], "big");
+    let capped = world.snapshots(&channel).with_cap(4096);
+    let err = capped
+        .snapshot(&world.clone_arg())
+        .await
+        .expect_err("over the cap");
+    assert!(err.contains("wrote more than 4096 bytes"), "{err}");
+    assert_eq!(world.run_entries(), expect, "failure drops no kept copy");
+    assert!(!snapshots_dir(&world.scratch, world.run).join(&big).exists());
+
+    // Concurrent calls across more distinct commits than KEPT_SNAPSHOTS keep at most
+    // KEPT_SNAPSHOTS copies and return valid paths for every caller when it completes.
+    let wt_root = world
+        .home
+        .join("htui-runs")
+        .join(world.run.to_string())
+        .join("trees");
+    std::fs::create_dir_all(&wt_root).expect("trees dir");
+    let mut dirs = Vec::new();
+    for (idx, commit) in commits.iter().enumerate() {
+        let wt = wt_root.join(format!("t{idx}"));
+        world.git(
+            &world.clone_dir(),
+            &[
+                "worktree",
+                "add",
+                "--detach",
+                wt.to_str().expect("utf-8"),
+                commit,
+            ],
+        );
+        dirs.push(wt.to_str().expect("utf-8").to_owned());
+    }
+    let concurrent = world.snapshots(&channel);
+    let results = futures::future::join_all(dirs.iter().map(|dir| concurrent.snapshot(dir))).await;
+    for res in results {
+        assert!(res.is_ok(), "concurrent snapshot failed: {res:?}");
+    }
+    assert_eq!(world.run_entries().len(), KEPT_SNAPSHOTS);
 }
 
 /// A path outside the run root names nothing on the target.
