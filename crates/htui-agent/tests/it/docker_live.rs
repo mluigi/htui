@@ -28,18 +28,22 @@
 //! - `remove_run` leaves no container and no volume, and `held_runs` sees both before.
 #![cfg(all(feature = "test-support", target_os = "linux"))]
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use htui_agent::docker::channel::DockerChannel;
 use htui_agent::docker::cli::DockerCli;
 use htui_agent::docker::container::{DockerHost, HostUser};
+use htui_agent::docker::launch::DockerLauncher;
 use htui_agent::docker::{
-    container_gone, container_stopped, home_volume, program_not_found, run_name,
+    RUN_ROOT, container_gone, container_stopped, home_volume, program_not_found, run_name,
 };
+use htui_agent::launch::{RemoteStop, ResolvedLaunch, Spawned, StopSignal, spawn};
+use htui_agent::placement::LaunchDecorator;
 use htui_agent::target_channel::{ChannelError, ExecSpec, StdinFrom, StdoutTo, TargetChannel};
 use htui_core::model::{BoxId, RunId, Target, TargetBinding, TargetId, TargetKind};
 use serde_json::json;
@@ -209,6 +213,59 @@ impl Rig {
 
     fn channel(&self) -> DockerChannel {
         self.host.channel(self.run)
+    }
+
+    /// A session's launcher into the run's container (MOD-44 M2 P21).
+    fn launcher(&self) -> DockerLauncher {
+        DockerLauncher::new(DockerCli::at(&self.program), self.name.clone(), None)
+    }
+
+    /// `launch` wrapped into the container in the run root and spawned on this box; the remote
+    /// stop is attached and also handed back, to drive it alone.
+    async fn spawn(&self, launch: &ResolvedLaunch, stdin: bool) -> (Spawned, Arc<dyn RemoteStop>) {
+        let wrapped = self
+            .launcher()
+            .wrap(launch, Path::new(RUN_ROOT), stdin)
+            .expect("wrap");
+        let remote = Arc::clone(&wrapped.remote);
+        let spawned = spawn(&wrapped.local, &wrapped.local_cwd)
+            .await
+            .expect("spawn the client")
+            .with_remote(wrapped.remote);
+        (spawned, remote)
+    }
+
+    /// The container's processes whose command line holds `pattern`.
+    fn running(&self, pattern: &str) -> Vec<String> {
+        self.processes()
+            .into_iter()
+            .filter(|line| line.contains(pattern) && !line.contains("/proc/[0-9]"))
+            .collect()
+    }
+
+    /// Waits until a process holding `pattern` runs in the container (`present`), or none does.
+    async fn await_running(&self, pattern: &str, present: bool, why: &str) {
+        let deadline = Instant::now() + SETTLE;
+        loop {
+            if self.running(pattern).is_empty() != present {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{why}: {pattern:?} present={present}; all: {:?}",
+                self.processes()
+            );
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
+
+    /// The pid files the wrappers left in the container's `/tmp`.
+    fn pid_files(&self) -> Vec<String> {
+        docker_ok(&self.program, &["exec", &self.name, "ls", "-a", "/tmp"])
+            .lines()
+            .filter(|name| name.starts_with("htui-exec-") && name.ends_with(".pid"))
+            .map(str::to_owned)
+            .collect()
     }
 
     /// The container's state, or `None` when docker has no such container.
@@ -473,4 +530,311 @@ async fn remove_run_leaves_no_container_or_volume() {
     assert!(!rig.has_volume(), "the run volume is gone");
     assert_eq!(rig.host.held_runs().await.expect("held"), Vec::new());
     rig.host.remove_run(rig.run).await.expect("removed twice");
+}
+
+// ---------------------------------------------------------------------------------------------
+// MOD-44 M2 T11: agents in the container, against real docker
+// ---------------------------------------------------------------------------------------------
+
+/// A launch of `sh -c <script>` with `env` passed by name and `remove` unset by the wrapper.
+fn sh_launch(script: &str, env: &[(&str, &str)], remove: &[&str]) -> ResolvedLaunch {
+    ResolvedLaunch {
+        command: "sh".to_owned(),
+        args: vec!["-c".to_owned(), script.to_owned()],
+        env: env
+            .iter()
+            .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+            .collect::<BTreeMap<_, _>>(),
+        env_remove: remove.iter().map(|name| (*name).to_owned()).collect(),
+    }
+}
+
+/// Kills this box's `docker` client of `spawned` alone, as a crash of htui would.
+fn kill_the_client_only(spawned: &Spawned) {
+    let pid = spawned.pid().expect("the client runs").to_string();
+    let status = Command::new("kill")
+        .args(["-KILL", &pid])
+        .status()
+        .expect("kill the client");
+    assert!(status.success(), "kill -KILL {pid}");
+}
+
+/// Plan P20 against real docker: `docker exec` proxies no stop to the process it started, so
+/// killing the local client leaves it running; the remote signal (an `INT` the process traps)
+/// and the remote kill reach it inside the container.
+#[tokio::test]
+#[ignore = "needs a docker daemon; run on a host with docker"]
+async fn a_remote_signal_and_a_remote_kill_reach_the_process_inside() {
+    let _turn = ONE_AT_A_TIME.lock().await;
+    let Some(program) =
+        docker_or_skip("a_remote_signal_and_a_remote_kill_reach_the_process_inside")
+    else {
+        return;
+    };
+    let rig = Rig::new(program);
+    rig.up().await;
+
+    // The signal: the trap writes its file and the loop ends.
+    let (spawned, remote) = rig
+        .spawn(
+            &sh_launch(
+                "trap 'echo got-int > sig.txt; exit 0' INT; while :; do sleep 1; done # t11-sig",
+                &[],
+                &[],
+            ),
+            true,
+        )
+        .await;
+    rig.await_running("t11-sig", true, "the session started")
+        .await;
+    kill_the_client_only(&spawned);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(
+        !rig.running("t11-sig").is_empty(),
+        "killing the client alone stops nothing inside: {:?}",
+        rig.processes()
+    );
+    remote.signal(StopSignal::Interrupt).await.expect("signal");
+    rig.await_running("t11-sig", false, "the trapped INT ended it")
+        .await;
+    let out = rig
+        .channel()
+        .exec(&spec(&["cat", "sig.txt"]))
+        .await
+        .expect("cat runs");
+    assert_eq!(out.stdout, "got-int\n", "{out:?}");
+    // The wrapper shell died of the same INT and left its pid file: the session's end always
+    // runs the remote kill too (P20), which removes it.
+    remote.kill().await.expect("kill");
+    drop(spawned);
+
+    // The kill: the whole group goes, its background process too.
+    let (spawned, remote) = rig
+        .spawn(
+            &sh_launch("sleep 300.21 & sleep 300.21; wait", &[], &[]),
+            true,
+        )
+        .await;
+    rig.await_running("sleep 300.21", true, "the session started")
+        .await;
+    kill_the_client_only(&spawned);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(
+        !rig.running("sleep 300.21").is_empty(),
+        "killing the client alone stops nothing inside: {:?}",
+        rig.processes()
+    );
+    remote.kill().await.expect("kill");
+    rig.await_running("sleep 300.21", false, "the remote kill took the group")
+        .await;
+    assert_eq!(rig.pid_files(), Vec::<String>::new());
+    drop(spawned);
+}
+
+/// Plan P21, P22 against real docker: `-e NAME` passes the client's value; a name the wrapper
+/// unsets is absent even though it was passed; htui's own names (the store's DSN) never reach
+/// the container.
+#[tokio::test]
+#[ignore = "needs a docker daemon; run on a host with docker"]
+async fn named_values_pass_and_unset_names_and_the_dsn_do_not() {
+    let _turn = ONE_AT_A_TIME.lock().await;
+    let Some(program) = docker_or_skip("named_values_pass_and_unset_names_and_the_dsn_do_not")
+    else {
+        return;
+    };
+    let rig = Rig::new(program);
+    rig.up().await;
+
+    let value = format!("v-{}", uuid::Uuid::new_v4());
+    let dsn = "postgres://t11-user:t11-password@db.invalid/htui";
+    let mut env = vec![("HTUI_T11_VALUE", value.as_str()), ("HTUI_T11_GONE", "x")];
+    env.extend(
+        htui_core::secret::HTUI_OWN_ENV
+            .iter()
+            .map(|name| (*name, dsn)),
+    );
+    let (mut spawned, _) = rig
+        .spawn(
+            &sh_launch(
+                r#"printf '%s|%s\n' "$HTUI_T11_VALUE" "${HTUI_T11_GONE-absent}"; env"#,
+                &env,
+                &["HTUI_T11_GONE"],
+            ),
+            false,
+        )
+        .await;
+    let out = spawned.read_stdout_to_end().await.expect("stdout");
+    let status = spawned.wait().await.expect("wait");
+    assert!(status.success(), "{status:?}: {:?}", spawned.stderr_tail());
+    let (first, environment) = out.split_once('\n').expect("two parts");
+    assert_eq!(first, format!("{value}|absent"));
+    assert!(!environment.contains("t11-password"), "{environment}");
+    for name in htui_core::secret::HTUI_OWN_ENV {
+        assert!(
+            !environment.contains(&format!("{name}=")),
+            "{name} reached the container: {environment}"
+        );
+    }
+}
+
+/// Plan P22 against real docker: a secret passed by name is in the exec's own environment while
+/// it runs, and in neither `docker inspect` of the container, `docker ps --no-trunc` nor the
+/// container's `/proc/1/environ`.
+#[tokio::test]
+#[ignore = "needs a docker daemon; run on a host with docker"]
+async fn no_secret_reaches_inspect_ps_or_pid_1() {
+    let _turn = ONE_AT_A_TIME.lock().await;
+    let Some(program) = docker_or_skip("no_secret_reaches_inspect_ps_or_pid_1") else {
+        return;
+    };
+    let rig = Rig::new(program);
+    rig.up().await;
+
+    let secret = format!("s3cret-{}", uuid::Uuid::new_v4());
+    let (spawned, remote) = rig
+        .spawn(
+            &sh_launch("sleep 300.31", &[("HTUI_T11_SECRET", secret.as_str())], &[]),
+            true,
+        )
+        .await;
+    rig.await_running("sleep 300.31", true, "the session started")
+        .await;
+
+    // The exec had it: some process in the container holds the value in its environment.
+    let held = rig
+        .channel()
+        .exec(&spec(&[
+            "sh",
+            "-c",
+            "for f in /proc/[0-9]*/environ; do tr '\\000' '\\n' < \"$f\" 2>/dev/null \
+             | sed -n 's/^HTUI_T11_SECRET=//p'; done",
+        ]))
+        .await
+        .expect("the scan runs");
+    assert!(
+        held.stdout.lines().any(|line| line == secret),
+        "the exec's environment holds the secret: {held:?}"
+    );
+
+    let inspect = docker_ok(&rig.program, &["inspect", &rig.name]);
+    assert!(
+        !inspect.contains(&secret),
+        "docker inspect shows the secret"
+    );
+    let ps = docker_ok(&rig.program, &["ps", "--no-trunc", "-a"]);
+    assert!(!ps.contains(&secret), "docker ps shows the secret");
+    let pid_1 = rig
+        .channel()
+        .exec(&spec(&["cat", "/proc/1/environ"]))
+        .await
+        .expect("cat runs");
+    assert!(!pid_1.stdout.contains(&secret), "pid 1 holds the secret");
+    assert!(!pid_1.stdout.contains("HTUI_T11_SECRET"), "{pid_1:?}");
+
+    remote.kill().await.expect("kill");
+    rig.await_running("sleep 300.31", false, "the remote kill took it")
+        .await;
+    drop(spawned);
+}
+
+/// MOD-44 P29a against real docker: a placed `command_run` (no stdin, its stderr merged there)
+/// streams its output, and at its budget the remote kill stops the command and its background
+/// process inside the container, not only the local client.
+#[tokio::test]
+#[ignore = "needs a docker daemon; run on a host with docker"]
+async fn a_placed_command_past_its_budget_is_stopped_inside() {
+    let _turn = ONE_AT_A_TIME.lock().await;
+    let Some(program) = docker_or_skip("a_placed_command_past_its_budget_is_stopped_inside") else {
+        return;
+    };
+    let rig = Rig::new(program);
+    rig.up().await;
+
+    let (mut spawned, _) = rig
+        .spawn(
+            &sh_launch(
+                "exec 2>&1\necho begun; sleep 300.41 & sleep 300.41",
+                &[],
+                &[],
+            ),
+            false,
+        )
+        .await;
+    rig.await_running("sleep 300.41", true, "the command started")
+        .await;
+    // The budget: what `PlacedShell` does on every path, the remote group first.
+    spawned.kill_tree().await.ok();
+    let _ = spawned.wait().await;
+    rig.await_running("sleep 300.41", false, "the budget's kill took the group")
+        .await;
+    assert_eq!(rig.pid_files(), Vec::<String>::new());
+}
+
+/// MOD-44 R1 A-H1 against real docker: a command that prints docker's own daemon-down line (a
+/// `docker ps` with no daemon in the container) and exits 1 is the command's answer, on the
+/// channel and for the launcher's classification.
+#[tokio::test]
+#[ignore = "needs a docker daemon; run on a host with docker"]
+async fn a_commands_lookalike_of_dockers_messages_is_its_answer() {
+    let _turn = ONE_AT_A_TIME.lock().await;
+    let Some(program) = docker_or_skip("a_commands_lookalike_of_dockers_messages_is_its_answer")
+    else {
+        return;
+    };
+    let rig = Rig::new(program);
+    rig.up().await;
+    let script = "echo 'Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is \
+                  the docker daemon running?' >&2; exit 1";
+
+    let out = rig
+        .channel()
+        .exec(&spec(&["sh", "-c", script]))
+        .await
+        .expect("the command's answer");
+    assert_eq!(out.code, Some(1), "{out:?}");
+    assert!(out.stderr.starts_with("Cannot connect"), "{out:?}");
+
+    let (mut spawned, _) = rig.spawn(&sh_launch(script, &[], &[]), false).await;
+    let status = spawned.wait().await.expect("wait");
+    let _ = spawned.read_stdout_to_end().await;
+    let stderr = spawned.stderr_tail().join("\n");
+    assert_eq!(status.code(), Some(1), "{stderr}");
+    assert_eq!(
+        rig.launcher().classify(status.code(), &stderr),
+        None,
+        "{stderr}"
+    );
+}
+
+/// MOD-44 R1 A-M5 against real docker, which it did not bear out: a command that exits while
+/// its background process still holds the exec's stdout. `docker exec` answers the exit at once
+/// (it does not wait for the background writer), so no deadline passes and no kill is owed.
+#[tokio::test]
+#[ignore = "needs a docker daemon; run on a host with docker"]
+async fn a_background_process_holding_stdout_does_not_hold_the_exec() {
+    let _turn = ONE_AT_A_TIME.lock().await;
+    let Some(program) =
+        docker_or_skip("a_background_process_holding_stdout_does_not_hold_the_exec")
+    else {
+        return;
+    };
+    let rig = Rig::new(program);
+    rig.up().await;
+
+    let mut holder = spec(&["sh", "-c", "sleep 300.51 & echo done"]);
+    holder.verb = "holder";
+    holder.timeout = Duration::from_secs(30);
+    let started = Instant::now();
+    let out = rig
+        .channel()
+        .exec(&holder)
+        .await
+        .expect("docker exec answers the exit");
+    assert!(out.ok(), "{out:?}");
+    assert_eq!(out.stdout, "done\n", "{out:?}");
+    assert!(
+        started.elapsed() < Duration::from_secs(20),
+        "docker exec did not wait for the background writer: {:?}",
+        started.elapsed()
+    );
 }
