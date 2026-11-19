@@ -139,7 +139,7 @@ Decided from the item and requirements (no question needed):
 
 | # | Milestone | Outcome | Status | Plan |
 |---|---|---|---|---|
-| 1 | The sub-tab and the tree | Workspaces sub-tab switching; the requirements sub-tab per workspace and per project: nested tree, coverage glyphs, covering-item, "split into ⇢" and "↑ from" rows, Enter jumps with history; area, amend, withdraw, filter and the field-form new requirement moved over; the Requirements tab removed; a nested demo fixture | pending | — |
+| 1 | The sub-tab and the tree | Workspaces sub-tab switching; the requirements sub-tab per workspace and per project: nested tree, coverage glyphs, covering-item, "split into ⇢" and "↑ from" rows, Enter jumps with history; area, amend, withdraw, filter and the field-form new requirement moved over; the Requirements tab removed; a nested demo fixture | in-progress | `.claude/plans/mod-118-m1-requirements-subtab.plan.md` |
 | 2 | The graph | `v` toggles a rataflow graph of refines and covered-by edges, components spread apart, Enter navigates, cursor kept across the toggle | pending | — |
 | 3 | The new-requirement modal and splits | `N` opens the shared resizable modal: describe with scope picker → light-model rewrite with a guessed parent → review (`p`, `e`, `r`); a workspace requirement with proposed project requirements kept or dropped, created in one transaction (new batch mint verb); fallback without a model; replaces the field form | pending | — |
 | 4 | Agent drafts | `requirement_propose` (new, amend, withdraw, split under an existing `W-`) with typed refusals; requirement drafts stored, listed on the waiting-on-you list and in the sub-tab, accepted through the modal's review or rejected | pending | — |
