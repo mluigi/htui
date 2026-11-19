@@ -130,7 +130,7 @@ pub async fn registry_tags(installer: &Installer, image: &ImageRef) -> Result<Ve
 /// The tags are read for the spec the apply writes: a dry [`merge`] with no tags says what each
 /// kind becomes (the file's spec, a field-wise merge of an edited one, or the stored spec when
 /// the file is skipped), and a conflicted kind, which the apply leaves as it is, is not read.
-/// At most [`TAG_READS_AT_ONCE`] images are read at once, under one
+/// At most four images are read at once, under one
 /// [`catalogue_tags_deadline`](super::InstallConfig::catalogue_tags_deadline) for them all.
 ///
 /// # Errors
