@@ -153,11 +153,15 @@ fn in_flight(busy: &str) -> String {
     format!("`{busy}` is still in flight")
 }
 
-/// MOD-59 D5: a write that applied although its re-read failed. `reload` is the key that reads
-/// again; this stack binds none (D11), so the clause goes unless a later stack offers one.
-fn landed_unread(landed: &str, why: &str, reload: Option<&str>) -> String {
-    match reload {
-        Some(reload) => format!("{landed} \u{2014} the re-read failed, {reload} reloads: {why}"),
+/// MOD-59 D5: a write that applied although its re-read failed. This stack binds no reload
+/// (D11); the sub-tab reads again when it is switched back to (R1 F8), so `cycle` is
+/// `pane.next_subtab`'s key, the clause gone with none bound.
+fn landed_unread(landed: &str, why: &str, cycle: Option<&str>) -> String {
+    match cycle {
+        Some(cycle) => format!(
+            "{landed} \u{2014} the re-read failed, switch sub-tab ({cycle}) and back to re-read: \
+             {why}"
+        ),
         None => format!("{landed} \u{2014} the re-read failed: {why}"),
     }
 }
@@ -881,7 +885,7 @@ impl RequirementsView {
                 &landed,
                 why,
                 ctx.keys()
-                    .label(views::WORKSPACES_REQUIREMENTS, Act::Reload)
+                    .label(views::WORKSPACES_REQUIREMENTS, Act::PaneNextSubtab)
                     .as_deref(),
             )),
         });
@@ -2222,7 +2226,7 @@ pub(crate) mod tests {
         );
         assert!(
             matches!(&view.notice, Some(Notice::Error(text))
-                if text == "amended R-ENT-1 to v3 \u{2014} the re-read failed: store unreachable: gone"),
+                if text == "amended R-ENT-1 to v3 \u{2014} the re-read failed, switch sub-tab (l) and back to re-read: store unreachable: gone"),
             "no reload key on this stack: {:?}",
             view.notice
         );
@@ -2375,7 +2379,8 @@ pub(crate) mod tests {
         );
     }
 
-    /// The hedges name the save key in force; this stack binds no reload (D11).
+    /// The hedges name the save key in force; this stack binds no reload (D11), so a re-read that
+    /// failed names the sub-tab cycle, which reads again on the way back (R1 F8).
     #[test]
     fn a_rebound_save_key_is_named_by_a_requirements_hedge() {
         use super::{landed_unread, mint_failed, requirement_changed_elsewhere};
@@ -2391,8 +2396,18 @@ pub(crate) mod tests {
             "saved \u{2014} the re-read failed: gone"
         );
         assert_eq!(
+            landed_unread("saved", "gone", Some("]")),
+            "saved \u{2014} the re-read failed, switch sub-tab (]) and back to re-read: gone"
+        );
+        assert_eq!(
             Keys::compiled().label(views::WORKSPACES_REQUIREMENTS, Act::Reload),
             None
+        );
+        assert_eq!(
+            Keys::compiled()
+                .label(views::WORKSPACES_REQUIREMENTS, Act::PaneNextSubtab)
+                .as_deref(),
+            Some("l")
         );
     }
 
