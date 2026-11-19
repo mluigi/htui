@@ -55,6 +55,11 @@
 //! workspace's components and the compose file they generate,
 //! or on a project row its use of each and the selected one's variables, through
 //! [`views::WORKSPACES_COMPONENTS`]. The overview carries a `components` line.
+//!
+//! MOD-117 M2 D14: `N` on the components sub-tab (a project row: a project-only component), or
+//! the chooser's `component in <workspace>`, opens the add-component wizard (`wizard`) in the
+//! detail pane's place, over the workspace's held components (read first when none are held).
+//! It closes once the store answers its add, the new row selected on the components sub-tab.
 
 mod chooser;
 mod components;
@@ -62,6 +67,7 @@ mod delete;
 mod forms;
 mod overview;
 mod question;
+mod wizard;
 
 use std::borrow::Cow;
 use std::collections::BTreeSet;
@@ -100,6 +106,7 @@ use chooser::{ChoiceRow, Chooser, ChooserOutcome};
 use components::{ComponentsView, Level};
 use delete::{DELETE_REACH, DELETE_TITLE, DELETE_WORKSPACE, DeleteOutcome, Deleting};
 use forms::{FormOutcome, ProjectForm, WorkspaceForm, shown};
+use wizard::{ComponentWizard, WizardOutcome};
 
 /// The Workspaces tab's default layout: the shell's list + detail default.
 pub const WORKSPACES_LAYOUT: TabLayout = TabLayout::DEFAULT;
@@ -436,6 +443,8 @@ enum NewWhat {
     Workspace,
     /// A new project in this workspace.
     Project(WorkspaceId),
+    /// MOD-117 M2 D14: a new component in this workspace, through the wizard.
+    Component(WorkspaceId),
 }
 
 /// What a row of `T`'s picker answers (MOD-116 M3 D9).
@@ -476,6 +485,8 @@ enum Mode {
         WorkspaceId,
         Option<(ProjectId, DateTime<Utc>)>,
     ),
+    /// MOD-117 M2 D14: the add-component wizard in the detail pane.
+    Wizard(Box<ComponentWizard>),
 }
 
 impl Mode {
@@ -483,7 +494,7 @@ impl Mode {
     const fn has_form(&self) -> bool {
         matches!(
             self,
-            Self::Workspace(_) | Self::Project(_) | Self::Editing(_)
+            Self::Workspace(_) | Self::Project(_) | Self::Editing(_) | Self::Wizard(_)
         )
     }
 }
@@ -538,6 +549,9 @@ pub struct WorkspacesTab {
     sub_tab: SubTab,
     /// MOD-117 M2 D13: the components sub-tab.
     components: ComponentsView,
+    /// MOD-117 M2 D14: the wizard asked for before the workspace's components were held: it
+    /// opens once their read lands, for this workspace (and project, for a project-only one).
+    wizard_due: Option<(WorkspaceId, Option<ProjectId>)>,
 }
 
 impl WorkspacesTab {
@@ -1241,13 +1255,26 @@ impl WorkspacesTab {
                 enabled: true,
                 value: NewWhat::Project(summary.workspace_id),
             });
+            // MOD-117 M2 D14: the add-component wizard, for the workspace.
+            rows.push(ChoiceRow {
+                label: format!("component in {}", summary.name),
+                note: None,
+                enabled: true,
+                value: NewWhat::Component(summary.workspace_id),
+            });
         }
         self.mode = Mode::Choosing(Chooser::new(NEW_TITLE, rows, 0));
     }
 
     /// The chooser's answer: the form it names; a second project while one is out is told (D7).
-    fn chosen(&mut self, what: NewWhat) {
+    /// MOD-117 M2 D14: a component opens the wizard for the workspace.
+    fn chosen(&mut self, what: NewWhat, ctx: &Ctx<'_>) {
         self.mode = match what {
+            NewWhat::Component(workspace) => {
+                self.mode = Mode::Browse;
+                self.begin_wizard(workspace, None, ctx);
+                return;
+            }
             NewWhat::Workspace => {
                 Mode::Workspace(Box::new(WorkspaceForm::new(self.home.as_deref())))
             }
@@ -1287,7 +1314,7 @@ impl WorkspacesTab {
                 };
                 match chooser.on_act(act) {
                     ChooserOutcome::Stay | ChooserOutcome::Disabled(_) => {}
-                    ChooserOutcome::Chosen(what) => self.chosen(what),
+                    ChooserOutcome::Chosen(what) => self.chosen(what, ctx),
                     ChooserOutcome::Closed => self.mode = Mode::Browse,
                 }
                 return Some(Handled::Consumed);
@@ -1324,8 +1351,101 @@ impl WorkspacesTab {
             }
             Mode::Workspace(form) | Mode::Editing(form) => form.on_key(key, pressed, keys),
             Mode::Project(form) => form.on_key(key, pressed, keys),
+            Mode::Wizard(wizard) => {
+                let outcome = wizard.on_key(key, ctx);
+                return Some(self.wizard_outcome(outcome, ctx));
+            }
         };
         Some(self.form_outcome(outcome, ctx))
+    }
+
+    /// MOD-117 M2 D14: `N` on the components sub-tab (a project row: a project-only component)
+    /// or the chooser's `component in <workspace>`: the wizard over the workspace's held
+    /// components, or once their read lands. Offline it is told unavailable (D5).
+    fn begin_wizard(&mut self, workspace: WorkspaceId, project: Option<ProjectId>, ctx: &Ctx<'_>) {
+        if ctx.top_bar.offline() {
+            self.tell(components::TITLE, components::UNAVAILABLE.to_owned());
+            return;
+        }
+        match self.components.set_of(workspace) {
+            Some(read) => {
+                let (wizard, asked) = ComponentWizard::new(read.clone(), project);
+                self.wizard_due = None;
+                self.mode = Mode::Wizard(Box::new(wizard));
+                ctx.request(asked);
+            }
+            None => {
+                self.wizard_due = Some((workspace, project));
+                self.components.mark_stale();
+                self.components.read_if_due(workspace, ctx);
+            }
+        }
+    }
+
+    /// What the wizard's key or reply asks: a request sent, or the wizard closed.
+    fn wizard_outcome(&mut self, outcome: WizardOutcome, ctx: &Ctx<'_>) -> Handled {
+        match outcome {
+            WizardOutcome::Stay => {}
+            WizardOutcome::Send(request) => ctx.request(request),
+            WizardOutcome::Close => self.mode = Mode::Browse,
+            WizardOutcome::Pass => return Handled::Pass,
+        }
+        Handled::Consumed
+    }
+
+    /// MOD-117 M2 D14: a reply to the wizard. The add landed closes it, and the components
+    /// sub-tab shows the new row selected.
+    fn wizard_reply(&mut self, reply: &StoreReply, ctx: &Ctx<'_>) {
+        let Mode::Wizard(wizard) = &mut self.mode else {
+            return;
+        };
+        let (workspace, project) = (wizard.workspace(), wizard.project());
+        let outcome = wizard.on_reply(reply);
+        if let (WizardOutcome::Close, StoreReply::ComponentsChanged(change)) = (&outcome, reply)
+            && let Some(id) = change.landed
+        {
+            self.mode = Mode::Browse;
+            self.sub_tab = SubTab::Components;
+            let entry = project.map_or(Entry::Workspace(workspace), |project| {
+                Entry::Project(workspace, project)
+            });
+            if self.cursor.map(Entry::workspace) != Some(workspace) && self.holds(entry) {
+                self.select(entry);
+            }
+            if let Some(level) = self.level() {
+                self.components.select(level, id);
+            }
+            return;
+        }
+        let _ = self.wizard_outcome(outcome, ctx);
+    }
+
+    /// MOD-117 M2 D14: the wizard asked for before its workspace's components were held opens
+    /// once they land; a refused read is told instead.
+    fn wizard_if_due(&mut self, reply: &StoreReply, ctx: &Ctx<'_>) {
+        let Some((workspace, project)) = self.wizard_due else {
+            return;
+        };
+        match reply {
+            StoreReply::WorkspaceComponents(read) if read.set.workspace_id == workspace => {
+                self.wizard_due = None;
+                if matches!(self.mode, Mode::Browse) && self.question.is_none() {
+                    self.begin_wizard(workspace, project, ctx);
+                }
+            }
+            StoreReply::Failed { request, message }
+                if *request == components::WORKSPACE_COMPONENTS =>
+            {
+                self.wizard_due = None;
+                self.tell(
+                    components::TITLE,
+                    format!("{}: {message}", components::REFUSED),
+                );
+            }
+            // Another workspace's read was out: this one goes now.
+            StoreReply::WorkspaceComponents(_) => self.components.read_if_due(workspace, ctx),
+            _ => {}
+        }
     }
 
     /// MOD-116 M3 D5: `e` on a workspace's group or `overview` row: its form, prefilled from the
@@ -1722,6 +1842,11 @@ impl WorkspacesTab {
         hints: Option<&Line<'static>>,
         ctx: &Ctx<'_>,
     ) {
+        // MOD-117 M2 D14: the wizard draws its own pane, its keys on its border.
+        if let Mode::Wizard(wizard) = &self.mode {
+            wizard.render(frame, area, focus, ctx);
+            return;
+        }
         let inner = Pane::inner(area);
         let (title, lines) = match &self.mode {
             Mode::Workspace(form) | Mode::Editing(form) => {
@@ -1731,7 +1856,11 @@ impl WorkspacesTab {
                 format!("New project in {}", form.workspace_name()),
                 form.lines(inner.width, ctx),
             ),
-            Mode::Browse | Mode::Choosing(_) | Mode::Deleting(_) | Mode::Targeting(..) => return,
+            Mode::Browse
+            | Mode::Choosing(_)
+            | Mode::Deleting(_)
+            | Mode::Targeting(..)
+            | Mode::Wizard(_) => return,
         };
         frame.render_widget(Paragraph::new(lines), inner);
         let mut pane = Pane::new(&title).focus(focus).accent(ctx.accent());
@@ -1907,7 +2036,14 @@ impl Tab for WorkspacesTab {
                 Act::WorkspacesOpen => self.open(ctx),
                 Act::WorkspacesStop => self.ask(Asked::Stop, ctx),
                 Act::WorkspacesResume => self.ask(Asked::Resume, ctx),
-                Act::WorkspacesNew => self.begin_new(),
+                // MOD-117 M2 D14: on the components sub-tab, the add-component wizard.
+                Act::WorkspacesNew => match level {
+                    Some(Level::Workspace(workspace)) => self.begin_wizard(workspace, None, ctx),
+                    Some(Level::Project(workspace, project)) => {
+                        self.begin_wizard(workspace, Some(project), ctx);
+                    }
+                    None => self.begin_new(),
+                },
                 Act::Edit => self.begin_edit(ctx),
                 Act::Delete => self.begin_delete(ctx),
                 Act::WorkspacesTarget => self.ask_targets(ctx),
@@ -1920,11 +2056,24 @@ impl Tab for WorkspacesTab {
     }
 
     fn on_reply(&mut self, reply: &StoreReply, ctx: &mut Ctx<'_>) {
+        // MOD-117 M2 D14: a refused proposal or add is said on the wizard's step, not in a box.
+        let wizard_up = matches!(self.mode, Mode::Wizard(_));
+        let wizards = matches!(
+            reply,
+            StoreReply::Failed { request, .. }
+                if *request == components::ADD_COMPONENT
+                    || *request == components::PROPOSE_COMPONENT_PORTS
+        );
         // MOD-117 M2 D13: the component replies; a write moves the overview's components line.
-        if self.components.on_reply(reply, self.home.as_deref(), ctx) {
+        if !(wizard_up && wizards) && self.components.on_reply(reply, self.home.as_deref(), ctx) {
             self.stale = true;
             self.read_if_due(ctx);
         }
+        // MOD-117 M2 D14: the wizard's replies, after the sub-tab took a write's rows.
+        if wizard_up {
+            self.wizard_reply(reply, ctx);
+        }
+        self.wizard_if_due(reply, ctx);
         if matches!(
             reply,
             StoreReply::WorkspaceComponents(_) | StoreReply::Failed { .. }
@@ -2149,6 +2298,9 @@ impl Tab for WorkspacesTab {
         .contains(&request)
             || workspace_setup::REQUEST_NAMES.contains(&request)
             || crate::components::REQUEST_NAMES.contains(&request)
+            // MOD-117 M2 D14: the wizard's catalogue read and update say their refusal.
+            || request == crate::component_kind_settings::READ_NAME
+            || request == crate::component_kind_settings::UPDATE_NAME
     }
 
     /// A bracketed paste: into the focused field of an open form (MOD-116 M3), else dropped.
@@ -2159,6 +2311,7 @@ impl Tab for WorkspacesTab {
         match &mut self.mode {
             Mode::Workspace(form) | Mode::Editing(form) => form.on_paste(text),
             Mode::Project(form) => form.on_paste(text),
+            Mode::Wizard(wizard) => wizard.on_paste(text),
             Mode::Browse | Mode::Choosing(_) | Mode::Deleting(_) | Mode::Targeting(..) => {
                 return Handled::Pass;
             }
@@ -2220,7 +2373,11 @@ impl Tab for WorkspacesTab {
                 chooser.render(frame, area, &hint, ctx);
             }
             Mode::Deleting(deleting) => deleting.render(frame, area, ctx),
-            Mode::Browse | Mode::Workspace(_) | Mode::Project(_) | Mode::Editing(_) => {}
+            Mode::Browse
+            | Mode::Workspace(_)
+            | Mode::Project(_)
+            | Mode::Editing(_)
+            | Mode::Wizard(_) => {}
         }
         self.components.render_question(frame, area, ctx);
         self.render_question(frame, area, ctx);
@@ -2246,6 +2403,8 @@ impl Tab for WorkspacesTab {
                 views::WORKSPACES_FORM
             }
             (None, Mode::Deleting(deleting)) => deleting.stack(),
+            // MOD-117 M2 D14: the wizard's step's stack.
+            (None, Mode::Wizard(wizard)) => wizard.stack(),
         })
     }
 
@@ -2260,7 +2419,11 @@ impl Tab for WorkspacesTab {
         match &mut self.mode {
             Mode::Workspace(form) | Mode::Editing(form) => form.tick(),
             Mode::Project(form) => form.tick(),
-            Mode::Browse | Mode::Choosing(_) | Mode::Deleting(_) | Mode::Targeting(..) => {}
+            Mode::Browse
+            | Mode::Choosing(_)
+            | Mode::Deleting(_)
+            | Mode::Targeting(..)
+            | Mode::Wizard(_) => {}
         }
         self.read_if_due(ctx);
     }

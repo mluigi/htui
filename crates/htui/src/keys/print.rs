@@ -221,22 +221,24 @@ close = []  # close; Esc always"#;
         );
         // MOD-116 M1 D10: `[workspaces]` sits where the retired `[switcher]` did; M2 D6 adds
         // stop, resume and the question's `enter`; M3 D14 new and the forms' `down`/`up`, then
-        // the default target; MOD-117 M2 D15 the components sub-tab's cursor and use.
+        // the default target; MOD-117 M2 D15 the components sub-tab's cursor and use, then the
+        // component wizard's catalogue update.
         assert!(
             printed.contains("[concepts]")
                 && printed.contains(
                     "\n[workspaces]\n\
-                     open           = [\"o\"]              # open workspace\n\
-                     stop           = [\"s\"]              # stop runs\n\
-                     resume         = [\"r\"]              # resume runs\n\
-                     new            = [\"N\"]              # new workspace or project\n\
-                     target         = [\"T\"]              # default target\n\
-                     next_component = [\"J\"]              # next component\n\
-                     prev_component = [\"K\"]              # previous component\n\
-                     use            = [\"u\"]              # cycle use\n\
-                     yes            = [\"y\", \"enter\"]     # yes\n\
-                     next_field     = [\"tab\", \"down\"]    # next field\n\
-                     prev_field     = [\"backtab\", \"up\"]  # previous field\n\
+                     open             = [\"o\"]              # open workspace\n\
+                     stop             = [\"s\"]              # stop runs\n\
+                     resume           = [\"r\"]              # resume runs\n\
+                     new              = [\"N\"]              # new workspace or project\n\
+                     target           = [\"T\"]              # default target\n\
+                     next_component   = [\"J\"]              # next component\n\
+                     prev_component   = [\"K\"]              # previous component\n\
+                     use              = [\"u\"]              # cycle use\n\
+                     update_catalogue = [\"U\"]              # update catalogue\n\
+                     yes              = [\"y\", \"enter\"]     # yes\n\
+                     next_field       = [\"tab\", \"down\"]    # next field\n\
+                     prev_field       = [\"backtab\", \"up\"]  # previous field\n\
                      \n[migration]\n"
                 )
                 && !printed.contains("[switcher]"),

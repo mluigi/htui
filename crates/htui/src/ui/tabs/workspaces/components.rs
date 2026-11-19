@@ -266,8 +266,8 @@ impl ComponentsView {
         ctx.request(StoreRequest::WorkspaceComponents(workspace));
     }
 
-    /// The rows held for `workspace`, if read.
-    fn set_of(&self, workspace: WorkspaceId) -> Option<&ComponentsRead> {
+    /// The rows held for `workspace`, if read (MOD-117 M2 T6: the wizard opens over them).
+    pub(super) fn set_of(&self, workspace: WorkspaceId) -> Option<&ComponentsRead> {
         match self.held.get(&workspace) {
             Some(Held::Read(read)) => Some(read),
             _ => None,
@@ -279,6 +279,15 @@ impl ComponentsView {
         self.set_of(level.workspace())
             .map(|read| rows_of(&read.set, level))
             .unwrap_or_default()
+    }
+
+    /// MOD-117 M2 T6: the component cursor on `id` among `level`'s rows (a row the wizard just
+    /// added), the pane back at its top; nothing moves when `level` does not list it.
+    pub(super) fn select(&mut self, level: Level, id: ComponentId) {
+        if let Some(at) = self.components(level).iter().position(|row| row.id == id) {
+            self.cursor = at;
+            self.scroll.reset();
+        }
     }
 
     /// The selected component, if any.

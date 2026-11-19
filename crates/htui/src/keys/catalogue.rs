@@ -641,6 +641,9 @@ pub enum Act {
     /// `workspaces.use`: cycle how the selected project uses the selected workspace component,
     /// workspace's → own → not used (MOD-117 M2 D13).
     WorkspacesUse,
+    /// `workspaces.update_catalogue`: update the component catalogue from the add-component
+    /// wizard's pick and toggle steps (MOD-117 M2 D14).
+    WorkspacesUpdateCatalogue,
     /// `waiting.open`: open the selected waiting step.
     WaitingOpen,
     /// `skills.switch_view`: the next of the Skills tab's views (Skills, Templates, MCP servers,
@@ -1960,6 +1963,14 @@ pub static CATALOGUE: &[ActionSpec] = &[
         "previous component",
     ),
     row(Act::WorkspacesUse, Workspaces, "use", &["u"], "cycle use"),
+    // MOD-117 M2 D14: ui/tabs/workspaces/wizard.rs: on_key, the wizard's catalogue update.
+    row(
+        Act::WorkspacesUpdateCatalogue,
+        Workspaces,
+        "update_catalogue",
+        &["U"],
+        "update catalogue",
+    ),
     // [waiting]
     // waiting_list.rs:284.
     row(Act::WaitingOpen, Waiting, "open", &["enter"], "open step"),
@@ -3313,6 +3324,7 @@ mod tests {
         Act::WorkspacesNextComponent,
         Act::WorkspacesPrevComponent,
         Act::WorkspacesUse,
+        Act::WorkspacesUpdateCatalogue,
     ];
 
     /// `act`'s index in [`ALL`]. No wildcard arm: a new variant fails to compile here until it is
@@ -3590,6 +3602,7 @@ mod tests {
             Act::WorkspacesNextComponent => 268,
             Act::WorkspacesPrevComponent => 269,
             Act::WorkspacesUse => 270,
+            Act::WorkspacesUpdateCatalogue => 271,
         }
     }
 
@@ -3641,6 +3654,18 @@ mod tests {
         assert_eq!(prev.defaults, ["K"]);
     }
 
+    /// MOD-117 M2 D15: the add-component wizard's `U` updates the catalogue, in `[workspaces]`.
+    #[test]
+    fn workspaces_update_catalogue_is_u() {
+        let update = Act::WorkspacesUpdateCatalogue
+            .spec()
+            .expect("update_catalogue has a row");
+        assert_eq!(update.context, Context::Workspaces);
+        assert_eq!(update.name, "update_catalogue");
+        assert_eq!(update.defaults, ["U"]);
+        assert_eq!(update.help, "update catalogue");
+    }
+
     #[test]
     fn global_help_is_question_mark_and_f1() {
         let help = Act::Help.spec().expect("help has a row");
@@ -3674,7 +3699,8 @@ mod tests {
         // MOD-166 M3 D7: `settings.memory.detail`, `reconfirm`, `trust` and `pin`, 267.
         // MOD-117 M1 D14: `settings.catalogue.update`, 268.
         // MOD-117 M2 D15: `workspaces.next_component`, `prev_component` and `use`, 271.
-        assert_eq!(CATALOGUE.len(), 271);
+        // MOD-117 M2 D15 (T6): `workspaces.update_catalogue`, 272.
+        assert_eq!(CATALOGUE.len(), 272);
         let acts: HashSet<Act> = CATALOGUE.iter().map(|row| row.act).collect();
         assert_eq!(acts.len(), CATALOGUE.len(), "an act has two rows");
         for row in CATALOGUE {

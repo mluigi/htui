@@ -1476,6 +1476,35 @@ pub const WORKSPACES_COMPONENTS: Stack<'static> = Stack::new(&[
     GLOBAL,
 ]);
 
+/// The add-component wizard's pick steps (MOD-117 M2 D14, D15): type, kind and version. `j`/`k`
+/// move, `y` (or `Enter`, the `[workspaces]` view default) takes the row and goes on, `n`/`Esc`
+/// goes back a step (closes on the first), `U` updates the catalogue.
+pub const WORKSPACES_WIZARD_PICK: Stack<'static> = Stack::new(&[
+    Layer::view(Context::Workspaces, &[Act::WorkspacesUpdateCatalogue]),
+    CONFIRM,
+    LIST,
+    MODAL,
+]);
+
+/// The add-component wizard's toggle steps (MOD-117 M2 D14, D15): services or clouds.
+/// [`WORKSPACES_WIZARD_PICK`]'s keys, and `space` ticks the row.
+pub const WORKSPACES_WIZARD_TOGGLE: Stack<'static> = Stack::new(&[
+    Layer::view(Context::Workspaces, &[Act::WorkspacesUpdateCatalogue]),
+    TOGGLE,
+    CONFIRM,
+    LIST,
+    MODAL,
+]);
+
+/// The add-component wizard's preview (MOD-117 M2 D14, D15): `y` (or `Enter`) adds, `n`/`Esc`
+/// goes back, the pane scroll moves the diff.
+pub const WORKSPACES_WIZARD_REVIEW: Stack<'static> = Stack::new(&[
+    Layer::view(Context::Workspaces, &[]),
+    CONFIRM,
+    PANE_SCROLL,
+    MODAL,
+]);
+
 /// The shell's activity panel while it holds the keys (MOD-122 M3 D10): its own verbs, the
 /// list moves **with** `list.bottom` (blueprint F8: no layer here binds `G`), then the layout and
 /// history layers of a list + detail tab. No `list.fold` and no `backlog` layer, so `enter` and
@@ -1620,6 +1649,7 @@ mod tests {
         source!("ui/tabs/workspaces/forms.rs"),
         source!("ui/tabs/workspaces/delete.rs"),
         source!("ui/tabs/workspaces/components.rs"),
+        source!("ui/tabs/workspaces/wizard.rs"),
         source!("ui/shell/activity.rs"),
     ];
 
@@ -1805,6 +1835,9 @@ mod tests {
         WORKSPACES_PICK,
         WORKSPACES_FORM,
         WORKSPACES_COMPONENTS,
+        WORKSPACES_WIZARD_PICK,
+        WORKSPACES_WIZARD_TOGGLE,
+        WORKSPACES_WIZARD_REVIEW,
         ACTIVITY_BROWSE,
         QUEUE_OVERLAY,
         HIERARCHY_PICKER,
@@ -2441,6 +2474,41 @@ mod tests {
         assert_eq!(resolve(WORKSPACES_FORM, "esc"), [Act::FieldCancel]);
         assert_eq!(resolve(WORKSPACES_FORM, "q"), []);
         assert_eq!(resolve(WORKSPACES_FORM, "f1"), [Act::Help]);
+        // MOD-117 M2 D15: the add-component wizard: `U` updates on the pick and toggle steps,
+        // `space` ticks on the toggle step, `enter` is `confirm.yes` (the view default), `n`
+        // goes back; the preview scrolls and has no `U`.
+        for stack in [WORKSPACES_WIZARD_PICK, WORKSPACES_WIZARD_TOGGLE] {
+            assert_eq!(resolve(stack, "U"), [Act::WorkspacesUpdateCatalogue]);
+            assert_eq!(resolve(stack, "enter"), [Act::ConfirmYes]);
+            assert_eq!(resolve(stack, "y"), [Act::ConfirmYes]);
+            assert_eq!(resolve(stack, "n"), [Act::ConfirmNo]);
+            assert_eq!(resolve(stack, "esc"), [Act::ConfirmNo]);
+            assert_eq!(resolve(stack, "j"), [Act::ListDown]);
+            assert_eq!(resolve(stack, "k"), [Act::ListUp]);
+            assert_eq!(resolve(stack, "N"), []);
+            assert_eq!(resolve(stack, "f1"), [Act::Help]);
+        }
+        assert_eq!(resolve(WORKSPACES_WIZARD_PICK, "space"), []);
+        assert_eq!(
+            resolve(WORKSPACES_WIZARD_TOGGLE, "space"),
+            [Act::ChoiceToggle]
+        );
+        assert_eq!(resolve(WORKSPACES_WIZARD_REVIEW, "U"), []);
+        assert_eq!(
+            resolve(WORKSPACES_WIZARD_REVIEW, "enter"),
+            [Act::ConfirmYes]
+        );
+        assert_eq!(resolve(WORKSPACES_WIZARD_REVIEW, "y"), [Act::ConfirmYes]);
+        assert_eq!(resolve(WORKSPACES_WIZARD_REVIEW, "n"), [Act::ConfirmNo]);
+        assert_eq!(
+            resolve(WORKSPACES_WIZARD_REVIEW, "J"),
+            [Act::PaneScrollDown]
+        );
+        assert_eq!(
+            resolve(WORKSPACES_WIZARD_REVIEW, "pgdn"),
+            [Act::PanePageDown]
+        );
+        assert_eq!(resolve(WORKSPACES_WIZARD_REVIEW, "j"), []);
         // MOD-122 M3 D10: the activity panel's `enter` and `f` are its own (no `list.fold`, no
         // `backlog` layer), its `G` is `list.bottom` (F8), and it has no pane scroll.
         assert_eq!(resolve(ACTIVITY_BROWSE, "enter"), [Act::ActivityOpen]);
@@ -2736,7 +2804,8 @@ mod tests {
         // MOD-166 M3 D7: the memory entry detail's and its pin and keys form's, 112.
         // MOD-117 M1 D14: Settings › Catalogue's browse, form and delete question, 115.
         // MOD-117 M2 D15: the Workspaces tab's components sub-tab, 116.
-        assert_eq!(views.len(), 116);
+        // MOD-117 M2 D15 (T6): the add-component wizard's pick, toggle and preview stacks, 119.
+        assert_eq!(views.len(), 119);
         for &&(phrase, stack) in &views {
             let first = stack.layers()[0];
             assert!(first.inherits(), "{phrase}: layer 0 is not a view layer");

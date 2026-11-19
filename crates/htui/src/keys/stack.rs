@@ -423,6 +423,19 @@ pub static DECLARED: &[(&str, Stack<'static>)] = &[
     ),
     // MOD-117 M2 D15: the Workspaces tab's components sub-tab, appended likewise.
     ("in Workspaces > Components", views::WORKSPACES_COMPONENTS),
+    // MOD-117 M2 D15 (T6): the add-component wizard's three, appended likewise.
+    (
+        "in the component wizard's lists",
+        views::WORKSPACES_WIZARD_PICK,
+    ),
+    (
+        "in the component wizard's choices",
+        views::WORKSPACES_WIZARD_TOGGLE,
+    ),
+    (
+        "in the component wizard's preview",
+        views::WORKSPACES_WIZARD_REVIEW,
+    ),
 ];
 
 impl Keys {
@@ -527,7 +540,22 @@ mod tests {
         // MOD-166 M3 D7: the memory entry detail and its pin and keys form, 119.
         // MOD-117 M1 D14: Settings › Catalogue's browse, form and delete question, 122.
         // MOD-117 M2 D15: the Workspaces tab's components sub-tab, 123.
-        assert_eq!(DECLARED.len(), 123);
+        // MOD-117 M2 D15 (T6): the add-component wizard's lists, choices and preview, 126.
+        assert_eq!(DECLARED.len(), 126);
+        assert_eq!(
+            DECLARED[123],
+            (
+                "in the component wizard's lists",
+                views::WORKSPACES_WIZARD_PICK
+            )
+        );
+        assert_eq!(
+            DECLARED[125],
+            (
+                "in the component wizard's preview",
+                views::WORKSPACES_WIZARD_REVIEW
+            )
+        );
         assert_eq!(
             DECLARED[119],
             ("in Settings > Catalogue", views::COMPONENT_CATALOGUE_BROWSE)
