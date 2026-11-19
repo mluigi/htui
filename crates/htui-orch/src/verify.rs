@@ -954,8 +954,9 @@ struct PlacedGuard {
 }
 
 impl PlacedGuard {
-    /// Kills the remote group, then the client, and reaps it. A failure is a warning: the run's
-    /// end removes whatever is left there.
+    /// Kills the remote group, then the client, and reaps it. A failed client kill is only
+    /// logged (the client has usually exited already); a remote failure is `kill_tree`'s warning,
+    /// and the run's end removes whatever is left there.
     async fn kill(&mut self) {
         if let Err(error) = self.spawned.kill_tree().await {
             tracing::debug!(%error, "a placed command's client was already gone");
