@@ -27,7 +27,7 @@ use chrono::{DateTime, TimeDelta, Utc};
 use htui_agent::driver::{AgentDriver, PermissionPolicy, SessionSpec, ToolExposure};
 use htui_agent::error::DriverError;
 use htui_agent::event::{DoneEvent, StopReason};
-use htui_agent::excerpt::{PassInput, excerpt_roots, step_pass, touched_prefixes};
+use htui_agent::excerpt::{PassInput, step_pass, touched_prefixes};
 use htui_agent::record::{
     CapBasis, Control, RELAY_GRACE, RELAY_POLL, Recorder, Relay, RunCap, Signal, control_channel,
     drive,
@@ -634,6 +634,10 @@ where
     /// [`RUNNABLE_KINDS`](htui_core::model::RUNNABLE_KINDS) in production. Engine tests widen it
     /// through `with_runnable_kinds` to start a run on a child-box target.
     runnable: &'static [htui_core::model::TargetKind],
+    /// MOD-44 P28: each run's place as [`Engine::place_of`] read it, `None` for a run worked on
+    /// this box; dropped when the run's place is released. A `std` lock, never held across an
+    /// `.await`.
+    places: std::sync::Mutex<BTreeMap<RunId, Option<crate::target::ops::RunPlace>>>,
 }
 
 /// MOD-138 M3 D3 (blueprint §3.1, A4, A5): the state of every walk [`Engine::run_to_rest`] has
@@ -1319,6 +1323,7 @@ where
             parts,
             walks: WalkScopes::new(),
             runnable: htui_core::model::RUNNABLE_KINDS,
+            places: std::sync::Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -2322,7 +2327,13 @@ where
             let repos = self.parts.store.repos(run.project_id).await?;
             let trees = self.parts.store.step_trees(winner.id).await?;
             let commits = self.parts.store.step_commits(winner.id).await?;
-            let changed = match self.parts.isolator.changed_paths(&trees, &commits).await {
+            let changed = match self
+                .place_of(run)
+                .await?
+                .trees
+                .changed_paths(&trees, &commits)
+                .await
+            {
                 Ok(changed) => changed,
                 Err(err) => {
                     let body = format!(
@@ -2896,7 +2907,7 @@ where
             .collect();
         let commits = self.parts.store.step_commits(step.id).await?;
         // The diff is advisory (plan D55): a failed one opens the chat without it.
-        let diff_so_far = match self.parts.isolator.diff(trees, &commits).await {
+        let diff_so_far = match self.place_of(run).await?.trees.diff(trees, &commits).await {
             Ok(diff) => diff,
             Err(err) => {
                 tracing::warn!(step = %step.id, %err, "the handoff opens without a diff");
@@ -2995,7 +3006,12 @@ where
                     deadline_cut: false,
                 })
                 .await?;
-            let after = self.parts.isolator.capture(row.id, &trees).await?;
+            let after = self
+                .place_of(&run)
+                .await?
+                .trees
+                .capture(row.id, &trees)
+                .await?;
             self.parts
                 .store
                 .record_commits(StepFence::Lease(self.parts.owner), row.id, &after)
@@ -3706,7 +3722,7 @@ where
                 if beat == Heartbeat::Expired {
                     self.parts.dead_walks.insert(run);
                 }
-                if let Err(err) = self.parts.isolator.release(run).await {
+                if let Err(err) = self.place_held(run).await.trees.release(run).await {
                     tracing::warn!(%run, %err, "releasing the run's guards after an abandon failed");
                 }
                 Err(EngineError::LeaseLost { run })
@@ -3834,7 +3850,7 @@ where
     /// `Isolator::release(run)`, best-effort: a failure is a `warn` saying `what`, and nothing
     /// raises (MOD-4 plan D188, D210).
     async fn release_guards(&self, run: RunId, what: &'static str) {
-        if let Err(err) = self.parts.isolator.release(run).await {
+        if let Err(err) = self.place_held(run).await.trees.release(run).await {
             tracing::warn!(%run, %err, "{what}");
         }
     }
@@ -3876,7 +3892,7 @@ where
     /// Best-effort, and it never raises: a failed guard release is a `warn`, and a failed lease
     /// release puts the run in [`DeadWalks`] as every lease release of the engine does.
     pub async fn abandoned(&self, run: RunId) {
-        if let Err(err) = self.parts.isolator.release(run).await {
+        if let Err(err) = self.place_held(run).await.trees.release(run).await {
             tracing::warn!(%run, %err, "releasing an abandoned walk's guards failed");
         }
         // MOD-42 L-1: only while the lease is provably this owner's, since `relay_view` lists the
@@ -4956,7 +4972,7 @@ where
         step: &RunStep,
         trees: &[RunStepTree],
     ) -> Result<Option<Next>, EngineError> {
-        let report = match self.parts.isolator.reset(step.id, trees).await {
+        let report = match self.place_of(run).await?.trees.reset(step.id, trees).await {
             Ok(report) if report.refused.is_empty() => report,
             Ok(report) => {
                 let reason = report
@@ -5018,7 +5034,7 @@ where
         step: &RunStep,
         trees: &[RunStepTree],
     ) -> Result<Option<Next>, EngineError> {
-        match self.parts.isolator.reset(step.id, trees).await {
+        match self.place_of(run).await?.trees.reset(step.id, trees).await {
             Ok(report) if report.refused.is_empty() => {}
             Ok(report) => {
                 let reason = report
@@ -6760,9 +6776,9 @@ where
             Some(_) => None,
             None => self.run_branch_base(run, snapshot).await?,
         };
-        let prepared = self
-            .parts
-            .isolator
+        let place = self.place_of(run).await?;
+        let prepared = place
+            .trees
             .prepare(
                 run.id,
                 step.id,
@@ -6777,6 +6793,9 @@ where
                 }),
             )
             .await?;
+        self.note_copy_on_target(run, &place, phase.isolation, step.id)
+            .await?;
+        drop(place);
         let trees: Vec<_> = prepared
             .trees
             .iter()
@@ -6976,7 +6995,12 @@ where
             .await?;
 
         // -- stage 5: settle ------------------------------------------------------------------
-        let after = self.parts.isolator.capture(step.id, &trees).await?;
+        let after = self
+            .place_of(run)
+            .await?
+            .trees
+            .capture(step.id, &trees)
+            .await?;
         self.parts
             .store
             .record_commits(StepFence::Lease(self.parts.owner), step.id, &after)
@@ -7147,16 +7171,13 @@ where
         let trees = self.parts.store.step_trees(step.id).await?;
         let repos = self.parts.store.repos(run.project_id).await?;
         let dirs = chat_dirs(&trees, &repos);
-        self.parts
-            .isolator
-            .reacquire(run.id, step.id, &trees)
-            .await?;
+        let place = self.place_of(run).await?;
+        place.trees.reacquire(run.id, step.id, &trees).await?;
         let (cwd, extra_dirs) = match dirs {
             Some(dirs) => dirs,
             None => {
-                let prepared = self
-                    .parts
-                    .isolator
+                let prepared = place
+                    .trees
                     .prepare(run.id, step.id, &[], phase.isolation, None)
                     .await?;
                 (prepared.cwd, prepared.extra_dirs)
@@ -7316,8 +7337,9 @@ where
         trees: &[RunStepTree],
     ) -> Result<htui_core::model::PremergeReport, EngineError> {
         let report = self
-            .parts
-            .isolator
+            .place_of(run)
+            .await?
+            .trees
             .premerge(step.id, trees, &stage.tips)
             .await?;
         if let Some(body) = htui_core::prompt::premerge_note(
@@ -7364,7 +7386,13 @@ where
                         .map(|after| (name_of(commit.repo_id), after.clone()))
                 })
                 .collect();
-            let diff = match self.parts.isolator.diff(&tip.trees, &tip.commits).await {
+            let diff = match self
+                .place_of(run)
+                .await?
+                .trees
+                .diff(&tip.trees, &tip.commits)
+                .await
+            {
                 Ok(diff) => diff,
                 Err(err) => {
                     // MOD-9 D132's rule: git's stderr can name a checkout path.
@@ -7411,8 +7439,9 @@ where
         heads: &[RunStepCommit],
     ) -> Result<Vec<String>, EngineError> {
         let steps = self
-            .parts
-            .isolator
+            .place_for(step.run_id)
+            .await?
+            .trees
             .unmerged(step.id, trees, heads, &stage.tips)
             .await?;
         Ok(stage.keys(&steps))
@@ -7488,8 +7517,9 @@ where
         });
 
         let report = self
-            .parts
-            .verifier
+            .place_of(run)
+            .await?
+            .verify
             .run(VerifyRequest {
                 command: phase.verify_command.clone(),
                 cwd: primary.map(|tree| PathBuf::from(&tree.path)),
@@ -7951,7 +7981,12 @@ where
         }
         match self.run_branch_base(run, snapshot).await? {
             Some(base) => Ok(base),
-            None => Ok(self.parts.isolator.base(&run.repo_scope).await?),
+            None => Ok(self
+                .place_of(run)
+                .await?
+                .trees
+                .base(&run.repo_scope)
+                .await?),
         }
     }
 
@@ -7990,7 +8025,12 @@ where
         if branches.is_empty() {
             return Ok(None);
         }
-        let mut base = self.parts.isolator.base(&run.repo_scope).await?;
+        let mut base = self
+            .place_of(run)
+            .await?
+            .trees
+            .base(&run.repo_scope)
+            .await?;
         base.extend(self.parts.isolator.run_branches(&branches).await?);
         Ok(Some(base))
     }
@@ -8128,7 +8168,13 @@ where
     /// Plan D78's best-effort capture: its commits are recorded when it answers, and every failure
     /// — the isolator's or the write's — is logged, because the candidate is failing already.
     async fn release_trees(&self, step: &RunStep, trees: &[RunStepTree]) {
-        match self.parts.isolator.capture(step.id, trees).await {
+        match self
+            .place_held(step.run_id)
+            .await
+            .trees
+            .capture(step.id, trees)
+            .await
+        {
             Ok(after) => {
                 if let Err(err) = self
                     .parts
@@ -8189,9 +8235,9 @@ where
                 ),
             })?;
             // -- stage 2: prepare, from the group's base (plan D54(a)) ------------------------
-            let prepared = self
-                .parts
-                .isolator
+            let place = self.place_of(run).await?;
+            let prepared = place
+                .trees
                 .prepare(
                     run.id,
                     step.id,
@@ -8204,6 +8250,9 @@ where
                     }),
                 )
                 .await?;
+            self.note_copy_on_target(run, &place, phase.isolation, step.id)
+                .await?;
+            drop(place);
             // The candidate's own clock starts here, not at its `running` move: a
             // `shared_serialized` `prepare` waits on the per-repo lock until the sibling before it
             // is captured, and a deadline that counted that wait would charge the last sibling
@@ -8329,7 +8378,12 @@ where
             .await?;
 
         // -- stage 5: settle on the candidate's own terms (plan D48) ---------------------------
-        let after = self.parts.isolator.capture(step.id, &rows).await?;
+        let after = self
+            .place_of(run)
+            .await?
+            .trees
+            .capture(step.id, &rows)
+            .await?;
         *captured = true;
         self.parts
             .store
@@ -8542,7 +8596,13 @@ where
 
         let base = match self.run_branch_base(run, snapshot).await? {
             Some(base) => base,
-            None => self.parts.isolator.base(&run.repo_scope).await?,
+            None => {
+                self.place_of(run)
+                    .await?
+                    .trees
+                    .base(&run.repo_scope)
+                    .await?
+            }
         };
         let base_refs = serde_json::to_value(&base).map_err(|err| EngineError::Snapshot {
             run: run.id,
@@ -8832,7 +8892,7 @@ where
                 }
             }
             if let Some((step, trees)) = last {
-                let report = self.parts.isolator.reset(step, &trees).await?;
+                let report = self.place_of(run).await?.trees.reset(step, &trees).await?;
                 if !report.refused.is_empty() {
                     let reasons = report
                         .refused
@@ -8939,9 +8999,9 @@ where
             .is_empty()
         {
             // -- stage 2: prepare, from the plan's `base_refs` (D4) --------------------------------
-            let prepared = match self
-                .parts
-                .isolator
+            let place = self.place_of(run).await?;
+            let prepared = match place
+                .trees
                 .prepare(run.id, step.id, &run.repo_scope, node.isolation, slot)
                 .await
             {
@@ -8952,6 +9012,9 @@ where
                 }
                 Err(err) => return Err(err.into()),
             };
+            self.note_copy_on_target(run, &place, node.isolation, step.id)
+                .await?;
+            drop(place);
             let started_at = self.now();
             let rows: Vec<RunStepTree> = prepared
                 .trees
@@ -9126,7 +9189,12 @@ where
         }
 
         // -- stage 5: settle on the part's own terms; no verify, no gate, no landing (D4) ------
-        let after = self.parts.isolator.capture(step.id, &rows).await?;
+        let after = self
+            .place_of(run)
+            .await?
+            .trees
+            .capture(step.id, &rows)
+            .await?;
         *captured = true;
         self.parts
             .store
@@ -9754,7 +9822,7 @@ where
                     });
             let trees = self.parts.store.step_trees(step.id).await?;
             let commits = self.parts.store.step_commits(step.id).await?;
-            let diff = match self.parts.isolator.diff(&trees, &commits).await {
+            let diff = match self.place_of(run).await?.trees.diff(&trees, &commits).await {
                 Ok(diff) => diff,
                 Err(err) => {
                     notes.push(format!(
@@ -10019,8 +10087,9 @@ where
         prompts: &JudgePrompts,
     ) -> Result<Result<[Document; 2], JudgeFailure>, EngineError> {
         let prepared = self
-            .parts
-            .isolator
+            .place_of(run)
+            .await?
+            .trees
             .prepare(run.id, judge.id, &[], Isolation::Local, None)
             .await?;
         let jp = judge_phase(phase, prompts.template.clone(), candidate);
@@ -10300,8 +10369,9 @@ where
             branches: &branches,
         });
         match self
-            .parts
-            .isolator
+            .place_of(run)
+            .await?
+            .trees
             .reconcile_onto(step.id, &trees, siblings, onto)
             .await
         {
@@ -10422,7 +10492,7 @@ where
         for step in &steps {
             trees.extend(self.parts.store.step_trees(step.id).await?);
         }
-        if let Err(err) = self.parts.isolator.cleanup(run, &trees).await {
+        if let Err(err) = self.place_held(run).await.trees.cleanup(run, &trees).await {
             tracing::warn!(
                 %run,
                 %err,
@@ -10723,7 +10793,9 @@ where
         for (id, _) in &scope {
             paths.extend(self.parts.store.repo_box_paths(*id).await?);
         }
-        let roots = excerpt_roots(&scope, &trees, &paths, self.parts.box_id);
+        // MOD-44 P29b: a run placed on a target reads snapshots of its trees.
+        let roots =
+            Box::pin(self.excerpt_roots_of(run, &scope, &trees, &paths, &mut notes)).await?;
         // D108: a fan-out group assembles before any candidate tree exists.
         if trees.is_empty()
             && roots
@@ -11083,7 +11155,7 @@ where
 
         let trees = self.parts.store.step_trees(previous.id).await?;
         let commits = self.parts.store.step_commits(previous.id).await?;
-        let previous_diff = match self.parts.isolator.diff(&trees, &commits).await {
+        let previous_diff = match self.place_of(run).await?.trees.diff(&trees, &commits).await {
             Ok(diff) => diff,
             Err(err) => {
                 // MOD-9 D132: `err` carries git's stderr, which can name a checkout path, and this
@@ -11115,7 +11187,13 @@ where
         };
         let trees = self.parts.store.step_trees(previous.id).await?;
         let commits = self.parts.store.step_commits(previous.id).await?;
-        let changed = match self.parts.isolator.changed_paths(&trees, &commits).await {
+        let changed = match self
+            .place_of(run)
+            .await?
+            .trees
+            .changed_paths(&trees, &commits)
+            .await
+        {
             Ok(changed) => changed,
             Err(err) => {
                 notes.push(format!("changed paths unavailable: {err}"));
@@ -11350,7 +11428,13 @@ where
         cwd: &Path,
         extra_dirs: &[PathBuf],
     ) -> Result<(), EngineError> {
-        let files = match self.parts.isolator.env_files(cwd, extra_dirs).await {
+        let files = match self
+            .place_of(run)
+            .await?
+            .trees
+            .env_files(cwd, extra_dirs)
+            .await
+        {
             Ok(files) => files,
             Err(err) => {
                 tracing::warn!(
@@ -11475,6 +11559,11 @@ where
         if self.cancel_read(run.id, &control) {
             return Err(EngineError::Cancelled { run: run.id });
         }
+        // MOD-44 P28, P31: the run's place, opened before each of its sessions; a refused open
+        // fails the step as a spawn failure, before anything is read or spawned for it.
+        let place = self.place_of(run).await?;
+        Box::pin(self.open_for_session(run, &place)).await?;
+        let target_session = place.there.as_ref().and_then(|there| there.session.clone());
         // MOD-10 D12: the walk's secrets, resolved by this live path's entry (blueprint A-1) and
         // read from the cell here; a provider-less project's env stays empty.
         let mut env = self
@@ -11577,6 +11666,7 @@ where
                     &cwd,
                     &extra_dirs,
                     tools.command_run,
+                    target_session.as_ref(),
                 ))
                 .await?,
             ),
@@ -11594,6 +11684,29 @@ where
         // unmerged map; the agent row's launch env sits beneath both, and the drivers' billing
         // strip and session mark still run after.
         env_plan.apply(&mut env);
+        // MOD-44 P24: htui's own server as an agent on the target reaches it, through the relay
+        // the run's place mounts; a place without one cannot serve htui's tools there.
+        let own = match (&lease, &target_session, &self.parts.tools) {
+            (Some(lease), Some(there), Some(host)) => match &there.relay {
+                Some(relay) => Some(host.relayed(&lease.spec, &relay.binary, &relay.address)),
+                None => {
+                    return Err(EngineError::Driver(DriverError::Spawn(
+                        htui_agent::placement::relay_not_mounted(&there.decorator.describe()),
+                    )));
+                }
+            },
+            (Some(lease), _, _) => Some(lease.spec.clone()),
+            (None, _, _) => None,
+        };
+        // MOD-44 P19: a placed session starts from the launch recorded on the target box.
+        let session_place = match &target_session {
+            Some(there) => Some(htui_agent::placement::SessionPlace {
+                decorator: Arc::clone(&there.decorator),
+                launch: self.launch_on_target(run, candidate.agent_id).await?,
+                mcp_dir: there.mcp_dir.clone(),
+            }),
+            None => None,
+        };
 
         let spec = SessionSpec {
             agent_id: candidate.agent_id,
@@ -11609,11 +11722,7 @@ where
             model: Some(candidate.model.clone()),
             tools,
             // htui's own server, then the bound ones by name (MOD-127 M2 D7).
-            mcp: lease
-                .iter()
-                .map(|lease| lease.spec.clone())
-                .chain(mcp.specs)
-                .collect(),
+            mcp: own.into_iter().chain(mcp.specs).collect(),
             permission: policy.clone(),
             retain_raw: settings.keep_raw_events,
             // MOD-125 M3 D5: a resumed stopped step reopens its own session.
@@ -11624,7 +11733,7 @@ where
             // MOD-12 M2 D6: the recorder's cap, so the two read one number (D83).
             budget_micros: recorder.run_cap().map(|cap| cap.micros),
             prompt: lease.as_ref().and_then(|lease| lease.prompt.clone()),
-            place: None,
+            place: session_place,
         };
         // MOD-37 M4 (review L3): `deadline` was fixed before the start, so the start counts
         // against it; the start itself is not under it - a hung start is bounded by the driver's
@@ -11797,6 +11906,10 @@ where
     /// MOD-11 D10: the session's [`ToolScope`](crate::tools::ToolScope), built from what the walk
     /// holds (never from tool arguments, I-1), opened on `host`. A refusal fails the step as a
     /// spawn failure (never silently drops the server).
+    ///
+    /// MOD-44 P29a: a session placed on a target (`there`) opens its tools with a
+    /// [`PlacedShell`](crate::verify::PlacedShell) over the place's decorator, so its
+    /// `command_run` runs there.
     #[allow(
         clippy::too_many_arguments,
         reason = "the session's coordinates as `drive_once` holds them, read here only"
@@ -11812,6 +11925,7 @@ where
         cwd: &Path,
         extra_dirs: &[PathBuf],
         command_queue: bool,
+        there: Option<&htui_agent::placement::TargetSession>,
     ) -> Result<crate::tools::ToolLease, EngineError> {
         // B-18: the candidate's transport from its agent row; no row advertises no prompt tool.
         let transport = self
@@ -11849,8 +11963,13 @@ where
             // MOD-127 M3 D11, D13: `toolbox_add` is offered to no item step until MOD-121.
             toolbox_writes: false,
         };
+        let shell = there.map(|there| {
+            Arc::new(crate::verify::PlacedShell::new(Arc::clone(
+                &there.decorator,
+            ))) as Arc<dyn crate::verify::CommandShell>
+        });
         let lease = host
-            .open(scope)
+            .open_placed(scope, shell)
             .map_err(|err| EngineError::Driver(DriverError::Spawn(err.to_string())))?;
         // MOD-11 D18, the start-time guard: `walk` admitted a CLI agent to a gated phase because
         // this engine hosts the prompt tool; a lease without a port would run it unanswerable.

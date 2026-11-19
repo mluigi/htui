@@ -2742,6 +2742,8 @@ pub struct FakeTargets {
     host: Mutex<HostScript>,
     lifecycle: Mutex<Vec<HostCall>>,
     place: Option<RunPlace>,
+    /// One-shot refusals of the next `place`s, FIFO (MOD-44 P28).
+    place_refusals: Mutex<VecDeque<String>>,
 }
 
 impl FakeTargets {
@@ -2892,6 +2894,18 @@ impl FakeTargets {
         self.host().held_refusals.push_back(reason.to_owned());
     }
 
+    /// The next `place` is refused with `reason` as its sentence; the one after answers again
+    /// (MOD-44 P28).
+    ///
+    /// # Panics
+    /// When a lock is poisoned, which no case does.
+    pub fn refuse_place(&self, reason: &str) {
+        self.place_refusals
+            .lock()
+            .expect("no panic holds the fake targets' lock")
+            .push_back(reason.to_owned());
+    }
+
     fn answer_open(&self, binding: &TargetBinding, run: RunId) -> std::result::Result<(), String> {
         let after_calls = self.calls().len();
         self.lifecycle
@@ -3034,14 +3048,23 @@ impl TargetOps for FakeTargets {
         Box::pin(std::future::ready(self.answer_held()))
     }
 
-    /// `None`, or the [`with_place`](Self::with_place) place.
+    /// `None`, or the [`with_place`](Self::with_place) place; a [`refuse_place`](Self::refuse_place)
+    /// refusal first.
     fn place<'a>(
         &'a self,
         _binding: &'a TargetBinding,
         _run: RunId,
         _repos: &'a [PlaceRepo],
     ) -> OpsFuture<'a, std::result::Result<Option<RunPlace>, String>> {
-        Box::pin(std::future::ready(Ok(self.place.clone())))
+        let refused = self
+            .place_refusals
+            .lock()
+            .expect("no panic holds the fake targets' lock")
+            .pop_front();
+        Box::pin(std::future::ready(match refused {
+            Some(reason) => Err(reason),
+            None => Ok(self.place.clone()),
+        }))
     }
 }
 

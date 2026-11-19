@@ -536,8 +536,10 @@ where
             return (None, 0);
         }
         let mut best: Option<(RepoId, &String, Vec<String>)> = None;
+        // MOD-44 P29c: a driven run's commits are read in its place, best-effort as a release.
+        let place = self.place_held(row.run_id).await;
         for (repo, commit) in &commits.repos {
-            let held = match self.parts.isolator.paths_at(*repo, commit, paths).await {
+            let held = match place.trees.paths_at(*repo, commit, paths).await {
                 Ok(held) => held,
                 Err(err) => {
                     tracing::warn!(step = %row.id, %repo, %err, "the capture's pin paths were not read");
