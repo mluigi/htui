@@ -1,0 +1,2655 @@
+//! The Workspaces tab's requirements sub-tab (MOD-118 M1, `R-TUI-14`): the selected entry's
+//! requirements as a tree with their coverage (D7, D8), the selected one's detail under it, and
+//! the four gated writes the Requirements tab had: a new area (`a`), a new requirement (`n`,
+//! nested under the selected one, D12), an amend (`e`) and a withdraw (`W`).
+//!
+//! [`RequirementsView`] is the Requirements tab's state machine moved here, not a `Tab`: the
+//! Workspaces tab holds one, hands it the entry its list has selected ([`RequirementsView::show`])
+//! and routes keys, replies, the render of its detail pane and its key stack to it while the
+//! requirements sub-tab is shown. The snapshot is the selected workspace's
+//! ([`StoreRequest::Requirements`] with its `Scope::from_workspace`, D1), read when that
+//! workspace changes and on every activation (no `reload` on this stack, D11).
+//!
+//! Everything the old tab promised still holds (MOD-39, MOD-59): one read per event, never one
+//! per keystroke (the filter applies to the snapshot as it is typed); the gate is the worker's,
+//! said here first from the snapshot's `maintainer` and `writable`; one write in flight, landed
+//! only by its own `RequirementWritten`; a stale amend or withdraw keeps the form and its text.
+//!
+//! `Enter` ([`Act::RequirementsOpen`], D9) goes where a link row points: a `↳` row reveals its
+//! item in the Backlog, a `⇢` or `↑` row the other requirement, which the shell records as a
+//! history place; an `↑` parent of another workspace says which one owns it instead (D13). On an
+//! area or a requirement with children it folds; elsewhere it declines and the stack's fold
+//! follows.
+
+pub(crate) mod detail;
+pub(crate) mod forms;
+mod tree;
+
+use core::cell::Cell;
+
+use crossterm::event::KeyEvent;
+use htui_core::model::{
+    ProjectId, ProjectRef, RequirementArea, RequirementId, RequirementState, Scope, WorkspaceId,
+    WorkspaceSummary,
+};
+use htui_core::store::{invalid_area_code, requirement_withdrawn};
+use htui_store::DATABASE_UNREACHABLE;
+use ratatui::Frame;
+use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::Paragraph;
+
+use crate::app::{Action, Ctx, Handled, RevealTarget};
+use crate::keys::{Act, Hint, HintSpec, KeyChord, Keys, Stack, is_plain, views};
+use crate::requirements::{
+    BLANK_AREA_TITLE, BLANK_BODY, DECIDING_KEY_NEEDED, DETAIL_NAME, MINT_NAME, READ_NAME,
+    REQUEST_NAMES, RequirementDetail, RequirementText, RequirementWrite, RequirementsSnapshot,
+    is_tab_write, mint_refused, not_the_maintainer,
+};
+use crate::store_worker::{StoreReply, StoreRequest};
+use crate::ui::kit::empty::{self, NextStep};
+use crate::ui::kit::filter::{self, Filter};
+use crate::ui::kit::list;
+use crate::ui::kit::modal::modal_rest;
+use crate::ui::kit::scroll::{Scroll, Step, window};
+use crate::ui::kit::text::{self as kit_text, Tone, wrapped};
+use crate::ui::shell::PaneId;
+use crate::ui::tabs::registry::CLOSE_THE_FIELD_FIRST;
+use crate::ui::{FieldOutcome, TextField, Theme};
+
+use forms::{AreaForm, FormFocus, FormOutcome, FormTarget, RequirementForm, WithdrawForm};
+pub(crate) use tree::Owner;
+use tree::{Fold, Look, Row};
+
+/// How many rows the notice may wrap to before it is cut.
+const NOTICE_LINES: usize = 2;
+
+/// D7: under this many inner rows the detail under the tree goes and the tree fills the pane.
+const SPLIT_ROWS: u16 = 12;
+
+/// The tree before the first reply.
+const NOT_READ: &str = "no requirements read yet";
+
+/// [`NOT_READ`]'s next step.
+const NOT_READ_NEXT: &str = "they appear once the store answers";
+
+/// A refused read with no tree held.
+const READ_AGAIN: &str = "it is read again when you come back to this tab";
+
+/// An owner with no area.
+const NO_AREAS: &str = "No requirement areas here yet.";
+
+/// [`NO_AREAS`]'s next step with no key bound to add one.
+const NO_AREAS_UNBOUND: &str = "an area added elsewhere shows up here";
+
+/// A workspace with no scope row (none of its own requirements).
+const NO_SCOPE_ROW: &str = "this workspace holds no requirements of its own";
+
+/// [`NO_SCOPE_ROW`]'s next step.
+const NO_SCOPE_ROW_NEXT: &str = "its projects' requirements are under their rows";
+
+/// A tree with nothing under the filter.
+const NOTHING_MATCHES: &str = "nothing matches the filter";
+
+/// [`NOTHING_MATCHES`]'s next step with no key bound to clear the filter.
+const CLEAR_THE_FILTER: &str = "clear the filter to see every row";
+
+/// A write went out.
+const SAVING: &str = "saving\u{2026}";
+
+/// `n` with no row selected.
+const SELECT_AN_AREA: &str = "select an area first";
+
+/// `e` or `W` on an area header.
+const SELECT_A_REQUIREMENT: &str = "select a requirement first";
+
+/// The withdraw's typed-back key did not match.
+const NOT_THE_REQUIREMENT_KEY: &str = "that is not the requirement's key";
+
+/// The four write keys, dimmed when the owner refuses them; first, so a pane's cut takes the
+/// rest (MOD-115 M3 D-14).
+const HINT_WRITES: HintSpec = &[
+    Hint::One(Act::RequirementsNewArea, "area"),
+    Hint::One(Act::New, "new"),
+    Hint::One(Act::RequirementsAmend, "amend"),
+    Hint::One(Act::RequirementsWithdraw, "withdraw"),
+];
+
+/// The hint row's words after the write keys.
+const HINT_MOVE: HintSpec = &[
+    Hint::One(Act::RequirementsOpen, "go to"),
+    Hint::One(Act::RequirementsFilter, "filter"),
+    Hint::Pair(Act::ListDown, Act::ListUp, "move"),
+];
+
+/// The hint row while the filter is open.
+const FILTER_HINT: HintSpec = &[
+    Hint::One(Act::FieldSubmit, "apply"),
+    Hint::One(Act::FieldCancel, "clear"),
+];
+
+/// The hint row on the area and requirement forms.
+const FORM_HINT: HintSpec = &[
+    Hint::One(Act::FormNextField, "field"),
+    Hint::One(Act::FormSave, "save"),
+    Hint::One(Act::FieldCancel, "cancel"),
+];
+
+/// Put before [`FORM_HINT`] on the priority field: the choice's own value keys.
+pub(crate) const PRIORITY_HINT: HintSpec = &[Hint::Pair(
+    Act::RequirementsPriorityMust,
+    Act::RequirementsPriorityLater,
+    "priority",
+)];
+
+/// The hint row on the withdraw form.
+const WITHDRAW_HINT: HintSpec = &[
+    Hint::One(Act::FieldSubmit, "next"),
+    Hint::One(Act::FieldCancel, "cancel"),
+];
+
+/// A key while a write is in flight: one at a time.
+fn in_flight(busy: &str) -> String {
+    format!("`{busy}` is still in flight")
+}
+
+/// MOD-59 D5: a write that applied although its re-read failed. `reload` is the key that reads
+/// again; this stack binds none (D11), so the clause goes unless a later stack offers one.
+fn landed_unread(landed: &str, why: &str, reload: Option<&str>) -> String {
+    match reload {
+        Some(reload) => format!("{landed} \u{2014} the re-read failed, {reload} reloads: {why}"),
+        None => format!("{landed} \u{2014} the re-read failed: {why}"),
+    }
+}
+
+/// MOD-59 review M1: a mint's `Failed` may follow a COMMIT whose answer was lost, so the notice
+/// does not call it a refusal; the tree is re-read beside the form.
+fn mint_failed(why: &str, save: Option<&str>) -> String {
+    let hedge = format!(
+        "{why} \u{2014} it may have been written; the tree is being re-read, look for it there"
+    );
+    match save {
+        Some(save) => format!("{hedge} before {save}"),
+        None => format!("{hedge} first"),
+    }
+}
+
+/// A `RequirementsStale` over an open form: the text is kept and the token moved to the head.
+fn requirement_changed_elsewhere(head: i32, save: Option<&str>) -> String {
+    let kept =
+        format!("changed elsewhere since you opened it \u{2014} now v{head}; your text is kept");
+    match save {
+        Some(save) => format!("{kept} and {save} saves over it"),
+        None => kept,
+    }
+}
+
+/// D13: the sub-tab's sentence for a reveal of a requirement the open workspace does not hold
+/// (the Requirements tab's, MOD-64 D235).
+#[must_use]
+pub fn not_in_these_requirements(key: &str) -> String {
+    format!("{key} is not in this workspace's requirements")
+}
+
+/// D13 (maintainer, 2026-11-19): `Enter` on an `↑` parent of another workspace names its owner;
+/// `open` is `workspaces.open`'s key, the clause gone with none bound.
+#[must_use]
+pub fn lives_in_workspace(key: &str, workspace: &str, open: Option<&str>) -> String {
+    match open {
+        Some(open) => format!("{key} lives in workspace {workspace} \u{b7} {open} opens it"),
+        None => format!("{key} lives in workspace {workspace}"),
+    }
+}
+
+/// What the keys are doing.
+#[derive(Debug, Default)]
+enum Mode {
+    /// Moving through the tree.
+    #[default]
+    Browse,
+    /// `/`: the filter as typed; every key updates `filter` and sends nothing.
+    Filter {
+        /// The filter.
+        field: TextField,
+    },
+    /// `a`.
+    NewArea(AreaForm),
+    /// `n` and `e`.
+    Requirement(RequirementForm),
+    /// `W`.
+    Withdraw(WithdrawForm),
+}
+
+/// The report on the notice rows, at the foot of the pane.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Notice {
+    /// Dim.
+    Info(String),
+    /// `theme.error`.
+    Error(String),
+}
+
+/// What a reveal did (D13).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Revealed {
+    /// The held snapshot holds it: the cursor is on it, in this owner's tree.
+    Landed(Owner),
+    /// Not held: it is decided when the next read lands.
+    Asked,
+    /// A form is open: it keeps its text, and the notice says why nothing moved.
+    Refused,
+}
+
+/// The requirements sub-tab's state (the Requirements tab's, moved).
+#[derive(Debug, Default)]
+pub(crate) struct RequirementsView {
+    /// The scope of the workspace shown: what every read and write is issued against.
+    scope: Option<Scope>,
+    /// The workspace's slug (`@<slug>` is its scope row's) and its projects, for sentences.
+    labels: Option<(String, Vec<ProjectRef>)>,
+    /// Whose tree is drawn.
+    owner: Option<Owner>,
+    /// The last read of `scope`, or `None` before its first reply.
+    snapshot: Option<RequirementsSnapshot>,
+    /// A refused read, until the next good one.
+    unavailable: Option<String>,
+    /// What is folded.
+    fold: Fold,
+    /// The cursor.
+    selected: Option<Row>,
+    /// The filter; empty is none.
+    filter: String,
+    /// The detail of the selected row's requirement.
+    detail: Option<RequirementDetail>,
+    /// A refused detail read.
+    detail_error: Option<String>,
+    /// The detail's first drawn row.
+    scroll: Scroll,
+    /// The detail's rows at the last draw.
+    pane_rows: Cell<usize>,
+    /// Browsing, filtering, or a form.
+    mode: Mode,
+    /// The write in flight, by `StoreRequest::name`.
+    busy: Option<&'static str>,
+    /// The last outcome.
+    notice: Option<Notice>,
+    /// A reveal waiting for the next read.
+    pending_reveal: Option<(RequirementId, String)>,
+    /// A restored row waiting for the next read.
+    pending_row: Option<(Row, String)>,
+    /// The owner a reveal decided on a read landed in, for the tab to select its entry.
+    landed: Option<Owner>,
+}
+
+impl RequirementsView {
+    /// Shows `summary`'s requirements, `owner`'s tree. Another workspace (or the same one with
+    /// other projects) drops everything held and reads its snapshot; another owner keeps the
+    /// snapshot and moves the cursor onto a row of its tree. Whether a read went out.
+    pub(crate) fn show(&mut self, summary: &WorkspaceSummary, owner: Owner, ctx: &Ctx<'_>) -> bool {
+        let scope = Scope::from_workspace(summary);
+        self.labels = Some((summary.slug.clone(), summary.projects.clone()));
+        if self.scope.as_ref() != Some(&scope) {
+            let pending = (self.pending_reveal.take(), self.pending_row.take());
+            *self = Self {
+                labels: self.labels.take(),
+                ..Self::default()
+            };
+            (self.pending_reveal, self.pending_row) = pending;
+            self.scope = Some(scope);
+            self.owner = Some(owner);
+            self.read(ctx);
+            return true;
+        }
+        if self.owner != Some(owner) {
+            self.owner = Some(owner);
+            self.reselect(ctx);
+        }
+        false
+    }
+
+    /// The workspace shown, once one is.
+    pub(crate) fn workspace(&self) -> Option<WorkspaceId> {
+        self.scope.as_ref().map(|scope| scope.workspace_id)
+    }
+
+    /// Reads the shown workspace's snapshot again (an activation, D11).
+    pub(crate) fn read(&self, ctx: &Ctx<'_>) {
+        if let Some(scope) = &self.scope {
+            ctx.request(StoreRequest::Requirements(scope.clone()));
+        }
+    }
+
+    /// Whether a form or the filter holds every key.
+    pub(crate) const fn captures(&self) -> bool {
+        !matches!(self.mode, Mode::Browse)
+    }
+
+    /// Whether a form is open (new area, requirement, withdraw).
+    pub(crate) const fn form_open(&self) -> bool {
+        matches!(
+            self.mode,
+            Mode::NewArea(_) | Mode::Requirement(_) | Mode::Withdraw(_)
+        )
+    }
+
+    /// The current mode's stack.
+    pub(crate) fn key_stack(&self) -> Stack<'static> {
+        match &self.mode {
+            Mode::Browse => views::WORKSPACES_REQUIREMENTS,
+            Mode::Filter { .. } => views::CAPTURE,
+            Mode::NewArea(_) => views::AREA_FORM,
+            Mode::Requirement(_) => views::REQUIREMENTS_FORM,
+            Mode::Withdraw(_) => views::REQUIREMENTS_WITHDRAW,
+        }
+    }
+
+    /// Whether a refused `request` is this view's to say (D-absorb): its reads and its writes.
+    pub(crate) fn absorbs(request: &str) -> bool {
+        REQUEST_NAMES[..2].contains(&request) || is_tab_write(request)
+    }
+
+    /// The owner a reveal decided on a read landed in, taken.
+    pub(crate) const fn take_landed(&mut self) -> Option<Owner> {
+        self.landed.take()
+    }
+
+    /// The owner's entry label for sentences: `@<workspace slug>` for the scope row (its
+    /// project slug), a project's slug, or the id.
+    fn label(&self, project: ProjectId) -> String {
+        let Some((slug, projects)) = &self.labels else {
+            return project.to_string();
+        };
+        if self
+            .snapshot
+            .as_ref()
+            .and_then(|snapshot| snapshot.workspace.as_ref())
+            .is_some_and(|entry| entry.project_id == project)
+        {
+            return format!("@{slug}");
+        }
+        projects
+            .iter()
+            .find(|row| row.project_id == project)
+            .map_or_else(|| project.to_string(), |row| row.slug.clone())
+    }
+
+    /// The visible rows under the current owner, folds and filter.
+    fn rows(&self) -> Vec<Row> {
+        match (&self.snapshot, self.owner) {
+            (Some(snapshot), Some(owner)) => tree::rows(snapshot, owner, &self.fold, &self.filter),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Moves the cursor to `next`; landing under another requirement asks for its detail.
+    fn go(&mut self, next: Option<Row>, ctx: &Ctx<'_>) {
+        if next == self.selected {
+            return;
+        }
+        let before = self.selected.and_then(Row::anchor);
+        self.selected = next;
+        let after = next.and_then(Row::anchor);
+        if before == after {
+            return;
+        }
+        self.detail = None;
+        self.detail_error = None;
+        self.scroll.reset();
+        if let Some(id) = after {
+            ctx.request(StoreRequest::RequirementDetail(id));
+        }
+    }
+
+    /// Moves the cursor `delta` rows, clamped to the ends.
+    fn step(&mut self, delta: isize, ctx: &Ctx<'_>) {
+        let rows = self.rows();
+        let Some(last) = rows.len().checked_sub(1) else {
+            return;
+        };
+        let current = rows
+            .iter()
+            .position(|row| Some(*row) == self.selected)
+            .unwrap_or(0);
+        let next = current.saturating_add_signed(delta).min(last);
+        self.go(rows.get(next).copied(), ctx);
+    }
+
+    /// Keeps the cursor on a visible row, else puts it on the first requirement (or row).
+    fn reselect(&mut self, ctx: &Ctx<'_>) {
+        let rows = self.rows();
+        if rows.iter().any(|row| Some(*row) == self.selected) {
+            return;
+        }
+        let first = rows
+            .iter()
+            .find(|row| matches!(row, Row::Requirement(_)))
+            .or_else(|| rows.first());
+        self.go(first.copied(), ctx);
+    }
+
+    /// Folds or unfolds the selected area or requirement with children; `Pass` on anything else.
+    fn fold(&mut self) -> Handled {
+        let Some(snapshot) = &self.snapshot else {
+            return Handled::Pass;
+        };
+        match self.selected {
+            Some(Row::Area(id)) => self.fold.toggle_area(id),
+            Some(Row::Requirement(id))
+                if snapshot.refinements(id).any(|row| {
+                    snapshot
+                        .requirement(id)
+                        .is_some_and(|parent| parent.project_id == row.project_id)
+                }) =>
+            {
+                self.fold.toggle_requirement(id);
+            }
+            _ => return Handled::Pass,
+        }
+        Handled::Consumed
+    }
+
+    /// D9: `Enter` on a link row goes where it points; on an area or a requirement with children
+    /// it folds; else it declines.
+    fn open(&mut self, ctx: &Ctx<'_>) -> Handled {
+        let Some(snapshot) = &self.snapshot else {
+            return Handled::Pass;
+        };
+        let reveal = |id: RequirementId| {
+            snapshot
+                .requirement(id)
+                .map(|row| RevealTarget::Requirement {
+                    id,
+                    key: row.key.clone(),
+                })
+        };
+        let target = match self.selected {
+            Some(Row::Covering {
+                requirement, item, ..
+            }) => snapshot
+                .coverage
+                .get(&requirement)
+                .and_then(|rows| rows.iter().find(|row| row.item.id == item))
+                .map(|row| RevealTarget::Item {
+                    id: item,
+                    key: row.item.key.clone(),
+                }),
+            Some(Row::Split { child, .. }) => reveal(child),
+            Some(Row::From { parent, .. })
+                if snapshot.outside.iter().any(|row| row.id == parent) =>
+            {
+                let key = snapshot
+                    .requirement(parent)
+                    .map_or_else(String::new, |row| row.key.clone());
+                let text = match snapshot.outside_owners.get(&parent) {
+                    Some((_, name)) => {
+                        let open = ctx
+                            .keys()
+                            .label(views::WORKSPACES_REQUIREMENTS, Act::WorkspacesOpen);
+                        lives_in_workspace(&key, name, open.as_deref())
+                    }
+                    None => not_in_these_requirements(&key),
+                };
+                self.notice = Some(Notice::Info(text));
+                return Handled::Consumed;
+            }
+            Some(Row::From { parent, .. }) => reveal(parent),
+            Some(Row::Area(_) | Row::Requirement(_)) | None => return self.fold(),
+        };
+        match target {
+            Some(target) => {
+                ctx.emit(Action::Reveal(target));
+                Handled::Consumed
+            }
+            None => Handled::Pass,
+        }
+    }
+
+    /// Whether the owner takes a write: the snapshot is writable and this user maintains it.
+    fn writes_allowed(&self) -> bool {
+        match (&self.snapshot, self.owner) {
+            (Some(snapshot), Some(owner)) => {
+                snapshot.writable
+                    && tree::entry(snapshot, owner).is_some_and(|entry| entry.maintainer)
+            }
+            _ => false,
+        }
+    }
+
+    /// `a`, `n`, `e` or `W`, checked in order: a write in flight; offline; not the maintainer;
+    /// a withdrawn requirement for an amend or withdraw. None of these sends anything. `a` needs
+    /// no row; `n` on an area mints top-level in it and on a requirement (or a link row under
+    /// one) nests under it (D12); `e` and `W` act on the row's requirement.
+    fn write_key(&mut self, act: Act, ctx: &Ctx<'_>) {
+        let (Some(snapshot), Some(owner)) = (&self.snapshot, self.owner) else {
+            return;
+        };
+        let Some(entry) = tree::entry(snapshot, owner) else {
+            self.notice = Some(Notice::Info(NO_SCOPE_ROW.to_owned()));
+            return;
+        };
+        let project = entry.project_id;
+        if let Some(busy) = self.busy {
+            self.notice = Some(Notice::Error(in_flight(busy)));
+            return;
+        }
+        if !snapshot.writable {
+            ctx.emit(Action::Error(DATABASE_UNREACHABLE.to_owned()));
+            return;
+        }
+        if !entry.maintainer {
+            ctx.emit(Action::Error(not_the_maintainer(&self.label(project))));
+            return;
+        }
+        let row = self.selected;
+        let mode = match (act, row) {
+            (Act::RequirementsNewArea, _) => Mode::NewArea(AreaForm::new(project)),
+            (Act::New, None) => {
+                self.notice = Some(Notice::Info(SELECT_AN_AREA.to_owned()));
+                return;
+            }
+            (Act::New, Some(Row::Area(id))) => {
+                let Some(area) = tree::area(snapshot, id) else {
+                    return;
+                };
+                Mode::Requirement(RequirementForm::mint(project, id, area.code.clone()))
+            }
+            (Act::New, Some(row)) => {
+                let Some(parent) = row.anchor().and_then(|id| snapshot.requirement(id)) else {
+                    return;
+                };
+                Mode::Requirement(RequirementForm::mint_under(
+                    project,
+                    parent.area_id,
+                    parent.area_code.clone(),
+                    Some((parent.id, parent.key.clone())),
+                ))
+            }
+            (Act::RequirementsAmend | Act::RequirementsWithdraw, Some(row)) => {
+                let Some(requirement) = row.anchor().and_then(|id| snapshot.requirement(id)) else {
+                    self.notice = Some(Notice::Info(SELECT_A_REQUIREMENT.to_owned()));
+                    return;
+                };
+                if requirement.state == RequirementState::Withdrawn {
+                    ctx.emit(Action::Error(requirement_withdrawn(&requirement.key)));
+                    return;
+                }
+                if act == Act::RequirementsAmend {
+                    Mode::Requirement(RequirementForm::amend(
+                        requirement.id,
+                        requirement.key.clone(),
+                        requirement.version,
+                        &requirement.body,
+                        &requirement.rationale,
+                        requirement.priority,
+                    ))
+                } else {
+                    Mode::Withdraw(WithdrawForm::new(
+                        requirement.id,
+                        requirement.key.clone(),
+                        requirement.version,
+                    ))
+                }
+            }
+            (Act::RequirementsAmend | Act::RequirementsWithdraw, None) => {
+                self.notice = Some(Notice::Info(SELECT_A_REQUIREMENT.to_owned()));
+                return;
+            }
+            _ => return,
+        };
+        self.notice = None;
+        self.mode = mode;
+    }
+
+    /// A key: each mode resolves through its stack. A form or the filter captures every key but
+    /// the chords its stack passes.
+    pub(crate) fn on_key(&mut self, key: KeyEvent, ctx: &mut Ctx<'_>) -> Handled {
+        match self.mode {
+            Mode::Browse => self.on_browse_key(key, ctx),
+            Mode::Filter { .. } => self.on_filter_pressed(key, ctx.pressed(&key), ctx),
+            Mode::NewArea(_) | Mode::Requirement(_) | Mode::Withdraw(_) => {
+                self.on_form_key(key, ctx)
+            }
+        }
+    }
+
+    /// Browse: the first act of [`views::WORKSPACES_REQUIREMENTS`] this view takes. The tree's
+    /// motion, `Enter` and fold are the tree's while the detail pane is focused (D11: with the
+    /// list focused they are the list's); the detail's scroll, the filter, `Esc` over a filter and
+    /// the writes act whatever pane is focused. Everything else is the tab's.
+    fn on_browse_key(&mut self, key: KeyEvent, ctx: &Ctx<'_>) -> Handled {
+        let chord = ctx.pressed(&key);
+        let focus = ctx.focus();
+        for act in ctx.keys().actions(views::WORKSPACES_REQUIREMENTS, chord) {
+            if focus == PaneId::Detail
+                && let Some(step) = Step::of(act)
+            {
+                self.step(step.delta(), ctx);
+                return Handled::Consumed;
+            }
+            match act {
+                Act::RequirementsOpen => {
+                    if focus != PaneId::Detail || self.open(ctx) == Handled::Pass {
+                        continue;
+                    }
+                }
+                // The tree's fold: on a row with nothing to fold it is taken all the same, so
+                // the workspace group does not fold from the tree.
+                Act::ListFold => {
+                    if focus != PaneId::Detail {
+                        continue;
+                    }
+                    let _ = self.fold();
+                }
+                Act::PaneScrollDown | Act::PaneScrollUp | Act::PanePageDown | Act::PanePageUp => {
+                    return self.scroll.apply(act, self.pane_rows.get());
+                }
+                Act::RequirementsFilter => {
+                    self.notice = None;
+                    self.mode = Mode::Filter {
+                        field: TextField::with_text(&self.filter),
+                    };
+                }
+                Act::Back if !self.filter.is_empty() => {
+                    self.filter.clear();
+                    self.reselect(ctx);
+                }
+                Act::RequirementsNewArea
+                | Act::New
+                | Act::RequirementsAmend
+                | Act::RequirementsWithdraw => self.write_key(act, ctx),
+                _ => continue,
+            }
+            return Handled::Consumed;
+        }
+        Handled::Pass
+    }
+
+    /// The filter: every key updates `filter` and sends nothing; `Enter` applies and
+    /// re-selects, `Esc` clears and re-selects. `pressed` is the chord the user pressed.
+    fn on_filter_pressed(&mut self, key: KeyEvent, pressed: KeyChord, ctx: &Ctx<'_>) -> Handled {
+        let stack = self.key_stack();
+        let Mode::Filter { field } = &mut self.mode else {
+            return Handled::Pass;
+        };
+        match field.on_key(key) {
+            FieldOutcome::Consumed => {
+                field
+                    .text()
+                    .unwrap_or_default()
+                    .clone_into(&mut self.filter);
+            }
+            FieldOutcome::Submit => {
+                self.mode = Mode::Browse;
+                self.reselect(ctx);
+            }
+            FieldOutcome::Cancel => {
+                self.filter.clear();
+                self.mode = Mode::Browse;
+                self.reselect(ctx);
+            }
+            FieldOutcome::Pass => return modal_rest(stack, pressed),
+        }
+        Handled::Consumed
+    }
+
+    /// A key on an open form (the Requirements tab's, MOD-67 M4 D6).
+    fn on_form_key(&mut self, key: KeyEvent, ctx: &Ctx<'_>) -> Handled {
+        let stack = self.key_stack();
+        let chord = ctx.pressed(&key);
+        if self.busy.is_some() {
+            return match ctx.keys().actions(stack, chord).first() {
+                Some(Act::FormSave) => {
+                    self.save(ctx);
+                    Handled::Consumed
+                }
+                _ => modal_rest(stack, chord),
+            };
+        }
+        let outcome = match &mut self.mode {
+            Mode::Requirement(form) => form.on_pressed(key, chord, ctx.keys()),
+            Mode::NewArea(form) if is_plain(&key) => form.on_key(key),
+            Mode::Withdraw(form) if is_plain(&key) => form.on_key(key),
+            Mode::NewArea(_) | Mode::Withdraw(_) => FormOutcome::Pass,
+            Mode::Browse | Mode::Filter { .. } => return Handled::Pass,
+        };
+        match outcome {
+            FormOutcome::Stay => {}
+            FormOutcome::Cancel => {
+                self.mode = Mode::Browse;
+                self.notice = None;
+            }
+            FormOutcome::Submit => self.save(ctx),
+            FormOutcome::Pass => match ctx.keys().actions(stack, chord).first() {
+                Some(Act::FormSave) => self.save(ctx),
+                Some(Act::FormNextField) => self.focus_step(true),
+                Some(Act::FormPrevField) => self.focus_step(false),
+                _ => return modal_rest(stack, chord),
+            },
+        }
+        Handled::Consumed
+    }
+
+    /// `form.next_field` or `form.prev_field`.
+    fn focus_step(&mut self, forward: bool) {
+        match &mut self.mode {
+            Mode::NewArea(form) => form.toggle(),
+            Mode::Requirement(form) => form.cycle(forward),
+            Mode::Browse | Mode::Filter { .. } | Mode::Withdraw(_) => {}
+        }
+    }
+
+    /// `Ctrl+S`, or `Enter` where it submits: validate, then send; a withdraw's first stage moves
+    /// on to the typed key instead.
+    fn save(&mut self, ctx: &Ctx<'_>) {
+        if let Some(busy) = self.busy {
+            self.notice = Some(Notice::Error(in_flight(busy)));
+            return;
+        }
+        let Some(scope) = self.scope.clone() else {
+            return;
+        };
+        match &mut self.mode {
+            Mode::NewArea(form) => {
+                let (code, title) = (form.code(), form.title());
+                if !RequirementArea::code_is_valid(&code) {
+                    self.notice = Some(Notice::Error(invalid_area_code(&code)));
+                    return;
+                }
+                if title.is_empty() {
+                    self.notice = Some(Notice::Error(BLANK_AREA_TITLE.to_owned()));
+                    return;
+                }
+                let project = form.project;
+                self.send(
+                    StoreRequest::CreateRequirementArea {
+                        scope,
+                        project,
+                        code,
+                        title,
+                    },
+                    ctx,
+                );
+            }
+            Mode::Requirement(form) => {
+                let body = form.body.text().to_owned();
+                if body.trim().is_empty() {
+                    self.notice = Some(Notice::Error(BLANK_BODY.to_owned()));
+                    return;
+                }
+                let rationale = RequirementText::new(form.rationale.text());
+                let priority = form.priority;
+                let request = match &form.target {
+                    FormTarget::Mint {
+                        project,
+                        area,
+                        refines,
+                        ..
+                    } => StoreRequest::MintRequirement {
+                        scope,
+                        project: *project,
+                        area: *area,
+                        body: RequirementText::new(body),
+                        rationale,
+                        priority,
+                        refines: refines.as_ref().map(|(id, _)| *id),
+                    },
+                    FormTarget::Amend {
+                        id,
+                        expected_version,
+                        ..
+                    } => {
+                        if let Some(row) = self
+                            .snapshot
+                            .as_ref()
+                            .and_then(|snapshot| snapshot.requirement(*id))
+                            .filter(|row| row.state == RequirementState::Withdrawn)
+                        {
+                            self.notice = Some(Notice::Error(requirement_withdrawn(&row.key)));
+                            return;
+                        }
+                        let deciding = form.deciding();
+                        if deciding.is_empty() {
+                            form.focus = FormFocus::Deciding;
+                            self.notice = Some(Notice::Error(DECIDING_KEY_NEEDED.to_owned()));
+                            return;
+                        }
+                        StoreRequest::AmendRequirement {
+                            scope,
+                            id: *id,
+                            expected_version: *expected_version,
+                            body: RequirementText::new(body),
+                            rationale,
+                            priority,
+                            deciding,
+                        }
+                    }
+                };
+                self.send(request, ctx);
+            }
+            Mode::Withdraw(WithdrawForm::Deciding {
+                id,
+                key,
+                expected_version,
+                field,
+            }) => {
+                let deciding = field.text().unwrap_or_default().trim().to_owned();
+                if deciding.is_empty() {
+                    self.notice = Some(Notice::Error(DECIDING_KEY_NEEDED.to_owned()));
+                    return;
+                }
+                self.notice = None;
+                self.mode = Mode::Withdraw(WithdrawForm::Typed {
+                    id: *id,
+                    key: core::mem::take(key),
+                    expected_version: *expected_version,
+                    deciding,
+                    field: TextField::new(),
+                });
+            }
+            Mode::Withdraw(WithdrawForm::Typed {
+                id,
+                key,
+                expected_version,
+                deciding,
+                field,
+            }) => {
+                if field.text() != Some(key.as_str()) {
+                    field.clear();
+                    self.notice = Some(Notice::Error(NOT_THE_REQUIREMENT_KEY.to_owned()));
+                    return;
+                }
+                let request = StoreRequest::WithdrawRequirement {
+                    scope,
+                    id: *id,
+                    expected_version: *expected_version,
+                    deciding: deciding.clone(),
+                };
+                self.send(request, ctx);
+            }
+            Mode::Browse | Mode::Filter { .. } => {}
+        }
+    }
+
+    /// Sends one write and marks it in flight.
+    fn send(&mut self, request: StoreRequest, ctx: &Ctx<'_>) {
+        self.busy = Some(request.name());
+        self.notice = Some(Notice::Info(SAVING.to_owned()));
+        ctx.request(request);
+    }
+
+    /// MOD-59 D4: the write in flight landed (the old tab's `land`).
+    fn land(&mut self, outcome: &RequirementWrite, unread: Option<&str>, ctx: &Ctx<'_>) -> bool {
+        if self.busy != Some(outcome.request_name()) {
+            return false;
+        }
+        let (landed, row) = match outcome {
+            RequirementWrite::Area { id, code } => (format!("added area {code}"), Row::Area(*id)),
+            RequirementWrite::Minted { id, key } => {
+                (format!("minted {key}"), Row::Requirement(*id))
+            }
+            RequirementWrite::Amended { id, key, version } => (
+                format!("amended {key} to v{version}"),
+                Row::Requirement(*id),
+            ),
+            RequirementWrite::Withdrawn { id, key } => {
+                (format!("withdrew {key}"), Row::Requirement(*id))
+            }
+        };
+        self.busy = None;
+        self.mode = Mode::Browse;
+        self.notice = Some(match unread {
+            None => Notice::Info(landed),
+            Some(why) => Notice::Error(landed_unread(
+                &landed,
+                why,
+                ctx.keys()
+                    .label(views::WORKSPACES_REQUIREMENTS, Act::Reload)
+                    .as_deref(),
+            )),
+        });
+        let held = self.snapshot.as_ref().is_some_and(|snapshot| match row {
+            Row::Area(id) => tree::area(snapshot, id).is_some(),
+            Row::Requirement(id) => snapshot.requirement(id).is_some(),
+            _ => false,
+        });
+        if !held {
+            return true;
+        }
+        match unread {
+            None => self.select_row(row, ctx),
+            Some(why) => {
+                self.put_cursor(row);
+                if matches!(row, Row::Requirement(_)) {
+                    self.detail = None;
+                    self.detail_error = Some(why.to_owned());
+                }
+            }
+        }
+        true
+    }
+
+    /// A read's tail: a pending reveal or restored row is decided, and the cursor re-selected.
+    fn after_read(&mut self, ctx: &Ctx<'_>) {
+        if let Some((id, key)) = self.pending_reveal.take() {
+            let owner = self
+                .snapshot
+                .as_ref()
+                .and_then(|snapshot| tree::owner_of(snapshot, id));
+            match owner {
+                Some(owner) => {
+                    self.owner = Some(owner);
+                    self.landed = Some(owner);
+                    self.select_row(Row::Requirement(id), ctx);
+                }
+                None => self.notice = Some(Notice::Error(not_in_these_requirements(&key))),
+            }
+        } else if let Some((row, key)) = self.pending_row.take() {
+            let _ = self.restore_row_now(row, key, ctx);
+        }
+        self.reselect(ctx);
+    }
+
+    /// Makes `row` visible, puts the cursor on it and re-reads its requirement's detail.
+    fn select_row(&mut self, row: Row, ctx: &Ctx<'_>) {
+        self.put_cursor(row);
+        if let Some(id) = row.anchor() {
+            ctx.request(StoreRequest::RequirementDetail(id));
+        }
+    }
+
+    /// Makes `row` visible and puts the cursor on it, reading nothing.
+    fn put_cursor(&mut self, row: Row) {
+        self.unhide(row);
+        if self.selected.and_then(Row::anchor) != row.anchor() {
+            self.detail = None;
+            self.scroll.reset();
+        }
+        self.selected = Some(row);
+        self.detail_error = None;
+    }
+
+    /// Whether the held read holds requirement `id` in an entry (not as an `outside` parent).
+    fn holds(&self, id: RequirementId) -> bool {
+        self.snapshot
+            .as_ref()
+            .is_some_and(|snapshot| snapshot.owner_of(id).is_some())
+    }
+
+    /// Makes `row` visible: unfolds its area and its requirement's ancestors, and drops a filter
+    /// that would hide it.
+    fn unhide(&mut self, row: Row) {
+        let Some(snapshot) = &self.snapshot else {
+            return;
+        };
+        let (area, mut at) = match row {
+            Row::Area(id) => (Some(id), None),
+            other => {
+                let anchor = other.anchor().and_then(|id| snapshot.requirement(id));
+                (anchor.map(|row| row.area_id), anchor)
+            }
+        };
+        if let Some(area) = area {
+            self.fold.open_area(area);
+        }
+        // The anchor's own fold hides its link rows; its ancestors' hide it.
+        if !matches!(row, Row::Requirement(_) | Row::Area(_))
+            && let Some(anchor) = at
+        {
+            self.fold.open_requirement(anchor.id);
+        }
+        while let Some(parent) = at
+            .and_then(|row| row.refines_id)
+            .and_then(|id| snapshot.requirement(id))
+            .filter(|parent| at.is_some_and(|row| row.project_id == parent.project_id))
+        {
+            self.fold.open_requirement(parent.id);
+            at = Some(parent);
+        }
+        if !self.rows().contains(&row) {
+            self.filter.clear();
+        }
+    }
+
+    /// A good read after a refused one: the refusal goes, and its notice if nothing replaced it.
+    fn recovered(&mut self) {
+        if let Some(error) = self.unavailable.take()
+            && self.notice == Some(Notice::Error(error))
+        {
+            self.notice = None;
+        }
+    }
+
+    /// Whether a mint's `Failed` is a refusal the worker gave before the insert.
+    fn mint_refused(&self, message: &str) -> bool {
+        let Mode::Requirement(RequirementForm {
+            target: FormTarget::Mint { project, area, .. },
+            ..
+        }) = &self.mode
+        else {
+            return false;
+        };
+        mint_refused(message, &self.label(*project), *area)
+    }
+
+    /// A `RequirementsStale` over the write in flight (the old tab's `stale`).
+    fn stale(&mut self, keys: &Keys) {
+        if self.busy.take().is_none() {
+            return;
+        }
+        let id = match &self.mode {
+            Mode::Requirement(RequirementForm {
+                target: FormTarget::Amend { id, .. },
+                ..
+            }) => *id,
+            Mode::Withdraw(form) => form.id(),
+            _ => return,
+        };
+        let Some((head, state, key)) = self
+            .snapshot
+            .as_ref()
+            .and_then(|snapshot| snapshot.requirement(id))
+            .map(|row| (row.version, row.state, row.key.clone()))
+        else {
+            return;
+        };
+        if state == RequirementState::Withdrawn {
+            if matches!(self.mode, Mode::Withdraw(_)) {
+                self.mode = Mode::Browse;
+            }
+            self.notice = Some(Notice::Error(requirement_withdrawn(&key)));
+            return;
+        }
+        let stack = match &mut self.mode {
+            Mode::Requirement(RequirementForm {
+                target:
+                    FormTarget::Amend {
+                        expected_version, ..
+                    },
+                ..
+            }) => {
+                *expected_version = head;
+                views::REQUIREMENTS_FORM
+            }
+            Mode::Withdraw(form) => {
+                form.set_expected_version(head);
+                views::REQUIREMENTS_WITHDRAW
+            }
+            _ => views::REQUIREMENTS_FORM,
+        };
+        let save = keys.label(stack, Act::FormSave);
+        self.notice = Some(Notice::Error(requirement_changed_elsewhere(
+            head,
+            save.as_deref(),
+        )));
+    }
+
+    /// Whether `snapshot` answers the workspace shown.
+    fn is_ours(&self, snapshot: &RequirementsSnapshot) -> bool {
+        self.scope
+            .as_ref()
+            .is_some_and(|scope| snapshot.is_for(scope))
+    }
+
+    /// A reply (the old tab's `on_reply`): a read for another workspace is ignored.
+    pub(crate) fn on_reply(&mut self, reply: &StoreReply, ctx: &mut Ctx<'_>) {
+        match reply {
+            StoreReply::Requirements(snapshot) => {
+                if !self.is_ours(snapshot) {
+                    return;
+                }
+                self.snapshot = Some((**snapshot).clone());
+                self.recovered();
+                self.after_read(ctx);
+            }
+            StoreReply::RequirementWritten { snapshot, outcome } => match snapshot {
+                Ok(snapshot) => {
+                    if !self.is_ours(snapshot) {
+                        return;
+                    }
+                    self.snapshot = Some((**snapshot).clone());
+                    self.recovered();
+                    if !self.land(outcome, None, ctx) {
+                        self.after_read(ctx);
+                    }
+                }
+                Err(why) if self.busy == Some(outcome.request_name()) => {
+                    if self.snapshot.is_none() {
+                        self.unavailable = Some(why.clone());
+                    }
+                    self.land(outcome, Some(why), ctx);
+                }
+                Err(_) => {}
+            },
+            StoreReply::RequirementsStale(snapshot) => {
+                if !self.is_ours(snapshot) {
+                    return;
+                }
+                self.snapshot = Some((**snapshot).clone());
+                self.recovered();
+                self.stale(ctx.keys());
+                let before = self.selected;
+                self.reselect(ctx);
+                if self.selected == before
+                    && let Some(id) = self.selected.and_then(Row::anchor)
+                {
+                    ctx.request(StoreRequest::RequirementDetail(id));
+                }
+            }
+            StoreReply::RequirementDetail(detail) => {
+                if self.selected.and_then(Row::anchor) == Some(detail.requirement.id) {
+                    self.detail = Some((**detail).clone());
+                    self.detail_error = None;
+                }
+            }
+            StoreReply::Failed { request, message } if *request == READ_NAME => {
+                self.pending_reveal = None;
+                self.pending_row = None;
+                if self.snapshot.is_some() {
+                    self.notice = Some(Notice::Error(message.clone()));
+                }
+                self.unavailable = Some(message.clone());
+            }
+            StoreReply::Failed { request, message } if *request == DETAIL_NAME => {
+                self.detail_error = Some(message.clone());
+            }
+            StoreReply::Failed { request, message }
+                if is_tab_write(request) && self.busy == Some(*request) =>
+            {
+                self.busy = None;
+                if *request == MINT_NAME && !self.mint_refused(message) {
+                    let save = ctx.keys().label(views::REQUIREMENTS_FORM, Act::FormSave);
+                    self.notice = Some(Notice::Error(mint_failed(message, save.as_deref())));
+                    self.read(ctx);
+                } else {
+                    self.notice = Some(Notice::Error(message.clone()));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// A bracketed paste into the filter or the open form's focused field.
+    pub(crate) fn on_paste(&mut self, text: &str) -> Handled {
+        match &mut self.mode {
+            Mode::Browse => return Handled::Pass,
+            Mode::Filter { field } => {
+                field.on_paste(text);
+                field
+                    .text()
+                    .unwrap_or_default()
+                    .clone_into(&mut self.filter);
+            }
+            _ if self.busy.is_some() => {}
+            Mode::NewArea(form) => form.on_paste(text),
+            Mode::Requirement(form) => form.on_paste(text),
+            Mode::Withdraw(form) => form.on_paste(text),
+        }
+        Handled::Consumed
+    }
+
+    /// D10: the cursor's row part, `None` with no row selected.
+    pub(crate) fn row_cursor(&self) -> Option<String> {
+        self.selected.map(|row| row.cursor(self.snapshot.as_ref()))
+    }
+
+    /// D10: back to a [`row_cursor`](Self::row_cursor)'s row. An open form keeps its text, so
+    /// nothing moves under it (`false`); before the read lands the row waits for it.
+    pub(crate) fn restore_row(&mut self, cursor: &str, ctx: &Ctx<'_>) -> bool {
+        if self.form_open() {
+            return false;
+        }
+        let Some((row, key)) = Row::parse(cursor) else {
+            return false;
+        };
+        if self.snapshot.is_none() {
+            self.pending_row = Some((row, key));
+            return true;
+        }
+        self.restore_row_now(row, key, ctx)
+    }
+
+    /// [`restore_row`](Self::restore_row) over a held read: a requirement through the reveal
+    /// path, any other row the owner's tree holds made visible.
+    fn restore_row_now(&mut self, row: Row, key: String, ctx: &Ctx<'_>) -> bool {
+        if matches!(self.mode, Mode::Filter { .. }) {
+            self.mode = Mode::Browse;
+        }
+        if self.selected == Some(row) && self.rows().contains(&row) {
+            return true;
+        }
+        if let Row::Requirement(id) = row {
+            return self.reveal(id, &key, ctx) != Revealed::Refused;
+        }
+        let held = match (&self.snapshot, self.owner) {
+            (Some(snapshot), Some(owner)) => {
+                tree::rows(snapshot, owner, &Fold::default(), "").contains(&row)
+            }
+            _ => false,
+        };
+        if held {
+            self.select_row(row, ctx);
+        }
+        held
+    }
+
+    /// D13: a reveal of requirement `id`. Held: its owner's tree, its ancestors unfolded, the
+    /// cursor on it, its detail read. Not held: remembered and read for (the tab has shown the
+    /// open workspace first), decided on arrival.
+    pub(crate) fn reveal(&mut self, id: RequirementId, key: &str, ctx: &Ctx<'_>) -> Revealed {
+        match self.mode {
+            Mode::Browse => {}
+            Mode::Filter { .. } => self.mode = Mode::Browse,
+            Mode::NewArea(_) | Mode::Requirement(_) | Mode::Withdraw(_) => {
+                self.notice = Some(Notice::Error(CLOSE_THE_FIELD_FIRST.to_owned()));
+                return Revealed::Refused;
+            }
+        }
+        let owner = self
+            .snapshot
+            .as_ref()
+            .and_then(|snapshot| tree::owner_of(snapshot, id));
+        if let Some(owner) = owner {
+            self.pending_reveal = None;
+            self.owner = Some(owner);
+            self.select_row(Row::Requirement(id), ctx);
+            return Revealed::Landed(owner);
+        }
+        self.pending_reveal = Some((id, key.to_owned()));
+        self.read(ctx);
+        Revealed::Asked
+    }
+
+    /// Whether the held read holds `id` in an entry.
+    pub(crate) fn holds_requirement(&self, id: RequirementId) -> bool {
+        self.holds(id)
+    }
+
+    /// Whether a form is open, with the notice saying why a reveal did not move.
+    pub(crate) fn refuse_over_form(&mut self) -> bool {
+        if self.form_open() {
+            self.notice = Some(Notice::Error(CLOSE_THE_FIELD_FIRST.to_owned()));
+            return true;
+        }
+        false
+    }
+
+    // --- render ------------------------------------------------------------------------------
+
+    /// The keys of the current mode through its stack: Browse's writes first, dimmed where a
+    /// write would be refused, then `go to`, `filter` and the motion; a form's or the filter's
+    /// own. `None` when no key of it is bound.
+    pub(crate) fn keys_line(&self, keys: &Keys, theme: &Theme) -> Option<Line<'static>> {
+        let stack = self.key_stack();
+        let line = match &self.mode {
+            Mode::Browse => {
+                let writes = if self.writes_allowed() {
+                    theme.base
+                } else {
+                    theme.dim
+                };
+                let mut spans = Vec::new();
+                for (spec, style) in [(HINT_WRITES, writes), (HINT_MOVE, theme.base)] {
+                    let text = keys.hint(stack, spec);
+                    if text.is_empty() {
+                        continue;
+                    }
+                    if !spans.is_empty() {
+                        spans.push(Span::styled(" \u{b7} ", theme.base));
+                    }
+                    spans.push(Span::styled(text, style));
+                }
+                Line::from(spans)
+            }
+            Mode::Filter { .. } => Line::styled(keys.hint(stack, FILTER_HINT), theme.dim),
+            Mode::NewArea(_) => Line::styled(keys.hint(stack, FORM_HINT), theme.dim),
+            Mode::Requirement(form) => {
+                let mut text = keys.hint(stack, FORM_HINT);
+                if form.focus == FormFocus::Priority {
+                    let priority = keys.hint(stack, PRIORITY_HINT);
+                    if !priority.is_empty() {
+                        text = if text.is_empty() {
+                            priority
+                        } else {
+                            format!("{priority} \u{b7} {text}")
+                        };
+                    }
+                }
+                Line::styled(text, theme.dim)
+            }
+            Mode::Withdraw(_) => Line::styled(keys.hint(stack, WITHDRAW_HINT), theme.dim),
+        };
+        (line.width() > 0).then_some(line)
+    }
+
+    /// The slug a `⇢` row names for `project`.
+    fn slug_of(&self, project: ProjectId) -> String {
+        self.label(project)
+    }
+
+    /// The pane's content in `area` (the pane's inner rect; the tab draws the pane): the legend,
+    /// the tree, and under it the selected requirement's detail or the open form (D7); the
+    /// notice at the foot.
+    pub(crate) fn render(&self, frame: &mut Frame<'_>, area: Rect, ctx: &Ctx<'_>) {
+        let theme = ctx.theme;
+        let width = usize::from(area.width).max(1);
+        let (notice_text, tone) = match &self.notice {
+            Some(Notice::Info(text)) => (text.as_str(), Tone::Info),
+            Some(Notice::Error(text)) => (text.as_str(), Tone::Error),
+            None => ("", Tone::Info),
+        };
+        let mut notice = if notice_text.is_empty() {
+            Vec::new()
+        } else {
+            wrapped(notice_text, width.saturating_sub(1).max(1))
+        };
+        notice.truncate(NOTICE_LINES);
+        let notice_rows = u16::try_from(notice.len()).unwrap_or(0).min(area.height);
+        let [content, notice_area] =
+            Layout::vertical([Constraint::Min(0), Constraint::Length(notice_rows)]).areas(area);
+        frame.render_widget(
+            Paragraph::new(
+                notice
+                    .into_iter()
+                    .map(|line| kit_text::notice(&format!(" {line}"), tone, theme))
+                    .collect::<Vec<_>>(),
+            ),
+            notice_area,
+        );
+        let (Some(snapshot), Some(owner)) = (&self.snapshot, self.owner) else {
+            match &self.unavailable {
+                Some(error) => {
+                    empty::render_failed(frame, content, error, NextStep(READ_AGAIN), theme)
+                }
+                None => empty::render(frame, content, NOT_READ, NextStep(NOT_READ_NEXT), theme),
+            }
+            return;
+        };
+        // The legend, and D4's sentence offline.
+        let mut legend = vec![Line::styled(tree::LEGEND, theme.dim)];
+        if !snapshot.writable {
+            legend.extend(
+                wrapped(tree::OFFLINE_COVERAGE, width)
+                    .into_iter()
+                    .map(|line| Line::styled(line, theme.dim)),
+            );
+        }
+        let legend_rows = u16::try_from(legend.len()).unwrap_or(1).min(content.height);
+        let [legend_area, body] =
+            Layout::vertical([Constraint::Length(legend_rows), Constraint::Min(0)]).areas(content);
+        frame.render_widget(Paragraph::new(legend), legend_area);
+        let form = self.form_open();
+        if form && area.height < SPLIT_ROWS {
+            self.render_lower(frame, body, ctx);
+            return;
+        }
+        let (tree_area, lower) = if area.height < SPLIT_ROWS {
+            (body, Rect::default())
+        } else {
+            let [top, bottom] =
+                Layout::vertical([Constraint::Fill(3), Constraint::Fill(2)]).areas(body);
+            (top, bottom)
+        };
+        self.render_tree(frame, tree_area, snapshot, owner, ctx);
+        if !lower.is_empty() {
+            self.render_lower(frame, lower, ctx);
+        } else {
+            self.pane_rows.set(0);
+        }
+    }
+
+    /// The tree in `area`: the filter band first while one is typed or applied, then the rows.
+    fn render_tree(
+        &self,
+        frame: &mut Frame<'_>,
+        area: Rect,
+        snapshot: &RequirementsSnapshot,
+        owner: Owner,
+        ctx: &Ctx<'_>,
+    ) {
+        let theme = ctx.theme;
+        if tree::entry(snapshot, owner).is_none() {
+            empty::render(
+                frame,
+                area,
+                NO_SCOPE_ROW,
+                NextStep(NO_SCOPE_ROW_NEXT),
+                theme,
+            );
+            return;
+        }
+        let shown = tree::count(snapshot, owner, &self.filter);
+        let total = tree::count(snapshot, owner, "");
+        let band = match &self.mode {
+            Mode::Filter { field } => Some(Filter::Typing {
+                field,
+                shown,
+                total,
+            }),
+            _ if !self.filter.is_empty() => Some(Filter::Applied {
+                query: &self.filter,
+                shown,
+                total,
+            }),
+            _ => None,
+        };
+        let band_rows = u16::from(band.is_some()).min(area.height);
+        if let Some(band) = &band {
+            filter::render(frame, area, band, ctx.accent(), theme);
+        }
+        let body = Rect {
+            y: area.y + band_rows,
+            height: area.height - band_rows,
+            ..area
+        };
+        let slugs = |project: ProjectId| self.slug_of(project);
+        let look = Look {
+            owner,
+            fold: &self.fold,
+            filter: &self.filter,
+            cursor: self.selected,
+            slugs: &slugs,
+            width: usize::from(body.width.saturating_sub(1)),
+        };
+        let (rows, cursor) = tree::lines(snapshot, &look, theme);
+        if rows.is_empty() {
+            if self.filter.is_empty() {
+                let next = ctx
+                    .keys()
+                    .label(views::WORKSPACES_REQUIREMENTS, Act::RequirementsNewArea)
+                    .map_or_else(
+                        || NO_AREAS_UNBOUND.to_owned(),
+                        |key| format!("`{key}` adds one"),
+                    );
+                empty::render(frame, body, NO_AREAS, NextStep(&next), theme);
+            } else {
+                let key = match self.mode {
+                    Mode::Filter { .. } => ctx.keys().label(views::CAPTURE, Act::FieldCancel),
+                    _ => ctx.keys().label(views::WORKSPACES_REQUIREMENTS, Act::Back),
+                };
+                let next = key.map_or_else(
+                    || CLEAR_THE_FILTER.to_owned(),
+                    |key| format!("{key} clears the filter"),
+                );
+                empty::render(frame, body, NOTHING_MATCHES, NextStep(&next), theme);
+            }
+            return;
+        }
+        let offset = window(cursor.unwrap_or(0), rows.len(), usize::from(body.height));
+        list::render(frame, body, &rows, cursor, offset, ctx.accent(), theme);
+    }
+
+    /// The lower part: a title rule, then the open form or the selected row's detail.
+    fn render_lower(&self, frame: &mut Frame<'_>, area: Rect, ctx: &Ctx<'_>) {
+        let theme = ctx.theme;
+        let snapshot = self.snapshot.as_ref();
+        let anchor = self.selected.and_then(Row::anchor);
+        let title = match &self.mode {
+            Mode::NewArea(form) => format!("New area in {}", self.label(form.project)),
+            Mode::Requirement(form) => match &form.target {
+                FormTarget::Mint {
+                    refines: Some((_, key)),
+                    ..
+                } => format!("New requirement under {key}"),
+                FormTarget::Mint { code, .. } => format!("New requirement in {code}"),
+                FormTarget::Amend {
+                    key,
+                    expected_version,
+                    ..
+                } => format!("Amend {key} (v{expected_version})"),
+            },
+            Mode::Withdraw(form) => format!("Withdraw {}", form.key()),
+            Mode::Browse | Mode::Filter { .. } => match (self.selected, snapshot) {
+                (Some(Row::Area(id)), Some(snapshot)) => tree::area(snapshot, id)
+                    .map_or_else(String::new, |row| format!("{} {}", row.code, row.title)),
+                (_, Some(snapshot)) => anchor
+                    .and_then(|id| snapshot.requirement(id))
+                    .map_or_else(String::new, |row| row.key.clone()),
+                _ => String::new(),
+            },
+        };
+        let rule_width = usize::from(area.width);
+        let head = if title.is_empty() {
+            "\u{2500}".repeat(rule_width)
+        } else {
+            let lead = format!("\u{2500} {title} ");
+            let rest = rule_width.saturating_sub(crate::ui::cells::cell_width(&lead));
+            format!("{lead}{}", "\u{2500}".repeat(rest))
+        };
+        let [rule, rest] =
+            Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(area);
+        frame.render_widget(
+            Paragraph::new(Line::styled(
+                crate::ui::cells::clip(&head, rule_width),
+                theme.title,
+            )),
+            rule,
+        );
+        let accent = ctx.accent();
+        match &self.mode {
+            Mode::NewArea(form) => form.render(frame, rest, accent, theme),
+            Mode::Requirement(form) => form.render(frame, rest, accent, theme),
+            Mode::Withdraw(form) => {
+                let body = snapshot
+                    .and_then(|snapshot| snapshot.requirement(form.id()))
+                    .map_or("", |row| row.body.as_str());
+                form.render(frame, rest, body, accent, theme);
+            }
+            Mode::Browse | Mode::Filter { .. } => {
+                let lines = self.detail_lines(rest.width, theme);
+                self.pane_rows.set(lines.len());
+                frame.render_widget(
+                    Paragraph::new(lines).scroll((self.scroll.offset(), 0)),
+                    rest,
+                );
+            }
+        }
+    }
+
+    /// The selected row's detail, `width` cells wide: an area's header lines, or the anchor
+    /// requirement's body, rationale, facts and revisions (its coverage is the tree's, D7).
+    fn detail_lines(&self, width: u16, theme: &Theme) -> Vec<Line<'static>> {
+        let (Some(snapshot), Some(selected)) = (&self.snapshot, self.selected) else {
+            return Vec::new();
+        };
+        if let Row::Area(id) = selected {
+            let Some(area) = tree::area(snapshot, id) else {
+                return Vec::new();
+            };
+            return self
+                .owner
+                .and_then(|owner| tree::entry(snapshot, owner))
+                .map(|entry| detail::area_lines(area, entry, width, theme))
+                .unwrap_or_default();
+        }
+        let Some(id) = selected.anchor() else {
+            return Vec::new();
+        };
+        match (&self.detail, &self.detail_error) {
+            (Some(detail), _) if detail.requirement.id == id => {
+                detail::lines(detail, width, false, theme)
+            }
+            (_, Some(error)) => vec![Line::styled(error.clone(), theme.error)],
+            _ => {
+                let key = snapshot.requirement(id).map_or("", |row| row.key.as_str());
+                vec![Line::styled(format!("reading {key}\u{2026}"), theme.dim)]
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::{
+        HINT_WRITES, Mode, Notice, Owner, RequirementsView, Revealed, Row, SAVING,
+        lives_in_workspace,
+    };
+    use crate::app::{Action, Ctx, Emit, Handled, RevealTarget, TopBarState};
+    use crate::keys::{Keys, views};
+    use crate::requirements::{
+        self, READ_NAME, RequirementWrite, RequirementsSnapshot, not_the_maintainer,
+    };
+    use crate::store_worker::{Origin, StoreReply, StoreRequest};
+    use crate::ui::TextField;
+    use crate::ui::Theme;
+    use crate::ui::shell::PaneId;
+    use crate::ui::tabs::workspaces::WorkspacesTab;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use htui_core::fixtures::ids;
+    use htui_core::model::{ProjectRef, RequirementId, RequirementState, Scope, WorkspaceSummary};
+    use htui_core::store::{MemStore, StoreError, requirement_withdrawn};
+    use htui_store::{Backend, DATABASE_UNREACHABLE};
+    use ratatui::style::Style;
+
+    /// The demo's Platform snapshot (its scope row, `htui` and `agy`), its projects and its
+    /// scope.
+    pub(crate) async fn platform() -> (RequirementsSnapshot, Vec<ProjectRef>, Scope) {
+        let (snapshot, summary) = platform_summary().await;
+        let scope = Scope::from_workspace(&summary);
+        (snapshot, summary.projects, scope)
+    }
+
+    /// The demo's Platform snapshot and its workspace summary.
+    async fn platform_summary() -> (RequirementsSnapshot, WorkspaceSummary) {
+        let store = MemStore::demo();
+        let workspace = store
+            .workspaces()
+            .await
+            .expect("the memory store never fails")
+            .into_iter()
+            .find(|workspace| workspace.slug == "platform")
+            .expect("the demo holds `platform`");
+        let scope = Scope::from_workspace(&workspace);
+        let snapshot = requirements::snapshot(&Backend::memory(store), &scope)
+            .await
+            .expect("the demo's requirements");
+        (snapshot, workspace)
+    }
+
+    /// A view on `snapshot`, `htui`'s tree, R-ENT-1 selected.
+    fn view_on(snapshot: RequirementsSnapshot, summary: &WorkspaceSummary) -> RequirementsView {
+        RequirementsView {
+            scope: Some(Scope::from_workspace(summary)),
+            labels: Some((summary.slug.clone(), summary.projects.clone())),
+            owner: Some(Owner::Project(ids::PROJECT_HTUI)),
+            snapshot: Some(snapshot),
+            selected: Some(Row::Requirement(ids::REQ_ENT_1)),
+            ..RequirementsView::default()
+        }
+    }
+
+    /// Everything a `Ctx` borrows; the detail pane (the tree) is focused.
+    struct Bench {
+        scope: Scope,
+        summary: WorkspaceSummary,
+        projects: Vec<ProjectRef>,
+        top_bar: TopBarState,
+        keys: Keys,
+        theme: Theme,
+        emit: Emit,
+    }
+
+    impl Bench {
+        fn new(summary: WorkspaceSummary) -> Self {
+            Self {
+                scope: Scope::from_workspace(&summary),
+                projects: summary.projects.clone(),
+                summary,
+                top_bar: TopBarState::default(),
+                keys: Keys::compiled().clone(),
+                theme: Theme::default(),
+                emit: Emit::default(),
+            }
+        }
+
+        fn ctx(&self) -> Ctx<'_> {
+            Ctx::new(
+                &self.scope,
+                &self.projects,
+                &self.top_bar,
+                &self.keys,
+                &self.theme,
+                Origin::Tab(WorkspacesTab::ID),
+                &self.emit,
+            )
+            .with_focus(PaneId::Detail)
+        }
+
+        fn view(&self, snapshot: RequirementsSnapshot) -> RequirementsView {
+            view_on(snapshot, &self.summary)
+        }
+
+        fn key(&self, view: &mut RequirementsView, code: KeyCode) -> Handled {
+            view.on_key(KeyEvent::from(code), &mut self.ctx())
+        }
+
+        fn key_at(&self, view: &mut RequirementsView, focus: PaneId, code: KeyCode) -> Handled {
+            view.on_key(KeyEvent::from(code), &mut self.ctx().with_focus(focus))
+        }
+
+        fn reply(&self, view: &mut RequirementsView, reply: &StoreReply) {
+            view.on_reply(reply, &mut self.ctx());
+        }
+
+        fn typed(&self, view: &mut RequirementsView, text: &str) {
+            for c in text.chars() {
+                self.key(view, KeyCode::Char(c));
+            }
+        }
+    }
+
+    /// The demo's Platform snapshot, a bench over it.
+    async fn bench() -> (RequirementsSnapshot, Bench) {
+        let (snapshot, summary) = platform_summary().await;
+        (snapshot, Bench::new(summary))
+    }
+
+    fn requests(actions: &[Action]) -> Vec<&StoreRequest> {
+        actions
+            .iter()
+            .filter_map(|action| match action {
+                Action::Store(request) => Some(request),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn errors(actions: &[Action]) -> Vec<&str> {
+        actions
+            .iter()
+            .filter_map(|action| match action {
+                Action::Error(message) => Some(message.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// `Ctrl+S`: a form's save.
+    fn save(bench: &Bench, view: &mut RequirementsView) {
+        view.on_key(
+            KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL),
+            &mut bench.ctx(),
+        );
+    }
+
+    /// R-ENT-1 at `version` in `state`, everything else as the demo has it.
+    fn with_ent_1(
+        mut snapshot: RequirementsSnapshot,
+        version: i32,
+        state: RequirementState,
+    ) -> RequirementsSnapshot {
+        for entry in &mut snapshot.projects {
+            for row in &mut entry.requirements {
+                if row.id == ids::REQ_ENT_1 {
+                    row.version = version;
+                    row.state = state;
+                }
+            }
+        }
+        snapshot
+    }
+
+    /// Opens the mint form on the selected row, types `body` and saves: the mint in flight.
+    fn mint(bench: &Bench, view: &mut RequirementsView, body: &str) -> &'static str {
+        bench.key(view, KeyCode::Char('n'));
+        bench.typed(view, body);
+        save(bench, view);
+        let sent = bench.emit.take();
+        let sent = requests(&sent);
+        let [request @ StoreRequest::MintRequirement { .. }] = sent.as_slice() else {
+            panic!("the mint went out: {sent:?}")
+        };
+        request.name()
+    }
+
+    /// Opens the amend form on R-ENT-1, appends to its body, names ANA-2 and saves.
+    fn amend(bench: &Bench, view: &mut RequirementsView) -> &'static str {
+        bench.key(view, KeyCode::Char('e'));
+        bench.key(view, KeyCode::End);
+        bench.typed(view, " Mine.");
+        for _ in 0..3 {
+            bench.key(view, KeyCode::Tab);
+        }
+        bench.typed(view, "ANA-2");
+        bench.key(view, KeyCode::Enter);
+        let sent = bench.emit.take();
+        let [request @ StoreRequest::AmendRequirement { .. }] = requests(&sent)[..] else {
+            panic!("the amend went out: {sent:?}")
+        };
+        request.name()
+    }
+
+    /// The open form's body, or `None` when no requirement form is open.
+    fn draft(view: &RequirementsView) -> Option<&str> {
+        match &view.mode {
+            Mode::Requirement(form) => Some(form.body.text()),
+            _ => None,
+        }
+    }
+
+    /// Typing the filter reads nothing and leaves the cursor; `Enter` re-selects onto a visible
+    /// row with one read.
+    #[tokio::test]
+    async fn a_keystroke_in_the_filter_sends_no_request() {
+        let (snapshot, bench) = bench().await;
+        let mut view = bench.view(snapshot);
+        bench.key(&mut view, KeyCode::Char('/'));
+        bench.typed(&mut view, "sto");
+        assert_eq!(view.filter, "sto");
+        assert!(bench.emit.take().is_empty(), "no keystroke sent anything");
+        assert_eq!(view.selected, Some(Row::Requirement(ids::REQ_ENT_1)));
+
+        bench.key(&mut view, KeyCode::Enter);
+        let actions = bench.emit.take();
+        assert!(
+            matches!(
+                requests(&actions).as_slice(),
+                [StoreRequest::RequirementDetail(id)] if *id == ids::REQ_STO_1
+            ),
+            "{actions:?}"
+        );
+        assert_eq!(view.selected, Some(Row::Requirement(ids::REQ_STO_1)));
+        assert!(matches!(view.mode, Mode::Browse));
+    }
+
+    #[tokio::test]
+    async fn write_keys_are_refused_offline_without_a_request() {
+        let (mut snapshot, bench) = bench().await;
+        snapshot.writable = false;
+        let mut view = bench.view(snapshot);
+        for code in ['a', 'n', 'e', 'W'] {
+            assert_eq!(bench.key(&mut view, KeyCode::Char(code)), Handled::Consumed);
+            let actions = bench.emit.take();
+            assert!(requests(&actions).is_empty(), "`{code}` sent {actions:?}");
+            assert_eq!(errors(&actions), vec![DATABASE_UNREACHABLE], "`{code}`");
+            assert!(matches!(view.mode, Mode::Browse), "`{code}` opened no form");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_non_maintainer_write_key_says_so_and_sends_nothing() {
+        let (mut snapshot, bench) = bench().await;
+        for entry in &mut snapshot.projects {
+            entry.maintainer = entry.project_id != ids::PROJECT_HTUI;
+        }
+        let mut view = bench.view(snapshot);
+        for code in ['a', 'n', 'e', 'W'] {
+            bench.key(&mut view, KeyCode::Char(code));
+            let actions = bench.emit.take();
+            assert!(requests(&actions).is_empty(), "`{code}` sent {actions:?}");
+            let expected = not_the_maintainer("htui");
+            assert_eq!(errors(&actions), vec![expected.as_str()], "`{code}`");
+            assert!(matches!(view.mode, Mode::Browse), "`{code}` opened no form");
+        }
+        assert!(!view.writes_allowed(), "the hint dims the write words");
+    }
+
+    /// D12: the scope row's gate names its slug, `@platform`, as the worker does.
+    #[tokio::test]
+    async fn the_scope_row_s_gate_names_its_slug() {
+        let (mut snapshot, bench) = bench().await;
+        if let Some(entry) = snapshot.workspace.as_mut() {
+            entry.maintainer = false;
+        }
+        let mut view = bench.view(snapshot);
+        view.owner = Some(Owner::Workspace);
+        view.selected = Some(Row::Requirement(ids::REQ_PLT_1));
+        bench.key(&mut view, KeyCode::Char('e'));
+        let actions = bench.emit.take();
+        let expected = not_the_maintainer("@platform");
+        assert_eq!(errors(&actions), vec![expected.as_str()]);
+    }
+
+    /// Each mode resolves through its own stack. A form captures `q`, digits and `Tab`, and `Esc`
+    /// brings the sub-tab's stack back with nothing sent.
+    #[tokio::test]
+    async fn key_stack_follows_the_mode() {
+        let (snapshot, bench) = bench().await;
+        let mut view = bench.view(snapshot);
+        assert_eq!(view.key_stack(), views::WORKSPACES_REQUIREMENTS);
+        assert_eq!(bench.key(&mut view, KeyCode::Char('q')), Handled::Pass);
+        assert_eq!(bench.key(&mut view, KeyCode::Char('3')), Handled::Pass);
+        assert_eq!(
+            bench.key(&mut view, KeyCode::Char('o')),
+            Handled::Pass,
+            "the workspace verbs are the tab's"
+        );
+
+        bench.key(&mut view, KeyCode::Char('/'));
+        assert_eq!(view.key_stack(), views::CAPTURE, "the filter is open");
+        bench.key(&mut view, KeyCode::Esc);
+        assert_eq!(view.key_stack(), views::WORKSPACES_REQUIREMENTS);
+
+        bench.key(&mut view, KeyCode::Char('n'));
+        assert_eq!(view.key_stack(), views::REQUIREMENTS_FORM);
+        for code in [KeyCode::Char('q'), KeyCode::Char('3'), KeyCode::Tab] {
+            assert_eq!(bench.key(&mut view, code), Handled::Consumed, "{code:?}");
+        }
+        bench.key(&mut view, KeyCode::Esc);
+        assert_eq!(view.key_stack(), views::WORKSPACES_REQUIREMENTS);
+
+        bench.key(&mut view, KeyCode::Char('W'));
+        assert_eq!(view.key_stack(), views::REQUIREMENTS_WITHDRAW);
+        bench.key(&mut view, KeyCode::Esc);
+        assert_eq!(view.key_stack(), views::WORKSPACES_REQUIREMENTS);
+        assert!(bench.emit.take().is_empty(), "and nothing was sent");
+    }
+
+    /// The style the Browse hint draws the four write words in.
+    fn write_words_style(view: &RequirementsView, theme: &Theme) -> Style {
+        let writes = Keys::compiled().hint(views::WORKSPACES_REQUIREMENTS, HINT_WRITES);
+        view.keys_line(Keys::compiled(), theme)
+            .expect("the defaults bind the keys")
+            .spans
+            .iter()
+            .find(|span| span.content == writes)
+            .expect("the hint names the write keys")
+            .style
+    }
+
+    /// The write words are dim offline and on an owner this user does not maintain.
+    #[tokio::test]
+    async fn the_hint_dims_the_write_words_where_a_write_is_refused() {
+        let (snapshot, bench) = bench().await;
+        let theme = Theme::default();
+        assert_eq!(
+            write_words_style(&bench.view(snapshot.clone()), &theme),
+            theme.base
+        );
+
+        let mut offline = snapshot.clone();
+        offline.writable = false;
+        assert_eq!(write_words_style(&bench.view(offline), &theme), theme.dim);
+
+        let mut stranger = snapshot;
+        for entry in &mut stranger.projects {
+            entry.maintainer = false;
+        }
+        assert_eq!(write_words_style(&bench.view(stranger), &theme), theme.dim);
+    }
+
+    /// A refused re-read over a snapshot keeps the tree and says why; a good read clears it.
+    #[tokio::test]
+    async fn a_refused_reread_keeps_the_tree() {
+        let (snapshot, bench) = bench().await;
+        let mut view = bench.view(snapshot.clone());
+        let refused = StoreReply::Failed {
+            request: READ_NAME,
+            message: DATABASE_UNREACHABLE.to_owned(),
+        };
+        bench.reply(&mut view, &refused);
+        assert!(view.snapshot.is_some(), "the tree stays");
+        assert_eq!(
+            view.notice,
+            Some(Notice::Error(DATABASE_UNREACHABLE.to_owned()))
+        );
+        bench.reply(&mut view, &StoreReply::Requirements(Box::new(snapshot)));
+        assert_eq!(view.notice, None, "a good read clears it");
+        assert_eq!(view.unavailable, None);
+    }
+
+    /// D1: a read of another workspace (equal project lists included) is not this one's.
+    #[tokio::test]
+    async fn a_read_of_another_workspace_is_ignored() {
+        let (snapshot, bench) = bench().await;
+        let mut view = bench.view(snapshot.clone());
+        let mut other = snapshot;
+        other.workspace_id = ids::WORKSPACE_GRAPHICS;
+        other.projects.clear();
+        bench.reply(&mut view, &StoreReply::Requirements(Box::new(other)));
+        assert_eq!(
+            view.snapshot.as_ref().map(|held| held.workspace_id),
+            Some(ids::WORKSPACE_PLATFORM)
+        );
+    }
+
+    /// MOD-59 D4: a read showing another session's amend is not this amend landing; the stale
+    /// answer that follows moves its token.
+    #[tokio::test]
+    async fn another_sessions_amend_does_not_land_this_one() {
+        let (snapshot, bench) = bench().await;
+        let mut view = bench.view(snapshot.clone());
+        amend(&bench, &mut view);
+        assert!(view.busy.is_some(), "the amend went out");
+        let mut theirs = with_ent_1(snapshot, 3, RequirementState::Active);
+        for entry in &mut theirs.projects {
+            for row in &mut entry.requirements {
+                if row.id == ids::REQ_ENT_1 {
+                    "Theirs.".clone_into(&mut row.body);
+                }
+            }
+        }
+        bench.reply(
+            &mut view,
+            &StoreReply::Requirements(Box::new(theirs.clone())),
+        );
+        assert!(view.busy.is_some(), "still in flight");
+        assert!(matches!(view.mode, Mode::Requirement(_)), "the form stays");
+        bench.reply(&mut view, &StoreReply::RequirementsStale(Box::new(theirs)));
+        assert!(view.busy.is_none());
+        assert!(matches!(view.mode, Mode::Requirement(_)), "with its text");
+        assert!(
+            matches!(&view.notice, Some(Notice::Error(text)) if text.contains("now v3")),
+            "{:?}",
+            view.notice
+        );
+    }
+
+    /// A stale answer whose head was withdrawn elsewhere offers no retry; a withdraw form closes,
+    /// and the detail on screen is read again.
+    #[tokio::test]
+    async fn a_stale_answer_over_a_withdrawn_head_says_so() {
+        let (snapshot, bench) = bench().await;
+        let mut view = bench.view(snapshot.clone());
+        bench.key(&mut view, KeyCode::Char('W'));
+        bench.typed(&mut view, "ANA-2");
+        bench.key(&mut view, KeyCode::Enter);
+        bench.typed(&mut view, "R-ENT-1");
+        bench.key(&mut view, KeyCode::Enter);
+        let sent = bench.emit.take();
+        assert!(
+            matches!(
+                requests(&sent).as_slice(),
+                [StoreRequest::WithdrawRequirement { .. }]
+            ),
+            "{sent:?}"
+        );
+        let withdrawn = with_ent_1(snapshot, 3, RequirementState::Withdrawn);
+        bench.reply(
+            &mut view,
+            &StoreReply::RequirementsStale(Box::new(withdrawn)),
+        );
+        assert!(view.busy.is_none());
+        assert!(matches!(view.mode, Mode::Browse), "nothing left to retry");
+        assert_eq!(
+            view.notice,
+            Some(Notice::Error(requirement_withdrawn("R-ENT-1")))
+        );
+        let sent = bench.emit.take();
+        assert!(
+            requests(&sent).iter().any(
+                |request| matches!(request, StoreRequest::RequirementDetail(id) if *id == ids::REQ_ENT_1)
+            ),
+            "{sent:?}"
+        );
+    }
+
+    /// Only the write in flight is freed by its refusal; the form keeps its text.
+    #[tokio::test]
+    async fn only_the_write_in_flight_is_freed_by_its_refusal() {
+        let (snapshot, bench) = bench().await;
+        let mut view = bench.view(snapshot);
+        bench.key(&mut view, KeyCode::Char('a'));
+        bench.typed(&mut view, "API");
+        bench.key(&mut view, KeyCode::Tab);
+        bench.typed(&mut view, "Interface");
+        save(&bench, &mut view);
+        let sent = bench.emit.take();
+        let sent = requests(&sent);
+        let [request @ StoreRequest::CreateRequirementArea { project, .. }] = sent.as_slice()
+        else {
+            panic!("the area create went out: {sent:?}")
+        };
+        assert_eq!(*project, ids::PROJECT_HTUI);
+        let area = request.name();
+        bench.reply(
+            &mut view,
+            &StoreReply::Failed {
+                request: requirements::REQUEST_NAMES
+                    .iter()
+                    .copied()
+                    .find(|name| *name != area && requirements::is_tab_write(name))
+                    .expect("another tab write"),
+                message: "an older refusal".to_owned(),
+            },
+        );
+        assert_eq!(view.busy, Some(area), "still in flight");
+        bench.reply(
+            &mut view,
+            &StoreReply::Failed {
+                request: area,
+                message: "refused".to_owned(),
+            },
+        );
+        assert_eq!(view.busy, None);
+        assert_eq!(view.notice, Some(Notice::Error("refused".to_owned())));
+        assert!(
+            matches!(view.mode, Mode::NewArea(_)),
+            "the form keeps its text"
+        );
+    }
+
+    /// MOD-59 D4: an amend lands on its own reply, at the version the store wrote, although
+    /// another session amended again; its detail is read again.
+    #[tokio::test]
+    async fn an_amend_lands_on_its_own_reply_although_another_session_amended_again() {
+        let (snapshot, bench) = bench().await;
+        let mut view = bench.view(snapshot.clone());
+        let name = amend(&bench, &mut view);
+        assert_eq!(view.busy, Some(name));
+        let theirs = with_ent_1(snapshot, 4, RequirementState::Active);
+        bench.reply(
+            &mut view,
+            &StoreReply::RequirementWritten {
+                snapshot: Ok(Box::new(theirs)),
+                outcome: RequirementWrite::Amended {
+                    id: ids::REQ_ENT_1,
+                    key: "R-ENT-1".to_owned(),
+                    version: 3,
+                },
+            },
+        );
+        assert_eq!(view.busy, None);
+        assert!(matches!(view.mode, Mode::Browse), "the form closed");
+        assert_eq!(
+            view.notice,
+            Some(Notice::Info("amended R-ENT-1 to v3".to_owned()))
+        );
+        let sent = bench.emit.take();
+        assert!(
+            requests(&sent).iter().any(
+                |request| matches!(request, StoreRequest::RequirementDetail(id) if *id == ids::REQ_ENT_1)
+            ),
+            "{sent:?}"
+        );
+    }
+
+    /// MOD-59 D4: a read that already shows the mint does not land it; its own reply does.
+    #[tokio::test]
+    async fn a_read_that_shows_the_mint_does_not_land_it() {
+        let (snapshot, bench) = bench().await;
+        let mut view = bench.view(snapshot.clone());
+        view.selected = Some(Row::Area(ids::AREA_ENT));
+        let name = mint(&bench, &mut view, "Twice is too many.");
+        let mut landed = snapshot;
+        let entry = landed
+            .projects
+            .iter_mut()
+            .find(|entry| entry.project_id == ids::PROJECT_HTUI)
+            .expect("htui");
+        let mut row = entry
+            .requirements
+            .iter()
+            .find(|row| row.id == ids::REQ_ENT_1)
+            .expect("R-ENT-1")
+            .clone();
+        row.id = RequirementId::new();
+        row.number = Some(3);
+        "R-ENT-3".clone_into(&mut row.key);
+        "Twice is too many.".clone_into(&mut row.body);
+        row.version = 1;
+        let id = row.id;
+        entry.requirements.push(row);
+        bench.reply(
+            &mut view,
+            &StoreReply::Requirements(Box::new(landed.clone())),
+        );
+        assert_eq!(view.busy, Some(name), "a read never lands the mint");
+        assert!(matches!(view.mode, Mode::Requirement(_)), "the form stays");
+        bench.reply(
+            &mut view,
+            &StoreReply::RequirementWritten {
+                snapshot: Ok(Box::new(landed)),
+                outcome: RequirementWrite::Minted {
+                    id,
+                    key: "R-ENT-3".to_owned(),
+                },
+            },
+        );
+        assert_eq!(view.busy, None);
+        assert!(matches!(view.mode, Mode::Browse), "the form closed");
+        assert_eq!(view.notice, Some(Notice::Info("minted R-ENT-3".to_owned())));
+        assert_eq!(view.selected, Some(Row::Requirement(id)));
+    }
+
+    /// MOD-59 H-10: a `RequirementWritten` for another write is a read (deciding a pending
+    /// reveal) or, with no snapshot, nothing.
+    #[tokio::test]
+    async fn a_requirement_written_for_another_write_is_a_read_or_nothing() {
+        let (snapshot, bench) = bench().await;
+        let mut view = bench.view(snapshot.clone());
+        let name = amend(&bench, &mut view);
+        view.pending_reveal = Some((ids::REQ_STO_1, "R-STO-1".to_owned()));
+        let minted = RequirementWrite::Minted {
+            id: RequirementId::new(),
+            key: "R-ENT-3".to_owned(),
+        };
+        bench.reply(
+            &mut view,
+            &StoreReply::RequirementWritten {
+                snapshot: Ok(Box::new(snapshot)),
+                outcome: minted.clone(),
+            },
+        );
+        assert_eq!(view.busy, Some(name), "not the amend's answer");
+        assert!(matches!(view.mode, Mode::Requirement(_)), "the form stays");
+        assert_eq!(view.notice, Some(Notice::Info(SAVING.to_owned())));
+        assert_eq!(view.pending_reveal, None, "the read decided the reveal");
+        assert_eq!(view.selected, Some(Row::Requirement(ids::REQ_STO_1)));
+        let _ = bench.emit.take();
+
+        view.pending_reveal = Some((ids::REQ_STO_1, "R-STO-1".to_owned()));
+        bench.reply(
+            &mut view,
+            &StoreReply::RequirementWritten {
+                snapshot: Err("store unreachable: gone".to_owned()),
+                outcome: minted,
+            },
+        );
+        assert_eq!(view.busy, Some(name), "still in flight");
+        assert_eq!(view.unavailable, None);
+        assert!(
+            view.pending_reveal.is_some(),
+            "nothing was read to decide it"
+        );
+        assert!(requests(&bench.emit.take()).is_empty(), "nothing was sent");
+    }
+
+    /// MOD-59 review L4: an amend whose re-read failed lands, and reads no detail.
+    #[tokio::test]
+    async fn an_amend_whose_reread_failed_reads_no_detail() {
+        let (snapshot, bench) = bench().await;
+        let mut view = bench.view(snapshot);
+        amend(&bench, &mut view);
+        bench.reply(
+            &mut view,
+            &StoreReply::RequirementWritten {
+                snapshot: Err("store unreachable: gone".to_owned()),
+                outcome: RequirementWrite::Amended {
+                    id: ids::REQ_ENT_1,
+                    key: "R-ENT-1".to_owned(),
+                    version: 3,
+                },
+            },
+        );
+        assert_eq!(view.busy, None);
+        assert!(matches!(view.mode, Mode::Browse), "the form closed");
+        assert_eq!(view.selected, Some(Row::Requirement(ids::REQ_ENT_1)));
+        assert!(requests(&bench.emit.take()).is_empty(), "no detail read");
+        assert_eq!(view.detail, None);
+        assert_eq!(
+            view.detail_error.as_deref(),
+            Some("store unreachable: gone")
+        );
+        assert!(
+            matches!(&view.notice, Some(Notice::Error(text))
+                if text == "amended R-ENT-1 to v3 \u{2014} the re-read failed: store unreachable: gone"),
+            "no reload key on this stack: {:?}",
+            view.notice
+        );
+    }
+
+    /// MOD-59 review M1: a mint's `Failed` hedges, re-reads the shown workspace's tree and
+    /// keeps the draft; a refusal given before the insert is plain.
+    #[tokio::test]
+    async fn a_failed_mint_rereads_the_tree_and_keeps_the_draft() {
+        let (snapshot, bench) = bench().await;
+        let mut view = bench.view(snapshot.clone());
+        let name = mint(&bench, &mut view, "Never written.");
+        bench.reply(
+            &mut view,
+            &StoreReply::Failed {
+                request: name,
+                message: "store unreachable: reset".to_owned(),
+            },
+        );
+        assert_eq!(view.busy, None);
+        assert!(
+            matches!(&view.notice, Some(Notice::Error(text))
+                if text.starts_with("store unreachable: reset \u{2014} it may have been written")
+                    && text.contains("Ctrl+s")),
+            "{:?}",
+            view.notice
+        );
+        assert_eq!(draft(&view), Some("Never written."));
+        let sent = bench.emit.take();
+        assert!(
+            matches!(
+                requests(&sent).as_slice(),
+                [StoreRequest::Requirements(read)] if *read == bench.scope
+            ),
+            "exactly one tree read: {sent:?}"
+        );
+
+        for refusal in [
+            StoreError::Unreachable(DATABASE_UNREACHABLE.to_owned()),
+            StoreError::Constraint(not_the_maintainer("htui")),
+        ] {
+            let message = refusal.to_string();
+            let mut view = bench.view(snapshot.clone());
+            let name = mint(&bench, &mut view, "Never written.");
+            bench.reply(
+                &mut view,
+                &StoreReply::Failed {
+                    request: name,
+                    message: message.clone(),
+                },
+            );
+            assert_eq!(view.notice, Some(Notice::Error(message.clone())));
+            assert!(requests(&bench.emit.take()).is_empty(), "{message}");
+        }
+    }
+
+    /// An amend form kept open over a head withdrawn elsewhere refuses its save here.
+    #[tokio::test]
+    async fn an_amend_over_a_withdrawn_head_is_refused_here() {
+        let (snapshot, bench) = bench().await;
+        let mut view = bench.view(snapshot.clone());
+        amend(&bench, &mut view);
+        let withdrawn = with_ent_1(snapshot, 3, RequirementState::Withdrawn);
+        bench.reply(
+            &mut view,
+            &StoreReply::RequirementsStale(Box::new(withdrawn)),
+        );
+        assert!(
+            matches!(view.mode, Mode::Requirement(_)),
+            "the amend keeps its text"
+        );
+        let _ = bench.emit.take();
+        save(&bench, &mut view);
+        assert!(requests(&bench.emit.take()).is_empty(), "nothing was sent");
+        assert_eq!(
+            view.notice,
+            Some(Notice::Error(requirement_withdrawn("R-ENT-1")))
+        );
+    }
+
+    /// The hedges name the save key in force; this stack binds no reload (D11).
+    #[test]
+    fn a_rebound_save_key_is_named_by_a_requirements_hedge() {
+        use super::{landed_unread, mint_failed, requirement_changed_elsewhere};
+        use crate::keys::{Act, load_str};
+        let keys = load_str("version = 1\n[form]\nsave = \"f2\"\n").expect("loads");
+        let save = keys.label(views::REQUIREMENTS_FORM, Act::FormSave);
+        assert_eq!(save.as_deref(), Some("F2"));
+        assert!(mint_failed("boom", save.as_deref()).ends_with("look for it there before F2"));
+        assert!(requirement_changed_elsewhere(4, save.as_deref()).ends_with("F2 saves over it"));
+        assert!(mint_failed("boom", None).ends_with("look for it there first"));
+        assert_eq!(
+            landed_unread("saved", "gone", None),
+            "saved \u{2014} the re-read failed: gone"
+        );
+        assert_eq!(
+            Keys::compiled().label(views::WORKSPACES_REQUIREMENTS, Act::Reload),
+            None
+        );
+    }
+
+    /// D11: the tree's motion is the tree's with the detail focused; with the list focused it
+    /// is the tab's; the detail's scroll acts anywhere.
+    #[tokio::test]
+    async fn motion_follows_the_focused_pane() {
+        let (snapshot, bench) = bench().await;
+        let mut view = bench.view(snapshot);
+        assert_eq!(
+            bench.key_at(&mut view, PaneId::List, KeyCode::Char('j')),
+            Handled::Pass
+        );
+        assert_eq!(view.selected, Some(Row::Requirement(ids::REQ_ENT_1)));
+        assert_eq!(
+            bench.key_at(&mut view, PaneId::List, KeyCode::Enter),
+            Handled::Pass,
+            "the list's fold"
+        );
+        assert_eq!(
+            bench.key_at(&mut view, PaneId::Detail, KeyCode::Char('j')),
+            Handled::Consumed
+        );
+        assert_ne!(view.selected, Some(Row::Requirement(ids::REQ_ENT_1)));
+        view.pane_rows.set(10);
+        assert_eq!(
+            bench.key_at(&mut view, PaneId::List, KeyCode::Char('J')),
+            Handled::Consumed
+        );
+        assert_eq!(view.scroll.offset(), 1);
+        assert_eq!(
+            bench.key_at(&mut view, PaneId::List, KeyCode::Char('/')),
+            Handled::Consumed
+        );
+        assert!(
+            matches!(view.mode, Mode::Filter { .. }),
+            "the filter opened"
+        );
+    }
+
+    /// D12: `n` on a requirement row opens a form nested under it; on an area, top-level.
+    #[tokio::test]
+    async fn n_on_a_requirement_row_opens_a_nested_form() {
+        let (snapshot, bench) = bench().await;
+        let mut view = bench.view(snapshot.clone());
+        view.owner = Some(Owner::Project(ids::PROJECT_AGY));
+        view.selected = Some(Row::Requirement(ids::REQ_DRV_1));
+        bench.key(&mut view, KeyCode::Char('n'));
+        bench.typed(&mut view, "A third way.");
+        save(&bench, &mut view);
+        let sent = bench.emit.take();
+        assert!(
+            matches!(
+                requests(&sent).as_slice(),
+                [StoreRequest::MintRequirement { project, area, refines: Some(parent), .. }]
+                    if *project == ids::PROJECT_AGY
+                        && *area == ids::AREA_DRV
+                        && *parent == ids::REQ_DRV_1
+            ),
+            "{sent:?}"
+        );
+
+        let mut view = bench.view(snapshot);
+        view.owner = Some(Owner::Project(ids::PROJECT_AGY));
+        view.selected = Some(Row::Area(ids::AREA_DRV));
+        bench.key(&mut view, KeyCode::Char('n'));
+        bench.typed(&mut view, "Top.");
+        save(&bench, &mut view);
+        let sent = bench.emit.take();
+        assert!(
+            matches!(
+                requests(&sent).as_slice(),
+                [StoreRequest::MintRequirement { area, refines: None, .. }]
+                    if *area == ids::AREA_DRV
+            ),
+            "{sent:?}"
+        );
+    }
+
+    /// D9: `Enter` on each link row emits its reveal: the item for `↳`, the other requirement
+    /// for `⇢` and `↑`.
+    #[tokio::test]
+    async fn enter_on_each_link_row_emits_its_reveal() {
+        let (snapshot, bench) = bench().await;
+        let mut view = bench.view(snapshot);
+        let cases = [
+            (
+                Owner::Project(ids::PROJECT_AGY),
+                Row::Covering {
+                    requirement: ids::REQ_DRV_1_1,
+                    item: ids::AGY_FIX_1,
+                    kind: htui_core::model::CitationKind::Addresses,
+                },
+                RevealTarget::Item {
+                    id: ids::AGY_FIX_1,
+                    key: "FIX-1".to_owned(),
+                },
+            ),
+            (
+                Owner::Workspace,
+                Row::Split {
+                    parent: ids::REQ_PLT_1,
+                    child: ids::REQ_DRV_1,
+                },
+                RevealTarget::Requirement {
+                    id: ids::REQ_DRV_1,
+                    key: "R-DRV-1".to_owned(),
+                },
+            ),
+            (
+                Owner::Project(ids::PROJECT_AGY),
+                Row::From {
+                    child: ids::REQ_DRV_1,
+                    parent: ids::REQ_PLT_1,
+                },
+                RevealTarget::Requirement {
+                    id: ids::REQ_PLT_1,
+                    key: "W-PLT-1".to_owned(),
+                },
+            ),
+        ];
+        for (owner, row, target) in cases {
+            view.owner = Some(owner);
+            view.selected = Some(row);
+            assert_eq!(
+                bench.key(&mut view, KeyCode::Enter),
+                Handled::Consumed,
+                "{row:?}"
+            );
+            let actions = bench.emit.take();
+            assert!(
+                actions
+                    .iter()
+                    .any(|action| matches!(action, Action::Reveal(got) if *got == target)),
+                "{row:?}: {actions:?}"
+            );
+        }
+        // A leaf requirement declines: the stack's fold follows, taken by the tree.
+        view.owner = Some(Owner::Project(ids::PROJECT_AGY));
+        view.selected = Some(Row::Requirement(ids::REQ_DRV_1_2));
+        assert_eq!(view.open(&bench.ctx()), Handled::Pass);
+    }
+
+    /// D9: `Enter` on a requirement with children folds it, and again unfolds it.
+    #[tokio::test]
+    async fn enter_on_a_requirement_with_children_folds_it() {
+        let (snapshot, bench) = bench().await;
+        let mut view = bench.view(snapshot);
+        view.owner = Some(Owner::Project(ids::PROJECT_AGY));
+        view.selected = Some(Row::Requirement(ids::REQ_DRV_1));
+        bench.key(&mut view, KeyCode::Enter);
+        assert_eq!(
+            view.rows(),
+            [Row::Area(ids::AREA_DRV), Row::Requirement(ids::REQ_DRV_1)]
+        );
+        bench.key(&mut view, KeyCode::Enter);
+        assert!(view.fold.is_empty());
+        assert!(bench.emit.take().is_empty(), "a fold sends nothing");
+    }
+
+    /// D13 (maintainer, 2026-11-19): `Enter` on an `↑` parent of another workspace neither jumps
+    /// nor opens it: it names the key and the workspace that owns it.
+    #[tokio::test]
+    async fn enter_on_an_outside_parent_names_its_workspace() {
+        let (mut snapshot, bench) = bench().await;
+        // W-PLT-1 as another workspace's: no entry holds it, `outside` does.
+        let scope_row = snapshot.workspace.take().expect("Platform's scope row");
+        let parent = scope_row
+            .requirements
+            .iter()
+            .find(|row| row.id == ids::REQ_PLT_1)
+            .expect("W-PLT-1")
+            .clone();
+        snapshot.outside.push(parent);
+        snapshot.outside_owners.insert(
+            ids::REQ_PLT_1,
+            (ids::WORKSPACE_GRAPHICS, "Graphics".to_owned()),
+        );
+        let mut view = bench.view(snapshot);
+        view.owner = Some(Owner::Project(ids::PROJECT_AGY));
+        view.selected = Some(Row::From {
+            child: ids::REQ_DRV_1,
+            parent: ids::REQ_PLT_1,
+        });
+        assert_eq!(bench.key(&mut view, KeyCode::Enter), Handled::Consumed);
+        assert!(bench.emit.take().is_empty(), "no jump");
+        assert_eq!(
+            view.notice,
+            Some(Notice::Info(lives_in_workspace(
+                "W-PLT-1",
+                "Graphics",
+                Some("o")
+            )))
+        );
+        assert_eq!(
+            lives_in_workspace("W-PLT-1", "Graphics", Some("o")),
+            "W-PLT-1 lives in workspace Graphics \u{b7} o opens it"
+        );
+    }
+
+    /// D10: the row cursor restores onto a view moved since, its requirement's detail read; a
+    /// link row too; an open form keeps its text.
+    #[tokio::test]
+    async fn the_row_cursor_restores_and_a_form_keeps_its_text() {
+        let (snapshot, bench) = bench().await;
+        let here = bench.view(snapshot.clone()).row_cursor().expect("a row");
+        let mut moved = bench.view(snapshot.clone());
+        bench.key(&mut moved, KeyCode::Char('j'));
+        let _ = bench.emit.take();
+        assert!(moved.restore_row(&here, &bench.ctx()));
+        assert_eq!(moved.selected, Some(Row::Requirement(ids::REQ_ENT_1)));
+        assert!(
+            requests(&bench.emit.take()).iter().any(
+                |request| matches!(request, StoreRequest::RequirementDetail(id) if *id == ids::REQ_ENT_1)
+            ),
+            "its detail is read"
+        );
+
+        let mut split = bench.view(snapshot.clone());
+        split.owner = Some(Owner::Workspace);
+        let row = Row::Split {
+            parent: ids::REQ_PLT_1,
+            child: ids::REQ_DRV_1,
+        };
+        split.fold.toggle_requirement(ids::REQ_PLT_1);
+        assert!(split.restore_row(&row.cursor(None), &bench.ctx()));
+        assert_eq!(split.selected, Some(row), "unfolded to show it");
+
+        let mut form = bench.view(snapshot);
+        bench.key(&mut form, KeyCode::Char('a'));
+        assert!(!form.restore_row(&here, &bench.ctx()));
+        assert!(matches!(form.mode, Mode::NewArea(_)));
+    }
+
+    /// D13: a reveal of a held requirement lands in its owner's tree; of one not held, asks;
+    /// over an open form, refuses and keeps the form.
+    #[tokio::test]
+    async fn a_reveal_lands_asks_or_refuses() {
+        let (snapshot, bench) = bench().await;
+        let mut view = bench.view(snapshot.clone());
+        assert_eq!(
+            view.reveal(ids::REQ_DRV_1_2, "R-DRV-1.2", &bench.ctx()),
+            Revealed::Landed(Owner::Project(ids::PROJECT_AGY))
+        );
+        assert_eq!(view.selected, Some(Row::Requirement(ids::REQ_DRV_1_2)));
+        let _ = bench.emit.take();
+
+        let unknown = RequirementId::new();
+        assert_eq!(
+            view.reveal(unknown, "R-NOPE-1", &bench.ctx()),
+            Revealed::Asked
+        );
+        assert!(
+            matches!(
+                requests(&bench.emit.take()).as_slice(),
+                [StoreRequest::Requirements(read)] if *read == bench.scope
+            ),
+            "a read decides it"
+        );
+        bench.reply(&mut view, &StoreReply::Requirements(Box::new(snapshot)));
+        assert_eq!(
+            view.notice,
+            Some(Notice::Error(super::not_in_these_requirements("R-NOPE-1")))
+        );
+
+        bench.key(&mut view, KeyCode::Char('e'));
+        assert_eq!(
+            view.reveal(ids::REQ_STO_1, "R-STO-1", &bench.ctx()),
+            Revealed::Refused
+        );
+        assert!(matches!(view.mode, Mode::Requirement(_)), "the form stays");
+    }
+
+    /// The filter's hint names a rebound submit key.
+    #[tokio::test]
+    async fn the_filter_hint_names_a_rebound_submit_key() {
+        use crate::keys::load_str;
+        let (snapshot, bench) = bench().await;
+        let mut view = bench.view(snapshot);
+        view.mode = Mode::Filter {
+            field: TextField::new(),
+        };
+        let theme = Theme::default();
+        let text = |keys: &Keys| {
+            view.keys_line(keys, &theme)
+                .map(|line| line.to_string())
+                .unwrap_or_default()
+        };
+        assert_eq!(text(Keys::compiled()), "Enter apply \u{b7} Esc clear");
+        let keys = load_str("version = 2\n[field]\nsubmit = \"ctrl-t\"\n").expect("loads");
+        assert_eq!(text(&keys), "Ctrl+t apply \u{b7} Esc clear");
+    }
+
+    /// The Browse hint leads with the writes, then `go to`, `filter` and the motion.
+    #[tokio::test]
+    async fn the_browse_hint_leads_with_the_writes() {
+        let (snapshot, bench) = bench().await;
+        let view = bench.view(snapshot);
+        let line = view
+            .keys_line(Keys::compiled(), &Theme::default())
+            .expect("bound")
+            .to_string();
+        assert_eq!(
+            line,
+            "a area \u{b7} n new \u{b7} e amend \u{b7} W withdraw \u{b7} Enter go to \u{b7} / filter \u{b7} j/k move"
+        );
+    }
+
+    /// The priority field's hint and the withdraw form's name the keys in force.
+    #[test]
+    fn the_priority_and_withdraw_hints_name_the_keys_in_force() {
+        let compiled = Keys::compiled();
+        assert_eq!(
+            compiled.hint(views::REQUIREMENTS_FORM, super::PRIORITY_HINT),
+            "m/l priority"
+        );
+        assert_eq!(
+            compiled.hint(views::REQUIREMENTS_WITHDRAW, super::WITHDRAW_HINT),
+            "Enter next \u{b7} Esc cancel"
+        );
+    }
+}

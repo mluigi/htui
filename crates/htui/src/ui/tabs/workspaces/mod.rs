@@ -50,16 +50,23 @@
 //! targets, or the Settings default it inherits (D9). On a project row `e` and `d` say where
 //! projects are edited (D12).
 //!
-//! MOD-117 M2 D13: the detail pane has two sub-tabs, `overview` and `components`, switched by
-//! `l`/`h` (`]`/`[`) on any row. The components sub-tab (`components::ComponentsView`) shows a
-//! workspace's components and the compose file they generate,
-//! or on a project row its use of each and the selected one's variables, through
-//! [`views::WORKSPACES_COMPONENTS`]. The overview carries a `components` line.
+//! MOD-117 M2 D13: the detail pane has `components` (`components::ComponentsView`), showing a
+//! workspace's components and the compose file they generate, or on a project row its use of each
+//! and the selected one's variables, through [`views::WORKSPACES_COMPONENTS`]; the overview carries
+//! a `components` line.
 //!
 //! MOD-117 M2 D14: `N` on the components sub-tab (a project row: a project-only component), or
 //! the chooser's `component in <workspace>`, opens the add-component wizard (`wizard`) in the
 //! detail pane's place, over the workspace's held components (read first when none are held).
 //! It closes once the store answers its add, the new row selected on the components sub-tab.
+//!
+//! MOD-118 M1 (`R-TUI-14`): the detail pane cycles three sub-tabs (`overview`, `components`,
+//! `requirements`) on the pane's sub-tab keys (D5), and adds the selected entry's requirements
+//! ([`requirements::RequirementsView`], the Requirements tab's state machine moved here): the
+//! workspace's own (`W-`) for a workspace or `overview` row, a project's for its row. While it is
+//! shown its stack is [`views::WORKSPACES_REQUIREMENTS`], keys reach it before the tab's own acts,
+//! and a revealed requirement lands on it (D13); its place joins the tab's location
+//! (`<entry>|<row>`, D10).
 
 mod chooser;
 mod components;
@@ -67,7 +74,10 @@ mod delete;
 mod forms;
 mod overview;
 mod question;
+pub(crate) mod requirements;
 mod wizard;
+
+pub use requirements::{lives_in_workspace, not_in_these_requirements};
 
 use std::borrow::Cow;
 use std::collections::BTreeSet;
@@ -85,7 +95,7 @@ use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
-use crate::app::{Action, Ctx, Handled};
+use crate::app::{Action, Ctx, Handled, RevealTarget};
 use crate::keys::{Act, Hint, HintSpec, Stack, views};
 use crate::stop_report::{ResumeWrite, StopTarget, StopWrite};
 use crate::store_worker::{StoreReply, StoreRequest};
@@ -98,7 +108,7 @@ use crate::ui::kit::modal::{Ask, modal_rest};
 use crate::ui::kit::pane::{self, Focus, Pane};
 use crate::ui::kit::scroll::{Scroll, Step, window};
 use crate::ui::shell::{PaneId, Panes, TabLayout, TabLoc};
-use crate::ui::tabs::registry::{Tab, TabId};
+use crate::ui::tabs::registry::{CLOSE_THE_FIELD_FIRST, Tab, TabId};
 use crate::ui::tabs::settings::changed_elsewhere;
 use crate::workspace_setup::{self, EditOutcome, TargetChoices, TargetWrite};
 use crate::workspaces::WorkspaceOverview;
@@ -106,6 +116,7 @@ use chooser::{ChoiceRow, Chooser, ChooserOutcome};
 use components::{ComponentsView, Level};
 use delete::{DELETE_REACH, DELETE_TITLE, DELETE_WORKSPACE, DeleteOutcome, Deleting};
 use forms::{FormOutcome, ProjectForm, WorkspaceForm, shown};
+use requirements::{Owner, RequirementsView, Revealed};
 use wizard::{ComponentWizard, WizardOutcome};
 
 /// The Workspaces tab's default layout: the shell's list + detail default.
@@ -339,12 +350,6 @@ const READING_OVERVIEW: &str = "reading the overview";
 /// The overview's reading state's next step.
 const READING_OVERVIEW_NEXT: &str = "it appears once the store answers";
 
-/// MOD-118 M1: the requirements sub-tab before its snapshot is read.
-const READING_REQUIREMENTS: &str = "no requirements read yet";
-
-/// The requirements sub-tab's reading state's next step.
-const READING_REQUIREMENTS_NEXT: &str = "they appear once the store answers";
-
 /// A refused overview's sentence, before the store's message.
 const NEEDS_THE_DATABASE: &str = "the overview needs the database";
 
@@ -367,6 +372,8 @@ const WORKSPACE_CURSOR: &str = "workspace";
 const OVERVIEW_CURSOR: &str = "overview";
 /// How a [`TabLoc`] cursor names a project row.
 const PROJECT_CURSOR: &str = "project";
+/// MOD-118 M1 D10: between the entry and the requirements tree's row in a [`TabLoc`] cursor.
+const ROW_SEPARATOR: char = '|';
 
 /// A selectable row of the list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -559,6 +566,8 @@ pub struct WorkspacesTab {
     user_placed: bool,
     /// MOD-118 M1 D6: the detail pane's sub-tab, kept across cursor moves.
     subtab: SubTab,
+    /// MOD-118 M1: the requirements sub-tab, shown the cursor's entry while it is up.
+    requirements: RequirementsView,
     /// The detail pane's scroll.
     scroll: Scroll,
     /// The detail's rows as last drawn, so a scroll is clamped to them.
@@ -645,6 +654,68 @@ impl WorkspacesTab {
                     .iter()
                     .any(|held| held.project_id == project),
             })
+    }
+
+    /// MOD-118 M1 D7: whose requirements an entry's are: the workspace's scope row for its group
+    /// and `overview` rows, the project's for a project row.
+    const fn owner_of(entry: Entry) -> Owner {
+        match entry {
+            Entry::Workspace(_) | Entry::Overview(_) => Owner::Workspace,
+            Entry::Project(_, project) => Owner::Project(project),
+        }
+    }
+
+    /// MOD-118 M1 D11: while the requirements sub-tab is up, shows it the cursor's entry, which
+    /// reads the snapshot when the workspace changed; `read` reads it again regardless (an
+    /// activation, a switch to the sub-tab).
+    fn sync_requirements(&mut self, read: bool, ctx: &Ctx<'_>) {
+        if self.subtab != SubTab::Requirements {
+            return;
+        }
+        let Some(entry) = self.cursor.filter(|entry| self.holds(*entry)) else {
+            return;
+        };
+        let Some(summary) = self.summary(entry.workspace()).cloned() else {
+            return;
+        };
+        if !self.requirements.show(&summary, Self::owner_of(entry), ctx) && read {
+            self.requirements.read(ctx);
+        }
+    }
+
+    /// D13: the cursor onto the entry of the requirements view's `owner`, in the workspace it
+    /// shows, its group unfolded.
+    fn land_requirements(&mut self, owner: Owner) {
+        let Some(workspace) = self.requirements.workspace() else {
+            return;
+        };
+        let entry = match owner {
+            Owner::Workspace => Entry::Workspace(workspace),
+            Owner::Project(project) => Entry::Project(workspace, project),
+        };
+        if !self.holds(entry) {
+            return;
+        }
+        if !matches!(entry, Entry::Workspace(_)) {
+            self.folded.remove(&workspace);
+        }
+        self.user_placed = true;
+        self.select(entry);
+    }
+
+    /// Switches the detail to `subtab`, its scroll back to the top; reads components or
+    /// requirements afresh when switching to them.
+    fn switch_subtab(&mut self, subtab: SubTab, ctx: &Ctx<'_>) {
+        if subtab != self.subtab {
+            self.subtab = subtab;
+            self.scroll.reset();
+            self.components.reset();
+            if self.subtab == SubTab::Components {
+                self.components.mark_stale();
+                self.read_components(ctx);
+            }
+        }
+        self.sync_requirements(true, ctx);
     }
 
     /// Moves the cursor to `entry`; another workspace's row resets the detail's scroll and drops
@@ -957,6 +1028,10 @@ impl WorkspacesTab {
                 ctx.theme,
             );
         }
+        // MOD-118 M1: the requirements sub-tab's own keys, its forms' and its filter's too.
+        if self.subtab == SubTab::Requirements {
+            return self.requirements.keys_line(ctx.keys(), ctx.theme);
+        }
         let spec = hint_for(self.selected_counts(ctx));
         key_line(ctx.keys().hint(views::WORKSPACES_BROWSE, spec), ctx.theme)
     }
@@ -1035,22 +1110,6 @@ impl WorkspacesTab {
                 Entry::Workspace(id) | Entry::Overview(id) => Level::Workspace(id),
                 Entry::Project(ws, project) => Level::Project(ws, project),
             })
-    }
-
-    /// MOD-117 M2 D13 / MOD-118 M1 D6: `pane.next_subtab`/`prev_subtab` on any row: cycles
-    /// `SUB_TABS`, from its top; the components are read afresh on a switch to them.
-    fn switch_sub_tab(&mut self, act: Act, ctx: &Ctx<'_>) {
-        self.subtab = if act == Act::PaneNextSubtab {
-            self.subtab.next()
-        } else {
-            self.subtab.prev()
-        };
-        self.scroll.reset();
-        self.components.reset();
-        if self.subtab == SubTab::Components {
-            self.components.mark_stale();
-            self.read_components(ctx);
-        }
     }
 
     /// The list: one group row per workspace and its entries, the cursor on the selected one.
@@ -1183,15 +1242,9 @@ impl WorkspacesTab {
             }
             // R1 F1: listed, but no scope to land the cursor by yet.
             (None, _) => reading(frame),
-            // MOD-118 M1: the requirements sub-tab, read by T4.
+            // MOD-118 M1 D7: the requirements sub-tab draws itself inside the pane.
             (Some(_), _) if self.subtab == SubTab::Requirements => {
-                empty::render(
-                    frame,
-                    inner,
-                    READING_REQUIREMENTS,
-                    NextStep(READING_REQUIREMENTS_NEXT),
-                    theme,
-                );
+                self.requirements.render(frame, inner, ctx);
             }
             (Some(Entry::Project(_, project)), Some(Held::Read(overview))) => {
                 // R1 F2: a project the list holds and the overview does not is still being read.
@@ -2053,14 +2106,22 @@ impl Tab for WorkspacesTab {
         if let Some(handled) = self.mode_key(key, ctx) {
             return handled;
         }
+        // MOD-118 M1 D11: the requirements sub-tab's view takes its keys first; an open form or
+        // filter holds them all.
+        if self.subtab == SubTab::Requirements {
+            let handled = self.requirements.on_key(key, ctx);
+            if handled == Handled::Consumed || self.requirements.captures() {
+                return handled;
+            }
+        }
         let chord = ctx.pressed(&key);
         let focus = ctx.focus();
         let rows = self.detail_rows.get();
         // MOD-117 M2 D13: on the components sub-tab its own stack, and its acts first.
-        let (stack, level) = match (self.subtab, self.level()) {
-            (SubTab::Components, level) => (views::WORKSPACES_COMPONENTS, level),
-            (SubTab::Overview | SubTab::Requirements, _) => (views::WORKSPACES_BROWSE, None),
-        };
+        let level = (self.subtab == SubTab::Components)
+            .then(|| self.level())
+            .flatten();
+        let stack = self.browse_stack();
         for act in ctx.keys().actions(stack, chord) {
             if let Some(level) = level
                 && self.components.on_act(act, level, ctx)
@@ -2075,11 +2136,22 @@ impl Tab for WorkspacesTab {
                     self.move_cursor(act);
                     self.read_if_due(ctx);
                     self.read_components(ctx);
+                    self.sync_requirements(false, ctx);
                 }
-                Act::PaneNextSubtab | Act::PanePrevSubtab => self.switch_sub_tab(act, ctx),
-                Act::ListFold => self.fold(),
+                Act::ListFold => {
+                    self.fold();
+                    self.sync_requirements(false, ctx);
+                }
                 Act::PaneScrollDown | Act::PaneScrollUp | Act::PanePageDown | Act::PanePageUp => {
                     let _ = self.scroll.apply(act, rows);
+                }
+                Act::PaneNextSubtab | Act::PanePrevSubtab => {
+                    let subtab = if act == Act::PaneNextSubtab {
+                        self.subtab.next()
+                    } else {
+                        self.subtab.prev()
+                    };
+                    self.switch_subtab(subtab, ctx);
                 }
                 Act::WorkspacesOpen => self.open(ctx),
                 Act::WorkspacesStop => self.ask(Asked::Stop, ctx),
@@ -2164,6 +2236,21 @@ impl Tab for WorkspacesTab {
                 self.follow_scope(ctx);
                 self.read_if_due(ctx);
                 self.read_components(ctx);
+                self.sync_requirements(false, ctx);
+            }
+            // MOD-118 M1: the requirements sub-tab's reads and writes, and a reveal one of them
+            // decided in another entry.
+            StoreReply::Requirements(_)
+            | StoreReply::RequirementWritten { .. }
+            | StoreReply::RequirementsStale(_)
+            | StoreReply::RequirementDetail(_) => {
+                self.requirements.on_reply(reply, ctx);
+                if let Some(owner) = self.requirements.take_landed() {
+                    self.land_requirements(owner);
+                }
+            }
+            StoreReply::Failed { request, .. } if RequirementsView::absorbs(request) => {
+                self.requirements.on_reply(reply, ctx);
             }
             StoreReply::WorkspaceOverview {
                 workspace,
@@ -2349,12 +2436,17 @@ impl Tab for WorkspacesTab {
             // MOD-117 M2 D14: the wizard's catalogue read and update say their refusal.
             || request == crate::component_kind_settings::READ_NAME
             || request == crate::component_kind_settings::UPDATE_NAME
+            || RequirementsView::absorbs(request)
     }
 
     /// A bracketed paste: into the focused field of an open form (MOD-116 M3), else dropped.
     fn on_paste(&mut self, text: &str, _ctx: &mut Ctx<'_>) -> Handled {
         if self.question.is_some() || self.components.has_question() {
             return Handled::Pass;
+        }
+        // MOD-118 M1: into the requirements sub-tab's filter or open form.
+        if self.subtab == SubTab::Requirements && matches!(self.mode, Mode::Browse) {
+            return self.requirements.on_paste(text);
         }
         match &mut self.mode {
             Mode::Workspace(form) | Mode::Editing(form) => form.on_paste(text),
@@ -2377,7 +2469,13 @@ impl Tab for WorkspacesTab {
     /// detail; the chooser is a box over the tab, under any question.
     fn render(&self, frame: &mut Frame<'_>, area: Rect, ctx: &Ctx<'_>) {
         let areas = ctx.split(area, WORKSPACES_LAYOUT);
-        let form = self.mode.has_form();
+        // MOD-118 M1: the requirements sub-tab's form holds the keys as the tab's own forms do,
+        // drawn in the detail pane (or over the list when the layout hides the detail).
+        let view_form = self.subtab == SubTab::Requirements
+            && matches!(self.mode, Mode::Browse)
+            && self.question.is_none()
+            && self.requirements.form_open();
+        let form = self.mode.has_form() || view_form;
         let detail = !areas.detail.is_empty();
         // R1b B1: a form holds the keys, so its pane is drawn as the focused one and carries
         // its keys on its own border (the list beside it is not focused); browsing, the keys go
@@ -2385,10 +2483,15 @@ impl Tab for WorkspacesTab {
         let activity = areas.activity.is_some_and(|rect| !rect.is_empty());
         let (list_focus, detail_focus, hints) = if form {
             let holder = pane::holder(ctx, activity);
-            if detail {
-                (Focus::Unfocused, holder, self.form_hints(ctx))
+            let hints = if view_form {
+                self.browse_hints(ctx)
             } else {
-                (holder, Focus::Unfocused, self.form_hints(ctx))
+                self.form_hints(ctx)
+            };
+            if detail {
+                (Focus::Unfocused, holder, hints)
+            } else {
+                (holder, Focus::Unfocused, hints)
             }
         } else {
             (
@@ -2398,14 +2501,16 @@ impl Tab for WorkspacesTab {
             )
         };
         if let Some(list) = areas.list.filter(|rect| !rect.is_empty()) {
-            if form && !detail {
+            if view_form && !detail {
+                self.render_detail(frame, list, list_focus, hints.as_ref(), ctx);
+            } else if form && !detail {
                 self.render_form(frame, list, list_focus, hints.as_ref(), ctx);
             } else {
                 self.render_list(frame, list, list_focus, hints.as_ref(), ctx);
             }
         }
         if detail {
-            if form {
+            if form && !view_form {
                 self.render_form(frame, areas.detail, detail_focus, hints.as_ref(), ctx);
             } else {
                 self.render_detail(frame, areas.detail, detail_focus, hints.as_ref(), ctx);
@@ -2445,6 +2550,10 @@ impl Tab for WorkspacesTab {
             (None, Mode::Browse) if self.subtab == SubTab::Components => {
                 views::WORKSPACES_COMPONENTS
             }
+            // MOD-118 M1 D11: the sub-tab's own stack, or its open form's or filter's.
+            (None, Mode::Browse) if self.subtab == SubTab::Requirements => {
+                self.requirements.key_stack()
+            }
             (None, Mode::Browse) => views::WORKSPACES_BROWSE,
             (None, Mode::Choosing(_) | Mode::Targeting(..)) => views::WORKSPACES_PICK,
             (None, Mode::Workspace(_) | Mode::Project(_) | Mode::Editing(_)) => {
@@ -2456,9 +2565,14 @@ impl Tab for WorkspacesTab {
         })
     }
 
-    /// The about panel labels the browse keys whatever is up.
+    /// The about panel labels the browse keys whatever is up: the shown sub-tab's (MOD-117 M2
+    /// D13, MOD-118 M1 D11).
     fn browse_stack(&self) -> Stack<'static> {
-        views::WORKSPACES_BROWSE
+        match self.subtab {
+            SubTab::Overview => views::WORKSPACES_BROWSE,
+            SubTab::Components => views::WORKSPACES_COMPONENTS,
+            SubTab::Requirements => views::WORKSPACES_REQUIREMENTS,
+        }
     }
 
     /// D7: once a second while in front, a moved counts row reads the overview again, and a
@@ -2484,6 +2598,8 @@ impl Tab for WorkspacesTab {
         // MOD-117 M2 D13: and the components, when they are shown.
         self.components.mark_stale();
         self.read_components(ctx);
+        // MOD-118 M1 D11: the requirements sub-tab reads again on every activation.
+        self.sync_requirements(true, ctx);
     }
 
     fn panes(&self) -> Panes {
@@ -2491,13 +2607,21 @@ impl Tab for WorkspacesTab {
     }
 
     /// The sub-tab (MOD-118 M1 D6: its id, which is also the back chip's title) and the selected
-    /// row: `workspace:<id>`, `overview:<id>` or `project:<ws>:<id>`.
+    /// row: `workspace:<id>`, `overview:<id>` or `project:<ws>:<id>`; on the requirements sub-tab
+    /// with a tree row selected, `<entry>|<row>` (D10).
     fn location(&self) -> TabLoc {
         let subtab = self.subtab.id();
+        let mut cursor = self.cursor.map(Entry::cursor);
+        if self.subtab == SubTab::Requirements
+            && let (Some(cursor), Some(row)) = (cursor.as_mut(), self.requirements.row_cursor())
+        {
+            cursor.push(ROW_SEPARATOR);
+            cursor.push_str(&row);
+        }
         TabLoc {
             subtab: Some(subtab),
             subtab_title: Some(subtab.to_owned()),
-            cursor: self.cursor.map(Entry::cursor),
+            cursor,
         }
     }
 
@@ -2506,9 +2630,20 @@ impl Tab for WorkspacesTab {
     /// row is kept for it; after, a row the list no longer holds is refused, as is a sub-tab id
     /// this tab does not have. A place naming no sub-tab keeps the one shown.
     fn restore(&mut self, loc: &TabLoc, ctx: &mut Ctx<'_>) -> bool {
-        let Some(entry) = loc.cursor.as_deref().and_then(Entry::parse) else {
+        let Some(cursor) = loc.cursor.as_deref() else {
             return false;
         };
+        let (entry, row) = match cursor.split_once(ROW_SEPARATOR) {
+            Some((entry, row)) => (entry, Some(row)),
+            None => (cursor, None),
+        };
+        let Some(entry) = Entry::parse(entry) else {
+            return false;
+        };
+        // MOD-118 M1: an open requirements form keeps its text, so nothing moves under it.
+        if self.requirements.form_open() {
+            return false;
+        }
         let subtab = match loc.subtab {
             Some(id) => match SubTab::parse(id) {
                 Some(subtab) => subtab,
@@ -2534,6 +2669,47 @@ impl Tab for WorkspacesTab {
         self.select(entry);
         self.read_if_due(ctx);
         self.read_components(ctx);
+        self.sync_requirements(false, ctx);
+        // D10: the tree's row, once the entry's tree is shown.
+        if self.subtab == SubTab::Requirements
+            && let Some(row) = row
+        {
+            let _ = self.requirements.restore_row(row, ctx);
+        }
+        true
+    }
+
+    /// MOD-118 M1 D13: a requirement lands on the requirements sub-tab: in the held snapshot's
+    /// entry when it holds it, else the open workspace's snapshot is read and decides. An open
+    /// form, the tab's or the sub-tab's, keeps its text and says why nothing moved.
+    fn reveal(&mut self, target: &RevealTarget, ctx: &mut Ctx<'_>) -> bool {
+        let RevealTarget::Requirement { id, key } = target else {
+            return false;
+        };
+        if self.question.is_some() || !matches!(self.mode, Mode::Browse) {
+            ctx.emit(Action::Error(CLOSE_THE_FIELD_FIRST.to_owned()));
+            return true;
+        }
+        if self.requirements.refuse_over_form() {
+            return true;
+        }
+        if self.subtab != SubTab::Requirements {
+            self.subtab = SubTab::Requirements;
+            self.scroll.reset();
+            self.components.reset();
+        }
+        if !self.requirements.holds_requirement(*id) {
+            // Not held: the open workspace's snapshot decides it on arrival.
+            let open = ctx.scope.workspace_id;
+            if self.summary(open).is_some() {
+                self.user_placed = true;
+                self.select(Entry::Workspace(open));
+            }
+        }
+        self.sync_requirements(false, ctx);
+        if let Revealed::Landed(owner) = self.requirements.reveal(*id, key, ctx) {
+            self.land_requirements(owner);
+        }
         true
     }
 }

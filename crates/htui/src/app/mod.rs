@@ -51,8 +51,9 @@ use crate::ui::tabs::{
 ///    pending schema, never by the user (`R-STO-5`, plan D11).
 /// 5. The Chat tab is named as the replay tab (MOD-2 D39); the Backlog answers a missed `Enter`
 ///    itself (`backlog.replay`, MOD-67 M5 D6).
-/// 6. The Backlog and Requirements tabs are named as the tabs that reveal items and requirements
-///    (MOD-64 D235).
+/// 6. The Backlog and Workspaces tabs are named as the tabs that reveal items and requirements
+///    (MOD-64 D235; MOD-118 M1 D13: a requirement lands on the Workspaces tab's requirements
+///    sub-tab).
 /// 7. The concepts search's factory goes in and global `Ctrl+F` is offered as [`Act::Find`] to
 ///    open it (MOD-64 D236), a chord so no tab's letters and no text field's input can take it.
 /// 8. The waiting list's factory goes in and global `Ctrl+W` is offered as [`Act::Waiting`] to
@@ -155,7 +156,7 @@ pub fn register_all(app: &mut App) {
     // `replay_tab` is one.
     app.reveal_tabs = vec![
         (RevealKind::Item, BacklogTab::ID),
-        (RevealKind::Requirement, RequirementsTab::ID),
+        (RevealKind::Requirement, WorkspacesTab::ID),
     ];
     // MOD-158 D10 (blueprint P-6): `App::start` asks whether this box's keyring holds the old
     // Qdrant URL, so the status line can say once that Settings > Qdrant offers it.

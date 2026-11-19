@@ -2,6 +2,10 @@
 //! rationale, `priority · state · version`, its coverage and its revision trail; or what a project
 //! or an area header says.
 //!
+//! MOD-118 M1 D7: moved here for the Workspaces tab's requirements sub-tab, which draws the
+//! detail under its tree without the coverage section (the tree's `↳` rows say it); the old tab
+//! still asks for it until T5 removes the tab and the argument.
+//!
 //! Lines are built here and drawn by the tab, which scrolls them (`J`/`K`, `PgUp`/`PgDn`). Offline
 //! the mirror holds no revisions, and the pane says so in one line rather than showing an empty
 //! trail (PRD "Offline", blueprint F-14).
@@ -20,7 +24,7 @@ use crate::ui::kit::text::{STAMP, wrapped};
 use crate::ui::kit::{label, status};
 
 /// What the Revisions heading says over a detail read from the mirror, and where to fix it.
-pub(super) const REVISIONS_NEED_THE_DATABASE: &str =
+pub(crate) const REVISIONS_NEED_THE_DATABASE: &str =
     "revisions need the database \u{b7} Settings \u{203a} Connection";
 
 /// A requirement no item cites.
@@ -62,7 +66,13 @@ fn paragraph(text: &str, width: usize, style: ratatui::style::Style) -> Vec<Line
 /// One requirement, `width` columns wide (plan P7): the body; its rationale, when it has one;
 /// `must · ● active · v2`; the coverage rows, a suspect one marked in `theme.error`; the
 /// revisions, each with the key of the item that decided it, or [`REVISIONS_NEED_THE_DATABASE`].
-pub(super) fn lines(detail: &RequirementDetail, width: u16, theme: &Theme) -> Vec<Line<'static>> {
+/// Without `coverage` (MOD-118 M1 D7) the coverage section is left out.
+pub(crate) fn lines(
+    detail: &RequirementDetail,
+    width: u16,
+    coverage: bool,
+    theme: &Theme,
+) -> Vec<Line<'static>> {
     let width = usize::from(width).max(1);
     let requirement = &detail.requirement;
     let body_style = match requirement.state {
@@ -89,13 +99,15 @@ pub(super) fn lines(detail: &RequirementDetail, width: u16, theme: &Theme) -> Ve
     ));
     out.push(Line::from(facts));
     out.push(Line::default());
-    out.push(Line::styled("Coverage", theme.title));
-    if detail.coverage.is_empty() {
-        out.push(Line::styled(NO_COVERAGE, theme.dim));
-    } else {
-        out.extend(coverage(&detail.coverage, theme));
+    if coverage {
+        out.push(Line::styled("Coverage", theme.title));
+        if detail.coverage.is_empty() {
+            out.push(Line::styled(NO_COVERAGE, theme.dim));
+        } else {
+            out.extend(self::coverage(&detail.coverage, theme));
+        }
+        out.push(Line::default());
     }
-    out.push(Line::default());
     out.push(Line::styled("Revisions", theme.title));
     match &detail.revisions {
         Some(rows) => out.extend(rows.iter().map(|row| revision(row, theme))),
@@ -180,7 +192,7 @@ fn revision(row: &RevisionRow, theme: &Theme) -> Line<'static> {
 }
 
 /// A project header's pane: who owns its requirements, and how many there are.
-pub(super) fn project_lines(
+pub(crate) fn project_lines(
     project: &ProjectRef,
     entry: &ProjectRequirements,
     width: u16,
@@ -206,7 +218,7 @@ pub(super) fn project_lines(
 }
 
 /// An area header's pane: its code, title and how many requirements it holds.
-pub(super) fn area_lines(
+pub(crate) fn area_lines(
     area: &RequirementArea,
     entry: &ProjectRequirements,
     width: u16,
@@ -264,7 +276,7 @@ mod tests {
     #[tokio::test]
     async fn the_detail_lists_coverage_and_revisions() {
         let theme = Theme::default();
-        let drawn = text(&lines(&r_ent_1().await, 53, &theme));
+        let drawn = text(&lines(&r_ent_1().await, 53, true, &theme));
         assert!(
             drawn.contains("must \u{b7} \u{25cf} active \u{b7} v2"),
             "{drawn}"
@@ -285,6 +297,18 @@ mod tests {
         assert!(!amends.contains("suspect"), "{amends}");
         assert!(drawn.contains("by ANA-2"), "{drawn}");
         assert!(!drawn.contains(REVISIONS_NEED_THE_DATABASE), "{drawn}");
+        assert!(drawn.contains("Coverage"), "{drawn}");
+    }
+
+    /// MOD-118 M1 D7: the sub-tab's detail leaves the coverage section to the tree's `↳` rows.
+    #[tokio::test]
+    async fn without_coverage_the_section_goes() {
+        let theme = Theme::default();
+        let drawn = text(&lines(&r_ent_1().await, 53, false, &theme));
+        assert!(!drawn.contains("Coverage"), "{drawn}");
+        assert!(!drawn.contains("ANA-1"), "{drawn}");
+        assert!(drawn.contains("Revisions"), "{drawn}");
+        assert!(drawn.contains("by ANA-2"), "{drawn}");
     }
 
     /// The pane draws without wrapping, so a row is cut at its right edge. At 80x24 the detail
@@ -305,7 +329,7 @@ mod tests {
         }
         let area = Rect::new(0, 0, 42, 40);
         let mut buffer = Buffer::empty(area);
-        Paragraph::new(lines(&detail, area.width, &theme)).render(area, &mut buffer);
+        Paragraph::new(lines(&detail, area.width, true, &theme)).render(area, &mut buffer);
         let drawn: Vec<String> = (0..area.height)
             .map(|y| {
                 (0..area.width)
@@ -399,7 +423,7 @@ mod tests {
         detail.coverage[1].item.latest_run_status = Some(RunStatus::AwaitingApproval);
         detail.coverage[1].resolution = Some(Resolution::Superseded);
         detail.requirement.state = htui_core::model::RequirementState::Withdrawn;
-        let drawn = text(&lines(&detail, 53, &theme));
+        let drawn = text(&lines(&detail, 53, true, &theme));
         assert!(
             drawn.contains("must \u{b7} \u{2715} withdrawn \u{b7} v2"),
             "{drawn}"
@@ -410,7 +434,7 @@ mod tests {
         for raw in ["in_progress", "awaiting_approval", "needs_you"] {
             assert!(!drawn.contains(raw), "`{raw}`: {drawn}");
         }
-        let state = lines(&detail, 53, &theme)
+        let state = lines(&detail, 53, true, &theme)
             .into_iter()
             .flat_map(|line| line.spans)
             .find(|span| span.content == "withdrawn")
@@ -422,7 +446,7 @@ mod tests {
     /// MOD-115 M3, MOD-83: a project's and an area's counts say `1 area`, never `1 areas`.
     #[tokio::test]
     async fn the_header_counts_are_pluralised() {
-        use crate::ui::tabs::requirements::tests::platform;
+        use super::super::tests::platform;
         let theme = Theme::default();
         let (snapshot, projects, _) = platform().await;
         let entry = snapshot
@@ -455,7 +479,7 @@ mod tests {
         let theme = Theme::default();
         let mut detail = r_ent_1().await;
         detail.revisions = None;
-        let drawn = lines(&detail, 53, &theme);
+        let drawn = lines(&detail, 53, true, &theme);
         let note = drawn
             .iter()
             .find(|line| {
@@ -483,7 +507,7 @@ mod tests {
         let mut detail = r_ent_1().await;
         detail.revisions = None;
         let area = Rect::new(0, 0, 42, 40);
-        let drawn = lines(&detail, area.width, &theme);
+        let drawn = lines(&detail, area.width, true, &theme);
         let mut buffer = Buffer::empty(area);
         Paragraph::new(drawn.clone()).render(area, &mut buffer);
         let rows: Vec<String> = (0..area.height)

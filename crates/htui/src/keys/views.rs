@@ -1435,6 +1435,40 @@ pub const WORKSPACES_BROWSE: Stack<'static> = Stack::new(&[
     GLOBAL,
 ]);
 
+/// The Workspaces tab's requirements sub-tab (MOD-118 M1 D11): the tree's verbs first (`Enter`
+/// goes to what a link row names, then `a`, `e`, `W`, `/`), the workspace verbs the overview
+/// sub-tab has but its edit and delete (`e` amends here, `d` is unbound), `n` and `Esc`, then
+/// the list, pane, layout, history and global layers of [`WORKSPACES_BROWSE`]. No `reload`: its
+/// `r` is `workspaces.resume`'s, and the sub-tab re-reads on activation and on an entry change.
+pub const WORKSPACES_REQUIREMENTS: Stack<'static> = Stack::new(&[
+    Layer::view(
+        Context::Requirements,
+        &[
+            Act::RequirementsOpen,
+            Act::RequirementsNewArea,
+            Act::RequirementsAmend,
+            Act::RequirementsWithdraw,
+            Act::RequirementsFilter,
+        ],
+    ),
+    Layer::only(
+        Context::Workspaces,
+        &[
+            Act::WorkspacesOpen,
+            Act::WorkspacesStop,
+            Act::WorkspacesResume,
+            Act::WorkspacesNew,
+            Act::WorkspacesTarget,
+        ],
+    ),
+    Layer::only(Context::Common, &[Act::New, Act::Back]),
+    LIST_ALL,
+    PANE,
+    LAYOUT,
+    HISTORY,
+    GLOBAL,
+]);
+
 /// The Workspaces tab's chooser (MOD-116 M3 D1, D14): `j`/`k` move, `y` (or `Enter`, the
 /// `[workspaces]` view default) chooses, `n`/`Esc` closes.
 pub const WORKSPACES_PICK: Stack<'static> =
@@ -1629,7 +1663,8 @@ mod tests {
         source!("ui/tabs/skills/attach.rs"),
         source!("ui/tabs/skills/agent_help.rs"),
         source!("ui/tabs/requirements/mod.rs"),
-        source!("ui/tabs/requirements/forms.rs"),
+        source!("ui/tabs/workspaces/requirements/mod.rs"),
+        source!("ui/tabs/workspaces/requirements/forms.rs"),
         source!("ui/tabs/backlog/mod.rs"),
         source!("ui/tabs/backlog/filter.rs"),
         source!("ui/tabs/backlog/item_form.rs"),
@@ -1828,6 +1863,7 @@ mod tests {
         CHAT_REPLAY,
         LOGS_BROWSE,
         WORKSPACES_BROWSE,
+        WORKSPACES_REQUIREMENTS,
         WORKSPACES_CONFIRM,
         WORKSPACES_PICK,
         WORKSPACES_FORM,
@@ -2420,6 +2456,45 @@ mod tests {
         assert_eq!(resolve(WORKSPACES_BROWSE, "backspace"), [Act::HistoryBack]);
         // MOD-116 M2 D6: `s` stops, `r` resumes; the question answers `y`/`enter` and `n`/`esc`,
         // and swallows the list's keys.
+        // MOD-118 M1 D11: the requirements sub-tab's own stack: `Enter` opens a link row before
+        // the fold (state-guarded), `e` amends, `d` is unbound, `r` resumes (no reload).
+        assert_eq!(
+            resolve(WORKSPACES_REQUIREMENTS, "enter"),
+            [Act::RequirementsOpen, Act::ListFold]
+        );
+        assert_eq!(
+            resolve(WORKSPACES_REQUIREMENTS, "e"),
+            [Act::RequirementsAmend]
+        );
+        assert_eq!(
+            resolve(WORKSPACES_REQUIREMENTS, "W"),
+            [Act::RequirementsWithdraw]
+        );
+        assert_eq!(
+            resolve(WORKSPACES_REQUIREMENTS, "a"),
+            [Act::RequirementsNewArea]
+        );
+        assert_eq!(
+            resolve(WORKSPACES_REQUIREMENTS, "/"),
+            [Act::RequirementsFilter]
+        );
+        assert_eq!(resolve(WORKSPACES_REQUIREMENTS, "n"), [Act::New]);
+        assert_eq!(resolve(WORKSPACES_REQUIREMENTS, "l"), [Act::PaneNextSubtab]);
+        assert_eq!(resolve(WORKSPACES_REQUIREMENTS, "h"), [Act::PanePrevSubtab]);
+        assert_eq!(resolve(WORKSPACES_REQUIREMENTS, "o"), [Act::WorkspacesOpen]);
+        assert_eq!(
+            resolve(WORKSPACES_REQUIREMENTS, "r"),
+            [Act::WorkspacesResume]
+        );
+        assert_eq!(resolve(WORKSPACES_REQUIREMENTS, "s"), [Act::WorkspacesStop]);
+        assert_eq!(resolve(WORKSPACES_REQUIREMENTS, "N"), [Act::WorkspacesNew]);
+        assert_eq!(
+            resolve(WORKSPACES_REQUIREMENTS, "T"),
+            [Act::WorkspacesTarget]
+        );
+        assert_eq!(resolve(WORKSPACES_REQUIREMENTS, "j"), [Act::ListDown]);
+        assert_eq!(resolve(WORKSPACES_REQUIREMENTS, "esc"), [Act::Back]);
+        assert_eq!(resolve(WORKSPACES_REQUIREMENTS, "d"), []);
         assert_eq!(resolve(WORKSPACES_BROWSE, "s"), [Act::WorkspacesStop]);
         assert_eq!(resolve(WORKSPACES_BROWSE, "r"), [Act::WorkspacesResume]);
         assert_eq!(resolve(WORKSPACES_CONFIRM, "y"), [Act::ConfirmYes]);
@@ -2622,8 +2697,8 @@ mod tests {
                 "ui/tabs/settings/agents/mod.rs",
             ),
             (
-                "ui/tabs/requirements/forms.rs",
-                "ui/tabs/requirements/mod.rs",
+                "ui/tabs/workspaces/requirements/forms.rs",
+                "ui/tabs/workspaces/requirements/mod.rs",
             ),
             (PATH_PICKER_RS, "ui/tabs/settings/hierarchy.rs"),
         ];
@@ -2806,7 +2881,8 @@ mod tests {
         // MOD-117 M1 D14: Settings › Catalogue's browse, form and delete question, 115.
         // MOD-117 M2 D15: the Workspaces tab's components sub-tab, 116.
         // MOD-117 M2 D15 (T6): the add-component wizard's pick, toggle and preview stacks, 119.
-        assert_eq!(views.len(), 119);
+        // MOD-118 M1 D11: the Workspaces requirements sub-tab's, 120.
+        assert_eq!(views.len(), 120);
         for &&(phrase, stack) in &views {
             let first = stack.layers()[0];
             assert!(first.inherits(), "{phrase}: layer 0 is not a view layer");

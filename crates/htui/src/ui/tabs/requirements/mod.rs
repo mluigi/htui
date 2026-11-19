@@ -23,8 +23,6 @@
 //! `Ctrl+S` from any field, because `TextArea` breaks the line on `Enter` (blueprint F-1); a
 //! withdraw ends with the requirement's key typed back, the close-out pattern.
 
-mod detail;
-mod forms;
 mod tree;
 
 use core::cell::Cell;
@@ -54,6 +52,9 @@ use crate::ui::kit::scroll::{Scroll, Step, window};
 use crate::ui::kit::text::{self as kit_text, Tone, wrapped};
 use crate::ui::shell::{ListSize, PaneId, Panes, TabLayout, TabLoc};
 use crate::ui::tabs::registry::{CLOSE_THE_FIELD_FIRST, Tab, TabId};
+// MOD-118 M1 T4: the forms and the detail moved to the Workspaces tab's requirements sub-tab;
+// this tab uses them from there until T5 removes it.
+use crate::ui::tabs::workspaces::requirements::{detail, forms};
 use crate::ui::{FieldOutcome, TextField, Theme};
 use crossterm::event::KeyEvent;
 
@@ -1194,7 +1195,7 @@ impl RequirementsTab {
         let lines = match self.selected? {
             Row::Requirement(id) => match (&self.detail, &self.detail_error) {
                 (Some(detail), _) if detail.requirement.id == id => {
-                    detail::lines(detail, width, theme)
+                    detail::lines(detail, width, true, theme)
                 }
                 (_, Some(error)) => vec![Line::styled(error.clone(), theme.error)],
                 _ => {

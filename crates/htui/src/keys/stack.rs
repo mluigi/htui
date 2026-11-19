@@ -436,6 +436,12 @@ pub static DECLARED: &[(&str, Stack<'static>)] = &[
         "in the component wizard's preview",
         views::WORKSPACES_WIZARD_REVIEW,
     ),
+    // MOD-118 M1 D11: the Workspaces requirements sub-tab, appended likewise; T5 moves it into
+    // the slot `in Requirements` leaves.
+    (
+        "in Workspaces \u{203a} requirements",
+        views::WORKSPACES_REQUIREMENTS,
+    ),
 ];
 
 impl Keys {
@@ -541,7 +547,8 @@ mod tests {
         // MOD-117 M1 D14: Settings › Catalogue's browse, form and delete question, 122.
         // MOD-117 M2 D15: the Workspaces tab's components sub-tab, 123.
         // MOD-117 M2 D15 (T6): the add-component wizard's lists, choices and preview, 126.
-        assert_eq!(DECLARED.len(), 126);
+        // MOD-118 M1 D11: the Workspaces requirements sub-tab, 127.
+        assert_eq!(DECLARED.len(), 127);
         assert_eq!(
             DECLARED[123],
             (
@@ -554,6 +561,13 @@ mod tests {
             (
                 "in the component wizard's preview",
                 views::WORKSPACES_WIZARD_REVIEW
+            )
+        );
+        assert_eq!(
+            DECLARED[126],
+            (
+                "in Workspaces \u{203a} requirements",
+                views::WORKSPACES_REQUIREMENTS
             )
         );
         assert_eq!(

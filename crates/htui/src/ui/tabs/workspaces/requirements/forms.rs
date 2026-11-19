@@ -50,7 +50,7 @@ fn form<'a>() -> Form<'a> {
 
 /// What one key did to a form.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum FormOutcome {
+pub(crate) enum FormOutcome {
     /// The form took it; nothing for the tab to do.
     Stay,
     /// `Esc`: close the form, send nothing.
@@ -63,20 +63,20 @@ pub(super) enum FormOutcome {
 
 /// `a`: a new area in a project.
 #[derive(Debug)]
-pub(super) struct AreaForm {
+pub(crate) struct AreaForm {
     /// The project the area goes in.
-    pub(super) project: ProjectId,
+    pub(crate) project: ProjectId,
     /// The code (`^[A-Z][A-Z0-9]{1,15}$`).
-    pub(super) code: TextField,
+    pub(crate) code: TextField,
     /// The title.
-    pub(super) title: TextField,
+    pub(crate) title: TextField,
     /// Which field has the keys.
-    pub(super) focus: AreaFocus,
+    pub(crate) focus: AreaFocus,
 }
 
 /// The area form's two fields.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum AreaFocus {
+pub(crate) enum AreaFocus {
     /// The code.
     Code,
     /// The title.
@@ -85,7 +85,7 @@ pub(super) enum AreaFocus {
 
 impl AreaForm {
     /// An empty form for `project`, on the code.
-    pub(super) fn new(project: ProjectId) -> Self {
+    pub(crate) fn new(project: ProjectId) -> Self {
         Self {
             project,
             code: TextField::new(),
@@ -95,7 +95,7 @@ impl AreaForm {
     }
 
     /// A bracketed paste into the focused field (MOD-22 review M-1).
-    pub(super) fn on_paste(&mut self, text: &str) {
+    pub(crate) fn on_paste(&mut self, text: &str) {
         match self.focus {
             AreaFocus::Code => self.code.on_paste(text),
             AreaFocus::Title => self.title.on_paste(text),
@@ -103,7 +103,7 @@ impl AreaForm {
     }
 
     /// The other field (`form.next_field` and `form.prev_field`: two fields, one toggle).
-    pub(super) fn toggle(&mut self) {
+    pub(crate) fn toggle(&mut self) {
         self.focus = match self.focus {
             AreaFocus::Code => AreaFocus::Title,
             AreaFocus::Title => AreaFocus::Code,
@@ -112,7 +112,7 @@ impl AreaForm {
 
     /// A plain key: `Enter` on the code moves to the title and on the title submits, `Esc`
     /// cancels; a key the field does not use passes (the tab moves the focus on it, MOD-67 M4).
-    pub(super) fn on_key(&mut self, key: KeyEvent) -> FormOutcome {
+    pub(crate) fn on_key(&mut self, key: KeyEvent) -> FormOutcome {
         let field = match self.focus {
             AreaFocus::Code => &mut self.code,
             AreaFocus::Title => &mut self.title,
@@ -130,18 +130,18 @@ impl AreaForm {
     }
 
     /// The code as typed, trimmed.
-    pub(super) fn code(&self) -> String {
+    pub(crate) fn code(&self) -> String {
         self.code.text().unwrap_or_default().trim().to_owned()
     }
 
     /// The title as typed, trimmed.
-    pub(super) fn title(&self) -> String {
+    pub(crate) fn title(&self) -> String {
         self.title.text().unwrap_or_default().trim().to_owned()
     }
 
     /// Draws the form into the pane's inner `area`: the code with its rule as help, and the
     /// title; `accent` marks the focused field (`ctx.accent()`).
-    pub(super) fn render(&self, frame: &mut Frame<'_>, area: Rect, accent: Style, theme: &Theme) {
+    pub(crate) fn render(&self, frame: &mut Frame<'_>, area: Rect, accent: Style, theme: &Theme) {
         let focus = match self.focus {
             AreaFocus::Code => 0,
             AreaFocus::Title => 1,
@@ -157,7 +157,7 @@ impl AreaForm {
 
 /// What a requirement form saves.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum FormTarget {
+pub(crate) enum FormTarget {
     /// `n`: a new requirement in an area (`MintRequirement`).
     Mint {
         /// The area's project: the one the gate checks.
@@ -166,6 +166,9 @@ pub(super) enum FormTarget {
         area: RequirementAreaId,
         /// The area's code, for the pane title.
         code: String,
+        /// MOD-118 M1 D12: the requirement a nested mint refines, and its key for the title;
+        /// `None` for a top-level mint.
+        refines: Option<(RequirementId, String)>,
     },
     /// `e`: an amend (`AmendRequirement`).
     Amend {
@@ -180,19 +183,19 @@ pub(super) enum FormTarget {
 }
 
 /// `n` and `e`: body, rationale, priority and, for an amend, the deciding item's key.
-pub(super) struct RequirementForm {
+pub(crate) struct RequirementForm {
     /// What `Ctrl+S` writes.
-    pub(super) target: FormTarget,
+    pub(crate) target: FormTarget,
     /// The body.
-    pub(super) body: TextArea,
+    pub(crate) body: TextArea,
     /// The rationale; may stay empty.
-    pub(super) rationale: TextArea,
+    pub(crate) rationale: TextArea,
     /// `m` must, `l` later.
-    pub(super) priority: Priority,
+    pub(crate) priority: Priority,
     /// The deciding item's key (amend only).
-    pub(super) deciding: TextField,
+    pub(crate) deciding: TextField,
     /// Which field has the keys.
-    pub(super) focus: FormFocus,
+    pub(crate) focus: FormFocus,
 }
 
 /// Lengths, never the text: the body and the rationale are user prose.
@@ -211,7 +214,7 @@ impl core::fmt::Debug for RequirementForm {
 
 /// The requirement form's fields, in `Tab` order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum FormFocus {
+pub(crate) enum FormFocus {
     /// The body.
     Body,
     /// The rationale.
@@ -224,12 +227,24 @@ pub(super) enum FormFocus {
 
 impl RequirementForm {
     /// A blank mint form, on the body; `must` until toggled.
-    pub(super) fn mint(project: ProjectId, area: RequirementAreaId, code: String) -> Self {
+    pub(crate) fn mint(project: ProjectId, area: RequirementAreaId, code: String) -> Self {
+        Self::mint_under(project, area, code, None)
+    }
+
+    /// MOD-118 M1 D12: a blank mint form nested under `refines` (its id and key) when given, in
+    /// its area; top-level otherwise.
+    pub(crate) fn mint_under(
+        project: ProjectId,
+        area: RequirementAreaId,
+        code: String,
+        refines: Option<(RequirementId, String)>,
+    ) -> Self {
         Self {
             target: FormTarget::Mint {
                 project,
                 area,
                 code,
+                refines,
             },
             body: TextArea::new(),
             rationale: TextArea::new(),
@@ -240,7 +255,7 @@ impl RequirementForm {
     }
 
     /// An amend form prefilled from the requirement as the snapshot shows it, on the body.
-    pub(super) fn amend(
+    pub(crate) fn amend(
         id: RequirementId,
         key: String,
         expected_version: i32,
@@ -263,7 +278,7 @@ impl RequirementForm {
     }
 
     /// Whether this form amends (and so has a deciding field).
-    pub(super) const fn amends(&self) -> bool {
+    pub(crate) const fn amends(&self) -> bool {
         matches!(self.target, FormTarget::Amend { .. })
     }
 
@@ -282,7 +297,7 @@ impl RequirementForm {
     }
 
     /// The next (`forward`) or previous field, wrapping (`form.next_field`, `form.prev_field`).
-    pub(super) fn cycle(&mut self, forward: bool) {
+    pub(crate) fn cycle(&mut self, forward: bool) {
         let order = self.order();
         let at = order
             .iter()
@@ -298,7 +313,7 @@ impl RequirementForm {
 
     /// A bracketed paste into the focused field (MOD-22 review M-1). The priority toggle is not a
     /// field: a paste there is dropped, so its `m` and `l` toggle nothing.
-    pub(super) fn on_paste(&mut self, text: &str) {
+    pub(crate) fn on_paste(&mut self, text: &str) {
         match self.focus {
             FormFocus::Body => self.body.on_paste(text),
             FormFocus::Rationale => self.rationale.on_paste(text),
@@ -322,7 +337,7 @@ impl RequirementForm {
     /// made a rebound editing chord canonical) and `pressed` the chord the user pressed
     /// (`Ctx::pressed`): the priority resolves its keys from `pressed`, so `field.left =
     /// ["ctrl-b"]` never toggles it.
-    pub(super) fn on_pressed(
+    pub(crate) fn on_pressed(
         &mut self,
         key: KeyEvent,
         pressed: KeyChord,
@@ -383,12 +398,12 @@ impl RequirementForm {
     /// [`on_pressed`](Self::on_pressed) for a key the shell did not translate: the chord pressed
     /// is the key's own.
     #[cfg(test)]
-    pub(super) fn on_key(&mut self, key: KeyEvent, keys: &Keys) -> FormOutcome {
+    pub(crate) fn on_key(&mut self, key: KeyEvent, keys: &Keys) -> FormOutcome {
         self.on_pressed(key, KeyChord::from_event(key), keys)
     }
 
     /// The deciding key as typed, trimmed.
-    pub(super) fn deciding(&self) -> String {
+    pub(crate) fn deciding(&self) -> String {
         self.deciding.text().unwrap_or_default().trim().to_owned()
     }
 
@@ -397,7 +412,7 @@ impl RequirementForm {
     /// the rows the one-line fields leave), the priority as a choice and,
     /// for an amend, the deciding item; `accent` marks the focused field (`ctx.accent()`). Only
     /// the priority is not typed into, so it alone is banded whole (the kit's browsing marker).
-    pub(super) fn render(&self, frame: &mut Frame<'_>, area: Rect, accent: Style, theme: &Theme) {
+    pub(crate) fn render(&self, frame: &mut Frame<'_>, area: Rect, accent: Style, theme: &Theme) {
         let deciding = u16::from(self.amends());
         // MOD-115 M3 RV3 (review M2): the text areas are stacked, the label on a row of its own
         // and the text across the form's width under it. Repair: the two label rows are taken
@@ -452,7 +467,7 @@ impl RequirementForm {
 
 /// `W`: the deciding item's key, then the requirement's key typed back.
 #[derive(Debug)]
-pub(super) enum WithdrawForm {
+pub(crate) enum WithdrawForm {
     /// Stage 1: which item decides the withdraw.
     Deciding {
         /// The requirement.
@@ -481,7 +496,7 @@ pub(super) enum WithdrawForm {
 
 impl WithdrawForm {
     /// Stage 1 over `id`.
-    pub(super) fn new(id: RequirementId, key: String, expected_version: i32) -> Self {
+    pub(crate) fn new(id: RequirementId, key: String, expected_version: i32) -> Self {
         Self::Deciding {
             id,
             key,
@@ -491,21 +506,21 @@ impl WithdrawForm {
     }
 
     /// The requirement's key.
-    pub(super) fn key(&self) -> &str {
+    pub(crate) fn key(&self) -> &str {
         match self {
             Self::Deciding { key, .. } | Self::Typed { key, .. } => key,
         }
     }
 
     /// The requirement.
-    pub(super) const fn id(&self) -> RequirementId {
+    pub(crate) const fn id(&self) -> RequirementId {
         match self {
             Self::Deciding { id, .. } | Self::Typed { id, .. } => *id,
         }
     }
 
     /// Moves the compare-and-set token to `head` (a stale answer).
-    pub(super) const fn set_expected_version(&mut self, head: i32) {
+    pub(crate) const fn set_expected_version(&mut self, head: i32) {
         match self {
             Self::Deciding {
                 expected_version, ..
@@ -517,7 +532,7 @@ impl WithdrawForm {
     }
 
     /// A bracketed paste into the stage's field (MOD-22 review M-1).
-    pub(super) fn on_paste(&mut self, text: &str) {
+    pub(crate) fn on_paste(&mut self, text: &str) {
         match self {
             Self::Deciding { field, .. } | Self::Typed { field, .. } => field.on_paste(text),
         };
@@ -525,7 +540,7 @@ impl WithdrawForm {
 
     /// A plain key: the stage's field takes it; `Enter` submits the stage, `Esc` cancels, a key
     /// the field does not use passes (MOD-67 M4).
-    pub(super) fn on_key(&mut self, key: KeyEvent) -> FormOutcome {
+    pub(crate) fn on_key(&mut self, key: KeyEvent) -> FormOutcome {
         let field = match self {
             Self::Deciding { field, .. } | Self::Typed { field, .. } => field,
         };
@@ -541,7 +556,7 @@ impl WithdrawForm {
     /// shows it, one hard line at a time (a `Line` drops the `\n` of a `TextArea` body). Under it
     /// the stage's form: the deciding item with what a withdraw does as its help, then the key
     /// typed back with what to type; `accent` marks the focused field (`ctx.accent()`).
-    pub(super) fn render(
+    pub(crate) fn render(
         &self,
         frame: &mut Frame<'_>,
         area: Rect,
@@ -683,10 +698,7 @@ mod tests {
         .expect("the file loads");
         // MOD-115 M2 RV4: the hint row and the `?` box name the rebound keys, not `m/l`/`Space`.
         assert_eq!(
-            keys.hint(
-                views::REQUIREMENTS_FORM,
-                crate::ui::tabs::requirements::PRIORITY_HINT
-            ),
+            keys.hint(views::REQUIREMENTS_FORM, super::super::PRIORITY_HINT),
             "M/Alt+l priority"
         );
         let entries: Vec<String> = keys

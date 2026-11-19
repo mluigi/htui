@@ -240,7 +240,7 @@ impl RevealTarget {
 pub enum RevealKind {
     /// Items (the Backlog).
     Item,
-    /// Requirements (the Requirements tab).
+    /// Requirements (the Workspaces tab's requirements sub-tab, MOD-118 M1 D13).
     Requirement,
 }
 

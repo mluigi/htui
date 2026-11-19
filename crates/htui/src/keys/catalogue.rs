@@ -1019,6 +1019,20 @@ pub enum Act {
     /// `settings.catalogue.update`: update the component catalogue from its published file and
     /// the registries (MOD-117 M1 D14).
     CatalogueUpdate,
+    /// `workspaces.next_component`: select the next component on the components sub-tab (MOD-117
+    /// M2 D15).
+    WorkspacesNextComponent,
+    /// `workspaces.prev_component`: select the previous component on the components sub-tab
+    /// (MOD-117 M2 D15).
+    WorkspacesPrevComponent,
+    /// `workspaces.use`: cycle the selected component's project use (MOD-117 M2 D15).
+    WorkspacesUse,
+    /// `workspaces.update_catalogue`: update the component catalogue from the add-component
+    /// wizard (MOD-117 M2 D15).
+    WorkspacesUpdateCatalogue,
+    /// `requirements.open`: go to what the selected tree row names (MOD-118 M1 D9): a covering
+    /// item, the other side of a split, or the parent a requirement comes from.
+    RequirementsOpen,
 }
 
 impl Act {
@@ -2146,6 +2160,15 @@ pub static CATALOGUE: &[ActionSpec] = &[
         &["/"],
         "filter",
     ),
+    // MOD-118 M1 D9: workspaces/requirements/mod.rs, `Enter` on a link row of the sub-tab's tree;
+    // shares `enter` with `list.fold` (`STATE_GUARDED`).
+    row(
+        Act::RequirementsOpen,
+        Requirements,
+        "open",
+        &["enter"],
+        "go to",
+    ),
     // MOD-115 M2 D7: requirements/forms.rs:325-333, the priority's `m`/`l` (once `FIXED`).
     row(
         Act::RequirementsPriorityMust,
@@ -2914,6 +2937,9 @@ pub static STATE_GUARDED: &[(Act, Act)] = &[
     // declines and the pane (Runs replays) or the miss answers. The tab tries the fold first
     // (MOD-67 M5 PA-2).
     (Act::ListFold, Act::BacklogReplay),
+    // MOD-118 M1 D11: workspaces/requirements/mod.rs: a link row opens; on any other row the
+    // view folds or declines, and the stack's fold answers.
+    (Act::RequirementsOpen, Act::ListFold),
     // On a header the Graph has no item; on an item row the fold declines.
     (Act::ListFold, Act::GraphReroot),
     // MOD-115 M2 §1.6: a form focuses a text field or a choice, never both (the filter form,
@@ -3326,6 +3352,7 @@ mod tests {
         Act::WorkspacesPrevComponent,
         Act::WorkspacesUse,
         Act::WorkspacesUpdateCatalogue,
+        Act::RequirementsOpen,
     ];
 
     /// `act`'s index in [`ALL`]. No wildcard arm: a new variant fails to compile here until it is
@@ -3604,6 +3631,7 @@ mod tests {
             Act::WorkspacesPrevComponent => 269,
             Act::WorkspacesUse => 270,
             Act::WorkspacesUpdateCatalogue => 271,
+            Act::RequirementsOpen => 272,
         }
     }
 
@@ -3701,7 +3729,8 @@ mod tests {
         // MOD-117 M1 D14: `settings.catalogue.update`, 268.
         // MOD-117 M2 D15: `workspaces.next_component`, `prev_component` and `use`, 271.
         // MOD-117 M2 D15 (T6): `workspaces.update_catalogue`, 272.
-        assert_eq!(CATALOGUE.len(), 272);
+        // MOD-118 M1 D9: `requirements.open`, 273.
+        assert_eq!(CATALOGUE.len(), 273);
         let acts: HashSet<Act> = CATALOGUE.iter().map(|row| row.act).collect();
         assert_eq!(acts.len(), CATALOGUE.len(), "an act has two rows");
         for row in CATALOGUE {
