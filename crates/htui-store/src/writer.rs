@@ -2646,6 +2646,82 @@ impl htui_core::store::DraftStore for Writer {
     }
 }
 
+/// MOD-117 M1 plan D5: the component catalogue store, each method forwarded to its arm by path,
+/// as the draft store's are.
+impl htui_core::store::ComponentKindStore for Writer {
+    async fn component_kinds(&self) -> Result<Vec<htui_core::model::ComponentKind>> {
+        use htui_core::store::ComponentKindStore as S;
+        match self {
+            Self::Memory(store) => S::component_kinds(store).await,
+            Self::Online(pg) => S::component_kinds(pg).await,
+        }
+    }
+
+    async fn component_catalogue_state(
+        &self,
+    ) -> Result<Option<htui_core::model::ComponentCatalogueState>> {
+        use htui_core::store::ComponentKindStore as S;
+        match self {
+            Self::Memory(store) => S::component_catalogue_state(store).await,
+            Self::Online(pg) => S::component_catalogue_state(pg).await,
+        }
+    }
+
+    async fn apply_component_catalogue(
+        &self,
+        update: htui_core::model::ComponentCatalogueUpdate,
+    ) -> Result<htui_core::model::CatalogueMergeOutcome> {
+        use htui_core::store::ComponentKindStore as S;
+        match self {
+            Self::Memory(store) => S::apply_component_catalogue(store, update).await,
+            Self::Online(pg) => S::apply_component_catalogue(pg, update).await,
+        }
+    }
+
+    async fn add_component_kind(
+        &self,
+        new: htui_core::model::NewComponentKind,
+    ) -> Result<htui_core::model::ComponentKind> {
+        use htui_core::store::ComponentKindStore as S;
+        match self {
+            Self::Memory(store) => S::add_component_kind(store, new).await,
+            Self::Online(pg) => S::add_component_kind(pg, new).await,
+        }
+    }
+
+    async fn edit_component_kind(
+        &self,
+        id: htui_core::model::ComponentKindId,
+        expected: DateTime<Utc>,
+        spec: htui_core::model::ComponentKindSpec,
+    ) -> Result<CasOutcome<htui_core::model::ComponentKind>> {
+        use htui_core::store::ComponentKindStore as S;
+        match self {
+            Self::Memory(store) => S::edit_component_kind(store, id, expected, spec).await,
+            Self::Online(pg) => S::edit_component_kind(pg, id, expected, spec).await,
+        }
+    }
+
+    async fn delete_component_kind(&self, id: htui_core::model::ComponentKindId) -> Result<()> {
+        use htui_core::store::ComponentKindStore as S;
+        match self {
+            Self::Memory(store) => S::delete_component_kind(store, id).await,
+            Self::Online(pg) => S::delete_component_kind(pg, id).await,
+        }
+    }
+
+    async fn set_component_catalogue_url(
+        &self,
+        url: Option<String>,
+    ) -> Result<htui_core::model::ComponentCatalogueState> {
+        use htui_core::store::ComponentKindStore as S;
+        match self {
+            Self::Memory(store) => S::set_component_catalogue_url(store, url).await,
+            Self::Online(pg) => S::set_component_catalogue_url(pg, url).await,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

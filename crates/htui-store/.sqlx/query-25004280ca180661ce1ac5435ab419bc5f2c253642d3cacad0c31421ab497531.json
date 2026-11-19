@@ -1,0 +1,128 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE component_kind\n                  SET spec = $3, spec_format = $4, component_type = $5,\n                      updated_at = greatest(now(), updated_at + interval '1 microsecond')\n                WHERE id = $1 AND updated_at = $2\n               RETURNING id          AS \"id: ComponentKindId\",\n                         slug,\n                         origin      AS \"origin: KindOrigin\",\n                         edited      AS \"edited!\",\n                         spec        AS \"spec: Json<ComponentKindSpec>\",\n                         spec_format,\n                         base        AS \"base: Json<ComponentKindSpec>\",\n                         created_at,\n                         updated_at",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id: ComponentKindId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "component_kind",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "slug",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "component_kind",
+            "name": "slug"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "origin: KindOrigin",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "component_kind",
+            "name": "origin"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "edited!",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "component_kind",
+            "name": "edited"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "spec: Json<ComponentKindSpec>",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "component_kind",
+            "name": "spec"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "spec_format",
+        "type_info": "Int2",
+        "origin": {
+          "Table": {
+            "table": "component_kind",
+            "name": "spec_format"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "base: Json<ComponentKindSpec>",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "component_kind",
+            "name": "base"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "created_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "component_kind",
+            "name": "created_at"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "updated_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "component_kind",
+            "name": "updated_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Timestamptz",
+        "Jsonb",
+        "Int2",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      true,
+      false,
+      false,
+      true,
+      false,
+      false
+    ]
+  },
+  "hash": "25004280ca180661ce1ac5435ab419bc5f2c253642d3cacad0c31421ab497531"
+}

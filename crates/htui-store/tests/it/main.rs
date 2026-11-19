@@ -8,6 +8,7 @@ mod env_presets;
 mod hints_pg;
 mod mcp_servers;
 mod migrations;
+mod pg_component_kinds;
 mod pg_conformance;
 mod pg_criteria;
 mod pg_drafts;
