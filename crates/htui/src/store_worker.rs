@@ -35,6 +35,10 @@ use htui_core::model::{
     TIMESTAMPTZ_DIGITS, ToolCallCount, WaitingPermission, WorkspaceId, WorkspacePatch,
     WorkspaceRunCounts, WorkspaceStop, WorkspaceSummary,
 };
+use htui_core::model::{
+    CatalogueUpdateReport, ComponentCatalogueState, ComponentKind, ComponentKindId,
+    ComponentKindSpec, NewComponentKind,
+};
 use htui_core::model::{Draft, DraftId, DraftRef};
 use htui_core::model::{
     LogShipLevel, MemoryBody, MemoryEntry, MemoryEntryId, MemoryKind, MemorySubject, OwnerDocument,
@@ -63,6 +67,7 @@ use crate::agent_settings::{self, AgentDraft, AgentWrite};
 use crate::agent_worker::{AgentRuntime, Served};
 use crate::box_settings::{self, BoxesSnapshot};
 use crate::catalogue::{self, CatalogueSnapshot, EditorSettings};
+use crate::component_kind_settings;
 use crate::concepts_worker::{self, ConceptsReply, ConceptsRuntime, ConceptsServed};
 use crate::connection::{self, Attempt, AttemptOutcome, ConnectionSnapshot};
 use crate::follow::{FOLLOW_POLL, Follower, Followers, HintBatch, HintGate};
@@ -489,6 +494,48 @@ pub enum StoreRequest {
         /// The path exactly as typed (one line, never split).
         path: String,
     },
+    /// The component kinds and the catalogue state (MOD-117 M1 plan D13). Served by
+    /// [`component_kind_settings::serve`] through the writer: neither table is mirrored (D5), so
+    /// offline it is refused with `DATABASE_UNREACHABLE`. Answered with
+    /// [`StoreReply::ComponentKinds`].
+    ComponentKinds,
+    /// Add a person's kind from the Settings form (D11); the section mints the id (B-13).
+    /// Answered with [`StoreReply::ComponentKindSaved`], or [`StoreReply::Failed`] carrying the
+    /// store's sentence byte for byte (B-11).
+    AddComponentKind {
+        /// The kind to insert; checked again by the store.
+        new: NewComponentKind,
+    },
+    /// Replace one kind's spec under compare-and-set on `updated_at` (D11); never its slug.
+    /// Answered with [`StoreReply::ComponentKindSaved`], [`StoreReply::ComponentKindStale`] for a
+    /// spent token, or `Failed` with the store's sentence.
+    EditComponentKind {
+        /// The row.
+        id: ComponentKindId,
+        /// `updated_at` as a catalogue reply answered it, never a built one (MOD-40 F-17).
+        expected: DateTime<Utc>,
+        /// The whole spec as the form left it.
+        spec: ComponentKindSpec,
+    },
+    /// Delete one person's kind (D11). Answered with [`StoreReply::ComponentKindDeleted`], or
+    /// `Failed` carrying the store's sentence (a bundled kind, D11).
+    DeleteComponentKind {
+        /// The row.
+        id: ComponentKindId,
+    },
+    /// Set (`Some`) or clear (`None`) the published catalogue URL (D9). Answered with
+    /// [`StoreReply::ComponentKinds`] re-read after the write, or `Failed` with the store's
+    /// sentence.
+    SetComponentCatalogueUrl {
+        /// The URL as typed; checked by the store.
+        url: Option<String>,
+    },
+    /// Update the catalogue from the published file (or the bundled one) and the registry tags
+    /// (D9, D12). Served by the agent runtime from a task of its own, one at a time, never inside
+    /// the loop: it reads the network. Answered once with
+    /// [`StoreReply::ComponentCatalogueUpdated`], or [`StoreReply::Failed`] (no installer, offline,
+    /// an update already running, the store's refusal, or a panic).
+    UpdateComponentCatalogue,
     /// The project type registry in slug order (MOD-146 D8). Served in `try_serve` through the
     /// writer: `project_type` is not mirrored, so offline it is refused with
     /// `DATABASE_UNREACHABLE`. Answered with [`StoreReply::ProjectTypes`].
@@ -1775,6 +1822,13 @@ impl StoreRequest {
             Self::UpdatePersona { .. } => "update_persona",
             Self::DeletePersona { .. } => "delete_persona",
             Self::ImportPersonas { .. } => "import_personas",
+            // The six of `component_kind_settings::REQUEST_NAMES`, in that order (MOD-117 M1).
+            Self::ComponentKinds => "component_kinds",
+            Self::AddComponentKind { .. } => "add_component_kind",
+            Self::EditComponentKind { .. } => "edit_component_kind",
+            Self::DeleteComponentKind { .. } => "delete_component_kind",
+            Self::SetComponentCatalogueUrl { .. } => "set_component_catalogue_url",
+            Self::UpdateComponentCatalogue => "update_component_catalogue",
             Self::ProjectTypes => "project_types",
             Self::WorkspaceRunCounts => "workspace_run_counts",
             Self::WorkspaceOverview(..) => "workspace_overview",
@@ -2366,6 +2420,24 @@ pub enum StoreReply {
         /// What the write did.
         outcome: PersonaWrite,
     },
+    /// The component kinds by type, name and slug, and the catalogue state (`None` before any
+    /// apply): the answer to [`StoreRequest::ComponentKinds`] and to
+    /// [`StoreRequest::SetComponentCatalogueUrl`] (MOD-117 M1 D13). A read answer: it never
+    /// closes the form or moves its token.
+    ComponentKinds {
+        /// Every kind, in the store's order.
+        kinds: Vec<ComponentKind>,
+        /// The catalogue state.
+        state: Option<ComponentCatalogueState>,
+    },
+    /// A kind add or edit applied (D11): the row as the store's clock left it.
+    ComponentKindSaved(Box<ComponentKind>),
+    /// An edit missed its token (D11): nothing was written; the row as it is now.
+    ComponentKindStale(Box<ComponentKind>),
+    /// A person's kind is gone (D11).
+    ComponentKindDeleted(ComponentKindId),
+    /// An update ran (D9, D12): the file it used, the merge, and the tag reads that failed.
+    ComponentCatalogueUpdated(Box<CatalogueUpdateReport>),
     /// The project type registry in slug order: the answer to [`StoreRequest::ProjectTypes`]
     /// (MOD-146 D8). Read-only; nothing writes a type yet.
     ProjectTypes(Vec<ProjectType>),
@@ -3184,8 +3256,9 @@ async fn try_serve(backend: &Backend, request: &StoreRequest) -> StoreResult<Sto
         // The six chat requests (MOD-55's help among them) need the worker loop's own state (the
         // live sessions), and the two probes, the preview, the three install requests, MOD-179's
         // two tool install ones and its latest-version read, MOD-21's four login ones, MOD-22's
-        // delivery, MOD-66's tool-paths write and MOD-10 M4's provider and scope checks need the
-        // runtime that owns their tasks (or its cache), so all twenty-three are served ahead of
+        // delivery, MOD-66's tool-paths write, MOD-10 M4's provider and scope checks and MOD-117's
+        // catalogue update (it reads the network) need the
+        // runtime that owns their tasks (or its cache), so all twenty-four are served ahead of
         // this function, exactly as `ApplyMigrations` is.
         // One of them that reaches here at all belongs to a caller with no runtime — the test
         // harness without one — and saying so is more use than a panic.
@@ -3211,7 +3284,8 @@ async fn try_serve(backend: &Backend, request: &StoreRequest) -> StoreResult<Sto
         | StoreRequest::AuthCancel
         | StoreRequest::SetToolPaths { .. }
         | StoreRequest::CheckSecretProvider
-        | StoreRequest::CheckSecretScope { .. } => StoreReply::Failed {
+        | StoreRequest::CheckSecretScope { .. }
+        | StoreRequest::UpdateComponentCatalogue => StoreReply::Failed {
             request: request.name(),
             message: "no agent runtime in this build".to_owned(),
         },
@@ -3314,6 +3388,16 @@ async fn try_serve(backend: &Backend, request: &StoreRequest) -> StoreResult<Sto
         | StoreRequest::UpdatePersona { .. }
         | StoreRequest::DeletePersona { .. }
         | StoreRequest::ImportPersonas { .. } => persona_settings::serve(backend, request).await?,
+        // MOD-117 M1 D13: the five catalogue requests, or-ed for the same reason, through the
+        // writer: neither table is mirrored, so offline they are refused before any read, and the
+        // `?` keeps `go_offline` working. The update is the runtime's (refused above).
+        StoreRequest::ComponentKinds
+        | StoreRequest::AddComponentKind { .. }
+        | StoreRequest::EditComponentKind { .. }
+        | StoreRequest::DeleteComponentKind { .. }
+        | StoreRequest::SetComponentCatalogueUrl { .. } => {
+            component_kind_settings::serve(backend, request).await?
+        }
         // MOD-146 D8: the project type registry, through the writer. `project_type` is not
         // mirrored, so offline it is refused before any read, as `Personas` is; the `?` keeps
         // `go_offline` working for an `Unreachable` from the read.
@@ -4501,7 +4585,8 @@ pub(crate) fn spawn_with_concepts(
                         }
                         // The chat requests need this loop's own state - the live sessions - and
                         // the probes, the tool-paths write, the installs, the logins and the
-                        // secret provider and scope checks (MOD-10 M4 D5, D8) need the runtime
+                        // secret provider and scope checks (MOD-10 M4 D5, D8) and the catalogue
+                        // update (MOD-117 M1 D12, which reads the network) need the runtime
                         // that owns their tasks, so all of them go to the runtime before
                         // `try_serve`, like `ApplyMigrations` above. An install reads the registry
                         // over the network and streams hundreds of megabytes, and a login waits on
@@ -4530,7 +4615,8 @@ pub(crate) fn spawn_with_concepts(
                         | StoreRequest::AuthCancel
                         | StoreRequest::SetToolPaths { .. }
                         | StoreRequest::CheckSecretProvider
-                        | StoreRequest::CheckSecretScope { .. } => {
+                        | StoreRequest::CheckSecretScope { .. }
+                        | StoreRequest::UpdateComponentCatalogue => {
                             match runtime.serve(&backend, &tx, &envelope).await {
                                 Served::Reply(reply) => reply,
                                 // The session task answers this request itself, once.

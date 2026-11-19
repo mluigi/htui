@@ -354,7 +354,9 @@ impl Harness {
                         | StoreRequest::SetToolPaths { .. }
                         // MOD-10 M4 D5, D8 (blueprint A-2).
                         | StoreRequest::CheckSecretProvider
-                        | StoreRequest::CheckSecretScope { .. },
+                        | StoreRequest::CheckSecretScope { .. }
+                        // MOD-117 M1 D12: the catalogue update reads the network.
+                        | StoreRequest::UpdateComponentCatalogue,
                         _,
                     ) => match self.runtime.as_mut() {
                         Some(runtime) => {
