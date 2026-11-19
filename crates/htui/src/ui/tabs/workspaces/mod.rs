@@ -1386,7 +1386,7 @@ impl WorkspacesTab {
     fn wizard_outcome(&mut self, outcome: WizardOutcome, ctx: &Ctx<'_>) -> Handled {
         match outcome {
             WizardOutcome::Stay => {}
-            WizardOutcome::Send(request) => ctx.request(request),
+            WizardOutcome::Send(request) => ctx.request(*request),
             WizardOutcome::Close => self.mode = Mode::Browse,
             WizardOutcome::Pass => return Handled::Pass,
         }

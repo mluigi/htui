@@ -159,8 +159,8 @@ impl WizardStep for Step {
 pub(super) enum WizardOutcome {
     /// Nothing more.
     Stay,
-    /// Send this request.
-    Send(StoreRequest),
+    /// Send this request (boxed: clippy `large_enum_variant`, as `FormOutcome::Submit`).
+    Send(Box<StoreRequest>),
     /// Close the wizard (back from the first step, a closed catalogue, or the add landed).
     Close,
     /// A chord the modal layer lets through (`ctrl-c`, `F1`): the shell's.
@@ -643,7 +643,7 @@ impl ComponentWizard {
             return WizardOutcome::Stay;
         }
         self.updating = true;
-        WizardOutcome::Send(StoreRequest::UpdateComponentCatalogue)
+        WizardOutcome::Send(Box::new(StoreRequest::UpdateComponentCatalogue))
     }
 
     /// `n`/`Esc`: the step before, or close on the first.
@@ -747,10 +747,10 @@ impl ComponentWizard {
             return WizardOutcome::Stay;
         }
         self.proposing = true;
-        WizardOutcome::Send(StoreRequest::ProposeComponentPorts {
+        WizardOutcome::Send(Box::new(StoreRequest::ProposeComponentPorts {
             workspace: self.workspace(),
             wanted,
-        })
+        }))
     }
 
     /// The preview's `y`: the add, checked once more against the rows held now.
@@ -764,7 +764,7 @@ impl ComponentWizard {
         {
             Ok(new) => {
                 self.sending = true;
-                WizardOutcome::Send(StoreRequest::AddComponent { new: Box::new(new) })
+                WizardOutcome::Send(Box::new(StoreRequest::AddComponent { new: Box::new(new) }))
             }
             Err(why) => {
                 self.error = Some(why);
@@ -784,7 +784,7 @@ impl ComponentWizard {
             StoreReply::ComponentCatalogueUpdated(report) => {
                 self.updating = false;
                 self.report = Some(Report::Ran(report_line(report)));
-                return WizardOutcome::Send(StoreRequest::ComponentKinds);
+                return WizardOutcome::Send(Box::new(StoreRequest::ComponentKinds));
             }
             StoreReply::ComponentPortsProposed { ports, probed } => {
                 let pairs = |ports: &[ComponentPort]| -> Vec<(String, String)> {
@@ -1388,8 +1388,10 @@ mod tests {
 
     /// The proposal for what the wizard asked, on the kind's own ports.
     fn proposed(outcome: &WizardOutcome, probed: bool) -> StoreReply {
-        let WizardOutcome::Send(StoreRequest::ProposeComponentPorts { wanted, .. }) = outcome
-        else {
+        let WizardOutcome::Send(request) = outcome else {
+            panic!("the ports are proposed: {outcome:?}");
+        };
+        let StoreRequest::ProposeComponentPorts { wanted, .. } = request.as_ref() else {
             panic!("the ports are proposed: {outcome:?}");
         };
         StoreReply::ComponentPortsProposed {
@@ -1453,10 +1455,11 @@ mod tests {
         assert_eq!(wizard.version().as_deref(), Some("18"), "the default");
         let outcome = bench.key(&mut wizard, "enter");
         assert_eq!(wizard.step(), Step::NamePort);
-        let WizardOutcome::Send(StoreRequest::ProposeComponentPorts { workspace, wanted }) =
-            outcome
-        else {
+        let WizardOutcome::Send(request) = outcome else {
             panic!("{outcome:?}");
+        };
+        let StoreRequest::ProposeComponentPorts { workspace, wanted } = *request else {
+            panic!("the ports are proposed");
         };
         assert_eq!(workspace, ids::WORKSPACE_PLATFORM);
         assert_eq!(
@@ -1646,7 +1649,8 @@ mod tests {
         );
         assert!(matches!(
             bench.key(&mut wizard, "U"),
-            WizardOutcome::Send(StoreRequest::UpdateComponentCatalogue)
+            WizardOutcome::Send(request)
+                if matches!(*request, StoreRequest::UpdateComponentCatalogue)
         ));
         assert!(
             matches!(bench.key(&mut wizard, "U"), WizardOutcome::Stay),
@@ -1655,14 +1659,16 @@ mod tests {
         assert_eq!(bench.text(&wizard)[0], UPDATING);
         let outcome = wizard.on_reply(&StoreReply::ComponentCatalogueUpdated(Box::new(report())));
         assert!(
-            matches!(outcome, WizardOutcome::Send(StoreRequest::ComponentKinds)),
+            matches!(&outcome, WizardOutcome::Send(request)
+                if matches!(**request, StoreRequest::ComponentKinds)),
             "the kinds are read again: {outcome:?}"
         );
         let _ = wizard.on_reply(&catalogue(&store).await);
         assert_eq!(bench.text(&wizard)[0], report_line(&report()));
         assert!(matches!(
             bench.key(&mut wizard, "U"),
-            WizardOutcome::Send(StoreRequest::UpdateComponentCatalogue)
+            WizardOutcome::Send(request)
+                if matches!(*request, StoreRequest::UpdateComponentCatalogue)
         ));
     }
 
@@ -1732,8 +1738,11 @@ mod tests {
         let _ = bench.key(&mut wizard, "enter");
         assert_eq!(wizard.step(), Step::Preview, "{:?}", wizard.error);
         let outcome = bench.key(&mut wizard, "y");
-        let WizardOutcome::Send(StoreRequest::AddComponent { new }) = outcome else {
+        let WizardOutcome::Send(request) = outcome else {
             panic!("{outcome:?}");
+        };
+        let StoreRequest::AddComponent { new } = *request else {
+            panic!("the add is sent");
         };
         (wizard, *new)
     }
