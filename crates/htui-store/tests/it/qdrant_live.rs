@@ -256,7 +256,16 @@ async fn a_requirement_is_found_by_its_exact_key() {
         .requirements(ids::PROJECT_HTUI, &RequirementFilter::default())
         .await
         .expect("requirements");
-    assert_eq!(report.requirements_rebuilt, rows.len());
+    let agy = read
+        .requirements(ids::PROJECT_AGY, &RequirementFilter::default())
+        .await
+        .expect("agy's requirements");
+    assert_eq!(agy.len(), 3, "agy's R-DRV split (MOD-118 M1 D15)");
+    assert_eq!(
+        report.requirements_rebuilt,
+        rows.len() + agy.len(),
+        "every requirement of the scope's projects"
+    );
     let row = &rows[0];
     // Among the hits, not necessarily first: `HashEmbedder`'s dense arm is noise, and fusion can
     // tie a sibling key (`R-ENT-2` shares the `ent` term) with it.
