@@ -108,8 +108,10 @@ pub trait ComponentKindStore: Send + Sync {
     ///
     /// [`StoreError::NotFound`](crate::store::StoreError::NotFound) (`component_kind`) for an
     /// unknown id; [`StoreError::Constraint`](crate::store::StoreError::Constraint) with
-    /// [`component_kind_is_bundled`] for a bundled kind (a seed would bring it back); whatever
-    /// the backend reports.
+    /// [`component_kind_is_bundled`] for a bundled kind (a seed would bring it back), then with
+    /// [`component_kind_in_use`] while a component was made from it, naming them by workspace
+    /// slug, then component name (MOD-117 M2 plan D6; `component.kind_id` is
+    /// `ON DELETE RESTRICT`); whatever the backend reports.
     fn delete_component_kind(&self, id: ComponentKindId)
     -> impl Future<Output = Result<()>> + Send;
 
@@ -138,6 +140,20 @@ pub fn component_kind_slug_taken(slug: &str) -> String {
 #[must_use]
 pub fn component_kind_is_bundled(slug: &str) -> String {
     format!("`{slug}` comes with the catalogue and cannot be deleted; edit it instead")
+}
+
+/// MOD-117 M2 plan D6: components made from the kind hold it; `users` are their
+/// `(component name, workspace slug)` pairs, in the order given.
+#[must_use]
+pub fn component_kind_in_use(slug: &str, users: &[(String, String)]) -> String {
+    let names: Vec<String> = users
+        .iter()
+        .map(|(component, workspace)| format!("{component} ({workspace})"))
+        .collect();
+    format!(
+        "`{slug}` is used by {}; remove those components first",
+        names.join(", ")
+    )
 }
 
 /// Plan D4, D11: a newer htui wrote the row, so this build may not rewrite it.
@@ -173,6 +189,16 @@ mod tests {
         assert_eq!(
             component_kind_from_newer_htui("floci", 2),
             "`floci` was written by a newer htui (format 2, this build writes 1); edit it there"
+        );
+        assert_eq!(
+            component_kind_in_use(
+                "kafka",
+                &[
+                    ("bus".to_owned(), "graphics".to_owned()),
+                    ("queue".to_owned(), "platform".to_owned())
+                ]
+            ),
+            "`kafka` is used by bus (graphics), queue (platform); remove those components first"
         );
         assert_eq!(
             component_catalogue_not_seeded(),

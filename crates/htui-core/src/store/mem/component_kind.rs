@@ -14,7 +14,7 @@ use crate::model::{
 use crate::store::error::{Result, StoreError};
 use crate::store::{
     CasOutcome, ComponentKindStore, component_catalogue_not_seeded, component_kind_from_newer_htui,
-    component_kind_is_bundled, component_kind_slug_taken,
+    component_kind_in_use, component_kind_is_bundled, component_kind_slug_taken,
 };
 
 impl ComponentKindStore for MemStore {
@@ -239,11 +239,18 @@ impl State {
         Ok(CasOutcome::Applied(row.clone()))
     }
 
-    /// Plan D11: `NotFound`, then a bundled kind, then the delete.
+    /// Plan D11: `NotFound`, then a bundled kind, then (MOD-117 M2 plan D6) a kind components
+    /// were made from, then the delete.
     fn delete_component_kind(&mut self, id: ComponentKindId) -> Result<()> {
         let row = self.component_kinds.get(&id).ok_or_else(|| not_found(id))?;
         if row.origin == KindOrigin::Bundled {
             return Err(StoreError::Constraint(component_kind_is_bundled(&row.slug)));
+        }
+        let users = self.component_kind_users(id);
+        if !users.is_empty() {
+            return Err(StoreError::Constraint(component_kind_in_use(
+                &row.slug, &users,
+            )));
         }
         self.component_kinds.remove(&id);
         Ok(())
