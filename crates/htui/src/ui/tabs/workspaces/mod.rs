@@ -62,7 +62,7 @@
 //!
 //! MOD-118 M1 (`R-TUI-14`): the detail pane cycles three sub-tabs (`overview`, `components`,
 //! `requirements`) on the pane's sub-tab keys (D5), and adds the selected entry's requirements
-//! ([`requirements::RequirementsView`], the Requirements tab's state machine moved here): the
+//! (`requirements::RequirementsView`, the Requirements tab's state machine moved here): the
 //! workspace's own (`W-`) for a workspace or `overview` row, a project's for its row. While it is
 //! shown its stack is [`views::WORKSPACES_REQUIREMENTS`], keys reach it before the tab's own acts,
 //! and a revealed requirement lands on it (D13); its place joins the tab's location
