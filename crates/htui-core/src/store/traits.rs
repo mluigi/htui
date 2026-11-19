@@ -3656,6 +3656,35 @@ pub trait WriteStore: ReadStore {
         new: crate::model::NewChildBox,
     ) -> Result<crate::model::AttachedBox>;
 
+    /// Writes one probe of a target's bound box (MOD-44 M1, P12), in one transaction, and
+    /// answers the target as written. Decided in this order, writing nothing on a refusal:
+    ///
+    /// 1. an unknown target is `NotFound { entity: "target" }`;
+    /// 2. the `local` kind is [`target_takes_no_probe`](crate::model::target_takes_no_probe);
+    /// 3. a retired target is [`target_retired`];
+    /// 4. no bound box is [`target_not_bound`](crate::model::target_not_bound);
+    /// 5. a `Probed` whose `child.box_id` is not the bound box is
+    ///    [`probe_of_another_box`](crate::model::probe_of_another_box);
+    /// 6. a digest that is not `sha256:` and 64 lowercase hex is
+    ///    [`image_digest_refused`](crate::model::image_digest_refused);
+    /// 7. an empty `Failed` error is
+    ///    [`probe_error_is_blank`](crate::model::probe_error_is_blank), one with a NUL
+    ///    [`has_nul`]`("target.probe_error")`;
+    /// 8. [`record_box_probe`](Self::record_box_probe)'s own `Constraint`s.
+    ///
+    /// `Probed` writes the bound box as [`record_box_probe`](Self::record_box_probe) does (its
+    /// `box_tool` set replaced, never merged) plus `os_family` and `arch`, and on the target
+    /// `probed_at = at`, `probe_error = NULL` and `image_digest`. `Failed` writes
+    /// `probed_at = at` and `probe_error`, and keeps the digest. Either way `updated_at` moves,
+    /// which stales an open target editor. Postgres locks the target row `FOR UPDATE` first.
+    ///
+    /// # Errors
+    /// The refusals above, and the backend's own failures.
+    async fn record_target_probe(
+        &self,
+        probe: &crate::model::TargetProbe,
+    ) -> Result<crate::model::Target>;
+
     // ---- MOD-130 M1 T4: the levels, the Settings default, retire and delete (D3, D5, D11, D14)
 
     /// Sets or clears a project's target under compare-and-set on `updated_at` (MOD-130 M1, P6).

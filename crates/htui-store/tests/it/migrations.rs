@@ -153,7 +153,7 @@ async fn migrations_apply_on_a_clean_database() {
         vec![
             1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24,
             25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46,
-            47, 48, 49, 50, 51, 52
+            47, 48, 49, 50, 51, 52, 53
         ],
         "0001_init.sql, MOD-2 milestone 5's 0002_agent_probe.sql, MOD-4 milestone 1's \
          0003_orchestration.sql, MOD-4 milestone 4's 0004_max_agents_per_run_default.sql, \
@@ -178,7 +178,8 @@ async fn migrations_apply_on_a_clean_database() {
          0045_run_collect_local_tip.sql, MOD-166 M1's 0046_memory_freshness.sql, MOD-43 M1's \
          0047_box_local_target.sql, MOD-43 M2's 0048_run_hints.sql, MOD-43 M3's \
          0049_liveness_evidence.sql, MOD-112 M5's 0050_item_drafts.sql, MOD-166 M2's \
-         0051_memory_revalidation.sql and MOD-143 T1's 0052_subgraph_nodes.sql, in ordinal order"
+         0051_memory_revalidation.sql, MOD-143 T1's 0052_subgraph_nodes.sql and MOD-44 M1's \
+         0053_target_image_digest.sql, in ordinal order"
     );
 
     let present: BTreeSet<String> = sqlx::query_scalar(
@@ -1335,6 +1336,16 @@ const MOD139_TABLE_COMMENT: (&str, &str) = (
      transaction (MOD-139 M2). Mirrored.",
 );
 
+/// The `COMMENT ON COLUMN` text `0053_target_image_digest.sql` adds (MOD-44 M1 P12), verbatim,
+/// for [`ANA_COLUMN_COMMENTS`]'s reason.
+const MOD44_COLUMN_COMMENTS: &[(&str, &str, &str)] = &[(
+    "target",
+    "image_digest",
+    "MOD-44 M1 (P12): the id (sha256: and 64 lowercase hex) of the image the last good probe \
+     through this target ran in. A failed probe keeps it; NULL until the first good probe, and \
+     always on the local target.",
+)];
+
 /// The `COMMENT ON COLUMN` texts `0052_subgraph_nodes.sql` adds (MOD-143 S4, S6), verbatim, for
 /// [`ANA_COLUMN_COMMENTS`]'s reason.
 const MOD143_COLUMN_COMMENTS: &[(&str, &str, &str)] = &[
@@ -1753,6 +1764,7 @@ async fn the_ana_column_comments_are_present_and_verbatim() {
         .chain(MOD127_COLUMN_COMMENTS)
         .chain(MOD43_M3_COLUMN_COMMENTS)
         .chain(MOD143_COLUMN_COMMENTS)
+        .chain(MOD44_COLUMN_COMMENTS)
     {
         let actual: Option<String> = sqlx::query_scalar(
             "SELECT pg_catalog.col_description(c.oid, a.attnum) \
@@ -1844,6 +1856,7 @@ async fn the_ana_column_comments_are_present_and_verbatim() {
             .chain(MOD127_COLUMN_COMMENTS)
             .chain(MOD43_M3_COLUMN_COMMENTS)
             .chain(MOD143_COLUMN_COMMENTS)
+            .chain(MOD44_COLUMN_COMMENTS)
             .map(|(table, _, _)| (*table).to_owned())
             .collect::<BTreeSet<String>>()
             .into_iter()
@@ -1876,6 +1889,7 @@ async fn the_ana_column_comments_are_present_and_verbatim() {
         .chain(MOD127_COLUMN_COMMENTS)
         .chain(MOD43_M3_COLUMN_COMMENTS)
         .chain(MOD143_COLUMN_COMMENTS)
+        .chain(MOD44_COLUMN_COMMENTS)
         .map(|(table, column, _)| ((*table).to_owned(), (*column).to_owned()))
         .collect();
     expected.sort();
@@ -4781,8 +4795,8 @@ async fn connect_reports_pending_on_a_bare_database() {
 
     assert_eq!(
         db.migrations_at_connect,
-        MigrationState::Pending(52),
-        "fifty-two embedded migrations, none applied (through MOD-143 T1's 0052_subgraph_nodes.sql)"
+        MigrationState::Pending(53),
+        "fifty-three embedded migrations, none applied (through MOD-44 M1's 0053_target_image_digest.sql)"
     );
 
     db.drop_db().await;
@@ -4882,8 +4896,8 @@ async fn a_headless_connect_never_migrates() {
     };
     assert_eq!(
         db.migrations_at_connect,
-        MigrationState::Pending(52),
-        "fifty-two embedded migrations, through MOD-143 T1's 0052_subgraph_nodes.sql"
+        MigrationState::Pending(53),
+        "fifty-three embedded migrations, through MOD-44 M1's 0053_target_image_digest.sql"
     );
 
     let refused = PgStore::connect_headless(&db.url, &db.identity, HEADLESS_WAIT, PoolSize::TUI)
@@ -4891,8 +4905,8 @@ async fn a_headless_connect_never_migrates() {
         .expect_err("a pending schema is refused");
     assert_eq!(
         refused,
-        HeadlessError::MigrationsPending(52),
-        "every one of the fifty-two, through MOD-143 T1's 0052_subgraph_nodes.sql, is pending"
+        HeadlessError::MigrationsPending(53),
+        "every one of the fifty-three, through MOD-44 M1's 0053_target_image_digest.sql, is pending"
     );
     assert_eq!(
         common::count(&db.pool, "_sqlx_migrations").await,
@@ -4914,8 +4928,8 @@ async fn a_headless_connect_never_migrates() {
         .expect_err("no migrations table is every migration pending");
     assert_eq!(
         refused,
-        HeadlessError::MigrationsPending(52),
-        "every one of the fifty-two, through MOD-143 T1's 0052_subgraph_nodes.sql, is pending"
+        HeadlessError::MigrationsPending(53),
+        "every one of the fifty-three, through MOD-44 M1's 0053_target_image_digest.sql, is pending"
     );
     let absent: bool = sqlx::query_scalar("SELECT to_regclass('_sqlx_migrations') IS NULL")
         .fetch_one(&db.pool)
@@ -5066,8 +5080,8 @@ async fn applying_migrations_raises_the_target_and_never_lowers_it() {
 
     assert_eq!(
         common::count(&db.pool, "_sqlx_migrations").await,
-        52,
-        "the later applies migrate nothing: the fifty-two embedded migrations (through MOD-143 T1's 0052_subgraph_nodes.sql) are applied once"
+        53,
+        "the later applies migrate nothing: the fifty-three embedded migrations (through MOD-44 M1's 0053_target_image_digest.sql) are applied once"
     );
 
     db.drop_db().await;
@@ -8411,8 +8425,10 @@ async fn cache_0014_applies_over_a_populated_0013_mirror() {
             ("retired_at", "INTEGER", 0),
             ("created_at", "INTEGER", 1),
             ("updated_at", "INTEGER", 1),
+            ("image_digest", "TEXT", 0),
         ],
-        "the Postgres columns, UUID and JSONB as TEXT, TIMESTAMPTZ as INTEGER microseconds"
+        "the Postgres columns, UUID and JSONB as TEXT, TIMESTAMPTZ as INTEGER microseconds, and \
+         cache 0016's image_digest (MOD-44 M1 P12) last"
     );
     sqlx::query(
         "INSERT INTO target (id, name, kind, created_at, updated_at) \
@@ -12244,6 +12260,93 @@ async fn migration_0052_checks_the_subgraph_columns() {
         let err = insert(split, fan_out, palette, graph, source)
             .await
             .expect_err(what);
+        assert_refused_by(err, constraint, what);
+    }
+
+    db.drop_db().await;
+}
+
+/// MOD-44 M1 T1 (plan P12): `0053_target_image_digest.sql` over a v52 schema keeps the stored
+/// targets with no digest, admits `sha256:` and 64 lowercase hex on a docker row, and refuses a
+/// malformed digest (`chk_target_image_digest`) and any digest on the local row
+/// (`chk_target_local_no_digest`).
+#[tokio::test]
+async fn migration_0053_checks_the_image_digest() {
+    let Some(db) = common::bare_db().await else {
+        return;
+    };
+    MIGRATOR
+        .run_to(52, &db.pool)
+        .await
+        .expect("apply 0001 through 0052");
+    let pool = &db.pool;
+    let docker = uuid::Uuid::now_v7();
+    sqlx::query("INSERT INTO target (id, name, kind) VALUES ($1, 'dev docker', 'docker')")
+        .bind(docker)
+        .execute(pool)
+        .await
+        .expect("plant a docker target");
+
+    MIGRATOR.run_to(53, pool).await.expect("apply 0053");
+
+    let digests: Vec<Option<String>> =
+        sqlx::query_scalar("SELECT image_digest FROM target ORDER BY name")
+            .fetch_all(pool)
+            .await
+            .expect("read the digests");
+    assert_eq!(
+        digests,
+        [None, None],
+        "the planted docker row and the seeded local row keep no digest"
+    );
+
+    let set = async |id: uuid::Uuid, digest: &str| {
+        sqlx::query("UPDATE target SET image_digest = $2 WHERE id = $1")
+            .bind(id)
+            .bind(digest)
+            .execute(pool)
+            .await
+            .map(|_| ())
+    };
+    let good = format!("sha256:{}", "0123456789abcdef".repeat(4));
+    set(docker, &good)
+        .await
+        .expect("sha256: and 64 lowercase hex is admitted");
+
+    let local = uuid::Uuid::parse_str("00000000-0000-4000-8000-000000000001").expect("a uuid");
+    for (id, digest, constraint, what) in [
+        (
+            docker,
+            format!("sha256:{}", "0123456789ABCDEF".repeat(4)),
+            "chk_target_image_digest",
+            "upper-case hex",
+        ),
+        (
+            docker,
+            format!("sha256:{}", "0".repeat(63)),
+            "chk_target_image_digest",
+            "63 hex digits",
+        ),
+        (
+            docker,
+            "0".repeat(64),
+            "chk_target_image_digest",
+            "hex without the sha256: prefix",
+        ),
+        (
+            docker,
+            format!("sha256:{}\n", "0".repeat(64)),
+            "chk_target_image_digest",
+            "a trailing newline",
+        ),
+        (
+            local,
+            good.clone(),
+            "chk_target_local_no_digest",
+            "a digest on the local row",
+        ),
+    ] {
+        let err = set(id, &digest).await.expect_err(what);
         assert_refused_by(err, constraint, what);
     }
 

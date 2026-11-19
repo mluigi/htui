@@ -59,8 +59,9 @@ use htui_core::model::{ArtifactLinkId, DocumentId};
 use htui_core::model::{
     AttachedBox, BoxChoice, BoxChoices, BoxKind, DEFAULT_TARGET_KEY, DefaultTarget, LivenessRead,
     LivenessWindows, NewChildBox, NewTarget, RunEvidence, StepEvidence, Target, TargetEdit,
-    TargetId, TargetKind, TargetSource, WaitBox, box_target_names, locator_refusal,
-    target_name_refusal,
+    TargetId, TargetKind, TargetProbe, TargetProbeOutcome, TargetSource, WaitBox, box_target_names,
+    image_digest_refused, image_digest_well_formed, locator_refusal, probe_error_is_blank,
+    probe_of_another_box, target_name_refusal, target_not_bound, target_takes_no_probe,
 };
 use htui_core::model::{
     COLLECT_KEY, CollectConsent, CollectSettle, CollectState, NewRunCollect, PREPARE_KEY,
@@ -2423,6 +2424,73 @@ fn target_write_refused(err: sqlx::Error, id: TargetId, name: Option<&str>) -> S
     }
 }
 
+/// The body of [`WriteStore::record_box_probe`] (MOD-7 D10) inside `conn`'s transaction, shared
+/// with [`WriteStore::record_target_probe`] (MOD-44 M1, P12) so the two writers cannot drift: the
+/// probe columns, then the whole `box_tool` set deleted and re-inserted. A refusal is an `Err`,
+/// and the caller drops the transaction with it.
+async fn write_box_probe(conn: &mut PgConnection, probe: &BoxProbe) -> Result<()> {
+    let updated = sqlx::query!(
+        r#"
+        UPDATE box
+           SET os_version = $2, cpu = $3, ram_mb = $4, gpu_present = $5, gpu_vendor = $6,
+               probed_tags = $7, htui_version = $8, last_probed_at = $9, probe_spec_digest = $10
+         WHERE id = $1
+        RETURNING id AS "id!: BoxId"
+        "#,
+        probe.box_id.as_uuid(),
+        probe.os_version,
+        probe.cpu,
+        probe.ram_mb,
+        probe.gpu_present,
+        probe.gpu_vendor.as_deref(),
+        &probe.probed_tags,
+        probe.htui_version,
+        probe.probed_at,
+        probe.spec_digest,
+    )
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(map_sqlx)?;
+    if updated.is_none() {
+        return Err(StoreError::NotFound {
+            entity: "box",
+            id: probe.box_id.to_string(),
+        });
+    }
+
+    sqlx::query!(
+        "DELETE FROM box_tool WHERE box_id = $1",
+        probe.box_id.as_uuid()
+    )
+    .execute(&mut *conn)
+    .await
+    .map_err(map_sqlx)?;
+
+    let names: Vec<String> = probe.tools.iter().map(|tool| tool.name.clone()).collect();
+    let versions: Vec<String> = probe
+        .tools
+        .iter()
+        .map(|tool| tool.version.clone())
+        .collect();
+    let paths: Vec<String> = probe.tools.iter().map(|tool| tool.path.clone()).collect();
+    sqlx::query!(
+        r#"
+        INSERT INTO box_tool (box_id, name, version, path, probed_at)
+        SELECT $1, t.name, t.version, t.path, $5
+          FROM UNNEST($2::text[], $3::text[], $4::text[]) AS t(name, version, path)
+        "#,
+        probe.box_id.as_uuid(),
+        &names,
+        &versions,
+        &paths,
+        probe.probed_at,
+    )
+    .execute(&mut *conn)
+    .await
+    .map_err(map_sqlx)?;
+    Ok(())
+}
+
 /// MOD-130 M1 T2 (blueprint B7): the target row locked `FOR UPDATE` for the rest of `conn`'s
 /// transaction, or `NotFound`.
 async fn lock_target(conn: &mut PgConnection, id: TargetId) -> Result<Target> {
@@ -2436,6 +2504,7 @@ async fn lock_target(conn: &mut PgConnection, id: TargetId) -> Result<Target> {
                    box_id      AS "box_id: BoxId",
                    probed_at,
                    probe_error,
+                   image_digest,
                    retired_at,
                    created_at,
                    updated_at
@@ -2466,6 +2535,7 @@ async fn bound_local_target(conn: &mut PgConnection, box_id: BoxId) -> Result<Op
                    box_id      AS "box_id: BoxId",
                    probed_at,
                    probe_error,
+                   image_digest,
                    retired_at,
                    created_at,
                    updated_at
@@ -4430,66 +4500,7 @@ impl WriteStore for PgStore {
     /// [`StoreError::Constraint`] as above.
     async fn record_box_probe(&self, probe: &BoxProbe) -> Result<()> {
         let mut tx = self.pool.begin().await.map_err(map_sqlx)?;
-        let updated = sqlx::query!(
-            r#"
-            UPDATE box
-               SET os_version = $2, cpu = $3, ram_mb = $4, gpu_present = $5, gpu_vendor = $6,
-                   probed_tags = $7, htui_version = $8, last_probed_at = $9, probe_spec_digest = $10
-             WHERE id = $1
-            RETURNING id AS "id!: BoxId"
-            "#,
-            probe.box_id.as_uuid(),
-            probe.os_version,
-            probe.cpu,
-            probe.ram_mb,
-            probe.gpu_present,
-            probe.gpu_vendor.as_deref(),
-            &probe.probed_tags,
-            probe.htui_version,
-            probe.probed_at,
-            probe.spec_digest,
-        )
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(map_sqlx)?;
-        if updated.is_none() {
-            return Err(StoreError::NotFound {
-                entity: "box",
-                id: probe.box_id.to_string(),
-            });
-        }
-
-        sqlx::query!(
-            "DELETE FROM box_tool WHERE box_id = $1",
-            probe.box_id.as_uuid()
-        )
-        .execute(&mut *tx)
-        .await
-        .map_err(map_sqlx)?;
-
-        let names: Vec<String> = probe.tools.iter().map(|tool| tool.name.clone()).collect();
-        let versions: Vec<String> = probe
-            .tools
-            .iter()
-            .map(|tool| tool.version.clone())
-            .collect();
-        let paths: Vec<String> = probe.tools.iter().map(|tool| tool.path.clone()).collect();
-        sqlx::query!(
-            r#"
-            INSERT INTO box_tool (box_id, name, version, path, probed_at)
-            SELECT $1, t.name, t.version, t.path, $5
-              FROM UNNEST($2::text[], $3::text[], $4::text[]) AS t(name, version, path)
-            "#,
-            probe.box_id.as_uuid(),
-            &names,
-            &versions,
-            &paths,
-            probe.probed_at,
-        )
-        .execute(&mut *tx)
-        .await
-        .map_err(map_sqlx)?;
-
+        write_box_probe(&mut tx, probe).await?;
         tx.commit().await.map_err(map_sqlx)
     }
 
@@ -4815,6 +4826,7 @@ impl WriteStore for PgStore {
                       box_id      AS "box_id: BoxId",
                       probed_at,
                       probe_error,
+                      image_digest,
                       retired_at,
                       created_at,
                       updated_at
@@ -4874,6 +4886,7 @@ impl WriteStore for PgStore {
                       box_id      AS "box_id: BoxId",
                       probed_at,
                       probe_error,
+                      image_digest,
                       retired_at,
                       created_at,
                       updated_at
@@ -5093,6 +5106,7 @@ impl WriteStore for PgStore {
                       box_id      AS "box_id: BoxId",
                       probed_at,
                       probe_error,
+                      image_digest,
                       retired_at,
                       created_at,
                       updated_at
@@ -5519,6 +5533,7 @@ impl WriteStore for PgStore {
                           box_id      AS "box_id: BoxId",
                           probed_at,
                           probe_error,
+                          image_digest,
                           retired_at,
                           created_at,
                           updated_at
@@ -5532,6 +5547,93 @@ impl WriteStore for PgStore {
         };
         tx.commit().await.map_err(map_sqlx)?;
         Ok(AttachedBox { child, target })
+    }
+
+    /// MOD-44 M1 T1 (P12): one transaction. The target row is locked `FOR UPDATE` before its
+    /// refusals, which are decided in code before any write; a `Probed` then runs
+    /// [`write_box_probe`], the body `record_box_probe` shares, and writes `os_family` and `arch`
+    /// on the bound box. A refusal, `write_box_probe`'s included, drops the transaction. The
+    /// target's `updated_at` moves through its `BEFORE UPDATE` trigger.
+    async fn record_target_probe(&self, probe: &TargetProbe) -> Result<Target> {
+        let mut tx = self.pool.begin().await.map_err(map_sqlx)?;
+        let target = lock_target(&mut tx, probe.target).await?;
+        if target.kind == TargetKind::Local {
+            return Err(StoreError::Constraint(target_takes_no_probe(&target.name)));
+        }
+        if target.retired_at.is_some() {
+            return Err(StoreError::Constraint(target_retired(&target.name)));
+        }
+        let Some(bound) = target.box_id else {
+            return Err(StoreError::Constraint(target_not_bound(&target.name)));
+        };
+        let (error, digest) = match &probe.outcome {
+            TargetProbeOutcome::Probed {
+                child,
+                os_family,
+                arch,
+                image_digest,
+            } => {
+                if child.box_id != bound {
+                    return Err(StoreError::Constraint(probe_of_another_box(
+                        &target.name,
+                        child.box_id,
+                        bound,
+                    )));
+                }
+                if !image_digest_well_formed(image_digest) {
+                    return Err(StoreError::Constraint(image_digest_refused(
+                        &target.name,
+                        image_digest,
+                    )));
+                }
+                write_box_probe(&mut tx, child).await?;
+                sqlx::query!(
+                    "UPDATE box SET os_family = $2, arch = $3 WHERE id = $1",
+                    bound.as_uuid(),
+                    os_family.as_str(),
+                    arch,
+                )
+                .execute(&mut *tx)
+                .await
+                .map_err(map_sqlx)?;
+                (None, Some(image_digest.as_str()))
+            }
+            TargetProbeOutcome::Failed { error } => {
+                if error.is_empty() {
+                    return Err(StoreError::Constraint(probe_error_is_blank(&target.name)));
+                }
+                if error.contains('\0') {
+                    return Err(StoreError::Constraint(has_nul("target.probe_error")));
+                }
+                (Some(error.as_str()), target.image_digest.as_deref())
+            }
+        };
+        let target = sqlx::query_as!(
+            Target,
+            r#"
+            UPDATE target SET probed_at = $2, probe_error = $3, image_digest = $4 WHERE id = $1
+            RETURNING id          AS "id: TargetId",
+                      name,
+                      kind        AS "kind: TargetKind",
+                      locator,
+                      box_id      AS "box_id: BoxId",
+                      probed_at,
+                      probe_error,
+                      image_digest,
+                      retired_at,
+                      created_at,
+                      updated_at
+            "#,
+            target.id.as_uuid(),
+            probe.at,
+            error,
+            digest,
+        )
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(map_sqlx)?;
+        tx.commit().await.map_err(map_sqlx)?;
+        Ok(target)
     }
 
     /// The `run` / `run_step` pair of a free-standing chat, in one transaction, both

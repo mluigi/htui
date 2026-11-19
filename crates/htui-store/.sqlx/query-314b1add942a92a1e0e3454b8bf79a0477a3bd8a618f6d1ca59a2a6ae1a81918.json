@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n            UPDATE box\n               SET os_version = $2, cpu = $3, ram_mb = $4, gpu_present = $5, gpu_vendor = $6,\n                   probed_tags = $7, htui_version = $8, last_probed_at = $9, probe_spec_digest = $10\n             WHERE id = $1\n            RETURNING id AS \"id!: BoxId\"\n            ",
+  "query": "\n        UPDATE box\n           SET os_version = $2, cpu = $3, ram_mb = $4, gpu_present = $5, gpu_vendor = $6,\n               probed_tags = $7, htui_version = $8, last_probed_at = $9, probe_spec_digest = $10\n         WHERE id = $1\n        RETURNING id AS \"id!: BoxId\"\n        ",
   "describe": {
     "columns": [
       {
@@ -33,5 +33,5 @@
       false
     ]
   },
-  "hash": "da739a97e01d39f5c38e9e78f316c427f36bcbd2e9ccd1fdab9b61f49afd7585"
+  "hash": "314b1add942a92a1e0e3454b8bf79a0477a3bd8a618f6d1ca59a2a6ae1a81918"
 }

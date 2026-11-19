@@ -69,8 +69,10 @@ use crate::model::{
 };
 use crate::model::{
     AttachedBox, BoxChoice, BoxChoices, BoxKind, LivenessRead, LivenessWindows, NewChildBox,
-    NewTarget, RunEvidence, StepEvidence, Target, TargetEdit, TargetId, TargetKind, WaitBox,
-    box_target_names, deadline_of, locator_refusal, target_name_refusal,
+    NewTarget, RunEvidence, StepEvidence, Target, TargetEdit, TargetId, TargetKind, TargetProbe,
+    TargetProbeOutcome, WaitBox, box_target_names, deadline_of, image_digest_refused,
+    image_digest_well_formed, locator_refusal, probe_error_is_blank, probe_of_another_box,
+    target_name_refusal, target_not_bound, target_takes_no_probe,
 };
 use crate::model::{
     BoundCommand, BoundEnvPreset, Command, CommandCandidate, CommandId, CommandPatch, EnvPreset,
@@ -13468,6 +13470,7 @@ impl State {
             box_id: None,
             probed_at: None,
             probe_error: None,
+            image_digest: None,
             retired_at: None,
             created_at: now,
             updated_at: now,
@@ -13613,6 +13616,76 @@ impl State {
             row.clone()
         };
         Ok(AttachedBox { child, target })
+    }
+
+    /// [`WriteStore::record_target_probe`]'s order (MOD-44 M1, P12), then the writes. Every
+    /// refusal but [`State::record_box_probe`]'s is decided before any write, and that one
+    /// decides before it writes, so a refusal leaves the store as it stood.
+    fn record_target_probe(&mut self, probe: &TargetProbe, now: DateTime<Utc>) -> Result<Target> {
+        let target = self.target_row(probe.target)?;
+        if target.kind == TargetKind::Local {
+            return Err(StoreError::Constraint(target_takes_no_probe(&target.name)));
+        }
+        if target.retired_at.is_some() {
+            return Err(StoreError::Constraint(target_retired(&target.name)));
+        }
+        let Some(bound) = target.box_id else {
+            return Err(StoreError::Constraint(target_not_bound(&target.name)));
+        };
+        match &probe.outcome {
+            TargetProbeOutcome::Probed {
+                child,
+                os_family,
+                arch,
+                image_digest,
+            } => {
+                if child.box_id != bound {
+                    return Err(StoreError::Constraint(probe_of_another_box(
+                        &target.name,
+                        child.box_id,
+                        bound,
+                    )));
+                }
+                if !image_digest_well_formed(image_digest) {
+                    return Err(StoreError::Constraint(image_digest_refused(
+                        &target.name,
+                        image_digest,
+                    )));
+                }
+                self.record_box_probe(child, now)?;
+                let row = self
+                    .boxes
+                    .get_mut(&bound)
+                    .expect("record_box_probe found the bound box under the same lock");
+                row.os_family = Some(*os_family);
+                row.arch.clone_from(arch);
+                let row = self
+                    .targets
+                    .get_mut(&target.id)
+                    .expect("a bound target is a stored one, read under the same lock");
+                row.probed_at = Some(probe.at);
+                row.probe_error = None;
+                row.image_digest = Some(image_digest.clone());
+                row.updated_at = now;
+                Ok(row.clone())
+            }
+            TargetProbeOutcome::Failed { error } => {
+                if error.is_empty() {
+                    return Err(StoreError::Constraint(probe_error_is_blank(&target.name)));
+                }
+                if error.contains('\0') {
+                    return Err(StoreError::Constraint(has_nul("target.probe_error")));
+                }
+                let row = self
+                    .targets
+                    .get_mut(&target.id)
+                    .expect("a bound target is a stored one, read under the same lock");
+                row.probed_at = Some(probe.at);
+                row.probe_error = Some(error.clone());
+                row.updated_at = now;
+                Ok(row.clone())
+            }
+        }
     }
 
     /// MOD-130 M1 T4 (D14, blueprint B3): a target named as a level's value is the local one,
@@ -13890,6 +13963,7 @@ impl State {
             box_id: Some(box_id),
             probed_at: None,
             probe_error: None,
+            image_digest: None,
             retired_at: None,
             created_at: now,
             updated_at: now,
@@ -15813,6 +15887,11 @@ impl WriteStore for MemStore {
     async fn attach_child_box(&self, new: NewChildBox) -> Result<AttachedBox> {
         let now = self.now();
         self.write(|state| state.attach_child_box(new, now))
+    }
+
+    async fn record_target_probe(&self, probe: &TargetProbe) -> Result<Target> {
+        let now = self.now();
+        self.write(|state| state.record_target_probe(probe, now))
     }
 
     async fn set_project_target(

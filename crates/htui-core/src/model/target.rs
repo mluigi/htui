@@ -12,7 +12,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::model::box_::{BoxKind, BoxRow, Executor};
+use crate::model::box_::{BoxKind, BoxProbe, BoxRow, Executor, OsFamily};
 use crate::model::ids::{BoxId, TargetId};
 use crate::seed::LOCAL_TARGET_ID;
 use crate::store::StoreError;
@@ -406,12 +406,99 @@ pub struct Target {
     pub probed_at: Option<DateTime<Utc>>,
     /// `target.probe_error`: why the last probe failed; `None` after a good one.
     pub probe_error: Option<String>,
+    /// `target.image_digest` (MOD-44 M1, P12): the `sha256:<64 hex>` id of the image the last
+    /// good probe ran in; a failed probe keeps it, and a `local` row never has one.
+    pub image_digest: Option<String>,
     /// `target.retired_at`: a retired target is hidden from pickers and keeps its history (D14).
     pub retired_at: Option<DateTime<Utc>>,
     /// `target.created_at`.
     pub created_at: DateTime<Utc>,
     /// `target.updated_at`: the compare-and-set token of the target's editors (P6).
     pub updated_at: DateTime<Utc>,
+}
+
+/// One probe of a target's bound box, as
+/// [`record_target_probe`](crate::store::WriteStore::record_target_probe) writes it (MOD-44 M1,
+/// P12).
+#[derive(Debug, Clone, PartialEq)]
+pub struct TargetProbe {
+    /// The probed target.
+    pub target: TargetId,
+    /// When the probe ran: `target.probed_at`.
+    pub at: DateTime<Utc>,
+    /// What it found.
+    pub outcome: TargetProbeOutcome,
+}
+
+/// What a target probe found (MOD-44 M1, P12).
+#[derive(Debug, Clone, PartialEq)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "one probe is built per target probe and passed by reference; boxing buys nothing"
+)]
+pub enum TargetProbeOutcome {
+    /// The bound box answered: its box probe, OS family and architecture, and the digest of the
+    /// image it runs.
+    Probed {
+        /// The box probe of the bound box; `child.box_id` is the target's `box_id`.
+        child: BoxProbe,
+        /// `box.os_family` of the bound box.
+        os_family: OsFamily,
+        /// `box.arch` of the bound box.
+        arch: String,
+        /// `target.image_digest`: `sha256:` and 64 lowercase hex.
+        image_digest: String,
+    },
+    /// The probe failed: `target.probe_error`, never empty and with no NUL.
+    Failed {
+        /// Why.
+        error: String,
+    },
+}
+
+/// Whether `digest` is `sha256:` followed by 64 lowercase hex, the shape `chk_target_image_digest`
+/// admits (MOD-44 M1, P12).
+#[must_use]
+pub fn image_digest_well_formed(digest: &str) -> bool {
+    digest.strip_prefix("sha256:").is_some_and(|hex| {
+        hex.len() == 64
+            && hex
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    })
+}
+
+/// MOD-44 M1 P12: the built-in `local` target runs on the box that starts the run and is never
+/// probed through.
+#[must_use]
+pub fn target_takes_no_probe(name: &str) -> String {
+    format!("target {name} is local; only a target bound to its own box is probed")
+}
+
+/// MOD-44 M1 P12: a target with no bound box has nothing to probe.
+#[must_use]
+pub fn target_not_bound(name: &str) -> String {
+    format!("target {name} is not bound to a box; attach one before probing it")
+}
+
+/// MOD-44 M1 P12: a probe whose box is not the target's bound box.
+#[must_use]
+pub fn probe_of_another_box(name: &str, probed: BoxId, bound: BoxId) -> String {
+    format!("the probe is of box {probed}, but target {name} is bound to box {bound}")
+}
+
+/// MOD-44 M1 P12: an image digest that is not `sha256:` and 64 lowercase hex.
+#[must_use]
+pub fn image_digest_refused(name: &str, digest: &str) -> String {
+    format!(
+        "target {name}: the image digest {digest:?} is not sha256: followed by 64 lowercase hex"
+    )
+}
+
+/// MOD-44 M1 P12: a failed probe names why it failed.
+#[must_use]
+pub fn probe_error_is_blank(name: &str) -> String {
+    format!("target {name}: a failed probe needs a reason; target.probe_error must not be blank")
 }
 
 impl Target {
@@ -615,7 +702,6 @@ fn url_has_password(text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::box_::OsFamily;
     use crate::model::ids::UserId;
     use serde_json::json;
 
@@ -632,6 +718,7 @@ mod tests {
             box_id: None,
             probed_at: None,
             probe_error: None,
+            image_digest: None,
             retired_at: None,
             created_at: at(),
             updated_at: at(),

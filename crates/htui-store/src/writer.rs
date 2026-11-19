@@ -600,6 +600,16 @@ impl WriteStore for Writer {
         }
     }
 
+    async fn record_target_probe(
+        &self,
+        probe: &htui_core::model::TargetProbe,
+    ) -> Result<htui_core::model::Target> {
+        match self {
+            Self::Memory(store) => store.record_target_probe(probe).await,
+            Self::Online(pg) => pg.record_target_probe(probe).await,
+        }
+    }
+
     async fn set_project_target(
         &self,
         project: ProjectId,

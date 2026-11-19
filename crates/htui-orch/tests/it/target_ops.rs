@@ -72,6 +72,7 @@ fn binding() -> TargetBinding {
             box_id: None,
             probed_at: None,
             probe_error: None,
+            image_digest: None,
             retired_at: None,
             created_at: chrono::DateTime::UNIX_EPOCH,
             updated_at: chrono::DateTime::UNIX_EPOCH,

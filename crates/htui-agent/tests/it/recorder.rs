@@ -600,6 +600,12 @@ impl WriteStore for SpyStore {
     ) -> StoreResult<htui_core::model::AttachedBox> {
         self.inner.attach_child_box(new).await
     }
+    async fn record_target_probe(
+        &self,
+        probe: &htui_core::model::TargetProbe,
+    ) -> StoreResult<htui_core::model::Target> {
+        self.inner.record_target_probe(probe).await
+    }
     async fn set_project_target(
         &self,
         project: ProjectId,

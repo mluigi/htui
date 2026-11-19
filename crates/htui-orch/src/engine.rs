@@ -1711,6 +1711,7 @@ where
                     box_id: Some(machine),
                     probed_at: None,
                     probe_error: None,
+                    image_digest: None,
                     retired_at: None,
                     created_at: now,
                     updated_at: now,
