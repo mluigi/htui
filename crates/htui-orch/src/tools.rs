@@ -613,7 +613,8 @@ pub trait ToolHost: Send + Sync + core::fmt::Debug {
     fn open(&self, scope: ToolScope) -> Result<ToolLease, ToolHostError>;
 
     /// MOD-44 P29a: [`open`](Self::open), with the session's `command_run` carried by `shell`
-    /// (a run's container) when it is `Some`. A host with no command queue of its own ignores it.
+    /// (a run's container) when it is `Some`. A host with no command queue of its own ignores
+    /// `shell`.
     ///
     /// # Errors
     ///
@@ -622,10 +623,7 @@ pub trait ToolHost: Send + Sync + core::fmt::Debug {
         &self,
         scope: ToolScope,
         shell: Option<std::sync::Arc<dyn crate::verify::CommandShell>>,
-    ) -> Result<ToolLease, ToolHostError> {
-        let _ = shell;
-        self.open(scope)
-    }
+    ) -> Result<ToolLease, ToolHostError>;
 
     /// B-19: stops the listener, removes the socket and its directory, ends every session.
     fn close(&self);
@@ -1737,6 +1735,14 @@ mod tests {
     impl super::ToolHost for Bare {
         fn open(&self, _scope: ToolScope) -> Result<ToolLease, super::ToolHostError> {
             Err(super::ToolHostError::Offline)
+        }
+
+        fn open_placed(
+            &self,
+            scope: ToolScope,
+            _shell: Option<Arc<dyn crate::verify::CommandShell>>,
+        ) -> Result<ToolLease, super::ToolHostError> {
+            self.open(scope)
         }
 
         fn close(&self) {}
