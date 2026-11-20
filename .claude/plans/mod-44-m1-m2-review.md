@@ -1,27 +1,35 @@
-# MOD-44 M1+M2 review (rust-reviewer, 2026-11-19) — open, fix round not run
+# MOD-44 M1+M2 review (rust-reviewer, 2026-11-19) — closed, R1 landed
 
 Range reviewed: `main..6a0f3f6b` (M1 T1-T8, the 4e337a77 test fix, M2 T1-T11). Three area
-instances (htui-agent; htui-orch; core/store/worker/mcp/htui), read-only, no builds. Verdict: **block** on the four
-highs. Nothing below is fixed yet.
+instances (htui-agent; htui-orch; core/store/worker/mcp/htui), read-only, no builds. Initial verdict: **block** on
+the four highs.
 
-## Resume here (next session)
+## Closure & Dispositions (2026-11-20)
 
-1. **One fix round** over the findings below (`/handoff-run` step 4.5): one implementer per area as a
-   `verify: 'fix-round'` task, each told to confirm every finding against the code before acting; the round's
-   verifier reads the fix diff only. Lows are applied where cheap or deferred with the maintainer.
-2. Also in the round (known gap, not a review finding): `crates/htui-agent/tests/it/docker_live.rs` lacks M2 T11's
-   agent cases (remote signal/kill reaching the process, `-e NAME` passing a value, no secret in `docker inspect` or
-   `/proc/1/environ`, the DSN absent, a placed `command_run` timeout). T11 was run without that file in its set.
-3. Re-run the gate. The M2 gate (`6a0f3f6b`) failed only on
-   `cache::the_spawned_refresher_passes_and_follows_the_scope` (both tries in the gate, once alone at load ~15,
-   then passed alone in 15.4 s at load 14.6): the known load flake, but M1 T1 touched `cache/refresh.rs` and cache
-   migration 0016, so confirm it on a quieter run or against `main` alone before calling it the flake.
-4. Phase note on MOD-44's HANDOFF entry (M1+M2 landed), validator, done-report ending
-   `branch hr/MOD-44 ready — on host: scripts/hr collect MOD-44`. M3 stays for its own session (plan and briefs
-   committed: `.claude/plans/mod-44-m3-a-person-can-start-one.plan.md`, Q-1 answered, fact-checked against M2).
+All three areas completed R1 implementation and verification on `hr/MOD-44` (`ec317486`..`a460d8f3`), followed by
+host `docker_live` (**21/21 passed**) and full `scripts/gate.sh` (**PASSED**, 10,812/10,812, Postgres & Qdrant live,
+0 flakes).
 
-Owed on the host whatever happens: `cargo nextest run --workspace --all-features --run-ignored only -E
-'test(/^docker_live::/)'` (no docker in the sandbox); the merged-tree Postgres gate.
+- **Highs (all fixed):** `A-H1` (`8da9811b`, `d5c734cc`), `O-H1` (`6080afd7`), `O-H2` (`b24f4ce8`: refused
+  promote-to-chat on driven runs + recorded in M2 plan), `C-H1` (`934ffe72`, `81af5fd9`, `7a3b19da`: `htui.server`
+  label via `pg_control_system()` + `current_database()`, no new migration).
+- **Mediums:** `A-M1`/`M3`/`M4` (`8da9811b`), `A-M2` (`ec317486`); `A-M5` **rejected** (`d5c734cc` live pin showed
+  `docker exec` exits immediately without waiting for background stdout writers); `O-M1`/`O-M2` (`e77411ae`), `O-M3`
+  (`046104ab`), `O-M4` (`ea87cc2a` + repair `7abe8f77`: RAII `TreeSnapshot` reader pins); `C-M1` (`eadffd4e`), `C-M2`
+  (`7d22559a`), `C-M3` (`cd079461`).
+- **T11 `docker_live` gap & host live-run fixes:** `d5c734cc` (missing T11 agent cases), `1e3b9456` (switch `keyring`
+  to pure-Rust `async-secret-service` + `async-io` so `htui` helper drops `libdbus-1.so.3` in containers), `a460d8f3`
+  (bump `docker_live` `DEFAULT_IMAGE` to `buildpack-deps:resolute-scm` for host glibc 2.43).
+- **Lows applied:** lane M1 T6 (`6080afd7`), lane M1 `KILL_SCRIPT` race + `A-L1`/`L2`/`L4` (`8da9811b`),
+  `A-L5`/`L6` (`032aed7d`), `O-L1` (`f6bf2ae9`), `O-L2` (`e77411ae`), `O-L4` (`a94d29c2`), `C-L1` (`9b59c17b`),
+  `C-L3` (`daa586cd`), `C-L4`/`L5` (`133dfa43`).
+- **Lows deferred for maintainer:** `A-L3`, `A-L7`, Area A verifier's 2 lows (`.killed` marker debris in container
+  `/tmp`; `htui-exec: started` line kept in placed session `stderr_tail`), `O-L3`, `O-L5`, `O-L6`, `O-L7` (project MCP
+  specs in containers), `C-L2`, lane M2 T1 (`tests/it/placement.rs`), lane M2 T8 (`repo_box_path` fallback /
+  `fake.rs`).
+- **Cache flake:** `cache::the_spawned_refresher_passes_and_follows_the_scope` passed cleanly on the quiet-box gate at
+  `a460d8f3` (0 retries).
+- **M3:** stays for its own session (`.claude/plans/mod-44-m3-a-person-can-start-one.plan.md`, fact-checked against M2).
 
 ## High
 
