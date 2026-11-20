@@ -21,7 +21,9 @@ use std::time::Duration;
 use chrono::Utc;
 use htui_agent::docker::cli::DockerCli;
 use htui_agent::docker::testkit::FakeDocker;
-use htui_agent::docker::{LABEL_BOX, LABEL_ROLE, LABEL_RUN, ROLE_RUN, no_docker_cli, run_name};
+use htui_agent::docker::{
+    LABEL_BOX, LABEL_ROLE, LABEL_RUN, LABEL_SERVER, ROLE_RUN, no_docker_cli, run_name,
+};
 use htui_agent::probe::ProbeEnv;
 use htui_agent::registry::DriverFactory;
 use htui_core::fixtures::ids;
@@ -153,11 +155,13 @@ fn state(path: &Path, text: &str) {
     std::fs::write(path, text).expect("the fake docker's state");
 }
 
-/// `run`'s container and run volume on the fake, labelled for this box, as `open` leaves them.
-fn held_on(fake: &FakeDocker, run: RunId) {
+/// `run`'s container and run volume on the fake, labelled for this box and `server_id` (or
+/// unlabelled when `None`), as `open` leaves them.
+fn held_on(fake: &FakeDocker, server_id: Option<&str>, run: RunId) {
     let name = run_name(run);
+    let server = server_id.map_or_else(String::new, |id| format!("label {LABEL_SERVER}={id}\n"));
     let labels = format!(
-        "label {LABEL_BOX}={}\nlabel {LABEL_ROLE}={ROLE_RUN}\nlabel {LABEL_RUN}={run}\n",
+        "label {LABEL_BOX}={}\n{server}label {LABEL_ROLE}={ROLE_RUN}\nlabel {LABEL_RUN}={run}\n",
         ids::BOX
     );
     state(
@@ -185,11 +189,12 @@ fn production(role: Role, scratch: &Path) -> RunRuntime<Backend, TestSink> {
         .with_scratch_root(scratch.join("trees"))
 }
 
-/// Whether `calls` lists this box's run containers (`held`'s first verb).
-fn lists_run_containers(calls: &[Vec<String>]) -> bool {
+/// Whether `calls` lists this box's and `server_id`'s run containers (`held`'s first verb).
+fn lists_run_containers(calls: &[Vec<String>], server_id: &str) -> bool {
     calls.iter().any(|call| {
         call.starts_with(&["ps".to_owned(), "-a".to_owned()])
             && call.contains(&format!("label={LABEL_BOX}={}", ids::BOX))
+            && call.contains(&format!("label={LABEL_SERVER}={server_id}"))
     })
 }
 
@@ -208,8 +213,8 @@ async fn production_parts_build_docker_targets_and_the_sweep_releases_a_terminal
     executor(&store, Executor::Worker).await;
     checkout(&store, scratch.path(), "alpha").await;
     let fake = FakeDocker::new(scratch.path().join("docker"));
-    held_on(&fake, ids::RUN_3);
-    held_on(&fake, ids::RUN_8);
+    held_on(&fake, Some(store.server_id()), ids::RUN_3);
+    held_on(&fake, Some(store.server_id()), ids::RUN_8);
     let mut runtime =
         production(Role::Worker, scratch.path()).with_docker_cli(DockerCli::at(fake.program()));
     assert!(fake.calls().is_empty(), "nothing is built before a command");
@@ -217,7 +222,11 @@ async fn production_parts_build_docker_targets_and_the_sweep_releases_a_terminal
     sweep(&mut runtime, &store).await;
 
     assert_eq!(runtime.isolator_builds(), 1);
-    assert!(lists_run_containers(&fake.calls()), "{:?}", fake.calls());
+    assert!(
+        lists_run_containers(&fake.calls(), store.server_id()),
+        "{:?}",
+        fake.calls()
+    );
     assert_eq!(
         fake.status(&run_name(ids::RUN_3)),
         None,
@@ -230,6 +239,76 @@ async fn production_parts_build_docker_targets_and_the_sweep_releases_a_terminal
         "the stopped run's place stays"
     );
     assert!(fake.volumes().contains(&run_name(ids::RUN_8)));
+}
+
+/// MOD-44 R1 C-H1: two stores sharing one box id never delete each other's containers or run
+/// volumes during a production run-host sweep, and an unlabelled run is also left alone, while
+/// each server still releases its own terminal or missing runs.
+#[tokio::test]
+async fn the_sweep_ignores_runs_of_another_server_on_the_same_box() {
+    if let Err(skip) = usable_git() {
+        println!("{skip}");
+        return;
+    }
+    let scratch = Scratch::new();
+    let store_a = quiet_demo().await;
+    executor(&store_a, Executor::Worker).await;
+    checkout(&store_a, scratch.path(), "alpha").await;
+
+    let store_b = quiet_demo().await;
+    executor(&store_b, Executor::Worker).await;
+    checkout(&store_b, scratch.path(), "beta").await;
+    assert_ne!(store_a.server_id(), store_b.server_id());
+
+    let fake = FakeDocker::new(scratch.path().join("docker"));
+    // Server A owns RUN_3 (`done`) and RUN_8 (`stopped`, live).
+    held_on(&fake, Some(store_a.server_id()), ids::RUN_3);
+    held_on(&fake, Some(store_a.server_id()), ids::RUN_8);
+    // Server B owns RUN_1 (`done` in B, missing from A) and an unknown run (missing from both).
+    let unknown_b = RunId::new();
+    held_on(&fake, Some(store_b.server_id()), ids::RUN_1);
+    held_on(&fake, Some(store_b.server_id()), unknown_b);
+    // An unlabelled run on the same box is also left alone.
+    let legacy = RunId::new();
+    held_on(&fake, None, legacy);
+
+    let mut runtime =
+        production(Role::Worker, scratch.path()).with_docker_cli(DockerCli::at(fake.program()));
+    sweep(&mut runtime, &store_a).await;
+
+    assert_eq!(fake.status(&run_name(ids::RUN_3)), None);
+    assert!(!fake.volumes().contains(&run_name(ids::RUN_3)));
+    for kept in [ids::RUN_8, ids::RUN_1, unknown_b, legacy] {
+        assert_eq!(
+            fake.status(&run_name(kept)).as_deref(),
+            Some("running"),
+            "server A sweep must keep {kept}"
+        );
+        assert!(
+            fake.volumes().contains(&run_name(kept)),
+            "server A sweep must keep volume {kept}"
+        );
+    }
+
+    // Switching to server B (even with or without forget_server) releases B's own runs only.
+    runtime.forget_server();
+    sweep(&mut runtime, &store_b).await;
+
+    for gone in [ids::RUN_1, unknown_b] {
+        assert_eq!(fake.status(&run_name(gone)), None);
+        assert!(!fake.volumes().contains(&run_name(gone)));
+    }
+    for kept in [ids::RUN_8, legacy] {
+        assert_eq!(
+            fake.status(&run_name(kept)).as_deref(),
+            Some("running"),
+            "server B sweep must keep {kept}"
+        );
+        assert!(
+            fake.volumes().contains(&run_name(kept)),
+            "server B sweep must keep volume {kept}"
+        );
+    }
 }
 
 /// P32: an injected `with_targets` wins over the production docker targets: the sweep releases
@@ -245,7 +324,7 @@ async fn an_injected_with_targets_wins_over_the_production_docker_targets() {
     executor(&store, Executor::Worker).await;
     checkout(&store, scratch.path(), "alpha").await;
     let fake = FakeDocker::new(scratch.path().join("docker"));
-    held_on(&fake, ids::RUN_3);
+    held_on(&fake, Some(store.server_id()), ids::RUN_3);
     let targets = Arc::new(FakeTargets::new());
     targets.hold(ids::RUN_3);
     targets.hold(ids::RUN_8);

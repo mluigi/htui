@@ -211,6 +211,7 @@ impl Rig {
         DockerHost::new(
             DockerCli::at(&self.program),
             ids::BOX,
+            self.store.server_id(),
             HostUser::current().expect("linux"),
             PathBuf::from(HTUI),
         )

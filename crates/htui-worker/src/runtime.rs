@@ -215,6 +215,8 @@ impl core::fmt::Debug for Parts {
 struct Built {
     /// The [`Shared::server`] generation they belong to.
     server: u64,
+    /// MOD-44 R1 C-H1: the store's `server_id` they were built for.
+    server_id: String,
     repos: Option<BTreeMap<RepoId, RepoCheckout>>,
     isolator: Option<Arc<dyn Isolator>>,
     verifier: Option<Arc<dyn Verifier>>,
@@ -608,9 +610,11 @@ impl<P: ReplySink> Shared<P> {
         let mut built = built.lock().await;
         // Parts built for a server the session has left are another server's repos and box.
         let server = self.server.load(Ordering::SeqCst);
-        if built.server != server {
+        let server_id = htui_core::store::WorkerStore::server_id(writer);
+        if built.server != server || built.server_id != server_id {
             *built = Built {
                 server,
+                server_id: server_id.to_owned(),
                 ..Built::default()
             };
         }
@@ -669,6 +673,7 @@ impl<P: ReplySink> Shared<P> {
                 None => Some(
                     production_targets(ProductionTargets {
                         box_id,
+                        server_id: server_id.to_owned(),
                         checkouts,
                         scratch: targets_scratch,
                         tools: self.tools.clone(),
@@ -717,7 +722,7 @@ impl<P: ReplySink> Shared<P> {
     /// MOD-44 P33: the target operations the run-host sweep lists: the injected ones, else the
     /// production docker targets this server's parts already built. Builds nothing: a process
     /// whose parts are not built yet holds no run's place from them.
-    async fn swept_targets(&self) -> Option<Arc<dyn TargetOps>> {
+    async fn swept_targets(&self, server_id: &str) -> Option<Arc<dyn TargetOps>> {
         if let Some(targets) = &self.targets {
             return Some(Arc::clone(targets));
         }
@@ -725,7 +730,7 @@ impl<P: ReplySink> Shared<P> {
             return None;
         };
         let built = built.lock().await;
-        if built.server != self.server.load(Ordering::SeqCst) {
+        if built.server != self.server.load(Ordering::SeqCst) || built.server_id != server_id {
             return None;
         }
         built.targets.clone()
@@ -2635,8 +2640,11 @@ async fn sweep_once<H: htui_core::store::WorkerHost, P: ReplySink>(ctx: TaskCtx<
 /// the next sweep tries again.
 fn run_host_sweep<H: htui_core::store::WorkerHost, P: ReplySink>(ctx: &TaskCtx<H, P>) {
     let shared = &ctx.shared;
-    if ctx.host.writer().is_none()
-        || shared.walks.closed()
+    let Some(writer) = ctx.host.writer() else {
+        return;
+    };
+    let start_server_id = htui_core::store::WorkerStore::server_id(&writer).to_owned();
+    if shared.walks.closed()
         || shared
             .run_host_sweeping
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
@@ -2665,7 +2673,7 @@ fn run_host_sweep<H: htui_core::store::WorkerHost, P: ReplySink>(ctx: &TaskCtx<H
     let handle = tokio::spawn(async move {
         let _swept = swept;
         let server_gen = ctx.shared.server.load(Ordering::SeqCst);
-        let Some(targets) = ctx.shared.swept_targets().await else {
+        let Some(targets) = ctx.shared.swept_targets(&start_server_id).await else {
             return;
         };
         let held = match Box::pin(targets.held()).await {
@@ -2688,7 +2696,9 @@ fn run_host_sweep<H: htui_core::store::WorkerHost, P: ReplySink>(ctx: &TaskCtx<H
                 return;
             }
         };
-        if ctx.shared.server.load(Ordering::SeqCst) != server_gen {
+        if ctx.shared.server.load(Ordering::SeqCst) != server_gen
+            || htui_core::store::WorkerStore::server_id(&kit.writer) != start_server_id
+        {
             return;
         }
         let driver = |candidate: &SnapshotCandidate, _key: &SessionKey<'_>| kit.driver(candidate);

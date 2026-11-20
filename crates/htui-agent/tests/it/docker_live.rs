@@ -189,7 +189,13 @@ impl Rig {
             bound: None,
             host: None,
         };
-        let host = DockerHost::new(DockerCli::at(&program), BoxId::new(), user, helper);
+        let host = DockerHost::new(
+            DockerCli::at(&program),
+            BoxId::new(),
+            "live-server-a",
+            user,
+            helper,
+        );
         let run = RunId::new();
         Self {
             scratch,
@@ -530,6 +536,98 @@ async fn remove_run_leaves_no_container_or_volume() {
     assert!(!rig.has_volume(), "the run volume is gone");
     assert_eq!(rig.host.held_runs().await.expect("held"), Vec::new());
     rig.host.remove_run(rig.run).await.expect("removed twice");
+}
+
+/// MOD-44 R1 C-H1: two `DockerHost`s sharing one `BoxId` with different `server_id`s ignore each
+/// other's run containers and run volumes in `held_runs`, even when only a container or only a
+/// volume remains.
+#[tokio::test]
+#[ignore = "needs a docker daemon; run on a host with docker"]
+async fn held_runs_ignores_another_servers_container_and_volume() {
+    let _turn = ONE_AT_A_TIME.lock().await;
+    let Some(program) = docker_or_skip("held_runs_ignores_another_servers_container_and_volume")
+    else {
+        return;
+    };
+    let rig = Rig::new(program);
+    let helper = rig.host.helper().to_path_buf();
+    let host_a = &rig.host;
+    let host_b = DockerHost::new(
+        DockerCli::at(&rig.program),
+        host_a.box_id(),
+        "live-server-b",
+        rig.user,
+        helper,
+    );
+    let run_a_vol_only = RunId::new();
+    let run_b = RunId::new();
+    struct Cleanup {
+        program: PathBuf,
+        runs: Vec<RunId>,
+    }
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            for run in &self.runs {
+                let name = run_name(*run);
+                for args in [
+                    &["rm", "-f", name.as_str()][..],
+                    &["volume", "rm", "-f", name.as_str()],
+                ] {
+                    let _ = Command::new(&self.program)
+                        .args(args)
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status();
+                }
+            }
+        }
+    }
+    let _cleanup = Cleanup {
+        program: rig.program.clone(),
+        runs: vec![run_a_vol_only, run_b],
+    };
+
+    rig.up().await;
+    host_a
+        .ensure_run(&rig.binding, run_a_vol_only)
+        .await
+        .expect("host_a volume-only run");
+    // Remove container only so server A holds an orphan run volume as well.
+    docker_ok(&rig.program, &["rm", "-f", &run_name(run_a_vol_only)]);
+    host_b
+        .ensure_run(&rig.binding, run_b)
+        .await
+        .expect("host_b run");
+
+    let mut want_a = vec![rig.run, run_a_vol_only];
+    want_a.sort();
+    assert_eq!(host_a.held_runs().await.expect("held a"), want_a);
+    assert_eq!(host_b.held_runs().await.expect("held b"), vec![run_b]);
+
+    // Check that the server label is present on both container and volume.
+    let ctr_label = docker_ok(
+        &rig.program,
+        &[
+            "container",
+            "inspect",
+            "-f",
+            "{{index .Config.Labels \"htui.server\"}}",
+            &rig.name,
+        ],
+    );
+    assert_eq!(ctr_label.trim(), "live-server-a");
+    let vol_label = docker_ok(
+        &rig.program,
+        &[
+            "volume",
+            "inspect",
+            "-f",
+            "{{index .Labels \"htui.server\"}}",
+            &run_name(run_a_vol_only),
+        ],
+    );
+    assert_eq!(vol_label.trim(), "live-server-a");
 }
 
 // ---------------------------------------------------------------------------------------------

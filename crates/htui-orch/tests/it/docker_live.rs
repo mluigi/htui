@@ -457,6 +457,7 @@ impl Fixture {
         let mut host = DockerHost::new(
             DockerCli::at(&program),
             orch.box_id(),
+            orch.store.server_id(),
             HostUser::current().expect("linux"),
             helper,
         );

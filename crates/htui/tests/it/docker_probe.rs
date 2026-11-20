@@ -106,6 +106,7 @@ async fn a_probe_through_the_real_htui_fills_a_linux_child_box() {
     let host = DockerHost::new(
         DockerCli::at(fake.program()),
         ids::BOX,
+        store.server_id(),
         HostUser::current().expect("linux"),
         PathBuf::from(HTUI),
     );

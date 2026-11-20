@@ -26,6 +26,8 @@ use uuid::Uuid;
 
 const IMAGE: &str = "example/dev:1";
 const DIGEST: &str = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+const SERVER_A: &str = "0123456789abcdef";
+const SERVER_B: &str = "fedcba9876543210";
 const USER: HostUser = HostUser {
     uid: 1000,
     gid: 1001,
@@ -100,13 +102,18 @@ impl Rig {
         }
     }
 
-    fn host_on(&self, box_id: BoxId) -> DockerHost {
+    fn host_on_server(&self, box_id: BoxId, server_id: &str) -> DockerHost {
         DockerHost::new(
             DockerCli::at(self.fake.program()),
             box_id,
+            server_id,
             USER,
             self.helper.clone(),
         )
+    }
+
+    fn host_on(&self, box_id: BoxId) -> DockerHost {
+        self.host_on_server(box_id, SERVER_A)
     }
 
     fn host(&self) -> DockerHost {
@@ -128,6 +135,7 @@ impl Rig {
 fn run_labels(box_id: BoxId, run: RunId) -> Vec<(String, String)> {
     vec![
         ("htui.box".to_owned(), box_id.to_string()),
+        ("htui.server".to_owned(), SERVER_A.to_owned()),
         ("htui.role".to_owned(), "run".to_owned()),
         ("htui.run".to_owned(), run.to_string()),
         ("htui.target".to_owned(), target_id().to_string()),
@@ -191,6 +199,8 @@ async fn a_fresh_run_issues_the_pinned_sequence() {
             "create",
             "--label",
             &format!("htui.box={b}"),
+            "--label",
+            &format!("htui.server={SERVER_A}"),
             "--label",
             "htui.role=run",
             "--label",
@@ -507,6 +517,8 @@ async fn held_runs_reads_containers_and_volumes_of_this_box_only() {
         "--filter",
         &format!("label=htui.box={}", box_a()),
         "--filter",
+        &format!("label=htui.server={SERVER_A}"),
+        "--filter",
         "label=htui.role=run",
         "--format",
         "{{.Label \"htui.run\"}}",
@@ -520,6 +532,66 @@ async fn held_runs_reads_containers_and_volumes_of_this_box_only() {
     assert_eq!(
         rig.host_on(box_b()).held_runs().await.expect("b"),
         vec![run_id(3)]
+    );
+}
+
+#[tokio::test]
+async fn held_runs_ignores_other_servers_and_unlabelled_containers_or_volumes() {
+    let rig = Rig::new();
+    let host_a = rig.host_on_server(box_a(), SERVER_A);
+    let host_b = rig.host_on_server(box_a(), SERVER_B);
+
+    // Server A owns runs 1 (container + volume), 2 (volume only), 3 (container only).
+    for n in [1, 2, 3] {
+        host_a.ensure_run(&probed(), run_id(n)).await.expect("a");
+    }
+    rig.docker(&["rm", "-f", &run_name(run_id(2))]);
+    rig.docker(&["volume", "rm", &run_name(run_id(3))]);
+
+    // Server B shares the exact same box_id, with container+volume (4), volume-only (5),
+    // and container-only (6).
+    for n in [4, 5, 6] {
+        host_b.ensure_run(&probed(), run_id(n)).await.expect("b");
+    }
+    rig.docker(&["rm", "-f", &run_name(run_id(5))]);
+    rig.docker(&["volume", "rm", &run_name(run_id(6))]);
+
+    // A legacy/unlabelled run container and volume carrying box + role + run, without htui.server.
+    let legacy = run_id(7);
+    let legacy_name = run_name(legacy);
+    rig.docker(&[
+        "volume",
+        "create",
+        "--label",
+        &format!("htui.box={}", box_a()),
+        "--label",
+        "htui.role=run",
+        "--label",
+        &format!("htui.run={legacy}"),
+        &legacy_name,
+    ]);
+    rig.docker(&[
+        "run",
+        "-d",
+        "--name",
+        &legacy_name,
+        "--label",
+        &format!("htui.box={}", box_a()),
+        "--label",
+        "htui.role=run",
+        "--label",
+        &format!("htui.run={legacy}"),
+        DIGEST,
+        "2147483647",
+    ]);
+
+    assert_eq!(
+        host_a.held_runs().await.expect("held a"),
+        vec![run_id(1), run_id(2), run_id(3)]
+    );
+    assert_eq!(
+        host_b.held_runs().await.expect("held b"),
+        vec![run_id(4), run_id(5), run_id(6)]
     );
 }
 

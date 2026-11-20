@@ -22,9 +22,9 @@ use super::channel::DockerChannel;
 use super::cli::{DockerCli, classify};
 use super::launch::DockerLauncher;
 use super::{
-    HELPER_PATH, HOME_DIR, LABEL_BOX, LABEL_RELAY, LABEL_ROLE, LABEL_RUN, LABEL_TARGET, ROLE_HOME,
-    ROLE_RUN, RUN_ROOT, docker_failed, escape_controls, home_volume, image_gone, never_probed,
-    no_image, run_name,
+    HELPER_PATH, HOME_DIR, LABEL_BOX, LABEL_RELAY, LABEL_ROLE, LABEL_RUN, LABEL_SERVER,
+    LABEL_TARGET, ROLE_HOME, ROLE_RUN, RUN_ROOT, docker_failed, escape_controls, home_volume,
+    image_gone, never_probed, no_image, run_name,
 };
 use crate::placement::{MountedDir, RelayView, TargetSession};
 use crate::target_channel::{ExecOutput, ExecSpec, StdinFrom, StdoutTo};
@@ -174,19 +174,27 @@ pub(crate) enum Started {
 pub struct DockerHost {
     cli: DockerCli,
     box_id: BoxId,
+    server_id: String,
     user: HostUser,
     helper: PathBuf,
     sessions: Option<SessionMounts>,
 }
 
 impl DockerHost {
-    /// The host driving `cli` for box `box_id`, running containers as `user` with `helper` (this
-    /// box's `htui`) bound read-only at [`HELPER_PATH`].
+    /// The host driving `cli` for box `box_id` and server `server_id`, running containers as
+    /// `user` with `helper` (this box's `htui`) bound read-only at [`HELPER_PATH`].
     #[must_use]
-    pub fn new(cli: DockerCli, box_id: BoxId, user: HostUser, helper: PathBuf) -> Self {
+    pub fn new(
+        cli: DockerCli,
+        box_id: BoxId,
+        server_id: impl Into<String>,
+        user: HostUser,
+        helper: PathBuf,
+    ) -> Self {
         Self {
             cli,
             box_id,
+            server_id: server_id.into(),
             user,
             helper,
             sessions: None,
@@ -269,6 +277,12 @@ impl DockerHost {
     #[must_use]
     pub fn box_id(&self) -> BoxId {
         self.box_id
+    }
+
+    /// The server whose run containers and volumes this host makes and finds ([`LABEL_SERVER`]).
+    #[must_use]
+    pub fn server_id(&self) -> &str {
+        &self.server_id
     }
 
     /// This box's `htui`, bound read-only at [`HELPER_PATH`] in every container.
@@ -512,9 +526,9 @@ impl DockerHost {
         Err(failure("container inspect", &out, &spec.name))
     }
 
-    /// The runs this box holds a run container or run volume for, sorted: the union of the
-    /// [`LABEL_RUN`] labels on `ps -a` and `volume ls` filtered on this box and the run role. A
-    /// label that is no run id is skipped with a warning.
+    /// The runs this box and server hold a run container or run volume for, sorted: the union of
+    /// the [`LABEL_RUN`] labels on `ps -a` and `volume ls` filtered on this box, this server and
+    /// the run role. A label that is no run id is skipped with a warning.
     ///
     /// # Errors
     /// Docker's failure, as a sentence.
@@ -522,6 +536,8 @@ impl DockerHost {
         let filters = [
             "--filter".to_owned(),
             format!("label={LABEL_BOX}={}", self.box_id),
+            "--filter".to_owned(),
+            format!("label={LABEL_SERVER}={}", self.server_id),
             "--filter".to_owned(),
             format!("label={LABEL_ROLE}={ROLE_RUN}"),
             "--format".to_owned(),
@@ -592,6 +608,7 @@ impl DockerHost {
     fn run_labels(&self, target: TargetId, run: RunId) -> Vec<(String, String)> {
         vec![
             (LABEL_BOX.to_owned(), self.box_id.to_string()),
+            (LABEL_SERVER.to_owned(), self.server_id.clone()),
             (LABEL_ROLE.to_owned(), ROLE_RUN.to_owned()),
             (LABEL_RUN.to_owned(), run.to_string()),
             (LABEL_TARGET.to_owned(), target.to_string()),

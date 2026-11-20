@@ -17,7 +17,7 @@
 //!
 //! Every name htui gives a container or a volume is derived ([`run_name`], [`home_volume`],
 //! [`probe_name`]), and every one carries the labels below, so nothing is stored to find them
-//! again and a sweep never touches what another box, or a person, made.
+//! again and a sweep never touches what another box, another server, or a person, made.
 
 use htui_core::model::{RunId, TargetId};
 
@@ -54,6 +54,9 @@ pub const HELPER_PATH: &str = "/opt/htui/bin/htui";
 
 /// The label naming the box that made a container or volume (its `BoxId`).
 pub const LABEL_BOX: &str = "htui.box";
+/// The label naming the server (store instance or Postgres database) that made a run container
+/// or volume (MOD-44 R1 C-H1): a sweep only releases runs carrying its own store's server id.
+pub const LABEL_SERVER: &str = "htui.server";
 /// The label saying what a container or volume is for: [`ROLE_RUN`], [`ROLE_PROBE`] or
 /// [`ROLE_HOME`].
 pub const LABEL_ROLE: &str = "htui.role";

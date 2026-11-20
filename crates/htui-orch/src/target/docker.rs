@@ -107,6 +107,9 @@ pub enum DockerProgram {
 pub struct ProductionTargets {
     /// This box: the box label on every container and volume it makes.
     pub box_id: BoxId,
+    /// This server (database or in-memory store): the server label on every run container and
+    /// volume it makes and sweeps ([`LABEL_SERVER`](htui_agent::docker::LABEL_SERVER)).
+    pub server_id: String,
     /// This box's checkout per repo: the seed's source and the collect's destination.
     pub checkouts: BTreeMap<RepoId, PathBuf>,
     /// An absolute directory on this box for bundles, quarantines, snapshots and (under
@@ -150,10 +153,12 @@ async fn production_parts(parts: ProductionTargets) -> Result<ChannelTargets, St
         .await
         .map_err(|err| format!("git could not be looked for: {err}"))?
         .map_err(|err| err.to_string())?;
-    let host = DockerHost::new(cli, parts.box_id, user, helper).with_sessions(SessionMounts {
-        relay: parts.tools.map(relay_source),
-        run_dirs: parts.scratch.join(SESSIONS_DIR),
-    });
+    let host = DockerHost::new(cli, parts.box_id, parts.server_id, user, helper).with_sessions(
+        SessionMounts {
+            relay: parts.tools.map(relay_source),
+            run_dirs: parts.scratch.join(SESSIONS_DIR),
+        },
+    );
     Ok(docker_targets(
         Arc::new(host),
         git,

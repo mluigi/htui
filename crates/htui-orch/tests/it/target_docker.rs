@@ -444,6 +444,8 @@ impl Fixture {
                 })
                 .await
                 .expect("the bound child takes the probe");
+        } else {
+            assert!(orch.store.set_target_probed(target, orch.clock.now()));
         }
 
         let isolator = GixIsolator::new(IsolatorConfig {
@@ -470,6 +472,7 @@ impl Fixture {
         let mut host = DockerHost::new(
             DockerCli::at(fake.program()),
             orch.box_id(),
+            orch.store.server_id(),
             USER,
             root.join("bin").join("htui"),
         );
@@ -738,6 +741,7 @@ impl Fixture {
         }
         line.replace(&run.to_string(), "<run>")
             .replace(&self.orch.box_id().to_string(), "<box>")
+            .replace(self.orch.store.server_id(), "<server>")
             .replace(&self.target.to_string(), "<target>")
             .replace(&self.core.to_string(), "<repo>")
             .replace(DIGEST, "<digest>")
@@ -867,6 +871,10 @@ async fn target_docker_a_run_is_prepared_in_its_container_collected_and_removed(
         fix.fake.labels(&name),
         [
             ("htui.box".to_owned(), fix.orch.box_id().to_string()),
+            (
+                "htui.server".to_owned(),
+                fix.orch.store.server_id().to_owned()
+            ),
             ("htui.role".to_owned(), "run".to_owned()),
             ("htui.run".to_owned(), run.to_string()),
             ("htui.target".to_owned(), fix.target.to_string()),
@@ -1117,6 +1125,77 @@ async fn target_docker_the_sweep_removes_an_ended_runs_container_and_keeps_a_liv
     assert_eq!(fix.fake.status(&live_name).as_deref(), Some("running"));
 }
 
+/// MOD-44 R1 C-H1: a sweep on this server ignores containers and run volumes carrying another
+/// server's `htui.server` label (or none at all) on the same box, while still releasing its own
+/// terminal runs.
+#[tokio::test]
+async fn target_docker_the_sweep_ignores_another_servers_container_and_volume() {
+    let Some(git) = skip_without_git!() else {
+        return;
+    };
+    let fix = Fixture::new(&git, true).await;
+    let ended_a = fix.start().await;
+    fix.orch
+        .store
+        .finish_run(ended_a, RunStatus::Cancelled, None, fix.orch.clock.now())
+        .await
+        .expect("end run behind engine's back");
+    let live_a = fix.start().await;
+
+    // A second server sharing the same box id and docker daemon runs `run_b` and holds an orphan
+    // volume `run_b_vol`. Neither exists in `fix.orch.store`.
+    let other_host = DockerHost::new(
+        DockerCli::at(fix.fake.program()),
+        fix.orch.box_id(),
+        "fedcba9876543210",
+        USER,
+        fix.root.join("bin").join("htui"),
+    );
+    let binding = htui_core::store::WorkerStore::target_binding(&fix.orch.store, fix.target)
+        .await
+        .expect("read")
+        .expect("target binding");
+    let run_b = RunId::new();
+    let run_b_vol = RunId::new();
+    other_host
+        .ensure_run(&binding, run_b)
+        .await
+        .expect("ensure other server's run");
+    other_host
+        .ensure_run(&binding, run_b_vol)
+        .await
+        .expect("ensure other server's vol-only run");
+    // Remove only the container of `run_b_vol` so its labelled run volume remains.
+    let status = std::process::Command::new(fix.fake.program())
+        .args(["rm", "-f", &run_name(run_b_vol)])
+        .status()
+        .expect("rm container");
+    assert!(status.success());
+
+    let swept =
+        with_engine!(&fix, |engine| engine.sweep_run_hosts().await).expect("the sweep answers");
+    assert_eq!(swept, [ended_a]);
+    assert_eq!(fix.fake.status(&run_name(ended_a)), None);
+    assert!(!fix.fake.volumes().contains(&run_name(ended_a)));
+    assert_eq!(
+        fix.fake.status(&run_name(live_a)).as_deref(),
+        Some("running")
+    );
+    assert_eq!(
+        fix.fake.status(&run_name(run_b)).as_deref(),
+        Some("running")
+    );
+    assert!(fix.fake.volumes().contains(&run_name(run_b)));
+    assert!(fix.fake.volumes().contains(&run_name(run_b_vol)));
+
+    let mut want_other = vec![run_b, run_b_vol];
+    want_other.sort();
+    assert_eq!(
+        other_host.held_runs().await.expect("other held"),
+        want_other
+    );
+}
+
 /// MOD-44 M2: a run on a host with [`SessionMounts`] makes its container with the relay socket
 /// and its own directory bound and the relay labelled; its steps' trees are in the clone in the
 /// container, every session is carried into it with htui's server relayed, and the run's end
@@ -1325,6 +1404,7 @@ async fn target_docker_a_box_without_docker_refuses_with_no_docker_cli() {
         .insert("PATH".to_owned(), empty.to_string_lossy().into_owned());
     fix.targets = production_targets(ProductionTargets {
         box_id: fix.orch.box_id(),
+        server_id: fix.orch.store.server_id().to_owned(),
         checkouts: BTreeMap::from([(fix.core, fix.path.clone())]),
         scratch: fix.scratch.clone(),
         tools: None,
@@ -1359,6 +1439,7 @@ async fn target_docker_production_targets_carry_sessions() {
     let tools = Arc::clone(fix.tools.as_ref().expect("sessions"));
     fix.targets = production_targets(ProductionTargets {
         box_id: fix.orch.box_id(),
+        server_id: fix.orch.store.server_id().to_owned(),
         checkouts: BTreeMap::from([(fix.core, fix.path.clone())]),
         scratch: fix.scratch.clone(),
         tools: Some(tools as Arc<dyn ToolHost>),
@@ -1436,14 +1517,16 @@ async fn target_docker_the_argv_of_one_whole_run_is_pinned() {
         // socket and the run's directory bound, and its volume roots handed to the user.
         "container inspect -f {{.State.Status}} htui-run-<run>".to_owned(),
         "image inspect --format {{.Id}} <digest>".to_owned(),
-        "volume create --label htui.box=<box> --label htui.role=run --label htui.run=<run> \
-         --label htui.target=<target> --label htui.relay=<tmp>/mcp/s htui-run-<run>"
+        "volume create --label htui.box=<box> --label htui.server=<server> --label htui.role=run \
+         --label htui.run=<run> --label htui.target=<target> --label htui.relay=<tmp>/mcp/s \
+         htui-run-<run>"
             .to_owned(),
         "volume create --label htui.box=<box> --label htui.role=home --label htui.target=<target> \
          htui-home-<target>"
             .to_owned(),
-        "run -d --name htui-run-<run> --label htui.box=<box> --label htui.role=run \
-         --label htui.run=<run> --label htui.target=<target> --label htui.relay=<tmp>/mcp/s \
+        "run -d --name htui-run-<run> --label htui.box=<box> --label htui.server=<server> \
+         --label htui.role=run --label htui.run=<run> --label htui.target=<target> \
+         --label htui.relay=<tmp>/mcp/s \
          --init --pull never --user 4242:4343 -e HOME=/home/htui --workdir /htui \
          --mount type=volume,src=htui-run-<run>,dst=/htui \
          --mount type=volume,src=htui-home-<target>,dst=/home/htui \

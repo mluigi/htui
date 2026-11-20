@@ -210,6 +210,7 @@ impl Rig {
         DockerHost::new(
             DockerCli::at(self.fake.program()),
             ids::BOX,
+            "probe-server",
             USER,
             self.helper.clone(),
         )
@@ -458,6 +459,7 @@ async fn an_absent_image_is_pulled_and_inspected_again() {
     let host = DockerHost::new(
         DockerCli::at(fake.program()),
         ids::BOX,
+        "probe-server",
         USER,
         rig.helper.clone(),
     );
@@ -489,6 +491,7 @@ async fn an_image_that_cannot_be_pulled_fails_and_still_removes() {
     let host = DockerHost::new(
         DockerCli::at(fake.program()),
         ids::BOX,
+        "probe-server",
         USER,
         rig.helper.clone(),
     );
