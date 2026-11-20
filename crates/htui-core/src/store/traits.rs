@@ -3613,7 +3613,10 @@ pub trait WriteStore: ReadStore {
     async fn create_target(&self, new: crate::model::NewTarget) -> Result<crate::model::Target>;
 
     /// Renames a target or replaces its locator under compare-and-set on `updated_at` (MOD-130
-    /// M1, P6). A retired target can be edited. Decided in this order:
+    /// M1, P6). A retired target can be edited. When `locator` changes from the stored one,
+    /// `probed_at`, `probe_error` and `image_digest` are cleared so the target is probed again
+    /// against the new locator (MOD-44 R1 C-M1); a rename or unchanged locator keeps them. Decided
+    /// in this order:
     ///
     /// 1. an unknown id is `NotFound { entity: "target" }`;
     /// 2. the local target is [`target_built_in`] (D2);

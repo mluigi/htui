@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n            UPDATE target\n               SET name    = COALESCE($2, name),\n                   locator = COALESCE($3, locator)\n             WHERE id = $1\n            RETURNING id          AS \"id: TargetId\",\n                      name,\n                      kind        AS \"kind: TargetKind\",\n                      locator,\n                      box_id      AS \"box_id: BoxId\",\n                      probed_at,\n                      probe_error,\n                      image_digest,\n                      retired_at,\n                      created_at,\n                      updated_at\n            ",
+  "query": "\n            UPDATE target\n               SET name         = COALESCE($2, name),\n                   locator      = COALESCE($3, locator),\n                   probed_at    = CASE WHEN $4 THEN NULL ELSE probed_at END,\n                   probe_error  = CASE WHEN $4 THEN NULL ELSE probe_error END,\n                   image_digest = CASE WHEN $4 THEN NULL ELSE image_digest END\n             WHERE id = $1\n            RETURNING id          AS \"id: TargetId\",\n                      name,\n                      kind        AS \"kind: TargetKind\",\n                      locator,\n                      box_id      AS \"box_id: BoxId\",\n                      probed_at,\n                      probe_error,\n                      image_digest,\n                      retired_at,\n                      created_at,\n                      updated_at\n            ",
   "describe": {
     "columns": [
       {
@@ -129,7 +129,8 @@
       "Left": [
         "Uuid",
         "Text",
-        "Jsonb"
+        "Jsonb",
+        "Bool"
       ]
     },
     "nullable": [
@@ -146,5 +147,5 @@
       false
     ]
   },
-  "hash": "c5038f5b41036f1034a410c5c5bb1f299a1d66b9449cb405301c45114f1d22b8"
+  "hash": "88733b63278afec7c92b8633df907d4ba80b5701d82dcb3ae5a503149ceefff4"
 }

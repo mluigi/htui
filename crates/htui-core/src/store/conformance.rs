@@ -691,6 +691,8 @@ pub const CASES: &[&str] = &[
     "record_target_probe_fills_the_child_box_and_the_target",
     "record_target_probe_failed_keeps_the_digest",
     "record_target_probe_refusals_write_nothing",
+    // MOD-44 R1 C-M1: changing a target's locator clears its recorded probe and image digest.
+    "edit_target_locator_change_clears_probe",
 ];
 
 /// Runs one case by name against an already-loaded store.
@@ -2235,6 +2237,9 @@ async fn run_case_inline<S: WriteStore>(name: &str, store: &S) {
         }
         "record_target_probe_refusals_write_nothing" => {
             boxed(record_target_probe_refusals_write_nothing, store).await;
+        }
+        "edit_target_locator_change_clears_probe" => {
+            boxed(edit_target_locator_change_clears_probe, store).await;
         }
         other => panic!("unknown conformance case `{other}`; CASES and run_case disagree"),
     }
@@ -51041,6 +51046,184 @@ async fn edit_target_is_cas_on_updated_at<S: WriteStore>(store: &S) {
         store.target(other.id).await.expect(CASE),
         other,
         "{CASE}: the other target is untouched"
+    );
+}
+
+/// MOD-44 R1 C-M1: editing a target's locator to a new value clears `probed_at`, `probe_error`
+/// and `image_digest` (so the target returns to `Unprepared` until probed again); renaming or
+/// passing the unchanged locator keeps them.
+async fn edit_target_locator_change_clears_probe<S: WriteStore>(store: &S) {
+    const CASE: &str = "edit_target_locator_change_clears_probe";
+    let mut host_probe = box_probe(ids::BOX, probe_clock(0), Vec::new(), "host");
+    host_probe.probed_tags = vec!["docker".to_owned()];
+    store.record_box_probe(&host_probe).await.expect(CASE);
+    let (target, child) = bound_docker_target(store, CASE, "locator docker").await;
+    let initial = applied(
+        CASE,
+        store
+            .edit_target(
+                target.id,
+                target.updated_at,
+                TargetEdit {
+                    name: None,
+                    locator: Some(json!({"image": "alpine:3.19"})),
+                },
+            )
+            .await
+            .expect(CASE),
+    );
+    let probed_row = store
+        .record_target_probe(&probed(
+            initial.id,
+            child,
+            probe_clock(10),
+            vec![probed_tool("a", "1.0")],
+            "old-img",
+        ))
+        .await
+        .expect(CASE);
+    assert!(probed_row.image_digest.is_some());
+
+    // Name-only edit keeps the probe and digest.
+    let renamed = applied(
+        CASE,
+        store
+            .edit_target(
+                initial.id,
+                probed_row.updated_at,
+                TargetEdit {
+                    name: Some("locator docker renamed".to_owned()),
+                    locator: None,
+                },
+            )
+            .await
+            .expect(CASE),
+    );
+    assert_eq!(
+        (
+            renamed.probed_at,
+            renamed.probe_error.as_deref(),
+            renamed.image_digest.as_deref(),
+        ),
+        (
+            probed_row.probed_at,
+            None,
+            probed_row.image_digest.as_deref(),
+        ),
+        "{CASE}: a name-only edit keeps the probe"
+    );
+
+    // Passing the same locator keeps the probe and digest.
+    let same_locator = applied(
+        CASE,
+        store
+            .edit_target(
+                initial.id,
+                renamed.updated_at,
+                TargetEdit {
+                    name: Some("locator docker same".to_owned()),
+                    locator: Some(json!({"image": "alpine:3.19"})),
+                },
+            )
+            .await
+            .expect(CASE),
+    );
+    assert_eq!(
+        (
+            same_locator.probed_at,
+            same_locator.probe_error.as_deref(),
+            same_locator.image_digest.as_deref(),
+        ),
+        (
+            probed_row.probed_at,
+            None,
+            probed_row.image_digest.as_deref(),
+        ),
+        "{CASE}: passing an unchanged locator keeps the probe"
+    );
+
+    // Changing the locator clears probed_at, probe_error and image_digest.
+    let changed = applied(
+        CASE,
+        store
+            .edit_target(
+                initial.id,
+                same_locator.updated_at,
+                TargetEdit {
+                    name: None,
+                    locator: Some(json!({"image": "alpine:3.20"})),
+                },
+            )
+            .await
+            .expect(CASE),
+    );
+    assert_eq!(
+        (
+            changed.probed_at,
+            changed.probe_error.as_deref(),
+            changed.image_digest.as_deref(),
+        ),
+        (None, None, None),
+        "{CASE}: changing the locator clears probed_at, probe_error and image_digest"
+    );
+    assert_eq!(
+        store.target(initial.id).await.expect(CASE),
+        changed,
+        "{CASE}: target() reads the cleared probe columns"
+    );
+    let child_row = box_record(store, CASE, child).await.row;
+    let host_row = box_record(store, CASE, ids::BOX).await.row;
+    assert_eq!(
+        changed.status_with(TargetKind::ALL, Some(&child_row), Some(&host_row)),
+        TargetStatus::Unprepared,
+        "{CASE}: the target is Unprepared until re-probed"
+    );
+
+    // A target carrying a failed probe (with a stale digest kept from before) also clears all
+    // three when its locator changes.
+    let re_probed = store
+        .record_target_probe(&probed(
+            initial.id,
+            child,
+            probe_clock(20),
+            vec![probed_tool("a", "1.1")],
+            "re-probed",
+        ))
+        .await
+        .expect(CASE);
+    let failed_row = store
+        .record_target_probe(&failed(initial.id, probe_clock(30), "daemon down"))
+        .await
+        .expect(CASE);
+    assert_eq!(
+        (
+            failed_row.probe_error.as_deref(),
+            failed_row.image_digest.as_deref(),
+        ),
+        (Some("daemon down"), re_probed.image_digest.as_deref())
+    );
+    let cleared = applied(
+        CASE,
+        store
+            .edit_target(
+                initial.id,
+                failed_row.updated_at,
+                TargetEdit {
+                    name: None,
+                    locator: Some(json!({"image": "alpine:3.21"})),
+                },
+            )
+            .await
+            .expect(CASE),
+    );
+    assert_eq!(
+        (
+            cleared.probed_at,
+            cleared.probe_error.as_deref(),
+            cleared.image_digest.as_deref(),
+        ),
+        (None, None, None),
+        "{CASE}: changing the locator after a failed probe clears error, probed_at and kept digest"
     );
 }
 

@@ -4872,12 +4872,19 @@ impl WriteStore for PgStore {
         {
             return Err(StoreError::Constraint(target_name_taken(name)));
         }
+        let clear_probe = edit
+            .locator
+            .as_ref()
+            .is_some_and(|locator| *locator != current.locator);
         let updated = sqlx::query_as!(
             Target,
             r#"
             UPDATE target
-               SET name    = COALESCE($2, name),
-                   locator = COALESCE($3, locator)
+               SET name         = COALESCE($2, name),
+                   locator      = COALESCE($3, locator),
+                   probed_at    = CASE WHEN $4 THEN NULL ELSE probed_at END,
+                   probe_error  = CASE WHEN $4 THEN NULL ELSE probe_error END,
+                   image_digest = CASE WHEN $4 THEN NULL ELSE image_digest END
              WHERE id = $1
             RETURNING id          AS "id: TargetId",
                       name,
@@ -4894,6 +4901,7 @@ impl WriteStore for PgStore {
             id.as_uuid(),
             edit.name.as_deref(),
             edit.locator.as_ref(),
+            clear_probe,
         )
         .fetch_one(&mut *tx)
         .await
