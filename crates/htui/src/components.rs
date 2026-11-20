@@ -91,6 +91,45 @@ pub enum FilesOutcome {
     NewerHtui(String),
     /// Nothing more could be written: the sentence says why.
     Failed(String),
+    /// A disk failure happened mid-way after earlier files had already been written or removed.
+    Stopped {
+        /// The files already written before the failure, in write order.
+        written: Vec<PathBuf>,
+        /// The generated files already removed before the failure.
+        removed: Vec<PathBuf>,
+        /// `docker-compose.yml` or `*.env` files htui did not write (no mark), left as they are
+        /// before the failure, by name.
+        kept_foreign: Vec<PathBuf>,
+        /// Why the rest could not be written or removed.
+        error: String,
+    },
+}
+
+/// The `wrote`, `removed` and `left` clauses shared by [`FilesOutcome::Written`] and
+/// [`FilesOutcome::Stopped`].
+fn written_parts(
+    written: &[PathBuf],
+    removed: &[PathBuf],
+    kept_foreign: &[PathBuf],
+) -> Vec<String> {
+    let mut parts = Vec::new();
+    for (verb, paths) in [("wrote", written), ("removed", removed)] {
+        if !paths.is_empty() {
+            parts.push(format!("{verb} {HTUI_DIR}/{}", file_names(paths)));
+        }
+    }
+    if !kept_foreign.is_empty() {
+        let as_is = if kept_foreign.len() == 1 {
+            "it is"
+        } else {
+            "they are"
+        };
+        parts.push(format!(
+            "left {HTUI_DIR}/{} as {as_is}: not written by htui",
+            file_names(kept_foreign)
+        ));
+    }
+    parts
 }
 
 impl FilesOutcome {
@@ -104,28 +143,22 @@ impl FilesOutcome {
                 removed,
                 kept_foreign,
             } => {
-                let mut parts = Vec::new();
-                for (verb, paths) in [("wrote", written), ("removed", removed)] {
-                    if !paths.is_empty() {
-                        parts.push(format!("{verb} {HTUI_DIR}/{}", file_names(paths)));
-                    }
-                }
-                if !kept_foreign.is_empty() {
-                    let as_is = if kept_foreign.len() == 1 {
-                        "it is"
-                    } else {
-                        "they are"
-                    };
-                    parts.push(format!(
-                        "left {HTUI_DIR}/{} as {as_is}: not written by htui",
-                        file_names(kept_foreign)
-                    ));
-                }
+                let parts = written_parts(written, removed, kept_foreign);
                 if parts.is_empty() {
                     format!("{HTUI_DIR}/ is up to date")
                 } else {
                     parts.join("; ")
                 }
+            }
+            Self::Stopped {
+                written,
+                removed,
+                kept_foreign,
+                error,
+            } => {
+                let mut parts = written_parts(written, removed, kept_foreign);
+                parts.push(format!("stopped at {error}"));
+                parts.join("; ")
             }
             Self::NoFolder(Some(folder)) => {
                 format!("folder {} is not on this box", shown(folder, home))
@@ -145,7 +178,8 @@ impl FilesOutcome {
     pub fn changed(&self) -> bool {
         matches!(
             self,
-            Self::Written { written, removed, .. } if !written.is_empty() || !removed.is_empty()
+            Self::Written { written, removed, .. } | Self::Stopped { written, removed, .. }
+                if !written.is_empty() || !removed.is_empty()
         )
     }
 }
@@ -527,8 +561,27 @@ fn marked(path: &Path) -> io::Result<bool> {
 /// D11's disk steps, blocking: `wanted` (name, bytes) written into `<folder>/.htui`, generated
 /// files no longer wanted removed.
 fn on_disk(folder: &Path, wanted: &[(String, String)], home: Option<&Path>) -> FilesOutcome {
+    let stop = |what: &str,
+                path: &Path,
+                err: &io::Error,
+                written: Vec<PathBuf>,
+                removed: Vec<PathBuf>,
+                mut kept_foreign: Vec<PathBuf>| {
+        let error = format!("{what} {}: {err}", shown(path, home));
+        if written.is_empty() && removed.is_empty() {
+            FilesOutcome::Failed(error)
+        } else {
+            kept_foreign.sort();
+            FilesOutcome::Stopped {
+                written,
+                removed,
+                kept_foreign,
+                error,
+            }
+        }
+    };
     let failed = |what: &str, path: &Path, err: &io::Error| {
-        FilesOutcome::Failed(format!("{what} {}: {err}", shown(path, home)))
+        stop(what, path, err, Vec::new(), Vec::new(), Vec::new())
     };
     match std::fs::metadata(folder) {
         Ok(meta) if meta.is_dir() => {}
@@ -571,23 +624,39 @@ fn on_disk(folder: &Path, wanted: &[(String, String)], home: Option<&Path>) -> F
             }
             Ok(_) => {}
             Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-            Err(err) => return failed("cannot read", &path, &err),
+            Err(err) => {
+                return stop(
+                    "cannot read",
+                    &path,
+                    &err,
+                    written,
+                    Vec::new(),
+                    kept_foreign,
+                );
+            }
         }
         if let Err(err) = replace(&dir, &path, text) {
-            return failed("cannot write", &path, &err);
+            return stop(
+                "cannot write",
+                &path,
+                &err,
+                written,
+                Vec::new(),
+                kept_foreign,
+            );
         }
         written.push(path);
     }
 
     let entries = match std::fs::read_dir(&dir) {
         Ok(entries) => entries,
-        Err(err) => return failed("cannot list", &dir, &err),
+        Err(err) => return stop("cannot list", &dir, &err, written, Vec::new(), kept_foreign),
     };
     let mut stale = Vec::new();
     for entry in entries {
         let entry = match entry {
             Ok(entry) => entry,
-            Err(err) => return failed("cannot list", &dir, &err),
+            Err(err) => return stop("cannot list", &dir, &err, written, Vec::new(), kept_foreign),
         };
         let name = entry.file_name().to_string_lossy().into_owned();
         if name.starts_with(".tmp")
@@ -609,7 +678,7 @@ fn on_disk(folder: &Path, wanted: &[(String, String)], home: Option<&Path>) -> F
         match std::fs::remove_file(&path) {
             Ok(()) => removed.push(path),
             Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-            Err(err) => return failed("cannot remove", &path, &err),
+            Err(err) => return stop("cannot remove", &path, &err, written, removed, kept_foreign),
         }
     }
     kept_foreign.sort();
@@ -1143,6 +1212,55 @@ mod tests {
         );
         assert_eq!(change.read.set.components.len(), 1, "the write stands");
         assert_eq!(text(&bench.htui()), "mine\n");
+    }
+
+    /// W-L2: a failure after earlier files already changed carries those partial changes and words
+    /// the status line "stopped at …" instead of claiming nothing was written.
+    #[tokio::test]
+    async fn a_midway_disk_failure_carries_what_already_changed() {
+        let bench = Bench::new();
+        std::fs::create_dir_all(bench.file("htui.env")).expect("a directory where htui.env goes");
+
+        let change = bench.add(bench.component("postgres", "db").await).await;
+
+        assert!(bench.file(COMPOSE_FILE).is_file(), "compose was written");
+        let FilesOutcome::Stopped {
+            written,
+            removed,
+            kept_foreign,
+            error,
+        } = &change.read.files
+        else {
+            panic!(
+                "expected a partial stop outcome, got {:?}",
+                change.read.files
+            );
+        };
+        assert_eq!(written, &[bench.file(COMPOSE_FILE)]);
+        assert!(removed.is_empty());
+        assert!(kept_foreign.is_empty());
+        assert!(error.contains("cannot read"), "{error}");
+        assert!(error.contains("htui.env"), "{error}");
+        assert!(change.read.files.changed());
+        let told = change.read.files.told(Some(bench.home.path()));
+        assert!(
+            told.starts_with("wrote .htui/docker-compose.yml; stopped at cannot read "),
+            "{told}"
+        );
+        assert!(told.contains("htui.env"), "{told}");
+
+        let partial_remove = FilesOutcome::Stopped {
+            written: Vec::new(),
+            removed: vec![PathBuf::from("/srv/.htui/old.env")],
+            kept_foreign: vec![PathBuf::from("/srv/.htui/docker-compose.yml")],
+            error: "cannot remove /srv/.htui/stale.env: permission denied".to_owned(),
+        };
+        assert!(partial_remove.changed());
+        assert_eq!(
+            partial_remove.told(None),
+            "removed .htui/old.env; left .htui/docker-compose.yml as it is: not written by htui; \
+             stopped at cannot remove /srv/.htui/stale.env: permission denied"
+        );
     }
 
     #[tokio::test]
