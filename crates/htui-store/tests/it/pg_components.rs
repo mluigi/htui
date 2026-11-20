@@ -14,7 +14,7 @@ use htui_core::model::{
 use htui_core::store::component::conformance::{COMPONENT_CASES, run_component_case};
 use htui_core::store::{
     ComponentKindStore, ComponentStore, MemStore, StoreError, WriteStore,
-    component_kind_from_newer_htui, component_port_taken,
+    component_kind_from_newer_htui, component_port_taken, project_not_in_workspace,
 };
 use htui_store::Writer;
 use htui_store::pg::PgStore;
@@ -192,8 +192,16 @@ async fn a_workspace_delete_racing_an_add_never_deadlocks() {
                 "round {round}: {text}"
             );
             assert!(
-                matches!(err, StoreError::NotFound { .. } | StoreError::Constraint(_)),
-                "round {round}: the add loses to the delete as a refusal, got {err:?}"
+                err == StoreError::NotFound {
+                    entity: "workspace",
+                    id: workspace.to_string(),
+                } || err
+                    == StoreError::Constraint(project_not_in_workspace(
+                        "agy",
+                        &format!("race-{round}"),
+                    )),
+                "round {round}: the add loses to the delete as NotFound(workspace) or \
+                 project_not_in_workspace, got {err:?}"
             );
         }
         assert_eq!(
@@ -397,6 +405,32 @@ async fn set_component_use_advances_updated_at_past_stored_stamp() {
     db.drop_db().await;
 }
 
+/// Waits up to 2 s for another backend on `pool` to block on a row lock while `handle` runs.
+async fn wait_for_lock_waiter<T>(pool: &sqlx::PgPool, handle: &tokio::task::JoinHandle<T>) -> bool {
+    for _ in 0..200 {
+        if handle.is_finished() {
+            return false;
+        }
+        let waiting: bool = sqlx::query_scalar(
+            "SELECT EXISTS( \
+                 SELECT 1 FROM pg_stat_activity \
+                  WHERE datname = current_database() \
+                    AND pid <> pg_backend_pid() \
+                    AND state = 'active' \
+                    AND wait_event_type = 'Lock' \
+             )",
+        )
+        .fetch_one(pool)
+        .await
+        .expect("check pg_stat_activity");
+        if waiting {
+            return true;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    false
+}
+
 /// Plan D2 / S-L1: `add_component` locks the kind row `FOR SHARE`, so a concurrent catalogue
 /// update or kind edit cannot change `spec` or `spec_format` between validation and `INSERT ...
 /// SELECT`.
@@ -422,29 +456,7 @@ async fn adding_locks_the_kind_row_against_a_concurrent_format_bump() {
     let new = new_of(&postgres, ids::WORKSPACE_PLATFORM, None, "db", 5432);
     let mut handle = tokio::spawn(async move { other.add_component(new).await });
 
-    let mut locked = false;
-    for _ in 0..200 {
-        if handle.is_finished() {
-            break;
-        }
-        let waiting: bool = sqlx::query_scalar(
-            "SELECT EXISTS( \
-                 SELECT 1 FROM pg_stat_activity \
-                  WHERE datname = current_database() \
-                    AND pid <> pg_backend_pid() \
-                    AND state = 'active' \
-                    AND wait_event_type = 'Lock' \
-             )",
-        )
-        .fetch_one(&db.pool)
-        .await
-        .expect("check pg_stat_activity");
-        if waiting {
-            locked = true;
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-    }
+    let locked = wait_for_lock_waiter(&db.pool, &handle).await;
     tx.commit().await.expect("commit kind update");
     let outcome = (&mut handle).await.expect("join add_component");
     assert!(
@@ -466,6 +478,89 @@ async fn adding_locks_the_kind_row_against_a_concurrent_format_bump() {
             .components
             .is_empty(),
         "nothing was written"
+    );
+
+    db.drop_db().await;
+}
+
+/// S-L2: a `23503` FK violation on `component_workspace_id_fkey` maps to `NotFound("workspace")`,
+/// matching `MemStore` rather than leaking raw Postgres constraint text.
+#[tokio::test]
+async fn add_racing_a_workspace_delete_at_insert_answers_not_found() {
+    let Some(db) = common::demo_db().await else {
+        return;
+    };
+    let other = PgStore::connect(&db.url, &db.identity)
+        .await
+        .expect("a second pool")
+        .store;
+    let postgres = kind(&db.store, "postgres").await;
+    let mut tx = db.pool.begin().await.expect("begin");
+    sqlx::query("DELETE FROM workspace WHERE id = $1")
+        .bind(ids::WORKSPACE_PLATFORM.as_uuid())
+        .execute(&mut *tx)
+        .await
+        .expect("hold delete lock on workspace");
+
+    let new = new_of(&postgres, ids::WORKSPACE_PLATFORM, None, "db", 5432);
+    let mut handle = tokio::spawn(async move { other.add_component(new).await });
+
+    let locked = wait_for_lock_waiter(&db.pool, &handle).await;
+    tx.commit().await.expect("commit workspace delete");
+    let outcome = (&mut handle).await.expect("join add_component");
+    assert!(locked, "INSERT should wait on the workspace FK lock");
+    assert_eq!(
+        outcome,
+        Err(StoreError::NotFound {
+            entity: "workspace",
+            id: ids::WORKSPACE_PLATFORM.to_string(),
+        })
+    );
+
+    db.drop_db().await;
+}
+
+/// S-L2: a `23503` FK violation on `fk_component_use_component` maps to `NotFound("component")`,
+/// matching `MemStore` rather than leaking raw Postgres constraint text.
+#[tokio::test]
+async fn set_use_racing_a_component_remove_at_insert_answers_not_found() {
+    let Some(db) = common::demo_db().await else {
+        return;
+    };
+    let other = PgStore::connect(&db.url, &db.identity)
+        .await
+        .expect("a second pool")
+        .store;
+    let postgres = kind(&db.store, "postgres").await;
+    let added = db
+        .store
+        .add_component(new_of(&postgres, ids::WORKSPACE_PLATFORM, None, "db", 5432))
+        .await
+        .expect("add_component");
+
+    let mut tx = db.pool.begin().await.expect("begin");
+    sqlx::query("DELETE FROM component WHERE id = $1")
+        .bind(added.id.as_uuid())
+        .execute(&mut *tx)
+        .await
+        .expect("hold delete lock on component");
+
+    let mut handle = tokio::spawn(async move {
+        other
+            .set_component_use(added.id, ids::PROJECT_AGY, ProjectUse::Unused)
+            .await
+    });
+
+    let locked = wait_for_lock_waiter(&db.pool, &handle).await;
+    tx.commit().await.expect("commit component delete");
+    let outcome = (&mut handle).await.expect("join set_component_use");
+    assert!(locked, "INSERT should wait on the component FK lock");
+    assert_eq!(
+        outcome,
+        Err(StoreError::NotFound {
+            entity: "component",
+            id: added.id.to_string(),
+        })
     );
 
     db.drop_db().await;

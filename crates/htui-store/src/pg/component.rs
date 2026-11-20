@@ -37,8 +37,17 @@ const PORTS_LOCK: &str = "component_ports";
 /// `component`'s name constraint in `0054_workspace_components.sql`.
 const NAME_UNIQUE: &str = "uq_component_name";
 
+/// `component`'s workspace foreign key in `0054_workspace_components.sql`.
+const COMPONENT_WORKSPACE: &str = "component_workspace_id_fkey";
+
+/// `component`'s kind foreign key in `0054_workspace_components.sql`.
+const COMPONENT_KIND: &str = "component_kind_id_fkey";
+
 /// `component`'s member foreign key: a project-only row's project is in the workspace.
 const COMPONENT_MEMBER: &str = "fk_component_member";
+
+/// `component_use`'s component foreign key in `0054_workspace_components.sql`.
+const USE_COMPONENT: &str = "fk_component_use_component";
 
 /// `component_use`'s member foreign key.
 const USE_MEMBER: &str = "fk_component_use_member";
@@ -433,6 +442,10 @@ impl PgStore {
         .map_err(|err| {
             if violates(&err, "23505", NAME_UNIQUE) {
                 StoreError::Constraint(component_name_taken(&new.name))
+            } else if violates(&err, "23503", COMPONENT_WORKSPACE) {
+                not_found("workspace", new.workspace_id)
+            } else if violates(&err, "23503", COMPONENT_KIND) {
+                not_found("component_kind", new.kind_id)
             } else if violates(&err, "23503", COMPONENT_MEMBER) {
                 StoreError::Constraint(project_not_in_workspace(
                     project_slug.as_deref().unwrap_or_default(),
@@ -553,7 +566,9 @@ impl PgStore {
         .execute(&mut *conn)
         .await
         .map_err(|err| {
-            if violates(&err, "23503", USE_MEMBER) {
+            if violates(&err, "23503", USE_COMPONENT) {
+                not_found("component", component)
+            } else if violates(&err, "23503", USE_MEMBER) {
                 refused_member()
             } else {
                 map_sqlx(err)
