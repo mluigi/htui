@@ -41,7 +41,8 @@ use crate::isolate::{
 use crate::land::short_hash;
 use crate::target::collect::{CollectOutcome, Consent};
 use crate::target::ops::{
-    CollectRepo, PlaceRepo, PrepareRepo, RunPlace, TargetOps, no_target_ops, run_branch, target_dir,
+    CollectRepo, PlaceRepo, PrepareRepo, RunPlace, TargetOps, TreeSnapshot, no_target_ops,
+    run_branch, target_dir,
 };
 use crate::verify::{VerifierFuture, VerifyReport, VerifyRequest};
 
@@ -1382,7 +1383,8 @@ where
     /// MOD-44 P29b: the excerpt roots of `run`'s step: [`excerpt_roots`] over this box's
     /// checkouts for a run worked here, and for a run placed on a target over its target box's
     /// clones, each root then a snapshot copied to this box. A root that could not be copied is
-    /// `no_path`, with [`excerpt_not_copied`] in `notes`.
+    /// `no_path`, with [`excerpt_not_copied`] in `notes`. Returns the roots alongside their
+    /// [`TreeSnapshot`] holds so callers keep the directories alive until the pass finishes.
     ///
     /// # Errors
     /// The store's own; the place's ([`Self::place_of`]).
@@ -1393,12 +1395,16 @@ where
         trees: &[RunStepTree],
         paths: &[RepoBoxPath],
         notes: &mut Vec<String>,
-    ) -> Result<Vec<RepoRoot>, EngineError> {
+    ) -> Result<(Vec<RepoRoot>, Vec<TreeSnapshot>), EngineError> {
         let place = self.place_of(run).await?;
         let Some(there) = place.there else {
-            return Ok(excerpt_roots(scope, trees, paths, self.parts.box_id));
+            return Ok((
+                excerpt_roots(scope, trees, paths, self.parts.box_id),
+                Vec::new(),
+            ));
         };
         let mut roots = excerpt_roots(scope, trees, paths, run.target_box_id);
+        let mut snapshots = Vec::new();
         let mut target = None;
         for root in &mut roots {
             if root.source == RootSource::NoPath {
@@ -1406,7 +1412,10 @@ where
             }
             let dir = root.root.to_string_lossy().into_owned();
             match Box::pin(there.snapshots.snapshot(&dir)).await {
-                Ok(copy) => root.root = copy,
+                Ok(copy) => {
+                    root.root = copy.path().to_path_buf();
+                    snapshots.push(copy);
+                }
                 Err(why) => {
                     if target.is_none() {
                         target = Some(self.target_name(run).await?);
@@ -1418,7 +1427,7 @@ where
                 }
             }
         }
-        Ok(roots)
+        Ok((roots, snapshots))
     }
 }
 

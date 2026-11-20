@@ -290,7 +290,10 @@ async fn target_snapshot_holds_head_files_with_private_modes_and_nothing_uncommi
         .await
         .expect("a snapshot");
 
-    assert_eq!(path, snapshots_dir(&world.scratch, world.run).join(&head));
+    assert_eq!(
+        path.path(),
+        snapshots_dir(&world.scratch, world.run).join(&head)
+    );
     assert!(path.starts_with(&world.scratch), "the copy is on this box");
     let mut expected = vec!["README.md", "src/", "src/lib.rs"];
     if cfg!(unix) {
@@ -341,7 +344,7 @@ async fn target_snapshot_second_call_at_the_same_commit_makes_no_archive_exec() 
         .snapshot(&world.clone_arg())
         .await
         .expect("second");
-    assert_eq!(first, second);
+    assert_eq!(first.path(), second.path());
     assert_eq!(
         channel.archives(),
         1,
@@ -358,7 +361,7 @@ async fn target_snapshot_second_call_at_the_same_commit_makes_no_archive_exec() 
     );
     let dir = world.clone_arg();
     let (a, b) = tokio::join!(fresh.snapshot(&dir), fresh.snapshot(&dir));
-    assert_eq!(a.expect("a"), b.expect("b"));
+    assert_eq!(a.expect("a").path(), b.expect("b").path());
     assert_eq!(
         channel.archives(),
         2,
@@ -384,7 +387,7 @@ async fn target_snapshot_moved_head_makes_a_new_snapshot() {
         .await
         .expect("second");
 
-    assert_ne!(first, second);
+    assert_ne!(first.path(), second.path());
     assert_eq!(channel.archives(), 2);
     assert_eq!(tree_of(&first), vec!["a.txt"]);
     assert_eq!(tree_of(&second), vec!["a.txt", "b.txt"]);
@@ -417,7 +420,7 @@ async fn target_snapshot_keeps_the_runs_most_recently_used_copies() {
         if at < KEPT_SNAPSHOTS {
             world.git(&world.clone_dir(), &["checkout", "--quiet", &first]);
             let again = snapshots.snapshot(&world.clone_arg()).await.expect("again");
-            assert_eq!(again, kept, "a kept copy is answered");
+            assert_eq!(again.path(), kept.path(), "a kept copy is answered");
             world.git(&world.clone_dir(), &["checkout", "--quiet", "-"]);
         }
     }
@@ -448,8 +451,8 @@ async fn target_snapshot_keeps_the_runs_most_recently_used_copies() {
     assert_eq!(world.run_entries(), expect, "failure drops no kept copy");
     assert!(!snapshots_dir(&world.scratch, world.run).join(&big).exists());
 
-    // Concurrent calls across more distinct commits than KEPT_SNAPSHOTS keep at most
-    // KEPT_SNAPSHOTS copies and return valid paths for every caller when it completes.
+    // Concurrent calls across more distinct commits than KEPT_SNAPSHOTS keep every returned
+    // handle valid while held, then drop older copies beyond KEPT_SNAPSHOTS once readers drop.
     let wt_root = world
         .home
         .join("htui-runs")
@@ -471,10 +474,179 @@ async fn target_snapshot_keeps_the_runs_most_recently_used_copies() {
         );
         dirs.push(wt.to_str().expect("utf-8").to_owned());
     }
+    drop(kept);
     let concurrent = world.snapshots(&channel);
-    let results = futures::future::join_all(dirs.iter().map(|dir| concurrent.snapshot(dir))).await;
-    for res in results {
-        assert!(res.is_ok(), "concurrent snapshot failed: {res:?}");
+    let results: Vec<_> =
+        futures::future::join_all(dirs.iter().map(|dir| concurrent.snapshot(dir)))
+            .await
+            .into_iter()
+            .map(|res| res.expect("concurrent snapshot succeeded"))
+            .collect();
+    assert_eq!(world.run_entries().len(), KEPT_SNAPSHOTS + 1);
+    for path in &results {
+        assert!(
+            path.is_dir(),
+            "returned snapshot path {} must remain valid while held",
+            path.display()
+        );
+        assert!(path.join("f.txt").is_file(), "{}", path.display());
+    }
+    drop(results);
+    assert_eq!(world.run_entries().len(), KEPT_SNAPSHOTS);
+}
+
+/// MOD-44 R1 O-M4: an active [`TreeSnapshot`](htui_orch::target::ops::TreeSnapshot) hold (and
+/// clones of it) keeps its copy on disk past [`KEPT_SNAPSHOTS`] newer snapshots until the last
+/// handle drops, and re-using a pinned copy hits the cache without re-archiving.
+#[tokio::test]
+async fn target_snapshot_active_hold_defers_eviction_until_dropped() {
+    let Some(_cli) = skip_without_git!() else {
+        return;
+    };
+    let world = world();
+    let channel = world.channel();
+    let snapshots = world.snapshots(&channel);
+    let first = world.commit(&[("f.txt", "0\n")], "0");
+    let hold_first = snapshots.snapshot(&world.clone_arg()).await.expect("0");
+    let hold_first_clone = hold_first.clone();
+    let first_path = hold_first.path().to_path_buf();
+
+    let mut newer = Vec::new();
+    for at in 1..=KEPT_SNAPSHOTS {
+        newer.push(world.commit(&[("f.txt", &format!("{at}\n"))], &at.to_string()));
+        let handle = snapshots
+            .snapshot(&world.clone_arg())
+            .await
+            .expect("newer snapshot");
+        assert!(handle.is_dir());
+    }
+
+    // `first` was pushed out of the KEPT_SNAPSHOTS LRU window, yet stays readable while held.
+    assert!(hold_first.is_dir());
+    assert_eq!(
+        std::fs::read_to_string(hold_first.join("f.txt")).expect("read held"),
+        "0\n"
+    );
+    let entries = world.run_entries();
+    assert_eq!(entries.len(), KEPT_SNAPSHOTS + 1);
+    assert!(entries.contains(&first), "{entries:?}");
+
+    // Dropping one clone keeps the directory pinned by the remaining handle.
+    drop(hold_first);
+    assert!(first_path.is_dir());
+    assert_eq!(world.run_entries().len(), KEPT_SNAPSHOTS + 1);
+
+    // Dropping the last handle immediately removes the unkept directory.
+    drop(hold_first_clone);
+    assert!(!first_path.exists());
+    let mut expect_newer = newer.clone();
+    expect_newer.sort();
+    assert_eq!(world.run_entries(), expect_newer);
+
+    // Re-using an evicted-but-pinned commit hits the cache without another `git archive`, promotes
+    // it back to MRU, and drops the next oldest idle commit (`newer[0]`).
+    let archives_before = channel.archives();
+    let pin_one = {
+        world.git(&world.clone_dir(), &["checkout", "--quiet", &newer[0]]);
+        let guard = snapshots.snapshot(&world.clone_arg()).await.expect("n0");
+        world.git(&world.clone_dir(), &["checkout", "--quiet", "-"]);
+        guard
+    };
+    assert_eq!(channel.archives(), archives_before);
+    // Advance KEPT_SNAPSHOTS newer commits so `newer[0]` leaves the MRU window while `pin_one` is alive.
+    let mut tail = Vec::new();
+    for at in (KEPT_SNAPSHOTS + 1)..=(KEPT_SNAPSHOTS * 2) {
+        tail.push(world.commit(&[("f.txt", &format!("{at}\n"))], &at.to_string()));
+        snapshots
+            .snapshot(&world.clone_arg())
+            .await
+            .expect("tail snapshot");
+    }
+    assert!(pin_one.is_dir(), "pinned commit stays on disk");
+    let archives_before_reuse = channel.archives();
+    let reused = {
+        world.git(&world.clone_dir(), &["checkout", "--quiet", &newer[0]]);
+        let guard = snapshots
+            .snapshot(&world.clone_arg())
+            .await
+            .expect("reused n0");
+        world.git(&world.clone_dir(), &["checkout", "--quiet", "-"]);
+        guard
+    };
+    assert_eq!(
+        channel.archives(),
+        archives_before_reuse,
+        "pinned copy is reused with no extra archive"
+    );
+    assert_eq!(reused.path(), pin_one.path());
+    drop(pin_one);
+    assert!(reused.is_dir(), "second handle still keeps it alive");
+    drop(reused);
+    // Now `newer[0]` is back in the KEPT_SNAPSHOTS MRU set alongside the last 3 tail commits.
+    let mut expect_after_reuse = vec![
+        newer[0].clone(),
+        tail[1].clone(),
+        tail[2].clone(),
+        tail[3].clone(),
+    ];
+    expect_after_reuse.sort();
+    assert_eq!(world.run_entries(), expect_after_reuse);
+}
+
+/// MOD-44 R1 O-M4: concurrent readers across more commits than [`KEPT_SNAPSHOTS`] never observe
+/// a deleted directory while holding a [`TreeSnapshot`](htui_orch::target::ops::TreeSnapshot),
+/// and once all tasks finish only [`KEPT_SNAPSHOTS`] directories remain.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn target_snapshot_concurrent_readers_and_eviction_preserve_held_trees() {
+    let Some(_cli) = skip_without_git!() else {
+        return;
+    };
+    let world = world();
+    let channel = world.channel();
+    let snapshots = Arc::new(world.snapshots(&channel));
+    let wt_root = world
+        .home
+        .join("htui-runs")
+        .join(world.run.to_string())
+        .join("concurrent-trees");
+    std::fs::create_dir_all(&wt_root).expect("trees dir");
+
+    let count = KEPT_SNAPSHOTS + 2;
+    let mut dirs = Vec::new();
+    for idx in 0..count {
+        let commit = world.commit(&[("f.txt", &format!("{idx}\n"))], &format!("c{idx}"));
+        let wt = wt_root.join(format!("w{idx}"));
+        world.git(
+            &world.clone_dir(),
+            &[
+                "worktree",
+                "add",
+                "--detach",
+                wt.to_str().expect("utf-8"),
+                &commit,
+            ],
+        );
+        dirs.push((wt.to_str().expect("utf-8").to_owned(), format!("{idx}\n")));
+    }
+
+    let mut tasks = Vec::new();
+    for worker in 0..18usize {
+        let snapshots = Arc::clone(&snapshots);
+        let dirs = dirs.clone();
+        tasks.push(tokio::spawn(async move {
+            for round in 0..3usize {
+                let (dir, expected_body) = &dirs[(worker + round) % dirs.len()];
+                let handle = snapshots.snapshot(dir).await.expect("snapshot succeeds");
+                assert!(handle.is_dir(), "{} vanished", handle.display());
+                tokio::task::yield_now().await;
+                let body = std::fs::read_to_string(handle.join("f.txt")).expect("read while held");
+                assert_eq!(&body, expected_body);
+                drop(handle);
+            }
+        }));
+    }
+    for task in tasks {
+        task.await.expect("worker task joined");
     }
     assert_eq!(world.run_entries().len(), KEPT_SNAPSHOTS);
 }
@@ -677,7 +849,7 @@ async fn target_snapshot_hostile_archive_links_and_devices_are_skipped() {
         .expect("links are skipped, not refused");
 
     assert_eq!(
-        path,
+        path.path(),
         snapshots_dir(&world.scratch, world.run).join(FAKE_HEAD)
     );
     assert_eq!(tree_of(&path), vec!["link/", "link/planted.txt", "ok.txt"]);

@@ -14,14 +14,14 @@
 //!
 //! **The cache.** A copy is unpacked beside its key and renamed into place when whole, so a crash
 //! or a refusal leaves no half copy under the key. Each run keeps its [`KEPT_SNAPSHOTS`] most
-//! recently used copies and drops older ones once a new copy is in place;
-//! [`ChannelTargets`](super::ops::ChannelTargets)' `release` removes the run's directory
-//! ([`snapshots_dir`]).
+//! recently used copies and drops older ones once a new copy is in place and no caller still holds
+//! a [`TreeSnapshot`] on them; [`ChannelTargets`](super::ops::ChannelTargets)' `release` removes
+//! the run's directory ([`snapshots_dir`]).
 //!
 //! **What it misses.** The copy is the committed `HEAD`: an in-place step's uncommitted edits are
 //! not in it.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
@@ -32,7 +32,7 @@ use htui_core::model::RunId;
 
 use super::bundle::is_full_hash;
 use super::isolate::{not_under_root, relative_to};
-use super::ops::{OpsFuture, TreeSnapshots};
+use super::ops::{OpsFuture, TreeSnapshot, TreeSnapshots};
 use super::util::{Quarantine, ScratchDir, escape_controls, git_in, last_stderr_line};
 use crate::isolate::git::{TRANSFER_TIMEOUT, VERB_TIMEOUT};
 
@@ -56,7 +56,8 @@ pub fn snapshot_failed(dir: &str, why: &str) -> String {
     format!("the committed tree of {dir} could not be copied to this box: {why}")
 }
 
-/// Per-run snapshot coordination: per-commit creation locks and LRU order.
+/// Per-run snapshot coordination: per-commit creation locks, LRU order, active holds, and pending
+/// evictions.
 #[derive(Default)]
 struct CacheState {
     /// One lock per commit, so concurrent callers at one commit (a fan-out's candidates) make
@@ -64,15 +65,199 @@ struct CacheState {
     making: BTreeMap<String, Arc<tokio::sync::Mutex<()>>>,
     /// Cached commits in least-recently-used to most-recently-used order.
     recent: VecDeque<String>,
+    /// Active [`SnapshotLease`] holds per commit.
+    active: BTreeMap<String, usize>,
+    /// Commits evicted from [`Self::recent`] that wait for `active == 0` before their directory
+    /// is removed.
+    pending_evict: BTreeSet<String>,
+}
+
+/// Shared state between [`ChannelSnapshots`] and every live [`SnapshotLease`].
+struct SnapshotCache {
+    dir: PathBuf,
+    state: Mutex<CacheState>,
+}
+
+impl SnapshotCache {
+    /// The lock of `commit`'s copy.
+    fn lock_of(&self, commit: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        Arc::clone(state.making.entry(commit.to_owned()).or_default())
+    }
+
+    /// Records a hit or newly placed copy for `commit`, takes an active lease on it, and returns
+    /// any idle commits past [`KEPT_SNAPSHOTS`] ready for eviction.
+    ///
+    /// Drops `lock_guard` before releasing `self.state` so any [`SnapshotLease::drop`] running
+    /// after `self.state` unlocks cannot miss the wake-up window on `try_lock`.
+    fn record_use_and_pin(
+        self: &Arc<Self>,
+        commit: &str,
+        lock_guard: tokio::sync::MutexGuard<'_, ()>,
+    ) -> (TreeSnapshot, Vec<String>) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.pending_evict.remove(commit);
+        if let Some(pos) = state.recent.iter().position(|entry| entry == commit) {
+            state.recent.remove(pos);
+        }
+        state.recent.push_back(commit.to_owned());
+        *state.active.entry(commit.to_owned()).or_insert(0) += 1;
+
+        let mut victims = Vec::new();
+        while state.recent.len() > KEPT_SNAPSHOTS {
+            if let Some(victim) = state.recent.pop_front() {
+                state.pending_evict.insert(victim.clone());
+                if state.active.get(&victim).copied().unwrap_or(0) == 0 {
+                    victims.push(victim);
+                }
+            }
+        }
+        for pending in &state.pending_evict {
+            if state.active.get(pending).copied().unwrap_or(0) == 0
+                && !victims.iter().any(|victim| victim == pending)
+            {
+                victims.push(pending.clone());
+            }
+        }
+        drop(lock_guard);
+        let lease = Arc::new(SnapshotLease {
+            cache: Arc::clone(self),
+            commit: commit.to_owned(),
+        });
+        (
+            TreeSnapshot::with_hold(self.dir.join(commit), lease),
+            victims,
+        )
+    }
+
+    /// If `commit` is idle and pending eviction, claims its removal and returns `(key, trash,
+    /// lock_guard)` so the caller can atomically rename `key` out of the cache keyspace while
+    /// holding `lock_guard`. Otherwise drops `lock_guard` before unlocking `self.state`.
+    fn take_eviction_while_locked<'a>(
+        &self,
+        commit: &str,
+        lock_guard: tokio::sync::MutexGuard<'a, ()>,
+    ) -> Option<(PathBuf, PathBuf, tokio::sync::MutexGuard<'a, ()>)> {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let active = state.active.get(commit).copied().unwrap_or(0);
+        if active == 0 && state.pending_evict.remove(commit) {
+            let key = self.dir.join(commit);
+            let tag = uuid::Uuid::now_v7().simple();
+            let trash = self.dir.join(format!(".{commit}.{tag}.evict"));
+            Some((key, trash, lock_guard))
+        } else {
+            drop(lock_guard);
+            None
+        }
+    }
+
+    /// Synchronously renames and removes `commit` if it is idle and pending eviction.
+    fn evict_sync_with_lock(&self, commit: &str, lock_guard: tokio::sync::MutexGuard<'_, ()>) {
+        let Some((key, trash, lock_guard)) = self.take_eviction_while_locked(commit, lock_guard)
+        else {
+            return;
+        };
+        let renamed = std::fs::rename(&key, &trash);
+        drop(lock_guard);
+        match renamed {
+            Ok(()) => {
+                if let Err(err) = std::fs::remove_dir_all(&trash)
+                    && err.kind() != std::io::ErrorKind::NotFound
+                {
+                    tracing::warn!(
+                        dir = %trash.display(),
+                        %err,
+                        "an older snapshot could not be removed"
+                    );
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                tracing::warn!(
+                    dir = %key.display(),
+                    %err,
+                    "an older snapshot could not be removed"
+                );
+            }
+        }
+    }
+}
+
+/// Active reader hold for one commit's directory in [`SnapshotCache`].
+struct SnapshotLease {
+    cache: Arc<SnapshotCache>,
+    commit: String,
+}
+
+impl fmt::Debug for SnapshotLease {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SnapshotLease")
+            .field("commit", &self.commit)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for SnapshotLease {
+    fn drop(&mut self) {
+        let should_evict = {
+            let mut state = self
+                .cache
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let remaining = match state.active.get_mut(&self.commit) {
+                Some(count) if *count > 1 => {
+                    *count -= 1;
+                    *count
+                }
+                Some(_) => {
+                    state.active.remove(&self.commit);
+                    0
+                }
+                None => 0,
+            };
+            remaining == 0 && state.pending_evict.contains(&self.commit)
+        };
+        if !should_evict {
+            return;
+        }
+        let lock = self.cache.lock_of(&self.commit);
+        let Ok(lock_guard) = lock.try_lock() else {
+            return;
+        };
+        self.cache.evict_sync_with_lock(&self.commit, lock_guard);
+    }
+}
+
+/// Ensures a per-commit async lock released on error or cancellation still checks for any
+/// pending eviction that became idle while the lock was held.
+struct HeldCommit<'a> {
+    cache: &'a SnapshotCache,
+    commit: String,
+    lock: Option<tokio::sync::MutexGuard<'a, ()>>,
+}
+
+impl<'a> HeldCommit<'a> {
+    fn finish(mut self, cache: &Arc<SnapshotCache>) -> (TreeSnapshot, Vec<String>) {
+        let lock_guard = self.lock.take().expect("lock is held until finish");
+        cache.record_use_and_pin(&self.commit, lock_guard)
+    }
+}
+
+impl Drop for HeldCommit<'_> {
+    fn drop(&mut self) {
+        if let Some(lock_guard) = self.lock.take() {
+            self.cache.evict_sync_with_lock(&self.commit, lock_guard);
+        }
+    }
 }
 
 /// [`TreeSnapshots`] over one run's [`TargetChannel`] (P29b).
 pub struct ChannelSnapshots {
     channel: Arc<dyn TargetChannel>,
     root: PathBuf,
-    dir: PathBuf,
     cap: u64,
-    state: Mutex<CacheState>,
+    cache: Arc<SnapshotCache>,
 }
 
 impl fmt::Debug for ChannelSnapshots {
@@ -80,7 +265,7 @@ impl fmt::Debug for ChannelSnapshots {
         f.debug_struct("ChannelSnapshots")
             .field("channel", &self.channel.describe())
             .field("root", &self.root)
-            .field("dir", &self.dir)
+            .field("dir", &self.cache.dir)
             .field("cap", &self.cap)
             .finish_non_exhaustive()
     }
@@ -96,13 +281,17 @@ impl ChannelSnapshots {
         let state = CacheState {
             making: BTreeMap::new(),
             recent: existing_snapshots(&dir),
+            active: BTreeMap::new(),
+            pending_evict: BTreeSet::new(),
         };
         Self {
             channel,
             root,
-            dir,
             cap: SNAPSHOT_CAP,
-            state: Mutex::new(state),
+            cache: Arc::new(SnapshotCache {
+                dir,
+                state: Mutex::new(state),
+            }),
         }
     }
 
@@ -113,53 +302,39 @@ impl ChannelSnapshots {
         self
     }
 
-    /// The lock of `commit`'s copy.
-    fn lock_of(&self, commit: &str) -> Arc<tokio::sync::Mutex<()>> {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        Arc::clone(state.making.entry(commit.to_owned()).or_default())
-    }
-
-    /// Records a hit or newly placed copy for `commit` and returns any older commits evicted past
-    /// [`KEPT_SNAPSHOTS`].
-    fn record_use(&self, commit: &str) -> Vec<String> {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(pos) = state.recent.iter().position(|entry| entry == commit) {
-            state.recent.remove(pos);
-        }
-        state.recent.push_back(commit.to_owned());
-        let mut evicted = Vec::new();
-        while state.recent.len() > KEPT_SNAPSHOTS {
-            if let Some(victim) = state.recent.pop_front() {
-                evicted.push(victim);
-            }
-        }
-        evicted
-    }
-
-    /// Whether `commit` is still in the kept LRU set.
-    fn is_recent(&self, commit: &str) -> bool {
-        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        state.recent.iter().any(|entry| entry == commit)
-    }
-
     /// Best-effort removal of evicted snapshot directories, synchronized per commit so a
-    /// concurrent caller that just re-used `victim` never loses its directory.
+    /// concurrent caller that holds or just re-used `victim` never loses its directory.
     async fn evict(&self, victims: &[String]) {
         for victim in victims {
-            let lock = self.lock_of(victim);
-            let _held = lock.lock().await;
-            if self.is_recent(victim) {
+            let lock = self.cache.lock_of(victim);
+            let lock_guard = lock.lock().await;
+            let Some((key, trash, lock_guard)) =
+                self.cache.take_eviction_while_locked(victim, lock_guard)
+            else {
                 continue;
-            }
-            let path = self.dir.join(victim);
-            if let Err(err) = tokio::fs::remove_dir_all(&path).await
-                && err.kind() != std::io::ErrorKind::NotFound
-            {
-                tracing::warn!(
-                    dir = %path.display(),
-                    %err,
-                    "an older snapshot could not be removed"
-                );
+            };
+            let renamed = tokio::fs::rename(&key, &trash).await;
+            drop(lock_guard);
+            match renamed {
+                Ok(()) => {
+                    if let Err(err) = tokio::fs::remove_dir_all(&trash).await
+                        && err.kind() != std::io::ErrorKind::NotFound
+                    {
+                        tracing::warn!(
+                            dir = %trash.display(),
+                            %err,
+                            "an older snapshot could not be removed"
+                        );
+                    }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => {
+                    tracing::warn!(
+                        dir = %key.display(),
+                        %err,
+                        "an older snapshot could not be removed"
+                    );
+                }
             }
         }
     }
@@ -185,7 +360,7 @@ impl ChannelSnapshots {
             .map_err(|err| snapshot_failed(dir, &escape_controls(&err.to_string())))
     }
 
-    async fn snapshot_of(&self, dir: &str) -> Result<PathBuf, String> {
+    async fn snapshot_of(&self, dir: &str) -> Result<TreeSnapshot, String> {
         let rel = relative_to(&self.root, Path::new(dir))
             .ok_or_else(|| not_under_root(Path::new(dir)))?;
         let out = self
@@ -215,19 +390,24 @@ impl ChannelSnapshots {
             ));
         }
 
-        let lock = self.lock_of(&commit);
-        let held = lock.lock().await;
-        let key = self.dir.join(&commit);
+        let lock = self.cache.lock_of(&commit);
+        let held = HeldCommit {
+            cache: &self.cache,
+            commit: commit.clone(),
+            lock: Some(lock.lock().await),
+        };
+        let key = self.cache.dir.join(&commit);
         let cached = tokio::fs::metadata(&key)
             .await
             .is_ok_and(|meta| meta.is_dir());
         if !cached {
-            make_private_dir(&self.dir, true)
-                .map_err(|err| snapshot_failed(dir, &format!("{}: {err}", self.dir.display())))?;
+            make_private_dir(&self.cache.dir, true).map_err(|err| {
+                snapshot_failed(dir, &format!("{}: {err}", self.cache.dir.display()))
+            })?;
             let tag = uuid::Uuid::now_v7().simple();
             let scratch = Quarantine::with_dir(
-                self.dir.join(format!(".{commit}.{tag}.tar")),
-                self.dir.join(format!(".{commit}.{tag}")),
+                self.cache.dir.join(format!(".{commit}.{tag}.tar")),
+                self.cache.dir.join(format!(".{commit}.{tag}")),
             );
             let out = self
                 .exec(
@@ -263,10 +443,9 @@ impl ChannelSnapshots {
             drop(scratch);
             made.map_err(|why| snapshot_failed(dir, &why))?;
         }
-        let victims = self.record_use(&commit);
-        drop(held);
+        let (snapshot, victims) = held.finish(&self.cache);
         self.evict(&victims).await;
-        Ok(key)
+        Ok(snapshot)
     }
 }
 
@@ -296,7 +475,7 @@ fn existing_snapshots(dir: &Path) -> VecDeque<String> {
 }
 
 impl TreeSnapshots for ChannelSnapshots {
-    fn snapshot<'a>(&'a self, dir: &'a str) -> OpsFuture<'a, Result<PathBuf, String>> {
+    fn snapshot<'a>(&'a self, dir: &'a str) -> OpsFuture<'a, Result<TreeSnapshot, String>> {
         Box::pin(self.snapshot_of(dir))
     }
 }

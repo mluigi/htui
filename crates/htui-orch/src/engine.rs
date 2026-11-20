@@ -10794,8 +10794,9 @@ where
         for (id, _) in &scope {
             paths.extend(self.parts.store.repo_box_paths(*id).await?);
         }
-        // MOD-44 P29b: a run placed on a target reads snapshots of its trees.
-        let roots =
+        // MOD-44 P29b: a run placed on a target reads snapshots of its trees; keep the snapshot
+        // holds alive across `step_pass` so eviction cannot delete a directory while it is read.
+        let (roots, snapshot_holds) =
             Box::pin(self.excerpt_roots_of(run, &scope, &trees, &paths, &mut notes)).await?;
         // D108: a fan-out group assembles before any candidate tree exists.
         if trees.is_empty()
@@ -10821,6 +10822,7 @@ where
             changed_paths: changed,
         };
         let pass = step_pass(spec, input, &self.parts.app, self.parts.scrubber).await;
+        drop(snapshot_holds);
         spec.excerpts = pass.excerpts;
         spec.step_files = pass.files;
         Ok(())
@@ -25211,6 +25213,224 @@ mod tests {
             ),
             "{:?}",
             spec.excerpts.notes
+        );
+    }
+
+    /// MOD-44 R1 O-M4: a placed run whose `repo_scope` holds more distinct-commit repos than
+    /// `KEPT_SNAPSHOTS` keeps every snapshot handle alive from `excerpt_roots_of` through
+    /// `step_pass` so the 1st repo's snapshot is not deleted before excerpts read it, and prunes
+    /// back down to `KEPT_SNAPSHOTS` once `with_excerpts` drops the holds.
+    #[tokio::test]
+    async fn a_placed_run_with_more_repos_than_kept_snapshots_reads_all_excerpts() {
+        use std::sync::Arc;
+
+        use htui_agent::target_channel::{STAND_IN_MARKER, StandInChannel, TargetChannel};
+        use htui_core::model::{EventKind, TargetKind};
+
+        use crate::fake::{FakeIsolator, FakeTargets, FakeVerifier};
+        use crate::isolate::git::SCRUBBED_ENV;
+        use crate::target::ops::RunPlace;
+        use crate::target::snapshot::{ChannelSnapshots, KEPT_SNAPSHOTS, snapshots_dir};
+
+        let Some(_git) = crate::skip_without_git!() else {
+            return;
+        };
+
+        let dir = tempfile::tempdir().expect("a throwaway root");
+        let base = std::fs::canonicalize(dir.path()).expect("canonical tempdir");
+        let home = base.join("target-home");
+        let scratch = base.join("scratch");
+        let oracle_home = base.join("oracle-home");
+        for path in [&home, &scratch, &oracle_home] {
+            std::fs::create_dir_all(path).expect("create test dir");
+        }
+
+        let mut harness = Harness::new().await;
+        harness.free_feat_3().await;
+        let (_, target) = harness.orch.driven().await;
+        let project = harness.orch.item(ids::HTUI_FEAT_3).await.project_id;
+        let project_row = harness
+            .orch
+            .store
+            .project(project)
+            .await
+            .expect("MemStore never fails a read")
+            .expect("project exists");
+        let set = harness
+            .orch
+            .store
+            .set_project_target(project, project_row.updated_at, Some(target))
+            .await
+            .expect("MemStore accepts target");
+        assert!(matches!(set, CasOutcome::Applied(_)), "{set:?}");
+
+        let mut repos = Vec::new();
+        let mut touched = Vec::new();
+        let count = KEPT_SNAPSHOTS + 1;
+        let run_git = |repo_dir: &std::path::Path, args: &[&str]| {
+            let mut cmd = std::process::Command::new("git");
+            cmd.arg("-C").arg(repo_dir).args(args);
+            for key in SCRUBBED_ENV {
+                cmd.env_remove(key);
+            }
+            let out = cmd
+                .env_remove(STAND_IN_MARKER)
+                .env("HOME", &oracle_home)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .env("LC_ALL", "C")
+                .stdin(std::process::Stdio::null())
+                .output()
+                .expect("git runs");
+            assert!(out.status.success(), "git {args:?}: {out:?}");
+        };
+
+        for idx in 0..count {
+            let repo = RepoId::new();
+            let name = format!("r{idx}");
+            harness
+                .orch
+                .store
+                .create_repo(NewRepo {
+                    id: repo,
+                    project_id: project,
+                    name: name.clone(),
+                    remote_url: None,
+                    default_branch: "main".to_owned(),
+                    is_primary: idx == 0,
+                })
+                .await
+                .expect("create repo");
+            let file = format!("src/r{idx}.rs");
+            let repo_dir = home.join(repo.to_string());
+            let file_path = repo_dir.join(&file);
+            std::fs::create_dir_all(file_path.parent().expect("parent")).expect("mkdir");
+            run_git(&repo_dir, &["init", "--quiet"]);
+            std::fs::write(&file_path, format!("pub fn marker_{idx}() {{}}\n")).expect("write");
+            run_git(&repo_dir, &["add", "--", &file]);
+            run_git(
+                &repo_dir,
+                &[
+                    "-c",
+                    "user.name=Agent",
+                    "-c",
+                    "user.email=agent@localhost",
+                    "commit",
+                    "--quiet",
+                    "--no-verify",
+                    "-m",
+                    &format!("commit {idx}"),
+                ],
+            );
+            repos.push(repo);
+            touched.push(format!("{name}:{file}"));
+        }
+        let touched_refs: Vec<&str> = touched.iter().map(String::as_str).collect();
+        touch_feat_3(&harness, &touched_refs).await;
+
+        let run = {
+            let graphs = harness.orch.graphs();
+            let driver = |_candidate: &SnapshotCandidate, key: &SessionKey<'_>| {
+                harness.orch.driver_for_key(key)
+            };
+            let scrubber = crate::secrets::RunSecrets::new(harness.orch.secret_source());
+            let engine = super::Engine::new(
+                super::fake_parts(&harness.orch, &graphs, &driver, &scrubber)
+                    .await
+                    .expect("fake parts"),
+            )
+            .with_runnable_kinds(TargetKind::ALL);
+            Box::pin(engine.enqueue(ids::HTUI_FEAT_3, RunMode::Manual, Some(repos), None))
+                .await
+                .expect("driven run enqueued")
+        };
+
+        let isolator = FakeIsolator::new();
+        isolator.root_trees_at(&home);
+        let channel: Arc<dyn TargetChannel> = Arc::new(StandInChannel::new(&home));
+        let snapshots = Arc::new(ChannelSnapshots::new(channel, run, home.clone(), &scratch));
+        let place = RunPlace {
+            isolator: Arc::new(isolator),
+            verifier: Arc::new(FakeVerifier::new()),
+            snapshots,
+            session: None,
+        };
+        harness.orch.targets = Arc::new(FakeTargets::new().with_place(place));
+
+        let outcome = crate::claim_fake(&harness.orch, run)
+            .await
+            .expect("driven run walks");
+        let CommandOutcome::Started { rest, .. } = outcome else {
+            panic!("expected Started, got {outcome:?}");
+        };
+        assert_eq!(rest.run, RunStatus::AwaitingApproval);
+
+        let steps = harness.orch.steps(run).await;
+        let prd = steps
+            .iter()
+            .find(|step| step.role == StepRole::Step && step.phase_name == "prd")
+            .expect("prd step ran");
+        let record = prd
+            .trim_record
+            .as_ref()
+            .expect("prd recorded its prompt trim");
+        let roots = record["excerpts"]["roots"]
+            .as_array()
+            .expect("excerpts roots");
+        assert_eq!(roots.len(), count);
+        for idx in 0..count {
+            let expected_repo = format!("r{idx}");
+            assert!(
+                roots.iter().any(|root| {
+                    root["repo"].as_str() == Some(expected_repo.as_str())
+                        && root["source"].as_str() == Some("run_step_tree")
+                }),
+                "repo {expected_repo} missing run_step_tree root: {roots:?}"
+            );
+        }
+        assert_eq!(
+            record["excerpts"]["considered"].as_u64(),
+            Some(count as u64)
+        );
+
+        let prompt_text = harness
+            .orch
+            .store
+            .step_events(prd.id)
+            .await
+            .expect("MemStore never fails a read")
+            .expect("prd has a step log")
+            .into_iter()
+            .find(|event| event.seq == 0 && event.kind == EventKind::Prompt)
+            .expect("prompt event opens the log")
+            .payload["text"]
+            .as_str()
+            .expect("prompt text string")
+            .to_owned();
+        for idx in 0..count {
+            let expected = format!("<file path=\"r{idx}:src/r{idx}.rs\"");
+            assert!(
+                prompt_text.contains(&expected),
+                "missing {expected} from prompt excerpts:\n{prompt_text}"
+            );
+        }
+        let notes = record["notes"].as_array().expect("notes array");
+        assert!(
+            !notes.iter().any(|note| {
+                let text = note.as_str().unwrap_or_default();
+                text.contains("could not be listed") || text.contains("could not be copied")
+            }),
+            "unexpected snapshot/listing error note: {notes:?}"
+        );
+
+        let retained: Vec<_> = std::fs::read_dir(snapshots_dir(&scratch, run))
+            .expect("snapshots dir exists")
+            .map(|entry| entry.expect("dir entry"))
+            .collect();
+        assert_eq!(
+            retained.len(),
+            KEPT_SNAPSHOTS,
+            "older snapshot beyond KEPT_SNAPSHOTS evicted after step_pass finished"
         );
     }
 

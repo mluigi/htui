@@ -23344,7 +23344,7 @@ impl crate::target::ops::TreeSnapshots for PlaceSnapshots {
     fn snapshot<'a>(
         &'a self,
         dir: &'a str,
-    ) -> crate::target::ops::OpsFuture<'a, Result<std::path::PathBuf, String>> {
+    ) -> crate::target::ops::OpsFuture<'a, Result<crate::target::ops::TreeSnapshot, String>> {
         self.asked
             .lock()
             .expect("no panic holds the snapshots' lock")
@@ -23358,7 +23358,9 @@ impl crate::target::ops::TreeSnapshots for PlaceSnapshots {
         Box::pin(std::future::ready(if refused {
             Err(SNAPSHOT_REFUSED.to_owned())
         } else {
-            Ok(Self::copy_of(dir))
+            Ok(crate::target::ops::TreeSnapshot::unguarded(Self::copy_of(
+                dir,
+            )))
         }))
     }
 }

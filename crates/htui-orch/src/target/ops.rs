@@ -94,11 +94,60 @@ pub struct PlaceRepo {
     pub clone: String,
 }
 
+/// A held copy on this box of a target's committed tree at `HEAD` (MOD-44 P29b, R1 O-M4).
+///
+/// While alive, the [`TreeSnapshots`] that issued it keeps the directory on disk; dropping it
+/// releases the caller's hold so copies older than
+/// [`KEPT_SNAPSHOTS`](crate::target::snapshot::KEPT_SNAPSHOTS) can be evicted once no reader holds
+/// them.
+#[derive(Debug, Clone)]
+pub struct TreeSnapshot {
+    path: PathBuf,
+    _hold: Option<Arc<dyn fmt::Debug + Send + Sync>>,
+}
+
+impl TreeSnapshot {
+    /// A snapshot whose directory has no active hold (for test doubles and static trees).
+    #[must_use]
+    pub fn unguarded(path: PathBuf) -> Self {
+        Self { path, _hold: None }
+    }
+
+    /// A snapshot whose directory stays valid while `hold` (and every clone of it) is alive.
+    #[must_use]
+    pub fn with_hold(path: PathBuf, hold: Arc<dyn fmt::Debug + Send + Sync>) -> Self {
+        Self {
+            path,
+            _hold: Some(hold),
+        }
+    }
+
+    /// The snapshot's directory on this box.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl std::ops::Deref for TreeSnapshot {
+    type Target = Path;
+
+    fn deref(&self) -> &Self::Target {
+        &self.path
+    }
+}
+
+impl AsRef<Path> for TreeSnapshot {
+    fn as_ref(&self) -> &Path {
+        &self.path
+    }
+}
+
 /// MOD-44 P29b: a private copy on this box of a target's committed tree, for excerpts.
 pub trait TreeSnapshots: Send + Sync + fmt::Debug {
-    /// A private copy on this box of `dir`'s (target-absolute) committed tree at `HEAD`, or why
-    /// not.
-    fn snapshot<'a>(&'a self, dir: &'a str) -> OpsFuture<'a, Result<PathBuf, String>>;
+    /// A private copy on this box of `dir`'s (target-absolute) committed tree at `HEAD`, held
+    /// valid while the returned [`TreeSnapshot`] lives, or why not.
+    fn snapshot<'a>(&'a self, dir: &'a str) -> OpsFuture<'a, Result<TreeSnapshot, String>>;
 }
 
 /// The [`TreeSnapshots`] that copies nothing: every snapshot is refused with
@@ -107,7 +156,7 @@ pub trait TreeSnapshots: Send + Sync + fmt::Debug {
 pub struct NoSnapshots;
 
 impl TreeSnapshots for NoSnapshots {
-    fn snapshot<'a>(&'a self, dir: &'a str) -> OpsFuture<'a, Result<PathBuf, String>> {
+    fn snapshot<'a>(&'a self, dir: &'a str) -> OpsFuture<'a, Result<TreeSnapshot, String>> {
         Box::pin(std::future::ready(Err(no_snapshots(dir))))
     }
 }
