@@ -16,8 +16,8 @@
 //! The images, read and never set:
 //!
 //! - `HTUI_TEST_DOCKER_IMAGE`, a glibc image with `git` whose glibc is at least the one this
-//!   build links (by default [`DEFAULT_IMAGE`]: Debian trixie's 2.41 runs a build made against
-//!   Ubuntu 24.04's 2.39, bookworm's 2.36 does not);
+//!   build links (by default [`DEFAULT_IMAGE`]: Ubuntu 26.04's 2.43 runs builds made on 26.04 and
+//!   older hosts; Debian trixie's 2.41 and bookworm's 2.36 do not);
 //! - `HTUI_TEST_DOCKER_MUSL_IMAGE`, a musl image (by default [`DEFAULT_MUSL_IMAGE`]), in which a
 //!   glibc build cannot run.
 //!
@@ -72,7 +72,7 @@ const HTUI: &str = env!("CARGO_BIN_EXE_htui");
 const IMAGE_VAR: &str = "HTUI_TEST_DOCKER_IMAGE";
 
 /// The glibc image when [`IMAGE_VAR`] is unset.
-const DEFAULT_IMAGE: &str = "buildpack-deps:trixie-scm";
+const DEFAULT_IMAGE: &str = "buildpack-deps:resolute-scm";
 
 /// The variable naming the musl image.
 const MUSL_IMAGE_VAR: &str = "HTUI_TEST_DOCKER_MUSL_IMAGE";

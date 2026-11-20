@@ -58,10 +58,10 @@ static ONE_AT_A_TIME: LazyLock<tokio::sync::Mutex<()>> =
 /// The variable naming the glibc image with `git` the cases run in.
 const IMAGE_VAR: &str = "HTUI_TEST_DOCKER_IMAGE";
 
-/// The image when [`IMAGE_VAR`] is unset: Debian's with `git`. Trixie, not bookworm: a helper
-/// built on this box's glibc (2.39) does not run on bookworm's 2.36, and the `htui` cases mount
-/// it, so all three crates use one image.
-const DEFAULT_IMAGE: &str = "buildpack-deps:trixie-scm";
+/// The image when [`IMAGE_VAR`] is unset: Ubuntu 26.04 with `git`. Resolute, not trixie/bookworm:
+/// a helper built on Ubuntu 26.04's glibc (2.43) does not run on trixie's 2.41 or bookworm's 2.36,
+/// and the `htui` cases mount it, so all three crates use one image.
+const DEFAULT_IMAGE: &str = "buildpack-deps:resolute-scm";
 
 /// The deadline of every exec but the one the group-kill case times out.
 const EXEC_TIMEOUT: Duration = Duration::from_secs(60);

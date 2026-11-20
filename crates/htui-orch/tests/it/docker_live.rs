@@ -86,9 +86,9 @@ static ONE_AT_A_TIME: LazyLock<tokio::sync::Mutex<()>> =
 /// The variable naming the glibc image with `git` the cases run in.
 const IMAGE_VAR: &str = "HTUI_TEST_DOCKER_IMAGE";
 
-/// The image when [`IMAGE_VAR`] is unset: Debian's with `git` (trixie, as `htui`'s live probe
-/// needs for a helper built on glibc 2.39).
-const DEFAULT_IMAGE: &str = "buildpack-deps:trixie-scm";
+/// The image when [`IMAGE_VAR`] is unset: Ubuntu 26.04 with `git` (resolute, as `htui`'s live probe
+/// needs for a helper built on Ubuntu 26.04's glibc 2.43).
+const DEFAULT_IMAGE: &str = "buildpack-deps:resolute-scm";
 
 /// The branch collect moves on this box: `htui/item/<key>` of `FEAT-3`.
 const LOCAL_BRANCH: &str = "htui/item/FEAT-3";
