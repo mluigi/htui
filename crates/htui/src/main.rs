@@ -60,9 +60,15 @@ fn run_bounded<T>(
     }
 }
 
-/// `main` inside the runtime. The Sentry guard lives here, so it flushes before the runtime's
-/// teardown begins.
-async fn body(args: htui::cli::Args) -> ExitCode {
+/// Sentry options for `args`, or `None` when the command must never touch Sentry or the network:
+/// `htui child-probe` runs inside a target container and `htui mcp` is a child stdio relay.
+fn sentry_options(args: &htui::cli::Args) -> Option<sentry::ClientOptions> {
+    if matches!(
+        args.command,
+        Some(htui::cli::Command::ChildProbe | htui::cli::Command::Mcp)
+    ) {
+        return None;
+    }
     let mut options = sentry::ClientOptions::default();
     options.dsn = "https://47539c499d6747008e7561dbbe1129cd@glitchtip.sette.mluigi.it/1"
         .parse()
@@ -78,8 +84,13 @@ async fn body(args: htui::cli::Args) -> ExitCode {
         "htui_worker",
         "htui_mcp",
     ];
+    Some(options)
+}
 
-    let _sentry = sentry::init(options);
+/// `main` inside the runtime. The Sentry guard lives here, so it flushes before the runtime's
+/// teardown begins.
+async fn body(args: htui::cli::Args) -> ExitCode {
+    let _sentry = sentry_options(&args).map(sentry::init);
 
     match htui::run(args).await {
         Ok(()) => ExitCode::SUCCESS,
@@ -279,6 +290,22 @@ mod tests {
         assert_eq!(grace(&["htui"]), htui::SHUTDOWN);
         assert_eq!(grace(&["htui", "--clear-dsn"]), htui::SHUTDOWN);
         assert_eq!(grace(&["htui", "status"]), htui::SHUTDOWN);
+    }
+
+    #[test]
+    fn child_probe_and_mcp_skip_sentry() {
+        use clap::Parser;
+        let has_sentry = |argv: &[&str]| {
+            super::sentry_options(
+                &htui::cli::Args::try_parse_from(argv).expect("the arguments parse"),
+            )
+            .is_some()
+        };
+        assert!(!has_sentry(&["htui", "child-probe"]));
+        assert!(!has_sentry(&["htui", "mcp"]));
+        assert!(has_sentry(&["htui"]));
+        assert!(has_sentry(&["htui", "worker"]));
+        assert!(has_sentry(&["htui", "status"]));
     }
 
     /// MOD-92 D3: a state verb exits 3 offline, 2 refused, 1 failed, wrapped or not; only the
