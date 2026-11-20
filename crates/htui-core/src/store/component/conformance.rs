@@ -31,13 +31,14 @@ use crate::store::{
 /// A list of its own, bound to [`ComponentStore`] (with [`ComponentKindStore`] and
 /// [`WriteStore`] for the kinds and the hierarchy): only `MemStore`, `PgStore` and `Writer`
 /// implement it. Cases write, so [`run_all_components`] builds a fresh store per case.
-pub const COMPONENT_CASES: [&str; 12] = [
+pub const COMPONENT_CASES: [&str; 13] = [
     "a_workspace_starts_with_no_components",
     "adding_copies_the_kind_spec_and_format",
     "a_kind_edit_or_update_leaves_the_copy",
     "adding_refuses_a_taken_name_a_clash_and_a_taken_port",
     "a_project_only_component_needs_a_member_project",
     "use_moves_workspace_own_unused_and_back",
+    "set_component_use_moves_updated_at",
     "an_own_port_is_checked_and_a_project_only_component_takes_no_use",
     "removing_a_component_drops_its_uses",
     "deleting_a_kind_in_use_is_refused_naming_its_components",
@@ -74,6 +75,9 @@ where
         }
         "use_moves_workspace_own_unused_and_back" => {
             Box::pin(use_moves_workspace_own_unused_and_back(store)).await;
+        }
+        "set_component_use_moves_updated_at" => {
+            Box::pin(set_component_use_moves_updated_at(store)).await;
         }
         "an_own_port_is_checked_and_a_project_only_component_takes_no_use" => {
             Box::pin(an_own_port_is_checked_and_a_project_only_component_takes_no_use(store)).await;
@@ -722,6 +726,61 @@ where
             Some(compose_word("agy-renamed"))
         )],
         "{case}: a new own instance takes the slug of now"
+    );
+}
+
+async fn set_component_use_moves_updated_at<S>(store: &S)
+where
+    S: ComponentStore + ComponentKindStore + WriteStore,
+{
+    let case = "set_component_use_moves_updated_at";
+    let agy = ids::PROJECT_AGY;
+    let db = add(
+        store,
+        case,
+        "postgres",
+        ids::WORKSPACE_PLATFORM,
+        None,
+        "db",
+        0,
+    )
+    .await;
+    let first = set_use(store, case, &db, agy, ProjectUse::Own(own_ports(&db, 1)))
+        .await
+        .uses[0]
+        .updated_at;
+    assert!(first >= db.created_at, "{case}: stamped on insert");
+    let second = set_use(store, case, &db, agy, ProjectUse::Own(own_ports(&db, 2)))
+        .await
+        .uses[0]
+        .updated_at;
+    assert!(
+        second > first,
+        "{case}: Own -> Own moved updated_at ({first} -> {second})"
+    );
+    let third = set_use(store, case, &db, agy, ProjectUse::Unused)
+        .await
+        .uses[0]
+        .updated_at;
+    assert!(
+        third > second,
+        "{case}: Own -> Unused moved updated_at ({second} -> {third})"
+    );
+    let fourth = set_use(store, case, &db, agy, ProjectUse::Unused)
+        .await
+        .uses[0]
+        .updated_at;
+    assert!(
+        fourth > third,
+        "{case}: Unused -> Unused moved updated_at ({third} -> {fourth})"
+    );
+    let fifth = set_use(store, case, &db, agy, ProjectUse::Own(own_ports(&db, 3)))
+        .await
+        .uses[0]
+        .updated_at;
+    assert!(
+        fifth > fourth,
+        "{case}: Unused -> Own moved updated_at ({fourth} -> {fifth})"
     );
 }
 

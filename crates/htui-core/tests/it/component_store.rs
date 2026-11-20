@@ -13,15 +13,15 @@ async fn component_cases_pass_on_mem_store() {
 }
 
 #[test]
-fn component_case_list_is_twelve() {
+fn component_case_list_is_thirteen() {
     assert_eq!(
         COMPONENT_CASES.len(),
-        12,
-        "MOD-117 M2's twelve workspace component cases"
+        13,
+        "MOD-117 M2's thirteen workspace component cases"
     );
     assert_eq!(
         COMPONENT_CASES.iter().collect::<BTreeSet<_>>().len(),
         COMPONENT_CASES.len(),
-        "MOD-117 M2's twelve workspace component cases: every name is unique"
+        "MOD-117 M2's thirteen workspace component cases: every name is unique"
     );
 }

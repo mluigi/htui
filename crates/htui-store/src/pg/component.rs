@@ -542,7 +542,7 @@ impl PgStore {
                 SET mode = EXCLUDED.mode, \
                     ports = EXCLUDED.ports, \
                     instance = EXCLUDED.instance, \
-                    updated_at = now()",
+                    updated_at = greatest(now(), component_use.updated_at + interval '1 microsecond')",
             component.as_uuid(),
             workspace.as_uuid(),
             project.as_uuid(),

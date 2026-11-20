@@ -348,3 +348,51 @@ async fn the_writer_forwards_both_ways() {
 
     db.drop_db().await;
 }
+
+/// Even if an existing `component_use` row carries a future `updated_at`, an update advances
+/// past it (`greatest(now(), component_use.updated_at + interval '1 microsecond')`).
+#[tokio::test]
+async fn set_component_use_advances_updated_at_past_stored_stamp() {
+    let Some(db) = common::demo_db().await else {
+        return;
+    };
+    let postgres = kind(&db.store, "postgres").await;
+    let added = db
+        .store
+        .add_component(new_of(&postgres, ids::WORKSPACE_PLATFORM, None, "db", 5432))
+        .await
+        .expect("add_component");
+    let first = db
+        .store
+        .set_component_use(added.id, ids::PROJECT_AGY, ProjectUse::Unused)
+        .await
+        .expect("set Unused");
+    let first_at = first.uses[0].updated_at;
+    let ahead = first_at + chrono::TimeDelta::seconds(10);
+    sqlx::query(
+        "UPDATE component_use SET updated_at = $1 WHERE component_id = $2 AND project_id = $3",
+    )
+    .bind(ahead)
+    .bind(added.id.as_uuid())
+    .bind(ids::PROJECT_AGY.as_uuid())
+    .execute(&db.pool)
+    .await
+    .expect("bump updated_at ahead");
+    let own = vec![ComponentPort {
+        container: "main".to_owned(),
+        port: "db".to_owned(),
+        host: 5433,
+    }];
+    let second = db
+        .store
+        .set_component_use(added.id, ids::PROJECT_AGY, ProjectUse::Own(own))
+        .await
+        .expect("set Own");
+    let second_at = second.uses[0].updated_at;
+    assert!(
+        second_at > ahead,
+        "updated_at must advance past stored {ahead}, got {second_at}"
+    );
+
+    db.drop_db().await;
+}

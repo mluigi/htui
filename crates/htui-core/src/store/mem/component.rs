@@ -259,6 +259,10 @@ impl State {
                 self.component_uses.remove(&key);
             }
             ProjectUse::Unused => {
+                let updated_at = self
+                    .component_uses
+                    .get(&key)
+                    .map_or(now, |row| super::component_kind::stamp(row.updated_at, now));
                 self.component_uses.insert(
                     key,
                     ComponentUseRow {
@@ -266,7 +270,7 @@ impl State {
                         project_id: project,
                         use_: ProjectUse::Unused,
                         instance: None,
-                        updated_at: now,
+                        updated_at,
                     },
                 );
             }
@@ -281,6 +285,9 @@ impl State {
                     .iter()
                     .position(|row| row.component_id == component && row.project_id == project)
                     .map(|at| rows.uses.remove(at));
+                let updated_at = previous
+                    .as_ref()
+                    .map_or(now, |row| super::component_kind::stamp(row.updated_at, now));
                 let instance = match previous {
                     Some(ComponentUseRow {
                         use_: ProjectUse::Own(_),
@@ -294,7 +301,7 @@ impl State {
                     project_id: project,
                     use_: ProjectUse::Own(ports),
                     instance: Some(instance),
-                    updated_at: now,
+                    updated_at,
                 };
                 rows.uses.push(written.clone());
                 rows.uses
@@ -456,5 +463,85 @@ mod tests {
             matches!(refused, Err(StoreError::Constraint(_))),
             "{refused:?}"
         );
+    }
+
+    struct FrozenClock(DateTime<Utc>);
+
+    impl crate::clock::Clock for FrozenClock {
+        fn now(&self) -> DateTime<Utc> {
+            self.0
+        }
+    }
+
+    #[tokio::test]
+    async fn set_component_use_moves_updated_at_under_a_frozen_clock() {
+        let t0 = DateTime::from_timestamp(1_800_000_000, 0).expect("a valid instant");
+        let store = MemStore::demo().with_clock(std::sync::Arc::new(FrozenClock(t0)));
+        let postgres = store
+            .component_kinds()
+            .await
+            .expect("component_kinds")
+            .into_iter()
+            .find(|row| row.slug == "postgres")
+            .expect("seeded");
+        let db = store
+            .add_component(NewComponent {
+                id: ComponentId::new(),
+                workspace_id: ids::WORKSPACE_PLATFORM,
+                project_id: None,
+                name: "db".to_owned(),
+                kind_id: postgres.id,
+                version: "18".to_owned(),
+                containers: vec!["main".to_owned()],
+                services: Vec::new(),
+                ports: vec![ComponentPort {
+                    container: "main".to_owned(),
+                    port: "db".to_owned(),
+                    host: 5432,
+                }],
+            })
+            .await
+            .expect("add_component");
+        let own = |host: u16| {
+            ProjectUse::Own(vec![ComponentPort {
+                container: "main".to_owned(),
+                port: "db".to_owned(),
+                host,
+            }])
+        };
+        let t1 = store
+            .set_component_use(db.id, ids::PROJECT_AGY, own(5433))
+            .await
+            .expect("Own")
+            .uses[0]
+            .updated_at;
+        let t2 = store
+            .set_component_use(db.id, ids::PROJECT_AGY, own(5434))
+            .await
+            .expect("Own -> Own")
+            .uses[0]
+            .updated_at;
+        assert!(t2 > t1, "Own -> Own under frozen clock: {t1} -> {t2}");
+        let t3 = store
+            .set_component_use(db.id, ids::PROJECT_AGY, ProjectUse::Unused)
+            .await
+            .expect("Own -> Unused")
+            .uses[0]
+            .updated_at;
+        assert!(t3 > t2, "Own -> Unused under frozen clock: {t2} -> {t3}");
+        let t4 = store
+            .set_component_use(db.id, ids::PROJECT_AGY, ProjectUse::Unused)
+            .await
+            .expect("Unused -> Unused")
+            .uses[0]
+            .updated_at;
+        assert!(t4 > t3, "Unused -> Unused under frozen clock: {t3} -> {t4}");
+        let t5 = store
+            .set_component_use(db.id, ids::PROJECT_AGY, own(5435))
+            .await
+            .expect("Unused -> Own")
+            .uses[0]
+            .updated_at;
+        assert!(t5 > t4, "Unused -> Own under frozen clock: {t4} -> {t5}");
     }
 }

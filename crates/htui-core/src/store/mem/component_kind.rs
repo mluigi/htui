@@ -80,7 +80,7 @@ impl MemStore {
 /// The `updated_at` a write stamps on a row last stamped `previous`: the store's clock, moved
 /// past `previous` when the clock has not (an injected clock that stands still), so a spent
 /// compare-and-set token never matches again.
-fn stamp(previous: DateTime<Utc>, now: DateTime<Utc>) -> DateTime<Utc> {
+pub(super) fn stamp(previous: DateTime<Utc>, now: DateTime<Utc>) -> DateTime<Utc> {
     now.max(previous + TimeDelta::microseconds(1))
 }
 
