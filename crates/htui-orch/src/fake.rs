@@ -2708,8 +2708,9 @@ struct HostScript {
     release: VecDeque<String>,
     /// One-shot refusals of the next `held`s, FIFO.
     held_refusals: VecDeque<String>,
-    /// What `held` answers: every opened or [`FakeTargets::hold`] run not released since.
-    held: Vec<RunId>,
+    /// What `held` answers: every opened or [`FakeTargets::hold`] run not released since, with
+    /// the server id (`htui.server`) of the handle that opened or held it when scoped.
+    held: Vec<(RunId, Option<String>)>,
 }
 
 /// One repo's script in [`FakeTargets`].
@@ -2739,7 +2740,8 @@ struct TargetScript {
 pub struct FakeTargets {
     scripts: Mutex<BTreeMap<RepoId, TargetScript>>,
     calls: Mutex<Vec<TargetCall>>,
-    host: Mutex<HostScript>,
+    host: Arc<Mutex<HostScript>>,
+    server: Option<String>,
     lifecycle: Mutex<Vec<HostCall>>,
     place: Option<RunPlace>,
     /// One-shot refusals of the next `place`s, FIFO (MOD-44 P28).
@@ -2751,6 +2753,31 @@ impl FakeTargets {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// A fresh fake scoped to `server_id` (MOD-44 R1 C-H1: `htui.server`).
+    #[must_use]
+    pub fn for_server(server_id: impl Into<String>) -> Self {
+        Self {
+            server: Some(server_id.into()),
+            ..Self::default()
+        }
+    }
+
+    /// Another handle over the **same** underlying run host for a second server (`server_id`):
+    /// shares `held` state tagged by server, while keeping per-server call/lifecycle logs and
+    /// target scripts.
+    #[must_use]
+    pub fn share_host(&self, server_id: impl Into<String>) -> Self {
+        Self {
+            scripts: Mutex::default(),
+            calls: Mutex::default(),
+            host: Arc::clone(&self.host),
+            server: Some(server_id.into()),
+            lifecycle: Mutex::default(),
+            place: self.place.clone(),
+            place_refusals: Mutex::default(),
+        }
     }
 
     /// This fake answering `place` for every run with `place`.
@@ -2881,8 +2908,12 @@ impl FakeTargets {
     /// When a lock is poisoned, which no case does.
     pub fn hold(&self, run: RunId) {
         let mut host = self.host();
-        if !host.held.contains(&run) {
-            host.held.push(run);
+        if !host
+            .held
+            .iter()
+            .any(|(held_run, server)| *held_run == run && *server == self.server)
+        {
+            host.held.push((run, self.server.clone()));
         }
     }
 
@@ -2920,8 +2951,12 @@ impl FakeTargets {
         if let Some(reason) = host.open.pop_front() {
             return Err(reason);
         }
-        if !host.held.contains(&run) {
-            host.held.push(run);
+        if !host
+            .held
+            .iter()
+            .any(|(held_run, server)| *held_run == run && *server == self.server)
+        {
+            host.held.push((run, self.server.clone()));
         }
         Ok(())
     }
@@ -2935,7 +2970,8 @@ impl FakeTargets {
         if let Some(reason) = host.release.pop_front() {
             return Err(reason);
         }
-        host.held.retain(|held| *held != run);
+        host.held
+            .retain(|(held_run, server)| !(*held_run == run && *server == self.server));
         Ok(())
     }
 
@@ -2943,7 +2979,12 @@ impl FakeTargets {
         let mut host = self.host();
         match host.held_refusals.pop_front() {
             Some(reason) => Err(reason),
-            None => Ok(host.held.clone()),
+            None => Ok(host
+                .held
+                .iter()
+                .filter(|(_, server)| *server == self.server)
+                .map(|(run, _)| *run)
+                .collect()),
         }
     }
 
@@ -3368,6 +3409,29 @@ impl FakeOrchestrator {
     pub fn demo() -> Self {
         let clock = TestClock::new();
         let store = MemStore::demo().with_clock(Arc::new(clock.clone()));
+        let targets = Arc::new(FakeTargets::for_server(store.server_id()));
+        Self::new_demo_parts(clock, store, targets)
+    }
+
+    /// MOD-44 R1 C-H1: a second server (`server_id`) with its own fresh store and clock sharing
+    /// this box id and the underlying run host via [`FakeTargets::share_host`].
+    ///
+    /// # Panics
+    /// When the demo fixture seeds no `app_user`, which it always does.
+    #[must_use]
+    pub fn other_server(&self) -> Self {
+        let clock = TestClock::new();
+        let store = MemStore::demo().with_clock(Arc::new(clock.clone()));
+        let targets = Arc::new(self.targets.share_host(store.server_id()));
+        let mut other = Self::new_demo_parts(clock, store, targets);
+        other.box_id = self.box_id;
+        other.default_script = self.default_script.clone();
+        other.caps = self.caps;
+        other.relays = Relays::new(Arc::clone(&self.relays.policies));
+        other
+    }
+
+    fn new_demo_parts(clock: TestClock, store: MemStore, targets: Arc<FakeTargets>) -> Self {
         let user = store
             .this_user()
             .expect("the demo fixture seeds exactly one `app_user`");
@@ -3399,7 +3463,7 @@ impl FakeOrchestrator {
             tool_writes: Arc::new(Mutex::new(Vec::new())),
             secret_source: Mutex::new(None),
             sessions: Arc::new(Sessions::default()),
-            targets: Arc::new(FakeTargets::new()),
+            targets,
             driven: Mutex::new(None),
         }
     }

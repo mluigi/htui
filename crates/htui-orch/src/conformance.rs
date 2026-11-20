@@ -178,6 +178,13 @@ pub trait Orchestrate {
     where
         Self: Sized;
 
+    /// MOD-44 R1 C-H1: a second server (`server_id`) with its own store and clock sharing this
+    /// box id and underlying run host.
+    #[must_use]
+    fn other_server(&self) -> Self
+    where
+        Self: Sized;
+
     /// The lease owner this orchestrator writes (blueprint F-J), so a case can tell whose lease
     /// a run carries.
     fn owner(&self) -> Uuid;
@@ -408,6 +415,10 @@ impl Orchestrate for FakeOrchestrator {
         Self::restarted(self)
     }
 
+    fn other_server(&self) -> Self {
+        Self::other_server(self)
+    }
+
     fn owner(&self) -> Uuid {
         Self::owner(self)
     }
@@ -530,7 +541,7 @@ impl Orchestrate for FakeOrchestrator {
     }
 
     fn placed(mut self, place: crate::target::ops::RunPlace) -> Self {
-        self.targets = Arc::new(FakeTargets::new().with_place(place));
+        self.targets = Arc::new(FakeTargets::for_server(self.store.server_id()).with_place(place));
         self
     }
 
@@ -1280,6 +1291,9 @@ pub const CASES: &[&str] = &[
     // MOD-44 R1 O-H1: a driven run whose scope holds no repo works on its place once its prepare
     // is done, never on this box.
     "a_driven_run_with_no_repos_works_on_its_place",
+    // MOD-44 R1 C-H1: two stores sharing one box id never release each other's held runs while
+    // each still sweeps its own ended and missing runs.
+    "the_run_host_sweep_ignores_another_servers_runs",
     // MOD-166 M1 T5: a capture's pin and stamps (blueprint D6, D7): paths pinned at the run's
     // newest commit, missing paths dropped and no pin when none survive, only the item's cited
     // keys stamped, and no pin without a commit.
@@ -21583,6 +21597,9 @@ fn driven_case<'a, H: CaseHarness>(
         "a_refused_release_leaves_the_rest_unchanged" => {
             Box::pin(a_refused_release_leaves_the_rest_unchanged(harness))
         }
+        "the_run_host_sweep_ignores_another_servers_runs" => {
+            Box::pin(the_run_host_sweep_ignores_another_servers_runs(harness))
+        }
         _ => return None,
     })
 }
@@ -23129,6 +23146,65 @@ async fn a_refused_release_leaves_the_rest_unchanged<H: CaseHarness>(harness: &H
     assert!(held_runs(&orch).await.is_empty());
 }
 
+/// MOD-44 R1 C-H1: two independent stores sharing one box id and run host ignore each other's
+/// held runs during `sweep_run_hosts`, while each still releases its own ended and missing runs.
+async fn the_run_host_sweep_ignores_another_servers_runs<H: CaseHarness>(harness: &H) {
+    let a = harness.fresh();
+    let b = a.other_server();
+    assert_ne!(a.store().server_id(), b.store().server_id());
+
+    let (parked_a, _, _) = parked_driven(&a).await;
+    let (parked_b, _, _) = parked_driven(&b).await;
+
+    let unknown_a = RunId::new();
+    let unknown_b = RunId::new();
+    assert_eq!(run_of(&a, ids::RUN_1).await.status, RunStatus::Done);
+    assert_eq!(run_of(&b, ids::RUN_3).await.status, RunStatus::Done);
+    a.targets().hold(ids::RUN_1);
+    a.targets().hold(unknown_a);
+    b.targets().hold(ids::RUN_3);
+    b.targets().hold(unknown_b);
+
+    assert_eq!(held_runs(&a).await, [parked_a, ids::RUN_1, unknown_a]);
+    assert_eq!(held_runs(&b).await, [parked_b, ids::RUN_3, unknown_b]);
+
+    assert_eq!(
+        a.sweep_run_hosts().await.expect("server A's sweep answers"),
+        [ids::RUN_1, unknown_a]
+    );
+    assert_eq!(a.targets().released(), [ids::RUN_1, unknown_a]);
+    assert!(
+        b.targets().released().is_empty(),
+        "server B touched nothing"
+    );
+    assert_eq!(
+        held_runs(&a).await,
+        [parked_a],
+        "server A keeps its live run"
+    );
+    assert_eq!(
+        held_runs(&b).await,
+        [parked_b, ids::RUN_3, unknown_b],
+        "server A's sweep leaves every server B run untouched"
+    );
+
+    assert_eq!(
+        b.sweep_run_hosts().await.expect("server B's sweep answers"),
+        [ids::RUN_3, unknown_b]
+    );
+    assert_eq!(b.targets().released(), [ids::RUN_3, unknown_b]);
+    assert_eq!(
+        held_runs(&b).await,
+        [parked_b],
+        "server B keeps its live run"
+    );
+    assert_eq!(
+        held_runs(&a).await,
+        [parked_a],
+        "server B's sweep leaves server A's live run untouched"
+    );
+}
+
 /// MOD-132 M2 P9: a cancel of a parked driven run cancels its `collect` row; its `run_collect`
 /// rows stay as they were.
 async fn cancelling_a_parked_driven_run_cancels_its_collect_row<H: CaseHarness>(harness: &H) {
@@ -24038,8 +24114,8 @@ mod tests {
         assert_eq!(sorted.len(), CASES.len(), "case names are the suite's API");
         assert_eq!(
             CASES.len(),
-            337,
-            "18 + 5 + 13 + 6 + 10 + 18 + 2 + 1 + 1 + 1 + 11 + 1 + 5 + 1 + 1 + 6 + 3 + 5 + 1 + 6 + 3 + 9 + 13 + 17 + 2 + 1 + 10 + 1 + 2 + 1 + 5 + 1 + 6 + 13 + 9 + 6 + 14 + 2 + 4 + 10 + 3 + 2 + 12 + 3 + 1 + 16 + 3 + 4 + 4 + 10 + 11 + 1: eighteen before milestone 4 (six ANA-2 §12 criteria, four §4.2 \
+            338,
+            "18 + 5 + 13 + 6 + 10 + 18 + 2 + 1 + 1 + 1 + 11 + 1 + 5 + 1 + 1 + 6 + 3 + 5 + 1 + 6 + 3 + 9 + 13 + 17 + 2 + 1 + 10 + 1 + 2 + 1 + 5 + 1 + 6 + 13 + 9 + 6 + 14 + 2 + 4 + 10 + 3 + 2 + 12 + 3 + 1 + 16 + 3 + 4 + 4 + 10 + 11 + 1 + 1: eighteen before milestone 4 (six ANA-2 §12 criteria, four §4.2 \
              contract lines, the `finish_run` seam, the three gate-table cells only an edited \
              gate reaches, plan D5's intermediate position, milestone 3's two verify outcomes \
              and `CancelRun`), milestone 4's five stage-1 cases (the `allowed_warning` \
@@ -24172,7 +24248,8 @@ mod tests {
              local run beside it here, verify there, the recorded launch relayed, no launch, an \
              open before each session, a refused place, the placed shell, snapshot excerpts, \
              env files and pins there, a `copy` phase noted once) 336, and MOD-44 R1's driven \
-             run with no repo on its place (O-H1) 337"
+             run with no repo on its place (O-H1) 337, and MOD-44 R1's multi-server run-host sweep \
+             isolation (C-H1) 338"
         );
     }
 
