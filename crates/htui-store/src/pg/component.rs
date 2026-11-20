@@ -27,7 +27,7 @@ use sqlx::PgConnection;
 use sqlx::types::Json;
 
 use super::PgStore;
-use super::component_kind::kind_on;
+use super::component_kind::kind_for_share_on;
 use super::write::advisory_xact_lock;
 use crate::error::map_sqlx;
 
@@ -352,7 +352,7 @@ impl PgStore {
         let workspace_slug = workspace_slug_on(conn, new.workspace_id)
             .await?
             .ok_or_else(|| not_found("workspace", new.workspace_id))?;
-        let kind = kind_on(conn, new.kind_id)
+        let kind = kind_for_share_on(conn, new.kind_id)
             .await?
             .ok_or_else(|| not_found("component_kind", new.kind_id))?;
         let project_slug = match new.project_id {

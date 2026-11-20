@@ -168,6 +168,36 @@ pub(super) async fn kind_on(
     .transpose()
 }
 
+/// The kind `id` locked `FOR SHARE` for the transaction, or `None` (MOD-117 M2 R1 S-L1):
+/// keeps a concurrent kind edit or catalogue update from changing `spec` or `spec_format`
+/// between validation and `INSERT … SELECT` in `add_component_on`.
+pub(super) async fn kind_for_share_on(
+    conn: &mut sqlx::PgConnection,
+    id: ComponentKindId,
+) -> Result<Option<ComponentKind>> {
+    sqlx::query_as!(
+        KindRow,
+        r#"SELECT id          AS "id: ComponentKindId",
+                  slug,
+                  origin      AS "origin: KindOrigin",
+                  edited      AS "edited!",
+                  spec        AS "spec: Json<ComponentKindSpec>",
+                  spec_format,
+                  base        AS "base: Json<ComponentKindSpec>",
+                  created_at,
+                  updated_at
+             FROM component_kind
+            WHERE id = $1
+              FOR SHARE"#,
+        id.as_uuid(),
+    )
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(map_sqlx)?
+    .map(KindRow::into_kind)
+    .transpose()
+}
+
 /// The catalogue state, or `None` before any apply.
 async fn state_on(conn: &mut sqlx::PgConnection) -> Result<Option<ComponentCatalogueState>> {
     sqlx::query_as!(

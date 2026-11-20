@@ -396,3 +396,77 @@ async fn set_component_use_advances_updated_at_past_stored_stamp() {
 
     db.drop_db().await;
 }
+
+/// Plan D2 / S-L1: `add_component` locks the kind row `FOR SHARE`, so a concurrent catalogue
+/// update or kind edit cannot change `spec` or `spec_format` between validation and `INSERT ...
+/// SELECT`.
+#[tokio::test]
+async fn adding_locks_the_kind_row_against_a_concurrent_format_bump() {
+    let Some(db) = common::demo_db().await else {
+        return;
+    };
+    let other = PgStore::connect(&db.url, &db.identity)
+        .await
+        .expect("a second pool")
+        .store;
+    let postgres = kind(&db.store, "postgres").await;
+    let mut tx = db.pool.begin().await.expect("begin");
+    let newer_format = i16::try_from(COMPONENT_SPEC_FORMAT + 1).expect("fits");
+    sqlx::query("UPDATE component_kind SET spec_format = $1 WHERE id = $2")
+        .bind(newer_format)
+        .bind(postgres.id.as_uuid())
+        .execute(&mut *tx)
+        .await
+        .expect("hold row lock on kind");
+
+    let new = new_of(&postgres, ids::WORKSPACE_PLATFORM, None, "db", 5432);
+    let mut handle = tokio::spawn(async move { other.add_component(new).await });
+
+    let mut locked = false;
+    for _ in 0..200 {
+        if handle.is_finished() {
+            break;
+        }
+        let waiting: bool = sqlx::query_scalar(
+            "SELECT EXISTS( \
+                 SELECT 1 FROM pg_stat_activity \
+                  WHERE datname = current_database() \
+                    AND pid <> pg_backend_pid() \
+                    AND state = 'active' \
+                    AND wait_event_type = 'Lock' \
+             )",
+        )
+        .fetch_one(&db.pool)
+        .await
+        .expect("check pg_stat_activity");
+        if waiting {
+            locked = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    tx.commit().await.expect("commit kind update");
+    let outcome = (&mut handle).await.expect("join add_component");
+    assert!(
+        locked,
+        "add_component must wait FOR SHARE on the locked component_kind row; got {outcome:?}"
+    );
+    assert_eq!(
+        outcome,
+        Err(StoreError::Constraint(component_kind_from_newer_htui(
+            "postgres",
+            COMPONENT_SPEC_FORMAT + 1
+        )))
+    );
+    assert!(
+        db.store
+            .workspace_components(ids::WORKSPACE_PLATFORM)
+            .await
+            .expect("workspace_components")
+            .components
+            .is_empty(),
+        "nothing was written"
+    );
+
+    db.drop_db().await;
+}
