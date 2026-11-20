@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT system_identifier::text AS \"system_identifier!\", current_database()::text AS \"database!\" FROM pg_control_system()",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "system_identifier!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "database!",
+        "type_info": "Text",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      null,
+      null
+    ]
+  },
+  "hash": "9ce65be0d36227b0f6c7b3a882bef5650723d9e66010aa928ec8aae6982f2e7c"
+}

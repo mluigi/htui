@@ -182,6 +182,9 @@ pub trait RelayStore: Send + Sync {
 /// `set_skill_binding`, `update_item`) are deliberately absent: it has no production caller and
 /// keeps its [`WriteStore`] bound.
 pub trait WorkerStore: RecorderStore + RelayStore + DraftStore {
+    /// Stable short identifier of the database or in-memory store instance.
+    fn server_id(&self) -> &str;
+
     // -- 25 ReadStore reads
     /// [`ReadStore::items`] (MOD-112 M1 D3): the agent's `item_query` lists its reach.
     fn items(
@@ -1095,6 +1098,9 @@ impl RelayStore for MemStore {
 }
 
 impl WorkerStore for MemStore {
+    fn server_id(&self) -> &str {
+        self.server_id()
+    }
     async fn items(&self, scope: &Scope, filter: &ItemFilter) -> Result<Vec<ItemSummary>> {
         ReadStore::items(self, scope, filter).await
     }

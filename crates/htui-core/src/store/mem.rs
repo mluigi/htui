@@ -216,6 +216,15 @@ impl MemClock {
 /// helpers.
 mod draft;
 
+#[derive(Debug, Clone)]
+struct MemServerId(Arc<str>);
+
+impl Default for MemServerId {
+    fn default() -> Self {
+        Self(Arc::from(super::random_server_id()))
+    }
+}
+
 /// The store the TUI runs against in MOD-1: every row in process memory, cloned out under a lock
 /// that is never held across an `.await` (plan D6).
 #[derive(Debug, Clone, Default)]
@@ -229,6 +238,8 @@ pub struct MemStore {
     /// on one set of rows can read two clocks, as two processes on one database do (blueprint
     /// B23).
     clock: MemClock,
+    /// Random per-instance server identifier shared across clones of this store.
+    server_id: MemServerId,
 }
 
 /// MOD-4 plan D152: a call [`MemStore::set_fault`] can make fail, so a test can tell "the store
@@ -727,7 +738,14 @@ impl MemStore {
             #[cfg(feature = "test-support")]
             faults: Arc::default(),
             clock: MemClock::default(),
+            server_id: MemServerId::default(),
         }
+    }
+
+    /// Stable short identifier of this in-memory store instance.
+    #[must_use]
+    pub fn server_id(&self) -> &str {
+        &self.server_id.0
     }
 
     /// How many items the store holds. Tests only; the UI counts what a query returned.

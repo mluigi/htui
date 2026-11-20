@@ -247,6 +247,16 @@ impl Backend {
         }
     }
 
+    /// Stable short identifier of the active store, or `None` while offline.
+    #[must_use]
+    pub fn server_id(&self) -> Option<&str> {
+        match self {
+            Self::Memory(store) => Some(store.server_id()),
+            Self::Online { pg, .. } => Some(pg.server_id()),
+            Self::Offline { .. } => None,
+        }
+    }
+
     /// Every workspace, ordered by name.
     ///
     /// Hierarchy reads are inherent methods rather than [`ReadStore`] methods: ANA-9 §6.1 is

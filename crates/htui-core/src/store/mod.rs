@@ -85,3 +85,35 @@ pub use traits::{
 };
 pub use worker::{RecorderStore, RelayStore, WorkerHost, WorkerStore};
 pub use worker_log::WorkerLogStore;
+
+/// Derives the 16-hex-char server identifier for a Postgres database from its
+/// `pg_control_system()` `system_identifier` and `current_database()` name.
+#[must_use]
+pub fn pg_server_id(system_identifier: &str, database: &str) -> String {
+    use sha2::{Digest as _, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(b"htui-server-v1\0");
+    hasher.update(system_identifier.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(database.as_bytes());
+    short_hex_8(&hasher.finalize())
+}
+
+/// Derives a fresh random 16-hex-char server identifier for an in-memory or lazy store.
+#[must_use]
+pub fn random_server_id() -> String {
+    use sha2::{Digest as _, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(b"htui-server-v1\0mem\0");
+    hasher.update(uuid::Uuid::now_v7().as_bytes());
+    short_hex_8(&hasher.finalize())
+}
+
+fn short_hex_8(digest: &[u8]) -> String {
+    let mut out = String::with_capacity(16);
+    for byte in &digest[..8] {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}

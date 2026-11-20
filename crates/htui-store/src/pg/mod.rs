@@ -112,6 +112,7 @@ pub struct PgStore {
     this_user: UserId,
     registration: Option<Registration>,
     below_target: Option<String>,
+    server_id: String,
 }
 
 /// What [`PgStore::connect`] found: a usable store plus the state of its schema.
@@ -256,6 +257,7 @@ impl PgStore {
         let pool = open_pool(dsn, connect_timeout, PoolSize::TUI, Session::ReadWrite).await?;
 
         let migrations = schema_state(&pool).await?;
+        let server_id = read_server_id(&pool).await?;
         let mut store = Self {
             pool,
             identity: identity.clone(),
@@ -263,6 +265,7 @@ impl PgStore {
             this_user: UserId::default(),
             registration: None,
             below_target: None,
+            server_id,
         };
         if migrations == MigrationState::UpToDate {
             store.below_target = tui_below_target(&store.pool).await?;
@@ -297,6 +300,7 @@ impl PgStore {
     ) -> core::result::Result<Self, HeadlessError> {
         let pool = open_pool(dsn, connect_timeout, pool, Session::ReadWrite).await?;
         headless_checks(&pool).await?;
+        let server_id = read_server_id(&pool).await?;
         let mut store = Self {
             pool,
             identity: identity.clone(),
@@ -304,6 +308,7 @@ impl PgStore {
             this_user: UserId::default(),
             registration: None,
             below_target: None,
+            server_id,
         };
         store.bootstrap().await?;
         Ok(store)
@@ -342,6 +347,13 @@ impl PgStore {
             pool.close().await;
             return Err(refusal);
         }
+        let server_id = match read_server_id(&pool).await {
+            Ok(id) => id,
+            Err(err) => {
+                pool.close().await;
+                return Err(err.into());
+            }
+        };
         let box_id = box_id.unwrap_or_default();
         Ok(Self {
             pool,
@@ -353,6 +365,7 @@ impl PgStore {
             this_user: UserId::default(),
             registration: None,
             below_target: None,
+            server_id,
         })
     }
 
@@ -384,6 +397,7 @@ impl PgStore {
             this_user: UserId::default(),
             registration: None,
             below_target: None,
+            server_id: htui_core::store::random_server_id(),
         })
     }
 
@@ -820,6 +834,13 @@ impl PgStore {
         self.below_target.as_deref()
     }
 
+    /// Stable short identifier derived from this Postgres cluster's `system_identifier` and
+    /// `current_database()`, scoping docker run resources to this database instance (`C-H1`).
+    #[must_use]
+    pub fn server_id(&self) -> &str {
+        &self.server_id
+    }
+
     /// Seeds, reads this machine's fingerprint and registers this box (plan D5, MOD-7 D1-D3).
     ///
     /// No file I/O: persisting a minted id back to `box.toml` is the caller's job, because only
@@ -930,6 +951,20 @@ fn map_read_only_connect(err: sqlx::Error) -> StoreError {
         ));
     }
     map_sqlx(err)
+}
+
+/// Derives the per-database server identifier from `pg_control_system()` and `current_database()`.
+async fn read_server_id(pool: &PgPool) -> Result<String> {
+    let row = sqlx::query!(
+        r#"SELECT system_identifier::text AS "system_identifier!", current_database()::text AS "database!" FROM pg_control_system()"#,
+    )
+    .fetch_one(pool)
+    .await
+    .map_err(map_sqlx)?;
+    Ok(htui_core::store::pg_server_id(
+        &row.system_identifier,
+        &row.database,
+    ))
 }
 
 /// Compares `_sqlx_migrations` against the embedded set (ANA-9 §5.0), creating the empty
