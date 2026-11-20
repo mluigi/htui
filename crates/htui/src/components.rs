@@ -19,10 +19,11 @@
 //!   on `0.0.0.0` or `127.0.0.1` is refused). The probe is advisory: the store re-checks the
 //!   stored ports on every write.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::io::{self, Read as _, Write as _};
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock, Weak};
 use std::time::Duration;
 
 use htui_core::compose::{
@@ -231,6 +232,25 @@ pub async fn serve_with_home(
     serve_with(backend, request, home, &RealOps).await
 }
 
+/// Per-workspace lock shared across [`serve`] and [`write_files`] (W-M2) so a `NewProject` task
+/// and the store loop's component requests never interleave read-set and `.htui/` rename for the
+/// same workspace. Dead entries are pruned when a new workspace is locked.
+fn workspace_lock(workspace: WorkspaceId) -> Arc<tokio::sync::Mutex<()>> {
+    static LOCKS: OnceLock<StdMutex<HashMap<WorkspaceId, Weak<tokio::sync::Mutex<()>>>>> =
+        OnceLock::new();
+    let mut map = LOCKS
+        .get_or_init(|| StdMutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(lock) = map.get(&workspace).and_then(Weak::upgrade) {
+        return lock;
+    }
+    map.retain(|_, weak| weak.strong_count() > 0);
+    let lock = Arc::new(tokio::sync::Mutex::new(()));
+    map.insert(workspace, Arc::downgrade(&lock));
+    lock
+}
+
 /// How long one workspace-folder metadata check or `.htui/` disk pass may wait before answering
 /// `probed: false` or [`FilesOutcome::Failed`] (reuses [`crate::store_worker::LIST_TIMEOUT`]).
 const DISK_TIMEOUT: Duration = crate::store_worker::LIST_TIMEOUT;
@@ -340,10 +360,7 @@ async fn serve_with(
             served.propose(*workspace, wanted).await
         }
         StoreRequest::AddComponent { new } => served.add(request, new).await,
-        StoreRequest::RemoveComponent { id } => match writer.remove_component(*id).await {
-            Ok(set) => Ok(served.changed(set, None).await),
-            Err(err) => Err(err),
-        },
+        StoreRequest::RemoveComponent { id } => served.remove(*id).await,
         StoreRequest::SetComponentUse {
             component,
             project,
@@ -386,8 +403,10 @@ impl<O: Ops> Served<'_, O> {
             .await
     }
 
-    /// `workspace`'s components read, then its files written (D11).
+    /// `workspace`'s components read, then its files written (D11), serialized per workspace
+    /// (W-M2).
     async fn read(&self, workspace: WorkspaceId) -> Result<ComponentsRead> {
+        let _guard = workspace_lock(workspace).lock_owned().await;
         let set = self
             .ops
             .workspace_components(self.writer, workspace)
@@ -402,15 +421,29 @@ impl<O: Ops> Served<'_, O> {
         ComponentsRead { set, folder, files }
     }
 
-    /// A write's answer: `set` (the rows after it) finished, and the row it added.
+    /// Re-reads `workspace`'s components and writes `.htui/` under the per-workspace lock (W-M2)
+    /// so `NewProject` (`write_files`) and component writes cannot interleave read-set and rename.
     ///
-    /// W-L1: the write already succeeded in the store, so a failing folder re-read becomes
-    /// `FilesOutcome::Failed` inside `ComponentsChanged` instead of failing the write.
-    async fn changed(&self, set: WorkspaceComponents, landed: Option<ComponentId>) -> StoreReply {
-        let read = match self.folder(set.workspace_id).await {
-            Ok(folder) => self.pack(set, folder).await,
+    /// W-L1: the write already succeeded in the store, so any failing post-write re-read becomes
+    /// `FilesOutcome::Failed` inside `ComponentsChanged` with `fallback` as the rows.
+    async fn reread_and_change(
+        &self,
+        workspace: WorkspaceId,
+        landed: Option<ComponentId>,
+        fallback: WorkspaceComponents,
+    ) -> StoreReply {
+        let _guard = workspace_lock(workspace).lock_owned().await;
+        let read = match self.ops.workspace_components(self.writer, workspace).await {
+            Ok(set) => match self.folder(set.workspace_id).await {
+                Ok(folder) => self.pack(set, folder).await,
+                Err(err) => ComponentsRead {
+                    set,
+                    folder: None,
+                    files: FilesOutcome::Failed(err.to_string()),
+                },
+            },
             Err(err) => ComponentsRead {
-                set,
+                set: fallback,
                 folder: None,
                 files: FilesOutcome::Failed(err.to_string()),
             },
@@ -471,27 +504,22 @@ impl<O: Ops> Served<'_, O> {
             }
         }
         let row = self.writer.add_component(new.clone()).await?;
-        match self
-            .ops
-            .workspace_components(self.writer, row.workspace_id)
-            .await
-        {
-            Ok(set) => Ok(self.changed(set, Some(row.id)).await),
-            Err(err) => Ok(StoreReply::ComponentsChanged(Box::new(ComponentsChange {
-                read: ComponentsRead {
-                    set: WorkspaceComponents {
-                        workspace_id: row.workspace_id,
-                        workspace_slug: String::new(),
-                        projects: Vec::new(),
-                        components: vec![row.clone()],
-                        uses: Vec::new(),
-                    },
-                    folder: None,
-                    files: FilesOutcome::Failed(err.to_string()),
-                },
-                landed: Some(row.id),
-            }))),
-        }
+        let fallback = WorkspaceComponents {
+            workspace_id: row.workspace_id,
+            workspace_slug: String::new(),
+            projects: Vec::new(),
+            components: vec![row.clone()],
+            uses: Vec::new(),
+        };
+        Ok(self
+            .reread_and_change(row.workspace_id, Some(row.id), fallback)
+            .await)
+    }
+
+    /// D12: removes `id`, then re-reads and writes `.htui/` under the per-workspace lock.
+    async fn remove(&self, id: ComponentId) -> Result<StoreReply> {
+        let set = self.writer.remove_component(id).await?;
+        Ok(self.reread_and_change(set.workspace_id, None, set).await)
     }
 
     /// D12: an own instance's ports are picked here (D10) from the component's; then the store's
@@ -523,7 +551,7 @@ impl<O: Ops> Served<'_, O> {
             .writer
             .set_component_use(component, project, use_)
             .await?;
-        Ok(self.changed(set, None).await)
+        Ok(self.reread_and_change(set.workspace_id, None, set).await)
     }
 
     /// `component`'s workspace and ports, looked for in the workspaces `project` is in.
@@ -611,7 +639,7 @@ pub async fn write_files(
     write_files_with(writer, workspace, this_box, home, &RealOps).await
 }
 
-/// [`write_files`] parameterized by [`Ops`].
+/// [`write_files`] parameterized by [`Ops`], serialized per workspace (W-M2).
 async fn write_files_with(
     writer: &Writer,
     workspace: WorkspaceId,
@@ -619,6 +647,7 @@ async fn write_files_with(
     home: Option<&Path>,
     ops: &impl Ops,
 ) -> Result<FilesOutcome> {
+    let _guard = workspace_lock(workspace).lock_owned().await;
     let set = ops.workspace_components(writer, workspace).await?;
     let folder = ops.folder(writer, workspace, this_box, home).await?;
     Ok(write_set_with(&set, folder.as_deref(), home, ops).await)
@@ -859,12 +888,13 @@ mod tests {
     };
     use htui_core::fixtures::ids;
     use htui_core::model::{
-        COMPONENT_SPEC_FORMAT, ComponentId, ComponentKind, ComponentPort, NewComponent, ProjectUse,
-        UseChoice, WorkspaceId,
+        COMPONENT_SPEC_FORMAT, ComponentId, ComponentKind, ComponentPort, NewComponent, NewProject,
+        NewWorkspace, ProjectId, ProjectUse, UseChoice, WorkspaceId,
     };
     use htui_core::secret::SecretScope;
     use htui_core::store::{
-        ComponentKindStore as _, MemStore, ReadStore as _, StoreError, component_name_taken,
+        ComponentKindStore as _, ComponentStore as _, MemStore, ReadStore as _, StoreError,
+        WriteStore as _, component_name_taken,
     };
     use htui_store::{Backend, CacheStore, DATABASE_UNREACHABLE};
 
@@ -2068,5 +2098,301 @@ mod tests {
         .await;
         let _ = release.send(());
         assert_eq!(outcome, expected_failed);
+    }
+
+    /// `Ops` that pauses inside `write_disk` (after reading `WorkspaceComponents`) until released,
+    /// so a test can interleave concurrent requests between read-set and rename (W-M2).
+    struct GateOnDisk {
+        entered: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+        release: tokio::sync::Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+    }
+
+    impl GateOnDisk {
+        fn new() -> (
+            Self,
+            tokio::sync::oneshot::Receiver<()>,
+            tokio::sync::oneshot::Sender<()>,
+        ) {
+            let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+            let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+            (
+                Self {
+                    entered: std::sync::Mutex::new(Some(entered_tx)),
+                    release: tokio::sync::Mutex::new(Some(release_rx)),
+                },
+                entered_rx,
+                release_tx,
+            )
+        }
+    }
+
+    impl Ops for GateOnDisk {
+        async fn workspace_components<'a>(
+            &'a self,
+            writer: &'a htui_store::Writer,
+            workspace: WorkspaceId,
+        ) -> Result<htui_core::model::WorkspaceComponents, StoreError> {
+            RealOps.workspace_components(writer, workspace).await
+        }
+
+        async fn folder<'a>(
+            &'a self,
+            writer: &'a htui_store::Writer,
+            workspace: WorkspaceId,
+            this_box: Option<htui_core::model::BoxId>,
+            home: Option<&'a Path>,
+        ) -> Result<Option<PathBuf>, StoreError> {
+            RealOps.folder(writer, workspace, this_box, home).await
+        }
+
+        async fn is_dir(&self, folder: PathBuf) -> bool {
+            RealOps.is_dir(folder).await
+        }
+
+        async fn write_disk(
+            &self,
+            folder: PathBuf,
+            wanted: Vec<(String, String)>,
+            home: Option<PathBuf>,
+        ) -> Result<FilesOutcome, StoreError> {
+            if let Some(entered) = self
+                .entered
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
+            {
+                let _ = entered.send(());
+            }
+            let release = self.release.lock().await.take().expect("gate called once");
+            let _ = release.await;
+            RealOps.write_disk(folder, wanted, home).await
+        }
+    }
+
+    async fn create_workspace_with_project(
+        bench: &Bench,
+        ws_slug: &str,
+        project_slug: &str,
+    ) -> (WorkspaceId, PathBuf) {
+        let writer = bench.backend.writer().expect("memory writer");
+        let user = bench.backend.this_user().await.expect("this user");
+        let ws = writer
+            .create_workspace(NewWorkspace {
+                id: WorkspaceId::new(),
+                slug: ws_slug.to_owned(),
+                name: ws_slug.to_owned(),
+                description: String::new(),
+                created_by: user,
+            })
+            .await
+            .expect("workspace created");
+        crate::hierarchy::create_linked_project(
+            &writer,
+            ws.id,
+            NewProject {
+                id: ProjectId::new(),
+                slug: project_slug.to_owned(),
+                name: project_slug.to_owned(),
+                description: String::new(),
+                created_by: user,
+            },
+        )
+        .await
+        .expect("project linked");
+        let folder = bench.home.path().join("workspaces").join(ws_slug);
+        std::fs::create_dir_all(&folder).expect("workspace folder");
+        (ws.id, folder)
+    }
+
+    /// W-M2: `write_files` (as `NewProject` calls it) and component requests serialize per
+    /// workspace across read-set -> rename so a stale `set` cannot overwrite a newer component's
+    /// `.htui/docker-compose.yml`, while a different workspace is never blocked.
+    #[tokio::test]
+    async fn write_files_and_component_writes_serialize_per_workspace() {
+        let bench = Bench::new();
+        let (ws_a, folder_a) = create_workspace_with_project(&bench, "race-a", "app-a").await;
+        let (ws_b, folder_b) = create_workspace_with_project(&bench, "race-b", "app-b").await;
+        let db = bench.new_in(ws_a, "postgres", "db").await;
+        bench.add(db).await;
+
+        let writer = bench.backend.writer().expect("memory writer");
+        let user = bench.backend.this_user().await.expect("this user");
+        crate::hierarchy::create_linked_project(
+            &writer,
+            ws_a,
+            NewProject {
+                id: ProjectId::new(),
+                slug: "api-a".to_owned(),
+                name: "API".to_owned(),
+                description: String::new(),
+                created_by: user,
+            },
+        )
+        .await
+        .expect("api linked");
+
+        let (gate, entered, release) = GateOnDisk::new();
+        let home_a = bench.home.path().to_path_buf();
+        let writer_a = writer.clone();
+        let task_write_files = tokio::spawn(async move {
+            write_files_with(&writer_a, ws_a, None, Some(&home_a), &gate).await
+        });
+
+        entered
+            .await
+            .expect("write_files_with pauses before rename");
+
+        let cache = bench.new_in(ws_a, "redis", "cache").await;
+        let backend_a = bench.backend.clone();
+        let home_add = bench.home.path().to_path_buf();
+        let task_add = tokio::spawn(async move {
+            serve_with(
+                &backend_a,
+                &StoreRequest::AddComponent {
+                    new: Box::new(cache),
+                },
+                Some(&home_add),
+                &RealOps,
+            )
+            .await
+        });
+
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        assert!(
+            !task_add.is_finished(),
+            "same-workspace component write must wait while write_files holds the workspace lock"
+        );
+
+        // A different workspace is never blocked while `ws_a` holds its lock.
+        let other = bench.new_in(ws_b, "postgres", "db-b").await;
+        let other_reply = tokio::time::timeout(
+            Duration::from_secs(2),
+            serve_with(
+                &bench.backend,
+                &StoreRequest::AddComponent {
+                    new: Box::new(other),
+                },
+                Some(bench.home.path()),
+                &RealOps,
+            ),
+        )
+        .await
+        .expect("different workspace completes without waiting");
+        let _ = changed(other_reply);
+        assert!(folder_b.join(HTUI_DIR).join(COMPOSE_FILE).is_file());
+
+        release.send(()).expect("release write_files_with");
+        let write_outcome = task_write_files
+            .await
+            .expect("write_files joins")
+            .expect("write_files ok");
+        assert!(matches!(write_outcome, FilesOutcome::Written { .. }));
+
+        let change = changed(task_add.await.expect("add joins"));
+        let expected_compose = compose_file(&change.read.set)
+            .expect("no clash")
+            .expect("compose present");
+        let on_disk_compose = text(&folder_a.join(HTUI_DIR).join(COMPOSE_FILE));
+        assert!(on_disk_compose.contains("db:"), "{on_disk_compose}");
+        assert!(on_disk_compose.contains("cache:"), "{on_disk_compose}");
+        assert_eq!(on_disk_compose, expected_compose);
+        assert!(folder_a.join(HTUI_DIR).join("api-a.env").is_file());
+    }
+
+    /// W-M2: `RemoveComponent` re-reads `WorkspaceComponents` under the per-workspace lock before
+    /// writing `.htui/`, so a project linked between `remove_component` committing and the lock
+    /// being acquired is never missing from `.htui/`.
+    #[tokio::test]
+    async fn remove_component_rereads_under_workspace_lock_against_concurrent_project_link() {
+        let bench = Bench::new();
+        let (ws, folder) = create_workspace_with_project(&bench, "race-rm", "app").await;
+        let db = bench.new_in(ws, "postgres", "db").await;
+        let db_id = db.id;
+        bench.add(db).await;
+        let cache = bench.new_in(ws, "redis", "cache").await;
+        bench.add(cache).await;
+
+        let (gate, entered, release) = GateOnDisk::new();
+        let backend_read = bench.backend.clone();
+        let home_read = bench.home.path().to_path_buf();
+        let task_read = tokio::spawn(async move {
+            serve_with(
+                &backend_read,
+                &StoreRequest::WorkspaceComponents(ws),
+                Some(&home_read),
+                &gate,
+            )
+            .await
+        });
+        entered.await.expect("read pauses before write_disk");
+
+        let backend_rm = bench.backend.clone();
+        let home_rm = bench.home.path().to_path_buf();
+        let task_rm = tokio::spawn(async move {
+            serve_with(
+                &backend_rm,
+                &StoreRequest::RemoveComponent { id: db_id },
+                Some(&home_rm),
+                &RealOps,
+            )
+            .await
+        });
+
+        let writer = bench.backend.writer().expect("memory writer");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            if writer
+                .workspace_components(ws)
+                .await
+                .expect("read")
+                .components
+                .len()
+                == 1
+            {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "remove_component did not commit in time"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(
+            !task_rm.is_finished(),
+            "remove_component waits for the workspace lock before writing .htui/"
+        );
+
+        let user = bench.backend.this_user().await.expect("this user");
+        crate::hierarchy::create_linked_project(
+            &writer,
+            ws,
+            NewProject {
+                id: ProjectId::new(),
+                slug: "api".to_owned(),
+                name: "API".to_owned(),
+                description: String::new(),
+                created_by: user,
+            },
+        )
+        .await
+        .expect("api linked while remove waits for lock");
+
+        release.send(()).expect("release read");
+        task_read.await.expect("read joins").expect("read ok");
+        let change = changed(task_rm.await.expect("remove joins"));
+        assert!(
+            change
+                .read
+                .set
+                .projects
+                .iter()
+                .any(|project| project.slug == "api"),
+            "re-read under the lock saw the concurrent project: {:?}",
+            change.read.set.projects
+        );
+        assert!(folder.join(HTUI_DIR).join("api.env").is_file());
+        let compose = text(&folder.join(HTUI_DIR).join(COMPOSE_FILE));
+        assert!(compose.contains("cache:"), "{compose}");
+        assert!(!compose.contains("db:"), "{compose}");
     }
 }
