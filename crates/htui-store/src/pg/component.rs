@@ -580,8 +580,14 @@ impl PgStore {
 
 impl ComponentStore for PgStore {
     async fn workspace_components(&self, workspace: WorkspaceId) -> Result<WorkspaceComponents> {
-        let mut conn = self.pool.acquire().await.map_err(map_sqlx)?;
-        workspace_components_on(&mut conn, workspace).await
+        let mut tx = self.pool.begin().await.map_err(map_sqlx)?;
+        sqlx::raw_sql("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            .execute(&mut *tx)
+            .await
+            .map_err(map_sqlx)?;
+        let rows = workspace_components_on(&mut tx, workspace).await?;
+        tx.commit().await.map_err(map_sqlx)?;
+        Ok(rows)
     }
 
     async fn component_host_ports(&self) -> Result<Vec<(u16, String)>> {
@@ -597,17 +603,16 @@ impl ComponentStore for PgStore {
     }
 
     async fn remove_component(&self, id: ComponentId) -> Result<WorkspaceComponents> {
-        let mut conn = self.pool.acquire().await.map_err(map_sqlx)?;
         let workspace = sqlx::query_scalar!(
             r#"DELETE FROM component WHERE id = $1
                RETURNING workspace_id AS "workspace_id: WorkspaceId""#,
             id.as_uuid(),
         )
-        .fetch_optional(&mut *conn)
+        .fetch_optional(&self.pool)
         .await
         .map_err(map_sqlx)?
         .ok_or_else(|| not_found("component", id))?;
-        workspace_components_on(&mut conn, workspace).await
+        self.workspace_components(workspace).await
     }
 
     async fn set_component_use(

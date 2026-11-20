@@ -565,3 +565,82 @@ async fn set_use_racing_a_component_remove_at_insert_answers_not_found() {
 
     db.drop_db().await;
 }
+
+/// S-L3: `workspace_components` reads in one `REPEATABLE READ READ ONLY` snapshot, so a writer
+/// committing a new component and its use row between the `component` and `component_use` queries
+/// never yields a dangling `use` whose component was not read.
+#[tokio::test]
+async fn workspace_components_reads_in_one_snapshot() {
+    let Some(db) = common::demo_db().await else {
+        return;
+    };
+    let other = PgStore::connect(&db.url, &db.identity)
+        .await
+        .expect("a second pool")
+        .store;
+    let postgres = kind(&db.store, "postgres").await;
+    let redis = kind(&db.store, "redis").await;
+    let db_row = db
+        .store
+        .add_component(new_of(&postgres, ids::WORKSPACE_PLATFORM, None, "db", 5432))
+        .await
+        .expect("add db");
+
+    // Hold ACCESS EXCLUSIVE on `component_use`: `other.workspace_components` completes its
+    // `workspace`, `project` and `component` queries (fixing its snapshot under REPEATABLE READ),
+    // then blocks before `SELECT ... FROM component_use`.
+    let mut tx = db.pool.begin().await.expect("begin");
+    sqlx::query("LOCK TABLE component_use IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *tx)
+        .await
+        .expect("lock component_use");
+
+    let mut handle =
+        tokio::spawn(async move { other.workspace_components(ids::WORKSPACE_PLATFORM).await });
+    assert!(
+        wait_for_lock_waiter(&db.pool, &handle).await,
+        "workspace_components should block on component_use"
+    );
+
+    let cache_id = ComponentId::new();
+    let cache_ports = serde_json::json!([{"container": "main", "port": "redis", "host": 6379}]);
+    sqlx::query(
+        "INSERT INTO component \
+             (id, workspace_id, project_id, name, kind_id, spec, spec_format, version, \
+              containers, services, ports) \
+         SELECT $1, $2, NULL, 'cache', k.id, k.spec, k.spec_format, '8', \
+                ARRAY['main'], '{}', $4 \
+           FROM component_kind k WHERE k.id = $3",
+    )
+    .bind(cache_id.as_uuid())
+    .bind(ids::WORKSPACE_PLATFORM.as_uuid())
+    .bind(redis.id.as_uuid())
+    .bind(cache_ports)
+    .execute(&mut *tx)
+    .await
+    .expect("insert cache");
+    sqlx::query(
+        "INSERT INTO component_use (component_id, workspace_id, project_id, mode) \
+         VALUES ($1, $2, $3, 'none')",
+    )
+    .bind(cache_id.as_uuid())
+    .bind(ids::WORKSPACE_PLATFORM.as_uuid())
+    .bind(ids::PROJECT_AGY.as_uuid())
+    .execute(&mut *tx)
+    .await
+    .expect("insert cache use");
+    tx.commit().await.expect("commit atomic cache + use");
+
+    let set = (&mut handle)
+        .await
+        .expect("join workspace_components")
+        .expect("workspace_components");
+    assert_eq!(set.components, [db_row], "snapshot before tx committed");
+    assert!(
+        set.uses.is_empty(),
+        "must not see a component_use row from after the snapshot: {:?}",
+        set.uses
+    );
+
+    db.drop_db().await;
+}
