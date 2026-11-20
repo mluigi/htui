@@ -227,6 +227,60 @@ pub async fn serve_with_home(
     request: &StoreRequest,
     home: Option<&Path>,
 ) -> Result<StoreReply> {
+    serve_with(backend, request, home, &RealOps).await
+}
+
+/// Hooks for post-write store reads so tests can inject a re-read failure after a write commits.
+trait Ops: Send + Sync {
+    /// Reads the workspace's components, uses and member projects.
+    fn workspace_components<'a>(
+        &'a self,
+        writer: &'a Writer,
+        workspace: WorkspaceId,
+    ) -> impl Future<Output = Result<WorkspaceComponents>> + Send + 'a;
+
+    /// Reads this box's folder for `workspace`.
+    fn folder<'a>(
+        &'a self,
+        writer: &'a Writer,
+        workspace: WorkspaceId,
+        this_box: Option<BoxId>,
+        home: Option<&'a Path>,
+    ) -> impl Future<Output = Result<Option<PathBuf>>> + Send + 'a;
+}
+
+/// Production [`Ops`]: reads straight from `writer` and `hierarchy`.
+struct RealOps;
+
+impl Ops for RealOps {
+    async fn workspace_components<'a>(
+        &'a self,
+        writer: &'a Writer,
+        workspace: WorkspaceId,
+    ) -> Result<WorkspaceComponents> {
+        writer.workspace_components(workspace).await
+    }
+
+    async fn folder<'a>(
+        &'a self,
+        writer: &'a Writer,
+        workspace: WorkspaceId,
+        this_box: Option<BoxId>,
+        home: Option<&'a Path>,
+    ) -> Result<Option<PathBuf>> {
+        Ok(hierarchy::snapshot(writer, workspace, this_box)
+            .await?
+            .and_then(|tree| hierarchy::workspace_root(&tree, home)))
+    }
+}
+
+/// [`serve_with_home`] parameterized by [`Ops`].
+async fn serve_with(
+    backend: &Backend,
+    request: &StoreRequest,
+    home: Option<&Path>,
+    ops: &impl Ops,
+) -> Result<StoreReply> {
     if !REQUEST_NAMES.contains(&request.name()) {
         return Err(StoreError::Backend(format!(
             "`{}` is not a components request",
@@ -242,6 +296,7 @@ pub async fn serve_with_home(
         writer: &writer,
         this_box,
         home,
+        ops,
     };
     let reply = match request {
         StoreRequest::WorkspaceComponents(workspace) => served
@@ -253,7 +308,7 @@ pub async fn serve_with_home(
         }
         StoreRequest::AddComponent { new } => served.add(request, new).await,
         StoreRequest::RemoveComponent { id } => match writer.remove_component(*id).await {
-            Ok(set) => served.changed(set, None).await,
+            Ok(set) => Ok(served.changed(set, None).await),
             Err(err) => Err(err),
         },
         StoreRequest::SetComponentUse {
@@ -281,46 +336,53 @@ fn refused(request: &StoreRequest, sentence: String) -> StoreReply {
 }
 
 /// One request's context: the backend, its writer, this box and the home.
-struct Served<'a> {
+struct Served<'a, O: Ops> {
     backend: &'a Backend,
     writer: &'a Writer,
     this_box: Option<BoxId>,
     home: Option<&'a Path>,
+    ops: &'a O,
 }
 
-impl Served<'_> {
+impl<O: Ops> Served<'_, O> {
     /// This box's folder for `workspace`; `None` with no row and no home, or for a workspace
     /// that does not exist.
     async fn folder(&self, workspace: WorkspaceId) -> Result<Option<PathBuf>> {
-        Ok(hierarchy::snapshot(self.writer, workspace, self.this_box)
-            .await?
-            .and_then(|tree| hierarchy::workspace_root(&tree, self.home)))
+        self.ops
+            .folder(self.writer, workspace, self.this_box, self.home)
+            .await
     }
 
     /// `workspace`'s components read, then its files written (D11).
     async fn read(&self, workspace: WorkspaceId) -> Result<ComponentsRead> {
-        let set = self.writer.workspace_components(workspace).await?;
-        self.finish(set).await
+        let set = self
+            .ops
+            .workspace_components(self.writer, workspace)
+            .await?;
+        let folder = self.folder(set.workspace_id).await?;
+        Ok(self.pack(set, folder).await)
     }
 
-    /// `set`, this box's folder for its workspace, and the files written from it.
-    async fn finish(&self, set: WorkspaceComponents) -> Result<ComponentsRead> {
-        let folder = self.folder(set.workspace_id).await?;
+    /// Writes `.htui/` from `set` and packs the [`ComponentsRead`].
+    async fn pack(&self, set: WorkspaceComponents, folder: Option<PathBuf>) -> ComponentsRead {
         let files = write_set(&set, folder.as_deref(), self.home).await;
-        Ok(ComponentsRead { set, folder, files })
+        ComponentsRead { set, folder, files }
     }
 
     /// A write's answer: `set` (the rows after it) finished, and the row it added.
-    async fn changed(
-        &self,
-        set: WorkspaceComponents,
-        landed: Option<ComponentId>,
-    ) -> Result<StoreReply> {
-        let read = self.finish(set).await?;
-        Ok(StoreReply::ComponentsChanged(Box::new(ComponentsChange {
-            read,
-            landed,
-        })))
+    ///
+    /// W-L1: the write already succeeded in the store, so a failing folder re-read becomes
+    /// `FilesOutcome::Failed` inside `ComponentsChanged` instead of failing the write.
+    async fn changed(&self, set: WorkspaceComponents, landed: Option<ComponentId>) -> StoreReply {
+        let read = match self.folder(set.workspace_id).await {
+            Ok(folder) => self.pack(set, folder).await,
+            Err(err) => ComponentsRead {
+                set,
+                folder: None,
+                files: FilesOutcome::Failed(err.to_string()),
+            },
+        };
+        StoreReply::ComponentsChanged(Box::new(ComponentsChange { read, landed }))
     }
 
     /// D10: `wanted` moved past every stored host port and, with the folder on this box, every
@@ -376,8 +438,27 @@ impl Served<'_> {
             }
         }
         let row = self.writer.add_component(new.clone()).await?;
-        let set = self.writer.workspace_components(row.workspace_id).await?;
-        self.changed(set, Some(row.id)).await
+        match self
+            .ops
+            .workspace_components(self.writer, row.workspace_id)
+            .await
+        {
+            Ok(set) => Ok(self.changed(set, Some(row.id)).await),
+            Err(err) => Ok(StoreReply::ComponentsChanged(Box::new(ComponentsChange {
+                read: ComponentsRead {
+                    set: WorkspaceComponents {
+                        workspace_id: row.workspace_id,
+                        workspace_slug: String::new(),
+                        projects: Vec::new(),
+                        components: vec![row.clone()],
+                        uses: Vec::new(),
+                    },
+                    folder: None,
+                    files: FilesOutcome::Failed(err.to_string()),
+                },
+                landed: Some(row.id),
+            }))),
+        }
     }
 
     /// D12: an own instance's ports are picked here (D10) from the component's; then the store's
@@ -409,7 +490,7 @@ impl Served<'_> {
             .writer
             .set_component_use(component, project, use_)
             .await?;
-        self.changed(set, None).await
+        Ok(self.changed(set, None).await)
     }
 
     /// `component`'s workspace and ports, looked for in the workspaces `project` is in.
@@ -721,8 +802,8 @@ mod tests {
     use htui_store::{Backend, CacheStore, DATABASE_UNREACHABLE};
 
     use super::{
-        ComponentsChange, ComponentsRead, FilesOutcome, REQUEST_NAMES, bound, bound_with,
-        serve_with_home, write_set,
+        ComponentsChange, ComponentsRead, FilesOutcome, Ops, REQUEST_NAMES, RealOps, bound,
+        bound_with, serve_with, serve_with_home, write_set,
     };
     use crate::store_worker::{self, StoreReply, StoreRequest};
 
@@ -1511,5 +1592,173 @@ mod tests {
             Err(StoreError::Backend(message)) => assert!(message.contains("project_types")),
             other => panic!("answered {other:?}"),
         }
+    }
+
+    /// Test `Ops` that fails `workspace_components` and/or `folder` after `skip_folders` calls.
+    struct FailingReread {
+        fail_reread: bool,
+        skip_folders: std::sync::atomic::AtomicUsize,
+        fail_folder: bool,
+    }
+
+    impl FailingReread {
+        fn on_reread() -> Self {
+            Self {
+                fail_reread: true,
+                skip_folders: std::sync::atomic::AtomicUsize::new(0),
+                fail_folder: false,
+            }
+        }
+
+        fn on_folder_after(skip_folders: usize) -> Self {
+            Self {
+                fail_reread: false,
+                skip_folders: std::sync::atomic::AtomicUsize::new(skip_folders),
+                fail_folder: true,
+            }
+        }
+    }
+
+    impl Ops for FailingReread {
+        async fn workspace_components<'a>(
+            &'a self,
+            writer: &'a htui_store::Writer,
+            workspace: WorkspaceId,
+        ) -> Result<htui_core::model::WorkspaceComponents, StoreError> {
+            if self.fail_reread {
+                return Err(StoreError::Unreachable("blip".to_owned()));
+            }
+            RealOps.workspace_components(writer, workspace).await
+        }
+
+        async fn folder<'a>(
+            &'a self,
+            writer: &'a htui_store::Writer,
+            workspace: WorkspaceId,
+            this_box: Option<htui_core::model::BoxId>,
+            home: Option<&'a Path>,
+        ) -> Result<Option<PathBuf>, StoreError> {
+            if self.fail_folder {
+                let left = self.skip_folders.load(std::sync::atomic::Ordering::SeqCst);
+                if left == 0 {
+                    return Err(StoreError::Unreachable("folder blip".to_owned()));
+                }
+                self.skip_folders
+                    .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            RealOps.folder(writer, workspace, this_box, home).await
+        }
+    }
+
+    /// W-L1: after `add_component`, `remove_component` or `set_component_use` commits `Ok`, a
+    /// failing post-write re-read answers `ComponentsChanged` with `landed` and
+    /// `FilesOutcome::Failed` instead of failing the write.
+    #[tokio::test]
+    async fn a_failing_reread_after_a_committed_write_still_answers_changed() {
+        let bench = Bench::new();
+        let db = bench.component("postgres", "db").await;
+        let db_id = db.id;
+
+        // 1. AddComponent whose post-write `workspace_components` re-read fails.
+        let reply = serve_with(
+            &bench.backend,
+            &StoreRequest::AddComponent {
+                new: Box::new(db.clone()),
+            },
+            Some(bench.home.path()),
+            &FailingReread::on_reread(),
+        )
+        .await;
+        let change = changed(reply);
+        assert_eq!(change.landed, Some(db_id));
+        assert_eq!(change.read.folder, None);
+        assert_eq!(
+            change.read.files,
+            FilesOutcome::Failed("store unreachable: blip".to_owned())
+        );
+        assert!(
+            bench
+                .read()
+                .await
+                .set
+                .components
+                .iter()
+                .any(|row| row.id == db_id),
+            "the add stood in the store"
+        );
+
+        // 2. AddComponent whose post-write `folder` re-read fails (first `folder` for `here()`
+        //    succeeds, post-write `folder` fails).
+        let cache = bench.component("redis", "cache").await;
+        let cache_id = cache.id;
+        let reply = serve_with(
+            &bench.backend,
+            &StoreRequest::AddComponent {
+                new: Box::new(cache),
+            },
+            Some(bench.home.path()),
+            &FailingReread::on_folder_after(1),
+        )
+        .await;
+        let change = changed(reply);
+        assert_eq!(change.landed, Some(cache_id));
+        assert_eq!(change.read.set.components.len(), 2);
+        assert_eq!(change.read.folder, None);
+        assert_eq!(
+            change.read.files,
+            FilesOutcome::Failed("store unreachable: folder blip".to_owned())
+        );
+
+        // 3. SetComponentUse whose post-write `folder` re-read fails.
+        let reply = serve_with(
+            &bench.backend,
+            &StoreRequest::SetComponentUse {
+                component: db_id,
+                project: ids::PROJECT_AGY,
+                to: UseChoice::Unused,
+            },
+            Some(bench.home.path()),
+            &FailingReread::on_folder_after(0),
+        )
+        .await;
+        let change = changed(reply);
+        assert_eq!(change.landed, None);
+        assert_eq!(
+            change.read.set.use_of(db_id, ids::PROJECT_AGY),
+            ProjectUse::Unused
+        );
+        assert_eq!(
+            change.read.files,
+            FilesOutcome::Failed("store unreachable: folder blip".to_owned())
+        );
+
+        // 4. RemoveComponent whose post-write `folder` re-read fails.
+        let reply = serve_with(
+            &bench.backend,
+            &StoreRequest::RemoveComponent { id: cache_id },
+            Some(bench.home.path()),
+            &FailingReread::on_folder_after(0),
+        )
+        .await;
+        let change = changed(reply);
+        assert_eq!(change.landed, None);
+        assert_eq!(change.read.set.components.len(), 1);
+        assert_eq!(
+            change.read.files,
+            FilesOutcome::Failed("store unreachable: folder blip".to_owned())
+        );
+
+        // 5. A plain read with a failing `folder` still propagates the store error.
+        let read_reply = serve_with(
+            &bench.backend,
+            &StoreRequest::WorkspaceComponents(ids::WORKSPACE_PLATFORM),
+            Some(bench.home.path()),
+            &FailingReread::on_folder_after(0),
+        )
+        .await;
+        assert!(
+            matches!(read_reply, Err(StoreError::Unreachable(_))),
+            "{read_reply:?}"
+        );
     }
 }
