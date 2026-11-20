@@ -3667,10 +3667,11 @@ pub trait WriteStore: ReadStore {
     ///    [`probe_of_another_box`](crate::model::probe_of_another_box);
     /// 6. a digest that is not `sha256:` and 64 lowercase hex is
     ///    [`image_digest_refused`](crate::model::image_digest_refused);
-    /// 7. an empty `Failed` error is
+    /// 7. a NUL in `arch` is [`has_nul`]`("box.arch")`;
+    /// 8. a blank `Failed` error is
     ///    [`probe_error_is_blank`](crate::model::probe_error_is_blank), one with a NUL
     ///    [`has_nul`]`("target.probe_error")`;
-    /// 8. [`record_box_probe`](Self::record_box_probe)'s own `Constraint`s.
+    /// 9. [`record_box_probe`](Self::record_box_probe)'s own `Constraint`s.
     ///
     /// `Probed` writes the bound box as [`record_box_probe`](Self::record_box_probe) does (its
     /// `box_tool` set replaced, never merged) plus `os_family` and `arch`, and on the target

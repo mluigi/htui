@@ -5586,6 +5586,9 @@ impl WriteStore for PgStore {
                         image_digest,
                     )));
                 }
+                if arch.contains('\0') {
+                    return Err(StoreError::Constraint(has_nul("box.arch")));
+                }
                 write_box_probe(&mut tx, child).await?;
                 sqlx::query!(
                     "UPDATE box SET os_family = $2, arch = $3 WHERE id = $1",
@@ -5599,7 +5602,7 @@ impl WriteStore for PgStore {
                 (None, Some(image_digest.as_str()))
             }
             TargetProbeOutcome::Failed { error } => {
-                if error.is_empty() {
+                if error.trim().is_empty() {
                     return Err(StoreError::Constraint(probe_error_is_blank(&target.name)));
                 }
                 if error.contains('\0') {

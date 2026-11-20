@@ -454,7 +454,7 @@ pub enum TargetProbeOutcome {
         /// `target.image_digest`: `sha256:` and 64 lowercase hex.
         image_digest: String,
     },
-    /// The probe failed: `target.probe_error`, never empty and with no NUL.
+    /// The probe failed: `target.probe_error`, never blank and with no NUL.
     Failed {
         /// Why.
         error: String,

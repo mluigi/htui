@@ -50546,15 +50546,17 @@ async fn record_target_probe_refusals_write_nothing<S: WriteStore>(store: &S) {
             &format!("the digest {digest:?}"),
         );
     }
-    // 7. An empty error, or one with a NUL.
-    constraint_exactly(
-        CASE,
-        store
-            .record_target_probe(&failed(target.id, probe_clock(10), ""))
-            .await,
-        &crate::model::probe_error_is_blank(&target.name),
-        "an empty error",
-    );
+    // 7. A blank error (empty or whitespace only), or one with a NUL; or a NUL in arch.
+    for blank in ["", "   ", "\t\n"] {
+        constraint_exactly(
+            CASE,
+            store
+                .record_target_probe(&failed(target.id, probe_clock(10), blank))
+                .await,
+            &crate::model::probe_error_is_blank(&target.name),
+            &format!("a blank error {blank:?}"),
+        );
+    }
     constraint_exactly(
         CASE,
         store
@@ -50562,6 +50564,22 @@ async fn record_target_probe_refusals_write_nothing<S: WriteStore>(store: &S) {
             .await,
         &has_nul("target.probe_error"),
         "an error with a NUL",
+    );
+    let mut nul_arch = probed(
+        target.id,
+        child,
+        probe_clock(10),
+        vec![probed_tool("a", "1.0"), probed_tool("a", "1.1")],
+        "nul-arch",
+    );
+    if let TargetProbeOutcome::Probed { arch, .. } = &mut nul_arch.outcome {
+        *arch = "x86_64\u{0}".to_owned();
+    }
+    constraint_exactly(
+        CASE,
+        store.record_target_probe(&nul_arch).await,
+        &has_nul("box.arch"),
+        "an arch with a NUL",
     );
     // 8. record_box_probe's own Constraints: a repeated tool name, a malformed spec digest.
     let repeated = probed(

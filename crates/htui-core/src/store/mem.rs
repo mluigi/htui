@@ -13652,6 +13652,9 @@ impl State {
                         image_digest,
                     )));
                 }
+                if arch.contains('\0') {
+                    return Err(StoreError::Constraint(has_nul("box.arch")));
+                }
                 self.record_box_probe(child, now)?;
                 let row = self
                     .boxes
@@ -13670,7 +13673,7 @@ impl State {
                 Ok(row.clone())
             }
             TargetProbeOutcome::Failed { error } => {
-                if error.is_empty() {
+                if error.trim().is_empty() {
                     return Err(StoreError::Constraint(probe_error_is_blank(&target.name)));
                 }
                 if error.contains('\0') {
