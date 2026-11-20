@@ -470,8 +470,21 @@ where
                 return Ok(Vec::new());
             }
         };
+        self.sweep_held_runs(&held).await
+    }
+
+    /// MOD-44 R1 C-M2: [`Self::sweep_run_hosts`] over a `held` list the caller already read, so
+    /// the run-host sweep reads `targets.held()` before building a `Kit` and skips building one
+    /// when `held` is empty or fails.
+    ///
+    /// # Errors
+    /// The store's own.
+    pub async fn sweep_held_runs(&self, held: &[RunId]) -> Result<Vec<RunId>, EngineError> {
+        if self.parts.targets.is_none() || held.is_empty() {
+            return Ok(Vec::new());
+        }
         let mut released = Vec::new();
-        for run in held {
+        for &run in held {
             let gone = self
                 .parts
                 .store

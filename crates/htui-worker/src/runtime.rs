@@ -331,6 +331,8 @@ struct Shared<P: ReplySink> {
     /// MOD-44 P33: one run-host sweep at a time ([`run_host_sweep`]), on a task of its own, so a
     /// slow docker never holds the next tick.
     run_host_sweeping: AtomicBool,
+    /// MOD-44 R1 C-M2: the run-host arm's last `held()` failed ([`Shared::run_host_held_failed`]).
+    run_host_failing: AtomicBool,
     /// MOD-166 D8: when the last memory sweep started, and the pins it found unchanged
     /// ([`PinMemo`]).
     memory_sweep: StdMutex<(Option<tokio::time::Instant>, PinMemo)>,
@@ -409,6 +411,28 @@ impl<P: ReplySink> Shared<P> {
         let ended = self.queue_failing.swap(false, Ordering::SeqCst);
         if ended {
             tracing::info!("the queue runner reads its store again");
+        }
+        ended
+    }
+
+    /// MOD-44 R1 C-M2: `targets.held()` failed, so a box with the docker CLI installed and no
+    /// reachable daemon warns once per streak and logs later ticks at `debug`.
+    fn run_host_held_failed(&self, why: &str) -> bool {
+        let first = !self.run_host_failing.swap(true, Ordering::SeqCst);
+        if first {
+            tracing::warn!(%why, "listing the runs' places on this box's targets failed; nothing is released");
+        } else {
+            tracing::debug!(%why, "listing the runs' places on this box's targets failed again");
+        }
+        first
+    }
+
+    /// MOD-44 R1 C-M2: `targets.held()` answered again, ending a [`Self::run_host_held_failed`]
+    /// streak.
+    fn run_host_held_ok(&self) -> bool {
+        let ended = self.run_host_failing.swap(false, Ordering::SeqCst);
+        if ended {
+            tracing::info!("this box's targets answer again");
         }
         ended
     }
@@ -1622,6 +1646,7 @@ impl<H: htui_core::store::WorkerHost, P: ReplySink> RunRuntime<H, P> {
                 cancel_grace: CANCEL_GRACE,
                 memory_sweeping: AtomicBool::new(false),
                 run_host_sweeping: AtomicBool::new(false),
+                run_host_failing: AtomicBool::new(false),
                 memory_sweep: StdMutex::new((None, PinMemo::new())),
                 memory_sweep_every: MEMORY_SWEEP_EVERY,
                 pin_probe: None,
@@ -2639,7 +2664,21 @@ fn run_host_sweep<H: htui_core::store::WorkerHost, P: ReplySink>(ctx: &TaskCtx<H
     let tag = Arc::clone(&ctx.tag);
     let handle = tokio::spawn(async move {
         let _swept = swept;
-        if ctx.shared.swept_targets().await.is_none() {
+        let server_gen = ctx.shared.server.load(Ordering::SeqCst);
+        let Some(targets) = ctx.shared.swept_targets().await else {
+            return;
+        };
+        let held = match Box::pin(targets.held()).await {
+            Ok(held) => {
+                ctx.shared.run_host_held_ok();
+                held
+            }
+            Err(why) => {
+                ctx.shared.run_host_held_failed(&why);
+                return;
+            }
+        };
+        if held.is_empty() || ctx.shared.server.load(Ordering::SeqCst) != server_gen {
             return;
         }
         let kit = match Kit::read(&ctx.shared, &ctx.host, false).await {
@@ -2649,9 +2688,12 @@ fn run_host_sweep<H: htui_core::store::WorkerHost, P: ReplySink>(ctx: &TaskCtx<H
                 return;
             }
         };
+        if ctx.shared.server.load(Ordering::SeqCst) != server_gen {
+            return;
+        }
         let driver = |candidate: &SnapshotCandidate, _key: &SessionKey<'_>| kit.driver(candidate);
         let engine = kit.engine(&driver);
-        match Box::pin(engine.sweep_run_hosts()).await {
+        match Box::pin(engine.sweep_held_runs(&held)).await {
             Ok(released) if released.is_empty() => {}
             Ok(released) => tracing::info!(
                 released = released.len(),
@@ -5331,8 +5373,9 @@ mod tests {
 #[cfg(test)]
 mod queue_store_errors {
     use std::collections::BTreeMap;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex as StdMutex, OnceLock, PoisonError};
+    use std::time::Duration;
 
     use chrono::{DateTime, Utc};
     use htui_agent::registry::DriverFactory;
@@ -5381,6 +5424,7 @@ mod queue_store_errors {
         /// runs, as by a `queue_item` that commits between `admit`'s entry read and its close.
         queue_before_close: Arc<StdMutex<Option<LateEntry>>>,
         seen: Arc<StdMutex<Vec<(&'static str, bool)>>>,
+        agents_reads: Arc<AtomicUsize>,
         shared: Arc<OnceLock<Arc<Shared<Quiet>>>>,
     }
 
@@ -5429,6 +5473,7 @@ mod queue_store_errors {
             WorkerHost::box_profile(&self.inner, id).await
         }
         async fn agents(&self) -> Result<Vec<AgentSummary>> {
+            self.agents_reads.fetch_add(1, Ordering::SeqCst);
             WorkerHost::agents(&self.inner).await
         }
         async fn box_row(&self, id: BoxId) -> Result<Option<BoxRow>> {
@@ -5568,6 +5613,7 @@ mod queue_store_errors {
             no_project: Arc::default(),
             queue_before_close: Arc::default(),
             seen: Arc::default(),
+            agents_reads: Arc::default(),
             shared: Arc::default(),
         };
         let _ = host.shared.set(Arc::clone(&runtime.shared));
@@ -5844,6 +5890,89 @@ mod queue_store_errors {
             None,
             "a sweep that read every entry and admits none closes it (CLOSE 3)"
         );
+    }
+
+    #[tokio::test]
+    async fn run_host_sweep_checks_held_before_reading_kit() {
+        use htui_core::model::{BoxEdit, Executor, RunStatus};
+        use htui_core::store::{CasOutcome, WriteStore as _};
+        use htui_orch::fake::{FakeIsolator, FakeTargets, FakeVerifier};
+        use htui_orch::target::ops::TargetOps;
+
+        let store = MemStore::demo();
+        store
+            .finish_run(ids::RUN_2, RunStatus::Cancelled, None, Utc::now())
+            .await
+            .expect("cancel seeded queued run");
+        let version = store
+            .boxes()
+            .await
+            .expect("boxes")
+            .into_iter()
+            .find(|record| record.row.id == ids::BOX)
+            .expect("fixture box")
+            .row
+            .edit_version;
+        let edited = store
+            .edit_box(
+                ids::BOX,
+                version,
+                BoxEdit {
+                    executor: Some(Executor::Worker),
+                    ..BoxEdit::default()
+                },
+            )
+            .await
+            .expect("set executor");
+        assert!(matches!(edited, CasOutcome::Applied(_)));
+
+        let targets = Arc::new(FakeTargets::new());
+        let mut runtime = RunRuntime::with_parts(
+            Arc::new(FakeIsolator::new()) as Arc<dyn htui_orch::Isolator>,
+            Arc::new(FakeVerifier::new()),
+            DriverFactory::new(),
+        )
+        .with_role(super::Role::Worker)
+        .with_sweep_every(Duration::from_secs(3600))
+        .with_targets(Arc::clone(&targets) as Arc<dyn TargetOps>);
+
+        let host = Failing {
+            inner: Backend::memory(store.clone()),
+            fail: Arc::default(),
+            no_project: Arc::default(),
+            queue_before_close: Arc::default(),
+            seen: Arc::default(),
+            agents_reads: Arc::default(),
+            shared: Arc::default(),
+        };
+        let _ = host.shared.set(Arc::clone(&runtime.shared));
+
+        targets.refuse_held("cannot connect to docker");
+        runtime.sweep_with(&host, &Quiet);
+        assert!(runtime.settle(Duration::from_secs(5)).await.is_empty());
+        assert_eq!(
+            host.agents_reads.load(Ordering::SeqCst),
+            0,
+            "Kit::read must not run when held() fails"
+        );
+
+        runtime.sweep_with(&host, &Quiet);
+        assert!(runtime.settle(Duration::from_secs(5)).await.is_empty());
+        assert_eq!(
+            host.agents_reads.load(Ordering::SeqCst),
+            0,
+            "Kit::read must not run when held() is empty"
+        );
+
+        targets.hold(ids::RUN_3);
+        runtime.sweep_with(&host, &Quiet);
+        assert!(runtime.settle(Duration::from_secs(5)).await.is_empty());
+        assert_eq!(
+            host.agents_reads.load(Ordering::SeqCst),
+            1,
+            "Kit::read runs once held() answers a run"
+        );
+        assert_eq!(targets.released(), [ids::RUN_3]);
     }
 }
 

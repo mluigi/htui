@@ -555,3 +555,89 @@ async fn missing_docker_case() {
     assert_eq!(logs.lines_at(" WARN "), Vec::<String>::new());
     assert_eq!(logs.lines_at(" ERROR "), Vec::<String>::new());
 }
+
+/// Set in the child [`a_failing_held_warns_once_then_debugs`] runs itself in.
+const WARN_STREAK_CHILD: &str = "HTUI_RUN_HOSTS_WARN_STREAK_CHILD";
+
+/// MOD-44 R1 C-M2: a failing `held()` (such as a docker CLI on a box with no daemon) warns once
+/// per streak and logs subsequent failures at `debug`, warning again only after `held()` succeeds.
+#[test]
+fn a_failing_held_warns_once_then_debugs() {
+    const NAME: &str = "run_hosts::a_failing_held_warns_once_then_debugs";
+    if std::env::var_os(WARN_STREAK_CHILD).is_none() {
+        let out = std::process::Command::new(std::env::current_exe().expect("this test binary"))
+            .args(["--exact", NAME, "--nocapture", "--test-threads=1"])
+            .env(WARN_STREAK_CHILD, "1")
+            .output()
+            .expect("the child runs");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && stdout.contains("test result: ok. 1 passed"),
+            "the child: {}\n{stdout}\n{}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        return;
+    }
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("a runtime")
+        .block_on(failing_held_warn_streak_case());
+}
+
+async fn failing_held_warn_streak_case() {
+    let store = quiet_demo().await;
+    executor(&store, Executor::Worker).await;
+    let targets = Arc::new(FakeTargets::new());
+    let mut runtime = RunRuntime::with_parts(
+        Arc::new(FakeIsolator::new()) as Arc<dyn Isolator>,
+        Arc::new(FakeVerifier::new()),
+        DriverFactory::new(),
+    )
+    .with_role(Role::Worker)
+    .with_sweep_every(Duration::from_secs(3600))
+    .with_targets(Arc::clone(&targets) as Arc<dyn TargetOps>);
+
+    let logs = LogBuffer::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer({
+            let logs = logs.clone();
+            move || logs.clone()
+        })
+        .with_ansi(false)
+        .with_max_level(tracing::Level::DEBUG)
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+
+    targets.refuse_held("cannot connect to the Docker daemon");
+    sweep(&mut runtime, &store).await;
+    assert_eq!(logs.lines_at(" WARN ").len(), 1, "first failure warns");
+
+    targets.refuse_held("cannot connect to the Docker daemon");
+    sweep(&mut runtime, &store).await;
+    assert_eq!(
+        logs.lines_at(" WARN ").len(),
+        1,
+        "second failure in the same streak stays at debug: {:?}",
+        logs.lines_at(" WARN ")
+    );
+    assert!(
+        logs.lines_at(" DEBUG ")
+            .iter()
+            .any(|line| line.contains("cannot connect to the Docker daemon")),
+        "subsequent failure goes to debug: {:?}",
+        logs.lines_at(" DEBUG ")
+    );
+
+    // Recovery ends the streak, so a later failure warns once more.
+    sweep(&mut runtime, &store).await;
+    assert_eq!(logs.lines_at(" WARN ").len(), 1);
+    targets.refuse_held("cannot connect to the Docker daemon");
+    sweep(&mut runtime, &store).await;
+    assert_eq!(
+        logs.lines_at(" WARN ").len(),
+        2,
+        "a new outage warns once again"
+    );
+}
