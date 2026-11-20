@@ -109,7 +109,10 @@ async fn an_input_on_stdin_gives_exactly_one_report_on_stdout() {
     assert_eq!(lines.len(), 1, "exactly one line: {stdout:?}");
     let report: ChildProbeReport = serde_json::from_str(lines[0]).expect("one JSON report");
     assert_eq!(report.protocol, CHILD_PROBE_PROTOCOL);
+    #[cfg(target_os = "linux")]
     assert_eq!(report.os_family, OsFamily::Linux);
+    #[cfg(target_os = "macos")]
+    assert_eq!(report.os_family, OsFamily::Macos);
     assert_eq!(report.arch, std::env::consts::ARCH);
     assert_eq!(report.htui_version, htui_store::HTUI_VERSION);
     assert_eq!(report.probe.htui_version, htui_store::HTUI_VERSION);
