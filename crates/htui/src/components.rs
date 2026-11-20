@@ -23,6 +23,7 @@ use std::collections::BTreeSet;
 use std::io::{self, Read as _, Write as _};
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use htui_core::compose::{
     COMPOSE_FILE, GENERATED_MARK, HTUI_DIR, compose_file, env_file_names, env_file_text,
@@ -230,7 +231,12 @@ pub async fn serve_with_home(
     serve_with(backend, request, home, &RealOps).await
 }
 
-/// Hooks for post-write store reads so tests can inject a re-read failure after a write commits.
+/// How long one workspace-folder metadata check or `.htui/` disk pass may wait before answering
+/// `probed: false` or [`FilesOutcome::Failed`] (reuses [`crate::store_worker::LIST_TIMEOUT`]).
+const DISK_TIMEOUT: Duration = crate::store_worker::LIST_TIMEOUT;
+
+/// Hooks for store reads and disk calls so tests can inject post-write re-read failures (W-L1)
+/// or hung mounts (W-M1).
 trait Ops: Send + Sync {
     /// Reads the workspace's components, uses and member projects.
     fn workspace_components<'a>(
@@ -247,9 +253,21 @@ trait Ops: Send + Sync {
         this_box: Option<BoxId>,
         home: Option<&'a Path>,
     ) -> impl Future<Output = Result<Option<PathBuf>>> + Send + 'a;
+
+    /// Whether `folder` is an existing directory on this box.
+    fn is_dir(&self, folder: PathBuf) -> impl Future<Output = bool> + Send;
+
+    /// Writes and sweeps `.htui/` on disk.
+    fn write_disk(
+        &self,
+        folder: PathBuf,
+        wanted: Vec<(String, String)>,
+        home: Option<PathBuf>,
+    ) -> impl Future<Output = Result<FilesOutcome>> + Send;
 }
 
-/// Production [`Ops`]: reads straight from `writer` and `hierarchy`.
+/// Production [`Ops`]: reads from `writer`/`hierarchy` and runs disk steps via `tokio::fs` /
+/// `spawn_blocking`.
 struct RealOps;
 
 impl Ops for RealOps {
@@ -271,6 +289,21 @@ impl Ops for RealOps {
         Ok(hierarchy::snapshot(writer, workspace, this_box)
             .await?
             .and_then(|tree| hierarchy::workspace_root(&tree, home)))
+    }
+
+    async fn is_dir(&self, folder: PathBuf) -> bool {
+        tokio::fs::metadata(folder)
+            .await
+            .is_ok_and(|meta| meta.is_dir())
+    }
+
+    async fn write_disk(
+        &self,
+        folder: PathBuf,
+        wanted: Vec<(String, String)>,
+        home: Option<PathBuf>,
+    ) -> Result<FilesOutcome> {
+        blocking(move || on_disk(&folder, &wanted, home.as_deref())).await
     }
 }
 
@@ -365,7 +398,7 @@ impl<O: Ops> Served<'_, O> {
 
     /// Writes `.htui/` from `set` and packs the [`ComponentsRead`].
     async fn pack(&self, set: WorkspaceComponents, folder: Option<PathBuf>) -> ComponentsRead {
-        let files = write_set(&set, folder.as_deref(), self.home).await;
+        let files = write_set_with(&set, folder.as_deref(), self.home, self.ops).await;
         ComponentsRead { set, folder, files }
     }
 
@@ -392,7 +425,7 @@ impl<O: Ops> Served<'_, O> {
         workspace: WorkspaceId,
         wanted: &[ComponentPort],
     ) -> Result<StoreReply> {
-        let probed = here(self.folder(workspace).await?).await;
+        let probed = here(self.folder(workspace).await?, self.ops).await;
         Ok(match self.pick(wanted, probed).await? {
             Ok(ports) => StoreReply::ComponentPortsProposed { ports, probed },
             Err(sentence) => StoreReply::Failed {
@@ -426,7 +459,7 @@ impl<O: Ops> Served<'_, O> {
         request: &StoreRequest,
         new: &htui_core::model::NewComponent,
     ) -> Result<StoreReply> {
-        if here(self.folder(new.workspace_id).await?).await {
+        if here(self.folder(new.workspace_id).await?, self.ops).await {
             let hosts: Vec<u16> = new.ports.iter().map(|port| port.host).collect();
             if let Some(port) =
                 blocking(move || hosts.into_iter().find(|host| bound(*host))).await?
@@ -478,7 +511,7 @@ impl<O: Ops> Served<'_, O> {
                 // own words, before it reads the ports.
                 None => ProjectUse::Own(Vec::new()),
                 Some((workspace, ports)) => {
-                    let probed = here(self.folder(workspace).await?).await;
+                    let probed = here(self.folder(workspace).await?, self.ops).await;
                     match self.pick(&ports, probed).await? {
                         Ok(ports) => ProjectUse::Own(ports),
                         Err(sentence) => return Ok(refused(request, sentence)),
@@ -519,13 +552,14 @@ impl<O: Ops> Served<'_, O> {
 }
 
 /// Whether `folder` is a directory on this box (D10: only then do the components run here).
-async fn here(folder: Option<PathBuf>) -> bool {
-    match folder {
-        Some(folder) => tokio::fs::metadata(folder)
-            .await
-            .is_ok_and(|meta| meta.is_dir()),
-        None => false,
-    }
+/// Bounded by [`DISK_TIMEOUT`] so a hung mount answers `false` (`probed: false`).
+async fn here(folder: Option<PathBuf>, ops: &impl Ops) -> bool {
+    let Some(folder) = folder else {
+        return false;
+    };
+    tokio::time::timeout(DISK_TIMEOUT, ops.is_dir(folder))
+        .await
+        .unwrap_or(false)
 }
 
 /// `work` under `spawn_blocking` (`R-NF-3`); a panic or a cancel is a `Backend` error.
@@ -574,20 +608,52 @@ pub async fn write_files(
     this_box: Option<BoxId>,
     home: Option<&Path>,
 ) -> Result<FilesOutcome> {
-    let set = writer.workspace_components(workspace).await?;
-    let folder = hierarchy::snapshot(writer, workspace, this_box)
-        .await?
-        .and_then(|tree| hierarchy::workspace_root(&tree, home));
-    Ok(write_set(&set, folder.as_deref(), home).await)
+    write_files_with(writer, workspace, this_box, home, &RealOps).await
+}
+
+/// [`write_files`] parameterized by [`Ops`].
+async fn write_files_with(
+    writer: &Writer,
+    workspace: WorkspaceId,
+    this_box: Option<BoxId>,
+    home: Option<&Path>,
+    ops: &impl Ops,
+) -> Result<FilesOutcome> {
+    let set = ops.workspace_components(writer, workspace).await?;
+    let folder = ops.folder(writer, workspace, this_box, home).await?;
+    Ok(write_set_with(&set, folder.as_deref(), home, ops).await)
 }
 
 /// D11 over rows already read: nothing is written for a component from a newer htui or a
 /// compose file the rows cannot make; else the files are generated and written under
 /// `spawn_blocking`.
+#[cfg(test)]
 async fn write_set(
     set: &WorkspaceComponents,
     folder: Option<&Path>,
     home: Option<&Path>,
+) -> FilesOutcome {
+    write_set_with(set, folder, home, &RealOps).await
+}
+
+/// [`write_set`] parameterized by [`Ops`], bounded by [`DISK_TIMEOUT`].
+async fn write_set_with(
+    set: &WorkspaceComponents,
+    folder: Option<&Path>,
+    home: Option<&Path>,
+    ops: &impl Ops,
+) -> FilesOutcome {
+    write_set_within(set, folder, home, DISK_TIMEOUT, ops).await
+}
+
+/// [`write_set_with`] over a chosen timeout bound, so a test can bound a stuck blocking thread
+/// without waiting [`DISK_TIMEOUT`] (W-M1).
+async fn write_set_within(
+    set: &WorkspaceComponents,
+    folder: Option<&Path>,
+    home: Option<&Path>,
+    timeout: Duration,
+    ops: &impl Ops,
 ) -> FilesOutcome {
     let Some(folder) = folder else {
         return FilesOutcome::NoFolder(None);
@@ -617,11 +683,12 @@ async fn write_set(
             wanted.push((name.clone(), env_file_text(&set.workspace_slug, &env)));
         }
     }
-    let folder = folder.to_path_buf();
-    let home = home.map(Path::to_path_buf);
-    match blocking(move || on_disk(&folder, &wanted, home.as_deref())).await {
-        Ok(outcome) => outcome,
-        Err(err) => FilesOutcome::Failed(err.to_string()),
+    let folder_buf = folder.to_path_buf();
+    let home_buf = home.map(Path::to_path_buf);
+    match tokio::time::timeout(timeout, ops.write_disk(folder_buf, wanted, home_buf)).await {
+        Ok(Ok(outcome)) => outcome,
+        Ok(Err(err)) => FilesOutcome::Failed(err.to_string()),
+        Err(_) => FilesOutcome::Failed(format!("folder {} did not answer", shown(folder, home))),
     }
 }
 
@@ -802,8 +869,9 @@ mod tests {
     use htui_store::{Backend, CacheStore, DATABASE_UNREACHABLE};
 
     use super::{
-        ComponentsChange, ComponentsRead, FilesOutcome, Ops, REQUEST_NAMES, RealOps, bound,
-        bound_with, serve_with, serve_with_home, write_set,
+        ComponentsChange, ComponentsRead, DISK_TIMEOUT, FilesOutcome, Ops, REQUEST_NAMES, RealOps,
+        blocking, bound, bound_with, serve_with, serve_with_home, write_files_with, write_set,
+        write_set_within,
     };
     use crate::store_worker::{self, StoreReply, StoreRequest};
 
@@ -1648,6 +1716,19 @@ mod tests {
             }
             RealOps.folder(writer, workspace, this_box, home).await
         }
+
+        async fn is_dir(&self, folder: PathBuf) -> bool {
+            RealOps.is_dir(folder).await
+        }
+
+        async fn write_disk(
+            &self,
+            folder: PathBuf,
+            wanted: Vec<(String, String)>,
+            home: Option<PathBuf>,
+        ) -> Result<FilesOutcome, StoreError> {
+            RealOps.write_disk(folder, wanted, home).await
+        }
     }
 
     /// W-L1: after `add_component`, `remove_component` or `set_component_use` commits `Ok`, a
@@ -1760,5 +1841,232 @@ mod tests {
             matches!(read_reply, Err(StoreError::Unreachable(_))),
             "{read_reply:?}"
         );
+    }
+
+    /// Fake [`Ops`] whose disk calls (`is_dir` and `write_disk`) never return.
+    struct HungDisk;
+
+    impl Ops for HungDisk {
+        async fn workspace_components<'a>(
+            &'a self,
+            writer: &'a htui_store::Writer,
+            workspace: WorkspaceId,
+        ) -> Result<htui_core::model::WorkspaceComponents, StoreError> {
+            RealOps.workspace_components(writer, workspace).await
+        }
+
+        async fn folder<'a>(
+            &'a self,
+            writer: &'a htui_store::Writer,
+            workspace: WorkspaceId,
+            this_box: Option<htui_core::model::BoxId>,
+            home: Option<&'a Path>,
+        ) -> Result<Option<PathBuf>, StoreError> {
+            RealOps.folder(writer, workspace, this_box, home).await
+        }
+
+        async fn is_dir(&self, _folder: PathBuf) -> bool {
+            std::future::pending().await
+        }
+
+        async fn write_disk(
+            &self,
+            _folder: PathBuf,
+            _wanted: Vec<(String, String)>,
+            _home: Option<PathBuf>,
+        ) -> Result<FilesOutcome, StoreError> {
+            std::future::pending().await
+        }
+    }
+
+    /// W-M1: a hung `here()` metadata check times out at `DISK_TIMEOUT` and answers `probed: false`
+    /// without stalling the store worker loop.
+    #[tokio::test(start_paused = true)]
+    async fn hung_folder_metadata_times_out_as_unprobed() {
+        let bench = Bench::new();
+        let backend = bench.backend.clone();
+        let home = bench.home.path().to_path_buf();
+        let request = StoreRequest::ProposeComponentPorts {
+            workspace: ids::WORKSPACE_PLATFORM,
+            wanted: vec![port(5432)],
+        };
+        let call =
+            tokio::spawn(
+                async move { serve_with(&backend, &request, Some(&home), &HungDisk).await },
+            );
+
+        for _ in 0..5 {
+            tokio::task::yield_now().await;
+        }
+        tokio::time::advance(DISK_TIMEOUT - Duration::from_secs(1)).await;
+        for _ in 0..5 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            !call.is_finished(),
+            "still waiting one second before DISK_TIMEOUT"
+        );
+
+        tokio::time::advance(Duration::from_secs(2)).await;
+        let reply = call.await.expect("task joins").expect("proposal answers");
+        let StoreReply::ComponentPortsProposed { ports, probed } = reply else {
+            panic!("expected `ComponentPortsProposed`, got {reply:?}");
+        };
+        assert!(!probed);
+        assert_eq!(ports, [port(5432)]);
+
+        // `SetComponentUse(Own)` also probes `here()`, times out to `probed: false`, writes the
+        // use in the store, and then times out on `write_disk`.
+        let new = bench.component("postgres", "db").await;
+        let id = new.id;
+        bench.add(new).await;
+        let reply = serve_with(
+            &bench.backend,
+            &StoreRequest::SetComponentUse {
+                component: id,
+                project: ids::PROJECT_AGY,
+                to: UseChoice::Own,
+            },
+            Some(bench.home.path()),
+            &HungDisk,
+        )
+        .await;
+        let change = changed(reply);
+        assert!(matches!(
+            change.read.set.use_of(id, ids::PROJECT_AGY),
+            ProjectUse::Own(_)
+        ));
+        assert_eq!(
+            change.read.files,
+            FilesOutcome::Failed("folder ~/workspaces/platform did not answer".to_owned())
+        );
+    }
+
+    /// W-M1: a hung `.htui/` disk pass times out at `DISK_TIMEOUT` and answers
+    /// `FilesOutcome::Failed("folder ... did not answer")` while keeping store reads and writes
+    /// inline.
+    #[tokio::test(start_paused = true)]
+    async fn hung_folder_disk_write_times_out_with_failed_outcome() {
+        let bench = Bench::new();
+        let expected_failed =
+            FilesOutcome::Failed("folder ~/workspaces/platform did not answer".to_owned());
+
+        let reply = serve_with(
+            &bench.backend,
+            &StoreRequest::WorkspaceComponents(ids::WORKSPACE_PLATFORM),
+            Some(bench.home.path()),
+            &HungDisk,
+        )
+        .await
+        .expect("read answers");
+        let StoreReply::WorkspaceComponents(read) = reply else {
+            panic!("expected `WorkspaceComponents`, got {reply:?}");
+        };
+        assert_eq!(read.files, expected_failed);
+        assert_eq!(
+            read.files.told(Some(bench.home.path())),
+            ".htui/ files not written: folder ~/workspaces/platform did not answer"
+        );
+
+        let new = bench.component("postgres", "db").await;
+        let id = new.id;
+        let reply = serve_with(
+            &bench.backend,
+            &StoreRequest::AddComponent { new: Box::new(new) },
+            Some(bench.home.path()),
+            &HungDisk,
+        )
+        .await;
+        let change = changed(reply);
+        assert_eq!(change.landed, Some(id));
+        assert_eq!(change.read.files, expected_failed);
+        assert_eq!(bench.read().await.set.components.len(), 1);
+
+        let writer = bench.backend.writer().expect("memory writer");
+        let outcome = write_files_with(
+            &writer,
+            ids::WORKSPACE_PLATFORM,
+            None,
+            Some(bench.home.path()),
+            &HungDisk,
+        )
+        .await
+        .expect("write_files_with answers");
+        assert_eq!(outcome, expected_failed);
+
+        let reply = serve_with(
+            &bench.backend,
+            &StoreRequest::RemoveComponent { id },
+            Some(bench.home.path()),
+            &HungDisk,
+        )
+        .await;
+        let change = changed(reply);
+        assert_eq!(change.read.files, expected_failed);
+        assert!(bench.read().await.set.components.is_empty());
+    }
+
+    /// W-M1: a stuck `spawn_blocking` `.htui/` disk pass times out and answers
+    /// `FilesOutcome::Failed("folder ... did not answer")` without waiting on the blocked thread
+    /// (runs with real time because active `spawn_blocking` work inhibits Tokio's paused-time
+    /// auto-advance).
+    #[tokio::test]
+    async fn hung_blocking_disk_write_times_out_with_failed_outcome() {
+        struct HungBlocking(std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>);
+        impl Ops for HungBlocking {
+            async fn workspace_components<'a>(
+                &'a self,
+                writer: &'a htui_store::Writer,
+                workspace: WorkspaceId,
+            ) -> Result<htui_core::model::WorkspaceComponents, StoreError> {
+                RealOps.workspace_components(writer, workspace).await
+            }
+            async fn folder<'a>(
+                &'a self,
+                writer: &'a htui_store::Writer,
+                workspace: WorkspaceId,
+                this_box: Option<htui_core::model::BoxId>,
+                home: Option<&'a Path>,
+            ) -> Result<Option<PathBuf>, StoreError> {
+                RealOps.folder(writer, workspace, this_box, home).await
+            }
+            async fn is_dir(&self, folder: PathBuf) -> bool {
+                RealOps.is_dir(folder).await
+            }
+            async fn write_disk(
+                &self,
+                _folder: PathBuf,
+                _wanted: Vec<(String, String)>,
+                _home: Option<PathBuf>,
+            ) -> Result<FilesOutcome, StoreError> {
+                let held = self
+                    .0
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take()
+                    .expect("called once");
+                blocking(move || {
+                    let _ = held.recv();
+                    FilesOutcome::NoFolder(None)
+                })
+                .await
+            }
+        }
+
+        let bench = Bench::new();
+        let expected_failed =
+            FilesOutcome::Failed("folder ~/workspaces/platform did not answer".to_owned());
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let set = bench.read().await.set;
+        let outcome = write_set_within(
+            &set,
+            Some(&bench.folder()),
+            Some(bench.home.path()),
+            Duration::from_millis(50),
+            &HungBlocking(std::sync::Mutex::new(Some(held))),
+        )
+        .await;
+        let _ = release.send(());
+        assert_eq!(outcome, expected_failed);
     }
 }
