@@ -193,6 +193,9 @@ url                    = "2.5"
 # `ratatui` already has, so `Cargo.lock` does not move. Adds one crate; its two dependencies
 # (`ratatui`, `thiserror`) are already locked.
 rataflow               = { version = "0.1", default-features = false, features = ["crossterm"] }
+# MOD-117 M2 R1 (W-L3): probe local port availability with `bind` alone, without calling
+# `listen`. 0.6.5 is already in the lock through `tokio` and `reqwest`, so nothing new is compiled.
+socket2                = "0.6"
 
 [workspace.lints.rust]
 unsafe_code                   = "forbid"

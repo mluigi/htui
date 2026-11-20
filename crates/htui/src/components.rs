@@ -21,7 +21,7 @@
 
 use std::collections::BTreeSet;
 use std::io::{self, Read as _, Write as _};
-use std::net::{Ipv4Addr, TcpListener};
+use std::net::{Ipv4Addr, SocketAddrV4};
 use std::path::{Path, PathBuf};
 
 use htui_core::compose::{
@@ -420,12 +420,30 @@ async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) 
         .map_err(|err| StoreError::Backend(format!("the components' disk task failed: {err}")))
 }
 
-/// D10: whether something on this box holds `port`: a bind on `0.0.0.0:port` or on
-/// `127.0.0.1:port` is refused. Blocking (a few syscalls): call it under `spawn_blocking`.
+/// Probes `127.0.0.1:port` with `bind` alone (no `listen`: no firewall prompt on Windows, and a
+/// bind on `0.0.0.0:port` still conflicts on loopback).
+fn bind_probe(port: u16) -> io::Result<()> {
+    let socket = socket2::Socket::new(
+        socket2::Domain::IPV4,
+        socket2::Type::STREAM,
+        Some(socket2::Protocol::TCP),
+    )?;
+    let addr = SocketAddrV4::new(Ipv4Addr::LOCALHOST, port);
+    socket.bind(&addr.into())
+}
+
+/// D10: whether something on this box holds `port`: only `AddrInUse` counts as bound; another
+/// error (such as `PermissionDenied` on a privileged port) means "could not check", never "in
+/// use".
+fn bound_with(port: u16, probe: impl FnOnce(u16) -> io::Result<()>) -> bool {
+    matches!(probe(port), Err(err) if err.kind() == io::ErrorKind::AddrInUse)
+}
+
+/// D10: whether something on this box holds `port`: a loopback `bind` (without `listen`) hits
+/// `AddrInUse` for binds on `0.0.0.0:port` or `127.0.0.1:port`. Blocking (a few syscalls): call it
+/// under `spawn_blocking`.
 fn bound(port: u16) -> bool {
-    [Ipv4Addr::UNSPECIFIED, Ipv4Addr::LOCALHOST]
-        .into_iter()
-        .any(|ip| TcpListener::bind((ip, port)).is_err())
+    bound_with(port, bind_probe)
 }
 
 /// Writes `workspace`'s `.htui/` files from the rows as they are now (D11), in this box's folder
@@ -634,8 +652,8 @@ mod tests {
     use htui_store::{Backend, CacheStore, DATABASE_UNREACHABLE};
 
     use super::{
-        ComponentsChange, ComponentsRead, FilesOutcome, REQUEST_NAMES, bound, serve_with_home,
-        write_set,
+        ComponentsChange, ComponentsRead, FilesOutcome, REQUEST_NAMES, bound, bound_with,
+        serve_with_home, write_set,
     };
     use crate::store_worker::{self, StoreReply, StoreRequest};
 
@@ -1148,9 +1166,49 @@ mod tests {
         let taken = listener.local_addr().expect("its address").port();
         assert!(bound(taken));
 
+        let socket = socket2::Socket::new(
+            socket2::Domain::IPV4,
+            socket2::Type::STREAM,
+            Some(socket2::Protocol::TCP),
+        )
+        .expect("a tcp socket");
+        socket
+            .bind(&std::net::SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0).into())
+            .expect("binds 0.0.0.0 without listening");
+        let bound_only = socket
+            .local_addr()
+            .expect("its address")
+            .as_socket_ipv4()
+            .expect("ipv4")
+            .port();
+        assert!(bound(bound_only));
+
         let (ports, _) = bench.propose(taken).await;
 
         assert!(ports[0].host > taken, "{ports:?} moves past {taken}");
+    }
+
+    /// W-L3: only `AddrInUse` counts as bound; `PermissionDenied` (e.g. port 80) or another bind
+    /// error is "could not check", never "in use".
+    #[test]
+    fn only_addr_in_use_counts_as_bound() {
+        assert!(!bound_with(80, |_| Ok(())));
+        assert!(bound_with(80, |_| {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::AddrInUse,
+                "address in use",
+            ))
+        }));
+        for kind in [
+            std::io::ErrorKind::PermissionDenied,
+            std::io::ErrorKind::AddrNotAvailable,
+            std::io::ErrorKind::Other,
+        ] {
+            assert!(
+                !bound_with(80, |_| Err(std::io::Error::new(kind, "not checked"))),
+                "{kind:?} is not `in use`"
+            );
+        }
     }
 
     /// D10: without the folder on this box the components do not run here: only the stored
