@@ -237,6 +237,9 @@ pub(super) struct ComponentsView {
     rows: Cell<usize>,
     /// The question or told box over the tab; it holds the keys while up.
     question: Option<Question>,
+    /// The component whose remove or use write is in flight; `u` and `d` wait for its reply so
+    /// a second write cannot hit stale rows or supersede the first under `App::is_fresh`.
+    writing: Option<ComponentId>,
 }
 
 impl ComponentsView {
@@ -338,8 +341,11 @@ impl ComponentsView {
     }
 
     /// `u` (D13): on a project row, the selected workspace component's next use is sent; a
-    /// project-only one, or a workspace row, is told.
+    /// project-only one, or a workspace row, is told. Ignored while a write is in flight.
     fn cycle_use(&mut self, level: Level, ctx: &Ctx<'_>) {
+        if self.writing.is_some() {
+            return;
+        }
         let Level::Project(workspace, project) = level else {
             self.tell(USE_ON_A_PROJECT);
             return;
@@ -354,17 +360,22 @@ impl ComponentsView {
             self.tell(ONLY_THIS_PROJECT);
             return;
         }
-        let to = read.set.use_of(component.id, project).choice().next();
+        let id = component.id;
+        let to = read.set.use_of(id, project).choice().next();
+        self.writing = Some(id);
         ctx.request(StoreRequest::SetComponentUse {
-            component: component.id,
+            component: id,
             project,
             to,
         });
     }
 
     /// `d` (D13): asks before removing the selected component; at project level a workspace
-    /// component is told where it is removed.
+    /// component is told where it is removed. Ignored while a write is in flight.
     fn ask_remove(&mut self, level: Level) {
+        if self.writing.is_some() {
+            return;
+        }
         let Some(read) = self.set_of(level.workspace()) else {
             return;
         };
@@ -393,7 +404,10 @@ impl ComponentsView {
         let chord = ctx.pressed(&key);
         match (ctx.keys().actions(stack, chord).first().copied(), question) {
             (Some(Act::ConfirmYes), Question::Remove { id, .. }) => {
-                ctx.request(StoreRequest::RemoveComponent { id });
+                if self.writing.is_none() {
+                    self.writing = Some(id);
+                    ctx.request(StoreRequest::RemoveComponent { id });
+                }
             }
             (Some(Act::ConfirmYes | Act::ConfirmNo), _) => {}
             (_, question) => {
@@ -445,6 +459,9 @@ impl ComponentsView {
                 false
             }
             StoreReply::ComponentsChanged(change) => {
+                if change.landed.is_none() || change.landed == self.writing {
+                    self.writing = None;
+                }
                 let read = &change.read;
                 ctx.emit(Action::Error(read.files.told(home)));
                 self.held
@@ -459,9 +476,13 @@ impl ComponentsView {
                         }
                     }
                     REMOVE_COMPONENT => {
+                        self.writing = None;
+                        self.mark_stale();
                         self.tell(format!("The component was not removed: {message}"));
                     }
                     SET_COMPONENT_USE => {
+                        self.writing = None;
+                        self.mark_stale();
                         self.tell(format!("The use was not set: {message}"));
                     }
                     ADD_COMPONENT => {
@@ -1261,6 +1282,17 @@ mod tests {
     fn u_sends_the_next_use() {
         let (bench, mut view) = holding(set());
         let level = Level::Project(workspace(), agy());
+        let settle = |view: &mut ComponentsView| {
+            let _ = view.on_reply(
+                &StoreReply::ComponentsChanged(Box::new(ComponentsChange {
+                    read: read(set(), untouched()),
+                    landed: None,
+                })),
+                None,
+                &bench.ctx(PaneId::List),
+            );
+            let _ = bench.emit.take();
+        };
         // `cache` is agy's own: next is not used.
         bench.press(&mut view, level, "u", PaneId::List);
         let cache = set().components[0].id;
@@ -1272,6 +1304,7 @@ mod tests {
                 to: UseChoice::Unused,
             }])
         );
+        settle(&mut view);
         // `db` (third) is on the workspace's: next is own.
         bench.press(&mut view, level, "J", PaneId::List);
         bench.press(&mut view, level, "J", PaneId::List);
@@ -1284,6 +1317,7 @@ mod tests {
                 to: UseChoice::Own,
             }])
         );
+        settle(&mut view);
         // `cloud` is unused by agy: next is the workspace's.
         bench.press(&mut view, level, "K", PaneId::List);
         bench.press(&mut view, level, "u", PaneId::List);
@@ -1351,6 +1385,15 @@ mod tests {
             }])
         );
         assert!(!view.has_question());
+        let _ = view.on_reply(
+            &StoreReply::ComponentsChanged(Box::new(ComponentsChange {
+                read: read(set(), untouched()),
+                landed: None,
+            })),
+            None,
+            &bench.ctx(PaneId::List),
+        );
+        let _ = bench.emit.take();
         // A project's own component is removed at project level too.
         let level = Level::Project(workspace(), agy());
         for _ in 0..3 {
@@ -1510,5 +1553,101 @@ mod tests {
             None,
         );
         assert_eq!(body, Body::Empty(UNAVAILABLE, UNAVAILABLE_NEXT));
+    }
+
+    #[test]
+    fn u_and_d_wait_for_the_write_in_flight_and_reread_on_failure() {
+        let bench = Bench::new();
+        let mut view = ComponentsView::default();
+        let ctx = bench.ctx(PaneId::List);
+        view.mark_stale();
+        view.read_if_due(workspace(), &ctx);
+        assert_eq!(bench.requests().len(), 1);
+        let _ = view.on_reply(
+            &StoreReply::WorkspaceComponents(Box::new(read(set(), untouched()))),
+            None,
+            &ctx,
+        );
+        let _ = bench.emit.take();
+
+        // First `u` sends `SetComponentUse`; a second `u` and `d` are ignored while in flight.
+        let project = Level::Project(workspace(), agy());
+        bench.press(&mut view, project, "u", PaneId::List);
+        assert_eq!(bench.requests().len(), 1);
+        bench.press(&mut view, project, "u", PaneId::List);
+        assert!(bench.requests().is_empty(), "second `u` waits");
+        bench.press(&mut view, Level::Workspace(workspace()), "d", PaneId::List);
+        assert!(!view.has_question(), "`d` is ignored while `u` writes");
+
+        // An unrelated `AddComponent` reply (`landed: Some`) does not clear `writing`.
+        let _ = view.on_reply(
+            &StoreReply::ComponentsChanged(Box::new(ComponentsChange {
+                read: read(set(), untouched()),
+                landed: Some(ComponentId::new()),
+            })),
+            None,
+            &ctx,
+        );
+        let _ = bench.emit.take();
+        bench.press(&mut view, project, "u", PaneId::List);
+        assert!(bench.requests().is_empty());
+
+        // `Failed` clears `writing`, tells the error, and marks stale so `read_if_due` re-reads.
+        let _ = view.on_reply(
+            &StoreReply::Failed {
+                request: SET_COMPONENT_USE,
+                message: "port taken".to_owned(),
+            },
+            None,
+            &ctx,
+        );
+        assert_eq!(
+            view.question,
+            Some(Question::Told("The use was not set: port taken".to_owned()))
+        );
+        bench.press(&mut view, project, "n", PaneId::List);
+        view.read_if_due(workspace(), &ctx);
+        assert_eq!(
+            bench.sent(),
+            want(&[StoreRequest::WorkspaceComponents(workspace())]),
+            "failure marks the workspace stale for an immediate re-read"
+        );
+        let _ = view.on_reply(
+            &StoreReply::WorkspaceComponents(Box::new(read(set(), untouched()))),
+            None,
+            &ctx,
+        );
+        let _ = bench.emit.take();
+
+        // Now `d` -> `y` sends `RemoveComponent`; a second `d` or `u` waits until `ComponentsChanged`.
+        let ws = Level::Workspace(workspace());
+        bench.press(&mut view, ws, "d", PaneId::List);
+        bench.press(&mut view, ws, "y", PaneId::List);
+        assert_eq!(bench.requests().len(), 1);
+        bench.press(&mut view, ws, "d", PaneId::List);
+        assert!(!view.has_question(), "second `d` is ignored while removing");
+        bench.press(&mut view, project, "u", PaneId::List);
+        assert!(bench.requests().is_empty(), "`u` waits while removing");
+
+        let _ = view.on_reply(
+            &StoreReply::Failed {
+                request: REMOVE_COMPONENT,
+                message: "not found".to_owned(),
+            },
+            None,
+            &ctx,
+        );
+        assert_eq!(
+            view.question,
+            Some(Question::Told(
+                "The component was not removed: not found".to_owned()
+            ))
+        );
+        bench.press(&mut view, ws, "n", PaneId::List);
+        view.read_if_due(workspace(), &ctx);
+        assert_eq!(
+            bench.sent(),
+            want(&[StoreRequest::WorkspaceComponents(workspace())])
+        );
     }
 }

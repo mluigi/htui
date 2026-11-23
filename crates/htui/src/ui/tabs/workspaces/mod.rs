@@ -2643,4 +2643,44 @@ mod tests {
         assert_eq!(Entry::parse("nothing"), None);
         assert_eq!(Entry::parse("project:only-one"), None);
     }
+
+    #[tokio::test]
+    async fn failed_component_write_re_reads_components() {
+        let (bench, mut tab) = listed().await;
+        bench.key(&mut tab, "l");
+        let _ = bench.emit.take();
+        let store = MemStore::demo();
+        let set = {
+            use htui_core::store::ComponentStore as _;
+            store
+                .workspace_components(ids::WORKSPACE_GRAPHICS)
+                .await
+                .expect("a memory read")
+        };
+        let read = crate::components::ComponentsRead {
+            set,
+            folder: None,
+            files: crate::components::FilesOutcome::NoFolder(None),
+        };
+        tab.on_reply(
+            &StoreReply::WorkspaceComponents(Box::new(read)),
+            &mut bench.ctx(),
+        );
+        let _ = bench.emit.take();
+
+        tab.on_reply(
+            &StoreReply::Failed {
+                request: components::REMOVE_COMPONENT,
+                message: "not found".to_owned(),
+            },
+            &mut bench.ctx(),
+        );
+        assert!(
+            bench.requests().iter().any(|request| matches!(
+                request,
+                StoreRequest::WorkspaceComponents(id) if *id == ids::WORKSPACE_GRAPHICS
+            )),
+            "a failed remove re-reads the workspace's components"
+        );
+    }
 }
