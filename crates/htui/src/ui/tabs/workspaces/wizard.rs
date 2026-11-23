@@ -746,8 +746,7 @@ impl ComponentWizard {
             self.name = TextField::with_text(&self.free_name(&slug));
             self.focus = 0;
         }
-        if wanted == self.wanted
-            && (wanted.is_empty() || self.proposed.is_some() || self.proposing)
+        if wanted == self.wanted && (wanted.is_empty() || self.proposed.is_some() || self.proposing)
         {
             return WizardOutcome::Stay;
         }
@@ -937,7 +936,11 @@ impl ComponentWizard {
 
     /// The current step's lines, `width` cells wide, and the selected row's line index on list
     /// steps so the viewport scrolls with it.
-    fn body_with_selection(&self, width: u16, ctx: &Ctx<'_>) -> (Vec<Line<'static>>, Option<usize>) {
+    fn body_with_selection(
+        &self,
+        width: u16,
+        ctx: &Ctx<'_>,
+    ) -> (Vec<Line<'static>>, Option<usize>) {
         let theme = ctx.theme;
         match &self.catalogue {
             Catalogue::Reading => return (vec![Line::styled(READING, theme.dim)], None),
@@ -1019,8 +1022,8 @@ impl ComponentWizard {
             }
             Step::Services | Step::Clouds => {
                 let lines = self.toggle_lines(width, theme);
-                let selected = (!lines.is_empty())
-                    .then_some(self.tick_at.min(lines.len().saturating_sub(1)));
+                let selected =
+                    (!lines.is_empty()).then_some(self.tick_at.min(lines.len().saturating_sub(1)));
                 (lines, selected)
             }
             Step::NamePort => (self.name_port_lines(width, ctx), None),
@@ -1970,7 +1973,10 @@ mod tests {
             state: None,
         });
         let read = bench.text(&wizard);
-        assert_eq!(read[0], "catalogue not applied yet \u{b7} U update", "{read:#?}");
+        assert_eq!(
+            read[0], "catalogue not applied yet \u{b7} U update",
+            "{read:#?}"
+        );
         assert_eq!(
             ctx.keys()
                 .label(wizard.stack(), Act::WorkspacesUpdateCatalogue)
@@ -2062,8 +2068,7 @@ mod tests {
         let bench = Bench::new().await;
         let mut wizard = opened(&store, None).await;
         let draw = |wizard: &ComponentWizard| -> String {
-            let mut terminal =
-                Terminal::new(TestBackend::new(60, 8)).expect("test terminal");
+            let mut terminal = Terminal::new(TestBackend::new(60, 8)).expect("test terminal");
             let ctx = bench.ctx();
             terminal
                 .draw(|frame| wizard.render(frame, frame.area(), Focus::Focused, &ctx))

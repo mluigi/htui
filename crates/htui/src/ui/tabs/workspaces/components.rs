@@ -1702,8 +1702,7 @@ mod tests {
         let (bench, mut view) = holding(many);
         let level = Level::Workspace(workspace());
         let draw = |view: &ComponentsView| -> String {
-            let mut terminal =
-                Terminal::new(TestBackend::new(80, 5)).expect("test terminal");
+            let mut terminal = Terminal::new(TestBackend::new(80, 5)).expect("test terminal");
             let ctx = bench.ctx(PaneId::List);
             terminal
                 .draw(|frame| {
@@ -1770,8 +1769,8 @@ mod tests {
             body_text(ws, &rebound),
             format!("{NO_COMPONENTS} \u{b7} a adds one")
         );
-        let unbound = crate::keys::load_str("version = 2\n[workspaces]\nnew = []\n")
-            .expect("unbind loads");
+        let unbound =
+            crate::keys::load_str("version = 2\n[workspaces]\nnew = []\n").expect("unbind loads");
         assert_eq!(body_text(ws, &unbound), NO_COMPONENTS);
 
         assert!(

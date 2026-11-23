@@ -289,7 +289,10 @@ async fn the_chooser_offers_a_component() {
         detail.contains("name kind image:tag port status"),
         "switched to the components table:\n{frame}"
     );
-    assert!(detail.contains("postgres postgres postgres:18 5432"), "{frame}");
+    assert!(
+        detail.contains("postgres postgres postgres:18 5432"),
+        "{frame}"
+    );
     assert!(detail.contains(".htui/docker-compose.yml"), "{frame}");
     assert!(!detail.contains("folder on this box"), "{frame}");
     assert!(frame.contains("N new \u{b7} J/K component"), "{frame}");
