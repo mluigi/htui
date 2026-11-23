@@ -121,6 +121,9 @@ const REVIEW_HINT: HintSpec = &[
     Hint::Pair(Act::PaneScrollDown, Act::PaneScrollUp, "scroll"),
 ];
 
+/// The preview's keys while the add is out.
+const SENDING_HINT: HintSpec = &[Hint::Pair(Act::PaneScrollDown, Act::PaneScrollUp, "scroll")];
+
 /// With no catalogue: one answer.
 const CLOSE_HINT: HintSpec = &[Hint::One(Act::ConfirmNo, "close")];
 
@@ -510,6 +513,7 @@ impl ComponentWizard {
             Step::Type | Step::Kind | Step::Version => PICK_HINT,
             Step::Services | Step::Clouds => TOGGLE_HINT,
             Step::NamePort => FORM_HINT,
+            Step::Preview if self.sending => SENDING_HINT,
             Step::Preview => REVIEW_HINT,
         }
     }
@@ -649,8 +653,11 @@ impl ComponentWizard {
         WizardOutcome::Send(Box::new(StoreRequest::UpdateComponentCatalogue))
     }
 
-    /// `n`/`Esc`: the step before, or close on the first.
+    /// `n`/`Esc`: the step before, or close on the first; ignored while the add is out.
     fn back(&mut self) -> WizardOutcome {
+        if self.sending {
+            return WizardOutcome::Stay;
+        }
         self.error = None;
         match self.wizard.back() {
             Moved::Closed => WizardOutcome::Close,
@@ -1918,5 +1925,27 @@ mod tests {
                 .as_deref(),
             Some("U")
         );
+    }
+
+    #[tokio::test]
+    async fn esc_and_n_stay_on_preview_while_add_is_sending() {
+        let store = MemStore::demo();
+        let bench = Bench::new().await;
+        let (mut wizard, _) = at_preview(&bench, &store, None).await;
+        assert!(matches!(bench.key(&mut wizard, "esc"), WizardOutcome::Stay));
+        assert_eq!(wizard.step(), Step::Preview);
+        assert!(matches!(bench.key(&mut wizard, "n"), WizardOutcome::Stay));
+        assert_eq!(wizard.step(), Step::Preview);
+        assert_eq!(
+            bench.ctx().keys().hint(wizard.stack(), wizard.hint()),
+            "J/K scroll"
+        );
+
+        let _ = wizard.on_reply(&StoreReply::Failed {
+            request: ADD_COMPONENT,
+            message: "port in use".to_owned(),
+        });
+        assert!(matches!(bench.key(&mut wizard, "esc"), WizardOutcome::Stay));
+        assert_eq!(wizard.step(), Step::NamePort);
     }
 }
