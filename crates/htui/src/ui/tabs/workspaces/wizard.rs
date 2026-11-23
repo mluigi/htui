@@ -72,6 +72,9 @@ pub(super) const NEEDS_THE_DATABASE: &str = "the catalogue needs the database";
 /// Before the kinds arrive.
 const READING: &str = "reading the catalogue";
 
+/// Neutral top line while the catalogue is still being read or is unavailable.
+const CATALOGUE_LINE: &str = "component catalogue";
+
 /// While `U`'s update runs.
 const UPDATING: &str = "updating the catalogue\u{2026}";
 
@@ -488,7 +491,7 @@ impl ComponentWizard {
     /// The keys of the current step.
     pub(super) fn stack(&self) -> Stack<'static> {
         if !matches!(self.catalogue, Catalogue::Read(_)) {
-            return views::WORKSPACES_WIZARD_PICK;
+            return views::WORKSPACES_CONFIRM;
         }
         match self.step() {
             Step::Type | Step::Kind | Step::Version => views::WORKSPACES_WIZARD_PICK,
@@ -865,10 +868,13 @@ impl ComponentWizard {
         self.kind_at = self.kind_at.min(len.saturating_sub(1));
     }
 
-    /// The top line (D14): the catalogue's age and `U`, or the update's report, wrapped to
-    /// `width`.
+    /// The top line (D14): neutral until the catalogue is read, then the catalogue's age and `U`
+    /// (or the update's report), wrapped to `width`.
     fn top_lines(&self, width: u16, ctx: &Ctx<'_>) -> Vec<Line<'static>> {
         let theme = ctx.theme;
+        if !matches!(self.catalogue, Catalogue::Read(_)) {
+            return sentence(CATALOGUE_LINE, width, theme.dim);
+        }
         match (&self.report, self.updating) {
             (_, true) => sentence(UPDATING, width, theme.dim),
             (Some(Report::Ran(line)), false) => sentence(line, width, theme.dim),
@@ -1863,5 +1869,54 @@ mod tests {
         let (wizard, new) = at_preview(&bench, &store, Some(ids::PROJECT_AGY)).await;
         assert_eq!(new.project_id, Some(ids::PROJECT_AGY));
         assert!(wizard.title().ends_with("only agy"), "{}", wizard.title());
+    }
+
+    #[tokio::test]
+    async fn the_top_line_is_neutral_until_the_catalogue_reads() {
+        let store = MemStore::demo();
+        let bench = Bench::new().await;
+        let ctx = bench.ctx();
+        let (mut wizard, _) = ComponentWizard::new(platform(&store).await, None);
+        // While Reading: neither "not applied yet" nor `U update`, and the stack offers no `U`.
+        let reading = bench.text(&wizard);
+        assert!(
+            !reading[0].contains("not applied yet") && !reading[0].contains("update"),
+            "{reading:#?}"
+        );
+        assert_eq!(
+            ctx.keys()
+                .label(wizard.stack(), Act::WorkspacesUpdateCatalogue),
+            None
+        );
+
+        // When Unavailable: still neutral and no `U`.
+        let _ = wizard.on_reply(&StoreReply::Failed {
+            request: READ_NAME,
+            message: "store unreachable".to_owned(),
+        });
+        let unavailable = bench.text(&wizard);
+        assert!(
+            !unavailable[0].contains("not applied yet") && !unavailable[0].contains("update"),
+            "{unavailable:#?}"
+        );
+        assert_eq!(
+            ctx.keys()
+                .label(wizard.stack(), Act::WorkspacesUpdateCatalogue),
+            None
+        );
+
+        // Once Read with `state: None`: shows both "catalogue not applied yet" and `U update`.
+        let _ = wizard.on_reply(&StoreReply::ComponentKinds {
+            kinds: store.component_kinds().await.expect("a memory read"),
+            state: None,
+        });
+        let read = bench.text(&wizard);
+        assert_eq!(read[0], "catalogue not applied yet \u{b7} U update", "{read:#?}");
+        assert_eq!(
+            ctx.keys()
+                .label(wizard.stack(), Act::WorkspacesUpdateCatalogue)
+                .as_deref(),
+            Some("U")
+        );
     }
 }
