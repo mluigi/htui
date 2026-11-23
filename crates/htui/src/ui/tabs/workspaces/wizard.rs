@@ -680,6 +680,8 @@ impl ComponentWizard {
                     .is_some_and(|id| kinds.iter().any(|kind| kind.id == id))
                 {
                     self.kind_at = 0;
+                    self.kind = None;
+                    self.wizard.replan(plan(None));
                 }
             }
             Step::Kind => {
@@ -739,7 +741,9 @@ impl ComponentWizard {
             self.name = TextField::with_text(&self.free_name(&slug));
             self.focus = 0;
         }
-        if wanted == self.wanted {
+        if wanted == self.wanted
+            && (wanted.is_empty() || self.proposed.is_some() || self.proposing)
+        {
             return WizardOutcome::Stay;
         }
         self.port = TextField::with_text(
@@ -1947,5 +1951,57 @@ mod tests {
         });
         assert!(matches!(bench.key(&mut wizard, "esc"), WizardOutcome::Stay));
         assert_eq!(wizard.step(), Step::NamePort);
+    }
+
+    #[tokio::test]
+    async fn switching_types_clears_the_previous_kinds_crumbs() {
+        let store = MemStore::demo();
+        let bench = Bench::new().await;
+        let mut wizard = opened(&store, None).await;
+        // Choose `floci`, which adds `Step::Clouds`.
+        to_kind(&bench, &mut wizard, &store, "floci").await;
+        assert!(wizard.wizard.steps().contains(&Step::Clouds));
+        // Back to `Type` and pick `database`: `Clouds` leaves the crumbs before a database kind is chosen.
+        let _ = bench.key(&mut wizard, "esc");
+        let _ = bench.key(&mut wizard, "esc");
+        assert_eq!(wizard.step(), Step::Type);
+        for _ in 0..4 {
+            let _ = bench.key(&mut wizard, "k");
+        }
+        assert_eq!(wizard.component_type(), ComponentType::Database);
+        let _ = bench.key(&mut wizard, "enter");
+        assert_eq!(wizard.step(), Step::Kind);
+        assert!(
+            !wizard.wizard.steps().contains(&Step::Clouds),
+            "{:?}",
+            wizard.wizard.steps()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_port_proposal_retries_when_reentering_name_port() {
+        let store = MemStore::demo();
+        let bench = Bench::new().await;
+        let mut wizard = opened(&store, None).await;
+        to_kind(&bench, &mut wizard, &store, "postgres").await;
+        let first = bench.key(&mut wizard, "enter");
+        assert!(matches!(
+            first,
+            WizardOutcome::Send(ref request) if matches!(**request, StoreRequest::ProposeComponentPorts { .. })
+        ));
+        let _ = wizard.on_reply(&StoreReply::Failed {
+            request: PROPOSE_COMPONENT_PORTS,
+            message: "store unreachable".to_owned(),
+        });
+        let _ = bench.key(&mut wizard, "esc");
+        assert_eq!(wizard.step(), Step::Version);
+        let retry = bench.key(&mut wizard, "enter");
+        assert!(
+            matches!(
+                retry,
+                WizardOutcome::Send(ref request) if matches!(**request, StoreRequest::ProposeComponentPorts { .. })
+            ),
+            "re-entering NamePort retries the failed proposal: {retry:?}"
+        );
     }
 }
