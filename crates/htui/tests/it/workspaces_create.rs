@@ -237,7 +237,11 @@ async fn n_offers_a_workspace_or_a_project_in_the_selected_workspace() {
     assert!(frame.contains(" New "), "{frame}");
     assert_eq!(
         chooser_rows(&frame),
-        ["\u{258c}workspace", " project in Graphics"],
+        [
+            "\u{258c}workspace",
+            " project in Graphics",
+            " component in Graphics"
+        ],
         "{frame}"
     );
     insta::assert_snapshot!("chooser_100", frame);

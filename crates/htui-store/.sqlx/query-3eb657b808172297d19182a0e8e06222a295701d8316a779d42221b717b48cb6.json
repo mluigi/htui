@@ -1,0 +1,50 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT c.name,\n                  w.slug  AS workspace_slug,\n                  c.ports AS \"ports: Json<Vec<ComponentPort>>\"\n             FROM component c\n             JOIN workspace w ON w.id = c.workspace_id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "name",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "component",
+            "name": "name"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "workspace_slug",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "workspace",
+            "name": "slug"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "ports: Json<Vec<ComponentPort>>",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "component",
+            "name": "ports"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "3eb657b808172297d19182a0e8e06222a295701d8316a779d42221b717b48cb6"
+}

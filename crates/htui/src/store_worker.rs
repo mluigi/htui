@@ -35,6 +35,10 @@ use htui_core::model::{
     TIMESTAMPTZ_DIGITS, ToolCallCount, WaitingPermission, WorkspaceId, WorkspacePatch,
     WorkspaceRunCounts, WorkspaceStop, WorkspaceSummary,
 };
+use htui_core::model::{
+    CatalogueUpdateReport, ComponentCatalogueState, ComponentId, ComponentKind, ComponentKindId,
+    ComponentKindSpec, ComponentPort, NewComponent, NewComponentKind, UseChoice,
+};
 use htui_core::model::{Draft, DraftId, DraftRef};
 use htui_core::model::{
     LogShipLevel, MemoryBody, MemoryEntry, MemoryEntryId, MemoryKind, MemorySubject, OwnerDocument,
@@ -63,6 +67,8 @@ use crate::agent_settings::{self, AgentDraft, AgentWrite};
 use crate::agent_worker::{AgentRuntime, Served};
 use crate::box_settings::{self, BoxesSnapshot};
 use crate::catalogue::{self, CatalogueSnapshot, EditorSettings};
+use crate::component_kind_settings;
+use crate::components::{self, ComponentsChange, ComponentsRead};
 use crate::concepts_worker::{self, ConceptsReply, ConceptsRuntime, ConceptsServed};
 use crate::connection::{self, Attempt, AttemptOutcome, ConnectionSnapshot};
 use crate::follow::{FOLLOW_POLL, Follower, Followers, HintBatch, HintGate};
@@ -488,6 +494,89 @@ pub enum StoreRequest {
     ImportPersonas {
         /// The path exactly as typed (one line, never split).
         path: String,
+    },
+    /// The component kinds and the catalogue state (MOD-117 M1 plan D13). Served by
+    /// [`component_kind_settings::serve`] through the writer: neither table is mirrored (D5), so
+    /// offline it is refused with `DATABASE_UNREACHABLE`. Answered with
+    /// [`StoreReply::ComponentKinds`].
+    ComponentKinds,
+    /// Add a person's kind from the Settings form (D11); the section mints the id (B-13).
+    /// Answered with [`StoreReply::ComponentKindSaved`], or [`StoreReply::Failed`] carrying the
+    /// store's sentence byte for byte (B-11).
+    AddComponentKind {
+        /// The kind to insert; checked again by the store. Boxed: a spec is large.
+        new: Box<NewComponentKind>,
+    },
+    /// Replace one kind's spec under compare-and-set on `updated_at` (D11); never its slug.
+    /// Answered with [`StoreReply::ComponentKindSaved`], [`StoreReply::ComponentKindStale`] for a
+    /// spent token, or `Failed` with the store's sentence.
+    EditComponentKind {
+        /// The row.
+        id: ComponentKindId,
+        /// `updated_at` as a catalogue reply answered it, never a built one (MOD-40 F-17).
+        expected: DateTime<Utc>,
+        /// The whole spec as the form left it. Boxed: a spec is large.
+        spec: Box<ComponentKindSpec>,
+    },
+    /// Delete one person's kind (D11). Answered with [`StoreReply::ComponentKindDeleted`], or
+    /// `Failed` carrying the store's sentence (a bundled kind, D11).
+    DeleteComponentKind {
+        /// The row.
+        id: ComponentKindId,
+    },
+    /// Set (`Some`) or clear (`None`) the published catalogue URL (D9). Answered with
+    /// [`StoreReply::ComponentKinds`] re-read after the write, or `Failed` with the store's
+    /// sentence.
+    SetComponentCatalogueUrl {
+        /// The URL as typed; checked by the store.
+        url: Option<String>,
+    },
+    /// Update the catalogue from the published file (or the bundled one) and the registry tags
+    /// (D9, D12). Served by the agent runtime from a task of its own, one at a time, never inside
+    /// the loop: it reads the network. Answered once with
+    /// [`StoreReply::ComponentCatalogueUpdated`], or [`StoreReply::Failed`] (no installer, offline,
+    /// an update already running, the store's refusal, or a panic).
+    UpdateComponentCatalogue,
+    /// A workspace's components, their uses and its member projects (MOD-117 M2 plan D12),
+    /// served by [`components::serve`] through the writer: neither `component` nor
+    /// `component_use` is mirrored, so offline it is refused with `DATABASE_UNREACHABLE` before
+    /// any read or disk step. The read also writes the workspace's `.htui/` files (D11: boxes
+    /// share one database, so a read heals what another box left stale). Answered with
+    /// [`StoreReply::WorkspaceComponents`].
+    WorkspaceComponents(WorkspaceId),
+    /// The host ports a new component is offered (D10): `wanted` moved together past every
+    /// stored host port and, when the workspace's folder is on this box, every port bound here.
+    /// Answered with [`StoreReply::ComponentPortsProposed`], or `Failed` when no shift fits.
+    ProposeComponentPorts {
+        /// The workspace the component goes into.
+        workspace: WorkspaceId,
+        /// The kind's ports for the chosen containers ([`htui_core::compose::default_ports`]).
+        wanted: Vec<ComponentPort>,
+    },
+    /// Add a component (D6, D12): its ports probed on this box first (when the folder is here),
+    /// then the store's write, then the `.htui/` files. Answered with
+    /// [`StoreReply::ComponentsChanged`] (`landed` the new row), or `Failed` carrying the
+    /// store's sentence byte for byte.
+    AddComponent {
+        /// The component to add; the wizard mints the id. Boxed: it is large.
+        new: Box<NewComponent>,
+    },
+    /// Remove a component and its uses (D3), then rewrite the `.htui/` files. Answered with
+    /// [`StoreReply::ComponentsChanged`].
+    RemoveComponent {
+        /// The row.
+        id: ComponentId,
+    },
+    /// Set how a member project uses a workspace component (D3); an own instance's ports are
+    /// picked by the worker (D10). Answered with [`StoreReply::ComponentsChanged`], or `Failed`
+    /// carrying the store's sentence.
+    SetComponentUse {
+        /// The workspace component.
+        component: ComponentId,
+        /// The member project.
+        project: ProjectId,
+        /// What the project uses.
+        to: UseChoice,
     },
     /// The project type registry in slug order (MOD-146 D8). Served in `try_serve` through the
     /// writer: `project_type` is not mirrored, so offline it is refused with
@@ -1775,6 +1864,19 @@ impl StoreRequest {
             Self::UpdatePersona { .. } => "update_persona",
             Self::DeletePersona { .. } => "delete_persona",
             Self::ImportPersonas { .. } => "import_personas",
+            // The six of `component_kind_settings::REQUEST_NAMES`, in that order (MOD-117 M1).
+            Self::ComponentKinds => "component_kinds",
+            Self::AddComponentKind { .. } => "add_component_kind",
+            Self::EditComponentKind { .. } => "edit_component_kind",
+            Self::DeleteComponentKind { .. } => "delete_component_kind",
+            Self::SetComponentCatalogueUrl { .. } => "set_component_catalogue_url",
+            Self::UpdateComponentCatalogue => "update_component_catalogue",
+            // The five of `components::REQUEST_NAMES`, in that order (MOD-117 M2 D12).
+            Self::WorkspaceComponents(..) => "workspace_components",
+            Self::ProposeComponentPorts { .. } => "propose_component_ports",
+            Self::AddComponent { .. } => "add_component",
+            Self::RemoveComponent { .. } => "remove_component",
+            Self::SetComponentUse { .. } => "set_component_use",
             Self::ProjectTypes => "project_types",
             Self::WorkspaceRunCounts => "workspace_run_counts",
             Self::WorkspaceOverview(..) => "workspace_overview",
@@ -2366,6 +2468,38 @@ pub enum StoreReply {
         /// What the write did.
         outcome: PersonaWrite,
     },
+    /// The component kinds by type, name and slug, and the catalogue state (`None` before any
+    /// apply): the answer to [`StoreRequest::ComponentKinds`] and to
+    /// [`StoreRequest::SetComponentCatalogueUrl`] (MOD-117 M1 D13). A read answer: it never
+    /// closes the form or moves its token.
+    ComponentKinds {
+        /// Every kind, in the store's order.
+        kinds: Vec<ComponentKind>,
+        /// The catalogue state.
+        state: Option<ComponentCatalogueState>,
+    },
+    /// A kind add or edit applied (D11): the row as the store's clock left it.
+    ComponentKindSaved(Box<ComponentKind>),
+    /// An edit missed its token (D11): nothing was written; the row as it is now.
+    ComponentKindStale(Box<ComponentKind>),
+    /// A person's kind is gone (D11).
+    ComponentKindDeleted(ComponentKindId),
+    /// An update ran (D9, D12): the file it used, the merge, and the tag reads that failed.
+    ComponentCatalogueUpdated(Box<CatalogueUpdateReport>),
+    /// A workspace's components, this box's folder for it and what the read did to its
+    /// `.htui/` files: the answer to [`StoreRequest::WorkspaceComponents`] (MOD-117 M2 D12).
+    WorkspaceComponents(Box<ComponentsRead>),
+    /// The ports [`StoreRequest::ProposeComponentPorts`] offers (D10); `probed` is false when
+    /// the workspace's folder is not on this box, so only the stored ports were skipped.
+    ComponentPortsProposed {
+        /// The wanted ports, moved together.
+        ports: Vec<ComponentPort>,
+        /// Whether the ports bound on this box were skipped too.
+        probed: bool,
+    },
+    /// A component write applied (D12): the workspace's components re-read, the files outcome,
+    /// and the added row's id for an add.
+    ComponentsChanged(Box<ComponentsChange>),
     /// The project type registry in slug order: the answer to [`StoreRequest::ProjectTypes`]
     /// (MOD-146 D8). Read-only; nothing writes a type yet.
     ProjectTypes(Vec<ProjectType>),
@@ -3184,8 +3318,9 @@ async fn try_serve(backend: &Backend, request: &StoreRequest) -> StoreResult<Sto
         // The six chat requests (MOD-55's help among them) need the worker loop's own state (the
         // live sessions), and the two probes, the preview, the three install requests, MOD-179's
         // two tool install ones and its latest-version read, MOD-21's four login ones, MOD-22's
-        // delivery, MOD-66's tool-paths write and MOD-10 M4's provider and scope checks need the
-        // runtime that owns their tasks (or its cache), so all twenty-three are served ahead of
+        // delivery, MOD-66's tool-paths write, MOD-10 M4's provider and scope checks and MOD-117's
+        // catalogue update (it reads the network) need the
+        // runtime that owns their tasks (or its cache), so all twenty-four are served ahead of
         // this function, exactly as `ApplyMigrations` is.
         // One of them that reaches here at all belongs to a caller with no runtime — the test
         // harness without one — and saying so is more use than a panic.
@@ -3211,7 +3346,8 @@ async fn try_serve(backend: &Backend, request: &StoreRequest) -> StoreResult<Sto
         | StoreRequest::AuthCancel
         | StoreRequest::SetToolPaths { .. }
         | StoreRequest::CheckSecretProvider
-        | StoreRequest::CheckSecretScope { .. } => StoreReply::Failed {
+        | StoreRequest::CheckSecretScope { .. }
+        | StoreRequest::UpdateComponentCatalogue => StoreReply::Failed {
             request: request.name(),
             message: "no agent runtime in this build".to_owned(),
         },
@@ -3314,6 +3450,25 @@ async fn try_serve(backend: &Backend, request: &StoreRequest) -> StoreResult<Sto
         | StoreRequest::UpdatePersona { .. }
         | StoreRequest::DeletePersona { .. }
         | StoreRequest::ImportPersonas { .. } => persona_settings::serve(backend, request).await?,
+        // MOD-117 M1 D13: the five catalogue requests, or-ed for the same reason, through the
+        // writer: neither table is mirrored, so offline they are refused before any read, and the
+        // `?` keeps `go_offline` working. The update is the runtime's (refused above).
+        StoreRequest::ComponentKinds
+        | StoreRequest::AddComponentKind { .. }
+        | StoreRequest::EditComponentKind { .. }
+        | StoreRequest::DeleteComponentKind { .. }
+        | StoreRequest::SetComponentCatalogueUrl { .. } => {
+            component_kind_settings::serve(backend, request).await?
+        }
+        // MOD-117 M2 D12: the five component requests, or-ed for the same reason, through the
+        // writer and inline (one read or write, then the `.htui/` files under `spawn_blocking`).
+        // Neither table is mirrored, so offline they are refused before any read or disk step,
+        // and the `?` keeps `go_offline` working.
+        StoreRequest::WorkspaceComponents(..)
+        | StoreRequest::ProposeComponentPorts { .. }
+        | StoreRequest::AddComponent { .. }
+        | StoreRequest::RemoveComponent { .. }
+        | StoreRequest::SetComponentUse { .. } => components::serve(backend, request).await?,
         // MOD-146 D8: the project type registry, through the writer. `project_type` is not
         // mirrored, so offline it is refused before any read, as `Personas` is; the `?` keeps
         // `go_offline` working for an `Unreachable` from the read.
@@ -3879,7 +4034,7 @@ fn failed(request: &'static str, err: &StoreError) -> StoreReply {
 /// [`failed`] for `request`: a refused [`StoreRequest::SetSkillBinding`] answers
 /// [`StoreReply::BindingFailed`] with its key's kind, so only the view of that kind takes it
 /// (MOD-127 M3 R2, L3).
-fn failed_for(request: &StoreRequest, err: &StoreError) -> StoreReply {
+pub(crate) fn failed_for(request: &StoreRequest, err: &StoreError) -> StoreReply {
     match request {
         StoreRequest::SetSkillBinding { key, .. } => StoreReply::BindingFailed {
             kind: key.target.kind(),
@@ -4501,7 +4656,8 @@ pub(crate) fn spawn_with_concepts(
                         }
                         // The chat requests need this loop's own state - the live sessions - and
                         // the probes, the tool-paths write, the installs, the logins and the
-                        // secret provider and scope checks (MOD-10 M4 D5, D8) need the runtime
+                        // secret provider and scope checks (MOD-10 M4 D5, D8) and the catalogue
+                        // update (MOD-117 M1 D12, which reads the network) need the runtime
                         // that owns their tasks, so all of them go to the runtime before
                         // `try_serve`, like `ApplyMigrations` above. An install reads the registry
                         // over the network and streams hundreds of megabytes, and a login waits on
@@ -4530,7 +4686,8 @@ pub(crate) fn spawn_with_concepts(
                         | StoreRequest::AuthCancel
                         | StoreRequest::SetToolPaths { .. }
                         | StoreRequest::CheckSecretProvider
-                        | StoreRequest::CheckSecretScope { .. } => {
+                        | StoreRequest::CheckSecretScope { .. }
+                        | StoreRequest::UpdateComponentCatalogue => {
                             match runtime.serve(&backend, &tx, &envelope).await {
                                 Served::Reply(reply) => reply,
                                 // The session task answers this request itself, once.
@@ -8361,6 +8518,81 @@ mod tests {
     #[test]
     fn name_arms_are_stable() {
         assert_eq!(StoreRequest::ProjectTypes.name(), "project_types");
+        // MOD-117 M1: the six component catalogue requests.
+        let kind = ComponentKindId::new();
+        let spec = htui_core::model::component_kind::bundled().kinds[0]
+            .1
+            .clone();
+        for (request, name) in [
+            (StoreRequest::ComponentKinds, "component_kinds"),
+            (
+                StoreRequest::AddComponentKind {
+                    new: Box::new(NewComponentKind {
+                        id: kind,
+                        slug: "mine".to_owned(),
+                        spec: spec.clone(),
+                    }),
+                },
+                "add_component_kind",
+            ),
+            (
+                StoreRequest::EditComponentKind {
+                    id: kind,
+                    expected: Utc::now(),
+                    spec: Box::new(spec),
+                },
+                "edit_component_kind",
+            ),
+            (
+                StoreRequest::DeleteComponentKind { id: kind },
+                "delete_component_kind",
+            ),
+            (
+                StoreRequest::SetComponentCatalogueUrl { url: None },
+                "set_component_catalogue_url",
+            ),
+            (
+                StoreRequest::UpdateComponentCatalogue,
+                "update_component_catalogue",
+            ),
+        ] {
+            assert_eq!(request.name(), name);
+        }
+        // MOD-117 M2 D12: the five of `components::REQUEST_NAMES`, in that order.
+        let component = ComponentId::new();
+        let components = [
+            StoreRequest::WorkspaceComponents(ids::WORKSPACE_PLATFORM),
+            StoreRequest::ProposeComponentPorts {
+                workspace: ids::WORKSPACE_PLATFORM,
+                wanted: Vec::new(),
+            },
+            StoreRequest::AddComponent {
+                new: Box::new(NewComponent {
+                    id: component,
+                    workspace_id: ids::WORKSPACE_PLATFORM,
+                    project_id: None,
+                    name: "db".to_owned(),
+                    kind_id: kind,
+                    version: "18".to_owned(),
+                    containers: vec!["main".to_owned()],
+                    services: Vec::new(),
+                    ports: Vec::new(),
+                }),
+            },
+            StoreRequest::RemoveComponent { id: component },
+            StoreRequest::SetComponentUse {
+                component,
+                project: ids::PROJECT_AGY,
+                to: UseChoice::Own,
+            },
+        ];
+        assert_eq!(
+            components
+                .iter()
+                .map(StoreRequest::name)
+                .collect::<Vec<_>>(),
+            components::REQUEST_NAMES
+        );
         // MOD-116 M3 D15: the five of `workspace_setup::REQUEST_NAMES`, in that order.
         let setup = [
             StoreRequest::NewWorkspace {
@@ -8959,6 +9191,19 @@ mod tests {
                 }
                 other => panic!("a login with no runtime is refused, not served: {other:?}"),
             }
+        }
+    }
+
+    /// MOD-117 M1 D12: the catalogue update reads the network from the runtime's own task, so a
+    /// shell with no runtime refuses it by name, once, rather than serving it from the loop.
+    #[tokio::test]
+    async fn try_serve_without_a_runtime_refuses_the_update_by_name() {
+        match serve(&demo(), &StoreRequest::UpdateComponentCatalogue).await {
+            StoreReply::Failed { request, message } => {
+                assert_eq!(request, "update_component_catalogue");
+                assert_eq!(message, "no agent runtime in this build");
+            }
+            other => panic!("an update with no runtime is refused, not served: {other:?}"),
         }
     }
 
@@ -10230,5 +10475,199 @@ mod tests {
             scope_rows.get(&ids::WORKSPACE_PLATFORM),
             Some(&ids::PROJECT_SCOPE_PLATFORM)
         );
+    }
+
+    /// W-M2: `NewProject`'s own task (`workspace_setup::serve` calling `components::write_files`)
+    /// and the store loop's inline component writes (`components::serve`) serialize per workspace,
+    /// leaving `.htui/` matching the final store state.
+    #[tokio::test]
+    async fn new_project_task_and_component_write_leave_consistent_htui_files() {
+        use htui_core::compose::{
+            COMPOSE_FILE, HTUI_DIR, compose_file, env_file_text, project_env,
+        };
+        use htui_core::store::{ComponentKindStore as _, ComponentStore as _};
+
+        let Some(_git) = htui_orch::skip_without_git!() else {
+            return;
+        };
+        let backend = demo();
+        let folder = tempfile::tempdir().expect("a throwaway workspace folder");
+        let canonical = std::fs::canonicalize(folder.path()).expect("the folder resolves");
+        let writer = backend.writer().expect("memory writer");
+        let this_box = backend
+            .box_info()
+            .await
+            .expect("box info")
+            .expect("demo box")
+            .box_id;
+        let ws = writer
+            .create_workspace(htui_core::model::NewWorkspace {
+                id: WorkspaceId::new(),
+                slug: "worker-race".to_owned(),
+                name: "Worker Race".to_owned(),
+                description: String::new(),
+                created_by: ids::USER,
+            })
+            .await
+            .expect("workspace created");
+        writer
+            .upsert_workspace_box_path(&htui_core::model::WorkspaceBoxPath {
+                workspace_id: ws.id,
+                box_id: this_box,
+                folder_path: canonical.display().to_string(),
+                updated_at: Utc::now(),
+            })
+            .await
+            .expect("folder row written");
+
+        let kinds = writer.component_kinds().await.expect("kinds");
+        let pg_kind = kinds
+            .iter()
+            .find(|kind| kind.slug == "postgres")
+            .expect("postgres kind");
+        let redis_kind = kinds
+            .iter()
+            .find(|kind| kind.slug == "redis")
+            .expect("redis kind");
+        let base_port = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .and_then(|listener| listener.local_addr())
+            .expect("ephemeral port")
+            .port();
+        let db_ports = htui_core::compose::shift_ports(
+            &htui_core::compose::default_ports(&pg_kind.spec, &["main".to_owned()]),
+            base_port,
+        )
+        .expect("shifted ports");
+
+        let (tx, mut rx, worker) = detached(backend.clone());
+        let StoreReply::ComponentPortsProposed {
+            ports: db_ports, ..
+        } = round_trip(
+            &tx,
+            &mut rx,
+            StoreRequest::ProposeComponentPorts {
+                workspace: ws.id,
+                wanted: db_ports,
+            },
+        )
+        .await
+        else {
+            panic!("expected ComponentPortsProposed");
+        };
+        let StoreReply::ComponentsChanged(_) = round_trip(
+            &tx,
+            &mut rx,
+            StoreRequest::AddComponent {
+                new: Box::new(NewComponent {
+                    id: ComponentId::new(),
+                    workspace_id: ws.id,
+                    project_id: None,
+                    name: "db".to_owned(),
+                    kind_id: pg_kind.id,
+                    version: pg_kind.spec.default_version.clone(),
+                    containers: vec!["main".to_owned()],
+                    services: Vec::new(),
+                    ports: db_ports,
+                }),
+            },
+        )
+        .await
+        else {
+            panic!("expected ComponentsChanged");
+        };
+
+        let cache_ports = htui_core::compose::shift_ports(
+            &htui_core::compose::default_ports(&redis_kind.spec, &["main".to_owned()]),
+            base_port.saturating_add(10),
+        )
+        .expect("shifted ports");
+        let StoreReply::ComponentPortsProposed {
+            ports: cache_ports, ..
+        } = round_trip(
+            &tx,
+            &mut rx,
+            StoreRequest::ProposeComponentPorts {
+                workspace: ws.id,
+                wanted: cache_ports,
+            },
+        )
+        .await
+        else {
+            panic!("expected ComponentPortsProposed");
+        };
+
+        tx.send(RequestEnvelope {
+            seq: 10,
+            origin: Origin::App,
+            request: StoreRequest::NewProject {
+                workspace: ws.id,
+                slug: "api".to_owned(),
+                name: "API".to_owned(),
+                description: String::new(),
+                source: ProjectSource::NewRepo,
+            },
+        })
+        .expect("worker alive");
+        tx.send(RequestEnvelope {
+            seq: 11,
+            origin: Origin::App,
+            request: StoreRequest::AddComponent {
+                new: Box::new(NewComponent {
+                    id: ComponentId::new(),
+                    workspace_id: ws.id,
+                    project_id: None,
+                    name: "cache".to_owned(),
+                    kind_id: redis_kind.id,
+                    version: redis_kind.spec.default_version.clone(),
+                    containers: vec!["main".to_owned()],
+                    services: Vec::new(),
+                    ports: cache_ports,
+                }),
+            },
+        })
+        .expect("worker alive");
+
+        let within = std::time::Duration::from_secs(30);
+        let mut replies = Vec::new();
+        for _ in 0..2 {
+            replies.push(
+                tokio::time::timeout(within, rx.recv())
+                    .await
+                    .expect("reply in time")
+                    .expect("worker answers"),
+            );
+        }
+        let project = replies
+            .iter()
+            .find_map(|env| match &env.reply {
+                StoreReply::ProjectCreated { project, .. } if env.seq == 10 => {
+                    Some(project.clone())
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("expected ProjectCreated in {replies:?}"));
+        assert!(
+            replies
+                .iter()
+                .any(|env| env.seq == 11 && matches!(env.reply, StoreReply::ComponentsChanged(_))),
+            "expected ComponentsChanged in {replies:?}"
+        );
+
+        let final_set = writer.workspace_components(ws.id).await.expect("final set");
+        let htui_dir = canonical.join(HTUI_DIR);
+        let actual_compose =
+            std::fs::read_to_string(htui_dir.join(COMPOSE_FILE)).expect("compose written");
+        let expected_compose = compose_file(&final_set)
+            .expect("valid compose")
+            .expect("compose present");
+        assert_eq!(actual_compose, expected_compose);
+
+        let env = project_env(&final_set, project.project_id);
+        let actual_env =
+            std::fs::read_to_string(htui_dir.join("api.env")).expect("api env written");
+        assert_eq!(actual_env, env_file_text(&final_set.workspace_slug, &env));
+
+        drop(tx);
+        let _ = worker.await;
     }
 }

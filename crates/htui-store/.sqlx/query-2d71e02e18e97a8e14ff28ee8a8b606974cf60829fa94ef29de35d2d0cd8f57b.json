@@ -1,0 +1,18 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE component_kind SET spec = $2, base = $3, spec_format = $4, component_type = $5, updated_at = greatest(now(), updated_at + interval '1 microsecond') WHERE id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Jsonb",
+        "Jsonb",
+        "Int2",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "2d71e02e18e97a8e14ff28ee8a8b606974cf60829fa94ef29de35d2d0cd8f57b"
+}

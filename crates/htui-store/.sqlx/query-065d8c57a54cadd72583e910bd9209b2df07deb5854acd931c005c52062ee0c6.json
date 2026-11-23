@@ -1,0 +1,18 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO component_kind (id, slug, component_type, origin, spec, spec_format, base) VALUES ($1, $2, $3, 'bundled', $4, $5, $4)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Text",
+        "Jsonb",
+        "Int2"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "065d8c57a54cadd72583e910bd9209b2df07deb5854acd931c005c52062ee0c6"
+}

@@ -49,12 +49,25 @@
 //! ([`Act::WorkspacesTarget`]) on any row picks the workspace's default target among the live
 //! targets, or the Settings default it inherits (D9). On a project row `e` and `d` say where
 //! projects are edited (D12).
+//!
+//! MOD-117 M2 D13: the detail pane has two sub-tabs, `overview` and `components`, switched by
+//! `l`/`h` (`]`/`[`) on any row. The components sub-tab (`components::ComponentsView`) shows a
+//! workspace's components and the compose file they generate,
+//! or on a project row its use of each and the selected one's variables, through
+//! [`views::WORKSPACES_COMPONENTS`]. The overview carries a `components` line.
+//!
+//! MOD-117 M2 D14: `N` on the components sub-tab (a project row: a project-only component), or
+//! the chooser's `component in <workspace>`, opens the add-component wizard (`wizard`) in the
+//! detail pane's place, over the workspace's held components (read first when none are held).
+//! It closes once the store answers its add, the new row selected on the components sub-tab.
 
 mod chooser;
+mod components;
 mod delete;
 mod forms;
 mod overview;
 mod question;
+mod wizard;
 
 use std::borrow::Cow;
 use std::collections::BTreeSet;
@@ -90,8 +103,10 @@ use crate::ui::tabs::settings::changed_elsewhere;
 use crate::workspace_setup::{self, EditOutcome, TargetChoices, TargetWrite};
 use crate::workspaces::WorkspaceOverview;
 use chooser::{ChoiceRow, Chooser, ChooserOutcome};
+use components::{ComponentsView, Level};
 use delete::{DELETE_REACH, DELETE_TITLE, DELETE_WORKSPACE, DeleteOutcome, Deleting};
 use forms::{FormOutcome, ProjectForm, WorkspaceForm, shown};
+use wizard::{ComponentWizard, WizardOutcome};
 
 /// The Workspaces tab's default layout: the shell's list + detail default.
 pub const WORKSPACES_LAYOUT: TabLayout = TabLayout::DEFAULT;
@@ -248,8 +263,36 @@ const TOLD_HINT: HintSpec = &[Hint::One(Act::ConfirmNo, "close")];
 /// The widest a question's content grows (D6).
 const QUESTION_WIDTH: u16 = 72;
 
-/// The detail pane's sub-tabs (MOD-117 and MOD-118 add theirs).
-const SUB_TABS: &[&str] = &["overview"];
+/// The detail pane's sub-tabs (MOD-117 M2 D13; MOD-118 adds its own).
+const SUB_TABS: &[&str] = &["overview", "components"];
+
+/// Which of the detail pane's [`SUB_TABS`] is shown (MOD-117 M2 D13).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum SubTab {
+    /// The workspace's or the project's overview.
+    #[default]
+    Overview,
+    /// Its components ([`ComponentsView`]).
+    Components,
+}
+
+impl SubTab {
+    /// Its index in [`SUB_TABS`].
+    const fn index(self) -> usize {
+        match self {
+            Self::Overview => 0,
+            Self::Components => 1,
+        }
+    }
+
+    /// The other one: with two sub-tabs, the next and the previous are the same, wrapping.
+    const fn other(self) -> Self {
+        match self {
+            Self::Overview => Self::Components,
+            Self::Components => Self::Overview,
+        }
+    }
+}
 
 /// The `overview` entry's row label under its workspace.
 const OVERVIEW_ROW: &str = "overview";
@@ -400,6 +443,8 @@ enum NewWhat {
     Workspace,
     /// A new project in this workspace.
     Project(WorkspaceId),
+    /// MOD-117 M2 D14: a new component in this workspace, through the wizard.
+    Component(WorkspaceId),
 }
 
 /// What a row of `T`'s picker answers (MOD-116 M3 D9).
@@ -440,6 +485,8 @@ enum Mode {
         WorkspaceId,
         Option<(ProjectId, DateTime<Utc>)>,
     ),
+    /// MOD-117 M2 D14: the add-component wizard in the detail pane.
+    Wizard(Box<ComponentWizard>),
 }
 
 impl Mode {
@@ -447,7 +494,7 @@ impl Mode {
     const fn has_form(&self) -> bool {
         matches!(
             self,
-            Self::Workspace(_) | Self::Project(_) | Self::Editing(_)
+            Self::Workspace(_) | Self::Project(_) | Self::Editing(_) | Self::Wizard(_)
         )
     }
 }
@@ -498,6 +545,13 @@ pub struct WorkspacesTab {
     asking_targets: Option<WorkspaceId>,
     /// MOD-116 M3 D10: the open workspace just deleted: the next list opens the first one left.
     reopen: Option<WorkspaceId>,
+    /// MOD-117 M2 D13: the detail pane's sub-tab, on every row.
+    sub_tab: SubTab,
+    /// MOD-117 M2 D13: the components sub-tab.
+    components: ComponentsView,
+    /// MOD-117 M2 D14: the wizard asked for before the workspace's components were held: it
+    /// opens once their read lands, for this workspace (and project, for a project-only one).
+    wizard_due: Option<(WorkspaceId, Option<ProjectId>)>,
 }
 
 impl WorkspacesTab {
@@ -565,6 +619,11 @@ impl WorkspacesTab {
     fn select(&mut self, entry: Entry) {
         if self.cursor != Some(entry) {
             self.scroll.reset();
+            self.components.reset();
+        }
+        // MOD-117 M2 D13: another workspace's components are read afresh.
+        if self.cursor.map(Entry::workspace) != Some(entry.workspace()) {
+            self.components.mark_stale();
         }
         if self
             .pending
@@ -852,8 +911,18 @@ impl WorkspacesTab {
     /// The browse hint row (D8), or none while a question, the chooser or a form is up (its box
     /// or its pane carries its keys).
     fn browse_hints(&self, ctx: &Ctx<'_>) -> Option<Line<'static>> {
-        if self.question.is_some() || !matches!(self.mode, Mode::Browse) {
+        if self.question.is_some()
+            || self.components.has_question()
+            || !matches!(self.mode, Mode::Browse)
+        {
             return None;
+        }
+        if let (SubTab::Components, Some(level)) = (self.sub_tab, self.level()) {
+            let spec = ComponentsView::hint(level);
+            return key_line(
+                ctx.keys().hint(views::WORKSPACES_COMPONENTS, spec),
+                ctx.theme,
+            );
         }
         let spec = hint_for(self.selected_counts(ctx));
         key_line(ctx.keys().hint(views::WORKSPACES_BROWSE, spec), ctx.theme)
@@ -908,6 +977,43 @@ impl WorkspacesTab {
         self.read_against = row.cloned();
         self.in_flight = Some(workspace);
         ctx.request(StoreRequest::WorkspaceOverview(workspace));
+    }
+
+    /// MOD-117 M2 D13: while the components sub-tab is shown, asks for the selected workspace's
+    /// components when they are due ([`ComponentsView::read_if_due`]).
+    fn read_components(&mut self, ctx: &Ctx<'_>) {
+        if self.sub_tab != SubTab::Components || ctx.scope.workspace_id == WorkspaceId::default() {
+            return;
+        }
+        if let Some(workspace) = self
+            .cursor
+            .filter(|entry| self.holds(*entry))
+            .map(Entry::workspace)
+        {
+            self.components.read_if_due(workspace, ctx);
+        }
+    }
+
+    /// MOD-117 M2 D13: which rows the components sub-tab shows for the selected row.
+    fn level(&self) -> Option<Level> {
+        self.cursor
+            .filter(|entry| self.holds(*entry))
+            .map(|entry| match entry {
+                Entry::Workspace(id) | Entry::Overview(id) => Level::Workspace(id),
+                Entry::Project(ws, project) => Level::Project(ws, project),
+            })
+    }
+
+    /// MOD-117 M2 D13: `pane.next_subtab`/`prev_subtab` on any row: the other sub-tab, from its
+    /// top; the components are read afresh on a switch to them.
+    fn switch_sub_tab(&mut self, ctx: &Ctx<'_>) {
+        self.sub_tab = self.sub_tab.other();
+        self.scroll.reset();
+        self.components.reset();
+        if self.sub_tab == SubTab::Components {
+            self.components.mark_stale();
+            self.read_components(ctx);
+        }
     }
 
     /// The list: one group row per workspace and its entries, the cursor on the selected one.
@@ -1022,7 +1128,18 @@ impl WorkspacesTab {
             );
         };
         let mut lines: Vec<Line<'static>> = Vec::new();
+        // MOD-117 M2 D13: the components sub-tab draws its own body and scroll.
+        let components = match (self.sub_tab, self.level()) {
+            (SubTab::Components, Some(level)) => {
+                Some(
+                    self.components
+                        .render(frame, inner, level, ctx, self.home.as_deref()),
+                )
+            }
+            _ => None,
+        };
         match (cursor, held) {
+            _ if components.is_some() => {}
             (None, _) if self.workspaces.is_empty() => {
                 let (what, next) = self.empty_state(ctx);
                 empty::render(frame, inner, what, NextStep(&next), theme);
@@ -1064,17 +1181,24 @@ impl WorkspacesTab {
             }
             (Some(_), None) => reading(frame),
         }
-        let total = lines.len();
-        self.detail_rows.set(total);
-        let offset = self.scroll.skip().min(total.saturating_sub(1));
-        if total > 0 {
-            frame.render_widget(
-                Paragraph::new(lines).scroll((u16::try_from(offset).unwrap_or(u16::MAX), 0)),
-                inner,
-            );
-        }
+        let (total, offset) = match components {
+            Some(drawn) => drawn,
+            None => {
+                let total = lines.len();
+                self.detail_rows.set(total);
+                let offset = self.scroll.skip().min(total.saturating_sub(1));
+                if total > 0 {
+                    frame.render_widget(
+                        Paragraph::new(lines)
+                            .scroll((u16::try_from(offset).unwrap_or(u16::MAX), 0)),
+                        inner,
+                    );
+                }
+                (total, offset)
+            }
+        };
         let mut pane = Pane::new(&title)
-            .sub_tabs(SUB_TABS, 0)
+            .sub_tabs(SUB_TABS, self.sub_tab.index())
             .focus(focus)
             .accent(ctx.accent())
             .scrollbar(total, offset);
@@ -1131,13 +1255,26 @@ impl WorkspacesTab {
                 enabled: true,
                 value: NewWhat::Project(summary.workspace_id),
             });
+            // MOD-117 M2 D14: the add-component wizard, for the workspace.
+            rows.push(ChoiceRow {
+                label: format!("component in {}", summary.name),
+                note: None,
+                enabled: true,
+                value: NewWhat::Component(summary.workspace_id),
+            });
         }
         self.mode = Mode::Choosing(Chooser::new(NEW_TITLE, rows, 0));
     }
 
     /// The chooser's answer: the form it names; a second project while one is out is told (D7).
-    fn chosen(&mut self, what: NewWhat) {
+    /// MOD-117 M2 D14: a component opens the wizard for the workspace.
+    fn chosen(&mut self, what: NewWhat, ctx: &Ctx<'_>) {
         self.mode = match what {
+            NewWhat::Component(workspace) => {
+                self.mode = Mode::Browse;
+                self.begin_wizard(workspace, None, ctx);
+                return;
+            }
             NewWhat::Workspace => {
                 Mode::Workspace(Box::new(WorkspaceForm::new(self.home.as_deref())))
             }
@@ -1177,7 +1314,7 @@ impl WorkspacesTab {
                 };
                 match chooser.on_act(act) {
                     ChooserOutcome::Stay | ChooserOutcome::Disabled(_) => {}
-                    ChooserOutcome::Chosen(what) => self.chosen(what),
+                    ChooserOutcome::Chosen(what) => self.chosen(what, ctx),
                     ChooserOutcome::Closed => self.mode = Mode::Browse,
                 }
                 return Some(Handled::Consumed);
@@ -1214,8 +1351,101 @@ impl WorkspacesTab {
             }
             Mode::Workspace(form) | Mode::Editing(form) => form.on_key(key, pressed, keys),
             Mode::Project(form) => form.on_key(key, pressed, keys),
+            Mode::Wizard(wizard) => {
+                let outcome = wizard.on_key(key, ctx);
+                return Some(self.wizard_outcome(outcome, ctx));
+            }
         };
         Some(self.form_outcome(outcome, ctx))
+    }
+
+    /// MOD-117 M2 D14: `N` on the components sub-tab (a project row: a project-only component)
+    /// or the chooser's `component in <workspace>`: the wizard over the workspace's held
+    /// components, or once their read lands. Offline it is told unavailable (D5).
+    fn begin_wizard(&mut self, workspace: WorkspaceId, project: Option<ProjectId>, ctx: &Ctx<'_>) {
+        if ctx.top_bar.offline() {
+            self.tell(components::TITLE, components::UNAVAILABLE.to_owned());
+            return;
+        }
+        match self.components.set_of(workspace) {
+            Some(read) => {
+                let (wizard, asked) = ComponentWizard::new(read.clone(), project);
+                self.wizard_due = None;
+                self.mode = Mode::Wizard(Box::new(wizard));
+                ctx.request(asked);
+            }
+            None => {
+                self.wizard_due = Some((workspace, project));
+                self.components.mark_stale();
+                self.components.read_if_due(workspace, ctx);
+            }
+        }
+    }
+
+    /// What the wizard's key or reply asks: a request sent, or the wizard closed.
+    fn wizard_outcome(&mut self, outcome: WizardOutcome, ctx: &Ctx<'_>) -> Handled {
+        match outcome {
+            WizardOutcome::Stay => {}
+            WizardOutcome::Send(request) => ctx.request(*request),
+            WizardOutcome::Close => self.mode = Mode::Browse,
+            WizardOutcome::Pass => return Handled::Pass,
+        }
+        Handled::Consumed
+    }
+
+    /// MOD-117 M2 D14: a reply to the wizard. The add landed closes it, and the components
+    /// sub-tab shows the new row selected.
+    fn wizard_reply(&mut self, reply: &StoreReply, ctx: &Ctx<'_>) {
+        let Mode::Wizard(wizard) = &mut self.mode else {
+            return;
+        };
+        let (workspace, project) = (wizard.workspace(), wizard.project());
+        let outcome = wizard.on_reply(reply);
+        if let (WizardOutcome::Close, StoreReply::ComponentsChanged(change)) = (&outcome, reply)
+            && let Some(id) = change.landed
+        {
+            self.mode = Mode::Browse;
+            self.sub_tab = SubTab::Components;
+            let entry = project.map_or(Entry::Workspace(workspace), |project| {
+                Entry::Project(workspace, project)
+            });
+            if self.cursor.map(Entry::workspace) != Some(workspace) && self.holds(entry) {
+                self.select(entry);
+            }
+            if let Some(level) = self.level() {
+                self.components.select(level, id);
+            }
+            return;
+        }
+        let _ = self.wizard_outcome(outcome, ctx);
+    }
+
+    /// MOD-117 M2 D14: the wizard asked for before its workspace's components were held opens
+    /// once they land; a refused read is told instead.
+    fn wizard_if_due(&mut self, reply: &StoreReply, ctx: &Ctx<'_>) {
+        let Some((workspace, project)) = self.wizard_due else {
+            return;
+        };
+        match reply {
+            StoreReply::WorkspaceComponents(read) if read.set.workspace_id == workspace => {
+                self.wizard_due = None;
+                if matches!(self.mode, Mode::Browse) && self.question.is_none() {
+                    self.begin_wizard(workspace, project, ctx);
+                }
+            }
+            StoreReply::Failed { request, message }
+                if *request == components::WORKSPACE_COMPONENTS =>
+            {
+                self.wizard_due = None;
+                self.tell(
+                    components::TITLE,
+                    format!("{}: {message}", components::REFUSED),
+                );
+            }
+            // Another workspace's read was out: this one goes now.
+            StoreReply::WorkspaceComponents(_) => self.components.read_if_due(workspace, ctx),
+            _ => {}
+        }
     }
 
     /// MOD-116 M3 D5: `e` on a workspace's group or `overview` row: its form, prefilled from the
@@ -1612,6 +1842,11 @@ impl WorkspacesTab {
         hints: Option<&Line<'static>>,
         ctx: &Ctx<'_>,
     ) {
+        // MOD-117 M2 D14: the wizard draws its own pane, its keys on its border.
+        if let Mode::Wizard(wizard) = &self.mode {
+            wizard.render(frame, area, focus, ctx);
+            return;
+        }
         let inner = Pane::inner(area);
         let (title, lines) = match &self.mode {
             Mode::Workspace(form) | Mode::Editing(form) => {
@@ -1621,7 +1856,11 @@ impl WorkspacesTab {
                 format!("New project in {}", form.workspace_name()),
                 form.lines(inner.width, ctx),
             ),
-            Mode::Browse | Mode::Choosing(_) | Mode::Deleting(_) | Mode::Targeting(..) => return,
+            Mode::Browse
+            | Mode::Choosing(_)
+            | Mode::Deleting(_)
+            | Mode::Targeting(..)
+            | Mode::Wizard(_) => return,
         };
         frame.render_widget(Paragraph::new(lines), inner);
         let mut pane = Pane::new(&title).focus(focus).accent(ctx.accent());
@@ -1760,13 +1999,26 @@ impl Tab for WorkspacesTab {
         if let Some(question) = self.question.take() {
             return self.question_key(question, key, ctx);
         }
+        if self.components.has_question() {
+            return self.components.question_key(key, ctx);
+        }
         if let Some(handled) = self.mode_key(key, ctx) {
             return handled;
         }
         let chord = ctx.pressed(&key);
         let focus = ctx.focus();
         let rows = self.detail_rows.get();
-        for act in ctx.keys().actions(views::WORKSPACES_BROWSE, chord) {
+        // MOD-117 M2 D13: on the components sub-tab its own stack, and its acts first.
+        let (stack, level) = match (self.sub_tab, self.level()) {
+            (SubTab::Components, level) => (views::WORKSPACES_COMPONENTS, level),
+            (SubTab::Overview, _) => (views::WORKSPACES_BROWSE, None),
+        };
+        for act in ctx.keys().actions(stack, chord) {
+            if let Some(level) = level
+                && self.components.on_act(act, level, ctx)
+            {
+                return Handled::Consumed;
+            }
             if Step::by_focus(act, focus, |step| self.scroll.follow(step, rows)) {
                 return Handled::Consumed;
             }
@@ -1774,7 +2026,9 @@ impl Tab for WorkspacesTab {
                 Act::ListDown | Act::ListUp | Act::ListTop | Act::ListBottom => {
                     self.move_cursor(act);
                     self.read_if_due(ctx);
+                    self.read_components(ctx);
                 }
+                Act::PaneNextSubtab | Act::PanePrevSubtab => self.switch_sub_tab(ctx),
                 Act::ListFold => self.fold(),
                 Act::PaneScrollDown | Act::PaneScrollUp | Act::PanePageDown | Act::PanePageUp => {
                     let _ = self.scroll.apply(act, rows);
@@ -1782,7 +2036,14 @@ impl Tab for WorkspacesTab {
                 Act::WorkspacesOpen => self.open(ctx),
                 Act::WorkspacesStop => self.ask(Asked::Stop, ctx),
                 Act::WorkspacesResume => self.ask(Asked::Resume, ctx),
-                Act::WorkspacesNew => self.begin_new(),
+                // MOD-117 M2 D14: on the components sub-tab, the add-component wizard.
+                Act::WorkspacesNew => match level {
+                    Some(Level::Workspace(workspace)) => self.begin_wizard(workspace, None, ctx),
+                    Some(Level::Project(workspace, project)) => {
+                        self.begin_wizard(workspace, Some(project), ctx);
+                    }
+                    None => self.begin_new(),
+                },
                 Act::Edit => self.begin_edit(ctx),
                 Act::Delete => self.begin_delete(ctx),
                 Act::WorkspacesTarget => self.ask_targets(ctx),
@@ -1795,6 +2056,30 @@ impl Tab for WorkspacesTab {
     }
 
     fn on_reply(&mut self, reply: &StoreReply, ctx: &mut Ctx<'_>) {
+        // MOD-117 M2 D14: a refused proposal or add is said on the wizard's step, not in a box.
+        let wizard_up = matches!(self.mode, Mode::Wizard(_));
+        let wizards = matches!(
+            reply,
+            StoreReply::Failed { request, .. }
+                if *request == components::ADD_COMPONENT
+                    || *request == components::PROPOSE_COMPONENT_PORTS
+        );
+        // MOD-117 M2 D13: the component replies; a write moves the overview's components line.
+        if !(wizard_up && wizards) && self.components.on_reply(reply, self.home.as_deref(), ctx) {
+            self.stale = true;
+            self.read_if_due(ctx);
+        }
+        // MOD-117 M2 D14: the wizard's replies, after the sub-tab took a write's rows.
+        if wizard_up {
+            self.wizard_reply(reply, ctx);
+        }
+        self.wizard_if_due(reply, ctx);
+        if matches!(
+            reply,
+            StoreReply::WorkspaceComponents(_) | StoreReply::Failed { .. }
+        ) {
+            self.read_components(ctx);
+        }
         match reply {
             StoreReply::Workspaces(workspaces) => {
                 self.workspaces.clone_from(workspaces);
@@ -1830,6 +2115,7 @@ impl Tab for WorkspacesTab {
                 }
                 self.follow_scope(ctx);
                 self.read_if_due(ctx);
+                self.read_components(ctx);
             }
             StoreReply::WorkspaceOverview {
                 workspace,
@@ -1990,6 +2276,9 @@ impl Tab for WorkspacesTab {
         }
     }
 
+    /// MOD-117 M2 D13: the five component requests too: a refused read is said on the components
+    /// sub-tab, a refused write in its box.
+    ///
     /// The detail pane says a refused overview itself; a refused counts read leaves the states
     /// as they were (the shell's own poll is absorbed too, D5); a refused stop or resume is told
     /// in the tab's box (MOD-116 M2 D6).
@@ -2008,16 +2297,21 @@ impl Tab for WorkspacesTab {
         ]
         .contains(&request)
             || workspace_setup::REQUEST_NAMES.contains(&request)
+            || crate::components::REQUEST_NAMES.contains(&request)
+            // MOD-117 M2 D14: the wizard's catalogue read and update say their refusal.
+            || request == crate::component_kind_settings::READ_NAME
+            || request == crate::component_kind_settings::UPDATE_NAME
     }
 
     /// A bracketed paste: into the focused field of an open form (MOD-116 M3), else dropped.
     fn on_paste(&mut self, text: &str, _ctx: &mut Ctx<'_>) -> Handled {
-        if self.question.is_some() {
+        if self.question.is_some() || self.components.has_question() {
             return Handled::Pass;
         }
         match &mut self.mode {
             Mode::Workspace(form) | Mode::Editing(form) => form.on_paste(text),
             Mode::Project(form) => form.on_paste(text),
+            Mode::Wizard(wizard) => wizard.on_paste(text),
             Mode::Browse | Mode::Choosing(_) | Mode::Deleting(_) | Mode::Targeting(..) => {
                 return Handled::Pass;
             }
@@ -2079,8 +2373,13 @@ impl Tab for WorkspacesTab {
                 chooser.render(frame, area, &hint, ctx);
             }
             Mode::Deleting(deleting) => deleting.render(frame, area, ctx),
-            Mode::Browse | Mode::Workspace(_) | Mode::Project(_) | Mode::Editing(_) => {}
+            Mode::Browse
+            | Mode::Workspace(_)
+            | Mode::Project(_)
+            | Mode::Editing(_)
+            | Mode::Wizard(_) => {}
         }
+        self.components.render_question(frame, area, ctx);
         self.render_question(frame, area, ctx);
     }
 
@@ -2089,14 +2388,23 @@ impl Tab for WorkspacesTab {
     /// [`views::WORKSPACES_FORM`] while a form is, the delete's own stage's while one is up;
     /// else the browse stack.
     fn key_stack(&self) -> Option<Stack<'static>> {
+        if self.components.has_question() {
+            return Some(views::WORKSPACES_CONFIRM);
+        }
         Some(match (&self.question, &self.mode) {
             (Some(_), _) => views::WORKSPACES_CONFIRM,
+            // MOD-117 M2 D13: the components sub-tab's own stack.
+            (None, Mode::Browse) if self.sub_tab == SubTab::Components => {
+                views::WORKSPACES_COMPONENTS
+            }
             (None, Mode::Browse) => views::WORKSPACES_BROWSE,
             (None, Mode::Choosing(_) | Mode::Targeting(..)) => views::WORKSPACES_PICK,
             (None, Mode::Workspace(_) | Mode::Project(_) | Mode::Editing(_)) => {
                 views::WORKSPACES_FORM
             }
             (None, Mode::Deleting(deleting)) => deleting.stack(),
+            // MOD-117 M2 D14: the wizard's step's stack.
+            (None, Mode::Wizard(wizard)) => wizard.stack(),
         })
     }
 
@@ -2111,7 +2419,11 @@ impl Tab for WorkspacesTab {
         match &mut self.mode {
             Mode::Workspace(form) | Mode::Editing(form) => form.tick(),
             Mode::Project(form) => form.tick(),
-            Mode::Browse | Mode::Choosing(_) | Mode::Deleting(_) | Mode::Targeting(..) => {}
+            Mode::Browse
+            | Mode::Choosing(_)
+            | Mode::Deleting(_)
+            | Mode::Targeting(..)
+            | Mode::Wizard(_) => {}
         }
         self.read_if_due(ctx);
     }
@@ -2121,6 +2433,9 @@ impl Tab for WorkspacesTab {
     fn on_activate(&mut self, ctx: &mut Ctx<'_>) {
         self.stale = true;
         self.read_if_due(ctx);
+        // MOD-117 M2 D13: and the components, when they are shown.
+        self.components.mark_stale();
+        self.read_components(ctx);
     }
 
     fn panes(&self) -> Panes {
@@ -2151,6 +2466,7 @@ impl Tab for WorkspacesTab {
         self.user_placed = true;
         self.select(entry);
         self.read_if_due(ctx);
+        self.read_components(ctx);
         true
     }
 }
@@ -2158,8 +2474,161 @@ impl Tab for WorkspacesTab {
 #[cfg(test)]
 mod tests {
     use htui_core::fixtures::ids;
+    use htui_core::model::Scope;
+    use htui_core::store::MemStore;
 
-    use super::Entry;
+    use super::*;
+    use crate::app::{Emit, TopBarState};
+    use crate::keys::{KeyChord, Keys};
+    use crate::store_worker::Origin;
+
+    /// `requests` as [`Bench::sent`] writes them.
+    fn want(requests: &[StoreRequest]) -> String {
+        format!("{requests:?}")
+    }
+
+    /// What a [`Ctx`] borrows, owned: the demo's Graphics open.
+    struct Bench {
+        scope: Scope,
+        top_bar: TopBarState,
+        keys: Keys,
+        theme: Theme,
+        emit: Emit,
+    }
+
+    impl Bench {
+        fn ctx(&self) -> Ctx<'_> {
+            Ctx::new(
+                &self.scope,
+                &[],
+                &self.top_bar,
+                &self.keys,
+                &self.theme,
+                Origin::Tab(WorkspacesTab::ID),
+                &self.emit,
+            )
+        }
+
+        fn key(&self, tab: &mut WorkspacesTab, chord: &str) {
+            let parsed = KeyChord::parse(chord).expect("a chord");
+            let _ = tab.on_key(parsed.to_event(), &mut self.ctx());
+        }
+
+        /// The requests sent since the last drain, as their `Debug` (`StoreRequest` has no
+        /// `PartialEq`).
+        fn sent(&self) -> String {
+            format!("{:?}", self.requests())
+        }
+
+        fn requests(&self) -> Vec<StoreRequest> {
+            self.emit
+                .take()
+                .into_iter()
+                .filter_map(|action| match action {
+                    Action::Store(request) => Some(request),
+                    _ => None,
+                })
+                .collect()
+        }
+    }
+
+    /// The tab over the demo's workspaces, the cursor landed on Graphics' group.
+    async fn listed() -> (Bench, WorkspacesTab) {
+        let workspaces = MemStore::demo().workspaces().await.expect("a memory read");
+        let bench = Bench {
+            scope: Scope::from_workspace(&workspaces[0]),
+            top_bar: TopBarState::default(),
+            keys: Keys::compiled().clone(),
+            theme: Theme::default(),
+            emit: Emit::default(),
+        };
+        let mut tab = WorkspacesTab::new().with_home(None);
+        tab.on_reply(&StoreReply::Workspaces(workspaces), &mut bench.ctx());
+        let _ = bench.emit.take();
+        assert_eq!(tab.cursor, Some(Entry::Workspace(ids::WORKSPACE_GRAPHICS)));
+        (bench, tab)
+    }
+
+    /// MOD-117 M2 D13: `l`/`h` switch the detail's sub-tabs on the group, the `overview` and a
+    /// project row alike, and the stack follows.
+    #[tokio::test]
+    async fn l_and_h_switch_sub_tabs_on_any_row() {
+        let (bench, mut tab) = listed().await;
+        // Graphics' group, its `overview` row, then its one project.
+        for row in 0..3 {
+            assert_eq!(tab.sub_tab, SubTab::Overview);
+            assert_eq!(tab.key_stack(), Some(views::WORKSPACES_BROWSE));
+            bench.key(&mut tab, "l");
+            assert_eq!(tab.sub_tab, SubTab::Components, "{:?}", tab.cursor);
+            assert_eq!(tab.key_stack(), Some(views::WORKSPACES_COMPONENTS));
+            bench.key(&mut tab, "h");
+            assert_eq!(tab.sub_tab, SubTab::Overview);
+            bench.key(&mut tab, "]");
+            assert_eq!(tab.sub_tab, SubTab::Components);
+            bench.key(&mut tab, "[");
+            if row < 2 {
+                bench.key(&mut tab, "j");
+            }
+        }
+        assert!(
+            matches!(tab.cursor, Some(Entry::Project(..))),
+            "{:?}",
+            tab.cursor
+        );
+    }
+
+    /// MOD-117 M2 D13: a switch to the components sub-tab reads them once: a second switch while
+    /// the read is out, or a move inside the same workspace once it landed, asks nothing more; a
+    /// move onto another workspace does.
+    #[tokio::test]
+    async fn switching_to_components_reads_once() {
+        let (bench, mut tab) = listed().await;
+        bench.key(&mut tab, "l");
+        assert_eq!(
+            bench.sent(),
+            want(&[StoreRequest::WorkspaceComponents(ids::WORKSPACE_GRAPHICS)])
+        );
+        bench.key(&mut tab, "h");
+        bench.key(&mut tab, "l");
+        assert!(bench.requests().is_empty(), "one read in flight");
+        let store = MemStore::demo();
+        let set = {
+            use htui_core::store::ComponentStore as _;
+            store
+                .workspace_components(ids::WORKSPACE_GRAPHICS)
+                .await
+                .expect("a memory read")
+        };
+        let read = crate::components::ComponentsRead {
+            set,
+            folder: None,
+            files: crate::components::FilesOutcome::NoFolder(None),
+        };
+        tab.on_reply(
+            &StoreReply::WorkspaceComponents(Box::new(read)),
+            &mut bench.ctx(),
+        );
+        assert!(bench.requests().is_empty(), "held: nothing more to read");
+        bench.key(&mut tab, "j");
+        assert!(
+            !bench
+                .requests()
+                .iter()
+                .any(|request| matches!(request, StoreRequest::WorkspaceComponents(_))),
+            "the same workspace"
+        );
+        for _ in 0..3 {
+            bench.key(&mut tab, "j");
+        }
+        assert!(
+            bench.requests().iter().any(|request| matches!(
+                request,
+                StoreRequest::WorkspaceComponents(id) if *id == ids::WORKSPACE_PLATFORM
+            )),
+            "{:?}",
+            tab.cursor
+        );
+    }
 
     #[test]
     fn an_entry_s_cursor_parses_back() {
@@ -2173,5 +2642,45 @@ mod tests {
         assert_eq!(Entry::parse("workspace:not-an-id"), None);
         assert_eq!(Entry::parse("nothing"), None);
         assert_eq!(Entry::parse("project:only-one"), None);
+    }
+
+    #[tokio::test]
+    async fn failed_component_write_re_reads_components() {
+        let (bench, mut tab) = listed().await;
+        bench.key(&mut tab, "l");
+        let _ = bench.emit.take();
+        let store = MemStore::demo();
+        let set = {
+            use htui_core::store::ComponentStore as _;
+            store
+                .workspace_components(ids::WORKSPACE_GRAPHICS)
+                .await
+                .expect("a memory read")
+        };
+        let read = crate::components::ComponentsRead {
+            set,
+            folder: None,
+            files: crate::components::FilesOutcome::NoFolder(None),
+        };
+        tab.on_reply(
+            &StoreReply::WorkspaceComponents(Box::new(read)),
+            &mut bench.ctx(),
+        );
+        let _ = bench.emit.take();
+
+        tab.on_reply(
+            &StoreReply::Failed {
+                request: components::REMOVE_COMPONENT,
+                message: "not found".to_owned(),
+            },
+            &mut bench.ctx(),
+        );
+        assert!(
+            bench.requests().iter().any(|request| matches!(
+                request,
+                StoreRequest::WorkspaceComponents(id) if *id == ids::WORKSPACE_GRAPHICS
+            )),
+            "a failed remove re-reads the workspace's components"
+        );
     }
 }

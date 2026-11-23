@@ -752,6 +752,29 @@ pub const LOGGING_BROWSE: Stack<'static> = Stack::new(&[
     GLOBAL,
 ]);
 
+/// Settings › Catalogue, browsing (MOD-117 M1 D14): `U` updates the catalogue; `n`, `e` and `d`
+/// are the common ones, as in Settings › Personas.
+pub const COMPONENT_CATALOGUE_BROWSE: Stack<'static> = Stack::new(&[
+    Layer::view(Context::SettingsCatalogue, &[Act::CatalogueUpdate]),
+    SETTINGS,
+    Layer::only(Context::Common, &[Act::New, Act::Edit, Act::Delete]),
+    LIST,
+    HISTORY,
+    GLOBAL,
+]);
+
+/// Settings › Catalogue, the kind form and the URL form (MOD-117 M1 D13).
+pub const COMPONENT_CATALOGUE_FORM: Stack<'static> = Stack::new(&[
+    Layer::view(Context::SettingsCatalogue, &[]),
+    FIELD,
+    FORM_FIELDS,
+    MODAL,
+]);
+
+/// Settings › Catalogue, the delete question (asking and in flight).
+pub const COMPONENT_CATALOGUE_DELETE: Stack<'static> =
+    Stack::new(&[Layer::view(Context::SettingsCatalogue, &[]), CONFIRM, MODAL]);
+
 /// The concepts search overlay: its query field captures, so `?` is text and `F1` is help.
 pub const CONCEPTS_QUERY: Stack<'static> = Stack::new(&[
     Layer::view(
@@ -1391,7 +1414,8 @@ pub const LOGS_BROWSE: Stack<'static> = Stack::new(&[
 
 /// The Workspaces tab (MOD-116 M1 D10): its own verbs (open, MOD-116 M2 D6's stop and resume,
 /// M3 D1's new, D9's default target), M3 D14's common edit and delete, every list act (the moves
-/// and the fold), the pane scroll, then the layout and history layers of a list + detail tab.
+/// and the fold), every pane act (the scroll and, MOD-117 M2 D13, the sub-tabs), then the layout
+/// and history layers of a list + detail tab.
 pub const WORKSPACES_BROWSE: Stack<'static> = Stack::new(&[
     Layer::view(
         Context::Workspaces,
@@ -1405,7 +1429,7 @@ pub const WORKSPACES_BROWSE: Stack<'static> = Stack::new(&[
     ),
     Layer::only(Context::Common, &[Act::Edit, Act::Delete]),
     LIST_ALL,
-    PANE_SCROLL,
+    PANE,
     LAYOUT,
     HISTORY,
     GLOBAL,
@@ -1424,6 +1448,60 @@ pub const WORKSPACES_FORM: Stack<'static> = Stack::new(&[
     FIELD,
     PICK,
     FORM_FIELDS,
+    MODAL,
+]);
+
+/// The Workspaces tab's components sub-tab (MOD-117 M2 D13, D15): the browse verbs, a project's
+/// use and the component cursor (`J`/`K`, so the pane only pages and switches sub-tabs), the
+/// common delete (remove a component), every list act, then the layout and history layers.
+pub const WORKSPACES_COMPONENTS: Stack<'static> = Stack::new(&[
+    Layer::view(
+        Context::Workspaces,
+        &[
+            Act::WorkspacesOpen,
+            Act::WorkspacesStop,
+            Act::WorkspacesResume,
+            Act::WorkspacesNew,
+            Act::WorkspacesTarget,
+            Act::WorkspacesUse,
+            Act::WorkspacesNextComponent,
+            Act::WorkspacesPrevComponent,
+        ],
+    ),
+    Layer::only(Context::Common, &[Act::Delete]),
+    PANE_PAGE,
+    LIST_ALL,
+    LAYOUT,
+    HISTORY,
+    GLOBAL,
+]);
+
+/// The add-component wizard's pick steps (MOD-117 M2 D14, D15): type, kind and version. `j`/`k`
+/// move, `y` (or `Enter`, the `[workspaces]` view default) takes the row and goes on, `n`/`Esc`
+/// goes back a step (closes on the first), `U` updates the catalogue.
+pub const WORKSPACES_WIZARD_PICK: Stack<'static> = Stack::new(&[
+    Layer::view(Context::Workspaces, &[Act::WorkspacesUpdateCatalogue]),
+    CONFIRM,
+    LIST,
+    MODAL,
+]);
+
+/// The add-component wizard's toggle steps (MOD-117 M2 D14, D15): services or clouds.
+/// [`WORKSPACES_WIZARD_PICK`]'s keys, and `space` ticks the row.
+pub const WORKSPACES_WIZARD_TOGGLE: Stack<'static> = Stack::new(&[
+    Layer::view(Context::Workspaces, &[Act::WorkspacesUpdateCatalogue]),
+    TOGGLE,
+    CONFIRM,
+    LIST,
+    MODAL,
+]);
+
+/// The add-component wizard's preview (MOD-117 M2 D14, D15): `y` (or `Enter`) adds, `n`/`Esc`
+/// goes back, the pane scroll moves the diff.
+pub const WORKSPACES_WIZARD_REVIEW: Stack<'static> = Stack::new(&[
+    Layer::view(Context::Workspaces, &[]),
+    CONFIRM,
+    PANE_SCROLL,
     MODAL,
 ]);
 
@@ -1534,6 +1612,7 @@ mod tests {
         source!("ui/tabs/settings/queue.rs"),
         source!("ui/tabs/settings/project_types.rs"),
         source!("ui/tabs/settings/logging.rs"),
+        source!("ui/tabs/settings/component_catalogue.rs"),
         source!("ui/tabs/settings/secrets.rs"),
         source!("ui/overlay/abort_confirm.rs"),
         source!("ui/overlay/concepts_search.rs"),
@@ -1569,6 +1648,8 @@ mod tests {
         source!("ui/tabs/workspaces/chooser.rs"),
         source!("ui/tabs/workspaces/forms.rs"),
         source!("ui/tabs/workspaces/delete.rs"),
+        source!("ui/tabs/workspaces/components.rs"),
+        source!("ui/tabs/workspaces/wizard.rs"),
         source!("ui/shell/activity.rs"),
     ];
 
@@ -1688,6 +1769,9 @@ mod tests {
         QUEUE_BROWSE,
         PROJECT_TYPES_BROWSE,
         LOGGING_BROWSE,
+        COMPONENT_CATALOGUE_BROWSE,
+        COMPONENT_CATALOGUE_FORM,
+        COMPONENT_CATALOGUE_DELETE,
         CONCEPTS_QUERY,
         MIGRATION,
         ABORT_CONFIRM,
@@ -1747,6 +1831,10 @@ mod tests {
         WORKSPACES_CONFIRM,
         WORKSPACES_PICK,
         WORKSPACES_FORM,
+        WORKSPACES_COMPONENTS,
+        WORKSPACES_WIZARD_PICK,
+        WORKSPACES_WIZARD_TOGGLE,
+        WORKSPACES_WIZARD_REVIEW,
         ACTIVITY_BROWSE,
         QUEUE_OVERLAY,
         HIERARCHY_PICKER,
@@ -1773,6 +1861,7 @@ mod tests {
         ("QUEUE_BROWSE", &[SETTINGS_TAB_RS]),
         ("PROJECT_TYPES_BROWSE", &[SETTINGS_TAB_RS]),
         ("LOGGING_BROWSE", &[SETTINGS_TAB_RS]),
+        ("COMPONENT_CATALOGUE_BROWSE", &[SETTINGS_TAB_RS]),
         ("LIBRARY_BROWSE", &[SKILLS_TAB_RS]),
         ("LIBRARY_REPORT", &[SKILLS_TAB_RS]),
         ("MCP_BROWSE", &[SKILLS_TAB_RS]),
@@ -2340,6 +2429,28 @@ mod tests {
         // MOD-116 M3 D14 (T4): `e` edits, `d` deletes, `T` sets the default target.
         assert_eq!(resolve(WORKSPACES_BROWSE, "e"), [Act::Edit]);
         assert_eq!(resolve(WORKSPACES_BROWSE, "d"), [Act::Delete]);
+        // MOD-117 M2 D13, D15: `l`/`h` switch the detail's sub-tabs on any row; on the
+        // components sub-tab `u` cycles a project's use, `J`/`K` move the component cursor,
+        // `d` removes, `enter` still folds and the pane only pages.
+        assert_eq!(resolve(WORKSPACES_BROWSE, "l"), [Act::PaneNextSubtab]);
+        assert_eq!(resolve(WORKSPACES_BROWSE, "h"), [Act::PanePrevSubtab]);
+        assert_eq!(resolve(WORKSPACES_BROWSE, "]"), [Act::PaneNextSubtab]);
+        assert_eq!(resolve(WORKSPACES_BROWSE, "u"), []);
+        assert_eq!(resolve(WORKSPACES_COMPONENTS, "u"), [Act::WorkspacesUse]);
+        assert_eq!(
+            resolve(WORKSPACES_COMPONENTS, "J"),
+            [Act::WorkspacesNextComponent]
+        );
+        assert_eq!(
+            resolve(WORKSPACES_COMPONENTS, "K"),
+            [Act::WorkspacesPrevComponent]
+        );
+        assert_eq!(resolve(WORKSPACES_COMPONENTS, "d"), [Act::Delete]);
+        assert_eq!(resolve(WORKSPACES_COMPONENTS, "e"), []);
+        assert_eq!(resolve(WORKSPACES_COMPONENTS, "enter"), [Act::ListFold]);
+        assert_eq!(resolve(WORKSPACES_COMPONENTS, "l"), [Act::PaneNextSubtab]);
+        assert_eq!(resolve(WORKSPACES_COMPONENTS, "pgdn"), [Act::PanePageDown]);
+        assert_eq!(resolve(WORKSPACES_COMPONENTS, "j"), [Act::ListDown]);
         assert_eq!(resolve(WORKSPACES_BROWSE, "T"), [Act::WorkspacesTarget]);
         assert_eq!(resolve(WORKSPACES_PICK, "j"), [Act::ListDown]);
         assert_eq!(resolve(WORKSPACES_PICK, "k"), [Act::ListUp]);
@@ -2359,6 +2470,41 @@ mod tests {
         assert_eq!(resolve(WORKSPACES_FORM, "esc"), [Act::FieldCancel]);
         assert_eq!(resolve(WORKSPACES_FORM, "q"), []);
         assert_eq!(resolve(WORKSPACES_FORM, "f1"), [Act::Help]);
+        // MOD-117 M2 D15: the add-component wizard: `U` updates on the pick and toggle steps,
+        // `space` ticks on the toggle step, `enter` is `confirm.yes` (the view default), `n`
+        // goes back; the preview scrolls and has no `U`.
+        for stack in [WORKSPACES_WIZARD_PICK, WORKSPACES_WIZARD_TOGGLE] {
+            assert_eq!(resolve(stack, "U"), [Act::WorkspacesUpdateCatalogue]);
+            assert_eq!(resolve(stack, "enter"), [Act::ConfirmYes]);
+            assert_eq!(resolve(stack, "y"), [Act::ConfirmYes]);
+            assert_eq!(resolve(stack, "n"), [Act::ConfirmNo]);
+            assert_eq!(resolve(stack, "esc"), [Act::ConfirmNo]);
+            assert_eq!(resolve(stack, "j"), [Act::ListDown]);
+            assert_eq!(resolve(stack, "k"), [Act::ListUp]);
+            assert_eq!(resolve(stack, "N"), []);
+            assert_eq!(resolve(stack, "f1"), [Act::Help]);
+        }
+        assert_eq!(resolve(WORKSPACES_WIZARD_PICK, "space"), []);
+        assert_eq!(
+            resolve(WORKSPACES_WIZARD_TOGGLE, "space"),
+            [Act::ChoiceToggle]
+        );
+        assert_eq!(resolve(WORKSPACES_WIZARD_REVIEW, "U"), []);
+        assert_eq!(
+            resolve(WORKSPACES_WIZARD_REVIEW, "enter"),
+            [Act::ConfirmYes]
+        );
+        assert_eq!(resolve(WORKSPACES_WIZARD_REVIEW, "y"), [Act::ConfirmYes]);
+        assert_eq!(resolve(WORKSPACES_WIZARD_REVIEW, "n"), [Act::ConfirmNo]);
+        assert_eq!(
+            resolve(WORKSPACES_WIZARD_REVIEW, "J"),
+            [Act::PaneScrollDown]
+        );
+        assert_eq!(
+            resolve(WORKSPACES_WIZARD_REVIEW, "pgdn"),
+            [Act::PanePageDown]
+        );
+        assert_eq!(resolve(WORKSPACES_WIZARD_REVIEW, "j"), []);
         // MOD-122 M3 D10: the activity panel's `enter` and `f` are its own (no `list.fold`, no
         // `backlog` layer), its `G` is `list.bottom` (F8), and it has no pane scroll.
         assert_eq!(resolve(ACTIVITY_BROWSE, "enter"), [Act::ActivityOpen]);
@@ -2543,6 +2689,7 @@ mod tests {
                 "PERSONAS_FORM",
                 "PERSONAS_EDITOR",
                 "SECRETS_FORM",
+                "COMPONENT_CATALOGUE_FORM",
                 "CONCEPTS_QUERY",
                 "LIBRARY_PROMPT",
                 "LIBRARY_INFO",
@@ -2651,7 +2798,10 @@ mod tests {
         // MOD-179 M2: the Boxes code tools list and its install question, 109.
         // MOD-43 M1 P11: the run-on picker's, 110.
         // MOD-166 M3 D7: the memory entry detail's and its pin and keys form's, 112.
-        assert_eq!(views.len(), 112);
+        // MOD-117 M1 D14: Settings › Catalogue's browse, form and delete question, 115.
+        // MOD-117 M2 D15: the Workspaces tab's components sub-tab, 116.
+        // MOD-117 M2 D15 (T6): the add-component wizard's pick, toggle and preview stacks, 119.
+        assert_eq!(views.len(), 119);
         for &&(phrase, stack) in &views {
             let first = stack.layers()[0];
             assert!(first.inherits(), "{phrase}: layer 0 is not a view layer");

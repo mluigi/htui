@@ -163,6 +163,9 @@ prev_field = ["backtab", "up"]  # previous field
 [settings.queue]
 edit = ["e", "enter"]  # edit
 
+[settings.catalogue]
+update = ["U"]  # update
+
 [settings.memory]
 body          = ["b"]              # edit body
 all           = ["a"]              # all states
@@ -221,14 +224,18 @@ down      = ["down"]    # next hit
 why       = ["ctrl-e"]  # why search is unavailable
 
 [workspaces]
-open       = ["o"]              # open workspace
-stop       = ["s"]              # stop runs
-resume     = ["r"]              # resume runs
-new        = ["N"]              # new workspace or project
-target     = ["T"]              # default target
-yes        = ["y", "enter"]     # yes
-next_field = ["tab", "down"]    # next field
-prev_field = ["backtab", "up"]  # previous field
+open             = ["o"]              # open workspace
+stop             = ["s"]              # stop runs
+resume           = ["r"]              # resume runs
+new              = ["N"]              # new workspace, project or component
+target           = ["T"]              # default target
+next_component   = ["J"]              # next component
+prev_component   = ["K"]              # previous component
+use              = ["u"]              # cycle use
+update_catalogue = ["U"]              # update catalogue
+yes              = ["y", "enter"]     # yes
+next_field       = ["tab", "down"]    # next field
+prev_field       = ["backtab", "up"]  # previous field
 
 [migration]
 yes = ["y", "Y"]  # yes

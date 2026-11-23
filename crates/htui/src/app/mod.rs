@@ -19,9 +19,9 @@ use crate::ui::overlay::{
     AbortConfirm, ConceptsSearch, LeaveDialog, MigrationPrompt, QueueOverlay, WaitingList,
 };
 use crate::ui::tabs::settings::{
-    AgentsSection, BoxesSection, ConnectionSection, HierarchySection, KindsSection, LoggingSection,
-    PersonasSection, ProjectTypesSection, PromptSection, QdrantSection, QueueSection,
-    SecretsSection,
+    AgentsSection, BoxesSection, ComponentCatalogueSection, ConnectionSection, HierarchySection,
+    KindsSection, LoggingSection, PersonasSection, ProjectTypesSection, PromptSection,
+    QdrantSection, QueueSection, SecretsSection,
 };
 use crate::ui::tabs::{
     BacklogTab, ChatTab, LogsTab, RequirementsTab, SettingsTab, SkillsTab, WorkspacesTab,
@@ -96,6 +96,8 @@ pub fn register_all(app: &mut App) {
         Box::new(ProjectTypesSection::new()),
         // Last (MOD-122 D5): appending moves no existing section's line.
         Box::new(LoggingSection::new(app.logging.control().clone())),
+        // Last (MOD-117 M1 D13): appending moves no existing section's line.
+        Box::new(ComponentCatalogueSection::new()),
     ])));
     app.register_tab(Box::new(ChatTab::new()));
     // Last (MOD-122 D4): `7` since MOD-116 M1 D11. The buffer is the one `run` installed.

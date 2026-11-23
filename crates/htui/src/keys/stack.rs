@@ -414,6 +414,28 @@ pub static DECLARED: &[(&str, Stack<'static>)] = &[
     // MOD-166 M3 D7: the memory pane's entry detail and its pin and keys form, appended likewise.
     ("in the Memory entry detail", views::MEMORY_DETAIL),
     ("in the Memory pin and keys form", views::MEMORY_FACTS),
+    // MOD-117 M1 D14: Settings › Catalogue's three, appended likewise.
+    ("in Settings > Catalogue", views::COMPONENT_CATALOGUE_BROWSE),
+    ("in the Catalogue form", views::COMPONENT_CATALOGUE_FORM),
+    (
+        "in the Catalogue delete question",
+        views::COMPONENT_CATALOGUE_DELETE,
+    ),
+    // MOD-117 M2 D15: the Workspaces tab's components sub-tab, appended likewise.
+    ("in Workspaces > Components", views::WORKSPACES_COMPONENTS),
+    // MOD-117 M2 D15 (T6): the add-component wizard's three, appended likewise.
+    (
+        "in the component wizard's lists",
+        views::WORKSPACES_WIZARD_PICK,
+    ),
+    (
+        "in the component wizard's choices",
+        views::WORKSPACES_WIZARD_TOGGLE,
+    ),
+    (
+        "in the component wizard's preview",
+        views::WORKSPACES_WIZARD_REVIEW,
+    ),
 ];
 
 impl Keys {
@@ -516,7 +538,35 @@ mod tests {
         // MOD-179 M2: the Boxes code tools list and its install question, 116.
         // MOD-43 M1 P11: the run-on picker, 117.
         // MOD-166 M3 D7: the memory entry detail and its pin and keys form, 119.
-        assert_eq!(DECLARED.len(), 119);
+        // MOD-117 M1 D14: Settings › Catalogue's browse, form and delete question, 122.
+        // MOD-117 M2 D15: the Workspaces tab's components sub-tab, 123.
+        // MOD-117 M2 D15 (T6): the add-component wizard's lists, choices and preview, 126.
+        assert_eq!(DECLARED.len(), 126);
+        assert_eq!(
+            DECLARED[123],
+            (
+                "in the component wizard's lists",
+                views::WORKSPACES_WIZARD_PICK
+            )
+        );
+        assert_eq!(
+            DECLARED[125],
+            (
+                "in the component wizard's preview",
+                views::WORKSPACES_WIZARD_REVIEW
+            )
+        );
+        assert_eq!(
+            DECLARED[119],
+            ("in Settings > Catalogue", views::COMPONENT_CATALOGUE_BROWSE)
+        );
+        assert_eq!(
+            DECLARED[121],
+            (
+                "in the Catalogue delete question",
+                views::COMPONENT_CATALOGUE_DELETE
+            )
+        );
         assert_eq!(DECLARED[116], ("in the run-on picker", views::RUNS_PICK));
         assert_eq!(
             DECLARED[117],
@@ -586,9 +636,10 @@ mod tests {
             messages,
             [
                 r#"[global] help = "h": "h" is already settings.prev_section (default) in Settings"#,
+                // MOD-117 M2 D13: the Workspaces tab's sub-tab switch, first declared of the
+                // Backlog's and its.
+                r#"[global] help = "h": "h" is already pane.prev_subtab (default) in Workspaces"#,
                 r#"[global] help = "h": "h" is already skills.prev_view (default) in Skills > Library"#,
-                // MOD-67 M5: and the Backlog's sub-tab cycling.
-                r#"[global] help = "h": "h" is already pane.prev_subtab (default) in Backlog > Body"#,
             ]
         );
     }

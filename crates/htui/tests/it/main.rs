@@ -19,6 +19,7 @@ mod chat_offline;
 mod chat_usage_pg;
 mod child_probe_cmd;
 mod claude_plugin;
+mod component_catalogue;
 mod concepts_search;
 mod connection;
 mod docker_live;
@@ -76,9 +77,11 @@ mod waiting;
 mod worker_crash_pg;
 mod worker_log_pg;
 mod worker_pg;
+mod workspaces_components;
 mod workspaces_create;
 mod workspaces_manage;
 mod workspaces_tab;
+mod workspaces_wizard;
 #[path = "../../../../tests/rust/write_executable.rs"]
 mod write_executable;
 

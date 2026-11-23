@@ -1,0 +1,34 @@
+---
+source: crates/htui/tests/it/component_catalogue.rs
+expression: frame
+---
+Graphics   ²Backlog  ³Skills  ⁴Requirements  ⁵Settings  ⁶Chat  ⁷Logs            0 waiting ·  ?  keys
+╭─‹ Prompt  Connection  Qdrant  Boxes  Personas  Secrets  Queue  Project types  Logging  Catalogue ╮
+│▌bundled only · no published URL set · r1 · updated today                                         │
+│ database                                                                                         │
+│ MySQL · mysql · mysql:8.4 · :3306 · bundled                                                      │
+│ PostgreSQL · postgres · postgres:18 · :5432 · bundled                                            │
+│ cache                                                                                            │
+│ Redis · redis · redis:8 · :6379 · bundled                                                        │
+│ Valkey · valkey · valkey/valkey:8 · :6379 · bundled                                              │
+│ queue                                                                                            │
+│ ElasticMQ · elasticmq · softwaremill/elasticmq-native:latest · :9324 · bundled                   │
+│ RabbitMQ · rabbitmq · rabbitmq:4 · :5672 · bundled                                               │
+│ cloud emulator                                                                                   │
+│ Azurite · azurite · mcr.microsoft.com/azure-storage/azurite:latest · :10000+2 · bundled          │
+│ GCP Pub/Sub emulator · gcp-pubsub · gcr.io/google.com/cloudsdktool/google-cloud-cli:emulators · …│
+│ LocalStack · localstack · localstack/localstack:latest · :4566 · bundled                         │
+│ floci · floci · floci/floci:latest · :4566+4 · bundled                                           │
+│ object storage                                                                                   │
+│ MinIO · minio · minio/minio:latest · :9000+1 · bundled                                           │
+│ search                                                                                           │
+│ Meilisearch · meilisearch · getmeili/meilisearch:v1.15 · :7700 · bundled                         │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+╰─j/k select · n new · e edit · d delete · U update────────────────────────────────────────────────╯

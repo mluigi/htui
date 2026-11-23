@@ -14,13 +14,13 @@ Graphics   ¹Workspaces         0 working · 0 waiting · memory · DESKTOP-HTUI
 │                                                ││  is                                            │
 │                                                ││  projects/                                     │
 │                                                ││    projects cloned from a URL or started here  │
-│                                                ││the compose and env files land here once        │
-│                                                ││components arrive (MOD-117)                     │
+│                                                ││  .htui/docker-compose.yml                      │
+│                                                ││    the components, generated                   │
+│                                                ││  .htui/<project>.env                           │
+│                                                ││    ports and URLs of projects without          │
+│                                                ││    Infisical, no secrets                       │
 │                                                ││                                                │
 │                                                ││A new workspace starts stopped.                 │
-│                                                ││                                                │
-│                                                ││                                                │
-│                                                ││                                                │
 │                                                ││                                                │
 │                                                ││                                                │
 │                                                ││                                                │

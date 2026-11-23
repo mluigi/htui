@@ -47,9 +47,9 @@ use Context::{
     BacklogPrompt, BacklogReqs, BacklogRuns, Chat, Choice, Common, Concepts, Confirm, Editor,
     Field, Form, Global, GraphEditor, GraphEditorLinks, History, Layout, Leave, List, Logs,
     Overlay, Pane, Picker, Queue, Requirements, Settings, SettingsAgents, SettingsBoxes,
-    SettingsConnection, SettingsDocuments, SettingsHierarchy, SettingsKinds, SettingsMemory,
-    SettingsPersonas, SettingsQdrant, SettingsSecrets, Skills, SkillsAttach, SkillsHelp,
-    SkillsLibrary, SkillsTemplates, Waiting, Workspaces,
+    SettingsCatalogue, SettingsConnection, SettingsDocuments, SettingsHierarchy, SettingsKinds,
+    SettingsMemory, SettingsPersonas, SettingsQdrant, SettingsSecrets, Skills, SkillsAttach,
+    SkillsHelp, SkillsLibrary, SkillsTemplates, Waiting, Workspaces,
 };
 
 /// A key context: a TOML table of `keys.toml` and a layer of a context stack (ANA-26 §7.2-§7.3).
@@ -103,6 +103,8 @@ pub enum Context {
     SettingsProjectTypes,
     /// `[settings.logging]`: the Logging section (no own action; overrides only; MOD-122 B1).
     SettingsLogging,
+    /// `[settings.catalogue]`: the Catalogue section, the component kinds (MOD-117 M1 D14).
+    SettingsCatalogue,
     /// `[settings.memory]`: the memory pane a project row opens in Settings › Hierarchy (MOD-163
     /// D22).
     SettingsMemory,
@@ -211,6 +213,7 @@ impl Context {
         Self::SettingsQueue,
         Self::SettingsProjectTypes,
         Self::SettingsLogging,
+        Self::SettingsCatalogue,
         Self::SettingsMemory,
         Self::SettingsDocuments,
         Self::GraphEditor,
@@ -273,6 +276,7 @@ impl Context {
             Self::SettingsQueue => "settings.queue",
             Self::SettingsProjectTypes => "settings.project_types",
             Self::SettingsLogging => "settings.logging",
+            Self::SettingsCatalogue => "settings.catalogue",
             Self::SettingsMemory => "settings.memory",
             Self::SettingsDocuments => "settings.documents",
             Self::GraphEditor => "graph_editor",
@@ -337,6 +341,7 @@ impl Context {
             Self::SettingsQueue => "Queue",
             Self::SettingsProjectTypes => "Project types",
             Self::SettingsLogging => "Logging",
+            Self::SettingsCatalogue => "Catalogue",
             Self::SettingsMemory => "Memory",
             Self::SettingsDocuments => "Documents",
             Self::GraphEditor => "Graph editor",
@@ -396,6 +401,7 @@ impl Context {
                 | Self::SettingsQueue
                 | Self::SettingsProjectTypes
                 | Self::SettingsLogging
+                | Self::SettingsCatalogue
                 | Self::SettingsMemory
                 | Self::SettingsDocuments
                 | Self::GraphEditor
@@ -626,6 +632,18 @@ pub enum Act {
     WorkspacesNew,
     /// `workspaces.target`: set the selected row's workspace's default target (MOD-116 M3 D9).
     WorkspacesTarget,
+    /// `workspaces.next_component`: the next component on the Workspaces tab's components
+    /// sub-tab (MOD-117 M2 D13).
+    WorkspacesNextComponent,
+    /// `workspaces.prev_component`: the previous component on the components sub-tab (MOD-117 M2
+    /// D13).
+    WorkspacesPrevComponent,
+    /// `workspaces.use`: cycle how the selected project uses the selected workspace component,
+    /// workspace's → own → not used (MOD-117 M2 D13).
+    WorkspacesUse,
+    /// `workspaces.update_catalogue`: update the component catalogue from the add-component
+    /// wizard's pick and toggle steps (MOD-117 M2 D14).
+    WorkspacesUpdateCatalogue,
     /// `waiting.open`: open the selected waiting step.
     WaitingOpen,
     /// `skills.switch_view`: the next of the Skills tab's views (Skills, Templates, MCP servers,
@@ -998,6 +1016,9 @@ pub enum Act {
     /// `settings.memory.pin`: edit a person's entry's pin paths and requirement keys (MOD-166 M3
     /// D10).
     MemoryFacts,
+    /// `settings.catalogue.update`: update the component catalogue from its published file and
+    /// the registries (MOD-117 M1 D14).
+    CatalogueUpdate,
 }
 
 impl Act {
@@ -1636,6 +1657,15 @@ pub static CATALOGUE: &[ActionSpec] = &[
     // [settings.secrets]
     // secrets.rs:1416.
     row(Act::SecretsCheck, SettingsSecrets, "check", &["t"], "check"),
+    // [settings.catalogue]: the Catalogue section's own act (MOD-117 M1 D14); its new, edit,
+    // delete and y/n are the common ones, as the Personas section's are.
+    row(
+        Act::CatalogueUpdate,
+        SettingsCatalogue,
+        "update",
+        &["U"],
+        "update",
+    ),
     // [settings.memory]: the Hierarchy memory pane's own acts (MOD-163 D22); its new, edit,
     // retire, back, save and y/n are the common ones, as the Personas section's are.
     row(Act::MemoryBody, SettingsMemory, "body", &["b"], "edit body"),
@@ -1900,13 +1930,14 @@ pub static CATALOGUE: &[ActionSpec] = &[
         &["r"],
         "resume runs",
     ),
-    // MOD-116 M3 D1: ui/tabs/workspaces/mod.rs: on_key, the chooser or the workspace form.
+    // MOD-116 M3 D1: ui/tabs/workspaces/mod.rs: on_key, the chooser or the workspace form;
+    // MOD-117 M2 D14: on the components sub-tab, the add-component wizard.
     row(
         Act::WorkspacesNew,
         Workspaces,
         "new",
         &["N"],
-        "new workspace or project",
+        "new workspace, project or component",
     ),
     // MOD-116 M3 D9: ui/tabs/workspaces/mod.rs: on_key, the target picker.
     row(
@@ -1915,6 +1946,31 @@ pub static CATALOGUE: &[ActionSpec] = &[
         "target",
         &["T"],
         "default target",
+    ),
+    // MOD-117 M2 D15: ui/tabs/workspaces/components.rs: on_act, the components sub-tab's
+    // cursor and a project's use.
+    row(
+        Act::WorkspacesNextComponent,
+        Workspaces,
+        "next_component",
+        &["J"],
+        "next component",
+    ),
+    row(
+        Act::WorkspacesPrevComponent,
+        Workspaces,
+        "prev_component",
+        &["K"],
+        "previous component",
+    ),
+    row(Act::WorkspacesUse, Workspaces, "use", &["u"], "cycle use"),
+    // MOD-117 M2 D14: ui/tabs/workspaces/wizard.rs: on_key, the wizard's catalogue update.
+    row(
+        Act::WorkspacesUpdateCatalogue,
+        Workspaces,
+        "update_catalogue",
+        &["U"],
+        "update catalogue",
     ),
     // [waiting]
     // waiting_list.rs:284.
@@ -2913,41 +2969,42 @@ mod tests {
             Context::SettingsQueue => 18,
             Context::SettingsProjectTypes => 19,
             Context::SettingsLogging => 20,
-            Context::SettingsMemory => 21,
-            Context::SettingsDocuments => 22,
-            Context::GraphEditor => 23,
-            Context::GraphEditorLinks => 24,
-            Context::Concepts => 25,
-            Context::Workspaces => 26,
-            Context::Migration => 27,
-            Context::Waiting => 28,
-            Context::Skills => 29,
-            Context::SkillsLibrary => 30,
-            Context::SkillsTemplates => 31,
-            Context::SkillsAttach => 32,
-            Context::SkillsHelp => 33,
-            Context::Requirements => 34,
-            Context::Backlog => 35,
-            Context::BacklogBody => 36,
-            Context::BacklogRuns => 37,
-            Context::BacklogGraph => 38,
-            Context::BacklogDocs => 39,
-            Context::BacklogNotes => 40,
-            Context::BacklogPrompt => 41,
-            Context::BacklogReqs => 42,
-            Context::BacklogFilter => 43,
-            Context::BacklogItem => 44,
-            Context::Chat => 45,
-            Context::Logs => 46,
-            Context::Activity => 47,
-            Context::Queue => 48,
-            Context::Picker => 49,
-            Context::Layout => 50,
-            Context::History => 51,
-            Context::Leave => 52,
-            Context::Field => 53,
-            Context::Choice => 54,
-            Context::Answer => 55,
+            Context::SettingsCatalogue => 21,
+            Context::SettingsMemory => 22,
+            Context::SettingsDocuments => 23,
+            Context::GraphEditor => 24,
+            Context::GraphEditorLinks => 25,
+            Context::Concepts => 26,
+            Context::Workspaces => 27,
+            Context::Migration => 28,
+            Context::Waiting => 29,
+            Context::Skills => 30,
+            Context::SkillsLibrary => 31,
+            Context::SkillsTemplates => 32,
+            Context::SkillsAttach => 33,
+            Context::SkillsHelp => 34,
+            Context::Requirements => 35,
+            Context::Backlog => 36,
+            Context::BacklogBody => 37,
+            Context::BacklogRuns => 38,
+            Context::BacklogGraph => 39,
+            Context::BacklogDocs => 40,
+            Context::BacklogNotes => 41,
+            Context::BacklogPrompt => 42,
+            Context::BacklogReqs => 43,
+            Context::BacklogFilter => 44,
+            Context::BacklogItem => 45,
+            Context::Chat => 46,
+            Context::Logs => 47,
+            Context::Activity => 48,
+            Context::Queue => 49,
+            Context::Picker => 50,
+            Context::Layout => 51,
+            Context::History => 52,
+            Context::Leave => 53,
+            Context::Field => 54,
+            Context::Choice => 55,
+            Context::Answer => 56,
         }
     }
 
@@ -2955,7 +3012,8 @@ mod tests {
     fn every_context_is_listed_once_in_all() {
         // MOD-147 M3 D9: `settings.documents`, 55; MOD-122 M3 D10: `activity`, 56.
         // MOD-116 M1 D10: `workspaces` took the retired `switcher`'s place, still 56.
-        assert_eq!(Context::ALL.len(), 56);
+        // MOD-117 M1 D14: `settings.catalogue`, after `settings.logging`, 57.
+        assert_eq!(Context::ALL.len(), 57);
         for (index, context) in Context::ALL.iter().enumerate() {
             assert_eq!(
                 context_position(*context),
@@ -3263,6 +3321,11 @@ mod tests {
         Act::MemoryReconfirm,
         Act::MemoryTrust,
         Act::MemoryFacts,
+        Act::CatalogueUpdate,
+        Act::WorkspacesNextComponent,
+        Act::WorkspacesPrevComponent,
+        Act::WorkspacesUse,
+        Act::WorkspacesUpdateCatalogue,
     ];
 
     /// `act`'s index in [`ALL`]. No wildcard arm: a new variant fails to compile here until it is
@@ -3536,6 +3599,11 @@ mod tests {
             Act::MemoryReconfirm => 264,
             Act::MemoryTrust => 265,
             Act::MemoryFacts => 266,
+            Act::CatalogueUpdate => 267,
+            Act::WorkspacesNextComponent => 268,
+            Act::WorkspacesPrevComponent => 269,
+            Act::WorkspacesUse => 270,
+            Act::WorkspacesUpdateCatalogue => 271,
         }
     }
 
@@ -3550,6 +3618,53 @@ mod tests {
             CATALOGUE.len(),
             "a row's act is missing from ALL"
         );
+    }
+
+    /// MOD-117 M1 D14: Settings › Catalogue's update is `U`, in `[settings.catalogue]`.
+    #[test]
+    fn settings_catalogue_update_is_u() {
+        let update = Act::CatalogueUpdate.spec().expect("update has a row");
+        assert_eq!(update.context, Context::SettingsCatalogue);
+        assert_eq!(update.name, "update");
+        assert_eq!(update.defaults, ["U"]);
+    }
+
+    /// MOD-117 M2 D15: the components sub-tab's `u` cycles a project's use, in `[workspaces]`.
+    #[test]
+    fn workspaces_use_is_u() {
+        let use_ = Act::WorkspacesUse.spec().expect("use has a row");
+        assert_eq!(use_.context, Context::Workspaces);
+        assert_eq!(use_.name, "use");
+        assert_eq!(use_.defaults, ["u"]);
+    }
+
+    /// MOD-117 M2 D15: `J`/`K` move the components sub-tab's cursor, in `[workspaces]`.
+    #[test]
+    fn workspaces_component_cursor_is_shift_j_and_k() {
+        let next = Act::WorkspacesNextComponent
+            .spec()
+            .expect("next_component has a row");
+        assert_eq!(next.context, Context::Workspaces);
+        assert_eq!(next.name, "next_component");
+        assert_eq!(next.defaults, ["J"]);
+        let prev = Act::WorkspacesPrevComponent
+            .spec()
+            .expect("prev_component has a row");
+        assert_eq!(prev.context, Context::Workspaces);
+        assert_eq!(prev.name, "prev_component");
+        assert_eq!(prev.defaults, ["K"]);
+    }
+
+    /// MOD-117 M2 D15: the add-component wizard's `U` updates the catalogue, in `[workspaces]`.
+    #[test]
+    fn workspaces_update_catalogue_is_u() {
+        let update = Act::WorkspacesUpdateCatalogue
+            .spec()
+            .expect("update_catalogue has a row");
+        assert_eq!(update.context, Context::Workspaces);
+        assert_eq!(update.name, "update_catalogue");
+        assert_eq!(update.defaults, ["U"]);
+        assert_eq!(update.help, "update catalogue");
     }
 
     #[test]
@@ -3583,7 +3698,10 @@ mod tests {
         // MOD-43 M1 P11: `backlog.runs.start_run_on`, 262.
         // MOD-112 M5 D12: `backlog.item.reject_draft`, 263.
         // MOD-166 M3 D7: `settings.memory.detail`, `reconfirm`, `trust` and `pin`, 267.
-        assert_eq!(CATALOGUE.len(), 267);
+        // MOD-117 M1 D14: `settings.catalogue.update`, 268.
+        // MOD-117 M2 D15: `workspaces.next_component`, `prev_component` and `use`, 271.
+        // MOD-117 M2 D15 (T6): `workspaces.update_catalogue`, 272.
+        assert_eq!(CATALOGUE.len(), 272);
         let acts: HashSet<Act> = CATALOGUE.iter().map(|row| row.act).collect();
         assert_eq!(acts.len(), CATALOGUE.len(), "an act has two rows");
         for row in CATALOGUE {
@@ -3894,6 +4012,11 @@ mod tests {
                 "Project types",
             ),
             (Context::SettingsLogging, "settings.logging", "Logging"),
+            (
+                Context::SettingsCatalogue,
+                "settings.catalogue",
+                "Catalogue",
+            ),
             (Context::SettingsMemory, "settings.memory", "Memory"),
             (
                 Context::SettingsDocuments,
@@ -3952,6 +4075,8 @@ mod tests {
         );
         // MOD-122 B1: the Logging section is a view, as every section is.
         assert!(Context::SettingsLogging.is_view() && !Context::SettingsLogging.is_shared());
+        // MOD-117 M1 D14: the Catalogue section is a view.
+        assert!(Context::SettingsCatalogue.is_view() && !Context::SettingsCatalogue.is_shared());
         // MOD-163 D22: the Hierarchy memory pane is a view.
         assert!(Context::SettingsMemory.is_view() && !Context::SettingsMemory.is_shared());
         // MOD-147 M3 D9: the Hierarchy owner documents pane is a view.

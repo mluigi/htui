@@ -863,6 +863,37 @@ items it follows are done.
   (`Engine::prepare_stage`, `crates/htui-orch/src/engine/target.rs`) seeds each repo's clone on the target and has no
   components step. This item starts an item's components on the target there, after the seeds and before the stage
   passes, through the same `TargetChannel` (`R-ENT-17`, `R-SEC-5`).
+  **Phase 1 landed (hr/MOD-117, 2026-11-19):** PRD `.claude/prds/mod-117-workspace-components.prd.md` (gate:
+  Infisical writes added here, passwords in Infisical else the OS keyring, run sessions get a non-secret component
+  env layer, catalogue URL configurable); M1 catalogue (`cb69f098`..`d1614ca1`, rebased over MOD-44): bundled
+  `catalogue/components.toml` (format 1, 12 kinds incl. floci's five), migration `0054_component_catalogue`
+  (renumbered from `0053` past MOD-44's `0053_target_image_digest`, table count 67 -> 69 in M2), the
+  `ComponentKindStore` trait on MemStore/PgStore/Writer, seed at connect, the field-wise merge, registry tag reads in
+  `htui-agent` (`install/component_catalogue.rs`), Settings › Catalogue (`U` update, `n`/`e`/`d`). Owed on the
+  host: `PUBLISHED_CATALOGUE_URL` is `None` until the GitHub mirror's owner/repo is filled in and the file
+  published there, a real-registry update (Docker Hub, ghcr, mcr, gcr; floci images and tags), the merged-tree
+  Postgres gate.
+  **Phase 2 landed (hr/MOD-117, 2026-11-23):** M2 workspace components (`69c74a21`..`c599ad5f`, rebased onto `main`
+  `657bfc5a` after `hr/MOD-44` merged; plan `.claude/plans/mod-117-m2-components-compose.plan.md`, maintainer
+  decisions: one env file per project `.htui/<word>.env`, URL host `127.0.0.1`, `{project}`/`{workspace}` via
+  `compose_word(slug)` in D9, `type` column dropped from components table, compose pane-border clipping left as is):
+  T1 model, `ComponentStore`, 12 conformance cases & `MemStore` (`69c74a21`..`218d6d1c`); T2 compose/env generators
+  & free-port picker (`dc38b97f`); T3 migration `0055_workspace_components`, `PgStore`, `Writer` (`aa5706cb`,
+  `4b5b3c99`); T4 worker requests & `.htui/` files (`a7248e03`); T5 sub-tabs & components sub-tab
+  (`e9b6ab47`..`cc727050`); T6 wizard kit & add-component wizard (`62edba24`..`beb202b4`); R1 review fixes
+  (`.claude/plans/mod-117-m2-review.md` closed; `d3746d5b`..`d632fe81`, all three areas verified read-only with 0
+  remaining findings): KS `K-M1`, `K-L1`, `K-L2`, `set_component_use` `updated_at`, `S-L1..S-L3`
+  (`912ad699`..`f200cb4e`); W `W-L4..W-L1`, `W-M1` (`DISK_TIMEOUT` via `write_set_within`), `W-M2` (per-workspace
+  lock on `.htui/` writes) (`e3386bf1`..`e9aece76`); U `U-L1..U-L8` & wizard nits (`e0710169`..`d632fe81`,
+  `components_workspace_100`/`components_project_100` snapshots read & accepted, `docs/htui-keys.md` in sync); rebase
+  doc pin alignment (`c599ad5f`). Verified on rebased tree at `c599ad5f`: workspace `cargo insta test` passed with
+  `No pending snapshots.`, `--default-keys --print-keys` diff empty, `scripts/gate.sh` PASSED (all 11 steps incl. live
+  Postgres & Qdrant; `11,042/11,042` nextest passed, 68 skipped, `1` flaky retry on pre-existing
+  `fake_conformance::fake_orchestrator_passes_every_case`, `cache::the_spawned_refresher_passes_and_follows_the_scope`
+  passed first try; slow sweep `1/1`; doctests `1+3+1`; `55` contiguous migrations; plugin `168/168`). **M3**
+  (start/stop, passwords/keyring, Infisical writes, run env, prepare stage) remains open:
+  `.claude/plans/mod-117-m3-start-stop-runs.plan.md` stays a **draft not yet fact-checked** against M2 (with
+  maintainer answers OQ5/OQ6 and K-M1 DB-word alignment folded at the top).
 - [ ] **MOD-118 - Requirements in Workspaces: nesting, splits, graph** (from the UI redesign review,
   `docs/ui-redesign-findings-2026-10-15.md` §4.1 Requirements). `R-ENT-14`, `R-ENT-15`, `R-TUI-14`, `R-TUI-17`, `R-ID-6`.
   Requirements move from their own tab into Workspaces, per workspace and per project: a tree with

@@ -212,6 +212,10 @@ impl MemClock {
     }
 }
 
+/// MOD-117 M2: `impl ComponentStore for MemStore`, a child module so it reaches `State`.
+mod component;
+/// MOD-117 M1: `impl ComponentKindStore for MemStore`, a child module so it reaches `State`.
+mod component_kind;
 /// MOD-112 M5: `impl DraftStore for MemStore`, a child module so it reaches `State`'s private
 /// helpers.
 mod draft;
@@ -551,6 +555,17 @@ struct State {
     drafts: Vec<crate::model::Draft>,
     /// The last `item_draft.number` handed out, the identity column's counter.
     draft_numbers: i64,
+    /// MOD-117 M1 plan D4: `component_kind`, by id. Global; `MemStore::from_demo` applies the
+    /// bundled catalogue, as `PgStore::bootstrap` seeds it (plan D10).
+    component_kinds: BTreeMap<crate::model::ComponentKindId, crate::model::ComponentKind>,
+    /// MOD-117 M1 plan D4: the singleton `component_catalogue` row; `None` before any apply.
+    component_catalogue: Option<crate::model::ComponentCatalogueState>,
+    /// MOD-117 M2 plan D3: `component`, by id. Goes with its workspace and with its project's
+    /// link (`ON DELETE CASCADE`); holds its kind (`ON DELETE RESTRICT`). No fixture loads one.
+    components: BTreeMap<crate::model::ComponentId, crate::model::Component>,
+    /// MOD-117 M2 plan D3: `component_use`, by `(component, project)`. Goes with its component
+    /// and with its project's link (`ON DELETE CASCADE`).
+    component_uses: BTreeMap<(crate::model::ComponentId, ProjectId), crate::model::ComponentUseRow>,
 }
 
 /// One `activity_event` row: the event the panel reads, and the user it belongs to (plan D5:
@@ -732,14 +747,20 @@ impl MemStore {
             run_collects: BTreeMap::new(),
             drafts: Vec::new(),
             draft_numbers: 0,
+            component_kinds: BTreeMap::new(),
+            component_catalogue: None,
+            components: BTreeMap::new(),
+            component_uses: BTreeMap::new(),
         };
-        Self {
+        let store = Self {
             state: Arc::new(RwLock::new(state)),
             #[cfg(feature = "test-support")]
             faults: Arc::default(),
             clock: MemClock::default(),
             server_id: MemServerId::default(),
-        }
+        };
+        store.apply_bundled_component_catalogue();
+        store
     }
 
     /// Stable short identifier of this in-memory store instance.
@@ -3864,6 +3885,8 @@ impl State {
                 id: format!("{workspace}/{project}"),
             });
         }
+        // MOD-117 M2 plan D4: the link's components and uses go with it (`ON DELETE CASCADE`).
+        self.drop_member_components(Some(workspace), project);
         Ok(())
     }
 
@@ -7141,6 +7164,8 @@ impl State {
         {
             event.workspace = None;
         }
+        // MOD-117 M2 plan D4: `component.workspace_id ... ON DELETE CASCADE`.
+        self.drop_workspace_components(id);
         self.workspaces.remove(&id);
         Ok(reach)
     }
@@ -7376,6 +7401,8 @@ impl State {
         self.repo_box_paths
             .retain(|row| !gone.repos.contains(&row.repo_id));
         self.repos.retain(|id, _| !gone.repos.contains(id));
+        // MOD-117 M2 plan D4: its links go, and their components and uses with them.
+        self.drop_member_components(None, id);
         self.workspace_projects.retain(|row| row.project_id != id);
         self.projects.remove(&id);
         Ok(reach)

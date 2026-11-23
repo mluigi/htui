@@ -1,0 +1,34 @@
+---
+source: crates/htui/tests/it/workspaces_wizard.rs
+expression: frame
+---
+Graphics   ¹Workspaces         0 working · 0 waiting · memory · DESKTOP-HTUI ·  F9  about   F1  keys
+╭─ Workspaces ───────────────────────────────────╮╭─ Add component to platform ────────────────────╮
+│ ▾ Graphics  ● open                             ││catalogue updated today                         │
+│     overview                                   ││type › kind › version › name & port › preview   │
+│     Vulkan Tutorials                           ││                                                │
+│▌▾ Platform  ◐ background · 1 running           ││▌name   postgres                                │
+│     overview                                   ││ port   5432                                    │
+│     htui                                       ││                                                │
+│     agy                                        ││checked against the database only: no folder on │
+│                                                ││this box                                        │
+│                                                ││                                                │
+│                                                ││                                                │
+│                                                ││                                                │
+│                                                ││                                                │
+│                                                ││                                                │
+│                                                ││                                                │
+│                                                ││                                                │
+│                                                ││                                                │
+│                                                ││                                                │
+│                                                ││                                                │
+│                                                ││                                                │
+│                                                ││                                                │
+│                                                ││                                                │
+│                                                ││                                                │
+│                                                ││                                                │
+│                                                ││                                                │
+│                                                ││                                                │
+│                                                ││                                                │
+│                                                ││                                                │
+╰────────────────────────────────────────────────╯╰─Tab next field · Enter preview · Esc back──────╯

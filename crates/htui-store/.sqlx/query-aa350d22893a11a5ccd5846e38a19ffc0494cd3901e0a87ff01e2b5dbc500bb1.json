@@ -1,0 +1,192 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH c AS (\n                   INSERT INTO component\n                       (id, workspace_id, project_id, name, kind_id, spec, spec_format, version,\n                        containers, services, ports)\n                   SELECT $1, $2, $3, $4, k.id, k.spec, k.spec_format, $6, $7, $8, $9\n                     FROM component_kind k\n                    WHERE k.id = $5\n                   RETURNING *\n               )\n               SELECT c.id           AS \"id!: ComponentId\",\n                      c.workspace_id AS \"workspace_id!: WorkspaceId\",\n                      c.project_id   AS \"project_id: ProjectId\",\n                      c.name         AS \"name!\",\n                      c.kind_id      AS \"kind_id!: ComponentKindId\",\n                      k.slug         AS \"kind_slug!\",\n                      c.spec         AS \"spec!: Json<ComponentKindSpec>\",\n                      c.spec_format  AS \"spec_format!\",\n                      c.version      AS \"version!\",\n                      c.containers   AS \"containers!\",\n                      c.services     AS \"services!\",\n                      c.ports        AS \"ports!: Json<Vec<ComponentPort>>\",\n                      c.created_at   AS \"created_at!\",\n                      c.updated_at   AS \"updated_at!\"\n                 FROM c\n                 JOIN component_kind k ON k.id = c.kind_id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id!: ComponentId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "component",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "workspace_id!: WorkspaceId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "component",
+            "name": "workspace_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "project_id: ProjectId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "component",
+            "name": "project_id"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "name!",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "component",
+            "name": "name"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "kind_id!: ComponentKindId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "component",
+            "name": "kind_id"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "kind_slug!",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "component_kind",
+            "name": "slug"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "spec!: Json<ComponentKindSpec>",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "component",
+            "name": "spec"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "spec_format!",
+        "type_info": "Int2",
+        "origin": {
+          "Table": {
+            "table": "component",
+            "name": "spec_format"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "version!",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "component",
+            "name": "version"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "containers!",
+        "type_info": "TextArray",
+        "origin": {
+          "Table": {
+            "table": "component",
+            "name": "containers"
+          }
+        }
+      },
+      {
+        "ordinal": 10,
+        "name": "services!",
+        "type_info": "TextArray",
+        "origin": {
+          "Table": {
+            "table": "component",
+            "name": "services"
+          }
+        }
+      },
+      {
+        "ordinal": 11,
+        "name": "ports!: Json<Vec<ComponentPort>>",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "component",
+            "name": "ports"
+          }
+        }
+      },
+      {
+        "ordinal": 12,
+        "name": "created_at!",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "component",
+            "name": "created_at"
+          }
+        }
+      },
+      {
+        "ordinal": 13,
+        "name": "updated_at!",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "component",
+            "name": "updated_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Uuid",
+        "Text",
+        "TextArray",
+        "TextArray",
+        "Jsonb"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      true,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "aa350d22893a11a5ccd5846e38a19ffc0494cd3901e0a87ff01e2b5dbc500bb1"
+}

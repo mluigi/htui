@@ -30,6 +30,7 @@ use crate::error::DriverError;
 use crate::probe::{INSTALL_ROOT_VAR, ProbeContext, ProbeEnv, ProbeOutcome, ProbeStatus, Tier2};
 
 pub mod archive;
+pub mod component_catalogue;
 pub mod fetch;
 pub mod http;
 pub mod layout;
@@ -83,6 +84,11 @@ pub const PYPI_BASE: &str = "https://pypi.org";
 /// hour is a hang.
 pub const COMMAND_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
+/// Plan MOD-117 D7: the whole tag phase of a component catalogue update. Images still unread by
+/// then are reported as failures, so a black-holed network costs one minute, not one registry
+/// timeout per image.
+pub const CATALOGUE_TAGS_DEADLINE: Duration = Duration::from_secs(60);
+
 /// The registry `GET` and the archive `HEAD` are small; fifteen seconds is a stall, not a fetch.
 const REGISTRY_TIMEOUT: Duration = Duration::from_secs(15);
 /// A TCP connect that has not completed in fifteen seconds will not complete.
@@ -127,6 +133,11 @@ pub struct InstallConfig {
     pub pypi_base: String,
     /// [`COMMAND_TIMEOUT`]: the bound on one package-manager command.
     pub command_timeout: Duration,
+    /// Registry API host → base URL for the component catalogue's tag reads (plan MOD-117 D7,
+    /// D12): `http://127.0.0.1:<port>` under test. A host not listed is `https://<host>`.
+    pub registry_hosts: BTreeMap<String, String>,
+    /// [`CATALOGUE_TAGS_DEADLINE`].
+    pub catalogue_tags_deadline: Duration,
 }
 
 impl Default for InstallConfig {
@@ -144,6 +155,8 @@ impl Default for InstallConfig {
             github_api_base: GITHUB_API_BASE.to_owned(),
             pypi_base: PYPI_BASE.to_owned(),
             command_timeout: COMMAND_TIMEOUT,
+            registry_hosts: BTreeMap::new(),
+            catalogue_tags_deadline: CATALOGUE_TAGS_DEADLINE,
         }
     }
 }

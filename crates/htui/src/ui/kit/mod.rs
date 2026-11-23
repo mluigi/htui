@@ -7,7 +7,8 @@
 //! Task 0 of M1 declares the surface; each submodule's body is filled in by its own task. M3's
 //! Task 0 adds `form`, `filter` and `label` (filled by M3 Tasks 1 and 2) and `text`. M4's
 //! Task 0 adds `scroll`, the scroll state and list window the Backlog lent other tabs; Task 2
-//! adds `rule`, the titled rule a part drawn inside a pane opens with.
+//! adds `rule`, the titled rule a part drawn inside a pane opens with. MOD-117 M2 adds `wizard`,
+//! the step machine and crumb line of a wizard drawn in a pane.
 
 pub mod chips;
 pub mod empty;
@@ -21,3 +22,4 @@ pub mod rule;
 pub mod scroll;
 pub mod status;
 pub mod text;
+pub mod wizard;

@@ -578,8 +578,8 @@ mod tests {
                           settings, settings.agents, settings.hierarchy, settings.kinds, \
                           settings.prompt, settings.connection, settings.qdrant, settings.boxes, \
                           settings.personas, settings.secrets, settings.queue, \
-                          settings.project_types, settings.logging, settings.memory, \
-                          settings.documents, graph_editor, \
+                          settings.project_types, settings.logging, settings.catalogue, \
+                          settings.memory, settings.documents, graph_editor, \
                           graph_editor.links, concepts, workspaces, migration, \
                           waiting, skills, skills.library, \
                           skills.templates, skills.attach, skills.help, requirements, backlog, \
@@ -1503,8 +1503,9 @@ quit = ["x", "shift-a"]
             one(
                 2,
                 "[workspaces] close: no such action; [workspaces] has open, stop, resume, new, \
-                 target, and may override down, up, top, bottom, fold, scroll_down, scroll_up, \
-                 page_down, page_up, yes, no, next_field, prev_field, edit, delete"
+                 target, next_component, prev_component, use, update_catalogue, and may override \
+                 down, up, top, bottom, fold, scroll_down, scroll_up, page_down, page_up, \
+                 next_subtab, prev_subtab, yes, no, next_field, prev_field, edit, delete"
             )
         );
         assert_eq!(

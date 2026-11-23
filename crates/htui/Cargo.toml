@@ -88,6 +88,9 @@ sha2                   = { workspace = true }
 rataflow               = { workspace = true }
 # MOD-93 D3: the default emit dir; 6.0.0 is already in the lock through htui-store.
 dirs                   = { workspace = true }
+# MOD-117 M2 R1 (W-L3): probe local port availability with `bind` alone, without calling
+# `listen`. Already in the lock through `tokio` and `reqwest`, so nothing new is compiled.
+socket2                = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
 # MOD-57 M1 (pane.rs kill path): SIGHUP then SIGKILL to the in-pane editor's process group, and a
