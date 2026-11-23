@@ -200,6 +200,11 @@ pub enum Command {
     /// never by hand: it reads HTUI_MCP_ADDR and HTUI_MCP_TOKEN, writes only MCP to stdout, and exits
     /// when the agent closes stdin.
     Mcp,
+    /// Probe the machine this runs on for a container target (MOD-44): one JSON input on stdin,
+    /// one JSON report on stdout. Started by htui inside a probe container, never by hand; it
+    /// writes nothing but stdout.
+    #[command(hide = true, name = "child-probe")]
+    ChildProbe,
 }
 
 /// `htui stop`'s arguments (MOD-125 M4 D1). None reads the environment.

@@ -2128,6 +2128,7 @@ async fn case_11_a_subscription_row_ignores_an_inherited_api_key() {
         resume: None,
         budget_micros: None,
         prompt: None,
+        place: None,
     };
     let mut resolved = driver.launch_for(&spec).await.expect(
         "precondition: the seeded row resolves on this box. `${claude}` is a `path` probe; put \

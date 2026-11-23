@@ -380,9 +380,12 @@ where
         phase: &SnapshotPhase,
         prompt: &AssembledPrompt,
     ) -> Result<Result<String, String>, EngineError> {
+        // MOD-44 P28 (T8 review): `drive_once` places every session of a driven run, this one
+        // too, so its cwd comes from the run's place, as the judge's does.
         let prepared = self
-            .parts
-            .isolator
+            .place_of(run)
+            .await?
+            .trees
             .prepare(run.id, row.id, &[], Isolation::Local, None)
             .await?;
         let trim = prompt
@@ -536,8 +539,10 @@ where
             return (None, 0);
         }
         let mut best: Option<(RepoId, &String, Vec<String>)> = None;
+        // MOD-44 P29c: a driven run's commits are read in its place, best-effort as a release.
+        let place = self.place_held(row.run_id).await;
         for (repo, commit) in &commits.repos {
-            let held = match self.parts.isolator.paths_at(*repo, commit, paths).await {
+            let held = match place.trees.paths_at(*repo, commit, paths).await {
                 Ok(held) => held,
                 Err(err) => {
                     tracing::warn!(step = %row.id, %repo, %err, "the capture's pin paths were not read");

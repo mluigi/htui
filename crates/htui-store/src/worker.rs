@@ -126,6 +126,9 @@ impl htui_core::store::RelayStore for PgStore {
 }
 
 impl htui_core::store::WorkerStore for PgStore {
+    fn server_id(&self) -> &str {
+        self.server_id()
+    }
     async fn items(&self, scope: &Scope, filter: &ItemFilter) -> Result<Vec<ItemSummary>> {
         ReadStore::items(self, scope, filter).await
     }
@@ -929,6 +932,9 @@ impl htui_core::store::RelayStore for Writer {
 }
 
 impl htui_core::store::WorkerStore for Writer {
+    fn server_id(&self) -> &str {
+        self.server_id()
+    }
     async fn items(&self, scope: &Scope, filter: &ItemFilter) -> Result<Vec<ItemSummary>> {
         ReadStore::items(self, scope, filter).await
     }

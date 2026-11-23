@@ -612,8 +612,39 @@ pub trait ToolHost: Send + Sync + core::fmt::Debug {
     /// [`ToolHostError`].
     fn open(&self, scope: ToolScope) -> Result<ToolLease, ToolHostError>;
 
+    /// MOD-44 P29a: [`open`](Self::open), with the session's `command_run` carried by `shell`
+    /// (a run's container) when it is `Some`. A host with no command queue of its own ignores
+    /// `shell`.
+    ///
+    /// # Errors
+    ///
+    /// [`ToolHostError`].
+    fn open_placed(
+        &self,
+        scope: ToolScope,
+        shell: Option<std::sync::Arc<dyn crate::verify::CommandShell>>,
+    ) -> Result<ToolLease, ToolHostError>;
+
     /// B-19: stops the listener, removes the socket and its directory, ends every session.
     fn close(&self);
+
+    /// MOD-44 M2 P24: this box's listener address, binding it on first use; `None` for a host
+    /// with none. A run on a container target mounts this socket file as its relay.
+    ///
+    /// # Errors
+    ///
+    /// [`ToolHostError::Listener`] when the listener cannot bind.
+    fn relay_address(&self) -> Result<Option<String>, ToolHostError> {
+        Ok(None)
+    }
+
+    /// MOD-44 M2 P24: `spec` as an agent on a target reaches it: `binary` started, `address`
+    /// dialled; the name, the arguments and the token unchanged. A host with no relay answers
+    /// `spec` as it is.
+    fn relayed(&self, spec: &McpServerSpec, binary: &str, address: &str) -> McpServerSpec {
+        let _ = (binary, address);
+        spec.clone()
+    }
 }
 
 #[cfg(test)]
@@ -1695,5 +1726,39 @@ mod tests {
         );
         assert_eq!(frozen[1].id, toolbox.commands[0].id);
         assert!(frozen_commands(None, &picks).is_empty());
+    }
+
+    /// A host that overrides nothing but the two required methods.
+    #[derive(Debug)]
+    struct Bare;
+
+    impl super::ToolHost for Bare {
+        fn open(&self, _scope: ToolScope) -> Result<ToolLease, super::ToolHostError> {
+            Err(super::ToolHostError::Offline)
+        }
+
+        fn open_placed(
+            &self,
+            scope: ToolScope,
+            _shell: Option<Arc<dyn crate::verify::CommandShell>>,
+        ) -> Result<ToolLease, super::ToolHostError> {
+            self.open(scope)
+        }
+
+        fn close(&self) {}
+    }
+
+    /// MOD-44 M2 P24: a host with no listener answers no relay address, and its `relayed`
+    /// hands the spec back as it was.
+    #[test]
+    fn the_default_relay_bodies_leave_the_spec_unchanged() {
+        use super::ToolHost as _;
+
+        assert_eq!(Bare.relay_address(), Ok(None));
+        let spec = spec();
+        assert_eq!(
+            Bare.relayed(&spec, "/opt/htui/bin/htui", "/opt/htui/mcp.sock"),
+            spec
+        );
     }
 }

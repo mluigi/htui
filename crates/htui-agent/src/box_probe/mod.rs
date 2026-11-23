@@ -8,6 +8,7 @@
 //!
 //! Every tool name lives in `spec.json` (plan D9, PRD D2), never in this code.
 
+pub mod child;
 pub mod hardware;
 pub mod spec;
 

@@ -743,3 +743,140 @@ async fn another_users_box_is_not_found_by_edit_box() {
 
     db.drop_db().await;
 }
+
+fn assert_server_id_format(id: &str) {
+    assert_eq!(id.len(), 16, "server_id must be 16 hex chars, got {id:?}");
+    assert!(
+        id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+        "server_id must be lowercase hex, got {id:?}"
+    );
+}
+
+#[tokio::test]
+async fn server_ids_identify_each_store_across_handles_and_modes() {
+    use htui_core::store::MemStore;
+    use htui_store::pg::{CONNECT_TIMEOUT, PoolSize};
+    use htui_store::{Backend, CacheStore, PgStore, Writer};
+
+    let m1 = MemStore::new();
+    let m2 = MemStore::new();
+    assert_server_id_format(m1.server_id());
+    assert_server_id_format(m2.server_id());
+    assert_ne!(
+        m1.server_id(),
+        m2.server_id(),
+        "each MemStore instance gets its own server_id"
+    );
+    assert_eq!(
+        m1.clone().server_id(),
+        m1.server_id(),
+        "cloning MemStore preserves server_id"
+    );
+    assert_eq!(Writer::Memory(m1.clone()).server_id(), m1.server_id());
+    assert_eq!(
+        Backend::memory(m1.clone()).server_id(),
+        Some(m1.server_id())
+    );
+    assert_eq!(
+        <MemStore as htui_core::store::WorkerStore>::server_id(&m1),
+        m1.server_id()
+    );
+
+    #[cfg(feature = "demo")]
+    {
+        let d1 = MemStore::demo();
+        let d2 = MemStore::demo();
+        assert_server_id_format(d1.server_id());
+        assert_ne!(d1.server_id(), d2.server_id());
+
+        let lazy = PgStore::lazy(
+            "postgres://postgres@localhost:5432/postgres",
+            &Identity {
+                box_id: BoxId::new(),
+                hostname: "lazy".to_owned(),
+            },
+            CONNECT_TIMEOUT,
+        )
+        .expect("lazy");
+        assert_server_id_format(lazy.server_id());
+    }
+
+    let cache_root = tempfile::tempdir().expect("cache tempdir");
+    let cache = CacheStore::open(cache_root.path(), "fp", PgStore::schema_version())
+        .await
+        .expect("open cache");
+    assert_eq!(
+        Backend::Offline {
+            cache: cache.clone(),
+            since: None,
+        }
+        .server_id(),
+        None
+    );
+
+    let Some(db1) = common::fresh_db().await else {
+        cache.close().await;
+        return;
+    };
+    let Some(db2) = common::fresh_db().await else {
+        cache.close().await;
+        db1.drop_db().await;
+        return;
+    };
+
+    assert_server_id_format(db1.store.server_id());
+    assert_server_id_format(db2.store.server_id());
+    assert_ne!(
+        db1.store.server_id(),
+        db2.store.server_id(),
+        "distinct databases produce distinct server_ids"
+    );
+
+    let sep = if db1.url.contains('?') { '&' } else { '?' };
+    let other_dsn = format!("{}{sep}application_name=c_h1_test", db1.url);
+    let connected = PgStore::connect(&other_dsn, &db1.identity)
+        .await
+        .expect("connect with different DSN spelling")
+        .store;
+    assert_eq!(
+        connected.server_id(),
+        db1.store.server_id(),
+        "another DSN spelling to the same DB returns the same server_id"
+    );
+
+    let headless = PgStore::connect_headless(
+        &db1.url,
+        &db1.identity,
+        CONNECT_TIMEOUT,
+        PoolSize::clamped(PoolSize::MIN),
+    )
+    .await
+    .expect("connect_headless");
+    assert_eq!(headless.server_id(), db1.store.server_id());
+
+    let ro = PgStore::connect_read_only(&db1.url, Some(db1.identity.box_id), CONNECT_TIMEOUT)
+        .await
+        .expect("connect_read_only");
+    assert_eq!(ro.server_id(), db1.store.server_id());
+
+    assert_eq!(
+        Writer::Online(db1.store.clone()).server_id(),
+        db1.store.server_id()
+    );
+    assert_eq!(
+        Backend::Online {
+            pg: db1.store.clone(),
+            cache: cache.clone(),
+        }
+        .server_id(),
+        Some(db1.store.server_id())
+    );
+    assert_eq!(
+        db1.store.server_id(),
+        <PgStore as htui_core::store::WorkerStore>::server_id(&db1.store)
+    );
+
+    cache.close().await;
+    db2.drop_db().await;
+    db1.drop_db().await;
+}

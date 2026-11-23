@@ -1,11 +1,11 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n            SELECT id          AS \"id: htui_core::model::TargetId\",\n                   name,\n                   kind        AS \"kind: htui_core::model::TargetKind\",\n                   locator,\n                   box_id      AS \"box_id: BoxId\",\n                   probed_at,\n                   probe_error,\n                   retired_at,\n                   created_at,\n                   updated_at\n              FROM target\n             ORDER BY name COLLATE \"C\", id\n            ",
+  "query": "SELECT id, name, kind, locator, box_id, probed_at, probe_error, image_digest, retired_at, created_at, updated_at FROM target",
   "describe": {
     "columns": [
       {
         "ordinal": 0,
-        "name": "id: htui_core::model::TargetId",
+        "name": "id",
         "type_info": "Uuid",
         "origin": {
           "Table": {
@@ -27,7 +27,7 @@
       },
       {
         "ordinal": 2,
-        "name": "kind: htui_core::model::TargetKind",
+        "name": "kind",
         "type_info": "Text",
         "origin": {
           "Table": {
@@ -49,7 +49,7 @@
       },
       {
         "ordinal": 4,
-        "name": "box_id: BoxId",
+        "name": "box_id",
         "type_info": "Uuid",
         "origin": {
           "Table": {
@@ -82,6 +82,17 @@
       },
       {
         "ordinal": 7,
+        "name": "image_digest",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "target",
+            "name": "image_digest"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
         "name": "retired_at",
         "type_info": "Timestamptz",
         "origin": {
@@ -92,7 +103,7 @@
         }
       },
       {
-        "ordinal": 8,
+        "ordinal": 9,
         "name": "created_at",
         "type_info": "Timestamptz",
         "origin": {
@@ -103,7 +114,7 @@
         }
       },
       {
-        "ordinal": 9,
+        "ordinal": 10,
         "name": "updated_at",
         "type_info": "Timestamptz",
         "origin": {
@@ -126,9 +137,10 @@
       true,
       true,
       true,
+      true,
       false,
       false
     ]
   },
-  "hash": "4759c8667925a01798967c75da90890c100149768dd818677d1eeef15124f0d4"
+  "hash": "fb3b887c47cc089c0744814a18f0132f52604d7c4ce33e591956d8d45226e307"
 }

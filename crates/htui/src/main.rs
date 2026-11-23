@@ -9,8 +9,8 @@ use std::time::Duration;
 ///
 /// Exit codes: 0 on success; 2 for `htui worker`'s startup refusals, `htui provision`'s
 /// refusals (MOD-45 D292), `htui mcp` without its environment, a key file htui refuses (MOD-67),
-/// a state verb's refusal (MOD-92), an `htui claude emit` refusal (MOD-93) and clap's usage
-/// errors; 3 for an `htui mcp` the host refused
+/// a state verb's refusal (MOD-92), an `htui claude emit` refusal (MOD-93), an
+/// `htui child-probe` input it refuses (MOD-44) and clap's usage errors; 3 for an `htui mcp` the host refused
 /// (MOD-11 D6) and for a state verb whose store or index did not answer (MOD-92); 1 for every other
 /// failure (MOD-41 plan D14). The error is printed after [`run`](htui::run) has restored the
 /// terminal, so a failure is readable instead of being drawn over the last frame.
@@ -60,9 +60,15 @@ fn run_bounded<T>(
     }
 }
 
-/// `main` inside the runtime. The Sentry guard lives here, so it flushes before the runtime's
-/// teardown begins.
-async fn body(args: htui::cli::Args) -> ExitCode {
+/// Sentry options for `args`, or `None` when the command must never touch Sentry or the network:
+/// `htui child-probe` runs inside a target container and `htui mcp` is a child stdio relay.
+fn sentry_options(args: &htui::cli::Args) -> Option<sentry::ClientOptions> {
+    if matches!(
+        args.command,
+        Some(htui::cli::Command::ChildProbe | htui::cli::Command::Mcp)
+    ) {
+        return None;
+    }
     let mut options = sentry::ClientOptions::default();
     options.dsn = "https://47539c499d6747008e7561dbbe1129cd@glitchtip.sette.mluigi.it/1"
         .parse()
@@ -78,8 +84,13 @@ async fn body(args: htui::cli::Args) -> ExitCode {
         "htui_worker",
         "htui_mcp",
     ];
+    Some(options)
+}
 
-    let _sentry = sentry::init(options);
+/// `main` inside the runtime. The Sentry guard lives here, so it flushes before the runtime's
+/// teardown begins.
+async fn body(args: htui::cli::Args) -> ExitCode {
+    let _sentry = sentry_options(&args).map(sentry::init);
 
     match htui::run(args).await {
         Ok(()) => ExitCode::SUCCESS,
@@ -101,7 +112,8 @@ async fn body(args: htui::cli::Args) -> ExitCode {
 /// [`ProvisionExit`](htui::provision::ProvisionExit)'s or an [`McpExit`](htui::mcp_cmd::McpExit)'s
 /// own code (MOD-11 B-13: 2, 3 or 1), a [`KeysError`](htui::keys::KeysError)'s (MOD-67 M2 D9:
 /// 2), a [`StateExit`](htui::state_cmd::StateExit)'s (MOD-92: 3, 2 or 1), an
-/// [`EmitExit`](htui::claude_emit::EmitExit)'s (MOD-93: 2 or 1), else 1.
+/// [`EmitExit`](htui::claude_emit::EmitExit)'s (MOD-93: 2 or 1), a
+/// [`ChildProbeExit`](htui::child_probe_cmd::ChildProbeExit)'s (MOD-44: 2 or 1), else 1.
 fn exit_code(error: &anyhow::Error) -> u8 {
     error
         .downcast_ref::<htui::worker_cmd::WorkerExit>()
@@ -131,6 +143,11 @@ fn exit_code(error: &anyhow::Error) -> u8 {
                 .downcast_ref::<htui::claude_emit::EmitExit>()
                 .map(htui::claude_emit::EmitExit::code)
         })
+        .or_else(|| {
+            error
+                .downcast_ref::<htui::child_probe_cmd::ChildProbeExit>()
+                .map(htui::child_probe_cmd::ChildProbeExit::code)
+        })
         .unwrap_or(1)
 }
 
@@ -144,7 +161,8 @@ fn exit_code(error: &anyhow::Error) -> u8 {
 /// whatever its code: the report carries the user's home path. MOD-92: a state verb whose store
 /// or index did not answer (3) or that refused (2) is a state, not a crash, by its type; its failure
 /// (1) is still reported. MOD-93: no `htui claude emit` end, whatever its code: its sentences carry
-/// home paths.
+/// home paths. MOD-44 P13: no `htui child-probe` end either, whatever its code: it runs inside a
+/// container for the box that asked, which reports the failure as that target's probe state.
 fn reports_to_sentry(error: &anyhow::Error, code: u8) -> bool {
     code != 2
         && error
@@ -159,6 +177,9 @@ fn reports_to_sentry(error: &anyhow::Error, code: u8) -> bool {
         && error
             .downcast_ref::<htui::claude_emit::EmitExit>()
             .is_none()
+        && error
+            .downcast_ref::<htui::child_probe_cmd::ChildProbeExit>()
+            .is_none()
 }
 
 #[cfg(test)]
@@ -168,6 +189,7 @@ mod tests {
     use std::time::Duration;
 
     use super::{reports_to_sentry, run_bounded, teardown_grace};
+    use htui::child_probe_cmd::ChildProbeExit;
     use htui::claude_emit::EmitExit;
     use htui::keys::{KeyFileError, KeysError};
     use htui::mcp_cmd::McpExit;
@@ -270,6 +292,22 @@ mod tests {
         assert_eq!(grace(&["htui", "status"]), htui::SHUTDOWN);
     }
 
+    #[test]
+    fn child_probe_and_mcp_skip_sentry() {
+        use clap::Parser;
+        let has_sentry = |argv: &[&str]| {
+            super::sentry_options(
+                &htui::cli::Args::try_parse_from(argv).expect("the arguments parse"),
+            )
+            .is_some()
+        };
+        assert!(!has_sentry(&["htui", "child-probe"]));
+        assert!(!has_sentry(&["htui", "mcp"]));
+        assert!(has_sentry(&["htui"]));
+        assert!(has_sentry(&["htui", "worker"]));
+        assert!(has_sentry(&["htui", "status"]));
+    }
+
     /// MOD-92 D3: a state verb exits 3 offline, 2 refused, 1 failed, wrapped or not; only the
     /// failure reaches Sentry.
     #[test]
@@ -312,6 +350,27 @@ mod tests {
             assert!(!reports_to_sentry(&error, expected), "{error}");
             assert!(!reports_to_sentry(&error, 1), "by type: {error}");
             let wrapped = error.context("while emitting");
+            assert_eq!(super::exit_code(&wrapped), expected, "{wrapped:#}");
+            assert!(!reports_to_sentry(&wrapped, expected), "{wrapped:#}");
+        }
+    }
+
+    /// MOD-44 P13: `htui child-probe` exits 2 refused, 1 failed, wrapped or not, and neither
+    /// reaches Sentry, by its type and not only by its code.
+    #[test]
+    fn child_probe_exits_are_2_1_and_never_reach_sentry() {
+        assert_eq!(ChildProbeExit::Refused(String::new()).code(), 2);
+        assert_eq!(ChildProbeExit::Failed(String::new()).code(), 1);
+        for exit in [
+            ChildProbeExit::Refused("the child probe input is not readable".into()),
+            ChildProbeExit::Failed("cannot write stdout".into()),
+        ] {
+            let expected = exit.code();
+            let error = anyhow::Error::from(exit);
+            assert_eq!(super::exit_code(&error), expected, "{error}");
+            assert!(!reports_to_sentry(&error, expected), "{error}");
+            assert!(!reports_to_sentry(&error, 1), "by type: {error}");
+            let wrapped = error.context("while probing");
             assert_eq!(super::exit_code(&wrapped), expected, "{wrapped:#}");
             assert!(!reports_to_sentry(&wrapped, expected), "{wrapped:#}");
         }

@@ -83,10 +83,13 @@ insta              = "1.48"
 sqlx               = { version = "0.9.0", default-features = false, features = [
                        "runtime-tokio", "postgres", "sqlite", "migrate", "macros",
                        "chrono", "uuid", "json", "tls-rustls-ring-native-roots"] }
+# Pure-Rust secret-service (`zbus` + `async-io`) avoids dynamically linking `libdbus-1.so.3` so the
+# `htui` helper binary runs inside containers without `libdbus-1-3` (MOD-44 R1).
 keyring            = { version = "3.6.3", default-features = false, features = [
-                       "windows-native", "apple-native", "sync-secret-service", "crypto-rust"] }
-# MOD-15 M6 D3 (ANA-10 §4.9 (6)): already compiled in as a dependency of `keyring`, `rustls` and
-# `dbus-secret-service`, so this promotes a transitive crate to a declared one and compiles nothing
+                       "windows-native", "apple-native", "async-secret-service", "async-io",
+                       "crypto-rust"] }
+# MOD-15 M6 D3 (ANA-10 §4.9 (6)): already compiled in as a dependency of `keyring` and `rustls`,
+# so this promotes a transitive crate to a declared one and compiles nothing
 # new. It is what wipes the DSN's buffer in `htui_store::Dsn` and in the masked `TextField`.
 zeroize            = "1.9"
 dirs               = "6"
@@ -95,7 +98,7 @@ sha2               = "0.10"
 # MOD-9 D72 (OQ-15): skill attachment globs. `log` off; its other deps are already locked.
 globset            = { version = "0.4.20", default-features = false }
 # MOD-7 D1: the box fingerprint, HMAC-SHA256 keyed by the OS machine identity. 0.12 because it
-# shares `digest 0.10` with `sha2` above and is already compiled on Linux (dbus-secret-service).
+# shares `digest 0.10` with `sha2` above and is already compiled on Linux (`secret-service` / `hkdf`).
 hmac               = "0.12"
 # MOD-7 D1: `MachineGuid` on Windows (htui-store only). 0.6.1 is already in the lock via hyper-util.
 windows-registry   = "0.6"

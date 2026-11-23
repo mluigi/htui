@@ -74,6 +74,7 @@ fn spec(cwd: PathBuf) -> SessionSpec {
         resume: None,
         budget_micros: None,
         prompt: None,
+        place: None,
     }
 }
 

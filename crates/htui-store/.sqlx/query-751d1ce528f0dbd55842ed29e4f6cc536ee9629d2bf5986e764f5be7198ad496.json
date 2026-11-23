@@ -1,11 +1,11 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n            SELECT id          AS \"id: htui_core::model::TargetId\",\n                   name,\n                   kind        AS \"kind: htui_core::model::TargetKind\",\n                   locator,\n                   box_id      AS \"box_id: BoxId\",\n                   probed_at,\n                   probe_error,\n                   retired_at,\n                   created_at,\n                   updated_at\n              FROM target\n             WHERE id = $1\n            ",
+  "query": "\n            UPDATE target SET probed_at = $2, probe_error = $3, image_digest = $4 WHERE id = $1\n            RETURNING id          AS \"id: TargetId\",\n                      name,\n                      kind        AS \"kind: TargetKind\",\n                      locator,\n                      box_id      AS \"box_id: BoxId\",\n                      probed_at,\n                      probe_error,\n                      image_digest,\n                      retired_at,\n                      created_at,\n                      updated_at\n            ",
   "describe": {
     "columns": [
       {
         "ordinal": 0,
-        "name": "id: htui_core::model::TargetId",
+        "name": "id: TargetId",
         "type_info": "Uuid",
         "origin": {
           "Table": {
@@ -27,7 +27,7 @@
       },
       {
         "ordinal": 2,
-        "name": "kind: htui_core::model::TargetKind",
+        "name": "kind: TargetKind",
         "type_info": "Text",
         "origin": {
           "Table": {
@@ -82,6 +82,17 @@
       },
       {
         "ordinal": 7,
+        "name": "image_digest",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "target",
+            "name": "image_digest"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
         "name": "retired_at",
         "type_info": "Timestamptz",
         "origin": {
@@ -92,7 +103,7 @@
         }
       },
       {
-        "ordinal": 8,
+        "ordinal": 9,
         "name": "created_at",
         "type_info": "Timestamptz",
         "origin": {
@@ -103,7 +114,7 @@
         }
       },
       {
-        "ordinal": 9,
+        "ordinal": 10,
         "name": "updated_at",
         "type_info": "Timestamptz",
         "origin": {
@@ -116,7 +127,10 @@
     ],
     "parameters": {
       "Left": [
-        "Uuid"
+        "Uuid",
+        "Timestamptz",
+        "Text",
+        "Text"
       ]
     },
     "nullable": [
@@ -128,9 +142,10 @@
       true,
       true,
       true,
+      true,
       false,
       false
     ]
   },
-  "hash": "71e578f6743c44ed0e5779919b736c64c5472693d955d67c534407ee6c2f9f3f"
+  "hash": "751d1ce528f0dbd55842ed29e4f6cc536ee9629d2bf5986e764f5be7198ad496"
 }

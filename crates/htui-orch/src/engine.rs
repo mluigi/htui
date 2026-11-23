@@ -27,7 +27,7 @@ use chrono::{DateTime, TimeDelta, Utc};
 use htui_agent::driver::{AgentDriver, PermissionPolicy, SessionSpec, ToolExposure};
 use htui_agent::error::DriverError;
 use htui_agent::event::{DoneEvent, StopReason};
-use htui_agent::excerpt::{PassInput, excerpt_roots, step_pass, touched_prefixes};
+use htui_agent::excerpt::{PassInput, step_pass, touched_prefixes};
 use htui_agent::record::{
     CapBasis, Control, RELAY_GRACE, RELAY_POLL, Recorder, Relay, RunCap, Signal, control_channel,
     drive,
@@ -578,9 +578,9 @@ where
     pub tails: Tails,
     /// MOD-11 D4: htui's MCP host; `None` keeps `mcp: Vec::new()` exactly.
     pub tools: Option<Arc<dyn crate::tools::ToolHost>>,
-    /// MOD-132 M2 P3: how a driven run's target is prepared and collected. `None` in every
-    /// production engine, since no kind is runnable in M2 (D1): a driven run is then refused at
-    /// prepare with [`no_target_ops`](crate::target::ops::no_target_ops).
+    /// MOD-132 M2 P3: how a driven run's target is prepared and collected. A worker's engines
+    /// carry its docker targets (MOD-44 P32), or the ones a test injects; `None` refuses a driven
+    /// run at prepare with [`no_target_ops`](crate::target::ops::no_target_ops).
     pub targets: Option<&'a dyn crate::target::ops::TargetOps>,
 }
 
@@ -631,9 +631,14 @@ where
     /// MOD-138 M3 D3 (blueprint A5): the walks [`Engine::run_to_rest`] has open, by run.
     walks: WalkScopes,
     /// MOD-130 M3 P7: the target kinds `enqueue` lets a run start on,
-    /// [`RUNNABLE_KINDS`](htui_core::model::RUNNABLE_KINDS) in production. Engine tests widen it
-    /// through `with_runnable_kinds` to start a run on a child-box target.
+    /// [`RUNNABLE_KINDS`](htui_core::model::RUNNABLE_KINDS) in production (`local`, and `docker`
+    /// on Linux, MOD-44 P34). Engine tests widen it through `with_runnable_kinds` to start a run
+    /// on a target of a kind this build does not run yet.
     runnable: &'static [htui_core::model::TargetKind],
+    /// MOD-44 P28: each run's place as [`Engine::place_of`] read it, `None` for a run worked on
+    /// this box; dropped when the run's place is released. A `std` lock, never held across an
+    /// `.await`.
+    places: std::sync::Mutex<BTreeMap<RunId, Option<crate::target::ops::RunPlace>>>,
 }
 
 /// MOD-138 M3 D3 (blueprint §3.1, A4, A5): the state of every walk [`Engine::run_to_rest`] has
@@ -1319,6 +1324,7 @@ where
             parts,
             walks: WalkScopes::new(),
             runnable: htui_core::model::RUNNABLE_KINDS,
+            places: std::sync::Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -1711,6 +1717,7 @@ where
                     box_id: Some(machine),
                     probed_at: None,
                     probe_error: None,
+                    image_digest: None,
                     retired_at: None,
                     created_at: now,
                     updated_at: now,
@@ -2321,7 +2328,13 @@ where
             let repos = self.parts.store.repos(run.project_id).await?;
             let trees = self.parts.store.step_trees(winner.id).await?;
             let commits = self.parts.store.step_commits(winner.id).await?;
-            let changed = match self.parts.isolator.changed_paths(&trees, &commits).await {
+            let changed = match self
+                .place_of(run)
+                .await?
+                .trees
+                .changed_paths(&trees, &commits)
+                .await
+            {
                 Ok(changed) => changed,
                 Err(err) => {
                     let body = format!(
@@ -2895,7 +2908,7 @@ where
             .collect();
         let commits = self.parts.store.step_commits(step.id).await?;
         // The diff is advisory (plan D55): a failed one opens the chat without it.
-        let diff_so_far = match self.parts.isolator.diff(trees, &commits).await {
+        let diff_so_far = match self.place_of(run).await?.trees.diff(trees, &commits).await {
             Ok(diff) => diff,
             Err(err) => {
                 tracing::warn!(step = %step.id, %err, "the handoff opens without a diff");
@@ -2994,7 +3007,12 @@ where
                     deadline_cut: false,
                 })
                 .await?;
-            let after = self.parts.isolator.capture(row.id, &trees).await?;
+            let after = self
+                .place_of(&run)
+                .await?
+                .trees
+                .capture(row.id, &trees)
+                .await?;
             self.parts
                 .store
                 .record_commits(StepFence::Lease(self.parts.owner), row.id, &after)
@@ -3705,7 +3723,7 @@ where
                 if beat == Heartbeat::Expired {
                     self.parts.dead_walks.insert(run);
                 }
-                if let Err(err) = self.parts.isolator.release(run).await {
+                if let Err(err) = self.place_held(run).await.trees.release(run).await {
                     tracing::warn!(%run, %err, "releasing the run's guards after an abandon failed");
                 }
                 Err(EngineError::LeaseLost { run })
@@ -3833,7 +3851,7 @@ where
     /// `Isolator::release(run)`, best-effort: a failure is a `warn` saying `what`, and nothing
     /// raises (MOD-4 plan D188, D210).
     async fn release_guards(&self, run: RunId, what: &'static str) {
-        if let Err(err) = self.parts.isolator.release(run).await {
+        if let Err(err) = self.place_held(run).await.trees.release(run).await {
             tracing::warn!(%run, %err, "{what}");
         }
     }
@@ -3875,7 +3893,7 @@ where
     /// Best-effort, and it never raises: a failed guard release is a `warn`, and a failed lease
     /// release puts the run in [`DeadWalks`] as every lease release of the engine does.
     pub async fn abandoned(&self, run: RunId) {
-        if let Err(err) = self.parts.isolator.release(run).await {
+        if let Err(err) = self.place_held(run).await.trees.release(run).await {
             tracing::warn!(%run, %err, "releasing an abandoned walk's guards failed");
         }
         // MOD-42 L-1: only while the lease is provably this owner's, since `relay_view` lists the
@@ -4955,7 +4973,7 @@ where
         step: &RunStep,
         trees: &[RunStepTree],
     ) -> Result<Option<Next>, EngineError> {
-        let report = match self.parts.isolator.reset(step.id, trees).await {
+        let report = match self.place_of(run).await?.trees.reset(step.id, trees).await {
             Ok(report) if report.refused.is_empty() => report,
             Ok(report) => {
                 let reason = report
@@ -5017,7 +5035,7 @@ where
         step: &RunStep,
         trees: &[RunStepTree],
     ) -> Result<Option<Next>, EngineError> {
-        match self.parts.isolator.reset(step.id, trees).await {
+        match self.place_of(run).await?.trees.reset(step.id, trees).await {
             Ok(report) if report.refused.is_empty() => {}
             Ok(report) => {
                 let reason = report
@@ -6759,9 +6777,9 @@ where
             Some(_) => None,
             None => self.run_branch_base(run, snapshot).await?,
         };
-        let prepared = self
-            .parts
-            .isolator
+        let place = self.place_of(run).await?;
+        let prepared = place
+            .trees
             .prepare(
                 run.id,
                 step.id,
@@ -6776,6 +6794,9 @@ where
                 }),
             )
             .await?;
+        self.note_copy_on_target(run, &place, phase.isolation, step.id)
+            .await?;
+        drop(place);
         let trees: Vec<_> = prepared
             .trees
             .iter()
@@ -6975,7 +6996,12 @@ where
             .await?;
 
         // -- stage 5: settle ------------------------------------------------------------------
-        let after = self.parts.isolator.capture(step.id, &trees).await?;
+        let after = self
+            .place_of(run)
+            .await?
+            .trees
+            .capture(step.id, &trees)
+            .await?;
         self.parts
             .store
             .record_commits(StepFence::Lease(self.parts.owner), step.id, &after)
@@ -7146,16 +7172,13 @@ where
         let trees = self.parts.store.step_trees(step.id).await?;
         let repos = self.parts.store.repos(run.project_id).await?;
         let dirs = chat_dirs(&trees, &repos);
-        self.parts
-            .isolator
-            .reacquire(run.id, step.id, &trees)
-            .await?;
+        let place = self.place_of(run).await?;
+        place.trees.reacquire(run.id, step.id, &trees).await?;
         let (cwd, extra_dirs) = match dirs {
             Some(dirs) => dirs,
             None => {
-                let prepared = self
-                    .parts
-                    .isolator
+                let prepared = place
+                    .trees
                     .prepare(run.id, step.id, &[], phase.isolation, None)
                     .await?;
                 (prepared.cwd, prepared.extra_dirs)
@@ -7315,8 +7338,9 @@ where
         trees: &[RunStepTree],
     ) -> Result<htui_core::model::PremergeReport, EngineError> {
         let report = self
-            .parts
-            .isolator
+            .place_of(run)
+            .await?
+            .trees
             .premerge(step.id, trees, &stage.tips)
             .await?;
         if let Some(body) = htui_core::prompt::premerge_note(
@@ -7363,7 +7387,13 @@ where
                         .map(|after| (name_of(commit.repo_id), after.clone()))
                 })
                 .collect();
-            let diff = match self.parts.isolator.diff(&tip.trees, &tip.commits).await {
+            let diff = match self
+                .place_of(run)
+                .await?
+                .trees
+                .diff(&tip.trees, &tip.commits)
+                .await
+            {
                 Ok(diff) => diff,
                 Err(err) => {
                     // MOD-9 D132's rule: git's stderr can name a checkout path.
@@ -7410,8 +7440,9 @@ where
         heads: &[RunStepCommit],
     ) -> Result<Vec<String>, EngineError> {
         let steps = self
-            .parts
-            .isolator
+            .place_for(step.run_id)
+            .await?
+            .trees
             .unmerged(step.id, trees, heads, &stage.tips)
             .await?;
         Ok(stage.keys(&steps))
@@ -7487,8 +7518,9 @@ where
         });
 
         let report = self
-            .parts
-            .verifier
+            .place_of(run)
+            .await?
+            .verify
             .run(VerifyRequest {
                 command: phase.verify_command.clone(),
                 cwd: primary.map(|tree| PathBuf::from(&tree.path)),
@@ -7950,7 +7982,12 @@ where
         }
         match self.run_branch_base(run, snapshot).await? {
             Some(base) => Ok(base),
-            None => Ok(self.parts.isolator.base(&run.repo_scope).await?),
+            None => Ok(self
+                .place_of(run)
+                .await?
+                .trees
+                .base(&run.repo_scope)
+                .await?),
         }
     }
 
@@ -7989,7 +8026,12 @@ where
         if branches.is_empty() {
             return Ok(None);
         }
-        let mut base = self.parts.isolator.base(&run.repo_scope).await?;
+        let mut base = self
+            .place_of(run)
+            .await?
+            .trees
+            .base(&run.repo_scope)
+            .await?;
         base.extend(self.parts.isolator.run_branches(&branches).await?);
         Ok(Some(base))
     }
@@ -8127,7 +8169,13 @@ where
     /// Plan D78's best-effort capture: its commits are recorded when it answers, and every failure
     /// — the isolator's or the write's — is logged, because the candidate is failing already.
     async fn release_trees(&self, step: &RunStep, trees: &[RunStepTree]) {
-        match self.parts.isolator.capture(step.id, trees).await {
+        match self
+            .place_held(step.run_id)
+            .await
+            .trees
+            .capture(step.id, trees)
+            .await
+        {
             Ok(after) => {
                 if let Err(err) = self
                     .parts
@@ -8188,9 +8236,9 @@ where
                 ),
             })?;
             // -- stage 2: prepare, from the group's base (plan D54(a)) ------------------------
-            let prepared = self
-                .parts
-                .isolator
+            let place = self.place_of(run).await?;
+            let prepared = place
+                .trees
                 .prepare(
                     run.id,
                     step.id,
@@ -8203,6 +8251,9 @@ where
                     }),
                 )
                 .await?;
+            self.note_copy_on_target(run, &place, phase.isolation, step.id)
+                .await?;
+            drop(place);
             // The candidate's own clock starts here, not at its `running` move: a
             // `shared_serialized` `prepare` waits on the per-repo lock until the sibling before it
             // is captured, and a deadline that counted that wait would charge the last sibling
@@ -8328,7 +8379,12 @@ where
             .await?;
 
         // -- stage 5: settle on the candidate's own terms (plan D48) ---------------------------
-        let after = self.parts.isolator.capture(step.id, &rows).await?;
+        let after = self
+            .place_of(run)
+            .await?
+            .trees
+            .capture(step.id, &rows)
+            .await?;
         *captured = true;
         self.parts
             .store
@@ -8541,7 +8597,13 @@ where
 
         let base = match self.run_branch_base(run, snapshot).await? {
             Some(base) => base,
-            None => self.parts.isolator.base(&run.repo_scope).await?,
+            None => {
+                self.place_of(run)
+                    .await?
+                    .trees
+                    .base(&run.repo_scope)
+                    .await?
+            }
         };
         let base_refs = serde_json::to_value(&base).map_err(|err| EngineError::Snapshot {
             run: run.id,
@@ -8831,7 +8893,7 @@ where
                 }
             }
             if let Some((step, trees)) = last {
-                let report = self.parts.isolator.reset(step, &trees).await?;
+                let report = self.place_of(run).await?.trees.reset(step, &trees).await?;
                 if !report.refused.is_empty() {
                     let reasons = report
                         .refused
@@ -8938,9 +9000,9 @@ where
             .is_empty()
         {
             // -- stage 2: prepare, from the plan's `base_refs` (D4) --------------------------------
-            let prepared = match self
-                .parts
-                .isolator
+            let place = self.place_of(run).await?;
+            let prepared = match place
+                .trees
                 .prepare(run.id, step.id, &run.repo_scope, node.isolation, slot)
                 .await
             {
@@ -8951,6 +9013,9 @@ where
                 }
                 Err(err) => return Err(err.into()),
             };
+            self.note_copy_on_target(run, &place, node.isolation, step.id)
+                .await?;
+            drop(place);
             let started_at = self.now();
             let rows: Vec<RunStepTree> = prepared
                 .trees
@@ -9125,7 +9190,12 @@ where
         }
 
         // -- stage 5: settle on the part's own terms; no verify, no gate, no landing (D4) ------
-        let after = self.parts.isolator.capture(step.id, &rows).await?;
+        let after = self
+            .place_of(run)
+            .await?
+            .trees
+            .capture(step.id, &rows)
+            .await?;
         *captured = true;
         self.parts
             .store
@@ -9753,7 +9823,7 @@ where
                     });
             let trees = self.parts.store.step_trees(step.id).await?;
             let commits = self.parts.store.step_commits(step.id).await?;
-            let diff = match self.parts.isolator.diff(&trees, &commits).await {
+            let diff = match self.place_of(run).await?.trees.diff(&trees, &commits).await {
                 Ok(diff) => diff,
                 Err(err) => {
                     notes.push(format!(
@@ -10018,8 +10088,9 @@ where
         prompts: &JudgePrompts,
     ) -> Result<Result<[Document; 2], JudgeFailure>, EngineError> {
         let prepared = self
-            .parts
-            .isolator
+            .place_of(run)
+            .await?
+            .trees
             .prepare(run.id, judge.id, &[], Isolation::Local, None)
             .await?;
         let jp = judge_phase(phase, prompts.template.clone(), candidate);
@@ -10299,8 +10370,9 @@ where
             branches: &branches,
         });
         match self
-            .parts
-            .isolator
+            .place_of(run)
+            .await?
+            .trees
             .reconcile_onto(step.id, &trees, siblings, onto)
             .await
         {
@@ -10421,12 +10493,20 @@ where
         for step in &steps {
             trees.extend(self.parts.store.step_trees(step.id).await?);
         }
-        if let Err(err) = self.parts.isolator.cleanup(run, &trees).await {
+        if let Err(err) = self.place_held(run).await.trees.cleanup(run, &trees).await {
             tracing::warn!(
                 %run,
                 %err,
                 "run-terminal cleanup failed; no sweep retries a terminal run's cleanup (milestone 6)"
             );
+        }
+        // MOD-44 P11: a driven run that ended gives its place on the target back. Every terminal
+        // path of the engine reaches here; only an engine with target operations pays the read.
+        if self.parts.targets.is_some() {
+            let row = self.run(run).await?;
+            if row.is_driven() && row.status.is_terminal() {
+                self.release_run_host(run).await;
+            }
         }
         Ok(())
     }
@@ -10714,7 +10794,10 @@ where
         for (id, _) in &scope {
             paths.extend(self.parts.store.repo_box_paths(*id).await?);
         }
-        let roots = excerpt_roots(&scope, &trees, &paths, self.parts.box_id);
+        // MOD-44 P29b: a run placed on a target reads snapshots of its trees; keep the snapshot
+        // holds alive across `step_pass` so eviction cannot delete a directory while it is read.
+        let (roots, snapshot_holds) =
+            Box::pin(self.excerpt_roots_of(run, &scope, &trees, &paths, &mut notes)).await?;
         // D108: a fan-out group assembles before any candidate tree exists.
         if trees.is_empty()
             && roots
@@ -10739,6 +10822,7 @@ where
             changed_paths: changed,
         };
         let pass = step_pass(spec, input, &self.parts.app, self.parts.scrubber).await;
+        drop(snapshot_holds);
         spec.excerpts = pass.excerpts;
         spec.step_files = pass.files;
         Ok(())
@@ -11074,7 +11158,7 @@ where
 
         let trees = self.parts.store.step_trees(previous.id).await?;
         let commits = self.parts.store.step_commits(previous.id).await?;
-        let previous_diff = match self.parts.isolator.diff(&trees, &commits).await {
+        let previous_diff = match self.place_of(run).await?.trees.diff(&trees, &commits).await {
             Ok(diff) => diff,
             Err(err) => {
                 // MOD-9 D132: `err` carries git's stderr, which can name a checkout path, and this
@@ -11106,7 +11190,13 @@ where
         };
         let trees = self.parts.store.step_trees(previous.id).await?;
         let commits = self.parts.store.step_commits(previous.id).await?;
-        let changed = match self.parts.isolator.changed_paths(&trees, &commits).await {
+        let changed = match self
+            .place_of(run)
+            .await?
+            .trees
+            .changed_paths(&trees, &commits)
+            .await
+        {
             Ok(changed) => changed,
             Err(err) => {
                 notes.push(format!("changed paths unavailable: {err}"));
@@ -11341,7 +11431,13 @@ where
         cwd: &Path,
         extra_dirs: &[PathBuf],
     ) -> Result<(), EngineError> {
-        let files = match self.parts.isolator.env_files(cwd, extra_dirs).await {
+        let files = match self
+            .place_of(run)
+            .await?
+            .trees
+            .env_files(cwd, extra_dirs)
+            .await
+        {
             Ok(files) => files,
             Err(err) => {
                 tracing::warn!(
@@ -11466,6 +11562,18 @@ where
         if self.cancel_read(run.id, &control) {
             return Err(EngineError::Cancelled { run: run.id });
         }
+        // MOD-44 P28, P31: the run's place, opened before each of its sessions; a refused open
+        // fails the step as a spawn failure, before anything is read or spawned for it.
+        let place = self.place_of(run).await?;
+        Box::pin(self.open_for_session(run, &place)).await?;
+        // R1 O-M2: read again for each session, so a relay the first read could not bind is
+        // tried again rather than kept missing for the run's life.
+        let target_session = place.there.as_ref().and_then(|there| {
+            self.parts.targets.map_or_else(
+                || there.session.clone(),
+                |targets| targets.session(run.id, there),
+            )
+        });
         // MOD-10 D12: the walk's secrets, resolved by this live path's entry (blueprint A-1) and
         // read from the cell here; a provider-less project's env stays empty.
         let mut env = self
@@ -11568,6 +11676,7 @@ where
                     &cwd,
                     &extra_dirs,
                     tools.command_run,
+                    target_session.as_ref(),
                 ))
                 .await?,
             ),
@@ -11585,6 +11694,29 @@ where
         // unmerged map; the agent row's launch env sits beneath both, and the drivers' billing
         // strip and session mark still run after.
         env_plan.apply(&mut env);
+        // MOD-44 P24: htui's own server as an agent on the target reaches it, through the relay
+        // the run's place mounts; a place without one cannot serve htui's tools there.
+        let own = match (&lease, &target_session, &self.parts.tools) {
+            (Some(lease), Some(there), Some(host)) => match &there.relay {
+                Some(relay) => Some(host.relayed(&lease.spec, &relay.binary, &relay.address)),
+                None => {
+                    return Err(EngineError::Driver(DriverError::Spawn(
+                        htui_agent::placement::relay_not_mounted(&there.decorator.describe()),
+                    )));
+                }
+            },
+            (Some(lease), _, _) => Some(lease.spec.clone()),
+            (None, _, _) => None,
+        };
+        // MOD-44 P19: a placed session starts from the launch recorded on the target box.
+        let session_place = match &target_session {
+            Some(there) => Some(htui_agent::placement::SessionPlace {
+                decorator: Arc::clone(&there.decorator),
+                launch: self.launch_on_target(run, candidate.agent_id).await?,
+                mcp_dir: there.mcp_dir.clone(),
+            }),
+            None => None,
+        };
 
         let spec = SessionSpec {
             agent_id: candidate.agent_id,
@@ -11600,11 +11732,7 @@ where
             model: Some(candidate.model.clone()),
             tools,
             // htui's own server, then the bound ones by name (MOD-127 M2 D7).
-            mcp: lease
-                .iter()
-                .map(|lease| lease.spec.clone())
-                .chain(mcp.specs)
-                .collect(),
+            mcp: own.into_iter().chain(mcp.specs).collect(),
             permission: policy.clone(),
             retain_raw: settings.keep_raw_events,
             // MOD-125 M3 D5: a resumed stopped step reopens its own session.
@@ -11615,6 +11743,7 @@ where
             // MOD-12 M2 D6: the recorder's cap, so the two read one number (D83).
             budget_micros: recorder.run_cap().map(|cap| cap.micros),
             prompt: lease.as_ref().and_then(|lease| lease.prompt.clone()),
+            place: session_place,
         };
         // MOD-37 M4 (review L3): `deadline` was fixed before the start, so the start counts
         // against it; the start itself is not under it - a hung start is bounded by the driver's
@@ -11787,6 +11916,10 @@ where
     /// MOD-11 D10: the session's [`ToolScope`](crate::tools::ToolScope), built from what the walk
     /// holds (never from tool arguments, I-1), opened on `host`. A refusal fails the step as a
     /// spawn failure (never silently drops the server).
+    ///
+    /// MOD-44 P29a: a session placed on a target (`there`) opens its tools with a
+    /// [`PlacedShell`](crate::verify::PlacedShell) over the place's decorator, so its
+    /// `command_run` runs there.
     #[allow(
         clippy::too_many_arguments,
         reason = "the session's coordinates as `drive_once` holds them, read here only"
@@ -11802,6 +11935,7 @@ where
         cwd: &Path,
         extra_dirs: &[PathBuf],
         command_queue: bool,
+        there: Option<&htui_agent::placement::TargetSession>,
     ) -> Result<crate::tools::ToolLease, EngineError> {
         // B-18: the candidate's transport from its agent row; no row advertises no prompt tool.
         let transport = self
@@ -11839,8 +11973,13 @@ where
             // MOD-127 M3 D11, D13: `toolbox_add` is offered to no item step until MOD-121.
             toolbox_writes: false,
         };
+        let shell = there.map(|there| {
+            Arc::new(crate::verify::PlacedShell::new(Arc::clone(
+                &there.decorator,
+            ))) as Arc<dyn crate::verify::CommandShell>
+        });
         let lease = host
-            .open(scope)
+            .open_placed(scope, shell)
             .map_err(|err| EngineError::Driver(DriverError::Spawn(err.to_string())))?;
         // MOD-11 D18, the start-time guard: `walk` admitted a CLI agent to a gated phase because
         // this engine hosts the prompt tool; a lease without a port would run it unanswerable.
@@ -22206,7 +22345,8 @@ mod tests {
     }
 
     /// MOD-130 M3 P2: the target refusal precedes the tag check and rung 4. An item that lacks a
-    /// tag and has no candidate, at a docker target this build cannot run, is refused for the
+    /// tag and has no candidate, at an ssh target this build cannot run (`docker` runs on Linux since
+    /// MOD-44 P34), is refused for the
     /// target, with the target's sentence as its one note.
     #[tokio::test]
     async fn a_target_refusal_comes_before_the_tags_and_rung_four() {
@@ -22214,18 +22354,18 @@ mod tests {
         harness.free_feat_3().await;
         harness.orch.without_candidates("prd");
         require_tags(&harness, ids::HTUI_FEAT_3, &["vulkan"]).await;
-        let docker = harness
+        let ssh = harness
             .orch
             .store
             .create_target(htui_core::model::NewTarget {
                 id: htui_core::model::TargetId::new(),
-                name: "dev docker".to_owned(),
-                kind: htui_core::model::TargetKind::Docker,
-                locator: serde_json::json!({}),
+                name: "dev ssh".to_owned(),
+                kind: htui_core::model::TargetKind::Ssh,
+                locator: serde_json::json!({"host": "build"}),
             })
             .await
             .expect("the target is created");
-        set_project_target(&harness, ids::PROJECT_HTUI, Some(docker.id)).await;
+        set_project_target(&harness, ids::PROJECT_HTUI, Some(ssh.id)).await;
         let notes_before = harness
             .orch
             .store
@@ -22238,13 +22378,13 @@ mod tests {
         let refused = engine
             .enqueue(ids::HTUI_FEAT_3, RunMode::Manual, None, None)
             .await
-            .expect_err("this build runs only local");
+            .expect_err("this build does not run ssh");
         assert!(
             matches!(
                 &refused,
                 EngineError::TargetRefused {
                     item,
-                    refusal: htui_core::model::TargetRefusal::NotRunnable { owner: "MOD-44", .. },
+                    refusal: htui_core::model::TargetRefusal::NotRunnable { owner: "MOD-131", .. },
                     ..
                 } if *item == ids::HTUI_FEAT_3
             ),
@@ -22263,30 +22403,30 @@ mod tests {
         assert_eq!(
             added,
             vec![
-                "target dev docker is docker, which this build cannot run yet; MOD-44 brings it; \
+                "target dev ssh is ssh, which this build cannot run yet; MOD-131 brings it; \
                  chosen by its project"
             ]
         );
     }
 
-    /// MOD-130 M2 D1, P10: a docker target at the project level resolves, but the run cannot
+    /// MOD-130 M2 D1, P10: an ssh target at the project level resolves, but the run cannot
     /// start on it. No run row is written; the item is `blocked` with the refusal's sentence.
     #[tokio::test]
     async fn enqueue_refuses_a_target_this_build_cannot_run() {
         let harness = Harness::new().await;
         harness.free_feat_3().await;
-        let docker = harness
+        let ssh = harness
             .orch
             .store
             .create_target(htui_core::model::NewTarget {
                 id: htui_core::model::TargetId::new(),
-                name: "dev docker".to_owned(),
-                kind: htui_core::model::TargetKind::Docker,
-                locator: serde_json::json!({}),
+                name: "dev ssh".to_owned(),
+                kind: htui_core::model::TargetKind::Ssh,
+                locator: serde_json::json!({"host": "build"}),
             })
             .await
             .expect("the target is created");
-        set_project_target(&harness, ids::PROJECT_HTUI, Some(docker.id)).await;
+        set_project_target(&harness, ids::PROJECT_HTUI, Some(ssh.id)).await;
         let runs_before = harness
             .orch
             .store
@@ -22306,16 +22446,16 @@ mod tests {
         let refused = engine
             .enqueue(ids::HTUI_FEAT_3, RunMode::Manual, None, None)
             .await
-            .expect_err("this build runs only local");
+            .expect_err("this build does not run ssh");
         // R1 F1: the note names the level that chose the target.
-        let sentence = "target dev docker is docker, which this build cannot run yet; MOD-44 \
+        let sentence = "target dev ssh is ssh, which this build cannot run yet; MOD-131 \
                         brings it; chosen by its project";
         assert!(
             matches!(
                 &refused,
                 EngineError::TargetRefused {
                     item,
-                    refusal: htui_core::model::TargetRefusal::NotRunnable { owner: "MOD-44", .. },
+                    refusal: htui_core::model::TargetRefusal::NotRunnable { owner: "MOD-131", .. },
                     level: htui_core::model::TargetSource::Project,
                 } if *item == ids::HTUI_FEAT_3
             ),
@@ -22378,9 +22518,9 @@ mod tests {
             .refuse_target(
                 &item,
                 htui_core::model::TargetRefusal::NotRunnable {
-                    name: "dev docker".to_owned(),
-                    kind: htui_core::model::TargetKind::Docker,
-                    owner: "MOD-44",
+                    name: "dev ssh".to_owned(),
+                    kind: htui_core::model::TargetKind::Ssh,
+                    owner: "MOD-131",
                 },
                 htui_core::model::TargetSource::Item,
                 false,
@@ -24535,6 +24675,8 @@ mod tests {
                 queued_at: harness.orch.clock.now(),
                 batch_id: None,
                 target: None,
+                parent_run_id: None,
+                parent_step_id: None,
             })
             .await
             .expect("MemStore creates the run");
@@ -25071,6 +25213,224 @@ mod tests {
             ),
             "{:?}",
             spec.excerpts.notes
+        );
+    }
+
+    /// MOD-44 R1 O-M4: a placed run whose `repo_scope` holds more distinct-commit repos than
+    /// `KEPT_SNAPSHOTS` keeps every snapshot handle alive from `excerpt_roots_of` through
+    /// `step_pass` so the 1st repo's snapshot is not deleted before excerpts read it, and prunes
+    /// back down to `KEPT_SNAPSHOTS` once `with_excerpts` drops the holds.
+    #[tokio::test]
+    async fn a_placed_run_with_more_repos_than_kept_snapshots_reads_all_excerpts() {
+        use std::sync::Arc;
+
+        use htui_agent::target_channel::{STAND_IN_MARKER, StandInChannel, TargetChannel};
+        use htui_core::model::{EventKind, TargetKind};
+
+        use crate::fake::{FakeIsolator, FakeTargets, FakeVerifier};
+        use crate::isolate::git::SCRUBBED_ENV;
+        use crate::target::ops::RunPlace;
+        use crate::target::snapshot::{ChannelSnapshots, KEPT_SNAPSHOTS, snapshots_dir};
+
+        let Some(_git) = crate::skip_without_git!() else {
+            return;
+        };
+
+        let dir = tempfile::tempdir().expect("a throwaway root");
+        let base = std::fs::canonicalize(dir.path()).expect("canonical tempdir");
+        let home = base.join("target-home");
+        let scratch = base.join("scratch");
+        let oracle_home = base.join("oracle-home");
+        for path in [&home, &scratch, &oracle_home] {
+            std::fs::create_dir_all(path).expect("create test dir");
+        }
+
+        let mut harness = Harness::new().await;
+        harness.free_feat_3().await;
+        let (_, target) = harness.orch.driven().await;
+        let project = harness.orch.item(ids::HTUI_FEAT_3).await.project_id;
+        let project_row = harness
+            .orch
+            .store
+            .project(project)
+            .await
+            .expect("MemStore never fails a read")
+            .expect("project exists");
+        let set = harness
+            .orch
+            .store
+            .set_project_target(project, project_row.updated_at, Some(target))
+            .await
+            .expect("MemStore accepts target");
+        assert!(matches!(set, CasOutcome::Applied(_)), "{set:?}");
+
+        let mut repos = Vec::new();
+        let mut touched = Vec::new();
+        let count = KEPT_SNAPSHOTS + 1;
+        let run_git = |repo_dir: &std::path::Path, args: &[&str]| {
+            let mut cmd = std::process::Command::new("git");
+            cmd.arg("-C").arg(repo_dir).args(args);
+            for key in SCRUBBED_ENV {
+                cmd.env_remove(key);
+            }
+            let out = cmd
+                .env_remove(STAND_IN_MARKER)
+                .env("HOME", &oracle_home)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .env("LC_ALL", "C")
+                .stdin(std::process::Stdio::null())
+                .output()
+                .expect("git runs");
+            assert!(out.status.success(), "git {args:?}: {out:?}");
+        };
+
+        for idx in 0..count {
+            let repo = RepoId::new();
+            let name = format!("r{idx}");
+            harness
+                .orch
+                .store
+                .create_repo(NewRepo {
+                    id: repo,
+                    project_id: project,
+                    name: name.clone(),
+                    remote_url: None,
+                    default_branch: "main".to_owned(),
+                    is_primary: idx == 0,
+                })
+                .await
+                .expect("create repo");
+            let file = format!("src/r{idx}.rs");
+            let repo_dir = home.join(repo.to_string());
+            let file_path = repo_dir.join(&file);
+            std::fs::create_dir_all(file_path.parent().expect("parent")).expect("mkdir");
+            run_git(&repo_dir, &["init", "--quiet"]);
+            std::fs::write(&file_path, format!("pub fn marker_{idx}() {{}}\n")).expect("write");
+            run_git(&repo_dir, &["add", "--", &file]);
+            run_git(
+                &repo_dir,
+                &[
+                    "-c",
+                    "user.name=Agent",
+                    "-c",
+                    "user.email=agent@localhost",
+                    "commit",
+                    "--quiet",
+                    "--no-verify",
+                    "-m",
+                    &format!("commit {idx}"),
+                ],
+            );
+            repos.push(repo);
+            touched.push(format!("{name}:{file}"));
+        }
+        let touched_refs: Vec<&str> = touched.iter().map(String::as_str).collect();
+        touch_feat_3(&harness, &touched_refs).await;
+
+        let run = {
+            let graphs = harness.orch.graphs();
+            let driver = |_candidate: &SnapshotCandidate, key: &SessionKey<'_>| {
+                harness.orch.driver_for_key(key)
+            };
+            let scrubber = crate::secrets::RunSecrets::new(harness.orch.secret_source());
+            let engine = super::Engine::new(
+                super::fake_parts(&harness.orch, &graphs, &driver, &scrubber)
+                    .await
+                    .expect("fake parts"),
+            )
+            .with_runnable_kinds(TargetKind::ALL);
+            Box::pin(engine.enqueue(ids::HTUI_FEAT_3, RunMode::Manual, Some(repos), None))
+                .await
+                .expect("driven run enqueued")
+        };
+
+        let isolator = FakeIsolator::new();
+        isolator.root_trees_at(&home);
+        let channel: Arc<dyn TargetChannel> = Arc::new(StandInChannel::new(&home));
+        let snapshots = Arc::new(ChannelSnapshots::new(channel, run, home.clone(), &scratch));
+        let place = RunPlace {
+            isolator: Arc::new(isolator),
+            verifier: Arc::new(FakeVerifier::new()),
+            snapshots,
+            session: None,
+        };
+        harness.orch.targets = Arc::new(FakeTargets::new().with_place(place));
+
+        let outcome = crate::claim_fake(&harness.orch, run)
+            .await
+            .expect("driven run walks");
+        let CommandOutcome::Started { rest, .. } = outcome else {
+            panic!("expected Started, got {outcome:?}");
+        };
+        assert_eq!(rest.run, RunStatus::AwaitingApproval);
+
+        let steps = harness.orch.steps(run).await;
+        let prd = steps
+            .iter()
+            .find(|step| step.role == StepRole::Step && step.phase_name == "prd")
+            .expect("prd step ran");
+        let record = prd
+            .trim_record
+            .as_ref()
+            .expect("prd recorded its prompt trim");
+        let roots = record["excerpts"]["roots"]
+            .as_array()
+            .expect("excerpts roots");
+        assert_eq!(roots.len(), count);
+        for idx in 0..count {
+            let expected_repo = format!("r{idx}");
+            assert!(
+                roots.iter().any(|root| {
+                    root["repo"].as_str() == Some(expected_repo.as_str())
+                        && root["source"].as_str() == Some("run_step_tree")
+                }),
+                "repo {expected_repo} missing run_step_tree root: {roots:?}"
+            );
+        }
+        assert_eq!(
+            record["excerpts"]["considered"].as_u64(),
+            Some(count as u64)
+        );
+
+        let prompt_text = harness
+            .orch
+            .store
+            .step_events(prd.id)
+            .await
+            .expect("MemStore never fails a read")
+            .expect("prd has a step log")
+            .into_iter()
+            .find(|event| event.seq == 0 && event.kind == EventKind::Prompt)
+            .expect("prompt event opens the log")
+            .payload["text"]
+            .as_str()
+            .expect("prompt text string")
+            .to_owned();
+        for idx in 0..count {
+            let expected = format!("<file path=\"r{idx}:src/r{idx}.rs\"");
+            assert!(
+                prompt_text.contains(&expected),
+                "missing {expected} from prompt excerpts:\n{prompt_text}"
+            );
+        }
+        let notes = record["notes"].as_array().expect("notes array");
+        assert!(
+            !notes.iter().any(|note| {
+                let text = note.as_str().unwrap_or_default();
+                text.contains("could not be listed") || text.contains("could not be copied")
+            }),
+            "unexpected snapshot/listing error note: {notes:?}"
+        );
+
+        let retained: Vec<_> = std::fs::read_dir(snapshots_dir(&scratch, run))
+            .expect("snapshots dir exists")
+            .map(|entry| entry.expect("dir entry"))
+            .collect();
+        assert_eq!(
+            retained.len(),
+            KEPT_SNAPSHOTS,
+            "older snapshot beyond KEPT_SNAPSHOTS evicted after step_pass finished"
         );
     }
 
@@ -33622,6 +33982,7 @@ mod tests {
                     resolution: htui_core::model::Resolution::Withdrawn,
                     names: None,
                     reconfirm: Vec::new(),
+                    follow_ups: Vec::new(),
                 })
                 .await
                 .expect("the failed child closes");

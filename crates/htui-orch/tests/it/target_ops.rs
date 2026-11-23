@@ -3,22 +3,28 @@
 //!
 //! Every case opens with [`skip_without_git`] and passes on a box without one.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Output;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
+use htui_agent::placement::TargetSession;
 use htui_agent::target_channel::{
     Canned, ChannelError, STAND_IN_MARKER, StandInChannel, TargetChannel,
 };
-use htui_core::model::{RepoId, RunId, Target, TargetBinding, TargetId, TargetKind};
+use htui_core::model::{
+    Isolation, RepoId, RunId, StepId, Target, TargetBinding, TargetId, TargetKind,
+};
+use htui_orch::fake::{FakeIsolator, FakeTargets, FakeVerifier};
 use htui_orch::isolate::IsolateError;
 use htui_orch::isolate::git::testkit::repo_with_one_commit;
 use htui_orch::isolate::git::{Cli, SCRUBBED_ENV, branch_target};
 use htui_orch::skip_without_git;
 use htui_orch::target::collect::{CollectOutcome, CollectRefusal, Consent};
+use htui_orch::target::isolate::clone_missing;
 use htui_orch::target::ops::{
-    ChannelTargets, CollectRepo, PrepareRepo, TargetOps, no_checkout_here, run_branch, target_dir,
+    ChannelTargets, CollectRepo, NoSnapshots, OpsFuture, PlaceRepo, PrepareRepo, RunHost, RunPlace,
+    TargetOps, no_checkout_here, run_branch, target_dir,
 };
 use htui_orch::target::seed::{
     PrepareRefusal, SeedRequest, Seeded, clear_unfinished, not_under_runs, seed,
@@ -72,6 +78,7 @@ fn binding() -> TargetBinding {
             box_id: None,
             probed_at: None,
             probe_error: None,
+            image_digest: None,
             retired_at: None,
             created_at: chrono::DateTime::UNIX_EPOCH,
             updated_at: chrono::DateTime::UNIX_EPOCH,
@@ -92,7 +99,7 @@ impl World {
         let channel: Arc<dyn TargetChannel> = Arc::new(channel);
         let home = self.home.clone();
         ChannelTargets::new(
-            Box::new(move |_| Ok(Arc::clone(&channel))),
+            Box::new(move |_, _| Ok(Arc::clone(&channel))),
             cli.clone(),
             BTreeMap::from([(self.repo, self.host.clone())]),
             self.scratch.clone(),
@@ -117,6 +124,7 @@ impl World {
 
     fn prepare_request(&self) -> PrepareRepo {
         PrepareRepo {
+            run: self.run,
             repo: self.repo,
             base_branch: self.base_branch(),
             remote_url: None,
@@ -127,6 +135,7 @@ impl World {
 
     fn collect_request(&self) -> CollectRepo {
         CollectRepo {
+            run: self.run,
             repo: self.repo,
             target_dir: self.dir(),
             run_branch: run_branch(self.run),
@@ -292,7 +301,7 @@ async fn target_ops_a_channel_the_factory_cannot_make_is_the_refusal() {
     };
     let world = world();
     let targets = ChannelTargets::new(
-        Box::new(|binding: &TargetBinding| {
+        Box::new(|binding: &TargetBinding, _| {
             Err(ChannelError::Unreachable(format!(
                 "{} is gone",
                 binding.target.name
@@ -707,4 +716,417 @@ async fn target_ops_with_cap_bounds_the_collect_bundle() {
         "{refusal:?}"
     );
     assert_eq!(world.local(), None);
+}
+
+/// MOD-44 P10: one call a [`RecordingHost`] saw.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum HostSaw {
+    Open(TargetId, RunId),
+    Release(RunId),
+    Held,
+    Session(RunId),
+}
+
+/// A [`RunHost`] that records every call and answers from its fields.
+#[derive(Debug, Default)]
+struct RecordingHost {
+    saw: Mutex<Vec<HostSaw>>,
+    open: Option<String>,
+    held: Vec<RunId>,
+    /// The sessions `session` answers, first to last; `None` once they run out.
+    sessions: Mutex<VecDeque<TargetSession>>,
+}
+
+impl RecordingHost {
+    fn saw(&self) -> Vec<HostSaw> {
+        self.saw.lock().expect("no panic holds the lock").clone()
+    }
+
+    fn record(&self, call: HostSaw) {
+        self.saw.lock().expect("no panic holds the lock").push(call);
+    }
+}
+
+impl RunHost for RecordingHost {
+    fn open<'a>(
+        &'a self,
+        binding: &'a TargetBinding,
+        run: RunId,
+    ) -> OpsFuture<'a, Result<(), String>> {
+        self.record(HostSaw::Open(binding.target.id, run));
+        let answer = self.open.clone().map_or(Ok(()), Err);
+        Box::pin(std::future::ready(answer))
+    }
+
+    fn release<'a>(&'a self, run: RunId) -> OpsFuture<'a, Result<(), String>> {
+        self.record(HostSaw::Release(run));
+        Box::pin(std::future::ready(Ok(())))
+    }
+
+    fn held<'a>(&'a self) -> OpsFuture<'a, Result<Vec<RunId>, String>> {
+        self.record(HostSaw::Held);
+        Box::pin(std::future::ready(Ok(self.held.clone())))
+    }
+
+    fn session(&self, run: RunId) -> Option<TargetSession> {
+        self.record(HostSaw::Session(run));
+        self.sessions
+            .lock()
+            .expect("no panic holds the lock")
+            .pop_front()
+    }
+}
+
+/// [`ChannelTargets`] whose factory never makes a channel: the lifecycle reaches no target.
+fn no_channel_targets(world: &World, cli: &Cli) -> ChannelTargets {
+    ChannelTargets::new(
+        Box::new(|_, _| Err(ChannelError::Unreachable("no channel here".to_owned()))),
+        cli.clone(),
+        BTreeMap::from([(world.repo, world.host.clone())]),
+        world.scratch.clone(),
+        |_| PathBuf::from("/nowhere"),
+    )
+}
+
+/// MOD-44 P10: with a host, `open`, `release` and `held` are forwarded with the binding and the
+/// run, and the host's answers are theirs.
+#[tokio::test]
+async fn target_ops_with_a_host_forwards_open_release_and_held() {
+    let Some(cli) = skip_without_git!() else {
+        return;
+    };
+    let world = world();
+    let other = RunId::new();
+    let host = Arc::new(RecordingHost {
+        held: vec![world.run, other],
+        ..RecordingHost::default()
+    });
+    let targets = no_channel_targets(&world, &cli).with_host(Arc::clone(&host) as Arc<dyn RunHost>);
+    let binding = binding();
+
+    targets
+        .open(&binding, world.run)
+        .await
+        .expect("the host opens");
+    targets.release(other).await.expect("the host releases");
+    assert_eq!(
+        targets.held().await.expect("the host answers"),
+        [world.run, other]
+    );
+    assert_eq!(
+        host.saw(),
+        [
+            HostSaw::Open(binding.target.id, world.run),
+            HostSaw::Release(other),
+            HostSaw::Held,
+        ]
+    );
+
+    let refusing = Arc::new(RecordingHost {
+        open: Some("the container would not start".to_owned()),
+        ..RecordingHost::default()
+    });
+    let targets = no_channel_targets(&world, &cli).with_host(refusing as Arc<dyn RunHost>);
+    assert_eq!(
+        targets.open(&binding, world.run).await,
+        Err("the container would not start".to_owned()),
+        "the host's refusal is the sentence"
+    );
+}
+
+/// MOD-44 P10: without a host, `open` and `release` are `Ok` and `held` is empty (the stand-in's
+/// behaviour).
+#[tokio::test]
+async fn target_ops_without_a_host_open_and_release_are_no_ops() {
+    let Some(cli) = skip_without_git!() else {
+        return;
+    };
+    let world = world();
+    let targets = no_channel_targets(&world, &cli);
+    assert_eq!(targets.open(&binding(), world.run).await, Ok(()));
+    assert_eq!(targets.release(world.run).await, Ok(()));
+    assert_eq!(targets.held().await, Ok(Vec::new()));
+}
+
+/// MOD-44 P10: the factory is handed the request's run, at prepare and at collect.
+#[tokio::test]
+async fn target_ops_the_factory_receives_the_requests_run() {
+    let Some(cli) = skip_without_git!() else {
+        return;
+    };
+    let world = world();
+    let seen: Arc<Mutex<Vec<RunId>>> = Arc::default();
+    let record = Arc::clone(&seen);
+    let targets = ChannelTargets::new(
+        Box::new(move |_, run| {
+            record.lock().expect("no panic holds the lock").push(run);
+            Err(ChannelError::Unreachable("no channel here".to_owned()))
+        }),
+        cli.clone(),
+        BTreeMap::from([(world.repo, world.host.clone())]),
+        world.scratch.clone(),
+        |_| PathBuf::from("/nowhere"),
+    );
+    let mut prepare = world.prepare_request();
+    let other = RunId::new();
+    prepare.run = other;
+    targets
+        .prepare(&binding(), &prepare)
+        .await
+        .expect_err("no channel");
+    targets
+        .collect(&binding(), &world.collect_request())
+        .await
+        .expect_err("no channel");
+    assert_eq!(
+        *seen.lock().expect("no panic holds the lock"),
+        [other, world.run]
+    );
+}
+
+/// MOD-44 P28: `ChannelTargets::place` answers one place per run, the same until `release`
+/// drops it, the stand-in's included; a host's `session` rides along.
+#[tokio::test]
+async fn target_ops_place_is_cached_per_run_and_dropped_at_release() {
+    let Some(cli) = skip_without_git!() else {
+        return;
+    };
+    let world = world();
+    let host = Arc::new(RecordingHost::default());
+    let targets = world
+        .targets(&cli)
+        .with_host(Arc::clone(&host) as Arc<dyn RunHost>);
+    let binding = binding();
+    let repos = [PlaceRepo {
+        repo: world.repo,
+        name: "core".to_owned(),
+        clone: world.dir(),
+    }];
+
+    let first = targets
+        .place(&binding, world.run, &repos)
+        .await
+        .expect("a place")
+        .expect("a channel target is never on this box");
+    let again = targets
+        .place(&binding, world.run, &repos)
+        .await
+        .expect("a place")
+        .expect("a place");
+    assert!(
+        Arc::ptr_eq(&first.isolator, &again.isolator),
+        "cached per run"
+    );
+    assert!(Arc::ptr_eq(&first.verifier, &again.verifier));
+    assert!(first.session.is_none(), "the recording host has no session");
+
+    let other = targets
+        .place(&binding, RunId::new(), &repos)
+        .await
+        .expect("a place")
+        .expect("a place");
+    assert!(
+        !Arc::ptr_eq(&first.isolator, &other.isolator),
+        "one per run"
+    );
+
+    targets.release(world.run).await.expect("released");
+    let after = targets
+        .place(&binding, world.run, &repos)
+        .await
+        .expect("a place")
+        .expect("a place");
+    assert!(
+        !Arc::ptr_eq(&first.isolator, &after.isolator),
+        "release drops the run's place"
+    );
+    assert!(
+        first.snapshots.snapshot("htui-runs").await.is_err(),
+        "no snapshots before T6"
+    );
+}
+
+/// MOD-44 R1 O-M1, O-L2: `place_held` (a release path's) answers the run's place when it holds
+/// one, else one made for the call and kept by nobody, with no session: a later `place` over the
+/// run's whole scope is made afresh and knows every repo, and no release asks the host for a
+/// session (which binds the relay).
+#[tokio::test]
+async fn target_ops_place_held_is_kept_by_nobody_and_asks_for_no_session() {
+    let Some(cli) = skip_without_git!() else {
+        return;
+    };
+    let world = world();
+    let host = Arc::new(RecordingHost::default());
+    let targets = world
+        .targets(&cli)
+        .with_host(Arc::clone(&host) as Arc<dyn RunHost>);
+    let binding = binding();
+    let other = RepoId::new();
+    let one = [PlaceRepo {
+        repo: world.repo,
+        name: "core".to_owned(),
+        clone: world.dir(),
+    }];
+    let both = [
+        one[0].clone(),
+        PlaceRepo {
+            repo: other,
+            name: "docs".to_owned(),
+            clone: target_dir(world.run, other),
+        },
+    ];
+
+    let held = targets
+        .place_held(&binding, world.run, &one)
+        .await
+        .expect("a place")
+        .expect("a channel target is never on this box");
+    assert!(held.session.is_none(), "a release spawns nothing");
+    assert_eq!(host.saw(), [], "no session was asked for");
+    let step = StepId::new();
+    let refused = held
+        .isolator
+        .prepare(world.run, step, &[other], Isolation::Worktree, None)
+        .await
+        .expect_err("the held place knows one repo");
+    assert!(
+        matches!(&refused, IsolateError::Refused(why) if *why == clone_missing(other)),
+        "{refused:?}"
+    );
+
+    let placed = targets
+        .place(&binding, world.run, &both)
+        .await
+        .expect("a place")
+        .expect("a place");
+    assert!(
+        !Arc::ptr_eq(&held.isolator, &placed.isolator),
+        "the held place was kept by nobody"
+    );
+    let answer = placed
+        .isolator
+        .prepare(world.run, step, &[other], Isolation::Worktree, None)
+        .await;
+    assert!(
+        !matches!(&answer, Err(IsolateError::Refused(why)) if *why == clone_missing(other)),
+        "the run's place knows both repos: {answer:?}"
+    );
+    let again = targets
+        .place_held(&binding, world.run, &one)
+        .await
+        .expect("a place")
+        .expect("a place");
+    assert!(
+        Arc::ptr_eq(&placed.isolator, &again.isolator),
+        "a held place is the run's"
+    );
+    assert_eq!(
+        host.saw(),
+        [HostSaw::Session(world.run)],
+        "only `place` asked for a session"
+    );
+}
+
+/// MOD-44 R1 O-M2: a run's session is read again before each of its sessions, so a relay the
+/// host could not bind when the place was made is there for a later session.
+#[cfg(unix)]
+#[tokio::test]
+async fn target_ops_session_is_read_again_before_each_session() {
+    use htui_agent::placement::RelayView;
+    use htui_agent::placement::testkit::Hop;
+
+    let Some(cli) = skip_without_git!() else {
+        return;
+    };
+    let world = world();
+    let session = |relay: bool| TargetSession {
+        decorator: Hop::new(),
+        mcp_dir: None,
+        relay: relay.then(|| RelayView {
+            binary: "/htui/helper".to_owned(),
+            address: "/htui/relay.sock".to_owned(),
+        }),
+    };
+    let host = Arc::new(RecordingHost {
+        sessions: Mutex::new(VecDeque::from([session(false), session(true)])),
+        ..RecordingHost::default()
+    });
+    let targets = world
+        .targets(&cli)
+        .with_host(Arc::clone(&host) as Arc<dyn RunHost>);
+    let place = targets
+        .place(&binding(), world.run, &[])
+        .await
+        .expect("a place")
+        .expect("a place");
+    assert!(
+        place
+            .session
+            .as_ref()
+            .expect("the host gives one")
+            .relay
+            .is_none(),
+        "the relay was not open when the place was made"
+    );
+    let next = targets
+        .session(world.run, &place)
+        .expect("the host gives one");
+    assert!(next.relay.is_some(), "read again, the relay is there");
+    assert_eq!(
+        host.saw(),
+        [HostSaw::Session(world.run), HostSaw::Session(world.run)]
+    );
+
+    // `FakeTargets` answers the place's own.
+    let fake = FakeTargets::new();
+    assert!(
+        fake.session(world.run, &place)
+            .expect("the place's")
+            .relay
+            .is_none()
+    );
+}
+
+/// MOD-44 P28: a channel the factory cannot make is the place's sentence.
+#[tokio::test]
+async fn target_ops_place_without_a_channel_is_the_sentence() {
+    let Some(cli) = skip_without_git!() else {
+        return;
+    };
+    let world = world();
+    let targets = no_channel_targets(&world, &cli);
+    assert_eq!(
+        targets
+            .place(&binding(), world.run, &[])
+            .await
+            .expect_err("no channel"),
+        "no channel here"
+    );
+}
+
+/// MOD-44 P28: `FakeTargets` is on this box unless a case gives it a place.
+#[tokio::test]
+async fn target_ops_fake_targets_place_is_none_unless_given_one() {
+    let targets = FakeTargets::new();
+    let run = RunId::new();
+    assert!(
+        targets
+            .place(&binding(), run, &[])
+            .await
+            .expect("the fake answers")
+            .is_none()
+    );
+    let place = RunPlace {
+        isolator: Arc::new(FakeIsolator::new()),
+        verifier: Arc::new(FakeVerifier::new()),
+        snapshots: Arc::new(NoSnapshots),
+        session: None,
+    };
+    let targets = targets.with_place(place.clone());
+    let given = targets
+        .place(&binding(), run, &[])
+        .await
+        .expect("the fake answers")
+        .expect("the given place");
+    assert!(Arc::ptr_eq(&given.isolator, &place.isolator));
 }

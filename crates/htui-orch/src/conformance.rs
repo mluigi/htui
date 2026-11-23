@@ -55,7 +55,7 @@ use crate::command::{
 use crate::engine::target::CollectReport;
 use crate::engine::{Adopted, Next, Resume, SessionKey, Tails};
 use crate::fake::{
-    FakeIsolator, FakeOrchestrator, FakeTargets, FakeVerifier, IsolatorCall, RESTART_GAP,
+    FakeIsolator, FakeOrchestrator, FakeTargets, FakeVerifier, HostCall, IsolatorCall, RESTART_GAP,
     ScriptedStep, SessionHold, TargetCall, TestClock, rewrite_as_v1,
 };
 use crate::isolate::{ChangedPaths, Clock as _};
@@ -175,6 +175,13 @@ pub trait Orchestrate {
     /// (plan D118): a new `owner`, fresh isolator and verifier, a clock past every lease.
     #[must_use]
     fn restarted(&self) -> Self
+    where
+        Self: Sized;
+
+    /// MOD-44 R1 C-H1: a second server (`server_id`) with its own store and clock sharing this
+    /// box id and underlying run host.
+    #[must_use]
+    fn other_server(&self) -> Self
     where
         Self: Sized;
 
@@ -325,6 +332,22 @@ pub trait Orchestrate {
     /// # Errors
     /// As `Engine::collect_run`.
     async fn collect_run(&self, run: RunId) -> Result<CollectReport, EngineError>;
+
+    /// MOD-44 P11: `Engine::sweep_run_hosts`.
+    ///
+    /// # Errors
+    /// As `Engine::sweep_run_hosts`.
+    async fn sweep_run_hosts(&self) -> Result<Vec<RunId>, EngineError>;
+
+    /// MOD-44 M2 P28: this orchestrator with targets that answer `place` for every driven run
+    /// with `place`, so the run's trees, verify and sessions are there.
+    #[must_use]
+    fn placed(self, place: crate::target::ops::RunPlace) -> Self;
+
+    /// MOD-44 M2 P29a: this orchestrator with `host` lent to every engine it builds, so a case
+    /// reads what the host was asked (its relayed specs, its placed shells).
+    #[must_use]
+    fn hosted_by(self, host: Arc<crate::fake::FakeToolHost>) -> Self;
 }
 
 impl Orchestrate for FakeOrchestrator {
@@ -390,6 +413,10 @@ impl Orchestrate for FakeOrchestrator {
 
     fn restarted(&self) -> Self {
         Self::restarted(self)
+    }
+
+    fn other_server(&self) -> Self {
+        Self::other_server(self)
     }
 
     fn owner(&self) -> Uuid {
@@ -507,6 +534,19 @@ impl Orchestrate for FakeOrchestrator {
 
     async fn collect_run(&self, run: RunId) -> Result<CollectReport, EngineError> {
         Box::pin(crate::engine::collect_run_fake(self, run)).await
+    }
+
+    async fn sweep_run_hosts(&self) -> Result<Vec<RunId>, EngineError> {
+        Box::pin(crate::engine::target::sweep_run_hosts_fake(self)).await
+    }
+
+    fn placed(mut self, place: crate::target::ops::RunPlace) -> Self {
+        self.targets = Arc::new(FakeTargets::for_server(self.store.server_id()).with_place(place));
+        self
+    }
+
+    fn hosted_by(self, host: Arc<crate::fake::FakeToolHost>) -> Self {
+        self.with_tool_host(host)
     }
 }
 
@@ -1217,6 +1257,43 @@ pub const CASES: &[&str] = &[
     "a_running_run_over_a_settled_prepare_row_ends_on_recovery",
     "a_driven_pull_request_run_makes_no_run_branches_call",
     "a_prepared_repo_without_its_checkout_path_is_registered_again",
+    // MOD-44 M1 T6 (plan P10, P11): a driven run's place on its target opened before its first
+    // prepare and its first collect, released at every end (done, a refused open, a refused
+    // prepare, a cancel, a step's failure), never for a local run, a refused open at collect
+    // keeping the run parked, the sweep of held places, and a refused release logged.
+    "a_driven_run_opens_its_target_before_its_first_prepare",
+    "collecting_every_repo_releases_the_driven_run_once",
+    "a_refused_open_fails_the_driven_run_at_prepare",
+    "a_refused_prepare_releases_the_driven_run",
+    "cancelling_a_parked_driven_run_releases_it",
+    "a_driven_run_failed_by_a_step_releases_it",
+    "a_refused_open_at_collect_keeps_the_run_parked",
+    "a_local_run_never_opens_or_releases",
+    "the_run_host_sweep_releases_ended_and_unknown_runs",
+    "a_refused_release_leaves_the_rest_unchanged",
+    // MOD-44 M2 T8 (plan P28, P29, P31): a driven run's tree calls reach its place and a local
+    // run's stay here, its verify runs there, its session is placed with the child's recorded
+    // launch (or none) and htui's server relayed, the place opened before each session and a
+    // refused open failing the step, a refused place failing the step as a refused isolation,
+    // its tools opened with the place's shell, its excerpts read from snapshots, its env-file
+    // check and capture pins in the place, and a `copy` phase noted once.
+    "a_driven_runs_tree_calls_reach_its_place_only",
+    "a_local_run_beside_a_placed_one_keeps_this_boxs_isolator",
+    "a_driven_runs_verify_runs_on_its_place",
+    "a_placed_session_starts_from_the_childs_recorded_launch_relayed",
+    "a_placed_session_without_a_recorded_launch_has_none",
+    "a_placed_run_opens_before_each_session_and_a_refused_open_fails_the_step",
+    "a_refused_place_fails_the_step_as_a_refused_isolation",
+    "a_placed_sessions_tools_are_opened_with_its_shell",
+    "a_placed_runs_excerpts_read_snapshots",
+    "a_placed_runs_env_files_and_capture_pins_go_through_its_place",
+    "a_copy_phase_on_a_placed_run_notes_it_once",
+    // MOD-44 R1 O-H1: a driven run whose scope holds no repo works on its place once its prepare
+    // is done, never on this box.
+    "a_driven_run_with_no_repos_works_on_its_place",
+    // MOD-44 R1 C-H1: two stores sharing one box id never release each other's held runs while
+    // each still sweeps its own ended and missing runs.
+    "the_run_host_sweep_ignores_another_servers_runs",
     // MOD-166 M1 T5: a capture's pin and stamps (blueprint D6, D7): paths pinned at the run's
     // newest commit, missing paths dropped and no pin when none survive, only the item's cited
     // keys stamped, and no pin without a commit.
@@ -1280,6 +1357,7 @@ pub async fn run_case<H: CaseHarness>(name: &str, harness: &H) {
 fn case<'a, H: CaseHarness>(name: &str, harness: &'a H) -> Pin<Box<dyn Future<Output = ()> + 'a>> {
     hand_back_case(name, harness)
         .or_else(|| driven_case(name, harness))
+        .or_else(|| placed_case(name, harness))
         .or_else(|| persona_case(name, harness))
         .or_else(|| memory_case(name, harness))
         .or_else(|| capture_case(name, harness))
@@ -21489,6 +21567,39 @@ fn driven_case<'a, H: CaseHarness>(
         "a_prepared_repo_without_its_checkout_path_is_registered_again" => {
             Box::pin(a_prepared_repo_without_its_checkout_path_is_registered_again(harness))
         }
+        "a_driven_run_opens_its_target_before_its_first_prepare" => Box::pin(
+            a_driven_run_opens_its_target_before_its_first_prepare(harness),
+        ),
+        "collecting_every_repo_releases_the_driven_run_once" => {
+            Box::pin(collecting_every_repo_releases_the_driven_run_once(harness))
+        }
+        "a_refused_open_fails_the_driven_run_at_prepare" => {
+            Box::pin(a_refused_open_fails_the_driven_run_at_prepare(harness))
+        }
+        "a_refused_prepare_releases_the_driven_run" => {
+            Box::pin(a_refused_prepare_releases_the_driven_run(harness))
+        }
+        "cancelling_a_parked_driven_run_releases_it" => {
+            Box::pin(cancelling_a_parked_driven_run_releases_it(harness))
+        }
+        "a_driven_run_failed_by_a_step_releases_it" => {
+            Box::pin(a_driven_run_failed_by_a_step_releases_it(harness))
+        }
+        "a_refused_open_at_collect_keeps_the_run_parked" => {
+            Box::pin(a_refused_open_at_collect_keeps_the_run_parked(harness))
+        }
+        "a_local_run_never_opens_or_releases" => {
+            Box::pin(a_local_run_never_opens_or_releases(harness))
+        }
+        "the_run_host_sweep_releases_ended_and_unknown_runs" => {
+            Box::pin(the_run_host_sweep_releases_ended_and_unknown_runs(harness))
+        }
+        "a_refused_release_leaves_the_rest_unchanged" => {
+            Box::pin(a_refused_release_leaves_the_rest_unchanged(harness))
+        }
+        "the_run_host_sweep_ignores_another_servers_runs" => {
+            Box::pin(the_run_host_sweep_ignores_another_servers_runs(harness))
+        }
         _ => return None,
     })
 }
@@ -21787,6 +21898,7 @@ async fn a_driven_run_prepares_each_repo_before_its_first_step<H: CaseHarness>(h
             (
                 target,
                 crate::target::ops::PrepareRepo {
+                    run,
                     repo,
                     base_branch: "main".to_owned(),
                     remote_url: remote.map(str::to_owned),
@@ -22642,6 +22754,12 @@ async fn a_running_run_over_a_settled_prepare_row_ends_on_recovery<H: CaseHarnes
             prepared_repos(&other).is_empty(),
             "cancelled {cancelled}: nothing more was seeded"
         );
+        // MOD-44 R1 (lane M1 T6): the run that ends here releases its place, as a refusal does.
+        assert_eq!(
+            other.targets().released(),
+            [run],
+            "cancelled {cancelled}: the place is released"
+        );
     }
 }
 
@@ -22773,6 +22891,318 @@ async fn a_prepared_repo_without_its_checkout_path_is_registered_again<H: CaseHa
             "repo {repo} is the target box's checkout"
         );
     }
+}
+
+/// MOD-44 P11: the runs the targets were asked to hold, now (`TargetOps::held`).
+async fn held_runs<O: Orchestrate>(orch: &O) -> Vec<RunId> {
+    crate::target::ops::TargetOps::held(orch.targets())
+        .await
+        .expect("an unscripted `held` answers")
+}
+
+/// MOD-44 P11: a driven run opens its target once per walk, before its first prepare, and its
+/// place is kept while it is parked at collect.
+async fn a_driven_run_opens_its_target_before_its_first_prepare<H: CaseHarness>(harness: &H) {
+    let orch = harness.fresh();
+    let (run, _, _) = parked_driven(&orch).await;
+    let (_, target) = orch.driven().await;
+    assert_eq!(
+        orch.targets().lifecycle(),
+        [HostCall::Open {
+            target,
+            run,
+            after_calls: 0,
+        }],
+        "one open before the first prepare, no release while parked"
+    );
+    assert_eq!(prepared_repos(&orch).len(), 2);
+    assert_eq!(held_runs(&orch).await, [run]);
+}
+
+/// MOD-44 P11: collect opens again before its first collect call, and the run ending `done`
+/// releases its place exactly once.
+async fn collecting_every_repo_releases_the_driven_run_once<H: CaseHarness>(harness: &H) {
+    let orch = harness.fresh();
+    let (run, _, _) = parked_driven(&orch).await;
+    let (_, target) = orch.driven().await;
+    let report = request_and_collect(&orch, run, &[]).await;
+    assert_eq!(report.rest.run, RunStatus::Done);
+    assert_eq!(
+        orch.targets().lifecycle(),
+        [
+            HostCall::Open {
+                target,
+                run,
+                after_calls: 0,
+            },
+            HostCall::Open {
+                target,
+                run,
+                after_calls: 2,
+            },
+            HostCall::Release { run },
+        ]
+    );
+    assert!(held_runs(&orch).await.is_empty());
+}
+
+/// MOD-44 P11: a refused open fails the run at prepare with `prepare_refused(target, why)`; no
+/// repo is seeded, and the run's place is released.
+async fn a_refused_open_fails_the_driven_run_at_prepare<H: CaseHarness>(harness: &H) {
+    let orch = harness.fresh();
+    let (run, _, _) = driven_feat_3(&orch).await;
+    let (_, target) = orch.driven().await;
+    orch.targets().refuse_open(UNREACHABLE);
+    let rest = claimed_rest(&orch, run).await;
+    assert_eq!(rest.run, RunStatus::Failed);
+    let row = run_of(&orch, run).await;
+    let failure = crate::engine::target::prepare_refused("driven docker", UNREACHABLE);
+    assert_eq!(
+        (row.status, row.failure.as_deref()),
+        (RunStatus::Failed, Some(failure.as_str()))
+    );
+    let steps = steps_of(&orch, run).await;
+    assert_eq!(
+        stage_row(&steps, PREPARE_KEY).gate_note.as_deref(),
+        Some(failure.as_str())
+    );
+    assert!(prepared_repos(&orch).is_empty(), "no prepare call was made");
+    assert!(collects_of(&orch, run).await.is_empty());
+    assert_eq!(
+        orch.targets().lifecycle(),
+        [
+            HostCall::Open {
+                target,
+                run,
+                after_calls: 0,
+            },
+            HostCall::Release { run },
+        ]
+    );
+}
+
+/// MOD-44 P11: a refused prepare fails the run and releases its place once.
+async fn a_refused_prepare_releases_the_driven_run<H: CaseHarness>(harness: &H) {
+    let orch = harness.fresh();
+    let (run, _, local) = driven_feat_3(&orch).await;
+    orch.targets()
+        .refuse_prepare(local, "no space left on the target");
+    assert_eq!(claimed_rest(&orch, run).await.run, RunStatus::Failed);
+    assert_eq!(orch.targets().released(), [run]);
+    assert!(held_runs(&orch).await.is_empty());
+}
+
+/// MOD-44 P11: cancelling a parked driven run releases its place once.
+async fn cancelling_a_parked_driven_run_releases_it<H: CaseHarness>(harness: &H) {
+    let orch = harness.fresh();
+    let (run, _, _) = parked_driven(&orch).await;
+    let outcome = orch
+        .dispatch(Command::CancelRun { run })
+        .await
+        .expect("a parked run is cancellable");
+    assert!(
+        matches!(outcome, CommandOutcome::Cancelled { .. }),
+        "{outcome:?}"
+    );
+    assert_eq!(run_of(&orch, run).await.status, RunStatus::Cancelled);
+    assert_eq!(orch.targets().released(), [run]);
+    assert!(held_runs(&orch).await.is_empty());
+}
+
+/// MOD-44 P11: a driven run a step's failure ends releases its place once (D2: an uncollected
+/// clone goes with it).
+async fn a_driven_run_failed_by_a_step_releases_it<H: CaseHarness>(harness: &H) {
+    let orch = harness.fresh();
+    feat_3_gated(&orch, Gate::Never, |_| {}).await;
+    driven_repos(&orch).await;
+    set_input_kinds(&orch, ids::HTUI_FEAT_3, 0, &["spec"]).await;
+    let run = orch
+        .enqueue_driven(ids::HTUI_FEAT_3)
+        .await
+        .expect("the driven target is runnable in tests");
+    let rest = claimed_rest(&orch, run).await;
+    assert_eq!(
+        (rest.run, rest.failure),
+        (
+            RunStatus::Failed,
+            Some(RunFailure::MissingInput("spec".to_owned()))
+        )
+    );
+    assert_eq!(prepared_repos(&orch).len(), 2, "prepare ran first");
+    assert_eq!(orch.targets().released(), [run]);
+    assert!(held_runs(&orch).await.is_empty());
+}
+
+/// MOD-44 P11: collect opens before its first collect call; a refused open settles every
+/// requested repo `refused` with its sentence and collects nothing, the run stays parked and its
+/// place held, and a retry with the open answering collects.
+async fn a_refused_open_at_collect_keeps_the_run_parked<H: CaseHarness>(harness: &H) {
+    let orch = harness.fresh();
+    let (run, push, local) = parked_driven(&orch).await;
+    let (_, target) = orch.driven().await;
+    orch.targets().refuse_open(UNREACHABLE);
+    let report = request_and_collect(&orch, run, &[]).await;
+    assert_eq!(report.rest.run, RunStatus::AwaitingApproval);
+    assert_eq!(run_of(&orch, run).await.status, RunStatus::AwaitingApproval);
+    for repo in [push, local] {
+        let row = collect_of(&orch, run, repo).await;
+        assert_eq!(
+            (row.state, row.refusal.as_deref()),
+            (CollectState::Refused, Some(UNREACHABLE))
+        );
+    }
+    assert!(
+        collect_requests(&orch).is_empty(),
+        "no collect call was made"
+    );
+    assert_eq!(
+        orch.targets().lifecycle(),
+        [
+            HostCall::Open {
+                target,
+                run,
+                after_calls: 0,
+            },
+            HostCall::Open {
+                target,
+                run,
+                after_calls: 2,
+            },
+        ],
+        "nothing is released while the run is parked"
+    );
+    assert_eq!(held_runs(&orch).await, [run]);
+
+    let report = request_and_collect(&orch, run, &[]).await;
+    assert_eq!(report.rest.run, RunStatus::Done);
+    assert_eq!(collect_requests(&orch).len(), 2);
+    assert_eq!(orch.targets().released(), [run]);
+}
+
+/// MOD-44 P11: a local run never opens or releases a target.
+async fn a_local_run_never_opens_or_releases<H: CaseHarness>(harness: &H) {
+    let orch = harness.fresh();
+    feat_3_gated(&orch, Gate::Never, |_| {}).await;
+    driven_repos(&orch).await;
+    let (run, rest) = start(&orch, ids::HTUI_FEAT_3).await;
+    assert_eq!(rest.run, RunStatus::Done);
+    assert!(!run_of(&orch, run).await.is_driven());
+    assert!(orch.targets().lifecycle().is_empty());
+}
+
+/// MOD-44 P11: the sweep releases every held place whose run ended (`RUN_1` is `done`) or is
+/// unknown, answers those runs, and keeps a parked driven run's; a `held` error releases nothing
+/// and answers empty.
+async fn the_run_host_sweep_releases_ended_and_unknown_runs<H: CaseHarness>(harness: &H) {
+    let orch = harness.fresh();
+    let (parked, _, _) = parked_driven(&orch).await;
+    let unknown = RunId::new();
+    assert_eq!(run_of(&orch, ids::RUN_1).await.status, RunStatus::Done);
+    orch.targets().hold(ids::RUN_1);
+    orch.targets().hold(unknown);
+    assert_eq!(held_runs(&orch).await, [parked, ids::RUN_1, unknown]);
+
+    orch.targets().refuse_held(UNREACHABLE);
+    assert_eq!(
+        orch.sweep_run_hosts()
+            .await
+            .expect("a `held` error is logged"),
+        Vec::<RunId>::new()
+    );
+    assert!(orch.targets().released().is_empty(), "nothing released");
+
+    assert_eq!(
+        orch.sweep_run_hosts().await.expect("the sweep answers"),
+        [ids::RUN_1, unknown]
+    );
+    assert_eq!(orch.targets().released(), [ids::RUN_1, unknown]);
+    assert_eq!(
+        held_runs(&orch).await,
+        [parked],
+        "a live run keeps its place"
+    );
+    assert_eq!(
+        run_of(&orch, parked).await.status,
+        RunStatus::AwaitingApproval
+    );
+}
+
+/// MOD-44 P11: a refused release is logged and the run's rest is unchanged; its place stays
+/// held, so the sweep releases it.
+async fn a_refused_release_leaves_the_rest_unchanged<H: CaseHarness>(harness: &H) {
+    let orch = harness.fresh();
+    let (run, _, _) = parked_driven(&orch).await;
+    orch.targets().refuse_release(UNREACHABLE);
+    let report = request_and_collect(&orch, run, &[]).await;
+    assert_eq!(report.rest.run, RunStatus::Done);
+    assert_eq!(run_of(&orch, run).await.status, RunStatus::Done);
+    assert_eq!(orch.targets().released(), [run]);
+    assert_eq!(held_runs(&orch).await, [run], "the refused release kept it");
+
+    assert_eq!(
+        orch.sweep_run_hosts().await.expect("the sweep answers"),
+        [run]
+    );
+    assert!(held_runs(&orch).await.is_empty());
+}
+
+/// MOD-44 R1 C-H1: two independent stores sharing one box id and run host ignore each other's
+/// held runs during `sweep_run_hosts`, while each still releases its own ended and missing runs.
+async fn the_run_host_sweep_ignores_another_servers_runs<H: CaseHarness>(harness: &H) {
+    let a = harness.fresh();
+    let b = a.other_server();
+    assert_ne!(a.store().server_id(), b.store().server_id());
+
+    let (parked_a, _, _) = parked_driven(&a).await;
+    let (parked_b, _, _) = parked_driven(&b).await;
+
+    let unknown_a = RunId::new();
+    let unknown_b = RunId::new();
+    assert_eq!(run_of(&a, ids::RUN_1).await.status, RunStatus::Done);
+    assert_eq!(run_of(&b, ids::RUN_3).await.status, RunStatus::Done);
+    a.targets().hold(ids::RUN_1);
+    a.targets().hold(unknown_a);
+    b.targets().hold(ids::RUN_3);
+    b.targets().hold(unknown_b);
+
+    assert_eq!(held_runs(&a).await, [parked_a, ids::RUN_1, unknown_a]);
+    assert_eq!(held_runs(&b).await, [parked_b, ids::RUN_3, unknown_b]);
+
+    assert_eq!(
+        a.sweep_run_hosts().await.expect("server A's sweep answers"),
+        [ids::RUN_1, unknown_a]
+    );
+    assert_eq!(a.targets().released(), [ids::RUN_1, unknown_a]);
+    assert!(
+        b.targets().released().is_empty(),
+        "server B touched nothing"
+    );
+    assert_eq!(
+        held_runs(&a).await,
+        [parked_a],
+        "server A keeps its live run"
+    );
+    assert_eq!(
+        held_runs(&b).await,
+        [parked_b, ids::RUN_3, unknown_b],
+        "server A's sweep leaves every server B run untouched"
+    );
+
+    assert_eq!(
+        b.sweep_run_hosts().await.expect("server B's sweep answers"),
+        [ids::RUN_3, unknown_b]
+    );
+    assert_eq!(b.targets().released(), [ids::RUN_3, unknown_b]);
+    assert_eq!(
+        held_runs(&b).await,
+        [parked_b],
+        "server B keeps its live run"
+    );
+    assert_eq!(
+        held_runs(&a).await,
+        [parked_a],
+        "server B's sweep leaves server A's live run untouched"
+    );
 }
 
 /// MOD-132 M2 P9: a cancel of a parked driven run cancels its `collect` row; its `run_collect`
@@ -22916,6 +23346,750 @@ async fn capture_runs_after_collect_not_at_the_park<H: CaseHarness>(harness: &H)
     );
 }
 
+// -- MOD-44 M2 T8: a driven run works in its place (plan P28, P29, P31) --------------------------
+
+/// The relay helper's path a placed session's htui server is started as (P24).
+const RELAY_BINARY: &str = "/htui/bin/htui";
+
+/// The relay's address on the target (P24).
+const RELAY_ADDRESS: &str = "/htui/relay/htui-mcp.sock";
+
+/// Where the place's isolator puts its trees: under the target's run root, as `ChannelIsolator`
+/// does (P26).
+const PLACE_TREES: &str = "/htui/htui-runs/placed";
+
+/// Where the snapshots double says it copied a tree to, on this box.
+const SNAPSHOT_ROOT: &str = "/fake/snapshots";
+
+/// The snapshots double's refusal.
+const SNAPSHOT_REFUSED: &str = "git archive exited 128";
+
+/// The decorator a placed session is given; nothing in these cases spawns through it.
+#[derive(Debug)]
+struct PlaceDecorator;
+
+impl htui_agent::placement::LaunchDecorator for PlaceDecorator {
+    fn describe(&self) -> String {
+        "container htui-run-placed".to_owned()
+    }
+
+    fn wrap(
+        &self,
+        _launch: &htui_agent::launch::ResolvedLaunch,
+        _cwd: &std::path::Path,
+        _stdin: bool,
+    ) -> htui_agent::error::Result<htui_agent::placement::Wrapped> {
+        Err(htui_agent::error::DriverError::Spawn(
+            "the conformance place spawns nothing".to_owned(),
+        ))
+    }
+}
+
+/// The snapshots double: every request logged, a refusal for a directory ending in one of
+/// [`PlaceSnapshots::refuse`]'s suffixes, else a path under [`SNAPSHOT_ROOT`].
+#[derive(Debug, Default)]
+struct PlaceSnapshots {
+    asked: std::sync::Mutex<Vec<String>>,
+    refused: std::sync::Mutex<Vec<String>>,
+}
+
+impl PlaceSnapshots {
+    /// Every directory ending in `suffix` is refused from now on.
+    fn refuse(&self, suffix: &str) {
+        self.refused
+            .lock()
+            .expect("no panic holds the snapshots' lock")
+            .push(suffix.to_owned());
+    }
+
+    /// The directories asked for, in order.
+    fn asked(&self) -> Vec<String> {
+        self.asked
+            .lock()
+            .expect("no panic holds the snapshots' lock")
+            .clone()
+    }
+
+    /// Where the double copies `dir` to.
+    fn copy_of(dir: &str) -> std::path::PathBuf {
+        std::path::Path::new(SNAPSHOT_ROOT).join(dir.trim_start_matches('/'))
+    }
+}
+
+impl crate::target::ops::TreeSnapshots for PlaceSnapshots {
+    fn snapshot<'a>(
+        &'a self,
+        dir: &'a str,
+    ) -> crate::target::ops::OpsFuture<'a, Result<crate::target::ops::TreeSnapshot, String>> {
+        self.asked
+            .lock()
+            .expect("no panic holds the snapshots' lock")
+            .push(dir.to_owned());
+        let refused = self
+            .refused
+            .lock()
+            .expect("no panic holds the snapshots' lock")
+            .iter()
+            .any(|suffix| dir.ends_with(suffix.as_str()));
+        Box::pin(std::future::ready(if refused {
+            Err(SNAPSHOT_REFUSED.to_owned())
+        } else {
+            Ok(crate::target::ops::TreeSnapshot::unguarded(Self::copy_of(
+                dir,
+            )))
+        }))
+    }
+}
+
+/// A driven run's place for these cases (P35): a **second** isolator and verifier, the snapshots
+/// double, and a session over [`PlaceDecorator`] with a relay and a mounted directory.
+struct PlaceParts {
+    isolator: Arc<FakeIsolator>,
+    verifier: Arc<FakeVerifier>,
+    snapshots: Arc<PlaceSnapshots>,
+    decorator: Arc<dyn htui_agent::placement::LaunchDecorator>,
+    mcp_dir: htui_agent::placement::MountedDir,
+}
+
+impl PlaceParts {
+    fn new() -> Self {
+        let isolator = FakeIsolator::new();
+        isolator.root_trees_at(PLACE_TREES);
+        Self {
+            isolator: Arc::new(isolator),
+            verifier: Arc::new(FakeVerifier::new()),
+            snapshots: Arc::new(PlaceSnapshots::default()),
+            decorator: Arc::new(PlaceDecorator),
+            mcp_dir: htui_agent::placement::MountedDir {
+                here: "/fake/run-dirs/placed".into(),
+                there: "/htui/run".into(),
+            },
+        }
+    }
+
+    /// The place `FakeTargets::with_place` answers with.
+    fn place(&self) -> crate::target::ops::RunPlace {
+        crate::target::ops::RunPlace {
+            isolator: Arc::clone(&self.isolator) as Arc<dyn crate::isolate::Isolator>,
+            verifier: Arc::clone(&self.verifier) as Arc<dyn crate::verify::Verifier>,
+            snapshots: Arc::clone(&self.snapshots) as Arc<dyn crate::target::ops::TreeSnapshots>,
+            session: Some(htui_agent::placement::TargetSession {
+                decorator: Arc::clone(&self.decorator),
+                mcp_dir: Some(self.mcp_dir.clone()),
+                relay: Some(htui_agent::placement::RelayView {
+                    binary: RELAY_BINARY.to_owned(),
+                    address: RELAY_ADDRESS.to_owned(),
+                }),
+            }),
+        }
+    }
+}
+
+/// `prd`'s first session, the one every placed case reads.
+fn prd_session() -> SessionKey<'static> {
+    session("prd", 0)
+}
+
+/// The launch the probe recorded for `agent` on the driven run's child box (D58's row rules over
+/// the target box).
+async fn record_launch_on_child<O: Orchestrate>(
+    orch: &O,
+    agent: AgentId,
+) -> htui_agent::launch::ResolvedLaunch {
+    let (child, _) = orch.driven().await;
+    let launch = htui_agent::launch::ResolvedLaunch {
+        command: "/usr/local/bin/agent-acp".to_owned(),
+        args: vec!["--acp".to_owned()],
+        env: std::collections::BTreeMap::new(),
+        env_remove: Vec::new(),
+    };
+    let probe = htui_agent::probe::ProbeSnapshot {
+        transport: htui_core::model::Transport::Acp,
+        resolved: Some(launch.clone()),
+        tools: std::collections::BTreeMap::new(),
+        handshake: None,
+        credential: None,
+        status: htui_agent::probe::ProbeStatus::Ready,
+        stderr_tail: None,
+        source: htui_agent::probe::ProbeSource::default(),
+        manual: std::collections::BTreeMap::new(),
+    };
+    orch.store()
+        .upsert_agent_box(&AgentBox {
+            agent_id: agent,
+            box_id: child,
+            enabled: true,
+            version: None,
+            path: None,
+            probed_at: Some(orch.clock().now()),
+            quota: None,
+            quota_at: None,
+            updated_at: orch.clock().now(),
+            probe: Some(probe.to_value()),
+        })
+        .await
+        .expect("the child box takes an `agent_box` row");
+    launch
+}
+
+/// The run's agent steps, stage rows left out.
+async fn agent_steps<O: Orchestrate>(orch: &O, run: RunId) -> Vec<RunStep> {
+    steps_of(orch, run)
+        .await
+        .into_iter()
+        .filter(|step| step.role != StepRole::Stage)
+        .collect()
+}
+
+/// The `open`s of the lifecycle so far.
+fn opens<O: Orchestrate>(orch: &O) -> usize {
+    orch.targets()
+        .lifecycle()
+        .iter()
+        .filter(|call| matches!(call, HostCall::Open { .. }))
+        .count()
+}
+
+/// [`case`] for MOD-44 M2 T8's placed cases (plan P28, P29, P31).
+fn placed_case<'a, H: CaseHarness>(
+    name: &str,
+    harness: &'a H,
+) -> Option<Pin<Box<dyn Future<Output = ()> + 'a>>> {
+    Some(match name {
+        "a_driven_runs_tree_calls_reach_its_place_only" => {
+            Box::pin(a_driven_runs_tree_calls_reach_its_place_only(harness))
+        }
+        "a_local_run_beside_a_placed_one_keeps_this_boxs_isolator" => Box::pin(
+            a_local_run_beside_a_placed_one_keeps_this_boxs_isolator(harness),
+        ),
+        "a_driven_runs_verify_runs_on_its_place" => {
+            Box::pin(a_driven_runs_verify_runs_on_its_place(harness))
+        }
+        "a_placed_session_starts_from_the_childs_recorded_launch_relayed" => {
+            Box::pin(a_placed_session_starts_from_the_childs_recorded_launch_relayed(harness))
+        }
+        "a_placed_session_without_a_recorded_launch_has_none" => {
+            Box::pin(a_placed_session_without_a_recorded_launch_has_none(harness))
+        }
+        "a_placed_run_opens_before_each_session_and_a_refused_open_fails_the_step" => Box::pin(
+            a_placed_run_opens_before_each_session_and_a_refused_open_fails_the_step(harness),
+        ),
+        "a_refused_place_fails_the_step_as_a_refused_isolation" => Box::pin(
+            a_refused_place_fails_the_step_as_a_refused_isolation(harness),
+        ),
+        "a_placed_sessions_tools_are_opened_with_its_shell" => {
+            Box::pin(a_placed_sessions_tools_are_opened_with_its_shell(harness))
+        }
+        "a_placed_runs_excerpts_read_snapshots" => {
+            Box::pin(a_placed_runs_excerpts_read_snapshots(harness))
+        }
+        "a_placed_runs_env_files_and_capture_pins_go_through_its_place" => {
+            Box::pin(a_placed_runs_env_files_and_capture_pins_go_through_its_place(harness))
+        }
+        "a_copy_phase_on_a_placed_run_notes_it_once" => {
+            Box::pin(a_copy_phase_on_a_placed_run_notes_it_once(harness))
+        }
+        "a_driven_run_with_no_repos_works_on_its_place" => {
+            Box::pin(a_driven_run_with_no_repos_works_on_its_place(harness))
+        }
+        _ => return None,
+    })
+}
+
+/// MOD-44 P28: every tree call of a driven run reaches its place's isolator and none reaches the
+/// engine's; every tree row is under the place's root.
+async fn a_driven_runs_tree_calls_reach_its_place_only<H: CaseHarness>(harness: &H) {
+    let parts = PlaceParts::new();
+    let orch = harness.fresh().placed(parts.place());
+    let (run, _, _) = parked_driven(&orch).await;
+    let calls = parts.isolator.call_log();
+    for step in agent_steps(&orch, run).await {
+        assert!(
+            calls.contains(&IsolatorCall::Prepare(step.id))
+                && calls.contains(&IsolatorCall::Capture(step.id)),
+            "step {} was prepared and captured in the place: {calls:?}",
+            step.id
+        );
+        for tree in orch
+            .store()
+            .step_trees(step.id)
+            .await
+            .expect("MemStore never fails a read")
+        {
+            assert!(tree.path.starts_with(PLACE_TREES), "{tree:?}");
+        }
+    }
+    assert!(
+        !parts.isolator.diff_requests().is_empty() || !calls.is_empty(),
+        "the place answered the run's tree calls"
+    );
+    assert_eq!(
+        orch.isolator().call_log(),
+        [],
+        "none reached this box's isolator"
+    );
+    assert!(orch.isolator().env_file_requests().is_empty());
+    assert!(orch.isolator().diff_requests().is_empty());
+    assert!(orch.isolator().changed_path_requests().is_empty());
+}
+
+/// MOD-44 P28: a local run beside a placed driven one is the reverse: its tree calls reach this
+/// box's isolator, and none reaches the place's. The local run walks first and is cancelled, since
+/// the two would overlap by paths while both are live.
+async fn a_local_run_beside_a_placed_one_keeps_this_boxs_isolator<H: CaseHarness>(harness: &H) {
+    let parts = PlaceParts::new();
+    let orch = harness.fresh().placed(parts.place());
+    let (local, _) = start(&orch, ids::HTUI_ANA_2).await;
+    assert!(!run_of(&orch, local).await.is_driven());
+    // Ended, so the driven run's paths are free.
+    orch.dispatch(Command::CancelRun { run: local })
+        .await
+        .expect("the parked local run is cancellable");
+    let local_steps = agent_steps(&orch, local).await;
+    assert!(!local_steps.is_empty(), "the local run walked a step");
+    let here = orch.isolator().call_log();
+    for step in &local_steps {
+        assert!(
+            here.contains(&IsolatorCall::Prepare(step.id)),
+            "the local step {} was prepared on this box: {here:?}",
+            step.id
+        );
+    }
+    assert_eq!(
+        parts.isolator.call_log(),
+        [],
+        "the local run made no call on the place"
+    );
+    let (driven, _, _) = parked_driven(&orch).await;
+    assert_eq!(
+        orch.isolator().call_log(),
+        here,
+        "the driven run made no call here"
+    );
+    let placed = parts.isolator.call_log();
+    for step in agent_steps(&orch, driven).await {
+        assert!(
+            placed.contains(&IsolatorCall::Prepare(step.id)),
+            "{placed:?}"
+        );
+    }
+}
+
+/// MOD-44 P28: a driven run's verify command runs on its place's verifier.
+async fn a_driven_runs_verify_runs_on_its_place<H: CaseHarness>(harness: &H) {
+    let parts = PlaceParts::new();
+    let orch = harness.fresh().placed(parts.place());
+    feat_3_gated(&orch, Gate::Never, |phase| {
+        if phase.name == "prd" {
+            phase.verify_command = Some("cargo test".to_owned());
+        }
+    })
+    .await;
+    driven_repos(&orch).await;
+    let run = orch
+        .enqueue_driven(ids::HTUI_FEAT_3)
+        .await
+        .expect("the driven target is runnable in tests");
+    assert_eq!(
+        claimed_rest(&orch, run).await.run,
+        RunStatus::AwaitingApproval
+    );
+    let steps = agent_steps(&orch, run).await;
+    let asked: Vec<StepId> = parts
+        .verifier
+        .remaining()
+        .into_iter()
+        .map(|(step, _)| step)
+        .collect();
+    assert!(
+        asked.contains(&at(&steps, 0, 1).id),
+        "prd's verify ran on the place: {asked:?}"
+    );
+    assert_eq!(
+        usize::try_from(parts.verifier.runs()).ok(),
+        Some(steps.len()),
+        "every step's verify went there"
+    );
+    assert_eq!(orch.verifier().runs(), 0, "and none on this box");
+}
+
+/// MOD-44 P19, P24, P28: the driven session's spec carries a place with the launch recorded on
+/// the child box, its cwd is the place's `Prepared`, and htui's own server is relayed.
+async fn a_placed_session_starts_from_the_childs_recorded_launch_relayed<H: CaseHarness>(
+    harness: &H,
+) {
+    let parts = PlaceParts::new();
+    let host = Arc::new(crate::fake::FakeToolHost::default());
+    let orch = harness
+        .fresh()
+        .placed(parts.place())
+        .hosted_by(Arc::clone(&host));
+    let (run, _, _) = driven_feat_3(&orch).await;
+    let launch = record_launch_on_child(&orch, ids::AGENT_CLAUDE).await;
+    assert_eq!(
+        claimed_rest(&orch, run).await.run,
+        RunStatus::AwaitingApproval
+    );
+    let spec = spec_of(&orch, &prd_session());
+    assert_eq!(spec.agent_id, ids::AGENT_CLAUDE, "prd's agent");
+    let place = spec.place.as_ref().expect("a placed session");
+    assert!(Arc::ptr_eq(&place.decorator, &parts.decorator));
+    assert_eq!(place.launch.as_ref(), Some(&launch));
+    assert_eq!(place.mcp_dir.as_ref(), Some(&parts.mcp_dir));
+    assert_eq!(
+        spec.cwd,
+        std::path::PathBuf::from(PLACE_TREES),
+        "the place's cwd"
+    );
+    let htui = spec.mcp.first().expect("htui's own server");
+    assert_eq!(htui.command, RELAY_BINARY, "relayed: {htui:?}");
+    assert_eq!(
+        htui.env.get(crate::fake::FAKE_ADDR_ENV).map(String::as_str),
+        Some(RELAY_ADDRESS)
+    );
+    let relayed = host.relayed_calls();
+    assert!(!relayed.is_empty());
+    assert!(
+        relayed.iter().all(|call| call.server == "htui"
+            && call.binary == RELAY_BINARY
+            && call.address == RELAY_ADDRESS),
+        "{relayed:?}"
+    );
+}
+
+/// MOD-44 P19: with no launch recorded on the child box, the spec's place has none, and the
+/// adapter answers `not_probed_on_target` (`placed_launch`).
+async fn a_placed_session_without_a_recorded_launch_has_none<H: CaseHarness>(harness: &H) {
+    let parts = PlaceParts::new();
+    let orch = harness.fresh().placed(parts.place());
+    parked_driven(&orch).await;
+    let spec = spec_of(&orch, &prd_session());
+    let place = spec.place.expect("a placed session");
+    assert_eq!(place.launch, None);
+}
+
+/// MOD-44 P31: the place is opened before each session, and an `open` refused before one fails
+/// that step as a spawn failure with no driver call.
+async fn a_placed_run_opens_before_each_session_and_a_refused_open_fails_the_step<
+    H: CaseHarness,
+>(
+    harness: &H,
+) {
+    let parts = PlaceParts::new();
+    let orch = harness.fresh().placed(parts.place());
+    let (run, _, _) = parked_driven(&orch).await;
+    let sessions = agent_steps(&orch, run).await.len();
+    assert!(sessions >= 2, "FEAT-3 walks two phases");
+    assert_eq!(
+        opens(&orch),
+        2 + sessions,
+        "one at prepare, one as the place is read, one before each session"
+    );
+
+    let parts = PlaceParts::new();
+    let orch = harness.fresh().placed(parts.place());
+    let (run, _, _) = driven_feat_3(&orch).await;
+    // prd's session is held once started, past its own open: the next open is the one after.
+    let hold = orch.hold_sessions(&[("prd", 1)]);
+    let walk = orch.claim(run);
+    let refuse = async {
+        hold.live(1).await;
+        orch.targets().refuse_open(UNREACHABLE);
+        hold.release();
+    };
+    let (claimed, ()) = futures::join!(walk, refuse);
+    drop(claimed);
+    assert!(orch.spec_for(&prd_session()).is_some(), "prd started");
+    let steps = agent_steps(&orch, run).await;
+    let failed: Vec<&RunStep> = steps
+        .iter()
+        .filter(|step| step.status == StepStatus::Failed)
+        .collect();
+    let [failed] = failed.as_slice() else {
+        panic!("one failed step: {steps:?}");
+    };
+    assert_ne!(
+        failed.position,
+        at(&steps, 0, 1).position,
+        "the step after prd"
+    );
+    assert!(
+        orch.spec_for(&SessionKey {
+            phase: "review",
+            attempt: 1,
+            fanout_index: 0,
+            call: 0,
+        })
+        .is_none(),
+        "no driver call for the refused step"
+    );
+    let row = run_of(&orch, run).await;
+    assert_eq!(row.status, RunStatus::Failed);
+    assert!(
+        row.failure
+            .as_deref()
+            .is_some_and(|text| text.contains(UNREACHABLE)),
+        "{row:?}"
+    );
+}
+
+/// MOD-44 P28: a `place` the targets refuse fails the step it was read for as a refused
+/// isolation (a refused prepare's hard failure), before any tree or driver call, and the run
+/// with it.
+async fn a_refused_place_fails_the_step_as_a_refused_isolation<H: CaseHarness>(harness: &H) {
+    let parts = PlaceParts::new();
+    let orch = harness.fresh().placed(parts.place());
+    let (run, _, _) = driven_feat_3(&orch).await;
+    orch.targets().refuse_place(UNREACHABLE);
+    // A prepare's refusal: `walk_step`'s hard failure settles the step and the run, then raises.
+    let claimed = orch.claim(run).await;
+    assert!(
+        matches!(
+            &claimed,
+            Err(EngineError::Isolate(crate::isolate::IsolateError::Refused(reason)))
+                if reason == UNREACHABLE
+        ),
+        "{claimed:?}"
+    );
+    let steps = agent_steps(&orch, run).await;
+    assert_eq!(at(&steps, 0, 1).status, StepStatus::Failed, "{steps:?}");
+    assert!(orch.spec_for(&prd_session()).is_none(), "no driver call");
+    assert_eq!(
+        parts.isolator.call_log(),
+        [IsolatorCall::Cleanup(run)],
+        "nothing was prepared in the place; the run's end cleans it up there"
+    );
+    assert_eq!(
+        orch.isolator().call_log(),
+        [],
+        "and nothing reached this box"
+    );
+    let refusal = crate::isolate::IsolateError::Refused(UNREACHABLE.to_owned()).to_string();
+    let row = run_of(&orch, run).await;
+    assert_eq!(row.status, RunStatus::Failed);
+    assert!(
+        row.failure
+            .as_deref()
+            .is_some_and(|text| text.contains(&refusal)),
+        "{row:?}"
+    );
+}
+
+/// MOD-44 P29a: a placed session's tools are opened with a shell, `command_run` is exposed per
+/// the phase as on this box, and the prompt's section agrees.
+async fn a_placed_sessions_tools_are_opened_with_its_shell<H: CaseHarness>(harness: &H) {
+    let parts = PlaceParts::new();
+    let host = Arc::new(crate::fake::FakeToolHost::default());
+    let orch = harness
+        .fresh()
+        .placed(parts.place())
+        .hosted_by(Arc::clone(&host));
+    // Declared before the target's child box is made, so it carries the tag too.
+    declare_tags(&orch, &["heavy_build"]).await;
+    require_tags(&orch, ids::HTUI_FEAT_3, &["heavy_build"]).await;
+    let (run, _, _) = driven_feat_3(&orch).await;
+    assert_eq!(
+        claimed_rest(&orch, run).await.run,
+        RunStatus::AwaitingApproval
+    );
+    let shells = host.placed_shells();
+    assert!(
+        !shells.is_empty() && shells.iter().all(|shell| *shell),
+        "{shells:?}"
+    );
+    let spec = spec_of(&orch, &prd_session());
+    assert!(spec.tools.command_run, "exposed per the phase");
+    let steps = agent_steps(&orch, run).await;
+    let sections = prompt_sections(&orch, at(&steps, 0, 1).id).await;
+    assert!(
+        sections.iter().any(|section| section == "command_queue"),
+        "the prompt agrees: {sections:?}"
+    );
+}
+
+/// MOD-44 P29b: a placed run's excerpt roots are its snapshots of the step's trees; a refused
+/// snapshot is that repo's `no_path` root, with the note.
+async fn a_placed_runs_excerpts_read_snapshots<H: CaseHarness>(harness: &H) {
+    let parts = PlaceParts::new();
+    let orch = harness.fresh().placed(parts.place());
+    let (run, _, local) = driven_feat_3(&orch).await;
+    parts.snapshots.refuse(&local.to_string());
+    assert_eq!(
+        claimed_rest(&orch, run).await.run,
+        RunStatus::AwaitingApproval
+    );
+    let steps = agent_steps(&orch, run).await;
+    let prd = at(&steps, 0, 1);
+    let trees = orch
+        .store()
+        .step_trees(prd.id)
+        .await
+        .expect("MemStore never fails a read");
+    let asked = parts.snapshots.asked();
+    for tree in &trees {
+        assert!(asked.contains(&tree.path), "{} in {asked:?}", tree.path);
+    }
+    let record = prd.trim_record.clone().expect("prd's prompt was recorded");
+    let roots = record["excerpts"]["roots"]
+        .as_array()
+        .expect("the audit's roots")
+        .iter()
+        .map(|root| {
+            (
+                root["repo"].as_str().unwrap_or_default().to_owned(),
+                root["source"].as_str().unwrap_or_default().to_owned(),
+            )
+        })
+        .collect::<Vec<_>>();
+    assert!(
+        roots.contains(&("htui".to_owned(), "run_step_tree".to_owned()))
+            && roots.contains(&("docs".to_owned(), "no_path".to_owned())),
+        "{roots:?}"
+    );
+    let notes: Vec<String> = record["notes"]
+        .as_array()
+        .expect("the record's notes")
+        .iter()
+        .filter_map(|note| note.as_str().map(str::to_owned))
+        .collect();
+    let refused = trees
+        .iter()
+        .find(|tree| tree.repo_id == local)
+        .expect("docs has a tree");
+    let note = crate::engine::target::excerpt_not_copied("docs", "driven docker", SNAPSHOT_REFUSED);
+    assert!(notes.contains(&note), "{note:?} in {notes:?}");
+    assert!(refused.path.starts_with(PLACE_TREES));
+}
+
+/// MOD-44 P29c: the env-file check and the capture's pin paths go through the place's isolator.
+async fn a_placed_runs_env_files_and_capture_pins_go_through_its_place<H: CaseHarness>(
+    harness: &H,
+) {
+    let parts = PlaceParts::new();
+    let orch = harness.fresh().placed(parts.place());
+    feat_3_gated(&orch, Gate::Never, |phase| {
+        if phase.name == "prd" {
+            phase.retry_limit = 1;
+            phase.verify_command = Some("cargo test".to_owned());
+        }
+    })
+    .await;
+    let mut report = FakeVerifier::fail(1);
+    report.output = FAILING_OUTPUT.to_owned();
+    parts.verifier.script_report(report);
+    driven_repos(&orch).await;
+    set_light_model(&orch);
+    script_capture(
+        &orch,
+        &capture_answer_with(&[("Stale offline data", &["src/lib.rs"], &[])]),
+    );
+    let run = orch
+        .enqueue_driven(ids::HTUI_FEAT_3)
+        .await
+        .expect("the driven target is runnable in tests");
+    assert_eq!(
+        claimed_rest(&orch, run).await.run,
+        RunStatus::AwaitingApproval
+    );
+    assert!(
+        !parts.isolator.env_file_requests().is_empty(),
+        "the env-file check ran in the place"
+    );
+    assert!(orch.isolator().env_file_requests().is_empty());
+    let report = request_and_collect(&orch, run, &[]).await;
+    assert_eq!(report.rest.run, RunStatus::Done);
+    let capture = capture_row(&steps_of(&orch, run).await);
+    assert_eq!(capture.status, StepStatus::Done);
+    assert!(
+        !parts.isolator.paths_at_requests().is_empty(),
+        "the capture's pin paths were read in the place"
+    );
+    assert!(orch.isolator().paths_at_requests().is_empty());
+    // Review (T8 repair): the capture's own session is placed, so its tree is prepared in the
+    // place and its cwd is the place's, never a directory on this box.
+    assert!(
+        parts
+            .isolator
+            .call_log()
+            .contains(&IsolatorCall::Prepare(capture.id)),
+        "the capture row was prepared in the place"
+    );
+    assert_eq!(prepares_of(&orch, capture.id), 0, "nothing prepared here");
+    let spec = spec_of(&orch, &session(htui_core::model::CAPTURE_KEY, 0));
+    assert!(spec.place.is_some(), "the capture session is placed");
+    assert_eq!(
+        spec.cwd,
+        std::path::PathBuf::from(PLACE_TREES),
+        "the place's cwd"
+    );
+}
+
+/// MOD-44 Q-3: a `copy` phase on a placed run works as a worktree, and the item is told once per
+/// run.
+async fn a_copy_phase_on_a_placed_run_notes_it_once<H: CaseHarness>(harness: &H) {
+    let parts = PlaceParts::new();
+    let orch = harness.fresh().placed(parts.place());
+    feat_3_gated(&orch, Gate::Never, |phase| {
+        phase.isolation = Some(Isolation::Copy);
+    })
+    .await;
+    driven_repos(&orch).await;
+    let run = orch
+        .enqueue_driven(ids::HTUI_FEAT_3)
+        .await
+        .expect("the driven target is runnable in tests");
+    assert_eq!(
+        claimed_rest(&orch, run).await.run,
+        RunStatus::AwaitingApproval
+    );
+    assert!(agent_steps(&orch, run).await.len() >= 2, "two copy steps");
+    let note = crate::target::isolate::copy_ran_as_worktree();
+    assert_eq!(
+        notes_of(&orch, ids::HTUI_FEAT_3)
+            .await
+            .iter()
+            .filter(|body| **body == note)
+            .count(),
+        1
+    );
+}
+
+/// MOD-44 R1 O-H1: a driven run whose scope holds no repo has no `run_collect` row, and once its
+/// prepare is done it still works on its place: every step is prepared there, none here.
+async fn a_driven_run_with_no_repos_works_on_its_place<H: CaseHarness>(harness: &H) {
+    let parts = PlaceParts::new();
+    let orch = harness.fresh().placed(parts.place());
+    feat_3_gated(&orch, Gate::Never, |_| {}).await;
+    let run = orch
+        .enqueue_driven(ids::HTUI_FEAT_3)
+        .await
+        .expect("the driven target is runnable in tests");
+    assert!(
+        run_of(&orch, run).await.repo_scope.is_empty(),
+        "the demo project holds no repo"
+    );
+    let rest = claimed_rest(&orch, run).await;
+    assert!(
+        collects_of(&orch, run).await.is_empty(),
+        "no repo is seeded"
+    );
+    let steps = agent_steps(&orch, run).await;
+    assert!(!steps.is_empty(), "the run walked a step: {rest:?}");
+    let placed = parts.isolator.call_log();
+    for step in &steps {
+        assert!(
+            placed.contains(&IsolatorCall::Prepare(step.id)),
+            "step {} was prepared in the place: {placed:?}",
+            step.id
+        );
+    }
+    assert_eq!(
+        orch.isolator().call_log(),
+        [],
+        "none reached this box's isolator"
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::{CASES, CaseHarness, FakeOrchestrator, run_all};
@@ -22940,8 +24114,8 @@ mod tests {
         assert_eq!(sorted.len(), CASES.len(), "case names are the suite's API");
         assert_eq!(
             CASES.len(),
-            315,
-            "18 + 5 + 13 + 6 + 10 + 18 + 2 + 1 + 1 + 1 + 11 + 1 + 5 + 1 + 1 + 6 + 3 + 5 + 1 + 6 + 3 + 9 + 13 + 17 + 2 + 1 + 10 + 1 + 2 + 1 + 5 + 1 + 6 + 13 + 9 + 6 + 14 + 2 + 4 + 10 + 3 + 2 + 12 + 3 + 1 + 16 + 3 + 4 + 4: eighteen before milestone 4 (six ANA-2 §12 criteria, four §4.2 \
+            338,
+            "18 + 5 + 13 + 6 + 10 + 18 + 2 + 1 + 1 + 1 + 11 + 1 + 5 + 1 + 1 + 6 + 3 + 5 + 1 + 6 + 3 + 9 + 13 + 17 + 2 + 1 + 10 + 1 + 2 + 1 + 5 + 1 + 6 + 13 + 9 + 6 + 14 + 2 + 4 + 10 + 3 + 2 + 12 + 3 + 1 + 16 + 3 + 4 + 4 + 10 + 11 + 1 + 1: eighteen before milestone 4 (six ANA-2 §12 criteria, four §4.2 \
              contract lines, the `finish_run` seam, the three gate-table cells only an edited \
              gate reaches, plan D5's intermediate position, milestone 3's two verify outcomes \
              and `CancelRun`), milestone 4's five stage-1 cases (the `allowed_warning` \
@@ -23066,7 +24240,16 @@ mod tests {
              crash during the turn, a diverged write, a declined entry not offered again) 307, and MOD-166 M2 \
              R1b's seven (a pin kept unless its whole diff was shown, a pack-cut diff, a path gone at \
              the head, an amend over a retired and over a re-confirmed entry, an unanswered and a too \
-             large entry declined) 314, and MOD-135 M1's auto-mode close-out stop 315"
+             large entry declined) 314, and MOD-135 M1's auto-mode close-out stop 315, and \
+             MOD-44 M1 T6's ten run-host cases (plan P10, P11: an open before the first prepare, \
+             a release at done, a refused open, a refused prepare, a cancel, a step's failure, a \
+             refused open at collect, a local run, the sweep, a refused release) 325, and MOD-44 \
+             M2 T8's eleven placed-run cases (plan P28, P29, P31: tree calls in the place only, a \
+             local run beside it here, verify there, the recorded launch relayed, no launch, an \
+             open before each session, a refused place, the placed shell, snapshot excerpts, \
+             env files and pins there, a `copy` phase noted once) 336, and MOD-44 R1's driven \
+             run with no repo on its place (O-H1) 337, and MOD-44 R1's multi-server run-host sweep \
+             isolation (C-H1) 338"
         );
     }
 

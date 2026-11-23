@@ -45,6 +45,9 @@ walkdir      = { workspace = true }
 # call through `futures::future::join_all`. `tokio::task::JoinSet` would need `'static` futures,
 # and every candidate borrows the engine's `&'a` parts and the group's one assembled prompt.
 futures      = { workspace = true }
+# MOD-44 M2 P29b: a target's committed tree comes to this box as `git archive --format=tar`,
+# unpacked by `target/snapshot.rs` for excerpts.
+tar          = { workspace = true }
 
 # Only to name `PROCESS_CREATION_FLAGS` for `CREATE_NO_WINDOW`, exactly as `htui-agent` does
 # (`crates/htui-agent/src/launch.rs:1139-1143`): `process-wrap`'s `CreationFlags` wraps that type

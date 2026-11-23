@@ -587,6 +587,7 @@ const TARGET_COLUMNS: &[&str] = &[
     "box_id",
     "probed_at",
     "probe_error",
+    "image_digest",
     "retired_at",
     "created_at",
     "updated_at",
@@ -595,8 +596,8 @@ const TARGET_COLUMNS: &[&str] = &[
 /// MOD-130 M1 (D15, plan P7): every `target` row, retired ones included, as a full replace.
 async fn replace_target(pool: &PgPool, sqlite: &SqlitePool, report: &mut PassReport) -> Result<()> {
     let rows = sqlx::query!(
-        "SELECT id, name, kind, locator, box_id, probed_at, probe_error, retired_at, created_at, \
-                updated_at \
+        "SELECT id, name, kind, locator, box_id, probed_at, probe_error, image_digest, \
+                retired_at, created_at, updated_at \
            FROM target"
     )
     .fetch_all(pool)
@@ -618,6 +619,7 @@ async fn replace_target(pool: &PgPool, sqlite: &SqlitePool, report: &mut PassRep
             .bind(row.box_id.map(|id| id.to_string()))
             .bind(row.probed_at.map(ts_bind))
             .bind(row.probe_error.as_deref())
+            .bind(row.image_digest.as_deref())
             .bind(row.retired_at.map(ts_bind))
             .bind(ts_bind(row.created_at))
             .bind(ts_bind(row.updated_at))

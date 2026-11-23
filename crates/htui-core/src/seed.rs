@@ -563,6 +563,7 @@ pub fn local_target(at: DateTime<Utc>) -> Target {
         box_id: None,
         probed_at: None,
         probe_error: None,
+        image_digest: None,
         retired_at: None,
         created_at: at,
         updated_at: at,

@@ -1,11 +1,11 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id, name, kind, locator, box_id, probed_at, probe_error, retired_at, created_at, updated_at FROM target",
+  "query": "\n            UPDATE target\n               SET name         = COALESCE($2, name),\n                   locator      = COALESCE($3, locator),\n                   probed_at    = CASE WHEN $4 THEN NULL ELSE probed_at END,\n                   probe_error  = CASE WHEN $4 THEN NULL ELSE probe_error END,\n                   image_digest = CASE WHEN $4 THEN NULL ELSE image_digest END\n             WHERE id = $1\n            RETURNING id          AS \"id: TargetId\",\n                      name,\n                      kind        AS \"kind: TargetKind\",\n                      locator,\n                      box_id      AS \"box_id: BoxId\",\n                      probed_at,\n                      probe_error,\n                      image_digest,\n                      retired_at,\n                      created_at,\n                      updated_at\n            ",
   "describe": {
     "columns": [
       {
         "ordinal": 0,
-        "name": "id",
+        "name": "id: TargetId",
         "type_info": "Uuid",
         "origin": {
           "Table": {
@@ -27,7 +27,7 @@
       },
       {
         "ordinal": 2,
-        "name": "kind",
+        "name": "kind: TargetKind",
         "type_info": "Text",
         "origin": {
           "Table": {
@@ -49,7 +49,7 @@
       },
       {
         "ordinal": 4,
-        "name": "box_id",
+        "name": "box_id: BoxId",
         "type_info": "Uuid",
         "origin": {
           "Table": {
@@ -82,6 +82,17 @@
       },
       {
         "ordinal": 7,
+        "name": "image_digest",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "target",
+            "name": "image_digest"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
         "name": "retired_at",
         "type_info": "Timestamptz",
         "origin": {
@@ -92,7 +103,7 @@
         }
       },
       {
-        "ordinal": 8,
+        "ordinal": 9,
         "name": "created_at",
         "type_info": "Timestamptz",
         "origin": {
@@ -103,7 +114,7 @@
         }
       },
       {
-        "ordinal": 9,
+        "ordinal": 10,
         "name": "updated_at",
         "type_info": "Timestamptz",
         "origin": {
@@ -115,7 +126,12 @@
       }
     ],
     "parameters": {
-      "Left": []
+      "Left": [
+        "Uuid",
+        "Text",
+        "Jsonb",
+        "Bool"
+      ]
     },
     "nullable": [
       false,
@@ -126,9 +142,10 @@
       true,
       true,
       true,
+      true,
       false,
       false
     ]
   },
-  "hash": "a4a4c3d4670b0fdd35791136989cc6d973c39a4159a0d496aa7296436bd654b2"
+  "hash": "88733b63278afec7c92b8633df907d4ba80b5701d82dcb3ae5a503149ceefff4"
 }

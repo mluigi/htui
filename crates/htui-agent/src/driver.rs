@@ -360,6 +360,12 @@ pub struct SessionSpec {
     /// MOD-11 D18: the CLI permission bridge, when `htui`'s MCP server hosts `permission_prompt`
     /// for this session. `None` everywhere else, and on every ACP session.
     pub prompt: Option<crate::prompt_bridge::PromptPort>,
+    /// MOD-44 P19: where the agent runs when it is not this box. `None` is this box, as before.
+    ///
+    /// With a place the adapters start from its recorded launch (never `tools::resolve` here),
+    /// and spawn through its decorator; `cwd`, `extra_dirs` and every path in `mcp` are the
+    /// target's. `Debug` prints the decorator's description only.
+    pub place: Option<crate::placement::SessionPlace>,
 }
 
 impl core::fmt::Debug for SessionSpec {
@@ -383,6 +389,10 @@ impl core::fmt::Debug for SessionSpec {
                     .prompt
                     .as_ref()
                     .map(crate::prompt_bridge::PromptPort::id),
+            )
+            .field(
+                "place",
+                &self.place.as_ref().map(|place| place.decorator.describe()),
             )
             .finish()
     }

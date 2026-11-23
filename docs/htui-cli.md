@@ -35,6 +35,7 @@ machine. See [No writes](#no-writes).
 - [Stopping and resuming a workspace](#stopping-and-resuming-a-workspace)
 - [Credentials and crash reports](#credentials-and-crash-reports)
 - [Text output](#text-output)
+- [Internal verbs](#internal-verbs)
 
 See also: [the Claude Code plugin](htui-claude-plugin.md), which reads these commands from a
 Claude Code session.
@@ -713,3 +714,12 @@ nothing there, and its sentence goes to standard error as `htui: <sentence>`.
 
 Control characters are removed from stored text before it is printed, so a note cannot drive your
 terminal. Text output is for people; scripts should use `--json`.
+
+## Internal verbs
+
+`htui child-probe` is hidden from `--help`, and you never run it yourself. htui runs it inside a
+container target's image to probe that container (MOD-44): it reads one JSON document on standard
+input, probes the machine it runs on and its agents, and prints one JSON report on standard
+output. It writes nothing else: no log file, no keyring, no store, no cache, no files. An input it
+cannot read, or one of another protocol version, exits 2 with nothing on standard output; any
+other failure exits 1. Neither is sent to the crash reporter.

@@ -72,7 +72,7 @@ use crate::isolate::{
     PartTip, PinView, Prepared, PreparedTree, ResetReport, RunBranches,
 };
 use crate::target::collect::{CollectOutcome, CollectRefusal};
-use crate::target::ops::{CollectRepo, OpsFuture, PrepareRepo, TargetOps};
+use crate::target::ops::{CollectRepo, OpsFuture, PlaceRepo, PrepareRepo, RunPlace, TargetOps};
 use crate::target::seed::{PrepareRefusal, Seeded};
 use crate::tools::{ToolHost, ToolHostError, ToolLease, ToolScope};
 use crate::verify::{Verifier, VerifierFuture, VerifyReport, VerifyRequest};
@@ -2279,9 +2279,62 @@ pub struct FakeToolHost {
     closed: AtomicBool,
     portless: AtomicBool,
     advertised: Mutex<Vec<String>>,
+    relay: Mutex<Option<String>>,
+    relayed: Mutex<Vec<RelayedCall>>,
+    shells: Mutex<Vec<bool>>,
+}
+
+/// MOD-44 M2 P24: one [`ToolHost::relayed`] call the [`FakeToolHost`] saw.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RelayedCall {
+    /// The spec's server name.
+    pub server: String,
+    /// The binary the agent on the target starts.
+    pub binary: String,
+    /// The address it dials.
+    pub address: String,
 }
 
 impl FakeToolHost {
+    /// MOD-44 M2 P24: [`ToolHost::relay_address`] answers `address` from now on (`None` until
+    /// then, as a host with no listener).
+    ///
+    /// # Panics
+    /// When a lock is poisoned, which no case does.
+    #[must_use]
+    pub fn with_relay_address(self, address: &str) -> Self {
+        *self
+            .relay
+            .lock()
+            .expect("no panic holds the fake tool host's lock") = Some(address.to_owned());
+        self
+    }
+
+    /// MOD-44 M2 P24: every [`ToolHost::relayed`] call, in order.
+    ///
+    /// # Panics
+    /// When a lock is poisoned, which no case does.
+    #[must_use]
+    pub fn relayed_calls(&self) -> Vec<RelayedCall> {
+        self.relayed
+            .lock()
+            .expect("no panic holds the fake tool host's lock")
+            .clone()
+    }
+
+    /// MOD-44 P29a: for every lease [`ToolHost::open_placed`] lent, in order, whether it was
+    /// given a shell.
+    ///
+    /// # Panics
+    /// When a lock is poisoned, which no case does.
+    #[must_use]
+    pub fn placed_shells(&self) -> Vec<bool> {
+        self.shells
+            .lock()
+            .expect("no panic holds the fake tool host's lock")
+            .clone()
+    }
+
     /// Every scope `open` was asked for, in order (refused ones excluded).
     ///
     /// # Panics
@@ -2400,8 +2453,49 @@ impl ToolHost for FakeToolHost {
         .with_tools(advertised))
     }
 
+    /// MOD-44 P29a: [`open`](ToolHost::open), recording whether a shell was given.
+    fn open_placed(
+        &self,
+        scope: ToolScope,
+        shell: Option<Arc<dyn crate::verify::CommandShell>>,
+    ) -> std::result::Result<ToolLease, ToolHostError> {
+        let lease = self.open(scope)?;
+        self.shells
+            .lock()
+            .expect("no panic holds the fake tool host's lock")
+            .push(shell.is_some());
+        Ok(lease)
+    }
+
     fn close(&self) {
         self.closed.store(true, Ordering::SeqCst);
+    }
+
+    fn relay_address(&self) -> std::result::Result<Option<String>, ToolHostError> {
+        Ok(self
+            .relay
+            .lock()
+            .expect("no panic holds the fake tool host's lock")
+            .clone())
+    }
+
+    /// Records the call and rewrites the spec as `McpHost` does: the command and
+    /// [`FAKE_ADDR_ENV`], nothing else.
+    fn relayed(&self, spec: &McpServerSpec, binary: &str, address: &str) -> McpServerSpec {
+        self.relayed
+            .lock()
+            .expect("no panic holds the fake tool host's lock")
+            .push(RelayedCall {
+                server: spec.name.clone(),
+                binary: binary.to_owned(),
+                address: address.to_owned(),
+            });
+        let mut relayed = spec.clone();
+        relayed.command = binary.to_owned();
+        relayed
+            .env
+            .insert(FAKE_ADDR_ENV.to_owned(), address.to_owned());
+        relayed
     }
 }
 
@@ -2585,6 +2679,40 @@ pub enum TargetCall {
     },
 }
 
+/// One lifecycle call of [`FakeTargets`], as [`FakeTargets::lifecycle`] records it (MOD-44 P10).
+/// Kept apart from [`TargetCall`], so every exact [`FakeTargets::calls`] assertion holds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HostCall {
+    /// `open` of the run's place on the target.
+    Open {
+        /// `binding.target.id`.
+        target: TargetId,
+        /// The run.
+        run: RunId,
+        /// [`FakeTargets::calls`]`.len()` when it was made: `0` is before the first prepare.
+        after_calls: usize,
+    },
+    /// `release` of the run's place.
+    Release {
+        /// The run.
+        run: RunId,
+    },
+}
+
+/// What [`FakeTargets`]' lifecycle answers next (MOD-44 P10).
+#[derive(Debug, Default)]
+struct HostScript {
+    /// One-shot refusals of the next `open`s, FIFO.
+    open: VecDeque<String>,
+    /// One-shot refusals of the next `release`s, FIFO.
+    release: VecDeque<String>,
+    /// One-shot refusals of the next `held`s, FIFO.
+    held_refusals: VecDeque<String>,
+    /// What `held` answers: every opened or [`FakeTargets::hold`] run not released since, with
+    /// the server id (`htui.server`) of the handle that opened or held it when scoped.
+    held: Vec<(RunId, Option<String>)>,
+}
+
 /// One repo's script in [`FakeTargets`].
 #[derive(Debug, Clone, Default)]
 struct TargetScript {
@@ -2601,10 +2729,23 @@ struct TargetScript {
 /// branch at [`tip_of`](Self::tip_of): a driven run's happy path. A scripted refusal is
 /// [`ChannelError::Unreachable`](htui_agent::target_channel::ChannelError::Unreachable) of the
 /// reason, so its sentence is the reason exactly.
+///
+/// MOD-44 P10: `open`, `release` and `held` are logged apart, in [`lifecycle`](Self::lifecycle).
+/// Unscripted, `open` and `release` answer `Ok`; an opened run is held until released.
+///
+/// MOD-44 P28: `place` answers `None` (the run's trees and sessions are on this box), so
+/// MOD-132's and M1's cases keep their meaning, unless [`with_place`](Self::with_place) gives it
+/// one.
 #[derive(Debug, Default)]
 pub struct FakeTargets {
     scripts: Mutex<BTreeMap<RepoId, TargetScript>>,
     calls: Mutex<Vec<TargetCall>>,
+    host: Arc<Mutex<HostScript>>,
+    server: Option<String>,
+    lifecycle: Mutex<Vec<HostCall>>,
+    place: Option<RunPlace>,
+    /// One-shot refusals of the next `place`s, FIFO (MOD-44 P28).
+    place_refusals: Mutex<VecDeque<String>>,
 }
 
 impl FakeTargets {
@@ -2612,6 +2753,38 @@ impl FakeTargets {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// A fresh fake scoped to `server_id` (MOD-44 R1 C-H1: `htui.server`).
+    #[must_use]
+    pub fn for_server(server_id: impl Into<String>) -> Self {
+        Self {
+            server: Some(server_id.into()),
+            ..Self::default()
+        }
+    }
+
+    /// Another handle over the **same** underlying run host for a second server (`server_id`):
+    /// shares `held` state tagged by server, while keeping per-server call/lifecycle logs and
+    /// target scripts.
+    #[must_use]
+    pub fn share_host(&self, server_id: impl Into<String>) -> Self {
+        Self {
+            scripts: Mutex::default(),
+            calls: Mutex::default(),
+            host: Arc::clone(&self.host),
+            server: Some(server_id.into()),
+            lifecycle: Mutex::default(),
+            place: self.place.clone(),
+            place_refusals: Mutex::default(),
+        }
+    }
+
+    /// This fake answering `place` for every run with `place`.
+    #[must_use]
+    pub fn with_place(mut self, place: RunPlace) -> Self {
+        self.place = Some(place);
+        self
     }
 
     /// The base an unscripted `prepare` of `repo` seeds at: 40 hex, fixed per repo.
@@ -2681,6 +2854,138 @@ impl FakeTargets {
             .lock()
             .expect("no panic holds the fake targets' lock")
             .clone()
+    }
+
+    /// Every lifecycle call so far, in order (MOD-44 P10).
+    ///
+    /// # Panics
+    /// When a lock is poisoned, which no case does.
+    #[must_use]
+    pub fn lifecycle(&self) -> Vec<HostCall> {
+        self.lifecycle
+            .lock()
+            .expect("no panic holds the fake targets' lock")
+            .clone()
+    }
+
+    /// The runs `lifecycle` released, in order, refused or not.
+    #[must_use]
+    pub fn released(&self) -> Vec<RunId> {
+        self.lifecycle()
+            .into_iter()
+            .filter_map(|call| match call {
+                HostCall::Release { run } => Some(run),
+                HostCall::Open { .. } => None,
+            })
+            .collect()
+    }
+
+    fn host(&self) -> std::sync::MutexGuard<'_, HostScript> {
+        self.host
+            .lock()
+            .expect("no panic holds the fake targets' lock")
+    }
+
+    /// The next `open` is refused with `reason` as its sentence; the one after answers again.
+    ///
+    /// # Panics
+    /// When a lock is poisoned, which no case does.
+    pub fn refuse_open(&self, reason: &str) {
+        self.host().open.push_back(reason.to_owned());
+    }
+
+    /// The next `release` is refused with `reason`; the run stays held.
+    ///
+    /// # Panics
+    /// When a lock is poisoned, which no case does.
+    pub fn refuse_release(&self, reason: &str) {
+        self.host().release.push_back(reason.to_owned());
+    }
+
+    /// `run` is held, as if a place were left for it: `held` answers it until it is released.
+    ///
+    /// # Panics
+    /// When a lock is poisoned, which no case does.
+    pub fn hold(&self, run: RunId) {
+        let mut host = self.host();
+        if !host
+            .held
+            .iter()
+            .any(|(held_run, server)| *held_run == run && *server == self.server)
+        {
+            host.held.push((run, self.server.clone()));
+        }
+    }
+
+    /// The next `held` is refused with `reason`.
+    ///
+    /// # Panics
+    /// When a lock is poisoned, which no case does.
+    pub fn refuse_held(&self, reason: &str) {
+        self.host().held_refusals.push_back(reason.to_owned());
+    }
+
+    /// The next `place` is refused with `reason` as its sentence; the one after answers again
+    /// (MOD-44 P28).
+    ///
+    /// # Panics
+    /// When a lock is poisoned, which no case does.
+    pub fn refuse_place(&self, reason: &str) {
+        self.place_refusals
+            .lock()
+            .expect("no panic holds the fake targets' lock")
+            .push_back(reason.to_owned());
+    }
+
+    fn answer_open(&self, binding: &TargetBinding, run: RunId) -> std::result::Result<(), String> {
+        let after_calls = self.calls().len();
+        self.lifecycle
+            .lock()
+            .expect("no panic holds the fake targets' lock")
+            .push(HostCall::Open {
+                target: binding.target.id,
+                run,
+                after_calls,
+            });
+        let mut host = self.host();
+        if let Some(reason) = host.open.pop_front() {
+            return Err(reason);
+        }
+        if !host
+            .held
+            .iter()
+            .any(|(held_run, server)| *held_run == run && *server == self.server)
+        {
+            host.held.push((run, self.server.clone()));
+        }
+        Ok(())
+    }
+
+    fn answer_release(&self, run: RunId) -> std::result::Result<(), String> {
+        self.lifecycle
+            .lock()
+            .expect("no panic holds the fake targets' lock")
+            .push(HostCall::Release { run });
+        let mut host = self.host();
+        if let Some(reason) = host.release.pop_front() {
+            return Err(reason);
+        }
+        host.held
+            .retain(|(held_run, server)| !(*held_run == run && *server == self.server));
+        Ok(())
+    }
+
+    fn answer_held(&self) -> std::result::Result<Vec<RunId>, String> {
+        let mut host = self.host();
+        match host.held_refusals.pop_front() {
+            Some(reason) => Err(reason),
+            None => Ok(host
+                .held
+                .iter()
+                .filter(|(_, server)| *server == self.server)
+                .map(|(run, _)| *run)
+                .collect()),
+        }
     }
 
     fn log(&self, call: TargetCall) {
@@ -2766,6 +3071,41 @@ impl TargetOps for FakeTargets {
         req: &'a CollectRepo,
     ) -> OpsFuture<'a, std::result::Result<CollectOutcome, CollectRefusal>> {
         Box::pin(std::future::ready(self.answer_collect(binding, req)))
+    }
+
+    fn open<'a>(
+        &'a self,
+        binding: &'a TargetBinding,
+        run: RunId,
+    ) -> OpsFuture<'a, std::result::Result<(), String>> {
+        Box::pin(std::future::ready(self.answer_open(binding, run)))
+    }
+
+    fn release<'a>(&'a self, run: RunId) -> OpsFuture<'a, std::result::Result<(), String>> {
+        Box::pin(std::future::ready(self.answer_release(run)))
+    }
+
+    fn held<'a>(&'a self) -> OpsFuture<'a, std::result::Result<Vec<RunId>, String>> {
+        Box::pin(std::future::ready(self.answer_held()))
+    }
+
+    /// `None`, or the [`with_place`](Self::with_place) place; a [`refuse_place`](Self::refuse_place)
+    /// refusal first.
+    fn place<'a>(
+        &'a self,
+        _binding: &'a TargetBinding,
+        _run: RunId,
+        _repos: &'a [PlaceRepo],
+    ) -> OpsFuture<'a, std::result::Result<Option<RunPlace>, String>> {
+        let refused = self
+            .place_refusals
+            .lock()
+            .expect("no panic holds the fake targets' lock")
+            .pop_front();
+        Box::pin(std::future::ready(match refused {
+            Some(reason) => Err(reason),
+            None => Ok(self.place.clone()),
+        }))
     }
 }
 
@@ -3069,6 +3409,29 @@ impl FakeOrchestrator {
     pub fn demo() -> Self {
         let clock = TestClock::new();
         let store = MemStore::demo().with_clock(Arc::new(clock.clone()));
+        let targets = Arc::new(FakeTargets::for_server(store.server_id()));
+        Self::new_demo_parts(clock, store, targets)
+    }
+
+    /// MOD-44 R1 C-H1: a second server (`server_id`) with its own fresh store and clock sharing
+    /// this box id and the underlying run host via [`FakeTargets::share_host`].
+    ///
+    /// # Panics
+    /// When the demo fixture seeds no `app_user`, which it always does.
+    #[must_use]
+    pub fn other_server(&self) -> Self {
+        let clock = TestClock::new();
+        let store = MemStore::demo().with_clock(Arc::new(clock.clone()));
+        let targets = Arc::new(self.targets.share_host(store.server_id()));
+        let mut other = Self::new_demo_parts(clock, store, targets);
+        other.box_id = self.box_id;
+        other.default_script = self.default_script.clone();
+        other.caps = self.caps;
+        other.relays = Relays::new(Arc::clone(&self.relays.policies));
+        other
+    }
+
+    fn new_demo_parts(clock: TestClock, store: MemStore, targets: Arc<FakeTargets>) -> Self {
         let user = store
             .this_user()
             .expect("the demo fixture seeds exactly one `app_user`");
@@ -3100,7 +3463,7 @@ impl FakeOrchestrator {
             tool_writes: Arc::new(Mutex::new(Vec::new())),
             secret_source: Mutex::new(None),
             sessions: Arc::new(Sessions::default()),
-            targets: Arc::new(FakeTargets::new()),
+            targets,
             driven: Mutex::new(None),
         }
     }
@@ -5849,6 +6212,7 @@ mod tests {
                 box_id: None,
                 probed_at: None,
                 probe_error: None,
+                image_digest: None,
                 retired_at: None,
                 created_at: epoch(),
                 updated_at: epoch(),
@@ -5858,8 +6222,14 @@ mod tests {
         }
     }
 
+    /// The run every request of these unit tests is for.
+    fn req_run() -> htui_core::model::RunId {
+        htui_core::model::RunId::from_uuid(uuid::Uuid::from_u128(0x44))
+    }
+
     fn prepare_req(repo: RepoId) -> crate::target::ops::PrepareRepo {
         crate::target::ops::PrepareRepo {
+            run: req_run(),
             repo,
             base_branch: "main".to_owned(),
             remote_url: None,
@@ -5870,6 +6240,7 @@ mod tests {
 
     fn collect_req(repo: RepoId) -> crate::target::ops::CollectRepo {
         crate::target::ops::CollectRepo {
+            run: req_run(),
             repo,
             target_dir: format!("htui-runs/run/{repo}"),
             run_branch: "htui/run/run".to_owned(),
@@ -5878,6 +6249,33 @@ mod tests {
             extra_confirm_paths: Vec::new(),
             consent: None,
         }
+    }
+
+    /// MOD-44 P28: the fake is on this box unless a case gives it a place.
+    #[tokio::test]
+    async fn fake_targets_place_is_none_unless_given_one() {
+        use std::sync::Arc;
+
+        use crate::target::ops::{NoSnapshots, TargetOps as _};
+
+        let binding = binding_for(htui_core::model::TargetId::new());
+        let run = htui_core::model::RunId::new();
+        let targets = super::FakeTargets::new();
+        assert!(matches!(targets.place(&binding, run, &[]).await, Ok(None)));
+        let place = super::RunPlace {
+            isolator: Arc::new(FakeIsolator::new()),
+            verifier: Arc::new(super::FakeVerifier::new()),
+            snapshots: Arc::new(NoSnapshots),
+            session: None,
+        };
+        let targets = targets.with_place(place.clone());
+        let given = targets
+            .place(&binding, run, &[])
+            .await
+            .expect("the fake answers")
+            .expect("the given place");
+        assert!(Arc::ptr_eq(&given.isolator, &place.isolator));
+        assert!(targets.calls().is_empty(), "a place is no target call");
     }
 
     /// MOD-132 M2 P3: unscripted, a prepare seeds at the repo's fixed base and a collect creates
@@ -5935,6 +6333,108 @@ mod tests {
             targets.clone_path(&binding, "htui-runs/a/b"),
             std::path::PathBuf::from(format!("/fake/targets/{target}/htui-runs/a/b"))
         );
+    }
+
+    /// MOD-44 P10: lifecycle calls are logged apart from `calls`, an open with the number of
+    /// calls before it; an opened or held run is held until released.
+    #[tokio::test]
+    async fn fake_targets_log_the_lifecycle_apart_and_hold_opened_runs() {
+        use crate::target::ops::TargetOps as _;
+
+        let targets = super::FakeTargets::new();
+        let target = htui_core::model::TargetId::new();
+        let binding = binding_for(target);
+        let repo = RepoId::new();
+        let run = req_run();
+        let left = htui_core::model::RunId::new();
+
+        targets
+            .open(&binding, run)
+            .await
+            .expect("an unscripted open answers");
+        targets
+            .prepare(&binding, &prepare_req(repo))
+            .await
+            .expect("an unscripted prepare seeds");
+        targets
+            .open(&binding, run)
+            .await
+            .expect("open is idempotent");
+        targets.hold(left);
+        assert_eq!(targets.held().await, Ok(vec![run, left]));
+        targets
+            .release(run)
+            .await
+            .expect("an unscripted release answers");
+        assert_eq!(targets.held().await, Ok(vec![left]));
+        assert_eq!(
+            targets.lifecycle(),
+            [
+                super::HostCall::Open {
+                    target,
+                    run,
+                    after_calls: 0,
+                },
+                super::HostCall::Open {
+                    target,
+                    run,
+                    after_calls: 1,
+                },
+                super::HostCall::Release { run },
+            ]
+        );
+        assert_eq!(targets.released(), [run]);
+        assert_eq!(
+            targets.calls(),
+            [super::TargetCall::Prepare {
+                target,
+                req: prepare_req(repo),
+            }],
+            "the lifecycle never reaches `calls`"
+        );
+    }
+
+    /// MOD-44 P10: each scripted refusal answers the next call of its verb once; a refused
+    /// release keeps the run held, a refused open does not hold it.
+    #[tokio::test]
+    async fn fake_targets_lifecycle_refusals_are_one_shot() {
+        use crate::target::ops::TargetOps as _;
+
+        let targets = super::FakeTargets::new();
+        let binding = binding_for(htui_core::model::TargetId::new());
+        let run = req_run();
+
+        targets.refuse_open("the container would not start");
+        assert_eq!(
+            targets.open(&binding, run).await,
+            Err("the container would not start".to_owned())
+        );
+        assert_eq!(
+            targets.held().await,
+            Ok(Vec::new()),
+            "a refused open holds nothing"
+        );
+        assert_eq!(targets.open(&binding, run).await, Ok(()));
+
+        targets.refuse_release("docker is unreachable");
+        assert_eq!(
+            targets.release(run).await,
+            Err("docker is unreachable".to_owned())
+        );
+        assert_eq!(
+            targets.held().await,
+            Ok(vec![run]),
+            "a refused release keeps it"
+        );
+
+        targets.refuse_held("docker is unreachable");
+        assert_eq!(
+            targets.held().await,
+            Err("docker is unreachable".to_owned())
+        );
+        assert_eq!(targets.release(run).await, Ok(()));
+        assert_eq!(targets.held().await, Ok(Vec::new()));
+        assert_eq!(targets.released(), [run, run]);
     }
 
     /// MOD-132 M2 P3: a prepare script holds for every call of its repo and no other; collects
@@ -6061,14 +6561,15 @@ mod tests {
             None,
             "the target is ready to drive from here"
         );
-        assert!(
+        assert_eq!(
             htui_core::model::run_start_refusal(
                 &binding,
                 ids::BOX,
                 htui_core::model::RUNNABLE_KINDS
             )
-            .is_some(),
-            "D1: no production build runs it"
+            .is_none(),
+            cfg!(target_os = "linux"),
+            "MOD-44 P34: a Linux build runs it, no other build does"
         );
 
         let restarted = orch.restarted();
@@ -6109,5 +6610,114 @@ mod tests {
         assert_eq!(row.executing_box_id, Some(ids::BOX), "this box drives it");
         assert_eq!(row.target_id, Some(target));
         assert!(row.is_driven(), "{row:?}");
+    }
+
+    /// MOD-44 M2 P24: the fake tool host answers no relay address until one is scripted, and
+    /// records every `relayed` while rewriting the spec as `McpHost` does.
+    #[test]
+    fn the_fake_tool_host_records_relayed_and_rewrites_the_spec() {
+        use crate::tools::ToolHost as _;
+
+        use super::{FAKE_ADDR_ENV, FAKE_TOKEN_ENV, FakeToolHost, RelayedCall};
+
+        assert_eq!(FakeToolHost::default().relay_address(), Ok(None));
+        let host = FakeToolHost::default().with_relay_address("/fake/htui-mcp/s");
+        assert_eq!(
+            host.relay_address(),
+            Ok(Some("/fake/htui-mcp/s".to_owned()))
+        );
+
+        let lease = host
+            .open(crate::tools::ToolScope {
+                run_id: htui_core::model::RunId::new(),
+                step_id: StepId::new(),
+                project_id: ids::PROJECT_HTUI,
+                workspace_id: None,
+                item_id: None,
+                box_id: ids::BOX,
+                user: ids::USER,
+                fence: htui_core::store::StepFence::Unleased,
+                output_kind: None,
+                hostname: htui_core::prompt::render::HostnameLine::Omitted,
+                command_queue: false,
+                cwd: std::env::temp_dir(),
+                extra_dirs: Vec::new(),
+                transport: htui_core::model::Transport::Acp,
+                toolbox_writes: false,
+            })
+            .expect("a lease");
+        let relayed = host.relayed(&lease.spec, "/opt/htui/bin/htui", "/opt/htui/mcp.sock");
+
+        assert_eq!(relayed.command, "/opt/htui/bin/htui");
+        assert_eq!(relayed.env[FAKE_ADDR_ENV], "/opt/htui/mcp.sock");
+        assert_eq!(relayed.env[FAKE_TOKEN_ENV], lease.spec.env[FAKE_TOKEN_ENV]);
+        assert_eq!(relayed.name, lease.spec.name);
+        assert_eq!(
+            host.relayed_calls(),
+            [RelayedCall {
+                server: "htui".to_owned(),
+                binary: "/opt/htui/bin/htui".to_owned(),
+                address: "/opt/htui/mcp.sock".to_owned(),
+            }]
+        );
+    }
+
+    /// MOD-44 P29a: the fake tool host records, per placed lease, whether a shell was given.
+    #[test]
+    fn the_fake_tool_host_records_whether_a_lease_was_placed() {
+        use std::sync::Arc;
+
+        use htui_agent::error::DriverError;
+
+        use super::FakeToolHost;
+        use crate::tools::ToolHost as _;
+        use crate::verify::PlacedShell;
+
+        #[derive(Debug)]
+        struct Nowhere;
+
+        impl htui_agent::placement::LaunchDecorator for Nowhere {
+            fn describe(&self) -> String {
+                "nowhere".to_owned()
+            }
+
+            fn wrap(
+                &self,
+                _: &htui_agent::launch::ResolvedLaunch,
+                _: &std::path::Path,
+                _: bool,
+            ) -> htui_agent::Result<htui_agent::placement::Wrapped> {
+                Err(DriverError::Spawn("nowhere".to_owned()))
+            }
+        }
+
+        let scope = crate::tools::ToolScope {
+            run_id: htui_core::model::RunId::new(),
+            step_id: StepId::new(),
+            project_id: ids::PROJECT_HTUI,
+            workspace_id: None,
+            item_id: None,
+            box_id: ids::BOX,
+            user: ids::USER,
+            fence: htui_core::store::StepFence::Unleased,
+            output_kind: None,
+            hostname: htui_core::prompt::render::HostnameLine::Omitted,
+            command_queue: true,
+            cwd: std::env::temp_dir(),
+            extra_dirs: Vec::new(),
+            transport: htui_core::model::Transport::Acp,
+            toolbox_writes: false,
+        };
+        let host = FakeToolHost::default();
+        let _local = host.open_placed(scope.clone(), None).expect("a lease");
+        let _placed = host
+            .open_placed(
+                scope.clone(),
+                Some(Arc::new(PlacedShell::new(Arc::new(Nowhere)))),
+            )
+            .expect("a lease");
+        let _plain = host.open(scope).expect("a lease");
+        assert_eq!(host.placed_shells(), [false, true]);
+        assert_eq!(host.opened().len(), 3);
     }
 }

@@ -329,10 +329,18 @@ impl AcpDriver {
     /// result and named in `env_remove`, so `spawn` removes an inherited copy too and the adapter
     /// never hands one to the CLI (MOD-97 D5). A login stays unstripped: it runs no billed turn.
     ///
+    /// **A placed session** (`spec.place`, MOD-44 P19) starts from the place's recorded launch
+    /// instead: [`launch_in`](Self::launch_in)'s disk check and `tools::resolve` are this box's,
+    /// and say nothing about the target. The rest is the same.
+    ///
     /// # Errors
-    /// [`launch_in`](Self::launch_in)'s, unchanged.
+    /// [`launch_in`](Self::launch_in)'s, unchanged; for a placed session with no recorded launch,
+    /// [`DriverError::Spawn`] with [`not_probed_on_target`](crate::placement::not_probed_on_target).
     pub async fn launch_for(&self, spec: &SessionSpec) -> Result<ResolvedLaunch> {
-        let mut resolved = self.launch_in(&spec.cwd).await?;
+        let mut resolved = match &spec.place {
+            Some(place) => crate::placement::placed_launch(place)?,
+            None => self.launch_in(&spec.cwd).await?,
+        };
         resolved.env.extend(spec.env.clone());
         crate::launch::strip_billing_env(&mut resolved, &self.strip_env, &self.name);
         crate::launch::mark_session(&mut resolved.env);
@@ -395,7 +403,7 @@ impl AcpDriver {
         match &self.io {
             IoSource::Spawn { .. } => {
                 let resolved = self.launch_for(spec).await?;
-                let spawned = crate::launch::spawn(&resolved, &spec.cwd).await?;
+                let spawned = crate::placement::spawn_session(&resolved, spec).await?;
                 AcpIo::from_spawned(spawned)
             }
             #[cfg(feature = "test-support")]
@@ -1199,7 +1207,16 @@ async fn session_main(
 ) {
     let mut state = TaskState::new(options.stamp, spec.retain_raw);
     let deny_kinds = spec.tools.deny_kinds.clone();
-    let filesystem = match fs::SessionFs::new(&spec.cwd, &spec.extra_dirs).await {
+    // MOD-44 P23: a placed session's paths are the target's, and `SessionFs` would serve them from
+    // this box. It opens no root (an empty, relative `cwd` admits no path), so every `fs/*`
+    // request is refused, and `initialize` below advertises neither half.
+    let placed = spec.place.is_some();
+    let (fs_cwd, fs_extra) = if placed {
+        (Path::new(""), &[][..])
+    } else {
+        (spec.cwd.as_path(), &spec.extra_dirs[..])
+    };
+    let filesystem = match fs::SessionFs::new(fs_cwd, fs_extra).await {
         Ok(filesystem) => filesystem,
         Err(err) => {
             answer(ready, Err(DriverError::Transport(err.to_string())));
@@ -1209,10 +1226,13 @@ async fn session_main(
     };
 
     // 1. initialize. ANA-4 risk 11: `block_task` only here, never in a dispatch handler.
+    let mut advertised = options.settings.acp.client_capabilities;
+    if placed {
+        advertised.fs_read = false;
+        advertised.fs_write = false;
+    }
     let initialize = InitializeRequest::new(ProtocolVersion::V1)
-        .client_capabilities(client::client_capabilities(
-            &options.settings.acp.client_capabilities,
-        ))
+        .client_capabilities(client::client_capabilities(&advertised))
         .client_info(client::client_info());
     let init = match cx.send_request(initialize).block_task().await {
         Ok(response) => response,

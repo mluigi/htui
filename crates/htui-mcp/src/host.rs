@@ -18,6 +18,7 @@ use htui_core::clock::{Clock, SystemClock};
 use htui_core::model::Transport;
 use htui_core::scrub::{MinimalScrubber, Scrubber};
 use htui_orch::tools::{ToolHost, ToolHostError, ToolLease, ToolScope};
+use htui_orch::verify::CommandShell;
 use serde_json::{Value, json};
 use tokio::io::{
     AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream, Lines, ReadHalf, WriteHalf,
@@ -113,6 +114,9 @@ pub(crate) struct Session<S> {
     /// [`cancel`](Self::cancel), so the end of the session stops every one of them: its child is
     /// killed and its row ends `cancelled`.
     pub(crate) commands: LiveCommands,
+    /// MOD-44 P29a: where the session's commands run when not here (a run's container); `None`
+    /// runs them through this box's shell.
+    pub(crate) shell: Option<Arc<dyn CommandShell>>,
 }
 
 impl<S> Session<S> {
@@ -403,6 +407,16 @@ impl<H: htui_core::store::WorkerHost> core::fmt::Debug for McpHost<H> {
 
 impl<H: htui_core::store::WorkerHost> ToolHost for McpHost<H> {
     fn open(&self, scope: ToolScope) -> Result<ToolLease, ToolHostError> {
+        self.open_placed(scope, None)
+    }
+
+    /// MOD-44 P29a: the session keeps `shell`, and its `command_run`, `command_start` and their
+    /// `cwd` checks go through it.
+    fn open_placed(
+        &self,
+        scope: ToolScope,
+        shell: Option<Arc<dyn CommandShell>>,
+    ) -> Result<ToolLease, ToolHostError> {
         let host = lock(&self.inner.host).clone();
         let store = htui_core::store::WorkerHost::writer(&host).ok_or(ToolHostError::Offline)?;
         let address = self.listener_address()?;
@@ -432,6 +446,7 @@ impl<H: htui_core::store::WorkerHost> ToolHost for McpHost<H> {
                 clock: Arc::clone(&config.clock),
                 command_slot: Arc::new(tokio::sync::Semaphore::new(1)),
                 commands: LiveCommands::default(),
+                shell,
             };
             (config.binary.clone(), Arc::new(session))
         };
@@ -475,6 +490,25 @@ impl<H: htui_core::store::WorkerHost> ToolHost for McpHost<H> {
         for (_, served) in lock(&self.inner.sessions).drain() {
             served.session.cancel.cancel();
         }
+    }
+
+    /// MOD-44 M2 P24: the listener's socket, bound on first use, which a run on a container
+    /// target mounts as its relay. Sessions there are told apart by token, as here.
+    fn relay_address(&self) -> Result<Option<String>, ToolHostError> {
+        self.listener_address()
+            .map(|address| Some(address.as_str().to_owned()))
+    }
+
+    /// MOD-44 M2 P24: the command and [`ENV_ADDR`] become `binary` and `address`; the name, the
+    /// arguments and [`ENV_TOKEN`] stay the lease's. A spec this host did not lend (no
+    /// [`ENV_ADDR`]) comes back unchanged.
+    fn relayed(&self, spec: &McpServerSpec, binary: &str, address: &str) -> McpServerSpec {
+        let mut relayed = spec.clone();
+        if let Some(addr) = relayed.env.get_mut(ENV_ADDR) {
+            address.clone_into(addr);
+            binary.clone_into(&mut relayed.command);
+        }
+        relayed
     }
 }
 

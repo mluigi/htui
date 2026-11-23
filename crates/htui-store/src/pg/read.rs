@@ -1450,6 +1450,7 @@ impl ReadStore for PgStore {
                    box_id      AS "box_id: BoxId",
                    probed_at,
                    probe_error,
+                   image_digest,
                    retired_at,
                    created_at,
                    updated_at
@@ -1473,6 +1474,7 @@ impl ReadStore for PgStore {
                    box_id      AS "box_id: BoxId",
                    probed_at,
                    probe_error,
+                   image_digest,
                    retired_at,
                    created_at,
                    updated_at

@@ -86,6 +86,15 @@ impl Writer {
             Self::Online(_) => "online",
         }
     }
+
+    /// Stable short identifier of the backing store (Postgres database or in-memory store).
+    #[must_use]
+    pub fn server_id(&self) -> &str {
+        match self {
+            Self::Memory(store) => store.server_id(),
+            Self::Online(pg) => pg.server_id(),
+        }
+    }
 }
 
 /// D35's refusal for the registry writes, and MOD-2 D52's for a probe that has no server to
@@ -597,6 +606,16 @@ impl WriteStore for Writer {
         match self {
             Self::Memory(store) => store.attach_child_box(new).await,
             Self::Online(pg) => pg.attach_child_box(new).await,
+        }
+    }
+
+    async fn record_target_probe(
+        &self,
+        probe: &htui_core::model::TargetProbe,
+    ) -> Result<htui_core::model::Target> {
+        match self {
+            Self::Memory(store) => store.record_target_probe(probe).await,
+            Self::Online(pg) => pg.record_target_probe(probe).await,
         }
     }
 

@@ -198,11 +198,11 @@ fn item_of(row: &SqliteRow) -> Result<Item> {
 }
 
 /// Every `target` column, in [`target_of`]'s names (MOD-130 M1, D15).
-const TARGET_SELECT: &str = "id, name, kind, locator, box_id, probed_at, probe_error, retired_at, \
-     created_at, updated_at";
+const TARGET_SELECT: &str = "id, name, kind, locator, box_id, probed_at, probe_error, \
+     image_digest, retired_at, created_at, updated_at";
 
 /// One `target` row, every column of `cache_migrations/0014_execution_targets.sql` (MOD-130 M1,
-/// D15).
+/// D15) and `0016_target_image_digest.sql` (MOD-44 M1, P12).
 fn target_of(row: &SqliteRow) -> Result<Target> {
     Ok(Target {
         id: uuid_col("target.id", &text(row, "id")?)?,
@@ -212,6 +212,7 @@ fn target_of(row: &SqliteRow) -> Result<Target> {
         box_id: opt_uuid_col::<BoxId>("target.box_id", opt_text(row, "box_id")?.as_deref())?,
         probed_at: opt_ts_col("target.probed_at", get(row, "probed_at")?)?,
         probe_error: opt_text(row, "probe_error")?,
+        image_digest: opt_text(row, "image_digest")?,
         retired_at: opt_ts_col("target.retired_at", get(row, "retired_at")?)?,
         created_at: ts_col("target.created_at", get(row, "created_at")?)?,
         updated_at: ts_col("target.updated_at", get(row, "updated_at")?)?,

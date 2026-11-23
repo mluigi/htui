@@ -9,9 +9,21 @@
 //!
 //! M2 adds [`ops`], the seam the engine prepares and collects a driven run through:
 //! [`ops::TargetOps`], with [`ops::ChannelTargets`] as its real implementation.
+//!
+//! MOD-44 M1 adds [`docker`]: [`ops::ChannelTargets`] over a docker host, a container per run.
+//!
+//! MOD-44 M2 adds the run's place on its target ([`ops::RunPlace`], plan P28): [`isolate`]'s
+//! [`isolate::ChannelIsolator`] makes and reads a driven run's step trees in its clone (P26), and
+//! [`verify`]'s [`verify::ChannelVerifier`] runs its verify commands there (P27).
+//! [`snapshot`]'s [`snapshot::ChannelSnapshots`] copies its committed trees to this box for
+//! excerpts (P29b).
 
 pub mod bundle;
 pub mod collect;
+pub mod docker;
+pub mod isolate;
 pub mod ops;
 pub mod seed;
+pub mod snapshot;
 mod util;
+pub mod verify;

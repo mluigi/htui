@@ -355,6 +355,27 @@ items it follows are done.
   **From MOD-43 (2026-11-18, `docs/decisions/mod/mod-43.md`, M1 Q2):** auto mode's pre-enqueue tag filter
   (`ready_items`) still reads this box's tags, so an item cascaded to another machine's `local` target whose tags only
   that machine has is never admitted here; switch it with the other pre-enqueue filters.
+  **Phase 1 and 2 landed, review R1 closed (`hr/MOD-44`, 2026-11-20; PRD
+  `.claude/prds/mod-44-container-execution.prd.md`, D1-D4):** M1 container channel and box (`52f9daa8`..`995331da`:
+  migration `0053_target_image_digest`, cache `0016`, `record_target_probe`, `DockerChannel`, per-run `DockerHost`,
+  `htui child-probe`, `TargetOps::{open,release,held}`, `sweep_run_hosts`; gate green 10,669/10,669), M2 agents in
+  the container (`ef3fb806`..`3f50f3c8`: launch decorator, relay mount, `ChannelIsolator` incl. in-place/divided,
+  snapshots for excerpts, `command_run` in the container, `docker` runnable on Linux, production wiring), and R1
+  fixes (`.claude/plans/mod-44-m1-m2-review.md` closed; `ec317486`..`a460d8f3`: Area A `A-H1`, `A-M1..A-M4`,
+  `A-L1`/`L2`/`L4`/`L5`/`L6`, T11 `docker_live` cases, `A-M5` rejected with live pin; Area O `O-H1`, `O-H2` promote
+  refused on driven runs, `O-M1..O-M4` with RAII `TreeSnapshot` holds, `O-L1`/`L2`/`L4`, M1 T6 recovery release;
+  Area C `C-H1` `htui.server` label via `pg_control_system()` + `current_database()`, `C-M1..C-M3`,
+  `C-L1`/`L3`/`L4`/`L5`; pure-Rust `keyring` `async-secret-service`/`async-io` in `Cargo.toml` so helper containers
+  need no `libdbus-1.so.3`; `docker_live` `DEFAULT_IMAGE` bumped to `buildpack-deps:resolute-scm` for glibc 2.43).
+  Deferred lows for maintainer: `A-L3`, `A-L7`, Area A verifier's 2 lows (`.killed` debris in `/tmp` and
+  `htui-exec: started` left in session `stderr_tail`), `O-L3`, `O-L5`, `O-L6`, `O-L7` (project MCP specs), `C-L2`,
+  lane M2 T1/T8. Verified on host at `a460d8f3`: `docker_live` 21/21 passed; full `scripts/gate.sh` PASSED (all
+  11 steps incl. Postgres & Qdrant, 10,812/10,812 tests, 0 flakes; `cache::the_spawned_refresher_passes_and_follows_the_scope`
+  confirmed passing on quiet box). M3 (Settings › Targets, tag filters, docs) stays planned and fact-checked for
+  its own session (`.claude/plans/mod-44-m3-a-person-can-start-one.plan.md`; filed MOD-184, MOD-185). Parallel runs
+  at collect: MOD-117 fills MOD-132's prepare components slot, which M1/M2 changed (`engine/target.rs`,
+  `target/ops.rs`); MOD-118 and M2 T10 both touch the Workspaces tab (`workspace_setup.rs`, `workspaces_manage`
+  snapshots); renumber migration 0053/cache 0016 and the key-catalogue pin if they moved.
 - [ ] **MOD-46 - Live streaming via `NOTIFY` (optional)** (from ANA-16, §8 item 7). `R-HIS-1`,
   `R-NF-3`. Transient `NOTIFY` deltas under 8000 bytes between recorder flushes, droppable, superseded
   by durable `session_event` rows. Start only if 16 KiB flush bursts prove unusable; replaced by
@@ -1077,6 +1098,20 @@ items it follows are done.
   picker limited to the graphs the holder's scope may name (not override graphs, no graph holding a subgraph node),
   the item source (`children`; `planner` once MOD-140 lands), and the per-graph `max_child_runs` once MOD-171 stores
   it. Keys through the catalogue (MOD-124's contexts).
+- [ ] **MOD-184 - Container targets on Windows hosts** (from MOD-44, PRD D3, `.claude/prds/mod-44-container-execution.prd.md`).
+  `R-NF-1`, `R-ORCH-15`, `R-MCP-1`. MOD-44 runs `docker` targets on Linux only (`RUNNABLE_KINDS` holds `docker` on
+  Linux). On a Windows host the MCP relay channel is a named pipe, which a Linux container cannot open, and this box's
+  `htui.exe` cannot serve as the relay helper inside a Linux image. Needs a Linux relay helper in the container and the
+  relay carried over the `docker exec -i` stream (ANA-42 §7.3, option 6.3 C) or a TCP loopback bridge, plus the
+  container's UID/GID story on Docker Desktop. macOS is the same problem (a Linux helper; Docker Desktop does not, in
+  general, connect a host Unix socket bind-mounted into a container) and is not filed yet. Runtime checks with MOD-16.
+  Blocked on MOD-44.
+- [ ] **MOD-185 - Install an agent into a container target** (from MOD-44 M1 Q-1,
+  `.claude/plans/mod-44-m1-container-channel-and-box.plan.md`). `R-AGT-10`, `R-AGT-9`. htui's agent installer (the
+  ACP registry source) and MOD-179's `archive` tool route download and unpack on this box's disk, which a docker
+  target's container cannot see, so a container target's agents come from its image or are installed by hand from the
+  login shell htui prints (MOD-44 D4). Install inside the container through the target channel into the target's home
+  volume (`htui-home-<target>`), as a permission card (`R-AGT-11`), then re-probe. Blocked on MOD-44.
 - [ ] **MOD-176 - Worktree resume without reflogs (`labels_between`)** (from MOD-125 M3, `docs/decisions/mod/mod-125.md`).
   `R-ORCH-16`. Resuming a stopped run retakes its worktrees without a reset (`Isolator::reacquire`) and refuses a
   checkout moved while stopped; `labels_between` tells an unmoved `htui/<W>` worktree branch point apart by its
@@ -1177,6 +1212,6 @@ items it follows are done.
 | Area    | Open                                                                                     |
 |---------|-------------------------------------------------------------------------------------------|
 | ANA-N   | 4 (ANA-25 learned weights, ANA-31 agy isolation, ANA-32 warm-start measurement, ANA-41 project workflows) |
-| MOD-N   | 69 (MOD-16 Windows verification, MOD-27 consult-mode spawn_subagent, MOD-75 agent question tool, MOD-44 container env, MOD-131 driven targets, MOD-134 forge adapter and credentials, MOD-136 coordinator turns, MOD-145 folder repos and repo-less runs, MOD-148 per-type seeds, MOD-151 tool guidance, MOD-153 test results and presets, MOD-154 status requests, MOD-155 pending links and citations, MOD-156 document_patch, MOD-157 attachment tools, MOD-161 related items at draft time, MOD-162 retrieval benchmark, MOD-165 lesson detector, MOD-167 memory in Qdrant, MOD-168 global memory scope, MOD-169 memory measurement, MOD-46 NOTIFY streaming, MOD-47 control plane, MOD-48 config manager, MOD-88 item-graph flow mode, MOD-94 permission answers outside the TUI, MOD-98 summary phase, MOD-99 error-reporting endpoint, MOD-100 retention sweep, MOD-101 step exit code, MOD-102 workspace prompt scope, MOD-103 chat per session, MOD-104 identity bootstrap, MOD-105 claude login and install, MOD-106 primary repo, MOD-107 priority and labels, MOD-108 boxes and repos, MOD-109 settings surfaces, MOD-110 agents and quota, MOD-111 run control, MOD-113 prompt library, MOD-114 TUI notifications/coverage/attachments/editor, MOD-117 workspace components, MOD-118 requirements in Workspaces, MOD-119 Backlog redesign, MOD-120 graphs redesign, MOD-121 Chat groups and htui agent, MOD-123 Settings redesign, MOD-124 Toolbox and workflow editor, MOD-126 light model, MOD-128 bundles, MOD-129 hooks/sub-agents/mods run resources, MOD-140 planner tools and run-time changes, MOD-142 runs pane for divided runs, MOD-171 per-graph run bounds, MOD-172 part keys with / or @, MOD-173 new key defaults give way, MOD-174 graph editor polish, MOD-175 Qdrant admin deadline, MOD-176 worktree resume without reflogs, MOD-177 coding-session admission, MOD-178 agent-row deny set, MOD-180 command-backed excerpt provider, MOD-183 subgraph node form, MOD-8 import; deferred MOD-36 weighted assignment, MOD-3 diff, MOD-5 tracker, MOD-182 worker-box checkouts) |
+| MOD-N   | 71 (MOD-16 Windows verification, MOD-27 consult-mode spawn_subagent, MOD-75 agent question tool, MOD-44 container env, MOD-131 driven targets, MOD-134 forge adapter and credentials, MOD-136 coordinator turns, MOD-145 folder repos and repo-less runs, MOD-148 per-type seeds, MOD-151 tool guidance, MOD-153 test results and presets, MOD-154 status requests, MOD-155 pending links and citations, MOD-156 document_patch, MOD-157 attachment tools, MOD-161 related items at draft time, MOD-162 retrieval benchmark, MOD-165 lesson detector, MOD-167 memory in Qdrant, MOD-168 global memory scope, MOD-169 memory measurement, MOD-46 NOTIFY streaming, MOD-47 control plane, MOD-48 config manager, MOD-88 item-graph flow mode, MOD-94 permission answers outside the TUI, MOD-98 summary phase, MOD-99 error-reporting endpoint, MOD-100 retention sweep, MOD-101 step exit code, MOD-102 workspace prompt scope, MOD-103 chat per session, MOD-104 identity bootstrap, MOD-105 claude login and install, MOD-106 primary repo, MOD-107 priority and labels, MOD-108 boxes and repos, MOD-109 settings surfaces, MOD-110 agents and quota, MOD-111 run control, MOD-113 prompt library, MOD-114 TUI notifications/coverage/attachments/editor, MOD-117 workspace components, MOD-118 requirements in Workspaces, MOD-119 Backlog redesign, MOD-120 graphs redesign, MOD-121 Chat groups and htui agent, MOD-123 Settings redesign, MOD-124 Toolbox and workflow editor, MOD-126 light model, MOD-128 bundles, MOD-129 hooks/sub-agents/mods run resources, MOD-140 planner tools and run-time changes, MOD-142 runs pane for divided runs, MOD-171 per-graph run bounds, MOD-172 part keys with / or @, MOD-173 new key defaults give way, MOD-174 graph editor polish, MOD-175 Qdrant admin deadline, MOD-176 worktree resume without reflogs, MOD-177 coding-session admission, MOD-178 agent-row deny set, MOD-180 command-backed excerpt provider, MOD-183 subgraph node form, MOD-184 Windows container targets, MOD-185 agent install in a container, MOD-8 import; deferred MOD-36 weighted assignment, MOD-3 diff, MOD-5 tracker, MOD-182 worker-box checkouts) |
 | CLEAN-N | 0 |
 | TOOL-N  | 3 (TOOL-12 sandbox settings hardening, TOOL-13 requirement-citation check, TOOL-18 dev Postgres crash) |

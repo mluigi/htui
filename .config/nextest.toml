@@ -16,10 +16,18 @@ nextest-version = { required = "0.9.151" }
 # isolation_live) share `live-agent` the same way: that lock serialises them
 # under cargo test only, since nextest gives each test its own process. A new
 # such module joins the filter below.
+#
+# The `#[ignore]`d live docker cases (MOD-44) sit in a `docker_live` module in
+# the `it` binaries of htui-agent, htui-orch and htui, each module with its own
+# `ONE_AT_A_TIME` lock, and share `live-docker`: they make and remove real
+# containers and volumes on one daemon, and one reads a container's processes.
+# A new live docker case goes in one of those modules. Being ignored, they are
+# listed only with `--run-ignored all` added to the show-config line above.
 
 [test-groups]
 live-qdrant = { max-threads = 1 }
 live-agent = { max-threads = 1 }
+live-docker = { max-threads = 1 }
 
 [[profile.default.overrides]]
 filter = 'test(/^qdrant_live::|^qdrant_worker::|live_qdrant/)'
@@ -28,6 +36,10 @@ test-group = 'live-qdrant'
 [[profile.default.overrides]]
 filter = 'package(htui-agent) and binary(it) and test(/^(agy|auth|cli|isolation)_live::/)'
 test-group = 'live-agent'
+
+[[profile.default.overrides]]
+filter = 'binary(it) and test(/^docker_live::/)'
+test-group = 'live-docker'
 
 # The gate's profile: run everything, retry once (a pass on retry shows as
 # FLAKY in the summary), and write per-test times to

@@ -662,6 +662,7 @@ async fn the_resolved_token_reaches_no_persisted_row() {
         resume: None,
         budget_micros: None,
         prompt: None,
+        place: None,
     };
 
     // The scrubber is built from the same resolved env the session runs with, which is the wiring

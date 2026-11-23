@@ -2373,15 +2373,16 @@ mod tests {
     async fn target_choices_list_live_targets_and_mark_planned_kinds() {
         let backend = demo();
         let writer = backend.writer().expect("a memory backend writes");
-        let docker = writer
+        // An ssh target: a planned kind in every build (`docker` runs on Linux, MOD-44 P34).
+        let builder = writer
             .create_target(NewTarget {
                 id: TargetId::new(),
                 name: "builder".to_owned(),
-                kind: TargetKind::Docker,
-                locator: serde_json::json!({}),
+                kind: TargetKind::Ssh,
+                locator: serde_json::json!({"host": "build"}),
             })
             .await
-            .expect("a docker target");
+            .expect("an ssh target");
         let old = writer
             .create_target(NewTarget {
                 id: TargetId::new(),
@@ -2413,11 +2414,11 @@ mod tests {
                 .map(|choice| (choice.name.as_str(), choice.kind, choice.planned))
                 .collect::<Vec<_>>(),
             [
-                ("builder", TargetKind::Docker, Some("MOD-44")),
+                ("builder", TargetKind::Ssh, Some("MOD-131")),
                 (seed::LOCAL_TARGET_NAME, TargetKind::Local, None),
             ]
         );
-        assert_eq!(choices.targets[0].id, docker.id);
+        assert_eq!(choices.targets[0].id, builder.id);
     }
 
     /// The target the scope row of Platform names.

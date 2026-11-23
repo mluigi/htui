@@ -728,6 +728,17 @@ pub enum EngineError {
         /// The parked integrate step.
         step: StepId,
     },
+    /// MOD-44 R1 O-H2: a driven run's step works in the run's place on its target (a container),
+    /// whose paths and tools a chat on this box cannot reach, so it is not promoted. Carrying the
+    /// place into the chat is MOD-44 M3's.
+    #[error(
+        "step {step} ran in its run's container on the target, not on this box; a chat with it is \
+         not supported yet"
+    )]
+    PromoteDriven {
+        /// The driven run's step named.
+        step: StepId,
+    },
     /// MOD-139 M3 Confirm 3 (T3 repair 2): a landing answer on an integrate step whose park
     /// outranked its post-check (`missing_output`, a deadline, a cap, a crashed session), so its
     /// note does not say `integrate_incomplete`; the post-check, re-run over the step's recorded
@@ -1351,18 +1362,19 @@ pub fn retry_admitted(
 
 /// §6.2's `promote to chat` (`docs/ANA-2.md:1563`, MOD-4 plan D163, blueprint D191).
 ///
-/// The run has not finished, the step is `running`, `awaiting_approval` or `failed`, the step is
-/// its position's latest attempt, the item is not `blocked` (an escalated item needs `Unblock`
-/// first, plan D161 case 2), the step is not a fan-out candidate, and no chat of this process is
-/// live (blueprint D185: the Chat tab hosts one session).
+/// The run has not finished and is not driven (MOD-44 R1 O-H2: its trees are in its place on the
+/// target, which a chat on this box cannot reach), the step is `running`, `awaiting_approval` or
+/// `failed`, the step is its position's latest attempt, the item is not `blocked` (an escalated
+/// item needs `Unblock` first, plan D161 case 2), the step is not a fan-out candidate, and no chat
+/// of this process is live (blueprint D185: the Chat tab hosts one session).
 ///
 /// `steps` are the run's rows. Plan D134's rule, as [`retry_enabled`] applies it: a `failed`
 /// attempt a retry replaced stays `failed` for good, and promoting it would park a second step
 /// beside the position's real one, which the walk never reads ([`latest_at`]).
 ///
 /// # Errors
-/// [`EngineError::RunStatus`], [`EngineError::NotGated`], [`EngineError::StaleSlot`],
-/// [`EngineError::ItemBlocked`], [`EngineError::PromoteCandidate`],
+/// [`EngineError::RunStatus`], [`EngineError::PromoteDriven`], [`EngineError::NotGated`],
+/// [`EngineError::StaleSlot`], [`EngineError::ItemBlocked`], [`EngineError::PromoteCandidate`],
 /// [`EngineError::PromoteIntegrate`] (MOD-139 M3 ruling R-1: no integrate row is promoted) or
 /// [`EngineError::ChatLive`], in that order.
 pub fn promote_enabled(
@@ -1379,6 +1391,11 @@ pub fn promote_enabled(
             status: run.status,
             expected: "running | awaiting_approval",
         });
+    }
+    // MOD-44 R1 O-H2: a chat opens on this box, and a driven run's trees and tools are in its
+    // place on the target; carrying the place into the chat is MOD-44 M3's.
+    if run.is_driven() {
+        return Err(EngineError::PromoteDriven { step: step.id });
     }
     if !matches!(
         step.status,
@@ -2710,6 +2727,46 @@ mod tests {
             matches!(refused, EngineError::ChatLive { step: None }),
             "{refused}"
         );
+    }
+
+    /// MOD-44 R1 O-H2: a driven run's step is never promoted (its trees and tools are in the
+    /// run's container), and says so in plain words; a local run's step still is.
+    #[test]
+    fn promote_is_refused_on_a_driven_run() {
+        use htui_core::model::{BoxId, TargetId};
+        let (mut step, phase) = review();
+        let mut local = parked_run();
+        local.target_id = Some(TargetId::new());
+        local.executing_box_id = Some(local.target_box_id);
+        let mut driven = local.clone();
+        driven.executing_box_id = Some(BoxId::new());
+        assert!(driven.is_driven() && !local.is_driven());
+        for status in [
+            StepStatus::Running,
+            StepStatus::AwaitingApproval,
+            StepStatus::Failed,
+        ] {
+            step.status = status;
+            let steps = [step.clone()];
+            assert!(
+                promote_enabled(&local, Status::Open, &steps, &step, &phase, false).is_ok(),
+                "`{status}` on a local run is promotable"
+            );
+            let refused = promote_enabled(&driven, Status::Open, &steps, &step, &phase, false)
+                .expect_err("a driven run's step is not promoted");
+            assert!(
+                matches!(refused, EngineError::PromoteDriven { step: id } if id == step.id),
+                "`{status}`: {refused}"
+            );
+            assert_eq!(
+                refused.to_string(),
+                format!(
+                    "step {} ran in its run's container on the target, not on this box; a chat \
+                     with it is not supported yet",
+                    step.id
+                )
+            );
+        }
     }
 
     /// MOD-139 M3 ruling R-1 (T3 repair 2): the guard the worker's views share refuses every

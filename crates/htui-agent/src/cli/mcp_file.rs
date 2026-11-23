@@ -106,6 +106,12 @@ impl McpConfigFile {
     pub fn path(&self) -> &Path {
         &self.path
     }
+
+    /// The file's path below `base`, the directory it was written in (MOD-44 P25): what a mounted
+    /// directory's `there` is joined with. The whole path when `base` is not a prefix.
+    pub(crate) fn relative_to(&self, base: &Path) -> &Path {
+        self.path.strip_prefix(base).unwrap_or(&self.path)
+    }
 }
 
 impl Drop for McpConfigFile {

@@ -610,20 +610,29 @@ impl CliDriver {
     /// every session whatever `user_extensions` says. Only `io_in` calls this in production, so it
     /// marks exactly the sessions; a probe, which spawns through `launch::spawn`, never gets it.
     ///
+    /// **A placed session** (`spec.place`, MOD-44 P19) starts from the place's recorded launch
+    /// instead, never from `launch_from`, whose disk check and `tools::resolve` are this box's.
+    ///
     /// # Errors
     /// `crate::launch::launch_from`'s, unchanged; [`DriverError::Transport`] for a prepared
-    /// transport, which spawns nothing and so has no launch to describe.
+    /// transport, which spawns nothing and so has no launch to describe; for a placed session with
+    /// no recorded launch, [`DriverError::Spawn`] with
+    /// [`not_probed_on_target`](crate::placement::not_probed_on_target).
     pub async fn launch_for(&self, spec: &SessionSpec) -> Result<ResolvedLaunch> {
-        let (launch, recorded) = match &self.io {
-            IoSource::Spawn { launch, recorded } => (launch, recorded),
-            #[cfg(feature = "test-support")]
-            IoSource::Prepared(_) => {
-                return Err(DriverError::Transport(
-                    "a prepared transport spawns nothing".to_owned(),
-                ));
-            }
+        let mut resolved = if let Some(place) = &spec.place {
+            crate::placement::placed_launch(place)?
+        } else {
+            let (launch, recorded) = match &self.io {
+                IoSource::Spawn { launch, recorded } => (launch, recorded),
+                #[cfg(feature = "test-support")]
+                IoSource::Prepared(_) => {
+                    return Err(DriverError::Transport(
+                        "a prepared transport spawns nothing".to_owned(),
+                    ));
+                }
+            };
+            crate::launch::launch_from(launch, recorded.as_ref(), &spec.cwd).await?
         };
-        let mut resolved = crate::launch::launch_from(launch, recorded.as_ref(), &spec.cwd).await?;
         resolved.env.extend(spec.env.clone());
         crate::launch::strip_billing_env(&mut resolved, &self.strip_env, &self.name);
         crate::launch::mark_session(&mut resolved.env);
@@ -672,6 +681,10 @@ impl CliDriver {
     /// ([`crate::private_dir::base`]), `Some` a directory a test owns, so the failed-spawn arm's
     /// cleanup is observable without racing every other test on the shared base (MOD-79 review
     /// L1).
+    ///
+    /// A placed session whose place mounts a directory (MOD-44 P25) writes the config under its
+    /// `here` instead, whatever `mcp_base` says, and the argv names it under `there`: the path the
+    /// agent on the target opens. The process is spawned through the place's decorator.
     async fn io_in(
         &self,
         spec: &SessionSpec,
@@ -689,23 +702,30 @@ impl CliDriver {
                 // runs to its end, and tokio drops an output nobody joins, which removes the file
                 // and its directory. A `JoinError` is `launch::spawn`'s lookup's mapping.
                 let servers = spec.mcp.clone();
+                let mounted = spec.place.as_ref().and_then(|place| place.mcp_dir.clone());
+                let base = mounted.as_ref().map(|dir| dir.here.clone()).or(mcp_base);
                 let config = crate::contained::spawn_blocking(move || {
-                    let base = mcp_base.unwrap_or_else(crate::private_dir::base);
+                    let base = base.unwrap_or_else(crate::private_dir::base);
                     McpConfigFile::write_in(&base, &servers)
                 })
                 .await
                 .map_err(|err| DriverError::Transport(format!("writing the MCP config: {err}")))?
                 // The io error names the directory or file it tried (review L5).
                 .map_err(|err| DriverError::Spawn(format!("cannot write the MCP config: {err}")))?;
+                // The path the agent opens: under `there` for a mounted directory.
+                let named = config.as_ref().map(|config| match &mounted {
+                    Some(dir) => dir.there.join(config.relative_to(&dir.here)),
+                    None => config.path().to_path_buf(),
+                });
                 resolved.args = argv(
                     &resolved.args,
                     &self.cli_settings(),
                     spec,
                     session_id,
-                    config.as_ref().map(McpConfigFile::path),
+                    named.as_deref(),
                     self.settings.user_extensions,
                 );
-                let spawned = crate::launch::spawn(&resolved, &spec.cwd).await?;
+                let spawned = crate::placement::spawn_session(&resolved, spec).await?;
                 Ok((ChildIo::from_spawned(spawned)?, config))
             }
             #[cfg(feature = "test-support")]
@@ -2020,6 +2040,7 @@ mod tests {
             resume: None,
             budget_micros: None,
             prompt: None,
+            place: None,
         };
 
         let Err(err) = driver.io_in(&spec, "session-id", Some(base.clone())).await else {

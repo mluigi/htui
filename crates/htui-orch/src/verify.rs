@@ -29,10 +29,12 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
+use htui_agent::launch::ResolvedLaunch;
+use htui_agent::placement::LaunchDecorator;
 use htui_core::model::{StepId, VerifyOutcome};
 use htui_core::scrub::Scrubber;
 use tokio::io::AsyncReadExt as _;
@@ -685,6 +687,292 @@ pub async fn run_shell_with(
     }
 }
 
+// -- MOD-44 P29a: `command_run` somewhere else -------------------------------------------------
+
+/// MOD-44 P29a: where a `command_run` runs when it is not this box's shell (a run's container).
+///
+/// The session's tool host holds one for a placed session; with none, `command_run` calls
+/// [`run_shell_with`] here as before.
+pub trait CommandShell: Send + Sync + fmt::Debug {
+    /// [`run_shell_with`]'s contract, somewhere else: merged output streamed to `sink`, killed at
+    /// `budget` or when `stop` resolves, infallible.
+    fn run<'a>(
+        &'a self,
+        command: &'a str,
+        cwd: &'a Path,
+        budget: Duration,
+        stop: Pin<Box<dyn Future<Output = ()> + Send + 'a>>,
+        sink: &'a (dyn Fn(&[u8]) + Send + Sync),
+    ) -> Pin<Box<dyn Future<Output = ShellRun> + Send + 'a>>;
+
+    /// Whether `dir` is a directory there (`command_run`'s `cwd` check).
+    fn is_dir<'a>(&'a self, dir: &'a Path) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>>;
+}
+
+/// How long [`PlacedShell::is_dir`]'s one exec may take before it answers `false`.
+const IS_DIR_BUDGET: Duration = Duration::from_secs(30);
+
+/// MOD-44 P29a: a [`CommandShell`] that carries every command to a place through its
+/// [`LaunchDecorator`] (a run's container: one `docker exec` each).
+///
+/// The launch is `sh -c "exec 2>&1\n<command>"` with no environment of its own (P22: the
+/// container's stands in for htui's), wrapped without stdin, spawned here; the command's stdout
+/// and stderr are merged **there**, so the client's own stderr is the transport's alone, which
+/// [`LaunchDecorator::classify`] reads. Every kill — the budget, `stop`, the end of a clean exit
+/// and a dropped call — kills the remote group first, then the client.
+#[derive(Debug)]
+pub struct PlacedShell {
+    decorator: Arc<dyn LaunchDecorator>,
+}
+
+impl PlacedShell {
+    /// The shell that runs every command through `decorator`.
+    #[must_use]
+    pub fn new(decorator: Arc<dyn LaunchDecorator>) -> Self {
+        Self { decorator }
+    }
+
+    /// `launch` wrapped by the decorator (no stdin) and spawned here, with its remote stop.
+    async fn spawn(&self, launch: &ResolvedLaunch, cwd: &Path) -> Result<PlacedGuard, String> {
+        let wrapped = self
+            .decorator
+            .wrap(launch, cwd, false)
+            .map_err(driver_sentence)?;
+        let spawned = htui_agent::launch::spawn(&wrapped.local, &wrapped.local_cwd)
+            .await
+            .map_err(driver_sentence)?
+            .with_remote(wrapped.remote);
+        Ok(PlacedGuard {
+            spawned,
+            ended: false,
+        })
+    }
+
+    /// [`CommandShell::run`]'s body.
+    async fn execute(
+        &self,
+        command: &str,
+        cwd: &Path,
+        budget: Duration,
+        stop: Pin<Box<dyn Future<Output = ()> + Send + '_>>,
+        sink: &(dyn Fn(&[u8]) + Send + Sync),
+    ) -> ShellRun {
+        let launch = ResolvedLaunch {
+            command: "sh".to_owned(),
+            args: vec!["-c".to_owned(), format!("exec 2>&1\n{command}")],
+            env: BTreeMap::new(),
+            env_remove: Vec::new(),
+        };
+        let mut child = match self.spawn(&launch, cwd).await {
+            Ok(child) => child,
+            Err(reason) => {
+                return ShellRun {
+                    exit_code: None,
+                    output: reason,
+                    truncated: false,
+                    ended: ShellEnd::SpawnFailed,
+                };
+            }
+        };
+
+        /// How the race below ended, as in [`run_shell_with`].
+        enum Race {
+            Waited(htui_agent::Result<std::process::ExitStatus>),
+            TimedOut,
+            Stopped,
+        }
+
+        let captured = Mutex::new(TailBuffer::new(CAPTURE_TAIL));
+        let printed = AtomicUsize::new(0);
+        let said = Mutex::new(Vec::<String>::new());
+        // The command is told end of file by the wrapper; the client's stdin is closed here.
+        drop(child.spawned.take_stdin());
+        let stdout = child
+            .spawned
+            .take_stdout()
+            .map(|stdout| stdout.into_inner());
+        let mut stderr = child.spawned.tap_stderr();
+        let race = {
+            let run = async {
+                let mut drains = std::pin::pin!(async {
+                    tokio::join!(drain_counting(stdout, &captured, &printed, sink), async {
+                        while let Some(line) = stderr.recv().await {
+                            let mut said = said.lock().unwrap_or_else(PoisonError::into_inner);
+                            if said.len() < CLIENT_STDERR_LINES {
+                                said.push(line);
+                            }
+                        }
+                    },);
+                });
+                let mut drained = false;
+                let waited = {
+                    let mut wait = std::pin::pin!(child.spawned.wait());
+                    loop {
+                        tokio::select! {
+                            waited = &mut wait => break waited,
+                            () = &mut drains, if !drained => drained = true,
+                        }
+                    }
+                };
+                if !drained {
+                    let _ = tokio::time::timeout(PIPE_GRACE, &mut drains).await;
+                }
+                waited
+            };
+            tokio::select! {
+                waited = run => Race::Waited(waited),
+                () = tokio::time::sleep(budget) => Race::TimedOut,
+                () = stop => Race::Stopped,
+            }
+        };
+        // Every path ends with the group killed there, then the client (P29a).
+        child.kill().await;
+        let stderr = said
+            .into_inner()
+            .unwrap_or_else(PoisonError::into_inner)
+            .join("\n");
+        let (exit_code, ended, reason) = match race {
+            Race::Waited(Ok(status)) => {
+                if let Some(sentence) = self.decorator.classify(status.code(), &stderr) {
+                    return spawn_failed(sentence);
+                }
+                if status.code() == Some(127)
+                    && let Some(program) = wrapper_not_found(&stderr)
+                {
+                    return spawn_failed(program_not_there(program, &self.decorator.describe()));
+                }
+                match status.code() {
+                    Some(code) => (Some(code), ShellEnd::Exited, None),
+                    None => (None, ShellEnd::Signalled, None),
+                }
+            }
+            Race::Waited(Err(err)) => (
+                None,
+                ShellEnd::Signalled,
+                Some(placed_wait_failed(&driver_sentence(err))),
+            ),
+            Race::TimedOut => (None, ShellEnd::TimedOut, None),
+            Race::Stopped => (None, ShellEnd::Signalled, None),
+        };
+        let output = take_output(&captured);
+        ShellRun {
+            exit_code,
+            output: match reason {
+                Some(reason) => with_output(reason, output),
+                None => output,
+            },
+            truncated: printed.load(Ordering::SeqCst) > CAPTURE_TAIL,
+            ended,
+        }
+    }
+
+    /// [`CommandShell::is_dir`]'s body: `test -d .` run in `dir` there, so a `dir` the place
+    /// cannot enter answers `false` as surely as one that is not a directory.
+    async fn directory(&self, dir: &Path) -> bool {
+        let launch = ResolvedLaunch {
+            command: "test".to_owned(),
+            args: vec!["-d".to_owned(), ".".to_owned()],
+            env: BTreeMap::new(),
+            env_remove: Vec::new(),
+        };
+        let Ok(mut child) = self.spawn(&launch, dir).await else {
+            return false;
+        };
+        drop(child.spawned.take_stdin());
+        let answer = match tokio::time::timeout(IS_DIR_BUDGET, child.spawned.wait()).await {
+            Ok(Ok(status)) => status.success(),
+            Ok(Err(_)) | Err(_) => false,
+        };
+        child.kill().await;
+        answer
+    }
+}
+
+impl CommandShell for PlacedShell {
+    fn run<'a>(
+        &'a self,
+        command: &'a str,
+        cwd: &'a Path,
+        budget: Duration,
+        stop: Pin<Box<dyn Future<Output = ()> + Send + 'a>>,
+        sink: &'a (dyn Fn(&[u8]) + Send + Sync),
+    ) -> Pin<Box<dyn Future<Output = ShellRun> + Send + 'a>> {
+        Box::pin(self.execute(command, cwd, budget, stop, sink))
+    }
+
+    fn is_dir<'a>(&'a self, dir: &'a Path) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>> {
+        Box::pin(self.directory(dir))
+    }
+}
+
+/// How many lines of the client's own stderr a [`PlacedShell`] keeps for
+/// [`LaunchDecorator::classify`], which reads the first.
+const CLIENT_STDERR_LINES: usize = 64;
+
+/// The program the exec wrapper said it could not find (`htui-exec: <prog>: not found`).
+fn wrapper_not_found(stderr: &str) -> Option<&str> {
+    stderr.lines().map(str::trim).find_map(|line| {
+        line.strip_prefix("htui-exec: ")
+            .and_then(|rest| rest.strip_suffix(": not found"))
+    })
+}
+
+/// A [`ShellRun`] that never ran: `reason` is the whole output.
+fn spawn_failed(reason: String) -> ShellRun {
+    ShellRun {
+        exit_code: None,
+        output: reason,
+        truncated: false,
+        ended: ShellEnd::SpawnFailed,
+    }
+}
+
+/// A driver error's own sentence, without the driver's prefix.
+fn driver_sentence(err: htui_agent::DriverError) -> String {
+    match err {
+        htui_agent::DriverError::Spawn(said) | htui_agent::DriverError::Transport(said) => said,
+        other => other.to_string(),
+    }
+}
+
+/// MOD-44 P29a: the place has no `program` on its `PATH` (the exec wrapper answered 127).
+#[must_use]
+pub fn program_not_there(program: &str, place: &str) -> String {
+    format!("{program} is not installed in {place} (not found on its PATH)")
+}
+
+/// MOD-44 P29a: the client of a placed command could not be waited for.
+fn placed_wait_failed(said: &str) -> String {
+    format!("the shell could not be waited for: {said}")
+}
+
+/// A [`PlacedShell`] child: dropped before it ended (an aborted call), it kills the remote group
+/// on a detached task and the client at once, as [`GroupGuard`] does here.
+struct PlacedGuard {
+    spawned: htui_agent::launch::Spawned,
+    ended: bool,
+}
+
+impl PlacedGuard {
+    /// Kills the remote group, then the client, and reaps it. A failed client kill is only
+    /// logged (the client has usually exited already); a remote failure is `kill_tree`'s warning,
+    /// and the run's end removes whatever is left there.
+    async fn kill(&mut self) {
+        if let Err(error) = self.spawned.kill_tree().await {
+            tracing::debug!(%error, "a placed command's client was already gone");
+        }
+        self.ended = true;
+    }
+}
+
+impl Drop for PlacedGuard {
+    fn drop(&mut self) {
+        if !self.ended {
+            let _ = self.spawned.start_kill();
+        }
+    }
+}
+
 /// H-18: [`run_shell`]'s and the verifier's child (MOD-125 M2 D5), whose whole process group
 /// (job object) is killed when the future is dropped before the child ended — a `command_run`
 /// call aborted by `notifications/cancelled` or by its connection closing, or a check whose walk
@@ -1048,7 +1336,7 @@ mod shell_tests {
     /// Polls until no process matches `pattern`, or fails after five seconds. A host without
     /// `pgrep` fails the check rather than passing it vacuously (R1 ADV-1).
     #[cfg(unix)]
-    async fn until_gone(pattern: &str, why: &str) {
+    pub(super) async fn until_gone(pattern: &str, why: &str) {
         let started = std::time::Instant::now();
         while std::process::Command::new("pgrep")
             .args(["-f", pattern])
@@ -1173,6 +1461,319 @@ mod shell_tests {
         .await;
         assert_eq!((ran.exit_code, ran.ended), (None, ShellEnd::SpawnFailed));
         assert!(ran.output.starts_with("cannot spawn "), "{:?}", ran.output);
+    }
+}
+
+/// MOD-44 P29a, P35: [`PlacedShell`] over `placement::testkit::Hop`, a decorator whose target is
+/// this box: the same wrapper and pid file as a `docker exec`, a recorded and real group kill.
+#[cfg(all(test, unix))]
+mod placed_tests {
+    use std::future::Future;
+    use std::path::Path;
+    use std::pin::Pin;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use htui_agent::launch::ResolvedLaunch;
+    use htui_agent::placement::testkit::Hop;
+    use htui_agent::placement::{LaunchDecorator, Wrapped};
+
+    use super::{CommandShell, PlacedShell, ShellEnd, ShellRun, shell_tests};
+    use crate::isolate::git::CAPTURE_TAIL;
+
+    /// A `stop` that never fires.
+    fn never<'a>() -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+        Box::pin(std::future::pending())
+    }
+
+    /// `command` through a [`PlacedShell`] over `hop` in `cwd`, every chunk into `seen`.
+    async fn run_on(
+        hop: &Arc<Hop>,
+        command: &str,
+        cwd: &Path,
+        budget: Duration,
+        seen: &Mutex<Vec<u8>>,
+    ) -> ShellRun {
+        let shell = PlacedShell::new(Arc::clone(hop) as Arc<dyn LaunchDecorator>);
+        shell
+            .run(command, cwd, budget, never(), &|chunk| {
+                seen.lock().expect("sink lock").extend_from_slice(chunk);
+            })
+            .await
+    }
+
+    /// A hop whose wrapped program is not there: the wrapper answers 127 with its own line. With
+    /// `classified`, the decorator tells that failure as its own sentence.
+    #[derive(Debug)]
+    struct Missing {
+        hop: Arc<Hop>,
+        classified: bool,
+    }
+
+    impl LaunchDecorator for Missing {
+        fn describe(&self) -> String {
+            "a missing place".to_owned()
+        }
+
+        fn wrap(
+            &self,
+            launch: &ResolvedLaunch,
+            cwd: &Path,
+            stdin: bool,
+        ) -> htui_agent::Result<Wrapped> {
+            let mut missing = launch.clone();
+            missing.command = "htui-no-such-shell-7311".to_owned();
+            self.hop.wrap(&missing, cwd, stdin)
+        }
+
+        fn classify(&self, code: Option<i32>, stderr: &str) -> Option<String> {
+            (self.classified && code == Some(127) && stderr.contains("htui-exec: "))
+                .then(|| "the place is gone".to_owned())
+        }
+    }
+
+    /// P29a: stdout and stderr reach the sink merged, every byte, in the target's `cwd`; the
+    /// answer keeps the 64 KiB tail and says it truncated; the launch is `sh -c` with no stdin
+    /// and no environment of its own (P22).
+    #[tokio::test]
+    async fn a_placed_shell_streams_merged_output_and_keeps_the_tail() {
+        let hop = Hop::new();
+        let dir = tempfile::tempdir().expect("a scratch dir");
+        let seen = Mutex::new(Vec::new());
+        let ran = run_on(
+            &hop,
+            "echo out; echo err >&2; pwd -P; exit 3",
+            dir.path(),
+            Duration::from_secs(30),
+            &seen,
+        )
+        .await;
+        assert_eq!((ran.exit_code, ran.ended), (Some(3), ShellEnd::Exited));
+        let seen = String::from_utf8(seen.into_inner().expect("sink lock")).expect("utf-8");
+        let here = dir.path().canonicalize().expect("canonical");
+        for said in ["out\n", "err\n", here.to_str().expect("utf-8")] {
+            assert!(seen.contains(said), "the sink saw {said:?}: {seen:?}");
+            assert!(
+                ran.output.contains(said),
+                "the tail kept {said:?}: {:?}",
+                ran.output
+            );
+        }
+        assert!(!ran.truncated);
+        let wraps = hop.wraps();
+        assert_eq!(wraps.len(), 1, "one exec");
+        assert_eq!(wraps[0].launch.command, "sh");
+        assert_eq!(wraps[0].launch.args[0], "-c");
+        assert!(wraps[0].launch.env.is_empty(), "no `-e` (P22)");
+        assert_eq!(
+            (wraps[0].cwd.as_path(), wraps[0].stdin),
+            (dir.path(), false)
+        );
+
+        let seen = Mutex::new(Vec::new());
+        let ran = run_on(
+            &hop,
+            "head -c 100000 /dev/zero | tr '\\0' a; echo; echo the-end",
+            dir.path(),
+            Duration::from_secs(30),
+            &seen,
+        )
+        .await;
+        assert_eq!(ran.exit_code, Some(0));
+        assert_eq!(
+            seen.into_inner().expect("sink lock").len(),
+            100_000 + "\nthe-end\n".len()
+        );
+        assert_eq!(
+            ran.output.len(),
+            CAPTURE_TAIL,
+            "the row keeps only the tail"
+        );
+        assert!(ran.output.ends_with("the-end\n"));
+        assert!(ran.truncated);
+    }
+
+    /// P29a: the budget kills the remote group (the hop records the kill, and the group is gone)
+    /// and answers `TimedOut`.
+    #[tokio::test]
+    async fn the_budget_kills_the_remote_group() {
+        const PATTERN: &str = "sleep 30.7312";
+        let hop = Hop::new();
+        let dir = tempfile::tempdir().expect("a scratch dir");
+        let started = std::time::Instant::now();
+        let seen = Mutex::new(Vec::new());
+        let ran = run_on(
+            &hop,
+            &format!("echo begun; {PATTERN} & {PATTERN}"),
+            dir.path(),
+            Duration::from_millis(800),
+            &seen,
+        )
+        .await;
+        assert_eq!((ran.exit_code, ran.ended), (None, ShellEnd::TimedOut));
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "killed, not waited"
+        );
+        assert!(ran.output.contains("begun"), "{:?}", ran.output);
+        assert!(hop.kills() >= 1, "the remote group was killed");
+        shell_tests::until_gone(PATTERN, "the remote group outlived the budget").await;
+    }
+
+    /// P29a: `stop` kills the remote group and answers `Signalled`.
+    #[tokio::test]
+    async fn stop_kills_the_remote_group_and_answers_signalled() {
+        const PATTERN: &str = "sleep 30.7313";
+        let hop = Hop::new();
+        let dir = tempfile::tempdir().expect("a scratch dir");
+        let shell = PlacedShell::new(Arc::clone(&hop) as Arc<dyn LaunchDecorator>);
+        let ran = shell
+            .run(
+                PATTERN,
+                dir.path(),
+                Duration::from_secs(60),
+                Box::pin(tokio::time::sleep(Duration::from_millis(500))),
+                &|_| {},
+            )
+            .await;
+        assert_eq!((ran.exit_code, ran.ended), (None, ShellEnd::Signalled));
+        assert!(hop.kills() >= 1, "the remote group was killed");
+        shell_tests::until_gone(PATTERN, "the remote group outlived the stop").await;
+    }
+
+    /// P29a: 127 from the wrapper (its program is not there) is `SpawnFailed` naming the
+    /// program and the place; a decorator's own classification wins; 127 from the command itself
+    /// is the command's exit.
+    #[tokio::test]
+    async fn a_127_from_the_wrapper_is_a_spawn_failure() {
+        let dir = tempfile::tempdir().expect("a scratch dir");
+        let seen = Mutex::new(Vec::new());
+        let shell = PlacedShell::new(Arc::new(Missing {
+            hop: Hop::new(),
+            classified: false,
+        }));
+        let ran = shell
+            .run(
+                "true",
+                dir.path(),
+                Duration::from_secs(30),
+                never(),
+                &|_| {},
+            )
+            .await;
+        assert_eq!((ran.exit_code, ran.ended), (None, ShellEnd::SpawnFailed));
+        assert_eq!(
+            ran.output,
+            super::program_not_there("htui-no-such-shell-7311", "a missing place")
+        );
+
+        let shell = PlacedShell::new(Arc::new(Missing {
+            hop: Hop::new(),
+            classified: true,
+        }));
+        let ran = shell
+            .run(
+                "true",
+                dir.path(),
+                Duration::from_secs(30),
+                never(),
+                &|_| {},
+            )
+            .await;
+        assert_eq!((ran.exit_code, ran.ended), (None, ShellEnd::SpawnFailed));
+        assert_eq!(ran.output, "the place is gone");
+
+        let ran = run_on(
+            &Hop::new(),
+            "htui-no-such-command-7314",
+            dir.path(),
+            Duration::from_secs(30),
+            &seen,
+        )
+        .await;
+        assert_eq!(
+            (ran.exit_code, ran.ended),
+            (Some(127), ShellEnd::Exited),
+            "the command's own 127: {:?}",
+            ran.output
+        );
+        assert!(
+            ran.output.contains("htui-no-such-command-7314"),
+            "{:?}",
+            ran.output
+        );
+    }
+
+    /// MOD-44 R1 A-H1 over the fake docker CLI: a `command_run` that prints docker's own
+    /// messages is the command's answer, and docker's failure before the command started (one no
+    /// pattern knows) is a spawn failure naming the container, not an exit code.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_lookalike_is_the_commands_and_dockers_own_failure_is_not() {
+        use htui_agent::docker::cli::DockerCli;
+        use htui_agent::docker::launch::DockerLauncher;
+        use htui_agent::docker::testkit::FakeDocker;
+
+        const CTR: &str = "htui-run-placed";
+        let scratch = tempfile::tempdir().expect("a scratch dir");
+        let fake = FakeDocker::new(scratch.path().join("docker"));
+        fake.set_status(CTR, "running");
+        let launcher = DockerLauncher::new(DockerCli::at(fake.program()), CTR.to_owned(), None);
+        let shell = PlacedShell::new(Arc::new(launcher));
+        let run = |command: &'static str| {
+            shell.run(
+                command,
+                Path::new("/htui"),
+                Duration::from_secs(30),
+                never(),
+                &|_| {},
+            )
+        };
+
+        let ran = run(
+            "echo 'Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the \
+             docker daemon running?' >&2; echo 'Error: postgres is not running' >&2; exit 1",
+        )
+        .await;
+        assert_eq!(
+            (ran.exit_code, ran.ended),
+            (Some(1), ShellEnd::Exited),
+            "{:?}",
+            ran.output
+        );
+        assert!(ran.output.contains("Cannot connect"), "{:?}", ran.output);
+        assert!(!ran.output.contains("htui-exec"), "{:?}", ran.output);
+
+        fake.fail_next(
+            "exec",
+            1,
+            "Error response from daemon: Container 3f2a9c is restarting, wait until the \
+             container is running\n",
+        );
+        let ran = run("true").await;
+        assert_eq!(
+            (ran.exit_code, ran.ended),
+            (None, ShellEnd::SpawnFailed),
+            "{:?}",
+            ran.output
+        );
+        assert!(ran.output.contains(CTR), "{:?}", ran.output);
+    }
+
+    /// P29a: `is_dir` is one exec on the target: a directory is, a file and a missing path are not.
+    #[tokio::test]
+    async fn is_dir_asks_the_target() {
+        let hop = Hop::new();
+        let dir = tempfile::tempdir().expect("a scratch dir");
+        std::fs::write(dir.path().join("file"), "x").expect("a file");
+        let shell = PlacedShell::new(Arc::clone(&hop) as Arc<dyn LaunchDecorator>);
+        assert!(shell.is_dir(dir.path()).await);
+        assert!(!shell.is_dir(&dir.path().join("file")).await);
+        assert!(!shell.is_dir(&dir.path().join("missing")).await);
+        let wraps = hop.wraps();
+        assert_eq!(wraps.len(), 3, "one exec each");
+        assert_eq!(wraps[0].launch.command, "test");
+        assert_eq!(wraps[0].cwd, dir.path());
     }
 }
 

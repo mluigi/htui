@@ -30,7 +30,7 @@ use tokio::sync::mpsc;
 use tokio_util::compat::{Compat, TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 use tracing::warn;
 
-use crate::driver::{PermissionPolicy, REDACTED, RedactedEnv};
+use crate::driver::{DriverFuture, PermissionPolicy, REDACTED, RedactedEnv};
 use crate::error::{DriverError, Result};
 
 /// How many stderr lines a [`Spawned`] keeps. Enough to explain a failed handshake, bounded so a
@@ -843,10 +843,30 @@ impl core::fmt::Display for StopSignal {
     }
 }
 
+/// How a process this box spawned **for another place** is stopped there (MOD-44 P20).
+///
+/// A [`Spawned`] whose launch a [`LaunchDecorator`](crate::placement::LaunchDecorator) wrapped is
+/// a local client (`docker exec`) of a process that runs elsewhere, and a signal to the client does
+/// not reach that process. The decorator hands one of these back with the wrapped launch, and
+/// [`Spawned::with_remote`] attaches it: [`Spawned::signal`] then goes here instead of to the
+/// client, and both kills go here as well as to the client.
+///
+/// Both operations are **best effort**: an error is logged by the caller and never fails a stop,
+/// because the run's end removes the target's process anyway. `kill` is bounded by the
+/// implementation (docker's `KILL_TIMEOUT`).
+pub trait RemoteStop: Send + Sync + core::fmt::Debug {
+    /// Asks the process on the target to stop, short of killing it.
+    fn signal(&self, signal: StopSignal) -> DriverFuture<'_, ()>;
+    /// Kills the process's group on the target.
+    fn kill(&self) -> DriverFuture<'_, ()>;
+}
+
 /// A running agent process and the handles a transport talks to it through.
 #[derive(Debug)]
 pub struct Spawned {
     child: Box<dyn process_wrap::tokio::ChildWrapper>,
+    /// MOD-44 P20: how the process this one is the client of is stopped on its target.
+    remote: Option<Arc<dyn RemoteStop>>,
     stdin: Option<Compat<ChildStdin>>,
     stdout: Option<Compat<ChildStdout>>,
     stderr_tail: Arc<Mutex<StderrTail>>,
@@ -859,6 +879,17 @@ pub struct Spawned {
 }
 
 impl Spawned {
+    /// This child, as the local client of a process `remote` stops on its target (MOD-44 P20).
+    ///
+    /// From here on [`signal`](Self::signal) goes to the remote only, and
+    /// [`kill_tree`](Self::kill_tree) and [`start_kill`](Self::start_kill) kill the remote first
+    /// and then the client.
+    #[must_use]
+    pub fn with_remote(mut self, remote: Arc<dyn RemoteStop>) -> Self {
+        self.remote = Some(remote);
+        self
+    }
+
     /// Takes the child's stdin, for the transport to write frames into.
     pub fn take_stdin(&mut self) -> Option<Compat<ChildStdin>> {
         self.stdin.take()
@@ -996,10 +1027,24 @@ impl Spawned {
     /// [`kill_tree`](Self::kill_tree) already is. (`unsafe_code = "forbid"`, so the signal goes
     /// through `process-wrap`'s own safe wrapper and there is no `libc::kill` here.)
     ///
+    /// **With a remote** ([`with_remote`](Self::with_remote), MOD-44 P20) nothing is sent locally:
+    /// killing the client would close the agent's stdin mid-turn, and the client does not forward
+    /// the signal. The remote's `signal` runs on a detached task, and this answers `Ok` at once;
+    /// a remote failure is a `warn`.
+    ///
     /// # Errors
     /// [`DriverError::Transport`] when the signal is refused — including a group that has already
     /// exited, which is not an error a caller has to treat as one — and on every non-unix platform.
     pub fn signal(&self, signal: StopSignal) -> Result<()> {
+        if let Some(remote) = &self.remote {
+            let remote = Arc::clone(remote);
+            crate::contained::spawn(async move {
+                if let Err(error) = remote.signal(signal).await {
+                    warn!(%error, %signal, "the remote signal failed");
+                }
+            });
+            return Ok(());
+        }
         #[cfg(unix)]
         {
             self.child.signal(signal.number()).map_err(|error| {
@@ -1019,11 +1064,20 @@ impl Spawned {
     /// This is what [`AgentSession::cancel`] falls back to after its grace window
     /// (milestone 3 wires it up).
     ///
+    /// **With a remote** (MOD-44 P20) the remote's `kill` is awaited first, always, even when the
+    /// client has already exited: the wrapper shell on the target can die of a signal the agent
+    /// ignores. A remote failure is a `warn`; the answer is the local kill's.
+    ///
     /// # Errors
     /// [`DriverError::Transport`] when the kill fails.
     ///
     /// [`AgentSession::cancel`]: crate::driver::AgentSession::cancel
     pub async fn kill_tree(&mut self) -> Result<()> {
+        if let Some(remote) = &self.remote
+            && let Err(error) = remote.kill().await
+        {
+            warn!(%error, "the remote kill failed");
+        }
         Box::into_pin(self.child.kill())
             .await
             .map_err(|error| DriverError::Transport(format!("killing the agent: {error}")))
@@ -1046,9 +1100,23 @@ impl Spawned {
     ///
     /// [`acp::open_session`]: crate::acp::open_session
     ///
+    /// **With a remote** (MOD-44 P20) the remote's `kill` is started on a detached task when a
+    /// runtime is current (a `Drop` outside one can only kill the client), then the client is
+    /// signalled as before.
+    ///
     /// # Errors
     /// [`DriverError::Transport`] when the signal is refused.
     pub fn start_kill(&mut self) -> Result<()> {
+        if let Some(remote) = &self.remote
+            && tokio::runtime::Handle::try_current().is_ok()
+        {
+            let remote = Arc::clone(remote);
+            crate::contained::spawn(async move {
+                if let Err(error) = remote.kill().await {
+                    warn!(%error, "the remote kill failed");
+                }
+            });
+        }
         self.child
             .start_kill()
             .map_err(|error| DriverError::Transport(format!("killing the agent: {error}")))
@@ -1302,6 +1370,7 @@ pub async fn spawn(launch: &ResolvedLaunch, cwd: &Path) -> Result<Spawned> {
 
     Ok(Spawned {
         child,
+        remote: None,
         stdin,
         stdout,
         stderr_tail,

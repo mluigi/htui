@@ -15,7 +15,7 @@ impl CaseHarness for Demo {
 fn cases_len_is_pinned() {
     assert_eq!(
         CASES.len(),
-        315,
+        338,
         "73 before MOD-41; CLEAN-4 makes it 74, T1's fenced capture (plan D1) 75, T9's eleven hand-back \
          cases (plan D12, OQ-6) 86, MOD-37 review L1's crashed rejection handed back 87, MOD-26's \
          five persona cases (plan D9, D12, D13) 92, MOD-37 M4's R-49 admission pin 93, MOD-73's \
@@ -97,7 +97,15 @@ fn cases_len_is_pinned() {
          crash during the turn, a diverged write, a declined entry not offered again) 307, and MOD-166 M2 \
          R1b's seven (a pin kept unless its whole diff was shown, a pack-cut diff, a path gone at \
          the head, an amend over a retired and over a re-confirmed entry, an unanswered and a too \
-         large entry declined) 314, and MOD-135 M1's auto-mode close-out stop 315"
+         large entry declined) 314, and MOD-135 M1's auto-mode close-out stop 315, and MOD-44 M1 \
+         T6's ten run-host cases (plan P10, P11: an open before the first prepare, a release at \
+         done, a refused open, a refused prepare, a cancel, a step's failure, a refused open at \
+         collect, a local run, the sweep, a refused release) 325, and MOD-44 M2 T8's eleven \
+         placed-run cases (plan P28, P29, P31: tree calls in the place only, a local run beside it \
+         here, verify there, the recorded launch relayed, no launch, an open before each session, \
+         a refused place, the placed shell, snapshot excerpts, env files and pins there, a `copy` \
+         phase noted once) 336, and MOD-44 R1's driven run with no repo on its place (O-H1) 337, and \
+         MOD-44 R1's multi-server run-host sweep isolation (C-H1) 338"
     );
 }
 

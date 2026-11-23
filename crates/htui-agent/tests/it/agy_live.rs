@@ -813,6 +813,7 @@ async fn an_unauthenticated_box_is_told_what_the_agent_said() {
         resume: None,
         budget_micros: None,
         prompt: None,
+        place: None,
     };
     let opened = tokio::time::timeout(
         LIVE_TIMEOUT,

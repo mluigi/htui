@@ -110,7 +110,7 @@ pub fn no_part_copy(part: StepId, name: &str) -> String {
 
 /// MOD-139 M3 D3, D6: `part`'s tip in `repo` — its `after_hash` there — or `None` when it committed
 /// nothing there (no row, `after_hash` `None`, or `after_hash == before_hash`).
-fn committed_tip(part: &PartTip, repo: RepoId) -> Option<(&RunStepCommit, String)> {
+pub(crate) fn committed_tip(part: &PartTip, repo: RepoId) -> Option<(&RunStepCommit, String)> {
     let commit = part.commits.iter().find(|commit| commit.repo_id == repo)?;
     let tip = commit
         .after_hash
@@ -185,7 +185,10 @@ pub fn already_reset(rows: &[(RepoId, &Path, &str, &str)]) -> String {
 
 /// D138: `err` in its own variant with [`already_reset`] appended, when `done` names any row; an
 /// `Io` failure keeps its kind (`git::is_lock_error` reads it), with the text appended.
-fn part_way(err: IsolateError, done: &[(RepoId, PathBuf, String, String)]) -> IsolateError {
+pub(crate) fn part_way(
+    err: IsolateError,
+    done: &[(RepoId, PathBuf, String, String)],
+) -> IsolateError {
     if done.is_empty() {
         return err;
     }
