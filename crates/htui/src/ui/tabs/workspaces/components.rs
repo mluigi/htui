@@ -33,7 +33,7 @@ use crate::store_worker::{StoreReply, StoreRequest};
 use crate::ui::Theme;
 use crate::ui::cells;
 use crate::ui::kit::empty::{self, NextStep};
-use crate::ui::kit::list::selection_band;
+use crate::ui::kit::list::{self, selection_band};
 use crate::ui::kit::modal::{Ask, modal_rest};
 use crate::ui::kit::scroll::{Scroll, Step};
 
@@ -231,8 +231,10 @@ pub(super) struct ComponentsView {
     fresh: HashSet<WorkspaceId>,
     /// The selected component's index in the level's rows.
     cursor: usize,
-    /// The pane's scroll.
-    scroll: Scroll,
+    /// The pane's scroll, adjusted on render when following the component cursor.
+    scroll: Cell<Scroll>,
+    /// Whether the user paged away from the cursor with `PgDn`/`PgUp`; cleared when the cursor moves.
+    paged: bool,
     /// The lines as last drawn, so a scroll is clamped to them.
     rows: Cell<usize>,
     /// The question or told box over the tab; it holds the keys while up.
@@ -253,9 +255,10 @@ impl ComponentsView {
     }
 
     /// Back to the first component and the top: another row was selected.
-    pub(super) const fn reset(&mut self) {
+    pub(super) fn reset(&mut self) {
         self.cursor = 0;
-        self.scroll.reset();
+        self.scroll.set(Scroll::at(0));
+        self.paged = false;
     }
 
     /// Asks for `workspace`'s components when none is out, the store is online, and they were not
@@ -285,11 +288,11 @@ impl ComponentsView {
     }
 
     /// MOD-117 M2 T6: the component cursor on `id` among `level`'s rows (a row the wizard just
-    /// added), the pane back at its top; nothing moves when `level` does not list it.
+    /// added), keeping it in view; nothing moves when `level` does not list it.
     pub(super) fn select(&mut self, level: Level, id: ComponentId) {
         if let Some(at) = self.components(level).iter().position(|row| row.id == id) {
             self.cursor = at;
-            self.scroll.reset();
+            self.paged = false;
         }
     }
 
@@ -325,7 +328,10 @@ impl ComponentsView {
             Act::WorkspacesNextComponent => self.step(1, len),
             Act::WorkspacesPrevComponent => self.step(-1, len),
             Act::PanePageDown | Act::PanePageUp => {
-                let _ = self.scroll.apply(act, self.rows.get());
+                let mut scroll = self.scroll.get();
+                let _ = scroll.apply(act, self.rows.get());
+                self.scroll.set(scroll);
+                self.paged = true;
             }
             Act::WorkspacesUse => self.cycle_use(level, ctx),
             Act::Delete => self.ask_remove(level),
@@ -334,10 +340,11 @@ impl ComponentsView {
         true
     }
 
-    /// Moves the component cursor by `delta`, clamped to the `len` rows.
+    /// Moves the component cursor by `delta`, clamped to the `len` rows, and follows it on render.
     fn step(&mut self, delta: isize, len: usize) {
         let last = len.saturating_sub(1);
         self.cursor = self.cursor.min(last).saturating_add_signed(delta).min(last);
+        self.paged = false;
     }
 
     /// `u` (D13): on a project row, the selected workspace component's next use is sent; a
@@ -562,7 +569,22 @@ impl ComponentsView {
             Body::Lines(lines) => {
                 let total = lines.len();
                 self.rows.set(total);
-                let offset = self.scroll.skip().min(total.saturating_sub(1));
+                let count = self.components(level).len();
+                let offset = if count == 0 {
+                    self.scroll.set(Scroll::default());
+                    0
+                } else if !self.paged {
+                    let at = self.cursor.min(count - 1);
+                    let height = usize::from(inner.height);
+                    let target = if at == 0 && height > 1 { 0 } else { 1 + at };
+                    let next =
+                        list::scroll_into_view(target, self.scroll.get().skip(), height, total);
+                    self.scroll
+                        .set(Scroll::at(u16::try_from(next).unwrap_or(u16::MAX)));
+                    next
+                } else {
+                    self.scroll.get().skip().min(total.saturating_sub(1))
+                };
                 frame.render_widget(
                     ratatui::widgets::Paragraph::new(lines)
                         .scroll((u16::try_from(offset).unwrap_or(u16::MAX), 0)),
@@ -1649,5 +1671,58 @@ mod tests {
             bench.sent(),
             want(&[StoreRequest::WorkspaceComponents(workspace())])
         );
+    }
+
+    #[test]
+    fn j_k_scroll_keeps_the_selected_component_in_view() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        let mut many = set();
+        many.components.clear();
+        many.uses.clear();
+        for n in 0..10_u128 {
+            let name = format!("db-{n:02}");
+            many.components
+                .push(component(n, "postgres", &name, &["main"], n as u16, None));
+        }
+        let (bench, mut view) = holding(many);
+        let level = Level::Workspace(workspace());
+        let draw = |view: &ComponentsView| -> String {
+            let mut terminal =
+                Terminal::new(TestBackend::new(80, 5)).expect("test terminal");
+            let ctx = bench.ctx(PaneId::List);
+            terminal
+                .draw(|frame| {
+                    let _ = view.render(frame, frame.area(), level, &ctx, None);
+                })
+                .expect("draw");
+            let buf = terminal.backend().buffer();
+            (0..5)
+                .map(|y| {
+                    (0..80)
+                        .map(|x| buf[(x, y)].symbol())
+                        .collect::<String>()
+                        .trim_end()
+                        .to_owned()
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        // 5-row viewport: header + rows 0..3. Stepping down to row 8 must scroll `db-08` in.
+        for _ in 0..8 {
+            bench.press(&mut view, level, "J", PaneId::List);
+        }
+        let screen = draw(&view);
+        assert!(screen.contains("db-08"), "{screen}");
+
+        // Stepping back up to row 0 brings the header and `db-00` back into view.
+        for _ in 0..8 {
+            bench.press(&mut view, level, "K", PaneId::List);
+        }
+        let screen = draw(&view);
+        assert!(screen.contains("db-00"), "{screen}");
+        assert!(screen.contains("name "), "{screen}");
     }
 }

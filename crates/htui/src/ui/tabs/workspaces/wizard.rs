@@ -43,7 +43,7 @@ use crate::keys::{Act, Hint, HintSpec, Stack, views};
 use crate::store_worker::{StoreReply, StoreRequest};
 use crate::ui::kit::chips::key_line;
 use crate::ui::kit::form::{Field, Form, Value};
-use crate::ui::kit::list::{ellipsize, selection_band};
+use crate::ui::kit::list::{self, ellipsize, selection_band};
 use crate::ui::kit::modal::modal_rest;
 use crate::ui::kit::pane::{Focus, Pane};
 use crate::ui::kit::scroll::Scroll;
@@ -248,6 +248,8 @@ pub(super) struct ComponentWizard {
     sending: bool,
     /// The preview's scroll.
     scroll: Scroll,
+    /// The list steps' scroll offset, adjusted on render so the cursor stays inside the viewport.
+    list_offset: Cell<usize>,
     /// The preview's lines as last drawn, so a scroll is clamped to them.
     rows: Cell<usize>,
 }
@@ -283,6 +285,7 @@ impl ComponentWizard {
             updating: false,
             sending: false,
             scroll: Scroll::default(),
+            list_offset: Cell::new(0),
             rows: Cell::new(0),
         };
         (wizard, StoreRequest::ComponentKinds)
@@ -659,6 +662,7 @@ impl ComponentWizard {
             return WizardOutcome::Stay;
         }
         self.error = None;
+        self.list_offset.set(0);
         match self.wizard.back() {
             Moved::Closed => WizardOutcome::Close,
             Moved::Step | Moved::Done => WizardOutcome::Stay,
@@ -707,6 +711,7 @@ impl ComponentWizard {
             Step::Preview => return self.send(),
         }
         let _ = self.wizard.advance();
+        self.list_offset.set(0);
         if self.step() == Step::NamePort {
             return self.enter_name_port();
         }
@@ -877,6 +882,7 @@ impl ComponentWizard {
         }
         let len = self.kinds_of(self.component_type()).len();
         self.kind_at = self.kind_at.min(len.saturating_sub(1));
+        self.list_offset.set(0);
     }
 
     /// The top line (D14): neutral until the catalogue is read, then the catalogue's age and `U`
@@ -929,16 +935,20 @@ impl ComponentWizard {
         }
     }
 
-    /// The current step's lines, `width` cells wide.
-    fn body(&self, width: u16, ctx: &Ctx<'_>) -> Vec<Line<'static>> {
+    /// The current step's lines, `width` cells wide, and the selected row's line index on list
+    /// steps so the viewport scrolls with it.
+    fn body_with_selection(&self, width: u16, ctx: &Ctx<'_>) -> (Vec<Line<'static>>, Option<usize>) {
         let theme = ctx.theme;
         match &self.catalogue {
-            Catalogue::Reading => return vec![Line::styled(READING, theme.dim)],
+            Catalogue::Reading => return (vec![Line::styled(READING, theme.dim)], None),
             Catalogue::Unavailable(message) => {
-                return sentence(
-                    &format!("{NEEDS_THE_DATABASE}: {message}"),
-                    width,
-                    theme.error,
+                return (
+                    sentence(
+                        &format!("{NEEDS_THE_DATABASE}: {message}"),
+                        width,
+                        theme.error,
+                    ),
+                    None,
                 );
             }
             Catalogue::Read(_) => {}
@@ -946,7 +956,11 @@ impl ComponentWizard {
         match self.step() {
             Step::Type => {
                 let mut lines = Vec::new();
+                let mut selected = 0;
                 for (at, ty) in ComponentType::ALL.iter().enumerate() {
+                    if at == self.type_at {
+                        selected = lines.len();
+                    }
                     let count = self.kinds_of(*ty).len();
                     let style = if count == 0 { theme.dim } else { theme.base };
                     let text = Line::styled(format!("{} ({count})", ty.label()), style);
@@ -960,26 +974,31 @@ impl ComponentWizard {
                         );
                     }
                 }
-                lines
+                (lines, Some(selected))
             }
             Step::Kind => {
                 let kinds = self.kinds_of(self.component_type());
                 let mut lines = vec![Line::styled(self.component_type().label(), theme.title)];
+                let at_selected = self.kind_at.min(kinds.len().saturating_sub(1));
                 lines.extend(kinds.iter().enumerate().map(|(at, kind)| {
                     Self::row(
                         Line::styled(kind_line(kind), theme.base),
-                        at == self.kind_at,
+                        at == at_selected,
                         width,
                         theme,
                     )
                 }));
-                lines
+                let selected = (!kinds.is_empty()).then_some(1 + at_selected);
+                (lines, selected)
             }
             Step::Version => {
                 let Some(kind) = self.chosen() else {
-                    return Vec::new();
+                    return (Vec::new(), None);
                 };
-                Self::versions(kind)
+                let versions = Self::versions(kind);
+                let at_selected = self.version_at.min(versions.len().saturating_sub(1));
+                let selected = (!versions.is_empty()).then_some(at_selected);
+                let lines = versions
                     .into_iter()
                     .enumerate()
                     .map(|(at, version)| {
@@ -990,16 +1009,22 @@ impl ComponentWizard {
                         };
                         Self::row(
                             Line::styled(text, theme.base),
-                            at == self.version_at,
+                            at == at_selected,
                             width,
                             theme,
                         )
                     })
-                    .collect()
+                    .collect();
+                (lines, selected)
             }
-            Step::Services | Step::Clouds => self.toggle_lines(width, theme),
-            Step::NamePort => self.name_port_lines(width, ctx),
-            Step::Preview => self.preview_body(width, theme),
+            Step::Services | Step::Clouds => {
+                let lines = self.toggle_lines(width, theme);
+                let selected = (!lines.is_empty())
+                    .then_some(self.tick_at.min(lines.len().saturating_sub(1)));
+                (lines, selected)
+            }
+            Step::NamePort => (self.name_port_lines(width, ctx), None),
+            Step::Preview => (self.preview_body(width, theme), None),
         }
     }
 
@@ -1131,13 +1156,14 @@ impl ComponentWizard {
     #[cfg(test)]
     fn lines(&self, width: u16, ctx: &Ctx<'_>) -> Vec<Line<'static>> {
         let mut lines = self.header(width, ctx);
-        lines.extend(self.body(width, ctx));
+        lines.extend(self.body_with_selection(width, ctx).0);
         lines.extend(self.error_lines(width, ctx.theme));
         lines
     }
 
     /// The wizard's pane in `area`: titled for where the component goes, its keys on its border,
-    /// the header on top, the step under it (scrolled on the preview), the error line last.
+    /// the header on top, the step under it (scrolled on the preview and list steps), the error
+    /// line last.
     pub(super) fn render(&self, frame: &mut Frame<'_>, area: Rect, focus: Focus, ctx: &Ctx<'_>) {
         let theme = ctx.theme;
         let inner = Pane::inner(area);
@@ -1165,11 +1191,21 @@ impl ComponentWizard {
                 ..inner
             },
         );
-        let body = self.body(inner.width, ctx);
+        let (body, selected) = self.body_with_selection(inner.width, ctx);
         let total = body.len();
         self.rows.set(total);
+        let height = usize::from(body_area.height);
         let offset = if self.step() == Step::Preview {
             self.scroll.skip().min(total.saturating_sub(1))
+        } else if let Some(target) = selected {
+            let target = if self.step() == Step::Kind && self.kind_at == 0 && height > 1 {
+                0
+            } else {
+                target
+            };
+            let next = list::scroll_into_view(target, self.list_offset.get(), height, total);
+            self.list_offset.set(next);
+            next
         } else {
             0
         };
@@ -1189,8 +1225,8 @@ impl ComponentWizard {
         }
         let title = self.title();
         let mut pane = Pane::new(&title).focus(focus).accent(ctx.accent());
-        if self.step() == Step::Preview {
-            pane = pane.scrollbar(total, offset);
+        if self.step() == Step::Preview || selected.is_some() {
+            pane = pane.scrollbar(total, offset).scrollbar_span(body_area);
         }
         if let Some(hints) = key_line(ctx.keys().hint(self.stack(), self.hint()), theme) {
             pane = pane.hints(hints);
@@ -2003,5 +2039,66 @@ mod tests {
             ),
             "re-entering NamePort retries the failed proposal: {retry:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn list_steps_scroll_to_keep_the_selection_in_view() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        let store = MemStore::demo();
+        let bench = Bench::new().await;
+        let mut wizard = opened(&store, None).await;
+        let draw = |wizard: &ComponentWizard| -> String {
+            let mut terminal =
+                Terminal::new(TestBackend::new(60, 8)).expect("test terminal");
+            let ctx = bench.ctx();
+            terminal
+                .draw(|frame| wizard.render(frame, frame.area(), Focus::Focused, &ctx))
+                .expect("draw");
+            let buf = terminal.backend().buffer();
+            (0..8)
+                .map(|y| {
+                    (0..60)
+                        .map(|x| buf[(x, y)].symbol())
+                        .collect::<String>()
+                        .trim_end()
+                        .to_owned()
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        // 8 rows total: 2 border + 3 header = 3 body rows. Stepping down to the 6th type
+        // (`search`) must scroll it into view; stepping back up to `database` brings it back.
+        for _ in 0..5 {
+            let _ = bench.key(&mut wizard, "j");
+        }
+        assert_eq!(wizard.component_type(), ComponentType::Search);
+        let screen = draw(&wizard);
+        assert!(screen.contains("search (1)"), "{screen}");
+
+        for _ in 0..5 {
+            let _ = bench.key(&mut wizard, "k");
+        }
+        assert_eq!(wizard.component_type(), ComponentType::Database);
+        let screen = draw(&wizard);
+        assert!(screen.contains("database (2)"), "{screen}");
+
+        // On `Kind` (CloudEmulator has 4 kinds + 1 title row = 5 rows in a 3-row body).
+        for _ in 0..3 {
+            let _ = bench.key(&mut wizard, "j");
+        }
+        let _ = bench.key(&mut wizard, "enter");
+        for _ in 0..3 {
+            let _ = bench.key(&mut wizard, "j");
+        }
+        let screen = draw(&wizard);
+        assert!(screen.contains("floci"), "{screen}");
+        for _ in 0..3 {
+            let _ = bench.key(&mut wizard, "k");
+        }
+        let screen = draw(&wizard);
+        assert!(screen.contains("cloud emulator"), "{screen}");
     }
 }
