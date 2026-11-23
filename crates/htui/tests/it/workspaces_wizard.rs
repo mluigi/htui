@@ -11,14 +11,19 @@ use std::path::PathBuf;
 
 use htui::testkit::Harness;
 use htui::ui::tabs::WorkspacesTab;
-use htui_core::compose::{COMPOSE_FILE, HTUI_DIR};
+use htui_core::compose::{COMPOSE_FILE, HTUI_DIR, default_ports};
 use htui_core::fixtures::ids;
-use htui_core::store::{ComponentStore as _, MemStore};
+use htui_core::model::{ComponentId, NewComponent};
+use htui_core::store::{ComponentKindStore as _, ComponentStore as _, MemStore};
 
 /// The demo on the Workspaces tab alone, 100 x 30, its paths under the harness's home; the store
 /// and that home with it.
 async fn open() -> (Harness, MemStore, PathBuf) {
-    let store = MemStore::demo();
+    open_over(MemStore::demo()).await
+}
+
+/// `open` over a pre-seeded `store`.
+async fn open_over(store: MemStore) -> (Harness, MemStore, PathBuf) {
     let harness = Harness::over(store.clone());
     let home = harness.home().to_path_buf();
     let mut harness = harness
@@ -26,6 +31,45 @@ async fn open() -> (Harness, MemStore, PathBuf) {
         .with_tab(Box::new(WorkspacesTab::new().with_home(Some(&home))));
     harness.settle().await;
     (harness, store, home)
+}
+
+/// The detail pane's words, one space between each.
+fn detail_text(frame: &str) -> String {
+    let words: Vec<&str> = frame
+        .lines()
+        .filter_map(|line| {
+            line.split_once("\u{2502}\u{2502}")
+                .map(|(_, detail)| detail)
+        })
+        .flat_map(|detail| detail.trim_end_matches('\u{2502}').split_whitespace())
+        .collect();
+    words.join(" ")
+}
+
+/// Adds `name` of the bundled `slug` directly to Platform so later additions must move past it.
+async fn seed_component(store: &MemStore, slug: &str, name: &str) {
+    let kind = store
+        .component_kinds()
+        .await
+        .expect("a memory read")
+        .into_iter()
+        .find(|kind| kind.slug == slug)
+        .unwrap_or_else(|| panic!("`{slug}` is bundled"));
+    let containers = vec!["main".to_owned()];
+    store
+        .add_component(NewComponent {
+            id: ComponentId::new(),
+            workspace_id: ids::WORKSPACE_PLATFORM,
+            project_id: None,
+            name: name.to_owned(),
+            kind_id: kind.id,
+            version: kind.spec.default_version.clone(),
+            ports: default_ports(&kind.spec, &containers),
+            containers,
+            services: Vec::new(),
+        })
+        .await
+        .expect("the component is seeded");
 }
 
 /// The list's selected row (the cursor's `▌` in the list's first column).
@@ -146,7 +190,16 @@ async fn wizard_preview() {
 
 #[tokio::test]
 async fn adding_postgres_lands_on_its_row() {
-    let (mut harness, store, home) = wizard().await;
+    // Seed `cache` first (`"cache" < "postgres"`) so the cursor starts on row 0 (`cache`) and
+    // landing on `postgres` genuinely exercises `ComponentsView::select`.
+    let store = MemStore::demo();
+    seed_component(&store, "redis", "cache").await;
+    let (mut harness, store, home) = open_over(store).await;
+    select(&mut harness, "Platform").await;
+    harness.key("l");
+    harness.settle().await;
+    harness.key("N");
+    harness.settle().await;
     keys(
         &mut harness,
         &["enter", "j", "enter", "enter", "enter", "y"],
@@ -156,10 +209,12 @@ async fn adding_postgres_lands_on_its_row() {
         .workspace_components(ids::WORKSPACE_PLATFORM)
         .await
         .expect("a memory read");
-    let [row] = set.components.as_slice() else {
-        panic!("one component: {:?}", set.components);
-    };
-    assert_eq!(row.name, "postgres");
+    assert_eq!(set.components.len(), 2, "{:?}", set.components);
+    let row = set
+        .components
+        .iter()
+        .find(|row| row.name == "postgres")
+        .expect("postgres added");
     assert_eq!(row.version, "18");
     assert_eq!(row.project_id, None);
     let frame = harness.render();
@@ -167,13 +222,23 @@ async fn adding_postgres_lands_on_its_row() {
         !frame.contains("Add component to"),
         "the wizard closed:\n{frame}"
     );
+    let detail = detail_text(&frame);
+    assert!(detail.contains("cache redis"), "{frame}");
     let band = frame
         .lines()
         .find(|line| line.contains("postgres") && line.contains("postgres:18"))
         .unwrap_or_else(|| panic!("its row is listed:\n{frame}"));
     assert!(band.contains("5432"), "{frame}");
-    // Its row is the components cursor's; nothing was written outside the harness's home, and
-    // with no folder on this box nothing was written at all.
+    // Pressing `d` asks to remove `postgres`, proving `select` moved the cursor off `cache`.
+    harness.key("d");
+    let ask = harness.render();
+    assert!(
+        ask.contains("Remove `postgres` from platform?"),
+        "cursor should land on `postgres` rather than `cache`:\n{ask}"
+    );
+    harness.key("n");
+    // Nothing was written outside the harness's home, and with no folder on this box nothing was
+    // written at all.
     assert!(
         !home.join("workspaces").join("platform").exists(),
         "a missing folder is never made"
@@ -218,5 +283,14 @@ async fn the_chooser_offers_a_component() {
         .expect("a memory read");
     assert_eq!(set.components.len(), 1, "{:?}", set.components);
     let frame = harness.render();
-    assert!(frame.contains("overview  components"), "{frame}");
+    assert!(!frame.contains("Add component to"), "{frame}");
+    let detail = detail_text(&frame);
+    assert!(
+        detail.contains("name kind image:tag port status"),
+        "switched to the components table:\n{frame}"
+    );
+    assert!(detail.contains("postgres postgres postgres:18 5432"), "{frame}");
+    assert!(detail.contains(".htui/docker-compose.yml"), "{frame}");
+    assert!(!detail.contains("folder on this box"), "{frame}");
+    assert!(frame.contains("N new \u{b7} J/K component"), "{frame}");
 }

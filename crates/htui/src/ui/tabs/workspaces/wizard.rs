@@ -1313,7 +1313,8 @@ fn rest(stack: Stack<'static>, pressed: crate::keys::KeyChord) -> WizardOutcome 
 mod tests {
     use htui_core::fixtures::ids;
     use htui_core::model::{
-        CatalogueMergeOutcome, CatalogueSourceUsed, CatalogueUpdateReport, Scope,
+        CatalogueMergeOutcome, CatalogueSourceUsed, CatalogueUpdateReport, Component, ProjectUse,
+        Scope,
     };
     use htui_core::store::{ComponentKindStore as _, ComponentStore as _, MemStore};
 
@@ -1468,7 +1469,7 @@ mod tests {
     }
 
     /// A row of `slug` named `name` in Platform, on ports from `host`.
-    async fn stored(store: &MemStore, slug: &str, name: &str, host: u16) {
+    async fn stored(store: &MemStore, slug: &str, name: &str, host: u16) -> Component {
         let kind = kind(store, slug).await;
         let containers = vec![kind.spec.containers[0].key.clone()];
         let mut ports = default_ports(&kind.spec, &containers);
@@ -1486,7 +1487,7 @@ mod tests {
                 ports,
             })
             .await
-            .expect("the row is added");
+            .expect("the row is added")
     }
 
     #[tokio::test]
@@ -1650,7 +1651,12 @@ mod tests {
     #[tokio::test]
     async fn a_clash_or_refusal_stays_on_its_step() {
         let store = MemStore::demo();
-        stored(&store, "postgres", "db", 6000).await;
+        let db = stored(&store, "postgres", "db", 6000).await;
+        let own = shift_ports(&db.ports, 6001).expect("a port");
+        store
+            .set_component_use(db.id, ids::PROJECT_AGY, ProjectUse::Own(own))
+            .await
+            .expect("own use");
         let bench = Bench::new().await;
         let mut wizard = postgres_named(&bench, &store, None).await;
         // A name the rules refuse.
@@ -1668,6 +1674,12 @@ mod tests {
         let _ = bench.key(&mut wizard, "enter");
         assert_eq!(wizard.step(), Step::NamePort);
         assert_eq!(wizard.error, Some(component_name_taken("db")));
+        // A name whose compose service clashes with an existing own instance.
+        wizard.name = TextField::with_text("db-agy");
+        wizard.port = TextField::with_text("6002");
+        let _ = bench.key(&mut wizard, "enter");
+        assert_eq!(wizard.step(), Step::NamePort);
+        assert_eq!(wizard.error, Some(component_service_clash("db-agy")));
         // A port that is not one.
         wizard.name = TextField::with_text("db2");
         wizard.port = TextField::with_text("70000");
