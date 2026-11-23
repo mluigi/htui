@@ -206,11 +206,13 @@ pub struct ComponentCatalogueSection {
     notice: Option<Notice>,
     /// The last update's report, under the source row.
     last_report: Option<CatalogueUpdateReport>,
-    /// The `ComponentKinds` replies this section's own requests still owe: its reads, and a URL
-    /// save's (answered by a read). Replies arrive in request order.
-    reads_owed: usize,
-    /// The reads still to come that keep the update's report (MOD-117 M2 T6): the ones owed when
-    /// the update answered, then the read it asks for; once they are in, the next read drops it.
+    /// The `SetComponentCatalogueUrl` replies still owed (answered by a `ComponentKinds` read;
+    /// `busy` keeps at most one in flight, and `App::is_fresh` never drops it on a plain
+    /// `ComponentKinds` read).
+    urls_owed: usize,
+    /// The reads still to come that keep the update's report (MOD-117 M2 T6): the URL saves owed
+    /// when the update answered, then the read it asks for; once they are in, the next read drops
+    /// it.
     report_reads: usize,
     /// A kind just saved: the next read puts the cursor on it.
     follow: Option<ComponentKindId>,
@@ -369,15 +371,15 @@ impl ComponentCatalogueSection {
     fn send(&mut self, request: StoreRequest, ctx: &Ctx<'_>) {
         self.busy = Some(request.name());
         if matches!(request, StoreRequest::SetComponentCatalogueUrl { .. }) {
-            // Its answer is a read.
-            self.reads_owed += 1;
+            // Its answer is a read (`App::is_fresh` lets it arrive alongside `ComponentKinds`).
+            self.urls_owed += 1;
         }
         ctx.request(request);
     }
 
-    /// Asks for the kinds again, counting the read owed.
+    /// Asks for the kinds again; `App::is_fresh` keeps at most one `ComponentKinds` reply live,
+    /// so no counter is kept for it.
     fn read_again(&mut self, ctx: &Ctx<'_>) {
-        self.reads_owed += 1;
         ctx.request(StoreRequest::ComponentKinds);
     }
 
@@ -556,9 +558,8 @@ impl ComponentCatalogueSection {
         self.state = state.cloned();
         self.read = true;
         self.unavailable = None;
-        self.reads_owed = self.reads_owed.saturating_sub(1);
         if self.report_reads > 0 {
-            // A read owed when the update answered, or the update's own: the report stays.
+            // A URL save owed when the update answered, or the update's own read: the report stays.
             self.report_reads -= 1;
         } else {
             self.last_report = None;
@@ -572,6 +573,7 @@ impl ComponentCatalogueSection {
         if self.busy == Some(REQUEST_NAMES[4]) {
             // The URL was saved: the read is its answer.
             self.busy = None;
+            self.urls_owed = self.urls_owed.saturating_sub(1);
             if matches!(&self.mode, Mode::Form(editor) if matches!(editor.target, Target::Url)) {
                 self.mode = Mode::Browsing;
             }
@@ -1341,12 +1343,11 @@ impl SettingsSection for ComponentCatalogueSection {
                     self.notice = None;
                 }
                 self.last_report = Some((**report).clone());
-                // The reads owed now land before the update's own, and keep the report too.
-                self.report_reads = self.reads_owed + 1;
+                // The URL saves owed now land before the update's own read, and keep the report too.
+                self.report_reads = self.urls_owed + 1;
                 self.read_again(ctx);
             }
             StoreReply::Failed { request, message } if *request == READ_NAME => {
-                self.reads_owed = self.reads_owed.saturating_sub(1);
                 self.report_reads = self.report_reads.saturating_sub(1);
                 self.kinds.clear();
                 self.state = None;
@@ -1365,7 +1366,7 @@ impl SettingsSection for ComponentCatalogueSection {
                 // The store's sentence, bare (B-11); a form stays open over its text, the delete
                 // question closes. A refused URL save owes no read.
                 if *request == REQUEST_NAMES[4] {
-                    self.reads_owed = self.reads_owed.saturating_sub(1);
+                    self.urls_owed = self.urls_owed.saturating_sub(1);
                     self.report_reads = self.report_reads.saturating_sub(1);
                 }
                 self.busy = None;
@@ -1782,6 +1783,34 @@ mod tests {
         bench.reply(&mut section, &read);
         let shown = lines(&bench, &section);
         assert_eq!(shown[1], "database", "the next read drops it: {shown:#?}");
+
+        // Under `App::is_fresh`, a superseded `ComponentKinds` never arrives: a `read_again`
+        // before `ComponentCatalogueUpdated` must not leave a phantom read owed.
+        bench.key(&mut section, "U");
+        bench.reply(
+            &mut section,
+            &StoreReply::Failed {
+                request: UPDATE_NAME,
+                message: "transient".to_owned(),
+            },
+        );
+        let _ = requests(&bench); // `ComponentKinds` superseded when the next update answers.
+        bench.key(&mut section, "U");
+        bench.reply(
+            &mut section,
+            &StoreReply::ComponentCatalogueUpdated(Box::new(report())),
+        );
+        let _ = requests(&bench);
+        // Only the update's own `ComponentKinds` passes the staleness gate.
+        bench.reply(&mut section, &read);
+        assert!(lines(&bench, &section)[1].trim().starts_with("added 2"));
+        // The very next read drops the report (no drift from the superseded read).
+        bench.reply(&mut section, &read);
+        let shown = lines(&bench, &section);
+        assert_eq!(
+            shown[1], "database",
+            "no phantom read owed after a superseded ComponentKinds: {shown:#?}"
+        );
     }
 
     #[tokio::test]
