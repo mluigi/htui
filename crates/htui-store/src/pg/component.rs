@@ -1,4 +1,4 @@
-//! Workspace components on Postgres (MOD-117 M2, plan D2-D7; `0054_workspace_components.sql`).
+//! Workspace components on Postgres (MOD-117 M2, plan D2-D7; `0055_workspace_components.sql`).
 //!
 //! `impl ComponentStore for PgStore`, a child of `pg` as `component_kind.rs` is, and the only
 //! Rust that names `component` and `component_use`: neither table is mirrored, and no
@@ -34,19 +34,19 @@ use crate::error::map_sqlx;
 /// The advisory lock every port-placing write takes first (plan D5).
 const PORTS_LOCK: &str = "component_ports";
 
-/// `component`'s name constraint in `0054_workspace_components.sql`.
+/// `component`'s name constraint in `0055_workspace_components.sql`.
 const NAME_UNIQUE: &str = "uq_component_name";
 
-/// `component`'s workspace foreign key in `0054_workspace_components.sql`.
+/// `component`'s workspace foreign key in `0055_workspace_components.sql`.
 const COMPONENT_WORKSPACE: &str = "component_workspace_id_fkey";
 
-/// `component`'s kind foreign key in `0054_workspace_components.sql`.
+/// `component`'s kind foreign key in `0055_workspace_components.sql`.
 const COMPONENT_KIND: &str = "component_kind_id_fkey";
 
 /// `component`'s member foreign key: a project-only row's project is in the workspace.
 const COMPONENT_MEMBER: &str = "fk_component_member";
 
-/// `component_use`'s component foreign key in `0054_workspace_components.sql`.
+/// `component_use`'s component foreign key in `0055_workspace_components.sql`.
 const USE_COMPONENT: &str = "fk_component_use_component";
 
 /// `component_use`'s member foreign key.
