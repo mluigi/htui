@@ -169,9 +169,9 @@ async fn adding_postgres_lands_on_its_row() {
     );
     let band = frame
         .lines()
-        .find(|line| line.contains("postgres") && line.contains("database"))
+        .find(|line| line.contains("postgres") && line.contains("postgres:18"))
         .unwrap_or_else(|| panic!("its row is listed:\n{frame}"));
-    assert!(band.contains("postgres:18"), "{frame}");
+    assert!(band.contains("5432"), "{frame}");
     // Its row is the components cursor's; nothing was written outside the harness's home, and
     // with no folder on this box nothing was written at all.
     assert!(

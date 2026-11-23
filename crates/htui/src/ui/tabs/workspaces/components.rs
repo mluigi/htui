@@ -112,15 +112,7 @@ pub(super) const NONE_GIVEN: &str = "it gives no variables";
 pub(super) const NO_FOLDER: &str = "this workspace has no folder on this box";
 
 /// The workspace table's header.
-const WORKSPACE_HEADER: [&str; 7] = [
-    "name",
-    "type",
-    "kind",
-    "image:tag",
-    "port",
-    "status",
-    "used by",
-];
+const WORKSPACE_HEADER: [&str; 6] = ["name", "kind", "image:tag", "port", "status", "used by"];
 
 /// The project table's header.
 const PROJECT_HEADER: [&str; 3] = ["name", "kind", "use"];
@@ -784,7 +776,6 @@ fn workspace_lines(
         .map(|component| {
             vec![
                 component.name.clone(),
-                component.spec.component_type.label().to_owned(),
                 component.kind_slug.clone(),
                 image_tag(component),
                 port_cell(component),
@@ -1190,11 +1181,14 @@ mod tests {
             "{lines:#?}"
         );
         assert!(
-            lines[0].contains("type") && lines[0].contains("used by"),
+            !lines[0].contains("type")
+                && lines[0].contains("kind")
+                && lines[0].contains("status")
+                && lines[0].contains("used by"),
             "{lines:#?}"
         );
         assert!(row(&lines, "search").ends_with("only agy"), "{lines:#?}");
-        assert!(row(&lines, "db").contains("database"), "{lines:#?}");
+        assert!(row(&lines, "db").contains("postgres"), "{lines:#?}");
         assert!(row(&lines, "db").contains(NO_STATUS), "{lines:#?}");
     }
 

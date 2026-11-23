@@ -159,8 +159,12 @@ async fn components_workspace_100() {
         row_with(&frame, "\u{2500} Platform \u{2500}").contains("overview  components"),
         "{frame}"
     );
-    assert!(detail.contains("cache cache redis"), "{frame}");
-    assert!(detail.contains("db database postgres"), "{frame}");
+    assert!(detail.contains("cache redis"), "{frame}");
+    assert!(detail.contains("db postgres"), "{frame}");
+    assert!(
+        detail.contains("status") && detail.contains("used"),
+        "{frame}"
+    );
     assert!(
         detail.contains("~/workspaces/platform/.htui/docker-compose.yml"),
         "{frame}"
@@ -274,6 +278,6 @@ async fn d_removes_a_component() {
         ["cache"]
     );
     let detail = detail_text(&harness.render());
-    assert!(detail.contains("cache cache redis"), "{detail}");
-    assert!(!detail.contains("db database"), "{detail}");
+    assert!(detail.contains("cache redis"), "{detail}");
+    assert!(!detail.contains("db postgres"), "{detail}");
 }
