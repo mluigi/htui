@@ -1,8 +1,40 @@
-# MOD-117 M2 review (rust-reviewer, 2026-11-20) — fix round open
+# MOD-117 M2 review (rust-reviewer, 2026-11-20) — closed, R1 landed
 
 Range reviewed: `dadd09ba..da96ff96` (M2 T1–T6, ~14,700 lines), four read-only area instances: htui-core (T1, T2),
 htui-store (T3), the htui worker side (T4), the htui UI (T5, T6). Every area: **approve**, no highs. Gate at
 `da96ff96` green with Postgres and Qdrant (10,789/10,789).
+
+## Closure & Dispositions (2026-11-23)
+
+All three R1 fix areas (`KS`, `W`, `U`) completed implementation and read-only verification (`verify:KS:r1`, `verify:W:r1`,
+`verify:U:r1`: **approve**, 0 findings) on `hr/MOD-117` (`390f0814`..`518e32e2`), followed by full `scripts/gate.sh`
+at `518e32e2` (**PASSED**, all 11 steps incl. Postgres & Qdrant live, `10,815/10,815` nextest passed, 47 skipped, 0
+flakes; slow sweep `1/1`; doctests `1+3+1`; 54 contiguous migrations; `workflow-docs` 0 errors/warnings; plugin
+`168/168`), empty `cargo insta pending-snapshots`, and empty `--default-keys --print-keys` diff vs `docs/htui-keys.md`.
+
+- **Maintainer decisions applied:**
+  - **K-M1:** `390f0814` (`compose_word(slug)` for `{project}` and `{workspace}` in templates; M2 plan D9 & M3 plan updated).
+  - **U-L5:** `232fd8bc` (dropped `type` column from components table so `status` and `used by` fit at 100 columns; moved
+    `it__workspaces_components__components_workspace_100.snap` read and accepted).
+  - **Compose line clipping:** left untouched (file on disk), per maintainer decision.
+- **htui-core / htui-store (Area KS):** `K-M1` (`390f0814`), `K-L1` (`b776a0f5`), `K-L2` (`d973033c`),
+  `set_component_use` `updated_at` conformance gap (`97eae098`), `S-L1` (`bdd19c4d`: `FOR SHARE` kind lock), `S-L2`
+  (`ecbb5311`: SQLSTATE `23503` -> `NotFound` on component FKs), `S-L3` (`11f7d8ef`: `REPEATABLE READ READ ONLY`
+  transaction in `workspace_components_on`).
+- **Worker side (Area W):** `W-L4` (`653e7c1d`: marked `.tmp1234.env` pin), `W-L3` (`1becc5b3`: `AddrInUse`-only
+  loopback `socket2` bind probe), `W-L2` (`332a6c8e`: carry partial `written`/`removed` on mid-way disk error),
+  `W-L1` (`56948cff`: return `ComponentsChanged` with `FilesOutcome::Failed` when post-write re-read fails), `W-M1`
+  (`e3ad61c4`: bound `here()` metadata check and `.htui/` `write_disk` with `DISK_TIMEOUT` via `write_set_within`),
+  `W-M2` (`5722c783`: serialize `.htui/` reads/writes per workspace across `NewProject` and `store_worker`).
+- **htui UI (Area U):** `U-L1` (`da4b9d0b`), `U-L3` (`f4388aa4`), wizard nits (`6267b691`: replan crumbs on type
+  switch; retry failed `ProposeComponentPorts`), `U-L2` (`588b5838`: `writing: Option<ComponentId>` guard + re-read
+  on failure), `U-L4` (`67dc905e`: `urls_owed` in `ComponentCatalogueSection`), `U-L7` (`89cb870d`: `list::scroll_into_view`
+  in wizard lists & components), `U-L5` (`232fd8bc`), `U-L6` (`d5a0de5a`: `WorkspacesNew` hint/empty line/help text +
+  `docs/htui-keys.md`, `print.rs`, `keys_file.rs` pins), `U-L8` (`c81a0d0f`: strengthened the 3 wizard tests + added
+  `component_service_clash`), rustfmt (`518e32e2`).
+- **Snapshots read and accepted:** `components_workspace_100.snap` (moved by U-L5 & U-L6) and
+  `components_project_100.snap` (moved by U-L6).
+- **M3:** `.claude/plans/mod-117-m3-start-stop-runs.plan.md` remains an un-fact-checked draft (starts in its own session).
 
 ## Maintainer decisions (2026-11-20)
 

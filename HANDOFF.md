@@ -871,23 +871,26 @@ items it follows are done.
   `htui-agent` (`install/component_catalogue.rs`), Settings › Catalogue (`U` update, `n`/`e`/`d`). Owed on the
   host: `PUBLISHED_CATALOGUE_URL` is `None` until the GitHub mirror's owner/repo is filled in and the file
   published there, a real-registry update (Docker Hub, ghcr, mcr, gcr; floci images and tags), the merged-tree
-  Postgres gate. M2 (components, compose, env files, sub-tab, wizard) and M3 (start/stop, passwords, Infisical
-  writes, run env, prepare stage) open.
-  **M2 in progress, stopped by the maintainer (hr/MOD-117, 2026-11-19):** plan
-  `.claude/plans/mod-117-m2-components-compose.plan.md` (fact-checked, architect deltas folded; maintainer: one env
-  file per project `.htui/<word>.env`, URL host `127.0.0.1`), briefs in `….briefs/`. Built: T1 model, `ComponentStore`
-  and MemStore (`9b66cf71`..`9a5f1be9`, verifier passed), T2 compose/env generators and port picker (`ffad274a`,
-  verifier passed), T3 migration 0054, PgStore, Writer (`e85e9be8`, `bb489c4e`; htui-store `it` 541/542, only the known
-  `cache::the_spawned_refresher_passes_and_follows_the_scope` flake), T4 worker requests and `.htui/` files
-  (`0def7d3b`), T5 sub-tabs and the components sub-tab (`deca1836`..`346ba53f`), T6 wizard kit and add-component
-  wizard (`0c93e23c`, `11a1a874`; tests and snapshots in WIP `a34e6d37`, unchecked). **To finish M2:** run T6's brief
-  Check block and read the four new `it__workspaces_wizard__*` snapshots and the moved `chooser_100` one; run the gate;
-  then the review gate (`rust-reviewer`, range `dadd09ba..HEAD`, split by area if over ~5,000 lines) with the carried
-  low: `compose.rs:532` `env_file_names` can still give two projects one file name (a plain word equal to another's
-  `<word>-<id8>`); one fix round; the M2 phase note. **M3** next: its plan
-  `.claude/plans/mod-117-m3-start-stop-runs.plan.md` is a draft written against the M2 plan, not fact-checked; the
-  maintainer's answers (components start at the walk top and in the prepare stage; every step of a run gets the
-  component env) are recorded at its top.
+  Postgres gate.
+  **Phase 2 landed (hr/MOD-117, 2026-11-23):** M2 workspace components (`9b66cf71`..`518e32e2`, plan
+  `.claude/plans/mod-117-m2-components-compose.plan.md`, maintainer decisions: one env file per project
+  `.htui/<word>.env`, URL host `127.0.0.1`, `{project}`/`{workspace}` via `compose_word(slug)` in D9, `type` column
+  dropped from components table, compose pane-border clipping left as is): T1 model, `ComponentStore`, 12 conformance
+  cases & `MemStore` (`9b66cf71`..`9a5f1be9`); T2 compose/env generators & free-port picker (`ffad274a`); T3 migration
+  `0054_workspace_components`, `PgStore`, `Writer` (`e85e9be8`, `bb489c4e`); T4 worker requests & `.htui/` files
+  (`0def7d3b`); T5 sub-tabs & components sub-tab (`deca1836`..`346ba53f`); T6 wizard kit & add-component wizard
+  (`0c93e23c`..`da96ff96`); R1 review fixes (`.claude/plans/mod-117-m2-review.md` closed; `02594ee9`..`518e32e2`, all
+  three areas verified read-only with 0 remaining findings): KS `K-M1`, `K-L1`, `K-L2`, `set_component_use`
+  `updated_at`, `S-L1..S-L3` (`390f0814`..`11f7d8ef`); W `W-L4..W-L1`, `W-M1` (`DISK_TIMEOUT` via `write_set_within`),
+  `W-M2` (per-workspace lock on `.htui/` writes) (`653e7c1d`..`5722c783`); U `U-L1..U-L8` & wizard nits
+  (`da4b9d0b`..`518e32e2`, `components_workspace_100`/`components_project_100` snapshots read & accepted, `docs/htui-keys.md`
+  in sync). Verified at `518e32e2`: `scripts/gate.sh` PASSED (all 11 steps incl. Postgres & Qdrant live;
+  `10,815/10,815` nextest passed, 47 skipped, 0 flakes; slow sweep `1/1`; doctests `1+3+1`; 54 contiguous
+  migrations; plugin `168/168`), `cargo insta pending-snapshots` empty, `--print-keys` diff empty. At rebase onto
+  `main` after MOD-44 merges, renumber migrations `0053_component_catalogue`/`0054_workspace_components` past MOD-44's
+  `0053_target_image_digest`. **M3** (start/stop, passwords/keyring, Infisical writes, run env, prepare stage) remains
+  open: `.claude/plans/mod-117-m3-start-stop-runs.plan.md` stays a **draft not yet fact-checked** against M2 (with
+  maintainer answers OQ5/OQ6 and K-M1 DB-word alignment folded at the top).
 - [ ] **MOD-118 - Requirements in Workspaces: nesting, splits, graph** (from the UI redesign review,
   `docs/ui-redesign-findings-2026-10-15.md` §4.1 Requirements). `R-ENT-14`, `R-ENT-15`, `R-TUI-14`, `R-TUI-17`, `R-ID-6`.
   Requirements move from their own tab into Workspaces, per workspace and per project: a tree with
