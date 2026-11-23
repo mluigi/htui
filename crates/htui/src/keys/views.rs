@@ -1685,9 +1685,6 @@ mod tests {
     /// The kit's pane scroll (MOD-115 M4 T0): `Scroll::apply` handles the `pane` scroll acts of
     /// the Body sub-tab, which hands them over without naming them.
     const SCROLL_RS: &str = "ui/kit/scroll.rs";
-    /// The Workspaces tab's components sub-tab (MOD-117 M2 D13): the tab names
-    /// [`WORKSPACES_COMPONENTS`] and hands its cursor, use and remove acts to it.
-    const WORKSPACES_COMPONENTS_RS: &str = "ui/tabs/workspaces/components.rs";
 
     /// MOD-115 M2 Task 0: acts a view stack offers whose sites a later task writes: the leave
     /// dialog's (Task 4), the choice, answer and Requirements priority keys (Task 5, the former
@@ -1882,7 +1879,6 @@ mod tests {
         ("HIERARCHY_PICKER", &[PATH_PICKER_RS]),
         ("RUNS_PICK", &[RUN_ON_RS]),
         ("RUNS_CONFIRM", &[CHECKLIST_RS]),
-        ("WORKSPACES_COMPONENTS", &[WORKSPACES_COMPONENTS_RS]),
     ];
 
     /// `source`'s production code: up to its test module, its comment lines dropped, so a name

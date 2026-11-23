@@ -763,7 +763,7 @@ mod tests {
             texts(keys.help_lines(views::WORKSPACES_BROWSE, all)),
             [
                 "Workspaces: o open workspace · s stop runs · r resume runs \
-                 · N new workspace or project · T default target",
+                 · N new workspace, project or component · T default target",
                 "Common: e edit · d delete",
                 "List: j/Down down · k/Up up · g/Home top · G/End bottom · Enter fold",
                 "Pane: J scroll down · K scroll up · PgDn page down · PgUp page up \

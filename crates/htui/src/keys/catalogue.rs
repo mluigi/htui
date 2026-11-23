@@ -1930,13 +1930,14 @@ pub static CATALOGUE: &[ActionSpec] = &[
         &["r"],
         "resume runs",
     ),
-    // MOD-116 M3 D1: ui/tabs/workspaces/mod.rs: on_key, the chooser or the workspace form.
+    // MOD-116 M3 D1: ui/tabs/workspaces/mod.rs: on_key, the chooser or the workspace form;
+    // MOD-117 M2 D14: on the components sub-tab, the add-component wizard.
     row(
         Act::WorkspacesNew,
         Workspaces,
         "new",
         &["N"],
-        "new workspace or project",
+        "new workspace, project or component",
     ),
     // MOD-116 M3 D9: ui/tabs/workspaces/mod.rs: on_key, the target picker.
     row(

@@ -407,7 +407,7 @@ mod binary {
                  open             = [\"o\"]              # open workspace\n\
                  stop             = [\"s\"]              # stop runs\n\
                  resume           = [\"r\"]              # resume runs\n\
-                 new              = [\"N\"]              # new workspace or project\n\
+                 new              = [\"N\"]              # new workspace, project or component\n\
                  target           = [\"T\"]              # default target\n\
                  next_component   = [\"J\"]              # next component\n\
                  prev_component   = [\"K\"]              # previous component\n\
@@ -455,7 +455,9 @@ mod binary {
             "the [global] change is applied: {stdout}"
         );
         assert!(
-            stdout.contains("new              = [\"N\"]              # new workspace or project\n"),
+            stdout.contains(
+                "new              = [\"N\"]              # new workspace, project or component\n"
+            ),
             "[workspaces] new is at its default: {stdout}"
         );
         assert!(!stdout.contains("new_workspace"), "{stdout}");

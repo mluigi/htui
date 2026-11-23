@@ -28,7 +28,7 @@ use ratatui::text::{Line, Span};
 
 use crate::app::{Action, Ctx, Handled};
 use crate::components::{ComponentsRead, REQUEST_NAMES};
-use crate::keys::{Act, Hint, HintSpec, views};
+use crate::keys::{Act, Hint, HintSpec, Keys, views};
 use crate::store_worker::{StoreReply, StoreRequest};
 use crate::ui::Theme;
 use crate::ui::cells;
@@ -134,6 +134,7 @@ const QUESTION_WIDTH: u16 = 72;
 
 /// The hint row of the components sub-tab on a workspace's rows.
 pub(super) const HINT_WORKSPACE: HintSpec = &[
+    Hint::One(Act::WorkspacesNew, "new"),
     Hint::Pair(
         Act::WorkspacesNextComponent,
         Act::WorkspacesPrevComponent,
@@ -146,6 +147,7 @@ pub(super) const HINT_WORKSPACE: HintSpec = &[
 
 /// The hint row of the components sub-tab on a project row.
 pub(super) const HINT_PROJECT: HintSpec = &[
+    Hint::One(Act::WorkspacesNew, "new"),
     Hint::One(Act::WorkspacesUse, "use"),
     Hint::Pair(
         Act::WorkspacesNextComponent,
@@ -512,6 +514,7 @@ impl ComponentsView {
         level: Level,
         offline: bool,
         width: usize,
+        keys: &Keys,
         theme: &Theme,
         home: Option<&Path>,
     ) -> Body {
@@ -528,9 +531,9 @@ impl ComponentsView {
         let rows = rows_of(&read.set, level);
         let at = self.cursor.min(rows.len().saturating_sub(1));
         let lines = match level {
-            Level::Workspace(_) => workspace_lines(read, &rows, at, width, theme, home),
+            Level::Workspace(_) => workspace_lines(read, &rows, at, width, keys, theme, home),
             Level::Project(_, project) => {
-                project_lines(&read.set, project, &rows, at, width, theme)
+                project_lines(&read.set, project, &rows, at, width, keys, theme)
             }
         };
         Body::Lines(lines)
@@ -547,7 +550,7 @@ impl ComponentsView {
     ) -> (usize, usize) {
         let theme = ctx.theme;
         let width = usize::from(inner.width);
-        match self.body(level, ctx.top_bar.offline(), width, theme, home) {
+        match self.body(level, ctx.top_bar.offline(), width, ctx.keys(), theme, home) {
             Body::Empty(what, next) => {
                 self.rows.set(0);
                 empty::render(frame, inner, what, NextStep(next), theme);
@@ -757,6 +760,17 @@ fn rule(title: &str, width: usize, theme: &Theme) -> Line<'static> {
     Line::styled(format!("{lead}{}", "\u{2500}".repeat(rest)), theme.dim)
 }
 
+/// The empty state of the components sub-tab, naming [`Act::WorkspacesNew`] when bound.
+fn empty_line(what: &str, keys: &Keys, theme: &Theme) -> Vec<Line<'static>> {
+    let mut spans = vec![Span::styled(what.to_owned(), theme.dim)];
+    if let Some(new) = keys.label(views::WORKSPACES_COMPONENTS, Act::WorkspacesNew) {
+        spans.push(Span::styled(" \u{b7} ", theme.dim));
+        spans.push(Span::styled(new, theme.key));
+        spans.push(Span::styled(" adds one", theme.dim));
+    }
+    vec![Line::from(spans)]
+}
+
 /// The workspace level (D13): the table, then under a rule the compose file's path and the text
 /// the held rows generate (an `Err` in the error colour).
 fn workspace_lines(
@@ -764,12 +778,13 @@ fn workspace_lines(
     rows: &[&Component],
     selected: usize,
     width: usize,
+    keys: &Keys,
     theme: &Theme,
     home: Option<&Path>,
 ) -> Vec<Line<'static>> {
     let set = &read.set;
     if rows.is_empty() {
-        return vec![Line::styled(NO_COMPONENTS, theme.dim)];
+        return empty_line(NO_COMPONENTS, keys, theme);
     }
     let cells: Vec<Vec<String>> = rows
         .iter()
@@ -813,10 +828,11 @@ fn project_lines(
     rows: &[&Component],
     selected: usize,
     width: usize,
+    keys: &Keys,
     theme: &Theme,
 ) -> Vec<Line<'static>> {
     if rows.is_empty() {
-        return vec![Line::styled(NO_PROJECT_COMPONENTS, theme.dim)];
+        return empty_line(NO_PROJECT_COMPONENTS, keys, theme);
     }
     let cells: Vec<Vec<String>> = rows
         .iter()
@@ -1139,6 +1155,7 @@ mod tests {
             level,
             false,
             100,
+            Keys::compiled(),
             &Theme::default(),
             Some(Path::new("/home/u")),
         ) {
@@ -1555,6 +1572,7 @@ mod tests {
             Level::Workspace(workspace()),
             true,
             80,
+            Keys::compiled(),
             &Theme::default(),
             None,
         );
@@ -1565,6 +1583,7 @@ mod tests {
             Level::Project(workspace(), agy()),
             true,
             80,
+            Keys::compiled(),
             &Theme::default(),
             None,
         );
@@ -1718,5 +1737,52 @@ mod tests {
         let screen = draw(&view);
         assert!(screen.contains("db-00"), "{screen}");
         assert!(screen.contains("name "), "{screen}");
+    }
+
+    #[test]
+    fn empty_components_names_the_new_key_and_hint_leads_with_it() {
+        let mut empty = set();
+        empty.components.clear();
+        empty.uses.clear();
+        let (_bench, view) = holding(empty);
+
+        let body_text = |level: Level, keys: &Keys| -> String {
+            match view.body(level, false, 100, keys, &Theme::default(), None) {
+                Body::Lines(lines) => lines[0].to_string(),
+                other => panic!("expected lines: {other:?}"),
+            }
+        };
+
+        let ws = Level::Workspace(workspace());
+        let project = Level::Project(workspace(), agy());
+        assert_eq!(
+            body_text(ws, Keys::compiled()),
+            format!("{NO_COMPONENTS} \u{b7} N adds one")
+        );
+        assert_eq!(
+            body_text(project, Keys::compiled()),
+            format!("{NO_PROJECT_COMPONENTS} \u{b7} N adds one")
+        );
+
+        let rebound = crate::keys::load_str("version = 2\n[workspaces]\nnew = [\"a\"]\n")
+            .expect("rebind loads");
+        assert_eq!(
+            body_text(ws, &rebound),
+            format!("{NO_COMPONENTS} \u{b7} a adds one")
+        );
+        let unbound = crate::keys::load_str("version = 2\n[workspaces]\nnew = []\n")
+            .expect("unbind loads");
+        assert_eq!(body_text(ws, &unbound), NO_COMPONENTS);
+
+        assert!(
+            Keys::compiled()
+                .hint(views::WORKSPACES_COMPONENTS, HINT_WORKSPACE)
+                .starts_with("N new"),
+        );
+        assert!(
+            Keys::compiled()
+                .hint(views::WORKSPACES_COMPONENTS, HINT_PROJECT)
+                .starts_with("N new"),
+        );
     }
 }
