@@ -1,0 +1,152 @@
+{
+  "format": 1,
+  "revision": 1,
+  "entries": {
+    "gortex": {
+      "name": "Gortex",
+      "description": "Code-intelligence graph: the reader an agent navigates indexed source through",
+      "roles": ["reader", "excerpt"],
+      "mandatory_reader": true,
+      "default": "coding",
+      "install": "gortex",
+      "languages": [
+        "c", "cpp", "csharp", "go", "java", "javascript", "markdown", "python", "rust", "shell",
+        "sql", "toml", "typescript", "yaml"
+      ],
+      "version": { "min": "0.64.11", "below": "0.65.0" },
+      "preset": "readonly,-ask",
+      "expected_tools": [
+        "batch_symbols", "explore", "find_files", "find_usages", "get_callers", "get_dependencies",
+        "get_dependents", "get_file_summary", "get_symbol_source", "read_file", "search_symbols",
+        "search_text"
+      ],
+      "edit_tools": [
+        "apply_code_action", "batch_edit", "edit_file", "edit_symbol", "fix_all_in_file",
+        "inline_symbol", "move_symbol", "rename_symbol", "safe_delete_symbol", "write_file"
+      ],
+      "excerpt": { "command": "gortex", "args": ["context", "-f", "json"] },
+      "hygiene": { "env": [], "args": [] },
+      "parts": [
+        {
+          "key": "mcp",
+          "kind": "mcp_server",
+          "default": true,
+          "server": {
+            "name": "gortex",
+            "description": "Gortex code graph, read-only tools",
+            "command": "gortex",
+            "args": ["mcp", "--tools", "readonly,-ask"],
+            "env": []
+          }
+        },
+        { "key": "daemon", "kind": "daemon" },
+        { "key": "binary", "kind": "binary", "probe": "gortex" }
+      ]
+    },
+    "graphify": {
+      "name": "Graphify",
+      "description": "Architecture graph of a codebase: communities, central nodes and paths",
+      "roles": ["architecture"],
+      "mandatory_reader": false,
+      "default": "off",
+      "install": "graphify",
+      "languages": [
+        "c", "cpp", "csharp", "go", "java", "javascript", "python", "rust", "shell", "sql",
+        "typescript", "yaml"
+      ],
+      "version": { "min": "0.9.119", "below": null },
+      "preset": null,
+      "expected_tools": [
+        "get_community", "get_neighbors", "get_node", "get_pr_impact", "get_section", "god_nodes",
+        "graph_stats", "list_prs", "query_graph", "shortest_path", "triage_prs"
+      ],
+      "edit_tools": [],
+      "excerpt": null,
+      "hygiene": {
+        "env": [["GRAPHIFY_BACKEND", "none"]],
+        "args": ["--code-only", "--out", "{htui_cache}/graphify"]
+      },
+      "parts": [
+        {
+          "key": "mcp",
+          "kind": "mcp_server",
+          "default": true,
+          "server": {
+            "name": "graphify",
+            "description": "Graphify architecture graph queries",
+            "command": "graphify-mcp",
+            "args": [],
+            "env": [["GRAPHIFY_BACKEND", "none"]]
+          }
+        },
+        { "key": "binary", "kind": "binary", "probe": "graphify" }
+      ]
+    },
+    "headroom": {
+      "name": "Headroom",
+      "description": "Context compression: compresses large tool output and retrieves it on demand",
+      "roles": ["compressor"],
+      "mandatory_reader": false,
+      "default": "off",
+      "install": "headroom",
+      "languages": [],
+      "version": { "min": "0.44.0", "below": null },
+      "preset": null,
+      "expected_tools": ["headroom_compress", "headroom_retrieve", "headroom_stats"],
+      "edit_tools": [],
+      "excerpt": null,
+      "hygiene": {
+        "env": [["HEADROOM_OFFLINE", "1"], ["DO_NOT_TRACK", "1"], ["HEADROOM_UPDATE_CHECK", "off"]],
+        "args": []
+      },
+      "parts": [
+        {
+          "key": "mcp",
+          "kind": "mcp_server",
+          "default": true,
+          "server": {
+            "name": "headroom",
+            "description": "Headroom compression tools",
+            "command": "headroom",
+            "args": ["mcp", "serve"],
+            "env": [["HEADROOM_OFFLINE", "1"], ["DO_NOT_TRACK", "1"], ["HEADROOM_UPDATE_CHECK", "off"]]
+          }
+        },
+        { "key": "binary", "kind": "binary", "probe": "headroom" }
+      ]
+    },
+    "serena": {
+      "name": "Serena",
+      "description": "Language-server code reader: symbols, references and file overviews",
+      "roles": ["reader"],
+      "mandatory_reader": false,
+      "default": "off",
+      "install": "serena",
+      "languages": [
+        "c", "cpp", "csharp", "go", "java", "javascript", "markdown", "python", "rust", "shell",
+        "toml", "typescript", "yaml"
+      ],
+      "version": { "min": "2.1.0", "below": null },
+      "preset": null,
+      "expected_tools": [],
+      "edit_tools": [],
+      "excerpt": null,
+      "hygiene": { "env": [["SERENA_HOME", "{htui_data}/serena"]], "args": [] },
+      "parts": [
+        {
+          "key": "mcp",
+          "kind": "mcp_server",
+          "default": true,
+          "server": {
+            "name": "serena",
+            "description": "Serena language-server code tools",
+            "command": "serena",
+            "args": ["start-mcp-server", "--enable-web-dashboard", "False"],
+            "env": []
+          }
+        },
+        { "key": "binary", "kind": "binary", "probe": "serena" }
+      ]
+    }
+  }
+}

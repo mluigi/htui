@@ -17,6 +17,8 @@ use htui_agent::install::tool::{
 };
 use htui_agent::install::{Consent, InstallRecord, Manifest};
 use htui_agent::launch::ToolProbe;
+use htui_core::model::BundlePartKind;
+use htui_core::model::bundle::bundled;
 // The crate-root names the worker and the pane import.
 #[expect(
     unused_imports,
@@ -275,6 +277,44 @@ fn every_manager_is_probed_by_the_box_probe_seed() {
             "`{manager}` has no path probe"
         );
     }
+}
+
+/// MOD-128 D2: the tools catalogue lives in `htui-core`, which sees neither seed, so its
+/// cross-seed rules are pinned here: every entry the catalogue installs is a tool seed key.
+#[test]
+fn every_bundle_install_key_is_a_tool_seed_key() {
+    let mut installs = 0;
+    for (key, entry) in &bundled().entries {
+        let Some(install) = &entry.install else {
+            continue;
+        };
+        installs += 1;
+        assert!(
+            seed().tools.contains_key(install),
+            "tools entry `{key}` installs `{install}`, which is no key of tools.json"
+        );
+    }
+    assert_eq!(installs, 4);
+}
+
+/// MOD-128 D2: every `binary` part's probe is a tool the box probe seed runs.
+#[test]
+fn every_binary_part_probe_is_a_box_probe_tool() {
+    let mut probes = Vec::new();
+    for (key, entry) in &bundled().entries {
+        for part in &entry.parts {
+            if let BundlePartKind::Binary { probe } = &part.kind {
+                assert!(
+                    probe_seed().tools.contains_key(probe),
+                    "tools entry `{key}` part `{}` probes `{probe}`, which is no tool of the box \
+                     probe spec",
+                    part.key
+                );
+                probes.push(probe.as_str());
+            }
+        }
+    }
+    assert_eq!(probes, ["gortex", "graphify", "headroom", "serena"]);
 }
 
 // ---------------------------------------------------------------------------------------------

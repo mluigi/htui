@@ -390,6 +390,65 @@ fn the_tool_installer_names_no_tool() {
     );
 }
 
+/// The `src/` half of `R-AGT-5` for MOD-128's tools catalogue (plan D12): which tools the
+/// catalogue offers, and every name, command and argument they run with, is `bundles.json`'s to
+/// say. The catalogue's code knows part kinds (a closed vocabulary) and never a tool.
+///
+/// Sweeps the production half of every `.rs` under `crates/*/src` whose file stem is `bundle` or
+/// that sits in a `bundle/` directory, plus the Skills tab's Tools view, for the vocabulary of
+/// [`the_tool_installer_names_no_tool`]. Literal pins live in `#[cfg(test)] mod tests` blocks and
+/// under `tests/`; the JSON catalogue is data.
+#[test]
+fn the_bundle_code_names_no_tool() {
+    /// The tools of the catalogue and the coordinates they install from.
+    const VOCABULARY: [&str; 9] = [
+        "gortex",
+        "serena",
+        "graphify",
+        "headroom",
+        "zzet",
+        "gortexhq",
+        "graphifyy",
+        "headroom-ai",
+        "serena-agent",
+    ];
+    let tools_view = Path::new("htui/src/ui/tabs/skills/tools.rs");
+
+    let mut swept = 0;
+    let mut offenders = Vec::new();
+    for path in tree_files() {
+        let parts: Vec<&std::ffi::OsStr> = path.components().map(|part| part.as_os_str()).collect();
+        let crates_at = parts.iter().rposition(|part| *part == "crates");
+        let Some(below) = crates_at.map(|at| &parts[at + 1..]) else {
+            continue;
+        };
+        let under_src = below.get(1).is_some_and(|part| *part == "src");
+        let relative: PathBuf = below.iter().collect();
+        let in_bundle_dir = below.iter().rev().skip(1).any(|part| *part == "bundle");
+        let is_bundle = path.file_stem().is_some_and(|stem| stem == "bundle") || in_bundle_dir;
+        let wanted = (under_src && is_bundle) || relative == tools_view;
+        if !wanted || path.extension().is_none_or(|ext| ext != "rs") {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        swept += 1;
+        for name in VOCABULARY {
+            if names_identifier(production_half(&text), name) {
+                offenders.push(format!("{}: {name}", path.display()));
+            }
+        }
+    }
+
+    assert!(swept > 0, "the sweep found no bundle source to read");
+    assert!(
+        offenders.is_empty(),
+        "`R-AGT-5` says a tool costs a catalogue entry and no source change, so bundle code that \
+         spells one has stopped being data-driven: {offenders:?}"
+    );
+}
+
 /// Whether `text` holds `name` in any case with no identifier character on either side:
 /// `headroom` matches in `"headroom"`, `headroom-ai` and `Headroom`, and not in `headroom_factor`.
 /// `name` is lowercase; ASCII lowercasing keeps every byte offset.
