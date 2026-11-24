@@ -10,6 +10,7 @@
 use serde_json::{Map, Value};
 
 use crate::prompt::edit_help::proposal;
+use crate::prompt::render::fence_for;
 use crate::prompt::{SectionRefused, scrub_section};
 use crate::scrub::Scrubber;
 
@@ -154,7 +155,7 @@ impl RewritePrompt {
 pub fn assemble(prompt: &RewritePrompt) -> String {
     let mut out = String::from(INSTRUCTION);
     out.push_str("\n\nThe description:\n");
-    let fence = fence(&prompt.description);
+    let fence = fence_for(&prompt.description);
     out.push_str(&fence);
     out.push('\n');
     out.push_str(&prompt.description);
@@ -232,7 +233,7 @@ pub struct Rewrite {
     pub area: Option<String>,
     /// One proposed project requirement per member project; empty for a project prompt.
     pub splits: Vec<SplitDraft>,
-    /// D7's "ignored" lines, in reply order.
+    /// D7's "ignored" lines: refines, then area, then splits in reply order.
     pub notes: Vec<String>,
 }
 
@@ -301,7 +302,10 @@ pub struct RewriteUnreadable(pub String);
 /// and non-strings are skipped; missing or `null` is empty). A `refines` or `area` not offered,
 /// and on a workspace prompt a split naming an unknown or repeated project, with an area its
 /// project does not offer, with a blank `must` or not an object, are dropped with a note.
-/// `splits` on a project prompt are ignored.
+/// `splits` on a project prompt are ignored. A `refines` or `area` (a split's too) that is
+/// `null`, blank, or the text `none` or `null` in any case is absent; any other non-string, and
+/// on a workspace prompt a `splits` neither an array nor `null`, is dropped with a note. A note
+/// quotes a model value on one line of at most 40 characters.
 ///
 /// # Errors
 ///
@@ -320,22 +324,30 @@ pub fn parse(reply: &str, prompt: &RewritePrompt) -> Result<Rewrite, RewriteUnre
     let must = must_of(&object)
         .ok_or_else(|| RewriteUnreadable("the reply's must is missing or blank".to_owned()))?;
     let mut notes = Vec::new();
-    let refines = text_of(&object, "refines").and_then(|key| {
+    let refines = choice_of(&object, "refines", &mut notes, || {
+        "the model's refines could not be read: ignored".to_owned()
+    })
+    .and_then(|key| {
         if prompt.parents.iter().any(|parent| parent.key == key) {
             Some(key)
         } else {
             notes.push(format!(
-                "the model named {key}, which this requirement may not refine: ignored"
+                "the model named {}, which this requirement may not refine: ignored",
+                quoted(&key)
             ));
             None
         }
     });
-    let area = text_of(&object, "area").and_then(|code| {
+    let area = choice_of(&object, "area", &mut notes, || {
+        "the model's area could not be read: ignored".to_owned()
+    })
+    .and_then(|code| {
         if prompt.areas.iter().any(|area| area.key == code) {
             Some(code)
         } else {
             notes.push(format!(
-                "the model named area {code}, which is not offered here: ignored"
+                "the model named area {}, which is not offered here: ignored",
+                quoted(&code)
             ));
             None
         }
@@ -361,8 +373,13 @@ fn splits_of(
     prompt: &RewritePrompt,
     notes: &mut Vec<String>,
 ) -> Vec<SplitDraft> {
-    let Some(Value::Array(entries)) = object.get("splits") else {
-        return Vec::new();
+    let entries = match object.get("splits") {
+        Some(Value::Array(entries)) => entries,
+        None | Some(Value::Null) => return Vec::new(),
+        Some(_) => {
+            notes.push(UNREADABLE_SPLITS.to_owned());
+            return Vec::new();
+        }
     };
     let mut splits: Vec<SplitDraft> = Vec::new();
     for entry in entries {
@@ -376,29 +393,39 @@ fn splits_of(
         };
         let Some(member) = prompt.members.iter().find(|member| member.slug == project) else {
             notes.push(format!(
-                "the model named project {project}, which is not in this workspace: ignored"
+                "the model named project {}, which is not in this workspace: ignored",
+                quoted(&project)
             ));
             continue;
         };
         if splits.iter().any(|split| split.project == project) {
             notes.push(format!(
-                "the model named project {project} twice: the repeat is ignored"
+                "the model named project {} twice: the repeat is ignored",
+                quoted(&project)
             ));
             continue;
         }
         let Some(must) = must_of(split) else {
             notes.push(format!(
-                "the model's requirement for {project} has no must: ignored"
+                "the model's requirement for {} has no must: ignored",
+                quoted(&project)
             ));
             continue;
         };
-        let area = text_of(split, "area").and_then(|code| {
+        let area = choice_of(split, "area", notes, || {
+            format!(
+                "the model's area for {} could not be read: ignored",
+                quoted(&project)
+            )
+        })
+        .and_then(|code| {
             if member.areas.iter().any(|area| area.key == code) {
                 Some(code)
             } else {
                 notes.push(format!(
-                    "the model named area {code} for {project}, which that project does not \
-                     offer: ignored"
+                    "the model named area {} for {}, which that project does not offer: ignored",
+                    quoted(&code),
+                    quoted(&project)
                 ));
                 None
             }
@@ -417,6 +444,53 @@ fn splits_of(
 /// The note for a split that is not an object or names no project.
 const UNREADABLE_SPLIT: &str =
     "the model proposed a project requirement that could not be read: ignored";
+
+/// The note for a workspace reply whose `splits` is neither an array nor `null`.
+const UNREADABLE_SPLITS: &str = "the model's project requirements could not be read: ignored";
+
+/// The most characters of a model value a note quotes (M3 R1 A-L3).
+const QUOTED_MAX: usize = 40;
+
+/// A model value as a note quotes it (M3 R1 A-L3): each control character, newlines included,
+/// becomes a space, and a value longer than [`QUOTED_MAX`] characters is cut to that many, the
+/// last an ellipsis.
+fn quoted(value: &str) -> String {
+    let line: String = value
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    if line.chars().count() <= QUOTED_MAX {
+        return line;
+    }
+    let mut cut: String = line.chars().take(QUOTED_MAX - 1).collect();
+    cut.push('…');
+    cut
+}
+
+/// `object[key]` as a guessed choice: a trimmed, non-blank string other than `none` or `null`
+/// (any case). Missing, `null`, blank, `none` and `null` are absent without a note; any other
+/// value is absent with `unreadable`'s note (M3 R1 A-L2).
+fn choice_of(
+    object: &Map<String, Value>,
+    key: &str,
+    notes: &mut Vec<String>,
+    unreadable: impl FnOnce() -> String,
+) -> Option<String> {
+    match object.get(key) {
+        None | Some(Value::Null) => None,
+        Some(Value::String(text)) => {
+            let text = text.trim();
+            let absent = text.is_empty()
+                || text.eq_ignore_ascii_case("none")
+                || text.eq_ignore_ascii_case("null");
+            (!absent).then(|| text.to_owned())
+        }
+        Some(_) => {
+            notes.push(unreadable());
+            None
+        }
+    }
+}
 
 /// `object.must`, trimmed, when a non-blank string.
 fn must_of(object: &Map<String, Value>) -> Option<String> {
@@ -442,13 +516,6 @@ fn list_of(object: &Map<String, Value>, key: &str) -> Vec<String> {
         Some(value) => keep(value).into_iter().collect(),
         None => Vec::new(),
     }
-}
-
-/// The fence for `body`: backticks, one more than its longest backtick run, at least three
-/// (`edit_help`'s rule).
-fn fence(body: &str) -> String {
-    let longest = body.split(|c| c != '`').map(str::len).max().unwrap_or(0);
-    "`".repeat((longest + 1).max(3))
 }
 
 #[cfg(test)]
@@ -742,6 +809,135 @@ mod tests {
         .expect("readable");
         assert!(rewrite.splits.is_empty());
         assert!(rewrite.notes.is_empty(), "{:?}", rewrite.notes);
+
+        let rewrite = parse(
+            &reply("{\"must\": \"x\", \"splits\": 3}"),
+            &project_prompt(),
+        )
+        .expect("readable");
+        assert!(rewrite.notes.is_empty(), "{:?}", rewrite.notes);
+    }
+
+    /// M3 R1 A-L2: a `refines` or `area` that is neither a string nor `null`, a split's area of
+    /// the same kind, and on a workspace prompt `splits` that is not an array, are dropped with a
+    /// note, in the order refines, area, splits.
+    #[test]
+    fn an_unexpected_value_type_is_dropped_with_a_note() {
+        let rewrite = parse(
+            &reply("{\"must\": \"x\", \"refines\": 3, \"area\": [\"DRV\"]}"),
+            &project_prompt(),
+        )
+        .expect("readable");
+        assert_eq!((rewrite.refines, rewrite.area), (None, None));
+        assert_eq!(
+            rewrite.notes,
+            [
+                "the model's refines could not be read: ignored",
+                "the model's area could not be read: ignored",
+            ]
+        );
+
+        let rewrite = parse(
+            &reply("{\"must\": \"x\", \"area\": true, \"splits\": {\"project\": \"agy\"}}"),
+            &workspace_prompt(),
+        )
+        .expect("readable");
+        assert!(rewrite.splits.is_empty());
+        assert_eq!(
+            rewrite.notes,
+            [
+                "the model's area could not be read: ignored",
+                "the model's project requirements could not be read: ignored",
+            ]
+        );
+
+        let rewrite = parse(
+            &reply(
+                "{\"must\": \"x\", \"splits\": [{\"project\": \"agy\", \"area\": 5, \
+                 \"must\": \"y\"}]}",
+            ),
+            &workspace_prompt(),
+        )
+        .expect("readable");
+        assert_eq!(rewrite.splits.len(), 1);
+        assert_eq!(rewrite.splits[0].area, None);
+        assert_eq!(
+            rewrite.notes,
+            ["the model's area for agy could not be read: ignored"]
+        );
+
+        let rewrite = parse(
+            &reply("{\"must\": \"x\", \"splits\": null}"),
+            &workspace_prompt(),
+        )
+        .expect("readable");
+        assert!(
+            rewrite.notes.is_empty(),
+            "null splits are none: {:?}",
+            rewrite.notes
+        );
+    }
+
+    /// M3 R1 A-L2: the strings `none` and `null`, in any case and trimmed, are an absent
+    /// `refines` or `area` (a split's too), without a note.
+    #[test]
+    fn none_or_null_text_is_absent_without_a_note() {
+        for text in ["none", " None ", "NULL", "null"] {
+            let rewrite = parse(
+                &reply(&format!(
+                    "{{\"must\": \"x\", \"refines\": \"{text}\", \"area\": \"{text}\", \
+                     \"splits\": [{{\"project\": \"agy\", \"area\": \"{text}\", \"must\": \"y\"}}]}}"
+                )),
+                &workspace_prompt(),
+            )
+            .expect("readable");
+            assert_eq!((rewrite.refines, rewrite.area), (None, None), "{text:?}");
+            assert_eq!(rewrite.splits[0].area, None, "{text:?}");
+            assert!(rewrite.notes.is_empty(), "{text:?}: {:?}", rewrite.notes);
+        }
+    }
+
+    /// M3 R1 A-L3: a model value a note quotes has its control characters, newlines included,
+    /// replaced with a space, and is cut to 40 characters, the last an ellipsis.
+    #[test]
+    fn a_quoted_model_value_is_one_bounded_line() {
+        let long = format!("W-\nX\t{}", "Y".repeat(60));
+        let cut = format!("W- X {}…", "Y".repeat(34));
+        assert_eq!(cut.chars().count(), 40);
+        let rewrite = parse(
+            &reply(&format!(
+                "{{\"must\": \"x\", \"refines\": {long:?}, \"area\": \"A\\u0007B\", \
+                 \"splits\": [{{\"project\": {long:?}, \"must\": \"y\"}}, \
+                 {{\"project\": \"agy\", \"area\": {long:?}, \"must\": \"y\"}}]}}"
+            )),
+            &workspace_prompt(),
+        )
+        .expect("readable");
+        assert_eq!(
+            rewrite.notes,
+            [
+                format!("the model named {cut}, which this requirement may not refine: ignored"),
+                "the model named area A B, which is not offered here: ignored".to_owned(),
+                format!("the model named project {cut}, which is not in this workspace: ignored"),
+                format!(
+                    "the model named area {cut} for agy, which that project does not offer: \
+                     ignored"
+                ),
+            ]
+        );
+        let exactly = "Z".repeat(40);
+        let rewrite = parse(
+            &reply(&format!("{{\"must\": \"x\", \"refines\": \"{exactly}\"}}")),
+            &project_prompt(),
+        )
+        .expect("readable");
+        assert_eq!(
+            rewrite.notes,
+            [format!(
+                "the model named {exactly}, which this requirement may not refine: ignored"
+            )],
+            "40 characters are not cut"
+        );
     }
 
     /// On a workspace prompt a split naming an unknown or a repeated project, or with a blank
