@@ -30,11 +30,12 @@ use htui_core::compose::{
     COMPOSE_FILE, GENERATED_MARK, HTUI_DIR, compose_file, env_file_names, env_file_text,
     pick_ports, project_env,
 };
+use htui_core::model::workspace_folder;
 use htui_core::model::{
     BoxId, COMPONENT_SPEC_FORMAT, ComponentId, ComponentPort, ProjectId, ProjectUse, UseChoice,
     WorkspaceComponents, WorkspaceId,
 };
-use htui_core::store::{ComponentStore as _, Result, StoreError};
+use htui_core::store::{ComponentStore as _, Result, StoreError, WriteStore as _};
 use htui_store::{Backend, DATABASE_UNREACHABLE, Writer};
 
 use crate::hierarchy;
@@ -591,7 +592,9 @@ async fn here(folder: Option<PathBuf>, ops: &impl Ops) -> bool {
 }
 
 /// `work` under `spawn_blocking` (`R-NF-3`); a panic or a cancel is a `Backend` error.
-async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Result<T> {
+pub(crate) async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T> {
     tokio::task::spawn_blocking(work)
         .await
         .map_err(|err| StoreError::Backend(format!("the components' disk task failed: {err}")))
@@ -619,7 +622,7 @@ fn bound_with(port: u16, probe: impl FnOnce(u16) -> io::Result<()>) -> bool {
 /// D10: whether something on this box holds `port`: a loopback `bind` (without `listen`) hits
 /// `AddrInUse` for binds on `0.0.0.0:port` or `127.0.0.1:port`. Blocking (a few syscalls): call it
 /// under `spawn_blocking`.
-fn bound(port: u16) -> bool {
+pub(crate) fn bound(port: u16) -> bool {
     bound_with(port, bind_probe)
 }
 
@@ -651,6 +654,50 @@ async fn write_files_with(
     let set = ops.workspace_components(writer, workspace).await?;
     let folder = ops.folder(writer, workspace, this_box, home).await?;
     Ok(write_set_with(&set, folder.as_deref(), home, ops).await)
+}
+
+/// MOD-117 M3 (plan D10, D11): `set`'s `.htui/` files written in `folder`, under the
+/// per-workspace files lock and nothing else: the lock is released before the caller runs a
+/// compose verb, so M2's inline requests never wait on a docker call. The component host's
+/// start and bring-up write through here.
+pub(crate) async fn write_set_files(
+    set: &WorkspaceComponents,
+    folder: Option<&Path>,
+    home: Option<&Path>,
+) -> FilesOutcome {
+    let _guard = workspace_lock(set.workspace_id).lock_owned().await;
+    write_set_with(set, folder, home, &RealOps).await
+}
+
+/// MOD-117 M3: this box's folder for `workspace`, as [`hierarchy::workspace_root`] answers it
+/// without reading the whole tree: this box's `workspace_box_path` row, else
+/// `<home>/workspaces/<slug>`. `None` for a workspace that does not exist, or with no row and no
+/// home.
+///
+/// # Errors
+/// Whatever the store reports.
+pub(crate) async fn folder_of(
+    writer: &Writer,
+    workspace: WorkspaceId,
+    this_box: Option<BoxId>,
+    home: Option<&Path>,
+) -> Result<Option<PathBuf>> {
+    let Some(row) = writer.workspace(workspace).await? else {
+        return Ok(None);
+    };
+    let path = match this_box {
+        Some(this_box) => writer
+            .workspace_box_paths(workspace)
+            .await?
+            .into_iter()
+            .find(|path| path.box_id == this_box),
+        None => None,
+    };
+    Ok(match (path.as_ref(), home) {
+        (_, Some(home)) => workspace_folder(&row.slug, path.as_ref(), home),
+        (Some(path), None) => Some(PathBuf::from(&path.folder_path)),
+        (None, None) => None,
+    })
 }
 
 /// D11 over rows already read: nothing is written for a component from a newer htui or a
