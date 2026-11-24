@@ -107,11 +107,12 @@ the canvas work as in the tree.
   the declared view count stay. `views::MERGED` already lists `WORKSPACES_REQUIREMENTS`; the new act is in none of
   its older stacks, so it needs no `MERGED` edit. `backlog.runs.toggle_view` is not reused: it is the
   `[backlog.runs]` row, and a user rebinding it would rebind this. Taken with either pane focused, as `/` is. Hint:
-  `Hint::One(RequirementsToggleView, "graph")` in the tree, `"tree"` in the graph, in `HINT_MOVE` after the `move`
-  pair and **before** the sub-tab pair (M1 R1 F12 keeps the sub-tab cycle last, as the overview's); the word differs
-  per view, so the tree and the graph each get a `HintSpec`. Note: every existing frame cuts the hint row at or
-  before `Enter go to …` (80, 100 and 120 columns), so `v` is not on screen at those sizes (see "Fact-check
-  questions").
+  `Hint::One(RequirementsToggleView, "graph")` in the tree, `"tree"` in the graph, **first on the hint row, before
+  `HINT_WRITES`** (maintainer, fact-check Q1, 2026-11-24): every existing frame cuts the hint row at or before
+  `Enter go to …` at 80, 100 and 120 columns, so anywhere later `v` would never be on screen. The word differs per
+  view, so it is its own one-hint `HintSpec` per view (`HINT_TO_GRAPH`, `HINT_TO_TREE`) put ahead of the writes in
+  `keys_line`; `HINT_WRITES`/`HINT_MOVE` are unchanged (writes still before the moves, R1 F12's sub-tab pair still
+  last). Not shown in the filter or form hint rows.
 - **D9 — The view is state of the sub-tab and part of the place.** `enum View { #[default] Tree, Graph }` in
   `RequirementsView`, kept across entry and workspace changes (`show`'s reset carries it, as it carries `labels`),
   as the sub-tab is kept across cursor moves. Location (M1 D10 grows): the row part is `<row>` in the tree,
@@ -330,9 +331,12 @@ Serial order makes each safe.
     still says `l` / `h` switch between two sub-tabs, stale since MOD-117's **components**: fix it in passing)
   - `crates/htui/tests/it/workspaces_requirements.rs`; CREATE
     `crates/htui/tests/it/snapshots/it__workspaces_requirements__{agy_graph_120,agy_graph_80,platform_graph_120}.snap`.
-    Expected to move: none of the existing frames. Every one cuts its hint row at or before `Enter go to …`
-    (`agy_project_120`, `platform_workspace_120`, the write frames, `it__workspaces_tab__sub_tab_requirements_100`,
-    `agy_project_80`), so `v graph` has no room; any `.snap.new` outside the three new ones is a finding (D11)
+    Expected to move (D8, hint first): every existing requirements frame whose browse hint row is drawn, by its
+    hint row alone, gaining `v graph` at its start and losing its last hint(s) at the cut
+    (`it__workspaces_requirements__*` browse frames such as `agy_project_120`, `platform_workspace_120`,
+    `agy_project_80`, `it__workspaces_tab__sub_tab_requirements_100`, and any about/keys frame listing this stack);
+    frames on the filter or a form do not move. Any `.snap.new` that differs in more than the hint row is a finding
+    (D11)
 - **Types and signatures** (`requirements/mod.rs`):
   ```rust
   /// MOD-118 M2 D9: what the sub-tab draws; kept across entries and workspaces.
@@ -354,8 +358,8 @@ Serial order makes each safe.
   first node's row. `show` keeps `view` across its reset (`*self = Self { labels, ..Default }` today; carry `view`
   and the `graph` canvas beside `labels`) and calls `graph.get_mut().reset()` when the workspace or the owner
   changes in the graph. `render` draws `render_graph` where `render_tree` was (D10); `render` gets the pane's inner
-  `area` only, which is what `GraphCanvas::render`'s `pane` argument should be. `keys_line`: D8's hint, between
-  `move` and the sub-tab pair. `row_cursor`: D9's string; `restore_row`: strips `graph|`/`graph` into `view` (and `reset`) before the
+  `area` only, which is what `GraphCanvas::render`'s `pane` argument should be. `keys_line`: D8's hint first, before
+  `HINT_WRITES`. `row_cursor`: D9's string; `restore_row`: strips `graph|`/`graph` into `view` (and `reset`) before the
   row (a bare `graph` restores the view and keeps the cursor); the `pending_row` path keeps the view already set.
 - **Tests first**:
   - `requirements/mod.rs` unit (over `Bench`): `v_toggles_and_keeps_the_cursor_both_ways` (a `↳` row survives
@@ -422,7 +426,7 @@ clusters side by side, `j`/`k` walking across them with the camera following; an
 | The camera hides the cursor at 80 columns | Medium | D4's `ensure_node_visible` after every reset; `a_cursor_far_below_is_visible_after_a_walk`, the 80-column it-test |
 | A render-time sync rebuilds the flow every frame | Low | graphs are tens of nodes; `set_nodes` keeps the viewport (`execution_graph`'s fact-check R2) |
 | The `expect(dead_code)` gate trips a lane | Low | T3 deletes both lines; `cargo clippy -p htui -- -D warnings` in each task |
-| Hint-row snapshot churn hides a change | Low | no existing frame has room for the new hint (checked); D11's review treats any `.snap.new` beyond the three new ones as a finding |
+| Hint-row snapshot churn hides a change | Medium | D8 puts `v` first, so every browse frame's hint row moves; D11's review accepts a `.snap.new` only when its sole difference is the hint row |
 | An item shared by two requirements draws a crossing edge | Low | accepted for M2 (OQ1); the tree stays exact |
 
 ## Acceptance
@@ -513,14 +517,11 @@ Touched files: **T1** `requirements/graph.rs` (new), `requirements/mod.rs` (one 
 `README.md`, `tests/it/workspaces_requirements.rs`, three new snapshots. Intersections (checked 2026-11-24): T1∩T2
 = `requirements/mod.rs`; T1∩T3 = `requirements/mod.rs`, `requirements/graph.rs`; T2∩T3 = `requirements/mod.rs`,
 `requirements/canvas.rs`; `tree.rs` is T2's alone. No task touches `execution_graph.rs`, `keys/stack.rs` (`DECLARED`
-stays 126) or `tests/it/workspaces_tab.rs` (no frame moves). Serial lane, so the overlaps are safe. Brief size (task +
+stays 126) (`tests/it/workspaces_tab.rs` only by its `sub_tab_requirements_100` snapshot's hint row, Q1). Serial lane, so the overlaps are safe. Brief size (task +
 D1-D12, about 130 lines after the fact-check): T1 ≈ 210, T2 ≈ 195, T3 ≈ 235; each under ~300.
 
 ## Fact-check questions
 
-- **Q1 — `v`'s hint is never on screen at 80-120 columns.** D8 puts `v graph` / `v tree` in `HINT_MOVE`, after `go
-  to`, `filter` and `move`; every existing frame cuts the hint row at or before `Enter go to …` (the writes come
-  first, MOD-115 M3 D-14). So the toggle is only discoverable through `?`, README and `docs/htui-keys.md`. Keep D8
-  (the plan's "first to go when narrow"), or lead `HINT_MOVE` with it, or put it before the write keys? The plan
-  as amended keeps D8's choice (after `move`, before the sub-tab pair) until the maintainer says otherwise; only the
-  hint's position in one `HintSpec` changes either way.
+- **Q1 — `v`'s hint is never on screen at 80-120 columns** (D8 put it in `HINT_MOVE`, after the cut). **Answered
+  (maintainer, 2026-11-24): before the write keys**, first on the hint row; D8, T3's files and the hint-churn risk are
+  amended; existing browse frames move by their hint row only.
