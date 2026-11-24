@@ -292,7 +292,7 @@ async fn l_and_h_switch_the_detail_sub_tab_both_ways() {
     harness.settle().await;
     let frame = harness.render();
     assert!(
-        frame.contains("no components in this workspace yet"),
+        frame.contains("no components yet"),
         "l lands on components: {frame}"
     );
     assert!(!frame.contains(LEGEND), "{frame}");
@@ -310,7 +310,7 @@ async fn l_and_h_switch_the_detail_sub_tab_both_ways() {
     harness.settle().await;
     let frame = harness.render();
     assert!(
-        frame.contains("no components in this workspace yet"),
+        frame.contains("no components yet"),
         "h returns to components: {frame}"
     );
     assert!(!frame.contains(LEGEND), "{frame}");

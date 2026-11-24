@@ -3,7 +3,7 @@ source: crates/htui/tests/it/workspaces_tab.rs
 expression: frame
 ---
 Graphics   ¹Workspaces          0 working · 0 waiting · memory · DESKTOP-HTUI ·  F9  about   ?  keys
-╭─ Workspaces ───────────────────────────────────╮╭─ Platform ───────────── overview  requirements ╮
+╭─ Workspaces ───────────────────────────────────╮╭─ Platform ─ overview  components  requirements ╮
 │ ▾ Graphics  ● open                             ││● covered · ◐ in progress · ○ open              │
 │     overview                                   ││ ▾ PLT Platform (2)                             │
 │     Vulkan Tutorials                           ││▌  ◐ W-PLT-1  A run can be stopped and resumed …│

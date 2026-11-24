@@ -342,7 +342,7 @@ async fn a_revealed_requirement_puts_the_cursor_on_it() {
     assert_eq!(harness.app().tabs.active_id(), Some(WorkspacesTab::ID));
     let frame = harness.render();
     assert!(
-        frame.contains("overview  requirements"),
+        frame.contains("overview  components  requirements"),
         "the chips are drawn: {frame}"
     );
     assert!(list_cursor(&frame).contains("agy"), "{frame}");

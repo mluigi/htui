@@ -3,7 +3,7 @@ source: crates/htui/src/testkit.rs
 expression: harness.render()
 ---
 no workspace   ¹Workspaces  ²Backlog  ³Skills  ⁴Settings  ⁵Chat  ⁶Logs          0 waiting ·  ?  keys
-╭─ Workspaces ───────────────────────────────────╮╭─ Overview ───────────── overview  requirements ╮
+╭─ Workspaces ───────────────────────────────────╮╭─ Overview ─ overview  components  requirements ╮
 │                                                ││                                                │
 │                                                ││                                                │
 │                                                ││                                                │
