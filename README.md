@@ -305,8 +305,8 @@ The row above the status line names the keys of what you are in, and follows you
 
 ### Workspaces › requirements
 
-On the Workspaces tab, `l` / `h` switch the right pane between the **overview** and the
-**requirements** sub-tabs. Select a workspace (or its overview row) to see the requirements of the
+On the Workspaces tab, `l` / `h` cycle the right pane through the **overview**, **components**
+and **requirements** sub-tabs. Select a workspace (or its overview row) to see the requirements of the
 workspace itself (keys `W-…`); select a project to see that project's (`R-…`). They are grouped by
 area, and a requirement can be split into nested ones (`R-DRV-1.1` under `R-DRV-1`) or into
 requirements of the workspace's projects. Each requirement shows whether it is covered: `●`
@@ -316,6 +316,12 @@ Select a requirement to see its full text, rationale, priority and revision hist
 requirements stay in the list, dimmed and marked `withdrawn`. Offline, the coverage comes from
 this machine's copy of the database, which may miss other projects' splits, and the pane says so.
 
+`v` draws the same requirements as a graph instead of a tree: each requirement, the other
+owner's requirement a `↑` or `⇢` row names, and each item that cites one are boxes, with a solid
+arrow from a requirement to the ones it is split into and a dotted arrow to the items that cite
+it. `j` / `k` walk the boxes in the tree's order and the view follows the selected one; `Enter`
+goes where that box's row goes in the tree. `v` again goes back to the tree on the same row.
+
 | Key | Action |
 |---|---|
 | `Tab` | Move into the tree (`j` / `k` then move in it) |
@@ -323,6 +329,7 @@ this machine's copy of the database, which may miss other projects' splits, and 
 | `Enter` | On a `↳` row, open the item in the Backlog; on a `⇢` or `↑` row, go to that requirement; on an area or a requirement with nested ones, fold or unfold it. `Backspace` comes back |
 | `J` / `K`, `PageUp` / `PageDown` | Scroll the detail pane |
 | `/` | Filter the tree as you type (`Enter` keeps the filter, `Esc` clears it) |
+| `v` | Switch between the tree and the graph |
 | `a` | Add an area |
 | `n` | On an area, write a new requirement in it; on a requirement, a nested one under it |
 | `e` | Amend the requirement |
