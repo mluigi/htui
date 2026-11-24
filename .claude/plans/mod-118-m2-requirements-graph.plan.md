@@ -392,7 +392,7 @@ Serial order makes each safe.
   ```bash
   cargo test -p htui --all-features --lib -- ui::tabs::workspaces:: keys::
   env -u HTUI_TEST_QDRANT_URL cargo nextest run -p htui --all-features -E 'binary(it) and (test(/^workspaces_/) or test(/^keys/) or test(/^no_hardcoded_keys::/) or test(/^shell::/) or test(/^reveal::/))'
-  cargo insta test -p htui --all-features; cargo insta pending-snapshots   # D11: the 3 new ones, nothing else
+  cargo insta test -p htui --all-features; cargo insta pending-snapshots   # D11: the 3 new ones, plus browse frames moved by their hint row alone (Q1)
   cargo clippy -p htui --all-targets --all-features -- -D warnings
   cargo clippy -p htui -- -D warnings
   cargo fmt -p htui --check
