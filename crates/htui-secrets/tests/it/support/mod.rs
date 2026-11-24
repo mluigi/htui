@@ -10,6 +10,10 @@ use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use htui_core::secret::{MachineIdentity, SecretError, SecretScope};
+use htui_secrets::{InfisicalConfig, InfisicalProvider};
+use serde_json::json;
+
 /// The scripted routes: `(method, path)` → the answers still to give.
 type Script = Arc<Mutex<HashMap<(String, String), VecDeque<Reply>>>>;
 
@@ -314,4 +318,114 @@ fn serve(stream: &TcpStream, script: &Script, seen: &Mutex<Vec<Request>>) {
     let _ = out.write_all(head.as_bytes());
     let _ = out.write_all(&reply.body);
     let _ = out.flush();
+}
+
+// ---------------------------------------------------------------------------------------------
+// Shared by the read (`infisical.rs`) and write (`infisical_write.rs`) cases
+// ---------------------------------------------------------------------------------------------
+
+/// Sentinels (H-8): no assert message interpolates these or an error that might carry one.
+pub const CLIENT_ID: &str = "cid-sentinel-1";
+pub const CLIENT_SECRET: &str = "csecret-sentinel-1";
+pub const TOKEN: &str = "tok-sentinel-1";
+pub const TOKEN_2: &str = "tok-sentinel-2";
+
+pub const LOGIN: &str = "/api/v1/auth/universal-auth/login";
+pub const SECRETS: &str = "/api/v4/secrets";
+
+/// H-8: `expect` and `unwrap_err` print the other side of the `Result` on failure, which for a
+/// `SecretError` could be a leak. These name the case and the error variant only.
+pub trait Quiet<T> {
+    fn must(self, case: &str) -> T;
+    fn must_fail(self, case: &str) -> SecretError;
+}
+
+impl<T> Quiet<T> for Result<T, SecretError> {
+    #[track_caller]
+    fn must(self, case: &str) -> T {
+        match self {
+            Ok(v) => v,
+            Err(e) => panic!("{case}: failed with {}", variant(&e)),
+        }
+    }
+
+    #[track_caller]
+    fn must_fail(self, case: &str) -> SecretError {
+        match self {
+            Ok(_) => panic!("{case}: succeeded"),
+            Err(e) => e,
+        }
+    }
+}
+
+/// H-8: `assert_eq!` on errors prints both on failure; this names the two variants only.
+#[track_caller]
+pub fn assert_err(got: &SecretError, want: &SecretError) {
+    assert!(
+        got == want,
+        "wrong error: got {} where {} was expected",
+        variant(got),
+        variant(want)
+    );
+}
+
+pub fn identity() -> MachineIdentity {
+    MachineIdentity::new(CLIENT_ID, CLIENT_SECRET)
+}
+
+pub fn login_ok(token: &str, expires_in: u64) -> Reply {
+    Reply::json(
+        200,
+        &json!({"accessToken": token, "expiresIn": expires_in, "accessTokenMaxTTL": 2_592_000,
+                "tokenType": "Bearer"}),
+    )
+}
+
+pub fn error(status: u16, name: &str, message: &str) -> Reply {
+    Reply::json(
+        status,
+        &json!({"reqId": "req-1", "statusCode": status, "message": message, "error": name}),
+    )
+}
+
+/// Fastify's default 404 for an unknown route.
+pub fn fastify_404(method: &str, path: &str) -> Reply {
+    Reply::json(
+        404,
+        &json!({"message": format!("Route {method}:{path} not found"), "error": "Not Found",
+                "statusCode": 404}),
+    )
+}
+
+pub fn provider(stub: &Stub) -> InfisicalProvider {
+    InfisicalProvider::new(InfisicalConfig::new(stub.base()), identity())
+        .must("a provider on the stub")
+}
+
+pub fn scope() -> SecretScope {
+    SecretScope::new("proj-1", "dev", "/app").must("a valid scope")
+}
+
+/// Exhaustive, no wildcard: a new variant fails to compile here and needs a scenario.
+pub fn variant(e: &SecretError) -> &'static str {
+    match e {
+        SecretError::NoIdentity => "NoIdentity",
+        SecretError::Config(_) => "Config",
+        SecretError::Unreachable { .. } => "Unreachable",
+        SecretError::BadCredentials => "BadCredentials",
+        SecretError::IdentityLocked => "IdentityLocked",
+        SecretError::LoginRefusedEarlier => "LoginRefusedEarlier",
+        SecretError::LoginCoolingDown { .. } => "LoginCoolingDown",
+        SecretError::ProjectNotFound => "ProjectNotFound",
+        SecretError::PathNotFound { .. } => "PathNotFound",
+        SecretError::PermissionDenied { .. } => "PermissionDenied",
+        SecretError::WriteDenied { .. } => "WriteDenied",
+        SecretError::RateLimited { .. } => "RateLimited",
+        SecretError::UnsupportedServer { .. } => "UnsupportedServer",
+        SecretError::InvalidKey { .. } => "InvalidKey",
+        SecretError::InvalidValue { .. } => "InvalidValue",
+        // Raised by `htui_core::secret::check_env`, never by the provider.
+        SecretError::ReservedKey { .. } => "ReservedKey",
+        SecretError::Protocol { .. } => "Protocol",
+    }
 }
