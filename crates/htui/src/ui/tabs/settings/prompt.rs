@@ -1581,17 +1581,20 @@ fn fraction_text(budget: &Budget) -> String {
 
 /// What an editor opened over `stored` starts with: empty on an unset rung, the JSON otherwise,
 /// and for a [`SettingKind::PathList`] the paths joined by [`PATH_SEPARATOR`], which is what
-/// [`parse_path_list`] reads back (MOD-44 M3 P44). A list holding a non-string, which the writer
-/// never accepts, opens as its JSON.
+/// [`parse_path_list`] reads back (MOD-44 M3 P44). A stored value that is not a list of strings,
+/// which the writer never accepts, opens empty under the row's [`NOT_A_PATH_LIST`] note: its JSON
+/// would be split into paths such as `["a"` by `Enter` (MOD-44 R1 S-L3).
 fn editor_text(key: SettingKey, stored: Option<&Value>) -> String {
     let Some(value) = stored else {
         return String::new();
     };
-    let paths = (key.spec().kind == SettingKind::PathList)
-        .then(|| value.as_array())
-        .flatten()
-        .and_then(|items| items.iter().map(Value::as_str).collect::<Option<Vec<_>>>());
-    paths.map_or_else(|| value.to_string(), |paths| paths.join(PATH_SEPARATOR))
+    if key.spec().kind != SettingKind::PathList {
+        return value.to_string();
+    }
+    value
+        .as_array()
+        .and_then(|items| items.iter().map(Value::as_str).collect::<Option<Vec<_>>>())
+        .map_or_else(String::new, |paths| paths.join(PATH_SEPARATOR))
 }
 
 /// MOD-44 M3 P44: a [`SettingKind::PathList`] editor's text as the list it stands for: split on
@@ -1734,11 +1737,11 @@ mod tests {
             "",
             "so does an empty list"
         );
-        assert_eq!(
-            editor_text(key, Some(&json!(["a", 4]))),
-            r#"["a",4]"#,
-            "a list the writer never accepted opens as its JSON"
-        );
+        // MOD-44 R1 S-L3: a stored value that is not a list of strings opens empty, never as its
+        // JSON, which `Enter` would split into paths such as `["a"` and `4]`.
+        for held in [json!(["a", 4]), json!("ops/"), json!({ "a": 1 }), json!(4)] {
+            assert_eq!(editor_text(key, Some(&held)), "", "{held} opens empty");
+        }
         assert_eq!(
             editor_text(SettingKey::TokenBudget, Some(&json!(5))),
             "5",

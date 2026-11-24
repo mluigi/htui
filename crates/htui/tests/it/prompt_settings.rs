@@ -2367,6 +2367,40 @@ async fn e_then_a_comma_list_then_enter_stores_the_paths_and_keeps_foreign_keys(
     );
 }
 
+/// MOD-44 R1 S-L3: a stored value that is not a list of strings opens the editor empty, never as
+/// its JSON, with the row's `not a list of paths` note still on screen; `Enter` on typed paths
+/// stores just those.
+#[tokio::test]
+async fn a_stored_non_list_opens_the_path_list_editor_empty() {
+    let backend = demo();
+    let (bench, mut section, snapshot) = bench_with(&backend).await;
+    let held = with_confirm_paths(&snapshot, Some(json!(["a", 4])));
+    bench.reply(&mut section, &StoreReply::PromptSettings(Box::new(held)));
+    let _ = bench.drained();
+    move_to(
+        &bench,
+        &mut section,
+        project_row(SettingKey::CollectConfirmPaths),
+    );
+
+    bench.key(&mut section, "e");
+    let frame = bench.render_section(&section, 100);
+    assert_eq!(
+        field_of(&frame, SettingKey::CollectConfirmPaths),
+        "",
+        "{frame}"
+    );
+    assert!(frame.contains("not a list of paths"), "{frame}");
+
+    type_at(&bench, &mut section, "ops/");
+    bench.key(&mut section, "enter");
+    let asked = bench.drained();
+    let [Action::Store(StoreRequest::SetSetting { value, .. })] = asked.as_slice() else {
+        panic!("`Enter` writes once: {asked:?}");
+    };
+    assert_eq!(*value, json!(["ops/"]));
+}
+
 /// P44: empty parts are dropped, so `a,, b ,` is two paths.
 #[tokio::test]
 async fn empty_parts_of_the_list_are_dropped() {
