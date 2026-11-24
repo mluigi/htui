@@ -12,7 +12,9 @@ secret layer, no plaintext fallback), `R-SEC-5` (each project's env in Infisical
 components up where it runs), `R-STO-1` (passwords in the OS keyring), `R-TUI-10` (every key bound).
 **Complexity**: Large (a compose seam over MOD-44's docker CLI; a run-time component step in the engine; the step env
 in sessions, verify and shells; Infisical writes; keyring slots; five runtime-served requests; one key)
-**Status**: fact-checked 2026-11-24; maintainer answers Q-A/Q-B/Q-C folded; ready
+**Status**: implemented (2026-11-24; lane T1a-T6 `7467a471`..`5d89ddb6`, review `7f1eb7d5` with R-D1/R-D2, fix
+round `cd8905ed`..`d8405e16`; write-up `docs/decisions/mod/mod-117.md`). Fact-checked 2026-11-24; maintainer answers
+Q-A/Q-B/Q-C folded
 
 **Maintainer answers (binding).** 2026-11-19: run env precedence component vars < component passwords < R-SEC-2's
 resolved map < Toolbox presets (OQ3). 2026-11-24:
