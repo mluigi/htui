@@ -493,8 +493,9 @@ enum NewWhat {
 enum TargetPick {
     /// The scope row names no target: the Settings default is inherited.
     Inherit,
-    /// The scope row names this target.
-    Target(TargetId),
+    /// The scope row names this target; the warning is told once the write lands, for a target
+    /// that is not ready (MOD-44 M3 P45).
+    Target(TargetId, Option<String>),
     /// A kind this build does not run: told, never written.
     Planned {
         /// The target's name.
@@ -588,6 +589,9 @@ pub struct WorkspacesTab {
     land_on: Option<Entry>,
     /// MOD-116 M3 D9: the workspace whose `TargetChoices` is out; one at a time.
     asking_targets: Option<WorkspaceId>,
+    /// MOD-44 M3 P45: the warning a saved default target that is not ready is told with, once
+    /// its write lands for this workspace.
+    target_warning: Option<(WorkspaceId, String)>,
     /// MOD-116 M3 D10: the open workspace just deleted: the next list opens the first one left.
     reopen: Option<WorkspaceId>,
     /// MOD-117 M2 D13: the components sub-tab.
@@ -1695,6 +1699,7 @@ impl WorkspacesTab {
 
     /// MOD-116 M3 D9: the picker over `choices`: the Settings default first, then every live
     /// target with its kind; a kind this build does not run is dim and says which item runs it.
+    /// A runnable target that is not ready is offered with its why as its note (MOD-44 M3 P45).
     /// The current choice is selected and marked.
     fn open_targets(&mut self, workspace: WorkspaceId, choices: &TargetChoices) {
         const CURRENT: &str = "\u{b7} current";
@@ -1711,8 +1716,17 @@ impl WorkspacesTab {
                 selected = rows.len();
             }
             let mut notes = Vec::new();
+            let mut warning = None;
             if let Some(owner) = target.planned {
                 notes.push(format!("planned \u{b7} {owner}"));
+            } else if let Some(why) = &target.why {
+                notes.push(why.clone());
+                warning = Some(workspace_setup::target_not_ready(
+                    &self.name_of(workspace),
+                    &target.name,
+                    target.status,
+                    why,
+                ));
             }
             if current {
                 notes.push(CURRENT.to_owned());
@@ -1723,9 +1737,11 @@ impl WorkspacesTab {
                 enabled: target.planned.is_none(),
                 value: target
                     .planned
-                    .map_or(TargetPick::Target(target.id), |owner| TargetPick::Planned {
-                        name: target.name.clone(),
-                        owner: owner.to_owned(),
+                    .map_or(TargetPick::Target(target.id, warning), |owner| {
+                        TargetPick::Planned {
+                            name: target.name.clone(),
+                            owner: owner.to_owned(),
+                        }
                     }),
             });
         }
@@ -1746,11 +1762,12 @@ impl WorkspacesTab {
         pick: TargetPick,
         ctx: &Ctx<'_>,
     ) {
-        let target = match pick {
-            TargetPick::Inherit => None,
-            TargetPick::Target(id) => Some(id),
+        let (target, warning) = match pick {
+            TargetPick::Inherit => (None, None),
+            TargetPick::Target(id, warning) => (Some(id), warning),
             TargetPick::Planned { .. } => return,
         };
+        self.target_warning = warning.map(|text| (workspace, text));
         let Some((_, expected)) = scope_row else {
             let text = format!(
                 "{} has no scope row, so its default target cannot be set",
@@ -2381,10 +2398,18 @@ impl Tab for WorkspacesTab {
             StoreReply::WorkspaceTargetSet { workspace, outcome } => match outcome {
                 // The overview's `default target` line follows.
                 TargetWrite::Applied => {
+                    if let Some((_, text)) =
+                        self.target_warning.take_if(|(asked, _)| asked == workspace)
+                    {
+                        self.tell(TARGET_TITLE, text);
+                    }
                     self.stale = true;
                     self.read_if_due(ctx);
                 }
-                TargetWrite::Stale => self.target_stale(*workspace, ctx),
+                TargetWrite::Stale => {
+                    self.target_warning = None;
+                    self.target_stale(*workspace, ctx);
+                }
             },
             StoreReply::SetupRefused { request, reason }
                 if workspace_setup::REQUEST_NAMES.contains(request) =>

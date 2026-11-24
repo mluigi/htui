@@ -17,7 +17,8 @@ use htui::ui::tabs::WorkspacesTab;
 use htui::ui::tabs::settings::{AgentsSection, HierarchySection, SettingsTab};
 use htui_core::fixtures::{demo_data, ids};
 use htui_core::model::{
-    NewTarget, NewWorkspace, TargetId, TargetKind, WorkspaceBoxPath, WorkspaceId, WorkspacePatch,
+    BoxId, NewChildBox, NewTarget, NewWorkspace, TargetId, TargetKind, WorkspaceBoxPath,
+    WorkspaceId, WorkspacePatch,
 };
 use htui_core::store::{CasOutcome, MemStore, ReadStore as _, WriteStore as _};
 use tempfile::TempDir;
@@ -656,6 +657,97 @@ async fn a_planned_target_cannot_be_chosen() {
     harness.key("esc");
     let frame = harness.render();
     assert!(frame.contains("Default target of Graphics"), "{frame}");
+}
+
+/// The words of the told box titled `title`, one space between each (its text wraps there).
+fn told_text(frame: &str, title: &str) -> String {
+    let lines: Vec<Vec<char>> = frame.lines().map(|line| line.chars().collect()).collect();
+    let top = lines
+        .iter()
+        .position(|line| line.iter().collect::<String>().contains(title))
+        .unwrap_or_else(|| panic!("no box titled `{title}`:\n{frame}"));
+    let left = lines[top]
+        .iter()
+        .position(|&c| c == '\u{256d}')
+        .expect("the box's top-left corner");
+    let right = lines[top]
+        .iter()
+        .rposition(|&c| c == '\u{256e}')
+        .expect("the box's top-right corner");
+    let words: Vec<String> = lines[top + 1..]
+        .iter()
+        .take_while(|line| line.get(left) != Some(&'\u{2570}'))
+        .flat_map(|line| {
+            line[left + 1..right]
+                .iter()
+                .collect::<String>()
+                .split_whitespace()
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    words.join(" ")
+}
+
+/// MOD-44 M3 P45: a docker target that is not ready yet is offered with its why as the row's
+/// note; choosing it saves, and the told box warns that runs there are refused until it is.
+/// `docker` runs on Linux only; off Linux it is planned, the case above.
+#[tokio::test]
+async fn an_unprepared_target_is_offered_with_its_why_and_warned_after_the_save() {
+    if !cfg!(target_os = "linux") {
+        return;
+    }
+    let (_dir, home) = temp_home();
+    let store = demo(&home).await;
+    let dev = store
+        .create_target(NewTarget {
+            id: TargetId::new(),
+            name: "dev".to_owned(),
+            kind: TargetKind::Docker,
+            locator: serde_json::json!({ "image": "img:1" }),
+        })
+        .await
+        .expect("a docker target");
+    store
+        .attach_child_box(NewChildBox {
+            id: BoxId::new(),
+            parent: ids::BOX,
+            hostname: "dev".to_owned(),
+            target: dev.id,
+        })
+        .await
+        .expect("bound to a container of this box");
+    let mut harness = open_over(store.clone(), &home).await;
+    harness.key("T");
+    harness.settle().await;
+    let frame = harness.render();
+    assert!(
+        row_with(&frame, "dev  docker").contains("never probed"),
+        "{frame}"
+    );
+    insta::assert_snapshot!("target_picker_unprepared_100", frame);
+
+    harness.key("j");
+    harness.key("enter");
+    harness.settle().await;
+    let frame = harness.render();
+    assert_eq!(
+        told_text(&frame, "Default target"),
+        "default target of Graphics is dev, which is unprepared: runs there are refused until \
+         it is ready (never probed)",
+        "{frame}"
+    );
+    assert_eq!(
+        scope_target(&store, ids::WORKSPACE_GRAPHICS).await.0,
+        Some(dev.id)
+    );
+    harness.key("esc");
+    let frame = harness.render();
+    assert!(!frame.contains("Default target"), "{frame}");
+    assert!(
+        row_with(&frame, "default target").contains("dev"),
+        "{frame}"
+    );
 }
 
 /// D9: the scope row changed while the picker was up: nothing is written, and it is said.

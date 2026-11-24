@@ -108,6 +108,16 @@ pub struct TargetChoice {
     pub why: Option<String>,
 }
 
+/// MOD-44 M3 P45: the warning told once `workspace`'s default target is saved as `name`, which is
+/// not ready: its `status` and why.
+#[must_use]
+pub fn target_not_ready(workspace: &str, name: &str, status: TargetStatus, why: &str) -> String {
+    format!(
+        "default target of {workspace} is {name}, which is {status}: runs there are refused \
+         until it is ready ({why})"
+    )
+}
+
 /// What the default-target picker offers (D9).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TargetChoices {
