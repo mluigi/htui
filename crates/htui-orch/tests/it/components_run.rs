@@ -19,20 +19,21 @@ use htui_core::model::{
     SnapshotCandidate, Split, StepGraphId, StepGraphPhase, StepRole, StepStatus, TargetKind,
     WorkspaceBoxPath,
 };
+use htui_core::secret::SecretError;
 use htui_core::secret::fake::{FakeSecretProvider, FakeSecretSource};
 use htui_core::secret::{INFISICAL, SecretScope};
 use htui_core::store::{
     ComponentKindStore as _, ComponentStore as _, ReadStore as _, WriteStore as _,
 };
-use htui_orch::command::{Command, CommandOutcome, EngineError, Rest};
+use htui_orch::command::{Command, CommandOutcome, EngineError, GateAnswer, Rest};
 use htui_orch::components::{
-    BringUp, ComponentOps, ComponentsUp, components_failed, components_not_on_target,
+    BringUp, BringUpError, ComponentOps, ComponentsUp, components_failed, components_not_on_target,
     no_component_ops,
 };
 use htui_orch::engine::{DeadWalks, Engine, EngineParts, FirstCandidate, Resume, SessionKey};
 use htui_orch::fake::{FakeComponentOps, FakeOrchestrator, FakeToolHost, HostCall, StepEnvSeen};
 use htui_orch::isolate::Clock as _;
-use htui_orch::secrets::RunSecrets;
+use htui_orch::secrets::{ComponentLayer, FOREIGN_PROJECT, RunSecrets};
 use htui_orch::target::ops::OpsFuture;
 
 /// An `Engine` over `$orch`'s parts with `$secrets` as its secrets and scrubber, `$components`
@@ -286,7 +287,10 @@ struct Logged {
 }
 
 impl ComponentOps for Logged {
-    fn bring_up<'a>(&'a self, req: &'a BringUp<'a>) -> OpsFuture<'a, Result<ComponentsUp, String>> {
+    fn bring_up<'a>(
+        &'a self,
+        req: &'a BringUp<'a>,
+    ) -> OpsFuture<'a, Result<ComponentsUp, BringUpError>> {
         self.log
             .lock()
             .expect("no panic holds the log")
@@ -521,9 +525,9 @@ async fn a_walk_top_failure_on_a_resumed_walk_cleans_up() {
     assert_eq!(rest.run, RunStatus::AwaitingApproval);
     unparked(&orch, run).await;
 
-    let refusing = Arc::new(FakeComponentOps::refusing(
-        "port 5432 of db is in use on this box",
-    ));
+    let refusing = Arc::new(FakeComponentOps::script(Err(BringUpError::Refused(
+        "port 5432 of db is in use on this box".to_owned(),
+    ))));
     let restarted = orch.restarted().with_component_ops(Arc::clone(&refusing));
     let resumed = restarted.resume(run).await.expect("the walk rests");
     let Resume::Walked(rest) = resumed else {
@@ -546,6 +550,109 @@ async fn a_walk_top_failure_on_a_resumed_walk_cleans_up() {
         steps.iter().all(|step| step.status != StepStatus::Running),
         "{steps:?}"
     );
+}
+
+/// The parked `FEAT-3` run's gate row, answered `Approved` on `orch`: the walk it continues
+/// starts at the walk's top, where the components come up.
+async fn approve_gate(orch: &FakeOrchestrator, run: RunId) -> Result<CommandOutcome, EngineError> {
+    let gate = orch
+        .steps(run)
+        .await
+        .into_iter()
+        .find(|step| step.role != StepRole::Stage)
+        .expect("the parked gate row")
+        .id;
+    orch.dispatch(Command::AnswerGate {
+        run,
+        step: gate,
+        answer: GateAnswer::Approved,
+    })
+    .await
+}
+
+/// R-D2: a bring-up that finds something out of reach (the docker daemon, the keyring) does not
+/// end the run: the walk answers `ComponentsUnavailable` (the runtime backs off and resumes it),
+/// the run stays `running`, no row is cancelled and nothing is cleaned up; the next walk brings
+/// the components up and walks on.
+#[tokio::test]
+async fn an_unavailable_bring_up_leaves_the_run_running() {
+    let orch = harness(answering()).await;
+    add_db(&orch).await;
+    let (run, rest) = started(&orch).await;
+    assert_eq!(rest.run, RunStatus::AwaitingApproval);
+
+    let unavailable = Arc::new(FakeComponentOps::unavailable(
+        "the docker daemon is not reachable",
+    ));
+    let restarted = orch
+        .restarted()
+        .with_component_ops(Arc::clone(&unavailable));
+    let answered = approve_gate(&restarted, run).await;
+    let Err(EngineError::ComponentsUnavailable {
+        run: refused_run,
+        reason,
+    }) = &answered
+    else {
+        panic!("`ComponentsUnavailable`, not {answered:?}");
+    };
+    assert_eq!(*refused_run, run);
+    assert_eq!(
+        reason,
+        &components_failed("the docker daemon is not reachable")
+    );
+    assert_eq!(unavailable.calls().len(), 1);
+    let row = restarted.run(run).await;
+    assert_eq!(row.status, RunStatus::Running, "{row:?}");
+    assert_eq!(row.failure, None);
+    let steps = restarted.steps(run).await;
+    assert!(
+        steps
+            .iter()
+            .all(|step| step.status != StepStatus::Cancelled),
+        "no row cancelled: {steps:?}"
+    );
+    assert_eq!(restarted.isolator.cleanups(), 0, "nothing cleaned up");
+
+    let ops = answering();
+    let again = orch.restarted().with_component_ops(Arc::clone(&ops));
+    let resumed = again.resume(run).await.expect("the run resumes");
+    let Resume::Walked(rest) = resumed else {
+        panic!("`Walked`, not {resumed:?}");
+    };
+    assert_ne!(rest.run, RunStatus::Failed, "{rest:?}");
+    assert_eq!(ops.calls().len(), 1, "the next walk brought them up");
+    assert!(
+        agent_steps(&again, run).await >= 2,
+        "the walk went on past the gate"
+    );
+}
+
+/// R-D2: a refused bring-up at the same place still fails the run and cleans it up.
+#[tokio::test]
+async fn a_refused_bring_up_still_fails_the_run() {
+    let orch = harness(answering()).await;
+    add_db(&orch).await;
+    let (run, _) = started(&orch).await;
+
+    let refusing = Arc::new(FakeComponentOps::script(Err(BringUpError::Refused(
+        "db did not come up: unhealthy".to_owned(),
+    ))));
+    let restarted = orch.restarted().with_component_ops(Arc::clone(&refusing));
+    approve_gate(&restarted, run)
+        .await
+        .expect("the refusal is the run's, not the answer's");
+    let row = restarted.run(run).await;
+    assert_eq!(row.status, RunStatus::Failed);
+    assert_eq!(
+        row.failure.as_deref(),
+        Some(components_failed("db did not come up: unhealthy").as_str())
+    );
+    assert_eq!(
+        restarted.isolator.cleanups(),
+        1,
+        "the failed run is cleaned up"
+    );
+    assert_eq!(refusing.calls().len(), 1);
 }
 
 /// D9 (5): a run with components on an engine without component operations (`--demo`) is
@@ -645,6 +752,58 @@ async fn a_driven_run_without_components_walks() {
     assert!(ops.calls().is_empty());
 }
 
+/// B-L1: a layer bound for another project refuses the walk, a driven run's too: a `RunSecrets`
+/// holds one project's layer, and a driven run's steps get the bound layer's env.
+#[tokio::test]
+async fn a_bound_layer_of_another_project_is_refused_even_for_a_driven_run() {
+    let ops = answering();
+    let orch = harness(Arc::clone(&ops)).await;
+    let (_, target) = orch.driven().await;
+    let row = orch
+        .store
+        .project(ids::PROJECT_HTUI)
+        .await
+        .expect("MemStore never fails a read")
+        .expect("htui is there");
+    orch.store
+        .set_project_target(ids::PROJECT_HTUI, row.updated_at, Some(target))
+        .await
+        .expect("the project's version is current");
+    let secrets = RunSecrets::none();
+    secrets
+        .bind_components(
+            ids::PROJECT_AGY,
+            ComponentLayer {
+                vars: BTreeMap::from([("DATABASE_URL".to_owned(), DATABASE_URL.to_owned())]),
+                secrets: htui_core::secret::ResolvedSecrets::new(BTreeMap::new()),
+            },
+        )
+        .expect("the first layer binds");
+    let driver = |_candidate: &SnapshotCandidate, key: &SessionKey<'_>| orch.driver_for_key(key);
+
+    let (run, claimed) = with_engine!(&orch, &secrets, orch.component_ops(), &driver, |engine| {
+        let engine = engine.with_runnable_kinds(TargetKind::ALL);
+        let run = Box::pin(engine.enqueue(
+            ids::HTUI_FEAT_3,
+            RunMode::Manual,
+            None,
+            Some(ids::WORKSPACE_PLATFORM),
+        ))
+        .await
+        .expect("the run is enqueued");
+        (run, Box::pin(engine.claim(run)).await)
+    });
+    assert!(
+        matches!(
+            &claimed,
+            Err(EngineError::Secrets(SecretError::Config(said))) if said == FOREIGN_PROJECT
+        ),
+        "{claimed:?}"
+    );
+    assert_eq!(agent_steps(&orch, run).await, 0, "no step got agy's layer");
+    assert!(ops.calls().is_empty());
+}
+
 /// D9 (6): a cancel asked for before the bring-up starts nothing.
 #[tokio::test]
 async fn a_cancel_before_bring_up_starts_nothing() {
@@ -661,10 +820,87 @@ async fn a_cancel_before_bring_up_starts_nothing() {
     assert!(ops.calls().is_empty(), "nothing was brought up");
 }
 
+/// A [`ComponentOps`] whose bring-up never answers: it says it was entered, then pends.
+#[derive(Debug)]
+struct Pends {
+    entered: Arc<tokio::sync::Notify>,
+}
+
+impl ComponentOps for Pends {
+    fn bring_up<'a>(
+        &'a self,
+        _req: &'a BringUp<'a>,
+    ) -> OpsFuture<'a, Result<ComponentsUp, BringUpError>> {
+        Box::pin(async move {
+            self.entered.notify_one();
+            std::future::pending().await
+        })
+    }
+}
+
+/// B-L2: a cancel that lands while the components come up stops the walk there: the bring-up
+/// is dropped, the walk answers `Cancelled`, and the run is not failed. Real time, no child.
+#[tokio::test]
+async fn a_cancel_during_bring_up_cancels_cleanly() {
+    let orch = harness(answering()).await;
+    add_db(&orch).await;
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let pends = Pends {
+        entered: Arc::clone(&entered),
+    };
+    let secrets = RunSecrets::none();
+    let driver = |_candidate: &SnapshotCandidate, key: &SessionKey<'_>| orch.driver_for_key(key);
+
+    let (run, claimed) = with_engine!(&orch, &secrets, Some(&pends), &driver, |engine| {
+        let run = Box::pin(engine.enqueue(
+            ids::HTUI_FEAT_3,
+            RunMode::Manual,
+            None,
+            Some(ids::WORKSPACE_PLATFORM),
+        ))
+        .await
+        .expect("the run is enqueued");
+        let start = Box::pin(engine.claim(run));
+        let cancel = async {
+            entered.notified().await;
+            orch.cancel_walks(std::time::Duration::ZERO);
+        };
+        let (claimed, ()) = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            tokio::join!(start, cancel)
+        })
+        .await
+        .expect("the cancel ends a bring-up that never answers");
+        (run, claimed)
+    });
+    assert!(
+        matches!(claimed, Err(EngineError::Cancelled { .. })),
+        "the walk stops at its cancel: {claimed:?}"
+    );
+    let row = orch.run(run).await;
+    assert_ne!(row.status, RunStatus::Failed, "{row:?}");
+    assert_eq!(row.failure, None);
+    assert_eq!(agent_steps(&orch, run).await, 0, "no session started");
+}
+
 /// D9 call site 3: an `AcceptArtifact` whose components cannot start is refused with
 /// `EngineError::Components` before its lease; no row moves and it can be tried again.
 #[tokio::test]
 async fn a_refused_accept_writes_nothing() {
+    accept_writes_nothing(FakeComponentOps::refusing("db did not come up: unhealthy")).await;
+}
+
+/// R-D2: on the accept path an unavailable bring-up is the same no-write refusal.
+#[tokio::test]
+async fn an_unavailable_accept_writes_nothing() {
+    accept_writes_nothing(FakeComponentOps::unavailable(
+        "db did not come up: unhealthy",
+    ))
+    .await;
+}
+
+/// An `AcceptArtifact` of the promoted `prd` step, with `refusing` lent after the promote, is
+/// refused with `EngineError::Components` and writes nothing.
+async fn accept_writes_nothing(refusing: FakeComponentOps) {
     let orch = harness(answering()).await;
     add_db(&orch).await;
     orch.store
@@ -694,7 +930,7 @@ async fn a_refused_accept_writes_nothing() {
     .await
     .expect("a parked step is promotable");
 
-    let refusing = Arc::new(FakeComponentOps::refusing("db did not come up: unhealthy"));
+    let refusing = Arc::new(refusing);
     let restarted = orch.restarted().with_component_ops(Arc::clone(&refusing));
     let steps = restarted.steps(run).await;
     let refused = restarted

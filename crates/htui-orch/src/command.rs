@@ -631,6 +631,16 @@ pub enum EngineError {
         /// The refusal's sentence, as the run's failure would read it.
         reason: String,
     },
+    /// MOD-117 M3 R-D2: the walk's top found something the run's components need out of reach
+    /// for now (the docker daemon, a docker or compose timeout, the keyring, Infisical). The run
+    /// stays `running`, nothing is cancelled or cleaned up, and the runtime's back-off resumes it.
+    #[error("{reason}")]
+    ComponentsUnavailable {
+        /// The run whose walk stopped.
+        run: RunId,
+        /// What is out of reach, as a sentence: `the run's components could not start: …`.
+        reason: String,
+    },
     /// The driver failed, or the session's stream closed before its `done`.
     #[error(transparent)]
     Driver(#[from] htui_agent::error::DriverError),

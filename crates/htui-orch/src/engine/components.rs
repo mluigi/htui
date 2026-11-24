@@ -6,13 +6,14 @@
 //! sites: the walk's top (`run_to_rest`), a driven run's prepare (which refuses a run with
 //! components: they start on this box only) and `AcceptArtifact` (before its lease).
 
+use futures::future::Either;
 use htui_core::instance::{Instance, project_instances, users};
 use htui_core::model::{Project, ProjectId, Run, RunStatus, WorkspaceBoxPath, WorkspaceComponents};
 use htui_core::store::{ComponentStore, StoreError, WorkerStore};
 
 use super::{AgentSelector, Engine, EngineError, GraphSource, Isolator, SessionSink, Verifier};
 use crate::command::Rest;
-use crate::components::{BringUp, components_failed, no_component_ops};
+use crate::components::{BringUp, BringUpError, components_failed, no_component_ops};
 use crate::isolate::Clock;
 use crate::secrets::ComponentLayer;
 
@@ -42,25 +43,29 @@ where
 {
     /// D9: `run`'s components up and their layer bound to this walk's secrets. `Ok(Ok)` = the
     /// layer bound, already bound for `run`'s project, nothing to start, or a driven run (its
-    /// prepare refuses one with components); `Ok(Err(sentence))` = the refusal the caller settles
-    /// its own way.
+    /// prepare refuses one with components); `Ok(Err(why))` = the caller's to settle its own way,
+    /// `why`'s sentence already the run's (`components_failed`, `no_component_ops`):
+    /// [`BringUpError::Refused`] or (R-D2) [`BringUpError::Unavailable`].
     ///
-    /// A run without instances binds nothing: one `RunSecrets` may walk several runs (a sweep),
-    /// and a bound empty layer would refuse the next run of another project.
+    /// A bound layer is checked first, a driven run's included: a `RunSecrets` holds one
+    /// project's layer per walk and every step's env carries it, so a walk of another project
+    /// is refused. A run without instances binds nothing, so a harness or a sweep may walk
+    /// several projects' runs over one `RunSecrets` until one of them binds a layer.
     ///
     /// # Errors
     /// The store's own; [`EngineError::Cancelled`] when the run's control asks it to stop before
-    /// the bring-up; [`EngineError::Secrets`] when the secrets are another project's.
+    /// or during the bring-up (B-L2: the bring-up is dropped); [`EngineError::Secrets`] when the
+    /// secrets are another project's.
     pub(super) async fn components_ready(
         &self,
         row: &Run,
-    ) -> Result<Result<(), String>, EngineError> {
-        if row.is_driven() {
-            return Ok(Ok(()));
-        }
+    ) -> Result<Result<(), BringUpError>, EngineError> {
         if self.parts.secrets.components_bound() {
             // Bound already: a bind for the same project is ignored, another project's refused.
             return self.bind_layer(row.project_id, empty_layer()).map(Ok);
+        }
+        if row.is_driven() {
+            return Ok(Ok(()));
         }
         let Some(read) = self.run_instances(row).await? else {
             return Ok(Ok(()));
@@ -69,9 +74,10 @@ where
             return Ok(Ok(()));
         }
         let Some(ops) = self.parts.components else {
-            return Ok(Err(no_component_ops()));
+            return Ok(Err(BringUpError::Refused(no_component_ops())));
         };
-        if (self.parts.control)(row.id).signal().is_cancel() {
+        let mut control = (self.parts.control)(row.id);
+        if control.signal().is_cancel() {
             return Err(EngineError::Cancelled { run: row.id });
         }
         let project = self.project(row.project_id).await?;
@@ -83,13 +89,37 @@ where
             members: &read.members,
             folder_row: read.folder_row.as_ref(),
         };
-        // Boxed: the walk's debug-stack headroom (blueprint H-1).
-        match Box::pin(ops.bring_up(&request)).await {
+        // B-L2: raced against the run's cancel, which drops the bring-up where it stands. Boxed:
+        // `select` needs `Unpin`, and the walk's debug-stack headroom (blueprint H-1).
+        let cancelled = async move {
+            // R-8: `changed()` is edge-triggered, so the current signal is read before each wait.
+            while !control.signal().is_cancel() {
+                control.changed().await;
+            }
+        };
+        let up =
+            match futures::future::select(Box::pin(ops.bring_up(&request)), Box::pin(cancelled))
+                .await
+            {
+                Either::Left((up, _)) => up,
+                Either::Right(((), _)) => return Err(EngineError::Cancelled { run: row.id }),
+            };
+        match up {
             Ok(up) => {
                 tracing::info!(run = %row.id, started = ?up.started, "the run's components are up");
                 self.bind_layer(row.project_id, up.layer).map(Ok)
             }
-            Err(reason) => Ok(Err(components_failed(&reason))),
+            Err(BringUpError::Refused(reason)) => {
+                Ok(Err(BringUpError::Refused(components_failed(&reason))))
+            }
+            Err(BringUpError::Unavailable(reason)) => {
+                tracing::warn!(
+                    run = %row.id,
+                    %reason,
+                    "the run's components are out of reach; the walk is tried again later"
+                );
+                Ok(Err(BringUpError::Unavailable(components_failed(&reason))))
+            }
         }
     }
 
@@ -97,12 +127,11 @@ where
     /// components then); instances added since are warned once per walk, by name. Best-effort:
     /// a read that fails is warned too.
     pub(super) async fn warn_driven_components(&self, row: &Run) {
-        match self.run_instances(row).await {
-            Ok(Some(read)) if !read.instances.is_empty() => {
-                let names: Vec<String> = read
-                    .instances
+        match self.instance_set(row).await {
+            Ok(Some((set, instances))) if !instances.is_empty() => {
+                let names: Vec<String> = instances
                     .iter()
-                    .map(|instance| instance.label(&read.set))
+                    .map(|instance| instance.label(&set))
                     .collect();
                 tracing::warn!(
                     run = %row.id,
@@ -126,9 +155,42 @@ where
             .map_err(EngineError::Secrets)
     }
 
-    /// `row`'s components: `None` for a run without a workspace or whose workspace is gone. The
-    /// members and this box's folder row (`parts.box_id`, never the run's target box) are read
-    /// only when the project has an instance.
+    /// B-L4: whether `row`'s project uses any component, by the cheap read alone (the set and
+    /// its instances, never the members or the folder row): a driven run's prepare refusal.
+    ///
+    /// # Errors
+    /// The store's own.
+    pub(super) async fn has_instances(&self, row: &Run) -> Result<bool, EngineError> {
+        Ok(self
+            .instance_set(row)
+            .await?
+            .is_some_and(|(_, instances)| !instances.is_empty()))
+    }
+
+    /// `row`'s workspace's components and its project's instances: `None` for a run without a
+    /// workspace or whose workspace is gone.
+    ///
+    /// # Errors
+    /// The store's own.
+    async fn instance_set(
+        &self,
+        row: &Run,
+    ) -> Result<Option<(WorkspaceComponents, Vec<Instance>)>, EngineError> {
+        let Some(workspace) = row.workspace_id else {
+            return Ok(None);
+        };
+        let set = match ComponentStore::workspace_components(self.parts.store, workspace).await {
+            Ok(set) => set,
+            Err(StoreError::NotFound { .. }) => return Ok(None),
+            Err(err) => return Err(err.into()),
+        };
+        let instances = project_instances(&set, row.project_id);
+        Ok(Some((set, instances)))
+    }
+
+    /// `row`'s components ([`Self::instance_set`]): `None` for a run without a workspace or whose
+    /// workspace is gone. The members and this box's folder row (`parts.box_id`, never the run's
+    /// target box) are read only when the project has an instance.
     ///
     /// # Errors
     /// The store's own.
@@ -139,12 +201,9 @@ where
         let Some(workspace) = row.workspace_id else {
             return Ok(None);
         };
-        let set = match ComponentStore::workspace_components(self.parts.store, workspace).await {
-            Ok(set) => set,
-            Err(StoreError::NotFound { .. }) => return Ok(None),
-            Err(err) => return Err(err.into()),
+        let Some((set, instances)) = self.instance_set(row).await? else {
+            return Ok(None);
         };
-        let instances = project_instances(&set, row.project_id);
         if instances.is_empty() {
             return Ok(Some(RunComponents {
                 set,

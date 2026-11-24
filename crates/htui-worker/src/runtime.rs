@@ -164,9 +164,15 @@ struct Backoff {
 
 /// OQ-6: a resume that failed to resolve the live graph for a reason other than the store
 /// (`NoGraph`, `NoTemplate`, `NoAgentRow`, `EmptyScopeWithPrimary`, …; the refusals the resume
-/// handles itself are `resume_window`'s) is retried later, not at every poll.
+/// handles itself are `resume_window`'s) is retried later, not at every poll. So is one whose
+/// components were out of reach (MOD-117 M3 R-D2: the docker daemon, the keyring, Infisical):
+/// the run stays `running` and the back-off tries again.
 fn backs_off(err: &EngineError) -> bool {
-    matches!(err, EngineError::Resolve(resolve) if !matches!(resolve, ResolveError::Store(_)))
+    match err {
+        EngineError::Resolve(resolve) => !matches!(resolve, ResolveError::Store(_)),
+        EngineError::ComponentsUnavailable { .. } => true,
+        _ => false,
+    }
 }
 
 /// The `copy_max_total_bytes` a box with no `app_setting` for it copies up to: 20 GiB.
@@ -6660,6 +6666,63 @@ mod role_gate {
             .map(Duration::as_secs)
             .collect();
         assert_eq!(at, [0, 5, 15, 35], "4 resumes, not 60");
+    }
+
+    /// MOD-117 M3 R-D2: a stranded run whose components are out of reach (the docker daemon, the
+    /// keyring) fails its resume at every adoption without ending: the worker resumes it on the
+    /// back-off's 0, 5, 15 and 35 s, never at every poll, and the run stays `running`.
+    #[tokio::test(start_paused = true)]
+    async fn a_run_whose_components_are_unavailable_backs_off_and_stays_running() {
+        let clock = Arc::new(TokioClock::new());
+        let store = seeded(MemStore::demo().with_clock(Arc::clone(&clock) as Arc<dyn Clock>)).await;
+        set_executor(&store, Executor::Worker).await;
+        add_db(&store).await;
+        let past = clock.now() - TimeDelta::hours(1);
+        let run = queued_with(
+            &store,
+            ids::HTUI_ANA_2,
+            past,
+            None,
+            Some(ids::WORKSPACE_PLATFORM),
+        )
+        .await;
+        let claim = store
+            .claim_run(run, ids::BOX, Uuid::now_v7(), past, TimeDelta::zero())
+            .await
+            .expect("the claim answers");
+        assert!(claim.is_admitted(), "{claim}");
+        let fake = Arc::new(htui_orch::fake::FakeComponentOps::unavailable(
+            "the docker daemon is not reachable",
+        ));
+        let mut runtime = worker_runtime()
+            .with_clock(clock)
+            .with_components(Arc::clone(&fake) as Arc<dyn htui_orch::components::ComponentOps>);
+        let backend = Backend::memory(store.clone());
+        let sink = Timed::new();
+        runtime
+            .serve_request(
+                &backend,
+                &sink,
+                1,
+                RunRequest::Stream {
+                    item: ids::HTUI_ANA_2,
+                },
+                &LiveChats::default(),
+            )
+            .await;
+
+        for _ in 0..60 {
+            runtime.sweep_with(&backend, &sink);
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        let at: Vec<u64> = sink
+            .errors_of(ids::HTUI_ANA_2)
+            .iter()
+            .map(Duration::as_secs)
+            .collect();
+        assert_eq!(at, [0, 5, 15, 35], "4 resumes, not 60");
+        assert_eq!(fake.calls().len(), 4, "one bring-up per resume");
+        assert_eq!(status_of(&store, run).await, RunStatus::Running);
     }
 
     /// A transport whose every session panics as it is built: the walk task dies (D158).

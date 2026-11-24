@@ -67,7 +67,7 @@ pub async fn state_in(store: &MemStore, id: ItemId) -> ItemState {
 
 use crate::command::{Command, CommandOutcome, EngineError};
 use crate::components::{
-    BringUp, ComponentOps, ComponentsUp, ComposeCall, ComposeCli, ComposeError,
+    BringUp, BringUpError, ComponentOps, ComponentsUp, ComposeCall, ComposeCli, ComposeError,
 };
 use crate::engine::{ControlFor, DeadWalks, PolicyFor, SessionKey, Tails};
 use crate::graph::GraphSource;
@@ -2895,9 +2895,10 @@ impl ComposeCli for FakeCompose {
     }
 }
 
-/// What a [`FakeComponentOps`] answers: the layer's vars and passwords, or the refusal.
+/// What a [`FakeComponentOps`] answers: the layer's vars and passwords, or the refusal
+/// ([`BringUpError::Refused`]) or the passing failure ([`BringUpError::Unavailable`]).
 pub type ScriptedComponents =
-    std::result::Result<(BTreeMap<String, String>, BTreeMap<String, String>), String>;
+    std::result::Result<(BTreeMap<String, String>, BTreeMap<String, String>), BringUpError>;
 
 /// A [`ComponentOps`] that starts nothing (MOD-117 M3): every call answers its one scripted
 /// answer, a fresh [`ComponentsUp`] each time (`ResolvedSecrets` is not `Clone`) whose `started`
@@ -2940,10 +2941,17 @@ impl FakeComponentOps {
         Self::script(Ok((vars, secrets)))
     }
 
-    /// A fake that refuses every bring-up with `reason`.
+    /// A fake that refuses every bring-up with `reason` ([`BringUpError::Refused`]).
     #[must_use]
     pub fn refusing(reason: &str) -> Self {
-        Self::script(Err(reason.to_owned()))
+        Self::script(Err(BringUpError::Refused(reason.to_owned())))
+    }
+
+    /// A fake whose every bring-up finds something out of reach, `reason`
+    /// ([`BringUpError::Unavailable`]): the walk is retried later (MOD-117 M3 R-D2).
+    #[must_use]
+    pub fn unavailable(reason: &str) -> Self {
+        Self::script(Err(BringUpError::Unavailable(reason.to_owned())))
     }
 
     /// Every call's `(run, project, services)`, in order.
@@ -2970,7 +2978,7 @@ impl ComponentOps for FakeComponentOps {
     fn bring_up<'a>(
         &'a self,
         req: &'a BringUp<'a>,
-    ) -> OpsFuture<'a, std::result::Result<ComponentsUp, String>> {
+    ) -> OpsFuture<'a, std::result::Result<ComponentsUp, BringUpError>> {
         Box::pin(async move {
             let services = req
                 .instances

@@ -142,16 +142,18 @@ pub trait ComposeCli: Send + Sync + fmt::Debug {
     fn run<'a>(&'a self, call: &'a ComposeCall) -> OpsFuture<'a, Result<ExecOutput, ComposeError>>;
 }
 
-/// The docker CLI on this box (plan D3), located once, lazily, with [`DockerCli::locate`]: a
-/// podman `docker` shim is used as docker, podman alone is not.
+/// The docker CLI on this box (plan D3), located lazily with [`DockerCli::locate`] and kept once
+/// found: a podman `docker` shim is used as docker, podman alone is not.
 #[derive(Debug)]
 pub struct SystemCompose {
-    /// The located CLI, or why there is none ([`no_docker_cli`](htui_agent::docker::no_docker_cli)'s sentence).
-    cli: tokio::sync::OnceCell<Result<DockerCli, String>>,
+    /// The located CLI. A failed locate is not kept (B-L3): docker installed after the first
+    /// call is found by the next.
+    cli: tokio::sync::OnceCell<DockerCli>,
 }
 
 impl SystemCompose {
-    /// `docker` on this process's `PATH`, looked for at the first call.
+    /// `docker` on this process's `PATH`, looked for at the first call and again at each call
+    /// until it is found.
     #[must_use]
     pub fn detect() -> Self {
         Self {
@@ -163,22 +165,32 @@ impl SystemCompose {
     #[must_use]
     pub fn at(cli: DockerCli) -> Self {
         Self {
-            cli: tokio::sync::OnceCell::new_with(Some(Ok(cli))),
+            cli: tokio::sync::OnceCell::new_with(Some(cli)),
         }
     }
 
-    /// The CLI, located on the first call.
+    /// The CLI, located on `PATH` by the first call that finds it.
     async fn cli(&self) -> Result<&DockerCli, ComposeError> {
+        self.cli_by(|| async {
+            let cwd = std::env::current_dir().unwrap_or_else(|_| std::env::temp_dir());
+            DockerCli::locate(&ProbeEnv::host(cwd).without_versions())
+                .await
+                .map_err(|err| err.to_string())
+        })
+        .await
+    }
+
+    /// The kept CLI, else `locate`'s: kept when found, an `Err` ([`ComposeError::NoDocker`] with
+    /// its sentence) located again by the next call.
+    async fn cli_by<F, Fut>(&self, locate: F) -> Result<&DockerCli, ComposeError>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Result<DockerCli, String>>,
+    {
         self.cli
-            .get_or_init(|| async {
-                let cwd = std::env::current_dir().unwrap_or_else(|_| std::env::temp_dir());
-                DockerCli::locate(&ProbeEnv::host(cwd).without_versions())
-                    .await
-                    .map_err(|err| err.to_string())
-            })
+            .get_or_try_init(locate)
             .await
-            .as_ref()
-            .map_err(|why| ComposeError::NoDocker(why.clone()))
+            .map_err(ComposeError::NoDocker)
     }
 }
 
@@ -238,25 +250,42 @@ pub struct ComposeTarget {
     /// `-f`: `<folder>/.htui/docker-compose.yml`; `None` when the workspace has no folder here.
     /// `up` and `stop` need it; `ps` passes it only when the file exists.
     pub file: Option<PathBuf>,
-    /// The working directory: the `.htui` folder when it exists, else the system temp dir.
+    /// The working directory: a call runs in it when it is a directory at the call, else in the
+    /// system temp dir ([`ComposeTarget::of`]: the `.htui` folder).
     pub dir: PathBuf,
 }
 
 impl ComposeTarget {
-    /// Workspace `workspace`'s target with its folder at `folder` (plan D3).
+    /// Workspace `workspace`'s target with its folder at `folder` (plan D3). Reads nothing: the
+    /// folder and the file are looked at by each call (B-L5), off the runtime's threads.
     #[must_use]
     pub fn of(workspace: WorkspaceId, folder: &Path) -> Self {
-        let file = folder.join(COMPOSE_FILE);
-        let htui = folder.join(".htui");
         Self {
             project: compose_project(workspace),
-            file: Some(file),
-            dir: if htui.is_dir() {
-                htui
-            } else {
-                std::env::temp_dir()
-            },
+            file: Some(folder.join(COMPOSE_FILE)),
+            dir: folder.join(".htui"),
         }
+    }
+
+    /// Where a call runs now: `dir` when it is a directory, else the system temp dir.
+    async fn cwd(&self) -> PathBuf {
+        if tokio::fs::metadata(&self.dir)
+            .await
+            .is_ok_and(|meta| meta.is_dir())
+        {
+            self.dir.clone()
+        } else {
+            std::env::temp_dir()
+        }
+    }
+
+    /// `file` when it is a file now.
+    async fn existing_file(&self) -> Option<&Path> {
+        let file = self.file.as_deref()?;
+        tokio::fs::metadata(file)
+            .await
+            .is_ok_and(|meta| meta.is_file())
+            .then_some(file)
     }
 
     /// `compose -p <project>`, then `-f <file>` when `with_file`.
@@ -280,7 +309,7 @@ impl ComposeTarget {
 }
 
 /// `up -d --wait --wait-timeout 120 <services…>` with `env` added.
-fn up_call(
+async fn up_call(
     target: &ComposeTarget,
     services: &[String],
     env: &[(String, Zeroizing<String>)],
@@ -296,30 +325,32 @@ fn up_call(
     Ok(ComposeCall {
         verb: "up",
         args,
-        cwd: target.dir.clone(),
+        cwd: target.cwd().await,
         env: env.to_vec(),
         timeout: UP_TIMEOUT,
     })
 }
 
 /// `stop <services…>`.
-fn stop_call(target: &ComposeTarget, services: &[String]) -> Result<ComposeCall, ComposeError> {
+async fn stop_call(
+    target: &ComposeTarget,
+    services: &[String],
+) -> Result<ComposeCall, ComposeError> {
     let mut args = target.compose_args(Some(target.needed_file("stop")?));
     args.push("stop".to_owned());
     args.extend(services.iter().cloned());
     Ok(ComposeCall {
         verb: "stop",
         args,
-        cwd: target.dir.clone(),
+        cwd: target.cwd().await,
         env: Vec::new(),
         timeout: STOP_TIMEOUT,
     })
 }
 
 /// `ps --all --format json`, with `-f` only when the file exists.
-fn ps_call(target: &ComposeTarget) -> ComposeCall {
-    let file = target.file.as_deref().filter(|file| file.is_file());
-    let mut args = target.compose_args(file);
+async fn ps_call(target: &ComposeTarget) -> ComposeCall {
+    let mut args = target.compose_args(target.existing_file().await);
     args.extend(
         ["ps", "--all", "--format", "json"]
             .into_iter()
@@ -328,7 +359,7 @@ fn ps_call(target: &ComposeTarget) -> ComposeCall {
     ComposeCall {
         verb: "ps",
         args,
-        cwd: target.dir.clone(),
+        cwd: target.cwd().await,
         env: Vec::new(),
         timeout: PS_TIMEOUT,
     }
@@ -414,7 +445,7 @@ pub async fn compose_up(
     services: &[String],
     env: &[(String, Zeroizing<String>)],
 ) -> Result<(), ComposeError> {
-    let call = up_call(target, services, env)?;
+    let call = up_call(target, services, env).await?;
     checked(call.verb, cli.run(&call).await?).map(drop)
 }
 
@@ -427,7 +458,7 @@ pub async fn compose_stop(
     target: &ComposeTarget,
     services: &[String],
 ) -> Result<(), ComposeError> {
-    let call = stop_call(target, services)?;
+    let call = stop_call(target, services).await?;
     checked(call.verb, cli.run(&call).await?).map(drop)
 }
 
@@ -439,7 +470,7 @@ pub async fn compose_ps(
     cli: &dyn ComposeCli,
     target: &ComposeTarget,
 ) -> Result<Vec<PsRow>, ComposeError> {
-    let call = ps_call(target);
+    let call = ps_call(target).await;
     let out = checked(call.verb, cli.run(&call).await?)?;
     parse_ps(&out.stdout).map_err(|detail| ComposeError::Failed {
         verb: call.verb,
@@ -540,12 +571,43 @@ pub struct BringUp<'a> {
     pub folder_row: Option<&'a WorkspaceBoxPath>,
 }
 
+/// Why [`ComponentOps::bring_up`] started nothing (MOD-117 M3 R-D2). Its `Display` is the
+/// sentence alone, never a value.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum BringUpError {
+    /// The components cannot start as they are (a port in use, an instance that did not come up,
+    /// no docker or no compose installed, a write refused, no folder): the run fails with it.
+    #[error("{0}")]
+    Refused(String),
+    /// Something the bring-up needs is out of reach for now (the docker daemon, a docker or
+    /// compose timeout, the keyring, Infisical): the run stays `running` and a later resume
+    /// tries again.
+    #[error("{0}")]
+    Unavailable(String),
+}
+
+impl BringUpError {
+    /// The sentence, whichever the kind.
+    #[must_use]
+    pub fn reason(&self) -> &str {
+        match self {
+            Self::Refused(reason) | Self::Unavailable(reason) => reason,
+        }
+    }
+}
+
 /// How a run's components come up on this box (plan D9): `htui`'s `LocalComponents` over the
 /// keyring and Infisical, the fake in tests.
 pub trait ComponentOps: Send + Sync + fmt::Debug {
-    /// Starts every instance of `req` that is not up, in one `up`, and answers the run's layer;
-    /// `Err` is the sentence the run is refused with.
-    fn bring_up<'a>(&'a self, req: &'a BringUp<'a>) -> OpsFuture<'a, Result<ComponentsUp, String>>;
+    /// Starts every instance of `req` that is not up, in one `up`, and answers the run's layer.
+    ///
+    /// # Errors
+    /// [`BringUpError::Refused`]: the sentence the run is refused with;
+    /// [`BringUpError::Unavailable`]: the sentence a later walk tries again past.
+    fn bring_up<'a>(
+        &'a self,
+        req: &'a BringUp<'a>,
+    ) -> OpsFuture<'a, Result<ComponentsUp, BringUpError>>;
 }
 
 /// A run refused because its components could not start.
@@ -600,16 +662,18 @@ pub fn not_used_by(project: &str, component: &str) -> String {
 #[cfg(test)]
 mod tests {
     use std::ffi::OsString;
-    use std::path::{Path, PathBuf};
+    use std::path::PathBuf;
 
     use htui_agent::target_channel::ExecOutput;
     use htui_core::instance::InstanceState;
     use zeroize::Zeroizing;
 
+    use htui_agent::docker::cli::DockerCli;
+
     use super::{
-        ComposeCall, ComposeError, ComposeTarget, WAIT_TIMEOUT_SECS, compose_prefixed,
-        compose_strip, did_not_come_up, exit_error, labels_call, ps_call, rm_call, stop_call,
-        up_call,
+        ComposeCall, ComposeError, ComposeTarget, SystemCompose, WAIT_TIMEOUT_SECS,
+        compose_prefixed, compose_strip, did_not_come_up, exit_error, labels_call, ps_call,
+        rm_call, stop_call, up_call,
     };
 
     fn target(file: Option<&str>) -> ComposeTarget {
@@ -635,14 +699,15 @@ mod tests {
         )]
     }
 
-    #[test]
-    fn up_args_name_project_file_wait_and_services() {
+    #[tokio::test]
+    async fn up_args_name_project_file_wait_and_services() {
         let services = ["db".to_owned(), "db-agy".to_owned()];
         let call = up_call(
             &target(Some("/srv/ws/.htui/docker-compose.yml")),
             &services,
             &password(),
         )
+        .await
         .expect("a file");
         assert_eq!(call.verb, "up");
         let wait = WAIT_TIMEOUT_SECS.to_string();
@@ -663,12 +728,15 @@ mod tests {
                 "db-agy",
             ]
         );
-        assert_eq!(call.cwd, Path::new("/srv/ws/.htui"));
+        // `/srv/ws/.htui` is not there: the call runs in the temp dir.
+        assert_eq!(call.cwd, std::env::temp_dir());
         assert_eq!(call.timeout, super::UP_TIMEOUT);
         assert_eq!(call.env.len(), 1);
         assert!(!call.args.iter().any(|arg| arg.contains("f00dfeed")));
 
-        let stop = stop_call(&target(Some("/x.yml")), &services).expect("a file");
+        let stop = stop_call(&target(Some("/x.yml")), &services)
+            .await
+            .expect("a file");
         assert_eq!(
             stop.args,
             [
@@ -687,17 +755,17 @@ mod tests {
 
         // Without a compose file, `up` and `stop` refuse before any call.
         assert!(matches!(
-            up_call(&target(None), &services, &[]),
+            up_call(&target(None), &services, &[]).await,
             Err(ComposeError::Failed { verb: "up", .. })
         ));
         assert!(matches!(
-            stop_call(&target(None), &services),
+            stop_call(&target(None), &services).await,
             Err(ComposeError::Failed { verb: "stop", .. })
         ));
     }
 
-    #[test]
-    fn ps_without_a_file_omits_f() {
+    #[tokio::test]
+    async fn ps_without_a_file_omits_f() {
         let expected = [
             "compose",
             "-p",
@@ -707,23 +775,74 @@ mod tests {
             "--format",
             "json",
         ];
-        assert_eq!(ps_call(&target(None)).args, expected);
+        assert_eq!(ps_call(&target(None)).await.args, expected);
         // A file that is not there yet is not passed either.
         assert_eq!(
-            ps_call(&target(Some("/no/such/.htui/docker-compose.yml"))).args,
+            ps_call(&target(Some("/no/such/.htui/docker-compose.yml")))
+                .await
+                .args,
             expected
         );
+    }
 
+    /// B-L5: `of` reads nothing; the folder and the file are looked at by each call, so a
+    /// target made before `.htui` was written runs there once it is.
+    #[tokio::test]
+    async fn the_folder_and_the_file_are_read_at_the_call() {
         let dir = tempfile::tempdir().expect("a temp dir");
         let ws = ComposeTarget::of(htui_core::model::WorkspaceId::new(), dir.path());
-        assert_eq!(ws.dir, std::env::temp_dir(), "no .htui: the temp dir");
+        assert_eq!(ws.dir, dir.path().join(".htui"));
+        let call = ps_call(&ws).await;
+        assert_eq!(call.cwd, std::env::temp_dir(), "no .htui: the temp dir");
+        assert!(!call.args.contains(&"-f".to_owned()), "{:?}", call.args);
+
         std::fs::create_dir(dir.path().join(".htui")).expect("make .htui");
         let file = dir.path().join(".htui/docker-compose.yml");
         std::fs::write(&file, "services: {}\n").expect("write the compose file");
-        let ws = ComposeTarget::of(htui_core::model::WorkspaceId::new(), dir.path());
-        assert_eq!(ws.dir, dir.path().join(".htui"));
-        let args = ps_call(&ws).args;
-        assert_eq!(args[3..5], ["-f".to_owned(), file.display().to_string()]);
+        let call = ps_call(&ws).await;
+        assert_eq!(call.cwd, dir.path().join(".htui"));
+        assert_eq!(
+            call.args[3..5],
+            ["-f".to_owned(), file.display().to_string()]
+        );
+        let up = up_call(&ws, &["db".to_owned()], &[]).await.expect("a file");
+        assert_eq!(up.cwd, dir.path().join(".htui"));
+    }
+
+    /// B-L3: a locate that fails is not kept: the next call locates again, and the CLI it
+    /// finds is kept, so no later call locates.
+    #[tokio::test]
+    async fn a_failed_docker_locate_is_located_again() {
+        let compose = SystemCompose::detect();
+        let locates = std::sync::atomic::AtomicU32::new(0);
+        let locate = |found: bool| {
+            locates.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            async move {
+                if found {
+                    Ok(DockerCli::at("/opt/docker/bin/docker"))
+                } else {
+                    Err("no docker on this box".to_owned())
+                }
+            }
+        };
+
+        assert!(matches!(
+            compose.cli_by(|| locate(false)).await,
+            Err(ComposeError::NoDocker(said)) if said == "no docker on this box"
+        ));
+        compose
+            .cli_by(|| locate(true))
+            .await
+            .expect("docker installed since is found");
+        compose
+            .cli_by(|| locate(false))
+            .await
+            .expect("the found CLI is kept");
+        assert_eq!(
+            locates.load(std::sync::atomic::Ordering::Relaxed),
+            2,
+            "a failed locate is tried again, a found one never"
+        );
     }
 
     #[test]
@@ -885,7 +1004,8 @@ mod fake_tests {
     use zeroize::Zeroizing;
 
     use super::{
-        BringUp, ComponentOps, ComposeError, ComposeTarget, compose_ps, compose_up, remove_labelled,
+        BringUp, BringUpError, ComponentOps, ComposeError, ComposeTarget, compose_ps, compose_up,
+        remove_labelled,
     };
     use crate::fake::{FakeComponentOps, FakeCompose};
 
@@ -1038,8 +1158,19 @@ mod fake_tests {
         for _ in 0..2 {
             assert_eq!(
                 refusing.bring_up(&req).await.expect_err("scripted refusal"),
-                "db did not come up: unhealthy"
+                BringUpError::Refused("db did not come up: unhealthy".to_owned())
             );
         }
+        let unavailable = FakeComponentOps::unavailable("the docker daemon is not running");
+        let err = unavailable
+            .bring_up(&req)
+            .await
+            .expect_err("scripted unavailable");
+        assert_eq!(
+            err,
+            BringUpError::Unavailable("the docker daemon is not running".to_owned())
+        );
+        assert_eq!(err.to_string(), "the docker daemon is not running");
+        assert_eq!(err.reason(), "the docker daemon is not running");
     }
 }

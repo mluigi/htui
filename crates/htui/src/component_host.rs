@@ -38,8 +38,8 @@ use htui_core::secret::{
 };
 use htui_core::store::{ComponentStore as _, ReadStore as _, StoreError};
 use htui_orch::components::{
-    BringUp, ComponentOps, ComponentsUp, ComposeCli, ComposeError, ComposeTarget, SystemCompose,
-    compose_ps, compose_stop, compose_up, did_not_come_up, not_used_by, port_in_use,
+    BringUp, BringUpError, ComponentOps, ComponentsUp, ComposeCli, ComposeError, ComposeTarget,
+    SystemCompose, compose_ps, compose_stop, compose_up, did_not_come_up, not_used_by, port_in_use,
     remove_labelled,
 };
 use htui_orch::secrets::ComponentLayer;
@@ -1064,8 +1064,12 @@ impl LocalComponents {
 }
 
 impl ComponentOps for LocalComponents {
-    fn bring_up<'a>(&'a self, req: &'a BringUp<'a>) -> OpsFuture<'a, Result<ComponentsUp, String>> {
-        Box::pin(self.0.bring_up(req))
+    fn bring_up<'a>(
+        &'a self,
+        req: &'a BringUp<'a>,
+    ) -> OpsFuture<'a, Result<ComponentsUp, BringUpError>> {
+        // MOD-117 M3 R-D2: every failure refuses until the host tells the passing ones apart.
+        Box::pin(async move { self.0.bring_up(req).await.map_err(BringUpError::Refused) })
     }
 }
 
@@ -2122,7 +2126,10 @@ mod tests {
             .await
             .expect_err("refused");
 
-        assert_eq!(refused, did_not_come_up("db", InstanceState::Unhealthy));
+        assert_eq!(
+            refused,
+            super::BringUpError::Refused(did_not_come_up("db", InstanceState::Unhealthy))
+        );
     }
 
     /// D10: two starts on one workspace never run compose verbs side by side.

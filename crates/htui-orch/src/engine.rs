@@ -2983,10 +2983,11 @@ where
             .map_err(EngineError::Secrets)?;
         // MOD-117 M3 D9: the walk the accept continues needs the run's components; a refusal
         // here writes nothing, so the accept can be tried again.
-        if let Err(reason) = Box::pin(self.components_ready(&run)).await? {
+        // R-D2: a passing failure (`Unavailable`) is this same refusal: retryable by design.
+        if let Err(why) = Box::pin(self.components_ready(&run)).await? {
             return Err(EngineError::Components {
                 run: run.id,
-                reason,
+                reason: why.reason().to_owned(),
             });
         }
 
@@ -5322,15 +5323,25 @@ where
             return Ok(rest);
         }
         // MOD-117 M3 D9: a running local run's components up before its first step, once per
-        // walk's secrets; a refusal ends the run and settles what a resumed walk left. Scoped,
-        // so the row is not held across the walk below.
+        // walk's secrets; a refusal ends the run and settles what a resumed walk left. R-D2: a
+        // passing failure ends the walk, not the run: `ComponentsUnavailable`, which the
+        // runtime's back-off resumes, with nothing cancelled or cleaned up. A driven run starts
+        // none here, and its walk is still refused over another project's bound layer (B-L1).
+        // Scoped, so the row is not held across the walk below.
         {
             let row = self.run(run).await?;
             if row.status == RunStatus::Running {
                 if row.is_driven() {
                     Box::pin(self.warn_driven_components(&row)).await;
-                } else if let Err(sentence) = Box::pin(self.components_ready(&row)).await? {
-                    return Box::pin(self.components_refusal(&row, &sentence)).await;
+                }
+                match Box::pin(self.components_ready(&row)).await? {
+                    Ok(()) => {}
+                    Err(crate::components::BringUpError::Refused(sentence)) => {
+                        return Box::pin(self.components_refusal(&row, &sentence)).await;
+                    }
+                    Err(crate::components::BringUpError::Unavailable(reason)) => {
+                        return Err(EngineError::ComponentsUnavailable { run, reason });
+                    }
                 }
             }
         }

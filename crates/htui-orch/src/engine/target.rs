@@ -296,10 +296,7 @@ where
         };
         // MOD-117 M3 D9: components start on this box only, so a driven run with some is
         // refused before its target opens or anything is seeded.
-        if Box::pin(self.run_instances(&row))
-            .await?
-            .is_some_and(|read| !read.instances.is_empty())
-        {
+        if Box::pin(self.has_instances(&row)).await? {
             let failure = components_not_on_target(binding.target.kind);
             return self.prepare_refusal(&row, stage, &failure).await.map(Some);
         }
