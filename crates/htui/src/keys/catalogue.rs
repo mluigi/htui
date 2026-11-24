@@ -1023,6 +1023,9 @@ pub enum Act {
     /// `requirements.open`: go to what the selected tree row names (MOD-118 M1 D9): a covering
     /// item, the other side of a split, or the parent a requirement comes from.
     RequirementsOpen,
+    /// `requirements.toggle_view`: the requirements sub-tab between its tree and its graph
+    /// (MOD-118 M2 D8).
+    RequirementsToggleView,
 }
 
 impl Act {
@@ -2160,6 +2163,15 @@ pub static CATALOGUE: &[ActionSpec] = &[
         "open",
         &["enter"],
         "go to",
+    ),
+    // MOD-118 M2 D8: workspaces/requirements/mod.rs, `v` turns the sub-tab between its tree and
+    // its graph, with either pane focused.
+    row(
+        Act::RequirementsToggleView,
+        Requirements,
+        "toggle_view",
+        &["v"],
+        "tree / graph",
     ),
     // MOD-115 M2 D7: requirements/forms.rs:325-333, the priority's `m`/`l` (once `FIXED`).
     row(
@@ -3345,6 +3357,7 @@ mod tests {
         Act::WorkspacesUse,
         Act::WorkspacesUpdateCatalogue,
         Act::RequirementsOpen,
+        Act::RequirementsToggleView,
     ];
 
     /// `act`'s index in [`ALL`]. No wildcard arm: a new variant fails to compile here until it is
@@ -3624,6 +3637,7 @@ mod tests {
             Act::WorkspacesUse => 270,
             Act::WorkspacesUpdateCatalogue => 271,
             Act::RequirementsOpen => 272,
+            Act::RequirementsToggleView => 273,
         }
     }
 
@@ -3722,7 +3736,8 @@ mod tests {
         // MOD-117 M2 D15: `workspaces.next_component`, `prev_component` and `use`, 271.
         // MOD-117 M2 D15 (T6): `workspaces.update_catalogue`, 272.
         // MOD-118 M1 D9: `requirements.open`, 273.
-        assert_eq!(CATALOGUE.len(), 273);
+        // MOD-118 M2 D8: `requirements.toggle_view`, 274.
+        assert_eq!(CATALOGUE.len(), 274);
         let acts: HashSet<Act> = CATALOGUE.iter().map(|row| row.act).collect();
         assert_eq!(acts.len(), CATALOGUE.len(), "an act has two rows");
         for row in CATALOGUE {

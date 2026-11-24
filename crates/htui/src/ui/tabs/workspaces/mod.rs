@@ -2615,7 +2615,8 @@ impl Tab for WorkspacesTab {
 
     /// The sub-tab (MOD-118 M1 D6: its id, which is also the back chip's title) and the selected
     /// row: `workspace:<id>`, `overview:<id>` or `project:<ws>:<id>`; on the requirements sub-tab
-    /// with a tree row selected, `<entry>|<row>` (D10).
+    /// with a tree row selected, `<entry>|<row>` (D10), and in its graph `<entry>|graph|<row>`, or
+    /// `<entry>|graph` with no row (MOD-118 M2 D9).
     fn location(&self) -> TabLoc {
         let subtab = self.subtab.id();
         let mut cursor = self.cursor.map(Entry::cursor);
@@ -2635,7 +2636,8 @@ impl Tab for WorkspacesTab {
     /// Back to a [`location`](Tab::location)'s sub-tab and row: its group unfolds when the row
     /// is a child, and its overview is read when it is not held. Before the list has landed the
     /// row is kept for it; after, a row the list no longer holds is refused, as is a sub-tab id
-    /// this tab does not have. A place naming no sub-tab keeps the one shown.
+    /// this tab does not have. A place naming no sub-tab keeps the one shown. Everything after the
+    /// first `|` is the requirements sub-tab's: its view and row (MOD-118 M2 D9).
     fn restore(&mut self, loc: &TabLoc, ctx: &mut Ctx<'_>) -> bool {
         let Some(cursor) = loc.cursor.as_deref() else {
             return false;
@@ -2950,6 +2952,15 @@ mod tests {
         };
         assert!(!fresh.restore(&unknown, &mut bench.ctx()));
         assert_eq!(fresh.location(), here, "a refused place moves nothing");
+
+        // MOD-118 M2 D9: the requirements graph is part of the place, `<entry>|graph`.
+        let graph = TabLoc {
+            cursor: Some(format!("{}{ROW_SEPARATOR}graph", entry.cursor())),
+            ..here.clone()
+        };
+        let mut drawn = WorkspacesTab::new();
+        assert!(drawn.restore(&graph, &mut bench.ctx()));
+        assert_eq!(drawn.location(), graph);
     }
 
     #[test]

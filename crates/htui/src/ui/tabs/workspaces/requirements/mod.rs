@@ -20,16 +20,22 @@
 //! history place; an `↑` parent of another workspace is landed on in that workspace's entry, the
 //! list's cursor moved there and nothing opened (R1 F6). On an area or a requirement with children
 //! it folds; elsewhere it declines and the stack's fold follows.
+//!
+//! `v` ([`Act::RequirementsToggleView`], MOD-118 M2) draws the same entry as a graph instead
+//! ([`graph`], [`canvas`]): its requirements, the other owner's requirement a `↑` or `⇢` row names,
+//! and every covering item once, refines edges solid and covered-by edges dotted. The cursor is
+//! the tree's row in both views (D5), so `v` `v` lands back on the row it left; in the graph
+//! `j`/`k`/`g`/`G` walk the nodes in the tree's order and `Enter` does what the node's row does in
+//! the tree, but never folds (D7). The view is part of the place (`graph|<row>`, D9), so a jump
+//! from the graph comes back to it.
 
-#[cfg_attr(not(test), expect(dead_code, reason = "MOD-118 M2 T3 wires the graph"))]
 mod canvas;
 pub(crate) mod detail;
 pub(crate) mod forms;
-#[cfg_attr(not(test), expect(dead_code, reason = "MOD-118 M2 T3 wires the graph"))]
 mod graph;
 mod tree;
 
-use core::cell::Cell;
+use core::cell::{Cell, RefCell};
 
 use crossterm::event::KeyEvent;
 use htui_core::model::{
@@ -61,7 +67,9 @@ use crate::ui::shell::PaneId;
 use crate::ui::tabs::registry::CLOSE_THE_FIELD_FIRST;
 use crate::ui::{FieldOutcome, TextField, Theme};
 
+use canvas::GraphCanvas;
 use forms::{AreaForm, FormFocus, FormOutcome, FormTarget, RequirementForm, WithdrawForm};
+use graph::{GraphNode, Projection};
 pub(crate) use tree::Owner;
 use tree::{Fold, Look, Row};
 
@@ -98,6 +106,18 @@ const NOTHING_MATCHES: &str = "nothing matches the filter";
 /// [`NOTHING_MATCHES`]'s next step with no key bound to clear the filter.
 const CLEAR_THE_FILTER: &str = "clear the filter to see every row";
 
+/// MOD-118 M2 D10: an owner with areas but no requirement or item to draw.
+const NOTHING_TO_DRAW: &str = "No requirements to draw yet.";
+
+/// [`NOTHING_TO_DRAW`]'s next step with no key bound to turn back to the tree.
+const NOTHING_TO_DRAW_UNBOUND: &str = "the tree view shows its areas";
+
+/// MOD-118 M2 D9: the row part's prefix in the graph (`graph|<row>`, or `graph` with no row).
+const GRAPH: &str = "graph";
+
+/// Between [`GRAPH`] and the row (the tab's own separator before the row part).
+const VIEW_SEPARATOR: char = '|';
+
 /// A write went out.
 const SAVING: &str = "saving\u{2026}";
 
@@ -118,6 +138,13 @@ const HINT_WRITES: HintSpec = &[
     Hint::One(Act::RequirementsAmend, "amend"),
     Hint::One(Act::RequirementsWithdraw, "withdraw"),
 ];
+
+/// MOD-118 M2 D8: first on the tree's hint row, before the writes (every frame cuts the row at or
+/// before `go to`).
+const HINT_TO_GRAPH: HintSpec = &[Hint::One(Act::RequirementsToggleView, "graph")];
+
+/// MOD-118 M2 D8: first on the graph's hint row.
+const HINT_TO_TREE: HintSpec = &[Hint::One(Act::RequirementsToggleView, "tree")];
 
 /// The hint row's words after the write keys; R1 F12: the sub-tab cycle last, as the overview's.
 const HINT_MOVE: HintSpec = &[
@@ -228,6 +255,16 @@ enum Notice {
     Error(String),
 }
 
+/// MOD-118 M2 D9: what the sub-tab draws; kept across entries and workspaces.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum View {
+    /// The tree (M1).
+    #[default]
+    Tree,
+    /// The graph of the same rows.
+    Graph,
+}
+
 /// What a reveal did (D13).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Revealed {
@@ -278,6 +315,10 @@ pub(crate) struct RequirementsView {
     pending_row: Option<(Row, String)>,
     /// The owner a reveal decided on a read landed in, for the tab to select its entry.
     landed: Option<Owner>,
+    /// MOD-118 M2 D9: the tree or the graph.
+    view: View,
+    /// MOD-118 M2 D4: the graph's canvas; borrowed mutably only by the render, which syncs it.
+    graph: RefCell<GraphCanvas>,
 }
 
 impl RequirementsView {
@@ -289,21 +330,40 @@ impl RequirementsView {
         self.labels = Some((summary.slug.clone(), summary.projects.clone()));
         if self.scope.as_ref() != Some(&scope) {
             let pending = (self.pending_reveal.take(), self.pending_row.take());
+            // MOD-118 M2 D9: the view is the sub-tab's, kept as the labels are.
             *self = Self {
                 labels: self.labels.take(),
+                view: self.view,
+                graph: core::mem::take(&mut self.graph),
                 ..Self::default()
             };
             (self.pending_reveal, self.pending_row) = pending;
             self.scope = Some(scope);
-            self.owner = Some(owner);
+            self.set_owner(owner);
+            self.reset_graph();
             self.read(ctx);
             return true;
         }
         if self.owner != Some(owner) {
-            self.owner = Some(owner);
+            self.set_owner(owner);
             self.reselect(ctx);
         }
         false
+    }
+
+    /// Shows `owner`'s entry; in the graph another owner opens centred (D4).
+    fn set_owner(&mut self, owner: Owner) {
+        if self.owner != Some(owner) {
+            self.owner = Some(owner);
+            self.reset_graph();
+        }
+    }
+
+    /// D4: in the graph, the next draw re-centres on the cursor.
+    fn reset_graph(&mut self) {
+        if self.view == View::Graph {
+            self.graph.get_mut().reset();
+        }
     }
 
     /// The workspace shown, once one is.
@@ -413,8 +473,29 @@ impl RequirementsView {
         self.go(rows.get(next).copied(), ctx);
     }
 
-    /// Keeps the cursor on a visible row, else puts it on the first requirement (or row).
+    /// Keeps the cursor on a visible row, else puts it on the first requirement (or row). In the
+    /// graph (D5) a row of the unfolded tree whose node is drawn is kept; any other moves onto
+    /// its node's first row, an area onto its first requirement's, else the first node's.
     fn reselect(&mut self, ctx: &Ctx<'_>) {
+        if self.view == View::Graph
+            && let (Some(snapshot), Some(owner)) = (&self.snapshot, self.owner)
+        {
+            let projection = self.projection();
+            if let Some(row) = self.selected
+                && GraphNode::of(row).is_some_and(|node| projection.place(node).is_some())
+                && tree::rows(snapshot, owner, &Fold::default(), &self.filter).contains(&row)
+            {
+                return;
+            }
+            let next = projection
+                .node_for(self.selected, snapshot)
+                .and_then(|node| projection.place(node))
+                .map(|placed| placed.row);
+            if next.is_some() {
+                self.go(next, ctx);
+                return;
+            }
+        }
         let rows = self.rows();
         if rows.iter().any(|row| Some(*row) == self.selected) {
             return;
@@ -424,6 +505,48 @@ impl RequirementsView {
             .find(|row| matches!(row, Row::Requirement(_)))
             .or_else(|| rows.first());
         self.go(first.copied(), ctx);
+    }
+
+    /// D1: the shown entry's graph under the filter; empty before a read.
+    fn projection(&self) -> Projection {
+        match (&self.snapshot, self.owner) {
+            (Some(snapshot), Some(owner)) => graph::project(snapshot, owner, &self.filter),
+            _ => Projection::default(),
+        }
+    }
+
+    /// D5: `v`. Into the graph an area cursor (or none) lands on its first requirement's node
+    /// and the canvas opens centred; out of it the cursor's row is made visible in the tree.
+    fn toggle_view(&mut self, ctx: &Ctx<'_>) {
+        match self.view {
+            View::Tree => {
+                self.view = View::Graph;
+                self.graph.get_mut().reset();
+                self.reselect(ctx);
+            }
+            View::Graph => {
+                self.view = View::Tree;
+                if let Some(row) = self.selected {
+                    self.put_cursor(row);
+                }
+            }
+        }
+    }
+
+    /// D6: one walk step over the graph's nodes in the tree's order, onto the node's first row;
+    /// a step that stays on the cursor's node keeps its row.
+    fn step_node(&mut self, step: Step, ctx: &Ctx<'_>) {
+        let Some(snapshot) = &self.snapshot else {
+            return;
+        };
+        let projection = self.projection();
+        let from = projection.node_for(self.selected, snapshot);
+        let Some(placed) = projection.step(from, step) else {
+            return;
+        };
+        if self.selected.and_then(GraphNode::of) != Some(placed.node) {
+            self.go(Some(placed.row), ctx);
+        }
     }
 
     /// Folds or unfolds the selected area or requirement with children; `Pass` on anything else.
@@ -601,31 +724,52 @@ impl RequirementsView {
 
     /// Browse: the first act of [`views::WORKSPACES_REQUIREMENTS`] this view takes. The tree's
     /// motion, `Enter` and fold are the tree's while the detail pane is focused (D11: with the
-    /// list focused they are the list's); the detail's scroll, the filter, `Esc` over a filter and
-    /// the writes act whatever pane is focused. Everything else is the tab's.
+    /// list focused they are the list's); the detail's scroll, the filter, `Esc` over a filter,
+    /// `v` and the writes act whatever pane is focused. Everything else is the tab's. In the
+    /// graph the motion walks the nodes (M2 D6), and `Enter` goes where a link node's row goes and
+    /// is taken with nothing done on the owner's own requirement, as the fold is (D7).
     fn on_browse_key(&mut self, key: KeyEvent, ctx: &Ctx<'_>) -> Handled {
         let chord = ctx.pressed(&key);
         let focus = ctx.focus();
+        let graph = self.view == View::Graph;
         for act in ctx.keys().actions(views::WORKSPACES_REQUIREMENTS, chord) {
             if focus == PaneId::Detail
                 && let Some(step) = Step::of(act)
             {
-                self.step(step.delta(), ctx);
+                if graph {
+                    self.step_node(step, ctx);
+                } else {
+                    self.step(step.delta(), ctx);
+                }
                 return Handled::Consumed;
             }
             match act {
+                Act::RequirementsToggleView => self.toggle_view(ctx),
+                Act::RequirementsOpen if graph => {
+                    if focus != PaneId::Detail {
+                        continue;
+                    }
+                    if matches!(
+                        self.selected,
+                        Some(Row::From { .. } | Row::Split { .. } | Row::Covering { .. })
+                    ) {
+                        let _ = self.open(ctx);
+                    }
+                }
                 Act::RequirementsOpen => {
                     if focus != PaneId::Detail || self.open(ctx) == Handled::Pass {
                         continue;
                     }
                 }
                 // The tree's fold: on a row with nothing to fold it is taken all the same, so
-                // the workspace group does not fold from the tree.
+                // the workspace group does not fold from the tree. The graph folds nothing.
                 Act::ListFold => {
                     if focus != PaneId::Detail {
                         continue;
                     }
-                    let _ = self.fold();
+                    if !graph {
+                        let _ = self.fold();
+                    }
                 }
                 Act::PaneScrollDown | Act::PaneScrollUp | Act::PanePageDown | Act::PanePageUp => {
                     return self.scroll.apply(act, self.pane_rows.get());
@@ -924,7 +1068,7 @@ impl RequirementsView {
                 .and_then(|snapshot| tree::owner_of(snapshot, id));
             match owner {
                 Some(owner) => {
-                    self.owner = Some(owner);
+                    self.set_owner(owner);
                     self.landed = Some(owner);
                     self.select_row(Row::Requirement(id), ctx);
                 }
@@ -1177,19 +1321,46 @@ impl RequirementsView {
         Handled::Consumed
     }
 
-    /// D10: the cursor's row part, `None` with no row selected.
+    /// D10: the cursor's row part, `None` with no row selected; MOD-118 M2 D9: in the graph
+    /// `graph|<row>`, or `graph` alone with no row.
     pub(crate) fn row_cursor(&self) -> Option<String> {
-        self.selected.map(|row| row.cursor(self.snapshot.as_ref()))
+        let row = self.selected.map(|row| row.cursor(self.snapshot.as_ref()));
+        match (self.view, row) {
+            (View::Tree, row) => row,
+            (View::Graph, Some(row)) => Some(format!("{GRAPH}{VIEW_SEPARATOR}{row}")),
+            (View::Graph, None) => Some(GRAPH.to_owned()),
+        }
     }
 
-    /// D10: back to a [`row_cursor`](Self::row_cursor)'s row. An open form keeps its text, so
-    /// nothing moves under it (`false`); before the read lands the row waits for it.
+    /// D10: back to a [`row_cursor`](Self::row_cursor)'s view and row. An open form keeps its
+    /// text, so nothing moves under it (`false`); before the read lands the row waits for it, the
+    /// view already set. A bare `graph` turns to the graph and keeps the cursor.
     pub(crate) fn restore_row(&mut self, cursor: &str, ctx: &Ctx<'_>) -> bool {
         if self.form_open() {
             return false;
         }
-        let Some((row, key)) = Row::parse(cursor) else {
-            return false;
+        let (view, cursor) = match cursor.strip_prefix(GRAPH) {
+            Some("") => (View::Graph, None),
+            Some(rest) => match rest.strip_prefix(VIEW_SEPARATOR) {
+                Some(row) => (View::Graph, Some(row)),
+                None => return false,
+            },
+            None => (View::Tree, Some(cursor)),
+        };
+        let parsed = match cursor {
+            Some(cursor) => match Row::parse(cursor) {
+                Some(parsed) => Some(parsed),
+                None => return false,
+            },
+            None => None,
+        };
+        self.view = view;
+        self.reset_graph();
+        let Some((row, key)) = parsed else {
+            if self.snapshot.is_some() {
+                self.reselect(ctx);
+            }
+            return true;
         };
         if self.snapshot.is_none() {
             self.pending_row = Some((row, key));
@@ -1240,7 +1411,7 @@ impl RequirementsView {
             .and_then(|snapshot| tree::owner_of(snapshot, id));
         if let Some(owner) = owner {
             self.pending_reveal = None;
-            self.owner = Some(owner);
+            self.set_owner(owner);
             self.select_row(Row::Requirement(id), ctx);
             return Revealed::Landed(owner);
         }
@@ -1279,8 +1450,9 @@ impl RequirementsView {
 
     // --- render ------------------------------------------------------------------------------
 
-    /// The keys of the current mode through its stack: Browse's writes first, dimmed where a
-    /// write would be refused, then `go to`, `filter` and the motion; a form's or the filter's
+    /// The keys of the current mode through its stack: Browse's other view first (MOD-118 M2 D8),
+    /// then the writes, dimmed where a write would be refused, then `go to`, `filter` and the
+    /// motion; a form's or the filter's
     /// own. `None` when no key of it is bound.
     pub(crate) fn keys_line(&self, keys: &Keys, theme: &Theme) -> Option<Line<'static>> {
         let stack = self.key_stack();
@@ -1291,8 +1463,16 @@ impl RequirementsView {
                 } else {
                     theme.dim
                 };
+                let toggle = match self.view {
+                    View::Tree => HINT_TO_GRAPH,
+                    View::Graph => HINT_TO_TREE,
+                };
                 let mut spans = Vec::new();
-                for (spec, style) in [(HINT_WRITES, writes), (HINT_MOVE, theme.base)] {
+                for (spec, style) in [
+                    (toggle, theme.base),
+                    (HINT_WRITES, writes),
+                    (HINT_MOVE, theme.base),
+                ] {
                     let text = keys.hint(stack, spec);
                     if text.is_empty() {
                         continue;
@@ -1331,8 +1511,8 @@ impl RequirementsView {
     }
 
     /// The pane's content in `area` (the pane's inner rect; the tab draws the pane): the legend,
-    /// the tree, and under it the selected requirement's detail or the open form (D7); the
-    /// notice at the foot.
+    /// the tree (or MOD-118 M2's graph, D10), and under it the selected requirement's detail or
+    /// the open form (D7); the notice at the foot.
     pub(crate) fn render(&self, frame: &mut Frame<'_>, area: Rect, ctx: &Ctx<'_>) {
         let theme = ctx.theme;
         let width = usize::from(area.width).max(1);
@@ -1393,7 +1573,10 @@ impl RequirementsView {
                 Layout::vertical([Constraint::Fill(3), Constraint::Fill(2)]).areas(body);
             (top, bottom)
         };
-        self.render_tree(frame, tree_area, snapshot, owner, ctx);
+        match self.view {
+            View::Tree => self.render_tree(frame, tree_area, snapshot, owner, ctx),
+            View::Graph => self.render_graph(frame, tree_area, area, snapshot, owner, ctx),
+        }
         if !lower.is_empty() {
             self.render_lower(frame, lower, ctx);
         } else {
@@ -1401,15 +1584,16 @@ impl RequirementsView {
         }
     }
 
-    /// The tree in `area`: the filter band first while one is typed or applied, then the rows.
-    fn render_tree(
+    /// The filter band at the top of `area` while one is typed or applied; the rest of `area`.
+    /// `None` (with the empty state drawn) when the owner has no entry.
+    fn render_band(
         &self,
         frame: &mut Frame<'_>,
         area: Rect,
         snapshot: &RequirementsSnapshot,
         owner: Owner,
         ctx: &Ctx<'_>,
-    ) {
+    ) -> Option<Rect> {
         let theme = ctx.theme;
         if tree::entry(snapshot, owner).is_none() {
             empty::render(
@@ -1419,7 +1603,7 @@ impl RequirementsView {
                 NextStep(NO_SCOPE_ROW_NEXT),
                 theme,
             );
-            return;
+            return None;
         }
         let shown = tree::count(snapshot, owner, &self.filter);
         let total = tree::count(snapshot, owner, "");
@@ -1440,10 +1624,51 @@ impl RequirementsView {
         if let Some(band) = &band {
             filter::render(frame, area, band, ctx.accent(), theme);
         }
-        let body = Rect {
+        Some(Rect {
             y: area.y + band_rows,
             height: area.height - band_rows,
             ..area
+        })
+    }
+
+    /// No row at all: no area (the key that adds one), or none under the filter (its clearing
+    /// key).
+    fn render_no_rows(&self, frame: &mut Frame<'_>, body: Rect, ctx: &Ctx<'_>) {
+        let theme = ctx.theme;
+        if self.filter.is_empty() {
+            let next = ctx
+                .keys()
+                .label(views::WORKSPACES_REQUIREMENTS, Act::RequirementsNewArea)
+                .map_or_else(
+                    || NO_AREAS_UNBOUND.to_owned(),
+                    |key| format!("`{key}` adds one"),
+                );
+            empty::render(frame, body, NO_AREAS, NextStep(&next), theme);
+        } else {
+            let key = match self.mode {
+                Mode::Filter { .. } => ctx.keys().label(views::CAPTURE, Act::FieldCancel),
+                _ => ctx.keys().label(views::WORKSPACES_REQUIREMENTS, Act::Back),
+            };
+            let next = key.map_or_else(
+                || CLEAR_THE_FILTER.to_owned(),
+                |key| format!("{key} clears the filter"),
+            );
+            empty::render(frame, body, NOTHING_MATCHES, NextStep(&next), theme);
+        }
+    }
+
+    /// The tree in `area`: the filter band first while one is typed or applied, then the rows.
+    fn render_tree(
+        &self,
+        frame: &mut Frame<'_>,
+        area: Rect,
+        snapshot: &RequirementsSnapshot,
+        owner: Owner,
+        ctx: &Ctx<'_>,
+    ) {
+        let theme = ctx.theme;
+        let Some(body) = self.render_band(frame, area, snapshot, owner, ctx) else {
+            return;
         };
         let slugs = |project: ProjectId| self.slug_of(project);
         let look = Look {
@@ -1456,30 +1681,50 @@ impl RequirementsView {
         };
         let (rows, cursor) = tree::lines(snapshot, &look, theme);
         if rows.is_empty() {
-            if self.filter.is_empty() {
-                let next = ctx
-                    .keys()
-                    .label(views::WORKSPACES_REQUIREMENTS, Act::RequirementsNewArea)
-                    .map_or_else(
-                        || NO_AREAS_UNBOUND.to_owned(),
-                        |key| format!("`{key}` adds one"),
-                    );
-                empty::render(frame, body, NO_AREAS, NextStep(&next), theme);
-            } else {
-                let key = match self.mode {
-                    Mode::Filter { .. } => ctx.keys().label(views::CAPTURE, Act::FieldCancel),
-                    _ => ctx.keys().label(views::WORKSPACES_REQUIREMENTS, Act::Back),
-                };
-                let next = key.map_or_else(
-                    || CLEAR_THE_FILTER.to_owned(),
-                    |key| format!("{key} clears the filter"),
-                );
-                empty::render(frame, body, NOTHING_MATCHES, NextStep(&next), theme);
-            }
+            self.render_no_rows(frame, body, ctx);
             return;
         }
         let offset = window(cursor.unwrap_or(0), rows.len(), usize::from(body.height));
         list::render(frame, body, &rows, cursor, offset, ctx.accent(), theme);
+    }
+
+    /// MOD-118 M2 D10: the graph in `area`, under the filter band as the tree is; `pane` is the
+    /// pane's inner rect, whose new size keeps the cursor's card on screen (D4). An entry with
+    /// rows but no node says the tree shows them.
+    fn render_graph(
+        &self,
+        frame: &mut Frame<'_>,
+        area: Rect,
+        pane: Rect,
+        snapshot: &RequirementsSnapshot,
+        owner: Owner,
+        ctx: &Ctx<'_>,
+    ) {
+        let theme = ctx.theme;
+        let Some(body) = self.render_band(frame, area, snapshot, owner, ctx) else {
+            return;
+        };
+        let projection = self.projection();
+        let label = |project: ProjectId| self.label(project);
+        let cursor = projection.node_for(self.selected, snapshot);
+        let mut canvas = self.graph.borrow_mut();
+        canvas.sync(&projection, cursor, snapshot, &label, theme);
+        if projection.nodes.is_empty() {
+            if tree::rows(snapshot, owner, &Fold::default(), &self.filter).is_empty() {
+                self.render_no_rows(frame, body, ctx);
+            } else {
+                let next = ctx
+                    .keys()
+                    .label(views::WORKSPACES_REQUIREMENTS, Act::RequirementsToggleView)
+                    .map_or_else(
+                        || NOTHING_TO_DRAW_UNBOUND.to_owned(),
+                        |key| format!("`{key}` shows the tree"),
+                    );
+                empty::render(frame, body, NOTHING_TO_DRAW, NextStep(&next), theme);
+            }
+            return;
+        }
+        canvas.render(frame, body, pane);
     }
 
     /// The lower part: a title rule, then the open form or the selected row's detail.
@@ -1581,7 +1826,7 @@ impl RequirementsView {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use super::{HINT_WRITES, Mode, Notice, Owner, RequirementsView, Revealed, Row, SAVING};
+    use super::{HINT_WRITES, Mode, Notice, Owner, RequirementsView, Revealed, Row, SAVING, View};
     use crate::app::{Action, Ctx, Emit, Handled, RevealTarget, TopBarState};
     use crate::keys::{Keys, views};
     use crate::requirements::{
@@ -3006,9 +3251,10 @@ pub(crate) mod tests {
         assert_eq!(text(&keys), "Ctrl+t apply \u{b7} Esc clear");
     }
 
-    /// The Browse hint leads with the writes, then `go to`, `filter` and the motion.
+    /// The Browse hint leads with the other view (MOD-118 M2 D8), then the writes, then `go to`,
+    /// `filter` and the motion.
     #[tokio::test]
-    async fn the_browse_hint_leads_with_the_writes() {
+    async fn the_browse_hint_leads_with_the_view_then_the_writes() {
         let (snapshot, bench) = bench().await;
         let view = bench.view(snapshot);
         let line = view
@@ -3017,7 +3263,7 @@ pub(crate) mod tests {
             .to_string();
         assert_eq!(
             line,
-            "a area \u{b7} n new \u{b7} e amend \u{b7} W withdraw \u{b7} Enter go to \u{b7} / filter \u{b7} j/k move \u{b7} h/l sub-tab"
+            "v graph \u{b7} a area \u{b7} n new \u{b7} e amend \u{b7} W withdraw \u{b7} Enter go to \u{b7} / filter \u{b7} j/k move \u{b7} h/l sub-tab"
         );
     }
 
@@ -3033,5 +3279,318 @@ pub(crate) mod tests {
             compiled.hint(views::REQUIREMENTS_WITHDRAW, super::WITHDRAW_HINT),
             "Enter next \u{b7} Esc cancel"
         );
+    }
+
+    // ---- MOD-118 M2: the graph view ----------------------------------------------------------
+
+    /// `agy`'s `↳ FIX-1` row under `R-DRV-1.1`.
+    const FIX_1_ROW: Row = Row::Covering {
+        requirement: ids::REQ_DRV_1_1,
+        item: ids::AGY_FIX_1,
+        kind: htui_core::model::CitationKind::Addresses,
+    };
+
+    /// A view on `agy`'s entry with `row` selected.
+    fn agy_view(bench: &Bench, snapshot: RequirementsSnapshot, row: Row) -> RequirementsView {
+        let mut view = bench.view(snapshot);
+        view.owner = Some(Owner::Project(ids::PROJECT_AGY));
+        view.selected = Some(row);
+        view
+    }
+
+    /// The requirements whose detail `actions` asked for.
+    fn details(actions: &[Action]) -> Vec<RequirementId> {
+        requests(actions)
+            .into_iter()
+            .filter_map(|request| match request {
+                StoreRequest::RequirementDetail(id) => Some(*id),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// D5: `v` turns to the graph and back without moving the cursor, a `↳` row included (not
+    /// moved onto its item's first citation), with either pane focused.
+    #[tokio::test]
+    async fn v_toggles_and_keeps_the_cursor_both_ways() {
+        let (snapshot, bench) = bench().await;
+        let mut view = agy_view(&bench, snapshot, FIX_1_ROW);
+        assert_eq!(bench.key(&mut view, KeyCode::Char('v')), Handled::Consumed);
+        assert_eq!(view.view, View::Graph);
+        assert_eq!(view.selected, Some(FIX_1_ROW));
+        assert_eq!(
+            bench.key_at(&mut view, PaneId::List, KeyCode::Char('v')),
+            Handled::Consumed,
+            "taken with the list focused too"
+        );
+        assert_eq!(view.view, View::Tree);
+        assert_eq!(view.selected, Some(FIX_1_ROW));
+        assert!(bench.emit.take().is_empty(), "the same anchor: nothing read");
+    }
+
+    /// D5: an area cursor is put on its first requirement's node on the way into the graph, so
+    /// the write keys act on what is highlighted; its detail is read.
+    #[tokio::test]
+    async fn an_area_cursor_lands_on_its_first_requirement_in_the_graph() {
+        let (snapshot, bench) = bench().await;
+        let mut view = bench.view(snapshot.clone());
+        view.selected = Some(Row::Area(ids::AREA_STO));
+        bench.key(&mut view, KeyCode::Char('v'));
+        assert_eq!(view.selected, Some(Row::Requirement(ids::REQ_STO_1)));
+        assert_eq!(details(&bench.emit.take()), [ids::REQ_STO_1]);
+
+        let mut view = agy_view(&bench, snapshot, Row::Area(ids::AREA_DRV));
+        bench.key(&mut view, KeyCode::Char('v'));
+        assert_eq!(view.selected, Some(Row::Requirement(ids::REQ_DRV_1)));
+    }
+
+    /// D6: `j`/`k`/`g`/`G` walk the nodes in the tree's order, clamped; each lands on the node's
+    /// first row, and only a new anchor asks for its detail. With the list focused they pass.
+    #[tokio::test]
+    async fn j_and_k_walk_the_nodes_in_tree_order() {
+        use super::graph::GraphNode;
+        let (snapshot, bench) = bench().await;
+        let mut view = agy_view(&bench, snapshot, Row::Requirement(ids::REQ_DRV_1));
+        bench.key(&mut view, KeyCode::Char('v'));
+        let _ = bench.emit.take();
+        let node = |view: &RequirementsView| view.selected.and_then(GraphNode::of);
+        let walk = [
+            (GraphNode::Requirement(ids::REQ_PLT_1), None),
+            (
+                GraphNode::Requirement(ids::REQ_DRV_1_1),
+                Some(ids::REQ_DRV_1_1),
+            ),
+            (GraphNode::Item(ids::AGY_FIX_1), None),
+            (
+                GraphNode::Requirement(ids::REQ_DRV_1_2),
+                Some(ids::REQ_DRV_1_2),
+            ),
+            (GraphNode::Requirement(ids::REQ_DRV_1_2), None),
+        ];
+        for (expected, read) in walk {
+            assert_eq!(bench.key(&mut view, KeyCode::Char('j')), Handled::Consumed);
+            assert_eq!(node(&view), Some(expected));
+            assert_eq!(details(&bench.emit.take()), read.into_iter().collect::<Vec<_>>());
+        }
+        assert_eq!(
+            view.selected,
+            Some(Row::Requirement(ids::REQ_DRV_1_2)),
+            "the node's first row"
+        );
+        bench.key(&mut view, KeyCode::Char('k'));
+        assert_eq!(node(&view), Some(GraphNode::Item(ids::AGY_FIX_1)));
+        assert_eq!(view.selected, Some(FIX_1_ROW));
+        bench.key(&mut view, KeyCode::Char('g'));
+        assert_eq!(view.selected, Some(Row::Requirement(ids::REQ_DRV_1)));
+        bench.key(&mut view, KeyCode::Char('G'));
+        assert_eq!(view.selected, Some(Row::Requirement(ids::REQ_DRV_1_2)));
+        assert_eq!(
+            bench.key_at(&mut view, PaneId::List, KeyCode::Char('k')),
+            Handled::Pass,
+            "the list's"
+        );
+        assert_eq!(view.selected, Some(Row::Requirement(ids::REQ_DRV_1_2)));
+    }
+
+    /// D7: `Enter` on a node does what its row does in the tree: an item reveals it, another
+    /// owner's requirement and an outside parent reveal the requirement; on the owner's own
+    /// requirement it is taken and nothing folds.
+    #[tokio::test]
+    async fn enter_on_a_graph_node_goes_where_its_row_does() {
+        let (snapshot, bench) = bench().await;
+        let from = Row::From {
+            child: ids::REQ_DRV_1,
+            parent: ids::REQ_PLT_1,
+        };
+        let cases = [
+            (
+                FIX_1_ROW,
+                RevealTarget::Item {
+                    id: ids::AGY_FIX_1,
+                    key: "FIX-1".to_owned(),
+                },
+            ),
+            (
+                from,
+                RevealTarget::Requirement {
+                    id: ids::REQ_PLT_1,
+                    key: "W-PLT-1".to_owned(),
+                },
+            ),
+        ];
+        for (row, target) in cases {
+            let mut view = agy_view(&bench, snapshot.clone(), row);
+            bench.key(&mut view, KeyCode::Char('v'));
+            assert_eq!(view.selected, Some(row));
+            assert_eq!(bench.key(&mut view, KeyCode::Enter), Handled::Consumed);
+            let actions = bench.emit.take();
+            assert!(
+                matches!(actions.as_slice(), [Action::Reveal(got)] if *got == target),
+                "{row:?}: {actions:?}"
+            );
+        }
+
+        // R1 F6: W-PLT-1 as another workspace's parent, revealed all the same.
+        let mut outside = snapshot.clone();
+        let scope_row = outside.workspace.take().expect("Platform's scope row");
+        let parent = scope_row
+            .requirements
+            .iter()
+            .find(|row| row.id == ids::REQ_PLT_1)
+            .expect("W-PLT-1")
+            .clone();
+        outside.outside.push(parent);
+        outside.outside_owners.insert(
+            ids::REQ_PLT_1,
+            (ids::WORKSPACE_GRAPHICS, "Graphics".to_owned()),
+        );
+        let mut view = agy_view(&bench, outside, from);
+        bench.key(&mut view, KeyCode::Char('v'));
+        assert_eq!(bench.key(&mut view, KeyCode::Enter), Handled::Consumed);
+        let actions = bench.emit.take();
+        assert!(
+            matches!(
+                actions.as_slice(),
+                [Action::Reveal(RevealTarget::Requirement { id, .. })] if *id == ids::REQ_PLT_1
+            ),
+            "{actions:?}"
+        );
+
+        // OQ2: the owner's own requirement (with children, so the tree would fold it).
+        let mut view = agy_view(&bench, snapshot, Row::Requirement(ids::REQ_DRV_1));
+        bench.key(&mut view, KeyCode::Char('v'));
+        let _ = bench.emit.take();
+        assert_eq!(bench.key(&mut view, KeyCode::Enter), Handled::Consumed);
+        assert!(view.fold.is_empty(), "nothing folds from the graph");
+        assert!(bench.emit.take().is_empty());
+    }
+
+    /// D5: a node the tree's folds hide is walked onto in the graph; back in the tree its row is
+    /// unfolded into view.
+    #[tokio::test]
+    async fn a_node_hidden_by_a_fold_is_unfolded_back_in_the_tree() {
+        let (snapshot, bench) = bench().await;
+        let mut view = agy_view(&bench, snapshot, Row::Requirement(ids::REQ_DRV_1));
+        view.fold.toggle_requirement(ids::REQ_DRV_1);
+        assert!(!view.rows().contains(&FIX_1_ROW), "folded away");
+        bench.key(&mut view, KeyCode::Char('v'));
+        for _ in 0..3 {
+            bench.key(&mut view, KeyCode::Char('j'));
+        }
+        assert_eq!(view.selected, Some(FIX_1_ROW));
+        bench.key(&mut view, KeyCode::Char('v'));
+        assert_eq!(view.view, View::Tree);
+        assert_eq!(view.selected, Some(FIX_1_ROW));
+        assert!(view.rows().contains(&FIX_1_ROW), "unfolded: {:?}", view.rows());
+    }
+
+    /// D9: the view is kept across another owner and another workspace.
+    #[tokio::test]
+    async fn the_view_survives_another_workspace() {
+        let (snapshot, bench) = bench().await;
+        let mut view = bench.view(snapshot);
+        bench.key(&mut view, KeyCode::Char('v'));
+        assert_eq!(view.view, View::Graph);
+        assert!(!view.show(&bench.summary, Owner::Project(ids::PROJECT_AGY), &bench.ctx()));
+        assert_eq!(view.view, View::Graph, "another owner");
+        let mut graphics = bench.summary.clone();
+        graphics.workspace_id = ids::WORKSPACE_GRAPHICS;
+        graphics.slug = "graphics".to_owned();
+        assert!(view.show(&graphics, Owner::Workspace, &bench.ctx()));
+        assert!(view.snapshot.is_none(), "another workspace is read afresh");
+        assert_eq!(view.view, View::Graph, "another workspace");
+    }
+
+    /// D9: the row part names the graph (`graph|<row>`, `graph` with no row) and a restore takes
+    /// the view back with the row; a tree cursor puts the tree back.
+    #[tokio::test]
+    async fn the_row_cursor_names_the_view_and_restores_it() {
+        let (snapshot, bench) = bench().await;
+        let mut graph = agy_view(&bench, snapshot.clone(), FIX_1_ROW);
+        bench.key(&mut graph, KeyCode::Char('v'));
+        let here = graph.row_cursor().expect("a row");
+        assert_eq!(here, format!("graph|{}", FIX_1_ROW.cursor(None)));
+
+        let mut fresh = agy_view(&bench, snapshot.clone(), Row::Requirement(ids::REQ_DRV_1));
+        assert!(fresh.restore_row(&here, &bench.ctx()));
+        assert_eq!(fresh.view, View::Graph);
+        assert_eq!(fresh.selected, Some(FIX_1_ROW));
+
+        let tree = Row::Requirement(ids::REQ_DRV_1_2).cursor(Some(&snapshot));
+        assert!(fresh.restore_row(&tree, &bench.ctx()));
+        assert_eq!(fresh.view, View::Tree, "a tree cursor puts the tree back");
+        assert_eq!(fresh.selected, Some(Row::Requirement(ids::REQ_DRV_1_2)));
+
+        let mut bare = bench.view(snapshot.clone());
+        assert!(bare.restore_row("graph", &bench.ctx()));
+        assert_eq!(bare.view, View::Graph);
+        assert_eq!(
+            bare.selected,
+            Some(Row::Requirement(ids::REQ_ENT_1)),
+            "the cursor stays"
+        );
+        bare.selected = None;
+        assert_eq!(bare.row_cursor().as_deref(), Some("graph"));
+
+        // Before the read the view is set and the row waits for it.
+        let mut unread = bench.view(snapshot.clone());
+        unread.snapshot = None;
+        assert!(unread.restore_row(&here, &bench.ctx()));
+        assert_eq!(unread.view, View::Graph);
+        unread.owner = Some(Owner::Project(ids::PROJECT_AGY));
+        bench.reply(
+            &mut unread,
+            &StoreReply::Requirements(Box::new(snapshot.clone())),
+        );
+        assert_eq!(unread.view, View::Graph);
+        assert_eq!(unread.selected, Some(FIX_1_ROW));
+
+        let mut view = bench.view(snapshot);
+        for nothing in ["graph|nothing", "graphs", "graph|"] {
+            assert!(!view.restore_row(nothing, &bench.ctx()), "{nothing:?}");
+            assert_eq!(view.view, View::Tree, "{nothing:?} moves nothing");
+        }
+    }
+
+    /// D8: the hint row leads with the other view's word, before the writes.
+    #[tokio::test]
+    async fn the_hint_names_the_other_view() {
+        let (snapshot, bench) = bench().await;
+        let mut view = bench.view(snapshot);
+        let line = |view: &RequirementsView| {
+            view.keys_line(Keys::compiled(), &Theme::default())
+                .expect("bound")
+                .to_string()
+        };
+        assert!(line(&view).starts_with("v graph \u{b7} a area"), "{}", line(&view));
+        bench.key(&mut view, KeyCode::Char('v'));
+        assert!(line(&view).starts_with("v tree \u{b7} a area"), "{}", line(&view));
+    }
+
+    /// `v` in the filter is a letter of the filter, not the toggle.
+    #[tokio::test]
+    async fn v_in_the_filter_is_typed() {
+        let (snapshot, bench) = bench().await;
+        let mut view = bench.view(snapshot);
+        bench.key(&mut view, KeyCode::Char('/'));
+        bench.key(&mut view, KeyCode::Char('v'));
+        assert_eq!(view.filter, "v");
+        assert_eq!(view.view, View::Tree);
+    }
+
+    /// D10: an owner with areas but no requirement draws no graph and says how to see the tree.
+    #[tokio::test]
+    async fn a_graph_with_nothing_to_draw_names_the_tree_key() {
+        let (snapshot, bench) = bench().await;
+        let mut bare = snapshot;
+        for entry in &mut bare.projects {
+            entry.requirements.clear();
+        }
+        let mut view = bench.view(bare);
+        view.selected = None;
+        bench.key(&mut view, KeyCode::Char('v'));
+        let text = drawn(&view, &bench, 60, 20);
+        assert!(text.contains(super::NOTHING_TO_DRAW), "{text}");
+        assert!(text.contains("`v` shows the tree"), "{text}");
     }
 }

@@ -59,7 +59,9 @@ impl GraphNode {
         }
     }
 
-    /// The node an [`id`](Self::id) names; `None` for any other string.
+    /// The node an [`id`](Self::id) names; `None` for any other string (the tests read the
+    /// flow's selection back through it).
+    #[cfg(test)]
     pub(crate) fn parse(id: &str) -> Option<Self> {
         let (kind, rest) = id.split_once(':')?;
         match kind {

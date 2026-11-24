@@ -1408,12 +1408,13 @@ pub const WORKSPACES_BROWSE: Stack<'static> = Stack::new(&[
 ]);
 
 /// The Workspaces tab's requirements sub-tab (MOD-118 M1 D11): the tree's verbs first (`Enter`
-/// goes to what a link row names, then `a`, `e`, `W`, `/`), `n` and `Esc`, then the workspace
-/// verbs the overview sub-tab has but its edit and delete (`e` amends here, `d` is unbound), then
-/// the list, pane, layout, history and global layers of [`WORKSPACES_BROWSE`]. No `reload`: its
-/// `r` is `workspaces.resume`'s, and the sub-tab re-reads on activation and on an entry change.
-/// The sub-tab's own layers come before the workspace verbs (R1 F3): where a key file gives one
-/// of each the same chord, the sub-tab's act keeps it here ([`MERGED`]).
+/// goes to what a link row names, then `a`, `e`, `W`, `/`, and MOD-118 M2 D8's `v` between the
+/// tree and the graph), `n` and `Esc`, then the workspace verbs the overview sub-tab has but its
+/// edit and delete (`e` amends here, `d` is unbound), then the list, pane, layout, history and
+/// global layers of [`WORKSPACES_BROWSE`]. No `reload`: its `r` is `workspaces.resume`'s, and the
+/// sub-tab re-reads on activation and on an entry change. The sub-tab's own layers come before the
+/// workspace verbs (R1 F3): where a key file gives one of each the same chord, the sub-tab's act
+/// keeps it here ([`MERGED`]).
 pub const WORKSPACES_REQUIREMENTS: Stack<'static> = Stack::new(&[
     Layer::view(
         Context::Requirements,
@@ -1423,6 +1424,7 @@ pub const WORKSPACES_REQUIREMENTS: Stack<'static> = Stack::new(&[
             Act::RequirementsAmend,
             Act::RequirementsWithdraw,
             Act::RequirementsFilter,
+            Act::RequirementsToggleView,
         ],
     ),
     Layer::only(Context::Common, &[Act::New, Act::Back]),
@@ -2541,6 +2543,11 @@ mod tests {
         assert_eq!(
             resolve(WORKSPACES_REQUIREMENTS, "/"),
             [Act::RequirementsFilter]
+        );
+        // MOD-118 M2 D8: `v` turns the sub-tab between its tree and its graph.
+        assert_eq!(
+            resolve(WORKSPACES_REQUIREMENTS, "v"),
+            [Act::RequirementsToggleView]
         );
         assert_eq!(resolve(WORKSPACES_REQUIREMENTS, "n"), [Act::New]);
         assert_eq!(resolve(WORKSPACES_REQUIREMENTS, "l"), [Act::PaneNextSubtab]);
