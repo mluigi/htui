@@ -313,6 +313,12 @@ pub enum StoreRequest {
     /// (offline: `REGISTRY_ON_SERVER_ONLY`; a claim held). The `Settings > Boxes` section binds it
     /// to `p`, on this box only (MOD-7 milestone 2, D49).
     ProbeBox,
+    /// Probe one docker target of this box now (MOD-44 M3, P39): served by the agent runtime's
+    /// own task, one at a time per process; answered once with [`StoreReply::TargetProbed`], or
+    /// refused with [`StoreReply::Failed`] before anything spawns (offline:
+    /// `REGISTRY_ON_SERVER_ONLY`; an unregistered box; another target probe running; an unknown
+    /// or retired target; a kind other than docker; a target another machine manages).
+    ProbeTarget(htui_core::model::TargetId),
     /// Every box of this user, this box marked, and the effective probe spec (MOD-7 milestone 2,
     /// D45): answered with [`StoreReply::Boxes`]. Served in the loop, like the catalogue reads.
     Boxes,
@@ -1864,6 +1870,7 @@ impl StoreRequest {
             Self::EditHelp { .. } => EDIT_HELP,
             Self::ProbeAgents => "probe_agents",
             Self::ProbeBox => "probe_box",
+            Self::ProbeTarget(_) => crate::agent_worker::PROBE_TARGET,
             // The four of `box_settings::REQUEST_NAMES`, in that order (MOD-7 milestone 2, D46;
             // MOD-51 D4; MOD-122 M2 F9).
             Self::Boxes => "boxes",
@@ -2462,6 +2469,9 @@ pub enum StoreReply {
     /// What one box probe did (MOD-7 D13): one per box probe, at the requester's address or
     /// [`UNSOLICITED`].
     BoxProbed(crate::agent_worker::BoxProbeReport),
+    /// What one target probe did (MOD-44 M3, P39): the one answer to
+    /// [`StoreRequest::ProbeTarget`] once its task was spawned, failures included.
+    TargetProbed(Box<crate::agent_worker::TargetProbeReport>),
     /// This user's boxes, freshly read: the answer to [`StoreRequest::Boxes`] and to every box
     /// or probe spec write that applied (MOD-7 milestone 2, D46; MOD-51 D4).
     Boxes(Box<BoxesSnapshot>),
@@ -3354,12 +3364,12 @@ async fn try_serve(backend: &Backend, request: &StoreRequest) -> StoreResult<Sto
             events: backend.step_events(*step).await?,
         },
         // The six chat requests (MOD-55's help among them) need the worker loop's own state (the
-        // live sessions), and the two probes, the preview, the three install requests, MOD-179's
-        // two tool install ones and its latest-version read, MOD-21's four login ones, MOD-22's
-        // delivery, MOD-66's tool-paths write, MOD-10 M4's provider and scope checks and MOD-117's
-        // catalogue update (it reads the network) need the
-        // runtime that owns their tasks (or its cache), so all twenty-four are served ahead of
-        // this function, exactly as `ApplyMigrations` is.
+        // live sessions), and the three probes (MOD-44 M3's target probe among them), the
+        // preview, the three install requests, MOD-179's two tool install ones and its
+        // latest-version read, MOD-21's four login ones, MOD-22's delivery, MOD-66's tool-paths
+        // write, MOD-10 M4's provider and scope checks and MOD-117's catalogue update (it reads
+        // the network) need the runtime that owns their tasks (or its cache), so all twenty-five
+        // are served ahead of this function, exactly as `ApplyMigrations` is.
         // One of them that reaches here at all belongs to a caller with no runtime — the test
         // harness without one — and saying so is more use than a panic.
         StoreRequest::PromptPreview { .. }
@@ -3371,6 +3381,7 @@ async fn try_serve(backend: &Backend, request: &StoreRequest) -> StoreResult<Sto
         | StoreRequest::EditHelp { .. }
         | StoreRequest::ProbeAgents
         | StoreRequest::ProbeBox
+        | StoreRequest::ProbeTarget(_)
         | StoreRequest::InstallPlan { .. }
         | StoreRequest::InstallConfirm { .. }
         | StoreRequest::InstallCancel
@@ -4717,6 +4728,7 @@ pub(crate) fn spawn_with_concepts(
                         | StoreRequest::EditHelp { .. }
                         | StoreRequest::ProbeAgents
                         | StoreRequest::ProbeBox
+                        | StoreRequest::ProbeTarget(_)
                         | StoreRequest::InstallPlan { .. }
                         | StoreRequest::InstallConfirm { .. }
                         | StoreRequest::InstallCancel
@@ -8232,6 +8244,20 @@ mod tests {
                 assert_eq!(message, "no agent runtime in this build");
             }
             other => panic!("a box probe with no runtime is refused, not served: {other:?}"),
+        }
+    }
+
+    /// MOD-44 M3 P39: the target probe is named, and a build with no runtime refuses it.
+    #[tokio::test]
+    async fn probe_target_is_named_and_refused_without_a_runtime() {
+        let request = StoreRequest::ProbeTarget(htui_core::model::TargetId::new());
+        assert_eq!(request.name(), "probe_target");
+        match serve(&demo(), &request).await {
+            StoreReply::Failed { request, message } => {
+                assert_eq!(request, "probe_target");
+                assert_eq!(message, "no agent runtime in this build");
+            }
+            other => panic!("a target probe with no runtime is refused, not served: {other:?}"),
         }
     }
 

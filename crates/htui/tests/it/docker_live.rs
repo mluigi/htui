@@ -656,3 +656,98 @@ async fn a_mismatched_relay_version_exits_3_in_the_container() {
 
     host.remove_run(run).await.expect("the run is removed");
 }
+
+/// MOD-44 M3 P39 from the TUI: `StoreRequest::ProbeTarget` through the shell and the agent
+/// runtime probes a glibc image with `git` to ready, and the status line says so.
+///
+/// The runtime mounts this process's own executable as the helper (`DockerHost::on_this_box`),
+/// which under `cargo test` is the test binary; the docker the runtime drives is a wrapper that
+/// swaps that bind's source for this build's `htui`, then runs the real CLI.
+#[tokio::test]
+#[ignore = "needs a docker daemon; run on a host with docker"]
+async fn tui_probe_of_a_real_image_is_ready() {
+    use htui::agent_worker::AgentRuntime;
+    use htui::app::Action;
+    use htui::store_worker::StoreRequest;
+    use htui::testkit::Harness;
+    use htui_agent::registry::DriverFactory;
+
+    let _turn = ONE_AT_A_TIME.lock().await;
+    let Some(program) = docker_or_skip("tui_probe_of_a_real_image_is_ready") else {
+        return;
+    };
+    let image = image_from(IMAGE_VAR, DEFAULT_IMAGE);
+    // The harness awaits a probe for 30 s at most, so a pull happens here, before it.
+    let present = Command::new(&program)
+        .args(["image", "inspect", image.as_str()])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success());
+    if !present {
+        let pulled = Command::new(&program)
+            .args(["pull", image.as_str()])
+            .stdin(Stdio::null())
+            .status()
+            .expect("docker pull runs");
+        assert!(pulled.success(), "docker pull {image}: {pulled}");
+    }
+    let rig = Rig::new(program, image).await;
+    let exe = std::env::current_exe()
+        .and_then(std::fs::canonicalize)
+        .expect("this test's executable");
+    let wrapper = rig.scratch.path().join("docker");
+    crate::write_executable::write_executable(
+        &wrapper,
+        format!(
+            "#!/bin/sh\nfor arg in \"$@\"; do\n  shift\n  case $arg in\n    *'src={exe}'*) \
+             arg=$(printf '%s\\n' \"$arg\" | sed 's|src={exe}|src={HTUI}|') ;;\n  esac\n  set -- \
+             \"$@\" \"$arg\"\ndone\nexec '{docker}' \"$@\"\n",
+            exe = exe.display(),
+            docker = rig.program.display()
+        ),
+    );
+
+    let mut harness = Harness::over(rig.store.clone())
+        .with_agent_runtime(AgentRuntime::new(DriverFactory::new()))
+        .with_docker_cli(DockerCli::at(&wrapper));
+    harness.drive().await;
+    harness
+        .app()
+        .update(Action::Store(StoreRequest::ProbeTarget(rig.target)));
+    harness.drive_to_end().await;
+
+    let status = harness.app().status.clone().unwrap_or_default();
+    assert!(
+        status.starts_with("target live image probed: ready"),
+        "{status:?}"
+    );
+    let target = htui_core::store::ReadStore::target(&rig.store, rig.target)
+        .await
+        .expect("the target");
+    assert_eq!(target.probe_error, None);
+    assert!(
+        target
+            .image_digest
+            .as_deref()
+            .is_some_and(|digest| digest.starts_with("sha256:")),
+        "{:?}",
+        target.image_digest
+    );
+    let record = rig
+        .store
+        .boxes()
+        .await
+        .expect("boxes")
+        .into_iter()
+        .find(|record| record.row.id == rig.child)
+        .expect("the child is listed");
+    assert_eq!(record.row.os_family, Some(OsFamily::Linux));
+    assert!(
+        record.tools.iter().any(|tool| tool.name == "git"),
+        "{:?}",
+        record.tools
+    );
+    assert!(!has_container(&rig.program, &probe_name(rig.target)));
+}

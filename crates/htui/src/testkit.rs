@@ -199,6 +199,18 @@ impl Harness {
         self
     }
 
+    /// Drives `cli` as the docker CLI of every target probe (MOD-44 M3, P50): the fake in a test.
+    /// Passed through to the agent runtime, which is installed bare when the harness has none.
+    #[must_use]
+    pub fn with_docker_cli(mut self, cli: htui_agent::docker::cli::DockerCli) -> Self {
+        let runtime = self
+            .runtime
+            .take()
+            .unwrap_or_else(|| AgentRuntime::new(htui_agent::registry::DriverFactory::new()));
+        self.runtime = Some(runtime.with_docker_cli(cli));
+        self
+    }
+
     /// Installs the run runtime the orchestrator requests are served by (blueprint D207), and
     /// takes its event receiver.
     ///
@@ -366,6 +378,8 @@ impl Harness {
                         | StoreRequest::EditHelp { .. }
                         | StoreRequest::ProbeAgents
                         | StoreRequest::ProbeBox
+                        // MOD-44 M3 P39: a target probe runs docker from the runtime's task.
+                        | StoreRequest::ProbeTarget(_)
                         | StoreRequest::InstallPlan { .. }
                         | StoreRequest::InstallConfirm { .. }
                         | StoreRequest::InstallCancel

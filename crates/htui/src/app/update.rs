@@ -687,6 +687,9 @@ impl App {
             // MOD-7 D13, blueprint D25: the registration probe answers at `UNSOLICITED`, which the
             // freshness gate drops, so its report is rendered here, above the gate.
             StoreReply::BoxProbed(report) => self.status = Some(report.status_line()),
+            // MOD-44 M3 P39: a target probe can take minutes (a pull), so its outcome goes on the
+            // status line whichever view is showing when it answers.
+            StoreReply::TargetProbed(report) => self.status = Some(report.status_line()),
             _ => {}
         }
     }
