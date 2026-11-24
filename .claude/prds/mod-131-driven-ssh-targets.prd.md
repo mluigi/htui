@@ -165,7 +165,7 @@ Settings › Targets kind choice and ssh fields; docs and HANDOFF notes.
 
 | # | Milestone | Outcome | Status | Plan |
 |---|---|---|---|---|
-| 1 | The ssh channel and the remote box | A person adds an ssh target in Settings › Targets and probes it: htui reaches the remote non-interactively, uploads its helper, checks OS/arch and forwarding, and fills the remote box (tags, tools, agents, login commands). MOD-132's prepare and collect run against a remote run root. | pending | — |
+| 1 | The ssh channel and the remote box | A person adds an ssh target in Settings › Targets and probes it: htui reaches the remote non-interactively, uploads its helper, checks OS/arch and forwarding, and fills the remote box (tags, tools, agents, login commands). MOD-132's prepare and collect run against a remote run root. | in-progress | `.claude/plans/mod-131-m1-ssh-channel-and-remote-box.plan.md` |
 | 2 | Agents run over ssh | Agent sessions launch through the ssh decorator with token and secrets by stdin preamble, in worktrees on the remote, reach htui's MCP tools through a per-session forwarded socket, and leave nothing behind on cancel, end or a dropped link. `ssh` is runnable from any box that reaches it (D1). | pending | — |
 | 3 | Remote docker | An `ssh_docker` target runs a per-run container on the remote's docker with the forwarded socket and helper mounted, end to end as docker-here does. | pending | — |
 | 4 | Install on a target | A missing agent on an ssh or ssh_docker target is installed in-app through the channel behind a permission card and re-probed (D2); docs, HANDOFF notes, the follow-ups filed. | pending | — |
