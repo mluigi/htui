@@ -1826,6 +1826,12 @@ impl<S: WriteStore> WriteStore for UsageSpy<'_, S> {
     ) -> StoreResult<Requirement> {
         self.inner.mint_requirement(area, new).await
     }
+    async fn mint_requirements(
+        &self,
+        batch: Vec<(RequirementAreaId, NewRequirement)>,
+    ) -> StoreResult<Vec<Requirement>> {
+        self.inner.mint_requirements(batch).await
+    }
     async fn amend_requirement(
         &self,
         id: RequirementId,

@@ -2773,6 +2773,24 @@ pub trait WriteStore: ReadStore {
         new: NewRequirement,
     ) -> Result<Requirement>;
 
+    /// MOD-118 M3 D1: mints `batch` in order in one transaction, each element exactly as
+    /// [`mint_requirement`](WriteStore::mint_requirement) would (its key, its counter, revision
+    /// 1), and answers the rows in batch order. An element may refine an earlier element of the
+    /// batch by its client-minted id, or any existing requirement.
+    ///
+    /// Each element's refusals are `mint_requirement`'s, checked in batch order and in MOD-149
+    /// D4's order inside an element. The first refusal aborts the batch: no row, no revision, no
+    /// counter moved.
+    ///
+    /// # Errors
+    /// `mint_requirement`'s, for the first element refused;
+    /// [`StoreError::Constraint`](crate::store::StoreError::Constraint)
+    /// ([`requirement_batch_empty`]) for an empty batch.
+    async fn mint_requirements(
+        &self,
+        batch: Vec<(RequirementAreaId, NewRequirement)>,
+    ) -> Result<Vec<Requirement>>;
+
     /// Compare-and-set amend, one transaction (PRD D3): the row at `version + 1`, its revision
     /// with `amended_by_item_id = amended_by`, and `amended_by`'s `amends` citation upserted at the
     /// new version (a tombstone revived). Checked in the order NotFound, divergence, Constraint.
@@ -5367,6 +5385,12 @@ pub fn close_out_names_no_link(resolution: Resolution) -> String {
 #[must_use]
 pub fn requirement_withdrawn(key: &str) -> String {
     format!("requirement {key} is withdrawn")
+}
+
+/// MOD-118 M3 D1: a batch mint ([`WriteStore::mint_requirements`]) names at least one requirement.
+#[must_use]
+pub fn requirement_batch_empty() -> String {
+    "a batch mint names at least one requirement".to_owned()
 }
 
 /// MOD-149 D4: a nested child is minted in its parent's area, never another.
