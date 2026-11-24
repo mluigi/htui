@@ -17,7 +17,7 @@
 //!   wrote to stdout the call says what it has so far and exits 255 without a word of its own,
 //!   leaving the command running.
 //!
-//! It parses the options [`SshCli`](super::cli::SshCli) gives (`-p`, `-l`, each `-R`, the `-o`
+//! It parses the options [`SshCli`] gives (`-p`, `-l`, each `-R`, the `-o`
 //! pairs), then `--`, the host and the command string, which it runs as
 //! `cd <home> && HOME=<home> TMPDIR=<tmp> PATH="<bin>:$PATH" setsid -w sh -c "$cmd"`: a session
 //! and group of its own, as sshd gives a remote command, so killing the local client leaves it

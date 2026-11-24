@@ -10,6 +10,7 @@ mod landing;
 mod memory_freshness;
 mod review_loop;
 mod run_branch;
+mod ssh_live;
 mod target_bundle;
 mod target_collect;
 mod target_docker;
