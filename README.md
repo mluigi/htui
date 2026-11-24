@@ -319,8 +319,11 @@ this machine's copy of the database, which may miss other projects' splits, and 
 `v` draws the same requirements as a graph instead of a tree: each requirement, the other
 owner's requirement a `↑` or `⇢` row names, and each item that cites one are boxes, with a solid
 arrow from a requirement to the ones it is split into and a dotted arrow to the items that cite
-it. `j` / `k` walk the boxes in the tree's order and the view follows the selected one; `Enter`
-goes where that box's row goes in the tree. `v` again goes back to the tree on the same row.
+it. `j` / `k` walk the boxes in the tree's order and the view follows the selected one (a graph
+that fits the pane stays whole on screen); `Enter` goes where that box's row goes in the tree.
+The detail under the graph is the selected box's own requirement, and `e`, `W` and `n` act on
+it; on another project's (or workspace's) box they are refused, and `Enter` goes there instead.
+`v` again goes back to the tree on the same row.
 
 | Key | Action |
 |---|---|

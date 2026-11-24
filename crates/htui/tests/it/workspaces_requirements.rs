@@ -1229,7 +1229,7 @@ async fn the_workspace_graph_draws_its_split() {
     insta::assert_snapshot!("platform_graph_120", frame);
 }
 
-/// D7, D9: `Enter` on the split's node lands on agy's `R-DRV-1`, still in the graph, and
+/// D7, D9: the split's node shows agy's `R-DRV-1` (R1 F2); `Enter` lands on it, still in the graph, and
 /// `backspace` returns to the workspace's graph, whose cursor is still the `⇢` row.
 #[tokio::test]
 async fn enter_on_a_split_node_lands_on_the_project_requirement_and_back_returns_to_the_graph() {
@@ -1237,9 +1237,10 @@ async fn enter_on_a_split_node_lands_on_the_project_requirement_and_back_returns
     harness.key("v");
     harness.key("j");
     harness.drive_to_end().await;
+    // R1 F2: the `R-DRV-1` card's detail is its own, not the split's anchor `W-PLT-1`.
     assert!(
-        detail_of(&harness.render(), "W-PLT-1"),
-        "the split's anchor"
+        detail_of(&harness.render(), "R-DRV-1"),
+        "the card's requirement"
     );
 
     harness.key("enter");

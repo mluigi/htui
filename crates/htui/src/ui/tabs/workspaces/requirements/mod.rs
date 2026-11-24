@@ -26,8 +26,9 @@
 //! and every covering item once, refines edges solid and covered-by edges dotted. The cursor is
 //! the tree's row in both views (D5), so `v` `v` lands back on the row it left; in the graph
 //! `j`/`k`/`g`/`G` walk the nodes in the tree's order and `Enter` does what the node's row does in
-//! the tree, but never folds (D7). The view is part of the place (`graph|<row>`, D9), so a jump
-//! from the graph comes back to it.
+//! the tree, but never folds (D7). A link card's detail and writes are its own requirement's,
+//! not its row's anchor, and another owner's card refuses `n`, `e` and `W` (R1 F2). The view is
+//! part of the place (`graph|<row>`, D9), so a jump from the graph comes back to it.
 
 mod canvas;
 pub(crate) mod detail;
@@ -67,9 +68,9 @@ use crate::ui::shell::PaneId;
 use crate::ui::tabs::registry::CLOSE_THE_FIELD_FIRST;
 use crate::ui::{FieldOutcome, TextField, Theme};
 
-use canvas::GraphCanvas;
+use canvas::{ANOTHER_WORKSPACE, GraphCanvas};
 use forms::{AreaForm, FormFocus, FormOutcome, FormTarget, RequirementForm, WithdrawForm};
-use graph::{GraphNode, Projection};
+use graph::{GraphNode, Projection, Side};
 pub(crate) use tree::Owner;
 use tree::{Fold, Look, Row};
 
@@ -179,6 +180,16 @@ const WITHDRAW_HINT: HintSpec = &[
     Hint::One(Act::FieldSubmit, "next"),
     Hint::One(Act::FieldCancel, "cancel"),
 ];
+
+/// R1 F2 (D5): `e`, `W` or `n` on another owner's card in the graph: whose it is (`label`, as
+/// the card's title says it) and the key in force that goes there (`requirements.open`), the
+/// clause gone with none bound.
+fn another_owners(label: &str, open: Option<&str>) -> String {
+    match open {
+        Some(open) => format!("that requirement is {label}'s: {open} goes there"),
+        None => format!("that requirement is {label}'s"),
+    }
+}
 
 /// A key while a write is in flight: one at a time.
 fn in_flight(busy: &str) -> String {
@@ -340,7 +351,6 @@ impl RequirementsView {
             (self.pending_reveal, self.pending_row) = pending;
             self.scope = Some(scope);
             self.set_owner(owner);
-            self.reset_graph();
             self.read(ctx);
             return true;
         }
@@ -440,14 +450,25 @@ impl RequirementsView {
         }
     }
 
-    /// Moves the cursor to `next`; landing under another requirement asks for its detail.
-    fn go(&mut self, next: Option<Row>, ctx: &Ctx<'_>) {
-        if next == self.selected {
-            return;
+    /// D5, R1 F2: the requirement `row`'s detail and writes are about: in the graph a link
+    /// card's own (a `↑ from` row's parent, a `⇢` row's child), else the row's anchor (M1's, which
+    /// the tree keeps).
+    fn subject(&self, row: Row) -> Option<RequirementId> {
+        match (self.view, row) {
+            (View::Graph, Row::From { parent: id, .. } | Row::Split { child: id, .. }) => Some(id),
+            _ => row.anchor(),
         }
-        let before = self.selected.and_then(Row::anchor);
-        self.selected = next;
-        let after = next.and_then(Row::anchor);
+    }
+
+    /// The cursor's [`subject`](Self::subject).
+    fn cursor_subject(&self) -> Option<RequirementId> {
+        self.selected.and_then(|row| self.subject(row))
+    }
+
+    /// The detail goes when the cursor's subject is no longer `before`, and the new one's is
+    /// asked for.
+    fn follow_subject(&mut self, before: Option<RequirementId>, ctx: &Ctx<'_>) {
+        let after = self.cursor_subject();
         if before == after {
             return;
         }
@@ -457,6 +478,25 @@ impl RequirementsView {
         if let Some(id) = after {
             ctx.request(StoreRequest::RequirementDetail(id));
         }
+    }
+
+    /// Moves the cursor to `next`; landing on another requirement's row (or card) asks for its
+    /// detail.
+    fn go(&mut self, next: Option<Row>, ctx: &Ctx<'_>) {
+        if next == self.selected {
+            return;
+        }
+        let before = self.cursor_subject();
+        self.selected = next;
+        self.follow_subject(before, ctx);
+    }
+
+    /// Turns to `view`; a cursor on a link row, whose subject the turn changes, has its new
+    /// detail read (R1 F2).
+    fn set_view(&mut self, view: View, ctx: &Ctx<'_>) {
+        let before = self.cursor_subject();
+        self.view = view;
+        self.follow_subject(before, ctx);
     }
 
     /// Moves the cursor `delta` rows, clamped to the ends.
@@ -520,12 +560,12 @@ impl RequirementsView {
     fn toggle_view(&mut self, ctx: &Ctx<'_>) {
         match self.view {
             View::Tree => {
-                self.view = View::Graph;
+                self.set_view(View::Graph, ctx);
                 self.graph.get_mut().reset();
                 self.reselect(ctx);
             }
             View::Graph => {
-                self.view = View::Tree;
+                self.set_view(View::Tree, ctx);
                 if let Some(row) = self.selected {
                     self.put_cursor(row);
                 }
@@ -609,6 +649,29 @@ impl RequirementsView {
         }
     }
 
+    /// R1 F2 (D5): why a write on `row` is refused, when it is the graph's card of another
+    /// owner's requirement (a `↑ from` or `⇢` row's) or of another workspace's; `None` on the
+    /// owner's own cards, item cards, and every tree row.
+    fn another_owners_card(&self, row: Row, ctx: &Ctx<'_>) -> Option<String> {
+        let (Row::From { .. } | Row::Split { .. }) = row else {
+            return None;
+        };
+        let (snapshot, owner) = (self.snapshot.as_ref()?, self.owner?);
+        let id = self.subject(row).filter(|_| self.view == View::Graph)?;
+        let label = match graph::side(snapshot, owner, GraphNode::Requirement(id)) {
+            Side::Own => return None,
+            Side::Other(held) => tree::entry(snapshot, held).map_or_else(
+                || ANOTHER_WORKSPACE.to_owned(),
+                |entry| self.label(entry.project_id),
+            ),
+            Side::Outside => ANOTHER_WORKSPACE.to_owned(),
+        };
+        let open = ctx
+            .keys()
+            .label(views::WORKSPACES_REQUIREMENTS, Act::RequirementsOpen);
+        Some(another_owners(&label, open.as_deref()))
+    }
+
     /// Whether the owner takes a write: the snapshot is writable and this user maintains it.
     fn writes_allowed(&self) -> bool {
         match (&self.snapshot, self.owner) {
@@ -621,9 +684,11 @@ impl RequirementsView {
     }
 
     /// `a`, `n`, `e` or `W`, checked in order: a write in flight; offline; not the maintainer;
-    /// a withdrawn requirement for a nested mint (R1 F5), an amend or a withdraw. None of these sends anything. `a` needs
-    /// no row; `n` on an area mints top-level in it and on a requirement (or a link row under
-    /// one) nests under it (D12); `e` and `W` act on the row's requirement.
+    /// in the graph, another owner's (or workspace's) card for `n`, `e` and `W` (M2 R1 F2); a
+    /// withdrawn requirement for a nested mint (R1 F5), an amend or a withdraw. None of these
+    /// sends anything. `a` needs no row; `n` on an area mints top-level in it and on a
+    /// requirement (or a link row under one, in the tree) nests under it (D12); `e` and `W` act
+    /// on the row's [`subject`](Self::subject).
     fn write_key(&mut self, act: Act, ctx: &Ctx<'_>) {
         let (Some(snapshot), Some(owner)) = (&self.snapshot, self.owner) else {
             return;
@@ -646,6 +711,12 @@ impl RequirementsView {
             return;
         }
         let row = self.selected;
+        if act != Act::RequirementsNewArea
+            && let Some(refusal) = row.and_then(|row| self.another_owners_card(row, ctx))
+        {
+            self.notice = Some(Notice::Info(refusal));
+            return;
+        }
         let mode = match (act, row) {
             (Act::RequirementsNewArea, _) => Mode::NewArea(AreaForm::new(project)),
             (Act::New, None) => {
@@ -659,7 +730,7 @@ impl RequirementsView {
                 Mode::Requirement(RequirementForm::mint(project, id, area.code.clone()))
             }
             (Act::New, Some(row)) => {
-                let Some(parent) = row.anchor().and_then(|id| snapshot.requirement(id)) else {
+                let Some(parent) = self.subject(row).and_then(|id| snapshot.requirement(id)) else {
                     return;
                 };
                 // R1 F5: nothing nests under a withdrawn requirement, as `e` and `W` refuse it.
@@ -675,7 +746,8 @@ impl RequirementsView {
                 ))
             }
             (Act::RequirementsAmend | Act::RequirementsWithdraw, Some(row)) => {
-                let Some(requirement) = row.anchor().and_then(|id| snapshot.requirement(id)) else {
+                let Some(requirement) = self.subject(row).and_then(|id| snapshot.requirement(id))
+                else {
                     self.notice = Some(Notice::Info(SELECT_A_REQUIREMENT.to_owned()));
                     return;
                 };
@@ -1083,7 +1155,7 @@ impl RequirementsView {
     /// Makes `row` visible, puts the cursor on it and re-reads its requirement's detail.
     fn select_row(&mut self, row: Row, ctx: &Ctx<'_>) {
         self.put_cursor(row);
-        if let Some(id) = row.anchor() {
+        if let Some(id) = self.subject(row) {
             ctx.request(StoreRequest::RequirementDetail(id));
         }
     }
@@ -1091,7 +1163,7 @@ impl RequirementsView {
     /// Makes `row` visible and puts the cursor on it, reading nothing.
     fn put_cursor(&mut self, row: Row) {
         self.unhide(row);
-        if self.selected.and_then(Row::anchor) != row.anchor() {
+        if self.cursor_subject() != self.subject(row) {
             self.detail = None;
             self.scroll.reset();
         }
@@ -1264,13 +1336,13 @@ impl RequirementsView {
                 let before = self.selected;
                 self.reselect(ctx);
                 if self.selected == before
-                    && let Some(id) = self.selected.and_then(Row::anchor)
+                    && let Some(id) = self.cursor_subject()
                 {
                     ctx.request(StoreRequest::RequirementDetail(id));
                 }
             }
             StoreReply::RequirementDetail(detail) => {
-                if self.selected.and_then(Row::anchor) == Some(detail.requirement.id) {
+                if self.cursor_subject() == Some(detail.requirement.id) {
                     self.detail = Some((**detail).clone());
                     self.detail_error = None;
                 }
@@ -1333,8 +1405,10 @@ impl RequirementsView {
     }
 
     /// D10: back to a [`row_cursor`](Self::row_cursor)'s view and row. An open form keeps its
-    /// text, so nothing moves under it (`false`); before the read lands the row waits for it, the
-    /// view already set. A bare `graph` turns to the graph and keeps the cursor.
+    /// text, so nothing moves under it (`false`); nor under a row the held read no longer holds
+    /// (`false`, the view kept too: M2 R1 L6). Before the read lands the row waits for it, the
+    /// view already set. A bare `graph` turns to the graph, ends the filter's typing and keeps the
+    /// cursor.
     pub(crate) fn restore_row(&mut self, cursor: &str, ctx: &Ctx<'_>) -> bool {
         if self.form_open() {
             return false;
@@ -1354,39 +1428,70 @@ impl RequirementsView {
             },
             None => None,
         };
-        self.view = view;
-        self.reset_graph();
         let Some((row, key)) = parsed else {
+            // R1 L6: the filter's typing ends here as it does on a row's restore.
+            self.end_filter_typing();
+            self.set_view(view, ctx);
+            self.reset_graph();
             if self.snapshot.is_some() {
                 self.reselect(ctx);
             }
             return true;
         };
         if self.snapshot.is_none() {
+            self.view = view;
+            self.reset_graph();
             self.pending_row = Some((row, key));
             return true;
         }
+        // R1 L6: a row the read no longer holds moves neither the view nor the cursor.
+        if !self.restorable(row) {
+            return false;
+        }
+        if self.selected == Some(row) && self.rows().contains(&row) {
+            // The cursor stays: only the view turns, and with it a link row's detail.
+            self.set_view(view, ctx);
+        } else {
+            // The row's detail is read once it is selected.
+            self.view = view;
+        }
+        self.reset_graph();
         self.restore_row_now(row, key, ctx)
+    }
+
+    /// `Filter` typing ends; the filter typed stays applied.
+    fn end_filter_typing(&mut self) {
+        if matches!(self.mode, Mode::Filter { .. }) {
+            self.mode = Mode::Browse;
+        }
+    }
+
+    /// Whether [`restore_row_now`](Self::restore_row_now) lands `row` on the held read: a
+    /// requirement always (through the reveal path, which reads for a miss), any other row when
+    /// the owner's unfolded, unfiltered tree holds it.
+    fn restorable(&self, row: Row) -> bool {
+        if matches!(row, Row::Requirement(_)) {
+            return true;
+        }
+        match (&self.snapshot, self.owner) {
+            (Some(snapshot), Some(owner)) => {
+                tree::rows(snapshot, owner, &Fold::default(), "").contains(&row)
+            }
+            _ => false,
+        }
     }
 
     /// [`restore_row`](Self::restore_row) over a held read: a requirement through the reveal
     /// path, any other row the owner's tree holds made visible.
     fn restore_row_now(&mut self, row: Row, key: String, ctx: &Ctx<'_>) -> bool {
-        if matches!(self.mode, Mode::Filter { .. }) {
-            self.mode = Mode::Browse;
-        }
+        self.end_filter_typing();
         if self.selected == Some(row) && self.rows().contains(&row) {
             return true;
         }
         if let Row::Requirement(id) = row {
             return self.reveal(id, &key, ctx) != Revealed::Refused;
         }
-        let held = match (&self.snapshot, self.owner) {
-            (Some(snapshot), Some(owner)) => {
-                tree::rows(snapshot, owner, &Fold::default(), "").contains(&row)
-            }
-            _ => false,
-        };
+        let held = self.restorable(row);
         if held {
             self.select_row(row, ctx);
         }
@@ -1730,7 +1835,7 @@ impl RequirementsView {
     fn render_lower(&self, frame: &mut Frame<'_>, area: Rect, ctx: &Ctx<'_>) {
         let theme = ctx.theme;
         let snapshot = self.snapshot.as_ref();
-        let anchor = self.selected.and_then(Row::anchor);
+        let anchor = self.cursor_subject();
         let title = match &self.mode {
             Mode::NewArea(form) => format!("New area in {}", self.label(form.project)),
             Mode::Requirement(form) => match &form.target {
@@ -1793,8 +1898,9 @@ impl RequirementsView {
         }
     }
 
-    /// The selected row's detail, `width` cells wide: an area's header lines, or the anchor
-    /// requirement's body, rationale, facts and revisions (its coverage is the tree's, D7).
+    /// The selected row's detail, `width` cells wide: an area's header lines, or its
+    /// [`subject`](Self::subject)'s body, rationale, facts and revisions (its coverage is the
+    /// tree's, D7).
     fn detail_lines(&self, width: u16, theme: &Theme) -> Vec<Line<'static>> {
         let (Some(snapshot), Some(selected)) = (&self.snapshot, self.selected) else {
             return Vec::new();
@@ -1809,7 +1915,7 @@ impl RequirementsView {
                 .map(|entry| detail::area_lines(area, entry, width, theme))
                 .unwrap_or_default();
         }
-        let Some(id) = selected.anchor() else {
+        let Some(id) = self.subject(selected) else {
             return Vec::new();
         };
         match (&self.detail, &self.detail_error) {
@@ -3347,7 +3453,8 @@ pub(crate) mod tests {
     }
 
     /// D6: `j`/`k`/`g`/`G` walk the nodes in the tree's order, clamped; each lands on the node's
-    /// first row, and only a new anchor asks for its detail. With the list focused they pass.
+    /// first row, and only a new card requirement asks for its detail. With the list focused
+    /// they pass.
     #[tokio::test]
     async fn j_and_k_walk_the_nodes_in_tree_order() {
         use super::graph::GraphNode;
@@ -3357,7 +3464,8 @@ pub(crate) mod tests {
         let _ = bench.emit.take();
         let node = |view: &RequirementsView| view.selected.and_then(GraphNode::of);
         let walk = [
-            (GraphNode::Requirement(ids::REQ_PLT_1), None),
+            // R1 F2: the `W-PLT-1` card's detail is its own.
+            (GraphNode::Requirement(ids::REQ_PLT_1), Some(ids::REQ_PLT_1)),
             (
                 GraphNode::Requirement(ids::REQ_DRV_1_1),
                 Some(ids::REQ_DRV_1_1),
@@ -3427,6 +3535,8 @@ pub(crate) mod tests {
             let mut view = agy_view(&bench, snapshot.clone(), row);
             bench.key(&mut view, KeyCode::Char('v'));
             assert_eq!(view.selected, Some(row));
+            // R1 F2: the `W-PLT-1` card's detail is read on the way in.
+            let _ = bench.emit.take();
             assert_eq!(bench.key(&mut view, KeyCode::Enter), Handled::Consumed);
             let actions = bench.emit.take();
             assert!(
@@ -3436,21 +3546,9 @@ pub(crate) mod tests {
         }
 
         // R1 F6: W-PLT-1 as another workspace's parent, revealed all the same.
-        let mut outside = snapshot.clone();
-        let scope_row = outside.workspace.take().expect("Platform's scope row");
-        let parent = scope_row
-            .requirements
-            .iter()
-            .find(|row| row.id == ids::REQ_PLT_1)
-            .expect("W-PLT-1")
-            .clone();
-        outside.outside.push(parent);
-        outside.outside_owners.insert(
-            ids::REQ_PLT_1,
-            (ids::WORKSPACE_GRAPHICS, "Graphics".to_owned()),
-        );
-        let mut view = agy_view(&bench, outside, from);
+        let mut view = agy_view(&bench, with_outside_plt_1(snapshot.clone()), from);
         bench.key(&mut view, KeyCode::Char('v'));
+        let _ = bench.emit.take();
         assert_eq!(bench.key(&mut view, KeyCode::Enter), Handled::Consumed);
         let actions = bench.emit.take();
         assert!(
@@ -3613,5 +3711,251 @@ pub(crate) mod tests {
         let text = drawn(&view, &bench, 60, 20);
         assert!(text.contains(super::NOTHING_TO_DRAW), "{text}");
         assert!(text.contains("`v` shows the tree"), "{text}");
+    }
+
+    /// The demo's detail of `id`, as the worker answers it.
+    async fn detail_reply(id: RequirementId) -> StoreReply {
+        StoreReply::RequirementDetail(Box::new(
+            requirements::detail(&Backend::memory(MemStore::demo()), id)
+                .await
+                .expect("a demo requirement"),
+        ))
+    }
+
+    /// `W-PLT-1` as a parent of another workspace's (Graphics'), the rest as the demo has it.
+    fn with_outside_plt_1(mut snapshot: RequirementsSnapshot) -> RequirementsSnapshot {
+        let scope_row = snapshot.workspace.take().expect("Platform's scope row");
+        let parent = scope_row
+            .requirements
+            .iter()
+            .find(|row| row.id == ids::REQ_PLT_1)
+            .expect("W-PLT-1")
+            .clone();
+        snapshot.outside.push(parent);
+        snapshot.outside_owners.insert(
+            ids::REQ_PLT_1,
+            (ids::WORKSPACE_GRAPHICS, "Graphics".to_owned()),
+        );
+        snapshot
+    }
+
+    /// R1 F2 (D5): in the graph a link card's detail is the card's own requirement, either
+    /// direction: agy's `W-PLT-1` card (its `↑ from` row) reads `W-PLT-1`, the workspace's
+    /// `R-DRV-1` card (its `⇢` row) reads `R-DRV-1`; `v` turns the detail with the card.
+    #[tokio::test]
+    async fn a_link_card_s_detail_is_the_card_s_requirement() {
+        let (snapshot, bench) = bench().await;
+        let from = Row::From {
+            child: ids::REQ_DRV_1,
+            parent: ids::REQ_PLT_1,
+        };
+        let mut view = agy_view(&bench, snapshot.clone(), Row::Requirement(ids::REQ_DRV_1));
+        bench.key(&mut view, KeyCode::Char('v'));
+        let _ = bench.emit.take();
+        bench.key(&mut view, KeyCode::Char('j'));
+        assert_eq!(view.selected, Some(from));
+        assert_eq!(details(&bench.emit.take()), [ids::REQ_PLT_1]);
+        bench.reply(&mut view, &detail_reply(ids::REQ_PLT_1).await);
+        assert_eq!(
+            view.detail.as_ref().map(|detail| detail.requirement.id),
+            Some(ids::REQ_PLT_1),
+            "the card's detail is kept"
+        );
+        let text = drawn(&view, &bench, 60, 40);
+        assert!(text.contains("\u{2500} W-PLT-1 \u{2500}"), "{text}");
+        bench.key(&mut view, KeyCode::Char('k'));
+        assert_eq!(details(&bench.emit.take()), [ids::REQ_DRV_1]);
+
+        let mut view = bench.view(snapshot.clone());
+        view.owner = Some(Owner::Workspace);
+        view.selected = Some(Row::Requirement(ids::REQ_PLT_1));
+        bench.key(&mut view, KeyCode::Char('v'));
+        let _ = bench.emit.take();
+        bench.key(&mut view, KeyCode::Char('j'));
+        assert_eq!(
+            view.selected,
+            Some(Row::Split {
+                parent: ids::REQ_PLT_1,
+                child: ids::REQ_DRV_1
+            })
+        );
+        assert_eq!(details(&bench.emit.take()), [ids::REQ_DRV_1]);
+        bench.reply(&mut view, &detail_reply(ids::REQ_DRV_1).await);
+        assert_eq!(
+            view.detail.as_ref().map(|detail| detail.requirement.id),
+            Some(ids::REQ_DRV_1)
+        );
+
+        // `v` on the `↑ from` row: the graph reads the card's, the tree the row's anchor again.
+        let mut view = agy_view(&bench, snapshot, from);
+        bench.key(&mut view, KeyCode::Char('v'));
+        assert_eq!(view.selected, Some(from));
+        assert_eq!(details(&bench.emit.take()), [ids::REQ_PLT_1]);
+        bench.key(&mut view, KeyCode::Char('v'));
+        assert_eq!(view.selected, Some(from));
+        assert_eq!(details(&bench.emit.take()), [ids::REQ_DRV_1]);
+    }
+
+    /// R1 F2: the tree keeps M1's anchor on its link rows: the `↑ from` and `⇢` rows read
+    /// nothing new, their detail is the anchor's, and the writes act on the anchor.
+    #[tokio::test]
+    async fn the_tree_s_link_rows_keep_their_anchor() {
+        let (snapshot, bench) = bench().await;
+        let mut view = agy_view(&bench, snapshot.clone(), Row::Requirement(ids::REQ_DRV_1));
+        bench.key(&mut view, KeyCode::Char('j'));
+        assert!(matches!(view.selected, Some(Row::From { .. })));
+        assert!(details(&bench.emit.take()).is_empty(), "the same anchor");
+        bench.reply(&mut view, &detail_reply(ids::REQ_PLT_1).await);
+        assert!(view.detail.is_none(), "not the row's anchor");
+        bench.key(&mut view, KeyCode::Char('e'));
+        assert!(
+            matches!(&view.mode, Mode::Requirement(form) if matches!(form.target, super::FormTarget::Amend { id, .. } if id == ids::REQ_DRV_1)),
+            "the anchor's amend: {:?}",
+            view.mode
+        );
+
+        let mut view = bench.view(snapshot);
+        view.owner = Some(Owner::Workspace);
+        view.selected = Some(Row::Split {
+            parent: ids::REQ_PLT_1,
+            child: ids::REQ_DRV_1,
+        });
+        bench.key(&mut view, KeyCode::Char('W'));
+        assert!(
+            matches!(&view.mode, Mode::Withdraw(form) if form.id() == ids::REQ_PLT_1),
+            "the anchor's withdraw: {:?}",
+            view.mode
+        );
+    }
+
+    /// R1 F2 (D5): `e`, `W` and `n` on another owner's card (or another workspace's) are refused
+    /// with a notice naming whose it is, and nothing is sent; on the owner's own card and an
+    /// item card they act as before, and `a` is unchanged.
+    #[tokio::test]
+    async fn writes_on_another_owner_s_card_are_refused() {
+        let (snapshot, bench) = bench().await;
+        let from = Row::From {
+            child: ids::REQ_DRV_1,
+            parent: ids::REQ_PLT_1,
+        };
+        let split = Row::Split {
+            parent: ids::REQ_PLT_1,
+            child: ids::REQ_DRV_1,
+        };
+        let cases = [
+            (
+                snapshot.clone(),
+                Owner::Project(ids::PROJECT_AGY),
+                from,
+                "@platform",
+            ),
+            (snapshot.clone(), Owner::Workspace, split, "agy"),
+            (
+                with_outside_plt_1(snapshot.clone()),
+                Owner::Project(ids::PROJECT_AGY),
+                from,
+                "another workspace",
+            ),
+        ];
+        for (snapshot, owner, row, whose) in cases {
+            let mut view = bench.view(snapshot);
+            view.owner = Some(owner);
+            view.selected = Some(row);
+            bench.key(&mut view, KeyCode::Char('v'));
+            assert_eq!(view.selected, Some(row));
+            let _ = bench.emit.take();
+            for code in ['e', 'W', 'n'] {
+                assert_eq!(bench.key(&mut view, KeyCode::Char(code)), Handled::Consumed);
+                let actions = bench.emit.take();
+                assert!(actions.is_empty(), "`{code}` on {whose}'s: {actions:?}");
+                assert!(matches!(view.mode, Mode::Browse), "`{code}` opened no form");
+                assert_eq!(
+                    view.notice,
+                    Some(Notice::Info(format!(
+                        "that requirement is {whose}'s: Enter goes there"
+                    ))),
+                    "`{code}` on {whose}'s"
+                );
+            }
+            bench.key(&mut view, KeyCode::Char('a'));
+            assert!(matches!(view.mode, Mode::NewArea(_)), "`a` is unchanged");
+        }
+
+        // The owner's own card, and an item card (its covered requirement's, as before).
+        for (row, id) in [
+            (Row::Requirement(ids::REQ_DRV_1), ids::REQ_DRV_1),
+            (FIX_1_ROW, ids::REQ_DRV_1_1),
+        ] {
+            let mut view = agy_view(&bench, snapshot.clone(), row);
+            bench.key(&mut view, KeyCode::Char('v'));
+            bench.key(&mut view, KeyCode::Char('e'));
+            assert!(
+                matches!(&view.mode, Mode::Requirement(form) if matches!(form.target, super::FormTarget::Amend { id: got, .. } if got == id)),
+                "{row:?}: {:?}",
+                view.mode
+            );
+        }
+    }
+
+    /// R1 F2: a rebound `Enter` is named by the refusal; with none bound it says whose alone.
+    #[tokio::test]
+    async fn the_refusal_names_the_key_that_goes_there() {
+        let (snapshot, mut bench) = bench().await;
+        let from = Row::From {
+            child: ids::REQ_DRV_1,
+            parent: ids::REQ_PLT_1,
+        };
+        bench.keys =
+            crate::keys::load_str("version = 1\n[requirements]\nopen = \"f3\"\n").expect("loads");
+        let open = bench.keys.label(
+            views::WORKSPACES_REQUIREMENTS,
+            crate::keys::Act::RequirementsOpen,
+        );
+        assert_eq!(open.as_deref(), Some("F3"));
+        let mut view = agy_view(&bench, snapshot.clone(), from);
+        bench.key(&mut view, KeyCode::Char('v'));
+        bench.key(&mut view, KeyCode::Char('e'));
+        assert_eq!(
+            view.notice,
+            Some(Notice::Info(
+                "that requirement is @platform's: F3 goes there".to_owned()
+            ))
+        );
+
+        bench.keys =
+            crate::keys::load_str("version = 1\n[requirements]\nopen = []\n").expect("loads");
+        let mut view = agy_view(&bench, snapshot, from);
+        bench.key(&mut view, KeyCode::Char('v'));
+        bench.key(&mut view, KeyCode::Char('e'));
+        assert_eq!(
+            view.notice,
+            Some(Notice::Info("that requirement is @platform's".to_owned()))
+        );
+    }
+
+    /// R1 L6: a restore whose row the read no longer holds moves neither the view nor the
+    /// cursor; a bare `graph` ends the filter's typing as a row restore does.
+    #[tokio::test]
+    async fn a_failed_restore_keeps_the_view_and_a_bare_graph_ends_the_filter_typing() {
+        let (snapshot, bench) = bench().await;
+        let gone = Row::Split {
+            parent: ids::REQ_ENT_1,
+            child: ids::REQ_DRV_1_2,
+        };
+        let cursor = format!("graph|{}", gone.cursor(None));
+        let mut view = bench.view(snapshot.clone());
+        let at = view.selected;
+        assert!(!view.restore_row(&cursor, &bench.ctx()));
+        assert_eq!(view.view, View::Tree, "the view stays");
+        assert_eq!(view.selected, at, "the cursor stays");
+
+        let mut view = bench.view(snapshot);
+        bench.key(&mut view, KeyCode::Char('/'));
+        bench.typed(&mut view, "STO");
+        assert!(matches!(view.mode, Mode::Filter { .. }));
+        assert!(view.restore_row("graph", &bench.ctx()));
+        assert_eq!(view.view, View::Graph);
+        assert!(matches!(view.mode, Mode::Browse), "the typing ended");
+        assert_eq!(view.filter, "STO", "the filter stays applied");
     }
 }

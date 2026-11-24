@@ -83,7 +83,8 @@ the canvas work as in the tree.
   `W` act on what is highlighted); a node row is kept as it is, so `v` `v` without a move lands on the exact row
   (a `↳` row under its own requirement, not the item's first citation). A walk in the graph sets `selected` to the
   node's first row in walk order (`Placed.row`). Leaving the graph puts the cursor through M1's `put_cursor`
-  (`unhide`: opens folds and drops a filter that would hide the row). No new cursor state.
+  (`unhide`: opens folds and drops a filter that would hide the row). No new cursor state. In the graph a link
+  card's detail and writes are the card's (R1 F2: another owner's card refuses `n`, `e`, `W` with a notice).
 - **D6 — Moving between nodes without pan keys.** `list.down`/`list.up`/`list.top`/`list.bottom` (`j`/`k`/`g`/`G`
   and their arrows) walk the graph's nodes in walk order (= the tree's order), clamped, as the Runs pane's flow
   walks steps in list order (`RunsNextStep` then `sync_graph`). The same focus rule as the tree: with the detail

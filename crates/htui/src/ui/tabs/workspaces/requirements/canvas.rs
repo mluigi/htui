@@ -35,7 +35,7 @@ const MARGIN: f64 = 1.0;
 const WITHDRAWN: &str = "withdrawn";
 
 /// The title of a parent no entry of this workspace holds.
-const ANOTHER_WORKSPACE: &str = "another workspace";
+pub(crate) const ANOTHER_WORKSPACE: &str = "another workspace";
 
 /// D2: one node's card. The border is the cursor's when rataflow draws the node selected.
 #[derive(Debug, Clone, PartialEq)]
