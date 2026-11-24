@@ -1932,31 +1932,16 @@ where
         workspace: Option<WorkspaceId>,
         workflow: Option<htui_core::model::TargetId>,
     ) -> Result<htui_core::model::ResolvedTarget, EngineError> {
-        let (project_level, workspace_level) = if project.owner_workspace_id.is_some() {
-            (None, project.target_id)
-        } else {
-            let scope_row = match workspace {
-                Some(workspace) => {
-                    htui_core::store::WorkerStore::scope_project(self.parts.store, workspace)
-                        .await?
-                }
-                None => None,
-            };
-            let scope_target = match scope_row {
-                Some(scope_row) => self.project_row(scope_row).await?.target_id,
-                None => None,
-            };
-            (project.target_id, scope_target)
-        };
-        Ok(htui_core::model::resolve_target(
-            &htui_core::model::TargetLevels {
-                item: item.target_id,
-                workflow,
-                project: project_level,
-                workspace: workspace_level,
-                settings: htui_core::model::default_target_in(&self.parts.app)?,
-            },
-        ))
+        // MOD-44 M3 P46: the one cascade, so the pre-enqueue filters never disagree with it.
+        crate::target::resolve::cascade(
+            self.parts.store,
+            &self.parts.app,
+            item,
+            project,
+            workspace,
+            workflow,
+        )
+        .await
     }
 
     /// MOD-130 M2 P11: the project row `id`, `NotFound` when it is gone.
