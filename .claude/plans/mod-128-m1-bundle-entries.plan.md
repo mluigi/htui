@@ -14,6 +14,21 @@ request; a sixth Skills-tab view, two acts, one key stack)
 None blocking. Every open design point is decided below as a shared decision; the ones a maintainer may want to
 revisit at the gate are D6 (collision rule), D7 (owned rows refuse generic attachment) and D8 (project-only switches).
 
+From the fact-check (non-blocking; the plan proceeds with the stated default):
+
+- **Q1 - Serena's agent interface.** A fresh `SERENA_HOME` writes Serena's config template, whose
+  `agent_interface` is `REPL`: only `serena_repl`, `initial_instructions` and `activate_project` are published.
+  The per-operation tools (reads: `activate_project`, `find_declaration`, `find_file`, `find_implementations`,
+  `find_referencing_symbols`, `find_symbol`, `get_current_config`, `get_diagnostics_for_file`,
+  `get_symbols_overview`, `initial_instructions`, `list_dir`, `list_memories`, `read_file`, `read_memory`,
+  `search_for_pattern`; edits: `create_text_file`, `delete_memory`, `edit_memory`, `execute_shell_command`,
+  `insert_after_symbol`, `insert_before_symbol`, `onboarding`, `rename_memory`, `rename_symbol`, `replace_content`,
+  `replace_in_files`, `replace_symbol_body`, `safe_delete_symbol`, `write_memory`) appear only with
+  `--agent-interface tools`. Should the `mcp` part add `--agent-interface tools` and fill those two lists?
+  **Default in this plan:** no flag, both lists empty (an unverified surface stays empty, as D3 says).
+- **Q2 - Version floors.** Graphify's `min` is `0.9.119` (where `GRAPHIFY_BACKEND=none` exists; the box here has
+  0.9.63, which ignores it) and Headroom's `0.44.0` (the verified release). Raise or lower them? Data only in M1.
+
 ## Summary
 
 M1 makes the four code-context tools real Toolbox entries. A compiled catalogue (`model/bundles.json`) declares each
@@ -68,21 +83,36 @@ run.
     `get_dependents`, `get_file_summary`, `get_symbol_source`, `read_file`, `search_symbols`, `search_text`; edit tools
     = the full-only edit names `apply_code_action`, `batch_edit`, `edit_file`, `edit_symbol`, `fix_all_in_file`,
     `inline_symbol`, `move_symbol`, `rename_symbol`, `safe_delete_symbol`, `write_file`; excerpt `gortex context -f
-    json` (ANA-39 §7.6); no hygiene (`GORTEX_TOOLS` stripping is MOD-178's). Parts `mcp` (`gortex mcp --tools
-    readonly,-ask`, server name `gortex`), `daemon`, `binary` (probe `gortex`).
-  - **serena**: role `reader`; default `off`; install `serena`; version from `2.1.0`; hygiene env
-    `SERENA_HOME={htui_data}/serena`. Parts `mcp` (`serena start-mcp-server`, plus the dashboard-off and `CHAR_COUNT`
-    flags only if the fact-check verifies their spelling) and `binary`.
-  - **graphify**: role `architecture`; default `off`; install `graphify`; hygiene env `GRAPHIFY_BACKEND=none`, args
-    `--code-only --no-label --out {htui_cache}/graphify` (its build command, ANA-39 §7.4). Parts `mcp`
-    (`graphify-mcp`, no args, env `GRAPHIFY_BACKEND=none`) and `binary`.
-  - **headroom**: role `compressor`; default `off`; install `headroom`; no languages; hygiene env
-    `HEADROOM_OFFLINE=1`, `DO_NOT_TRACK=1`, `HEADROOM_UPDATE_CHECK=off`. Parts `mcp` (`headroom mcp serve` with those
-    three) and `binary`. Never a proxy part (ANA-39 Q3).
+    json` (ANA-39 §7.6; `gortex context` also requires `-t <task>`, which the run supplies, so the catalogue holds
+    args `["context","-f","json"]` only); no hygiene (`GORTEX_TOOLS` stripping is MOD-178's). Languages: all 14 of
+    `skill_language::known()` (C20). Parts `mcp` (`gortex mcp --tools readonly,-ask`, server name `gortex`),
+    `daemon`, `binary` (probe `gortex`).
+  - **serena**: role `reader`; default `off`; install `serena`; version from `2.1.0` (`below` null); hygiene env
+    `SERENA_HOME={htui_data}/serena`. Languages (C21): `c`, `cpp`, `csharp`, `go`, `java`, `javascript`,
+    `markdown`, `python`, `rust`, `shell`, `toml`, `typescript`, `yaml` (no `sql`). Parts `mcp` (`serena
+    start-mcp-server --enable-web-dashboard False`; the flag takes a value; there is **no** token-estimator flag,
+    `CHAR_COUNT` is Serena's config default, so no such arg) and `binary`. `expected_tools`/`edit_tools` stay
+    **empty**: which names Serena publishes depends on its agent interface (a fresh `SERENA_HOME` config defaults to
+    `REPL`, which publishes only `serena_repl`, `initial_instructions`, `activate_project`); see Q1.
+  - **graphify**: role `architecture`; default `off`; install `graphify`; version from `0.9.119` (`below` null; the
+    release where `GRAPHIFY_BACKEND=none` is verified, it is absent in 0.9.63); hygiene env `GRAPHIFY_BACKEND=none`,
+    args `--code-only --out {htui_cache}/graphify` (flags of its build command `graphify extract <path>`, ANA-39
+    §7.4; `--no-label` is **not** an `extract` flag, C22). Languages (C22): `c`, `cpp`, `csharp`, `go`, `java`,
+    `javascript`, `python`, `rust`, `shell`, `sql`, `typescript`, `yaml`. Expected tools: `get_community`,
+    `get_neighbors`, `get_node`, `get_pr_impact`, `get_section`, `god_nodes`, `graph_stats`, `list_prs`,
+    `query_graph`, `shortest_path`, `triage_prs`; edit tools none. Parts `mcp` (`graphify-mcp`, no args, env
+    `GRAPHIFY_BACKEND=none`) and `binary`.
+  - **headroom**: role `compressor`; default `off`; install `headroom`; version from `0.44.0` (`below` null); no
+    languages; hygiene env `HEADROOM_OFFLINE=1`, `DO_NOT_TRACK=1`, `HEADROOM_UPDATE_CHECK=off`. Expected tools
+    `headroom_compress`, `headroom_retrieve`, `headroom_stats` (`headroom_read` only under `HEADROOM_MCP_READ=on`,
+    not set); edit tools none. Parts `mcp` (`headroom mcp serve` with those three) and `binary`. Never a proxy part
+    (ANA-39 Q3).
+  - Every entry has a `version` (D2's `min` is required): the `min` is the release the fact-check verified, `below`
+    null where no ceiling is known.
   - MCP parts' `allow`/`deny` stay empty (pre-approval is MOD-177's, the deny set MOD-178's). Graphify's graph path
     and Serena's project/context are run-time (ANA-39 phase 3); both entries are off by default and reach no run.
-    Languages and the optional entries' tool lists come from the fact-check (C20-C22); an unverified list stays
-    empty ("no surface check" for M2).
+    Languages and the optional entries' tool lists come from the fact-check (C20-C23, see "Verified claims"); an
+    unverified list stays empty ("no surface check" for M2).
 - **D4 - Part kinds are a closed vocabulary in code; tools are data** (MOD-179 D3's rule).
   `enum BundlePartKind { McpServer { server: PartServer }, Daemon, Binary { probe: String } }` (serde tag `kind`).
   Only `mcp_server` has a Toolbox kind today, so only it becomes a row and only it is switchable. `daemon` and
@@ -159,6 +189,11 @@ run.
   `crates/htui/src/ui/tabs/skills/tools.rs`, for the nine-word `VOCABULARY` of `the_tool_installer_names_no_tool`;
   asserts `swept > 0`. So `store/bundle/conformance.rs` (feature-gated, not `#[cfg(test)]`) takes every name from
   `bundled()`; literal pins live in `#[cfg(test)] mod tests` blocks and under `tests/`. `bundles.json` is data.
+  - The stem rule also picks up the unrelated `crates/htui-orch/src/target/bundle.rs` (clean today, swept harmlessly).
+  - `tree_files()` collects every `.json` under `crates/`, so `bundles.json` (under `src/`) is read by the
+    `src/`-scoped sweeps `the_installer_names_no_vendor`, `the_spawn_path_names_no_billing_variable`,
+    `the_auth_flow_names_no_vendor_or_method` and the forbidden-literal one: the catalogue must hold none of their
+    vocabularies (it holds none in D3).
 - **D13 - Migration `0056_bundle.sql`.** Next free after `0055_workspace_components.sql`. It renumbers at
   `scripts/hr collect` if a sibling lands first, and that moves T3's pins.
   ```sql
@@ -200,12 +235,12 @@ run.
 | Narrow online-only trait | `htui-core/src/store/component_kind.rs:1-70` | `fn .. -> impl Future<Output = Result<T>> + Send`, sentences shared |
 | Own conformance list + runner | `store/component_kind/conformance.rs:1-100`; runners `htui-core/tests/it/component_kind_store.rs`, `htui-store/tests/it/pg_component_kinds.rs` | `*_CASES`, boxed arms, one store per case |
 | Seed at bootstrap, lock only when owed | `htui-store/src/pg/mod.rs:846-863`; `pg/component_kind.rs:220-236` | lock-free check, lock, re-read, apply |
-| Mem child module over `State` | `store/mem/component_kind.rs:1-75`; `mem.rs:745-763` (`from_demo` literal + seeding call) | `self.read`/`self.write` closures |
-| Owned-row refusals | Pg `pg/write.rs:8394` (update), `:8470` (delete), `:8105` (attach facts); Mem `mem.rs:5459`, `:5499`, `:6116` | check before the write, `StoreError::Constraint(sentence)` |
+| Mem child module over `State` | `store/mem/component_kind.rs:1-75`; `mem.rs:650-763` (`from_demo` at `:650`, its `State` literal `:651-754`, seeding call `:762`) | `self.read`/`self.write` closures |
+| Owned-row refusals | Pg `pg/write.rs:8394` (update), `:8470` (delete), `set_skill_binding` `:7956` with its facts at `:8105`; Mem `mem.rs:5459`, `:5499`, `set_skill_binding` `:5991` with its facts at `:6116` | check before the write, `StoreError::Constraint(sentence)` |
 | Online-only serve module | `crates/htui/src/component_kind_settings.rs:1-101` | `Failed { message: sentence }` on `Constraint` |
 | Skills snapshot | `crates/htui/src/skills.rs:271-335` | read order comment, one read per event |
 | Browse-only view | `crates/htui/src/ui/tabs/skills/env_presets.rs` (browse half), `mod.rs:76-182` | view enum, chips, stacks, hints through `Keys` |
-| Key stack + acts | `keys/views.rs:965-978`; `keys/catalogue.rs:2019-2035`, `:3404` (`position`), `:3812` (277) | rows, `ALL`, `position`, counts |
+| Key stack + acts | `keys/views.rs:965-978`; `keys/catalogue.rs:2019-2035`, `:3405` (`position`), `:3812` (277), `SHADOWING` `:2920-2944` | rows, `ALL`, `position`, counts, a view letter over the layout's |
 | Vendor sweep | `htui-agent/tests/extensibility.rs:340-394` | identifier-bounded, production half |
 
 ## Files to Change
@@ -216,12 +251,13 @@ run.
 | T2 | `htui-core/src/store/{bundle.rs,bundle/conformance.rs,mem/bundle.rs}` (CREATE), `store/mod.rs`, `store/mem.rs`; `htui-core/tests/it/{bundle_store.rs (CREATE),main.rs}` | CREATE/UPDATE |
 | T3 | `htui-store/migrations/0056_bundle.sql`, `htui-store/src/pg/bundle.rs`, `htui-store/tests/it/pg_bundles.rs` (CREATE); `pg/{mod,write}.rs`, `writer.rs`, `.sqlx/query-*.json`; `tests/it/{main,migrations,connect,mcp_servers}.rs`; `htui-core/src/store/conformance.rs` (tolerance, C15) | CREATE/UPDATE |
 | T4 | `htui/src/{skills,store_worker}.rs`; `SkillsSnapshot` literal sites in `htui/src/ui/tabs/skills/{attach,library,mcp}.rs` | UPDATE |
-| T5 | `htui-core/src/store/mem.rs` (`from_demo` seeds), `htui/src/ui/tabs/skills/mcp.rs` (marker); tests reading the demo's server list (C16: `htui/tests/it/skills.rs`, maybe `htui-mcp/tests/it/tools_toolbox.rs`, `htui-orch` graph tests); moved `htui/tests/it/snapshots/it__skills__*.snap` | UPDATE |
+| T5 | `htui-core/src/store/mem.rs` (`from_demo` seeds), `htui/src/ui/tabs/skills/mcp.rs` (marker); tests reading the demo's server list (C16: `htui/src/skills.rs` in-module tests, `htui/tests/it/skills.rs` MCP tests); moved `htui/tests/it/snapshots/it__skills__*.snap` | UPDATE |
 | T6 | `htui/src/ui/tabs/skills/tools.rs` (CREATE), `ui/tabs/skills/mod.rs`, `htui/src/keys/{catalogue,views,stack}.rs`, `docs/htui-keys.md`, `htui/tests/it/{skills,keys}.rs`, new and moved `it__skills__*`/`it__templates__*` snapshots | CREATE/UPDATE |
 
 **Independence (decided by file sets).** Every task compiles against the previous one (T2 needs T1's model, T3
 T2's trait, T4 T3's `Writer` impl, T6 T4's snapshot). Hidden couplings: `store/mem.rs` (T2, T5); `skills/mcp.rs`
-(T4 literal site, T5 marker); snapshots move in T5 (demo server rows) and again in T6 (chip line); conformance
+(T4 literal site, T5 marker); `htui/src/skills.rs` (T4 code, T5 moves its demo-list tests); `keys/catalogue.rs`'s
+`SHADOWING` (T6, for `p`); snapshots move in T5 (demo server rows) and again in T6 (chip line); conformance
 tolerance (T3) must land before demo seeding (T5), since the main Mem `CASES` factory is `MemStore::demo()`
 (`htui-core/tests/it/mem_store.rs:13`); count pins `TABLES` 69 and `Pending(55)` (T3), `CATALOGUE` 277 and
 `views.len()` 122 (T6). **Lane: T1 → T2 → T3 → T4 → T5 → T6, serial on one checkout**; no split is worth a worktree.
@@ -316,8 +352,9 @@ tolerance (T3) must land before demo seeding (T5), since the main Mem `CASES` fa
   - `State::{update_mcp_server, delete_mcp_server}` (`mem.rs:5459`, `:5499`) and `State::set_skill_binding`
     (`:6116`, for `BindingRef::McpServer`) refuse owned rows (D7) before any other change. A user row behaves as
     today.
-  - `State::delete_project` (`:7182`) drops the project's switches, and `delete_project_leaves_no_row_in_any_map`
-    covers the new map.
+  - `State::remove_project` (`:7197`, the removal both `State::delete_project` `:7182` and `delete_workspace`'s
+    scope row `:7123` go through) drops the project's switches, and `delete_project_leaves_no_row_in_any_map`
+    (`:20116`) covers the new map.
   - `MemStore::seed_bundled_bundles()` (`cfg(feature = "demo")`) is added but **not** called (T5 wires it).
 - **Conformance** (`BUNDLE_CASES`, bound `S: BundleStore + WriteStore`; names read from `bundled()`, plus a test
   entry with neutral words, e.g. `fifth`/`fifth-mcp`, built in code; each case first calls the idempotent
@@ -334,7 +371,9 @@ tolerance (T3) must land before demo seeding (T5), since the main Mem `CASES` fa
   8. `switches_list_in_project_entry_part_order`; 9. `deleting_a_project_drops_its_switches`;
   10. `a_fifth_entry_needs_no_code` (bundled + test entry seeds, lists five, `effective` answers it: the PRD's
      "0 lines of `src/`" metric).
-  Runner `htui-core/tests/it/bundle_store.rs`: `run_all_bundles(|| async { MemStore::demo() })`.
+  Runner `htui-core/tests/it/bundle_store.rs`: `run_all_bundles(|| async { MemStore::demo() })`, plus a
+  `bundle_case_list_is_ten` count-and-unique pin (the `component_kind_case_list_is_ten` precedent in
+  `component_kind_store.rs`).
 - **Check**:
   ```bash
   cargo test -p htui-core --all-features --lib store::
@@ -366,7 +405,7 @@ tolerance (T3) must land before demo seeding (T5), since the main Mem `CASES` fa
   - `delete_mcp_server` (`:8470`): `SELECT entry FROM bundle_part WHERE mcp_server_id = $1 FOR SHARE` in the
     transaction, before the delete, gives `bundle_part_never_deletes`. A `23001` on `fk_bundle_part_server` maps to
     the same sentence.
-  - `set_skill_binding` (before `:8105`'s facts): for `BindingRef::McpServer`, the owner gives
+  - `set_skill_binding` (`:7956`, before `:8105`'s facts): for `BindingRef::McpServer`, the owner gives
     `bundle_part_never_attaches`.
   - Each new query is a `.sqlx` entry (scratch-DB recipe in `docs/hr-sandbox.md` §sqlx, a migrated `htui_sqlx`, never
     the empty `htui` DB; `--all-targets --all-features`).
@@ -382,23 +421,29 @@ tolerance (T3) must land before demo seeding (T5), since the main Mem `CASES` fa
     - `a_project_delete_cascades_its_switches`.
   - `migrations.rs`: `migration_0056_creates_the_bundle_tables` (columns, the four named constraints,
     `NULLS NOT DISTINCT` refusing a second entry switch).
-- **Pins that move** (claim C10): `migrations.rs` — the `TABLES` doc (`~:45`) and list (after `:138`) gain the three
-  tables; the applied list and message (`:160-191`, "… and MOD-128 M1's 0056_bundle.sql"); `TABLES.len()` 69 → 72
-  (`:208-209`) and messages `:229`, `:234`, `:251`; `Pending(55)` `:4811`, `:4912`; `MigrationsPending(55)` `:4921`,
-  `:4944`; their "fifty-five" messages `:4812`, `:4913`, `:4922`, `:4945`; `_sqlx_migrations` 55 `:5095-5097`.
-  `connect.rs` — `Pending(55)` `:140`, `:241`; "fifty-five" texts `:141`, `:155-157`, `:242-243`.
+- **Pins that move** (claim C10): `migrations.rs` — the `TABLES` doc ("The 69 tables" `:25`, the per-migration
+  list `:40-45`) and list (after `:138`) gain the three tables; the applied list and message (`:160-191`, "… and
+  MOD-128 M1's 0056_bundle.sql"); `TABLES.len()` 69 → 72 (`:208-209`) and messages `:229`, `:235` ("the 69
+  tables"), `:251`; `Pending(55)` `:4811`, `:4912`; `MigrationsPending(55)` `:4921`, `:4944`; their "fifty-five"
+  messages `:4812`, `:4913`, `:4922`, `:4945`; `_sqlx_migrations` 55 `:5095-5097`. `connect.rs` — `Pending(55)`
+  `:140`, `:241`; `pending, 55` `:155`; "fifty-five" texts `:141`, `:156-157`, `:242-243`. No other crate pins the
+  count (`MigrationsPending(2)`/`(3)` in `htui/src/{qdrant_cmd,state_cmd}.rs` are synthetic).
 - **Tolerance for seeded part rows** (claim C15). A bootstrapped Pg store now holds four `mcp_server` rows.
   - Every existing assertion over the **whole** `mcp_servers()` list or its length moves to a filtered list: a
-    helper `user_servers(list)` drops names in `bundled()`'s parts. Known sites:
-    - `htui-core/src/store/conformance.rs:18877`, `:18941`, `:18952`, `:18998`, `:19194`, `:19352`, `:19395`,
-      `:19790`, `:19819`, `:20726`;
-    - `htui-store/tests/it/mcp_servers.rs:302`.
-  - The fact-check completes the list. No expected value changes otherwise.
+    helper `user_servers(list)` drops names in `bundled()`'s parts. The complete set (fact-checked over every
+    `mcp_servers()` call in the workspace):
+    - `htui-core/src/store/conformance.rs:18877` (empty), `:18941` (name order), `:18998` (len 4), `:19194` (ids),
+      `:19352` (empty), `:19395` (`== [kept]`), `:20726` (ids);
+    - `htui-store/tests/it/mcp_servers.rs:302` (names `["local","remote"]`).
+  - Unchanged, because they look a row up by id or compare a before/after count: `conformance.rs:18952`, `:19790`,
+    `:19819`; `htui-mcp/tests/it/tools_toolbox.rs:241`, `:445`; `htui-orch/src/graph.rs:1973` (production lookup).
+    No `.snap` in `htui-store` lists servers; `migrations.rs:10271` counts `mcp_server` on a raw `run_to(42)` schema
+    (no bootstrap) and does not move. No test creates a server named `gortex`/`serena`/`graphify`/`headroom`.
 - **Check**:
   ```bash
   cargo test -p htui-store --all-features --test it -- pg_bundles:: migrations:: connect:: pg_conformance:: mcp_servers:: skill_attachments::
   cargo test -p htui-core --all-features --test it -- mem_store:: bundle_store::
-  (cd crates/htui-store && cargo sqlx prepare --check)
+  (cd crates/htui-store && DATABASE_URL=postgres://postgres@localhost:5439/htui_sqlx cargo sqlx prepare --check -- --all-targets --all-features)   # htui_sqlx migrated per docs/hr-sandbox.md
   cargo check --workspace --all-targets --all-features
   # clippy, featured and featureless, on htui-store and htui-core
   bash scripts/gate.sh --only doc
@@ -457,14 +502,22 @@ tolerance (T3) must land before demo seeding (T5), since the main Mem `CASES` fa
   - snapshot `it__skills__mcp_part_marker`.
   - Run the full `htui` insta suite. Every moved snapshot is read and accepted only when the diff is the demo's four
     part rows (or their count).
-  - Re-run `mem_store::`, `bundle_store::` and the demo-reading tests of C16 (`htui-mcp` `tools_toolbox::`,
-    `htui-orch` `graph::`), and adjust only list or count expectations through `user_servers`.
+  - Re-run `mem_store::` and `bundle_store::`, and adjust only list, count or cursor-step expectations (C16). The
+    demo-list readers that move, the seeded names sorting `gortex` < `graphify` < `headroom` < `serena`:
+    - `htui/src/skills.rs` tests: `create_edit_delete_an_mcp_server` (`:1979`, empty after the delete) and
+      `the_snapshot_lists_servers_and_their_bindings` (`:2029` "the demo holds no server", `:2046-2050` names
+      `["build","docs"]`);
+    - `htui/tests/it/skills.rs` (the `servers()` helper `:2286` lists all): `create_a_stdio_server_through_the_form`
+      (`:2299` empty state "no MCP servers", `:2325` one row), `a_literal_secret_is_refused_inline` (`:2383`,
+      `:2401`), `deleting_a_server_names_its_bindings` (`:2535` len 2, `:2540`), `mcp_servers` (`:2592`: `j` from
+      `docs` now lands on `gortex`, not `wiki`), `a_landing_delete_leaves_another_servers_form_open` (`:3327`).
+    - `htui-mcp` `tools_toolbox::` and `htui-orch` `graph::` only confirm (lookups by id or name, no change).
 - **Check**:
   ```bash
   cargo test -p htui-core --all-features --test it -- mem_store:: bundle_store::
   cargo test -p htui-core --all-features --lib store::
   cargo test -p htui --features testkit --test it skills::
-  cargo test -p htui --features testkit --lib ui::tabs::skills::
+  cargo test -p htui --features testkit --lib -- skills::   # substring: src/skills.rs tests and ui::tabs::skills::
   cargo test -p htui-mcp --all-features --test it tools_toolbox::
   cargo test -p htui-orch --all-features --lib graph::
   cargo test -p htui --features testkit --test it   # the whole it binary = the full insta run; read each .snap.new, then accept
@@ -502,7 +555,11 @@ tolerance (T3) must land before demo seeding (T5), since the main Mem `CASES` fa
   - The `SkillsTab` doc lists six views.
 - **Keys**: `keys/catalogue.rs` — `Act::{SkillsToolsToggle, SkillsToolsProject}` rows in `[skills]`
   (`tools_toggle`, `tools_project`), `ALL` and `position` (277, 278), `assert_eq!(CATALOGUE.len(), 279)` (`:3812`),
-  the `SkillsSwitchView` doc names six views, a `skills_tools_keys_are_space_and_p` test. `keys/views.rs` —
+  the `SkillsSwitchView` doc names six views, a `skills_tools_keys_are_space_and_p` test. `p` is also
+  `layout.next_preset`'s default (`:2668-2674`), and `LAYOUT` is `Layer::all(Context::Layout)` (`views.rs:191`), so
+  `SHADOWING` (`:2920-2944`) gains `(Act::SkillsToolsProject, Act::LayoutNextPreset)` under MOD-115 M2 D4a's
+  comment ("a view's own letter wins over the layout's"), as `RunsPromote` and `PromptPrevTemplate` have. `space` is
+  free in the stack (its only defaults are `workspaces.start_stop` and `choice.toggle`). `keys/views.rs` —
   `TOOLS_BROWSE` (`Layer::view(Context::SkillsLibrary, &[Act::SkillsToolsToggle, Act::SkillsToolsProject])`,
   `SKILLS_SWITCH`, `Layer::only(Common, &[Reload])`, `LIST`, `PANE_SCROLL`, `LAYOUT`, `HISTORY`, `GLOBAL`, or the
   context the clash tests accept), the all-stacks list, the stack-to-file table (`SKILLS_TAB_RS` source),
@@ -569,34 +626,48 @@ tolerance (T3) must land before demo seeding (T5), since the main Mem `CASES` fa
 - [ ] The Tools view lists entries and parts, switches them for a chosen project, and every key is configurable.
 - [ ] No resolver, freeze, launch or prompt change (D9). The gate is green, or fails only on a named known flake.
 
-## Claims to verify
+## Verified claims
 
-| # | Claim | Where |
-|---|---|---|
-| C1 | `BindingKind`/`BindingRef` hold Skill, McpServer, Command, EnvPreset only | `htui-core/src/model/skill.rs:40-127` |
-| C2 | `ProjectType.coding` exists; `Project.project_type` is the type slug; `WriteStore::project_types` and `ReadStore::project(id)` exist | `model/hierarchy.rs:71`, `:98-121`; `store/traits.rs:207`, `:1580` |
-| C3 | `ComponentKindStore` is the narrow-trait precedent on MemStore, PgStore, `Writer` only, with its own `COMPONENT_KIND_CASES` | `store/component_kind.rs:1-45`; `store/component_kind/conformance.rs:31-42` |
-| C4 | `PgStore::bootstrap` runs `seed_if_empty` then `seed_component_catalogue`; it runs from `connect_with`, `connect_headless`, `apply_migrations`; read-only connects skip it | `htui-store/src/pg/mod.rs:274`, `:315`, `:422`, `:852-863` |
-| C5 | `MemStore::from_demo` applies the bundled component catalogue at `:762`; the main Mem conformance factory is `MemStore::demo()` | `store/mem.rs:745-763`; `htui-core/tests/it/mem_store.rs:13` |
-| C6 | `update_mcp_server`/`delete_mcp_server`/`set_skill_binding` locations; Mem `State::delete_project` and its every-map test | Pg `pg/write.rs:8394`, `:8470`, `:8105`; Mem `mem.rs:5459`, `:5499`, `:6116`, `:7182`, test `:20116` |
-| C7 | `check_attachment`/`check_entry_attachment` and the 5 `BindingFacts {` literal sites; D7 needs none of them | `store/traits.rs:4659`, `:4719`; `command.rs:439`, `mcp.rs:1065`, `mem.rs:6116`, `graph.rs:2050`, `pg/write.rs:8105` |
-| C8 | `mcp::tools_refusal` is private; `is_env_name`, `looks_secret` are `pub(crate)`; `new_mcp_server_refusal` is pub | `model/mcp.rs:190-447` |
-| C9 | `skill_language::known()` lists 14 names, including `rust`, `go`, `python`, `typescript` | `model/skill_language.rs:40`; `skill_languages.json` |
-| C10 | Latest migration is `0055_workspace_components.sql`; pins: `migrations.rs` `TABLES.len()` 69 (`:208-209`), `Pending(55)` `:4811`, `:4912`, `MigrationsPending(55)` `:4921`, `:4944`, `_sqlx_migrations` 55 `:5095-5097`; `connect.rs` `:140-141`, `:155-157`, `:241-243` | `git ls-files crates/htui-store/migrations`; search "Pending(55)", "fifty-five" |
-| C11 | Postgres 18 accepts `UNIQUE NULLS NOT DISTINCT` and sends `23001` for `ON DELETE RESTRICT` | scratch DB on :5439 |
-| C12 | A project-scoped table with `ON DELETE CASCADE` moves neither `DeleteReach` nor `pg_criteria.rs` `TABLES` (`:3944`) | MOD-117 M2 plan line 76 (OQ4); `pg/write.rs:9593` `delete_project` |
-| C13 | `the_tool_installer_names_no_tool`'s nine-word `VOCABULARY`, `names_identifier`, `production_half` (cut at `\n#[cfg(test)]\nmod tests {`) exist; `tree_files` scans `.rs` and `.json` under `crates/` | `htui-agent/tests/extensibility.rs:76-105`, `:350-394`, `:506-511` |
-| C14 | `tools.json` keys are `gortex`, `graphify`, `headroom`, `serena`; `spec.json` has those four `kind: path` tools | `htui-agent/src/install/tool/tools.json`; `box_probe/spec.json` |
-| C15 | Every assertion over the whole `mcp_servers()` list on a bootstrapped Pg store or demo Mem store (list in T3); none in `.snap` files of `htui-store` | search `.mcp_servers()` (20 hits) |
-| C16 | Which tests read the demo `MemStore`'s server list or count: `htui/tests/it/skills.rs:2287`, `htui-mcp/tests/it/tools_toolbox.rs:241`, `:445`, `htui-orch/src/graph.rs:1973` path | search after T5's wiring |
-| C17 | Skills tab: `View` has 5 variants; `ALL`/`VIEWS`/`next`/`prev`/`id`/`index` at `mod.rs:76-182`; `wants_requests` reads `Templates` and `Skills` | `htui/src/ui/tabs/skills/mod.rs:76-182`, `:403-408` |
-| C18 | Key pins: `CATALOGUE.len()` 277 (`catalogue.rs:3812`), last `position` 276 (`:3683`), `views.len()` 122 (`views.rs:3037`), `ENV_PRESETS_BROWSE` shape (`:965-978`), `keys/stack.rs:408`, `:628`, `prev_view_goes_back_and_wraps_over_five_views` (`tests/it/keys.rs:493`), `docs/htui-keys.md` pinned by `keys_file` (`tests/it/keys_file.rs:824-834`); `space` and `p` free in the new stack | files named |
-| C19 | `SkillsSnapshot {` literal sites: `skills.rs:331`, `attach.rs:1776`, `:1898`, `:1928`, `:2003`, `library.rs:2357`, `:4136`, `:4319`, `mcp.rs:1513` | search "SkillsSnapshot {" |
-| C20 | Gortex 0.64.11 languages (for `languages`); `gortex context -f json` is the excerpt form; the readonly preset publishes the 12 expected names and none of the 10 edit names | `gortex --help`/docs, without starting a daemon; `.claude/plans/mod-181.probes/T3-results.md` |
-| C21 | `serena start-mcp-server` is serena-agent 2.1.0's MCP entry point; spelling of its dashboard-off and token-estimator flags; `SERENA_HOME` honoured; Serena's languages | PyPI metadata or a scratch `UV_TOOL_DIR` install; upstream docs |
-| C22 | `graphify-mcp` is graphifyy's stdio MCP server (verified locally: `usage: python -m graphify.serve [--graph PATH] [--transport {stdio,http}] …`); `--code-only`, `--no-label`, `--out` belong to its build command; Graphify's languages | `graphify-mcp --help`, `graphify --help` |
-| C23 | `headroom mcp serve` is Headroom's stdio MCP server (verified locally: `--transport` stdio or http, default stdio); `HEADROOM_OFFLINE`, `DO_NOT_TRACK`, `HEADROOM_UPDATE_CHECK=off` are its documented switches | `headroom mcp serve --help`; ANA-39 §7.4 sources |
-| C24 | `Writer` has `Memory`/`Online` arms and an `impl ComponentKindStore for Writer` to sit beside | `htui-store/src/writer.rs:1113-1114`, `:2632` |
-| C25 | `component_kind_settings.rs` serve shape (writer or `Unreachable`, `Constraint` → `Failed`) and `MCP_REQUEST_NAMES` + `request_names_match_the_name_arms` in `skills.rs` | `htui/src/component_kind_settings.rs:43-101`; `htui/src/skills.rs:310` |
-| C26 | No `htui-orch`/`htui-mcp` source file needs an edit (no exhaustive match over a type this plan changes) | `cargo check --workspace` after T4 |
-| C27 | `advisory_xact_lock` helper exists for the seed's lock | `pg/write.rs:861` |
+Fact-check of `48e25c5a` on `hr/MOD-128` (rustc 1.98.1, Postgres 18.7 on :5439, gortex v0.64.11, graphifyy 0.9.63
+and headroom-ai 0.44.0 installed here; serena-agent 2.1.0 and graphifyy 0.9.119 read from their PyPI wheels, unpacked
+only). Tree facts were read through Gortex and `git grep`. Postgres facts come from a scratch database that was
+created and then dropped. Every amendment is already made in the sections above.
+
+| # | Claim | Verdict | Evidence |
+|---|---|---|---|
+| C1 | `BindingKind`/`BindingRef` hold Skill, McpServer, Command, EnvPreset only | verified | `model/skill.rs:40-49` (`BindingKind`), `:88-96` (`BindingRef`) |
+| C2 | `ProjectType.coding`; `Project.project_type` is the slug; `WriteStore::project_types`, `ReadStore::project` | verified | `model/hierarchy.rs:71`, `:97-121` (`ProjectType` `:99`, `coding` `:107`); `store/traits.rs:207` (`ReadStore` `:135-479`), `:1580` (`WriteStore` from `:488`) |
+| C3 | `ComponentKindStore` narrow trait on Mem, Pg, `Writer` only; own `COMPONENT_KIND_CASES` | verified | trait `store/component_kind.rs:38`; impls `mem/component_kind.rs:20`, `pg/component_kind.rs:326`, `writer.rs:2661`; `conformance.rs:31` `[&str; 10]`; `UsageSpy`/`SpyStore` implement only `WriteStore` |
+| C4 | `bootstrap` = `seed_if_empty` then `seed_component_catalogue`; called from `connect_with`, `connect_headless`, `apply_migrations`; read-only skips | verified | `pg/mod.rs:852-864`; callers `:274` (only when `UpToDate`), `:315`, `:422`; `connect_read_only` `:335` never calls it |
+| C5 | `from_demo` applies the component catalogue at `:762`; the Mem `CASES` factory is `MemStore::demo()` | falsified→amended | `:762` and `mem_store.rs:13` hold, but `from_demo` starts at `mem.rs:650`, and its `State` literal (the only one, since `State` derives `Default`) is `:651-754`, not `:745`. The anchors were corrected |
+| C6 | refusal sites; Mem `delete_project` and its every-map test | falsified→amended | Pg `:8394`, `:8470` and Mem `:5459`, `:5499` hold. `:8105`/`:6116` are the `BindingFacts` literals inside `set_skill_binding`, which starts at `:7956`/`:5991`. The removal both `delete_project` (`:7182`) and `delete_workspace`'s scope row (`:7123`) use is `State::remove_project` (`:7197`), so T2 now drops the switches there. The test at `:20116` holds |
+| C7 | `check_attachment`/`check_entry_attachment`; 5 `BindingFacts {` sites | verified | `store/traits.rs:4659`, `:4719`; `command.rs:439`, `mcp.rs:1065`, `mem.rs:6116`, `htui-orch/src/graph.rs:2050`, `pg/write.rs:8105` |
+| C8 | `tools_refusal` private; `is_env_name`, `looks_secret` `pub(crate)`; `new_mcp_server_refusal` pub | verified | `model/mcp.rs:349` `fn`, `:262`, `:226` `pub(crate)`, `:428` `pub fn`. `validate_mcp_name` (`:190`) refuses `htui`. `SECRET_WORDS` (`:212`) hits none of D3's env names |
+| C9 | `skill_language::known()` lists 14 including rust, go, python, typescript | verified | `skill_language.rs:40`; JSON keys c, cpp, csharp, go, java, javascript, markdown, python, rust, shell, sql, toml, typescript, yaml |
+| C10 | latest is `0055`; migration count pins | falsified→amended | Latest is `0055_workspace_components.sql`, so `0056` is next. Listed pins hold. Missed or off: the `TABLES` doc "The 69 tables" is at `:25` (not `~:45`); the message is at `:235` (not `:234`); `connect.rs:155` holds `pending, 55`. No other crate pins the count |
+| C11 | PG 18 accepts `UNIQUE NULLS NOT DISTINCT`; `ON DELETE RESTRICT` sends `23001` | verified | scratch DB `mod128_probe` on PostgreSQL 18.7: D13's DDL ran. A NULL-part switch skips `fk_bundle_switch_part` (MATCH SIMPLE). A second NULL-part row gives `23505 uq_bundle_switch`. `ON CONFLICT ON CONSTRAINT uq_bundle_switch DO UPDATE` upserts a NULL part. An unlinked part gives `23503 fk_bundle_switch_part`. Deleting the owned server gives `23001 fk_bundle_part_server`. A project delete cascades the switches. The DB was dropped |
+| C12 | a cascading project-scoped table moves neither `DeleteReach` nor `pg_criteria.rs` `TABLES` | verified | `pg_criteria.rs:3944` `[&str; 33]` lists only `DeleteReach` fields. The precedent is MOD-117 M2 plan line 77 (OQ4 `:735`). No test sweeps the schema for project FKs |
+| C13 | the tool sweep's `VOCABULARY`, `names_identifier`, `production_half`, `tree_files` (.rs and .json) | verified | `extensibility.rs:76-104`, `:350-391` (`[&str; 9]` `:352`), `:396`, `:506-511`. New couplings were added to D12: the stem rule also sweeps `htui-orch/src/target/bundle.rs`, which is clean, and `bundles.json` is read by three `src/`-scoped sweeps |
+| C14 | `tools.json` keys are the four; `spec.json` has them as `kind: path` | verified | `tools.json` keys gortex, graphify, headroom, serena; `spec.json` `tools.{gortex,graphify,headroom,serena}.kind == "path"`; `htui_agent::box_probe::spec::seed()` is `pub` (`spec.rs:141`) |
+| C15 | every whole-list `mcp_servers()` assertion on a bootstrapped Pg or demo Mem store | falsified→amended | 20 `.mcp_servers()` hits. Seven conformance sites move, plus `mcp_servers.rs:302`. `conformance.rs:18952` (find by id), `:19790` and `:19819` (before/after counts) do not. No `htui-store` `.snap` lists servers, and no test names a server after a tool |
+| C16 | which tests read the demo's server list | falsified→amended | `htui-mcp` `tools_toolbox.rs:241`, `:445` and `htui-orch` `graph.rs:1973` are id or name lookups and do not move. What does move: `htui/src/skills.rs` tests `:1979`, `:2029`, `:2046-2050`, and `htui/tests/it/skills.rs` `:2299`, `:2325`, `:2383`, `:2401`, `:2535`, `:2540`, `:2592` (the cursor step lands on `gortex`), `:3327`. T5's file set and checks were updated |
+| C17 | `View` has 5 variants; `ALL`/`VIEWS`/`next`/`prev`/`id`/`index`; `wants_requests` | verified | `skills/mod.rs:78-90`, `:116-172`, `VIEWS` `:175-181`, `wants_requests` `:403-408`. The chip line is in 14 snapshots, all `it__skills__*`/`it__templates__*` |
+| C18 | key pins; `space` and `p` free in the new stack | falsified→amended | The pins hold: `catalogue.rs:3812` 277, last `position` 276 `:3683`, `views.rs:3037` 122, `ENV_PRESETS_BROWSE` `:967`, `stack.rs:408`, `:628`, `keys.rs:493`, `keys_file.rs:824-834`. `space` is free. `p` is **not**: `layout.next_preset` defaults to `p` (`catalogue.rs:2668-2674`) and `LAYOUT = Layer::all(Context::Layout)` (`views.rs:191`) is in the stack. T6 now adds a `SHADOWING` entry under MOD-115 M2 D4a |
+| C19 | `SkillsSnapshot {` literal sites | verified | `skills.rs:331`, `attach.rs:1776`, `:1898`, `:1928`, `:2003`, `library.rs:2357`, `:4136`, `:4319`, `mcp.rs:1513`, and no other in `crates/` |
+| C20 | Gortex 0.64.11 languages; `gortex context -f json`; the readonly preset's 12 names and none of the 10 edit names | verified (data filled) | `gortex version` v0.64.11. Languages: all 14 (upstream `docs/languages.md` at tag v0.64.11, bespoke tier). `gortex context --help`: `-f markdown\|json`, and `-t/--task` is required (noted in D3). `mod-181.probes/T3-results.md:85`: the 145-name readonly list holds all 12. `:132` (full-only) holds all 10 edit names |
+| C21 | `serena start-mcp-server`; dashboard-off and token-estimator flag spellings; `SERENA_HOME`; languages | falsified→amended; tool lists unverifiable→left empty | From the serena-agent 2.1.0 wheel: `cli.py:302` `start-mcp-server` (stdio default `:340`); dashboard off is `--enable-web-dashboard False` (`:357-363`, takes a value). There is **no** token-estimator flag: `token_count_estimator` is a config key that defaults to `CHAR_COUNT` (`serena_config.py:914`), so it was dropped from D3. `SERENA_HOME` is honoured (`serena_config.py:66-78`). Languages: 13, no `sql` (`solidlsp/ls_config.py`). Tool names depend on `agent_interface`, and a fresh config's is `REPL`, so both lists stay empty (Q1) |
+| C22 | `graphify-mcp` stdio server; `--code-only`, `--no-label`, `--out` on its build command; languages | falsified→amended | `graphify-mcp --help` (0.9.63): stdio default. The build command is `graphify extract <path>`, with `--code-only` and `--out`. `--no-label` belongs to `cluster-only`/`label` and is silently ignored by `extract`, so it was removed. `GRAPHIFY_BACKEND=none` exists in 0.9.119 (`llm.py:3620-3644`) but is absent in 0.9.63, so `min` is 0.9.119. Languages c, cpp, csharp, go, java, javascript, python, rust, shell, sql, typescript, yaml (0.9.119 `detect.py:48-49`). 11 MCP tools, none of them an edit (0.9.119 `serve.py:3021-3166`) |
+| C23 | `headroom mcp serve` stdio; `HEADROOM_OFFLINE`, `DO_NOT_TRACK`, `HEADROOM_UPDATE_CHECK=off` | verified (data filled) | `headroom --version` 0.44.0; `headroom mcp serve --help`: `--transport [stdio\|http]` default stdio. Switches: `offline.py:1-20`, `telemetry/beacon.py:68,87`, `update_check.py:54-63`. Tools: `ccr/mcp_server.py:82-85` (compress, retrieve, stats; `headroom_read` only under `HEADROOM_MCP_READ=on`) |
+| C24 | `Writer` `Memory`/`Online` arms; `impl ComponentKindStore for Writer` | falsified→amended | The enum is at `writer.rs:70-75`. `:1113-1114` are `mcp_servers`'s arms. The impl is at `:2661`, not `:2632` |
+| C25 | `component_kind_settings.rs` serve shape; `MCP_REQUEST_NAMES` + its test in `skills.rs` | falsified→amended | `serve` `component_kind_settings.rs:43` (`Unreachable` `:46`, `Failed` `:96`) holds. `MCP_REQUEST_NAMES` is at `skills.rs:363`, not `:310`. `request_names_match_the_name_arms` is at `skills.rs:1764` |
+| C26 | no `htui-orch`/`htui-mcp` source edit | verified (by inspection; `cargo check` after T4 stays the proof) | `StoreRequest`/`StoreReply`/`SkillsSnapshot` live in `htui` only. Their exhaustive matches are `StoreRequest::name` (`store_worker.rs` ~`:2045`) and `try_serve` (`:3384`). `serve_queue` (`:3881`) and `failed_for` (`:4233`) have wildcards. No `StoreReply` routing match is outside the Skills views |
+| C27 | `advisory_xact_lock` helper | verified | `pg/write.rs:862` `pub(super) async fn advisory_xact_lock(conn, key: String)` (doc `:861`) |
+| E1 | `PgStore::bootstrap` at `pg/mod.rs:852`; `seed_component_catalogue` precedent | verified | `pg/mod.rs:852`; `pg/component_kind.rs:223` |
+| E2 | `mcp_server_name_key` refuses a person's same-named create (D6) | verified | `0042_mcp_server.sql:20` `CONSTRAINT mcp_server_name_key UNIQUE`; `pg/write.rs:2700` maps its `23505` |
+| E3 | `mcp_server` is not mirrored (D10) | verified | `cache/mod.rs:59` `MIRRORED_TABLES: [&str; 25]` has no `mcp_server`; cache has no `mcp_server` |
+| E4 | `snapshot()` reads through `Writer`; the read order comment (D11) | verified | `htui/src/skills.rs:271-339`; `mcp_servers()` read at `:328` |
+| E5 | every entry has a `version` (D2 makes `min` required) | falsified→amended | D3 gave no version for graphify or headroom. Each now has the version verified (0.9.119, 0.44.0), with `below` null (Q2) |
+| E6 | T3's `.sqlx` check runs as written | falsified→amended | `cargo sqlx prepare --check` needs `DATABASE_URL` on a migrated DB (`docs/hr-sandbox.md:227-240`). The line now sets the `htui_sqlx` DSN and passes `-- --all-targets --all-features`. cargo-sqlx 0.9.0 is present |
+| E7 | T5's checks cover the demo-list tests | falsified→amended | `--lib ui::tabs::skills::` missed the `src/skills.rs` tests; it is now `--lib -- skills::` |
+| E8 | `BUNDLE_CASES` runner mirrors its precedent | amended (addition) | `component_kind_store.rs` pins `component_kind_case_list_is_ten`, so T2's runner gains `bundle_case_list_is_ten` |
+| E9 | sandbox can run the Pg checks | verified | `HTUI_TEST_DATABASE_URL` is set (…@localhost:5439/postgres); cargo-nextest 0.9.151; `rust-toolchain.toml` pins 1.98.1 |
