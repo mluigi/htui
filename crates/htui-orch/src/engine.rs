@@ -565,7 +565,7 @@ where
     pub app: BTreeMap<String, Value>,
     /// ANA-5 §4.2's box projection for the prompt (blueprint H-11: `box_profile` is inherent too):
     /// this box's. A driven run's prompt describes its target box instead, read through
-    /// [`GraphSource::box_profile`](crate::graph::GraphSource::box_profile) (MOD-44 M3 P48).
+    /// [`GraphSource::box_profile`] (MOD-44 M3 P48).
     pub box_profile: BoxProfile,
     /// This box: the driver of the runs it enqueues and the box `claim_run` admits on (MOD-130
     /// M3, D8).
