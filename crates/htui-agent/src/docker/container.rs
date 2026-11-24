@@ -250,11 +250,12 @@ impl DockerHost {
         // A daemon answers `/proc/<pid>/exe` as a `(deleted)` path once its binary is replaced,
         // so the helper is resolved now, while it is the binary this process runs.
         // Off the async task (M3 review R1 E-L4): `canonicalize` walks the filesystem.
-        let helper =
-            tokio::task::spawn_blocking(|| std::env::current_exe().and_then(std::fs::canonicalize))
-                .await
-                .map_err(|err| no_helper(&err.to_string()))?
-                .map_err(|err| no_helper(&err.to_string()))?;
+        let helper = crate::contained::spawn_blocking(|| {
+            std::env::current_exe().and_then(std::fs::canonicalize)
+        })
+        .await
+        .map_err(|err| no_helper(&err.to_string()))?
+        .map_err(|err| no_helper(&err.to_string()))?;
         Ok(Self::new(cli, box_id, server_id, user, helper))
     }
 
