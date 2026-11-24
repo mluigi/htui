@@ -2270,6 +2270,195 @@ async fn a_batch_stays_open_while_its_run_on_another_box_is_live() {
 }
 
 // ---------------------------------------------------------------------------------------------
+// MOD-44 M3 (P46): an entry is judged on its own target box's tags
+// ---------------------------------------------------------------------------------------------
+
+/// Sets box `id`'s declared tags to `tags` at its current edit version.
+async fn declare(h: &Harness, id: BoxId, tags: &[&str]) {
+    let row = h
+        .store
+        .boxes()
+        .await
+        .expect("the read answers")
+        .into_iter()
+        .find(|record| record.row.id == id)
+        .expect("the box is the user's")
+        .row;
+    let outcome = h
+        .store
+        .edit_box(
+            id,
+            row.edit_version,
+            BoxEdit {
+                declared_tags: Some(tags.iter().map(|tag| (*tag).to_owned()).collect()),
+                quirks: None,
+                executor: None,
+            },
+        )
+        .await
+        .expect("the box accepts the edit");
+    assert!(matches!(outcome, CasOutcome::Applied(_)), "{outcome:?}");
+}
+
+/// A probed `docker` target bound to a new child box of the demo box, named by the htui
+/// project's target level, with the scripted agent ready on the child. The demo box declares
+/// `here` and `docker` (beside its probed `rust`, `msvc`, `cmake`) and the child declares
+/// `child`. Answers the child.
+async fn docker_child(h: &Harness, here: &[&str], child: &[&str]) -> BoxId {
+    let target = h
+        .store
+        .create_target(htui_core::model::NewTarget {
+            id: htui_core::model::TargetId::new(),
+            name: "child docker".to_owned(),
+            kind: htui_core::model::TargetKind::Docker,
+            locator: json!({}),
+        })
+        .await
+        .expect("the target is created");
+    let child_box = BoxId::new();
+    h.store
+        .attach_child_box(htui_core::model::NewChildBox {
+            id: child_box,
+            parent: ids::BOX,
+            hostname: "child-box".to_owned(),
+            target: target.id,
+        })
+        .await
+        .expect("the demo box takes a child");
+    assert!(
+        h.store.set_target_probed(target.id, Utc::now()),
+        "the target exists"
+    );
+    // The host of a `docker` target has `docker` (the target is `unreachable` otherwise).
+    let here: Vec<&str> = here.iter().copied().chain(["docker"]).collect();
+    declare(h, ids::BOX, &here).await;
+    declare(h, child_box, child).await;
+    let scripted = h
+        .store
+        .agents()
+        .await
+        .expect("the read answers")
+        .into_iter()
+        .find(|summary| summary.agent.name == "scripted")
+        .expect("the seeded scripted row")
+        .agent
+        .id;
+    h.store
+        .upsert_agent_box(&AgentBox {
+            box_id: child_box,
+            ..ready_on_box(scripted)
+        })
+        .await
+        .expect("the agent_box row lands on the child");
+    let project = h
+        .store
+        .project(ids::PROJECT_HTUI)
+        .await
+        .expect("the read answers")
+        .expect("the project exists");
+    let set = h
+        .store
+        .set_project_target(ids::PROJECT_HTUI, project.updated_at, Some(target.id))
+        .await
+        .expect("the project accepts the target");
+    assert!(matches!(set, CasOutcome::Applied(_)), "{set:?}");
+    child_box
+}
+
+/// P46: an entry whose project names a `docker` target whose child has `gpu`, which this box has
+/// not, is admitted, as a run on the child.
+#[tokio::test]
+async fn an_entry_needing_a_tag_only_its_docker_child_has_is_admitted() {
+    let h = Harness::open().await;
+    let child = docker_child(&h, &[], &["gpu"]).await;
+    let item = mint(&h.store, "gpu", 0, vec!["gpu".to_owned()]).await;
+    h.queue(item).await;
+    let batch = h.resume().await;
+    let mut runtime = h.runtime();
+    h.sweep(&mut runtime).await;
+
+    assert!(
+        h.admitted_under(item, batch).await,
+        "the child has the tag: {:?}",
+        h.runs(item).await
+    );
+    assert_eq!(
+        run_row(&h, h.only_run(item).await.id).await.target_box_id,
+        child
+    );
+}
+
+/// P46: an entry whose `docker` child lacks `gpu`, while this box has it, is not ready: it waits
+/// `open` and unnoted, and the next entry is admitted in the same sweep.
+#[tokio::test]
+async fn an_entry_whose_docker_child_lacks_a_tag_waits_unblocked() {
+    let h = Harness::open().await;
+    docker_child(&h, &["gpu"], &[]).await;
+    let gpu = mint(&h.store, "gpu", 5, vec!["gpu".to_owned()]).await;
+    let plain = mint_ana(&h.store, "plain", 0).await;
+    h.queue(gpu).await;
+    h.queue(plain).await;
+    let notes = h.store.notes(gpu).await.expect("the read answers").len();
+    let batch = h.resume().await;
+    let mut runtime = h.runtime();
+    h.sweep(&mut runtime).await;
+
+    assert!(h.runs(gpu).await.is_empty(), "{:?}", h.runs(gpu).await);
+    assert_eq!(h.status(gpu).await, Status::Open);
+    assert_eq!(
+        h.store.notes(gpu).await.expect("the read answers").len(),
+        notes,
+        "no note"
+    );
+    assert!(
+        h.admitted_under(plain, batch).await,
+        "the next entry is admitted"
+    );
+}
+
+/// P46, MOD-43 M1 Q2: an entry cascaded to another machine's `local` target is judged on that
+/// machine's tags: `SECOND` has `gpu`, this box has not, and the entry is admitted for `SECOND`.
+#[tokio::test]
+async fn an_entry_cascaded_to_another_machine_is_judged_on_its_tags() {
+    let (h, second) = with_second_machine(None).await;
+    h.parts.open();
+    declare(&h, ids::BOX, &[]).await;
+    declare(&h, second, &["gpu"]).await;
+    let item = mint_for(&h, second, "remote gpu", 0).await;
+    let row = h
+        .store
+        .item(item)
+        .await
+        .expect("the read answers")
+        .expect("the item exists");
+    h.store
+        .update_item(
+            item,
+            row.version,
+            htui_core::model::ItemPatch {
+                required_tags: Some(vec!["gpu".to_owned()]),
+                author_id: row.created_by,
+                reason: "a queue case's tags".to_owned(),
+                ..htui_core::model::ItemPatch::default()
+            },
+        )
+        .await
+        .expect("the item's version is current");
+    h.queue(item).await;
+    let batch = h.resume().await;
+    let mut runtime = h.runtime();
+    h.sweep(&mut runtime).await;
+
+    assert!(
+        h.admitted_under(item, batch).await,
+        "SECOND has the tag: {:?}",
+        h.runs(item).await
+    );
+    let run = run_row(&h, h.only_run(item).await.id).await;
+    assert_eq!((run.status, run.target_box_id), (RunStatus::Queued, second));
+}
+
+// ---------------------------------------------------------------------------------------------
 // The cases over Postgres
 // ---------------------------------------------------------------------------------------------
 

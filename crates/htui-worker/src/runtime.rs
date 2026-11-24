@@ -2975,6 +2975,11 @@ async fn land<H: htui_core::store::WorkerHost, P: ReplySink>(ctx: &TaskCtx<H, P>
 ///
 /// MOD-125 M2 D8: an entry of a stopped workspace is skipped, and a batch whose only
 /// admissible-looking entries are such is not drained.
+///
+/// MOD-44 M3 P46: an entry is ready on its own target box, the box the cascade of its start
+/// (with the entry's workspace) runs it on, and judged on that box's tags
+/// ([`ready_on_targets`](htui_orch::target::resolve::ready_on_targets)), so an entry the
+/// enqueue would refuse for its tags waits unblocked.
 async fn admit<H: htui_core::store::WorkerHost, P: ReplySink>(
     ctx: &TaskCtx<H, P>,
     box_id: BoxId,
@@ -3021,8 +3026,30 @@ async fn admit<H: htui_core::store::WorkerHost, P: ReplySink>(
         workspace_id: WorkspaceId::default(),
         project_ids,
     };
-    let ready = match host.ready_items(&scope, box_id).await {
-        Ok(ready) => ready,
+    // MOD-44 M3 P46: each entry is ready on its own target box, judged on that box's tags, with
+    // the workspace its run would take; `ready_items` once per distinct box.
+    let app = match host.app_settings().await {
+        Ok(app) => app,
+        Err(err) => {
+            shared.queue_read_failed("reading the app settings", &err);
+            return;
+        }
+    };
+    let starts: Vec<(ItemId, Option<WorkspaceId>)> = entries
+        .iter()
+        .map(|entry| (entry.item_id, entry.workspace_id))
+        .collect();
+    let ready = match htui_orch::target::resolve::ready_on_targets(
+        host,
+        &HostGraphs(host.clone()),
+        &app,
+        box_id,
+        &scope,
+        &starts,
+    )
+    .await
+    {
+        Ok(ready) => ready.ready,
         Err(err) => {
             shared.queue_read_failed("reading the ready items", &err);
             return;
@@ -3049,12 +3076,14 @@ async fn admit<H: htui_core::store::WorkerHost, P: ReplySink>(
     let slots = async {
         let running = host.running_runs_on_box(box_id).await?;
         let queued = host.queued_runs_on_box(box_id).await?.len();
-        let app = host.app_settings().await?;
-        let free = free_slots(admission_limit(box_settings, &app), running, queued);
-        StoreResult::Ok((free, app))
+        StoreResult::Ok(free_slots(
+            admission_limit(box_settings, &app),
+            running,
+            queued,
+        ))
     };
-    let (free, app) = match slots.await {
-        Ok(pair) => pair,
+    let free = match slots.await {
+        Ok(free) => free,
         Err(err) => {
             shared.queue_read_failed("counting this box's free slots", &err);
             return;
