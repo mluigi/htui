@@ -22,8 +22,8 @@ default = []
 # Compiles `testkit::Harness` into the library so integration tests under `tests/` (T4, T5) can
 # build an `App`, feed keys and render to a `TestBackend`. MOD-64 D230: and htui-store's
 # `test-support`, so `concepts_worker::MemIndex` (over `MemVectorStore`) compiles whenever `testkit`
-# does.
-testkit = ["htui-store/test-support"]
+# does. MOD-117 M3 D10: and htui-orch's, so `Harness::with_components` takes its `FakeCompose`.
+testkit = ["htui-store/test-support", "htui-orch/test-support"]
 
 [dependencies]
 htui-agent         = { workspace = true }

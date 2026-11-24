@@ -11,6 +11,7 @@
 
 use std::collections::VecDeque;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
 use htui_core::model::{ProjectRef, Scope, StepId};
@@ -25,6 +26,7 @@ use tokio::sync::mpsc::{self, UnboundedReceiver};
 
 use crate::agent_worker::{AgentRuntime, ChatTask, Served};
 use crate::app::{Action, App, Ctx, Emit, Handled, TopBarState};
+use crate::component_host::{ComponentHost, MemoryVault};
 use crate::components;
 use crate::concepts_worker::{ConceptsRuntime, ConceptsServed};
 use crate::keys::{KeyChord, Keys};
@@ -196,6 +198,26 @@ impl Harness {
     #[must_use]
     pub fn with_agent_runtime(mut self, runtime: AgentRuntime) -> Self {
         self.runtime = Some(runtime);
+        self
+    }
+
+    /// Serves the component host's requests (MOD-117 M3 D10) through a host over `compose`, a
+    /// memory vault and the harness's throwaway home, with no Infisical. The host is set on the
+    /// runtime [`Harness::with_agent_runtime`] installed, so call that first; without one a bare
+    /// `AgentRuntime` is installed to carry it. A test's runtime is never replaced.
+    #[must_use]
+    pub fn with_components(mut self, compose: htui_orch::fake::FakeCompose) -> Self {
+        let host = Arc::new(ComponentHost::new(
+            Arc::new(compose),
+            Arc::new(MemoryVault::default()),
+            None,
+            Some(self.home().to_path_buf()),
+        ));
+        let runtime = self
+            .runtime
+            .take()
+            .unwrap_or_else(|| AgentRuntime::new(htui_agent::registry::DriverFactory::new()));
+        self.runtime = Some(runtime.with_components(host));
         self
     }
 
@@ -384,7 +406,13 @@ impl Harness {
                         | StoreRequest::CheckSecretProvider
                         | StoreRequest::CheckSecretScope { .. }
                         // MOD-117 M1 D12: the catalogue update reads the network.
-                        | StoreRequest::UpdateComponentCatalogue,
+                        | StoreRequest::UpdateComponentCatalogue
+                        // MOD-117 M3 D10: the component host's five (`with_components`).
+                        | StoreRequest::ComponentStatus(..)
+                        | StoreRequest::StartComponent { .. }
+                        | StoreRequest::StopComponent { .. }
+                        | StoreRequest::RetireComponents(..)
+                        | StoreRequest::SyncComponentSecrets(..),
                         _,
                     ) => match self.runtime.as_mut() {
                         Some(runtime) => {
@@ -986,6 +1014,41 @@ mod tests {
         assert!(harness.app().overlays.is_empty(), "no overlay opened");
         assert!(harness.app().history.peek_back().is_none());
         insta::assert_snapshot!("shell_empty", harness.render());
+    }
+
+    /// MOD-117 M3 D10: `with_components` sets its host on the runtime a test installed (here the
+    /// production factory's, told apart by its adapters) rather than replacing it, and installs
+    /// a bare runtime only when there is none; either way the runtime serves a component request
+    /// from its own task.
+    #[tokio::test]
+    async fn with_components_keeps_an_installed_runtime() {
+        let installed = Harness::demo()
+            .with_agent_runtime(AgentRuntime::new(
+                htui_agent::registry::DriverFactory::production(),
+            ))
+            .with_components(htui_orch::fake::FakeCompose::new());
+        let bare = Harness::demo().with_components(htui_orch::fake::FakeCompose::new());
+
+        for (mut harness, adapters) in [(installed, true), (bare, false)] {
+            let runtime = harness.runtime.as_mut().expect("a runtime is installed");
+            assert_eq!(
+                format!("{runtime:?}").contains("acp"),
+                adapters,
+                "{runtime:?}"
+            );
+            let envelope = RequestEnvelope {
+                seq: 1,
+                origin: Origin::Tab(crate::ui::tabs::TabId("workspaces")),
+                request: StoreRequest::ComponentStatus(
+                    htui_core::fixtures::ids::WORKSPACE_PLATFORM,
+                ),
+            };
+            let served = runtime
+                .serve(&harness.backend, &harness.replies.0, &envelope)
+                .await;
+            assert!(matches!(served, Served::Deferred), "{served:?}");
+            runtime.finish_background(Duration::from_secs(5)).await;
+        }
     }
 
     /// Blueprint D207: a harness with a run runtime serves `StartRun` through it, and `drive`
