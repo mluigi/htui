@@ -268,14 +268,14 @@ impl<S: TargetReads + ?Sized> Reads<'_, S> {
 /// What [`ready_on_targets`] answers.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ReadyOnTargets {
-    /// The ready items, each ready on its own target box, in `ready_items`' order.
+    /// The entries that are ready, each on its own target box, in `ready_items`' order.
     pub ready: Vec<ItemSummary>,
     /// The box each entry's work runs on: every entry has an answer.
     pub boxes: BTreeMap<ItemId, BoxId>,
 }
 
-/// The ready set the queue runner admits from and the queue overlay shows (P46):
-/// `⋃_b { i ∈ ready_items(scope, b) | box(i) = b }` over the distinct target boxes `b` of
+/// The ready set the queue runner admits from and the queue overlay shows (P46): the entries
+/// of `⋃_b { i ∈ ready_items(scope, b) | box(i) = b }` over the distinct target boxes `b` of
 /// `entries` (each item with the workspace its start is made from), `ready_items` read once per
 /// box. In `ready_items`' order (`priority DESC, created_at, id`).
 ///
@@ -322,7 +322,9 @@ pub async fn ready_on_targets<H: WorkerHost, G: GraphSource + ?Sized>(
             host.ready_items(scope, on)
                 .await?
                 .into_iter()
-                .filter(|row| box_of(row.id) == on),
+                .filter(|row| {
+                    entries.iter().any(|(item, _)| *item == row.id) && box_of(row.id) == on
+                }),
         );
     }
     if distinct.len() > 1 {
