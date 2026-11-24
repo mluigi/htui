@@ -11,7 +11,7 @@ pan/zoom keys, legend, minimap and dotted background are MOD-120's). Sandbox run
 history places)
 **Complexity**: Medium (one pure projection module, one rataflow canvas module, one new act, a view toggle inside
 M1's `RequirementsView`; no store, worker or migration change; no new crate)
-**Status**: Fact-checked against `dbc5db79` (2026-11-24: main with MOD-44, MOD-117 and the `title_first` fix merged
+**Status**: IMPLEMENTED (`82644b35..a0d5e467`, review R1 applied; gate green on `a0d5e467` but for the known refresher flake). Fact-checked against `dbc5db79` (2026-11-24).
 over M1); confirm step waived. Pins, line refs, key sequences and D7 amended; one open question under "Fact-check
 questions".
 

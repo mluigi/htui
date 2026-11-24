@@ -924,13 +924,29 @@ items it follows are done.
   wraps to it; snapshots read against main's copies. The detail pane asks for its title first (as on Backlog and Skills),
   so at 80 columns the workspace name stays and the strip windows around the active chip. Full gate green on `b2fe7cbb` (11,058 tests and the slow sweep;
   Postgres and Qdrant ran).
+  **Phase 2 landed (hr/MOD-118, 2026-11-24, `f4ec80ac..a0d5e467`):** the requirements graph
+  (`.claude/plans/mod-118-m2-requirements-graph.plan.md`, fact-checked at `dbc5db79`). `v` (`requirements.toggle_view`,
+  catalogue 274) turns the sub-tab into a rataflow graph of the entry: refines (solid) and covered-by (dotted) edges
+  down the page, one node per item, other owners' requirements one hop as leaves, htui's own layout with components
+  side by side (`requirements/graph.rs`), zoom 1 centred on the cursor and clamped so a graph that fits is drawn whole
+  (`requirements/canvas.rs`); one `Row` cursor for both views, `j`/`k`/`g`/`G` walk nodes in tree order, `Enter` as the
+  tree's row, the view part of the place (`graph|<row>`, `⌫` returns to the graph). Maintainer decisions: the `v` hint
+  leads the hint row (11 browse snapshots moved by their hint row alone); on a link card (`⇢`/`↑ from` node) the
+  detail and `n`/`e`/`W` are the card's requirement's, writes on another owner's card refused with a notice naming the
+  open key. Review R1: F1, F2, L4-L6, L8 applied (`610514ca..a0d5e467`); lows accepted: the projection is rebuilt
+  every frame, a restore in the graph opens tree folds, a row-less tree place does not record the view. Gate on
+  `a0d5e467`: 11,109/11,110, the one failure `cache::the_spawned_refresher_passes_and_follows_the_scope` (known load
+  flake, passed alone; no htui-store change), slow sweep, Postgres and Qdrant ran.
   **To finish:**
-  1. `/handoff-run MOD-118` resumes at M2.
-  2. Fact-check each plan against the merged tree before its lane: M2 (graph), then M3 (modal; batch mint is the
-     foundation), then M4 (drafts, reviewed through M3's modal and M1's forms; keep or drop split parts). The pins
-     the plans quote have moved: the key catalogue is 273 (was 268), `DECLARED` 126 (was 120), and M4's migration is
-     `0056` or later (main holds `0053_target_image_digest`, `0054_component_catalogue`, `0055_workspace_components`).
+  1. `/handoff-run MOD-118` resumes at M3.
+  2. Fact-check each plan against the merged tree before its lane: M3 (modal; batch mint is the foundation), then M4
+     (drafts, reviewed through M3's modal and M1's forms; keep or drop split parts). The pins the plans quote have
+     moved: the key catalogue is 274 (M2's `toggle_view` is position 273), `DECLARED` 126 (was 120), and M4's
+     migration is `0056` or later (main holds `0053_target_image_digest`, `0054_component_catalogue`,
+     `0055_workspace_components`).
   3. Each milestone gets its gate, the reviewer and one fix round.
+  4. Owed on the host: the graph on real workspaces at the maintainer's terminal sizes (dotted edges and the cursor
+     border in a real terminal at 80 columns), and the merged-tree gate.
 - [ ] **MOD-119 - Backlog redesign: list options, new-item modal, run setup** (from the UI redesign
   review, `docs/ui-redesign-findings-2026-10-15.md` §4.2, §4.2a). `R-TUI-2`, `R-TUI-3`, `R-TUI-17`, `R-ORCH-15`, `R-ORCH-1`. IDE
   proportions (list about 24%); `h` shows or hides done items, `g` cycles grouping (project, kind,
