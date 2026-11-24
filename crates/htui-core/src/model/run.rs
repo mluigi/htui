@@ -476,6 +476,10 @@ pub const CHAT_PHASE: &str = "chat";
 /// `run_step.phase_name` of an editor's help turn (MOD-55 plan P5): still `run.kind = 'chat'`.
 pub const EDIT_HELP_PHASE: &str = "edit_help";
 
+/// `run_step.phase_name` of the new-requirement modal's rewrite turn (MOD-118 M3 D4): a help turn
+/// on the light model, still `run.kind = 'chat'`.
+pub const REQUIREMENT_REWRITE_PHASE: &str = "requirement_rewrite";
+
 /// `ChatRunSpec.phase_name`'s serde default (MOD-55 amendment A-3): a spec written before the
 /// field existed is a chat, and `#[serde(default)]` alone would read it back as `""`.
 fn chat_phase() -> String {
@@ -518,7 +522,8 @@ pub struct ChatRunSpec {
     /// in memory, and the two backends would disagree about a column neither of them changed.
     pub started_at: DateTime<Utc>,
     /// `run_step.phase_name`: [`CHAT_PHASE`], or [`EDIT_HELP_PHASE`] through
-    /// [`ChatRunSpec::for_edit_help`] (MOD-55 plan P5). No CHECK constrains the column.
+    /// [`ChatRunSpec::for_edit_help`] (MOD-55 plan P5), or [`REQUIREMENT_REWRITE_PHASE`] through
+    /// [`ChatRunSpec::for_requirement_rewrite`] (MOD-118 M3 D4). No CHECK constrains the column.
     #[serde(default = "chat_phase")]
     pub phase_name: String,
 }
@@ -551,6 +556,13 @@ impl ChatRunSpec {
     #[must_use]
     pub fn for_edit_help(mut self) -> Self {
         self.phase_name = EDIT_HELP_PHASE.to_owned();
+        self
+    }
+
+    /// MOD-118 M3 D4: the same pair, marked as the new-requirement modal's rewrite turn.
+    #[must_use]
+    pub fn for_requirement_rewrite(mut self) -> Self {
+        self.phase_name = REQUIREMENT_REWRITE_PHASE.to_owned();
         self
     }
 }
@@ -3315,6 +3327,33 @@ mod tests {
             },
             chat,
             "for_edit_help keeps every other field"
+        );
+    }
+
+    /// MOD-118 M3 D4: [`ChatRunSpec::for_requirement_rewrite`](super::ChatRunSpec::for_requirement_rewrite)
+    /// marks the step `requirement_rewrite` and changes nothing else.
+    #[test]
+    fn for_requirement_rewrite_names_its_phase() {
+        use super::{CHAT_PHASE, ChatRunSpec, REQUIREMENT_REWRITE_PHASE};
+        use crate::fixtures::ids;
+
+        let chat = ChatRunSpec::mint(
+            ids::PROJECT_HTUI,
+            ids::BOX,
+            ids::USER,
+            Some(ids::AGENT_CLAUDE),
+            Some("haiku".to_owned()),
+        );
+        let rewrite = chat.clone().for_requirement_rewrite();
+        assert_eq!(REQUIREMENT_REWRITE_PHASE, "requirement_rewrite");
+        assert_eq!(rewrite.phase_name, REQUIREMENT_REWRITE_PHASE);
+        assert_eq!(
+            ChatRunSpec {
+                phase_name: CHAT_PHASE.to_owned(),
+                ..rewrite
+            },
+            chat,
+            "for_requirement_rewrite keeps every other field"
         );
     }
 

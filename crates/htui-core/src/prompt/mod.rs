@@ -26,7 +26,8 @@
 //! (MOD-9 D116), which the shared pass `htui_agent::excerpt::step_pass` uses. It is the one pass
 //! both the engine's phase prompt and the Backlog preview run, and a caller with no readable root
 //! gets the empty audit from it. MOD-55 adds [`edit_help`], the fixed prompt and reply parser of
-//! the editors' agent help, and [`scrub_section`].
+//! the editors' agent help, and [`scrub_section`]. MOD-118 M3 adds [`requirement_rewrite`], the
+//! fixed prompt and reply parser of the new-requirement modal's rewrite turn.
 
 pub mod defaults;
 pub mod digest;
@@ -35,6 +36,7 @@ pub mod estimate;
 pub mod excerpt;
 pub mod memory;
 pub mod render;
+pub mod requirement_rewrite;
 pub mod settings;
 pub mod template;
 pub mod trim;
