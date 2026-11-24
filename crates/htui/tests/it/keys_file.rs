@@ -413,6 +413,7 @@ mod binary {
                  prev_component   = [\"K\"]              # previous component\n\
                  use              = [\"u\"]              # cycle use\n\
                  update_catalogue = [\"U\"]              # update catalogue\n\
+                 start_stop       = [\"space\"]          # start or stop the component\n\
                  yes              = [\"y\", \"enter\"]     # yes\n\
                  next_field       = [\"tab\", \"down\"]    # next field\n\
                  prev_field       = [\"backtab\", \"up\"]  # previous field\n"

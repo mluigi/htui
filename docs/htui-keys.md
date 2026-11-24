@@ -233,6 +233,7 @@ next_component   = ["J"]              # next component
 prev_component   = ["K"]              # previous component
 use              = ["u"]              # cycle use
 update_catalogue = ["U"]              # update catalogue
+start_stop       = ["space"]          # start or stop the component
 yes              = ["y", "enter"]     # yes
 next_field       = ["tab", "down"]    # next field
 prev_field       = ["backtab", "up"]  # previous field

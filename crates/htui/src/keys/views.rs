@@ -1506,6 +1506,7 @@ const WORKSPACES_COMPONENTS_WITHOUT_SUBTABS: Stack<'static> = Stack::new(&[
             Act::WorkspacesUse,
             Act::WorkspacesNextComponent,
             Act::WorkspacesPrevComponent,
+            Act::WorkspacesStartStop,
         ],
     ),
     Layer::only(Context::Common, &[Act::Delete]),
@@ -1552,7 +1553,8 @@ pub const WORKSPACES_FORM: Stack<'static> = Stack::new(&[
 
 /// The Workspaces tab's components sub-tab (MOD-117 M2 D13, D15): the browse verbs, a project's
 /// use and the component cursor (`J`/`K`, so the pane only pages and switches sub-tabs), the
-/// common delete (remove a component), every list act, then the layout and history layers.
+/// start/stop of the selected component (`space`, MOD-117 M3 D14), the common delete (remove a
+/// component), every list act, then the layout and history layers.
 pub const WORKSPACES_COMPONENTS: Stack<'static> = Stack::new(&[
     Layer::view(
         Context::Workspaces,
@@ -1565,6 +1567,7 @@ pub const WORKSPACES_COMPONENTS: Stack<'static> = Stack::new(&[
             Act::WorkspacesUse,
             Act::WorkspacesNextComponent,
             Act::WorkspacesPrevComponent,
+            Act::WorkspacesStartStop,
         ],
     ),
     Layer::only(Context::Common, &[Act::Delete]),
@@ -2600,6 +2603,12 @@ mod tests {
         assert_eq!(resolve(WORKSPACES_COMPONENTS, "l"), [Act::PaneNextSubtab]);
         assert_eq!(resolve(WORKSPACES_COMPONENTS, "pgdn"), [Act::PanePageDown]);
         assert_eq!(resolve(WORKSPACES_COMPONENTS, "j"), [Act::ListDown]);
+        // MOD-117 M3 D14: `space` starts or stops the selected component there alone.
+        assert_eq!(
+            resolve(WORKSPACES_COMPONENTS, "space"),
+            [Act::WorkspacesStartStop]
+        );
+        assert_eq!(resolve(WORKSPACES_BROWSE, "space"), []);
         assert_eq!(resolve(WORKSPACES_BROWSE, "T"), [Act::WorkspacesTarget]);
         assert_eq!(resolve(WORKSPACES_PICK, "j"), [Act::ListDown]);
         assert_eq!(resolve(WORKSPACES_PICK, "k"), [Act::ListUp]);
