@@ -41,6 +41,7 @@ use tokio::io::AsyncReadExt as _;
 
 use crate::isolate::Clock;
 use crate::isolate::git::{CAPTURE_TAIL, TailBuffer};
+use crate::secrets::StepEnv;
 
 /// `command_run.class` for every row this milestone writes, and the `command_limits` key the
 /// class semaphore is sized from (`docs/ANA-2.md:501-505`, `0003_orchestration.sql:129`).
@@ -151,6 +152,9 @@ pub struct VerifyRequest {
     /// The step this verify belongs to — `command_run.run_step_id`, and the only thing in a
     /// request that identifies it in a log line.
     pub step: StepId,
+    /// MOD-117 D8: the run's step env (its components' vars and passwords), applied beneath the
+    /// `HTUI_OWN_ENV` strip. Empty for a run without components.
+    pub env: StepEnv,
 }
 
 /// One run of the command, in `command_run`'s shape (plan D31 builds the row from this).
@@ -355,7 +359,7 @@ impl ShellVerifier {
         };
 
         Some(
-            self.spawn_and_wait(&command, &cwd, budget, request.step)
+            self.spawn_and_wait(&command, &cwd, &request.env, budget, request.step)
                 .await,
         )
     }
@@ -365,6 +369,7 @@ impl ShellVerifier {
         &self,
         command: &str,
         cwd: &Path,
+        env: &StepEnv,
         budget: Option<Duration>,
         step: StepId,
     ) -> VerifyReport {
@@ -375,13 +380,15 @@ impl ShellVerifier {
         // `SessionSpec.env` (MOD-10 D12), never this process's own environment, and the one
         // secret htui itself may hold there (`HTUI_QDRANT_API_KEY`, `HTUI_OWN_ENV`) is removed at
         // this spawn, because htui cannot remove it from its own environment (`set_var` and
-        // `remove_var` are `unsafe`, `unsafe_code` is forbidden; MOD-10 D19).
+        // `remove_var` are `unsafe`, `unsafe_code` is forbidden; MOD-10 D19). The request's step
+        // env (MOD-117 D8) goes in first, so the strip removes an own variable it names too.
         let build = || {
             let mut shell = tokio::process::Command::new(&self.shell);
             shell
                 .arg(SHELL.1)
                 .arg(command)
                 .current_dir(cwd)
+                .envs(env.as_map())
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
@@ -576,6 +583,20 @@ pub async fn run_shell_with(
     stop: impl Future<Output = ()> + Send,
     sink: &(dyn Fn(&[u8]) + Send + Sync),
 ) -> ShellRun {
+    run_shell_in(command, cwd, &BTreeMap::new(), budget, stop, sink).await
+}
+
+/// [`run_shell_with`] with `env` set on the child (MOD-117 D8: a run's step env, for a
+/// shell-less command of a session that has one) before htui's own secret variables are
+/// stripped, so `env` can never hand one on.
+pub async fn run_shell_in(
+    command: &str,
+    cwd: &Path,
+    env: &BTreeMap<String, String>,
+    budget: Duration,
+    stop: impl Future<Output = ()> + Send,
+    sink: &(dyn Fn(&[u8]) + Send + Sync),
+) -> ShellRun {
     let shell = Path::new(SHELL.0);
     let build = || {
         let mut child = tokio::process::Command::new(shell);
@@ -583,6 +604,7 @@ pub async fn run_shell_with(
             .arg(SHELL.1)
             .arg(command)
             .current_dir(cwd)
+            .envs(env)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -1069,7 +1091,7 @@ fn spawn_supervised(
 mod shell_tests {
     use std::time::Duration;
 
-    use super::{ShellEnd, run_shell, run_shell_with};
+    use super::{ShellEnd, run_shell, run_shell_in, run_shell_with};
     use crate::isolate::git::CAPTURE_TAIL;
 
     /// A `stop` that never fires.
@@ -1137,6 +1159,78 @@ mod shell_tests {
             "{:?}",
             ran.output
         );
+    }
+
+    /// MOD-117 D8: the step env reaches the shell, and htui's own secret variables are stripped
+    /// after it, so a step env that names one cannot hand it on.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_shell_in_layers_env_under_the_own_strip() {
+        let dir = tempfile::tempdir().expect("a scratch dir");
+        let env = std::collections::BTreeMap::from([
+            ("A".to_owned(), "1".to_owned()),
+            (
+                htui_core::secret::QDRANT_KEY_ENV.to_owned(),
+                QDRANT_KEY_SENTINEL.to_owned(),
+            ),
+        ]);
+        let ran = run_shell_in(
+            &format!("echo A=$A; {PRINT_THE_KEY}"),
+            dir.path(),
+            &env,
+            Duration::from_secs(30),
+            never(),
+            &|_| {},
+        )
+        .await;
+        assert_eq!((ran.exit_code, ran.ended), (Some(0), ShellEnd::Exited));
+        assert!(ran.output.contains("A=1\n"), "{:?}", ran.output);
+        assert!(ran.output.contains("absent"), "{:?}", ran.output);
+        assert!(
+            !ran.output.contains(QDRANT_KEY_SENTINEL),
+            "{:?}",
+            ran.output
+        );
+    }
+
+    /// MOD-117 D8: a verify command sees its request's step env.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn shell_verifier_sees_the_component_env() {
+        use std::collections::BTreeMap;
+        use std::sync::Arc;
+
+        use super::{ShellVerifier, Verifier as _, VerifyRequest};
+        use crate::secrets::{ComponentLayer, RunSecrets};
+
+        let secrets = RunSecrets::none();
+        secrets
+            .bind_components(
+                htui_core::model::ProjectId::new(),
+                ComponentLayer {
+                    vars: BTreeMap::from([("A".to_owned(), "from-the-layer".to_owned())]),
+                    secrets: htui_core::secret::ResolvedSecrets::new(BTreeMap::new()),
+                },
+            )
+            .expect("binds");
+        let dir = tempfile::tempdir().expect("a scratch dir");
+        let verifier = ShellVerifier::new(
+            &BTreeMap::new(),
+            Arc::new(htui_core::scrub::MinimalScrubber::new([])),
+            Arc::new(crate::isolate::SystemClock),
+        );
+        let report = verifier
+            .run(VerifyRequest {
+                command: Some("printenv A".to_owned()),
+                cwd: Some(dir.path().to_path_buf()),
+                remaining: None,
+                step: htui_core::model::StepId::new(),
+                env: secrets.component_env(),
+            })
+            .await
+            .expect("a report");
+        assert_eq!(report.exit_code, Some(0), "{report:?}");
+        assert!(report.output.contains("from-the-layer"), "{report:?}");
     }
 
     /// MOD-11 OQ-7: an exit code and both pipes, merged, in `cwd`.
@@ -1305,6 +1399,7 @@ mod shell_tests {
             cwd: Some(dir.path().to_path_buf()),
             remaining: None,
             step: htui_core::model::StepId::new(),
+            env: crate::secrets::StepEnv::default(),
         });
         // MOD-125 M2 R1 (review L-5): drop the check only once both backgrounded sleeps are seen
         // running, by a pattern anchored on the exec'd `sleep` (the `sh -c` line, which also
@@ -1819,6 +1914,7 @@ mod tests {
             cwd: Some(cwd),
             remaining: None,
             step: StepId::new(),
+            env: crate::secrets::StepEnv::default(),
         }
     }
 
@@ -1833,6 +1929,7 @@ mod tests {
                 cwd: Some(PathBuf::from(".")),
                 remaining: None,
                 step: StepId::new(),
+                env: crate::secrets::StepEnv::default(),
             })
             .await;
         assert_eq!(report, None, "a phase with no verify_command is not a run");
@@ -1938,6 +2035,7 @@ mod tests {
                 cwd: None,
                 remaining: None,
                 step: StepId::new(),
+                env: crate::secrets::StepEnv::default(),
             })
             .await
             .expect("a report");
@@ -1982,6 +2080,7 @@ mod tests {
                 cwd: Some(dir.path().to_path_buf()),
                 remaining: Some(Duration::ZERO),
                 step: StepId::new(),
+                env: crate::secrets::StepEnv::default(),
             })
             .await
             .expect("a report");
@@ -2004,6 +2103,7 @@ mod tests {
                 cwd: Some(dir.path().to_path_buf()),
                 remaining: Some(Duration::from_millis(500)),
                 step: StepId::new(),
+                env: crate::secrets::StepEnv::default(),
             })
             .await
             .expect("a report");
@@ -2051,6 +2151,7 @@ mod tests {
                     cwd: Some(dir.path().to_path_buf()),
                     remaining: Some(Duration::from_millis(300)),
                     step: StepId::new(),
+                    env: crate::secrets::StepEnv::default(),
                 })
                 .await
         };

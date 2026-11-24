@@ -7530,6 +7530,7 @@ where
                     Self::remaining(phase, started_at, self.now())
                 },
                 step: step.id,
+                env: crate::secrets::StepEnv::default(),
             })
             .await;
         let Some(report) = report else {
