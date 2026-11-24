@@ -24,10 +24,15 @@
 //! running. Each `-R <remote>:<local>` is a symlink `<remote>` (relative to the home; `/tmp/…` in
 //! the host's `tmp`) to `<local>` while the command runs: `test -S` follows it, and a client
 //! connects through it.
+//!
+//! [`Sshd`] is the other half: a real, user-level `sshd` and clients that reach it, for the
+//! `ssh_live` modules (`#[ignore]`d) that pin what the fake can only assume.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use super::SshDest;
+use super::cli::SshCli;
 use crate::shell::quote;
 
 // The same source as docker's testkit includes: one helper, no library API (TOOL-16).
@@ -290,4 +295,320 @@ fn write(path: &Path, text: &str) {
     ));
     std::fs::write(&tmp, text).expect("write the fake ssh's state");
     std::fs::rename(&tmp, path).expect("move the fake ssh's state into place");
+}
+
+/// The variable naming the `sshd` the live tests start; read, never set.
+pub const SSHD_VAR: &str = "HTUI_TEST_SSHD";
+
+/// The `HostKeyAlias` every client of an [`Sshd`] checks its host key under, whatever name or
+/// address it dials.
+pub const HOST_KEY_ALIAS: &str = "htui-test-sshd";
+
+/// A user-level `sshd` for the live tests (MOD-131 plan P13): `sshd -D -e -f <config>` on a free
+/// `127.0.0.1` port, run as this user, with fresh ed25519 host and user keys, and the clients
+/// that reach it, each an [`SshCli`] over a wrapper script that adds `-F <client config>`.
+///
+/// Every file lives in the directory given to [`start`](Self::start):
+///
+/// - `sshd_config`, `host_ed25519` and `authorized_keys` (the user key's), `sshd.log` (its
+///   stderr: [`log`](Self::log));
+/// - `user_ed25519`, the key the clients offer, and `known_hosts`, which names the host key
+///   under [`HOST_KEY_ALIAS`];
+/// - `client-<name>/{config,ssh}` and `ctl/<name>`, each client's config, wrapper and control
+///   sockets, kept apart so a shared connection of one never serves another.
+///
+/// The client configs send every host to `127.0.0.1` on the daemon's port, so a test reaches it
+/// as [`dest`](Self::dest) (`localhost`, no port and no user: the config's port, this user).
+/// The remote is this box and this user: commands start in this user's real home, so a case
+/// works under a directory of its own and removes what it made there.
+///
+/// The binaries are `HTUI_TEST_SSHD` ([`SSHD_VAR`]; by default `sshd` on `PATH`, else
+/// `/usr/sbin/sshd`), and `ssh` and `ssh-keygen` on `PATH`. Dropping it ends every client's
+/// shared connection and stops the daemon.
+#[derive(Debug)]
+pub struct Sshd {
+    dir: PathBuf,
+    port: u16,
+    ssh: PathBuf,
+    daemon: std::process::Child,
+}
+
+impl Sshd {
+    /// The daemon with the default settings.
+    ///
+    /// # Errors
+    /// Why it cannot start when a binary is missing: the caller skips the case and says so.
+    ///
+    /// # Panics
+    /// When a binary is there but the daemon cannot be set up or does not start.
+    pub fn start(dir: impl Into<PathBuf>) -> Result<Self, String> {
+        Self::start_with(dir, &[])
+    }
+
+    /// The daemon with `settings` (`sshd_config` lines, e.g. `AllowStreamLocalForwarding no`)
+    /// before its defaults: sshd keeps the first value it reads.
+    ///
+    /// # Errors
+    /// As [`start`](Self::start).
+    ///
+    /// # Panics
+    /// As [`start`](Self::start).
+    pub fn start_with(dir: impl Into<PathBuf>, settings: &[&str]) -> Result<Self, String> {
+        let sshd = sshd_binary()?;
+        let ssh = on_path("ssh").ok_or("no `ssh` on PATH")?;
+        let keygen = on_path("ssh-keygen").ok_or("no `ssh-keygen` on PATH")?;
+        let dir: PathBuf = dir.into();
+        std::fs::create_dir_all(dir.join("ctl")).expect("the sshd's directory");
+        for key in ["host_ed25519", "user_ed25519"] {
+            keygen_into(&keygen, &dir.join(key));
+        }
+        std::fs::copy(dir.join("user_ed25519.pub"), dir.join("authorized_keys"))
+            .expect("authorized_keys");
+        std::fs::write(
+            dir.join("known_hosts"),
+            known_hosts_line(&dir.join("host_ed25519.pub")),
+        )
+        .expect("known_hosts");
+
+        let port = free_port();
+        let mut config: String = settings.iter().map(|line| format!("{line}\n")).collect();
+        config.push_str(&format!(
+            "Port {port}\nListenAddress 127.0.0.1\nHostKey {host}\nPidFile {pid}\n\
+             AuthorizedKeysFile {keys}\nStrictModes no\nUsePAM no\nPubkeyAuthentication yes\n\
+             PasswordAuthentication no\nKbdInteractiveAuthentication no\n\
+             AllowAgentForwarding no\nX11Forwarding no\nPrintMotd no\nPrintLastLog no\n\
+             MaxSessions 64\nMaxStartups 64\n",
+            host = dir.join("host_ed25519").display(),
+            pid = dir.join("sshd.pid").display(),
+            keys = dir.join("authorized_keys").display(),
+        ));
+        std::fs::write(dir.join("sshd_config"), config).expect("sshd_config");
+
+        let log = std::fs::File::create(dir.join("sshd.log")).expect("sshd.log");
+        let daemon = std::process::Command::new(&sshd)
+            .arg("-D")
+            .arg("-e")
+            .arg("-f")
+            .arg(dir.join("sshd_config"))
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(log)
+            .spawn()
+            .unwrap_or_else(|err| panic!("{} did not start: {err}", sshd.display()));
+        let mut sshd_up = Self {
+            dir,
+            port,
+            ssh,
+            daemon,
+        };
+        sshd_up.await_listening();
+        Ok(sshd_up)
+    }
+
+    /// The port it listens on, on `127.0.0.1`.
+    #[must_use]
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
+    /// The destination every client reaches it as: `localhost`, the config's port, this user.
+    #[must_use]
+    pub fn dest(&self) -> SshDest {
+        SshDest {
+            host: "localhost".to_owned(),
+            user: None,
+            port: None,
+        }
+    }
+
+    /// The client that logs in: the user key, the host key known.
+    #[must_use]
+    pub fn cli(&self) -> SshCli {
+        self.client(
+            "ok",
+            &self.dir.join("user_ed25519"),
+            &self.dir.join("known_hosts"),
+        )
+    }
+
+    /// A client that knows no host key: ssh refuses the host under `StrictHostKeyChecking`.
+    #[must_use]
+    pub fn cli_with_unknown_host_key(&self) -> SshCli {
+        let empty = self.dir.join("known_hosts.empty");
+        std::fs::write(&empty, "").expect("an empty known_hosts");
+        self.client("unknown-host-key", &self.dir.join("user_ed25519"), &empty)
+    }
+
+    /// A client that knows another key for the host: ssh says the identification changed.
+    #[must_use]
+    pub fn cli_with_changed_host_key(&self) -> SshCli {
+        let other = self.dir.join("other_host_ed25519");
+        if !other.exists() {
+            keygen_into(&self.ssh_keygen(), &other);
+        }
+        let known = self.dir.join("known_hosts.changed");
+        std::fs::write(&known, known_hosts_line(&other.with_extension("pub")))
+            .expect("a known_hosts with another key");
+        self.client("changed-host-key", &self.dir.join("user_ed25519"), &known)
+    }
+
+    /// A client whose key the daemon does not authorize.
+    #[must_use]
+    pub fn cli_with_refused_key(&self) -> SshCli {
+        let stranger = self.dir.join("stranger_ed25519");
+        if !stranger.exists() {
+            keygen_into(&self.ssh_keygen(), &stranger);
+        }
+        self.client("refused-key", &stranger, &self.dir.join("known_hosts"))
+    }
+
+    /// What the daemon wrote to its stderr so far.
+    #[must_use]
+    pub fn log(&self) -> String {
+        std::fs::read_to_string(self.dir.join("sshd.log")).unwrap_or_default()
+    }
+
+    /// The client `name`: its config, its wrapper, and a control directory of its own.
+    fn client(&self, name: &str, identity: &Path, known_hosts: &Path) -> SshCli {
+        let home = self.dir.join(format!("client-{name}"));
+        std::fs::create_dir_all(&home).expect("the client's directory");
+        let config = home.join("config");
+        std::fs::write(
+            &config,
+            format!(
+                "Host *\n  HostName 127.0.0.1\n  Port {port}\n  HostKeyAlias {HOST_KEY_ALIAS}\n  \
+                 IdentityFile {identity}\n  IdentitiesOnly yes\n  IdentityAgent none\n  \
+                 UserKnownHostsFile {known}\n  GlobalKnownHostsFile /dev/null\n  \
+                 StrictHostKeyChecking yes\n  UpdateHostKeys no\n  CheckHostIP no\n  \
+                 PasswordAuthentication no\n  KbdInteractiveAuthentication no\n",
+                port = self.port,
+                identity = identity.display(),
+                known = known_hosts.display(),
+            ),
+        )
+        .expect("the client's config");
+        let wrapper = home.join("ssh");
+        write_executable::write_executable(
+            &wrapper,
+            format!(
+                "#!/bin/sh\nexec {} -F {} \"$@\"\n",
+                quote(&self.ssh.display().to_string()),
+                quote(&config.display().to_string())
+            ),
+        );
+        SshCli::at(wrapper).with_control_dir(self.dir.join("ctl").join(name))
+    }
+
+    fn ssh_keygen(&self) -> PathBuf {
+        on_path("ssh-keygen").expect("ssh-keygen was on PATH at start")
+    }
+
+    /// Waits until the daemon accepts a connection; panics with its log when it exits first or
+    /// takes longer than 20 s.
+    fn await_listening(&mut self) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        loop {
+            if std::net::TcpStream::connect(("127.0.0.1", self.port)).is_ok() {
+                return;
+            }
+            if let Ok(Some(status)) = self.daemon.try_wait() {
+                panic!("sshd exited ({status}) before listening:\n{}", self.log());
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "sshd did not listen on port {} in 20 s:\n{}",
+                self.port,
+                self.log()
+            );
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
+}
+
+impl Drop for Sshd {
+    fn drop(&mut self) {
+        // Each client's shared connection, then the daemon: a master outlives the daemon's
+        // listener through its own connection.
+        let sockets = std::fs::read_dir(self.dir.join("ctl"))
+            .into_iter()
+            .flatten()
+            .filter_map(Result::ok)
+            .flat_map(|dir| std::fs::read_dir(dir.path()).into_iter().flatten())
+            .filter_map(Result::ok);
+        for socket in sockets {
+            let _ = std::process::Command::new(&self.ssh)
+                .arg("-F")
+                .arg("/dev/null")
+                .arg("-o")
+                .arg(format!("ControlPath={}", socket.path().display()))
+                .args(["-O", "exit", HOST_KEY_ALIAS])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+        }
+        let _ = self.daemon.kill();
+        let _ = self.daemon.wait();
+    }
+}
+
+/// `HTUI_TEST_SSHD`, else `sshd` on `PATH`, else `/usr/sbin/sshd`: absolute, as sshd needs to
+/// re-execute itself.
+fn sshd_binary() -> Result<PathBuf, String> {
+    if let Some(named) = std::env::var_os(SSHD_VAR).filter(|value| !value.is_empty()) {
+        let named = PathBuf::from(named);
+        return if named.is_file() {
+            std::fs::canonicalize(&named).map_err(|err| format!("{SSHD_VAR}: {err}"))
+        } else {
+            Err(format!("{SSHD_VAR}={} is not a file", named.display()))
+        };
+    }
+    on_path("sshd")
+        .or_else(|| {
+            let system = PathBuf::from("/usr/sbin/sshd");
+            system.is_file().then_some(system)
+        })
+        .ok_or_else(|| format!("no `sshd` on PATH or at /usr/sbin/sshd, and {SSHD_VAR} unset"))
+}
+
+/// `name` in a directory of `PATH`, absolute.
+fn on_path(name: &str) -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path)
+        .map(|dir| dir.join(name))
+        .find(|candidate| candidate.is_file())
+        .and_then(|found| std::fs::canonicalize(found).ok())
+}
+
+/// A fresh ed25519 key pair at `key` and `key.pub`, without a passphrase.
+fn keygen_into(keygen: &Path, key: &Path) {
+    let out = std::process::Command::new(keygen)
+        .args(["-q", "-t", "ed25519", "-N", "", "-C", "htui-test", "-f"])
+        .arg(key)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap_or_else(|err| panic!("{} did not run: {err}", keygen.display()));
+    assert!(
+        out.status.success(),
+        "ssh-keygen {} failed: {}",
+        key.display(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// The `known_hosts` line naming the public key in `public` under [`HOST_KEY_ALIAS`].
+fn known_hosts_line(public: &Path) -> String {
+    let key = std::fs::read_to_string(public).expect("the public key");
+    let mut words = key.split_whitespace();
+    let kind = words.next().expect("the key's type");
+    let body = words.next().expect("the key");
+    format!("{HOST_KEY_ALIAS} {kind} {body}\n")
+}
+
+/// A port nothing listens on now, on `127.0.0.1`.
+fn free_port() -> u16 {
+    std::net::TcpListener::bind(("127.0.0.1", 0))
+        .and_then(|listener| listener.local_addr())
+        .expect("a free port")
+        .port()
 }

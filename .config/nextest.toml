@@ -23,11 +23,17 @@ nextest-version = { required = "0.9.151" }
 # containers and volumes on one daemon, and one reads a container's processes.
 # A new live docker case goes in one of those modules. Being ignored, they are
 # listed only with `--run-ignored all` added to the show-config line above.
+#
+# The `#[ignore]`d live ssh cases (MOD-131) sit in an `ssh_live` module in the
+# same three `it` binaries, each with its own `ONE_AT_A_TIME` lock, and share
+# `live-ssh`: each starts a user-level sshd, and the kill cases read this box's
+# processes, which are the remote's.
 
 [test-groups]
 live-qdrant = { max-threads = 1 }
 live-agent = { max-threads = 1 }
 live-docker = { max-threads = 1 }
+live-ssh = { max-threads = 1 }
 
 [[profile.default.overrides]]
 filter = 'test(/^qdrant_live::|^qdrant_worker::|live_qdrant/)'
@@ -40,6 +46,10 @@ test-group = 'live-agent'
 [[profile.default.overrides]]
 filter = 'binary(it) and test(/^docker_live::/)'
 test-group = 'live-docker'
+
+[[profile.default.overrides]]
+filter = 'binary(it) and test(/^ssh_live::/)'
+test-group = 'live-ssh'
 
 # The gate's profile: run everything, retry once (a pass on retry shows as
 # FLAKY in the summary), and write per-test times to

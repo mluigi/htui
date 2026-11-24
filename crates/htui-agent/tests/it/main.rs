@@ -36,6 +36,7 @@ mod replay;
 mod shell_quote;
 mod ssh_channel;
 mod ssh_host;
+mod ssh_live;
 mod ssh_locator;
 mod ssh_probe;
 mod target_channel;
