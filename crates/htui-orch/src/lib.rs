@@ -34,13 +34,15 @@
 //! freshness sweep's runner: the pure judge's verdicts on each project's entries, written
 //! compare-and-set, with git read through a [`freshness::PinProbe`]. MOD-143 adds [`subgraph`],
 //! a subgraph node's pure rules: which child items it runs, the refusal it names, and the outcome
-//! of its child runs.
+//! of its child runs. MOD-117 M3 adds [`components`], the compose seam a workspace's components
+//! start and stop through, and the [`components::ComponentOps`] a run's components come up by.
 //!
 //! [`walk`]: mod@walk
 #![warn(missing_docs)]
 
 pub mod closeout;
 pub mod command;
+pub mod components;
 #[cfg(feature = "test-support")]
 pub mod conformance;
 pub mod divide;

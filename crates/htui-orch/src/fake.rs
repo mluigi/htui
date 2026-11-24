@@ -31,6 +31,7 @@ use htui_agent::event::{
 };
 use htui_agent::fake::{FAKE_AGENT_NAME, FakeDriver, SpecSlot};
 use htui_agent::record::{Control, Signal};
+use htui_agent::target_channel::ExecOutput;
 use htui_core::fixtures::ids;
 use htui_core::model::Transport;
 use htui_core::model::{
@@ -65,12 +66,16 @@ pub async fn state_in(store: &MemStore, id: ItemId) -> ItemState {
 }
 
 use crate::command::{Command, CommandOutcome, EngineError};
+use crate::components::{
+    BringUp, ComponentOps, ComponentsUp, ComposeCall, ComposeCli, ComposeError,
+};
 use crate::engine::{ControlFor, DeadWalks, PolicyFor, SessionKey, Tails};
 use crate::graph::GraphSource;
 use crate::isolate::{
     ChangedPaths, Clock, EnvFiles, FanoutSlot, IsolateError, Isolator, IsolatorFuture, LandRequest,
     PartTip, PinView, Prepared, PreparedTree, ResetReport, RunBranches,
 };
+use crate::secrets::ComponentLayer;
 use crate::target::collect::{CollectOutcome, CollectRefusal};
 use crate::target::ops::{CollectRepo, OpsFuture, PlaceRepo, PrepareRepo, RunPlace, TargetOps};
 use crate::target::seed::{PrepareRefusal, Seeded};
@@ -2720,6 +2725,206 @@ struct TargetScript {
     prepare: Option<std::result::Result<Seeded, String>>,
     /// What the next `collect`s answer, FIFO; empty is `Created` at [`FakeTargets::tip_of`].
     collects: VecDeque<std::result::Result<CollectOutcome, String>>,
+}
+
+/// A [`ComposeCli`] that runs nothing (MOD-117 M3): it answers from a script per verb (`up`,
+/// `stop`, `ps`, `ps-labels`, `rm`) and records every call, its env values included.
+///
+/// A verb's answers are FIFO, and its last one stays: once a verb has one answer left, every
+/// later call gets it. An unscripted verb exits 0 with nothing said. [`missing`](Self::missing)
+/// is a box with no docker CLI: every call answers [`ComposeError::NoDocker`].
+#[derive(Debug, Default)]
+pub struct FakeCompose {
+    answers: Mutex<BTreeMap<&'static str, VecDeque<std::result::Result<ExecOutput, ComposeError>>>>,
+    calls: Mutex<Vec<ComposeCall>>,
+    missing: bool,
+}
+
+impl FakeCompose {
+    /// A fresh fake: nothing scripted, nothing called, docker present.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// A box without docker: every call is [`ComposeError::NoDocker`] with
+    /// [`no_docker_cli`](htui_agent::docker::no_docker_cli)'s sentence.
+    #[must_use]
+    pub fn missing() -> Self {
+        Self {
+            missing: true,
+            ..Self::default()
+        }
+    }
+
+    /// Queue `answer` for the next call of `verb`.
+    pub fn answer(
+        &self,
+        verb: &'static str,
+        answer: std::result::Result<ExecOutput, ComposeError>,
+    ) {
+        self.answers
+            .lock()
+            .expect("no panic holds the fake compose's lock")
+            .entry(verb)
+            .or_default()
+            .push_back(answer);
+    }
+
+    /// Every call, in order.
+    #[must_use]
+    pub fn calls(&self) -> Vec<ComposeCall> {
+        self.calls
+            .lock()
+            .expect("no panic holds the fake compose's lock")
+            .clone()
+    }
+
+    /// The value call `index` added to the environment as `name`; `None` when it added none, or
+    /// there is no such call.
+    #[must_use]
+    pub fn env_of(&self, index: usize, name: &str) -> Option<String> {
+        let calls = self
+            .calls
+            .lock()
+            .expect("no panic holds the fake compose's lock");
+        calls
+            .get(index)?
+            .env
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.as_str().to_owned())
+    }
+}
+
+impl ComposeCli for FakeCompose {
+    fn run<'a>(
+        &'a self,
+        call: &'a ComposeCall,
+    ) -> OpsFuture<'a, std::result::Result<ExecOutput, ComposeError>> {
+        Box::pin(async move {
+            self.calls
+                .lock()
+                .expect("no panic holds the fake compose's lock")
+                .push(call.clone());
+            if self.missing {
+                return Err(ComposeError::NoDocker(htui_agent::docker::no_docker_cli(
+                    "no `docker` on PATH",
+                )));
+            }
+            let mut answers = self
+                .answers
+                .lock()
+                .expect("no panic holds the fake compose's lock");
+            let Some(queue) = answers.get_mut(call.verb) else {
+                return Ok(ExecOutput {
+                    code: Some(0),
+                    ..ExecOutput::default()
+                });
+            };
+            if queue.len() > 1 {
+                queue.pop_front().expect("more than one answer")
+            } else {
+                queue
+                    .front()
+                    .cloned()
+                    .expect("a verb's queue is never empty")
+            }
+        })
+    }
+}
+
+/// What a [`FakeComponentOps`] answers: the layer's vars and passwords, or the refusal.
+pub type ScriptedComponents =
+    std::result::Result<(BTreeMap<String, String>, BTreeMap<String, String>), String>;
+
+/// A [`ComponentOps`] that starts nothing (MOD-117 M3): every call answers its one scripted
+/// answer, a fresh [`ComponentsUp`] each time (`ResolvedSecrets` is not `Clone`) whose `started`
+/// is the request's instance labels, and records `(run, project, services)`. The default answers
+/// an empty layer.
+#[derive(Debug)]
+pub struct FakeComponentOps {
+    answer: Mutex<ScriptedComponents>,
+    calls: Mutex<Vec<(RunId, ProjectId, Vec<String>)>>,
+}
+
+impl Default for FakeComponentOps {
+    fn default() -> Self {
+        Self::script(Ok((BTreeMap::new(), BTreeMap::new())))
+    }
+}
+
+impl FakeComponentOps {
+    /// A fake that answers an empty layer.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// A fake that answers `answer` on every call.
+    #[must_use]
+    pub fn script(answer: ScriptedComponents) -> Self {
+        Self {
+            answer: Mutex::new(answer),
+            calls: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// A fake whose layer is `vars` and the passwords `secrets`.
+    #[must_use]
+    pub fn answering(vars: BTreeMap<String, String>, secrets: BTreeMap<String, String>) -> Self {
+        Self::script(Ok((vars, secrets)))
+    }
+
+    /// A fake that refuses every bring-up with `reason`.
+    #[must_use]
+    pub fn refusing(reason: &str) -> Self {
+        Self::script(Err(reason.to_owned()))
+    }
+
+    /// Every call's `(run, project, services)`, in order.
+    #[must_use]
+    pub fn calls(&self) -> Vec<(RunId, ProjectId, Vec<String>)> {
+        self.calls
+            .lock()
+            .expect("no panic holds the fake component ops' lock")
+            .clone()
+    }
+}
+
+impl ComponentOps for FakeComponentOps {
+    fn bring_up<'a>(
+        &'a self,
+        req: &'a BringUp<'a>,
+    ) -> OpsFuture<'a, std::result::Result<ComponentsUp, String>> {
+        Box::pin(async move {
+            let services = req
+                .instances
+                .iter()
+                .flat_map(|instance| instance.services.iter().cloned())
+                .collect();
+            self.calls
+                .lock()
+                .expect("no panic holds the fake component ops' lock")
+                .push((req.run, req.project.id, services));
+            let (vars, secrets) = self
+                .answer
+                .lock()
+                .expect("no panic holds the fake component ops' lock")
+                .clone()?;
+            Ok(ComponentsUp {
+                layer: ComponentLayer {
+                    vars,
+                    secrets: htui_core::secret::ResolvedSecrets::new(secrets),
+                },
+                started: req
+                    .instances
+                    .iter()
+                    .map(|instance| instance.label(req.set))
+                    .collect(),
+            })
+        })
+    }
 }
 
 /// A [`TargetOps`] that touches no target (MOD-132 M2 P3): it answers from a script per repo and

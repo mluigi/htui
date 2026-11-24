@@ -48,6 +48,9 @@ futures      = { workspace = true }
 # MOD-44 M2 P29b: a target's committed tree comes to this box as `git archive --format=tar`,
 # unpacked by `target/snapshot.rs` for excerpts.
 tar          = { workspace = true }
+# MOD-117 M3 D3: a component's password reaches `docker compose up` as an env var only, never
+# the argv or a file, held in a wiped buffer on the way (`DockerCli::run_in`'s env).
+zeroize      = { workspace = true }
 
 # Only to name `PROCESS_CREATION_FLAGS` for `CREATE_NO_WINDOW`, exactly as `htui-agent` does
 # (`crates/htui-agent/src/launch.rs:1139-1143`): `process-wrap`'s `CreationFlags` wraps that type

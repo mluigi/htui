@@ -3226,6 +3226,7 @@ dependencies = [
  "walkdir",
  "which",
  "windows",
+ "zeroize",
 ]
 
 [[package]]
