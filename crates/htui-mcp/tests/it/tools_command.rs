@@ -277,8 +277,6 @@ impl Scrubber for Unmaskable {
 
 // ---------------------------------------------------------------------------------------------
 
-/// OQ-7, D14: the command is queued, admitted, run in the session's `cwd` through `sh`, finished
-/// with its exit code and merged output, and answered with the row's id.
 /// MOD-44 M3 P48, M2 P29a: a session whose agent works on another box (a driven run's target
 /// box) is told about that box, while its `command_run` rows keep this box's id.
 #[tokio::test]
@@ -325,6 +323,8 @@ async fn a_session_on_its_work_box_describes_it_and_queues_on_this_box() {
     assert_eq!(row(&store, id).await.box_id, ids::BOX, "this box's row");
 }
 
+/// OQ-7, D14: the command is queued, admitted, run in the session's `cwd` through `sh`, finished
+/// with its exit code and merged output, and answered with the row's id.
 #[tokio::test]
 async fn a_command_runs_after_admission_and_returns_its_tail() {
     let dir = tempfile::tempdir().expect("a scratch cwd");
