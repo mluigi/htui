@@ -563,7 +563,9 @@ where
     /// The resolved `app_setting` map (blueprint A-2, H-11): those reads are inherent on both
     /// stores, so they are passed rather than read through a trait.
     pub app: BTreeMap<String, Value>,
-    /// ANA-5 §4.2's box projection for the prompt (blueprint H-11: `box_profile` is inherent too).
+    /// ANA-5 §4.2's box projection for the prompt (blueprint H-11: `box_profile` is inherent too):
+    /// this box's. A driven run's prompt describes its target box instead, read through
+    /// [`GraphSource::box_profile`](crate::graph::GraphSource::box_profile) (MOD-44 M3 P48).
     pub box_profile: BoxProfile,
     /// This box: the driver of the runs it enqueues and the box `claim_run` admits on (MOD-130
     /// M3, D8).
@@ -6201,7 +6203,8 @@ where
             row.mode,
             &self.parts.app,
             Some(&row.repo_scope),
-            self.parts.box_id,
+            // MOD-44 M3 P47: the box the run works on, so rung 3 reads its rows.
+            row.target_box_id,
         ))
         .await
         {
@@ -6511,10 +6514,12 @@ where
                 agents.insert(candidate.agent_id, agent);
             }
         }
+        // MOD-44 M3 P47: the rows of the box the session runs on: this box's for a run that is not
+        // driven, its target box's for a driven one.
         let boxes: BTreeMap<_, _> = self
             .parts
             .graphs
-            .agent_boxes(self.parts.box_id)
+            .agent_boxes(run.target_box_id)
             .await?
             .into_iter()
             .map(|row| (row.agent_id, row))
@@ -9878,6 +9883,7 @@ where
             .await?;
         let commands = crate::tools::frozen_commands(snapshot.toolbox.as_ref(), &phase.commands);
         let (caps, _scan, _deadline) = settings::resolve_excerpt_caps(&self.parts.app);
+        let work_box = self.work_box_profile(run).await?;
         let spec = |reverse: bool| PromptSpec {
             role: TemplateRole::of_name(&template.name),
             template: TemplateRef {
@@ -9896,7 +9902,7 @@ where
             attempt,
             documents: Vec::new(),
             upstream: Vec::new(),
-            box_profile: self.parts.box_profile.clone(),
+            box_profile: work_box.clone(),
             // MOD-33 D267, D272: the judge body cannot place `{{box}}`, so the switch decides
             // nothing here — the hostname is neither rendered nor masked (it is masked only where
             // `{{box}}` is placed); the replayed task keeps whatever the candidate saw.
@@ -10992,7 +10998,7 @@ where
             attempt: step.attempt,
             documents,
             upstream,
-            box_profile: self.parts.box_profile.clone(),
+            box_profile: self.work_box_profile(run).await?,
             // MOD-33 D267: the project's switch, resolved here because `assemble` is pure.
             box_hostname: settings::resolve_box_hostname(Some(&project.settings)),
             // MOD-9 D44: the global, project and phase attachments of this phase, most specific
@@ -11937,6 +11943,8 @@ where
             workspace_id: run.workspace_id,
             item_id: run.item_id,
             box_id: self.parts.box_id,
+            // MOD-44 M3 P48: `box_profile` describes the box the agent runs on.
+            work_box_id: run.target_box_id,
             user: self.parts.user,
             fence: StepFence::Lease(self.parts.owner),
             // PRD OQ-5: no item, or no kind, withholds `document_write`.
@@ -11986,6 +11994,21 @@ where
     /// Plan D8: every instant the walk hands a writer comes from here.
     fn now(&self) -> DateTime<Utc> {
         self.parts.clock.now()
+    }
+
+    /// MOD-44 M3 P48: the prompt's `box` section: the box `run`'s sessions run on. A run whose
+    /// target box is this box makes no read; a driven run's is read through the graph source,
+    /// falling back to this box's when the source reads no boxes or the row is gone.
+    async fn work_box_profile(&self, run: &Run) -> Result<BoxProfile, EngineError> {
+        if run.target_box_id == self.parts.box_id {
+            return Ok(self.parts.box_profile.clone());
+        }
+        Ok(self
+            .parts
+            .graphs
+            .box_profile(run.target_box_id)
+            .await?
+            .unwrap_or_else(|| self.parts.box_profile.clone()))
     }
 
     /// Plan D85: the lease's TTL and heartbeat interval, from `app_setting` with §10's defaults.
@@ -29923,6 +29946,7 @@ mod tests {
                     workspace_id: Some(ids::WORKSPACE_PLATFORM),
                     item_id: Some(ids::HTUI_FEAT_3),
                     box_id: harness.orch.box_id(),
+                    work_box_id: harness.orch.box_id(),
                     user: harness.orch.user(),
                     fence: StepFence::Lease(harness.orch.owner()),
                     output_kind: Some("prd".to_owned()),

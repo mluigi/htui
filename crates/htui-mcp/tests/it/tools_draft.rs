@@ -37,6 +37,7 @@ fn step_scope(project: ProjectId, workspace: Option<WorkspaceId>, item: ItemId) 
         workspace_id: workspace,
         item_id: Some(item),
         box_id: ids::BOX,
+        work_box_id: ids::BOX,
         user: ids::USER,
         fence: StepFence::Lease(Uuid::new_v4()),
         output_kind: Some("plan".to_owned()),

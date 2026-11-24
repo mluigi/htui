@@ -10347,6 +10347,7 @@ mod tests {
             workspace_id: None,
             item_id: None,
             box_id: ids::BOX,
+            work_box_id: ids::BOX,
             user: ids::USER,
             fence: htui_core::store::StepFence::Unleased,
             output_kind: None,

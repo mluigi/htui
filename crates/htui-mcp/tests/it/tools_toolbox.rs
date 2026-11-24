@@ -36,6 +36,7 @@ fn scope(user: UserId, project: ProjectId) -> ToolScope {
         workspace_id: None,
         item_id: None,
         box_id: ids::BOX,
+        work_box_id: ids::BOX,
         user,
         fence: StepFence::Unleased,
         output_kind: None,

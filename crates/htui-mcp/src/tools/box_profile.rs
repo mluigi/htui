@@ -1,4 +1,5 @@
-//! `box_profile` (MOD-11 M1, plan "Tools"): the scope's box, as JSON and as the prompt renders it.
+//! `box_profile` (MOD-11 M1, plan "Tools"): the scope's work box (MOD-44 M3 P48: a driven run's
+//! target box), as JSON and as the prompt renders it.
 //!
 //! The text is [`render::box_profile`] with the scope's [`HostnameLine`], so the tool and the
 //! prompt's `box` section cannot disagree (PRD OQ-3); with the project's switch off the JSON loses
@@ -32,10 +33,12 @@ pub(crate) async fn call<H: htui_core::store::WorkerHost>(
 ) -> ToolResult {
     let BoxProfileArgs {} = args(arguments)?;
     let scope = &ctx.session.scope;
-    let profile = htui_core::store::WorkerHost::box_profile(&ctx.host, scope.box_id)
+    // MOD-44 M3 P48: the box the agent runs on, a driven run's target box; not `box_id`, whose
+    // rows the session's other tools write.
+    let profile = htui_core::store::WorkerHost::box_profile(&ctx.host, scope.work_box_id)
         .await
         .map_err(store_error)?
-        .ok_or_else(|| ToolError(format!("not found: box {}", scope.box_id)))?;
+        .ok_or_else(|| ToolError(format!("not found: box {}", scope.work_box_id)))?;
     let text = render::box_profile(&profile, scope.hostname).content;
     let mut profile = serde_json::to_value(&profile)
         .map_err(|err| ToolError(format!("store unavailable: {err}")))?;
@@ -50,9 +53,11 @@ pub(crate) async fn call<H: htui_core::store::WorkerHost>(
 #[cfg(test)]
 mod tests {
     use htui_core::fixtures::ids;
-    use htui_core::model::{BoxId, ItemId, Transport};
+    use htui_core::model::{
+        BoxId, ItemId, NewChildBox, NewTarget, TargetId, TargetKind, Transport,
+    };
     use htui_core::prompt::render::{self, HostnameLine};
-    use htui_core::store::MemStore;
+    use htui_core::store::{MemStore, WriteStore as _};
     use htui_orch::tools::{ToolHost, ToolLease, ToolScope};
     use htui_store::Backend;
     use serde_json::{Value, json};
@@ -150,11 +155,59 @@ mod tests {
         );
     }
 
+    /// MOD-44 M3 P48: the profile is the scope's work box (a driven run's target box), not the
+    /// box whose rows the session writes.
+    #[tokio::test]
+    async fn box_profile_answers_the_work_box() {
+        let store = MemStore::demo();
+        let child = BoxId::new();
+        let target = store
+            .create_target(NewTarget {
+                id: TargetId::new(),
+                name: "driven docker".to_owned(),
+                kind: TargetKind::Docker,
+                locator: json!({}),
+            })
+            .await
+            .expect("a target");
+        store
+            .attach_child_box(NewChildBox {
+                id: child,
+                parent: ids::BOX,
+                hostname: "driven-box".to_owned(),
+                target: target.id,
+            })
+            .await
+            .expect("the demo box takes a child");
+        let host = McpHost::new(Backend::memory(store.clone())).expect("a host");
+        let mut on = scope(Transport::Acp);
+        on.work_box_id = child;
+        on.hostname = HostnameLine::Shown;
+        let lease = host.open(on).expect("a lease");
+        let mut client = host
+            .client(&lease.spec.env[ENV_TOKEN])
+            .expect("a live session");
+        client.initialize().await.expect("initialize");
+        let answer = parsed(&client.call("box_profile", json!({})).await.expect("a call"));
+        let expected = store
+            .box_profile(child)
+            .await
+            .expect("a read")
+            .expect("the child has a profile");
+        assert_eq!(answer["profile"]["hostname"], "driven-box");
+        assert_eq!(
+            answer["text"],
+            render::box_profile(&expected, HostnameLine::Shown)
+                .content
+                .as_str()
+        );
+    }
+
     #[tokio::test]
     async fn a_box_with_no_profile_is_not_found() {
         let mut on = scope(Transport::Acp);
         let missing = BoxId::new();
-        on.box_id = missing;
+        on.work_box_id = missing;
         let (_live, mut client) = session(on).await;
         let answer = client.call("box_profile", json!({})).await.expect("a call");
         assert!(answer.is_error);

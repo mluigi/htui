@@ -182,6 +182,18 @@ pub trait GraphSource: Sync {
     /// [`StoreError::NotFound`] for an unknown item or box, the item first; the backend's own
     /// failures; `Backend` offline refuses with its orchestration sentence.
     async fn missing_tags(&self, item: ItemId, box_id: BoxId) -> Result<Vec<String>>;
+
+    /// MOD-44 M3 P48: box `id` projected for the prompt's `box` section, read for a driven run,
+    /// whose session runs on its target box and not on the box walking it. `None` when no row
+    /// has that id, and from every source that does not read boxes (the default): the walk then
+    /// describes its own box (`EngineParts::box_profile`).
+    ///
+    /// # Errors
+    /// The backend's own failures.
+    async fn box_profile(&self, id: BoxId) -> Result<Option<htui_core::model::BoxProfile>> {
+        let _ = id;
+        Ok(None)
+    }
 }
 
 /// What [`resolve`] answers: the snapshot and the scope, ready for

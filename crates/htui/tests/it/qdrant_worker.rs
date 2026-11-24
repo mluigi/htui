@@ -451,6 +451,7 @@ fn agy_step() -> ToolScope {
         workspace_id: Some(ids::WORKSPACE_PLATFORM),
         item_id: Some(ItemId::new()),
         box_id: ids::BOX,
+        work_box_id: ids::BOX,
         user: ids::USER,
         fence: StepFence::Lease(uuid::Uuid::new_v4()),
         output_kind: Some("plan".to_owned()),

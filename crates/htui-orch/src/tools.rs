@@ -43,8 +43,13 @@ pub struct ToolScope {
     pub workspace_id: Option<WorkspaceId>,
     /// `run.item_id`; `None` for a fresh chat (OQ-8).
     pub item_id: Option<ItemId>,
-    /// The box the session runs on: `box_profile`'s subject.
+    /// This box: the one whose `command_run` rows, class limits and notes the session's tools
+    /// write and read (MOD-44 M2 P29a).
     pub box_id: BoxId,
+    /// MOD-44 M3 P48: the box the session's agent runs on: `box_profile`'s subject. The run's
+    /// target box (`run.target_box_id`) for an item step, which is [`box_id`](Self::box_id)
+    /// unless the run is driven on a target; `box_id` in every other scope.
+    pub work_box_id: BoxId,
     /// Who the writes are attributed to.
     pub user: UserId,
     /// The lease every write is made under (I-3).
@@ -884,6 +889,7 @@ mod tests {
             workspace_id: None,
             item_id: None,
             box_id: ids::BOX,
+            work_box_id: ids::BOX,
             user: ids::USER,
             fence: StepFence::Unleased,
             output_kind: None,
