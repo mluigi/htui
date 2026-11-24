@@ -9,6 +9,8 @@
 //! - [`channel::SshChannel`] is the [`TargetChannel`](crate::target_channel::TargetChannel) to
 //!   one destination: every exec runs under a wrapper that lets a deadline kill the command's
 //!   whole process group on the remote, in the login directory.
+//! - [`host::SshHost`] is the ssh side of a box's ssh targets: each run's directory on the
+//!   remote and the helper uploaded there.
 //! - `testkit` (feature `test-support`, Unix) is a fake ssh CLI for tests without an sshd.
 
 use std::fmt;
@@ -20,6 +22,7 @@ use crate::docker::escape_controls;
 
 pub mod channel;
 pub mod cli;
+pub mod host;
 #[cfg(all(feature = "test-support", unix))]
 pub mod testkit;
 
@@ -298,4 +301,29 @@ pub fn ssh_port_refused(port: &str) -> String {
         "{} cannot be an ssh port: a port is a number from 1 to 65535",
         escape_controls(port)
     )
+}
+
+/// This build drives ssh targets from Linux only (MOD-131 D3): the helper it uploads is its own
+/// executable, which runs on a Linux remote of this box's architecture.
+#[must_use]
+pub fn ssh_not_linux() -> String {
+    "ssh targets are driven from Linux only: htui uploads its own executable to the remote, \
+     which must be a Linux machine of this box's architecture"
+        .to_owned()
+}
+
+/// The helper uploaded to `dest` does not hash to this box's executable: the upload was
+/// removed.
+#[must_use]
+pub fn helper_upload_corrupt(dest: &SshDest) -> String {
+    format!(
+        "the htui executable uploaded to {dest} does not match this box's (its sha256 differs), \
+         so it was removed; check the remote's disk space and try again"
+    )
+}
+
+/// `verb` failed on `dest`; `line` is the last line it said, escaped.
+#[must_use]
+pub fn ssh_failed(dest: &SshDest, verb: &str, line: &str) -> String {
+    format!("{verb} failed on {dest}: {line}")
 }

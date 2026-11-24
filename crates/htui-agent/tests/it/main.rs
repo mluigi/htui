@@ -35,6 +35,7 @@ mod relay;
 mod replay;
 mod shell_quote;
 mod ssh_channel;
+mod ssh_host;
 mod ssh_locator;
 mod target_channel;
 mod tool_archive;
