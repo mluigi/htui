@@ -5322,13 +5322,16 @@ where
             return Ok(rest);
         }
         // MOD-117 M3 D9: a running local run's components up before its first step, once per
-        // walk's secrets; a refusal ends the run and settles what a resumed walk left.
-        let row = self.run(run).await?;
-        if row.status == RunStatus::Running {
-            if row.is_driven() {
-                Box::pin(self.warn_driven_components(&row)).await;
-            } else if let Err(sentence) = Box::pin(self.components_ready(&row)).await? {
-                return Box::pin(self.components_refusal(&row, &sentence)).await;
+        // walk's secrets; a refusal ends the run and settles what a resumed walk left. Scoped,
+        // so the row is not held across the walk below.
+        {
+            let row = self.run(run).await?;
+            if row.status == RunStatus::Running {
+                if row.is_driven() {
+                    Box::pin(self.warn_driven_components(&row)).await;
+                } else if let Err(sentence) = Box::pin(self.components_ready(&row)).await? {
+                    return Box::pin(self.components_refusal(&row, &sentence)).await;
+                }
             }
         }
         // The run's own control, watched for a cancel to forward into the walk (F18). One for the
