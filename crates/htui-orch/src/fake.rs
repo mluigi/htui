@@ -2846,6 +2846,8 @@ pub type ScriptedComponents =
 pub struct FakeComponentOps {
     answer: Mutex<ScriptedComponents>,
     calls: Mutex<Vec<(RunId, ProjectId, Vec<String>)>>,
+    /// MOD-117 M3 T4a: each call's member projects (by id) and folder row, in call order.
+    lent: Mutex<Vec<(Vec<ProjectId>, Option<htui_core::model::WorkspaceBoxPath>)>>,
 }
 
 impl Default for FakeComponentOps {
@@ -2867,6 +2869,7 @@ impl FakeComponentOps {
         Self {
             answer: Mutex::new(answer),
             calls: Mutex::new(Vec::new()),
+            lent: Mutex::new(Vec::new()),
         }
     }
 
@@ -2890,6 +2893,16 @@ impl FakeComponentOps {
             .expect("no panic holds the fake component ops' lock")
             .clone()
     }
+
+    /// Every call's bound member projects (by id) and this box's folder row, in call order
+    /// (MOD-117 M3 D9: what the engine lends [`BringUp`]).
+    #[must_use]
+    pub fn lent(&self) -> Vec<(Vec<ProjectId>, Option<htui_core::model::WorkspaceBoxPath>)> {
+        self.lent
+            .lock()
+            .expect("no panic holds the fake component ops' lock")
+            .clone()
+    }
 }
 
 impl ComponentOps for FakeComponentOps {
@@ -2907,6 +2920,13 @@ impl ComponentOps for FakeComponentOps {
                 .lock()
                 .expect("no panic holds the fake component ops' lock")
                 .push((req.run, req.project.id, services));
+            self.lent
+                .lock()
+                .expect("no panic holds the fake component ops' lock")
+                .push((
+                    req.members.iter().map(|member| member.id).collect(),
+                    req.folder_row.cloned(),
+                ));
             let (vars, secrets) = self
                 .answer
                 .lock()
@@ -3402,6 +3422,10 @@ pub struct FakeOrchestrator {
     /// with them whether `fake_parts` lends [`targets`](Self::targets). Carried by
     /// [`restarted`](Self::restarted): the rows are the store's.
     driven: Mutex<Option<(BoxId, TargetId)>>,
+    /// MOD-117 M3 D9: how a run's components come up in the engines built over this harness, or
+    /// none (production's `--demo` value: a run with components is refused). Carried by
+    /// [`restarted`](Self::restarted): the fake stands for the machine's docker.
+    components: Option<Arc<FakeComponentOps>>,
 }
 
 /// MOD-138 M3 T3 (F14): what [`FakeOrchestrator`] counts of its sessions. Counting adds no
@@ -3670,6 +3694,7 @@ impl FakeOrchestrator {
             sessions: Arc::new(Sessions::default()),
             targets,
             driven: Mutex::new(None),
+            components: None,
         }
     }
 
@@ -3743,6 +3768,7 @@ impl FakeOrchestrator {
             sessions: Arc::new(Sessions::default()),
             targets: Arc::clone(&self.targets),
             driven: Mutex::new(self.driven_pair()),
+            components: self.components.clone(),
         }
     }
 
@@ -3847,6 +3873,23 @@ impl FakeOrchestrator {
     #[must_use]
     pub fn target_ops(&self) -> Option<&dyn TargetOps> {
         self.driven_pair().map(|_| &*self.targets as &dyn TargetOps)
+    }
+
+    /// MOD-117 M3 D9: every engine built over this harness brings a run's components up through
+    /// `components`; a [`restarted`](Self::restarted) process keeps them unless it is given others.
+    #[must_use]
+    pub fn with_component_ops(mut self, components: Arc<FakeComponentOps>) -> Self {
+        self.components = Some(components);
+        self
+    }
+
+    /// MOD-117 M3 D9: the component operations `fake_parts` lends the engine, or `None` (the
+    /// value under `--demo`, which refuses a run with components).
+    #[must_use]
+    pub fn component_ops(&self) -> Option<&dyn ComponentOps> {
+        self.components
+            .as_deref()
+            .map(|components| components as &dyn ComponentOps)
     }
 
     /// The child box and target [`driven`](Self::driven) seeded, if it ran.

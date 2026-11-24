@@ -622,6 +622,15 @@ pub enum EngineError {
         /// What the scan found.
         files: crate::isolate::EnvFiles,
     },
+    /// MOD-117 M3 D9: an `AcceptArtifact` refused because the run's components could not start
+    /// (or nothing here can start them). Nothing was written; the accept can be tried again.
+    #[error("{reason}")]
+    Components {
+        /// The run whose promoted step was to be accepted.
+        run: RunId,
+        /// The refusal's sentence, as the run's failure would read it.
+        reason: String,
+    },
     /// The driver failed, or the session's stream closed before its `done`.
     #[error(transparent)]
     Driver(#[from] htui_agent::error::DriverError),
@@ -2297,6 +2306,14 @@ mod tests {
     /// The named refusals are what a human reads, so their bytes are part of the contract.
     #[test]
     fn the_named_refusals_say_what_went_wrong() {
+        assert_eq!(
+            EngineError::Components {
+                run: ids::RUN_2,
+                reason: crate::components::components_failed("db did not come up: unhealthy"),
+            }
+            .to_string(),
+            "the run's components could not start: db did not come up: unhealthy"
+        );
         assert_eq!(
             EngineError::ItemBlocked {
                 item: ids::HTUI_FEAT_3,

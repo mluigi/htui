@@ -1,3 +1,4 @@
+mod components_run;
 mod compose_cli;
 mod docker_live;
 mod fake_conformance;

@@ -33,6 +33,7 @@ use super::{AgentSelector, Engine, EngineError, GraphSource, Isolator, SessionSi
 use crate::command::{
     Rest, collect_enabled, not_waiting_to_collect, nothing_to_collect, stale_run, stale_step,
 };
+use crate::components::components_not_on_target;
 use crate::isolate::Clock;
 use crate::isolate::{
     ChangedPaths, EnvFiles, FanoutSlot, IsolateError, IsolatorFuture, LandRequest, PartTip,
@@ -293,6 +294,15 @@ where
             let failure = prepare_refused(&target.to_string(), &target_gone());
             return self.prepare_refusal(&row, stage, &failure).await.map(Some);
         };
+        // MOD-117 M3 D9: components start on this box only, so a driven run with some is
+        // refused before its target opens or anything is seeded.
+        if Box::pin(self.run_instances(&row))
+            .await?
+            .is_some_and(|read| !read.instances.is_empty())
+        {
+            let failure = components_not_on_target(binding.target.kind);
+            return self.prepare_refusal(&row, stage, &failure).await.map(Some);
+        }
         let Some(targets) = self.parts.targets else {
             let failure = prepare_refused(&binding.target.name, &no_target_ops());
             return self.prepare_refusal(&row, stage, &failure).await.map(Some);

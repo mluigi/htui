@@ -97,6 +97,7 @@ macro_rules! with_engine {
             tails: htui_orch::Tails::Walk,
             tools: None,
             targets: Some(&fix.targets),
+            components: None,
         });
         $body
     }};

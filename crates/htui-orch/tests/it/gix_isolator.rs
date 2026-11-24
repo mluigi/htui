@@ -124,6 +124,7 @@ macro_rules! engine_as {
             tails: htui_orch::Tails::Walk,
             tools: None,
             targets: None,
+            components: None,
         });
         $body
     }};

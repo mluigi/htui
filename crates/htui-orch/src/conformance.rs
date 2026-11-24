@@ -25100,6 +25100,7 @@ mod fanout_paths {
             tails: crate::engine::Tails::Walk,
             tools: None,
             targets: None,
+            components: None,
         });
 
         let err = engine

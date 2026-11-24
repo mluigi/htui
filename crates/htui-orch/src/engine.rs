@@ -582,6 +582,8 @@ where
     /// carry its docker targets (MOD-44 P32), or the ones a test injects; `None` refuses a driven
     /// run at prepare with [`no_target_ops`](crate::target::ops::no_target_ops).
     pub targets: Option<&'a dyn crate::target::ops::TargetOps>,
+    /// MOD-117 M3 D9: how a run's components come up on this box; `None` refuses a run that has some.
+    pub components: Option<&'a dyn crate::components::ComponentOps>,
 }
 
 /// `Debug` is hand written for one field: a driver factory is a `dyn Fn` and `dyn Fn` is not
@@ -611,6 +613,7 @@ where
             .field("tails", &self.tails)
             .field("tools", &self.tools)
             .field("targets", &self.targets)
+            .field("components", &self.components)
             .finish_non_exhaustive()
     }
 }
@@ -925,6 +928,9 @@ mod revalidate;
 // MOD-132 M2: a driven run's `prepare` and `collect` stages and its collect verb (the module's
 // own docs, so its links resolve there).
 pub mod target;
+
+/// MOD-117 M3 D9: a run's components brought up before its first step, [`Engine::components_ready`].
+mod components;
 
 #[cfg(test)]
 mod walk_scopes {
@@ -2975,6 +2981,14 @@ where
         Box::pin(self.secrets_ready(&run))
             .await?
             .map_err(EngineError::Secrets)?;
+        // MOD-117 M3 D9: the walk the accept continues needs the run's components; a refusal
+        // here writes nothing, so the accept can be tried again.
+        if let Err(reason) = Box::pin(self.components_ready(&run)).await? {
+            return Err(EngineError::Components {
+                run: run.id,
+                reason,
+            });
+        }
 
         // Plan D108's order: after the pure guard and before the first write.
         let until = self.take_lease(run.id).await?;
@@ -5306,6 +5320,16 @@ where
         // after (claim, resume, recovery, a gate answer); a no-op once its row is `done`.
         if let Some(rest) = Box::pin(self.prepare_stage(run)).await? {
             return Ok(rest);
+        }
+        // MOD-117 M3 D9: a running local run's components up before its first step, once per
+        // walk's secrets; a refusal ends the run and settles what a resumed walk left.
+        let row = self.run(run).await?;
+        if row.status == RunStatus::Running {
+            if row.is_driven() {
+                Box::pin(self.warn_driven_components(&row)).await;
+            } else if let Err(sentence) = Box::pin(self.components_ready(&row)).await? {
+                return Box::pin(self.components_refusal(&row, &sentence)).await;
+            }
         }
         // The run's own control, watched for a cancel to forward into the walk (F18). One for the
         // walk: a fresh lookup per wake would read a cancel already seen as a change again.
@@ -12720,6 +12744,8 @@ fn failure_text(phase: &str, err: &EngineError) -> String {
             files: files.clone(),
         }
         .to_string(),
+        // MOD-117 M3 D9: the refusal's own sentence.
+        EngineError::Components { reason, .. } => reason.clone(),
         other => other.to_string(),
     }
 }
@@ -13449,6 +13475,7 @@ pub(crate) async fn fake_parts_with<'a, A: AgentSelector + ?Sized>(
         tails: orch.tails(),
         tools: orch.tool_host(),
         targets: orch.target_ops(),
+        components: orch.component_ops(),
     })
 }
 
@@ -13835,6 +13862,7 @@ mod tests {
             tails: super::Tails::Walk,
             tools: None,
             targets: None,
+            components: None,
         });
 
         let CommandOutcome::Started { run, .. } = engine
@@ -13931,6 +13959,7 @@ mod tests {
             tails: super::Tails::Walk,
             tools: None,
             targets: None,
+            components: None,
         });
 
         let CommandOutcome::Started { run, rest } = engine
@@ -16873,6 +16902,7 @@ mod tests {
             tails: super::Tails::Walk,
             tools: None,
             targets: None,
+            components: None,
         });
 
         let refused = engine
@@ -16979,6 +17009,7 @@ mod tests {
             tails: super::Tails::Walk,
             tools: None,
             targets: None,
+            components: None,
         });
 
         engine
@@ -20418,6 +20449,7 @@ mod tests {
             tails: super::Tails::Walk,
             tools: None,
             targets: None,
+            components: None,
         });
 
         let refused = engine
@@ -23808,6 +23840,7 @@ mod tests {
             tails: super::Tails::Walk,
             tools: None,
             targets: None,
+            components: None,
         });
 
         assert_send(&engine.dispatch(Command::CancelRun { run: ids::RUN_2 }));
