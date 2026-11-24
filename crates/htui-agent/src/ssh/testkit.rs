@@ -5,8 +5,8 @@
 //! - `calls.log`: every call's arguments, `\x1f` between them and `\x1e` after the last, as the
 //!   fake docker CLI's;
 //! - `hosts/<host>/home`: the remote `$HOME`, where every command starts; `hosts/<host>/tmp`:
-//!   its `TMPDIR`, where the wrappers' pid files (`/tmp/htui-exec-…`, written in the command
-//!   string) land, so each host keeps its own; `hosts/<host>/bin`: first on its `PATH` (the
+//!   its `TMPDIR`, where what a command string names under `/tmp/htui-` lands (the wrappers'
+//!   pid files, the probe's forwarded socket), so each host keeps its own; `hosts/<host>/bin`: first on its `PATH` (the
 //!   `uname` shim of [`FakeSsh::platform`]);
 //! - `fail/<host>`: a one-shot failure, its exit code on the first line and its stderr after;
 //! - `unreachable/<host>`: every call exits 255 with `ssh: connect to host <h> port <p>:
@@ -43,8 +43,9 @@ US=$(printf '\037')
 RS=$(printf '\036')
 NL='
 '
-# The wrappers' fixed pid directory and name prefix on the remote.
-PIDS=/tmp/htui-exec-
+# The fixed prefix of htui's files under the remote's /tmp: the wrappers' pid files
+# (/tmp/htui-exec-...) and the probe's forwarded socket (/tmp/htui-fwd-...).
+TMPS=/tmp/htui-
 
 rec=
 first=1
@@ -96,7 +97,7 @@ if [ -f "$l" ] && mv "$l" "$l.$$" 2>/dev/null; then
   rm -f "$l.$$"
   lose=$root/lose/.$$
 fi
-cmd=$(printf '%s\n' "$cmd" | sed "s|$PIDS|$base/tmp/htui-exec-|g")
+cmd=$(printf '%s\n' "$cmd" | sed "s|$TMPS|$base/tmp/htui-|g")
 cd "$base/home" || exit 255
 
 # remote P: where the remote path P of a forward is on this box.
@@ -198,7 +199,7 @@ impl FakeSsh {
         self.host_dir(host).join("home")
     }
 
-    /// `host`'s `TMPDIR`, which also holds what a command names under `/tmp/htui-exec-`.
+    /// `host`'s `TMPDIR`, which also holds what a command names under `/tmp/htui-`.
     #[must_use]
     pub fn tmp(&self, host: &str) -> PathBuf {
         self.host_dir(host).join("tmp")

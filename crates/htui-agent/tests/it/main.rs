@@ -37,6 +37,7 @@ mod shell_quote;
 mod ssh_channel;
 mod ssh_host;
 mod ssh_locator;
+mod ssh_probe;
 mod target_channel;
 mod tool_archive;
 mod tool_manager;

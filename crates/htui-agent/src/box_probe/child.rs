@@ -152,6 +152,54 @@ pub async fn probe_here(
     })
 }
 
+/// The tool every run's prepare needs on a target (MOD-44 plan P13 step 7).
+const GIT: &str = "git";
+
+/// `place` lacks `git`, which every run's prepare needs. `place` is how a sentence names where
+/// the probe ran: `image <reference>` for a docker target, the destination for an ssh one.
+#[must_use]
+pub fn lacks_git(place: &str) -> String {
+    format!("{place} has no git on its PATH: a run prepares its clone with git")
+}
+
+/// Refuses a report of another protocol, another OS, another box than `child`, or one whose
+/// tools lack `git` (MOD-44 plan P13 step 7, MOD-131 plan P8 step 7), the one check both target
+/// kinds share.
+///
+/// Each kind keeps its own words: `place` names where the probe ran (`image <reference>` for
+/// docker, the destination for ssh), `not_linux` is the kind's "Linux only" sentence, and
+/// `unreadable` words a report that cannot be taken, given why.
+pub(crate) fn check_report(
+    report: &ChildProbeReport,
+    child: BoxId,
+    place: &str,
+    not_linux: &str,
+    unreadable: &(dyn Fn(&str) -> String + Sync),
+) -> Result<(), String> {
+    if report.protocol != CHILD_PROBE_PROTOCOL {
+        return Err(unreadable(&format!(
+            "it speaks protocol {}, and this build protocol {CHILD_PROBE_PROTOCOL}",
+            report.protocol
+        )));
+    }
+    if report.os_family != OsFamily::Linux {
+        return Err(format!(
+            "{not_linux} (the probe in {place} reports {})",
+            report.os_family
+        ));
+    }
+    if report.probe.box_id != child {
+        return Err(unreadable(&format!(
+            "it reports box {}, and the target's box is {child}",
+            report.probe.box_id
+        )));
+    }
+    if !report.probe.tools.iter().any(|tool| tool.name == GIT) {
+        return Err(lacks_git(place));
+    }
+    Ok(())
+}
+
 /// The build target's family: Windows, macOS, or Linux for every other Unix.
 const fn this_os_family() -> OsFamily {
     if cfg!(target_os = "windows") {

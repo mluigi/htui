@@ -4146,7 +4146,7 @@ async fn probe_one_target(
     login: &mut Vec<htui_agent::docker::probe::LoginHint>,
 ) -> Result<ProbedTarget, String> {
     use htui_agent::docker::container::DockerHost;
-    use htui_agent::docker::probe::{ProbeRequest, probe_target, record_probe};
+    use htui_agent::docker::probe::{ProbeRequest, login_hints, probe_target, record_probe};
     use htui_core::model::{NewChildBox, TargetBinding, TargetProbe, TargetProbeOutcome};
 
     let TargetProbeArgs {
@@ -4223,12 +4223,11 @@ async fn probe_one_target(
     let recorded = match &host {
         Ok(host) => record_probe(
             writer,
-            host,
             host.box_id(),
             &binding,
-            &agents,
             &outcome,
             Utc::now(),
+            |rows| login_hints(host, &binding, rows, &agents),
         )
         .await
         .map(|summary| {

@@ -11,6 +11,7 @@
 //!   whole process group on the remote, in the login directory.
 //! - [`host::SshHost`] is the ssh side of a box's ssh targets: each run's directory on the
 //!   remote and the helper uploaded there.
+//! - [`probe`] checks the remote's platform and probes the target through the uploaded helper.
 //! - `testkit` (feature `test-support`, Unix) is a fake ssh CLI for tests without an sshd.
 
 use std::fmt;
@@ -23,6 +24,7 @@ use crate::docker::escape_controls;
 pub mod channel;
 pub mod cli;
 pub mod host;
+pub mod probe;
 #[cfg(all(feature = "test-support", unix))]
 pub mod testkit;
 
@@ -326,4 +328,40 @@ pub fn helper_upload_corrupt(dest: &SshDest) -> String {
 #[must_use]
 pub fn ssh_failed(dest: &SshDest, verb: &str, line: &str) -> String {
     format!("{verb} failed on {dest}: {line}")
+}
+
+/// The machine behind `target` is `remote` (its `uname -s` and `uname -m`), and this build
+/// drives only `here`, Linux on this box's architecture (MOD-131 D3). `remote` is escaped.
+#[must_use]
+pub fn remote_platform_mismatch(target: &str, remote: &str, here: &str) -> String {
+    format!(
+        "target {target} is a {} machine, and this box drives only {here} ones over ssh: htui \
+         runs its own executable there",
+        escape_controls(remote)
+    )
+}
+
+/// `dest`'s login shell did not hand a quoted argument through unchanged: htui quotes every
+/// command for a POSIX shell.
+#[must_use]
+pub fn login_shell_not_posix(dest: &SshDest) -> String {
+    format!(
+        "the login shell on {dest} does not read POSIX shell quoting (a quoted argument came \
+         back changed): htui needs a POSIX login shell there, such as sh, bash or zsh"
+    )
+}
+
+/// This box's `htui`, uploaded to `dest`, did not run there; `line` is its last (escaped) line.
+/// A helper built against another libc than the remote's fails this way.
+#[must_use]
+pub fn ssh_helper_cannot_run(dest: &SshDest, line: &str) -> String {
+    format!(
+        "this box's htui cannot run on {dest}: {line}; the remote needs a libc this build runs on"
+    )
+}
+
+/// What `htui child-probe` printed on `dest` could not be read as its report; `why` says how.
+#[must_use]
+pub fn ssh_probe_output_unreadable(dest: &SshDest, why: &str) -> String {
+    format!("the probe on {dest} answered no readable report: {why}")
 }

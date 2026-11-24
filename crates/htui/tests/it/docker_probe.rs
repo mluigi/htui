@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use chrono::Utc;
 use htui_agent::docker::cli::DockerCli;
 use htui_agent::docker::container::{DockerHost, HostUser};
-use htui_agent::docker::probe::{ProbeRequest, probe_target, record_probe};
+use htui_agent::docker::probe::{ProbeRequest, login_hints, probe_target, record_probe};
 use htui_agent::docker::probe_name;
 use htui_agent::docker::testkit::FakeDocker;
 use htui_core::fixtures::ids;
@@ -120,17 +120,16 @@ async fn a_probe_through_the_real_htui_fills_a_linux_child_box() {
     };
     let outcome = probe_target(&host, &request).await;
     let probe = outcome.as_ref().expect("the probe succeeds");
-    assert_eq!(probe.image_digest, DIGEST);
+    assert_eq!(probe.image_digest.as_deref(), Some(DIGEST));
     assert_eq!(probe.report.os_family, OsFamily::Linux);
 
     let summary = record_probe(
         &store,
-        &host,
         host.box_id(),
         &binding,
-        &agents,
         &outcome,
         Utc::now(),
+        |rows| login_hints(&host, &binding, rows, &agents),
     )
     .await
     .expect("recorded");
