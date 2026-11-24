@@ -3,7 +3,7 @@
 **Source PRD**: `.claude/prds/mod-44-container-execution.prd.md`
 **Selected Milestone**: 3 — A person can start one
 **Complexity**: Large
-**Status**: planned (2026-11-19); re-fact-checked and amended 2026-11-24 against `dbc5db79` (see Amendments).
+**Status**: complete (2026-11-24): T1-T9 `adbac530`..`a33a8050`, review R1 `83f30715`..`cd3bb4d2`, gate green 11,155/11,155. Re-fact-checked and amended 2026-11-24 against `dbc5db79` (see Amendments).
 
 **Against what**: M1 committed in full (`995331da`, T1–T8: `git log --oneline main..HEAD`), M1's plan
 (`.claude/plans/mod-44-m1-container-channel-and-box.plan.md`, P1–P18) and M2's plan
