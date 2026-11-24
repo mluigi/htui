@@ -1752,6 +1752,54 @@ mod section {
         assert!(!flat(&frame).contains("probe failed"), "{frame}");
     }
 
+    /// MOD-44 R1 S-P39: a probe that answers while the retire question is open leaves the
+    /// question on screen (the notice is where it is drawn); the outcome shows in the re-read row.
+    #[tokio::test]
+    async fn a_probe_answer_keeps_an_open_retire_question() {
+        let (_, _, snapshot) = with_dev().await;
+        let dev = row(&snapshot, "dev").target.clone();
+        let (bench, mut section) = bench_with(&snapshot).await;
+        let answers = [
+            StoreReply::TargetProbed(Box::new(TargetProbeReport {
+                target: dev.id,
+                name: "dev".to_owned(),
+                outcome: Err("no usable docker CLI on this box".to_owned()),
+                login: Vec::new(),
+            })),
+            StoreReply::TargetProbed(Box::new(TargetProbeReport {
+                target: dev.id,
+                name: "dev".to_owned(),
+                outcome: Ok(ProbedTarget {
+                    status: TargetStatus::Ready,
+                    agents_written: 2,
+                }),
+                login: Vec::new(),
+            })),
+            StoreReply::Failed {
+                request: "probe_target",
+                message: "the probe could not start".to_owned(),
+            },
+        ];
+        for answer in &answers {
+            bench.key(&mut section, "p");
+            bench.key(&mut section, "d");
+            let _ = requests(&bench);
+            assert!(frame_has_question(&bench, &section));
+            bench.reply(&mut section, answer);
+            let frame = frame(&bench, &section);
+            assert!(frame_has_question(&bench, &section), "{answer:?}\n{frame}");
+            assert!(!frame.contains(PROBING), "{frame}");
+            for outcome in ["probe failed", "probed: ready", "could not start"] {
+                assert!(!flat(&frame).contains(outcome), "{frame}");
+            }
+            assert!(bench.key_hint(&section).contains("y retire"));
+            // The question is still the one `y` answers.
+            bench.key(&mut section, "n");
+            assert!(!frame_has_question(&bench, &section));
+            let _ = requests(&bench);
+        }
+    }
+
     /// MOD-44 R1 S-L2: another box's own (`local`) target is described as that box's, by name,
     /// and `d` on it says so rather than calling it this machine's.
     #[tokio::test]

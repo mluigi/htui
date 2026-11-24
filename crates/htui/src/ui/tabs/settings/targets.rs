@@ -641,6 +641,15 @@ impl TargetsSection {
         self.notice = Some(Notice::Error(retire_stale(retire.as_deref())));
     }
 
+    /// A probe's outcome as the notice, unless the retire question is open: the notice is where
+    /// the question is drawn, and `y` must still read as its answer. A recorded outcome still
+    /// shows in the row, which is read again.
+    fn probe_said(&mut self, said: Notice) {
+        if !matches!(self.mode, Mode::Retire(_)) {
+            self.notice = Some(said);
+        }
+    }
+
     /// The hint spec for the mode.
     fn hint_spec(&self) -> HintSpec {
         match &self.mode {
@@ -1028,7 +1037,7 @@ impl SettingsSection for TargetsSection {
             StoreReply::TargetProbed(report) => {
                 self.probing = None;
                 let said = report.status_line();
-                self.notice = Some(if report.outcome.is_ok() {
+                self.probe_said(if report.outcome.is_ok() {
                     Notice::Info(said)
                 } else {
                     Notice::Error(said)
@@ -1059,7 +1068,7 @@ impl SettingsSection for TargetsSection {
                 if *request == PROBE_TARGET && self.probing.is_some() =>
             {
                 self.probing = None;
-                self.notice = Some(Notice::Error(message.clone()));
+                self.probe_said(Notice::Error(message.clone()));
             }
             _ => {}
         }
