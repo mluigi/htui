@@ -25,7 +25,8 @@ use htui_core::model::{
     ResolvedInput, Run, RunCommand, RunCommandId, RunCommandStatus, RunId, RunMemoryWrite,
     RunStatus, RunStep, RunStepCommit, RunStepTree, RunSummary, Scope, SessionEvent, SettleOutcome,
     Status, StepGraphId, StepGraphPhase, StepId, StepOpening, StepOutcome, StepPermission,
-    StepStatus, UpstreamEntry, UserId, WorkspaceId, WorkspaceStop, WorkspaceSummary,
+    StepStatus, UpstreamEntry, UserId, WorkspaceBoxPath, WorkspaceId, WorkspaceStop,
+    WorkspaceSummary,
 };
 use htui_core::model::{CloseOutAccept, CloseOutChecklist};
 use htui_core::model::{CollectConsent, CollectSettle, NewRunCollect, RequestCollect, RunCollect};
@@ -254,6 +255,9 @@ impl htui_core::store::WorkerStore for PgStore {
         ids: &[RequirementId],
     ) -> Result<BTreeMap<RequirementId, i32>> {
         WriteStore::requirement_versions(self, ids).await
+    }
+    async fn workspace_box_paths(&self, workspace: WorkspaceId) -> Result<Vec<WorkspaceBoxPath>> {
+        WriteStore::workspace_box_paths(self, workspace).await
     }
     async fn transition(&self, id: ItemId, from: Status, to: Status) -> Result<bool> {
         WriteStore::transition(self, id, from, to).await
@@ -1060,6 +1064,9 @@ impl htui_core::store::WorkerStore for Writer {
         ids: &[RequirementId],
     ) -> Result<BTreeMap<RequirementId, i32>> {
         WriteStore::requirement_versions(self, ids).await
+    }
+    async fn workspace_box_paths(&self, workspace: WorkspaceId) -> Result<Vec<WorkspaceBoxPath>> {
+        WriteStore::workspace_box_paths(self, workspace).await
     }
     async fn transition(&self, id: ItemId, from: Status, to: Status) -> Result<bool> {
         WriteStore::transition(self, id, from, to).await

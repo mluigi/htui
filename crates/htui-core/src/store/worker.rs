@@ -12,12 +12,13 @@
 //! [`WriteStore`] method of the same name by path (UFCS): this module defines the new traits, so
 //! both families are in scope here and a method-call body would be ambiguous.
 //!
-//! `WorkerStore` is 111 methods, in the sections its declaration marks: 19 [`ReadStore`] reads
+//! `WorkerStore` is 112 methods, in the sections its declaration marks: 19 [`ReadStore`] reads
 //! (MOD-163 D12 adds `memory_entries`, MOD-139 M1 `run_plans`, MOD-150 M2 `links`, MOD-166 M1
-//! `item_requirements`, MOD-166 M2 `requirement_revisions`, MOD-135 M2 `close_out_checklist`); 8 [`WriteStore`] reads (MOD-166 M1 adds `requirement_versions`); 52
-//! run, step and lease methods, seven of them reads (`pending_resumes`, `pending_collects`,
-//! `integrations`, `run_collects`; MOD-139 M1 adds `insert_run_plan`, MOD-139 M2 `admit_plan`
-//! and `abandon_plans`; MOD-143 T3 the reads `item_children`, `child_runs` and `pending_wakes`
+//! `item_requirements`, MOD-166 M2 `requirement_revisions`, MOD-135 M2 `close_out_checklist`);
+//! 9 [`WriteStore`] reads (MOD-166 M1 adds `requirement_versions`, MOD-117 M3
+//! `workspace_box_paths`); 52 run, step and lease methods, seven of them reads
+//! (`pending_resumes`, `pending_collects`, `integrations`, `run_collects`; MOD-139 M1 adds
+//! `insert_run_plan`, MOD-139 M2 `admit_plan` and `abandon_plans`; MOD-143 T3 the reads `item_children`, `child_runs` and `pending_wakes`
 //! and the writes `wait_run`, `wake_run` and `cancel_waiting_run`); `write_document`; MOD-42's 4 command methods (`pending_stops` among
 //! them); MOD-11's 11 agent writes and lookups (`item_by_key`, `lease_holds`; MOD-164 adds
 //! `write_run_memory`, MOD-166 M1 `flag_memory_suspect` and `auto_retire_memory`, MOD-166 M2
@@ -38,7 +39,9 @@
 //! `item_text_matches`, the agent's workspace reads; MOD-112 M2 (plan D2) the reads
 //! `requirements`, `requirement`, `requirement_coverage`, `requirement_refinements` and
 //! `owner_documents`. MOD-112 M5 (plan D4) makes [`DraftStore`] a supertrait, so the MCP
-//! tools' `S: WorkerStore` and the TUI's `Writer` reach the drafts with no new bound.
+//! tools' `S: WorkerStore` and the TUI's `Writer` reach the drafts with no new bound. MOD-117 M3
+//! (plan D9) makes [`ComponentStore`] a supertrait and adds the read `workspace_box_paths`: the
+//! engine's component step reads a workspace's components and this box's folder of it.
 //! `WorkerHost` is `writer` plus 20 reads (blueprint F-5); MOD-41 T7 adds the 22nd,
 //! `queued_runs_on_box`; MOD-12 M1 adds seven (plan D3, D5, D6), the 29th `close_drained_batch`;
 //! MOD-12 M2 adds two (`batch_spend`, `project_settings`), 31.
@@ -70,7 +73,7 @@ use crate::model::{
     RunCommandStatus, RunId, RunMemoryWrite, RunPlan, RunStatus, RunStep, RunStepCommit,
     RunStepTree, RunSummary, Scope, SessionEvent, SettleOutcome, Status, StepGraphId,
     StepGraphPhase, StepId, StepOpening, StepOutcome, StepPermission, StepStatus, UpstreamEntry,
-    UserId, WorkspaceId, WorkspaceStop, WorkspaceSummary,
+    UserId, WorkspaceBoxPath, WorkspaceId, WorkspaceStop, WorkspaceSummary,
 };
 use crate::model::{CloseOutAccept, CloseOutChecklist};
 use crate::model::{CollectConsent, CollectSettle, NewRunCollect, RequestCollect, RunCollect};
@@ -80,6 +83,7 @@ use crate::model::{
 };
 use crate::model::{Integration, LandOutcome, TargetBinding, TargetId};
 use crate::model::{ItemFilter, ReadReach};
+use crate::store::component::ComponentStore;
 use crate::store::draft::DraftStore;
 use crate::store::error::{Result, StoreError};
 use crate::store::mem::MemStore;
@@ -181,7 +185,7 @@ pub trait RelayStore: Send + Sync {
 /// `create_step_graph`, `replace_graph`, `skill_bindings`, `skills`, `skill_versions`,
 /// `set_skill_binding`, `update_item`) are deliberately absent: it has no production caller and
 /// keeps its [`WriteStore`] bound.
-pub trait WorkerStore: RecorderStore + RelayStore + DraftStore {
+pub trait WorkerStore: RecorderStore + RelayStore + DraftStore + ComponentStore {
     /// Stable short identifier of the database or in-memory store instance.
     fn server_id(&self) -> &str;
 
@@ -300,7 +304,7 @@ pub trait WorkerStore: RecorderStore + RelayStore + DraftStore {
         item: ItemId,
     ) -> impl Future<Output = Result<CloseOutChecklist>> + Send;
 
-    // -- 8 WriteStore reads
+    // -- 9 WriteStore reads
     /// [`WriteStore::repos`].
     fn repos(&self, project: ProjectId) -> impl Future<Output = Result<Vec<Repo>>> + Send;
     /// [`WriteStore::repo_box_paths`].
@@ -332,6 +336,12 @@ pub trait WorkerStore: RecorderStore + RelayStore + DraftStore {
         &self,
         ids: &[RequirementId],
     ) -> impl Future<Output = Result<BTreeMap<RequirementId, i32>>> + Send;
+    /// [`WriteStore::workspace_box_paths`]: MOD-117 M3's component step finds this box's folder
+    /// of a run's workspace (plan D9).
+    fn workspace_box_paths(
+        &self,
+        workspace: WorkspaceId,
+    ) -> impl Future<Output = Result<Vec<WorkspaceBoxPath>>> + Send;
 
     // -- 53 run, step and lease methods: 45 writes and 8 reads (`pending_resumes`,
     // `pending_collects`, `integrations`, `run_collects`, `box_target`, and MOD-143 T3's
@@ -1226,6 +1236,9 @@ impl WorkerStore for MemStore {
         ids: &[RequirementId],
     ) -> Result<BTreeMap<RequirementId, i32>> {
         WriteStore::requirement_versions(self, ids).await
+    }
+    async fn workspace_box_paths(&self, workspace: WorkspaceId) -> Result<Vec<WorkspaceBoxPath>> {
+        WriteStore::workspace_box_paths(self, workspace).await
     }
     async fn transition(&self, id: ItemId, from: Status, to: Status) -> Result<bool> {
         WriteStore::transition(self, id, from, to).await
