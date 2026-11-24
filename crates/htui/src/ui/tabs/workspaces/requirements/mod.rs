@@ -23,6 +23,8 @@
 
 pub(crate) mod detail;
 pub(crate) mod forms;
+#[cfg_attr(not(test), expect(dead_code, reason = "MOD-118 M2 T3 wires the graph"))]
+mod graph;
 mod tree;
 
 use core::cell::Cell;
