@@ -914,6 +914,16 @@ local listener, at its first session, and the token gates every connection.
 - **Windows:** a named pipe `\\.\pipe\htui-mcp-<32 hex>`, created with Windows' default security for
   your account and refusing remote clients. This path is compiled but not yet exercised on Windows
   (MOD-16).
+- **In a run's container** (a [docker target](htui-docker.md), Linux only): the agent runs inside
+  the run's container, `htui-run-<run id>`, which mounts three things from this box. The socket file
+  itself, not its directory, is bound at `/opt/htui/mcp.sock`, so the container sees no other
+  session's files; the run's own directory on this box (mode `0700`, where a `claude-cli` session's
+  MCP config is written) is bound read-only at `/opt/htui/run`; and this box's `htui` is bound
+  read-only at `/opt/htui/bin/htui`. The agent there starts `/opt/htui/bin/htui mcp` with
+  `HTUI_MCP_ADDR` set to `/opt/htui/mcp.sock`; the token gates it as on this box. The container is
+  labelled `htui.relay` with the socket it mounts: when htui restarts and its socket moves, the
+  next session there removes that container (its volume keeps the clone) and makes it again with
+  the new one.
 
 The socket and its directory are removed when the htui process exits normally, and a `claude-cli`
 session's `htui-cli-*` directory when the session ends. A crash (`kill -9`, a power cut) leaves them
@@ -952,13 +962,23 @@ keep the server. Look at the agent's own MCP log or status (Claude Code reports 
 [table](#htui-mcp-the-relay)). Also check:
 
 - A **sandboxed agent** that does not share the host's `/proc` (bubblewrap, a container) cannot
-  start `/proc/<pid>/exe`, nor reach a socket outside its sandbox.
+  start `/proc/<pid>/exe`, nor reach a socket outside its sandbox. An agent htui runs in a
+  [docker target](htui-docker.md)'s container is not this case: it starts `/opt/htui/bin/htui`
+  and reaches `/opt/htui/mcp.sock`, both mounted there ([The socket](#the-socket)). An agent that
+  sandboxes itself again inside that container needs those two paths let through.
 - The TUI logged "htui's MCP tools are not hosted this session" at start.
 - A [persona](#personas-can-hide-htuis-tools) hides the tools.
 
 **A step fails with `agent spawn failed: htui's tools cannot be hosted offline: no store to write
 to`.** The TUI had
 no database connection when the session started. Reconnect, then retry.
+
+**A step on a docker target fails with `agent spawn failed: htui's MCP relay is not mounted in
+<target>, so the agent there cannot reach htui's tools: remove the run's container and run the step
+again`.** htui's listener was not open when the run's container was made, or when the session
+started, so the container mounts no socket. Remove the container only, `docker rm -f
+htui-run-<run id>` (its volume keeps the clone), and retry the step: the container is made again
+with the relay.
 
 **A step fails with `agent spawn failed: htui's MCP listener could not start: …`.** The socket
 directory could not be created or is not private: check that `$XDG_RUNTIME_DIR` (or the temporary
