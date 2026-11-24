@@ -78,6 +78,10 @@ impl App {
             Action::Layout(step) => self.change_layout(step),
             Action::History(step) => self.go_history(step),
             Action::Logging(change) => self.change_logging(change),
+            Action::SaveModalSize { name, size } => {
+                self.ui.modals.insert(name.to_owned(), size);
+                self.save_ui_state();
+            }
             Action::Error(message) => self.status = Some(message),
             Action::Tick => {
                 self.on_tick();

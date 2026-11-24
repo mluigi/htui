@@ -70,6 +70,14 @@ pub enum Action {
     History(HistoryAction),
     /// Apply and save one logging setting (MOD-122 D5): emitted by Settings › Logging.
     Logging(LoggingAction),
+    /// Keep a modal's size and save it at once (MOD-118 M3 D14, `R-TUI-12`): emitted by a
+    /// modal whose size changed (`ui::kit::compose`); a drag emits it on release only.
+    SaveModalSize {
+        /// The modal's name, the `[modal.<name>]` table of the UI-state file.
+        name: &'static str,
+        /// `(width, height)` in cells.
+        size: (u16, u16),
+    },
     /// Show or hide the key help.
     ToggleHelp,
     /// Show or hide the about panel under the header (`global.about`, MOD-115).
