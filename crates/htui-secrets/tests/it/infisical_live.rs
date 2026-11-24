@@ -100,6 +100,7 @@ fn variant(e: &SecretError) -> &'static str {
         SecretError::ProjectNotFound => "ProjectNotFound",
         SecretError::PathNotFound { .. } => "PathNotFound",
         SecretError::PermissionDenied { .. } => "PermissionDenied",
+        SecretError::WriteDenied { .. } => "WriteDenied",
         SecretError::RateLimited { .. } => "RateLimited",
         SecretError::UnsupportedServer { .. } => "UnsupportedServer",
         SecretError::InvalidKey { .. } => "InvalidKey",
