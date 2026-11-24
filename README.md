@@ -182,17 +182,16 @@ Everything happens in a **workspace**. Press `w` for the **Workspaces** tab, sel
 `o` to open it; htui reopens the last one you opened when it starts. If the database has none yet,
 press `N` on the Workspaces tab to create one.
 
-`htui` has seven tabs. Switch with `Ctrl+PgDn` / `Ctrl+PgUp` or the number keys `1` to `7`.
+`htui` has six tabs. Switch with `Ctrl+PgDn` / `Ctrl+PgUp` or the number keys `1` to `6`.
 
 | Tab | What it is for |
 |---|---|
-| **1 Workspaces** | Every workspace with its state (open, in the background, stopping, stopped) and an overview of each, its runs and its projects; `o` opens one, `s` stops its runs, `r` resumes them, `N` creates a workspace or a project (an existing git folder, a git URL it clones, or a new repo), `e` edits a workspace, `d` deletes it, `T` sets its default target. |
+| **1 Workspaces** | Every workspace with its state (open, in the background, stopping, stopped) and an overview of each, its runs and its projects; `o` opens one, `s` stops its runs, `r` resumes them, `N` creates a workspace or a project (an existing git folder, a git URL it clones, or a new repo), `e` edits a workspace, `d` deletes it, `T` sets its default target. Its **requirements** sub-tab (`l`) shows the workspace's and each project's requirements, nested, with which items cover them. |
 | **2 Backlog** | The workspace's items, grouped by project, with details on the right. This is also where you drive runs. |
 | **3 Skills** | Your skill library and prompt templates: browse versions, compare them, edit, import, and attach skills to projects and repositories. |
-| **4 Requirements** | Each project's requirements, grouped by area: what each one says, which items cite it and how it changed over time. The project's owner adds, amends and withdraws them here. |
-| **5 Settings** | Agents, workspaces and projects, item kinds, prompt settings, the database connection, the search server, this machine's profile, agent personas and logging. |
-| **6 Chat** | A live conversation with an agent, and replays of recorded ones. |
-| **7 Logs** | htui's own log as it runs, by source (store, orchestrator, agents and so on), with a minimum level and follow, and the log each headless worker ships to the database. |
+| **4 Settings** | Agents, workspaces and projects, item kinds, prompt settings, the database connection, the search server, this machine's profile, agent personas and logging. |
+| **5 Chat** | A live conversation with an agent, and replays of recorded ones. |
+| **6 Logs** | htui's own log as it runs, by source (store, orchestrator, agents and so on), with a minimum level and follow, and the log each headless worker ships to the database. |
 
 **Press `?` on any screen for its full list of keys.** The ones below are the essentials.
 
@@ -203,7 +202,7 @@ press `N` on the Workspaces tab to create one.
 | `q` / `Ctrl+c` | Leave htui: a dialog lists every live workspace; `Enter` or a second `Ctrl+c` leaves, `S` stops them gracefully first, `Esc` stays |
 | `Tab` / `Shift+Tab` | Next / previous pane |
 | `Ctrl+PgDn` / `Ctrl+PgUp` | Next / previous tab |
-| `1` … `7` | Go to a tab |
+| `1` … `6` | Go to a tab |
 | `w` | Go to the Workspaces tab (`o` there opens the selected workspace) |
 | `Ctrl+w` | What waits on you: gates, permission requests, blocked items and agents' item drafts; `Enter` opens the row |
 | `?` | Show or hide the key help |
@@ -280,7 +279,7 @@ may override. A line copied from `--print-keys` into such a table, like
 `[settings.agents] next_field`, replaces that row, so it stops following the shared `[form]`,
 `[common]` or `[confirm]` line; delete it to let it follow again.
 
-A global key must not be a key that Settings, Skills, Requirements, the Backlog, Chat or a pop-up
+A global key must not be a key that Settings, Skills, Workspaces, the Backlog, Chat or a pop-up
 already uses: `[global] quit = ["x"]` is refused, because `x` cancels in **Settings › Agents** and
 rejects a step in the Backlog's **Runs**; so is `[global] quit = ["f"]`, because `f` opens the
 Backlog filter. A shared table is checked the same way on every screen that uses it:
@@ -291,7 +290,7 @@ they keep `Down`; write `[settings.agents] next_field = [...]` to replace it in 
 While a text field takes typing, a printable key is text; the field's other keys are the `[field]`
 table (`submit`, `cancel`, the cursor, delete and page keys). A choice's value keys (`Space` and
 `h` / `l` on the Backlog filter's rows) are the `[choice]` table, the digits that answer a
-permission request `[answer]`, and the Requirements priority's `m` / `l`
+permission request `[answer]`, and the requirement form's priority keys `m` / `l`
 `[requirements] priority_must` / `priority_later`. Giving one of those keys to another action on
 the same screen is a clash like any other: in a `version = 2` file `[backlog.filter_form] clear =
 ["space"]` is refused until `[choice] toggle` moves off `Space`. Until a later release, a field
@@ -303,6 +302,39 @@ Skills editor with the draft kept. In the Backlog's item form and the Notes and 
 The row above the status line names the keys of what you are in, and follows your `keys.toml`;
 `?` lists all of them. Every action with its default keys is in
 [`docs/htui-keys.md`](docs/htui-keys.md), the output of `htui --default-keys --print-keys`.
+
+### Workspaces › requirements
+
+On the Workspaces tab, `l` / `h` switch the right pane between the **overview** and the
+**requirements** sub-tabs. Select a workspace (or its overview row) to see the requirements of the
+workspace itself (keys `W-…`); select a project to see that project's (`R-…`). They are grouped by
+area, and a requirement can be split into nested ones (`R-DRV-1.1` under `R-DRV-1`) or into
+requirements of the workspace's projects. Each requirement shows whether it is covered: `●`
+covered, `◐` in progress, `○` open. Under it are the items that cite it (`↳`), the project
+requirements it is split into (`⇢`), or the workspace requirement it comes from (`↑ from`).
+Select a requirement to see its full text, rationale, priority and revision history. Withdrawn
+requirements stay in the list, dimmed and marked `withdrawn`. Offline, the coverage comes from
+this machine's copy of the database, which may miss other projects' splits, and the pane says so.
+
+| Key | Action |
+|---|---|
+| `Tab` | Move into the tree (`j` / `k` then move in it) |
+| `j` / `k`, `g` / `G` | Move, jump to the first / last row |
+| `Enter` | On a `↳` row, open the item in the Backlog; on a `⇢` or `↑` row, go to that requirement; on an area or a requirement with nested ones, fold or unfold it. `Backspace` comes back |
+| `J` / `K`, `PageUp` / `PageDown` | Scroll the detail pane |
+| `/` | Filter the tree as you type (`Enter` keeps the filter, `Esc` clears it) |
+| `a` | Add an area |
+| `n` | On an area, write a new requirement in it; on a requirement, a nested one under it |
+| `e` | Amend the requirement |
+| `W` | Withdraw the requirement (asks you to type its key to confirm) |
+
+In the forms, `Tab` moves between fields and `Ctrl+s` saves. An amend or a withdraw names the
+item that decided it, and that item then cites the requirement.
+
+A project's requirements belong to whoever first added an area or a requirement to it. Anyone
+can read them, but only the owner can add, amend or withdraw; for everyone else, and while offline,
+the write keys are greyed out and the status line says why. If someone else changed a requirement
+while you were amending it, your text is kept and `Ctrl+s` saves over the new version.
 
 ### Backlog
 
@@ -393,33 +425,6 @@ marked `! suspect` when the requirement has changed since the item cited it.
 
 A citation made by amending or withdrawing a requirement is part of that decision and stays.
 Citing needs a connection to the database.
-
-### Requirements
-
-The left pane lists the workspace's projects, their areas and each area's requirements, with
-their priority (`must` or `later`). Select a requirement to see its full text and rationale, which
-items cite it (a `! suspect` marker means the item cited an older version) and its revision
-history. Withdrawn requirements stay in the list, dimmed and marked `✕`.
-
-| Key | Action |
-|---|---|
-| `j` / `k`, `g` / `G` | Move, jump to the first / last row |
-| `Enter` on a project or area | Fold or unfold it |
-| `J` / `K`, `PageUp` / `PageDown` | Scroll the detail pane |
-| `/` | Filter the list as you type (`Enter` keeps the filter, `Esc` clears it) |
-| `a` | Add an area to the project |
-| `n` | Write a new requirement in the selected area |
-| `e` | Amend the requirement |
-| `W` | Withdraw the requirement (asks you to type its key to confirm) |
-| `r` | Read the requirements again |
-
-In the forms, `Tab` moves between fields and `Ctrl+s` saves. An amend or a withdraw names the
-item that decided it, and that item then cites the requirement.
-
-A project's requirements belong to whoever first added an area or a requirement to it. Anyone
-can read them, but only the owner can add, amend or withdraw; for everyone else, and while offline,
-the write keys are greyed out and the status line says why. If someone else changed a requirement
-while you were amending it, your text is kept and `Ctrl+s` saves over the new version.
 
 ### Chat
 

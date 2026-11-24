@@ -1,13 +1,15 @@
-//! MOD-39 T3: the Requirements tab's writes land on **Postgres**.
+//! MOD-39 T3: the requirements writes land on **Postgres** (the Requirements tab's, now the
+//! Workspaces tab's requirements sub-tab's: MOD-118 M1 T5 moved the file).
 //!
-//! `tests/requirements.rs` proves the tab over a `MemStore`. What only this file can prove is that
-//! the requests the tab sends are ones `PgStore` answers the same way: a mint continues the area's
-//! counter, an amend at the head writes the next version, an amend at an older one answers
-//! `RequirementsStale` and writes nothing, the first gated write claims a project with no spec, and
-//! a user who does not own a spec is refused (MOD-39 PRD D1, plan P5, blueprint §4.6).
+//! `workspaces_requirements.rs` proves the sub-tab over a `MemStore`. What only this file can
+//! prove is that the requests the sub-tab sends are ones `PgStore` answers the same way: a mint
+//! continues the area's counter, an amend at the head writes the next version, an amend at an
+//! older one answers `RequirementsStale` and writes nothing, the first gated write claims a
+//! project with no spec, and a user who does not own a spec is refused (MOD-39 PRD D1, plan P5,
+//! blueprint §4.6).
 //!
 //! No harness: `store_worker::serve` over `Backend::Online { pg, cache }` is what the worker task
-//! runs, and the tab's key handling is `requirements.rs`' concern. The case prints
+//! runs, and the sub-tab's key handling is `workspaces_requirements.rs`' concern. The case prints
 //! `testkit::SKIP` and returns with `HTUI_TEST_DATABASE_URL` unset, and panics instead when `CI`
 //! is set, like every other Postgres-backed suite.
 #![cfg(feature = "testkit")]
@@ -69,7 +71,7 @@ impl Stack {
     }
 }
 
-/// The snapshot a tab write answered with, re-read after it applied (MOD-59 D1); panics on
+/// The snapshot a sub-tab write answered with, re-read after it applied (MOD-59 D1); panics on
 /// anything else.
 fn applied(reply: StoreReply) -> RequirementsSnapshot {
     match reply {
@@ -120,6 +122,7 @@ async fn mint_amend_and_a_stale_amend_on_postgres() {
         body: RequirementText::new("Every item has a title."),
         rationale: RequirementText::new("Titles are what people read."),
         priority: Priority::Later,
+        refines: None,
     };
     let snapshot = applied(store_worker::serve(backend, &mint).await);
     let minted = snapshot
@@ -132,6 +135,32 @@ async fn mint_amend_and_a_stale_amend_on_postgres() {
     assert_eq!(minted.version, 1);
     assert_eq!(minted.priority, Priority::Later);
     assert_eq!(minted.created_by, stack.db.store.this_user());
+
+    // R1 F10 (MOD-118 M1 D12): a nested mint under `R-DRV-1` continues its child counter, which
+    // the fixture left at 2.
+    let nested = StoreRequest::MintRequirement {
+        scope: scope.clone(),
+        project: ids::PROJECT_AGY,
+        area: ids::AREA_DRV,
+        body: RequirementText::new("A third way to halt."),
+        rationale: RequirementText::new(""),
+        priority: Priority::Must,
+        refines: Some(ids::REQ_DRV_1),
+    };
+    let snapshot = applied(store_worker::serve(backend, &nested).await);
+    let child = snapshot
+        .project(ids::PROJECT_AGY)
+        .expect("agy is in the snapshot")
+        .requirements
+        .iter()
+        .find(|row| row.refines_id == Some(ids::REQ_DRV_1) && row.key == "R-DRV-1.3")
+        .unwrap_or_else(|| {
+            panic!(
+                "the nested mint continues R-DRV-1's counter: {:?}",
+                versions(&snapshot, ids::PROJECT_AGY)
+            )
+        });
+    assert_eq!(child.child_number, Some(3));
 
     let snapshot = applied(store_worker::serve(backend, &amend(&scope, 2)).await);
     assert!(
@@ -179,8 +208,8 @@ async fn the_first_write_claims_agy_and_a_non_owner_is_refused_on_postgres() {
     let create = StoreRequest::CreateRequirementArea {
         scope: scope.clone(),
         project: ids::PROJECT_AGY,
-        code: "DRV".to_owned(),
-        title: "Driver".to_owned(),
+        code: "API".to_owned(),
+        title: "Interface".to_owned(),
     };
     let snapshot = applied(store_worker::serve(backend, &create).await);
     let agy = snapshot
@@ -193,7 +222,8 @@ async fn the_first_write_claims_agy_and_a_non_owner_is_refused_on_postgres() {
             .iter()
             .map(|area| (area.code.as_str(), area.position))
             .collect::<Vec<_>>(),
-        vec![("DRV", 0)]
+        vec![("DRV", 0), ("API", 1)],
+        "after the fixture's DRV (MOD-118 M1 D15)"
     );
 
     // `htui`'s spec moves to another user: this one is now read-only there.
@@ -225,6 +255,7 @@ async fn the_first_write_claims_agy_and_a_non_owner_is_refused_on_postgres() {
         body: RequirementText::new("Refused."),
         rationale: RequirementText::new(""),
         priority: Priority::Must,
+        refines: None,
     };
     match store_worker::serve(backend, &mint).await {
         StoreReply::Failed { request, message } => {

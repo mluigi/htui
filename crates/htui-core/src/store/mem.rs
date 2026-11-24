@@ -727,7 +727,7 @@ impl MemStore {
                 .map(|row| (row.id, row))
                 .collect(),
             requirement_key_counter: data.requirement_key_counter,
-            requirement_child_counter: HashMap::new(),
+            requirement_child_counter: data.requirement_child_counter,
             requirements: data
                 .requirements
                 .into_iter()
@@ -14281,6 +14281,24 @@ impl ReadStore for MemStore {
 
     async fn requirement_coverage(&self, requirement: RequirementId) -> Result<Vec<CoverageRow>> {
         Ok(self.read(|state| state.coverage_rows(requirement)))
+    }
+
+    async fn project_requirement_coverage(
+        &self,
+        project: ProjectId,
+    ) -> Result<Vec<(RequirementId, CoverageRow)>> {
+        Ok(self.read(|state| {
+            state
+                .requirement_rows(project, &RequirementFilter::default())
+                .iter()
+                .flat_map(|row| {
+                    state
+                        .coverage_rows(row.id)
+                        .into_iter()
+                        .map(move |coverage| (row.id, coverage))
+                })
+                .collect()
+        }))
     }
 
     async fn requirement_refinements(&self, id: RequirementId) -> Result<Vec<Requirement>> {

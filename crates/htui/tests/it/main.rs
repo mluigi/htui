@@ -57,8 +57,6 @@ mod qdrant_worker;
 mod queue_overlay;
 mod queue_settings;
 mod replay;
-mod requirements;
-mod requirements_pg;
 mod reveal;
 mod runs_pg;
 mod secrets_settings;
@@ -80,6 +78,8 @@ mod worker_pg;
 mod workspaces_components;
 mod workspaces_create;
 mod workspaces_manage;
+mod workspaces_requirements;
+mod workspaces_requirements_pg;
 mod workspaces_tab;
 mod workspaces_wizard;
 #[path = "../../../../tests/rust/write_executable.rs"]

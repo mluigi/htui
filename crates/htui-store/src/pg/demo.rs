@@ -614,7 +614,24 @@ impl PgStore {
             .map_err(map_sqlx)?;
         }
 
-        for row in &data.requirements {
+        // MOD-149's `fk_requirement_refines` (0035): a row after the row its `refines_id` names,
+        // so requirements go in depth order, stable within a depth.
+        let refines: std::collections::HashMap<RequirementId, RequirementId> = data
+            .requirements
+            .iter()
+            .filter_map(|row| row.refines_id.map(|parent| (row.id, parent)))
+            .collect();
+        let depth = |mut id: RequirementId| {
+            let mut depth = 0_usize;
+            while let Some(parent) = refines.get(&id) {
+                depth += 1;
+                id = *parent;
+            }
+            depth
+        };
+        let mut requirements: Vec<_> = data.requirements.iter().collect();
+        requirements.sort_by_key(|row| depth(row.id));
+        for row in requirements {
             sqlx::query!(
                 "INSERT INTO requirement (id, project_id, area_id, area_code, number, key, \
                  refines_id, child_number, body, rationale, priority, state, version, created_by, \
@@ -636,6 +653,21 @@ impl PgStore {
                 UserId::as_uuid(row.created_by),
                 row.created_at,
                 row.updated_at,
+            )
+            .execute(&mut *tx)
+            .await
+            .map_err(map_sqlx)?;
+        }
+
+        // MOD-149 D5: `requirement_child_counter.parent_id` references `requirement`, so after
+        // the rows; sorted by parent id, as the key counters are.
+        let mut child_counters: Vec<_> = data.requirement_child_counter.iter().collect();
+        child_counters.sort_unstable();
+        for (parent, last_value) in child_counters {
+            sqlx::query!(
+                "INSERT INTO requirement_child_counter (parent_id, last_value) VALUES ($1, $2)",
+                RequirementId::as_uuid(*parent),
+                last_value,
             )
             .execute(&mut *tx)
             .await

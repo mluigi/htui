@@ -1,6 +1,7 @@
 //! Requirements, their areas, the spec header and citations (`docs/ANA-11.md` §4, §5).
 
 use std::cmp::Ordering;
+use std::collections::HashMap;
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -286,6 +287,48 @@ impl CoverageState {
         } else {
             Some(Self::Open)
         }
+    }
+
+    /// MOD-118 M1 D3: every row of `rows` decided at once by `requirement_coverage_state`'s rule
+    /// over the rows given: a row's refinements are the active rows naming it in `refines_id`; a
+    /// row with none reads `of_citations(citations[id])` (absent = no citation). Equal to the
+    /// store walk for every row whose refinements are all in `rows`.
+    ///
+    /// The walk is iterative post-order, as the store's: refinement is acyclic by construction.
+    #[must_use]
+    pub fn of_set<'a>(
+        rows: impl IntoIterator<Item = &'a Requirement>,
+        citations: &HashMap<RequirementId, Vec<CoverageRow>>,
+    ) -> HashMap<RequirementId, Self> {
+        let rows: Vec<&Requirement> = rows.into_iter().collect();
+        let mut children: HashMap<RequirementId, Vec<RequirementId>> = HashMap::new();
+        for row in &rows {
+            if let (Some(parent), RequirementState::Active) = (row.refines_id, row.state) {
+                children.entry(parent).or_default().push(row.id);
+            }
+        }
+        let mut decided: HashMap<RequirementId, Self> = HashMap::with_capacity(rows.len());
+        let mut stack: Vec<(RequirementId, bool)> = Vec::new();
+        for row in &rows {
+            stack.push((row.id, false));
+            while let Some((node, expanded)) = stack.pop() {
+                if decided.contains_key(&node) {
+                    continue;
+                }
+                let kids = children.get(&node).map_or(&[][..], Vec::as_slice);
+                if expanded {
+                    let state = Self::of_splits(kids.iter().map(|kid| decided[kid]))
+                        .unwrap_or_else(|| {
+                            Self::of_citations(citations.get(&node).map_or(&[], Vec::as_slice))
+                        });
+                    decided.insert(node, state);
+                } else {
+                    stack.push((node, true));
+                    stack.extend(kids.iter().map(|kid| (*kid, false)));
+                }
+            }
+        }
+        decided
     }
 }
 
@@ -632,5 +675,126 @@ mod tests {
             Some(InProgress)
         );
         assert_eq!(CoverageState::of_splits([Open, Open]), Some(Open));
+    }
+
+    fn child_of(parent: &Requirement, key: &str) -> Requirement {
+        Requirement {
+            refines_id: Some(parent.id),
+            ..requirement(key)
+        }
+    }
+
+    fn done() -> CoverageRow {
+        row(
+            CitationKind::Addresses,
+            Status::Closed,
+            Some(Resolution::Done),
+            false,
+        )
+    }
+
+    fn started() -> CoverageRow {
+        row(CitationKind::Addresses, Status::Open, None, false)
+    }
+
+    #[test]
+    fn of_set_reads_a_leaf_by_its_citations() {
+        let covered = requirement("R-ENT-1");
+        let started_row = requirement("R-ENT-2");
+        let reserved = requirement("R-ENT-3");
+        let citations = HashMap::from([
+            (covered.id, vec![done()]),
+            (started_row.id, vec![started()]),
+            (
+                reserved.id,
+                vec![row(CitationKind::Reserves, Status::Open, None, false)],
+            ),
+        ]);
+        let states = CoverageState::of_set([&covered, &started_row, &reserved], &citations);
+        assert_eq!(states.len(), 3);
+        assert_eq!(states[&covered.id], CoverageState::Covered);
+        assert_eq!(states[&started_row.id], CoverageState::InProgress);
+        assert_eq!(states[&reserved.id], CoverageState::Open);
+    }
+
+    #[test]
+    fn of_set_decides_a_split_by_its_active_children() {
+        // All covered → covered; a withdrawn open child does not hold it back.
+        let parent = requirement("R-ENT-1");
+        let a = child_of(&parent, "R-ENT-1.1");
+        let b = child_of(&parent, "R-ENT-1.2");
+        let withdrawn = Requirement {
+            state: RequirementState::Withdrawn,
+            ..child_of(&parent, "R-ENT-1.3")
+        };
+        // The parent's own citation never counts once it is split.
+        let citations = HashMap::from([
+            (parent.id, vec![started()]),
+            (a.id, vec![done()]),
+            (b.id, vec![done()]),
+        ]);
+        let states = CoverageState::of_set([&parent, &a, &b, &withdrawn], &citations);
+        assert_eq!(states[&parent.id], CoverageState::Covered);
+        assert_eq!(
+            states[&withdrawn.id],
+            CoverageState::Open,
+            "a withdrawn row still reads its own citations"
+        );
+
+        // Any started → in progress.
+        let citations = HashMap::from([(a.id, vec![started()])]);
+        let states = CoverageState::of_set([&parent, &a, &b, &withdrawn], &citations);
+        assert_eq!(states[&parent.id], CoverageState::InProgress);
+        assert_eq!(states[&b.id], CoverageState::Open);
+
+        // Only a withdrawn child: the parent reads its own citations.
+        let lone = requirement("R-ENT-2");
+        let gone = Requirement {
+            state: RequirementState::Withdrawn,
+            ..child_of(&lone, "R-ENT-2.1")
+        };
+        let citations = HashMap::from([(lone.id, vec![done()]), (gone.id, vec![started()])]);
+        let states = CoverageState::of_set([&gone, &lone], &citations);
+        assert_eq!(states[&lone.id], CoverageState::Covered);
+    }
+
+    #[test]
+    fn of_set_walks_nested_depth_three() {
+        let top = requirement("W-PLT-1");
+        let mid = child_of(&top, "W-PLT-1.1");
+        let leaf = child_of(&mid, "W-PLT-1.1.1");
+        let other = child_of(&mid, "W-PLT-1.1.2");
+        let sibling = child_of(&top, "W-PLT-1.2");
+        let citations = HashMap::from([
+            (leaf.id, vec![done()]),
+            (other.id, vec![done()]),
+            (sibling.id, vec![done()]),
+        ]);
+        // Children before their parents and the other way round decide alike.
+        for order in [
+            vec![&leaf, &other, &mid, &sibling, &top],
+            vec![&top, &sibling, &mid, &other, &leaf],
+        ] {
+            let states = CoverageState::of_set(order, &citations);
+            assert_eq!(states[&mid.id], CoverageState::Covered);
+            assert_eq!(states[&top.id], CoverageState::Covered);
+        }
+        let citations = HashMap::from([(leaf.id, vec![done()]), (sibling.id, vec![done()])]);
+        let states = CoverageState::of_set([&top, &mid, &leaf, &other, &sibling], &citations);
+        assert_eq!(states[&other.id], CoverageState::Open);
+        assert_eq!(states[&mid.id], CoverageState::InProgress);
+        assert_eq!(states[&top.id], CoverageState::InProgress);
+    }
+
+    #[test]
+    fn of_set_reads_a_row_without_citations_as_open() {
+        let lone = requirement("R-ENT-1");
+        let parent = requirement("R-ENT-2");
+        let child = child_of(&parent, "R-ENT-2.1");
+        let states = CoverageState::of_set([&lone, &parent, &child], &HashMap::new());
+        assert_eq!(states[&lone.id], CoverageState::Open);
+        assert_eq!(states[&parent.id], CoverageState::Open);
+        assert_eq!(states[&child.id], CoverageState::Open);
+        assert!(CoverageState::of_set([], &HashMap::new()).is_empty());
     }
 }

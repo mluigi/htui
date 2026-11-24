@@ -73,16 +73,6 @@ const SETTINGS: About = About {
     ],
 };
 
-/// The Requirements tab.
-const REQUIREMENTS: About = About {
-    purpose: "The requirements tree, and which items cite each requirement.",
-    actions: &[
-        (Act::RequirementsNewArea, "new area"),
-        (Act::RequirementsAmend, "amend"),
-        (Act::RequirementsFilter, "filter"),
-    ],
-};
-
 /// The Logs tab (MOD-122 D4).
 const LOGS: About = About {
     purpose: "htui's own log as it runs: pick a source, set the minimum level, follow or scroll back.",
@@ -107,7 +97,7 @@ const WORKSPACES: About = About {
     ],
 };
 
-/// The about text of `tab`, if it has one: the seven main tabs do, anything else (a test double)
+/// The about text of `tab`, if it has one: the six main tabs do, anything else (a test double)
 /// does not.
 #[must_use]
 pub fn about_for(tab: TabId) -> Option<&'static About> {
@@ -116,7 +106,6 @@ pub fn about_for(tab: TabId) -> Option<&'static About> {
         "chat" => Some(&CHAT),
         "skills" => Some(&SKILLS),
         "settings" => Some(&SETTINGS),
-        "requirements" => Some(&REQUIREMENTS),
         "logs" => Some(&LOGS),
         "workspaces" => Some(&WORKSPACES),
         _ => None,
@@ -168,13 +157,12 @@ mod tests {
     use ratatui::buffer::Buffer;
     use ratatui::style::{Color, Modifier};
 
-    const TABS: [&str; 7] = [
+    const TABS: [&str; 6] = [
         "workspaces",
         "backlog",
         "chat",
         "skills",
         "settings",
-        "requirements",
         "logs",
     ];
 
@@ -220,6 +208,11 @@ mod tests {
             );
         }
         assert_eq!(about_for(TabId("no-such-tab")), None);
+        assert_eq!(
+            about_for(TabId("requirements")),
+            None,
+            "MOD-118 M1 T5: the Requirements tab is gone, its tree is a Workspaces sub-tab"
+        );
         assert_eq!(
             about_for(TabId("workspaces")).map(|about| cells::cell_width(about.purpose)),
             Some(90),

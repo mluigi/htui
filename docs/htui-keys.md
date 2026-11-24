@@ -282,6 +282,7 @@ new_area       = ["a"]              # new area
 amend          = ["e"]              # amend
 withdraw       = ["W"]              # withdraw
 filter         = ["/"]              # filter
+open           = ["enter"]          # go to
 priority_must  = ["m"]              # priority must
 priority_later = ["l"]              # priority later
 next_field     = ["tab", "down"]    # next field

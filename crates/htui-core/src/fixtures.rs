@@ -373,6 +373,20 @@ pub mod ids {
         REQ_ENT_2: RequirementId = (class::REQUIREMENT, 1),
         /// `R-STO-1`, cited by `htui` `FEAT-1` and the closed `FIX-1`.
         REQ_STO_1: RequirementId = (class::REQUIREMENT, 2),
+        /// `requirement_area` `PLT` of the Platform workspace's scope row (MOD-149 L8).
+        AREA_PLT: RequirementAreaId = (class::REQUIREMENT_AREA, 2),
+        /// `requirement_area` `DRV` of project `agy` (MOD-149 L8).
+        AREA_DRV: RequirementAreaId = (class::REQUIREMENT_AREA, 3),
+        /// `W-PLT-1` in the Platform scope row, split by `agy`'s `R-DRV-1` and nested `W-PLT-1.1`.
+        REQ_PLT_1: RequirementId = (class::REQUIREMENT, 3),
+        /// `W-PLT-1.1`, nested under `W-PLT-1`; nobody cites it.
+        REQ_PLT_1_1: RequirementId = (class::REQUIREMENT, 4),
+        /// `R-DRV-1` of `agy`, refining `W-PLT-1` across owners; split into `R-DRV-1.1` and `.2`.
+        REQ_DRV_1: RequirementId = (class::REQUIREMENT, 5),
+        /// `R-DRV-1.1`, addressed by `agy` `FIX-1` at v1 (in progress).
+        REQ_DRV_1_1: RequirementId = (class::REQUIREMENT, 6),
+        /// `R-DRV-1.2`; nobody cites it.
+        REQ_DRV_1_2: RequirementId = (class::REQUIREMENT, 7),
     );
 }
 
@@ -440,6 +454,9 @@ pub struct DemoData {
     pub requirement_areas: Vec<RequirementArea>,
     /// `requirement_key_counter` rows, keyed by area.
     pub requirement_key_counter: HashMap<RequirementAreaId, i32>,
+    /// `requirement_child_counter` rows (MOD-149 D5), keyed by parent: the highest
+    /// `child_number` minted.
+    pub requirement_child_counter: HashMap<RequirementId, i32>,
     /// `requirement` rows.
     pub requirements: Vec<Requirement>,
     /// `requirement_revision` rows.
@@ -482,6 +499,7 @@ pub fn demo_data() -> DemoData {
         requirement_specs: requirement_specs(),
         requirement_areas: requirement_areas(),
         requirement_key_counter: requirement_counters(),
+        requirement_child_counter: requirement_child_counters(),
         requirements: requirements(),
         requirement_revisions: requirement_revisions(),
         item_requirements: item_requirements(),
@@ -2128,16 +2146,25 @@ fn requirement_specs() -> Vec<RequirementSpec> {
     }]
 }
 
-/// `requirement_area`: `ENT` then `STO`, positions 0 and 1.
+/// `requirement_area`: `htui`'s `ENT` then `STO`, positions 0 and 1; MOD-149 L8's `PLT` of the
+/// Platform scope row and `DRV` of `agy`, each its project's first.
 fn requirement_areas() -> Vec<RequirementArea> {
     [
-        (ids::AREA_ENT, "ENT", "Entity model", 0),
-        (ids::AREA_STO, "STO", "Storage", 1),
+        (ids::AREA_ENT, ids::PROJECT_HTUI, "ENT", "Entity model", 0),
+        (ids::AREA_STO, ids::PROJECT_HTUI, "STO", "Storage", 1),
+        (
+            ids::AREA_PLT,
+            ids::PROJECT_SCOPE_PLATFORM,
+            "PLT",
+            "Platform",
+            0,
+        ),
+        (ids::AREA_DRV, ids::PROJECT_AGY, "DRV", "Driver", 0),
     ]
     .into_iter()
-    .map(|(id, code, title, position)| RequirementArea {
+    .map(|(id, project_id, code, title, position)| RequirementArea {
         id,
-        project_id: ids::PROJECT_HTUI,
+        project_id,
         code: code.to_owned(),
         title: title.to_owned(),
         description: String::new(),
@@ -2149,13 +2176,24 @@ fn requirement_areas() -> Vec<RequirementArea> {
 
 /// `requirement_key_counter`: the highest number minted per area, so the next mint continues.
 fn requirement_counters() -> HashMap<RequirementAreaId, i32> {
-    HashMap::from([(ids::AREA_ENT, 2), (ids::AREA_STO, 1)])
+    HashMap::from([
+        (ids::AREA_ENT, 2),
+        (ids::AREA_STO, 1),
+        (ids::AREA_PLT, 1),
+        (ids::AREA_DRV, 1),
+    ])
+}
+
+/// `requirement_child_counter` (MOD-149 D5): the highest `child_number` minted per parent.
+fn requirement_child_counters() -> HashMap<RequirementId, i32> {
+    HashMap::from([(ids::REQ_PLT_1, 1), (ids::REQ_DRV_1, 2)])
 }
 
 /// `R-ENT-1`'s body before `ANA-2` amended it: revision 1's text.
 const ENT_1_V1_BODY: &str = "Every item has a key.";
 
-/// `requirement`: `(id, area, code, number, body, rationale, priority, version, created, updated)`.
+/// `requirement`: `(id, area, code, number, body, rationale, priority, version, created, updated)`
+/// for `htui`'s rows, then MOD-149 L8's nested set ([`nested_requirements`]).
 fn requirements() -> Vec<Requirement> {
     type Spec = (
         RequirementId,
@@ -2231,6 +2269,117 @@ fn requirements() -> Vec<Requirement> {
                 }
             },
         )
+        .chain(nested_requirements())
+        .collect()
+}
+
+/// MOD-149 L8: `W-PLT-1` in the Platform scope row with its nested `W-PLT-1.1`, and `agy`'s
+/// `R-DRV-1` refining it across owners (the split), with nested `R-DRV-1.1` and `R-DRV-1.2`.
+/// Each a parent before its children, all at v1.
+fn nested_requirements() -> Vec<Requirement> {
+    /// Where a row sits: top-level with its number and the requirement it refines across
+    /// owners, or nested under a parent `(id, key)` with its child number.
+    enum Place {
+        Top(i32, Option<RequirementId>),
+        Child(RequirementId, &'static str, i32),
+    }
+    /// `(id, project, area, code, place, body, created)`.
+    type Spec = (
+        RequirementId,
+        ProjectId,
+        RequirementAreaId,
+        &'static str,
+        Place,
+        &'static str,
+        DateTime<Utc>,
+    );
+    let specs: [Spec; 5] = [
+        (
+            ids::REQ_PLT_1,
+            ids::PROJECT_SCOPE_PLATFORM,
+            ids::AREA_PLT,
+            "PLT",
+            Place::Top(1, None),
+            "A run can be stopped and resumed from any screen.",
+            demo_at(2, 13),
+        ),
+        (
+            ids::REQ_PLT_1_1,
+            ids::PROJECT_SCOPE_PLATFORM,
+            ids::AREA_PLT,
+            "PLT",
+            Place::Child(ids::REQ_PLT_1, "W-PLT-1", 1),
+            "An interrupted run says where it halted.",
+            demo_at(2, 14),
+        ),
+        (
+            ids::REQ_DRV_1,
+            ids::PROJECT_AGY,
+            ids::AREA_DRV,
+            "DRV",
+            Place::Top(1, Some(ids::REQ_PLT_1)),
+            "The driver halts and resumes a session on request.",
+            demo_at(2, 15),
+        ),
+        (
+            ids::REQ_DRV_1_1,
+            ids::PROJECT_AGY,
+            ids::AREA_DRV,
+            "DRV",
+            Place::Child(ids::REQ_DRV_1, "R-DRV-1", 1),
+            "A halt request ends the session within five seconds.",
+            demo_at(2, 16),
+        ),
+        (
+            ids::REQ_DRV_1_2,
+            ids::PROJECT_AGY,
+            ids::AREA_DRV,
+            "DRV",
+            Place::Child(ids::REQ_DRV_1, "R-DRV-1", 2),
+            "A resumed session continues from its last saved turn.",
+            demo_at(2, 17),
+        ),
+    ];
+    specs
+        .into_iter()
+        .map(|(id, project_id, area_id, code, place, body, created)| {
+            let (number, key, refines_id, child_number) = match place {
+                Place::Top(number, across) => (
+                    Some(number),
+                    Requirement::top_level_key(
+                        project_id == ids::PROJECT_SCOPE_PLATFORM,
+                        code,
+                        number,
+                    ),
+                    across,
+                    None,
+                ),
+                Place::Child(parent, parent_key, n) => (
+                    None,
+                    Requirement::child_key(parent_key, n),
+                    Some(parent),
+                    Some(n),
+                ),
+            };
+            Requirement {
+                id,
+                project_id,
+                area_id,
+                area_code: code.to_owned(),
+                number,
+                key,
+                refines_id,
+                child_number,
+                body: body.to_owned(),
+                rationale: String::new(),
+                priority: Priority::Must,
+                state: RequirementState::Active,
+                version: 1,
+                created_by: ids::USER,
+                created_at: created,
+                updated_at: created,
+            }
+        })
         .collect()
 }
 
@@ -2252,7 +2401,7 @@ fn requirement_revisions() -> Vec<RequirementRevision> {
         Option<crate::model::ItemId>,
         DateTime<Utc>,
     );
-    let specs: [Spec; 4] = [
+    let specs: [Spec; 9] = [
         (
             ids::REQ_ENT_1,
             1,
@@ -2271,6 +2420,11 @@ fn requirement_revisions() -> Vec<RequirementRevision> {
         ),
         (ids::REQ_ENT_2, 1, None, "created", None, demo_at(2, 11)),
         (ids::REQ_STO_1, 1, None, "created", None, demo_at(2, 12)),
+        (ids::REQ_PLT_1, 1, None, "created", None, demo_at(2, 13)),
+        (ids::REQ_PLT_1_1, 1, None, "created", None, demo_at(2, 14)),
+        (ids::REQ_DRV_1, 1, None, "created", None, demo_at(2, 15)),
+        (ids::REQ_DRV_1_1, 1, None, "created", None, demo_at(2, 16)),
+        (ids::REQ_DRV_1_2, 1, None, "created", None, demo_at(2, 17)),
     ];
     specs
         .into_iter()
@@ -2297,12 +2451,13 @@ fn requirement_revisions() -> Vec<RequirementRevision> {
 /// `amends` row was re-stamped by the amend and the tombstone's `updated_at` is its `deleted_at`,
 /// as a store's own write leaves them.
 fn item_requirements() -> Vec<ItemRequirement> {
-    let specs: [(crate::model::ItemId, RequirementId, CitationKind, i32); 5] = [
+    let specs: [(crate::model::ItemId, RequirementId, CitationKind, i32); 6] = [
         (ids::HTUI_ANA_1, ids::REQ_ENT_1, CitationKind::Addresses, 1),
         (ids::HTUI_ANA_2, ids::REQ_ENT_1, CitationKind::Amends, 2),
         (ids::HTUI_FEAT_1, ids::REQ_STO_1, CitationKind::Addresses, 1),
         (ids::HTUI_FIX_1, ids::REQ_STO_1, CitationKind::Addresses, 1),
         (ids::HTUI_FEAT_2, ids::REQ_ENT_2, CitationKind::Reserves, 1),
+        (ids::AGY_FIX_1, ids::REQ_DRV_1_1, CitationKind::Addresses, 1),
     ];
     specs
         .into_iter()
@@ -2359,9 +2514,11 @@ pub async fn edit_agent<S: WriteStore + ?Sized>(store: &S, edited: &Agent) -> St
 #[cfg(test)]
 mod tests {
     use super::{DemoData, demo_at, demo_data, demo_uuid, ids};
-    use crate::model::{Project, Resolution, Status, StepGraphId};
+    use crate::model::{
+        Project, ProjectId, Requirement, RequirementId, Resolution, Status, StepGraphId,
+    };
     use serde_json::json;
-    use std::collections::HashSet;
+    use std::collections::{HashMap, HashSet};
 
     /// MOD-26 D7 (B-3): the demo registry's personas are the two seed files, re-stamped with the
     /// fixture's ids and epoch, the way `agents()` re-stamps the agent seeds.
@@ -2525,11 +2682,12 @@ mod tests {
     }
 
     /// MOD-38 blueprint §8: the requirement mint continues from the fixture's counters, so no
-    /// counter sits below a number a fixture requirement already holds.
+    /// counter sits below a number a fixture requirement already holds. Nested rows carry no
+    /// `number`: [`child_counters_sit_at_every_parent_s_highest_child`] covers them.
     #[test]
     fn requirement_counters_sit_above_every_minted_number() {
         let data: DemoData = demo_data();
-        for requirement in &data.requirements {
+        for requirement in data.requirements.iter().filter(|row| !row.is_nested()) {
             let last = data
                 .requirement_key_counter
                 .get(&requirement.area_id)
@@ -2537,7 +2695,7 @@ mod tests {
                 .unwrap_or(0);
             let number = requirement
                 .number
-                .expect("every fixture requirement is top-level");
+                .expect("a top-level requirement has a number");
             assert!(
                 last >= number,
                 "counter for {} is {last}, below {number}",
@@ -2549,6 +2707,100 @@ mod tests {
             data.requirement_areas.len(),
             "one counter row per area"
         );
+    }
+
+    /// MOD-149 D5 over the fixture (MOD-118 M1 D15): a parent's child counter is its highest
+    /// `child_number`, so the next nested mint continues; only parents hold a counter.
+    #[test]
+    fn child_counters_sit_at_every_parent_s_highest_child() {
+        let data: DemoData = demo_data();
+        let mut highest: HashMap<RequirementId, i32> = HashMap::new();
+        for row in data.requirements.iter().filter(|row| row.is_nested()) {
+            let parent = row.refines_id.expect("a nested row names its parent");
+            let n = row.child_number.expect("a nested row has a child number");
+            let slot = highest.entry(parent).or_insert(0);
+            *slot = (*slot).max(n);
+        }
+        assert_eq!(data.requirement_child_counter, highest);
+        assert_eq!(
+            data.requirement_child_counter,
+            HashMap::from([(ids::REQ_PLT_1, 1), (ids::REQ_DRV_1, 2)])
+        );
+    }
+
+    /// MOD-149 D4 over the fixture: a child shares its parent's project and area and its key
+    /// continues the parent's; `R-DRV-1` is top-level in a member project of the workspace whose
+    /// scope row holds `W-PLT-1`, the one cross-owner split; parents come before their children.
+    #[test]
+    fn the_nested_rows_obey_mint_s_reach_rules() {
+        let data: DemoData = demo_data();
+        let row = |id: RequirementId| {
+            data.requirements
+                .iter()
+                .find(|row| row.id == id)
+                .expect("a fixture requirement")
+        };
+        for (index, child) in data.requirements.iter().enumerate() {
+            let Some(parent_id) = child.refines_id else {
+                continue;
+            };
+            let parent = row(parent_id);
+            assert!(
+                data.requirements[..index].iter().any(|r| r.id == parent_id),
+                "{} follows its parent {}",
+                child.key,
+                parent.key
+            );
+            if child.is_nested() {
+                assert_eq!(child.project_id, parent.project_id, "{}", child.key);
+                assert_eq!(child.area_id, parent.area_id, "{}", child.key);
+                assert_eq!(
+                    child.key,
+                    Requirement::child_key(
+                        &parent.key,
+                        child.child_number.expect("a child number")
+                    )
+                );
+            }
+        }
+        let split = row(ids::REQ_DRV_1);
+        let target = row(ids::REQ_PLT_1);
+        assert!(!split.is_nested(), "R-DRV-1 is top-level");
+        assert_eq!(split.key, "R-DRV-1");
+        assert_eq!(target.key, "W-PLT-1");
+        assert_eq!(row(ids::REQ_PLT_1_1).key, "W-PLT-1.1");
+        assert_eq!(row(ids::REQ_DRV_1_1).key, "R-DRV-1.1");
+        assert_eq!(row(ids::REQ_DRV_1_2).key, "R-DRV-1.2");
+        let workspace = data
+            .projects
+            .iter()
+            .find(|project| project.id == target.project_id)
+            .and_then(|project| project.owner_workspace_id)
+            .expect("W-PLT-1 sits in a workspace's scope row");
+        assert!(
+            data.workspace_projects
+                .iter()
+                .any(|m| m.workspace_id == workspace && m.project_id == split.project_id),
+            "R-DRV-1's project is a member of W-PLT-1's workspace"
+        );
+        let crossing: Vec<&str> = data
+            .requirements
+            .iter()
+            .filter(|row| {
+                row.refines_id
+                    .is_some_and(|parent| row_project(&data, parent) != row.project_id)
+            })
+            .map(|row| row.key.as_str())
+            .collect();
+        assert_eq!(crossing, ["R-DRV-1"], "one cross-owner split");
+    }
+
+    fn row_project(data: &DemoData, id: RequirementId) -> ProjectId {
+        data.requirements
+            .iter()
+            .find(|row| row.id == id)
+            .map(|row| row.project_id)
+            .expect("a fixture requirement")
     }
 
     /// Plan D11: `R-ENT-1` is at v2 after `ANA-2` amended it, so `ANA-1`'s citation stamped at v1

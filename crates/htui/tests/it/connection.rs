@@ -2158,9 +2158,9 @@ async fn the_product_registers_connection_after_prompt() {
     let mut harness = Harness::demo();
     htui::app::register_all(harness.app());
     harness.settle().await;
-    // Settings is the fifth tab since the Requirements tab took `3` (MOD-39 plan T5) and the
-    // Workspaces tab `1` (MOD-116 M1 D11).
-    harness.key("5");
+    // Settings is the fourth tab: the Workspaces tab took `1` (MOD-116 M1 D11) and the
+    // Requirements tab is gone (MOD-118 M1 D14).
+    harness.key("4");
     harness.settle().await;
 
     let frame = harness.render();

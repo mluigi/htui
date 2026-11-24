@@ -57,6 +57,18 @@ impl History {
         self.forward.clear();
     }
 
+    /// MOD-118 M1 D9: a jump (a reveal) from `before` to `after`: `before` is pushed when the
+    /// place differs at all (tab, pane or the tab's location), the forward stack dropped; the
+    /// same place records nothing. R-TUI-13 makes every jump a place, so back from the row a
+    /// jump landed on returns to the row it left, even within one sub-tab.
+    pub fn jump(&mut self, before: Loc, after: &Loc) {
+        if (before.tab, before.pane, &before.at) == (after.tab, after.pane, &after.at) {
+            return;
+        }
+        self.push_back(before);
+        self.forward.clear();
+    }
+
     /// Goes back from `here`: the most recent back entry, with `here` kept for forward. `None`
     /// (and nothing kept) when there is nowhere back.
     pub fn back(&mut self, here: Loc) -> Option<Loc> {
@@ -140,6 +152,47 @@ mod tests {
             !history.can_forward(),
             "a back with nowhere to go keeps nothing"
         );
+    }
+
+    /// MOD-118 M1 D9: a jump is a place even when only the cursor moved, so back lands on the
+    /// row the jump left; a new place drops the forward stack, as a recorded move does.
+    #[test]
+    fn a_jump_within_one_place_pushes_the_place_left() {
+        let mut history = History::default();
+        let other = loc("chat", None, PaneId::Detail, "");
+        let from = loc("workspaces", Some("requirements"), PaneId::Detail, "split");
+        history.record(from.clone(), &other);
+        assert_eq!(history.back(other), Some(from.clone()));
+        assert!(history.can_forward());
+
+        let to = loc("workspaces", Some("requirements"), PaneId::Detail, "child");
+        history.jump(from.clone(), &to);
+
+        assert_eq!(history.peek_back(), Some(&from));
+        assert!(!history.can_forward(), "a jump drops the forward stack");
+        assert_eq!(history.back(to.clone()), Some(from));
+        assert_eq!(history.forward(loc("x", None, PaneId::List, "")), Some(to));
+    }
+
+    #[test]
+    fn a_jump_to_the_same_place_pushes_nothing() {
+        let mut history = History::default();
+        let here = loc("workspaces", Some("requirements"), PaneId::Detail, "row");
+        let mut same = here.clone();
+        same.label = "another label".to_owned();
+        history.jump(here, &same);
+        assert_eq!(history.peek_back(), None);
+        // Any other part of the place is a move.
+        for after in [
+            loc("chat", Some("requirements"), PaneId::Detail, "row"),
+            loc("workspaces", Some("requirements"), PaneId::List, "row"),
+            loc("workspaces", Some("overview"), PaneId::Detail, "row"),
+        ] {
+            let mut history = History::default();
+            let before = loc("workspaces", Some("requirements"), PaneId::Detail, "row");
+            history.jump(before.clone(), &after);
+            assert_eq!(history.peek_back(), Some(&before), "to {after:?}");
+        }
     }
 
     #[test]

@@ -906,6 +906,31 @@ items it follows are done.
   `refines_id`, `requirement_coverage_state`, not authoritative offline; seed fixtures cannot hold nested rows yet).
   ANA-36 §7.2 adds design input: `requirement_propose` (amends, withdraws) and `draft_update` as the
   modal chats' tools, validated in the write tool with typed refusals.
+  **Phase 1 landed (hr/MOD-118, 2026-11-19, `45071426..499a8368`):** routed PRD
+  (`.claude/prds/mod-118-requirements-in-workspaces.prd.md`, four milestones; gate: talk it through and `draft_update` go
+  to MOD-119, a basic rataflow graph here). M1 (`.claude/plans/mod-118-m1-requirements-subtab.plan.md`): Workspaces
+  sub-tabs (`h`/`l`/`[`/`]`); the requirements sub-tab per workspace (`W-`) and per project, a nested tree with
+  coverage glyphs (`ReadStore::project_requirement_coverage` on every store, `CoverageState::of_set`), `↳` covering
+  items (`! suspect` marked), "split into ⇢" and "↑ from" rows, Enter jumps as history steps (`History::jump`; a jump to
+  another workspace's parent moves the cursor, never opens); the Requirements tab removed (Settings is now tab 4); the
+  demo fixture holds nested and split rows (`W-PLT-1`, `R-DRV-1`, child counters). A keys.toml that loaded before
+  still loads (`views::MERGED`, validator `met_in_merge`). Review R1 applied (F0-F10, F12); lows left: the sub-tab hint
+  and the re-read notice name the cycle key by default chord, not `reachable_chord`; `restore` sends an extra
+  `RequirementDetail`; the mirror's batch read is two statements. Also fixed `0dbe3be8`: htui-orch's lib tests had
+  not compiled since the MOD-143 merge. Drafted, not yet fact-checked: M2 graph, M3 modal and batch mint, M4
+  `requirement_propose` drafts (`.claude/plans/mod-118-m{2,3,4}-*.plan.md`, maintainer decisions recorded; M4 runs
+  after M3). **Rebased onto main after MOD-44 and MOD-117 (2026-11-24, `575c7389`, `b2fe7cbb`).** The strip reads overview, components,
+  requirements (MOD-117's sub-tab sits between), so the requirements sub-tab is two `l` away and `h` from the overview
+  wraps to it; snapshots read against main's copies. Low left: at 80 columns the three-label strip leaves no room for
+  the detail pane's title, so the workspace name drops out of the border. Full gate green on `b2fe7cbb` (11,058 tests and the slow sweep;
+  Postgres and Qdrant ran).
+  **To finish:**
+  1. `/handoff-run MOD-118` resumes at M2.
+  2. Fact-check each plan against the merged tree before its lane: M2 (graph), then M3 (modal; batch mint is the
+     foundation), then M4 (drafts, reviewed through M3's modal and M1's forms; keep or drop split parts). The pins
+     the plans quote have moved: the key catalogue is 273 (was 268), `DECLARED` 126 (was 120), and M4's migration is
+     `0056` or later (main holds `0053_target_image_digest`, `0054_component_catalogue`, `0055_workspace_components`).
+  3. Each milestone gets its gate, the reviewer and one fix round.
 - [ ] **MOD-119 - Backlog redesign: list options, new-item modal, run setup** (from the UI redesign
   review, `docs/ui-redesign-findings-2026-10-15.md` §4.2, §4.2a). `R-TUI-2`, `R-TUI-3`, `R-TUI-17`, `R-ORCH-15`, `R-ORCH-1`. IDE
   proportions (list about 24%); `h` shows or hides done items, `g` cycles grouping (project, kind,
@@ -922,6 +947,9 @@ items it follows are done.
   and fit the Runs grid (43 cells) to the 34-cell detail at 80 columns.
   ANA-36 §7.2 adds design input: `draft_update` as the new-item modal chat's tool, validated in the write
   tool.
+  **From MOD-118 (PRD gate Q1, 2026-11-19):** talk it through and `draft_update` serve requirements too; MOD-118 M3
+  builds the shared describe → rewrite → review modal (`ui/kit/compose.rs`, one saved size) with a `Tab` slot this
+  item fills.
 - [ ] **MOD-120 - Graphs redesign: item, run and template graphs** (from the UI redesign review,
   `docs/ui-redesign-findings-2026-10-15.md` §5). `R-TUI-4`, `R-TUI-5`, `R-TUI-7`, `R-TUI-14`. All graphs on rataflow: zoom 1
   centred on what matters, keyboard and mouse pan and zoom, dotted background, nodes movable by drag

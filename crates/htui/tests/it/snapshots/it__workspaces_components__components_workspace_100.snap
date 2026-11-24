@@ -3,7 +3,7 @@ source: crates/htui/tests/it/workspaces_components.rs
 expression: frame
 ---
 Graphics   ¹Workspaces          0 working · 0 waiting · memory · DESKTOP-HTUI ·  F9  about   ?  keys
-╭─ Workspaces ───────────────────────────────────╮╭─ Platform ─────────────── overview  components ╮
+╭─ Workspaces ───────────────────────────────────╮╭─ Platform ─ overview  components  requirements ╮
 │ ▾ Graphics  ● open                             ││name   kind      image:tag    port  status  used┃
 │     overview                                   ││cache  redis     redis:8      6379  —       htu…┃
 │     Vulkan Tutorials                           ││db     postgres  postgres:18  5432  —       htui┃

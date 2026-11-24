@@ -25,7 +25,7 @@
 //! silently wrong; none of them is optional (blueprint H.9, H.10). Enums need no helper: the
 //! `str_enum!` derive emits a SQLite `Type`/`Decode` over `str`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use chrono::{DateTime, Utc};
 use htui_core::model::OwnerDocument;
@@ -1725,6 +1725,65 @@ impl ReadStore for CacheStore {
                 })
             })
             .collect()
+    }
+
+    /// MOD-118 M1 D2: [`requirement_coverage`](ReadStore::requirement_coverage)'s statement over
+    /// the project's requirements. SQLite has no arrays, so the requirement list order is sorted
+    /// here (a stable sort keeps the statement's per-requirement order), by the positions
+    /// [`requirements`](ReadStore::requirements) answers ([`Requirement::list_cmp`]).
+    async fn project_requirement_coverage(
+        &self,
+        project: ProjectId,
+    ) -> Result<Vec<(RequirementId, CoverageRow)>> {
+        let rows = sqlx::query(AssertSqlSafe(format!(
+            "SELECT ir.requirement_id, \
+                    i.id, i.project_id, i.kind_id, i.key, i.key_prefix, i.key_number, i.title, \
+                    i.status, i.priority, i.required_tags, i.updated_at, i.touched_paths, \
+                    i.resolution, ir.kind, ir.requirement_version, \
+                    (r.version > ir.requirement_version) AS suspect, \
+                    {LATEST_OF_I} AS latest_run_status, \
+                    ({landing}) AS latest_run_landing \
+               FROM item_requirement ir \
+               JOIN item i        ON i.id = ir.item_id \
+               JOIN requirement r ON r.id = ir.requirement_id \
+              WHERE r.project_id = ? \
+              ORDER BY i.key_prefix, i.key_number, i.id, ir.kind",
+            landing = landing_case(),
+        )))
+        .bind(project.to_string())
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_sqlx)?;
+        let mut coverage = rows
+            .iter()
+            .map(|row| {
+                Ok((
+                    uuid_col::<RequirementId>(
+                        "item_requirement.requirement_id",
+                        &text(row, "requirement_id")?,
+                    )?,
+                    CoverageRow {
+                        item: item_summary_of(row)?,
+                        kind: get::<CitationKind>(row, "kind")?,
+                        resolution: get::<Option<Resolution>>(row, "resolution")?,
+                        requirement_version: get(row, "requirement_version")?,
+                        suspect: bool_col(get::<i64>(row, "suspect")?),
+                    },
+                ))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        if coverage.is_empty() {
+            return Ok(coverage);
+        }
+        let position: HashMap<RequirementId, usize> = self
+            .requirements(project, &RequirementFilter::default())
+            .await?
+            .into_iter()
+            .enumerate()
+            .map(|(index, row)| (row.id, index))
+            .collect();
+        coverage.sort_by_key(|(id, _)| position.get(id).copied().unwrap_or(usize::MAX));
+        Ok(coverage)
     }
 
     async fn tool_call_counts(&self, item: ItemId) -> Result<Vec<ToolCallCount>> {

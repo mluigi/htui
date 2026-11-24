@@ -21,7 +21,7 @@ use htui::ui::overlay::ConceptsSearch;
 use htui::ui::overlay::concepts_search::{
     INDEXING, LOADING, OWNER_DOCUMENT, changed, hit_row, idle, index_report, unavailable_status,
 };
-use htui::ui::tabs::{BacklogTab, ChatTab, RequirementsTab};
+use htui::ui::tabs::{BacklogTab, ChatTab, WorkspacesTab};
 use htui_agent::registry::DriverFactory;
 use htui_core::fixtures::ids;
 use htui_core::model::document::GOALS_KIND;
@@ -57,6 +57,12 @@ const PANIC: &str = "terminal raw panic";
 const PLATFORM: IndexedCollection = IndexedCollection::Workspace(ids::WORKSPACE_PLATFORM);
 
 /// The demo store and its Platform scope.
+/// What the app's re-index syncs: the Platform scope widened by its scope row, which holds
+/// `W-PLT-1` and `W-PLT-1.1` (MOD-118 M1 D15), so a report counts them too.
+fn indexed(scope: &Scope) -> Scope {
+    scope.with_scope_row(ids::PROJECT_SCOPE_PLATFORM)
+}
+
 async fn platform_scope() -> (Backend, Scope) {
     let backend = Backend::memory(MemStore::demo());
     let StoreReply::Workspaces(workspaces) =
@@ -198,7 +204,7 @@ async fn ctrl_f_opens_the_search_from_every_tab() {
     }
 
     // F7: with the Chat composer open, the chord is still the shell's.
-    harness.key("6");
+    harness.key("5");
     harness.drive_to_end().await;
     assert_eq!(harness.app().tabs.active_id(), Some(ChatTab::ID));
     harness.key("i");
@@ -298,6 +304,7 @@ async fn enter_on_a_document_hit_reveals_its_owner_item() {
 
 #[tokio::test]
 async fn enter_on_a_requirement_hit_opens_it_in_the_requirements_tab() {
+    // MOD-118 M1 D13: the Workspaces tab's requirements sub-tab.
     let index = seeded().await;
     let mut harness = open(Some(Arc::clone(&index))).await;
     search(&mut harness, MIXED).await;
@@ -309,14 +316,13 @@ async fn enter_on_a_requirement_hit_opens_it_in_the_requirements_tab() {
     harness.key("enter");
     harness.drive_to_end().await;
     assert!(harness.app().overlays.is_empty());
-    assert_eq!(harness.app().tabs.active_id(), Some(RequirementsTab::ID));
+    assert_eq!(harness.app().tabs.active_id(), Some(WorkspacesTab::ID));
     let frame = harness.render();
-    // MOD-115 M3 L-req: the Requirements detail is a kit pane, titled `╭─ KEY `.
+    // The sub-tab's detail under the tree is titled by a rule, `─ KEY ─`.
     assert!(
-        frame.contains(&format!("\u{256d}\u{2500} {} ", hit.key)),
+        frame.contains(&format!("\u{2500} {} \u{2500}", hit.key)),
         "{frame}"
     );
-    assert!(!frame.contains("select a requirement"), "{frame}");
 }
 
 #[tokio::test]
@@ -465,7 +471,9 @@ async fn ctrl_r_reindexes_and_prints_the_report_line() {
     harness.drive_to_end().await;
 
     let (backend, scope) = platform_scope().await;
-    let report = MemIndex::new().seed(&PLATFORM, &backend, &scope).await;
+    let report = MemIndex::new()
+        .seed(&PLATFORM, &backend, &indexed(&scope))
+        .await;
     let frame = harness.render();
     // The line is wider than the box, which clips it like every other row.
     assert!(
@@ -505,7 +513,9 @@ async fn a_reply_to_a_closed_search_is_not_shown_by_a_reopened_one() {
     harness.drive_to_end().await;
 
     let (backend, scope) = platform_scope().await;
-    let report = MemIndex::new().seed(&PLATFORM, &backend, &scope).await;
+    let report = MemIndex::new()
+        .seed(&PLATFORM, &backend, &indexed(&scope))
+        .await;
     let frame = harness.render();
     assert!(search_is_open(&mut harness));
     assert!(frame.contains(&idle(Some("Enter"))), "{frame}");
@@ -593,7 +603,11 @@ async fn a_rebound_reindex_acts_and_the_old_chord_is_inert() {
 
     let (backend, scope) = platform_scope().await;
     let report = clip(
-        &index_report(&MemIndex::new().seed(&PLATFORM, &backend, &scope).await),
+        &index_report(
+            &MemIndex::new()
+                .seed(&PLATFORM, &backend, &indexed(&scope))
+                .await,
+        ),
         INNER_CELLS,
     );
 

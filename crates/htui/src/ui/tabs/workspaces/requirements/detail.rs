@@ -1,45 +1,27 @@
-//! The Requirements tab's right pane in Browse (MOD-39 plan P7, P10): one requirement's body,
-//! rationale, `priority · state · version`, its coverage and its revision trail; or what a project
-//! or an area header says.
+//! The requirements sub-tab's detail under its tree (MOD-39 plan P7, P10; MOD-118 M1 D7): one
+//! requirement's body, rationale, `priority · state · version` and its revision trail; or what an
+//! area header says. Its coverage is not here: the tree's `↳` rows say it (the removed
+//! Requirements tab's coverage section and project header pane went with it, MOD-118 M1 T5).
 //!
 //! Lines are built here and drawn by the tab, which scrolls them (`J`/`K`, `PgUp`/`PgDn`). Offline
 //! the mirror holds no revisions, and the pane says so in one line rather than showing an empty
 //! trail (PRD "Offline", blueprint F-14).
 //!
 //! MOD-115 M3 (MOD-83): every value is shown by its label, never its internal name: the state as a
-//! `kit::label` mark, a citing item's state (MOD-144: derived) as `kit::status`'s, the citation
-//! kind and the resolution as `kit::label`'s words, the counts through `kit::label::plural`.
+//! `kit::label` mark and the counts through `kit::label::plural`.
 
-use htui_core::model::{CoverageRow, ProjectRef, RequirementArea, RequirementState};
+use htui_core::model::{RequirementArea, RequirementState};
 use ratatui::text::{Line, Span};
 
 use crate::requirements::{ProjectRequirements, RequirementDetail, RevisionRow};
 use crate::ui::Theme;
-use crate::ui::cells::{self, cell_width};
+use crate::ui::cells;
+use crate::ui::kit::label;
 use crate::ui::kit::text::{STAMP, wrapped};
-use crate::ui::kit::{label, status};
 
 /// What the Revisions heading says over a detail read from the mirror, and where to fix it.
-pub(super) const REVISIONS_NEED_THE_DATABASE: &str =
+pub(crate) const REVISIONS_NEED_THE_DATABASE: &str =
     "revisions need the database \u{b7} Settings \u{203a} Connection";
-
-/// A requirement no item cites.
-const NO_COVERAGE: &str = "no item cites it";
-
-/// A project row, this user owning its spec.
-const OWNED: &str = "you own these requirements";
-
-/// A project row, another user owning its spec (PRD D1).
-const READ_ONLY: &str = "read-only: another user owns these requirements";
-
-/// A project row with no spec yet.
-const UNCLAIMED: &str = "no spec yet: the first write claims it";
-
-/// The widest citation kind (`addresses`, `withdraws`).
-const KIND_WIDTH: usize = 9;
-
-/// A citation stamped at a version the requirement has since moved past.
-const SUSPECT: &str = "! suspect";
 
 /// The widest revision reason the store writes (`withdrawn`).
 const REASON_WIDTH: usize = 9;
@@ -60,9 +42,10 @@ fn paragraph(text: &str, width: usize, style: ratatui::style::Style) -> Vec<Line
 }
 
 /// One requirement, `width` columns wide (plan P7): the body; its rationale, when it has one;
-/// `must · ● active · v2`; the coverage rows, a suspect one marked in `theme.error`; the
-/// revisions, each with the key of the item that decided it, or [`REVISIONS_NEED_THE_DATABASE`].
-pub(super) fn lines(detail: &RequirementDetail, width: u16, theme: &Theme) -> Vec<Line<'static>> {
+/// `must · ● active · v2`; the revisions, each with the key of the item that decided it, or
+/// [`REVISIONS_NEED_THE_DATABASE`]. No coverage section: the tree's `↳` rows say it (MOD-118 M1
+/// D7).
+pub(crate) fn lines(detail: &RequirementDetail, width: u16, theme: &Theme) -> Vec<Line<'static>> {
     let width = usize::from(width).max(1);
     let requirement = &detail.requirement;
     let body_style = match requirement.state {
@@ -89,13 +72,6 @@ pub(super) fn lines(detail: &RequirementDetail, width: u16, theme: &Theme) -> Ve
     ));
     out.push(Line::from(facts));
     out.push(Line::default());
-    out.push(Line::styled("Coverage", theme.title));
-    if detail.coverage.is_empty() {
-        out.push(Line::styled(NO_COVERAGE, theme.dim));
-    } else {
-        out.extend(coverage(&detail.coverage, theme));
-    }
-    out.push(Line::default());
     out.push(Line::styled("Revisions", theme.title));
     match &detail.revisions {
         Some(rows) => out.extend(rows.iter().map(|row| revision(row, theme))),
@@ -104,59 +80,6 @@ pub(super) fn lines(detail: &RequirementDetail, width: u16, theme: &Theme) -> Ve
         None => out.extend(paragraph(REVISIONS_NEED_THE_DATABASE, width, theme.dim)),
     }
     out
-}
-
-/// `ANA-1  addresses v1  ! suspect  ● done  —`, one line per citing item.
-///
-/// The suspect marker comes straight after the stamp it judges (as the item's Reqs sub-tab puts
-/// it), not at the end of the row: the pane does not wrap, and at 80 columns it is 42 wide, so a
-/// last column would be cut first. Its column is there only when some row is suspect, and the
-/// resolution, last, is not padded.
-fn coverage(rows: &[CoverageRow], theme: &Theme) -> Vec<Line<'static>> {
-    let key_width = rows
-        .iter()
-        .map(|row| cell_width(&row.item.key))
-        .max()
-        .unwrap_or(0);
-    let mark_width = |row: &CoverageRow| {
-        let mark = status::mark(row.item.state());
-        cell_width(mark.glyph) + 1 + cell_width(mark.word)
-    };
-    let status_width = rows.iter().map(mark_width).max().unwrap_or(0);
-    let any_suspect = rows.iter().any(|row| row.suspect);
-    rows.iter()
-        .map(|row| {
-            let resolution = row
-                .resolution
-                .map_or("\u{2014}", label::resolution)
-                .to_owned();
-            let mut spans = vec![
-                Span::styled(cells::pad(&row.item.key, key_width), theme.key),
-                Span::raw("  "),
-                Span::styled(
-                    cells::pad(label::citation(row.kind), KIND_WIDTH),
-                    theme.base,
-                ),
-                Span::raw(" "),
-                Span::styled(
-                    cells::pad(&format!("v{}", row.requirement_version), 3),
-                    theme.base,
-                ),
-                Span::raw(" "),
-            ];
-            if row.suspect {
-                spans.push(Span::styled(SUSPECT, theme.error));
-                spans.push(Span::raw("  "));
-            } else if any_suspect {
-                spans.push(Span::raw(cells::pad("", cell_width(SUSPECT) + 2)));
-            }
-            spans.extend(status::spans(row.item.state(), theme));
-            spans.push(Span::raw(" ".repeat(status_width - mark_width(row))));
-            spans.push(Span::raw("  "));
-            spans.push(Span::styled(resolution, theme.dim));
-            Line::from(spans)
-        })
-        .collect()
 }
 
 /// `v2   amended   by ANA-2  09-05 10:00`.
@@ -179,34 +102,8 @@ fn revision(row: &RevisionRow, theme: &Theme) -> Line<'static> {
     ])
 }
 
-/// A project header's pane: who owns its requirements, and how many there are.
-pub(super) fn project_lines(
-    project: &ProjectRef,
-    entry: &ProjectRequirements,
-    width: u16,
-    theme: &Theme,
-) -> Vec<Line<'static>> {
-    let owner = match (&entry.spec, entry.maintainer) {
-        (None, _) => UNCLAIMED,
-        (Some(_), true) => OWNED,
-        (Some(_), false) => READ_ONLY,
-    };
-    let mut out = vec![Line::styled(project.name.clone(), theme.title)];
-    out.extend(paragraph(owner, usize::from(width).max(1), theme.dim));
-    out.push(Line::default());
-    out.push(Line::styled(
-        format!(
-            "{} \u{b7} {}",
-            label::plural(entry.areas.len(), "area", "areas"),
-            label::plural(entry.requirements.len(), "requirement", "requirements")
-        ),
-        theme.base,
-    ));
-    out
-}
-
 /// An area header's pane: its code, title and how many requirements it holds.
-pub(super) fn area_lines(
+pub(crate) fn area_lines(
     area: &RequirementArea,
     entry: &ProjectRequirements,
     width: u16,
@@ -261,8 +158,9 @@ mod tests {
             .expect("the demo's R-ENT-1")
     }
 
+    /// MOD-118 M1 D7: the detail leaves the coverage to the tree's `↳` rows.
     #[tokio::test]
-    async fn the_detail_lists_coverage_and_revisions() {
+    async fn the_detail_lists_the_facts_and_revisions_and_no_coverage() {
         let theme = Theme::default();
         let drawn = text(&lines(&r_ent_1().await, 53, &theme));
         assert!(
@@ -273,81 +171,12 @@ mod tests {
             drawn.contains("rationale: Keys are what people type."),
             "{drawn}"
         );
-        let suspect = drawn
-            .lines()
-            .find(|line| line.starts_with("ANA-1"))
-            .expect("ANA-1 cites R-ENT-1");
-        assert!(suspect.contains("addresses v1  ! suspect"), "{suspect}");
-        let amends = drawn
-            .lines()
-            .find(|line| line.starts_with("ANA-2"))
-            .expect("ANA-2 amended R-ENT-1");
-        assert!(!amends.contains("suspect"), "{amends}");
+        assert!(drawn.contains("Revisions"), "{drawn}");
         assert!(drawn.contains("by ANA-2"), "{drawn}");
         assert!(!drawn.contains(REVISIONS_NEED_THE_DATABASE), "{drawn}");
-    }
-
-    /// The pane draws without wrapping, so a row is cut at its right edge. At 80x24 the detail
-    /// pane is 42 columns inside its border: the suspect marker must fit in them, whatever the
-    /// citing item's state (`needs you` is the widest).
-    #[tokio::test]
-    async fn the_suspect_marker_survives_an_80_column_terminal() {
-        use htui_core::model::{RunStatus, Status};
-        use ratatui::buffer::Buffer;
-        use ratatui::layout::Rect;
-        use ratatui::widgets::{Paragraph, Widget as _};
-
-        let theme = Theme::default();
-        let mut detail = r_ent_1().await;
-        for row in &mut detail.coverage {
-            row.item.status = Status::Open;
-            row.item.latest_run_status = Some(RunStatus::AwaitingApproval);
-        }
-        let area = Rect::new(0, 0, 42, 40);
-        let mut buffer = Buffer::empty(area);
-        Paragraph::new(lines(&detail, area.width, &theme)).render(area, &mut buffer);
-        let drawn: Vec<String> = (0..area.height)
-            .map(|y| {
-                (0..area.width)
-                    .map(|x| buffer[(x, y)].symbol())
-                    .collect::<String>()
-            })
-            .collect();
-        let suspect = drawn
-            .iter()
-            .find(|line| line.starts_with("ANA-1"))
-            .unwrap_or_else(|| panic!("ANA-1 is drawn: {drawn:#?}"));
-        assert!(suspect.contains("! suspect"), "{suspect}");
-    }
-
-    /// MOD-60: the key column is measured in cells, so a wide key does not push its row's kind
-    /// a cell right of the others'.
-    #[tokio::test]
-    async fn a_wide_key_keeps_the_kind_column() {
-        let theme = Theme::default();
-        let mut detail = r_ent_1().await;
-        assert!(detail.coverage.len() >= 2, "R-ENT-1 has two citing items");
-        detail.coverage[0].item.key = "\u{6f22}\u{5b57}-1".to_owned();
-        let rows = super::coverage(&detail.coverage, &theme);
-        let offsets: Vec<usize> = rows
-            .iter()
-            .zip(&detail.coverage)
-            .map(|(line, row)| {
-                let drawn: String = line
-                    .spans
-                    .iter()
-                    .map(|span| span.content.as_ref())
-                    .collect();
-                let at = drawn
-                    .find(crate::ui::kit::label::citation(row.kind))
-                    .unwrap_or_else(|| panic!("{drawn:?} shows its kind"));
-                cell_width(&drawn[..at])
-            })
-            .collect();
-        assert!(
-            offsets.windows(2).all(|pair| pair[0] == pair[1]),
-            "the kind starts at one cell offset on every row: {offsets:?}"
-        );
+        assert!(!drawn.contains("Coverage"), "{drawn}");
+        assert!(!drawn.contains("ANA-1"), "no citing item: {drawn}");
+        assert!(!drawn.contains("suspect"), "{drawn}");
     }
 
     /// MOD-60 D12: the `by` column is padded by cells, so a wide deciding key does not push its
@@ -385,31 +214,17 @@ mod tests {
     }
 
     /// MOD-115 M3, MOD-83: no internal value reaches the pane. The state is a glyph and a word,
-    /// a citing item's status the item's mark (`◐ running`, not `in_progress`), its kind and
-    /// resolution `kit::label`'s words, and the counts pluralised.
+    /// and the counts pluralised.
     #[tokio::test]
     async fn the_detail_shows_labels_not_internal_values() {
-        use htui_core::model::{CitationKind, Resolution, RunStatus, Status};
         let theme = Theme::default();
         let mut detail = r_ent_1().await;
-        detail.coverage[0].item.status = Status::Open;
-        detail.coverage[0].item.latest_run_status = Some(RunStatus::Running);
-        detail.coverage[0].kind = CitationKind::Amends;
-        detail.coverage[1].item.status = Status::Open;
-        detail.coverage[1].item.latest_run_status = Some(RunStatus::AwaitingApproval);
-        detail.coverage[1].resolution = Some(Resolution::Superseded);
         detail.requirement.state = htui_core::model::RequirementState::Withdrawn;
         let drawn = text(&lines(&detail, 53, &theme));
         assert!(
             drawn.contains("must \u{b7} \u{2715} withdrawn \u{b7} v2"),
             "{drawn}"
         );
-        assert!(drawn.contains("\u{25d0} running"), "{drawn}");
-        assert!(drawn.contains("\u{26a0} needs you"), "{drawn}");
-        assert!(drawn.contains("superseded"), "{drawn}");
-        for raw in ["in_progress", "awaiting_approval", "needs_you"] {
-            assert!(!drawn.contains(raw), "`{raw}`: {drawn}");
-        }
         let state = lines(&detail, 53, &theme)
             .into_iter()
             .flat_map(|line| line.spans)
@@ -419,26 +234,16 @@ mod tests {
         assert_eq!(state, theme.dim, "a withdrawn mark reads dim");
     }
 
-    /// MOD-115 M3, MOD-83: a project's and an area's counts say `1 area`, never `1 areas`.
+    /// MOD-115 M3, MOD-83: an area's count says `1 requirement`, never `1 requirements`. (The
+    /// project header's pane went with the Requirements tab, MOD-118 M1 T5.)
     #[tokio::test]
     async fn the_header_counts_are_pluralised() {
-        use crate::ui::tabs::requirements::tests::platform;
+        use super::super::tests::platform;
         let theme = Theme::default();
-        let (snapshot, projects, _) = platform().await;
+        let (snapshot, _, _) = platform().await;
         let entry = snapshot
             .project(ids::PROJECT_HTUI)
             .expect("htui's requirements");
-        let project = projects
-            .iter()
-            .find(|row| row.project_id == ids::PROJECT_HTUI)
-            .expect("htui");
-        let drawn = text(&super::project_lines(project, entry, 53, &theme));
-        assert!(drawn.contains("2 areas \u{b7} 3 requirements"), "{drawn}");
-        let mut one = entry.clone();
-        one.areas.truncate(1);
-        one.requirements.truncate(1);
-        let drawn = text(&super::project_lines(project, &one, 53, &theme));
-        assert!(drawn.contains("1 area \u{b7} 1 requirement"), "{drawn}");
         let sto = entry
             .areas
             .iter()

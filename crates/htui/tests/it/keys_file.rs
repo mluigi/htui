@@ -186,7 +186,7 @@ mod binary {
             [Act::ConfirmYes]
         );
         assert_eq!(
-            first(views::REQUIREMENTS_BROWSE, "m"),
+            first(views::WORKSPACES_REQUIREMENTS, "m"),
             Some(Act::RequirementsAmend)
         );
         assert_eq!(
@@ -841,5 +841,115 @@ mod reference_page {
             "docs/htui-keys.md is stale: regenerate its toml block with \
              `cargo run -q -p htui -- --default-keys --print-keys`"
         );
+    }
+}
+
+/// MOD-118 M1 R1 F3: a key file that loaded before MOD-118 M1 merged the Requirements tab into
+/// the Workspaces tab's requirements sub-tab still loads. The sub-tab's stack meets the
+/// workspace verbs and the pane's sub-tab cycle beside the tree's verbs; where a file gives two
+/// of them one chord, the narrower (the sub-tab's own, or the view's) keeps it.
+mod loaded_before_the_requirements_sub_tab {
+    use htui::keys::{Act, KeyChord, load_str, views};
+
+    /// Every file loads, and on the sub-tab the chord is the first act's.
+    #[test]
+    fn a_file_that_loaded_before_the_merge_still_loads() {
+        let cases: &[(&str, &str, Act)] = &[
+            (
+                "[workspaces]\nnew = \"W\"\n",
+                "W",
+                Act::RequirementsWithdraw,
+            ),
+            (
+                "[workspaces]\ntarget = \"a\"\n",
+                "a",
+                Act::RequirementsNewArea,
+            ),
+            ("[workspaces]\nopen = \"/\"\n", "/", Act::RequirementsFilter),
+            ("[workspaces]\nstop = \"n\"\n", "n", Act::New),
+            (
+                "[requirements]\nwithdraw = \"o\"\n",
+                "o",
+                Act::RequirementsWithdraw,
+            ),
+            (
+                "[requirements]\namend = \"s\"\n",
+                "s",
+                Act::RequirementsAmend,
+            ),
+            (
+                "[requirements]\nfilter = \"r\"\n",
+                "r",
+                Act::RequirementsFilter,
+            ),
+            (
+                "[requirements]\nnew_area = \"N\"\n",
+                "N",
+                Act::RequirementsNewArea,
+            ),
+            (
+                "[requirements]\nwithdraw = \"T\"\n",
+                "T",
+                Act::RequirementsWithdraw,
+            ),
+            (
+                "[requirements]\nfilter = \"l\"\n",
+                "l",
+                Act::RequirementsFilter,
+            ),
+            (
+                "[requirements]\namend = \"]\"\n",
+                "]",
+                Act::RequirementsAmend,
+            ),
+            ("[workspaces]\nopen = \"h\"\n", "h", Act::WorkspacesOpen),
+            ("[workspaces]\nstop = \"[\"\n", "[", Act::WorkspacesStop),
+            (
+                "[workspaces]\nresume = \"shift-right\"\n",
+                "shift-right",
+                Act::WorkspacesResume,
+            ),
+        ];
+        for &(file, chord, first) in cases {
+            let keys = load_str(&format!("version = 2\n{file}"))
+                .unwrap_or_else(|errors| panic!("{file:?} loads: {errors:?}"));
+            let chord = KeyChord::parse(chord).expect("a chord");
+            assert_eq!(
+                keys.actions(views::WORKSPACES_REQUIREMENTS, chord).first(),
+                Some(&first),
+                "{file:?}"
+            );
+        }
+        // The overview keeps the workspace verb.
+        let keys = load_str("version = 2\n[requirements]\nwithdraw = \"o\"\n").expect("loads");
+        assert_eq!(
+            keys.actions(views::WORKSPACES_BROWSE, KeyChord::parse("o").expect("o")),
+            [Act::WorkspacesOpen]
+        );
+        let keys = load_str("version = 2\n[workspaces]\nopen = \"h\"\n").expect("loads");
+        assert_eq!(
+            keys.actions(views::WORKSPACES_BROWSE, KeyChord::parse("h").expect("h")),
+            [Act::WorkspacesOpen, Act::PanePrevSubtab]
+        );
+    }
+
+    /// Clashes that met before the merge, or inside one layer, are refused as they were.
+    #[test]
+    fn a_clash_that_met_before_the_merge_is_still_refused() {
+        for file in [
+            "[requirements]\nwithdraw = \"x\"\namend = \"x\"\n",
+            "[requirements]\nfilter = \"n\"\n",
+            "[requirements]\namend = \"j\"\n",
+            "[workspaces]\nopen = \"j\"\n",
+            "[workspaces]\nuse = \"j\"\n",
+            "[workspaces]\nuse = \"d\"\n",
+            "[workspaces]\nopen = \"x\"\nstop = \"x\"\n",
+            "[requirements]\nopen = \"x\"\nfilter = \"x\"\n",
+        ] {
+            assert!(
+                load_str(&format!("version = 2\n{file}")).is_err(),
+                "{file:?} is refused"
+            );
+        }
     }
 }

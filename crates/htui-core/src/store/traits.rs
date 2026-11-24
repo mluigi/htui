@@ -324,6 +324,21 @@ pub trait ReadStore: Send + Sync {
     /// The backend's own failures only.
     async fn requirement_coverage(&self, requirement: RequirementId) -> Result<Vec<CoverageRow>>;
 
+    /// MOD-118 M1 D2: every live citation of every requirement of `project`, with the
+    /// requirement's id: per requirement exactly [`requirement_coverage`](Self::requirement_coverage)'s
+    /// rows and order, requirements in [`requirements`](Self::requirements)' list order; empty
+    /// for an unknown project. One statement on Postgres.
+    ///
+    /// Required on every implementor, never defaulted: a default looping `requirement_coverage`
+    /// would hide one read per requirement behind a forward.
+    ///
+    /// # Errors
+    /// The backend's own failures only.
+    async fn project_requirement_coverage(
+        &self,
+        project: ProjectId,
+    ) -> Result<Vec<(RequirementId, CoverageRow)>>;
+
     /// MOD-135 M1 S5: the item's close-out checklist. Each backend gathers a
     /// [`CloseOutFacts`](crate::model::CloseOutFacts) (the item, every run of it, every
     /// integration record of those runs with its repo's name, its own

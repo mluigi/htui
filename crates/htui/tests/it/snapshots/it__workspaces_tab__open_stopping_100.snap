@@ -3,7 +3,7 @@ source: crates/htui/tests/it/workspaces_tab.rs
 expression: frame
 ---
 Platform   ¹Workspaces          2 working · 4 waiting · memory · DESKTOP-HTUI ·  F9  about   ?  keys
-╭─ Workspaces ───────────────────────────────────╮╭─ Platform ─────────────── overview  components ╮
+╭─ Workspaces ───────────────────────────────────╮╭─ Platform ─ overview  components  requirements ╮
 │ ▾ Graphics  ○ stopped · 1 held                 ││● open · 1 running · stopping…                  │
 │     overview                                   ││                                                │
 │     Vulkan Tutorials                           ││folder on this box  /srv/platform               │

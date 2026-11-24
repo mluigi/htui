@@ -2269,7 +2269,7 @@ where
 ///
 /// A second list beside [`CASES`] rather than a relaxed bound on [`run_case`]: eleven of the
 /// twenty-three cases above call [`WriteStore`] methods, so `run_case` cannot be generalised to
-/// [`ReadStore`] without splitting every one of them. These seventeen are written against `ReadStore`
+/// [`ReadStore`] without splitting every one of them. These eighteen are written against `ReadStore`
 /// alone, which is what lets the **mirror** be a target — `CacheStore` implements `ReadStore` and
 /// not `WriteStore`, so before this list there was no way to assert that an offline read and an
 /// online one agree beyond comparing them pairwise in `htui-store`'s own tests.
@@ -2295,6 +2295,7 @@ pub const READ_CASES: &[&str] = &[
     "tool_call_counts_read_back",
     "step_tail_reads_from_a_seq",
     "close_out_rows_and_checklists_of_the_fixture",
+    "project_coverage_agrees_with_the_walk_over_the_fixture",
 ];
 
 /// Runs one [`READ_CASES`] case by name against an already-loaded store.
@@ -2330,6 +2331,9 @@ pub async fn run_read_case<S: ReadStore>(name: &str, store: &S) {
         "step_tail_reads_from_a_seq" => step_tail_reads_from_a_seq(store).await,
         "close_out_rows_and_checklists_of_the_fixture" => {
             close_out_rows_and_checklists_of_the_fixture(store).await;
+        }
+        "project_coverage_agrees_with_the_walk_over_the_fixture" => {
+            project_coverage_agrees_with_the_walk_over_the_fixture(store).await;
         }
         other => panic!("unknown read case `{other}`; READ_CASES and run_read_case disagree"),
     }
@@ -25623,7 +25627,7 @@ async fn requirement_area_create_checks_the_code<S: WriteStore>(store: &S) {
         "{CASE}: no refusal wrote a row"
     );
 
-    let request = new_area(ids::PROJECT_AGY, "ENT", 1);
+    let request = new_area(ids::PROJECT_VULKAN, "ENT", 1);
     let ent = store
         .create_requirement_area(request.clone())
         .await
@@ -25639,24 +25643,27 @@ async fn requirement_area_create_checks_the_code<S: WriteStore>(store: &S) {
         ),
         (
             request.id,
-            ids::PROJECT_AGY,
+            ids::PROJECT_VULKAN,
             "ENT",
             request.title.as_str(),
             "",
             1
         ),
-        "{CASE}: ENT is free in agy: a code is unique per project"
+        "{CASE}: ENT is free in vulkan-tutorials: a code is unique per project"
     );
     let api = store
-        .create_requirement_area(new_area(ids::PROJECT_AGY, "API", 1))
+        .create_requirement_area(new_area(ids::PROJECT_VULKAN, "API", 1))
         .await
         .expect(CASE);
     let first = store
-        .create_requirement_area(new_area(ids::PROJECT_AGY, "ZZ", 0))
+        .create_requirement_area(new_area(ids::PROJECT_VULKAN, "ZZ", 0))
         .await
         .expect(CASE);
     assert_eq!(
-        store.requirement_areas(ids::PROJECT_AGY).await.expect(CASE),
+        store
+            .requirement_areas(ids::PROJECT_VULKAN)
+            .await
+            .expect(CASE),
         vec![first, api, ent],
         "{CASE}: position first, then code by bytes"
     );
@@ -29845,14 +29852,30 @@ async fn requirement_spec_and_areas_read_back<S: ReadStore>(store: &S) {
         vec![("ENT", 0), ("STO", 1)],
         "{CASE}: htui's two areas in position order"
     );
+    let of = |project: ProjectId| {
+        data.requirement_areas
+            .iter()
+            .filter(|row| row.project_id == project)
+            .cloned()
+            .collect::<Vec<_>>()
+    };
     assert_eq!(
-        areas, data.requirement_areas,
+        areas,
+        of(ids::PROJECT_HTUI),
         "{CASE}: each area reads back whole"
     );
     assert_eq!(
         store.requirement_areas(ids::PROJECT_AGY).await.expect(CASE),
+        of(ids::PROJECT_AGY),
+        "{CASE}: agy has its one area, DRV (MOD-118 M1 D15)"
+    );
+    assert_eq!(
+        store
+            .requirement_areas(ids::PROJECT_VULKAN)
+            .await
+            .expect(CASE),
         Vec::new(),
-        "{CASE}: agy has no areas"
+        "{CASE}: vulkan-tutorials has no areas"
     );
 }
 
@@ -29942,8 +29965,19 @@ async fn requirements_filter_by_area_state_priority_and_text<S: ReadStore>(store
             .requirements(ids::PROJECT_AGY, &RequirementFilter::default())
             .await
             .expect(CASE),
+        [ids::REQ_DRV_1, ids::REQ_DRV_1_1, ids::REQ_DRV_1_2]
+            .into_iter()
+            .map(fixture_requirement)
+            .collect::<Vec<_>>(),
+        "{CASE}: agy's split of W-PLT-1, each child after its parent (MOD-118 M1 D15)"
+    );
+    assert_eq!(
+        store
+            .requirements(ids::PROJECT_VULKAN, &RequirementFilter::default())
+            .await
+            .expect(CASE),
         Vec::new(),
-        "{CASE}: agy has none"
+        "{CASE}: vulkan-tutorials has none"
     );
 
     for row in &all {
@@ -30092,6 +30126,88 @@ async fn coverage_carries_status_and_resolution<S: ReadStore>(store: &S) {
         Some(Resolution::Done),
         "{CASE}: the item row carries the same resolution"
     );
+}
+
+/// MOD-118 M1 D2/D3: per project the store answers, the batch coverage read grouped by
+/// requirement is `requirement_coverage(id)` for each of `requirements(project)` in list order,
+/// and [`CoverageState::of_set`] over every row read and the batch equals the store walk
+/// ([`requirement_coverage_state`]) for every row. On a store holding the Platform scope row (the
+/// mirror refreshes only the three projects, so its scope rows read empty), D15's nested split
+/// decides as expected.
+async fn project_coverage_agrees_with_the_walk_over_the_fixture<S: ReadStore>(store: &S) {
+    const CASE: &str = "project_coverage_agrees_with_the_walk_over_the_fixture";
+    let mut rows: Vec<Requirement> = Vec::new();
+    let mut citations: std::collections::HashMap<RequirementId, Vec<CoverageRow>> =
+        std::collections::HashMap::new();
+    for project in [
+        ids::PROJECT_HTUI,
+        ids::PROJECT_AGY,
+        ids::PROJECT_VULKAN,
+        ids::PROJECT_SCOPE_PLATFORM,
+        ids::PROJECT_SCOPE_GRAPHICS,
+    ] {
+        let listed = store
+            .requirements(project, &RequirementFilter::default())
+            .await
+            .expect(CASE);
+        let batch = store
+            .project_requirement_coverage(project)
+            .await
+            .expect(CASE);
+        let mut expected: Vec<(RequirementId, CoverageRow)> = Vec::new();
+        for row in &listed {
+            let one = store.requirement_coverage(row.id).await.expect(CASE);
+            expected.extend(one.iter().cloned().map(|coverage| (row.id, coverage)));
+            if !one.is_empty() {
+                citations.insert(row.id, one);
+            }
+        }
+        assert_eq!(
+            batch, expected,
+            "{CASE}: {project}'s batch is each requirement's coverage, in list order"
+        );
+        rows.extend(listed);
+    }
+    assert_eq!(
+        store
+            .project_requirement_coverage(ProjectId::new())
+            .await
+            .expect(CASE),
+        Vec::new(),
+        "{CASE}: an unknown project is empty, not an error"
+    );
+    assert!(
+        citations.contains_key(&ids::REQ_STO_1) && citations.contains_key(&ids::REQ_DRV_1_1),
+        "{CASE}: the fixture's citations are read (precondition)"
+    );
+
+    let states = CoverageState::of_set(&rows, &citations);
+    assert_eq!(states.len(), rows.len(), "{CASE}: one state per row");
+    for row in &rows {
+        assert_eq!(
+            states[&row.id],
+            requirement_coverage_state(store, row.id).await.expect(CASE),
+            "{CASE}: {} derives as the store walk decides",
+            row.key
+        );
+    }
+
+    let holds_platform = !store
+        .requirements(ids::PROJECT_SCOPE_PLATFORM, &RequirementFilter::default())
+        .await
+        .expect(CASE)
+        .is_empty();
+    if holds_platform {
+        for (id, expected, key) in [
+            (ids::REQ_DRV_1_1, CoverageState::InProgress, "R-DRV-1.1"),
+            (ids::REQ_DRV_1_2, CoverageState::Open, "R-DRV-1.2"),
+            (ids::REQ_DRV_1, CoverageState::InProgress, "R-DRV-1"),
+            (ids::REQ_PLT_1_1, CoverageState::Open, "W-PLT-1.1"),
+            (ids::REQ_PLT_1, CoverageState::InProgress, "W-PLT-1"),
+        ] {
+            assert_eq!(states[&id], expected, "{CASE}: {key} (MOD-118 M1 D15)");
+        }
+    }
 }
 
 /// Plan D12: a store that keeps revisions answers them in version order; the mirror keeps none

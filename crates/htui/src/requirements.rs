@@ -1,6 +1,7 @@
-//! The requirements behind the Requirements tab and the item detail's Reqs sub-tab (MOD-39 plan
-//! P1): one snapshot read per scope, one detail read per requirement, one citation read per item,
-//! and the seven writes, the [`crate::templates`] shape.
+//! The requirements behind the Workspaces tab's requirements sub-tab (the Requirements tab's,
+//! MOD-118 M1) and the item detail's Reqs sub-tab (MOD-39 plan P1): one snapshot read per scope,
+//! one detail read per requirement, one citation read per item, and the seven writes, the
+//! [`crate::templates`] shape.
 //!
 //! One read per event and never one per keystroke, one reply out. Every write re-reads rather than
 //! handing the view the row its outcome carries: a tab write that applied answers
@@ -53,16 +54,18 @@
 //! stamps every instant.
 
 use htui_core::model::{
-    CitationKind, CoverageRow, ItemCitation, ItemFilter, ItemId, NewRequirement,
+    CitationKind, CoverageRow, CoverageState, ItemCitation, ItemFilter, ItemId, NewRequirement,
     NewRequirementArea, ProjectId, Requirement, RequirementArea, RequirementAreaId,
     RequirementFilter, RequirementId, RequirementPatch, RequirementRevision, RequirementSpec,
-    RequirementState, RequirementUpdate, Scope, UserId,
+    RequirementState, RequirementUpdate, Scope, UserId, WorkspaceId, WorkspaceSummary,
 };
 use htui_core::store::{
     CasOutcome, ReadStore as _, Result, StoreError, WriteStore as _, already_exists,
-    invalid_area_code, requirement_withdrawn,
+    invalid_area_code, requirement_child_area, requirement_refines_outside_reach,
+    requirement_withdrawn,
 };
 use htui_store::{Backend, DATABASE_UNREACHABLE, Writer};
+use std::collections::HashMap;
 
 use crate::store_worker::{StoreReply, StoreRequest, WriteOutcome};
 
@@ -93,13 +96,34 @@ impl core::fmt::Debug for RequirementText {
     }
 }
 
-/// The whole tab in one read (plan P4, blueprint F-6).
+/// The whole tab in one read (plan P4, blueprint F-6), widened for the workspace's requirements
+/// sub-tab (MOD-118 M1 D1): the scope row's entry beside the members', every live citation of
+/// every requirement held, and their coverage derived over the held set (D3).
 ///
 /// `PartialEq` only: [`Requirement`] derives no `Eq`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RequirementsSnapshot {
+    /// The workspace of the scope read: [`is_for`](Self::is_for) compares it, so two workspaces
+    /// with equal project lists (both empty, say) never take each other's reply.
+    pub workspace_id: WorkspaceId,
+    /// The workspace's scope row's entry (`W-` requirements); `None` without a scope row (or for
+    /// the nil startup scope). Kept beside `projects`, never in it.
+    pub workspace: Option<ProjectRequirements>,
     /// One entry per id of `scope.project_ids`, in that order.
     pub projects: Vec<ProjectRequirements>,
+    /// Every live citation of every requirement held (the scope row's and the members'), per
+    /// requirement in `requirement_coverage`'s order; a requirement with none has no key.
+    pub coverage: HashMap<RequirementId, Vec<CoverageRow>>,
+    /// The coverage of every requirement held and every `outside` one, derived over the held set
+    /// and any refiner of a scope-row requirement no entry holds (R1 F7), so a held row's equals
+    /// the store walk ([`CoverageState::of_set`], D3); never the walk itself.
+    pub states: HashMap<RequirementId, CoverageState>,
+    /// The parents named by a held row's `refines_id` that no entry holds (another workspace's
+    /// `W-`), one read each, in the order first named.
+    pub outside: Vec<Requirement>,
+    /// D13 (maintainer, 2026-11-19): the workspace owning each `outside` parent, id and name, for
+    /// the notice its `Enter` gives. A parent whose project has no owner workspace has no entry.
+    pub outside_owners: HashMap<RequirementId, (WorkspaceId, String)>,
     /// Whether the backend has a writer: `false` offline, where every write key answers
     /// `DATABASE_UNREACHABLE` without a request.
     pub writable: bool,
@@ -124,14 +148,43 @@ pub struct ProjectRequirements {
 }
 
 impl RequirementsSnapshot {
-    /// Whether this snapshot answers `scope` (the same project ids, in order), so a reply for a
-    /// scope already left is ignored.
+    /// Whether this snapshot answers `scope` (the same workspace and project ids, in order), so a
+    /// reply for a scope already left is ignored.
     #[must_use]
     pub fn is_for(&self, scope: &Scope) -> bool {
+        self.workspace_id == scope.workspace_id
+            && self
+                .projects
+                .iter()
+                .map(|entry| entry.project_id)
+                .eq(scope.project_ids.iter().copied())
+    }
+
+    /// The entries held: the scope row's first, then the members', in scope order.
+    fn entries(&self) -> impl Iterator<Item = &ProjectRequirements> {
+        self.workspace.iter().chain(&self.projects)
+    }
+
+    /// The entry holding `id`: `Some(None)` for the scope row's, `Some(Some(project))` for a
+    /// member's; `None` when no entry holds it (an `outside` parent included).
+    #[must_use]
+    pub fn owner_of(&self, id: RequirementId) -> Option<Option<ProjectId>> {
+        let holds = |entry: &ProjectRequirements| entry.requirements.iter().any(|row| row.id == id);
+        if self.workspace.as_ref().is_some_and(holds) {
+            return Some(None);
+        }
         self.projects
             .iter()
-            .map(|entry| entry.project_id)
-            .eq(scope.project_ids.iter().copied())
+            .find(|entry| holds(entry))
+            .map(|entry| Some(entry.project_id))
+    }
+
+    /// The rows refining `id` held here, in list order (the scope row's, then the members'):
+    /// its nested children and its cross-owner splits alike, every state.
+    pub fn refinements(&self, id: RequirementId) -> impl Iterator<Item = &Requirement> {
+        self.entries()
+            .flat_map(|entry| entry.requirements.iter())
+            .filter(move |row| row.refines_id == Some(id))
     }
 
     /// One project's entry.
@@ -140,12 +193,13 @@ impl RequirementsSnapshot {
         self.projects.iter().find(|entry| entry.project_id == id)
     }
 
-    /// One requirement, from whichever project holds it.
+    /// One requirement, from whichever entry holds it (the scope row's or a member's), else
+    /// from `outside`.
     #[must_use]
     pub fn requirement(&self, id: RequirementId) -> Option<&Requirement> {
-        self.projects
-            .iter()
+        self.entries()
             .flat_map(|entry| entry.requirements.iter())
+            .chain(&self.outside)
             .find(|row| row.id == id)
     }
 
@@ -288,15 +342,33 @@ pub fn not_the_maintainer(project: &str) -> String {
 /// names). Each is rendered from the error `serve` builds, so the two cannot drift apart. Anything
 /// else may follow a COMMIT whose answer was lost, and the tab keeps hedging it. That includes a
 /// read failed on the way to the insert, whose sentence is the insert's own.
+///
+/// R1 F5: a nested mint (`parent`: the key and area code of the requirement it refines) is also
+/// refused before the insert for a parent out of reach, an area other than the parent's, or a
+/// withdrawn parent (MOD-149 D4).
 #[must_use]
-pub fn mint_refused(message: &str, project: &str, area: RequirementAreaId) -> bool {
+pub fn mint_refused(
+    message: &str,
+    project: &str,
+    area: RequirementAreaId,
+    parent: Option<(&str, &str)>,
+) -> bool {
+    let nested = parent.into_iter().flat_map(|(key, code)| {
+        [
+            requirement_refines_outside_reach(key),
+            requirement_child_area(key, code),
+            requirement_withdrawn(key),
+        ]
+        .map(StoreError::Constraint)
+    });
     [
         offline(),
         blank_body(),
         area_not_found(area),
         StoreError::Constraint(not_the_maintainer(project)),
     ]
-    .iter()
+    .into_iter()
+    .chain(nested)
     .any(|refusal| refusal.to_string() == message)
 }
 
@@ -325,8 +397,13 @@ pub fn requirement_of_another_project(key: &str, project: &str) -> String {
     format!("{key} is not a requirement of {project}")
 }
 
-/// One read of the scope: for each id of `scope.project_ids`, in that order, the spec, the areas
-/// and every requirement. N reads on purpose, per event and never per keystroke.
+/// One read of the scope (MOD-118 M1 D1): this user, the workspace's scope row, then for the
+/// scope row and each id of `scope.project_ids`, in that order, the spec, the areas, every
+/// requirement and one batch of their citations (D2); then one read per `outside` parent and one
+/// for its owner's project, and the workspace list once, normally none; then the refinements of each
+/// scope-row requirement, to find a refiner no entry holds (R1 F7, normally none). N reads on
+/// purpose, per event and never per keystroke, and never one per member requirement. Coverage
+/// is derived here, over the rows held and any such refiner (D3).
 ///
 /// # Errors
 /// Whatever the backend reports.
@@ -339,24 +416,159 @@ pub async fn snapshot(backend: &Backend, scope: &Scope) -> Result<RequirementsSn
         Err(StoreError::NotFound { .. }) => None,
         Err(other) => return Err(other),
     };
+    // The nil startup scope has no workspace to look up (as `scope_row_ref`).
+    let scope_row = if scope.workspace_id.as_uuid().is_nil() {
+        None
+    } else {
+        backend.scope_project(scope.workspace_id).await?
+    };
+    let workspace = match scope_row {
+        Some(row) => Some(entry(backend, row, me).await?),
+        None => None,
+    };
     let mut projects = Vec::with_capacity(scope.project_ids.len());
     for &project_id in &scope.project_ids {
-        let spec = backend.requirement_spec(project_id).await?;
-        let maintainer = spec.as_ref().is_none_or(|spec| Some(spec.owner_id) == me);
-        projects.push(ProjectRequirements {
-            project_id,
-            areas: backend.requirement_areas(project_id).await?,
-            requirements: backend
-                .requirements(project_id, &RequirementFilter::default())
-                .await?,
-            spec,
-            maintainer,
-        });
+        projects.push(entry(backend, project_id, me).await?);
     }
+    let mut coverage: HashMap<RequirementId, Vec<CoverageRow>> = HashMap::new();
+    let mut read: Vec<ProjectId> = Vec::with_capacity(projects.len() + 1);
+    for project_id in scope_row
+        .into_iter()
+        .chain(scope.project_ids.iter().copied())
+    {
+        if read.contains(&project_id) {
+            continue;
+        }
+        read.push(project_id);
+        for (id, row) in backend.project_requirement_coverage(project_id).await? {
+            coverage.entry(id).or_default().push(row);
+        }
+    }
+    let held: Vec<&Requirement> = workspace
+        .iter()
+        .chain(&projects)
+        .flat_map(|entry| entry.requirements.iter())
+        .collect();
+    let mut outside: Vec<Requirement> = Vec::new();
+    let mut outside_owners = HashMap::new();
+    let mut asked: Vec<RequirementId> = Vec::new();
+    // R1 F12: the workspace list, read once for every outside parent's owner.
+    let mut listed: Option<Vec<WorkspaceSummary>> = None;
+    for parent in held.iter().filter_map(|row| row.refines_id) {
+        if asked.contains(&parent) || held.iter().any(|row| row.id == parent) {
+            continue;
+        }
+        asked.push(parent);
+        let Some(row) = backend.requirement(parent).await? else {
+            continue;
+        };
+        if let Some(owner) = owner_workspace(backend, row.project_id, &mut listed).await? {
+            outside_owners.insert(row.id, owner);
+        }
+        outside.push(row);
+    }
+    let beyond = refiners_beyond(backend, workspace.as_ref(), &held).await?;
+    let states = if beyond.is_empty() {
+        CoverageState::of_set(held.iter().copied().chain(&outside), &coverage)
+    } else {
+        let mut citations = coverage.clone();
+        for (row, rows) in &beyond {
+            citations.insert(row.id, rows.clone());
+        }
+        CoverageState::of_set(
+            held.iter()
+                .copied()
+                .chain(&outside)
+                .chain(beyond.iter().map(|(row, _)| row)),
+            &citations,
+        )
+    };
     Ok(RequirementsSnapshot {
+        workspace_id: scope.workspace_id,
+        workspace,
         projects,
+        coverage,
+        states,
+        outside,
+        outside_owners,
         writable: backend.writer().is_some(),
     })
+}
+
+/// R1 F7: the refiners of the scope row's requirements that no entry holds (a project that
+/// refined a `W-` requirement and has since left the workspace), each with its own refinements
+/// below it and every one's live citations, so [`CoverageState::of_set`] over the held rows and
+/// these equals the store walk. One `requirement_refinements` read per scope-row requirement, and
+/// two more per refiner found (normally none). They decide states only; nothing draws them.
+async fn refiners_beyond(
+    backend: &Backend,
+    workspace: Option<&ProjectRequirements>,
+    held: &[&Requirement],
+) -> Result<Vec<(Requirement, Vec<CoverageRow>)>> {
+    let mut beyond: Vec<(Requirement, Vec<CoverageRow>)> = Vec::new();
+    let mut queue: Vec<RequirementId> = workspace
+        .iter()
+        .flat_map(|entry| entry.requirements.iter().map(|row| row.id))
+        .collect();
+    while let Some(id) = queue.pop() {
+        for row in backend.requirement_refinements(id).await? {
+            if held.iter().any(|seen| seen.id == row.id)
+                || beyond.iter().any(|(seen, _)| seen.id == row.id)
+            {
+                continue;
+            }
+            let citations = backend.requirement_coverage(row.id).await?;
+            queue.push(row.id);
+            beyond.push((row, citations));
+        }
+    }
+    Ok(beyond)
+}
+
+/// One entry of the snapshot: `project`'s spec, areas and every requirement.
+async fn entry(
+    backend: &Backend,
+    project_id: ProjectId,
+    me: Option<UserId>,
+) -> Result<ProjectRequirements> {
+    let spec = backend.requirement_spec(project_id).await?;
+    let maintainer = spec.as_ref().is_none_or(|spec| Some(spec.owner_id) == me);
+    Ok(ProjectRequirements {
+        project_id,
+        areas: backend.requirement_areas(project_id).await?,
+        requirements: backend
+            .requirements(project_id, &RequirementFilter::default())
+            .await?,
+        spec,
+        maintainer,
+    })
+}
+
+/// The workspace owning `project` when it is a scope row, id and name; `None` for a plain
+/// project, or a project or workspace row the store no longer holds. `listed` is the workspace
+/// list, read on the first call that needs it and kept for the rest of the snapshot (R1 F12).
+async fn owner_workspace(
+    backend: &Backend,
+    project: ProjectId,
+    listed: &mut Option<Vec<WorkspaceSummary>>,
+) -> Result<Option<(WorkspaceId, String)>> {
+    let Some(owner) = backend
+        .project(project)
+        .await?
+        .and_then(|row| row.owner_workspace_id)
+    else {
+        return Ok(None);
+    };
+    // `Backend` reads no single workspace (`WriteStore::workspace` is the writer's, and an
+    // offline box has none); the list is one read too, and it is the one the tab lists.
+    let workspaces = match listed {
+        Some(workspaces) => workspaces,
+        None => listed.insert(backend.workspaces().await?),
+    };
+    Ok(workspaces
+        .iter()
+        .find(|row| row.workspace_id == owner)
+        .map(|row| (owner, row.name.clone())))
 }
 
 /// One requirement with its coverage and revisions (plan P7).
@@ -545,6 +757,7 @@ pub async fn serve(backend: &Backend, request: &StoreRequest) -> Result<StoreRep
             body,
             rationale,
             priority,
+            refines,
         } => {
             let writer = write_access(backend)?;
             refuse_blank_body(body)?;
@@ -571,7 +784,9 @@ pub async fn serve(backend: &Backend, request: &StoreRequest) -> Result<StoreRep
                         priority: *priority,
                         created_by: me,
                         box_id,
-                        refines_id: None,
+                        // MOD-118 M1 D12: the store refuses a parent out of reach, of another
+                        // area or withdrawn (MOD-149), and its sentence reaches the form.
+                        refines_id: *refines,
                     },
                 )
                 .await?;
@@ -913,12 +1128,13 @@ mod tests {
     use chrono::TimeDelta;
     use htui_core::fixtures::{self, ids};
     use htui_core::model::{
-        AppUser, CitationKind, ItemId, NewRequirement, NewRequirementArea, Priority, ProjectId,
-        RequirementAreaId, RequirementId, RequirementState, RequirementUpdate, Scope, UserId,
+        AppUser, CitationKind, CoverageState, ItemId, NewRequirement, NewRequirementArea, Priority,
+        ProjectId, RequirementAreaId, RequirementId, RequirementState, RequirementUpdate, Scope,
+        UserId, WorkspaceProject,
     };
     use htui_core::store::{
         MemStore, ReadStore as _, StoreError, WriteStore as _, already_exists, invalid_area_code,
-        requirement_withdrawn,
+        requirement_coverage_state, requirement_refines_outside_reach, requirement_withdrawn,
     };
     use htui_store::{Backend, CacheStore, DATABASE_UNREACHABLE};
 
@@ -1017,6 +1233,25 @@ mod tests {
             body: RequirementText::new(body),
             rationale: RequirementText::new("Because."),
             priority: Priority::Must,
+            refines: None,
+        }
+    }
+
+    /// [`mint`], nested under `parent` (MOD-118 M1 D12).
+    fn mint_under(
+        scope: &Scope,
+        project: ProjectId,
+        area: RequirementAreaId,
+        parent: RequirementId,
+    ) -> StoreRequest {
+        StoreRequest::MintRequirement {
+            scope: scope.clone(),
+            project,
+            area,
+            body: RequirementText::new("A nested body."),
+            rationale: RequirementText::new("Because."),
+            priority: Priority::Must,
+            refines: Some(parent),
         }
     }
 
@@ -1087,7 +1322,12 @@ mod tests {
 
         let agy = snapshot.project(ids::PROJECT_AGY).expect("agy");
         assert_eq!(agy.spec, None);
-        assert!(agy.areas.is_empty() && agy.requirements.is_empty());
+        let codes: Vec<&str> = agy.areas.iter().map(|a| a.code.as_str()).collect();
+        assert_eq!(codes, ["DRV"], "agy's split of W-PLT-1 (MOD-118 M1 D15)");
+        assert_eq!(
+            keys(&snapshot, ids::PROJECT_AGY),
+            ["R-DRV-1", "R-DRV-1.1", "R-DRV-1.2"]
+        );
         assert!(agy.maintainer, "a project with no spec is anyone's");
 
         let other = Scope {
@@ -1095,6 +1335,284 @@ mod tests {
             project_ids: vec![ids::PROJECT_AGY, ids::PROJECT_HTUI],
         };
         assert!(!snapshot.is_for(&other), "the order is part of the scope");
+    }
+
+    /// MOD-118 M1 D1: the scope row's requirements ride beside the members', never among them.
+    #[tokio::test]
+    async fn the_snapshot_holds_the_workspace_requirements_beside_its_projects() {
+        let backend = demo();
+        let scope = platform_scope(&backend).await;
+
+        let snapshot = read(&backend, &scope).await;
+
+        assert_eq!(snapshot.workspace_id, ids::WORKSPACE_PLATFORM);
+        let workspace = snapshot
+            .workspace
+            .as_ref()
+            .expect("Platform has a scope row");
+        assert_eq!(workspace.project_id, ids::PROJECT_SCOPE_PLATFORM);
+        let held: Vec<&str> = workspace
+            .requirements
+            .iter()
+            .map(|row| row.key.as_str())
+            .collect();
+        assert_eq!(held, ["W-PLT-1", "W-PLT-1.1"]);
+        let codes: Vec<&str> = workspace.areas.iter().map(|a| a.code.as_str()).collect();
+        assert_eq!(codes, ["PLT"]);
+        let order: Vec<ProjectId> = snapshot.projects.iter().map(|p| p.project_id).collect();
+        assert_eq!(order, [ids::PROJECT_HTUI, ids::PROJECT_AGY], "members only");
+        assert!(snapshot.outside.is_empty() && snapshot.outside_owners.is_empty());
+
+        assert_eq!(
+            snapshot.owner_of(ids::REQ_PLT_1),
+            Some(None),
+            "the scope row's"
+        );
+        assert_eq!(
+            snapshot.owner_of(ids::REQ_DRV_1),
+            Some(Some(ids::PROJECT_AGY))
+        );
+        assert_eq!(snapshot.owner_of(RequirementId::new()), None);
+        assert_eq!(
+            snapshot
+                .requirement(ids::REQ_PLT_1_1)
+                .map(|row| row.key.as_str()),
+            Some("W-PLT-1.1")
+        );
+        let refining: Vec<&str> = snapshot
+            .refinements(ids::REQ_PLT_1)
+            .map(|row| row.key.as_str())
+            .collect();
+        assert_eq!(
+            refining,
+            ["W-PLT-1.1", "R-DRV-1"],
+            "the child, then the split"
+        );
+        let refining: Vec<&str> = snapshot
+            .refinements(ids::REQ_DRV_1)
+            .map(|row| row.key.as_str())
+            .collect();
+        assert_eq!(refining, ["R-DRV-1.1", "R-DRV-1.2"]);
+
+        // D15's expected coverage.
+        let state = |id| snapshot.states.get(&id).copied();
+        assert_eq!(state(ids::REQ_DRV_1_1), Some(CoverageState::InProgress));
+        assert_eq!(state(ids::REQ_DRV_1_2), Some(CoverageState::Open));
+        assert_eq!(state(ids::REQ_DRV_1), Some(CoverageState::InProgress));
+        assert_eq!(state(ids::REQ_PLT_1_1), Some(CoverageState::Open));
+        assert_eq!(state(ids::REQ_PLT_1), Some(CoverageState::InProgress));
+        let cited: Vec<&str> = snapshot.coverage[&ids::REQ_DRV_1_1]
+            .iter()
+            .map(|row| row.item.key.as_str())
+            .collect();
+        assert_eq!(cited, ["FIX-1"]);
+    }
+
+    /// MOD-118 M1 D2, D3: the batch citations and the derived states are what the per-row reads
+    /// and the store walk answer, for every row held.
+    #[tokio::test]
+    async fn the_snapshot_s_states_are_the_store_walk_s() {
+        let backend = demo();
+        let scope = platform_scope(&backend).await;
+
+        let snapshot = read(&backend, &scope).await;
+
+        let held: Vec<RequirementId> = snapshot
+            .workspace
+            .iter()
+            .chain(&snapshot.projects)
+            .flat_map(|entry| entry.requirements.iter().map(|row| row.id))
+            .collect();
+        assert_eq!(held.len(), 3 + 2 + 3, "htui's, Platform's and agy's");
+        for id in held {
+            let walk = requirement_coverage_state(&backend, id)
+                .await
+                .expect("the walk");
+            assert_eq!(snapshot.states.get(&id), Some(&walk), "{id}");
+            let rows = backend.requirement_coverage(id).await.expect("coverage");
+            assert_eq!(
+                snapshot.coverage.get(&id).cloned().unwrap_or_default(),
+                rows,
+                "{id}"
+            );
+        }
+    }
+
+    /// R1 F7: a scope-row requirement refined by a project no longer in the workspace (agy leaves
+    /// Platform after `R-DRV-1` split `W-PLT-1`) still reads as the store walk does: the refiner
+    /// is read for the states though no entry holds it, and is drawn nowhere.
+    #[tokio::test]
+    async fn a_refiner_outside_the_workspace_still_decides_the_state() {
+        let mut data = fixtures::demo_data();
+        data.workspace_projects.retain(|row| {
+            !(row.workspace_id == ids::WORKSPACE_PLATFORM && row.project_id == ids::PROJECT_AGY)
+        });
+        let backend = Backend::memory(MemStore::from_demo(data));
+        let scope = platform_scope(&backend).await;
+        assert_eq!(scope.project_ids, [ids::PROJECT_HTUI], "agy left Platform");
+
+        let snapshot = read(&backend, &scope).await;
+
+        assert_eq!(snapshot.owner_of(ids::REQ_DRV_1), None, "agy is not held");
+        assert!(snapshot.outside.is_empty(), "{:?}", snapshot.outside);
+        let held: Vec<RequirementId> = snapshot
+            .workspace
+            .iter()
+            .chain(&snapshot.projects)
+            .flat_map(|entry| entry.requirements.iter().map(|row| row.id))
+            .collect();
+        assert!(held.contains(&ids::REQ_PLT_1), "{held:?}");
+        for id in held {
+            let walk = requirement_coverage_state(&backend, id)
+                .await
+                .expect("the walk");
+            assert_eq!(snapshot.states.get(&id), Some(&walk), "{id}");
+        }
+        assert_eq!(
+            snapshot.states.get(&ids::REQ_PLT_1),
+            Some(&CoverageState::InProgress)
+        );
+    }
+
+    /// MOD-118 M1 D1, D13: a held row refining another workspace's `W-` holds that parent in
+    /// `outside`, its owning workspace named.
+    #[tokio::test]
+    async fn a_parent_of_another_workspace_is_held_outside() {
+        let backend = demo();
+        let writer = backend.writer().expect("a memory store has a writer");
+        let area = RequirementAreaId::new();
+        writer
+            .create_requirement_area(NewRequirementArea {
+                id: area,
+                project_id: ids::PROJECT_SCOPE_GRAPHICS,
+                code: "GFX".to_owned(),
+                title: "Graphics".to_owned(),
+                description: String::new(),
+                position: 0,
+            })
+            .await
+            .expect("an area of the Graphics scope row");
+        let new = |refines_id| NewRequirement {
+            id: RequirementId::new(),
+            body: "Frames are paced.".to_owned(),
+            rationale: String::new(),
+            priority: Priority::Must,
+            created_by: ids::USER,
+            box_id: None,
+            refines_id,
+        };
+        let parent = writer
+            .mint_requirement(area, new(None))
+            .await
+            .expect("a Graphics W- requirement");
+        writer
+            .upsert_workspace_project(&WorkspaceProject {
+                workspace_id: ids::WORKSPACE_GRAPHICS,
+                project_id: ids::PROJECT_AGY,
+                position: 1,
+            })
+            .await
+            .expect("agy joins Graphics");
+        let split = writer
+            .mint_requirement(ids::AREA_DRV, new(Some(parent.id)))
+            .await
+            .expect("agy refines a workspace of its own");
+        let scope = platform_scope(&backend).await;
+
+        let snapshot = read(&backend, &scope).await;
+
+        let outside: Vec<&str> = snapshot
+            .outside
+            .iter()
+            .map(|row| row.key.as_str())
+            .collect();
+        assert_eq!(outside, [parent.key.as_str()]);
+        assert_eq!(
+            snapshot.outside_owners.get(&parent.id),
+            Some(&(ids::WORKSPACE_GRAPHICS, "Graphics".to_owned()))
+        );
+        assert_eq!(snapshot.owner_of(parent.id), None, "in no entry");
+        assert_eq!(
+            snapshot.requirement(parent.id).map(|row| row.id),
+            Some(parent.id)
+        );
+        assert_eq!(snapshot.owner_of(split.id), Some(Some(ids::PROJECT_AGY)));
+        assert_eq!(snapshot.states.get(&split.id), Some(&CoverageState::Open));
+        assert_eq!(
+            snapshot.states.get(&parent.id),
+            Some(&CoverageState::Open),
+            "decided by the split held"
+        );
+    }
+
+    /// MOD-118 M1 D1: two workspaces with equal (empty) project lists never take each other's
+    /// reply.
+    #[tokio::test]
+    async fn is_for_tells_two_empty_workspaces_apart() {
+        let backend = demo();
+        let empty = |workspace_id| Scope {
+            workspace_id,
+            project_ids: Vec::new(),
+        };
+
+        let snapshot = read(&backend, &empty(ids::WORKSPACE_PLATFORM)).await;
+
+        assert!(snapshot.is_for(&empty(ids::WORKSPACE_PLATFORM)));
+        assert!(!snapshot.is_for(&empty(ids::WORKSPACE_GRAPHICS)));
+    }
+
+    /// MOD-118 M1 D12: a mint naming `refines` nests under it, numbered after its children.
+    #[tokio::test]
+    async fn a_mint_with_refines_nests_under_it() {
+        let backend = demo();
+        let scope = platform_scope(&backend).await;
+
+        let reply = serve(
+            &backend,
+            &mint_under(&scope, ids::PROJECT_AGY, ids::AREA_DRV, ids::REQ_DRV_1),
+        )
+        .await;
+
+        let Ok(StoreReply::RequirementWritten {
+            snapshot: Ok(after),
+            outcome: RequirementWrite::Minted { id, key },
+        }) = reply
+        else {
+            panic!("an applied nested mint answers `RequirementWritten`, got {reply:?}")
+        };
+        assert_eq!(key, "R-DRV-1.3", "after the fixture's two children");
+        let row = after.requirement(id).expect("the minted row is held");
+        assert_eq!(row.refines_id, Some(ids::REQ_DRV_1));
+        let children: Vec<&str> = after
+            .refinements(ids::REQ_DRV_1)
+            .map(|row| row.key.as_str())
+            .collect();
+        assert_eq!(children, ["R-DRV-1.1", "R-DRV-1.2", "R-DRV-1.3"]);
+    }
+
+    /// MOD-118 M1 D12: the store's MOD-149 refusals reach the form as any refusal does.
+    #[tokio::test]
+    async fn a_mint_out_of_reach_is_the_store_s_refusal() {
+        let backend = demo();
+        let scope = platform_scope(&backend).await;
+        let before = read(&backend, &scope).await;
+
+        let request = mint_under(&scope, ids::PROJECT_HTUI, ids::AREA_ENT, ids::REQ_DRV_1);
+        match store_worker::serve(&backend, &request).await {
+            StoreReply::Failed { request, message } => {
+                assert_eq!(request, "mint_requirement");
+                assert!(
+                    message.contains(&requirement_refines_outside_reach("R-DRV-1")),
+                    "{message}"
+                );
+            }
+            other => panic!("an htui mint refining R-DRV-1 is refused, not {other:?}"),
+        }
+        assert_eq!(
+            keys(&read(&backend, &scope).await, ids::PROJECT_HTUI),
+            keys(&before, ids::PROJECT_HTUI),
+            "nothing is minted"
+        );
     }
 
     #[tokio::test]
@@ -1158,14 +1676,15 @@ mod tests {
         assert_eq!(spec.owner_id, ids::USER, "owned by this user");
         assert_eq!(spec.preamble, "");
         assert!(agy.maintainer);
-        let [area] = agy.areas.as_slice() else {
-            panic!("one area, got {:?}", agy.areas)
+        let [drv, area] = agy.areas.as_slice() else {
+            panic!("DRV and the new area, got {:?}", agy.areas)
         };
+        assert_eq!(drv.id, ids::AREA_DRV, "the fixture's area stays first");
         assert_eq!(
             (area.code.as_str(), area.title.as_str()),
             ("API", "Interface")
         );
-        assert_eq!(area.position, 0, "the first area of a project");
+        assert_eq!(area.position, 1, "after agy's DRV (MOD-118 M1 D15)");
         assert_eq!(area.id, id, "the outcome names the area written");
 
         let second = serve(
@@ -1886,6 +2405,7 @@ mod tests {
             body: RequirementText::new("secret body"),
             rationale: RequirementText::new("private why"),
             priority: Priority::Later,
+            refines: None,
         };
 
         let shown = format!("{request:?}");
@@ -2067,7 +2587,7 @@ mod tests {
                 "agy"
             };
             assert!(
-                mint_refused(&message, slug, ids::AREA_ENT),
+                mint_refused(&message, slug, ids::AREA_ENT, None),
                 "{why}: {message}"
             );
         }
@@ -2075,13 +2595,72 @@ mod tests {
         assert!(!mint_refused(
             "store unreachable: connection reset",
             "htui",
-            ids::AREA_ENT
+            ids::AREA_ENT,
+            None
         ));
         let theirs = StoreError::Constraint(not_the_maintainer("agy")).to_string();
         assert!(
-            !mint_refused(&theirs, "htui", ids::AREA_ENT),
+            !mint_refused(&theirs, "htui", ids::AREA_ENT, None),
             "another project's gate"
         );
+    }
+
+    /// R1 F5 (MOD-149 D4): the three refusals a nested mint gets before its insert, a parent out
+    /// of reach, a child in another area than its parent's and a withdrawn parent, are refusals
+    /// too, named by the parent the form nests under; another parent's are not.
+    #[tokio::test]
+    async fn mint_refused_knows_a_nested_mint_s_refusals() {
+        let backend = demo();
+        let scope = platform_scope(&backend).await;
+        let mut data = fixtures::demo_data();
+        for row in &mut data.requirements {
+            if row.id == ids::REQ_ENT_2 {
+                row.state = RequirementState::Withdrawn;
+            }
+        }
+        let withdrawn = Backend::memory(MemStore::from_demo(data));
+        let cases = [
+            (
+                "a parent out of reach",
+                &backend,
+                ids::AREA_ENT,
+                ids::REQ_DRV_1,
+                ("R-DRV-1", "DRV"),
+            ),
+            (
+                "another area than the parent's",
+                &backend,
+                ids::AREA_STO,
+                ids::REQ_ENT_1,
+                ("R-ENT-1", "ENT"),
+            ),
+            (
+                "a withdrawn parent",
+                &withdrawn,
+                ids::AREA_ENT,
+                ids::REQ_ENT_2,
+                ("R-ENT-2", "ENT"),
+            ),
+        ];
+        for (why, backend, area, parent, named) in cases {
+            let request = mint_under(&scope, ids::PROJECT_HTUI, area, parent);
+            let StoreReply::Failed { message, .. } = store_worker::serve(backend, &request).await
+            else {
+                panic!("{why}: the mint is refused")
+            };
+            assert!(
+                mint_refused(&message, "htui", area, Some(named)),
+                "{why}: {message}"
+            );
+            assert!(
+                !mint_refused(&message, "htui", area, Some(("R-STO-1", "STO"))),
+                "{why}: another parent's"
+            );
+            assert!(
+                !mint_refused(&message, "htui", area, None),
+                "{why}: top-level"
+            );
+        }
     }
 
     #[tokio::test]

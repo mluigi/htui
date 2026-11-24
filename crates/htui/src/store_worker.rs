@@ -1473,6 +1473,9 @@ pub enum StoreRequest {
         rationale: RequirementText,
         /// The priority.
         priority: Priority,
+        /// MOD-118 M1 D12: the requirement it nests under (`NewRequirement::refines_id`); `None`
+        /// mints top-level in `area`.
+        refines: Option<RequirementId>,
     },
     /// `amend_requirement` at `expected_version`, gated; `deciding` is the typed item key (plan
     /// P6). Answered with [`StoreReply::RequirementWritten`] when it applied (MOD-59),
@@ -2618,8 +2621,8 @@ pub enum StoreReply {
     /// its text and retries only by hand.
     RequirementsStale(Box<RequirementsSnapshot>),
     /// The answer to every tab write that applied (MOD-59 D1): the scope re-read after it, and
-    /// what the write did. Self-naming: the Requirements tab lands a write on this variant alone,
-    /// and a plain [`StoreReply::Requirements`] never closes its form.
+    /// what the write did. Self-naming: the requirements sub-tab lands a write on this variant
+    /// alone, and a plain [`StoreReply::Requirements`] never closes its form.
     RequirementWritten {
         /// The requirements as they are now; or, when only the re-read failed, its `StoreError`
         /// rendered through `Display`. The write landed either way (D5).

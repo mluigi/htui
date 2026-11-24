@@ -753,6 +753,12 @@ impl<S: WriteStore> ReadStore for UsageSpy<'_, S> {
     ) -> StoreResult<Vec<CoverageRow>> {
         self.inner.requirement_coverage(requirement).await
     }
+    async fn project_requirement_coverage(
+        &self,
+        project: ProjectId,
+    ) -> StoreResult<Vec<(RequirementId, CoverageRow)>> {
+        self.inner.project_requirement_coverage(project).await
+    }
     async fn requirement_refinements(&self, id: RequirementId) -> StoreResult<Vec<Requirement>> {
         self.inner.requirement_refinements(id).await
     }

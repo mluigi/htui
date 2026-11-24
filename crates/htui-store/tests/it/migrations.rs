@@ -5903,6 +5903,7 @@ async fn load_demo_round_trips_a_count_per_table() {
         "requirement_area",
         "requirement_key_counter",
         "requirement",
+        "requirement_child_counter",
         "requirement_revision",
         "item_requirement",
     ];
@@ -5919,7 +5920,7 @@ async fn load_demo_round_trips_a_count_per_table() {
         46,
         "fourteen default edges per project (MOD-137 D9), two per scope row (MOD-147 D5)"
     );
-    let expected: [(&str, usize); 27] = [
+    let expected: [(&str, usize); 28] = [
         ("app_user", data.users.len()),
         ("box", data.boxes.len()),
         ("workspace", data.workspaces.len()),
@@ -5948,6 +5949,10 @@ async fn load_demo_round_trips_a_count_per_table() {
             data.requirement_key_counter.len(),
         ),
         ("requirement", data.requirements.len()),
+        (
+            "requirement_child_counter",
+            data.requirement_child_counter.len(),
+        ),
         ("requirement_revision", data.requirement_revisions.len()),
         ("item_requirement", data.item_requirements.len()),
     ];
@@ -5959,11 +5964,13 @@ async fn load_demo_round_trips_a_count_per_table() {
             data.requirement_areas.len(),
             data.requirement_key_counter.len(),
             data.requirements.len(),
+            data.requirement_child_counter.len(),
             data.requirement_revisions.len(),
             data.item_requirements.len(),
         ],
-        [1, 2, 2, 3, 4, 5],
-        "spec, areas, counters, requirements, revisions, citations"
+        [1, 4, 4, 8, 2, 9, 6],
+        "spec, areas, counters, requirements, child counters (MOD-118 M1 D15), revisions, \
+         citations"
     );
 
     for (i, (table, len)) in expected.iter().enumerate() {

@@ -1057,34 +1057,6 @@ pub const HELP_PROPOSAL: Stack<'static> = Stack::new(&[
     MODAL,
 ]);
 
-/// Requirements, browsing the tree.
-pub const REQUIREMENTS_BROWSE: Stack<'static> = Stack::new(&[
-    Layer::view(
-        Context::Requirements,
-        &[
-            Act::RequirementsNewArea,
-            Act::RequirementsAmend,
-            Act::RequirementsWithdraw,
-            Act::RequirementsFilter,
-        ],
-    ),
-    Layer::only(Context::Common, &[Act::New, Act::Reload, Act::Back]),
-    Layer::only(
-        Context::List,
-        &[
-            Act::ListDown,
-            Act::ListUp,
-            Act::ListTop,
-            Act::ListBottom,
-            Act::ListFold,
-        ],
-    ),
-    PANE_SCROLL,
-    LAYOUT,
-    HISTORY,
-    GLOBAL,
-]);
-
 /// Requirements, the requirement form (mint and amend).
 pub const REQUIREMENTS_FORM: Stack<'static> = Stack::new(&[
     Layer::view(
@@ -1414,8 +1386,8 @@ pub const LOGS_BROWSE: Stack<'static> = Stack::new(&[
 
 /// The Workspaces tab (MOD-116 M1 D10): its own verbs (open, MOD-116 M2 D6's stop and resume,
 /// M3 D1's new, D9's default target), M3 D14's common edit and delete, every list act (the moves
-/// and the fold), every pane act (the scroll and, MOD-117 M2 D13, the sub-tabs), then the layout
-/// and history layers of a list + detail tab.
+/// and the fold), every pane act (the scroll and MOD-117 M2 D13 / MOD-118 M1 D5's sub-tab cycle),
+/// then the layout and history layers of a list + detail tab.
 pub const WORKSPACES_BROWSE: Stack<'static> = Stack::new(&[
     Layer::view(
         Context::Workspaces,
@@ -1434,6 +1406,133 @@ pub const WORKSPACES_BROWSE: Stack<'static> = Stack::new(&[
     HISTORY,
     GLOBAL,
 ]);
+
+/// The Workspaces tab's requirements sub-tab (MOD-118 M1 D11): the tree's verbs first (`Enter`
+/// goes to what a link row names, then `a`, `e`, `W`, `/`), `n` and `Esc`, then the workspace
+/// verbs the overview sub-tab has but its edit and delete (`e` amends here, `d` is unbound), then
+/// the list, pane, layout, history and global layers of [`WORKSPACES_BROWSE`]. No `reload`: its
+/// `r` is `workspaces.resume`'s, and the sub-tab re-reads on activation and on an entry change.
+/// The sub-tab's own layers come before the workspace verbs (R1 F3): where a key file gives one
+/// of each the same chord, the sub-tab's act keeps it here ([`MERGED`]).
+pub const WORKSPACES_REQUIREMENTS: Stack<'static> = Stack::new(&[
+    Layer::view(
+        Context::Requirements,
+        &[
+            Act::RequirementsOpen,
+            Act::RequirementsNewArea,
+            Act::RequirementsAmend,
+            Act::RequirementsWithdraw,
+            Act::RequirementsFilter,
+        ],
+    ),
+    Layer::only(Context::Common, &[Act::New, Act::Back]),
+    Layer::only(
+        Context::Workspaces,
+        &[
+            Act::WorkspacesOpen,
+            Act::WorkspacesStop,
+            Act::WorkspacesResume,
+            Act::WorkspacesNew,
+            Act::WorkspacesTarget,
+        ],
+    ),
+    LIST_ALL,
+    PANE,
+    LAYOUT,
+    HISTORY,
+    GLOBAL,
+]);
+
+/// MOD-118 M1 R1 F3: [`WORKSPACES_BROWSE`] before MOD-118 M1 (`aa8396a1`): the pane scroll, no
+/// sub-tab cycle.
+const WORKSPACES_BROWSE_BEFORE_M1: Stack<'static> = Stack::new(&[
+    Layer::view(
+        Context::Workspaces,
+        &[
+            Act::WorkspacesOpen,
+            Act::WorkspacesStop,
+            Act::WorkspacesResume,
+            Act::WorkspacesNew,
+            Act::WorkspacesTarget,
+        ],
+    ),
+    Layer::only(Context::Common, &[Act::Edit, Act::Delete]),
+    LIST_ALL,
+    PANE_SCROLL,
+    LAYOUT,
+    HISTORY,
+    GLOBAL,
+]);
+
+/// MOD-118 M1 R1 F3: the Requirements tab's browse stack (`aa8396a1`), gone with the tab in T5.
+const REQUIREMENTS_BROWSE_BEFORE_M1: Stack<'static> = Stack::new(&[
+    Layer::view(
+        Context::Requirements,
+        &[
+            Act::RequirementsNewArea,
+            Act::RequirementsAmend,
+            Act::RequirementsWithdraw,
+            Act::RequirementsFilter,
+        ],
+    ),
+    Layer::only(Context::Common, &[Act::New, Act::Reload, Act::Back]),
+    Layer::only(
+        Context::List,
+        &[
+            Act::ListDown,
+            Act::ListUp,
+            Act::ListTop,
+            Act::ListBottom,
+            Act::ListFold,
+        ],
+    ),
+    PANE_SCROLL,
+    LAYOUT,
+    HISTORY,
+    GLOBAL,
+]);
+
+/// MOD-117 M2 D13 / MOD-118 M1 R1 F3: [`WORKSPACES_COMPONENTS`] without sub-tab cycling, so a key
+/// file from before Workspaces sub-tabs that binds `[workspaces]` acts to sub-tab keys still loads.
+const WORKSPACES_COMPONENTS_WITHOUT_SUBTABS: Stack<'static> = Stack::new(&[
+    Layer::view(
+        Context::Workspaces,
+        &[
+            Act::WorkspacesOpen,
+            Act::WorkspacesStop,
+            Act::WorkspacesResume,
+            Act::WorkspacesNew,
+            Act::WorkspacesTarget,
+            Act::WorkspacesUse,
+            Act::WorkspacesNextComponent,
+            Act::WorkspacesPrevComponent,
+        ],
+    ),
+    Layer::only(Context::Common, &[Act::Delete]),
+    PAGES,
+    LIST_ALL,
+    LAYOUT,
+    HISTORY,
+    GLOBAL,
+]);
+
+/// MOD-118 M1 R1 F3: the stacks MOD-118 M1 (and MOD-117 M2's Workspaces sub-tab strip) built out of
+/// older ones, each with the stacks it replaced. Two acts that none of those offered together
+/// never met in a key file that loaded before M1, so the validator lets them share a chord the
+/// file gave either when they sit in different layers: the narrower keeps it (the sub-tab's own
+/// verb over a workspace verb, a view verb over the pane's sub-tab cycle), and such a file still
+/// loads. Acts that met before, or share a layer, are checked as everywhere else.
+pub static MERGED: &[(Stack<'static>, &[Stack<'static>])] = &[
+    (WORKSPACES_BROWSE, &[WORKSPACES_BROWSE_BEFORE_M1]),
+    (
+        WORKSPACES_COMPONENTS,
+        &[WORKSPACES_COMPONENTS_WITHOUT_SUBTABS],
+    ),
+    (
+        WORKSPACES_REQUIREMENTS,
+        &[REQUIREMENTS_BROWSE_BEFORE_M1, WORKSPACES_BROWSE_BEFORE_M1],
+    ),
+];
 
 /// The Workspaces tab's chooser (MOD-116 M3 D1, D14): `j`/`k` move, `y` (or `Enter`, the
 /// `[workspaces]` view default) chooses, `n`/`Esc` closes.
@@ -1628,8 +1727,8 @@ mod tests {
         source!("ui/tabs/skills/templates.rs"),
         source!("ui/tabs/skills/attach.rs"),
         source!("ui/tabs/skills/agent_help.rs"),
-        source!("ui/tabs/requirements/mod.rs"),
-        source!("ui/tabs/requirements/forms.rs"),
+        source!("ui/tabs/workspaces/requirements/mod.rs"),
+        source!("ui/tabs/workspaces/requirements/forms.rs"),
         source!("ui/tabs/backlog/mod.rs"),
         source!("ui/tabs/backlog/filter.rs"),
         source!("ui/tabs/backlog/item_form.rs"),
@@ -1800,7 +1899,6 @@ mod tests {
         HELP_ASKING,
         HELP_WAITING,
         HELP_PROPOSAL,
-        REQUIREMENTS_BROWSE,
         REQUIREMENTS_FORM,
         AREA_FORM,
         REQUIREMENTS_WITHDRAW,
@@ -1828,6 +1926,7 @@ mod tests {
         CHAT_REPLAY,
         LOGS_BROWSE,
         WORKSPACES_BROWSE,
+        WORKSPACES_REQUIREMENTS,
         WORKSPACES_CONFIRM,
         WORKSPACES_PICK,
         WORKSPACES_FORM,
@@ -2241,9 +2340,7 @@ mod tests {
         assert_eq!(resolve(HELP_PROPOSAL, "y"), [Act::SkillsHelpAccept]);
         assert_eq!(resolve(HELP_PROPOSAL, "esc"), [Act::ConfirmNo]);
         assert_eq!(resolve(HELP_WAITING, "esc"), [Act::SkillsHelpCancel]);
-        assert_eq!(resolve(REQUIREMENTS_BROWSE, "/"), [Act::RequirementsFilter]);
-        assert_eq!(resolve(REQUIREMENTS_BROWSE, "enter"), [Act::ListFold]);
-        assert_eq!(resolve(REQUIREMENTS_BROWSE, "ctrl-j"), []);
+        assert_eq!(resolve(WORKSPACES_REQUIREMENTS, "ctrl-j"), []);
         assert_eq!(
             resolve(REQUIREMENTS_FORM, "down"),
             [Act::FormNextField, Act::FieldLineDown]
@@ -2262,7 +2359,10 @@ mod tests {
         );
         assert_eq!(resolve(LIBRARY_BROWSE, "z"), [Act::LayoutZoom]);
         assert_eq!(resolve(LIBRARY_BROWSE, "backspace"), [Act::HistoryBack]);
-        assert_eq!(resolve(REQUIREMENTS_BROWSE, "f2"), [Act::LayoutToggleList]);
+        assert_eq!(
+            resolve(WORKSPACES_REQUIREMENTS, "f2"),
+            [Act::LayoutToggleList]
+        );
         assert_eq!(resolve(REQUIREMENTS_FORM, "q"), []);
         assert_eq!(resolve(REQUIREMENTS_WITHDRAW, "tab"), []);
         assert_eq!(resolve(REQUIREMENTS_WITHDRAW, "ctrl-s"), [Act::FormSave]);
@@ -2411,10 +2511,59 @@ mod tests {
         assert_eq!(resolve(WORKSPACES_BROWSE, "enter"), [Act::ListFold]);
         assert_eq!(resolve(WORKSPACES_BROWSE, "G"), [Act::ListBottom]);
         assert_eq!(resolve(WORKSPACES_BROWSE, "J"), [Act::PaneScrollDown]);
+        // MOD-118 M1 D5: the detail's sub-tabs cycle on the Backlog's `[pane]` keys.
+        assert_eq!(resolve(WORKSPACES_BROWSE, "l"), [Act::PaneNextSubtab]);
+        assert_eq!(resolve(WORKSPACES_BROWSE, "]"), [Act::PaneNextSubtab]);
+        assert_eq!(resolve(WORKSPACES_BROWSE, "h"), [Act::PanePrevSubtab]);
+        assert_eq!(resolve(WORKSPACES_BROWSE, "["), [Act::PanePrevSubtab]);
         assert_eq!(resolve(WORKSPACES_BROWSE, "w"), [Act::Workspaces]);
         assert_eq!(resolve(WORKSPACES_BROWSE, "backspace"), [Act::HistoryBack]);
         // MOD-116 M2 D6: `s` stops, `r` resumes; the question answers `y`/`enter` and `n`/`esc`,
         // and swallows the list's keys.
+        // MOD-118 M1 D11: the requirements sub-tab's own stack: `Enter` opens a link row before
+        // the fold (state-guarded), `e` amends, `d` is unbound, `r` resumes (no reload).
+        assert_eq!(
+            resolve(WORKSPACES_REQUIREMENTS, "enter"),
+            [Act::RequirementsOpen, Act::ListFold]
+        );
+        assert_eq!(
+            resolve(WORKSPACES_REQUIREMENTS, "e"),
+            [Act::RequirementsAmend]
+        );
+        assert_eq!(
+            resolve(WORKSPACES_REQUIREMENTS, "W"),
+            [Act::RequirementsWithdraw]
+        );
+        assert_eq!(
+            resolve(WORKSPACES_REQUIREMENTS, "a"),
+            [Act::RequirementsNewArea]
+        );
+        assert_eq!(
+            resolve(WORKSPACES_REQUIREMENTS, "/"),
+            [Act::RequirementsFilter]
+        );
+        assert_eq!(resolve(WORKSPACES_REQUIREMENTS, "n"), [Act::New]);
+        assert_eq!(resolve(WORKSPACES_REQUIREMENTS, "l"), [Act::PaneNextSubtab]);
+        assert_eq!(resolve(WORKSPACES_REQUIREMENTS, "h"), [Act::PanePrevSubtab]);
+        assert_eq!(resolve(WORKSPACES_REQUIREMENTS, "o"), [Act::WorkspacesOpen]);
+        assert_eq!(
+            resolve(WORKSPACES_REQUIREMENTS, "r"),
+            [Act::WorkspacesResume]
+        );
+        assert_eq!(resolve(WORKSPACES_REQUIREMENTS, "s"), [Act::WorkspacesStop]);
+        assert_eq!(resolve(WORKSPACES_REQUIREMENTS, "N"), [Act::WorkspacesNew]);
+        assert_eq!(
+            resolve(WORKSPACES_REQUIREMENTS, "T"),
+            [Act::WorkspacesTarget]
+        );
+        assert_eq!(resolve(WORKSPACES_REQUIREMENTS, "j"), [Act::ListDown]);
+        assert_eq!(resolve(WORKSPACES_REQUIREMENTS, "esc"), [Act::Back]);
+        assert_eq!(resolve(WORKSPACES_REQUIREMENTS, "d"), []);
+        assert_eq!(resolve(WORKSPACES_REQUIREMENTS, "tab"), [Act::NextPane]);
+        assert_eq!(
+            resolve(WORKSPACES_REQUIREMENTS, "backspace"),
+            [Act::HistoryBack]
+        );
         assert_eq!(resolve(WORKSPACES_BROWSE, "s"), [Act::WorkspacesStop]);
         assert_eq!(resolve(WORKSPACES_BROWSE, "r"), [Act::WorkspacesResume]);
         assert_eq!(resolve(WORKSPACES_CONFIRM, "y"), [Act::ConfirmYes]);
@@ -2617,8 +2766,8 @@ mod tests {
                 "ui/tabs/settings/agents/mod.rs",
             ),
             (
-                "ui/tabs/requirements/forms.rs",
-                "ui/tabs/requirements/mod.rs",
+                "ui/tabs/workspaces/requirements/forms.rs",
+                "ui/tabs/workspaces/requirements/mod.rs",
             ),
             (PATH_PICKER_RS, "ui/tabs/settings/hierarchy.rs"),
         ];
@@ -2801,6 +2950,8 @@ mod tests {
         // MOD-117 M1 D14: Settings › Catalogue's browse, form and delete question, 115.
         // MOD-117 M2 D15: the Workspaces tab's components sub-tab, 116.
         // MOD-117 M2 D15 (T6): the add-component wizard's pick, toggle and preview stacks, 119.
+        // MOD-118 M1 D11: the Workspaces requirements sub-tab's, 120; T5: the Requirements
+        // tab's browse stack went with the tab, 119.
         assert_eq!(views.len(), 119);
         for &&(phrase, stack) in &views {
             let first = stack.layers()[0];

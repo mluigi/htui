@@ -62,7 +62,8 @@ pub const CLASH_QUESTION: &str = "An entry with this subject exists: edit it, or
 /// The question over an amend's clash (MOD-163 O-1): only "edit it" is offered.
 pub const CLASH_QUESTION_AMEND: &str = "An entry with this subject exists: edit it?";
 
-/// A `None` read, or a write key offline (`ui/tabs/requirements/detail.rs`'s shape).
+/// A `None` read, or a write key offline (`ui/tabs/workspaces/requirements/detail.rs`'s
+/// shape).
 pub const MEMORY_NEEDS_THE_DATABASE: &str =
     "memory needs the database \u{b7} Settings \u{203a} Connection";
 

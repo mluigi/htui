@@ -16,8 +16,9 @@ async fn on_catalogue() -> Harness {
     let mut harness = Harness::demo();
     htui::app::register_all(harness.app());
     harness.settle().await;
-    // Settings is the fifth tab (MOD-116 M1 D11 put Workspaces first).
-    harness.key("5");
+    // Settings is the fourth tab (MOD-116 M1 D11 put Workspaces first; MOD-118 M1 T5 removed
+    // Requirements).
+    harness.key("4");
     harness.settle().await;
     // Catalogue is the thirteenth section: twelve `l` reach it.
     for _ in 0..12 {

@@ -516,6 +516,9 @@ impl App {
     /// nothing is registered for is a no-op, logged. MOD-57 M2 E5: a reveal into the tab an
     /// in-pane editor is open for is refused on the status line; it would re-select what the
     /// edit waits on.
+    ///
+    /// MOD-118 M1 D9: a reveal is a jump, so the step that made it records any change of place,
+    /// the cursor's too ([`History::jump`](crate::ui::shell::history::History::jump)).
     fn reveal(&mut self, target: &RevealTarget) {
         let kind = target.kind();
         let Some(tab) = self
@@ -531,6 +534,7 @@ impl App {
             self.status = self.editor_steer_refusal();
             return;
         }
+        self.jumped = true;
         self.update_tab(TabAction::Focus(tab));
         if self.call_tab(tab, |view, ctx| view.reveal(target, ctx)) == Some(false) {
             tracing::debug!(%tab, "the tab does not reveal this target");
@@ -2521,6 +2525,103 @@ mod tests {
             .find(|envelope| matches!(envelope.request, StoreRequest::Items { .. }))
             .expect("what the tab emitted was drained");
         assert_eq!(asked.origin, Origin::Tab(Revealer::ID));
+    }
+
+    /// A tab whose `reveal` moves its cursor to the target's key, and whose location is that
+    /// cursor (MOD-118 M1 D9).
+    struct Jumper {
+        cursor: String,
+    }
+
+    impl Jumper {
+        const ID: TabId = TabId("jumper");
+    }
+
+    impl Tab for Jumper {
+        fn id(&self) -> TabId {
+            Self::ID
+        }
+        fn title(&self) -> &str {
+            "Jumper"
+        }
+        fn wants_requests(&self, _scope: &Scope) -> Vec<StoreRequest> {
+            Vec::new()
+        }
+        fn on_scope_change(&mut self, _scope: &Scope) {}
+        fn on_key(&mut self, _key: KeyEvent, _ctx: &mut Ctx<'_>) -> Handled {
+            Handled::Pass
+        }
+        fn on_reply(&mut self, _reply: &StoreReply, _ctx: &mut Ctx<'_>) {}
+        fn render(&self, _frame: &mut Frame<'_>, _area: Rect, _ctx: &Ctx<'_>) {}
+        fn location(&self) -> crate::ui::shell::TabLoc {
+            crate::ui::shell::TabLoc {
+                cursor: Some(self.cursor.clone()),
+                ..crate::ui::shell::TabLoc::default()
+            }
+        }
+        fn restore(&mut self, loc: &crate::ui::shell::TabLoc, _ctx: &mut Ctx<'_>) -> bool {
+            self.cursor = loc.cursor.clone().unwrap_or_default();
+            true
+        }
+        fn reveal(&mut self, target: &RevealTarget, _ctx: &mut Ctx<'_>) -> bool {
+            if let RevealTarget::Item { key, .. } = target {
+                self.cursor.clone_from(key);
+            }
+            true
+        }
+    }
+
+    /// A shell whose only tab is a [`Jumper`] on `FEAT-1`, revealing items.
+    fn jumping_shell() -> App {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut app = App::new(tx);
+        app.register_tab(Box::new(Jumper {
+            cursor: "FEAT-1".to_owned(),
+        }));
+        app.reveal_tabs = vec![(RevealKind::Item, Jumper::ID)];
+        app
+    }
+
+    fn reveal_item(key: &str) -> Action {
+        Action::Reveal(RevealTarget::Item {
+            id: ItemId::new(),
+            key: key.to_owned(),
+        })
+    }
+
+    /// MOD-118 M1 D9 (R-TUI-13: every jump): a reveal that only moves the tab's cursor is a
+    /// history place, and back returns to the cursor it left.
+    #[test]
+    fn a_reveal_that_moves_the_cursor_is_a_history_place() {
+        let mut app = jumping_shell();
+        let cursor = |app: &App| app.here().and_then(|loc| loc.at.cursor);
+
+        app.update(reveal_item("FEAT-2"));
+        assert_eq!(cursor(&app).as_deref(), Some("FEAT-2"));
+        assert_eq!(
+            app.history
+                .peek_back()
+                .and_then(|loc| loc.at.cursor.as_deref()),
+            Some("FEAT-1"),
+            "the place the jump left"
+        );
+
+        app.update(Action::History(HistoryAction::Back));
+        assert_eq!(cursor(&app).as_deref(), Some("FEAT-1"), "back restores it");
+        assert!(app.history.can_forward());
+    }
+
+    #[test]
+    fn a_reveal_that_lands_where_it_was_records_nothing() {
+        let mut app = jumping_shell();
+
+        app.update(reveal_item("FEAT-1"));
+
+        assert_eq!(
+            app.here().and_then(|loc| loc.at.cursor).as_deref(),
+            Some("FEAT-1")
+        );
+        assert!(app.history.peek_back().is_none(), "no place was recorded");
     }
 
     #[test]

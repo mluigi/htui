@@ -23,9 +23,7 @@ use crate::ui::tabs::settings::{
     KindsSection, LoggingSection, PersonasSection, ProjectTypesSection, PromptSection,
     QdrantSection, QueueSection, SecretsSection,
 };
-use crate::ui::tabs::{
-    BacklogTab, ChatTab, LogsTab, RequirementsTab, SettingsTab, SkillsTab, WorkspacesTab,
-};
+use crate::ui::tabs::{BacklogTab, ChatTab, LogsTab, SettingsTab, SkillsTab, WorkspacesTab};
 
 /// Registers every tab and every overlay factory, and names the Workspaces tab as the tab an
 /// empty store lands on.
@@ -35,10 +33,11 @@ use crate::ui::tabs::{
 ///
 /// In this order:
 ///
-/// 1. Workspaces, Backlog, Skills, Requirements and Settings are registered. Registration order
-///    is tab-strip order and `1`..`9` order, so Workspaces is tab `1` and Backlog `2` (MOD-116 M1
-///    D11). Requirements sits before Settings, `R-TUI-1`'s order (MOD-39 PRD D2). Chat follows
-///    them and, last, Logs (MOD-122 D4).
+/// 1. Workspaces, Backlog, Skills and Settings are registered. Registration order is tab-strip
+///    order and `1`..`9` order, so Workspaces is tab `1` and Backlog `2` (MOD-116 M1 D11). Chat
+///    follows them and, last, Logs (MOD-122 D4): Settings is `4`, Chat `5` and Logs `6`. The
+///    requirements tree is the Workspaces tab's requirements sub-tab, not a tab of its own
+///    (MOD-118 M1 D14).
 /// 2. Global `w` is **offered** ([`App::offer`] with [`Act::Workspaces`], MOD-67 D5) as the focus
 ///    of the Workspaces tab rather than mapped by the shell, because it names a view, and the
 ///    shell must not know which views exist (MOD-116 M1 D10; it replaced the workspace switcher).
@@ -51,8 +50,9 @@ use crate::ui::tabs::{
 ///    pending schema, never by the user (`R-STO-5`, plan D11).
 /// 5. The Chat tab is named as the replay tab (MOD-2 D39); the Backlog answers a missed `Enter`
 ///    itself (`backlog.replay`, MOD-67 M5 D6).
-/// 6. The Backlog and Requirements tabs are named as the tabs that reveal items and requirements
-///    (MOD-64 D235).
+/// 6. The Backlog and Workspaces tabs are named as the tabs that reveal items and requirements
+///    (MOD-64 D235; MOD-118 M1 D13: a requirement lands on the Workspaces tab's requirements
+///    sub-tab).
 /// 7. The concepts search's factory goes in and global `Ctrl+F` is offered as [`Act::Find`] to
 ///    open it (MOD-64 D236), a chord so no tab's letters and no text field's input can take it.
 /// 8. The waiting list's factory goes in and global `Ctrl+W` is offered as [`Act::Waiting`] to
@@ -74,7 +74,6 @@ pub fn register_all(app: &mut App) {
     app.register_tab(Box::new(WorkspacesTab::new()));
     app.register_tab(Box::new(BacklogTab::new()));
     app.register_tab(Box::new(SkillsTab::new()));
-    app.register_tab(Box::new(RequirementsTab::new()));
     app.register_tab(Box::new(SettingsTab::with_sections(vec![
         Box::new(AgentsSection::new()),
         Box::new(HierarchySection::new()),
@@ -100,7 +99,8 @@ pub fn register_all(app: &mut App) {
         Box::new(ComponentCatalogueSection::new()),
     ])));
     app.register_tab(Box::new(ChatTab::new()));
-    // Last (MOD-122 D4): `7` since MOD-116 M1 D11. The buffer is the one `run` installed.
+    // Last (MOD-122 D4): `6` since MOD-118 M1 D14 removed the Requirements tab. The buffer is
+    // the one `run` installed.
     app.register_tab(Box::new(LogsTab::new(app.logging.buffer().clone())));
 
     // MOD-116 M1 D10: `w` focuses the Workspaces tab (the switcher it opened is gone).
@@ -155,7 +155,7 @@ pub fn register_all(app: &mut App) {
     // `replay_tab` is one.
     app.reveal_tabs = vec![
         (RevealKind::Item, BacklogTab::ID),
-        (RevealKind::Requirement, RequirementsTab::ID),
+        (RevealKind::Requirement, WorkspacesTab::ID),
     ];
     // MOD-158 D10 (blueprint P-6): `App::start` asks whether this box's keyring holds the old
     // Qdrant URL, so the status line can say once that Settings > Qdrant offers it.

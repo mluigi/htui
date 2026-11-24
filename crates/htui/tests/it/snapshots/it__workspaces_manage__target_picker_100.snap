@@ -3,7 +3,7 @@ source: crates/htui/tests/it/workspaces_manage.rs
 expression: frame
 ---
 Graphics   ¹Workspaces         0 working · 0 waiting · memory · DESKTOP-HTUI ·  F9  about   F1  keys
-╭─ Workspaces ───────────────────────────────────╮╭─ Graphics ─────────────── overview  components ╮
+╭─ Workspaces ───────────────────────────────────╮╭─ Graphics ─ overview  components  requirements ╮
 │▌▾ Graphics  ● open                             ││● open                                          │
 │     overview                                   ││                                                │
 │     Vulkan Tutorials                           ││folder on this box  ~/graphics                  │

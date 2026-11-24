@@ -135,7 +135,8 @@ pub enum Context {
     SkillsAttach,
     /// `[skills.help]`: the editors' agent help (prompt, wait and proposal).
     SkillsHelp,
-    /// `[requirements]`: the Requirements tab.
+    /// `[requirements]`: the Workspaces tab's requirements sub-tab (the Requirements tab's table,
+    /// kept by name since MOD-118 M1 T5 removed the tab, so a `keys.toml` naming it still loads).
     Requirements,
     /// `[backlog]`: the Backlog tab's own verbs (MOD-67 M5 D1); a shared context, like `settings`
     /// and `skills`, so each sub-tab's table may override them.
@@ -381,8 +382,8 @@ impl Context {
     }
 
     /// A view's own context (a Settings section, an overlay, a Skills view or pane, the
-    /// Requirements tab, a Backlog sub-tab or form, the Chat and Logs tabs, the queue overlay, the
-    /// directory picker): hosts view verbs, D10
+    /// Workspaces requirements sub-tab, a Backlog sub-tab or form, the Chat and Logs tabs, the
+    /// queue overlay, the directory picker): hosts view verbs, D10
     /// overrides and [`VIEW_DEFAULTS`]; skipped by the validator's per-context pass (MOD-67 M3
     /// PA-4).
     #[must_use]
@@ -1019,6 +1020,9 @@ pub enum Act {
     /// `settings.catalogue.update`: update the component catalogue from its published file and
     /// the registries (MOD-117 M1 D14).
     CatalogueUpdate,
+    /// `requirements.open`: go to what the selected tree row names (MOD-118 M1 D9): a covering
+    /// item, the other side of a split, or the parent a requirement comes from.
+    RequirementsOpen,
 }
 
 impl Act {
@@ -1244,24 +1248,25 @@ pub static CATALOGUE: &[ActionSpec] = &[
     // field returns `Pass` on `Esc` and this layer closes it (`concepts_search.rs:334-335`).
     capture_row(Act::OverlayClose, Overlay, "close", &["esc"], "close"),
     // [list]
-    // backlog/mod.rs:789, requirements/mod.rs:443, connection.rs:811, kinds.rs:1492,
+    // backlog/mod.rs:789, workspaces/requirements/mod.rs, connection.rs:811, kinds.rs:1492,
     // qdrant.rs:404, waiting_list.rs:274, queue.rs:440,
     // path_picker.rs:142. agents.rs:2420 and hierarchy.rs:1212 take `j` only (ANA §6.6 adds
     // `down`, M3).
     row(Act::ListDown, List, "down", &["j", "down"], "down"),
-    // backlog/mod.rs:790, requirements/mod.rs:444, connection.rs:815, kinds.rs:1496,
+    // backlog/mod.rs:790, workspaces/requirements/mod.rs, connection.rs:815, kinds.rs:1496,
     // boxes.rs:699, library.rs:689, queue.rs:445, path_picker.rs:147.
     row(Act::ListUp, List, "up", &["k", "up"], "up"),
-    // backlog/mod.rs:791, requirements/mod.rs:445. kinds.rs:1476 binds `g` to open graph (M3).
+    // backlog/mod.rs:791, workspaces/requirements/mod.rs. kinds.rs:1476 binds `g` to open graph
+    // (M3).
     row(Act::ListTop, List, "top", &["g", "home"], "top"),
-    // backlog/mod.rs:792, requirements/mod.rs:446.
+    // backlog/mod.rs:792, workspaces/requirements/mod.rs.
     row(Act::ListBottom, List, "bottom", &["G", "end"], "bottom"),
     // backlog/mod.rs:779 (fold, else the detail pane at :784; the Backlog tries it before the
-    // pane, MOD-67 M5 PA-2), requirements/mod.rs:448. Elsewhere `Enter` is a view verb
+    // pane, MOD-67 M5 PA-2), workspaces/requirements/mod.rs. Elsewhere `Enter` is a view verb
     // (connection.rs:807).
     row(Act::ListFold, List, "fold", &["enter"], "fold"),
     // [pane]
-    // backlog/detail/mod.rs:466 (`Scroll::apply`), requirements/mod.rs:453, library.rs:812,
+    // backlog/detail/mod.rs:466 (`Scroll::apply`), workspaces/requirements/mod.rs, library.rs:812,
     // templates.rs:616. runs.rs:1701 `J` is next step (a view verb, ANA §6.2:
     // `backlog.runs.next_step`).
     row(
@@ -1307,7 +1312,7 @@ pub static CATALOGUE: &[ActionSpec] = &[
     // migration_prompt.rs:97 also takes `N`: a `VIEW_DEFAULTS` row.
     row(Act::ConfirmNo, Confirm, "no", &["n", "esc"], "no"),
     // [form]: all in capture; every chord is named or ctrl.
-    // item_form.rs:664, requirements/mod.rs:555, compose.rs:376. The Settings forms also
+    // item_form.rs:664, workspaces/requirements/mod.rs, compose.rs:376. The Settings forms also
     // take `Down` (agents.rs:2166): `VIEW_DEFAULTS` rows (M3); so do the Library rename form,
     // the attachment form and the Requirements forms (M4 `VIEW_DEFAULTS` rows), and the item
     // form, the Docs compose area and the filter form (M5 `VIEW_DEFAULTS` rows).
@@ -1318,7 +1323,7 @@ pub static CATALOGUE: &[ActionSpec] = &[
         &["tab"],
         "next field",
     ),
-    // item_form.rs:665, requirements/mod.rs:556, compose.rs:377. The Settings forms also
+    // item_form.rs:665, workspaces/requirements/mod.rs, compose.rs:377. The Settings forms also
     // take `Up`: `VIEW_DEFAULTS` rows (M3); so do the M4 and M5 forms above.
     capture_row(
         Act::FormPrevField,
@@ -1327,7 +1332,7 @@ pub static CATALOGUE: &[ActionSpec] = &[
         &["backtab"],
         "previous field",
     ),
-    // text_area.rs:194, item_form.rs:661, requirements/mod.rs:554, attach.rs:477,
+    // text_area.rs:194, item_form.rs:661, workspaces/requirements/mod.rs, attach.rs:477,
     // library.rs:990. Every site also accepts `ctrl-S` (blueprint F-7, M4). The Library and
     // Templates editors resolve it after their widget passes the chord; Requirements sends a
     // modified chord (`ctrl-s` by default) straight to the resolver and a plain one (a rebound
@@ -1355,7 +1360,8 @@ pub static CATALOGUE: &[ActionSpec] = &[
     // connection.rs:785, qdrant.rs:388. detail/requirements.rs:546 `c` is the cite picker.
     row(Act::Clear, Common, "clear", &["c"], "clear"),
     // connection.rs:822, qdrant.rs:414, kinds.rs:1505, hierarchy.rs:1289, prompt.rs:869,
-    // boxes.rs:733, requirements/mod.rs:471, library.rs:690, templates.rs:523, attach.rs:398.
+    // boxes.rs:733, library.rs:690, templates.rs:523, attach.rs:398. The Workspaces requirements
+    // sub-tab binds no reload: its `r` resumes (MOD-118 M1 D11).
     // agents.rs:2495 `r` probes (a view verb).
     row(Act::Reload, Common, "reload", &["r"], "reload"),
     // divergence.rs:248, library.rs:895, chat/mod.rs:280, path_picker.rs:182 (the directory
@@ -2114,7 +2120,7 @@ pub static CATALOGUE: &[ActionSpec] = &[
         "cancel the turn",
     ),
     // [requirements]
-    // requirements/mod.rs:467 (`'a'`).
+    // workspaces/requirements/mod.rs (`'a'`).
     row(
         Act::RequirementsNewArea,
         Requirements,
@@ -2122,7 +2128,7 @@ pub static CATALOGUE: &[ActionSpec] = &[
         &["a"],
         "new area",
     ),
-    // requirements/mod.rs:469 (`'e'`).
+    // workspaces/requirements/mod.rs (`'e'`).
     row(
         Act::RequirementsAmend,
         Requirements,
@@ -2130,7 +2136,7 @@ pub static CATALOGUE: &[ActionSpec] = &[
         &["e"],
         "amend",
     ),
-    // requirements/mod.rs:470 (`'W'`).
+    // workspaces/requirements/mod.rs (`'W'`).
     row(
         Act::RequirementsWithdraw,
         Requirements,
@@ -2138,13 +2144,22 @@ pub static CATALOGUE: &[ActionSpec] = &[
         &["W"],
         "withdraw",
     ),
-    // requirements/mod.rs:456.
+    // workspaces/requirements/mod.rs.
     row(
         Act::RequirementsFilter,
         Requirements,
         "filter",
         &["/"],
         "filter",
+    ),
+    // MOD-118 M1 D9: workspaces/requirements/mod.rs, `Enter` on a link row of the sub-tab's tree;
+    // shares `enter` with `list.fold` (`STATE_GUARDED`).
+    row(
+        Act::RequirementsOpen,
+        Requirements,
+        "open",
+        &["enter"],
+        "go to",
     ),
     // MOD-115 M2 D7: requirements/forms.rs:325-333, the priority's `m`/`l` (once `FIXED`).
     row(
@@ -2914,6 +2929,9 @@ pub static STATE_GUARDED: &[(Act, Act)] = &[
     // declines and the pane (Runs replays) or the miss answers. The tab tries the fold first
     // (MOD-67 M5 PA-2).
     (Act::ListFold, Act::BacklogReplay),
+    // MOD-118 M1 D11: workspaces/requirements/mod.rs: a link row opens; on any other row the
+    // view folds or declines, and the stack's fold answers.
+    (Act::RequirementsOpen, Act::ListFold),
     // On a header the Graph has no item; on an item row the fold declines.
     (Act::ListFold, Act::GraphReroot),
     // MOD-115 M2 §1.6: a form focuses a text field or a choice, never both (the filter form,
@@ -3326,6 +3344,7 @@ mod tests {
         Act::WorkspacesPrevComponent,
         Act::WorkspacesUse,
         Act::WorkspacesUpdateCatalogue,
+        Act::RequirementsOpen,
     ];
 
     /// `act`'s index in [`ALL`]. No wildcard arm: a new variant fails to compile here until it is
@@ -3604,6 +3623,7 @@ mod tests {
             Act::WorkspacesPrevComponent => 269,
             Act::WorkspacesUse => 270,
             Act::WorkspacesUpdateCatalogue => 271,
+            Act::RequirementsOpen => 272,
         }
     }
 
@@ -3701,7 +3721,8 @@ mod tests {
         // MOD-117 M1 D14: `settings.catalogue.update`, 268.
         // MOD-117 M2 D15: `workspaces.next_component`, `prev_component` and `use`, 271.
         // MOD-117 M2 D15 (T6): `workspaces.update_catalogue`, 272.
-        assert_eq!(CATALOGUE.len(), 272);
+        // MOD-118 M1 D9: `requirements.open`, 273.
+        assert_eq!(CATALOGUE.len(), 273);
         let acts: HashSet<Act> = CATALOGUE.iter().map(|row| row.act).collect();
         assert_eq!(acts.len(), CATALOGUE.len(), "an act has two rows");
         for row in CATALOGUE {

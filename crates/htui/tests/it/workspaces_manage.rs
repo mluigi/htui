@@ -533,6 +533,7 @@ fn only_workspace() -> MemStore {
     data.requirement_specs.clear();
     data.requirement_areas.clear();
     data.requirement_key_counter.clear();
+    data.requirement_child_counter.clear();
     data.requirements.clear();
     data.requirement_revisions.clear();
     data.item_requirements.clear();

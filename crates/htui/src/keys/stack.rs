@@ -295,7 +295,12 @@ pub static DECLARED: &[(&str, Stack<'static>)] = &[
     ("in the agent help prompt", views::HELP_ASKING),
     ("while the agent help waits", views::HELP_WAITING),
     ("in the agent help proposal", views::HELP_PROPOSAL),
-    ("in Requirements", views::REQUIREMENTS_BROWSE),
+    // MOD-118 M1 T5: the Workspaces requirements sub-tab, in the slot the Requirements tab's
+    // browse stack left, so no other first-reported phrase moved.
+    (
+        "in Workspaces \u{203a} requirements",
+        views::WORKSPACES_REQUIREMENTS,
+    ),
     ("in a Requirements form", views::REQUIREMENTS_FORM),
     ("in a Requirements area form", views::AREA_FORM),
     (
@@ -541,7 +546,31 @@ mod tests {
         // MOD-117 M1 D14: Settings › Catalogue's browse, form and delete question, 122.
         // MOD-117 M2 D15: the Workspaces tab's components sub-tab, 123.
         // MOD-117 M2 D15 (T6): the add-component wizard's lists, choices and preview, 126.
+        // MOD-118 M1 D11: the Workspaces requirements sub-tab, 127; T5 moved it into the slot
+        // the Requirements tab's browse stack left, 126.
         assert_eq!(DECLARED.len(), 126);
+        assert_eq!(
+            DECLARED[54],
+            (
+                "in Workspaces \u{203a} requirements",
+                views::WORKSPACES_REQUIREMENTS
+            )
+        );
+        assert_eq!(
+            DECLARED[55],
+            ("in a Requirements form", views::REQUIREMENTS_FORM)
+        );
+        assert_eq!(
+            DECLARED[119],
+            ("in Settings > Catalogue", views::COMPONENT_CATALOGUE_BROWSE)
+        );
+        assert_eq!(
+            DECLARED[121],
+            (
+                "in the Catalogue delete question",
+                views::COMPONENT_CATALOGUE_DELETE
+            )
+        );
         assert_eq!(
             DECLARED[123],
             (
@@ -554,17 +583,6 @@ mod tests {
             (
                 "in the component wizard's preview",
                 views::WORKSPACES_WIZARD_REVIEW
-            )
-        );
-        assert_eq!(
-            DECLARED[119],
-            ("in Settings > Catalogue", views::COMPONENT_CATALOGUE_BROWSE)
-        );
-        assert_eq!(
-            DECLARED[121],
-            (
-                "in the Catalogue delete question",
-                views::COMPONENT_CATALOGUE_DELETE
             )
         );
         assert_eq!(DECLARED[116], ("in the run-on picker", views::RUNS_PICK));
@@ -636,10 +654,11 @@ mod tests {
             messages,
             [
                 r#"[global] help = "h": "h" is already settings.prev_section (default) in Settings"#,
-                // MOD-117 M2 D13: the Workspaces tab's sub-tab switch, first declared of the
-                // Backlog's and its.
-                r#"[global] help = "h": "h" is already pane.prev_subtab (default) in Workspaces"#,
                 r#"[global] help = "h": "h" is already skills.prev_view (default) in Skills > Library"#,
+                // MOD-67 M5: and the Backlog's sub-tab cycling. Workspaces' sub-tab cycling
+                // (MOD-117 M2 D13, MOD-118 M1 D5) met `global.help` only after sub-tabs arrived, so
+                // it is not reported there (R1 F3, `MERGED`).
+                r#"[global] help = "h": "h" is already pane.prev_subtab (default) in Backlog > Body"#,
             ]
         );
     }
