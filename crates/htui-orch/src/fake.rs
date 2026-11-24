@@ -1703,6 +1703,8 @@ pub struct FakeVerifier {
     runs: Mutex<u32>,
     /// Every request's step and deadline remainder, in call order.
     remaining: Mutex<Vec<(StepId, Option<std::time::Duration>)>>,
+    /// MOD-117 M3 D8: every request's step env names, in call order (names only, never a value).
+    envs: Mutex<Vec<Vec<String>>>,
 }
 
 impl FakeVerifier {
@@ -1739,6 +1741,19 @@ impl FakeVerifier {
     #[must_use]
     pub fn remaining(&self) -> Vec<(StepId, Option<std::time::Duration>)> {
         self.remaining
+            .lock()
+            .expect("no panic holds the fake verifier's lock")
+            .clone()
+    }
+
+    /// MOD-117 M3 D8: the names of each request's step env, in call order (empty for a run
+    /// without components). Names only: the fake never keeps a value.
+    ///
+    /// # Panics
+    /// When a lock is poisoned, which no case does.
+    #[must_use]
+    pub fn env_names(&self) -> Vec<Vec<String>> {
+        self.envs
             .lock()
             .expect("no panic holds the fake verifier's lock")
             .clone()
@@ -1783,6 +1798,10 @@ impl Verifier for FakeVerifier {
                 .lock()
                 .expect("no panic holds the fake verifier's lock")
                 .push((request.step, request.remaining));
+            self.envs
+                .lock()
+                .expect("no panic holds the fake verifier's lock")
+                .push(request.env.as_map().keys().cloned().collect());
             *self
                 .runs
                 .lock()
@@ -2287,6 +2306,16 @@ pub struct FakeToolHost {
     relay: Mutex<Option<String>>,
     relayed: Mutex<Vec<RelayedCall>>,
     shells: Mutex<Vec<bool>>,
+    steps: Mutex<Vec<StepEnvSeen>>,
+}
+
+/// MOD-117 M3 D8: what one [`ToolHost::open_step`] call the [`FakeToolHost`] saw of its env.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StepEnvSeen {
+    /// The env's names, sorted; never a value.
+    pub names: Vec<String>,
+    /// Whether the env came with a mask over its passwords.
+    pub masked: bool,
 }
 
 /// MOD-44 M2 P24: one [`ToolHost::relayed`] call the [`FakeToolHost`] saw.
@@ -2335,6 +2364,19 @@ impl FakeToolHost {
     #[must_use]
     pub fn placed_shells(&self) -> Vec<bool> {
         self.shells
+            .lock()
+            .expect("no panic holds the fake tool host's lock")
+            .clone()
+    }
+
+    /// MOD-117 M3 D8: for every lease [`ToolHost::open_step`] lent, in order, its env's names and
+    /// whether a mask came with it.
+    ///
+    /// # Panics
+    /// When a lock is poisoned, which no case does.
+    #[must_use]
+    pub fn step_envs(&self) -> Vec<StepEnvSeen> {
+        self.steps
             .lock()
             .expect("no panic holds the fake tool host's lock")
             .clone()
@@ -2469,6 +2511,25 @@ impl ToolHost for FakeToolHost {
             .lock()
             .expect("no panic holds the fake tool host's lock")
             .push(shell.is_some());
+        Ok(lease)
+    }
+
+    /// MOD-117 M3 D8: [`open_placed`](ToolHost::open_placed), recording the env's names and
+    /// whether it came with a mask.
+    fn open_step(
+        &self,
+        scope: ToolScope,
+        shell: Option<Arc<dyn crate::verify::CommandShell>>,
+        env: crate::secrets::StepEnv,
+    ) -> std::result::Result<ToolLease, ToolHostError> {
+        let lease = self.open_placed(scope, shell)?;
+        self.steps
+            .lock()
+            .expect("no panic holds the fake tool host's lock")
+            .push(StepEnvSeen {
+                names: env.as_map().keys().cloned().collect(),
+                masked: env.mask().is_some(),
+            });
         Ok(lease)
     }
 

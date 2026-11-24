@@ -9,12 +9,18 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
+use htui_agent::driver::DriverCaps;
+use htui_agent::fake::FakeDriver;
 use htui_core::fixtures::ids;
 use htui_core::model::{
-    ComponentId, ComponentPort, NewComponent, ProjectId, ProjectPatch, ProjectUse, RunId, RunMode,
-    RunStatus, SnapshotCandidate, StepRole, StepStatus, TargetKind, WorkspaceBoxPath,
+    Activation, Attachment, BindingChange, BindingKey, ComponentId, ComponentPort, EnvValue,
+    GraphScope, ItemId, ItemPatch, McpServerId, McpTransport, NewComponent, NewMcpServer,
+    NewStepGraph, PhaseId, ProjectId, ProjectPatch, ProjectUse, RunId, RunMode, RunStatus,
+    SnapshotCandidate, Split, StepGraphId, StepGraphPhase, StepRole, StepStatus, TargetKind,
+    WorkspaceBoxPath,
 };
-use htui_core::secret::SecretScope;
+use htui_core::secret::fake::{FakeSecretProvider, FakeSecretSource};
+use htui_core::secret::{INFISICAL, SecretScope};
 use htui_core::store::{
     ComponentKindStore as _, ComponentStore as _, ReadStore as _, WriteStore as _,
 };
@@ -24,7 +30,7 @@ use htui_orch::components::{
     no_component_ops,
 };
 use htui_orch::engine::{DeadWalks, Engine, EngineParts, FirstCandidate, Resume, SessionKey};
-use htui_orch::fake::{FakeComponentOps, FakeOrchestrator, HostCall};
+use htui_orch::fake::{FakeComponentOps, FakeOrchestrator, FakeToolHost, HostCall, StepEnvSeen};
 use htui_orch::isolate::Clock as _;
 use htui_orch::secrets::RunSecrets;
 use htui_orch::target::ops::OpsFuture;
@@ -157,7 +163,7 @@ async fn add_db(orch: &FakeOrchestrator) -> ComponentId {
 /// `StartRun` on `item` in workspace `platform` (`None`: no workspace).
 async fn start_in(
     orch: &FakeOrchestrator,
-    item: htui_core::model::ItemId,
+    item: ItemId,
     workspace: Option<htui_core::model::WorkspaceId>,
 ) -> Result<CommandOutcome, EngineError> {
     orch.dispatch(Command::StartRun {
@@ -714,5 +720,318 @@ async fn a_refused_accept_writes_nothing() {
         restarted.run(run).await.status,
         RunStatus::AwaitingApproval,
         "the run stays parked at the promoted step"
+    );
+}
+
+// -- T4b: the step env reaches sessions, verify and shells (plan D8) ---------------------------
+
+/// The password the fake's layer answers as `PGPASSWORD`.
+const PASSWORD: &str = "0123456789abcdef0123456789abcdef";
+
+/// The first agent session of `phase`, attempt 1.
+fn key(phase: &str) -> SessionKey<'_> {
+    SessionKey {
+        phase,
+        attempt: 1,
+        fanout_index: 0,
+        call: 0,
+    }
+}
+
+/// The env `prd`'s session was started with.
+fn prd_env(orch: &FakeOrchestrator) -> BTreeMap<String, String> {
+    orch.spec_for(&key("prd")).expect("prd started").env
+}
+
+/// The layer's two names, sorted.
+fn layer_names() -> Vec<String> {
+    vec!["DATABASE_URL".to_owned(), "PGPASSWORD".to_owned()]
+}
+
+/// Repoints `item` at a clone of its graph whose phases `mutate` has edited (`docker_live`'s
+/// helper, copied: that module's is private to it).
+async fn repoint(orch: &FakeOrchestrator, item: ItemId, mutate: impl Fn(&mut StepGraphPhase)) {
+    let store = &orch.store;
+    let row = store
+        .item(item)
+        .await
+        .expect("MemStore never fails a read")
+        .expect("the fixture holds the item");
+    let graph = store
+        .resolve_graph(item)
+        .await
+        .expect("MemStore never fails a read")
+        .expect("the item resolves to a graph");
+    let id = StepGraphId::new();
+    let clone = store
+        .create_step_graph(NewStepGraph {
+            id,
+            scope: GraphScope::Project(row.project_id),
+            name: format!("{}-components-run-{id}", row.key),
+            description: "a components_run case's edit of the live graph".to_owned(),
+            is_override: false,
+        })
+        .await
+        .expect("the name is fresh");
+    for phase in &graph.phases {
+        let mut edited = StepGraphPhase {
+            id: PhaseId::new(),
+            graph_id: clone.id,
+            ..phase.phase.clone()
+        };
+        mutate(&mut edited);
+        if edited.split != Split::Divide {
+            edited.split = Split::for_fan_out(edited.fan_out);
+        }
+        store
+            .create_phase(&edited)
+            .await
+            .expect("the clone accepts its phases");
+    }
+    store
+        .update_item(
+            item,
+            row.version,
+            ItemPatch {
+                step_graph_id: Some(Some(clone.id)),
+                author_id: row.created_by,
+                reason: "a components_run case's edit of the live graph".to_owned(),
+                ..ItemPatch::default()
+            },
+        )
+        .await
+        .expect("the item's version is current");
+}
+
+/// `FEAT-3`'s `prd` runs `cargo test` as its verify.
+async fn prd_verifies(orch: &FakeOrchestrator) {
+    repoint(orch, ids::HTUI_FEAT_3, |phase| {
+        if phase.name == "prd" {
+            phase.verify_command = Some("cargo test".to_owned());
+        }
+    })
+    .await;
+}
+
+/// D8: a session's env holds the component layer: the var and the password.
+#[tokio::test]
+async fn a_session_gets_the_layer_beneath_resolved_secrets() {
+    let orch = harness(answering()).await;
+    add_db(&orch).await;
+
+    started(&orch).await;
+    let env = prd_env(&orch);
+    assert_eq!(
+        env.get("DATABASE_URL").map(String::as_str),
+        Some(DATABASE_URL)
+    );
+    assert_eq!(env.get("PGPASSWORD").map(String::as_str), Some(PASSWORD));
+}
+
+/// D8 precedence: a name the project's secrets resolve wins over the layer's; the layer's other
+/// names still reach the session.
+#[tokio::test]
+async fn resolved_secrets_win_over_the_component_layer() {
+    const RESOLVED: &str = "postgres://resolved@db.example:5432/htui";
+    let orch = harness(answering()).await;
+    add_db(&orch).await;
+    orch.store.set_project_secret_columns(
+        ids::PROJECT_HTUI,
+        Some(INFISICAL),
+        Some(r#"{"project_id":"p1","environment":"dev","path":"/"}"#),
+    );
+    orch.set_secret_source(Arc::new(FakeSecretSource::new(Arc::new(
+        FakeSecretProvider::resolving(&[("DATABASE_URL", RESOLVED)]),
+    ))));
+
+    started(&orch).await;
+    let env = prd_env(&orch);
+    assert_eq!(env.get("DATABASE_URL").map(String::as_str), Some(RESOLVED));
+    assert_eq!(env.get("PGPASSWORD").map(String::as_str), Some(PASSWORD));
+}
+
+/// D8: `plan_mcp` reads the unmerged map, so a server whose env names a `Secret` the layer
+/// happens to carry is still skipped as missing; the session still gets the layer.
+#[tokio::test]
+async fn a_component_var_never_satisfies_an_mcp_secret() {
+    let orch = harness(answering()).await.with_caps(DriverCaps {
+        mcp_stdio: true,
+        mcp_http: true,
+        ..FakeDriver::full_caps()
+    });
+    add_db(&orch).await;
+    let server = orch
+        .store
+        .create_mcp_server(NewMcpServer {
+            id: McpServerId::new(),
+            name: "docs".to_owned(),
+            description: String::new(),
+            transport: McpTransport::Stdio,
+            command: "mcp-docs".to_owned(),
+            args: Vec::new(),
+            url: None,
+            headers: Vec::new(),
+            env: vec![(
+                "API_TOKEN".to_owned(),
+                EnvValue::Secret("DATABASE_URL".to_owned()),
+            )],
+            allow: Vec::new(),
+            deny: Vec::new(),
+            created_by: ids::USER,
+        })
+        .await
+        .expect("the server is legal");
+    orch.store
+        .set_skill_binding(
+            BindingKey::project(server.id, ids::PROJECT_HTUI),
+            None,
+            BindingChange::Attach(Attachment {
+                pinned_version: None,
+                position: 0,
+                activation: Activation::Always,
+                globs: Vec::new(),
+                languages: Vec::new(),
+            }),
+        )
+        .await
+        .expect("the attach is legal");
+
+    let (run, _) = started(&orch).await;
+    let spec = orch.spec_for(&key("prd")).expect("prd started");
+    assert!(
+        spec.mcp.iter().all(|server| server.name != "docs"),
+        "{:?}",
+        spec.mcp
+            .iter()
+            .map(|server| &server.name)
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        spec.env.get("DATABASE_URL").map(String::as_str),
+        Some(DATABASE_URL),
+        "the session itself still gets the layer"
+    );
+    let prd = orch
+        .steps(run)
+        .await
+        .into_iter()
+        .find(|step| step.role != StepRole::Stage)
+        .expect("prd's row");
+    let record = prd.trim_record.expect("the prompt record");
+    let choice = record["mcp_choices"]
+        .as_array()
+        .expect("the choices")
+        .iter()
+        .find(|choice| choice["name"] == serde_json::json!("docs"))
+        .cloned()
+        .expect("docs is a choice");
+    assert_eq!(
+        choice["outcome"],
+        serde_json::json!({"skipped": {"secret_missing": "DATABASE_URL"}})
+    );
+}
+
+/// D8: a node's verify gets the layer's names.
+#[tokio::test]
+async fn a_verify_command_gets_the_layer() {
+    let orch = harness(answering()).await;
+    add_db(&orch).await;
+    prd_verifies(&orch).await;
+
+    started(&orch).await;
+    assert_eq!(orch.verifier.env_names(), [layer_names()]);
+}
+
+/// D8: an accept's verify gets the component env its own bring-up bound.
+#[tokio::test]
+async fn accept_verify_gets_the_component_env() {
+    let orch = harness(answering()).await;
+    add_db(&orch).await;
+    prd_verifies(&orch).await;
+    orch.store
+        .create_repo(htui_core::model::NewRepo {
+            id: htui_core::model::RepoId::new(),
+            project_id: ids::PROJECT_HTUI,
+            name: "htui".to_owned(),
+            remote_url: None,
+            default_branch: "main".to_owned(),
+            is_primary: true,
+        })
+        .await
+        .expect("the demo project has no repo yet");
+    let (run, _) = started(&orch).await;
+    let prd = orch
+        .steps(run)
+        .await
+        .into_iter()
+        .find(|step| step.role != StepRole::Stage)
+        .expect("the parked step")
+        .id;
+    orch.dispatch(Command::PromoteStep {
+        run,
+        step: prd,
+        chat_open: false,
+    })
+    .await
+    .expect("a parked step is promotable");
+
+    let restarted = orch.restarted();
+    restarted
+        .dispatch(Command::AcceptArtifact {
+            run,
+            step: prd,
+            chat_live: false,
+        })
+        .await
+        .expect("the accept walks");
+    let asked = restarted.verifier.remaining();
+    assert_eq!(
+        asked.first().map(|(step, _)| *step),
+        Some(prd),
+        "the accept's verify comes first: {asked:?}"
+    );
+    let names = restarted.verifier.env_names();
+    assert!(
+        !names.is_empty() && names.iter().all(|names| names == &layer_names()),
+        "every verify after the accept gets the layer: {names:?}"
+    );
+}
+
+/// D8: a run's session opens its tools with the step env and its mask; the placed-shell pin is
+/// the local one (no shell).
+#[tokio::test]
+async fn a_run_opens_its_tools_with_the_step_env() {
+    let tools = Arc::new(FakeToolHost::default());
+    let orch = harness(answering())
+        .await
+        .with_tool_host(Arc::clone(&tools));
+    add_db(&orch).await;
+
+    started(&orch).await;
+    assert_eq!(
+        tools.step_envs(),
+        [StepEnvSeen {
+            names: layer_names(),
+            masked: true,
+        }]
+    );
+    assert_eq!(tools.placed_shells(), [false]);
+}
+
+/// D8: a project that uses no component opens its tools with an empty env and no mask.
+#[tokio::test]
+async fn a_project_without_components_opens_tools_with_an_empty_env() {
+    let tools = Arc::new(FakeToolHost::default());
+    let orch = harness(answering())
+        .await
+        .with_tool_host(Arc::clone(&tools));
+
+    started(&orch).await;
+    assert_eq!(
+        tools.step_envs(),
+        [StepEnvSeen {
+            names: Vec::new(),
+            masked: false,
+        }]
     );
 }

@@ -7557,7 +7557,8 @@ where
                     Self::remaining(phase, started_at, self.now())
                 },
                 step: step.id,
-                env: crate::secrets::StepEnv::default(),
+                // MOD-117 D8: the walk's component layer; empty for a run without components.
+                env: self.parts.secrets.component_env(),
             })
             .await;
         let Some(report) = report else {
@@ -11721,6 +11722,26 @@ where
         // MOD-127 M3 D7: the presets over the project's secrets, after every plan that reads the
         // unmerged map; the agent row's launch env sits beneath both, and the drivers' billing
         // strip and session mark still run after.
+        //
+        // MOD-117 D8: the run's component layer goes beneath, after `plan_mcp`/`plan_env` read the
+        // unmerged map (a component var never satisfies a server's `Secret`): component vars <
+        // passwords < the resolved map < presets. A clash is warned by name, never by value.
+        let mut layered = self.parts.secrets.component_env().as_map().clone();
+        let clashes: Vec<&str> = env
+            .keys()
+            .filter(|name| layered.contains_key(*name))
+            .map(String::as_str)
+            .collect();
+        if !clashes.is_empty() {
+            tracing::warn!(
+                run = %run.id,
+                step = %step.id,
+                names = ?clashes,
+                "the project's secrets override these component variables"
+            );
+        }
+        layered.extend(env);
+        env = layered;
         env_plan.apply(&mut env);
         // MOD-44 P24: htui's own server as an agent on the target reaches it, through the relay
         // the run's place mounts; a place without one cannot serve htui's tools there.
@@ -12007,7 +12028,7 @@ where
             ))) as Arc<dyn crate::verify::CommandShell>
         });
         let lease = host
-            .open_placed(scope, shell)
+            .open_step(scope, shell, self.parts.secrets.component_env())
             .map_err(|err| EngineError::Driver(DriverError::Spawn(err.to_string())))?;
         // MOD-11 D18, the start-time guard: `walk` admitted a CLI agent to a gated phase because
         // this engine hosts the prompt tool; a lease without a port would run it unanswerable.

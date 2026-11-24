@@ -17,6 +17,7 @@ use htui_agent::prompt_bridge::PromptAsk;
 use htui_core::clock::{Clock, SystemClock};
 use htui_core::model::Transport;
 use htui_core::scrub::{MinimalScrubber, Scrubber};
+use htui_orch::secrets::StepEnv;
 use htui_orch::tools::{ToolHost, ToolHostError, ToolLease, ToolScope};
 use htui_orch::verify::CommandShell;
 use serde_json::{Value, json};
@@ -100,7 +101,8 @@ pub(crate) struct Session<S> {
     pub(crate) cancel: CancellationToken,
     /// D12: the concept index, when the host has one and offered it at `open` (MOD-160 D5).
     pub(crate) search: Option<Arc<dyn ConceptSearch>>,
-    /// I-5: the host's scrubber.
+    /// I-5: the host's scrubber, with the step env's mask over it (MOD-117 D8: the host-wide
+    /// scrubber knows no run secret).
     pub(crate) scrubber: Arc<dyn Scrubber>,
     /// The host's clock.
     pub(crate) clock: Arc<dyn Clock>,
@@ -117,6 +119,9 @@ pub(crate) struct Session<S> {
     /// MOD-44 P29a: where the session's commands run when not here (a run's container); `None`
     /// runs them through this box's shell.
     pub(crate) shell: Option<Arc<dyn CommandShell>>,
+    /// MOD-117 D8: the run step's env (its components' vars and passwords), set on a shell-less
+    /// command's child; empty for chats.
+    pub(crate) env: StepEnv,
 }
 
 impl<S> Session<S> {
@@ -324,6 +329,81 @@ impl<H: htui_core::store::WorkerHost> McpHost<H> {
         })
     }
 
+    /// The session [`open_placed`](ToolHost::open_placed) and
+    /// [`open_step`](ToolHost::open_step) open: `env` empty for the former (MOD-117 D8).
+    fn open_session(
+        &self,
+        scope: ToolScope,
+        shell: Option<Arc<dyn CommandShell>>,
+        env: StepEnv,
+    ) -> Result<ToolLease, ToolHostError> {
+        let host = lock(&self.inner.host).clone();
+        let store = htui_core::store::WorkerHost::writer(&host).ok_or(ToolHostError::Offline)?;
+        let address = self.listener_address()?;
+        let token = Token::mint();
+        let (port, ask) = match scope.transport {
+            Transport::Cli => {
+                let (port, ask) = htui_agent::prompt_bridge::bridge();
+                (Some(port), Some(ask))
+            }
+            Transport::Acp => (None, None),
+        };
+        let (binary, session) = {
+            let config = lock(&self.inner.config);
+            // MOD-160 D5: the offer is read once, now; `offered()` takes only its own lock and
+            // awaits nothing (`R-NF-3`). A session not offered the tool holds no index at all.
+            let search = config.search.clone().filter(|search| search.offered());
+            let session = Session {
+                scope,
+                store,
+                ask,
+                cancel: CancellationToken::new(),
+                caps: HostCaps {
+                    search: search.is_some(),
+                },
+                search,
+                scrubber: env.layered(Arc::clone(&config.scrubber)),
+                clock: Arc::clone(&config.clock),
+                command_slot: Arc::new(tokio::sync::Semaphore::new(1)),
+                commands: LiveCommands::default(),
+                shell,
+                env,
+            };
+            (config.binary.clone(), Arc::new(session))
+        };
+        lock(&self.inner.sessions).insert(
+            token.clone(),
+            Arc::new(Served {
+                session: Arc::clone(&session),
+                host,
+            }),
+        );
+        let spec = McpServerSpec {
+            name: SERVER_NAME.to_owned(),
+            command: binary.to_string_lossy().into_owned(),
+            args: vec!["mcp".to_owned()],
+            env: BTreeMap::from([
+                (ENV_ADDR.to_owned(), address.as_str().to_owned()),
+                (ENV_TOKEN.to_owned(), token.as_str().to_owned()),
+            ]),
+            ..McpServerSpec::default()
+        };
+        // MOD-11 R1 M2: the advertised names, which the engine and the chat pre-approve.
+        let advertised = session
+            .advertised()
+            .map(|def| def.name.to_owned())
+            .collect();
+        let weak: Weak<Inner<H>> = Arc::downgrade(&self.inner);
+        let cancel = session.cancel.clone();
+        Ok(ToolLease::new(spec, port, move || {
+            cancel.cancel();
+            if let Some(inner) = weak.upgrade() {
+                lock(&inner.sessions).remove(&token);
+            }
+        })
+        .with_tools(advertised))
+    }
+
     /// The listener's address, binding it on first use (D3).
     fn listener_address(&self) -> Result<Address, ToolHostError> {
         let mut listener = lock(&self.inner.listener);
@@ -417,70 +497,19 @@ impl<H: htui_core::store::WorkerHost> ToolHost for McpHost<H> {
         scope: ToolScope,
         shell: Option<Arc<dyn CommandShell>>,
     ) -> Result<ToolLease, ToolHostError> {
-        let host = lock(&self.inner.host).clone();
-        let store = htui_core::store::WorkerHost::writer(&host).ok_or(ToolHostError::Offline)?;
-        let address = self.listener_address()?;
-        let token = Token::mint();
-        let (port, ask) = match scope.transport {
-            Transport::Cli => {
-                let (port, ask) = htui_agent::prompt_bridge::bridge();
-                (Some(port), Some(ask))
-            }
-            Transport::Acp => (None, None),
-        };
-        let (binary, session) = {
-            let config = lock(&self.inner.config);
-            // MOD-160 D5: the offer is read once, now; `offered()` takes only its own lock and
-            // awaits nothing (`R-NF-3`). A session not offered the tool holds no index at all.
-            let search = config.search.clone().filter(|search| search.offered());
-            let session = Session {
-                scope,
-                store,
-                ask,
-                cancel: CancellationToken::new(),
-                caps: HostCaps {
-                    search: search.is_some(),
-                },
-                search,
-                scrubber: Arc::clone(&config.scrubber),
-                clock: Arc::clone(&config.clock),
-                command_slot: Arc::new(tokio::sync::Semaphore::new(1)),
-                commands: LiveCommands::default(),
-                shell,
-            };
-            (config.binary.clone(), Arc::new(session))
-        };
-        lock(&self.inner.sessions).insert(
-            token.clone(),
-            Arc::new(Served {
-                session: Arc::clone(&session),
-                host,
-            }),
-        );
-        let spec = McpServerSpec {
-            name: SERVER_NAME.to_owned(),
-            command: binary.to_string_lossy().into_owned(),
-            args: vec!["mcp".to_owned()],
-            env: BTreeMap::from([
-                (ENV_ADDR.to_owned(), address.as_str().to_owned()),
-                (ENV_TOKEN.to_owned(), token.as_str().to_owned()),
-            ]),
-            ..McpServerSpec::default()
-        };
-        // MOD-11 R1 M2: the advertised names, which the engine and the chat pre-approve.
-        let advertised = session
-            .advertised()
-            .map(|def| def.name.to_owned())
-            .collect();
-        let weak: Weak<Inner<H>> = Arc::downgrade(&self.inner);
-        let cancel = session.cancel.clone();
-        Ok(ToolLease::new(spec, port, move || {
-            cancel.cancel();
-            if let Some(inner) = weak.upgrade() {
-                lock(&inner.sessions).remove(&token);
-            }
-        })
-        .with_tools(advertised))
+        self.open_session(scope, shell, StepEnv::default())
+    }
+
+    /// MOD-117 D8: [`open_placed`](ToolHost::open_placed) for a run step: the session keeps
+    /// `env` for its shell-less commands and scrubs with `env`'s mask over the host's scrubber.
+    /// A placed shell ignores `env`.
+    fn open_step(
+        &self,
+        scope: ToolScope,
+        shell: Option<Arc<dyn CommandShell>>,
+        env: StepEnv,
+    ) -> Result<ToolLease, ToolHostError> {
+        self.open_session(scope, shell, env)
     }
 
     fn close(&self) {
