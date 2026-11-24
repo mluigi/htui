@@ -11,8 +11,9 @@
 //! A `local` target and a docker target another machine runs are read only (P37): `p` and `d`
 //! refuse on them with the worker's own sentences, so the refusal reads the same from either side.
 //! Offline (no writer) the list is the mirror's and `n`, `p` and `d` refuse with the house
-//! offline sentence. The login commands are derived on every read (P40) and wrap in the detail
-//! column, never cut, so they stay copyable.
+//! offline sentence. The login commands are derived on every read (P40) and drawn on lines of
+//! their own below their `run:` label, across the whole detail pane and broken only at spaces,
+//! so a word of one is never split and the lines copy back as the command (MOD-44 R1 S-M1).
 
 use core::cell::Cell;
 
@@ -25,7 +26,7 @@ use htui_core::store::StoreError;
 use htui_store::DATABASE_UNREACHABLE;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
-use ratatui::text::Line;
+use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
 use crate::agent_worker::{PROBE_TARGET, TARGET_PROBE_RUNNING, probe_kind_refused};
@@ -92,6 +93,12 @@ pub const NO_TARGETS: &str = "no target is listed";
 /// A `local` target's detail (P37): it is this machine, probed with its box.
 pub const LOCAL_NOTE: &str = "this machine's own target; probe it in Settings \u{203a} Boxes";
 
+/// The detail of another box's `local` target (MOD-44 R1 S-L2): `host` is that box.
+#[must_use]
+pub fn local_elsewhere(host: &str) -> String {
+    format!("{host}'s own target; probe it on that machine")
+}
+
 /// The detail's `collect asks` line (Q-1): where the paths a collect asks about are set.
 pub const COLLECT_POINTER: &str = "per project: collect_confirm_paths in Settings \u{203a} Prompt";
 
@@ -130,6 +137,12 @@ const DIGEST_SHOWN: usize = 12;
 #[must_use]
 pub fn local_not_retired(name: &str) -> String {
     format!("target {name} is this machine's own target; it is not retired")
+}
+
+/// `d` on another box's `local` target (MOD-44 R1 S-L2): `host` is that box.
+#[must_use]
+pub fn local_elsewhere_not_retired(name: &str, host: &str) -> String {
+    format!("target {name} is {host}'s own target; it is not retired")
 }
 
 /// The retire question (P41), before its answers.
@@ -359,6 +372,19 @@ impl TargetsSection {
         self.snapshot = Some(snapshot.clone());
     }
 
+    /// A write's answer: [`replace`](Self::replace) by it, or, when the read after the write
+    /// failed (MOD-44 R1 S-L1), keep the list, select the row added, and read again.
+    fn take(&mut self, snapshot: &TargetsSnapshot, ctx: &Ctx<'_>) {
+        if snapshot.read_failed.is_none() {
+            self.replace(snapshot);
+            return;
+        }
+        if let Some(id) = snapshot.added {
+            self.selected = Some(id);
+        }
+        ctx.request(StoreRequest::Targets);
+    }
+
     /// The refusal every write key gives before it acts, if any: no list, offline, or another
     /// write still out.
     fn write_refusal(&self) -> Option<Option<String>> {
@@ -431,7 +457,10 @@ impl TargetsSection {
             return;
         };
         let refusal = if row.target.kind == TargetKind::Local {
-            Some(local_not_retired(&row.target.name))
+            Some(local_box_elsewhere(row, here).map_or_else(
+                || local_not_retired(&row.target.name),
+                |host| local_elsewhere_not_retired(&row.target.name, &host),
+            ))
         } else {
             row.elsewhere(here)
                 .map(|host| target_elsewhere(&row.target.name, host))
@@ -569,9 +598,11 @@ impl TargetsSection {
 
     /// `Targets`: the list is replaced. Only the add's own answer (it names the row it added)
     /// closes the form, and only a list without the question's row answers the retire; a plain
-    /// read in between leaves both alone.
-    fn on_targets(&mut self, snapshot: &TargetsSnapshot, keys: &Keys) {
-        self.replace(snapshot);
+    /// read in between leaves both alone. A write whose read after it failed (`read_failed`,
+    /// MOD-44 R1 S-L1) applied all the same: the list is kept and read again.
+    fn on_targets(&mut self, snapshot: &TargetsSnapshot, ctx: &Ctx<'_>) {
+        let keys = ctx.keys();
+        self.take(snapshot, ctx);
         match (self.busy, &self.mode) {
             (Some(ADD_NAME), Mode::Add(form)) if snapshot.added.is_some() => {
                 let name = form.text(0).to_owned();
@@ -597,8 +628,9 @@ impl TargetsSection {
 
     /// `TargetsStale` (P41): the token was spent under the question; the list is fresh, the
     /// question closes, and `d` asks again.
-    fn on_stale(&mut self, snapshot: &TargetsSnapshot, keys: &Keys) {
-        self.replace(snapshot);
+    fn on_stale(&mut self, snapshot: &TargetsSnapshot, ctx: &Ctx<'_>) {
+        let keys = ctx.keys();
+        self.take(snapshot, ctx);
         if self.busy == Some(RETIRE_NAME) {
             self.busy = None;
         }
@@ -687,24 +719,44 @@ impl TargetsSection {
             .set(Some(ScrollSpan::new(rows.len(), offset).rows(area)));
     }
 
-    /// The detail of one target (P37): a read-only `kit::form` with a 14-wide label column.
+    /// The detail of one target (P37): a read-only `kit::form` with a 14-wide label column, and
+    /// each login command on full-width lines of its own ([`command_lines`]).
     fn detail(&self, row: &TargetRow, width: u16, ctx: &Ctx<'_>) -> Vec<Line<'static>> {
         let probe_key = ctx.keys().label(views::TARGETS_BROWSE, Act::TargetsProbe);
         let offline = self.offline();
         let here = self.here();
-        let fields = detail_rows(row, here, offline, probe_key.as_deref(), Utc::now());
-        fields
-            .iter()
-            .fold(
-                form::Form::new().label_width(LABEL_WIDTH),
-                |form, (label, value)| {
-                    form.field(form::Field::new(
-                        label,
-                        form::Value::ReadOnly(value.as_str().into()),
-                    ))
-                },
-            )
-            .lines(width, ctx.accent(), ctx.theme)
+        let form_lines = |fields: &[(&str, String)]| {
+            fields
+                .iter()
+                .fold(
+                    form::Form::new().label_width(LABEL_WIDTH),
+                    |form, (label, value)| {
+                        form.field(form::Field::new(
+                            label,
+                            form::Value::ReadOnly(value.as_str().into()),
+                        ))
+                    },
+                )
+                .lines(width, ctx.accent(), ctx.theme)
+        };
+        let mut lines = Vec::new();
+        let mut fields = Vec::new();
+        for item in detail_rows(row, here, offline, probe_key.as_deref(), Utc::now()) {
+            match item {
+                Detail::Field(label, value) => fields.push((label, value)),
+                Detail::Command(command) => {
+                    lines.extend(form_lines(&fields));
+                    fields.clear();
+                    // The form's one-cell gutter, then the pane's whole width.
+                    let room = usize::from(width.saturating_sub(1)).max(1);
+                    lines.extend(command_lines(&command, room).into_iter().map(|text| {
+                        Line::from(vec![Span::raw(" "), Span::styled(text, ctx.theme.base)])
+                    }));
+                }
+            }
+        }
+        lines.extend(form_lines(&fields));
+        lines
     }
 
     /// The add form, in place of the list and the detail.
@@ -746,17 +798,69 @@ fn list_label(row: &TargetRow, probing: Option<TargetId>, offline: bool, room: u
     )
 }
 
-/// The detail's `(label, value)` rows (P37), in order; a continuation row has an empty label.
-///
-/// `probe_key` is the chord that probes, for the why (P42); offline the snapshot's own why is
-/// shown (the boxes are not mirrored).
+/// One item of a target's detail.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Detail {
+    /// A labelled value, wrapped in the value column; a continuation has an empty label.
+    Field(&'static str, String),
+    /// A command a person copies (P40): lines of its own, broken only at spaces.
+    Command(String),
+}
+
+impl Detail {
+    /// A `(label, value)` pair as a field.
+    fn field((label, value): (&'static str, String)) -> Self {
+        Self::Field(label, value)
+    }
+}
+
+/// The hostname of the box whose own (`local`) target `row` is, when that is not `here`
+/// (MOD-44 R1 S-L2); `another box` when the row carries no boxes (offline).
+fn local_box_elsewhere(row: &TargetRow, here: Option<htui_core::model::BoxId>) -> Option<String> {
+    if row.target.kind != TargetKind::Local {
+        return None;
+    }
+    let here = here?;
+    match &row.host {
+        Some(host) => (host.id != here).then(|| host.hostname.clone()),
+        None => row
+            .target
+            .box_id
+            .filter(|id| *id != here)
+            .map(|_| "another box".to_owned()),
+    }
+}
+
+/// `command` in rows of at most `width` cells, broken only at its spaces (MOD-44 R1 S-M1): a
+/// word is never split, and one wider than `width` stays whole on a row of its own for the pane
+/// to clip. The rows joined by single spaces are the command.
+fn command_lines(command: &str, width: usize) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut line = String::new();
+    for word in command.split(' ').filter(|word| !word.is_empty()) {
+        if !line.is_empty() && cells::cell_width(&line) + 1 + cells::cell_width(word) > width {
+            lines.push(core::mem::take(&mut line));
+        }
+        if !line.is_empty() {
+            line.push(' ');
+        }
+        line.push_str(word);
+    }
+    if !line.is_empty() {
+        lines.push(line);
+    }
+    lines
+}
+
+/// The detail's items (P37), in order: the `(label, value)` fields, and each login hint as its
+/// `<agent> run:` field, its command, and the line after it.
 fn detail_rows(
     row: &TargetRow,
     here: Option<htui_core::model::BoxId>,
     offline: bool,
     probe_key: Option<&str>,
     now: DateTime<Utc>,
-) -> Vec<(&'static str, String)> {
+) -> Vec<Detail> {
     let target = &row.target;
     let why = if offline {
         row.why.clone()
@@ -788,8 +892,10 @@ fn detail_rows(
         if let Some(host) = &row.host {
             rows.push(("parent", parent(host)));
         }
-        rows.push(("", LOCAL_NOTE.to_owned()));
-        return rows;
+        let note = local_box_elsewhere(row, here)
+            .map_or_else(|| LOCAL_NOTE.to_owned(), |host| local_elsewhere(&host));
+        rows.push(("", note));
+        return rows.into_iter().map(Detail::field).collect();
     }
     rows.push((
         "image",
@@ -834,18 +940,20 @@ fn detail_rows(
             rows.push((label, format!("{name}  {}", status.as_str())));
         }
     }
+    let mut items: Vec<Detail> = rows.into_iter().map(Detail::field).collect();
     if row.login.is_empty() {
         let value = if row.agents.is_empty() {
             "\u{2014}".to_owned()
         } else {
             ALL_LOGGED_IN.to_owned()
         };
-        rows.push(("logins", value));
+        items.push(Detail::Field("logins", value));
     } else {
         for (at, hint) in row.login.iter().enumerate() {
             let label = if at == 0 { "logins" } else { "" };
-            rows.push((label, format!("{}  run: {}", hint.agent_name, hint.command)));
-            rows.push((
+            items.push(Detail::Field(label, format!("{} run:", hint.agent_name)));
+            items.push(Detail::Command(hint.command.clone()));
+            items.push(Detail::Field(
                 "",
                 format!(
                     "then log in to {} there as its vendor documents",
@@ -854,8 +962,8 @@ fn detail_rows(
             ));
         }
     }
-    rows.push(("collect asks", COLLECT_POINTER.to_owned()));
-    rows
+    items.push(Detail::Field("collect asks", COLLECT_POINTER.to_owned()));
+    items
 }
 
 /// `sha256:` and the first [`DIGEST_SHOWN`] hex digits of `digest`.
@@ -913,11 +1021,18 @@ impl SettingsSection for TargetsSection {
 
     fn on_reply(&mut self, reply: &StoreReply, ctx: &mut Ctx<'_>) {
         match reply {
-            StoreReply::Targets(snapshot) => self.on_targets(snapshot, ctx.keys()),
-            StoreReply::TargetsStale(snapshot) => self.on_stale(snapshot, ctx.keys()),
-            // The report carries the outcome, which the status line says; the list is read again.
-            StoreReply::TargetProbed(_) => {
+            StoreReply::Targets(snapshot) => self.on_targets(snapshot, ctx),
+            StoreReply::TargetsStale(snapshot) => self.on_stale(snapshot, ctx),
+            // The report's outcome is the notice (P39): what the status line says; the list is
+            // read again.
+            StoreReply::TargetProbed(report) => {
                 self.probing = None;
+                let said = report.status_line();
+                self.notice = Some(if report.outcome.is_ok() {
+                    Notice::Info(said)
+                } else {
+                    Notice::Error(said)
+                });
                 ctx.request(StoreRequest::Targets);
             }
             StoreReply::Failed { request, message } if *request == READ_NAME => {
@@ -1028,6 +1143,19 @@ mod tests {
         assert!(is_error(&retire_stale(Some("d"))));
         assert!(retire_stale(Some("d")).ends_with("d asks again"));
         assert!(!retire_stale(None).contains("asks again"));
+    }
+
+    /// MOD-44 R1 S-M1: a command breaks only at its spaces; a word wider than the row stays
+    /// whole on a row of its own.
+    #[test]
+    fn a_command_breaks_only_at_spaces() {
+        assert_eq!(command_lines("ab cd ef", 5), ["ab cd", "ef"]);
+        assert_eq!(command_lines("ab cd ef", 80), ["ab cd ef"]);
+        assert_eq!(
+            command_lines("run -v a-very-long-volume:/home/x sh", 10),
+            ["run -v", "a-very-long-volume:/home/x", "sh"]
+        );
+        assert!(command_lines("", 10).is_empty());
     }
 
     #[test]

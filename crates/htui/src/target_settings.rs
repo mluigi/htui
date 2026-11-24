@@ -56,6 +56,9 @@ pub struct TargetsSnapshot {
     pub added: Option<TargetId>,
     /// Read from the mirror: no writer, so the rows carry no boxes and every write is refused.
     pub offline: bool,
+    /// Why the read after an applied write failed (MOD-44 R1 S-L1): the write is answered as
+    /// applied with no rows, and the section keeps its list and reads again.
+    pub read_failed: Option<String>,
 }
 
 /// One listed target (P37).
@@ -111,13 +114,14 @@ pub const REQUEST_NAMES: [&str; 3] = ["targets", "add_docker_target", "retire_ta
 /// The **read**'s name: a refused read leaves the section with no list.
 pub const READ_NAME: &str = REQUEST_NAMES[0];
 
-/// P38 step 1: an image reference that is empty, longer than [`IMAGE_MAX`] bytes, or holds a
-/// space or a control character.
+/// P38 step 1: an image reference that is empty, longer than [`IMAGE_MAX`] bytes, starts with
+/// `-` (docker would read it as an option: MOD-44 R1 S-L4), or holds a space or a control
+/// character.
 #[must_use]
 pub fn image_refused(name: &str) -> String {
     format!(
-        "target {name}: the image must be 1 to {IMAGE_MAX} bytes with no space or control \
-         character"
+        "target {name}: the image must be 1 to {IMAGE_MAX} bytes, not start with -, and hold no \
+         space or control character"
     )
 }
 
@@ -255,6 +259,7 @@ pub async fn snapshot(backend: &Backend, added: Option<TargetId>) -> Result<Targ
             rows,
             added,
             offline: true,
+            read_failed: None,
         });
     };
 
@@ -313,6 +318,22 @@ pub async fn snapshot(backend: &Backend, added: Option<TargetId>) -> Result<Targ
         rows,
         added,
         offline: false,
+        read_failed: None,
+    })
+}
+
+/// What a write that applied answers (MOD-44 R1 S-L1): `read`, the read after it, or when that
+/// read failed, a snapshot with no rows, `added`, and the read's error in `read_failed`, so a
+/// write is never reported refused because the list could not be read after it.
+#[must_use]
+pub fn after_write(read: Result<TargetsSnapshot>, added: Option<TargetId>) -> TargetsSnapshot {
+    read.unwrap_or_else(|err| TargetsSnapshot {
+        here: None,
+        host: None,
+        rows: Vec::new(),
+        added,
+        offline: false,
+        read_failed: Some(err.to_string()),
     })
 }
 
@@ -360,6 +381,7 @@ pub fn check_add<'a>(name: &str, image: &'a str) -> Result<&'a str> {
     let image = image.trim();
     if image.is_empty()
         || image.len() > IMAGE_MAX
+        || image.starts_with('-')
         || image.chars().any(|c| c.is_whitespace() || c.is_control())
     {
         return Err(StoreError::Constraint(image_refused(name)));
@@ -456,6 +478,7 @@ async fn this_box(backend: &Backend, writer: &Writer) -> Result<BoxRow> {
 /// - `RetireTarget` answers `Targets` on `Applied`, and `TargetsStale` on `Stale` or a target
 ///   gone; a target another machine manages is refused with [`target_elsewhere`] before the
 ///   store is asked.
+/// - A write that applied is answered so even when the read after it fails ([`after_write`]).
 ///
 /// # Errors
 /// `Unreachable(DATABASE_UNREACHABLE)` for a write offline, `NotFound { entity: "box" }` for an
@@ -470,9 +493,11 @@ pub async fn serve(backend: &Backend, request: &StoreRequest) -> Result<StoreRep
             let writer = writer_of(backend)?;
             let parent = this_box(backend, &writer).await?;
             let target = add_docker_target(&writer, &parent, name, image).await?;
-            Ok(StoreReply::Targets(Box::new(
-                snapshot(backend, Some(target.id)).await?,
-            )))
+            let read = snapshot(backend, Some(target.id)).await;
+            Ok(StoreReply::Targets(Box::new(after_write(
+                read,
+                Some(target.id),
+            ))))
         }
         StoreRequest::RetireTarget { id, expected } => {
             let writer = writer_of(backend)?;
@@ -517,7 +542,7 @@ pub async fn serve(backend: &Backend, request: &StoreRequest) -> Result<StoreRep
                 }) => false,
                 Err(other) => return Err(other),
             };
-            let fresh = Box::new(snapshot(backend, None).await?);
+            let fresh = Box::new(after_write(snapshot(backend, None).await, None));
             Ok(if applied {
                 StoreReply::Targets(fresh)
             } else {
@@ -540,7 +565,16 @@ mod tests {
     #[test]
     fn check_add_trims_and_refuses_in_order() {
         assert_eq!(check_add("dev", " img:1 ").expect("an image"), "img:1");
-        for image in ["", " ", "a b", "a\u{0}b", &"x".repeat(IMAGE_MAX + 1)] {
+        // A leading `-` would read as an option of `docker pull` and the login line (R1 S-L4).
+        for image in [
+            "",
+            " ",
+            "a b",
+            "a\u{0}b",
+            &"x".repeat(IMAGE_MAX + 1),
+            "-v",
+            " --privileged",
+        ] {
             match check_add("dev", image) {
                 Err(StoreError::Constraint(message)) => {
                     assert_eq!(message, image_refused("dev"), "{image:?}");
@@ -560,6 +594,32 @@ mod tests {
             }
             other => panic!("refused: {other:?}"),
         }
+    }
+
+    /// MOD-44 R1 S-L1: a write that applied answers as applied even when the read after it
+    /// fails: no rows, the added target, and why the read failed.
+    #[test]
+    fn a_write_whose_read_fails_still_answers_applied() {
+        let id = TargetId::new();
+        let failed = after_write(
+            Err(StoreError::Unreachable("the read broke".to_owned())),
+            Some(id),
+        );
+        assert_eq!(failed.added, Some(id));
+        assert!(failed.rows.is_empty());
+        assert!(!failed.offline);
+        let said = failed.read_failed.expect("the read's failure is named");
+        assert!(said.contains("the read broke"), "{said}");
+
+        let read = TargetsSnapshot {
+            here: None,
+            host: None,
+            rows: Vec::new(),
+            added: Some(id),
+            offline: false,
+            read_failed: None,
+        };
+        assert_eq!(after_write(Ok(read.clone()), Some(id)), read);
     }
 
     #[test]

@@ -838,11 +838,14 @@ mod probe {
             "{:?}",
             record.tools
         );
-        assert_eq!(
-            fake.calls().last().cloned(),
-            Some(vec!["rm".to_owned(), "-f".to_owned(), probe_name(id)])
-        );
-        assert_eq!(fake.status(&probe_name(id)), None);
+        // The probe container is named apart per probe (MOD-44 R1 S-M2) and removed last.
+        let last = fake.calls().last().cloned().expect("a docker call");
+        let [rm, force, name] = last.as_slice() else {
+            panic!("the last call removes the probe container: {last:?}");
+        };
+        assert_eq!((rm.as_str(), force.as_str()), ("rm", "-f"));
+        assert!(name.starts_with(&format!("{}-", probe_name(id))), "{name}");
+        assert_eq!(fake.status(name), None);
 
         let snapshot = targets(serve(&backend, &StoreRequest::Targets).await);
         assert_eq!(row(&snapshot, "dev").status, TargetStatus::Ready);
@@ -1135,11 +1138,14 @@ mod probe {
 mod section {
     use std::path::Path;
 
-    use htui::agent_worker::{TARGET_PROBE_RUNNING, TargetProbeReport, probe_kind_refused};
+    use htui::agent_worker::{
+        ProbedTarget, TARGET_PROBE_RUNNING, TargetProbeReport, probe_kind_refused,
+    };
     use htui::app::{Action, Handled};
     use htui::testkit::{Harness, SectionBench};
     use htui::ui::tabs::settings::targets::{
-        ALL_LOGGED_IN, LOCAL_NOTE, NO_CONTAINER, PROBING, local_not_retired, retire_question,
+        ALL_LOGGED_IN, LOCAL_NOTE, NO_CONTAINER, PROBING, local_elsewhere,
+        local_elsewhere_not_retired, local_not_retired, retire_question,
     };
     use htui::ui::tabs::settings::{SettingsSection, SettingsTab, TargetsSection};
     use htui_agent::docker::container::{HostUser, login_command};
@@ -1390,19 +1396,55 @@ mod section {
         }
         bench.reply(&mut section, &StoreReply::Targets(Box::new(snapshot)));
         let frame = frame(&bench, &section);
-        let flat = flat(&frame).replace(' ', "");
         assert!(
-            flat.contains(&format!("{}run:{}", agent.name, command.replace(' ', ""))),
-            "the command is whole: {frame}"
+            flat(&frame).contains(&format!("logins {} run:", agent.name)),
+            "{frame}"
         );
+        assert_copyable(&frame, &command);
         assert!(
-            flat.contains(&format!(
-                "thenloginto{}thereasitsvendordocuments",
+            flat(&frame).contains(&format!(
+                "then log in to {} there as its vendor documents",
                 agent.name
             )),
             "M1's trailing text follows: {frame}"
         );
         snap("login_hint", &frame);
+
+        // MOD-44 R1 S-M1: at 80 columns too, every word of the command is whole on one line.
+        let frame = bench.render_section(&section, 80);
+        assert_copyable(&frame, &command);
+        snap("login_hint_80", &frame);
+    }
+
+    /// MOD-44 R1 S-M1: `command` is drawn on lines of its own, below its `run:` label, broken
+    /// only at its spaces: read in order, the words on those lines are the command's, and a word
+    /// wider than the pane stays alone on its line, clipped by the pane, never continued on the
+    /// next.
+    #[track_caller]
+    fn assert_copyable(frame: &str, command: &str) {
+        let words: Vec<&str> = command.split(' ').collect();
+        let lines: Vec<&str> = frame.lines().collect();
+        let start = lines
+            .iter()
+            .position(|line| line.trim_start().starts_with(words[0]))
+            .unwrap_or_else(|| panic!("the command starts a line: {frame}"));
+        let mut at = 0;
+        for line in &lines[start..] {
+            let on_line: Vec<&str> = line.split_whitespace().collect();
+            for got in &on_line {
+                let Some(want) = words.get(at) else { break };
+                let clipped = on_line.len() == 1 && want.starts_with(got);
+                assert!(
+                    got == want || clipped,
+                    "word {at} is {want:?}, drawn {got:?}: {frame}"
+                );
+                at += 1;
+            }
+            if at == words.len() {
+                return;
+            }
+        }
+        panic!("the command is not all drawn: {frame}");
     }
 
     /// P43: each key sends the request its act names: `p` probes, `d` then `y` retires on the
@@ -1679,7 +1721,122 @@ mod section {
             })),
         );
         assert!(matches!(requests(&bench)[..], [StoreRequest::Targets]));
-        assert!(!self::frame(&bench, &section).contains(PROBING));
+        let frame = self::frame(&bench, &section);
+        assert!(!frame.contains(PROBING));
+        // The outcome is the section's notice too (P39, MOD-44 R1 S-P39).
+        assert!(
+            flat(&frame).contains("target dev probe failed: no usable docker CLI on this box"),
+            "{frame}"
+        );
+
+        bench.key(&mut section, "p");
+        let _ = requests(&bench);
+        bench.reply(
+            &mut section,
+            &StoreReply::TargetProbed(Box::new(TargetProbeReport {
+                target: dev.id,
+                name: "dev".to_owned(),
+                outcome: Ok(ProbedTarget {
+                    status: TargetStatus::Ready,
+                    agents_written: 2,
+                }),
+                login: Vec::new(),
+            })),
+        );
+        assert!(matches!(requests(&bench)[..], [StoreRequest::Targets]));
+        let frame = self::frame(&bench, &section);
+        assert!(
+            flat(&frame).contains("target dev probed: ready \u{b7} 2 agent rows"),
+            "{frame}"
+        );
+        assert!(!flat(&frame).contains("probe failed"), "{frame}");
+    }
+
+    /// MOD-44 R1 S-L2: another box's own (`local`) target is described as that box's, by name,
+    /// and `d` on it says so rather than calling it this machine's.
+    #[tokio::test]
+    async fn another_boxs_local_target_names_its_box() {
+        let (_, _, mut snapshot) = with_dev().await;
+        // A box's own target is bound to it (`box_target`); this one to another box.
+        let mut other = row(&snapshot, "dev").host.clone().expect("this box");
+        other.id = BoxId::new();
+        other.hostname = "OTHER-BOX".to_owned();
+        let local = snapshot
+            .rows
+            .iter_mut()
+            .find(|row| row.target.kind == TargetKind::Local)
+            .expect("the local target");
+        local.target.box_id = Some(other.id);
+        local.bound = Some(other.clone());
+        local.host = Some(other);
+        let name = local.target.name.clone();
+        let (bench, mut section) = bench_with(&snapshot).await;
+        bench.key(&mut section, "j");
+        let frame = frame(&bench, &section);
+        assert!(
+            flat(&frame).contains(&flat(&local_elsewhere("OTHER-BOX"))),
+            "{frame}"
+        );
+        assert!(!flat(&frame).contains(&flat(LOCAL_NOTE)), "{frame}");
+        bench.key(&mut section, "d");
+        assert!(requests(&bench).is_empty());
+        let frame = self::frame(&bench, &section);
+        assert!(
+            flat(&frame).contains(&flat(&local_elsewhere_not_retired(&name, "OTHER-BOX"))),
+            "{frame}"
+        );
+        assert!(!flat(&frame).contains("this machine's"), "{frame}");
+    }
+
+    /// MOD-44 R1 S-L1: an add or a retire that applied reads as applied even when the read after
+    /// it failed: the list is kept, the notice says what was done, and the section reads again.
+    #[tokio::test]
+    async fn a_write_whose_read_failed_still_reads_as_applied() {
+        let (_, _, snapshot) = with_dev().await;
+        let (bench, mut section) = bench_with(&snapshot).await;
+        let unread = |added: Option<TargetId>| {
+            StoreReply::Targets(Box::new(TargetsSnapshot {
+                here: None,
+                host: None,
+                rows: Vec::new(),
+                added,
+                offline: false,
+                read_failed: Some("the read broke".to_owned()),
+            }))
+        };
+
+        bench.key(&mut section, "d");
+        bench.key(&mut section, "y");
+        assert!(matches!(
+            requests(&bench)[..],
+            [StoreRequest::RetireTarget { .. }]
+        ));
+        bench.reply(&mut section, &unread(None));
+        assert!(matches!(requests(&bench)[..], [StoreRequest::Targets]));
+        let frame = frame(&bench, &section);
+        assert!(flat(&frame).contains("retired target dev"), "{frame}");
+        assert!(!frame_has_question(&bench, &section));
+        assert!(!bench.key_hint(&section).contains("saving"));
+
+        bench.key(&mut section, "n");
+        type_text(&bench, &mut section, "web");
+        bench.key(&mut section, "tab");
+        type_text(&bench, &mut section, "img:2");
+        bench.key(&mut section, "enter");
+        assert!(matches!(
+            requests(&bench)[..],
+            [StoreRequest::AddDockerTarget { .. }]
+        ));
+        bench.reply(&mut section, &unread(Some(TargetId::new())));
+        assert!(!section.captures_input(), "the form closed");
+        assert!(matches!(requests(&bench)[..], [StoreRequest::Targets]));
+        let frame = self::frame(&bench, &section);
+        assert!(flat(&frame).contains("added target web"), "{frame}");
+        assert!(
+            flat(&frame).contains("this box local"),
+            "the list is kept: {frame}"
+        );
+        assert!(!bench.key_hint(&section).contains("saving"));
     }
 
     /// P37: a docker target another machine runs is read only: `p` and `d` refuse with
