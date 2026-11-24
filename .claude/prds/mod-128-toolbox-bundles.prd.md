@@ -119,7 +119,7 @@ not running, warming, wrong surface or ready without any daemon being started by
 
 | # | Milestone | Outcome | Status | Plan |
 |---|---|---|---|---|
-| 1 | Bundle entries and switches in the Toolbox | The four entries exist in every store with roles, defaults and linked parts (Gortex's MCP server a real, undeletable-alone row); a person sees them in a Toolbox `tools` view and switches an entry or part off for one project; the effective state follows the project's type. | pending | — |
+| 1 | Bundle entries and switches in the Toolbox | The four entries exist in every store with roles, defaults and linked parts (Gortex's MCP server a real, undeletable-alone row); a person sees them in a Toolbox `tools` view and switches an entry or part off for one project; the effective state follows the project's type. | in-progress | `.claude/plans/mod-128-m1-bundle-entries.plan.md` |
 | 2 | Readiness probe and probe status | The local box's status per entry and part — installed vs latest, readiness (not installed, not running, warming, wrong surface, ready), LLM provider configured — shown in the `tools` view and Settings > Boxes, refreshed on demand, never starting a daemon. | pending | — |
 
 ## Open Questions
