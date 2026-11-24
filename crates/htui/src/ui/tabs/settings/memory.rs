@@ -17,7 +17,7 @@
 //!
 //! MOD-166 M3: `Enter` opens the selected entry's detail (D9: why it is here, its evidence,
 //! freshness, usage, the runs that showed it and its revisions), drawn by
-//! [`memory_detail`](crate::ui::tabs::settings::memory_detail) from the row plus the store's
+//! [`memory_detail`] from the row plus the store's
 //! answer; `c` re-confirms, `t` trusts or untrusts, and on a person's entry `p` opens the pin and
 //! keys form (D10), from the list or from the detail, which stays open over the re-read.
 //!
