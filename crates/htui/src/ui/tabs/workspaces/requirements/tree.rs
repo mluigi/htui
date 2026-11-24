@@ -251,7 +251,7 @@ pub(crate) const fn glyph(state: CoverageState) -> &'static str {
 }
 
 /// The glyph's style: the coverage's own, dim when the coverage is the mirror's (D4).
-fn glyph_style(state: CoverageState, offline: bool, theme: &Theme) -> Style {
+pub(crate) fn glyph_style(state: CoverageState, offline: bool, theme: &Theme) -> Style {
     if offline {
         return theme.dim;
     }

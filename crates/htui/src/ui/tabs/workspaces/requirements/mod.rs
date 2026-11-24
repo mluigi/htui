@@ -21,6 +21,8 @@
 //! list's cursor moved there and nothing opened (R1 F6). On an area or a requirement with children
 //! it folds; elsewhere it declines and the stack's fold follows.
 
+#[cfg_attr(not(test), expect(dead_code, reason = "MOD-118 M2 T3 wires the graph"))]
+mod canvas;
 pub(crate) mod detail;
 pub(crate) mod forms;
 #[cfg_attr(not(test), expect(dead_code, reason = "MOD-118 M2 T3 wires the graph"))]
