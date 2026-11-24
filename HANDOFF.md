@@ -22,7 +22,7 @@ the Workspaces components sub-tab adds them through a wizard and writes `.htui/d
 instances up before its first session and gives sessions, verify commands and shells the component vars and masked
 passwords; a driven (docker or ssh) run with components is refused at prepare before its target opens (MOD-187).
 Passwords live in the OS keyring, with copies in Infisical at `/<workspace word>-<id8>/<project env word>` for bound
-projects. Key catalogue 274; no migration in M3 (M1 `0054`, M2 `0055`). Post-fix gate: <PENDING>. Owed on the host:
+projects. Key catalogue 274; no migration in M3 (M1 `0054`, M2 `0055`). Post-fix gate at `a0884ad5`: every step green but `test` (11,246/11,247): the one red test is the known load flake `cache::the_spawned_refresher_passes_and_follows_the_scope` (no `cache/` change in M3; alone 1 of 3 passed here), owed on the host. Owed on the host:
 `PUBLISHED_CATALOGUE_URL` and a real-registry update, real docker compose (start, stop, status, `up --wait` per kind,
 `ps --format json`, retire by label, a run finding `db` up), real Infisical writes with a write-permitted identity, the
 OS keyring round trip, the merged-tree Postgres gate and the Windows build. Filed MOD-187.
