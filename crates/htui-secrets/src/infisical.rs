@@ -370,6 +370,10 @@ impl InfisicalProvider {
     /// whose value differs (MOD-117 M3 D6). One re-login per call on a refused token, as
     /// [`Self::resolve_inner`]; a write refused part-way resumes after it (the keys already
     /// written are not sent again). **Never deletes** a key.
+    ///
+    /// A create that answers "already exists" lost a race with another writer: the folder's own
+    /// value is read again, and an equal one is `unchanged`; another (or none) is refused by
+    /// [`create_race`], never overwritten with a `PATCH`.
     async fn write_inner(
         &self,
         scope: &SecretScope,
@@ -380,14 +384,7 @@ impl InfisicalProvider {
         }
         let mut token = self.token(Need::Cached).await?;
         let mut renewed = false;
-        let own = loop {
-            match self.own_values(scope, &token).await? {
-                Some(own) => break own,
-                None => {
-                    self.renew(&mut token, &mut renewed, SECRETS_PATH).await?;
-                }
-            }
-        };
+        let own = self.own_renewing(scope, &mut token, &mut renewed).await?;
         let own = if let Some(own) = own {
             own
         } else {
@@ -405,21 +402,47 @@ impl InfisicalProvider {
                 }
                 held => held.is_none(),
             };
-            while self
-                .put_secret(scope, key, value, create, &token)
-                .await?
-                .is_none()
-            {
-                self.renew(&mut token, &mut renewed, SECRET_WRITE_PATH)
-                    .await?;
-            }
-            if create {
-                report.created.push(key.clone());
-            } else {
-                report.updated.push(key.clone());
+            let put = loop {
+                match self.put_secret(scope, key, value, create, &token).await? {
+                    Some(put) => break put,
+                    None => {
+                        self.renew(&mut token, &mut renewed, SECRET_WRITE_PATH)
+                            .await?;
+                    }
+                }
+            };
+            match put {
+                Put::Written if create => report.created.push(key.clone()),
+                Put::Written => report.updated.push(key.clone()),
+                Put::Exists => {
+                    let now = self.own_renewing(scope, &mut token, &mut renewed).await?;
+                    let equal = now
+                        .as_ref()
+                        .and_then(|own| own.get(key))
+                        .is_some_and(|held| held.as_str() == value.as_str());
+                    if !equal {
+                        return Err(create_race(key, scope));
+                    }
+                    report.unchanged.push(key.clone());
+                }
             }
         }
         Ok(report)
+    }
+
+    /// [`Self::own_values`], with the call's one re-login on a refused token.
+    async fn own_renewing(
+        &self,
+        scope: &SecretScope,
+        token: &mut Zeroizing<String>,
+        renewed: &mut bool,
+    ) -> Result<Option<BTreeMap<String, Zeroizing<String>>>, SecretError> {
+        loop {
+            match self.own_values(scope, token).await? {
+                Some(own) => return Ok(own),
+                None => self.renew(token, renewed, SECRETS_PATH).await?,
+            }
+        }
     }
 
     /// The call's one re-login after a refused token (D6, as `resolve_inner`); a token refused
@@ -501,9 +524,7 @@ impl InfisicalProvider {
                 let retry_after_secs = retry_after(response.headers());
                 let body = read_body(FOLDERS_PATH, response, SMALL_BODY).await?;
                 let exists = status == reqwest::StatusCode::BAD_REQUEST
-                    && clean_message(&ErrorBody::from_bytes(&body))
-                        .to_lowercase()
-                        .contains("already exists");
+                    && ErrorBody::from_bytes(&body).says_already_exists();
                 if !exists {
                     return map_write_status(
                         FOLDERS_PATH,
@@ -525,7 +546,8 @@ impl InfisicalProvider {
     }
 
     /// One `POST` (`create`) or `PATCH` of `key` (MOD-117 M3 D6). `Ok(None)`: the token was
-    /// refused. The answer of a success is not read (it echoes the value).
+    /// refused. The answer of a success is not read (it echoes the value). A `POST` answered 400
+    /// "already exists" is [`Put::Exists`]; its message is never quoted.
     async fn put_secret(
         &self,
         scope: &SecretScope,
@@ -533,7 +555,7 @@ impl InfisicalProvider {
         value: &str,
         create: bool,
         token: &str,
-    ) -> Result<Option<()>, SecretError> {
+    ) -> Result<Option<Put>, SecretError> {
         let mut url = self.inner.endpoint_url(SECRETS_PATH)?;
         url.path_segments_mut()
             .map_err(|()| {
@@ -560,13 +582,19 @@ impl InfisicalProvider {
             .map_err(|e| unreachable(SECRET_WRITE_PATH, e))?;
         let status = response.status();
         if status.is_success() {
-            return Ok(Some(()));
+            return Ok(Some(Put::Written));
         }
         if status == reqwest::StatusCode::UNAUTHORIZED {
             return Ok(None);
         }
         let retry_after_secs = retry_after(response.headers());
         let body = read_body(SECRET_WRITE_PATH, response, SMALL_BODY).await?;
+        if create
+            && status == reqwest::StatusCode::BAD_REQUEST
+            && ErrorBody::from_bytes(&body).says_already_exists()
+        {
+            return Ok(Some(Put::Exists));
+        }
         map_write_status(
             SECRET_WRITE_PATH,
             status,
@@ -836,6 +864,28 @@ fn map_list_status(
         429 => SecretError::RateLimited { retry_after_secs },
         code => protocol(SECRETS_PATH, status_detail(code, &message)),
     })
+}
+
+/// What one secret `POST`/`PATCH` did ([`InfisicalProvider::put_secret`]).
+enum Put {
+    /// 2xx: created or updated.
+    Written,
+    /// A create answered 400 "already exists": another writer created the key first.
+    Exists,
+}
+
+/// A create race lost to another value (MOD-117 M3 RA): the folder's own value of `key` is not
+/// the one being written, so it is left as is. Names the key and the folder, never a value.
+fn create_race(key: &str, scope: &SecretScope) -> SecretError {
+    protocol(
+        SECRET_WRITE_PATH,
+        format!(
+            "another writer created `{key}` in {} {} while this write ran, with another value; \
+             it was left as is, and a retry adopts it",
+            scope.environment(),
+            scope.path()
+        ),
+    )
 }
 
 /// A write answer that is not 2xx, as its error (MOD-117 M3 D6); `None` means the token was

@@ -137,6 +137,13 @@ impl ErrorBody {
     pub(crate) fn error(&self) -> &str {
         self.error.as_deref().unwrap_or_default()
     }
+
+    /// Whether `message` says the thing being created already exists, in any ASCII case and in
+    /// either of Infisical's spellings ("already exist" on a secret, "already exists" on a
+    /// folder). Only decides; the message is never quoted from here.
+    pub(crate) fn says_already_exists(&self) -> bool {
+        self.message().to_lowercase().contains("already exist")
+    }
 }
 
 #[cfg(test)]
@@ -165,6 +172,25 @@ mod tests {
             .iter()
             .map(|(k, m)| (k.as_str(), m.value.as_str()))
             .collect()
+    }
+
+    #[test]
+    fn already_exists_in_either_spelling_and_any_case() {
+        let says = |message: serde_json::Value| {
+            ErrorBody::from_bytes(
+                json!({"message": message, "error": "BadRequest"})
+                    .to_string()
+                    .as_bytes(),
+            )
+            .says_already_exists()
+        };
+        assert!(says(json!("Secret already exist")));
+        assert!(says(json!("Folder with name 'app' ALREADY EXISTS")));
+        assert!(!says(json!("Invalid secret name")));
+        assert!(
+            !says(json!(["already exists"])),
+            "only a string message counts"
+        );
     }
 
     #[test]

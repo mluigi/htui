@@ -381,6 +381,127 @@ async fn a_refused_token_logs_in_once_and_retries_the_write() {
     );
     assert_eq!(stub.count("POST", LOGIN), 2, "one re-login per call");
     assert_eq!(stub.count("POST", &write_path("A")), 2);
+
+    // A token refused on the own-values list: one re-login, then the list and the write.
+    let stub = Stub::start();
+    stub.on("POST", LOGIN, login_ok(TOKEN, 2_592_000))
+        .on("POST", LOGIN, login_ok(TOKEN_2, 2_592_000))
+        .on("GET", SECRETS, error(401, "UnauthorizedError", "expired"))
+        .on("GET", SECRETS, own(json!([])))
+        .on("POST", &write_path("A"), written("A"));
+    let report = provider(&stub)
+        .write_values(&scope(), &values(&[("A", VALUE)]))
+        .await
+        .must("writes after a re-login on the list");
+    assert_eq!(report.created, names(&["A"]));
+    assert_eq!(stub.count("POST", LOGIN), 2);
+    assert_eq!(stub.count("GET", SECRETS), 2);
+    let bearers: Vec<Option<String>> = stub
+        .requests()
+        .iter()
+        .filter(|r| r.method != "POST" || r.path != LOGIN)
+        .map(|r| r.header("authorization").map(str::to_owned))
+        .collect();
+    assert!(
+        bearers[0].as_deref() == Some(&format!("Bearer {TOKEN}")[..])
+            && bearers[1..]
+                .iter()
+                .all(|b| b.as_deref() == Some(&format!("Bearer {TOKEN_2}")[..])),
+        "the list's retry and the write carry the fresh token"
+    );
+
+    // A token refused on the first folder POST spends the call's one re-login: a `TokenError`
+    // on the secret POST after it ends the call, with exactly two logins.
+    let stub = Stub::start();
+    stub.on("POST", LOGIN, login_ok(TOKEN, 2_592_000))
+        .on("POST", LOGIN, login_ok(TOKEN_2, 2_592_000))
+        .on(
+            "GET",
+            SECRETS,
+            error(404, "SecretPathNotFound", "Folder not found"),
+        )
+        .on("POST", FOLDERS, error(401, "UnauthorizedError", "expired"))
+        .on("POST", FOLDERS, folder_ok("platform"))
+        .on(
+            "POST",
+            &write_path("A"),
+            error(403, "TokenError", "bad token"),
+        );
+    let err = provider(&stub)
+        .write_values(&scope(), &values(&[("A", VALUE)]))
+        .await
+        .must_fail("a token refused on the folder, then on the secret");
+    assert!(
+        matches!(
+            &err,
+            SecretError::Protocol {
+                endpoint: "/api/v4/secrets/{secretName}",
+                ..
+            }
+        ),
+        "got {}",
+        variant(&err)
+    );
+    assert_eq!(stub.count("POST", LOGIN), 2, "one re-login per call");
+    assert_eq!(stub.count("POST", FOLDERS), 3);
+    assert_eq!(stub.count("POST", &write_path("A")), 1);
+}
+
+#[tokio::test]
+async fn a_create_race_with_an_equal_value_is_unchanged() {
+    // The list saw no `A`; another writer created it with the same value before the POST.
+    let stub = listing(json!([]));
+    stub.on("GET", SECRETS, own(json!([secret("A", VALUE)])))
+        .on(
+            "POST",
+            &write_path("A"),
+            error(400, "BadRequest", "Secret already exist"),
+        )
+        .on("POST", &write_path("B"), written("B"));
+    let report = provider(&stub)
+        .write_values(&scope(), &values(&[("A", VALUE), ("B", VALUE_2)]))
+        .await
+        .must("a create race with an equal value");
+    assert_eq!(
+        report,
+        WriteReport {
+            created: names(&["B"]),
+            updated: vec![],
+            unchanged: names(&["A"]),
+        }
+    );
+    assert_eq!(stub.count("GET", SECRETS), 2, "the folder is read again");
+    assert_eq!(stub.count("PATCH", &write_path("A")), 0, "never a PATCH");
+}
+
+#[tokio::test]
+async fn a_create_race_with_another_value_is_refused_without_the_value() {
+    let stub = listing(json!([]));
+    stub.on("GET", SECRETS, own(json!([secret("A", VALUE_2)])))
+        .on(
+            "POST",
+            &write_path("A"),
+            error(400, "BadRequest", "Secrets already exists"),
+        );
+    let err = provider(&stub)
+        .write_values(&scope(), &values(&[("A", VALUE)]))
+        .await
+        .must_fail("a create race with another value");
+    assert_err(
+        &err,
+        &SecretError::Protocol {
+            endpoint: "/api/v4/secrets/{secretName}",
+            detail: "another writer created `A` in dev /platform/app while this write ran, with \
+                     another value; it was left as is, and a retry adopts it"
+                .to_owned(),
+        },
+    );
+    let shown = format!("{err} {err:?}");
+    for sentinel in [VALUE, VALUE_2] {
+        assert!(!shown.contains(sentinel), "the error carries a value");
+    }
+    assert_eq!(stub.count("PATCH", &write_path("A")), 0, "never a PATCH");
+    assert_eq!(stub.count("POST", &write_path("A")), 1);
 }
 
 #[tokio::test]
