@@ -14,10 +14,11 @@ use htui::target_settings::{
     image_refused, target_elsewhere, why,
 };
 use htui_agent::probe::ProbeStatus;
+use htui_agent::ssh::{ssh_host_refused, ssh_port_refused, ssh_user_refused};
 use htui_core::fixtures::{demo_data, ids};
 use htui_core::model::{
-    AgentBox, AttachedBox, BoxId, BoxKind, BoxRow, NewChildBox, NewTarget, Target, TargetId,
-    TargetKind, TargetProbe, TargetProbeOutcome, TargetStatus,
+    AgentBox, AttachedBox, BoxId, BoxKind, BoxRow, NewChildBox, NewRemoteBox, NewTarget, OsFamily,
+    Target, TargetId, TargetKind, TargetProbe, TargetProbeOutcome, TargetStatus,
 };
 use htui_core::seed::{LOCAL_TARGET_ID, LOCAL_TARGET_NAME};
 use htui_core::store::traits::{target_in_use, target_name_taken, target_user_project};
@@ -636,7 +637,163 @@ async fn offline_the_read_is_from_the_mirror_and_writes_are_refused() {
     assert!(message.contains(DATABASE_UNREACHABLE), "{message}");
 }
 
-/// The three requests are named as `REQUEST_NAMES` lists them, the read first.
+/// An `AddSshTarget` request.
+fn add_ssh(name: &str, host: &str, user: Option<&str>, port: Option<u16>) -> StoreRequest {
+    StoreRequest::AddSshTarget {
+        name: name.to_owned(),
+        host: host.to_owned(),
+        user: user.map(str::to_owned),
+        port,
+    }
+}
+
+/// The demo world with a second machine box, `OTHER-BOX`, and its id.
+fn with_other_box() -> (MemStore, BoxId) {
+    let mut data = demo_data();
+    let mut other = data
+        .boxes
+        .iter()
+        .find(|row| row.id == ids::BOX)
+        .expect("the fixture box")
+        .clone();
+    other.id = BoxId::new();
+    other.hostname = "OTHER-BOX".to_owned();
+    let other_id = other.id;
+    data.boxes.push(other);
+    (MemStore::from_demo(data), other_id)
+}
+
+/// MOD-131 P12: an ssh add stores the locator as given (absent keys for what was left out),
+/// binds no box (the first probe does), and reads `planned` until MOD-131 lands.
+#[tokio::test]
+async fn an_ssh_add_stores_the_locator_unbound_and_planned() {
+    let store = docker_box();
+    let backend = Backend::memory(store.clone());
+    let (_, boxes_before) = world(&store).await;
+
+    let snapshot = targets(
+        serve(
+            &backend,
+            &add_ssh("devbox", " dev.example ", Some("ci"), Some(2222)),
+        )
+        .await,
+    );
+    let id = snapshot.added.expect("the new row is selected");
+    let devbox = row(&snapshot, "devbox");
+    assert_eq!(devbox.target.id, id);
+    assert_eq!(devbox.target.kind, TargetKind::Ssh);
+    assert_eq!(
+        devbox.target.locator,
+        json!({ "host": "dev.example", "user": "ci", "port": 2222 })
+    );
+    assert_eq!(devbox.target.box_id, None);
+    assert_eq!(devbox.bound, None);
+    assert_eq!(devbox.status, TargetStatus::Planned);
+    assert_eq!(devbox.why, "planned \u{b7} runs once MOD-131 lands");
+    assert!(!devbox.read_only(snapshot.here));
+    assert_eq!(world(&store).await.1, boxes_before, "no box is made");
+
+    let snapshot =
+        targets(serve(&backend, &add_ssh("bare", "bare.example", Some(" "), None)).await);
+    assert_eq!(
+        row(&snapshot, "bare").target.locator,
+        json!({ "host": "bare.example" }),
+        "a blank user is no user"
+    );
+}
+
+/// MOD-131 P12: a bad host, user or port, a refused name, and offline write nothing.
+#[tokio::test]
+async fn refused_ssh_adds_write_nothing() {
+    let store = docker_box();
+    let backend = Backend::memory(store.clone());
+    let before = world(&store).await;
+
+    for (host, user, port, sentence) in [
+        ("", None, None, ssh_host_refused("")),
+        (
+            "-oProxyCommand=x",
+            None,
+            None,
+            ssh_host_refused("-oProxyCommand=x"),
+        ),
+        ("a b", None, None, ssh_host_refused("a b")),
+        ("dev", Some("a@b"), None, ssh_user_refused("a@b")),
+        ("dev", Some("-l"), None, ssh_user_refused("-l")),
+        ("dev", None, Some(0), ssh_port_refused("0")),
+    ] {
+        let (request, message) =
+            refusal(serve(&backend, &add_ssh("devbox", host, user, port)).await);
+        assert_eq!(request, "add_ssh_target");
+        assert!(
+            message.contains(&sentence),
+            "{host:?} {user:?} {port:?}: {message}"
+        );
+    }
+    let (_, message) =
+        refusal(serve(&backend, &add_ssh(LOCAL_TARGET_NAME, "dev", None, None)).await);
+    assert!(
+        message.contains(&target_name_taken(LOCAL_TARGET_NAME)),
+        "{message}"
+    );
+    assert_eq!(world(&store).await, before, "nothing was written");
+
+    let root = tempfile::tempdir().expect("a throwaway config root");
+    let backend = offline(&root).await;
+    let (request, message) = refusal(serve(&backend, &add_ssh("devbox", "dev", None, None)).await);
+    assert_eq!(request, "add_ssh_target");
+    assert!(message.contains(DATABASE_UNREACHABLE), "{message}");
+}
+
+/// MOD-131 D1: an ssh target bound to a remote box another box made is not that box's to
+/// manage: it is writable here, and its retire applies.
+#[tokio::test]
+async fn an_ssh_target_bound_by_another_box_is_managed_here() {
+    let (store, other) = with_other_box();
+    let backend = Backend::memory(store.clone());
+    let target = store
+        .create_target(NewTarget {
+            id: TargetId::new(),
+            name: "devbox".to_owned(),
+            kind: TargetKind::Ssh,
+            locator: json!({ "host": "dev.example" }),
+        })
+        .await
+        .expect("an ssh target");
+    store
+        .bind_remote_box(NewRemoteBox {
+            id: BoxId::new(),
+            owner: other,
+            hostname: "dev-remote".to_owned(),
+            os_family: OsFamily::Linux,
+            target: target.id,
+        })
+        .await
+        .expect("bound by the other box");
+
+    let snapshot = targets(serve(&backend, &StoreRequest::Targets).await);
+    let devbox = row(&snapshot, "devbox");
+    assert_eq!(
+        devbox.bound.as_ref().map(|bound| bound.hostname.as_str()),
+        Some("dev-remote")
+    );
+    assert_eq!(devbox.elsewhere(snapshot.here), None);
+    assert!(!devbox.read_only(snapshot.here));
+
+    let snapshot = targets(
+        serve(
+            &backend,
+            &StoreRequest::RetireTarget {
+                id: target.id,
+                expected: devbox.target.updated_at,
+            },
+        )
+        .await,
+    );
+    assert!(snapshot.rows.iter().all(|row| row.target.name != "devbox"));
+}
+
+/// The four requests are named as `REQUEST_NAMES` lists them, the read first.
 #[test]
 fn the_requests_are_named_as_listed() {
     assert_eq!(
@@ -648,6 +805,7 @@ fn the_requests_are_named_as_listed() {
                 expected: Utc::now(),
             }
             .name(),
+            add_ssh("devbox", "dev", None, None).name(),
         ],
         REQUEST_NAMES
     );

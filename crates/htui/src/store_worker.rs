@@ -744,6 +744,20 @@ pub enum StoreRequest {
         /// The `updated_at` the question was asked on.
         expected: DateTime<Utc>,
     },
+    /// Add an ssh target (MOD-131 M1, P12): `create_target` alone, the remote box bound at the
+    /// first probe. Served by [`target_settings::serve`] over the writer and answered with
+    /// [`StoreReply::Targets`], the new row in `added`. Off Linux, a refused host, user, port or
+    /// name, and offline are [`StoreReply::Failed`].
+    AddSshTarget {
+        /// `target.name`, stored as given.
+        name: String,
+        /// What a person types after `ssh`, stored trimmed.
+        host: String,
+        /// The login name; `None` (or blank) leaves it to ssh's configuration.
+        user: Option<String>,
+        /// The port; `None` leaves it to ssh's configuration.
+        port: Option<u16>,
+    },
     /// This user's headless workers' log lines (MOD-122 M2 D10): `id > after`, oldest first, at
     /// most 2 000; `after: None` is the newest 2 000. Served in `try_serve` through
     /// `Backend::worker_logs`, so offline it is answered empty rather than refused, and an
@@ -1965,10 +1979,11 @@ impl StoreRequest {
             Self::NewProject { .. } => "new_project",
             Self::TargetChoices(..) => "target_choices",
             Self::SetWorkspaceTarget { .. } => "set_workspace_target",
-            // The three of `target_settings::REQUEST_NAMES`, in that order (MOD-44 M3).
+            // The four of `target_settings::REQUEST_NAMES`, in that order (MOD-44 M3, MOD-131 M1).
             Self::Targets => "targets",
             Self::AddDockerTarget { .. } => "add_docker_target",
             Self::RetireTarget { .. } => "retire_target",
+            Self::AddSshTarget { .. } => "add_ssh_target",
             Self::WorkerLogs { .. } => "worker_logs",
             Self::Activity { .. } => "activity",
             Self::SweepRetention => "sweep_retention",
@@ -3614,7 +3629,8 @@ async fn try_serve(backend: &Backend, request: &StoreRequest) -> StoreResult<Sto
         // before any write, and the `?` keeps `go_offline` working for an `Unreachable`.
         StoreRequest::Targets
         | StoreRequest::AddDockerTarget { .. }
-        | StoreRequest::RetireTarget { .. } => target_settings::serve(backend, request).await?,
+        | StoreRequest::RetireTarget { .. }
+        | StoreRequest::AddSshTarget { .. } => target_settings::serve(backend, request).await?,
         // MOD-122 M2 D10, blueprint F5/F11: one read, inline. Offline answers empty (the tab
         // merges it, adding nothing); the `?` keeps `go_offline` working for an `Unreachable`.
         StoreRequest::WorkerLogs { after } => {
@@ -9021,8 +9037,9 @@ mod tests {
         assert!(!box_settings::REQUEST_NAMES.contains(&choices));
     }
 
-    /// The three target requests are named exactly as `target_settings::REQUEST_NAMES` lists
-    /// them, so the section's `Failed` match and the worker cannot drift apart (MOD-44 M3).
+    /// The four target requests are named exactly as `target_settings::REQUEST_NAMES` lists
+    /// them, so the section's `Failed` match and the worker cannot drift apart (MOD-44 M3,
+    /// MOD-131 M1).
     #[test]
     fn target_requests_are_named_as_target_settings_lists_them() {
         assert_eq!(
@@ -9036,6 +9053,13 @@ mod tests {
                 StoreRequest::RetireTarget {
                     id: htui_core::model::TargetId::new(),
                     expected: Utc::now(),
+                }
+                .name(),
+                StoreRequest::AddSshTarget {
+                    name: String::new(),
+                    host: String::new(),
+                    user: None,
+                    port: None,
                 }
                 .name(),
             ],
