@@ -55,14 +55,14 @@
 
 use htui_core::model::{
     CitationKind, CoverageRow, CoverageState, ItemCitation, ItemFilter, ItemId, NewRequirement,
-    NewRequirementArea, ProjectId, Requirement, RequirementArea, RequirementAreaId,
+    NewRequirementArea, Priority, ProjectId, Requirement, RequirementArea, RequirementAreaId,
     RequirementFilter, RequirementId, RequirementPatch, RequirementRevision, RequirementSpec,
     RequirementState, RequirementUpdate, Scope, UserId, WorkspaceId, WorkspaceSummary,
 };
 use htui_core::store::{
     CasOutcome, ReadStore as _, Result, StoreError, WriteStore as _, already_exists,
-    invalid_area_code, requirement_child_area, requirement_refines_outside_reach,
-    requirement_withdrawn,
+    invalid_area_code, requirement_batch_empty, requirement_child_area,
+    requirement_refines_outside_reach, requirement_withdrawn,
 };
 use htui_store::{Backend, DATABASE_UNREACHABLE, Writer};
 use std::collections::HashMap;
@@ -284,7 +284,7 @@ pub const REQUEST_NAMES: [&str; 10] = [
     "item_requirements",
     // The tab's four writes, gated (PRD D1).
     "create_requirement_area",
-    "mint_requirement",
+    "mint_requirements",
     "amend_requirement",
     "withdraw_requirement",
     // The sub-tab's three writes.
@@ -302,8 +302,9 @@ pub const DETAIL_NAME: &str = REQUEST_NAMES[1];
 /// The sub-tab's read.
 pub const CITATIONS_NAME: &str = REQUEST_NAMES[2];
 
-/// The tab's mint: the one tab write whose retry mints again rather than being refused, so its
-/// `Failed` is not known to be a refusal (MOD-59 review M1) unless [`mint_refused`] says so.
+/// The tab's batch mint (MOD-118 M3 D12): the one tab write whose retry mints again rather than
+/// being refused, so its `Failed` is not known to be a refusal (MOD-59 review M1) unless
+/// [`mint_refused`] says so.
 pub const MINT_NAME: &str = REQUEST_NAMES[4];
 
 /// Whether `name` is one of the tab's four writes.
@@ -336,39 +337,85 @@ pub fn not_the_maintainer(project: &str) -> String {
     )
 }
 
-/// MOD-59 re-review L2: whether `message`, a mint's `Failed` as the worker renders it, is one of
-/// the refusals [`serve`] gives before the insert, so nothing was written: offline, a blank body,
-/// an area that is not the project's, or not the maintainer (`project` is the slug the gate
-/// names). Each is rendered from the error `serve` builds, so the two cannot drift apart. Anything
-/// else may follow a COMMIT whose answer was lost, and the tab keeps hedging it. That includes a
-/// read failed on the way to the insert, whose sentence is the insert's own.
-///
-/// R1 F5: a nested mint (`parent`: the key and area code of the requirement it refines) is also
-/// refused before the insert for a parent out of reach, an area other than the parent's, or a
-/// withdrawn parent (MOD-149 D4).
+/// MOD-118 M3 D12: one element of a batch mint, as the view sends it; the worker mints ids and
+/// fills `created_by` and `box_id`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RequirementDraft {
+    /// The area's project: the one the gate checks (MOD-39 blueprint F-7).
+    pub project: ProjectId,
+    /// The area the requirement is minted in; must be one of `project`'s.
+    pub area: RequirementAreaId,
+    /// The body.
+    pub body: RequirementText,
+    /// The rationale.
+    pub rationale: RequirementText,
+    /// The priority.
+    pub priority: Priority,
+    /// What it nests under (`NewRequirement::refines_id`).
+    pub refines: Refines,
+}
+
+/// What a [`RequirementDraft`] refines (MOD-118 M3 D12).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refines {
+    /// Nothing: a top-level requirement of its area.
+    None,
+    /// A requirement the store already holds.
+    Existing(RequirementId),
+    /// An earlier element of the same batch, by its index; strictly less than the element's own.
+    Earlier(usize),
+}
+
+/// An `Earlier` index that is not before its element (MOD-118 M3 D12).
 #[must_use]
-pub fn mint_refused(
-    message: &str,
-    project: &str,
-    area: RequirementAreaId,
-    parent: Option<(&str, &str)>,
-) -> bool {
-    let nested = parent.into_iter().flat_map(|(key, code)| {
+pub fn refines_a_later_element(index: usize) -> String {
+    format!("a batch element can refine only an earlier one, not element {index}")
+}
+
+/// One element of a batch mint as [`mint_refused`] reads it: the project's slug, the area, and
+/// the key and area code of the requirement it refines, if any.
+pub type MintPart<'a> = (&'a str, RequirementAreaId, Option<(&'a str, &'a str)>);
+
+/// MOD-59 re-review L2: whether `message`, a batch mint's `Failed` as the worker renders it, is
+/// one of the refusals [`serve`] gives before the insert, so nothing was written: offline, an
+/// empty batch, a blank body, an area that is not its project's, an `Earlier` index not before its
+/// element, or not the maintainer. Each is rendered from the error `serve` builds, so the two
+/// cannot drift apart. Anything else may follow a COMMIT whose answer was lost, and the view keeps
+/// hedging it. That includes a read failed on the way to the insert, whose sentence is the
+/// insert's own.
+///
+/// `parts` holds one `(project, area, parent)` per element of the batch (MOD-118 M3 D12):
+/// `project` is the slug the gate names and `parent` the key and area code of the requirement the
+/// element refines. R1 F5: a nested element is also refused before the insert for a parent out of
+/// reach, an area other than the parent's, or a withdrawn parent (MOD-149 D4).
+#[must_use]
+pub fn mint_refused(message: &str, parts: &[MintPart<'_>]) -> bool {
+    let per_part = parts.iter().flat_map(|&(project, area, parent)| {
+        let nested = parent.into_iter().flat_map(|(key, code)| {
+            [
+                requirement_refines_outside_reach(key),
+                requirement_child_area(key, code),
+                requirement_withdrawn(key),
+            ]
+            .map(StoreError::Constraint)
+        });
         [
-            requirement_refines_outside_reach(key),
-            requirement_child_area(key, code),
-            requirement_withdrawn(key),
+            area_not_found(area),
+            StoreError::Constraint(not_the_maintainer(project)),
         ]
-        .map(StoreError::Constraint)
+        .into_iter()
+        .chain(nested)
     });
+    let later =
+        (0..parts.len()).map(|index| StoreError::Constraint(refines_a_later_element(index)));
     [
         offline(),
         blank_body(),
-        area_not_found(area),
-        StoreError::Constraint(not_the_maintainer(project)),
+        StoreError::Constraint(requirement_batch_empty()),
     ]
     .into_iter()
-    .chain(nested)
+    .chain(per_part)
+    .chain(later)
     .any(|refusal| refusal.to_string() == message)
 }
 
@@ -642,12 +689,15 @@ pub enum RequirementWrite {
         /// Its code, as stored (trimmed).
         code: String,
     },
-    /// [`StoreRequest::MintRequirement`]: the requirement landed at version 1.
+    /// [`StoreRequest::MintRequirements`]: the batch landed whole, every row at version 1
+    /// (MOD-118 M3 D12).
     Minted {
-        /// The id the worker minted.
+        /// The id the worker minted for the batch's first row.
         id: RequirementId,
-        /// Its key, `R-<code>-<number>`.
+        /// Its key, `R-<code>-<number>` (or `W-` for a workspace requirement).
         key: String,
+        /// The keys of the batch's other rows, in batch order; empty for a one-element batch.
+        split: Vec<String>,
     },
     /// [`StoreRequest::AmendRequirement`] at the head: the new head.
     Amended {
@@ -750,49 +800,20 @@ pub async fn serve(backend: &Backend, request: &StoreRequest) -> Result<StoreRep
             };
             answer(backend, scope, WriteOutcome::Applied(landed)).await
         }
-        StoreRequest::MintRequirement {
-            scope,
-            project,
-            area,
-            body,
-            rationale,
-            priority,
-            refines,
-        } => {
+        StoreRequest::MintRequirements { scope, batch } => {
             let writer = write_access(backend)?;
-            refuse_blank_body(body)?;
-            // The area must be the project's: the gate checks `project`, so an area of another
-            // project would slip a write past that project's owner (blueprint F-7).
-            if !backend
-                .requirement_areas(*project)
+            let mut rows = mint_batch(backend, &writer, batch)
                 .await?
-                .iter()
-                .any(|row| row.id == *area)
-            {
-                return Err(area_not_found(*area));
-            }
-            let me = backend.this_user().await?;
-            let box_id = backend.box_info().await?.map(|row| row.box_id);
-            gate(backend, &writer, *project, me).await?;
-            let row = writer
-                .mint_requirement(
-                    *area,
-                    NewRequirement {
-                        id: RequirementId::new(),
-                        body: body.as_str().to_owned(),
-                        rationale: rationale.as_str().to_owned(),
-                        priority: *priority,
-                        created_by: me,
-                        box_id,
-                        // MOD-118 M1 D12: the store refuses a parent out of reach, of another
-                        // area or withdrawn (MOD-149), and its sentence reaches the form.
-                        refines_id: *refines,
-                    },
-                )
-                .await?;
+                .into_iter()
+                .map(|row| (row.id, row.key));
+            // The store answers one row per element, and the batch is not empty.
+            let Some((id, key)) = rows.next() else {
+                return Err(StoreError::Constraint(requirement_batch_empty()));
+            };
             let landed = RequirementWrite::Minted {
-                id: row.id,
-                key: row.key,
+                id,
+                key,
+                split: rows.map(|(_, key)| key).collect(),
             };
             answer(backend, scope, WriteOutcome::Applied(landed)).await
         }
@@ -920,6 +941,88 @@ pub async fn serve(backend: &Backend, request: &StoreRequest) -> Result<StoreRep
             other.name()
         ))),
     }
+}
+
+/// MOD-118 M3 D12: the batch mint up to the store's call. Every input is checked first, in batch
+/// order (a blank body, an area not of its project, an `Earlier` index not before its element);
+/// then every distinct project's spec is read, and a project someone else owns refuses the batch
+/// before any spec is claimed; only then are the unowned ones claimed (MOD-39 blueprint F-9), so a
+/// refused batch claims nothing. The ids are minted here and an `Earlier` index becomes that
+/// element's id.
+async fn mint_batch(
+    backend: &Backend,
+    writer: &Writer,
+    batch: &[RequirementDraft],
+) -> Result<Vec<Requirement>> {
+    if batch.is_empty() {
+        return Err(StoreError::Constraint(requirement_batch_empty()));
+    }
+    // Each distinct project once, in the order the batch first names it, with its areas.
+    let mut projects: Vec<(ProjectId, Vec<RequirementAreaId>)> = Vec::new();
+    for (index, draft) in batch.iter().enumerate() {
+        refuse_blank_body(&draft.body)?;
+        // The area must be its project's: the gate checks `project`, so an area of another
+        // project would slip a write past that project's owner (blueprint F-7).
+        let at = match projects.iter().position(|(id, _)| *id == draft.project) {
+            Some(at) => at,
+            None => {
+                let areas = backend.requirement_areas(draft.project).await?;
+                projects.push((draft.project, areas.iter().map(|row| row.id).collect()));
+                projects.len() - 1
+            }
+        };
+        if !projects[at].1.contains(&draft.area) {
+            return Err(area_not_found(draft.area));
+        }
+        if let Refines::Earlier(earlier) = draft.refines
+            && earlier >= index
+        {
+            return Err(StoreError::Constraint(refines_a_later_element(earlier)));
+        }
+    }
+    let me = backend.this_user().await?;
+    let box_id = backend.box_info().await?.map(|row| row.box_id);
+    // Every spec read before any is claimed (MOD-39 F-9): a foreign owner anywhere refuses the
+    // batch with nothing claimed.
+    let mut unowned = Vec::new();
+    for (project, _) in &projects {
+        match writer.requirement_spec(*project).await? {
+            Some(spec) if spec.owner_id != me => {
+                return Err(StoreError::Constraint(not_the_maintainer(
+                    &project_label(backend, *project).await?,
+                )));
+            }
+            Some(_) => {}
+            None => unowned.push(*project),
+        }
+    }
+    for project in unowned {
+        gate_after_read(backend, writer, project, me, None).await?;
+    }
+    let ids: Vec<RequirementId> = batch.iter().map(|_| RequirementId::new()).collect();
+    let elements = batch
+        .iter()
+        .zip(&ids)
+        .map(|(draft, id)| {
+            let new = NewRequirement {
+                id: *id,
+                body: draft.body.as_str().to_owned(),
+                rationale: draft.rationale.as_str().to_owned(),
+                priority: draft.priority,
+                created_by: me,
+                box_id,
+                // The store refuses a parent out of reach, of another area or withdrawn
+                // (MOD-149), and its sentence reaches the view.
+                refines_id: match draft.refines {
+                    Refines::None => None,
+                    Refines::Existing(parent) => Some(parent),
+                    Refines::Earlier(earlier) => Some(ids[earlier]),
+                },
+            };
+            (draft.area, new)
+        })
+        .collect();
+    writer.mint_requirements(elements).await
 }
 
 /// The writer, or the refusal every requirement write answers offline.
@@ -1118,23 +1221,24 @@ async fn answer_citations(backend: &Backend, item: ItemId) -> Result<StoreReply>
 mod tests {
     use super::{
         BLANK_AREA_TITLE, BLANK_BODY, CITATIONS_NAME, DECIDING_KEY_NEEDED, DETAIL_NAME,
-        ItemCitations, READ_NAME, REQUEST_NAMES, RequirementDetail, RequirementText,
-        RequirementWrite, RequirementsSnapshot, decision_citation_not_cited,
+        ItemCitations, READ_NAME, REQUEST_NAMES, Refines, RequirementDetail, RequirementDraft,
+        RequirementText, RequirementWrite, RequirementsSnapshot, decision_citation_not_cited,
         decision_citation_stays, gate_after_read, is_citation_write, is_tab_write, matches_filter,
-        mint_refused, no_deciding_item, not_the_maintainer, requirement_of_another_project, serve,
-        written,
+        mint_refused, no_deciding_item, not_the_maintainer, refines_a_later_element,
+        requirement_of_another_project, serve, written,
     };
     use crate::store_worker::{self, StoreReply, StoreRequest};
     use chrono::TimeDelta;
     use htui_core::fixtures::{self, ids};
     use htui_core::model::{
         AppUser, CitationKind, CoverageState, ItemId, NewRequirement, NewRequirementArea, Priority,
-        ProjectId, RequirementAreaId, RequirementId, RequirementState, RequirementUpdate, Scope,
-        UserId, WorkspaceProject,
+        ProjectId, RequirementAreaId, RequirementFilter, RequirementId, RequirementSpec,
+        RequirementState, RequirementUpdate, Scope, UserId, WorkspaceProject,
     };
     use htui_core::store::{
         MemStore, ReadStore as _, StoreError, WriteStore as _, already_exists, invalid_area_code,
-        requirement_coverage_state, requirement_refines_outside_reach, requirement_withdrawn,
+        requirement_batch_empty, requirement_coverage_state, requirement_refines_outside_reach,
+        requirement_withdrawn,
     };
     use htui_store::{Backend, CacheStore, DATABASE_UNREACHABLE};
 
@@ -1226,14 +1330,31 @@ mod tests {
         area: RequirementAreaId,
         body: &str,
     ) -> StoreRequest {
-        StoreRequest::MintRequirement {
-            scope: scope.clone(),
+        batch(scope, vec![draft(project, area, body, Refines::None)])
+    }
+
+    /// One [`RequirementDraft`] with the tests' rationale and priority.
+    fn draft(
+        project: ProjectId,
+        area: RequirementAreaId,
+        body: &str,
+        refines: Refines,
+    ) -> RequirementDraft {
+        RequirementDraft {
             project,
             area,
             body: RequirementText::new(body),
             rationale: RequirementText::new("Because."),
             priority: Priority::Must,
-            refines: None,
+            refines,
+        }
+    }
+
+    /// The batch mint of `drafts` (MOD-118 M3 D12).
+    fn batch(scope: &Scope, drafts: Vec<RequirementDraft>) -> StoreRequest {
+        StoreRequest::MintRequirements {
+            scope: scope.clone(),
+            batch: drafts,
         }
     }
 
@@ -1244,15 +1365,15 @@ mod tests {
         area: RequirementAreaId,
         parent: RequirementId,
     ) -> StoreRequest {
-        StoreRequest::MintRequirement {
-            scope: scope.clone(),
-            project,
-            area,
-            body: RequirementText::new("A nested body."),
-            rationale: RequirementText::new("Because."),
-            priority: Priority::Must,
-            refines: Some(parent),
-        }
+        batch(
+            scope,
+            vec![draft(
+                project,
+                area,
+                "A nested body.",
+                Refines::Existing(parent),
+            )],
+        )
     }
 
     fn amend(scope: &Scope, id: RequirementId, expected: i32, deciding: &str) -> StoreRequest {
@@ -1575,12 +1696,13 @@ mod tests {
 
         let Ok(StoreReply::RequirementWritten {
             snapshot: Ok(after),
-            outcome: RequirementWrite::Minted { id, key },
+            outcome: RequirementWrite::Minted { id, key, split },
         }) = reply
         else {
             panic!("an applied nested mint answers `RequirementWritten`, got {reply:?}")
         };
         assert_eq!(key, "R-DRV-1.3", "after the fixture's two children");
+        assert!(split.is_empty(), "a one-element batch splits nothing");
         let row = after.requirement(id).expect("the minted row is held");
         assert_eq!(row.refines_id, Some(ids::REQ_DRV_1));
         let children: Vec<&str> = after
@@ -1600,7 +1722,7 @@ mod tests {
         let request = mint_under(&scope, ids::PROJECT_HTUI, ids::AREA_ENT, ids::REQ_DRV_1);
         match store_worker::serve(&backend, &request).await {
             StoreReply::Failed { request, message } => {
-                assert_eq!(request, "mint_requirement");
+                assert_eq!(request, "mint_requirements");
                 assert!(
                     message.contains(&requirement_refines_outside_reach("R-DRV-1")),
                     "{message}"
@@ -1793,6 +1915,7 @@ mod tests {
             RequirementWrite::Minted {
                 id: minted.id,
                 key: "R-ENT-3".to_owned(),
+                split: Vec::new(),
             }
         );
     }
@@ -1820,6 +1943,310 @@ mod tests {
         assert_eq!(
             keys(&after, ids::PROJECT_HTUI),
             ["R-ENT-1", "R-ENT-2", "R-STO-1"]
+        );
+    }
+
+    /// A Platform batch: the head in the scope row's `PLT`, then one part in `htui`'s `ENT` and
+    /// one in `agy`'s `DRV`, each refining the head (MOD-118 M3 D12).
+    fn platform_split(scope: &Scope) -> StoreRequest {
+        batch(
+            scope,
+            vec![
+                draft(
+                    ids::PROJECT_SCOPE_PLATFORM,
+                    ids::AREA_PLT,
+                    "Every tool halts cleanly.",
+                    Refines::None,
+                ),
+                draft(
+                    ids::PROJECT_HTUI,
+                    ids::AREA_ENT,
+                    "htui halts cleanly.",
+                    Refines::Earlier(0),
+                ),
+                draft(
+                    ids::PROJECT_AGY,
+                    ids::AREA_DRV,
+                    "agy halts cleanly.",
+                    Refines::Earlier(0),
+                ),
+            ],
+        )
+    }
+
+    /// The demo with `agy`'s spec owned by a stranger created after the fixture's user, so this
+    /// user is still `ids::USER` and maintains `htui` and the scope row only.
+    async fn agy_maintained_by_a_stranger() -> Backend {
+        let mut data = fixtures::demo_data();
+        let at = data
+            .users
+            .iter()
+            .map(|user| user.created_at)
+            .max()
+            .expect("the demo has a user")
+            + TimeDelta::days(1);
+        let stranger = UserId::new();
+        data.users.push(AppUser {
+            id: stranger,
+            name: "stranger".to_owned(),
+            email: None,
+            created_at: at,
+            updated_at: at,
+        });
+        data.requirement_specs.push(RequirementSpec {
+            project_id: ids::PROJECT_AGY,
+            owner_id: stranger,
+            preamble: String::new(),
+            version: 1,
+            updated_at: at,
+        });
+        let backend = Backend::memory(MemStore::from_demo(data));
+        assert_eq!(backend.this_user().await.ok(), Some(ids::USER));
+        backend
+    }
+
+    /// MOD-118 M3 D12: a batch lands whole; `Minted` names the head and the parts' keys in batch
+    /// order, and the re-read holds the parts under the head.
+    #[tokio::test]
+    async fn a_batch_answers_minted_with_the_head_and_its_split() {
+        let backend = demo();
+        let scope = platform_scope(&backend).await;
+
+        let reply = serve(&backend, &platform_split(&scope)).await;
+
+        let Ok(StoreReply::RequirementWritten {
+            snapshot: Ok(after),
+            outcome: RequirementWrite::Minted { id, key, split },
+        }) = reply
+        else {
+            panic!("an applied batch answers `RequirementWritten`, got {reply:?}")
+        };
+        assert_eq!(key, "W-PLT-2", "the head continues PLT's counter");
+        assert_eq!(split, ["R-ENT-3", "R-DRV-2"], "the parts, in batch order");
+        let head = after.requirement(id).expect("the head is held");
+        assert_eq!(head.key, "W-PLT-2");
+        assert_eq!(after.owner_of(id), Some(None), "the scope row's");
+        let refining: Vec<&str> = after.refinements(id).map(|row| row.key.as_str()).collect();
+        assert_eq!(refining, ["R-ENT-3", "R-DRV-2"], "the head's `⇢` rows");
+        let workspace = after.workspace.as_ref().expect("Platform has a scope row");
+        assert_eq!(
+            workspace.spec.as_ref().map(|spec| spec.owner_id),
+            Some(ids::USER),
+            "the batch claimed the scope row's spec"
+        );
+        let agy = after.project(ids::PROJECT_AGY).expect("agy");
+        assert_eq!(
+            agy.spec.as_ref().map(|spec| spec.owner_id),
+            Some(ids::USER),
+            "and agy's"
+        );
+    }
+
+    /// MOD-118 M3 D12: one element is `mint_requirement`'s mint, its `split` empty.
+    #[tokio::test]
+    async fn a_one_element_batch_is_a_plain_mint() {
+        let backend = demo();
+        let scope = platform_scope(&backend).await;
+
+        let reply = serve(
+            &backend,
+            &batch(
+                &scope,
+                vec![draft(
+                    ids::PROJECT_AGY,
+                    ids::AREA_DRV,
+                    "A third way.",
+                    Refines::Existing(ids::REQ_DRV_1),
+                )],
+            ),
+        )
+        .await;
+
+        let Ok(StoreReply::RequirementWritten {
+            snapshot: Ok(after),
+            outcome: RequirementWrite::Minted { id, key, split },
+        }) = reply
+        else {
+            panic!("an applied mint answers `RequirementWritten`, got {reply:?}")
+        };
+        assert_eq!(
+            key, "R-DRV-1.3",
+            "the fixture's child counter for R-DRV-1 is 2"
+        );
+        assert!(split.is_empty());
+        let row = after.requirement(id).expect("the minted row is held");
+        assert_eq!(row.refines_id, Some(ids::REQ_DRV_1));
+        assert_eq!(row.version, 1);
+    }
+
+    /// MOD-118 M3 D12, MOD-39 F-9: every spec is read before any is claimed, so a project someone
+    /// else maintains refuses the whole batch with the unowned scope row still unclaimed.
+    #[tokio::test]
+    async fn a_batch_with_a_foreign_maintained_project_claims_nothing() {
+        let backend = agy_maintained_by_a_stranger().await;
+        let scope = platform_scope(&backend).await;
+        let before = read(&backend, &scope).await;
+        assert_eq!(
+            before.workspace.as_ref().expect("a scope row").spec,
+            None,
+            "the scope row starts unclaimed"
+        );
+
+        let reply = serve(&backend, &platform_split(&scope)).await;
+
+        assert_eq!(
+            reply.err(),
+            Some(StoreError::Constraint(not_the_maintainer("agy")))
+        );
+        let after = read(&backend, &scope).await;
+        assert_eq!(
+            after.workspace.as_ref().expect("a scope row").spec,
+            None,
+            "the scope row's spec is still unclaimed"
+        );
+        assert_eq!(after, before, "nothing is minted or claimed");
+    }
+
+    /// MOD-118 M3 D12: an `Earlier` index refines only an element before its own.
+    #[tokio::test]
+    async fn an_earlier_index_not_before_its_element_is_refused() {
+        let backend = demo();
+        let scope = platform_scope(&backend).await;
+        let before = read(&backend, &scope).await;
+        let head = || {
+            draft(
+                ids::PROJECT_SCOPE_PLATFORM,
+                ids::AREA_PLT,
+                "Head.",
+                Refines::None,
+            )
+        };
+        let part = |earlier| {
+            draft(
+                ids::PROJECT_HTUI,
+                ids::AREA_ENT,
+                "Part.",
+                Refines::Earlier(earlier),
+            )
+        };
+        let cases = [
+            (vec![part(0)], 0, "itself, alone"),
+            (vec![head(), part(1)], 1, "itself"),
+            (vec![head(), part(2), head()], 2, "a later element"),
+            (vec![head(), part(7)], 7, "past the batch"),
+        ];
+        for (drafts, index, why) in cases {
+            let reply = serve(&backend, &batch(&scope, drafts)).await;
+            assert_eq!(
+                reply.err(),
+                Some(StoreError::Constraint(refines_a_later_element(index))),
+                "{why}"
+            );
+        }
+        assert_eq!(read(&backend, &scope).await, before, "nothing is written");
+    }
+
+    /// MOD-118 M3 D1, D12: a batch names at least one requirement.
+    #[tokio::test]
+    async fn an_empty_batch_is_refused() {
+        let backend = demo();
+        let scope = platform_scope(&backend).await;
+        let before = read(&backend, &scope).await;
+
+        let reply = serve(&backend, &batch(&scope, Vec::new())).await;
+
+        assert_eq!(
+            reply.err(),
+            Some(StoreError::Constraint(requirement_batch_empty()))
+        );
+        assert_eq!(read(&backend, &scope).await, before);
+    }
+
+    /// MOD-118 M3 D1: a store refusal of a later element rolls the batch back: a part in
+    /// `vulkan-tutorials`, outside Platform, cannot refine the head, and the head is not left
+    /// behind, nor its number used.
+    #[tokio::test]
+    async fn a_store_refusal_mid_batch_leaves_nothing() {
+        let backend = demo();
+        let scope = platform_scope(&backend).await;
+        let Ok(StoreReply::RequirementWritten {
+            outcome: RequirementWrite::Area { id: gfx, .. },
+            ..
+        }) = serve(
+            &backend,
+            &create_area(&scope, ids::PROJECT_VULKAN, "GFX", "Graphics"),
+        )
+        .await
+        else {
+            panic!("vulkan-tutorials gets an area")
+        };
+        let before = read(&backend, &scope).await;
+
+        let reply = serve(
+            &backend,
+            &batch(
+                &scope,
+                vec![
+                    draft(
+                        ids::PROJECT_SCOPE_PLATFORM,
+                        ids::AREA_PLT,
+                        "Head.",
+                        Refines::None,
+                    ),
+                    draft(
+                        ids::PROJECT_VULKAN,
+                        gfx,
+                        "Out of reach.",
+                        Refines::Earlier(0),
+                    ),
+                ],
+            ),
+        )
+        .await;
+
+        assert_eq!(
+            reply.err(),
+            Some(StoreError::Constraint(requirement_refines_outside_reach(
+                "W-PLT-2"
+            )))
+        );
+        let after = read(&backend, &scope).await;
+        let held: Vec<&str> = after
+            .workspace
+            .as_ref()
+            .expect("a scope row")
+            .requirements
+            .iter()
+            .map(|row| row.key.as_str())
+            .collect();
+        assert_eq!(held, ["W-PLT-1", "W-PLT-1.1"], "no head is left behind");
+        assert_eq!(
+            backend
+                .requirements(ids::PROJECT_VULKAN, &RequirementFilter::default())
+                .await
+                .expect("a memory read"),
+            Vec::new(),
+            "no part either"
+        );
+        let next = serve(
+            &backend,
+            &mint(&scope, ids::PROJECT_SCOPE_PLATFORM, ids::AREA_PLT, "Next."),
+        )
+        .await;
+        let Ok(StoreReply::RequirementWritten {
+            outcome: RequirementWrite::Minted { key, .. },
+            ..
+        }) = next
+        else {
+            panic!("a later mint applies, got {next:?}")
+        };
+        assert_eq!(key, "W-PLT-2", "the refused batch moved no counter");
+        assert_eq!(
+            before
+                .workspace
+                .as_ref()
+                .map(|entry| entry.requirements.len()),
+            Some(2)
         );
     }
 
@@ -1969,6 +2396,7 @@ mod tests {
         let outcome = RequirementWrite::Minted {
             id: ids::REQ_ENT_2,
             key: "R-ENT-2".to_owned(),
+            split: Vec::new(),
         };
 
         let reply = written(
@@ -2398,14 +2826,16 @@ mod tests {
             workspace_id: ids::WORKSPACE_PLATFORM,
             project_ids: vec![ids::PROJECT_HTUI],
         };
-        let request = StoreRequest::MintRequirement {
+        let request = StoreRequest::MintRequirements {
             scope,
-            project: ids::PROJECT_HTUI,
-            area: ids::AREA_ENT,
-            body: RequirementText::new("secret body"),
-            rationale: RequirementText::new("private why"),
-            priority: Priority::Later,
-            refines: None,
+            batch: vec![RequirementDraft {
+                project: ids::PROJECT_HTUI,
+                area: ids::AREA_ENT,
+                body: RequirementText::new("secret body"),
+                rationale: RequirementText::new("private why"),
+                priority: Priority::Later,
+                refines: Refines::None,
+            }],
         };
 
         let shown = format!("{request:?}");
@@ -2471,6 +2901,7 @@ mod tests {
             RequirementWrite::Minted {
                 id: ids::REQ_ENT_1,
                 key: "R-ENT-1".to_owned(),
+                split: Vec::new(),
             },
             RequirementWrite::Amended {
                 id: ids::REQ_ENT_1,
@@ -2587,20 +3018,18 @@ mod tests {
                 "agy"
             };
             assert!(
-                mint_refused(&message, slug, ids::AREA_ENT, None),
+                mint_refused(&message, &[(slug, ids::AREA_ENT, None)]),
                 "{why}: {message}"
             );
         }
 
         assert!(!mint_refused(
             "store unreachable: connection reset",
-            "htui",
-            ids::AREA_ENT,
-            None
+            &[("htui", ids::AREA_ENT, None)]
         ));
         let theirs = StoreError::Constraint(not_the_maintainer("agy")).to_string();
         assert!(
-            !mint_refused(&theirs, "htui", ids::AREA_ENT, None),
+            !mint_refused(&theirs, &[("htui", ids::AREA_ENT, None)]),
             "another project's gate"
         );
     }
@@ -2649,18 +3078,128 @@ mod tests {
                 panic!("{why}: the mint is refused")
             };
             assert!(
-                mint_refused(&message, "htui", area, Some(named)),
+                mint_refused(&message, &[("htui", area, Some(named))]),
                 "{why}: {message}"
             );
             assert!(
-                !mint_refused(&message, "htui", area, Some(("R-STO-1", "STO"))),
+                !mint_refused(&message, &[("htui", area, Some(("R-STO-1", "STO")))]),
                 "{why}: another parent's"
             );
             assert!(
-                !mint_refused(&message, "htui", area, None),
+                !mint_refused(&message, &[("htui", area, None)]),
                 "{why}: top-level"
             );
         }
+    }
+
+    /// MOD-118 M3 D12: every refusal `serve` gives a batch before its insert is recognised from
+    /// the batch's parts, whichever element it names; one naming an element the parts do not hold
+    /// is not.
+    #[tokio::test]
+    async fn mint_refused_knows_every_pre_insert_refusal() {
+        let backend = demo();
+        let scope = platform_scope(&backend).await;
+        let foreign = agy_maintained_by_a_stranger().await;
+        let head = || {
+            draft(
+                ids::PROJECT_SCOPE_PLATFORM,
+                ids::AREA_PLT,
+                "Head.",
+                Refines::None,
+            )
+        };
+        let cases = [
+            ("an empty batch", &backend, Vec::new(), Vec::new()),
+            (
+                "a blank body in a part",
+                &backend,
+                vec![
+                    head(),
+                    draft(ids::PROJECT_HTUI, ids::AREA_ENT, " ", Refines::Earlier(0)),
+                ],
+                vec![
+                    ("platform", ids::AREA_PLT, None),
+                    ("htui", ids::AREA_ENT, None),
+                ],
+            ),
+            (
+                "a part's area of another project",
+                &backend,
+                vec![
+                    head(),
+                    draft(
+                        ids::PROJECT_AGY,
+                        ids::AREA_ENT,
+                        "Part.",
+                        Refines::Earlier(0),
+                    ),
+                ],
+                vec![
+                    ("platform", ids::AREA_PLT, None),
+                    ("agy", ids::AREA_ENT, None),
+                ],
+            ),
+            (
+                "an index not before its element",
+                &backend,
+                vec![
+                    head(),
+                    draft(
+                        ids::PROJECT_HTUI,
+                        ids::AREA_ENT,
+                        "Part.",
+                        Refines::Earlier(1),
+                    ),
+                ],
+                vec![
+                    ("platform", ids::AREA_PLT, None),
+                    ("htui", ids::AREA_ENT, None),
+                ],
+            ),
+            (
+                "a part's project maintained by someone else",
+                &foreign,
+                vec![
+                    head(),
+                    draft(
+                        ids::PROJECT_AGY,
+                        ids::AREA_DRV,
+                        "Part.",
+                        Refines::Earlier(0),
+                    ),
+                ],
+                vec![
+                    ("platform", ids::AREA_PLT, None),
+                    ("agy", ids::AREA_DRV, None),
+                ],
+            ),
+        ];
+        for (why, backend, drafts, parts) in cases {
+            let request = batch(&scope, drafts);
+            let StoreReply::Failed {
+                request: name,
+                message,
+            } = store_worker::serve(backend, &request).await
+            else {
+                panic!("{why}: the batch is refused")
+            };
+            assert_eq!(name, "mint_requirements");
+            assert!(mint_refused(&message, &parts), "{why}: {message}");
+            // A blank body names no element; the other part refusals name the part.
+            if let [head, _] = parts.as_slice()
+                && message != super::blank_body().to_string()
+            {
+                assert!(
+                    !mint_refused(&message, &[*head]),
+                    "{why}: the head alone does not name it"
+                );
+            }
+        }
+
+        assert!(!mint_refused(
+            "store unreachable: connection reset",
+            &[("htui", ids::AREA_ENT, None)]
+        ));
     }
 
     #[tokio::test]

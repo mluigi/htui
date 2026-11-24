@@ -30,10 +30,10 @@ use htui_core::model::{
     ItemSummary, KeyQualifier, LinkGraph, LiveView, McpServerId, McpServerPatch, NewFollowUp,
     NewPersona, Note, PermissionId, Persona, PersonaId, PersonaPatch, PhaseId, PhasePatch,
     Priority, ProjectId, ProjectPatch, ProjectRef, ProjectType, RelayView, RepoId, RepoPatch,
-    RequirementAreaId, RequirementId, RunCommandId, RunStatus, RunSummary, Scope, SessionEvent,
-    SkillId, SkillPatch, SpecChanges, StepGraphId, StepGraphPatch, StepId, StopMode,
-    TIMESTAMPTZ_DIGITS, ToolCallCount, WaitingPermission, WorkspaceId, WorkspacePatch,
-    WorkspaceRunCounts, WorkspaceStop, WorkspaceSummary,
+    RequirementId, RunCommandId, RunStatus, RunSummary, Scope, SessionEvent, SkillId, SkillPatch,
+    SpecChanges, StepGraphId, StepGraphPatch, StepId, StopMode, TIMESTAMPTZ_DIGITS, ToolCallCount,
+    WaitingPermission, WorkspaceId, WorkspacePatch, WorkspaceRunCounts, WorkspaceStop,
+    WorkspaceSummary,
 };
 use htui_core::model::{
     CatalogueUpdateReport, ComponentCatalogueState, ComponentId, ComponentKind, ComponentKindId,
@@ -83,7 +83,8 @@ use crate::prompt_settings::{self, SettingsSnapshot};
 use crate::queue_overview;
 use crate::queue_settings::{self, QueueSettingsSnapshot};
 use crate::requirements::{
-    self, ItemCitations, RequirementDetail, RequirementText, RequirementWrite, RequirementsSnapshot,
+    self, ItemCitations, RequirementDetail, RequirementDraft, RequirementText, RequirementWrite,
+    RequirementsSnapshot,
 };
 use crate::run_worker::{LiveChats, RunRuntime, RunServed, TuiRuns as _};
 use crate::secrets_settings::{self, IdentityEntry, Redacted, SecretCheck, SecretsSnapshot};
@@ -1543,24 +1544,17 @@ pub enum StoreRequest {
         /// The title as typed; the worker trims it.
         title: String,
     },
-    /// `mint_requirement`, gated. The worker mints the id and fills `created_by` and `box_id`.
-    /// Answered with [`StoreReply::RequirementWritten`] when it applied (MOD-59).
-    MintRequirement {
+    /// `mint_requirements` (MOD-118 M3 D12): one or more requirements in one transaction, gated
+    /// on every project the batch names. The worker refuses an empty batch, a blank body, an area
+    /// not of its project and an `Earlier` index not before its element, then reads every
+    /// project's spec and refuses a foreign owner before claiming any unowned one; it mints the
+    /// ids and fills `created_by` and `box_id`. Answered with [`StoreReply::RequirementWritten`]
+    /// when it applied (MOD-59), its `Minted` naming the first row and the others' keys.
+    MintRequirements {
         /// The scope the reply re-reads.
         scope: Scope,
-        /// The area's project: the one the gate checks (MOD-39 blueprint F-7).
-        project: ProjectId,
-        /// The area the requirement is minted in; must be one of `project`'s.
-        area: RequirementAreaId,
-        /// The body.
-        body: RequirementText,
-        /// The rationale.
-        rationale: RequirementText,
-        /// The priority.
-        priority: Priority,
-        /// MOD-118 M1 D12: the requirement it nests under (`NewRequirement::refines_id`); `None`
-        /// mints top-level in `area`.
-        refines: Option<RequirementId>,
+        /// The elements, in the order they are minted.
+        batch: Vec<RequirementDraft>,
     },
     /// `amend_requirement` at `expected_version`, gated; `deciding` is the typed item key (plan
     /// P6). Answered with [`StoreReply::RequirementWritten`] when it applied (MOD-59),
@@ -2109,7 +2103,7 @@ impl StoreRequest {
             Self::RequirementDetail(..) => "requirement_detail",
             Self::ItemRequirements(..) => "item_requirements",
             Self::CreateRequirementArea { .. } => "create_requirement_area",
-            Self::MintRequirement { .. } => "mint_requirement",
+            Self::MintRequirements { .. } => "mint_requirements",
             Self::AmendRequirement { .. } => "amend_requirement",
             Self::WithdrawRequirement { .. } => "withdraw_requirement",
             Self::CiteRequirement { .. } => "cite_requirement",
@@ -3669,7 +3663,7 @@ async fn try_serve(backend: &Backend, request: &StoreRequest) -> StoreResult<Sto
         | StoreRequest::RequirementDetail(..)
         | StoreRequest::ItemRequirements(..)
         | StoreRequest::CreateRequirementArea { .. }
-        | StoreRequest::MintRequirement { .. }
+        | StoreRequest::MintRequirements { .. }
         | StoreRequest::AmendRequirement { .. }
         | StoreRequest::WithdrawRequirement { .. }
         | StoreRequest::CiteRequirement { .. }

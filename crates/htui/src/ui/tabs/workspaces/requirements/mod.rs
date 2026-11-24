@@ -54,8 +54,8 @@ use crate::app::{Action, Ctx, Handled, RevealTarget};
 use crate::keys::{Act, Hint, HintSpec, KeyChord, Keys, Stack, is_plain, views};
 use crate::requirements::{
     BLANK_AREA_TITLE, BLANK_BODY, DECIDING_KEY_NEEDED, DETAIL_NAME, MINT_NAME, READ_NAME,
-    REQUEST_NAMES, RequirementDetail, RequirementText, RequirementWrite, RequirementsSnapshot,
-    is_tab_write, mint_refused, not_the_maintainer,
+    REQUEST_NAMES, Refines, RequirementDetail, RequirementDraft, RequirementText, RequirementWrite,
+    RequirementsSnapshot, is_tab_write, mint_refused, not_the_maintainer,
 };
 use crate::store_worker::{StoreReply, StoreRequest};
 use crate::ui::kit::empty::{self, NextStep};
@@ -987,14 +987,19 @@ impl RequirementsView {
                         area,
                         refines,
                         ..
-                    } => StoreRequest::MintRequirement {
+                    } => StoreRequest::MintRequirements {
                         scope,
-                        project: *project,
-                        area: *area,
-                        body: RequirementText::new(body),
-                        rationale,
-                        priority,
-                        refines: refines.as_ref().map(|(id, _)| *id),
+                        // MOD-118 M3 D12: the form's one requirement is a one-element batch.
+                        batch: vec![RequirementDraft {
+                            project: *project,
+                            area: *area,
+                            body: RequirementText::new(body),
+                            rationale,
+                            priority,
+                            refines: refines
+                                .as_ref()
+                                .map_or(Refines::None, |(id, _)| Refines::Existing(*id)),
+                        }],
                     },
                     FormTarget::Amend {
                         id,
@@ -1087,7 +1092,7 @@ impl RequirementsView {
         }
         let (landed, row) = match outcome {
             RequirementWrite::Area { id, code } => (format!("added area {code}"), Row::Area(*id)),
-            RequirementWrite::Minted { id, key } => {
+            RequirementWrite::Minted { id, key, .. } => {
                 (format!("minted {key}"), Row::Requirement(*id))
             }
             RequirementWrite::Amended { id, key, version } => (
@@ -1234,7 +1239,7 @@ impl RequirementsView {
         let parent = refines
             .as_ref()
             .map(|(_, key)| (key.as_str(), code.as_str()));
-        mint_refused(message, &self.label(*project), *area, parent)
+        mint_refused(message, &[(&self.label(*project), *area, parent)])
     }
 
     /// A `RequirementsStale` over the write in flight (the old tab's `stale`).
@@ -1935,7 +1940,8 @@ pub(crate) mod tests {
     use crate::app::{Action, Ctx, Emit, Handled, RevealTarget, TopBarState};
     use crate::keys::{Keys, views};
     use crate::requirements::{
-        self, READ_NAME, RequirementWrite, RequirementsSnapshot, not_the_maintainer,
+        self, READ_NAME, Refines, RequirementDraft, RequirementWrite, RequirementsSnapshot,
+        not_the_maintainer,
     };
     use crate::store_worker::{Origin, StoreReply, StoreRequest};
     use crate::ui::TextField;
@@ -2104,7 +2110,7 @@ pub(crate) mod tests {
         save(bench, view);
         let sent = bench.emit.take();
         let sent = requests(&sent);
-        let [request @ StoreRequest::MintRequirement { .. }] = sent.as_slice() else {
+        let [request @ StoreRequest::MintRequirements { .. }] = sent.as_slice() else {
             panic!("the mint went out: {sent:?}")
         };
         request.name()
@@ -2501,6 +2507,7 @@ pub(crate) mod tests {
                 outcome: RequirementWrite::Minted {
                     id,
                     key: "R-ENT-3".to_owned(),
+                    split: Vec::new(),
                 },
             },
         );
@@ -2521,6 +2528,7 @@ pub(crate) mod tests {
         let minted = RequirementWrite::Minted {
             id: RequirementId::new(),
             key: "R-ENT-3".to_owned(),
+            split: Vec::new(),
         };
         bench.reply(
             &mut view,
@@ -2655,6 +2663,7 @@ pub(crate) mod tests {
                 outcome: RequirementWrite::Minted {
                     id: RequirementId::new(),
                     key: "R-ENT-1.1".to_owned(),
+                    split: Vec::new(),
                 },
             },
         );
@@ -2817,10 +2826,14 @@ pub(crate) mod tests {
         assert!(
             matches!(
                 requests(&sent).as_slice(),
-                [StoreRequest::MintRequirement { project, area, refines: Some(parent), .. }]
-                    if *project == ids::PROJECT_AGY
-                        && *area == ids::AREA_DRV
-                        && *parent == ids::REQ_DRV_1
+                [StoreRequest::MintRequirements { batch, .. }]
+                    if matches!(
+                        batch.as_slice(),
+                        [RequirementDraft { project, area, refines: Refines::Existing(parent), .. }]
+                            if *project == ids::PROJECT_AGY
+                                && *area == ids::AREA_DRV
+                                && *parent == ids::REQ_DRV_1
+                    )
             ),
             "{sent:?}"
         );
@@ -2835,8 +2848,12 @@ pub(crate) mod tests {
         assert!(
             matches!(
                 requests(&sent).as_slice(),
-                [StoreRequest::MintRequirement { area, refines: None, .. }]
-                    if *area == ids::AREA_DRV
+                [StoreRequest::MintRequirements { batch, .. }]
+                    if matches!(
+                        batch.as_slice(),
+                        [RequirementDraft { area, refines: Refines::None, .. }]
+                            if *area == ids::AREA_DRV
+                    )
             ),
             "{sent:?}"
         );
