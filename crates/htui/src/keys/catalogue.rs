@@ -1033,6 +1033,9 @@ pub enum Act {
     TargetsProbe,
     /// `settings.targets.retire`: ask to retire the selected target (MOD-44 M3 P41, P43).
     TargetsRetire,
+    /// `requirements.toggle_view`: the requirements sub-tab between its tree and its graph
+    /// (MOD-118 M2 D8).
+    RequirementsToggleView,
 }
 
 impl Act {
@@ -2180,6 +2183,15 @@ pub static CATALOGUE: &[ActionSpec] = &[
         "open",
         &["enter"],
         "go to",
+    ),
+    // MOD-118 M2 D8: workspaces/requirements/mod.rs, `v` turns the sub-tab between its tree and
+    // its graph, with either pane focused.
+    row(
+        Act::RequirementsToggleView,
+        Requirements,
+        "toggle_view",
+        &["v"],
+        "tree / graph",
     ),
     // MOD-115 M2 D7: requirements/forms.rs:325-333, the priority's `m`/`l` (once `FIXED`).
     row(
@@ -3372,6 +3384,7 @@ mod tests {
         Act::RequirementsOpen,
         Act::TargetsProbe,
         Act::TargetsRetire,
+        Act::RequirementsToggleView,
     ];
 
     /// `act`'s index in [`ALL`]. No wildcard arm: a new variant fails to compile here until it is
@@ -3653,6 +3666,7 @@ mod tests {
             Act::RequirementsOpen => 272,
             Act::TargetsProbe => 273,
             Act::TargetsRetire => 274,
+            Act::RequirementsToggleView => 275,
         }
     }
 
@@ -3766,7 +3780,8 @@ mod tests {
         // MOD-117 M2 D15 (T6): `workspaces.update_catalogue`, 272.
         // MOD-118 M1 D9: `requirements.open`, 273.
         // MOD-44 M3 P43: settings.targets, 275.
-        assert_eq!(CATALOGUE.len(), 275);
+        // MOD-118 M2 D8: `requirements.toggle_view`, 276.
+        assert_eq!(CATALOGUE.len(), 276);
         let acts: HashSet<Act> = CATALOGUE.iter().map(|row| row.act).collect();
         assert_eq!(acts.len(), CATALOGUE.len(), "an act has two rows");
         for row in CATALOGUE {
