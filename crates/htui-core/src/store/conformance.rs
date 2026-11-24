@@ -60,8 +60,9 @@ use crate::model::{
     command_patch_refusal, new_command_refusal,
 };
 use crate::model::{
-    BoxKind, BoxRecord, NewChildBox, NewTarget, OsFamily, ResolvedTarget, StepGraph, Target,
-    TargetEdit, TargetId, TargetKind, TargetProbe, TargetProbeOutcome, TargetSource, TargetStatus,
+    BoxKind, BoxRecord, NewChildBox, NewRemoteBox, NewTarget, OsFamily, ResolvedTarget, StepGraph,
+    Target, TargetEdit, TargetId, TargetKind, TargetProbe, TargetProbeOutcome, TargetSource,
+    TargetStatus,
 };
 use crate::model::{CAPTURE_KEY, CAPTURE_POSITION, NewOwnerDocument, Project, StepRole};
 use crate::model::{
@@ -124,9 +125,10 @@ use crate::store::traits::{
 };
 use crate::store::traits::{
     DEFAULT_TARGET_CLEAR_NEEDS_A_TOKEN, box_bound_to_other_target, box_hostname_is_blank,
-    box_not_a_child_of, box_target_refused, child_box_needs_a_machine, target_bound_elsewhere,
-    target_built_in, target_has_runs, target_in_use, target_locator_refused, target_name_refused,
-    target_name_taken, target_retired, target_takes_no_container,
+    box_not_a_child_of, box_not_a_remote, box_target_is_remote, box_target_refused,
+    child_box_needs_a_machine, target_bound_elsewhere, target_built_in, target_has_runs,
+    target_in_use, target_locator_refused, target_name_refused, target_name_taken, target_retired,
+    target_takes_no_container, target_takes_no_machine,
 };
 use crate::store::traits::{
     MAX_PARENT_DEPTH, parent_cycle, parent_too_deep, second_canonical, second_parent,
@@ -693,6 +695,11 @@ pub const CASES: &[&str] = &[
     "record_target_probe_refusals_write_nothing",
     // MOD-44 R1 C-M1: changing a target's locator clears its recorded probe and image digest.
     "edit_target_locator_change_clears_probe",
+    // MOD-131 M1 T1: remote boxes, the prober and the optional digest (P9)
+    "bind_remote_box_creates_binds_and_refuses",
+    "record_target_probe_on_ssh_takes_no_digest",
+    "record_target_probe_needs_a_digest_and_a_known_prober",
+    "remote_boxes_stay_out_of_dispatch",
 ];
 
 /// Runs one case by name against an already-loaded store.
@@ -2240,6 +2247,18 @@ async fn run_case_inline<S: WriteStore>(name: &str, store: &S) {
         }
         "edit_target_locator_change_clears_probe" => {
             boxed(edit_target_locator_change_clears_probe, store).await;
+        }
+        "bind_remote_box_creates_binds_and_refuses" => {
+            boxed(bind_remote_box_creates_binds_and_refuses, store).await;
+        }
+        "record_target_probe_on_ssh_takes_no_digest" => {
+            boxed(record_target_probe_on_ssh_takes_no_digest, store).await;
+        }
+        "record_target_probe_needs_a_digest_and_a_known_prober" => {
+            boxed(record_target_probe_needs_a_digest_and_a_known_prober, store).await;
+        }
+        "remote_boxes_stay_out_of_dispatch" => {
+            boxed(remote_boxes_stay_out_of_dispatch, store).await;
         }
         other => panic!("unknown conformance case `{other}`; CASES and run_case disagree"),
     }
@@ -50275,11 +50294,12 @@ fn probed(
     TargetProbe {
         target,
         at,
+        by: ids::BOX,
         outcome: TargetProbeOutcome::Probed {
             child: box_probe(child, at, tools, spec),
             os_family: OsFamily::Linux,
             arch: format!("arch-{spec}"),
-            image_digest: image_digest_of(spec),
+            image_digest: Some(image_digest_of(spec)),
         },
     }
 }
@@ -50289,6 +50309,7 @@ fn failed(target: TargetId, at: DateTime<Utc>, error: &str) -> TargetProbe {
     TargetProbe {
         target,
         at,
+        by: ids::BOX,
         outcome: TargetProbeOutcome::Failed {
             error: error.to_owned(),
         },
@@ -50349,12 +50370,19 @@ async fn record_target_probe_fills_the_child_box_and_the_target<S: WriteStore>(s
     assert_eq!(
         Target {
             probed_at: None,
+            probed_by: None,
             image_digest: None,
             updated_at: target.updated_at,
             ..written.clone()
         },
         target,
-        "{CASE}: a probe writes probed_at, probe_error, image_digest and updated_at only"
+        "{CASE}: a probe writes probed_at, probed_by, probe_error, image_digest and updated_at \
+         only"
+    );
+    assert_eq!(
+        written.probed_by,
+        Some(ids::BOX),
+        "{CASE}: probed_by is the box that ran the probe (MOD-131 M1, P9)"
     );
     assert_eq!(
         store.target(target.id).await.expect(CASE),
@@ -50590,8 +50618,10 @@ async fn record_target_probe_refusals_write_nothing<S: WriteStore>(store: &S) {
             "worst",
         );
         if let TargetProbeOutcome::Probed { image_digest, .. } = &mut probe.outcome {
-            *image_digest = "sha256:NOT-HEX".to_owned();
+            *image_digest = Some("sha256:NOT-HEX".to_owned());
         }
+        // And a prober naming no box, the last refusal (MOD-131 M1, P9).
+        probe.by = BoxId::new();
         probe
     };
 
@@ -50658,7 +50688,7 @@ async fn record_target_probe_refusals_write_nothing<S: WriteStore>(store: &S) {
         } = &mut probe.outcome
         {
             box_probe.box_id = child;
-            image_digest.clone_from(&digest);
+            *image_digest = Some(digest.clone());
         }
         constraint_exactly(
             CASE,
@@ -50743,6 +50773,493 @@ async fn record_target_probe_refusals_write_nothing<S: WriteStore>(store: &S) {
         store.targets().await.expect(CASE),
         targets,
         "{CASE}: no refusal wrote a target"
+    );
+}
+
+/// An `ssh` target named `name` bound to a fresh remote box registered under the fixture box
+/// (MOD-131 M1, P9).
+async fn bound_ssh_target<S: WriteStore>(store: &S, case: &str, name: &str) -> (Target, BoxId) {
+    let target = store
+        .create_target(new_target(name, TargetKind::Ssh, json!({})))
+        .await
+        .expect(case);
+    let remote = BoxId::new();
+    let bound = store
+        .bind_remote_box(NewRemoteBox {
+            id: remote,
+            owner: ids::BOX,
+            hostname: format!("{name} host"),
+            os_family: OsFamily::Linux,
+            target: target.id,
+        })
+        .await
+        .expect(case);
+    (bound.target, remote)
+}
+
+/// MOD-131 M1 (P9): `bind_remote_box` registers a new machine box with the owner's user, the
+/// given `os_family`, no parent and nothing probed, and binds the `ssh` target to it; a repeat
+/// on the same id answers the same pair and writes nothing. Each refusal fires in its order and
+/// writes nothing: a blank or NUL hostname, an unknown or retired target, a kind other than
+/// `ssh`, an unknown owner, a target bound to another box, and a stored id (this box, a
+/// container, another target's remote box): no box is reused.
+async fn bind_remote_box_creates_binds_and_refuses<S: WriteStore>(store: &S) {
+    const CASE: &str = "bind_remote_box_creates_binds_and_refuses";
+    let machine = fixture_box_row(store, CASE).await;
+    let ssh = store
+        .create_target(new_target("far ssh", TargetKind::Ssh, json!({})))
+        .await
+        .expect(CASE);
+    let spare = store
+        .create_target(new_target("spare ssh", TargetKind::Ssh, json!({})))
+        .await
+        .expect(CASE);
+    let retired = store
+        .create_target(new_target("old ssh", TargetKind::Ssh, json!({})))
+        .await
+        .expect(CASE);
+    let retired = match store
+        .retire_target(retired.id, retired.updated_at)
+        .await
+        .expect(CASE)
+    {
+        CasOutcome::Applied(row) => row,
+        other => panic!("{CASE}: retiring an unused target applies, got {other:?}"),
+    };
+    let (docker, container) = bound_docker_target(store, CASE, "near docker").await;
+    let remote = BoxId::new();
+    let bind = |id: BoxId, owner: BoxId, target: TargetId| NewRemoteBox {
+        id,
+        owner,
+        hostname: "far-host".to_owned(),
+        os_family: OsFamily::Linux,
+        target,
+    };
+
+    let first = store
+        .bind_remote_box(bind(remote, ids::BOX, ssh.id))
+        .await
+        .expect(CASE);
+    let row = &first.child;
+    assert_eq!(row.id, remote, "{CASE}");
+    assert_eq!(row.kind, BoxKind::Machine, "{CASE}: a remote is a machine");
+    assert_eq!(row.parent_box_id, None, "{CASE}: with no parent");
+    assert_eq!(
+        row.user_id, machine.user_id,
+        "{CASE}: the owner's user (P9)"
+    );
+    assert_eq!(row.hostname, "far-host", "{CASE}: the caller's hostname");
+    assert_eq!(
+        row.os_family,
+        Some(OsFamily::Linux),
+        "{CASE}: the os_family given"
+    );
+    assert_eq!(
+        (
+            row.os_version.as_str(),
+            row.arch.as_str(),
+            row.htui_version.as_str()
+        ),
+        ("", "", ""),
+        "{CASE}: nothing probed"
+    );
+    assert!(
+        row.probed_tags.is_empty() && row.declared_tags.is_empty(),
+        "{CASE}: no tags"
+    );
+    assert_eq!(row.edit_version, 0, "{CASE}: never edited");
+    assert_eq!(row.last_probed_at, None, "{CASE}: never probed");
+    assert_eq!(
+        Target {
+            box_id: None,
+            updated_at: ssh.updated_at,
+            ..first.target.clone()
+        },
+        ssh,
+        "{CASE}: binding moves box_id and updated_at only"
+    );
+    assert_eq!(
+        first.target.box_id,
+        Some(remote),
+        "{CASE}: the target is bound to the remote box"
+    );
+    assert_eq!(
+        store.target(ssh.id).await.expect(CASE),
+        first.target,
+        "{CASE}: target() reads the binding"
+    );
+    let listed = store.boxes().await.expect(CASE);
+    assert_eq!(
+        listed
+            .iter()
+            .find(|record| record.row.id == remote)
+            .map(|record| &record.row),
+        Some(&first.child),
+        "{CASE}: boxes() lists the remote box as written"
+    );
+
+    // A repeat answers the same pair and writes nothing.
+    let again = store
+        .bind_remote_box(bind(remote, ids::BOX, ssh.id))
+        .await
+        .expect(CASE);
+    assert_eq!(again, first, "{CASE}: a repeat answers the same pair");
+    assert_eq!(
+        store.boxes().await.expect(CASE),
+        listed,
+        "{CASE}: a repeat writes no box"
+    );
+
+    // 1. A blank hostname or a NUL in it, before the target is read.
+    let unknown_target = TargetId::new();
+    for (hostname, sentence) in [
+        ("", box_hostname_is_blank()),
+        ("  ", box_hostname_is_blank()),
+        ("far\u{0}", has_nul("box.hostname")),
+    ] {
+        constraint_exactly(
+            CASE,
+            store
+                .bind_remote_box(NewRemoteBox {
+                    hostname: hostname.to_owned(),
+                    ..bind(BoxId::new(), ids::BOX, unknown_target)
+                })
+                .await,
+            &sentence,
+            &format!("the hostname {hostname:?}"),
+        );
+    }
+    // 2. An unknown target, then a retired one.
+    match store
+        .bind_remote_box(bind(BoxId::new(), BoxId::new(), unknown_target))
+        .await
+    {
+        Err(StoreError::NotFound { entity, id }) => {
+            assert_eq!(
+                (entity, id),
+                ("target", unknown_target.to_string()),
+                "{CASE}"
+            );
+        }
+        other => panic!("{CASE}: an unknown target is NotFound, got {other:?}"),
+    }
+    constraint_exactly(
+        CASE,
+        store
+            .bind_remote_box(bind(BoxId::new(), BoxId::new(), retired.id))
+            .await,
+        &target_retired(&retired.name),
+        "a retired target",
+    );
+    // 3. A kind other than ssh, before the owner is read.
+    for (target, name, kind) in [
+        (docker.id, docker.name.as_str(), TargetKind::Docker),
+        (
+            seed::LOCAL_TARGET_ID,
+            seed::LOCAL_TARGET_NAME,
+            TargetKind::Local,
+        ),
+    ] {
+        constraint_exactly(
+            CASE,
+            store
+                .bind_remote_box(bind(BoxId::new(), BoxId::new(), target))
+                .await,
+            &target_takes_no_machine(name, kind),
+            &format!("a {kind} target"),
+        );
+    }
+    // 4. An unknown owner.
+    let nowhere = BoxId::new();
+    constraint_exactly(
+        CASE,
+        store
+            .bind_remote_box(bind(BoxId::new(), nowhere, spare.id))
+            .await,
+        &references_no_row("owner", nowhere, "box"),
+        "an unknown owner",
+    );
+    // 5. A target bound to another box, even when the id is stored too.
+    for id in [BoxId::new(), ids::BOX] {
+        constraint_exactly(
+            CASE,
+            store.bind_remote_box(bind(id, ids::BOX, ssh.id)).await,
+            &target_bound_elsewhere(&ssh.name, remote),
+            "a target bound to another remote",
+        );
+    }
+    // 6. A stored id: this box, a container, another target's remote box.
+    for (id, what) in [
+        (ids::BOX, "this box"),
+        (container, "a container"),
+        (remote, "a box bound to another target"),
+    ] {
+        constraint_exactly(
+            CASE,
+            store.bind_remote_box(bind(id, ids::BOX, spare.id)).await,
+            &box_not_a_remote(id),
+            what,
+        );
+    }
+    assert_eq!(
+        store.boxes().await.expect(CASE),
+        listed,
+        "{CASE}: no refusal wrote a box"
+    );
+    for row in [&first.target, &spare, &retired] {
+        assert_eq!(
+            &store.target(row.id).await.expect(CASE),
+            row,
+            "{CASE}: no refusal wrote {}",
+            row.name
+        );
+    }
+}
+
+/// MOD-131 M1 (P9): a probe of an `ssh` target carries no digest. With none it fills the remote
+/// box (`os_family`, `arch`, the probe columns) and the target (`probed_at`, `probed_by`, no
+/// error, no digest); with one it is `target_takes_no_digest` and writes nothing. A failure
+/// records `probed_by` too.
+async fn record_target_probe_on_ssh_takes_no_digest<S: WriteStore>(store: &S) {
+    const CASE: &str = "record_target_probe_on_ssh_takes_no_digest";
+    let (target, remote) = bound_ssh_target(store, CASE, "probed ssh").await;
+    let boxes = store.boxes().await.expect(CASE);
+    let at = probe_clock(10);
+    let mut with_digest = probed(
+        target.id,
+        remote,
+        at,
+        vec![probed_tool("git", "2.43")],
+        "ssh",
+    );
+    constraint_exactly(
+        CASE,
+        store.record_target_probe(&with_digest).await,
+        &crate::model::target_takes_no_digest(&target.name),
+        "an ssh probe with a digest",
+    );
+    assert_eq!(
+        store.boxes().await.expect(CASE),
+        boxes,
+        "{CASE}: the refusal wrote no box"
+    );
+    assert_eq!(
+        store.target(target.id).await.expect(CASE),
+        target,
+        "{CASE}: the refusal wrote no target"
+    );
+
+    if let TargetProbeOutcome::Probed { image_digest, .. } = &mut with_digest.outcome {
+        *image_digest = None;
+    }
+    let written = store.record_target_probe(&with_digest).await.expect(CASE);
+    assert_eq!(
+        (
+            written.probed_at,
+            written.probed_by,
+            written.probe_error.as_deref(),
+            written.image_digest.as_deref(),
+        ),
+        (Some(at), Some(ids::BOX), None, None),
+        "{CASE}: probed_at and probed_by set, no error, no digest"
+    );
+    assert_eq!(
+        store.target(target.id).await.expect(CASE),
+        written,
+        "{CASE}: the answer is the target as stored"
+    );
+    let row = box_record(store, CASE, remote).await.row;
+    assert_eq!(
+        (
+            row.os_family,
+            row.arch.as_str(),
+            row.last_probed_at,
+            row.kind
+        ),
+        (
+            Some(OsFamily::Linux),
+            "arch-ssh",
+            Some(at),
+            BoxKind::Machine
+        ),
+        "{CASE}: the remote box holds the probe"
+    );
+    assert_eq!(
+        written.status_with(TargetKind::ALL, Some(&row), Some(&row)),
+        TargetStatus::Ready,
+        "{CASE}: a probed ssh target needs no docker tag"
+    );
+
+    let down = store
+        .record_target_probe(&failed(
+            target.id,
+            probe_clock(20),
+            "ssh: connection refused",
+        ))
+        .await
+        .expect(CASE);
+    assert_eq!(
+        (
+            down.probed_at,
+            down.probed_by,
+            down.probe_error.as_deref(),
+            down.image_digest.as_deref(),
+        ),
+        (
+            Some(probe_clock(20)),
+            Some(ids::BOX),
+            Some("ssh: connection refused"),
+            None
+        ),
+        "{CASE}: a failure records probed_by as well"
+    );
+}
+
+/// MOD-131 M1 (P9): a `Probed` of a `docker` target with no digest is `image_digest_required`
+/// (before a malformed one is looked at, after a probe of another box), with one it is written;
+/// both outcomes record `probed_by`, and a `by` naming no box is
+/// `references_no_row("target.probed_by_box_id")`, decided after the box-probe refusals, for a
+/// failure too. No refusal writes a box or a target.
+async fn record_target_probe_needs_a_digest_and_a_known_prober<S: WriteStore>(store: &S) {
+    const CASE: &str = "record_target_probe_needs_a_digest_and_a_known_prober";
+    let (target, child) = bound_docker_target(store, CASE, "digest docker").await;
+    let boxes = store.boxes().await.expect(CASE);
+    let at = probe_clock(10);
+    let good = probed(target.id, child, at, vec![probed_tool("a", "1.0")], "good");
+    let without = |mut probe: TargetProbe| {
+        if let TargetProbeOutcome::Probed { image_digest, .. } = &mut probe.outcome {
+            *image_digest = None;
+        }
+        probe
+    };
+
+    // A probe of another box comes first, then the missing digest.
+    let mut elsewhere = without(good.clone());
+    if let TargetProbeOutcome::Probed { child, .. } = &mut elsewhere.outcome {
+        child.box_id = ids::BOX;
+    }
+    constraint_exactly(
+        CASE,
+        store.record_target_probe(&elsewhere).await,
+        &crate::model::probe_of_another_box(&target.name, ids::BOX, child),
+        "a digest-less probe of the parent machine",
+    );
+    constraint_exactly(
+        CASE,
+        store.record_target_probe(&without(good.clone())).await,
+        &crate::model::image_digest_required(&target.name),
+        "a docker probe with no digest",
+    );
+
+    // An unknown prober, after every other refusal: a repeated tool still wins.
+    let nobody = BoxId::new();
+    let mut repeated = probed(
+        target.id,
+        child,
+        at,
+        vec![probed_tool("a", "1.0"), probed_tool("a", "1.1")],
+        "repeated",
+    );
+    repeated.by = nobody;
+    let outcome = store.record_target_probe(&repeated).await;
+    assert!(
+        matches!(&outcome, Err(StoreError::Constraint(sentence))
+            if *sentence != references_no_row("target.probed_by_box_id", nobody, "box")),
+        "{CASE}: a repeated tool name is refused before the prober, got {outcome:?}"
+    );
+    let unknown_by = TargetProbe {
+        by: nobody,
+        ..good.clone()
+    };
+    constraint_exactly(
+        CASE,
+        store.record_target_probe(&unknown_by).await,
+        &references_no_row("target.probed_by_box_id", nobody, "box"),
+        "an unknown prober",
+    );
+    constraint_exactly(
+        CASE,
+        store
+            .record_target_probe(&TargetProbe {
+                by: nobody,
+                ..failed(target.id, at, "gone")
+            })
+            .await,
+        &references_no_row("target.probed_by_box_id", nobody, "box"),
+        "a failure by an unknown prober",
+    );
+    assert_eq!(
+        store.boxes().await.expect(CASE),
+        boxes,
+        "{CASE}: no refusal wrote a box"
+    );
+    assert_eq!(
+        store.target(target.id).await.expect(CASE),
+        target,
+        "{CASE}: no refusal wrote the target"
+    );
+
+    // With its digest it is written, by its prober; a failure records its prober too.
+    let written = store.record_target_probe(&good).await.expect(CASE);
+    assert_eq!(
+        (
+            written.probed_at,
+            written.probed_by,
+            written.image_digest.as_deref()
+        ),
+        (
+            Some(at),
+            Some(ids::BOX),
+            Some(image_digest_of("good").as_str())
+        ),
+        "{CASE}: a docker probe with its digest is written as before, with probed_by"
+    );
+    let down = store
+        .record_target_probe(&TargetProbe {
+            by: child,
+            ..failed(target.id, probe_clock(20), "image gone")
+        })
+        .await
+        .expect(CASE);
+    assert_eq!(
+        (down.probed_at, down.probed_by, down.probe_error.as_deref()),
+        (Some(probe_clock(20)), Some(child), Some("image gone")),
+        "{CASE}: a failure records the box that ran it"
+    );
+    assert_eq!(
+        store.target(target.id).await.expect(CASE),
+        down,
+        "{CASE}: the answer is the target as stored"
+    );
+}
+
+/// MOD-131 M1 (P9): a remote box, the machine an `ssh` target is bound to, runs no htui to claim
+/// work: `box_choices` leaves it out, and `box_target` refuses it with `box_target_is_remote`
+/// naming the target, writing no target.
+async fn remote_boxes_stay_out_of_dispatch<S: WriteStore>(store: &S) {
+    const CASE: &str = "remote_boxes_stay_out_of_dispatch";
+    let (ssh, remote) = bound_ssh_target(store, CASE, "dispatch ssh").await;
+    let item = mint_tagged(CASE, store, "goes nowhere remote", &[]).await;
+    let choices = store.box_choices(item).await.expect(CASE);
+    assert!(
+        choices.boxes.iter().any(|choice| choice.box_id == ids::BOX),
+        "{CASE}: this machine is still listed"
+    );
+    assert!(
+        choices.boxes.iter().all(|choice| choice.box_id != remote),
+        "{CASE}: the remote box is left out"
+    );
+    let targets = store.targets().await.expect(CASE);
+    constraint_exactly(
+        CASE,
+        store.box_target(remote).await,
+        &box_target_is_remote("dispatch ssh host", &ssh.name),
+        "box_target on a remote box",
+    );
+    assert_eq!(
+        store.targets().await.expect(CASE),
+        targets,
+        "{CASE}: the refusal wrote no target"
     );
 }
 

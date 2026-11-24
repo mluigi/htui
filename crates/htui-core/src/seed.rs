@@ -562,6 +562,7 @@ pub fn local_target(at: DateTime<Utc>) -> Target {
         locator: serde_json::Value::Object(serde_json::Map::new()),
         box_id: None,
         probed_at: None,
+        probed_by: None,
         probe_error: None,
         image_digest: None,
         retired_at: None,

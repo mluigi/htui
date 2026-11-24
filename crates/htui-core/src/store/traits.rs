@@ -3674,6 +3674,33 @@ pub trait WriteStore: ReadStore {
         new: crate::model::NewChildBox,
     ) -> Result<crate::model::AttachedBox>;
 
+    /// Registers a remote machine as a box of its own and binds it to an `ssh` target (MOD-131
+    /// M1, P9), in one transaction, `attach_child_box`'s twin. The box is inserted as a
+    /// `machine` with no parent, the owner's user, `new.hostname` and `new.os_family`, empty
+    /// `os_version`, `arch` and `htui_version`, no tags and `edit_version` 0, and the target's
+    /// `box_id` is set. A repeat on the target's own box answers the same pair and writes
+    /// nothing. Decided in this order:
+    ///
+    /// 1. a blank hostname is [`box_hostname_is_blank`], a NUL in it [`has_nul`]`("box.hostname")`;
+    /// 2. an unknown target is `NotFound { entity: "target" }`; a retired one is
+    ///    [`target_retired`];
+    /// 3. a kind other than `ssh` is [`target_takes_no_machine`];
+    /// 4. an unknown owner is [`references_no_row`]`("owner", owner, "box")`; a known one's
+    ///    `user_id` is the remote box's;
+    /// 5. a target already bound to `new.id` is answered as it is; one bound to another box is
+    ///    [`target_bound_elsewhere`];
+    /// 6. a stored `new.id` is [`box_not_a_remote`]: no box is reused, so neither a registered
+    ///    machine (this box included) nor a container is ever bound.
+    ///
+    /// Postgres locks the target row `FOR UPDATE` before step 2.
+    ///
+    /// # Errors
+    /// The refusals above, and the backend's own failures.
+    async fn bind_remote_box(
+        &self,
+        new: crate::model::NewRemoteBox,
+    ) -> Result<crate::model::AttachedBox>;
+
     /// Writes one probe of a target's bound box (MOD-44 M1, P12), in one transaction, and
     /// answers the target as written. Decided in this order, writing nothing on a refusal:
     ///
@@ -3683,19 +3710,26 @@ pub trait WriteStore: ReadStore {
     /// 4. no bound box is [`target_not_bound`](crate::model::target_not_bound);
     /// 5. a `Probed` whose `child.box_id` is not the bound box is
     ///    [`probe_of_another_box`](crate::model::probe_of_another_box);
-    /// 6. a digest that is not `sha256:` and 64 lowercase hex is
+    /// 6. a `Probed` of a `docker` or `ssh_docker` target with no digest is
+    ///    [`image_digest_required`](crate::model::image_digest_required), and of an `ssh` one
+    ///    with a digest [`target_takes_no_digest`](crate::model::target_takes_no_digest)
+    ///    (MOD-131 M1, P9; `enrolled` takes either);
+    /// 7. a digest that is not `sha256:` and 64 lowercase hex is
     ///    [`image_digest_refused`](crate::model::image_digest_refused);
-    /// 7. a NUL in `arch` is [`has_nul`]`("box.arch")`;
-    /// 8. a blank `Failed` error is
+    /// 8. a NUL in `arch` is [`has_nul`]`("box.arch")`;
+    /// 9. a blank `Failed` error is
     ///    [`probe_error_is_blank`](crate::model::probe_error_is_blank), one with a NUL
     ///    [`has_nul`]`("target.probe_error")`;
-    /// 9. [`record_box_probe`](Self::record_box_probe)'s own `Constraint`s.
+    /// 10. [`record_box_probe`](Self::record_box_probe)'s own `Constraint`s;
+    /// 11. a `by` naming no box is
+    ///     [`references_no_row`]`("target.probed_by_box_id", by, "box")`.
     ///
     /// `Probed` writes the bound box as [`record_box_probe`](Self::record_box_probe) does (its
     /// `box_tool` set replaced, never merged) plus `os_family` and `arch`, and on the target
     /// `probed_at = at`, `probe_error = NULL` and `image_digest`. `Failed` writes
-    /// `probed_at = at` and `probe_error`, and keeps the digest. Either way `updated_at` moves,
-    /// which stales an open target editor. Postgres locks the target row `FOR UPDATE` first.
+    /// `probed_at = at` and `probe_error`, and keeps the digest. Both write
+    /// `probed_by_box_id = by` (MOD-131 M1, P9). Either way `updated_at` moves, which stales an
+    /// open target editor. Postgres locks the target row `FOR UPDATE` first.
     ///
     /// # Errors
     /// The refusals above, and the backend's own failures.
@@ -3810,7 +3844,8 @@ pub trait WriteStore: ReadStore {
     /// worktree on that box, driven by that box's own executor (D1). Decided in this order:
     ///
     /// 1. a box that does not exist or is not this user's is `NotFound { entity: "box" }`;
-    /// 2. a container is [`box_target_refused`];
+    /// 2. a container is [`box_target_refused`]; a remote box, the machine an `ssh` target is
+    ///    bound to, is [`box_target_is_remote`] naming that target (MOD-131 M1, P9);
     /// 3. a stored `local` row bound to the box is answered as it is: a later ask, even after the
     ///    hostname changed, never rewrites its name.
     ///
@@ -3827,7 +3862,8 @@ pub trait WriteStore: ReadStore {
     async fn box_target(&self, box_id: BoxId) -> Result<crate::model::Target>;
 
     /// The machines a run of `item` can be sent to (MOD-43 M1, P4): this user's machine boxes,
-    /// containers left out, by hostname bytes then id, each with its
+    /// containers and remote boxes (an `ssh` target's machine, where no htui claims work;
+    /// MOD-131 M1, P9) left out, by hostname bytes then id, each with its
     /// [`Executor::of`](crate::model::Executor::of), `last_seen_at` and the item's
     /// `required_tags` it has neither probed nor declared (`missing_tags`' rule). `at` is the
     /// database clock (`MemStore`'s own), so an age never reads this box's clock.
@@ -5755,6 +5791,13 @@ pub fn box_target_refused(hostname: &str) -> String {
     format!("box {hostname} is a container; only a machine runs a local target")
 }
 
+/// MOD-131 M1 P9: [`WriteStore::box_target`] asked for a remote box, the machine an `ssh`
+/// target reaches. No htui runs there to drive a `local` target; the `ssh` target is its way in.
+#[must_use]
+pub fn box_target_is_remote(hostname: &str, target: &str) -> String {
+    format!("box {hostname} is reached through ssh target {target}; run there through that target")
+}
+
 /// MOD-130 M1 P9 (blueprint B6): a locator that is not an object or looks like it holds a
 /// secret. `why` names the key path or the value. [`crate::model::locator_refusal`] decides it.
 #[must_use]
@@ -5786,6 +5829,20 @@ pub fn target_retired(name: &str) -> String {
 #[must_use]
 pub fn target_takes_no_container(name: &str, kind: crate::model::TargetKind) -> String {
     format!("only a docker or ssh_docker target takes a container box; {name} is {kind}")
+}
+
+/// MOD-131 M1 P9: only an `ssh` target reaches a machine of its own, so only one takes a remote
+/// box.
+#[must_use]
+pub fn target_takes_no_machine(name: &str, kind: crate::model::TargetKind) -> String {
+    format!("only an ssh target takes a remote machine box; {name} is {kind}")
+}
+
+/// MOD-131 M1 P9: a remote box is always a new one. A stored box (a registered machine, this
+/// box included, or a container) is never bound to an `ssh` target.
+#[must_use]
+pub fn box_not_a_remote(id: BoxId) -> String {
+    format!("box {id} exists; an ssh target is bound to a new remote box, never a stored one")
 }
 
 /// MOD-130 M1 P9: a target is bound to one box; a second box is refused, never swapped in.
