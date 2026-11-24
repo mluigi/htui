@@ -17,8 +17,8 @@ use htui_agent::docker::channel::EXEC_WRAPPER;
 use htui_agent::docker::cli::DockerCli;
 use htui_agent::docker::container::{DockerHost, HostUser, login_command};
 use htui_agent::docker::probe::{
-    ChildProbe, PROBE_OUTPUT_CAP, PROBE_TIMEOUT, ProbeRequest, probe_target, probe_target_within,
-    record_probe,
+    ChildProbe, PROBE_OUTPUT_CAP, PROBE_TIMEOUT, ProbeRequest, login_hints, login_hints_for,
+    probe_target, probe_target_within, record_probe,
 };
 use htui_agent::docker::testkit::FakeDocker;
 use htui_agent::docker::{
@@ -735,6 +735,43 @@ async fn record_probe_writes_the_rows_then_the_target() {
     assert_eq!(hint.agent_name, "second");
     assert_eq!(
         hint.command,
+        login_command(&rig.fake.program(), USER, bound.target(), IMAGE)
+    );
+}
+
+/// MOD-44 M3 T2 (P40): the hints a read derives name the program a person types, `docker`;
+/// [`login_hints`] still names the host's own CLI.
+#[tokio::test]
+async fn login_hints_for_names_the_program_it_is_given() {
+    let rig = Rig::new();
+    let bound = Bound::new().await;
+    let ready = agent("first");
+    let locked = agent("second");
+    let rows = vec![
+        row(&ready, bound.child(), "ready"),
+        row(&locked, bound.child(), "unauthenticated"),
+    ];
+    let agents = vec![ready, locked.clone()];
+
+    let typed = login_hints_for(Path::new("docker"), USER, &bound.binding, &rows, &agents);
+
+    assert_eq!(typed.len(), 1, "{typed:?}");
+    assert_eq!(typed[0].agent, locked.id);
+    assert_eq!(typed[0].agent_name, "second");
+    assert_eq!(
+        typed[0].command,
+        login_command(Path::new("docker"), USER, bound.target(), IMAGE)
+    );
+    assert!(
+        typed[0].command.starts_with("docker "),
+        "{}",
+        typed[0].command
+    );
+
+    let hosted = login_hints(&rig.host(), &bound.binding, &rows, &agents);
+    assert_eq!(hosted.len(), 1, "{hosted:?}");
+    assert_eq!(
+        hosted[0].command,
         login_command(&rig.fake.program(), USER, bound.target(), IMAGE)
     );
 }

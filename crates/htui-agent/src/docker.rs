@@ -102,6 +102,16 @@ pub fn no_docker_cli(detail: &str) -> String {
     )
 }
 
+/// This process's own executable, which a run's container mounts as its helper, could not be
+/// found; `detail` says why.
+#[must_use]
+pub fn no_helper(detail: &str) -> String {
+    format!(
+        "htui cannot find its own executable to mount in a run's container ({detail}): docker \
+         targets need it"
+    )
+}
+
 /// The docker daemon did not answer; `line` is docker's own (escaped) line.
 #[must_use]
 pub fn docker_unreachable(line: &str) -> String {

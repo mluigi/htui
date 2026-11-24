@@ -5,7 +5,7 @@
 //! [`ChildProbeReport`]; [`record_probe`] writes what it found. The probe container is removed on
 //! every path, a cancelled probe included.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
@@ -18,7 +18,7 @@ use htui_core::store::{StoreError, WriteStore};
 use super::channel::DockerChannel;
 use super::cli::DockerCli;
 use super::container::{
-    Bind, ContainerSpec, DOCKER_TIMEOUT, DockerHost, DockerLocator, Started, failure,
+    Bind, ContainerSpec, DOCKER_TIMEOUT, DockerHost, DockerLocator, HostUser, Started, failure,
     login_command, says_no_such,
 };
 use super::{
@@ -439,9 +439,7 @@ pub async fn record_probe<S: WriteStore + ?Sized>(
     })
 }
 
-/// One [`LoginHint`] per row of `rows` whose probe says `unauthenticated` and whose agent is in
-/// `agents`, each with [`login_command`] for `binding`'s target. Empty when the locator names no
-/// image.
+/// [`login_hints_for`] with `host`'s own CLI and user.
 #[must_use]
 pub fn login_hints(
     host: &DockerHost,
@@ -449,15 +447,25 @@ pub fn login_hints(
     rows: &[AgentBox],
     agents: &[Agent],
 ) -> Vec<LoginHint> {
+    login_hints_for(host.cli().program(), host.user(), binding, rows, agents)
+}
+
+/// One [`LoginHint`] per row of `rows` whose probe says `unauthenticated` and whose agent is in
+/// `agents`, each with [`login_command`] for `binding`'s target, run by `program` as `user`.
+/// Empty when the locator names no image. A read passes `docker`, the command a person types
+/// (MOD-44 M3, P40); [`login_hints`] passes the host's resolved CLI.
+#[must_use]
+pub fn login_hints_for(
+    program: &Path,
+    user: HostUser,
+    binding: &TargetBinding,
+    rows: &[AgentBox],
+    agents: &[Agent],
+) -> Vec<LoginHint> {
     let Ok(locator) = DockerLocator::of(&binding.target) else {
         return Vec::new();
     };
-    let command = login_command(
-        host.cli().program(),
-        host.user(),
-        binding.target.id,
-        &locator.image,
-    );
+    let command = login_command(program, user, binding.target.id, &locator.image);
     rows.iter()
         .filter(|row| unauthenticated(row))
         .filter_map(|row| agents.iter().find(|agent| agent.id == row.agent_id))
@@ -560,7 +568,7 @@ async fn remove_logged(cli: &DockerCli, name: &str) {
 /// Writes `bytes` to the new file `path`, readable by this user only (mode `0600` on Unix): the
 /// probe's input carries the launch environments' values (MOD-44 R1 A-L5). An existing file is
 /// refused rather than reused.
-fn write_private(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write as _;
 
     let mut options = std::fs::OpenOptions::new();
