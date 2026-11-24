@@ -25,7 +25,7 @@ use htui_worker::HostGraphs;
 ///
 /// MOD-44 M3 P46: as in `admit`, each row is ready, and has its tags read, on its own target box
 /// (the box the cascade of its start runs it on), through
-/// [`ready_on_targets`](htui_orch::target::resolve::ready_on_targets).
+/// [`ready_on_targets`].
 ///
 /// With no batch open, `last_closed_batch` says how the last one closed (M3 review R1 L4).
 ///
