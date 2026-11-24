@@ -4042,27 +4042,25 @@ async fn probe_one_target(
         Ok(host) => probe_target(host, &request).await,
         Err(why) => Err(why.clone()),
     };
-    // 7. The record.
-    let (written, agents_written) = match &host {
-        Ok(host) => {
-            let summary = record_probe(writer, host, &binding, &agents, &outcome, Utc::now())
-                .await
-                .map_err(text)?;
-            *login = summary.login;
-            (summary.target, summary.agents_written)
-        }
-        Err(why) => {
-            let written = writer
-                .record_target_probe(&TargetProbe {
-                    target: *id,
-                    at: Utc::now(),
-                    outcome: TargetProbeOutcome::Failed { error: why.clone() },
-                })
-                .await
-                .map_err(text)?;
-            (written, 0)
-        }
+    // 7. The record; a probe that failed keeps its own reason when the record fails too.
+    let recorded = match &host {
+        Ok(host) => record_probe(writer, host, &binding, &agents, &outcome, Utc::now())
+            .await
+            .map(|summary| {
+                *login = summary.login;
+                (summary.target, summary.agents_written)
+            }),
+        Err(why) => writer
+            .record_target_probe(&TargetProbe {
+                target: *id,
+                at: Utc::now(),
+                outcome: TargetProbeOutcome::Failed { error: why.clone() },
+            })
+            .await
+            .map(|written| (written, 0)),
     };
+    let (written, agents_written) =
+        recorded.map_err(|err| unrecorded(outcome.as_ref().err(), &text(err)))?;
     outcome?;
     let boxes = box_rows(writer).await.map_err(text)?;
     let (bound, host_row) = target_place(&written, &boxes);
@@ -4070,6 +4068,16 @@ async fn probe_one_target(
         status: written.status(bound.as_ref(), host_row.as_ref()),
         agents_written,
     })
+}
+
+/// What a target probe answers when its record failed (MOD-44 R1 S-L5): the probe's own error
+/// first when it failed (`probe`), the record's after it, so the real reason is not lost; the
+/// record's alone when the probe answered.
+fn unrecorded(probe: Option<&String>, record: &str) -> String {
+    match probe {
+        Some(probe) => format!("{probe} \u{b7} the probe was not recorded: {record}"),
+        None => record.to_owned(),
+    }
 }
 
 /// The enabled agents a probe just found `missing` whose launch declares where to install them
@@ -6956,6 +6964,26 @@ fn failed(request: &'static str, err: &StoreError) -> StoreReply {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    /// MOD-44 R1 S-L5: a probe whose record failed.
+    mod unrecorded {
+        use super::super::unrecorded;
+
+        /// A failed probe whose record fails too answers with its own reason first.
+        #[test]
+        fn a_failed_probe_keeps_its_reason_when_the_record_fails() {
+            let probe = "docker pull failed: no such image".to_owned();
+            assert_eq!(
+                unrecorded(Some(&probe), "the database is unreachable"),
+                "docker pull failed: no such image \u{b7} the probe was not recorded: the \
+                 database is unreachable"
+            );
+            assert_eq!(
+                unrecorded(None, "the database is unreachable"),
+                "the database is unreachable"
+            );
+        }
+    }
+
     use super::*;
     use htui_agent::INSTALL_ROOT_VAR;
     use htui_agent::conformance::{Script, ScriptEvent};
