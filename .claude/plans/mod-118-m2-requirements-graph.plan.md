@@ -11,7 +11,9 @@ pan/zoom keys, legend, minimap and dotted background are MOD-120's). Sandbox run
 history places)
 **Complexity**: Medium (one pure projection module, one rataflow canvas module, one new act, a view toggle inside
 M1's `RequirementsView`; no store, worker or migration change; no new crate)
-**Status**: DRAFT — confirm step waived; every claim below is `unverified` until the fact-check.
+**Status**: Fact-checked against `dbc5db79` (2026-11-24: main with MOD-44, MOD-117 and the `title_first` fix merged
+over M1); confirm step waived. Pins, line refs, key sequences and D7 amended; one open question under "Fact-check
+questions".
 
 ## Summary
 
@@ -54,7 +56,7 @@ the canvas work as in the tree.
   node, `theme.dim` for another owner's or a withdrawn one, else `theme.base`. Never a colour alone: the glyph, the
   title and the stroke shape carry the meaning. No edge labels (V_GAP 2 is enough; the tree names citation kinds).
 - **D3 — Layout: htui's own, components side by side.** The workspace pins `rataflow` with `default-features =
-  false` (`Cargo.toml:186-192`: "`sugiyama` would pull in rust-sugiyama, petgraph…"), so `Flow::apply_layout` and
+  false` (`Cargo.toml:189-195`: "`sugiyama` would pull in rust-sugiyama, petgraph…"), so `Flow::apply_layout` and
   `Sugiyama` are not compiled; positions are set per node, as `execution_graph::project` and the graph editor's
   `Layout` do. Rank (y) = longest path from a node with no incoming edge (Kahn's order, ties by first-seen order),
   `y = rank * Y_STEP`, `Y_STEP = NODE_H + V_GAP`, `V_GAP = 2.0` (never 1, findings §5.4). Components: union-find
@@ -88,25 +90,36 @@ the canvas work as in the tree.
   pane focused they move the graph, with the list focused they move the workspace list (`Step::of` inside
   `on_browse_key`). Spatial arrow navigation (`select_node_in_direction`) is MOD-120's with the pan keys.
 - **D7 — `Enter` in the graph** = the node's row in the tree (M1 D9/D13): an item node reveals the item
-  (`RevealTarget::Item`), another owner's requirement node reveals it (`RevealTarget::Requirement`), an outside
-  parent shows M1's `lives_in_workspace` notice. On the owner's own requirement node `Enter` (and the stack's
+  (`RevealTarget::Item`), another owner's requirement node reveals it (`RevealTarget::Requirement`), and so does
+  an outside parent (M1 R1 F6: `open` reveals a `From` row's parent whoever holds it; the tab moves the list's
+  cursor to that workspace's entry, keeps the requirements sub-tab and opens nothing; there is no
+  `lives_in_workspace` notice in the tree). All three go through M1's `open` on the node's row, unchanged. On the
+  owner's own requirement node `Enter` (and the stack's
   `list.fold` after it) is taken and does nothing (OQ2): folding is the tree's, and the graph must not change folds
   the user cannot see.
 - **D8 — The key.** New act `Act::RequirementsToggleView`, `[requirements]` row `"toggle_view"`, default `["v"]`,
-  help `"tree / graph"`, appended to `Act`, the tests' `ALL` and `position` (`=> 268`), its row after
-  `RequirementsOpen`'s with no `.since(..)`, `CATALOGUE.len()` 268 → 269. Added to `WORKSPACES_REQUIREMENTS`'
-  view layer after `RequirementsFilter`. No other act of that stack binds `v` (the `"v"` defaults are other
-  contexts': Settings boxes/documents, Backlog runs/docs/reqs, Logs), so no `STATE_GUARDED` pair; no new stack, so
-  `DECLARED` (119) and the declared view count stay. `backlog.runs.toggle_view` is not reused: it is the
+  help `"tree / graph"`, appended to `Act` (after `RequirementsOpen`, today the last variant), the tests' `ALL`
+  (after `Act::RequirementsOpen`, today the last entry) and `position` (`=> 273`; `RequirementsOpen` is `272`), its
+  row after `RequirementsOpen`'s (before `RequirementsPriorityMust`'s) with no `.since(..)` (MOD-117's rows carry
+  none either), `CATALOGUE.len()` 273 → 274. Added to `WORKSPACES_REQUIREMENTS`' view layer after
+  `RequirementsFilter`. No other act of that stack binds `v` (the `"v"` defaults are other contexts': Settings
+  boxes/documents, Backlog runs/docs/reqs, Logs), so no `STATE_GUARDED` pair; no new stack, so `DECLARED` (126) and
+  the declared view count stay. `views::MERGED` already lists `WORKSPACES_REQUIREMENTS`; the new act is in none of
+  its older stacks, so it needs no `MERGED` edit. `backlog.runs.toggle_view` is not reused: it is the
   `[backlog.runs]` row, and a user rebinding it would rebind this. Taken with either pane focused, as `/` is. Hint:
-  `Hint::One(RequirementsToggleView, "graph")` in the tree, `"tree"` in the graph, last in the move hints (first to
-  go when narrow).
+  `Hint::One(RequirementsToggleView, "graph")` in the tree, `"tree"` in the graph, in `HINT_MOVE` after the `move`
+  pair and **before** the sub-tab pair (M1 R1 F12 keeps the sub-tab cycle last, as the overview's); the word differs
+  per view, so the tree and the graph each get a `HintSpec`. Note: every existing frame cuts the hint row at or
+  before `Enter go to …` (80, 100 and 120 columns), so `v` is not on screen at those sizes (see "Fact-check
+  questions").
 - **D9 — The view is state of the sub-tab and part of the place.** `enum View { #[default] Tree, Graph }` in
   `RequirementsView`, kept across entry and workspace changes (`show`'s reset carries it, as it carries `labels`),
   as the sub-tab is kept across cursor moves. Location (M1 D10 grows): the row part is `<row>` in the tree,
-  `graph|<row>` in the graph, `graph` alone in the graph with no row; `WorkspacesTab::location` appends it after
-  `ROW_SEPARATOR` unchanged (`<entry>|graph|<row>`) and `restore` hands the part to `restore_row`, which sets the
-  view first (pending as the row is before a read). `v` itself is not a history place (the coarse place `(tab,
+  `graph|<row>` in the graph, `graph` alone in the graph with no row; `WorkspacesTab::location`
+  (`workspaces/mod.rs:2619-2634`, appends only on `SubTab::Requirements` when `row_cursor()` is `Some`) appends it
+  after `ROW_SEPARATOR` (`:377`) unchanged (`<entry>|graph|<row>`) and `restore` (`:2639-2688`) splits at the first
+  `|` and hands the rest to `restore_row` (`:2684`), which sets the view first (pending as the row is before a read).
+  MOD-117 left both functions' shape; `SubTab` is now `Overview, Components, Requirements` (`:288-334`, wrapping). `v` itself is not a history place (the coarse place `(tab,
   sub-tab, pane)` does not move, as the Runs pane's `v`); a jump records the full place (M1's `History::jump`), so
   `⌫` after `Enter` on a node returns to the graph with that node selected. A reveal arriving keeps the view.
 - **D10 — The rest of the sub-tab in the graph view.** Same frame as the tree (M1 D7): the legend line (and the
@@ -117,7 +130,10 @@ the canvas work as in the tree.
   `NOTHING_TO_DRAW` "No requirements to draw yet." with `NextStep("`<v>` shows the tree")` (the key's label, or
   "the tree view shows its areas" unbound); a filter matching nothing → M1's `NOTHING_MATCHES`; no read yet / a
   refused read → M1's. Offline: the same snapshot, glyphs dim, the legend's sentence. 80 columns: the detail pane's
-  inner width is about 38 (the default 50 % list), one 22-cell card wide; the camera keeps the cursor's card whole.
+  inner width is 38 (the default 50 % list; `agy_project_80.snap`), one 22-cell card wide; the camera keeps the
+  cursor's card whole. The pane's title is drawn first (`Pane::title_first()`, `dbc5db79`), so at 80 columns the
+  strip windows around the active chip (`agy ─────‹ components  requirements`); the canvas is inside the pane and
+  does not move with it.
 - **D11 — Snapshots are reviewed, never blindly accepted** (M1 D16): `cargo insta test -p htui --all-features`,
   `cargo insta pending-snapshots`, read every `.snap.new` against what the task says moves.
 - **D12 — Not in M2.** Pan/zoom keys, mouse on the requirements canvas, spatial arrows, legend box, minimap,
@@ -128,25 +144,31 @@ the canvas work as in the tree.
 
 | Category | Source | Pattern |
 |---|---|---|
-| Pure projection, tested alone | `ui/tabs/backlog/detail/runs/execution_graph.rs` `project`/`Projection` (~`:140-190`), tests `node_ids_are_step_ids_and_no_two_nodes_overlap`, `the_projection_does_not_depend_on_the_input_order` | positions in whole cells, rataflow-free |
-| Canvas over `Flow` | `ExecutionGraph` (`execution_graph.rs:447-760`): `Flow::new().with_edges_reconnectable(false).with_deselect_on_pane_click(false)`, nodes `.with_selected(..).with_draggable(false).with_connectable(false).with_deletable(false).with_handles(handles())`, edges `.with_deletable(false).with_selectable(false)`, `Reveal`, scratch render, `drawable` | the selection and hidden handles baked into every builder (`set_nodes` resets them) |
-| Card content | `StepNode` `NodeContent::render` (`execution_graph.rs:300-330`): `Pane::new(title).border(..).render_into(buf, ctx.area, theme)` | a bare box under 2 interior rows |
-| Canvas tests | `execution_graph.rs` tests `draw_at` (`Terminal<TestBackend>`), `a_new_run_is_centred_at_zoom_one`, `a_cursor_below_the_fold_is_visible_on_the_first_render`, `two_renders_of_the_same_state_are_identical`, `a_reveal_waits_for_a_canvas_big_enough_to_hold_it` | |
-| A view toggle | `RunsTab::toggle_view` (`backlog/detail/runs.rs:1040-1056`), `graph: RefCell<ExecutionGraph>` (`:454`), `get_mut()` off the render path | |
-| Component spreading | `spikes/ui-skeleton/src/flow.rs:557-612` `spread_components` (union-find, sideways by extent + 4.0) | here the gap is built into the placement |
-| Tree rows and cursor | `workspaces/requirements/tree.rs` `Row`, `Owner`, `rows`, `glyph`; `requirements/mod.rs` `go`, `step`, `reselect`, `open`, `put_cursor`, `row_cursor`, `restore_row` | moved nothing; the graph reads them |
-| A `[requirements]` act | M1 T4's `RequirementsOpen` (`keys/catalogue.rs:1004`, row `:2098-2108`, `ALL` `:3284`, `position` `:3558`, `CATALOGUE.len()` `:3607`), resolve test `views.rs:2346` | append, no `.since` |
+| Pure projection, tested alone | `ui/tabs/backlog/detail/runs/execution_graph.rs` `project`/`Projection` (`:146-190`, `Projection` `:76`), tests `node_ids_are_step_ids_and_no_two_nodes_overlap` (`:1055`), `the_projection_does_not_depend_on_the_input_order` (`:1088`) | positions in whole cells, rataflow-free |
+| Canvas over `Flow` | `ExecutionGraph` (`execution_graph.rs:452-745`): `Flow::new().with_edges_reconnectable(false).with_deselect_on_pane_click(false)` (`:479-481`), nodes `.with_selected(..).with_draggable(false).with_connectable(false).with_deletable(false).with_handles(handles())`, edges `.with_deletable(false).with_selectable(false)` (`edge` `:405-430`), `Reveal` (`:440-449`), scratch render (`:716-745`), `drawable` (`:434`) | the selection and hidden handles baked into every builder (`set_nodes` resets them). `handles()`, `MARGIN` are private and `drawable` is `pub(super)` to `runs`: copy them, do not import |
+| Card content | `StepNode` `NodeContent::render` (`execution_graph.rs:299-327`): `Pane::new(title).border(..).render_into(buf, ctx.area, theme)` | a bare box under 2 interior rows |
+| Canvas tests | `execution_graph.rs` tests `draw_at` (`:1218`, `Terminal<TestBackend>`), `a_new_run_is_centred_at_zoom_one` (`:1422`), `a_cursor_below_the_fold_is_visible_on_the_first_render` (`:1442`), `two_renders_of_the_same_state_are_identical` (`:1473`), `a_reveal_waits_for_a_canvas_big_enough_to_hold_it` (`:1550`) | |
+| A view toggle | `RunsTab::toggle_view` (`backlog/detail/runs.rs:1042-1056`), `graph: RefCell<ExecutionGraph>` (`:454`), `get_mut()` off the render path | |
+| Component spreading | `spikes/ui-skeleton/src/flow.rs:560-611` `spread_components` (union-find, sideways by extent + 4.0) | here the gap is built into the placement |
+| Tree rows and cursor | `workspaces/requirements/tree.rs` `Row` (`:82`), `Owner` (`:186`), `rows` (`:573`), `glyph` (`:245`); `requirements/mod.rs` `go` (`:380`), `step` (`:399`, takes `delta: isize`), `reselect` (`:413`), `open` (`:448`), `put_cursor` (`:944`), `row_cursor` (`:1177`), `restore_row` (`:1183`) | moved nothing; the graph reads them |
+| A `[requirements]` act | M1 T4's `RequirementsOpen` (`keys/catalogue.rs:1025`, row `:2154-2163`, `ALL` `:3347`, `position` `:3626` `=> 272`, `CATALOGUE.len()` `:3725` with its comment ladder ending `:3724`), resolve asserts in `the_backlog_and_chat_stacks_resolve_as_designed` (`views.rs:2373`; `WORKSPACES_REQUIREMENTS` lines `:2525-2566`) | append, no `.since` |
 
 ## Tasks
 
 Order **T1 → T2 → T3**, one serial lane. **T1 is the foundation** (the model every other task reads). T1 and T2 add
 modules nothing calls until T3: each declares its module in `requirements/mod.rs` with
 `#[cfg_attr(not(test), expect(dead_code, reason = "MOD-118 M2 T3 wires the graph"))]`, which T3 deletes (an
-unfulfilled `expect` fails clippy, so T3 cannot forget). Every task leaves `cargo check -p htui --all-targets
---all-features` green and runs only its own checks, never the workspace gate (`gate.sh --only doc` is its doc step
-alone, for private intra-doc links). Grep every test log for `SIGABRT`. File intersections: T1∩T2 and T1∩T3
-`requirements/mod.rs` (module lines); T2∩T3 `requirements/mod.rs`, `requirements/canvas.rs` (the `expect` line);
-T2 `tree.rs` (one visibility). Serial order makes each safe.
+unfulfilled `expect` fails `clippy -- -D warnings`; plain `cargo check` only warns). Probed on 1.98.1: the attribute
+on a `mod` declaration covers its items. Two limits the lanes must respect: (a) it is off in the lib's **test**
+build, so under `cargo clippy --all-targets` every fn, method and const of `graph.rs`/`canvas.rs` must be reached
+from some `#[cfg(test)]` test, or it is a `dead_code` error (e.g. T1 must call `Projection::neighbours` from a test);
+(b) an `expect` over a module that is only partly used is still fulfilled, so the unfulfilled-expect error fires
+only when T3 wires every item; T3 deletes both lines explicitly. Every task leaves `cargo check -p htui
+--all-targets --all-features` green and runs only its own checks, never the workspace gate (`gate.sh --only doc` is
+its doc step alone, for private intra-doc links). Grep every test log for `SIGABRT`. File intersections: T1∩T2
+`requirements/mod.rs` (module lines); T1∩T3 `requirements/mod.rs`, `requirements/graph.rs`; T2∩T3
+`requirements/mod.rs` (the `expect` lines), `requirements/canvas.rs`; `tree.rs` is T2's alone (one visibility).
+Serial order makes each safe.
 
 ### T1: The graph model and its layout (**foundation**)
 
@@ -211,7 +233,10 @@ T2 `tree.rs` (one visibility). Serial order makes each safe.
   - `an_outside_parent_is_its_own_side` (synthetic: `W-PLT-1` moved from `snapshot.workspace` to `outside`).
   - `node_ids_parse_back`; `node_for_maps_rows_and_areas` (`Area(AREA_DRV)` → `R-DRV-1`; `From` → `W-PLT-1`;
     `Covering` → `FIX-1`; `None` → the first node); `step_walks_the_nodes_in_tree_order_and_clamps`;
+    `neighbours_go_both_ways_in_walk_order` (agy `R-DRV-1`: `W-PLT-1`, `R-DRV-1.1`, `R-DRV-1.2`; also keeps
+    `neighbours` reached in the test build, see the Tasks note);
     `an_entry_the_snapshot_lacks_projects_nothing`; `the_projection_is_the_same_twice` (determinism).
+  - Every `pub(crate)` fn/method/const of `graph.rs` is called from one of these tests (the Tasks note's limit (a)).
 - **Check**:
   ```bash
   cargo test -p htui --all-features --lib -- ui::tabs::workspaces::requirements::
@@ -257,8 +282,10 @@ T2 `tree.rs` (one visibility). Serial order makes each safe.
   }
   ```
   Edges: id `"<from id>><to id>"`, `StepEdge::default().with_style(EdgeStyle::default().with_stroke_style(theme.dim))`
-  for `Refines`, `EdgeStyle::dotted().with_stroke_style(theme.dim)` for `CoveredBy`; hidden handles bottom
-  (source) and top (target) as `execution_graph::handles()`. `set_nodes`/`set_edges` failing (they cannot: ids are
+  for `Refines`, `EdgeStyle::dotted().with_stroke_style(theme.dim)` for `CoveredBy` (`StepEdge`, `EdgeStyle`,
+  `Viewport` are rataflow's); hidden handles bottom (source) and top (target) as `execution_graph::handles()`. That
+  function, its `MARGIN` (private) and `drawable` (`pub(super)` to `runs`) are not reachable from `workspaces`:
+  `canvas.rs` keeps its own copies (three small items; `execution_graph.rs` is in no task's file list). `set_nodes`/`set_edges` failing (they cannot: ids are
   unique and every link's ends are nodes) draws an empty canvas, never a panic. `render`: `drawable` (≥ 2×2) or
   nothing (the reveal stays pending); a scratch render to `Buffer::empty(area)` when a reveal is pending; `Reset`
   sets the viewport per D4 from `self.flow.canvas_size()` and the `focus` nodes' bounds, then
@@ -277,6 +304,8 @@ T2 `tree.rs` (one visibility). Serial order makes each safe.
     `R-DRV-1` and `R-DRV-1.2`); `offline_dims_the_glyph`; `a_reveal_waits_for_a_canvas_big_enough_to_hold_it`;
     `two_renders_of_the_same_state_are_identical`; `an_empty_projection_draws_nothing`;
     `no_node_is_draggable_connectable_or_deletable`.
+  - Every fn/method of `canvas.rs` (`card`, `GraphCanvas::reset`/`sync`/`render`, the test accessors) is called from
+    one of these tests (the Tasks note's limit (a)).
 - **Check**: as T1, plus `bash scripts/gate.sh --only doc`.
 
 ### T3: `v`, the view in the sub-tab, the place, docs and snapshots (after T2)
@@ -285,17 +314,25 @@ T2 `tree.rs` (one visibility). Serial order makes each safe.
   - `crates/htui/src/ui/tabs/workspaces/requirements/mod.rs` (`View`, `graph: RefCell<GraphCanvas>`, the toggle,
     motion, `Enter`, render, hints, `row_cursor`/`restore_row`, both `expect` lines removed; module doc)
   - `crates/htui/src/ui/tabs/workspaces/requirements/{graph,canvas}.rs` (nothing but what wiring needs)
-  - `crates/htui/src/ui/tabs/workspaces/mod.rs` (doc of `location`/`restore`: `<entry>|graph|<row>`; the unit test
-    `location_names_the_sub_tab_and_restore_takes_it_back` gains the graph case)
-  - `crates/htui/src/keys/catalogue.rs` (D8: `Act` variant and doc, row, `ALL`, `position` `=> 268`,
-    `CATALOGUE.len()` 269 and its comment line); `crates/htui/src/keys/views.rs` (`WORKSPACES_REQUIREMENTS`' view
-    layer and doc; resolve line in `the_backlog_and_chat_stacks_resolve_as_designed`)
-  - `docs/htui-keys.md` (toml block from `cargo run -q -p htui -- --default-keys --print-keys`); `README.md`
-    (`### Workspaces › requirements`: a sentence on the graph and a `v` row in its key table)
+  - `crates/htui/src/ui/tabs/workspaces/mod.rs` (doc of `location` `:2615-2617`/`restore` `:2635-2638`:
+    `<entry>|graph|<row>`; the unit test `location_names_the_sub_tab_and_restore_takes_it_back` (`:2928`) gains the
+    graph case: `RequirementsView`'s fields are private to `requirements`, so the case round-trips a
+    `<entry>|graph` place through `restore` and asserts `location()` gives it back)
+  - `crates/htui/src/keys/catalogue.rs` (D8: `Act` variant and doc after `RequirementsOpen` `:1025`, row after
+    `:2154-2163`, `ALL` after `:3347`, `position` `Act::RequirementsToggleView => 273` after `:3626`,
+    `CATALOGUE.len()` 274 at `:3725` and a ladder line "MOD-118 M2 D8: `requirements.toggle_view`, 274." after
+    `:3724`); `crates/htui/src/keys/views.rs` (`WORKSPACES_REQUIREMENTS`' view layer `:1417-1446` and its doc; a
+    `resolve(WORKSPACES_REQUIREMENTS, "v")` line among `:2525-2566` in
+    `the_backlog_and_chat_stacks_resolve_as_designed`)
+  - `docs/htui-keys.md` (toml block from `cargo run -q -p htui -- --default-keys --print-keys`; the new
+    `toggle_view` line lands after `open` in `[requirements]`, `:280-289`); `README.md` (`### Workspaces ›
+    requirements`, `:306-335`: a sentence on the graph and a `v` row in its key table `:318-328`; its first sentence
+    still says `l` / `h` switch between two sub-tabs, stale since MOD-117's **components**: fix it in passing)
   - `crates/htui/tests/it/workspaces_requirements.rs`; CREATE
-    `crates/htui/tests/it/snapshots/it__workspaces_requirements__{agy_graph_120,agy_graph_80,platform_graph_120}.snap`;
-    moved: every `it__workspaces_requirements__*` and `it__workspaces_tab__sub_tab_requirements_100` frame whose
-    hint row has room for `v graph` (D11), and any about-panel frame listing this stack
+    `crates/htui/tests/it/snapshots/it__workspaces_requirements__{agy_graph_120,agy_graph_80,platform_graph_120}.snap`.
+    Expected to move: none of the existing frames. Every one cuts its hint row at or before `Enter go to …`
+    (`agy_project_120`, `platform_workspace_120`, the write frames, `it__workspaces_tab__sub_tab_requirements_100`,
+    `agy_project_80`), so `v graph` has no room; any `.snap.new` outside the three new ones is a finding (D11)
 - **Types and signatures** (`requirements/mod.rs`):
   ```rust
   /// MOD-118 M2 D9: what the sub-tab draws; kept across entries and workspaces.
@@ -314,23 +351,27 @@ T2 `tree.rs` (one visibility). Serial order makes each safe.
   motion with the detail focused goes to `step_node`; `RequirementsOpen` on a node row goes through `open` as
   today, on an own requirement or area it is `Consumed` with nothing done, and `ListFold` (detail focused) is
   `Consumed` with nothing done (D7). `reselect` in the graph keeps a row whose node the projection holds, else the
-  first node's row. `show` keeps `view` across its reset and calls `graph.get_mut().reset()` when the workspace or
-  the owner changes in the graph. `render` draws `render_graph` where `render_tree` was (D10). `keys_line`: D8's
-  last hint. `row_cursor`: D9's string; `restore_row`: strips `graph|`/`graph` into `view` (and `reset`) before the
+  first node's row. `show` keeps `view` across its reset (`*self = Self { labels, ..Default }` today; carry `view`
+  and the `graph` canvas beside `labels`) and calls `graph.get_mut().reset()` when the workspace or the owner
+  changes in the graph. `render` draws `render_graph` where `render_tree` was (D10); `render` gets the pane's inner
+  `area` only, which is what `GraphCanvas::render`'s `pane` argument should be. `keys_line`: D8's hint, between
+  `move` and the sub-tab pair. `row_cursor`: D9's string; `restore_row`: strips `graph|`/`graph` into `view` (and `reset`) before the
   row (a bare `graph` restores the view and keeps the cursor); the `pending_row` path keeps the view already set.
 - **Tests first**:
   - `requirements/mod.rs` unit (over `Bench`): `v_toggles_and_keeps_the_cursor_both_ways` (a `↳` row survives
     `v` `v`); `an_area_cursor_lands_on_its_first_requirement_in_the_graph`; `j_and_k_walk_the_nodes_in_tree_order`
     (agy: `R-DRV-1`, `W-PLT-1`, `R-DRV-1.1`, `FIX-1`, `R-DRV-1.2`; detail asked once per new anchor);
     `enter_on_a_graph_node_goes_where_its_row_does` (item → `Reveal(Item)`, `W-PLT-1` →
-    `Reveal(Requirement)`, own requirement → nothing and the folds unchanged); `a_node_hidden_by_a_fold_is_unfolded_
+    `Reveal(Requirement)`, an outside parent → `Reveal(Requirement)` too (R1 F6, as
+    `enter_on_an_outside_parent_emits_its_reveal` `:2576`), own requirement → nothing and the folds unchanged); `a_node_hidden_by_a_fold_is_unfolded_
     back_in_the_tree`; `the_view_survives_another_workspace`; `the_row_cursor_names_the_view_and_restores_it`
     (`graph|item:…`, bare `graph`, a tree cursor puts the tree back); `the_hint_names_the_other_view`;
     `v_in_the_filter_is_typed` (the filter field takes it).
   - `views.rs`: `resolve(WORKSPACES_REQUIREMENTS, "v") == [Act::RequirementsToggleView]`;
     `the_compiled_defaults_validate` and `every_act_is_offered_by_a_stack_and_handled_by_a_view` stay green.
-  - `catalogue.rs`: `every_act_is_listed_and_has_a_row`, `every_act_has_exactly_one_row` (269).
-  - `tests/it/workspaces_requirements.rs` (its `requirements_of`/`agy_tree`/`workspace_tree` helpers, then `v`):
+  - `catalogue.rs`: `every_act_is_listed_and_has_a_row`, `every_act_has_exactly_one_row` (274).
+  - `tests/it/workspaces_requirements.rs` (its `requirements_of` `:61`/`agy_tree` `:82`/`workspace_tree` `:77`
+    helpers, which already step `l`, `l` past MOD-117's components sub-tab and `tab` into the detail, then `v`):
     `v_shows_the_graph_and_v_again_keeps_the_tree_cursor` (agy 120: on `↳ FIX-1`, `v`, snapshot `agy_graph_120`,
     `v`, `tree_cursor` holds `FIX-1`); `the_workspace_graph_draws_its_split` (snapshot `platform_graph_120`:
     `W-PLT-1`, `R-DRV-1` titled `agy`, `W-PLT-1.1`); `enter_on_a_split_node_lands_on_the_project_requirement_and_
@@ -338,13 +379,16 @@ T2 `tree.rs` (one visibility). Serial order makes each safe.
     `backspace`: Platform, still the graph, `v` shows the tree cursor on the `⇢` row);
     `enter_on_an_item_node_opens_it_and_back_returns_to_the_graph`; `the_graph_follows_the_cursor_at_80_columns`
     (agy 80, walk to `FIX-1`: its card whole; snapshot `agy_graph_80`); `a_graph_with_no_requirements_says_so`
-    (Graphics' group row, `g` in the list then `l`, `tab`, `v`: `NO_AREAS`); `offline_the_graph_keeps_the_mirror_
-    sentence` (the mirror harness of `offline_the_coverage_is_marked_from_the_mirror`); `the_filter_narrows_the_graph`.
+    (from `on_platform`: `g` in the list (Graphics' group row), then `l`, `l` (overview → components →
+    requirements; or one `h`, which wraps), `tab`, `v`: `NO_AREAS`, since Graphics' scope row
+    `PROJECT_SCOPE_GRAPHICS` holds no area); `offline_the_graph_keeps_the_mirror_sentence` (the mirror harness of
+    `offline_the_coverage_is_marked_from_the_mirror` `:492`: three `j`, `l`, `l`, then `v` with the list focused);
+    `the_filter_narrows_the_graph`.
 - **Check**:
   ```bash
   cargo test -p htui --all-features --lib -- ui::tabs::workspaces:: keys::
   env -u HTUI_TEST_QDRANT_URL cargo nextest run -p htui --all-features -E 'binary(it) and (test(/^workspaces_/) or test(/^keys/) or test(/^no_hardcoded_keys::/) or test(/^shell::/) or test(/^reveal::/))'
-  cargo insta test -p htui --all-features; cargo insta pending-snapshots   # D11: 3 new, hint rows only elsewhere
+  cargo insta test -p htui --all-features; cargo insta pending-snapshots   # D11: the 3 new ones, nothing else
   cargo clippy -p htui --all-targets --all-features -- -D warnings
   cargo clippy -p htui -- -D warnings
   cargo fmt -p htui --check
@@ -362,7 +406,8 @@ bash scripts/gate.sh                        # the main thread's; grep the log fo
 bash .claude/skills/handoff-run/scripts/validate-workflow-docs.sh
 ```
 
-Manual run in the sandbox: `cargo run -p htui -- --demo`, `1`, Platform, `l`, `tab`, `v`: `W-PLT-1` over `R-DRV-1
+Manual run in the sandbox: `cargo run -p htui -- --demo`, `1`, Platform (three `j`), `l`, `l` (past
+**components**; or one `h`), `tab`, `v`: `W-PLT-1` over `R-DRV-1
 agy` and `W-PLT-1.1`; `j` onto `R-DRV-1`, `Enter` lands on agy's graph with `W-PLT-1` above, `R-DRV-1.1` → `FIX-1`
 dotted; `⌫` back to Platform's graph; `v` shows the tree with the cursor on the `⇢` row. Then htui's entry: three
 clusters side by side, `j`/`k` walking across them with the camera following; and at 80 columns.
@@ -371,12 +416,13 @@ clusters side by side, `j`/`k` walking across them with the camera following; an
 
 | Risk | Likelihood | Mitigation |
 |---|---|---|
-| The M1 review (running now) moves the code this plan names | Medium | T3 re-reads `requirements/mod.rs` first; the plan names functions, not lines, for M1 code |
+| A T1/T2 item no test reaches fails `clippy --all-targets` (`dead_code` in the lib's test build, where the `expect` is off) | Medium | the Tasks note's limit (a); each task's test list calls every item |
+| Another main merge moves the pins again before the lane | Low | T3 reads `position`'s last arm and the `CATALOGUE.len()` pin before writing them; the plan names functions first, lines second |
 | rataflow draws an arrow badly at a whole-cell offset or a crossing edge hides a card | Medium | V_GAP 2 (findings §5.4), canvas tests on the agy and htui shapes; MOD-120 polishes routing |
 | The camera hides the cursor at 80 columns | Medium | D4's `ensure_node_visible` after every reset; `a_cursor_far_below_is_visible_after_a_walk`, the 80-column it-test |
 | A render-time sync rebuilds the flow every frame | Low | graphs are tens of nodes; `set_nodes` keeps the viewport (`execution_graph`'s fact-check R2) |
 | The `expect(dead_code)` gate trips a lane | Low | T3 deletes both lines; `cargo clippy -p htui -- -D warnings` in each task |
-| Hint-row snapshot churn hides a change | Medium | D11's review; T3 lists what moves |
+| Hint-row snapshot churn hides a change | Low | no existing frame has room for the new hint (checked); D11's review treats any `.snap.new` beyond the three new ones as a finding |
 | An item shared by two requirements draws a crossing edge | Low | accepted for M2 (OQ1); the tree stays exact |
 
 ## Acceptance
@@ -411,45 +457,70 @@ requirement node does nothing).
 
 ## Verified claims
 
-Every claim is `unverified` (drafted from source, no build); the fact-check fills the verdicts.
+Fact-checked 2026-11-24 against `dbc5db79` (no build; rataflow read from the locked `rataflow-0.1.0.crate`,
+extracted to `/tmp`; one compile probe on 1.98.1). Verdicts: `true`; `moved → amended` (true, line refs or pins
+changed and the plan now cites today's); `false → amended` (the claim was wrong and the plan was changed).
 
 | Claim | Verdict | Evidence |
 |---|---|---|
-| The workspace pins `rataflow = { version = "0.1", default-features = false, features = ["crossterm"] }`, comment: sugiyama excluded; `Cargo.lock` has no `rust-sugiyama` | unverified | `Cargo.toml:186-192`; lock search |
-| rataflow 0.1.0's source is `~/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/rataflow-0.1.0`; `Sugiyama`/`apply_layout` sit behind `#[cfg(feature = "sugiyama")]` (default on) | unverified | `src/layout.rs:60-202`; its `Cargo.toml` `[features] default = ["sugiyama", "crossterm"]` |
-| `FitViewOptions::with_zoom_range`, `with_nodes`; `Flow::request_fit_view_with_options`; `apply_pending_fit_view` re-fits until two same-size renders; `fit_bounds` centres with `center_on` (fractional) | unverified | `src/types/viewport.rs:142-239`; `src/state/viewport.rs:171-200` |
-| `Flow::ensure_node_visible` pans minimally with a 1-cell margin and does nothing before a render; `Flow::canvas_size` is public | unverified | `src/state/viewport.rs:210`, `:287-318` |
-| `Flow` as a widget sets the canvas area, applies a pending fit, and draws nothing under 2×2 | unverified | `src/ui/canvas.rs:21-44` |
-| `EdgeStyle::dotted()` draws `·` strokes; `EdgeStyle::with_stroke_style` exists | unverified | `src/ui/edge_render.rs:221-230`, `:267` |
-| `Node` builders `with_selected/draggable/connectable/deletable/handles` exist | unverified | `src/types/node.rs:186-263` |
-| `ExecutionGraph` lays out itself, keeps `Reveal { None, Cursor, Reset }`, renders a scratch buffer then sets `Viewport::new(x, MARGIN, 1.0)` and `ensure_node_visible`; builds `Flow::new().with_edges_reconnectable(false).with_deselect_on_pane_click(false)`; hidden handles bottom/top | unverified | `execution_graph.rs:140-190`, `:390-470`, `:705-745` |
-| `execution_graph.rs` tests draw through `ratatui::Terminal<TestBackend>` (`draw_at`) | unverified | `execution_graph.rs:1213-1225` |
-| `RunsTab` holds `graph: RefCell<ExecutionGraph>`; `toggle_view` flips `View` and syncs; `RunsNextStep`/`RunsPrevStep` move the cursor then `sync_graph`; the Runs view is not in a location | unverified | `runs.rs:454`, `:1040-1056`, `:2525-2532`; `View` usages (no `location`) |
-| `backlog.runs.toggle_view` is `[backlog.runs]` `"v"` `"list / flow"` | unverified | `catalogue.rs:2280-2286` |
-| No act in `WORKSPACES_REQUIREMENTS`' layers defaults to `v` (the `"v"` rows are `BoxesLogLevel`, `DocumentsNewVersion`, `RunsToggleView`, `DocsNewVersion`, `ReqsReserves`, `LogsLevel`) | unverified | `catalogue.rs:1589`, `:1705`, `:2284`, `:2365`, `:2432`, `:2502`; stack `views.rs:1386-1415` |
-| `RequirementsOpen` is `Act` `:1004`, row `:2098-2108`, `ALL` `:3284`, `position => 267` (the highest) `:3558`; `CATALOGUE.len()` pinned 268 `:3607`; `(RequirementsOpen, ListFold)` in `STATE_GUARDED` `:2878` | unverified | `keys/catalogue.rs` as cited |
-| `WORKSPACES_REQUIREMENTS` = view layer `[RequirementsOpen, NewArea, Amend, Withdraw, Filter]`, Workspaces acts, `Common` `[New, Back]`, `LIST_ALL`, `PANE`, `LAYOUT`, `HISTORY`, `GLOBAL`; its resolve test at `views.rs:2346` | unverified | `views.rs:1386-1415`, `:2346` |
-| No new stack means `DECLARED` (119) and the declared view count do not move | unverified | M1 plan D11 pins; T3 adds no stack |
-| `tree.rs`: `Row` (`Area`, `Requirement`, `From`, `Split`, `Covering`), `Owner`, `rows`, `owner_of`, `state_of`, `glyph` are `pub(crate)`; `glyph_style` is private | unverified | `requirements/tree.rs` |
-| `tree::rows` walks areas in order, each top-level row then its `From`, `Split`s, `Covering`s, then children | unverified | `Walk::requirement` in `tree.rs` |
-| `RequirementsView`: `selected: Option<Row>`, `show` resets with `*self = Self { labels, ..Default }` keeping pending reveal/row; `on_browse_key` routes `Step::of` with the detail focused; `open` folds on area/requirement rows; `put_cursor` unhides | unverified | `requirements/mod.rs` `show`, `on_browse_key`, `open`, `fold`, `put_cursor`, `unhide` |
-| `RequirementsView::render` takes `&self` (so the canvas needs a `RefCell`), splits `Fill(3)`/`Fill(2)` under a legend, the whole body under `SPLIT_ROWS = 12` | unverified | `requirements/mod.rs` `render`, `SPLIT_ROWS` |
-| `WorkspacesTab::location` appends `row_cursor()` after `ROW_SEPARATOR = '|'`; `restore` splits at the first `'|'` and hands the rest to `restore_row` | unverified | `workspaces/mod.rs:357`, `:2330-2395` |
-| `History::record` pushes only on a coarse `(tab, subtab, pane)` change; `History::jump` on any full-place change | unverified | `ui/shell/history.rs:34-68` |
-| `RequirementsSnapshot` holds `workspace`, `projects`, `coverage`, `states`, `outside`, `outside_owners`, `writable`; `refinements`, `owner_of`, `requirement` | unverified | `crates/htui/src/requirements.rs:104-215` |
-| Demo citations: `R-ENT-1` ← `ANA-1` (addresses), `ANA-2` (amends); `R-STO-1` ← `FEAT-1`, `FIX-1`; `R-ENT-2` ← `FEAT-2` tombstoned; agy `FIX-1` → `R-DRV-1.1`: htui has three components | unverified | `htui-core/src/fixtures.rs:2453-2485` |
-| Platform's trees: workspace `Area(PLT)`, `W-PLT-1`, `Split(W-PLT-1, R-DRV-1)`, `W-PLT-1.1`; agy `R-DRV-1`, `↑ from W-PLT-1`, `R-DRV-1.1`, `↳ FIX-1`, `R-DRV-1.2` | unverified | `tree.rs` tests `the_workspace_view_nests_children_and_lists_its_splits`, `a_project_view_says_where_a_split_comes_from` |
-| `tests/it/workspaces_requirements.rs` has `on_platform`, `requirements_of`, `workspace_tree`, `agy_tree`, `tree_cursor`, `detail_of`, the mirror harness | unverified | `:40-150`, `:313-405` |
-| The Workspaces tab's default layout is `TabLayout::DEFAULT` (list 50 %), so at 80 columns the detail's inner width is about 38 | unverified | `workspaces/mod.rs:108`; `ui/shell/mod.rs:105-112` (activity pane placement not checked) |
-| Workspace lints do not restrict `expect`/`allow` attributes; no `expect(dead_code` precedent in `crates/htui/src` | unverified | `Cargo.toml` `[workspace.lints.*]`; text search |
-| A `cfg_attr(not(test), expect(dead_code))` on a `mod` covers its items and fails clippy when unfulfilled | unverified | rustc lint-expectation semantics |
-| The skeleton spreads components by union-find and a sideways shift of extent + 4.0 | unverified | `spikes/ui-skeleton/src/flow.rs:557-612` |
-| README's `### Workspaces › requirements` section has the sub-tab's key table | unverified | `README.md:305-330` |
+| The workspace pins `rataflow = { version = "0.1", default-features = false, features = ["crossterm"] }`, comment: sugiyama excluded; `Cargo.lock` has no `rust-sugiyama` | moved → amended | `Cargo.toml:189-195` (comment `:189-194`, dep `:195`); `Cargo.lock:5130-5131` `rataflow 0.1.0`, 0 `sugiyama` matches; D3 cites `:189-195` |
+| rataflow 0.1.0's source is `~/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/rataflow-0.1.0`; `Sugiyama`/`apply_layout` sit behind `#[cfg(feature = "sugiyama")]` (default on) | false → amended (the path) | the sandbox's `~/.cargo/registry/src/` is empty; the crate is `~/.cargo/registry/cache/*/rataflow-0.1.0.crate` (extract to read it). Gate true: `src/layout.rs:61` `#[cfg(feature = "sugiyama")] mod sugiyama`, `Sugiyama` `:125`, `apply_layout` `:202`; crate `Cargo.toml` `default = ["sugiyama", "crossterm"]` |
+| `FitViewOptions::with_zoom_range`, `with_nodes`; `Flow::request_fit_view_with_options`; `apply_pending_fit_view` re-fits until two same-size renders; `fit_bounds` centres with `center_on` (fractional) | true | `src/types/viewport.rs:142-145` (`center_on`), `:148-177` (`fit_bounds` → `center_on` `:175`), `:230`, `:237`; `src/state/viewport.rs:179-182`, `:189-201` |
+| `Flow::ensure_node_visible` pans minimally with a 1-cell margin and does nothing before a render; `Flow::canvas_size` is public | true | `src/state/viewport.rs:287-318` (zero canvas returns `:289-291`, `margin = 1.0` `:299`); `pub fn canvas_size` `:210` |
+| `Flow` as a widget sets the canvas area, applies a pending fit, and draws nothing under 2×2 | true | `src/ui/canvas.rs:20-44` (`set_canvas_area` `:38`, `apply_pending_fit_view` `:41`, `< 2` return `:42`) |
+| `EdgeStyle::dotted()` draws `·` strokes; `EdgeStyle::with_stroke_style` exists | true | `src/ui/edge_render.rs:221-230`, `:267` |
+| `Node` builders `with_selected/draggable/connectable/deletable/handles` exist | true | `src/types/node.rs:186`, `:204`, `:221`, `:198`, `:257`; edges `with_deletable`/`with_selectable` `src/types/edge.rs:199`, `:205` |
+| `ExecutionGraph` lays out itself, keeps `Reveal { None, Cursor, Reset }`, renders a scratch buffer then sets `Viewport::new(x, MARGIN, 1.0)` and `ensure_node_visible`; builds `Flow::new().with_edges_reconnectable(false).with_deselect_on_pane_click(false)`; hidden handles bottom/top | moved → amended | `execution_graph.rs:146-190` (`project`), `:397-402` (`handles`), `:440-449` (`Reveal`), `:452` (struct), `:476-488` (`Default`, `Flow::new()…` `:479-481`), `:716-745` (`render`; scratch `:729-730`, `Viewport::new` `:739`, `ensure_node_visible` `:742`). Added: `handles`/`MARGIN` private, `drawable` `pub(super)` (`:434`) → T2 copies them |
+| `execution_graph.rs` tests draw through `ratatui::Terminal<TestBackend>` (`draw_at`) | true | `execution_graph.rs:1218-1224` |
+| `RunsTab` holds `graph: RefCell<ExecutionGraph>`; `toggle_view` flips `View` and syncs; `RunsNextStep`/`RunsPrevStep` move the cursor then `sync_graph`; the Runs view is not in a location | true | `runs.rs:454`, `:1042-1056`, `:2526-2533`; no `fn location` in `runs.rs`, `View::Flow` only in sync/render/keys/mouse |
+| `backlog.runs.toggle_view` is `[backlog.runs]` `"v"` `"list / flow"` | moved → amended | `catalogue.rs:2336-2342` |
+| No act in `WORKSPACES_REQUIREMENTS`' layers defaults to `v` (the `"v"` rows are `BoxesLogLevel`, `DocumentsNewVersion`, `RunsToggleView`, `DocsNewVersion`, `ReqsReserves`, `LogsLevel`) | moved → amended | `catalogue.rs:1607`, `:1732`, `:2337`, `:2418`, `:2485`, `:2558` (no other `"v"` anywhere in the file); stack `views.rs:1417-1446` |
+| `RequirementsOpen` is `Act` `:1004`, row `:2098-2108`, `ALL` `:3284`, `position => 267` (the highest) `:3558`; `CATALOGUE.len()` pinned 268 `:3607`; `(RequirementsOpen, ListFold)` in `STATE_GUARDED` `:2878` | moved → amended | `Act` `:1025` (last variant), row `:2154-2163`, `ALL` `:3347` (last), `position => 272` `:3626` (highest; MOD-117 took 267-271), `CATALOGUE.len()` **273** `:3725` (test `every_act_has_exactly_one_row` `:3706`, ladder ends `:3724`), `STATE_GUARDED` `:2934`. New act: `=> 273`, len 274 (D8, T3) |
+| `WORKSPACES_REQUIREMENTS` = view layer `[RequirementsOpen, NewArea, Amend, Withdraw, Filter]`, Workspaces acts, `Common` `[New, Back]`, `LIST_ALL`, `PANE`, `LAYOUT`, `HISTORY`, `GLOBAL`; its resolve test at `views.rs:2346` | moved → amended | composition true (`Common` before the Workspaces layer) at `views.rs:1417-1446`; resolve asserts in `the_backlog_and_chat_stacks_resolve_as_designed` `:2373`, `WORKSPACES_REQUIREMENTS` lines `:2525-2566` |
+| No new stack means `DECLARED` (119) and the declared view count do not move | moved → amended | `DECLARED.len() == 126` at `keys/stack.rs:551` (`WORKSPACES_REQUIREMENTS` is `DECLARED[54]`); T3 adds no stack, so it stays 126 |
+| `tree.rs`: `Row` (`Area`, `Requirement`, `From`, `Split`, `Covering`), `Owner`, `rows`, `owner_of`, `state_of`, `glyph` are `pub(crate)`; `glyph_style` is private | true | `tree.rs:82`, `:186`, `:573`, `:274`, `:294`, `:245`; `fn glyph_style` `:254`. `tree` is `mod tree;` (private, `requirements/mod.rs:26`): siblings reach it as `super::tree` |
+| `tree::rows` walks areas in order, each top-level row then its `From`, `Split`s, `Covering`s, then children | true | `Walk::areas` `tree.rs:424-451`, `Walk::requirement` `:455-548`: the row, `From` (when the parent is found), the `split into` note + `Split`s, `Covering`s (or the `nobody` note), then children; notes are not rows |
+| `RequirementsView`: `selected: Option<Row>`, `show` resets with `*self = Self { labels, ..Default }` keeping pending reveal/row; `on_browse_key` routes `Step::of` with the detail focused; `open` folds on area/requirement rows; `put_cursor` unhides | true | `requirements/mod.rs:240-277` (`selected` `:254`), `show` `:283-303`, `on_browse_key` `:602-650`, `open` `:448-484` (→ `fold` `:426`), `put_cursor` `:944`, `unhide` `:956-988`; `Step` is `ui::kit::scroll::Step` (`:54`) |
+| `RequirementsView::render` takes `&self` (so the canvas needs a `RefCell`), splits `Fill(3)`/`Fill(2)` under a legend, the whole body under `SPLIT_ROWS = 12` | true | `requirements/mod.rs:1332` (`&self`), `:1389`, `SPLIT_ROWS` `:68` (compared with the pane's inner height) |
+| `WorkspacesTab::location` appends `row_cursor()` after `ROW_SEPARATOR = '|'`; `restore` splits at the first `'|'` and hands the rest to `restore_row` | moved → amended | `workspaces/mod.rs:377`, `location` `:2619-2634`, `restore` `:2639-2688` (`split_once` `:2643`, `restore_row` `:2684`) |
+| `History::record` pushes only on a coarse `(tab, subtab, pane)` change; `History::jump` on any full-place change | true | `ui/shell/history.rs:34-36` (`coarse`), `:52-58`, `:64-70` |
+| `RequirementsSnapshot` holds `workspace`, `projects`, `coverage`, `states`, `outside`, `outside_owners`, `writable`; `refinements`, `owner_of`, `requirement` | true | `crates/htui/src/requirements.rs:105-130`, `owner_of` `:171`, `refinements` `:184`, `requirement` `:199` (searches `outside` too) |
+| Demo citations: `R-ENT-1` ← `ANA-1` (addresses), `ANA-2` (amends); `R-STO-1` ← `FEAT-1`, `FIX-1`; `R-ENT-2` ← `FEAT-2` tombstoned; agy `FIX-1` → `R-DRV-1.1`: htui has three components | true | `htui-core/src/fixtures.rs:2453-2462` (specs), `:2467` (`FEAT-2` `deleted_at`); `it__workspaces_requirements__read_only.snap` shows `R-ENT-1` (`ANA-1`, `ANA-2`), `R-ENT-2` (nobody), `R-STO-1` (`FEAT-1`, `FIX-1`) |
+| Platform's trees: workspace `Area(PLT)`, `W-PLT-1`, `Split(W-PLT-1, R-DRV-1)`, `W-PLT-1.1`; agy `R-DRV-1`, `↑ from W-PLT-1`, `R-DRV-1.1`, `↳ FIX-1`, `R-DRV-1.2` | true | `tree.rs:850` (`the_workspace_view_nests_children_and_lists_its_splits`), `:889` (`a_project_view_says_where_a_split_comes_from`) |
+| `tests/it/workspaces_requirements.rs` has `on_platform`, `requirements_of`, `workspace_tree`, `agy_tree`, `tree_cursor`, `detail_of`, the mirror harness | moved → amended | `:40`, `:61` (`l`, `l` since MOD-117), `:77`, `:82`, `list_cursor` `:87`, `:96`, `:112`, `select` `:128`, `seed_mirror_requirements` `:404`, `offline_the_coverage_is_marked_from_the_mirror` `:492-544` |
+| The Workspaces tab's default layout is `TabLayout::DEFAULT` (list 50 %), so at 80 columns the detail's inner width is about 38 | moved → amended | `workspaces/mod.rs:123`; `ui/shell/mod.rs:105-112`; `it__workspaces_requirements__agy_project_80.snap`: detail inner width 38, no activity column beside it |
+| Workspace lints do not restrict `expect`/`allow` attributes; no `expect(dead_code` precedent in `crates/htui/src` | true | `Cargo.toml:200-214`; `git grep 'expect(dead_code'`: only `crates/htui-agent/tests/it/recorder.rs:272` |
+| A `cfg_attr(not(test), expect(dead_code))` on a `mod` covers its items and fails clippy when unfulfilled | true, with limits → amended | probe on 1.98.1 (`/tmp` crate, `clippy::all` warn): unused items, non-test → clean; every item used, `expect` left → `error: this lint expectation is unfulfilled` under `-D warnings` (plain `check`: a warning); partly used → clean (still fulfilled); `--all-targets` (lib test build, attribute off) → `error: function ... is never used` for an item no test reaches. Tasks note limits (a), (b) |
+| The skeleton spreads components by union-find and a sideways shift of extent + 4.0 | moved → amended | `spikes/ui-skeleton/src/flow.rs:560-611` (`+ 4.0` `:609`) |
+| README's `### Workspaces › requirements` section has the sub-tab's key table | moved → amended | `README.md:306-335`, table `:318-328`; its first sentence names only overview and requirements (stale since MOD-117) |
+| **Added:** D7's outside parent shows M1's `lives_in_workspace` notice | false → amended | `requirements/mod.rs:448-484`: `Row::From { parent, .. } => reveal(parent)` (R1 F6); no `lives_in_workspace` in the tree; it-test `enter_on_an_outside_parent_lands_on_it_in_its_workspace` asserts no "lives in workspace" notice |
+| **Added:** the move hints end where D8 can append | false → amended | `HINT_MOVE` `requirements/mod.rs:119-124` ends with the sub-tab pair (R1 F12 "the sub-tab cycle last"); D8 puts `v` before it |
+| **Added:** the requirements sub-tab is one `l` from the overview | false → amended | `SubTab` `workspaces/mod.rs:288-334` (`Overview, Components, Requirements`, `next`/`prev` wrap); `SUB_TABS` `:284`; T3's Graphics test and the manual run use `l`, `l` |
+| **Added:** existing hint rows have room for `v graph` | false → amended | every frame cuts at or before `Enter go to …` (`agy_project_120.snap`, `platform_workspace_120.snap`, write frames; `sub_tab_requirements_100.snap` `W withdraw …`; `agy_project_80.snap` `e amend …`): T3 expects no existing snapshot to move; question Q1 |
+| **Added:** the detail pane draws its title first | true | `workspaces/mod.rs:1303-1304` `Pane::new(&title).title_first()` (`dbc5db79`); the requirements sub-tab renders into `Pane::inner(area)` (`:1207`, `:1246-1248`) |
+| **Added:** Graphics' group row has a scope row with no area (`NO_AREAS`, not `NO_SCOPE_ROW`) | true | `fixtures.rs:209` `PROJECT_SCOPE_GRAPHICS`, `:798-799`; `requirement_areas` `:2151-2175` gives only Platform's scope row an area; `requirements.rs:420-427` reads the scope row's entry when one exists; `render_tree` `requirements/mod.rs:1410` (`NO_SCOPE_ROW` only without an entry), `:1463` (`NO_AREAS`) |
+| **Added:** a new `[requirements]` row needs no `.since(..)` and no `MERGED` edit | true | MOD-117's rows (`CatalogueUpdate`, `Workspaces*`) carry no `.since`; `.since` doc `catalogue.rs:1088-1091`; `MERGED` `views.rs:1525-1534` already holds `WORKSPACES_REQUIREMENTS` |
+| **Added:** `every_act_is_offered_by_a_stack_and_handled_by_a_view` reads `requirements/mod.rs` | true | `views.rs:1730` (`VIEWS` lists `ui/tabs/workspaces/requirements/mod.rs`), test `:3096` |
+| **Added:** `location_names_the_sub_tab_and_restore_takes_it_back` exists and holds no snapshot | true | `workspaces/mod.rs:2928-2952`; `RequirementsView` fields are private to `requirements` → T3's graph case goes through `restore` |
+| **Added:** T3's nextest filter names real `it` modules | true | `tests/it/{keys,keys_file,no_hardcoded_keys,shell,reveal,workspaces_*}.rs`; `test(/^workspaces_/)` also runs `workspaces_requirements_pg` (needs the repo `.env` DSN or it skips) |
+| **Added:** `docs/htui-keys.md` has one toml block and the `[requirements]` table | true | ```` ```toml ```` `:28`; `[requirements]` `:280-289`, `open` `:285` |
 
 ### Task independence and brief size
 
 Touched files: **T1** `requirements/graph.rs` (new), `requirements/mod.rs` (one line). **T2**
 `requirements/canvas.rs` (new), `requirements/mod.rs` (one line), `requirements/tree.rs` (one visibility). **T3**
 `requirements/{mod,graph,canvas}.rs`, `workspaces/mod.rs`, `keys/{catalogue,views}.rs`, `docs/htui-keys.md`,
-`README.md`, `tests/it/workspaces_requirements.rs`, snapshots. Brief size (task + D1-D12, about 120 lines): T1 ≈ 200,
-T2 ≈ 185, T3 ≈ 215; each under ~300.
+`README.md`, `tests/it/workspaces_requirements.rs`, three new snapshots. Intersections (checked 2026-11-24): T1∩T2
+= `requirements/mod.rs`; T1∩T3 = `requirements/mod.rs`, `requirements/graph.rs`; T2∩T3 = `requirements/mod.rs`,
+`requirements/canvas.rs`; `tree.rs` is T2's alone. No task touches `execution_graph.rs`, `keys/stack.rs` (`DECLARED`
+stays 126) or `tests/it/workspaces_tab.rs` (no frame moves). Serial lane, so the overlaps are safe. Brief size (task +
+D1-D12, about 130 lines after the fact-check): T1 ≈ 210, T2 ≈ 195, T3 ≈ 235; each under ~300.
+
+## Fact-check questions
+
+- **Q1 — `v`'s hint is never on screen at 80-120 columns.** D8 puts `v graph` / `v tree` in `HINT_MOVE`, after `go
+  to`, `filter` and `move`; every existing frame cuts the hint row at or before `Enter go to …` (the writes come
+  first, MOD-115 M3 D-14). So the toggle is only discoverable through `?`, README and `docs/htui-keys.md`. Keep D8
+  (the plan's "first to go when narrow"), or lead `HINT_MOVE` with it, or put it before the write keys? The plan
+  as amended keeps D8's choice (after `move`, before the sub-tab pair) until the maintainer says otherwise; only the
+  hint's position in one `HintSpec` changes either way.
