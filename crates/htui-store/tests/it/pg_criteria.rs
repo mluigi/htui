@@ -442,6 +442,10 @@ async fn a_batch_and_a_withdraw_of_its_parent_never_half_land() {
             "round {round}: the parent lists all three parts or none"
         );
     }
+    // The split is printed, not asserted: scheduling may make the race one-sided (every batch
+    // before the withdraw, or every one after), and a flaky test is worse than none. The refused
+    // path is pinned deterministically by the conformance case
+    // `requirement_batch_is_all_or_nothing`.
     println!("{landed} of 20 batches landed before the withdraw");
 
     db.drop_db().await;

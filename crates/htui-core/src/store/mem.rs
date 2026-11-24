@@ -11019,6 +11019,9 @@ impl State {
     /// [`State::mint`] does for an item. Every refusal runs before a counter moves, in MOD-149
     /// D4's order: the area, then the refined parent (found, in reach, same area when nested, not
     /// withdrawn), then the row's own references.
+    ///
+    /// [`State::mint_requirements`] restores what this changes on a refused batch: a field this
+    /// changes must join that list.
     fn mint_requirement(
         &mut self,
         area: RequirementAreaId,
