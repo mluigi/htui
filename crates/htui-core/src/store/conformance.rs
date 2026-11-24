@@ -27273,7 +27273,7 @@ async fn requirement_batch_is_all_or_nothing<S: WriteStore>(store: &S) {
         ]
     };
 
-    let cases: [(&str, Vec<(RequirementAreaId, NewRequirement)>, BatchRefusal); 4] = [
+    let cases = [
         (
             "a last element out of reach",
             batch_with(&|head| (gfx, refining("Out of reach.", Some(head)))),

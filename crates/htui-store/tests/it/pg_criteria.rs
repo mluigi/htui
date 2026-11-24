@@ -39,8 +39,8 @@ use htui_core::store::conformance::assert_leased_for;
 use htui_core::store::traits::{box_not_a_child_of, target_has_runs, target_retired};
 use htui_core::store::{
     CasOutcome, DeleteReach, DeleteTarget, ReadStore as _, SettingRung, StepFence, UpdateOutcome,
-    WriteStore as _, already_exists, memory_entry_closed, memory_subject_taken, workspace_gone,
-    workspace_has_stopped_run,
+    WriteStore as _, already_exists, memory_entry_closed, memory_subject_taken,
+    requirement_withdrawn, workspace_gone, workspace_has_stopped_run,
 };
 use htui_store::PgStore;
 use sqlx::Row as _;
@@ -340,6 +340,176 @@ async fn concurrent_children_take_distinct_numbers() {
         },
         "eight distinct keys, R-ENT-1.1 to R-ENT-1.8"
     );
+
+    db.drop_db().await;
+}
+
+/// A top-level requirement request by the fixture user on the fixture box.
+fn race_requirement(body: String, refines_id: Option<RequirementId>) -> NewRequirement {
+    NewRequirement {
+        id: RequirementId::new(),
+        body,
+        rationale: String::new(),
+        priority: Priority::Must,
+        created_by: ids::USER,
+        box_id: Some(ids::BOX),
+        refines_id,
+    }
+}
+
+/// MOD-118 M3 D3: a batch splitting an existing `W-` requirement races a withdraw of that
+/// requirement, twenty times. Each element reads its parent `FOR SHARE`, so either the batch
+/// lands first and the withdraw waits for it, or the withdraw lands first and the batch is
+/// refused whole: all three parts or none, never a part refining a withdrawn requirement.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_batch_and_a_withdraw_of_its_parent_never_half_land() {
+    let Some(db) = common::demo_db().await else {
+        return;
+    };
+
+    let left = PgStore::connect(&db.url, &db.identity)
+        .await
+        .expect("second pool")
+        .store;
+    let right = PgStore::connect(&db.url, &db.identity)
+        .await
+        .expect("third pool")
+        .store;
+
+    let mut landed = 0;
+    for round in 0..20 {
+        let head = left
+            .mint_requirement(
+                ids::AREA_PLT,
+                race_requirement(format!("head {round}"), None),
+            )
+            .await
+            .expect("the head lands");
+        let batch = vec![
+            (
+                ids::AREA_ENT,
+                race_requirement(format!("htui {round}"), Some(head.id)),
+            ),
+            (
+                ids::AREA_DRV,
+                race_requirement(format!("agy {round}"), Some(head.id)),
+            ),
+            (
+                ids::AREA_PLT,
+                race_requirement(format!("nested {round}"), Some(head.id)),
+            ),
+        ];
+        let asked: Vec<RequirementId> = batch.iter().map(|(_, new)| new.id).collect();
+
+        let (minted, withdrawn) = futures::future::join(
+            left.mint_requirements(batch),
+            right.withdraw_requirement(head.id, 1, ids::HTUI_ANA_2, ids::USER, Some(ids::BOX)),
+        )
+        .await;
+        withdrawn.expect("the withdraw lands either way");
+
+        let mut found = Vec::new();
+        for id in &asked {
+            found.push(right.requirement(*id).await.expect("a read").is_some());
+        }
+        match minted {
+            Ok(rows) => {
+                landed += 1;
+                assert_eq!(
+                    rows.iter().map(|row| row.id).collect::<Vec<_>>(),
+                    asked,
+                    "round {round}: the batch answers its rows in order"
+                );
+                assert_eq!(found, [true; 3], "round {round}: all three parts landed");
+            }
+            Err(htui_core::store::StoreError::Constraint(message)) => {
+                assert_eq!(
+                    message,
+                    requirement_withdrawn(&head.key),
+                    "round {round}: the batch is refused on the withdrawn parent"
+                );
+                assert_eq!(found, [false; 3], "round {round}: and none of it landed");
+            }
+            Err(other) => panic!("round {round}: the batch lands or is refused, got {other:?}"),
+        }
+        assert_eq!(
+            right
+                .requirement_refinements(head.id)
+                .await
+                .expect("a read")
+                .len(),
+            if found[0] { 3 } else { 0 },
+            "round {round}: the parent lists all three parts or none"
+        );
+    }
+    println!("{landed} of 20 batches landed before the withdraw");
+
+    db.drop_db().await;
+}
+
+/// MOD-118 M3 D1, D3: twenty two-element batches from two pools into one area take exactly
+/// consecutive numbers, each batch a consecutive pair (the counter row stays locked until its
+/// transaction commits), and the counter ends at the last.
+#[tokio::test(flavor = "multi_thread")]
+async fn concurrent_batches_take_consecutive_numbers() {
+    let Some(db) = common::demo_db().await else {
+        return;
+    };
+
+    let left = PgStore::connect(&db.url, &db.identity)
+        .await
+        .expect("second pool")
+        .store;
+    let right = PgStore::connect(&db.url, &db.identity)
+        .await
+        .expect("third pool")
+        .store;
+
+    let batches = join_all((0..20).map(|n| {
+        let store = if n % 2 == 0 { &left } else { &right };
+        let batch = vec![
+            (
+                ids::AREA_ENT,
+                race_requirement(format!("batch {n} first"), None),
+            ),
+            (
+                ids::AREA_ENT,
+                race_requirement(format!("batch {n} second"), None),
+            ),
+        ];
+        async move { store.mint_requirements(batch).await }
+    }))
+    .await;
+
+    let mut numbers = Vec::new();
+    for batch in batches {
+        let rows = batch.expect("every batch lands");
+        let pair: Vec<i32> = rows
+            .iter()
+            .map(|row| row.number.expect("a top-level mint has a number"))
+            .collect();
+        assert_eq!(
+            pair[1],
+            pair[0] + 1,
+            "a batch's two mints are consecutive: {pair:?}"
+        );
+        numbers.extend(pair);
+    }
+    numbers.sort_unstable();
+    assert_eq!(
+        numbers,
+        (3..43).collect::<Vec<i32>>(),
+        "forty batched mints after the fixture's two are exactly 3..=42: no duplicate, no gap"
+    );
+    // Runtime-checked, as `rows_of` is: a test's `query!` would need its own `.sqlx` entry.
+    let last = sqlx::query_scalar::<_, i32>(
+        "SELECT last_value FROM requirement_key_counter WHERE area_id = $1",
+    )
+    .bind(ids::AREA_ENT.as_uuid())
+    .fetch_one(&db.pool)
+    .await
+    .expect("read requirement_key_counter");
+    assert_eq!(last, 42, "the counter ends at the highest number minted");
 
     db.drop_db().await;
 }
