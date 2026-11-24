@@ -93,6 +93,7 @@ use crate::skills::{
     McpServerWrite, SkillWrite, SkillsSnapshot, StaleWhat,
 };
 use crate::stop_report::{ResumeWrite, StopTarget, StopWrite};
+use crate::target_settings::{self, TargetsSnapshot};
 use crate::templates::{self, TemplateBody, TemplatesSnapshot};
 use crate::ui::overlay::OverlayId;
 use crate::ui::tabs::TabId;
@@ -676,6 +677,30 @@ pub enum StoreRequest {
         expected: DateTime<Utc>,
         /// The target; `None` inherits the Settings default.
         target: Option<htui_core::model::TargetId>,
+    },
+    /// Every non-retired target with its boxes, status, why, agents and login hints (MOD-44 M3,
+    /// P37): [`target_settings::snapshot`], answered with [`StoreReply::Targets`]. Offline it is
+    /// read from the mirror, marked offline.
+    Targets,
+    /// Add a docker target on an image, bound to a new container box of this box (MOD-44 M3,
+    /// P38): served by [`target_settings::serve`] over the writer and answered with
+    /// [`StoreReply::Targets`], the new row in `added`. A refused image or name, offline and
+    /// a refused attach (the target then deleted) are [`StoreReply::Failed`].
+    AddDockerTarget {
+        /// `target.name`, stored as given.
+        name: String,
+        /// The image reference, stored trimmed.
+        image: String,
+    },
+    /// Retire a target under compare-and-set on `target.updated_at` (MOD-44 M3, P41). Answered
+    /// with [`StoreReply::Targets`] when it applied and [`StoreReply::TargetsStale`] when the
+    /// token was spent or the target is gone; `target_in_use` and a target another machine
+    /// manages are [`StoreReply::Failed`].
+    RetireTarget {
+        /// The target, as a snapshot listed it.
+        id: htui_core::model::TargetId,
+        /// The `updated_at` the question was asked on.
+        expected: DateTime<Utc>,
     },
     /// This user's headless workers' log lines (MOD-122 M2 D10): `id > after`, oldest first, at
     /// most 2 000; `after: None` is the newest 2 000. Served in `try_serve` through
@@ -1891,6 +1916,10 @@ impl StoreRequest {
             Self::NewProject { .. } => "new_project",
             Self::TargetChoices(..) => "target_choices",
             Self::SetWorkspaceTarget { .. } => "set_workspace_target",
+            // The three of `target_settings::REQUEST_NAMES`, in that order (MOD-44 M3).
+            Self::Targets => "targets",
+            Self::AddDockerTarget { .. } => "add_docker_target",
+            Self::RetireTarget { .. } => "retire_target",
             Self::WorkerLogs { .. } => "worker_logs",
             Self::Activity { .. } => "activity",
             Self::SweepRetention => "sweep_retention",
@@ -2583,6 +2612,12 @@ pub enum StoreReply {
         /// The sentence.
         reason: String,
     },
+    /// The targets, freshly read (MOD-44 M3, P37): the answer to [`StoreRequest::Targets`] and to
+    /// every target write that applied.
+    Targets(Box<TargetsSnapshot>),
+    /// A retire missed its token or its target is gone (MOD-44 M3, P41): the targets as they are
+    /// now, for the question to close against.
+    TargetsStale(Box<TargetsSnapshot>),
     /// The answer to [`StoreRequest::WorkerLogs`] (MOD-122 M2 D10): rows oldest first, empty
     /// offline.
     WorkerLogs(Vec<WorkerLogLine>),
@@ -3505,6 +3540,12 @@ async fn try_serve(backend: &Backend, request: &StoreRequest) -> StoreResult<Sto
         | StoreRequest::SetWorkspaceTarget { .. } => {
             workspace_setup::serve(backend, request).await?
         }
+        // MOD-44 M3 P37, P38, P41: the Targets section's read, add and retire. The read answers
+        // offline from the mirror; the writes go through the writer, so offline they are refused
+        // before any write, and the `?` keeps `go_offline` working for an `Unreachable`.
+        StoreRequest::Targets
+        | StoreRequest::AddDockerTarget { .. }
+        | StoreRequest::RetireTarget { .. } => target_settings::serve(backend, request).await?,
         // MOD-122 M2 D10, blueprint F5/F11: one read, inline. Offline answers empty (the tab
         // merges it, adding nothing); the `?` keeps `go_offline` working for an `Unreachable`.
         StoreRequest::WorkerLogs { after } => {
@@ -8730,6 +8771,49 @@ mod tests {
         .name();
         assert_eq!(choices, "run_on_choices");
         assert!(!box_settings::REQUEST_NAMES.contains(&choices));
+    }
+
+    /// The three target requests are named exactly as `target_settings::REQUEST_NAMES` lists
+    /// them, so the section's `Failed` match and the worker cannot drift apart (MOD-44 M3).
+    #[test]
+    fn target_requests_are_named_as_target_settings_lists_them() {
+        assert_eq!(
+            [
+                StoreRequest::Targets.name(),
+                StoreRequest::AddDockerTarget {
+                    name: String::new(),
+                    image: String::new(),
+                }
+                .name(),
+                StoreRequest::RetireTarget {
+                    id: htui_core::model::TargetId::new(),
+                    expected: Utc::now(),
+                }
+                .name(),
+            ],
+            target_settings::REQUEST_NAMES
+        );
+    }
+
+    /// MOD-44 M3 P38: an add offline is refused before any read, by name.
+    #[tokio::test]
+    async fn try_serve_refuses_an_add_offline() {
+        let root = tempfile::tempdir().expect("a throwaway config root");
+        let cache = CacheStore::open(root.path(), "targets-offline", PgStore::schema_version())
+            .await
+            .expect("a fresh mirror");
+        let backend = Backend::Offline {
+            cache,
+            since: Some(Utc::now()),
+        };
+        let request = StoreRequest::AddDockerTarget {
+            name: "dev".to_owned(),
+            image: "img:1".to_owned(),
+        };
+        match try_serve(&backend, &request).await {
+            Err(StoreError::Unreachable(message)) => assert_eq!(message, DATABASE_UNREACHABLE),
+            other => panic!("offline, the add is unreachable: {other:?}"),
+        }
     }
 
     /// The three agent registry requests are named exactly as `agent_settings::REQUEST_NAMES`

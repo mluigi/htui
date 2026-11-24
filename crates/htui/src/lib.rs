@@ -54,6 +54,7 @@ pub mod state_cmd;
 pub mod stop_cmd;
 pub mod stop_report;
 pub mod store_worker;
+pub mod target_settings;
 pub mod templates;
 pub mod terminal;
 pub mod ui;
