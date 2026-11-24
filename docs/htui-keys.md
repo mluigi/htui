@@ -458,4 +458,21 @@ option_6 = ["6"]  # answer
 option_7 = ["7"]  # answer
 option_8 = ["8"]  # answer
 option_9 = ["9"]  # answer
+
+[compose]
+scope_prev    = ["up"]          # previous scope
+scope_next    = ["down"]        # next scope
+talk          = ["tab"]         # talk it through
+grow_width    = ["ctrl-right"]  # wider
+shrink_width  = ["ctrl-left"]   # narrower
+grow_height   = ["ctrl-down"]   # taller
+shrink_height = ["ctrl-up"]     # shorter
+maximise      = ["f11"]         # maximise
+rewrite       = ["r"]           # rewrite
+edit          = ["e"]           # edit
+refines       = ["p"]           # refines
+area          = ["a"]           # area
+keep          = ["space"]       # keep/drop
+create        = ["enter"]       # create
+cancel        = []              # cancel; Esc always
 ```

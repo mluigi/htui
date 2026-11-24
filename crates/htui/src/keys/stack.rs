@@ -445,6 +445,14 @@ pub static DECLARED: &[(&str, Stack<'static>)] = &[
     ("in Settings > Targets", views::TARGETS_BROWSE),
     ("in the Targets add form", views::TARGETS_FORM),
     ("in the Targets retire question", views::TARGETS_CONFIRM),
+    // MOD-118 M3 D16: the compose modal's four, appended likewise.
+    ("in the compose modal, describing", views::COMPOSE_DESCRIBE),
+    ("in the compose modal, rewriting", views::COMPOSE_REWRITING),
+    ("in the compose modal, editing", views::COMPOSE_EDIT),
+    (
+        "in the compose modal's discard question",
+        views::COMPOSE_DISCARD,
+    ),
 ];
 
 impl Keys {
@@ -553,7 +561,8 @@ mod tests {
         // MOD-118 M1 D11: the Workspaces requirements sub-tab, 127; T5 moved it into the slot
         // the Requirements tab's browse stack left, 126.
         // MOD-44 M3 P43: Settings › Targets' browse, add form and retire question, 129.
-        assert_eq!(DECLARED.len(), 129);
+        // MOD-118 M3 D16: the compose modal's describe, rewriting, edit and discard stacks, 133.
+        assert_eq!(DECLARED.len(), 133);
         assert_eq!(
             DECLARED[54],
             (

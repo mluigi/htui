@@ -1688,6 +1688,72 @@ pub const HIERARCHY_PICKER: Stack<'static> = Stack::new(&[
     MODAL,
 ]);
 
+/// The compose modal while describing (MOD-118 M3 D16, `ui::kit::compose`): the arrows pick the
+/// scope (they shadow the field's line moves), `tab` is the talk-it-through slot, the size keys
+/// resize; the field types the rest, submits on `field.submit` and closes on `field.cancel`. No
+/// `global` pane key nor `layout` key reaches it (`MODAL`), so the `ctrl` arrows are the modal's.
+pub const COMPOSE_DESCRIBE: Stack<'static> = Stack::new(&[
+    Layer::view(
+        Context::Compose,
+        &[
+            Act::ComposeScopePrev,
+            Act::ComposeScopeNext,
+            Act::ComposeTalk,
+            Act::ComposeGrowWidth,
+            Act::ComposeShrinkWidth,
+            Act::ComposeGrowHeight,
+            Act::ComposeShrinkHeight,
+            Act::ComposeMaximise,
+        ],
+    ),
+    FIELD,
+    MODAL,
+]);
+
+/// The compose modal while the rewrite runs (MOD-118 M3 D16): `esc` stops it (the text is
+/// reviewed as typed), the size keys resize.
+pub const COMPOSE_REWRITING: Stack<'static> = Stack::new(&[
+    Layer::view(
+        Context::Compose,
+        &[
+            Act::ComposeCancel,
+            Act::ComposeGrowWidth,
+            Act::ComposeShrinkWidth,
+            Act::ComposeGrowHeight,
+            Act::ComposeShrinkHeight,
+            Act::ComposeMaximise,
+        ],
+    ),
+    MODAL,
+]);
+
+/// The compose modal editing a review row's text (MOD-118 M3 D16): a text area, so `enter`
+/// breaks the line, `form.save` keeps the edit and `field.cancel` drops it; the size keys
+/// resize.
+pub const COMPOSE_EDIT: Stack<'static> = Stack::new(&[
+    Layer::view(
+        Context::Compose,
+        &[
+            Act::ComposeGrowWidth,
+            Act::ComposeShrinkWidth,
+            Act::ComposeGrowHeight,
+            Act::ComposeShrinkHeight,
+            Act::ComposeMaximise,
+        ],
+    ),
+    FIELD,
+    FORM_SAVE,
+    MODAL,
+]);
+
+/// The compose modal's discard question (MOD-118 M3 D17): "discard this draft?", or "rewrite
+/// again and drop your edits?"; `y` yes, `n`/`esc` no. View-led, as [`WORKSPACES_CONFIRM`] is.
+pub const COMPOSE_DISCARD: Stack<'static> = Stack::new(&[
+    Layer::view(Context::Compose, &[]),
+    Layer::only(Context::Confirm, &[Act::ConfirmYes, Act::ConfirmNo]),
+    MODAL,
+]);
+
 #[cfg(test)]
 mod tests {
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -1782,6 +1848,7 @@ mod tests {
         source!("ui/tabs/workspaces/components.rs"),
         source!("ui/tabs/workspaces/wizard.rs"),
         source!("ui/shell/activity.rs"),
+        source!("ui/kit/compose.rs"),
     ];
 
     /// Act sites beside [`VIEWS`] (MOD-67 M6 D7): files that handle a view stack's acts without
@@ -1837,6 +1904,18 @@ mod tests {
         Act::AnswerOption9,
         Act::RequirementsPriorityMust,
         Act::RequirementsPriorityLater,
+    ];
+
+    /// MOD-118 M3 T3: the compose review's own acts, which only the subject's review stack
+    /// (`COMPOSE_REQUIREMENT_REVIEW`, M3 T5) offers. Until it is declared no stack offers them;
+    /// T5 empties this list.
+    const OFFERED_LATER: &[Act] = &[
+        Act::ComposeRewrite,
+        Act::ComposeEdit,
+        Act::ComposeRefines,
+        Act::ComposeArea,
+        Act::ComposeKeep,
+        Act::ComposeCreate,
     ];
 
     /// Pairs every stack this module declares with its name (MOD-67 M6 R1 LOW-4).
@@ -1973,6 +2052,10 @@ mod tests {
         QUEUE_OVERLAY,
         HIERARCHY_PICKER,
         LEAVE,
+        COMPOSE_DESCRIBE,
+        COMPOSE_REWRITING,
+        COMPOSE_EDIT,
+        COMPOSE_DISCARD,
     ];
 
     /// The files a stack's acts are handled in beside the files that name it (MOD-67 M6 R1
@@ -2054,6 +2137,63 @@ mod tests {
 
     fn resolve(stack: Stack<'_>, spec: &str) -> Vec<Act> {
         Keys::compiled().actions(stack, chord(spec))
+    }
+
+    /// MOD-118 M3 D16: the compose modal's stacks. Describing, the arrows pick the scope ahead of
+    /// the field's line moves, `tab` talks, the `ctrl` arrows and `f11` size the modal (no pane
+    /// or layout key below) and `enter` submits the field; editing, `enter` is the text area's
+    /// and `ctrl-s` keeps the edit; the discard question answers `y`, and `esc` says no.
+    #[test]
+    fn the_compose_stacks_resolve_their_keys() {
+        assert_eq!(
+            resolve(COMPOSE_DESCRIBE, "up"),
+            [Act::ComposeScopePrev, Act::FieldLineUp]
+        );
+        assert_eq!(
+            resolve(COMPOSE_DESCRIBE, "down"),
+            [Act::ComposeScopeNext, Act::FieldLineDown]
+        );
+        assert_eq!(
+            resolve(COMPOSE_DESCRIBE, "ctrl-right"),
+            [Act::ComposeGrowWidth]
+        );
+        assert_eq!(
+            resolve(COMPOSE_DESCRIBE, "ctrl-left"),
+            [Act::ComposeShrinkWidth]
+        );
+        assert_eq!(
+            resolve(COMPOSE_DESCRIBE, "ctrl-down"),
+            [Act::ComposeGrowHeight]
+        );
+        assert_eq!(
+            resolve(COMPOSE_DESCRIBE, "ctrl-up"),
+            [Act::ComposeShrinkHeight]
+        );
+        assert_eq!(resolve(COMPOSE_DESCRIBE, "f11"), [Act::ComposeMaximise]);
+        assert_eq!(resolve(COMPOSE_DESCRIBE, "tab"), [Act::ComposeTalk]);
+        assert_eq!(resolve(COMPOSE_DESCRIBE, "enter"), [Act::FieldSubmit]);
+        assert_eq!(resolve(COMPOSE_DESCRIBE, "esc"), [Act::FieldCancel]);
+        assert_eq!(resolve(COMPOSE_REWRITING, "esc"), [Act::ComposeCancel]);
+        assert_eq!(resolve(COMPOSE_REWRITING, "f11"), [Act::ComposeMaximise]);
+        assert_eq!(resolve(COMPOSE_REWRITING, "r"), []);
+        assert_eq!(resolve(COMPOSE_EDIT, "enter"), [Act::FieldSubmit]);
+        assert_eq!(resolve(COMPOSE_EDIT, "ctrl-s"), [Act::FormSave]);
+        assert_eq!(resolve(COMPOSE_EDIT, "esc"), [Act::FieldCancel]);
+        assert_eq!(resolve(COMPOSE_EDIT, "ctrl-up"), [Act::ComposeShrinkHeight]);
+        assert_eq!(resolve(COMPOSE_DISCARD, "y"), [Act::ConfirmYes]);
+        assert_eq!(resolve(COMPOSE_DISCARD, "n"), [Act::ConfirmNo]);
+        assert_eq!(resolve(COMPOSE_DISCARD, "esc"), [Act::ConfirmNo]);
+        for stack in [
+            COMPOSE_DESCRIBE,
+            COMPOSE_REWRITING,
+            COMPOSE_EDIT,
+            COMPOSE_DISCARD,
+        ] {
+            assert!(stack.captures_text() == (stack == COMPOSE_DESCRIBE || stack == COMPOSE_EDIT));
+            for spec in ["ctrl-pgdn", "alt-left", "<", "z"] {
+                assert_eq!(resolve(stack, spec), [], "{spec}");
+            }
+        }
     }
 
     /// MOD-166 M3 D7: the memory pane's four new acts are rebound through `[settings.memory]`,
@@ -2939,6 +3079,8 @@ mod tests {
                 "BACKLOG_FILTER",
                 "ITEM_FORM",
                 "WORKSPACES_FORM",
+                "COMPOSE_DESCRIBE",
+                "COMPOSE_EDIT",
             ]
         );
         for &(phrase, stack) in DECLARED {
@@ -3034,7 +3176,8 @@ mod tests {
         // MOD-118 M1 D11: the Workspaces requirements sub-tab's, 120; T5: the Requirements
         // tab's browse stack went with the tab, 119.
         // MOD-44 M3 P43: Settings › Targets' browse, add form and retire question, 122.
-        assert_eq!(views.len(), 122);
+        // MOD-118 M3 D16: the compose modal's describe, rewriting, edit and discard stacks, 126.
+        assert_eq!(views.len(), 126);
         for &&(phrase, stack) in &views {
             let first = stack.layers()[0];
             assert!(first.inherits(), "{phrase}: layer 0 is not a view layer");
@@ -3177,10 +3320,20 @@ mod tests {
     #[test]
     fn every_act_is_offered_by_a_stack_and_handled_by_a_view() {
         for spec in CATALOGUE {
+            let offered = DECLARED
+                .iter()
+                .any(|(_, stack)| stack.view_admits(spec.context, spec.act));
+            if OFFERED_LATER.contains(&spec.act) {
+                assert!(
+                    !offered,
+                    "[{}] {} is offered now: drop it from OFFERED_LATER",
+                    spec.context.table(),
+                    spec.name
+                );
+                continue;
+            }
             assert!(
-                DECLARED
-                    .iter()
-                    .any(|(_, stack)| stack.view_admits(spec.context, spec.act)),
+                offered,
                 "no declared stack offers [{}] {}",
                 spec.context.table(),
                 spec.name
