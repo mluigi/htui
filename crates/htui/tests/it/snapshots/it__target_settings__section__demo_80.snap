@@ -1,0 +1,29 @@
+---
+source: crates/htui/tests/it/target_settings.rs
+assertion_line: 1747
+expression: frame
+---
+Graphics   ¹Settings       0 working · 0 waiting · memory ·  F9  about   ?  keys
+╭─ Targets ─────────────────────────────────────────────────────────── Targets ╮
+│▌dev  docker  unprepared      kind            docker                          │
+│ this box  local  ready       image           img:1                           │
+│                              digest          not probed                      │
+│                              status          unprepared                      │
+│                              why             never probed · p probes it      │
+│                              container       dev                             │
+│                              parent          DESKTOP-HTUI (this box)         │
+│                              last probe      never                           │
+│                              agents          —                               │
+│                              logins          —                               │
+│                              collect asks    per project:                    │
+│                                              collect_confirm_paths in        │
+│                                              Settings › Prompt               │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│added target dev · p probes it                                                │
+╰─j/k move · n new · p probe · d retire · r reload─────────────────────────────╯

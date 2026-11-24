@@ -1,0 +1,35 @@
+---
+source: crates/htui/tests/it/target_settings.rs
+assertion_line: 1260
+expression: frame
+---
+▌dev  docker  unprepared      kind            docker
+ this box  local  ready       image           img:1
+                              digest          not probed
+                              status          unprepared
+                              why             never probed · p probes it
+                              container       dev
+                              parent          DESKTOP-HTUI (this box)
+                              last probe      never
+                              agents          —
+                              logins          —
+                              collect asks    per project: collect_confirm_paths in Settings ›
+                                              Prompt
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+retire target dev? Its container box stays listed in Settings › Boxes; the logins volume
+htui-home-01234567-89ab-4def-8123-456789abcdef is kept. y / n

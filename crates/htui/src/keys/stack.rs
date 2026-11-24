@@ -441,6 +441,10 @@ pub static DECLARED: &[(&str, Stack<'static>)] = &[
         "in the component wizard's preview",
         views::WORKSPACES_WIZARD_REVIEW,
     ),
+    // MOD-44 M3 P43: Settings › Targets' three, appended likewise.
+    ("in Settings > Targets", views::TARGETS_BROWSE),
+    ("in the Targets add form", views::TARGETS_FORM),
+    ("in the Targets retire question", views::TARGETS_CONFIRM),
 ];
 
 impl Keys {
@@ -548,7 +552,8 @@ mod tests {
         // MOD-117 M2 D15 (T6): the add-component wizard's lists, choices and preview, 126.
         // MOD-118 M1 D11: the Workspaces requirements sub-tab, 127; T5 moved it into the slot
         // the Requirements tab's browse stack left, 126.
-        assert_eq!(DECLARED.len(), 126);
+        // MOD-44 M3 P43: Settings › Targets' browse, add form and retire question, 129.
+        assert_eq!(DECLARED.len(), 129);
         assert_eq!(
             DECLARED[54],
             (

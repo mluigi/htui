@@ -1,0 +1,1080 @@
+//! The targets section of the Settings tab (MOD-44 M3, P37, P41, P43): every non-retired target
+//! on the left, the selected one's detail on the right, and the keys that add a docker target,
+//! probe one from this box and retire one.
+//!
+//! A section like `Boxes`: the read is unscoped, every reply replaces the list whole and the
+//! selection is kept by id. It holds no store handle (`R-NF-3`): the read, the add and the retire
+//! are served by [`crate::target_settings`] in the store loop, the probe by the agent runtime
+//! (P39). One write at a time (`busy`), one probe at a time (`probing`), and every write is
+//! followed by a fresh read.
+//!
+//! A `local` target and a docker target another machine runs are read only (P37): `p` and `d`
+//! refuse on them with the worker's own sentences, so the refusal reads the same from either side.
+//! Offline (no writer) the list is the mirror's and `n`, `p` and `d` refuse with the house
+//! offline sentence. The login commands are derived on every read (P40) and wrap in the detail
+//! column, never cut, so they stay copyable.
+
+use core::cell::Cell;
+
+use chrono::{DateTime, Utc};
+use crossterm::event::KeyEvent;
+use htui_agent::docker::container::DockerLocator;
+use htui_agent::docker::{home_volume, not_linux};
+use htui_core::model::{Scope, TargetId, TargetKind};
+use htui_core::store::StoreError;
+use htui_store::DATABASE_UNREACHABLE;
+use ratatui::Frame;
+use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::text::Line;
+use ratatui::widgets::Paragraph;
+
+use crate::agent_worker::{PROBE_TARGET, TARGET_PROBE_RUNNING, probe_kind_refused};
+use crate::app::{Ctx, Handled};
+use crate::keys::{Act, Hint, HintSpec, Keys, Stack, views};
+use crate::store_worker::{StoreReply, StoreRequest};
+use crate::target_settings::{
+    READ_NAME, REQUEST_NAMES, TargetRow, TargetsSnapshot, check_add, target_elsewhere, why,
+};
+use crate::ui::cells;
+use crate::ui::kit::empty::{self, NextStep};
+use crate::ui::kit::form;
+use crate::ui::kit::list::{self, RowKind};
+use crate::ui::kit::pane::ScrollSpan;
+use crate::ui::kit::text::{Tone, notice, wrapped};
+use crate::ui::kit::{chips::key_line, modal::modal_rest};
+use crate::ui::tabs::settings::{SectionId, SettingsSection, answers, asked, is_error};
+use crate::ui::{FieldOutcome, TextField, Theme};
+
+/// The Browse keys over a writable list: `j/k move · n new · p probe · d retire · r reload` with
+/// the default keys.
+pub const HINT_BROWSE: HintSpec = &[
+    Hint::Pair(Act::ListDown, Act::ListUp, "move"),
+    Hint::One(Act::New, "new"),
+    Hint::One(Act::TargetsProbe, "probe"),
+    Hint::One(Act::TargetsRetire, "retire"),
+    Hint::One(Act::Reload, "reload"),
+];
+
+/// The Browse keys offline: the list moves and reloads; every write refuses.
+pub const HINT_OFFLINE: HintSpec = &[
+    Hint::Pair(Act::ListDown, Act::ListUp, "move"),
+    Hint::One(Act::Reload, "reload"),
+];
+
+/// The Browse keys before the first read and over a refused one.
+pub const HINT_RELOAD: HintSpec = &[Hint::One(Act::Reload, "reload")];
+
+/// The add form's keys: `Tab/Shift+Tab field · Enter add · Esc cancel` with the compiled keys.
+pub const HINT_FORM: HintSpec = &[
+    Hint::Pair(Act::FormNextField, Act::FormPrevField, "field"),
+    Hint::One(Act::FieldSubmit, "add"),
+    Hint::One(Act::FieldCancel, "cancel"),
+];
+
+/// The retire question's keys: `y retire · n/Esc stop`.
+pub const HINT_CONFIRM: HintSpec = &[
+    Hint::One(Act::ConfirmYes, "retire"),
+    Hint::All(Act::ConfirmNo, "stop"),
+];
+
+/// The section's title, in the strip.
+pub const TITLE: &str = "Targets";
+
+/// Before the first read answered.
+pub const NOT_READ: &str = "targets not read yet";
+
+/// The opening of a refused read, drawn `{UNAVAILABLE}: {message}`.
+pub const UNAVAILABLE: &str = "targets unavailable";
+
+/// A read with no target in it (the local one is seeded, so only a broken store shows this).
+pub const NO_TARGETS: &str = "no target is listed";
+
+/// A `local` target's detail (P37): it is this machine, probed with its box.
+pub const LOCAL_NOTE: &str = "this machine's own target; probe it in Settings \u{203a} Boxes";
+
+/// The detail's `collect asks` line (Q-1): where the paths a collect asks about are set.
+pub const COLLECT_POINTER: &str = "per project: collect_confirm_paths in Settings \u{203a} Prompt";
+
+/// The `logins` line when every agent the probe found is logged in (P40).
+pub const ALL_LOGGED_IN: &str = "all logged in";
+
+/// A target with no container box (P37).
+pub const NO_CONTAINER: &str = "none yet";
+
+/// A digest never recorded.
+pub const NOT_PROBED: &str = "not probed";
+
+/// The add form's header.
+pub const FORM_HEADER: &str = "new docker target, bound to a container of this box";
+
+/// The status cell of a row whose probe runs.
+pub const PROBING: &str = "probing\u{2026}";
+
+/// The status cell of a docker row read offline: its status needs the server.
+pub const OFFLINE_STATUS: &str = "offline";
+
+/// The add form's labels, in focus order.
+pub const FIELD_LABELS: [&str; 2] = ["name", "image"];
+
+/// The list pane's width: the kit's one-cell gutter, 27 cells of label and the one-column gap to
+/// the detail pane (Boxes' width).
+const LIST_WIDTH: u16 = 29;
+
+/// The detail form's label column (Boxes').
+const LABEL_WIDTH: u16 = 14;
+
+/// How many hex digits of the image digest the detail shows.
+const DIGEST_SHOWN: usize = 12;
+
+/// `d` on a `local` target (P37): it is never retired.
+#[must_use]
+pub fn local_not_retired(name: &str) -> String {
+    format!("target {name} is this machine's own target; it is not retired")
+}
+
+/// The retire question (P41), before its answers.
+#[must_use]
+pub fn retire_question(name: &str, id: TargetId) -> String {
+    format!(
+        "retire target {name}? Its container box stays listed in Settings \u{203a} Boxes; the \
+         logins volume {} is kept.",
+        home_volume(id)
+    )
+}
+
+/// A retire that applied (P41): the volume is the person's to remove.
+#[must_use]
+pub fn retired(name: &str, id: TargetId) -> String {
+    format!(
+        "retired target {name} \u{b7} docker volume rm {} removes its logins",
+        home_volume(id)
+    )
+}
+
+/// A retire whose token was spent under the question (P41, M1 P12): nothing was written, the
+/// list is fresh, and `retire` (the label of `settings.targets.retire`) asks again. Starts
+/// `changed elsewhere`, so `is_error` draws it in `theme.error`.
+#[must_use]
+pub fn retire_stale(retire: Option<&str>) -> String {
+    match retire {
+        Some(key) => {
+            format!("changed elsewhere; nothing was retired \u{2014} reloaded; {key} asks again")
+        }
+        None => "changed elsewhere; nothing was retired \u{2014} reloaded".to_owned(),
+    }
+}
+
+/// An add that applied (P38): the new row is selected, and `probe` (the label of
+/// `settings.targets.probe`) probes it.
+#[must_use]
+pub fn added(name: &str, probe: Option<&str>) -> String {
+    match probe {
+        Some(key) => format!("added target {name} \u{b7} {key} probes it"),
+        None => format!("added target {name}"),
+    }
+}
+
+/// What a second write is told while the first is still out, in words.
+fn in_flight(busy: &str) -> String {
+    let doing = match busy {
+        "add_docker_target" => "adding the target",
+        "retire_target" => "retiring the target",
+        _ => "writing",
+    };
+    format!("still {doing} \u{2014} wait for the store's answer")
+}
+
+/// The add request's name, `busy` while it is out.
+const ADD_NAME: &str = REQUEST_NAMES[1];
+
+/// The retire request's name, `busy` while it is out.
+const RETIRE_NAME: &str = REQUEST_NAMES[2];
+
+/// `Settings › Targets` (MOD-44 M3, P37).
+#[derive(Debug, Default)]
+pub struct TargetsSection {
+    /// The last `Targets` or `TargetsStale`; `None` before the first.
+    snapshot: Option<TargetsSnapshot>,
+    /// Why the read was refused; cleared by the next snapshot.
+    unavailable: Option<String>,
+    /// The selected target, by id, so a reload that inserts a row does not move it.
+    selected: Option<TargetId>,
+    /// Browse, the add form, or the retire question.
+    mode: Mode,
+    /// The write in flight, by request name; one at a time.
+    busy: Option<&'static str>,
+    /// The target whose probe runs (P39): its row says [`PROBING`]. Cleared by `TargetProbed`
+    /// or the probe's `Failed`.
+    probing: Option<TargetId>,
+    /// The one notice line; drawn in `theme.error` when `is_error` says so or it is a refusal.
+    notice: Option<Notice>,
+    /// The list's scroll as of the last render, for the Settings pane's scrollbar.
+    scroll: Cell<Option<ScrollSpan>>,
+}
+
+/// What the section is doing.
+#[derive(Debug, Default)]
+enum Mode {
+    /// The list and the detail; captures nothing.
+    #[default]
+    Browse,
+    /// `n`: the add form.
+    Add(Form),
+    /// `d`: the retire question, then the retire in flight.
+    Retire(Question),
+}
+
+/// One line on the notice row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Notice {
+    /// Read and move on.
+    Info(String),
+    /// Has to be acted on, drawn in `theme.error`.
+    Error(String),
+}
+
+impl Notice {
+    /// The sentence.
+    fn text(&self) -> &str {
+        match self {
+            Self::Info(text) | Self::Error(text) => text,
+        }
+    }
+}
+
+/// The add form (P38). `Debug` hand-written: the focus only, never typed text.
+struct Form {
+    /// `name`, then `image` ([`FIELD_LABELS`]).
+    fields: [TextField; 2],
+    /// Index into `fields`.
+    focus: usize,
+}
+
+impl core::fmt::Debug for Form {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Form").field("focus", &self.focus).finish()
+    }
+}
+
+impl Form {
+    /// Both fields empty, the name focused.
+    fn new() -> Self {
+        Self {
+            fields: [TextField::with_text(""), TextField::with_text("")],
+            focus: 0,
+        }
+    }
+
+    /// What was typed in field `at`.
+    fn text(&self, at: usize) -> &str {
+        self.fields[at].text().unwrap_or_default()
+    }
+}
+
+/// The retire question (P41).
+#[derive(Debug)]
+struct Question {
+    /// The target it names.
+    id: TargetId,
+    /// Its name, for the notice.
+    name: String,
+    /// The token the question was asked on.
+    expected: DateTime<Utc>,
+    /// Whether `y` was pressed.
+    sent: bool,
+}
+
+impl TargetsSection {
+    /// Stable identity.
+    pub const ID: SectionId = SectionId("targets");
+
+    /// A section with nothing read yet.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The listed targets, empty before the first snapshot.
+    fn rows(&self) -> &[TargetRow] {
+        self.snapshot
+            .as_ref()
+            .map_or(&[][..], |snapshot| snapshot.rows.as_slice())
+    }
+
+    /// The selected row, when it is listed.
+    fn selected_row(&self) -> Option<&TargetRow> {
+        let id = self.selected?;
+        self.rows().iter().find(|row| row.target.id == id)
+    }
+
+    /// Whether the list is the mirror's: every write refuses.
+    fn offline(&self) -> bool {
+        self.snapshot
+            .as_ref()
+            .is_some_and(|snapshot| snapshot.offline)
+    }
+
+    /// This box, as the last snapshot named it.
+    fn here(&self) -> Option<htui_core::model::BoxId> {
+        self.snapshot.as_ref().and_then(|snapshot| snapshot.here)
+    }
+
+    /// The stack of the current mode: the only place a mode maps to its keys.
+    fn stack(&self) -> Stack<'static> {
+        match self.mode {
+            Mode::Browse => views::TARGETS_BROWSE,
+            Mode::Add(_) => views::TARGETS_FORM,
+            Mode::Retire(_) => views::TARGETS_CONFIRM,
+        }
+    }
+
+    /// `j`/`k`: one row down or up, stopping at the ends, by id.
+    fn move_selection(&mut self, down: bool) {
+        let rows = self.rows();
+        let Some(at) = self
+            .selected
+            .and_then(|id| rows.iter().position(|row| row.target.id == id))
+        else {
+            self.selected = rows.first().map(|row| row.target.id);
+            return;
+        };
+        let next = if down {
+            (at + 1).min(rows.len().saturating_sub(1))
+        } else {
+            at.saturating_sub(1)
+        };
+        self.selected = rows.get(next).map(|row| row.target.id);
+    }
+
+    /// A snapshot arrived: it replaces the list whole; the selection is the added row, else kept
+    /// while listed, else the first row.
+    fn replace(&mut self, snapshot: &TargetsSnapshot) {
+        self.unavailable = None;
+        let listed = |id: TargetId| snapshot.rows.iter().any(|row| row.target.id == id);
+        self.selected = match (snapshot.added, self.selected) {
+            (Some(id), _) if listed(id) => Some(id),
+            (_, Some(id)) if listed(id) => Some(id),
+            _ => snapshot.rows.first().map(|row| row.target.id),
+        };
+        self.snapshot = Some(snapshot.clone());
+    }
+
+    /// The refusal every write key gives before it acts, if any: no list, offline, or another
+    /// write still out.
+    fn write_refusal(&self) -> Option<Option<String>> {
+        if self.snapshot.is_none() || self.unavailable.is_some() {
+            return Some(None);
+        }
+        if self.offline() {
+            return Some(Some(DATABASE_UNREACHABLE.to_owned()));
+        }
+        None
+    }
+
+    /// `n`: the add form; refused offline, off Linux, and while a write is out.
+    fn open_add(&mut self) {
+        if let Some(refusal) = self.write_refusal() {
+            self.notice = refusal.map(Notice::Error);
+            return;
+        }
+        if !TargetKind::Docker.runnable() {
+            self.notice = Some(Notice::Error(not_linux()));
+            return;
+        }
+        if let Some(busy) = self.busy {
+            self.notice = Some(Notice::Error(in_flight(busy)));
+            return;
+        }
+        self.mode = Mode::Add(Form::new());
+        self.notice = None;
+    }
+
+    /// `p`: probe the selected docker target of this box (P39).
+    fn probe(&mut self, ctx: &Ctx<'_>) {
+        if let Some(refusal) = self.write_refusal() {
+            self.notice = refusal.map(Notice::Error);
+            return;
+        }
+        let here = self.here();
+        let Some(row) = self.selected_row() else {
+            return;
+        };
+        let refusal = if row.target.kind == TargetKind::Local {
+            Some(probe_kind_refused(&row.target.name))
+        } else if let Some(host) = row.elsewhere(here) {
+            Some(target_elsewhere(&row.target.name, host))
+        } else if !TargetKind::Docker.runnable() {
+            Some(not_linux())
+        } else if self.probing.is_some() {
+            Some(TARGET_PROBE_RUNNING.to_owned())
+        } else {
+            None
+        };
+        if let Some(refusal) = refusal {
+            self.notice = Some(Notice::Error(refusal));
+            return;
+        }
+        let id = row.target.id;
+        ctx.request(StoreRequest::ProbeTarget(id));
+        self.probing = Some(id);
+        self.notice = None;
+    }
+
+    /// `d`: ask before retiring the selected target (P41).
+    fn ask_retire(&mut self, keys: &Keys) {
+        if let Some(refusal) = self.write_refusal() {
+            self.notice = refusal.map(Notice::Error);
+            return;
+        }
+        let here = self.here();
+        let Some(row) = self.selected_row() else {
+            return;
+        };
+        let refusal = if row.target.kind == TargetKind::Local {
+            Some(local_not_retired(&row.target.name))
+        } else {
+            row.elsewhere(here)
+                .map(|host| target_elsewhere(&row.target.name, host))
+                .or_else(|| self.busy.map(in_flight))
+        };
+        if let Some(refusal) = refusal {
+            self.notice = Some(Notice::Error(refusal));
+            return;
+        }
+        let question = asked(
+            &retire_question(&row.target.name, row.target.id),
+            &answers(keys, views::TARGETS_CONFIRM),
+        );
+        self.mode = Mode::Retire(Question {
+            id: row.target.id,
+            name: row.target.name.clone(),
+            expected: row.target.updated_at,
+            sent: false,
+        });
+        self.notice = Some(Notice::Info(question));
+    }
+
+    /// One key in Browse, through `TARGETS_BROWSE`.
+    fn on_browse_key(&mut self, key: KeyEvent, ctx: &Ctx<'_>) -> Handled {
+        let chord = ctx.pressed(&key);
+        for act in ctx.keys().actions(views::TARGETS_BROWSE, chord) {
+            match act {
+                Act::ListDown => self.move_selection(true),
+                Act::ListUp => self.move_selection(false),
+                Act::New => self.open_add(),
+                Act::TargetsProbe => self.probe(ctx),
+                Act::TargetsRetire => self.ask_retire(ctx.keys()),
+                // Always allowed: a read never touches a write in flight.
+                Act::Reload => ctx.request(StoreRequest::Targets),
+                // Only when there is something to clear (Boxes' rule).
+                Act::Dismiss if self.notice.is_some() => self.notice = None,
+                _ => continue, // a global act, or one this state declines
+            }
+            return Handled::Consumed;
+        }
+        Handled::Pass
+    }
+
+    /// One key while the add form is open: the focused field first, then the form's navigation
+    /// through `TARGETS_FORM`.
+    fn on_form_key(&mut self, key: KeyEvent, ctx: &Ctx<'_>) -> Handled {
+        let Mode::Add(form) = &mut self.mode else {
+            return Handled::Pass;
+        };
+        match form.fields[form.focus].on_key(key) {
+            FieldOutcome::Consumed => Handled::Consumed,
+            FieldOutcome::Submit => {
+                self.submit(ctx);
+                Handled::Consumed
+            }
+            FieldOutcome::Cancel => {
+                self.mode = Mode::Browse;
+                self.notice = None;
+                Handled::Consumed
+            }
+            FieldOutcome::Pass => {
+                let stack = views::TARGETS_FORM;
+                let chord = ctx.pressed(&key);
+                let len = form.fields.len();
+                match ctx.keys().actions(stack, chord).first() {
+                    Some(Act::FormNextField) => form.focus = (form.focus + 1) % len,
+                    Some(Act::FormPrevField) => form.focus = (form.focus + len - 1) % len,
+                    _ => return modal_rest(stack, chord),
+                }
+                Handled::Consumed
+            }
+        }
+    }
+
+    /// `Enter` in the form: the worker's own check first ([`check_add`]), so a refused add is
+    /// never sent and reads as the worker would say it; then the add.
+    fn submit(&mut self, ctx: &Ctx<'_>) {
+        if let Some(busy) = self.busy {
+            self.notice = Some(Notice::Error(in_flight(busy)));
+            return;
+        }
+        let Mode::Add(form) = &mut self.mode else {
+            return;
+        };
+        let name = form.text(0).to_owned();
+        let image = form.text(1).to_owned();
+        if let Err(err) = check_add(&name, &image) {
+            let message = match err {
+                StoreError::Constraint(message) => message,
+                other => other.to_string(),
+            };
+            // The image is checked before the name; the focus goes to the field refused.
+            if message == crate::target_settings::image_refused(&name) {
+                form.focus = 1;
+            } else if htui_core::model::target_name_refusal(&name).as_ref() == Some(&message) {
+                form.focus = 0;
+            }
+            self.notice = Some(Notice::Error(message));
+            return;
+        }
+        let request = StoreRequest::AddDockerTarget { name, image };
+        self.busy = Some(request.name());
+        self.notice = None;
+        ctx.request(request);
+    }
+
+    /// One key in the retire question, through `TARGETS_CONFIRM`.
+    fn on_question_key(&mut self, key: KeyEvent, ctx: &Ctx<'_>) -> Handled {
+        let stack = views::TARGETS_CONFIRM;
+        let chord = ctx.pressed(&key);
+        let Mode::Retire(question) = &mut self.mode else {
+            return Handled::Pass;
+        };
+        match ctx.keys().actions(stack, chord).first() {
+            Some(Act::ConfirmYes | Act::ConfirmNo) if question.sent => Handled::Consumed,
+            Some(Act::ConfirmYes) => {
+                question.sent = true;
+                let request = StoreRequest::RetireTarget {
+                    id: question.id,
+                    expected: question.expected,
+                };
+                self.busy = Some(request.name());
+                self.notice = None;
+                ctx.request(request);
+                Handled::Consumed
+            }
+            Some(Act::ConfirmNo) => {
+                self.mode = Mode::Browse;
+                self.notice = None;
+                Handled::Consumed
+            }
+            _ => modal_rest(stack, chord),
+        }
+    }
+
+    /// `Targets`: the list is replaced. Only the add's own answer (it names the row it added)
+    /// closes the form, and only a list without the question's row answers the retire; a plain
+    /// read in between leaves both alone.
+    fn on_targets(&mut self, snapshot: &TargetsSnapshot, keys: &Keys) {
+        self.replace(snapshot);
+        match (self.busy, &self.mode) {
+            (Some(ADD_NAME), Mode::Add(form)) if snapshot.added.is_some() => {
+                let name = form.text(0).to_owned();
+                self.busy = None;
+                self.mode = Mode::Browse;
+                let probe = keys.label(views::TARGETS_BROWSE, Act::TargetsProbe);
+                self.notice = Some(Notice::Info(added(&name, probe.as_deref())));
+            }
+            (Some(ADD_NAME), Mode::Browse | Mode::Retire(_)) if snapshot.added.is_some() => {
+                self.busy = None;
+            }
+            (Some(RETIRE_NAME), Mode::Retire(question))
+                if !snapshot.rows.iter().any(|row| row.target.id == question.id) =>
+            {
+                let notice = retired(&question.name, question.id);
+                self.busy = None;
+                self.mode = Mode::Browse;
+                self.notice = Some(Notice::Info(notice));
+            }
+            _ => {}
+        }
+    }
+
+    /// `TargetsStale` (P41): the token was spent under the question; the list is fresh, the
+    /// question closes, and `d` asks again.
+    fn on_stale(&mut self, snapshot: &TargetsSnapshot, keys: &Keys) {
+        self.replace(snapshot);
+        if self.busy == Some(RETIRE_NAME) {
+            self.busy = None;
+        }
+        if matches!(self.mode, Mode::Retire(_)) {
+            self.mode = Mode::Browse;
+        }
+        let retire = keys.label(views::TARGETS_BROWSE, Act::TargetsRetire);
+        self.notice = Some(Notice::Error(retire_stale(retire.as_deref())));
+    }
+
+    /// The hint spec for the mode.
+    fn hint_spec(&self) -> HintSpec {
+        match &self.mode {
+            Mode::Browse if self.snapshot.is_none() || self.unavailable.is_some() => HINT_RELOAD,
+            Mode::Browse if self.offline() => HINT_OFFLINE,
+            Mode::Browse => HINT_BROWSE,
+            Mode::Add(_) => HINT_FORM,
+            Mode::Retire(_) => HINT_CONFIRM,
+        }
+    }
+
+    /// The keys this mode binds, through its stack, plus what is in flight (Boxes' `hint_text`).
+    fn hint_text(&self, keys: &Keys) -> String {
+        let mut hint = keys.hint(self.stack(), self.hint_spec());
+        if self.probing.is_some() {
+            hint.push_str(" \u{b7} ");
+            hint.push_str(PROBING);
+        }
+        if self.busy.is_some() {
+            hint.push_str(" \u{b7} saving\u{2026}");
+        }
+        hint
+    }
+
+    /// The notice row's lines, wrapped.
+    fn notice_lines(&self, width: u16, theme: &Theme) -> Vec<Line<'static>> {
+        let Some(said) = &self.notice else {
+            return Vec::new();
+        };
+        let tone = match said {
+            Notice::Error(_) => Tone::Error,
+            Notice::Info(text) if is_error(text) => Tone::Error,
+            Notice::Info(_) => Tone::Info,
+        };
+        wrapped(said.text(), usize::from(width).max(1))
+            .into_iter()
+            .map(|line| notice(&line, tone, theme))
+            .collect()
+    }
+
+    /// The list and the detail side by side.
+    fn render_body(&self, frame: &mut Frame<'_>, area: Rect, ctx: &Ctx<'_>) {
+        let [list_area, detail] =
+            Layout::horizontal([Constraint::Length(LIST_WIDTH), Constraint::Min(0)]).areas(area);
+        self.render_list(frame, list_area, ctx);
+        if let Some(row) = self.selected_row() {
+            let lines = self.detail(row, detail.width, ctx);
+            frame.render_widget(Paragraph::new(lines), detail);
+        }
+    }
+
+    /// The list: `<name>  <kind>  <status>`, the status [`PROBING`] while that row's probe runs.
+    fn render_list(&self, frame: &mut Frame<'_>, area: Rect, ctx: &Ctx<'_>) {
+        // One column is the gap between the two panes, and one more the list's gutter.
+        let area = Rect {
+            width: area.width.saturating_sub(1),
+            ..area
+        };
+        let room = usize::from(area.width.saturating_sub(1));
+        let offline = self.offline();
+        let rows: Vec<list::Row<'static>> = self
+            .rows()
+            .iter()
+            .map(|row| list::Row {
+                line: Line::styled(list_label(row, self.probing, offline, room), ctx.theme.base),
+                kind: RowKind::Item,
+            })
+            .collect();
+        let at = self
+            .selected
+            .and_then(|id| self.rows().iter().position(|row| row.target.id == id));
+        let offset =
+            list::scroll_into_view(at.unwrap_or(0), 0, usize::from(area.height), rows.len());
+        list::render(frame, area, &rows, at, offset, ctx.accent(), ctx.theme);
+        self.scroll
+            .set(Some(ScrollSpan::new(rows.len(), offset).rows(area)));
+    }
+
+    /// The detail of one target (P37): a read-only `kit::form` with a 14-wide label column.
+    fn detail(&self, row: &TargetRow, width: u16, ctx: &Ctx<'_>) -> Vec<Line<'static>> {
+        let probe_key = ctx.keys().label(views::TARGETS_BROWSE, Act::TargetsProbe);
+        let offline = self.offline();
+        let here = self.here();
+        let fields = detail_rows(row, here, offline, probe_key.as_deref(), Utc::now());
+        fields
+            .iter()
+            .fold(
+                form::Form::new().label_width(LABEL_WIDTH),
+                |form, (label, value)| {
+                    form.field(form::Field::new(
+                        label,
+                        form::Value::ReadOnly(value.as_str().into()),
+                    ))
+                },
+            )
+            .lines(width, ctx.accent(), ctx.theme)
+    }
+
+    /// The add form, in place of the list and the detail.
+    fn form_lines(&self, width: u16, ctx: &Ctx<'_>) -> Vec<Line<'static>> {
+        let Mode::Add(add) = &self.mode else {
+            return Vec::new();
+        };
+        let theme = ctx.theme;
+        let form = FIELD_LABELS
+            .iter()
+            .zip(&add.fields)
+            .fold(form::Form::new(), |form, (label, field)| {
+                form.field(form::Field::new(label, form::Value::Text(field)))
+            })
+            .focus(add.focus)
+            .editing(true);
+        let mut lines = vec![Line::styled(FORM_HEADER, theme.base), Line::default()];
+        lines.extend(form.lines(width, ctx.accent(), theme));
+        lines
+    }
+}
+
+/// A list row in `room` cells: the name, the kind and the status, or [`PROBING`] while that
+/// row's probe runs and [`OFFLINE_STATUS`] for a docker row read offline. Only the name is
+/// clipped.
+fn list_label(row: &TargetRow, probing: Option<TargetId>, offline: bool, room: usize) -> String {
+    let status = if probing == Some(row.target.id) {
+        PROBING.to_owned()
+    } else if offline && row.target.kind != TargetKind::Local {
+        OFFLINE_STATUS.to_owned()
+    } else {
+        row.status.to_string()
+    };
+    let tail = format!("  {}  {status}", row.target.kind);
+    let name_room = room.saturating_sub(cells::cell_width(&tail)).max(1);
+    cells::clip(
+        &format!("{}{tail}", cells::clip(&row.target.name, name_room)),
+        room,
+    )
+}
+
+/// The detail's `(label, value)` rows (P37), in order; a continuation row has an empty label.
+///
+/// `probe_key` is the chord that probes, for the why (P42); offline the snapshot's own why is
+/// shown (the boxes are not mirrored).
+fn detail_rows(
+    row: &TargetRow,
+    here: Option<htui_core::model::BoxId>,
+    offline: bool,
+    probe_key: Option<&str>,
+    now: DateTime<Utc>,
+) -> Vec<(&'static str, String)> {
+    let target = &row.target;
+    let why = if offline {
+        row.why.clone()
+    } else {
+        why(
+            target,
+            row.bound.as_ref(),
+            row.host.as_ref(),
+            probe_key,
+            now,
+        )
+    };
+    let status = if offline && target.kind != TargetKind::Local {
+        OFFLINE_STATUS.to_owned()
+    } else {
+        row.status.to_string()
+    };
+    let parent = |host: &htui_core::model::BoxRow| {
+        if Some(host.id) == here {
+            format!("{} (this box)", host.hostname)
+        } else {
+            host.hostname.clone()
+        }
+    };
+    let mut rows = vec![("kind", target.kind.to_string())];
+    if target.kind == TargetKind::Local {
+        rows.push(("status", status));
+        rows.push(("why", why));
+        if let Some(host) = &row.host {
+            rows.push(("parent", parent(host)));
+        }
+        rows.push(("", LOCAL_NOTE.to_owned()));
+        return rows;
+    }
+    rows.push((
+        "image",
+        DockerLocator::of(target).map_or_else(|_| "\u{2014}".to_owned(), |locator| locator.image),
+    ));
+    rows.push((
+        "digest",
+        target
+            .image_digest
+            .as_deref()
+            .map_or_else(|| NOT_PROBED.to_owned(), short_digest),
+    ));
+    rows.push(("status", status));
+    rows.push(("why", why));
+    rows.push((
+        "container",
+        row.bound
+            .as_ref()
+            .map_or_else(|| NO_CONTAINER.to_owned(), |bound| bound.hostname.clone()),
+    ));
+    rows.push((
+        "parent",
+        row.host
+            .as_ref()
+            .map_or_else(|| "\u{2014}".to_owned(), parent),
+    ));
+    if let Some(host) = row.elsewhere(here) {
+        rows.push(("", target_elsewhere(&target.name, host)));
+    }
+    rows.push((
+        "last probe",
+        target.probed_at.map_or_else(
+            || "never".to_owned(),
+            |at| at.format("%Y-%m-%d %H:%M UTC").to_string(),
+        ),
+    ));
+    if row.agents.is_empty() {
+        rows.push(("agents", "\u{2014}".to_owned()));
+    } else {
+        for (at, (name, status)) in row.agents.iter().enumerate() {
+            let label = if at == 0 { "agents" } else { "" };
+            rows.push((label, format!("{name}  {}", status.as_str())));
+        }
+    }
+    if row.login.is_empty() {
+        let value = if row.agents.is_empty() {
+            "\u{2014}".to_owned()
+        } else {
+            ALL_LOGGED_IN.to_owned()
+        };
+        rows.push(("logins", value));
+    } else {
+        for (at, hint) in row.login.iter().enumerate() {
+            let label = if at == 0 { "logins" } else { "" };
+            rows.push((label, format!("{}  run: {}", hint.agent_name, hint.command)));
+            rows.push((
+                "",
+                format!(
+                    "then log in to {} there as its vendor documents",
+                    hint.agent_name
+                ),
+            ));
+        }
+    }
+    rows.push(("collect asks", COLLECT_POINTER.to_owned()));
+    rows
+}
+
+/// `sha256:` and the first [`DIGEST_SHOWN`] hex digits of `digest`.
+fn short_digest(digest: &str) -> String {
+    let hex = digest.strip_prefix("sha256:").unwrap_or(digest);
+    let end = hex
+        .char_indices()
+        .nth(DIGEST_SHOWN)
+        .map_or(hex.len(), |(at, _)| at);
+    format!("sha256:{}", &hex[..end])
+}
+
+impl SettingsSection for TargetsSection {
+    fn id(&self) -> SectionId {
+        Self::ID
+    }
+
+    fn title(&self) -> &str {
+        TITLE
+    }
+
+    fn wants_requests(&self, _scope: &Scope) -> Vec<StoreRequest> {
+        // Unscoped: targets are the user's, not the workspace's.
+        vec![StoreRequest::Targets]
+    }
+
+    fn on_scope_change(&mut self, _scope: &Scope) {}
+
+    /// The add form: `h` and `l` are letters there.
+    fn captures_input(&self) -> bool {
+        matches!(self.mode, Mode::Add(_))
+    }
+
+    fn key_stack(&self) -> Option<Stack<'static>> {
+        Some(self.stack())
+    }
+
+    fn on_paste(&mut self, text: &str, _ctx: &mut Ctx<'_>) -> Handled {
+        match &mut self.mode {
+            Mode::Add(form) => {
+                form.fields[form.focus].on_paste(text);
+                Handled::Consumed
+            }
+            Mode::Browse | Mode::Retire(_) => Handled::Pass,
+        }
+    }
+
+    fn on_key(&mut self, key: KeyEvent, ctx: &mut Ctx<'_>) -> Handled {
+        match self.mode {
+            Mode::Browse => self.on_browse_key(key, ctx),
+            Mode::Add(_) => self.on_form_key(key, ctx),
+            Mode::Retire(_) => self.on_question_key(key, ctx),
+        }
+    }
+
+    fn on_reply(&mut self, reply: &StoreReply, ctx: &mut Ctx<'_>) {
+        match reply {
+            StoreReply::Targets(snapshot) => self.on_targets(snapshot, ctx.keys()),
+            StoreReply::TargetsStale(snapshot) => self.on_stale(snapshot, ctx.keys()),
+            // The report carries the outcome, which the status line says; the list is read again.
+            StoreReply::TargetProbed(_) => {
+                self.probing = None;
+                ctx.request(StoreRequest::Targets);
+            }
+            StoreReply::Failed { request, message } if *request == READ_NAME => {
+                self.unavailable = Some(message.clone());
+            }
+            // A refused add keeps the form and its text, with the store's sentence.
+            StoreReply::Failed { request, message }
+                if *request == ADD_NAME && self.busy == Some(ADD_NAME) =>
+            {
+                self.busy = None;
+                self.notice = Some(Notice::Error(message.clone()));
+            }
+            // A refused retire (`target_in_use` names the levels to change) closes the question.
+            StoreReply::Failed { request, message }
+                if *request == RETIRE_NAME && self.busy == Some(RETIRE_NAME) =>
+            {
+                self.busy = None;
+                if matches!(self.mode, Mode::Retire(_)) {
+                    self.mode = Mode::Browse;
+                }
+                self.notice = Some(Notice::Error(message.clone()));
+            }
+            StoreReply::Failed { request, message }
+                if *request == PROBE_TARGET && self.probing.is_some() =>
+            {
+                self.probing = None;
+                self.notice = Some(Notice::Error(message.clone()));
+            }
+            _ => {}
+        }
+    }
+
+    /// Its own read: the pane already says "unavailable".
+    fn absorbs_failure(&self, request: &str) -> bool {
+        request == READ_NAME
+    }
+
+    fn key_hint(&self, keys: &Keys, theme: &Theme) -> Option<Line<'static>> {
+        key_line(self.hint_text(keys), theme)
+    }
+
+    fn scroll(&self) -> Option<ScrollSpan> {
+        self.scroll.get()
+    }
+
+    fn render(&self, frame: &mut Frame<'_>, area: Rect, ctx: &Ctx<'_>) {
+        let theme = ctx.theme;
+        self.scroll.set(None);
+        let notices = self.notice_lines(area.width, theme);
+        let [body, notice_area] = Layout::vertical([
+            Constraint::Min(3),
+            Constraint::Length(u16::try_from(notices.len()).unwrap_or(u16::MAX)),
+        ])
+        .areas(area);
+        let reload = ctx.keys().label(views::TARGETS_BROWSE, Act::Reload);
+        if matches!(self.mode, Mode::Add(_)) {
+            frame.render_widget(Paragraph::new(self.form_lines(body.width, ctx)), body);
+        } else {
+            match (&self.unavailable, &self.snapshot) {
+                (Some(why), _) => {
+                    let width = usize::from(body.width).max(1);
+                    let lines: Vec<Line<'static>> =
+                        wrapped(&format!("{UNAVAILABLE}: {why}"), width)
+                            .into_iter()
+                            .map(|line| notice(&line, Tone::Error, theme))
+                            .collect();
+                    frame.render_widget(Paragraph::new(lines), body);
+                }
+                (None, None) => {
+                    let next = match reload.as_deref() {
+                        Some(key) => format!("{key} reads the targets"),
+                        None => "the targets are read when this section opens".to_owned(),
+                    };
+                    empty::render(frame, body, NOT_READ, NextStep(&next), theme);
+                }
+                (None, Some(snapshot)) if snapshot.rows.is_empty() => {
+                    frame.render_widget(
+                        Paragraph::new(vec![Line::styled(NO_TARGETS, theme.dim)]),
+                        body,
+                    );
+                }
+                (None, Some(_)) => self.render_body(frame, body, ctx),
+            }
+        }
+        if !notices.is_empty() {
+            frame.render_widget(Paragraph::new(notices), notice_area);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testkit::Harness;
+
+    #[test]
+    fn the_sentences_name_the_target() {
+        let id = TargetId::new();
+        assert!(retire_question("dev", id).starts_with("retire target dev? "));
+        assert!(retire_question("dev", id).contains(&home_volume(id)));
+        assert!(retired("dev", id).contains(&format!("docker volume rm {}", home_volume(id))));
+        assert!(local_not_retired("local").starts_with("target local "));
+        assert_eq!(
+            added("dev", Some("p")),
+            "added target dev \u{b7} p probes it"
+        );
+        assert_eq!(added("dev", None), "added target dev");
+        assert!(is_error(&retire_stale(Some("d"))));
+        assert!(retire_stale(Some("d")).ends_with("d asks again"));
+        assert!(!retire_stale(None).contains("asks again"));
+    }
+
+    #[test]
+    fn the_digest_is_cut_to_twelve_hex() {
+        assert_eq!(
+            short_digest(&format!("sha256:{}", "ab".repeat(32))),
+            "sha256:abababababab"
+        );
+        assert_eq!(short_digest("sha256:abc"), "sha256:abc");
+    }
+
+    #[test]
+    fn a_write_in_flight_reads_in_words() {
+        assert_eq!(
+            in_flight(ADD_NAME),
+            "still adding the target \u{2014} wait for the store's answer"
+        );
+        assert_eq!(
+            in_flight(RETIRE_NAME),
+            "still retiring the target \u{2014} wait for the store's answer"
+        );
+    }
+
+    /// MOD-44 M3 P37: the product registers `Targets` last, so thirteen `l` reach it from
+    /// Agents.
+    #[tokio::test]
+    async fn the_product_registers_targets_last() {
+        let mut harness = Harness::demo();
+        crate::app::register_all(harness.app());
+        harness.settle().await;
+        // Settings is the fourth tab (MOD-118 M1 D14 removed the Requirements tab).
+        harness.key("4");
+        harness.settle().await;
+        for _ in 0..13 {
+            harness.key("l");
+        }
+        harness.settle().await;
+
+        let frame = harness.render();
+        assert!(
+            frame.contains(" Catalogue  Targets "),
+            "Targets follows Catalogue: {frame}"
+        );
+        assert!(
+            frame.contains("d retire"),
+            "the active section is Targets: {frame}"
+        );
+        assert!(frame.contains("local"), "{frame}");
+    }
+}

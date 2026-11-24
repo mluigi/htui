@@ -11,7 +11,8 @@ use htui_store::{Backend, CacheStore, PgStore};
 /// The browse hint with the default keys.
 const BROWSE_KEYS: &str = "U update";
 
-/// The product's Settings tab on Catalogue, the last section.
+/// The product's Settings tab on Catalogue, the thirteenth section (Targets follows it, MOD-44 M3
+/// P37).
 async fn on_catalogue() -> Harness {
     let mut harness = Harness::demo();
     htui::app::register_all(harness.app());
@@ -20,7 +21,7 @@ async fn on_catalogue() -> Harness {
     // Requirements).
     harness.key("4");
     harness.settle().await;
-    // Catalogue is the thirteenth section: twelve `l` reach it.
+    // Catalogue is the thirteenth section of fourteen: twelve `l` reach it.
     for _ in 0..12 {
         harness.key("l");
     }
@@ -44,7 +45,8 @@ fn flat(frame: &str) -> String {
         .join(" ")
 }
 
-/// D13: the product registers Catalogue last; it lists the bundled kinds grouped by type.
+/// D13: the product registers Catalogue after Logging (and before Targets, MOD-44 M3 P37); it
+/// lists the bundled kinds grouped by type.
 #[tokio::test]
 async fn catalogue_section() {
     let mut harness = on_catalogue().await;

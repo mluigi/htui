@@ -1126,3 +1126,659 @@ mod probe {
         );
     }
 }
+
+/// The section half (MOD-44 M3, P37, P41, P43, P50): a `SectionBench` for the keys and replies a
+/// frame cannot show (a request that went out, the token it carried), a `Harness` for the
+/// product's wiring, and named frames. The section holds no store (`R-NF-3`), so every snapshot it
+/// is handed came out of `target_settings::serve`, or is one of those edited by hand to stand for
+/// a state the demo cannot reach (offline, another box's target, a fixed login command).
+mod section {
+    use std::path::Path;
+
+    use htui::agent_worker::{TARGET_PROBE_RUNNING, TargetProbeReport, probe_kind_refused};
+    use htui::app::{Action, Handled};
+    use htui::testkit::{Harness, SectionBench};
+    use htui::ui::tabs::settings::targets::{
+        ALL_LOGGED_IN, LOCAL_NOTE, NO_CONTAINER, PROBING, local_not_retired, retire_question,
+    };
+    use htui::ui::tabs::settings::{SettingsSection, SettingsTab, TargetsSection};
+    use htui_agent::docker::container::{HostUser, login_command};
+    use htui_core::model::{BoxProbe, OsFamily, ProbedTool};
+    use uuid::Uuid;
+
+    use super::*;
+
+    /// The fixed id of the `dev` target a frame shows, so its volume name reads the same on
+    /// every run.
+    const DEV: Uuid = Uuid::from_u128(0x0123_4567_89ab_4def_8123_4567_89ab_cdef);
+
+    /// The `(pattern, replacement)`s every frame runs under: a timestamp, the uid and gid of the
+    /// login command (fixed by hand where a frame shows it).
+    const FILTERS: [(&str, &str); 1] = [(r"\d{4}-\d\d-\d\d \d\d:\d\d UTC", "<time>")];
+
+    /// The frame width the section snapshots render at (Boxes').
+    const WIDTH: u16 = 100;
+
+    /// Every request the section emitted since the last drain.
+    fn requests(bench: &SectionBench) -> Vec<StoreRequest> {
+        bench
+            .drained()
+            .into_iter()
+            .filter_map(|action| match action {
+                Action::Store(request) => Some(request),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A bench and a section `snapshot` was delivered to as a read's reply.
+    async fn bench_with(snapshot: &TargetsSnapshot) -> (SectionBench, TargetsSection) {
+        let bench = SectionBench::new().await;
+        let mut section = TargetsSection::new();
+        bench.reply(
+            &mut section,
+            &StoreReply::Targets(Box::new(snapshot.clone())),
+        );
+        let _ = bench.drained();
+        (bench, section)
+    }
+
+    /// The `docker_box` world with `dev` (id [`DEV`]) bound to a container of this box, and the
+    /// read over it.
+    async fn with_dev() -> (MemStore, Backend, TargetsSnapshot) {
+        let store = docker_box();
+        let backend = Backend::memory(store.clone());
+        let target = store
+            .create_target(NewTarget {
+                id: TargetId::from_uuid(DEV),
+                name: "dev".to_owned(),
+                kind: TargetKind::Docker,
+                locator: json!({ "image": "img:1" }),
+            })
+            .await
+            .expect("a docker target");
+        store
+            .attach_child_box(NewChildBox {
+                id: BoxId::new(),
+                parent: ids::BOX,
+                hostname: "dev".to_owned(),
+                target: target.id,
+            })
+            .await
+            .expect("attached to this box");
+        let snapshot = targets(serve(&backend, &StoreRequest::Targets).await);
+        (store, backend, snapshot)
+    }
+
+    /// Records a good probe of `dev` three hours ago, with `git` in its container.
+    async fn probe_dev(store: &MemStore, snapshot: &TargetsSnapshot) {
+        let dev = row(snapshot, "dev");
+        let child = dev.bound.clone().expect("a container box");
+        let at = Utc::now() - Duration::hours(3);
+        store
+            .record_target_probe(&TargetProbe {
+                target: dev.target.id,
+                at,
+                outcome: TargetProbeOutcome::Probed {
+                    child: BoxProbe {
+                        box_id: child.id,
+                        os_version: "Debian 12".to_owned(),
+                        cpu: "a container CPU".to_owned(),
+                        ram_mb: Some(4096),
+                        gpu_present: false,
+                        gpu_vendor: None,
+                        tools: vec![ProbedTool {
+                            name: "git".to_owned(),
+                            version: "2.0".to_owned(),
+                            path: "/usr/bin/git".to_owned(),
+                        }],
+                        probed_tags: vec!["git".to_owned()],
+                        htui_version: "9.9.9".to_owned(),
+                        spec_digest: "ab".repeat(32),
+                        probed_at: at,
+                    },
+                    os_family: OsFamily::Linux,
+                    arch: "x86_64".to_owned(),
+                    image_digest: format!("sha256:{}", "0123456789abcdef".repeat(4)),
+                },
+            })
+            .await
+            .expect("a good probe");
+    }
+
+    /// The section's frame at [`WIDTH`]x30.
+    fn frame(bench: &SectionBench, section: &TargetsSection) -> String {
+        bench.render_section(section, WIDTH)
+    }
+
+    /// The frame's words joined by single spaces, so a wrapped sentence reads as one.
+    fn flat(frame: &str) -> String {
+        frame.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+
+    /// `frame` as the named snapshot, under [`FILTERS`].
+    #[track_caller]
+    fn snap(name: &str, frame: &str) {
+        insta::with_settings!({ filters => FILTERS.to_vec() }, {
+            insta::assert_snapshot!(name, frame);
+        });
+    }
+
+    /// Types one key per char.
+    fn type_text(bench: &SectionBench, section: &mut TargetsSection, text: &str) {
+        for c in text.chars() {
+            bench.key(section, &c.to_string());
+        }
+    }
+
+    /// P37: a fresh world lists the local target alone, read only.
+    #[tokio::test]
+    async fn local_only() {
+        let snapshot = targets(serve(&Backend::memory(docker_box()), &StoreRequest::Targets).await);
+        let (bench, mut section) = bench_with(&snapshot).await;
+        let frame = frame(&bench, &section);
+        assert!(flat(&frame).contains(&flat(LOCAL_NOTE)), "{frame}");
+        assert!(
+            bench.key_hint(&section).contains("p probe"),
+            "{}",
+            bench.key_hint(&section)
+        );
+
+        // `p` and `d` on the local row refuse with the worker's own sentence and send nothing.
+        assert_eq!(bench.key(&mut section, "p"), Handled::Consumed);
+        assert!(requests(&bench).is_empty());
+        assert!(
+            flat(&self::frame(&bench, &section))
+                .contains(&flat(&probe_kind_refused(LOCAL_TARGET_NAME))),
+            "{}",
+            self::frame(&bench, &section)
+        );
+        bench.key(&mut section, "d");
+        assert!(requests(&bench).is_empty());
+        assert!(
+            flat(&self::frame(&bench, &section))
+                .contains(&flat(&local_not_retired(LOCAL_TARGET_NAME)))
+        );
+        bench.key(&mut section, "esc");
+        snap("local_only", &self::frame(&bench, &section));
+    }
+
+    /// P37, P42: a docker target never probed says so, and which key probes it.
+    #[tokio::test]
+    async fn never_probed() {
+        let (_, _, snapshot) = with_dev().await;
+        let (bench, section) = bench_with(&snapshot).await;
+        let frame = frame(&bench, &section);
+        let flat = flat(&frame);
+        assert!(flat.contains("dev docker unprepared"), "{frame}");
+        assert!(flat.contains("never probed \u{b7} p probes it"), "{frame}");
+        assert!(flat.contains(&format!("container {HOST}")) || flat.contains("container dev"));
+        assert!(
+            flat.contains(&format!("parent {HOST} (this box)")),
+            "{frame}"
+        );
+        assert!(flat.contains("digest not probed"), "{frame}");
+        assert!(flat.contains("last probe never"), "{frame}");
+        snap("never_probed", &frame);
+    }
+
+    /// P37: a probed docker target shows its digest, its age and its container's agents.
+    #[tokio::test]
+    async fn docker_ready() {
+        let (store, backend, snapshot) = with_dev().await;
+        probe_dev(&store, &snapshot).await;
+        let snapshot = targets(serve(&backend, &StoreRequest::Targets).await);
+        assert_eq!(row(&snapshot, "dev").status, TargetStatus::Ready);
+        let (bench, section) = bench_with(&snapshot).await;
+        let frame = frame(&bench, &section);
+        let flat = flat(&frame);
+        assert!(flat.contains("dev docker ready"), "{frame}");
+        assert!(flat.contains("ready \u{b7} probed 3h"), "{frame}");
+        assert!(flat.contains("digest sha256:0123456789ab"), "{frame}");
+        snap("docker_ready", &frame);
+    }
+
+    /// P40: an agent not logged in shows the command a person types, never cut, then M1's
+    /// trailing text; one logged in reads `all logged in`.
+    #[tokio::test]
+    async fn login_hint() {
+        let (store, backend, snapshot) = with_dev().await;
+        probe_dev(&store, &snapshot).await;
+        let child = row(&snapshot, "dev").bound.clone().expect("a container");
+        let agent = demo_data().agents[0].clone();
+        let at = Utc::now();
+        let mut agent_row = AgentBox {
+            agent_id: agent.id,
+            box_id: child.id,
+            enabled: false,
+            version: None,
+            path: None,
+            probed_at: Some(at),
+            quota: None,
+            quota_at: None,
+            updated_at: at,
+            probe: Some(json!({ "status": "ready" })),
+        };
+        store
+            .upsert_agent_box(&agent_row)
+            .await
+            .expect("a child row");
+        let snapshot = targets(serve(&backend, &StoreRequest::Targets).await);
+        let (bench, _) = bench_with(&snapshot).await;
+        let mut section = TargetsSection::new();
+        bench.reply(&mut section, &StoreReply::Targets(Box::new(snapshot)));
+        assert!(
+            flat(&frame(&bench, &section)).contains(&format!("logins {ALL_LOGGED_IN}")),
+            "{}",
+            frame(&bench, &section)
+        );
+
+        agent_row.probe = Some(json!({ "status": "unauthenticated" }));
+        store
+            .upsert_agent_box(&agent_row)
+            .await
+            .expect("a child row");
+        let mut snapshot = targets(serve(&backend, &StoreRequest::Targets).await);
+        // The uid and gid are this machine's; the frame pins one.
+        let user = HostUser {
+            uid: 1000,
+            gid: 1000,
+        };
+        let command = login_command(Path::new("docker"), user, TargetId::from_uuid(DEV), "img:1");
+        for hint in &mut snapshot.rows[0].login {
+            hint.command = command.clone();
+        }
+        bench.reply(&mut section, &StoreReply::Targets(Box::new(snapshot)));
+        let frame = frame(&bench, &section);
+        let flat = flat(&frame).replace(' ', "");
+        assert!(
+            flat.contains(&format!("{}run:{}", agent.name, command.replace(' ', ""))),
+            "the command is whole: {frame}"
+        );
+        assert!(
+            flat.contains(&format!(
+                "thenloginto{}thereasitsvendordocuments",
+                agent.name
+            )),
+            "M1's trailing text follows: {frame}"
+        );
+        snap("login_hint", &frame);
+    }
+
+    /// P43: each key sends the request its act names: `p` probes, `d` then `y` retires on the
+    /// row's token, `r` reads, `n` opens the form and sends nothing.
+    #[tokio::test]
+    async fn each_key_sends_the_request_its_act_names() {
+        let (_, _, snapshot) = with_dev().await;
+        let dev = row(&snapshot, "dev").target.clone();
+        let (bench, mut section) = bench_with(&snapshot).await;
+
+        bench.key(&mut section, "r");
+        assert!(matches!(requests(&bench)[..], [StoreRequest::Targets]));
+
+        bench.key(&mut section, "p");
+        match &requests(&bench)[..] {
+            [StoreRequest::ProbeTarget(id)] => assert_eq!(*id, dev.id),
+            other => panic!("one probe: {other:?}"),
+        }
+        // A second `p` while it runs is refused here, before the worker would.
+        bench.key(&mut section, "p");
+        assert!(requests(&bench).is_empty());
+        assert!(flat(&frame(&bench, &section)).contains(&flat(TARGET_PROBE_RUNNING)));
+
+        bench.key(&mut section, "d");
+        assert!(requests(&bench).is_empty(), "d only asks");
+        bench.key(&mut section, "y");
+        match &requests(&bench)[..] {
+            [StoreRequest::RetireTarget { id, expected }] => {
+                assert_eq!(*id, dev.id);
+                assert_eq!(*expected, dev.updated_at);
+            }
+            other => panic!("one retire: {other:?}"),
+        }
+
+        let (bench, mut section) = bench_with(&snapshot).await;
+        bench.key(&mut section, "n");
+        assert!(requests(&bench).is_empty());
+        assert!(frame(&bench, &section).contains("new docker target"));
+    }
+
+    /// P43: a rebound `probe` moves the probe: `p` does nothing and `P` probes.
+    #[tokio::test]
+    async fn a_rebound_probe_key_moves_the_probe() {
+        let (_, _, snapshot) = with_dev().await;
+        let keys = htui::keys::load_str("version = 2\n[settings.targets]\nprobe = [\"P\"]\n")
+            .expect("the file loads");
+        let bench = SectionBench::new().await.with_keys(keys);
+        let mut section = TargetsSection::new();
+        bench.reply(
+            &mut section,
+            &StoreReply::Targets(Box::new(snapshot.clone())),
+        );
+        let _ = bench.drained();
+
+        assert_eq!(bench.key(&mut section, "p"), Handled::Pass);
+        assert!(requests(&bench).is_empty());
+        bench.key(&mut section, "P");
+        assert!(matches!(
+            requests(&bench)[..],
+            [StoreRequest::ProbeTarget(_)]
+        ));
+        assert!(bench.key_hint(&section).contains("P probe"));
+        // The why names the bound key too (P42).
+        let fresh = TargetsSection::new();
+        let mut fresh = fresh;
+        bench.reply(&mut fresh, &StoreReply::Targets(Box::new(snapshot)));
+        assert!(flat(&frame(&bench, &fresh)).contains("never probed \u{b7} P probes it"));
+    }
+
+    /// The form: `Tab`/`Down` next, `Shift+Tab`/`Up` previous, `Enter` adds, `Esc` cancels.
+    #[tokio::test]
+    async fn the_form_moves_between_fields() {
+        let (_, _, snapshot) = with_dev().await;
+        let (bench, mut section) = bench_with(&snapshot).await;
+        bench.key(&mut section, "n");
+        assert!(section.captures_input());
+        type_text(&bench, &mut section, "a");
+        bench.key(&mut section, "tab");
+        type_text(&bench, &mut section, "img:2");
+        bench.key(&mut section, "backtab");
+        type_text(&bench, &mut section, "b");
+        bench.key(&mut section, "down");
+        type_text(&bench, &mut section, "x");
+        bench.key(&mut section, "up");
+        type_text(&bench, &mut section, "c");
+        snap("add_form", &frame(&bench, &section));
+        bench.key(&mut section, "enter");
+        match &requests(&bench)[..] {
+            [StoreRequest::AddDockerTarget { name, image }] => {
+                assert_eq!(name, "abc");
+                assert_eq!(image, "img:2x");
+            }
+            other => panic!("one add: {other:?}"),
+        }
+        assert!(bench.key_hint(&section).contains("saving\u{2026}"));
+
+        let (bench, mut section) = bench_with(&snapshot).await;
+        bench.key(&mut section, "n");
+        type_text(&bench, &mut section, "a");
+        assert_eq!(bench.key(&mut section, "esc"), Handled::Consumed);
+        assert!(!section.captures_input());
+        assert!(requests(&bench).is_empty());
+    }
+
+    /// The form refuses an empty image or a bad name with the worker's own sentences and sends
+    /// nothing; a refusal from the store keeps the form and its text, with the store's sentence.
+    #[tokio::test]
+    async fn a_refused_add_keeps_the_form_and_its_text() {
+        let (_, _, snapshot) = with_dev().await;
+        let (bench, mut section) = bench_with(&snapshot).await;
+        bench.key(&mut section, "n");
+        type_text(&bench, &mut section, "dev");
+        bench.key(&mut section, "enter");
+        assert!(requests(&bench).is_empty());
+        assert!(flat(&frame(&bench, &section)).contains(&flat(&image_refused("dev"))));
+        // The focus went to the image: what is typed lands there.
+        type_text(&bench, &mut section, "img:1");
+        bench.key(&mut section, "enter");
+        assert!(matches!(
+            requests(&bench)[..],
+            [StoreRequest::AddDockerTarget { .. }]
+        ));
+
+        bench.reply(
+            &mut section,
+            &StoreReply::Failed {
+                request: "add_docker_target",
+                message: target_name_taken("dev"),
+            },
+        );
+        assert!(section.captures_input(), "the form stays open");
+        let frame = frame(&bench, &section);
+        assert!(
+            flat(&frame).contains(&flat(&target_name_taken("dev"))),
+            "{frame}"
+        );
+        assert!(frame.contains("img:1"), "the text is kept: {frame}");
+        assert!(!bench.key_hint(&section).contains("saving"));
+    }
+
+    /// P38: an add that applied closes the form, selects the new row and names the probe key.
+    #[tokio::test]
+    async fn an_applied_add_selects_the_new_row() {
+        let backend = Backend::memory(docker_box());
+        let snapshot = targets(serve(&backend, &StoreRequest::Targets).await);
+        let (bench, mut section) = bench_with(&snapshot).await;
+        bench.key(&mut section, "n");
+        type_text(&bench, &mut section, "dev");
+        bench.key(&mut section, "tab");
+        type_text(&bench, &mut section, "img:1");
+        bench.key(&mut section, "enter");
+        let request = requests(&bench).pop().expect("the add");
+        let reply = serve(&backend, &request).await;
+        bench.reply(&mut section, &reply);
+        assert!(!section.captures_input());
+        let frame = frame(&bench, &section);
+        assert!(
+            flat(&frame).contains("added target dev \u{b7} p probes it"),
+            "{frame}"
+        );
+        assert!(
+            flat(&frame).contains("image img:1"),
+            "the new row is selected: {frame}"
+        );
+    }
+
+    /// P41: `d` asks; `n` and `Esc` send nothing; `y` sends the row's token; a stale answer closes
+    /// the question with `changed elsewhere`.
+    #[tokio::test]
+    async fn the_retire_question() {
+        let (store, backend, snapshot) = with_dev().await;
+        let dev = row(&snapshot, "dev").target.clone();
+        let (bench, mut section) = bench_with(&snapshot).await;
+
+        bench.key(&mut section, "d");
+        let frame = frame(&bench, &section);
+        assert!(
+            flat(&frame).contains(&flat(&format!("{} y / n", retire_question("dev", dev.id)))),
+            "{frame}"
+        );
+        assert!(bench.key_hint(&section).contains("y retire"));
+        snap("retire_question", &frame);
+        bench.key(&mut section, "n");
+        assert!(requests(&bench).is_empty());
+        bench.key(&mut section, "d");
+        bench.key(&mut section, "esc");
+        assert!(requests(&bench).is_empty());
+        assert!(!frame_has_question(&bench, &section));
+
+        // The token goes stale under the question (a probe moves `updated_at`, M1 P12).
+        bench.key(&mut section, "d");
+        probe_dev(&store, &snapshot).await;
+        bench.key(&mut section, "y");
+        let request = requests(&bench).pop().expect("the retire");
+        match &request {
+            StoreRequest::RetireTarget { expected, .. } => assert_eq!(*expected, dev.updated_at),
+            other => panic!("a retire: {other:?}"),
+        }
+        let reply = serve(&backend, &request).await;
+        assert!(matches!(reply, StoreReply::TargetsStale(_)), "{reply:?}");
+        bench.reply(&mut section, &reply);
+        let frame = self::frame(&bench, &section);
+        assert!(frame.contains("changed elsewhere"), "{frame}");
+        assert!(flat(&frame).contains("d asks again"), "{frame}");
+        assert!(!bench.key_hint(&section).contains("saving"));
+        snap("stale", &frame);
+
+        // Asked again on the fresh token, it applies and the row goes.
+        bench.key(&mut section, "d");
+        bench.key(&mut section, "y");
+        let request = requests(&bench).pop().expect("the retire");
+        let reply = serve(&backend, &request).await;
+        bench.reply(&mut section, &reply);
+        let frame = self::frame(&bench, &section);
+        assert!(flat(&frame).contains("retired target dev"), "{frame}");
+        assert!(!frame.contains("dev  docker"), "{frame}");
+    }
+
+    /// Whether the retire question is on screen.
+    fn frame_has_question(bench: &SectionBench, section: &TargetsSection) -> bool {
+        frame(bench, section).contains("retire target")
+    }
+
+    /// P41: `target_in_use` arrives as `Failed`; its sentence is the notice and the question
+    /// closes.
+    #[tokio::test]
+    async fn a_refused_retire_says_why() {
+        let (_, _, snapshot) = with_dev().await;
+        let (bench, mut section) = bench_with(&snapshot).await;
+        bench.key(&mut section, "d");
+        bench.key(&mut section, "y");
+        let _ = requests(&bench);
+        bench.reply(
+            &mut section,
+            &StoreReply::Failed {
+                request: "retire_target",
+                message: "target dev is in use by project p1".to_owned(),
+            },
+        );
+        let frame = frame(&bench, &section);
+        assert!(
+            frame.contains("target dev is in use by project p1"),
+            "{frame}"
+        );
+        assert!(!frame_has_question(&bench, &section));
+        // The question closed: `y` is no longer an answer.
+        bench.key(&mut section, "y");
+        assert!(requests(&bench).is_empty());
+    }
+
+    /// P39: `p` marks the row `probing…` until the report, which asks for a fresh read.
+    #[tokio::test]
+    async fn probing() {
+        let (_, _, snapshot) = with_dev().await;
+        let dev = row(&snapshot, "dev").target.clone();
+        let (bench, mut section) = bench_with(&snapshot).await;
+        bench.key(&mut section, "p");
+        let _ = requests(&bench);
+        let frame = frame(&bench, &section);
+        assert!(
+            flat(&frame).contains(&format!("dev docker {PROBING}")),
+            "{frame}"
+        );
+        assert!(bench.key_hint(&section).ends_with(PROBING));
+        snap("probing", &frame);
+
+        bench.reply(
+            &mut section,
+            &StoreReply::TargetProbed(Box::new(TargetProbeReport {
+                target: dev.id,
+                name: "dev".to_owned(),
+                outcome: Err("no usable docker CLI on this box".to_owned()),
+                login: Vec::new(),
+            })),
+        );
+        assert!(matches!(requests(&bench)[..], [StoreRequest::Targets]));
+        assert!(!self::frame(&bench, &section).contains(PROBING));
+    }
+
+    /// P37: a docker target another machine runs is read only: `p` and `d` refuse with
+    /// `target_elsewhere`; `n` is unaffected.
+    #[tokio::test]
+    async fn another_boxs_target_is_read_only() {
+        let (_, _, mut snapshot) = with_dev().await;
+        let dev = snapshot
+            .rows
+            .iter_mut()
+            .find(|row| row.target.name == "dev")
+            .expect("dev");
+        let mut other = dev.host.clone().expect("a host");
+        other.id = BoxId::new();
+        other.hostname = "OTHER-BOX".to_owned();
+        dev.host = Some(other);
+        let (bench, mut section) = bench_with(&snapshot).await;
+        let sentence = flat(&target_elsewhere("dev", "OTHER-BOX"));
+        bench.key(&mut section, "p");
+        assert!(requests(&bench).is_empty());
+        assert!(flat(&frame(&bench, &section)).contains(&sentence));
+        bench.key(&mut section, "esc");
+        bench.key(&mut section, "d");
+        assert!(requests(&bench).is_empty());
+        assert!(flat(&frame(&bench, &section)).contains(&sentence));
+        bench.key(&mut section, "n");
+        assert!(section.captures_input());
+    }
+
+    /// P37: offline the list is the mirror's; `n`, `p` and `d` refuse with the house offline
+    /// sentence.
+    #[tokio::test]
+    async fn offline() {
+        let (_, _, mut snapshot) = with_dev().await;
+        snapshot.offline = true;
+        snapshot.host = None;
+        for row in &mut snapshot.rows {
+            row.bound = None;
+            row.host = None;
+            row.agents.clear();
+            row.login.clear();
+            if row.target.kind != TargetKind::Local {
+                row.why = target_settings::OFFLINE_WHY.to_owned();
+            }
+        }
+        let (bench, mut section) = bench_with(&snapshot).await;
+        for key in ["n", "p", "d"] {
+            bench.key(&mut section, key);
+            assert!(requests(&bench).is_empty(), "{key}");
+            assert!(!section.captures_input(), "{key}");
+            assert!(
+                flat(&frame(&bench, &section)).contains(&flat(DATABASE_UNREACHABLE)),
+                "{key}: {}",
+                frame(&bench, &section)
+            );
+        }
+        let frame = frame(&bench, &section);
+        assert!(flat(&frame).contains("dev docker offline"), "{frame}");
+        assert!(
+            flat(&frame).contains(&format!("container {NO_CONTAINER}")),
+            "{frame}"
+        );
+        assert!(!bench.key_hint(&section).contains("probe"));
+        snap("offline", &frame);
+    }
+
+    /// The product's wiring at 80 columns: the section over the demo store's worker, an add that
+    /// goes through it and lists the new row.
+    #[tokio::test]
+    async fn demo_80() {
+        let mut harness = Harness::over(docker_box())
+            .with_tab(Box::new(SettingsTab::with_sections(vec![Box::new(
+                TargetsSection::new(),
+            )])))
+            .size(80, 24);
+        harness.settle().await;
+        harness.key("n");
+        for c in "dev".chars() {
+            harness.key(&c.to_string());
+        }
+        harness.key("tab");
+        for c in "img:1".chars() {
+            harness.key(&c.to_string());
+        }
+        harness.key("enter");
+        harness.settle().await;
+        let frame = harness.render();
+        assert!(frame.contains("added target dev"), "{frame}");
+        assert!(frame.contains("dev  docker  unprepared"), "{frame}");
+        insta::with_settings!({ filters => FILTERS.to_vec() }, {
+            insta::assert_snapshot!("demo_80", frame);
+        });
+
+        // Retire through the worker: the row goes.
+        harness.key("d");
+        harness.key("y");
+        harness.settle().await;
+        let frame = harness.render();
+        assert!(!frame.contains("dev  docker"), "{frame}");
+        assert!(frame.contains("retired target dev"), "{frame}");
+    }
+}

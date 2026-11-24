@@ -1,0 +1,35 @@
+---
+source: crates/htui/tests/it/target_settings.rs
+assertion_line: 1260
+expression: frame
+---
+▌dev  docker  offline         kind            docker
+ this box  local  ready       image           img:1
+                              digest          not probed
+                              status          offline
+                              why             offline · its status needs the server
+                              container       none yet
+                              parent          —
+                              last probe      never
+                              agents          —
+                              logins          —
+                              collect asks    per project: collect_confirm_paths in Settings ›
+                                              Prompt
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+this box browses its read-only cache and starts no run

@@ -1,0 +1,10 @@
+---
+source: crates/htui/tests/it/target_settings.rs
+assertion_line: 1260
+expression: frame
+---
+▌this box  local  ready       kind            local
+                              status          ready
+                              why             ready
+                                              this machine's own target; probe it in Settings ›
+                                              Boxes
