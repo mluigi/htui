@@ -6,8 +6,10 @@
 //! [`ready_on_targets`] is the ready set the queue runner and the queue overlay judge: each item
 //! on its own target box, not on this one.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
+use std::hash::Hash;
+use std::sync::{Mutex, PoisonError};
 
 use htui_core::model::{
     BoxId, Item, ItemId, ItemSummary, Project, ProjectId, ResolvedTarget, Scope, TargetBinding,
@@ -115,14 +117,16 @@ async fn workspace_level<S: TargetReads + ?Sized>(
 }
 
 /// Each item's box the work runs on (`runs_on` of the target [`cascade`] names), started from
-/// `workspace` on `here`, reading each project, the workspace level and each binding once. Every
-/// item of `items` has an answer.
+/// `workspace` on `here`, reading each project, the workspace's scope row and each binding once.
+/// Every item of `items` has an answer.
+///
+/// An item that needs no tag answers `here` from its row alone (M3 review R1 E-M2): the only
+/// clause of `ready_items` that depends on the box is the capability filter, so every box judges
+/// it alike, and its run's box is `enqueue_with`'s to resolve.
 ///
 /// An item whose cascade fails to read (the item, its graph, its project or its target gone, a
 /// failed read, a malformed Settings value) is answered as `here`, today's judgement, logged at
-/// `debug`: `enqueue_with` refuses it properly later. A local item answers `here` at the cost of
-/// its reads, and the local binding is read once, so a backlog of local items costs one graph
-/// read per item.
+/// `debug`: `enqueue_with` refuses it properly later.
 ///
 /// # Errors
 /// None today: every failure is an item's, answered as `here`.
@@ -141,7 +145,8 @@ pub async fn target_boxes<S: TargetReads + ?Sized, G: GraphSource + ?Sized>(
         .collect())
 }
 
-/// [`target_boxes`] with each item's row, when it read.
+/// [`target_boxes`] with each item's row, when it read: a row whose cascade then failed is kept
+/// beside its `here` (M3 review R1 E-L2), so [`ready_on_targets`] still orders it by its row.
 async fn place_all<S: TargetReads + ?Sized, G: GraphSource + ?Sized>(
     store: &S,
     graphs: &G,
@@ -150,24 +155,27 @@ async fn place_all<S: TargetReads + ?Sized, G: GraphSource + ?Sized>(
     workspace: Option<WorkspaceId>,
     items: &[ItemId],
 ) -> BTreeMap<ItemId, (BoxId, Option<Item>)> {
-    let mut reads = Reads {
-        store,
+    let reads = Reads {
+        cached: Cached::new(store),
         app,
         here,
         workspace,
-        projects: HashMap::new(),
-        workspace_level: None,
-        bindings: HashMap::new(),
     };
     let mut placed = BTreeMap::new();
     for &id in items {
         if placed.contains_key(&id) {
             continue;
         }
-        let answer = match reads.place(graphs, id).await {
-            Ok((on, item)) => (on, Some(item)),
+        let answer = match read_item(store, id).await {
+            Ok(item) => match reads.place(graphs, &item).await {
+                Ok(on) => (on, Some(item)),
+                Err(err) => {
+                    tracing::debug!(item = %id, %err, "the item's target did not resolve; judged on this box");
+                    (here, Some(item))
+                }
+            },
             Err(err) => {
-                tracing::debug!(item = %id, %err, "the item's target did not resolve; judged on this box");
+                tracing::debug!(item = %id, %err, "the item did not read; judged on this box");
                 (here, None)
             }
         };
@@ -176,92 +184,142 @@ async fn place_all<S: TargetReads + ?Sized, G: GraphSource + ?Sized>(
     placed
 }
 
-/// [`place_all`]'s per-call caches: by project, the workspace level once, and by target.
+/// Item `id`'s row, `NotFound` when no row has it.
+async fn read_item<S: TargetReads + ?Sized>(store: &S, id: ItemId) -> Result<Item, EngineError> {
+    Ok(store.item(id).await?.ok_or_else(|| StoreError::NotFound {
+        entity: "item",
+        id: id.to_string(),
+    })?)
+}
+
+/// What [`place_all`] places each item with.
 struct Reads<'a, S: ?Sized> {
-    store: &'a S,
+    cached: Cached<'a, S>,
     app: &'a BTreeMap<String, Value>,
     here: BoxId,
     workspace: Option<WorkspaceId>,
-    projects: HashMap<ProjectId, Project>,
-    workspace_level: Option<Option<TargetId>>,
-    bindings: HashMap<TargetId, Option<TargetBinding>>,
 }
 
 impl<S: TargetReads + ?Sized> Reads<'_, S> {
-    /// One item's box and row.
+    /// `item`'s box: `here` for an item that needs no tag (E-M2), else `runs_on` of the target
+    /// [`cascade`] names, read through the per-call caches (M3 review R1 E-M1).
     async fn place<G: GraphSource + ?Sized>(
-        &mut self,
+        &self,
         graphs: &G,
-        id: ItemId,
-    ) -> Result<(BoxId, Item), EngineError> {
-        let item = self
-            .store
-            .item(id)
-            .await?
-            .ok_or_else(|| StoreError::NotFound {
-                entity: "item",
-                id: id.to_string(),
-            })?;
+        item: &Item,
+    ) -> Result<BoxId, EngineError> {
+        if item.required_tags.is_empty() {
+            return Ok(self.here);
+        }
         // Boxed, as `graph::read_graph` boxes it: a backend's read may hold a transaction.
-        let workflow = Box::pin(graphs.resolve_graph(id))
+        let workflow = Box::pin(graphs.resolve_graph(item.id))
             .await?
             .ok_or_else(|| StoreError::NotFound {
                 entity: "graph",
-                id: id.to_string(),
+                id: item.id.to_string(),
             })?
             .graph
             .target_id;
-        let project = self.project(item.project_id).await?;
-        let (project_level, workspace_level) = if project.owner_workspace_id.is_some() {
-            (None, project.target_id)
-        } else {
-            let level = match self.workspace_level {
-                Some(level) => level,
-                None => {
-                    let level = workspace_level(self.store, self.workspace).await?;
-                    self.workspace_level = Some(level);
-                    level
-                }
-            };
-            (project.target_id, level)
-        };
-        let chosen = resolve_target(&TargetLevels {
-            item: item.target_id,
+        let project =
+            self.cached
+                .project(item.project_id)
+                .await?
+                .ok_or_else(|| StoreError::NotFound {
+                    entity: "project",
+                    id: item.project_id.to_string(),
+                })?;
+        let chosen = cascade(
+            &self.cached,
+            self.app,
+            item,
+            &project,
+            self.workspace,
             workflow,
-            project: project_level,
-            workspace: workspace_level,
-            settings: default_target_in(self.app)?,
-        });
-        let binding = match self.bindings.get(&chosen.target) {
-            Some(binding) => binding.clone(),
-            None => {
-                let binding = self.store.target_binding(chosen.target).await?;
-                self.bindings.insert(chosen.target, binding.clone());
-                binding
-            }
-        };
-        let binding = binding.ok_or_else(|| StoreError::NotFound {
-            entity: "target",
-            id: chosen.target.to_string(),
-        })?;
-        Ok((runs_on(&binding, self.here), item))
-    }
-
-    /// The project row `id`, read once per call.
-    async fn project(&mut self, id: ProjectId) -> Result<Project, EngineError> {
-        if let Some(project) = self.projects.get(&id) {
-            return Ok(project.clone());
-        }
-        let project = self
-            .store
-            .project(id)
+        )
+        .await?;
+        let binding = self
+            .cached
+            .target_binding(chosen.target)
             .await?
             .ok_or_else(|| StoreError::NotFound {
-                entity: "project",
-                id: id.to_string(),
+                entity: "target",
+                id: chosen.target.to_string(),
             })?;
-        self.projects.insert(id, project.clone());
-        Ok(project)
+        Ok(runs_on(&binding, self.here))
+    }
+}
+
+/// [`TargetReads`] over `store` that reads each project, each workspace's scope row and each
+/// binding once per [`place_all`] call (M3 review R1 E-M1): [`cascade`] reads through it, so the
+/// filters build their `TargetLevels` where `enqueue_with` does. An item is read through.
+struct Cached<'a, S: ?Sized> {
+    store: &'a S,
+    projects: Mutex<HashMap<ProjectId, Option<Project>>>,
+    scope_rows: Mutex<HashMap<WorkspaceId, Option<ProjectId>>>,
+    bindings: Mutex<HashMap<TargetId, Option<TargetBinding>>>,
+}
+
+impl<'a, S: ?Sized> Cached<'a, S> {
+    fn new(store: &'a S) -> Self {
+        Self {
+            store,
+            projects: Mutex::default(),
+            scope_rows: Mutex::default(),
+            bindings: Mutex::default(),
+        }
+    }
+}
+
+/// `cache`'s answer for `key`, else `read`'s, kept. The lock is never held across the read.
+async fn cached<K, V, F>(
+    cache: &Mutex<HashMap<K, V>>,
+    key: K,
+    read: impl FnOnce() -> F,
+) -> StoreResult<V>
+where
+    K: Eq + Hash,
+    V: Clone,
+    F: Future<Output = StoreResult<V>>,
+{
+    let hit = cache
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(&key)
+        .cloned();
+    if let Some(value) = hit {
+        return Ok(value);
+    }
+    let value = read().await?;
+    cache
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(key, value.clone());
+    Ok(value)
+}
+
+impl<S: TargetReads + ?Sized> TargetReads for Cached<'_, S> {
+    fn item(&self, id: ItemId) -> impl Future<Output = StoreResult<Option<Item>>> + Send {
+        self.store.item(id)
+    }
+
+    fn project(&self, id: ProjectId) -> impl Future<Output = StoreResult<Option<Project>>> + Send {
+        cached(&self.projects, id, move || self.store.project(id))
+    }
+
+    fn scope_project(
+        &self,
+        workspace: WorkspaceId,
+    ) -> impl Future<Output = StoreResult<Option<ProjectId>>> + Send {
+        cached(&self.scope_rows, workspace, move || {
+            self.store.scope_project(workspace)
+        })
+    }
+
+    fn target_binding(
+        &self,
+        id: TargetId,
+    ) -> impl Future<Output = StoreResult<Option<TargetBinding>>> + Send {
+        cached(&self.bindings, id, move || self.store.target_binding(id))
     }
 }
 
@@ -277,7 +335,8 @@ pub struct ReadyOnTargets {
 /// The ready set the queue runner admits from and the queue overlay shows (P46): the entries
 /// of `⋃_b { i ∈ ready_items(scope, b) | box(i) = b }` over the distinct target boxes `b` of
 /// `entries` (each item with the workspace its start is made from), `ready_items` read once per
-/// box. In `ready_items`' order (`priority DESC, created_at, id`).
+/// box. In `ready_items`' order (`priority DESC, created_at, id`). An entry that needs no tag is
+/// on `here` ([`target_boxes`]), its cascade unread.
 ///
 /// With no writer (offline), every entry is judged on `here`, as before P46.
 ///
@@ -316,23 +375,25 @@ pub async fn ready_on_targets<H: WorkerHost, G: GraphSource + ?Sized>(
             distinct.push(on);
         }
     }
+    // M3 review R1 E-L6: membership by set, not by a scan of `entries` per row.
+    let queued: HashSet<ItemId> = entries.iter().map(|(item, _)| *item).collect();
     let mut ready: Vec<ItemSummary> = Vec::new();
     for &on in &distinct {
         ready.extend(
             host.ready_items(scope, on)
                 .await?
                 .into_iter()
-                .filter(|row| {
-                    entries.iter().any(|(item, _)| *item == row.id) && box_of(row.id) == on
-                }),
+                .filter(|row| queued.contains(&row.id) && box_of(row.id) == on),
         );
     }
     if distinct.len() > 1 {
-        // Each box's list is in the store's order; their union is put back in it.
+        // Each box's list is in the store's order; their union is put back in it. A row whose
+        // item did not read sorts after its priority's other rows (M3 review R1 E-L2).
         ready.sort_by_cached_key(|row| {
             let item = placed.get(&row.id).and_then(|(_, item)| item.as_ref());
             (
                 core::cmp::Reverse(item.map_or(row.priority, |item| item.priority)),
+                item.is_none(),
                 item.map(|item| item.created_at),
                 row.id,
             )
