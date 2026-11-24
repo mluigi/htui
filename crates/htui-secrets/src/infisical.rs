@@ -1,5 +1,6 @@
 //! The Infisical provider (MOD-10 D5, D6, D8, D9): base URL policy, the HTTP client, the login
-//! with its token reuse and single-flight latch, the secrets list, its merge and its validation.
+//! with its token reuse and single-flight latch, the secrets list, its merge and its validation,
+//! and the folder writes of MOD-117 M3 D6.
 //!
 //! **Nothing here prints a secret.** `InfisicalProvider`'s `Debug` is hand-written; the token
 //! state and the wire shapes have no `Debug` at all (H-2); every error is built from a status, a
@@ -11,13 +12,15 @@ use std::time::{Duration, Instant};
 
 use htui_core::secret::{
     MachineIdentity, ProviderHealth, ResolvedSecrets, SecretError, SecretFuture, SecretProvider,
-    SecretScope,
+    SecretScope, WriteReport,
 };
 use tokio::sync::{Mutex, OwnedMutexGuard};
 use url::{Host, Position, Url};
 use zeroize::Zeroizing;
 
-use crate::wire::{ErrorBody, ListResponse, LoginRequest, LoginResponse};
+use crate::wire::{
+    ErrorBody, FolderRequest, ListResponse, LoginRequest, LoginResponse, SHARED, SecretWrite,
+};
 
 /// D9: the connect timeout.
 pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -33,6 +36,11 @@ const USER_AGENT: &str = concat!("htui/", env!("CARGO_PKG_VERSION"));
 const LOGIN_PATH: &str = "/api/v1/auth/universal-auth/login";
 /// The secrets list (v0.150+).
 const SECRETS_PATH: &str = "/api/v4/secrets";
+/// Folder creation (MOD-117 M3 D6).
+const FOLDERS_PATH: &str = "/api/v1/folders";
+/// One secret's create (`POST`) or update (`PATCH`), as its errors name it; the request URL is
+/// [`SECRETS_PATH`] plus the key as one path segment (MOD-117 M3 D6).
+const SECRET_WRITE_PATH: &str = "/api/v4/secrets/{secretName}";
 /// The unauthenticated status endpoint (health only).
 const STATUS_PATH: &str = "/api/status";
 
@@ -276,29 +284,31 @@ impl InfisicalProvider {
     /// Token, list, one refresh on a refused token, then merge and validate (§B.4.3).
     async fn resolve_inner(&self, scope: &SecretScope) -> Result<ResolvedSecrets, SecretError> {
         let token = self.token(Need::Cached).await?;
-        let list = match self.list(scope, &token).await? {
+        let list = match self.list(self.list_url(scope)?, scope, &token).await? {
             Some(list) => list,
             None => {
                 let token = self.token(Need::Replacing(&token)).await?;
-                self.list(scope, &token).await?.ok_or_else(|| {
-                    protocol(
-                        SECRETS_PATH,
-                        "the access token was refused right after a fresh login".to_owned(),
-                    )
-                })?
+                self.list(self.list_url(scope)?, scope, &token)
+                    .await?
+                    .ok_or_else(|| {
+                        protocol(
+                            SECRETS_PATH,
+                            "the access token was refused right after a fresh login".to_owned(),
+                        )
+                    })?
             }
         };
         validate(merge(list))
     }
 
-    /// One GET of the list endpoint with `token`; `Ok(None)` means "token refused" (401, or 403
-    /// `TokenError`). §B.4.2.
+    /// One GET of the list endpoint at `url` (`list_url` or `own_list_url`) with `token`;
+    /// `Ok(None)` means "token refused" (401, or 403 `TokenError`). §B.4.2.
     async fn list(
         &self,
+        url: Url,
         scope: &SecretScope,
         token: &str,
     ) -> Result<Option<ListResponse>, SecretError> {
-        let url = self.list_url(scope)?;
         let response = self
             .inner
             .client
@@ -329,18 +339,243 @@ impl InfisicalProvider {
 
     /// `{base}/api/v4/secrets?…` with the D6 flags, in order (§B.4.4).
     fn list_url(&self, scope: &SecretScope) -> Result<Url, SecretError> {
+        self.secrets_list_url(scope, true)
+    }
+
+    /// The folder's **own** values (MOD-117 M3 D6): `list_url`'s query with references left
+    /// unexpanded and imports left out (both spellings), so a write compares against what the
+    /// folder itself holds.
+    fn own_list_url(&self, scope: &SecretScope) -> Result<Url, SecretError> {
+        self.secrets_list_url(scope, false)
+    }
+
+    /// The list URL; `merged` asks for expanded references and imports.
+    fn secrets_list_url(&self, scope: &SecretScope, merged: bool) -> Result<Url, SecretError> {
+        let flag = if merged { "true" } else { "false" };
         let mut url = self.inner.endpoint_url(SECRETS_PATH)?;
         url.query_pairs_mut()
             .append_pair("projectId", scope.project_id())
             .append_pair("environment", scope.environment())
             .append_pair("secretPath", scope.path())
             .append_pair("viewSecretValue", "true")
-            .append_pair("expandSecretReferences", "true")
-            .append_pair("includeImports", "true")
-            .append_pair("include_imports", "true")
+            .append_pair("expandSecretReferences", flag)
+            .append_pair("includeImports", flag)
+            .append_pair("include_imports", flag)
             .append_pair("recursive", "false")
             .append_pair("includePersonalOverrides", "false");
         Ok(url)
+    }
+
+    /// Token, the folder's own values, its missing folders, then one create or update per key
+    /// whose value differs (MOD-117 M3 D6). One re-login per call on a refused token, as
+    /// [`Self::resolve_inner`]; a write refused part-way resumes after it (the keys already
+    /// written are not sent again). **Never deletes** a key.
+    async fn write_inner(
+        &self,
+        scope: &SecretScope,
+        values: &ResolvedSecrets,
+    ) -> Result<WriteReport, SecretError> {
+        if values.is_empty() {
+            return Ok(WriteReport::default());
+        }
+        let mut token = self.token(Need::Cached).await?;
+        let mut renewed = false;
+        let own = loop {
+            match self.own_values(scope, &token).await? {
+                Some(own) => break own,
+                None => {
+                    self.renew(&mut token, &mut renewed, SECRETS_PATH).await?;
+                }
+            }
+        };
+        let own = if let Some(own) = own {
+            own
+        } else {
+            while self.ensure_folders(scope, &token).await?.is_none() {
+                self.renew(&mut token, &mut renewed, FOLDERS_PATH).await?;
+            }
+            BTreeMap::new()
+        };
+        let mut report = WriteReport::default();
+        for (key, value) in values.as_map() {
+            let create = match own.get(key) {
+                Some(held) if held.as_str() == value.as_str() => {
+                    report.unchanged.push(key.clone());
+                    continue;
+                }
+                held => held.is_none(),
+            };
+            while self
+                .put_secret(scope, key, value, create, &token)
+                .await?
+                .is_none()
+            {
+                self.renew(&mut token, &mut renewed, SECRET_WRITE_PATH)
+                    .await?;
+            }
+            if create {
+                report.created.push(key.clone());
+            } else {
+                report.updated.push(key.clone());
+            }
+        }
+        Ok(report)
+    }
+
+    /// The call's one re-login after a refused token (D6, as `resolve_inner`); a token refused
+    /// again in the same call is `Protocol` at `endpoint`.
+    async fn renew(
+        &self,
+        token: &mut Zeroizing<String>,
+        renewed: &mut bool,
+        endpoint: &'static str,
+    ) -> Result<(), SecretError> {
+        if std::mem::replace(renewed, true) {
+            return Err(protocol(
+                endpoint,
+                "the access token was refused right after a fresh login".to_owned(),
+            ));
+        }
+        let fresh = self.token(Need::Replacing(token.as_str())).await?;
+        *token = fresh;
+        Ok(())
+    }
+
+    /// The folder's own shared values (MOD-117 M3 D6). Outer `None`: the token was refused;
+    /// inner `None`: the folder does not exist (`SecretPathNotFound`). A hidden value is
+    /// `PermissionDenied` naming its key, as [`validate`] says it.
+    async fn own_values(
+        &self,
+        scope: &SecretScope,
+        token: &str,
+    ) -> Result<Option<Option<BTreeMap<String, Zeroizing<String>>>>, SecretError> {
+        let mut list = match self.list(self.own_list_url(scope)?, scope, token).await {
+            Ok(Some(list)) => list,
+            Ok(None) => return Ok(None),
+            Err(SecretError::PathNotFound { .. }) => return Ok(Some(None)),
+            Err(e) => return Err(e),
+        };
+        // A server that sends imports anyway: they are not the folder's own values.
+        list.imports = None;
+        let mut own = BTreeMap::new();
+        for (key, merged) in merge(list) {
+            if merged.hidden {
+                return Err(hidden_value(&key));
+            }
+            own.insert(key, merged.value);
+        }
+        Ok(Some(Some(own)))
+    }
+
+    /// Creates each folder of `scope.path()`, top down (MOD-117 M3 D6); a 400 saying the folder
+    /// already exists is success. `Ok(None)`: the token was refused.
+    async fn ensure_folders(
+        &self,
+        scope: &SecretScope,
+        token: &str,
+    ) -> Result<Option<()>, SecretError> {
+        let url = self.inner.endpoint_url(FOLDERS_PATH)?;
+        let mut parent = String::from("/");
+        for name in scope.path().split('/').filter(|s| !s.is_empty()) {
+            let request = FolderRequest {
+                project_id: scope.project_id(),
+                workspace_id: scope.project_id(),
+                environment: scope.environment(),
+                name,
+                path: &parent,
+            };
+            let response = self
+                .inner
+                .client
+                .post(url.clone())
+                .bearer_auth(token)
+                .json(&request)
+                .send()
+                .await
+                .map_err(|e| unreachable(FOLDERS_PATH, e))?;
+            let status = response.status();
+            if status == reqwest::StatusCode::UNAUTHORIZED {
+                return Ok(None);
+            }
+            if !status.is_success() {
+                let retry_after_secs = retry_after(response.headers());
+                let body = read_body(FOLDERS_PATH, response, SMALL_BODY).await?;
+                let exists = status == reqwest::StatusCode::BAD_REQUEST
+                    && clean_message(&ErrorBody::from_bytes(&body))
+                        .to_lowercase()
+                        .contains("already exists");
+                if !exists {
+                    return map_write_status(
+                        FOLDERS_PATH,
+                        status,
+                        &body,
+                        None,
+                        scope,
+                        retry_after_secs,
+                    )
+                    .map_or(Ok(None), Err);
+                }
+            }
+            if parent != "/" {
+                parent.push('/');
+            }
+            parent.push_str(name);
+        }
+        Ok(Some(()))
+    }
+
+    /// One `POST` (`create`) or `PATCH` of `key` (MOD-117 M3 D6). `Ok(None)`: the token was
+    /// refused. The answer of a success is not read (it echoes the value).
+    async fn put_secret(
+        &self,
+        scope: &SecretScope,
+        key: &str,
+        value: &str,
+        create: bool,
+        token: &str,
+    ) -> Result<Option<()>, SecretError> {
+        let mut url = self.inner.endpoint_url(SECRETS_PATH)?;
+        url.path_segments_mut()
+            .map_err(|()| {
+                SecretError::Config(format!("cannot build the URL of {SECRET_WRITE_PATH}"))
+            })?
+            .push(key);
+        let body = SecretWrite {
+            project_id: scope.project_id(),
+            environment: scope.environment(),
+            secret_path: scope.path(),
+            secret_value: value,
+            kind: SHARED,
+        };
+        let request = if create {
+            self.inner.client.post(url)
+        } else {
+            self.inner.client.patch(url)
+        };
+        let response = request
+            .bearer_auth(token)
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| unreachable(SECRET_WRITE_PATH, e))?;
+        let status = response.status();
+        if status.is_success() {
+            return Ok(Some(()));
+        }
+        if status == reqwest::StatusCode::UNAUTHORIZED {
+            return Ok(None);
+        }
+        let retry_after_secs = retry_after(response.headers());
+        let body = read_body(SECRET_WRITE_PATH, response, SMALL_BODY).await?;
+        map_write_status(
+            SECRET_WRITE_PATH,
+            status,
+            &body,
+            Some(key),
+            scope,
+            retry_after_secs,
+        )
+        .map_or(Ok(None), Err)
     }
 }
 
@@ -491,6 +726,14 @@ impl SecretProvider for InfisicalProvider {
     fn resolve<'a>(&'a self, scope: &'a SecretScope) -> SecretFuture<'a, ResolvedSecrets> {
         Box::pin(self.resolve_inner(scope))
     }
+
+    fn write_values<'a>(
+        &'a self,
+        scope: &'a SecretScope,
+        values: &'a ResolvedSecrets,
+    ) -> SecretFuture<'a, WriteReport> {
+        Box::pin(self.write_inner(scope, values))
+    }
 }
 
 impl core::fmt::Debug for InfisicalProvider {
@@ -592,6 +835,69 @@ fn map_list_status(
         404 => protocol(SECRETS_PATH, format!("status 404: {message}")),
         429 => SecretError::RateLimited { retry_after_secs },
         code => protocol(SECRETS_PATH, status_detail(code, &message)),
+    })
+}
+
+/// A write answer that is not 2xx, as its error (MOD-117 M3 D6); `None` means the token was
+/// refused (401, or 403 `TokenError`), which earns the call's one re-login. A 403 is
+/// [`SecretError::WriteDenied`]. `key` names the secret of a secret `POST`/`PATCH`, whose error
+/// **never quotes the server's message** (a validation message may echo the value): status, error
+/// name and key only. The folder endpoint (`key` `None`) quotes the cleaned message, as
+/// [`map_list_status`] does.
+fn map_write_status(
+    endpoint: &'static str,
+    status: reqwest::StatusCode,
+    body: &[u8],
+    key: Option<&str>,
+    scope: &SecretScope,
+    retry_after_secs: Option<u64>,
+) -> Option<SecretError> {
+    if status == reqwest::StatusCode::UNAUTHORIZED {
+        return None;
+    }
+    if status.is_redirection() {
+        return Some(redirect(endpoint, status.as_u16()));
+    }
+    let error = ErrorBody::from_bytes(body);
+    let code = status.as_u16();
+    match code {
+        403 if error.error() == "TokenError" => return None,
+        404 if is_fastify_not_found(&error) => {
+            return Some(SecretError::UnsupportedServer { endpoint });
+        }
+        429 => return Some(SecretError::RateLimited { retry_after_secs }),
+        _ => {}
+    }
+    let name = clean(error.error());
+    let Some(key) = key else {
+        let message = clean_message(&error);
+        return Some(match code {
+            403 => SecretError::WriteDenied {
+                detail: if message.is_empty() {
+                    format!("status 403 {name}").trim_end().to_owned()
+                } else {
+                    message
+                },
+            },
+            404 if error.error() == "NotFound" => SecretError::ProjectNotFound,
+            404 if error.error() == "SecretPathNotFound" => SecretError::PathNotFound {
+                environment: scope.environment().to_owned(),
+                path: scope.path().to_owned(),
+            },
+            _ => protocol(endpoint, status_detail(code, &message)),
+        });
+    };
+    let answer = format!("{code} {name}").trim_end().to_owned();
+    Some(if code == 403 {
+        SecretError::WriteDenied {
+            detail: format!(
+                "writing `{key}` to {} {} was refused ({answer})",
+                scope.environment(),
+                scope.path()
+            ),
+        }
+    } else {
+        protocol(endpoint, format!("status {answer} writing `{key}`"))
     })
 }
 
@@ -878,13 +1184,18 @@ pub(crate) fn merge(list: ListResponse) -> BTreeMap<String, Merged> {
     out
 }
 
+/// A merged entry with `secretValueHidden: true`, naming its key.
+fn hidden_value(key: &str) -> SecretError {
+    SecretError::PermissionDenied {
+        detail: format!("the value of {key:?} is hidden from this identity"),
+    }
+}
+
 /// D6 validation (§B.4.6): hidden, then names, then NUL, each the first in key order; then the
 /// values are moved out with `std::mem::take`, byte for byte.
 pub(crate) fn validate(merged: BTreeMap<String, Merged>) -> Result<ResolvedSecrets, SecretError> {
     if let Some(key) = merged.iter().find(|(_, m)| m.hidden).map(|(k, _)| k) {
-        return Err(SecretError::PermissionDenied {
-            detail: format!("the value of {key:?} is hidden from this identity"),
-        });
+        return Err(hidden_value(key));
     }
     if let Some(key) = merged.keys().find(|k| !is_env_name(k)) {
         return Err(SecretError::InvalidKey { key: key.clone() });

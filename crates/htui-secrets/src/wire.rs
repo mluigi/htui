@@ -17,6 +17,45 @@ pub(crate) struct LoginRequest<'a> {
     pub(crate) client_secret: &'a str,
 }
 
+/// `POST /api/v1/folders` body (MOD-117 M3 D6): one folder `name` created under `path`.
+/// `workspaceId` is the older name of `projectId`; both carry the project.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct FolderRequest<'a> {
+    /// `projectId`.
+    pub(crate) project_id: &'a str,
+    /// `workspaceId`, the same project.
+    pub(crate) workspace_id: &'a str,
+    /// `environment`, the slug.
+    pub(crate) environment: &'a str,
+    /// `name`, one path segment.
+    pub(crate) name: &'a str,
+    /// `path`, the parent folder (`/` for a top-level one).
+    pub(crate) path: &'a str,
+}
+
+/// [`SecretWrite::kind`]'s only value: htui writes shared secrets, never personal ones.
+pub(crate) const SHARED: &str = "shared";
+
+/// `POST`/`PATCH /api/v4/secrets/{secretName}` body (MOD-117 M3 D6). Borrowed, like
+/// [`LoginRequest`]: `zeroize` 1.9 has no `serde` feature, so the value stays in the caller's
+/// wiped map and is only lent here.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SecretWrite<'a> {
+    /// `projectId`.
+    pub(crate) project_id: &'a str,
+    /// `environment`, the slug.
+    pub(crate) environment: &'a str,
+    /// `secretPath`, the folder.
+    pub(crate) secret_path: &'a str,
+    /// `secretValue`.
+    pub(crate) secret_value: &'a str,
+    /// `type`: always [`SHARED`].
+    #[serde(rename = "type")]
+    pub(crate) kind: &'a str,
+}
+
 /// Its 200 answer. Only the read fields are declared (H-10): serde ignores `accessTokenMaxTTL`,
 /// `tokenType` and anything new. `zeroize` 1.9 has no `serde` feature, so the token is a `String`
 /// moved into `Zeroizing` right after decoding.
@@ -171,6 +210,40 @@ mod tests {
         })
         .expect("serialises");
         assert_eq!(body, json!({"clientId": "cid", "clientSecret": "csecret"}));
+    }
+
+    #[test]
+    fn secret_write_serialises_camel_case_with_type_shared() {
+        let body = serde_json::to_value(SecretWrite {
+            project_id: "proj-1",
+            environment: "dev",
+            secret_path: "/platform/app",
+            secret_value: "v",
+            kind: SHARED,
+        })
+        .expect("serialises");
+        assert_eq!(
+            body,
+            json!({"projectId": "proj-1", "environment": "dev", "secretPath": "/platform/app",
+                   "secretValue": "v", "type": "shared"})
+        );
+    }
+
+    #[test]
+    fn the_folder_request_serialises_camel_case() {
+        let body = serde_json::to_value(FolderRequest {
+            project_id: "proj-1",
+            workspace_id: "proj-1",
+            environment: "dev",
+            name: "app",
+            path: "/platform",
+        })
+        .expect("serialises");
+        assert_eq!(
+            body,
+            json!({"projectId": "proj-1", "workspaceId": "proj-1", "environment": "dev",
+                   "name": "app", "path": "/platform"})
+        );
     }
 
     #[test]

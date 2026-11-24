@@ -50,6 +50,25 @@ role that can see names but not values gets
 
 Use one identity per purpose, with read access to only what htui needs.
 
+### Write access for components
+
+A project bound to Infisical that uses **components** (a database or another service htui starts
+for the workspace) needs more than the viewer role: htui stores the component's settings and
+generated passwords in Infisical, in a folder it derives from the workspace and the project, in the
+environment of the project's scope. Give the identity a role that may, in that environment:
+
+- **create folders**: `POST /api/v1/folders`, one call per missing folder level; a folder that
+  already exists is fine;
+- **create and edit secrets**: `POST /api/v4/secrets/{secretName}` for a key the folder lacks,
+  `PATCH /api/v4/secrets/{secretName}` for one whose value differs. A key that already holds the
+  value is not written.
+
+htui never deletes a secret, and it reads the folder's own values first, without imports or
+reference expansion, so a value inherited from elsewhere is never mistaken for one the folder
+holds. A role that may read but not write gets
+[`WriteDenied`](#errors-and-what-to-do) naming the key, environment and folder. A project without
+components, or one not bound to Infisical, needs read access only.
+
 ## Keyring entries
 
 htui keeps the server and the identity in three entries of the OS keyring, under the service
@@ -564,7 +583,9 @@ one.
 No secret value, client secret or access token appears in any error, log line, `Debug` output or
 test failure. Errors may contain an endpoint path, an HTTP status, a key name, the scope's
 environment and folder, and, for requests other than the login, Infisical's own error message with
-control characters removed and cut to 200 characters. A failed login's body is never quoted. A log
+control characters removed and cut to 200 characters. A failed login's body is never quoted,
+nor is the message of a failed secret write (it may echo the value): that error names the status,
+Infisical's error name and the key only. A log
 line may name a key, never its value ([Short values](#short-values)).
 
 The client ID, the client secret, the access token and the resolved values are wiped from memory
@@ -587,6 +608,7 @@ Every call fails with one of these. The sentence is what htui shows; `…` is fi
 | `ProjectNotFound` | Infisical has no project with the configured project ID | Copy the project ID (not its name) from the project's settings into the scope. |
 | `PathNotFound` | Infisical has no environment `<environment>` or folder `<path>` in the project | Use the environment's slug and an existing folder. |
 | `PermissionDenied` | the machine identity may not read these secrets: … | Add the identity to the project, or give its role read access to the secret values in that environment and folder (the detail says which, or names a hidden key). |
+| `WriteDenied` | the machine identity may not write these secrets: … | Give the identity's role permission to create folders and to create and edit secrets in that environment ([Write access for components](#write-access-for-components)); the detail names the key, environment and folder, or quotes Infisical's message for a folder. |
 | `RateLimited` | Infisical rate-limited the request, followed by `; retry after <n> s` when the server sent `Retry-After` as whole seconds | Wait (the `<n>` seconds, when given) and try again; htui does not retry by itself. Infisical Cloud only. |
 | `UnsupportedServer` | this Infisical predates v0.150 (`<endpoint>` does not exist); upgrade it | Upgrade the server, or enable Universal Auth on it when the endpoint is the login's. |
 | `InvalidKey` | the secret name `"<key>"` is not a valid environment variable name; rename it in Infisical | Rename the secret to letters, digits and `_`, not starting with a digit. |
