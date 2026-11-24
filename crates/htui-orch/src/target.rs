@@ -20,6 +20,9 @@
 //!
 //! MOD-44 M3 adds [`resolve`]: the target cascade `enqueue` resolves, and the box each item's
 //! work runs on, which the pre-enqueue tag filters judge (P46).
+//!
+//! MOD-131 M1 adds [`ssh`]: [`ops::ChannelTargets`] over an ssh host, a directory per run under
+//! the remote's login directory.
 
 pub mod bundle;
 pub mod collect;
@@ -29,5 +32,6 @@ pub mod ops;
 pub mod resolve;
 pub mod seed;
 pub mod snapshot;
+pub mod ssh;
 mod util;
 pub mod verify;
