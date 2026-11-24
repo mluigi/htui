@@ -1163,3 +1163,240 @@ async fn ctrl_s_on_the_filter_saves_nothing_and_types_nothing() {
     assert!(!frame.contains("/ STs"), "{frame}");
     assert!(frame.contains("Enter apply \u{b7} Esc clear"), "{frame}");
 }
+
+// ---- MOD-118 M2 T3: the graph view -----------------------------------------------------------
+
+/// Whether the frame's hint row leads with the tree's key: the graph is drawn.
+fn on_graph(frame: &str) -> bool {
+    frame.contains("\u{2500}v tree \u{b7}")
+}
+
+/// D5, D8: on `agy`'s `↳ FIX-1` row `v` draws the graph (the cursor's card is `FIX-1`'s), and `v`
+/// again is back on the very row it left, not on another row of `FIX-1`.
+#[tokio::test]
+async fn v_shows_the_graph_and_v_again_keeps_the_tree_cursor() {
+    let mut harness = agy_tree(MemStore::demo(), 120).await;
+    // R-DRV-1, its `↑ from`, R-DRV-1.1, then its `↳ FIX-1`.
+    for _ in 0..3 {
+        harness.key("j");
+    }
+    harness.drive_to_end().await;
+    assert!(tree_cursor(&harness.render()).contains("FIX-1"));
+
+    harness.key("v");
+    harness.drive_to_end().await;
+    let frame = harness.render();
+    assert!(on_graph(&frame), "{frame}");
+    // D4: centred on `FIX-1` and its neighbour `R-DRV-1.1`, so `W-PLT-1` two ranks up is above
+    // the canvas.
+    for text in [
+        "\u{25d0} R-DRV-1 ",
+        "\u{25d0} R-DRV-1.1 ",
+        "\u{25cb} FIX-1 ",
+        "\u{25cb} R-DRV-1.2 ",
+    ] {
+        assert!(frame.contains(text), "`{text}`:\n{frame}");
+    }
+    assert!(detail_of(&frame, "R-DRV-1.1"), "the row's detail: {frame}");
+    insta::assert_snapshot!("agy_graph_120", frame);
+
+    harness.key("v");
+    harness.drive_to_end().await;
+    let frame = harness.render();
+    assert!(!on_graph(&frame), "{frame}");
+    assert!(tree_cursor(&frame).contains("FIX-1"), "{frame}");
+}
+
+/// D1: the workspace entry's graph: `W-PLT-1` over agy's `R-DRV-1` (titled `agy`) and its own
+/// `W-PLT-1.1`.
+#[tokio::test]
+async fn the_workspace_graph_draws_its_split() {
+    let mut harness = workspace_tree().await;
+    harness.key("v");
+    harness.drive_to_end().await;
+    let frame = harness.render();
+    assert!(on_graph(&frame), "{frame}");
+    for text in [
+        "\u{25d0} W-PLT-1 ",
+        "\u{2500} agy \u{2500}",
+        "\u{25d0} R-DRV-1 ",
+        "\u{25cb} W-PLT-1.1 ",
+    ] {
+        assert!(frame.contains(text), "`{text}`:\n{frame}");
+    }
+    insta::assert_snapshot!("platform_graph_120", frame);
+}
+
+/// D7, D9: `Enter` on the split's node lands on agy's `R-DRV-1`, still in the graph, and
+/// `backspace` returns to the workspace's graph, whose cursor is still the `⇢` row.
+#[tokio::test]
+async fn enter_on_a_split_node_lands_on_the_project_requirement_and_back_returns_to_the_graph() {
+    let mut harness = workspace_tree().await;
+    harness.key("v");
+    harness.key("j");
+    harness.drive_to_end().await;
+    assert!(
+        detail_of(&harness.render(), "W-PLT-1"),
+        "the split's anchor"
+    );
+
+    harness.key("enter");
+    harness.drive_to_end().await;
+    let frame = harness.render();
+    assert!(list_cursor(&frame).contains("agy"), "{frame}");
+    assert!(on_graph(&frame), "still the graph: {frame}");
+    assert!(detail_of(&frame, "R-DRV-1"), "{frame}");
+
+    harness.key("backspace");
+    harness.drive_to_end().await;
+    let frame = harness.render();
+    assert!(list_cursor(&frame).contains("Platform"), "{frame}");
+    assert!(on_graph(&frame), "back on the graph: {frame}");
+
+    harness.key("v");
+    harness.drive_to_end().await;
+    let frame = harness.render();
+    assert!(
+        tree_cursor(&frame).contains("\u{21e2}"),
+        "the split row: {frame}"
+    );
+}
+
+/// D7, D9: `Enter` on the item's node opens it in the Backlog; `backspace` comes back to the
+/// graph with its node selected.
+#[tokio::test]
+async fn enter_on_an_item_node_opens_it_and_back_returns_to_the_graph() {
+    let mut harness = agy_tree(MemStore::demo(), 120).await;
+    harness.key("v");
+    // R-DRV-1, W-PLT-1, R-DRV-1.1, then FIX-1.
+    for _ in 0..3 {
+        harness.key("j");
+    }
+    harness.drive_to_end().await;
+
+    harness.key("enter");
+    harness.drive_to_end().await;
+    assert_eq!(harness.app().tabs.active_id(), Some(BacklogTab::ID));
+    let frame = harness.render();
+    assert!(frame.contains("\u{2500} FIX-1 \u{b7}"), "{frame}");
+
+    harness.key("backspace");
+    harness.drive_to_end().await;
+    assert_eq!(harness.app().tabs.active_id(), Some(WorkspacesTab::ID));
+    let frame = harness.render();
+    assert!(list_cursor(&frame).contains("agy"), "{frame}");
+    assert!(on_graph(&frame), "{frame}");
+
+    harness.key("v");
+    harness.drive_to_end().await;
+    assert!(tree_cursor(&harness.render()).contains("FIX-1"));
+}
+
+/// D4, D10: at 80 columns one card fits across; walking to `FIX-1` keeps its card whole on the
+/// canvas.
+#[tokio::test]
+async fn the_graph_follows_the_cursor_at_80_columns() {
+    let mut harness = agy_tree(MemStore::demo(), 80).await;
+    harness.key("v");
+    for _ in 0..3 {
+        harness.key("j");
+    }
+    harness.drive_to_end().await;
+    let frame = harness.render();
+    assert!(on_graph(&frame), "{frame}");
+    let card: Vec<&str> = frame
+        .lines()
+        .filter(|line| line.contains("\u{25cb} FIX-1 "))
+        .collect();
+    let [line] = card.as_slice() else {
+        panic!("one `FIX-1` card line: {card:?}\n{frame}");
+    };
+    let (_, card) = line
+        .split_once("\u{2502}\u{2502}")
+        .unwrap_or_else(|| panic!("in the detail pane: {line}"));
+    assert!(
+        card.trim_start().starts_with('\u{2502}') && card.matches('\u{2502}').count() >= 3,
+        "the card's both borders are on screen: {line}"
+    );
+    insta::assert_snapshot!("agy_graph_80", frame);
+}
+
+/// D10: Graphics' scope row holds no area: the graph says so, as the tree does.
+#[tokio::test]
+async fn a_graph_with_no_requirements_says_so() {
+    let mut harness = on_platform(MemStore::demo(), 120, 40).await;
+    harness.key("g");
+    harness.key("l");
+    harness.key("l");
+    harness.drive_to_end().await;
+    let _ = harness.render();
+    harness.key("tab");
+    harness.key("v");
+    harness.drive_to_end().await;
+    let frame = harness.render();
+    assert!(list_cursor(&frame).contains("Graphics"), "{frame}");
+    assert!(on_graph(&frame), "{frame}");
+    assert!(frame.contains("No requirement areas here yet."), "{frame}");
+}
+
+/// D10: offline the graph keeps the legend's mirror sentence and the glyphs, from the mirror's
+/// citation.
+#[tokio::test]
+async fn offline_the_graph_keeps_the_mirror_sentence() {
+    let _keyring = htui_store::testkit::mock_keyring().await;
+    let root = tempfile::tempdir().expect("a throwaway config root");
+    let cache = CacheStore::open(
+        root.path(),
+        "requirements-offline-graph",
+        PgStore::schema_version(),
+    )
+    .await
+    .expect("a fresh mirror");
+    htui_store::testkit::seed_mirror(&cache, &fixtures::demo_data())
+        .await
+        .expect("the mirror is seeded");
+    seed_mirror_requirements(&cache).await;
+    let mut harness = Harness::over_backend(Backend::Offline {
+        cache,
+        since: Some(Utc::now()),
+    })
+    .size(80, 30)
+    .with_tab(Box::new(WorkspacesTab::new()))
+    .with_store_state("offline \u{b7} 0s", None);
+    harness.settle().await;
+    // Graphics, its overview, Vulkan Tutorials, then Platform's group row.
+    for _ in 0..3 {
+        harness.key("j");
+    }
+    harness.key("l");
+    harness.key("l");
+    harness.settle().await;
+    harness.key("v");
+    harness.settle().await;
+    let frame = harness.render();
+    assert!(
+        frame.contains("offline: coverage from this box's"),
+        "{frame}"
+    );
+    assert!(
+        frame.contains("\u{25d0} W-PLT-1 "),
+        "the glyphs stay, from the mirror's citation: {frame}"
+    );
+}
+
+/// D10: the filter keeps the tree's rows in the graph: the match and its ancestor, not its
+/// sibling.
+#[tokio::test]
+async fn the_filter_narrows_the_graph() {
+    let mut harness = agy_tree(MemStore::demo(), 120).await;
+    harness.key("v");
+    harness.key("/");
+    type_text(&mut harness, "halt request");
+    harness.key("enter");
+    harness.drive_to_end().await;
+    let frame = harness.render();
+    assert!(on_graph(&frame), "{frame}");
+    assert!(frame.contains("R-DRV-1.1 "), "{frame}");
+    assert!(frame.contains("R-DRV-1 "), "its ancestor stays: {frame}");
+    assert!(!frame.contains("R-DRV-1.2"), "{frame}");
+}

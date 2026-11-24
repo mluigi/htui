@@ -3325,7 +3325,10 @@ pub(crate) mod tests {
         );
         assert_eq!(view.view, View::Tree);
         assert_eq!(view.selected, Some(FIX_1_ROW));
-        assert!(bench.emit.take().is_empty(), "the same anchor: nothing read");
+        assert!(
+            bench.emit.take().is_empty(),
+            "the same anchor: nothing read"
+        );
     }
 
     /// D5: an area cursor is put on its first requirement's node on the way into the graph, so
@@ -3370,7 +3373,10 @@ pub(crate) mod tests {
         for (expected, read) in walk {
             assert_eq!(bench.key(&mut view, KeyCode::Char('j')), Handled::Consumed);
             assert_eq!(node(&view), Some(expected));
-            assert_eq!(details(&bench.emit.take()), read.into_iter().collect::<Vec<_>>());
+            assert_eq!(
+                details(&bench.emit.take()),
+                read.into_iter().collect::<Vec<_>>()
+            );
         }
         assert_eq!(
             view.selected,
@@ -3481,7 +3487,11 @@ pub(crate) mod tests {
         bench.key(&mut view, KeyCode::Char('v'));
         assert_eq!(view.view, View::Tree);
         assert_eq!(view.selected, Some(FIX_1_ROW));
-        assert!(view.rows().contains(&FIX_1_ROW), "unfolded: {:?}", view.rows());
+        assert!(
+            view.rows().contains(&FIX_1_ROW),
+            "unfolded: {:?}",
+            view.rows()
+        );
     }
 
     /// D9: the view is kept across another owner and another workspace.
@@ -3491,7 +3501,11 @@ pub(crate) mod tests {
         let mut view = bench.view(snapshot);
         bench.key(&mut view, KeyCode::Char('v'));
         assert_eq!(view.view, View::Graph);
-        assert!(!view.show(&bench.summary, Owner::Project(ids::PROJECT_AGY), &bench.ctx()));
+        assert!(!view.show(
+            &bench.summary,
+            Owner::Project(ids::PROJECT_AGY),
+            &bench.ctx()
+        ));
         assert_eq!(view.view, View::Graph, "another owner");
         let mut graphics = bench.summary.clone();
         graphics.workspace_id = ids::WORKSPACE_GRAPHICS;
@@ -3562,9 +3576,17 @@ pub(crate) mod tests {
                 .expect("bound")
                 .to_string()
         };
-        assert!(line(&view).starts_with("v graph \u{b7} a area"), "{}", line(&view));
+        assert!(
+            line(&view).starts_with("v graph \u{b7} a area"),
+            "{}",
+            line(&view)
+        );
         bench.key(&mut view, KeyCode::Char('v'));
-        assert!(line(&view).starts_with("v tree \u{b7} a area"), "{}", line(&view));
+        assert!(
+            line(&view).starts_with("v tree \u{b7} a area"),
+            "{}",
+            line(&view)
+        );
     }
 
     /// `v` in the filter is a letter of the filter, not the toggle.
