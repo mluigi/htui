@@ -1304,12 +1304,13 @@ mod section {
     use htui::app::{Action, Handled};
     use htui::testkit::{Harness, SectionBench};
     use htui::ui::tabs::settings::targets::{
-        ALL_LOGGED_IN, LOCAL_NOTE, NO_CONTAINER, PROBING, local_elsewhere,
-        local_elsewhere_not_retired, local_not_retired, retire_question,
+        ALL_LOGGED_IN, DOCKER_FORM_HEADER, LOCAL_NOTE, NO_CONTAINER, PROBING, SSH_FORM_HEADER,
+        field_labels, local_elsewhere, local_elsewhere_not_retired, local_not_retired,
+        retire_question, retire_remote_question,
     };
     use htui::ui::tabs::settings::{SettingsSection, SettingsTab, TargetsSection};
     use htui_agent::docker::container::{HostUser, login_command};
-    use htui_core::model::{BoxProbe, OsFamily, ProbedTool};
+    use htui_core::model::{Agent, BoxProbe, OsFamily, ProbedTool};
     use uuid::Uuid;
 
     use super::*;
@@ -1502,6 +1503,11 @@ mod section {
         assert!(flat.contains("dev docker ready"), "{frame}");
         assert!(flat.contains("ready \u{b7} probed 3h"), "{frame}");
         assert!(flat.contains("digest sha256:0123456789ab"), "{frame}");
+        // MOD-131 P12: every probed target names the box that probed it.
+        assert!(
+            flat.contains(&format!("probed from {HOST} (this box)")),
+            "{frame}"
+        );
         snap("docker_ready", &frame);
     }
 
@@ -1575,6 +1581,284 @@ mod section {
         let frame = bench.render_section(&section, 80);
         assert_copyable(&frame, &command);
         snap("login_hint_80", &frame);
+    }
+
+    /// MOD-131 P12: the `docker_box` world with `devbox`, an ssh target reaching `ci` at
+    /// `dev.example` on port 2222, unbound; and the read over it.
+    async fn with_devbox() -> (MemStore, Backend, TargetsSnapshot) {
+        let store = docker_box();
+        let backend = Backend::memory(store.clone());
+        let snapshot = targets(
+            serve(
+                &backend,
+                &StoreRequest::AddSshTarget {
+                    name: "devbox".to_owned(),
+                    host: "dev.example".to_owned(),
+                    user: Some("ci".to_owned()),
+                    port: Some(2222),
+                },
+            )
+            .await,
+        );
+        (store, backend, snapshot)
+    }
+
+    /// MOD-131 P12: binds `devbox` to a remote box of this box's user, `dev-remote`, and records
+    /// a good probe of it by this box, with `agent` not logged in there.
+    async fn probe_devbox(store: &MemStore, snapshot: &TargetsSnapshot, agent: &Agent) {
+        let devbox = row(snapshot, "devbox");
+        let remote = store
+            .bind_remote_box(NewRemoteBox {
+                id: BoxId::new(),
+                owner: ids::BOX,
+                hostname: "dev-remote".to_owned(),
+                os_family: OsFamily::Linux,
+                target: devbox.target.id,
+            })
+            .await
+            .expect("bound")
+            .child
+            .id;
+        let at = Utc::now() - Duration::hours(3);
+        store
+            .upsert_agent_box(&AgentBox {
+                agent_id: agent.id,
+                box_id: remote,
+                enabled: false,
+                version: None,
+                path: None,
+                probed_at: Some(at),
+                quota: None,
+                quota_at: None,
+                updated_at: at,
+                probe: Some(json!({ "status": "unauthenticated" })),
+            })
+            .await
+            .expect("a remote row");
+        store
+            .record_target_probe(&TargetProbe {
+                target: devbox.target.id,
+                at,
+                by: ids::BOX,
+                outcome: TargetProbeOutcome::Probed {
+                    child: BoxProbe {
+                        box_id: remote,
+                        os_version: "Debian 12".to_owned(),
+                        cpu: "a remote CPU".to_owned(),
+                        ram_mb: Some(8192),
+                        gpu_present: false,
+                        gpu_vendor: None,
+                        tools: vec![ProbedTool {
+                            name: "git".to_owned(),
+                            version: "2.0".to_owned(),
+                            path: "/usr/bin/git".to_owned(),
+                        }],
+                        probed_tags: vec!["git".to_owned()],
+                        htui_version: "9.9.9".to_owned(),
+                        spec_digest: "ab".repeat(32),
+                        probed_at: at,
+                    },
+                    os_family: OsFamily::Linux,
+                    arch: "x86_64".to_owned(),
+                    image_digest: None,
+                },
+            })
+            .await
+            .expect("a good probe");
+    }
+
+    /// The section over `snapshot` with `name` selected.
+    async fn bench_on(snapshot: &TargetsSnapshot, name: &str) -> (SectionBench, TargetsSection) {
+        let mut snapshot = snapshot.clone();
+        snapshot.added = Some(row(&snapshot, name).target.id);
+        bench_with(&snapshot).await
+    }
+
+    /// MOD-131 P12: a never-probed ssh target shows its host, user and port, no box yet, and
+    /// reads `planned` until MOD-131 lands; it is not another box's to manage.
+    #[tokio::test]
+    async fn ssh_never_probed() {
+        let (_, _, snapshot) = with_devbox().await;
+        let (bench, section) = bench_on(&snapshot, "devbox").await;
+        let frame = frame(&bench, &section);
+        let flat = flat(&frame);
+        assert!(flat.contains("devbox ssh planned"), "{frame}");
+        for line in [
+            "kind ssh",
+            "host dev.example",
+            "user ci",
+            "port 2222",
+            "box none yet",
+            "why planned \u{b7} runs once MOD-131 lands",
+            "last probe never",
+        ] {
+            assert!(flat.contains(line), "{line}: {frame}");
+        }
+        assert!(!flat.contains("probed from"), "{frame}");
+        assert!(!flat.contains("image"), "{frame}");
+        snap("ssh_never_probed", &frame);
+    }
+
+    /// MOD-131 P12: a probed ssh target names its remote box and the box that probed it, and
+    /// draws the ssh login command whole; `p` probes it and `d` asks without a volume.
+    #[tokio::test]
+    async fn ssh_probed() {
+        let (store, backend, snapshot) = with_devbox().await;
+        let agent = demo_data().agents[0].clone();
+        probe_devbox(&store, &snapshot, &agent).await;
+        let snapshot = targets(serve(&backend, &StoreRequest::Targets).await);
+        let (bench, mut section) = bench_on(&snapshot, "devbox").await;
+        let frame = frame(&bench, &section);
+        let flat = flat(&frame);
+        let command = "ssh -t -p 2222 -l ci -- dev.example";
+        for line in [
+            "box dev-remote",
+            &format!("probed from {HOST} (this box)"),
+            &format!("agents {} unauthenticated", agent.name),
+            &format!("logins {} run: {command}", agent.name),
+        ] {
+            assert!(flat.contains(line), "{line}: {frame}");
+        }
+        assert_copyable(&frame, command);
+        snap("ssh_probed", &frame);
+
+        bench.key(&mut section, "p");
+        assert!(matches!(
+            requests(&bench)[..],
+            [StoreRequest::ProbeTarget(_)]
+        ));
+        bench.reply(
+            &mut section,
+            &StoreReply::Failed {
+                request: "probe_target",
+                message: "x".to_owned(),
+            },
+        );
+        bench.key(&mut section, "d");
+        let frame = self::frame(&bench, &section);
+        assert!(
+            self::flat(&frame).contains(&self::flat(&retire_remote_question("devbox"))),
+            "{frame}"
+        );
+        assert!(!frame.contains("volume"), "{frame}");
+    }
+
+    /// MOD-131 P12: the add form opens on its name with the kind row above; `Up` reaches the
+    /// kind, `Right` makes it ssh with its own header and fields, and `Enter` sends an
+    /// `AddSshTarget` with a blank user and port left out.
+    #[tokio::test]
+    async fn the_form_adds_an_ssh_target() {
+        let (_, _, snapshot) = with_dev().await;
+        let (bench, mut section) = bench_with(&snapshot).await;
+        bench.key(&mut section, "n");
+        type_text(&bench, &mut section, "devbox");
+        bench.key(&mut section, "up");
+        bench.key(&mut section, "right");
+        let frame = frame(&bench, &section);
+        assert!(frame.contains(SSH_FORM_HEADER), "{frame}");
+        for label in field_labels(TargetKind::Ssh) {
+            assert!(frame.contains(label), "{label}: {frame}");
+        }
+        assert!(!frame.contains("image"), "{frame}");
+        assert!(frame.contains("devbox"), "the name is kept: {frame}");
+        bench.key(&mut section, "down");
+        bench.key(&mut section, "down");
+        type_text(&bench, &mut section, "dev.example");
+        snap("add_form_ssh", &self::frame(&bench, &section));
+        bench.key(&mut section, "enter");
+        match &requests(&bench)[..] {
+            [
+                StoreRequest::AddSshTarget {
+                    name,
+                    host,
+                    user,
+                    port,
+                },
+            ] => {
+                assert_eq!(name, "devbox");
+                assert_eq!(host, "dev.example");
+                assert_eq!(*user, None);
+                assert_eq!(*port, None);
+            }
+            other => panic!("one ssh add: {other:?}"),
+        }
+        assert!(bench.key_hint(&section).contains("saving\u{2026}"));
+
+        // `Left` goes back to docker, its header and fields.
+        let (bench, mut section) = bench_with(&snapshot).await;
+        bench.key(&mut section, "n");
+        bench.key(&mut section, "up");
+        bench.key(&mut section, "right");
+        bench.key(&mut section, "left");
+        let frame = self::frame(&bench, &section);
+        assert!(frame.contains(DOCKER_FORM_HEADER), "{frame}");
+        assert!(frame.contains("image"), "{frame}");
+    }
+
+    /// MOD-131 P12: a port that is not a number from 1 to 65535, or a bad host, is refused in
+    /// the form with the worker's sentence, sends nothing, and focuses the field refused.
+    #[tokio::test]
+    async fn a_refused_ssh_add_names_the_field() {
+        let (_, _, snapshot) = with_dev().await;
+        let (bench, mut section) = bench_with(&snapshot).await;
+        bench.key(&mut section, "n");
+        type_text(&bench, &mut section, "devbox");
+        bench.key(&mut section, "up");
+        bench.key(&mut section, "right");
+        // name, host, user, port.
+        for _ in 0..4 {
+            bench.key(&mut section, "down");
+        }
+        type_text(&bench, &mut section, "x22");
+        bench.key(&mut section, "enter");
+        assert!(requests(&bench).is_empty());
+        assert!(
+            flat(&frame(&bench, &section)).contains(&flat(&ssh_port_refused("x22"))),
+            "{}",
+            frame(&bench, &section)
+        );
+        bench.key(&mut section, "backspace");
+        bench.key(&mut section, "backspace");
+        bench.key(&mut section, "backspace");
+        bench.key(&mut section, "enter");
+        assert!(requests(&bench).is_empty(), "the host is empty");
+        assert!(flat(&frame(&bench, &section)).contains(&flat(&ssh_host_refused(""))));
+        // The focus went to the host: what is typed lands there.
+        type_text(&bench, &mut section, "dev.example");
+        bench.key(&mut section, "enter");
+        match &requests(&bench)[..] {
+            [StoreRequest::AddSshTarget { host, port, .. }] => {
+                assert_eq!(host, "dev.example");
+                assert_eq!(*port, None);
+            }
+            other => panic!("one ssh add: {other:?}"),
+        }
+        bench.reply(
+            &mut section,
+            &StoreReply::Failed {
+                request: "add_ssh_target",
+                message: target_name_taken("devbox"),
+            },
+        );
+        assert!(section.captures_input(), "the form stays open");
+        assert!(!bench.key_hint(&section).contains("saving"));
+    }
+
+    /// The form's `F1` box lists the kind row's choice keys (`PICK` on `TARGETS_FORM`).
+    #[tokio::test]
+    async fn the_form_help_lists_the_choice() {
+        let mut harness = Harness::over(docker_box())
+            .with_tab(Box::new(SettingsTab::with_sections(vec![Box::new(
+                TargetsSection::new(),
+            )])))
+            .size(WIDTH, 30);
+        harness.settle().await;
+        harness.key("n");
+        harness.key("f1");
+        let frame = harness.render();
+        assert!(frame.contains("Choice:"), "{frame}");
+        assert!(frame.contains("\u{2190}/\u{2192} choose"), "{frame}");
+        insta::assert_snapshot!("add_form_help", frame);
     }
 
     /// MOD-44 R1 S-M1: `command` is drawn on lines of its own, below its `run:` label, broken

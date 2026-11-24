@@ -1,9 +1,10 @@
 ---
 source: crates/htui/tests/it/target_settings.rs
-assertion_line: 1260
+assertion_line: 1431
 expression: frame
 ---
 new docker target, bound to a container of this box
 
+ kind    ‹ docker ›
 ▌name    abc
  image   img:2x

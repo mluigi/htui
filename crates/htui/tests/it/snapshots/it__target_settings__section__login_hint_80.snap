@@ -1,6 +1,6 @@
 ---
 source: crates/htui/tests/it/target_settings.rs
-assertion_line: 1269
+assertion_line: 1431
 expression: frame
 ---
 ▌dev  docker  ready           kind            docker
@@ -11,6 +11,7 @@ expression: frame
                               container       dev
                               parent          DESKTOP-HTUI (this box)
                               last probe      <time>
+                              probed from     DESKTOP-HTUI (this box)
                               agents          claude unauthenticated
                               logins          claude run:
                               docker run --rm -it --user 1000:1000 -e

@@ -2016,8 +2016,9 @@ impl BoxesSection {
             ),
             read("probed tags", tag_list(&row.probed_tags)),
         ];
-        // MOD-130 M4 P4: `kind` follows `host`, and a container names the machine it runs on.
-        let mut placement = vec![read("kind", row.kind.as_str().to_owned())];
+        // MOD-130 M4 P4: `kind` follows `host`, and a container names the machine it runs on;
+        // MOD-131 P12: a remote box names its ssh target.
+        let mut placement = vec![read("kind", kind_value(row, snapshot))];
         if let Some(parent) = row.parent_box_id {
             placement.push(read(
                 "parent",
@@ -2268,6 +2269,18 @@ fn list_label(record: &BoxRecord, snapshot: &BoxesSnapshot, room: usize) -> Stri
     cells::clip(&label, room)
 }
 
+/// The detail's `kind` (MOD-131 P12): the box's kind, and for a remote box (one an ssh target is
+/// bound to) `remote · ssh target <name>` after it.
+fn kind_value(row: &htui_core::model::BoxRow, snapshot: &BoxesSnapshot) -> String {
+    match snapshot.remote.iter().find(|(id, _)| *id == row.id) {
+        Some((_, name)) => format!(
+            "{} \u{b7} remote \u{b7} ssh target {name}",
+            row.kind.as_str()
+        ),
+        None => row.kind.as_str().to_owned(),
+    }
+}
+
 /// The `gpu` row: the vendor when there is one, `present` without, `none` without a GPU.
 fn gpu(present: bool, vendor: Option<&str>) -> String {
     match (present, vendor) {
@@ -2464,6 +2477,7 @@ mod tests {
                 error: None,
                 stored: None,
             },
+            remote: Vec::new(),
         };
 
         let out = list_label(&record, &snapshot, room);
@@ -2471,6 +2485,29 @@ mod tests {
         assert!(cell_width(&out) <= room, "{out:?} against {room}");
         // ` (this box)` takes 11 cells and leaves the hostname 13: six two-cell clusters and `…`.
         assert_eq!(out, format!("{}\u{2026} (this box)", "\u{6f22}".repeat(6)));
+    }
+
+    /// MOD-131 P12: a remote box's kind names its ssh target; any other box's is its kind.
+    #[test]
+    fn a_remote_box_names_its_ssh_target() {
+        let remote = record("dev-remote");
+        let other = record("host");
+        let snapshot = BoxesSnapshot {
+            this_box: None,
+            boxes: vec![remote.clone(), other.clone()],
+            spec: SpecView {
+                digest: String::new(),
+                overlay: false,
+                error: None,
+                stored: None,
+            },
+            remote: vec![(remote.row.id, "devbox".to_owned())],
+        };
+        assert_eq!(
+            kind_value(&remote.row, &snapshot),
+            "machine \u{b7} remote \u{b7} ssh target devbox"
+        );
+        assert_eq!(kind_value(&other.row, &snapshot), "machine");
     }
 
     /// MOD-130 M4 P4: a container's row is prefixed `\u{2514} `, and the prefix, like the
@@ -2489,6 +2526,7 @@ mod tests {
                 error: None,
                 stored: None,
             },
+            remote: Vec::new(),
         };
 
         assert_eq!(list_label(&parent, &snapshot, 30), "host");
@@ -2514,6 +2552,7 @@ mod tests {
                 error: None,
                 stored: None,
             },
+            remote: Vec::new(),
         };
 
         let out = list_label(&child, &snapshot, room);

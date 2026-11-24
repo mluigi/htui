@@ -1,6 +1,6 @@
 //! The targets section of the Settings tab (MOD-44 M3, P37, P41, P43): every non-retired target
-//! on the left, the selected one's detail on the right, and the keys that add a docker target,
-//! probe one from this box and retire one.
+//! on the left, the selected one's detail on the right, and the keys that add a docker or an ssh
+//! target, probe one from this box and retire one.
 //!
 //! A section like `Boxes`: the read is unscoped, every reply replaces the list whole and the
 //! selection is kept by id. It holds no store handle (`R-NF-3`): the read, the add and the retire
@@ -10,6 +10,8 @@
 //!
 //! A `local` target and a docker target another machine runs are read only (P37): `p` and `d`
 //! refuse on them with the worker's own sentences, so the refusal reads the same from either side.
+//! An ssh target is any box's to probe and retire (MOD-131 D1). The add form opens on its name,
+//! below a `kind` choice row (`docker`, `ssh`) whose kind picks the fields (MOD-131 P12).
 //! Offline (no writer) the list is the mirror's and `n`, `p` and `d` refuse with the house
 //! offline sentence. The login commands are derived on every read (P40) and drawn on lines of
 //! their own below their `run:` label, across the whole detail pane and broken only at spaces,
@@ -21,6 +23,9 @@ use chrono::{DateTime, Utc};
 use crossterm::event::KeyEvent;
 use htui_agent::docker::container::DockerLocator;
 use htui_agent::docker::{home_volume, not_linux};
+use htui_agent::ssh::{
+    SshLocator, ssh_host_refused, ssh_not_linux, ssh_port_refused, ssh_user_refused,
+};
 use htui_core::model::{Scope, TargetId, TargetKind};
 use htui_core::store::StoreError;
 use htui_store::DATABASE_UNREACHABLE;
@@ -34,7 +39,8 @@ use crate::app::{Ctx, Handled};
 use crate::keys::{Act, Hint, HintSpec, Keys, Stack, views};
 use crate::store_worker::{StoreReply, StoreRequest};
 use crate::target_settings::{
-    READ_NAME, REQUEST_NAMES, TargetRow, TargetsSnapshot, check_add, target_elsewhere, why,
+    READ_NAME, REQUEST_NAMES, TargetRow, TargetsSnapshot, check_add, check_add_ssh,
+    target_elsewhere, why,
 };
 use crate::ui::cells;
 use crate::ui::kit::empty::{self, NextStep};
@@ -65,9 +71,11 @@ pub const HINT_OFFLINE: HintSpec = &[
 /// The Browse keys before the first read and over a refused one.
 pub const HINT_RELOAD: HintSpec = &[Hint::One(Act::Reload, "reload")];
 
-/// The add form's keys: `Tab/Shift+Tab field · Enter add · Esc cancel` with the compiled keys.
+/// The add form's keys: `Tab/Shift+Tab field · ←/→ choose · Enter add · Esc cancel` with the
+/// compiled keys; `choose` cycles the kind row (MOD-131 P12).
 pub const HINT_FORM: HintSpec = &[
     Hint::Pair(Act::FormNextField, Act::FormPrevField, "field"),
+    Hint::Glyphs(Act::ChoicePrev, Act::ChoiceNext, "choose"),
     Hint::One(Act::FieldSubmit, "add"),
     Hint::One(Act::FieldCancel, "cancel"),
 ];
@@ -111,8 +119,23 @@ pub const NO_CONTAINER: &str = "none yet";
 /// A digest never recorded.
 pub const NOT_PROBED: &str = "not probed";
 
-/// The add form's header.
-pub const FORM_HEADER: &str = "new docker target, bound to a container of this box";
+/// The add form's header for a docker target.
+pub const DOCKER_FORM_HEADER: &str = "new docker target, bound to a container of this box";
+
+/// The add form's header for an ssh target (MOD-131 P12).
+pub const SSH_FORM_HEADER: &str = "new ssh target, a machine this box reaches by ssh";
+
+/// The add form's header for `kind`.
+#[must_use]
+pub fn form_header(kind: TargetKind) -> &'static str {
+    match kind {
+        TargetKind::Ssh => SSH_FORM_HEADER,
+        _ => DOCKER_FORM_HEADER,
+    }
+}
+
+/// A probed target whose prober is not listed, or predates `probed_by` (MOD-131 P12).
+pub const UNKNOWN_PROBER: &str = "an unknown box";
 
 /// The status cell of a row whose probe runs.
 pub const PROBING: &str = "probing\u{2026}";
@@ -120,8 +143,28 @@ pub const PROBING: &str = "probing\u{2026}";
 /// The status cell of a docker row read offline: its status needs the server.
 pub const OFFLINE_STATUS: &str = "offline";
 
-/// The add form's labels, in focus order.
-pub const FIELD_LABELS: [&str; 2] = ["name", "image"];
+/// The add form's text fields for `kind`, in focus order below the `kind` row (MOD-131 P12): a
+/// docker target's name and image; an ssh target's name, host, user and port (the last two
+/// optional).
+#[must_use]
+pub fn field_labels(kind: TargetKind) -> &'static [&'static str] {
+    match kind {
+        TargetKind::Ssh => &["name", "host", "user", "port"],
+        _ => &["name", "image"],
+    }
+}
+
+/// The kinds the add form offers on this build: only what runs here, so none off Linux.
+fn add_kinds() -> Vec<TargetKind> {
+    let mut kinds = Vec::new();
+    if TargetKind::Docker.runnable() {
+        kinds.push(TargetKind::Docker);
+    }
+    if cfg!(target_os = "linux") {
+        kinds.push(TargetKind::Ssh);
+    }
+    kinds
+}
 
 /// The list pane's width: the kit's one-cell gutter, 27 cells of label and the one-column gap to
 /// the detail pane (Boxes' width).
@@ -143,6 +186,12 @@ pub fn local_not_retired(name: &str) -> String {
 #[must_use]
 pub fn local_elsewhere_not_retired(name: &str, host: &str) -> String {
     format!("target {name} is {host}'s own target; it is not retired")
+}
+
+/// The retire question of a target with no volume (MOD-131 P12), before its answers.
+#[must_use]
+pub fn retire_remote_question(name: &str) -> String {
+    format!("retire target {name}? Its remote box stays listed in Settings \u{203a} Boxes.")
 }
 
 /// The retire question (P41), before its answers.
@@ -190,7 +239,7 @@ pub fn added(name: &str, probe: Option<&str>) -> String {
 /// What a second write is told while the first is still out, in words.
 fn in_flight(busy: &str) -> String {
     let doing = match busy {
-        "add_docker_target" => "adding the target",
+        "add_docker_target" | "add_ssh_target" => "adding the target",
         "retire_target" => "retiring the target",
         _ => "writing",
     };
@@ -202,6 +251,14 @@ const ADD_NAME: &str = REQUEST_NAMES[1];
 
 /// The retire request's name, `busy` while it is out.
 const RETIRE_NAME: &str = REQUEST_NAMES[2];
+
+/// The ssh add request's name, `busy` while it is out (MOD-131 P12).
+const ADD_SSH_NAME: &str = REQUEST_NAMES[3];
+
+/// Whether `busy` is one of the adds.
+fn is_add(busy: Option<&str>) -> bool {
+    matches!(busy, Some(ADD_NAME | ADD_SSH_NAME))
+}
 
 /// `Settings › Targets` (MOD-44 M3, P37).
 #[derive(Debug, Default)]
@@ -255,32 +312,101 @@ impl Notice {
     }
 }
 
-/// The add form (P38). `Debug` hand-written: the focus only, never typed text.
+/// The form's `kind` row (MOD-131 P12).
+const KIND_ROW: usize = 0;
+
+/// The text fields every kind's form draws from, by what they hold; [`Form::slots`] picks a
+/// kind's.
+const NAME: usize = 0;
+const IMAGE: usize = 1;
+const HOST: usize = 2;
+const USER: usize = 3;
+const PORT: usize = 4;
+
+/// The add form (P38, MOD-131 P12): the `kind` row, then the kind's text fields
+/// ([`field_labels`]). Text typed in a field is kept when the kind changes. `Debug`
+/// hand-written: the kind and the focus only, never typed text.
 struct Form {
-    /// `name`, then `image` ([`FIELD_LABELS`]).
-    fields: [TextField; 2],
-    /// Index into `fields`.
+    /// The kinds offered ([`add_kinds`]), never empty.
+    kinds: Vec<TargetKind>,
+    /// The chosen kind, one of `kinds`.
+    kind: TargetKind,
+    /// Name, image, host, user and port, whatever the kind.
+    fields: [TextField; 5],
+    /// The focused row: [`KIND_ROW`], or a kind's text field one below its slot.
     focus: usize,
 }
 
 impl core::fmt::Debug for Form {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("Form").field("focus", &self.focus).finish()
+        f.debug_struct("Form")
+            .field("kind", &self.kind)
+            .field("focus", &self.focus)
+            .finish_non_exhaustive()
     }
 }
 
 impl Form {
-    /// Both fields empty, the name focused.
-    fn new() -> Self {
+    /// Every field empty, the first of `kinds` chosen, the name focused.
+    fn new(kinds: Vec<TargetKind>) -> Self {
         Self {
-            fields: [TextField::with_text(""), TextField::with_text("")],
-            focus: 0,
+            kind: kinds.first().copied().unwrap_or(TargetKind::Docker),
+            kinds,
+            fields: core::array::from_fn(|_| TextField::with_text("")),
+            focus: Self::row_of(NAME),
         }
     }
 
-    /// What was typed in field `at`.
-    fn text(&self, at: usize) -> &str {
-        self.fields[at].text().unwrap_or_default()
+    /// The `fields` the chosen kind shows, in [`field_labels`] order.
+    fn slots(&self) -> &'static [usize] {
+        match self.kind {
+            TargetKind::Ssh => &[NAME, HOST, USER, PORT],
+            _ => &[NAME, IMAGE],
+        }
+    }
+
+    /// The row of the field `slot` holds: one below the kind row.
+    const fn row_of(slot: usize) -> usize {
+        match slot {
+            NAME => 1,
+            IMAGE | HOST => 2,
+            USER => 3,
+            _ => 4,
+        }
+    }
+
+    /// How many rows the form has: the kind row and the kind's fields.
+    fn rows(&self) -> usize {
+        1 + self.slots().len()
+    }
+
+    /// The focused text field, `None` on the kind row.
+    fn focused(&mut self) -> Option<&mut TextField> {
+        let slot = *self.slots().get(self.focus.checked_sub(1)?)?;
+        Some(&mut self.fields[slot])
+    }
+
+    /// What was typed in the field `slot` holds.
+    fn text(&self, slot: usize) -> &str {
+        self.fields[slot].text().unwrap_or_default()
+    }
+
+    /// The next (`forward`) or previous offered kind, wrapping.
+    fn cycle(&mut self, forward: bool) {
+        let len = self.kinds.len().max(1);
+        let at = self
+            .kinds
+            .iter()
+            .position(|kind| *kind == self.kind)
+            .unwrap_or(0);
+        let next = if forward {
+            (at + 1) % len
+        } else {
+            (at + len - 1) % len
+        };
+        if let Some(kind) = self.kinds.get(next) {
+            self.kind = *kind;
+        }
     }
 }
 
@@ -293,6 +419,8 @@ struct Question {
     name: String,
     /// The token the question was asked on.
     expected: DateTime<Utc>,
+    /// Whether the target keeps a logins volume (a docker one), which the notice names.
+    volume: bool,
     /// Whether `y` was pressed.
     sent: bool,
 }
@@ -397,13 +525,15 @@ impl TargetsSection {
         None
     }
 
-    /// `n`: the add form; refused offline, off Linux, and while a write is out.
+    /// `n`: the add form; refused offline, when this build offers no kind (off Linux), and while
+    /// a write is out.
     fn open_add(&mut self) {
         if let Some(refusal) = self.write_refusal() {
             self.notice = refusal.map(Notice::Error);
             return;
         }
-        if !TargetKind::Docker.runnable() {
+        let kinds = add_kinds();
+        if kinds.is_empty() {
             self.notice = Some(Notice::Error(not_linux()));
             return;
         }
@@ -411,11 +541,12 @@ impl TargetsSection {
             self.notice = Some(Notice::Error(in_flight(busy)));
             return;
         }
-        self.mode = Mode::Add(Form::new());
+        self.mode = Mode::Add(Form::new(kinds));
         self.notice = None;
     }
 
-    /// `p`: probe the selected docker target of this box (P39).
+    /// `p`: probe the selected docker target of this box, or the selected ssh target (P39,
+    /// MOD-131 D1).
     fn probe(&mut self, ctx: &Ctx<'_>) {
         if let Some(refusal) = self.write_refusal() {
             self.notice = refusal.map(Notice::Error);
@@ -425,12 +556,14 @@ impl TargetsSection {
         let Some(row) = self.selected_row() else {
             return;
         };
-        let refusal = if row.target.kind == TargetKind::Local {
+        let refusal = if !matches!(row.target.kind, TargetKind::Docker | TargetKind::Ssh) {
             Some(probe_kind_refused(&row.target.name))
         } else if let Some(host) = row.elsewhere(here) {
             Some(target_elsewhere(&row.target.name, host))
-        } else if !TargetKind::Docker.runnable() {
+        } else if row.target.kind == TargetKind::Docker && !TargetKind::Docker.runnable() {
             Some(not_linux())
+        } else if row.target.kind == TargetKind::Ssh && !cfg!(target_os = "linux") {
+            Some(ssh_not_linux())
         } else if self.probing.is_some() {
             Some(TARGET_PROBE_RUNNING.to_owned())
         } else {
@@ -470,14 +603,18 @@ impl TargetsSection {
             self.notice = Some(Notice::Error(refusal));
             return;
         }
-        let question = asked(
-            &retire_question(&row.target.name, row.target.id),
-            &answers(keys, views::TARGETS_CONFIRM),
-        );
+        let volume = row.target.kind == TargetKind::Docker;
+        let words = if volume {
+            retire_question(&row.target.name, row.target.id)
+        } else {
+            retire_remote_question(&row.target.name)
+        };
+        let question = asked(&words, &answers(keys, views::TARGETS_CONFIRM));
         self.mode = Mode::Retire(Question {
             id: row.target.id,
             name: row.target.name.clone(),
             expected: row.target.updated_at,
+            volume,
             sent: false,
         });
         self.notice = Some(Notice::Info(question));
@@ -505,13 +642,50 @@ impl TargetsSection {
     }
 
     /// One key while the add form is open: the focused field first, then the form's navigation
-    /// through `TARGETS_FORM`.
+    /// through `TARGETS_FORM`; on the kind row (MOD-131 P12) the choice keys cycle the kind, and
+    /// the field's submit and cancel keys act as they do on a field (`MEMORY_EDIT`'s rule).
     fn on_form_key(&mut self, key: KeyEvent, ctx: &Ctx<'_>) -> Handled {
         let Mode::Add(form) = &mut self.mode else {
             return Handled::Pass;
         };
-        match form.fields[form.focus].on_key(key) {
-            FieldOutcome::Consumed => Handled::Consumed,
+        let outcome = form
+            .focused()
+            .map_or(FieldOutcome::Pass, |field| field.on_key(key));
+        let outcome = match outcome {
+            FieldOutcome::Pass => {
+                let stack = views::TARGETS_FORM;
+                let chord = ctx.pressed(&key);
+                let len = form.rows();
+                let on_kind = form.focus == KIND_ROW;
+                let mut step = None;
+                for act in ctx.keys().actions(stack, chord) {
+                    match act {
+                        Act::FormNextField => form.focus = (form.focus + 1) % len,
+                        Act::FormPrevField => form.focus = (form.focus + len - 1) % len,
+                        Act::ChoicePrev if on_kind => form.cycle(false),
+                        Act::ChoiceNext if on_kind => form.cycle(true),
+                        Act::FieldSubmit if on_kind => {
+                            step = Some(FieldOutcome::Submit);
+                            break;
+                        }
+                        Act::FieldCancel if on_kind => {
+                            step = Some(FieldOutcome::Cancel);
+                            break;
+                        }
+                        _ => continue,
+                    }
+                    step = Some(FieldOutcome::Consumed);
+                    break;
+                }
+                match step {
+                    Some(step) => step,
+                    None => return modal_rest(stack, chord),
+                }
+            }
+            other => other,
+        };
+        match outcome {
+            FieldOutcome::Consumed | FieldOutcome::Pass => Handled::Consumed,
             FieldOutcome::Submit => {
                 self.submit(ctx);
                 Handled::Consumed
@@ -521,22 +695,12 @@ impl TargetsSection {
                 self.notice = None;
                 Handled::Consumed
             }
-            FieldOutcome::Pass => {
-                let stack = views::TARGETS_FORM;
-                let chord = ctx.pressed(&key);
-                let len = form.fields.len();
-                match ctx.keys().actions(stack, chord).first() {
-                    Some(Act::FormNextField) => form.focus = (form.focus + 1) % len,
-                    Some(Act::FormPrevField) => form.focus = (form.focus + len - 1) % len,
-                    _ => return modal_rest(stack, chord),
-                }
-                Handled::Consumed
-            }
         }
     }
 
-    /// `Enter` in the form: the worker's own check first ([`check_add`]), so a refused add is
-    /// never sent and reads as the worker would say it; then the add.
+    /// `Enter` in the form: the worker's own check first ([`check_add`], [`check_add_ssh`]), so
+    /// a refused add is never sent and reads as the worker would say it; then the add. The focus
+    /// goes to the field refused.
     fn submit(&mut self, ctx: &Ctx<'_>) {
         if let Some(busy) = self.busy {
             self.notice = Some(Notice::Error(in_flight(busy)));
@@ -545,26 +709,23 @@ impl TargetsSection {
         let Mode::Add(form) = &mut self.mode else {
             return;
         };
-        let name = form.text(0).to_owned();
-        let image = form.text(1).to_owned();
-        if let Err(err) = check_add(&name, &image) {
-            let message = match err {
-                StoreError::Constraint(message) => message,
-                other => other.to_string(),
-            };
-            // The image is checked before the name; the focus goes to the field refused.
-            if message == crate::target_settings::image_refused(&name) {
-                form.focus = 1;
-            } else if htui_core::model::target_name_refusal(&name).as_ref() == Some(&message) {
-                form.focus = 0;
+        let request = match form.kind {
+            TargetKind::Ssh => ssh_request(form),
+            _ => docker_request(form),
+        };
+        match request {
+            Ok(request) => {
+                self.busy = Some(request.name());
+                self.notice = None;
+                ctx.request(request);
             }
-            self.notice = Some(Notice::Error(message));
-            return;
+            Err((slot, message)) => {
+                if let Some(slot) = slot {
+                    form.focus = Form::row_of(slot);
+                }
+                self.notice = Some(Notice::Error(message));
+            }
         }
-        let request = StoreRequest::AddDockerTarget { name, image };
-        self.busy = Some(request.name());
-        self.notice = None;
-        ctx.request(request);
     }
 
     /// One key in the retire question, through `TARGETS_CONFIRM`.
@@ -604,20 +765,24 @@ impl TargetsSection {
         let keys = ctx.keys();
         self.take(snapshot, ctx);
         match (self.busy, &self.mode) {
-            (Some(ADD_NAME), Mode::Add(form)) if snapshot.added.is_some() => {
-                let name = form.text(0).to_owned();
+            (busy, Mode::Add(form)) if is_add(busy) && snapshot.added.is_some() => {
+                let name = form.text(NAME).to_owned();
                 self.busy = None;
                 self.mode = Mode::Browse;
                 let probe = keys.label(views::TARGETS_BROWSE, Act::TargetsProbe);
                 self.notice = Some(Notice::Info(added(&name, probe.as_deref())));
             }
-            (Some(ADD_NAME), Mode::Browse | Mode::Retire(_)) if snapshot.added.is_some() => {
+            (busy, Mode::Browse | Mode::Retire(_)) if is_add(busy) && snapshot.added.is_some() => {
                 self.busy = None;
             }
             (Some(RETIRE_NAME), Mode::Retire(question))
                 if !snapshot.rows.iter().any(|row| row.target.id == question.id) =>
             {
-                let notice = retired(&question.name, question.id);
+                let notice = if question.volume {
+                    retired(&question.name, question.id)
+                } else {
+                    format!("retired target {}", question.name)
+                };
                 self.busy = None;
                 self.mode = Mode::Browse;
                 self.notice = Some(Notice::Info(notice));
@@ -774,18 +939,100 @@ impl TargetsSection {
             return Vec::new();
         };
         let theme = ctx.theme;
-        let form = FIELD_LABELS
+        let kind = add.kind.to_string();
+        let form = field_labels(add.kind)
             .iter()
-            .zip(&add.fields)
-            .fold(form::Form::new(), |form, (label, field)| {
-                form.field(form::Field::new(label, form::Value::Text(field)))
-            })
+            .zip(add.slots())
+            .fold(
+                form::Form::new().field(form::Field::new("kind", form::Value::Choice(&kind))),
+                |form, (label, slot)| {
+                    form.field(form::Field::new(
+                        label,
+                        form::Value::Text(&add.fields[*slot]),
+                    ))
+                },
+            )
             .focus(add.focus)
-            .editing(true);
-        let mut lines = vec![Line::styled(FORM_HEADER, theme.base), Line::default()];
+            .editing(add.focus != KIND_ROW);
+        let mut lines = vec![
+            Line::styled(form_header(add.kind), theme.base),
+            Line::default(),
+        ];
         lines.extend(form.lines(width, ctx.accent(), theme));
         lines
     }
+}
+
+/// What a refused add says, and the field it refused (`None` when it is no field's).
+type Refused = (Option<usize>, String);
+
+/// The store's refusal as its sentence.
+fn sentence(err: StoreError) -> String {
+    match err {
+        StoreError::Constraint(message) => message,
+        other => other.to_string(),
+    }
+}
+
+/// The docker add `form` asks for, or why [`check_add`] refuses it: the image is checked before
+/// the name.
+fn docker_request(form: &Form) -> Result<StoreRequest, Refused> {
+    let name = form.text(NAME).to_owned();
+    let image = form.text(IMAGE).to_owned();
+    if let Err(err) = check_add(&name, &image) {
+        let message = sentence(err);
+        let slot = if message == crate::target_settings::image_refused(&name) {
+            Some(IMAGE)
+        } else if htui_core::model::target_name_refusal(&name).as_ref() == Some(&message) {
+            Some(NAME)
+        } else {
+            None
+        };
+        return Err((slot, message));
+    }
+    Ok(StoreRequest::AddDockerTarget { name, image })
+}
+
+/// The ssh add `form` asks for (MOD-131 P12), or why it is refused: a port that is not a number
+/// from 1 to 65535 here ([`ssh_port_refused`]), then [`check_add_ssh`]: the host, the user, the
+/// port and the name in that order. A blank user or port is left to ssh's configuration.
+fn ssh_request(form: &Form) -> Result<StoreRequest, Refused> {
+    let name = form.text(NAME).to_owned();
+    let host = form.text(HOST).to_owned();
+    let user = Some(form.text(USER).trim())
+        .filter(|user| !user.is_empty())
+        .map(str::to_owned);
+    let port_text = form.text(PORT).trim();
+    let port = if port_text.is_empty() {
+        None
+    } else {
+        Some(
+            port_text
+                .parse::<u16>()
+                .map_err(|_| (Some(PORT), ssh_port_refused(port_text)))?,
+        )
+    };
+    if let Err(err) = check_add_ssh(&name, &host, user.as_deref(), port) {
+        let message = sentence(err);
+        let slot = if message == ssh_host_refused(host.trim()) {
+            Some(HOST)
+        } else if user.as_deref().map(ssh_user_refused).as_ref() == Some(&message) {
+            Some(USER)
+        } else if message == ssh_port_refused("0") {
+            Some(PORT)
+        } else if htui_core::model::target_name_refusal(&name).as_ref() == Some(&message) {
+            Some(NAME)
+        } else {
+            None
+        };
+        return Err((slot, message));
+    }
+    Ok(StoreRequest::AddSshTarget {
+        name,
+        host,
+        user,
+        port,
+    })
 }
 
 /// A list row in `room` cells: the name, the kind and the status, or [`PROBING`] while that
@@ -906,31 +1153,36 @@ fn detail_rows(
         rows.push(("", note));
         return rows.into_iter().map(Detail::field).collect();
     }
-    rows.push((
-        "image",
-        DockerLocator::of(target).map_or_else(|_| "\u{2014}".to_owned(), |locator| locator.image),
-    ));
-    rows.push((
-        "digest",
-        target
-            .image_digest
-            .as_deref()
-            .map_or_else(|| NOT_PROBED.to_owned(), short_digest),
-    ));
-    rows.push(("status", status));
-    rows.push(("why", why));
-    rows.push((
-        "container",
-        row.bound
-            .as_ref()
-            .map_or_else(|| NO_CONTAINER.to_owned(), |bound| bound.hostname.clone()),
-    ));
-    rows.push((
-        "parent",
-        row.host
-            .as_ref()
-            .map_or_else(|| "\u{2014}".to_owned(), parent),
-    ));
+    if target.kind == TargetKind::Ssh {
+        rows.extend(ssh_rows(row, status, why));
+    } else {
+        rows.push((
+            "image",
+            DockerLocator::of(target)
+                .map_or_else(|_| "\u{2014}".to_owned(), |locator| locator.image),
+        ));
+        rows.push((
+            "digest",
+            target
+                .image_digest
+                .as_deref()
+                .map_or_else(|| NOT_PROBED.to_owned(), short_digest),
+        ));
+        rows.push(("status", status));
+        rows.push(("why", why));
+        rows.push((
+            "container",
+            row.bound
+                .as_ref()
+                .map_or_else(|| NO_CONTAINER.to_owned(), |bound| bound.hostname.clone()),
+        ));
+        rows.push((
+            "parent",
+            row.host
+                .as_ref()
+                .map_or_else(|| "\u{2014}".to_owned(), parent),
+        ));
+    }
     if let Some(host) = row.elsewhere(here) {
         rows.push(("", target_elsewhere(&target.name, host)));
     }
@@ -941,6 +1193,17 @@ fn detail_rows(
             |at| at.format("%Y-%m-%d %H:%M UTC").to_string(),
         ),
     ));
+    // MOD-131 P12: every probed target names the box that probed it.
+    if target.probed_at.is_some() {
+        let prober = match &row.probed_from {
+            Some(hostname) if here.is_some() && target.probed_by == here => {
+                format!("{hostname} (this box)")
+            }
+            Some(hostname) => hostname.clone(),
+            None => UNKNOWN_PROBER.to_owned(),
+        };
+        rows.push(("probed from", prober));
+    }
     if row.agents.is_empty() {
         rows.push(("agents", "\u{2014}".to_owned()));
     } else {
@@ -973,6 +1236,44 @@ fn detail_rows(
     }
     items.push(Detail::Field("collect asks", COLLECT_POINTER.to_owned()));
     items
+}
+
+/// An ssh target's own detail rows (MOD-131 P12): where it reaches (`host`, `user`, `port`, a
+/// dash for what is left to ssh's configuration), its status and why, the remote box it is bound
+/// to, and the last probe's error, which `why` does not show while the kind reads `planned`.
+fn ssh_rows(row: &TargetRow, status: String, why: String) -> Vec<(&'static str, String)> {
+    let dash = || "\u{2014}".to_owned();
+    let locator = SshLocator::of(&row.target);
+    let mut rows = match &locator {
+        Ok(locator) => vec![
+            ("host", locator.host.clone()),
+            ("user", locator.user.clone().unwrap_or_else(dash)),
+            (
+                "port",
+                locator.port.map_or_else(dash, |port| port.to_string()),
+            ),
+        ],
+        Err(why) => vec![("host", why.clone())],
+    };
+    rows.push(("status", status));
+    rows.push(("why", why));
+    rows.push((
+        "box",
+        row.bound
+            .as_ref()
+            .map_or_else(|| NO_CONTAINER.to_owned(), |bound| bound.hostname.clone()),
+    ));
+    if let Some(error) = &row.target.probe_error
+        && row.status == htui_core::model::TargetStatus::Planned
+    {
+        let line = error
+            .lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty())
+            .unwrap_or_default();
+        rows.push(("probe error", line.to_owned()));
+    }
+    rows
 }
 
 /// `sha256:` and the first [`DIGEST_SHOWN`] hex digits of `digest`.
@@ -1013,7 +1314,9 @@ impl SettingsSection for TargetsSection {
     fn on_paste(&mut self, text: &str, _ctx: &mut Ctx<'_>) -> Handled {
         match &mut self.mode {
             Mode::Add(form) => {
-                form.fields[form.focus].on_paste(text);
+                if let Some(field) = form.focused() {
+                    field.on_paste(text);
+                }
                 Handled::Consumed
             }
             Mode::Browse | Mode::Retire(_) => Handled::Pass,
@@ -1049,7 +1352,7 @@ impl SettingsSection for TargetsSection {
             }
             // A refused add keeps the form and its text, with the store's sentence.
             StoreReply::Failed { request, message }
-                if *request == ADD_NAME && self.busy == Some(ADD_NAME) =>
+                if is_add(Some(request)) && self.busy == Some(*request) =>
             {
                 self.busy = None;
                 self.notice = Some(Notice::Error(message.clone()));

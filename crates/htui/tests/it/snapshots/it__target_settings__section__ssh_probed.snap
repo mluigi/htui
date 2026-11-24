@@ -1,0 +1,20 @@
+---
+source: crates/htui/tests/it/target_settings.rs
+assertion_line: 1431
+expression: frame
+---
+▌devbox  ssh  planned         kind            ssh
+ this box  local  ready       host            dev.example
+                              user            ci
+                              port            2222
+                              status          planned
+                              why             planned · runs once MOD-131 lands
+                              box             dev-remote
+                              last probe      <time>
+                              probed from     DESKTOP-HTUI (this box)
+                              agents          claude unauthenticated
+                              logins          claude run:
+                              ssh -t -p 2222 -l ci -- dev.example
+                                              then log in to claude there as its vendor documents
+                              collect asks    per project: collect_confirm_paths in Settings ›
+                                              Prompt
