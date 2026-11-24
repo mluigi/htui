@@ -347,7 +347,7 @@ tolerance (T3) must land before demo seeding (T5), since the main Mem `CASES` fa
 - **Mem**:
   - `State` gains `bundle_entries: BTreeMap<String, u32>`, `bundle_parts: BTreeMap<(String, String), McpServerId>`
     and `bundle_switches: BTreeMap<(ProjectId, String, Option<String>), bool>`, in every `State { .. }` literal
-    (`from_demo` at `mem.rs:745`, and any other the compiler names).
+    (`from_demo` at `mem.rs:651-754`, and any other the compiler names).
   - `mem/bundle.rs` implements the trait, executing `seed_plan` in one `write`.
   - `State::{update_mcp_server, delete_mcp_server}` (`mem.rs:5459`, `:5499`) and `State::set_skill_binding`
     (`:6116`, for `BindingRef::McpServer`) refuse owned rows (D7) before any other change. A user row behaves as
