@@ -381,11 +381,14 @@ impl TargetKind {
     }
 
     /// The handoff item that makes the kind runnable (MOD-130 M1, D1); `None` for `local`.
+    ///
+    /// `docker` runs on Linux (MOD-44), so its owner is read only where it does not: MOD-184, the
+    /// Windows follow-up (MOD-44 M3 P45). macOS shares it until an item of its own is filed.
     #[must_use]
     pub const fn owner(self) -> Option<&'static str> {
         match self {
             Self::Local => None,
-            Self::Docker => Some("MOD-44"),
+            Self::Docker => Some("MOD-184"),
             Self::Ssh | Self::SshDocker => Some("MOD-131"),
             Self::Enrolled => Some("MOD-47"),
         }
@@ -783,7 +786,8 @@ mod tests {
             assert_eq!(kind.runnable(), runs, "{kind}");
         }
         assert_eq!(TargetKind::Local.owner(), None);
-        assert_eq!(TargetKind::Docker.owner(), Some("MOD-44"));
+        // MOD-44 M3 P45: read only where `docker` is not runnable, so the Windows follow-up.
+        assert_eq!(TargetKind::Docker.owner(), Some("MOD-184"));
         assert_eq!(TargetKind::Ssh.owner(), Some("MOD-131"));
         assert_eq!(TargetKind::SshDocker.owner(), Some("MOD-131"));
         assert_eq!(TargetKind::Enrolled.owner(), Some("MOD-47"));
@@ -1129,7 +1133,7 @@ mod tests {
             ]
         } else {
             &[
-                (TargetKind::Docker, "MOD-44"),
+                (TargetKind::Docker, "MOD-184"),
                 (TargetKind::Ssh, "MOD-131"),
                 (TargetKind::SshDocker, "MOD-131"),
                 (TargetKind::Enrolled, "MOD-47"),
