@@ -1732,7 +1732,7 @@ impl SettingsSection for SecretsSection {
 
     /// MOD-117 M3 D7: a refused sync (no component host: `--demo`, a harness without a
     /// runtime) has nothing to add to the binding it followed, which stands; C-L3: any other
-    /// refusal of it is said by [`Self::on_failed`].
+    /// refusal of it is said on the status line by the section's own refusal handling.
     fn absorbs_failure(&self, request: &str) -> bool {
         request == SYNC_COMPONENT_SECRETS
     }

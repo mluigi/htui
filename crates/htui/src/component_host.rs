@@ -2456,10 +2456,7 @@ mod tests {
             .inner
             .env_of(index, &password_var("db"))
             .expect("the up's password");
-        assert_eq!(
-            bench.vault.held().values().collect::<Vec<_>>(),
-            [&up]
-        );
+        assert_eq!(bench.vault.held().values().collect::<Vec<_>>(), [&up]);
         assert_eq!(
             bench
                 .provider
