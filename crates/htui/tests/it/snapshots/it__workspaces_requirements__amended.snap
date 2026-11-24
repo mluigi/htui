@@ -3,7 +3,7 @@ source: crates/htui/tests/it/workspaces_requirements.rs
 expression: frame
 ---
 Platform   ¹Workspaces  ²Backlog  ³Skills  ⁴Settings  ⁵Chat  ⁶Logs             4 waiting · memory ·  F9  about   ?  keys
-╭─ Workspaces ─────────────────────────────────────────────╮╭─ htui ─────────────────────────── overview  requirements ╮
+╭─ Workspaces ─────────────────────────────────────────────╮╭─ htui ─────────────── overview  components  requirements ╮
 │ ▾ Graphics  ○ stopped · 1 held                           ││● covered · ◐ in progress · ○ open                        │
 │     overview                                             ││ ▾ ENT Entity model (2)                                   │
 │     Vulkan Tutorials                                     ││▌  ◐ R-ENT-1  Every item has a stable key of the form PRE…│

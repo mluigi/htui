@@ -3,14 +3,16 @@ source: crates/htui/tests/it/workspaces_tab.rs
 expression: frame
 ---
 Platform   ¹Workspaces          2 working · 4 waiting · memory · DESKTOP-HTUI ·  F9  about   ?  keys
-╭─ Workspaces ───────────────────────────────────╮╭─ Platform ───────────── overview  requirements ╮
+╭─ Workspaces ───────────────────────────────────╮╭─ Platform ─ overview  components  requirements ╮
 │ ▾ Graphics  ○ stopped · 1 held                 ││● open · 1 running · stopping…                  │
 │     overview                                   ││                                                │
 │     Vulkan Tutorials                           ││folder on this box  /srv/platform               │
 │▌▾ Platform  ● open · 1 running · stopping…     ││default target      inherits the Settings       │
 │     overview                                   ││                    default (this box)          │
 │     htui                                       ││held runs           2                           │
-│     agy                                        ││                                                │
+│     agy                                        ││components          none · add one on the       │
+│                                                ││                    components sub-tab          │
+│                                                ││                                                │
 │                                                ││Runs                                            │
 │                                                ││FEAT-3  queued                                  │
 │                                                ││  starts when the workspace is resumed          │
@@ -29,6 +31,4 @@ Platform   ¹Workspaces          2 working · 4 waiting · memory · DESKTOP-HTU
 │                                                ││  8 items · 1 running · 3 waiting               │
 │                                                ││agy   no repos yet                              │
 │                                                ││  3 items · 0 running · 1 waiting               │
-│                                                ││                                                │
-│                                                ││                                                │
 ╰─o open · s force stop · r resume · N new …─────╯╰────────────────────────────────────────────────╯

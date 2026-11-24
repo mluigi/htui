@@ -3,14 +3,15 @@ source: crates/htui/tests/it/workspaces_tab.rs
 expression: frame
 ---
 Graphics   ¹Workspaces          0 working · 0 waiting · memory · DESKTOP-HTUI ·  F9  about   ?  keys
-╭─ Workspaces ───────────────────────────────────╮╭─ htui ───────────────── overview  requirements ╮
+╭─ Workspaces ───────────────────────────────────╮╭─ htui ───── overview  components  requirements ╮
 │ ▾ Graphics  ● open                             ││repo core (primary)  /srv/platform/htui         │
 │     overview                                   ││repo docs            not on this box            │
-│     Vulkan Tutorials                           ││                                                │
-│ ▾ Platform  ◐ background · 1 running           ││The terminal UI and orchestrator                │
-│     overview                                   ││                                                │
-│▌    htui                                       ││Items                                           │
-│     agy                                        ││needs you  1                                    │
+│     Vulkan Tutorials                           ││components          none                        │
+│ ▾ Platform  ◐ background · 1 running           ││                                                │
+│     overview                                   ││The terminal UI and orchestrator                │
+│▌    htui                                       ││                                                │
+│     agy                                        ││Items                                           │
+│                                                ││needs you  1                                    │
 │                                                ││failed     1                                    │
 │                                                ││running    1                                    │
 │                                                ││blocked    1                                    │
@@ -18,7 +19,6 @@ Graphics   ¹Workspaces          0 working · 0 waiting · memory · DESKTOP-HTU
 │                                                ││open       1                                    │
 │                                                ││done       1                                    │
 │                                                ││closed     1                                    │
-│                                                ││                                                │
 │                                                ││                                                │
 │                                                ││                                                │
 │                                                ││                                                │

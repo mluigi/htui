@@ -941,6 +941,8 @@ mod loaded_before_the_requirements_sub_tab {
             "[requirements]\nfilter = \"n\"\n",
             "[requirements]\namend = \"j\"\n",
             "[workspaces]\nopen = \"j\"\n",
+            "[workspaces]\nuse = \"j\"\n",
+            "[workspaces]\nuse = \"d\"\n",
             "[workspaces]\nopen = \"x\"\nstop = \"x\"\n",
             "[requirements]\nopen = \"x\"\nfilter = \"x\"\n",
         ] {

@@ -279,8 +279,9 @@ async fn the_detail_carries_the_overview_components_and_requirements_chips() {
 /// The requirements sub-tab's legend (MOD-118 M1 D7), drawn once its snapshot is read.
 const LEGEND: &str = "\u{25cf} covered \u{b7} \u{25d0} in progress \u{b7} \u{25cb} open";
 
-/// MOD-118 M1 D5, D6: `l` switches the detail to the requirements sub-tab (T4: Platform's
-/// tree), `h` back to the overview, and `h` on the overview wraps to the requirements.
+/// MOD-117 M2 D13, MOD-118 M1 D5, D6: `l` steps overview → components → requirements (`W-PLT-1`
+/// on Platform), `h` back to components then overview, and `h` on the overview wraps to
+/// requirements.
 #[tokio::test]
 async fn l_and_h_switch_the_detail_sub_tab_both_ways() {
     let mut harness = open_over(demo().await, 100, 30).await;
@@ -290,10 +291,29 @@ async fn l_and_h_switch_the_detail_sub_tab_both_ways() {
     harness.key("l");
     harness.settle().await;
     let frame = harness.render();
+    assert!(
+        frame.contains("no components in this workspace yet"),
+        "l lands on components: {frame}"
+    );
+    assert!(!frame.contains(LEGEND), "{frame}");
+    assert!(!frame.contains("folder on this box"), "{frame}");
+
+    harness.key("l");
+    harness.settle().await;
+    let frame = harness.render();
     assert!(frame.contains(LEGEND), "{frame}");
     assert!(frame.contains("W-PLT-1"), "{frame}");
     assert!(!frame.contains("folder on this box"), "{frame}");
     insta::assert_snapshot!("sub_tab_requirements_100", frame);
+
+    harness.key("h");
+    harness.settle().await;
+    let frame = harness.render();
+    assert!(
+        frame.contains("no components in this workspace yet"),
+        "h returns to components: {frame}"
+    );
+    assert!(!frame.contains(LEGEND), "{frame}");
 
     harness.key("h");
     harness.settle().await;
@@ -312,6 +332,7 @@ async fn l_and_h_switch_the_detail_sub_tab_both_ways() {
 #[tokio::test]
 async fn the_sub_tab_stays_when_the_cursor_moves_to_another_workspace() {
     let mut harness = open_over(demo().await, 100, 30).await;
+    harness.key("l");
     harness.key("l");
     harness.settle().await;
     assert!(harness.render().contains(LEGEND));
@@ -334,8 +355,9 @@ async fn registered_shell() -> Harness {
     harness
 }
 
-/// MOD-118 M1 D6: a sub-tab switch is a history place: the header's back chip names the
-/// overview (` · list` while the list is focused), and `backspace` lands on it again.
+/// MOD-118 M1 D6: a sub-tab switch is a history place: wrapping from overview to requirements with
+/// `h` leaves the overview in the header's back chip (` · list` while the list is focused), and
+/// `backspace` lands on it again.
 #[tokio::test]
 async fn a_sub_tab_switch_is_a_history_place() {
     let mut harness = registered_shell().await;
@@ -345,7 +367,7 @@ async fn a_sub_tab_switch_is_a_history_place() {
     assert_eq!(harness.app().tabs.active_id(), Some(WorkspacesTab::ID));
     assert!(harness.render().contains("folder on this box"));
 
-    harness.key("l");
+    harness.key("h");
     harness.drive_to_end().await;
     let frame = harness.render();
     assert!(frame.contains(LEGEND), "{frame}");

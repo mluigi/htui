@@ -1524,7 +1524,10 @@ const WORKSPACES_COMPONENTS_WITHOUT_SUBTABS: Stack<'static> = Stack::new(&[
 /// loads. Acts that met before, or share a layer, are checked as everywhere else.
 pub static MERGED: &[(Stack<'static>, &[Stack<'static>])] = &[
     (WORKSPACES_BROWSE, &[WORKSPACES_BROWSE_BEFORE_M1]),
-    (WORKSPACES_COMPONENTS, &[WORKSPACES_COMPONENTS_WITHOUT_SUBTABS]),
+    (
+        WORKSPACES_COMPONENTS,
+        &[WORKSPACES_COMPONENTS_WITHOUT_SUBTABS],
+    ),
     (
         WORKSPACES_REQUIREMENTS,
         &[REQUIREMENTS_BROWSE_BEFORE_M1, WORKSPACES_BROWSE_BEFORE_M1],

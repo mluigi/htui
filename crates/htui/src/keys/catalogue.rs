@@ -1020,17 +1020,6 @@ pub enum Act {
     /// `settings.catalogue.update`: update the component catalogue from its published file and
     /// the registries (MOD-117 M1 D14).
     CatalogueUpdate,
-    /// `workspaces.next_component`: select the next component on the components sub-tab (MOD-117
-    /// M2 D15).
-    WorkspacesNextComponent,
-    /// `workspaces.prev_component`: select the previous component on the components sub-tab
-    /// (MOD-117 M2 D15).
-    WorkspacesPrevComponent,
-    /// `workspaces.use`: cycle the selected component's project use (MOD-117 M2 D15).
-    WorkspacesUse,
-    /// `workspaces.update_catalogue`: update the component catalogue from the add-component
-    /// wizard (MOD-117 M2 D15).
-    WorkspacesUpdateCatalogue,
     /// `requirements.open`: go to what the selected tree row names (MOD-118 M1 D9): a covering
     /// item, the other side of a split, or the parent a requirement comes from.
     RequirementsOpen,

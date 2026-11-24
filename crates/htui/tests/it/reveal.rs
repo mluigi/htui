@@ -116,6 +116,7 @@ async fn requirements_sub_tab(harness: &mut Harness) {
     harness.key("1");
     harness.drive_to_end().await;
     harness.key("l");
+    harness.key("l");
     harness.drive_to_end().await;
     // The shell steps the focus over the panes the tab claimed in the last frame.
     let _ = harness.render();

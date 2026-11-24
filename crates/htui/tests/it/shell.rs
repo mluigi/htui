@@ -663,14 +663,15 @@ async fn requirements_shell(keys: Option<&str>) -> Harness {
     register_all(harness.app());
     harness.settle().await;
     // MOD-116 M1: `1`, the cursor onto Platform's row (Graphics, overview, Vulkan Tutorials,
-    // Platform); MOD-118 M1: `l` the requirements sub-tab, two rows down to `htui`, `tab` into
-    // its tree.
+    // Platform); MOD-117 + MOD-118 M1: two `l` to the requirements sub-tab, two rows down to
+    // `htui`, `tab` into its tree.
     harness.key("1");
     harness.settle().await;
     assert_eq!(harness.app().tabs.active_id(), Some(WorkspacesTab::ID));
     for _ in 0..3 {
         harness.key("j");
     }
+    harness.key("l");
     harness.key("l");
     for _ in 0..2 {
         harness.key("j");

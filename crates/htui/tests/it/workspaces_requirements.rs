@@ -61,6 +61,7 @@ async fn on_platform(store: MemStore, width: u16, height: u16) -> Harness {
 async fn requirements_of(store: MemStore, width: u16, height: u16, down: usize) -> Harness {
     let mut harness = on_platform(store, width, height).await;
     harness.key("l");
+    harness.key("l");
     for _ in 0..down {
         harness.key("j");
     }
@@ -269,6 +270,7 @@ async fn enter_on_an_outside_parent_lands_on_it_in_its_workspace() {
         harness.key("j");
     }
     harness.key("l");
+    harness.key("l");
     harness.drive_to_end().await;
     let _ = harness.render();
     harness.key("tab");
@@ -359,7 +361,9 @@ async fn a_revealed_requirement_puts_the_cursor_on_it() {
 async fn a_reveal_after_moving_on_the_overview_lands_on_the_held_requirement() {
     let mut harness = on_platform(MemStore::demo(), 120, 40).await;
     harness.key("l");
+    harness.key("l");
     harness.drive_to_end().await;
+    harness.key("h");
     harness.key("h");
     harness.drive_to_end().await;
     // Platform, Vulkan Tutorials, Graphics' overview, then Graphics.
@@ -523,6 +527,7 @@ async fn offline_the_coverage_is_marked_from_the_mirror() {
     for _ in 0..3 {
         harness.key("j");
     }
+    harness.key("l");
     harness.key("l");
     harness.settle().await;
     let frame = harness.render();
@@ -914,6 +919,7 @@ async fn htui_tree_with_keys(file: &str) -> Harness {
     }
     harness.key("o");
     harness.drive_to_end().await;
+    harness.key("l");
     harness.key("l");
     for _ in 0..2 {
         harness.key("j");

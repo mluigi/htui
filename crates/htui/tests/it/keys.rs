@@ -797,8 +797,9 @@ async fn open_text_area_editor(editor: TextAreaEditor, keys: Option<&str>) -> Ha
             }
             harness.key("o");
             harness.settle().await;
-            // MOD-118 M1 T5: the requirements sub-tab (`l`), `htui` two rows down, its tree
-            // focused; `n` on its first area row mints top-level.
+            // MOD-117 + MOD-118 M1 T5: the requirements sub-tab (two `l` past components), `htui`
+            // two rows down, its tree focused; `n` on its first area row mints top-level.
+            harness.key("l");
             harness.key("l");
             for _ in 0..2 {
                 harness.key("j");

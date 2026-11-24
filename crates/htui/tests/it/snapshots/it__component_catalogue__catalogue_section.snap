@@ -2,7 +2,7 @@
 source: crates/htui/tests/it/component_catalogue.rs
 expression: frame
 ---
-Graphics   ²Backlog  ³Skills  ⁴Requirements  ⁵Settings  ⁶Chat  ⁷Logs            0 waiting ·  ?  keys
+Graphics   ¹Workspaces  ²Backlog  ³Skills  ⁴Settings  ⁵Chat  ⁶Logs              0 waiting ·  ?  keys
 ╭─‹ Prompt  Connection  Qdrant  Boxes  Personas  Secrets  Queue  Project types  Logging  Catalogue ╮
 │▌bundled only · no published URL set · r1 · updated today                                         │
 │ database                                                                                         │

@@ -2744,7 +2744,6 @@ mod tests {
     use crate::store_worker::Origin;
     use crate::testkit::SectionBench;
     use crate::ui::shell::TabLoc;
-    use crate::ui::tabs::registry::Tab as _;
 
     /// `requests` as [`Bench::sent`] writes them.
     fn want(requests: &[StoreRequest]) -> String {

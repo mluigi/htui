@@ -3,7 +3,7 @@ source: crates/htui/tests/it/workspaces_requirements.rs
 expression: frame
 ---
 Platform   ¹Workspaces  ²Backlog  ³Skills  ⁴Settings  ⁵Chat  ⁶Logs             4 waiting · memory ·  F9  about   ?  keys
-╭─ Workspaces ─────────────────────────────────────────────╮╭─ Platform ─────────────────────── overview  requirements ╮
+╭─ Workspaces ─────────────────────────────────────────────╮╭─ Platform ─────────── overview  components  requirements ╮
 │ ▾ Graphics  ○ stopped · 1 held                           ││● covered · ◐ in progress · ○ open                        │
 │     overview                                             ││ ▾ PLT Platform (2)                                       │
 │     Vulkan Tutorials                                     ││▌  ◐ W-PLT-1  A run can be stopped and resumed from any s…│
