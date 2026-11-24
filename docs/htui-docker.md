@@ -4,7 +4,8 @@ A **docker target** runs a run's work in a container on this box instead of in a
 checkout. The run gets a clone of its repositories inside its own container, its agents, commands
 and verification run there, and its branch comes back to your checkout only when you collect it.
 Your checkout, your home directory and your agents' settings on this box are out of the agents'
-reach. This is MOD-44.
+reach. This is MOD-44. A machine reached by ssh is an ssh target instead: see
+[`htui-ssh.md`](htui-ssh.md).
 
 A docker target is created in **Settings › Targets**, probed from this box, logged in once, and
 then picked as a workspace's default target on the Workspaces tab. Every key below is named as
@@ -83,9 +84,9 @@ image the last probe recorded until then.
 The section lists every target that is not retired, this box's own `local` target included, with
 its kind and status. The detail on the right shows the selected target's image, the digest its last
 probe recorded (`sha256:` and 12 hex digits), its status and why, its container box and the
-machine that runs it (`(this box)`), when it was last probed, the agents the probe found with
-their status, how to log each one in, and a pointer for `collect asks` (see [Paths a collect asks
-about](#paths-a-collect-asks-about)).
+machine that runs it (`(this box)`), when it was last probed and from which box (`probed from`),
+the agents the probe found with their status, how to log each one in, and a pointer for `collect
+asks` (see [Paths a collect asks about](#paths-a-collect-asks-about)).
 
 | Key | Action |
 |---|---|
@@ -96,8 +97,8 @@ about](#paths-a-collect-asks-about)).
 | `r` (`common.reload`) | Read the list again |
 
 A `local` target, and a docker target whose machine is another box, are only shown. `p` on a
-`local` target says `target <name>: only a docker target is probed here; a machine's own target is
-probed in Settings › Boxes`, and `d` says `target <name> is this machine's own target; it is not
+`local` target says `target <name>: only a docker or ssh target is probed here; a machine's own
+target is probed in Settings › Boxes`, and `d` says `target <name> is this machine's own target; it is not
 retired` (`target <name> is <host>'s own target; it is not retired` when it is another box's own
 target, whose detail reads `<host>'s own target; probe it on that machine`). On another box's
 docker target both say `target <name> belongs to box <host>; manage it
@@ -115,9 +116,11 @@ reads `offline` (`offline · its status needs the server`), and `n`, `p` and `d`
 A run starts only on a `ready` target; otherwise the start is refused with `target <name> is
 <status>; probe it before starting a run on it`.
 
-**Adding.** `n` opens the form (`new docker target, bound to a container of this box`) with two
-fields, `name` and `image`. `Tab` (`settings.targets.next_field`) and `Shift+Tab`
-(`settings.targets.prev_field`) move between them, `Enter` (`field.submit`) adds, `Esc`
+**Adding.** `n` opens the form (`new docker target, bound to a container of this box`) on its
+`name`, below a `kind` row that reads `docker` (`Right`/`l`, `choice.next`, there makes it an
+[ssh target](htui-ssh.md#adding)), with two fields, `name` and `image`. `Tab`
+(`settings.targets.next_field`) and `Shift+Tab` (`settings.targets.prev_field`) move between the
+rows, `Enter` (`field.submit`) adds, `Esc`
 (`field.cancel`) cancels. The image is a reference such as `htui-agents:1`; one that is empty,
 longer than 512 bytes, starts with `-`, or holds a space is refused with `target <name>: the image
 must be 1 to 512 bytes, not start with -, and hold no space or control character`. The add
