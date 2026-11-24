@@ -267,6 +267,11 @@ pub const COLLECT_CONFIRM_PATHS: &str = "collect_confirm_paths";
 /// `integrate`), so a bad value never resets the other keys. Absent or `null` (and a document that
 /// is not an object) is empty; an array of strings is that list, in order.
 ///
+/// The writer is the settings registry's
+/// [`SettingKey::CollectConfirmPaths`](crate::prompt::SettingKey::CollectConfirmPaths) (MOD-44 M3
+/// P44, `Settings › Prompt`), whose [`validate`](crate::prompt::validate) accepts a subset of what
+/// this reads, so nothing written there is refused here.
+///
 /// # Errors
 /// The sentence for anything else: a value that is not an array, or an array holding a
 /// non-string.
