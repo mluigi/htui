@@ -12,12 +12,6 @@
 //! host's (`workspaces/requirements/new.rs` in M3). The kit's acts reach the host typed as a
 //! `Verb` (`verb`); the stack of each stage is `stack`'s.
 
-// M3 T5 hosts the kit (`workspaces/requirements/new.rs`) and drops this expectation.
-#![cfg_attr(
-    not(test),
-    expect(dead_code, reason = "MOD-118 M3 T5 hosts the compose kit")
-)]
-
 use core::cell::Cell;
 
 use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};

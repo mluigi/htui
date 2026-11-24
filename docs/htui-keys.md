@@ -291,6 +291,7 @@ withdraw       = ["W"]              # withdraw
 filter         = ["/"]              # filter
 open           = ["enter"]          # go to
 toggle_view    = ["v"]              # tree / graph
+new            = ["N", "n"]         # new requirement
 priority_must  = ["m"]              # priority must
 priority_later = ["l"]              # priority later
 next_field     = ["tab", "down"]    # next field

@@ -693,6 +693,9 @@ pub enum Act {
     ComposeCreate,
     /// `compose.cancel`: stop the rewrite, or go back from the review to the description.
     ComposeCancel,
+    /// `requirements.new`: open the new-requirement modal over the requirements sub-tab (MOD-118
+    /// M3 D16).
+    RequirementsNew,
     /// `waiting.open`: open the selected waiting step.
     WaitingOpen,
     /// `skills.switch_view`: the next of the Skills tab's views (Skills, Templates, MCP servers,
@@ -2244,6 +2247,15 @@ pub static CATALOGUE: &[ActionSpec] = &[
         &["v"],
         "tree / graph",
     ),
+    // MOD-118 M3 D16: workspaces/requirements/mod.rs, `N` (and `n`) opens the new-requirement
+    // modal (`requirements/new.rs`).
+    row(
+        Act::RequirementsNew,
+        Requirements,
+        "new",
+        &["N", "n"],
+        "new requirement",
+    ),
     // MOD-115 M2 D7: requirements/forms.rs:325-333, the priority's `m`/`l` (once `FIXED`).
     row(
         Act::RequirementsPriorityMust,
@@ -3525,6 +3537,7 @@ mod tests {
         Act::ComposeKeep,
         Act::ComposeCreate,
         Act::ComposeCancel,
+        Act::RequirementsNew,
     ];
 
     /// `act`'s index in [`ALL`]. No wildcard arm: a new variant fails to compile here until it is
@@ -3823,6 +3836,7 @@ mod tests {
             Act::ComposeKeep => 289,
             Act::ComposeCreate => 290,
             Act::ComposeCancel => 291,
+            Act::RequirementsNew => 292,
         }
     }
 
@@ -3951,8 +3965,8 @@ mod tests {
         // MOD-44 M3 P43: settings.targets, 275.
         // MOD-118 M2 D8: `requirements.toggle_view`, 276.
         // MOD-117 M3 D14: `workspaces.start_stop`, 277.
-        // MOD-118 M3 D16: the compose modal's fifteen, 292.
-        assert_eq!(CATALOGUE.len(), 292);
+        // MOD-118 M3 D16: the compose modal's fifteen, 292; `requirements.new`, 293.
+        assert_eq!(CATALOGUE.len(), 293);
         let acts: HashSet<Act> = CATALOGUE.iter().map(|row| row.act).collect();
         assert_eq!(acts.len(), CATALOGUE.len(), "an act has two rows");
         for row in CATALOGUE {

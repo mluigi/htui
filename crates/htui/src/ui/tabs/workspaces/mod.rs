@@ -85,7 +85,7 @@ use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Utc};
 use core::cell::Cell;
-use crossterm::event::KeyEvent;
+use crossterm::event::{KeyEvent, MouseEvent};
 use htui_core::model::{
     ProjectId, ProjectRef, RunStatus, Scope, StopMode, TargetId, WorkspaceId, WorkspaceLifecycle,
     WorkspaceRunCounts, WorkspaceStop, WorkspaceSummary,
@@ -98,7 +98,7 @@ use ratatui::widgets::Paragraph;
 use crate::app::{Action, Ctx, Handled, RevealTarget};
 use crate::keys::{Act, Hint, HintSpec, Stack, views};
 use crate::stop_report::{ResumeWrite, StopTarget, StopWrite};
-use crate::store_worker::{StoreReply, StoreRequest};
+use crate::store_worker::{REQUIREMENT_REWRITE, StoreReply, StoreRequest};
 use crate::ui::Theme;
 use crate::ui::cells;
 use crate::ui::kit::chips::key_line;
@@ -2299,6 +2299,18 @@ impl Tab for WorkspacesTab {
             StoreReply::Failed { request, .. } if RequirementsView::absorbs(request) => {
                 self.requirements.on_reply(reply, ctx);
             }
+            // MOD-118 M3: the new-requirement modal's rewrite turn, while it is open.
+            StoreReply::ChatAccepted { .. } | StoreReply::Chat(_)
+                if self.requirements.composing() =>
+            {
+                self.requirements.on_reply(reply, ctx);
+            }
+            StoreReply::Failed { request, .. }
+                if self.requirements.composing()
+                    && (*request == REQUIREMENT_REWRITE || *request == "chat_cancel") =>
+            {
+                self.requirements.on_reply(reply, ctx);
+            }
             StoreReply::WorkspaceOverview {
                 workspace,
                 overview,
@@ -2495,6 +2507,8 @@ impl Tab for WorkspacesTab {
             || request == crate::component_kind_settings::READ_NAME
             || request == crate::component_kind_settings::UPDATE_NAME
             || RequirementsView::absorbs(request)
+            // MOD-118 M3 D9: a refused rewrite is said on the new-requirement modal's review.
+            || request == REQUIREMENT_REWRITE
     }
 
     /// A bracketed paste: into the focused field of an open form (MOD-116 M3), else dropped.
@@ -2531,10 +2545,14 @@ impl Tab for WorkspacesTab {
         // drawn in the detail pane (or over the list when the layout hides the detail). R1 F4:
         // so does its filter, whose band and tree are drawn over the list when the detail is
         // hidden, so what is typed is on screen.
+        // MOD-118 M3: under the new-requirement modal the panes are drawn as browsing; the
+        // modal goes over the whole body below.
+        let composing = self.subtab == SubTab::Requirements && self.requirements.composing();
         let view_capture = self.subtab == SubTab::Requirements
             && matches!(self.mode, Mode::Browse)
             && self.question.is_none()
-            && self.requirements.captures();
+            && self.requirements.captures()
+            && !composing;
         let view_form = view_capture && self.requirements.form_open();
         let form = self.mode.has_form() || view_form;
         let detail = !areas.detail.is_empty();
@@ -2593,6 +2611,9 @@ impl Tab for WorkspacesTab {
             | Mode::Editing(_)
             | Mode::Wizard(_) => {}
         }
+        if composing {
+            self.requirements.render_compose(frame, area, ctx);
+        }
         self.components.render_question(frame, area, ctx);
         self.render_question(frame, area, ctx);
     }
@@ -2650,6 +2671,10 @@ impl Tab for WorkspacesTab {
             | Mode::Wizard(_) => {}
         }
         self.read_if_due(ctx);
+        // MOD-118 M3 D5: the new-requirement modal's rewrite counts to its timeout.
+        if self.subtab == SubTab::Requirements {
+            self.requirements.on_refresh(ctx);
+        }
         if self.subtab == SubTab::Components {
             self.refreshes = self.refreshes.wrapping_add(1);
             if self.refreshes.is_multiple_of(REFRESHES_PER_STATUS_READ) {
@@ -2672,6 +2697,29 @@ impl Tab for WorkspacesTab {
 
     fn panes(&self) -> Panes {
         Panes::ListDetail(WORKSPACES_LAYOUT)
+    }
+
+    /// MOD-118 M3 D15: the new-requirement modal's border drag wants the mouse.
+    fn wants_mouse(&self) -> bool {
+        self.subtab == SubTab::Requirements && self.requirements.composing()
+    }
+
+    /// MOD-118 M3 D15: the new-requirement modal covers the panes.
+    fn covers_panes(&self) -> bool {
+        self.wants_mouse()
+    }
+
+    /// MOD-118 M3 D15: capture went off: a drag of the modal's border ends.
+    fn on_mouse_lost(&mut self) {
+        self.requirements.on_mouse_lost();
+    }
+
+    /// MOD-118 M3 D15: a mouse event while the modal is open is its.
+    fn on_mouse(&mut self, mouse: MouseEvent, ctx: &mut Ctx<'_>) -> Handled {
+        if !self.wants_mouse() {
+            return Handled::Pass;
+        }
+        self.requirements.on_mouse(mouse, ctx)
     }
 
     /// The sub-tab (MOD-118 M1 D6: its id, which is also the back chip's title) and the selected

@@ -453,6 +453,11 @@ pub static DECLARED: &[(&str, Stack<'static>)] = &[
         "in the compose modal's discard question",
         views::COMPOSE_DISCARD,
     ),
+    // MOD-118 M3 D16: the new-requirement modal's review, appended likewise.
+    (
+        "in the new-requirement modal, reviewing",
+        views::COMPOSE_REQUIREMENT_REVIEW,
+    ),
 ];
 
 impl Keys {
@@ -562,7 +567,8 @@ mod tests {
         // the Requirements tab's browse stack left, 126.
         // MOD-44 M3 P43: Settings › Targets' browse, add form and retire question, 129.
         // MOD-118 M3 D16: the compose modal's describe, rewriting, edit and discard stacks, 133.
-        assert_eq!(DECLARED.len(), 133);
+        // MOD-118 M3 T5: the new-requirement modal's review, 134.
+        assert_eq!(DECLARED.len(), 134);
         assert_eq!(
             DECLARED[54],
             (
