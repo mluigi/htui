@@ -398,6 +398,7 @@ impl Harness {
                         | StoreRequest::ChatCancel { .. }
                         | StoreRequest::ChatFollow { .. }
                         | StoreRequest::EditHelp { .. }
+                        | StoreRequest::RequirementRewrite { .. }
                         | StoreRequest::ProbeAgents
                         | StoreRequest::ProbeBox
                         // MOD-44 M3 P39: a target probe runs docker from the runtime's task.

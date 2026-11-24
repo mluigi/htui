@@ -65,6 +65,8 @@ use htui_core::model::{
     Transport,
 };
 use htui_core::prompt::edit_help::{self, HelpPrompt};
+use htui_core::prompt::requirement_rewrite::{self, RewritePrompt};
+use htui_core::prompt::settings::resolve_light_model;
 use htui_core::prompt::{SectionRefused, scrub_section};
 use htui_core::scrub::MinimalScrubber;
 use htui_core::secret::{SecretError, SecretSource, project_scope, resolve_project};
@@ -87,8 +89,8 @@ use crate::secrets_settings::{
     SecretCheck,
 };
 use crate::store_worker::{
-    AuthFrame, ChatFrame, EDIT_HELP, InstallFrame, Origin, ReplyEnvelope, RequestEnvelope, Seq,
-    StoreReply, StoreRequest, ToolLatest, UNSOLICITED,
+    AuthFrame, ChatFrame, EDIT_HELP, InstallFrame, NO_LIGHT_MODEL, Origin, REQUIREMENT_REWRITE,
+    ReplyEnvelope, RequestEnvelope, Seq, StoreReply, StoreRequest, ToolLatest, UNSOLICITED,
 };
 
 /// How long a cancelled session may take the graceful path before its tree is killed.
@@ -1689,6 +1691,36 @@ impl AgentRuntime {
                     Err(err) => Served::Reply(failed(EDIT_HELP, &err)),
                 }
             }
+            // MOD-118 M3 D4: a rewrite is a help turn on the light model's agent and model. No
+            // light model answers `Failed` with nothing started; every refusal `start` has is the
+            // rewrite's too, answered under its own name.
+            StoreRequest::RequirementRewrite { project_id, prompt } => {
+                let light = match backend.app_settings().await {
+                    Ok(app) => resolve_light_model(&app),
+                    Err(err) => return Served::Reply(failed(REQUIREMENT_REWRITE, &err)),
+                };
+                let Some(light) = light else {
+                    return Served::Reply(StoreReply::Failed {
+                        request: REQUIREMENT_REWRITE,
+                        message: NO_LIGHT_MODEL.to_owned(),
+                    });
+                };
+                match self
+                    .start(
+                        backend,
+                        replies,
+                        addr,
+                        *project_id,
+                        light.agent_id,
+                        Some(light.model),
+                        Opening::Rewrite(prompt.clone()),
+                    )
+                    .await
+                {
+                    Ok(started) => started,
+                    Err(err) => Served::Reply(failed(REQUIREMENT_REWRITE, &err)),
+                }
+            }
             StoreRequest::ChatSend { step_id, text } => self.command(
                 *step_id,
                 "chat_send",
@@ -3142,7 +3174,8 @@ impl AgentRuntime {
 
     /// The `ChatStart` path: identity, registry row, driver, the two rows, the session future.
     /// MOD-55: `EditHelp` takes it too, as [`Opening::Help`]; where help differs is spelled at
-    /// each point (plan P2-P4).
+    /// each point (plan P2-P4). MOD-118 M3: `RequirementRewrite` is a help turn too, as
+    /// [`Opening::Rewrite`].
     #[expect(
         clippy::too_many_arguments,
         reason = "the request's own fields plus the three the worker supplies; a struct would \
@@ -3205,11 +3238,31 @@ impl AgentRuntime {
                         edit_help::assemble(&clean),
                         ChatMode::Help {
                             sections: edit_help::sections(&clean.target),
+                            purpose: HelpPurpose::EditHelp,
                         },
                     ),
                     Err(refused) => {
                         return Ok(Served::Reply(StoreReply::Failed {
-                            request: EDIT_HELP,
+                            request: HelpPurpose::EditHelp.request(),
+                            message: format!("not sent: {refused}"),
+                        }));
+                    }
+                }
+            }
+            Opening::Rewrite(rewrite) => {
+                // MOD-118 M3 D8: help's P2 shape, scrubbed as one prompt before anything exists.
+                let scrubber = MinimalScrubber::new(env.values().cloned());
+                match rewrite.scrubbed(&scrubber) {
+                    Ok(clean) => (
+                        requirement_rewrite::assemble(&clean),
+                        ChatMode::Help {
+                            sections: requirement_rewrite::sections(),
+                            purpose: HelpPurpose::RequirementRewrite,
+                        },
+                    ),
+                    Err(refused) => {
+                        return Ok(Served::Reply(StoreReply::Failed {
+                            request: HelpPurpose::RequirementRewrite.request(),
                             message: format!("not sent: {refused}"),
                         }));
                     }
@@ -3287,10 +3340,9 @@ impl AgentRuntime {
             Ok(secrets) => secrets,
             Err(refusal) => {
                 return Ok(Served::Reply(StoreReply::Failed {
-                    request: if mode.is_help() {
-                        EDIT_HELP
-                    } else {
-                        "chat_start"
+                    request: match mode {
+                        ChatMode::Help { purpose, .. } => purpose.request(),
+                        ChatMode::Conversation => "chat_start",
                     },
                     message: refusal,
                 }));
@@ -3299,10 +3351,9 @@ impl AgentRuntime {
 
         let chat = ChatRunSpec::mint(project_id, box_id, user, Some(agent_id), model.clone());
         // MOD-55 P5: a help run is still `kind = 'chat'`; its step says what it was for.
-        let chat = if mode.is_help() {
-            chat.for_edit_help()
-        } else {
-            chat
+        let chat = match mode {
+            ChatMode::Help { purpose, .. } => purpose.mark(chat),
+            ChatMode::Conversation => chat,
         };
         // MOD-11 D11, OQ-8: a fresh chat has no item, so no item tool is advertised; opened
         // before the run is written, so a host that refuses leaves no run behind. MOD-55 P3: a
@@ -3680,6 +3731,37 @@ enum Opening {
     Chat(String),
     /// `EditHelp`'s prompt: assembled and scrubbed before anything is minted (P2).
     Help(HelpPrompt),
+    /// `RequirementRewrite`'s prompt (MOD-118 M3 D4): a help turn, assembled and scrubbed the
+    /// same way.
+    Rewrite(RewritePrompt),
+}
+
+/// MOD-118 M3 D4: what a help turn is for. Picks the request name its refusals are answered as
+/// and its step's phase; everything else of help mode is shared.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HelpPurpose {
+    /// MOD-55: an editor's help.
+    EditHelp,
+    /// MOD-118 M3: the new-requirement modal's rewrite.
+    RequirementRewrite,
+}
+
+impl HelpPurpose {
+    /// The request a refusal is answered as: [`EDIT_HELP`] or [`REQUIREMENT_REWRITE`].
+    const fn request(self) -> &'static str {
+        match self {
+            Self::EditHelp => EDIT_HELP,
+            Self::RequirementRewrite => REQUIREMENT_REWRITE,
+        }
+    }
+
+    /// `chat` marked with this purpose's phase.
+    fn mark(self, chat: ChatRunSpec) -> ChatRunSpec {
+        match self {
+            Self::EditHelp => chat.for_edit_help(),
+            Self::RequirementRewrite => chat.for_requirement_rewrite(),
+        }
+    }
 }
 
 /// MOD-55 P1: what a session `start` opened is for.
@@ -3687,10 +3769,14 @@ enum Opening {
 enum ChatMode {
     /// MOD-2's chat: turns until the user ends it.
     Conversation,
-    /// An editor's help turn: one turn, then the session ends itself (P4).
+    /// A help turn (an editor's, or MOD-118's rewrite): one turn, then the session ends itself
+    /// (P4).
     Help {
-        /// The `prompt` row's section names ([`edit_help::sections`]).
+        /// The `prompt` row's section names ([`edit_help::sections`],
+        /// [`requirement_rewrite::sections`]).
         sections: &'static [&'static str],
+        /// What the turn is for.
+        purpose: HelpPurpose,
     },
 }
 
@@ -3700,18 +3786,18 @@ impl ChatMode {
         matches!(self, Self::Help { .. })
     }
 
-    /// The request a failed start is answered as: [`EDIT_HELP`] for help, else the binding's.
+    /// The request a failed start is answered as: the purpose's for help, else the binding's.
     const fn request(self, binding: &ChatBinding) -> &'static str {
         match self {
-            Self::Help { .. } => EDIT_HELP,
+            Self::Help { purpose, .. } => purpose.request(),
             Self::Conversation => binding.request(),
         }
     }
 
-    /// [`answering`]'s label: `"edit_help"` or `"chat"`.
+    /// [`answering`]'s label: the help purpose's request name, or `"chat"`.
     const fn label(self) -> &'static str {
         match self {
-            Self::Help { .. } => EDIT_HELP,
+            Self::Help { purpose, .. } => purpose.request(),
             Self::Conversation => "chat",
         }
     }
@@ -6463,7 +6549,7 @@ pub async fn run_chat(args: ChatArgs) {
     match &binding {
         ChatBinding::Fresh(..) => {
             let sections = match mode {
-                ChatMode::Help { sections } => help_sections(sections),
+                ChatMode::Help { sections, .. } => help_sections(sections),
                 ChatMode::Conversation => prompt_sections(),
             };
             if let Err(err) = recorder.record_prompt(&opening_text, sections, now).await {
@@ -9069,6 +9155,277 @@ pub(crate) mod tests {
             .expect("the read answers")
             .expect("the help's run");
         assert_eq!(run.status, RunStatus::Done, "nothing was cut");
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // MOD-118 M3 D4: the new-requirement modal's rewrite turn, a help turn on the light model
+    // -----------------------------------------------------------------------------------------
+
+    /// MOD-118 M3: a project-scoped description with one parent and one area.
+    fn rewrite_prompt(description: &str) -> RewritePrompt {
+        use htui_core::prompt::requirement_rewrite::{Choice, RewriteScope};
+        RewritePrompt {
+            description: description.to_owned(),
+            scope: RewriteScope::Project {
+                slug: "htui".to_owned(),
+            },
+            parents: vec![Choice {
+                key: "W-PLT-1".to_owned(),
+                line: "The platform is stable".to_owned(),
+            }],
+            areas: vec![Choice {
+                key: "DRV".to_owned(),
+                line: "Drivers".to_owned(),
+            }],
+            members: Vec::new(),
+        }
+    }
+
+    /// MOD-118 M3: a `RequirementRewrite` on `PROJECT_HTUI`.
+    fn rewrite(description: &str) -> StoreRequest {
+        StoreRequest::RequirementRewrite {
+            project_id: ids::PROJECT_HTUI,
+            prompt: rewrite_prompt(description),
+        }
+    }
+
+    /// MOD-118 M3: the light model's agent and model, written as the Settings row writes them.
+    fn set_light_model(store: &MemStore, agent_id: AgentId, model: &str) {
+        store.set_app_setting(
+            "light_model",
+            htui_core::prompt::settings::LightModel {
+                agent_id,
+                model: model.to_owned(),
+            }
+            .to_value(),
+        );
+    }
+
+    /// D4: with no light model set the rewrite is `Failed` with [`NO_LIGHT_MODEL`] under its own
+    /// name, and nothing is started: no step, no run, no driver.
+    #[tokio::test]
+    async fn a_rewrite_without_a_light_model_answers_failed_and_starts_nothing() {
+        let (store, backend, mut runtime, _agent_id, slot) =
+            fixture_with_spec_spy(help_script(), None).await;
+        let before = store.active_runs(&scope()).await.expect("count");
+        let (tx, mut rx) = mpsc::unbounded_channel();
+
+        let served = runtime
+            .serve(
+                &backend,
+                &tx,
+                &envelope(7, rewrite("reconnect after a drop")),
+            )
+            .await;
+
+        match served {
+            Served::Reply(StoreReply::Failed { request, message }) => {
+                assert_eq!(request, REQUIREMENT_REWRITE);
+                assert_eq!(message, NO_LIGHT_MODEL);
+            }
+            other => panic!("no light model is a refusal: {other:?}"),
+        }
+        assert!(runtime.steps().is_empty(), "no step: {:?}", runtime.steps());
+        assert_eq!(
+            store.active_runs(&scope()).await.expect("count"),
+            before,
+            "no run was minted"
+        );
+        assert!(
+            slot.lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_none(),
+            "no driver was started"
+        );
+        drop(tx);
+        assert!(rx.recv().await.is_none(), "nothing else is sent");
+    }
+
+    /// D4: the rewrite runs on the light model's agent and model, as a help turn: step
+    /// `requirement_rewrite` of a `chat` run, the setting's model on the step and the spec, no
+    /// MCP lease, every tool kind denied, a deny-all policy, and the `prompt` row is the assembly
+    /// with the rewrite's own section names.
+    #[tokio::test]
+    async fn a_rewrite_runs_on_the_light_model_s_agent_and_model() {
+        let (store, backend, mut runtime, agent_id, slot) =
+            fixture_with_spec_spy(help_script(), None).await;
+        set_light_model(&store, agent_id, "light-1");
+
+        let (step_id, replies) =
+            run_help(&mut runtime, &backend, rewrite("reconnect after a drop")).await;
+
+        assert!(
+            matches!(replies[0].reply, StoreReply::ChatAccepted { .. }),
+            "{replies:?}"
+        );
+        let run_id = run_of(step_id);
+        let steps = store.run_steps(run_id).await.expect("the steps read");
+        assert_eq!(steps.len(), 1, "{steps:?}");
+        assert_eq!(
+            steps[0].phase_name,
+            htui_core::model::run::REQUIREMENT_REWRITE_PHASE
+        );
+        assert_eq!(steps[0].model.as_deref(), Some("light-1"));
+        assert_eq!(steps[0].agent_id, Some(agent_id));
+        let run = store
+            .run(run_id)
+            .await
+            .expect("the read answers")
+            .expect("the rewrite's run");
+        assert_eq!(run.kind, htui_core::model::RunKind::Chat);
+        assert_eq!(run.project_id, ids::PROJECT_HTUI);
+
+        let spec = slot
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+            .expect("the driver was started");
+        assert_eq!(spec.model.as_deref(), Some("light-1"));
+        assert!(spec.mcp.is_empty(), "no server: {:?}", spec.mcp);
+        assert!(spec.prompt.is_none(), "no prompt port");
+        assert_eq!(spec.permission, help_policy());
+        assert_eq!(spec.tools.deny_kinds, ToolKind::ALL);
+        assert!(spec.tools.no_tools);
+
+        let log = store
+            .step_events(step_id)
+            .await
+            .expect("the log reads")
+            .expect("the step has a log");
+        let prompt = log
+            .iter()
+            .find(|row| row.kind == EventKind::Prompt)
+            .expect("a prompt row");
+        let names: Vec<&str> = prompt.payload["sections"]
+            .as_array()
+            .expect("sections[]")
+            .iter()
+            .filter_map(|section| section["name"].as_str())
+            .collect();
+        assert_eq!(names, ["instruction", "description", "context"]);
+        assert_eq!(
+            prompt.payload["text"].as_str(),
+            Some(requirement_rewrite::assemble(&rewrite_prompt("reconnect after a drop")).as_str()),
+        );
+    }
+
+    /// D4: no `ChatCancel` is sent, yet the rewrite's task returns after one turn: the run closes
+    /// `done` and the stream ends with the turn's own stop reason.
+    #[tokio::test]
+    async fn a_rewrite_ends_itself_after_one_turn() {
+        let (store, backend, mut runtime, agent_id) = fixture(help_script()).await;
+        set_light_model(&store, agent_id, "light-1");
+
+        let (step_id, replies) = run_help(&mut runtime, &backend, rewrite("reconnect")).await;
+
+        assert!(
+            matches!(
+                replies.last().map(|reply| &reply.reply),
+                Some(StoreReply::Chat(ChatFrame::Ended {
+                    stop_reason: StopReason::EndTurn
+                }))
+            ),
+            "{replies:?}"
+        );
+        assert!(
+            !replies.iter().any(|reply| matches!(
+                reply.reply,
+                StoreReply::Failed { .. } | StoreReply::Chat(ChatFrame::Failed { .. })
+            )),
+            "nothing failed: {replies:?}"
+        );
+        let run = store
+            .run(run_of(step_id))
+            .await
+            .expect("the read answers")
+            .expect("the rewrite's run");
+        assert_eq!(run.status, RunStatus::Done);
+    }
+
+    /// D8: a credential in the description refuses the rewrite before anything exists, under the
+    /// rewrite's name, naming the section and the rule and never the text.
+    #[tokio::test]
+    async fn a_rewrite_refused_by_the_scrub_leaves_no_run() {
+        let key = format!("ghp_{}", "A1b2".repeat(9));
+        let (store, backend, mut runtime, agent_id, slot) =
+            fixture_with_spec_spy(help_script(), None).await;
+        set_light_model(&store, agent_id, "light-1");
+        let before = store.active_runs(&scope()).await.expect("count");
+        let (tx, mut rx) = mpsc::unbounded_channel();
+
+        let served = runtime
+            .serve(
+                &backend,
+                &tx,
+                &envelope(7, rewrite(&format!("token {key}"))),
+            )
+            .await;
+
+        match served {
+            Served::Reply(StoreReply::Failed { request, message }) => {
+                assert_eq!(request, REQUIREMENT_REWRITE);
+                assert_eq!(
+                    message,
+                    "not sent: the description matches the github_token rule"
+                );
+            }
+            other => panic!("a key is refused before the start: {other:?}"),
+        }
+        assert!(runtime.steps().is_empty(), "no step: {:?}", runtime.steps());
+        assert_eq!(
+            store.active_runs(&scope()).await.expect("count"),
+            before,
+            "no run was minted"
+        );
+        assert!(
+            slot.lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_none(),
+            "no driver was started"
+        );
+        drop(tx);
+        assert!(rx.recv().await.is_none(), "nothing else is sent");
+    }
+
+    /// D4: a light model naming a disabled agent is `start`'s own refusal, answered under the
+    /// rewrite's name; nothing is started.
+    #[tokio::test]
+    async fn a_disabled_light_model_agent_is_start_s_refusal_under_the_rewrite_s_name() {
+        let (store, backend, mut runtime, _agent_id, slot) =
+            fixture_with_spec_spy(help_script(), None).await;
+        let disabled = AgentId::new();
+        store
+            .upsert_agent(
+                &Agent {
+                    name: "scripted-off".to_owned(),
+                    enabled: false,
+                    ..fake_row(disabled)
+                },
+                None,
+            )
+            .await
+            .expect("the disabled row lands");
+        set_light_model(&store, disabled, "light-1");
+        let (tx, _rx) = mpsc::unbounded_channel();
+
+        let served = runtime
+            .serve(&backend, &tx, &envelope(7, rewrite("reconnect")))
+            .await;
+
+        match served {
+            Served::Reply(StoreReply::Failed { request, message }) => {
+                assert_eq!(request, REQUIREMENT_REWRITE);
+                assert!(message.contains("is disabled"), "{message}");
+            }
+            other => panic!("a disabled agent is refused: {other:?}"),
+        }
+        assert!(runtime.steps().is_empty());
+        assert!(
+            slot.lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_none(),
+            "no driver was started"
+        );
     }
 
     // -----------------------------------------------------------------------------------------

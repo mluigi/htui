@@ -154,6 +154,14 @@ pub const PROMOTION_NEEDS_CHAT: &str = "promotion needs the chat runtime";
 /// MOD-55: the help request's name, shared by the runtime and the editors.
 pub const EDIT_HELP: &str = "edit_help";
 
+/// MOD-118 M3 D4: the rewrite request's name, shared by the runtime and the new-requirement modal.
+pub const REQUIREMENT_REWRITE: &str = "requirement_rewrite";
+
+/// MOD-118 M3 D4: what a [`StoreRequest::RequirementRewrite`] is answered with when no light model
+/// is set (or its value does not resolve); nothing is started.
+pub const NO_LIGHT_MODEL: &str =
+    "no light model is set (Settings \u{203a} Prompt \u{203a} Light model)";
+
 /// Who asked, and therefore who the reply is addressed to.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Origin {
@@ -303,6 +311,16 @@ pub enum StoreRequest {
         agent_id: AgentId,
         /// What is edited, the body and the request. Its `Debug` is lengths only (H-11).
         prompt: htui_core::prompt::edit_help::HelpPrompt,
+    },
+    /// MOD-118 M3 D4: one light-model turn rewriting a new requirement's description; MOD-55's
+    /// help path with the `light_model` setting's agent and model. Answered as `EditHelp` is;
+    /// `Failed` with [`NO_LIGHT_MODEL`] when none is set, nothing started. The run's step is
+    /// `requirement_rewrite`.
+    RequirementRewrite {
+        /// The run's project: the scope's (a workspace's scope row, or the member project).
+        project_id: ProjectId,
+        /// The description and what it may name. Its `Debug` is lengths only.
+        prompt: htui_core::prompt::requirement_rewrite::RewritePrompt,
     },
     /// Probe every enabled registry row on this box and write `agent_box` (MOD-2 D53, `R-AGT-6`).
     ///
@@ -1904,6 +1922,7 @@ impl StoreRequest {
             Self::ChatCancel { .. } => "chat_cancel",
             Self::ChatFollow { .. } => "chat_follow",
             Self::EditHelp { .. } => EDIT_HELP,
+            Self::RequirementRewrite { .. } => REQUIREMENT_REWRITE,
             Self::ProbeAgents => "probe_agents",
             Self::ProbeBox => "probe_box",
             Self::ProbeTarget(_) => crate::agent_worker::PROBE_TARGET,
@@ -3415,12 +3434,13 @@ async fn try_serve(backend: &Backend, request: &StoreRequest) -> StoreResult<Sto
             step_id: *step,
             events: backend.step_events(*step).await?,
         },
-        // The six chat requests (MOD-55's help among them) need the worker loop's own state (the
-        // live sessions), and the three probes (MOD-44 M3's target probe among them), the
-        // preview, the three install requests, MOD-179's two tool install ones and its
+        // The seven chat requests (MOD-55's help and MOD-118's rewrite among them) need the
+        // worker loop's own state (the live sessions), and the three probes (MOD-44 M3's target
+        // probe among them), the preview, the three install requests, MOD-179's two tool install
+        // ones and its
         // latest-version read, MOD-21's four login ones, MOD-22's delivery, MOD-66's tool-paths
         // write, MOD-10 M4's provider and scope checks and MOD-117's catalogue update (it reads
-        // the network) need the runtime that owns their tasks (or its cache), so all twenty-five
+        // the network) need the runtime that owns their tasks (or its cache), so all twenty-six
         // are served ahead of this function, exactly as `ApplyMigrations` is.
         // One of them that reaches here at all belongs to a caller with no runtime — the test
         // harness without one — and saying so is more use than a panic.
@@ -3431,6 +3451,7 @@ async fn try_serve(backend: &Backend, request: &StoreRequest) -> StoreResult<Sto
         | StoreRequest::ChatCancel { .. }
         | StoreRequest::ChatFollow { .. }
         | StoreRequest::EditHelp { .. }
+        | StoreRequest::RequirementRewrite { .. }
         | StoreRequest::ProbeAgents
         | StoreRequest::ProbeBox
         | StoreRequest::ProbeTarget(_)
@@ -3496,7 +3517,7 @@ async fn try_serve(backend: &Backend, request: &StoreRequest) -> StoreResult<Sto
         | StoreRequest::DeletePhase { .. }
         | StoreRequest::GraphBody(..)
         | StoreRequest::GraphEditorSettings => catalogue::serve(backend, request).await?,
-        // The three prompt settings requests, or-ed for the same reason the twenty-five above are:
+        // The three prompt settings requests, or-ed for the same reason the twenty-six above are:
         // a guard does not count towards exhaustivity in a wildcard-free `match`, so `_ if …`
         // would be an E0004 here (MOD-15 M3 plan F-12, M5 plan F-13).
         StoreRequest::PromptSettings(..)
@@ -4899,6 +4920,7 @@ pub(crate) fn spawn_with_concepts(
                         | StoreRequest::ChatCancel { .. }
                         | StoreRequest::ChatFollow { .. }
                         | StoreRequest::EditHelp { .. }
+                        | StoreRequest::RequirementRewrite { .. }
                         | StoreRequest::ProbeAgents
                         | StoreRequest::ProbeBox
                         | StoreRequest::ProbeTarget(_)
@@ -9623,6 +9645,71 @@ mod tests {
                 assert_eq!(message, "no agent runtime in this build");
             }
             other => panic!("a help with no runtime is refused, not served: {other:?}"),
+        }
+    }
+
+    /// MOD-118 M3 D4: a rewrite request whose description is a sentinel.
+    fn requirement_rewrite_request() -> StoreRequest {
+        use htui_core::prompt::requirement_rewrite::{RewritePrompt, RewriteScope};
+        StoreRequest::RequirementRewrite {
+            project_id: ids::PROJECT_HTUI,
+            prompt: RewritePrompt {
+                description: "DESCRIPTION-SENTINEL-5c1f".to_owned(),
+                scope: RewriteScope::Project {
+                    slug: "htui".to_owned(),
+                },
+                parents: Vec::new(),
+                areas: Vec::new(),
+                members: Vec::new(),
+            },
+        }
+    }
+
+    /// MOD-118 M3 D4: the rewrite's name and its no-light-model sentence are the shared
+    /// constants the modal matches on.
+    #[test]
+    fn a_requirement_rewrite_request_is_named_requirement_rewrite() {
+        assert_eq!(REQUIREMENT_REWRITE, "requirement_rewrite");
+        assert_eq!(requirement_rewrite_request().name(), REQUIREMENT_REWRITE);
+        assert_eq!(
+            NO_LIGHT_MODEL,
+            "no light model is set (Settings \u{203a} Prompt \u{203a} Light model)"
+        );
+    }
+
+    /// MOD-118 M3 D6: the description may hold a secret, so neither the request's `Debug` nor
+    /// its envelope's prints it.
+    #[test]
+    fn a_requirement_rewrite_request_debugs_without_its_description() {
+        let request = requirement_rewrite_request();
+        let envelope = RequestEnvelope {
+            seq: 7,
+            origin: Origin::App,
+            request: request.clone(),
+        };
+        for shown in [
+            format!("{request:?}"),
+            format!("{request:#?}"),
+            format!("{envelope:?}"),
+            format!("{envelope:#?}"),
+        ] {
+            assert!(shown.contains("RequirementRewrite"), "{shown}");
+            assert!(
+                !shown.contains("DESCRIPTION-SENTINEL"),
+                "the description leaked: {shown}"
+            );
+        }
+    }
+
+    /// MOD-118 M3 D4: a build with no agent runtime refuses a rewrite by name, exactly once.
+    #[tokio::test]
+    async fn requirement_rewrite_without_a_runtime_is_refused_by_name() {
+        match serve(&demo(), &requirement_rewrite_request()).await {
+            StoreReply::Failed { request, message } => {
+                assert_eq!(request, REQUIREMENT_REWRITE);
+                assert_eq!(message, NO_AGENT_RUNTIME);
+            }
+            other => panic!("a rewrite with no runtime is refused, not served: {other:?}"),
         }
     }
 
