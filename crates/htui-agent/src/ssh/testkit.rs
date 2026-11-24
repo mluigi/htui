@@ -12,7 +12,10 @@
 //! - `unreachable/<host>`: every call exits 255 with `ssh: connect to host <h> port <p>:
 //!   Connection refused`;
 //! - `noforward/<host>`: a call with a `-R` exits 255 with `Error: remote port forwarding failed
-//!   for listen path <remote>`.
+//!   for listen path <remote>`;
+//! - `lose/<host>`: a one-shot lost link on a shared connection: the command runs, and once it
+//!   wrote to stdout the call says what it has so far and exits 255 without a word of its own,
+//!   leaving the command running.
 //!
 //! It parses the options [`SshCli`](super::cli::SshCli) gives (`-p`, `-l`, each `-R`, the `-o`
 //! pairs), then `--`, the host and the command string, which it runs as
@@ -87,6 +90,12 @@ if [ -n "$fwds" ] && [ -f "$root/noforward/$host" ]; then
   exit 255
 fi
 [ -n "$cmd" ] || { echo 'fake ssh: a call names no command' >&2; exit 255; }
+lose=
+l="$root/lose/$host"
+if [ -f "$l" ] && mv "$l" "$l.$$" 2>/dev/null; then
+  rm -f "$l.$$"
+  lose=$root/lose/.$$
+fi
 cmd=$(printf '%s\n' "$cmd" | sed "s|$PIDS|$base/tmp/htui-exec-|g")
 cd "$base/home" || exit 255
 
@@ -104,8 +113,21 @@ printf '%s' "$fwds" | while IFS= read -r fw; do
   ln -s "${fw#*:}" "$r"
 done
 
-HOME=$base/home TMPDIR=$base/tmp PATH="$base/bin:$PATH" setsid -w sh -c "$cmd"
-s=$?
+if [ -n "$lose" ]; then
+  # The link goes once the command said something: what came so far, then 255 and no word,
+  # as a client sharing a master connection does. The command runs on.
+  HOME=$base/home TMPDIR=$base/tmp PATH="$base/bin:$PATH" \
+    setsid sh -c "$cmd" >"$lose.out" 2>"$lose.err" </dev/null &
+  n=0
+  while [ ! -s "$lose.out" ] && [ "$n" -lt 400 ]; do sleep 0.05; n=$((n + 1)); done
+  cat "$lose.out"
+  cat "$lose.err" >&2
+  rm -f "$lose.out" "$lose.err"
+  s=255
+else
+  HOME=$base/home TMPDIR=$base/tmp PATH="$base/bin:$PATH" setsid -w sh -c "$cmd"
+  s=$?
+fi
 printf '%s' "$fwds" | while IFS= read -r fw; do
   [ -n "$fw" ] || continue
   rm -f "$(remote "${fw%%:*}")"
@@ -127,7 +149,7 @@ impl FakeSsh {
     #[must_use]
     pub fn new(dir: impl Into<PathBuf>) -> Self {
         let root: PathBuf = dir.into();
-        for sub in ["hosts", "fail", "unreachable", "noforward"] {
+        for sub in ["hosts", "fail", "unreachable", "noforward", "lose"] {
             std::fs::create_dir_all(root.join(sub)).expect("create the fake ssh's state");
         }
         write_executable::write_executable(&root.join("ssh"), FAKE_SSH);
@@ -199,6 +221,13 @@ impl FakeSsh {
     /// forwarding failed`.
     pub fn refuse_forwarding(&self, host: &str) {
         write(&self.root.join("noforward").join(host), "");
+    }
+
+    /// The next call to `host` loses its link as a client on a shared connection does: once the
+    /// command wrote to stdout, the call passes on what the command said so far and exits 255
+    /// with no word of its own, and the command runs on. One-shot.
+    pub fn lose_link_next(&self, host: &str) {
+        write(&self.root.join("lose").join(host), "");
     }
 
     /// `host`'s `uname` answers `os` (`-s`), `arch` (`-m`, `-p`, `-i`) and `hostname` (`-n`).

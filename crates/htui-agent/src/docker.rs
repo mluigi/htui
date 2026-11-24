@@ -28,20 +28,24 @@ use htui_core::model::{RunId, TargetId};
 /// recorded, a kill that came first honoured (137, the command never runs: MOD-44 R1 A-L1), then
 /// [`cli::STARTED`] on stderr (MOD-44 R1 A-H1), the command, and its exit passed through.
 ///
-/// The argument is the literal shell line that records the group in `$p` (MOD-131 P5): docker's
-/// process is its group's leader, so `()` records `$$`; the ssh wrapper reads its group from
-/// `/proc`.
+/// The arguments are literal shell (MOD-131 P5): the line that records the group in `$p`, and
+/// what runs once the command ended, its status in `$s`, before the wrapper exits with it.
+/// Docker's process is its group's leader, so `()` records `$$` and adds nothing at the end; the
+/// ssh wrapper reads its group from `/proc` and says the command's exit on stderr, since a lost
+/// shared connection makes the client exit 255 without a word.
 macro_rules! wrapper_tail {
     () => {
-        $crate::docker::wrapper_tail!(r#"echo $$ >"$p""#)
+        $crate::docker::wrapper_tail!(r#"echo $$ >"$p""#, "")
     };
-    ($pid:literal) => {
+    ($pid:literal, $end:literal) => {
         concat!(
             r#"command -v "$1" >/dev/null 2>&1 || { printf 'htui-exec: %s: not found\n' "$1" >&2; exit 127; }
 "#,
             $pid,
             r#"; if [ -e "$p.killed" ]; then rm -f "$p" "$p.killed"; exit 137; fi
-echo 'htui-exec: started' >&2; "$@"; s=$?; rm -f "$p"; exit $s"#
+echo 'htui-exec: started' >&2; "$@"; s=$?; rm -f "$p"; "#,
+            $end,
+            "exit $s"
         )
     };
 }
@@ -283,7 +287,8 @@ mod tests {
         );
     }
 
-    /// MOD-131 P5: the pid line became a parameter, and docker's wrappers kept every byte.
+    /// MOD-131 P5: the pid line and the end became parameters, and docker's wrappers kept every
+    /// byte.
     #[test]
     fn dockers_wrappers_are_byte_identical_after_the_pid_line_moved() {
         let tail = r#"command -v "$1" >/dev/null 2>&1 || { printf 'htui-exec: %s: not found\n' "$1" >&2; exit 127; }

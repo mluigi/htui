@@ -13,13 +13,13 @@
 use std::path::PathBuf;
 
 use super::SshDest;
-use super::cli::{Forward, SshCli, classify_exec};
+use super::cli::{Forward, SshCli, classify_exec, strip_exited};
 use crate::docker::escape_controls;
 use crate::docker::wrapper_tail;
 use crate::shell::quote;
 use crate::target_channel::{
     ChannelError, ChannelFuture, ExecOutput, ExecSpec, KILL_SCRIPT, KILL_TIMEOUT, StdinFrom,
-    StdoutTo, TargetChannel, strip_started,
+    StdoutTo, TargetChannel, started, strip_started,
 };
 
 /// The `sh -c` script every exec runs under: `$0` is `htui-exec`, `$1` the token, `$2` the
@@ -30,13 +30,20 @@ use crate::target_channel::{
 /// program is not on the remote's `PATH`, its process **group** recorded in
 /// `/tmp/htui-exec-<token>.pid` (read from `/proc`, so the kill stays right when a login shell
 /// forks rather than execs; `$$` without `/proc`), 137 without running the command when a kill
-/// came first, [`STARTED`](crate::target_channel::STARTED) on stderr, the command, and its exit
-/// passed through. sshd makes the remote command a session and group leader.
+/// came first, [`STARTED`](crate::target_channel::STARTED) on stderr, the command, then
+/// [`EXITED`](super::cli::EXITED) with its status on stderr, and that status passed through. sshd
+/// makes the remote command a session and group leader.
+///
+/// The exit line is how a started exit 255 is told apart: the command's when the line says 255,
+/// else ssh's, the link lost (a client on a shared connection says nothing then).
 pub const SSH_EXEC_WRAPPER: &str = concat!(
     r#"t=$1; w=$2; shift 2; p=/tmp/htui-exec-$t.pid
 cd "$w" 2>/dev/null || { printf 'htui-exec: cannot enter %s\n' "$w" >&2; exit 126; }
 "#,
-    wrapper_tail!(r#"g=$(cut -d' ' -f5 /proc/$$/stat 2>/dev/null) || g=$$; echo "$g" >"$p""#)
+    wrapper_tail!(
+        r#"g=$(cut -d' ' -f5 /proc/$$/stat 2>/dev/null) || g=$$; echo "$g" >"$p""#,
+        r#"printf 'htui-exec: exit %s\n' "$s" >&2; "#
+    )
 );
 
 /// The command string of one exec: `sh -c <SSH_EXEC_WRAPPER> htui-exec <token> <workdir>
@@ -68,12 +75,13 @@ pub fn kill_command(token: &str) -> String {
 /// ssh's own failures (an unknown or changed host key, a refused login or forward, a host that
 /// cannot be reached, a lost link) and the wrapper's (a program or directory that is not there,
 /// no `sh`) are [`ChannelError`]s, never exit codes ([`classify_exec`]); a classified exec
-/// removes the [`StdoutTo::File`] it created. The wrapper's started line never reaches the
-/// answer's stderr.
+/// removes the [`StdoutTo::File`] it created. The wrapper's started and exit lines never reach
+/// the answer's stderr.
 ///
 /// Every exec that does not come back with an answer (its deadline, the stdout cap, an I/O
-/// failure, or its future dropped by a cancel) kills its group on the remote with a second exec,
-/// best effort: killing the local client leaves the command running there.
+/// failure, a link lost once it started, or its future dropped by a cancel) kills its group on
+/// the remote with a second exec, best effort: killing the local client, or losing its link,
+/// leaves the command running there.
 #[derive(Debug, Clone)]
 pub struct SshChannel {
     cli: SshCli,
@@ -133,12 +141,16 @@ impl SshChannel {
         match answer {
             Ok(mut out) => match classify_exec(out.code, &out.stderr, &self.dest) {
                 None => {
-                    out.stderr = strip_started(&out.stderr).1;
+                    out.stderr = strip_exited(&strip_started(&out.stderr).1);
                     Ok(out)
                 }
                 Some(err) => {
                     if let StdoutTo::File { path, .. } = &spec.stdout {
                         let _ = std::fs::remove_file(path);
+                    }
+                    // Once started, only a lost link is ssh's, and the command may run on.
+                    if started(&out.stderr) {
+                        self.kill(spec.verb, &token).await;
                     }
                     Err(err)
                 }

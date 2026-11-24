@@ -592,30 +592,56 @@ async fn sshs_own_failures_are_errors_naming_the_destination() {
 }
 
 #[tokio::test]
-async fn once_started_an_exit_255_is_the_commands_unless_the_link_was_lost() {
+async fn once_started_an_exit_255_is_the_commands_answer() {
     let rig = Rig::new();
-    let out = rig
-        .run(&spec(&[
-            "sh",
-            "-c",
+    // ssh's own words from the command, or none at all: the wrapper's exit line says the command
+    // ended with 255, and it never reaches the answer.
+    for (script, stderr) in [
+        (
             "echo 'ssh: connect to host x port 22: refused' >&2; exit 255",
-        ]))
-        .await
-        .expect("the command's answer");
-    assert_eq!(out.code, Some(255));
-    assert_eq!(out.stderr, "ssh: connect to host x port 22: refused\n");
-
-    match rig
-        .run(&spec(&[
-            "sh",
-            "-c",
+            "ssh: connect to host x port 22: refused\n",
+        ),
+        (
             "echo working; echo 'Connection to devbox closed by remote host.' >&2; exit 255",
-        ]))
-        .await
-    {
+            "Connection to devbox closed by remote host.\n",
+        ),
+        ("exit 255", ""),
+    ] {
+        let out = rig
+            .run(&spec(&["sh", "-c", script]))
+            .await
+            .expect("the command's answer");
+        assert_eq!(out.code, Some(255), "{script}");
+        assert_eq!(out.stderr, stderr, "{script}");
+    }
+}
+
+/// With a shared connection, ssh says nothing when the link goes: the client exits 255 after the
+/// started line, and the command goes on running on the remote until the kill exec reaches it.
+#[tokio::test]
+async fn a_link_lost_once_started_is_unreachable_and_kills_the_group() {
+    let rig = Rig::new();
+    let group_file = rig.scratch().join("group");
+    let script = format!(
+        "cut -d' ' -f5 /proc/$$/stat > '{group}.tmp'; mv '{group}.tmp' '{group}'; echo working; \
+         sleep 300",
+        group = group_file.display()
+    );
+    rig.fake.lose_link_next(HOST);
+    let started = Instant::now();
+    match rig.run(&spec(&["sh", "-c", &script])).await {
         Err(ChannelError::Unreachable(said)) => assert_eq!(said, ssh_link_lost(&dest())),
         other => panic!("expected Unreachable, got {other:?}"),
     }
+    assert!(
+        started.elapsed() < Duration::from_secs(10) + KILL_TIMEOUT,
+        "{:?}",
+        started.elapsed()
+    );
+    let token = rig.last_token();
+    assert!(rig.kill_call(&token).is_some(), "{:?}", rig.fake.calls());
+    let group = std::fs::read_to_string(&group_file).expect("the group was written");
+    assert_group_gone(group.trim()).await;
 }
 
 /// Plan P4, row by row, on the classifier alone.
@@ -689,31 +715,52 @@ fn classification_follows_the_rows_in_order() {
     assert_eq!(spawn(127, "sh: not found\n"), ssh_no_posix_sh(&d));
     assert_eq!(spawn(127, ""), ssh_no_posix_sh(&d));
 
-    // Once started, everything is the command's, 255 included, but a lost link.
+    // Once started, everything is the command's: any code but 255, whatever it said.
     for stderr in [
         "htui-exec: started\nHost key verification failed.\n",
         "htui-exec: started\nPermission denied (publickey).\n",
         "htui-exec: started\nhtui-exec: git: not found\n",
-        "htui-exec: started\nConnection to h closed.\nbut then more\n",
+        "htui-exec: started\nConnection to h closed.\n",
+        "htui-exec: started\n",
     ] {
-        for code in [1, 126, 127, 255] {
+        for code in [1, 126, 127] {
             assert!(class(code, stderr).is_none(), "{code} {stderr:?}");
         }
     }
-    for lost in [
-        "Connection to devbox closed by remote host.",
-        "client_loop: send disconnect: Broken pipe",
-        "Timeout, server devbox not responding.",
-        "packet_write_wait: Connection to 10.0.0.1 port 22: Broken pipe",
+    // A 255 too, when the wrapper's exit line says the command ended with it, whatever came
+    // before or after.
+    for stderr in [
+        "htui-exec: started\nHost key verification failed.\nhtui-exec: exit 255\n",
+        "htui-exec: started\nPermission denied (publickey).\nhtui-exec: exit 255\n",
+        "htui-exec: started\nConnection to devbox closed by remote host.\nhtui-exec: exit 255\n",
+        "htui-exec: started\nhtui-exec: exit 255\nConnection to devbox closed by remote host.\n",
+        "htui-exec: started\nhtui-exec: exit 255\n",
     ] {
-        let stderr = format!("htui-exec: started\nwork\n{lost}\n");
-        assert_eq!(unreachable(255, &stderr), ssh_link_lost(&d), "{lost}");
-        assert!(class(1, &stderr).is_none(), "only 255 is a lost link");
+        assert!(class(255, stderr).is_none(), "{stderr:?}");
     }
-    // A full tail lost the marker off its front: the command wrote it.
+    // A started 255 without that line is ssh's: the link was lost. A shared connection says
+    // nothing then; a connection of its own says why.
+    for stderr in [
+        "htui-exec: started\n",
+        "htui-exec: started\nwork\n",
+        "htui-exec: started\nwork\nConnection to devbox closed by remote host.\n",
+        "htui-exec: started\nclient_loop: send disconnect: Broken pipe\n",
+        "htui-exec: started\nTimeout, server devbox not responding.\n",
+        "htui-exec: started\npacket_write_wait: Connection to 10.0.0.1 port 22: Broken pipe\n",
+        "htui-exec: started\nhtui-exec: exit 0\nConnection to devbox closed by remote host.\n",
+        "htui-exec: started\nhtui-exec: exit 2555\n",
+    ] {
+        assert_eq!(unreachable(255, stderr), ssh_link_lost(&d), "{stderr:?}");
+    }
+    // A full tail lost the marker off its front: the command wrote it, and the exit line ends it.
     let flood = format!("{}\nPermission denied (x)\n", "x".repeat(OUTPUT_TAIL));
-    let tail = &flood[flood.len() - OUTPUT_TAIL..];
-    assert!(class(255, tail).is_none());
+    let tail = |end: &str| {
+        let flood = format!("{flood}{end}");
+        flood[flood.len() - OUTPUT_TAIL..].to_owned()
+    };
+    assert!(class(255, &tail("htui-exec: exit 255\n")).is_none());
+    assert!(class(1, &tail("")).is_none());
+    assert_eq!(unreachable(255, &tail("")), ssh_link_lost(&d));
     // Zero and a signal are always the command's.
     assert!(class(0, "Host key verification failed.\n").is_none());
     assert!(classify_exec(None, "Host key verification failed.\n", &d).is_none());

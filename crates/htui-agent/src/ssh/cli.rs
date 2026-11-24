@@ -268,18 +268,36 @@ fn make_private(dir: &Path) -> Result<(), String> {
     std::fs::create_dir_all(dir).map_err(|err| format!("it cannot be made: {err}"))
 }
 
-/// Whether `line`, the last of a started exec's stderr, is ssh saying the link was lost (plan
-/// P4): `Connection to … closed`, `client_loop:`, `Timeout, server … not responding`, `Broken
-/// pipe`.
-fn link_lost(line: &str) -> bool {
-    let between = |prefix: &str, suffix: &str| {
-        line.find(prefix)
-            .is_some_and(|at| line[at + prefix.len()..].contains(suffix))
-    };
-    line.contains("client_loop:")
-        || line.contains("Broken pipe")
-        || between("Connection to ", " closed")
-        || between("Timeout, server ", " not responding")
+/// What the ssh wrapper says on stderr once the command ended, before it exits with the same
+/// status: `htui-exec: exit <status>`
+/// ([`SSH_EXEC_WRAPPER`](super::channel::SSH_EXEC_WRAPPER)).
+pub const EXITED: &str = "htui-exec: exit";
+
+/// The status `line` says when it is the wrapper's [`EXITED`] line.
+fn exit_status(line: &str) -> Option<&str> {
+    line.trim_end()
+        .strip_prefix(EXITED)?
+        .strip_prefix(' ')
+        .filter(|status| !status.is_empty() && status.bytes().all(|byte| byte.is_ascii_digit()))
+}
+
+/// The status the last [`EXITED`] line of `stderr` says, if it holds one.
+fn exit_said(stderr: &str) -> Option<&str> {
+    stderr.lines().rev().find_map(exit_status)
+}
+
+/// `stderr`, a started exec's, without its last [`EXITED`] line: the wrapper's, which never
+/// reaches the command's answer.
+#[must_use]
+pub fn strip_exited(stderr: &str) -> String {
+    let lines: Vec<&str> = stderr.split_inclusive('\n').collect();
+    let at = lines.iter().rposition(|line| exit_status(line).is_some());
+    lines
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| Some(*index) != at)
+        .map(|(_, line)| *line)
+        .collect()
 }
 
 /// ssh's own failure in the exit of an exec through the channel's wrapper, or `None` for the
@@ -288,9 +306,12 @@ fn link_lost(line: &str) -> bool {
 ///
 /// A zero exit or a signal is always the command's. When the wrapper's
 /// [`STARTED`](crate::target_channel::STARTED) line is there (or the tail is full), everything is
-/// the command's answer, 255 included, except an exit 255 whose last stderr line is ssh saying
-/// the link was lost (`Connection to … closed`, `client_loop:`, `Timeout, server … not
-/// responding`, `Broken pipe`): [`ChannelError::Unreachable`] with [`ssh_link_lost`].
+/// the command's answer, 255 included, except an exit 255 that the wrapper's last [`EXITED`]
+/// line does not say: ssh's own, the link lost ([`ChannelError::Unreachable`] with
+/// [`ssh_link_lost`]). A client sharing a master connection says nothing when the link goes,
+/// so no line of ssh's can tell it; one with a connection of its own says `Connection to …
+/// closed`, `client_loop:`, `Timeout, server … not responding` or `Broken pipe` after the
+/// command's words.
 ///
 /// Without it the command never ran, and the stderr is ssh's, the login shell's or the
 /// wrapper's. Read in this order, on every line, since a login banner or a warning may come
@@ -319,7 +340,7 @@ pub fn classify_exec(code: Option<i32>, stderr: &str, dest: &SshDest) -> Option<
         .filter(|line| !line.is_empty());
     let last = said.clone().next_back().unwrap_or("");
     if started(stderr) {
-        return (code == 255 && link_lost(last))
+        return (code == 255 && exit_said(stderr) != Some("255"))
             .then(|| ChannelError::Unreachable(ssh_link_lost(dest)));
     }
     let any = |test: &dyn Fn(&str) -> bool| said.clone().any(test);
