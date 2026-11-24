@@ -14,7 +14,9 @@ test-support = ["demo"]
 sqlx         = ["dep:sqlx"]
 
 [dependencies]
-uuid       = { workspace = true }
+# MOD-117 M3 D5: `v4` for a component instance's generated password (`instance::generate_password`);
+# already on in `htui-agent` and `htui-mcp`, so `Cargo.lock` does not move.
+uuid       = { workspace = true, features = ["v4"] }
 chrono     = { workspace = true }
 serde      = { workspace = true }
 serde_json = { workspace = true }

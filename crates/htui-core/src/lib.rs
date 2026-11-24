@@ -12,6 +12,7 @@ pub mod capture;
 pub mod clock;
 pub mod compose;
 pub mod freshness;
+pub mod instance;
 pub mod model;
 pub mod prompt;
 pub mod qdrant;
