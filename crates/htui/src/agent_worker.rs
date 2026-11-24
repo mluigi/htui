@@ -788,6 +788,14 @@ pub const CATALOGUE_UPDATE_RUNNING: &str = "an update is already running";
 /// (MOD-117 M3 D10): `--demo`, where nothing may start a container.
 pub const COMPONENTS_OFF: &str = "start and stop are off under --demo";
 
+/// The component request `name` refused with [`COMPONENTS_OFF`].
+fn components_off(name: &'static str) -> Served {
+    Served::Reply(StoreReply::Failed {
+        request: name,
+        message: COMPONENTS_OFF.to_owned(),
+    })
+}
+
 /// What `claim_is_free` and `ProbeAgents` refuse with while a `SetToolPaths` write runs (MOD-66
 /// B5): its own sentence, naming the write and the row, where the generic
 /// [`BOX_WRITE_RUNNING`] names a probe (F-7).
@@ -1673,10 +1681,8 @@ impl AgentRuntime {
                     backend,
                     replies,
                     addr,
-                    true,
                     move |host, writer, this_box| {
                         Box::pin(async move {
-                            let writer = writer.expect("checked before the spawn");
                             host.status(&writer, workspace, this_box)
                                 .await
                                 .map(|read| StoreReply::ComponentStatus(Box::new(read)))
@@ -1691,10 +1697,8 @@ impl AgentRuntime {
                     backend,
                     replies,
                     addr,
-                    true,
                     move |host, writer, this_box| {
                         Box::pin(async move {
-                            let writer = writer.expect("checked before the spawn");
                             host.start(&writer, component, project, this_box)
                                 .await
                                 .map(|toggled| StoreReply::ComponentToggled(Box::new(toggled)))
@@ -1709,10 +1713,8 @@ impl AgentRuntime {
                     backend,
                     replies,
                     addr,
-                    true,
                     move |host, writer, this_box| {
                         Box::pin(async move {
-                            let writer = writer.expect("checked before the spawn");
                             host.stop(&writer, component, project, this_box)
                                 .await
                                 .map(|toggled| StoreReply::ComponentToggled(Box::new(toggled)))
@@ -1724,20 +1726,18 @@ impl AgentRuntime {
             // D12: by label, so no database is needed and it is served offline too.
             StoreRequest::RetireComponents(retire) => {
                 let retire = *retire;
-                self.component_task::<3, _>(backend, replies, addr, false, move |host, _, _| {
+                self.offline_component_task::<3, _>(replies, addr, move |host| {
                     Box::pin(async move {
                         Ok(StoreReply::ComponentsRetired(Box::new(
                             host.retire(&retire).await,
                         )))
                     })
                 })
-                .await
             }
             StoreRequest::SyncComponentSecrets(sync) => {
                 let sync = *sync;
-                self.component_task::<4, _>(backend, replies, addr, true, move |host, writer, _| {
+                self.component_task::<4, _>(backend, replies, addr, move |host, writer, _| {
                     Box::pin(async move {
-                        let writer = writer.expect("checked before the spawn");
                         host.sync_secrets(&writer, &sync)
                             .await
                             .map(|report| StoreReply::ComponentSecretsSynced(Box::new(report)))
@@ -2752,54 +2752,72 @@ impl AgentRuntime {
         Ok(Served::Deferred)
     }
 
-    /// The component request `component_host::REQUEST_NAMES[N]` (MOD-117 M3 D10), served as the
-    /// catalogue update is. Refused before anything is spawned without a host
-    /// ([`COMPONENTS_OFF`]) and, when `needs_writer`, offline (`components_need_database`, before
-    /// any docker or keyring call). Else `work` runs in a [`Background::reading`] task over the
-    /// host, the writer (`Some` exactly when `needs_writer`) and this box, and answers once: its
-    /// reply, a refusal's sentence bare (B-11), the store's error, or [`component_failed`] if it
-    /// panics. What is awaited here is `box_info()` alone (`R-NF-3`).
+    /// The component request `component_host::REQUEST_NAMES[N]` (MOD-117 M3 D10) that reads the
+    /// store, served as the catalogue update is. Refused before anything is spawned without a
+    /// host ([`COMPONENTS_OFF`]) and offline (`components_need_database`, before any docker or
+    /// keyring call). Else `work` runs over the host, the writer and this box in a task of its
+    /// own ([`Self::spawn_component`]). What is awaited here is `box_info()` alone (`R-NF-3`).
     async fn component_task<const N: usize, F>(
         &mut self,
         backend: &Backend,
         replies: &mpsc::UnboundedSender<ReplyEnvelope>,
         addr: ReplyAddr,
-        needs_writer: bool,
         work: F,
     ) -> Served
     where
-        F: FnOnce(Arc<ComponentHost>, Option<Writer>, Option<BoxId>) -> ComponentWork
-            + Send
-            + 'static,
+        F: FnOnce(Arc<ComponentHost>, Writer, Option<BoxId>) -> ComponentWork,
     {
         let name = crate::component_host::REQUEST_NAMES[N];
         let Some(host) = self.components.clone() else {
-            return Served::Reply(StoreReply::Failed {
-                request: name,
-                message: COMPONENTS_OFF.to_owned(),
-            });
+            return components_off(name);
         };
-        let (writer, this_box) = if needs_writer {
-            let Some(writer) = backend.writer() else {
-                return Served::Reply(failed(
-                    name,
-                    &StoreError::Unreachable(htui_orch::components::components_need_database()),
-                ));
-            };
-            match backend.box_info().await {
-                Ok(info) => (Some(writer), info.map(|info| info.box_id)),
-                Err(err) => return Served::Reply(failed(name, &err)),
-            }
-        } else {
-            (None, None)
+        let Some(writer) = backend.writer() else {
+            return Served::Reply(failed(
+                name,
+                &StoreError::Unreachable(htui_orch::components::components_need_database()),
+            ));
         };
+        let this_box = match backend.box_info().await {
+            Ok(info) => info.map(|info| info.box_id),
+            Err(err) => return Served::Reply(failed(name, &err)),
+        };
+        self.spawn_component::<N>(replies, addr, work(host, writer, this_box))
+    }
+
+    /// The component request `component_host::REQUEST_NAMES[N]` that needs no store (a retire,
+    /// by label: served offline too). Refused without a host ([`COMPONENTS_OFF`]); else `work`
+    /// runs over the host in a task of its own ([`Self::spawn_component`]).
+    fn offline_component_task<const N: usize, F>(
+        &mut self,
+        replies: &mpsc::UnboundedSender<ReplyEnvelope>,
+        addr: ReplyAddr,
+        work: F,
+    ) -> Served
+    where
+        F: FnOnce(Arc<ComponentHost>) -> ComponentWork,
+    {
+        let Some(host) = self.components.clone() else {
+            return components_off(crate::component_host::REQUEST_NAMES[N]);
+        };
+        self.spawn_component::<N>(replies, addr, work(host))
+    }
+
+    /// Runs `work` in a [`Background::reading`] task that answers once: its reply, a refusal's
+    /// sentence bare (B-11), the store's error, or [`component_failed`] if it panics.
+    fn spawn_component<const N: usize>(
+        &mut self,
+        replies: &mpsc::UnboundedSender<ReplyEnvelope>,
+        addr: ReplyAddr,
+        work: ComponentWork,
+    ) -> Served {
+        let name = crate::component_host::REQUEST_NAMES[N];
         let frames = Frames::new(replies.clone(), addr);
         let answer = frames.answer(component_failed::<N>);
         self.background
             .push(Background::reading(tokio::spawn(answering(
                 "component request",
                 async move {
-                    let reply = match work(host, writer, this_box).await {
+                    let reply = match work.await {
                         Ok(reply) => reply,
                         Err(StoreError::Constraint(sentence)) => StoreReply::Failed {
                             request: name,
@@ -13568,7 +13586,10 @@ pub(crate) mod tests {
                 component,
                 project: None,
             },
-            StoreRequest::RetireComponents(Retire::Component(component)),
+            StoreRequest::RetireComponents(Retire::Component {
+                workspace: ids::WORKSPACE_PLATFORM,
+                component,
+            }),
             StoreRequest::SyncComponentSecrets(ComponentSync::Workspace(ids::WORKSPACE_PLATFORM)),
         ]
     }

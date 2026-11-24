@@ -58,6 +58,9 @@ const START_COMPONENT: &str = component_host::REQUEST_NAMES[1];
 /// [`StoreRequest::StopComponent`]'s name.
 const STOP_COMPONENT: &str = component_host::REQUEST_NAMES[2];
 
+/// [`StoreRequest::SyncComponentSecrets`]'s name.
+const SYNC_COMPONENT_SECRETS: &str = component_host::REQUEST_NAMES[4];
+
 /// What the status line says while a start is out: `starting db…` (MOD-117 M3 D11).
 pub(super) const STARTING: &str = "starting";
 
@@ -174,16 +177,17 @@ pub(super) const HINT_WORKSPACE: HintSpec = &[
     Hint::Pair(Act::ListDown, Act::ListUp, "move"),
 ];
 
-/// The hint row of the components sub-tab on a project row.
+/// The hint row of the components sub-tab on a project row: start/stop before the component
+/// pair, so a 100-column pane still shows it (C-L5).
 pub(super) const HINT_PROJECT: HintSpec = &[
     Hint::One(Act::WorkspacesNew, "new"),
     Hint::One(Act::WorkspacesUse, "use"),
+    Hint::One(Act::WorkspacesStartStop, "start/stop"),
     Hint::Pair(
         Act::WorkspacesNextComponent,
         Act::WorkspacesPrevComponent,
         "component",
     ),
-    Hint::One(Act::WorkspacesStartStop, "start/stop"),
     Hint::One(Act::Delete, "remove"),
     Hint::Pair(Act::PaneNextSubtab, Act::PanePrevSubtab, "sub-tab"),
     Hint::Pair(Act::ListDown, Act::ListUp, "move"),
@@ -623,12 +627,19 @@ impl ComponentsView {
                 // label; D7: every write syncs the bound projects' secrets.
                 if change.landed.is_none() {
                     let retire = match self.writing.take() {
-                        Some(Writing::Remove(id)) => Some(Retire::Component(id)),
+                        Some(Writing::Remove(component)) => Some(Retire::Component {
+                            workspace,
+                            component,
+                        }),
                         Some(Writing::Use {
                             component,
                             project,
                             from: UseChoice::Own,
-                        }) => Some(Retire::Instance { component, project }),
+                        }) => Some(Retire::Instance {
+                            workspace,
+                            component,
+                            project,
+                        }),
                         Some(Writing::Use { .. }) | None => None,
                     };
                     if let Some(retire) = retire {
@@ -657,9 +668,12 @@ impl ComponentsView {
                 self.read_status(toggled.workspace, ctx);
                 false
             }
-            // D12: what the retire removed, or the command that removes them by hand.
+            // D12: what the retire removed, or the command that removes them by hand; C-L6:
+            // nothing removed and nothing failed says nothing, so the files' line stays.
             StoreReply::ComponentsRetired(report) => {
-                ctx.emit(Action::Error(report.told.clone()));
+                if let Some(line) = report.line() {
+                    ctx.emit(Action::Error(line.to_owned()));
+                }
                 false
             }
             // D7: a sync that wrote is quiet here (the files' line stays); a failed one is said.
@@ -704,8 +718,13 @@ impl ComponentsView {
                         self.toggling = None;
                         self.tell(message.clone());
                     }
-                    // A refused retire or sync (no runtime, `--demo`) has nothing to undo: the
-                    // write stands (OQ10), and the tab absorbs it.
+                    // C-L3: a sync refused for want of a host (no runtime, `--demo`) has nothing
+                    // to undo: the write stands (OQ10), and the tab absorbs it; any other refusal
+                    // is said, as the shell says a refusal it does not absorb.
+                    SYNC_COMPONENT_SECRETS if !component_host::no_host(message) => {
+                        ctx.emit(Action::Error(format!("{request}: {message}")));
+                    }
+                    // A refused retire, or a sync without a host: the same, quietly.
                     _ => {}
                 }
                 false
@@ -2379,7 +2398,10 @@ mod tests {
         assert_eq!(
             bench.sent(),
             want(&[
-                StoreRequest::RetireComponents(Retire::Component(id_of("cloud"))),
+                StoreRequest::RetireComponents(Retire::Component {
+                    workspace: workspace(),
+                    component: id_of("cloud"),
+                }),
                 StoreRequest::SyncComponentSecrets(ComponentSync::Workspace(workspace())),
             ])
         );
@@ -2388,11 +2410,82 @@ mod tests {
             &StoreReply::ComponentsRetired(Box::new(component_host::RetireReport {
                 removed: vec!["htui-3f9a2c41-cloud-aws-1".to_owned()],
                 told: "removed htui-3f9a2c41-cloud-aws-1".to_owned(),
+                failed: false,
             })),
             None,
             &bench.ctx(PaneId::List),
         );
         assert_eq!(bench.errors(), ["removed htui-3f9a2c41-cloud-aws-1"]);
+    }
+
+    /// C-L6: a retire that removed nothing and failed at nothing says nothing, so the files'
+    /// line stays; a failure is said.
+    #[test]
+    fn a_retire_with_nothing_removed_says_nothing() {
+        let (bench, mut view) = holding(set());
+        let ctx = bench.ctx(PaneId::List);
+        let _ = bench.emit.take();
+        for told in [
+            "no container to remove",
+            "no docker CLI on this box: nothing to remove here",
+        ] {
+            let _ = view.on_reply(
+                &StoreReply::ComponentsRetired(Box::new(component_host::RetireReport {
+                    removed: Vec::new(),
+                    told: told.to_owned(),
+                    failed: false,
+                })),
+                None,
+                &ctx,
+            );
+        }
+        assert!(bench.errors().is_empty(), "{:?}", bench.errors());
+        const FAILED: &str = "the containers were not removed: boom; remove them with `docker rm`";
+        let _ = view.on_reply(
+            &StoreReply::ComponentsRetired(Box::new(component_host::RetireReport {
+                removed: Vec::new(),
+                told: FAILED.to_owned(),
+                failed: true,
+            })),
+            None,
+            &ctx,
+        );
+        assert_eq!(bench.errors(), [FAILED]);
+    }
+
+    /// C-L3: a sync refused for want of a host is absorbed; any other refusal is said on the
+    /// status line.
+    #[test]
+    fn only_a_hostless_sync_refusal_is_absorbed() {
+        let (bench, mut view) = holding(set());
+        let ctx = bench.ctx(PaneId::List);
+        let _ = bench.emit.take();
+        for message in [
+            crate::agent_worker::COMPONENTS_OFF,
+            crate::store_worker::NO_AGENT_RUNTIME,
+        ] {
+            let _ = view.on_reply(
+                &StoreReply::Failed {
+                    request: SYNC_COMPONENT_SECRETS,
+                    message: message.to_owned(),
+                },
+                None,
+                &ctx,
+            );
+        }
+        assert!(bench.errors().is_empty(), "{:?}", bench.errors());
+        let _ = view.on_reply(
+            &StoreReply::Failed {
+                request: SYNC_COMPONENT_SECRETS,
+                message: "the components need the database".to_owned(),
+            },
+            None,
+            &ctx,
+        );
+        assert_eq!(
+            bench.errors(),
+            ["sync_component_secrets: the components need the database"]
+        );
     }
 
     /// MOD-117 M3 D12: a use leaving `own` retires that project's instance; any other use only
@@ -2419,6 +2512,7 @@ mod tests {
             bench.sent(),
             want(&[
                 StoreRequest::RetireComponents(Retire::Instance {
+                    workspace: workspace(),
                     component: id_of("cache"),
                     project: agy(),
                 }),

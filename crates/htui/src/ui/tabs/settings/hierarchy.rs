@@ -1838,10 +1838,18 @@ impl SettingsSection for HierarchySection {
                 ctx.request(StoreRequest::Hierarchy(ctx.scope.workspace_id));
                 // MOD-117 M3 D12: its own instances' and project-only components' containers, by
                 // label, once the store forgot it; never through `send` (no `busy`).
-                ctx.request(StoreRequest::RetireComponents(Retire::Project(*id)));
+                ctx.request(StoreRequest::RetireComponents(Retire::Project {
+                    workspace: ctx.scope.workspace_id,
+                    project: *id,
+                }));
             }
-            // D12: what that retire removed, or the command that removes them by hand.
-            StoreReply::ComponentsRetired(report) => ctx.emit(Action::Error(report.told.clone())),
+            // D12: what that retire removed, or the command that removes them by hand; C-L6:
+            // nothing removed and nothing failed says nothing.
+            StoreReply::ComponentsRetired(report) => {
+                if let Some(line) = report.line() {
+                    ctx.emit(Action::Error(line.to_owned()));
+                }
+            }
             // MOD-10 M4 (blueprint A-1): the Secrets section's scope write. The tree is adopted so
             // the tokens stay current; nothing else here is this section's — no `busy`, no
             // editor, no notice, no scope follow.
@@ -2374,7 +2382,8 @@ mod tests {
             sent.iter()
                 .filter(|request| matches!(
                     request,
-                    StoreRequest::RetireComponents(Retire::Project(id)) if *id == ids::PROJECT_AGY
+                    StoreRequest::RetireComponents(Retire::Project { project, .. })
+                        if *project == ids::PROJECT_AGY
                 ))
                 .count(),
             1,
@@ -2386,9 +2395,20 @@ mod tests {
             &StoreReply::ComponentsRetired(Box::new(crate::component_host::RetireReport {
                 removed: vec!["htui-3f9a2c41-search-agy-1".to_owned()],
                 told: "removed htui-3f9a2c41-search-agy-1".to_owned(),
+                failed: false,
             })),
         );
         assert_eq!(bench.errors(), ["removed htui-3f9a2c41-search-agy-1"]);
+        // C-L6: nothing removed, nothing failed: nothing said.
+        bench.reply(
+            &mut section,
+            &StoreReply::ComponentsRetired(Box::new(crate::component_host::RetireReport {
+                removed: Vec::new(),
+                told: "no container to remove".to_owned(),
+                failed: false,
+            })),
+        );
+        assert!(bench.errors().is_empty(), "{:?}", bench.errors());
         assert!(section.absorbs_failure(RETIRE_COMPONENTS));
         assert!(!section.absorbs_failure("hierarchy"));
     }

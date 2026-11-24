@@ -141,6 +141,10 @@ pub const LIST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10)
 /// D183): the test harness without one.
 pub const NO_RUN_RUNTIME: &str = "no run runtime in this build";
 
+/// What `try_serve` answers an agent-runtime request with when no `AgentRuntime` serves it: a
+/// loop or harness built without one.
+pub const NO_AGENT_RUNTIME: &str = "no agent runtime in this build";
+
 /// What a promotion is answered with, after its engine writes, by a test harness that has a run
 /// runtime and no chat runtime to bind the promoted step to (blueprint D181). The store loop always
 /// holds both.
@@ -3406,7 +3410,7 @@ async fn try_serve(backend: &Backend, request: &StoreRequest) -> StoreResult<Sto
         | StoreRequest::RetireComponents(..)
         | StoreRequest::SyncComponentSecrets(..) => StoreReply::Failed {
             request: request.name(),
-            message: "no agent runtime in this build".to_owned(),
+            message: NO_AGENT_RUNTIME.to_owned(),
         },
         // The thirteen hierarchy requests plus MOD-10 M4's scope write (D6; not one of
         // `hierarchy::REQUEST_NAMES`, blueprint A-11) and the Secrets section's tree read (R1
@@ -8701,7 +8705,10 @@ mod tests {
                 component,
                 project: Some(ids::PROJECT_AGY),
             },
-            StoreRequest::RetireComponents(crate::component_host::Retire::Component(component)),
+            StoreRequest::RetireComponents(crate::component_host::Retire::Component {
+                workspace: ids::WORKSPACE_PLATFORM,
+                component,
+            }),
             StoreRequest::SyncComponentSecrets(crate::component_host::ComponentSync::Workspace(
                 ids::WORKSPACE_PLATFORM,
             )),

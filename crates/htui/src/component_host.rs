@@ -12,10 +12,14 @@
 //!   unmarked compose file, a port in use, a password that could not be read), which the store
 //!   loop answers as `Failed` with the sentence itself (B-11), as M2's requests. A read without
 //!   docker is still `Ok`: [`StatusRead::docker`] holds the sentence.
-//! - **Passwords** (D5) are env vars of the `up` only, never in an argv or a file. An instance's
-//!   home is Infisical for an own or project-only instance of a bound project, else the OS
-//!   keyring ([`PasswordVault`]). A home that cannot be read refuses; nothing is generated over
-//!   an unknown.
+//! - **Passwords** (D5, R-D1) are env vars of the `up` only, never in an argv or a file. Every
+//!   instance's home is the OS keyring ([`PasswordVault`], by workspace id and service); the
+//!   bound users' Infisical folders hold copies only, written by [`ComponentHost::sync_secrets`].
+//!   An empty home adopts the first copy, else one is generated; a home or copy that cannot be
+//!   read refuses, and nothing is generated over an unknown.
+//! - **A run's bring-up** (R-D2) answers [`BringUpError::Unavailable`] for what may pass (a docker
+//!   daemon out of reach, a docker or compose deadline, a keyring or an Infisical that cannot be
+//!   read), so the run is tried again, and [`BringUpError::Refused`] for the rest.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
@@ -47,7 +51,7 @@ use htui_orch::target::ops::OpsFuture;
 use htui_store::Writer;
 use zeroize::Zeroizing;
 
-use crate::components::{FilesOutcome, blocking, bound, folder_of, write_set_files};
+use crate::components::{FilesOutcome, PortProbe, blocking, folder_of, write_set_files};
 
 /// The five request names the host serves (plan D10), apart from M2's
 /// [`components::REQUEST_NAMES`](crate::components::REQUEST_NAMES).
@@ -110,6 +114,7 @@ impl PasswordVault for KeyringVault {
 pub struct MemoryVault {
     held: Mutex<BTreeMap<String, String>>,
     broken: Option<String>,
+    read_only: Option<String>,
 }
 
 #[cfg(any(test, feature = "testkit"))]
@@ -118,8 +123,17 @@ impl MemoryVault {
     #[must_use]
     pub fn broken(why: &str) -> Self {
         Self {
-            held: Mutex::default(),
             broken: Some(why.to_owned()),
+            ..Self::default()
+        }
+    }
+
+    /// A vault that reads (nothing) and refuses every write with `why`.
+    #[must_use]
+    pub fn read_only(why: &str) -> Self {
+        Self {
+            read_only: Some(why.to_owned()),
+            ..Self::default()
         }
     }
 
@@ -139,6 +153,7 @@ impl fmt::Debug for MemoryVault {
         f.debug_struct("MemoryVault")
             .field("held", &self.held().keys().cloned().collect::<Vec<_>>())
             .field("broken", &self.broken)
+            .field("read_only", &self.read_only)
             .finish()
     }
 }
@@ -160,7 +175,7 @@ impl PasswordVault for MemoryVault {
     }
 
     fn set(&self, workspace: WorkspaceId, service: &str, password: &str) -> Result<(), String> {
-        if let Some(why) = &self.broken {
+        if let Some(why) = self.broken.as_ref().or(self.read_only.as_ref()) {
             return Err(why.clone());
         }
         self.held
@@ -201,13 +216,21 @@ pub struct Toggled {
     pub told: String,
 }
 
-/// Which containers a retire removes, by label (plan D12).
+/// Which containers a retire removes, by label (plan D12), and the workspace whose compose lock
+/// it takes (C-L2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Retire {
     /// A removed component's: every instance of it.
-    Component(ComponentId),
+    Component {
+        /// The workspace it was in.
+        workspace: WorkspaceId,
+        /// The component.
+        component: ComponentId,
+    },
     /// A project's own instance of a component, after its use left own.
     Instance {
+        /// The component's workspace.
+        workspace: WorkspaceId,
         /// The component.
         component: ComponentId,
         /// The project.
@@ -215,8 +238,27 @@ pub enum Retire {
     },
     /// A deleted workspace's.
     Workspace(WorkspaceId),
-    /// A deleted project's: its own instances and its project-only components.
-    Project(ProjectId),
+    /// A deleted project's: its own instances and its project-only components (found by the
+    /// project's label, in whichever workspace they run).
+    Project {
+        /// The workspace it was deleted from.
+        workspace: WorkspaceId,
+        /// The project.
+        project: ProjectId,
+    },
+}
+
+impl Retire {
+    /// The workspace whose compose lock the retire takes.
+    #[must_use]
+    pub const fn workspace(&self) -> WorkspaceId {
+        match *self {
+            Self::Component { workspace, .. }
+            | Self::Instance { workspace, .. }
+            | Self::Workspace(workspace)
+            | Self::Project { workspace, .. } => workspace,
+        }
+    }
 }
 
 /// What a retire removed (plan D12).
@@ -224,8 +266,29 @@ pub enum Retire {
 pub struct RetireReport {
     /// The containers removed, by name.
     pub removed: Vec<String>,
-    /// The status line; a failure names the command that removes them by hand.
+    /// What the retire says; a failure names the command that removes them by hand.
     pub told: String,
+    /// Whether the containers could not be removed.
+    pub failed: bool,
+}
+
+impl RetireReport {
+    /// The status line (C-L6): `None` when nothing was removed and nothing failed, so the line a
+    /// write left stays.
+    #[must_use]
+    pub fn line(&self) -> Option<&str> {
+        (self.failed || !self.removed.is_empty()).then_some(self.told.as_str())
+    }
+}
+
+/// Whether `message`, a component request's refusal, only says that this build or mode runs no
+/// component host (`--demo`'s [`COMPONENTS_OFF`](crate::agent_worker::COMPONENTS_OFF), a loop
+/// without an agent runtime): the follow-up requests a write sends absorb those, and tell any
+/// other (C-L3).
+#[must_use]
+pub fn no_host(message: &str) -> bool {
+    message == crate::agent_worker::COMPONENTS_OFF
+        || message == crate::store_worker::NO_AGENT_RUNTIME
 }
 
 /// Whose component secrets a sync writes (plan D7).
@@ -258,6 +321,7 @@ pub struct ComponentHost {
     vault: Arc<dyn PasswordVault>,
     secrets: Option<Arc<dyn SecretSource>>,
     home: Option<PathBuf>,
+    probe: PortProbe,
     locks: Locks,
 }
 
@@ -287,8 +351,17 @@ impl ComponentHost {
             vault,
             secrets,
             home,
+            probe: PortProbe::real(),
             locks: Mutex::default(),
         }
+    }
+
+    /// This host with this box's ports probed by `probe` (C-L1): a fake in tests.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn with_probe(mut self, probe: PortProbe) -> Self {
+        self.probe = probe;
+        self
     }
 
     /// `workspace`'s instances as `docker compose ps` reports them, and its orphans (plan D4,
@@ -381,7 +454,7 @@ impl ComponentHost {
         let env = self
             .up_env(&set, &members, &[&instance])
             .await
-            .map_err(StoreError::Constraint)?;
+            .map_err(|err| StoreError::Constraint(err.to_string()))?;
         compose_up(&*self.compose, &target, &instance.services, &env)
             .await
             .map_err(compose_refusal)?;
@@ -447,31 +520,39 @@ impl ComponentHost {
         })
     }
 
-    /// Removes the containers `retire` names, by label (plan D12); named volumes stay. Needs no
+    /// Removes the containers `retire` names, by label (plan D12), under its workspace's compose
+    /// lock (C-L2), so no `up` of the workspace runs beside it; named volumes stay. Needs no
     /// store; without docker there is nothing to remove here. A failure is told with the
     /// command that removes them by hand.
     pub async fn retire(&self, retire: &Retire) -> RetireReport {
         let filters: Vec<(&str, String)> = match *retire {
-            Retire::Component(component) => vec![(LABEL_COMPONENT, component.to_string())],
-            Retire::Instance { component, project } => vec![
+            Retire::Component { component, .. } => vec![(LABEL_COMPONENT, component.to_string())],
+            Retire::Instance {
+                component, project, ..
+            } => vec![
                 (LABEL_COMPONENT, component.to_string()),
                 (LABEL_PROJECT, project.to_string()),
             ],
             Retire::Workspace(workspace) => vec![(LABEL_WORKSPACE, workspace.to_string())],
-            Retire::Project(project) => vec![(LABEL_PROJECT, project.to_string())],
+            Retire::Project { project, .. } => vec![(LABEL_PROJECT, project.to_string())],
         };
+        let lock = self.compose_lock(retire.workspace());
+        let _held = lock.lock().await;
         match remove_labelled(&*self.compose, &filters).await {
             Ok(removed) if removed.is_empty() => RetireReport {
                 removed,
                 told: "no container to remove".to_owned(),
+                failed: false,
             },
             Ok(removed) => RetireReport {
                 told: format!("removed {}", removed.join(", ")),
                 removed,
+                failed: false,
             },
             Err(ComposeError::NoDocker(why)) => RetireReport {
                 removed: Vec::new(),
                 told: format!("{why}: nothing to remove here"),
+                failed: false,
             },
             Err(err) => {
                 let labels: Vec<String> = filters
@@ -485,16 +566,18 @@ impl ComponentHost {
                          $(docker ps -aq {})`",
                         labels.join(" ")
                     ),
+                    failed: true,
                 }
             }
         }
     }
 
-    /// Ensures every password home of the workspace(s), then writes each bound member's
-    /// component secrets to its Infisical folder (plan D7): its run env, the passwords of the
-    /// instances it uses under their project variables, and the homes of its own instances.
-    /// [`ComponentSync::Project`] writes that project's folder only, in each of its workspaces.
-    /// Never a value in a line.
+    /// Ensures every password home of the workspace(s), under each workspace's compose lock
+    /// (C-M1: a start's password and the sync's are the same one), then writes each bound
+    /// member's component secrets to its Infisical folder at its current path (plan D7, R-D1):
+    /// its run env and the copies of the passwords of the instances it uses, its own included,
+    /// under their project variables. [`ComponentSync::Project`] writes that project's folder
+    /// only, in each of its workspaces. Never a value in a line.
     ///
     /// # Errors
     /// Whatever the store reports; a password or a write that fails is a line.
@@ -525,10 +608,17 @@ impl ComponentHost {
         for set in &sets {
             let members = bound_members(writer, set).await?;
             let mut passwords = BTreeMap::new();
-            for instance in instances(set) {
-                if instance.password.is_some() {
-                    let got = self.ensure_password(set, &members, &instance).await;
-                    passwords.insert(instance_key(&instance), (instance, got));
+            {
+                let lock = self.compose_lock(set.workspace_id);
+                let _held = lock.lock().await;
+                for instance in instances(set) {
+                    if instance.password.is_some() {
+                        let got = self
+                            .ensure_password(set, &members, &instance)
+                            .await
+                            .map_err(|err| err.to_string());
+                        passwords.insert(instance_key(&instance), (instance, got));
+                    }
                 }
             }
             for member in &members {
@@ -586,14 +676,6 @@ impl ComponentHost {
             let password = password_of(passwords, &instance).map_err(&fail)?;
             values.insert(var, password.as_str().to_owned());
         }
-        for (instance, _) in passwords.values() {
-            if instance.owner() == Some(member.id)
-                && let Some(spec) = &instance.password
-            {
-                let password = password_of(passwords, instance).map_err(&fail)?;
-                values.insert(spec.var.clone(), password.as_str().to_owned());
-            }
-        }
         let provider = self.provider().await.map_err(&fail)?;
         let report = provider
             .write_values(&scope, &ResolvedSecrets::new(values))
@@ -606,55 +688,42 @@ impl ComponentHost {
         ))
     }
 
-    /// The instance's password from its home, made once (plan D5). An own or project-only
-    /// instance of a bound project (in `members`) keeps it in that project's Infisical folder,
-    /// under [`InstancePassword::var`](htui_core::instance::InstancePassword::var); every other
-    /// in the keyring, which adopts the first copy its bound users' folders hold before
-    /// generating. A home or copy that cannot be read refuses (R-SEC-4).
+    /// The instance's password from its home, made once (plan D5, R-D1). Every instance's home is
+    /// the OS keyring ([`PasswordVault`], by the workspace's id and the service, never a slug):
+    /// an empty home adopts the first copy its bound users' folders hold under
+    /// [`InstancePassword::project_var`](htui_core::instance::InstancePassword::project_var), in
+    /// position order, else a fresh one is generated. The write is create-only: a value stored
+    /// meanwhile wins and is returned (C-M1). Infisical gets copies from [`Self::sync_secrets`]
+    /// only.
+    ///
+    /// # Errors
+    /// A home or copy that cannot be read refuses and nothing is generated (R-SEC-4):
+    /// [`BringUpError::Unavailable`] when the keyring or Infisical cannot be reached for now,
+    /// [`BringUpError::Refused`] for a write the keyring refused, a binding that does not parse
+    /// or an Infisical that refuses the read.
     async fn ensure_password(
         &self,
         set: &WorkspaceComponents,
         members: &[Project],
         instance: &Instance,
-    ) -> Result<Zeroizing<String>, String> {
+    ) -> Result<Zeroizing<String>, BringUpError> {
         let label = instance.label(set);
-        let unreadable = |why: String| {
-            format!("the password of {label} could not be read, so none was made: {why}")
-        };
-        let unstored = |why: String| format!("the password of {label} could not be stored: {why}");
         let (Some(password), Some(service)) = (&instance.password, instance.services.first())
         else {
-            return Err(format!("{label} has no password"));
+            return Err(BringUpError::Refused(format!("{label} has no password")));
         };
-        let owner = instance
-            .owner()
-            .and_then(|owner| members.iter().find(|member| member.id == owner));
-        if let Some(owner) = owner
-            && let Some(scope) = folder_scope(set, owner).map_err(unreadable)?
-        {
-            let provider = self.provider().await.map_err(unreadable)?;
-            if let Some(found) = read_key(&*provider, &scope, &password.var)
-                .await
-                .map_err(unreadable)?
-            {
-                return Ok(found);
-            }
-            let fresh = Zeroizing::new(generate_password());
-            let values = ResolvedSecrets::new(BTreeMap::from([(
-                password.var.clone(),
-                fresh.as_str().to_owned(),
-            )]));
-            provider
-                .write_values(&scope, &values)
-                .await
-                .map_err(|err| unstored(err.to_string()))?;
-            return Ok(fresh);
-        }
         let workspace = set.workspace_id;
+        let read_label = label.clone();
         if let Some(found) = self
-            .vault_call(move |vault, service| vault.get(workspace, service), service)
-            .await
-            .map_err(unreadable)?
+            .vault_call(
+                move |vault, service| {
+                    vault
+                        .get(workspace, service)
+                        .map_err(|why| BringUpError::Unavailable(unreadable(&read_label, &why)))
+                },
+                service,
+            )
+            .await?
         {
             return Ok(found);
         }
@@ -664,40 +733,58 @@ impl ComponentHost {
                 let Some(member) = members.iter().find(|member| member.id == user) else {
                     continue;
                 };
-                let Some(scope) = folder_scope(set, member).map_err(unreadable)? else {
+                let Some(scope) = folder_scope(set, member)
+                    .map_err(|why| BringUpError::Refused(unreadable(&label, &why)))?
+                else {
                     continue;
                 };
-                let provider = self.provider().await.map_err(unreadable)?;
+                let Some(source) = &self.secrets else {
+                    return Err(BringUpError::Refused(unreadable(&label, NO_IDENTITY)));
+                };
+                let provider = source
+                    .provider()
+                    .await
+                    .map_err(|err| copy_unreadable(&label, &err))?;
                 adopted = read_key(&*provider, &scope, var)
                     .await
-                    .map_err(unreadable)?;
+                    .map_err(|err| copy_unreadable(&label, &err))?;
                 if adopted.is_some() {
                     break;
                 }
             }
         }
         let chosen = adopted.unwrap_or_else(|| Zeroizing::new(generate_password()));
-        let value = chosen.clone();
         self.vault_call(
-            move |vault, service| vault.set(workspace, service, &value),
+            move |vault, service| {
+                if let Some(theirs) = vault
+                    .get(workspace, service)
+                    .map_err(|why| BringUpError::Unavailable(unreadable(&label, &why)))?
+                {
+                    return Ok(theirs);
+                }
+                vault.set(workspace, service, &chosen).map_err(|why| {
+                    BringUpError::Refused(format!(
+                        "the password of {label} could not be stored: {why}"
+                    ))
+                })?;
+                Ok(chosen)
+            },
             service,
         )
         .await
-        .map_err(unstored)?;
-        Ok(chosen)
     }
 
-    /// `call` on the vault under `spawn_blocking` (`R-NF-3`).
+    /// `call` on the vault under `spawn_blocking` (`R-NF-3`); a vault task that panicked refuses.
     async fn vault_call<T: Send + 'static>(
         &self,
-        call: impl FnOnce(&dyn PasswordVault, &str) -> Result<T, String> + Send + 'static,
+        call: impl FnOnce(&dyn PasswordVault, &str) -> Result<T, BringUpError> + Send + 'static,
         service: &str,
-    ) -> Result<T, String> {
+    ) -> Result<T, BringUpError> {
         let vault = Arc::clone(&self.vault);
         let service = service.to_owned();
         blocking(move || call(&*vault, &service))
             .await
-            .map_err(|err| err.to_string())?
+            .map_err(|err| BringUpError::Refused(err.to_string()))?
     }
 
     /// This box's Infisical provider, or why there is none.
@@ -714,7 +801,7 @@ impl ComponentHost {
         set: &WorkspaceComponents,
         members: &[Project],
         instances: &[&Instance],
-    ) -> Result<Vec<(String, Zeroizing<String>)>, String> {
+    ) -> Result<Vec<(String, Zeroizing<String>)>, BringUpError> {
         let mut env = Vec::new();
         for instance in instances {
             if let Some(password) = &instance.password {
@@ -743,7 +830,8 @@ impl ComponentHost {
         if wanted.is_empty() {
             return Ok(());
         }
-        let taken = blocking(move || wanted.into_iter().find(|(port, _)| bound(*port)))
+        let probe = self.probe.clone();
+        let taken = blocking(move || wanted.into_iter().find(|(port, _)| probe.bound(*port)))
             .await
             .map_err(|err| err.to_string())?;
         match taken {
@@ -772,8 +860,9 @@ impl ComponentHost {
     }
 
     /// D11 for a run (plan D9): every instance of the run's project that is not up, in one
-    /// `up`, each required up after; answers the run's layer.
-    async fn bring_up(&self, req: &BringUp<'_>) -> Result<ComponentsUp, String> {
+    /// `up`, each required up after; answers the run's layer. R-D2: what may pass is
+    /// [`BringUpError::Unavailable`] ([`compose_failure`], [`Self::ensure_password`]).
+    async fn bring_up(&self, req: &BringUp<'_>) -> Result<ComponentsUp, BringUpError> {
         let set = req.set;
         let workspace = set.workspace_id;
         let home = self.home();
@@ -783,20 +872,22 @@ impl ComponentHost {
             .or_else(|| home.and_then(|home| workspace_folder(&set.workspace_slug, None, home)));
         let files = write_set_files(set, folder.as_deref(), home).await;
         if let Some(told) = files_refusal(&files, home) {
-            return Err(told);
+            return Err(BringUpError::Refused(told));
         }
         let lock = self.compose_lock(workspace);
         let _held = lock.lock().await;
         let target = compose_target(workspace, folder.as_deref());
         let rows = compose_ps(&*self.compose, &target)
             .await
-            .map_err(|err| err.to_string())?;
+            .map_err(compose_failure)?;
         let down: Vec<&Instance> = req
             .instances
             .iter()
             .filter(|instance| !instance_state(instance, &rows).is_up())
             .collect();
-        self.check_ports(set, &down, &rows).await?;
+        self.check_ports(set, &down, &rows)
+            .await
+            .map_err(BringUpError::Refused)?;
         let mut secrets = BTreeMap::new();
         let mut env = Vec::new();
         for instance in req.instances {
@@ -818,14 +909,17 @@ impl ComponentHost {
                 .collect();
             compose_up(&*self.compose, &target, &services, &env)
                 .await
-                .map_err(|err| err.to_string())?;
+                .map_err(compose_failure)?;
             let rows = compose_ps(&*self.compose, &target)
                 .await
-                .map_err(|err| err.to_string())?;
+                .map_err(compose_failure)?;
             for instance in &down {
                 let state = instance_state(instance, &rows);
                 if !state.is_up() {
-                    return Err(did_not_come_up(&instance.label(set), state));
+                    return Err(BringUpError::Refused(did_not_come_up(
+                        &instance.label(set),
+                        state,
+                    )));
                 }
             }
         }
@@ -863,6 +957,37 @@ fn compose_target(workspace: WorkspaceId, folder: Option<&Path>) -> ComposeTarge
 /// A compose failure as a start's or stop's refusal.
 fn compose_refusal(err: ComposeError) -> StoreError {
     StoreError::Constraint(err.to_string())
+}
+
+/// R-D2: a compose failure of a run's bring-up: a daemon out of reach or a deadline passed may
+/// pass ([`BringUpError::Unavailable`]); no docker, no compose plugin or a failed verb refuse.
+fn compose_failure(err: ComposeError) -> BringUpError {
+    match err {
+        ComposeError::Unreachable(_) | ComposeError::TimedOut(_) => {
+            BringUpError::Unavailable(err.to_string())
+        }
+        ComposeError::NoDocker(_)
+        | ComposeError::NoCompose
+        | ComposeError::Spawn(_)
+        | ComposeError::Failed { .. } => BringUpError::Refused(err.to_string()),
+    }
+}
+
+/// What a password that could not be read is refused with: nothing was made over it.
+fn unreadable(label: &str, why: &str) -> String {
+    format!("the password of {label} could not be read, so none was made: {why}")
+}
+
+/// R-D2: a copy that could not be read from Infisical: an Infisical out of reach for now (no
+/// answer, a login cooling down after one, a rate limit) may pass; any other answer refuses.
+fn copy_unreadable(label: &str, err: &SecretError) -> BringUpError {
+    let sentence = unreadable(label, &err.to_string());
+    match err {
+        SecretError::Unreachable { .. }
+        | SecretError::LoginCoolingDown { .. }
+        | SecretError::RateLimited { .. } => BringUpError::Unavailable(sentence),
+        _ => BringUpError::Refused(sentence),
+    }
 }
 
 /// D11: `None` when the files let compose run (written, the compose file htui's own); else the
@@ -961,7 +1086,7 @@ async fn read_key(
     provider: &dyn SecretProvider,
     scope: &SecretScope,
     key: &str,
-) -> Result<Option<Zeroizing<String>>, String> {
+) -> Result<Option<Zeroizing<String>>, SecretError> {
     match provider.resolve(scope).await {
         Ok(values) => Ok(values
             .as_map()
@@ -969,7 +1094,7 @@ async fn read_key(
             .filter(|value| !value.is_empty())
             .map(|value| Zeroizing::new(value.clone()))),
         Err(SecretError::PathNotFound { .. }) => Ok(None),
-        Err(err) => Err(err.to_string()),
+        Err(err) => Err(err),
     }
 }
 
@@ -1068,8 +1193,7 @@ impl ComponentOps for LocalComponents {
         &'a self,
         req: &'a BringUp<'a>,
     ) -> OpsFuture<'a, Result<ComponentsUp, BringUpError>> {
-        // MOD-117 M3 R-D2: every failure refuses until the host tells the passing ones apart.
-        Box::pin(async move { self.0.bring_up(req).await.map_err(BringUpError::Refused) })
+        Box::pin(self.0.bring_up(req))
     }
 }
 
@@ -1102,6 +1226,7 @@ mod tests {
     };
     use htui_orch::components::{
         BringUp, ComponentOps as _, ComposeCall, ComposeCli, ComposeError, did_not_come_up,
+        port_in_use,
     };
     use htui_orch::fake::FakeCompose;
     use htui_orch::target::ops::OpsFuture;
@@ -1111,7 +1236,7 @@ mod tests {
         ComponentHost, ComponentSync, KeyringVault, LocalComponents, MemoryVault, PasswordVault,
         REQUEST_NAMES, Retire,
     };
-    use crate::components::{ComponentsChange, serve_with_home};
+    use crate::components::{ComponentsChange, PortProbe, serve_with_home};
     use crate::store_worker::{StoreReply, StoreRequest};
 
     const SCOPE: &str = r#"{"project_id":"p1","environment":"dev","path":"/"}"#;
@@ -1302,6 +1427,14 @@ mod tests {
             self.compose
                 .env_of(index, var)
                 .unwrap_or_else(|| panic!("the up passed {var}"))
+        }
+    }
+
+    /// A retire of Platform's `component`.
+    fn retire_component(component: ComponentId) -> Retire {
+        Retire::Component {
+            workspace: ids::WORKSPACE_PLATFORM,
+            component,
         }
     }
 
@@ -1529,10 +1662,11 @@ mod tests {
         );
     }
 
-    /// D5: a bound project's own instance keeps its password in its Infisical folder, under its
-    /// service's variable; the keyring is not touched.
+    /// R-D1: a bound project's own instance has its home in the keyring like every other; a start
+    /// writes no Infisical folder, and the sync writes the copy to the owner's folder under its
+    /// project variable, never under the compose variable.
     #[tokio::test]
-    async fn a_bound_projects_own_instance_keeps_its_password_in_infisical() {
+    async fn a_bound_projects_own_instance_keeps_a_copy_in_infisical_and_its_home_in_the_keyring() {
         let bench = Bench::new();
         let db = bench.add("postgres", "db").await;
         bench.set_use(db.id, ids::PROJECT_AGY, UseChoice::Own).await;
@@ -1540,6 +1674,7 @@ mod tests {
         let set = bench.set().await;
         let own = instance_for(&set, db.id, Some(ids::PROJECT_AGY)).expect("agy's own");
         let var = own.password.as_ref().expect("postgres has one").var.clone();
+        let service = own.services[0].clone();
 
         let toggled = bench
             .host()
@@ -1549,11 +1684,95 @@ mod tests {
 
         assert_eq!(toggled.of, InstanceOf::Own(ids::PROJECT_AGY));
         let password = bench.up_env(&var);
-        let written = bench
-            .provider
-            .written(&bench.scope_of(ids::PROJECT_AGY).await);
-        assert_eq!(written.get(&var), Some(&password));
-        assert!(bench.vault.held().is_empty());
+        assert_eq!(
+            bench
+                .vault
+                .held()
+                .get(&format!("{}/{service}", ids::WORKSPACE_PLATFORM)),
+            Some(&password)
+        );
+        let scope = bench.scope_of(ids::PROJECT_AGY).await;
+        assert!(bench.provider.written(&scope).is_empty());
+
+        let report = bench
+            .host()
+            .sync_secrets(
+                &bench.writer(),
+                &ComponentSync::Workspace(ids::WORKSPACE_PLATFORM),
+            )
+            .await
+            .expect("synced");
+
+        assert!(!report.failed, "{report:?}");
+        let written = bench.provider.written(&scope);
+        assert_eq!(written.get("PGPASSWORD"), Some(&password));
+        assert_eq!(written.get(&var), None, "the compose variable is no copy");
+    }
+
+    /// R-D1: the home is keyed by the workspace's id, so a slug rename between two starts keeps
+    /// the password; the sync writes its copy to the folder the new slug names.
+    #[tokio::test]
+    async fn a_rename_keeps_the_password() {
+        use htui_core::model::WorkspacePatch;
+        use htui_core::store::WriteStore as _;
+
+        let bench = Bench::new();
+        let db = bench.add("postgres", "db").await;
+        bench.bind(ids::PROJECT_AGY);
+        let host = bench.host();
+        host.start(&bench.writer(), db.id, None, None)
+            .await
+            .expect("started");
+        let first = bench.up_env(&password_var("db"));
+        let old = bench.scope_of(ids::PROJECT_AGY).await;
+
+        let row = bench
+            .mem
+            .workspace(ids::WORKSPACE_PLATFORM)
+            .await
+            .expect("a memory read")
+            .expect("Platform");
+        bench
+            .mem
+            .update_workspace(
+                ids::WORKSPACE_PLATFORM,
+                row.updated_at,
+                WorkspacePatch {
+                    slug: Some("renamed".to_owned()),
+                    ..WorkspacePatch::default()
+                },
+            )
+            .await
+            .expect("the rename");
+        std::fs::create_dir_all(bench.home.path().join("workspaces").join("renamed"))
+            .expect("the renamed folder");
+        host.start(&bench.writer(), db.id, None, None)
+            .await
+            .expect("started again");
+        let ups: Vec<usize> = bench
+            .compose
+            .calls()
+            .iter()
+            .enumerate()
+            .filter(|(_, call)| call.verb == "up")
+            .map(|(index, _)| index)
+            .collect();
+        assert_eq!(ups.len(), 2);
+        assert_eq!(
+            bench.compose.env_of(ups[1], &password_var("db")),
+            Some(first.clone())
+        );
+
+        host.sync_secrets(
+            &bench.writer(),
+            &ComponentSync::Workspace(ids::WORKSPACE_PLATFORM),
+        )
+        .await
+        .expect("synced");
+
+        let new = bench.scope_of(ids::PROJECT_AGY).await;
+        assert_ne!(new.path(), old.path());
+        assert_eq!(bench.provider.written(&new).get("PGPASSWORD"), Some(&first));
     }
 
     /// D5: an empty keyring home adopts the copy a bound user's folder holds, so boxes sharing
@@ -1655,7 +1874,6 @@ mod tests {
             .find(|port| port.container == "ui")
             .expect("the console's port")
             .host;
-        let _held = TcpListener::bind((Ipv4Addr::LOCALHOST, ui)).expect("the port is free");
         bench.compose.answer(
             "ps",
             ok(&[
@@ -1667,6 +1885,7 @@ mod tests {
 
         bench
             .host()
+            .with_probe(PortProbe::holding([ui]))
             .start(&bench.writer(), cloud.id, None, None)
             .await
             .expect("started: the console's port is its own");
@@ -1857,9 +2076,11 @@ mod tests {
             ok(r#"{"ID":"a1","Names":"htui-x-db-1","Labels":"htui.component=c"}"#),
         );
 
-        let report = bench.host().retire(&Retire::Component(id)).await;
+        let report = bench.host().retire(&retire_component(id)).await;
 
         assert_eq!(report.removed, ["htui-x-db-1"]);
+        assert!(!report.failed);
+        assert_eq!(report.line(), Some("removed htui-x-db-1"));
         assert_eq!(report.told, "removed htui-x-db-1");
         let calls = bench.compose.calls();
         assert!(
@@ -1882,6 +2103,8 @@ mod tests {
             "{}",
             report.told
         );
+        assert!(!report.failed);
+        assert_eq!(report.line(), None, "C-L6: nothing removed, nothing said");
 
         // A failure names the command that removes them by hand.
         let bench = Bench::new();
@@ -1893,7 +2116,9 @@ mod tests {
                 ..ExecOutput::default()
             }),
         );
-        let report = bench.host().retire(&Retire::Component(id)).await;
+        let report = bench.host().retire(&retire_component(id)).await;
+        assert!(report.failed);
+        assert_eq!(report.line(), Some(report.told.as_str()));
         assert!(report.told.contains("docker rm -f"), "{}", report.told);
         assert!(
             report.told.contains(&format!("label=htui.component={id}")),
@@ -1922,7 +2147,10 @@ mod tests {
 
         let report = bench
             .host()
-            .retire(&Retire::Project(ids::PROJECT_AGY))
+            .retire(&Retire::Project {
+                workspace: ids::WORKSPACE_PLATFORM,
+                project: ids::PROJECT_AGY,
+            })
             .await;
 
         assert_eq!(report.removed, ["htui-x-cache-1"]);
@@ -2187,6 +2415,333 @@ mod tests {
         assert!(matches!(read, Ok(StoreReply::WorkspaceComponents(_))));
         gated.gate.add_permits(8);
         start.await.expect("joined").expect("started");
+    }
+
+    /// C-M1: a sync waits for the workspace's compose lock a start holds, so both read the
+    /// one password the start stored: the `up`, the keyring and the copy agree.
+    #[tokio::test]
+    async fn a_sync_and_a_start_agree_on_one_password() {
+        let bench = Bench::new();
+        let db = bench.add("postgres", "db").await;
+        bench.bind(ids::PROJECT_AGY);
+        let gated = Arc::new(Gated::new());
+        let host = Arc::new(bench.host_over(gated.clone(), Some(bench.source())));
+
+        let start = tokio::spawn({
+            let (host, writer) = (Arc::clone(&host), bench.writer());
+            async move { host.start(&writer, db.id, None, None).await }
+        });
+        gated.ups_reached(1).await;
+        let sync = tokio::spawn({
+            let (host, writer) = (Arc::clone(&host), bench.writer());
+            async move {
+                host.sync_secrets(&writer, &ComponentSync::Workspace(ids::WORKSPACE_PLATFORM))
+                    .await
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!sync.is_finished(), "the sync waits for the start's lock");
+        gated.gate.add_permits(8);
+        start.await.expect("joined").expect("started");
+        let report = sync.await.expect("joined").expect("synced");
+
+        assert!(!report.failed, "{report:?}");
+        let index = gated
+            .inner
+            .calls()
+            .iter()
+            .position(|call| call.verb == "up")
+            .expect("an up");
+        let up = gated
+            .inner
+            .env_of(index, &password_var("db"))
+            .expect("the up's password");
+        assert_eq!(
+            bench.vault.held().values().collect::<Vec<_>>(),
+            [&up]
+        );
+        assert_eq!(
+            bench
+                .provider
+                .written(&bench.scope_of(ids::PROJECT_AGY).await)
+                .get("PGPASSWORD"),
+            Some(&up)
+        );
+    }
+
+    /// A vault whose first read finds nothing and then holds `theirs`, as when another process
+    /// stored a password between this host's read and its write.
+    #[derive(Debug, Default)]
+    struct Appearing {
+        inner: MemoryVault,
+        reads: AtomicUsize,
+        sets: AtomicUsize,
+    }
+
+    impl PasswordVault for Appearing {
+        fn get(
+            &self,
+            workspace: htui_core::model::WorkspaceId,
+            service: &str,
+        ) -> Result<Option<zeroize::Zeroizing<String>>, String> {
+            let got = self.inner.get(workspace, service);
+            if self.reads.fetch_add(1, Ordering::SeqCst) == 0 {
+                self.inner.set(workspace, service, "theirs")?;
+            }
+            got
+        }
+
+        fn set(
+            &self,
+            workspace: htui_core::model::WorkspaceId,
+            service: &str,
+            password: &str,
+        ) -> Result<(), String> {
+            self.sets.fetch_add(1, Ordering::SeqCst);
+            self.inner.set(workspace, service, password)
+        }
+    }
+
+    /// C-M1: the keyring write is create-only: a value that appeared since the first read wins,
+    /// is used and is never overwritten.
+    #[tokio::test]
+    async fn a_password_that_appears_meanwhile_wins() {
+        let bench = Bench::new();
+        let db = bench.add("postgres", "db").await;
+        let vault = Arc::new(Appearing::default());
+        let host = ComponentHost::new(
+            bench.compose.clone(),
+            vault.clone(),
+            Some(bench.source()),
+            Some(bench.home.path().to_path_buf()),
+        );
+
+        host.start(&bench.writer(), db.id, None, None)
+            .await
+            .expect("started");
+
+        assert_eq!(bench.up_env(&password_var("db")), "theirs");
+        assert_eq!(vault.sets.load(Ordering::SeqCst), 0);
+        assert_eq!(vault.inner.held().values().collect::<Vec<_>>(), ["theirs"]);
+    }
+
+    /// The Platform `htui` project's bring-up over `host`, with `members` as its bound users.
+    async fn bring_up_over(
+        bench: &Bench,
+        host: ComponentHost,
+        members: &[Project],
+    ) -> Result<htui_orch::components::ComponentsUp, super::BringUpError> {
+        let set = bench.set().await;
+        let project = bench.project(ids::PROJECT_HTUI).await;
+        let instances = project_instances(&set, project.id);
+        LocalComponents::new(Arc::new(host))
+            .bring_up(&BringUp {
+                run: htui_core::model::RunId::new(),
+                project: &project,
+                set: &set,
+                instances: &instances,
+                members,
+                folder_row: None,
+            })
+            .await
+    }
+
+    #[track_caller]
+    fn unavailable<T: std::fmt::Debug>(answer: Result<T, super::BringUpError>) -> String {
+        match answer {
+            Err(super::BringUpError::Unavailable(sentence)) => sentence,
+            other => panic!("expected Unavailable, not {other:?}"),
+        }
+    }
+
+    #[track_caller]
+    fn refused_up<T: std::fmt::Debug>(answer: Result<T, super::BringUpError>) -> String {
+        match answer {
+            Err(super::BringUpError::Refused(sentence)) => sentence,
+            other => panic!("expected Refused, not {other:?}"),
+        }
+    }
+
+    /// R-D2: a docker daemon that cannot be reached is passing: the run is retried.
+    #[tokio::test]
+    async fn bring_up_without_a_daemon_is_unavailable() {
+        let bench = Bench::new();
+        let _db = bench.add("postgres", "db").await;
+        let down = htui_agent::docker::docker_unreachable("Cannot connect to the Docker daemon");
+        bench
+            .compose
+            .answer("ps", Err(ComposeError::Unreachable(down.clone())));
+
+        let sentence = unavailable(bring_up_over(&bench, bench.host(), &[]).await);
+
+        assert_eq!(sentence, down);
+        assert!(!bench.verbs().contains(&"up"));
+    }
+
+    /// R-D2: a compose call past its deadline is passing.
+    #[tokio::test]
+    async fn bring_up_past_a_compose_deadline_is_unavailable() {
+        let bench = Bench::new();
+        let _db = bench.add("postgres", "db").await;
+        bench.compose.answer("ps", ok(""));
+        bench.compose.answer(
+            "up",
+            Err(ComposeError::TimedOut(
+                "`docker compose up` timed out".to_owned(),
+            )),
+        );
+
+        let sentence = unavailable(bring_up_over(&bench, bench.host(), &[]).await);
+
+        assert!(sentence.contains("timed out"), "{sentence}");
+    }
+
+    /// R-D2: a keyring that cannot be read is passing; nothing is generated, nothing is up.
+    #[tokio::test]
+    async fn bring_up_with_an_unreadable_keyring_is_unavailable() {
+        let bench = Bench::with(
+            FakeCompose::new(),
+            MemoryVault::broken("the keyring is locked"),
+        );
+        let _db = bench.add("postgres", "db").await;
+
+        let sentence = unavailable(bring_up_over(&bench, bench.host(), &[]).await);
+
+        assert!(sentence.contains("the keyring is locked"), "{sentence}");
+        assert!(!bench.verbs().contains(&"up"));
+    }
+
+    /// R-D2: an Infisical that cannot be reached while looking for a copy is passing; nothing is
+    /// generated.
+    #[tokio::test]
+    async fn bring_up_with_infisical_unreachable_is_unavailable() {
+        let bench = Bench::new();
+        let _db = bench.add("postgres", "db").await;
+        bench.bind(ids::PROJECT_AGY);
+        let agy = bench.project(ids::PROJECT_AGY).await;
+        let down: Arc<dyn SecretSource> = Arc::new(FakeSecretSource::new(Arc::new(
+            FakeSecretProvider::failing(SecretError::Unreachable {
+                endpoint: "/api/v4/secrets",
+                cause: "connection refused".to_owned(),
+            }),
+        )));
+        let host = bench.host_over(bench.compose.clone(), Some(down));
+
+        let sentence = unavailable(bring_up_over(&bench, host, std::slice::from_ref(&agy)).await);
+
+        assert!(sentence.contains("connection refused"), "{sentence}");
+        assert!(bench.vault.held().is_empty());
+        assert!(!bench.verbs().contains(&"up"));
+    }
+
+    /// R-D2: no docker installed refuses the run.
+    #[tokio::test]
+    async fn bring_up_without_docker_is_refused() {
+        let bench = Bench::with(FakeCompose::missing(), MemoryVault::default());
+        let _db = bench.add("postgres", "db").await;
+
+        let sentence = refused_up(bring_up_over(&bench, bench.host(), &[]).await);
+
+        assert_eq!(
+            sentence,
+            htui_agent::docker::no_docker_cli("no `docker` on PATH")
+        );
+    }
+
+    /// R-D2: a port in use refuses the run (over a fake probe, C-L1).
+    #[tokio::test]
+    async fn bring_up_on_a_port_in_use_is_refused() {
+        let bench = Bench::new();
+        let db = bench.add("postgres", "db").await;
+        let port = db.ports[0].host;
+        let host = bench.host().with_probe(PortProbe::holding([port]));
+
+        let sentence = refused_up(bring_up_over(&bench, host, &[]).await);
+
+        assert_eq!(sentence, port_in_use(port, "db"));
+        assert!(!bench.verbs().contains(&"up"));
+    }
+
+    /// R-D2: a keyring that refuses the write refuses the run: retrying would not store it.
+    #[tokio::test]
+    async fn bring_up_whose_password_cannot_be_stored_is_refused() {
+        let bench = Bench::with(
+            FakeCompose::new(),
+            MemoryVault::read_only("the keyring refused the item"),
+        );
+        let _db = bench.add("postgres", "db").await;
+
+        let sentence = refused_up(bring_up_over(&bench, bench.host(), &[]).await);
+
+        assert!(sentence.contains("could not be stored"), "{sentence}");
+        assert!(
+            sentence.contains("the keyring refused the item"),
+            "{sentence}"
+        );
+        assert!(!bench.verbs().contains(&"up"));
+    }
+
+    /// C-L2: a retire takes its workspace's compose lock, so it never runs beside an `up`.
+    #[tokio::test]
+    async fn a_retire_waits_for_the_workspaces_compose_lock() {
+        let bench = Bench::new();
+        let db = bench.add("postgres", "db").await;
+        let gated = Arc::new(Gated::new());
+        let host = Arc::new(bench.host_over(gated.clone(), Some(bench.source())));
+
+        let start = tokio::spawn({
+            let (host, writer) = (Arc::clone(&host), bench.writer());
+            async move { host.start(&writer, db.id, None, None).await }
+        });
+        gated.ups_reached(1).await;
+        let retire = tokio::spawn({
+            let host = Arc::clone(&host);
+            async move { host.retire(&retire_component(db.id)).await }
+        });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            !retire.is_finished(),
+            "the retire waits for the start's lock"
+        );
+        assert!(
+            !gated
+                .inner
+                .calls()
+                .iter()
+                .any(|call| call.verb == "ps-labels"),
+            "nothing was listed beside the up"
+        );
+        gated.gate.add_permits(8);
+        start.await.expect("joined").expect("started");
+        let report = retire.await.expect("joined");
+
+        assert_eq!(gated.most.load(Ordering::SeqCst), 1);
+        assert!(!report.failed, "{report:?}");
+    }
+
+    /// C-L1: the host's port check goes through its probe: a port the fake holds refuses with the
+    /// sentence the real-bind test pins.
+    #[tokio::test]
+    async fn the_port_check_uses_the_hosts_probe() {
+        let bench = Bench::new();
+        let db = bench.add("postgres", "db").await;
+        let port = db.ports[0].host;
+
+        let sentence = refusal(
+            bench
+                .host()
+                .with_probe(PortProbe::holding([port]))
+                .start(&bench.writer(), db.id, None, None)
+                .await,
+        );
+
+        assert_eq!(sentence, format!("port {port} of db is in use on this box"));
+        bench
+            .host()
+            .with_probe(PortProbe::holding([]))
+            .start(&bench.writer(), db.id, None, None)
+            .await
+            .expect("nothing held: started");
     }
 
     /// D5: the OS keyring vault round-trips through the fake keyring.

@@ -1576,6 +1576,10 @@ impl SecretsSection {
                 self.checking = None;
             }
             self.refuse(message.to_owned());
+        } else if request == SYNC_COMPONENT_SECRETS && !crate::component_host::no_host(message) {
+            // MOD-117 M3 C-L3: the binding stands either way; a sync refused for want of a host
+            // (`--demo`, no runtime) is absorbed, any other refusal is said on the status line.
+            ctx.emit(Action::Error(format!("{request}: {message}")));
         }
     }
 }
@@ -1727,7 +1731,8 @@ impl SettingsSection for SecretsSection {
     }
 
     /// MOD-117 M3 D7: a refused sync (no component host: `--demo`, a harness without a
-    /// runtime) has nothing to add to the binding it followed, which stands.
+    /// runtime) has nothing to add to the binding it followed, which stands; C-L3: any other
+    /// refusal of it is said by [`Self::on_failed`].
     fn absorbs_failure(&self, request: &str) -> bool {
         request == SYNC_COMPONENT_SECRETS
     }
@@ -1880,6 +1885,39 @@ mod tests {
             [LINE]
         );
         assert!(section.absorbs_failure(SYNC_COMPONENT_SECRETS));
+    }
+
+    /// MOD-117 M3 C-L3: a sync refused for want of a host is absorbed; any other refusal of it
+    /// goes to the status line.
+    #[tokio::test]
+    async fn only_a_hostless_sync_refusal_is_absorbed() {
+        let bench = crate::testkit::SectionBench::new().await;
+        let mut section = SecretsSection::new();
+        let _ = bench.drained();
+        for message in [
+            crate::agent_worker::COMPONENTS_OFF,
+            crate::store_worker::NO_AGENT_RUNTIME,
+        ] {
+            bench.reply(
+                &mut section,
+                &StoreReply::Failed {
+                    request: SYNC_COMPONENT_SECRETS,
+                    message: message.to_owned(),
+                },
+            );
+        }
+        assert!(bench.errors().is_empty());
+        bench.reply(
+            &mut section,
+            &StoreReply::Failed {
+                request: SYNC_COMPONENT_SECRETS,
+                message: "the components need the database".to_owned(),
+            },
+        );
+        assert_eq!(
+            bench.errors(),
+            ["sync_component_secrets: the components need the database"]
+        );
     }
 
     /// MOD-117 M3 D7: a stale binding write wrote nothing, so nothing is synced.
