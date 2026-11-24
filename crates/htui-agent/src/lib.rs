@@ -128,6 +128,8 @@ pub mod prompt_bridge;
 pub mod record;
 pub mod registry;
 pub mod replay;
+pub mod shell;
+pub mod ssh;
 pub mod target_channel;
 pub mod tools;
 

@@ -9,10 +9,13 @@
 //! from an offset; stdout is a tail or a fresh private file with a byte cap; stderr is always a
 //! tail; a deadline kills the command.
 //!
-//! Two implementations: [`StandInChannel`] (feature `test-support`), which runs the argv on this
-//! box under a throwaway `home`, and [`DockerChannel`](crate::docker::channel::DockerChannel)
-//! (MOD-44), which runs it in a container through `docker exec`. Both run their child through
-//! the same private supervision (`supervise`).
+//! Three implementations: [`StandInChannel`] (feature `test-support`), which runs the argv on
+//! this box under a throwaway `home`; [`DockerChannel`](crate::docker::channel::DockerChannel)
+//! (MOD-44), which runs it in a container through `docker exec`; and
+//! [`SshChannel`](crate::ssh::channel::SshChannel) (MOD-131), which runs it on another machine
+//! through `ssh`. All run their child through the same private supervision (`supervise`); the
+//! two remote ones share their wrapper's started line and kill script ([`STARTED`],
+//! [`KILL_SCRIPT`]).
 
 use std::fmt;
 use std::future::Future;
@@ -149,8 +152,9 @@ pub enum ChannelError {
 ///   failures, and the docker CLI exits non-zero for a missing or stopped container; passed
 ///   through, a caller would read `Some(1)` with empty stdout as `git`'s answer. The docker
 ///   channel tells docker's own lines from a command's with
-///   [`docker::cli::classify`](crate::docker::cli::classify); anything else, `git`'s 1 and 128
-///   included, is the command's answer. A classified exec removes the [`StdoutTo::File`] it
+///   [`docker::cli::classify`](crate::docker::cli::classify), the ssh channel ssh's with
+///   [`ssh::cli::classify_exec`](crate::ssh::cli::classify_exec); anything else, `git`'s 1 and
+///   128 included, is the command's answer. A classified exec removes the [`StdoutTo::File`] it
 ///   created, as any other error does.
 /// - **A deadline kills the remote process too.** Killing the local client leaves the command
 ///   running on the target. A channel that cannot kill it there wraps the remote side so the
@@ -158,8 +162,9 @@ pub enum ChannelError {
 /// - **A relative path resolves against the channel's working directory**, which a real channel
 ///   fixes: the docker channel runs every exec with `-w` at the run's volume
 ///   ([`docker::RUN_ROOT`](crate::docker::RUN_ROOT)), the stand-in under its home. MOD-132's
-///   relative `htui-runs/<run>/<repo>` therefore lands in the same place on both. A channel with
-///   no working directory of its own (an `ssh` login) owes absolute paths.
+///   relative `htui-runs/<run>/<repo>` therefore lands in the same place on both. The ssh
+///   channel's working directory is the login directory, the remote `$HOME` (MOD-131 P3), so
+///   the same relative path resolves under it.
 ///
 /// Notes for the implementers, not code here:
 ///
@@ -176,7 +181,11 @@ pub trait TargetChannel: Send + Sync + fmt::Debug {
     fn exec<'a>(&'a self, spec: &'a ExecSpec) -> ChannelFuture<'a, ExecOutput>;
 }
 
+mod remote;
 pub(crate) mod supervise;
+
+pub(crate) use remote::started;
+pub use remote::{KILL_SCRIPT, KILL_TIMEOUT, STARTED, strip_started};
 
 #[cfg(feature = "test-support")]
 pub use stand_in::{Canned, StandInChannel};

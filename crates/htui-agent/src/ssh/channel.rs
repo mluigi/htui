@@ -1,0 +1,217 @@
+//! The [`TargetChannel`] to one ssh destination (MOD-131 plan P3, P5).
+//!
+//! Every exec is `ssh <options> -- <host> <command string>`, the command string being
+//! `sh -c <SSH_EXEC_WRAPPER> htui-exec <token> <workdir> <argv…>` with every word quoted by
+//! [`quote`]: ssh joins its arguments into one string that the remote login shell parses again.
+//! The wrapper enters the working directory, records its process group under the token, so a
+//! deadline or the stdout cap can kill the command's whole group on the remote with a second
+//! exec, [`KILL_SCRIPT`]: killing the local `ssh` alone leaves the command running there.
+//!
+//! The pid file's place is the fixed `/tmp/htui-exec-<token>.pid` that [`KILL_SCRIPT`] reads,
+//! never the remote's `TMPDIR` (MOD-44 R1 A-M4).
+
+use std::path::PathBuf;
+
+use super::SshDest;
+use super::cli::{Forward, SshCli, classify_exec};
+use crate::docker::escape_controls;
+use crate::docker::wrapper_tail;
+use crate::shell::quote;
+use crate::target_channel::{
+    ChannelError, ChannelFuture, ExecOutput, ExecSpec, KILL_SCRIPT, KILL_TIMEOUT, StdinFrom,
+    StdoutTo, TargetChannel, strip_started,
+};
+
+/// The `sh -c` script every exec runs under: `$0` is `htui-exec`, `$1` the token, `$2` the
+/// working directory, the rest the command.
+///
+/// It enters the working directory (126 with `htui-exec: cannot enter <dir>` when it cannot),
+/// then goes on as docker's wrapper does: 127 with `htui-exec: <prog>: not found` when the
+/// program is not on the remote's `PATH`, its process **group** recorded in
+/// `/tmp/htui-exec-<token>.pid` (read from `/proc`, so the kill stays right when a login shell
+/// forks rather than execs; `$$` without `/proc`), 137 without running the command when a kill
+/// came first, [`STARTED`](crate::target_channel::STARTED) on stderr, the command, and its exit
+/// passed through. sshd makes the remote command a session and group leader.
+pub const SSH_EXEC_WRAPPER: &str = concat!(
+    r#"t=$1; w=$2; shift 2; p=/tmp/htui-exec-$t.pid
+cd "$w" 2>/dev/null || { printf 'htui-exec: cannot enter %s\n' "$w" >&2; exit 126; }
+"#,
+    wrapper_tail!(r#"g=$(cut -d' ' -f5 /proc/$$/stat 2>/dev/null) || g=$$; echo "$g" >"$p""#)
+);
+
+/// The command string of one exec: `sh -c <SSH_EXEC_WRAPPER> htui-exec <token> <workdir>
+/// <argv…>`, every word quoted by [`quote`].
+#[must_use]
+pub fn command_string(token: &str, workdir: &str, argv: &[String]) -> String {
+    let mut words = vec![
+        "sh".to_owned(),
+        "-c".to_owned(),
+        quote(SSH_EXEC_WRAPPER),
+        "htui-exec".to_owned(),
+        quote(token),
+        quote(workdir),
+    ];
+    words.extend(argv.iter().map(|arg| quote(arg)));
+    words.join(" ")
+}
+
+/// The command string of the kill exec for `token`: `sh -c <KILL_SCRIPT> htui-kill <token>`.
+#[must_use]
+pub fn kill_command(token: &str) -> String {
+    format!("sh -c {} htui-kill {}", quote(KILL_SCRIPT), quote(token))
+}
+
+/// A [`TargetChannel`] to one ssh destination, through the ssh client on this box.
+///
+/// Every exec runs in `workdir` on the remote, relative to the login directory (the remote
+/// `$HOME`); M1's is `.`, so MOD-132's relative `htui-runs/<run>/<repo>` resolves under it.
+/// ssh's own failures (an unknown or changed host key, a refused login or forward, a host that
+/// cannot be reached, a lost link) and the wrapper's (a program or directory that is not there,
+/// no `sh`) are [`ChannelError`]s, never exit codes ([`classify_exec`]); a classified exec
+/// removes the [`StdoutTo::File`] it created. The wrapper's started line never reaches the
+/// answer's stderr.
+///
+/// Every exec that does not come back with an answer (its deadline, the stdout cap, an I/O
+/// failure, or its future dropped by a cancel) kills its group on the remote with a second exec,
+/// best effort: killing the local client leaves the command running there.
+#[derive(Debug, Clone)]
+pub struct SshChannel {
+    cli: SshCli,
+    dest: SshDest,
+    workdir: String,
+    forwards: Vec<Forward>,
+}
+
+impl SshChannel {
+    /// The channel to `dest`, running every exec in `workdir` on the remote.
+    #[must_use]
+    pub fn new(cli: SshCli, dest: SshDest, workdir: String) -> Self {
+        Self {
+            cli,
+            dest,
+            workdir,
+            forwards: Vec::new(),
+        }
+    }
+
+    /// This channel with one more forward on every exec: the socket `remote` on the remote
+    /// (relative to the login directory) connects to `local` on this box while the exec runs.
+    /// A remote sshd that refuses it answers [`ssh_forwarding_refused`](super::ssh_forwarding_refused).
+    #[must_use]
+    pub fn with_forward(mut self, remote: String, local: PathBuf) -> Self {
+        self.forwards.push(Forward { remote, local });
+        self
+    }
+
+    /// The destination this channel reaches.
+    #[must_use]
+    pub fn dest(&self) -> &SshDest {
+        &self.dest
+    }
+
+    async fn run(&self, spec: &ExecSpec) -> Result<ExecOutput, ChannelError> {
+        if spec.argv.is_empty() {
+            return Err(ChannelError::Spawn(format!(
+                "{}: an empty argv names no program",
+                spec.verb
+            )));
+        }
+        let token = uuid::Uuid::new_v4().to_string();
+        let command = command_string(&token, &self.workdir, &spec.argv);
+        let ssh = ExecSpec {
+            verb: spec.verb,
+            argv: self.cli.exec_argv(&self.dest, &self.forwards, &command),
+            stdin: spec.stdin.clone(),
+            stdout: spec.stdout.clone(),
+            timeout: spec.timeout,
+        };
+        let mut guard = KillGuard {
+            channel: Some((self.clone(), spec.verb, token.clone())),
+        };
+        let answer = self.cli.run_spec(&ssh).await;
+        guard.channel = None;
+        match answer {
+            Ok(mut out) => match classify_exec(out.code, &out.stderr, &self.dest) {
+                None => {
+                    out.stderr = strip_started(&out.stderr).1;
+                    Ok(out)
+                }
+                Some(err) => {
+                    if let StdoutTo::File { path, .. } = &spec.stdout {
+                        let _ = std::fs::remove_file(path);
+                    }
+                    Err(err)
+                }
+            },
+            // The client could not start: nothing runs on the remote.
+            Err(err @ (ChannelError::Unreachable(_) | ChannelError::Spawn(_))) => Err(err),
+            Err(err) => {
+                self.kill(spec.verb, &token).await;
+                Err(err)
+            }
+        }
+    }
+
+    /// The kill exec of plan P5 (the base options, no forwards) under [`KILL_TIMEOUT`], best
+    /// effort: a failure is a warning.
+    async fn kill(&self, verb: &'static str, token: &str) {
+        let spec = ExecSpec {
+            verb: "kill",
+            argv: self.cli.exec_argv(&self.dest, &[], &kill_command(token)),
+            stdin: StdinFrom::Null,
+            stdout: StdoutTo::Tail,
+            timeout: KILL_TIMEOUT,
+        };
+        match self.cli.run_spec(&spec).await {
+            Ok(out) if out.ok() => {}
+            Ok(out) => tracing::warn!(
+                dest = %self.dest,
+                verb,
+                code = ?out.code,
+                stderr = %escape_controls(out.stderr.trim()),
+                "the kill on the ssh target failed; the command may still be running there"
+            ),
+            Err(error) => tracing::warn!(
+                dest = %self.dest,
+                verb,
+                %error,
+                "the kill on the ssh target did not run; the command may still be running there"
+            ),
+        }
+    }
+}
+
+/// Armed across one exec's client: dropped before the client came back (the exec's future was
+/// dropped), it kills the command's group from a spawned task, as docker's does.
+struct KillGuard {
+    channel: Option<(SshChannel, &'static str, String)>,
+}
+
+impl Drop for KillGuard {
+    fn drop(&mut self) {
+        let Some((channel, verb, token)) = self.channel.take() else {
+            return;
+        };
+        if tokio::runtime::Handle::try_current().is_ok() {
+            drop(crate::contained::spawn(async move {
+                channel.kill(verb, &token).await;
+            }));
+        } else {
+            tracing::warn!(
+                dest = %channel.dest,
+                verb,
+                "a dropped exec outside a runtime could not kill its command on the ssh target"
+            );
+        }
+    }
+}
+
+impl TargetChannel for SshChannel {
+    fn describe(&self) -> String {
+        format!("{} over ssh", self.dest)
+    }
+
+    fn exec<'a>(&'a self, spec: &'a ExecSpec) -> ChannelFuture<'a, ExecOutput> {
+        Box::pin(self.run(spec))
+    }
+}

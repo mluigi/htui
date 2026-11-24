@@ -28,6 +28,7 @@ use super::{
 };
 use crate::placement::{MountedDir, RelayView, TargetSession};
 use crate::probe::ProbeEnv;
+use crate::shell::quote;
 use crate::target_channel::{ExecOutput, ExecSpec, StdinFrom, StdoutTo};
 
 /// How long one docker call of [`DockerHost`] may take. Nothing it runs pulls (`--pull never`),
@@ -809,25 +810,11 @@ fn make_private_dir(dir: &Path) -> Result<(), String> {
 pub fn login_command(program: &Path, user: HostUser, target: TargetId, image: &str) -> String {
     format!(
         "{} run --rm -it --user {} -e HOME={HOME_DIR} -v {}:{HOME_DIR} --entrypoint sh {} -l",
-        shell_word(&program.display().to_string()),
+        quote(&program.display().to_string()),
         user.spec(),
         home_volume(target),
-        shell_word(image)
+        quote(image)
     )
-}
-
-/// `word` as one shell word: as it is when it holds only characters no shell treats specially,
-/// else single-quoted.
-fn shell_word(word: &str) -> String {
-    let plain = !word.is_empty()
-        && word
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || "/._:@=+-,%".contains(c));
-    if plain {
-        word.to_owned()
-    } else {
-        format!("'{}'", word.replace('\'', r"'\''"))
-    }
 }
 
 /// `--mount`'s value: docker reads it as one CSV record, so a field holding a comma or a quote
@@ -921,10 +908,10 @@ mod tests {
 
     #[test]
     fn shell_words_are_quoted_only_when_needed() {
-        assert_eq!(shell_word("/usr/bin/docker"), "/usr/bin/docker");
-        assert_eq!(shell_word("a b"), "'a b'");
-        assert_eq!(shell_word("it's"), r"'it'\''s'");
-        assert_eq!(shell_word(""), "''");
+        assert_eq!(quote("/usr/bin/docker"), "/usr/bin/docker");
+        assert_eq!(quote("a b"), "'a b'");
+        assert_eq!(quote("it's"), r"'it'\''s'");
+        assert_eq!(quote(""), "''");
     }
 
     #[test]
