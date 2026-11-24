@@ -921,8 +921,8 @@ items it follows are done.
   `requirement_propose` drafts (`.claude/plans/mod-118-m{2,3,4}-*.plan.md`, maintainer decisions recorded; M4 runs
   after M3). **Rebased onto main after MOD-44 and MOD-117 (2026-11-24, `575c7389`, `b2fe7cbb`).** The strip reads overview, components,
   requirements (MOD-117's sub-tab sits between), so the requirements sub-tab is two `l` away and `h` from the overview
-  wraps to it; snapshots read against main's copies. Low left: at 80 columns the three-label strip leaves no room for
-  the detail pane's title, so the workspace name drops out of the border. Full gate green on `b2fe7cbb` (11,058 tests and the slow sweep;
+  wraps to it; snapshots read against main's copies. The detail pane asks for its title first (as on Backlog and Skills),
+  so at 80 columns the workspace name stays and the strip windows around the active chip. Full gate green on `b2fe7cbb` (11,058 tests and the slow sweep;
   Postgres and Qdrant ran).
   **To finish:**
   1. `/handoff-run MOD-118` resumes at M2.

@@ -3,7 +3,7 @@ source: crates/htui/tests/it/workspaces_requirements.rs
 expression: frame
 ---
 Platform   ¹Workspaces  ²Backlog  ³Skills  ⁴Settings        4 waiting ·  ?  keys
-╭─ Workspaces ─────────────────────────╮╭── overview  components  requirements ╮
+╭─ Workspaces ─────────────────────────╮╭─ agy ─────‹ components  requirements ╮
 │ ▾ Graphics  ○ stopped · 1 held       ││● covered · ◐ in progress · ○ open    │
 │     overview                         ││ / halt request                 2 of 3│
 │     Vulkan Tutorials                 ││ ▾ DRV Driver (2)                     │

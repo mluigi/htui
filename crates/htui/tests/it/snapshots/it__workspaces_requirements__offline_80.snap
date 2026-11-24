@@ -3,7 +3,7 @@ source: crates/htui/tests/it/workspaces_requirements.rs
 expression: frame
 ---
 Graphics   ¹Workspaces           0 waiting · offline · 0s ·  F9  about   ?  keys
-╭─ Workspaces ─────────────────────────╮╭── overview  components  requirements ╮
+╭─ Workspaces ─────────────────────────╮╭─ Platform ‹ components  requirements ╮
 │ ▾ Graphics  ● open                   ││● covered · ◐ in progress · ○ open    │
 │     overview                         ││offline: coverage from this box's     │
 │     Vulkan Tutorials                 ││mirror, which may miss other projects'│

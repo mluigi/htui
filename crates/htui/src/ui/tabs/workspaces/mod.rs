@@ -279,7 +279,8 @@ const TOLD_HINT: HintSpec = &[Hint::One(Act::ConfirmNo, "close")];
 const QUESTION_WIDTH: u16 = 72;
 
 /// The detail pane's sub-tabs, the chip words of [`SubTab::ALL`] in its order (MOD-117 M2 D13 &
-/// MOD-118 M1 D6).
+/// MOD-118 M1 D6). The pane asks for its title first, so a narrow one windows these around the
+/// active chip and keeps the workspace's name.
 const SUB_TABS: &[&str] = &["overview", "components", "requirements"];
 
 /// MOD-117 M2 D13 / MOD-118 M1 D6: the detail pane's sub-tab, one per tab, kept across cursor moves.
@@ -1297,7 +1298,10 @@ impl WorkspacesTab {
                 (total, offset)
             }
         };
+        // The workspace's name keeps its room before the chips do, as on the Backlog and Skills
+        // details: three chips leave none for it on a narrow pane otherwise.
         let mut pane = Pane::new(&title)
+            .title_first()
             .sub_tabs(SUB_TABS, self.subtab.index())
             .focus(focus)
             .accent(ctx.accent())
