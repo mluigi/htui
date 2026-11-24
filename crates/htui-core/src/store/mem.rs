@@ -184,6 +184,9 @@ use crate::store::traits::{
 };
 use crate::store::traits::{run_workspace_for, scope_row_run_workspace, workspace_prefix_taken};
 use crate::store::worker_log::WorkerLogStore;
+use crate::store::{
+    bundle_part_never_attaches, bundle_part_never_deletes, bundle_part_never_edits,
+};
 use crate::store::{requirement_child_area, requirement_refines_outside_reach};
 use uuid::Uuid;
 
@@ -212,6 +215,8 @@ impl MemClock {
     }
 }
 
+/// MOD-128 M1: `impl BundleStore for MemStore`, a child module so it reaches `State`.
+mod bundle;
 /// MOD-117 M2: `impl ComponentStore for MemStore`, a child module so it reaches `State`.
 mod component;
 /// MOD-117 M1: `impl ComponentKindStore for MemStore`, a child module so it reaches `State`.
@@ -566,6 +571,16 @@ struct State {
     /// MOD-117 M2 plan D3: `component_use`, by `(component, project)`. Goes with its component
     /// and with its project's link (`ON DELETE CASCADE`).
     component_uses: BTreeMap<(crate::model::ComponentId, ProjectId), crate::model::ComponentUseRow>,
+    /// MOD-128 M1 plan D13: `bundle_entry`, its revision by key. Global; written only by a seed.
+    bundle_entries: BTreeMap<String, u32>,
+    /// MOD-128 M1 plan D13: `bundle_part`, the `mcp_server` row each `(entry, part)` owns. Goes
+    /// with its entry; holds its row (`ON DELETE RESTRICT`), which refuses delete, edit and
+    /// attach (plan D7).
+    bundle_parts: BTreeMap<(String, String), McpServerId>,
+    /// MOD-128 M1 plan D13: `bundle_switch`, `enabled` by `(project, entry, part)`, the entry's
+    /// own switch with `part: None`. Goes with its project, its entry and its part
+    /// (`ON DELETE CASCADE`).
+    bundle_switches: BTreeMap<(ProjectId, String, Option<String>), bool>,
 }
 
 /// One `activity_event` row: the event the panel reads, and the user it belongs to (plan D5:
@@ -751,6 +766,9 @@ impl MemStore {
             component_catalogue: None,
             components: BTreeMap::new(),
             component_uses: BTreeMap::new(),
+            bundle_entries: BTreeMap::new(),
+            bundle_parts: BTreeMap::new(),
+            bundle_switches: BTreeMap::new(),
         };
         let store = Self {
             state: Arc::new(RwLock::new(state)),
@@ -5474,6 +5492,12 @@ impl State {
         if current.updated_at != expected {
             return Ok(CasOutcome::Stale(current));
         }
+        // MOD-128 M1 plan D7: an owned row's definition is the catalogue's.
+        if self.bundle_owner(id).is_some() {
+            return Err(StoreError::Constraint(bundle_part_never_edits(
+                &current.name,
+            )));
+        }
         if let Some(refusal) = mcp_server_patch_refusal(&current, &patch) {
             return Err(StoreError::Constraint(refusal));
         }
@@ -5497,6 +5521,12 @@ impl State {
     /// Removes the server and every attachment that names it (`toolbox_binding.ref_id` has no
     /// foreign key, M1 D3), returning how many attachments went.
     fn delete_mcp_server(&mut self, id: McpServerId) -> Result<u64> {
+        // MOD-128 M1 plan D7: an owned row goes only with its entry.
+        if let (Some(entry), Some(row)) = (self.bundle_owner(id), self.mcp_servers.get(&id)) {
+            return Err(StoreError::Constraint(bundle_part_never_deletes(
+                entry, &row.name,
+            )));
+        }
         if self.mcp_servers.remove(&id).is_none() {
             return Err(StoreError::NotFound {
                 entity: "mcp_server",
@@ -6095,6 +6125,16 @@ impl State {
             }
             BindingChange::Attach(attachment) => attachment,
         };
+        // MOD-128 M1 plan D7: an owned row reaches a run through its switch, never a generic
+        // attachment; refused before the facts are built.
+        if let BindingRef::McpServer(server) = key.target
+            && self.bundle_owner(server).is_some()
+            && let Some(row) = self.mcp_servers.get(&server)
+        {
+            return Err(StoreError::Constraint(bundle_part_never_attaches(
+                &row.name,
+            )));
+        }
         let versions: Vec<i32> = match key.target {
             BindingRef::Skill(skill) => self
                 .skill_version_rows(skill)
@@ -7328,6 +7368,9 @@ impl State {
         }
         self.requirement_child_counter
             .retain(|parent, _| !gone.requirements.contains(parent));
+        // MOD-128 M1 plan D13: a switch goes with its project (`ON DELETE CASCADE`).
+        self.bundle_switches
+            .retain(|(project, _, _), _| *project != id);
         self.requirement_key_counter
             .retain(|area, _| !gone.requirement_areas.contains(area));
         self.requirement_areas
@@ -20342,10 +20385,34 @@ mod tests {
             [ActivityKind::Permission, ActivityKind::RunFailed],
             "precondition: one needs-you event and one failure of the project"
         );
+        // MOD-128 M1 plan D13: the tools catalogue is seeded (idempotent, so harmless on a demo
+        // that seeds it) and an entry switch is staged on `htui` and on `agy`.
+        store.seed_bundled_bundles();
+        let entry = store
+            .read(|state| state.bundle_entries.keys().next().cloned())
+            .expect("the seed stores an entry");
+        for project in [gone, ids::PROJECT_AGY] {
+            crate::store::BundleStore::set_bundle_switch(&store, project, &entry, None, Some(true))
+                .await
+                .expect("the switch is stored");
+        }
+        assert_eq!(
+            store.read(|state| state.bundle_switches.len()),
+            2,
+            "precondition: one switch per project"
+        );
         store.delete_project(gone).await.expect("the delete lands");
 
         store.read(|state| {
             assert!(!state.projects.contains_key(&gone), "the project itself");
+            assert!(
+                state
+                    .bundle_switches
+                    .keys()
+                    .all(|(project, _, _)| *project != gone)
+                    && state.bundle_switches.len() == 1,
+                "bundle_switch goes with its project, another project's stays (MOD-128 M1 D13)"
+            );
             assert_eq!(
                 state.activity.len(),
                 1,
