@@ -113,8 +113,6 @@ pub(crate) struct Placed {
     pub(crate) row: Row,
     /// Whose it is.
     pub(crate) side: Side,
-    /// Its connected component, numbered in walk order of their first node.
-    pub(crate) component: usize,
     /// Its top-left corner, in whole cells.
     pub(crate) at: (f64, f64),
 }
@@ -200,7 +198,7 @@ impl Projection {
 }
 
 /// Whose `node` is, seen from `owner`'s entry.
-fn side(snapshot: &RequirementsSnapshot, owner: Owner, node: GraphNode) -> Side {
+pub(crate) fn side(snapshot: &RequirementsSnapshot, owner: Owner, node: GraphNode) -> Side {
     match node {
         GraphNode::Item(_) => Side::Own,
         GraphNode::Requirement(id) => match tree::owner_of(snapshot, id) {
@@ -404,7 +402,6 @@ pub(crate) fn project(snapshot: &RequirementsSnapshot, owner: Owner, filter: &st
             node,
             row,
             side: side(snapshot, owner, node),
-            component: component[at],
             at: (x[at], rank[at] as f64 * Y_STEP),
         })
         .collect();
@@ -417,11 +414,14 @@ pub(crate) fn project(snapshot: &RequirementsSnapshot, owner: Owner, filter: &st
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+
     use htui_core::fixtures::ids;
     use htui_core::model::{CitationKind, ItemId, RequirementId};
 
     use super::{
-        COMPONENT_GAP, GraphNode, Link, LinkKind, NODE_H, NODE_W, Projection, Side, Y_STEP, project,
+        COMPONENT_GAP, GraphNode, Link, LinkKind, NODE_H, NODE_W, Projection, Side, Y_STEP,
+        components, project,
     };
     use crate::requirements::RequirementsSnapshot;
     use crate::ui::kit::scroll::Step;
@@ -451,6 +451,22 @@ mod tests {
             .place(node)
             .unwrap_or_else(|| panic!("{node:?} is not drawn: {graph:#?}"))
             .at
+    }
+
+    /// Each node's connected component, numbered as `project` bands them, from its links.
+    fn components_of(graph: &Projection) -> Vec<usize> {
+        let index: HashMap<GraphNode, usize> = graph
+            .nodes
+            .iter()
+            .enumerate()
+            .map(|(at, placed)| (placed.node, at))
+            .collect();
+        let edges: Vec<(usize, usize)> = graph
+            .links
+            .iter()
+            .map(|link| (index[&link.from], index[&link.to]))
+            .collect();
+        components(graph.nodes.len(), &edges)
     }
 
     /// `R-DRV-1.1`'s `FIX-1` citation.
@@ -517,7 +533,7 @@ mod tests {
             }),
             "the first row naming it"
         );
-        assert!(graph.nodes.iter().all(|placed| placed.component == 0));
+        assert!(components_of(&graph).iter().all(|band| *band == 0));
     }
 
     /// D1: the scope row's graph holds its split, one hop: not the child's own children.
@@ -575,14 +591,17 @@ mod tests {
     async fn disconnected_components_sit_side_by_side() {
         let (snapshot, ..) = platform().await;
         let graph = project(&snapshot, HTUI, "");
+        let component = components_of(&graph);
+        let in_band = |band: usize| {
+            graph
+                .nodes
+                .iter()
+                .zip(&component)
+                .filter(move |(_, of)| **of == band)
+                .map(|(placed, _)| placed)
+        };
         let firsts: Vec<GraphNode> = (0..3)
-            .filter_map(|band| {
-                graph
-                    .nodes
-                    .iter()
-                    .find(|placed| placed.component == band)
-                    .map(|placed| placed.node)
-            })
+            .filter_map(|band| in_band(band).next().map(|placed| placed.node))
             .collect();
         assert_eq!(
             firsts,
@@ -593,13 +612,9 @@ mod tests {
             ],
             "{graph:#?}"
         );
-        assert!(graph.nodes.iter().all(|placed| placed.component < 3));
+        assert!(component.iter().all(|band| *band < 3));
         let range = |band: usize| {
-            let xs = graph
-                .nodes
-                .iter()
-                .filter(|placed| placed.component == band)
-                .map(|placed| placed.at.0);
+            let xs = in_band(band).map(|placed| placed.at.0);
             (
                 xs.clone().fold(f64::INFINITY, f64::min),
                 xs.fold(f64::NEG_INFINITY, f64::max) + NODE_W,
