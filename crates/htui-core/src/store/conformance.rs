@@ -51800,6 +51800,11 @@ async fn edit_target_locator_change_clears_probe<S: WriteStore>(store: &S) {
         "{CASE}: changing the locator clears probed_at, probe_error and image_digest"
     );
     assert_eq!(
+        (same_locator.probed_by, changed.probed_by),
+        (Some(ids::BOX), None),
+        "{CASE}: probed_by is kept and cleared with probed_at (MOD-131 M1, P9)"
+    );
+    assert_eq!(
         store.target(initial.id).await.expect(CASE),
         changed,
         "{CASE}: target() reads the cleared probe columns"

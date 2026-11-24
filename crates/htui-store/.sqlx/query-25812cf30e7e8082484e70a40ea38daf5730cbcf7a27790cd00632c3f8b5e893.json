@@ -1,11 +1,11 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n            SELECT id          AS \"id: htui_core::model::TargetId\",\n                   name,\n                   kind        AS \"kind: htui_core::model::TargetKind\",\n                   locator,\n                   box_id      AS \"box_id: BoxId\",\n                   probed_at,\n                   probe_error,\n                   image_digest,\n                   retired_at,\n                   created_at,\n                   updated_at\n              FROM target\n             WHERE id = $1\n            ",
+  "query": "SELECT id, name, kind, locator, box_id, probed_at, probe_error, image_digest, retired_at, created_at, updated_at, probed_by_box_id FROM target",
   "describe": {
     "columns": [
       {
         "ordinal": 0,
-        "name": "id: htui_core::model::TargetId",
+        "name": "id",
         "type_info": "Uuid",
         "origin": {
           "Table": {
@@ -27,7 +27,7 @@
       },
       {
         "ordinal": 2,
-        "name": "kind: htui_core::model::TargetKind",
+        "name": "kind",
         "type_info": "Text",
         "origin": {
           "Table": {
@@ -49,7 +49,7 @@
       },
       {
         "ordinal": 4,
-        "name": "box_id: BoxId",
+        "name": "box_id",
         "type_info": "Uuid",
         "origin": {
           "Table": {
@@ -123,12 +123,21 @@
             "name": "updated_at"
           }
         }
+      },
+      {
+        "ordinal": 11,
+        "name": "probed_by_box_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "target",
+            "name": "probed_by_box_id"
+          }
+        }
       }
     ],
     "parameters": {
-      "Left": [
-        "Uuid"
-      ]
+      "Left": []
     },
     "nullable": [
       false,
@@ -141,8 +150,9 @@
       true,
       true,
       false,
-      false
+      false,
+      true
     ]
   },
-  "hash": "f203194a49ff9783671b3774390f3a76e490a0963409b3d440b3196d0f0acd8f"
+  "hash": "25812cf30e7e8082484e70a40ea38daf5730cbcf7a27790cd00632c3f8b5e893"
 }

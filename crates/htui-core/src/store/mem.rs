@@ -13587,6 +13587,7 @@ impl State {
         if let Some(locator) = edit.locator {
             if locator != row.locator {
                 row.probed_at = None;
+                row.probed_by = None;
                 row.probe_error = None;
                 row.image_digest = None;
             }

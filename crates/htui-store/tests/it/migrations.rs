@@ -161,7 +161,7 @@ async fn migrations_apply_on_a_clean_database() {
         vec![
             1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24,
             25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46,
-            47, 48, 49, 50, 51, 52, 53, 54, 55
+            47, 48, 49, 50, 51, 52, 53, 54, 55, 56
         ],
         "0001_init.sql, MOD-2 milestone 5's 0002_agent_probe.sql, MOD-4 milestone 1's \
          0003_orchestration.sql, MOD-4 milestone 4's 0004_max_agents_per_run_default.sql, \
@@ -187,8 +187,9 @@ async fn migrations_apply_on_a_clean_database() {
          0047_box_local_target.sql, MOD-43 M2's 0048_run_hints.sql, MOD-43 M3's \
          0049_liveness_evidence.sql, MOD-112 M5's 0050_item_drafts.sql, MOD-166 M2's \
          0051_memory_revalidation.sql, MOD-143 T1's 0052_subgraph_nodes.sql, MOD-44 M1's \
-         0053_target_image_digest.sql, MOD-117 M1's 0054_component_catalogue.sql and MOD-117 M2's \
-         0055_workspace_components.sql, in ordinal order"
+         0053_target_image_digest.sql, MOD-117 M1's 0054_component_catalogue.sql, MOD-117 M2's \
+         0055_workspace_components.sql and MOD-131 M1's 0056_target_probed_by.sql, in ordinal \
+         order"
     );
 
     let present: BTreeSet<String> = sqlx::query_scalar(
@@ -1359,6 +1360,15 @@ const MOD44_COLUMN_COMMENTS: &[(&str, &str, &str)] = &[(
      always on the local target.",
 )];
 
+/// The `COMMENT ON COLUMN` text `0056_target_probed_by.sql` adds (MOD-131 M1 P9), verbatim, for
+/// [`ANA_COLUMN_COMMENTS`]'s reason.
+const MOD131_COLUMN_COMMENTS: &[(&str, &str, &str)] = &[(
+    "target",
+    "probed_by_box_id",
+    "MOD-131 M1 (P9): the box that ran the last probe through this target, good or failed. NULL \
+     until the first probe; never set without probed_at.",
+)];
+
 /// The `COMMENT ON COLUMN` texts `0052_subgraph_nodes.sql` adds (MOD-143 S4, S6), verbatim, for
 /// [`ANA_COLUMN_COMMENTS`]'s reason.
 const MOD143_COLUMN_COMMENTS: &[(&str, &str, &str)] = &[
@@ -1778,6 +1788,7 @@ async fn the_ana_column_comments_are_present_and_verbatim() {
         .chain(MOD43_M3_COLUMN_COMMENTS)
         .chain(MOD143_COLUMN_COMMENTS)
         .chain(MOD44_COLUMN_COMMENTS)
+        .chain(MOD131_COLUMN_COMMENTS)
     {
         let actual: Option<String> = sqlx::query_scalar(
             "SELECT pg_catalog.col_description(c.oid, a.attnum) \
@@ -1870,6 +1881,7 @@ async fn the_ana_column_comments_are_present_and_verbatim() {
             .chain(MOD43_M3_COLUMN_COMMENTS)
             .chain(MOD143_COLUMN_COMMENTS)
             .chain(MOD44_COLUMN_COMMENTS)
+            .chain(MOD131_COLUMN_COMMENTS)
             .map(|(table, _, _)| (*table).to_owned())
             .collect::<BTreeSet<String>>()
             .into_iter()
@@ -1903,6 +1915,7 @@ async fn the_ana_column_comments_are_present_and_verbatim() {
         .chain(MOD43_M3_COLUMN_COMMENTS)
         .chain(MOD143_COLUMN_COMMENTS)
         .chain(MOD44_COLUMN_COMMENTS)
+        .chain(MOD131_COLUMN_COMMENTS)
         .map(|(table, column, _)| ((*table).to_owned(), (*column).to_owned()))
         .collect();
     expected.sort();
@@ -4808,8 +4821,8 @@ async fn connect_reports_pending_on_a_bare_database() {
 
     assert_eq!(
         db.migrations_at_connect,
-        MigrationState::Pending(55),
-        "fifty-five embedded migrations, none applied (through MOD-117 M2's 0055_workspace_components.sql)"
+        MigrationState::Pending(56),
+        "fifty-six embedded migrations, none applied (through MOD-131 M1's 0056_target_probed_by.sql)"
     );
 
     db.drop_db().await;
@@ -4909,8 +4922,8 @@ async fn a_headless_connect_never_migrates() {
     };
     assert_eq!(
         db.migrations_at_connect,
-        MigrationState::Pending(55),
-        "fifty-five embedded migrations, through MOD-117 M2's 0055_workspace_components.sql"
+        MigrationState::Pending(56),
+        "fifty-six embedded migrations, through MOD-131 M1's 0056_target_probed_by.sql"
     );
 
     let refused = PgStore::connect_headless(&db.url, &db.identity, HEADLESS_WAIT, PoolSize::TUI)
@@ -4918,8 +4931,8 @@ async fn a_headless_connect_never_migrates() {
         .expect_err("a pending schema is refused");
     assert_eq!(
         refused,
-        HeadlessError::MigrationsPending(55),
-        "every one of the fifty-five, through MOD-117 M2's 0055_workspace_components.sql, is pending"
+        HeadlessError::MigrationsPending(56),
+        "every one of the fifty-six, through MOD-131 M1's 0056_target_probed_by.sql, is pending"
     );
     assert_eq!(
         common::count(&db.pool, "_sqlx_migrations").await,
@@ -4941,8 +4954,8 @@ async fn a_headless_connect_never_migrates() {
         .expect_err("no migrations table is every migration pending");
     assert_eq!(
         refused,
-        HeadlessError::MigrationsPending(55),
-        "every one of the fifty-five, through MOD-117 M2's 0055_workspace_components.sql, is pending"
+        HeadlessError::MigrationsPending(56),
+        "every one of the fifty-six, through MOD-131 M1's 0056_target_probed_by.sql, is pending"
     );
     let absent: bool = sqlx::query_scalar("SELECT to_regclass('_sqlx_migrations') IS NULL")
         .fetch_one(&db.pool)
@@ -5093,8 +5106,8 @@ async fn applying_migrations_raises_the_target_and_never_lowers_it() {
 
     assert_eq!(
         common::count(&db.pool, "_sqlx_migrations").await,
-        55,
-        "the later applies migrate nothing: the fifty-five embedded migrations (through MOD-117 M2's 0055_workspace_components.sql) are applied once"
+        56,
+        "the later applies migrate nothing: the fifty-six embedded migrations (through MOD-131 M1's 0056_target_probed_by.sql) are applied once"
     );
 
     db.drop_db().await;
@@ -8446,9 +8459,11 @@ async fn cache_0014_applies_over_a_populated_0013_mirror() {
             ("created_at", "INTEGER", 1),
             ("updated_at", "INTEGER", 1),
             ("image_digest", "TEXT", 0),
+            ("probed_by_box_id", "TEXT", 0),
         ],
-        "the Postgres columns, UUID and JSONB as TEXT, TIMESTAMPTZ as INTEGER microseconds, and \
-         cache 0016's image_digest (MOD-44 M1 P12) last"
+        "the Postgres columns, UUID and JSONB as TEXT, TIMESTAMPTZ as INTEGER microseconds, \
+         cache 0016's image_digest (MOD-44 M1 P12), and cache 0017's probed_by_box_id (MOD-131 \
+         M1 P9) last"
     );
     sqlx::query(
         "INSERT INTO target (id, name, kind, created_at, updated_at) \
@@ -12369,6 +12384,106 @@ async fn migration_0053_checks_the_image_digest() {
         let err = set(id, &digest).await.expect_err(what);
         assert_refused_by(err, constraint, what);
     }
+
+    db.drop_db().await;
+}
+
+/// MOD-131 M1 T1 (plan P9): `0056_target_probed_by.sql` over a v55 schema keeps the stored
+/// targets with no prober, admits a prober beside `probed_at`, and refuses one without it
+/// (`chk_target_probed_by`), one naming no box (`fk_target_probed_by`), a digest on an `ssh`
+/// row (`chk_target_ssh_no_digest`) and the delete of a box a target names as its prober.
+#[tokio::test]
+async fn migration_0056_checks_the_prober_and_the_ssh_digest() {
+    let Some(db) = common::bare_db().await else {
+        return;
+    };
+    MIGRATOR
+        .run_to(55, &db.pool)
+        .await
+        .expect("apply 0001 through 0055");
+    let pool = &db.pool;
+    let ssh = uuid::Uuid::now_v7();
+    sqlx::query("INSERT INTO target (id, name, kind) VALUES ($1, 'far ssh', 'ssh')")
+        .bind(ssh)
+        .execute(pool)
+        .await
+        .expect("plant an ssh target");
+    let docker = uuid::Uuid::now_v7();
+    sqlx::query("INSERT INTO target (id, name, kind) VALUES ($1, 'dev docker', 'docker')")
+        .bind(docker)
+        .execute(pool)
+        .await
+        .expect("plant a docker target");
+    let user = uuid::Uuid::now_v7();
+    sqlx::query("INSERT INTO app_user (id, name) VALUES ($1, 'prober')")
+        .bind(user)
+        .execute(pool)
+        .await
+        .expect("plant a user");
+    let prober = insert_box(pool, user).await;
+
+    MIGRATOR.run_to(56, pool).await.expect("apply 0056");
+
+    let probers: Vec<Option<uuid::Uuid>> =
+        sqlx::query_scalar("SELECT probed_by_box_id FROM target ORDER BY name")
+            .fetch_all(pool)
+            .await
+            .expect("read the probers");
+    assert_eq!(
+        probers,
+        [None, None, None],
+        "the planted rows and the seeded local row have no prober"
+    );
+
+    let probe = async |id: uuid::Uuid, by: uuid::Uuid, at: bool| {
+        sqlx::query(
+            "UPDATE target SET probed_by_box_id = $2, \
+                    probed_at = CASE WHEN $3 THEN now() ELSE NULL END \
+              WHERE id = $1",
+        )
+        .bind(id)
+        .bind(by)
+        .bind(at)
+        .execute(pool)
+        .await
+        .map(|_| ())
+    };
+    probe(ssh, prober, true)
+        .await
+        .expect("a prober beside probed_at is admitted");
+    let digest = format!("sha256:{}", "0123456789abcdef".repeat(4));
+    sqlx::query("UPDATE target SET image_digest = $2 WHERE id = $1")
+        .bind(docker)
+        .bind(&digest)
+        .execute(pool)
+        .await
+        .expect("a docker row still takes a digest");
+
+    let err = probe(docker, prober, false)
+        .await
+        .expect_err("a prober without probed_at");
+    assert_refused_by(err, "chk_target_probed_by", "a prober without probed_at");
+    let err = probe(docker, uuid::Uuid::now_v7(), true)
+        .await
+        .expect_err("a prober naming no box");
+    assert_refused_by(err, "fk_target_probed_by", "a prober naming no box");
+    let err = sqlx::query("UPDATE target SET image_digest = $2 WHERE id = $1")
+        .bind(ssh)
+        .bind(&digest)
+        .execute(pool)
+        .await
+        .expect_err("a digest on an ssh row");
+    assert_refused_by(err, "chk_target_ssh_no_digest", "a digest on an ssh row");
+    let err = sqlx::query("DELETE FROM box WHERE id = $1")
+        .bind(prober)
+        .execute(pool)
+        .await
+        .expect_err("the delete of a target's prober");
+    assert_refused_by(
+        err,
+        "fk_target_probed_by",
+        "the delete of a target's prober",
+    );
 
     db.drop_db().await;
 }
