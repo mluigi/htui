@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde_json::Value;
 
 pub use crate::compose::{LABEL_COMPONENT, LABEL_PROJECT, LABEL_WORKSPACE};
-use crate::compose::{env_file_names, project_env};
+use crate::compose::{env_file_names, id8, project_env};
 use crate::model::component::{
     Component, ComponentPort, ProjectUse, WorkspaceComponents, compose_word, instance_services,
     password_var,
@@ -32,8 +32,10 @@ pub enum InstanceOf {
     ProjectOnly(ProjectId),
 }
 
-/// An instance's generated password (plan D5): a kind with `password` has one container, so an
-/// instance has at most one.
+/// An instance's generated password (plan D5, R-D1): a kind with `password` has one container,
+/// so an instance has at most one. Its home is the OS keyring
+/// (`component-password/<workspace uuid>/<service>`) for every instance; Infisical holds only
+/// copies, in each bound user's [`infisical_folder`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InstancePassword {
     /// The variable it reaches compose under: [`password_var`] of the instance's service.
@@ -206,7 +208,8 @@ pub fn project_instances(set: &WorkspaceComponents, project: ProjectId) -> Vec<I
     )
 }
 
-/// The member projects that use `instance`, in position order (plan D5's copies).
+/// The member projects that use `instance`, in position order: whose folders hold the
+/// password's copies (plan D5, R-D1), searched in this order for one to adopt.
 #[must_use]
 pub fn users(set: &WorkspaceComponents, instance: &Instance) -> Vec<ProjectId> {
     set.projects
@@ -474,16 +477,23 @@ pub fn generate_password() -> String {
     )
 }
 
-/// The Infisical folder `project`'s component secrets go to (plan D6):
-/// `/<compose word of the workspace's slug>/<its env file's word>`, the word M2's
-/// [`env_file_names`] gives it (two colliding slugs get distinct words). `None` when it is no
+/// The Infisical folder `project`'s component password **copies** go to (plan D6, R-D1):
+/// `/<compose word of the workspace's slug>-<workspace id8>/<its env file's word>`, e.g.
+/// `/platform-a1b2c3d4/api`, the word M2's [`env_file_names`] gives it (two colliding slugs get
+/// distinct words). The id8 keeps two workspaces whose slugs share a word apart. The folder
+/// follows the slugs, so a rename moves only where the copies go; the password's home is the
+/// OS keyring, keyed by the workspace id and the frozen service name. `None` when it is no
 /// member.
 #[must_use]
 pub fn infisical_folder(set: &WorkspaceComponents, project: ProjectId) -> Option<String> {
     let names = env_file_names(set);
     let file = names.get(&project)?;
     let word = file.strip_suffix(".env").unwrap_or(file);
-    Some(format!("/{}/{word}", compose_word(&set.workspace_slug)))
+    Some(format!(
+        "/{}-{}/{word}",
+        compose_word(&set.workspace_slug),
+        id8(set.workspace_id.as_uuid())
+    ))
 }
 
 /// The variables `project`'s run steps get from the components (plan D8): its
@@ -601,6 +611,7 @@ mod tests {
     /// M2's compose fixture shape: `platform` with `htui`, `agy` and `web` (bound); `db` postgres
     /// (agy's own, web's unused); `cloud` floci with AWS, Azure and the console (htui's own);
     /// `search` meilisearch, `web`'s alone.
+    #[derive(Clone)]
     struct Fixture {
         set: WorkspaceComponents,
         htui: ProjectId,
@@ -1024,13 +1035,13 @@ mod tests {
             .projects
             .extend([vulkan.clone(), newline.clone(), web.clone()]);
         let folder = |project| infisical_folder(&f.set, project).expect("a member");
-        assert_eq!(folder(f.htui), "/vulkan-tutorials/htui");
-        assert_eq!(folder(vulkan.id), "/vulkan-tutorials/vulkan-tutorials");
-        assert_eq!(folder(newline.id), "/vulkan-tutorials/one-two");
+        let workspace = format!("/vulkan-tutorials-{}", id8(f.set.workspace_id.as_uuid()));
+        assert_eq!(folder(f.htui), format!("{workspace}/htui"));
+        assert_eq!(folder(vulkan.id), format!("{workspace}/vulkan-tutorials"));
+        assert_eq!(folder(newline.id), format!("{workspace}/one-two"));
         let colliding = [folder(f.web), folder(web.id)];
         for (folder, id) in colliding.iter().zip([f.web, web.id]) {
-            let hex = id.as_uuid().simple().to_string();
-            assert_eq!(*folder, format!("/vulkan-tutorials/web-{}", &hex[24..]));
+            assert_eq!(*folder, format!("{workspace}/web-{}", id8(id.as_uuid())));
         }
         assert_ne!(colliding[0], colliding[1]);
         assert_eq!(
@@ -1038,6 +1049,66 @@ mod tests {
             None,
             "no member"
         );
+    }
+
+    /// The last 8 hex digits of `id`, spelled out here so the tests pin the shape.
+    fn id8(id: uuid::Uuid) -> String {
+        id.simple().to_string()[24..].to_owned()
+    }
+
+    #[test]
+    fn infisical_folders_end_the_workspace_word_with_its_id8() {
+        let mut f = fixture();
+        f.set.workspace_id = WorkspaceId::from_uuid(
+            uuid::Uuid::parse_str("00000000-0000-4000-8000-0000a1b2c3d4").expect("a uuid"),
+        );
+        assert_eq!(
+            infisical_folder(&f.set, f.htui).as_deref(),
+            Some("/platform-a1b2c3d4/htui")
+        );
+    }
+
+    #[test]
+    fn two_workspaces_with_one_word_get_two_folders() {
+        let first = fixture();
+        let mut second = first.clone();
+        second.set.workspace_id = WorkspaceId::new();
+        second.set.workspace_slug = "Platform".to_owned();
+        let one = infisical_folder(&first.set, first.htui).expect("a member");
+        let two = infisical_folder(&second.set, second.htui).expect("a member");
+        assert_ne!(one, two, "two workspaces share a folder");
+        assert!(one.starts_with("/platform-") && two.starts_with("/platform-"));
+        assert!(one.ends_with("/htui") && two.ends_with("/htui"));
+    }
+
+    #[test]
+    fn a_rename_moves_only_the_folder_word() {
+        // The folder follows the slugs (a rename moves the copies, R-D1); the keyring home
+        // (`component-password/<workspace uuid>/<service>`) is keyed by the workspace id and the
+        // frozen service names, which a rename leaves alone.
+        let before = fixture();
+        let mut after = before.clone();
+        after.set.workspace_slug = "core".to_owned();
+        let htui = after
+            .set
+            .projects
+            .iter_mut()
+            .find(|project| project.id == before.htui)
+            .expect("htui");
+        htui.slug = "renamed".to_owned();
+        htui.name = "renamed".to_owned();
+
+        let id8 = id8(before.set.workspace_id.as_uuid());
+        assert_eq!(
+            infisical_folder(&before.set, before.htui).expect("a member"),
+            format!("/platform-{id8}/htui")
+        );
+        assert_eq!(
+            infisical_folder(&after.set, after.htui).expect("a member"),
+            format!("/core-{id8}/renamed")
+        );
+        assert_eq!(after.set.workspace_id, before.set.workspace_id);
+        assert_eq!(instances(&after.set), instances(&before.set));
     }
 
     #[test]

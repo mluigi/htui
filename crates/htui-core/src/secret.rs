@@ -863,6 +863,8 @@ pub mod fake {
         ) -> SecretFuture<'a, WriteReport> {
             let answer = match &self.write_error {
                 Some(error) => Err(error.clone()),
+                // An empty write touches no folder: an unwritten one stays `PathNotFound`.
+                None if values.as_map().is_empty() => Ok(WriteReport::default()),
                 None => {
                     let mut store = lock(&self.store);
                     let held = store.entry(folder(scope)).or_default();
@@ -2076,6 +2078,21 @@ mod tests {
         let debug = format!("{provider:?}");
         assert!(!carries_a_sentinel(&debug), "Debug prints a value: {debug}");
         assert!(debug.contains(INFISICAL), "Debug does not name its kind");
+
+        // An empty write reports nothing and touches no folder: an unwritten one stays absent.
+        let empty = FakeSecretProvider::storing();
+        assert_eq!(
+            empty
+                .write_values(&scope, &resolved(&[]))
+                .await
+                .expect("an empty write"),
+            WriteReport::default()
+        );
+        assert!(matches!(
+            empty.resolve(&scope).await,
+            Err(SecretError::PathNotFound { .. })
+        ));
+        assert!(format!("{empty:?}").contains("folders: 0"));
 
         // A failing fake refuses every write and stores nothing.
         let denied = SecretError::WriteDenied {

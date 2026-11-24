@@ -288,8 +288,9 @@ fn volume_name(service: &str) -> String {
     format!("{service}-data")
 }
 
-/// The last 8 hex digits of an id: a workspace's compose project, a colliding env file's suffix.
-fn id8(id: uuid::Uuid) -> String {
+/// The last 8 hex digits of an id: a workspace's compose project, a colliding env file's suffix,
+/// a workspace's Infisical folder word.
+pub(crate) fn id8(id: uuid::Uuid) -> String {
     let simple = id.simple().to_string();
     simple[simple.len() - 8..].to_owned()
 }
