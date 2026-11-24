@@ -5,8 +5,9 @@
 //! body's first line (an item: its status mark and key, then its title). Refines edges are solid,
 //! covered-by edges dotted, both dim and unlabelled. The camera mirrors the Runs pane's
 //! `ExecutionGraph`: a reset opens at zoom 1 centred, in whole cells, on the cursor's node and its
-//! neighbours; a walk or a pane of a new size keeps the cursor's card on screen; a re-read keeps
-//! the viewport where it was.
+//! neighbours; a walk or a canvas of a new size keeps the cursor's card on screen; on an axis the
+//! whole graph fits, each of these keeps all of it on screen instead (R1 F1); a re-read keeps the
+//! viewport where it was.
 
 use htui_core::model::{Priority, ProjectId, RequirementState};
 use rataflow::{
@@ -182,9 +183,11 @@ enum Reveal {
     /// Nothing.
     #[default]
     None,
-    /// Keep the cursor's card on screen (`ensure_node_visible`).
+    /// Keep the cursor's card on screen (`ensure_node_visible`), and the graph on an axis it
+    /// fits.
     Cursor,
-    /// Zoom 1, centred on the cursor and its neighbours, then the cursor kept on screen.
+    /// Zoom 1, centred on the cursor and its neighbours, then the cursor kept on screen (and
+    /// the graph, on an axis it fits).
     Reset,
 }
 
@@ -197,9 +200,11 @@ pub(crate) struct GraphCanvas {
     cursor: Option<GraphNode>,
     /// The cursor and its neighbours at the last sync: what a reset centres on.
     focus: Vec<GraphNode>,
+    /// The graph's right and bottom edges at the last sync (its left and top are `0`).
+    extent: (f64, f64),
     /// The pending viewport move.
     reveal: Reveal,
-    /// The size of the pane the last drawable canvas sat in; a new one reveals the cursor.
+    /// The size of the last drawable canvas; a new one reveals the cursor.
     drawn: Option<(u16, u16)>,
 }
 
@@ -212,6 +217,7 @@ impl Default for GraphCanvas {
                 .with_deselect_on_pane_click(false),
             cursor: None,
             focus: Vec::new(),
+            extent: (0.0, 0.0),
             reveal: Reveal::None,
             drawn: None,
         }
@@ -280,6 +286,12 @@ impl GraphCanvas {
             self.reveal = self.reveal.max(Reveal::Cursor);
         }
         self.cursor = cursor;
+        let bottom = projection
+            .nodes
+            .iter()
+            .map(|placed| placed.at.1 + NODE_H)
+            .fold(0.0, f64::max);
+        self.extent = (projection.width, bottom);
         self.focus = cursor
             .map(|node| {
                 core::iter::once(node)
@@ -296,6 +308,7 @@ impl GraphCanvas {
         let _ = self.flow.set_nodes(Vec::new());
         self.cursor = None;
         self.focus.clear();
+        self.extent = (0.0, 0.0);
         self.reveal = Reveal::Reset;
     }
 
@@ -317,18 +330,37 @@ impl GraphCanvas {
         Viewport::new(x, y, 1.0)
     }
 
-    /// D4: draws `area`, revealing first when one is pending; `pane`'s size change reveals the
-    /// cursor.
+    /// R1 F1: on each axis the graph fits the canvas on, the viewport keeps the whole graph on
+    /// screen (no blank margin on one side while the other is cut); on an axis it does not fit,
+    /// it is left where centring and the cursor put it. Whole cells.
+    fn clamped(&self, viewport: Viewport) -> Viewport {
+        let canvas = self.flow.canvas_size();
+        let fit = |offset: f64, extent: f64, room: f64| {
+            if extent <= room {
+                offset.clamp(0.0, (room - extent).floor())
+            } else {
+                offset
+            }
+        };
+        Viewport::new(
+            fit(viewport.x, self.extent.0, canvas.width),
+            fit(viewport.y, self.extent.1, canvas.height),
+            viewport.zoom,
+        )
+    }
+
+    /// D4: draws `area`, revealing first when one is pending; a change of `area`'s size (a
+    /// resize, or the filter band taking a row, R1 L4) reveals the cursor.
     ///
     /// A canvas under 2x2 draws nothing (`rataflow` `ui/canvas.rs:42`), so a reveal measured
     /// against it would be wrong: it stays pending, as it does while the canvas holds no node.
     /// The canvas size is known only after a draw, so a reveal's first pass goes to a throwaway
     /// buffer.
-    pub(crate) fn render(&mut self, frame: &mut Frame<'_>, area: Rect, pane: Rect) {
+    pub(crate) fn render(&mut self, frame: &mut Frame<'_>, area: Rect) {
         if !drawable(area) {
             return;
         }
-        let size = (pane.width, pane.height);
+        let size = (area.width, area.height);
         if self.drawn != Some(size) {
             self.drawn = Some(size);
             self.reveal = self.reveal.max(Reveal::Cursor);
@@ -343,6 +375,7 @@ impl GraphCanvas {
             if let Some(cursor) = self.cursor {
                 self.flow.ensure_node_visible(&cursor.id());
             }
+            self.flow.viewport = self.clamped(self.flow.viewport);
         }
         frame.render_widget(&mut self.flow, area);
     }
@@ -365,6 +398,7 @@ mod tests {
     use htui_core::fixtures::ids;
     use htui_core::model::{CoverageState, ProjectId, RequirementState};
     use ratatui::buffer::{Buffer, Cell};
+    use ratatui::layout::Rect;
     use ratatui::style::{Modifier, Style};
 
     use super::{GraphCanvas, card};
@@ -427,7 +461,7 @@ mod tests {
     fn draw_at(canvas: &mut GraphCanvas, width: u16, height: u16) -> Buffer {
         let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height))
             .expect("the test backend is constructible");
-        term.draw(|frame| canvas.render(frame, frame.area(), frame.area()))
+        term.draw(|frame| canvas.render(frame, frame.area()))
             .expect("the canvas draws");
         term.backend().buffer().clone()
     }
@@ -619,6 +653,56 @@ mod tests {
         sync(&mut canvas, &snapshot, AGY, cursor);
         draw_at(&mut canvas, 60, 20);
         assert_eq!(canvas.viewport(), moved);
+    }
+
+    /// R1 F1: a graph that fits the canvas is drawn whole whatever the cursor, opened on it or
+    /// walked onto it; one that does not fit still keeps the cursor's card whole.
+    #[tokio::test]
+    async fn a_graph_that_fits_is_drawn_whole_whatever_the_cursor() {
+        let (snapshot, ..) = platform().await;
+        let projection = graph::project(&snapshot, AGY, "");
+        let mut walked = opened(&snapshot, AGY, projection.nodes.first().map(|p| p.node));
+        draw_at(&mut walked, 58, 22);
+        for cursor in projection.nodes.iter().map(|placed| placed.node) {
+            let mut canvas = opened(&snapshot, AGY, Some(cursor));
+            let buf = draw_at(&mut canvas, 58, 22);
+            for placed in &projection.nodes {
+                assert_whole(&buf, &canvas, placed.node);
+            }
+            sync(&mut walked, &snapshot, AGY, Some(cursor));
+            let buf = draw_at(&mut walked, 58, 22);
+            for placed in &projection.nodes {
+                assert_whole(&buf, &walked, placed.node);
+            }
+        }
+        for cursor in projection.nodes.iter().map(|placed| placed.node) {
+            let mut canvas = opened(&snapshot, AGY, Some(cursor));
+            let buf = draw_at(&mut canvas, 30, 12);
+            assert_whole(&buf, &canvas, cursor);
+        }
+    }
+
+    /// R1 L4: the filter band shrinking the canvas inside the same pane keeps the cursor's card
+    /// whole (here flush with the canvas's foot before the band).
+    #[tokio::test]
+    async fn the_band_appearing_keeps_the_cursor_card_whole() {
+        let (snapshot, ..) = platform().await;
+        let fix = GraphNode::Item(ids::AGY_FIX_1);
+        let mut canvas = opened(&snapshot, AGY, Some(fix));
+        let buf = draw_at(&mut canvas, 58, 22);
+        assert_eq!(card_rect(&canvas, fix).3, 22, "flush: {:#?}", rows(&buf));
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(58, 22))
+            .expect("the test backend is constructible");
+        term.draw(|frame| {
+            let band = Rect {
+                y: 1,
+                height: 21,
+                ..frame.area()
+            };
+            canvas.render(frame, band);
+        })
+        .expect("the canvas draws");
+        assert_whole(term.backend().buffer(), &canvas, fix);
     }
 
     /// D2: the cursor's node is the flow's selection, its border the cursor's.

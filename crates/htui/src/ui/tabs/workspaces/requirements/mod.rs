@@ -1575,7 +1575,7 @@ impl RequirementsView {
         };
         match self.view {
             View::Tree => self.render_tree(frame, tree_area, snapshot, owner, ctx),
-            View::Graph => self.render_graph(frame, tree_area, area, snapshot, owner, ctx),
+            View::Graph => self.render_graph(frame, tree_area, snapshot, owner, ctx),
         }
         if !lower.is_empty() {
             self.render_lower(frame, lower, ctx);
@@ -1688,14 +1688,13 @@ impl RequirementsView {
         list::render(frame, body, &rows, cursor, offset, ctx.accent(), theme);
     }
 
-    /// MOD-118 M2 D10: the graph in `area`, under the filter band as the tree is; `pane` is the
-    /// pane's inner rect, whose new size keeps the cursor's card on screen (D4). An entry with
-    /// rows but no node says the tree shows them.
+    /// MOD-118 M2 D10: the graph in `area`, under the filter band as the tree is; a canvas of a
+    /// new size keeps the cursor's card on screen (D4). An entry with rows but no node says the
+    /// tree shows them.
     fn render_graph(
         &self,
         frame: &mut Frame<'_>,
         area: Rect,
-        pane: Rect,
         snapshot: &RequirementsSnapshot,
         owner: Owner,
         ctx: &Ctx<'_>,
@@ -1724,7 +1723,7 @@ impl RequirementsView {
             }
             return;
         }
-        canvas.render(frame, body, pane);
+        canvas.render(frame, body);
     }
 
     /// The lower part: a title rule, then the open form or the selected row's detail.

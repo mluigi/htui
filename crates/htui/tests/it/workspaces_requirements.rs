@@ -1187,9 +1187,11 @@ async fn v_shows_the_graph_and_v_again_keeps_the_tree_cursor() {
     harness.drive_to_end().await;
     let frame = harness.render();
     assert!(on_graph(&frame), "{frame}");
-    // D4: centred on `FIX-1` and its neighbour `R-DRV-1.1`, so `W-PLT-1` two ranks up is above
-    // the canvas.
+    // R1 F1: agy's whole graph fits the canvas, so it is drawn whole: `W-PLT-1` (titled
+    // `@platform`) two ranks over `R-DRV-1.1` too.
     for text in [
+        "\u{2500} @platform \u{2500}",
+        "\u{25d0} W-PLT-1 ",
         "\u{25d0} R-DRV-1 ",
         "\u{25d0} R-DRV-1.1 ",
         "\u{25cb} FIX-1 ",
