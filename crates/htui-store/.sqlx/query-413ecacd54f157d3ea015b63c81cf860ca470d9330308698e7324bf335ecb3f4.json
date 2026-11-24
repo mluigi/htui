@@ -1,0 +1,62 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT e.key,\n                  e.revision,\n                  p.part            AS \"part?\",\n                  p.mcp_server_id   AS \"server?: McpServerId\"\n             FROM bundle_entry e\n             LEFT JOIN bundle_part p ON p.entry = e.key\n            ORDER BY e.key COLLATE \"C\", p.part COLLATE \"C\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "key",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "bundle_entry",
+            "name": "key"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "revision",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "bundle_entry",
+            "name": "revision"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "part?",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "bundle_part",
+            "name": "part"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "server?: McpServerId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "bundle_part",
+            "name": "mcp_server_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "413ecacd54f157d3ea015b63c81cf860ca470d9330308698e7324bf335ecb3f4"
+}

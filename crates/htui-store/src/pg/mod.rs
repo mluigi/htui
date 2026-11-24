@@ -5,6 +5,7 @@
 //! write impls on top of what this module builds.
 
 mod activity;
+mod bundle;
 mod component;
 mod component_kind;
 #[cfg(feature = "demo")]
@@ -845,13 +846,15 @@ impl PgStore {
 
     /// Seeds, reads this machine's fingerprint and registers this box (plan D5, MOD-7 D1-D3).
     /// The seed is `seed_if_empty`'s, then the component catalogue's (MOD-117 M1 plan D10): the
-    /// bundled catalogue applied when the database has none or an older revision.
+    /// bundled catalogue applied when the database has none or an older revision; then the tools
+    /// catalogue's (MOD-128 M1 plan D5), as this store's user.
     ///
     /// No file I/O: persisting a minted id back to `box.toml` is the caller's job, because only
     /// the caller knows which config root it read the identity from.
     async fn bootstrap(&mut self) -> Result<()> {
         self.this_user = self.seed_if_empty().await?;
         self.seed_component_catalogue().await?;
+        self.seed_bundled_bundles().await?;
         let fingerprint = crate::identity::machine_fingerprint().await;
         let registration = self
             .register_box(&self.identity, fingerprint.as_ref())

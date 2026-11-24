@@ -22,7 +22,7 @@ use sqlx::Row as _;
 /// The `connect_timeout` every headless connect here passes.
 const HEADLESS_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// The 69 tables, in creation order: blueprint B.1's 32, then the one `0003_orchestration.sql`
+/// The 72 tables, in creation order: blueprint B.1's 32, then the one `0003_orchestration.sql`
 /// adds (`run_step_tree`, ANA-2 §9), then the six of `0006_requirements.sql` (ANA-11 §5), then
 /// the two of `0011_permission_relay.sql` (MOD-42 plan D1), then the one of `0012_persona.sql`
 /// (MOD-26 plan D1), then the two of `0016_auto_queue.sql` (MOD-12 plan D1, D2), then the one of
@@ -42,7 +42,8 @@ const HEADLESS_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 /// `0044_command_env_preset.sql` (MOD-127 M3) adds `command` and `env_preset`, and
 /// `0050_item_drafts.sql` (MOD-112 M5) adds `item_draft`, and `0054_component_catalogue.sql`
 /// (MOD-117 M1) adds `component_kind` and `component_catalogue`, and
-/// `0055_workspace_components.sql` (MOD-117 M2) adds `component` and `component_use`.
+/// `0055_workspace_components.sql` (MOD-117 M2) adds `component` and `component_use`, and
+/// `0056_bundle.sql` (MOD-128 M1) adds `bundle_entry`, `bundle_part` and `bundle_switch`.
 const TABLES: &[&str] = &[
     "app_user",
     "capability_tag",
@@ -138,6 +139,10 @@ const TABLES: &[&str] = &[
     // 0055_workspace_components.sql (MOD-117 M2)
     "component",
     "component_use",
+    // 0056_bundle.sql (MOD-128 M1)
+    "bundle_entry",
+    "bundle_part",
+    "bundle_switch",
 ];
 
 #[tokio::test]
@@ -161,7 +166,7 @@ async fn migrations_apply_on_a_clean_database() {
         vec![
             1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24,
             25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46,
-            47, 48, 49, 50, 51, 52, 53, 54, 55
+            47, 48, 49, 50, 51, 52, 53, 54, 55, 56
         ],
         "0001_init.sql, MOD-2 milestone 5's 0002_agent_probe.sql, MOD-4 milestone 1's \
          0003_orchestration.sql, MOD-4 milestone 4's 0004_max_agents_per_run_default.sql, \
@@ -187,8 +192,8 @@ async fn migrations_apply_on_a_clean_database() {
          0047_box_local_target.sql, MOD-43 M2's 0048_run_hints.sql, MOD-43 M3's \
          0049_liveness_evidence.sql, MOD-112 M5's 0050_item_drafts.sql, MOD-166 M2's \
          0051_memory_revalidation.sql, MOD-143 T1's 0052_subgraph_nodes.sql, MOD-44 M1's \
-         0053_target_image_digest.sql, MOD-117 M1's 0054_component_catalogue.sql and MOD-117 M2's \
-         0055_workspace_components.sql, in ordinal order"
+         0053_target_image_digest.sql, MOD-117 M1's 0054_component_catalogue.sql, MOD-117 M2's \
+         0055_workspace_components.sql and MOD-128 M1's 0056_bundle.sql, in ordinal order"
     );
 
     let present: BTreeSet<String> = sqlx::query_scalar(
@@ -206,7 +211,7 @@ async fn migrations_apply_on_a_clean_database() {
     }
     assert_eq!(
         TABLES.len(),
-        69,
+        72,
         "blueprint B.1 lists 32 tables (ANA-9 §3's prose count of 30 is wrong, H.1), \
          0003_orchestration.sql adds run_step_tree, 0006_requirements.sql adds ANA-11 §5's six, \
          MOD-42's 0011_permission_relay.sql adds step_permission and run_command, MOD-26's \
@@ -226,13 +231,14 @@ async fn migrations_apply_on_a_clean_database() {
          and MOD-127 M3's 0044_command_env_preset.sql adds command and env_preset \
          and MOD-112 M5's 0050_item_drafts.sql adds item_draft \
          and MOD-117 M1's 0054_component_catalogue.sql adds component_kind and component_catalogue \
-         and MOD-117 M2's 0055_workspace_components.sql adds component and component_use"
+         and MOD-117 M2's 0055_workspace_components.sql adds component and component_use \
+         and MOD-128 M1's 0056_bundle.sql adds bundle_entry, bundle_part and bundle_switch"
     );
     // `_sqlx_migrations` is the only extra table sqlx adds.
     assert_eq!(
         present.len(),
         TABLES.len() + 1,
-        "the migrations create the 69 tables of B.1 as amended by ANA-2 §9, ANA-11 §5, \
+        "the migrations create the 72 tables of B.1 as amended by ANA-2 §9, ANA-11 §5, \
          MOD-42's 0011_permission_relay.sql, MOD-26's 0012_persona.sql and MOD-12's 0016_auto_queue.sql (queue_batch, queue_entry) and MOD-70's \
          0017_follow_up.sql and MOD-125's 0019_stop_runs.sql and MOD-137's 0020_step_graph_v2.sql \
          and MOD-146's 0021_project_type.sql (project_type) and MOD-163's 0022_memory.sql \
@@ -248,7 +254,8 @@ async fn migrations_apply_on_a_clean_database() {
          0044_command_env_preset.sql (command, env_preset) and MOD-112 M5's \
          0050_item_drafts.sql (item_draft) and MOD-117 M1's 0054_component_catalogue.sql \
          (component_kind, component_catalogue) and MOD-117 M2's \
-         0055_workspace_components.sql (component, component_use) and nothing else, \
+         0055_workspace_components.sql (component, component_use) and MOD-128 M1's \
+         0056_bundle.sql (bundle_entry, bundle_part, bundle_switch) and nothing else, \
          got {present:?}"
     );
 
@@ -4808,8 +4815,8 @@ async fn connect_reports_pending_on_a_bare_database() {
 
     assert_eq!(
         db.migrations_at_connect,
-        MigrationState::Pending(55),
-        "fifty-five embedded migrations, none applied (through MOD-117 M2's 0055_workspace_components.sql)"
+        MigrationState::Pending(56),
+        "fifty-six embedded migrations, none applied (through MOD-128 M1's 0056_bundle.sql)"
     );
 
     db.drop_db().await;
@@ -4909,8 +4916,8 @@ async fn a_headless_connect_never_migrates() {
     };
     assert_eq!(
         db.migrations_at_connect,
-        MigrationState::Pending(55),
-        "fifty-five embedded migrations, through MOD-117 M2's 0055_workspace_components.sql"
+        MigrationState::Pending(56),
+        "fifty-six embedded migrations, through MOD-128 M1's 0056_bundle.sql"
     );
 
     let refused = PgStore::connect_headless(&db.url, &db.identity, HEADLESS_WAIT, PoolSize::TUI)
@@ -4918,8 +4925,8 @@ async fn a_headless_connect_never_migrates() {
         .expect_err("a pending schema is refused");
     assert_eq!(
         refused,
-        HeadlessError::MigrationsPending(55),
-        "every one of the fifty-five, through MOD-117 M2's 0055_workspace_components.sql, is pending"
+        HeadlessError::MigrationsPending(56),
+        "every one of the fifty-six, through MOD-128 M1's 0056_bundle.sql, is pending"
     );
     assert_eq!(
         common::count(&db.pool, "_sqlx_migrations").await,
@@ -4941,8 +4948,8 @@ async fn a_headless_connect_never_migrates() {
         .expect_err("no migrations table is every migration pending");
     assert_eq!(
         refused,
-        HeadlessError::MigrationsPending(55),
-        "every one of the fifty-five, through MOD-117 M2's 0055_workspace_components.sql, is pending"
+        HeadlessError::MigrationsPending(56),
+        "every one of the fifty-six, through MOD-128 M1's 0056_bundle.sql, is pending"
     );
     let absent: bool = sqlx::query_scalar("SELECT to_regclass('_sqlx_migrations') IS NULL")
         .fetch_one(&db.pool)
@@ -5093,8 +5100,8 @@ async fn applying_migrations_raises_the_target_and_never_lowers_it() {
 
     assert_eq!(
         common::count(&db.pool, "_sqlx_migrations").await,
-        55,
-        "the later applies migrate nothing: the fifty-five embedded migrations (through MOD-117 M2's 0055_workspace_components.sql) are applied once"
+        56,
+        "the later applies migrate nothing: the fifty-six embedded migrations (through MOD-128 M1's 0056_bundle.sql) are applied once"
     );
 
     db.drop_db().await;
@@ -5684,11 +5691,21 @@ async fn two_overlapping_first_connects_seed_one_app_user() {
     .store;
 
     for round in 0..10 {
-        // `box.user_id` references `app_user`, so the boxes the two connects registered go first.
+        // `box.user_id` references `app_user`, so the boxes the two connects registered go first,
+        // and so do the `mcp_server` rows the connects' tools seed authored (MOD-128 M1), their
+        // links before them.
         sqlx::query("DELETE FROM box")
             .execute(&db.pool)
             .await
             .expect("clear box");
+        sqlx::query("DELETE FROM bundle_entry")
+            .execute(&db.pool)
+            .await
+            .expect("clear bundle_entry and its links");
+        sqlx::query("DELETE FROM mcp_server")
+            .execute(&db.pool)
+            .await
+            .expect("clear mcp_server");
         sqlx::query("DELETE FROM app_user")
             .execute(&db.pool)
             .await
@@ -12928,6 +12945,208 @@ async fn migration_0055_creates_workspace_components() {
         .execute(pool)
         .await
         .expect("a kind no component holds is deleted");
+
+    db.drop_db().await;
+}
+
+/// MOD-128 M1 (plan D13): `0056_bundle.sql` over a v55 schema. The three tables and their
+/// columns; an entry, a linked part and entry and part switches are admitted; each named
+/// constraint refuses the row that breaks it; `NULLS NOT DISTINCT` refuses a second entry switch
+/// of a project; an owned row cannot be deleted (`23001`, `ON DELETE RESTRICT` on Postgres 18);
+/// a project delete drops its switches.
+#[tokio::test]
+#[expect(clippy::too_many_lines, reason = "one row per rule")]
+async fn migration_0056_creates_the_bundle_tables() {
+    let Some(db) = common::bare_db().await else {
+        return;
+    };
+    MIGRATOR
+        .run_to(55, &db.pool)
+        .await
+        .expect("apply 0001 through 0055");
+    let pool = &db.pool;
+    MIGRATOR.run_to(56, pool).await.expect("apply 0056");
+
+    for (table, expected) in [
+        (
+            "bundle_entry",
+            vec!["key", "revision", "created_at", "updated_at"],
+        ),
+        ("bundle_part", vec!["entry", "part", "mcp_server_id"]),
+        (
+            "bundle_switch",
+            vec!["project_id", "entry", "part", "enabled", "updated_at"],
+        ),
+    ] {
+        let columns: Vec<String> = sqlx::query_scalar(
+            "SELECT column_name::text FROM information_schema.columns \
+             WHERE table_schema = 'public' AND table_name = $1 ORDER BY ordinal_position",
+        )
+        .bind(table)
+        .fetch_all(pool)
+        .await
+        .expect("read the columns");
+        assert_eq!(columns, expected, "{table}'s columns");
+    }
+
+    let user = insert_user(pool, "mod128").await;
+    let htui = insert_project(pool, user, "htui").await;
+    let agy = insert_project(pool, user, "agy").await;
+    let server = async |name: &str| {
+        let id = uuid::Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO mcp_server (id, name, transport, command, created_by) \
+             VALUES ($1, $2, 'stdio', 'reader', $3)",
+        )
+        .bind(id)
+        .bind(name)
+        .bind(user)
+        .execute(pool)
+        .await
+        .expect("insert an mcp_server");
+        id
+    };
+    let owned = server("reader-mcp").await;
+    let spare = server("spare-mcp").await;
+
+    let entry = async |key: &str, revision: i32| {
+        sqlx::query("INSERT INTO bundle_entry (key, revision) VALUES ($1, $2)")
+            .bind(key)
+            .bind(revision)
+            .execute(pool)
+            .await
+    };
+    let part = async |entry: &str, part: &str, server: uuid::Uuid| {
+        sqlx::query("INSERT INTO bundle_part (entry, part, mcp_server_id) VALUES ($1, $2, $3)")
+            .bind(entry)
+            .bind(part)
+            .bind(server)
+            .execute(pool)
+            .await
+    };
+    let switch = async |project: uuid::Uuid, entry: &str, part: Option<&str>, enabled: bool| {
+        sqlx::query(
+            "INSERT INTO bundle_switch (project_id, entry, part, enabled) VALUES ($1, $2, $3, $4)",
+        )
+        .bind(project)
+        .bind(entry)
+        .bind(part)
+        .bind(enabled)
+        .execute(pool)
+        .await
+    };
+
+    entry("reader", 1).await.expect("an entry is admitted");
+    entry("other", 0).await.expect("revision 0 is admitted");
+    for (key, revision, constraint, what) in [
+        ("Reader", 1, "chk_bundle_entry_key", "an upper-case key"),
+        (
+            "1reader",
+            1,
+            "chk_bundle_entry_key",
+            "a key starting with a digit",
+        ),
+        (
+            "a-key-of-thirty-three-bytes-long1",
+            1,
+            "chk_bundle_entry_key",
+            "a key of 33 bytes",
+        ),
+        (
+            "negative",
+            -1,
+            "chk_bundle_entry_revision",
+            "a negative revision",
+        ),
+    ] {
+        let err = entry(key, revision)
+            .await
+            .expect_err("the row breaks a rule");
+        assert_refused_by(err, constraint, what);
+    }
+
+    part("reader", "mcp", owned)
+        .await
+        .expect("a linked part is admitted");
+    let err = part("reader", "Mcp", spare)
+        .await
+        .expect_err("an upper-case part key");
+    assert_refused_by(err, "chk_bundle_part_key", "an upper-case part key");
+    let err = part("other", "mcp", owned)
+        .await
+        .expect_err("a row with two owners");
+    assert_refused_by(err, "uq_bundle_part_server", "a second owner of one row");
+    let err = part("other", "mcp", uuid::Uuid::now_v7())
+        .await
+        .expect_err("an unknown row");
+    assert_refused_by(err, "fk_bundle_part_server", "a link to no row");
+
+    switch(htui, "reader", None, false)
+        .await
+        .expect("an entry switch is admitted");
+    switch(htui, "reader", Some("mcp"), false)
+        .await
+        .expect("a switch of a linked part is admitted");
+    switch(agy, "reader", None, true)
+        .await
+        .expect("another project's entry switch is admitted");
+    let err = switch(htui, "reader", None, true)
+        .await
+        .expect_err("a second entry switch");
+    assert_refused_by(
+        err,
+        "uq_bundle_switch",
+        "a second entry switch of one project (NULLS NOT DISTINCT)",
+    );
+    let err = switch(htui, "reader", Some("daemon"), true)
+        .await
+        .expect_err("an unlinked part");
+    assert_refused_by(err, "fk_bundle_switch_part", "a switch of an unlinked part");
+
+    let code_of = |err: &sqlx::Error| {
+        err.as_database_error()
+            .and_then(|e| e.code())
+            .map(|code| code.into_owned())
+    };
+    let err = sqlx::query("DELETE FROM mcp_server WHERE id = $1")
+        .bind(owned)
+        .execute(pool)
+        .await
+        .expect_err("an owned row is held");
+    assert_eq!(
+        code_of(&err).as_deref(),
+        Some("23001"),
+        "ON DELETE RESTRICT on Postgres 18"
+    );
+    assert_refused_by(err, "fk_bundle_part_server", "deleting an owned row");
+
+    sqlx::query("DELETE FROM project WHERE id = $1")
+        .bind(htui)
+        .execute(pool)
+        .await
+        .expect("delete htui");
+    let left: Vec<(uuid::Uuid, Option<String>)> =
+        sqlx::query_as("SELECT project_id, part FROM bundle_switch")
+            .fetch_all(pool)
+            .await
+            .expect("read the switches");
+    assert_eq!(left, [(agy, None)], "a project delete drops its switches");
+
+    sqlx::query("DELETE FROM bundle_entry WHERE key = 'reader'")
+        .execute(pool)
+        .await
+        .expect("an entry delete cascades its parts and switches");
+    assert_eq!(common::count(pool, "bundle_part").await, 0, "its parts go");
+    assert_eq!(
+        common::count(pool, "bundle_switch").await,
+        0,
+        "its switches go"
+    );
+    sqlx::query("DELETE FROM mcp_server WHERE id = $1")
+        .bind(owned)
+        .execute(pool)
+        .await
+        .expect("an unlinked row deletes");
 
     db.drop_db().await;
 }
