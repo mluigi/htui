@@ -5,6 +5,8 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
+use zeroize::Zeroizing;
+
 use super::{
     container_gone, container_stopped, docker_failed, docker_unreachable, escape_controls,
     no_docker_cli, program_not_found,
@@ -97,30 +99,59 @@ impl DockerCli {
         }
     }
 
+    /// `docker <args…>` on this box in `cwd`, with `env` added to this process's environment,
+    /// stdin empty, stdout as a tail, under `timeout`, through the shared supervision and
+    /// **unclassified** (MOD-117 M3 D3): the compose verbs read the exit themselves.
+    ///
+    /// After `env`, `htui_core::secret::HTUI_OWN_ENV` and every name in `strip` are removed, so
+    /// neither the call nor the inherited environment can hand them on. A value in `env` (a
+    /// component's password) never reaches the argv.
+    ///
+    /// # Errors
+    /// [`ChannelError::Unreachable`] with [`no_docker_cli`] when the client cannot start;
+    /// [`ChannelError::TimedOut`] past `timeout` (the client's process group is killed).
+    pub async fn run_in(
+        &self,
+        verb: &'static str,
+        args: &[String],
+        cwd: &Path,
+        env: &[(String, Zeroizing<String>)],
+        strip: &[String],
+        timeout: Duration,
+    ) -> Result<ExecOutput, ChannelError> {
+        let spec = ExecSpec {
+            verb,
+            argv: args.to_vec(),
+            stdin: StdinFrom::Null,
+            stdout: StdoutTo::Tail,
+            timeout,
+        };
+        self.supervised(&spec, Some(cwd), env, strip).await
+    }
+
     /// `docker <spec.argv…>` with the spec's stdin, stdout and deadline, through the shared
     /// supervision, **unclassified**: the caller classifies with the container it knows.
     ///
     /// A deadline or the cap kills the local client only; a channel owes the kill inside the
     /// container itself.
     pub(crate) async fn run_spec(&self, spec: &ExecSpec) -> Result<ExecOutput, ChannelError> {
+        self.supervised(spec, None, &[], &[]).await
+    }
+
+    /// [`run_spec`](Self::run_spec) and [`run_in`](Self::run_in): the client spawned under the
+    /// shared supervision from [`command_in`](Self::command_in).
+    async fn supervised(
+        &self,
+        spec: &ExecSpec,
+        cwd: Option<&Path>,
+        env: &[(String, Zeroizing<String>)],
+        strip: &[String],
+    ) -> Result<ExecOutput, ChannelError> {
         let stdin = open_stdin(&spec.stdin)?;
         let sink = Sink::open(&spec.stdout)?;
+        let piped = stdin.is_some();
         let build = || -> std::io::Result<tokio::process::Command> {
-            let mut command = tokio::process::Command::new(&self.program);
-            command.args(&spec.argv);
-            for key in htui_core::secret::HTUI_OWN_ENV {
-                command.env_remove(key);
-            }
-            command
-                .stdin(if stdin.is_some() {
-                    Stdio::piped()
-                } else {
-                    Stdio::null()
-                })
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .kill_on_drop(true);
-            Ok(command)
+            Ok(self.command_in(&spec.argv, piped, cwd, env, strip))
         };
         let mut child = match spawn_supervised(build) {
             Ok(child) => child,
@@ -133,6 +164,41 @@ impl DockerCli {
             }
         };
         supervise(spec, child.as_mut(), stdin, sink).await
+    }
+
+    /// The client's command: `args`, in `cwd` when given, `env` added, then
+    /// `htui_core::secret::HTUI_OWN_ENV` and `strip` removed; stdout and stderr piped, stdin
+    /// piped when `stdin_piped`, else null.
+    fn command_in(
+        &self,
+        args: &[String],
+        stdin_piped: bool,
+        cwd: Option<&Path>,
+        env: &[(String, Zeroizing<String>)],
+        strip: &[String],
+    ) -> tokio::process::Command {
+        let mut command = tokio::process::Command::new(&self.program);
+        command.args(args);
+        if let Some(cwd) = cwd {
+            command.current_dir(cwd);
+        }
+        command.envs(env.iter().map(|(name, value)| (name, value.as_str())));
+        for key in htui_core::secret::HTUI_OWN_ENV {
+            command.env_remove(key);
+        }
+        for key in strip {
+            command.env_remove(key);
+        }
+        command
+            .stdin(if stdin_piped {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        command
     }
 }
 
@@ -278,8 +344,86 @@ pub fn classify_exec(code: Option<i32>, stderr: &str, container: &str) -> Option
 
 #[cfg(test)]
 mod tests {
-    use super::{classify, classify_exec, strip_started};
+    use std::ffi::OsStr;
+    use std::path::Path;
+
+    use zeroize::Zeroizing;
+
+    use super::{DockerCli, classify, classify_exec, strip_started};
     use crate::target_channel::{ChannelError, OUTPUT_TAIL};
+
+    /// MOD-117 M3 D3: the command `run_in` spawns, as `command_in` builds it, its env as
+    /// `(name, value)` with `None` for a removed name.
+    fn built(
+        cwd: &Path,
+        env: &[(&str, &str)],
+        strip: &[&str],
+    ) -> (tokio::process::Command, Vec<(String, Option<String>)>) {
+        let env: Vec<(String, Zeroizing<String>)> = env
+            .iter()
+            .map(|(name, value)| ((*name).to_owned(), Zeroizing::new((*value).to_owned())))
+            .collect();
+        let strip: Vec<String> = strip.iter().map(|name| (*name).to_owned()).collect();
+        let args = ["compose".to_owned(), "up".to_owned()];
+        let command = DockerCli::at("/no/docker").command_in(&args, false, Some(cwd), &env, &strip);
+        let envs = command
+            .as_std()
+            .get_envs()
+            .map(|(name, value)| {
+                (
+                    name.to_string_lossy().into_owned(),
+                    value.map(|value| value.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        (command, envs)
+    }
+
+    #[test]
+    fn run_in_sets_cwd_and_env_and_strips_compose_vars() {
+        let cwd = Path::new("/srv/ws/.htui");
+        let (command, envs) = built(
+            cwd,
+            &[("DB_PASSWORD", "hunter2"), ("COMPOSE_FILE", "x.yml")],
+            &["COMPOSE_FILE", "COMPOSE_PROJECT_NAME"],
+        );
+        assert_eq!(command.as_std().get_current_dir(), Some(cwd));
+        assert!(envs.contains(&("DB_PASSWORD".to_owned(), Some("hunter2".to_owned()))));
+        // A stripped name is removed, even when the call's own env named it.
+        assert!(
+            envs.contains(&("COMPOSE_FILE".to_owned(), None)),
+            "{envs:?}"
+        );
+        assert!(
+            envs.contains(&("COMPOSE_PROJECT_NAME".to_owned(), None)),
+            "{envs:?}"
+        );
+        let args: Vec<&OsStr> = command.as_std().get_args().collect();
+        assert_eq!(args, ["compose", "up"]);
+    }
+
+    #[test]
+    fn run_in_never_passes_a_value_in_argv() {
+        let (command, _) = built(Path::new("/tmp"), &[("DB_PASSWORD", "hunter2")], &[]);
+        assert_eq!(command.as_std().get_program(), "/no/docker");
+        for arg in command.as_std().get_args() {
+            assert!(!arg.to_string_lossy().contains("hunter2"), "{arg:?}");
+        }
+    }
+
+    #[test]
+    fn run_in_strips_own_secret_variables() {
+        let (_, envs) = built(Path::new("/tmp"), &[("HTUI_QDRANT_API_KEY", "leak")], &[]);
+        assert!(
+            envs.contains(&("HTUI_QDRANT_API_KEY".to_owned(), None)),
+            "{envs:?}"
+        );
+        assert!(
+            !envs
+                .iter()
+                .any(|(_, value)| value.as_deref() == Some("leak"))
+        );
+    }
 
     const CTR: &str = "htui-run-x";
 
