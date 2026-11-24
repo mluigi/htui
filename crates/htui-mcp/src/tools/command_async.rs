@@ -769,6 +769,7 @@ mod tests {
             command_slot: Arc::new(tokio::sync::Semaphore::new(1)),
             commands: LiveCommands::default(),
             shell: None,
+            env: htui_orch::secrets::StepEnv::default(),
         }
     }
 

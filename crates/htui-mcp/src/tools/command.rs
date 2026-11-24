@@ -6,7 +6,7 @@
 //! step on the session's box. [`Runner::run`] then asks for admission every
 //! [`COMMAND_ADMIT_POLL`] under the class limit D15 resolves per call, ticking
 //! progress (B-11; a tick never waits long on a client that does not read); runs through
-//! [`run_shell_with`] in the session's directory (or through the session's [`CommandShell`] when
+//! [`run_shell_in`] in the session's directory with its step env (MOD-117 D8) (or through the session's [`CommandShell`] when
 //! it runs elsewhere, MOD-44 P29a), its merged output streamed into a
 //! [`LogBuffer`] that is scrubbed and stored as the row's log before the row ends (MOD-152 D4),
 //! beating the claim every [`COMMAND_HEARTBEAT`] (a
@@ -35,8 +35,9 @@ use htui_core::model::{
 use htui_core::scrub::Scrubber;
 use htui_core::store::traits::COMMAND_HEARTBEAT;
 use htui_core::store::{StepFence, StoreError};
+use htui_orch::secrets::StepEnv;
 use htui_orch::tools::{ExtraDirRefusal, ToolScope};
-use htui_orch::verify::{CommandShell, ShellEnd, ShellRun, run_shell_with};
+use htui_orch::verify::{CommandShell, ShellEnd, ShellRun, run_shell_in};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -106,7 +107,7 @@ impl Lease {
     }
 }
 
-/// MOD-78 D4: why [`beat`] returned, which is why [`run_shell_with`] stopped the child.
+/// MOD-78 D4: why [`beat`] returned, which is why [`run_shell_in`] stopped the child.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Stopped {
     /// A beat answered `false`: the queue reaped or cancelled the row.
@@ -382,8 +383,11 @@ pub(crate) struct Runner<S> {
     clock: Arc<dyn Clock>,
     /// The class limit admission asks under.
     limit: u32,
-    /// MOD-44 P29a: where the command runs when not here; `None` is [`run_shell_with`].
+    /// MOD-44 P29a: where the command runs when not here; `None` is [`run_shell_in`].
     shell: Option<Arc<dyn CommandShell>>,
+    /// MOD-117 D8: the session's step env, set on a shell-less command's child; a placed shell
+    /// ignores it.
+    env: StepEnv,
 }
 
 impl<S: htui_core::store::WorkerStore + Clone + Send + Sync + 'static> Runner<S> {
@@ -398,6 +402,7 @@ impl<S: htui_core::store::WorkerStore + Clone + Send + Sync + 'static> Runner<S>
             clock: Arc::clone(&session.clock),
             limit,
             shell: session.shell.clone(),
+            env: session.env.clone(),
         }
     }
 
@@ -497,7 +502,7 @@ impl<S: htui_core::store::WorkerStore + Clone + Send + Sync + 'static> Runner<S>
         watch.running();
 
         // OQ-3: the claim beats until the queue takes the row, the lease is lost (MOD-78 D3(c)) or
-        // the caller stops it; that is `run_shell_with`'s `stop`.
+        // the caller stops it; that is `run_shell_in`'s `stop`.
         let stopped = OnceLock::new();
         let beats = async {
             let why = tokio::select! {
@@ -520,7 +525,7 @@ impl<S: htui_core::store::WorkerStore + Clone + Send + Sync + 'static> Runner<S>
                     .run(&command, &dir, budget, Box::pin(beats), &sink)
                     .await
             }
-            None => run_shell_with(&command, &dir, budget, beats, &sink).await,
+            None => run_shell_in(&command, &dir, self.env.as_map(), budget, beats, &sink).await,
         };
 
         let (status, exit_code) = match ran.ended {

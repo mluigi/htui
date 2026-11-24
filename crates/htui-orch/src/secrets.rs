@@ -1,5 +1,9 @@
 //! MOD-10 D11: one walk's secrets: the environment its sessions receive and the scrubber that
 //! guards every byte it persists, as **one object**, so the two cannot drift.
+//!
+//! MOD-117 M3 D8: beside them, the walk's component layer ([`ComponentLayer`]): the vars of the
+//! components its project uses and their passwords, handed to every run step as a [`StepEnv`]
+//! and masked by the same scrubber.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -28,6 +32,112 @@ pub struct RunSecrets {
     patterns: MinimalScrubber,
     /// Boxed so the struct stays small in every future that holds it (blueprint H-1).
     slot: tokio::sync::OnceCell<Box<Bound>>,
+    /// MOD-117 D8: the component layer, bound once beside `slot` (a provider-less project
+    /// never binds `slot`).
+    components: tokio::sync::OnceCell<Box<Components>>,
+}
+
+/// MOD-117 D8: what a run's components add to its steps: the components' vars (no password among
+/// them) and their passwords (a password's `project_var` → the password). Its `Debug` prints key
+/// names only.
+pub struct ComponentLayer {
+    /// The run env's vars (`instance::run_env`), never a password.
+    pub vars: BTreeMap<String, String>,
+    /// The passwords, masked wherever the walk persists output.
+    pub secrets: ResolvedSecrets,
+}
+
+impl core::fmt::Debug for ComponentLayer {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ComponentLayer")
+            .field("vars", &self.vars.keys().collect::<Vec<_>>())
+            .field("secrets", &self.secrets)
+            .finish()
+    }
+}
+
+/// MOD-117 D8: the env a run step receives from its components (a session's, a verify's, a
+/// shell's), with the mask over its passwords. Cheap to clone. The default is empty and masks
+/// nothing.
+#[derive(Clone, Default)]
+pub struct StepEnv {
+    env: Arc<BTreeMap<String, String>>,
+    mask: Option<Arc<MinimalScrubber>>,
+}
+
+impl StepEnv {
+    /// The vars, then the passwords over them.
+    #[must_use]
+    pub fn as_map(&self) -> &BTreeMap<String, String> {
+        &self.env
+    }
+
+    /// The scrubber over the passwords; `None` when the layer has none.
+    #[must_use]
+    pub fn mask(&self) -> Option<&Arc<MinimalScrubber>> {
+        self.mask.as_ref()
+    }
+
+    /// Whether the env sets nothing.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.env.is_empty()
+    }
+
+    /// `base`, with this env's mask over it; `base` itself when there is no mask.
+    #[must_use]
+    pub fn layered(&self, base: Arc<dyn Scrubber>) -> Arc<dyn Scrubber> {
+        match &self.mask {
+            Some(mask) => Arc::new(Layered {
+                base,
+                mask: mask.clone(),
+            }),
+            None => base,
+        }
+    }
+}
+
+impl PartialEq for StepEnv {
+    /// The env only: the mask is built from it.
+    fn eq(&self, other: &Self) -> bool {
+        self.env == other.env
+    }
+}
+
+impl Eq for StepEnv {}
+
+impl core::fmt::Debug for StepEnv {
+    /// `StepEnv { names: ["DATABASE_URL", "DB_PASSWORD"], masked: true }`: names, never a value.
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("StepEnv")
+            .field("names", &self.env.keys().collect::<Vec<_>>())
+            .field("masked", &self.mask.is_some())
+            .finish()
+    }
+}
+
+/// [`StepEnv::layered`]'s scrubber: the base, then the mask.
+#[derive(Debug)]
+struct Layered {
+    base: Arc<dyn Scrubber>,
+    mask: Arc<MinimalScrubber>,
+}
+
+impl Scrubber for Layered {
+    fn scrub(&self, value: &mut Value) -> Result<(), Unmasked> {
+        self.base.scrub(value)?;
+        self.mask.scrub(value)
+    }
+
+    fn hold_back(&self) -> usize {
+        self.base.hold_back().max(self.mask.hold_back())
+    }
+}
+
+/// The bound component layer: the project it was bound for and its step env.
+struct Components {
+    project: ProjectId,
+    env: StepEnv,
 }
 
 /// What the slot holds: the project it was resolved for (D12's single-project guard) and the
@@ -53,6 +163,7 @@ impl RunSecrets {
             source,
             patterns: MinimalScrubber::new([]),
             slot: tokio::sync::OnceCell::new(),
+            components: tokio::sync::OnceCell::new(),
         }
     }
 
@@ -139,6 +250,54 @@ impl RunSecrets {
         })
     }
 
+    /// MOD-117 D8: binds the walk's component layer for `project`, once. The mask over
+    /// `layer.secrets` is built here; their short keys are logged by name (D17). A second bind
+    /// for the same project is ignored.
+    ///
+    /// # Errors
+    /// [`SecretError::Config`] with [`FOREIGN_PROJECT`] when `project` is not the one the
+    /// secrets were resolved for, or not an earlier layer's.
+    pub fn bind_components(
+        &self,
+        project: ProjectId,
+        layer: ComponentLayer,
+    ) -> Result<(), SecretError> {
+        if self
+            .slot
+            .get()
+            .is_some_and(|bound| bound.project != project)
+        {
+            return Err(SecretError::Config(FOREIGN_PROJECT.to_owned()));
+        }
+        if self.components.get().is_none() {
+            // Losing a race to another bind is answered below, as an earlier bind.
+            let _ = self
+                .components
+                .set(Box::new(Components::build(project, layer)));
+        }
+        match self.components.get() {
+            Some(bound) if bound.project != project => {
+                Err(SecretError::Config(FOREIGN_PROJECT.to_owned()))
+            }
+            Some(_) | None => Ok(()),
+        }
+    }
+
+    /// Whether a component layer is bound (MOD-117 D9: one bring-up per walk).
+    #[must_use]
+    pub fn components_bound(&self) -> bool {
+        self.components.get().is_some()
+    }
+
+    /// The bound layer's step env (the vars, then the passwords over them); empty when unbound.
+    #[must_use]
+    pub fn component_env(&self) -> StepEnv {
+        self.components
+            .get()
+            .map(|bound| bound.env.clone())
+            .unwrap_or_default()
+    }
+
     /// The scrubber in force: the resolved one once bound `Ok`, else `patterns`.
     fn active(&self) -> &MinimalScrubber {
         match self.slot.get().map(|bound| &bound.outcome) {
@@ -159,20 +318,65 @@ fn answer(bound: &Bound, project: ProjectId) -> Result<(), SecretError> {
     }
 }
 
+impl Components {
+    /// The layer as a step env: the vars, then the passwords over them, and the mask built once.
+    fn build(project: ProjectId, layer: ComponentLayer) -> Self {
+        let ComponentLayer { mut vars, secrets } = layer;
+        let mask = if secrets.is_empty() {
+            None
+        } else {
+            let (mask, short) = MinimalScrubber::from_resolved(secrets.as_map());
+            if !short.is_empty() {
+                tracing::warn!(
+                    project = %project,
+                    keys = ?short,
+                    "these component passwords are shorter than the masking floor: injected, \
+                     not masked"
+                );
+            }
+            Some(Arc::new(mask))
+        };
+        vars.extend(
+            secrets
+                .as_map()
+                .iter()
+                .map(|(key, value)| (key.clone(), value.clone())),
+        );
+        Self {
+            project,
+            env: StepEnv {
+                env: Arc::new(vars),
+                mask,
+            },
+        }
+    }
+}
+
 impl Scrubber for RunSecrets {
+    /// The active scrubber, then the component layer's mask (MOD-117 D8).
     fn scrub(&self, value: &mut Value) -> Result<(), Unmasked> {
-        self.active().scrub(value)
+        self.active().scrub(value)?;
+        match self.components.get().and_then(|bound| bound.env.mask()) {
+            Some(mask) => mask.scrub(value),
+            None => Ok(()),
+        }
     }
 
-    /// MOD-10 D18: delegates, so a long resolved secret widens the recorder's seam.
+    /// MOD-10 D18: delegates, so a long resolved secret widens the recorder's seam; the larger
+    /// of the active scrubber's and the component mask's (MOD-117 D8).
     fn hold_back(&self) -> usize {
-        self.active().hold_back()
+        let layer = self
+            .components
+            .get()
+            .and_then(|bound| bound.env.mask())
+            .map_or(0, |mask| mask.hold_back());
+        self.active().hold_back().max(layer)
     }
 }
 
 impl core::fmt::Debug for RunSecrets {
-    /// `RunSecrets { source: true, state: "unresolved" | "resolved" | "refused", keys: 3 }`: no
-    /// value and no key name.
+    /// `RunSecrets { source: true, state: "unresolved" | "resolved" | "refused", keys: 3,
+    /// component_keys: 2 }`: no value and no key name.
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         let (state, keys) = match self.slot.get().map(|bound| &bound.outcome) {
             None => ("unresolved", 0),
@@ -183,6 +387,13 @@ impl core::fmt::Debug for RunSecrets {
             .field("source", &self.source.is_some())
             .field("state", &state)
             .field("keys", &keys)
+            .field(
+                "component_keys",
+                &self
+                    .components
+                    .get()
+                    .map_or(0, |bound| bound.env.as_map().len()),
+            )
             .finish()
     }
 }
@@ -198,7 +409,7 @@ mod tests {
     use htui_core::secret::{INFISICAL, NO_SECRET_SOURCE, PROVIDER_WITHOUT_SCOPE, SecretError};
     use serde_json::{Value, json};
 
-    use super::{FOREIGN_PROJECT, RunSecrets};
+    use super::{ComponentLayer, FOREIGN_PROJECT, RunSecrets, StepEnv};
 
     const SCOPE: &str = r#"{"project_id":"p1","environment":"dev","path":"/"}"#;
 
@@ -476,12 +687,220 @@ mod tests {
         let after = format!("{secrets:?}");
         assert_eq!(
             after,
-            r#"RunSecrets { source: true, state: "resolved", keys: 1 }"#
+            r#"RunSecrets { source: true, state: "resolved", keys: 1, component_keys: 0 }"#
         );
         for rendered in [before, after] {
             assert!(!rendered.contains(VALUE), "{rendered}");
             assert!(!rendered.contains("API_KEY"), "{rendered}");
         }
+    }
+
+    /// A component password: 64 lowercase hex, as MOD-117 D5 generates.
+    const PASSWORD: &str = "0f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c4b5a69788796a5b4c3d2e1f0";
+    /// A component var: the connection URL, which names no password.
+    const URL: &str = "postgres://app@127.0.0.1:5432/app";
+
+    fn layer(vars: &[(&str, &str)], secrets: &[(&str, &str)]) -> ComponentLayer {
+        let owned = |pairs: &[(&str, &str)]| -> BTreeMap<String, String> {
+            pairs
+                .iter()
+                .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+                .collect()
+        };
+        ComponentLayer {
+            vars: owned(vars),
+            secrets: htui_core::secret::ResolvedSecrets::new(owned(secrets)),
+        }
+    }
+
+    /// A layer of one URL var and one password, the var of the same name under it.
+    fn db_layer() -> ComponentLayer {
+        layer(
+            &[("DATABASE_URL", URL), ("DB_PASSWORD", "from-the-vars")],
+            &[("DB_PASSWORD", PASSWORD)],
+        )
+    }
+
+    /// MOD-117 D8: the step env is the vars, then the passwords over them; unbound, it is empty.
+    #[test]
+    fn component_env_layers_passwords_over_vars() {
+        let secrets = RunSecrets::none();
+        assert!(!secrets.components_bound());
+        assert_eq!(secrets.component_env(), StepEnv::default());
+        assert!(secrets.component_env().is_empty());
+        assert!(secrets.component_env().mask().is_none());
+
+        secrets
+            .bind_components(ProjectId::new(), db_layer())
+            .expect("the first bind");
+        assert!(secrets.components_bound());
+        let env = secrets.component_env();
+        assert!(!env.is_empty());
+        assert_eq!(
+            env.as_map(),
+            &BTreeMap::from([
+                ("DATABASE_URL".to_owned(), URL.to_owned()),
+                ("DB_PASSWORD".to_owned(), PASSWORD.to_owned()),
+            ])
+        );
+        assert!(env.mask().is_some(), "a layer with a password masks it");
+
+        let bare = RunSecrets::none();
+        bare.bind_components(ProjectId::new(), layer(&[("A", "1")], &[]))
+            .expect("a vars-only bind");
+        assert!(bare.components_bound());
+        assert!(bare.component_env().mask().is_none(), "nothing to mask");
+    }
+
+    /// R-SEC-2: `env_for` stays the resolved map; the layer reaches a step only through
+    /// `component_env`.
+    #[tokio::test]
+    async fn env_for_ignores_the_layer() {
+        let (_provider, source) = resolving(&[("API_KEY", VALUE)]);
+        let secrets = secrets_over(&source);
+        let project = infisical();
+        secrets
+            .bind_components(project.id, db_layer())
+            .expect("an unbound slot takes any project");
+        let env = secrets.env_for(&project).await.expect("resolves");
+        assert_eq!(
+            env,
+            BTreeMap::from([("API_KEY".to_owned(), VALUE.to_owned())])
+        );
+        assert!(secrets.components_bound());
+    }
+
+    #[tokio::test]
+    async fn the_scrubber_masks_a_component_password_and_not_a_url() {
+        let (_provider, source) = resolving(&[("API_KEY", VALUE)]);
+        let secrets = secrets_over(&source);
+        let project = infisical();
+        secrets.prepare(&project).await.expect("resolves");
+        secrets
+            .bind_components(project.id, db_layer())
+            .expect("the resolved project");
+
+        let masked =
+            scrubbed(&secrets, &format!("url {URL} pw {PASSWORD} key {VALUE}")).expect("masked");
+        assert!(masked.contains(URL), "{masked}");
+        assert!(!masked.contains(PASSWORD), "{masked}");
+        assert!(!masked.contains(VALUE), "{masked}");
+        assert_eq!(masked.matches("[REDACTED]").count(), 2, "{masked}");
+        // The pattern rules still apply over both.
+        assert_eq!(
+            scrubbed(&secrets, &format!("key {AWS}")),
+            Err("aws_access_key_id".to_owned())
+        );
+
+        // `hold_back` is the larger of the two.
+        let long = "z".repeat(150);
+        let wide = RunSecrets::none();
+        wide.bind_components(ProjectId::new(), layer(&[], &[("LONG", &long)]))
+            .expect("binds");
+        assert_eq!(wide.hold_back(), 149);
+        assert_eq!(scrubbed(&wide, &long), Ok("[REDACTED]".to_owned()));
+    }
+
+    #[test]
+    fn a_layer_for_another_project_is_refused() {
+        let secrets = RunSecrets::none();
+        secrets
+            .bind_components(ProjectId::new(), db_layer())
+            .expect("the first bind");
+        assert_eq!(
+            secrets.bind_components(ProjectId::new(), layer(&[("B", "2")], &[])),
+            Err(SecretError::Config(FOREIGN_PROJECT.to_owned()))
+        );
+        assert_eq!(
+            secrets.component_env().as_map().get("DATABASE_URL"),
+            Some(&URL.to_owned())
+        );
+    }
+
+    #[tokio::test]
+    async fn a_layer_for_a_project_other_than_the_resolved_one_is_refused() {
+        let (_provider, source) = resolving(&[("API_KEY", VALUE)]);
+        let secrets = secrets_over(&source);
+        let project = infisical();
+        secrets.prepare(&project).await.expect("resolves");
+
+        assert_eq!(
+            secrets.bind_components(ProjectId::new(), db_layer()),
+            Err(SecretError::Config(FOREIGN_PROJECT.to_owned()))
+        );
+        assert!(!secrets.components_bound());
+        secrets
+            .bind_components(project.id, db_layer())
+            .expect("the resolved project binds");
+        assert!(secrets.components_bound());
+    }
+
+    #[test]
+    fn a_second_bind_keeps_the_first() {
+        let secrets = RunSecrets::none();
+        let project = ProjectId::new();
+        secrets
+            .bind_components(project, db_layer())
+            .expect("the first bind");
+        secrets
+            .bind_components(project, layer(&[("OTHER", "x")], &[]))
+            .expect("a second bind for the same project is ignored");
+        let env = secrets.component_env();
+        assert!(env.as_map().contains_key("DATABASE_URL"));
+        assert!(!env.as_map().contains_key("OTHER"));
+    }
+
+    #[test]
+    fn step_env_debug_prints_names_only() {
+        let secrets = RunSecrets::none();
+        secrets
+            .bind_components(ProjectId::new(), db_layer())
+            .expect("binds");
+        let env = format!("{:?}", secrets.component_env());
+        assert_eq!(
+            env,
+            r#"StepEnv { names: ["DATABASE_URL", "DB_PASSWORD"], masked: true }"#
+        );
+        let layer = format!("{:?}", db_layer());
+        let run = format!("{secrets:?}");
+        assert!(run.contains("component_keys: 2"), "{run}");
+        for rendered in [env, layer, run] {
+            assert!(!rendered.contains(PASSWORD), "{rendered}");
+            assert!(!rendered.contains(URL), "{rendered}");
+            assert!(!rendered.contains("from-the-vars"), "{rendered}");
+        }
+    }
+
+    #[test]
+    fn layered_masks_base_and_layer() {
+        let base_secret = "base-secret-0123456789";
+        let base: Arc<dyn htui_core::scrub::Scrubber> =
+            Arc::new(htui_core::scrub::MinimalScrubber::new([
+                base_secret.to_owned()
+            ]));
+        assert!(Arc::ptr_eq(
+            &StepEnv::default().layered(base.clone()),
+            &base
+        ));
+
+        let secrets = RunSecrets::none();
+        secrets
+            .bind_components(ProjectId::new(), db_layer())
+            .expect("binds");
+        let layered = secrets.component_env().layered(base.clone());
+        let mut value = Value::String(format!("{base_secret} {PASSWORD} {URL}"));
+        layered.scrub(&mut value).expect("masked");
+        let text = value.as_str().expect("a string");
+        assert!(!text.contains(base_secret), "{text}");
+        assert!(!text.contains(PASSWORD), "{text}");
+        assert!(text.contains(URL), "{text}");
+        assert_eq!(layered.hold_back(), base.hold_back());
+
+        let long = "q".repeat(120);
+        let wide = RunSecrets::none();
+        wide.bind_components(ProjectId::new(), layer(&[], &[("LONG", &long)]))
+            .expect("binds");
+        assert_eq!(wide.component_env().layered(base).hold_back(), 119);
     }
 
     #[test]

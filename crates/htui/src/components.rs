@@ -30,11 +30,12 @@ use htui_core::compose::{
     COMPOSE_FILE, GENERATED_MARK, HTUI_DIR, compose_file, env_file_names, env_file_text,
     pick_ports, project_env,
 };
+use htui_core::model::workspace_folder;
 use htui_core::model::{
     BoxId, COMPONENT_SPEC_FORMAT, ComponentId, ComponentPort, ProjectId, ProjectUse, UseChoice,
     WorkspaceComponents, WorkspaceId,
 };
-use htui_core::store::{ComponentStore as _, Result, StoreError};
+use htui_core::store::{ComponentStore as _, Result, StoreError, WriteStore as _};
 use htui_store::{Backend, DATABASE_UNREACHABLE, Writer};
 
 use crate::hierarchy;
@@ -284,6 +285,11 @@ trait Ops: Send + Sync {
         wanted: Vec<(String, String)>,
         home: Option<PathBuf>,
     ) -> impl Future<Output = Result<FilesOutcome>> + Send;
+
+    /// How a port on this box is probed (C-L1): a real `bind` unless a test says otherwise.
+    fn probe(&self) -> PortProbe {
+        PortProbe::real()
+    }
 }
 
 /// Production [`Ops`]: reads from `writer`/`hierarchy` and runs disk steps via `tokio::fs` /
@@ -482,7 +488,8 @@ impl<O: Ops> Served<'_, O> {
             .map(|(port, _)| port)
             .collect();
         let wanted = wanted.to_vec();
-        blocking(move || pick_ports(&wanted, &taken, |port| !probed || !bound(port))).await
+        let probe = self.ops.probe();
+        blocking(move || pick_ports(&wanted, &taken, |port| !probed || !probe.bound(port))).await
     }
 
     /// D12: the ports probed on this box (when the folder is here), the store's write, then the
@@ -494,8 +501,9 @@ impl<O: Ops> Served<'_, O> {
     ) -> Result<StoreReply> {
         if here(self.folder(new.workspace_id).await?, self.ops).await {
             let hosts: Vec<u16> = new.ports.iter().map(|port| port.host).collect();
+            let probe = self.ops.probe();
             if let Some(port) =
-                blocking(move || hosts.into_iter().find(|host| bound(*host))).await?
+                blocking(move || hosts.into_iter().find(|host| probe.bound(*host))).await?
             {
                 return Ok(refused(
                     request,
@@ -591,7 +599,9 @@ async fn here(folder: Option<PathBuf>, ops: &impl Ops) -> bool {
 }
 
 /// `work` under `spawn_blocking` (`R-NF-3`); a panic or a cancel is a `Backend` error.
-async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Result<T> {
+pub(crate) async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T> {
     tokio::task::spawn_blocking(work)
         .await
         .map_err(|err| StoreError::Backend(format!("the components' disk task failed: {err}")))
@@ -616,11 +626,48 @@ fn bound_with(port: u16, probe: impl FnOnce(u16) -> io::Result<()>) -> bool {
     matches!(probe(port), Err(err) if err.kind() == io::ErrorKind::AddrInUse)
 }
 
-/// D10: whether something on this box holds `port`: a loopback `bind` (without `listen`) hits
-/// `AddrInUse` for binds on `0.0.0.0:port` or `127.0.0.1:port`. Blocking (a few syscalls): call it
-/// under `spawn_blocking`.
-fn bound(port: u16) -> bool {
-    bound_with(port, bind_probe)
+/// How a port on this box is probed (D10, MOD-117 M3 C-L1): [`bind_probe`] in production, a fake
+/// in tests, so a unit test never depends on what else holds a port on the box it runs on. Only
+/// `AddrInUse` counts as bound ([`bound_with`]): a loopback `bind` (without `listen`) hits it for
+/// binds on `0.0.0.0:port` or `127.0.0.1:port`.
+#[derive(Clone)]
+pub(crate) struct PortProbe(Arc<dyn Fn(u16) -> io::Result<()> + Send + Sync>);
+
+impl PortProbe {
+    /// A loopback `bind` per port.
+    pub(crate) fn real() -> Self {
+        Self(Arc::new(bind_probe))
+    }
+
+    /// A probe answering `probe` for each port, for tests.
+    #[cfg(test)]
+    pub(crate) fn fake(probe: impl Fn(u16) -> io::Result<()> + Send + Sync + 'static) -> Self {
+        Self(Arc::new(probe))
+    }
+
+    /// A fake under which exactly `held` are bound.
+    #[cfg(test)]
+    pub(crate) fn holding(held: impl IntoIterator<Item = u16>) -> Self {
+        let held: BTreeSet<u16> = held.into_iter().collect();
+        Self::fake(move |port| {
+            if held.contains(&port) {
+                Err(io::ErrorKind::AddrInUse.into())
+            } else {
+                Ok(())
+            }
+        })
+    }
+
+    /// Whether something on this box holds `port`. Blocking: call it under `spawn_blocking`.
+    pub(crate) fn bound(&self, port: u16) -> bool {
+        bound_with(port, |port| (self.0)(port))
+    }
+}
+
+impl std::fmt::Debug for PortProbe {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PortProbe")
+    }
 }
 
 /// Writes `workspace`'s `.htui/` files from the rows as they are now (D11), in this box's folder
@@ -651,6 +698,50 @@ async fn write_files_with(
     let set = ops.workspace_components(writer, workspace).await?;
     let folder = ops.folder(writer, workspace, this_box, home).await?;
     Ok(write_set_with(&set, folder.as_deref(), home, ops).await)
+}
+
+/// MOD-117 M3 (plan D10, D11): `set`'s `.htui/` files written in `folder`, under the
+/// per-workspace files lock and nothing else: the lock is released before the caller runs a
+/// compose verb, so M2's inline requests never wait on a docker call. The component host's
+/// start and bring-up write through here.
+pub(crate) async fn write_set_files(
+    set: &WorkspaceComponents,
+    folder: Option<&Path>,
+    home: Option<&Path>,
+) -> FilesOutcome {
+    let _guard = workspace_lock(set.workspace_id).lock_owned().await;
+    write_set_with(set, folder, home, &RealOps).await
+}
+
+/// MOD-117 M3: this box's folder for `workspace`, as [`hierarchy::workspace_root`] answers it
+/// without reading the whole tree: this box's `workspace_box_path` row, else
+/// `<home>/workspaces/<slug>`. `None` for a workspace that does not exist, or with no row and no
+/// home.
+///
+/// # Errors
+/// Whatever the store reports.
+pub(crate) async fn folder_of(
+    writer: &Writer,
+    workspace: WorkspaceId,
+    this_box: Option<BoxId>,
+    home: Option<&Path>,
+) -> Result<Option<PathBuf>> {
+    let Some(row) = writer.workspace(workspace).await? else {
+        return Ok(None);
+    };
+    let path = match this_box {
+        Some(this_box) => writer
+            .workspace_box_paths(workspace)
+            .await?
+            .into_iter()
+            .find(|path| path.box_id == this_box),
+        None => None,
+    };
+    Ok(match (path.as_ref(), home) {
+        (_, Some(home)) => workspace_folder(&row.slug, path.as_ref(), home),
+        (Some(path), None) => Some(PathBuf::from(&path.folder_path)),
+        (None, None) => None,
+    })
 }
 
 /// D11 over rows already read: nothing is written for a component from a newer htui or a
@@ -899,9 +990,9 @@ mod tests {
     use htui_store::{Backend, CacheStore, DATABASE_UNREACHABLE};
 
     use super::{
-        ComponentsChange, ComponentsRead, DISK_TIMEOUT, FilesOutcome, Ops, REQUEST_NAMES, RealOps,
-        blocking, bound, bound_with, serve_with, serve_with_home, write_files_with, write_set,
-        write_set_within,
+        ComponentsChange, ComponentsRead, DISK_TIMEOUT, FilesOutcome, Ops, PortProbe,
+        REQUEST_NAMES, RealOps, blocking, bound_with, serve_with, serve_with_home,
+        write_files_with, write_set, write_set_within,
     };
     use crate::store_worker::{self, StoreReply, StoreRequest};
 
@@ -1003,19 +1094,71 @@ mod tests {
         }
 
         async fn propose(&self, host: u16) -> (Vec<ComponentPort>, bool) {
+            self.propose_over(host, &RealOps).await
+        }
+
+        /// [`Self::propose`] with this box's ports probed by `ops` (C-L1).
+        async fn propose_over(&self, host: u16, ops: &impl Ops) -> (Vec<ComponentPort>, bool) {
             let wanted = vec![port(host)];
-            match self
-                .serve(StoreRequest::ProposeComponentPorts {
+            match serve_with(
+                &self.backend,
+                &StoreRequest::ProposeComponentPorts {
                     workspace: ids::WORKSPACE_PLATFORM,
                     wanted,
-                })
-                .await
+                },
+                Some(self.home.path()),
+                ops,
+            )
+            .await
             {
                 Ok(StoreReply::ComponentPortsProposed { ports, probed }) => (ports, probed),
                 other => panic!("the proposal answered {other:?}"),
             }
         }
     }
+
+    /// [`RealOps`] with a fake port probe (C-L1): the box's own ports never decide a case.
+    struct Probed(PortProbe);
+
+    impl Ops for Probed {
+        async fn workspace_components<'a>(
+            &'a self,
+            writer: &'a htui_store::Writer,
+            workspace: WorkspaceId,
+        ) -> Result<htui_core::model::WorkspaceComponents, StoreError> {
+            RealOps.workspace_components(writer, workspace).await
+        }
+
+        async fn folder<'a>(
+            &'a self,
+            writer: &'a htui_store::Writer,
+            workspace: WorkspaceId,
+            this_box: Option<htui_core::model::BoxId>,
+            home: Option<&'a Path>,
+        ) -> Result<Option<PathBuf>, StoreError> {
+            RealOps.folder(writer, workspace, this_box, home).await
+        }
+
+        async fn is_dir(&self, folder: PathBuf) -> bool {
+            RealOps.is_dir(folder).await
+        }
+
+        async fn write_disk(
+            &self,
+            folder: PathBuf,
+            wanted: Vec<(String, String)>,
+            home: Option<PathBuf>,
+        ) -> Result<FilesOutcome, StoreError> {
+            RealOps.write_disk(folder, wanted, home).await
+        }
+
+        fn probe(&self) -> PortProbe {
+            self.0.clone()
+        }
+    }
+
+    /// A port no case binds: the fake probes below say whether it is held.
+    const HELD: u16 = 40_100;
 
     /// A port nothing on this box held a moment ago.
     fn ephemeral() -> u16 {
@@ -1442,18 +1585,27 @@ mod tests {
         );
     }
 
+    /// D10, C-L1: a port the probe finds bound is skipped, over a fake probe.
     #[tokio::test]
     async fn propose_skips_a_port_bound_on_this_box() {
         let bench = Bench::new();
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("a local listener");
-        let taken = listener.local_addr().expect("its address").port();
-        assert!(bound(taken));
+        let ops = Probed(PortProbe::holding([HELD, HELD + 1]));
 
-        let (ports, probed) = bench.propose(taken).await;
+        let (ports, probed) = bench.propose_over(HELD, &ops).await;
 
         assert!(probed);
         assert_eq!(ports.len(), 1);
-        assert!(ports[0].host > taken, "{ports:?} moves past {taken}");
+        assert!(
+            ports[0].host > HELD + 1,
+            "{ports:?} moves past {HELD}, {}",
+            HELD + 1
+        );
+
+        // Nothing held: the wanted port stands.
+        let (ports, _) = bench
+            .propose_over(HELD, &Probed(PortProbe::holding([])))
+            .await;
+        assert_eq!(ports, [port(HELD)]);
     }
 
     #[tokio::test]
@@ -1461,7 +1613,7 @@ mod tests {
         let bench = Bench::new();
         let listener = TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0)).expect("a wildcard listener");
         let taken = listener.local_addr().expect("its address").port();
-        assert!(bound(taken));
+        assert!(PortProbe::real().bound(taken));
 
         let socket = socket2::Socket::new(
             socket2::Domain::IPV4,
@@ -1478,7 +1630,7 @@ mod tests {
             .as_socket_ipv4()
             .expect("ipv4")
             .port();
-        assert!(bound(bound_only));
+        assert!(PortProbe::real().bound(bound_only));
 
         let (ports, _) = bench.propose(taken).await;
 
@@ -1514,13 +1666,13 @@ mod tests {
     async fn propose_ignores_local_binds_without_a_folder() {
         let bench = Bench::new();
         std::fs::remove_dir(bench.folder()).expect("the folder goes");
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("a local listener");
-        let taken = listener.local_addr().expect("its address").port();
 
-        let (ports, probed) = bench.propose(taken).await;
+        let (ports, probed) = bench
+            .propose_over(HELD, &Probed(PortProbe::holding([HELD])))
+            .await;
 
         assert!(!probed);
-        assert_eq!(ports, [port(taken)]);
+        assert_eq!(ports, [port(HELD)]);
     }
 
     /// D10: a port stored in any workspace is taken, whichever box runs it.

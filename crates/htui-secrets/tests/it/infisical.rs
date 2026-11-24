@@ -9,87 +9,20 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use crate::support::{ClosedPort, Reply, Stub};
-use htui_core::secret::{MachineIdentity, SecretError, SecretProvider, SecretScope};
+use crate::support::{
+    CLIENT_ID, CLIENT_SECRET, ClosedPort, LOGIN, Quiet as _, Reply, SECRETS, Stub, TOKEN, TOKEN_2,
+    assert_err, error, fastify_404, identity, login_ok, provider, scope, variant,
+};
+use htui_core::secret::{MachineIdentity, SecretError, SecretProvider};
 use htui_secrets::{InfisicalConfig, InfisicalProvider};
 use serde_json::{Value, json};
 
-const CLIENT_ID: &str = "cid-sentinel-1";
-const CLIENT_SECRET: &str = "csecret-sentinel-1";
-const TOKEN: &str = "tok-sentinel-1";
-const TOKEN_2: &str = "tok-sentinel-2";
 const VALUE: &str = "value-sentinel-1";
 
-const LOGIN: &str = "/api/v1/auth/universal-auth/login";
-const SECRETS: &str = "/api/v4/secrets";
 const STATUS: &str = "/api/status";
-
-/// H-8: `expect` and `unwrap_err` print the other side of the `Result` on failure, which for a
-/// `SecretError` could be a leak. These name the case and the error variant only.
-trait Quiet<T> {
-    fn must(self, case: &str) -> T;
-    fn must_fail(self, case: &str) -> SecretError;
-}
-
-impl<T> Quiet<T> for Result<T, SecretError> {
-    #[track_caller]
-    fn must(self, case: &str) -> T {
-        match self {
-            Ok(v) => v,
-            Err(e) => panic!("{case}: failed with {}", variant(&e)),
-        }
-    }
-
-    #[track_caller]
-    fn must_fail(self, case: &str) -> SecretError {
-        match self {
-            Ok(_) => panic!("{case}: succeeded"),
-            Err(e) => e,
-        }
-    }
-}
-
-/// H-8: `assert_eq!` on errors prints both on failure; this names the two variants only.
-#[track_caller]
-fn assert_err(got: &SecretError, want: &SecretError) {
-    assert!(
-        got == want,
-        "wrong error: got {} where {} was expected",
-        variant(got),
-        variant(want)
-    );
-}
-
-fn identity() -> MachineIdentity {
-    MachineIdentity::new(CLIENT_ID, CLIENT_SECRET)
-}
-
-fn login_ok(token: &str, expires_in: u64) -> Reply {
-    Reply::json(
-        200,
-        &json!({"accessToken": token, "expiresIn": expires_in, "accessTokenMaxTTL": 2_592_000,
-                "tokenType": "Bearer"}),
-    )
-}
 
 fn list_ok(secrets: Value, imports: Value) -> Reply {
     Reply::json(200, &json!({"secrets": secrets, "imports": imports}))
-}
-
-fn error(status: u16, name: &str, message: &str) -> Reply {
-    Reply::json(
-        status,
-        &json!({"reqId": "req-1", "statusCode": status, "message": message, "error": name}),
-    )
-}
-
-/// Fastify's default 404 for an unknown route.
-fn fastify_404(method: &str, path: &str) -> Reply {
-    Reply::json(
-        404,
-        &json!({"message": format!("Route {method}:{path} not found"), "error": "Not Found",
-                "statusCode": 404}),
-    )
 }
 
 fn secret(key: &str, value: &str) -> Value {
@@ -105,15 +38,6 @@ fn hidden(key: &str) -> Value {
 fn personal(key: &str, value: &str) -> Value {
     json!({"secretKey": key, "secretValue": value, "secretValueHidden": false,
            "type": "personal"})
-}
-
-fn provider(stub: &Stub) -> InfisicalProvider {
-    InfisicalProvider::new(InfisicalConfig::new(stub.base()), identity())
-        .must("a provider on the stub")
-}
-
-fn scope() -> SecretScope {
-    SecretScope::new("proj-1", "dev", "/app").must("a valid scope")
 }
 
 /// A stub whose login answers `TOKEN` for 30 days and whose list answers `secrets`, no imports.
@@ -1715,29 +1639,6 @@ async fn health_on_an_unreachable_server_names_the_status_endpoint() {
 // ---------------------------------------------------------------------------------------------
 // Leak (D10)
 // ---------------------------------------------------------------------------------------------
-
-/// Exhaustive, no wildcard: a new variant fails to compile here and needs a scenario.
-fn variant(e: &SecretError) -> &'static str {
-    match e {
-        SecretError::NoIdentity => "NoIdentity",
-        SecretError::Config(_) => "Config",
-        SecretError::Unreachable { .. } => "Unreachable",
-        SecretError::BadCredentials => "BadCredentials",
-        SecretError::IdentityLocked => "IdentityLocked",
-        SecretError::LoginRefusedEarlier => "LoginRefusedEarlier",
-        SecretError::LoginCoolingDown { .. } => "LoginCoolingDown",
-        SecretError::ProjectNotFound => "ProjectNotFound",
-        SecretError::PathNotFound { .. } => "PathNotFound",
-        SecretError::PermissionDenied { .. } => "PermissionDenied",
-        SecretError::RateLimited { .. } => "RateLimited",
-        SecretError::UnsupportedServer { .. } => "UnsupportedServer",
-        SecretError::InvalidKey { .. } => "InvalidKey",
-        SecretError::InvalidValue { .. } => "InvalidValue",
-        // Raised by `htui_core::secret::check_env`, never by the provider.
-        SecretError::ReservedKey { .. } => "ReservedKey",
-        SecretError::Protocol { .. } => "Protocol",
-    }
-}
 
 /// The first resolve's error on a stub with `login` and `list` scripted.
 async fn scenario(login: Reply, list: Reply) -> SecretError {

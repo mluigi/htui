@@ -7,18 +7,28 @@
 //! A case that wants `.htui/` written makes that folder only after its components are added: with
 //! the folder on this box an add probes its ports here, and a port this machine happens to use
 //! would move them.
+//!
+//! MOD-117 M3 T6: the status, `space` and retire cases serve the component host's requests
+//! through a host over a `FakeCompose` and advance with `drive`, polled until the host's task has
+//! answered; the M2 cases stay on `settle`, where those requests are refused and absorbed.
 #![cfg(feature = "testkit")]
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
 
+use htui::agent_worker::AgentRuntime;
 use htui::app::Action;
+use htui::component_host::{ComponentHost, MemoryVault};
 use htui::store_worker::StoreRequest;
 use htui::testkit::Harness;
 use htui::ui::tabs::WorkspacesTab;
+use htui_agent::target_channel::ExecOutput;
 use htui_core::compose::{COMPOSE_FILE, HTUI_DIR, default_ports};
 use htui_core::fixtures::ids;
-use htui_core::model::{ComponentId, NewComponent, ProjectUse, UseChoice};
+use htui_core::model::{ComponentId, ComponentPort, NewComponent, ProjectUse, UseChoice};
 use htui_core::store::{ComponentKindStore as _, ComponentStore as _, MemStore};
+use htui_orch::fake::FakeCompose;
 use uuid::Uuid;
 
 /// The `db` component's id.
@@ -43,9 +53,96 @@ async fn open() -> (Harness, MemStore, PathBuf) {
     (harness, store, home)
 }
 
+/// MOD-117 M3: [`open`] with the component host's requests served through a host over
+/// `compose`, a memory vault and the harness's home; the fake is the case's, so it reads the
+/// calls.
+async fn open_with(compose: Arc<FakeCompose>) -> (Harness, MemStore, PathBuf) {
+    let store = MemStore::demo();
+    let harness = Harness::over(store.clone());
+    let home = harness.home().to_path_buf();
+    let host = Arc::new(ComponentHost::new(
+        compose,
+        Arc::new(MemoryVault::default()),
+        None,
+        Some(home.clone()),
+    ));
+    let runtime =
+        AgentRuntime::new(htui_agent::registry::DriverFactory::new()).with_components(host);
+    let mut harness = harness
+        .size(100, 30)
+        .with_agent_runtime(runtime)
+        .with_tab(Box::new(WorkspacesTab::new().with_home(Some(&home))));
+    harness.settle().await;
+    assert_eq!(harness.app().top_bar.workspace, "Graphics");
+    (harness, store, home)
+}
+
+/// `drive` until the frame satisfies `done`: the host answers from a task of its own, so a
+/// drive can end before its reply is sent.
+async fn drive_until(harness: &mut Harness, done: impl Fn(&str) -> bool) -> String {
+    for _ in 0..200 {
+        harness.drive().await;
+        let frame = harness.render();
+        if done(&frame) {
+            return frame;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("the frame never settled:\n{}", harness.render());
+}
+
+/// The detail's table row of `name`, if drawn (the detail pane starts after `││`).
+fn table_row<'f>(frame: &'f str, name: &str) -> Option<&'f str> {
+    let needle = format!("\u{2502}\u{2502}{name} ");
+    frame.lines().find(|line| line.contains(&needle))
+}
+
+/// `docker compose ps` printing `rows` of `(service, state, health)`, one JSON line each.
+fn ps(rows: &[(&str, &str, &str)]) -> Result<ExecOutput, htui_orch::components::ComposeError> {
+    let stdout = rows
+        .iter()
+        .map(|(service, state, health)| {
+            serde_json::json!({
+                "Name": format!("htui-test-{service}-1"),
+                "Service": service,
+                "State": state,
+                "Health": health,
+            })
+            .to_string()
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    Ok(ExecOutput {
+        code: Some(0),
+        stdout,
+        ..ExecOutput::default()
+    })
+}
+
+/// A port free on this box now: the start's re-check binds it, so a default one this machine
+/// happens to use would refuse the start.
+fn free_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .and_then(|listener| listener.local_addr())
+        .expect("a free port")
+        .port()
+}
+
 /// Adds `name`, of the bundled `slug` at its default version on its default ports, to Platform
 /// by request.
 async fn add(harness: &mut Harness, store: &MemStore, id: ComponentId, slug: &str, name: &str) {
+    add_on(harness, store, id, slug, name, None).await;
+}
+
+/// [`add`], its first host port `port` when given.
+async fn add_on(
+    harness: &mut Harness,
+    store: &MemStore,
+    id: ComponentId,
+    slug: &str,
+    name: &str,
+    port: Option<u16>,
+) {
     let kind = store
         .component_kinds()
         .await
@@ -54,6 +151,13 @@ async fn add(harness: &mut Harness, store: &MemStore, id: ComponentId, slug: &st
         .find(|kind| kind.slug == slug)
         .unwrap_or_else(|| panic!("`{slug}` is bundled"));
     let containers = vec!["main".to_owned()];
+    let mut ports = default_ports(&kind.spec, &containers);
+    if let (Some(port), Some(first)) = (port, ports.first_mut()) {
+        *first = ComponentPort {
+            host: port,
+            ..first.clone()
+        };
+    }
     let new = NewComponent {
         id,
         workspace_id: ids::WORKSPACE_PLATFORM,
@@ -61,7 +165,7 @@ async fn add(harness: &mut Harness, store: &MemStore, id: ComponentId, slug: &st
         name: name.to_owned(),
         kind_id: kind.id,
         version: kind.spec.default_version.clone(),
-        ports: default_ports(&kind.spec, &containers),
+        ports,
         containers,
         services: Vec::new(),
     };
@@ -280,4 +384,136 @@ async fn d_removes_a_component() {
     let detail = detail_text(&harness.render());
     assert!(detail.contains("cache redis"), "{detail}");
     assert!(!detail.contains("db postgres"), "{detail}");
+}
+
+/// MOD-117 M3 D13: the workspace rows' `status` is each instance's state as `ps` reports it.
+#[tokio::test]
+async fn components_status_100() {
+    let compose = Arc::new(FakeCompose::new());
+    compose.answer(
+        "ps",
+        ps(&[("db", "running", "healthy"), ("cache", "exited", "")]),
+    );
+    let (mut harness, store, _home) = open_with(Arc::clone(&compose)).await;
+    with_two(&mut harness, &store).await;
+    select(&mut harness, "Platform").await;
+    harness.key("l");
+    let frame = drive_until(&mut harness, |frame| detail_text(frame).contains("healthy")).await;
+    let detail = detail_text(&frame);
+    assert!(detail.contains("db postgres"), "{frame}");
+    assert!(
+        table_row(&frame, "db").is_some_and(|row| row.contains("healthy")),
+        "{frame}"
+    );
+    assert!(
+        table_row(&frame, "cache").is_some_and(|row| row.contains("stopped")),
+        "{frame}"
+    );
+    assert!(
+        compose.calls().iter().any(|call| call.verb == "ps"),
+        "{:?}",
+        compose.calls()
+    );
+    insta::assert_snapshot!("components_status_100", frame);
+}
+
+/// MOD-117 M3 D11, D13: `space` on a stopped `db` starts it: the status line says so while the
+/// start is out, then the host's sentence, and the cell moves to the state read after.
+#[tokio::test]
+async fn space_starts_db_and_the_status_moves() {
+    let compose = Arc::new(FakeCompose::new());
+    let stopped = || ps(&[("db", "exited", "")]);
+    // The status read on entering, the start's own `ps`, then every one after the `up`.
+    compose.answer("ps", stopped());
+    compose.answer("ps", stopped());
+    compose.answer("ps", ps(&[("db", "running", "healthy")]));
+    let (mut harness, store, home) = open_with(Arc::clone(&compose)).await;
+    let port = free_port();
+    add_on(&mut harness, &store, DB, "postgres", "db", Some(port)).await;
+    // The folder now, so the start writes `.htui/` (nothing was probed on this box).
+    std::fs::create_dir_all(htui_dir(&home).parent().expect("a parent"))
+        .expect("the folder is made");
+    select(&mut harness, "Platform").await;
+    harness.key("l");
+    let frame = drive_until(&mut harness, |frame| {
+        table_row(frame, "db").is_some_and(|row| row.contains("stopped"))
+    })
+    .await;
+    assert!(!frame.contains("healthy"), "{frame}");
+
+    harness.key("space");
+    assert!(
+        harness.render().contains("starting db\u{2026}"),
+        "{}",
+        harness.render()
+    );
+    let frame = drive_until(&mut harness, |frame| {
+        table_row(frame, "db").is_some_and(|row| row.contains("healthy"))
+    })
+    .await;
+    assert!(
+        frame.contains(&format!(
+            "db started \u{b7} healthy \u{b7} 127.0.0.1:{port}"
+        )),
+        "{frame}"
+    );
+    let verbs: Vec<&str> = compose.calls().iter().map(|call| call.verb).collect();
+    assert!(verbs.contains(&"up"), "{verbs:?}");
+    assert!(htui_dir(&home).join(COMPOSE_FILE).is_file());
+}
+
+/// MOD-117 M3 D12: removing `db` retires its containers by its component label once the store
+/// write has landed.
+#[tokio::test]
+async fn removing_db_retires_its_container() {
+    let compose = Arc::new(FakeCompose::new());
+    compose.answer(
+        "ps-labels",
+        Ok(ExecOutput {
+            code: Some(0),
+            stdout: serde_json::json!({"ID": "c0ffee", "Names": "htui-test-db-1"}).to_string(),
+            ..ExecOutput::default()
+        }),
+    );
+    let (mut harness, store, _home) = open_with(Arc::clone(&compose)).await;
+    with_two(&mut harness, &store).await;
+    select(&mut harness, "Platform").await;
+    harness.key("l");
+    harness.drive().await;
+    // `cache` first, `db` second.
+    harness.key("J");
+    harness.key("d");
+    harness.key("y");
+    let frame = drive_until(&mut harness, |frame| {
+        frame.contains("removed htui-test-db-1")
+    })
+    .await;
+    assert!(!detail_text(&frame).contains("db postgres"), "{frame}");
+    let calls = compose.calls();
+    let listed = calls
+        .iter()
+        .find(|call| call.verb == "ps-labels")
+        .unwrap_or_else(|| panic!("no container list: {calls:?}"));
+    assert!(
+        listed
+            .args
+            .iter()
+            .any(|arg| *arg == format!("label=htui.component={DB}")),
+        "{:?}",
+        listed.args
+    );
+    let removed = calls
+        .iter()
+        .find(|call| call.verb == "rm")
+        .unwrap_or_else(|| panic!("no rm: {calls:?}"));
+    assert!(
+        removed.args.iter().any(|arg| arg == "c0ffee"),
+        "{:?}",
+        removed.args
+    );
+    assert!(
+        !removed.args.iter().any(|arg| arg == "-v"),
+        "volumes stay: {:?}",
+        removed.args
+    );
 }

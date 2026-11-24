@@ -43,6 +43,7 @@ use ratatui::widgets::Paragraph;
 use zeroize::Zeroizing;
 
 use crate::app::{Action, Ctx, Handled};
+use crate::component_host::ComponentSync;
 use crate::hierarchy::{HierarchySnapshot, ScopeWrite};
 use crate::keys::{Act, Hint, HintSpec, Keys, Stack, views};
 use crate::secrets_settings::{
@@ -66,6 +67,9 @@ use crossterm::event::KeyEvent;
 
 /// What a keyring row says before the first reply.
 const NOT_READ: &str = "not read yet";
+
+/// [`StoreRequest::SyncComponentSecrets`]'s name (MOD-117 M3 D7).
+const SYNC_COMPONENT_SECRETS: &str = crate::component_host::REQUEST_NAMES[4];
 /// What a keyring row says on `Backend::Memory` (D10): not "none", which would be a claim about a
 /// keyring this session never opened.
 const DEMO_ROW: &str = "n/a in a demo session";
@@ -1449,6 +1453,11 @@ impl SecretsSection {
             ctx.request(StoreRequest::SecretsTree(ctx.scope.workspace_id));
         }
         if outcome == ScopeWrite::Applied {
+            // MOD-117 M3 D7: a binding written: the project's component secrets follow it to its
+            // folder (a stale write wrote nothing, so nothing follows).
+            ctx.request(StoreRequest::SyncComponentSecrets(ComponentSync::Project(
+                project,
+            )));
             self.scope_checks.remove(&project);
             let ours = matches!(self.busy, Some(Write::Scope { project: p, .. }) if p == project);
             self.landed(ours, self.checking == Some(Checking::Scope(project)));
@@ -1567,6 +1576,10 @@ impl SecretsSection {
                 self.checking = None;
             }
             self.refuse(message.to_owned());
+        } else if request == SYNC_COMPONENT_SECRETS && !crate::component_host::no_host(message) {
+            // MOD-117 M3 C-L3: the binding stands either way; a sync refused for want of a host
+            // (`--demo`, no runtime) is absorbed, any other refusal is said on the status line.
+            ctx.emit(Action::Error(format!("{request}: {message}")));
         }
     }
 }
@@ -1699,6 +1712,15 @@ impl SettingsSection for SecretsSection {
                 outcome,
             } => self.on_scope_written(*project, tree, *outcome, ctx),
             StoreReply::SecretCheck(check) => self.on_check(check),
+            // MOD-117 M3 D7: what the sync after a binding write wrote, key names only.
+            StoreReply::ComponentSecretsSynced(report) if !report.lines.is_empty() => {
+                let said = report.lines.join(" \u{b7} ");
+                if report.failed {
+                    self.refuse(said);
+                } else {
+                    self.say(&said);
+                }
+            }
             StoreReply::Failed { request, message } => self.on_failed(request, message, ctx),
             _ => {}
         }
@@ -1706,6 +1728,13 @@ impl SettingsSection for SecretsSection {
 
     fn key_hint(&self, keys: &Keys, theme: &Theme) -> Option<Line<'static>> {
         key_line(self.hint_text(keys), theme)
+    }
+
+    /// MOD-117 M3 D7: a refused sync (no component host: `--demo`, a harness without a
+    /// runtime) has nothing to add to the binding it followed, which stands; C-L3: any other
+    /// refusal of it is said on the status line by the section's own refusal handling.
+    fn absorbs_failure(&self, request: &str) -> bool {
+        request == SYNC_COMPONENT_SECRETS
     }
 
     fn scroll(&self) -> Option<ScrollSpan> {
@@ -1799,6 +1828,115 @@ fn asks_again(reload: Option<&str>) -> String {
 mod tests {
     use super::*;
     use crossterm::event::KeyCode;
+
+    /// MOD-117 M3: the demo's `Graphics` tree, read as the section's token would be.
+    async fn graphics_tree() -> HierarchySnapshot {
+        crate::hierarchy::snapshot(
+            &htui_core::store::MemStore::demo(),
+            htui_core::fixtures::ids::WORKSPACE_GRAPHICS,
+            None,
+        )
+        .await
+        .expect("the store answers")
+        .expect("the demo has `Graphics`")
+    }
+
+    /// The `SyncComponentSecrets` requests among `actions`.
+    fn syncs(actions: Vec<Action>) -> Vec<ComponentSync> {
+        actions
+            .into_iter()
+            .filter_map(|action| match action {
+                Action::Store(StoreRequest::SyncComponentSecrets(sync)) => Some(sync),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// MOD-117 M3 D7: an applied binding write syncs that project's component secrets, and the
+    /// sync's lines land on the section's notice line.
+    #[tokio::test]
+    async fn a_binding_write_syncs_component_secrets() {
+        let bench = crate::testkit::SectionBench::new().await;
+        let mut section = SecretsSection::new();
+        let tree = graphics_tree().await;
+        let project = tree.projects[0].project.id;
+        bench.reply(
+            &mut section,
+            &StoreReply::SecretScopeWritten {
+                project,
+                tree: Box::new(tree),
+                outcome: ScopeWrite::Applied,
+            },
+        );
+        assert_eq!(syncs(bench.drained()), [ComponentSync::Project(project)]);
+        const LINE: &str = "vulkan: wrote DATABASE_URL, PGPASSWORD to /graphics/vulkan";
+        bench.reply(
+            &mut section,
+            &StoreReply::ComponentSecretsSynced(Box::new(
+                crate::component_host::SecretsSyncReport {
+                    lines: vec![LINE.to_owned()],
+                    failed: false,
+                },
+            )),
+        );
+        let lines = section.notice_lines(100, &Theme::default());
+        assert_eq!(
+            lines.iter().map(ToString::to_string).collect::<Vec<_>>(),
+            [LINE]
+        );
+        assert!(section.absorbs_failure(SYNC_COMPONENT_SECRETS));
+    }
+
+    /// MOD-117 M3 C-L3: a sync refused for want of a host is absorbed; any other refusal of it
+    /// goes to the status line.
+    #[tokio::test]
+    async fn only_a_hostless_sync_refusal_is_absorbed() {
+        let bench = crate::testkit::SectionBench::new().await;
+        let mut section = SecretsSection::new();
+        let _ = bench.drained();
+        for message in [
+            crate::agent_worker::COMPONENTS_OFF,
+            crate::store_worker::NO_AGENT_RUNTIME,
+        ] {
+            bench.reply(
+                &mut section,
+                &StoreReply::Failed {
+                    request: SYNC_COMPONENT_SECRETS,
+                    message: message.to_owned(),
+                },
+            );
+        }
+        assert!(bench.errors().is_empty());
+        bench.reply(
+            &mut section,
+            &StoreReply::Failed {
+                request: SYNC_COMPONENT_SECRETS,
+                message: "the components need the database".to_owned(),
+            },
+        );
+        assert_eq!(
+            bench.errors(),
+            ["sync_component_secrets: the components need the database"]
+        );
+    }
+
+    /// MOD-117 M3 D7: a stale binding write wrote nothing, so nothing is synced.
+    #[tokio::test]
+    async fn a_stale_binding_write_does_not_sync() {
+        let bench = crate::testkit::SectionBench::new().await;
+        let mut section = SecretsSection::new();
+        let tree = graphics_tree().await;
+        let project = tree.projects[0].project.id;
+        bench.reply(
+            &mut section,
+            &StoreReply::SecretScopeWritten {
+                project,
+                tree: Box::new(tree),
+                outcome: ScopeWrite::Stale,
+            },
+        );
+        assert!(syncs(bench.drained()).is_empty());
+    }
 
     /// MOD-67 M6 D4, PA-6: the Health and latch sentences and the questions, keys unbound.
     #[test]

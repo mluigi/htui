@@ -8,6 +8,7 @@
 
 #![cfg(unix)]
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -23,10 +24,12 @@ use htui_core::model::{
 };
 use htui_core::prompt::render::HostnameLine;
 use htui_core::scrub::{MinimalScrubber, Scrubber, Unmasked};
+use htui_core::secret::ResolvedSecrets;
 use htui_core::store::{MemStore, StepFence, WriteStore};
 use htui_mcp::channel::{Address, Token};
 use htui_mcp::protocol::CallResult;
 use htui_mcp::{ENV_ADDR, ENV_TOKEN, McpClient, McpHost, RELAY_VERSION};
+use htui_orch::secrets::{ComponentLayer, RunSecrets, StepEnv};
 use htui_orch::tools::{ToolHost, ToolLease, ToolScope};
 use htui_orch::verify::{CommandShell, PlacedShell};
 use htui_store::Backend;
@@ -1428,4 +1431,121 @@ async fn a_session_with_no_shell_runs_here() {
         .expect("the call"));
     let sub = dir.path().join("sub").canonicalize().expect("canonical");
     assert_eq!(answer["output"], json!(format!("{}\n", sub.display())));
+}
+
+// -- MOD-117 M3 T4b: a run step's env (plan D8) -----------------------------------------------
+
+/// The step env's var.
+const COMPONENT_URL: &str = "postgres://htui@127.0.0.1:5432/htui";
+
+/// The step env's password: long, and not pattern-shaped, so only the layer's mask can hide it.
+const COMPONENT_PASSWORD: &str = "sentinel-component-password-5501";
+
+/// A run's step env: `COMPONENT_URL` and the password `DB_PASSWORD`, masked.
+fn step_env() -> StepEnv {
+    let secrets = RunSecrets::none();
+    secrets
+        .bind_components(
+            ids::PROJECT_HTUI,
+            ComponentLayer {
+                vars: BTreeMap::from([("COMPONENT_URL".to_owned(), COMPONENT_URL.to_owned())]),
+                secrets: ResolvedSecrets::new(BTreeMap::from([(
+                    "DB_PASSWORD".to_owned(),
+                    COMPONENT_PASSWORD.to_owned(),
+                )])),
+            },
+        )
+        .expect("the first bind");
+    secrets.component_env()
+}
+
+/// A live run-step session on `scope` with `env`, and its initialised in-process client.
+async fn open_step(
+    host: &McpHost<Backend>,
+    scope: ToolScope,
+    env: StepEnv,
+) -> (ToolLease, McpClient) {
+    let lease = host.open_step(scope, None, env).expect("a lease");
+    let mut client = host
+        .client(&lease.spec.env[ENV_TOKEN])
+        .expect("a live session");
+    client.initialize().await.expect("initialize");
+    (lease, client)
+}
+
+/// D8: a run step's `command_run` sees the step env; the password is masked in the answer, the
+/// stored row and the log `command_output_read` reads.
+#[tokio::test]
+async fn command_run_sees_the_component_env_and_masks_the_password() {
+    let dir = tempfile::tempdir().expect("a scratch cwd");
+    let store = MemStore::demo();
+    let host = host(&store);
+    let (_lease, mut client) = open_step(&host, scope(dir.path(), true), step_env()).await;
+
+    let answer = ok(&client
+        .call(
+            "command_run",
+            json!({"class": "build", "command": "printenv COMPONENT_URL DB_PASSWORD"}),
+        )
+        .await
+        .expect("the call"));
+    assert_eq!(answer["exit_code"], json!(0), "{answer}");
+    let output = answer["output"].as_str().expect("output");
+    assert_eq!(output, format!("{COMPONENT_URL}\n[REDACTED]\n"));
+    let id = answer["command_run_id"].as_str().expect("the row's id");
+    let stored = row(&store, id).await;
+    assert_eq!(stored.output.as_deref(), Some(output));
+    let log = ok(&client
+        .call("command_output_read", json!({"command_run_id": id}))
+        .await
+        .expect("the call"));
+    let text = log["text"].as_str().expect("the log's text");
+    assert!(
+        text.contains(COMPONENT_URL) && !text.contains(COMPONENT_PASSWORD),
+        "{text}"
+    );
+}
+
+/// D8: a run step's `command_start` sees the step env too, its password masked.
+#[tokio::test]
+async fn command_start_sees_the_component_env() {
+    let dir = tempfile::tempdir().expect("a scratch cwd");
+    let store = MemStore::demo();
+    let host = host(&store);
+    let (_lease, mut client) = open_step(&host, scope(dir.path(), true), step_env()).await;
+
+    let started = ok(&client
+        .call(
+            "command_start",
+            json!({"class": "build", "command": "printenv COMPONENT_URL DB_PASSWORD"}),
+        )
+        .await
+        .expect("the call"));
+    let id = started["command_run_id"].as_str().expect("the row's id");
+    let done = until_status(&store, CommandRunStatus::Done).await;
+    assert_eq!(done.id.to_string(), id);
+    assert_eq!(done.exit_code, Some(0));
+    assert_eq!(
+        done.output.as_deref(),
+        Some(format!("{COMPONENT_URL}\n[REDACTED]\n").as_str())
+    );
+}
+
+/// D8, Q-C: a chat's session (`open`) gets no step env, even beside a run step's on one host.
+#[tokio::test]
+async fn a_chat_session_gets_no_env() {
+    let dir = tempfile::tempdir().expect("a scratch cwd");
+    let store = MemStore::demo();
+    let host = host(&store);
+    let (_step, _step_client) = open_step(&host, scope(dir.path(), true), step_env()).await;
+    let (_lease, mut client) = open(&host, scope(dir.path(), true)).await;
+
+    let answer = ok(&client
+        .call(
+            "command_run",
+            json!({"class": "build", "command": "printenv COMPONENT_URL DB_PASSWORD; echo rc=$?"}),
+        )
+        .await
+        .expect("the call"));
+    assert_eq!(answer["output"], json!("rc=1\n"), "{answer}");
 }

@@ -232,6 +232,7 @@ macro_rules! with_engine {
                 .as_ref()
                 .map(|tools| Arc::clone(tools) as Arc<dyn ToolHost>),
             targets: Some(&fix.targets),
+            components: None,
         });
         $body
     }};

@@ -89,7 +89,17 @@ pub(crate) async fn provider_with_generation(
 /// A keyring failure, as `Config`. `htui_store::secret`'s messages name slots, never values
 /// (`get_machine_identity`'s half-identity sentence included).
 fn keyring_unreadable(err: &htui_core::store::StoreError) -> SecretError {
-    SecretError::Config(format!("the OS keyring could not be read: {err}"))
+    SecretError::Config(format!("{KEYRING_UNREADABLE}: {err}"))
+}
+
+/// The head of [`keyring_unreadable`]'s sentence.
+pub(crate) const KEYRING_UNREADABLE: &str = "the OS keyring could not be read";
+
+/// Whether `err` is this source's keyring failure (unreadable, or silent past its deadline), the
+/// one `Config` that may pass (MOD-117 M3 R-D2): a component bring-up retries it.
+pub(crate) fn is_keyring_failure(err: &SecretError) -> bool {
+    matches!(err, SecretError::Config(message)
+        if message == KEYRING_SILENT || message.starts_with(KEYRING_UNREADABLE))
 }
 
 /// Builds a provider for a normalised URL and an identity (production: `InfisicalProvider::new`).

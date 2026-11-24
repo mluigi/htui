@@ -4,9 +4,9 @@ expression: frame
 ---
 Graphics   ¹Workspaces          0 working · 0 waiting · memory · DESKTOP-HTUI ·  F9  about   ?  keys
 ╭─ Workspaces ───────────────────────────────────╮╭─ agy ────── overview  components  requirements ╮
-│ ▾ Graphics  ● open                             ││name   kind      use                            │
-│     overview                                   ││cache  redis     own :6380                      │
-│     Vulkan Tutorials                           ││db     postgres  workspace's :5432              │
+│ ▾ Graphics  ● open                             ││name   kind      use                status      │
+│     overview                                   ││cache  redis     own :6380          —           │
+│     Vulkan Tutorials                           ││db     postgres  workspace's :5432  —           │
 │ ▾ Platform  ◐ background · 1 running           ││                                                │
 │     overview                                   ││── env of `cache` for agy ──────────────────────│
 │     htui                                       ││REDIS_URL=redis://127.0.0.1:6380                │
@@ -31,4 +31,4 @@ Graphics   ¹Workspaces          0 working · 0 waiting · memory · DESKTOP-HTU
 │                                                ││                                                │
 │                                                ││                                                │
 │                                                ││                                                │
-╰─N new · u use · J/K component · d remove …─────╯╰────────────────────────────────────────────────╯
+╰─N new · u use · Space start/stop …─────────────╯╰────────────────────────────────────────────────╯

@@ -632,15 +632,35 @@ pub fn fake_machine_identity() -> (Option<String>, Option<String>) {
     }
 }
 
+/// What the fake keyring holds of the component passwords, keyed by
+/// [`crate::secret::component_password_user`], for assertions (MOD-117 M3 T2b).
+///
+/// # Panics
+///
+/// Outside a [`mock_keyring`] guard, and under a [`mock_keyring_broken`] one (as
+/// [`fake_qdrant_dsn`]).
+pub fn fake_component_passwords() -> std::collections::BTreeMap<String, String> {
+    match crate::secret::fake()
+        .clone()
+        .expect("fake keyring not installed; take a `mock_keyring()` guard first")
+    {
+        crate::secret::Fake::Slot(slots) => slots.component_passwords,
+        crate::secret::Fake::Broken(_) => {
+            panic!("the fake keyring is broken; it holds no component password to read")
+        }
+    }
+}
+
 /// Makes the installed fake refuse every **store** to `user` (one of the `INFISICAL_*_USER`
-/// constants) until the guard drops. Used to prove `set_machine_identity` leaves no half.
+/// constants, or a [`crate::secret::component_password_user`]) until the guard drops. Used to
+/// prove `set_machine_identity` leaves no half, and that a refused password write changes nothing.
 ///
 /// # Panics
 ///
 /// Outside a [`mock_keyring`] guard, and under a [`mock_keyring_broken`] one.
-pub fn refuse_fake_store(user: &'static str) {
+pub fn refuse_fake_store(user: &str) {
     match &mut *crate::secret::fake() {
-        Some(crate::secret::Fake::Slot(slots)) => slots.refuse_store = Some(user),
+        Some(crate::secret::Fake::Slot(slots)) => slots.refuse_store = Some(user.to_owned()),
         Some(crate::secret::Fake::Broken(_)) => {
             panic!("the fake keyring is broken; it already refuses every store")
         }

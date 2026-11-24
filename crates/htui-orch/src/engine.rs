@@ -584,6 +584,8 @@ where
     /// carry its docker targets (MOD-44 P32), or the ones a test injects; `None` refuses a driven
     /// run at prepare with [`no_target_ops`](crate::target::ops::no_target_ops).
     pub targets: Option<&'a dyn crate::target::ops::TargetOps>,
+    /// MOD-117 M3 D9: how a run's components come up on this box; `None` refuses a run that has some.
+    pub components: Option<&'a dyn crate::components::ComponentOps>,
 }
 
 /// `Debug` is hand written for one field: a driver factory is a `dyn Fn` and `dyn Fn` is not
@@ -613,6 +615,7 @@ where
             .field("tails", &self.tails)
             .field("tools", &self.tools)
             .field("targets", &self.targets)
+            .field("components", &self.components)
             .finish_non_exhaustive()
     }
 }
@@ -927,6 +930,9 @@ mod revalidate;
 // MOD-132 M2: a driven run's `prepare` and `collect` stages and its collect verb (the module's
 // own docs, so its links resolve there).
 pub mod target;
+
+/// MOD-117 M3 D9: a run's components brought up before its first step, [`Engine::components_ready`].
+mod components;
 
 #[cfg(test)]
 mod walk_scopes {
@@ -2962,6 +2968,15 @@ where
         Box::pin(self.secrets_ready(&run))
             .await?
             .map_err(EngineError::Secrets)?;
+        // MOD-117 M3 D9: the walk the accept continues needs the run's components; a refusal
+        // here writes nothing, so the accept can be tried again.
+        // R-D2: a passing failure (`Unavailable`) is this same refusal: retryable by design.
+        if let Err(why) = Box::pin(self.components_ready(&run)).await? {
+            return Err(EngineError::Components {
+                run: run.id,
+                reason: why.reason().to_owned(),
+            });
+        }
 
         // Plan D108's order: after the pure guard and before the first write.
         let until = self.take_lease(run.id).await?;
@@ -5294,6 +5309,29 @@ where
         if let Some(rest) = Box::pin(self.prepare_stage(run)).await? {
             return Ok(rest);
         }
+        // MOD-117 M3 D9: a running local run's components up before its first step, once per
+        // walk's secrets; a refusal ends the run and settles what a resumed walk left. R-D2: a
+        // passing failure ends the walk, not the run: `ComponentsUnavailable`, which the
+        // runtime's back-off resumes, with nothing cancelled or cleaned up. A driven run starts
+        // none here, and its walk is still refused over another project's bound layer (B-L1).
+        // Scoped, so the row is not held across the walk below.
+        {
+            let row = self.run(run).await?;
+            if row.status == RunStatus::Running {
+                if row.is_driven() {
+                    Box::pin(self.warn_driven_components(&row)).await;
+                }
+                match Box::pin(self.components_ready(&row)).await? {
+                    Ok(()) => {}
+                    Err(crate::components::BringUpError::Refused(sentence)) => {
+                        return Box::pin(self.components_refusal(&row, &sentence)).await;
+                    }
+                    Err(crate::components::BringUpError::Unavailable(reason)) => {
+                        return Err(EngineError::ComponentsUnavailable { run, reason });
+                    }
+                }
+            }
+        }
         // The run's own control, watched for a cancel to forward into the walk (F18). One for the
         // walk: a fresh lookup per wake would read a cancel already seen as a change again.
         let mut watched = (self.parts.control)(run);
@@ -7520,6 +7558,8 @@ where
                     Self::remaining(phase, started_at, self.now())
                 },
                 step: step.id,
+                // MOD-117 D8: the walk's component layer; empty for a run without components.
+                env: self.parts.secrets.component_env(),
             })
             .await;
         let Some(report) = report else {
@@ -11684,6 +11724,26 @@ where
         // MOD-127 M3 D7: the presets over the project's secrets, after every plan that reads the
         // unmerged map; the agent row's launch env sits beneath both, and the drivers' billing
         // strip and session mark still run after.
+        //
+        // MOD-117 D8: the run's component layer goes beneath, after `plan_mcp`/`plan_env` read the
+        // unmerged map (a component var never satisfies a server's `Secret`): component vars <
+        // passwords < the resolved map < presets. A clash is warned by name, never by value.
+        let mut layered = self.parts.secrets.component_env().as_map().clone();
+        let clashes: Vec<&str> = env
+            .keys()
+            .filter(|name| layered.contains_key(*name))
+            .map(String::as_str)
+            .collect();
+        if !clashes.is_empty() {
+            tracing::warn!(
+                run = %run.id,
+                step = %step.id,
+                names = ?clashes,
+                "the project's secrets override these component variables"
+            );
+        }
+        layered.extend(env);
+        env = layered;
         env_plan.apply(&mut env);
         // MOD-44 P24: htui's own server as an agent on the target reaches it, through the relay
         // the run's place mounts; a place without one cannot serve htui's tools there.
@@ -11972,7 +12032,7 @@ where
             ))) as Arc<dyn crate::verify::CommandShell>
         });
         let lease = host
-            .open_placed(scope, shell)
+            .open_step(scope, shell, self.parts.secrets.component_env())
             .map_err(|err| EngineError::Driver(DriverError::Spawn(err.to_string())))?;
         // MOD-11 D18, the start-time guard: `walk` admitted a CLI agent to a gated phase because
         // this engine hosts the prompt tool; a lease without a port would run it unanswerable.
@@ -12727,6 +12787,8 @@ fn failure_text(phase: &str, err: &EngineError) -> String {
             files: files.clone(),
         }
         .to_string(),
+        // MOD-117 M3 D9: the refusal's own sentence.
+        EngineError::Components { reason, .. } => reason.clone(),
         other => other.to_string(),
     }
 }
@@ -13456,6 +13518,7 @@ pub(crate) async fn fake_parts_with<'a, A: AgentSelector + ?Sized>(
         tails: orch.tails(),
         tools: orch.tool_host(),
         targets: orch.target_ops(),
+        components: orch.component_ops(),
     })
 }
 
@@ -13842,6 +13905,7 @@ mod tests {
             tails: super::Tails::Walk,
             tools: None,
             targets: None,
+            components: None,
         });
 
         let CommandOutcome::Started { run, .. } = engine
@@ -13938,6 +14002,7 @@ mod tests {
             tails: super::Tails::Walk,
             tools: None,
             targets: None,
+            components: None,
         });
 
         let CommandOutcome::Started { run, rest } = engine
@@ -16880,6 +16945,7 @@ mod tests {
             tails: super::Tails::Walk,
             tools: None,
             targets: None,
+            components: None,
         });
 
         let refused = engine
@@ -16986,6 +17052,7 @@ mod tests {
             tails: super::Tails::Walk,
             tools: None,
             targets: None,
+            components: None,
         });
 
         engine
@@ -20425,6 +20492,7 @@ mod tests {
             tails: super::Tails::Walk,
             tools: None,
             targets: None,
+            components: None,
         });
 
         let refused = engine
@@ -23815,6 +23883,7 @@ mod tests {
             tails: super::Tails::Walk,
             tools: None,
             targets: None,
+            components: None,
         });
 
         assert_send(&engine.dispatch(Command::CancelRun { run: ids::RUN_2 }));

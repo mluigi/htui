@@ -15,14 +15,26 @@
   Also refresh "Parallel runs" below: drop the closed ID and promote what it unblocked.
 - Every item cites the requirement IDs it addresses (`R-NF-4`).
 
-**Current status (2026-11-24):** **MOD-44 is done** (`docs/decisions/mod/mod-44.md`; M1+M2 merged on main, M3 on
-`hr/MOD-44` to collect): a `docker` target runs an item's agents in a per-run container on this box (Linux). Settings ›
+**Current status (2026-11-24):** **MOD-44 is done** (`docs/decisions/mod/mod-44.md`; M1, M2 and M3 merged on
+main): a `docker` target runs an item's agents in a per-run container on this box (Linux). Settings ›
 Targets adds, probes and retires one and prints each agent's login command; the Workspaces picker warns about a target
 that is not ready; auto mode, the queue overlay and "ready here" judge each item on its target box through one cascade
 shared with enqueue (`htui_orch::target::resolve`); `collect_confirm_paths` is a project setting in Settings › Prompt.
-Guide `docs/htui-docker.md`. M3 adds no migration (M1's `0053_target_image_digest`, cache `0016`); key catalogue 275.
+Guide `docs/htui-docker.md`. M3 adds no migration (M1's `0053_target_image_digest`, cache `0016`); key catalogue 275 on its branch.
 Owed on the host: `docker_live` (with the new TUI probe case), the merged-tree Postgres gate, the Windows build.
 MOD-131, MOD-184, MOD-185 and MOD-186 are no longer blocked.
+
+**Current status (2026-11-24):** **MOD-117 is done** (`docs/decisions/mod/mod-117.md`; M1, M2 and M3 merged on
+main): workspace components. Settings › Catalogue holds the component kinds (seeded, `U` updates);
+the Workspaces components sub-tab adds them through a wizard and writes `.htui/docker-compose.yml` and per-project env;
+`Space` starts or stops one (`docker compose -p htui-<id8>`), with live status. An ordinary run brings its project's
+instances up before its first session and gives sessions, verify commands and shells the component vars and masked
+passwords; a driven (docker or ssh) run with components is refused at prepare before its target opens (MOD-187).
+Passwords live in the OS keyring, with copies in Infisical at `/<workspace word>-<id8>/<project env word>` for bound
+projects. Key catalogue 277 on the merged tree (274 on its branch); no migration in M3 (M1 `0054`, M2 `0055`). Post-fix gate at `a0884ad5`: every step green but `test` (11,246/11,247): the one red test is the known load flake `cache::the_spawned_refresher_passes_and_follows_the_scope` (no `cache/` change in M3; alone 1 of 3 passed here), owed on the host. Owed on the host:
+`PUBLISHED_CATALOGUE_URL` and a real-registry update, real docker compose (start, stop, status, `up --wait` per kind,
+`ps --format json`, retire by label, a run finding `db` up), real Infisical writes with a write-permitted identity, the
+OS keyring round trip, the merged-tree Postgres gate and the Windows build. Filed MOD-187.
 
 **Current status (2026-11-18):** **MOD-135 is done** (`docs/decisions/mod/mod-135.md`; merged on main): a finished, settled item shows a `close-out` row on the waiting-on-you list (auto mode never
 closes); its checklist shows the integration outcomes, the proposed resolution (`done`/`concluded` only over landed
@@ -37,55 +49,6 @@ light model at the next run's end, and auto-retired after 14 days if unresolved.
 why each entry is there. A person can re-confirm (`c`), trust (`t`) and pin paths and keys on their own entries (`p`).
 No new migration in M3. Owed on the host: the merged-tree Postgres gate.
 
-**Current status (2026-11-18):** **MOD-143 is done** (`docs/decisions/mod/mod-143.md`; merged on main): a step graph node may name a child graph, and a run over an umbrella item then starts one
-ordinary child run per open `parent`-link child (normal claim, own close-out, capped by `max_child_runs`), waits in
-the new `waiting` run status without a per-box slot, and resumes slot-checked when every child is terminal: all done
--> the node is done, a failed child fails it. Depth 1; the `planner` item source waits for MOD-140; the editor shows
-the node read-only (form: MOD-183). Migration `0052_subgraph_nodes`, cache `0015_subgraph_runs`; `CASES` 448. Owed on
-the host: the merged-tree Postgres gate and a real umbrella-item run.
-
-**Current status (2026-11-18):** **MOD-112 is done** (`docs/decisions/mod/mod-112.md`; merged on main): agents read past their prompt across their workspace reach (`item_query`, `item_read`,
-`document_read`, `requirement_query`, `requirement_read`, `transcript_read`; writes stay run-scoped; every answer
-scrubbed and under 48 KiB); notes and item-run transcripts are indexed (payload schema 4) and found by `Ctrl+F`,
-`--search-items` and `search_concepts`, which now searches the session's workspace; `item_create` stores a draft only
-its run sees, accepted or rejected from the waiting-on-you list. Migration `0050_item_drafts`. Owed on the host:
-the merged-tree Postgres gate, a real agent session and M3's transcript-volume
-measurement. MOD-167 is no longer blocked; MOD-135 reuses the draft store.
-
-**Current status (2026-11-17):** **MOD-179 is done** (`docs/decisions/mod/mod-179.md`; merged on main): Settings > Boxes lists this box's code-context tools (Gortex, Serena, Graphify, Headroom)
-with installed and latest versions, and `c`/`i`/`x` list, install or update, and cancel through the agent
-installer's consent pane; routes are the box's own managers (brew cask, scoop bucket, mise, `uv tool`) or the
-checksummed release archive, from the seed `crates/htui-agent/src/install/tool/tools.json` keyed by name. No
-migration. Owed on the host: the merged-tree Postgres gate, a Windows build (manager
-`JobObject` kill, archive hard-link/copy) and scoop's `bucket add` on an existing bucket. MOD-105 can reuse the
-routes; MOD-128 moves to wave 1.
-
-**Current status (2026-11-17):** **MOD-181 is done** (`docs/decisions/mod/mod-181.md`; spike, no product code):
-- Claude's deny channels hold on the CLI and on the ACP adapter, both the pin and latest. Command rules are literal
-  prefixes, so the search deny lists every flag spelling.
-- Linux Claude has no Grep or Glob tool.
-- Subagents inherit the deny.
-- Edit needs no prior read while Read is in the tool list, so Read is kept and may be redirected by a hook.
-- Isolation drops the user's MCP servers but not the claude.ai connectors (`--strict-mcp-config` does).
-- Gortex serves an htui worktree from its cwd, and its `ask` uses an LLM only when a provider is configured.
-- The agy deny channel is owed on the host. MOD-178 is no longer blocked on it.
-
-**Current status (2026-11-18):** **MOD-43 is done** (`docs/decisions/mod/mod-43.md`; merged on main):
-`O` in the Runs pane starts a run on another machine, picked from a list with each box's executor, last-seen age and
-what it lacks; the run waits `queued` for that box's `htui worker` (or its TUI). A run refused for missing tags offers
-the boxes that have them. The Runs pane follows remote progress by Postgres `NOTIFY` hints (about 1 s; the poll is
-every 4 s) and a live step's replay follows too. Each running step and queued run shows a liveness label on the
-database clock (`working`, `quiet`, `waiting on you`, `overdue`, `unknown`, `no worker`), with windows in Settings ›
-Queue. Migrations `0047_box_local_target`, `0048_run_hints`, `0049_liveness_evidence`; `CASES` 417. Owed on the host:
-the merged-tree Postgres gate, a
-two-machine run and the Windows build. Filed MOD-182 (a worker-only box's checkouts).
-
-**Current status (2026-11-17):** **ANA-39 is concluded** (`docs/decisions/ana/ana-39.md`, `docs/ANA-39.md`; merged on
-main): Gortex is the one mandatory code reader in coding sessions and the default; Serena and
-Graphify are optional and off by default; Headroom is a compressor, MCP route only. Search is removed and recursive
-search forms denied, Read kept and steered by the prompt; a step with no ready reader parks and asks. `R-LATER-7`,
-`R-NF-2` and `R-AGT-10` amended. Filed MOD-177..MOD-181; MOD-128 is no longer blocked (MOD-127 is done).
-
 ## Parallel runs (2026-11-24)
 
 The next ten items by `next-item.sh` ranking, then what each wave unlocks, by dependencies only (file and
@@ -97,7 +60,6 @@ items it follows are done.
 **Wave 1 (together)**
 
 - MOD-131: opus
-- MOD-117: sonnet
 - MOD-118: sonnet
 - MOD-128: sonnet
 - MOD-145: opus
@@ -106,6 +68,7 @@ items it follows are done.
 - MOD-154: sonnet
 - MOD-162: opus
 - MOD-47: opus
+- MOD-108: opus
 
 **Wave 2**
 
@@ -372,6 +335,9 @@ items it follows are done.
   `RunHost`, `TargetOps::{open, release, held, place}`, `ChannelIsolator`, `TreeSnapshots`, `PlacedShell`, the add form
   of Settings › Targets (a kind choice is this item's) and `target::resolve`. `RUNNABLE_KINDS` gains `ssh`/`ssh_docker`
   here.
+  **From MOD-117 (2026-11-24, `docs/decisions/mod/mod-117.md`, Q-A):** `prepare_stage` refuses a driven run whose
+  project has workspace components, right after the binding read and before `targets.open`
+  (`components_not_on_target(kind)`); an ssh target inherits that refusal until MOD-187 gives it a route.
 - [ ] **MOD-134 - Forge adapter and push/forge credentials** (from ANA-34, `docs/ANA-34.md` §7.4,
   §7.5). `R-ORCH-14`, `R-BOX-4`, `R-STO-1`, `R-SEC-2`, `R-SEC-3`, `R-SEC-4`. A forge adapter with four
   verbs (push a branch, open or update a PR, set auto-merge, read PR state); OneDev REST first
@@ -802,52 +768,6 @@ items it follows are done.
   `item.resolution` (`shipped` → `done`), write-ups to `summary` documents and each analysis doc to
   the `verdict` document, and scan body `R-` IDs once into `addresses` citations.
 
-- [ ] **MOD-117 - Workspace components: catalogue, compose, start and stop** (from the UI redesign
-  review, `docs/ui-redesign-findings-2026-10-15.md` §4.1 Components). `R-ENT-17`, `R-SEC-5`, `R-TUI-14`. The catalogue in
-  Postgres (types, kinds, images, versions, emulated services or clouds), seeded at first start and
-  updated from a catalogue file published in the repo plus registry tags, user kinds allowed; the
-  add-component wizard (type → kind → version → services, or clouds for floci → name and free port →
-  compose preview); the generated compose file in the workspace folder (passwords as variables from
-  Secrets, named volumes, floci's AWS 4566, Azure 4577 with the docker socket, GCP 4588, Oracle 4599
-  and console 4500, only the clouds chosen); per-project use (the workspace's, its own on a free
-  port, none) and the env each project gets; `Space` starts or stops one component; the `.env` in
-  Infisical at `/<workspace>/<project>` or beside the compose file. MOD-116 is done (`docs/decisions/mod/mod-116.md`: the
-  Workspaces tab, its `overview` sub-tab chip strip and the workspace folder this item writes into).
-  **From MOD-132 (2026-11-17, PRD D2; `docs/decisions/mod/mod-132.md`):** a driven run's `prepare` stage
-  (`Engine::prepare_stage`, `crates/htui-orch/src/engine/target.rs`) seeds each repo's clone on the target and has no
-  components step. This item starts an item's components on the target there, after the seeds and before the stage
-  passes, through the same `TargetChannel` (`R-ENT-17`, `R-SEC-5`).
-  **Phase 1 landed (hr/MOD-117, 2026-11-19):** PRD `.claude/prds/mod-117-workspace-components.prd.md` (gate:
-  Infisical writes added here, passwords in Infisical else the OS keyring, run sessions get a non-secret component
-  env layer, catalogue URL configurable); M1 catalogue (`cb69f098`..`d1614ca1`, rebased over MOD-44): bundled
-  `catalogue/components.toml` (format 1, 12 kinds incl. floci's five), migration `0054_component_catalogue`
-  (renumbered from `0053` past MOD-44's `0053_target_image_digest`, table count 67 -> 69 in M2), the
-  `ComponentKindStore` trait on MemStore/PgStore/Writer, seed at connect, the field-wise merge, registry tag reads in
-  `htui-agent` (`install/component_catalogue.rs`), Settings › Catalogue (`U` update, `n`/`e`/`d`). Owed on the
-  host: `PUBLISHED_CATALOGUE_URL` is `None` until the GitHub mirror's owner/repo is filled in and the file
-  published there, a real-registry update (Docker Hub, ghcr, mcr, gcr; floci images and tags), the merged-tree
-  Postgres gate.
-  **Phase 2 landed (hr/MOD-117, 2026-11-23):** M2 workspace components (`69c74a21`..`c599ad5f`, rebased onto `main`
-  `657bfc5a` after `hr/MOD-44` merged; plan `.claude/plans/mod-117-m2-components-compose.plan.md`, maintainer
-  decisions: one env file per project `.htui/<word>.env`, URL host `127.0.0.1`, `{project}`/`{workspace}` via
-  `compose_word(slug)` in D9, `type` column dropped from components table, compose pane-border clipping left as is):
-  T1 model, `ComponentStore`, 12 conformance cases & `MemStore` (`69c74a21`..`218d6d1c`); T2 compose/env generators
-  & free-port picker (`dc38b97f`); T3 migration `0055_workspace_components`, `PgStore`, `Writer` (`aa5706cb`,
-  `4b5b3c99`); T4 worker requests & `.htui/` files (`a7248e03`); T5 sub-tabs & components sub-tab
-  (`e9b6ab47`..`cc727050`); T6 wizard kit & add-component wizard (`62edba24`..`beb202b4`); R1 review fixes
-  (`.claude/plans/mod-117-m2-review.md` closed; `d3746d5b`..`d632fe81`, all three areas verified read-only with 0
-  remaining findings): KS `K-M1`, `K-L1`, `K-L2`, `set_component_use` `updated_at`, `S-L1..S-L3`
-  (`912ad699`..`f200cb4e`); W `W-L4..W-L1`, `W-M1` (`DISK_TIMEOUT` via `write_set_within`), `W-M2` (per-workspace
-  lock on `.htui/` writes) (`e3386bf1`..`e9aece76`); U `U-L1..U-L8` & wizard nits (`e0710169`..`d632fe81`,
-  `components_workspace_100`/`components_project_100` snapshots read & accepted, `docs/htui-keys.md` in sync); rebase
-  doc pin alignment (`c599ad5f`). Verified on rebased tree at `c599ad5f`: workspace `cargo insta test` passed with
-  `No pending snapshots.`, `--default-keys --print-keys` diff empty, `scripts/gate.sh` PASSED (all 11 steps incl. live
-  Postgres & Qdrant; `11,042/11,042` nextest passed, 68 skipped, `1` flaky retry on pre-existing
-  `fake_conformance::fake_orchestrator_passes_every_case`, `cache::the_spawned_refresher_passes_and_follows_the_scope`
-  passed first try; slow sweep `1/1`; doctests `1+3+1`; `55` contiguous migrations; plugin `168/168`). **M3**
-  (start/stop, passwords/keyring, Infisical writes, run env, prepare stage) remains open:
-  `.claude/plans/mod-117-m3-start-stop-runs.plan.md` stays a **draft not yet fact-checked** against M2 (with
-  maintainer answers OQ5/OQ6 and K-M1 DB-word alignment folded at the top).
 - [ ] **MOD-118 - Requirements in Workspaces: nesting, splits, graph** (from the UI redesign review,
   `docs/ui-redesign-findings-2026-10-15.md` §4.1 Requirements). `R-ENT-14`, `R-ENT-15`, `R-TUI-14`, `R-TUI-17`, `R-ID-6`.
   Requirements move from their own tab into Workspaces, per workspace and per project: a tree with
@@ -895,7 +815,7 @@ items it follows are done.
   1. `/handoff-run MOD-118` resumes at M3.
   2. Fact-check each plan against the merged tree before its lane: M3 (modal; batch mint is the foundation), then M4
      (drafts, reviewed through M3's modal and M1's forms; keep or drop split parts). The pins the plans quote have
-     moved: the key catalogue is 274 (M2's `toggle_view` is position 273), `DECLARED` 126 (was 120), and M4's
+     moved: the key catalogue is 277 (`requirements.toggle_view` is position 275, `workspaces.start_stop` 276), `DECLARED` 126 (was 120), and M4's
      migration is `0056` or later (main holds `0053_target_image_digest`, `0054_component_catalogue`,
      `0055_workspace_components`).
   3. Each milestone gets its gate, the reviewer and one fix round.
@@ -1158,6 +1078,16 @@ items it follows are done.
   open the chat agent through the target channel (`docker exec -i`, MOD-44's launch decorator and relay mount) against
   the step's tree, re-opening a container on the target when the run's is gone, then drop the refusal. Not blocked:
   MOD-44 is done (`docs/decisions/mod/mod-44.md`).
+- [ ] **MOD-187 - Components reachable from a driven run's container** (from MOD-117 M3 (Q-A, 2026-11-24),
+  `docs/decisions/mod/mod-117.md`). `R-ORCH-15`, `R-ENT-17`. A driven run (a docker or ssh target) whose project has
+  workspace components is refused at prepare today: `Engine::prepare_stage` refuses it right after the binding read and
+  before `targets.open`, with `components_not_on_target(kind)`; an ordinary run brings its project's instances up at the
+  top of each walk through `ComponentOps::bring_up` on this box. Give the run's container a route to the components
+  (`host.docker.internal`, host networking, or joining the workspace's compose network `htui-<id8>`), or start a
+  compose project per run on the target (the docker and ssh targets need that, not only another `ComponentOps`); point
+  the step env (`StepEnv`: component vars and masked passwords) at the address the container sees, then lift the
+  refusal. Also open: a promoted step's chat (`open_chat_lease`) gets no component env (Q-C). Related: MOD-44 (docker
+  target), MOD-131 (ssh target), MOD-184 (Windows container targets).
 - [ ] **MOD-176 - Worktree resume without reflogs (`labels_between`)** (from MOD-125 M3, `docs/decisions/mod/mod-125.md`).
   `R-ORCH-16`. Resuming a stopped run retakes its worktrees without a reset (`Isolator::reacquire`) and refuses a
   checkout moved while stopped; `labels_between` tells an unmoved `htui/<W>` worktree branch point apart by its
@@ -1258,6 +1188,6 @@ items it follows are done.
 | Area    | Open                                                                                     |
 |---------|-------------------------------------------------------------------------------------------|
 | ANA-N   | 4 (ANA-25 learned weights, ANA-31 agy isolation, ANA-32 warm-start measurement, ANA-41 project workflows) |
-| MOD-N   | 71 (MOD-16 Windows verification, MOD-27 consult-mode spawn_subagent, MOD-75 agent question tool, MOD-131 driven targets, MOD-134 forge adapter and credentials, MOD-136 coordinator turns, MOD-145 folder repos and repo-less runs, MOD-148 per-type seeds, MOD-151 tool guidance, MOD-153 test results and presets, MOD-154 status requests, MOD-155 pending links and citations, MOD-156 document_patch, MOD-157 attachment tools, MOD-161 related items at draft time, MOD-162 retrieval benchmark, MOD-165 lesson detector, MOD-167 memory in Qdrant, MOD-168 global memory scope, MOD-169 memory measurement, MOD-46 NOTIFY streaming, MOD-47 control plane, MOD-48 config manager, MOD-88 item-graph flow mode, MOD-94 permission answers outside the TUI, MOD-98 summary phase, MOD-99 error-reporting endpoint, MOD-100 retention sweep, MOD-101 step exit code, MOD-102 workspace prompt scope, MOD-103 chat per session, MOD-104 identity bootstrap, MOD-105 claude login and install, MOD-106 primary repo, MOD-107 priority and labels, MOD-108 boxes and repos, MOD-109 settings surfaces, MOD-110 agents and quota, MOD-111 run control, MOD-113 prompt library, MOD-114 TUI notifications/coverage/attachments/editor, MOD-117 workspace components, MOD-118 requirements in Workspaces, MOD-119 Backlog redesign, MOD-120 graphs redesign, MOD-121 Chat groups and htui agent, MOD-123 Settings redesign, MOD-124 Toolbox and workflow editor, MOD-126 light model, MOD-128 bundles, MOD-129 hooks/sub-agents/mods run resources, MOD-140 planner tools and run-time changes, MOD-142 runs pane for divided runs, MOD-171 per-graph run bounds, MOD-172 part keys with / or @, MOD-173 new key defaults give way, MOD-174 graph editor polish, MOD-175 Qdrant admin deadline, MOD-176 worktree resume without reflogs, MOD-177 coding-session admission, MOD-178 agent-row deny set, MOD-180 command-backed excerpt provider, MOD-183 subgraph node form, MOD-184 Windows container targets, MOD-185 agent install in a container, MOD-186 chat with a container run's step, MOD-8 import; deferred MOD-36 weighted assignment, MOD-3 diff, MOD-5 tracker, MOD-182 worker-box checkouts) |
+| MOD-N   | 71 (MOD-16 Windows verification, MOD-27 consult-mode spawn_subagent, MOD-75 agent question tool, MOD-131 driven targets, MOD-134 forge adapter and credentials, MOD-136 coordinator turns, MOD-145 folder repos and repo-less runs, MOD-148 per-type seeds, MOD-151 tool guidance, MOD-153 test results and presets, MOD-154 status requests, MOD-155 pending links and citations, MOD-156 document_patch, MOD-157 attachment tools, MOD-161 related items at draft time, MOD-162 retrieval benchmark, MOD-165 lesson detector, MOD-167 memory in Qdrant, MOD-168 global memory scope, MOD-169 memory measurement, MOD-46 NOTIFY streaming, MOD-47 control plane, MOD-48 config manager, MOD-88 item-graph flow mode, MOD-94 permission answers outside the TUI, MOD-98 summary phase, MOD-99 error-reporting endpoint, MOD-100 retention sweep, MOD-101 step exit code, MOD-102 workspace prompt scope, MOD-103 chat per session, MOD-104 identity bootstrap, MOD-105 claude login and install, MOD-106 primary repo, MOD-107 priority and labels, MOD-108 boxes and repos, MOD-109 settings surfaces, MOD-110 agents and quota, MOD-111 run control, MOD-113 prompt library, MOD-114 TUI notifications/coverage/attachments/editor, MOD-118 requirements in Workspaces, MOD-119 Backlog redesign, MOD-120 graphs redesign, MOD-121 Chat groups and htui agent, MOD-123 Settings redesign, MOD-124 Toolbox and workflow editor, MOD-126 light model, MOD-128 bundles, MOD-129 hooks/sub-agents/mods run resources, MOD-140 planner tools and run-time changes, MOD-142 runs pane for divided runs, MOD-171 per-graph run bounds, MOD-172 part keys with / or @, MOD-173 new key defaults give way, MOD-174 graph editor polish, MOD-175 Qdrant admin deadline, MOD-176 worktree resume without reflogs, MOD-177 coding-session admission, MOD-178 agent-row deny set, MOD-180 command-backed excerpt provider, MOD-183 subgraph node form, MOD-184 Windows container targets, MOD-185 agent install in a container, MOD-186 chat with a container run's step, MOD-187 components from a driven run's container, MOD-8 import; deferred MOD-36 weighted assignment, MOD-3 diff, MOD-5 tracker, MOD-182 worker-box checkouts) |
 | CLEAN-N | 0 |
 | TOOL-N  | 3 (TOOL-12 sandbox settings hardening, TOOL-13 requirement-citation check, TOOL-18 dev Postgres crash) |

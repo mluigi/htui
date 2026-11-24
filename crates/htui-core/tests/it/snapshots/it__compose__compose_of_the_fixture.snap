@@ -118,6 +118,7 @@ services:
       MEILI_MASTER_KEY: "${SEARCH_PASSWORD}"
     labels:
       "htui.component": "01900000-0000-7000-8000-000000000206"
+      "htui.project": "01900000-0000-7000-8000-000000000103"
       "htui.workspace": "01900000-0000-7000-8000-00003f9a2c41"
     ports:
       - "127.0.0.1:7700:7700"

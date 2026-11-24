@@ -142,6 +142,10 @@ pub const LIST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10)
 /// D183): the test harness without one.
 pub const NO_RUN_RUNTIME: &str = "no run runtime in this build";
 
+/// What `try_serve` answers an agent-runtime request with when no `AgentRuntime` serves it: a
+/// loop or harness built without one.
+pub const NO_AGENT_RUNTIME: &str = "no agent runtime in this build";
+
 /// What a promotion is answered with, after its engine writes, by a test harness that has a run
 /// runtime and no chat runtime to bind the promoted step to (blueprint D181). The store loop always
 /// holds both.
@@ -585,6 +589,38 @@ pub enum StoreRequest {
         /// What the project uses.
         to: UseChoice,
     },
+    /// A workspace's instances as `docker compose ps` reports them, and its orphans (MOD-117 M3
+    /// D13). Served by the agent runtime from a task of its own, as every request of
+    /// [`component_host::REQUEST_NAMES`](crate::component_host::REQUEST_NAMES) is (D10): docker
+    /// and Infisical never block this loop. Offline it is refused with
+    /// `components_need_database` before any docker call. Answered with
+    /// [`StoreReply::ComponentStatus`].
+    ComponentStatus(WorkspaceId),
+    /// Start a component's instance on this box (D11): the `.htui/` files, then `ps`, the port
+    /// re-check, the password and `up`. Answered with [`StoreReply::ComponentToggled`], or
+    /// `Failed` carrying the refusal's sentence.
+    StartComponent {
+        /// The component.
+        component: ComponentId,
+        /// `Some`: the instance that project uses; `None`: the workspace instance, or a
+        /// project-only component's own.
+        project: Option<ProjectId>,
+    },
+    /// Stop a component's instance on this box (D11); its data stays in its volume. Answered
+    /// with [`StoreReply::ComponentToggled`].
+    StopComponent {
+        /// The component.
+        component: ComponentId,
+        /// As [`StoreRequest::StartComponent`]'s.
+        project: Option<ProjectId>,
+    },
+    /// Remove the containers a store write left behind, by label (D12): sent by the TUI on the
+    /// write's reply. Needs no database, so it is served offline too. Answered with
+    /// [`StoreReply::ComponentsRetired`].
+    RetireComponents(crate::component_host::Retire),
+    /// Write the component secrets of the bound projects to Infisical (D7). Answered with
+    /// [`StoreReply::ComponentSecretsSynced`].
+    SyncComponentSecrets(crate::component_host::ComponentSync),
     /// The project type registry in slug order (MOD-146 D8). Served in `try_serve` through the
     /// writer: `project_type` is not mirrored, so offline it is refused with
     /// `DATABASE_UNREACHABLE`. Answered with [`StoreReply::ProjectTypes`].
@@ -1912,6 +1948,12 @@ impl StoreRequest {
             Self::AddComponent { .. } => "add_component",
             Self::RemoveComponent { .. } => "remove_component",
             Self::SetComponentUse { .. } => "set_component_use",
+            // The five of `component_host::REQUEST_NAMES`, in that order (MOD-117 M3 D10).
+            Self::ComponentStatus(..) => "component_status",
+            Self::StartComponent { .. } => "start_component",
+            Self::StopComponent { .. } => "stop_component",
+            Self::RetireComponents(..) => "retire_components",
+            Self::SyncComponentSecrets(..) => "sync_component_secrets",
             Self::ProjectTypes => "project_types",
             Self::WorkspaceRunCounts => "workspace_run_counts",
             Self::WorkspaceOverview(..) => "workspace_overview",
@@ -2542,6 +2584,16 @@ pub enum StoreReply {
     /// A component write applied (D12): the workspace's components re-read, the files outcome,
     /// and the added row's id for an add.
     ComponentsChanged(Box<ComponentsChange>),
+    /// A workspace's instance states and orphans: the answer to
+    /// [`StoreRequest::ComponentStatus`] (MOD-117 M3 D13).
+    ComponentStatus(Box<crate::component_host::StatusRead>),
+    /// A start or stop done, or found needless: the answer to [`StoreRequest::StartComponent`]
+    /// and [`StoreRequest::StopComponent`] (D11).
+    ComponentToggled(Box<crate::component_host::Toggled>),
+    /// What a retire removed: the answer to [`StoreRequest::RetireComponents`] (D12).
+    ComponentsRetired(Box<crate::component_host::RetireReport>),
+    /// What a secrets sync wrote: the answer to [`StoreRequest::SyncComponentSecrets`] (D7).
+    ComponentSecretsSynced(Box<crate::component_host::SecretsSyncReport>),
     /// The project type registry in slug order: the answer to [`StoreRequest::ProjectTypes`]
     /// (MOD-146 D8). Read-only; nothing writes a type yet.
     ProjectTypes(Vec<ProjectType>),
@@ -3396,9 +3448,15 @@ async fn try_serve(backend: &Backend, request: &StoreRequest) -> StoreResult<Sto
         | StoreRequest::SetToolPaths { .. }
         | StoreRequest::CheckSecretProvider
         | StoreRequest::CheckSecretScope { .. }
-        | StoreRequest::UpdateComponentCatalogue => StoreReply::Failed {
+        | StoreRequest::UpdateComponentCatalogue
+        // MOD-117 M3 D10: the component host's five, served off the loop by the runtime.
+        | StoreRequest::ComponentStatus(..)
+        | StoreRequest::StartComponent { .. }
+        | StoreRequest::StopComponent { .. }
+        | StoreRequest::RetireComponents(..)
+        | StoreRequest::SyncComponentSecrets(..) => StoreReply::Failed {
             request: request.name(),
-            message: "no agent runtime in this build".to_owned(),
+            message: NO_AGENT_RUNTIME.to_owned(),
         },
         // The thirteen hierarchy requests plus MOD-10 M4's scope write (D6; not one of
         // `hierarchy::REQUEST_NAMES`, blueprint A-11) and the Secrets section's tree read (R1
@@ -4256,6 +4314,11 @@ pub fn spawn_with(
 /// With `secrets` (MOD-10 D15), the chat runtime and the run runtime resolve provider projects'
 /// secrets through the one source, so a provider's login latch and cool-down are the process's,
 /// not one runtime's. `None` for both is [`spawn_with`] exactly.
+///
+/// MOD-117 M3 D10: unless the backend is a memory one (`--demo`), both runtimes share one
+/// [`ComponentHost`](crate::component_host::ComponentHost) over `secrets`: the chat runtime serves
+/// the component requests through it, the run runtime brings a run's components up through it,
+/// and both take its one compose lock per workspace.
 pub fn spawn_hosted(
     started: Started,
     rx: mpsc::UnboundedReceiver<RequestEnvelope>,
@@ -4266,6 +4329,10 @@ pub fn spawn_hosted(
 ) -> tokio::task::JoinHandle<()> {
     let mut runtime = runtime;
     let mut runs = crate::run_worker::production_for(&started.backend);
+    if let Some(host) = component_host_for(&started.backend, secrets.as_ref()) {
+        runtime = runtime.with_components(Arc::clone(&host));
+        runs = runs.with_components(Arc::new(crate::component_host::LocalComponents::new(host)));
+    }
     if let Some(source) = &secrets {
         runtime = runtime.with_secret_source(Arc::clone(source));
         runs = runs.with_secret_source(Arc::clone(source));
@@ -4283,6 +4350,20 @@ pub fn spawn_hosted(
         ConceptsRuntime::production().with_index_job(),
         tools,
     )
+}
+
+/// The process's component host over `secrets` (MOD-117 M3 D10), `None` over a memory backend:
+/// that is `htui --demo` outside tests, as [`run_worker::production_for`](crate::run_worker::production_for)
+/// decides, where start and stop are off and a run with components is refused.
+fn component_host_for(
+    backend: &Backend,
+    secrets: Option<&Arc<dyn SecretSource>>,
+) -> Option<Arc<crate::component_host::ComponentHost>> {
+    (!matches!(backend, Backend::Memory(_))).then(|| {
+        Arc::new(crate::component_host::ComponentHost::production(
+            secrets.cloned(),
+        ))
+    })
 }
 
 /// Both runtimes open their leases on `host` (MOD-11 D11). The run runtime gets it through
@@ -4323,6 +4404,16 @@ impl htui_orch::tools::ToolHost for SharedToolHost {
         shell: Option<Arc<dyn htui_orch::verify::CommandShell>>,
     ) -> Result<htui_orch::tools::ToolLease, htui_orch::tools::ToolHostError> {
         self.0.open_placed(scope, shell)
+    }
+
+    /// MOD-117 M3 D8: a run step's session keeps its components' env and mask.
+    fn open_step(
+        &self,
+        scope: htui_orch::tools::ToolScope,
+        shell: Option<Arc<dyn htui_orch::verify::CommandShell>>,
+        env: htui_orch::secrets::StepEnv,
+    ) -> Result<htui_orch::tools::ToolLease, htui_orch::tools::ToolHostError> {
+        self.0.open_step(scope, shell, env)
     }
 
     fn close(&self) {}
@@ -4825,7 +4916,13 @@ pub(crate) fn spawn_with_concepts(
                         | StoreRequest::SetToolPaths { .. }
                         | StoreRequest::CheckSecretProvider
                         | StoreRequest::CheckSecretScope { .. }
-                        | StoreRequest::UpdateComponentCatalogue => {
+                        | StoreRequest::UpdateComponentCatalogue
+                        // MOD-117 M3 D10: docker and Infisical, from the runtime's tasks.
+                        | StoreRequest::ComponentStatus(..)
+                        | StoreRequest::StartComponent { .. }
+                        | StoreRequest::StopComponent { .. }
+                        | StoreRequest::RetireComponents(..)
+                        | StoreRequest::SyncComponentSecrets(..) => {
                             match runtime.serve(&backend, &tx, &envelope).await {
                                 Served::Reply(reply) => reply,
                                 // The session task answers this request itself, once.
@@ -8758,6 +8855,36 @@ mod tests {
                 .collect::<Vec<_>>(),
             components::REQUEST_NAMES
         );
+        // MOD-117 M3 D10: the five of `component_host::REQUEST_NAMES`, in that order, none of
+        // them one of `components::REQUEST_NAMES`.
+        let hosted = [
+            StoreRequest::ComponentStatus(ids::WORKSPACE_PLATFORM),
+            StoreRequest::StartComponent {
+                component,
+                project: None,
+            },
+            StoreRequest::StopComponent {
+                component,
+                project: Some(ids::PROJECT_AGY),
+            },
+            StoreRequest::RetireComponents(crate::component_host::Retire::Component {
+                workspace: ids::WORKSPACE_PLATFORM,
+                component,
+            }),
+            StoreRequest::SyncComponentSecrets(crate::component_host::ComponentSync::Workspace(
+                ids::WORKSPACE_PLATFORM,
+            )),
+        ];
+        assert_eq!(
+            hosted.iter().map(StoreRequest::name).collect::<Vec<_>>(),
+            crate::component_host::REQUEST_NAMES
+        );
+        assert!(
+            hosted
+                .iter()
+                .all(|request| !components::REQUEST_NAMES.contains(&request.name())),
+            "M2's `serve` never routes them"
+        );
         // MOD-116 M3 D15: the five of `workspace_setup::REQUEST_NAMES`, in that order.
         let setup = [
             StoreRequest::NewWorkspace {
@@ -10528,6 +10655,73 @@ mod tests {
         assert_eq!(answer["output"], serde_json::json!("elsewhere: true\n"));
         drop(lease);
         host.close();
+    }
+
+    /// MOD-117 M3 D8: the run runtime's view forwards `open_step`, so a run step's shell-less
+    /// `command_run` sees its components' env, the password masked (the default would drop
+    /// `env` and open a plain placed session).
+    #[tokio::test]
+    async fn shared_tool_host_forwards_open_step() {
+        use htui_core::secret::ResolvedSecrets;
+        use htui_orch::secrets::{ComponentLayer, RunSecrets};
+        use htui_orch::tools::ToolHost as _;
+
+        const URL: &str = "postgres://htui@127.0.0.1:5432/htui";
+        const PASSWORD: &str = "sentinel-component-password-t5b";
+
+        let secrets = RunSecrets::none();
+        secrets
+            .bind_components(
+                ids::PROJECT_HTUI,
+                ComponentLayer {
+                    vars: BTreeMap::from([("COMPONENT_URL".to_owned(), URL.to_owned())]),
+                    secrets: ResolvedSecrets::new(BTreeMap::from([(
+                        "DB_PASSWORD".to_owned(),
+                        PASSWORD.to_owned(),
+                    )])),
+                },
+            )
+            .expect("the first bind");
+        let host = Arc::new(htui_mcp::McpHost::new(demo()).expect("a tool host"));
+        let shared = SharedToolHost(Arc::clone(&host));
+        let scope = htui_orch::tools::ToolScope {
+            run_id: ids::RUN_2,
+            step_id: ids::STEP_R2_PRD,
+            command_queue: true,
+            ..tool_scope()
+        };
+        let lease = shared
+            .open_step(scope, None, secrets.component_env())
+            .expect("a lease");
+        let mut client = host
+            .client(&lease.spec.env[htui_mcp::ENV_TOKEN])
+            .expect("a live session");
+        client.initialize().await.expect("initialize");
+
+        let answer = client
+            .call(
+                "command_run",
+                serde_json::json!({"class": "build", "command": "printenv COMPONENT_URL DB_PASSWORD"}),
+            )
+            .await
+            .expect("the call");
+        assert!(!answer.is_error, "{}", answer.text);
+        let answer: Value = serde_json::from_str(&answer.text).expect("JSON");
+        assert_eq!(
+            answer["output"],
+            serde_json::json!(format!("{URL}\n[REDACTED]\n")),
+            "{answer}"
+        );
+        drop(lease);
+        host.close();
+    }
+
+    /// MOD-117 M3 D10: `spawn_hosted` builds no component host over a memory backend (`--demo`),
+    /// as `run_worker::production_for` decides demo, so start and stop are off there and a run
+    /// with components is refused.
+    #[test]
+    fn spawn_hosted_installs_no_host_on_a_memory_backend() {
+        assert!(component_host_for(&demo(), None).is_none());
     }
 
     /// MOD-11 T6 ADV-2: the loop closes the shared tool host itself once the UI is gone: its

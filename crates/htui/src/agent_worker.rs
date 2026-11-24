@@ -80,6 +80,7 @@ use tokio::task::{AbortHandle, JoinHandle};
 use tokio_util::sync::CancellationToken;
 
 use crate::agent_settings::{AgentWrite, LITERAL_LAUNCH, SET_TOOL_PATHS, parse_tool_path};
+use crate::component_host::ComponentHost;
 use crate::component_kind_settings;
 use crate::secrets_settings::{
     CHECK_SECRET_PROVIDER, CHECK_SECRET_SCOPE, NO_PROVIDER_TO_CHECK, NO_SOURCE_TO_CHECK,
@@ -740,6 +741,10 @@ pub struct AgentRuntime {
     /// The docker CLI a target probe drives when a test injected one (P50); `None` is `docker`
     /// on the probe env's `PATH`.
     docker_cli: Option<htui_agent::docker::cli::DockerCli>,
+    /// MOD-117 M3 D10: the process's component host, which the component requests are served
+    /// through, each in a task of its own; `None` (`--demo`, a harness without one) answers them
+    /// [`COMPONENTS_OFF`].
+    components: Option<Arc<ComponentHost>>,
 }
 
 impl core::fmt::Debug for AgentRuntime {
@@ -872,6 +877,18 @@ impl Background {
 /// (MOD-117 M1 D12).
 pub const CATALOGUE_UPDATE_RUNNING: &str = "an update is already running";
 
+/// What every component request is answered with by a runtime that has no component host
+/// (MOD-117 M3 D10): `--demo`, where nothing may start a container.
+pub const COMPONENTS_OFF: &str = "start and stop are off under --demo";
+
+/// The component request `name` refused with [`COMPONENTS_OFF`].
+fn components_off(name: &'static str) -> Served {
+    Served::Reply(StoreReply::Failed {
+        request: name,
+        message: COMPONENTS_OFF.to_owned(),
+    })
+}
+
 /// What `claim_is_free` and `ProbeAgents` refuse with while a `SetToolPaths` write runs (MOD-66
 /// B5): its own sentence, naming the write and the row, where the generic
 /// [`BOX_WRITE_RUNNING`] names a probe (F-7).
@@ -912,6 +929,7 @@ impl AgentRuntime {
             catalogue_update: Arc::new(AtomicBool::new(false)),
             target_probe: None,
             docker_cli: None,
+            components: None,
         }
     }
 
@@ -928,6 +946,14 @@ impl AgentRuntime {
     #[must_use]
     pub fn with_secret_source(mut self, source: Arc<dyn SecretSource>) -> Self {
         self.secrets = Some(source);
+        self
+    }
+
+    /// MOD-117 M3 D10: the component requests are served through `host` (the process's one,
+    /// shared with the run runtime's `LocalComponents`, so both take its compose lock).
+    #[must_use]
+    pub fn with_components(mut self, host: Arc<ComponentHost>) -> Self {
+        self.components = Some(host);
         self
     }
 
@@ -1773,6 +1799,77 @@ impl AgentRuntime {
                     Ok(served) => served,
                     Err(err) => Served::Reply(failed(component_kind_settings::UPDATE_NAME, &err)),
                 }
+            }
+            // MOD-117 M3 D10: the component host's five, each in a task of its own.
+            StoreRequest::ComponentStatus(workspace) => {
+                let workspace = *workspace;
+                self.component_task::<0, _>(
+                    backend,
+                    replies,
+                    addr,
+                    move |host, writer, this_box| {
+                        Box::pin(async move {
+                            host.status(&writer, workspace, this_box)
+                                .await
+                                .map(|read| StoreReply::ComponentStatus(Box::new(read)))
+                        })
+                    },
+                )
+                .await
+            }
+            StoreRequest::StartComponent { component, project } => {
+                let (component, project) = (*component, *project);
+                self.component_task::<1, _>(
+                    backend,
+                    replies,
+                    addr,
+                    move |host, writer, this_box| {
+                        Box::pin(async move {
+                            host.start(&writer, component, project, this_box)
+                                .await
+                                .map(|toggled| StoreReply::ComponentToggled(Box::new(toggled)))
+                        })
+                    },
+                )
+                .await
+            }
+            StoreRequest::StopComponent { component, project } => {
+                let (component, project) = (*component, *project);
+                self.component_task::<2, _>(
+                    backend,
+                    replies,
+                    addr,
+                    move |host, writer, this_box| {
+                        Box::pin(async move {
+                            host.stop(&writer, component, project, this_box)
+                                .await
+                                .map(|toggled| StoreReply::ComponentToggled(Box::new(toggled)))
+                        })
+                    },
+                )
+                .await
+            }
+            // D12: by label, so no database is needed and it is served offline too.
+            StoreRequest::RetireComponents(retire) => {
+                let retire = *retire;
+                self.offline_component_task::<3, _>(replies, addr, move |host| {
+                    Box::pin(async move {
+                        Ok(StoreReply::ComponentsRetired(Box::new(
+                            host.retire(&retire).await,
+                        )))
+                    })
+                })
+            }
+            StoreRequest::SyncComponentSecrets(sync) => {
+                let sync = *sync;
+                self.component_task::<4, _>(backend, replies, addr, move |host, writer, _| {
+                    Box::pin(async move {
+                        host.sync_secrets(&writer, &sync)
+                            .await
+                            .map(|report| StoreReply::ComponentSecretsSynced(Box::new(report)))
+                    })
+                })
+                .await
             }
             StoreRequest::AuthStart { agent_id } => {
                 match self.auth_start(backend, replies, addr, *agent_id).await {
@@ -2851,6 +2948,86 @@ impl AgentRuntime {
                 Some(answer),
             ))));
         Ok(Served::Deferred)
+    }
+
+    /// The component request `component_host::REQUEST_NAMES[N]` (MOD-117 M3 D10) that reads the
+    /// store, served as the catalogue update is. Refused before anything is spawned without a
+    /// host ([`COMPONENTS_OFF`]) and offline (`components_need_database`, before any docker or
+    /// keyring call). Else `work` runs over the host, the writer and this box in a task of its
+    /// own ([`Self::spawn_component`]). What is awaited here is `box_info()` alone (`R-NF-3`).
+    async fn component_task<const N: usize, F>(
+        &mut self,
+        backend: &Backend,
+        replies: &mpsc::UnboundedSender<ReplyEnvelope>,
+        addr: ReplyAddr,
+        work: F,
+    ) -> Served
+    where
+        F: FnOnce(Arc<ComponentHost>, Writer, Option<BoxId>) -> ComponentWork,
+    {
+        let name = crate::component_host::REQUEST_NAMES[N];
+        let Some(host) = self.components.clone() else {
+            return components_off(name);
+        };
+        let Some(writer) = backend.writer() else {
+            return Served::Reply(failed(
+                name,
+                &StoreError::Unreachable(htui_orch::components::components_need_database()),
+            ));
+        };
+        let this_box = match backend.box_info().await {
+            Ok(info) => info.map(|info| info.box_id),
+            Err(err) => return Served::Reply(failed(name, &err)),
+        };
+        self.spawn_component::<N>(replies, addr, work(host, writer, this_box))
+    }
+
+    /// The component request `component_host::REQUEST_NAMES[N]` that needs no store (a retire,
+    /// by label: served offline too). Refused without a host ([`COMPONENTS_OFF`]); else `work`
+    /// runs over the host in a task of its own ([`Self::spawn_component`]).
+    fn offline_component_task<const N: usize, F>(
+        &mut self,
+        replies: &mpsc::UnboundedSender<ReplyEnvelope>,
+        addr: ReplyAddr,
+        work: F,
+    ) -> Served
+    where
+        F: FnOnce(Arc<ComponentHost>) -> ComponentWork,
+    {
+        let Some(host) = self.components.clone() else {
+            return components_off(crate::component_host::REQUEST_NAMES[N]);
+        };
+        self.spawn_component::<N>(replies, addr, work(host))
+    }
+
+    /// Runs `work` in a [`Background::reading`] task that answers once: its reply, a refusal's
+    /// sentence bare (B-11), the store's error, or [`component_failed`] if it panics.
+    fn spawn_component<const N: usize>(
+        &mut self,
+        replies: &mpsc::UnboundedSender<ReplyEnvelope>,
+        addr: ReplyAddr,
+        work: ComponentWork,
+    ) -> Served {
+        let name = crate::component_host::REQUEST_NAMES[N];
+        let frames = Frames::new(replies.clone(), addr);
+        let answer = frames.answer(component_failed::<N>);
+        self.background
+            .push(Background::reading(tokio::spawn(answering(
+                "component request",
+                async move {
+                    let reply = match work.await {
+                        Ok(reply) => reply,
+                        Err(StoreError::Constraint(sentence)) => StoreReply::Failed {
+                            request: name,
+                            message: sentence,
+                        },
+                        Err(err) => failed(name, &err),
+                    };
+                    frames.to_stream(reply);
+                },
+                Some(answer),
+            ))));
+        Served::Deferred
     }
 
     /// Where this runtime would install from, or the refusal that says it cannot.
@@ -5891,6 +6068,19 @@ fn tool_versions_failed(message: String) -> Vec<StoreReply> {
 fn catalogue_update_failed(message: String) -> Vec<StoreReply> {
     vec![StoreReply::Failed {
         request: component_kind_settings::UPDATE_NAME,
+        message,
+    }]
+}
+
+/// What one component request's task does (MOD-117 M3 D10): its reply, or the store's error.
+type ComponentWork = Pin<Box<dyn Future<Output = Result<StoreReply, StoreError>> + Send>>;
+
+/// A panicked component request's last word (MOD-117 M3 D10): the failure of
+/// `component_host::REQUEST_NAMES[N]`, the request it served, so the view that asked is never
+/// left waiting.
+fn component_failed<const N: usize>(message: String) -> Vec<StoreReply> {
+    vec![StoreReply::Failed {
+        request: crate::component_host::REQUEST_NAMES[N],
         message,
     }]
 }
@@ -13765,6 +13955,199 @@ pub(crate) mod tests {
             other => panic!("no installer refuses the update: {other:?}"),
         }
         assert_eq!(runtime.background_len(), 0);
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // MOD-117 M3 T5b: the runtime-served component requests (plan D10)
+    // -----------------------------------------------------------------------------------------
+
+    /// A component host over `compose`, a memory vault and `home`, with no Infisical.
+    fn component_host(
+        compose: &Arc<htui_orch::fake::FakeCompose>,
+        vault: &Arc<crate::component_host::MemoryVault>,
+        home: &std::path::Path,
+    ) -> Arc<ComponentHost> {
+        Arc::new(ComponentHost::new(
+            Arc::clone(compose) as Arc<dyn htui_orch::components::ComposeCli>,
+            Arc::clone(vault) as Arc<dyn crate::component_host::PasswordVault>,
+            None,
+            Some(home.to_path_buf()),
+        ))
+    }
+
+    /// The five requests of `component_host::REQUEST_NAMES`, in that order.
+    fn component_requests() -> [StoreRequest; 5] {
+        use crate::component_host::{ComponentSync, Retire};
+        let component = htui_core::model::ComponentId::new();
+        [
+            StoreRequest::ComponentStatus(ids::WORKSPACE_PLATFORM),
+            StoreRequest::StartComponent {
+                component,
+                project: None,
+            },
+            StoreRequest::StopComponent {
+                component,
+                project: None,
+            },
+            StoreRequest::RetireComponents(Retire::Component {
+                workspace: ids::WORKSPACE_PLATFORM,
+                component,
+            }),
+            StoreRequest::SyncComponentSecrets(ComponentSync::Workspace(ids::WORKSPACE_PLATFORM)),
+        ]
+    }
+
+    /// D10: every component request is served from a task of its own (docker and Infisical never
+    /// block the store loop) and answers its own request once: the status read, the start and
+    /// stop of a component the store does not hold (refused by the store, by name), the retire
+    /// and the sync.
+    #[tokio::test]
+    async fn component_requests_are_deferred_off_the_loop() {
+        let home = tempfile::tempdir().expect("a throwaway home");
+        let compose = Arc::new(htui_orch::fake::FakeCompose::new());
+        let vault = Arc::new(crate::component_host::MemoryVault::default());
+        let backend = Backend::memory(MemStore::demo());
+        let mut runtime = AgentRuntime::new(DriverFactory::new()).with_components(component_host(
+            &compose,
+            &vault,
+            home.path(),
+        ));
+        let (tx, mut rx) = mpsc::unbounded_channel();
+
+        let requests = component_requests();
+        assert_eq!(
+            requests.iter().map(StoreRequest::name).collect::<Vec<_>>(),
+            crate::component_host::REQUEST_NAMES
+        );
+        for (seq, request) in (1..).zip(requests) {
+            let name = request.name();
+            let served = runtime.serve(&backend, &tx, &envelope(seq, request)).await;
+            assert!(
+                matches!(served, Served::Deferred),
+                "{name} answers from its own task: {served:?}"
+            );
+            let reply = next_reply(&mut rx, Duration::from_secs(30)).await;
+            assert_eq!(reply.seq, seq, "{name} answers its own request");
+            match (name, reply.reply) {
+                ("component_status", StoreReply::ComponentStatus(read)) => {
+                    assert_eq!(read.workspace, ids::WORKSPACE_PLATFORM);
+                }
+                ("start_component" | "stop_component", StoreReply::Failed { request, message }) => {
+                    assert_eq!(request, name);
+                    assert!(message.contains("not found"), "{name}: {message}");
+                }
+                ("retire_components", StoreReply::ComponentsRetired(report)) => {
+                    assert!(report.removed.is_empty(), "{report:?}");
+                }
+                ("sync_component_secrets", StoreReply::ComponentSecretsSynced(report)) => {
+                    assert!(!report.failed, "{report:?}");
+                }
+                (_, other) => panic!("{name} answered {other:?}"),
+            }
+        }
+        runtime.finish_background(Duration::from_secs(5)).await;
+        assert!(rx.try_recv().is_err(), "each answers exactly once");
+    }
+
+    /// D10: offline, status, start, stop and the sync answer `Unreachable` with
+    /// `components_need_database` before any docker or keyring call, and spawn nothing (mirrors
+    /// `components`' `offline_every_request_is_unreachable_before_any_disk_step`).
+    #[tokio::test]
+    async fn offline_start_is_unreachable_before_docker() {
+        let root = tempfile::tempdir().expect("temp root");
+        let cache = htui_store::CacheStore::open(root.path(), "components-host-offline", 1)
+            .await
+            .expect("open a throwaway mirror");
+        let backend = Backend::Offline { cache, since: None };
+        let home = tempfile::tempdir().expect("a throwaway home");
+        let compose = Arc::new(htui_orch::fake::FakeCompose::new());
+        let vault = Arc::new(crate::component_host::MemoryVault::default());
+        let mut runtime = AgentRuntime::new(DriverFactory::new()).with_components(component_host(
+            &compose,
+            &vault,
+            home.path(),
+        ));
+        let (tx, _rx) = mpsc::unbounded_channel();
+
+        for (seq, request) in (1..).zip(component_requests()) {
+            let name = request.name();
+            if name == "retire_components" {
+                continue;
+            }
+            match runtime.serve(&backend, &tx, &envelope(seq, request)).await {
+                Served::Reply(StoreReply::Failed { request, message }) => {
+                    assert_eq!(request, name);
+                    assert_eq!(
+                        message,
+                        StoreError::Unreachable(htui_orch::components::components_need_database())
+                            .to_string(),
+                        "{name}"
+                    );
+                }
+                other => panic!("{name} answered {other:?}"),
+            }
+        }
+        assert_eq!(runtime.background_len(), 0, "nothing was spawned");
+        assert!(compose.calls().is_empty(), "no docker call");
+        assert!(vault.held().is_empty(), "no keyring call");
+    }
+
+    /// D10, D12: a retire finds containers by label and needs no database, so it is served
+    /// offline too, through docker.
+    #[tokio::test]
+    async fn retire_is_served_offline() {
+        let root = tempfile::tempdir().expect("temp root");
+        let cache = htui_store::CacheStore::open(root.path(), "components-retire-offline", 1)
+            .await
+            .expect("open a throwaway mirror");
+        let backend = Backend::Offline { cache, since: None };
+        let home = tempfile::tempdir().expect("a throwaway home");
+        let compose = Arc::new(htui_orch::fake::FakeCompose::new());
+        let vault = Arc::new(crate::component_host::MemoryVault::default());
+        let mut runtime = AgentRuntime::new(DriverFactory::new()).with_components(component_host(
+            &compose,
+            &vault,
+            home.path(),
+        ));
+        let (tx, mut rx) = mpsc::unbounded_channel();
+
+        let request = StoreRequest::RetireComponents(crate::component_host::Retire::Workspace(
+            ids::WORKSPACE_PLATFORM,
+        ));
+        let served = runtime.serve(&backend, &tx, &envelope(7, request)).await;
+        assert!(matches!(served, Served::Deferred), "{served:?}");
+        let reply = next_reply(&mut rx, Duration::from_secs(30)).await;
+        assert_eq!(reply.seq, 7);
+        match reply.reply {
+            StoreReply::ComponentsRetired(report) => {
+                assert_eq!(report.told, "no container to remove", "{report:?}");
+            }
+            other => panic!("a retire answers with its report: {other:?}"),
+        }
+        assert!(!compose.calls().is_empty(), "docker was asked by label");
+        runtime.finish_background(Duration::from_secs(5)).await;
+    }
+
+    /// D10: a runtime with no component host (`--demo`) answers every component request with
+    /// "start and stop are off under --demo", spawning nothing.
+    #[tokio::test]
+    async fn a_runtime_without_a_host_says_start_and_stop_are_off() {
+        let backend = Backend::memory(MemStore::demo());
+        let mut runtime = AgentRuntime::new(DriverFactory::new());
+        let (tx, _rx) = mpsc::unbounded_channel();
+
+        for (seq, request) in (1..).zip(component_requests()) {
+            let name = request.name();
+            match runtime.serve(&backend, &tx, &envelope(seq, request)).await {
+                Served::Reply(StoreReply::Failed { request, message }) => {
+                    assert_eq!(request, name);
+                    assert_eq!(message, COMPONENTS_OFF, "{name}");
+                }
+                other => panic!("{name} answered {other:?}"),
+            }
+        }
+        assert_eq!(COMPONENTS_OFF, "start and stop are off under --demo");
+        assert_eq!(runtime.background_len(), 0, "nothing was spawned");
     }
 
     // -----------------------------------------------------------------------------------------

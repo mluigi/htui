@@ -630,6 +630,24 @@ pub trait ToolHost: Send + Sync + core::fmt::Debug {
         shell: Option<std::sync::Arc<dyn crate::verify::CommandShell>>,
     ) -> Result<ToolLease, ToolHostError>;
 
+    /// MOD-117 D8: [`open_placed`](Self::open_placed) for a run step, whose session also gets
+    /// `env` (the run's components' vars and passwords) for the commands it runs and `env`'s
+    /// mask over its scrubber. A host whose commands never run here (a placed shell, a test
+    /// host) ignores `env`: the default is `open_placed`. A chat never calls it (Q-C).
+    ///
+    /// # Errors
+    ///
+    /// [`ToolHostError`].
+    fn open_step(
+        &self,
+        scope: ToolScope,
+        shell: Option<std::sync::Arc<dyn crate::verify::CommandShell>>,
+        env: crate::secrets::StepEnv,
+    ) -> Result<ToolLease, ToolHostError> {
+        let _ = env;
+        self.open_placed(scope, shell)
+    }
+
     /// B-19: stops the listener, removes the socket and its directory, ends every session.
     fn close(&self);
 
@@ -1752,6 +1770,90 @@ mod tests {
         }
 
         fn close(&self) {}
+    }
+
+    /// A host that records what its `open_placed` was handed.
+    #[derive(Debug, Default)]
+    struct Placing {
+        placed: std::sync::Mutex<Vec<(ToolScope, bool)>>,
+    }
+
+    impl super::ToolHost for Placing {
+        fn open(&self, _scope: ToolScope) -> Result<ToolLease, super::ToolHostError> {
+            Err(super::ToolHostError::Listener("open".to_owned()))
+        }
+
+        fn open_placed(
+            &self,
+            scope: ToolScope,
+            shell: Option<Arc<dyn crate::verify::CommandShell>>,
+        ) -> Result<ToolLease, super::ToolHostError> {
+            self.placed
+                .lock()
+                .expect("not poisoned")
+                .push((scope, shell.is_some()));
+            Err(super::ToolHostError::Listener("placed".to_owned()))
+        }
+
+        fn close(&self) {}
+    }
+
+    /// A shell that is never asked to run anything.
+    #[derive(Debug)]
+    struct Idle;
+
+    impl crate::verify::CommandShell for Idle {
+        fn run<'a>(
+            &'a self,
+            _command: &'a str,
+            _cwd: &'a Path,
+            _budget: std::time::Duration,
+            _stop: std::pin::Pin<Box<dyn Future<Output = ()> + Send + 'a>>,
+            _sink: &'a (dyn Fn(&[u8]) + Send + Sync),
+        ) -> std::pin::Pin<Box<dyn Future<Output = crate::verify::ShellRun> + Send + 'a>> {
+            Box::pin(std::future::pending())
+        }
+
+        fn is_dir<'a>(
+            &'a self,
+            _dir: &'a Path,
+        ) -> std::pin::Pin<Box<dyn Future<Output = bool> + Send + 'a>> {
+            Box::pin(std::future::ready(false))
+        }
+    }
+
+    /// MOD-117 D8: a host that does not override `open_step` opens the session as
+    /// `open_placed` does, scope and shell as given, the step env dropped.
+    #[test]
+    fn open_step_defaults_to_open_placed() {
+        use super::ToolHost as _;
+
+        let host = Placing::default();
+        let secrets = crate::secrets::RunSecrets::none();
+        secrets
+            .bind_components(
+                htui_core::fixtures::ids::PROJECT_HTUI,
+                crate::secrets::ComponentLayer {
+                    vars: BTreeMap::from([("A".to_owned(), "1".to_owned())]),
+                    secrets: htui_core::secret::ResolvedSecrets::new(BTreeMap::new()),
+                },
+            )
+            .expect("binds");
+        let shell: Arc<dyn crate::verify::CommandShell> = Arc::new(Idle);
+        assert_eq!(
+            host.open_step(scope_with(&[]), Some(shell), secrets.component_env())
+                .err(),
+            Some(super::ToolHostError::Listener("placed".to_owned()))
+        );
+        assert_eq!(
+            host.open_step(scope_with(&[]), None, crate::secrets::StepEnv::default())
+                .err(),
+            Some(super::ToolHostError::Listener("placed".to_owned()))
+        );
+        assert_eq!(
+            *host.placed.lock().expect("not poisoned"),
+            vec![(scope_with(&[]), true), (scope_with(&[]), false)]
+        );
     }
 
     /// MOD-44 M2 P24: a host with no listener answers no relay address, and its `relayed`

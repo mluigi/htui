@@ -3,6 +3,7 @@
 > One line per resolved item, newest first. Write-ups live at
 > `docs/decisions/<prefix>/<prefix>-N.md`. Format per `.claude/rules/workflow-docs.md`.
 - **[MOD-44](docs/decisions/mod/mod-44.md)** - Container execution environment (done, 2026-11-24)
+- **[MOD-117](docs/decisions/mod/mod-117.md)** - Workspace components: catalogue, compose, start and stop (done, 2026-11-24)
 - **[MOD-135](docs/decisions/mod/mod-135.md)** - Close-out checklist (done, 2026-11-18)
 - **[MOD-166](docs/decisions/mod/mod-166.md)** - Memory freshness sweep, pins and re-validation (done, 2026-11-18)
 - **[MOD-143](docs/decisions/mod/mod-143.md)** - Subgraph nodes: one graph runs several items (done, 2026-11-18)

@@ -34,6 +34,33 @@ pub trait SecretProvider: Send + Sync + core::fmt::Debug {
     fn list_keys<'a>(&'a self, scope: &'a SecretScope) -> SecretFuture<'a, Vec<String>>;
     /// Every key → value in `scope`, imports merged, validated for an environment block.
     fn resolve<'a>(&'a self, scope: &'a SecretScope) -> SecretFuture<'a, ResolvedSecrets>;
+    /// Writes `values` into `scope`'s own folder (MOD-117 M3 D6): creates an absent key, updates
+    /// a different one, skips an equal one, and **never deletes** a key `values` does not name.
+    /// The report holds key names only. A provider that cannot write keeps this default, which
+    /// refuses with `Config(`[`PROVIDER_READ_ONLY`]`)`.
+    fn write_values<'a>(
+        &'a self,
+        _scope: &'a SecretScope,
+        _values: &'a ResolvedSecrets,
+    ) -> SecretFuture<'a, WriteReport> {
+        Box::pin(async { Err(SecretError::Config(PROVIDER_READ_ONLY.to_owned())) })
+    }
+}
+
+/// The `Config` sentence of a provider that cannot write ([`SecretProvider::write_values`]'s
+/// default).
+pub const PROVIDER_READ_ONLY: &str = "this secret provider cannot write values";
+
+/// What [`SecretProvider::write_values`] did, key by key, in map order. **Names only**, never a
+/// value.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WriteReport {
+    /// Keys that were absent and were created.
+    pub created: Vec<String>,
+    /// Keys that held another value and were updated.
+    pub updated: Vec<String>,
+    /// Keys that already held the value and were skipped.
+    pub unchanged: Vec<String>,
 }
 
 /// Which secrets a project reads: an Infisical project, environment slug and folder path (D3).
@@ -377,6 +404,14 @@ pub enum SecretError {
         /// The cleaned server message, or which key is hidden.
         detail: String,
     },
+    /// A write (MOD-117 M3 D6) answered 403: the identity may read but not write the folder.
+    /// Its own variant so [`Self::PermissionDenied`]'s read sentence stays true.
+    #[error("the machine identity may not write these secrets: {detail}")]
+    WriteDenied {
+        /// Status, error name and key; never the server's message on a secret write (it may
+        /// echo the value).
+        detail: String,
+    },
     /// 429 from either endpoint (Infisical Cloud only). Never retried here; M3 decides.
     #[error("Infisical rate-limited the request{}", retry_hint(.retry_after_secs))]
     RateLimited {
@@ -578,11 +613,11 @@ pub mod fake {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-    use zeroize::Zeroize;
+    use zeroize::{Zeroize, Zeroizing};
 
     use super::{
         INFISICAL, ProviderHealth, ResolvedSecrets, SecretError, SecretFuture, SecretProvider,
-        SecretScope, SecretSource,
+        SecretScope, SecretSource, WriteReport,
     };
 
     /// One scripted answer: a map to wrap in [`ResolvedSecrets`], or the error to fail with.
@@ -649,17 +684,41 @@ pub mod fake {
         }
     }
 
+    /// A folder's address in the store: `(project_id, environment, path)`.
+    type Folder = (String, String, String);
+
+    fn folder(scope: &SecretScope) -> Folder {
+        (
+            scope.project_id().to_owned(),
+            scope.environment().to_owned(),
+            scope.path().to_owned(),
+        )
+    }
+
+    /// What `write_values` stored, folder by folder; every value is wiped on drop.
+    type Store = BTreeMap<Folder, BTreeMap<String, Zeroizing<String>>>;
+
     /// A provider answering a script, one answer per `resolve`; the last answer repeats once the
     /// script is spent; an empty script answers
     /// `Protocol { endpoint: "fake", detail: "no scripted answer" }`. `list_keys` is the next
     /// `resolve`'s keys (it neither spends nor counts an answer); `health` is `Ok`
     /// (`base_url: "fake://"`, `server_ok: true`). `Debug` prints the kind and the counters, never
     /// a value.
+    ///
+    /// `write_values` (MOD-117 M3 D6) stores into the folder `(project_id, environment, path)`
+    /// on every fake and reports created/updated/unchanged; it never deletes a key. A
+    /// [`Self::storing`] fake answers `resolve` and `list_keys` from that store instead of a
+    /// script (an unwritten folder is `PathNotFound`). [`Self::failing_writes`] refuses every
+    /// write.
     pub struct FakeSecretProvider {
         kind: &'static str,
         script: Mutex<Script>,
         resolves: AtomicUsize,
         scopes: Mutex<Vec<SecretScope>>,
+        /// Whether `resolve` and `list_keys` read the store, not the script.
+        storing: bool,
+        store: Mutex<Store>,
+        write_error: Option<SecretError>,
     }
 
     impl FakeSecretProvider {
@@ -673,7 +732,48 @@ pub mod fake {
                 }),
                 resolves: AtomicUsize::new(0),
                 scopes: Mutex::new(Vec::new()),
+                storing: false,
+                store: Mutex::new(BTreeMap::new()),
+                write_error: None,
             }
+        }
+
+        /// A provider of kind [`INFISICAL`] whose `resolve` and `list_keys` answer what
+        /// `write_values` stored at the scope's `(project_id, environment, path)`; a folder never
+        /// written answers `PathNotFound`. `resolves()` and `scopes()` still count.
+        pub fn storing() -> Self {
+            Self {
+                storing: true,
+                ..Self::new([])
+            }
+        }
+
+        /// The same provider, answering every `write_values` with `error` (nothing is stored).
+        #[must_use]
+        pub fn failing_writes(mut self, error: SecretError) -> Self {
+            self.write_error = Some(error);
+            self
+        }
+
+        /// What `write_values` stored in `scope`'s folder (empty when never written).
+        pub fn written(&self, scope: &SecretScope) -> BTreeMap<String, String> {
+            self.stored(scope).unwrap_or_default()
+        }
+
+        /// The stored folder as an answer: its values, or `PathNotFound`.
+        fn stored(&self, scope: &SecretScope) -> Answer {
+            lock(&self.store)
+                .get(&folder(scope))
+                .map(|values| {
+                    values
+                        .iter()
+                        .map(|(key, value)| (key.clone(), value.as_str().to_owned()))
+                        .collect()
+                })
+                .ok_or_else(|| SecretError::PathNotFound {
+                    environment: scope.environment().to_owned(),
+                    path: scope.path().to_owned(),
+                })
         }
 
         /// One `Ok` answer holding `pairs` (repeated for every `resolve`).
@@ -708,12 +808,14 @@ pub mod fake {
     }
 
     impl core::fmt::Debug for FakeSecretProvider {
-        /// `FakeSecretProvider { kind: "infisical", scripted: 1, resolves: 0 }`: no value.
+        /// `FakeSecretProvider { kind: "infisical", scripted: 1, resolves: 0, folders: 0 }`: no
+        /// value.
         fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
             f.debug_struct("FakeSecretProvider")
                 .field("kind", &self.kind)
                 .field("scripted", &lock(&self.script).queue.len())
                 .field("resolves", &self.resolves())
+                .field("folders", &lock(&self.store).len())
                 .finish()
         }
     }
@@ -732,15 +834,54 @@ pub mod fake {
             })
         }
 
-        fn list_keys<'a>(&'a self, _scope: &'a SecretScope) -> SecretFuture<'a, Vec<String>> {
-            let answer = lock(&self.script).peek().map(ResolvedSecrets::new);
+        fn list_keys<'a>(&'a self, scope: &'a SecretScope) -> SecretFuture<'a, Vec<String>> {
+            let answer = if self.storing {
+                self.stored(scope)
+            } else {
+                lock(&self.script).peek()
+            }
+            .map(ResolvedSecrets::new);
             Box::pin(async move { answer.map(|resolved| resolved.keys()) })
         }
 
         fn resolve<'a>(&'a self, scope: &'a SecretScope) -> SecretFuture<'a, ResolvedSecrets> {
             self.resolves.fetch_add(1, Ordering::SeqCst);
             lock(&self.scopes).push(scope.clone());
-            let answer = lock(&self.script).next().map(ResolvedSecrets::new);
+            let answer = if self.storing {
+                self.stored(scope)
+            } else {
+                lock(&self.script).next()
+            }
+            .map(ResolvedSecrets::new);
+            Box::pin(async move { answer })
+        }
+
+        fn write_values<'a>(
+            &'a self,
+            scope: &'a SecretScope,
+            values: &'a ResolvedSecrets,
+        ) -> SecretFuture<'a, WriteReport> {
+            let answer = match &self.write_error {
+                Some(error) => Err(error.clone()),
+                // An empty write touches no folder: an unwritten one stays `PathNotFound`.
+                None if values.as_map().is_empty() => Ok(WriteReport::default()),
+                None => {
+                    let mut store = lock(&self.store);
+                    let held = store.entry(folder(scope)).or_default();
+                    let mut report = WriteReport::default();
+                    for (key, value) in values.as_map() {
+                        match held.get(key) {
+                            Some(old) if old.as_str() == value => {
+                                report.unchanged.push(key.clone());
+                            }
+                            Some(_) => report.updated.push(key.clone()),
+                            None => report.created.push(key.clone()),
+                        }
+                        held.insert(key.clone(), Zeroizing::new(value.clone()));
+                    }
+                    Ok(report)
+                }
+            };
             Box::pin(async move { answer })
         }
     }
@@ -1142,6 +1283,13 @@ mod tests {
             "the machine identity may not read these secrets: no read on dev"
         );
         assert_eq!(
+            SecretError::WriteDenied {
+                detail: "no write on dev".into(),
+            }
+            .to_string(),
+            "the machine identity may not write these secrets: no write on dev"
+        );
+        assert_eq!(
             SecretError::RateLimited {
                 retry_after_secs: Some(30),
             }
@@ -1204,6 +1352,7 @@ mod tests {
             SecretError::ProjectNotFound => "ProjectNotFound",
             SecretError::PathNotFound { .. } => "PathNotFound",
             SecretError::PermissionDenied { .. } => "PermissionDenied",
+            SecretError::WriteDenied { .. } => "WriteDenied",
             SecretError::RateLimited { .. } => "RateLimited",
             SecretError::UnsupportedServer { .. } => "UnsupportedServer",
             SecretError::InvalidKey { .. } => "InvalidKey",
@@ -1238,6 +1387,9 @@ mod tests {
             SecretError::PermissionDenied {
                 detail: free_text.clone(),
             },
+            SecretError::WriteDenied {
+                detail: free_text.clone(),
+            },
             SecretError::RateLimited {
                 retry_after_secs: Some(7),
             },
@@ -1270,10 +1422,10 @@ mod tests {
         let names: BTreeSet<&'static str> = all.iter().map(variant).collect();
         assert_eq!(
             names.len(),
-            16,
+            17,
             "every_variant() misses or repeats a variant"
         );
-        assert_eq!(all.len(), 16, "every_variant() repeats a variant");
+        assert_eq!(all.len(), 17, "every_variant() repeats a variant");
 
         for e in &all {
             let name = variant(e);
@@ -1283,6 +1435,7 @@ mod tests {
                 SecretError::Config(_)
                 | SecretError::Unreachable { .. }
                 | SecretError::PermissionDenied { .. }
+                | SecretError::WriteDenied { .. }
                 | SecretError::Protocol { .. } => {}
                 // Key-carrying variants print their key and nothing else of the secret.
                 SecretError::InvalidKey { key }
@@ -1784,6 +1937,203 @@ mod tests {
                 "a fake's Debug does not name its kind: {debug}"
             );
         }
+    }
+
+    // ---- MOD-117 M3 T1b (D6): the secret write seam ----------------------------------------
+
+    fn resolved(pairs: &[(&str, &str)]) -> ResolvedSecrets {
+        ResolvedSecrets::new(map(pairs))
+    }
+
+    fn strings(names: &[&str]) -> Vec<String> {
+        names.iter().map(|name| (*name).to_owned()).collect()
+    }
+
+    #[tokio::test]
+    async fn a_provider_without_writes_refuses_read_only() {
+        assert_eq!(
+            PROVIDER_READ_ONLY,
+            "this secret provider cannot write values"
+        );
+        let provider: Arc<dyn SecretProvider> = Arc::new(Fixed);
+        let scope = SecretScope::new("p1", "dev", "/").expect("valid scope");
+        let values = resolved(&[("A", VALUE)]);
+
+        // The default method is dyn-callable and its future crosses threads.
+        fn assert_send<T: Send>(_: &T) {}
+        let future = provider.write_values(&scope, &values);
+        assert_send(&future);
+        let refused = future.await;
+        assert_eq!(
+            refused,
+            Err(SecretError::Config(PROVIDER_READ_ONLY.to_owned()))
+        );
+        let sentence = refused.expect_err("refused").to_string();
+        assert_eq!(
+            sentence,
+            "secret provider configuration: this secret provider cannot write values"
+        );
+        assert!(!carries_a_sentinel(&sentence), "the refusal quotes a value");
+    }
+
+    #[tokio::test]
+    async fn the_storing_fake_reads_back_its_writes() {
+        let provider = FakeSecretProvider::storing();
+        assert_eq!(provider.kind(), INFISICAL);
+        let scope = SecretScope::new("p1", "dev", "/ws/app").expect("valid scope");
+        let unwritten = Err(SecretError::PathNotFound {
+            environment: "dev".into(),
+            path: "/ws/app".into(),
+        });
+
+        // Nothing written yet: the path does not exist.
+        assert_eq!(provider.resolve(&scope).await.map(|r| r.keys()), unwritten);
+        assert_eq!(provider.list_keys(&scope).await, unwritten);
+        assert!(provider.written(&scope).is_empty());
+
+        provider
+            .write_values(&scope, &resolved(&[("B", "vb"), ("A", "va")]))
+            .await
+            .expect("the storing fake writes");
+
+        let got = provider
+            .resolve(&scope)
+            .await
+            .expect("written values resolve");
+        assert_eq!(got.as_map(), &map(&[("A", "va"), ("B", "vb")]));
+        assert_eq!(provider.list_keys(&scope).await, Ok(strings(&["A", "B"])));
+        assert_eq!(provider.written(&scope), map(&[("A", "va"), ("B", "vb")]));
+
+        // Another project, environment or path is another folder, still unwritten.
+        for other in [
+            SecretScope::new("p2", "dev", "/ws/app"),
+            SecretScope::new("p1", "prod", "/ws/app"),
+            SecretScope::new("p1", "dev", "/ws/web"),
+        ] {
+            let other = other.expect("valid scope");
+            assert!(
+                matches!(
+                    provider.resolve(&other).await,
+                    Err(SecretError::PathNotFound { .. })
+                ),
+                "{other:?} reads another scope's writes"
+            );
+            assert!(provider.written(&other).is_empty());
+        }
+
+        // `resolve` still counts and records its scopes; `list_keys` does neither.
+        assert_eq!(provider.resolves(), 5);
+        assert_eq!(provider.scopes().len(), 5);
+        assert_eq!(provider.scopes()[0], scope);
+    }
+
+    #[tokio::test]
+    async fn the_fake_reports_created_updated_unchanged() {
+        let provider = FakeSecretProvider::storing();
+        let scope = the_scope();
+
+        let first = provider
+            .write_values(&scope, &resolved(&[("B", "vb"), ("A", "va")]))
+            .await
+            .expect("first write");
+        assert_eq!(
+            first,
+            WriteReport {
+                created: strings(&["A", "B"]),
+                updated: vec![],
+                unchanged: vec![],
+            }
+        );
+
+        let second = provider
+            .write_values(&scope, &resolved(&[("A", "va"), ("B", "vb2"), ("C", "vc")]))
+            .await
+            .expect("second write");
+        assert_eq!(
+            second,
+            WriteReport {
+                created: strings(&["C"]),
+                updated: strings(&["B"]),
+                unchanged: strings(&["A"]),
+            }
+        );
+
+        // A write never deletes a key it does not name.
+        let third = provider
+            .write_values(&scope, &resolved(&[("A", "va")]))
+            .await
+            .expect("third write");
+        assert_eq!(third.unchanged, strings(&["A"]));
+        assert!(third.created.is_empty() && third.updated.is_empty());
+        assert_eq!(
+            provider.written(&scope),
+            map(&[("A", "va"), ("B", "vb2"), ("C", "vc")])
+        );
+
+        // Debug prints no written value.
+        provider
+            .write_values(&scope, &resolved(&[("D", VALUE)]))
+            .await
+            .expect("a sentinel write");
+        let debug = format!("{provider:?}");
+        assert!(!carries_a_sentinel(&debug), "Debug prints a value: {debug}");
+        assert!(debug.contains(INFISICAL), "Debug does not name its kind");
+
+        // An empty write reports nothing and touches no folder: an unwritten one stays absent.
+        let empty = FakeSecretProvider::storing();
+        assert_eq!(
+            empty
+                .write_values(&scope, &resolved(&[]))
+                .await
+                .expect("an empty write"),
+            WriteReport::default()
+        );
+        assert!(matches!(
+            empty.resolve(&scope).await,
+            Err(SecretError::PathNotFound { .. })
+        ));
+        assert!(format!("{empty:?}").contains("folders: 0"));
+
+        // A failing fake refuses every write and stores nothing.
+        let denied = SecretError::WriteDenied {
+            detail: "no write on dev".into(),
+        };
+        let failing = FakeSecretProvider::storing().failing_writes(denied.clone());
+        assert_eq!(
+            failing
+                .write_values(&scope, &resolved(&[("A", "va")]))
+                .await,
+            Err(denied)
+        );
+        assert!(failing.written(&scope).is_empty());
+        assert!(matches!(
+            failing.resolve(&scope).await,
+            Err(SecretError::PathNotFound { .. })
+        ));
+    }
+
+    #[test]
+    fn write_denied_names_the_write_and_no_value() {
+        let denied = SecretError::WriteDenied {
+            detail: "403 PermissionDenied on DB_PASSWORD".into(),
+        };
+        let sentence = denied.to_string();
+        assert_eq!(
+            sentence,
+            "the machine identity may not write these secrets: 403 PermissionDenied on DB_PASSWORD"
+        );
+        assert!(
+            sentence.contains("write"),
+            "the sentence does not name the write"
+        );
+        assert!(!sentence.contains("read"), "the sentence names a read");
+        assert_eq!(denied.refusal(), format!("secrets_refused: {sentence}"));
+        // The read sentence is untouched.
+        assert_eq!(
+            SecretError::PermissionDenied { detail: "x".into() }.to_string(),
+            "the machine identity may not read these secrets: x"
+        );
+        assert!(!carries_a_sentinel(&format!("{denied:?}")));
     }
 
     #[tokio::test]

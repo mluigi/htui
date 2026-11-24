@@ -31,6 +31,7 @@ use htui_agent::event::{
 };
 use htui_agent::fake::{FAKE_AGENT_NAME, FakeDriver, SpecSlot};
 use htui_agent::record::{Control, Signal};
+use htui_agent::target_channel::ExecOutput;
 use htui_core::fixtures::ids;
 use htui_core::model::Transport;
 use htui_core::model::{
@@ -65,12 +66,16 @@ pub async fn state_in(store: &MemStore, id: ItemId) -> ItemState {
 }
 
 use crate::command::{Command, CommandOutcome, EngineError};
+use crate::components::{
+    BringUp, BringUpError, ComponentOps, ComponentsUp, ComposeCall, ComposeCli, ComposeError,
+};
 use crate::engine::{ControlFor, DeadWalks, PolicyFor, SessionKey, Tails};
 use crate::graph::GraphSource;
 use crate::isolate::{
     ChangedPaths, Clock, EnvFiles, FanoutSlot, IsolateError, Isolator, IsolatorFuture, LandRequest,
     PartTip, PinView, Prepared, PreparedTree, ResetReport, RunBranches,
 };
+use crate::secrets::ComponentLayer;
 use crate::target::collect::{CollectOutcome, CollectRefusal};
 use crate::target::ops::{CollectRepo, OpsFuture, PlaceRepo, PrepareRepo, RunPlace, TargetOps};
 use crate::target::seed::{PrepareRefusal, Seeded};
@@ -1698,6 +1703,8 @@ pub struct FakeVerifier {
     runs: Mutex<u32>,
     /// Every request's step and deadline remainder, in call order.
     remaining: Mutex<Vec<(StepId, Option<std::time::Duration>)>>,
+    /// MOD-117 M3 D8: every request's step env names, in call order (names only, never a value).
+    envs: Mutex<Vec<Vec<String>>>,
 }
 
 impl FakeVerifier {
@@ -1734,6 +1741,19 @@ impl FakeVerifier {
     #[must_use]
     pub fn remaining(&self) -> Vec<(StepId, Option<std::time::Duration>)> {
         self.remaining
+            .lock()
+            .expect("no panic holds the fake verifier's lock")
+            .clone()
+    }
+
+    /// MOD-117 M3 D8: the names of each request's step env, in call order (empty for a run
+    /// without components). Names only: the fake never keeps a value.
+    ///
+    /// # Panics
+    /// When a lock is poisoned, which no case does.
+    #[must_use]
+    pub fn env_names(&self) -> Vec<Vec<String>> {
+        self.envs
             .lock()
             .expect("no panic holds the fake verifier's lock")
             .clone()
@@ -1778,6 +1798,10 @@ impl Verifier for FakeVerifier {
                 .lock()
                 .expect("no panic holds the fake verifier's lock")
                 .push((request.step, request.remaining));
+            self.envs
+                .lock()
+                .expect("no panic holds the fake verifier's lock")
+                .push(request.env.as_map().keys().cloned().collect());
             *self
                 .runs
                 .lock()
@@ -2295,6 +2319,16 @@ pub struct FakeToolHost {
     relay: Mutex<Option<String>>,
     relayed: Mutex<Vec<RelayedCall>>,
     shells: Mutex<Vec<bool>>,
+    steps: Mutex<Vec<StepEnvSeen>>,
+}
+
+/// MOD-117 M3 D8: what one [`ToolHost::open_step`] call the [`FakeToolHost`] saw of its env.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StepEnvSeen {
+    /// The env's names, sorted; never a value.
+    pub names: Vec<String>,
+    /// Whether the env came with a mask over its passwords.
+    pub masked: bool,
 }
 
 /// MOD-44 M2 P24: one [`ToolHost::relayed`] call the [`FakeToolHost`] saw.
@@ -2343,6 +2377,19 @@ impl FakeToolHost {
     #[must_use]
     pub fn placed_shells(&self) -> Vec<bool> {
         self.shells
+            .lock()
+            .expect("no panic holds the fake tool host's lock")
+            .clone()
+    }
+
+    /// MOD-117 M3 D8: for every lease [`ToolHost::open_step`] lent, in order, its env's names and
+    /// whether a mask came with it.
+    ///
+    /// # Panics
+    /// When a lock is poisoned, which no case does.
+    #[must_use]
+    pub fn step_envs(&self) -> Vec<StepEnvSeen> {
+        self.steps
             .lock()
             .expect("no panic holds the fake tool host's lock")
             .clone()
@@ -2477,6 +2524,25 @@ impl ToolHost for FakeToolHost {
             .lock()
             .expect("no panic holds the fake tool host's lock")
             .push(shell.is_some());
+        Ok(lease)
+    }
+
+    /// MOD-117 M3 D8: [`open_placed`](ToolHost::open_placed), recording the env's names and
+    /// whether it came with a mask.
+    fn open_step(
+        &self,
+        scope: ToolScope,
+        shell: Option<Arc<dyn crate::verify::CommandShell>>,
+        env: crate::secrets::StepEnv,
+    ) -> std::result::Result<ToolLease, ToolHostError> {
+        let lease = self.open_placed(scope, shell)?;
+        self.steps
+            .lock()
+            .expect("no panic holds the fake tool host's lock")
+            .push(StepEnvSeen {
+                names: env.as_map().keys().cloned().collect(),
+                masked: env.mask().is_some(),
+            });
         Ok(lease)
     }
 
@@ -2733,6 +2799,234 @@ struct TargetScript {
     prepare: Option<std::result::Result<Seeded, String>>,
     /// What the next `collect`s answer, FIFO; empty is `Created` at [`FakeTargets::tip_of`].
     collects: VecDeque<std::result::Result<CollectOutcome, String>>,
+}
+
+/// A [`ComposeCli`] that runs nothing (MOD-117 M3): it answers from a script per verb (`up`,
+/// `stop`, `ps`, `ps-labels`, `rm`) and records every call, its env values included.
+///
+/// A verb's answers are FIFO, and its last one stays: once a verb has one answer left, every
+/// later call gets it. An unscripted verb exits 0 with nothing said. [`missing`](Self::missing)
+/// is a box with no docker CLI: every call answers [`ComposeError::NoDocker`].
+#[derive(Debug, Default)]
+pub struct FakeCompose {
+    answers: Mutex<BTreeMap<&'static str, VecDeque<std::result::Result<ExecOutput, ComposeError>>>>,
+    calls: Mutex<Vec<ComposeCall>>,
+    missing: bool,
+}
+
+impl FakeCompose {
+    /// A fresh fake: nothing scripted, nothing called, docker present.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// A box without docker: every call is [`ComposeError::NoDocker`] with
+    /// [`no_docker_cli`](htui_agent::docker::no_docker_cli)'s sentence.
+    #[must_use]
+    pub fn missing() -> Self {
+        Self {
+            missing: true,
+            ..Self::default()
+        }
+    }
+
+    /// Queue `answer` for the next call of `verb`.
+    pub fn answer(
+        &self,
+        verb: &'static str,
+        answer: std::result::Result<ExecOutput, ComposeError>,
+    ) {
+        self.answers
+            .lock()
+            .expect("no panic holds the fake compose's lock")
+            .entry(verb)
+            .or_default()
+            .push_back(answer);
+    }
+
+    /// Every call, in order.
+    #[must_use]
+    pub fn calls(&self) -> Vec<ComposeCall> {
+        self.calls
+            .lock()
+            .expect("no panic holds the fake compose's lock")
+            .clone()
+    }
+
+    /// The value call `index` added to the environment as `name`; `None` when it added none, or
+    /// there is no such call.
+    #[must_use]
+    pub fn env_of(&self, index: usize, name: &str) -> Option<String> {
+        let calls = self
+            .calls
+            .lock()
+            .expect("no panic holds the fake compose's lock");
+        calls
+            .get(index)?
+            .env
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.as_str().to_owned())
+    }
+}
+
+impl ComposeCli for FakeCompose {
+    fn run<'a>(
+        &'a self,
+        call: &'a ComposeCall,
+    ) -> OpsFuture<'a, std::result::Result<ExecOutput, ComposeError>> {
+        Box::pin(async move {
+            self.calls
+                .lock()
+                .expect("no panic holds the fake compose's lock")
+                .push(call.clone());
+            if self.missing {
+                return Err(ComposeError::NoDocker(htui_agent::docker::no_docker_cli(
+                    "no `docker` on PATH",
+                )));
+            }
+            let mut answers = self
+                .answers
+                .lock()
+                .expect("no panic holds the fake compose's lock");
+            let Some(queue) = answers.get_mut(call.verb) else {
+                return Ok(ExecOutput {
+                    code: Some(0),
+                    ..ExecOutput::default()
+                });
+            };
+            if queue.len() > 1 {
+                queue.pop_front().expect("more than one answer")
+            } else {
+                queue
+                    .front()
+                    .cloned()
+                    .expect("a verb's queue is never empty")
+            }
+        })
+    }
+}
+
+/// What a [`FakeComponentOps`] answers: the layer's vars and passwords, or the refusal
+/// ([`BringUpError::Refused`]) or the passing failure ([`BringUpError::Unavailable`]).
+pub type ScriptedComponents =
+    std::result::Result<(BTreeMap<String, String>, BTreeMap<String, String>), BringUpError>;
+
+/// A [`ComponentOps`] that starts nothing (MOD-117 M3): every call answers its one scripted
+/// answer, a fresh [`ComponentsUp`] each time (`ResolvedSecrets` is not `Clone`) whose `started`
+/// is the request's instance labels, and records `(run, project, services)`. The default answers
+/// an empty layer.
+#[derive(Debug)]
+pub struct FakeComponentOps {
+    answer: Mutex<ScriptedComponents>,
+    calls: Mutex<Vec<(RunId, ProjectId, Vec<String>)>>,
+    /// MOD-117 M3 T4a: each call's member projects (by id) and folder row, in call order.
+    lent: Mutex<Vec<(Vec<ProjectId>, Option<htui_core::model::WorkspaceBoxPath>)>>,
+}
+
+impl Default for FakeComponentOps {
+    fn default() -> Self {
+        Self::script(Ok((BTreeMap::new(), BTreeMap::new())))
+    }
+}
+
+impl FakeComponentOps {
+    /// A fake that answers an empty layer.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// A fake that answers `answer` on every call.
+    #[must_use]
+    pub fn script(answer: ScriptedComponents) -> Self {
+        Self {
+            answer: Mutex::new(answer),
+            calls: Mutex::new(Vec::new()),
+            lent: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// A fake whose layer is `vars` and the passwords `secrets`.
+    #[must_use]
+    pub fn answering(vars: BTreeMap<String, String>, secrets: BTreeMap<String, String>) -> Self {
+        Self::script(Ok((vars, secrets)))
+    }
+
+    /// A fake that refuses every bring-up with `reason` ([`BringUpError::Refused`]).
+    #[must_use]
+    pub fn refusing(reason: &str) -> Self {
+        Self::script(Err(BringUpError::Refused(reason.to_owned())))
+    }
+
+    /// A fake whose every bring-up finds something out of reach, `reason`
+    /// ([`BringUpError::Unavailable`]): the walk is retried later (MOD-117 M3 R-D2).
+    #[must_use]
+    pub fn unavailable(reason: &str) -> Self {
+        Self::script(Err(BringUpError::Unavailable(reason.to_owned())))
+    }
+
+    /// Every call's `(run, project, services)`, in order.
+    #[must_use]
+    pub fn calls(&self) -> Vec<(RunId, ProjectId, Vec<String>)> {
+        self.calls
+            .lock()
+            .expect("no panic holds the fake component ops' lock")
+            .clone()
+    }
+
+    /// Every call's bound member projects (by id) and this box's folder row, in call order
+    /// (MOD-117 M3 D9: what the engine lends [`BringUp`]).
+    #[must_use]
+    pub fn lent(&self) -> Vec<(Vec<ProjectId>, Option<htui_core::model::WorkspaceBoxPath>)> {
+        self.lent
+            .lock()
+            .expect("no panic holds the fake component ops' lock")
+            .clone()
+    }
+}
+
+impl ComponentOps for FakeComponentOps {
+    fn bring_up<'a>(
+        &'a self,
+        req: &'a BringUp<'a>,
+    ) -> OpsFuture<'a, std::result::Result<ComponentsUp, BringUpError>> {
+        Box::pin(async move {
+            let services = req
+                .instances
+                .iter()
+                .flat_map(|instance| instance.services.iter().cloned())
+                .collect();
+            self.calls
+                .lock()
+                .expect("no panic holds the fake component ops' lock")
+                .push((req.run, req.project.id, services));
+            self.lent
+                .lock()
+                .expect("no panic holds the fake component ops' lock")
+                .push((
+                    req.members.iter().map(|member| member.id).collect(),
+                    req.folder_row.cloned(),
+                ));
+            let (vars, secrets) = self
+                .answer
+                .lock()
+                .expect("no panic holds the fake component ops' lock")
+                .clone()?;
+            Ok(ComponentsUp {
+                layer: ComponentLayer {
+                    vars,
+                    secrets: htui_core::secret::ResolvedSecrets::new(secrets),
+                },
+                started: req
+                    .instances
+                    .iter()
+                    .map(|instance| instance.label(req.set))
+                    .collect(),
+            })
+        })
+    }
 }
 
 /// A [`TargetOps`] that touches no target (MOD-132 M2 P3): it answers from a script per repo and
@@ -3213,6 +3507,10 @@ pub struct FakeOrchestrator {
     /// MOD-44 M3 P48: the box-profile reads of every [`graphs`](Self::graphs) source. A
     /// [`restarted`](Self::restarted) process counts afresh.
     profile_reads: Arc<AtomicUsize>,
+    /// MOD-117 M3 D9: how a run's components come up in the engines built over this harness, or
+    /// none (production's `--demo` value: a run with components is refused). Carried by
+    /// [`restarted`](Self::restarted): the fake stands for the machine's docker.
+    components: Option<Arc<FakeComponentOps>>,
 }
 
 /// MOD-138 M3 T3 (F14): what [`FakeOrchestrator`] counts of its sessions. Counting adds no
@@ -3482,6 +3780,7 @@ impl FakeOrchestrator {
             targets,
             driven: Mutex::new(None),
             profile_reads: Arc::new(AtomicUsize::new(0)),
+            components: None,
         }
     }
 
@@ -3556,6 +3855,7 @@ impl FakeOrchestrator {
             targets: Arc::clone(&self.targets),
             driven: Mutex::new(self.driven_pair()),
             profile_reads: Arc::new(AtomicUsize::new(0)),
+            components: self.components.clone(),
         }
     }
 
@@ -3660,6 +3960,23 @@ impl FakeOrchestrator {
     #[must_use]
     pub fn target_ops(&self) -> Option<&dyn TargetOps> {
         self.driven_pair().map(|_| &*self.targets as &dyn TargetOps)
+    }
+
+    /// MOD-117 M3 D9: every engine built over this harness brings a run's components up through
+    /// `components`; a [`restarted`](Self::restarted) process keeps them unless it is given others.
+    #[must_use]
+    pub fn with_component_ops(mut self, components: Arc<FakeComponentOps>) -> Self {
+        self.components = Some(components);
+        self
+    }
+
+    /// MOD-117 M3 D9: the component operations `fake_parts` lends the engine, or `None` (the
+    /// value under `--demo`, which refuses a run with components).
+    #[must_use]
+    pub fn component_ops(&self) -> Option<&dyn ComponentOps> {
+        self.components
+            .as_deref()
+            .map(|components| components as &dyn ComponentOps)
     }
 
     /// The child box and target [`driven`](Self::driven) seeded, if it ran.

@@ -42,6 +42,7 @@ use ratatui::widgets::Paragraph;
 use htui_core::store::{DeleteReach, DeleteTarget};
 
 use crate::app::{Action, Ctx, Handled};
+use crate::component_host::Retire;
 use crate::editor::ExternalEditOutcome;
 use crate::hierarchy::{
     HierarchySnapshot, InferOutcome, InferReport, MirrorAfterDelete, ProjectEntry, REQUEST_NAMES,
@@ -70,6 +71,9 @@ use crossterm::event::KeyEvent;
 /// scope, or the last workspace after it was deleted (D9's "stranded shell" row). The empty
 /// state's first line; [`creates_one`] is its next step (MOD-115 M3).
 const NO_WORKSPACE: &str = "no workspace";
+
+/// [`StoreRequest::RetireComponents`]'s name (MOD-117 M3 D12).
+const RETIRE_COMPONENTS: &str = crate::component_host::REQUEST_NAMES[3];
 
 /// The tab where workspaces are created, edited and deleted (MOD-116 M3 D17): this section keeps
 /// the workspace row as the tree's head, read only, and its notices send the person there.
@@ -1825,13 +1829,26 @@ impl SettingsSection for HierarchySection {
             // one thing deleted here: a workspace is deleted on the Workspaces tab, and its reply
             // goes there (MOD-116 M3 D17).
             StoreReply::Deleted {
-                target: DeleteTarget::Project(_),
+                target: DeleteTarget::Project(id),
                 reach,
                 mirror,
             } => {
                 let slug = self.deleting_slug().unwrap_or_default();
                 self.deleted(&slug, reach, mirror);
                 ctx.request(StoreRequest::Hierarchy(ctx.scope.workspace_id));
+                // MOD-117 M3 D12: its own instances' and project-only components' containers, by
+                // label, once the store forgot it; never through `send` (no `busy`).
+                ctx.request(StoreRequest::RetireComponents(Retire::Project {
+                    workspace: ctx.scope.workspace_id,
+                    project: *id,
+                }));
+            }
+            // D12: what that retire removed, or the command that removes them by hand; C-L6:
+            // nothing removed and nothing failed says nothing.
+            StoreReply::ComponentsRetired(report) => {
+                if let Some(line) = report.line() {
+                    ctx.emit(Action::Error(line.to_owned()));
+                }
             }
             // MOD-10 M4 (blueprint A-1): the Secrets section's scope write. The tree is adopted so
             // the tokens stay current; nothing else here is this section's — no `busy`, no
@@ -1890,6 +1907,12 @@ impl SettingsSection for HierarchySection {
 
     fn key_hint(&self, keys: &Keys, theme: &Theme) -> Option<Line<'static>> {
         key_line(self.hint_text(keys), theme)
+    }
+
+    /// MOD-117 M3 D12: a refused retire (no component host: `--demo`, a harness without a
+    /// runtime) has nothing to say: the delete stands and no container was asked about.
+    fn absorbs_failure(&self, request: &str) -> bool {
+        request == RETIRE_COMPONENTS
     }
 
     /// MOD-147 M3 D10: the documents pane asked for the edit; with no pane open the outcome
@@ -2329,6 +2352,66 @@ fn delete_pane(slug: &str, stage: &DeleteStage, width: u16, theme: &Theme) -> Ve
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// MOD-117 M3 D12: a project deleted here has its containers retired by label on the store's
+    /// reply, as a request of its own (no `busy`); the retire's sentence goes on the status line,
+    /// and a refused retire is absorbed.
+    #[tokio::test]
+    async fn a_deleted_project_retires_its_containers() {
+        use htui_core::fixtures::ids;
+
+        let bench = crate::testkit::SectionBench::new().await;
+        let mut section = HierarchySection::new();
+        bench.reply(
+            &mut section,
+            &StoreReply::Deleted {
+                target: DeleteTarget::Project(ids::PROJECT_AGY),
+                reach: Box::default(),
+                mirror: MirrorAfterDelete::NoMirror,
+            },
+        );
+        let sent: Vec<StoreRequest> = bench
+            .drained()
+            .into_iter()
+            .filter_map(|action| match action {
+                Action::Store(request) => Some(request),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            sent.iter()
+                .filter(|request| matches!(
+                    request,
+                    StoreRequest::RetireComponents(Retire::Project { project, .. })
+                        if *project == ids::PROJECT_AGY
+                ))
+                .count(),
+            1,
+            "{sent:?}"
+        );
+        assert!(section.busy.is_none());
+        bench.reply(
+            &mut section,
+            &StoreReply::ComponentsRetired(Box::new(crate::component_host::RetireReport {
+                removed: vec!["htui-3f9a2c41-search-agy-1".to_owned()],
+                told: "removed htui-3f9a2c41-search-agy-1".to_owned(),
+                failed: false,
+            })),
+        );
+        assert_eq!(bench.errors(), ["removed htui-3f9a2c41-search-agy-1"]);
+        // C-L6: nothing removed, nothing failed: nothing said.
+        bench.reply(
+            &mut section,
+            &StoreReply::ComponentsRetired(Box::new(crate::component_host::RetireReport {
+                removed: Vec::new(),
+                told: "no container to remove".to_owned(),
+                failed: false,
+            })),
+        );
+        assert!(bench.errors().is_empty(), "{:?}", bench.errors());
+        assert!(section.absorbs_failure(RETIRE_COMPONENTS));
+        assert!(!section.absorbs_failure("hierarchy"));
+    }
 
     /// MOD-147 M3 review M1: the section's home is the one the worker resolves the default folder
     /// under (`dirs::home_dir()`), not `$HOME`, which Windows does not set.

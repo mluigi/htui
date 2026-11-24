@@ -651,6 +651,9 @@ pub enum Act {
     /// `workspaces.update_catalogue`: update the component catalogue from the add-component
     /// wizard's pick and toggle steps (MOD-117 M2 D14).
     WorkspacesUpdateCatalogue,
+    /// `workspaces.start_stop`: start the selected component's instance on this box, or stop it
+    /// when it runs (MOD-117 M3 D14).
+    WorkspacesStartStop,
     /// `waiting.open`: open the selected waiting step.
     WaitingOpen,
     /// `skills.switch_view`: the next of the Skills tab's views (Skills, Templates, MCP servers,
@@ -2000,6 +2003,15 @@ pub static CATALOGUE: &[ActionSpec] = &[
         "update_catalogue",
         &["U"],
         "update catalogue",
+    ),
+    // MOD-117 M3 D14: ui/tabs/workspaces/components.rs: on_act, start or stop the selected
+    // component's instance.
+    row(
+        Act::WorkspacesStartStop,
+        Workspaces,
+        "start_stop",
+        &["space"],
+        "start or stop the component",
     ),
     // [waiting]
     // waiting_list.rs:284.
@@ -3385,6 +3397,7 @@ mod tests {
         Act::TargetsProbe,
         Act::TargetsRetire,
         Act::RequirementsToggleView,
+        Act::WorkspacesStartStop,
     ];
 
     /// `act`'s index in [`ALL`]. No wildcard arm: a new variant fails to compile here until it is
@@ -3667,6 +3680,7 @@ mod tests {
             Act::TargetsProbe => 273,
             Act::TargetsRetire => 274,
             Act::RequirementsToggleView => 275,
+            Act::WorkspacesStartStop => 276,
         }
     }
 
@@ -3744,6 +3758,19 @@ mod tests {
         assert_eq!(update.help, "update catalogue");
     }
 
+    /// MOD-117 M3 D14: the components sub-tab's `space` starts or stops the selected component,
+    /// in `[workspaces]`.
+    #[test]
+    fn workspaces_start_stop_is_space() {
+        let start_stop = Act::WorkspacesStartStop
+            .spec()
+            .expect("start_stop has a row");
+        assert_eq!(start_stop.context, Context::Workspaces);
+        assert_eq!(start_stop.name, "start_stop");
+        assert_eq!(start_stop.defaults, ["space"]);
+        assert_eq!(start_stop.help, "start or stop the component");
+    }
+
     #[test]
     fn global_help_is_question_mark_and_f1() {
         let help = Act::Help.spec().expect("help has a row");
@@ -3781,7 +3808,8 @@ mod tests {
         // MOD-118 M1 D9: `requirements.open`, 273.
         // MOD-44 M3 P43: settings.targets, 275.
         // MOD-118 M2 D8: `requirements.toggle_view`, 276.
-        assert_eq!(CATALOGUE.len(), 276);
+        // MOD-117 M3 D14: `workspaces.start_stop`, 277.
+        assert_eq!(CATALOGUE.len(), 277);
         let acts: HashSet<Act> = CATALOGUE.iter().map(|row| row.act).collect();
         assert_eq!(acts.len(), CATALOGUE.len(), "an act has two rows");
         for row in CATALOGUE {

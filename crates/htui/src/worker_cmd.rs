@@ -13,6 +13,7 @@ use htui_worker::{Role, RunRuntime, Unaddressed};
 use zeroize::Zeroizing;
 
 use crate::cli::WorkerArgs;
+use crate::component_host::{ComponentHost, LocalComponents};
 use crate::concepts;
 use crate::concepts_worker::{self, KeySource, QdrantCheck, QdrantSource};
 use crate::worker_log::{self, ShipHandle};
@@ -145,11 +146,12 @@ async fn serve(args: WorkerArgs, ship: ShipHandle) -> Result<(), WorkerExit> {
         Some(search) => tools.with_search(search),
         None => tools,
     };
-    let runtime = RunRuntime::<PgStore, Unaddressed>::production()
-        .with_role(Role::Worker)
-        .with_tool_host(Arc::new(tools))
-        // MOD-10 D15: this process's one secret source; the worker hosts no chats.
-        .with_secret_source(Arc::new(crate::secrets::KeyringInfisical::new()));
+    let runtime = with_secrets_and_components(
+        RunRuntime::<PgStore, Unaddressed>::production()
+            .with_role(Role::Worker)
+            .with_tool_host(Arc::new(tools)),
+        &Arc::new(crate::secrets::KeyringInfisical::new()),
+    );
     tracing::info!(box_id = %pg.this_box(), pool = pool.get(), "htui worker ready");
     htui_worker::worker::run(pg, runtime, WorkerConfig::PRODUCTION, shutdown).await;
     // MOD-159 M1 plan D7: the job ends and lets go of its leases, so another process indexes on
@@ -160,6 +162,22 @@ async fn serve(args: WorkerArgs, ship: ShipHandle) -> Result<(), WorkerExit> {
     log_flusher.shutdown().await;
     tracing::info!("htui worker stopped");
     Ok(())
+}
+
+/// `runtime` resolving provider projects through `source` (MOD-10 D15: this process's one secret
+/// source; the worker hosts no chats) and bringing a run's components up on this box through a
+/// component host over the same source (MOD-117 M3 D10), so a run's passwords and its secrets
+/// share one login.
+fn with_secrets_and_components(
+    runtime: RunRuntime<PgStore, Unaddressed>,
+    source: &Arc<crate::secrets::KeyringInfisical>,
+) -> RunRuntime<PgStore, Unaddressed> {
+    let host = ComponentHost::production(Some(
+        Arc::clone(source) as Arc<dyn htui_core::secret::SecretSource>
+    ));
+    runtime
+        .with_components(Arc::new(LocalComponents::new(Arc::new(host))))
+        .with_secret_source(Arc::clone(source) as Arc<dyn htui_core::secret::SecretSource>)
 }
 
 /// MOD-160 D9: the worker's start check of `source`'s Qdrant, logged once by [`start_line`].
@@ -390,8 +408,30 @@ mod tests {
     use htui_store::secret;
     use tracing::Level;
 
-    use super::{WorkerExit, read_startup_secrets_from, start_line};
+    use std::sync::Arc;
+
+    use htui_store::PgStore;
+    use htui_worker::{RunRuntime, Unaddressed};
+
+    use super::{WorkerExit, read_startup_secrets_from, start_line, with_secrets_and_components};
     use crate::concepts_worker::QdrantCheck;
+
+    /// MOD-117 M3 D10: the headless runtime brings a run's components up through a host that
+    /// shares the one secret source it resolves provider projects with: the source is held by
+    /// the runtime and by the host, and let go of with the runtime.
+    #[test]
+    fn the_headless_runtime_carries_components() {
+        let source = Arc::new(crate::secrets::KeyringInfisical::new());
+        let runtime =
+            with_secrets_and_components(RunRuntime::<PgStore, Unaddressed>::production(), &source);
+        assert_eq!(
+            Arc::strong_count(&source),
+            3,
+            "the test's, the runtime's and the component host's"
+        );
+        drop(runtime);
+        assert_eq!(Arc::strong_count(&source), 1);
+    }
 
     /// Plan D14: a startup refusal exits 2, a failure after start exits 1.
     #[test]

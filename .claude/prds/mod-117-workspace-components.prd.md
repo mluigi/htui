@@ -107,9 +107,9 @@ workspace's, its own, none), and a run on this box finds its components up befor
 
 | # | Milestone | Outcome | Status | Plan |
 |---|---|---|---|---|
-| 1 | Catalogue | kinds seeded at first start, updatable from the published file and registry tags, user kinds; Settings › Catalogue | in-progress | `.claude/plans/mod-117-m1-catalogue.plan.md` |
-| 2 | Components and compose | components and per-project use stored; compose and env generated into `.htui/`; components sub-tab with table, compose view, project use, remove and the add wizard | in-progress | `.claude/plans/mod-117-m2-components-compose.plan.md` |
-| 3 | Start, stop and runs | `Space` starts/stops one component with live status; passwords generated into Infisical or the keyring, env written to Infisical or `.htui/.env`, run sessions given the component env; prepare stage brings the item's components up | in-progress | `.claude/plans/mod-117-m3-start-stop-runs.plan.md` |
+| 1 | Catalogue | kinds seeded at first start, updatable from the published file and registry tags, user kinds; Settings › Catalogue | complete | `.claude/plans/mod-117-m1-catalogue.plan.md` |
+| 2 | Components and compose | components and per-project use stored; compose and env generated into `.htui/`; components sub-tab with table, compose view, project use, remove and the add wizard | complete | `.claude/plans/mod-117-m2-components-compose.plan.md` |
+| 3 | Start, stop and runs | `Space` starts/stops one component with live status; passwords generated into Infisical or the keyring, env written to Infisical or `.htui/.env`, run sessions given the component env; prepare stage brings the item's components up | complete | `.claude/plans/mod-117-m3-start-stop-runs.plan.md` |
 
 ## Open Questions
 
@@ -138,4 +138,4 @@ All answered at the PRD gate (maintainer took the recommended answer to each, 20
 | Catalogue name clash with the kinds catalogue | certain | confusing code | distinct names in code (`component_kind`, `ComponentCatalogue`) |
 
 ---
-*Status: DRAFT — requirements only. Implementation planning pending via /plan.*
+*Status: COMPLETE — all three milestones built (M3 2026-11-24); write-up `docs/decisions/mod/mod-117.md`.*

@@ -29,6 +29,7 @@ use htui_core::prompt::settings::resolve_memory_suspect_retire_days;
 use htui_core::scrub::MinimalScrubber;
 use htui_core::secret::SecretSource;
 use htui_core::store::{Result as StoreResult, StoreError};
+use htui_orch::components::ComponentOps;
 use htui_orch::freshness::{
     GitPinProbe, PinCheck, PinCheckout, PinFuture, PinMemo, PinProbe, ProjectSweep, SweepReport,
 };
@@ -163,9 +164,15 @@ struct Backoff {
 
 /// OQ-6: a resume that failed to resolve the live graph for a reason other than the store
 /// (`NoGraph`, `NoTemplate`, `NoAgentRow`, `EmptyScopeWithPrimary`, …; the refusals the resume
-/// handles itself are `resume_window`'s) is retried later, not at every poll.
+/// handles itself are `resume_window`'s) is retried later, not at every poll. So is one whose
+/// components were out of reach (MOD-117 M3 R-D2: the docker daemon, the keyring, Infisical):
+/// the run stays `running` and the back-off tries again.
 fn backs_off(err: &EngineError) -> bool {
-    matches!(err, EngineError::Resolve(resolve) if !matches!(resolve, ResolveError::Store(_)))
+    match err {
+        EngineError::Resolve(resolve) => !matches!(resolve, ResolveError::Store(_)),
+        EngineError::ComponentsUnavailable { .. } => true,
+        _ => false,
+    }
 }
 
 /// The `copy_max_total_bytes` a box with no `app_setting` for it copies up to: 20 GiB.
@@ -257,6 +264,9 @@ struct Shared<P: ReplySink> {
     /// driven run through, injected ([`RunRuntime::with_targets`]); `None`, the production value,
     /// uses the docker targets the production parts build (MOD-44 P32, [`Built::targets`]).
     targets: Option<Arc<dyn TargetOps>>,
+    /// MOD-117 M3 D9: how every engine of this runtime brings a run's components up
+    /// ([`RunRuntime::with_components`]); `None` refuses a run that has some.
+    components: Option<Arc<dyn ComponentOps>>,
     /// MOD-44 P32: where the production docker targets find the docker CLI;
     /// `None`, the production value, looks for `docker` on this process's `PATH`.
     docker: Option<DockerProgram>,
@@ -1366,6 +1376,8 @@ struct Kit<H: htui_core::store::WorkerHost> {
     tools: Option<Arc<dyn ToolHost>>,
     /// MOD-132 M2 P3: the runtime's target operations, lent to every engine.
     targets: Option<Arc<dyn TargetOps>>,
+    /// MOD-117 M3 D9: the runtime's component operations, lent to every engine.
+    components: Option<Arc<dyn ComponentOps>>,
 }
 
 impl<H: htui_core::store::WorkerHost> Kit<H> {
@@ -1440,6 +1452,7 @@ impl<H: htui_core::store::WorkerHost> Kit<H> {
             tools: shared.tools.clone(),
             // MOD-44 P32: injected targets win over the production docker ones.
             targets: shared.targets.clone().or(built_targets),
+            components: shared.components.clone(),
         })
     }
 
@@ -1515,6 +1528,7 @@ impl<H: htui_core::store::WorkerHost> Kit<H> {
             tails: self.tails,
             tools: self.tools.clone(),
             targets: self.targets.as_deref(),
+            components: self.components.as_deref(),
         })
     }
 }
@@ -1617,6 +1631,7 @@ impl<H: htui_core::store::WorkerHost, P: ReplySink> RunRuntime<H, P> {
                 author: None,
                 tools: None,
                 targets: None,
+                components: None,
                 docker: None,
                 secrets: None,
                 owner: Uuid::now_v7(),
@@ -1863,6 +1878,18 @@ impl<H: htui_core::store::WorkerHost, P: ReplySink> RunRuntime<H, P> {
     #[must_use]
     pub fn with_targets(mut self, targets: Arc<dyn TargetOps>) -> Self {
         self.configure().targets = Some(targets);
+        self
+    }
+
+    /// MOD-117 M3 D9: a runtime whose engines bring a run's components up through `components`
+    /// (`htui`'s `LocalComponents`, a test's fake) before its first step. Without it a run whose
+    /// project uses components is refused.
+    ///
+    /// # Panics
+    /// When called after the runtime has served.
+    #[must_use]
+    pub fn with_components(mut self, components: Arc<dyn ComponentOps>) -> Self {
+        self.configure().components = Some(components);
         self
     }
 
@@ -6273,6 +6300,17 @@ mod role_gate {
         queued_at: DateTime<Utc>,
         scope: Option<&[RepoId]>,
     ) -> RunId {
+        queued_with(store, item, queued_at, scope, None).await
+    }
+
+    /// [`queued_over`] started from `workspace`.
+    async fn queued_with(
+        store: &MemStore,
+        item: ItemId,
+        queued_at: DateTime<Utc>,
+        scope: Option<&[RepoId]>,
+        workspace: Option<htui_core::model::WorkspaceId>,
+    ) -> RunId {
         let row = store
             .item(item)
             .await
@@ -6294,7 +6332,7 @@ mod role_gate {
         let run = RunId::new();
         store
             .create_run(NewRun {
-                workspace_id: None,
+                workspace_id: workspace,
                 id: run,
                 project_id: row.project_id,
                 item_id: row.id,
@@ -6521,6 +6559,76 @@ mod role_gate {
         assert_eq!(host.live(), 0, "the lease ended with the session");
     }
 
+    /// MOD-117 M3 D9: a runtime built `with_components` hands them to every engine it builds: the
+    /// claimed run of a project using `db` brought it up once, then walked to its gate.
+    #[tokio::test]
+    async fn with_components_reaches_the_engine() {
+        let store = seeded(MemStore::demo()).await;
+        set_executor(&store, Executor::Worker).await;
+        add_db(&store).await;
+        let run = queued_with(
+            &store,
+            ids::HTUI_ANA_2,
+            Utc::now(),
+            None,
+            Some(ids::WORKSPACE_PLATFORM),
+        )
+        .await;
+        let fake = Arc::new(htui_orch::fake::FakeComponentOps::new());
+        let mut runtime = worker_runtime()
+            .with_components(Arc::clone(&fake) as Arc<dyn htui_orch::components::ComponentOps>);
+        let backend = Backend::memory(store.clone());
+
+        runtime.sweep_with(&backend, &Timed::new());
+        rests_at(&store, run, RunStatus::AwaitingApproval).await;
+        assert!(runtime.settle(PATIENCE).await.is_empty());
+        assert_eq!(
+            fake.calls(),
+            [(run, ids::PROJECT_HTUI, vec!["db".to_owned()])],
+            "the engine brought the run's `db` up"
+        );
+    }
+
+    /// `db`, a `postgres` component of workspace `platform`, on the kind's own host ports.
+    async fn add_db(store: &MemStore) {
+        use htui_core::store::{ComponentKindStore as _, ComponentStore as _};
+        let kind = store
+            .component_kinds()
+            .await
+            .expect("the read")
+            .into_iter()
+            .find(|kind| kind.slug == "postgres")
+            .expect("the bundled catalogue holds postgres");
+        let container = kind.spec.containers[0].clone();
+        store
+            .add_component(htui_core::model::NewComponent {
+                id: htui_core::model::ComponentId::new(),
+                workspace_id: ids::WORKSPACE_PLATFORM,
+                project_id: None,
+                name: "db".to_owned(),
+                kind_id: kind.id,
+                version: kind.spec.default_version.clone(),
+                containers: vec![container.key.clone()],
+                services: kind
+                    .spec
+                    .services
+                    .as_ref()
+                    .map(|services| services.defaults.clone())
+                    .unwrap_or_default(),
+                ports: container
+                    .ports
+                    .iter()
+                    .map(|port| htui_core::model::ComponentPort {
+                        container: container.key.clone(),
+                        port: port.name.clone(),
+                        host: port.host,
+                    })
+                    .collect(),
+            })
+            .await
+            .expect("the component is new");
+    }
+
     /// MOD-11 B-19: `shutdown` closes the tool host once the tasks have ended.
     #[tokio::test]
     async fn shutdown_closes_the_tool_host() {
@@ -6587,6 +6695,63 @@ mod role_gate {
             .map(Duration::as_secs)
             .collect();
         assert_eq!(at, [0, 5, 15, 35], "4 resumes, not 60");
+    }
+
+    /// MOD-117 M3 R-D2: a stranded run whose components are out of reach (the docker daemon, the
+    /// keyring) fails its resume at every adoption without ending: the worker resumes it on the
+    /// back-off's 0, 5, 15 and 35 s, never at every poll, and the run stays `running`.
+    #[tokio::test(start_paused = true)]
+    async fn a_run_whose_components_are_unavailable_backs_off_and_stays_running() {
+        let clock = Arc::new(TokioClock::new());
+        let store = seeded(MemStore::demo().with_clock(Arc::clone(&clock) as Arc<dyn Clock>)).await;
+        set_executor(&store, Executor::Worker).await;
+        add_db(&store).await;
+        let past = clock.now() - TimeDelta::hours(1);
+        let run = queued_with(
+            &store,
+            ids::HTUI_ANA_2,
+            past,
+            None,
+            Some(ids::WORKSPACE_PLATFORM),
+        )
+        .await;
+        let claim = store
+            .claim_run(run, ids::BOX, Uuid::now_v7(), past, TimeDelta::zero())
+            .await
+            .expect("the claim answers");
+        assert!(claim.is_admitted(), "{claim}");
+        let fake = Arc::new(htui_orch::fake::FakeComponentOps::unavailable(
+            "the docker daemon is not reachable",
+        ));
+        let mut runtime = worker_runtime()
+            .with_clock(clock)
+            .with_components(Arc::clone(&fake) as Arc<dyn htui_orch::components::ComponentOps>);
+        let backend = Backend::memory(store.clone());
+        let sink = Timed::new();
+        runtime
+            .serve_request(
+                &backend,
+                &sink,
+                1,
+                RunRequest::Stream {
+                    item: ids::HTUI_ANA_2,
+                },
+                &LiveChats::default(),
+            )
+            .await;
+
+        for _ in 0..60 {
+            runtime.sweep_with(&backend, &sink);
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        let at: Vec<u64> = sink
+            .errors_of(ids::HTUI_ANA_2)
+            .iter()
+            .map(Duration::as_secs)
+            .collect();
+        assert_eq!(at, [0, 5, 15, 35], "4 resumes, not 60");
+        assert_eq!(fake.calls().len(), 4, "one bring-up per resume");
+        assert_eq!(status_of(&store, run).await, RunStatus::Running);
     }
 
     /// A transport whose every session panics as it is built: the walk task dies (D158).

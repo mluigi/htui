@@ -50,6 +50,10 @@ pub fn tree_gone(cwd: &Path) -> String {
 }
 
 /// P27's verifier: `verify_command` in the step's tree on the target, through `channel`.
+///
+/// It ignores [`VerifyRequest::env`](crate::verify::VerifyRequest::env) (MOD-117 D8): a driven
+/// run that has component instances is refused before it walks, so a request reaching a target
+/// never carries a step env.
 pub struct ChannelVerifier {
     channel: Arc<dyn TargetChannel>,
     root: PathBuf,

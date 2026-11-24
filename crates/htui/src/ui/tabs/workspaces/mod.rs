@@ -125,6 +125,10 @@ pub const WORKSPACES_LAYOUT: TabLayout = TabLayout::DEFAULT;
 /// [`StoreRequest::WorkspaceOverview`]'s name, whose refusal the detail pane says itself.
 const WORKSPACE_OVERVIEW: &str = "workspace_overview";
 
+/// MOD-117 M3 D13: refreshes between two status reads on the components sub-tab: five of the
+/// shell's one-second refreshes, so 5 s.
+const REFRESHES_PER_STATUS_READ: u32 = 5;
+
 /// [`StoreRequest::WorkspaceRunCounts`]'s name: the tab asks once on activation, so the list's
 /// states are current at once; a refusal (offline) leaves the open workspace reading `open`.
 const WORKSPACE_RUN_COUNTS: &str = "workspace_run_counts";
@@ -599,6 +603,9 @@ pub struct WorkspacesTab {
     /// MOD-117 M2 D14: the wizard asked for before the workspace's components were held: it
     /// opens once their read lands, for this workspace (and project, for a project-only one).
     wizard_due: Option<(WorkspaceId, Option<ProjectId>)>,
+    /// MOD-117 M3 D13: the refreshes seen on the components sub-tab; every
+    /// [`REFRESHES_PER_STATUS_READ`]th reads the selected workspace's instance states again.
+    refreshes: u32,
 }
 
 impl WorkspacesTab {
@@ -1104,6 +1111,21 @@ impl WorkspacesTab {
             .map(Entry::workspace)
         {
             self.components.read_if_due(workspace, ctx);
+        }
+    }
+
+    /// MOD-117 M3 D13: on the components sub-tab, asks for the selected workspace's instance
+    /// states again ([`ComponentsView::read_status`]).
+    fn read_status(&mut self, ctx: &Ctx<'_>) {
+        if self.subtab != SubTab::Components || ctx.scope.workspace_id == WorkspaceId::default() {
+            return;
+        }
+        if let Some(workspace) = self
+            .cursor
+            .filter(|entry| self.holds(*entry))
+            .map(Entry::workspace)
+        {
+            self.components.read_status(workspace, ctx);
         }
     }
 
@@ -1675,6 +1697,10 @@ impl WorkspacesTab {
                 }
                 ctx.request(StoreRequest::Workspaces);
                 ctx.request(StoreRequest::WorkspaceRunCounts);
+                // MOD-117 M3 D12: its containers, by label, once the store forgot it.
+                ctx.request(StoreRequest::RetireComponents(
+                    crate::component_host::Retire::Workspace(workspace),
+                ));
             }
         }
         Handled::Consumed
@@ -2462,6 +2488,9 @@ impl Tab for WorkspacesTab {
         .contains(&request)
             || workspace_setup::REQUEST_NAMES.contains(&request)
             || crate::components::REQUEST_NAMES.contains(&request)
+            // MOD-117 M3 D13: the component host's: a refused status read leaves dashes, a
+            // refused start or stop is told in the sub-tab's box.
+            || crate::component_host::REQUEST_NAMES.contains(&request)
             // MOD-117 M2 D14: the wizard's catalogue read and update say their refusal.
             || request == crate::component_kind_settings::READ_NAME
             || request == crate::component_kind_settings::UPDATE_NAME
@@ -2609,6 +2638,7 @@ impl Tab for WorkspacesTab {
 
     /// D7: once a second while in front, a moved counts row reads the overview again, and a
     /// refused one is asked again (R1 F3). MOD-116 M3 D7: a busy form counts one second more.
+    /// MOD-117 M3 D13: every fifth on the components sub-tab reads the instance states again.
     fn on_refresh(&mut self, ctx: &mut Ctx<'_>) {
         match &mut self.mode {
             Mode::Workspace(form) | Mode::Editing(form) => form.tick(),
@@ -2620,6 +2650,12 @@ impl Tab for WorkspacesTab {
             | Mode::Wizard(_) => {}
         }
         self.read_if_due(ctx);
+        if self.subtab == SubTab::Components {
+            self.refreshes = self.refreshes.wrapping_add(1);
+            if self.refreshes.is_multiple_of(REFRESHES_PER_STATUS_READ) {
+                self.read_status(ctx);
+            }
+        }
     }
 
     /// D7: every activation reads the overview again (R1 F2): item counts, goals, the
@@ -2885,9 +2921,13 @@ mod tests {
     async fn switching_to_components_reads_once() {
         let (bench, mut tab) = listed().await;
         bench.key(&mut tab, "l");
+        // MOD-117 M3 D13: the instance states beside the rows.
         assert_eq!(
             bench.sent(),
-            want(&[StoreRequest::WorkspaceComponents(ids::WORKSPACE_GRAPHICS)])
+            want(&[
+                StoreRequest::WorkspaceComponents(ids::WORKSPACE_GRAPHICS),
+                StoreRequest::ComponentStatus(ids::WORKSPACE_GRAPHICS),
+            ])
         );
         bench.key(&mut tab, "h");
         bench.key(&mut tab, "l");
@@ -2929,6 +2969,130 @@ mod tests {
             "{:?}",
             tab.cursor
         );
+    }
+
+    /// MOD-117 M3: Graphics' instance states, nothing running.
+    fn graphics_status() -> StoreReply {
+        StoreReply::ComponentStatus(Box::new(crate::component_host::StatusRead {
+            workspace: ids::WORKSPACE_GRAPHICS,
+            states: Vec::new(),
+            orphans: Vec::new(),
+            docker: None,
+        }))
+    }
+
+    /// MOD-117 M3: Graphics' components, as the store reads them.
+    async fn graphics_components() -> StoreReply {
+        use htui_core::store::ComponentStore as _;
+
+        let set = MemStore::demo()
+            .workspace_components(ids::WORKSPACE_GRAPHICS)
+            .await
+            .expect("a memory read");
+        StoreReply::WorkspaceComponents(Box::new(crate::components::ComponentsRead {
+            set,
+            folder: None,
+            files: crate::components::FilesOutcome::NoFolder(None),
+        }))
+    }
+
+    /// The `ComponentStatus` requests among those sent since the last drain.
+    fn status_reads(bench: &Bench) -> usize {
+        bench
+            .requests()
+            .iter()
+            .filter(|request| matches!(request, StoreRequest::ComponentStatus(_)))
+            .count()
+    }
+
+    /// MOD-117 M3 D13: the instance states are read again every fifth refresh while the
+    /// components sub-tab is shown, and never on another sub-tab.
+    #[tokio::test]
+    async fn status_is_read_every_fifth_refresh_on_the_components_sub_tab_only() {
+        let (bench, mut tab) = listed().await;
+        for _ in 0..10 {
+            tab.on_refresh(&mut bench.ctx());
+        }
+        assert_eq!(status_reads(&bench), 0, "the overview reads no state");
+        bench.key(&mut tab, "l");
+        assert_eq!(status_reads(&bench), 1);
+        tab.on_reply(&graphics_status(), &mut bench.ctx());
+        for round in 0..2 {
+            for _ in 0..4 {
+                tab.on_refresh(&mut bench.ctx());
+            }
+            assert_eq!(status_reads(&bench), 0, "round {round}");
+            tab.on_refresh(&mut bench.ctx());
+            assert_eq!(
+                bench.sent(),
+                want(&[StoreRequest::ComponentStatus(ids::WORKSPACE_GRAPHICS)]),
+                "round {round}"
+            );
+            tab.on_reply(&graphics_status(), &mut bench.ctx());
+        }
+        // An unanswered read is not asked again on top of itself.
+        for _ in 0..10 {
+            tab.on_refresh(&mut bench.ctx());
+        }
+        assert_eq!(status_reads(&bench), 1);
+        tab.on_reply(&graphics_status(), &mut bench.ctx());
+        let _ = bench.requests();
+        bench.key(&mut tab, "l");
+        for _ in 0..10 {
+            tab.on_refresh(&mut bench.ctx());
+        }
+        assert_eq!(
+            status_reads(&bench),
+            0,
+            "the requirements sub-tab reads no state"
+        );
+    }
+
+    /// MOD-117 M3 D13: entering the components sub-tab reads the states once; refreshes short of
+    /// the fifth and leaving ask nothing, and coming back reads them again.
+    #[tokio::test]
+    async fn entering_the_components_sub_tab_reads_status_once() {
+        let (bench, mut tab) = listed().await;
+        bench.key(&mut tab, "l");
+        assert_eq!(status_reads(&bench), 1);
+        tab.on_reply(&graphics_components().await, &mut bench.ctx());
+        tab.on_reply(&graphics_status(), &mut bench.ctx());
+        for _ in 0..3 {
+            tab.on_refresh(&mut bench.ctx());
+        }
+        bench.key(&mut tab, "h");
+        assert_eq!(status_reads(&bench), 0);
+        bench.key(&mut tab, "l");
+        assert_eq!(status_reads(&bench), 1, "back on the sub-tab");
+    }
+
+    /// MOD-117 M3 D12: a workspace deleted here has its containers retired by label, on the
+    /// store's reply.
+    #[tokio::test]
+    async fn a_deleted_workspace_retires_its_containers() {
+        use htui_core::store::DeleteTarget;
+
+        let (bench, mut tab) = listed().await;
+        let (deleting, _) = Deleting::begin(ids::WORKSPACE_GRAPHICS, "graphics".to_owned(), None);
+        tab.mode = Mode::Deleting(Box::new(deleting));
+        tab.on_reply(
+            &StoreReply::Deleted {
+                target: DeleteTarget::Workspace(ids::WORKSPACE_GRAPHICS),
+                reach: Box::default(),
+                mirror: crate::hierarchy::MirrorAfterDelete::NoMirror,
+            },
+            &mut bench.ctx(),
+        );
+        let sent = bench.requests();
+        assert!(
+            sent.iter().any(|request| matches!(
+                request,
+                StoreRequest::RetireComponents(crate::component_host::Retire::Workspace(id))
+                    if *id == ids::WORKSPACE_GRAPHICS
+            )),
+            "{sent:?}"
+        );
+        assert!(matches!(tab.mode, Mode::Browse));
     }
 
     /// MOD-118 M1 D6: every sub-tab's id parses back, sits at its chip, and the cycle wraps

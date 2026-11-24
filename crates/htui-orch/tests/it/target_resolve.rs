@@ -87,6 +87,7 @@ async fn enqueued_on(
         tails: htui_orch::Tails::Walk,
         tools: None,
         targets: None,
+        components: None,
     })
     .with_runnable_kinds(TargetKind::ALL);
     let run = Box::pin(engine.enqueue(item, RunMode::Manual, None, workspace))

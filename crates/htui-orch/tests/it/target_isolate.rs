@@ -896,6 +896,7 @@ mod target_verify {
     use htui_agent::target_channel::{OUTPUT_TAIL, StandInChannel, TargetChannel};
     use htui_core::model::{StepId, VerifyOutcome};
     use htui_core::scrub::MinimalScrubber;
+    use htui_orch::secrets::StepEnv;
     use htui_orch::target::verify::{ChannelVerifier, tree_gone};
     use htui_orch::verify::{Verifier, VerifyRequest, deadline_elapsed};
 
@@ -928,6 +929,7 @@ mod target_verify {
             cwd: Some(here.home.join("tree")),
             remaining,
             step: StepId::new(),
+            env: StepEnv::default(),
         }
     }
 
