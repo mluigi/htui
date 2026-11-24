@@ -22,6 +22,9 @@ use htui_core::model::{
     BindingChange, BindingKind, BindingRef, McpServer, McpServerId, McpTransport, NewMcpServer,
     UserId,
 };
+use htui_core::store::{
+    bundle_part_never_attaches, bundle_part_never_deletes, bundle_part_never_edits,
+};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::text::{Line, Span};
@@ -52,12 +55,15 @@ use crate::ui::kit::pane::{Focus, Pane as KitPane, capture_area};
 use crate::ui::kit::scroll::{Scroll, Step};
 use crate::ui::kit::text::{Tone, notice, wrapped};
 use crate::ui::shell::PaneId;
-use crate::ui::{FieldOutcome, TextField};
+use crate::ui::{FieldOutcome, TextField, Theme};
 use crossterm::event::KeyEvent;
 
 /// A list row's name field, in cells: the list's 29 usable cells hold two spaces, the name, a
 /// space and the longest transport word.
 const NAME_WIDTH: usize = 21;
+
+/// A list row's transport field, in cells: the longest transport word.
+const TRANSPORT_WIDTH: usize = 5;
 
 /// This view's chip among [`VIEWS`](super::VIEWS).
 const VIEW: usize = 2;
@@ -949,6 +955,18 @@ impl McpView {
         let Some(server) = snapshot.mcp_servers.get(self.cursor) else {
             return;
         };
+        // Plan D7: a row the tools catalogue owns is refused here, in the store's own sentence,
+        // and nothing is sent.
+        if let Some((entry, _)) = snapshot.bundle_owner(server.id) {
+            let sentence = match act {
+                Act::Edit => bundle_part_never_edits(&server.name),
+                Act::Delete => bundle_part_never_deletes(entry, &server.name),
+                Act::LibraryAttach => bundle_part_never_attaches(&server.name),
+                _ => return,
+            };
+            self.notice = Some(Notice::Error(sentence));
+            return;
+        }
         match act {
             Act::Edit => match ServerForm::of(server) {
                 Ok(form) => self.mode = Mode::Form(Box::new(form)),
@@ -1307,10 +1325,15 @@ impl McpView {
         let rows: Vec<Row<'static>> = self
             .snapshot
             .iter()
-            .flat_map(|snapshot| snapshot.mcp_servers.iter())
-            .map(|server| Row {
-                line: Line::styled(browse_row(server), theme.base),
-                kind: RowKind::Item,
+            .flat_map(|snapshot| {
+                snapshot.mcp_servers.iter().map(|server| Row {
+                    line: browse_row(
+                        server,
+                        snapshot.bundle_owner(server.id).map(|(entry, _)| entry),
+                        theme,
+                    ),
+                    kind: RowKind::Item,
+                })
             })
             .collect();
         let selected = (!rows.is_empty()).then_some(self.cursor);
@@ -1457,6 +1480,12 @@ impl McpView {
                 Span::styled(value, theme.base),
             ])
         };
+        if let Some((entry, _)) = snapshot.bundle_owner(server.id) {
+            lines.push(row(
+                "part of",
+                format!("the `{entry}` tools entry, switched in Tools"),
+            ));
+        }
         match server.transport {
             McpTransport::Stdio => {
                 let mut command = vec![quote_word(&server.command)];
@@ -1489,13 +1518,28 @@ impl McpView {
     }
 }
 
-/// One list row: two spaces, the name fitted to [`NAME_WIDTH`] cells, the transport.
-fn browse_row(server: &McpServer) -> String {
-    format!(
-        "  {} {}",
-        cells::fit(&server.name, NAME_WIDTH),
-        label::mcp_transport(server.transport)
-    )
+/// One list row: two spaces, the name fitted to [`NAME_WIDTH`] cells, the transport. A row the
+/// tools catalogue owns (plan D7) ends `part of <entry>` (dim) in the transport's place, its
+/// name fitted to what the marker leaves of the same width, so the row is no wider.
+fn browse_row(server: &McpServer, owner: Option<&str>, theme: &Theme) -> Line<'static> {
+    let Some(entry) = owner else {
+        return Line::styled(
+            format!(
+                "  {} {}",
+                cells::fit(&server.name, NAME_WIDTH),
+                label::mcp_transport(server.transport)
+            ),
+            theme.base,
+        );
+    };
+    let marker = format!("part of {entry}");
+    let name = (NAME_WIDTH + 1 + TRANSPORT_WIDTH)
+        .saturating_sub(cells::cell_width(&marker) + 1)
+        .max(1);
+    Line::from(vec![
+        Span::styled(format!("  {} ", cells::fit(&server.name, name)), theme.base),
+        Span::styled(marker, theme.dim),
+    ])
 }
 
 #[cfg(test)]
@@ -1520,6 +1564,150 @@ mod tests {
             projects: Vec::new(),
             bundles: crate::skills::BundleSnapshot::default(),
         })
+    }
+
+    /// MOD-128 M1 T5 (plan D7, D11): a server the tools catalogue owns is marked `part of
+    /// <entry>` on its list line and named in its record; edit, delete and attach on it send
+    /// nothing and say the store's own sentence instead. A person's server is unchanged.
+    #[test]
+    fn an_owned_server_is_marked_and_refuses_delete_edit_and_attach_locally() {
+        use crate::app::Action;
+        use crossterm::event::{KeyCode, KeyModifiers};
+        use htui_core::model::{StoredBundle, StoredPart};
+        use htui_core::store::{
+            bundle_part_never_attaches, bundle_part_never_deletes, bundle_part_never_edits,
+        };
+
+        let row = |name: &str| McpServer {
+            id: McpServerId::new(),
+            name: name.to_owned(),
+            description: String::new(),
+            transport: McpTransport::Stdio,
+            command: name.to_owned(),
+            args: Vec::new(),
+            url: None,
+            headers: Vec::new(),
+            env: Vec::new(),
+            allow: Vec::new(),
+            deny: Vec::new(),
+            created_by: UserId::new(),
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+        let (owned, own) = (row("reader-mcp"), row("docs"));
+        let mut snapshot = empty_snapshot();
+        snapshot.mcp_servers = vec![own.clone(), owned.clone()];
+        snapshot.bundles.entries = vec![StoredBundle {
+            key: "reader".to_owned(),
+            revision: 1,
+            parts: vec![StoredPart {
+                part: "mcp".to_owned(),
+                server: owned.id,
+            }],
+        }];
+        let scope = Scope {
+            workspace_id: ids::WORKSPACE_GRAPHICS,
+            project_ids: Vec::new(),
+        };
+        let (top_bar, theme, emit) = (TopBarState::default(), Theme::default(), Emit::default());
+        let mut ctx = Ctx::new(
+            &scope,
+            &[],
+            &top_bar,
+            Keys::compiled(),
+            &theme,
+            Origin::Tab(SkillsTab::ID),
+            &emit,
+        );
+        let text = |line: &Line<'_>| -> String {
+            line.spans
+                .iter()
+                .map(|span| span.content.as_ref())
+                .collect()
+        };
+
+        // The list line: the person's row as before, the owned one ending in the dim marker.
+        let plain = browse_row(&own, snapshot.bundle_owner(own.id).map(|(e, _)| e), &theme);
+        assert_eq!(text(&plain), format!("  {:<21} stdio", "docs"));
+        let marked = browse_row(
+            &owned,
+            snapshot.bundle_owner(owned.id).map(|(e, _)| e),
+            &theme,
+        );
+        assert!(text(&marked).ends_with("part of reader"), "{marked:?}");
+        assert!(
+            text(&marked).starts_with("  reader-mcp "),
+            "the name leads: {marked:?}"
+        );
+        assert!(
+            cells::cell_width(&text(&marked)) <= NAME_WIDTH + 8,
+            "{marked:?}"
+        );
+        let last = marked.spans.last().expect("a marker span");
+        assert_eq!(
+            (last.content.as_ref(), last.style),
+            ("part of reader", theme.dim)
+        );
+
+        let mut view = McpView {
+            snapshot: Some(*snapshot),
+            cursor: 1,
+            ..McpView::default()
+        };
+        // The record names the entry and where it is switched.
+        let (_, Detail::Lines(lines)) = view.detail(&ctx) else {
+            panic!("the owned server's record")
+        };
+        let record: Vec<String> = lines.iter().map(text).collect();
+        assert!(
+            record
+                .iter()
+                .any(|line| line.contains("`reader`") && line.contains("switched in Tools")),
+            "{record:#?}"
+        );
+
+        // Edit, delete and attach: nothing sent, the store's sentence shown, still browsing.
+        for (c, sentence) in [
+            ('e', bundle_part_never_edits("reader-mcp")),
+            ('d', bundle_part_never_deletes("reader", "reader-mcp")),
+            ('a', bundle_part_never_attaches("reader-mcp")),
+        ] {
+            let handled = view.on_key(
+                KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE),
+                &mut ctx,
+            );
+            assert_eq!(handled, Handled::Consumed, "{c}");
+            assert!(matches!(view.mode, Mode::Browse), "{c}: {:?}", view.mode);
+            assert!(view.attach.is_none(), "{c}: no pane opens");
+            assert!(
+                matches!(&view.notice, Some(Notice::Error(why)) if *why == sentence),
+                "{c}: {:?}",
+                view.notice
+            );
+            assert!(
+                !emit
+                    .take()
+                    .iter()
+                    .any(|action| matches!(action, Action::Store(_))),
+                "{c}: nothing is sent"
+            );
+        }
+
+        // The person's own server still opens the form, the question and the pane.
+        view.cursor = 0;
+        for c in ['e', 'd'] {
+            view.on_key(
+                KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE),
+                &mut ctx,
+            );
+            assert!(!matches!(view.mode, Mode::Browse), "{c} opens on `docs`");
+            view.mode = Mode::Browse;
+        }
+        view.on_key(
+            KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE),
+            &mut ctx,
+        );
+        assert!(view.attach.is_some(), "a opens the pane on `docs`");
     }
 
     /// MOD-127 M2 R3: an MCP attach in flight is this view's own; the replies of a skill's write

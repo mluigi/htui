@@ -5,11 +5,11 @@ expression: frame
 Graphics   ¹Workspaces  ²Backlog  ³Skills  ⁴Settings  ⁵Chat  ⁶Logs              0 waiting ·  ?  keys
 ╭─────‹ MCP servers  Commands ›╮╭─ docs · stdio ───────────────────────────────────────────────────╮
 │▌  docs                  stdio││the docs tools                                                    │
-│   wiki                  http ││                                                                  │
-│                              ││command  mcp-docs --stdio                                         │
-│                              ││env      LOG=info                                                 │
-│                              ││         DOCS_KEY=@DOCS_API_KEY                                   │
-│                              ││allow    search                                                   │
+│   gortex       part of gortex││                                                                  │
+│   graphify   part of graphify││command  mcp-docs --stdio                                         │
+│   headroom   part of headroom││env      LOG=info                                                 │
+│   serena       part of serena││         DOCS_KEY=@DOCS_API_KEY                                   │
+│   wiki                  http ││allow    search                                                   │
 │                              ││deny     delete                                                   │
 │                              ││                                                                  │
 │                              ││                                                                  │

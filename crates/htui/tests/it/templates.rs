@@ -1106,14 +1106,15 @@ async fn a_templates_switch_view_rebind_is_templates_only() {
     harness.settle().await;
     let frame = harness.render();
     assert!(
-        frame.contains("no MCP servers") && !frame.contains("vulkan-tutorials"),
+        // MOD-128 M1 T5: the demo holds the seeded tools servers, so the view is never empty.
+        frame.contains("part of gortex") && !frame.contains("vulkan-tutorials"),
         "`F6` leaves Templates: {frame}"
     );
     harness.key("f6");
     harness.settle().await;
     let frame = harness.render();
     assert!(
-        frame.contains("no MCP servers"),
+        frame.contains("part of gortex"),
         "`F6` is Templates' alone: {frame}"
     );
     harness.key("l");

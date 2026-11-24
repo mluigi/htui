@@ -2105,7 +2105,23 @@ mod tests {
                 bindings: 0
             }
         );
-        assert!(snapshot.mcp_servers.is_empty());
+        assert_eq!(
+            server_names(&snapshot),
+            SEEDED_SERVERS,
+            "only the seeded tools servers are left"
+        );
+    }
+
+    /// MOD-128 M1 T5: the demo is seeded with the tools catalogue, so it holds one owned
+    /// `mcp_server` per entry, in name byte order.
+    const SEEDED_SERVERS: [&str; 4] = ["gortex", "graphify", "headroom", "serena"];
+
+    fn server_names(snapshot: &SkillsSnapshot) -> Vec<&str> {
+        snapshot
+            .mcp_servers
+            .iter()
+            .map(|row| row.name.as_str())
+            .collect()
     }
 
     /// A refusal that is no lost token (a bad name, a taken name) stays an error: `Failed`.
@@ -2154,10 +2170,19 @@ mod tests {
     async fn the_snapshot_lists_servers_and_their_bindings() {
         let backend = demo();
         let scope = platform_scope(&backend).await;
-        assert!(
-            read(&backend, &scope).await.mcp_servers.is_empty(),
-            "the demo holds no server"
+        let seeded = read(&backend, &scope).await;
+        assert_eq!(
+            server_names(&seeded),
+            SEEDED_SERVERS,
+            "the demo holds only the seeded tools servers"
         );
+        for row in &seeded.mcp_servers {
+            assert_eq!(
+                seeded.bundle_owner(row.id),
+                Some((row.name.as_str(), "mcp")),
+                "each is its entry's `mcp` part"
+            );
+        }
         let (_, outcome) = applied_mcp(&backend, &create_mcp(&scope, "docs")).await;
         let McpServerWrite::Created { server, .. } = outcome else {
             panic!("{outcome:?}")
@@ -2171,12 +2196,11 @@ mod tests {
         )
         .await;
 
-        let names: Vec<&str> = snapshot
-            .mcp_servers
-            .iter()
-            .map(|row| row.name.as_str())
-            .collect();
-        assert_eq!(names, ["build", "docs"], "name byte order");
+        assert_eq!(
+            server_names(&snapshot),
+            ["build", "docs", "gortex", "graphify", "headroom", "serena"],
+            "name byte order"
+        );
         let row = snapshot.binding(key).expect("the global binding is listed");
         assert_eq!(row.activation, Activation::Always);
         assert!(

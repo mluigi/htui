@@ -778,6 +778,9 @@ impl MemStore {
             server_id: MemServerId::default(),
         };
         store.apply_bundled_component_catalogue();
+        // MOD-128 M1 plan D5: seeded as `PgStore::bootstrap` seeds a database, so the demo, the
+        // TUI harness and the conformance factories hold the tools catalogue's rows.
+        store.seed_bundled_bundles();
         store
     }
 

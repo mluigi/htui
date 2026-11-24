@@ -494,7 +494,8 @@ async fn prev_view_goes_back_and_wraps_over_five_views() {
     let mut harness = Harness::demo().with_tab(Box::new(SkillsTab::new()));
     harness.drive_to_end().await;
     let on_library = |frame: &str| frame.contains("I import");
-    let on_servers = |frame: &str| frame.contains("no MCP servers");
+    // MOD-128 M1 T5: the demo holds the seeded tools servers, so the view is never empty.
+    let on_servers = |frame: &str| frame.contains("part of gortex");
     let on_commands = |frame: &str| frame.contains("no commands");
     let on_presets = |frame: &str| frame.contains("no env presets");
     for (forward, back) in [("l", "h"), ("]", "["), ("shift-right", "shift-left")] {
