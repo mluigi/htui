@@ -13,6 +13,7 @@ mod target_collect;
 mod target_docker;
 mod target_isolate;
 mod target_ops;
+mod target_resolve;
 mod target_run;
 mod target_seed;
 mod target_snapshot;

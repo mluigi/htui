@@ -68,6 +68,7 @@ mod skills;
 mod skills_pg;
 mod state_cli_pg;
 mod stop_cli_pg;
+mod target_settings;
 mod templates;
 mod templates_pg;
 mod token_scan;

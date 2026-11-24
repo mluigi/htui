@@ -17,12 +17,16 @@
 //! [`verify`]'s [`verify::ChannelVerifier`] runs its verify commands there (P27).
 //! [`snapshot`]'s [`snapshot::ChannelSnapshots`] copies its committed trees to this box for
 //! excerpts (P29b).
+//!
+//! MOD-44 M3 adds [`resolve`]: the target cascade `enqueue` resolves, and the box each item's
+//! work runs on, which the pre-enqueue tag filters judge (P46).
 
 pub mod bundle;
 pub mod collect;
 pub mod docker;
 pub mod isolate;
 pub mod ops;
+pub mod resolve;
 pub mod seed;
 pub mod snapshot;
 mod util;

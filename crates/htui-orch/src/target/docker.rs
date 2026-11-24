@@ -19,10 +19,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use htui_agent::docker::RUN_ROOT;
-use htui_agent::docker::cli::DockerCli;
-use htui_agent::docker::container::{DockerHost, HostUser, RelaySource, SessionMounts};
+use htui_agent::docker::container::{DockerHost, RelaySource, SessionMounts};
 use htui_agent::placement::TargetSession;
-use htui_agent::probe::ProbeEnv;
 use htui_agent::target_channel::{ChannelError, TargetChannel};
 use htui_core::model::{BoxId, RepoId, RunId, TargetBinding};
 
@@ -93,14 +91,9 @@ pub fn docker_targets(
     .with_host(host)
 }
 
-/// Where [`production_targets`] finds the docker CLI.
-#[derive(Debug, Clone)]
-pub enum DockerProgram {
-    /// This CLI: a test's fake, or a docker that is not on the `PATH`.
-    At(DockerCli),
-    /// `docker` on this environment's `PATH` ([`DockerCli::locate`]).
-    OnPath(ProbeEnv),
-}
+/// Where [`production_targets`] finds the docker CLI: [`DockerHost::on_this_box`]'s, kept on
+/// this path for its callers (MOD-44 M3).
+pub use htui_agent::docker::container::DockerProgram;
 
 /// What [`production_targets`] builds a worker's docker targets from (MOD-44 P32).
 #[derive(Debug, Clone)]
@@ -137,28 +130,15 @@ pub async fn production_targets(parts: ProductionTargets) -> Arc<dyn TargetOps> 
 
 /// [`production_targets`]' steps, in order; `Err` is the sentence.
 async fn production_parts(parts: ProductionTargets) -> Result<ChannelTargets, String> {
-    let user = HostUser::current()?;
-    let cli = match parts.docker {
-        DockerProgram::At(cli) => cli,
-        DockerProgram::OnPath(env) => DockerCli::locate(&env)
-            .await
-            .map_err(|err| err.to_string())?,
-    };
-    // A daemon answers `/proc/<pid>/exe` as a `(deleted)` path once its binary is replaced, so
-    // the helper is resolved now, while it is the binary this process runs.
-    let helper = std::env::current_exe()
-        .and_then(std::fs::canonicalize)
-        .map_err(|err| no_helper(&err.to_string()))?;
+    let host = DockerHost::on_this_box(parts.box_id, parts.server_id, parts.docker).await?;
     let git = tokio::task::spawn_blocking(Cli::locate)
         .await
         .map_err(|err| format!("git could not be looked for: {err}"))?
         .map_err(|err| err.to_string())?;
-    let host = DockerHost::new(cli, parts.box_id, parts.server_id, user, helper).with_sessions(
-        SessionMounts {
-            relay: parts.tools.map(relay_source),
-            run_dirs: parts.scratch.join(SESSIONS_DIR),
-        },
-    );
+    let host = host.with_sessions(SessionMounts {
+        relay: parts.tools.map(relay_source),
+        run_dirs: parts.scratch.join(SESSIONS_DIR),
+    });
     Ok(docker_targets(
         Arc::new(host),
         git,
@@ -167,15 +147,9 @@ async fn production_parts(parts: ProductionTargets) -> Result<ChannelTargets, St
     ))
 }
 
-/// This process's own executable, which a run's container mounts as its helper, could not be
-/// found; `detail` says why.
-#[must_use]
-pub fn no_helper(detail: &str) -> String {
-    format!(
-        "htui cannot find its own executable to mount in a run's container ({detail}): docker \
-         targets need it"
-    )
-}
+/// This process's own executable could not be found to mount as a run container's helper:
+/// [`DockerHost::on_this_box`]'s sentence, kept on this path for its callers.
+pub use htui_agent::docker::no_helper;
 
 /// MOD-44 P32: the [`TargetOps`] of a box that cannot run docker targets: `open`, `prepare`,
 /// `collect` and `place` answer [`why`](Self::why); `release` and `held` have nothing to do.

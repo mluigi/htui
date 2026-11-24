@@ -145,8 +145,8 @@ reads on the target box; the minimal Settings form (D1); docs and HANDOFF notes.
 | # | Milestone | Outcome | Status | Plan |
 |---|---|---|---|---|
 | 1 | The container channel and box | A docker target's container is created per run as the host UID/GID and removed after; commands run in it through a real `TargetChannel`; the child box is probed (tags, tools, agents, digest, login hint). MOD-132's prepare and collect run against it. | complete | `.claude/plans/mod-44-m1-container-channel-and-box.plan.md` |
-| 2 | Agents run in the container | Agent sessions launch through the `docker exec -i` decorator with per-exec secrets, in step worktrees inside the container's clone, reach htui's MCP tools through the mounted relay, and leave nothing behind on cancel. `docker` is runnable and production wires the targets. | in-progress | `.claude/plans/mod-44-m2-agents-in-the-container.plan.md` |
-| 3 | A person can start one | Settings form to add, probe and retire a docker target and set `collect_confirm_paths`; pre-enqueue tag filters and walk reads use the target box; docs, HANDOFF notes, the Windows follow-up filed. | in-progress | `.claude/plans/mod-44-m3-a-person-can-start-one.plan.md` |
+| 2 | Agents run in the container | Agent sessions launch through the `docker exec -i` decorator with per-exec secrets, in step worktrees inside the container's clone, reach htui's MCP tools through the mounted relay, and leave nothing behind on cancel. `docker` is runnable and production wires the targets. | complete | `.claude/plans/mod-44-m2-agents-in-the-container.plan.md` |
+| 3 | A person can start one | Settings form to add, probe and retire a docker target and set `collect_confirm_paths`; pre-enqueue tag filters and walk reads use the target box; docs, HANDOFF notes, the Windows follow-up filed. | complete | `.claude/plans/mod-44-m3-a-person-can-start-one.plan.md` |
 
 ## Open Questions
 

@@ -775,6 +775,32 @@ pub const COMPONENT_CATALOGUE_FORM: Stack<'static> = Stack::new(&[
 pub const COMPONENT_CATALOGUE_DELETE: Stack<'static> =
     Stack::new(&[Layer::view(Context::SettingsCatalogue, &[]), CONFIRM, MODAL]);
 
+/// Settings › Targets, browsing (MOD-44 M3 P43): `p` probes and `d` retires; `n` and `r` are the
+/// common ones, as in Settings › Boxes.
+pub const TARGETS_BROWSE: Stack<'static> = Stack::new(&[
+    Layer::view(
+        Context::SettingsTargets,
+        &[Act::TargetsProbe, Act::TargetsRetire],
+    ),
+    SETTINGS,
+    Layer::only(Context::Common, &[Act::New, Act::Reload, Act::Dismiss]),
+    LIST,
+    HISTORY,
+    GLOBAL,
+]);
+
+/// Settings › Targets, the add form (MOD-44 M3 P38): name and image, the house form keys.
+pub const TARGETS_FORM: Stack<'static> = Stack::new(&[
+    Layer::view(Context::SettingsTargets, &[]),
+    FIELD,
+    FORM_FIELDS,
+    MODAL,
+]);
+
+/// Settings › Targets, the retire question (MOD-44 M3 P41), asking and in flight.
+pub const TARGETS_CONFIRM: Stack<'static> =
+    Stack::new(&[Layer::view(Context::SettingsTargets, &[]), CONFIRM, MODAL]);
+
 /// The concepts search overlay: its query field captures, so `?` is text and `F1` is help.
 pub const CONCEPTS_QUERY: Stack<'static> = Stack::new(&[
     Layer::view(
@@ -1712,6 +1738,7 @@ mod tests {
         source!("ui/tabs/settings/project_types.rs"),
         source!("ui/tabs/settings/logging.rs"),
         source!("ui/tabs/settings/component_catalogue.rs"),
+        source!("ui/tabs/settings/targets.rs"),
         source!("ui/tabs/settings/secrets.rs"),
         source!("ui/overlay/abort_confirm.rs"),
         source!("ui/overlay/concepts_search.rs"),
@@ -1871,6 +1898,9 @@ mod tests {
         COMPONENT_CATALOGUE_BROWSE,
         COMPONENT_CATALOGUE_FORM,
         COMPONENT_CATALOGUE_DELETE,
+        TARGETS_BROWSE,
+        TARGETS_FORM,
+        TARGETS_CONFIRM,
         CONCEPTS_QUERY,
         MIGRATION,
         ABORT_CONFIRM,
@@ -1961,6 +1991,7 @@ mod tests {
         ("PROJECT_TYPES_BROWSE", &[SETTINGS_TAB_RS]),
         ("LOGGING_BROWSE", &[SETTINGS_TAB_RS]),
         ("COMPONENT_CATALOGUE_BROWSE", &[SETTINGS_TAB_RS]),
+        ("TARGETS_BROWSE", &[SETTINGS_TAB_RS]),
         ("LIBRARY_BROWSE", &[SKILLS_TAB_RS]),
         ("LIBRARY_REPORT", &[SKILLS_TAB_RS]),
         ("MCP_BROWSE", &[SKILLS_TAB_RS]),
@@ -2045,6 +2076,39 @@ mod tests {
             assert_eq!(rebound.actions(stack, chord("t")), []);
             assert_eq!(rebound.actions(stack, chord("p")), []);
         }
+    }
+
+    /// MOD-44 M3 P43: Settings › Targets' probe and retire are rebound through
+    /// `[settings.targets]`; `n` and `r` stay the common ones, and the form moves on `Down`/`Up`.
+    #[test]
+    fn the_targets_acts_are_configurable() {
+        assert_eq!(resolve(TARGETS_BROWSE, "p"), [Act::TargetsProbe]);
+        assert_eq!(resolve(TARGETS_BROWSE, "d"), [Act::TargetsRetire]);
+        assert_eq!(resolve(TARGETS_BROWSE, "n"), [Act::New]);
+        assert_eq!(resolve(TARGETS_BROWSE, "r"), [Act::Reload]);
+        assert_eq!(
+            resolve(TARGETS_FORM, "down").first(),
+            Some(&Act::FormNextField)
+        );
+        assert_eq!(
+            resolve(TARGETS_FORM, "up").first(),
+            Some(&Act::FormPrevField)
+        );
+        assert_eq!(resolve(TARGETS_CONFIRM, "y"), [Act::ConfirmYes]);
+        let rebound = crate::keys::load_str(
+            "version = 2\n[settings.targets]\nprobe = [\"P\"]\nretire = [\"X\"]\n",
+        )
+        .expect("the file loads");
+        assert_eq!(
+            rebound.actions(TARGETS_BROWSE, chord("P")),
+            [Act::TargetsProbe]
+        );
+        assert_eq!(
+            rebound.actions(TARGETS_BROWSE, chord("X")),
+            [Act::TargetsRetire]
+        );
+        assert_eq!(rebound.actions(TARGETS_BROWSE, chord("p")), []);
+        assert_eq!(rebound.actions(TARGETS_BROWSE, chord("d")), []);
     }
 
     /// MOD-112 M5 D12: the item form's reject is `ctrl-r` by default, and a `keys.toml`
@@ -2839,6 +2903,7 @@ mod tests {
                 "PERSONAS_EDITOR",
                 "SECRETS_FORM",
                 "COMPONENT_CATALOGUE_FORM",
+                "TARGETS_FORM",
                 "CONCEPTS_QUERY",
                 "LIBRARY_PROMPT",
                 "LIBRARY_INFO",
@@ -2952,7 +3017,8 @@ mod tests {
         // MOD-117 M2 D15 (T6): the add-component wizard's pick, toggle and preview stacks, 119.
         // MOD-118 M1 D11: the Workspaces requirements sub-tab's, 120; T5: the Requirements
         // tab's browse stack went with the tab, 119.
-        assert_eq!(views.len(), 119);
+        // MOD-44 M3 P43: Settings › Targets' browse, add form and retire question, 122.
+        assert_eq!(views.len(), 122);
         for &&(phrase, stack) in &views {
             let first = stack.layers()[0];
             assert!(first.inherits(), "{phrase}: layer 0 is not a view layer");

@@ -40,7 +40,7 @@ use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::text::Line;
 use ratatui::widgets::Paragraph;
 
-use htui_core::model::{AgentSummary, IntegrateMode, Scope};
+use htui_core::model::{AgentSummary, IntegrateMode, Scope, collect_confirm_paths};
 use htui_core::prompt::settings::{
     resolve_allow_env_files, resolve_box_hostname, resolve_budget, resolve_compete_fan_out,
     resolve_excerpt_caps, resolve_hops, resolve_light_model, resolve_max_skill_tokens,
@@ -166,6 +166,16 @@ const INTEGRATE_RANGE: &str = "cycles local, push, then not set (local)";
 
 /// A stored [`SettingKind::Integrate`] value [`IntegrateMode::project_default`] does not read.
 const NOT_A_MODE: &str = "not local, push or pull_request: a run of this project refuses to start";
+
+/// What a [`SettingKind::PathList`] row says while it lists nothing (MOD-44 M3 P44).
+const NO_PATHS: &str = "none";
+
+/// How a [`SettingKind::PathList`] row and its editor join the list, and what `Enter` splits on
+/// (trimmed): a path holding `,` cannot be entered here.
+const PATH_SEPARATOR: &str = ", ";
+
+/// A stored [`SettingKind::PathList`] value the collect does not read.
+const NOT_A_PATH_LIST: &str = "not a list of paths: a collect of this project refuses every repo";
 
 /// A stored [`SettingKind::AgentModel`] value its resolver does not read: a row the writer never
 /// validated, which the capture treats as not configured.
@@ -707,7 +717,7 @@ impl PromptSection {
         };
         let editor = Editor {
             target: opening.target,
-            input: TextField::with_text(&opening.stored.map_or_else(String::new, Value::to_string)),
+            input: TextField::with_text(&editor_text(opening.target.key, opening.stored)),
             expected: opening.expected,
         };
         self.notice = None;
@@ -813,6 +823,8 @@ impl PromptSection {
             SettingKind::Boolean => parse_switch(&text)
                 .map(Value::Bool)
                 .ok_or_else(|| switch_sentence(target.key)),
+            // MOD-44 M3 P44: the parts between commas, trimmed, the empty ones dropped.
+            SettingKind::PathList => Ok(parse_path_list(&text)),
             // Never opened: the edit act cycles these rows instead (MOD-164 D7, MOD-133 M2 E7).
             SettingKind::AgentModel | SettingKind::Integrate => Err(choice_sentence(target.key)),
         };
@@ -1358,6 +1370,19 @@ fn effective(
                 resolved.map_or_else(|| NOT_SET.to_owned(), |light| light_text(&light, agents));
             (text, None, present)
         }
+        // MOD-44 M3 P44: the paths the collect asks about, as it reads them, or `none`; a value
+        // it refuses is shown as stored, with what it does to a collect under the row.
+        SettingKey::CollectConfirmPaths => {
+            match collect_confirm_paths(project.unwrap_or(&Value::Null)) {
+                Ok(paths) if paths.is_empty() => (NO_PATHS.to_owned(), None, present),
+                Ok(paths) => (paths.join(PATH_SEPARATOR), None, present),
+                Err(_) => {
+                    notes.push(NOT_A_PATH_LIST.to_owned());
+                    let raw = project_value.map_or_else(String::new, Value::to_string);
+                    (raw, None, present)
+                }
+            }
+        }
         // MOD-133 M2 E7: the project default as runs read it; no key is `local`. A value the
         // reader refuses is shown as stored, with what it does to a run under the row.
         SettingKey::Integrate => {
@@ -1435,6 +1460,8 @@ fn value_text(key: SettingKey, stored: Option<&Value>, effective: &Effective) ->
         SettingKind::AgentModel => return effective.text.clone(),
         // MOD-133 M2 E7: the mode and which rung answered, `local (default)`; no unit.
         SettingKind::Integrate => return format!("{} ({})", effective.text, effective.source),
+        // MOD-44 M3 P44: the list as the collect reads it, or `none`; no unit.
+        SettingKind::PathList => return effective.text.clone(),
         SettingKind::Integer | SettingKind::Fraction | SettingKind::Boolean => {}
     }
     let held = stored.map_or_else(|| UNSET.to_owned(), Value::to_string);
@@ -1454,7 +1481,8 @@ fn unit(key: SettingKey) -> &'static str {
         SettingKind::Integer
         | SettingKind::Boolean
         | SettingKind::AgentModel
-        | SettingKind::Integrate => spec.unit,
+        | SettingKind::Integrate
+        | SettingKind::PathList => spec.unit,
     }
 }
 
@@ -1470,6 +1498,11 @@ fn range_text(key: SettingKey) -> String {
         SettingKind::AgentModel => format!("{AGENT_MODEL_RANGE} \u{b7} rungs {}", spec.rungs),
         // `min` 0 and `max` 2 are nominal: the three modes, one never offered here.
         SettingKind::Integrate => format!("{INTEGRATE_RANGE} \u{b7} rungs {}", spec.rungs),
+        // `min` 0: an empty list asks about no extra path, as an unset key does.
+        SettingKind::PathList => format!(
+            "up to {} {} \u{b7} rungs {}",
+            spec.max, spec.unit, spec.rungs
+        ),
         SettingKind::Integer => format!(
             "range {}..={} {} \u{b7} rungs {}",
             spec.min, spec.max, spec.unit, spec.rungs
@@ -1544,6 +1577,35 @@ fn fraction_text(budget: &Budget) -> String {
         percent(i64::from(budget.reserve_bp)),
         budget.reserve()
     )
+}
+
+/// What an editor opened over `stored` starts with: empty on an unset rung, the JSON otherwise,
+/// and for a [`SettingKind::PathList`] the paths joined by [`PATH_SEPARATOR`], which is what
+/// [`parse_path_list`] reads back (MOD-44 M3 P44). A stored value that is not a list of strings,
+/// which the writer never accepts, opens empty under the row's [`NOT_A_PATH_LIST`] note: its JSON
+/// would be split into paths such as `["a"` by `Enter` (MOD-44 R1 S-L3).
+fn editor_text(key: SettingKey, stored: Option<&Value>) -> String {
+    let Some(value) = stored else {
+        return String::new();
+    };
+    if key.spec().kind != SettingKind::PathList {
+        return value.to_string();
+    }
+    value
+        .as_array()
+        .and_then(|items| items.iter().map(Value::as_str).collect::<Option<Vec<_>>>())
+        .map_or_else(String::new, |paths| paths.join(PATH_SEPARATOR))
+}
+
+/// MOD-44 M3 P44: a [`SettingKind::PathList`] editor's text as the list it stands for: split on
+/// `,`, each part trimmed, the empty parts dropped. A path holding `,` therefore cannot be entered
+/// here. Every other rule is [`validate`](htui_core::prompt::validate)'s.
+fn parse_path_list(text: &str) -> Value {
+    text.split(',')
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .map(Value::from)
+        .collect()
 }
 
 /// D11's sentence for an integer key: shape, and never a bound.
@@ -1658,6 +1720,35 @@ fn clamp_line(peer: SettingKey, used: i64) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// MOD-44 M3 P44: the editor opens on the list joined by `, `, and `Enter` reads that text
+    /// back as the same list: split on `,`, trimmed, empty parts dropped.
+    #[test]
+    fn a_path_list_round_trips_through_its_editor_text() {
+        let key = SettingKey::CollectConfirmPaths;
+        let stored = json!(["ops/", ".envrc"]);
+        let text = editor_text(key, Some(&stored));
+        assert_eq!(text, "ops/, .envrc");
+        assert_eq!(parse_path_list(&text), stored);
+        assert_eq!(parse_path_list(" a ,, b,"), json!(["a", "b"]));
+        assert_eq!(editor_text(key, None), "", "an unset rung opens empty");
+        assert_eq!(
+            editor_text(key, Some(&json!([]))),
+            "",
+            "so does an empty list"
+        );
+        // MOD-44 R1 S-L3: a stored value that is not a list of strings opens empty, never as its
+        // JSON, which `Enter` would split into paths such as `["a"` and `4]`.
+        for held in [json!(["a", 4]), json!("ops/"), json!({ "a": 1 }), json!(4)] {
+            assert_eq!(editor_text(key, Some(&held)), "", "{held} opens empty");
+        }
+        assert_eq!(
+            editor_text(SettingKey::TokenBudget, Some(&json!(5))),
+            "5",
+            "every other kind opens on its JSON"
+        );
+        assert_eq!(range_text(key), "up to 64 paths \u{b7} rungs project");
+    }
 
     /// The source column's words for the two rungs a switch can name (MOD-83).
     const PROJECT: &str = label::setting_source(BudgetSource::Project);

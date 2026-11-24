@@ -87,7 +87,8 @@ pub fn home_volume(target: TargetId) -> String {
     format!("htui-home-{target}")
 }
 
-/// The target's probe container: `htui-probe-<target>`.
+/// The start of the target's probe container names, `htui-probe-<target>`: each probe adds a
+/// suffix of its own ([`probe::probe_container`]).
 #[must_use]
 pub fn probe_name(target: TargetId) -> String {
     format!("htui-probe-{target}")
@@ -99,6 +100,16 @@ pub fn no_docker_cli(detail: &str) -> String {
     format!(
         "no usable docker CLI on this box ({detail}): htui drives containers through the docker \
          CLI, and podman alone is not driven"
+    )
+}
+
+/// This process's own executable, which a run's container mounts as its helper, could not be
+/// found; `detail` says why.
+#[must_use]
+pub fn no_helper(detail: &str) -> String {
+    format!(
+        "htui cannot find its own executable to mount in a run's container ({detail}): docker \
+         targets need it"
     )
 }
 

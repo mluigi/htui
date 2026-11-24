@@ -11,15 +11,16 @@ use std::sync::Arc;
 use chrono::Utc;
 use htui_agent::docker::cli::DockerCli;
 use htui_agent::docker::container::{
-    Bind, ContainerSpec, DockerHost, DockerLocator, HostUser, RELAY_SOCKET, RUN_DIR, RelaySource,
-    SessionMounts, login_command,
+    Bind, ContainerSpec, DockerHost, DockerLocator, DockerProgram, HostUser, RELAY_SOCKET, RUN_DIR,
+    RelaySource, SessionMounts, login_command,
 };
 use htui_agent::docker::testkit::FakeDocker;
 use htui_agent::docker::{
-    HELPER_PATH, RUN_ROOT, docker_unreachable, home_volume, image_gone, never_probed, no_image,
-    run_dir_not_private, run_name,
+    HELPER_PATH, RUN_ROOT, docker_unreachable, home_volume, image_gone, never_probed,
+    no_docker_cli, no_image, run_dir_not_private, run_name,
 };
 use htui_agent::placement::{MountedDir, RelayView};
+use htui_agent::probe::ProbeEnv;
 use htui_core::model::{BoxId, RunId, Target, TargetBinding, TargetId, TargetKind};
 use serde_json::json;
 use uuid::Uuid;
@@ -296,6 +297,63 @@ async fn a_locator_without_an_image_is_refused() {
     assert_eq!(err, no_image("dev-image"));
     let locator = DockerLocator::of(&target(json!({ "image": IMAGE }), None)).expect("image");
     assert_eq!(locator.image, IMAGE);
+}
+
+/// MOD-44 M3 T2 (P38): the locator a new docker target is created with reads back as itself.
+#[test]
+fn a_locator_round_trips_through_to_value() {
+    let locator = DockerLocator::new(IMAGE);
+    assert_eq!(locator.image, IMAGE);
+    assert_eq!(locator.to_value(), json!({ "image": IMAGE }));
+    assert_eq!(
+        DockerLocator::of(&target(locator.to_value(), None)).expect("an image"),
+        locator
+    );
+}
+
+/// MOD-44 M3 T2 (P39 step 4): the host on this box over a given CLI drives that CLI, runs
+/// containers as this process's user, and mounts this process's own executable, canonical.
+#[tokio::test]
+async fn on_this_box_over_a_given_cli_is_its_program_this_user_and_this_executable() {
+    let rig = Rig::new();
+    let host = DockerHost::on_this_box(
+        box_a(),
+        SERVER_A,
+        DockerProgram::At(DockerCli::at(rig.fake.program())),
+    )
+    .await
+    .expect("a host on this box");
+
+    assert_eq!(host.cli().program(), rig.fake.program());
+    assert_eq!(host.user(), HostUser::current().expect("Linux"));
+    assert_eq!(host.box_id(), box_a());
+    assert_eq!(host.server_id(), SERVER_A);
+    let helper = std::fs::canonicalize(std::env::current_exe().expect("the test binary"))
+        .expect("the test binary is a file");
+    assert_eq!(host.helper(), helper);
+    assert!(
+        rig.fake.calls().is_empty(),
+        "finding the host runs no docker"
+    );
+}
+
+/// MOD-44 M3 T2 (P39 step 4): with no `docker` on an empty `PATH`, there is no host, and the
+/// sentence is [`no_docker_cli`]'s.
+#[tokio::test]
+async fn on_this_box_without_docker_on_the_path_is_no_docker_cli() {
+    let scratch = tempfile::tempdir().expect("scratch");
+    let empty = scratch.path().join("empty-path");
+    std::fs::create_dir_all(&empty).expect("a directory");
+    let mut env = ProbeEnv::host(scratch.path().to_path_buf()).without_versions();
+    env.vars.retain(|name, _| !name.starts_with("HTUI_TOOL_"));
+    env.vars
+        .insert("PATH".to_owned(), empty.to_string_lossy().into_owned());
+
+    let err = DockerHost::on_this_box(box_a(), SERVER_A, DockerProgram::OnPath(env))
+        .await
+        .expect_err("no docker");
+
+    assert_eq!(err, no_docker_cli("no `docker` on PATH"));
 }
 
 #[tokio::test]

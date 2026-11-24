@@ -35,11 +35,11 @@ use htui_core::fixtures::ids;
 use htui_core::model::Transport;
 use htui_core::model::{
     Agent, AgentBox, AgentId, BatchId, BoundCommand, BoundEnvPreset, BoundMcp, BoundSkill, BoxId,
-    Document, DocumentId, GraphSnapshot, Isolation, Item, ItemId, ItemState, LandOutcome,
-    NewDocument, PartMerge, PartPremerge, PhaseAgent, PhaseId, PremergeReport, ProjectId,
-    PromptTemplate, RepoId, RepoPremerge, ResolveScope, ResolvedGraph, Run, RunId, RunStep,
-    RunStepCommit, RunStepTree, SnapshotPhase, StepGraphId, StepId, TargetBinding, TargetId,
-    UserId, VerifyOutcome, latest_graph_run,
+    BoxProfile, Document, DocumentId, GraphSnapshot, Isolation, Item, ItemId, ItemState,
+    LandOutcome, NewDocument, PartMerge, PartPremerge, PhaseAgent, PhaseId, PremergeReport,
+    ProjectId, PromptTemplate, RepoId, RepoPremerge, ResolveScope, ResolvedGraph, Run, RunId,
+    RunStep, RunStepCommit, RunStepTree, SnapshotPhase, StepGraphId, StepId, TargetBinding,
+    TargetId, UserId, VerifyOutcome, latest_graph_run,
 };
 use htui_core::prompt::DiffBlock;
 use htui_core::secret::SecretSource;
@@ -1870,6 +1870,10 @@ impl GraphSource for MemStore {
     async fn missing_tags(&self, item: ItemId, box_id: BoxId) -> Result<Vec<String>> {
         self.missing_tags(item, box_id).await
     }
+
+    async fn box_profile(&self, id: BoxId) -> Result<Option<BoxProfile>> {
+        self.box_profile(id).await
+    }
 }
 
 /// A [`GraphSource`] over `MemStore` with a per-phase candidates map (plan D20).
@@ -1899,6 +1903,9 @@ pub struct FakeGraphSource<'a> {
     refused: BTreeSet<String>,
     /// Template names this source answers `None` for, as if the project had no such row.
     missing: BTreeSet<String>,
+    /// MOD-44 M3 P48: every [`box_profile`](GraphSource::box_profile) read, counted. Shared with
+    /// the [`FakeOrchestrator`] that built this source.
+    profile_reads: Arc<AtomicUsize>,
 }
 
 impl<'a> FakeGraphSource<'a> {
@@ -1912,6 +1919,7 @@ impl<'a> FakeGraphSource<'a> {
             names: Mutex::new(BTreeMap::new()),
             refused: BTreeSet::new(),
             missing: BTreeSet::new(),
+            profile_reads: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -2041,6 +2049,11 @@ impl GraphSource for FakeGraphSource<'_> {
 
     async fn missing_tags(&self, item: ItemId, box_id: BoxId) -> Result<Vec<String>> {
         GraphSource::missing_tags(self.store, item, box_id).await
+    }
+
+    async fn box_profile(&self, id: BoxId) -> Result<Option<BoxProfile>> {
+        self.profile_reads.fetch_add(1, Ordering::SeqCst);
+        GraphSource::box_profile(self.store, id).await
     }
 }
 
@@ -3197,6 +3210,9 @@ pub struct FakeOrchestrator {
     /// with them whether `fake_parts` lends [`targets`](Self::targets). Carried by
     /// [`restarted`](Self::restarted): the rows are the store's.
     driven: Mutex<Option<(BoxId, TargetId)>>,
+    /// MOD-44 M3 P48: the box-profile reads of every [`graphs`](Self::graphs) source. A
+    /// [`restarted`](Self::restarted) process counts afresh.
+    profile_reads: Arc<AtomicUsize>,
 }
 
 /// MOD-138 M3 T3 (F14): what [`FakeOrchestrator`] counts of its sessions. Counting adds no
@@ -3465,6 +3481,7 @@ impl FakeOrchestrator {
             sessions: Arc::new(Sessions::default()),
             targets,
             driven: Mutex::new(None),
+            profile_reads: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -3538,6 +3555,7 @@ impl FakeOrchestrator {
             sessions: Arc::new(Sessions::default()),
             targets: Arc::clone(&self.targets),
             driven: Mutex::new(self.driven_pair()),
+            profile_reads: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -4115,7 +4133,14 @@ impl FakeOrchestrator {
             .lock()
             .expect("no panic holds the fake orchestrator's lock")
             .clone();
+        source.profile_reads = Arc::clone(&self.profile_reads);
         source
+    }
+
+    /// MOD-44 M3 P48: how many box profiles the walk read through [`graphs`](Self::graphs).
+    #[must_use]
+    pub fn box_profile_reads(&self) -> usize {
+        self.profile_reads.load(Ordering::SeqCst)
     }
 
     /// The script for one `(phase, attempt)`'s index-0 session, or the default.
@@ -6635,6 +6660,7 @@ mod tests {
                 workspace_id: None,
                 item_id: None,
                 box_id: ids::BOX,
+                work_box_id: ids::BOX,
                 user: ids::USER,
                 fence: htui_core::store::StepFence::Unleased,
                 output_kind: None,
@@ -6698,6 +6724,7 @@ mod tests {
             workspace_id: None,
             item_id: None,
             box_id: ids::BOX,
+            work_box_id: ids::BOX,
             user: ids::USER,
             fence: htui_core::store::StepFence::Unleased,
             output_kind: None,

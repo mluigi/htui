@@ -1,0 +1,17 @@
+---
+source: crates/htui/tests/it/target_settings.rs
+assertion_line: 1260
+expression: frame
+---
+▌dev  docker  ready           kind            docker
+ this box  local  ready       image           img:1
+                              digest          sha256:0123456789ab
+                              status          ready
+                              why             ready · probed 3h
+                              container       dev
+                              parent          DESKTOP-HTUI (this box)
+                              last probe      <time>
+                              agents          —
+                              logins          —
+                              collect asks    per project: collect_confirm_paths in Settings ›
+                                              Prompt

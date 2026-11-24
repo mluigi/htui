@@ -26,7 +26,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize as _, Serialize};
 use serde_json::Value;
 
-use crate::model::{AgentId, IntegrateMode};
+use crate::model::{AgentId, COLLECT_CONFIRM_PATHS, IntegrateMode};
 use crate::prompt::excerpt::ExcerptCaps;
 
 /// ANA-5 §5.3's ten reserved `app_setting` keys, with the defaults migration `0002` seeds
@@ -135,6 +135,8 @@ impl Defaults {
         match key {
             SettingKey::AllowEnvFiles => Value::Bool(ALLOW_ENV_FILES_DEFAULT),
             SettingKey::BoxHostname => Value::Bool(BOX_HOSTNAME_DEFAULT),
+            // MOD-44 M3 P44: no extra path, `collect_confirm_paths`'s absent reading.
+            SettingKey::CollectConfirmPaths => Value::Array(Vec::new()),
             SettingKey::CompeteFanOut => Value::Bool(COMPETE_FAN_OUT_DEFAULT),
             SettingKey::ExcerptFileLineCap => Value::from(self.excerpt_file_line_cap),
             SettingKey::ExcerptHeadLines => Value::from(self.excerpt_head_lines),
@@ -180,7 +182,7 @@ impl Defaults {
                 i64::try_from(self.excerpt_provider_deadline_ms).unwrap_or(i64::MAX)
             }
             // No number at all; nothing is `not_above` them, so the zero is never compared.
-            SettingKey::Integrate | SettingKey::LightModel => 0,
+            SettingKey::CollectConfirmPaths | SettingKey::Integrate | SettingKey::LightModel => 0,
             SettingKey::LogRetentionDays => LOG_RETENTION_DAYS_DEFAULT.cast_signed(),
             SettingKey::MaxSkillTokens => self.max_skill_tokens,
             SettingKey::MemoryCapture => i64::from(MEMORY_CAPTURE_DEFAULT),
@@ -192,9 +194,10 @@ impl Defaults {
     }
 }
 
-/// The eighteen keys of the registry — ANA-5 §5.3's ten `app_setting` keys, two project-only
+/// The nineteen keys of the registry — ANA-5 §5.3's ten `app_setting` keys, two project-only
 /// switches, MOD-33's `box_hostname` and MOD-89's `allow_env_files`, MOD-133's project-only
-/// `integrate` (the project's default [`IntegrateMode`]), MOD-163's
+/// `integrate` (the project's default [`IntegrateMode`]), MOD-44's project-only
+/// `collect_confirm_paths` (the paths a container run's collect asks about), MOD-163's
 /// `memory_capture`, a switch both the App and the Project rung hold, MOD-141's
 /// `compete_fan_out`, a switch only the App rung holds, MOD-164's `light_model`, an agent and
 /// model only the App rung holds, MOD-122's `log_retention_days`, a number of days only the
@@ -211,51 +214,57 @@ pub enum SettingKey {
     AllowEnvFiles = 0,
     /// `box_hostname`, a [`SettingKind::Boolean`] only a project holds (MOD-33 D267).
     BoxHostname = 1,
+    /// `collect_confirm_paths`, MOD-44 M3 P44: the extra paths a collect of a run from a
+    /// container target asks consent for, read by
+    /// [`collect_confirm_paths`](crate::model::collect_confirm_paths); project only, the one
+    /// [`SettingKind::PathList`].
+    CollectConfirmPaths = 2,
     /// `compete_fan_out`, MOD-141 M2 D5: whether the step-graph editor offers the compete split;
     /// App only, off by default.
-    CompeteFanOut = 2,
+    CompeteFanOut = 3,
     /// `excerpt_file_line_cap`.
-    ExcerptFileLineCap = 3,
+    ExcerptFileLineCap = 4,
     /// `excerpt_head_lines`.
-    ExcerptHeadLines = 4,
+    ExcerptHeadLines = 5,
     /// `excerpt_max_file_bytes`.
-    ExcerptMaxFileBytes = 5,
+    ExcerptMaxFileBytes = 6,
     /// `excerpt_max_files`.
-    ExcerptMaxFiles = 6,
+    ExcerptMaxFiles = 7,
     /// `excerpt_max_scan_files`.
-    ExcerptMaxScanFiles = 7,
+    ExcerptMaxScanFiles = 8,
     /// `excerpt_provider_deadline_ms`.
-    ExcerptProviderDeadlineMs = 8,
+    ExcerptProviderDeadlineMs = 9,
     /// `integrate`, MOD-133 M2 E7: the project's default [`IntegrateMode`], read by
     /// [`IntegrateMode::project_default`]; project only, the one [`SettingKind::Integrate`].
-    Integrate = 9,
+    Integrate = 10,
     /// `light_model`, MOD-164 D7: the agent and model the run-end memory capture runs on; App
     /// only, the one [`SettingKind::AgentModel`].
-    LightModel = 10,
+    LightModel = 11,
     /// `log_retention_days`, MOD-122 M3 D6: the days stored worker logs and activity events are
     /// kept, on every box; App only.
-    LogRetentionDays = 11,
+    LogRetentionDays = 12,
     /// `max_skill_tokens`.
-    MaxSkillTokens = 12,
+    MaxSkillTokens = 13,
     /// `memory_capture`, MOD-163 D19: automatic memory capture at run end; read by MOD-164.
-    MemoryCapture = 13,
+    MemoryCapture = 14,
     /// `memory_suspect_retire_days`, MOD-166 M1 D9: the days a suspect memory entry waits before
     /// the freshness sweep retires it; App and Project, read by
     /// [`resolve_memory_suspect_retire_days`].
-    MemorySuspectRetireDays = 14,
+    MemorySuspectRetireDays = 15,
     /// `prompt_reserve_fraction`, the one [`SettingKind::Fraction`] of the App keys.
-    PromptReserveFraction = 15,
+    PromptReserveFraction = 16,
     /// `prompt_upstream_hops` on the App rung, `upstream_hops` on a project (flag A).
-    UpstreamHops = 16,
+    UpstreamHops = 17,
     /// `token_budget`, the only key all three rungs accept.
-    TokenBudget = 17,
+    TokenBudget = 18,
 }
 
 impl SettingKey {
     /// Every key, in key byte order. Not the `app_setting` list — that is [`Self::app_keys`].
-    pub const ALL: [Self; 18] = [
+    pub const ALL: [Self; 19] = [
         Self::AllowEnvFiles,
         Self::BoxHostname,
+        Self::CollectConfirmPaths,
         Self::CompeteFanOut,
         Self::ExcerptFileLineCap,
         Self::ExcerptHeadLines,
@@ -298,7 +307,7 @@ impl SettingKey {
         self.spec().key
     }
 
-    /// The reverse of [`Self::key`], `None` for a string outside the eighteen.
+    /// The reverse of [`Self::key`], `None` for a string outside the nineteen.
     ///
     /// The two MOD-6 cache keys (`cache_refresh_seconds`, `cache_overlap_seconds`) are deliberately
     /// outside: their reader is `connect.rs`'s own `> 0` rule and the `0002` pin asserts exactly
@@ -374,7 +383,8 @@ impl core::fmt::Display for Rungs {
 /// How a key's JSON is read (PRD D7's `kind`): ten keys are integers,
 /// `prompt_reserve_fraction` is a float the reader rounds to basis points, the four switches,
 /// `allow_env_files`, `box_hostname`, `compete_fan_out` and `memory_capture`, are booleans,
-/// `light_model` is an agent and one of its models, and `integrate` is an [`IntegrateMode`].
+/// `light_model` is an agent and one of its models, `integrate` is an [`IntegrateMode`], and
+/// `collect_confirm_paths` is a list of repo-relative paths.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingKind {
     /// Read through `positive_i64` or a narrowing of it.
@@ -392,7 +402,16 @@ pub enum SettingKind {
     /// accepted; `"pull_request"` is refused until the forge adapter lands (MOD-134). `min` 0 and
     /// `max` 2 are nominal, the three modes. Clearing the key is `local`.
     Integrate,
+    /// A JSON array of distinct repo-relative paths (MOD-44 M3 P44): `min` and `max` bound the
+    /// number of entries, and each entry is 1..=[`PATH_LIST_ENTRY_MAX_BYTES`] bytes with no
+    /// control character, not absolute and with no `..` component. A trailing `/` is kept: it
+    /// names a directory. `null` is refused, since clearing the key is its own write; cleared, the
+    /// list is empty.
+    PathList,
 }
+
+/// The longest entry of a [`SettingKind::PathList`], in bytes (MOD-44 M3 P44).
+pub const PATH_LIST_ENTRY_MAX_BYTES: usize = 4096;
 
 /// One row of the registry (plan D7): the single source `DEFAULTS`, the migration pin, the
 /// validator and milestone 5's editor all read.
@@ -431,7 +450,7 @@ pub struct SettingSpec {
 const U32_MAX: i64 = u32::MAX as i64;
 
 /// The registry, indexed by [`SettingKey`]'s discriminant.
-pub const SPECS: [SettingSpec; 18] = [
+pub const SPECS: [SettingSpec; 19] = [
     SettingSpec {
         key: "allow_env_files",
         project_key: Some("allow_env_files"),
@@ -453,6 +472,18 @@ pub const SPECS: [SettingSpec; 18] = [
         not_above: None,
         unit: "on/off",
         doc: "Whether a phase prompt's box section names this box; the digest never includes it.",
+    },
+    SettingSpec {
+        key: COLLECT_CONFIRM_PATHS,
+        project_key: Some(COLLECT_CONFIRM_PATHS),
+        kind: SettingKind::PathList,
+        min: 0,
+        max: 64,
+        rungs: Rungs::PROJECT,
+        not_above: None,
+        unit: "paths",
+        doc: "Extra paths a collect of a run from a container target asks you to confirm before \
+              they reach this box.",
     },
     SettingSpec {
         key: "compete_fan_out",
@@ -686,6 +717,13 @@ pub fn rung_refusal(key: SettingKey, at: Rungs) -> Option<String> {
 /// - [`IntegrateMode::PullRequest`]'s [`selectable_refusal`](IntegrateMode::selectable_refusal)
 ///   sentence, or `` `integrate` is local, push or pull_request `` — for a
 ///   [`SettingKind::Integrate`], whose only other check is the rung
+/// - for a [`SettingKind::PathList`], whose only other check is the rung, the first that applies
+///   of `` `{key}` must be a JSON array of paths, got {value} ``, `` `{key}` holds {n} paths, more
+///   than {max} `` and, for an entry, `` `{key}` holds {item}, which is not a path ``,
+///   `` `{key}` holds a path of {n} bytes, outside 1..=4096 ``, `` `{key}` holds "{path}", which
+///   has a control character ``, `` `{key}` holds "{path}", an absolute path; a path here is
+///   relative to the repo ``, `` `{key}` holds "{path}", whose `..` leaves the repo `` and
+///   `` `{key}` holds "{path}" twice ``
 pub fn validate(
     key: SettingKey,
     at: Rungs,
@@ -766,6 +804,10 @@ pub fn validate(
                 IntegrateMode::Local | IntegrateMode::Push => Ok(()),
             };
         }
+        // MOD-44 M3 P44: shape only; `collect_confirm_paths` reads a superset of it.
+        SettingKind::PathList => {
+            return path_list_refusal(key, spec, value).map_or(Ok(()), Err);
+        }
     };
 
     if let Some(other) = spec.not_above {
@@ -779,6 +821,61 @@ pub fn validate(
         }
     }
     Ok(())
+}
+
+/// What [`validate`] refuses a [`SettingKind::PathList`] value with (MOD-44 M3 P44), `None` for a
+/// list it accepts. Checked in order: a JSON array, at most `spec.max` entries, then each entry a
+/// string of 1..=[`PATH_LIST_ENTRY_MAX_BYTES`] bytes with no control character, not absolute (a
+/// leading `/` or `\`, or a drive `X:`), with no `..` component, and not one already listed. The
+/// sentences are [`validate`]'s.
+fn path_list_refusal(key: SettingKey, spec: &SettingSpec, value: &Value) -> Option<String> {
+    let Some(items) = value.as_array() else {
+        return Some(format!(
+            "`{key}` must be a JSON array of paths, got {value}"
+        ));
+    };
+    if i64::try_from(items.len()).unwrap_or(i64::MAX) > spec.max {
+        return Some(format!(
+            "`{key}` holds {} paths, more than {}",
+            items.len(),
+            spec.max
+        ));
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    items.iter().find_map(|item| {
+        let Some(path) = item.as_str() else {
+            return Some(format!("`{key}` holds {item}, which is not a path"));
+        };
+        // `item` is the JSON string, so a control character is printed escaped.
+        if !(1..=PATH_LIST_ENTRY_MAX_BYTES).contains(&path.len()) {
+            Some(format!(
+                "`{key}` holds a path of {} bytes, outside 1..={PATH_LIST_ENTRY_MAX_BYTES}",
+                path.len()
+            ))
+        } else if path.chars().any(char::is_control) {
+            Some(format!(
+                "`{key}` holds {item}, which has a control character"
+            ))
+        } else if is_absolute_path(path) {
+            Some(format!(
+                "`{key}` holds {item}, an absolute path; a path here is relative to the repo"
+            ))
+        } else if path.split(['/', '\\']).any(|part| part == "..") {
+            Some(format!("`{key}` holds {item}, whose `..` leaves the repo"))
+        } else if !seen.insert(path) {
+            Some(format!("`{key}` holds {item} twice"))
+        } else {
+            None
+        }
+    })
+}
+
+/// Whether `path` is absolute on any host a run's tree may come from: a leading `/` or `\`, or a
+/// drive letter and `:`.
+fn is_absolute_path(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    matches!(bytes.first(), Some(b'/' | b'\\'))
+        || matches!(bytes, [drive, b':', ..] if drive.is_ascii_alphabetic())
 }
 
 /// Which rung of `docs/ANA-2.md:284`'s chain produced the budget, so a surprising number is
@@ -1396,7 +1493,7 @@ mod tests {
         );
         assert!(rung_refusal(SettingKey::MemoryCapture, Rungs::PHASE).is_some());
         assert_eq!(
-            SettingKey::ALL[13],
+            SettingKey::ALL[14],
             SettingKey::MemoryCapture,
             "`memory_capture` sorts between `max_skill_tokens` and `prompt_reserve_fraction`"
         );
@@ -1455,7 +1552,7 @@ mod tests {
         );
         assert!(!spec.doc.is_empty(), "the editor has a line to show");
         assert_eq!(
-            SettingKey::ALL[14],
+            SettingKey::ALL[15],
             key,
             "`memory_suspect_retire_days` sorts between `memory_capture` and \
              `prompt_reserve_fraction`"
@@ -1588,9 +1685,9 @@ mod tests {
         assert!(rung_refusal(SettingKey::CompeteFanOut, Rungs::PROJECT).is_some());
         assert!(rung_refusal(SettingKey::CompeteFanOut, Rungs::PHASE).is_some());
         assert_eq!(
-            SettingKey::ALL[2],
+            SettingKey::ALL[3],
             SettingKey::CompeteFanOut,
-            "`compete_fan_out` sorts between `box_hostname` and `excerpt_file_line_cap`"
+            "`compete_fan_out` sorts between `collect_confirm_paths` and `excerpt_file_line_cap`"
         );
         for on in [json!(true), json!(false)] {
             assert_eq!(
@@ -1640,8 +1737,8 @@ mod tests {
         assert!(rung_refusal(key, Rungs::APP).is_some());
         assert!(rung_refusal(key, Rungs::PHASE).is_some());
         assert_eq!(rung_refusal(key, Rungs::PROJECT), None);
-        assert_eq!(key as usize, 9, "discriminant 9 in key byte order");
-        assert_eq!(SettingKey::ALL[9], key);
+        assert_eq!(key as usize, 10, "discriminant 10 in key byte order");
+        assert_eq!(SettingKey::ALL[10], key);
         assert_eq!(SettingKey::from_key("integrate"), Some(key));
         assert_eq!(
             DEFAULTS.value_of(key),
@@ -1697,6 +1794,184 @@ mod tests {
         );
     }
 
+    /// MOD-44 M3 P44: `collect_confirm_paths`, the one [`SettingKind::PathList`], project only,
+    /// discriminant 2 in key byte order, and `[]` when cleared.
+    #[test]
+    fn collect_confirm_paths_is_a_project_only_path_list() {
+        let key = SettingKey::CollectConfirmPaths;
+        let spec = key.spec();
+        assert_eq!(
+            *spec,
+            SettingSpec {
+                key: "collect_confirm_paths",
+                project_key: Some("collect_confirm_paths"),
+                kind: SettingKind::PathList,
+                min: 0,
+                max: 64,
+                rungs: Rungs::PROJECT,
+                not_above: None,
+                unit: "paths",
+                doc: spec.doc,
+            }
+        );
+        assert_eq!(
+            spec.doc,
+            "Extra paths a collect of a run from a container target asks you to confirm before \
+             they reach this box."
+        );
+        assert_eq!(
+            spec.project_key,
+            Some(COLLECT_CONFIRM_PATHS),
+            "the key the collect reads"
+        );
+        assert!(rung_refusal(key, Rungs::APP).is_some());
+        assert!(rung_refusal(key, Rungs::PHASE).is_some());
+        assert_eq!(rung_refusal(key, Rungs::PROJECT), None);
+        assert_eq!(
+            validate(key, Rungs::APP, &json!([".envrc"]), None),
+            Err(rung_refusal(key, Rungs::APP).expect("no app rung")),
+            "the App rung refuses it before the value"
+        );
+        assert!(
+            !SettingKey::app_keys().any(|candidate| candidate == key),
+            "never an `app_setting` row"
+        );
+        assert_eq!(key as usize, 2, "discriminant 2 in key byte order");
+        assert_eq!(
+            SettingKey::ALL[2],
+            key,
+            "`collect_confirm_paths` sorts between `box_hostname` and `compete_fan_out`"
+        );
+        assert_eq!(SettingKey::from_key("collect_confirm_paths"), Some(key));
+        assert_eq!(
+            DEFAULTS.value_of(key),
+            json!([]),
+            "cleared is no extra path"
+        );
+    }
+
+    /// P44: a list of relative paths is accepted, a directory keeping its trailing `/`.
+    #[test]
+    fn collect_confirm_paths_accepts_relative_paths() {
+        let key = SettingKey::CollectConfirmPaths;
+        for ok in [
+            json!([".envrc", "ops/"]),
+            json!([]),
+            json!(["tools/x.sh", "a\\b", "x..y", "...", "./bin"]),
+            json!(["p".repeat(PATH_LIST_ENTRY_MAX_BYTES)]),
+            Value::Array((0..64).map(|n| json!(format!("f{n}"))).collect()),
+        ] {
+            assert_eq!(
+                validate(key, Rungs::PROJECT, &ok, None),
+                Ok(()),
+                "{ok} is a list of paths"
+            );
+        }
+    }
+
+    /// P44: every refusal is its own sentence, naming the key and the entry at fault.
+    #[test]
+    fn collect_confirm_paths_refuses_with_a_sentence_each() {
+        let key = SettingKey::CollectConfirmPaths;
+        let long = "p".repeat(PATH_LIST_ENTRY_MAX_BYTES + 1);
+        let many = Value::Array((0..65).map(|n| json!(format!("f{n}"))).collect());
+        for (value, sentence) in [
+            (
+                Value::Null,
+                "`collect_confirm_paths` must be a JSON array of paths, got null".to_owned(),
+            ),
+            (
+                json!(3),
+                "`collect_confirm_paths` must be a JSON array of paths, got 3".to_owned(),
+            ),
+            (
+                json!([".envrc", 4]),
+                "`collect_confirm_paths` holds 4, which is not a path".to_owned(),
+            ),
+            (
+                json!(["/etc/passwd"]),
+                "`collect_confirm_paths` holds \"/etc/passwd\", an absolute path; a path here is \
+                 relative to the repo"
+                    .to_owned(),
+            ),
+            (
+                json!(["\\x"]),
+                "`collect_confirm_paths` holds \"\\\\x\", an absolute path; a path here is \
+                 relative to the repo"
+                    .to_owned(),
+            ),
+            (
+                json!(["C:x"]),
+                "`collect_confirm_paths` holds \"C:x\", an absolute path; a path here is \
+                 relative to the repo"
+                    .to_owned(),
+            ),
+            (
+                json!(["../x"]),
+                "`collect_confirm_paths` holds \"../x\", whose `..` leaves the repo".to_owned(),
+            ),
+            (
+                json!(["a/..\\b"]),
+                "`collect_confirm_paths` holds \"a/..\\\\b\", whose `..` leaves the repo"
+                    .to_owned(),
+            ),
+            (
+                json!(["ops/", ".envrc", "ops/"]),
+                "`collect_confirm_paths` holds \"ops/\" twice".to_owned(),
+            ),
+            (
+                json!([long]),
+                "`collect_confirm_paths` holds a path of 4097 bytes, outside 1..=4096".to_owned(),
+            ),
+            (
+                json!([""]),
+                "`collect_confirm_paths` holds a path of 0 bytes, outside 1..=4096".to_owned(),
+            ),
+            (
+                json!(["a\tb"]),
+                "`collect_confirm_paths` holds \"a\\tb\", which has a control character".to_owned(),
+            ),
+            (
+                many,
+                "`collect_confirm_paths` holds 65 paths, more than 64".to_owned(),
+            ),
+        ] {
+            assert_eq!(
+                validate(key, Rungs::PROJECT, &value, None),
+                Err(sentence),
+                "{value}"
+            );
+        }
+    }
+
+    /// P44: the reader accepts a superset of the writer, so a value `validate` accepts reads back
+    /// through `collect_confirm_paths` exactly as written, order kept.
+    #[test]
+    fn an_accepted_path_list_reads_back_unchanged() {
+        let key = SettingKey::CollectConfirmPaths;
+        for value in [
+            json!([".envrc", "ops/"]),
+            json!([]),
+            json!(["tools/x.sh", "a\\b", "x..y", "./bin"]),
+            Value::Array((0..64).map(|n| json!(format!("dir{n}/"))).collect()),
+        ] {
+            assert_eq!(validate(key, Rungs::PROJECT, &value, None), Ok(()));
+            let written: Vec<String> = value
+                .as_array()
+                .expect("an array")
+                .iter()
+                .map(|item| item.as_str().expect("a string").to_owned())
+                .collect();
+            let mut settings = json!({});
+            settings[COLLECT_CONFIRM_PATHS] = value;
+            assert_eq!(
+                crate::model::collect_confirm_paths(&settings),
+                Ok(written),
+                "{settings}"
+            );
+        }
+    }
+
     /// A `light_model` value naming `agent` and `model`, the one shape the key takes.
     fn light(agent: &str, model: &str) -> Value {
         json!({ "agent_id": agent, "model": model })
@@ -1727,7 +2002,7 @@ mod tests {
         );
         assert!(!spec.doc.is_empty(), "the editor has a line to show");
         assert_eq!(
-            SettingKey::ALL[10],
+            SettingKey::ALL[11],
             key,
             "`light_model` sorts between `integrate` and `log_retention_days`"
         );
@@ -1856,7 +2131,7 @@ mod tests {
             spec.doc
         );
         assert_eq!(
-            SettingKey::ALL[11],
+            SettingKey::ALL[12],
             key,
             "`log_retention_days` sorts between `light_model` and `max_skill_tokens`"
         );
@@ -1927,7 +2202,10 @@ mod tests {
                 .into_iter()
                 .filter(|key| !matches!(
                     key,
-                    SettingKey::AllowEnvFiles | SettingKey::BoxHostname | SettingKey::Integrate
+                    SettingKey::AllowEnvFiles
+                        | SettingKey::BoxHostname
+                        | SettingKey::CollectConfirmPaths
+                        | SettingKey::Integrate
                 ))
                 .collect::<Vec<_>>(),
             "`ALL` without the project-only keys, in the same order"
@@ -2038,9 +2316,10 @@ mod tests {
         let mut sorted = keys.clone();
         sorted.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
         sorted.dedup();
+        assert_eq!(keys.len(), 19, "nineteen keys");
         assert_eq!(
             keys, sorted,
-            "eighteen distinct keys, strictly ascending as bytes"
+            "nineteen distinct keys, strictly ascending as bytes"
         );
         assert!(
             SettingKey::from_key("cache_refresh_seconds").is_none(),

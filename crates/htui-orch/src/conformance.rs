@@ -348,6 +348,10 @@ pub trait Orchestrate {
     /// reads what the host was asked (its relayed specs, its placed shells).
     #[must_use]
     fn hosted_by(self, host: Arc<crate::fake::FakeToolHost>) -> Self;
+
+    /// MOD-44 M3 P48: how many times the walk read a box's profile through its graph source, so
+    /// a case can say a local run made no such read.
+    fn box_profile_reads(&self) -> usize;
 }
 
 impl Orchestrate for FakeOrchestrator {
@@ -547,6 +551,10 @@ impl Orchestrate for FakeOrchestrator {
 
     fn hosted_by(self, host: Arc<crate::fake::FakeToolHost>) -> Self {
         self.with_tool_host(host)
+    }
+
+    fn box_profile_reads(&self) -> usize {
+        Self::box_profile_reads(self)
     }
 }
 
@@ -1294,6 +1302,16 @@ pub const CASES: &[&str] = &[
     // MOD-44 R1 C-H1: two stores sharing one box id never release each other's held runs while
     // each still sweeps its own ended and missing runs.
     "the_run_host_sweep_ignores_another_servers_runs",
+    // MOD-44 M3 T8 (plan P47, P48): a driven run's walk reads its target box: selection on the
+    // child's `agent_box` rows (a local run beside it on this box's), a v1 resume re-resolved
+    // there, the prompt's box section and the tools' `box_profile` naming the child, while its
+    // notes, its lease and its `command_run` box stay this box's.
+    "a_driven_runs_selection_reads_the_child_boxs_agent_rows",
+    "a_local_runs_selection_reads_this_box_beside_a_driven_one",
+    "a_driven_runs_resume_resolves_against_the_childs_rows",
+    "a_driven_runs_prompt_describes_the_child_box",
+    "a_driven_sessions_tools_describe_the_child_box",
+    "a_driven_runs_notes_and_lease_name_this_box",
     // MOD-166 M1 T5: a capture's pin and stamps (blueprint D6, D7): paths pinned at the run's
     // newest commit, missing paths dropped and no pin when none survive, only the item's cited
     // keys stamped, and no pin without a commit.
@@ -1358,6 +1376,7 @@ fn case<'a, H: CaseHarness>(name: &str, harness: &'a H) -> Pin<Box<dyn Future<Ou
     hand_back_case(name, harness)
         .or_else(|| driven_case(name, harness))
         .or_else(|| placed_case(name, harness))
+        .or_else(|| target_box_case(name, harness))
         .or_else(|| persona_case(name, harness))
         .or_else(|| memory_case(name, harness))
         .or_else(|| capture_case(name, harness))
@@ -24090,6 +24109,313 @@ async fn a_driven_run_with_no_repos_works_on_its_place<H: CaseHarness>(harness: 
     );
 }
 
+// -- MOD-44 M3 T8: a driven run's walk reads its target box (plan P47, P48) ----------------------
+
+/// [`case`] for MOD-44 M3 T8's target-box cases (plan P47, P48).
+fn target_box_case<'a, H: CaseHarness>(
+    name: &str,
+    harness: &'a H,
+) -> Option<Pin<Box<dyn Future<Output = ()> + 'a>>> {
+    Some(match name {
+        "a_driven_runs_selection_reads_the_child_boxs_agent_rows" => Box::pin(
+            a_driven_runs_selection_reads_the_child_boxs_agent_rows(harness),
+        ),
+        "a_local_runs_selection_reads_this_box_beside_a_driven_one" => Box::pin(
+            a_local_runs_selection_reads_this_box_beside_a_driven_one(harness),
+        ),
+        "a_driven_runs_resume_resolves_against_the_childs_rows" => Box::pin(
+            a_driven_runs_resume_resolves_against_the_childs_rows(harness),
+        ),
+        "a_driven_runs_prompt_describes_the_child_box" => {
+            Box::pin(a_driven_runs_prompt_describes_the_child_box(harness))
+        }
+        "a_driven_sessions_tools_describe_the_child_box" => {
+            Box::pin(a_driven_sessions_tools_describe_the_child_box(harness))
+        }
+        "a_driven_runs_notes_and_lease_name_this_box" => {
+            Box::pin(a_driven_runs_notes_and_lease_name_this_box(harness))
+        }
+        _ => return None,
+    })
+}
+
+/// `agent`'s `agent_box` row on `on`, switched `enabled`.
+async fn agent_row<O: Orchestrate>(
+    orch: &O,
+    agent: AgentId,
+    on: htui_core::model::BoxId,
+    enabled: bool,
+) {
+    orch.store()
+        .upsert_agent_box(&AgentBox {
+            agent_id: agent,
+            box_id: on,
+            enabled,
+            version: None,
+            path: None,
+            probed_at: None,
+            quota: None,
+            quota_at: None,
+            updated_at: orch.clock().now(),
+            probe: None,
+        })
+        .await
+        .expect("the box takes an `agent_box` row");
+}
+
+/// The two candidates of `prd` (`FEAT-3`'s first phase) and `research` (`ANA-2`'s), in this
+/// preference order.
+fn claude_then_agy<O: Orchestrate>(orch: &O) {
+    for phase in ["prd", "research"] {
+        orch.with_candidates(
+            phase,
+            vec![
+                (ids::AGENT_CLAUDE, "sonnet"),
+                (ids::AGENT_AGY, "gemini-3.7-flash-high"),
+            ],
+        );
+    }
+}
+
+/// The agent of the run's first agent step.
+async fn first_agent<O: Orchestrate>(orch: &O, run: RunId) -> Option<AgentId> {
+    at(&agent_steps(orch, run).await, 0, 1).agent_id
+}
+
+/// `FEAT-3` (its seeded run cancelled) enqueued on the driven target and claimed to its first
+/// gate. Answers the run.
+async fn driven_at_its_first_gate<O: Orchestrate>(orch: &O) -> RunId {
+    free_feat_3(orch).await;
+    let run = orch
+        .enqueue_driven(ids::HTUI_FEAT_3)
+        .await
+        .expect("the driven target is runnable in tests");
+    assert_eq!(
+        claimed_rest(orch, run).await.run,
+        RunStatus::AwaitingApproval,
+        "`prd` is gated"
+    );
+    assert!(run_of(orch, run).await.is_driven());
+    run
+}
+
+/// `ANA-2` started here and parked at its first gate, then cancelled so `FEAT-3`'s driven run
+/// overlaps nothing. Answers the run.
+async fn local_then_cancelled<O: Orchestrate>(orch: &O) -> RunId {
+    let (local, rest) = start(orch, ids::HTUI_ANA_2).await;
+    assert_eq!(rest.run, RunStatus::AwaitingApproval, "`research` is gated");
+    assert!(!run_of(orch, local).await.is_driven());
+    orch.dispatch(Command::CancelRun { run: local })
+        .await
+        .expect("the parked local run is cancellable");
+    local
+}
+
+/// The driven target's probe: the child box is `linux` on `riscv64` with one tool, `childtool`.
+async fn probe_child<O: Orchestrate>(orch: &O) {
+    let (child, target) = orch.driven().await;
+    let at = orch.clock().now();
+    orch.store()
+        .record_target_probe(&htui_core::model::TargetProbe {
+            target,
+            at,
+            outcome: htui_core::model::TargetProbeOutcome::Probed {
+                child: htui_core::model::BoxProbe {
+                    box_id: child,
+                    os_version: "child os 1".to_owned(),
+                    cpu: "child cpu".to_owned(),
+                    ram_mb: Some(2_048),
+                    gpu_present: false,
+                    gpu_vendor: None,
+                    tools: vec![htui_core::model::ProbedTool {
+                        name: "childtool".to_owned(),
+                        version: "9.1".to_owned(),
+                        path: "/usr/bin/childtool".to_owned(),
+                    }],
+                    probed_tags: Vec::new(),
+                    htui_version: "9.9.9".to_owned(),
+                    spec_digest: "a".repeat(64),
+                    probed_at: at,
+                },
+                os_family: htui_core::model::OsFamily::Linux,
+                arch: "riscv64".to_owned(),
+                image_digest: format!("sha256:{}", "b".repeat(64)),
+            },
+        })
+        .await
+        .expect("the driven target takes a probe");
+}
+
+/// `on`'s profile as the prompt's `box` section renders it, the hostname line left out (a prefix
+/// of the shown form too).
+async fn box_section<O: Orchestrate>(orch: &O, on: htui_core::model::BoxId) -> String {
+    let profile = orch
+        .store()
+        .box_profile(on)
+        .await
+        .expect("MemStore never fails a read")
+        .expect("the box has a profile");
+    htui_core::prompt::render::box_profile(
+        &profile,
+        htui_core::prompt::render::HostnameLine::Omitted,
+    )
+    .content
+}
+
+/// MOD-44 P47: a driven run's stage 1 reads the child box's `agent_box` rows: an agent switched
+/// off there and enabled here is skipped, and one enabled there and absent here is chosen.
+async fn a_driven_runs_selection_reads_the_child_boxs_agent_rows<H: CaseHarness>(harness: &H) {
+    let orch = harness.fresh();
+    claude_then_agy(&orch);
+    let (child, _) = orch.driven().await;
+    agent_row(&orch, ids::AGENT_CLAUDE, ids::BOX, true).await;
+    agent_row(&orch, ids::AGENT_CLAUDE, child, false).await;
+    agent_row(&orch, ids::AGENT_AGY, child, true).await;
+    let run = driven_at_its_first_gate(&orch).await;
+    assert_eq!(
+        first_agent(&orch, run).await,
+        Some(ids::AGENT_AGY),
+        "claude is switched off on the child"
+    );
+    let notes = substitution_notes(&orch, ids::HTUI_FEAT_3).await;
+    let [note] = notes.as_slice() else {
+        panic!("one substitution note: {notes:?}");
+    };
+    assert!(note.contains("skipped claude"), "{note}");
+}
+
+/// MOD-44 P47: a local run's stage 1 still reads this box's rows, a driven run beside it the
+/// child's: one set of rows, two choices.
+async fn a_local_runs_selection_reads_this_box_beside_a_driven_one<H: CaseHarness>(harness: &H) {
+    let orch = harness.fresh();
+    claude_then_agy(&orch);
+    let (child, _) = orch.driven().await;
+    agent_row(&orch, ids::AGENT_CLAUDE, ids::BOX, false).await;
+    agent_row(&orch, ids::AGENT_CLAUDE, child, true).await;
+    agent_row(&orch, ids::AGENT_AGY, child, false).await;
+    let local = local_then_cancelled(&orch).await;
+    assert_eq!(
+        first_agent(&orch, local).await,
+        Some(ids::AGENT_AGY),
+        "claude is switched off here"
+    );
+    let driven = driven_at_its_first_gate(&orch).await;
+    assert_eq!(
+        first_agent(&orch, driven).await,
+        Some(ids::AGENT_CLAUDE),
+        "on the child claude is on and agy off"
+    );
+}
+
+/// MOD-44 P47: a v1 driven run's resume re-resolves its live graph against the child's rows:
+/// `prd` with no named candidate resolves on rung 3 to the one agent enabled on the child (`agy`,
+/// which names a default model; none is enabled here), so the live graph compares and the walk
+/// goes on without a note.
+async fn a_driven_runs_resume_resolves_against_the_childs_rows<H: CaseHarness>(harness: &H) {
+    let orch = harness.fresh();
+    let (child, _) = orch.driven().await;
+    agent_row(&orch, ids::AGENT_AGY, child, true).await;
+    // Frozen on the candidate rung 3 answers, so the live graph hashes as the snapshot did.
+    orch.with_candidates("prd", vec![(ids::AGENT_AGY, "gemini-3.7-flash-high")]);
+    let run = driven_at_its_first_gate(&orch).await;
+    rewrite_as_v1(orch.store(), run).await;
+    approve_without_walking(&orch, run, ids::HTUI_FEAT_3).await;
+    orch.with_candidates("prd", Vec::new());
+
+    let resumed = orch.resume(run).await.expect("the run is readable");
+    assert!(matches!(resumed, Resume::Walked(_)), "{resumed:?}");
+    let notes = notes_of(&orch, ids::HTUI_FEAT_3).await;
+    assert!(
+        !notes
+            .iter()
+            .any(|body| body.starts_with("live graph not comparable")
+                || body.starts_with("topology mismatch")),
+        "the live graph resolved on the child: {notes:?}"
+    );
+}
+
+/// MOD-44 P48: a driven run's prompt describes the child box (its `os`, its tools); a local
+/// run's describes this box, with no profile read.
+async fn a_driven_runs_prompt_describes_the_child_box<H: CaseHarness>(harness: &H) {
+    let orch = harness.fresh();
+    probe_child(&orch).await;
+    let (child, _) = orch.driven().await;
+    let (here, there) = (
+        box_section(&orch, ids::BOX).await,
+        box_section(&orch, child).await,
+    );
+    assert!(there.contains("os: linux child os 1 (riscv64)"), "{there}");
+    assert!(there.contains("tools: childtool 9.1"), "{there}");
+
+    let local = local_then_cancelled(&orch).await;
+    let text = prompt_text(&orch, at(&agent_steps(&orch, local).await, 0, 1).id).await;
+    assert!(text.contains(&here), "this box: {text}");
+    assert!(!text.contains("childtool"), "{text}");
+    assert_eq!(orch.box_profile_reads(), 0, "a local run reads no profile");
+
+    let driven = driven_at_its_first_gate(&orch).await;
+    let text = prompt_text(&orch, at(&agent_steps(&orch, driven).await, 0, 1).id).await;
+    assert!(text.contains(&there), "the child box: {text}");
+    assert!(
+        orch.box_profile_reads() > 0,
+        "the driven run read the child's"
+    );
+}
+
+/// MOD-44 P48, M2 P29a: a driven session's tools are scoped to this box (its `command_run` rows,
+/// class limits and notes) and work on the child (`box_profile`'s subject); a local session's
+/// work on this box.
+async fn a_driven_sessions_tools_describe_the_child_box<H: CaseHarness>(harness: &H) {
+    let host = Arc::new(crate::fake::FakeToolHost::default());
+    let orch = harness.fresh().hosted_by(Arc::clone(&host));
+    let (child, _) = orch.driven().await;
+    let local = local_then_cancelled(&orch).await;
+    let driven = driven_at_its_first_gate(&orch).await;
+    let opened = host.opened();
+    let of = |run: RunId| {
+        opened
+            .iter()
+            .filter(|scope| scope.run_id == run)
+            .map(|scope| (scope.box_id, scope.work_box_id))
+            .collect::<Vec<_>>()
+    };
+    let (local, driven) = (of(local), of(driven));
+    assert!(!local.is_empty() && !driven.is_empty(), "{opened:?}");
+    assert!(
+        local.iter().all(|pair| *pair == (ids::BOX, ids::BOX)),
+        "{local:?}"
+    );
+    assert!(
+        driven.iter().all(|pair| *pair == (ids::BOX, child)),
+        "{driven:?}"
+    );
+}
+
+/// MOD-44 P47: what stays on the driver: a driven run's notes are written by this box and its
+/// lease is held here.
+async fn a_driven_runs_notes_and_lease_name_this_box<H: CaseHarness>(harness: &H) {
+    let orch = harness.fresh();
+    claude_then_agy(&orch);
+    let (child, _) = orch.driven().await;
+    agent_row(&orch, ids::AGENT_CLAUDE, child, false).await;
+    let run = driven_at_its_first_gate(&orch).await;
+    answer(&orch, run, GateAnswer::Approved).await;
+    let notes = orch
+        .store()
+        .notes(ids::HTUI_FEAT_3)
+        .await
+        .expect("MemStore never fails a read");
+    assert!(!notes.is_empty(), "stage 1 noted its substitution");
+    assert!(
+        notes.iter().all(|note| note.box_id == Some(ids::BOX)),
+        "{notes:?}"
+    );
+    let row = run_of(&orch, run).await;
+    assert_eq!(row.target_box_id, child);
+    assert_eq!(row.executing_box_id, Some(ids::BOX));
+    assert_eq!(row.lease_box_id, Some(ids::BOX), "{row:?}");
+}
+
 #[cfg(test)]
 mod tests {
     use super::{CASES, CaseHarness, FakeOrchestrator, run_all};
@@ -24114,8 +24440,8 @@ mod tests {
         assert_eq!(sorted.len(), CASES.len(), "case names are the suite's API");
         assert_eq!(
             CASES.len(),
-            338,
-            "18 + 5 + 13 + 6 + 10 + 18 + 2 + 1 + 1 + 1 + 11 + 1 + 5 + 1 + 1 + 6 + 3 + 5 + 1 + 6 + 3 + 9 + 13 + 17 + 2 + 1 + 10 + 1 + 2 + 1 + 5 + 1 + 6 + 13 + 9 + 6 + 14 + 2 + 4 + 10 + 3 + 2 + 12 + 3 + 1 + 16 + 3 + 4 + 4 + 10 + 11 + 1 + 1: eighteen before milestone 4 (six ANA-2 §12 criteria, four §4.2 \
+            344,
+            "18 + 5 + 13 + 6 + 10 + 18 + 2 + 1 + 1 + 1 + 11 + 1 + 5 + 1 + 1 + 6 + 3 + 5 + 1 + 6 + 3 + 9 + 13 + 17 + 2 + 1 + 10 + 1 + 2 + 1 + 5 + 1 + 6 + 13 + 9 + 6 + 14 + 2 + 4 + 10 + 3 + 2 + 12 + 3 + 1 + 16 + 3 + 4 + 4 + 10 + 11 + 1 + 1 + 6: eighteen before milestone 4 (six ANA-2 §12 criteria, four §4.2 \
              contract lines, the `finish_run` seam, the three gate-table cells only an edited \
              gate reaches, plan D5's intermediate position, milestone 3's two verify outcomes \
              and `CancelRun`), milestone 4's five stage-1 cases (the `allowed_warning` \
@@ -24249,7 +24575,10 @@ mod tests {
              open before each session, a refused place, the placed shell, snapshot excerpts, \
              env files and pins there, a `copy` phase noted once) 336, and MOD-44 R1's driven \
              run with no repo on its place (O-H1) 337, and MOD-44 R1's multi-server run-host sweep \
-             isolation (C-H1) 338"
+             isolation (C-H1) 338, and MOD-44 M3 T8's six target-box cases (plan P47, P48: \
+             selection on the child's rows, a local run's on this box's, a v1 resume resolved \
+             there, the child's prompt profile, the tools' work box, the notes and lease kept \
+             here) 344"
         );
     }
 

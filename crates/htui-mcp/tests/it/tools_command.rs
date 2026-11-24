@@ -18,7 +18,8 @@ use htui_agent::placement::testkit::Hop;
 use htui_core::clock::TestClock;
 use htui_core::fixtures::ids;
 use htui_core::model::{
-    Claim, CommandRun, CommandRunId, CommandRunStatus, NewCommandRun, Transport,
+    BoxId, Claim, CommandRun, CommandRunId, CommandRunStatus, NewChildBox, NewCommandRun,
+    NewTarget, TargetId, TargetKind, Transport,
 };
 use htui_core::prompt::render::HostnameLine;
 use htui_core::scrub::{MinimalScrubber, Scrubber, Unmasked};
@@ -49,6 +50,7 @@ fn scope(cwd: &Path, exposed: bool) -> ToolScope {
         workspace_id: None,
         item_id: None,
         box_id: ids::BOX,
+        work_box_id: ids::BOX,
         user: ids::USER,
         fence: StepFence::Unleased,
         output_kind: None,
@@ -274,6 +276,52 @@ impl Scrubber for Unmaskable {
 }
 
 // ---------------------------------------------------------------------------------------------
+
+/// MOD-44 M3 P48, M2 P29a: a session whose agent works on another box (a driven run's target
+/// box) is told about that box, while its `command_run` rows keep this box's id.
+#[tokio::test]
+async fn a_session_on_its_work_box_describes_it_and_queues_on_this_box() {
+    let dir = tempfile::tempdir().expect("a scratch cwd");
+    let store = MemStore::demo();
+    let target = store
+        .create_target(NewTarget {
+            id: TargetId::new(),
+            name: "driven docker".to_owned(),
+            kind: TargetKind::Docker,
+            locator: json!({}),
+        })
+        .await
+        .expect("a target");
+    let child = BoxId::new();
+    store
+        .attach_child_box(NewChildBox {
+            id: child,
+            parent: ids::BOX,
+            hostname: "driven-box".to_owned(),
+            target: target.id,
+        })
+        .await
+        .expect("the demo box takes a child");
+    let host = host(&store);
+    let on = ToolScope {
+        work_box_id: child,
+        hostname: HostnameLine::Shown,
+        ..scope(dir.path(), true)
+    };
+    let (_lease, mut client) = open(&host, on).await;
+
+    let profile = ok(&client
+        .call("box_profile", json!({}))
+        .await
+        .expect("the call"));
+    assert_eq!(profile["profile"]["hostname"], json!("driven-box"));
+    let answer = ok(&client
+        .call("command_run", json!({"class": "build", "command": "true"}))
+        .await
+        .expect("the call"));
+    let id = answer["command_run_id"].as_str().expect("the row's id");
+    assert_eq!(row(&store, id).await.box_id, ids::BOX, "this box's row");
+}
 
 /// OQ-7, D14: the command is queued, admitted, run in the session's `cwd` through `sh`, finished
 /// with its exit code and merged output, and answered with the row's id.

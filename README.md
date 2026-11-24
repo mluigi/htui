@@ -478,6 +478,7 @@ Settings › Boxes. `all` stays this process's own lines only.
 | **Boxes** | This machine's profile: tags (`t`), quirks (`e`), who runs its runs, the TUI or [`htui worker`](docs/htui-worker.md) (`w`), how much of its log that worker sends to the database, the `worker level` row (`v` cycles `off`, `error`, `warn`, `info`, `debug`; default `warn`), and a fresh check of its tools (`p`). |
 | **Personas** | Agent personas: create (`n`), edit the fields (`e`), the body (`b`) and the permission rules (`r`), delete (`d`), and import `.md` persona files (`I`). See [`docs/personas.md`](docs/personas.md). |
 | **Logging** | Which lines `htui` keeps (the filter, an `EnvFilter` directive such as `info` or `htui=debug`) and a file to append its log to (`e` edits; `~/` is your home directory, and a path that is not a regular file, such as a pipe, is refused). Both apply at once and are kept in `ui-state.toml`; a field set by `--log` or `HTUI_LOG_FILTER` says so and cannot be changed here for that session. |
+| **Targets** | Where runs execute: this machine's own target and [docker targets](docs/htui-docker.md), an item's agents in a container on this machine (Linux). `n` adds a docker target from an image, `p` probes it from this machine and shows how to log its agents in, `d` retires it. A workspace's default target is picked with `T` on the Workspaces tab. |
 
 Deleting a project in **Hierarchy** or a workspace on the Workspaces tab shows what would be removed
 and asks you to type a confirmation, because it cannot be undone.
@@ -808,6 +809,7 @@ arguments. See [`docs/hr-sandbox.md`](docs/hr-sandbox.md).
 - [`docs/REQUIREMENTS.md`](docs/REQUIREMENTS.md): the full requirements.
 - [`docs/personas.md`](docs/personas.md): agent personas and how they narrow a step.
 - [`docs/htui-mcp.md`](docs/htui-mcp.md): htui's MCP server, the tools every agent session gets.
+- [`docs/htui-docker.md`](docs/htui-docker.md): docker targets, an item's agents in a container on this box: the image, Settings › Targets, logging in, what a run does there, cleanup and troubleshooting.
 - [`docs/htui-cli.md`](docs/htui-cli.md): `htui status`, `htui waiting` and `--search-items --json` for scripts: every JSON document, the exit codes and the versioning rule.
 - [`docs/htui-secrets.md`](docs/htui-secrets.md): the Infisical secret provider — machine identity, base URL, errors.
 - [`docs/htui-editor.md`](docs/htui-editor.md): `E`/`Ctrl+E`, `$VISUAL`/`$EDITOR`, and the in-pane editor (`HTUI_EDITOR_PANE`): working in other tabs while it waits, the quit and abort questions, and the `[editor]` key table.

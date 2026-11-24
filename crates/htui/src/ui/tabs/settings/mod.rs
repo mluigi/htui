@@ -5,7 +5,8 @@
 //! MOD-2's agent registry, MOD-7's `Boxes` section (every box of the user, this box marked),
 //! MOD-9's skills, MOD-15's hierarchy, MOD-26's persona registry (`Personas`, milestone 2),
 //! MOD-10's secret provider (`Secrets`, milestone 4), MOD-12's queue caps (`Queue`, milestone 2),
-//! MOD-146's project types (`Project types`) and MOD-122's log settings (`Logging`) each want a
+//! MOD-146's project types (`Project types`), MOD-122's log settings (`Logging`), MOD-117's
+//! component catalogue (`Catalogue`) and MOD-44's targets (`Targets`, M3 P37) each want a
 //! section of this tab, and each should be a file plus one `register` line rather than a `match`
 //! arm growing in here.
 //! [`SettingsSection`] mirrors
@@ -37,6 +38,8 @@ pub mod qdrant;
 /// The queue settings section (MOD-12 M2).
 pub mod queue;
 pub mod secrets;
+/// The targets section (MOD-44 M3 P37).
+pub mod targets;
 
 use htui_core::model::Scope;
 use ratatui::Frame;
@@ -67,6 +70,7 @@ pub use prompt::PromptSection;
 pub use qdrant::QdrantSection;
 pub use queue::QueueSection;
 pub use secrets::SecretsSection;
+pub use targets::TargetsSection;
 
 /// An optional column: an empty field clears it rather than storing `""`.
 ///
@@ -248,7 +252,7 @@ pub(crate) fn changed_elsewhere(retry: Option<&str>) -> String {
 }
 
 /// What the pane says with no section registered (only a test registers none; `register_all`
-/// registers thirteen).
+/// registers fourteen).
 const NO_SECTIONS: &str = "No settings sections in this build.";
 /// The next step of [`NO_SECTIONS`].
 const NO_SECTIONS_NEXT: &str = "Install a build of htui that registers them.";

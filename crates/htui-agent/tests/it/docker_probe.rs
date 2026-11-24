@@ -17,8 +17,8 @@ use htui_agent::docker::channel::EXEC_WRAPPER;
 use htui_agent::docker::cli::DockerCli;
 use htui_agent::docker::container::{DockerHost, HostUser, login_command};
 use htui_agent::docker::probe::{
-    ChildProbe, PROBE_OUTPUT_CAP, PROBE_TIMEOUT, ProbeRequest, probe_target, probe_target_within,
-    record_probe,
+    ChildProbe, PROBE_OUTPUT_CAP, PROBE_TIMEOUT, ProbeRequest, login_hints, login_hints_for,
+    probe_target, probe_target_within, record_probe,
 };
 use htui_agent::docker::testkit::FakeDocker;
 use htui_agent::docker::{
@@ -248,17 +248,57 @@ impl Rig {
     }
 
     fn last_call(&self) -> Vec<String> {
-        self.fake.calls().last().cloned().expect("a call was made")
+        let call = self.fake.calls().last().cloned().expect("a call was made");
+        unnonced(&call)
     }
 }
 
+/// What a probe container's random suffix reads as in a pinned argv (MOD-44 R1 S-M2).
+const NONCE: &str = "<nonce>";
+
+/// `call` with every probe container name's random suffix replaced by [`NONCE`]: a name is
+/// `htui-probe-<target>-<hex>`.
+fn unnonced(call: &[String]) -> Vec<String> {
+    call.iter()
+        .map(|arg| {
+            arg.strip_prefix("htui-probe-")
+                .and_then(|rest| rest.split_at_checked(36))
+                .and_then(|(target, tail)| Some((target, tail.strip_prefix('-')?)))
+                .filter(|(_, nonce)| {
+                    !nonce.is_empty() && nonce.bytes().all(|b| b.is_ascii_hexdigit())
+                })
+                .map_or_else(
+                    || arg.clone(),
+                    |(target, _)| format!("htui-probe-{target}-{NONCE}"),
+                )
+        })
+        .collect()
+}
+
+/// `target`'s probe container as [`unnonced`] writes it.
+fn probe_of(target: TargetId) -> String {
+    format!("{}-{NONCE}", probe_name(target))
+}
+
+/// The name the probe's `run -d --name <name>` gave its container, as docker saw it.
+fn created_name(fake: &FakeDocker) -> String {
+    fake.calls()
+        .iter()
+        .find(|call| call.first().map(String::as_str) == Some("run"))
+        .and_then(|call| {
+            let at = call.iter().position(|arg| arg == "--name")?;
+            call.get(at + 1).cloned()
+        })
+        .expect("the probe created its container")
+}
+
 fn rm_probe(target: TargetId) -> Vec<String> {
-    strings(&["rm", "-f", &probe_name(target)])
+    strings(&["rm", "-f", &probe_of(target)])
 }
 
 /// The `run -d` argv of P3 for `target`'s probe container on the fixture box.
 fn pinned_create(target: TargetId, helper: &Path) -> Vec<String> {
-    let name = probe_name(target);
+    let name = probe_of(target);
     let home = home_volume(target);
     strings(&[
         "run",
@@ -294,9 +334,10 @@ fn pinned_create(target: TargetId, helper: &Path) -> Vec<String> {
     ])
 }
 
-/// A channel exec's argv with its random token replaced by `<token>`.
+/// A channel exec's argv with its random token replaced by `<token>` and the probe container's
+/// suffix by [`NONCE`].
 fn untokened(call: &[String]) -> Vec<String> {
-    let mut call = call.to_vec();
+    let mut call = unnonced(call);
     if let Some(at) = call.iter().position(|arg| arg == "htui-exec")
         && let Some(token) = call.get_mut(at + 1)
     {
@@ -313,7 +354,7 @@ fn helper_exec(stdin: bool, target: TargetId, verb: &str) -> Vec<String> {
     argv.extend(strings(&[
         "-w",
         "/home/htui",
-        &probe_name(target),
+        &probe_of(target),
         "sh",
         "-c",
         EXEC_WRAPPER,
@@ -343,13 +384,12 @@ fn the_sequence(rig: &Rig, target: TargetId, inspect_again: bool) -> Vec<Vec<Str
             &format!("htui.target={target}"),
             &home_volume(target),
         ]),
-        rm_probe(target),
         pinned_create(target, &rig.helper),
         strings(&[
             "exec",
             "-u",
             "0:0",
-            &probe_name(target),
+            &probe_of(target),
             "chown",
             "1000:1001",
             "/home/htui",
@@ -408,7 +448,7 @@ async fn a_probe_issues_the_pinned_sequence_and_answers_the_report() {
             now: now(),
         }
     );
-    assert_eq!(rig.fake.status(&probe_name(bound.target())), None);
+    assert_eq!(rig.fake.status(&created_name(&rig.fake)), None);
     let scratch: Vec<_> = std::fs::read_dir(rig.scratch.path().join("probe"))
         .map(|dir| dir.filter_map(Result::ok).collect())
         .unwrap_or_default();
@@ -416,6 +456,51 @@ async fn a_probe_issues_the_pinned_sequence_and_answers_the_report() {
         scratch.is_empty(),
         "the scratch files are removed: {scratch:?}"
     );
+}
+
+/// MOD-44 R1 S-M2: each probe names its container `htui-probe-<target>-<hex>` with a suffix of
+/// its own and uses that one name throughout, so two processes probing one target never remove
+/// each other's container; nothing is removed before the create.
+#[tokio::test]
+async fn each_probe_names_its_container_apart() {
+    let bound = Bound::new().await;
+    let mut names = Vec::new();
+    for _ in 0..2 {
+        let rig = Rig::new();
+        rig.helper_reporting(&report(bound.child(), &["git"], Vec::new()));
+        probe_target(&rig.host(), &rig.request(&bound, Vec::new()))
+            .await
+            .expect("the probe succeeds");
+        let name = created_name(&rig.fake);
+        let nonce = name
+            .strip_prefix(&format!("{}-", probe_name(bound.target())))
+            .unwrap_or_else(|| panic!("named for its target: {name}"));
+        assert!(
+            nonce.len() >= 8 && nonce.bytes().all(|b| b.is_ascii_hexdigit()),
+            "a random hex suffix: {name}"
+        );
+        let named: Vec<String> = rig
+            .fake
+            .calls()
+            .into_iter()
+            .flatten()
+            .filter(|arg| arg.starts_with("htui-probe-"))
+            .collect();
+        assert!(named.iter().all(|arg| *arg == name), "one name: {named:?}");
+        let calls = rig.fake.calls();
+        let create = calls
+            .iter()
+            .position(|call| call.first().map(String::as_str) == Some("run"))
+            .expect("a create");
+        assert!(
+            !calls[..create]
+                .iter()
+                .any(|call| call.first().map(String::as_str) == Some("rm")),
+            "nothing is removed before the create: {calls:?}"
+        );
+        names.push(name);
+    }
+    assert_ne!(names[0], names[1], "two probes, two containers");
 }
 
 /// MOD-44 R1 A-L5: the probe's input file, which carries the launch environments' values, is
@@ -502,7 +587,8 @@ async fn an_image_that_cannot_be_pulled_fails_and_still_removes() {
         .expect_err("no image, nothing to pull");
 
     assert!(err.contains("docker pull failed"), "{err}");
-    assert_eq!(fake.calls().last(), Some(&rm_probe(bound.target())));
+    let last = fake.calls().last().map(|call| unnonced(call));
+    assert_eq!(last, Some(rm_probe(bound.target())));
 }
 
 #[tokio::test]
@@ -616,7 +702,7 @@ async fn a_timeout_still_removes_the_probe_container() {
     assert!(err.contains("timed out"), "{err}");
     assert!(started.elapsed() < Duration::from_secs(20));
     assert_eq!(rig.last_call(), rm_probe(bound.target()));
-    assert_eq!(rig.fake.status(&probe_name(bound.target())), None);
+    assert_eq!(rig.fake.status(&created_name(&rig.fake)), None);
 }
 
 #[tokio::test]
@@ -735,6 +821,43 @@ async fn record_probe_writes_the_rows_then_the_target() {
     assert_eq!(hint.agent_name, "second");
     assert_eq!(
         hint.command,
+        login_command(&rig.fake.program(), USER, bound.target(), IMAGE)
+    );
+}
+
+/// MOD-44 M3 T2 (P40): the hints a read derives name the program a person types, `docker`;
+/// [`login_hints`] still names the host's own CLI.
+#[tokio::test]
+async fn login_hints_for_names_the_program_it_is_given() {
+    let rig = Rig::new();
+    let bound = Bound::new().await;
+    let ready = agent("first");
+    let locked = agent("second");
+    let rows = vec![
+        row(&ready, bound.child(), "ready"),
+        row(&locked, bound.child(), "unauthenticated"),
+    ];
+    let agents = vec![ready, locked.clone()];
+
+    let typed = login_hints_for(Path::new("docker"), USER, &bound.binding, &rows, &agents);
+
+    assert_eq!(typed.len(), 1, "{typed:?}");
+    assert_eq!(typed[0].agent, locked.id);
+    assert_eq!(typed[0].agent_name, "second");
+    assert_eq!(
+        typed[0].command,
+        login_command(Path::new("docker"), USER, bound.target(), IMAGE)
+    );
+    assert!(
+        typed[0].command.starts_with("docker "),
+        "{}",
+        typed[0].command
+    );
+
+    let hosted = login_hints(&rig.host(), &bound.binding, &rows, &agents);
+    assert_eq!(hosted.len(), 1, "{hosted:?}");
+    assert_eq!(
+        hosted[0].command,
         login_command(&rig.fake.program(), USER, bound.target(), IMAGE)
     );
 }

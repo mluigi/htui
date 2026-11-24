@@ -23,6 +23,7 @@ Graphics   ¹Settings       0 working · 0 waiting · memory ·  F9  about   ?  
 │ project Vulkan Tutorials                                                     │
 │   allow_env_files             unset | off (default) on/off                   │
 │   box_hostname                unset | on (default) on/off                    │
+│   collect_confirm_paths       none                                           │
 │   integrate                   local (default)                                │
 │   memory_capture              unset | on (default) on/off                    │
 │   memory_suspect_retire_days  unset | 14 (default) days                      │

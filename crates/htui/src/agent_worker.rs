@@ -193,6 +193,25 @@ pub const BOX_PROBE_RUNNING: &str =
 const BOX_WRITE_RUNNING: &str =
     "a probe or a re-probe is already writing this box; try again once it has finished";
 
+/// [`StoreRequest::ProbeTarget`]'s name (MOD-44 M3, P39): what its refusals and a panicked
+/// probe's last word answer as.
+pub const PROBE_TARGET: &str = "probe_target";
+
+/// What a second [`StoreRequest::ProbeTarget`] is refused with while one runs (MOD-44 M3, P39):
+/// one target probe per process, apart from the box probe's slot.
+pub const TARGET_PROBE_RUNNING: &str =
+    "a target probe is running on this box; try again once it has finished";
+
+/// P39: only a docker target is probed through [`StoreRequest::ProbeTarget`]; a machine's own
+/// (`local`) target is probed with its box.
+#[must_use]
+pub fn probe_kind_refused(name: &str) -> String {
+    format!(
+        "target {name}: only a docker target is probed here; a machine's own target is probed in \
+         Settings \u{203a} Boxes"
+    )
+}
+
 /// What one box probe did (MOD-7 D13, blueprint D25): the only thing the box probe task ever
 /// sends.
 ///
@@ -264,6 +283,69 @@ impl BoxProbeReport {
             let _ = write!(line, " · {error}");
         }
         line
+    }
+}
+
+/// What one target probe did (MOD-44 M3, P39): the only thing a target probe's task sends.
+///
+/// A failure is the `outcome`'s `Err` rather than a [`StoreReply::Failed`]: from the spawn on the
+/// probe answers exactly once with this, whatever happened, and a probe that failed has still
+/// recorded its error on the target when it could.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TargetProbeReport {
+    /// The target probed.
+    pub target: htui_core::model::TargetId,
+    /// Its name, for the status line; the id's text when the target could not be read.
+    pub name: String,
+    /// What the target reads after the probe, or why the probe failed.
+    pub outcome: Result<ProbedTarget, String>,
+    /// The agents to log in, from the rows the probe wrote (P40).
+    pub login: Vec<htui_agent::docker::probe::LoginHint>,
+}
+
+/// A target probe that answered and was recorded (MOD-44 M3, P39).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProbedTarget {
+    /// The target's status as written, over its container box and host.
+    pub status: htui_core::model::TargetStatus,
+    /// How many `agent_box` rows the probe wrote on the container box.
+    pub agents_written: usize,
+}
+
+impl TargetProbeReport {
+    /// The status-line sentence (P39): `target <name> probed: <status> · <n> agent rows`, then
+    /// the agents to log in when there are any; or `target <name> probe failed: <why>`, with the
+    /// why's first non-blank line.
+    #[must_use]
+    pub fn status_line(&self) -> String {
+        match &self.outcome {
+            Ok(probed) => {
+                let mut line = format!(
+                    "target {} probed: {} \u{b7} {}",
+                    self.name,
+                    probed.status,
+                    crate::ui::kit::label::plural(probed.agents_written, "agent row", "agent rows")
+                );
+                if !self.login.is_empty() {
+                    let names: Vec<&str> = self
+                        .login
+                        .iter()
+                        .map(|hint| hint.agent_name.as_str())
+                        .collect();
+                    line.push_str(" \u{b7} log in: ");
+                    line.push_str(&names.join(", "));
+                }
+                line
+            }
+            Err(why) => format!(
+                "target {} probe failed: {}",
+                self.name,
+                why.lines()
+                    .map(str::trim)
+                    .find(|line| !line.is_empty())
+                    .unwrap_or_default()
+            ),
+        }
     }
 }
 
@@ -648,6 +730,16 @@ pub struct AgentRuntime {
     /// [`CatalogueUpdateRunning`] that lowers it when the task ends, panics or is aborted, before
     /// any answer goes out.
     catalogue_update: Arc<AtomicBool>,
+    /// The target probe running right now, if any (MOD-44 M3, P39): one per process, apart from
+    /// [`box_probe`](Self::box_probe). It writes the container box's rows, not this box's, so it
+    /// holds no claim. Swept when finished, awaited by
+    /// [`finish_background`](Self::finish_background), aborted by [`shutdown`](Self::shutdown);
+    /// its docker calls die with their children and the probe container is removed from a task
+    /// of its own.
+    target_probe: Option<JoinHandle<()>>,
+    /// The docker CLI a target probe drives when a test injected one (P50); `None` is `docker`
+    /// on the probe env's `PATH`.
+    docker_cli: Option<htui_agent::docker::cli::DockerCli>,
 }
 
 impl core::fmt::Debug for AgentRuntime {
@@ -656,6 +748,7 @@ impl core::fmt::Debug for AgentRuntime {
             .field("adapters", &self.factory.adapter_ids())
             .field("live", &self.live.len())
             .field("box_probe", &self.box_probe.is_some())
+            .field("target_probe", &self.target_probe.is_some())
             .field(
                 "deferred_registration",
                 &self.deferred_registration.is_some(),
@@ -817,6 +910,8 @@ impl AgentRuntime {
             session_env: BTreeMap::new(),
             secrets: None,
             catalogue_update: Arc::new(AtomicBool::new(false)),
+            target_probe: None,
+            docker_cli: None,
         }
     }
 
@@ -858,6 +953,22 @@ impl AgentRuntime {
     #[must_use]
     pub fn box_probe_running(&self) -> bool {
         self.box_probe
+            .as_ref()
+            .is_some_and(|task| !task.is_finished())
+    }
+
+    /// The docker CLI every target probe drives (MOD-44 M3, P50): a test's fake. Without it a
+    /// probe finds `docker` on the probe env's `PATH`.
+    #[must_use]
+    pub fn with_docker_cli(mut self, cli: htui_agent::docker::cli::DockerCli) -> Self {
+        self.docker_cli = Some(cli);
+        self
+    }
+
+    /// Whether a target probe is still running (MOD-44 M3, P39).
+    #[must_use]
+    pub fn target_probe_running(&self) -> bool {
+        self.target_probe
             .as_ref()
             .is_some_and(|task| !task.is_finished())
     }
@@ -1133,6 +1244,14 @@ impl AgentRuntime {
                 tracing::warn!(?limit, "a box probe did not finish and was aborted");
             }
         }
+        // MOD-44 M3 P39: a target probe answers from its own task as well.
+        if let Some(task) = self.target_probe.take() {
+            let abort = task.abort_handle();
+            if tokio::time::timeout(limit, task).await.is_err() {
+                abort.abort();
+                tracing::warn!(?limit, "a target probe did not finish and was aborted");
+            }
+        }
         if let Some(LiveInstall { cancel, task, .. }) = self.install.take() {
             let abort = task.abort_handle();
             if tokio::time::timeout(limit, task).await.is_err() {
@@ -1340,6 +1459,7 @@ impl AgentRuntime {
                         workspace_id: None,
                         item_id,
                         box_id,
+                        work_box_id: box_id,
                         user: backend.this_user().await?,
                         fence: htui_core::store::StepFence::Unleased,
                         output_kind,
@@ -1581,6 +1701,12 @@ impl AgentRuntime {
                 Ok(served) => served,
                 Err(err) => Served::Reply(failed("probe_box", &err)),
             },
+            StoreRequest::ProbeTarget(id) => {
+                match self.probe_target(backend, replies, addr, *id).await {
+                    Ok(served) => served,
+                    Err(err) => Served::Reply(failed(PROBE_TARGET, &err)),
+                }
+            }
             StoreRequest::SetToolPaths { agent_id, paths } => {
                 match self
                     .set_tool_paths(backend, replies, addr, *agent_id, paths)
@@ -1715,6 +1841,8 @@ impl AgentRuntime {
         // And for the box probe, one deep too (MOD-7 D27): a probe that has answered must not go on
         // refusing an install, a login or the next registration probe.
         self.box_probe.take_if(|task| task.is_finished());
+        // And for the target probe's slot (MOD-44 M3, P39).
+        self.target_probe.take_if(|task| task.is_finished());
     }
 
     /// The env and hardware a probe resolves through: the injected ones when a test gave them
@@ -1785,6 +1913,11 @@ impl AgentRuntime {
         // MOD-7 D27: the box probe is aborted like the agent probe; each version child dies with
         // its `ChildGuard`, and a probe cut short recorded nothing, so the next launch retries.
         if let Some(task) = self.box_probe.take() {
+            task.abort();
+        }
+        // MOD-44 M3 P39: an aborted target probe's docker children die with their guards, and its
+        // probe container is removed from a task of its own (`probe_target_within` step 8).
+        if let Some(task) = self.target_probe.take() {
             task.abort();
         }
     }
@@ -1992,6 +2125,71 @@ impl AgentRuntime {
                 env,
                 hardware,
                 decide: false,
+                frames,
+            }),
+            Some(answer),
+        )));
+        Ok(Served::Deferred)
+    }
+
+    /// The [`StoreRequest::ProbeTarget`] path (MOD-44 M3, P39).
+    ///
+    /// Every refusal is here, **before anything is spawned**, in this order: no writer (offline,
+    /// `REGISTRY_ON_SERVER_ONLY`), an unregistered box, another target probe running
+    /// ([`TARGET_PROBE_RUNNING`]), an unknown or retired target (the store's sentence), a kind
+    /// other than docker ([`probe_kind_refused`]), a target whose machine is another box
+    /// ([`target_elsewhere`](crate::target_settings::target_elsewhere)). From the spawn on, the
+    /// task answers once with [`StoreReply::TargetProbed`].
+    async fn probe_target(
+        &mut self,
+        backend: &Backend,
+        replies: &mpsc::UnboundedSender<ReplyEnvelope>,
+        addr: ReplyAddr,
+        id: htui_core::model::TargetId,
+    ) -> Result<Served, StoreError> {
+        use htui_agent::docker::container::DockerProgram;
+        use htui_core::model::TargetKind;
+
+        let writer = backend.writer().ok_or_else(|| {
+            StoreError::Unreachable(htui_store::REGISTRY_ON_SERVER_ONLY.to_owned())
+        })?;
+        let here = registered_box(backend).await?;
+        if self.target_probe_running() {
+            return Err(StoreError::Backend(TARGET_PROBE_RUNNING.to_owned()));
+        }
+        let target = writer.target(id).await?;
+        if target.retired_at.is_some() {
+            return Err(StoreError::Constraint(
+                htui_core::store::traits::target_retired(&target.name),
+            ));
+        }
+        if target.kind != TargetKind::Docker {
+            return Err(StoreError::Constraint(probe_kind_refused(&target.name)));
+        }
+        let boxes = box_rows(&writer).await?;
+        if let Some(host) = target_place(&target, &boxes)
+            .1
+            .filter(|host| host.id != here)
+        {
+            return Err(StoreError::Constraint(
+                crate::target_settings::target_elsewhere(&target.name, &host.hostname),
+            ));
+        }
+        let docker = match &self.docker_cli {
+            Some(cli) => DockerProgram::At(cli.clone()),
+            None => DockerProgram::OnPath(self.probe_env()?.0),
+        };
+
+        let frames = Frames::new(replies.clone(), addr);
+        let answer = frames.answer(target_probe_failed);
+        self.target_probe = Some(tokio::spawn(answering(
+            "target probe",
+            run_target_probe(TargetProbeArgs {
+                backend: backend.clone(),
+                writer,
+                here,
+                target: id,
+                docker,
                 frames,
             }),
             Some(answer),
@@ -2944,6 +3142,7 @@ impl AgentRuntime {
                     workspace_id: None,
                     item_id: None,
                     box_id,
+                    work_box_id: box_id,
                     user,
                     fence: htui_core::store::StepFence::Unleased,
                     output_kind: None,
@@ -3704,6 +3903,181 @@ async fn run_box_probe(args: BoxProbeArgs) {
         Err(err) => report.agents_failed = Some(err.to_string()),
     }
     send(report);
+}
+
+/// Everything a target probe's task owns (MOD-44 M3, P39): the reads go through a [`Backend`]
+/// clone and the writes through the [`Writer`] taken at spawn, as [`BoxProbeArgs`]'s do.
+struct TargetProbeArgs {
+    backend: Backend,
+    writer: Writer,
+    /// This box: the parent a repaired target is attached under, and the probe's host.
+    here: BoxId,
+    target: htui_core::model::TargetId,
+    docker: htui_agent::docker::container::DockerProgram,
+    frames: Frames,
+}
+
+/// Every `box` row of this user.
+async fn box_rows(writer: &Writer) -> Result<Vec<htui_core::model::BoxRow>, StoreError> {
+    Ok(writer
+        .boxes()
+        .await?
+        .into_iter()
+        .map(|record| record.row)
+        .collect())
+}
+
+/// `target`'s bound box among `boxes`, and the machine it runs on: its parent for a container,
+/// else the bound row itself (`TargetBinding`'s rule).
+fn target_place(
+    target: &htui_core::model::Target,
+    boxes: &[htui_core::model::BoxRow],
+) -> (
+    Option<htui_core::model::BoxRow>,
+    Option<htui_core::model::BoxRow>,
+) {
+    let find = |id: BoxId| boxes.iter().find(|row| row.id == id);
+    let bound = target.box_id.and_then(find);
+    let host = bound.and_then(|row| match row.parent_box_id {
+        Some(parent) => find(parent),
+        None => Some(row),
+    });
+    (bound.cloned(), host.cloned())
+}
+
+/// One target probe (MOD-44 M3, P39): exactly one [`StoreReply::TargetProbed`] goes back,
+/// failures included.
+async fn run_target_probe(args: TargetProbeArgs) {
+    let mut report = TargetProbeReport {
+        target: args.target,
+        name: args.target.to_string(),
+        outcome: Err(String::new()),
+        login: Vec::new(),
+    };
+    report.outcome = probe_one_target(&args, &mut report.name, &mut report.login).await;
+    let frames = &args.frames;
+    frames.reply(&frames.addr(), StoreReply::TargetProbed(Box::new(report)));
+}
+
+/// P39 steps 1 to 7: read, repair, bind, find the host, probe, record. `name` is set once the
+/// target is read and `login` once the probe is recorded; the answer is the target as written,
+/// or why the probe failed. A docker host that cannot be found (no CLI, not Linux) is recorded on
+/// the target as its probe error, as a failed probe is.
+async fn probe_one_target(
+    args: &TargetProbeArgs,
+    name: &mut String,
+    login: &mut Vec<htui_agent::docker::probe::LoginHint>,
+) -> Result<ProbedTarget, String> {
+    use htui_agent::docker::container::DockerHost;
+    use htui_agent::docker::probe::{ProbeRequest, probe_target, record_probe};
+    use htui_core::model::{NewChildBox, TargetBinding, TargetProbe, TargetProbeOutcome};
+
+    let TargetProbeArgs {
+        backend,
+        writer,
+        here,
+        target: id,
+        docker,
+        ..
+    } = args;
+    let text = |err: StoreError| err.to_string();
+    // 1. The target and the boxes.
+    let mut target = writer.target(*id).await.map_err(text)?;
+    name.clone_from(&target.name);
+    let mut boxes = box_rows(writer).await.map_err(text)?;
+    // 2. Repair: an unbound docker target is attached under this box first, as an add does.
+    if target.box_id.is_none() {
+        let parent = boxes
+            .iter()
+            .find(|row| row.id == *here)
+            .ok_or_else(|| "this box is not registered".to_owned())?;
+        let attached = writer
+            .attach_child_box(NewChildBox {
+                id: BoxId::new(),
+                parent: *here,
+                hostname: crate::target_settings::child_hostname(&target.name, &parent.hostname),
+                target: *id,
+            })
+            .await
+            .map_err(text)?;
+        target = attached.target;
+        boxes = box_rows(writer).await.map_err(text)?;
+    }
+    // 3. The binding.
+    let (bound, host_row) = target_place(&target, &boxes);
+    let child = bound
+        .as_ref()
+        .map(|row| row.id)
+        .ok_or_else(|| htui_core::model::target_not_bound(&target.name))?;
+    let binding = TargetBinding {
+        target,
+        bound,
+        host: host_row,
+    };
+    // 4. The host: this box's user, docker CLI and helper.
+    let host = DockerHost::on_this_box(*here, writer.server_id(), docker.clone()).await;
+    // 5. The request.
+    let settings = backend.app_settings().await.map_err(text)?;
+    let agents: Vec<Agent> = backend
+        .agents()
+        .await
+        .map_err(text)?
+        .into_iter()
+        .map(|summary| summary.agent)
+        .filter(|agent| agent.enabled)
+        .collect();
+    let existing = backend.agent_boxes(child).await.map_err(text)?;
+    let scratch = tempfile::tempdir()
+        .map_err(|err| format!("the probe's scratch directory could not be made: {err}"))?;
+    let request = ProbeRequest {
+        binding: &binding,
+        spec_overlay: settings.get(box_probe::spec::SETTING_KEY).cloned(),
+        agents: agents.clone(),
+        existing,
+        scratch: scratch.path().to_path_buf(),
+        now: Utc::now(),
+    };
+    // 6. The probe; a host that could not be found is the probe's failure.
+    let outcome = match &host {
+        Ok(host) => probe_target(host, &request).await,
+        Err(why) => Err(why.clone()),
+    };
+    // 7. The record; a probe that failed keeps its own reason when the record fails too.
+    let recorded = match &host {
+        Ok(host) => record_probe(writer, host, &binding, &agents, &outcome, Utc::now())
+            .await
+            .map(|summary| {
+                *login = summary.login;
+                (summary.target, summary.agents_written)
+            }),
+        Err(why) => writer
+            .record_target_probe(&TargetProbe {
+                target: *id,
+                at: Utc::now(),
+                outcome: TargetProbeOutcome::Failed { error: why.clone() },
+            })
+            .await
+            .map(|written| (written, 0)),
+    };
+    let (written, agents_written) =
+        recorded.map_err(|err| unrecorded(outcome.as_ref().err(), &text(err)))?;
+    outcome?;
+    let boxes = box_rows(writer).await.map_err(text)?;
+    let (bound, host_row) = target_place(&written, &boxes);
+    Ok(ProbedTarget {
+        status: written.status(bound.as_ref(), host_row.as_ref()),
+        agents_written,
+    })
+}
+
+/// What a target probe answers when its record failed (MOD-44 R1 S-L5): the probe's own error
+/// first when it failed (`probe`), the record's after it, so the real reason is not lost; the
+/// record's alone when the probe answered.
+fn unrecorded(probe: Option<&String>, record: &str) -> String {
+    match probe {
+        Some(probe) => format!("{probe} \u{b7} the probe was not recorded: {record}"),
+        None => record.to_owned(),
+    }
 }
 
 /// The enabled agents a probe just found `missing` whose launch declares where to install them
@@ -5467,6 +5841,15 @@ fn box_probe_failed(message: String) -> Vec<StoreReply> {
     }]
 }
 
+/// A panicked target probe's last word (MOD-44 M3, P39): the `probe_target` failure that clears
+/// the Targets section's `probing`.
+fn target_probe_failed(message: String) -> Vec<StoreReply> {
+    vec![StoreReply::Failed {
+        request: PROBE_TARGET,
+        message,
+    }]
+}
+
 /// A panicked registration probe's last word: a report with `box_failed` set. It answers at
 /// `UNSOLICITED`, where the freshness gate drops a `Failed` unread; a `BoxProbed` is rendered above
 /// the gate (`App::observe_reply`).
@@ -6581,6 +6964,26 @@ fn failed(request: &'static str, err: &StoreError) -> StoreReply {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    /// MOD-44 R1 S-L5: a probe whose record failed.
+    mod unrecorded {
+        use super::super::unrecorded;
+
+        /// A failed probe whose record fails too answers with its own reason first.
+        #[test]
+        fn a_failed_probe_keeps_its_reason_when_the_record_fails() {
+            let probe = "docker pull failed: no such image".to_owned();
+            assert_eq!(
+                unrecorded(Some(&probe), "the database is unreachable"),
+                "docker pull failed: no such image \u{b7} the probe was not recorded: the \
+                 database is unreachable"
+            );
+            assert_eq!(
+                unrecorded(None, "the database is unreachable"),
+                "the database is unreachable"
+            );
+        }
+    }
+
     use super::*;
     use htui_agent::INSTALL_ROOT_VAR;
     use htui_agent::conformance::{Script, ScriptEvent};
@@ -20306,6 +20709,85 @@ done
                     .all(|row| !row.contains(VALUE)),
                 "no row holds it"
             );
+        }
+    }
+
+    /// MOD-44 M3 P39: the target probe's slot, its refusal and its status line.
+    mod target_probe {
+        use super::*;
+        use htui_agent::docker::probe::LoginHint;
+        use htui_core::model::{TargetId, TargetStatus};
+
+        fn report(
+            outcome: Result<ProbedTarget, String>,
+            login: Vec<LoginHint>,
+        ) -> TargetProbeReport {
+            TargetProbeReport {
+                target: TargetId::new(),
+                name: "dev".to_owned(),
+                outcome,
+                login,
+            }
+        }
+
+        #[test]
+        fn the_status_line_names_the_target_and_the_outcome() {
+            let ready = Ok(ProbedTarget {
+                status: TargetStatus::Ready,
+                agents_written: 2,
+            });
+            assert_eq!(
+                report(ready.clone(), Vec::new()).status_line(),
+                "target dev probed: ready \u{b7} 2 agent rows"
+            );
+            let hint = LoginHint {
+                agent: AgentId::new(),
+                agent_name: "one".to_owned(),
+                command: "docker run --rm -it img".to_owned(),
+            };
+            assert_eq!(
+                report(ready, vec![hint]).status_line(),
+                "target dev probed: ready \u{b7} 2 agent rows \u{b7} log in: one"
+            );
+            assert_eq!(
+                report(Err("\n  docker is down\nexit 1".to_owned()), Vec::new()).status_line(),
+                "target dev probe failed: docker is down"
+            );
+        }
+
+        #[test]
+        fn the_kind_refusal_names_the_target() {
+            assert!(probe_kind_refused("local").starts_with("target local: only a docker target"));
+        }
+
+        /// One target probe per process: a held slot refuses the next before the target is read.
+        #[tokio::test]
+        async fn a_held_slot_refuses_the_next_probe() {
+            let backend = Backend::memory(MemStore::demo());
+            let mut runtime = AgentRuntime::new(DriverFactory::new());
+            runtime.target_probe = Some(tokio::spawn(std::future::pending()));
+            assert!(runtime.target_probe_running());
+            assert!(
+                !runtime.box_probe_running(),
+                "the box probe's slot is apart"
+            );
+
+            let (tx, _rx) = mpsc::unbounded_channel();
+            let served = runtime
+                .serve(
+                    &backend,
+                    &tx,
+                    &envelope(3, StoreRequest::ProbeTarget(TargetId::new())),
+                )
+                .await;
+            match served {
+                Served::Reply(StoreReply::Failed { request, message }) => {
+                    assert_eq!(request, PROBE_TARGET);
+                    assert!(message.contains(TARGET_PROBE_RUNNING), "{message}");
+                }
+                other => panic!("refused inline: {other:?}"),
+            }
+            runtime.target_probe.take().expect("still held").abort();
         }
     }
 }

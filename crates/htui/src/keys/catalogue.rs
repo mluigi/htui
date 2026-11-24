@@ -48,8 +48,8 @@ use Context::{
     Field, Form, Global, GraphEditor, GraphEditorLinks, History, Layout, Leave, List, Logs,
     Overlay, Pane, Picker, Queue, Requirements, Settings, SettingsAgents, SettingsBoxes,
     SettingsCatalogue, SettingsConnection, SettingsDocuments, SettingsHierarchy, SettingsKinds,
-    SettingsMemory, SettingsPersonas, SettingsQdrant, SettingsSecrets, Skills, SkillsAttach,
-    SkillsHelp, SkillsLibrary, SkillsTemplates, Waiting, Workspaces,
+    SettingsMemory, SettingsPersonas, SettingsQdrant, SettingsSecrets, SettingsTargets, Skills,
+    SkillsAttach, SkillsHelp, SkillsLibrary, SkillsTemplates, Waiting, Workspaces,
 };
 
 /// A key context: a TOML table of `keys.toml` and a layer of a context stack (ANA-26 §7.2-§7.3).
@@ -105,6 +105,8 @@ pub enum Context {
     SettingsLogging,
     /// `[settings.catalogue]`: the Catalogue section, the component kinds (MOD-117 M1 D14).
     SettingsCatalogue,
+    /// `[settings.targets]`: the Targets section, where a run executes (MOD-44 M3 P43).
+    SettingsTargets,
     /// `[settings.memory]`: the memory pane a project row opens in Settings › Hierarchy (MOD-163
     /// D22).
     SettingsMemory,
@@ -215,6 +217,7 @@ impl Context {
         Self::SettingsProjectTypes,
         Self::SettingsLogging,
         Self::SettingsCatalogue,
+        Self::SettingsTargets,
         Self::SettingsMemory,
         Self::SettingsDocuments,
         Self::GraphEditor,
@@ -278,6 +281,7 @@ impl Context {
             Self::SettingsProjectTypes => "settings.project_types",
             Self::SettingsLogging => "settings.logging",
             Self::SettingsCatalogue => "settings.catalogue",
+            Self::SettingsTargets => "settings.targets",
             Self::SettingsMemory => "settings.memory",
             Self::SettingsDocuments => "settings.documents",
             Self::GraphEditor => "graph_editor",
@@ -343,6 +347,7 @@ impl Context {
             Self::SettingsProjectTypes => "Project types",
             Self::SettingsLogging => "Logging",
             Self::SettingsCatalogue => "Catalogue",
+            Self::SettingsTargets => "Targets",
             Self::SettingsMemory => "Memory",
             Self::SettingsDocuments => "Documents",
             Self::GraphEditor => "Graph editor",
@@ -403,6 +408,7 @@ impl Context {
                 | Self::SettingsProjectTypes
                 | Self::SettingsLogging
                 | Self::SettingsCatalogue
+                | Self::SettingsTargets
                 | Self::SettingsMemory
                 | Self::SettingsDocuments
                 | Self::GraphEditor
@@ -1023,6 +1029,10 @@ pub enum Act {
     /// `requirements.open`: go to what the selected tree row names (MOD-118 M1 D9): a covering
     /// item, the other side of a split, or the parent a requirement comes from.
     RequirementsOpen,
+    /// `settings.targets.probe`: probe the selected docker target from this box (MOD-44 M3 P43).
+    TargetsProbe,
+    /// `settings.targets.retire`: ask to retire the selected target (MOD-44 M3 P41, P43).
+    TargetsRetire,
 }
 
 impl Act {
@@ -1671,6 +1681,16 @@ pub static CATALOGUE: &[ActionSpec] = &[
         "update",
         &["U"],
         "update",
+    ),
+    // [settings.targets]: the Targets section's own acts (MOD-44 M3 P43); its new and reload are
+    // the common ones, and its form keys the house form's.
+    row(Act::TargetsProbe, SettingsTargets, "probe", &["p"], "probe"),
+    row(
+        Act::TargetsRetire,
+        SettingsTargets,
+        "retire",
+        &["d"],
+        "retire",
     ),
     // [settings.memory]: the Hierarchy memory pane's own acts (MOD-163 D22); its new, edit,
     // retire, back, save and y/n are the common ones, as the Personas section's are.
@@ -2821,6 +2841,9 @@ pub static VIEW_DEFAULTS: &[(Context, Act, &[&str])] = &[
     (SettingsSecrets, Act::FormPrevField, &["up"]),
     // queue.rs:617: `Enter` edits too.
     (Context::SettingsQueue, Act::Edit, &["enter"]),
+    // MOD-44 M3 P43: the Targets add form moves on `Down`/`Up`, as every Settings form does.
+    (SettingsTargets, Act::FormNextField, &["down"]),
+    (SettingsTargets, Act::FormPrevField, &["up"]),
     // MOD-163 D22: the memory form moves on `Down`/`Up`, as every Settings form does.
     (SettingsMemory, Act::FormNextField, &["down"]),
     (SettingsMemory, Act::FormPrevField, &["up"]),
@@ -2988,41 +3011,42 @@ mod tests {
             Context::SettingsProjectTypes => 19,
             Context::SettingsLogging => 20,
             Context::SettingsCatalogue => 21,
-            Context::SettingsMemory => 22,
-            Context::SettingsDocuments => 23,
-            Context::GraphEditor => 24,
-            Context::GraphEditorLinks => 25,
-            Context::Concepts => 26,
-            Context::Workspaces => 27,
-            Context::Migration => 28,
-            Context::Waiting => 29,
-            Context::Skills => 30,
-            Context::SkillsLibrary => 31,
-            Context::SkillsTemplates => 32,
-            Context::SkillsAttach => 33,
-            Context::SkillsHelp => 34,
-            Context::Requirements => 35,
-            Context::Backlog => 36,
-            Context::BacklogBody => 37,
-            Context::BacklogRuns => 38,
-            Context::BacklogGraph => 39,
-            Context::BacklogDocs => 40,
-            Context::BacklogNotes => 41,
-            Context::BacklogPrompt => 42,
-            Context::BacklogReqs => 43,
-            Context::BacklogFilter => 44,
-            Context::BacklogItem => 45,
-            Context::Chat => 46,
-            Context::Logs => 47,
-            Context::Activity => 48,
-            Context::Queue => 49,
-            Context::Picker => 50,
-            Context::Layout => 51,
-            Context::History => 52,
-            Context::Leave => 53,
-            Context::Field => 54,
-            Context::Choice => 55,
-            Context::Answer => 56,
+            Context::SettingsTargets => 22,
+            Context::SettingsMemory => 23,
+            Context::SettingsDocuments => 24,
+            Context::GraphEditor => 25,
+            Context::GraphEditorLinks => 26,
+            Context::Concepts => 27,
+            Context::Workspaces => 28,
+            Context::Migration => 29,
+            Context::Waiting => 30,
+            Context::Skills => 31,
+            Context::SkillsLibrary => 32,
+            Context::SkillsTemplates => 33,
+            Context::SkillsAttach => 34,
+            Context::SkillsHelp => 35,
+            Context::Requirements => 36,
+            Context::Backlog => 37,
+            Context::BacklogBody => 38,
+            Context::BacklogRuns => 39,
+            Context::BacklogGraph => 40,
+            Context::BacklogDocs => 41,
+            Context::BacklogNotes => 42,
+            Context::BacklogPrompt => 43,
+            Context::BacklogReqs => 44,
+            Context::BacklogFilter => 45,
+            Context::BacklogItem => 46,
+            Context::Chat => 47,
+            Context::Logs => 48,
+            Context::Activity => 49,
+            Context::Queue => 50,
+            Context::Picker => 51,
+            Context::Layout => 52,
+            Context::History => 53,
+            Context::Leave => 54,
+            Context::Field => 55,
+            Context::Choice => 56,
+            Context::Answer => 57,
         }
     }
 
@@ -3031,7 +3055,8 @@ mod tests {
         // MOD-147 M3 D9: `settings.documents`, 55; MOD-122 M3 D10: `activity`, 56.
         // MOD-116 M1 D10: `workspaces` took the retired `switcher`'s place, still 56.
         // MOD-117 M1 D14: `settings.catalogue`, after `settings.logging`, 57.
-        assert_eq!(Context::ALL.len(), 57);
+        // MOD-44 M3 P43: `settings.targets`, after `settings.catalogue`, 58.
+        assert_eq!(Context::ALL.len(), 58);
         for (index, context) in Context::ALL.iter().enumerate() {
             assert_eq!(
                 context_position(*context),
@@ -3345,6 +3370,8 @@ mod tests {
         Act::WorkspacesUse,
         Act::WorkspacesUpdateCatalogue,
         Act::RequirementsOpen,
+        Act::TargetsProbe,
+        Act::TargetsRetire,
     ];
 
     /// `act`'s index in [`ALL`]. No wildcard arm: a new variant fails to compile here until it is
@@ -3624,6 +3651,8 @@ mod tests {
             Act::WorkspacesUse => 270,
             Act::WorkspacesUpdateCatalogue => 271,
             Act::RequirementsOpen => 272,
+            Act::TargetsProbe => 273,
+            Act::TargetsRetire => 274,
         }
     }
 
@@ -3647,6 +3676,20 @@ mod tests {
         assert_eq!(update.context, Context::SettingsCatalogue);
         assert_eq!(update.name, "update");
         assert_eq!(update.defaults, ["U"]);
+    }
+
+    /// MOD-44 M3 P43: Settings › Targets' probe is `p` and its retire `d`, in
+    /// `[settings.targets]`.
+    #[test]
+    fn settings_targets_probe_is_p_and_retire_is_d() {
+        let probe = Act::TargetsProbe.spec().expect("probe has a row");
+        assert_eq!(probe.context, Context::SettingsTargets);
+        assert_eq!(probe.name, "probe");
+        assert_eq!(probe.defaults, ["p"]);
+        let retire = Act::TargetsRetire.spec().expect("retire has a row");
+        assert_eq!(retire.context, Context::SettingsTargets);
+        assert_eq!(retire.name, "retire");
+        assert_eq!(retire.defaults, ["d"]);
     }
 
     /// MOD-117 M2 D15: the components sub-tab's `u` cycles a project's use, in `[workspaces]`.
@@ -3722,7 +3765,8 @@ mod tests {
         // MOD-117 M2 D15: `workspaces.next_component`, `prev_component` and `use`, 271.
         // MOD-117 M2 D15 (T6): `workspaces.update_catalogue`, 272.
         // MOD-118 M1 D9: `requirements.open`, 273.
-        assert_eq!(CATALOGUE.len(), 273);
+        // MOD-44 M3 P43: settings.targets, 275.
+        assert_eq!(CATALOGUE.len(), 275);
         let acts: HashSet<Act> = CATALOGUE.iter().map(|row| row.act).collect();
         assert_eq!(acts.len(), CATALOGUE.len(), "an act has two rows");
         for row in CATALOGUE {
@@ -4038,6 +4082,7 @@ mod tests {
                 "settings.catalogue",
                 "Catalogue",
             ),
+            (Context::SettingsTargets, "settings.targets", "Targets"),
             (Context::SettingsMemory, "settings.memory", "Memory"),
             (
                 Context::SettingsDocuments,
@@ -4098,6 +4143,8 @@ mod tests {
         assert!(Context::SettingsLogging.is_view() && !Context::SettingsLogging.is_shared());
         // MOD-117 M1 D14: the Catalogue section is a view.
         assert!(Context::SettingsCatalogue.is_view() && !Context::SettingsCatalogue.is_shared());
+        // MOD-44 M3 P43: the Targets section is a view.
+        assert!(Context::SettingsTargets.is_view() && !Context::SettingsTargets.is_shared());
         // MOD-163 D22: the Hierarchy memory pane is a view.
         assert!(Context::SettingsMemory.is_view() && !Context::SettingsMemory.is_shared());
         // MOD-147 M3 D9: the Hierarchy owner documents pane is a view.

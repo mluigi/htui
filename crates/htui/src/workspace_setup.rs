@@ -31,9 +31,9 @@ use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Utc};
 use htui_core::model::{
-    BoxId, NewProject, NewRepo, NewWorkspace, ProjectId, ProjectRef, RepoBoxPath, RepoId, TargetId,
-    TargetKind, Workspace, WorkspaceBoxPath, WorkspaceId, WorkspacePatch, WorkspaceSummary,
-    project_folder, workspace_folder,
+    BoxId, BoxRow, NewProject, NewRepo, NewWorkspace, ProjectId, ProjectRef, RepoBoxPath, RepoId,
+    TargetId, TargetKind, TargetStatus, Workspace, WorkspaceBoxPath, WorkspaceId, WorkspacePatch,
+    WorkspaceSummary, project_folder, workspace_folder,
 };
 use htui_core::root_path::{RootRefusal, canonical_root};
 use htui_core::store::{
@@ -47,6 +47,7 @@ use htui_store::{Backend, DATABASE_UNREACHABLE, Writer};
 use crate::components;
 use crate::hierarchy::{self, MirrorAfterDelete};
 use crate::store_worker::{StoreReply, StoreRequest};
+use crate::target_settings;
 use crate::workspaces;
 
 /// The five requests this module serves, in [`StoreRequest::name`]'s order (D15).
@@ -100,6 +101,21 @@ pub struct TargetChoice {
     pub kind: TargetKind,
     /// `kind.owner()` when this build does not run the kind (D9).
     pub planned: Option<&'static str>,
+    /// [`Target::status`](htui_core::model::Target::status) over its bound box and that box's
+    /// machine (MOD-44 M3 P45).
+    pub status: TargetStatus,
+    /// [`target_settings::why`] with no probe key; `None` when `Ready` (MOD-44 M3 P45).
+    pub why: Option<String>,
+}
+
+/// MOD-44 M3 P45: the warning told once `workspace`'s default target is saved as `name`, which is
+/// not ready: its `status` and why.
+#[must_use]
+pub fn target_not_ready(workspace: &str, name: &str, status: TargetStatus, why: &str) -> String {
+    format!(
+        "default target of {workspace} is {name}, which is {status}: runs there are refused \
+         until it is ready ({why})"
+    )
 }
 
 /// What the default-target picker offers (D9).
@@ -675,7 +691,8 @@ impl Setup<'_> {
         }
     }
 
-    /// D9: the scope row's token and target, the Settings default's name, the live targets.
+    /// D9: the scope row's token and target, the Settings default's name, the live targets,
+    /// each with its status and why (MOD-44 M3 P45) over one read of `boxes()`.
     async fn target_choices(&self, workspace: WorkspaceId) -> Result<StoreReply> {
         if self.writer.workspace(workspace).await?.is_none() {
             return Err(StoreError::NotFound {
@@ -687,19 +704,36 @@ impl Setup<'_> {
             Some(id) => ReadStore::project(self.writer, id).await?,
             None => None,
         };
+        let boxes: Vec<BoxRow> = WriteStore::boxes(self.writer)
+            .await?
+            .into_iter()
+            .map(|record| record.row)
+            .collect();
+        let find = |id: BoxId| boxes.iter().find(|row| row.id == id);
+        let now = Utc::now();
         let targets = ReadStore::targets(self.writer)
             .await?
             .into_iter()
             .filter(|target| target.retired_at.is_none())
-            .map(|target| TargetChoice {
-                id: target.id,
-                planned: if target.kind.runnable() {
-                    None
-                } else {
-                    target.kind.owner()
-                },
-                name: target.name,
-                kind: target.kind,
+            .map(|target| {
+                // The bound box, and the machine it runs on: its parent for a container.
+                let bound = target.box_id.and_then(find);
+                let host = bound.and_then(|row| row.parent_box_id.map_or(Some(row), find));
+                let status = target.status(bound, host);
+                let why = (status != TargetStatus::Ready)
+                    .then(|| target_settings::why(&target, bound, host, None, now));
+                TargetChoice {
+                    id: target.id,
+                    planned: if target.kind.runnable() {
+                        None
+                    } else {
+                        target.kind.owner()
+                    },
+                    name: target.name,
+                    kind: target.kind,
+                    status,
+                    why,
+                }
             })
             .collect();
         let choices = TargetChoices {
@@ -1107,7 +1141,8 @@ mod tests {
     use chrono::{Duration, Utc};
     use htui_core::fixtures::ids;
     use htui_core::model::{
-        NewProject, NewTarget, ProjectId, TargetId, TargetKind, WorkspaceId, WorkspacePatch,
+        BoxId, BoxProbe, NewChildBox, NewProject, NewTarget, OsFamily, ProjectId, TargetId,
+        TargetKind, TargetProbe, TargetProbeOutcome, TargetStatus, WorkspaceId, WorkspacePatch,
     };
     use htui_core::seed;
     use htui_core::store::{CasOutcome, MemStore, ReadStore as _, StoreError, WriteStore as _};
@@ -2486,14 +2521,136 @@ mod tests {
             choices
                 .targets
                 .iter()
-                .map(|choice| (choice.name.as_str(), choice.kind, choice.planned))
+                .map(|choice| (
+                    choice.name.as_str(),
+                    choice.kind,
+                    choice.planned,
+                    choice.status,
+                    choice.why.as_deref()
+                ))
                 .collect::<Vec<_>>(),
             [
-                ("builder", TargetKind::Ssh, Some("MOD-131")),
-                (seed::LOCAL_TARGET_NAME, TargetKind::Local, None),
+                (
+                    "builder",
+                    TargetKind::Ssh,
+                    Some("MOD-131"),
+                    TargetStatus::Planned,
+                    Some("planned \u{b7} runs once MOD-131 lands")
+                ),
+                (
+                    seed::LOCAL_TARGET_NAME,
+                    TargetKind::Local,
+                    None,
+                    TargetStatus::Ready,
+                    None
+                ),
             ]
         );
         assert_eq!(choices.targets[0].id, builder.id);
+    }
+
+    /// MOD-44 M3 P45: each choice carries its status and, unless `Ready`, the why of
+    /// `target_settings::why` with no probe key: an unbound docker target has no container
+    /// box yet, a bound one was never probed, a probed one on a host with `docker` is ready.
+    #[tokio::test]
+    async fn target_choices_carry_the_status_and_its_why() {
+        if !cfg!(target_os = "linux") {
+            // `docker` is planned off Linux; the planned case is the test above.
+            return;
+        }
+        let mut data = htui_core::fixtures::demo_data();
+        for row in &mut data.boxes {
+            if row.id == ids::BOX {
+                row.probed_tags.push("docker".to_owned());
+            }
+        }
+        let store = MemStore::from_demo(data);
+        let backend = Backend::memory(store.clone());
+        let docker = |name: &str| NewTarget {
+            id: TargetId::new(),
+            name: name.to_owned(),
+            kind: TargetKind::Docker,
+            locator: serde_json::json!({ "image": "img:1" }),
+        };
+        store
+            .create_target(docker("bare"))
+            .await
+            .expect("an unbound docker target");
+        for name in ["fresh", "probed"] {
+            let target = store.create_target(docker(name)).await.expect("a target");
+            store
+                .attach_child_box(NewChildBox {
+                    id: BoxId::new(),
+                    parent: ids::BOX,
+                    hostname: name.to_owned(),
+                    target: target.id,
+                })
+                .await
+                .expect("bound to a container of this box");
+        }
+        let probed = htui_core::store::ReadStore::targets(&store)
+            .await
+            .expect("a memory read")
+            .into_iter()
+            .find(|target| target.name == "probed")
+            .expect("the probed target");
+        let child = probed.box_id.expect("a container box");
+        let at = Utc::now() - Duration::hours(1);
+        store
+            .record_target_probe(&TargetProbe {
+                target: probed.id,
+                at,
+                outcome: TargetProbeOutcome::Probed {
+                    child: BoxProbe {
+                        box_id: child,
+                        os_version: "Debian 12".to_owned(),
+                        cpu: "a container CPU".to_owned(),
+                        ram_mb: Some(4096),
+                        gpu_present: false,
+                        gpu_vendor: None,
+                        tools: Vec::new(),
+                        probed_tags: Vec::new(),
+                        htui_version: "9.9.9".to_owned(),
+                        spec_digest: "ab".repeat(32),
+                        probed_at: at,
+                    },
+                    os_family: OsFamily::Linux,
+                    arch: "x86_64".to_owned(),
+                    image_digest: format!("sha256:{}", "0123456789abcdef".repeat(4)),
+                },
+            })
+            .await
+            .expect("a good probe");
+
+        let choices = choices(&backend).await;
+        assert_eq!(
+            choices
+                .targets
+                .iter()
+                .map(|choice| (
+                    choice.name.as_str(),
+                    choice.status,
+                    choice.why.as_deref(),
+                    choice.planned
+                ))
+                .collect::<Vec<_>>(),
+            [
+                (
+                    "bare",
+                    TargetStatus::Unprepared,
+                    Some("no container box yet"),
+                    None
+                ),
+                (
+                    "fresh",
+                    TargetStatus::Unprepared,
+                    Some("never probed"),
+                    None
+                ),
+                ("probed", TargetStatus::Ready, None, None),
+                (seed::LOCAL_TARGET_NAME, TargetStatus::Ready, None, None),
+            ]
+        );
     }
 
     /// The target the scope row of Platform names.

@@ -246,7 +246,7 @@ mod binary {
                      settings.kinds, settings.prompt, settings.connection, settings.qdrant, \
                      settings.boxes, settings.personas, settings.secrets, settings.queue, \
                      settings.project_types, settings.logging, settings.catalogue, \
-                     settings.memory, settings.documents, graph_editor, \
+                     settings.targets, settings.memory, settings.documents, graph_editor, \
                      graph_editor.links, concepts, workspaces, migration, \
                      waiting, skills, skills.library, \
                      skills.templates, skills.attach, skills.help, requirements, backlog, \

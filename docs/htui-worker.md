@@ -158,8 +158,15 @@ box's slots count only the runs it executes or drives, and the other machine's c
 own. Within one sweep each admission still counts against this box's free slots, so admissions to
 other machines are paced by this box's free slots, about every 5 seconds. The batch stays open
 while any of its runs is live, wherever it runs, and its spend cap covers them all. Whether an
-entry is ready is still judged on this box, its required tags included: an entry that needs tags
-only the other machine has is not admitted.
+entry is ready is judged on the box its target runs on, its required tags included: an entry
+whose target is another machine's `local` target is admitted when that machine has its tags, even
+if this box lacks them, and is not admitted while that machine lacks them.
+
+**A container on this box.** A run can also go to a [docker target](htui-docker.md): a container
+on this box, made from an image you name in Settings › Targets, where the run's agents, commands
+and verification run, and whose branch comes back when you collect it. Such a run is walked by
+this box's executor like a local one; only its place differs. Its readiness, in auto mode too, is
+judged on the target's container box, whose tags are those the target's probe found in the image.
 
 ## Is it working?
 

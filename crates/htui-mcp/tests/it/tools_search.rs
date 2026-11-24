@@ -109,6 +109,7 @@ fn step_scope(project: ProjectId, workspace: Option<WorkspaceId>) -> ToolScope {
         workspace_id: workspace,
         item_id: Some(ItemId::new()),
         box_id: ids::BOX,
+        work_box_id: ids::BOX,
         user: ids::USER,
         fence: StepFence::Lease(uuid::Uuid::new_v4()),
         output_kind: Some("plan".to_owned()),

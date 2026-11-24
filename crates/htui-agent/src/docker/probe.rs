@@ -4,13 +4,18 @@
 //! mounted at [`HELPER_PATH`], runs `htui child-probe` in it and reads its
 //! [`ChildProbeReport`]; [`record_probe`] writes what it found. The probe container is removed on
 //! every path, a cancelled probe included.
+//!
+//! Each probe names its container apart ([`probe_container`]: a random suffix after
+//! [`probe_name`]), so two processes probing one target never remove each other's container
+//! (MOD-44 R1 S-M2). No sweep removes a probe container: one left by a killed process carries
+//! the `htui.box`, `htui.role=probe` and `htui.target` labels and is removed by hand.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use htui_core::model::{
-    Agent, AgentBox, AgentId, BoxId, OsFamily, Target, TargetBinding, TargetProbe,
+    Agent, AgentBox, AgentId, BoxId, OsFamily, Target, TargetBinding, TargetId, TargetProbe,
     TargetProbeOutcome, image_digest_well_formed, target_not_bound,
 };
 use htui_core::store::{StoreError, WriteStore};
@@ -18,7 +23,7 @@ use htui_core::store::{StoreError, WriteStore};
 use super::channel::DockerChannel;
 use super::cli::DockerCli;
 use super::container::{
-    Bind, ContainerSpec, DOCKER_TIMEOUT, DockerHost, DockerLocator, Started, failure,
+    Bind, ContainerSpec, DOCKER_TIMEOUT, DockerHost, DockerLocator, HostUser, Started, failure,
     login_command, says_no_such,
 };
 use super::{
@@ -107,13 +112,12 @@ pub async fn probe_target(host: &DockerHost, req: &ProbeRequest<'_>) -> Result<C
 ///
 /// 1. the image ID (`image inspect`), after a `pull` only when the image is absent here;
 /// 2. the target's home volume;
-/// 3. `rm -f` of a leftover probe container;
-/// 4. the probe container, as a run's is made but without a run volume, working in [`HOME_DIR`],
-///    and its root `chown`;
-/// 5. `htui --version` through the helper, which shows a helper that cannot run in the image;
-/// 6. `htui child-probe`, its input from a scratch file and its report to another;
-/// 7. a report whose tools lack `git` is refused;
-/// 8. `rm -f` of the probe container, on every path once a docker call was made. A probe whose
+/// 3. the probe container, named by [`probe_container`], as a run's is made but without a run
+///    volume, working in [`HOME_DIR`], and its root `chown`;
+/// 4. `htui --version` through the helper, which shows a helper that cannot run in the image;
+/// 5. `htui child-probe`, its input from a scratch file and its report to another;
+/// 6. a report whose tools lack `git` is refused;
+/// 7. `rm -f` of the probe container, on every path once a docker call was made. A probe whose
 ///    future is dropped removes it from a spawned task.
 ///
 /// # Errors
@@ -131,7 +135,7 @@ pub async fn probe_target_within(
         .box_id
         .ok_or_else(|| target_not_bound(&target.name))?;
     let image = DockerLocator::of(target)?.image;
-    let name = probe_name(target.id);
+    let name = probe_container(target.id);
     let removal = Removal {
         cli: host.cli().clone(),
         name: name.clone(),
@@ -142,7 +146,15 @@ pub async fn probe_target_within(
     result
 }
 
-/// Steps 1 to 7 of [`probe_target_within`].
+/// One probe's container (MOD-44 R1 S-M2): [`probe_name`], `-`, and 12 random hex digits of its
+/// own.
+#[must_use]
+pub fn probe_container(target: TargetId) -> String {
+    let nonce = uuid::Uuid::new_v4().simple().to_string();
+    format!("{}-{}", probe_name(target), &nonce[..12])
+}
+
+/// Steps 1 to 6 of [`probe_target_within`].
 async fn probe_in(
     host: &DockerHost,
     req: &ProbeRequest<'_>,
@@ -154,7 +166,6 @@ async fn probe_in(
     let target = &req.binding.target;
     let digest = image_id(host.cli(), image).await?;
     host.ensure_home(target.id).await?;
-    remove_container(host.cli(), name).await?;
     let spec = ContainerSpec {
         name: name.to_owned(),
         labels: vec![
@@ -439,9 +450,7 @@ pub async fn record_probe<S: WriteStore + ?Sized>(
     })
 }
 
-/// One [`LoginHint`] per row of `rows` whose probe says `unauthenticated` and whose agent is in
-/// `agents`, each with [`login_command`] for `binding`'s target. Empty when the locator names no
-/// image.
+/// [`login_hints_for`] with `host`'s own CLI and user.
 #[must_use]
 pub fn login_hints(
     host: &DockerHost,
@@ -449,15 +458,25 @@ pub fn login_hints(
     rows: &[AgentBox],
     agents: &[Agent],
 ) -> Vec<LoginHint> {
+    login_hints_for(host.cli().program(), host.user(), binding, rows, agents)
+}
+
+/// One [`LoginHint`] per row of `rows` whose probe says `unauthenticated` and whose agent is in
+/// `agents`, each with [`login_command`] for `binding`'s target, run by `program` as `user`.
+/// Empty when the locator names no image. A read passes `docker`, the command a person types
+/// (MOD-44 M3, P40); [`login_hints`] passes the host's resolved CLI.
+#[must_use]
+pub fn login_hints_for(
+    program: &Path,
+    user: HostUser,
+    binding: &TargetBinding,
+    rows: &[AgentBox],
+    agents: &[Agent],
+) -> Vec<LoginHint> {
     let Ok(locator) = DockerLocator::of(&binding.target) else {
         return Vec::new();
     };
-    let command = login_command(
-        host.cli().program(),
-        host.user(),
-        binding.target.id,
-        &locator.image,
-    );
+    let command = login_command(program, user, binding.target.id, &locator.image);
     rows.iter()
         .filter(|row| unauthenticated(row))
         .filter_map(|row| agents.iter().find(|agent| agent.id == row.agent_id))
@@ -539,8 +558,8 @@ impl Drop for Removal {
         } else {
             tracing::warn!(
                 container = %name,
-                "a cancelled probe outside a runtime could not remove its container; the next \
-                 probe of the target removes it"
+                "a cancelled probe outside a runtime could not remove its container; remove it \
+                 with docker rm -f"
             );
         }
     }
@@ -552,7 +571,7 @@ async fn remove_logged(cli: &DockerCli, name: &str) {
         tracing::warn!(
             container = %name,
             %error,
-            "the probe container was not removed; the next probe of the target removes it"
+            "the probe container was not removed; remove it with docker rm -f"
         );
     }
 }
@@ -560,7 +579,7 @@ async fn remove_logged(cli: &DockerCli, name: &str) {
 /// Writes `bytes` to the new file `path`, readable by this user only (mode `0600` on Unix): the
 /// probe's input carries the launch environments' values (MOD-44 R1 A-L5). An existing file is
 /// refused rather than reused.
-fn write_private(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write as _;
 
     let mut options = std::fs::OpenOptions::new();

@@ -2,14 +2,16 @@
 //! reads (`ready_items`, `batch_cancelled_items`, `batch_spend`, `batch_budget`, `admission_limit`),
 //! so the overlay says what `admit` would do. Classification is `htui_core::model::classify_entry`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use htui_core::model::{
-    BatchFigures, Hold, ItemId, ItemState, LiveFacts, ProjectCaps, ProjectId, QueueOverview, Scope,
-    WorkspaceId, admission_limit, batch_budget, classify_entry, min_budget_micros,
+    BatchFigures, BoxId, Hold, ItemId, ItemState, LiveFacts, ProjectCaps, ProjectId, QueueOverview,
+    Scope, WorkspaceId, admission_limit, batch_budget, classify_entry, min_budget_micros,
 };
 use htui_core::store::{Result, StoreError};
+use htui_orch::target::resolve::ready_on_targets;
 use htui_store::Backend;
+use htui_worker::HostGraphs;
 
 /// [`StoreRequest::QueueOverview`](crate::store_worker::StoreRequest::QueueOverview)'s answer.
 ///
@@ -17,9 +19,13 @@ use htui_store::Backend;
 /// rows' projects less the batch's cancelled items, and a ready row's project is held when its caps
 /// read absent, do not parse, or `batch_budget` refuses the batch's spend. The rows in state `open`
 /// (MOD-144: open, no graph run) that are not ready have their missing tags read in one
-/// `missing_tags_of` (M3 review R1 M2; D6's N+1 was one `missing_tags` per row): an item deleted
-/// since `queue_rows` is absent from its answer, and a `NotFound` (the box gone) reads as no tags,
-/// both as the per-row read did.
+/// `missing_tags_of` per box (M3 review R1 M2; D6's N+1 was one `missing_tags` per row): an item
+/// deleted since `queue_rows` is absent from its answer, and a `NotFound` (the box gone) reads as
+/// no tags, both as the per-row read did.
+///
+/// MOD-44 M3 P46: as in `admit`, each row is ready, and has its tags read, on its own target box
+/// (the box the cascade of its start runs it on), through
+/// [`ready_on_targets`].
 ///
 /// With no batch open, `last_closed_batch` says how the last one closed (M3 review R1 L4).
 ///
@@ -65,34 +71,48 @@ pub async fn overview(backend: &Backend) -> Result<QueueOverview> {
         workspace_id: WorkspaceId::default(),
         project_ids,
     };
-    let ready: HashSet<ItemId> = backend
-        .ready_items(&scope, box_id)
-        .await?
+    // MOD-44 M3 P46: `admit`'s ready set, each entry read on its own target box.
+    let app = backend.app_settings().await?;
+    let starts: Vec<(ItemId, Option<WorkspaceId>)> = rows
+        .iter()
+        .map(|row| (row.entry.item_id, row.entry.workspace_id))
+        .collect();
+    let placed = ready_on_targets(
+        backend,
+        &HostGraphs(backend.clone()),
+        &app,
+        box_id,
+        &scope,
+        &starts,
+    )
+    .await?;
+    let ready: HashSet<ItemId> = placed
+        .ready
         .into_iter()
         .map(|item| item.id)
         .filter(|item| !cancelled.contains(item))
         .collect();
 
-    // M3 review R1 M2: one read for every `open` row that is not ready, not one per row.
-    let unready: Vec<ItemId> = rows
+    // M3 review R1 M2: one read per target box for every `open` row that is not ready, not one
+    // per row; each row's tags are read on its own target box (MOD-44 M3 P46).
+    let mut unready: BTreeMap<BoxId, Vec<ItemId>> = BTreeMap::new();
+    for row in rows
         .iter()
         .filter(|row| row.state() == ItemState::Open && !ready.contains(&row.entry.item_id))
-        .map(|row| row.entry.item_id)
-        .collect();
-    let missing_tags: HashMap<ItemId, Vec<String>> = if unready.is_empty() {
-        HashMap::new()
-    } else {
-        match backend.missing_tags_of(&unready, box_id).await {
-            Ok(tags) => tags
-                .into_iter()
-                .filter(|(_, tags)| !tags.is_empty())
-                .collect(),
-            Err(StoreError::NotFound { .. }) => HashMap::new(),
+    {
+        let item = row.entry.item_id;
+        let on = placed.boxes.get(&item).copied().unwrap_or(box_id);
+        unready.entry(on).or_default().push(item);
+    }
+    let mut missing_tags: HashMap<ItemId, Vec<String>> = HashMap::new();
+    for (on, items) in unready {
+        match backend.missing_tags_of(&items, on).await {
+            Ok(tags) => missing_tags.extend(tags.into_iter().filter(|(_, tags)| !tags.is_empty())),
+            Err(StoreError::NotFound { .. }) => {}
             Err(err) => return Err(err),
         }
-    };
+    }
 
-    let app = backend.app_settings().await?;
     let slots_used = backend.running_runs_on_box(box_id).await?
         + backend.queued_runs_on_box(box_id).await?.len();
     let slots_limit = admission_limit(&info.settings, &app);
@@ -162,12 +182,13 @@ mod tests {
     use chrono::Utc;
     use htui_core::fixtures::{DemoData, demo_at, demo_data, ids};
     use htui_core::model::{
-        BatchClose, BatchStop, BoxId, EntryState, Escalation, GraphSnapshot, Hold, ItemId,
-        ItemLink, ItemState, LinkKind, NewRun, NewRunStep, Note, NoteId, PER_TOKEN_CAP_BATCH,
-        ProjectId, QueueMove, QueueOverview, RunId, RunMode, RunStatus, Scope, Status, StepId,
-        StepRole, StepStatus, Wait, WorkspaceId, admission_order,
+        BatchClose, BatchStop, BoxEdit, BoxId, EntryState, Escalation, GraphSnapshot, Hold, ItemId,
+        ItemLink, ItemPatch, ItemState, ItemSummary, LinkKind, NewChildBox, NewRun, NewRunStep,
+        NewTarget, Note, NoteId, PER_TOKEN_CAP_BATCH, ProjectId, QueueMove, QueueOverview, RunId,
+        RunMode, RunStatus, Scope, Status, StepId, StepRole, StepStatus, TargetId, TargetKind,
+        Wait, WorkspaceId, admission_order,
     };
-    use htui_core::store::{MemStore, StepFence, WriteStore as _};
+    use htui_core::store::{CasOutcome, MemStore, ReadStore as _, StepFence, WriteStore as _};
     use htui_store::{Backend, CacheStore, DATABASE_UNREACHABLE};
     use serde_json::json;
 
@@ -1020,5 +1041,176 @@ mod tests {
             }
         }
         cache.close().await;
+    }
+
+    /// MOD-44 M3 P46: sets box `id`'s declared tags to `tags` at its current edit version.
+    async fn declare(store: &MemStore, id: BoxId, tags: &[&str]) {
+        let row = store
+            .boxes()
+            .await
+            .expect("read")
+            .into_iter()
+            .find(|record| record.row.id == id)
+            .expect("the box is the user's")
+            .row;
+        let outcome = store
+            .edit_box(
+                id,
+                row.edit_version,
+                BoxEdit {
+                    declared_tags: Some(tags.iter().map(|tag| (*tag).to_owned()).collect()),
+                    quirks: None,
+                    executor: None,
+                },
+            )
+            .await
+            .expect("the box accepts the edit");
+        assert!(matches!(outcome, CasOutcome::Applied(_)), "{outcome:?}");
+    }
+
+    /// MOD-44 M3 P46: a mixed queue on the demo box, whose declared `gpu` is dropped (it keeps
+    /// its probed `rust`) and which declares `docker`. A probed `docker` target is bound to a
+    /// child box declaring only `gpu`; the `docker` items name it as their own target.
+    struct MixedQueue {
+        store: MemStore,
+        child: BoxId,
+        /// Local, untagged: ready here.
+        local_plain: ItemId,
+        /// Local, needs `gpu`: this box lacks it.
+        local_gpu: ItemId,
+        /// On the child, needs `gpu`: the child has it.
+        docker_gpu: ItemId,
+        /// On the child, needs `rust`: this box has it, the child lacks it.
+        docker_rust: ItemId,
+    }
+
+    async fn mixed_queue() -> MixedQueue {
+        let mut data = demo_data();
+        let local_plain = push_item(&mut data, ids::AGY_FIX_1, 40, Status::Open, &[]);
+        let docker_gpu = push_item(&mut data, ids::AGY_FIX_1, 41, Status::Open, &["gpu"]);
+        let docker_rust = push_item(&mut data, ids::AGY_FIX_1, 42, Status::Open, &["rust"]);
+        let local_gpu = push_item(&mut data, ids::AGY_FIX_1, 43, Status::Open, &["gpu"]);
+        let store = MemStore::from_demo(data);
+        let target = store
+            .create_target(NewTarget {
+                id: TargetId::new(),
+                name: "child docker".to_owned(),
+                kind: TargetKind::Docker,
+                locator: json!({}),
+            })
+            .await
+            .expect("the target is created");
+        let child = BoxId::new();
+        store
+            .attach_child_box(NewChildBox {
+                id: child,
+                parent: ids::BOX,
+                hostname: "child-box".to_owned(),
+                target: target.id,
+            })
+            .await
+            .expect("the demo box takes a child");
+        assert!(store.set_target_probed(target.id, Utc::now()));
+        declare(&store, ids::BOX, &["docker"]).await;
+        declare(&store, child, &["gpu"]).await;
+        for item in [docker_gpu, docker_rust] {
+            let row = store.item(item).await.expect("read").expect("the item");
+            store
+                .update_item(
+                    item,
+                    row.version,
+                    ItemPatch {
+                        target_id: Some(Some(target.id)),
+                        author_id: row.created_by,
+                        reason: "a queue case's target".to_owned(),
+                        ..ItemPatch::default()
+                    },
+                )
+                .await
+                .expect("the item's version is current");
+        }
+        resume(&store).await;
+        queue(&store, &[local_plain, docker_gpu, docker_rust, local_gpu]).await;
+        MixedQueue {
+            store,
+            child,
+            local_plain,
+            local_gpu,
+            docker_gpu,
+            docker_rust,
+        }
+    }
+
+    /// MOD-44 M3 P46: in a mixed local and `docker` queue the `Next` rows are exactly
+    /// `admission_order` over the ready entries, each read on its own target box: what `admit`
+    /// would admit.
+    #[tokio::test]
+    async fn next_is_exactly_what_admission_would_admit_in_a_mixed_queue() {
+        let fix = mixed_queue().await;
+
+        let overview = served(&Backend::memory(fix.store.clone())).await;
+
+        let entries = fix.store.queue_entries(ids::BOX).await.expect("read");
+        let scope = Scope {
+            workspace_id: WorkspaceId::default(),
+            project_ids: vec![ids::PROJECT_AGY],
+        };
+        let on_box = |items: [ItemId; 2], ready: Vec<ItemSummary>| -> Vec<ItemSummary> {
+            ready
+                .into_iter()
+                .filter(|row| items.contains(&row.id))
+                .collect()
+        };
+        let mut ready = on_box(
+            [fix.local_plain, fix.local_gpu],
+            fix.store.ready_items(&scope, ids::BOX).await.expect("read"),
+        );
+        ready.extend(on_box(
+            [fix.docker_gpu, fix.docker_rust],
+            fix.store
+                .ready_items(&scope, fix.child)
+                .await
+                .expect("read"),
+        ));
+        let admitted: HashSet<ItemId> = admission_order(&entries, &ready).into_iter().collect();
+        let next: HashSet<ItemId> = overview
+            .rows
+            .iter()
+            .filter(|(_, state)| *state == EntryState::Next)
+            .map(|(row, _)| row.entry.item_id)
+            .collect();
+        assert_eq!(next, admitted);
+        assert_eq!(
+            next,
+            HashSet::from([fix.local_plain, fix.docker_gpu]),
+            "the fixture is not vacuous"
+        );
+    }
+
+    /// MOD-44 M3 P46: a row's missing tags are read on its own target box.
+    #[tokio::test]
+    async fn missing_tags_are_named_per_the_items_box() {
+        let fix = mixed_queue().await;
+
+        let overview = served(&Backend::memory(fix.store.clone())).await;
+
+        let state_of = |item: ItemId| {
+            overview
+                .rows
+                .iter()
+                .find(|(row, _)| row.entry.item_id == item)
+                .map(|(_, state)| state.clone())
+                .expect("the item is listed")
+        };
+        assert_eq!(
+            state_of(fix.docker_rust),
+            EntryState::Escalated(Escalation::MissingTags(vec!["rust".to_owned()])),
+            "the child lacks `rust`, which this box has"
+        );
+        assert_eq!(
+            state_of(fix.local_gpu),
+            EntryState::Escalated(Escalation::MissingTags(vec!["gpu".to_owned()])),
+            "this box lacks `gpu`, which the child has"
+        );
     }
 }

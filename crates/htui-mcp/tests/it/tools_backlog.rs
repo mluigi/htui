@@ -160,6 +160,7 @@ impl Leased {
             workspace_id: None,
             item_id: Some(self.item),
             box_id: ids::BOX,
+            work_box_id: ids::BOX,
             user: ids::USER,
             fence: StepFence::Lease(self.owner),
             output_kind: Some(KIND.to_owned()),

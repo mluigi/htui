@@ -24,9 +24,10 @@ use super::launch::DockerLauncher;
 use super::{
     HELPER_PATH, HOME_DIR, LABEL_BOX, LABEL_RELAY, LABEL_ROLE, LABEL_RUN, LABEL_SERVER,
     LABEL_TARGET, ROLE_HOME, ROLE_RUN, RUN_ROOT, docker_failed, escape_controls, home_volume,
-    image_gone, never_probed, no_image, run_name,
+    image_gone, never_probed, no_helper, no_image, run_name,
 };
 use crate::placement::{MountedDir, RelayView, TargetSession};
+use crate::probe::ProbeEnv;
 use crate::target_channel::{ExecOutput, ExecSpec, StdinFrom, StdoutTo};
 
 /// How long one docker call of [`DockerHost`] may take. Nothing it runs pulls (`--pull never`),
@@ -113,6 +114,21 @@ pub struct DockerLocator {
 }
 
 impl DockerLocator {
+    /// The locator of a docker target on `image` (MOD-44 M3, P38).
+    #[must_use]
+    pub fn new(image: impl Into<String>) -> Self {
+        Self {
+            image: image.into(),
+        }
+    }
+
+    /// This locator as a target row stores it: `{"image": "<reference>"}`, which
+    /// [`of`](Self::of) reads back.
+    #[must_use]
+    pub fn to_value(&self) -> serde_json::Value {
+        serde_json::json!({ "image": self.image })
+    }
+
     /// `target`'s locator read as a docker one.
     ///
     /// # Errors
@@ -169,6 +185,15 @@ pub(crate) enum Started {
     NameInUse(String),
 }
 
+/// Where [`DockerHost::on_this_box`] finds the docker CLI.
+#[derive(Debug, Clone)]
+pub enum DockerProgram {
+    /// This CLI: a test's fake, or a docker that is not on the `PATH`.
+    At(DockerCli),
+    /// `docker` on this environment's `PATH` ([`DockerCli::locate`]).
+    OnPath(ProbeEnv),
+}
+
 /// The docker side of this box's docker targets: run containers and their volumes.
 #[derive(Debug, Clone)]
 pub struct DockerHost {
@@ -199,6 +224,39 @@ impl DockerHost {
             helper,
             sessions: None,
         }
+    }
+
+    /// The host for box `box_id` and server `server_id` as this process finds it (MOD-44 M3,
+    /// P39 step 4): its user [`HostUser::current`], its CLI from `docker`, and its helper this
+    /// process's own executable, canonical. The one place a worker's targets and a target's
+    /// probe find all three.
+    ///
+    /// # Errors
+    /// The sentence: [`not_linux`](super::not_linux) on any OS but Linux,
+    /// [`no_docker_cli`](super::no_docker_cli) when `docker` is [`DockerProgram::OnPath`] and
+    /// none is found there, or [`no_helper`] when this process's executable cannot be resolved.
+    pub async fn on_this_box(
+        box_id: BoxId,
+        server_id: impl Into<String>,
+        docker: DockerProgram,
+    ) -> Result<Self, String> {
+        let user = HostUser::current()?;
+        let cli = match docker {
+            DockerProgram::At(cli) => cli,
+            DockerProgram::OnPath(env) => DockerCli::locate(&env)
+                .await
+                .map_err(|err| err.to_string())?,
+        };
+        // A daemon answers `/proc/<pid>/exe` as a `(deleted)` path once its binary is replaced,
+        // so the helper is resolved now, while it is the binary this process runs.
+        // Off the async task (M3 review R1 E-L4): `canonicalize` walks the filesystem.
+        let helper = crate::contained::spawn_blocking(|| {
+            std::env::current_exe().and_then(std::fs::canonicalize)
+        })
+        .await
+        .map_err(|err| no_helper(&err.to_string()))?
+        .map_err(|err| no_helper(&err.to_string()))?;
+        Ok(Self::new(cli, box_id, server_id, user, helper))
     }
 
     /// This host, mounting `mounts` into every run container it makes (MOD-44 P24): the relay

@@ -11,7 +11,7 @@
 //! deferred until `PgStore` read latency has actually been measured against a populated database;
 //! until then the queue depth is bounded in practice by the keystrokes a user can produce.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -93,6 +93,7 @@ use crate::skills::{
     McpServerWrite, SkillWrite, SkillsSnapshot, StaleWhat,
 };
 use crate::stop_report::{ResumeWrite, StopTarget, StopWrite};
+use crate::target_settings::{self, TargetsSnapshot};
 use crate::templates::{self, TemplateBody, TemplatesSnapshot};
 use crate::ui::overlay::OverlayId;
 use crate::ui::tabs::TabId;
@@ -312,6 +313,12 @@ pub enum StoreRequest {
     /// (offline: `REGISTRY_ON_SERVER_ONLY`; a claim held). The `Settings > Boxes` section binds it
     /// to `p`, on this box only (MOD-7 milestone 2, D49).
     ProbeBox,
+    /// Probe one docker target of this box now (MOD-44 M3, P39): served by the agent runtime's
+    /// own task, one at a time per process; answered once with [`StoreReply::TargetProbed`], or
+    /// refused with [`StoreReply::Failed`] before anything spawns (offline:
+    /// `REGISTRY_ON_SERVER_ONLY`; an unregistered box; another target probe running; an unknown
+    /// or retired target; a kind other than docker; a target another machine manages).
+    ProbeTarget(htui_core::model::TargetId),
     /// Every box of this user, this box marked, and the effective probe spec (MOD-7 milestone 2,
     /// D45): answered with [`StoreReply::Boxes`]. Served in the loop, like the catalogue reads.
     Boxes,
@@ -676,6 +683,30 @@ pub enum StoreRequest {
         expected: DateTime<Utc>,
         /// The target; `None` inherits the Settings default.
         target: Option<htui_core::model::TargetId>,
+    },
+    /// Every non-retired target with its boxes, status, why, agents and login hints (MOD-44 M3,
+    /// P37): [`target_settings::snapshot`], answered with [`StoreReply::Targets`]. Offline it is
+    /// read from the mirror, marked offline.
+    Targets,
+    /// Add a docker target on an image, bound to a new container box of this box (MOD-44 M3,
+    /// P38): served by [`target_settings::serve`] over the writer and answered with
+    /// [`StoreReply::Targets`], the new row in `added`. A refused image or name, offline and
+    /// a refused attach (the target then deleted) are [`StoreReply::Failed`].
+    AddDockerTarget {
+        /// `target.name`, stored as given.
+        name: String,
+        /// The image reference, stored trimmed.
+        image: String,
+    },
+    /// Retire a target under compare-and-set on `target.updated_at` (MOD-44 M3, P41). Answered
+    /// with [`StoreReply::Targets`] when it applied and [`StoreReply::TargetsStale`] when the
+    /// token was spent or the target is gone; `target_in_use` and a target another machine
+    /// manages are [`StoreReply::Failed`].
+    RetireTarget {
+        /// The target, as a snapshot listed it.
+        id: htui_core::model::TargetId,
+        /// The `updated_at` the question was asked on.
+        expected: DateTime<Utc>,
     },
     /// This user's headless workers' log lines (MOD-122 M2 D10): `id > after`, oldest first, at
     /// most 2 000; `after: None` is the newest 2 000. Served in `try_serve` through
@@ -1839,6 +1870,7 @@ impl StoreRequest {
             Self::EditHelp { .. } => EDIT_HELP,
             Self::ProbeAgents => "probe_agents",
             Self::ProbeBox => "probe_box",
+            Self::ProbeTarget(_) => crate::agent_worker::PROBE_TARGET,
             // The four of `box_settings::REQUEST_NAMES`, in that order (MOD-7 milestone 2, D46;
             // MOD-51 D4; MOD-122 M2 F9).
             Self::Boxes => "boxes",
@@ -1891,6 +1923,10 @@ impl StoreRequest {
             Self::NewProject { .. } => "new_project",
             Self::TargetChoices(..) => "target_choices",
             Self::SetWorkspaceTarget { .. } => "set_workspace_target",
+            // The three of `target_settings::REQUEST_NAMES`, in that order (MOD-44 M3).
+            Self::Targets => "targets",
+            Self::AddDockerTarget { .. } => "add_docker_target",
+            Self::RetireTarget { .. } => "retire_target",
             Self::WorkerLogs { .. } => "worker_logs",
             Self::Activity { .. } => "activity",
             Self::SweepRetention => "sweep_retention",
@@ -2433,6 +2469,9 @@ pub enum StoreReply {
     /// What one box probe did (MOD-7 D13): one per box probe, at the requester's address or
     /// [`UNSOLICITED`].
     BoxProbed(crate::agent_worker::BoxProbeReport),
+    /// What one target probe did (MOD-44 M3, P39): the one answer to
+    /// [`StoreRequest::ProbeTarget`] once its task was spawned, failures included.
+    TargetProbed(Box<crate::agent_worker::TargetProbeReport>),
     /// This user's boxes, freshly read: the answer to [`StoreRequest::Boxes`] and to every box
     /// or probe spec write that applied (MOD-7 milestone 2, D46; MOD-51 D4).
     Boxes(Box<BoxesSnapshot>),
@@ -2583,6 +2622,12 @@ pub enum StoreReply {
         /// The sentence.
         reason: String,
     },
+    /// The targets, freshly read (MOD-44 M3, P37): the answer to [`StoreRequest::Targets`] and to
+    /// every target write that applied.
+    Targets(Box<TargetsSnapshot>),
+    /// A retire missed its token or its target is gone (MOD-44 M3, P41): the targets as they are
+    /// now, for the question to close against.
+    TargetsStale(Box<TargetsSnapshot>),
     /// The answer to [`StoreRequest::WorkerLogs`] (MOD-122 M2 D10): rows oldest first, empty
     /// offline.
     WorkerLogs(Vec<WorkerLogLine>),
@@ -3319,12 +3364,12 @@ async fn try_serve(backend: &Backend, request: &StoreRequest) -> StoreResult<Sto
             events: backend.step_events(*step).await?,
         },
         // The six chat requests (MOD-55's help among them) need the worker loop's own state (the
-        // live sessions), and the two probes, the preview, the three install requests, MOD-179's
-        // two tool install ones and its latest-version read, MOD-21's four login ones, MOD-22's
-        // delivery, MOD-66's tool-paths write, MOD-10 M4's provider and scope checks and MOD-117's
-        // catalogue update (it reads the network) need the
-        // runtime that owns their tasks (or its cache), so all twenty-four are served ahead of
-        // this function, exactly as `ApplyMigrations` is.
+        // live sessions), and the three probes (MOD-44 M3's target probe among them), the
+        // preview, the three install requests, MOD-179's two tool install ones and its
+        // latest-version read, MOD-21's four login ones, MOD-22's delivery, MOD-66's tool-paths
+        // write, MOD-10 M4's provider and scope checks and MOD-117's catalogue update (it reads
+        // the network) need the runtime that owns their tasks (or its cache), so all twenty-five
+        // are served ahead of this function, exactly as `ApplyMigrations` is.
         // One of them that reaches here at all belongs to a caller with no runtime — the test
         // harness without one — and saying so is more use than a panic.
         StoreRequest::PromptPreview { .. }
@@ -3336,6 +3381,7 @@ async fn try_serve(backend: &Backend, request: &StoreRequest) -> StoreResult<Sto
         | StoreRequest::EditHelp { .. }
         | StoreRequest::ProbeAgents
         | StoreRequest::ProbeBox
+        | StoreRequest::ProbeTarget(_)
         | StoreRequest::InstallPlan { .. }
         | StoreRequest::InstallConfirm { .. }
         | StoreRequest::InstallCancel
@@ -3505,6 +3551,12 @@ async fn try_serve(backend: &Backend, request: &StoreRequest) -> StoreResult<Sto
         | StoreRequest::SetWorkspaceTarget { .. } => {
             workspace_setup::serve(backend, request).await?
         }
+        // MOD-44 M3 P37, P38, P41: the Targets section's read, add and retire. The read answers
+        // offline from the mirror; the writes go through the writer, so offline they are refused
+        // before any write, and the `?` keeps `go_offline` working for an `Unreachable`.
+        StoreRequest::Targets
+        | StoreRequest::AddDockerTarget { .. }
+        | StoreRequest::RetireTarget { .. } => target_settings::serve(backend, request).await?,
         // MOD-122 M2 D10, blueprint F5/F11: one read, inline. Offline answers empty (the tab
         // merges it, adding nothing); the `?` keeps `go_offline` working for an `Unreachable`.
         StoreRequest::WorkerLogs { after } => {
@@ -3928,6 +3980,10 @@ async fn scope_row_ref(
 ///
 /// The box row is read first, so a refused `box_info` costs no item read; it answers `Failed`
 /// like every other arm.
+///
+/// MOD-44 M3 P46: online, a row that needs a tag is judged on its target box, the box the
+/// cascade of a start from the scope's workspace runs it on ([`missing_elsewhere`]). Offline (no
+/// writer) every row is judged on this box, as before: the mirror cannot resolve graphs.
 async fn read_items(
     backend: &Backend,
     scope: &Scope,
@@ -3942,20 +3998,98 @@ async fn read_items(
         ready: Some(true),
         ..filter.clone()
     };
-    Ok(runnable_here(
-        backend.items(scope, &filter).await?,
-        info.as_ref(),
-    ))
+    let rows = backend.items(scope, &filter).await?;
+    let elsewhere = match (backend.writer(), info.as_ref()) {
+        (Some(writer), Some(info)) => {
+            missing_elsewhere(backend, &writer, scope, info.box_id, &rows).await?
+        }
+        _ => HashMap::new(),
+    };
+    Ok(runnable_here(rows, info.as_ref(), &elsewhere))
 }
 
-/// The rows `info` has every required tag for, in the store's order; `None` has no tags
-/// (MOD-13 D2, the capability half of `MemStore::ready_items`).
-fn runnable_here(rows: Vec<ItemSummary>, info: Option<&BoxInfo>) -> Vec<ItemSummary> {
+/// MOD-44 M3 P46: for each row of `rows` that needs a tag and whose work runs on a box other
+/// than `here`, the tags of it that box lacks: one `missing_tags_of` per such box (M3 review R1
+/// E-L1), the read the queue overlay makes, and all of the row's tags for a box that read
+/// gone. Rows that need no tag are not resolved. A cascade that does not resolve, a box whose
+/// read fails and a row its box's read leaves out are judged on `here`, as `target_boxes`
+/// answers a failed cascade.
+async fn missing_elsewhere(
+    backend: &Backend,
+    writer: &Writer,
+    scope: &Scope,
+    here: BoxId,
+    rows: &[ItemSummary],
+) -> StoreResult<HashMap<ItemId, Vec<String>>> {
+    let tagged: Vec<ItemId> = rows
+        .iter()
+        .filter(|row| !row.required_tags.is_empty())
+        .map(|row| row.id)
+        .collect();
+    if tagged.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let app = backend.app_settings().await?;
+    let workspace = (!scope.workspace_id.as_uuid().is_nil()).then_some(scope.workspace_id);
+    let boxes = match htui_orch::target::resolve::target_boxes(
+        writer,
+        &htui_worker::HostGraphs(backend.clone()),
+        &app,
+        here,
+        workspace,
+        &tagged,
+    )
+    .await
+    {
+        Ok(boxes) => boxes,
+        Err(error) => {
+            tracing::debug!(%error, "ready here: the targets did not resolve; judged on this box");
+            return Ok(HashMap::new());
+        }
+    };
+    let mut moved: BTreeMap<BoxId, Vec<ItemId>> = BTreeMap::new();
+    for (item, on) in boxes {
+        if on != here {
+            moved.entry(on).or_default().push(item);
+        }
+    }
+    let mut missing = HashMap::new();
+    for (on, items) in moved {
+        match backend.missing_tags_of(&items, on).await {
+            Ok(tags) => missing.extend(tags),
+            // The box is gone: it has no tags, so each row lacks every tag it needs.
+            Err(StoreError::NotFound { .. }) => missing.extend(
+                rows.iter()
+                    .filter(|row| items.contains(&row.id))
+                    .map(|row| (row.id, row.required_tags.clone())),
+            ),
+            Err(error) => {
+                tracing::debug!(
+                    %error,
+                    %on,
+                    "ready here: the target box's tags did not read; judged on this box"
+                );
+            }
+        }
+    }
+    Ok(missing)
+}
+
+/// The rows whose box has every required tag, in the store's order (MOD-13 D2, the capability
+/// half of `MemStore::ready_items`): a row in `elsewhere` (MOD-44 M3 P46) runs on another box
+/// and maps to the tags that box lacks, so it is runnable when they are none; any other is
+/// judged on `info`, this box, where `None` has no tags.
+fn runnable_here(
+    rows: Vec<ItemSummary>,
+    info: Option<&BoxInfo>,
+    elsewhere: &HashMap<ItemId, Vec<String>>,
+) -> Vec<ItemSummary> {
     rows.into_iter()
-        .filter(|row| {
-            row.required_tags.iter().all(|tag| {
+        .filter(|row| match elsewhere.get(&row.id) {
+            Some(missing) => missing.is_empty(),
+            None => row.required_tags.iter().all(|tag| {
                 info.is_some_and(|b| b.probed_tags.contains(tag) || b.declared_tags.contains(tag))
-            })
+            }),
         })
         .collect()
 }
@@ -4676,6 +4810,7 @@ pub(crate) fn spawn_with_concepts(
                         | StoreRequest::EditHelp { .. }
                         | StoreRequest::ProbeAgents
                         | StoreRequest::ProbeBox
+                        | StoreRequest::ProbeTarget(_)
                         | StoreRequest::InstallPlan { .. }
                         | StoreRequest::InstallConfirm { .. }
                         | StoreRequest::InstallCancel
@@ -6904,12 +7039,25 @@ mod tests {
             declared_tags: vec!["rust".to_owned()],
             settings: Value::Null,
         };
+        let here = HashMap::new();
         assert_eq!(
-            keys(runnable_here(rows.clone(), Some(&info))),
+            keys(runnable_here(rows.clone(), Some(&info), &here)),
             ["C", "A", "B"],
             "probed and declared tags both count; store order is kept"
         );
-        assert_eq!(keys(runnable_here(rows, None)), ["A"]);
+        assert_eq!(keys(runnable_here(rows.clone(), None, &here)), ["A"]);
+        // MOD-44 M3 P46: a row whose work runs on another box is judged on the tags that box
+        // lacks (M3 review R1 E-L1: `missing_tags_of`'s answer).
+        let elsewhere = HashMap::from([
+            (rows[0].id, vec!["gpu".to_owned()]),
+            (rows[3].id, Vec::new()),
+        ]);
+        assert_eq!(
+            keys(runnable_here(rows.clone(), Some(&info), &elsewhere)),
+            ["A", "B", "D"],
+            "C's box lacks `gpu`, D's has `cuda`"
+        );
+        assert_eq!(keys(runnable_here(rows, None, &elsewhere)), ["A", "D"]);
     }
 
     #[tokio::test]
@@ -8194,6 +8342,20 @@ mod tests {
         }
     }
 
+    /// MOD-44 M3 P39: the target probe is named, and a build with no runtime refuses it.
+    #[tokio::test]
+    async fn probe_target_is_named_and_refused_without_a_runtime() {
+        let request = StoreRequest::ProbeTarget(htui_core::model::TargetId::new());
+        assert_eq!(request.name(), "probe_target");
+        match serve(&demo(), &request).await {
+            StoreReply::Failed { request, message } => {
+                assert_eq!(request, "probe_target");
+                assert_eq!(message, "no agent runtime in this build");
+            }
+            other => panic!("a target probe with no runtime is refused, not served: {other:?}"),
+        }
+    }
+
     /// `R-NF-3` for the box probe: its version children may each take `version_timeout`, and the
     /// loop must serve everything else while they run. The fake tool sleeps, so the probe is
     /// provably still in flight when `BoxInfo` is answered (H-7: a fake `PATH`, fixed hardware).
@@ -8730,6 +8892,49 @@ mod tests {
         .name();
         assert_eq!(choices, "run_on_choices");
         assert!(!box_settings::REQUEST_NAMES.contains(&choices));
+    }
+
+    /// The three target requests are named exactly as `target_settings::REQUEST_NAMES` lists
+    /// them, so the section's `Failed` match and the worker cannot drift apart (MOD-44 M3).
+    #[test]
+    fn target_requests_are_named_as_target_settings_lists_them() {
+        assert_eq!(
+            [
+                StoreRequest::Targets.name(),
+                StoreRequest::AddDockerTarget {
+                    name: String::new(),
+                    image: String::new(),
+                }
+                .name(),
+                StoreRequest::RetireTarget {
+                    id: htui_core::model::TargetId::new(),
+                    expected: Utc::now(),
+                }
+                .name(),
+            ],
+            target_settings::REQUEST_NAMES
+        );
+    }
+
+    /// MOD-44 M3 P38: an add offline is refused before any read, by name.
+    #[tokio::test]
+    async fn try_serve_refuses_an_add_offline() {
+        let root = tempfile::tempdir().expect("a throwaway config root");
+        let cache = CacheStore::open(root.path(), "targets-offline", PgStore::schema_version())
+            .await
+            .expect("a fresh mirror");
+        let backend = Backend::Offline {
+            cache,
+            since: Some(Utc::now()),
+        };
+        let request = StoreRequest::AddDockerTarget {
+            name: "dev".to_owned(),
+            image: "img:1".to_owned(),
+        };
+        match try_serve(&backend, &request).await {
+            Err(StoreError::Unreachable(message)) => assert_eq!(message, DATABASE_UNREACHABLE),
+            other => panic!("offline, the add is unreachable: {other:?}"),
+        }
     }
 
     /// The three agent registry requests are named exactly as `agent_settings::REQUEST_NAMES`
@@ -10154,6 +10359,7 @@ mod tests {
             workspace_id: None,
             item_id: None,
             box_id: ids::BOX,
+            work_box_id: ids::BOX,
             user: ids::USER,
             fence: htui_core::store::StepFence::Unleased,
             output_kind: None,

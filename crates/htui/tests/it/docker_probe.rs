@@ -149,5 +149,19 @@ async fn a_probe_through_the_real_htui_fills_a_linux_child_box() {
             .status_with(&[TargetKind::Docker], Some(&record.row), Some(&host_row)),
         TargetStatus::Ready
     );
-    assert_eq!(fake.status(&probe_name(target.id)), None);
+    // The probe container's name carries a suffix of its own (MOD-44 R1 S-M2).
+    let created = fake
+        .calls()
+        .into_iter()
+        .find(|call| call.first().map(String::as_str) == Some("run"))
+        .and_then(|call| {
+            let at = call.iter().position(|arg| arg == "--name")?;
+            call.get(at + 1).cloned()
+        })
+        .expect("the probe created its container");
+    assert!(
+        created.starts_with(&format!("{}-", probe_name(target.id))),
+        "{created}"
+    );
+    assert_eq!(fake.status(&created), None);
 }

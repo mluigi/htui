@@ -1,8 +1,9 @@
 //! The graph source over any host (MOD-4 plan D155, MOD-41 plan D6).
 
 use htui_core::model::{
-    Agent, AgentBox, AgentId, BoundCommand, BoundEnvPreset, BoundMcp, BoundSkill, BoxId, ItemId,
-    PhaseAgent, PhaseId, ProjectId, PromptTemplate, ResolveScope, ResolvedGraph, StepGraphId,
+    Agent, AgentBox, AgentId, BoundCommand, BoundEnvPreset, BoundMcp, BoundSkill, BoxId,
+    BoxProfile, ItemId, PhaseAgent, PhaseId, ProjectId, PromptTemplate, ResolveScope,
+    ResolvedGraph, StepGraphId,
 };
 use htui_core::store::Result as StoreResult;
 use htui_orch::GraphSource;
@@ -71,5 +72,10 @@ impl<H: htui_core::store::WorkerHost> GraphSource for HostGraphs<H> {
 
     async fn missing_tags(&self, item: ItemId, box_id: BoxId) -> StoreResult<Vec<String>> {
         self.0.missing_tags(item, box_id).await
+    }
+
+    /// MOD-44 M3 P48: a driven run's target box, for its prompt's `box` section.
+    async fn box_profile(&self, id: BoxId) -> StoreResult<Option<BoxProfile>> {
+        self.0.box_profile(id).await
     }
 }

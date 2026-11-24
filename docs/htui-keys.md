@@ -166,6 +166,12 @@ edit = ["e", "enter"]  # edit
 [settings.catalogue]
 update = ["U"]  # update
 
+[settings.targets]
+probe      = ["p"]              # probe
+retire     = ["d"]              # retire
+next_field = ["tab", "down"]    # next field
+prev_field = ["backtab", "up"]  # previous field
+
 [settings.memory]
 body          = ["b"]              # edit body
 all           = ["a"]              # all states

@@ -43,7 +43,8 @@ use htui_agent::docker::cli::DockerCli;
 use htui_agent::docker::container::{DockerHost, HostUser, RELAY_SOCKET, SessionMounts};
 use htui_agent::docker::probe::{ProbeRequest, probe_target, record_probe};
 use htui_agent::docker::{
-    HELPER_PATH, RUN_ROOT, helper_cannot_run, home_volume, probe_name, run_name,
+    HELPER_PATH, LABEL_ROLE, LABEL_TARGET, ROLE_PROBE, RUN_ROOT, helper_cannot_run, home_volume,
+    run_name,
 };
 use htui_agent::launch::ResolvedLaunch;
 use htui_core::fixtures::ids;
@@ -118,6 +119,30 @@ fn docker_or_skip(case: &str) -> Option<PathBuf> {
     }
 }
 
+/// The ids of `target`'s probe containers, found by their labels: each probe names its container
+/// apart (`htui-probe-<id>-<suffix>`, MOD-44 M3 R1 S-M2), so no fixed name finds it.
+fn probe_containers(program: &Path, target: TargetId) -> Vec<String> {
+    let Ok(out) = Command::new(program)
+        .args([
+            "ps",
+            "-aq",
+            "--filter",
+            &format!("label={LABEL_ROLE}={ROLE_PROBE}"),
+            "--filter",
+            &format!("label={LABEL_TARGET}={target}"),
+        ])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+    else {
+        return Vec::new();
+    };
+    String::from_utf8_lossy(&out.stdout)
+        .split_whitespace()
+        .map(str::to_owned)
+        .collect()
+}
+
 /// Whether docker has a container `name`.
 fn has_container(program: &Path, name: &str) -> bool {
     Command::new(program)
@@ -130,7 +155,7 @@ fn has_container(program: &Path, name: &str) -> bool {
 }
 
 /// A probed host, a docker target on `image` with a child box under it, and the demo registry's
-/// agents. Dropping it removes the probe container and the home volume.
+/// agents. Dropping it removes its probe containers and the home volume.
 struct Rig {
     scratch: tempfile::TempDir,
     program: PathBuf,
@@ -241,12 +266,17 @@ impl Rig {
 
 impl Drop for Rig {
     fn drop(&mut self) {
-        let probe = probe_name(self.target);
-        let home = home_volume(self.target);
-        for args in [
-            &["rm", "-f", probe.as_str()][..],
-            &["volume", "rm", "-f", home.as_str()],
-        ] {
+        let mut calls: Vec<Vec<String>> = probe_containers(&self.program, self.target)
+            .into_iter()
+            .map(|id| vec!["rm".into(), "-f".into(), id])
+            .collect();
+        calls.push(vec![
+            "volume".into(),
+            "rm".into(),
+            "-f".into(),
+            home_volume(self.target),
+        ]);
+        for args in calls {
             let _ = Command::new(&self.program)
                 .args(args)
                 .stdin(Stdio::null())
@@ -278,7 +308,7 @@ async fn a_glibc_image_with_git_probes_to_a_linux_child_box() {
         probe.image_digest
     );
     assert_eq!(probe.report.os_family, OsFamily::Linux);
-    assert!(!has_container(&rig.program, &probe_name(rig.target)));
+    assert!(probe_containers(&rig.program, rig.target).is_empty());
 
     let summary = record_probe(
         &rig.store,
@@ -343,7 +373,7 @@ async fn a_musl_image_fails_with_helper_cannot_run() {
         err.starts_with(head) && err.ends_with(tail) && err.len() > shape.len() - 1,
         "{err}"
     );
-    assert!(!has_container(&rig.program, &probe_name(rig.target)));
+    assert!(probe_containers(&rig.program, rig.target).is_empty());
 }
 
 // -- MOD-44 M2 T11: an agent in the container reaches this box's relay -------------------------
@@ -360,6 +390,7 @@ fn scope() -> ToolScope {
         workspace_id: None,
         item_id: None,
         box_id: ids::BOX,
+        work_box_id: ids::BOX,
         user: ids::USER,
         fence: StepFence::Unleased,
         output_kind: None,
@@ -655,4 +686,99 @@ async fn a_mismatched_relay_version_exits_3_in_the_container() {
     assert_eq!(hello.token, token.as_str());
 
     host.remove_run(run).await.expect("the run is removed");
+}
+
+/// MOD-44 M3 P39 from the TUI: `StoreRequest::ProbeTarget` through the shell and the agent
+/// runtime probes a glibc image with `git` to ready, and the status line says so.
+///
+/// The runtime mounts this process's own executable as the helper (`DockerHost::on_this_box`),
+/// which under `cargo test` is the test binary; the docker the runtime drives is a wrapper that
+/// swaps that bind's source for this build's `htui`, then runs the real CLI.
+#[tokio::test]
+#[ignore = "needs a docker daemon; run on a host with docker"]
+async fn tui_probe_of_a_real_image_is_ready() {
+    use htui::agent_worker::AgentRuntime;
+    use htui::app::Action;
+    use htui::store_worker::StoreRequest;
+    use htui::testkit::Harness;
+    use htui_agent::registry::DriverFactory;
+
+    let _turn = ONE_AT_A_TIME.lock().await;
+    let Some(program) = docker_or_skip("tui_probe_of_a_real_image_is_ready") else {
+        return;
+    };
+    let image = image_from(IMAGE_VAR, DEFAULT_IMAGE);
+    // The harness awaits a probe for 30 s at most, so a pull happens here, before it.
+    let present = Command::new(&program)
+        .args(["image", "inspect", image.as_str()])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success());
+    if !present {
+        let pulled = Command::new(&program)
+            .args(["pull", image.as_str()])
+            .stdin(Stdio::null())
+            .status()
+            .expect("docker pull runs");
+        assert!(pulled.success(), "docker pull {image}: {pulled}");
+    }
+    let rig = Rig::new(program, image).await;
+    let exe = std::env::current_exe()
+        .and_then(std::fs::canonicalize)
+        .expect("this test's executable");
+    let wrapper = rig.scratch.path().join("docker");
+    crate::write_executable::write_executable(
+        &wrapper,
+        format!(
+            "#!/bin/sh\nfor arg in \"$@\"; do\n  shift\n  case $arg in\n    *'src={exe}'*) \
+             arg=$(printf '%s\\n' \"$arg\" | sed 's|src={exe}|src={HTUI}|') ;;\n  esac\n  set -- \
+             \"$@\" \"$arg\"\ndone\nexec '{docker}' \"$@\"\n",
+            exe = exe.display(),
+            docker = rig.program.display()
+        ),
+    );
+
+    let mut harness = Harness::over(rig.store.clone())
+        .with_agent_runtime(AgentRuntime::new(DriverFactory::new()))
+        .with_docker_cli(DockerCli::at(&wrapper));
+    harness.drive().await;
+    harness
+        .app()
+        .update(Action::Store(StoreRequest::ProbeTarget(rig.target)));
+    harness.drive_to_end().await;
+
+    let status = harness.app().status.clone().unwrap_or_default();
+    assert!(
+        status.starts_with("target live image probed: ready"),
+        "{status:?}"
+    );
+    let target = htui_core::store::ReadStore::target(&rig.store, rig.target)
+        .await
+        .expect("the target");
+    assert_eq!(target.probe_error, None);
+    assert!(
+        target
+            .image_digest
+            .as_deref()
+            .is_some_and(|digest| digest.starts_with("sha256:")),
+        "{:?}",
+        target.image_digest
+    );
+    let record = rig
+        .store
+        .boxes()
+        .await
+        .expect("boxes")
+        .into_iter()
+        .find(|record| record.row.id == rig.child)
+        .expect("the child is listed");
+    assert_eq!(record.row.os_family, Some(OsFamily::Linux));
+    assert!(
+        record.tools.iter().any(|tool| tool.name == "git"),
+        "{:?}",
+        record.tools
+    );
+    assert!(probe_containers(&rig.program, rig.target).is_empty());
 }

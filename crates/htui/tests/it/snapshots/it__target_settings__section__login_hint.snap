@@ -1,0 +1,21 @@
+---
+source: crates/htui/tests/it/target_settings.rs
+assertion_line: 1269
+expression: frame
+---
+▌dev  docker  ready           kind            docker
+ this box  local  ready       image           img:1
+                              digest          sha256:0123456789ab
+                              status          ready
+                              why             ready · probed 3h
+                              container       dev
+                              parent          DESKTOP-HTUI (this box)
+                              last probe      <time>
+                              agents          claude unauthenticated
+                              logins          claude run:
+                              docker run --rm -it --user 1000:1000 -e HOME=/home/htui -v
+                              htui-home-01234567-89ab-4def-8123-456789abcdef:/home/htui --entrypoint
+                              sh img:1 -l
+                                              then log in to claude there as its vendor documents
+                              collect asks    per project: collect_confirm_paths in Settings ›
+                                              Prompt
