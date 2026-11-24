@@ -1,0 +1,28 @@
+---
+source: crates/htui/tests/it/workspaces_requirement_new.rs
+expression: frame
+---
+Platform   ¹Workspaces  ²Backlog  ³Skills  ⁴Settings       4 waiting ·  F1  keys
+╭─ Workspaces ─────────────────────────╮╭─ Platform ‹ components  requirements ╮
+│╭ new requirement · Platform ────────────────────────────────────────────────╮│
+││ describe › rewrite › review                                                ││
+││                                                                            ││
+││ What must be true across the workspace?                                    ││
+││ › Runs pause                                                               ││
+││                                                                            ││
+││ for ‹ workspace-wide ›                                                     ││
+││                                                                            ││
+││                                                                            ││
+││                                                                            ││
+││                                                                            ││
+││                                                                            ││
+││                                                                            ││
+││                                                                            ││
+││                                                                            ││
+││                                                                            ││
+││                                                                            ││
+││                                                                            ││
+││                                                                            ││
+││                                                                            ││
+│╰ Enter rewrite · ↑/↓ scope · F11 maximise · Esc close ──────────────────────╯│
+╰──────────────────────────────────────╯╰─v graph · a area · N new · e amend …─╯

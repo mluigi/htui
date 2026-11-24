@@ -366,11 +366,12 @@ impl core::fmt::Debug for NewRequirementModal {
     }
 }
 
-/// The first line of `body`, trimmed.
+/// The first line of `body` that says something, trimmed: a rewritten body's `# Must` heading
+/// is skipped for the line under it.
 fn first_line(body: &str) -> String {
     body.lines()
         .map(str::trim)
-        .find(|line| !line.is_empty())
+        .find(|line| !line.is_empty() && !line.starts_with('#'))
         .unwrap_or_default()
         .to_owned()
 }
@@ -1377,9 +1378,15 @@ impl NewRequirementModal {
             Some(ScopeChoice::Project(_)) => "What must this project do?",
             Some(ScopeChoice::Workspace) | None => "What must be true across the workspace?",
         };
+        let mut field = vec![Span::styled("\u{203a} ", theme.dim)];
+        field.extend(
+            self.describe
+                .line(area.width.saturating_sub(2), true, theme)
+                .spans,
+        );
         let mut lines = vec![
             Line::styled(question, theme.title),
-            self.describe.line(area.width, true, theme),
+            Line::from(field),
             Line::default(),
         ];
         let mut picker = vec![Span::styled("for ", theme.dim)];

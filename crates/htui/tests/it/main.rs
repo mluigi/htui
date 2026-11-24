@@ -79,6 +79,7 @@ mod worker_pg;
 mod workspaces_components;
 mod workspaces_create;
 mod workspaces_manage;
+mod workspaces_requirement_new;
 mod workspaces_requirements;
 mod workspaces_requirements_pg;
 mod workspaces_tab;
