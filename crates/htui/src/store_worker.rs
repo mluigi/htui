@@ -11,7 +11,7 @@
 //! deferred until `PgStore` read latency has actually been measured against a populated database;
 //! until then the queue depth is bounded in practice by the keystrokes a user can produce.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -3980,6 +3980,10 @@ async fn scope_row_ref(
 ///
 /// The box row is read first, so a refused `box_info` costs no item read; it answers `Failed`
 /// like every other arm.
+///
+/// MOD-44 M3 P46: online, a row that needs a tag is judged on its target box, the box the
+/// cascade of a start from the scope's workspace runs it on ([`target_tags`]). Offline (no
+/// writer) every row is judged on this box, as before: the mirror cannot resolve graphs.
 async fn read_items(
     backend: &Backend,
     scope: &Scope,
@@ -3994,20 +3998,87 @@ async fn read_items(
         ready: Some(true),
         ..filter.clone()
     };
-    Ok(runnable_here(
-        backend.items(scope, &filter).await?,
-        info.as_ref(),
-    ))
+    let rows = backend.items(scope, &filter).await?;
+    let elsewhere = match (backend.writer(), info.as_ref()) {
+        (Some(writer), Some(info)) => {
+            target_tags(backend, &writer, scope, info.box_id, &rows).await?
+        }
+        _ => HashMap::new(),
+    };
+    Ok(runnable_here(rows, info.as_ref(), &elsewhere))
 }
 
-/// The rows `info` has every required tag for, in the store's order; `None` has no tags
-/// (MOD-13 D2, the capability half of `MemStore::ready_items`).
-fn runnable_here(rows: Vec<ItemSummary>, info: Option<&BoxInfo>) -> Vec<ItemSummary> {
+/// MOD-44 M3 P46: for each row of `rows` that needs a tag and whose work runs on a box other
+/// than `here`, that box's tags (probed and declared, from the writer's `boxes`; none for a box
+/// it does not list). Rows that need no tag are not resolved. A cascade that does not resolve is judged on
+/// `here`, as `target_boxes` answers it.
+async fn target_tags(
+    backend: &Backend,
+    writer: &Writer,
+    scope: &Scope,
+    here: BoxId,
+    rows: &[ItemSummary],
+) -> StoreResult<HashMap<ItemId, Vec<String>>> {
+    let tagged: Vec<ItemId> = rows
+        .iter()
+        .filter(|row| !row.required_tags.is_empty())
+        .map(|row| row.id)
+        .collect();
+    if tagged.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let app = backend.app_settings().await?;
+    let workspace = (!scope.workspace_id.as_uuid().is_nil()).then_some(scope.workspace_id);
+    let boxes = match htui_orch::target::resolve::target_boxes(
+        writer,
+        &htui_worker::HostGraphs(backend.clone()),
+        &app,
+        here,
+        workspace,
+        &tagged,
+    )
+    .await
+    {
+        Ok(boxes) => boxes,
+        Err(error) => {
+            tracing::debug!(%error, "ready here: the targets did not resolve; judged on this box");
+            return Ok(HashMap::new());
+        }
+    };
+    if boxes.values().all(|on| *on == here) {
+        return Ok(HashMap::new());
+    }
+    let tags: HashMap<BoxId, Vec<String>> = WriteStore::boxes(writer)
+        .await?
+        .into_iter()
+        .map(|record| {
+            let row = record.row;
+            let mut tags = row.probed_tags;
+            tags.extend(row.declared_tags);
+            (row.id, tags)
+        })
+        .collect();
+    Ok(boxes
+        .into_iter()
+        .filter(|(_, on)| *on != here)
+        .map(|(item, on)| (item, tags.get(&on).cloned().unwrap_or_default()))
+        .collect())
+}
+
+/// The rows whose box has every required tag, in the store's order (MOD-13 D2, the capability
+/// half of `MemStore::ready_items`): a row in `elsewhere` (MOD-44 M3 P46) is judged on the tags
+/// it maps to, its target box's, and any other on `info`, this box, where `None` has no tags.
+fn runnable_here(
+    rows: Vec<ItemSummary>,
+    info: Option<&BoxInfo>,
+    elsewhere: &HashMap<ItemId, Vec<String>>,
+) -> Vec<ItemSummary> {
     rows.into_iter()
-        .filter(|row| {
-            row.required_tags.iter().all(|tag| {
+        .filter(|row| match elsewhere.get(&row.id) {
+            Some(tags) => row.required_tags.iter().all(|tag| tags.contains(tag)),
+            None => row.required_tags.iter().all(|tag| {
                 info.is_some_and(|b| b.probed_tags.contains(tag) || b.declared_tags.contains(tag))
-            })
+            }),
         })
         .collect()
 }
@@ -6957,12 +7028,24 @@ mod tests {
             declared_tags: vec!["rust".to_owned()],
             settings: Value::Null,
         };
+        let here = HashMap::new();
         assert_eq!(
-            keys(runnable_here(rows.clone(), Some(&info))),
+            keys(runnable_here(rows.clone(), Some(&info), &here)),
             ["C", "A", "B"],
             "probed and declared tags both count; store order is kept"
         );
-        assert_eq!(keys(runnable_here(rows, None)), ["A"]);
+        assert_eq!(keys(runnable_here(rows.clone(), None, &here)), ["A"]);
+        // MOD-44 M3 P46: a row whose work runs on another box is judged on that box's tags.
+        let elsewhere = HashMap::from([
+            (rows[0].id, vec!["rust".to_owned()]),
+            (rows[3].id, vec!["cuda".to_owned()]),
+        ]);
+        assert_eq!(
+            keys(runnable_here(rows.clone(), Some(&info), &elsewhere)),
+            ["A", "B", "D"],
+            "C's box lacks `gpu`, D's has `cuda`"
+        );
+        assert_eq!(keys(runnable_here(rows, None, &elsewhere)), ["A", "D"]);
     }
 
     #[tokio::test]
