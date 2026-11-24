@@ -328,7 +328,8 @@ impl<S: TargetReads + ?Sized> TargetReads for Cached<'_, S> {
 pub struct ReadyOnTargets {
     /// The entries that are ready, each on its own target box, in `ready_items`' order.
     pub ready: Vec<ItemSummary>,
-    /// The box each entry's work runs on: every entry has an answer.
+    /// The box each entry is judged on: its target box for an entry that needs a tag, and `here`
+    /// for one that needs none (its answer is the same on every box). Every entry has an answer.
     pub boxes: BTreeMap<ItemId, BoxId>,
 }
 

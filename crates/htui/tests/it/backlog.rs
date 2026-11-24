@@ -2490,8 +2490,8 @@ async fn ready_here_lists_a_docker_item_only_its_child_can_start() {
 
 /// MOD-44 M3 P46, M3 review R1 E-C1: offline (no writer) "ready here" resolves no target and
 /// judges every row on this box, as before P46. An item needing `cuda`, which this box lacks,
-/// filed for a `docker` target (whose child would declare it online) is not listed, the chip
-/// reads as online, and `F` lists it again.
+/// filed for a target other than this box's (an id the mirror holds no row for: offline nothing
+/// reads it) is not listed, the chip reads as online, and `F` lists it again.
 #[tokio::test]
 async fn offline_ready_here_judges_a_docker_item_on_this_box() {
     let _keyring = htui_store::testkit::mock_keyring().await;
