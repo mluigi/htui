@@ -3,7 +3,7 @@
 **Source PRD**: `.claude/prds/mod-44-container-execution.prd.md`
 **Selected Milestone**: 3 — A person can start one
 **Complexity**: Large
-**Status**: planned (2026-11-19).
+**Status**: planned (2026-11-19); re-fact-checked and amended 2026-11-24 against `dbc5db79` (see Amendments).
 
 **Against what**: M1 committed in full (`995331da`, T1–T8: `git log --oneline main..HEAD`), M1's plan
 (`.claude/plans/mod-44-m1-container-channel-and-box.plan.md`, P1–P18) and M2's plan
@@ -766,6 +766,162 @@ The `Act` catalogue moves from 267 to 271.
 - **The true measure**: one full `cargo insta test -p htui --all-features --test it` on the main thread after T6, and
   again after T8. Modules to watch: `prompt_settings`, `settings`, `box_settings`, `workspaces_manage`,
   `workspaces_tab`, `workspaces_create`, `backlog`, `queue_overlay`, `hierarchy`, `kinds`, `prompt_preview`.
+
+## Amendments (fact-check 2026-11-24, against `dbc5db79`) — these override the text above
+
+M2, MOD-117 and MOD-118 merged after this plan was written; line numbers above are from `995331da`. Where this
+section and the text above disagree, this section wins. Locate symbols by name; the anchors below are current.
+
+### Every task
+
+- M2 is built and merged (`657bfc5a`); every "Not verified here" M2 name exists: `binding_of` `engine/target.rs:1128`,
+  `place_of` `:1178` (both `pub(super)`), `open_tools` `engine.rs:11927` (takes `there: Option<&TargetSession>`),
+  `RunRuntime::with_docker_cli` `htui-worker/src/runtime.rs:1875` (calls `with_docker_program(DockerProgram::At(cli))`),
+  `ProductionTargets` `htui-orch/src/target/docker.rs:107` (fields `server_id`, `docker: DockerProgram`; enum
+  `DockerProgram::{At, OnPath(ProbeEnv)}` `:97`), `production_parts` `:141-170`, `UnreachableTargets` `:183`,
+  `login_command` `htui-agent/src/docker/container.rs:751`, `RUNNABLE_KINDS` `[Local, Docker]` on Linux
+  `htui-core/src/model/target.rs:54-58`.
+- `DockerHost::new(cli, box_id, server_id, user, helper)` (`container.rs:187-193`) takes a **`server_id`** (the
+  `htui.server` label, MOD-44 R1 C-H1). Every new `DockerHost` built in M3 gets it from `WorkerStore::server_id`
+  on the writer.
+
+### T1
+
+- **More exhaustive matches** than P44 lists: `Defaults::integer` `settings.rs:167` (`CollectConfirmPaths => 0`, as
+  Integrate/LightModel) and `prompt.rs` `effective` `:1263` (match `:1272`), whose new arm resolves through
+  `model::collect::collect_confirm_paths(project)`.
+- **More pins move**: the project-only filter in the `app_keys` test `settings.rs:1928-1931`, and
+  `crates/htui/tests/it/prompt_settings.rs:197-210` (the project key list gains `CollectConfirmPaths` after
+  `BoxHostname`; `values[0..=5]`/`values[6]` become `values[0..=6]`/`values[7]`).
+- Anchors: `SettingKey` `settings.rs:208-252`, `ALL` `:256`, `SPECS` `:434`, "eighteen" `:195`, `:301`, `:2043`
+  (unchanged); `validate`'s match `:708`. `prompt.rs`: parse `:799-818`, `value_text` `:1433`, `unit` `:1450`,
+  `range_text` `:1464`; `:463` is `is_choice`'s non-exhaustive `matches!` and needs no arm; `cycle_integrate` `:474`.
+  `StoreRequest::SetSetting` `store_worker.rs:1086`.
+
+### T2
+
+- **`on_this_box` signature** becomes `DockerHost::on_this_box(box_id: BoxId, server_id: impl Into<String>, docker:
+  DockerProgram) -> Result<Self, String>`. **Move `DockerProgram`** (`At(DockerCli)`, `OnPath(ProbeEnv)`) from
+  `htui-orch/src/target/docker.rs:97` into `htui_agent::docker` (beside `DockerHost`), and re-export it from
+  `htui_orch::target::docker` so its existing paths keep compiling. `production_parts` (`target/docker.rs:141-170`)
+  then calls `on_this_box` for user, CLI and helper (its `git` locate and `.with_sessions(..)` stay there).
+- Tests: `on_this_box(.., DockerProgram::At(fake))` gives the fake's program; `DockerProgram::OnPath(env)` with an
+  empty `PATH` is `no_docker_cli`'s sentence.
+- Anchors: `HostUser::current` `container.rs:87`; `not_linux()` `htui-agent/src/docker.rs:173`; `DockerLocator`
+  `container.rs:110-131` (`of` `:120`); `DockerHost` `:174`; `login_command` `:751`; `login_hints` `probe.rs:446`;
+  `probe_target` `:102`, `record_probe` `:365`, `ProbeRequest` `:51-64` (it also has a `binding` field).
+
+### T3
+
+- Routing goes in `try_serve` beside `box_settings::serve` (`store_worker.rs:3441`) or
+  `component_kind_settings::serve` (`:3464`). `TargetChoices`/`SetWorkspaceTarget` are at `store_worker.rs:668`/`:672`.
+- Store anchors: `traits.rs` `create_target` `:3628`, `attach_child_box` `:3672`, `retire_target` `:3788`,
+  `delete_target` `:3805`; `target_in_use` `:5828`; `target_name_refusal` `model/target.rs:611`;
+  `Backend::agent_boxes` `htui-store/src/backend.rs:655`; `status_with` `model/target.rs:522-555`.
+- Patterns: `box_settings.rs` `snapshot` `:70`, `tree_order` `:86`, `serve` `:122`, `REQUEST_NAMES` `:204`;
+  `SectionBench` `testkit.rs:828`.
+
+### T4
+
+- P39 step 4: `host = DockerHost::on_this_box(box_id, server_id, program)` (T2's signature), where `server_id` is
+  `WorkerStore::server_id(&writer)` and `program` is `DockerProgram::At(cli)` when the runtime was built
+  `with_docker_cli`, else `DockerProgram::OnPath(probe_env)`.
+- Lists: `try_serve`'s no-runtime list `store_worker.rs:3330-3353` (its comment "all twenty-four" at `:3326` becomes
+  "twenty-five"), the worker loop list `:4670-4693`, `testkit.rs` `drive` `:345` (list `:360-387`).
+- Anchors: `StoreRequest::ProbeBox` `store_worker.rs:314`; `AgentRuntime` `agent_worker.rs:525` (no docker field
+  today); ProbeBox arm in `serve_request` `:1580`; `probe_box` `:1971`; `BoxProbeArgs` `:3590`; `run_box_probe`
+  `:3619`; `answering` `:5576`; `box_probe` slot `:616`; `BoxProbed` status line `app/update.rs:689`. MOD-117's
+  one-slot `UpdateComponentCatalogue` (`agent_worker.rs:646`, `:778`, `:2621`) is a nearer sibling for the slot.
+
+### T5
+
+- **Registration**: Settings has 13 sections; **Catalogue** (`ComponentCatalogueSection`, MOD-117,
+  `app/mod.rs:99`) is last, not Logging. Targets is appended after it as the 14th (`register_all`
+  `app/mod.rs:72-100`), comment "Last (MOD-44 M3, P37): appending moves no existing section's line."
+- **"Registers last" test**: mirror `crates/htui/tests/it/component_catalogue.rs:15-29` (Settings tab `"4"`),
+  **13 presses of `l`**, assert `" Catalogue  Targets "`. Update the "Catalogue, the last section" wording at
+  `component_catalogue.rs:14`, `:23`, `:47`.
+- **Snapshot**: `it__component_catalogue__catalogue_section.snap` shows the strip reaching Catalogue, so it moves
+  (gains `Targets` or a `›`). It joins this task's files; add `component_catalogue::` to the check.
+- **Keys (replaces P43's act table)**: no section has its own next/prev field acts. Use the house form keys:
+  - two acts only, `TargetsProbe` (`probe`, `p`) and `TargetsRetire` (`retire`, `d`);
+  - `TARGETS_FORM = [view(SettingsTargets, &[]), FIELD, FORM_FIELDS, MODAL]` (`FORM_FIELDS` = `Form::{FormNextField,
+    FormPrevField}`, `views.rs:76`), plus `VIEW_DEFAULTS` rows `(SettingsTargets, FormNextField, ["down"])` and
+    `(SettingsTargets, FormPrevField, ["up"])` (`catalogue.rs:2806-2832`);
+  - `TARGETS_CONFIRM = [view(SettingsTargets, &[]), CONFIRM, MODAL]`;
+  - closest sibling: `COMPONENT_CATALOGUE_{BROWSE,FORM,DELETE}` `views.rs:757-776`.
+- **Pins**: `CATALOGUE.len()` **273 → 275** (`catalogue.rs:3725`, comment `MOD-44 M3 P43: settings.targets, 275`);
+  `Context::ALL.len()` **57 → 58** (`catalogue.rs:3034`; `SettingsTargets` after `SettingsCatalogue`, so later
+  `context_position`s move by one, `:2990+`); add `(Context::SettingsTargets, "settings.targets", "Targets")` to the
+  context test list (`:4025-4045`); `stack::DECLARED.len()` **126 → 129** (`stack.rs:551`; append before `];` at `:444`).
+- Anchors: Boxes rows `catalogue.rs:1570-1640`, Act `ALL` `:3073`, `position` `:3352`, Context enum `:107`,
+  `Context::ALL` `:195`, names `:280`, titles `:345`, `is_view` `:405`; `VIEW_STACKS` `views.rs:1818`, `DELEGATES`
+  `:1946`, `SETTINGS_TAB_RS` `:1769`, Boxes stacks `:600-655`; `answers`/`asked` `settings/mod.rs:104`/`:114`;
+  `open_edit`/`submit` `settings/hierarchy.rs:941`/`:1385`; `qdrant.rs:852`; `boxes.rs` `Mode` `:641`.
+
+### T6
+
+- **`TargetKind::Docker.owner()` → `"MOD-184"`** (B1 done). `owner()` is at `target.rs:385` (arm `:388`). Pins that
+  move: `:786` (inside `every_kind_but_local_and_linux_docker_is_planned_in_this_build`, `:764`) and the non-Linux
+  row `(TargetKind::Docker, "MOD-44")` at `:1132`. The literal sentences at `target.rs:1345-1347`,
+  `htui-orch/src/command.rs:2352`, `:2359` and `fake.rs:6572` are not `owner()`; leave them.
+- Anchors: `TargetChoice` `workspace_setup.rs:94` (`planned` `:102`), `target_choices` `:679` (built `:690-704`), unit
+  test `target_choices_list_live_targets_and_mark_planned_kinds` `:2448` (uses an `Ssh` "builder"); `open_targets`
+  `workspaces/mod.rs:1699` (planned note `:1714-1729`), disabled-row notice `:1437-1442`, save `set_target` `:1742`;
+  `target_picker_100` test `workspaces_manage.rs:589`.
+
+### T7
+
+- **Writer and graphs**: there is no `Writer` handed to `overview`/`read_items`. Derive them: `backend.writer()`
+  (`htui-store/src/backend.rs:167`) and `HostGraphs(backend.clone())` (`impl WorkerHost for Backend`,
+  `htui-store/src/worker.rs:1696`). `overview(backend)` is `queue_overview.rs:29` (offline already refused at
+  `queue_rows`); in `read_items` (`store_worker.rs:3931`), `writer() == None` keeps today's judgement on this box.
+- **`admit`** is `htui-worker/src/runtime.rs:2978`; its `ready_items` read (`:3024`) comes before `Kit::read`
+  (`:3174`). Do **not** reorder: resolve with `host.writer()` + `HostGraphs(host.clone())`, as the stop read at
+  `:3099` does. The workspace per entry is `entry.workspace_id` (`workspace_of`, `:3091-3094`; enqueue `:3189`).
+- Anchors: `enqueue_with` `engine.rs:1533` (`read_graph` `:1564`, cascade `:1580`, `runs_on` `:1602`, tag check
+  `:1606`); `cascade_target` `:1928`; `target_binding` `htui-core/src/store/worker.rs:806`; `queue_overview.rs` ready
+  `:68`, `missing_tags_of` `:85`, test `:720`; `runnable_here` `store_worker.rs:3953`, its tests `:6702`, `:6750`,
+  `:6776`, `:6817`; `backlog.rs:2344` `ready_here_*`; `auto_queue.rs:890`.
+
+### T8
+
+- Anchors: `walk_candidates` `engine.rs:6513` (read `:6532`); `resume_window` `:6186` (`:6212-6219`); prompt
+  `box_profile` `:9914`, `:11010` (field `:567`); `open_tools` `:11927` (literal `:11947`); `GraphSource`
+  `graph.rs:84`, impls `fake.rs:1819` (MemStore), `fake.rs:1957` (FakeGraphSource), `graph.rs:2976` (test),
+  `htui-worker/src/graphs.rs:20`; `MemStore::box_profile` `htui-core/src/store/mem.rs:1023`;
+  `WorkerHost::box_profile` `htui-core/src/store/worker.rs:892`; MCP tool `htui-mcp/src/tools/box_profile.rs:35`;
+  `Kit::driver` residual `runtime.rs:1473`; `select.rs:198`, `:248-252` (a missing row is ready).
+- **`ToolScope {` literals: 45** (htui-mcp 32, mostly `tests/it/*`; htui 8 incl. `tests/it/{mcp_stdio,docker_live,
+  qdrant_worker}.rs`; htui-orch 5). They join this task's files.
+- `CASES` is **338** at `conformance.rs:24117` and `tests/it/fake_conformance.rs:18`; it moves by T8's cases.
+- **Chat on a driven run is re-deferred to MOD-186** (maintainer, 2026-11-24): reword the two comments in
+  `crates/htui-orch/src/command.rs` that say "carrying the place into the chat is MOD-44 M3's" (the `PromoteDriven`
+  doc, `:731-733`, and `promote_enabled`, `:1396`) to name MOD-186. The refusal itself is unchanged.
+
+### T9
+
+- `docs/htui-cli.md` needs nothing from M2 (its only MOD-44 change is M1's "Internal verbs"): leave it.
+- README's Settings table (`README.md:472-480`) ends at Logging and has no Catalogue row; put `Targets` after Logging.
+- `relay_not_mounted` is `htui-agent/src/placement.rs:133`; `docs/htui-mcp.md` has both "The socket" and
+  "Troubleshooting".
+- Keys are T5's amended set: `settings.targets.probe` (`p`), `settings.targets.retire` (`d`); the form uses the
+  house form keys (`form.*`), not per-section field acts.
+- The chat refusal on a driven step (`PromoteDriven`) is MOD-186's; the troubleshooting text may name it.
+
+### Fact-check record
+
+Re-verified by one read-only agent on 2026-11-24 over every claim in "Verified claims" and "Not verified here"; all
+M2-dependent claims are now verified (above). Falsified: the `Act` pin (273, not 267), Logging last (Catalogue is),
+no strip reaching Logging (`catalogue_section` shows one), `DockerHost::new` arity (`server_id`), the per-OS pin
+test's name, a `Writer` at the store-worker serve sites (derived instead), per-section field acts as house style
+(they are not; Q-2 below). Missed and added: `Context::ALL` and `DECLARED` pins, `Defaults::integer`, `effective`,
+two `SettingKey` test pins, 45 `ToolScope` literals.
+
+- **Q-2 (main thread, 2026-11-24) — form field keys:** amended to the house `FORM_FIELDS` (T5 above), mechanically,
+  since every key stays in `keys.toml`.
+- **Q-3 (maintainer, 2026-11-24) — chat on a driven run:** M2 deferred it to M3 in code, M3 had no task.
+  Re-deferred: filed **MOD-186**; T8 rewords the two comments.
 
 ## Verified claims (2026-11-19, against `995331da`)
 
