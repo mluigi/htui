@@ -25,7 +25,13 @@
 //! [`INFISICAL_WRITE_MARK_USER`] (`infisical-write-mark`), a random value every Settings write
 //! replaces so another htui process sees the write (MOD-90 D1). A half-stored identity is an
 //! error, not `None`, and [`set_machine_identity`] never leaves one behind. The `test-support`
-//! fake honours its `refuse_store` switch for these entries only.
+//! fake honours its `refuse_store` switch for these entries and the component passwords only.
+//!
+//! Component passwords (MOD-117 M3 D5): one entry per keyring-homed component instance, user
+//! `component-password/<workspace uuid>/<service>` ([`component_password_user`]) under
+//! [`SERVICE`], read and written by [`get_component_password`] and [`set_component_password`].
+//! The user is built from ids and frozen service names, never slugs, so it is stable across
+//! renames. Nothing clears one: a removed component's volume keeps its old password.
 //!
 //! The Qdrant API key (MOD-158 D4) is read through [`qdrant_api_key`]: `HTUI_QDRANT_API_KEY` when
 //! set (development/CI; [`QdrantEnv`], removed from every agent and shell spawn, `R-SEC-2`), else
@@ -34,6 +40,7 @@
 //! not an error. The keyring `qdrant-url` entry is retired: it is read only to offer it once as the
 //! database-wide setting (D10).
 
+use htui_core::model::WorkspaceId;
 use htui_core::secret::MachineIdentity;
 use htui_core::store::{Result, StoreError};
 use keyring::{Entry, Error as KeyringError};
@@ -77,10 +84,13 @@ pub(crate) struct FakeSlots {
     pub infisical_client_id: Option<String>,
     pub infisical_client_secret: Option<String>,
     pub infisical_write_mark: Option<String>,
+    /// MOD-117 M3 T2b: the component passwords, keyed by [`component_password_user`].
+    pub component_passwords: std::collections::BTreeMap<String, String>,
     /// MOD-10 T2: the user name whose **store** fails, as `Fake::Broken` would fail it. Every
-    /// other call still answers. Honoured by the Infisical slots only. `Fake::Broken` cannot test
-    /// "the second write fails" because it fails the first one too.
-    pub refuse_store: Option<&'static str>,
+    /// other call still answers. Honoured by the Infisical slots and the component passwords
+    /// (MOD-117 M3 T2b) only. `Fake::Broken` cannot test "the second write fails" because it
+    /// fails the first one too.
+    pub refuse_store: Option<String>,
 }
 
 #[cfg(feature = "test-support")]
@@ -627,7 +637,7 @@ fn write_slot(user: &'static str, value: &str) -> Result<()> {
     #[cfg(feature = "test-support")]
     if let Some(fake) = &mut *fake() {
         return match fake {
-            Fake::Slot(slots) if slots.refuse_store == Some(user) => {
+            Fake::Slot(slots) if slots.refuse_store.as_deref() == Some(user) => {
                 Err(fake_failure("store", user, "refused by the test"))
             }
             Fake::Slot(slots) => {
@@ -803,6 +813,69 @@ pub fn clear_machine_identity() -> Result<()> {
     let id = remove_slot(INFISICAL_CLIENT_ID_USER);
     let secret = remove_slot(INFISICAL_CLIENT_SECRET_USER);
     id.and(secret)
+}
+
+/// The first segment of every component password's keyring user (MOD-117 M3 D5).
+pub const COMPONENT_PASSWORD_PREFIX: &str = "component-password";
+
+/// The keyring user of the password of `workspace`'s instance of `service`:
+/// `component-password/<workspace uuid>/<service>` (MOD-117 M3 D5). `service` is the frozen
+/// compose service name, so the user never moves with a slug.
+#[must_use]
+pub fn component_password_user(workspace: WorkspaceId, service: &str) -> String {
+    format!("{COMPONENT_PASSWORD_PREFIX}/{workspace}/{service}")
+}
+
+/// The stored password of `workspace`'s instance of `service`, if any (MOD-117 M3 D5). A missing
+/// or blank entry reads as `None`. Blocking: async callers use `spawn_blocking`.
+///
+/// # Errors
+///
+/// [`StoreError::Backend`] for any keyring failure other than a missing entry: an unreadable
+/// keyring is not an empty one, and a caller must never generate over it (R-SEC-4). The message
+/// never carries a value.
+pub fn get_component_password(
+    workspace: WorkspaceId,
+    service: &str,
+) -> Result<Option<Zeroizing<String>>> {
+    let user = component_password_user(workspace, service);
+    #[cfg(feature = "test-support")]
+    if let Some(fake) = &*fake() {
+        return match fake {
+            Fake::Slot(slots) => Ok(slots
+                .component_passwords
+                .get(&user)
+                .filter(|value| !value.trim().is_empty())
+                .map(|value| Zeroizing::new(value.clone()))),
+            Fake::Broken(why) => Err(fake_failure("read", &user, why)),
+        };
+    }
+    Ok(Slot::open(SERVICE, &user)?.get()?.map(Zeroizing::new))
+}
+
+/// Stores the password of `workspace`'s instance of `service` (MOD-117 M3 D5), replacing whatever
+/// was there. Honours the fake's `refuse_store`. Blocking: async callers use `spawn_blocking`.
+///
+/// # Errors
+///
+/// [`StoreError::Backend`] when the keyring refuses the write. The message never carries the
+/// password.
+pub fn set_component_password(workspace: WorkspaceId, service: &str, password: &str) -> Result<()> {
+    let user = component_password_user(workspace, service);
+    #[cfg(feature = "test-support")]
+    if let Some(fake) = &mut *fake() {
+        return match fake {
+            Fake::Slot(slots) if slots.refuse_store.as_deref() == Some(user.as_str()) => {
+                Err(fake_failure("store", &user, "refused by the test"))
+            }
+            Fake::Slot(slots) => {
+                slots.component_passwords.insert(user, password.to_owned());
+                Ok(())
+            }
+            Fake::Broken(why) => Err(fake_failure("store", &user, why)),
+        };
+    }
+    Slot::open(SERVICE, &user)?.set(password)
 }
 
 /// One keyring entry, plus the `service/user` pair its error messages quote.

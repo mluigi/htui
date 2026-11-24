@@ -2,6 +2,7 @@ mod activity_pg;
 mod box_identity;
 mod cache;
 mod commands;
+mod component_passwords;
 mod connect;
 mod dsn;
 mod env_presets;
