@@ -4221,16 +4221,25 @@ async fn probe_one_target(
     };
     // 7. The record; a probe that failed keeps its own reason when the record fails too.
     let recorded = match &host {
-        Ok(host) => record_probe(writer, host, &binding, &agents, &outcome, Utc::now())
-            .await
-            .map(|summary| {
-                *login = summary.login;
-                (summary.target, summary.agents_written)
-            }),
+        Ok(host) => record_probe(
+            writer,
+            host,
+            host.box_id(),
+            &binding,
+            &agents,
+            &outcome,
+            Utc::now(),
+        )
+        .await
+        .map(|summary| {
+            *login = summary.login;
+            (summary.target, summary.agents_written)
+        }),
         Err(why) => writer
             .record_target_probe(&TargetProbe {
                 target: *id,
                 at: Utc::now(),
+                by: *here,
                 outcome: TargetProbeOutcome::Failed { error: why.clone() },
             })
             .await

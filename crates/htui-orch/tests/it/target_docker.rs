@@ -424,6 +424,7 @@ impl Fixture {
                 .record_target_probe(&TargetProbe {
                     target,
                     at,
+                    by: ids::BOX,
                     outcome: TargetProbeOutcome::Probed {
                         child: BoxProbe {
                             box_id: child,
@@ -440,7 +441,7 @@ impl Fixture {
                         },
                         os_family: OsFamily::Linux,
                         arch: "x86_64".to_owned(),
-                        image_digest: DIGEST.to_owned(),
+                        image_digest: Some(DIGEST.to_owned()),
                     },
                 })
                 .await

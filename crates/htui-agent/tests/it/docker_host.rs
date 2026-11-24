@@ -59,6 +59,7 @@ fn target(locator: serde_json::Value, digest: Option<&str>) -> Target {
         locator,
         box_id: None,
         probed_at: digest.map(|_| now),
+        probed_by: None,
         probe_error: None,
         image_digest: digest.map(str::to_owned),
         retired_at: None,

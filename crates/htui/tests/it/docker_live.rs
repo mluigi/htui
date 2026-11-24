@@ -313,6 +313,7 @@ async fn a_glibc_image_with_git_probes_to_a_linux_child_box() {
     let summary = record_probe(
         &rig.store,
         &host,
+        host.box_id(),
         &rig.binding,
         &agents,
         &outcome,
@@ -436,6 +437,7 @@ impl Rig {
         record_probe(
             &self.store,
             host,
+            host.box_id(),
             &self.binding,
             &agents,
             &outcome,

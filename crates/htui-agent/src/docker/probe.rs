@@ -370,12 +370,14 @@ fn check_report(report: &ChildProbeReport, child: BoxId, image: &str) -> Result<
 /// Writes one probe of `binding`'s target (plan P13): every `Row` of a good probe with
 /// `upsert_agent_box` first, then [`WriteStore::record_target_probe`], so a target that reads
 /// ready already has its agent rows. A failure writes `Failed` with its sentence and no row.
+/// Either way `by`, the box that ran the probe, is the target's `probed_by` (MOD-131 M1, P9).
 ///
 /// # Errors
 /// The store's, from the first write that fails.
 pub async fn record_probe<S: WriteStore + ?Sized>(
     store: &S,
     host: &DockerHost,
+    by: BoxId,
     binding: &TargetBinding,
     agents: &[Agent],
     outcome: &Result<ChildProbe, String>,
@@ -389,6 +391,7 @@ pub async fn record_probe<S: WriteStore + ?Sized>(
                 .record_target_probe(&TargetProbe {
                     target: target.id,
                     at,
+                    by,
                     outcome: TargetProbeOutcome::Failed {
                         error: error.clone(),
                     },
@@ -435,11 +438,12 @@ pub async fn record_probe<S: WriteStore + ?Sized>(
         .record_target_probe(&TargetProbe {
             target: target.id,
             at,
+            by,
             outcome: TargetProbeOutcome::Probed {
                 child: report.probe.clone(),
                 os_family: report.os_family,
                 arch: report.arch.clone(),
-                image_digest: probe.image_digest.clone(),
+                image_digest: Some(probe.image_digest.clone()),
             },
         })
         .await?;

@@ -771,6 +771,7 @@ async fn record_probe_writes_the_rows_then_the_target() {
     let summary = record_probe(
         &bound.store,
         &rig.host(),
+        rig.host().box_id(),
         &bound.binding,
         &agents,
         &outcome,
@@ -871,6 +872,7 @@ async fn record_probe_of_a_failure_sets_the_error_and_writes_no_row() {
     let summary = record_probe(
         &bound.store,
         &rig.host(),
+        rig.host().box_id(),
         &bound.binding,
         &[],
         &outcome,

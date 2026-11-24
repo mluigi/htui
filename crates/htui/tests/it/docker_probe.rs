@@ -123,9 +123,17 @@ async fn a_probe_through_the_real_htui_fills_a_linux_child_box() {
     assert_eq!(probe.image_digest, DIGEST);
     assert_eq!(probe.report.os_family, OsFamily::Linux);
 
-    let summary = record_probe(&store, &host, &binding, &agents, &outcome, Utc::now())
-        .await
-        .expect("recorded");
+    let summary = record_probe(
+        &store,
+        &host,
+        host.box_id(),
+        &binding,
+        &agents,
+        &outcome,
+        Utc::now(),
+    )
+    .await
+    .expect("recorded");
 
     assert_eq!(summary.target.image_digest.as_deref(), Some(DIGEST));
     assert_eq!(summary.target.probe_error, None);

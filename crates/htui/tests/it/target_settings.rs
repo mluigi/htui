@@ -309,6 +309,7 @@ fn docker_target(bound: Option<&BoxRow>, probed_at: Option<DateTime<Utc>>) -> Ta
         locator: json!({ "image": "img:1" }),
         box_id: bound.map(|row| row.id),
         probed_at,
+        probed_by: None,
         probe_error: None,
         image_digest: None,
         retired_at: None,
@@ -403,6 +404,7 @@ async fn the_read_gives_a_failed_probes_first_line() {
         .record_target_probe(&TargetProbe {
             target: id,
             at: Utc::now(),
+            by: ids::BOX,
             outcome: TargetProbeOutcome::Failed {
                 error: "docker: command not found\nexit 127".to_owned(),
             },
@@ -1225,6 +1227,7 @@ mod section {
             .record_target_probe(&TargetProbe {
                 target: dev.target.id,
                 at,
+                by: ids::BOX,
                 outcome: TargetProbeOutcome::Probed {
                     child: BoxProbe {
                         box_id: child.id,
@@ -1245,7 +1248,7 @@ mod section {
                     },
                     os_family: OsFamily::Linux,
                     arch: "x86_64".to_owned(),
-                    image_digest: format!("sha256:{}", "0123456789abcdef".repeat(4)),
+                    image_digest: Some(format!("sha256:{}", "0123456789abcdef".repeat(4))),
                 },
             })
             .await

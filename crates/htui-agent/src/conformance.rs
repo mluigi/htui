@@ -898,6 +898,12 @@ impl<S: WriteStore> WriteStore for UsageSpy<'_, S> {
     ) -> StoreResult<htui_core::model::AttachedBox> {
         self.inner.attach_child_box(new).await
     }
+    async fn bind_remote_box(
+        &self,
+        new: htui_core::model::NewRemoteBox,
+    ) -> StoreResult<htui_core::model::AttachedBox> {
+        self.inner.bind_remote_box(new).await
+    }
     async fn record_target_probe(
         &self,
         probe: &htui_core::model::TargetProbe,
