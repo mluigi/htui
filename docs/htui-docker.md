@@ -33,8 +33,9 @@ one).
 - **This box probed with the `docker` tag.** Probe this box in **Settings › Boxes** (`p`,
   `settings.boxes.probe`): the probe gives it the `docker` tag when it finds a `docker` (or
   `podman`) CLI. A tag you
-  declare there (`t`, `settings.boxes.edit_tags`) counts too. Without it every docker target of this
-  box reads `this box has no docker tag · probe it in Settings › Boxes` and is `unreachable`.
+  declare there (`t`, `settings.boxes.edit_tags`) counts too. Without it every **probed** docker
+  target of this box reads `this box has no docker tag · probe it in Settings › Boxes` and is
+  `unreachable` (one never probed reads `never probed` first).
 - **The executor on this box.** A docker target belongs to this box: the run is walked by this
   box's executor (the TUI, or [`htui worker`](htui-worker.md)), and a start on another box is
   refused with `target <name> belongs to box <owner>; start the run there or choose another
@@ -97,7 +98,9 @@ about](#paths-a-collect-asks-about)).
 A `local` target, and a docker target whose machine is another box, are only shown. `p` on a
 `local` target says `target <name>: only a docker target is probed here; a machine's own target is
 probed in Settings › Boxes`, and `d` says `target <name> is this machine's own target; it is not
-retired`. On another box's docker target both say `target <name> belongs to box <host>; manage it
+retired` (`target <name> is <host>'s own target; it is not retired` when it is another box's own
+target, whose detail reads `<host>'s own target; probe it on that machine`). On another box's
+docker target both say `target <name> belongs to box <host>; manage it
 there`. Without a database connection the list is the local copy's, every docker row's status
 reads `offline` (`offline · its status needs the server`), and `n`, `p` and `d` are refused.
 
@@ -116,10 +119,11 @@ A run starts only on a `ready` target; otherwise the start is refused with `targ
 fields, `name` and `image`. `Tab` (`settings.targets.next_field`) and `Shift+Tab`
 (`settings.targets.prev_field`) move between them, `Enter` (`field.submit`) adds, `Esc`
 (`field.cancel`) cancels. The image is a reference such as `htui-agents:1`; one that is empty,
-longer than 512 bytes, or holds a space is refused with `target <name>: the image must be 1 to 512
-bytes with no space or control character`. The add creates the target and a container box for it
-under this box, named after the target (`<name> (container)` when that is this box's own
-hostname), and selects it: `added target <name> · p probes it`. The add does not probe.
+longer than 512 bytes, starts with `-`, or holds a space is refused with `target <name>: the image
+must be 1 to 512 bytes, not start with -, and hold no space or control character`. The add
+creates the target and a container box for it under this box, named after the target (`<name>
+(container)` when that is this box's own hostname), and selects it: `added target <name> · p
+probes it`. The add does not probe.
 
 **Probing.** `p` probes the selected target from this box, off the screen's thread; its row reads
 `probing…` until it answers, and one probe runs at a time (`a target probe is running on this
@@ -127,15 +131,17 @@ box; try again once it has finished`). A probe:
 
 1. reads the image's ID, pulling the image first only when it is absent from this box;
 2. creates the target's logins volume, `htui-home-<target id>`, when it is absent;
-3. starts a throwaway probe container `htui-probe-<target id>` from the image, as your user, with
-   the logins volume at `/home/htui` and this box's `htui` at `/opt/htui/bin/htui`;
+3. starts a throwaway probe container `htui-probe-<target id>-<12 hex digits>` from the image (the
+   suffix is the probe's own, so two probes of one target never meet), as your user, with the
+   logins volume at `/home/htui` and this box's `htui` at `/opt/htui/bin/htui`;
 4. runs `htui --version` there, then `htui child-probe`, which looks for the image's tools and
    agents the way the probe of a box does, and refuses an image without `git`;
 5. records what it found on the container box and the target (its image ID, the agents and their
    status), and removes the probe container, whatever happened.
 
 A failed probe records its error: the target is `unreachable` and the error is its why until a
-probe succeeds.
+probe succeeds. The probe's outcome is the section's notice too (`target <name> probed: <status> ·
+<n> agent rows`, or `target <name> probe failed: <why>`).
 
 **Retiring.** `d` asks `retire target <name>? Its container box stays listed in Settings › Boxes;
 the logins volume htui-home-<target id> is kept.`, answered with `y` (`confirm.yes`) or `n`
@@ -152,11 +158,14 @@ An agent the probe finds installed but not logged in is listed `unauthenticated`
 `logins` line shows how to log it in, for example:
 
 ```
-claude  run: docker run --rm -it --user 1000:1000 -e HOME=/home/htui -v htui-home-<target id>:/home/htui --entrypoint sh htui-agents:1 -l
-        then log in to claude there as its vendor documents
+logins          claude run:
+docker run --rm -it --user 1000:1000 -e HOME=/home/htui -v
+htui-home-<target id>:/home/htui --entrypoint sh htui-agents:1 -l
+                then log in to claude there as its vendor documents
 ```
 
-Copy the command into a terminal on this box. It opens a login shell in a throwaway container of
+The command has lines of its own across the whole detail pane, broken only at spaces, so a word of
+it is never split. Copy the command into a terminal on this box. It opens a login shell in a throwaway container of
 the image, as your user, with the target's logins volume as its home. Log the agent in there as
 its vendor documents, then leave the shell. The login is kept in the volume `htui-home-<target
 id>`, which every probe and every run of this target mounts at `/home/htui`, so it is done once
@@ -250,6 +259,15 @@ labelled with this box and this database, and removes those whose run is gone or
 live run's container is kept. The sweep never touches what another box, another database or a
 person made.
 
+A probe container is not swept: the probe removes its own on every path, a cancelled probe
+included. Only one whose htui process was killed mid-probe is left; list and remove it by hand
+(while no probe runs):
+
+```
+docker ps -a --filter label=htui.role=probe
+docker rm -f htui-probe-<target id>-<suffix>
+```
+
 A target's logins volume is never removed by htui, not even when the target is retired. List and
 remove one by hand:
 
@@ -293,8 +311,9 @@ that name.
 **`target <name> is <status>; probe it before starting a run on it`.** The target is not ready; its
 why in Settings › Targets says what is missing.
 
-**`target <name>: the image must be 1 to 512 bytes with no space or control character`.** The
-add's image field is empty, too long, or holds a space.
+**`target <name>: the image must be 1 to 512 bytes, not start with -, and hold no space or control
+character`.** The add's image field is empty, too long, starts with `-` (docker would read it as
+an option), or holds a space.
 
 **`a target probe is running on this box; try again once it has finished`.** Wait for the first
 probe; its row reads `probing…` until it answers.
