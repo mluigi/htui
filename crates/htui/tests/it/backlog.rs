@@ -2488,6 +2488,52 @@ async fn ready_here_lists_a_docker_item_only_its_child_can_start() {
     assert_eq!(harness.app().status, None);
 }
 
+/// MOD-44 M3 P46, M3 review R1 E-C1: offline (no writer) "ready here" resolves no target and
+/// judges every row on this box, as before P46. An item needing `cuda`, which this box lacks,
+/// filed for a `docker` target (whose child would declare it online) is not listed, the chip
+/// reads as online, and `F` lists it again.
+#[tokio::test]
+async fn offline_ready_here_judges_a_docker_item_on_this_box() {
+    let _keyring = htui_store::testkit::mock_keyring().await;
+    let root = tempfile::tempdir().expect("a throwaway config root");
+    let (mut harness, cache) = offline_backlog(root.path()).await;
+    let mut item = htui_core::fixtures::demo_data()
+        .items
+        .into_iter()
+        .find(|item| item.id == ids::HTUI_ANA_1)
+        .expect("the demo holds ANA-1");
+    item.id = ItemId::new();
+    item.key_number = 99;
+    item.key = "ANA-99".to_owned();
+    item.title = "cuda in a container".to_owned();
+    item.required_tags = vec!["cuda".to_owned()];
+    seed_mirror_items(&cache, std::slice::from_ref(&item)).await;
+    sqlx::query("UPDATE item SET target_id = ? WHERE id = ?")
+        .bind(htui_core::model::TargetId::new().to_string())
+        .bind(item.id.to_string())
+        .execute(cache.pool())
+        .await
+        .expect("the item names a target");
+
+    keys(
+        &mut harness,
+        &["f", "down", "down", "down", "space", "enter"],
+    )
+    .await;
+    let frame = harness.render();
+    assert!(band(&frame).contains(" / ready here "), "{frame}");
+    assert!(
+        !frame.contains("cuda in a container"),
+        "judged on this box, which has no `cuda`:\n{frame}"
+    );
+    harness.app().status = None;
+    keys(&mut harness, &["F"]).await;
+    assert!(
+        harness.render().contains("cuda in a container"),
+        "the mirror holds it"
+    );
+}
+
 /// D5: `F` restores the whole list and its plain title.
 #[tokio::test]
 async fn shift_f_restores_the_whole_list() {

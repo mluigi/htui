@@ -3982,7 +3982,7 @@ async fn scope_row_ref(
 /// like every other arm.
 ///
 /// MOD-44 M3 P46: online, a row that needs a tag is judged on its target box, the box the
-/// cascade of a start from the scope's workspace runs it on ([`target_tags`]). Offline (no
+/// cascade of a start from the scope's workspace runs it on ([`missing_elsewhere`]). Offline (no
 /// writer) every row is judged on this box, as before: the mirror cannot resolve graphs.
 async fn read_items(
     backend: &Backend,
@@ -4001,7 +4001,7 @@ async fn read_items(
     let rows = backend.items(scope, &filter).await?;
     let elsewhere = match (backend.writer(), info.as_ref()) {
         (Some(writer), Some(info)) => {
-            target_tags(backend, &writer, scope, info.box_id, &rows).await?
+            missing_elsewhere(backend, &writer, scope, info.box_id, &rows).await?
         }
         _ => HashMap::new(),
     };
@@ -4009,10 +4009,12 @@ async fn read_items(
 }
 
 /// MOD-44 M3 P46: for each row of `rows` that needs a tag and whose work runs on a box other
-/// than `here`, that box's tags (probed and declared, from the writer's `boxes`; none for a box
-/// it does not list). Rows that need no tag are not resolved. A cascade that does not resolve is judged on
-/// `here`, as `target_boxes` answers it.
-async fn target_tags(
+/// than `here`, the tags of it that box lacks: one `missing_tags_of` per such box (M3 review R1
+/// E-L1), the read the queue overlay makes, and all of the row's tags for a box that read
+/// gone. Rows that need no tag are not resolved. A cascade that does not resolve, a box whose
+/// read fails and a row its box's read leaves out are judged on `here`, as `target_boxes`
+/// answers a failed cascade.
+async fn missing_elsewhere(
     backend: &Backend,
     writer: &Writer,
     scope: &Scope,
@@ -4045,29 +4047,38 @@ async fn target_tags(
             return Ok(HashMap::new());
         }
     };
-    if boxes.values().all(|on| *on == here) {
-        return Ok(HashMap::new());
+    let mut moved: BTreeMap<BoxId, Vec<ItemId>> = BTreeMap::new();
+    for (item, on) in boxes {
+        if on != here {
+            moved.entry(on).or_default().push(item);
+        }
     }
-    let tags: HashMap<BoxId, Vec<String>> = WriteStore::boxes(writer)
-        .await?
-        .into_iter()
-        .map(|record| {
-            let row = record.row;
-            let mut tags = row.probed_tags;
-            tags.extend(row.declared_tags);
-            (row.id, tags)
-        })
-        .collect();
-    Ok(boxes
-        .into_iter()
-        .filter(|(_, on)| *on != here)
-        .map(|(item, on)| (item, tags.get(&on).cloned().unwrap_or_default()))
-        .collect())
+    let mut missing = HashMap::new();
+    for (on, items) in moved {
+        match backend.missing_tags_of(&items, on).await {
+            Ok(tags) => missing.extend(tags),
+            // The box is gone: it has no tags, so each row lacks every tag it needs.
+            Err(StoreError::NotFound { .. }) => missing.extend(
+                rows.iter()
+                    .filter(|row| items.contains(&row.id))
+                    .map(|row| (row.id, row.required_tags.clone())),
+            ),
+            Err(error) => {
+                tracing::debug!(
+                    %error,
+                    %on,
+                    "ready here: the target box's tags did not read; judged on this box"
+                );
+            }
+        }
+    }
+    Ok(missing)
 }
 
 /// The rows whose box has every required tag, in the store's order (MOD-13 D2, the capability
-/// half of `MemStore::ready_items`): a row in `elsewhere` (MOD-44 M3 P46) is judged on the tags
-/// it maps to, its target box's, and any other on `info`, this box, where `None` has no tags.
+/// half of `MemStore::ready_items`): a row in `elsewhere` (MOD-44 M3 P46) runs on another box
+/// and maps to the tags that box lacks, so it is runnable when they are none; any other is
+/// judged on `info`, this box, where `None` has no tags.
 fn runnable_here(
     rows: Vec<ItemSummary>,
     info: Option<&BoxInfo>,
@@ -4075,7 +4086,7 @@ fn runnable_here(
 ) -> Vec<ItemSummary> {
     rows.into_iter()
         .filter(|row| match elsewhere.get(&row.id) {
-            Some(tags) => row.required_tags.iter().all(|tag| tags.contains(tag)),
+            Some(missing) => missing.is_empty(),
             None => row.required_tags.iter().all(|tag| {
                 info.is_some_and(|b| b.probed_tags.contains(tag) || b.declared_tags.contains(tag))
             }),
@@ -7035,10 +7046,11 @@ mod tests {
             "probed and declared tags both count; store order is kept"
         );
         assert_eq!(keys(runnable_here(rows.clone(), None, &here)), ["A"]);
-        // MOD-44 M3 P46: a row whose work runs on another box is judged on that box's tags.
+        // MOD-44 M3 P46: a row whose work runs on another box is judged on the tags that box
+        // lacks (M3 review R1 E-L1: `missing_tags_of`'s answer).
         let elsewhere = HashMap::from([
-            (rows[0].id, vec!["rust".to_owned()]),
-            (rows[3].id, vec!["cuda".to_owned()]),
+            (rows[0].id, vec!["gpu".to_owned()]),
+            (rows[3].id, Vec::new()),
         ]);
         assert_eq!(
             keys(runnable_here(rows.clone(), Some(&info), &elsewhere)),
