@@ -730,7 +730,7 @@ pub enum EngineError {
     },
     /// MOD-44 R1 O-H2: a driven run's step works in the run's place on its target (a container),
     /// whose paths and tools a chat on this box cannot reach, so it is not promoted. Carrying the
-    /// place into the chat is MOD-44 M3's.
+    /// place into the chat is MOD-186's.
     #[error(
         "step {step} ran in its run's container on the target, not on this box; a chat with it is \
          not supported yet"
@@ -1393,7 +1393,7 @@ pub fn promote_enabled(
         });
     }
     // MOD-44 R1 O-H2: a chat opens on this box, and a driven run's trees and tools are in its
-    // place on the target; carrying the place into the chat is MOD-44 M3's.
+    // place on the target; carrying the place into the chat is MOD-186's.
     if run.is_driven() {
         return Err(EngineError::PromoteDriven { step: step.id });
     }
