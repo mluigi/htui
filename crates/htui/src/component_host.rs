@@ -979,13 +979,15 @@ fn unreadable(label: &str, why: &str) -> String {
 }
 
 /// R-D2: a copy that could not be read from Infisical: an Infisical out of reach for now (no
-/// answer, a login cooling down after one, a rate limit) may pass; any other answer refuses.
+/// answer, a login cooling down after one, a rate limit) or the source's keyring unreadable for
+/// now may pass; any other answer refuses.
 fn copy_unreadable(label: &str, err: &SecretError) -> BringUpError {
     let sentence = unreadable(label, &err.to_string());
     match err {
         SecretError::Unreachable { .. }
         | SecretError::LoginCoolingDown { .. }
         | SecretError::RateLimited { .. } => BringUpError::Unavailable(sentence),
+        err if crate::secrets::is_keyring_failure(err) => BringUpError::Unavailable(sentence),
         _ => BringUpError::Refused(sentence),
     }
 }
@@ -1199,6 +1201,27 @@ impl ComponentOps for LocalComponents {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_keyring_failure_while_reading_a_copy_may_pass() {
+        use crate::secrets::{KEYRING_SILENT, KEYRING_UNREADABLE};
+        use htui_core::secret::SecretError;
+        for message in [
+            KEYRING_SILENT.to_owned(),
+            format!("{KEYRING_UNREADABLE}: no secret service"),
+        ] {
+            let answer = super::copy_unreadable("db", &SecretError::Config(message));
+            assert!(
+                matches!(answer, super::BringUpError::Unavailable(_)),
+                "{answer:?}"
+            );
+        }
+        let other = super::copy_unreadable("db", &SecretError::Config("a bad binding".into()));
+        assert!(
+            matches!(other, super::BringUpError::Refused(_)),
+            "{other:?}"
+        );
+    }
+
     use std::collections::BTreeMap;
     use std::net::{Ipv4Addr, TcpListener};
     use std::path::{Path, PathBuf};
