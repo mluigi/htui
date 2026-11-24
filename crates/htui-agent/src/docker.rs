@@ -87,7 +87,8 @@ pub fn home_volume(target: TargetId) -> String {
     format!("htui-home-{target}")
 }
 
-/// The target's probe container: `htui-probe-<target>`.
+/// The start of the target's probe container names, `htui-probe-<target>`: each probe adds a
+/// suffix of its own ([`probe::probe_container`]).
 #[must_use]
 pub fn probe_name(target: TargetId) -> String {
     format!("htui-probe-{target}")
