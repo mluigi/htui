@@ -531,6 +531,16 @@ A field the kind does not take is refused (`invalid arguments: withdraw does not
   and are not repeated. Past the 48 KiB budget requirement drafts go from the end, before `drafts`
   do, marked `requirement_drafts_truncated: true`. No other run's session sees them, and no
   `notes:` or `runs:` page carries them.
+- **Accepting.** A requirement draft waits on the waiting-on-you list as a `draft` row on the
+  proposing item and step (`htui waiting --json` marks it `draft_of: "requirement"`), and as a row
+  in the Workspaces tab's requirements sub-tab. `Enter` on either opens the review: for a `new` or
+  a `split`, the new-requirement modal at its review step; for an `amend` or a `withdraw`, the
+  amend or withdraw form. The operation, target, parent, area and version are the draft's and
+  fixed; the text is editable. In a `split`, `↑↓` and `Space` keep or drop each part, and `Ctrl+S`
+  or `Enter` accepts the kept ones, minting them in one write. Dropping every part rejects the
+  draft. The reject key (`backlog.item.reject_draft`, `Ctrl+R` by default) rejects it, and `Esc`
+  leaves it pending. Accepting and rejecting need the requirement's maintainer, as editing the
+  requirement does.
 
 ## The output instruction in the prompt
 

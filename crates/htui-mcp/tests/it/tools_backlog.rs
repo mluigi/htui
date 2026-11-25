@@ -783,6 +783,40 @@ async fn item_link_offers_the_seven_kinds() {
     );
 }
 
+/// MOD-118 M4 fix R2: `requirement_propose`'s `parts` element is inline, as `item_link`'s
+/// document is, so the schema carries no `$ref` or `$defs` a client would have to resolve.
+#[tokio::test]
+async fn requirement_propose_schema_carries_no_ref() {
+    let fx = Leased::ana_2().await;
+    let host = fx.host();
+    let (_lease, mut client) = open(&host, fx.scope()).await;
+
+    let listed = client
+        .request("tools/list", json!({}))
+        .await
+        .expect("tools/list");
+    let propose = listed["result"]["tools"]
+        .as_array()
+        .expect("tools")
+        .iter()
+        .find(|tool| tool["name"] == "requirement_propose")
+        .expect("requirement_propose is offered")
+        .clone();
+    let schema = &propose["inputSchema"];
+    let text = serde_json::to_string(schema).expect("a schema");
+    for needle in ["$ref", "$defs"] {
+        assert!(!text.contains(needle), "{needle} in the schema: {schema}");
+    }
+    let part = &schema["properties"]["parts"]["items"];
+    assert_eq!(part["type"], "object", "{part}");
+    assert_eq!(part["additionalProperties"], false, "{part}");
+    assert_eq!(
+        part["required"],
+        json!(["project", "area", "body"]),
+        "{part}"
+    );
+}
+
 #[tokio::test]
 async fn item_link_to_another_projects_key_is_out_of_scope() {
     // `agy` has `ANA-1`, `FEAT-1` and `FIX-1`; `FEAT-3` is `htui`'s only.

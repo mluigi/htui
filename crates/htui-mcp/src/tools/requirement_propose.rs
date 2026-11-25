@@ -92,9 +92,11 @@ struct ProposeArgs {
     parts: Option<Vec<PartArgs>>,
 }
 
-// One new requirement of a `split`; a plain comment for the reason above.
+// One new requirement of a `split`, inlined so the schema carries no `$ref` (as `item_link`'s
+// `DocumentArg` is); a plain comment for the reason above.
 #[derive(serde::Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
+#[schemars(inline)]
 struct PartArgs {
     #[schemars(description = "The project the requirement lives in, by slug.")]
     project: String,

@@ -793,7 +793,43 @@ expression: "serde_json::to_string_pretty(&Value::Object(lists)).expect(\"serial
               "null"
             ],
             "items": {
-              "$ref": "#/$defs/PartArgs"
+              "type": "object",
+              "properties": {
+                "project": {
+                  "description": "The project the requirement lives in, by slug.",
+                  "type": "string"
+                },
+                "area": {
+                  "description": "The area code in that project.",
+                  "type": "string"
+                },
+                "body": {
+                  "description": "The requirement's body, at most 16384 bytes.",
+                  "type": "string"
+                },
+                "rationale": {
+                  "description": "The requirement's rationale; empty when omitted.",
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "default": null
+                },
+                "priority": {
+                  "description": "`must` or `later`; `must` when omitted.",
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "default": null
+                }
+              },
+              "additionalProperties": false,
+              "required": [
+                "project",
+                "area",
+                "body"
+              ]
             },
             "description": "A `split`'s new project requirements, one to eight, each in a project of the workspace (never its scope row)."
           }
@@ -802,48 +838,7 @@ expression: "serde_json::to_string_pretty(&Value::Object(lists)).expect(\"serial
           "kind",
           "why"
         ],
-        "title": "ProposeArgs",
-        "$defs": {
-          "PartArgs": {
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-              "project": {
-                "type": "string",
-                "description": "The project the requirement lives in, by slug."
-              },
-              "area": {
-                "type": "string",
-                "description": "The area code in that project."
-              },
-              "body": {
-                "type": "string",
-                "description": "The requirement's body, at most 16384 bytes."
-              },
-              "rationale": {
-                "type": [
-                  "string",
-                  "null"
-                ],
-                "description": "The requirement's rationale; empty when omitted.",
-                "default": null
-              },
-              "priority": {
-                "type": [
-                  "string",
-                  "null"
-                ],
-                "description": "`must` or `later`; `must` when omitted.",
-                "default": null
-              }
-            },
-            "required": [
-              "project",
-              "area",
-              "body"
-            ]
-          }
-        }
+        "title": "ProposeArgs"
       }
     }
   ],
@@ -1397,7 +1392,43 @@ expression: "serde_json::to_string_pretty(&Value::Object(lists)).expect(\"serial
               "null"
             ],
             "items": {
-              "$ref": "#/$defs/PartArgs"
+              "type": "object",
+              "properties": {
+                "project": {
+                  "description": "The project the requirement lives in, by slug.",
+                  "type": "string"
+                },
+                "area": {
+                  "description": "The area code in that project.",
+                  "type": "string"
+                },
+                "body": {
+                  "description": "The requirement's body, at most 16384 bytes.",
+                  "type": "string"
+                },
+                "rationale": {
+                  "description": "The requirement's rationale; empty when omitted.",
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "default": null
+                },
+                "priority": {
+                  "description": "`must` or `later`; `must` when omitted.",
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "default": null
+                }
+              },
+              "additionalProperties": false,
+              "required": [
+                "project",
+                "area",
+                "body"
+              ]
             },
             "description": "A `split`'s new project requirements, one to eight, each in a project of the workspace (never its scope row)."
           }
@@ -1406,48 +1437,7 @@ expression: "serde_json::to_string_pretty(&Value::Object(lists)).expect(\"serial
           "kind",
           "why"
         ],
-        "title": "ProposeArgs",
-        "$defs": {
-          "PartArgs": {
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-              "project": {
-                "type": "string",
-                "description": "The project the requirement lives in, by slug."
-              },
-              "area": {
-                "type": "string",
-                "description": "The area code in that project."
-              },
-              "body": {
-                "type": "string",
-                "description": "The requirement's body, at most 16384 bytes."
-              },
-              "rationale": {
-                "type": [
-                  "string",
-                  "null"
-                ],
-                "description": "The requirement's rationale; empty when omitted.",
-                "default": null
-              },
-              "priority": {
-                "type": [
-                  "string",
-                  "null"
-                ],
-                "description": "`must` or `later`; `must` when omitted.",
-                "default": null
-              }
-            },
-            "required": [
-              "project",
-              "area",
-              "body"
-            ]
-          }
-        }
+        "title": "ProposeArgs"
       }
     }
   ],
@@ -2028,7 +2018,43 @@ expression: "serde_json::to_string_pretty(&Value::Object(lists)).expect(\"serial
               "null"
             ],
             "items": {
-              "$ref": "#/$defs/PartArgs"
+              "type": "object",
+              "properties": {
+                "project": {
+                  "description": "The project the requirement lives in, by slug.",
+                  "type": "string"
+                },
+                "area": {
+                  "description": "The area code in that project.",
+                  "type": "string"
+                },
+                "body": {
+                  "description": "The requirement's body, at most 16384 bytes.",
+                  "type": "string"
+                },
+                "rationale": {
+                  "description": "The requirement's rationale; empty when omitted.",
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "default": null
+                },
+                "priority": {
+                  "description": "`must` or `later`; `must` when omitted.",
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "default": null
+                }
+              },
+              "additionalProperties": false,
+              "required": [
+                "project",
+                "area",
+                "body"
+              ]
             },
             "description": "A `split`'s new project requirements, one to eight, each in a project of the workspace (never its scope row)."
           }
@@ -2037,48 +2063,7 @@ expression: "serde_json::to_string_pretty(&Value::Object(lists)).expect(\"serial
           "kind",
           "why"
         ],
-        "title": "ProposeArgs",
-        "$defs": {
-          "PartArgs": {
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-              "project": {
-                "type": "string",
-                "description": "The project the requirement lives in, by slug."
-              },
-              "area": {
-                "type": "string",
-                "description": "The area code in that project."
-              },
-              "body": {
-                "type": "string",
-                "description": "The requirement's body, at most 16384 bytes."
-              },
-              "rationale": {
-                "type": [
-                  "string",
-                  "null"
-                ],
-                "description": "The requirement's rationale; empty when omitted.",
-                "default": null
-              },
-              "priority": {
-                "type": [
-                  "string",
-                  "null"
-                ],
-                "description": "`must` or `later`; `must` when omitted.",
-                "default": null
-              }
-            },
-            "required": [
-              "project",
-              "area",
-              "body"
-            ]
-          }
-        }
+        "title": "ProposeArgs"
       }
     }
   ]

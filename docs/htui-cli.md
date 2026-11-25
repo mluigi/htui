@@ -708,9 +708,9 @@ nothing there, and its sentence goes to standard error as `htui: <sentence>`.
   names the draft, its target project, kind and title (`draft:7 · agy · FEAT · Parse the flag`).
   A requirement draft's row words its owner (a project's slug, or `@<workspace>` for the
   workspace's own requirements), what it does and its why's first line
-  (`draft:9 · @platform · amend W-PLT-1 · Tighten the wording`; `new in <area>`, `withdraw <key>`,
-  `split <key>`). The CLI only lists drafts: accept or reject one in the TUI, with `Enter` on its
-  row.
+  (`draft:9 · @platform · amend W-PLT-1 · Tighten the wording`; `new in <area>`, or `new in <key>`
+  when it refines a requirement; `withdraw <key>`; `split <key>`). The CLI only lists drafts:
+  accept or reject one in the TUI, with `Enter` on its row.
 - **`htui --search-items`** prints one line per hit, as before. No hits, or no index yet, prints a
   note on standard error and exits 0. When some workspaces' collections could not be read, it
   also prints `knowledge search unavailable for workspace(s): <slug>, …` on standard error,
