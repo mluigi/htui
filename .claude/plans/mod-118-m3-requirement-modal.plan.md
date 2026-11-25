@@ -17,7 +17,7 @@ M2's link cards).
 request on MOD-55's help path; a shared modal kit with persisted size, resize, maximise and drag; a new key context
 with 15 acts; the requirement subject of the modal and the worker's batch-mint request replacing M1's field-form
 mint)
-**Status**: fact-checked at `2c73105c` (2026-11-24); briefs in `.claude/plans/mod-118-m3-requirement-modal.briefs/`
+**Status**: IMPLEMENTED (`ac5371aa..fd3303ae`, review R1 applied `1f9e7551..fd3303ae`; gate green on `fd3303ae` but for the known refresher flake). Fact-checked at `2c73105c` (2026-11-24); briefs in `.claude/plans/mod-118-m3-requirement-modal.briefs/`
 
 ## Summary
 
