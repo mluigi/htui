@@ -1169,7 +1169,11 @@ items it follows are done.
   `scripts/hr attach --agy` (sync preflight, `HR_AGY_ORCHESTRATOR`), `.claude/skills/handoff-run/references/engine-agy.md` + `task_lane.py`
   `run_workflow` twin, claude-memory rule; plan `.claude/plans/tool-19-m1-agy-sandbox.plan.md`. Owed on the
   host: run `sync.py --project` once (out of sync today), a live `--agy` item (status line shows the
-  Neon planner; `run_workflow`; reviewer), docker bats, shellcheck. Next: M2.
+  Neon planner; `run_workflow`; reviewer), docker bats, shellcheck. Next: M2. **Live fixes from the first
+  `--agy` run (30dc8e5f, 86a7500a, a1d411ee, 2026-11-25):** agy saves by temp file + rename, so
+  `antigravity-cli` is one per-run directory (login copied in at every start, settings seeded once, no file
+  binds); agy writes `bin/agentapi` before every command, so `bin/` and `builtin/` are per run (only
+  `plugins/` read-only); `/handoff-run` step 0 prints `HR_SANDBOX`/`HR_ITEM`/`HR_ENGINE`/`HR_MODELS` first.
 
 ## Summary
 
