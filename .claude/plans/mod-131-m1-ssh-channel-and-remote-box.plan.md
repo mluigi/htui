@@ -3,7 +3,7 @@
 **Source PRD**: `.claude/prds/mod-131-driven-ssh-targets.prd.md`
 **Selected Milestone**: 1 — The ssh channel and the remote box
 **Complexity**: Large
-**Status**: planned (2026-11-24); fact-checked and amended the same day (see "Verified claims").
+**Status**: planned (2026-11-24); fact-checked and amended the same day (see "Verified claims"); complete (2026-11-25, `bc6c1f57..82ac53eb`: T1-T6, rust-reviewer in three areas, fix round F1-F3 from `briefs/F*.md`).
 **Routing**: PRD path (C2, C3, C4), ultracode for implement. The run is `/handoff-run MOD-131` in the `hr/MOD-131`
 sandbox, which has **no `ssh` or `sshd`**. Sandbox tests go through a fake `ssh` CLI (P13). The live tests
 (`ssh_live`, T6) start a user-level `sshd` themselves; in the sandbox they run against OpenSSH extracted from Ubuntu

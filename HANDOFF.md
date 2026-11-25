@@ -338,6 +338,23 @@ items it follows are done.
   **From MOD-117 (2026-11-24, `docs/decisions/mod/mod-117.md`, Q-A):** `prepare_stage` refuses a driven run whose
   project has workspace components, right after the binding read and before `targets.open`
   (`components_not_on_target(kind)`); an ssh target inherits that refusal until MOD-187 gives it a route.
+  **Phase 1 landed (hr/MOD-131, 2026-11-25, `4ce8a16f..82ac53eb`):** routed PRD
+  (`.claude/prds/mod-131-driven-ssh-targets.prd.md`, four milestones; maintainer D1 any box that reaches an ssh
+  target drives it, D2 in-app install, D3 Linux to Linux same arch, D4 a refused forward is refused at probe; spike in
+  `.claude/prds/mod-131-spike/`). M1 (`.claude/plans/mod-131-m1-ssh-channel-and-remote-box.plan.md`): the ssh
+  `TargetChannel` (`htui_agent::ssh::{cli, channel, host, probe, testkit}`: `SshCli` with a per-target ControlMaster,
+  `SshLocator`, `shell::quote`, the shared `KILL_SCRIPT`/`STARTED` in `target_channel::remote`, pid files in a private
+  `~/.cache/htui/run`), the helper upload (`HelperBinary`, `ensure_helper`), the probe over ssh (platform, quoting
+  canary, helper, forwarding check, child-probe), `SshHost` as a `RunHost` (`htui_orch::target::ssh`, not wired in
+  production); store: migration 0056 `target.probed_by_box_id` (cache 0017), `Probed.image_digest` optional,
+  `bind_remote_box` (remote machine boxes, kept out of `box_choices`/`box_target`), `delete_target` refuses a bound ssh
+  target, `run_start_refusal` skips machine-not-here for ssh kinds; Settings › Targets adds and probes ssh targets
+  from any box (`AddSshTarget`, `probed from <box>`), Boxes shows `remote · ssh target <name>`; `docs/htui-ssh.md`;
+  live tests in the `live-ssh` nextest group (`HTUI_TEST_SSHD`). `RUNNABLE_KINDS` is unchanged: an ssh target reads
+  `planned` until M2. Deferred from the review: a bound ssh target whose host is edited keeps its old remote box (the
+  probe skips the bind and never rewrites `hostname`); Settings › Boxes still edits a remote box's executor, as for
+  container boxes. Owed on the host: the live ssh set against the system OpenSSH, a real fish/zsh login shell for the
+  canary, the gate on the merged tree.
 - [ ] **MOD-134 - Forge adapter and push/forge credentials** (from ANA-34, `docs/ANA-34.md` §7.4,
   §7.5). `R-ORCH-14`, `R-BOX-4`, `R-STO-1`, `R-SEC-2`, `R-SEC-3`, `R-SEC-4`. A forge adapter with four
   verbs (push a branch, open or update a PR, set auto-merge, read PR state); OneDev REST first
