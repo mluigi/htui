@@ -27,7 +27,8 @@ export const meta = {
 //     resume: true                                  optional: a previous implementer was cut off
 //   }]
 // }
-// The full gate is NOT run by any agent here: the main thread runs it once per lane.
+// The full gate is NOT run here at all: the main thread runs targeted checks once per lane, and the full gate is the
+// maintainer's on the merged tree.
 const A = args
 const M = A.models || {}
 // Spread into agent() options: no `model` key at all when the stage inherits.
@@ -51,7 +52,7 @@ Git: commit incrementally, staging explicit paths only. Subjects use the convent
 FORBIDDEN: git add -A / git add . (repo-wide), git stash, commit --amend, rebase, reset --hard, other branches,
 WORKFLOW_SKIP_HOOK, --no-verify, pushing. Never kill cargo processes you did not start; never wait with a
 \`until ! pgrep ...\` loop.
-Tests: run ONLY this task's check, not the workspace gate (the main thread runs the gate once for the lane):
+Tests: run ONLY this task's check, never the workspace gate (the main thread runs targeted checks once for the lane):
   ${t.test}
 plus clippy and rustfmt on the crates you touched. \`--no-fail-fast\` goes BEFORE the \`--\`.
 Live Qdrant tests (qdrant_live, qdrant_worker, live_qdrant_*) run in an hr sandbox too. Only if one fails with

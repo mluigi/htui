@@ -1,6 +1,6 @@
 ---
 name: handoff-run
-description: "Run a HANDOFF.md item through its full lifecycle from one command: select (explicit ID, or `next` to resolve the logically next item and ask the maintainer on a tie), route (PRD/plan/ANA) and take the recommended path without a confirm, execute the chain (plan-prd, plan, task briefs, implementers, configured reviewer), then apply HANDOFF/DECISIONS bookkeeping per workflow-docs.md and validate it. Trigger: /handoff-run <ITEM-ID>|next [--dry-run]."
+description: "Run a HANDOFF.md item through its full lifecycle from one command: select (explicit ID, or `next` to resolve the logically next item and ask the maintainer on a tie), route (PRD/plan/ANA) and take the recommended path without a confirm, execute the chain (plan-prd, plan, then the cheapest implementation shape that fits: inline on the main thread, plain implementer agents, or the task-lane workflow; configured reviewer), then apply HANDOFF/DECISIONS bookkeeping per workflow-docs.md and validate it. Trigger: /handoff-run <ITEM-ID>|next [--dry-run]."
 ---
 
 # /handoff-run
@@ -35,7 +35,8 @@ fact-check), `architect`, `implementer` (implementers and repairs), `verifier`, 
 An unknown stage or model name is a usage error: stop and say so, never guess. Print the resolved table in the
 routing verdict (step 2) on a line `Models: implementer=sonnet (--model), others inherit`, so the maintainer
 sees what each stage runs on. Apply it by passing `model` on that stage's `Agent` call, and `args.models` to
-`scripts/task-lane.js`; a stage that inherits gets no `model` at all. The selection subagent of step 1.5 is not a
+`scripts/task-lane.js`; a stage that inherits gets no `model` at all. An `implementer` model rules out the inline
+shape (step 4), which runs on the session model. The selection subagent of step 1.5 is not a
 stage and keeps its own rule. A stage that fails on its model (quota, 402) is reported and re-run on the session
 model only after the maintainer agrees: a silent fallback would spoil the comparison the override was for.
 
@@ -119,8 +120,8 @@ explicit ID; the selected item is what step 2 routes.
 Apply `references/routing.md`. Print the verdict block (path, criteria fired, reasoning) — format per `references/routing.md`.
 
 - `--dry-run` → stop here.
-- Otherwise **do not wait**: the verdict's path is accepted and step 3 starts at once, with its `Ultracode` and `Models`
-  lines applied as printed. Every path is accepted as recommended (ANA, PRD or plan), a recommended `Ultracode` included, a
+- Otherwise **do not wait**: the verdict's path is accepted and step 3 starts at once, with its `Shape`, `Ultracode`
+  and `Models` lines applied as printed (the shape is a prediction that step 4 settles). Every path is accepted as recommended (ANA, PRD or plan), a recommended `Ultracode` included, a
   low-confidence verdict and an ANA prefix-mismatch re-mint too; the verdict's `Reasoning` says so when it is a close call.
   The maintainer can still interrupt and name another path.
 
@@ -164,42 +165,59 @@ catches the defect. Review authority sits in one place, the review gate.
    **`code-architect` runs only when C2 fired** (new public API, module seam or engine-structure decision) or the
    maintainer asks for it. Its blueprint then holds the design decisions and the deltas to the plan, not a second
    copy of the tasks: at most ~300 lines, and every delta is folded into the task sections it changes.
-2. **Task briefs.** For each task write `.claude/plans/<name>.briefs/<KEY>.md`: the shared-decisions section plus
-   that task's section, cut out of the plan (and blueprint) mechanically, not re-written. The brief is the only
-   planning text an implementer or verifier reads. A task whose brief exceeds ~300 lines is split.
-3. **Implement.** TDD per repo convention (tests first). Independence is decided by the fact-checked file sets from
+2. **Settle the shape.** Apply the Shape table of `references/routing.md` to the fact-checked plan's real task
+   count, file sets and crates, and print one line before any code is written:
+   `Shape: inline (2 tasks, 4 files, htui-core)`, or the agents/workflow equivalent with the test that decided it.
+   A settled shape that differs from the predicted one says why in the same line. Not waited on.
+3. **Task briefs** (agents and workflow shapes; inline writes none). For each task write
+   `.claude/plans/<name>.briefs/<KEY>.md`: the shared-decisions section plus that task's section, cut out of the
+   plan (and blueprint) mechanically, not re-written. The brief is the only planning text an implementer or
+   verifier reads. A task whose brief exceeds ~300 lines is split.
+4. **Implement.** TDD per repo convention (tests first). Independence is decided by the fact-checked file sets from
    step 3.5, never by plan prose: a non-empty intersection strips the parallel marking, and the affected tasks run
    serial (or in isolated worktrees when the split is worth it).
-   - **Light shape** (the plan has at most two tasks, or touches about five files or fewer): one implementer per
-     task as a plain `Agent` call from its brief. No workflow.
-   - **Lane shape** (everything else, and whenever the accepted verdict recommends ultracode for **implement**):
+   - **Inline shape**: the main thread implements the tasks itself, in order, from the plan it already holds:
+     tests first, the task's check, clippy and rustfmt on the touched crates, and a commit per task. No briefs,
+     no implementer and no verifier agent. Read only the code the plan names; an inline task that grows past
+     the inline limits mid-way (files keep appearing, a snapshot sweep surfaces) stops at its last commit and
+     the rest goes out as agents or workflow, from briefs, with the switch and its reason printed.
+   - **Agents shape**: one implementer per task as a plain `Agent` call from its brief. No workflow.
+   - **Workflow shape** (and whenever the accepted verdict recommends ultracode for **implement**):
      run `scripts/task-lane.js` through the Workflow tool with `scriptPath` and `args` (the header of the script
      documents them). One run takes one lane of serial tasks on one checkout; parallel lanes are concurrent runs in
      separate worktrees. The accepted verdict is the orchestration opt-in; one implementer per task, never more
      agents than the plan has tasks plus the verifiers below.
-   - **Verifier, by exception.** A task gets one read-only verifier (conformance and breakage in one agent, over
+   - **Verifier, by exception** (agents and workflow shapes). A task gets one read-only verifier (conformance and breakage in one agent, over
      the task's own commit range) only when it is a **foundation** task that later tasks build on, or a
-     **fix round** (sub-step 5 below). Medium and high findings get one repair; a repaired high gets one re-check of the
+     **fix round** (sub-step 6 below). Medium and high findings get one repair; a repaired high gets one re-check of the
      repair's diff alone. Low findings are not repaired there: they go to the review gate's list. All other tasks
-     go to the gate and the review unverified by design.
-   - **Small same-shape tasks are batched** into one brief and one implementer.
+     go to the lane's checks and the review unverified by design.
+   - **Small tasks of the same kind are batched** into one brief and one implementer.
    - **Agents never run the workspace gate.** An implementer runs its task's check, clippy and rustfmt on the crates
      it touched. A workflow agent's prompt cache lasts five minutes, so a long build inside an agent reloads its
      whole context at full price.
-4. **Gate, once per lane.** After a lane finishes, the main thread runs the gate itself (`bash scripts/gate.sh`, in a
-   sandbox too, see Sandbox mode; or the item's narrower gate when the plan names one) and reads the result. A red gate goes back to one implementer
-   with the failing output and that task's brief.
-5. **Review gate.** The repo's configured reviewer agent always runs over the full change set; it is the final
+5. **Targeted checks, once per lane — never the full gate.** An item run never runs `bash scripts/gate.sh`, on the
+   host or in a sandbox: it takes 15 to 50 minutes of a loaded box, dies with the session, and shows load flakes
+   that cost a base comparison, while the gate that counts is the maintainer's on the merged tree. After a lane
+   finishes, the main thread runs the checks that cover what the run changed: the lane tasks' own check lines,
+   `cargo clippy` (with and without `--all-features`) and `cargo fmt --check` on the touched crates, `cargo doc` on
+   the touched crates when public docs changed, and a slow sweep or `gate.sh --only <step>` only when a touched path
+   calls for it. A red check goes back to one implementer with the failing output and that task's brief; under the
+   inline shape the main thread fixes it itself. The done-report says the full gate is owed on the host.
+6. **Review gate.** The repo's configured reviewer agent always runs over the full change set; it is the final
    review authority and nothing replaces it. Resolve it from the repo's `.claude/workflow-config.json`, key
    `reviewer` (agent name, e.g. `"cpp-reviewer"`). File or key missing → propose a reviewer from the repo's dominant
    language, confirm with the maintainer, write the file, then run it.
    Its prompt carries: the exact range (`git diff <base>..HEAD`), the plan path with the instruction to check the
-   change against the plan's tasks as well as for quality, and the low findings carried from sub-step 3. One reviewer
+   change against the plan's tasks as well as for quality, and the low findings carried from sub-step 4. One reviewer
    run per item; split it into parallel area instances only when the diff exceeds ~5,000 lines.
    Findings are applied (or explicitly deferred with the maintainer) before close-out, in **one fix round**: the
    findings go to one implementer per affected area as a `verify: 'fix-round'` task, whose prompt tells it to
    confirm each finding against the code before acting. The fix round's verifier reads the fix diff only. There is
    no verifier per finding, and no second reviewer pass, unless the maintainer asks for one.
+   Under the inline shape the main thread runs the fix round itself, confirming each finding against the code
+   first, and spawns the fix-round verifier over the fix diff only when a high finding was fixed. The reviewer
+   still runs under every shape: inline code has had no other reader.
 
 ### 5. Close-out
 
@@ -240,19 +258,18 @@ review gate included — is unchanged.
   recipe that says `docker exec htui-postgres psql …` becomes the same `psql` command against
   `localhost:5439` (the `sqlx prepare` variant is in `docs/hr-sandbox.md`).
 - **Live Qdrant tests run here.** The run's Qdrant stores on a tmpfs (`4732f845`): all 44 live cases
-  (`qdrant_live`, `qdrant_worker`, a test named `live_qdrant_*`) took 5.2 s in total against it (2026-11-15). The
-  gate is the plain `bash scripts/gate.sh`, and agents run live cases like any other test.
+  (`qdrant_live`, `qdrant_worker`, a test named `live_qdrant_*`) took 5.2 s in total against it (2026-11-15).
+  Agents and the targeted checks of step 4 run live cases like any other test.
   - Fallback, for a run created before `4732f845` and not yet recreated by `scripts/hr up` (its Qdrant is still on
     the run dir's disk): live cases fail with `create collection: … Timeout expired` after about 50 s each. Then,
-    and only then, gate with `env -u HTUI_TEST_QDRANT_URL bash scripts/gate.sh` ("PASSED (1 skipped: qdrant)" is
-    green), prefix agents' `cargo` with `env -u HTUI_TEST_QDRANT_URL`, and list the live-Qdrant suites as owed on
-    the host in the phase note, the write-up and the done-report.
+    and only then, prefix every `cargo` (agents' and the main thread's) with `env -u HTUI_TEST_QDRANT_URL`, and
+    list the live-Qdrant suites as owed on the host in the phase note, the write-up and the done-report.
 - **Durable notes** — this run's Gortex daemon and store, and every Gortex memory it writes, are private to
   the run and are deleted when it is purged. Anything that must outlive the run goes in the repo (plan,
   write-up) or the Claude auto-memory under `~/.claude`, which is shared with the host.
 - **Step 5, report — never push, never open a PR** (`origin` is the read-only host repo). The
   done-report ends with exactly: `branch hr/<ITEM> ready — on host: scripts/hr collect <ITEM>`.
-  Merging back, and the real Postgres gate on the merged tree, happen on the host.
+  Merging back, and the full gate on the merged tree, happen on the host.
 
 ## Hard rules
 
@@ -261,8 +278,12 @@ review gate included — is unchanged.
   sibling-title question, a stage that fails on its model, and a deliberate push.
 - Implementation starts only from a fact-checked plan (step 3.5); implementer fan-out never trusts prose independence —
   file-set intersection decides.
-- Implementers and verifiers read their task brief, not the plan; no agent runs the workspace gate; the configured
+- Implementers and verifiers read their task brief, not the plan; nothing in an item run (agent or main thread)
+  runs the full gate, only targeted checks (step 4); the configured
   reviewer is the one review authority and runs once per item (step 4).
+- The implementation shape (inline, agents, workflow) is the cheapest one the Shape table in `references/routing.md`
+  allows, settled from the fact-checked plan; small work is never sent to agents or a workflow by default, and
+  inline work still gets its tests, checks and the reviewer.
 - `next` selects, it never invents: only open checklist lines in the current repo are candidates, a blocked item is
   never auto-selected, and a tie that only file order would break is asked. Selection is shown, not
   confirmed, unless it is a tie. The Sonnet 5 selection subagent drafts the block only; asking and every later
