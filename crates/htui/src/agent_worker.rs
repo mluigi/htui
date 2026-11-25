@@ -3000,8 +3000,11 @@ impl AgentRuntime {
     /// Needs no installer and no backend table: the read runs [`probe_entries`] over the bundled
     /// catalogue and the box's effective probe spec, locally, on demand. When `refresh` is false
     /// and the last read is younger than [`READY_TTL`], the rows are answered at once. Otherwise
-    /// the request waits on a read: one already in flight is joined (`refresh` too), else a task
-    /// of its own makes it. Each waiting request is answered once, when the read lands.
+    /// the request waits on a read: one already in flight is joined, else a task of its own makes
+    /// it. A `refresh` that finds one in flight is not answered by it, for it may predate what
+    /// the refresh follows: the same task reads again when the first lands, and every refresh
+    /// that asked meanwhile is answered from that second read. Each waiting request is answered
+    /// once, when its read lands.
     ///
     /// No claim is taken and none is consulted: the task runs one read-only command per entry and
     /// writes nothing but this runtime's cache, so it is a [`Background::reading`] beside an
@@ -5686,7 +5689,9 @@ type ReadyShared = Arc<Mutex<ReadyState>>;
 ///
 /// One read covers the whole catalogue, so where [`ToolReads`] keeps a set of keys this keeps one
 /// flag: a request is answered from the cache, joins the read in flight, or is the one that
-/// reads. `refresh` joins a read in flight too, so two views that ask in the same second share
+/// reads. A plain request joins a read in flight; a `refresh` asks for state newer than the
+/// event it follows, which a read already under way may predate, so it waits for the read that
+/// follows that one ([`after`](Self::after)). Two views that ask in the same second still share
 /// one run of the daemon command.
 #[derive(Debug, Default)]
 struct ReadyState {
@@ -5696,6 +5701,9 @@ struct ReadyState {
     reading: bool,
     /// Every request waiting on that read, answered when it lands.
     waiting: Vec<ReplyAddr>,
+    /// Every `refresh` that asked while the read was in flight: owed a read that starts after
+    /// this one lands, which the same task makes, and answered from that one alone.
+    after: Vec<ReplyAddr>,
 }
 
 /// One landed readiness read: the rows, and when it landed.
@@ -5710,7 +5718,8 @@ struct ReadyCached {
 enum ReadyAsk {
     /// The last read is fresh and no `refresh` was asked: the rows, answered at once.
     Cached(Vec<EntryStatus>),
-    /// A read is in flight already: the request waits on it.
+    /// A read is in flight already: the request waits on it, or, for a `refresh`, on the one that
+    /// follows it.
     Joined,
     /// Nobody reads: the right to read, for a task to make.
     Read(ReadyRead),
@@ -5733,7 +5742,8 @@ struct ReadyRead {
 /// so a read cannot land between the look at the cache and the look at what is in flight.
 ///
 /// A fresh cache answers unless `refresh` is set. Otherwise the request waits: it joins the read
-/// in flight, or, when there is none, marks one in flight and is handed the right to make it.
+/// in flight (a `refresh` the read after it, see [`ReadyState::after`]), or, when there is none,
+/// marks one in flight and is handed the right to make it.
 fn ask_bundle_readiness(
     state: &ReadyShared,
     replies: &mpsc::UnboundedSender<ReplyEnvelope>,
@@ -5749,10 +5759,15 @@ fn ask_bundle_readiness(
     if let Some(cached) = fresh {
         return ReadyAsk::Cached(cached.rows.clone());
     }
-    shared.waiting.push(addr);
     if shared.reading {
+        if refresh {
+            shared.after.push(addr);
+        } else {
+            shared.waiting.push(addr);
+        }
         return ReadyAsk::Joined;
     }
+    shared.waiting.push(addr);
     shared.reading = true;
     ReadyAsk::Read(ReadyRead {
         state: Arc::clone(state),
@@ -5762,24 +5777,34 @@ fn ask_bundle_readiness(
 }
 
 impl ReadyRead {
-    /// Stores `rows`, frees the read, and answers every waiting request with them.
+    /// Answers every waiting request with `rows`. With no `refresh` owed a later read it stores
+    /// the rows and frees the read, and answers `false`. With one, the read stays this task's:
+    /// the refreshes become the waiting requests of the next read, `rows` are not cached (the
+    /// next read replaces them), and the answer is `true`: read again, then land again.
     ///
     /// `&mut self`, not `self`: a panic in here unwinds through this frame's lock first, so the
     /// drop that follows finds it free.
-    fn land(&mut self, rows: Vec<EntryStatus>, read_at: DateTime<Utc>) {
-        let answers = {
+    fn land(&mut self, rows: Vec<EntryStatus>, read_at: DateTime<Utc>) -> bool {
+        let (answers, again) = {
             let mut shared = lock_ready(&self.state);
-            shared.reading = false;
-            shared.cached = Some(ReadyCached {
-                rows: rows.clone(),
-                read_at,
-            });
-            std::mem::take(&mut shared.waiting)
+            let answers = std::mem::take(&mut shared.waiting);
+            let again = !shared.after.is_empty();
+            if again {
+                shared.waiting = std::mem::take(&mut shared.after);
+            } else {
+                shared.reading = false;
+                shared.cached = Some(ReadyCached {
+                    rows: rows.clone(),
+                    read_at,
+                });
+            }
+            (answers, again)
         };
-        self.landed = true;
+        self.landed = !again;
         for addr in answers {
             self.send(addr, StoreReply::BundleReadiness(rows.clone()));
         }
+        again
     }
 
     /// Frees the read without a result and answers every waiting request with `message`, as the
@@ -5798,11 +5823,14 @@ impl ReadyRead {
         }
     }
 
-    /// Marks no read in flight and takes every waiting request off the list.
+    /// Marks no read in flight and takes every waiting request, and every `refresh` owed a later
+    /// read, off the lists.
     fn release(&self) -> Vec<ReplyAddr> {
         let mut shared = lock_ready(&self.state);
         shared.reading = false;
-        std::mem::take(&mut shared.waiting)
+        let mut orphans = std::mem::take(&mut shared.waiting);
+        orphans.append(&mut shared.after);
+        orphans
     }
 
     fn send(&self, addr: ReplyAddr, reply: StoreReply) {
@@ -5879,7 +5907,9 @@ impl core::fmt::Debug for BundleReadinessArgs {
 /// The readiness read, in its own task (MOD-128 M2 D5): the bundled catalogue through
 /// [`probe_entries`](htui_agent::bundle_ready::probe_entries) over the box's effective probe spec
 /// (the seed under the stored overlay, as the box probe computes it), then one
-/// [`StoreReply::BundleReadiness`] for every request waiting on it.
+/// [`StoreReply::BundleReadiness`] for every request waiting on it. A `refresh` that asked while
+/// it ran waits for a second read, which this task makes when the first lands, and so on while
+/// refreshes keep asking during one.
 ///
 /// A tool that cannot be read is an `Unknown` row, never a failed request. Only a spec that
 /// cannot be read fails the request, with the store's own sentence.
@@ -5889,21 +5919,25 @@ async fn run_bundle_readiness(args: BundleReadinessArgs) {
         env,
         mut read,
     } = args;
-    let spec = match effective_spec(&backend).await {
-        Ok(spec) => spec,
-        Err(err) => {
-            read.fail(&err.to_string());
+    loop {
+        let spec = match effective_spec(&backend).await {
+            Ok(spec) => spec,
+            Err(err) => {
+                read.fail(&err.to_string());
+                return;
+            }
+        };
+        let rows = htui_agent::bundle_ready::probe_entries(
+            htui_core::model::bundle::bundled(),
+            &spec,
+            &env,
+            Utc::now(),
+        )
+        .await;
+        if !read.land(rows, Utc::now()) {
             return;
         }
-    };
-    let rows = htui_agent::bundle_ready::probe_entries(
-        htui_core::model::bundle::bundled(),
-        &spec,
-        &env,
-        Utc::now(),
-    )
-    .await;
-    read.land(rows, Utc::now());
+    }
 }
 
 /// The confirmed tool install, in its own task (MOD-179 D2, D4, D10).
@@ -7780,6 +7814,12 @@ fn failed(request: &'static str, err: &StoreError) -> StoreReply {
         message: err.to_string(),
     }
 }
+
+/// `tests/rust/write_executable.rs`: a fixture executable written without the `ETXTBSY` window
+/// (TOOL-16), as `htui`'s `it` binary and `htui-agent`'s `docker::testkit` include it.
+#[cfg(test)]
+#[path = "../../../tests/rust/write_executable.rs"]
+mod write_executable;
 
 #[cfg(test)]
 pub(crate) mod tests {
@@ -22184,43 +22224,18 @@ done
     #[cfg(unix)]
     mod bundle_readiness {
         use super::*;
+        use crate::agent_worker::write_executable::write_executable;
         use htui_core::model::bundle::{BundlePartKind, bundled};
         use htui_core::model::{EntryStatus, Readiness};
-
-        /// Writes `contents` at `path` with mode 0755, without opening the `ETXTBSY` window
-        /// (TOOL-16): a `/bin/sh` child writes the file, so the only process that ever holds it
-        /// open for writing has exited before this returns. This is
-        /// `tests/rust/write_executable.rs` in miniature: that file is included through `#[path]`,
-        /// and `agent_worker` has no module directory for a `#[path]` to climb out of.
-        fn write_executable(path: &std::path::Path, contents: &str) {
-            use std::io::Write as _;
-            use std::process::{Command, Stdio};
-
-            std::fs::create_dir_all(path.parent().expect("a parent directory"))
-                .expect("create the executable's directory");
-            let mut child = Command::new("/bin/sh")
-                .args(["-c", "cat > \"$1\" && chmod 755 \"$1\"", "sh"])
-                .arg(path)
-                .stdin(Stdio::piped())
-                .spawn()
-                .expect("run /bin/sh to write the executable");
-            child
-                .stdin
-                .take()
-                .expect("a piped stdin")
-                .write_all(contents.as_bytes())
-                .expect("hand the contents to /bin/sh");
-            let status = child.wait().expect("wait for /bin/sh");
-            assert!(
-                status.success(),
-                "/bin/sh could not write {}",
-                path.display()
-            );
-        }
 
         /// What the fake gortex answers as its daemon status.
         const READY_STATUS: &str =
             r#"{"ready":true,"version":"v0.64.11+c7abb9b9","warmup_seconds":186}"#;
+
+        /// What a fake gortex answers on its second and later daemon runs when a case wants the
+        /// two runs told apart: still loading, so the entry reads `warming`.
+        const WARMING_STATUS: &str =
+            r#"{"ready":false,"version":"v0.64.11+c7abb9b9","warmup_seconds":186}"#;
 
         /// The bundled gortex entry's binary (its spec key), the arguments the spec asks it for a
         /// version with, and the arguments of its one daemon read.
@@ -22271,7 +22286,20 @@ done
 
             /// A box whose daemon read waits until [`open_gate`](Self::open_gate): a read that is
             /// provably still in flight while a case serves its next request.
+            ///
+            /// The catalogue's `deadline_ms` (5 s) bounds that wait, so a case opens the gate
+            /// before it awaits anything slow; no assertion may depend on the deadline.
             fn gated() -> Self {
+                Self::build(None)
+            }
+
+            /// [`gated`](Self::gated), and every daemon run after the first answers `later`: the
+            /// answer of a run says which run it was.
+            fn gated_then(later: &str) -> Self {
+                Self::build(Some(later))
+            }
+
+            fn build(later: Option<&str>) -> Self {
                 let (tool, version, daemon) = gortex_argv();
                 let rig = Self {
                     tmp: tempfile::tempdir().expect("a temporary box"),
@@ -22279,10 +22307,18 @@ done
                     version,
                     daemon,
                 };
+                // Shell builtins only: the box's `PATH` is its `bin` alone.
+                let later = later.map_or_else(String::new, |later| {
+                    format!(
+                        "if [ -e '{ran}' ]; then echo '{later}'; exit 0; fi; : > '{ran}'; ",
+                        ran = rig.tmp.path().join("ran").display()
+                    )
+                });
                 let text = format!(
                     "#!/bin/sh\necho \"{tool} $*\" >> '{log}'\ncase \"$*\" in\n  \
                      '{version}') echo 'gortex v0.64.11+c7abb9b9' ;;\n  \
-                     '{daemon}') while [ ! -e '{gate}' ]; do sleep 0.02; done; echo '{status}' ;;\n  \
+                     '{daemon}') {later}while [ ! -e '{gate}' ]; do sleep 0.02; done; \
+                     echo '{status}' ;;\n  \
                      *) : > '{started}'; exit 64 ;;\nesac\n",
                     tool = rig.tool,
                     log = rig.log().display(),
@@ -22398,16 +22434,21 @@ done
         /// The rows the fake box reads as: one per catalogue entry, the fake gortex ready and
         /// every other tool absent.
         fn assert_rig_rows(rows: &[EntryStatus]) {
+            assert_rig_rows_as(rows, &Readiness::Ready);
+        }
+
+        /// [`assert_rig_rows`] with the fake gortex reading as `gortex`.
+        fn assert_rig_rows_as(rows: &[EntryStatus], gortex: &Readiness) {
             let keys: Vec<&str> = rows.iter().map(|row| row.key.as_str()).collect();
             let want: Vec<&str> = bundled().entries.keys().map(String::as_str).collect();
             assert_eq!(keys, want, "one row per catalogue entry, in key order");
             for row in rows {
                 let want = if row.key == "gortex" {
-                    Readiness::Ready
+                    gortex
                 } else {
-                    Readiness::NotInstalled
+                    &Readiness::NotInstalled
                 };
-                assert_eq!(row.readiness, want, "{row:?}");
+                assert_eq!(&row.readiness, want, "{row:?}");
             }
         }
 
@@ -22568,11 +22609,13 @@ done
             assert!(rx.try_recv().is_err(), "each request is answered once");
         }
 
-        /// `refresh` while a read is in flight joins it rather than starting a second; with
-        /// nothing in flight it reads again.
+        /// MOD-128 M2 F2: a `refresh` that finds a read in flight is not answered by it, for that
+        /// read may have started before what the refresh is about (an install that finished
+        /// since). A second read starts when the first lands, and the refresh is answered from it;
+        /// the request the first read had joined keeps the first read's rows.
         #[tokio::test]
-        async fn a_refresh_joins_the_read_in_flight() {
-            let rig = Rig::gated();
+        async fn a_refresh_during_a_read_is_answered_by_a_second_read() {
+            let rig = Rig::gated_then(WARMING_STATUS);
             let backend = demo_backend();
             let mut runtime = rig.runtime();
             let (tx, mut rx) = mpsc::unbounded_channel();
@@ -22581,25 +22624,99 @@ done
             let refreshed = ready_at(&mut runtime, &backend, &tx, 2, true).await;
             assert!(matches!(refreshed, Served::Deferred), "{refreshed:?}");
             assert_eq!(runtime.background_len(), 1, "the refresh spawned nothing");
+            assert!(rx.try_recv().is_err(), "the gate holds the read");
+
+            rig.open_gate();
+            let first = ready_reply(&mut rx, 1).await;
+            assert_rig_rows_as(&first, &Readiness::Ready);
+            let second = ready_reply(&mut rx, 2).await;
+            assert_rig_rows_as(&second, &Readiness::Warming);
+            runtime.finish_background(Duration::from_secs(5)).await;
+            assert_eq!(rig.daemon_runs(), 2, "the refresh got a read of its own");
+            rig.assert_nothing_started();
+            assert!(rx.try_recv().is_err(), "each request is answered once");
+
+            // What is cached is the second read, the one that started last.
+            let cached = ready_cached(ready_at(&mut runtime, &backend, &tx, 3, false).await);
+            assert_eq!(cached, second);
+            assert_eq!(rig.daemon_runs(), 2, "and it is a cache hit");
+        }
+
+        /// Two refreshes during one read share the one second read, and the request the read
+        /// started for keeps the first one's rows.
+        #[tokio::test]
+        async fn two_refreshes_during_one_read_share_the_second_read() {
+            let rig = Rig::gated_then(WARMING_STATUS);
+            let backend = demo_backend();
+            let mut runtime = rig.runtime();
+            let (tx, mut rx) = mpsc::unbounded_channel();
+
+            ready_at(&mut runtime, &backend, &tx, 1, false).await;
+            ready_at(&mut runtime, &backend, &tx, 2, true).await;
+            ready_at(&mut runtime, &backend, &tx, 3, true).await;
+            assert_eq!(runtime.background_len(), 1, "no refresh spawned a task");
+
+            rig.open_gate();
+            assert_rig_rows_as(&ready_reply(&mut rx, 1).await, &Readiness::Ready);
+            let mut seqs = Vec::new();
+            for _ in 0..2 {
+                let reply = next_reply(&mut rx, Duration::from_secs(30)).await;
+                match &reply.reply {
+                    StoreReply::BundleReadiness(rows) => {
+                        assert_rig_rows_as(rows, &Readiness::Warming);
+                    }
+                    other => panic!("a refresh is answered with rows: {other:?}"),
+                }
+                seqs.push(reply.seq);
+            }
+            seqs.sort_unstable();
+            assert_eq!(seqs, vec![2, 3]);
+            runtime.finish_background(Duration::from_secs(5)).await;
+            assert_eq!(
+                rig.daemon_runs(),
+                2,
+                "one second read serves both refreshes"
+            );
+            rig.assert_nothing_started();
+            assert!(rx.try_recv().is_err(), "each request is answered once");
+        }
+
+        /// A plain request that joins a read does not make another: not one the refresh started,
+        /// and not one a refresh found in flight (nothing is owed a second read then).
+        #[tokio::test]
+        async fn a_plain_request_joining_a_read_runs_nothing_more() {
+            let rig = Rig::gated_then(WARMING_STATUS);
+            let backend = demo_backend();
+            let mut runtime = rig.runtime();
+            let (tx, mut rx) = mpsc::unbounded_channel();
+
+            // The read is a refresh's own: it started after the refresh asked.
+            ready_at(&mut runtime, &backend, &tx, 1, true).await;
+            ready_at(&mut runtime, &backend, &tx, 2, false).await;
+            assert_eq!(runtime.background_len(), 1);
 
             rig.open_gate();
             let mut seqs = Vec::new();
             for _ in 0..2 {
                 let reply = next_reply(&mut rx, Duration::from_secs(30)).await;
-                assert!(matches!(reply.reply, StoreReply::BundleReadiness(_)));
+                match &reply.reply {
+                    StoreReply::BundleReadiness(rows) => {
+                        assert_rig_rows_as(rows, &Readiness::Ready);
+                    }
+                    other => panic!("a joined read answers with rows: {other:?}"),
+                }
                 seqs.push(reply.seq);
             }
             seqs.sort_unstable();
             assert_eq!(seqs, vec![1, 2]);
             runtime.finish_background(Duration::from_secs(5)).await;
-            assert_eq!(rig.daemon_runs(), 1, "the refresh joined the read");
-
-            let again = ready_at(&mut runtime, &backend, &tx, 3, true).await;
-            assert!(matches!(again, Served::Deferred), "{again:?}");
-            assert_rig_rows(&ready_reply(&mut rx, 3).await);
-            runtime.finish_background(Duration::from_secs(5)).await;
-            assert_eq!(rig.daemon_runs(), 2);
+            assert_eq!(
+                rig.daemon_runs(),
+                1,
+                "one read serves a refresh and a plain request"
+            );
             rig.assert_nothing_started();
+            assert!(rx.try_recv().is_err(), "each request is answered once");
         }
 
         /// Plan D5: a status read holds no install claim, and a claim held does not refuse it:
@@ -22630,14 +22747,24 @@ done
                 matches!(probed, Served::Deferred),
                 "a read in flight does not refuse a box probe: {probed:?}"
             );
-            let reply = next_reply(&mut rx, Duration::from_secs(30)).await;
-            assert_eq!(reply.seq, 2, "the gated read has not answered");
-            assert!(
-                matches!(reply.reply, StoreReply::BoxProbed(..)),
-                "{reply:?}"
-            );
+            // Both the probe's acceptance and the read's being in flight are shown above. The gate
+            // opens before anything awaited here can take long, so no assertion below depends on
+            // the catalogue's 5 s deadline for the daemon read (a probe under load may).
+            assert!(rx.try_recv().is_err(), "the gated read has not answered");
             rig.open_gate();
-            assert_rig_rows(&ready_reply(&mut rx, 1).await);
+            let mut answers = BTreeMap::new();
+            for _ in 0..2 {
+                let reply = next_reply(&mut rx, Duration::from_secs(30)).await;
+                answers.insert(reply.seq, reply.reply);
+            }
+            match answers.remove(&2) {
+                Some(StoreReply::BoxProbed(..)) => {}
+                other => panic!("the box probe answers beside the read: {other:?}"),
+            }
+            match answers.remove(&1) {
+                Some(StoreReply::BundleReadiness(rows)) => assert_rig_rows(&rows),
+                other => panic!("the read answers beside the box probe: {other:?}"),
+            }
             runtime.finish_background(Duration::from_secs(5)).await;
 
             // A box probe holding its claim: the read is served all the same.
@@ -22667,11 +22794,21 @@ done
             rig.assert_nothing_started();
         }
 
-        /// The state a request is asked against, with the address of request `seq`.
+        /// The state a plain request is asked against, with the address of request `seq`.
         fn ask(
             state: &ReadyShared,
             tx: &mpsc::UnboundedSender<ReplyEnvelope>,
             seq: Seq,
+        ) -> ReadyAsk {
+            ask_as(state, tx, seq, false)
+        }
+
+        /// [`ask`] for a request that says whether it is a `refresh`.
+        fn ask_as(
+            state: &ReadyShared,
+            tx: &mpsc::UnboundedSender<ReplyEnvelope>,
+            seq: Seq,
+            refresh: bool,
         ) -> ReadyAsk {
             ask_bundle_readiness(
                 state,
@@ -22680,21 +22817,25 @@ done
                     seq,
                     origin: Origin::Tab(crate::ui::tabs::TabId("skills")),
                 },
-                false,
+                refresh,
                 Utc::now(),
             )
         }
 
-        /// The next two replies, each a failure of `bundle_readiness`, by seq.
-        async fn two_failures(
+        /// The next `count` replies, each a failure of `bundle_readiness`, by seq.
+        async fn failures(
             rx: &mut mpsc::UnboundedReceiver<ReplyEnvelope>,
+            count: usize,
         ) -> Vec<(Seq, String)> {
             let mut failures = Vec::new();
-            for _ in 0..2 {
-                let reply = next_reply(rx, Duration::from_secs(5)).await;
+            for _ in 0..count {
+                let reply = next_reply(rx, Duration::from_secs(30)).await;
                 match reply.reply {
                     StoreReply::Failed { request, message } => {
-                        assert_eq!(request, "bundle_readiness");
+                        assert_eq!(
+                            request,
+                            StoreRequest::BundleReadiness { refresh: false }.name()
+                        );
                         failures.push((reply.seq, message));
                     }
                     other => panic!("a read that failed answers with its failure: {other:?}"),
@@ -22718,6 +22859,10 @@ done
                 matches!(ask(&state, &tx, 2), ReadyAsk::Joined),
                 "a second request joins it"
             );
+            assert!(
+                matches!(ask_as(&state, &tx, 3, true), ReadyAsk::Joined),
+                "a refresh waits for the read that follows it"
+            );
             let task = tokio::spawn(answering(
                 "bundle readiness",
                 async move {
@@ -22729,15 +22874,15 @@ done
             ));
             task.await.expect("answering catches the panic");
 
-            let failures = two_failures(&mut rx).await;
+            let failures = failures(&mut rx, 3).await;
             assert_eq!(
                 failures.iter().map(|(seq, _)| *seq).collect::<Vec<_>>(),
-                vec![1, 2],
-                "every joined request is answered"
+                vec![1, 2, 3],
+                "every joined request is answered, the refresh owed a second read too"
             );
             assert!(rx.try_recv().is_err(), "answered once each");
             assert!(
-                matches!(ask(&state, &tx, 3), ReadyAsk::Read(_)),
+                matches!(ask(&state, &tx, 4), ReadyAsk::Read(_)),
                 "the panicked read is free again, and nothing was cached"
             );
         }
@@ -22753,21 +22898,151 @@ done
                 panic!("a cold cache starts a read");
             };
             assert!(matches!(ask(&state, &tx, 2), ReadyAsk::Joined));
+            assert!(matches!(ask_as(&state, &tx, 3, true), ReadyAsk::Joined));
             read.fail("the probe spec could not be read");
             drop(read);
 
-            let failures = two_failures(&mut rx).await;
+            let failures = failures(&mut rx, 3).await;
+            let said = "the probe spec could not be read".to_owned();
             assert_eq!(
                 failures,
-                vec![
-                    (1, "the probe spec could not be read".to_owned()),
-                    (2, "the probe spec could not be read".to_owned()),
-                ]
+                vec![(1, said.clone()), (2, said.clone()), (3, said)],
+                "the refresh owed a second read is answered too"
             );
             assert!(rx.try_recv().is_err(), "answered once each");
             assert!(
-                matches!(ask(&state, &tx, 3), ReadyAsk::Read(_)),
+                matches!(ask(&state, &tx, 4), ReadyAsk::Read(_)),
                 "a failure is not cached"
+            );
+        }
+
+        /// `run_bundle_readiness` itself: a spec that cannot be read (the store is unreachable)
+        /// fails every request joined to the read with the store's own sentence, and caches
+        /// nothing, so the next request reads.
+        #[tokio::test]
+        async fn an_unreadable_spec_fails_every_joined_request_and_caches_nothing() {
+            let identity = htui_store::Identity {
+                box_id: BoxId::new(),
+                hostname: "HTUI-TEST".to_owned(),
+            };
+            let pg = htui_store::PgStore::lazy(
+                "postgres://nobody:nothing@127.0.0.1:1/none",
+                &identity,
+                Duration::from_millis(250),
+            )
+            .expect("a lazy pool opens no socket");
+            let root = tempfile::tempdir().expect("temp root");
+            let cache = htui_store::CacheStore::open(root.path(), "bundle-ready-fail", 1)
+                .await
+                .expect("a throwaway mirror");
+            let unreachable = Backend::Online {
+                pg: pg.clone(),
+                cache: cache.clone(),
+            };
+            let rig = Rig::open();
+            let mut runtime = rig.runtime();
+            let (tx, mut rx) = mpsc::unbounded_channel();
+
+            for seq in [1, 2] {
+                let served = ready_at(&mut runtime, &unreachable, &tx, seq, false).await;
+                assert!(matches!(served, Served::Deferred), "{served:?}");
+            }
+            let failed = failures(&mut rx, 2).await;
+            assert_eq!(
+                failed.iter().map(|(seq, _)| *seq).collect::<Vec<_>>(),
+                vec![1, 2],
+                "every request joined to the read is answered"
+            );
+            assert!(
+                failed.iter().all(|(_, message)| !message.is_empty()),
+                "with the store's own sentence: {failed:?}"
+            );
+            runtime.finish_background(Duration::from_secs(5)).await;
+            assert!(rx.try_recv().is_err(), "answered once each");
+            assert_eq!(
+                rig.daemon_runs(),
+                0,
+                "no tool was asked for a spec it never had"
+            );
+            assert!(
+                lock_ready(&runtime.bundle_ready).cached.is_none(),
+                "a failure is not cached"
+            );
+
+            // The next request, over a store that answers, reads.
+            let served = ready_at(&mut runtime, &demo_backend(), &tx, 3, false).await;
+            assert!(matches!(served, Served::Deferred), "{served:?}");
+            assert_rig_rows(&ready_reply(&mut rx, 3).await);
+            runtime.finish_background(Duration::from_secs(5)).await;
+            pg.close().await;
+            cache.close().await;
+        }
+
+        /// Which request is owed which read, at the state: a refresh that asks during a read is
+        /// owed one that starts after the read lands (and one that asks during that, a third); the
+        /// requests waiting on a read get its rows; the rows of a read that another follows are
+        /// not cached.
+        #[tokio::test]
+        async fn a_refresh_asked_during_a_read_is_owed_a_read_that_starts_after_it() {
+            fn rows(tag: &str) -> Vec<EntryStatus> {
+                vec![EntryStatus {
+                    key: tag.to_owned(),
+                    readiness: Readiness::Ready,
+                    installed: None,
+                    path: None,
+                    daemon_version: None,
+                    llm: htui_core::model::LlmSeen::NotProbed,
+                    detail: String::new(),
+                    read_at: DateTime::<Utc>::UNIX_EPOCH,
+                }]
+            }
+            async fn answered(
+                rx: &mut mpsc::UnboundedReceiver<ReplyEnvelope>,
+                want: &[Seq],
+                tag: &str,
+            ) {
+                let mut seqs = Vec::new();
+                for _ in want {
+                    let reply = next_reply(rx, Duration::from_secs(5)).await;
+                    match reply.reply {
+                        StoreReply::BundleReadiness(got) => assert_eq!(got, rows(tag)),
+                        other => panic!("rows of `{tag}`: {other:?}"),
+                    }
+                    seqs.push(reply.seq);
+                }
+                seqs.sort_unstable();
+                assert_eq!(seqs, want, "`{tag}` answers {want:?}");
+                assert!(rx.try_recv().is_err(), "and nobody else");
+            }
+
+            let state = ReadyShared::default();
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let ReadyAsk::Read(mut read) = ask(&state, &tx, 1) else {
+                panic!("a cold cache starts a read");
+            };
+            assert!(matches!(ask_as(&state, &tx, 2, true), ReadyAsk::Joined));
+            assert!(matches!(ask(&state, &tx, 3), ReadyAsk::Joined));
+
+            let now = Utc::now();
+            let first = rows("first");
+            assert!(read.land(first, now), "a refresh is owed a second read");
+            answered(&mut rx, &[1, 3], "first").await;
+            assert!(
+                matches!(ask(&state, &tx, 4), ReadyAsk::Joined),
+                "the first rows are not cached while a second read is owed"
+            );
+            assert!(
+                matches!(ask_as(&state, &tx, 5, true), ReadyAsk::Joined),
+                "a refresh asked during the second read is owed a third"
+            );
+
+            assert!(read.land(rows("second"), now), "the third read is owed");
+            answered(&mut rx, &[2, 4], "second").await;
+            assert!(!read.land(rows("third"), now), "nothing more is owed");
+            answered(&mut rx, &[5], "third").await;
+            assert!(
+                matches!(ask(&state, &tx, 6), ReadyAsk::Cached(cached) if cached == rows("third")),
+                "the last read is the cache"
             );
         }
     }
