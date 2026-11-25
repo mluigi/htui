@@ -141,9 +141,9 @@ pub use box_::{
 };
 pub use bundle::{
     BUNDLE_FORMAT, BlockedPart, BundleCatalogue, BundleDefault, BundleEntry, BundlePart,
-    BundlePartKind, BundleRole, BundleSeedReport, BundleSwitch, Effective, EffectiveEntry,
-    EffectivePart, ExcerptCommand, Hygiene, PartServer, SeedPlan, StateSource, StoredBundle,
-    StoredPart, VersionRange,
+    BundlePartKind, BundleRole, BundleSeedReport, BundleSwitch, DaemonProbe, Effective,
+    EffectiveEntry, EffectivePart, ExcerptCommand, HOME_PLACEHOLDER, Hygiene, LlmFile, LlmProbe,
+    PartServer, ReadyProbe, SeedPlan, StateSource, StoredBundle, StoredPart, VersionRange,
 };
 pub use closeout::{
     AcceptedReconfirm, CloseOutAccept, CloseOutChecklist, CloseOutFacts, CloseOutFollowUps,

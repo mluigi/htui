@@ -18,8 +18,8 @@ use crate::model::{Activation, Attachment, BindingChange};
 use crate::model::{
     BindingKey, BindingRef, BlockedPart, BundleCatalogue, BundleDefault, BundleEntry, BundlePart,
     BundlePartKind, BundleRole, BundleSeedReport, BundleSwitch, Hygiene, McpServer, McpServerId,
-    McpServerPatch, McpTransport, NewMcpServer, PartServer, ProjectId, StateSource, StoredBundle,
-    VersionRange,
+    McpServerPatch, McpTransport, NewMcpServer, PartServer, ProjectId, ReadyProbe, StateSource,
+    StoredBundle, VersionRange,
 };
 use crate::store::{
     BindingHome, BundleStore, CasOutcome, StoreError, WriteStore, bundle_part_never_attaches,
@@ -184,6 +184,11 @@ fn fifth_entry() -> BundleEntry {
                 },
             },
         ],
+        ready: ReadyProbe {
+            binary: FIFTH_BINARY.to_owned(),
+            daemon: None,
+            llm: None,
+        },
     }
 }
 

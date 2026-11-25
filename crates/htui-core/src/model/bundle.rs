@@ -10,10 +10,17 @@
 //!
 //! The store keeps desired state only (ANA-40 §5.1): entry revisions, the `mcp_server` row each
 //! `mcp_server` part owns, and per-project switches. Definitions stay compiled.
+//!
+//! An entry's `ready` block (MOD-128 M2) says how its readiness is read: which binary part to
+//! resolve, the one read-only command that asks its daemon for a state, and where an LLM
+//! provider may be seen. It is data for [`crate::model::readiness`] and the runner, stored
+//! nowhere, so the catalogue's revision does not move with it.
 
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::LazyLock;
 
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -32,11 +39,17 @@ pub const BUNDLE_FORMAT: u32 = 1;
 /// directories for them.
 pub const PLACEHOLDERS: [&str; 2] = ["{htui_data}", "{htui_cache}"];
 
+/// The one placeholder an [`LlmFile::path`] holds, at its start: the user's home directory.
+pub const HOME_PLACEHOLDER: &str = "{home}";
+
 /// The bundled catalogue's text, compiled in.
 const BUNDLED_TEXT: &str = include_str!("bundles.json");
 
 /// The longest entry or part key, in bytes.
 const KEY_MAX: usize = 32;
+
+/// The deadline a daemon probe may ask for, in milliseconds.
+const DEADLINE_MS: core::ops::RangeInclusive<u32> = 500..=30_000;
 
 /// The parsed `bundles.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -76,10 +89,6 @@ str_enum!(
 );
 
 /// One tool of the catalogue.
-///
-/// Extension point: a later milestone adds `readiness` (a probe of whether the tool works on a
-/// box) beside [`parts`](Self::parts) as a `#[serde(default)]` field. The catalogue is compiled
-/// and strict, so the field is a typed change and costs no store or migration change.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BundleEntry {
@@ -111,6 +120,9 @@ pub struct BundleEntry {
     pub hygiene: Hygiene,
     /// The entry's parts, in file order; at least one.
     pub parts: Vec<BundlePart>,
+    /// How the entry's readiness is read (MOD-128 M2). Required, so a new entry must say, even
+    /// when it says nothing beyond its binary. Not stored, so it moves no seed plan.
+    pub ready: ReadyProbe,
 }
 
 /// A release range: `min` inclusive, `below` exclusive (no ceiling when `None`).
@@ -121,6 +133,25 @@ pub struct VersionRange {
     pub min: String,
     /// The first release not verified, dotted numerics above `min`.
     pub below: Option<String>,
+}
+
+impl VersionRange {
+    /// Whether `version` is in the range: at least `min`, below `below` when there is one.
+    /// Dotted numeric compare with a missing part read as 0 (`0.64` is `0.64.0`); `None` for a
+    /// string that is not a dotted numeric release, which no range can judge.
+    #[must_use]
+    pub fn admits(&self, version: &str) -> Option<bool> {
+        let version = release(version)?;
+        let floor = release(&self.min)?;
+        if release_cmp(&version, &floor).is_lt() {
+            return Some(false);
+        }
+        let Some(below) = &self.below else {
+            return Some(true);
+        };
+        let ceiling = release(below)?;
+        Some(release_cmp(&version, &ceiling).is_lt())
+    }
 }
 
 /// The command an excerpt runs; the run appends the task.
@@ -141,6 +172,63 @@ pub struct Hygiene {
     pub env: Vec<(String, String)>,
     /// Arguments of the tool's build command.
     pub args: Vec<String>,
+}
+
+/// How one entry's readiness is read (MOD-128 M2 plan D2): presence and version from the entry's
+/// binary part, plus an optional daemon state and an optional LLM-provider fact. No command name
+/// lives in code; the probe runs the binary part's resolved tool with [`DaemonProbe::args`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReadyProbe {
+    /// The key of the entry's `binary` part; its probe key names the tool to resolve.
+    pub binary: String,
+    /// The read-only command that asks the tool's daemon for its state; set exactly when the
+    /// entry has a `daemon` part.
+    pub daemon: Option<DaemonProbe>,
+    /// Where an LLM provider may be seen, for a tool that needs one.
+    pub llm: Option<LlmProbe>,
+}
+
+/// The one command that reads a daemon's state, and how its answer is read.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DaemonProbe {
+    /// The arguments after the resolved binary; non-empty, no NUL, no `{`. Never a command that
+    /// starts a daemon, and never one that recounts the store or never exits.
+    pub args: Vec<String>,
+    /// The longest the command may run, in milliseconds, `500..=30000`.
+    pub deadline_ms: u32,
+    /// The JSON field of the answer that says the daemon is ready (a boolean).
+    pub ready_field: String,
+    /// The JSON field of the answer that holds the daemon's version, as text.
+    pub version_field: String,
+    /// A regular expression with exactly one capture group, applied to the version text; the
+    /// group is the dotted numeric release.
+    pub version_pattern: String,
+    /// The exit code that means the daemon is up but still loading, `1..=255`.
+    pub warming_exit: u8,
+    /// The release the command was shown read-only on; inside the entry's version range.
+    pub verified_on: String,
+}
+
+/// Where an LLM provider may be seen from this process.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LlmProbe {
+    /// Environment variables whose being set names a provider.
+    pub env: Vec<String>,
+    /// Files one of whose lines names a provider, in order.
+    pub files: Vec<LlmFile>,
+}
+
+/// One file an [`LlmProbe`] reads.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LlmFile {
+    /// The path, starting with [`HOME_PLACEHOLDER`] and a slash; the reader expands it.
+    pub path: String,
+    /// A regular expression a line of the file matches when it names a provider.
+    pub line: String,
 }
 
 /// One part of an entry.
@@ -474,6 +562,16 @@ fn release(text: &str) -> Option<Vec<u64>> {
         .collect()
 }
 
+/// Two releases compared as numbers, the shorter padded with zeros (`0.65` is `0.65.0`).
+fn release_cmp(left: &[u64], right: &[u64]) -> Ordering {
+    let len = left.len().max(right.len());
+    let at = |numbers: &[u64], index: usize| numbers.get(index).copied().unwrap_or(0);
+    (0..len)
+        .map(|index| at(left, index).cmp(&at(right, index)))
+        .find(|order| order.is_ne())
+        .unwrap_or(Ordering::Equal)
+}
+
 /// Whether `text` holds a `{` or `}` beyond the [`PLACEHOLDERS`].
 fn stray_brace(text: &str) -> bool {
     let mut rest = text.to_owned();
@@ -499,7 +597,21 @@ fn nul_field(entry: &BundleEntry) -> Option<&'static str> {
         BundlePartKind::Binary { probe } => Some(probe),
         _ => None,
     });
-    let checks: [(&'static str, bool); 10] = [
+    let ready = &entry.ready;
+    let daemon = ready.daemon.iter().flat_map(|daemon| {
+        daemon.args.iter().chain([
+            &daemon.ready_field,
+            &daemon.version_field,
+            &daemon.version_pattern,
+            &daemon.verified_on,
+        ])
+    });
+    let llm = ready.llm.iter().flat_map(|llm| {
+        llm.env
+            .iter()
+            .chain(llm.files.iter().flat_map(|file| [&file.path, &file.line]))
+    });
+    let checks: [(&'static str, bool); 11] = [
         ("name", entry.name.contains('\0')),
         ("description", entry.description.contains('\0')),
         ("install", holds_nul(&entry.install)),
@@ -523,6 +635,10 @@ fn nul_field(entry: &BundleEntry) -> Option<&'static str> {
         (
             "tools",
             holds_nul(entry.expected_tools.iter().chain(&entry.edit_tools)),
+        ),
+        (
+            "ready",
+            holds_nul([&ready.binary].into_iter().chain(daemon).chain(llm)),
         ),
     ];
     checks
@@ -598,7 +714,9 @@ fn entry_refusal(entry: &BundleEntry) -> Option<String> {
     {
         return Some("the excerpt needs a command".to_owned());
     }
-    hygiene_refusal(&entry.hygiene).or_else(|| parts_refusal(entry))
+    hygiene_refusal(&entry.hygiene)
+        .or_else(|| parts_refusal(entry))
+        .or_else(|| ready_refusal(entry))
 }
 
 /// The first item of `items` listed twice.
@@ -625,13 +743,7 @@ fn version_refusal(version: &VersionRange) -> Option<String> {
             below.escape_debug()
         ));
     };
-    let padded = |numbers: &[u64]| {
-        let len = numbers.len().max(min.len()).max(ceiling.len());
-        let mut padded = numbers.to_vec();
-        padded.resize(len, 0);
-        padded
-    };
-    (padded(&min) >= padded(&ceiling)).then(|| {
+    release_cmp(&min, &ceiling).is_ge().then(|| {
         format!(
             "the version range needs `min` {} below `below` {below}",
             version.min
@@ -718,6 +830,127 @@ fn parts_refusal(entry: &BundleEntry) -> Option<String> {
                     return Some(format!("part `{key}`: a binary part names its probe"));
                 }
             }
+        }
+    }
+    None
+}
+
+/// The `ready` block's rules (MOD-128 M2 plan D2), as a sentence without the entry's prefix: the
+/// binary names a binary part, the daemon probe exists exactly when the entry has a daemon part
+/// and reads sanely, and the LLM probe names valid env names, home paths and line patterns.
+fn ready_refusal(entry: &BundleEntry) -> Option<String> {
+    let ready = &entry.ready;
+    let binary_part = entry
+        .parts
+        .iter()
+        .any(|part| part.key == ready.binary && matches!(part.kind, BundlePartKind::Binary { .. }));
+    if !binary_part {
+        return Some(format!(
+            "`ready.binary` `{}` is not a binary part of the entry",
+            ready.binary.escape_debug()
+        ));
+    }
+    let daemon_part = entry
+        .parts
+        .iter()
+        .any(|part| matches!(part.kind, BundlePartKind::Daemon));
+    match (&ready.daemon, daemon_part) {
+        (None, true) => {
+            return Some("the entry has a daemon part, so `ready.daemon` is required".to_owned());
+        }
+        (Some(_), false) => {
+            return Some("`ready.daemon` is set but the entry has no daemon part".to_owned());
+        }
+        (Some(daemon), true) => {
+            if let Some(sentence) = daemon_refusal(daemon, &entry.version) {
+                return Some(sentence);
+            }
+        }
+        (None, false) => {}
+    }
+    ready.llm.as_ref().and_then(llm_refusal)
+}
+
+/// The rules of one [`DaemonProbe`] against its entry's version range.
+fn daemon_refusal(daemon: &DaemonProbe, range: &VersionRange) -> Option<String> {
+    if daemon.args.is_empty() {
+        return Some("`ready.daemon.args` is empty".to_owned());
+    }
+    if daemon.args.iter().any(|arg| arg.contains('{')) {
+        return Some(
+            "`ready.daemon.args` holds a `{`, and the command takes no placeholder".to_owned(),
+        );
+    }
+    if !DEADLINE_MS.contains(&daemon.deadline_ms) {
+        return Some(format!(
+            "`ready.daemon.deadline_ms` {} is outside {}..={}",
+            daemon.deadline_ms,
+            DEADLINE_MS.start(),
+            DEADLINE_MS.end()
+        ));
+    }
+    if daemon.ready_field.is_empty() {
+        return Some("`ready.daemon.ready_field` is empty".to_owned());
+    }
+    if daemon.version_field.is_empty() {
+        return Some("`ready.daemon.version_field` is empty".to_owned());
+    }
+    match Regex::new(&daemon.version_pattern) {
+        Err(error) => {
+            return Some(format!(
+                "`ready.daemon.version_pattern` `{}` is not a regular expression: {error}",
+                daemon.version_pattern.escape_debug()
+            ));
+        }
+        // The whole match is group 0.
+        Ok(pattern) if pattern.captures_len() != 2 => {
+            return Some(format!(
+                "`ready.daemon.version_pattern` `{}` needs exactly one capture group, and has {}",
+                daemon.version_pattern.escape_debug(),
+                pattern.captures_len() - 1
+            ));
+        }
+        Ok(_) => {}
+    }
+    if daemon.warming_exit == 0 {
+        return Some("`ready.daemon.warming_exit` is 1..=255".to_owned());
+    }
+    (range.admits(&daemon.verified_on) != Some(true)).then(|| {
+        format!(
+            "`ready.daemon.verified_on` `{}` is not a dotted numeric release the entry's version \
+             range admits",
+            daemon.verified_on.escape_debug()
+        )
+    })
+}
+
+/// The rules of one [`LlmProbe`]: env names are names, a file path is under `{home}/` and holds
+/// no other placeholder, a line pattern compiles.
+fn llm_refusal(llm: &LlmProbe) -> Option<String> {
+    if let Some(name) = llm.env.iter().find(|name| !is_env_name(name)) {
+        return Some(format!(
+            "`ready.llm.env` `{}` is not a valid name",
+            name.escape_debug()
+        ));
+    }
+    for file in &llm.files {
+        let under_home = file
+            .path
+            .strip_prefix(HOME_PLACEHOLDER)
+            .and_then(|rest| rest.strip_prefix('/'))
+            .is_some_and(|rest| !rest.contains(['{', '}']));
+        if !under_home {
+            return Some(format!(
+                "`ready.llm.files` path `{}` must start with `{HOME_PLACEHOLDER}/` and hold no \
+                 other placeholder",
+                file.path.escape_debug()
+            ));
+        }
+        if let Err(error) = Regex::new(&file.line) {
+            return Some(format!(
+                "`ready.llm.files` line `{}` is not a regular expression: {error}",
+                file.line.escape_debug()
+            ));
         }
     }
     None
@@ -1703,6 +1936,8 @@ mod tests {
             let mut value = bundled_value();
             value["entries"]["gortex"]["version"]["min"] = json!(min);
             value["entries"]["gortex"]["version"]["below"] = json!(below);
+            // The release the daemon command was verified on moves with the range.
+            value["entries"]["gortex"]["ready"]["daemon"]["verified_on"] = json!(min);
             assert!(
                 parse(&value.to_string()).is_ok(),
                 "{min} below {below} is a range"
@@ -1790,6 +2025,381 @@ mod tests {
         let mut value = bundled_value();
         value["revision"] = json!(i32::MAX);
         assert!(parse(&value.to_string()).is_ok());
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // The ready block (MOD-128 M2 T1)
+    // -----------------------------------------------------------------------------------------
+
+    /// The sentence the bundled catalogue is refused with after `edit` changed `entry`'s `ready`
+    /// block; it must name the entry.
+    fn ready_refused(entry: &str, edit: impl FnOnce(&mut Value)) -> String {
+        let mut value = bundled_value();
+        edit(&mut value["entries"][entry]["ready"]);
+        let error = refused(&value);
+        assert!(error.contains(&format!("`{entry}`")), "{error}");
+        error
+    }
+
+    /// Whether the bundled catalogue still parses after `edit` changed `entry`'s `ready` block.
+    fn ready_parses(entry: &str, edit: impl FnOnce(&mut Value)) -> bool {
+        let mut value = bundled_value();
+        edit(&mut value["entries"][entry]["ready"]);
+        parse(&value.to_string()).is_ok()
+    }
+
+    #[test]
+    fn the_bundled_ready_blocks_pin_the_probe_data() {
+        let entries = &bundled().entries;
+        for (key, entry) in entries {
+            assert_eq!(entry.ready.binary, "binary", "{key}");
+        }
+        for key in ["graphify", "headroom", "serena"] {
+            assert_eq!(entries[key].ready.daemon, None, "{key}");
+            assert_eq!(entries[key].ready.llm, None, "{key}");
+        }
+        let ready = &entries["gortex"].ready;
+        assert_eq!(
+            ready.daemon,
+            Some(DaemonProbe {
+                args: strings(&[
+                    "daemon",
+                    "status",
+                    "--format",
+                    "json",
+                    "--loading-wait",
+                    "0"
+                ]),
+                deadline_ms: 5000,
+                ready_field: "ready".to_owned(),
+                version_field: "version".to_owned(),
+                version_pattern: "^v?([0-9][0-9.]*)".to_owned(),
+                warming_exit: 75,
+                verified_on: "0.64.11".to_owned(),
+            })
+        );
+        assert_eq!(
+            ready.llm,
+            Some(LlmProbe {
+                env: strings(&["GORTEX_LLM_PROVIDER"]),
+                files: vec![LlmFile {
+                    path: "{home}/.gortex/config.yaml".to_owned(),
+                    line: "^llm:".to_owned(),
+                }],
+            })
+        );
+        // `--exact` recounts the store and `--watch` never exits: neither is a read.
+        let args = &ready.daemon.as_ref().expect("the daemon probe").args;
+        assert!(!args.iter().any(|arg| arg == "--exact" || arg == "--watch"));
+    }
+
+    #[test]
+    fn a_ready_block_moves_no_seed_plan() {
+        assert_eq!(
+            bundled().revision,
+            1,
+            "`ready` is not stored: no revision moves"
+        );
+        let plan = seed_plan(bundled(), &[], &[]);
+        assert_eq!(
+            keys(&plan.insert_entries),
+            ["gortex", "graphify", "headroom", "serena"]
+        );
+        assert!(
+            plan.insert_entries
+                .iter()
+                .all(|(_, revision)| *revision == 1)
+        );
+        let created: Vec<(&str, &str)> = plan
+            .create
+            .iter()
+            .map(|(entry, part, _)| (entry.as_str(), part.as_str()))
+            .collect();
+        assert_eq!(
+            created,
+            [
+                ("gortex", "mcp"),
+                ("graphify", "mcp"),
+                ("headroom", "mcp"),
+                ("serena", "mcp"),
+            ]
+        );
+
+        // Whatever a `ready` block says, the plan is the same one.
+        let mut other = bundled().clone();
+        for entry in other.entries.values_mut() {
+            entry.ready = ReadyProbe {
+                binary: "elsewhere".to_owned(),
+                daemon: None,
+                llm: None,
+            };
+        }
+        assert_eq!(seed_plan(&other, &[], &[]), plan);
+        let (stored, servers) = seeded(bundled());
+        assert_eq!(
+            seed_plan(&other, &stored, &servers),
+            seed_plan(bundled(), &stored, &servers)
+        );
+        assert_eq!(seed_plan(bundled(), &stored, &servers), SeedPlan::default());
+    }
+
+    #[test]
+    fn a_version_range_admits_by_dotted_numeric_compare() {
+        let gortex = &bundled().entries["gortex"].version;
+        // `min` is inclusive, `below` exclusive.
+        assert_eq!(gortex.admits("0.64.11"), Some(true));
+        assert_eq!(gortex.admits("0.64.12"), Some(true));
+        assert_eq!(gortex.admits("0.64.99"), Some(true));
+        assert_eq!(gortex.admits("0.64.10"), Some(false));
+        assert_eq!(gortex.admits("0.65.0"), Some(false));
+        assert_eq!(gortex.admits("0.66"), Some(false));
+        assert_eq!(gortex.admits("1"), Some(false));
+        // A missing part is 0: `0.64` is `0.64.0`, below the floor; `0.65` is the ceiling.
+        assert_eq!(gortex.admits("0.64"), Some(false));
+        assert_eq!(gortex.admits("0.65"), Some(false));
+        assert_eq!(gortex.admits("0.64.11.0"), Some(true));
+        // Compared as numbers, not text.
+        assert_eq!(gortex.admits("0.9.0"), Some(false));
+        assert_eq!(gortex.admits("0.64.9"), Some(false));
+
+        let open = VersionRange {
+            min: "0.9.119".to_owned(),
+            below: None,
+        };
+        assert_eq!(open.admits("0.9.63"), Some(false));
+        assert_eq!(open.admits("0.9.119"), Some(true));
+        assert_eq!(open.admits("0.10"), Some(true));
+        assert_eq!(open.admits("12.0.0"), Some(true));
+
+        let short = VersionRange {
+            min: "0.64".to_owned(),
+            below: Some("0.65".to_owned()),
+        };
+        assert_eq!(short.admits("0.64"), Some(true));
+        assert_eq!(short.admits("0.64.0"), Some(true));
+        assert_eq!(short.admits("0.64.7"), Some(true));
+        assert_eq!(short.admits("0.65.0"), Some(false));
+        assert_eq!(short.admits("0.63.99"), Some(false));
+
+        // No range judges what is not a dotted numeric release.
+        for text in [
+            "x",
+            "",
+            "v0.64.11",
+            "0.64.x",
+            "0..1",
+            "0.64.",
+            ".64",
+            "-1",
+            "0.64.11-rc1",
+        ] {
+            assert_eq!(gortex.admits(text), None, "{text:?}");
+            assert_eq!(open.admits(text), None, "{text:?}");
+        }
+        assert_eq!(gortex.admits("99999999999999999999999"), None);
+    }
+
+    #[test]
+    fn a_ready_binary_must_name_a_binary_part() {
+        for (name, fragment) in [
+            ("mcp", "binary part"),
+            ("daemon", "binary part"),
+            ("nope", "binary part"),
+        ] {
+            let error = ready_refused("serena", |ready| ready["binary"] = json!(name));
+            assert!(error.contains(&format!("`{name}`")), "{error}");
+            assert!(error.contains(fragment), "{error}");
+        }
+    }
+
+    #[test]
+    fn a_daemon_probe_is_set_exactly_when_the_entry_has_a_daemon_part() {
+        let error = ready_refused("gortex", |ready| ready["daemon"] = Value::Null);
+        assert!(error.contains("`ready.daemon` is required"), "{error}");
+
+        let mut value = bundled_value();
+        value["entries"]["serena"]["ready"]["daemon"] =
+            value["entries"]["gortex"]["ready"]["daemon"].clone();
+        let error = refused(&value);
+        assert!(
+            error.contains("`serena`") && error.contains("no daemon part"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_daemon_command_is_a_clean_non_empty_argument_list() {
+        let error = ready_refused("gortex", |ready| ready["daemon"]["args"] = json!([]));
+        assert!(error.contains("ready.daemon.args"), "{error}");
+        let error = ready_refused("gortex", |ready| {
+            ready["daemon"]["args"] = json!(["daemon", "status\u{0}"]);
+        });
+        assert!(error.contains("NUL"), "{error}");
+        let error = ready_refused("gortex", |ready| {
+            ready["daemon"]["args"] = json!(["daemon", "{htui_data}"]);
+        });
+        assert!(error.contains("ready.daemon.args"), "{error}");
+    }
+
+    #[test]
+    fn a_daemon_deadline_is_half_a_second_to_thirty() {
+        for deadline in [0, 499, 30001, 3_600_000] {
+            let error = ready_refused("gortex", |ready| {
+                ready["daemon"]["deadline_ms"] = json!(deadline);
+            });
+            assert!(error.contains("deadline_ms"), "{deadline}: {error}");
+        }
+        for deadline in [500, 5000, 30000] {
+            assert!(
+                ready_parses("gortex", |ready| {
+                    ready["daemon"]["deadline_ms"] = json!(deadline);
+                }),
+                "{deadline}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_daemon_answer_names_its_ready_and_version_fields() {
+        let error = ready_refused("gortex", |ready| ready["daemon"]["ready_field"] = json!(""));
+        assert!(error.contains("ready_field"), "{error}");
+        let error = ready_refused("gortex", |ready| {
+            ready["daemon"]["version_field"] = json!("")
+        });
+        assert!(error.contains("version_field"), "{error}");
+    }
+
+    #[test]
+    fn a_version_pattern_compiles_with_exactly_one_group() {
+        for (pattern, fragment) in [
+            ("^v?[0-9.]+", "capture group"),
+            ("^(v)?([0-9.]+)", "capture group"),
+            ("([", "version_pattern"),
+        ] {
+            let error = ready_refused("gortex", |ready| {
+                ready["daemon"]["version_pattern"] = json!(pattern);
+            });
+            assert!(
+                error.contains("version_pattern") && error.contains(fragment),
+                "{pattern}: {error}"
+            );
+        }
+        // A group that does not take part in a match is still the one group.
+        assert!(ready_parses("gortex", |ready| {
+            ready["daemon"]["version_pattern"] = json!("^(?:v)?(\\d+\\.\\d+)");
+        }));
+    }
+
+    #[test]
+    fn a_warming_exit_is_a_non_zero_exit_code() {
+        let error = ready_refused("gortex", |ready| ready["daemon"]["warming_exit"] = json!(0));
+        assert!(error.contains("warming_exit"), "{error}");
+        let error = ready_refused("gortex", |ready| {
+            ready["daemon"]["warming_exit"] = json!(256)
+        });
+        assert!(error.contains("256"), "{error}");
+        assert!(ready_parses("gortex", |ready| {
+            ready["daemon"]["warming_exit"] = json!(255);
+        }));
+        assert!(ready_parses("gortex", |ready| {
+            ready["daemon"]["warming_exit"] = json!(1);
+        }));
+    }
+
+    #[test]
+    fn the_release_a_command_was_verified_on_is_one_the_range_admits() {
+        for verified in ["x", "", "0.64.10", "0.65.0", "v0.64.11"] {
+            let error = ready_refused("gortex", |ready| {
+                ready["daemon"]["verified_on"] = json!(verified);
+            });
+            assert!(error.contains("verified_on"), "{verified:?}: {error}");
+        }
+        assert!(ready_parses("gortex", |ready| {
+            ready["daemon"]["verified_on"] = json!("0.64.99");
+        }));
+    }
+
+    #[test]
+    fn an_llm_probe_names_valid_env_names_home_paths_and_a_line_pattern() {
+        for name in ["", "1BAD", "has space", "A=B"] {
+            let error = ready_refused("gortex", |ready| ready["llm"]["env"] = json!([name]));
+            assert!(error.contains("ready.llm.env"), "{name:?}: {error}");
+        }
+        for path in [
+            "/etc/gortex.yaml",
+            ".gortex/config.yaml",
+            "{home}",
+            "{home}/{htui_data}/x.yaml",
+            "{home}/{other}",
+            "{htui_data}/x.yaml",
+        ] {
+            let error = ready_refused("gortex", |ready| {
+                ready["llm"]["files"][0]["path"] = json!(path);
+            });
+            assert!(
+                error.contains("ready.llm.files") && error.contains("{home}/"),
+                "{path:?}: {error}"
+            );
+        }
+        let error = ready_refused("gortex", |ready| {
+            ready["llm"]["files"][0]["line"] = json!("([")
+        });
+        assert!(error.contains("ready.llm.files"), "{error}");
+        assert!(ready_parses("gortex", |ready| {
+            ready["llm"]["files"][0]["path"] = json!("{home}/.config/gortex/llm.yaml");
+        }));
+        assert!(ready_parses("gortex", |ready| {
+            ready["llm"] = json!({"env": [], "files": []});
+        }));
+    }
+
+    #[test]
+    fn a_ready_block_is_required_and_strict() {
+        let mut value = bundled_value();
+        value["entries"]["serena"]
+            .as_object_mut()
+            .expect("an entry")
+            .remove("ready");
+        let error = refused(&value);
+        assert!(
+            error.contains("`serena`") && error.contains("ready"),
+            "{error}"
+        );
+        let error = ready_refused("serena", |ready| ready["colour"] = json!("blue"));
+        assert!(error.contains("colour"), "{error}");
+        let error = ready_refused("gortex", |ready| ready["daemon"]["colour"] = json!("blue"));
+        assert!(error.contains("colour"), "{error}");
+        let error = ready_refused("gortex", |ready| ready["llm"]["colour"] = json!("blue"));
+        assert!(error.contains("colour"), "{error}");
+    }
+
+    #[test]
+    fn a_fifth_entry_with_a_ready_block_loads_without_a_line_of_src() {
+        let mut value = bundled_value();
+        let mut fifth = value["entries"]["gortex"].clone();
+        fifth["name"] = json!("Fifth");
+        fifth["mandatory_reader"] = json!(false);
+        fifth["default"] = json!("off");
+        fifth["install"] = Value::Null;
+        fifth["parts"][0]["server"]["name"] = json!("fifth");
+        fifth["parts"][2]["probe"] = json!("fifth");
+        fifth["ready"]["daemon"]["args"] = json!(["state", "--json"]);
+        fifth["ready"]["daemon"]["warming_exit"] = json!(7);
+        fifth["ready"]["llm"]["env"] = json!(["FIFTH_PROVIDER"]);
+        value["entries"]["fifth"] = fifth;
+        let catalogue = parse(&value.to_string()).expect("a fifth entry loads");
+        let ready = &catalogue.entries["fifth"].ready;
+        assert_eq!(ready.binary, "binary");
+        let daemon = ready.daemon.as_ref().expect("a daemon probe");
+        assert_eq!(daemon.args, strings(&["state", "--json"]));
+        assert_eq!(daemon.warming_exit, 7);
+        assert_eq!(
+            ready.llm.as_ref().map(|llm| llm.env.clone()),
+            Some(strings(&["FIFTH_PROVIDER"]))
+        );
+        // The part spelling and the ready block round-trip.
+        let text = serde_json::to_string(&catalogue).expect("the catalogue serialises");
+        assert_eq!(parse(&text), Ok(catalogue));
     }
 
     // -----------------------------------------------------------------------------------------
